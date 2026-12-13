@@ -217,6 +217,88 @@ mod schedule_push {
         Ok(())
     }
 
+    #[sqlx::test(migrations = "../migrations", fixtures("base", "schedule_push"))]
+    async fn test_push_skip_handler_on_behalf_of_target(db: Pool<Postgres>) -> anyhow::Result<()> {
+        let schedule = make_schedule(|s| {
+            s.script_path = "f/system/obo_script".to_string();
+            s.path = "f/system/obo_schedule".to_string();
+            s.dynamic_skip = Some("f/system/test_script".to_string());
+            s.email = "test2@windmill.dev".to_string();
+            s.permissioned_as = "u/test-user-2".to_string();
+            s.args = Some(sqlx::types::Json(
+                serde_json::value::RawValue::from_string(
+                    r#"{"k":"$var:u/obo-user/x","own":"$var:u/test-user-2/v","plain":"v"}"#
+                        .to_string(),
+                )
+                .unwrap(),
+            ));
+        });
+        sqlx::query(
+            "INSERT INTO variable (workspace_id, path, value, is_secret, description)
+             VALUES ('test-workspace', 'u/test-user-2/v', 'x', false, ''),
+                    ('test-workspace', 'u/obo-user/x', 'x', false, '')",
+        )
+        .execute(&db)
+        .await?;
+
+        let tx = db.begin().await?;
+        let tx = push_scheduled_job(&db, tx, &schedule, None, None).await?;
+        tx.commit().await?;
+
+        let (permissioned_as, args) = sqlx::query_as::<_, (String, serde_json::Value)>(
+            "SELECT permissioned_as, args FROM v2_job j JOIN v2_job_queue q ON j.id = q.id LIMIT 1",
+        )
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(permissioned_as, "u/test-user-2");
+        assert_eq!(args["plain"], "v");
+        assert_eq!(args["own"], "$var:u/test-user-2/v");
+        assert!(!args["k"].as_str().unwrap().starts_with("$var:"), "{args}");
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "../migrations", fixtures("base", "schedule_push"))]
+    async fn test_push_reserved_args_only_for_own_identity(
+        db: Pool<Postgres>,
+    ) -> anyhow::Result<()> {
+        // (runnable, args the schedule set, args the job gets, what the job's log says)
+        let entrypoint = r#"{"_ENTRYPOINT_OVERRIDE":"other","plain":"v"}"#;
+        let cases = [
+            ("f/system/obo_script", entrypoint, r#"{"plain":"v"}"#, Some("`_ENTRYPOINT_OVERRIDE` not passed")),
+            ("f/system/obo_script", r#"{"plain":"v"}"#, r#"{"plain":"v"}"#, None),
+            ("f/system/test_script", entrypoint, entrypoint, None),
+        ];
+        for (i, (script_path, set, expected, log)) in cases.into_iter().enumerate() {
+            let schedule = make_schedule(|s| {
+                s.script_path = script_path.to_string();
+                s.path = format!("f/system/reserved_args_{i}");
+                s.email = "test2@windmill.dev".to_string();
+                s.permissioned_as = "u/test-user-2".to_string();
+                s.args = Some(sqlx::types::Json(
+                    serde_json::value::RawValue::from_string(set.to_string()).unwrap(),
+                ));
+            });
+            let tx = db.begin().await?;
+            let tx = push_scheduled_job(&db, tx, &schedule, None, None).await?;
+            tx.commit().await?;
+
+            let (args, logs) = sqlx::query_as::<_, (serde_json::Value, Option<String>)>(
+                "SELECT j.args, l.logs FROM v2_job j LEFT JOIN job_logs l ON l.job_id = j.id
+                 WHERE j.trigger = $1",
+            )
+            .bind(&schedule.path)
+            .fetch_one(&db)
+            .await?;
+            let expected: serde_json::Value = serde_json::from_str(expected)?;
+            assert_eq!(args, expected, "{script_path} with {set}");
+            match log {
+                Some(log) => assert!(logs.as_deref().is_some_and(|l| l.contains(log)), "{logs:?}"),
+                None => assert_eq!(logs, None),
+            }
+        }
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------
     // push_scheduled_job: on_behalf_of_email (flow)
     // -----------------------------------------------------------------------
@@ -1853,7 +1935,10 @@ mod schedule_push {
         .fetch_one(&db)
         .await?;
         assert!(enabled, "reconciliation must never disable a schedule");
-        assert!(error.is_none());
+        assert!(
+            error.is_some(),
+            "the unpushable occurrence is reported on the schedule"
+        );
         Ok(())
     }
 

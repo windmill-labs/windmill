@@ -10,7 +10,8 @@
 		PanelRight,
 		Lock,
 		ExternalLink,
-		BookOpen
+		BookOpen,
+		Eye
 	} from 'lucide-svelte'
 	import { imageContentKey } from './files/imageFiles'
 	import { truncateRev } from '$lib/utils'
@@ -34,12 +35,14 @@
 
 	const chatHost = getChatViewHost()
 	import {
+		isActiveApprovalRequest,
 		isActiveSecretRequest,
 		isActiveUserQuestion,
 		webSearchResultOf,
 		type ToolDisplayMessage
 	} from './shared'
 	import SecretRequestCard from './SecretRequestCard.svelte'
+	import ApprovalRequestCard from './ApprovalRequestCard.svelte'
 
 	// Only a loaded image: a reloaded chat holds a reference until its bytes come back.
 	function toolImageOpener(url: string): (() => void) | undefined {
@@ -208,6 +211,10 @@
 				!message.needsConfirmation
 		)
 	)
+	// Shown inside a group too, unlike the preview chip: each grouped read is of its own file.
+	const showS3FileChip = $derived(
+		Boolean(message.s3File && chatHost.openS3File && !message.isLoading && !message.error)
+	)
 
 	// A provider-side search sets `webSearchSources` and words its own header; any other tool
 	// gets the same card by returning the web search result shape.
@@ -229,6 +236,12 @@
 		interactive={isActiveSecretRequest(message) && saveSecret !== undefined}
 		save={saveSecret ? (submission) => saveSecret(message.tool_call_id, submission) : undefined}
 		onDismiss={() => dismissSecret?.(message.tool_call_id)}
+	/>
+{:else if message.approvalRequest && isActiveApprovalRequest(message)}
+	{@const { answerApproval } = chatHost}
+	<ApprovalRequestCard
+		request={message.approvalRequest}
+		answer={answerApproval ? (a) => answerApproval(message.tool_call_id, a) : undefined}
 	/>
 {:else if activeUserQuestion}
 	<AskUserQuestionDisplay toolCallId={message.tool_call_id} userQuestion={activeUserQuestion} />
@@ -362,6 +375,22 @@
 		{/if}
 	{/snippet}
 
+	{#snippet s3FileChip()}
+		{#if message.s3File}
+			{@const file = message.s3File}
+			<Button
+				variant="default"
+				unifiedSize="2xs"
+				title="Open {file.s3} in the side panel"
+				onClick={() => chatHost.openS3File?.(file)}
+				endIcon={{ icon: Eye }}
+				wrapperClasses="shrink-0"
+			>
+				{file.s3.split('/').pop()}
+			</Button>
+		{/if}
+	{/snippet}
+
 	{#snippet jobLink()}
 		<a
 			href="/run/{message.jobId}?workspace={chatHost.operatingWorkspace}"
@@ -402,7 +431,13 @@
 		headerClass={message.needsConfirmation || pendingOutOfScope ? 'opacity-80' : ''}
 		labelClass="truncate"
 		contentClass="space-y-3"
-		headerRight={showPreviewChip ? previewChip : message.jobId ? jobLink : undefined}
+		headerRight={showPreviewChip
+			? previewChip
+			: showS3FileChip
+				? s3FileChip
+				: message.jobId
+					? jobLink
+					: undefined}
 		headerLeft={mcpServer?.workspace ? serverMark : undefined}
 	>
 		<!-- Image a tool produced (e.g. take_screenshot) — shown inline, not gated on expand. -->

@@ -1,4 +1,5 @@
 import { untrack } from 'svelte'
+import { sameAppIcon } from './apps/appIcon'
 import {
 	getCachedItems,
 	loadKind,
@@ -29,6 +30,7 @@ function itemsEqual(a: WorkspaceItem[] | undefined, b: WorkspaceItem[]): boolean
 			item.summary === b[i].summary &&
 			item.kind === b[i].kind &&
 			item.raw_app === b[i].raw_app &&
+			sameAppIcon(item.icon, b[i].icon) &&
 			item.draftPath === b[i].draftPath &&
 			item.draftOnly === b[i].draftOnly &&
 			item.hasDraft === b[i].hasDraft

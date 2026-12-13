@@ -3,6 +3,7 @@ use windmill_common::{
     db::{UserDB, DB},
     error::Error::PermissionDenied,
     error::{self, JsonResult},
+    worker::CLOUD_HOSTED,
 };
 
 use crate::query::{filter_list_completed_query, filter_list_queue_query};
@@ -237,25 +238,30 @@ async fn get_concurrent_intervals(
         _ => false,
     };
 
-    // When we have a concurrency key defined, fetch jobs from other workspaces
-    // as obscured unless we're in the admins workspace. This is to show the
-    // potential concurrency races without showing jobs that don't belong to
-    // the workspace.
+    // When we have a concurrency key defined, also fetch, obscured, the jobs under
+    // that key the caller cannot see, unless we're in the admins workspace. This is
+    // to show the potential concurrency races without showing their details.
     // To avoid infering information through filtering, don't return obscured
     // jobs if the filters are too specific
     if should_fetch_obscured_jobs && w_id != "admins" {
-        // Get the obscured jobs from all workspaces (concurrency key could be global)
+        // Self-hosted, a key can be shared by several workspaces, so they are read from all of
+        // them. On cloud a key always resolves inside one workspace, so only its jobs are read.
+        let obscured_w_id = if *CLOUD_HOSTED {
+            w_id.as_str()
+        } else {
+            "admins"
+        };
         let (sqlb_q, sqlb_c) = (
             filter_list_queue_query(
                 sqlb_q,
                 &ListQueueQuery { all_workspaces: Some(true), ..lqq.clone() },
-                "admins",
+                obscured_w_id,
                 true,
             ),
             filter_list_completed_query(
                 sqlb_c,
                 &ListCompletedQuery { all_workspaces: Some(true), ..lq.clone() },
-                "admins",
+                obscured_w_id,
                 true,
             ),
         );

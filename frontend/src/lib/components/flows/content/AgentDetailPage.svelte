@@ -63,6 +63,8 @@
 		onSummary?: (summary: string | undefined) => void
 		/** A chat conversation to show once the chat is up, as a link to it names one. */
 		openConversation?: string
+		/** Open the evaluations once the agent is known to be evaluable here, as a link to them asks. */
+		openEvals?: boolean
 	}
 
 	let {
@@ -74,7 +76,8 @@
 		pendingRun = undefined,
 		onLoadState = undefined,
 		onSummary = undefined,
-		openConversation = undefined
+		openConversation = undefined,
+		openEvals = false
 	}: Props = $props()
 
 	const aiChat = getAiChatManager()
@@ -155,6 +158,14 @@
 	let history: AgentHistory | undefined = $state(undefined)
 	let deleteOpen = $state(false)
 	let evalsModal: AgentEvalsModal | undefined = $state(undefined)
+	// Once: closing the window must not reopen it while the link's flag is still set.
+	let evalsOpened = false
+	$effect(() => {
+		if (openEvals && !evalsOpened && canEdit && canCode && evalsModal) {
+			evalsOpened = true
+			evalsModal.openModal()
+		}
+	})
 	let pickedTab = $state<'agent' | 'api' | 'slack'>('agent')
 	// The page is reused across agents, and an agent without managed memory has no Slack tab.
 	let tab = $derived(

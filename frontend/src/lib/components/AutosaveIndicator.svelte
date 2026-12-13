@@ -27,7 +27,8 @@
 		othersDraftsCount = 0,
 		onOpenOthersDrafts,
 		alwaysSaves = false,
-		compact = false
+		compact = false,
+		reserveLabel = false
 	}: {
 		workspace: string
 		itemKind: UserDraftItemKind
@@ -42,6 +43,10 @@
 		alwaysSaves?: boolean
 		/** The icon alone, for a bar with no room for the label, which stays for screen readers. */
 		compact?: boolean
+		/** Keeps the room of "Saving..." whether a label shows or not. In the page header a change
+		 *  of the actions' width makes the bar re-measure, which moves the breadcrumb for a frame
+		 *  on every save. */
+		reserveLabel?: boolean
 	} = $props()
 
 	// Reactive to the in-memory draft appearing/disappearing.
@@ -275,7 +280,9 @@
 	>
 		{#snippet trigger()}
 			<div
-				class="relative rounded-md p-1.5 hover:bg-surface-hover cursor-pointer"
+				class="relative rounded-md p-1.5 hover:bg-surface-hover cursor-pointer {reserveLabel
+					? 'box-content flex h-4 w-4 items-center justify-center'
+					: ''}"
 				title={syncState === 'failed'
 					? `Save failed${failureMessage ? `: ${failureMessage}` : ''} — click for details`
 					: undefined}
@@ -375,7 +382,17 @@
 			</div>
 		{/snippet}
 	</Popover>
-	{#if label}
+	{#if reserveLabel && !compact}
+		<!-- The label and an invisible "Saving..." share one grid cell, which takes the wider. -->
+		<span class="relative grid text-2xs pr-1.5">
+			<span class="invisible col-start-1 row-start-1" aria-hidden="true">Saving...</span>
+			<span
+				class="col-start-1 row-start-1 whitespace-nowrap {labelIsError
+					? 'text-red-500 font-semibold'
+					: 'text-secondary'}">{label}</span
+			>
+		</span>
+	{:else if label}
 		<span
 			class="{compact ? 'sr-only' : 'relative'} text-2xs pr-1.5 {labelIsError
 				? 'text-red-500 font-semibold'

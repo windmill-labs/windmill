@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT flow_version.id, flow_version.created_by, flow.extra_perms FROM flow_version\n                 JOIN flow ON flow.path = flow_version.path AND flow.workspace_id = flow_version.workspace_id\n                 WHERE flow_version.path = $1 AND flow_version.workspace_id = $2\n                 ORDER BY flow_version.created_at DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "created_by",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "extra_perms",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "47167e9852f0c825311a856890a36fbc791da01f422682ecebbd46ea3a074c18"
+}

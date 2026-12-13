@@ -485,6 +485,43 @@ fn validate_file_path_chars(value: &str, field: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Job-dir entries the sandboxed install steps write into (galaxy's install roots, its
+/// staging dirs, the jails' disk-backed `/tmp`). The run sandbox mounts file targets from
+/// the job dir after those steps, so a target is kept out of them.
+const INSTALL_DIRS: &[&str] = &["roles", "ansible_collections", "jail_tmp"];
+const INSTALL_DIR_PREFIX: &str = ".wm-";
+
+/// The install dir that `path`, relative to the job dir, lies in, if any.
+pub fn install_dir_of(path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = vec![];
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    parts
+        .first()
+        .filter(|first| INSTALL_DIRS.contains(*first) || first.starts_with(INSTALL_DIR_PREFIX))
+        .map(|first| first.to_string())
+}
+
+/// A file `target` or inventory `name` the worker writes in the job dir and binds into the
+/// run sandbox, so it must stay out of the install dirs. Without the sandbox the playbook
+/// reads the job dir directly, and a target there (a local role under `roles/`) is the
+/// user's own; the worker applies this check only where the run is sandboxed.
+pub fn check_file_target_install_dir(value: &str, field: &str) -> anyhow::Result<()> {
+    if let Some(dir) = install_dir_of(value) {
+        return Err(anyhow!(
+            "Invalid {field} {value:?}: `{dir}/` is reserved for the roles and collections install, place the file outside it"
+        ));
+    }
+    Ok(())
+}
+
 pub fn parse_ansible_reqs(
     inner_content: &str,
 ) -> anyhow::Result<(String, Option<AnsibleRequirements>, String)> {
@@ -683,6 +720,34 @@ fn extract_delegate_to_git_repo_details(value: &Yaml) -> Option<DelegateToGitRep
     return None;
 }
 
+/// A clone `target` must name a plain subdirectory of the job directory. Reject an empty or
+/// `.`-only target (which would resolve to the job directory itself) and any `.git` path
+/// component (any case), which would give the cloned subtree the shape of a git directory. The
+/// worker re-checks this before each clone, so parsing and execution agree on what is allowed.
+fn validate_git_repo_target(target: &str) -> anyhow::Result<()> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("git repo `target` must not be empty"));
+    }
+    let mut has_normal = false;
+    for component in std::path::Path::new(trimmed).components() {
+        if let std::path::Component::Normal(c) = component {
+            has_normal = true;
+            if c.to_string_lossy().eq_ignore_ascii_case(".git") {
+                return Err(anyhow!(
+                    "git repo `target` `{target}` must not contain a `.git` path component"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(anyhow!(
+            "git repo `target` `{target}` must name a subdirectory of the job directory"
+        ));
+    }
+    Ok(())
+}
+
 fn parse_git_repo(r: &Yaml) -> anyhow::Result<GitRepo> {
     let Yaml::Hash(repo) = r else {
         return Err(anyhow!("Should be a Map"));
@@ -701,6 +766,7 @@ fn parse_git_repo(r: &Yaml) -> anyhow::Result<GitRepo> {
         .ok_or(anyhow!(
             "Expected `target` field (target directory for cloning the repo)"
         ))?;
+    validate_git_repo_target(&target_path)?;
 
     let branch = repo
         .get(&Yaml::String("branch".to_string()))
@@ -986,6 +1052,61 @@ mod tests {
         ] {
             assert!(parse_ansible_reqs(&script(section)).is_ok(), "{section}");
         }
+    }
+
+    #[test]
+    fn file_target_in_an_install_dir_is_rejected() {
+        let script = |section: &str| format!("---\n{section}\n---\n- hosts: all\n");
+        for target in [
+            "roles/x",
+            "./roles/x/vars/main.yml",
+            "a/../ansible_collections/ns/c/f",
+            "ansible_collections",
+            "jail_tmp/f",
+            ".wm-galaxy-1/f",
+        ] {
+            assert!(
+                check_file_target_install_dir(target, "target").is_err(),
+                "{target}"
+            );
+            // Refused only where the run is sandboxed, which the parser does not know.
+            let files = format!("files:\n  - variable: u/a/b\n    target: {target}");
+            assert!(parse_ansible_reqs(&script(&files)).is_ok(), "{target}");
+        }
+        for target in [
+            "roles.yml",
+            "my_roles/x",
+            "conf/roles/x",
+            "ansible_collections.ini",
+        ] {
+            assert!(
+                check_file_target_install_dir(target, "target").is_ok(),
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_repo_target_must_be_a_plain_subdirectory() {
+        for target in [
+            ".git",
+            "a/.git",
+            "a/.GIT/b",
+            "sub/.git/hooks",
+            "",
+            ".",
+            "./",
+        ] {
+            assert!(validate_git_repo_target(target).is_err(), "{target:?}");
+        }
+        for target in ["repo", "a/b", "my.gitignore", ".github/x", "a/gitdir"] {
+            assert!(validate_git_repo_target(target).is_ok(), "{target:?}");
+        }
+        let script = |target: &str| {
+            format!("---\ngit_repos:\n  - url: https://example.com/r.git\n    target: '{target}'\n---\n- hosts: all\n")
+        };
+        assert!(parse_ansible_reqs(&script(".git")).is_err());
+        assert!(parse_ansible_reqs(&script("repo")).is_ok());
     }
 
     #[test]

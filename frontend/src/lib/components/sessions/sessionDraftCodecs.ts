@@ -5,6 +5,7 @@ import { applyDraftToRuntimeRawApp, runtimeRawAppToDraft, type RawAppDraft } fro
 import type { RawAppRuntimeValue } from './sessionRuntime.svelte'
 import type { StateStore } from '$lib/utils'
 import type { DraftSyncCodec } from './useUserDraftSync.svelte'
+import { SCRIPT_SETTINGS_KEYS } from '$lib/components/copilot/chat/global/itemSettingsKeys'
 
 // Outbound debounce, uniform across kinds (script was previously immediate;
 // unified to 150ms so a typing burst coalesces into one persist like flow/raw_app).
@@ -31,7 +32,9 @@ export function makeFlowCodec(
 				value: incoming.value,
 				schema: incoming.schema ?? current.schema,
 				summary: incoming.summary ?? current.summary,
-				description: incoming.description ?? current.description
+				description: incoming.description ?? current.description,
+				tag: incoming.tag,
+				labels: incoming.labels
 			}
 			// stateStore is keyed by module_id; after an AI write the set of
 			// module ids may differ, so rebuild the UI state. This wipes per-module
@@ -68,7 +71,8 @@ export function makeScriptCodec(
 				content: d.content ?? '',
 				summary: d.summary,
 				language: d.language,
-				draft_path: d.draft_path
+				draft_path: d.draft_path,
+				settings: SCRIPT_SETTINGS_KEYS.map((key) => d[key])
 			}),
 		debounceMs: DEBOUNCE_MS,
 		applyDraftToStore(incoming) {
@@ -78,6 +82,8 @@ export function makeScriptCodec(
 			script.content = incoming.content
 			if (incoming.language) script.language = incoming.language
 			if (incoming.summary !== undefined) script.summary = incoming.summary
+			const settings = script as Record<string, unknown>
+			for (const key of SCRIPT_SETTINGS_KEYS) settings[key] = incoming[key]
 		},
 		storeToDraft(current) {
 			const script = store.val

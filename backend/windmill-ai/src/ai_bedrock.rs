@@ -217,6 +217,19 @@ pub struct BedrockClient {
     client: BedrockRuntimeClient,
 }
 
+/// A Bedrock resource with neither an API key nor an access key pair authenticates with the
+/// server's own AWS credentials, which a cloud-hosted instance does not lend to workspaces.
+pub(crate) fn require_own_aws_credentials_off_cloud() -> Result<(), Error> {
+    if *windmill_common::worker::CLOUD_HOSTED {
+        return Err(Error::BadRequest(
+            "This AWS Bedrock resource has no credentials of its own (API key, or access key ID \
+             and secret access key). Add them to the resource to use it."
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl BedrockClient {
     pub async fn from_bearer_token(bearer_token: String, region: &str) -> Result<Self, Error> {
         let config = aws_sdk_bedrockruntime::config::Builder::new()
@@ -252,6 +265,7 @@ impl BedrockClient {
     }
 
     pub async fn from_env(region: &str) -> Result<Self, Error> {
+        require_own_aws_credentials_off_cloud()?;
         let config = get_aws_sdk_config().await;
 
         // Verify that credentials are actually available

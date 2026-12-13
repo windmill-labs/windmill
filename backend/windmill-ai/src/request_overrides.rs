@@ -126,6 +126,23 @@ pub fn apply_request_overrides_to_proxied_body(
         .map_err(|e| Error::internal_err(format!("Failed to serialize request body: {e}")))
 }
 
+/// The effort levels each entry translates, which are the levels the chat offers for its models.
+/// An entry without a `reasoning` patch maps to `None` rather than being left out: a model's own
+/// entry hides the `*` one, so its levels are not `*`'s.
+pub fn reasoning_levels(overrides: &RequestOverrides) -> HashMap<String, Option<Vec<String>>> {
+    overrides
+        .iter()
+        .map(|(model, entry)| {
+            let levels = entry.reasoning.as_ref().map(|levels| {
+                let mut levels: Vec<String> = levels.keys().cloned().collect();
+                levels.sort();
+                levels
+            });
+            (model.clone(), levels)
+        })
+        .collect()
+}
+
 fn merge_patch(target: &mut Map<String, Value>, patch: &Map<String, Value>) {
     for (key, value) in patch {
         match value {
@@ -253,5 +270,18 @@ mod tests {
         assert_eq!(serde_json::from_slice::<Value>(&chat).unwrap()["top_k"], 20);
         assert!(proxied(&http::Method::POST, "embeddings").is_none());
         assert!(proxied(&http::Method::GET, "models").is_none());
+    }
+
+    #[test]
+    fn an_entry_without_reasoning_lists_no_levels() {
+        let levels = reasoning_levels(&overrides(json!({
+            "*": { "reasoning": { "high": {}, "none": {}, "low": {} } },
+            "qwen": { "body": { "top_k": 20 } }
+        })));
+        assert_eq!(
+            levels["*"].as_deref(),
+            Some(&["high", "low", "none"].map(String::from)[..])
+        );
+        assert_eq!(levels["qwen"], None);
     }
 }

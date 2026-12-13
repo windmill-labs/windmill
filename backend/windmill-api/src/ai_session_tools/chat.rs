@@ -42,6 +42,7 @@ struct ToolResponse {
 
 async fn call_tool(
     authed: ApiAuthed,
+    Extension(db): Extension<windmill_common::DB>,
     Extension(BaseInternalUrl(base_internal_url)): Extension<BaseInternalUrl>,
     Path((w_id, name)): Path<(String, String)>,
     Json(call): Json<ToolCall>,
@@ -53,7 +54,7 @@ async fn call_tool(
             "The AI session tools are only reachable with an unscoped user token".to_string(),
         ));
     }
-    let mut ctx = Ctx::new(&authed, &w_id, &base_internal_url, SessionAccess::Full);
+    let mut ctx = Ctx::new(&authed, &db, &w_id, &base_internal_url, SessionAccess::Full);
     ctx.surface = Surface::Chat;
     ctx.chat = Some(&call.context);
     let outcome =

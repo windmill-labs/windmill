@@ -16,6 +16,7 @@ pub mod request_overrides;
 pub mod retry;
 pub mod sse;
 pub mod types;
+pub mod usage;
 pub mod utils;
 pub mod vertex_workload_identity;
 pub mod web_search;

@@ -9,11 +9,21 @@
 		kind: FavoriteKind
 		summary?: string
 		workspaceId?: string
+		/** An app's icon, drawn by the favorites entry that starring adds. */
+		icon?: unknown
 		size?: number
 		class?: string
 	}
 
-	let { path, kind, workspaceId, summary, size = 16, class: className = 'p-1' }: Props = $props()
+	let {
+		path,
+		kind,
+		workspaceId,
+		summary,
+		icon,
+		size = 16,
+		class: className = 'p-1'
+	}: Props = $props()
 
 	let buttonHover = $state(false)
 	let starred = $derived(favoriteManager.isStarred(path, kind))
@@ -21,7 +31,7 @@
 	async function onClick() {
 		buttonHover = false
 		if (starred) favoriteManager.unstar(path, kind, workspaceId)
-		else favoriteManager.star(path, kind, workspaceId, summary)
+		else favoriteManager.star(path, kind, workspaceId, summary, icon)
 	}
 </script>
 

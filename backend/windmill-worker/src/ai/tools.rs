@@ -954,6 +954,24 @@ async fn enqueue_windmill_tool(
         )
     };
 
+    // A tool running as another identity than the agent takes from it only what the agent's
+    // identity may choose, as a flow step does.
+    if permissioned_as != ctx.job.permissioned_as {
+        let log;
+        (tool_call_args, log) = windmill_queue::schedule::args_chosen_by(
+            &mut *ctx.db.acquire().await?,
+            &ctx.job.workspace_id,
+            &ctx.job.permissioned_as,
+            &permissioned_as,
+            &format!("Tool `{}`", tool_call.function.name),
+            tool_call_args,
+        )
+        .await?;
+        if let Some(log) = log {
+            append_logs(&ctx.job.id, &ctx.job.workspace_id, log, ctx.conn).await;
+        }
+    }
+
     let push_args = PushArgs { args: &tool_call_args, extra: None };
 
     // The agent's tag stands in for the flow's, as a sub-flow's does for its own steps.

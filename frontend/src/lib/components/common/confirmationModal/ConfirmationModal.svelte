@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { classNames } from '$lib/utils'
+	import { classNames, type IconType } from '$lib/utils'
 	import ConditionalPortal from '$lib/components/common/drawer/ConditionalPortal.svelte'
 	import {
 		getOverlayHost,
@@ -38,6 +38,8 @@
 		/** A third way out, drawn between Cancel and the confirm button. */
 		extraAction?: Snippet
 		cancelVariant?: 'default' | 'subtle'
+		/** Drawn before the confirm button's label. */
+		confirmIcon?: IconType
 		children?: Snippet
 		onConfirmed?: () => void | Promise<void>
 		onCanceled?: () => void
@@ -59,6 +61,7 @@
 		hideCancel = false,
 		extraAction,
 		cancelVariant = 'default',
+		confirmIcon,
 		children,
 		onConfirmed,
 		onCanceled
@@ -236,6 +239,7 @@
 								shortCut={{ Icon: CornerDownLeft, hide: !keyListen, withoutModifier: true }}
 								variant="accent"
 								destructive={type === 'danger'}
+								startIcon={confirmIcon && !loading ? { icon: confirmIcon } : undefined}
 							>
 								{#if loading}
 									<Loader2 class="animate-spin" />

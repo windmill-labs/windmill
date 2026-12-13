@@ -11,7 +11,10 @@
 //! computed at authentication from the role, never from `usr.operator` alone: every gate fast-paths
 //! on it, so a stale flag would let a restricted member through.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use quick_cache::sync::Cache;
 use serde::{Deserialize, Serialize};
@@ -25,6 +28,104 @@ use crate::{
 
 pub const DEVELOPER_ROLE: &str = "developer";
 pub const OPERATOR_ROLE: &str = "operator";
+
+/// What a role without `code` may do with the Hub scripts of one integration. `Write` implies
+/// `Read`: `Read` allows only the scripts an approver marked read-only. `None` excludes an
+/// integration under a [`HUB_DEFAULT_KEY`] default. See [`crate::jobs::check_can_name_runnable`].
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum HubAccess {
+    None,
+    Read,
+    Write,
+}
+
+/// Hub integrations, lowercased, whose approved scripts a role without `code` may name.
+pub type HubAccessList = BTreeMap<String, HubAccess>;
+
+/// The key of a list's level for every integration it does not name, those the Hub adds later
+/// included. A list without it allows nothing else.
+pub const HUB_DEFAULT_KEY: &str = "*";
+
+/// What members of a role without `code` may use from the Hub: `"all"`, every integration at
+/// `write` (those the Hub adds later included), or a list. A role with none set allows nothing,
+/// so a role definition that predates the setting stays closed. See
+/// [`EffectiveRole::hub_allowance`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HubAllowance {
+    All,
+    List(HubAccessList),
+}
+
+impl HubAllowance {
+    pub const NOTHING: Self = Self::List(BTreeMap::new());
+
+    pub fn get(&self, integration: &str) -> Option<HubAccess> {
+        match self {
+            Self::All => Some(HubAccess::Write),
+            Self::List(l) => l
+                .get(integration)
+                .or_else(|| l.get(HUB_DEFAULT_KEY))
+                .copied(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::List(l) if l.values().all(|a| *a == HubAccess::None))
+    }
+
+    /// Whether a Hub script of integration `app` is allowed, approval aside: the rule
+    /// [`crate::jobs::HubNaming::check`] enforces at save. A script the Hub does not flag
+    /// read-only can write.
+    pub fn allows(&self, app: &str, read_only: bool) -> bool {
+        match self.get(&app.to_lowercase()) {
+            Some(HubAccess::Write) => true,
+            Some(HubAccess::Read) => read_only,
+            _ => false,
+        }
+    }
+}
+
+impl Serialize for HubAllowance {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::All => s.serialize_str("all"),
+            Self::List(l) => l.serialize(s),
+        }
+    }
+}
+
+/// A list is read lowercased, since the Hub holds both `Slack` and `slack`. `/` is refused: it is
+/// reserved for per-script keys, `<integration>/<ask_id>`.
+impl<'de> Deserialize<'de> for HubAllowance {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Tag(String),
+            List(BTreeMap<String, HubAccess>),
+        }
+        use serde::de::Error as _;
+        match Raw::deserialize(d)? {
+            Raw::Tag(t) if t == "all" => Ok(Self::All),
+            Raw::Tag(t) => Err(D::Error::custom(format!(
+                "invalid Hub access `{t}`: expected \"all\" or a list"
+            ))),
+            Raw::List(raw) => {
+                let mut out = HubAccessList::new();
+                for (k, v) in raw {
+                    if k.is_empty() || k.contains('/') || out.insert(k.to_lowercase(), v).is_some()
+                    {
+                        return Err(D::Error::custom(format!(
+                            "invalid or repeated Hub integration `{k}`"
+                        )));
+                    }
+                }
+                Ok(Self::List(out))
+            }
+        }
+    }
+}
 
 /// How much of a kind of runnable a role may author.
 #[derive(
@@ -89,8 +190,8 @@ pub struct RoleCapabilities {
     /// Author scripts and run code of one's own on a worker: script previews, dependency jobs,
     /// dynamic selects, resolving a job's code, data table migrations. `Full` flows or apps
     /// require it, since both carry inline code. Previews also need `run`. Also required to name
-    /// a Hub script or flow at run time (preset handlers excepted), see
-    /// [`crate::jobs::check_can_name_runnable`].
+    /// a Hub script or flow at run time (preset handlers excepted, and the Hub scripts
+    /// [`EffectiveRole::hub_allowance`] allows), see [`crate::jobs::check_can_name_runnable`].
     pub code: bool,
     pub flows: AuthorLevel,
     pub apps: AuthorLevel,
@@ -166,6 +267,15 @@ impl RoleCapabilities {
     /// Composing counts: there is no half-author.
     pub fn is_author(&self) -> bool {
         self.code || self.flows != AuthorLevel::None || self.apps != AuthorLevel::None
+    }
+
+    /// Whether the role chooses scripts anywhere: composing, or picking schedule and trigger
+    /// handlers. Only there does a role without `code` get Hub scripts.
+    pub fn picks_scripts(&self) -> bool {
+        self.flows != AuthorLevel::None
+            || self.apps != AuthorLevel::None
+            || self.manage_schedules
+            || self.manage_triggers
     }
 
     pub fn has_manage(&self, kind: crate::workspaces::ManageKind) -> bool {
@@ -440,6 +550,9 @@ pub struct RoleDefinition {
     /// Unset falls through to the layer below.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpRoleSetting>,
+    /// What its members may use from the Hub. Unset falls through to the layer below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub: Option<HubAllowance>,
 }
 
 impl RoleDefinition {
@@ -460,6 +573,9 @@ pub struct RoleOverride {
     /// Unset falls through to the layer below.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpRoleSetting>,
+    /// What its members may use from the Hub. Unset falls through to the layer below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub: Option<HubAllowance>,
 }
 
 pub type RoleOverrides = HashMap<String, RoleOverride>;
@@ -479,6 +595,9 @@ pub struct EffectiveRole {
     pub capabilities: RoleCapabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpRoleSetting>,
+    /// The role's own Hub list, from the workspace or the instance. See [`Self::hub_allowance`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub: Option<HubAllowance>,
     pub source: RoleSource,
     /// Whether the workspace overrides this role.
     pub overridden: bool,
@@ -488,6 +607,16 @@ impl EffectiveRole {
     /// The role's MCP setting when it limits anything.
     pub fn mcp_limit(&self) -> Option<&McpRoleSetting> {
         self.mcp.as_ref().filter(|m| m.limits())
+    }
+
+    /// What its members may use from the Hub while the role lacks `code`: what it sets, and
+    /// nothing unless the role picks scripts, so a setting never applies where the role settings
+    /// do not show it.
+    pub fn hub_allowance(&self) -> HubAllowance {
+        match &self.hub {
+            Some(hub) if self.capabilities.picks_scripts() => hub.clone(),
+            _ => HubAllowance::NOTHING,
+        }
     }
 }
 
@@ -519,12 +648,14 @@ pub fn default_instance_roles() -> Vec<RoleDefinition> {
             label: Some("Developer".to_string()),
             capabilities: RoleCapabilitiesPatch::default(),
             mcp: None,
+            hub: None,
         },
         RoleDefinition {
             name: OPERATOR_ROLE.to_string(),
             label: Some("Operator".to_string()),
             capabilities: RoleCapabilitiesPatch::default(),
             mcp: None,
+            hub: None,
         },
     ]
 }
@@ -594,6 +725,10 @@ pub fn effective_roles(
                 .and_then(|o| o.mcp.as_ref())
                 .or(def.mcp.as_ref())
                 .cloned(),
+            hub: ovr
+                .and_then(|o| o.hub.as_ref())
+                .or(def.hub.as_ref())
+                .cloned(),
             source: RoleSource::Instance,
             overridden: ovr.is_some(),
         });
@@ -611,6 +746,7 @@ pub fn effective_roles(
                 label: o.label.clone().unwrap_or_else(|| name.clone()),
                 capabilities: caps,
                 mcp: o.mcp.clone(),
+                hub: o.hub.clone(),
                 source: RoleSource::Workspace,
                 overridden: true,
             });
@@ -817,14 +953,6 @@ pub async fn workspace_roles_on(
     Ok(roles)
 }
 
-pub async fn find_role(db: &DB, workspace_id: &str, name: &str) -> Result<Option<EffectiveRole>> {
-    Ok(workspace_roles(db, workspace_id)
-        .await?
-        .iter()
-        .find(|r| r.name == name)
-        .cloned())
-}
-
 /// Capabilities of role `name` in `workspace_id`; [`RoleCapabilities::NONE`] for a name no longer
 /// defined, so a deleted role fails closed.
 pub async fn role_capabilities_by_name(
@@ -832,10 +960,11 @@ pub async fn role_capabilities_by_name(
     workspace_id: &str,
     name: &str,
 ) -> Result<RoleCapabilities> {
-    Ok(find_role(db, workspace_id, name)
+    Ok(workspace_roles(db, workspace_id)
         .await?
-        .map(|r| r.capabilities)
-        .unwrap_or(RoleCapabilities::NONE))
+        .iter()
+        .find(|r| r.name == name)
+        .map_or(RoleCapabilities::NONE, |r| r.capabilities))
 }
 
 /// Whether a member holding the role of this `usr` row is restricted: what authentication puts in
@@ -912,6 +1041,24 @@ pub async fn caller_capabilities<A: Authable + ?Sized>(
         Some(role) => role_capabilities_by_name(db, workspace_id, &role).await,
         None => Ok(RoleCapabilities::NONE),
     }
+}
+
+/// What the caller may use from the Hub in `workspace_id`, read for a caller whose role lacks
+/// `code`. A caller with no membership, or whose role is no longer defined, gets nothing. Reads the
+/// role caches, so call it before opening a transaction, as [`workspace_roles`] says.
+pub async fn caller_hub_allowance<A: Authable + ?Sized>(
+    db: &DB,
+    workspace_id: &str,
+    authed: &A,
+) -> Result<HubAllowance> {
+    let Some(name) = member_role(db, workspace_id, authed.username()).await? else {
+        return Ok(HubAllowance::NOTHING);
+    };
+    Ok(workspace_roles(db, workspace_id)
+        .await?
+        .iter()
+        .find(|r| r.name == name)
+        .map_or(HubAllowance::NOTHING, |r| r.hub_allowance()))
 }
 
 /// The MCP setting limiting the caller in `workspace_id`, `None` when nothing does. An error means
@@ -1303,6 +1450,42 @@ mod tests {
         assert!(!op.capabilities.visibility.workers);
         assert!(op.capabilities.visibility.folders);
         assert!(op.capabilities.is_author());
+    }
+
+    #[test]
+    fn a_workspace_hub_list_replaces_the_instances() {
+        let instance: Vec<RoleDefinition> = serde_json::from_value(serde_json::json!([
+            {"name": "builder", "capabilities": {"flows": "compose"}, "hub": {"Slack": "read"}},
+        ]))
+        .unwrap();
+        assert_eq!(
+            instance[0].hub.as_ref().unwrap().get("slack"),
+            Some(HubAccess::Read)
+        );
+        let overrides: RoleOverrides =
+            serde_json::from_value(serde_json::json!({"builder": {"hub": {}}})).unwrap();
+        let roles = effective_roles(&instance, &overrides).unwrap();
+        assert_eq!(roles[0].hub_allowance(), HubAllowance::NOTHING);
+        let all: RoleOverride = serde_json::from_value(serde_json::json!({"hub": "all"})).unwrap();
+        assert_eq!(all.hub, Some(HubAllowance::All));
+        let default: HubAllowance =
+            serde_json::from_value(serde_json::json!({"*": "read", "Stripe": "none"})).unwrap();
+        assert_eq!(default.get("slack"), Some(HubAccess::Read));
+        assert_eq!(default.get("stripe"), Some(HubAccess::None));
+        assert!(!default.is_empty());
+        let closed: HubAllowance =
+            serde_json::from_value(serde_json::json!({"*": "none"})).unwrap();
+        assert!(closed.is_empty());
+        for bad in [
+            serde_json::json!({"slack/12": "read"}),
+            serde_json::json!({"": "read"}),
+            serde_json::json!({"Slack": "read", "slack": "write"}),
+            serde_json::json!({"slack": "never"}),
+            serde_json::json!("every"),
+        ] {
+            let o = serde_json::from_value::<RoleOverride>(serde_json::json!({"hub": bad}));
+            assert!(o.is_err(), "{bad}");
+        }
     }
 
     #[test]

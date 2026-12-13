@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { devServerPort } from '$lib/itemPath'
 	import { emptySchema, sendUserToast, type StateStore } from '$lib/utils'
 	import { Pane, Splitpanes } from 'svelte-splitpanes'
 	import { onDestroy, onMount, setContext, untrack } from 'svelte'
@@ -173,7 +174,7 @@
 	})
 
 	function connectWs() {
-		const port = searchParams?.get('port') || '3001'
+		const port = devServerPort(searchParams?.get('port'), '3001')
 		try {
 			const socket = new WebSocket(`ws://localhost:${port}/ws`)
 

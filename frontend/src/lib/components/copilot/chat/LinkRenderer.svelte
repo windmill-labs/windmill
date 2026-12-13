@@ -2,7 +2,7 @@
 	import type { Snippet } from 'svelte'
 	import { ExternalLink, PanelRight } from 'lucide-svelte'
 	import { Button } from '$lib/components/common'
-	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
+	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import {
 		hasToolDisplayActionHandler,
@@ -10,6 +10,7 @@
 	} from './createdResourceActions.svelte'
 	import {
 		workspaceItemAction,
+		workspaceItemRegistry,
 		type WindmillItemKind,
 		type WorkspaceItemTargetKind
 	} from './workspaceItems.svelte'
@@ -22,6 +23,7 @@
 		'data-wm-path'?: string
 		'data-wm-target-kind'?: WorkspaceItemTargetKind
 		'data-wm-raw-app'?: string
+		'data-wm-workspace'?: string
 		title?: string
 	}
 	let {
@@ -31,8 +33,13 @@
 		'data-wm-path': wmPath,
 		'data-wm-target-kind': wmTargetKind,
 		'data-wm-raw-app': wmRawApp,
+		'data-wm-workspace': wmWorkspace,
 		title
 	}: Props = $props()
+
+	const wmIcon = $derived(
+		wmWorkspace && wmPath ? workspaceItemRegistry.resolve(wmWorkspace, wmPath)?.icon : undefined
+	)
 
 	// The session tabs ride with the sessions page, so a surface can render this pill with nothing
 	// able to open one.
@@ -70,7 +77,7 @@
 		class="inline-flex items-baseline gap-1 px-1 rounded hover:bg-surface-hover text-primary no-underline font-mono align-baseline"
 	>
 		<span class="inline-flex self-center shrink-0">
-			<RowIcon kind={wmKind!} size={12} />
+			<ItemIcon kind={wmKind!} path={wmPath} icon={wmIcon} workspace={wmWorkspace} size={12} />
 		</span>
 		{@render children?.()}
 	</a>

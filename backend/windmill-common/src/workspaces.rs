@@ -10,6 +10,7 @@ use crate::{
     db::Authable,
     error::{self, to_anyhow, Error, Result},
     get_database_url,
+    pg_params::typed,
     roles::{caller_capabilities, AuthorLevel, RoleCapabilities},
     secret_backend::{get_secret_value, resolves_externally},
     utils::{get_custom_pg_instance_password, get_custom_pg_instance_replication_password},
@@ -263,6 +264,18 @@ pub fn parse_fork_branch(branch: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((base, suffix))
+}
+
+/// The branch a fork or dev workspace deploys to when not in promotion mode: a dev
+/// workspace's environment-label branch, else `wm-fork/<base>/<suffix>`, where a
+/// generated fork drops its `wm-fork-` id prefix. Must agree with the hub script's
+/// `forkBranchName`, which pushes the branch this names.
+pub fn fork_deploy_branch(w_id: &str, base: &str, dev_workspace_label: Option<&str>) -> String {
+    if let Some(label) = dev_workspace_label {
+        return dev_workspace_branch(Some(label));
+    }
+    let suffix = w_id.strip_prefix(WM_FORK_PREFIX).unwrap_or(w_id);
+    format!("wm-fork/{base}/{suffix}")
 }
 
 /// Workspace ids that could own a fork branch with this suffix: a generated fork
@@ -3845,10 +3858,10 @@ async fn inspect_fork_catalog(
         schemas: Vec<String>,
     ) -> std::result::Result<Vec<String>, tokio_postgres::Error> {
         client
-            .query(
+            .query_typed(
                 "SELECT schema_name::text FROM information_schema.schemata
                  WHERE schema_name = ANY($1)",
-                &[&schemas],
+                &[typed(&schemas)],
             )
             .await
             .map(|rows| rows.iter().map(|r| r.get::<_, String>(0)).collect())
@@ -3877,7 +3890,7 @@ async fn inspect_fork_catalog(
            WHERE v.end_snapshot IS NULL"#,
         ms = metadata_schema.replace('"', "\"\"")
     );
-    let view_rows = client.query(&q, &[]).await;
+    let view_rows = client.query_typed(&q, &[]).await;
     // Live TABLES in the fork's namespace, same name shape as the views — the defer list is
     // filtered against them: `CREATE VIEW IF NOT EXISTS` silently yields to an existing
     // table, so emitting a defer view over one would leave reads on the fork table while
@@ -3891,7 +3904,7 @@ async fn inspect_fork_catalog(
            WHERE t.end_snapshot IS NULL"#,
         ms = metadata_schema.replace('"', "\"\"")
     );
-    let table_rows = client.query(&qt, &[]).await;
+    let table_rows = client.query_typed(&qt, &[]).await;
     drop(client);
     let _ = crate::shutdown_pg_connection(join_handle).await;
 
@@ -4474,6 +4487,22 @@ mod tests {
         assert_eq!(parse_fork_branch("wm-fork/main/"), None);
         assert_eq!(parse_fork_branch("wm-fork//abc"), None);
         assert_eq!(parse_fork_branch("wm_deploy/main/abc"), None);
+    }
+
+    #[test]
+    fn test_fork_deploy_branch_round_trips() {
+        let b = fork_deploy_branch("wm-fork-abc", "release/v2", None);
+        assert_eq!(b, "wm-fork/release/v2/abc");
+        assert_eq!(parse_fork_branch(&b), Some(("release/v2", "abc")));
+        assert_eq!(
+            fork_deploy_branch("mydev", "main", None),
+            "wm-fork/main/mydev"
+        );
+        assert_eq!(
+            fork_deploy_branch("mydev", "main", Some("staging")),
+            "staging"
+        );
+        assert_eq!(fork_deploy_branch("mydev", "main", Some("")), "dev");
     }
 
     #[test]

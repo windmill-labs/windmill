@@ -229,3 +229,40 @@ async fn test_folder_acl_draft_routes_follow_token_path_scope(
     assert_eq!(paths, ["f/allowed/s"]);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_reserved_folder_names_admin_only(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace/folders",
+        server.addr.port()
+    );
+
+    for name in windmill_common::RESERVED_FOLDER_NAMES {
+        let resp = client()
+            .post(format!("{base}/create"))
+            .header("Authorization", "Bearer SECRET_TOKEN_2")
+            .json(&json!({ "name": name }))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), 400, "non-admin creating {name}");
+        assert!(resp.text().await?.contains("reserved"));
+    }
+    for name in ["slack_bot_2", "my_app_themes", "teams"] {
+        let resp = client()
+            .post(format!("{base}/create"))
+            .header("Authorization", "Bearer SECRET_TOKEN_2")
+            .json(&json!({ "name": name }))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), 200, "non-admin creating {name}");
+    }
+
+    let resp = authed(client().post(format!("{base}/create")))
+        .json(&json!({ "name": "slack_bot" }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200, "admin: {}", resp.text().await?);
+    Ok(())
+}

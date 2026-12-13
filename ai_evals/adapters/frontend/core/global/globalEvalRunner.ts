@@ -227,6 +227,7 @@ export async function runGlobalEval(
             options.profile.operatorSettings as OperatorSettings,
           )
         : FULL_CAPABILITIES,
+      hub: options.profile.hub,
     });
   // A session whose role builds nothing is held in Use, as the chat manager holds it: the
   // read-only toolset, and the session section that names the role as the reason.

@@ -2,7 +2,8 @@
 //
 // The inbound (draft → editor) and outbound (editor → draft) effects compare
 // this signature to skip no-op work. It MUST include every top-level field the
-// editor can change on its own — `summary`, `description`, and the path —
+// editor can change on its own — `summary`, `description`, the path, and the
+// settings stored beside the value (`tag`, `labels`) —
 // otherwise a change to only that field produces an identical signature and
 // never propagates or persists. The Path widget writes a rename into
 // `draft_path` (FlowBuilder mirrors the typed path there while the flow is
@@ -15,6 +16,8 @@ export function flowDraftSig(x: {
 	description?: unknown
 	path?: unknown
 	draft_path?: unknown
+	tag?: unknown
+	labels?: unknown
 }): string {
 	return JSON.stringify({
 		value: x.value,
@@ -22,6 +25,8 @@ export function flowDraftSig(x: {
 		summary: x.summary,
 		description: x.description,
 		path: x.path,
-		draft_path: x.draft_path
+		draft_path: x.draft_path,
+		tag: x.tag,
+		labels: x.labels
 	})
 }

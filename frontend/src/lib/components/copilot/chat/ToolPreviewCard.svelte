@@ -1,7 +1,9 @@
 <script lang="ts">
 	import { Eye, Pen } from 'lucide-svelte'
 	import { Button } from '$lib/components/common'
-	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
+	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { workspaceItemRegistry } from './workspaceItems.svelte'
 	import type { IconType } from '$lib/utils'
 	import { runToolDisplayAction } from './createdResourceActions.svelte'
 	import { openItemPreviewAction, type PreviewCardKind } from './shared'
@@ -28,6 +30,13 @@
 	let { card, onOpen, title, kindIcon = true, mode = 'edit', href }: Props = $props()
 
 	const kindLabel = $derived(card.kind === 'raw_app' ? 'app' : card.kind)
+	const operatingWorkspace = useOperatingWorkspace()
+	// The deployed app's icon, once the chat has loaded the workspace's items.
+	const appIcon = $derived(
+		card.kind === 'raw_app' && $operatingWorkspace
+			? workspaceItemRegistry.resolve($operatingWorkspace, card.path)?.icon
+			: undefined
+	)
 
 	let opening = $state(false)
 	async function open() {
@@ -73,7 +82,16 @@
 		open()
 	}}
 	startIcon={kindIcon
-		? { icon: RowIcon as unknown as IconType, props: { kind: card.kind, size: 12 } }
+		? {
+				icon: ItemIcon as unknown as IconType,
+				props: {
+					kind: card.kind,
+					path: card.path,
+					icon: appIcon,
+					workspace: $operatingWorkspace,
+					size: 12
+				}
+			}
 		: undefined}
 	endIcon={{ icon: mode === 'view' ? Eye : Pen }}
 	wrapperClasses="shrink-0"

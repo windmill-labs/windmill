@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Alert, Badge, Button, Drawer, DrawerContent } from '$lib/components/common'
 	import WorkspaceDeployLayout from '$lib/components/WorkspaceDeployLayout.svelte'
+	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
 	import SchemaForm from '$lib/components/SchemaForm.svelte'
 	import Tooltip from '$lib/components/Tooltip.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
@@ -334,6 +335,7 @@
 		<div>
 			<WorkspaceDeployLayout
 				items={s.items.map(asLayoutItem)}
+				iconWorkspace={s.workspace}
 				isAgent={(i) => i.agent === true}
 				nested
 				folderDetail={subProjectNote}
@@ -1261,7 +1263,21 @@
 													{:else if u.kind === 'agent'}
 														<Bot size={14} class="shrink-0 text-hint" />
 													{:else}
-														<LayoutDashboard size={14} class="shrink-0 text-hint" />
+														<ItemIcon
+															kind="app"
+															path={u.itemPath}
+															icon={s.items.find(
+																(i) =>
+																	i.path === u.itemPath &&
+																	(i.kind === 'app' || i.kind === 'raw_app')
+															)?.icon}
+															workspace={s.workspace}
+															size={14}
+														>
+															{#snippet fallback()}
+																<LayoutDashboard size={14} class="shrink-0 text-hint" />
+															{/snippet}
+														</ItemIcon>
 													{/if}
 													<span class="break-all font-mono text-primary">{u.label}</span>
 													<span

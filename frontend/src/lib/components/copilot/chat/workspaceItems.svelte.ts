@@ -18,6 +18,7 @@ import {
 	WebsocketTriggerService
 } from '$lib/gen'
 import { itemHref as offboardingItemHref } from '$lib/components/offboarding-utils'
+import { asAppIcon, type AppIcon } from '$lib/components/apps/appIcon'
 import { findAndReplace } from 'mdast-util-find-and-replace'
 import { visit } from 'unist-util-visit'
 import type { Root, InlineCode, Link } from 'mdast'
@@ -53,6 +54,8 @@ export interface WorkspaceItemEntry {
 	/** Apps only. Both kinds share the `app` kind and the same `/apps/get/<path>` route,
 	 * so this flag is all that tells them apart downstream. */
 	rawApp?: boolean
+	/** A deployed app's icon, as the app list returns it. */
+	icon?: AppIcon
 	/** Scripts, flows and apps that exist only as the viewer's draft: no deployed version,
 	 * so only their editor can open them. */
 	draftOnly?: boolean
@@ -127,6 +130,7 @@ function draftEditHref(entry: WorkspaceItemEntry): string | undefined {
 
 type WorkspaceItemListResult = Array<{
 	path: string
+	icon?: unknown
 	is_flow?: boolean | null
 	raw_app?: boolean | null
 	draft_only?: boolean | null
@@ -209,6 +213,7 @@ class WorkspaceItemRegistry {
 						targetKind:
 							typeof it.is_flow === 'boolean' ? (it.is_flow ? 'flow' : 'script') : undefined,
 						rawApp: kind === 'app' ? it.raw_app === true : undefined,
+						icon: kind === 'app' ? asAppIcon(it.icon) : undefined,
 						draftOnly: it.draft_only === true || undefined
 					})
 				}
@@ -331,6 +336,9 @@ function buildPathLinkNode(
 	}
 	if (entry.rawApp) {
 		hProperties['data-wm-raw-app'] = 'true'
+	}
+	if (workspace) {
+		hProperties['data-wm-workspace'] = workspace
 	}
 
 	return {

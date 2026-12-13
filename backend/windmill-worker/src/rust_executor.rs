@@ -22,7 +22,7 @@ use windmill_queue::{append_logs, CanceledBy};
 use crate::{
     common::{
         build_command_with_isolation, check_executor_binary_exists, create_args_and_out_file,
-        get_reserved_variables, read_result, resolve_nsjail_timeout,
+        get_reserved_variables, read_regular_file, read_result, resolve_nsjail_timeout,
         resolve_nsjail_tmp_mount_block, script_envars, start_child_process, OccupancyMetrics,
         DEV_CONF_NSJAIL,
     },
@@ -414,6 +414,21 @@ pub async fn generate_cargo_lockfile(
     ensure_rust_runtime_dirs();
     check_executor_binary_exists("cargo", CARGO_PATH.as_str(), "rust")?;
 
+    if is_sandboxing_enabled() {
+        return generate_cargo_lockfile_jailed(
+            job_id,
+            code,
+            mem_peak,
+            canceled_by,
+            job_dir,
+            conn,
+            worker_name,
+            w_id,
+            occupancy_metrics,
+        )
+        .await;
+    }
+
     gen_cargo_crate(code, job_dir)?;
     let registries = cargo_registries_config(job_id, w_id, conn).await;
     if let Some(registries) = registries.as_deref() {
@@ -450,6 +465,115 @@ pub async fn generate_cargo_lockfile(
     Ok(req_content)
 }
 
+/// `cargo generate-lockfile` in the download jail, resolving with the same view of the
+/// filesystem as the jailed build: the crate dir as `/tmp`, a fresh per-job `registry` and
+/// `git` over a read-only `CARGO_HOME`.
+async fn generate_cargo_lockfile_jailed(
+    job_id: &Uuid,
+    code: &str,
+    mem_peak: &mut i32,
+    canceled_by: &mut Option<CanceledBy>,
+    job_dir: &str,
+    conn: &Connection,
+    worker_name: &str,
+    w_id: &str,
+    occupancy_metrics: &mut OccupancyMetrics,
+) -> error::Result<String> {
+    let crate_dir = rust_crate_dir(job_dir);
+    create_dir_all(&crate_dir).await?;
+    gen_cargo_crate(code, &crate_dir)?;
+    write_cargo_config(&crate_dir, job_id, w_id, conn).await?;
+
+    let build_dir = format!("{}/build/{}", *RUST_CACHE_DIR, Uuid::new_v4());
+    let generated = async {
+        create_build_dir(&build_dir).await?;
+        let mut cmd = download_jail_command(job_dir, &crate_dir, &build_dir).await?;
+        cmd.arg("generate-lockfile");
+        let child = start_child_process(cmd, NSJAIL_PATH.as_str(), false).await?;
+        handle_child(
+            job_id,
+            conn,
+            mem_peak,
+            canceled_by,
+            child,
+            false,
+            worker_name,
+            w_id,
+            "cargo generate-lockfile",
+            None,
+            false,
+            &mut Some(occupancy_metrics),
+            None,
+            None,
+        )
+        .await
+    }
+    .await;
+    let _ = tokio::fs::remove_dir_all(&build_dir).await;
+    generated?;
+
+    // Written by the jail and read outside it: only a regular file is taken.
+    read_regular_file(&format!("{crate_dir}/Cargo.lock")).await
+}
+
+/// A build dir with the `target`, `registry` and `git` dirs the download jail mounts.
+async fn create_build_dir(bd: &str) -> anyhow::Result<()> {
+    let (t, r, g) = (
+        create_dir_all(format!("{bd}/target")).await,
+        create_dir_all(format!("{bd}/registry")).await,
+        create_dir_all(format!("{bd}/git")).await,
+    );
+    t.and(r)
+        .and(g)
+        .map_err(|e| anyhow::anyhow!("Could not create build dir for rust.\ne: {e}"))
+}
+
+/// `cargo` in the download jail, run in `crate_dir` (mounted as `/tmp`) with `build_dir`'s
+/// `registry` and `git` as the only writable parts of `CARGO_HOME`. The caller appends the
+/// cargo subcommand and its arguments.
+async fn download_jail_command(
+    job_dir: &str,
+    crate_dir: &str,
+    build_dir: &str,
+) -> error::Result<Command> {
+    write_file(
+        job_dir,
+        "download.config.proto",
+        &NSJAIL_CONFIG_COMPILE_RUST_CONTENT
+            .replace("{CRATE_DIR}", crate_dir)
+            .replace("{CACHE_DIR}", &*RUST_CACHE_DIR)
+            .replace("{CARGO_HOME}", CARGO_HOME.as_str())
+            .replace("{RUSTUP_HOME}", RUSTUP_HOME.as_str())
+            .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
+            .replace("#{DEV}", DEV_CONF_NSJAIL)
+            .replace(
+                "{TMP_MOUNT_BLOCK}",
+                &resolve_nsjail_tmp_mount_block(job_dir).await,
+            )
+            .replace("{BUILD}", build_dir),
+    )?;
+    let mut nsjail_cmd = Command::new(NSJAIL_PATH.as_str());
+    nsjail_cmd
+        .current_dir(job_dir)
+        .env_clear()
+        .env("PATH", PATH_ENV.as_str())
+        .env("TZ", TZ_ENV.as_str())
+        .envs(PROXY_ENVS.clone())
+        .env("HOME", HOME_ENV.as_str())
+        .env("CARGO_HOME", CARGO_HOME.as_str())
+        .env("RUSTUP_HOME", RUSTUP_HOME.as_str())
+        .env("CARGO_TARGET_DIR", format!("{build_dir}/target"))
+        .args([
+            "--config",
+            "download.config.proto",
+            "--",
+            CARGO_PATH.as_str(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(nsjail_cmd)
+}
+
 /// The build dir of this build, and whether it is shared with other builds.
 async fn get_build_dir(
     job: &MiniPulledJob,
@@ -470,17 +594,7 @@ async fn get_build_dir(
         format!("{}/build/{}", *RUST_CACHE_DIR, Uuid::new_v4())
     };
 
-    {
-        let (t, r, g) = (
-            create_dir_all(format!("{}/target", &bd)).await,
-            create_dir_all(format!("{}/registry", &bd)).await,
-            create_dir_all(format!("{}/git", &bd)).await,
-        );
-
-        t.and(r)
-            .and(g)
-            .map_err(|e| anyhow::anyhow!("Could not create build dir for rust.\ne: {e}"))?;
-    }
+    create_build_dir(&bd).await?;
 
     if run_sweep {
         // Also run sweep to make sure target isn't using too much disk
@@ -640,43 +754,10 @@ async fn cargo_build(
 ) -> error::Result<()> {
     let crate_dir = rust_crate_dir(job_dir);
     let child = if is_sandboxing_enabled() {
-        let _ = write_file(
-            job_dir,
-            "download.config.proto",
-            &NSJAIL_CONFIG_COMPILE_RUST_CONTENT
-                .replace("{CRATE_DIR}", &crate_dir)
-                .replace("{CACHE_DIR}", &*RUST_CACHE_DIR)
-                .replace("{CARGO_HOME}", CARGO_HOME.as_str())
-                .replace("{RUSTUP_HOME}", RUSTUP_HOME.as_str())
-                .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
-                .replace("#{DEV}", DEV_CONF_NSJAIL)
-                .replace(
-                    "{TMP_MOUNT_BLOCK}",
-                    &resolve_nsjail_tmp_mount_block(job_dir).await,
-                )
-                .replace("{BUILD}", build_dir),
-        )?;
-        let mut nsjail_cmd = Command::new(NSJAIL_PATH.as_str());
+        let mut nsjail_cmd = download_jail_command(job_dir, &crate_dir, build_dir).await?;
         nsjail_cmd
-            .current_dir(job_dir)
-            .env_clear()
-            .env("PATH", PATH_ENV.as_str())
-            .env("TZ", TZ_ENV.as_str())
             .env("BASE_INTERNAL_URL", base_internal_url)
-            .envs(PROXY_ENVS.clone())
-            .env("HOME", HOME_ENV.as_str())
-            .env("CARGO_HOME", CARGO_HOME.as_str())
-            .env("RUSTUP_HOME", RUSTUP_HOME.as_str())
-            .env("CARGO_TARGET_DIR", format!("{build_dir}/target"))
-            .args(vec![
-                "--config",
-                "download.config.proto",
-                "--",
-                CARGO_PATH.as_ref(),
-                "build",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .arg("build");
         if !is_preview {
             nsjail_cmd.arg("--release");
         }
@@ -1092,6 +1173,50 @@ mod host_cargo_cwd_tests {
     fn build_jail_mounts_the_crate_dir_not_the_job_dir() {
         assert!(!NSJAIL_CONFIG_COMPILE_RUST_CONTENT.contains("{JOB_DIR}"));
         assert!(NSJAIL_CONFIG_COMPILE_RUST_CONTENT.contains("src: \"{CRATE_DIR}\""));
+    }
+
+    /// The lock step and the build share this jail: cargo resolves with the crate dir as
+    /// its cwd and the build dir's `registry`/`git` as the only writable cargo home dirs.
+    #[tokio::test]
+    async fn download_jail_runs_cargo_with_per_build_registry_and_git() {
+        let job_dir = std::env::temp_dir()
+            .join(format!("wm-rust-jail-{}", Uuid::new_v4()))
+            .to_string_lossy()
+            .into_owned();
+        create_dir_all(&job_dir).await.unwrap();
+        let crate_dir = rust_crate_dir(&job_dir);
+        let build_dir = format!("{}/build/{}", *RUST_CACHE_DIR, Uuid::new_v4());
+
+        let cmd = download_jail_command(&job_dir, &crate_dir, &build_dir)
+            .await
+            .unwrap();
+        let config = std::fs::read_to_string(format!("{job_dir}/download.config.proto")).unwrap();
+        let _ = std::fs::remove_dir_all(&job_dir);
+
+        assert_eq!(cmd.as_std().get_program(), OsStr::new(NSJAIL_PATH.as_str()));
+        assert_eq!(cmd.as_std().get_current_dir(), Some(Path::new(&job_dir)));
+        assert_eq!(
+            args(&cmd),
+            vec![
+                "--config",
+                "download.config.proto",
+                "--",
+                CARGO_PATH.as_str()
+            ]
+        );
+        for expected in [
+            format!("src: \"{crate_dir}\""),
+            format!("src: \"{build_dir}/registry\""),
+            format!("dst: \"{}/registry\"", CARGO_HOME.as_str()),
+            format!("src: \"{build_dir}/git\""),
+            format!("dst: \"{}/git\"", CARGO_HOME.as_str()),
+        ] {
+            assert!(
+                config.contains(&expected),
+                "missing {expected} in:\n{config}"
+            );
+        }
+        assert!(!config.contains("{BUILD}") && !config.contains("{CRATE_DIR}"));
     }
 
     #[test]

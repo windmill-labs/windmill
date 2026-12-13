@@ -158,3 +158,6 @@ tikv-jemalloc-ctl = { optional = true, workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 sysinfo.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true

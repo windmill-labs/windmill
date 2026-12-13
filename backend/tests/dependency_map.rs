@@ -518,6 +518,7 @@ def main():
                 custom_path: None,
                 preserve_on_behalf_of: None,
                 labels: None,
+                icon: None,
                 skip_draft_deletion: None,
                 allow_kind_change: None,
             })
@@ -593,6 +594,79 @@ def main():
             vec![
                 ("f/tags/plain".to_string(), "python3".to_string()),
                 ("f/tags/tagged".to_string(), "mytag".to_string()),
+            ]
+        );
+        Ok(())
+    }
+
+    /// A relock runs as the importer's author, whoever deployed the import that triggered it. Once
+    /// that author is gone it runs as the deployer if they may deploy the importer, and fails
+    /// visibly otherwise.
+    #[sqlx::test(fixtures("base"))]
+    async fn relock_of_importer_runs_as_its_author(db: Pool<Postgres>) -> anyhow::Result<()> {
+        let importers = [
+            ("f/authors/kept", 7_000_011_i64, "test-user"),
+            ("f/authors/gone", 7_000_012_i64, "former-member"),
+            ("u/test-user-2/gone", 7_000_013_i64, "former-member"),
+            ("f/authors/by_group", 7_000_014_i64, "group-authors"),
+            (
+                "f/authors/by_superadmin",
+                7_000_015_i64,
+                "test@windmill.dev",
+            ),
+        ];
+        sqlx::query("INSERT INTO group_ (workspace_id, name, summary) VALUES ('test-workspace', 'authors', '')")
+            .execute(&db)
+            .await?;
+        for (path, hash, author) in importers {
+            sqlx::query(
+                "INSERT INTO script(workspace_id, created_by, content, schema, summary, description, path, hash, language)
+                 VALUES ('test-workspace', $3, 'def main(): pass', '{}', '', '', $1, $2, 'python3')",
+            )
+            .bind(path)
+            .bind(hash)
+            .bind(author)
+            .execute(&db)
+            .await?;
+        }
+        let importers = importers
+            .map(
+                |(p, _, _)| windmill_dep_map::scoped_dependency_map::DependencyDependent {
+                    importer_path: p.to_string(),
+                    importer_kind: "script".to_string(),
+                    importer_node_ids: None,
+                },
+            )
+            .to_vec();
+        windmill_dep_map::trigger_dependents::trigger_dependents_to_recompute_dependencies(
+            "test-workspace",
+            importers,
+            None,
+            None,
+            "test2@windmill.dev",
+            "test-user-2",
+            "u/test-user-2",
+            &db,
+            vec![],
+            false,
+        )
+        .await?;
+
+        let jobs: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT runnable_path, permissioned_as, args ? 'relock_refused' FROM v2_job
+             WHERE kind = 'dependencies' ORDER BY runnable_path",
+        )
+        .fetch_all(&db)
+        .await?;
+        let job = |p: &str, a: &str, refused| (p.to_string(), a.to_string(), refused);
+        assert_eq!(
+            jobs,
+            vec![
+                job("f/authors/by_group", "g/authors", false),
+                job("f/authors/by_superadmin", "test@windmill.dev", false),
+                job("f/authors/gone", "u/test-user-2", true),
+                job("f/authors/kept", "u/test-user", false),
+                job("u/test-user-2/gone", "u/test-user-2", false),
             ]
         );
         Ok(())

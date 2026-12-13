@@ -79,6 +79,7 @@ mod ai_shared_artifacts;
 mod ai_shared_sessions;
 mod app_versions_retention;
 pub use app_versions_retention::prune_raw_app_versions;
+mod app_icon;
 mod apps;
 mod apps_raw_bundle;
 pub use apps::invalidate_app_policy_cache;
@@ -488,7 +489,7 @@ pub async fn run_server(
     let ext_jwks = ExternalJwks::load().await;
     let auth_cache = Arc::new(crate::auth::AuthCache::new(
         db.clone(),
-        std::env::var("SUPERADMIN_SECRET").ok(),
+        windmill_api_auth::SUPERADMIN_SECRET.clone(),
         #[cfg(feature = "enterprise")]
         ext_jwks,
     ));
@@ -1344,7 +1345,10 @@ pub async fn run_server(
     };
 
     let app = if let Some(domain) = public_app_layer::PUBLIC_APP_DOMAIN.as_ref() {
-        tracing::info!("Public app domain filter enabled for domain: {}", domain);
+        tracing::info!(
+            "Public app domain filter enabled for domain: {domain}, anonymous apps confined to it: {}",
+            windmill_common::apps::anonymous_app_domain().is_some()
+        );
         app.layer(axum::middleware::from_fn(
             public_app_layer::public_app_domain_filter,
         ))

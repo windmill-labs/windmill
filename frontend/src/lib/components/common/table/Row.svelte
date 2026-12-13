@@ -1,14 +1,15 @@
 <script lang="ts">
 	import { untrack } from 'svelte'
 	import Star from '$lib/components/Star.svelte'
-	import RowIcon from './RowIcon.svelte'
+	import ItemIcon from './ItemIcon.svelte'
 	import { BellOff } from 'lucide-svelte'
 	import { twMerge } from 'tailwind-merge'
 	import { goto } from '$lib/navigation'
 	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import Tooltip from '../../meltComponents/Tooltip.svelte'
 	import Checkbox from '../checkbox/Checkbox.svelte'
-	import type { RowSelection } from './rowSelection'
+	import { fromInteractiveChild, type RowSelection } from './rowSelection'
+	import SelectableIcon from './SelectableIcon.svelte'
 	import { HOVER_ACTIONS_CLASS, inUnruledList } from './unruledList'
 
 	const unruled = inUnruledList()
@@ -63,6 +64,9 @@
 			| 'data_pipeline'
 			| 'datatable_migration'
 		triggerKind?: string | undefined
+		/** The item's own icon (an app's), drawn in place of the kind icon; an image one is
+		 *  served from `workspaceId`. */
+		icon?: unknown
 		summary?: string | undefined
 		path: string
 		href?: string
@@ -100,6 +104,7 @@
 		aiDescription = undefined,
 		kind = 'script',
 		triggerKind = undefined,
+		icon,
 		summary = undefined,
 		path,
 		href = undefined,
@@ -131,12 +136,6 @@
 	// Once selection mode is on the whole card toggles, and the title stops being
 	// a link so a stray click can't navigate out of the selection.
 	const inSelectionMode = $derived(!!rowSelection?.active)
-
-	// Interactive children that handle their own activation — selecting the row on
-	// top of them would double-fire (mouse) or hijack their keyboard activation.
-	function fromInteractiveChild(e: Event): boolean {
-		return !!(e.target as HTMLElement | null)?.closest('a, button, input, [data-row-actions]')
-	}
 
 	function handleRowClick(e: MouseEvent) {
 		if (inSelectionMode) {
@@ -216,35 +215,9 @@
 	{/if}
 
 	{#if rowSelection}
-		<!-- The icon slot itself: the kind icon until the row is hovered (or
-		     selection mode is on), the checkbox from then on. Both are stacked in a
-		     fixed 16px box and swapped with visibility so nothing shifts. -->
-		<div class="shrink-0 relative w-4 h-4">
-			<div
-				class={twMerge(
-					'absolute inset-0',
-					rowSelection.active ? 'invisible' : 'group-hover/row:invisible'
-				)}
-			>
-				<RowIcon {kind} {triggerKind} />
-			</div>
-			<Checkbox
-				class={twMerge(
-					'absolute inset-0 w-4 h-4',
-					rowSelection.active ? '' : 'invisible group-hover/row:visible'
-				)}
-				checked={rowSelection.selected}
-				title={rowSelection.selected ? 'Deselect' : 'Select (shift-click to select a range)'}
-				onClick={(e) => {
-					// Left unprevented on purpose: the browser's own toggle already lands
-					// on the value we are about to compute, except on a range re-select,
-					// which Checkbox re-asserts. Preventing it would revert the box AFTER
-					// the update and leave every clicked row visually unticked.
-					e.stopPropagation()
-					rowSelection?.onToggle(e)
-				}}
-			/>
-		</div>
+		<SelectableIcon {rowSelection}>
+			{@render kindIcon()}
+		</SelectableIcon>
 	{/if}
 
 	{#if href && !inSelectionMode}
@@ -276,10 +249,14 @@
 	</div>
 </div>
 
+{#snippet kindIcon()}
+	<ItemIcon {kind} {triggerKind} {path} {icon} workspace={workspaceId} />
+{/snippet}
+
 {#snippet rowContent(withIcon: boolean)}
 	{#if withIcon}
 		<div class="shrink-0">
-			<RowIcon {kind} {triggerKind} />
+			{@render kindIcon()}
 		</div>
 	{/if}
 	<div class="grow min-w-0">
@@ -309,6 +286,7 @@
 					{path}
 					{workspaceId}
 					{summary}
+					{icon}
 					size={13}
 					class="inline-flex shrink-0 p-px text-yellow-500 opacity-0 data-[starred]:opacity-100 group-hover/row:opacity-100 group-has-[:focus-visible]/row:opacity-100"
 				/>

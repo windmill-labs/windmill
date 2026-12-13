@@ -425,7 +425,7 @@ pub trait External: Send + Sync + 'static {
             Some(connection_path),
         )
         .await?;
-        let client = client_for(&oauth_config, url, Self::DISPLAY_NAME).await?;
+        let client = client_for(&oauth_config, url).await?;
 
         let result = make_http_request(
             &client,
@@ -600,52 +600,31 @@ pub struct OAuthConfig {
     /// own `baseUrl` belongs to.
     #[serde(default)]
     pub managed: bool,
-    /// `base_url` is the server an admin configured for the workspace's or the instance's client.
+    /// `base_url` is the server the instance configured for its client.
     #[serde(default)]
     pub base_url_configured: bool,
 }
 
-const ALLOW_PRIVATE_NEXTCLOUD_URLS_ENV: &str = "ALLOW_PRIVATE_NEXTCLOUD_URLS";
-
-lazy_static::lazy_static! {
-    /// Private Nextcloud servers a connection's resource may name, as a host, host:port or
-    /// CIDR list (`true` for every private host), like the other `ALLOW_PRIVATE_*` settings.
-    static ref ALLOW_PRIVATE_NEXTCLOUD_URLS: windmill_common::ssrf::PrivateHostAllowance =
-        windmill_common::ssrf::PrivateHostAllowance::from_env(ALLOW_PRIVATE_NEXTCLOUD_URLS_ENV);
-}
-
-/// The client for a call to `url`. A server only a connection's resource names may be anyone's
-/// choice, so it must be public or allowed by `ALLOW_PRIVATE_NEXTCLOUD_URLS`, is connected to at
-/// the address that was checked, and may not redirect elsewhere. The server an admin configured
-/// as the client's needs neither.
+/// The client for a call to `url`, on the server `base_url`. A server a workspace names (its own
+/// app's, or a connection's resource's) must be public or allowed by
+/// `ALLOW_PRIVATE_NEXTCLOUD_URLS`, is connected to at the address that was checked, and may not
+/// redirect elsewhere. The server the instance configured for its client needs neither.
 async fn client_for(
     oauth_config: &OAuthConfig,
     url: &str,
-    display_name: &str,
 ) -> Result<std::borrow::Cow<'static, reqwest::Client>> {
     if oauth_config.base_url.is_empty() || oauth_config.base_url_configured {
         return Ok(std::borrow::Cow::Borrowed(&*HTTP_CLIENT));
     }
-    let target =
-        windmill_common::ssrf::validate_url_for_ssrf_allowing(url, &ALLOW_PRIVATE_NEXTCLOUD_URLS)
-            .await
-            .map_err(|e| {
-                let hint = match e {
-                    windmill_common::ssrf::SsrfValidationError::Private { .. } => format!(
-                        " To use a server on a private network, configure it as the \
-                         {display_name} integration's server (workspace settings → Integration \
-                         triggers, or instance settings → OAuth), or add its host (host, \
-                         host:port or CIDR range) to the comma-separated \
-                         {ALLOW_PRIVATE_NEXTCLOUD_URLS_ENV} environment variable."
-                    ),
-                    _ => String::new(),
-                };
-                Error::BadRequest(format!(
-                    "The {display_name} server {} cannot be used: {e}.{hint}",
-                    oauth_config.base_url
-                ))
-            })?;
-    let client = target
+    Ok(std::borrow::Cow::Owned(nextcloud_client(url).await?))
+}
+
+/// A client for `url` on a Nextcloud server a workspace named: see [`client_for`].
+pub(crate) async fn nextcloud_client(url: &str) -> Result<reqwest::Client> {
+    let target = windmill_oauth::endpoints::WorkspaceEndpoint::Nextcloud
+        .check(url)
+        .await?;
+    target
         .apply_dns_pinning(windmill_common::utils::configure_client(
             reqwest::ClientBuilder::new(),
         ))
@@ -654,8 +633,7 @@ async fn client_for(
         .timeout(std::time::Duration::from_secs(20))
         .connect_timeout(std::time::Duration::from_secs(10))
         .build()
-        .map_err(|e| Error::internal_err(format!("building the {display_name} client: {e}")))?;
-    Ok(std::borrow::Cow::Owned(client))
+        .map_err(|e| Error::internal_err(format!("building the Nextcloud client: {e}")))
 }
 
 pub async fn make_http_request<T: DeserializeOwned + Send, B: Serialize>(
@@ -861,28 +839,16 @@ pub(crate) fn instance_base_url(entry: &serde_json::Value) -> String {
     }
 }
 
-/// Whether `base_url` is the server of the workspace's or the instance's client, both set by an
-/// admin, rather than one a connection's resource names.
-async fn is_admin_configured_base_url(
+/// Whether `base_url` is the server of the instance's client, rather than one a workspace names.
+async fn is_instance_configured_base_url(
     db: &DB,
-    workspace_id: &str,
     service_name: ServiceName,
     base_url: &str,
 ) -> Result<bool> {
     let base_url = base_url.trim_end_matches('/');
-    let same = |url: &str| url.trim_end_matches('/') == base_url;
-    // No integration (or failing to read it) leaves the server to the stricter check.
-    if let Ok(integration) = get_workspace_integration(db, workspace_id, service_name).await {
-        if integration.oauth_data["base_url"]
-            .as_str()
-            .is_some_and(same)
-        {
-            return Ok(true);
-        }
-    }
     Ok(instance_oauth_entry(db, service_name)
         .await?
-        .is_some_and(|entry| same(&instance_base_url(&entry))))
+        .is_some_and(|entry| instance_base_url(&entry).trim_end_matches('/') == base_url))
 }
 
 /// Assemble the credentials of one connection: the resource of the service's type at
@@ -962,7 +928,7 @@ pub async fn decrypt_oauth_data<T: DeserializeOwned>(
         _ => String::new(),
     };
     let base_url_configured = !base_url.is_empty()
-        && is_admin_configured_base_url(db, workspace_id, service_name, &base_url).await?;
+        && is_instance_configured_base_url(db, service_name, &base_url).await?;
 
     let assembled = json!({
         "base_url": base_url,

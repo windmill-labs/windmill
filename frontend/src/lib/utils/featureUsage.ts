@@ -1,3 +1,4 @@
+import { apiPath } from '$lib/apiPathParams'
 import { get } from 'svelte/store'
 import { OpenAPI } from '$lib/gen'
 import { hubBaseUrlKnown, hubBaseUrlStore, workspaceStore } from '$lib/stores'
@@ -105,7 +106,7 @@ const buffer = createFeatureUsageBuffer(
 		// Raw fetch instead of the generated client: `keepalive` lets the request
 		// finish after tab close/navigation, which is when the final flush runs.
 		// Auth rides on the token cookie (WITH_CREDENTIALS app setup).
-		await fetch(`${OpenAPI.BASE}/w/${encodeURIComponent(workspace)}/workspaces/log_feature_usage`, {
+		await fetch(OpenAPI.BASE + apiPath`/w/${workspace}/workspaces/log_feature_usage`, {
 			method: 'POST',
 			credentials: 'include',
 			keepalive: true,

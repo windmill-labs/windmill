@@ -334,7 +334,6 @@ async fn go_command(
             .envs(envs)
             .env("PATH", PATH_ENV.as_str())
             .env("HOME", HOME_ENV.as_str())
-            .env("GOTOOLCHAIN", "local")
             .env("GOPATH", {
                 #[cfg(unix)]
                 {
@@ -390,7 +389,6 @@ async fn go_command(
         .envs(envs)
         .env("PATH", PATH_ENV.as_str())
         .env("HOME", home)
-        .env("GOTOOLCHAIN", "local")
         .env("GOPATH", gopath)
         .env("GOCACHE", gocache)
         .env("GOENV", &env_file)
@@ -947,7 +945,6 @@ pub async fn install_go_dependencies(
                         .current_dir(job_dir)
                         .env_clear()
                         .envs(go_toolchain_envs(GoToolchainStep::Mod))
-                        .env("GOTOOLCHAIN", "local")
                         .args(vec!["mod", "init", "mymod"])
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped());
@@ -1052,35 +1049,44 @@ pub async fn install_go_dependencies(
         }
     }
 
-    let mod_cmd = go_command(
-        GoToolchainStep::Mod,
-        job_dir,
-        mod_args,
-        envs,
-        job_id,
-        w_id,
-        conn,
-    )
-    .await?;
-    let child_process = start_child_process(mod_cmd.cmd, mod_cmd.program, false).await?;
+    // A jailed build sees the module cache read-only, so the toolchain go.mod selects for it
+    // has to be fetched here. `tidy` may have run on a newer patch than the `go` line it wrote,
+    // which the build would then select; `download` selects exactly what the build will.
+    let mut mod_steps = vec![(mod_args, mod_command)];
+    if mod_command == "tidy" && non_dep_job && is_sandboxing_enabled() {
+        mod_steps.push((vec!["mod".to_string(), "download".to_string()], "download"));
+    }
+    for (mod_args, mod_command) in mod_steps {
+        let mod_cmd = go_command(
+            GoToolchainStep::Mod,
+            job_dir,
+            mod_args,
+            envs.clone(),
+            job_id,
+            w_id,
+            conn,
+        )
+        .await?;
+        let child_process = start_child_process(mod_cmd.cmd, mod_cmd.program, false).await?;
 
-    handle_child(
-        job_id,
-        conn,
-        mem_peak,
-        canceled_by,
-        child_process,
-        mod_cmd.jailed,
-        worker_name,
-        &w_id,
-        &format!("go {mod_command}"),
-        None,
-        false,
-        &mut Some(occupation_metrics),
-        None,
-        None,
-    )
-    .await?;
+        handle_child(
+            job_id,
+            conn,
+            mem_peak,
+            canceled_by,
+            child_process,
+            mod_cmd.jailed,
+            worker_name,
+            &w_id,
+            &format!("go {mod_command}"),
+            None,
+            false,
+            &mut Some(occupation_metrics),
+            None,
+            None,
+        )
+        .await?;
+    }
 
     if (!new_lockfile || has_sum) && non_dep_job {
         return Ok("".to_string());

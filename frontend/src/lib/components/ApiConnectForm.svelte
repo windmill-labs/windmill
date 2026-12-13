@@ -289,6 +289,7 @@
 					rawCodeEditor?.setCode(rawCode)
 				}}
 				onDescriptionUpdate={(newDescription) => (description = newDescription)}
+				{onCredentialStored}
 			/>
 			<!-- Last in a `flex-row-reverse` row, so it lands beside the GitHub App
 		button without splitting it from its own refresh control. -->

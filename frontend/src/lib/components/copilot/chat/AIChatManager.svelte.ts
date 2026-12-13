@@ -29,6 +29,8 @@ import {
 	type SecretRequest,
 	type SecretSubmission,
 	type SecretRequestOutcome,
+	type ApprovalAnswer,
+	type ApprovalRequestDisplay,
 	type RunFormAnswer,
 	type RunFormDisplay,
 	type RunFormDraft,
@@ -62,6 +64,7 @@ import { AI_PROVIDERS, workspaceAIClients, getStreamedCompletionText } from '../
 import { logFeatureUsage } from '$lib/utils/featureUsage'
 import { logDisplayBlocks } from '$lib/components/display/displayTelemetry'
 import { modelSupportsVision } from '../modelConfig'
+import { summarizeProviderError, type ProviderErrorContext } from '../providerError'
 import { getEffectiveModelContextWindow } from '../modelConfig'
 import {
 	getCompactionSummaryPrompt,
@@ -215,7 +218,11 @@ import { scopedKey, onUserChange, migrateLegacyLocalStorage } from '$lib/userSco
 import { getLocalSetting, storeLocalSetting } from '$lib/utils'
 import { AttachedFilesStore } from './files/attachedFiles.svelte'
 import { SessionArtifactsStore } from './artifacts/artifactsState.svelte'
-import type { ArtifactVersionTarget, ImageSource } from '$lib/components/sessions/previewRouter'
+import type {
+	ArtifactVersionTarget,
+	ImageSource,
+	S3FileRef
+} from '$lib/components/sessions/previewRouter'
 import { appendAttachedFilesRoster } from './files/fileTools'
 import { ENTER_PLAN_MODE_TOOL, EXIT_PLAN_MODE_TOOL } from './planMode'
 import { PlanModeController, type PlanModeHost } from './planModeController.svelte'
@@ -691,6 +698,7 @@ export class AIChatManager implements ChatViewHost {
 	/** Show an image in the session's preview panel. Set by a session runtime only. */
 	openImage?: (source: ImageSource, label: string) => void
 	closeArtifact?: (artifactId: string) => void
+	openS3File?: (file: S3FileRef) => void
 	#loading = $state<boolean>(false)
 	get loading(): boolean {
 		return this.#loading
@@ -1004,6 +1012,7 @@ export class AIChatManager implements ChatViewHost {
 		{ resolve: (value: boolean) => void; toolName?: string }
 	>()
 	private userQuestionCallbacks = new Map<string, (choices: string[] | undefined) => void>()
+	#approvalCallbacks = new Map<string, (answer: ApprovalAnswer | undefined) => void>()
 	// An open secret card. The manager runs its save, so it alone settles it: the card is a
 	// form, and Stop cannot withdraw a save already sent.
 	#secretRequests = new Map<
@@ -2527,6 +2536,25 @@ export class AIChatManager implements ChatViewHost {
 		return true
 	}
 
+	requestApproval = (
+		toolId: string,
+		_request: ApprovalRequestDisplay
+	): Promise<ApprovalAnswer | undefined> =>
+		new Promise((resolve) => {
+			// The tool reads the approval step before it asks, so a stop during that read has
+			// already settled every open card: this one would park the turn for good.
+			if (this.abortController?.signal.aborted) return resolve(undefined)
+			this.#approvalCallbacks.set(toolId, resolve)
+		})
+
+	/** The card's answer, or undefined when the user dismissed it. The tool settles the card. */
+	answerApproval = (toolId: string, answer: ApprovalAnswer | undefined): void => {
+		const resolve = this.#approvalCallbacks.get(toolId)
+		if (!resolve) return
+		this.#approvalCallbacks.delete(toolId)
+		resolve(answer)
+	}
+
 	requestSecret = (
 		toolId: string,
 		request: SecretRequest
@@ -3222,6 +3250,7 @@ export class AIChatManager implements ChatViewHost {
 						access: this.#toolAccess,
 						getChatId: () => this.historyManager.getCurrentChatId(),
 						openArtifact: this.openArtifact,
+						openS3File: this.openS3File,
 						openImage: this.openImage
 					}
 				: {}),
@@ -3532,6 +3561,7 @@ export class AIChatManager implements ChatViewHost {
 		if (message && message.role === 'user') {
 			this.restartGeneration(messageIndex)
 			message.error = false
+			message.errorDetail = undefined
 		} else {
 			throw new Error('No user message found at the specified index')
 		}
@@ -3546,11 +3576,15 @@ export class AIChatManager implements ChatViewHost {
 		}
 	}
 
-	private flagLastMessageAsError = () => {
+	/** Returns whether a message now shows the error, so the caller toasts only when none does. */
+	private flagLastMessageAsError = (err: unknown, context: ProviderErrorContext): boolean => {
 		const lastUserMessage = this.getLastUserMessage()
-		if (lastUserMessage) {
-			lastUserMessage.error = true
+		if (!lastUserMessage) {
+			return false
 		}
+		lastUserMessage.error = true
+		lastUserMessage.errorDetail = summarizeProviderError(err, context)
+		return true
 	}
 
 	// The transcript an interrupted turn leaves behind: the stored history, the
@@ -4904,6 +4938,7 @@ export class AIChatManager implements ChatViewHost {
 					isToolWithdrawn: this.isToolWithdrawn,
 					requestUserQuestion: this.requestUserQuestion,
 					requestSecret: this.requestSecret,
+					requestApproval: this.requestApproval,
 					requestRunArgs: this.requestRunArgs,
 					markRunFormStarted: this.markRunFormStarted,
 					markRunFormEnded: this.markRunFormEnded,
@@ -5078,6 +5113,7 @@ export class AIChatManager implements ChatViewHost {
 				}
 			}
 		} catch (err) {
+			let shownUnderMessage = false
 			stopCheckpoints()
 			console.error(err)
 			// Request failure: keep the usable output as context for a follow-up.
@@ -5128,12 +5164,25 @@ export class AIChatManager implements ChatViewHost {
 				} catch (saveErr) {
 					console.error('Failed to persist partial chat after error', saveErr)
 				}
-				this.flagLastMessageAsError()
+				const model = failingModel ?? sendModel ?? this.currentModel
+				shownUnderMessage = this.flagLastMessageAsError(
+					err instanceof OutputTokenLimitError && this.aiInfo?.freeTier
+						? new Error(FREE_TIER_OUTPUT_TOKEN_LIMIT_MESSAGE)
+						: err,
+					{
+						provider: model?.provider,
+						model: model?.model,
+						hint: webSearchUnavailable ? WEB_SEARCH_ERROR_HINT : undefined,
+						at: new Date()
+					}
+				)
 			}
-			sendUserToast(
-				getSendRequestErrorMessage(err, webSearchUnavailable, !!this.aiInfo?.freeTier),
-				true
-			)
+			if (!shownUnderMessage) {
+				sendUserToast(
+					getSendRequestErrorMessage(err, webSearchUnavailable, !!this.aiInfo?.freeTier),
+					true
+				)
+			}
 		} finally {
 			this.loading = false
 			this.#turnScope = undefined
@@ -5200,6 +5249,8 @@ export class AIChatManager implements ChatViewHost {
 			resolveQuestion(undefined)
 		}
 		this.userQuestionCallbacks.clear()
+		for (const resolve of this.#approvalCallbacks.values()) resolve(undefined)
+		this.#approvalCallbacks.clear()
 		for (const [toolId, entry] of this.#secretRequests) {
 			// The turn ends now, but the save cannot be withdrawn: settledToolDisplay shows the card
 			// as saving, and the save settles it when it lands.
@@ -5824,6 +5875,10 @@ export class AIChatManager implements ChatViewHost {
 					userQuestion: message.userQuestion
 						? { ...message.userQuestion, canceled: true }
 						: undefined,
+					approvalRequest:
+						message.approvalRequest && !message.approvalRequest.answered
+							? { ...message.approvalRequest, schema: undefined, canceled: true }
+							: message.approvalRequest,
 					secretRequest:
 						message.secretRequest && !message.secretRequest.saved
 							? this.#secretRequests.get(message.tool_call_id)?.save

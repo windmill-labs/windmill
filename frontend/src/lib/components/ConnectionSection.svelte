@@ -10,6 +10,7 @@
 	import TeamSelector from './TeamSelector.svelte'
 	import CollapseLink from './CollapseLink.svelte'
 	import SettingCard from './instanceSettings/SettingCard.svelte'
+	import { settingCardProps } from './workspaceSettings/workspaceSettings'
 
 	interface TeamItem {
 		team_id: string
@@ -159,10 +160,7 @@
 	{/if}
 </SettingCard>
 
-<SettingCard
-	label="Script or flow to run on /windmill command"
-	description="Pick a script or flow meant to be triggered when the `/windmill` command is invoked."
->
+<SettingCard {...settingCardProps('slack_command_script')}>
 	<div class="flex flex-row gap-2">
 		<ScriptPicker
 			kinds={['script']}

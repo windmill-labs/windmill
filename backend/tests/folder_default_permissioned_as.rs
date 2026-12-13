@@ -952,3 +952,104 @@ async fn test_instance_group_permissioned_as(db: Pool<Postgres>) -> anyhow::Resu
 
     Ok(())
 }
+
+/// Only a caller who may name a run identity (admin or wm_deployers) may write folder rules; a
+/// plain folder owner can still resend the stored rules unchanged, as a folder push does.
+#[sqlx::test(fixtures("folder_default_permissioned_as"))]
+async fn test_default_permissioned_as_requires_deployer(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let base = format!("http://localhost:{port}/api/w/test-workspace");
+    let rules = json!([{ "path_glob": "**", "permissioned_as": "u/test-user" }]);
+    let post = |path: &str, token: &str, body: serde_json::Value| {
+        authed(client().post(format!("{base}/{path}")), token)
+            .json(&body)
+            .send()
+    };
+
+    let resp = post(
+        "folders/create",
+        "ORIGINAL_TOKEN",
+        json!({ "name": "own", "default_permissioned_as": rules }),
+    )
+    .await?;
+    assert_eq!(
+        resp.status(),
+        403,
+        "owner creates with rules: {}",
+        resp.text().await?
+    );
+    let resp = post("folders/create", "ORIGINAL_TOKEN", json!({ "name": "own" })).await?;
+    assert_eq!(
+        resp.status(),
+        200,
+        "owner creates without rules: {}",
+        resp.text().await?
+    );
+    let resp = post(
+        "folders/update/own",
+        "ORIGINAL_TOKEN",
+        json!({ "default_permissioned_as": rules }),
+    )
+    .await?;
+    assert_eq!(
+        resp.status(),
+        403,
+        "owner sets rules: {}",
+        resp.text().await?
+    );
+
+    let resp = post(
+        "folders/update/own",
+        "SECRET_TOKEN",
+        json!({ "default_permissioned_as": rules }),
+    )
+    .await?;
+    assert_eq!(
+        resp.status(),
+        200,
+        "admin sets rules: {}",
+        resp.text().await?
+    );
+    let resp = post(
+        "folders/update/own",
+        "ORIGINAL_TOKEN",
+        json!({ "summary": "s", "default_permissioned_as": rules }),
+    )
+    .await?;
+    assert_eq!(
+        resp.status(),
+        200,
+        "owner resends rules unchanged: {}",
+        resp.text().await?
+    );
+    let resp = post(
+        "folders/update/own",
+        "ORIGINAL_TOKEN",
+        json!({ "default_permissioned_as": [] }),
+    )
+    .await?;
+    assert_eq!(
+        resp.status(),
+        403,
+        "owner clears rules: {}",
+        resp.text().await?
+    );
+
+    let resp = post(
+        "folders/create",
+        "DEPLOYER_TOKEN",
+        json!({ "name": "dep", "default_permissioned_as": rules }),
+    )
+    .await?;
+    assert_eq!(
+        resp.status(),
+        200,
+        "deployer creates with rules: {}",
+        resp.text().await?
+    );
+
+    Ok(())
+}

@@ -223,6 +223,9 @@ pub struct User {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub added_via: Option<serde_json::Value>,
     pub is_service_account: bool,
+    /// Whether `email` has an instance account (a `password` row). A member without one cannot
+    /// log in until a superadmin creates it, or until they first sign in through SSO.
+    pub has_instance_account: bool,
 }
 
 #[derive(Serialize)]
@@ -450,7 +453,8 @@ async fn list_users(
         "
         SELECT workspace_id, username, email, is_admin, created_at, operator, disabled,
                COALESCE(workspace_role, CASE WHEN operator THEN 'operator' ELSE 'developer' END) AS role,
-               added_via, is_service_account
+               added_via, is_service_account,
+               EXISTS(SELECT 1 FROM password WHERE password.email = usr.email) AS \"has_instance_account!\"
           FROM usr
          WHERE workspace_id = $1
          ORDER BY email
@@ -934,7 +938,10 @@ async fn global_whoami(
             super_admin: user.super_admin && !super_admin_withheld,
             ..user
         }))
-    } else if std::env::var("SUPERADMIN_SECRET").ok() == Some(token) {
+    } else if windmill_api_auth::is_superadmin_secret(
+        windmill_api_auth::SUPERADMIN_SECRET.as_deref(),
+        &token,
+    ) {
         Ok(Json(GlobalUserInfo {
             email: email.clone(),
             login_type: Some("superadmin_secret".to_string()),
@@ -1422,7 +1429,8 @@ async fn get_workspace_user(
         User,
         "SELECT workspace_id, username, email, is_admin, created_at, operator, disabled,
                 COALESCE(workspace_role, CASE WHEN operator THEN 'operator' ELSE 'developer' END) AS role,
-                added_via, is_service_account
+                added_via, is_service_account,
+                EXISTS(SELECT 1 FROM password WHERE password.email = usr.email) AS \"has_instance_account!\"
          FROM usr WHERE username = $1 AND workspace_id = $2",
         &username_to_update,
         &w_id
@@ -3293,6 +3301,14 @@ async fn refresh_token(
             ));
         }
     }
+    // Only a session renews into a session: any other token keeps the expiry it was given.
+    if !authed.is_session_token {
+        return Err(Error::BadRequest(
+            "This token is not a session and cannot be refreshed: create a token with the \
+             expiry you need instead"
+                .to_string(),
+        ));
+    }
     let t_hash = windmill_common::auth::hash_token(&token);
     // Only a live, non-impersonation row may be exchanged for a session: an impersonation must
     // end at its 24h expiry, not become a renewable service-account session billed as active.
@@ -3651,6 +3667,7 @@ async fn create_token(
     Extension(db): Extension<DB>,
     authed: ApiAuthed,
     OptJobAuthed { job_id, .. }: OptJobAuthed,
+    Tokened { token }: Tokened,
     Json(mut token_config): Json<NewToken>,
 ) -> Result<(StatusCode, String)> {
     forbid_elevated_job_token(&db, &authed.email, job_id).await?;
@@ -3690,13 +3707,23 @@ async fn create_token(
         ));
     }
 
-    token_config.expiration = cap_token_expiration(
-        &db,
-        &authed.email,
-        token_config.workspace_id.as_deref(),
-        token_config.expiration,
-    )
-    .await?;
+    // A session acts as its user, who may create tokens outliving it; any other token's
+    // tokens expire no later than it does.
+    let caller_expiry = if authed.is_session_token {
+        None
+    } else {
+        windmill_api_auth::caller_credential_expiry(&db, &authed, &token).await?
+    };
+    token_config.expiration = windmill_api_auth::expiry_within(
+        cap_token_expiration(
+            &db,
+            &authed.email,
+            token_config.workspace_id.as_deref(),
+            token_config.expiration,
+        )
+        .await?,
+        caller_expiry,
+    );
 
     let mut tx = db.begin().await?;
 
