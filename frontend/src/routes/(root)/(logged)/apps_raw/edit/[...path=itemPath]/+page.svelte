@@ -107,6 +107,9 @@
 	let seedSource = $state<string | undefined>(undefined)
 	/** Remounts the gate per seeded load, so running one seed does not run the next. */
 	let seedLoad = $state(0)
+	/** The deployed version this page's last load read, which the trust gate asks about. Only a
+	 * load sets it, not this editor's own deploys, which must not remount it. */
+	let loadedVersion = $state<number | undefined>(undefined)
 	function seededFrom(source: string) {
 		seedSource = source
 		seedLoad++
@@ -379,6 +382,7 @@
 		const headVersion =
 			backendApp.no_deployed || !Array.isArray(versions) ? undefined : versions[versions.length - 1]
 		deployedHeadVersion = headVersion != null ? String(headVersion) : undefined
+		loadedVersion = headVersion ?? undefined
 		draftBaseVersion = backendApp.draft_base as string | undefined
 		parentVersion = hasOwnDraft
 			? draftBaseVersion != null
@@ -711,10 +715,11 @@
 <RawAppTemplatePicker bind:open={templatePicker} onStart={onTemplatePickerStart} />
 
 {#if files}
-	{#key seedLoad}
+	{#key `${seedLoad}:${loadedVersion}`}
 		<AppRenderTrustGate
 			workspace={$workspaceStore ?? ''}
 			path={page.params.path ?? ''}
+			version={loadedVersion}
 			{seedSource}
 		>
 			{#key redraw}

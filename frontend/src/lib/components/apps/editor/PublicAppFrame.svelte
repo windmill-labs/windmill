@@ -36,7 +36,13 @@
 		readRawAppStorage
 	} from '$lib/components/raw_apps/rawAppStorage'
 	import { WINDMILL_RESERVED_QUERY_PARAMS } from '$lib/utils/queryParams'
-	import { APP_TRUSTED_CONTEXT_KEY, EMBED_NAV_CONTEXT_KEY, type EmbedNav } from '../types'
+	import {
+		APP_RENDER_VERSION_CONTEXT_KEY,
+		APP_TRUSTED_CONTEXT_KEY,
+		EMBED_NAV_CONTEXT_KEY,
+		type AppRenderVersion,
+		type EmbedNav
+	} from '../types'
 	import { isOpaqueOrigin } from '../markupTrust'
 	import { hasStoredAppTrust, storeAppTrust } from '../appTrust'
 	import { loadAppPreview } from './loadAppPreview'
@@ -82,6 +88,7 @@
 		viewer_email?: string | null
 		moved_to?: string | null
 		trust_prompt?: { version: number; deployed_by: string } | null
+		trust_version?: number | null
 	}
 
 	let {
@@ -362,6 +369,28 @@
 			return trusted !== undefined
 		}
 	})
+	// The version the answer above is about; the page loads the app apart, possibly after a
+	// redeploy. Bounded so a page that keeps loading another version stops asking.
+	let trustVersion: number | undefined = $state(undefined)
+	let versionRechecks = 0
+	const MAX_VERSION_RECHECKS = 3
+	// The loaded version last asked about: the value on screen until the reload lands is still
+	// that one, and must not ask again.
+	let recheckedFor: number | undefined = undefined
+	setContext<AppRenderVersion>(APP_RENDER_VERSION_CONTEXT_KEY, {
+		get version() {
+			return trustVersion
+		},
+		recheck(loadedVersion) {
+			if (loadedVersion === recheckedFor) return
+			recheckedFor = loadedVersion
+			if (versionRechecks++ < MAX_VERSION_RECHECKS) {
+				initEmbedder()
+			} else {
+				status = 'notExists'
+			}
+		}
+	})
 
 	// Whether the server says this viewer gets the isolated render (the publisher
 	// opted in, or the viewer is not a member of the app's workspace). Read only from
@@ -438,6 +467,7 @@
 			viewerEmail = resp.viewer_email ?? ''
 			sdkToken = undefined
 			trustPrompt = resp.trust_prompt ?? undefined
+			trustVersion = resp.trust_version ?? undefined
 			const answer = trustPrompt ? `${viewerEmail}:${trustPrompt.version}` : undefined
 			if (trustPrompt && trusted !== answer && !hasStoredTrust(trustPrompt.version)) {
 				trusted = undefined

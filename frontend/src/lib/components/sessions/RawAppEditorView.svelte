@@ -407,8 +407,13 @@
 			/>
 		</ViewportOverlays>
 		{#key `${workspaceId}/${path}`}
-			<AppRenderTrustGate workspace={workspaceId} {path}>
-				{#if cell.store.val}
+			{#if cell.store.val}
+				<!-- Asked once the content is here, about the deployed version it came with. -->
+				<AppRenderTrustGate
+					workspace={workspaceId}
+					{path}
+					version={cell.saved.val?.deployed_version}
+				>
 					<!-- newApp: a draft-only app (no_deployed=true) has a truthy synthesized
 			     savedApp but no deployed row, so it must deploy via createApp — keying
 			     on !savedApp alone would updateApp a never-deployed path and 404
@@ -471,8 +476,8 @@
 						forceSandbox
 						{confirmInlineRun}
 					/>
-				{/if}
-			</AppRenderTrustGate>
+				</AppRenderTrustGate>
+			{/if}
 		{/key}
 	{/snippet}
 </SessionEditorTarget>

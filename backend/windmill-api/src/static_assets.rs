@@ -185,7 +185,7 @@ fn serve_path(path: &str, original_path: &str, query: Option<&str>) -> Response<
                     header::CONTENT_SECURITY_POLICY,
                     "sandbox allow-scripts allow-forms allow-popups \
                      allow-popups-to-escape-sandbox allow-downloads allow-modals \
-                     allow-top-navigation",
+                     allow-top-navigation-by-user-activation",
                 );
             }
 

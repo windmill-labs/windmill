@@ -5,7 +5,8 @@
 	 * can replay before forking the project. A raw app cannot demo itself with a
 	 * job log the way a script or flow does — this is its equivalent.
 	 */
-	import { hasStoredAppTrust } from '$lib/components/apps/appTrust'
+	import { hasStoredAppTrust, storeAppTrust } from '$lib/components/apps/appTrust'
+	import AppTrustPrompt from '$lib/components/apps/editor/AppTrustPrompt.svelte'
 	import { Button } from '$lib/components/common'
 	import RawAppPreview from '$lib/components/raw_apps/RawAppPreview.svelte'
 	import RawAppRecordingReplay from '$lib/components/recording/RawAppRecordingReplay.svelte'
@@ -35,9 +36,13 @@
 	// forcing the unsandboxed path here would run a bundle its own author marked
 	// untrusted same-origin with the session of whoever is recording it. An
 	// isolated app simply cannot be recorded — its DOM is unreachable by design.
-	// It is isolated too for a viewer who has not trusted its live version (`AppTrustPrompt`).
+	// The server decides it as for the viewer (a non-member is isolated too), and it is isolated
+	// for a viewer who has not trusted the version loaded here (`AppTrustPrompt`).
 	let renderTrusted = $state(false)
-	let sandboxed = $derived(app?.policy?.sandbox === true || !renderTrusted)
+	let viewerIsolates = $state(true)
+	/** Set while the viewer is to be asked about the version loaded here. */
+	let trustPrompt = $state<{ version: number; deployed_by: string; email: string } | undefined>()
+	let sandboxed = $derived(viewerIsolates || !renderTrusted)
 	setContext('IS_APP_UNSANDBOXED', {
 		get value() {
 			return app !== undefined && !sandboxed
@@ -50,20 +55,20 @@
 
 	async function load() {
 		try {
-			const [loaded, trust]: [any, Awaited<ReturnType<typeof AppService.getAppEditorTrust>>] =
-				await Promise.all([
-					AppService.getAppByPath({ workspace, path }),
-					AppService.getAppEditorTrust({ workspace, path })
-				])
+			// The lite read carries the bundle of the version it returns, the one asked about below.
+			const loaded: any = await AppService.getAppLiteByPath({ workspace, path })
+			const version: number | undefined = loaded?.versions?.at(-1)
+			const trust = await AppService.getAppEditorTrust({ workspace, path, version })
 			const prompt = trust.trust_prompt
+			viewerIsolates = trust.viewer_isolates
+			const sameVersion = version !== undefined && trust.version === version
 			renderTrusted =
-				!prompt || hasStoredAppTrust(trust.viewer_email, workspace, path, prompt.version)
-			if (!loaded?.bundle_secret) {
-				loaded.bundle_secret = await AppService.getPublicSecretOfLatestVersionOfApp({
-					workspace,
-					path
-				})
-			}
+				sameVersion &&
+				(!prompt || hasStoredAppTrust(trust.viewer_email, workspace, path, prompt.version))
+			trustPrompt =
+				sameVersion && prompt && !renderTrusted
+					? { ...prompt, email: trust.viewer_email }
+					: undefined
 			app = loaded
 		} catch (e: any) {
 			loadError = e?.body ?? e?.message ?? String(e)
@@ -129,7 +134,9 @@
 <div class="flex flex-col h-full min-h-0 gap-2">
 	<div class="flex items-center gap-2 shrink-0 flex-wrap">
 		<span class="text-sm font-semibold text-primary">{path}</span>
-		{#if sandboxed}
+		{#if !app || trustPrompt}
+			<!-- Nothing to record yet. -->
+		{:else if sandboxed}
 			<span class="text-xs text-secondary">Sandbox-isolated: not recordable</span>
 		{:else if recorder.active || recorder.stopping}
 			<span class="flex items-center gap-1 text-xs text-primary">
@@ -188,15 +195,26 @@
 
 	{#if loadError}
 		<div class="text-sm text-red-600 dark:text-red-400">Could not load the app: {loadError}</div>
-	{:else if sandboxed}
-		<div class="text-sm text-secondary max-w-2xl">
-			This app is opted into sandbox isolation, so it runs in an opaque-origin frame that nothing on
-			this page can read — including the recorder. Turn isolation off in the app's settings to
-			record a demo of it.
-		</div>
 	{:else if !app}
 		<div class="flex items-center gap-2 text-sm text-secondary">
 			<Loader2 size={14} class="animate-spin" /> Loading the app…
+		</div>
+	{:else if trustPrompt && !viewerIsolates}
+		<AppTrustPrompt
+			deployedBy={trustPrompt.deployed_by}
+			onContinue={() => {
+				if (!trustPrompt) return
+				storeAppTrust(trustPrompt.email, workspace, path, trustPrompt.version)
+				trustPrompt = undefined
+				renderTrusted = true
+			}}
+		/>
+	{:else if sandboxed}
+		<div class="text-sm text-secondary max-w-2xl">
+			This app runs isolated for you, in an opaque-origin frame that nothing on this page can read,
+			including the recorder. That is the case when it is opted into sandbox isolation (turn it off
+			in the app's settings to record a demo of it), when you are not a member of its workspace, or
+			when it was deployed again while loading (reopen this step).
 		</div>
 	{:else if recording}
 		<!-- What was captured, in the same player the Hub page will use. -->

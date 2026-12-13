@@ -321,9 +321,11 @@ export function formatAppRunsForChat(runs: RawAppRunSummary[]): string {
 	return JSON.stringify(runs, null, 2)
 }
 
-/** `sandbox` attribute of a sandbox-isolated app's frame, deployed or in the editor preview. */
+/** `sandbox` attribute of a sandbox-isolated app's frame, deployed or in the editor preview.
+ * Top navigation needs a click in the app: without one it could open an editor of another app,
+ * which runs that app in the page with no frame around it. */
 export const RAW_APP_SANDBOX_FLAGS =
-	'allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals allow-top-navigation'
+	'allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals allow-top-navigation-by-user-activation'
 
 /** Envelope type for a sandboxed pop-out's relayed messages. */
 export const RAW_APP_PREVIEW_RELAY = 'wm:previewRelay'

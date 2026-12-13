@@ -17258,6 +17258,11 @@ paths:
       parameters:
         - $ref: "#/components/parameters/WorkspaceId"
         - $ref: "#/components/parameters/ScriptPath"
+        - name: version
+          description: the app version the editor loaded; the live version when omitted
+          in: query
+          schema:
+            type: integer
       responses:
         "200":
           description: editor trust
@@ -17280,9 +17285,18 @@ paths:
                     required:
                       - version
                       - deployed_by
+                  version:
+                    type: integer
+                    description: The version this answer is about.
+                  viewer_isolates:
+                    type: boolean
+                    description: >
+                      Whether the app viewer renders this app isolated for the
+                      caller.
                   viewer_email:
                     type: string
                 required:
+                  - viewer_isolates
                   - viewer_email
 
   /w/{workspace}/apps/get/lite/{path}:
@@ -41512,6 +41526,13 @@ components:
           required:
             - version
             - deployed_by
+        trust_version:
+          type: integer
+          nullable: true
+          description: >
+            The app version trust_prompt (or its absence) was decided on, when
+            the app renders with the viewer's session. The viewer renders that
+            version only, and asks again for any other.
         icon:
           $ref: "#/components/schemas/AppIcon"
           description: >

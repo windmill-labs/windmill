@@ -1,7 +1,7 @@
 import { parseHttpUrl } from '$lib/navigationTarget'
 
 /** Same-origin pages a sandboxed app may send its viewer to: app views. */
-export const APP_VIEW_PREFIXES = ['/apps/get/', '/a/', '/public/']
+export const APP_VIEW_PREFIXES = ['/apps/get/', '/apps_raw/get/', '/a/', '/public/']
 
 /** Where a sandboxed app's navigation request may take its viewer, or undefined. */
 export function appNavigationTarget(href: string, origin: string): URL | undefined {

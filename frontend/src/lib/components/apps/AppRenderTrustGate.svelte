@@ -7,19 +7,24 @@
 	import { hasStoredAppTrust, storeAppTrust } from './appTrust'
 
 	// Mounts an app's editor, whose expressions, frontend scripts, previews and bundle run in
-	// this page with the viewer's session, only once the viewer trusts the live version: they
+	// this page with the viewer's session, only once the viewer trusts the loaded version: they
 	// deployed it, or answered the viewer's trust prompt for it (here or in the viewer).
 	// An app seeded from elsewhere (`seedSource`) waits for the viewer to run it instead: its
 	// content is not the workspace's, and a link alone can seed it.
 	let {
 		workspace,
 		path,
+		version,
 		seedSource,
 		children
 	}: {
 		workspace: string
 		/** Empty for an app that has no path yet: there is no deployed version to ask about. */
 		path: string
+		/** The deployed version the editor loaded; the live one when unset. The answer is for
+		 * this version, so a deploy landing between the editor's read and this one is not
+		 * mounted on an answer about another version. */
+		version?: number
 		/** Where the editor's content came from, when it is not a saved app or draft. */
 		seedSource?: string
 		children: Snippet
@@ -36,9 +41,12 @@
 			trusted = true
 			return
 		}
-		AppService.getAppEditorTrust({ workspace, path })
+		AppService.getAppEditorTrust({ workspace, path, version })
 			.then((r) => {
 				const p = r.trust_prompt
+				if (version !== undefined && r.version !== version) {
+					throw new Error(`asked about version ${version}, answered about ${r.version}`)
+				}
 				if (!p || hasStoredAppTrust(r.viewer_email, workspace, path, p.version)) {
 					trusted = true
 				} else {

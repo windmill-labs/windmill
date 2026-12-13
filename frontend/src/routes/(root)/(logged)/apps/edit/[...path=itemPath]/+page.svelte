@@ -39,6 +39,9 @@
 	let seedSource = $state<string | undefined>(undefined)
 	/** Remounts the gate per seeded load, so running one seed does not run the next. */
 	let seedLoad = $state(0)
+	/** The deployed version this page's last load read, which the trust gate asks about. Only a
+	 * load sets it, not this editor's own deploys, which must not remount it. */
+	let loadedVersion = $state<number | undefined>(undefined)
 	function seededFrom(source: string, consentKey?: string) {
 		// The product's own Fork / Duplicate / Restore controls were the user's action already.
 		if (consentKey && takeSeedConsent(consentKey)) return
@@ -324,6 +327,7 @@
 				? undefined
 				: backendApp.versions[backendApp.versions.length - 1]
 		deployedHeadVersion = headVersion != null ? String(headVersion) : undefined
+		loadedVersion = headVersion ?? undefined
 		const backendApp_ = structuredClone(stateSnapshot(backendApp))
 		savedApp = {
 			summary: backendApp_.summary,
@@ -519,10 +523,11 @@
 />
 
 {#if app}
-	{#key seedLoad}
+	{#key `${seedLoad}:${loadedVersion}`}
 		<AppRenderTrustGate
 			workspace={$workspaceStore ?? ''}
 			path={page.params.path ?? ''}
+			version={loadedVersion}
 			{seedSource}
 		>
 			{#key redraw}

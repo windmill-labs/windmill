@@ -990,7 +990,7 @@ async fn get_raw_app_data(
                 http::header::CONTENT_SECURITY_POLICY,
                 "sandbox allow-scripts allow-forms allow-popups \
                  allow-popups-to-escape-sandbox allow-downloads allow-modals \
-                 allow-top-navigation",
+                 allow-top-navigation-by-user-activation",
             );
         // When the public app page is embedded in a cross-origin-isolated page
         // (`wm_coep` opt-in, COEP `require-corp`), this nested wrapper document
@@ -1418,6 +1418,7 @@ async fn get_app(
 async fn get_app_lite(
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
+    Extension(db): Extension<DB>,
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<AppWithLastVersion> {
     let path = path.to_path();
@@ -1439,7 +1440,11 @@ async fn get_app_lite(
 
     tx.commit().await?;
 
-    let app = not_found_if_none(app_o, "App", path)?;
+    let mut app = not_found_if_none(app_o, "App", path)?;
+    // The bundle of the version read here: fetched apart, it could be a later deploy's.
+    if app.raw_app {
+        app.bundle_secret = Some(compute_bundle_secret(&db, &w_id, &app.versions).await?);
+    }
     Ok(Json(app))
 }
 
@@ -1967,11 +1972,11 @@ pub async fn build_embed_token_response(
         || query.isolate
         || !viewer_gets_unsandboxed_render(db, w_id, opt_authed, viewer_token).await?;
     // An external JWT's issuer embeds the app it chose, so its viewers are not asked.
-    let trust_prompt = match opt_authed {
+    let VersionTrust { version: trust_version, prompt: trust_prompt } = match opt_authed {
         Some(authed) if !sandbox && !is_ext_jwt_bearer(viewer_token) => {
-            live_version_trust_prompt(db, w_id, app_path, authed).await?
+            version_trust(db, w_id, app_path, authed, None).await?
         }
-        _ => None,
+        _ => VersionTrust::default(),
     };
     // Only advertise scopes where a token could actually be minted, so the viewer
     // is never shown a permission prompt that can grant nothing: an anonymous
@@ -2052,6 +2057,7 @@ pub async fn build_embed_token_response(
         sdk_scopes,
         viewer_email,
         trust_prompt,
+        trust_version,
         icon,
         moved_to: None,
     })
@@ -2090,25 +2096,49 @@ async fn viewer_gets_unsandboxed_render(
     Ok(trusted)
 }
 
-/// The prompt for `authed` before the live version of `app_path` runs with their session:
-/// `None` when they deployed it, or when no version is deployed.
-async fn live_version_trust_prompt(
+#[derive(Default)]
+struct VersionTrust {
+    /// The version the answer is about: what the caller may render on it, and nothing else.
+    version: Option<i64>,
+    prompt: Option<TrustPrompt>,
+}
+
+/// Whether `authed` is asked before `version` of `app_path` (its live version when `None`) runs
+/// with their session: not when they deployed it, nor when no such version exists.
+///
+/// `created_by` is a workspace username, which a later member can be given once its holder is
+/// removed. So the deployer is the enabled member who held that username when the version was
+/// deployed (their row predates it; a rename keeps the row), matched to the viewer by email.
+async fn version_trust(
     db: &DB,
     w_id: &str,
     app_path: &str,
     authed: &ApiAuthed,
-) -> Result<Option<TrustPrompt>> {
-    Ok(sqlx::query!(
-        "SELECT av.id, av.created_by FROM app a
-                    JOIN app_version av ON av.id = a.versions[array_upper(a.versions, 1)]
-                    WHERE a.workspace_id = $1 AND a.path = $2",
-        w_id,
-        app_path
+    version: Option<i64>,
+) -> Result<VersionTrust> {
+    let row: Option<(i64, String, bool)> = sqlx::query_as(
+        "SELECT av.id, av.created_by, EXISTS (
+                SELECT 1 FROM usr u
+                WHERE u.workspace_id = a.workspace_id AND u.username = av.created_by
+                    AND u.email = $3 AND NOT u.disabled AND u.created_at <= av.created_at
+            ) FROM app a
+            JOIN app_version av ON av.app_id = a.id
+                AND av.id = COALESCE($4, a.versions[array_upper(a.versions, 1)])
+            WHERE a.workspace_id = $1 AND a.path = $2",
     )
+    .bind(w_id)
+    .bind(app_path)
+    .bind(&authed.email)
+    .bind(version)
     .fetch_optional(db)
-    .await?
-    .filter(|v| v.created_by != authed.username)
-    .map(|v| TrustPrompt { version: v.id, deployed_by: v.created_by }))
+    .await?;
+    Ok(match row {
+        None => VersionTrust::default(),
+        Some((version, deployed_by, deployed_by_viewer)) => VersionTrust {
+            version: Some(version),
+            prompt: (!deployed_by_viewer).then(|| TrustPrompt { version, deployed_by }),
+        },
+    })
 }
 
 #[derive(Serialize)]
@@ -2118,7 +2148,19 @@ struct AppEditorTrust {
     /// covers both.
     #[serde(skip_serializing_if = "Option::is_none")]
     trust_prompt: Option<TrustPrompt>,
+    /// The version this answer is about: the one asked for, or the live one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<i64>,
+    /// Whether the viewer renders the app isolated for the caller (`build_embed_token_response`),
+    /// for the pages that render it outside an editor.
+    viewer_isolates: bool,
     viewer_email: String,
+}
+
+#[derive(Deserialize)]
+struct AppEditorTrustQuery {
+    /// The version the editor loaded, when it is not to be asked about the live one.
+    version: Option<i64>,
 }
 
 /// What the editors need to ask before mounting `path`, whose expressions, frontend scripts
@@ -2126,12 +2168,40 @@ struct AppEditorTrust {
 async fn get_app_editor_trust(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
     Path((w_id, path)): Path<(String, StripPath)>,
+    Query(query): Query<AppEditorTrustQuery>,
 ) -> JsonResult<AppEditorTrust> {
     let path = path.to_path();
     check_scopes(&authed, || format!("apps:read:{}", path))?;
-    let trust_prompt = live_version_trust_prompt(&db, &w_id, path, &authed).await?;
-    Ok(Json(AppEditorTrust { trust_prompt, viewer_email: authed.email.clone() }))
+    // The answer below is read past the caller's row-level access, so it is only for an app they
+    // can read. Any other path, a new app's included, has nothing deployed to ask about.
+    let mut tx = user_db.begin(&authed).await?;
+    let policy: Option<String> =
+        sqlx::query_scalar("SELECT policy::text FROM app WHERE workspace_id = $1 AND path = $2")
+            .bind(&w_id)
+            .bind(path)
+            .fetch_optional(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    let Some(policy) = policy else {
+        return Ok(Json(AppEditorTrust {
+            trust_prompt: None,
+            version: None,
+            viewer_isolates: true,
+            viewer_email: authed.email.clone(),
+        }));
+    };
+    let policy = parse_embed_policy(&policy)?;
+    let viewer_isolates =
+        policy.sandbox || !viewer_gets_unsandboxed_render(&db, &w_id, Some(&authed), None).await?;
+    let trust = version_trust(&db, &w_id, path, &authed, query.version).await?;
+    Ok(Json(AppEditorTrust {
+        trust_prompt: trust.prompt,
+        version: trust.version,
+        viewer_isolates,
+        viewer_email: authed.email.clone(),
+    }))
 }
 
 #[derive(Deserialize)]
@@ -2238,6 +2308,10 @@ pub struct EmbedTokenResponse {
     /// its live version: the viewer is asked to trust it before its code runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_prompt: Option<TrustPrompt>,
+    /// The version `trust_prompt` (or its absence) was decided on, when the app renders with the
+    /// viewer's session: the viewer renders that version only, and asks again for any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_version: Option<i64>,
     /// The app's icon, an image with its data URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<serde_json::Value>,
@@ -2354,6 +2428,7 @@ pub async fn mint_app_embed_token(
         sdk_scopes: None,
         viewer_email: None,
         trust_prompt: None,
+        trust_version: None,
         icon: None,
         moved_to: None,
     })

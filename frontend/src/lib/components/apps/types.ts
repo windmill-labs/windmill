@@ -409,6 +409,14 @@ export const IS_APP_PUBLIC_CONTEXT_KEY = 'isAppPublicContext' as const
 // trust prompt, which covers the markup approval too.
 export const APP_TRUSTED_CONTEXT_KEY = 'appTrustedByViewer' as const
 
+/** The app version the viewer's render decision was made on, when the app renders with the
+ * viewer's session: a loaded value of any other version is not rendered, and `recheck` asks again. */
+export const APP_RENDER_VERSION_CONTEXT_KEY = 'appRenderVersion' as const
+export type AppRenderVersion = {
+	readonly version: number | undefined
+	recheck(loadedVersion: number | undefined): void
+}
+
 // Set by PublicAppFrame in opaque-viewer mode (WIN-2006). Lets the app relay
 // top-level navigations (e.g. navbar links to another app) to the embedder,
 // since navigating inside the opaque iframe would load the SPA cookieless.
