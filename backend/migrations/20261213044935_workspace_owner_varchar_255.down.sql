@@ -1,0 +1,1 @@
+ALTER TABLE workspace ALTER COLUMN owner TYPE VARCHAR(50);

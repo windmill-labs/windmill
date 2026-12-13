@@ -1508,3 +1508,55 @@ async fn test_service_account_session_is_scoped_to_its_workspace(
     assert_eq!(global["email"], own["email"]);
     Ok(())
 }
+
+/// Creating a workspace fork must succeed when the caller's email (e.g. a generated
+/// service-account address) is longer than 50 characters (`workspace.owner`).
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_create_fork_with_long_owner_email(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    let long_email = "service-account-ci@longcreator.production-ws.sa.wm.dev";
+    assert!(long_email.len() > 50);
+
+    sqlx::query(
+        "INSERT INTO password(email, password_hash, login_type, super_admin, verified, name, username)
+         VALUES ($1, 'not-a-real-hash', 'password', false, true, 'Long SA', 'svc-long')",
+    )
+    .bind(long_email)
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO usr(workspace_id, email, username, is_admin, role)
+         VALUES ('test-workspace', $1, 'svc-long', true, 'Admin')",
+    )
+    .bind(long_email)
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO token(token_hash, token_prefix, token, email, label, super_admin, workspace_id, admin)
+         VALUES (encode(sha256('LONG_SA_TOKEN'::bytea), 'hex'), 'LONG_SA_TO', 'LONG_SA_TOKEN', $1, 'sa token', false, 'test-workspace', true)",
+    )
+    .bind(long_email)
+    .execute(&db)
+    .await?;
+
+    let resp = client()
+        .post(format!(
+            "http://localhost:{port}/api/w/test-workspace/workspaces/create_fork"
+        ))
+        .header("Authorization", "Bearer LONG_SA_TOKEN")
+        .json(&json!({"id": "wm-fork-long-owner", "name": "repro"}))
+        .send()
+        .await?;
+    let status = resp.status();
+    let body = resp.text().await?;
+    assert_eq!(status, 200, "create_fork failed: {body}");
+
+    let owner: String = sqlx::query_scalar("SELECT owner FROM workspace WHERE id = 'wm-fork-long-owner'")
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(owner, long_email);
+    Ok(())
+}
