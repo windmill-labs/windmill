@@ -1,3 +1,4 @@
+import { encodePathParam } from '$lib/apiPathParams'
 import { ScriptService, type Script } from '$lib/gen'
 
 export async function deleteScript(hash: string, workspace: string) {
@@ -42,7 +43,7 @@ export async function loadScript(hash: string, workspace: string): Promise<any> 
 export function curlCommand(async: boolean, args: any, $page: any, workspace: string, script: any) {
 	return `curl -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" -X POST -d '${JSON.stringify(
 		args
-	)}' ${$page.url.protocol}//${$page.url.hostname}/api/w/${workspace}/jobs/run${
+	)}' ${$page.url.protocol}//${$page.url.hostname}/api/w/${encodePathParam('workspace', workspace ?? '')}/jobs/run${
 		async ? '' : '_wait_result'
 	}/p/${script?.path}`
 }

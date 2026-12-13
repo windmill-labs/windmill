@@ -89,7 +89,7 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 	const aiChatManager = getAiChatManager()
 	// The section acts on `ws`, which in a session is not the nav workspace, so the link
 	// has to name it or it opens settings the user may not administer.
-	let aiSettingsHref = $derived(`/workspace_settings?workspace=${ws}&tab=ai`)
+	let aiSettingsHref = $derived(`/workspace_settings?workspace=${encodeURIComponent(ws ?? '')}&tab=ai`)
 
 	let mode = $derived(aiChatManager.mode)
 	// `actingUser?.is_admin` is the role in the nav workspace, not necessarily in `ws`, so

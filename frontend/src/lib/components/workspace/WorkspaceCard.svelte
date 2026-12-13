@@ -14,6 +14,7 @@
 	import { twMerge } from 'tailwind-merge'
 	import { devLabelWord } from '$lib/utils/devWorkspaceLabel'
 	import DevWorkspaceBadge from '$lib/components/DevWorkspaceBadge.svelte'
+	import ForkPullRequestBadge from '$lib/components/ForkPullRequestBadge.svelte'
 
 	interface ExtendedWorkspace extends UserWorkspace {
 		_children?: ExtendedWorkspace[]
@@ -157,6 +158,13 @@
 						{:else}
 							<span class="font-mono text-2xs text-secondary truncate">
 								{workspace.id}
+							</span>
+						{/if}
+						{#if isForked && !isWorkspaceArchived(workspace)}
+							<!-- The row enters the workspace on click and Enter; the badge opens the PR instead. -->
+							<!-- svelte-ignore a11y_no_static_element_interactions -->
+							<span onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
+								<ForkPullRequestBadge workspace={workspace.id} place="workspace_list" />
 							</span>
 						{/if}
 					</div>

@@ -371,3 +371,49 @@ async fn test_list_search_scope_filtering(db: Pool<Postgres>) -> anyhow::Result<
 
     Ok(())
 }
+
+/// A delete that removes no flow row leaves the flow's drafts in place.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_delete_flow_matching_no_row_keeps_drafts(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let path = "u/test-user/shared_flow";
+
+    let resp = authed(client().post(format!(
+        "http://localhost:{port}/api/w/test-workspace/flows/create"
+    )))
+    .json(&new_flow(path, "Shared flow"))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 201, "create: {}", resp.text().await?);
+    sqlx::query(
+        "UPDATE flow SET extra_perms = '{\"u/test-user-2\": false}' WHERE workspace_id = 'test-workspace' AND path = $1",
+    )
+    .bind(path)
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO draft (workspace_id, path, typ, value) VALUES ('test-workspace', $1, 'flow', '{}')",
+    )
+    .bind(path)
+    .execute(&db)
+    .await?;
+
+    let resp = client()
+        .delete(flow_url(port, "delete", path))
+        .header("Authorization", "Bearer SECRET_TOKEN_2")
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 404, "{}", resp.text().await?);
+
+    let drafts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM draft WHERE workspace_id = 'test-workspace' AND path = $1",
+    )
+    .bind(path)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(drafts, 1);
+
+    Ok(())
+}

@@ -1,7 +1,7 @@
 import type { AIProvider } from '$lib/gen'
 import type { Item } from '$lib/utils'
 import type { Component } from 'svelte'
-import { REASONING_OFF } from './reasoningRegistry'
+import { REASONING_OFF, type CustomAiReasoningLevels } from './reasoningRegistry'
 
 /**
  * The contract between a chat and its model button.
@@ -110,6 +110,8 @@ export type ChatModelSettingsReasoning = {
 	 * shows the model as unable to think.
 	 */
 	typedWhenUnknown: boolean
+	/** The levels a Custom AI model's resource translates, where the chat knows them. */
+	customAi?: CustomAiReasoningLevels
 	onSelect: (token: string) => void
 }
 
@@ -131,9 +133,11 @@ export const REASONING_PROVIDER_DEFAULT = 'default'
 export function carriedReasoning(
 	current: string | undefined,
 	offToken: string | undefined,
-	capability: { levels: string[]; canDisable: boolean }
+	capability: { levels: string[]; canDisable: boolean; known?: boolean }
 ): string | undefined {
-	if (current === undefined || current === '') return undefined
+	// Guessed levels: the endpoint may reject reasoning_effort, so only a level picked on
+	// this model is sent.
+	if (current === undefined || current === '' || capability.known === false) return undefined
 	if (offToken !== undefined && current === offToken) {
 		return capability.canDisable ? current : undefined
 	}
@@ -169,7 +173,12 @@ export function reasoningDisplay(
 	// An off position only where the model can truly disable, else the provider would
 	// coerce it to the lowest level; then the provider-native levels.
 	const offToken = capability.canDisable ? reasoning.offToken : undefined
-	const stops = [...(offToken !== undefined ? [offToken] : []), ...capability.levels]
+	let stops = [...(offToken !== undefined ? [offToken] : []), ...capability.levels]
+	// A lone stop draws no slider, so it could never be picked: where unset is a state of its
+	// own, it becomes the other stop ('' is unset to the request resolvers).
+	if (stops.length === 1 && !reasoning.sendsDefaultWhenUnset && offToken !== '') {
+		stops = offToken !== undefined ? [offToken, ''] : ['', stops[0]]
+	}
 	// An agent whose model disables by omission stores the empty string, which the run
 	// treats as no effort at all — so an unset value already sits on that stop.
 	const isOff = offToken !== undefined && (reasoning.value ?? '') === offToken

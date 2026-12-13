@@ -1,5 +1,6 @@
 //! A Viewer app runs a script or flow its policy does not declare only if the caller can read it,
-//! as `/jobs/run/p` does.
+//! as `/jobs/run/p` does, and for a scoped token only with the `jobs:run` scope `/jobs/run/p`
+//! requires.
 
 use serde_json::json;
 use sqlx::{Pool, Postgres};
@@ -75,5 +76,72 @@ async fn an_undeclared_path_is_resolved_with_the_callers_rls(
         let (status, body) = run(path).await;
         assert!(status.is_success(), "{path}: {status} {body}");
     }
+    Ok(())
+}
+
+#[sqlx::test(fixtures("base"))]
+async fn an_undeclared_path_takes_the_run_scope_of_a_direct_run(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let ws = format!(
+        "http://localhost:{}/api/w/test-workspace",
+        server.addr.port()
+    );
+    sqlx::raw_sql(
+        r#"INSERT INTO script (workspace_id, created_by, content, schema, summary, description, path,
+                             hash, language, lock, kind, extra_perms)
+            VALUES ('test-workspace', 'test-user', 'export function main() { return 1 }', '{}', '', '',
+                    'u/test-user/declared', 990011, 'bun', '', 'script', '{}'),
+                   ('test-workspace', 'test-user', 'export function main() { return 1 }', '{}', '', '',
+                    'u/test-user/other', 990012, 'bun', '', 'script', '{}');
+         INSERT INTO app (id, workspace_id, path, summary, policy, versions)
+            VALUES (990013, 'test-workspace', 'u/test-user/vapp2', '',
+                    '{"execution_mode": "viewer", "triggerables_v2":
+                      {"a:script/u/test-user/declared": {"static_inputs": {}, "one_of_inputs": {}}}}'::jsonb,
+                    '{}');"#,
+    )
+    .execute(&db)
+    .await?;
+
+    let client = reqwest::Client::new();
+    let mint = |scopes: serde_json::Value| {
+        let (ws, client) = (ws.clone(), client.clone());
+        async move {
+            client
+                .post(ws.replace("/w/test-workspace", "/users/tokens/create"))
+                .bearer_auth("SECRET_TOKEN")
+                .json(&json!({ "label": "scoped", "scopes": scopes }))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        }
+    };
+    let app_only = mint(json!(["apps:run:u/test-user/vapp2"])).await;
+    let with_run = mint(json!([
+        "apps:run:u/test-user/vapp2",
+        "jobs:run:scripts:u/test-user/other"
+    ]))
+    .await;
+    let run = |token: String, path: &'static str| {
+        let (ws, client) = (ws.clone(), client.clone());
+        async move {
+            client
+                .post(format!("{ws}/apps_u/execute_component/u/test-user/vapp2"))
+                .bearer_auth(token)
+                .json(&json!({ "component": "a", "path": path, "args": {} }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    assert!(run(app_only.clone(), "script/u/test-user/declared").await.is_success());
+    assert_eq!(run(app_only, "script/u/test-user/other").await, 403);
+    assert!(run(with_run, "script/u/test-user/other").await.is_success());
     Ok(())
 }

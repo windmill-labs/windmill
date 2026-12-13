@@ -2691,13 +2691,16 @@ pub async fn fetch_flow_node_query(
 
 pub async fn fetch_raw_script_from_app_query(
     db: &DB,
+    w_id: &str,
     id: i64,
     loc: &'static Location<'_>,
 ) -> error::Result<RawScript> {
     sqlx::query!(
-        "SELECT lock, code, modules AS \"modules: serde_json::Value\"
-         FROM app_script WHERE id = $1 LIMIT 1",
+        "SELECT s.lock, s.code, s.modules AS \"modules: serde_json::Value\"
+         FROM app_script s JOIN app a ON a.id = s.app
+         WHERE s.id = $1 AND a.workspace_id = $2 LIMIT 1",
         id,
+        w_id,
     )
     .fetch_optional(db)
     .await

@@ -539,15 +539,17 @@ async fn move_s3_file(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
         return Err("`dest_s3` is the file's current key: nothing to move".to_string());
     }
     let storage = storage_arg(args);
-    // A GET on the browser's own route, which writes.
-    ctx.get(&with_query(
-        ctx.ws("job_helpers/move_s3_file"),
-        &[
-            ("src_file_key", Some(key)),
-            ("dest_file_key", Some(dest)),
-            ("storage", storage),
-        ],
-    ))
+    ctx.post(
+        &with_query(
+            ctx.ws("job_helpers/move_s3_file"),
+            &[
+                ("src_file_key", Some(key)),
+                ("dest_file_key", Some(dest)),
+                ("storage", storage),
+            ],
+        ),
+        Value::Null,
+    )
     .await?;
     Ok(format!("Moved `{key}` to `{dest}`{}.", in_storage(storage)))
 }

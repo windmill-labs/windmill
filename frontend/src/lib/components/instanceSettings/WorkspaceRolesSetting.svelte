@@ -7,6 +7,7 @@
 	import RoleMcpAccessEditor from '../settings/RoleMcpAccessEditor.svelte'
 	import type {
 		McpRoleSetting,
+		RoleHub,
 		RoleCapabilities,
 		RoleCapabilitiesPatch,
 		RoleDefinition
@@ -26,12 +27,14 @@
 
 	interface Props {
 		values: Writable<Record<string, any>>
+		/** The roles as last loaded or saved. */
+		savedValue?: unknown
 		loading?: boolean
 		/** Without a valid license the stored list keeps applying but can only be reset. */
 		unlicensed?: boolean
 	}
 
-	let { values, loading = false, unlicensed = false }: Props = $props()
+	let { values, savedValue, loading = false, unlicensed = false }: Props = $props()
 
 	const disabled = $derived(loading || unlicensed)
 
@@ -43,6 +46,7 @@
 		label: string
 		capabilities: RoleCapabilitiesPatch
 		mcp: McpRoleSetting | undefined
+		hub: RoleHub | undefined
 		open: boolean
 	}
 
@@ -60,6 +64,7 @@
 			label: r.label ?? '',
 			capabilities: structuredClone(r.capabilities ?? {}),
 			mcp: structuredClone(r.mcp ?? undefined),
+			hub: structuredClone(r.hub ?? undefined),
 			open: false
 		}))
 	}
@@ -69,7 +74,8 @@
 			name: r.name.trim(),
 			...(r.label.trim() ? { label: r.label.trim() } : {}),
 			...(isEmptyPatch(r.capabilities) ? {} : { capabilities: r.capabilities }),
-			...(r.mcp ? { mcp: r.mcp } : {})
+			...(r.mcp ? { mcp: r.mcp } : {}),
+			...(r.hub ? { hub: r.hub } : {})
 		}))
 		return isDefaultInstanceRoles(list) ? undefined : list
 	}
@@ -106,7 +112,15 @@
 	function addRole() {
 		rows = [
 			...rows,
-			{ id: nextId++, name: '', label: '', capabilities: {}, mcp: undefined, open: true }
+			{
+				id: nextId++,
+				name: '',
+				label: '',
+				capabilities: {},
+				mcp: undefined,
+				hub: undefined,
+				open: true
+			}
 		]
 	}
 
@@ -246,6 +260,12 @@
 							inheritedText="Default"
 							{disabled}
 							onchange={(p) => (row.capabilities = p)}
+							hub={row.hub}
+							savedHub={(savedValue as RoleDefinition[] | undefined)?.find(
+								(r) => r.name === row.name
+							)?.hub}
+							roleLabel={row.label.trim() || row.name}
+							onhubchange={(h) => (row.hub = h)}
 						/>
 						<RoleMcpAccessEditor
 							setting={row.mcp}

@@ -374,7 +374,7 @@ impl<B: McpBackend> ServerHandler for SessionRunner<B> {
             tools.push(get_workspace_context_tool());
             tools.extend(
                 self.backend
-                    .session_tools(listed)
+                    .session_tools(listed, granted)
                     .into_iter()
                     .map(with_workspace_id_arg),
             );

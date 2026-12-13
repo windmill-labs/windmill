@@ -6,6 +6,7 @@
 	import { AIMode } from '../copilot/chat/AIChatManager.svelte'
 	import { ExternalLink } from 'lucide-svelte'
 	import { Alert } from '../common'
+	import type { Snippet } from 'svelte'
 
 	const MAX_CUSTOM_PROMPT_LENGTH = 5000
 
@@ -28,6 +29,8 @@
 		// When set, render a link to the full AI settings page in the footer
 		settingsHref?: string
 		fixedHeight?: 'xs' | 'sm' | 'md' | 'lg' | 'xl' | 'xxl'
+		// Extra fields rendered after the prompts, saved and reset with them by the caller
+		extra?: Snippet
 	}
 
 	let {
@@ -43,7 +46,8 @@
 		title = 'Customize AI System Prompts',
 		target = '#content',
 		settingsHref = undefined,
-		fixedHeight = 'xxl'
+		fixedHeight = 'xxl',
+		extra = undefined
 	}: Props = $props()
 
 	const placeholders: Record<AIMode, string> = {
@@ -186,6 +190,7 @@
 					</Label>
 				</div>
 			{/each}
+			{@render extra?.()}
 		</div>
 
 		{#if !readOnly}

@@ -17,7 +17,8 @@ use sql_builder::{prelude::Bind, SqlBuilder};
 use sqlx::{Postgres, Transaction};
 use std::str::FromStr;
 use windmill_api_auth::{
-    build_scope_path_predicate, check_run_scopes, check_scopes, composed::check_new_hub_paths,
+    build_scope_path_predicate, check_run_scopes, check_scopes,
+    composed::{check_builder_can_name_hub, check_new_hub_paths, resolve_hub_naming},
     maybe_refresh_folders, require_super_admin, ApiAuthed,
 };
 use windmill_audit::audit_oss::audit_log;
@@ -393,7 +394,7 @@ async fn create_schedule(
         ns.on_success.as_deref(),
     ]);
     new_runnables.extend(target);
-    check_new_hub_paths(&new_runnables, &[], &authed, &db, &w_id).await?;
+    check_builder_can_name_hub(&new_runnables, &authed, &db, &w_id).await?;
     check_run_scopes(
         &authed,
         new_runnables
@@ -652,6 +653,7 @@ async fn edit_schedule(
         es.on_recovery.as_deref(),
         es.on_success.as_deref(),
     ]);
+    let hub = resolve_hub_naming(&new_handlers, &authed, &db, &w_id).await?;
     let mut tx = user_db.begin(&authed).await?;
 
     validate_retry(&es.retry)?;
@@ -663,16 +665,13 @@ async fn edit_schedule(
 
     let before = trigger_history::snapshot_row(&mut *tx, "schedule", &w_id, path).await?;
     check_new_hub_paths(
+        &hub,
         &new_handlers,
         &handler_runnables(
             ["on_failure", "on_recovery", "on_success"]
                 .map(|f| before.as_ref().and_then(|b| b.get(f)?.as_str())),
         ),
-        &authed,
-        &db,
-        &w_id,
-    )
-    .await?;
+    )?;
     // The edit sets the stored target's args, so its run scope is checked as on create.
     let target = before.as_ref().and_then(|b| {
         RunnableRef::from_path(

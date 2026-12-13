@@ -14,6 +14,7 @@ import {
 	parseTree as parseJsoncTree,
 	type ParseError
 } from 'jsonc-parser'
+import { apiPath } from '$lib/apiPathParams'
 
 // export type RunnableWithFields = any
 
@@ -387,6 +388,7 @@ export function unsandboxedRawAppHtml(
 	baseUrl: string,
 	initialHash: string
 ) {
+	const bundleUrl = baseUrl + apiPath`/api/w/${workspace}/apps_u/get_data/v/${secret}`
 	return `<!DOCTYPE html>
 <html>
 <head>
@@ -394,7 +396,7 @@ export function unsandboxedRawAppHtml(
 	<!-- Before the app's own stylesheet, so a bundle that wants a margin can still set one: the
 	     browser default of 8px would otherwise frame every app with a gap it never asked for. -->
 	<style>html, body { margin: 0; }</style>
-	<link rel="stylesheet" href="${baseUrl}/api/w/${workspace}/apps_u/get_data/v/${secret}.css" />
+	<link rel="stylesheet" href="${bundleUrl}.css" />
 	<script>
 		window.ctx = ${ctx ? JSON.stringify(ctx).replace(/</g, '\\u003c') : 'undefined'};
 		(function () {
@@ -435,7 +437,7 @@ export function unsandboxedRawAppHtml(
 </head>
 <body>
 	<div id="root"></div>
-	<script src="${baseUrl}/api/w/${workspace}/apps_u/get_data/v/${secret}.js"></script>
+	<script src="${bundleUrl}.js"></script>
 </body>
 </html>`
 }

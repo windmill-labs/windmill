@@ -1,3 +1,4 @@
+import { itemRoute } from '$lib/itemPath'
 import { asAppIcon, type AppIcon } from './apps/appIcon'
 
 export type WorkspaceItemKind = 'flow' | 'script' | 'app' | 'agent'
@@ -63,18 +64,18 @@ export function dirPathFromKey(key: string): string | undefined {
 export const leafKeyFor = (k: WorkspaceItemKind, path: string) => `leaf:${k}:${path}`
 
 export function editPathFor(item: WorkspaceItem): string {
-	if (item.kind === 'flow') return `/flows/edit/${item.path}`
-	if (item.kind === 'script') return `/scripts/edit/${item.path}`
-	if (item.kind === 'agent') return `/agents/edit/${item.path}`
-	return item.raw_app ? `/apps_raw/edit/${item.path}` : `/apps/edit/${item.path}`
+	if (item.kind === 'flow') return itemRoute('/flows/edit', item.path)
+	if (item.kind === 'script') return itemRoute('/scripts/edit', item.path)
+	if (item.kind === 'agent') return itemRoute('/agents/edit', item.path)
+	return item.raw_app ? itemRoute('/apps_raw/edit', item.path) : itemRoute('/apps/edit', item.path)
 }
 
 /** The deployed-version page for an item, the `/get/` counterpart of {@link editPathFor}. */
 export function viewPathFor(item: WorkspaceItem): string {
-	if (item.kind === 'flow') return `/flows/get/${item.path}`
-	if (item.kind === 'script') return `/scripts/get/${item.path}`
-	if (item.kind === 'agent') return `/agents/get/${item.path}`
-	return item.raw_app ? `/apps_raw/get/${item.path}` : `/apps/get/${item.path}`
+	if (item.kind === 'flow') return itemRoute('/flows/get', item.path)
+	if (item.kind === 'script') return itemRoute('/scripts/get', item.path)
+	if (item.kind === 'agent') return itemRoute('/agents/get', item.path)
+	return item.raw_app ? itemRoute('/apps_raw/get', item.path) : itemRoute('/apps/get', item.path)
 }
 
 type WorkspaceCache = {

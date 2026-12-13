@@ -793,10 +793,18 @@ async fn test_wm_token_cannot_mint_a_provenance_free_credential(
         resp.text().await?
     );
 
-    // No false positive: a real superadmin API token still refreshes.
+    // No false positive: a real superadmin session still refreshes. Only a session
+    // renews into one, so the fixture's API token would be refused for that reason.
+    sqlx::query(
+        "INSERT INTO token(token_hash, token_prefix, token, email, label, super_admin)
+         VALUES (encode(sha256('SA_SESSION_TOKEN'::bytea), 'hex'), 'SA_SESSIO',
+                 'SA_SESSION_TOKEN', 'test@windmill.dev', 'session', true)",
+    )
+    .execute(&db)
+    .await?;
     let resp = authed(
         client().get(format!("{base}/refresh_token")),
-        "SECRET_TOKEN",
+        "SA_SESSION_TOKEN",
     )
     .send()
     .await?;

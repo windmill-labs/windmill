@@ -3,8 +3,33 @@ import { WORKSPACE_SHOW_SLACK_CMD, WORKSPACE_SHOW_WEBHOOK_CLI_SYNC } from '$lib/
 import type { PageHeaderSubpage } from '$lib/components/pageHeaderRegistry.svelte'
 import { WORKSPACE_SETTINGS_PATH } from '$lib/components/sessions/previewPaths'
 
+export type WorkspaceSectionId =
+	| 'general'
+	| 'users'
+	| 'ai'
+	| 'premium'
+	| 'git_sync'
+	| 'dev_workspace'
+	| 'rulesets'
+	| 'slack'
+	| 'webhook'
+	| 'native_triggers'
+	| 'error_handler'
+	| 'variable_expiration'
+	| 'critical_alerts'
+	| 'windmill_data_tables'
+	| 'windmill_lfs'
+	| 'volume_storage'
+	| 'ducklake'
+	| 'dbt'
+	| 'default_app'
+	| 'shared_ui'
+	| 'dependencies'
+	| 'encryption'
+	| 'trashbin'
+
 export type WorkspaceSettingsSection = {
-	id: string
+	id: WorkspaceSectionId
 	label: string
 	aiId: string
 	aiDescription: string

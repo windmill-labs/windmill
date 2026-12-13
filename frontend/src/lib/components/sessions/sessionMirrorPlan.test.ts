@@ -76,6 +76,16 @@ describe('planSessionPush', () => {
 		expect(plan?.entry?.head).toMatchObject({ lastStateChangeAt: 42 })
 	})
 
+	it('pushes the head when the session is pinned or given an icon, so a restore keeps them', () => {
+		const plan = planSessionPush({
+			session: session({ pinned: true, icon: 'rocket' }),
+			chats: [chat('c1', 10, ['i1'])],
+			artifacts: noArtifacts,
+			sync: synced()
+		})
+		expect(plan?.entry?.head).toMatchObject({ pinned: true, icon: 'rocket' })
+	})
+
 	it('carries only the chat whose lastModified moved, plus its new images', () => {
 		const plan = planSessionPush({
 			session: session(),

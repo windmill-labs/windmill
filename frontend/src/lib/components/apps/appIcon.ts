@@ -1,4 +1,5 @@
 // Not the `$lib/gen` barrel: public app pages reach this module, and must not load the client.
+import { apiPath } from '$lib/apiPathParams'
 import { OpenAPI } from '$lib/gen/core/OpenAPI'
 
 type LucideIcon = { kind: 'lucide'; name: string; color: string }
@@ -69,7 +70,7 @@ export function appIconImageSrc(
 	path: string
 ): string {
 	if ('src' in icon) return icon.src
-	return `${OpenAPI.BASE}/w/${encodeURIComponent(workspace)}/apps/icon/${path}?v=${icon.hash}`
+	return OpenAPI.BASE + apiPath`/w/${workspace}/apps/icon/${path}?v=${encodeURIComponent(icon.hash)}`
 }
 
 /** A browser tab icon for an app icon, `undefined` where it cannot be drawn. */
