@@ -332,7 +332,9 @@ pub async fn caller_run_args(
         let db_with_authed =
             DbWithOptAuthed::from_authed(&caller, db.clone(), Some(user_db.clone()));
         let types = match schema {
-            Some(schema) if restricted && args.values().any(|v| v.get().starts_with("\"$res:")) => {
+            Some(schema)
+                if restricted && args.values().any(|v| v.get().starts_with("\"$res:")) =>
+            {
                 resource_inputs(db, w_id, &schema).await?
             }
             _ => HashMap::new(),
@@ -352,23 +354,21 @@ pub async fn caller_run_args(
                 Some((path, rt)) => {
                     resource_for_job(db, user_db, authed, w_id, &path, Some(rt), job_id).await
                 }
-                None => {
-                    async {
-                        let value = serde_json::from_str(args[&k].get())
-                            .map_err(|e| Error::BadRequest(e.to_string()))?;
-                        let value = windmill_store::resources::transform_json_value(
-                            &db_with_authed,
-                            w_id,
-                            value,
-                            &None,
-                            None,
-                            0,
-                        )
-                        .await?;
-                        encrypted_for_job(db, w_id, job_id, &value).await
-                    }
-                    .await
+                None => async {
+                    let value = serde_json::from_str(args[&k].get())
+                        .map_err(|e| Error::BadRequest(e.to_string()))?;
+                    let value = windmill_store::resources::transform_json_value(
+                        &db_with_authed,
+                        w_id,
+                        value,
+                        &None,
+                        None,
+                        0,
+                    )
+                    .await?;
+                    encrypted_for_job(db, w_id, job_id, &value).await
                 }
+                .await,
             };
             match value {
                 Ok(value) => {
