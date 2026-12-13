@@ -13,7 +13,13 @@ Symbols, not line numbers, are cited: they drift less.
   not from a browser page and keeps the cookie. A set-aside request authenticates as if it had
   no cookie: on its `?token=` if any, else anonymously on optional-auth routes, else 403. GETs
   are not covered except by `CrossSiteGetGuard`, which refuses the cookie on every GET that
-  starts a run (`run_wait_result`, `run_and_stream`). `same-site` is foreign: the
+  starts a run (`run_wait_result`, `run_and_stream`). It also refuses a cookie GET the
+  browser sent without the user or a script choosing it (`intent_refusal` in
+  `windmill-api/src/csrf.rs`): with Fetch Metadata present, only `Sec-Fetch-Dest: empty` with
+  mode `cors`/`same-origin`, or a `document` navigation with `Sec-Fetch-User: ?1` or
+  `Sec-Fetch-Site: none`, passes, so an image or frame on the instance's own page does not run
+  as its viewer. The signed approval links (`jobs_u/resume|cancel` GET) take only that second
+  check, since they are opened from email and chat. `same-site` is foreign: the
   `SameSite=Lax` cookie reaches every sibling subdomain. `SESSION_COOKIE_TRUSTED_ORIGINS`
   (comma-separated hosts or origins, `*` for all) admits named sites for both checks.
 - **`AUTH_CACHE`** caches a token's identity for 120 s. Deleting a token row purges it only for
