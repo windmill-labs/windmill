@@ -53,6 +53,8 @@
 		oauths?: Record<string, any>
 		warning?: string
 		markSettingSaved?: (key: string) => void
+		/** The setting as last loaded or saved. */
+		savedValue?: unknown
 	}
 
 	let {
@@ -63,7 +65,8 @@
 		openSmtpSettings,
 		oauths,
 		warning,
-		markSettingSaved
+		markSettingSaved,
+		savedValue
 	}: Props = $props()
 	const dispatch = createEventDispatcher()
 
@@ -356,7 +359,7 @@
 		     them). -->
 		<RetentionPeriodOverrides {values} disabled={!$enterpriseLicense || loading} />
 	{:else if setting.fieldType == 'workspace_roles'}
-		<WorkspaceRolesSetting {values} {loading} unlicensed={!$enterpriseLicense} />
+		<WorkspaceRolesSetting {values} {savedValue} {loading} unlicensed={!$enterpriseLicense} />
 	{:else}
 		<SettingCard
 			label={setting.key === 'disable_stats'

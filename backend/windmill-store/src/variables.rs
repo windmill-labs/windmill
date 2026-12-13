@@ -1169,8 +1169,10 @@ async fn delete_variable(
         w_id
     )
     .fetch_optional(&mut *tx)
-    .await?
-    .unwrap_or(false);
+    .await?;
+    // Before anything else is written: the linked resource, ws_specific rows and drafts go only
+    // with a variable row this statement actually removed.
+    let is_secret = not_found_if_none(is_secret, "Variable", path)?;
     let deleted_linked_resource = sqlx::query_scalar!(
         "DELETE FROM resource WHERE path = $1 AND workspace_id = $2
            AND strpos(value::text, to_jsonb('$var:' || path)::text) > 0
@@ -1327,7 +1329,8 @@ async fn delete_variables_bulk(
 
     let mut tx = user_db.begin(&authed).await?;
 
-    // Capture variables for trashbin per path before bulk delete
+    // Captured before the delete, trashed after it: only for the paths it actually removed.
+    let mut trash_rows = Vec::new();
     for path in &request.paths {
         let trash_var: Option<serde_json::Value> = sqlx::query_scalar(
             "SELECT to_jsonb(t) FROM variable t WHERE path = $1 AND workspace_id = $2",
@@ -1351,6 +1354,19 @@ async fn delete_variables_bulk(
             if let Some(linked) = trash_linked {
                 trash_data["linked_resource"] = linked;
             }
+            trash_rows.push((path, trash_data));
+        }
+    }
+
+    let deleted_paths = sqlx::query_scalar!(
+        "DELETE FROM variable WHERE path = ANY($1) AND workspace_id = $2 RETURNING path",
+        &request.paths,
+        w_id
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for (path, trash_data) in trash_rows {
+        if deleted_paths.contains(path) {
             windmill_common::trashbin::move_to_trash(
                 &mut *tx,
                 &w_id,
@@ -1362,14 +1378,6 @@ async fn delete_variables_bulk(
             .await?;
         }
     }
-
-    let deleted_paths = sqlx::query_scalar!(
-        "DELETE FROM variable WHERE path = ANY($1) AND workspace_id = $2 RETURNING path",
-        &request.paths,
-        w_id
-    )
-    .fetch_all(&mut *tx)
-    .await?;
     let deleted_resource_paths = sqlx::query_scalar!(
         "DELETE FROM resource WHERE path = ANY($1) AND workspace_id = $2
            AND strpos(value::text, to_jsonb('$var:' || path)::text) > 0

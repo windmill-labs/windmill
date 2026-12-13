@@ -99,6 +99,8 @@ mount {
 
 {TMP_MOUNT_BLOCK}
 
+{NUGET_USER_MOUNT}
+
 # The staging dir holding the project, its restore output and the published output; the
 # only writable path besides /tmp. Never the job dir, which the run is assembled from.
 mount {

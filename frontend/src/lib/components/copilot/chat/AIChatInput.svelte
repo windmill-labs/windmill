@@ -76,6 +76,8 @@
 		selectedContext: ContextElement[]
 		isFirstMessage?: boolean
 		disabled?: boolean
+		/** Why sending is refused while the composer stays usable, shown on the send button. */
+		sendBlockedReason?: string
 		placeholder?: string
 		initialInstructions?: string
 		initialPastes?: PasteAttachment[]
@@ -125,6 +127,7 @@
 		availableContext,
 		selectedContext = $bindable([]),
 		disabled = false,
+		sendBlockedReason = undefined,
 		isFirstMessage = false,
 		placeholder,
 		initialInstructions = '',
@@ -1334,6 +1337,7 @@
 	{@const needsTextForAttachment = needsText && !emptyDraft}
 	{@const sendDisabled =
 		disabled ||
+		!!sendBlockedReason ||
 		pendingImages > 0 ||
 		pendingFiles > 0 ||
 		pendingBlobs > 0 ||
@@ -1359,7 +1363,9 @@
 			iconOnly
 			title={isLoading
 				? 'Stop'
-				: needsTextForAttachment
+				: sendBlockedReason
+					? sendBlockedReason
+					: needsTextForAttachment
 					? 'Write a message to send with the attachment'
 					: 'Send'}
 			startIcon={{ icon: isLoading ? Square : ArrowUp }}

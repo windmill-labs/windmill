@@ -12,6 +12,7 @@
 		unsandboxedRawAppHtml
 	} from './utils'
 	import { randomSecret } from '$lib/utils/uuid'
+	import { apiPath } from '$lib/apiPathParams'
 
 	// Per-mount secret proving a `windmill:ready` came from the document we loaded.
 	// It is the only thing authenticating that document — a port proves nothing,
@@ -156,7 +157,7 @@
 				: ''
 		// wm_hs: the handshake nonce, readable only by the document we load here —
 		// see `respondCtx` for what it gates.
-		return `/api/w/${workspace}/apps_u/get_data/v/${secret}.html?${coep}wm_hs=${handshakeNonce}`
+		return apiPath`/api/w/${workspace}/apps_u/get_data/v/${secret}.html?${coep}wm_hs=${handshakeNonce}`
 	})
 
 	// Revoke blob: URLs (unsandboxed path) when they change or on unmount.
@@ -229,7 +230,7 @@
 		if (!port || nonceEcho !== handshakeNonce || (ext !== 'js' && ext !== 'css')) return
 		let text: string | undefined = undefined
 		try {
-			const res = await fetch(`/api/w/${workspace}/apps_u/get_data/v/${secret}.${ext}`, {
+			const res = await fetch(apiPath`/api/w/${workspace}/apps_u/get_data/v/${secret}.${ext}`, {
 				redirect: 'error'
 			})
 			const contentType = res.headers.get('content-type')?.split(';')[0].trim()

@@ -16,7 +16,14 @@
 	import { isCloudHosted } from '$lib/cloud'
 	import { canUserBypassRuleKind, protectionRulesState } from '$lib/workspaceProtectionRules.svelte'
 	import { useOperatingUser } from '$lib/components/operatingWorkspace.svelte'
-	import { customPathError, customUrlBaseOf, secretUrlOf, type AppAccessMode } from './appAccess'
+	import { instanceUi } from '$lib/instanceUi'
+	import {
+		appLinkOrigin,
+		customPathError,
+		customUrlBaseOf,
+		secretUrlOf,
+		type AppAccessMode
+	} from './appAccess'
 
 	interface Props {
 		workspace: string
@@ -112,7 +119,10 @@
 	load()
 
 	let embedMode = $state(false)
-	let secretUrlHref = $derived(secretUrl ? secretUrlOf(workspace, secretUrl) : undefined)
+	let linkOrigin = $derived(appLinkOrigin(mode === 'anonymous', $instanceUi))
+	let secretUrlHref = $derived(
+		secretUrl ? secretUrlOf(workspace, secretUrl, linkOrigin) : undefined
+	)
 	let appUrl = $derived(
 		`${window.location.origin}/${rawApp ? 'apps_raw' : 'apps'}/get/${appPath}?workspace=${workspace}`
 	)
@@ -127,7 +137,7 @@
 	let canSaveCustomPath = $derived(
 		!disabled && !savingCustomPath && customPathInput !== '' && customPathInput !== customPath
 	)
-	let customUrlBase = $derived(customUrlBaseOf(workspace, globalWorkspacedRoute))
+	let customUrlBase = $derived(customUrlBaseOf(workspace, globalWorkspacedRoute, linkOrigin))
 	let fullCustomUrl = $derived(customUrlBase + (customPath ?? ''))
 	// The guest JWT rides on the custom URL when set, else on the secret URL.
 	let guestJwtBase = $derived(customPath ? fullCustomUrl : secretUrlHref)

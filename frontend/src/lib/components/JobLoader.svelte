@@ -15,6 +15,7 @@
 		type OpenFlow
 	} from '$lib/gen'
 	import { getViewToken } from '$lib/viewToken'
+	import { apiPath } from '$lib/apiPathParams'
 	import { WM_LOGS_SKIPPED } from '$lib/consts'
 	import { getContext, onDestroy, tick, untrack } from 'svelte'
 	import type { SupportedLanguage } from '$lib/common'
@@ -820,7 +821,7 @@
 						params.set('view_token', viewToken)
 					}
 
-					const sseUrl = `/api/w/${workspace}/jobs_u/getupdate_sse/${id}?${params.toString()}`
+					const sseUrl = apiPath`/api/w/${workspace}/jobs_u/getupdate_sse/${id}?${params.toString()}`
 
 					currentEventSource = new EventSource(sseUrl)
 

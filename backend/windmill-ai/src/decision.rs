@@ -159,6 +159,19 @@ async fn post_decision<T: Serialize>(
         .map_err(|e| Error::ExecutionErr(format!("Failed to read the {vendor} response: {e}")))
 }
 
+/// The model a decision step runs on: the provider's default when the step names none. Usage is
+/// recorded under this name, the one the workspace's model list and rates hold.
+pub fn decision_model<'a>(provider: &AIProvider, model: &'a str) -> &'a str {
+    match (provider, model.trim()) {
+        (AIProvider::OpenAI, "") => OPENAI_DEFAULT_MODEL,
+        (AIProvider::GoogleAI, "") => GOOGLE_DEFAULT_MODEL,
+        (AIProvider::GoogleAI, model) => model.strip_prefix("models/").unwrap_or(model),
+        (AIProvider::Cloudflare, "") => CLOUDFLARE_DEFAULT_MODEL,
+        (_, "") => TYPESAFE_DEFAULT_MODEL,
+        (_, model) => model,
+    }
+}
+
 /// Answers a decision on the endpoint its provider serves.
 pub async fn run_decision(
     credentials: &ProviderCredentials,
@@ -167,6 +180,7 @@ pub async fn run_decision(
     questions: &Map<String, Value>,
     timeout: Duration,
 ) -> Result<DecisionResult> {
+    let model = decision_model(&credentials.provider, model);
     match credentials.provider {
         AIProvider::OpenAI => {
             run_openai_decisions(credentials, model, state, questions, timeout).await
@@ -293,10 +307,6 @@ async fn run_gemini_decisions(
                 .to_string(),
         ));
     }
-    let model = match model.trim() {
-        "" => GOOGLE_DEFAULT_MODEL,
-        model => model.strip_prefix("models/").unwrap_or(model),
-    };
     let endpoint = format!("{}/decisions", credentials.base_url.trim_end_matches('/'));
     let body = post_decision(
         credentials,
@@ -494,10 +504,6 @@ async fn run_openai_decisions(
     questions: &Map<String, Value>,
     timeout: Duration,
 ) -> Result<DecisionResult> {
-    let model = match model.trim() {
-        "" => OPENAI_DEFAULT_MODEL,
-        model => model,
-    };
     let endpoint = format!("{}/decisions", credentials.base_url.trim_end_matches('/'));
     let body = post_decision(
         credentials,
@@ -533,11 +539,6 @@ async fn run_systemone(
     timeout: Duration,
 ) -> Result<DecisionResult> {
     let cloudflare = credentials.provider == AIProvider::Cloudflare;
-    let model = match model.trim() {
-        "" if cloudflare => CLOUDFLARE_DEFAULT_MODEL,
-        "" => TYPESAFE_DEFAULT_MODEL,
-        model => model,
-    };
     let base = credentials.base_url.trim_end_matches('/');
     // Workers AI serves each model at its own URL; the model goes into the path, so it is held to
     // the characters a model id has.
@@ -591,6 +592,24 @@ async fn run_systemone(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn decision_model_resolves_what_the_step_leaves_blank() {
+        assert_eq!(
+            decision_model(&AIProvider::TypeSafe, " "),
+            TYPESAFE_DEFAULT_MODEL
+        );
+        assert_eq!(
+            decision_model(&AIProvider::Cloudflare, ""),
+            CLOUDFLARE_DEFAULT_MODEL
+        );
+        assert_eq!(
+            decision_model(&AIProvider::OpenAI, ""),
+            OPENAI_DEFAULT_MODEL
+        );
+        assert_eq!(decision_model(&AIProvider::GoogleAI, "models/g"), "g");
+        assert_eq!(decision_model(&AIProvider::TypeSafe, " jev-1 "), "jev-1");
+    }
 
     /// The account id goes into the URL path, so anything that could leave its segment is refused.
     #[test]

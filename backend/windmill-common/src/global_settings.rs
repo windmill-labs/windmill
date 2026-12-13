@@ -381,6 +381,8 @@ pub struct InstanceUi {
     pub accent_color: Option<serde_json::Value>,
     pub api_base_url: Option<serde_json::Value>,
     pub api_base_url_applies_to: Option<serde_json::Value>,
+    /// Where share links of anonymous apps point (`anonymous_app_domain`).
+    pub public_app_domain: Option<String>,
 }
 
 pub async fn get_instance_ui(db: &Pool<Postgres>) -> error::Result<InstanceUi> {
@@ -395,7 +397,10 @@ pub async fn get_instance_ui(db: &Pool<Postgres>) -> error::Result<InstanceUi> {
     )
     .fetch_all(db)
     .await?;
-    let mut ui = InstanceUi::default();
+    let mut ui = InstanceUi {
+        public_app_domain: crate::apps::anonymous_app_domain().map(str::to_string),
+        ..Default::default()
+    };
     for row in rows {
         match row.name.as_str() {
             INSTANCE_BANNER_SETTING => ui.instance_banner = Some(row.value),

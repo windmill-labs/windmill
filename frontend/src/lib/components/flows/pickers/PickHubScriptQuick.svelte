@@ -6,19 +6,34 @@
 		async ({
 			filter,
 			kind,
-			appFilter
+			appFilter,
+			allowed
 		}: {
 			filter: string
 			kind: HubScriptKind & string
 			appFilter: string | undefined
+			allowed?: string
 			refreshCount?: number
 		}) => {
 			try {
+				const sent = await sentAllowed(allowed)
 				return get(userStore)
 					? filter.length > 0
-						? await ScriptService.queryHubScripts({ text: filter, limit: 20, kind })
-						: ((await ScriptService.getTopHubScripts({ limit: 20, kind, app: appFilter })).asks ??
-							[])
+						? await ScriptService.queryHubScripts({
+								text: filter,
+								limit: 20,
+								kind,
+								app: appFilter,
+								allowed: sent
+							})
+						: ((
+								await ScriptService.getTopHubScripts({
+									limit: 20,
+									kind,
+									app: appFilter,
+									allowed: sent
+								})
+							).asks ?? [])
 					: undefined
 			} catch (err) {
 				console.error('Failed to fetch hub scripts:', err)
@@ -55,8 +70,10 @@
 		localCountsByIntegration
 	} from '$lib/components/pickerPopularity'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { sentAllowed, useHubPicks } from '$lib/hubPicks'
 
 	const operatingWorkspace = useOperatingWorkspace()
+	const hubPicks = useHubPicks()
 
 	let customUi: undefined | FlowBuilderWhitelabelCustomUi = getContext('customUi')
 
@@ -106,7 +123,7 @@
 		if (filter.length > 0) {
 			apps = Array.from(new Set(items?.map((x) => x.app) ?? [])).sort(popularity)
 		} else {
-			apps = allApps
+			apps = allApps.filter((app) => $hubPicks.allows(app, true))
 		}
 	})
 
@@ -119,8 +136,8 @@
 				listHubIntegrationsShared(filterKind, refreshCount),
 				$operatingWorkspace ? localCountsByIntegration($operatingWorkspace) : {}
 			])
-			const hubPicks = Object.fromEntries(integrations.map((x) => [x.name, x.picks ?? 0]))
-			popularity = byPopularity(hubPicks, local)
+			const pickCounts = Object.fromEntries(integrations.map((x) => [x.name, x.picks ?? 0]))
+			popularity = byPopularity(pickCounts, local)
 			allApps = integrations.map((x) => x.name).sort(popularity)
 		} catch (err) {
 			console.error('Failed to fetch hub integrations:', err)
@@ -130,11 +147,18 @@
 	}
 
 	let hubScriptsFilteredPromise = usePromise(
-		() => listHubScriptsCached({ appFilter, filter, kind, refreshCount }),
+		() =>
+			listHubScriptsCached({
+				appFilter,
+				filter,
+				kind,
+				allowed: $hubPicks.allowed,
+				refreshCount
+			}),
 		{ loadInit: false }
 	)
 	$effect(() => {
-		;[filter, kind, appFilter, refreshCount]
+		;[filter, kind, appFilter, refreshCount, $hubPicks.allowed]
 		if (!$disableHubStore) {
 			hubScriptsFilteredPromise.refresh()
 		}
@@ -143,6 +167,7 @@
 		loading = hubScriptsFilteredPromise.status === 'loading'
 		hubNotAvailable = !!hubScriptsFilteredPromise.error
 		const scripts = hubScriptsFilteredPromise.value
+		const picks = $hubPicks
 		untrack(() => {
 			if (!scripts) return
 			const mappedItems = scripts.map(
@@ -153,6 +178,7 @@
 					ask_id: number
 					app: string
 					kind: HubScriptKind
+					read_only?: boolean
 				}) => ({
 					...x,
 					path: `hub/${x.version_id}/${x.app}/${x.summary.toLowerCase().replaceAll(/\s+/g, '_')}`,
@@ -163,7 +189,9 @@
 				})
 			)
 
-			items = appFilter ? mappedItems.filter((x) => x.app === appFilter) : mappedItems
+			items = mappedItems.filter(
+				(x) => (!appFilter || x.app === appFilter) && picks.allows(x.app, x.read_only)
+			)
 		})
 	})
 
@@ -296,6 +324,8 @@
 	{/if}
 {:else}
 	<div class="text-2xs text-primary font-light text-center py-2 px-3 items-center">
-		No scripts found.
+		{$hubPicks.allowed && allApps.length > 0
+			? 'No scripts found in the integrations your role is allowed to use.'
+			: 'No scripts found.'}
 	</div>
 {/if}

@@ -802,7 +802,7 @@ pub mod app {
 
     make_static! {
         /// App scripts cache.
-        static ref CACHE: { AppScriptId => Entry<ScriptData> } in "app_2" <= 1000;
+        static ref CACHE: { (String, AppScriptId) => Entry<ScriptData> } in "app_3" <= 1000;
     }
 
     /// Clear the app scripts cache.
@@ -817,18 +817,23 @@ pub mod app {
     #[track_caller]
     pub fn fetch_script<'c>(
         conn: &'c Connection,
+        w_id: &'c str,
         id: AppScriptId,
     ) -> impl Future<Output = error::Result<Arc<ScriptData>>> + 'c {
         // If not present, `get_or_insert_async` will lock the key until the future completes,
         // so only one thread will be able to fetch the data from the database and write it to
         // the file system and cache, hence no race on the file system.
         let loc = Location::caller();
-        let fut = CACHE.get_or_insert_async(id, async move {
+        let fut = CACHE.get_or_insert_async((w_id.to_string(), id), async move {
             match conn {
-                Connection::Sql(db) => fetch_raw_script_from_app_query(db, id.0, loc).await,
+                Connection::Sql(db) => fetch_raw_script_from_app_query(db, w_id, id.0, loc).await,
                 Connection::Http(client) => {
                     let r = client
-                        .get::<RawScriptApi>(&format!("/api/agent_workers/app_script/{}", id.0))
+                        .get::<RawScriptApi>(&format!(
+                            "/api/agent_workers/app_script/{}?workspace_id={}",
+                            id.0,
+                            urlencoding::encode(w_id)
+                        ))
                         .await?;
                     Ok(r.into())
                 }
@@ -996,7 +1001,7 @@ pub mod job {
                     .await
                     .map(|(data, _meta)| data),
                 (AppScript, Some(id)) => {
-                    app::fetch_script(&Connection::Sql(db.clone()), AppScriptId(id)).await
+                    app::fetch_script(&Connection::Sql(db.clone()), w_id, AppScriptId(id)).await
                 }
                 _ => Err(error::Error::internal_err(format!(
                     "Isn't a script job: {:?}",
@@ -1363,6 +1368,7 @@ const _: () = {
         ((u8, ScriptHash), |x| format!("{:02x}-{:016x}", x.0, x.1.0)),
         ((String, FlowNodeId), |x| format!("{}-{:016x}", x.0, x.1.0)),
         (AppScriptId, |x| format!("{:016x}", x.0)),
+        ((String, AppScriptId), |x| format!("{}-{:016x}", x.0, x.1.0)),
         ((i64, String), |x| format!("{}-{}", x.1, x.0)),
         (String, |x| x.as_str())
     }

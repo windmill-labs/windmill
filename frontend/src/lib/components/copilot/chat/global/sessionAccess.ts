@@ -1,9 +1,10 @@
 import { get } from 'svelte/store'
 import { userWorkspaces } from '$lib/stores'
-import type { ProtectionRuleset, RoleCapabilities } from '$lib/gen'
+import type { ProtectionRuleset, RoleCapabilities, RoleHub } from '$lib/gen'
 import { getWorkspaceRole, type RoleLookup } from '$lib/user'
 import { roleCanAuthor, roleCanDraft } from '$lib/editRights'
 import { capabilitiesIn, FULL_CAPABILITIES } from '$lib/roleCapabilities'
+import { hubAllowance } from '$lib/workspaceRoles'
 import { checkDeployRules } from '$lib/utils_workspace_deploy'
 import {
 	canUserBypassRuleKindInRulesets,
@@ -57,6 +58,7 @@ export function capabilitiesForRole(role: {
 	isAdmin: boolean
 	deployRulesPass: boolean
 	capabilities: RoleCapabilities
+	hub?: RoleHub
 }): SessionAccess {
 	const caps = role.isAdmin ? FULL_CAPABILITIES : role.capabilities
 	if (!caps.run) return NO_RUN_ACCESS
@@ -109,6 +111,9 @@ export function capabilitiesForRole(role: {
 	// say so through `manage_code`. Admins bypass the rules inside the check.
 	if (role.deployRulesPass) {
 		capabilities.add('deploy')
+	}
+	if (!caps.code && Object.values(hubAllowance(caps, role.hub)).some((l) => l !== 'none')) {
+		capabilities.add('add_allowed_hub_scripts')
 	}
 	if (role.isAdmin) {
 		capabilities.add('admin')
@@ -207,15 +212,14 @@ export async function resolveSessionAccess(
 		return held ? USE_MODE_ACCESS : fullSessionAccess()
 	}
 	const me = lookup.user
-	const capabilities = capabilitiesIn(
-		me,
-		get(userWorkspaces).find((w) => w.id === workspace)
-	)
+	const membership = get(userWorkspaces).find((w) => w.id === workspace)
+	const capabilities = capabilitiesIn(me, membership)
 	if (held) return capabilities.run ? USE_MODE_ACCESS : NO_RUN_ACCESS
 
 	return capabilitiesForRole({
 		isAdmin: !!me.is_admin || !!me.is_super_admin,
 		deployRulesPass: (await checkDeployRules(workspace, me, rulesets)).ok,
-		capabilities
+		capabilities,
+		hub: membership?.hub
 	})
 }
