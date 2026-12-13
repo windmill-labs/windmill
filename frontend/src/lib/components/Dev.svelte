@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { devServerPort } from '$lib/itemPath'
 	import SchemaForm from '$lib/components/SchemaForm.svelte'
 	import JsonInputs from '$lib/components/JsonInputs.svelte'
 	import { argsToJsonPayload } from '$lib/schema'
@@ -458,7 +459,7 @@
 		} catch (e) {
 			console.error('Failed to close websocket', e)
 		}
-		const port = searchParams?.get('port') || '3001'
+		const port = devServerPort(searchParams?.get('port'), '3001')
 		try {
 			wsState = 'connecting'
 			socket = new WebSocket(`ws://localhost:${port}/ws`)

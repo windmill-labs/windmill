@@ -4,7 +4,9 @@ import shutil
 import subprocess
 import threading
 import time
+import tomllib
 import os
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,23 +38,48 @@ RUFF_CONFIG_POLL_INTERVAL_SECS = int(os.environ.get("RUFF_CONFIG_POLL_INTERVAL_S
 DEFAULT_RUFF_CONFIG = '[lint]\nselect = ["E4", "E7", "E9", "F"]\n'
 
 
-def _write_ruff_config(content):
-    """Write content to RUFF_CONFIG_PATH, skipping the write when unchanged."""
+# The Python versions a session may ask its documents to be checked against: the ones a
+# worker can run a script on (PyVAlias in windmill-common/src/worker.rs).
+PYTHON_VERSIONS = ("3.10", "3.11", "3.12", "3.13", "3.14", "3.15")
+RUFF_VERSION_CONFIG_DIR = "/tmp/monaco/.ruff"
+
+
+def _ruff_version_config_path(version):
+    return os.path.join(RUFF_VERSION_CONFIG_DIR, "py%s.toml" % version.replace(".", ""))
+
+
+def _write_file(path, content):
+    """Write content to path, skipping the write when unchanged."""
     try:
-        if os.path.exists(RUFF_CONFIG_PATH):
-            with open(RUFF_CONFIG_PATH, "r") as f:
+        if os.path.exists(path):
+            with open(path, "r") as f:
                 if f.read() == content:
                     return
-        os.makedirs(os.path.dirname(RUFF_CONFIG_PATH), exist_ok=True)
-        # Rename into place: a `ruff server` spawned mid-write must never read a
-        # truncated config, which would drop that session onto ruff's defaults.
-        tmp_path = RUFF_CONFIG_PATH + ".tmp"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        # Rename into place: a server spawned mid-write must never read a truncated config,
+        # which would drop that session onto the server's defaults.
+        tmp_path = path + ".tmp"
         with open(tmp_path, "w") as f:
             f.write(content)
-        os.replace(tmp_path, RUFF_CONFIG_PATH)
-        log.info("Wrote ruff config to %s (%d bytes)", RUFF_CONFIG_PATH, len(content))
+        os.replace(tmp_path, path)
+        log.info("Wrote %s (%d bytes)", path, len(content))
     except OSError as e:
-        log.warning("Could not write ruff config to %s: %s", RUFF_CONFIG_PATH, e)
+        log.warning("Could not write %s: %s", path, e)
+
+
+def _write_ruff_config(content):
+    """Write the instance config, and beside it one config per Python version that extends it
+    with that version as `target-version`, unless the instance config sets its own."""
+    _write_file(RUFF_CONFIG_PATH, content)
+    try:
+        sets_target = "target-version" in tomllib.loads(content)
+    except tomllib.TOMLDecodeError:
+        sets_target = False
+    for version in PYTHON_VERSIONS:
+        extended = 'extend = "%s"\n' % RUFF_CONFIG_PATH
+        if not sets_target:
+            extended += 'target-version = "py%s"\n' % version.replace(".", "")
+        _write_file(_ruff_version_config_path(version), extended)
 
 
 def _sync_ruff_config_once():
@@ -269,10 +296,16 @@ def _pinned_uri(uri):
     return "file://" + WORKSPACE_ROOT
 
 
+def _python_version(init_options):
+    """The Python version the editor asks a session's documents to be checked against."""
+    version = init_options.get("pythonVersion") if isinstance(init_options, dict) else None
+    return version if version in PYTHON_VERSIONS else None
+
+
 class ServerPolicy:
-    """What the editor may configure on one kind of language server. Settings that choose
-    which programs run, with which environment or flags, are fixed here: only the ones that
-    shape diagnostics, completion and hover come from the client."""
+    """What the editor may configure on one kind of language server, for one session. Settings
+    that choose which programs run, with which environment or flags, are fixed here: only the
+    ones that shape diagnostics, completion and hover come from the client."""
 
     # workspace/executeCommand commands that only compute edits.
     commands = frozenset()
@@ -280,13 +313,28 @@ class ServerPolicy:
     def initialization_options(self, value):
         return None
 
+    def root(self):
+        """The workspace root the server is given, when the policy chooses it."""
+        return None
+
     def configuration(self, section, value):
         """A workspace/configuration result item, from what the client answered."""
         return None
 
+    def close(self):
+        pass
+
+
+# Per-session pyright project roots, each holding only that session's pyrightconfig.json.
+PYRIGHT_SESSIONS_DIR = os.path.join(WORKSPACE_ROOT, ".pyright")
+PYRIGHT_TYPE_CHECKING_MODES = frozenset({"off", "basic", "standard", "strict"})
+PYRIGHT_RULE_LEVELS = frozenset({"none", "information", "warning", "error"})
+
 
 class PyrightPolicy(ServerPolicy):
     commands = frozenset({"pyright.organizeimports"})
+    # Once a session has its config file, pyright ignores the client's analysis settings: an
+    # option the editor sends works only if it is listed here and written by _write_config.
     ANALYSIS = frozenset(
         {
             "typeCheckingMode",
@@ -300,6 +348,43 @@ class PyrightPolicy(ServerPolicy):
         }
     )
 
+    def __init__(self):
+        self.python_version = None
+        self.project_dir = None
+
+    def initialization_options(self, value):
+        # pyright's language server reads the Python version only from a config file or the
+        # interpreter, so a session asking for one gets a project root of its own holding it.
+        # A client may send initialize more than once on one socket: it reuses the folder, since
+        # close() removes only the one it knows.
+        self.python_version = _python_version(value)
+        if self.python_version:
+            if not self.project_dir:
+                self.project_dir = os.path.join(PYRIGHT_SESSIONS_DIR, uuid.uuid4().hex)
+            self._write_config({})
+        return None
+
+    def root(self):
+        return self.project_dir if self.python_version else None
+
+    def _write_config(self, analysis):
+        config = {"pythonVersion": self.python_version}
+        if analysis.get("typeCheckingMode") in PYRIGHT_TYPE_CHECKING_MODES:
+            config["typeCheckingMode"] = analysis["typeCheckingMode"]
+        if isinstance(analysis.get("useLibraryCodeForTypes"), bool):
+            config["useLibraryCodeForTypes"] = analysis["useLibraryCodeForTypes"]
+        overrides = analysis.get("diagnosticSeverityOverrides")
+        if isinstance(overrides, dict):
+            for rule, level in overrides.items():
+                if (
+                    isinstance(rule, str)
+                    and rule.startswith("report")
+                    and rule.isalnum()
+                    and (isinstance(level, bool) or level in PYRIGHT_RULE_LEVELS)
+                ):
+                    config[rule] = level
+        _write_file(os.path.join(self.project_dir, "pyrightconfig.json"), json.dumps(config))
+
     def configuration(self, section, value):
         if section == "python":
             settings = {}
@@ -308,23 +393,38 @@ class PyrightPolicy(ServerPolicy):
                 settings["analysis"] = analysis
             if PYTHON_INTERPRETER:
                 settings["pythonPath"] = PYTHON_INTERPRETER
+            if self.root():
+                # Written before the answer reaches pyright, which reads the file on receiving it.
+                self._write_config(analysis)
             return settings
         if section == "python.analysis":
-            return _pick(value, self.ANALYSIS)
+            analysis = _pick(value, self.ANALYSIS)
+            if self.root():
+                self._write_config(analysis)
+            return analysis
         if section == "pyright":
             return _pick(value, {"disableOrganizeImports", "disableTaggedHints"})
         return None
 
+    def close(self):
+        if self.project_dir:
+            shutil.rmtree(self.project_dir, ignore_errors=True)
+
 
 class RuffPolicy(ServerPolicy):
     commands = frozenset({"ruff.applyAutofix", "ruff.applyFormat", "ruff.applyOrganizeImports"})
-    SETTINGS = {"configuration": RUFF_CONFIG_PATH}
+
+    def __init__(self):
+        self.settings = {"configuration": RUFF_CONFIG_PATH}
 
     def initialization_options(self, value):
-        return {"settings": dict(self.SETTINGS)}
+        version = _python_version(value)
+        if version:
+            self.settings = {"configuration": _ruff_version_config_path(version)}
+        return {"settings": dict(self.settings)}
 
     def configuration(self, section, value):
-        return dict(self.SETTINGS) if section == "ruff" else None
+        return dict(self.settings) if section == "ruff" else None
 
 
 class GoplsPolicy(ServerPolicy):
@@ -385,10 +485,11 @@ class LanguageServerWebSocketHandler(websocket.WebSocketHandler):
     id = None
     proc = None
     loop = None
-    policy = ServerPolicy()
+    policy_class = ServerPolicy
 
     def open(self):
         self.id = str(self)
+        self.policy = self.policy_class()
         # Ids of this server's workspace/configuration requests, with the sections each asks for.
         self.configuration_requests = {}
         # Ids of the client's requests whose results carry commands.
@@ -476,6 +577,11 @@ class LanguageServerWebSocketHandler(websocket.WebSocketHandler):
             params["initializationOptions"] = self.policy.initialization_options(
                 params.get("initializationOptions")
             )
+            root = self.policy.root()
+            if root:
+                params["rootUri"] = "file://" + root
+                params["rootPath"] = root
+                params["workspaceFolders"] = [{"uri": "file://" + root, "name": "windmill"}]
             if "rootUri" in params:
                 params["rootUri"] = _pinned_uri(params["rootUri"])
             if "rootPath" in params and not _in_workspace(params["rootPath"]):
@@ -540,6 +646,7 @@ class LanguageServerWebSocketHandler(websocket.WebSocketHandler):
             return
         log.info("CLOSING: " + str(self.id))
         self.proc.proc.terminate()
+        self.policy.close()
         try:
             self.writer.close()
         except OSError:
@@ -552,7 +659,7 @@ class LanguageServerWebSocketHandler(websocket.WebSocketHandler):
 
 class PyrightLS(LanguageServerWebSocketHandler):
     procargs = [_which("pyright-langserver"), "--stdio"]
-    policy = PyrightPolicy()
+    policy_class = PyrightPolicy
 
 SHELLCHECK_BIN = _which("shellcheck") if shutil.which("shellcheck") else None
 # The linter is configured here rather than by the editor's initializationOptions.
@@ -781,11 +888,11 @@ class ShellcheckLS(websocket.WebSocketHandler):
 
 class RuffLS(LanguageServerWebSocketHandler):
     procargs = [_which("ruff"), "server"]
-    policy = RuffPolicy()
+    policy_class = RuffPolicy
 
 class GoLS(LanguageServerWebSocketHandler):
     procargs = [_which("gopls"), "serve"]
-    policy = GoplsPolicy()
+    policy_class = GoplsPolicy
 
 class MainHandler(web.RequestHandler):
     def get(self):

@@ -229,7 +229,12 @@
 				{result ? 'Review again with AI' : 'Review with AI'}
 			</Button>
 			{#if model}
-				<ProviderModelSelector {model} onPick={pickModel} models={aiModels} />
+				<ProviderModelSelector
+					{model}
+					onPick={pickModel}
+					models={aiModels}
+					customAi={(info ?? $copilotInfo).customAiReasoningLevels}
+				/>
 			{/if}
 			{#if items.length === 0}
 				<span class="text-xs text-secondary">

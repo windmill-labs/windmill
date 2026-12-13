@@ -4,6 +4,7 @@
 	import { Button, Alert } from '$lib/components/common'
 	import Skeleton from '$lib/components/common/skeleton/Skeleton.svelte'
 	import SettingsPageHeader from '$lib/components/settings/SettingsPageHeader.svelte'
+	import { sectionHeaderProps } from './workspaceSettings'
 	import { Check, ExternalLink, KeyRound, Pencil, Trash2 } from 'lucide-svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import type { Item } from '$lib/utils'
@@ -304,11 +305,7 @@
 </script>
 
 <div class="flex flex-col">
-	<SettingsPageHeader
-		title="Integration triggers"
-		description="Configure the OAuth app of each service. Members connect their own account when creating a trigger, or use the shared account, and each trigger acts as the account it was created with."
-		link="https://www.windmill.dev/docs/core_concepts/native_triggers"
-	/>
+	<SettingsPageHeader {...sectionHeaderProps('native_triggers')} />
 
 	{#if loading}
 		<div class="space-y-4">

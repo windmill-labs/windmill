@@ -1,3 +1,4 @@
+import { apiPath } from '$lib/apiPathParams'
 import { UserService, WorkspaceService } from '$lib/gen'
 import { switchWorkspace } from '$lib/storeUtils'
 import { userStore, workspaceStore } from '$lib/stores'
@@ -336,7 +337,7 @@ export class ImportExecution {
 			// Workspace-scoped on purpose: this is the same proxy the rest of the app
 			// uses, so a private hub reachable only from the server still works.
 			const res = await fetch(
-				`/api/w/${encodeURIComponent(workspace)}/hub/projects/${encodeURIComponent(this.#plan.slug)}/export`,
+				apiPath`/api/w/${workspace}/hub/projects/${this.#plan.slug}/export`,
 				{ credentials: 'include', headers: { accept: 'application/json' } }
 			)
 			const text = await res.text()

@@ -4,10 +4,6 @@ import { deployedPermissionedAs } from '$lib/components/itemSettings/onBehalfOf'
 type RunAs = { on_behalf_of?: string; on_behalf_of_email?: string }
 type DeployingUser = Parameters<typeof deployedPermissionedAs>[0]
 
-export function computeSecretUrl(secretUrl: string, workspace: string | undefined) {
-	return `${window.location.origin}/public/${workspace}/${secretUrl}`
-}
-
 /** The user the app at `path` runs on behalf of right now, read from its row: the editor's copy
  *  is the one it loaded, which another deploy may have replaced since. Undefined when the read
  *  fails. */

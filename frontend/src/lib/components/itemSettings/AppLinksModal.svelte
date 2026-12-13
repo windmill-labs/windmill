@@ -28,7 +28,7 @@
 	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
 	import { AppService, SettingService } from '$lib/gen'
 	import { Loader2 } from 'lucide-svelte'
-	import { customUrlBaseOf, secretUrlOf } from './appAccess'
+	import { appLinkOrigin, customUrlBaseOf, secretUrlOf } from './appAccess'
 
 	let secretUrl: string | undefined = $state()
 	let customUrl: string | undefined = $state()
@@ -40,9 +40,10 @@
 		customUrl = undefined
 		error = undefined
 		if (!links) return
+		const origin = appLinkOrigin(links.mode === 'anonymous')
 		AppService.getPublicSecretOfApp({ workspace: links.workspace, path: links.path })
 			.then((s) => {
-				if (shown === links) secretUrl = secretUrlOf(links.workspace, s)
+				if (shown === links) secretUrl = secretUrlOf(links.workspace, s, origin)
 			})
 			.catch((e) => {
 				if (shown === links) error = `Could not read the secret URL: ${e?.body ?? e}`
@@ -53,7 +54,8 @@
 				.then((s) => (s as boolean) ?? false)
 				.catch(() => false)
 				.then((workspaced) => {
-					if (shown === links) customUrl = customUrlBaseOf(links.workspace, workspaced) + customPath
+					if (shown === links)
+						customUrl = customUrlBaseOf(links.workspace, workspaced, origin) + customPath
 				})
 		}
 	})

@@ -38,21 +38,99 @@ pub struct CiTestBatchOutcome {
     /// did not ask to ignore it, nothing was queued.
     pub pending: Vec<String>,
     pub job_ids: Vec<Uuid>,
+    pub skipped: Vec<CiTestSkip>,
+}
+
+/// A CI test run that was not queued, and why.
+#[derive(serde::Serialize, Clone, Debug)]
+pub struct CiTestSkip {
+    pub test_script_path: String,
+    /// `<kind>/<path>` of the item the run would have tested.
+    pub tested_item: String,
+    pub reason: String,
+}
+
+#[derive(Default)]
+pub struct CiTestRuns {
+    pub job_ids: Vec<Uuid>,
+    pub skipped: Vec<CiTestSkip>,
+}
+
+impl CiTestRuns {
+    pub fn extend(&mut self, other: CiTestRuns) {
+        self.job_ids.extend(other.job_ids);
+        self.skipped.extend(other.skipped);
+    }
+}
+
+/// The query `require_is_writer` reads an item's own grants with, per kind a CI test can name.
+pub fn ci_test_item_perms_query(kind: &str) -> Option<&'static str> {
+    match kind {
+        "script" => Some(
+            "SELECT extra_perms FROM script WHERE path = $1 AND workspace_id = $2 \
+             ORDER BY created_at DESC LIMIT 1",
+        ),
+        "flow" => Some("SELECT extra_perms FROM flow WHERE path = $1 AND workspace_id = $2"),
+        "resource" => {
+            Some("SELECT extra_perms FROM resource WHERE path = $1 AND workspace_id = $2")
+        }
+        _ => None,
+    }
+}
+
+/// Whether a CI test running as `authed` may name `kind/path`: it must be able to write the
+/// item, or, for a wildcard pattern, the user or folder the pattern stays within. Read access
+/// to a folder is not enough. Checked when the test is deployed and again for every run, since
+/// grants change after a deploy and a wildcard only names concrete items at run time.
+pub async fn can_name_ci_test_target(
+    authed: &windmill_api_auth::ApiAuthed,
+    db: &sqlx::Pool<sqlx::Postgres>,
+    w_id: &str,
+    kind: &str,
+    path: &str,
+) -> error::Result<bool> {
+    let Some(perms_query) = ci_test_item_perms_query(kind) else {
+        return Ok(false);
+    };
+    if !path.contains('*') {
+        return Ok(windmill_api_auth::require_is_writer(
+            authed,
+            path,
+            w_id,
+            db.clone(),
+            perms_query,
+            kind,
+        )
+        .await
+        .is_ok());
+    }
+    let namespace: Vec<&str> = path.splitn(3, '/').take(2).collect();
+    if namespace.len() < 2 || namespace.iter().any(|s| s.contains('*') || s.is_empty()) {
+        return Ok(false);
+    }
+    Ok(
+        windmill_api_auth::require_rename_destination_writer(
+            authed,
+            &namespace.join("/"),
+            w_id,
+            db,
+        )
+        .await
+        .is_ok(),
+    )
 }
 
 /// Queue the CI tests of a batch deployed with `skip_ci_tests`, once nothing those tests read
 /// is still being locked. The relocks a deployed script causes in the scripts importing it
 /// carry the flag too, so those importers' tests are part of the batch.
 ///
-/// Checks no permission and queues the tests as `email`/`username`: the caller must have
-/// verified that this identity may deploy each of `items`, as a deploy would.
+/// Checks no permission of the caller: it must have verified that the caller may deploy each
+/// of `items`, as a deploy would. Each test runs as its own script's identity.
 pub async fn trigger_ci_tests_for_batch(
     db: &sqlx::Pool<sqlx::Postgres>,
     w_id: &str,
     items: Vec<CiTestBatchItem>,
     ignore_pending: bool,
-    email: &str,
-    username: &str,
 ) -> error::Result<CiTestBatchOutcome> {
     let mut items: BTreeSet<CiTestBatchItem> = items
         .into_iter()
@@ -189,16 +267,14 @@ pub async fn trigger_ci_tests_for_batch(
         }
     }
     if !pending.is_empty() && !ignore_pending {
-        return Ok(CiTestBatchOutcome { pending, job_ids: vec![] });
+        return Ok(CiTestBatchOutcome { pending, ..Default::default() });
     }
 
-    let mut job_ids = vec![];
+    let mut runs = CiTestRuns::default();
     for item in items {
-        job_ids.extend(
-            trigger_ci_tests_for_item(db, w_id, &item.path, &item.kind, email, username).await?,
-        );
+        runs.extend(trigger_ci_tests_for_item(db, w_id, &item.path, &item.kind).await?);
     }
-    Ok(CiTestBatchOutcome { pending, job_ids })
+    Ok(CiTestBatchOutcome { pending, job_ids: runs.job_ids, skipped: runs.skipped })
 }
 
 /// Queue the CI tests a script's new lock affects, once its dependency job has committed it:
@@ -207,19 +283,18 @@ pub async fn trigger_ci_tests_for_batch(
 /// the test script's version when queued, so a run queued when the tested item landed used the
 /// test's previous lock if the test was still being relocked: its relock queues it again.
 ///
-/// Queues the runs as `email`/`username` without checking them: the caller is the dependency
-/// job, which passes the identity its lock was generated for, as a deploy runs its tests as the
-/// deployer.
+/// Every CI test runs as its test script's own identity (its on-behalf-of identity, else its
+/// last deployer), as a schedule of that script would, never as whoever deployed the tested
+/// item. A run whose identity is no longer an active member, or cannot write the tested item,
+/// is skipped and reported in `skipped`.
 #[cfg(not(feature = "private"))]
 pub async fn trigger_ci_tests_after_lock(
     _db: &sqlx::Pool<sqlx::Postgres>,
     _w_id: &str,
     _script_path: &str,
     _relocked_by_import: bool,
-    _email: &str,
-    _username: &str,
-) -> error::Result<Vec<Uuid>> {
-    Ok(vec![])
+) -> error::Result<CiTestRuns> {
+    Ok(CiTestRuns::default())
 }
 
 #[cfg(not(feature = "private"))]
@@ -228,18 +303,14 @@ pub async fn trigger_ci_tests_for_item(
     _w_id: &str,
     _item_path: &str,
     _item_kind: &str,
-    _email: &str,
-    _username: &str,
-) -> error::Result<Vec<Uuid>> {
-    Ok(vec![])
+) -> error::Result<CiTestRuns> {
+    Ok(CiTestRuns::default())
 }
 
 #[cfg(not(feature = "private"))]
 pub async fn trigger_all_ci_tests(
     _db: &sqlx::Pool<sqlx::Postgres>,
     _w_id: &str,
-    _email: &str,
-    _username: &str,
-) -> error::Result<Vec<Uuid>> {
-    Ok(vec![])
+) -> error::Result<CiTestRuns> {
+    Ok(CiTestRuns::default())
 }

@@ -39,6 +39,10 @@ export type AutoscaleDryRun = {
 
 export type AutoscaleKubernetes = {
 	type: 'kubernetes'
+	/** Defaults to the namespace of the server's service account. */
+	namespace?: string
+	/** Defaults to `windmill-workers-<worker group>`. */
+	deployment?: string
 }
 
 export const defaultTags = [

@@ -14,6 +14,8 @@
 	import Toggle from './Toggle.svelte'
 	import { saveConfig, removeConfig, isSameAsStoredConfig } from './aiProviderStorage'
 	import AIReasoningEffortPicker from './AIReasoningEffortPicker.svelte'
+	import { customAiLevelsFromResource } from './copilot/reasoningRegistry'
+	import { resource } from 'runed'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import AISourceSwitch from './copilot/AISourceSwitch.svelte'
 	import { SourceBrowsing } from './copilot/sourceBrowsing.svelte'
@@ -102,6 +104,27 @@
 	let listsPicked = $derived(!onWorkspace && listedPath === pickedPath)
 	let workspaceInfo = $derived(
 		effectiveWorkspace ? getWorkspaceCopilotInfo(effectiveWorkspace) : undefined
+	)
+	// The reasoning levels a Custom AI step's resource translates: the server lists the AI
+	// settings' own, and the step's own resource is read here, since its author can read it.
+	const customAiResource = resource(
+		() =>
+			value?.kind === 'customai' && pickedPath && effectiveWorkspace
+				? { workspace: effectiveWorkspace, path: pickedPath }
+				: undefined,
+		async (source, _, { signal }) => {
+			if (!source) return undefined
+			const resourceValue = await ResourceService.getResourceValue(source).catch(() => undefined)
+			if (signal.aborted) throw new DOMException('superseded', 'AbortError')
+			return { path: source.path, levels: customAiLevelsFromResource(resourceValue) }
+		}
+	)
+	let customAiLevels = $derived(
+		onWorkspace
+			? workspaceInfo?.customAiReasoningLevels
+			: customAiResource.current?.path === pickedPath
+				? customAiResource.current?.levels
+				: undefined
 	)
 	// The workspace turned workspace models off for flows and agents: only AI resources are offered.
 	let workspaceOff = $derived(workspaceInfo?.workspaceModelsDisabled === true)
@@ -496,6 +519,7 @@
 			<AIReasoningEffortPicker
 				bind:value={() => value?.reasoning_effort, (v) => value && (value.reasoning_effort = v)}
 				providerConfig={value}
+				customAi={customAiLevels}
 				{disabled}
 			/>
 		</div>

@@ -6182,6 +6182,7 @@ async fn handle_code_execution_job(
         JobKind::AppScript => {
             arc_data = Box::pin(cache::app::fetch_script(
                 conn,
+                &job.workspace_id,
                 AppScriptId(script_hash()?.0),
             ))
             .await?;

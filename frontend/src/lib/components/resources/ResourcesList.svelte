@@ -359,7 +359,12 @@
 	}
 
 	async function loadResources(): Promise<void> {
-		const result = await loadResourceInternal('workspace', undefined, 'cache,state,app_theme')
+		// Agents are listed with the other runnables on the home page.
+		const result = await loadResourceInternal(
+			'workspace',
+			undefined,
+			'cache,state,app_theme,ai_agent'
+		)
 		if (result) resources = result
 	}
 
@@ -807,7 +812,11 @@
 			const openingFor = handledHash
 			try {
 				resourceType = (
-					await ResourceService.getResource({ workspace: $operatingWorkspace!, path })
+					await ResourceService.getResource({
+						workspace: $operatingWorkspace!,
+						path,
+						getDraft: true
+					})
 				).resource_type
 			} catch (err) {
 				if (handledHash !== openingFor) return
@@ -1503,30 +1512,6 @@
 																	openResourceEditor(path, resource_type)
 																}
 															},
-															// The agent form covers an agent's configuration, not everything a
-															// resource carries: the workspace-specific toggle in particular is
-															// only in the generic editor. JSON rather than that editor's form,
-															// which would render the configuration field by field and write a
-															// default into every one the agent leaves unset. Both write the same
-															// draft row, so this is a second view of the same edits.
-															...(resource_type === 'ai_agent'
-																? [
-																		{
-																			displayName: 'Edit as JSON',
-																			icon: Braces,
-																			disabled: !canWrite || !showCreateButtons,
-																			action: () => {
-																				// The drawer anchors itself in the hash, which the deep-link
-																				// effect would then read and route back to the agent editor.
-																				// Claim it first, as the row's own link does.
-																				handledHash = `#/resource/${path}`
-																				// A host's item tab opens an agent on JSON already.
-																				if (hosted) hosted.openItem(path)
-																				else resourceEditor?.initEdit?.(path, { json: true })
-																			}
-																		}
-																	]
-																: []),
 															...(!ws_specific && isDeployable('resource', path, deployUiSettings)
 																? [
 																		{

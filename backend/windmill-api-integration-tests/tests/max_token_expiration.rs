@@ -237,3 +237,53 @@ async fn test_service_accounts_are_exempt(db: Pool<Postgres>) -> anyhow::Result<
 
     Ok(())
 }
+
+/// A token's own tokens expire no later than it does, and only a session is renewed; a session
+/// stands for its user, so neither applies to it.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_token_minted_by_a_token_expires_with_it(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!("http://localhost:{}/api", server.addr.port());
+    let parent_expiry = from_now(3600);
+    for (token, label, expiration) in [
+        ("SHORT_TOKEN", "short", parent_expiry),
+        ("SESSION_TOKEN", "session", from_now(DAY)),
+    ] {
+        sqlx::query(
+            "INSERT INTO token (token_hash, token_prefix, email, label, expiration)
+             VALUES (encode(sha256($1::bytea), 'hex'), 'TEST', 'test2@windmill.dev', $2, $3)",
+        )
+        .bind(token)
+        .bind(label)
+        .bind(expiration)
+        .execute(&db)
+        .await?;
+    }
+    let mint = |bearer: &'static str, label: &'static str| {
+        client()
+            .post(format!("{base}/users/tokens/create"))
+            .bearer_auth(bearer)
+            .json(&json!({ "label": label, "expiration": from_now(30 * DAY) }))
+            .send()
+    };
+    assert_eq!(mint("SHORT_TOKEN", "from-short").await?.status(), 201);
+    assert_eq!(mint("SESSION_TOKEN", "from-session").await?.status(), 201);
+    let from_short = stored_expiration(&db, "from-short").await.unwrap();
+    assert!((from_short - parent_expiry).num_seconds().abs() <= 1, "{from_short}");
+    assert!(stored_expiration(&db, "from-session").await.unwrap() > from_now(29 * DAY));
+
+    let refresh = |bearer: &'static str| {
+        client()
+            .get(format!("{base}/users/refresh_token"))
+            .bearer_auth(bearer)
+            .send()
+    };
+    let refused = refresh("SHORT_TOKEN").await?;
+    assert_eq!(refused.status(), 400);
+    assert!(refused.headers().get("set-cookie").is_none());
+    assert!(refused.text().await?.contains("not a session"));
+    let renewed = refresh("SESSION_TOKEN").await?;
+    assert!(renewed.headers().get("set-cookie").is_some());
+    Ok(())
+}

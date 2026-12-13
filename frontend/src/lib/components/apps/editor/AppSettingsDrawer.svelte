@@ -111,10 +111,11 @@
 		Required for apps composed by your role, and cannot be turned off.
 	{:else}
 		<Alert type="warning" title="Not isolated" size="xs">
-			The app's frontend code runs with each viewer's full Windmill permissions. A future version
-			will ask viewers to approve this. Keep isolation off only if the app needs it. Viewers who are
-			not members of this workspace (public link, guests, other workspaces) always get the isolated
-			render, whatever this setting says. Test a public app from a private window.
+			The app's frontend code runs with each viewer's full Windmill permissions, so viewers other
+			than its deployer are asked to trust each new version or open it isolated. Keep isolation off
+			only if the app needs it. Viewers who are not members of this workspace (public link, guests,
+			other workspaces) always get the isolated render, whatever this setting says. Test a public
+			app from a private window.
 		</Alert>
 	{/if}
 {/snippet}

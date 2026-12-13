@@ -5,7 +5,6 @@ use base64::{
 };
 use hmac::{Hmac, Mac};
 use http::{header, HeaderMap, HeaderValue, StatusCode};
-use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha1::Sha1;
@@ -728,17 +727,13 @@ impl AuthenticationMethod {
                     String::from_utf8(credentials_from_base64_as_bytes)
                         .map_err(|_| AuthenticationError::UnauthorizedBasicHttpAuth)?;
 
-                let credentials = credentials_separated_with_colon.split(':').collect_vec();
+                // RFC 7617: the user-id holds no colon, the password may.
+                let (user, pass) = credentials_separated_with_colon
+                    .split_once(':')
+                    .ok_or(AuthenticationError::UnauthorizedBasicHttpAuth)?;
 
-                if credentials.len() != 2 {
-                    return Err(AuthenticationError::UnauthorizedBasicHttpAuth);
-                }
-
-                if !constant_time_eq(credentials.get(0).unwrap().as_bytes(), username.as_bytes())
-                    || !constant_time_eq(
-                        credentials.get(1).unwrap().as_bytes(),
-                        password.as_bytes(),
-                    )
+                if !constant_time_eq(user.as_bytes(), username.as_bytes())
+                    || !constant_time_eq(pass.as_bytes(), password.as_bytes())
                 {
                     return Err(AuthenticationError::UnauthorizedBasicHttpAuth);
                 }
@@ -835,6 +830,24 @@ impl IntoResponse for AuthenticationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn basic_auth_password_may_contain_colons() {
+        let auth = AuthenticationMethod::BasicAuth(BasicAuthAuthentication {
+            username: "svc".to_string(),
+            password: "pa:ss:word".to_string(),
+        });
+        let check = |credentials: &str| {
+            let mut headers = HeaderMap::new();
+            let value = format!("Basic {}", BASE64_STANDARD.encode(credentials));
+            headers.insert("Authorization", value.parse().unwrap());
+            auth.authenticate_http_request(&headers, None).is_ok()
+        };
+        assert!(check("svc:pa:ss:word"));
+        assert!(!check("svc:pa:ss"));
+        assert!(!check("svc:pa"));
+        assert!(!check("svc"));
+    }
 
     // --- calculate_hmac_signature ---
 

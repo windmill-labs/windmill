@@ -9,6 +9,7 @@ import {
 	ScheduleService
 } from '$lib/gen'
 import { sendUserToast } from '$lib/toast'
+import { apiPath } from '$lib/apiPathParams'
 import { keepsManagedMemory } from '$lib/components/flows/agentFormFields'
 import { readAgentTurn } from '$lib/components/aiAgentResult'
 import { sleep, emptySchema } from '$lib/utils'
@@ -686,7 +687,7 @@ export class DeployToHubSession {
 			subs.map(async (folder) => {
 				try {
 					const res = await fetch(
-						`/api/w/${this.workspace}/hub/project?folder=${encodeURIComponent(folder)}`,
+						apiPath`/api/w/${this.workspace}/hub/project?folder=${encodeURIComponent(folder)}`,
 						{ credentials: 'include', headers: { accept: 'application/json' } }
 					)
 					if (!res.ok) return undefined
@@ -706,7 +707,7 @@ export class DeployToHubSession {
 
 	async rehydrateFromHub() {
 		try {
-			const res = await fetch(`/api/w/${this.workspace}/hub/project${this.#folderQs()}`, {
+			const res = await fetch(apiPath`/api/w/${this.workspace}/hub/project` + this.#folderQs(), {
 				credentials: 'include',
 				headers: { accept: 'application/json' }
 			})
@@ -877,10 +878,10 @@ export class DeployToHubSession {
 							// The compiled JS bundle is required; a missing one means the app
 							// was never built/deployed, so fail loudly instead of pushing a blank app.
 							const [jsRes, cssRes] = await Promise.all([
-								fetch(`/api/w/${workspace}/apps/get_data/v/${secret}.js`, {
+								fetch(apiPath`/api/w/${workspace}/apps/get_data/v/${secret}.js`, {
 									credentials: 'include'
 								}),
-								fetch(`/api/w/${workspace}/apps/get_data/v/${secret}.css`, {
+								fetch(apiPath`/api/w/${workspace}/apps/get_data/v/${secret}.css`, {
 									credentials: 'include'
 								})
 							])
@@ -900,7 +901,7 @@ export class DeployToHubSession {
 							})
 							return { kind: 'raw_app', path: ref.path, summary: a.summary, content }
 						}
-						const r = await fetch(`/api/w/${workspace}/raw_apps/get_data/0/${ref.path}`, {
+						const r = await fetch(apiPath`/api/w/${workspace}/raw_apps/get_data/0/${ref.path}`, {
 							credentials: 'include'
 						})
 						if (!r.ok) return undefined
@@ -962,7 +963,7 @@ export class DeployToHubSession {
 	}
 
 	async #postHub(path: string, body: unknown): Promise<Record<string, any> | undefined> {
-		const res = await fetch(`/api/w/${this.workspace}${path}${this.#folderQs()}`, {
+		const res = await fetch(apiPath`/api/w/${this.workspace}` + path + this.#folderQs(), {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			credentials: 'include',
@@ -1054,17 +1055,20 @@ export class DeployToHubSession {
 		this.hubSummary = this.hubSummary.trim()
 		this.hubReadme = this.hubReadme.trim()
 		try {
-			const res = await fetch(`/api/w/${this.workspace}/hub/publish_draft${this.#folderQs()}`, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				credentials: 'include',
-				body: JSON.stringify({
-					slug: this.hubSlug,
-					name: this.hubName,
-					summary: this.hubSummary || this.hubName,
-					readme: this.hubReadme || undefined
-				})
-			})
+			const res = await fetch(
+				apiPath`/api/w/${this.workspace}/hub/publish_draft` + this.#folderQs(),
+				{
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					credentials: 'include',
+					body: JSON.stringify({
+						slug: this.hubSlug,
+						name: this.hubName,
+						summary: this.hubSummary || this.hubName,
+						readme: this.hubReadme || undefined
+					})
+				}
+			)
 			const text = await res.text()
 			if (!res.ok) {
 				sendUserToast(`Hub draft creation failed: ${text}`, true)
@@ -1500,7 +1504,7 @@ export class DeployToHubSession {
 		this.submitting = true
 		try {
 			const res = await fetch(
-				`/api/w/${this.workspace}/hub/projects/${encodeURIComponent(slug)}/submit${this.#folderQs()}`,
+				apiPath`/api/w/${this.workspace}/hub/projects/${slug}/submit` + this.#folderQs(),
 				{
 					method: 'POST',
 					credentials: 'include',
@@ -1576,7 +1580,7 @@ export class DeployToHubSession {
 		this.withdrawing = true
 		try {
 			const res = await fetch(
-				`/api/w/${this.workspace}/hub/projects/${encodeURIComponent(slug)}/withdraw${this.#folderQs()}`,
+				apiPath`/api/w/${this.workspace}/hub/projects/${slug}/withdraw` + this.#folderQs(),
 				{ method: 'POST', credentials: 'include' }
 			)
 			if (!res.ok) {
@@ -1602,7 +1606,7 @@ export class DeployToHubSession {
 		this.discardingUpdate = true
 		try {
 			const res = await fetch(
-				`/api/w/${this.workspace}/hub/projects/${encodeURIComponent(slug)}/discard_update${this.#folderQs()}`,
+				apiPath`/api/w/${this.workspace}/hub/projects/${slug}/discard_update` + this.#folderQs(),
 				{ method: 'POST', credentials: 'include' }
 			)
 			if (!res.ok) {
@@ -1977,7 +1981,7 @@ export class DeployToHubSession {
 			return false
 		}
 		try {
-			await this.#postHub(`/hub/raw_apps/${hubId}/recording`, {
+			await this.#postHub(`/hub/raw_apps/${encodeURIComponent(hubId)}/recording`, {
 				recording,
 				project_slug: this.hubSlug
 			})
@@ -2009,7 +2013,7 @@ export class DeployToHubSession {
 					? await this.#buildScriptRecording(it, this.runJobId)
 					: await this.#buildFlowRecording(it, this.runJobId)
 			const path = it.kind === 'script' ? 'scripts' : 'flows'
-			await this.#postHub(`/hub/${path}/${hubId}/recording`, {
+			await this.#postHub(`/hub/${path}/${encodeURIComponent(hubId)}/recording`, {
 				recording,
 				project_slug: this.hubSlug
 			})
@@ -2032,7 +2036,7 @@ export class DeployToHubSession {
 				folder: this.folder,
 				asset_kinds: DATA_ASSET_KINDS.join(',')
 			})
-			const res = await fetch(`/api/w/${this.workspace}/assets/graph?${params}`, {
+			const res = await fetch(apiPath`/api/w/${this.workspace}/assets/graph?${params}`, {
 				credentials: 'include'
 			})
 			if (!res.ok) throw new Error(`GET /assets/graph → ${res.status}`)
@@ -2139,7 +2143,7 @@ export class DeployToHubSession {
 			return false
 		}
 		try {
-			await this.#postHub(`/hub/projects/${this.hubSlug}/pipeline_recording`, { recording })
+			await this.#postHub(`/hub/projects/${encodeURIComponent(this.hubSlug)}/pipeline_recording`, { recording })
 			this.pipelineRecorded = true
 			sendUserToast(`Pipeline recording saved`)
 			return true
