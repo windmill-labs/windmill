@@ -1155,6 +1155,8 @@ pub const PROTECTED_SETTINGS: &[&str] = &[
     "oidc_external_signer",
     // Recreated as now() when missing, which would read older-cipher AI session backups again.
     "ai_session_backup_cipher_since",
+    // Recreated as a new secret when missing, which every existing AI session backup is lost to.
+    "ai_session_backup_secret",
 ];
 
 /// Secrets the server signs with or generated for itself. `jwt_secret` signs API and job
@@ -1168,6 +1170,8 @@ pub const SERVER_SECRET_SETTINGS: &[&str] = &[
     "rsa_keys",
     "custom_instance_replication_pwd",
     "external_instance_pg_state",
+    // With the workspace key and the bucket, enough to write an AI session backup a user restores.
+    "ai_session_backup_secret",
 ];
 
 /// Whether superadmin API reads (settings list, single-setting read, config export) return

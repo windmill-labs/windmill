@@ -131,19 +131,25 @@ const REPLAYED_MESSAGE_FIELDS = ['reasoning_content']
 
 const OPEN_CARDS = ['userQuestion', 'secretRequest', 'approvalRequest', 'runForm']
 
-/** A transcript row with no answer standing in for the user's: a host it was allowed to reach
- * is not allowed again (`allowedTarget`, and a user row naming the host, which `fromBackup`
- * excludes), and a card still waiting on them is closed as canceled rather than answerable. */
-function withoutApprovals(m: unknown): unknown {
+/** A transcript row restored without a card still waiting on the user: nothing is waiting on it
+ * after a restore, so it is closed as canceled rather than answerable. A record the older cipher
+ * opened may not be this user's own (whoever holds the workspace key can write one), so its
+ * approvals are not carried over either: a host allowed on a card (`allowedTarget(s)`), or named
+ * in a user row, which `fromBackup` excludes. */
+function restoredRow(m: unknown, olderCipher: boolean): unknown {
 	if (!m || typeof m !== 'object') return m
 	const row: Record<string, unknown> = { ...(m as Record<string, unknown>) }
-	if (row.role === 'user') return { ...row, fromBackup: true }
+	if (row.role === 'user') return olderCipher ? { ...row, fromBackup: true } : row
 	if (row.role !== 'tool') return row
-	delete row.allowedTarget
+	if (olderCipher) {
+		delete row.allowedTarget
+		delete row.allowedTargets
+	}
 	if (row.isLoading || row.needsConfirmation || row.isQueued) {
 		row.isLoading = false
 		row.isQueued = false
 		row.needsConfirmation = false
+		delete row.askedTargets
 		for (const k of OPEN_CARDS) {
 			const card = row[k]
 			if (card && typeof card === 'object') row[k] = { ...card, canceled: true }
@@ -156,11 +162,14 @@ function withoutApprovals(m: unknown): unknown {
 
 /** A chat record from a backup, without what only the browser that wrote it may trust: the
  * provider sees its plain messages, rebuilt the way a chat from before replay was. */
-export function chatFromBackup<T extends Record<string, unknown>>(record: T): T {
+export function chatFromBackup<T extends Record<string, unknown>>(
+	record: T,
+	{ olderCipher = true }: { olderCipher?: boolean } = {}
+): T {
 	const chat: Record<string, unknown> = { ...record }
 	for (const k of LOCAL_CHAT_FIELDS) delete chat[k]
 	if (Array.isArray(chat.displayMessages)) {
-		chat.displayMessages = chat.displayMessages.map(withoutApprovals)
+		chat.displayMessages = chat.displayMessages.map((m) => restoredRow(m, olderCipher))
 	}
 	if (Array.isArray(chat.actualMessages)) {
 		chat.actualMessages = chat.actualMessages.map((m) => {

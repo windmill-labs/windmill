@@ -33444,6 +33444,9 @@ components:
         record:
           type: object
           additionalProperties: true
+        older_cipher:
+          type: boolean
+          description: the record was opened with the cipher from before the instance-derived one; the browser carries none of its approvals over
 
     AISessionBackup:
       type: object

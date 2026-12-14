@@ -4865,8 +4865,9 @@ export const globalTools: SessionTool<{}>[] = [
 			'Change who can open a DEPLOYED app and run its backend runnables, as its Share dialog does. Applies immediately, without a deploy. A new app takes the access the user picks on the deploy card instead.'
 		),
 		requiresConfirmation: true,
-		// Can open the app to anyone with its URL, outlasting the chat.
-		confirmsInEveryPosture: true,
+		// Opening the app beyond the workspace's members outlasts the chat; keeping it to them is
+		// a change of the kind a deploy makes, which auto-accept already answers.
+		confirmsInEveryPosture: (args) => args?.access !== 'publisher',
 		confirmAction: 'apply',
 		confirmationMessage: (args) =>
 			`Make ${pathLeaf(args?.path, 'the app')} open to ${APP_ACCESS_LABELS[args?.access as AppAccess] ?? args?.access}`,

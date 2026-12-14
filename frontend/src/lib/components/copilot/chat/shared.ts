@@ -816,6 +816,11 @@ export type ToolDisplayMessage = {
 	declinedByUser?: boolean
 	/** The `OutboundTarget` key this call was allowed to reach after asking. */
 	allowedTarget?: string
+	/** Every key the answer covered: the card also names what the turn's later calls reach. */
+	allowedTargets?: string[]
+	/** The `OutboundTarget` keys this call's card asks about, so the card can offer to allow
+	 * them for the whole workspace. */
+	askedTargets?: string[]
 }
 
 /** An outside party a call reaches at the model's choice. `key` identifies it across calls;
@@ -1110,6 +1115,40 @@ type ToolCallStatus =
  * response was requested with. */
 export type LiveToolSet = () => { tools: Tool<any>[]; helpers: any }
 
+/** `first`, then the distinct outside parties the turn's later calls reach that are not
+ * allowed yet. A later call whose arguments do not parse names nothing. */
+function turnTargets<T>(
+	first: OutboundTarget,
+	current: ChatCompletionMessageFunctionToolCall,
+	turnCalls: readonly ChatCompletionMessageFunctionToolCall[],
+	tools: Tool<T>[],
+	toolCallbacks: ToolCallbacks
+): OutboundTarget[] {
+	const found = new Map([[first.key, first]])
+	const start = turnCalls.findIndex((c) => c.id === current.id)
+	for (const call of start < 0 ? [] : turnCalls.slice(start + 1)) {
+		const later = tools.find((t) => t.def.function.name === call.function.name)
+		if (!later?.outboundTarget) continue
+		let laterArgs: unknown
+		try {
+			laterArgs = JSON.parse(call.function.arguments || '{}')
+		} catch {
+			continue
+		}
+		const t = later.outboundTarget(laterArgs)
+		if (t && !found.has(t.key) && toolCallbacks.outboundTargetAllowed?.(t) !== true) {
+			found.set(t.key, t)
+		}
+	}
+	return [...found.values()]
+}
+
+function joinLabels(labels: string[]): string {
+	return labels.length <= 1
+		? (labels[0] ?? '')
+		: `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`
+}
+
 export async function processToolCall<T>({
 	tools: snapshotTools,
 	toolCall,
@@ -1117,10 +1156,14 @@ export async function processToolCall<T>({
 	toolCallbacks,
 	workspace,
 	messages = [],
-	live
+	live,
+	turnCalls = []
 }: {
 	tools: Tool<T>[]
 	toolCall: ChatCompletionMessageFunctionToolCall
+	/** Every call of this model turn, run in order: the first card to ask for an outside party
+	 * also names those the later calls reach, so one answer covers the turn. */
+	turnCalls?: readonly ChatCompletionMessageFunctionToolCall[]
 	helpers: T
 	live?: LiveToolSet
 	toolCallbacks: ToolCallbacks
@@ -1323,12 +1366,17 @@ export async function processToolCall<T>({
 		// Fails closed: a host that cannot say what the user allowed asks every time.
 		const target = tool?.outboundTarget?.(args)
 		const asksForTarget = !!target && toolCallbacks.outboundTargetAllowed?.(target) !== true
+		const askedTargets =
+			asksForTarget && target ? turnTargets(target, toolCall, turnCalls, tools, toolCallbacks) : []
 		const requiresConfirmation =
 			asksForTarget ||
 			(typeof tool?.requiresConfirmation === 'function'
 				? tool.requiresConfirmation({ args, toolCallbacks })
 				: tool?.requiresConfirmation === true)
-		const everyPosture = tool?.confirmsInEveryPosture === true
+		const everyPosture =
+			typeof tool?.confirmsInEveryPosture === 'function'
+				? tool.confirmsInEveryPosture(args)
+				: tool?.confirmsInEveryPosture === true
 		// By name: skipping the wait is itself an answer on the user's behalf, and one tool
 		// must not be answered for.
 		const autoAcceptConfirmation =
@@ -1339,7 +1387,7 @@ export async function processToolCall<T>({
 
 		const confirmationContent =
 			asksForTarget && target
-				? `Allow reaching ${target.label} in this chat`
+				? `Allow reaching ${joinLabels(askedTargets.map((t) => t.label))} in this chat`
 				: typeof tool?.confirmationMessage === 'function'
 					? tool.confirmationMessage(args)
 					: tool?.confirmationMessage
@@ -1358,6 +1406,7 @@ export async function processToolCall<T>({
 			...(requiresConfirmation
 				? { content: confirmationContent ?? 'Waiting for confirmation...', confirmAction }
 				: {}),
+			...(askedTargets.length > 0 ? { askedTargets: askedTargets.map((t) => t.key) } : {}),
 			parameters: args,
 			isLoading: true,
 			isQueued: false,
@@ -1407,7 +1456,10 @@ export async function processToolCall<T>({
 		}
 		if (asksForTarget && target) {
 			// The answer, kept on the row: the chat reads its allowed targets back from them.
-			toolCallbacks.setToolStatus(toolCall.id, { allowedTarget: target.key })
+			toolCallbacks.setToolStatus(toolCall.id, {
+				allowedTarget: target.key,
+				allowedTargets: askedTargets.map((t) => t.key)
+			})
 		}
 
 		let result = ''
@@ -1561,8 +1613,8 @@ export interface Tool<T> {
 	/** A function decides per call, e.g. from what the chat itself started. */
 	requiresConfirmation?: boolean | ((p: { args: any; toolCallbacks: ToolCallbacks }) => boolean)
 	/** The card waits for the user in every posture, auto-accept included: what the call
-	 * changes outlasts the chat. */
-	confirmsInEveryPosture?: boolean
+	 * changes outlasts the chat. A function decides per call. */
+	confirmsInEveryPosture?: boolean | ((args: any) => boolean)
 	/** The outside party the call reaches, when the model chose it (a web host, an MCP server).
 	 * One the user neither named nor allowed in this chat is asked for once, in a card the
 	 * auto-accept posture answers as it answers the others. */

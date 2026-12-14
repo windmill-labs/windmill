@@ -1195,7 +1195,9 @@ function unpackBackup(
 		) {
 			continue
 		}
-		chats.push(chatFromBackup(record) as unknown as StoredChat)
+		chats.push(
+			chatFromBackup(record, { olderCipher: c.older_cipher === true }) as unknown as StoredChat
+		)
 	}
 	// An image's chat may have come on an earlier page of the session.
 	const chatIds = new Set([...chats.map((c) => c.id), ...earlierChats])

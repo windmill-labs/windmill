@@ -402,15 +402,23 @@ describe('processToolCall', () => {
 		const requestConfirmation = vi.fn(async () => answer)
 		const setToolStatus = vi.fn((_id: string, status: Partial<ToolDisplayMessage>) => {
 			if (status.allowedTarget) allowed.add(status.allowedTarget)
+			for (const key of status.allowedTargets ?? []) allowed.add(key)
 		})
-		const call = (name: string, args: object, autoAccept = false) =>
+		const toolCall = (name: string, args: object) => ({
+			id: `${name}:${JSON.stringify(args)}`,
+			type: 'function' as const,
+			function: { name, arguments: JSON.stringify(args) }
+		})
+		const call = (
+			name: string,
+			args: object,
+			autoAccept = false,
+			turnCalls = [toolCall(name, args)]
+		) =>
 			processToolCall({
 				tools,
-				toolCall: {
-					id: `${name}:${JSON.stringify(args)}`,
-					type: 'function',
-					function: { name, arguments: JSON.stringify(args) }
-				},
+				toolCall: toolCall(name, args),
+				turnCalls,
 				helpers: {},
 				workspace: 'test-workspace',
 				toolCallbacks: {
@@ -432,6 +440,22 @@ describe('processToolCall', () => {
 		expect(await call('fetch_page', { host: 'other.example' })).toBe('page')
 		expect(await call('fetch_page', { host: 'other.example' })).toBe('page')
 		expect(requestConfirmation).toHaveBeenCalledTimes(2)
+
+		// One card covers every outside party the turn's later calls reach.
+		const turn = ['a.example', 'b.example', 'a.example', 'c.example'].map((host) =>
+			toolCall('fetch_page', { host })
+		)
+		for (const c of turn) {
+			await call('fetch_page', JSON.parse(c.function.arguments), false, turn)
+		}
+		expect(requestConfirmation).toHaveBeenCalledTimes(3)
+		expect(setToolStatus).toHaveBeenCalledWith(
+			turn[0].id,
+			expect.objectContaining({
+				content: 'Allow reaching a.example, b.example and c.example in this chat',
+				askedTargets: ['web:a.example', 'web:b.example', 'web:c.example']
+			})
+		)
 
 		// Auto-accept answers an ordinary card, never one the tool keeps for the user.
 		expect(await call('remember', {}, true)).toBe('remembered')
@@ -2202,9 +2226,7 @@ describe('createSearchHubScriptsTool', () => {
 			expect(queryHubScripts).toHaveBeenCalledWith(
 				expect.objectContaining({ allowed: '{"slack":"read"}' })
 			)
-			expect(JSON.parse(raw).results.map((r: any) => r.path)).toEqual([
-				'hub/1/Slack/list_channels'
-			])
+			expect(JSON.parse(raw).results.map((r: any) => r.path)).toEqual(['hub/1/Slack/list_channels'])
 
 			hubPicksState.current = { hub: false, allowed: '{}', allows: () => false }
 			queryHubScripts.mockClear()

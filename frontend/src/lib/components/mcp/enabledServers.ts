@@ -88,6 +88,12 @@ export function checkMcpConsent(workspace: string, path: string, fingerprint: st
 	return false
 }
 
+/** The connection the user turned an enabled server on with, once the chat has recorded it. */
+export function recordedMcpConsent(workspace: string, path: string): string | undefined {
+	const scope = consentScope(workspace)
+	return scope ? readConsent()[scope]?.[path] : undefined
+}
+
 /** Picking a server for an agent's MCP input is consent to its connection as it is now: the run
  * resolves its token and headers as the person running it and sends them to its URL. */
 export function recordAgentMcpConsent(workspace: string, path: string, fingerprint: string) {

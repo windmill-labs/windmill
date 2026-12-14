@@ -228,6 +228,7 @@ import type {
 import { appendAttachedFilesRoster } from './files/fileTools'
 import { ENTER_PLAN_MODE_TOOL, EXIT_PLAN_MODE_TOOL } from './planMode'
 import { PlanModeController, type PlanModeHost } from './planModeController.svelte'
+import { allowTargetInWorkspace, targetAllowedInWorkspace } from './outboundAllowances'
 
 // Compaction of the stored history: once the projected request size
 // (contextTokens — the provider's report when current, a fresh chars/4
@@ -2402,13 +2403,15 @@ export class AIChatManager implements ChatViewHost {
 		})
 	}
 
-	/** Allowed when the user wrote it in one of their own messages, or allowed it on an earlier
-	 * card of this chat. Read from the transcript, so it lasts as long as the chat does. */
+	/** Allowed when the user wrote it in one of their own messages, allowed it on an earlier
+	 * card of this chat (read from the transcript, so it lasts as long as the chat does), or
+	 * allowed it for every chat in the workspace. */
 	outboundTargetAllowed = (target: OutboundTarget): boolean => {
+		if (targetAllowedInWorkspace(this.operatingWorkspace, target.key)) return true
 		const mention = target.mention.toLowerCase()
 		return this.displayMessages.some((m) =>
 			m.role === 'tool'
-				? m.allowedTarget === target.key
+				? m.allowedTarget === target.key || !!m.allowedTargets?.includes(target.key)
 				: m.role === 'user' &&
 					!m.fromBackup &&
 					!!mention &&
@@ -2452,6 +2455,16 @@ export class AIChatManager implements ChatViewHost {
 		const after = this.#writtenRoots.size
 		if (before === 0 && after >= 1) logWorkingScope('written:1', this.operatingWorkspace)
 		if (before < 2 && after >= 2) logWorkingScope('written:2+', this.operatingWorkspace)
+	}
+
+	/** Records the card's target for every chat in the workspace, then confirms the card. */
+	allowTargetInWorkspace = (toolId: string, targetKeys: string[]) => {
+		const ws = this.operatingWorkspace
+		const recorded = targetKeys.filter((key) => !!ws && allowTargetInWorkspace(ws, key))
+		if (recorded.length < targetKeys.length) {
+			sendUserToast('Could not remember this for the workspace; allowed for this chat only.', true)
+		}
+		this.handleToolConfirmation(toolId, true)
 	}
 
 	// Handle confirmation response for a specific tool

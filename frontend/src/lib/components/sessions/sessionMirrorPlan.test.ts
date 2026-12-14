@@ -349,5 +349,11 @@ describe('chatFromBackup', () => {
 		expect(secret).toMatchObject({ isLoading: false, secretRequest: { canceled: true } })
 		expect(deploy).toMatchObject({ isLoading: false, needsConfirmation: false })
 		expect(answered).toEqual(record.displayMessages[3])
+
+		// Only this server writes the derived cipher, so such a record is the user's own: its
+		// approvals stand, and only what can no longer be answered is closed.
+		const own = chatFromBackup(record, { olderCipher: false }).displayMessages as any[]
+		expect(own[0]).toEqual(record.displayMessages[0])
+		expect(own[1]).toMatchObject({ isLoading: false, secretRequest: { canceled: true } })
 	})
 })
