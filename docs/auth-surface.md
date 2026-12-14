@@ -217,6 +217,10 @@ Symbols, not line numbers, are cited: they drift less.
   steps' inputs, up through every enclosing flow. Checking only the root is not enough: an error
   or success handler flow is a child of the job it handles, which has already ended. A test
   minting a job token needs a queued job (`queued_job_id`).
+- **A dynamic select's job token is never admin**: `run/dynamic_select` runs the runnable's
+  helper as the viewer, often as a form loads, so it pushes with `is_admin` false
+  (`job_authed` in `windmill-api-jobs`), which `job_perms` and the minted token keep. A script
+  deployed to run as its owner keeps the owner's rights.
 - **Write access to a folder steers its readers' AI chat.** An `ai_instruction` resource's body is
   delivered to the global chat of everyone who can read the resource, with no opt-in, whenever the
   chat touches a path under its folder (`copilot/chat/folderInstructions.ts`); the chat then acts

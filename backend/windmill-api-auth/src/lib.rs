@@ -1306,7 +1306,7 @@ pub async fn gate_operator_writes(
 /// prefix is, so a run route added later is gated without its author doing anything; the
 /// exceptions are code tooling gated by `code` (dependency locks, inline dynamic selects) or steps
 /// of a run already started (workflow-as-code), which a view-only member's scheduled or triggered
-/// runs still need.
+/// runs still need. A deployed dynamic select checks `run` in its handler, which tells it apart.
 fn starts_run(path: &str) -> bool {
     let mut segments = path.trim_start_matches('/').split('/');
     match (segments.next(), segments.next()) {
