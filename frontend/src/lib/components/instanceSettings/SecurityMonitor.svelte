@@ -166,10 +166,12 @@
 								min: 1,
 								disabled,
 								'aria-label': `${rule.label}: ${rule.thresholdLabel}`,
-								oninput: (e) =>
-									updateRule(rule.id, {
-										threshold: parseThreshold(e.currentTarget.value)
-									})
+								// A cleared field mid-edit keeps the stored value: dropping it would
+								// swap the input to the default while the user is typing.
+								oninput: (e) => {
+									const threshold = parseThreshold(e.currentTarget.value)
+									if (threshold !== undefined) updateRule(rule.id, { threshold })
+								}
 							}}
 							value={override.threshold ?? rule.defaultThreshold}
 						/>

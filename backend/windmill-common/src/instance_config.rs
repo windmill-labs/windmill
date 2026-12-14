@@ -1708,6 +1708,15 @@ pub async fn sync_global_settings_declarative(
             .map_err(|e| anyhow::anyhow!("{banner_key}: {e}"))?,
     }
 
+    // An invalid value would read as "disabled" to the monitor, silently stopping it.
+    let monitor_key = crate::global_settings::SECURITY_MONITOR_SETTING;
+    match desired.get(monitor_key) {
+        None | Some(serde_json::Value::Null) => {}
+        Some(v) => crate::security_monitor::SecurityMonitorSettings::parse(v)
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("{monitor_key}: {e}"))?,
+    }
+
     let accent_key = crate::global_settings::ACCENT_COLOR_SETTING;
     match desired.get(accent_key) {
         None | Some(serde_json::Value::Null) => {}
