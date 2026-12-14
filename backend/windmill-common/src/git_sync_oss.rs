@@ -500,27 +500,53 @@ pub fn is_git_sync_job(kind: &crate::jobs::JobKind, runnable_path: Option<&str>)
     }
 }
 
-/// Git configuration for every git process of a git sync job. Scripts that set a
-/// relative `HOME` and then work inside the checkout would otherwise read a
-/// `.gitconfig` of the checked-out tree as their user configuration. The system
-/// configuration (CA bundle, proxy, `insteadOf`) still applies. The command-scope
-/// entries rank above any file: no hook or fsmonitor command runs, no submodule
-/// is entered, and a `file://` remote stays usable while a submodule cannot use one.
-/// `safe.directory` stands in for the entry such scripts add to their global file.
-pub const GIT_SYNC_JOB_GIT_ENV: [(&str, &str); 12] = [
-    ("GIT_CONFIG_GLOBAL", "/dev/null"),
-    ("GIT_CONFIG_COUNT", "5"),
-    ("GIT_CONFIG_KEY_0", "core.hooksPath"),
-    ("GIT_CONFIG_VALUE_0", "/dev/null"),
-    ("GIT_CONFIG_KEY_1", "core.fsmonitor"),
-    ("GIT_CONFIG_VALUE_1", "false"),
-    ("GIT_CONFIG_KEY_2", "submodule.recurse"),
-    ("GIT_CONFIG_VALUE_2", "false"),
-    ("GIT_CONFIG_KEY_3", "protocol.file.allow"),
-    ("GIT_CONFIG_VALUE_3", "user"),
-    ("GIT_CONFIG_KEY_4", "safe.directory"),
-    ("GIT_CONFIG_VALUE_4", "*"),
+/// Git configuration for every git process of a git sync job, on the command scope,
+/// which ranks above every configuration file: no hook or fsmonitor command runs, no
+/// submodule is entered, a `file://` remote stays usable while a submodule cannot use
+/// one, and no attributes file outside the repository is read. `safe.directory` stands
+/// in for the entry older scripts add to their global file. The system configuration
+/// (CA bundle, proxy, `insteadOf`) still applies.
+const GIT_SYNC_JOB_GIT_CONFIG: [(&str, &str); 6] = [
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("submodule.recurse", "false"),
+    ("protocol.file.allow", "user"),
+    ("safe.directory", "*"),
+    ("core.attributesFile", "/dev/null"),
 ];
+
+/// Scripts that run git from a folder of the checkout find the repository from there:
+/// with this, only the checkout's own `.git` is taken as one, never a directory of the
+/// checked-out tree that looks like a bare repository. The review script works in a
+/// bare clone of its own, so it goes without it.
+const GIT_SYNC_REPOSITORY_DISCOVERY: (&str, &str) = ("safe.bareRepository", "explicit");
+
+/// The variables that give every git process of a git sync job its configuration, as
+/// `GIT_CONFIG_COUNT` entries scripts can append to. The user-level file is set by the
+/// worker, see [`git_sync_job_global_config`].
+pub fn git_sync_job_git_env(runnable_path: Option<&str>) -> Vec<(String, String)> {
+    let review = runnable_path
+        .and_then(|p| p.rsplit('/').next())
+        .is_some_and(|slug| slug == "git-sync-review-pull-request-windmill");
+    let entries = GIT_SYNC_JOB_GIT_CONFIG
+        .iter()
+        .chain((!review).then_some(&GIT_SYNC_REPOSITORY_DISCOVERY))
+        .enumerate();
+    let mut env = vec![];
+    for (i, (key, value)) in entries {
+        env.push((format!("GIT_CONFIG_KEY_{i}"), key.to_string()));
+        env.push((format!("GIT_CONFIG_VALUE_{i}"), value.to_string()));
+    }
+    env.push(("GIT_CONFIG_COUNT".to_string(), (env.len() / 2).to_string()));
+    env
+}
+
+/// The user-level git configuration file of a git sync job: an empty file of the job's
+/// own, beside the checkout rather than in it, so neither the checked-out tree nor a
+/// script running `git config --global` reaches anything outside the job.
+pub fn git_sync_job_global_config(job_dir: &str) -> String {
+    format!("{job_dir}/git-sync-job.gitconfig")
+}
 
 #[cfg(test)]
 mod tests {
@@ -849,7 +875,6 @@ mod tests {
     /// job's git environment, even with `HOME` set to the checkout.
     #[test]
     fn checkout_config_is_not_read_as_user_config() {
-        use std::process::Command;
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         let marker = dir.path().join("marker");
@@ -861,17 +886,10 @@ mod tests {
         std::fs::write(repo.join(".gitconfig"), &config).unwrap();
         std::fs::write(repo.join(".config/git/config"), &config).unwrap();
         let git = |args: &[&str], job_env: bool| {
-            let mut cmd = Command::new("git");
-            cmd.args(args)
-                .current_dir(&repo)
-                .env("HOME", ".")
-                .env_remove("XDG_CONFIG_HOME")
-                .env_remove("GIT_CONFIG_GLOBAL")
-                .env_remove("GIT_CONFIG_COUNT");
-            if job_env {
-                cmd.envs(super::GIT_SYNC_JOB_GIT_ENV);
-            }
-            assert!(cmd.status().unwrap().success(), "git {args:?}");
+            assert!(
+                git_in(&repo, args, job_env, dir.path()).success(),
+                "git {args:?}"
+            );
         };
         git(&["init", "-q"], true);
         git(&["add", "-A"], true);
@@ -879,5 +897,78 @@ mod tests {
         assert!(!marker.exists());
         git(&["ls-files", "-s"], false);
         assert!(marker.exists(), "the fixture runs its command without the job's environment");
+    }
+
+    /// From a folder of the checkout, git works on the checkout's own repository,
+    /// and refuses a folder laid out like a bare repository instead of using it.
+    #[test]
+    fn repository_from_a_folder_is_the_checkouts_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let marker = dir.path().join("marker");
+        let folder = repo.join("f");
+        std::fs::create_dir_all(folder.join("objects/info")).unwrap();
+        std::fs::create_dir_all(folder.join("refs/heads")).unwrap();
+        std::fs::create_dir_all(repo.join("g")).unwrap();
+        std::fs::write(folder.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            folder.join("config"),
+            format!(
+                "[core]\n\tbare = false\n\tworktree = .\n\trepositoryformatversion = 0\n[filter \"x\"]\n\tclean = \"touch {}; cat\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(folder.join(".gitattributes"), "* filter=x\n").unwrap();
+        std::fs::write(folder.join("a.ts"), "a").unwrap();
+        std::fs::write(repo.join("g/b.ts"), "b").unwrap();
+        assert!(git_in(&repo, &["init", "-q"], true, dir.path()).success());
+
+        assert!(git_in(&repo.join("g"), &["add", "--", "b.ts"], true, dir.path()).success());
+        assert!(!git_in(&folder, &["add", "--", "a.ts"], true, dir.path()).success());
+        assert!(!marker.exists());
+        git_in(&folder, &["add", "--", "a.ts"], false, dir.path());
+        assert!(
+            marker.exists(),
+            "the fixture runs its command without the job's environment"
+        );
+
+        // Every review script version runs git from inside its own bare clone.
+        let review =
+            super::git_sync_job_git_env(Some("hub/30882/git-sync-review-pull-request-windmill"));
+        assert!(!review.iter().any(|(_, v)| v == "safe.bareRepository"));
+    }
+
+    fn git_in(
+        cwd: &std::path::Path,
+        args: &[&str],
+        job_env: bool,
+        job_dir: &std::path::Path,
+    ) -> std::process::ExitStatus {
+        let global = super::git_sync_job_global_config(job_dir.to_str().unwrap());
+        if !std::path::Path::new(&global).exists() {
+            std::fs::write(&global, "").unwrap();
+        }
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(args)
+            .current_dir(cwd)
+            .env("HOME", ".")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_CONFIG_COUNT");
+        if job_env {
+            cmd.env("GIT_CONFIG_GLOBAL", global)
+                .envs(super::git_sync_job_git_env(Some(
+                    "hub/1/sync-script-to-git-repo-windmill",
+                )));
+        } else {
+            cmd.env_remove("GIT_CONFIG_GLOBAL");
+        }
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
     }
 }
