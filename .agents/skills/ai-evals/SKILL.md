@@ -35,7 +35,7 @@ WMILL_AI_EVAL_BACKEND_URL=http://127.0.0.1:<port> \
   because the session's tools run on the backend. CE caps workspaces, so attempts past the
   cap wait for a free slot. It needs a `postgresql` (native) worker for datatable cases. `ai_evals/README.md` ("Global mode runs against a real workspace") lists the rest.
 - Provider keys live in `ai_evals/.env` and are auto-loaded by bun. The judge is a
-  separate Anthropic call (default `claude-sonnet-4-6`) regardless of the model under
+  separate Anthropic call (default `claude-sonnet-5-5`) regardless of the model under
   test.
 
 ## Authoring core rules

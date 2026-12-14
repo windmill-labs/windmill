@@ -44,26 +44,6 @@ export const EVAL_MODELS: EvalModelSpec[] = [
     },
   },
   {
-    id: "sonnet",
-    label: "Claude Sonnet 4.5",
-    aliases: [
-      "sonnet",
-      "sonnet-4.5",
-      "claude-sonnet",
-      "claude-sonnet-4.5",
-      "claude-sonnet-4-5",
-      "claude-sonnet-4-5-20250929",
-    ],
-    frontend: {
-      provider: "anthropic",
-      model: "claude-sonnet-4-5-20250929",
-    },
-    cli: {
-      runtime: "claude-code",
-      model: "sonnet",
-    },
-  },
-  {
     id: "opus",
     label: "Claude Opus 4.6",
     aliases: [
@@ -98,7 +78,13 @@ export const EVAL_MODELS: EvalModelSpec[] = [
   {
     id: "sonnet-5.5",
     label: "Claude Sonnet 5.5",
-    aliases: ["sonnet-5.5", "claude-sonnet-5.5", "claude-sonnet-5-5"],
+    aliases: [
+      "sonnet",
+      "sonnet-5.5",
+      "claude-sonnet",
+      "claude-sonnet-5.5",
+      "claude-sonnet-5-5",
+    ],
     frontend: {
       provider: "anthropic",
       model: "claude-sonnet-5-5",
