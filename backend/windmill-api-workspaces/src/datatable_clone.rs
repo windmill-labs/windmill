@@ -138,7 +138,8 @@ impl ConnectionSnapshot {
     /// substituted, secrets decrypted.
     pub(crate) async fn resolve(&self, db: &DB, w_id: &str) -> Result<serde_json::Value> {
         let root = self.resource(&self.root)?;
-        self.substitute(db, w_id, root, 0).await
+        let budget = windmill_common::workspaces::InterpolationBudget::new();
+        self.substitute(db, w_id, root, 0, &budget).await
     }
 
     /// Whether the resource itself holds the connection's fields, which the fork repoints by setting
@@ -160,6 +161,7 @@ impl ConnectionSnapshot {
         w_id: &'a str,
         value: &'a serde_json::Value,
         depth: usize,
+        budget: &'a windmill_common::workspaces::InterpolationBudget,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value>> + Send + 'a>>
     {
         Box::pin(async move {
@@ -172,24 +174,36 @@ impl ConnectionSnapshot {
                 serde_json::Value::Object(map) => {
                     let mut out = serde_json::Map::new();
                     for (key, val) in map {
-                        out.insert(key.clone(), self.substitute(db, w_id, val, depth).await?);
+                        out.insert(
+                            key.clone(),
+                            self.substitute(db, w_id, val, depth, budget).await?,
+                        );
                     }
                     serde_json::Value::Object(out)
                 }
                 serde_json::Value::Array(items) => {
                     let mut out = vec![];
                     for val in items {
-                        out.push(self.substitute(db, w_id, val, depth).await?);
+                        out.push(self.substitute(db, w_id, val, depth, budget).await?);
                     }
                     serde_json::Value::Array(out)
                 }
                 serde_json::Value::String(s) if s.starts_with("$res:") => {
                     let path = &s[5..];
-                    self.substitute(db, w_id, self.resource(path)?, depth + 1)
-                        .await?
+                    budget.lookup()?;
+                    if let Some(v) = budget.cached(path)? {
+                        return Ok(v);
+                    }
+                    budget.enter(path)?;
+                    let resolved = self
+                        .substitute(db, w_id, self.resource(path)?, depth + 1, budget)
+                        .await?;
+                    budget.remember(path, &resolved);
+                    resolved
                 }
                 serde_json::Value::String(s) if s.starts_with("$var:") => {
                     let path = &s[5..];
+                    budget.lookup()?;
                     let (stored, secret) = self
                         .variables
                         .get(path)
@@ -197,7 +211,7 @@ impl ConnectionSnapshot {
                         .ok_or_else(|| {
                             Error::NotFound(format!("variable {path} does not exist"))
                         })?;
-                    serde_json::Value::String(match (secret, self.external_secrets.get(path)) {
+                    let value = match (secret, self.external_secrets.get(path)) {
                         (false, _) => stored.clone(),
                         (true, Some(external)) => external.clone(),
                         (true, None) => windmill_common::variables::decrypt(
@@ -207,7 +221,9 @@ impl ConnectionSnapshot {
                         .map_err(|e| {
                             Error::internal_err(format!("Error decrypting variable {s}: {e}"))
                         })?,
-                    })
+                    };
+                    budget.charge_variable(path, value.len())?;
+                    serde_json::Value::String(value)
                 }
                 other => other.clone(),
             })
@@ -743,5 +759,58 @@ pub(crate) fn same_database(a: &Option<DataTableDatabase>, b: &Option<DataTableD
             a.resource_type == b.resource_type && a.resource_path == b.resource_path
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn snapshot(resources: Vec<(&str, serde_json::Value)>) -> ConnectionSnapshot {
+        ConnectionSnapshot {
+            root: resources[0].0.to_string(),
+            resources: resources
+                .into_iter()
+                .map(|(p, v)| (p.to_string(), Some(v)))
+                .collect(),
+            variables: Default::default(),
+            external_secrets: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn references_resolve_within_the_interpolation_budget() {
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused")
+            .unwrap();
+
+        let shared = snapshot(vec![
+            ("f/x/root", json!({"a": "$res:f/x/host", "b": "$res:f/x/host"})),
+            ("f/x/host", json!({"host": "db", "port": 5432})),
+        ]);
+        assert_eq!(
+            shared.resolve(&db, "w").await.unwrap(),
+            json!({"a": {"host": "db", "port": 5432}, "b": {"host": "db", "port": 5432}})
+        );
+
+        let mut levels = vec![];
+        for i in 0..30 {
+            levels.push((
+                format!("f/x/l{i}"),
+                json!([format!("$res:f/x/l{}", i + 1), format!("$res:f/x/l{}", i + 1)]),
+            ));
+        }
+        levels.push(("f/x/l30".to_string(), json!("x".repeat(1 << 20))));
+        let wide = snapshot(levels.iter().map(|(p, v)| (p.as_str(), v.clone())).collect());
+        let err = wide.resolve(&db, "w").await.unwrap_err().to_string();
+        assert!(err.contains("copies more than"), "{err}");
+
+        let cycle = snapshot(vec![
+            ("f/x/one", json!({"next": "$res:f/x/two"})),
+            ("f/x/two", json!({"next": "$res:f/x/one"})),
+        ]);
+        let err = cycle.resolve(&db, "w").await.unwrap_err().to_string();
+        assert!(err.contains("references itself"), "{err}");
     }
 }

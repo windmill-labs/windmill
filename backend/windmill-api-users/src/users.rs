@@ -3081,14 +3081,15 @@ async fn verify_password_login<'c>(
                 None,
             )
             .await?;
+            tx.commit().await?;
             windmill_common::login_rate_limit::record_login_failure(email);
             Err(Error::BadRequest("Invalid login".to_string()))
         }
     }
 }
 
-/// Audits a wrong two-factor code and commits, unlike a wrong password: the transaction holds
-/// the wrong-code count, and a guessed code must leave a trace.
+/// Audits a wrong two-factor code and commits: the transaction holds the wrong-code count, and
+/// a guessed code must leave a trace.
 async fn reject_totp_code(mut tx: Transaction<'_, Postgres>, email: &str) -> Error {
     let committed = async {
         audit_log(

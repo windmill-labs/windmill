@@ -47,7 +47,7 @@ use crate::{
     TZ_ENV,
 };
 use windmill_common::client::AuthedClient;
-use yaml_rust::{Yaml, YamlLoader};
+use yaml_rust::Yaml;
 
 lazy_static::lazy_static! {
     static ref ANSIBLE_PLAYBOOK_PATH: String =
@@ -1665,7 +1665,7 @@ fn check_galaxy_collection(entry: &Yaml) -> error::Result<()> {
 /// Galaxy server, an http(s) archive or a git repository, and are named so that galaxy
 /// installs them inside the install dirs.
 fn validate_galaxy_requirements(requirements: &str) -> error::Result<()> {
-    let docs = YamlLoader::load_from_str(requirements)
+    let docs = windmill_parser_yaml::load_yaml_documents(requirements)
         .map_err(|e| galaxy_requirement_error(format!("not valid YAML: {e}")))?;
     let each = |v: &Yaml, check: fn(&Yaml) -> error::Result<()>| match v {
         Yaml::Null => Ok(()),
