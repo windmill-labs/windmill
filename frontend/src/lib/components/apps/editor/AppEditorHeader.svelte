@@ -17,6 +17,7 @@
 	import { discardDraftAfterDeploy } from '$lib/userDraftToast'
 	import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 	import { enterpriseLicense, userStore, userWorkspaces, workspaceStore } from '$lib/stores'
+	import { rememberOwnCreate, rememberOwnDeploy } from '$lib/components/apps/appTrust'
 	import { isMac, type Item, userPathPrefix, emptyString } from '$lib/utils'
 	import { random_adj } from '$lib/components/random_positive_adjetive'
 	import {
@@ -377,6 +378,7 @@
 					path: userDraftPath
 				})
 			}
+			void rememberOwnCreate($userStore?.email, $workspaceStore!, path)
 			onSavedNewAppPath?.(path)
 			return true
 		} catch (e) {
@@ -503,6 +505,7 @@
 		// superseded base and falsely warn. parent_version is in
 		// DRAFT_COMPARE_IGNORED_FIELDS, so this write can't spawn a spurious draft.
 		if ($app) $app.parent_version = deployed.version
+		rememberOwnDeploy($userStore?.email, $workspaceStore!, deployed.path, deployed.version)
 		// The route owns the pair the out-of-date prompt reads, and this editor stays open
 		// across the deploy, so hand both over rather than leaving it on the old ones.
 		onDeploy?.({
