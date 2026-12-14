@@ -62,9 +62,10 @@ pub const MIN_VERSION_SUPPORTS_FLOW_TEST_SUBFLOWS: VC =
 // a migration.
 pub const MIN_VERSION_SUPPORTS_DEDICATED_JOB_TOKENS: VC =
     vc(1, 897, 0, "Per-job tokens on dedicated workers");
-// A worker before this release decodes `trigger_kind` strictly and cannot read `ui`, so a job
-// stamped with it would fail on every pull of that worker.
-pub const MIN_VERSION_SUPPORTS_UI_TRIGGER_KIND: VC = vc(1, 776, 0, "ui trigger kind");
+// A worker before this release decodes `trigger_kind` strictly and cannot read `ui` or any kind
+// added later, so a job stamped with one would fail on every pull of that worker.
+pub const MIN_VERSION_SUPPORTS_ANY_TRIGGER_KIND: VC =
+    vc(1, 776, 0, "unfamiliar trigger kinds");
 pub const MIN_VERSION_SUPPORTS_NODE_DEBOUNCING: VC = vc(1, 658, 0, "Flow node debouncing");
 pub const MIN_VERSION_SUPPORTS_TOKEN_HASH: VC = vc(1, 659, 0, "Token hash storage");
 pub const MIN_VERSION_SUPPORTS_SYNC_JOBS_DEBOUNCING: VC = vc(1, 602, 0, "Sync jobs debouncing");

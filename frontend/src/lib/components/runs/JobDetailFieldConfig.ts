@@ -168,13 +168,14 @@ export function getTriggerInfo(job: Job): { type: string; icon: any; detail?: st
 	return null
 }
 
-/** The page of the trigger or app that started the job, when it has one. */
+/** The page of the trigger, app or job that started the job, when it has one. */
 export function getTriggerHref(job: Job, workspaceId: string): string | null {
 	const path = job.schedule_path || job.trigger_path
 	const kind = job.schedule_path ? 'schedule' : job.trigger_kind
 	if (!path || !kind) return null
 	const workspace = `workspace=${encodeURIComponent(job.workspace_id || workspaceId)}`
 	if (kind === 'app') return `/apps/get/${path}?${workspace}`
+	if (kind === 'job') return `/run/${path}?${workspace}`
 	// A native trigger run records the trigger's external id, which its page opens by hash.
 	if (kind === 'nextcloud' || kind === 'google' || kind === 'github') {
 		return `/native_triggers/${kind}?${workspace}#${encodeURIComponent(path)}`
@@ -581,6 +582,8 @@ export function getRelevantFields(job: Job): FieldConfig[] {
 				return !!job.token_prefix
 			}
 			if (fieldName === 'trigger_info' && job.trigger_kind) {
+				// The parent row already links the same job.
+				if (job.trigger_kind === 'job' && job.trigger_path === job.parent_job) return false
 				// A stamped trigger kind is how the run was started, whatever the category — but
 				// only one `getTriggerInfo` can name, or the row renders empty.
 				return job.trigger_kind in triggerIconMap
