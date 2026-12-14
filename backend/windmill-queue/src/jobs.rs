@@ -2499,7 +2499,9 @@ pub async fn resolve_restarted_flows_if_succeeded(
     let note = format!("Restarted as {}", completed_job.id);
     for _ in 0..MAX_RESTART_CHAIN {
         let Some(id) = source else { break };
-        // Resolution is a top-level triage state, as in `resolve_completed_jobs`.
+        // Resolution is a top-level triage state, as in `resolve_completed_jobs`. The same kind
+        // and path are what make the success evidence: a flow preview runs whatever definition
+        // its request carried, so it may only resolve other previews of that path.
         source = sqlx::query_scalar!(
             "WITH failed AS (
                 SELECT c.id, c.workspace_id,
@@ -2508,6 +2510,8 @@ pub async fn resolve_restarted_flows_if_succeeded(
                     JOIN v2_job j ON j.id = c.id
                     WHERE c.id = $1 AND c.workspace_id = $2 AND c.status = 'failure'
                         AND j.flow_step_id IS NULL
+                        AND j.kind = $4
+                        AND j.runnable_path IS NOT DISTINCT FROM $5
             ), resolved AS (
                 INSERT INTO job_resolution (job_id, workspace_id, resolved_by, note, automatic)
                     SELECT id, workspace_id, NULL, $3, true FROM failed
@@ -2517,6 +2521,8 @@ pub async fn resolve_restarted_flows_if_succeeded(
             id,
             &completed_job.workspace_id,
             &note,
+            completed_job.kind as JobKind,
+            completed_job.runnable_path.as_deref(),
         )
         .fetch_optional(db)
         .await?
