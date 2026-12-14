@@ -1156,13 +1156,10 @@ fn raw_app_wrapper_html(secret: &str) -> String {
     } catch (_) {}
   }
 
-  // Worker shim for blob: workers in this opaque origin. Its code is read synchronously and
-  // restarted with a prelude: the worker's location.origin reads as ours (libraries such as
-  // MapLibre <6 drop messages whose sender's origin differs, and a worker here is "null"
-  // while location.origin is the URL's), and relative importScripts resolve against our base
-  // URL. A module worker goes through data:, since Chromium refuses a blob: one ("cross-origin
-  // redirects of the top-level worker script"); a classic one stays a blob, since Chromium
-  // refuses a data: URL over 2MB. Mirrored in app-preview.html (windmill-code-ui-builder).
+  // A blob: worker restarts with a prelude: location.origin reads as ours (MapLibre <6 drops
+  // messages from a "null" one) and relative importScripts resolve against our base. Chromium
+  // refuses a blob: module worker and a data: URL over 2MB, so only module workers go through
+  // data:. Mirrored in app-preview.html (windmill-code-ui-builder).
   if (window.origin === 'null') (function () {
     var Orig = window.Worker;
     if (typeof Orig !== 'function') return;
