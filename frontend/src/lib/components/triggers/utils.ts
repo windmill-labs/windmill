@@ -195,7 +195,7 @@ export const triggerDisplayNamesMap = {
 	email: 'Email',
 	poll: 'Scheduled Poll',
 	webhook: 'Webhook',
-	default_email: 'Default Email',
+	default_email: 'Built-in email',
 	cli: 'CLI',
 	nextcloud: 'Nextcloud',
 	google: 'Google',
