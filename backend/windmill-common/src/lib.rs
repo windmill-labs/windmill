@@ -186,10 +186,14 @@ pub const DEFAULT_SERVICE_LOG_RETENTION_SECS: i64 = 60 * 60 * 24 * 14; // 2 week
 pub const DEFAULT_OTEL_TRACES_RETENTION_SECS: i64 = 60 * 60 * 24 * 7; // 1 week retention period for HTTP request spans
 pub const DEFAULT_AI_SHARED_ARTIFACT_RETENTION_SECS: i64 = 60 * 60 * 24 * 30;
 pub const WM_DEPLOYERS_GROUP: &str = "wm_deployers";
+/// Cached results are stored as `cache` resources under `g/<RESULT_CACHE_GROUP>/`.
+pub const RESULT_CACHE_GROUP: &str = "results";
 /// Groups Windmill defines and grants permissions to, some created lazily (`ON CONFLICT DO
-/// NOTHING`); a member who created one first would inherit those grants.
+/// NOTHING`), or whose `g/<name>/` namespace it writes into; a member who created one first would
+/// inherit those grants.
 pub const RESERVED_GROUP_NAMES: &[&str] = &[
     WM_DEPLOYERS_GROUP,
+    RESULT_CACHE_GROUP,
     "error_handler",
     "success_handler",
     "variable_expiration_handler",
@@ -199,14 +203,15 @@ pub const RESERVED_GROUP_NAMES: &[&str] = &[
 ];
 
 /// Folders Windmill creates or writes into by name (`f/slack_bot/bot_token`, the global Teams
-/// tokens, app themes, groups and custom components). Their owners can write everything Windmill
-/// keeps there, so only an admin may create one.
+/// tokens, app themes, groups and custom components, the managed ducklake maintenance schedules).
+/// Their owners can write everything Windmill keeps there, so only an admin may create one.
 pub const RESERVED_FOLDER_NAMES: &[&str] = &[
     "slack_bot",
     "teams_bot",
     "app_themes",
     "app_groups",
     "app_custom",
+    "ducklake_maintenance",
 ];
 
 /// A century. Every consumer has to survive `now - retention`, and the ceilings are much lower

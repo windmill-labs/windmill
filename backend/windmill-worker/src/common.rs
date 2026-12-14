@@ -2468,7 +2468,11 @@ pub async fn cached_result_path(
         job.cache_ignore_s3_path.unwrap_or(false),
     )
     .await;
-    Ok(format!("g/results/{:064x}", hasher.finalize()))
+    Ok(format!(
+        "g/{}/{:064x}",
+        windmill_common::RESULT_CACHE_GROUP,
+        hasher.finalize()
+    ))
 }
 
 /// The checkpoint step key a workflow-as-code parent seeded for this child at push
@@ -2620,42 +2624,55 @@ impl CachedResource {
 }
 
 lazy_static! {
-    /// In-memory cache for resources.
+    /// In-memory cache of results, keyed by `memory_key`.
     static ref CACHED_RESULTS: Cache<String, Arc<CachedResource>> = Cache::new(1000);
 }
 
+/// The digest in a cached result's path does not cover the workspace, and one worker serves
+/// several workspaces.
+fn memory_key(workspace_id: &str, cached_res_path: &str) -> String {
+    format!("{workspace_id}/{cached_res_path}")
+}
+
+/// Read on the root pool, and only from a row of type `cache`: the row policies give no group
+/// access to cached results, so what a job is served never depends on who holds the group.
 pub async fn get_cached_resource_value_if_valid(
-    _db: &DB,
-    client: &AuthedClient,
-    _workspace_id: &str,
+    db: &DB,
+    workspace_id: &str,
     cached_res_path: &str,
 ) -> Option<Arc<Box<RawValue>>> {
-    let resource = match CACHED_RESULTS
-        .get_value_or_guard_async(cached_res_path)
-        .await
-    {
+    let key = memory_key(workspace_id, cached_res_path);
+    let resource = match CACHED_RESULTS.get_value_or_guard_async(&key).await {
         // check for cache expiration.
         Ok(resource) if resource.expired() => {
-            let _ = CACHED_RESULTS.remove(cached_res_path);
+            let _ = CACHED_RESULTS.remove(&key);
             return None;
         }
         // resource is in cache and not expired, return it.
         Ok(resource) => resource,
         // resource is not in cache, fetch it from the database.
-        Err(entry) => match client
-            .get_resource_value::<CachedResource>(cached_res_path)
-            .await
-            .ok()
-        {
-            None => return None,
-            // check for cache expiration.
-            Some(resource) if resource.expired() => return None,
-            Some(resource) => {
-                let resource = Arc::new(resource);
-                let _ = entry.insert(resource.clone());
-                resource
+        Err(entry) => {
+            let row = sqlx::query_scalar::<_, Json<CachedResource>>(
+                "SELECT value FROM resource
+                 WHERE workspace_id = $1 AND path = $2 AND resource_type = 'cache'",
+            )
+            .bind(workspace_id)
+            .bind(cached_res_path)
+            .fetch_optional(db)
+            .await;
+            match row {
+                Ok(Some(Json(resource))) if !resource.expired() => {
+                    let resource = Arc::new(resource);
+                    let _ = entry.insert(resource.clone());
+                    resource
+                }
+                Ok(_) => return None,
+                Err(e) => {
+                    tracing::warn!("Error reading cached result {cached_res_path}: {e:#}");
+                    return None;
+                }
             }
-        },
+        }
     };
 
     Some(resource.value.clone())
@@ -2673,11 +2690,13 @@ pub async fn save_in_cache(
     let store_cache_resource = CachedResource { expire, value: r };
     let raw_json = Json(&store_cache_resource);
 
+    // A row already at the path is made a plain cache entry again: only those are read back.
     if let Err(e) = sqlx::query!(
         "INSERT INTO resource
         (workspace_id, path, value, resource_type, created_by, edited_at)
         VALUES ($1, $2, $3, $4, $5, now()) ON CONFLICT (workspace_id, path)
-        DO UPDATE SET value = EXCLUDED.value, edited_at = now()",
+        DO UPDATE SET value = EXCLUDED.value, resource_type = EXCLUDED.resource_type,
+            extra_perms = '{}'::jsonb, edited_at = now()",
         job.workspace_id,
         &cached_path,
         raw_json as Json<&CachedResource>,
@@ -2691,7 +2710,10 @@ pub async fn save_in_cache(
     }
 
     // Cache result in-memory.
-    CACHED_RESULTS.insert(cached_path, Arc::new(store_cache_resource));
+    CACHED_RESULTS.insert(
+        memory_key(&job.workspace_id, &cached_path),
+        Arc::new(store_cache_resource),
+    );
 }
 
 pub(crate) fn deno_not_installed_error() -> Error {
@@ -3283,6 +3305,34 @@ mod tests {
             job_token_scopes: None,
             mcp_client: None,
         }
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn a_cached_result_is_served_only_in_its_workspace(pool: sqlx::PgPool) {
+        sqlx::raw_sql(
+            "INSERT INTO workspace (id, name, owner) VALUES ('other', 'other', 'admin');
+             INSERT INTO resource (workspace_id, path, value, resource_type, created_by) VALUES
+               ('admins', 'g/results/a', '{\"expire\": 2000000000, \"value\": 1}', 'cache', 'admin'),
+               ('admins', 'g/results/b', '{\"expire\": 2000000000, \"value\": 2}', 'any', 'admin')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let hit = get_cached_resource_value_if_valid(&pool, "admins", "g/results/a").await;
+        assert_eq!(hit.map(|v| v.get().to_string()).as_deref(), Some("1"));
+        assert!(
+            get_cached_resource_value_if_valid(&pool, "other", "g/results/a")
+                .await
+                .is_none(),
+            "served from another workspace's entry"
+        );
+        assert!(
+            get_cached_resource_value_if_valid(&pool, "admins", "g/results/b")
+                .await
+                .is_none(),
+            "served from a resource that is not a cache entry"
+        );
     }
 
     // A cache hit returns before the job runs, so the key is all that keeps a result computed
