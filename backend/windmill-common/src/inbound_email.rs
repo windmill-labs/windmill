@@ -7,14 +7,13 @@ use uuid::Uuid;
 
 use crate::{error::Result, DB};
 
-/// Dashes are refused in a custom trigger's local part, and an address is only acted on while a
-/// test is pending for its id, so a test address takes nothing away from triggers.
+/// Dashes are refused in a custom trigger's local part, and an address is only acted on when it
+/// carries the id of the last test, so a test address takes nothing away from triggers.
 const TEST_LOCAL_PART_PREFIX: &str = "windmill-setup-test-";
 
-/// Both are `notify_event` channels: any replica may receive the mail another one is polled for,
-/// and the table already drops its rows after 10 minutes, which bounds a test.
-pub const TEST_PENDING_CHANNEL: &str = "email_domain_test_pending";
-pub const TEST_RECEIVED_CHANNEL: &str = "email_domain_test_received";
+/// The `background_task_state` row holding the last test, as `{ id, received }`: any replica may
+/// receive the mail another one is polled for. A new test replaces the previous one.
+const TEST_STATE_NAME: &str = "email_domain_test";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ListenerStatus {
@@ -53,24 +52,23 @@ pub fn parse_test_address(rcpt: &str) -> Option<Uuid> {
 pub async fn start_test(db: &DB) -> Result<Uuid> {
     let id = Uuid::new_v4();
     sqlx::query!(
-        "INSERT INTO notify_event (channel, payload) VALUES ($1, $2)",
-        TEST_PENDING_CHANNEL,
-        id.to_string()
+        "INSERT INTO background_task_state (name, value) VALUES ($1, $2)
+         ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+        TEST_STATE_NAME,
+        serde_json::json!({ "id": id, "received": false })
     )
     .execute(db)
     .await?;
     Ok(id)
 }
 
-/// Anyone can mail any id, so only a pending test is recorded, and once.
+/// Anyone can mail any id, so only the one of the last test is recorded.
 pub async fn record_test_email(db: &DB, id: Uuid) -> Result<()> {
     sqlx::query!(
-        "INSERT INTO notify_event (channel, payload)
-         SELECT $2, $3
-         WHERE EXISTS (SELECT 1 FROM notify_event WHERE channel = $1 AND payload = $3)
-           AND NOT EXISTS (SELECT 1 FROM notify_event WHERE channel = $2 AND payload = $3)",
-        TEST_PENDING_CHANNEL,
-        TEST_RECEIVED_CHANNEL,
+        "UPDATE background_task_state
+         SET value = jsonb_set(value, '{received}', 'true'), updated_at = now()
+         WHERE name = $1 AND value->>'id' = $2",
+        TEST_STATE_NAME,
         id.to_string()
     )
     .execute(db)
@@ -80,8 +78,11 @@ pub async fn record_test_email(db: &DB, id: Uuid) -> Result<()> {
 
 pub async fn is_test_received(db: &DB, id: Uuid) -> Result<bool> {
     Ok(sqlx::query_scalar!(
-        "SELECT EXISTS(SELECT 1 FROM notify_event WHERE channel = $1 AND payload = $2) AS \"e!\"",
-        TEST_RECEIVED_CHANNEL,
+        "SELECT EXISTS(
+            SELECT 1 FROM background_task_state
+            WHERE name = $1 AND value->>'id' = $2 AND value->'received' = 'true'
+         ) AS \"e!\"",
+        TEST_STATE_NAME,
         id.to_string()
     )
     .fetch_one(db)

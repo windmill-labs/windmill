@@ -68,7 +68,13 @@ pub async fn check_email_domain(
         return Err(Error::BadRequest("An email domain is required".to_string()));
     }
 
-    let mut steps = vec![listener_step()];
+    // Before the domain is saved, the server has no reason to listen.
+    let saved = load_email_domain(&db).await?;
+    let mut steps = if saved.is_some_and(|saved| saved.eq_ignore_ascii_case(&domain)) {
+        listener_problem().into_iter().collect()
+    } else {
+        vec![]
+    };
     let resolver = TokioResolver::builder_tokio()
         .map_err(|e| Error::internal_err(format!("Could not read the DNS configuration: {e}")))?
         .build();
@@ -80,24 +86,27 @@ pub async fn check_email_domain(
     Ok(Json(steps))
 }
 
-fn listener_step() -> CheckStep {
+async fn load_email_domain(db: &DB) -> Result<Option<String>> {
+    Ok(load_value_from_global_settings(db, EMAIL_DOMAIN_SETTING)
+        .await?
+        .and_then(|v| v.as_str().map(str::to_string))
+        .filter(|d| !d.is_empty()))
+}
+
+/// Why this server does not receive emails although a domain is saved.
+fn listener_problem() -> Option<CheckStep> {
     let (status, message) = match inbound_email::listener_status() {
-        ListenerStatus::Listening => (
-            CheckStatus::Ok,
-            "Windmill is listening for emails on port 2525.".to_string(),
-        ),
+        ListenerStatus::Listening => return None,
         ListenerStatus::NotStarted => (
-            CheckStatus::Error,
-            "Windmill is not listening for emails yet. It starts once the email domain is saved \
-             and the server has restarted, which takes up to a minute."
-                .to_string(),
+            CheckStatus::Warning,
+            "Windmill is restarting to receive emails. Try again in a minute.".to_string(),
         ),
         ListenerStatus::Failed(e) => (
             CheckStatus::Error,
             format!("Windmill could not listen for emails on port 2525: {e}"),
         ),
     };
-    CheckStep::new("SMTP server", status, message)
+    Some(CheckStep::new("Receiving emails", status, message))
 }
 
 /// Whether the DNS answered that there is no such record. hickory reports a resolver failure
@@ -135,7 +144,13 @@ async fn mx_step(resolver: &TokioResolver, domain: &str) -> (CheckStep, Vec<Stri
         }
     };
 
-    if records.is_empty() {
+    let mut hosts: Vec<String> = vec![];
+    for (_, host) in records {
+        if !host.is_empty() && !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    if hosts.is_empty() {
         // RFC 5321 §5.1: without an MX record, senders deliver to the domain's own address.
         return match resolver.lookup_ip(format!("{domain}.")).await {
             Ok(_) => (
@@ -163,19 +178,6 @@ async fn mx_step(resolver: &TokioResolver, domain: &str) -> (CheckStep, Vec<Stri
         };
     }
 
-    let mut hosts: Vec<String> = vec![];
-    for (_, host) in records {
-        if !host.is_empty() && !hosts.contains(&host) {
-            hosts.push(host);
-        }
-    }
-    if hosts.is_empty() {
-        let message = format!(
-            "The MX record of {domain} is \".\", which declares that it accepts no email. Point it \
-             to the host name that exposes port 25."
-        );
-        return (CheckStep::new(LABEL, CheckStatus::Error, message), hosts);
-    }
     let message = format!("{domain} points to {}.", hosts.join(", "));
     (
         CheckStep::new(LABEL, CheckStatus::Ok, message),
@@ -275,16 +277,13 @@ pub async fn start_email_domain_test(
     authed: ApiAuthed,
 ) -> JsonResult<EmailDomainTest> {
     require_super_admin(&db, &authed).await?;
-    let domain = load_value_from_global_settings(&db, EMAIL_DOMAIN_SETTING)
+    let domain = load_email_domain(&db)
         .await?
-        .and_then(|v| v.as_str().map(str::to_string))
-        .filter(|d| !d.is_empty())
         .ok_or_else(|| Error::BadRequest("Save an email domain first".to_string()))?;
 
     // A relay refused now may only retry after the test has expired.
-    let listener = listener_step();
-    if listener.status != CheckStatus::Ok {
-        return Err(Error::BadRequest(listener.message));
+    if let Some(problem) = listener_problem() {
+        return Err(Error::BadRequest(problem.message));
     }
 
     let id = inbound_email::start_test(&db).await?;

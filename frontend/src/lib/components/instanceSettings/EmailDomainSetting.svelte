@@ -19,7 +19,6 @@
 	let { values, savedValue, valid, placeholder }: Props = $props()
 
 	const POLL_INTERVAL_MS = 2000
-	// The server forgets a test after 10 minutes.
 	const TEST_DURATION_MS = 10 * 60 * 1000
 
 	let domain = $derived(($values['email_domain'] ?? '') as string)
@@ -179,7 +178,8 @@
 							Windmill sent an email to this address through your instance SMTP server. You can also
 							send one from your own mailbox.
 						{:else}
-							Send any email to this address from your own mailbox. It is valid for 10 minutes.
+							Send any email to this address from your own mailbox. This page waits for it for 10
+							minutes.
 						{/if}
 					</span>
 					<ClipboardPanel content={test.address} />

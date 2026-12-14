@@ -2403,7 +2403,7 @@ paths:
         - setting
       responses:
         "200":
-          description: the one-time address, valid for 10 minutes
+          description: the one-time address, valid until the next test starts
           content:
             application/json:
               schema:
