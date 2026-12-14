@@ -11,6 +11,11 @@ use windmill_parser::asset_parser::{
 use AssetUsageAccessType::*;
 
 pub fn parse_assets(input: &str) -> anyhow::Result<ParseAssetsOutput> {
+    windmill_parser::with_parser_stack(input, || parse_assets_inner(input))
+        .map_err(anyhow::Error::msg)?
+}
+
+fn parse_assets_inner(input: &str) -> anyhow::Result<ParseAssetsOutput> {
     let ast = parse_module(input)
         .map_err(|e| anyhow::anyhow!("Error parsing code: {}", e.to_string()))?
         .into_suite();

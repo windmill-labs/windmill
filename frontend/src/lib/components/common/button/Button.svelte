@@ -30,6 +30,9 @@
 		id?: string
 		aiId?: string | undefined
 		aiDescription?: string | undefined
+		/** The click only opens a menu, a drawer or a page for the user: the chat triggers it
+		 * without a confirmation card. */
+		aiNavigation?: boolean
 		/**
 		 * @deprecated Use `unifiedSize` instead
 		 */
@@ -110,6 +113,7 @@
 		id,
 		aiId = undefined,
 		aiDescription = undefined,
+		aiNavigation = undefined,
 		size = 'md',
 		spacingSize = size,
 		unifiedSize = undefined,
@@ -366,6 +370,7 @@
 	use:triggerableByAI={{
 		id: aiId,
 		description: aiDescription,
+		navigation: aiNavigation ?? (!!href && !disabled),
 		callback: () => {
 			element?.click()
 		}

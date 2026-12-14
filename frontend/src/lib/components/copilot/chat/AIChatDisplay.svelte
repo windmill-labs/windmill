@@ -878,7 +878,11 @@
 
 	const yoloBypassedTools = $derived.by(() => {
 		return chatHost.tools
-			.filter((tool) => tool.requiresConfirmation === true || tool.bypassedByAutoAccept === true)
+			.filter(
+				(tool) =>
+					(!!tool.requiresConfirmation || tool.bypassedByAutoAccept === true) &&
+					tool.confirmsInEveryPosture !== true
+			)
 			.map((tool) => ({
 				name: tool.def.function.name,
 				// confirmationMessage may be a function of the call args, which we don't

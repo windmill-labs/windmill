@@ -426,6 +426,7 @@
 											icon: Plus,
 											onClick: () => variableEditor?.initNew(),
 											aiId: 'variables-empty-add-variable',
+											aiNavigation: true,
 											aiDescription: 'Add variable'
 										}
 									: undefined}
@@ -718,6 +719,7 @@
 											icon: Plus,
 											onClick: () => contextualVariableEditor?.initNew(),
 											aiId: 'variables-empty-add-contextual-variable',
+											aiNavigation: true,
 											aiDescription: 'Add contextual variable'
 										}
 									: undefined}

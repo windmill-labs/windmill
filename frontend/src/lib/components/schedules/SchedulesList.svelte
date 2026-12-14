@@ -742,6 +742,7 @@
 					title={$scheduleLock}
 					on:click={() => scheduleEditor?.openNew(false)}
 					aiId="schedules-add-schedule"
+					aiNavigation
 					aiDescription="Add schedule"
 				>
 					New schedule
@@ -789,6 +790,7 @@
 							disabled: !!$scheduleLock || !canDirectDeploy,
 							title: $scheduleLock,
 							aiId: 'schedules-empty-add',
+							aiNavigation: true,
 							aiDescription: 'Add schedule'
 						}}
 					/>

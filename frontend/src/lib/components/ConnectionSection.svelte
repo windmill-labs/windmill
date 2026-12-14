@@ -3,7 +3,8 @@
 	import { Slack, Code2, Unplug, Plug } from 'lucide-svelte'
 	import MsTeamsIcon from '$lib/components/icons/MSTeamsIcon.svelte'
 	import BarsStaggered from '$lib/components/icons/BarsStaggered.svelte'
-	import { hubBaseUrlStore, workspaceStore, enterpriseLicense } from '$lib/stores'
+	import { workspaceStore, enterpriseLicense } from '$lib/stores'
+	import { DEFAULT_HUB_BASE_URL } from '$lib/hub'
 	import ScriptPicker from '$lib/components/ScriptPicker.svelte'
 	import { WorkspaceService } from '$lib/gen'
 	import { sendUserToast } from '$lib/utils'
@@ -194,10 +195,10 @@
 
 	<CollapseLink text="How to use">
 		<div class="prose text-2xs text-primary">
-			Upon connection, templates for a <a href="{$hubBaseUrlStore}/scripts/{platform}/1405/"
+			Upon connection, templates for a <a href="{DEFAULT_HUB_BASE_URL}/scripts/{platform}/1405/"
 				>script</a
 			>
-			and <a href="{$hubBaseUrlStore}/flows/28/">flow</a> are available.
+			and <a href="{DEFAULT_HUB_BASE_URL}/flows/28/">flow</a> are available.
 
 			<br /><br />
 

@@ -238,6 +238,29 @@ export function pageItemLocation(location: string): string {
 
 // Query params the preview host injects into an iframe URL (`nomenubar` hides the nav,
 // `workspace` scopes the page). Never part of what a location means.
+/** Whether a stored tab url is one this app opens: a scheme the router mounts in process, or a
+ * path on this origin. A tab can come from a backup other hands may have written, and a path
+ * that normalizes to `//host` (`/.//host`) loads another site in the frame. */
+export function isOwnTabUrl(url: unknown): url is string {
+	if (typeof url !== 'string' || url === '') return false
+	if (!url.startsWith('/')) {
+		return !!(
+			parseArtifactRoute(url) ||
+			parseRunFormRoute(url) ||
+			parsePageItemRoute(url) ||
+			parseS3FileRoute(url) ||
+			parseImageRoute(url)
+		)
+	}
+	if (url.includes('\\')) return false
+	try {
+		const u = new URL(url, 'http://_')
+		return u.origin === 'http://_' && !u.pathname.startsWith('//')
+	} catch {
+		return false
+	}
+}
+
 const INJECTED_PARAMS = ['nomenubar', 'workspace'] as const
 
 /** Drop the params the preview host injects, so a location observed in the frame can be

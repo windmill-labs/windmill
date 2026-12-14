@@ -412,6 +412,7 @@
 				<SchemaForm
 					onlyMaskPassword
 					noDelete
+					deprecatedLast
 					disabled={!can_write}
 					compact
 					schema={formSchema}

@@ -522,6 +522,7 @@
 					{#snippet triggr({ trigger })}
 						<MenuButton
 							aiId="sidebar-menu-link-add-trigger"
+							aiNavigation
 							aiDescription="Button to add a new trigger. Can be HTTP, WebSocket, Postgres, Kafka, NATS, SQS, GCP Pub/Sub, or MQTT"
 							icon={Plus}
 							label="New trigger"

@@ -8,6 +8,15 @@ function isPropertyMap(x: unknown): x is { [name: string]: SchemaProperty } {
   return typeof x === "object" && x !== null && !Array.isArray(x);
 }
 
+// Editors strike through a field whose JSDoc carries `@deprecated`.
+function jsDoc(description: unknown): string {
+  const lines = (typeof description == "string" ? description : "")
+    .replaceAll("*/", "*\\/")
+    .split("\n")
+    .filter((l) => l.trim() != "");
+  return `  /**\n${[...lines, "@deprecated"].map((l) => `   * ${l}\n`).join("")}   */\n`;
+}
+
 // Schemas are free-form jsonb: the column is nullable and hub types such as
 // `record` or `dbt_profile` carry `{}` / `{"type":"object"}` with no
 // `properties`. Anything that is not a property map compiles to `any`, since a
@@ -24,6 +33,9 @@ export function compileResourceTypeToTsType(schema: Schema | undefined | null) {
     let res = "{\n";
     let i = 0;
     for (let [name, prop] of entries) {
+      if (prop?.deprecated === true) {
+        res += jsDoc(prop.description);
+      }
       if (prop?.type == "object") {
         res += `  ${quotePropName(name)}: ${rec(prop.properties)}`;
       } else if (prop?.type == "array") {

@@ -56,6 +56,8 @@ pub(crate) struct ExtensionPlan {
     plain_hypertables: Vec<String>,
     /// Continuous aggregates and the views built on them, quoted: the copy goes without them.
     left_out_views: Vec<String>,
+    /// User mappings whose options the source's login cannot read, as `server for role`.
+    unreadable_user_mappings: Vec<String>,
 }
 
 fn quote_ident(name: &str) -> String {
@@ -140,6 +142,7 @@ async fn read_plan(
         });
     }
     plan.extension_schemas = extension_schemas.into_iter().collect();
+    plan.unreadable_user_mappings = read_unreadable_user_mappings(client, dbname).await?;
 
     if !schema_only {
         read_schema_only_tables(client, dbname, schema_only_tables, &mut plan).await?;
@@ -151,6 +154,28 @@ async fn read_plan(
         refuse_extension_rows(client, dbname).await?;
     }
     Ok(plan)
+}
+
+/// Postgres shows a user mapping's options, its password among them, only to the mapped role or,
+/// for `PUBLIC`, to the server's users, so `pg_dump` writes any other mapping without them and the
+/// copy's foreign tables fail at first use. A mapping made without options reads the same.
+async fn read_unreadable_user_mappings(
+    client: &tokio_postgres::Client,
+    dbname: &str,
+) -> Result<Vec<String>> {
+    Ok(client
+        .query_typed(
+            "SELECT format('%s for %s', srvname, usename)
+             FROM pg_user_mappings
+             WHERE umoptions IS NULL
+             ORDER BY 1",
+            &[],
+        )
+        .await
+        .map_err(source_err(dbname))?
+        .iter()
+        .map(|row| row.get(0))
+        .collect())
 }
 
 /// Refuse a copy with data of a database whose extensions' configuration tables hold rows of its
@@ -483,6 +508,13 @@ impl ExtensionPlan {
             warnings.push(format!(
                 "Copied as plain empty tables, without TimescaleDB's partitioning: {}",
                 self.plain_hypertables.join(", ")
+            ));
+        }
+        if !self.unreadable_user_mappings.is_empty() {
+            warnings.push(format!(
+                "User mappings copied without their options, password included, which only the \
+                 mapped role can read: {}. Set them again in the copy",
+                self.unreadable_user_mappings.join(", ")
             ));
         }
         if !self.unmatched_patterns.is_empty() {

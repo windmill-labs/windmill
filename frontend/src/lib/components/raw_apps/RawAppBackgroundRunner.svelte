@@ -39,6 +39,8 @@
 		 * same bundle, sandboxed or not, as the inline preview.
 		 */
 		extraSourceWindow?: () => Window | null | undefined
+		/** Editor only: awaited before a run that runs as the editor's user starts. */
+		waitToRun?: () => Promise<void>
 	}
 
 	let {
@@ -51,7 +53,8 @@
 		workspace,
 		previewOnBehalfOf,
 		gateJobIds = true,
-		extraSourceWindow
+		extraSourceWindow,
+		waitToRun
 	}: Props = $props()
 
 	// Job ids launched by this app instance — see `gateJobIds`.
@@ -131,6 +134,7 @@
 				}
 				let uuid: string
 				try {
+					if (editor && !previewOnBehalfOf) await waitToRun?.()
 					uuid = await executeRunnable(
 						runnable,
 						workspace,
