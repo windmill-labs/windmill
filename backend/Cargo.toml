@@ -61,6 +61,7 @@ members = [
     "./windmill-macros",
     "./windmill-oauth",
     "./parsers/windmill-parser",
+    "./windmill-parse-helper",
     "./parsers/windmill-parser-ts",
     "./parsers/windmill-parser-ts-asset",
     "./parsers/windmill-parser-go",
@@ -288,6 +289,7 @@ postgres-protocol = { git = "https://github.com/windmill-labs/rust-postgres", re
 
 [dependencies]
 anyhow.workspace = true
+windmill-parse-helper.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 dotenv.workspace = true
@@ -438,6 +440,7 @@ windmill-api-settings = { path = "./windmill-api-settings" }
 windmill-api-workers = { path = "./windmill-api-workers" }
 windmill-store = { path = "./windmill-store" }
 windmill-parser = { path = "./parsers/windmill-parser" }
+windmill-parse-helper = { path = "./windmill-parse-helper" }
 windmill-parser-ts = { path = "./parsers/windmill-parser-ts" }
 windmill-parser-ts-asset = { path = "./parsers/windmill-parser-ts-asset" }
 windmill-parser-py = { path = "./parsers/windmill-parser-py" }

@@ -82,7 +82,6 @@ use windmill_common::{
     HUB_BASE_URL,
 };
 use windmill_git_sync::{handle_deployment_metadata, DeployedObject};
-use windmill_parser_ts::remove_pinned_imports;
 use windmill_queue::{
     schedule::push_scheduled_job, PushIsolationLevel, WMDEBUG_FORCE_NO_LEGACY_DEBOUNCING_COMPAT,
 };
@@ -1104,7 +1103,13 @@ async fn is_noop_deploy_against_parent(
     // previous version's or none at all. Comparing what they sent makes every
     // unchanged push differ.
     let dbt_schema = matches!(language, ScriptLang::Dbt)
-        .then(|| windmill_parser_yaml::dbt_arg_schema(content).ok())
+        .then(|| {
+            windmill_parse_helper::dbt_arg_schema_blocking(
+                &windmill_parse_helper::ParseCtx::NONE,
+                content,
+            )
+            .ok()
+        })
         .flatten()
         .and_then(|v| serde_json::value::to_raw_value(&v).ok())
         .map(|v| Schema(sqlx::types::Json(v)));
@@ -1341,6 +1346,17 @@ fn guard_parser<T: Send>(content: &str, parse: impl FnOnce() -> T + Send) -> Res
     .map_err(|e| Error::BadRequest(format!("cannot parse the script's signature: {e}")))
 }
 
+/// Turns a parse that was stopped (over a limit, or its process died) into a 400 for this
+/// request, and leaves the parser's own verdict on the source to the caller.
+fn refuse_stopped<T>(r: anyhow::Result<T>) -> Result<anyhow::Result<T>> {
+    match r {
+        Err(e) if windmill_parse_helper::is_stopped(&e) => Err(Error::BadRequest(format!(
+            "cannot parse the script's signature: {e}"
+        ))),
+        r => Ok(r),
+    }
+}
+
 /// The schema the editor would have derived from `content`, for a deploy that sends
 /// none (MCP, a bare API call). `None` for a language whose parser this build lacks,
 /// or code that does not parse; an error for code no parser takes or that the parser
@@ -1370,16 +1386,25 @@ pub fn infer_main_schema(
             sig
         })
     };
-    let sig = guard_parser(content, || {
+    let ctx = windmill_parse_helper::ParseCtx::NONE;
+    let isolated = match language {
+        ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => Some(
+            windmill_parse_helper::ts_signature_blocking(&ctx, content, false, false, entrypoint),
+        ),
+        #[cfg(feature = "python")]
+        ScriptLang::Python3 => Some(windmill_parse_helper::py_signature_blocking(
+            &ctx, content, entrypoint, false,
+        )),
+        ScriptLang::Go => Some(windmill_parse_helper::go_signature_blocking(&ctx, content)),
+        ScriptLang::Ansible => Some(windmill_parse_helper::ansible_signature_blocking(
+            &ctx, content,
+        )),
+        _ => None,
+    };
+    let sig = match isolated {
+        Some(sig) => Some(refuse_stopped(sig)?),
+        None => guard_parser(content, || {
         Some(match language {
-            ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => {
-                windmill_parser_ts::parse_deno_signature(content, false, false, entrypoint)
-            }
-            #[cfg(feature = "python")]
-            ScriptLang::Python3 => {
-                windmill_parser_py::parse_python_signature(content, entrypoint, false)
-            }
-            ScriptLang::Go => windmill_parser_go::parse_go_sig(content),
             ScriptLang::Bash => windmill_parser_bash::parse_bash_sig(content),
             ScriptLang::Powershell => windmill_parser_bash::parse_powershell_sig(content),
             ScriptLang::Postgresql => {
@@ -1414,10 +1439,10 @@ pub fn infer_main_schema(
                     sig
                 })
             }
-            ScriptLang::Ansible => windmill_parser_yaml::parse_ansible_sig(content),
             _ => return None,
         })
-    })?;
+    })?,
+    };
     let Some(sig) = sig else {
         return Ok(None);
     };
@@ -2075,7 +2100,11 @@ async fn create_script_internal<'c>(
     // `windmill-parser-wasm`, whose published package has no dbt arm, so they
     // send whatever the previous version had (nothing, for a new script).
     if matches!(lang, ScriptLang::Dbt) {
-        match windmill_parser_yaml::dbt_arg_schema(&ns.content) {
+        let parse = windmill_parse_helper::dbt_arg_schema(
+            &windmill_parse_helper::ParseCtx::new(&w_id, &ns.path),
+            &ns.content,
+        );
+        match parse.await {
             Ok(schema) => {
                 ns.schema = serde_json::value::to_raw_value(&schema)
                     .ok()
@@ -2094,9 +2123,14 @@ async fn create_script_internal<'c>(
     } else {
         match lang {
             ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => {
-                let args = guard_parser(&ns.content, || {
-                    windmill_parser_ts::parse_deno_signature(&ns.content, true, true, None)
-                })?;
+                let parse = windmill_parse_helper::ts_signature(
+                    &windmill_parse_helper::ParseCtx::new(&w_id, &ns.path),
+                    &ns.content,
+                    true,
+                    true,
+                    None,
+                );
+                let args = refuse_stopped(parse.await)?;
                 match args {
                     Ok(args) => (
                         ns.auto_kind.clone().or(args.auto_kind),
@@ -2114,9 +2148,13 @@ async fn create_script_internal<'c>(
             }
             #[cfg(feature = "python")]
             ScriptLang::Python3 => {
-                let args = guard_parser(&ns.content, || {
-                    windmill_parser_py::parse_python_signature(&ns.content, None, true)
-                })?;
+                let parse = windmill_parse_helper::py_signature(
+                    &windmill_parse_helper::ParseCtx::new(&w_id, &ns.path),
+                    &ns.content,
+                    None,
+                    true,
+                );
+                let args = refuse_stopped(parse.await)?;
                 match args {
                     Ok(args) => (
                         ns.auto_kind.clone().or(args.auto_kind),
@@ -4172,7 +4210,11 @@ async fn raw_script_by_path_internal(
     let content = not_found_if_none(content_o, "Script", path)?;
 
     let content = if unpin {
-        remove_pinned_imports(&content)?
+        let parse = windmill_parse_helper::ts_remove_pinned_imports(
+            &windmill_parse_helper::ParseCtx::new(&w_id, path),
+            &content,
+        );
+        parse.await?
     } else {
         content
     };

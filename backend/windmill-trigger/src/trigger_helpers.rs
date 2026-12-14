@@ -208,27 +208,33 @@ struct FlowInfo {
     schema: Option<sqlx::types::Json<PartialSchema>>,
 }
 
-fn get_preprocessor_args_from_content_and_language(
+async fn get_preprocessor_args_from_content_and_language(
+    workspace_id: &str,
     content: &str,
     language: &ScriptLang,
 ) -> Result<Option<Vec<windmill_parser::Arg>>> {
+    let ctx = windmill_parse_helper::ParseCtx::workspace(workspace_id);
     let args = match language {
         ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => {
-            let args = windmill_parser_ts::parse_deno_signature(
+            let args = windmill_parse_helper::ts_signature(
+                &ctx,
                 &content,
                 true,
                 false,
                 Some("preprocessor".to_string()),
-            )?;
+            )
+            .await?;
             Some(args.args)
         }
         #[cfg(feature = "python")]
         ScriptLang::Python3 => {
-            let args = windmill_parser_py::parse_python_signature(
+            let args = windmill_parse_helper::py_signature(
+                &ctx,
                 &content,
                 Some("preprocessor".to_string()),
                 false,
-            )?;
+            )
+            .await?;
             Some(args.args)
         }
         _ => None,
@@ -262,7 +268,8 @@ pub async fn get_runnable_format(
             let has_preprocessor = get_has_preprocessor_from_content_and_lang(
                 &hub_script.content,
                 &hub_script.language,
-            )?;
+            )
+            .await?;
 
             let partial_schema = serde_json::from_str(hub_script.schema.get())?;
 
@@ -386,7 +393,9 @@ pub async fn get_runnable_format(
 
     let runnable_format = match preprocessor_info {
         PreprocessorInfo::Preprocessor { content, language } => {
-            let args = get_preprocessor_args_from_content_and_language(&content, &language)?;
+            let args =
+                get_preprocessor_args_from_content_and_language(workspace_id, &content, &language)
+                    .await?;
             runnable_format_from_preprocessor_args(args)
         }
         PreprocessorInfo::NoPreprocessor { schema } => {

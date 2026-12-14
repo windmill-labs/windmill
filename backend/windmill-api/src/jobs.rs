@@ -10558,7 +10558,7 @@ async fn run_inline_preview_script(
     check_scopes(&authed, || format!("jobs:run"))?;
     windmill_queue::tags::check_inline_run_allowed(&w_id, &db).await?;
     if let Some(job_id) = job_id {
-        register_potential_assets_on_inline_execution(job_id, &w_id, &preview);
+        register_potential_assets_on_inline_execution(job_id, &w_id, &preview).await;
     }
     let (end_user_email, viewer_data_access) =
         run_inline_preview_end_user(&db, &w_id, &authed).await?;
@@ -10742,13 +10742,18 @@ async fn run_inline_script_inner(
 }
 
 #[cfg(feature = "run_inline")]
-fn register_potential_assets_on_inline_execution(
+async fn register_potential_assets_on_inline_execution(
     job_id: Uuid,
     w_id: &str,
     preview: &PreviewInline,
 ) {
+    let ctx = windmill_parse_helper::ParseCtx::workspace(w_id);
     let assets = if preview.language == ScriptLang::DuckDb {
-        Some(windmill_parser_sql_asset::parse_assets(&preview.content).map(|a| a.assets))
+        Some(
+            windmill_parse_helper::sql_assets(&ctx, &preview.content)
+                .await
+                .map(|a| a.assets),
+        )
     } else if preview.language == ScriptLang::Postgresql {
         let datatable = preview
             .args
@@ -10771,12 +10776,14 @@ fn register_potential_assets_on_inline_execution(
                 (None, None)
             };
             let content = content.as_deref().unwrap_or(&preview.content);
-            windmill_parser_sql_asset::parse_wmill_sdk_sql_assets(
+            windmill_parse_helper::sql_sdk_assets(
+                &ctx,
                 AssetKind::DataTable,
                 datatable,
                 schema.as_deref(),
                 content,
             )
+            .await
             .transpose()
         } else {
             None

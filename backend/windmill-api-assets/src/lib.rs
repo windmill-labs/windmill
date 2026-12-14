@@ -1993,9 +1993,9 @@ pub async fn asset_graph_for(
     let column_lineage_by_path: std::collections::HashMap<
         String,
         Vec<windmill_common::assets::ColumnLineage>,
-    > = pipeline_member_paths
-        .iter()
-        .map(|r| {
+    > = {
+        let mut by_path = std::collections::HashMap::new();
+        for r in pipeline_member_paths.iter() {
             let annotated = || {
                 annotations_by_path
                     .get(&r.path)
@@ -2003,15 +2003,18 @@ pub async fn asset_graph_for(
                     .unwrap_or_default()
             };
             let lineage = if r.language == windmill_common::scripts::ScriptLang::DuckDb {
-                windmill_parser_sql_asset::parse_assets(&r.content)
+                let ctx = windmill_parse_helper::ParseCtx::new(&w_id, &r.path);
+                windmill_parse_helper::sql_assets(&ctx, &r.content)
+                    .await
                     .map(|o| o.column_lineage)
                     .unwrap_or_else(|_| annotated())
             } else {
                 annotated()
             };
-            (r.path.clone(), lineage)
-        })
-        .collect();
+            by_path.insert(r.path.clone(), lineage);
+        }
+        by_path
+    };
     // Model → its provenance, and script → how many models it owns. Tests are
     // folded onto the model they are attached to, which is what makes dbt's
     // four generic tests render through the existing data-test node.
