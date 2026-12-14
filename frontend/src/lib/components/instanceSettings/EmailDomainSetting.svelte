@@ -28,7 +28,7 @@
 	let check = $state<{ domain: string; steps: EmailDomainCheckStep[] } | undefined>()
 	let starting = $state(false)
 	let test = $state<
-		(EmailDomainTest & { status: 'waiting' | 'received' | 'expired' }) | undefined
+		(EmailDomainTest & { domain: string; status: 'waiting' | 'received' | 'expired' }) | undefined
 	>()
 	let error = $state<string | undefined>()
 	let timer: ReturnType<typeof setTimeout> | undefined
@@ -56,13 +56,14 @@
 	}
 
 	async function startTest() {
+		const tested = domain
 		clearTimeout(timer)
 		starting = true
 		error = undefined
 		test = undefined
 		try {
 			const started = await SettingService.startEmailDomainTest()
-			test = { ...started, status: 'waiting' }
+			test = { ...started, domain: tested, status: 'waiting' }
 			poll(started.id, Date.now() + TEST_DURATION_MS)
 		} catch (e) {
 			error = describeError(e)
@@ -143,7 +144,7 @@
 		</ul>
 	{/if}
 
-	{#if test && saved}
+	{#if test && saved && test.domain === domain}
 		<div class="flex gap-2 text-xs">
 			{@render statusIcon(
 				test.status === 'received' ? 'ok' : test.status === 'expired' ? 'error' : 'waiting'

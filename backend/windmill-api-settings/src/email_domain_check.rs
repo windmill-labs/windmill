@@ -163,11 +163,12 @@ async fn mx_step(resolver: &TokioResolver, domain: &str) -> (CheckStep, Vec<Stri
         };
     }
 
-    let hosts = records
-        .into_iter()
-        .map(|(_, host)| host)
-        .filter(|host| !host.is_empty())
-        .collect::<Vec<_>>();
+    let mut hosts: Vec<String> = vec![];
+    for (_, host) in records {
+        if !host.is_empty() && !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
     if hosts.is_empty() {
         let message = format!(
             "The MX record of {domain} is \".\", which declares that it accepts no email. Point it \
@@ -206,50 +207,56 @@ async fn port_25_step(resolver: &TokioResolver, host: &str) -> CheckStep {
             return CheckStep::new(label, CheckStatus::Warning, message);
         }
     };
-    let greeting = timeout(PROBE_TIMEOUT, read_greeting(&addrs))
-        .await
-        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
-    let (status, message) = judge_greeting(greeting);
+    let (status, message) = match timeout(PROBE_TIMEOUT, TcpStream::connect(&addrs[..])).await {
+        Ok(Ok(stream)) => judge_greeting(&read_greeting(stream).await),
+        Ok(Err(e)) => cannot_connect(&e.to_string()),
+        Err(_) => cannot_connect("timed out"),
+    };
     CheckStep::new(label, status, message)
 }
 
-async fn read_greeting(addrs: &[std::net::SocketAddr]) -> std::io::Result<String> {
-    let stream = TcpStream::connect(addrs).await?;
+/// Empty when the peer closes, resets or stays silent.
+async fn read_greeting(stream: TcpStream) -> String {
     let mut line = Vec::new();
-    BufReader::new(stream.take(512))
-        .read_until(b'\n', &mut line)
-        .await?;
-    Ok(String::from_utf8_lossy(&line).trim().to_string())
+    let _ = timeout(
+        PROBE_TIMEOUT,
+        BufReader::new(stream.take(512)).read_until(b'\n', &mut line),
+    )
+    .await;
+    String::from_utf8_lossy(&line).trim().to_string()
 }
 
 /// A failed connection proves nothing: many clouds block outbound port 25, and a server often
 /// cannot reach its own public address.
-fn judge_greeting(greeting: std::io::Result<String>) -> (CheckStatus, String) {
-    match greeting {
-        Ok(g) if g.starts_with(WINDMILL_GREETING) => {
-            (CheckStatus::Ok, "Windmill answers on port 25.".to_string())
-        }
-        Ok(g) if g.is_empty() => (
+fn cannot_connect(reason: &str) -> (CheckStatus, String) {
+    (
+        CheckStatus::Warning,
+        format!(
+            "Could not connect from the Windmill server ({reason}). Either port 25 is not \
+             exposed, or this server cannot reach it: many cloud providers block outbound port \
+             25. Send a test email to find out."
+        ),
+    )
+}
+
+fn judge_greeting(greeting: &str) -> (CheckStatus, String) {
+    if greeting.starts_with(WINDMILL_GREETING) {
+        (CheckStatus::Ok, "Windmill answers on port 25.".to_string())
+    } else if greeting.is_empty() {
+        (
             CheckStatus::Error,
-            "Port 25 is open, but the connection closed without an answer. Check that it forwards \
-             plain TCP to port 2525 of the Windmill server."
+            "Port 25 is open, but nothing answers. Check that it forwards plain TCP to port 2525 \
+             of the Windmill server."
                 .to_string(),
-        ),
-        Ok(g) => (
+        )
+    } else {
+        (
             CheckStatus::Warning,
             format!(
-                "Something other than Windmill answers: \"{g}\". This only works if it relays \
-                 emails to port 2525 of the Windmill server."
+                "Something other than Windmill answers: \"{greeting}\". This only works if it \
+                 relays emails to port 2525 of the Windmill server."
             ),
-        ),
-        Err(e) => (
-            CheckStatus::Warning,
-            format!(
-                "Could not connect from the Windmill server ({e}). Either port 25 is not exposed, \
-                 or this server cannot reach it: many cloud providers block outbound port 25. \
-                 Send a test email to find out."
-            ),
-        ),
+        )
     }
 }
 
@@ -273,6 +280,12 @@ pub async fn start_email_domain_test(
         .and_then(|v| v.as_str().map(str::to_string))
         .filter(|d| !d.is_empty())
         .ok_or_else(|| Error::BadRequest("Save an email domain first".to_string()))?;
+
+    // A relay refused now may only retry after the test has expired.
+    let listener = listener_step();
+    if listener.status != CheckStatus::Ok {
+        return Err(Error::BadRequest(listener.message));
+    }
 
     let id = inbound_email::start_test(&db).await?;
     let address = inbound_email::test_address(id, &domain);
@@ -306,4 +319,17 @@ pub async fn is_email_domain_test_received(
 ) -> Result<Json<bool>> {
     require_super_admin(&db, &authed).await?;
     Ok(Json(inbound_email::is_test_received(&db, id).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn greeting_tells_windmill_from_a_silent_or_other_server() {
+        let status = |greeting| judge_greeting(greeting).0;
+        assert_eq!(status("220 Windmill SMTP Receiver"), CheckStatus::Ok);
+        assert_eq!(status("220 mx.example.com ESMTP"), CheckStatus::Warning);
+        assert_eq!(status(""), CheckStatus::Error);
+    }
 }
