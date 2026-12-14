@@ -2007,8 +2007,8 @@ async fn complete(
     Ok(Json(CompleteResponse { text, model }))
 }
 
-/// The security monitor's model: the AI config in effect for `admins`, with no user behind the
-/// call. Providers that authenticate per request (OIDC roles, federation, workload identity)
+/// The security monitor's model: the instance `ai_config` (never the `admins` workspace's own
+/// override), with its resources read from `admins` and no user behind the call. Providers that authenticate per request (OIDC roles, federation, workload identity)
 /// need the caller's identity, so they are refused rather than resolved as someone.
 pub struct SecurityTriageModel {
     pub db: DB,
@@ -2083,14 +2083,20 @@ impl windmill_common::security_monitor::TriageModel for SecurityTriageModel {
         )
         .await
         .map_err(|e| e.to_string())?;
-        // A gateway may report no usage. The monthly budget is enforced on recorded tokens, so
-        // such a call is counted at about four characters per token rather than as free.
-        let totals = usage.map(|u| u.billed(1)).unwrap_or_else(|| UsageTotals {
-            input: ((system.len() + user.len()) / 4) as i64,
-            output: (text.len() / 4) as i64,
-            requests: 1,
-            ..Default::default()
-        });
+        // The monthly budget is enforced on recorded tokens, so a call must never be recorded as
+        // free: a gateway may report no usage, an empty one, or only a total. Lacking counts, the
+        // total is used, and lacking that, about four characters per token.
+        let mut totals = usage.as_ref().map(|u| u.billed(1)).unwrap_or_default();
+        totals.requests = 1;
+        if totals.input + totals.cache_read + totals.cache_write + totals.output == 0 {
+            match usage.and_then(|u| u.total_tokens).filter(|t| *t > 0) {
+                Some(total) => totals.input = total as i64,
+                None => {
+                    totals.input = ((system.len() + user.len()) / 4) as i64;
+                    totals.output = (text.len() / 4) as i64;
+                }
+            }
+        }
         let key = UsageKey {
             provider: ai.provider.clone(),
             model: model.to_string(),
