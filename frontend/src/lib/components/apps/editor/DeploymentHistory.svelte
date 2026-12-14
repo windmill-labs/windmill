@@ -26,11 +26,13 @@
 
 	interface Props {
 		appPath: string | undefined
+		/** Takes the restore instead of the `restore` event, with the version it restores. */
+		onRestore?: (app: HistoryApp, version: number) => void
 	}
 
 	type HistoryApp = AppWithLastVersion & { value: any }
 
-	let { appPath }: Props = $props()
+	let { appPath, onRestore }: Props = $props()
 	let loading: boolean = $state(false)
 
 	let versions: AppHistory[] = $state([])
@@ -286,7 +288,12 @@
 							>
 								Restore as fork
 							</Button>
-							<Button size="xs" on:click={() => dispatch('restore', selected)}
+							<Button
+								size="xs"
+								on:click={() =>
+									onRestore && selected && selectedVersion
+										? onRestore(selected, selectedVersion.version)
+										: dispatch('restore', selected)}
 								>Redeploy with that version
 							</Button>
 						</div>

@@ -29,6 +29,7 @@
 		path,
 		version,
 		seedSource,
+		draftOf,
 		inline,
 		children
 	}: {
@@ -41,6 +42,9 @@
 		version?: number
 		/** Where the editor's content came from, when it is not a saved app or draft. */
 		seedSource?: string
+		/** Whose unsaved draft the editor loaded. Nobody deployed it, so trusting its author
+		 * here is not remembered, and a deployer the viewer trusts does not cover it. */
+		draftOf?: string
 		/** What the editor does until the viewer chooses to run the app with their access. */
 		inline: 'isolate' | 'pause'
 		children: Snippet<[TrustGateRender]>
@@ -59,11 +63,11 @@
 		}
 		AppService.getAppEditorTrust({ workspace, path, version })
 			.then((r) => {
-				const p = r.trust_prompt
 				if (version !== undefined && r.version !== version) {
 					throw new Error(`asked about version ${version}, answered about ${r.version}`)
 				}
-				if (!p || hasStoredAppTrust(r.viewer_email, workspace, path, p)) {
+				const p = draftOf ? { version: -1, deployed_by: draftOf } : r.trust_prompt
+				if (!p || (!draftOf && hasStoredAppTrust(r.viewer_email, workspace, path, p))) {
 					trusted = true
 				} else if (inline === 'isolate' && r.viewer_isolates) {
 					trusted = false
@@ -136,22 +140,31 @@
 					type="info"
 					size="xs"
 					notRounded
-					title="Preview paused: deployed by {prompt.deployed_by}"
+					title={draftOf
+						? `Preview paused: draft of ${draftOf}`
+						: `Preview paused: deployed by ${prompt.deployed_by}`}
 					actions={[{ label: 'Run preview', onClick: onContinue }]}
 				>
 					Its components, expressions and runnables don't run until you run the preview, with your
-					access. You won't be asked again about what {prompt.deployed_by} deploys here.
+					access.
+					{#if !draftOf}
+						You won't be asked again about what {prompt.deployed_by} deploys here.
+					{/if}
 				</Alert>
 			{:else}
 				<Alert
 					type="info"
 					size="xs"
 					notRounded
-					title="Preview isolated: deployed by {prompt.deployed_by}"
+					title={draftOf
+						? `Preview isolated: draft of ${draftOf}`
+						: `Preview isolated: deployed by ${prompt.deployed_by}`}
 					actions={[{ label: 'Run with your access', onClick: onContinue }]}
 				>
-					It can't act as you, so what in it needs your access may not work. You won't be asked
-					again about what {prompt.deployed_by} deploys here.
+					It can't act as you, so what in it needs your access may not work.
+					{#if !draftOf}
+						You won't be asked again about what {prompt.deployed_by} deploys here.
+					{/if}
 				</Alert>
 			{/if}
 		{/if}

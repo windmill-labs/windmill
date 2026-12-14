@@ -229,7 +229,7 @@
 		// Restoring an older deployment from the history drawer. A callback prop
 		// (not `on:restore` forwarding): forwarding a `createEventDispatcher`
 		// event up through these runes-mode components silently drops it.
-		onRestore?: (restoredApp: any) => void
+		onRestore?: (restoredApp: any, version?: number) => void
 		// Deploy created the app at a new path; the page navigates to it. Callback
 		// prop for the same reason as `onRestore` — `on:savedNewAppPath` forwarding
 		// through these runes-mode components is dropped.

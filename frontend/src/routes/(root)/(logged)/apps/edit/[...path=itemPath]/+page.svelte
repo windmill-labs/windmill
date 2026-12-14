@@ -42,6 +42,8 @@
 	/** The deployed version this page's last load read, which the trust gate asks about. Only a
 	 * load sets it, not this editor's own deploys, which must not remount it. */
 	let loadedVersion = $state<number | undefined>(undefined)
+	/** Whose draft the last load put in the editor, when it is another member's. */
+	let draftOwner = $state<string | undefined>(undefined)
 	function seededFrom(source: string, consentKey?: string) {
 		// The product's own Fork / Duplicate / Restore controls were the user's action already.
 		if (consentKey && takeSeedConsent(consentKey)) return
@@ -344,6 +346,7 @@
 		const pendingLoad = getDraft
 			? OtherUserDraftLoad.takePending($workspaceStore!, 'app', path)
 			: undefined
+		draftOwner = pendingLoad?.ownerLabel
 		// Revisiting a path whose overlay was never confirmed/reset: drop the stale
 		// lock so editing our own draft works again. See /scripts/edit's loader.
 		if (!pendingLoad && OtherUserDraftLoad.isActive($workspaceStore!, 'app', path)) {
@@ -444,7 +447,9 @@
 
 	let diffDrawer: DiffDrawer | undefined = $state()
 
-	function onRestore(restoredApp: any) {
+	function onRestore(restoredApp: any, version?: number) {
+		// The gate asks again, about who deployed the version now in the editor.
+		if (version !== undefined) loadedVersion = version
 		sendUserToast('App restored from previous deployment')
 		// Drop the stale pre-restore autosave. The remounted AppEditor seeds its
 		// state from `appDraftHandle.draft ?? app`, so without this it keeps showing
@@ -523,11 +528,12 @@
 />
 
 {#if app}
-	{#key `${seedLoad}:${loadedVersion}`}
+	{#key `${seedLoad}:${loadedVersion}:${draftOwner}`}
 		<AppRenderTrustGate
 			workspace={$workspaceStore ?? ''}
 			path={page.params.path ?? ''}
 			version={loadedVersion}
+			draftOf={draftOwner}
 			{seedSource}
 			inline="pause"
 		>

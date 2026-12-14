@@ -110,6 +110,8 @@
 	/** The deployed version this page's last load read, which the trust gate asks about. Only a
 	 * load sets it, not this editor's own deploys, which must not remount it. */
 	let loadedVersion = $state<number | undefined>(undefined)
+	/** Whose draft the last load put in the editor, when it is another member's. */
+	let draftOwner = $state<string | undefined>(undefined)
 	function seededFrom(source: string) {
 		seedSource = source
 		seedLoad++
@@ -488,6 +490,7 @@
 		const pendingLoad = getDraft
 			? OtherUserDraftLoad.takePending($workspaceStore!, 'raw_app', path)
 			: undefined
+		draftOwner = pendingLoad?.ownerLabel
 		// Revisiting a path whose overlay was never confirmed/reset: drop the stale
 		// lock so editing our own draft works again. See /scripts/edit's loader.
 		if (!pendingLoad && OtherUserDraftLoad.isActive($workspaceStore!, 'raw_app', path)) {
@@ -585,7 +588,9 @@
 
 	let diffDrawer: DiffDrawer | undefined = $state(undefined)
 
-	function onRestore(restoredApp: any) {
+	function onRestore(restoredApp: any, version?: number) {
+		// The gate asks again, about who deployed the version now in the editor.
+		if (version !== undefined) loadedVersion = version
 		sendUserToast('App restored from previous deployment')
 		let prev = restoredApp
 		extractRawApp(prev)
@@ -715,11 +720,12 @@
 <RawAppTemplatePicker bind:open={templatePicker} onStart={onTemplatePickerStart} />
 
 {#if files}
-	{#key `${seedLoad}:${loadedVersion}`}
+	{#key `${seedLoad}:${loadedVersion}:${draftOwner}`}
 		<AppRenderTrustGate
 			workspace={$workspaceStore ?? ''}
 			path={page.params.path ?? ''}
 			version={loadedVersion}
+			draftOf={draftOwner}
 			{seedSource}
 			inline="isolate"
 		>

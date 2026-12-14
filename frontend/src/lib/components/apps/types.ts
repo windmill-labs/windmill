@@ -186,7 +186,7 @@ export interface AppEditorProps {
 	// Restoring an older deployment from the history drawer. Threaded through
 	// AppEditorHeader as a callback prop rather than `on:restore` forwarding,
 	// which does not propagate through these runes-mode components.
-	onRestore?: (restoredApp: any) => void
+	onRestore?: (restoredApp: any, version?: number) => void
 	// Fired after a successful deploy, which keeps this editor open: `version` is what
 	// the deploy wrote, for the next draft's fork base, and `head` what is deployed now,
 	// with its author and time. `version` and `head` differ when another deploy landed

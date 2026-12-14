@@ -138,7 +138,7 @@
 		// Restoring an older deployment from the history drawer. A callback prop
 		// (not `on:restore` forwarding): forwarding a `createEventDispatcher`
 		// event up through these runes-mode components silently drops it.
-		onRestore?: (restoredApp: any) => void
+		onRestore?: (restoredApp: any, version?: number) => void
 		// Fired after a successful deploy, which keeps this editor open: `version` is what
 		// the deploy wrote, for the next draft's fork base, and `head` what is deployed
 		// now, with its author and time.
@@ -1108,7 +1108,7 @@
 
 <Drawer bind:open={historyBrowserDrawerOpen} size="1200px">
 	<DrawerContent title="Deployment History" on:close={() => (historyBrowserDrawerOpen = false)}>
-		<DeploymentHistory on:restore={(e) => onRestore?.(e.detail)} appPath={$appPath} />
+		<DeploymentHistory {onRestore} appPath={$appPath} />
 	</DrawerContent>
 </Drawer>
 
