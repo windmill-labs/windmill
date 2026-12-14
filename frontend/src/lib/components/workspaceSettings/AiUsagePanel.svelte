@@ -16,7 +16,7 @@
 	import Head from '../table/Head.svelte'
 	import Cell from '../table/Cell.svelte'
 	import RowIcon from '../common/table/RowIcon.svelte'
-	import { ChevronDown, ChevronRight, MessageSquare } from 'lucide-svelte'
+	import { ChevronDown, ChevronRight, MessageSquare, ShieldAlert } from 'lucide-svelte'
 	import { describeAgent, describeStep, useKey, type LineInfo, type LineKind } from './aiUsageLines'
 
 	// Workspace and rates are both passed in rather than read from a store: the
@@ -73,7 +73,14 @@
 
 	// The API groups by (dimension, provider, model) so every bucket resolves to a
 	// single rate; the table folds those back into one line per dimension value.
-	type Bucket = ModelSpend & { key: string; agent: string; chat: boolean; requests: number }
+	type Bucket = ModelSpend & {
+		key: string
+		agent: string
+		chat: boolean
+		/** The instance security monitor's triage, filed in `admins` with no step. */
+		monitor: boolean
+		requests: number
+	}
 
 	function toSpend(bucket: AITokenUsageBucket): Bucket {
 		return {
@@ -81,6 +88,7 @@
 			key: shownGroupBy === 'model' ? `${bucket.provider}/${bucket.model}` : bucket.key || '—',
 			agent: bucket.agent,
 			chat: bucket.source === 'chat',
+			monitor: bucket.source === 'security_monitor',
 			requests: bucket.requests,
 			provider: bucket.provider,
 			model: bucket.model,
@@ -101,7 +109,7 @@
 	type PricedBucket = (typeof priced.rows)[number]
 
 	type Line = Omit<Partial<LineInfo>, 'kind'> & {
-		kind?: LineKind | 'session'
+		kind?: LineKind | 'session' | 'monitor'
 		key: string
 		name: string
 		cost: number | undefined
@@ -148,7 +156,16 @@
 
 	let lines = $derived.by((): Line[] => {
 		if (shownGroupBy !== 'agent') return fold(priced.rows, (row) => row.key)
-		const steps = priced.rows.filter((row) => !row.chat)
+		const steps = priced.rows.filter((row) => !row.chat && !row.monitor)
+		const monitor = fold(
+			priced.rows.filter((row) => row.monitor),
+			() => 'Security monitor'
+		).map((line) => ({
+			...line,
+			kind: 'monitor' as const,
+			title: 'Security monitor',
+			subtitle: 'AI triage of security findings'
+		}))
 		// A session has no step to break its spend down by, so all of them are one line.
 		const sessions = fold(
 			priced.rows.filter((row) => row.chat),
@@ -169,7 +186,7 @@
 			}))
 			return { ...line, ...describeAgent(agent), uses }
 		})
-		return [...sessions, ...agents].sort((a, b) => (b.cost ?? 0) - (a.cost ?? 0))
+		return [...sessions, ...monitor, ...agents].sort((a, b) => (b.cost ?? 0) - (a.cost ?? 0))
 	})
 
 	let cardLines = $derived(lines.slice(0, CARD_LINES))
@@ -271,6 +288,8 @@
 					{#snippet icon()}
 						{#if line.kind === 'session'}
 							<MessageSquare size={14} class="text-secondary" />
+						{:else if line.kind === 'monitor'}
+							<ShieldAlert size={14} class="text-secondary" />
 						{:else if line.kind}
 							<RowIcon kind={line.kind} size={14} />
 						{/if}

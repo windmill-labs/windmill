@@ -181,6 +181,7 @@ pub fn global_service() -> Router {
         .route("/customer_portal", post(create_customer_portal_session))
         .route("/test_critical_channels", post(test_critical_channels))
         .route("/critical_alerts", get(get_critical_alerts))
+        .route("/security_monitor/activity", get(get_security_monitor_activity))
         .route(
             "/critical_alerts/{id}/acknowledge",
             post(acknowledge_critical_alert),
@@ -1923,6 +1924,35 @@ pub async fn get_critical_alerts(
     require_devops_role(&db, &authed).await?;
 
     windmill_alerting::get_critical_alerts(db, params, None).await
+}
+
+#[derive(Serialize)]
+pub struct SecurityMonitorActivity {
+    /// Security alerts raised over the last 30 days, for rules AI triage applies to.
+    alerts: i64,
+    /// Scans that raised at least one, over the same days. Triage makes one call per scan with
+    /// alerts, so this is a lower bound on a month of calls: an ongoing finding's hourly
+    /// reminder is triaged too but leaves no `alerts` row.
+    scans_with_alerts: i64,
+}
+
+/// What the security monitor raised recently, for the settings page's AI cost estimate.
+pub async fn get_security_monitor_activity(
+    Extension(db): Extension<DB>,
+    authed: ApiAuthed,
+) -> JsonResult<SecurityMonitorActivity> {
+    require_super_admin(&db, &authed).await?;
+    let row = sqlx::query!(
+        r#"SELECT COUNT(*) AS "alerts!",
+                  COUNT(DISTINCT date_trunc('minute', created_at)) AS "scans!"
+           FROM alerts a
+           JOIN security_finding f ON a.resource = 'security_finding:' || f.id
+           WHERE a.alert_type = 'security_alert' AND a.created_at > now() - interval '30 days'
+             AND f.rule_id NOT IN ('monitor_tamper', 'ai_budget')"#
+    )
+    .fetch_one(&db)
+    .await?;
+    Ok(Json(SecurityMonitorActivity { alerts: row.alerts, scans_with_alerts: row.scans }))
 }
 
 #[cfg(not(feature = "enterprise"))]

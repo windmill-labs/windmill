@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COALESCE(SUM(input_tokens + cache_read_tokens + cache_write_tokens\n                               + output_tokens), 0)::bigint AS \"spent!\"\n           FROM ai_token_usage\n           WHERE workspace_id = 'admins' AND source = $1\n             AND day >= date_trunc('month', now() AT TIME ZONE 'UTC')::date",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "spent!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "256d483a36dd6f29fb39303aad808df5bec763e77a654b0de75ef18f7b49bd84"
+}
