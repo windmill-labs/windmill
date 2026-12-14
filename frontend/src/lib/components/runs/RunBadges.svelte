@@ -155,7 +155,6 @@
 			<LabelBadge
 				{label}
 				workspace={job?.workspace_id}
-				tagIcon
 				size={large ? 'large' : 'small'}
 				class="px-2"
 			/>

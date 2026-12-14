@@ -3,9 +3,9 @@
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import Select from '$lib/components/select/Select.svelte'
 	import type { LabelColor } from '$lib/gen'
-	import { ChevronDown, Plus, X } from 'lucide-svelte'
+	import { ChevronDown, Plus, Tags, X } from 'lucide-svelte'
 	import { keydownHere } from './keydownHere'
-	import { LABEL_COLOR_SWATCHES } from './labelColors'
+	import { labelIconClass } from './labelColors'
 	import { isExistingGroupName, labelCache } from './labelStore'
 
 	interface Props {
@@ -15,8 +15,8 @@
 		group?: string
 		/** The name typed for a group that does not exist yet. Absent while picking an existing one. */
 		newGroup?: string
-		/** The color the picked group's dot shows, with any change the caller has not saved yet. */
-		dotColor: LabelColor | undefined
+		/** The color the picked group's icon shows, with any change the caller has not saved yet. */
+		iconColor: LabelColor | undefined
 		/** What creates a new group, e.g. "Saving the label creates the group." */
 		createHint: string
 		/** Enter in the new group's name. */
@@ -29,7 +29,7 @@
 		workspace,
 		group = $bindable(),
 		newGroup = $bindable(),
-		dotColor,
+		iconColor,
 		createHint,
 		onSubmit,
 		onChange
@@ -41,12 +41,6 @@
 
 	let groups = $derived(workspace ? ($labelCache[workspace]?.groups ?? []) : [])
 	let newGroupTaken = $derived(isExistingGroupName(groups, newGroup))
-
-	// An uncolored group gets a hollow ring, as in the Labels settings: a gray dot would read as
-	// the pickable gray.
-	function dotClass(color: LabelColor | undefined) {
-		return color ? LABEL_COLOR_SWATCHES[color] : 'border border-gray-400'
-	}
 
 	function pick(value: string | undefined) {
 		group = value
@@ -129,8 +123,8 @@
 			<span class="text-2xs text-hint">{createHint} An item takes one label of the group.</span>
 		{/if}
 	{:else}
-		{#snippet pickedDot()}
-			<span class="block w-2 h-2 rounded-full {dotClass(dotColor)}"></span>
+		{#snippet pickedIcon()}
+			<Tags size={12} class={labelIconClass(iconColor)} />
 		{/snippet}
 		<div bind:this={field} {@attach keydownHere(onFieldKeydown)}>
 			<Select
@@ -146,16 +140,19 @@
 				onCreateItem={startNew}
 				createText={`New group: ${filterText.trim()}`}
 				itemButtonWrapperClasses="flex items-center gap-2"
-				inputLeadingSnippet={group ? pickedDot : undefined}
+				inputLeadingSnippet={group ? pickedIcon : undefined}
 				inputClass={group ? 'pl-6' : undefined}
 			>
 				{#snippet startSnippet({ item })}
 					<!-- The create row keeps an empty slot, so its text lines up with the group names. -->
-					<span
-						class="block w-2 h-2 rounded-full shrink-0 {item.__is_create
-							? ''
-							: dotClass(groups.find((g) => g.name === item.value)?.color)}"
-					></span>
+					{#if item.__is_create}
+						<span class="w-3 shrink-0"></span>
+					{:else}
+						<Tags
+							size={12}
+							class="shrink-0 {labelIconClass(groups.find((g) => g.name === item.value)?.color)}"
+						/>
+					{/if}
 				{/snippet}
 				{#snippet bottomSnippet({ close })}
 					<Button

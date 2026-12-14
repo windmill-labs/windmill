@@ -37,8 +37,7 @@
 	import SharedBadge from '$lib/components/SharedBadge.svelte'
 	import DraftBadge from '$lib/components/DraftBadge.svelte'
 	import InheritedLabels from '$lib/components/InheritedLabels.svelte'
-	import { labelBadgeColor } from '$lib/components/labels/labelColors'
-	import { labelCache, labelColorOf, labelWithGroup } from '$lib/components/labels/labelStore'
+	import LabelBadge from '$lib/components/labels/LabelBadge.svelte'
 	import ShareModal from '$lib/components/ShareModal.svelte'
 	import SupabaseConnect from '$lib/components/SupabaseConnect.svelte'
 	import SyncResourceTypes from '$lib/components/SyncResourceTypes.svelte'
@@ -1346,17 +1345,9 @@
 													{#if labels?.length}
 														<div class="flex items-center gap-0.5">
 															{#each labels as label}
-																<Badge
-																	color={labelBadgeColor(
-																		labelColorOf($labelCache, $operatingWorkspace, label)
-																	)}
-																	small
-																	class="px-1"
-																	title="Label: {labelWithGroup(
-																		$labelCache,
-																		$operatingWorkspace,
-																		label
-																	)}"
+																<LabelBadge
+																	{label}
+																	workspace={$operatingWorkspace}
 																	clickable
 																	onclick={() => {
 																		const arr = (filters.val.label ?? '').split(',').filter(Boolean)
@@ -1367,8 +1358,8 @@
 																		if (arr.length) newFilters.label = arr.join(',')
 																		else delete newFilters.label
 																		filters.val = newFilters
-																	}}>{label}</Badge
-																>
+																	}}
+																/>
 															{/each}
 														</div>
 													{/if}

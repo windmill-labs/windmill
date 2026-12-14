@@ -54,7 +54,7 @@
 	)
 	let editsGroupColor = $derived(grouped && colorScope === 'group')
 	// A new label saved with neither a color nor a group would write nothing, so an ungrouped
-	// new label falls back to the color uncolored labels already render as.
+	// new label starts on blue.
 	let labelColor: LabelColor | undefined = $derived(
 		grouped
 			? colorScope === 'own'
@@ -157,7 +157,7 @@
 			{workspace}
 			bind:group
 			bind:newGroup
-			dotColor={groupColor}
+			iconColor={groupColor}
 			createHint="Saving the label creates the group."
 			onSubmit={save}
 			onChange={() => (groupColorEdit = undefined)}

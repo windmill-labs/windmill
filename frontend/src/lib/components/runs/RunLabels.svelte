@@ -1,11 +1,11 @@
 <script lang="ts">
 	import { twMerge } from 'tailwind-merge'
-	import { ListFilterPlus } from 'lucide-svelte'
+	import { ListFilterPlus, Tag } from 'lucide-svelte'
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import type { Job } from '$lib/gen'
 	import type { Item } from '$lib/utils'
-	import { badgeColors, badgeSelectedColors } from '$lib/components/common/badge/model'
+	import { LABEL_CHIP_HOVER, labelIconClass } from '$lib/components/labels/labelColors'
 	import { labelCache, labelColorOf, labelWithGroup } from '$lib/components/labels/labelStore'
 
 	interface Props {
@@ -62,21 +62,6 @@
 	const visibleLabels = $derived(labelSplit.visibleLabels || [])
 	const hiddenLabels = $derived(labelSplit.hiddenLabels || [])
 
-	// The chips keep their own geometry — the overflow split above is computed from
-	// LABEL_MAX_WIDTH — so they take only the color half of the badge styling. A label
-	// without a color keeps the table's own neutral chip.
-	function chipClass(label: string): string {
-		const color = labelColorOf($labelCache, job?.workspace_id, label)
-		const active = activeLabel == label
-		if (color == undefined) {
-			return twMerge(
-				active ? 'bg-blue-50 dark:bg-blue-900/50' : '',
-				'bg-surface-secondary hover:bg-surface'
-			)
-		}
-		return active ? badgeSelectedColors[color] : badgeColors[color]
-	}
-
 	const dropdownItems = $derived(
 		hiddenLabels.map(
 			(label): Item => ({
@@ -93,12 +78,20 @@
 		{#each visibleLabels as label}
 			<Tooltip openDelay={500} placement="bottom">
 				<button
-					class={twMerge('flex flex-row items-center px-2 group py-1 rounded-md', chipClass(label))}
+					class={twMerge(
+						activeLabel == label ? 'bg-blue-50 dark:bg-blue-900/50' : '',
+						'flex flex-row items-center px-2 group py-1 rounded-md',
+						LABEL_CHIP_HOVER
+					)}
 					style="gap: {GAP}px; width: {LABEL_MAX_WIDTH}px"
 					onclick={() => {
 						onFilterByLabel(label)
 					}}
 				>
+					<Tag
+						size={10}
+						class="shrink-0 {labelIconClass(labelColorOf($labelCache, job?.workspace_id, label))}"
+					/>
 					<span class="truncate text-2xs font-normal">{label}</span>
 					<ListFilterPlus size={12} class="shrink-0 text-gray-300 group-hover:text-primary" />
 				</button>
@@ -112,7 +105,7 @@
 			<DropdownV2 placement="bottom-start" items={dropdownItems} customWidth={224}>
 				{#snippet buttonReplacement()}
 					<button
-						class="flex flex-row items-center justify-center px-2 py-1 text-2xs font-semibold hover:bg-surface bg-surface-secondary text-secondary rounded-md"
+						class="flex flex-row items-center justify-center px-2 py-1 text-2xs font-semibold hover:text-emphasis text-secondary rounded-md"
 						style="gap: {GAP}px; width: {MORE_LABEL_WIDTH}px"
 					>
 						+{hiddenLabels.length}

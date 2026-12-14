@@ -28,8 +28,7 @@
 	import SharedBadge from '$lib/components/SharedBadge.svelte'
 	import DraftBadge from '$lib/components/DraftBadge.svelte'
 	import InheritedLabels from '$lib/components/InheritedLabels.svelte'
-	import { labelBadgeColor } from '$lib/components/labels/labelColors'
-	import { labelCache, labelColorOf, labelWithGroup } from '$lib/components/labels/labelStore'
+	import LabelBadge from '$lib/components/labels/LabelBadge.svelte'
 	import ShareModal from '$lib/components/ShareModal.svelte'
 	import Cell from '$lib/components/table/Cell.svelte'
 	import DataTable from '$lib/components/table/DataTable.svelte'
@@ -473,17 +472,9 @@
 												<DraftBadge {draft_only} is_draft={hasDraft} />
 												{#if labels?.length}
 													{#each labels as label}
-														<Badge
-															color={labelBadgeColor(
-																labelColorOf($labelCache, $operatingWorkspace, label)
-															)}
-															small
-															class="px-1"
-															title="Label: {labelWithGroup(
-																$labelCache,
-																$operatingWorkspace,
-																label
-															)}"
+														<LabelBadge
+															{label}
+															workspace={$operatingWorkspace}
 															clickable
 															onclick={() => {
 																const arr = (filters.val.label ?? '').split(',').filter(Boolean)
@@ -494,8 +485,8 @@
 																if (arr.length) newFilters.label = arr.join(',')
 																else delete newFilters.label
 																filters.val = newFilters
-															}}>{label}</Badge
-														>
+															}}
+														/>
 													{/each}
 												{/if}
 												<InheritedLabels

@@ -6,26 +6,17 @@
 	import LabelBadge from '$lib/components/labels/LabelBadge.svelte'
 	import LabelForm from '$lib/components/labels/LabelForm.svelte'
 	import LabelGroupForm from '$lib/components/labels/LabelGroupForm.svelte'
-	import LabelMoveForm from '$lib/components/labels/LabelMoveForm.svelte'
-	import { LABEL_COLOR_SWATCHES } from '$lib/components/labels/labelColors'
+	import { labelIconClass } from '$lib/components/labels/labelColors'
 	import { labelCache, labelSections, loadLabelRegistry } from '$lib/components/labels/labelStore'
 	import { workspaceStore } from '$lib/stores'
 	import { sectionHeaderProps } from './workspaceSettings'
-	import { Check, Plus } from 'lucide-svelte'
-
-	// A group's Edit shows while its header is hovered or focused, and while its dropdown is
-	// open. It overhangs the header, so the header keeps the height of the group's name.
-	const revealOnHover =
-		'inline-flex -my-1 opacity-0 transition-opacity duration-100 group-hover/row:opacity-100 group-has-[:focus-visible]/row:opacity-100 has-[[aria-expanded=true]]:opacity-100'
+	import { Plus, Tags } from 'lucide-svelte'
 
 	let registry = $derived($workspaceStore ? $labelCache[$workspaceStore] : undefined)
 	let sections = $derived(registry ? labelSections(registry.labels, registry.groups) : undefined)
 	let hasGroups = $derived((registry?.groups.length ?? 0) > 0)
-	// While on, a click on a label ticks it for a move instead of opening its edit.
-	let selecting = $state(false)
-	let selected: string[] = $state([])
 	let newLabelBox: HTMLDivElement | undefined = $state()
-	let moveBox: HTMLDivElement | undefined = $state()
+	let newGroupBox: HTMLDivElement | undefined = $state()
 	const labelBoxes: Record<string, HTMLDivElement | undefined> = {}
 	const groupBoxes: Record<string, HTMLDivElement | undefined> = {}
 
@@ -34,15 +25,6 @@
 	// page before it reaches the form. `:not(:disabled)` skips an existing label's name field.
 	function firstField(box: HTMLElement | undefined): HTMLElement | null {
 		return box?.querySelector<HTMLElement>('input:not(:disabled)') ?? null
-	}
-
-	function toggle(name: string) {
-		selected = selected.includes(name) ? selected.filter((n) => n !== name) : [...selected, name]
-	}
-
-	function stopSelecting() {
-		selecting = false
-		selected = []
 	}
 
 	// Refetches even when cached: labels appear whenever someone types one onto an item.
@@ -59,16 +41,26 @@
      trap would pull focus back out of the list. -->
 <SettingsPageHeader {...sectionHeaderProps('labels')}>
 	{#snippet actions()}
-		{#if !selecting}
-			<Button
-				variant="default"
-				unifiedSize="sm"
-				disabled={(registry?.labels.length ?? 0) === 0}
-				onClick={() => (selecting = true)}
-			>
-				Select
-			</Button>
-		{/if}
+		<Popover
+			placement="bottom-end"
+			usePointerDownOutside
+			disableFocusTrap
+			closeOnOtherPopoverOpen
+			openFocus={() => firstField(newGroupBox)}
+			contentClasses="p-3"
+			triggerAttrs={{ 'aria-label': 'New group' }}
+		>
+			{#snippet trigger()}
+				<Button variant="default" unifiedSize="sm" startIcon={{ icon: Plus }} nonCaptureEvent>
+					New group
+				</Button>
+			{/snippet}
+			{#snippet content({ close })}
+				<div class="w-80" bind:this={newGroupBox}>
+					<LabelGroupForm workspace={$workspaceStore} onDone={() => close()} />
+				</div>
+			{/snippet}
+		</Popover>
 		<Popover
 			placement="bottom-end"
 			usePointerDownOutside
@@ -105,82 +97,62 @@
 			<div class="flex flex-col gap-2">
 				{#if section.group}
 					{@const group = section.group}
-					<div class="group/row flex flex-row items-center gap-2 min-w-0">
-						<span
-							class="block w-2.5 h-2.5 rounded-full shrink-0 {group.color
-								? LABEL_COLOR_SWATCHES[group.color]
-								: 'border border-gray-400'}"
-						></span>
+					<div class="group/header flex flex-row items-center gap-2 min-w-0">
+						<Tags size={14} class="shrink-0 {labelIconClass(group.color)}" />
 						<span class="text-xs font-semibold text-emphasis truncate">{group.name}</span>
-						<div class={revealOnHover}>
-							<Popover
-								placement="bottom-start"
-								usePointerDownOutside
-								disableFocusTrap
-								closeOnOtherPopoverOpen
-								openFocus={() => firstField(groupBoxes[group.name])}
-								contentClasses="p-3"
-								triggerAttrs={{ 'aria-label': `Edit group ${group.name}` }}
-							>
-								{#snippet trigger()}
-									<Button variant="subtle" unifiedSize="sm" nonCaptureEvent>Edit</Button>
-								{/snippet}
-								{#snippet content({ close })}
-									<div class="w-80" bind:this={groupBoxes[group.name]}>
-										<LabelGroupForm
-											workspace={$workspaceStore}
-											existing={group}
-											onDone={() => close()}
-										/>
-									</div>
-								{/snippet}
-							</Popover>
-						</div>
+						<!-- Its form renders outside the header, so the button stays shown while it is open. -->
+						<Popover
+							placement="bottom-start"
+							usePointerDownOutside
+							disableFocusTrap
+							closeOnOtherPopoverOpen
+							openFocus={() => firstField(groupBoxes[group.name])}
+							contentClasses="p-3"
+							class="opacity-0 transition-opacity group-hover/header:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100 [@media(hover:none)]:opacity-100"
+							triggerAttrs={{ 'aria-label': `Edit group ${group.name}` }}
+						>
+							{#snippet trigger()}
+								<Button variant="default" unifiedSize="xs" nonCaptureEvent>Edit group</Button>
+							{/snippet}
+							{#snippet content({ close })}
+								<div class="w-80" bind:this={groupBoxes[group.name]}>
+									<LabelGroupForm
+										workspace={$workspaceStore}
+										existing={group}
+										onDone={() => close()}
+									/>
+								</div>
+							{/snippet}
+						</Popover>
 					</div>
 				{:else if hasGroups}
-					<span class="text-xs font-semibold text-secondary">No group</span>
+					<span class="text-xs text-secondary">No group</span>
 				{/if}
 				<div class="flex flex-row flex-wrap items-center gap-1.5 {hasGroups ? 'pl-4' : ''}">
 					{#each section.labels as label (label.name)}
-						{#if selecting}
-							{@const ticked = selected.includes(label.name)}
-							<LabelBadge
-								label={label.name}
-								workspace={$workspaceStore}
-								clickable
-								selected={ticked}
-								title={ticked ? `Deselect ${label.name}` : `Select ${label.name}`}
-								onclick={() => toggle(label.name)}
-							>
-								{#if ticked}
-									<Check size={10} class="shrink-0" />
-								{/if}
-							</LabelBadge>
-						{:else}
-							<Popover
-								placement="bottom-start"
-								usePointerDownOutside
-								disableFocusTrap
-								closeOnOtherPopoverOpen
-								openFocus={() => firstField(labelBoxes[label.name])}
-								contentClasses="p-3"
-								class="rounded-md transition-opacity hover:opacity-80"
-								triggerAttrs={{ 'aria-label': `Edit label ${label.name}` }}
-							>
-								{#snippet trigger()}
-									<LabelBadge label={label.name} workspace={$workspaceStore} />
-								{/snippet}
-								{#snippet content({ close })}
-									<div class="w-72" bind:this={labelBoxes[label.name]}>
-										<LabelForm
-											workspace={$workspaceStore}
-											existing={label}
-											onSaved={() => close()}
-										/>
-									</div>
-								{/snippet}
-							</Popover>
-						{/if}
+						<Popover
+							placement="bottom-start"
+							usePointerDownOutside
+							disableFocusTrap
+							closeOnOtherPopoverOpen
+							openFocus={() => firstField(labelBoxes[label.name])}
+							contentClasses="p-3"
+							class="rounded-md"
+							triggerAttrs={{ 'aria-label': `Edit label ${label.name}` }}
+						>
+							{#snippet trigger()}
+								<LabelBadge
+									label={label.name}
+									workspace={$workspaceStore}
+									title="Edit {label.name}"
+								/>
+							{/snippet}
+							{#snippet content({ close })}
+								<div class="w-72" bind:this={labelBoxes[label.name]}>
+									<LabelForm workspace={$workspaceStore} existing={label} onSaved={() => close()} />
+								</div>
+							{/snippet}
+						</Popover>
 					{:else}
 						<span class="text-2xs text-hint">
 							No label in this group yet. Edit the group to add some.
@@ -189,52 +161,5 @@
 				</div>
 			</div>
 		{/each}
-	</div>
-{/if}
-
-{#if selecting}
-	<div class="fixed bottom-6 inset-x-0 z-40 flex justify-center pointer-events-none">
-		<div
-			class="pointer-events-auto flex items-center gap-2 rounded-md border bg-surface px-3 py-2 shadow-lg"
-		>
-			<span class="text-xs font-semibold text-emphasis whitespace-nowrap">
-				{selected.length} selected
-			</span>
-			<div class="h-4 border-l"></div>
-			<Popover
-				placement="top"
-				usePointerDownOutside
-				disableFocusTrap
-				closeOnOtherPopoverOpen
-				openFocus={() => firstField(moveBox)}
-				contentClasses="p-3"
-				disabled={selected.length === 0}
-				triggerAttrs={{ 'aria-label': 'Move to group' }}
-			>
-				{#snippet trigger()}
-					<Button
-						variant="subtle"
-						unifiedSize="sm"
-						disabled={selected.length === 0}
-						nonCaptureEvent
-					>
-						Move to group
-					</Button>
-				{/snippet}
-				{#snippet content({ close })}
-					<div class="w-72" bind:this={moveBox}>
-						<LabelMoveForm
-							workspace={$workspaceStore}
-							labels={selected}
-							onMoved={() => {
-								close()
-								selected = []
-							}}
-						/>
-					</div>
-				{/snippet}
-			</Popover>
-			<Button variant="subtle" unifiedSize="sm" onClick={stopSelecting}>Done</Button>
-		</div>
 	</div>
 {/if}

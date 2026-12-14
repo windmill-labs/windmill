@@ -17,9 +17,8 @@
 		// Chip look. `icon` is drawn before every chip; unset, the icon follows the value
 		// (user/folder prefix, or the app icon under `resourceType`).
 		color?: BadgeColor
-		// Per-chip color, for filters that carry one of their own (a label's picked color).
-		// Falls back to `color` for a filter it has none for.
-		colorOf?: (filter: string) => BadgeColor | undefined
+		// Per-chip icon classes, for filters that carry a color of their own (a label's).
+		iconClassOf?: (filter: string) => string | undefined
 		// Per-chip tooltip, for filters that need one (a label's group).
 		titleOf?: (filter: string) => string | undefined
 		icon?: BadgeIconProps['icon']
@@ -37,7 +36,7 @@
 		syncQuery = false,
 		bottomMargin = true,
 		color = 'transparent',
-		colorOf,
+		iconClassOf,
 		titleOf,
 		icon,
 		inline = false
@@ -88,7 +87,8 @@
 		{#each filtersAndSelected as filter (filter)}
 			<div data-chip data-selected={filter === selectedFilter ? '' : undefined}>
 				<LabelBadge
-					color={colorOf?.(filter) ?? color}
+					{color}
+					iconClass={iconClassOf?.(filter)}
 					title={titleOf?.(filter)}
 					icon={icon ??
 						(resourceType

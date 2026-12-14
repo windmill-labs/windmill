@@ -22,7 +22,7 @@
 	import DraftBadge from '$lib/components/DraftBadge.svelte'
 	import InheritedLabels from '$lib/components/InheritedLabels.svelte'
 	import LabelBadge from '$lib/components/common/badge/LabelBadge.svelte'
-	import { labelBadgeColor } from '$lib/components/labels/labelColors'
+	import { labelIconClass } from '$lib/components/labels/labelColors'
 	import { labelCache, labelColorOf, labelWithGroup } from '$lib/components/labels/labelStore'
 	import ShareModal from '$lib/components/ShareModal.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
@@ -455,11 +455,8 @@
 				{#if labels?.length}
 					{#each labels as label (label)}
 						<LabelBadge
-							color={labelBadgeColor(
-								labelColorOf($labelCache, $operatingWorkspace, label),
-								'subtle'
-							)}
 							icon={Tag}
+							iconClass={labelIconClass(labelColorOf($labelCache, $operatingWorkspace, label))}
 							title="Label: {labelWithGroup($labelCache, $operatingWorkspace, label)}"
 							selected={(filters.val.label ?? '').split(',').includes(label)}
 							onclick={() => {

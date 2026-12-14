@@ -23,8 +23,8 @@ export interface LabelSection {
  * Colors are workspace-scoped, but a label chip is handed a name and nothing
  * else — a run row, an inherited-labels list, a picker in a session targeting
  * another workspace. Keeping the workspace in the cached value lets every read
- * check it, so a chip rendered for a workspace we have not loaded falls back to
- * the default color instead of borrowing the navigation workspace's.
+ * check it, so a chip rendered for a workspace we have not loaded shows no color
+ * instead of borrowing the navigation workspace's.
  */
 const cache = writable<Record<string, WorkspaceLabels>>({})
 

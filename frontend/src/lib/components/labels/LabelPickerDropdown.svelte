@@ -8,12 +8,12 @@
 	} from '$lib/components/text_input/TextInput.svelte'
 	import { clickOutside } from '$lib/utils'
 	import type { Label } from '$lib/gen'
-	import { Check, Pen, Plus } from 'lucide-svelte'
+	import { Check, Pen, Plus, Tag } from 'lucide-svelte'
 	import { tick } from 'svelte'
 	import { twMerge } from 'tailwind-merge'
 	import LabelForm from './LabelForm.svelte'
 	import { keydownHere } from './keydownHere'
-	import { LABEL_COLOR_SWATCHES } from './labelColors'
+	import { labelIconClass } from './labelColors'
 	import { labelCache, labelColorOf, labelSections } from './labelStore'
 
 	interface Props {
@@ -231,11 +231,12 @@
 								onclick={() => toggle(choice.name)}
 							>
 								<Check size={12} class="shrink-0 {ticked ? '' : 'invisible'}" />
-								<span
-									class="block w-2 h-2 rounded-full shrink-0 {LABEL_COLOR_SWATCHES[
-										labelColorOf($labelCache, workspace, choice.name) ?? 'blue'
-									]}"
-								></span>
+								<Tag
+									size={12}
+									class="shrink-0 {labelIconClass(
+										labelColorOf($labelCache, workspace, choice.name)
+									)}"
+								/>
 								<span class="truncate">{choice.name}</span>
 							</button>
 							<Button
