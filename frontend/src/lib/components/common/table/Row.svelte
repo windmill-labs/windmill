@@ -169,7 +169,8 @@
 			description: aiDescription,
 			callback: () => {
 				goto(href)
-			}
+			},
+			navigation: true
 		}}
 	></div>
 {/if}

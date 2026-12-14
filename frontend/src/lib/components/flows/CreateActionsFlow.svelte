@@ -52,6 +52,7 @@
 	<Button
 		id="create-flow-button"
 		aiId="flows-create-actions-flow"
+		aiNavigation
 		aiDescription="Create a new flow"
 		unifiedSize="lg"
 		startIcon={{ icon: Plus }}

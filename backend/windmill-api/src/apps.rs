@@ -1157,6 +1157,69 @@ fn raw_app_wrapper_html(secret: &str) -> String {
     } catch (_) {}
   }
 
+  // A blob: worker restarts behind a prelude: location.origin reads as ours (MapLibre <6 drops
+  // messages from a "null" one) and relative importScripts resolve against our base. Chromium
+  // refuses a blob: module worker and a data: URL over 2MB, so only module workers go through
+  // data:. Mirrored in app-preview.html (windmill-code-ui-builder).
+  if (window.origin === 'null') (function () {
+    var Orig = window.Worker;
+    if (typeof Orig !== 'function') return;
+    var codeUrls = new WeakMap();
+    var loaded = 'wm-worker-loaded-' + Math.random().toString(36).slice(2);
+    var fixOrigin = 'try{Object.defineProperty(Object.getPrototypeOf(self.location),"origin",' +
+      '{configurable:true,get:function(){return ' + JSON.stringify(location.origin) + ';}});}catch(_){}\n';
+    function readBlob(url) {
+      var s;
+      try { s = url instanceof URL ? url.href : String(url); } catch (_) { return; }
+      if (s.slice(0, 5) !== 'blob:') return;
+      try {
+        var x = new XMLHttpRequest();
+        x.open('GET', s, false);
+        x.send();
+        return x.responseText;
+      } catch (_) {}
+    }
+    var Shim = class extends Orig {
+      constructor(url, opts) {
+        var code = readBlob(url);
+        if (code === undefined) { super(url, opts); return; }
+        if (opts && typeof opts === 'object' && opts.type === 'module') {
+          // A module is strict whatever comes first; only a hashbang must stay first.
+          super('data:text/javascript;charset=utf-8,' +
+            encodeURIComponent(fixOrigin + code.replace(/^#!/, '//')), opts);
+          return;
+        }
+        // The code runs untouched in a script of its own, so its directive prologue holds.
+        var codeUrl = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+        var preludeUrl = URL.createObjectURL(new Blob([fixOrigin +
+          '(function(b,c,l){var i=self.importScripts,p=self.postMessage;self.importScripts=function(){' +
+          'return i.apply(self,Array.prototype.map.call(arguments,function(u){return new URL(u,b).href;}));};' +
+          'try{i.call(self,c);}finally{p.call(self,l);}})(' + JSON.stringify(document.baseURI) + ',' +
+          JSON.stringify(codeUrl) + ',' + JSON.stringify(loaded) + ');'], { type: 'text/javascript' }));
+        super(preludeUrl, opts);
+        URL.revokeObjectURL(preludeUrl);
+        // Only the page can revoke the code's blob (Chromium and WebKit ignore a worker's revoke).
+        // Added before any listener of the app's, so the app never sees the signal.
+        codeUrls.set(this, codeUrl);
+        var w = this;
+        this.addEventListener('message', function onLoaded(e) {
+          if (e.data !== loaded) return;
+          e.stopImmediatePropagation();
+          w.removeEventListener('message', onLoaded);
+          URL.revokeObjectURL(codeUrl);
+          codeUrls.delete(w);
+        });
+      }
+      terminate() {
+        var c = codeUrls.get(this);
+        if (c) URL.revokeObjectURL(c);
+        return super.terminate();
+      }
+    };
+    try { Object.defineProperty(Shim, 'name', { value: 'Worker' }); } catch (_) {}
+    window.Worker = Shim;
+  })();
+
   // Keep the iframe hash in sync with the parent so app URLs stay shareable.
   function notifyParent() {
     try { if (window.parent !== window) { window.parent.postMessage({ type: 'windmill:hashchange', hash: window.location.hash }, '*'); } } catch (_) {}
@@ -3320,6 +3383,28 @@ async fn create_app(
     Ok((StatusCode::CREATED, path))
 }
 
+lazy_static! {
+    /// The `app_custom_path_check` constraint, `^[\w-]+(/[\w-]+)*$`, with Postgres' `\w`
+    /// spelled out as `check_proper_path` spells it.
+    static ref CUSTOM_PATH_RE: regex::Regex =
+        regex::Regex::new(r"^[\p{Alphabetic}\p{Nd}_-]+(/[\p{Alphabetic}\p{Nd}_-]+)*$").unwrap();
+}
+
+/// A custom path is served at `/a/<custom path>` and placed in URLs the frontend builds. The
+/// database constraint already holds it to names of letters, digits, `_` and `-` separated by
+/// `/`; checking first gives the caller a plain 400. Where the two classify a letter differently
+/// (Postgres' `\w` follows the database locale), an update that leaves the stored value
+/// unchanged is not checked, so a row the database accepted stays editable.
+fn check_custom_path(custom_path: &str) -> Result<()> {
+    if CUSTOM_PATH_RE.is_match(custom_path) {
+        return Ok(());
+    }
+    Err(Error::BadRequest(format!(
+        "Custom path '{custom_path}' is not valid: use letters, digits, '-' and '_', in names \
+         separated by '/'"
+    )))
+}
+
 /// Actionable error when a custom path is already taken. In global mode (not
 /// CLOUD_HOSTED and `app_workspaced_route` off) custom paths are unique across
 /// the whole instance, so the conflicting copy may live in another workspace
@@ -3511,6 +3596,9 @@ async fn create_app_internal<'a>(
     }
     if let Some(custom_path) = &app.custom_path {
         require_admin(authed.is_admin, &authed.username)?;
+        if !custom_path.is_empty() {
+            check_custom_path(custom_path)?;
+        }
         let scoped =
             *CLOUD_HOSTED || APP_WORKSPACED_ROUTE.load(std::sync::atomic::Ordering::Relaxed);
 
@@ -4718,6 +4806,19 @@ async fn update_app_internal<'a>(
             if ncustom_path.is_empty() {
                 sqlb.set("custom_path", "NULL");
             } else {
+                if check_custom_path(ncustom_path).is_err() {
+                    let stored = sqlx::query_scalar::<_, Option<String>>(
+                        "SELECT custom_path FROM app WHERE path = $1 AND workspace_id = $2",
+                    )
+                    .bind(path)
+                    .bind(w_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .flatten();
+                    if stored.as_deref() != Some(ncustom_path.as_str()) {
+                        check_custom_path(ncustom_path)?;
+                    }
+                }
                 // Same predicate as before (the check is correct): the app's
                 // own row in this workspace is excluded, so a single-workspace
                 // edit still works. In global mode a copy of this app in
@@ -8403,5 +8504,33 @@ mod raw_app_file_key_tests {
             validate_raw_app_path_keys(&v).is_err(),
             "the last of duplicate `files` fields must be validated"
         );
+    }
+}
+
+#[cfg(test)]
+mod custom_path_tests {
+    use super::check_custom_path;
+
+    #[test]
+    fn custom_path_grammar() {
+        for ok in ["dashboard", "sales/q3-report", "a_b_v2", "équipe/tableau"] {
+            assert!(check_custom_path(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "a//b",
+            "/a",
+            "a/",
+            "a/../b",
+            "./a",
+            "a\\..\\api",
+            "a%2e%2e",
+            "a?b",
+            "a#b",
+            "a b",
+            "a.b",
+        ] {
+            assert!(check_custom_path(bad).is_err(), "{bad}");
+        }
     }
 }

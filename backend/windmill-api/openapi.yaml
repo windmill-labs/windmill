@@ -32228,6 +32228,9 @@ components:
           type: string
           format: date-time
           nullable: true
+        skipped_reason:
+          type: string
+          description: Why the test would not run for this item if it were deployed now, and how to have it run. Absent when it would run.
       required:
         - test_script_path
 
@@ -33505,6 +33508,9 @@ components:
         record:
           type: object
           additionalProperties: true
+        older_cipher:
+          type: boolean
+          description: the record was opened with the cipher from before the instance-derived one; the browser carries none of its approvals over
 
     AISessionBackup:
       type: object
@@ -33539,6 +33545,9 @@ components:
         moved:
           type: boolean
           description: the backup kept changing while this page was read, so it may mix two versions; the browser starts the session over
+        older_cipher:
+          type: boolean
+          description: the head was opened with the cipher from before the instance-derived one, which anyone holding the workspace key can also write; the browser keeps no arrangement (pin) it carries
 
     AISessionBackupCursor:
       type: object
@@ -34415,6 +34424,9 @@ components:
           type: boolean
         success:
           type: boolean
+        resolved:
+          type: boolean
+          description: A failed run that was marked as handled.
       required:
         - id
         - name
@@ -42882,9 +42894,12 @@ components:
         fork:
           type: boolean
           description: Fork the workspace.
+        fork_data:
+          type: boolean
+          description: Fork with the rows of data tables, not only their schema. Withheld unless set; an admin always holds it. Never covers a data table under roles.
         visibility:
           $ref: "#/components/schemas/RoleVisibility"
-      required: [code, flows, apps, manage_schedules, manage_triggers, run, fork, visibility]
+      required: [code, flows, apps, manage_schedules, manage_triggers, run, fork, fork_data, visibility]
 
     RoleCapabilitiesPatch:
       type: object
@@ -42899,6 +42914,7 @@ components:
         manage_triggers: { type: boolean }
         run: { type: boolean }
         fork: { type: boolean }
+        fork_data: { type: boolean }
         visibility:
           type: object
           additionalProperties:

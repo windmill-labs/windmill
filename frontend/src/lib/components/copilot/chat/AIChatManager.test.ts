@@ -593,7 +593,11 @@ describe('AIChatManager secret request', () => {
 			workspace: 'test_workspace',
 			path: 'u/a/s3',
 			label: 'S3',
-			resource: { type: 's3', value: {}, secretFields: [{ field: 'secretKey', label: 'Secret key' }] }
+			resource: {
+				type: 's3',
+				value: {},
+				secretFields: [{ field: 'secretKey', label: 'Secret key' }]
+			}
 		}
 		manager.displayMessages = [
 			{ role: 'tool', tool_call_id: 'call_l', content: '', isLoading: true, secretRequest: request }
@@ -608,7 +612,10 @@ describe('AIChatManager secret request', () => {
 		land({ path: 'u/a/s3', replaced: false, variables: ['u/a/s3'] })
 		await saved
 
-		expect([...(manager.modifiedItems ?? [])].sort()).toEqual(['resource:u/a/s3', 'variable:u/a/s3'])
+		expect([...(manager.modifiedItems ?? [])].sort()).toEqual([
+			'resource:u/a/s3',
+			'variable:u/a/s3'
+		])
 		expect(note).toHaveBeenCalledWith(expect.stringContaining('InvalidAccessKeyId'))
 	})
 })
@@ -1160,6 +1167,27 @@ describe('AIChatManager plan mode posture', () => {
 		expect(await writePending).toBe(true)
 	})
 
+	it('leaves a card kept for the user open through YOLO, before and after the switch', async () => {
+		const manager = sessionManager()
+		let before: boolean | undefined
+		void manager
+			.requestConfirmation('call_a', 'update_user_instructions', { everyPosture: true })
+			.then((v) => (before = v))
+		manager.setAutonomyMode(AIAutonomyMode.YOLO)
+		let after: boolean | undefined
+		void manager
+			.requestConfirmation('call_b', 'update_user_instructions', { everyPosture: true })
+			.then((v) => (after = v))
+		await Promise.resolve()
+		expect(before).toBeUndefined()
+		expect(after).toBeUndefined()
+		manager.handleToolConfirmation('call_a', true)
+		manager.handleToolConfirmation('call_b', false)
+		await Promise.resolve()
+		expect(before).toBe(true)
+		expect(after).toBe(false)
+	})
+
 	it('declines an enter_plan_mode that arrives after the switch to YOLO', async () => {
 		// The tool set is snapshotted per iteration, so a call can still arrive once the user
 		// has moved to YOLO. Driven through processToolCall rather than requestConfirmation
@@ -1229,6 +1257,7 @@ describe('AIChatManager plan mode posture', () => {
 	it('does not run a write approved after the session switched to Use', async () => {
 		const { processToolCall } = await import('./shared')
 		const manager = sessionManager()
+		await manager.refreshSessionAccess()
 		manager.configureGlobalMode()
 		const write = manager.availableTools.find((t) => t.def.function.name === 'write_script')!
 		const fn = vi.fn(async () => 'written')
@@ -1681,6 +1710,29 @@ describe('AIChatManager queued messages', () => {
 		)
 		expect(anyImage).toBe(true)
 		mocks.tryGetCurrentModel.mockReturnValue(model)
+	})
+
+	it('starts a new chat rather than send a conversation held in another workspace', async () => {
+		replyWith('done')
+		const manager = createManager(createInputMock())
+		manager.mode = AIMode.GLOBAL
+		manager.displayMessages = [
+			{ role: 'user', content: 'earlier turn', index: 0, workspace: 'other' },
+			{ role: 'assistant', content: 'ok' }
+		]
+		manager.messages = [
+			{ role: 'user', content: 'earlier turn' },
+			{ role: 'assistant', content: 'ok' }
+		]
+
+		await manager.sendRequest({ instructions: 'follow-up' })
+
+		const sent = mocks.runChatLoop.mock.calls[0][0].messages
+		expect(JSON.stringify(sent)).not.toContain('earlier turn')
+		expect(manager.displayMessages.find((m) => m.role === 'user')).toMatchObject({
+			content: 'follow-up',
+			workspace: mocks.workspace
+		})
 	})
 
 	// Empty instructions are a valid image-only send; they must override, not
@@ -4756,6 +4808,28 @@ describe('AIChatManager background job completion', () => {
 		expect(manager.backgroundJobs[0]?.status).toBe('success')
 	})
 
+	it('offers a job from another workspace as a draft instead of sending by itself', async () => {
+		const manager = new AIChatManager()
+		const input = { prependText: vi.fn().mockReturnValue(false), focusInput: vi.fn() }
+		manager.setAiChatInput(input as unknown as Parameters<typeof manager.setAiChatInput>[0])
+		manager.mode = AIMode.GLOBAL
+		manager.messages = [
+			{ role: 'user', content: 'run it' },
+			{ role: 'assistant', content: 'started' }
+		]
+		manager.registerJob({ ...datatableJob, workspace: 'elsewhere' })
+		mocks.getJob.mockResolvedValue(completed())
+
+		await completeDetachedJob(manager)
+		await vi.waitFor(() => expect(input.prependText).toHaveBeenCalled())
+
+		expect(input.prependText.mock.calls[0][0]).toBe('A background job just finished.')
+		expect(mocks.sendUserToast.mock.calls.at(-1)?.[0]).toContain('started in elsewhere')
+		expect(mocks.runChatLoop).not.toHaveBeenCalled()
+		// The result still rides the user's own send.
+		expect(manager.pendingJobNotes).toHaveLength(1)
+	})
+
 	it('reconstructs the datatable result contract from the persisted resultFormat', async () => {
 		const manager = new AIChatManager()
 		manager.registerJob(datatableJob)
@@ -5310,29 +5384,31 @@ describe('AIChatManager tool views', () => {
 		}
 	})
 
-	// The assistant settings modal resolves the profile on open, before any send, so the
-	// list it shows is the one the first request will carry, prompt included.
-	it('narrows the toolset and prompt when the profile resolves outside a send', async () => {
+	// The list a session shows before its first send is the one that request will carry: until
+	// the profile resolves that is reads only, never everything.
+	it('offers no writes until the profile resolves, then only what it allows', async () => {
 		onTestFinished(() => mocks.whoami.mockReset())
-		mocks.whoami.mockResolvedValue(OPERATOR_WHOAMI)
 		const manager = new AIChatManager()
 		manager.mode = AIMode.GLOBAL
 		manager.isSessionChat = true
 		manager.configureGlobalMode()
-		expect(manager.availableTools.map((t) => t.def.function.name)).toContain('write_script')
+		const names = () => manager.availableTools.map((t) => t.def.function.name)
+		expect(names()).toContain('list_workspace_items')
+		expect(names()).not.toContain('write_script')
 
+		mocks.whoami.mockResolvedValue(OPERATOR_WHOAMI)
 		await manager.refreshSessionAccess()
-
-		expect(manager.availableTools.map((t) => t.def.function.name)).not.toContain('write_script')
+		expect(names()).not.toContain('write_script')
 		expect(manager.systemMessage.content).not.toContain('write_script')
 	})
 
 	// Use is the user's own pick, so no profile resolves for it: the switch alone has to strip
 	// the writes from the tools and the prompt, and hand them back on Build.
-	it('ships only reads and runs in Use, and the writes again in Build', () => {
+	it('ships only reads and runs in Use, and the writes again in Build', async () => {
 		const manager = new AIChatManager()
 		manager.mode = AIMode.GLOBAL
 		manager.isSessionChat = true
+		await manager.refreshSessionAccess()
 		manager.configureGlobalMode()
 		const names = () => manager.availableTools.map((t) => t.def.function.name)
 		expect(names()).toContain('write_script')
@@ -5368,6 +5444,7 @@ describe('AIChatManager tool views', () => {
 		const manager = new AIChatManager()
 		manager.mode = AIMode.GLOBAL
 		manager.isSessionChat = true
+		await manager.refreshSessionAccess()
 		manager.configureGlobalMode()
 		// The posture is persisted, and the test above leaves it on Yolo.
 		manager.setAutonomyMode(AIAutonomyMode.DEFAULT)

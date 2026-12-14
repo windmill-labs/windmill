@@ -119,6 +119,14 @@
 	}
 </script>
 
+{#snippet typesNote()}
+	<p class="text-xs text-secondary">
+		Deployments sync the types selected here. If wmill.yaml turns on users, groups, workspace
+		settings or the encryption key and they are off here, deployments skip them and say so in the
+		job log. Secrets are always written encrypted.
+	</p>
+{/snippet}
+
 <div class="w-full">
 	<div class="flex flex-col gap-0.5">
 		<div class="flex items-center gap-2">
@@ -319,6 +327,7 @@
 									options={{ right: 'Data table migrations' }}
 								/>
 							</div>
+							{@render typesNote()}
 						</div>
 					</div>
 				</div>
@@ -371,6 +380,7 @@
 								</div>
 							{/each}
 						</div>
+						{@render typesNote()}
 					</div>
 				</div>
 
