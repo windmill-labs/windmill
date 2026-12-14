@@ -5,13 +5,10 @@
 	import TextInput from '../text_input/TextInput.svelte'
 	import CriticalAlertChannels from './CriticalAlertChannels.svelte'
 	import Select from '../select/Select.svelte'
-	import { AiService, SettingService, type AIConfig } from '$lib/gen'
-	import {
-		estimateCost,
-		formatUsd,
-		priceSpend,
-		resolveModelPrice
-	} from '../copilot/modelPricing'
+	import MultiSelect from '../select/MultiSelect.svelte'
+	import { Badge } from '../common'
+	import { AiService, SettingService, UserService, type AIConfig } from '$lib/gen'
+	import { estimateCost, formatUsd, priceSpend, resolveModelPrice } from '../copilot/modelPricing'
 	import { resource } from 'runed'
 
 	interface Props {
@@ -30,13 +27,17 @@
 		label: string
 		description: string
 		defaultEnabled: boolean
+		severity: 'high' | 'medium'
 		defaultThreshold?: number
 		thresholdLabel?: string
+		/** Whose actions an exemption skips. Absent where the subject is chosen by an attacker. */
+		exemptLabel?: string
 	}[] = [
 		{
 			id: 'brute_force',
 			label: 'Repeated failed logins',
 			description: 'Failed logins for one email or from one address within ten minutes.',
+			severity: 'high',
 			defaultEnabled: true,
 			defaultThreshold: 10,
 			thresholdLabel: 'failures'
@@ -45,6 +46,8 @@
 			id: 'impersonation',
 			label: 'Impersonation',
 			description: 'A superadmin or admin impersonates a user or a service account.',
+			severity: 'high',
+			exemptLabel: 'Users who may impersonate',
 			defaultEnabled: true
 		},
 		{
@@ -52,12 +55,15 @@
 			label: 'Privilege grants',
 			description:
 				'Someone becomes superadmin, devops or workspace admin, however it happened (UI, API, SCIM or the database). Creating a workspace or a fork does not count.',
+			severity: 'high',
+			exemptLabel: 'Users who may grant these roles',
 			defaultEnabled: true
 		},
 		{
 			id: 'risky_token',
 			label: 'Risky tokens',
 			description: 'A token is created that holds superadmin rights and never expires.',
+			severity: 'medium',
 			defaultEnabled: true
 		},
 		{
@@ -65,6 +71,8 @@
 			label: 'Security-relevant setting changes',
 			description:
 				'Changes to SSO, password and TOTP rules, the IP allowlist, audit retention, alert channels, job isolation, secret storage, AI providers, package registries and worker group configs.',
+			severity: 'high',
+			exemptLabel: 'Users who may change these settings',
 			defaultEnabled: true
 		},
 		{
@@ -72,12 +80,16 @@
 			label: 'Admin sign-in from a new address',
 			description:
 				'A superadmin or workspace admin signs in from an address not seen for them in 30 days.',
+			severity: 'medium',
+			exemptLabel: 'Users not checked',
 			defaultEnabled: false
 		},
 		{
 			id: 'secret_read_burst',
 			label: 'Secret read bursts',
 			description: 'One user reads many secrets within ten minutes.',
+			severity: 'medium',
+			exemptLabel: 'Users not checked',
 			defaultEnabled: false,
 			defaultThreshold: 50,
 			thresholdLabel: 'reads'
@@ -91,21 +103,39 @@
 		$values[KEY] = { notify_superadmins: true, ...($values[KEY] ?? {}), ...patch }
 	}
 
-	function ruleOverride(id: string): { enabled?: boolean; threshold?: number } {
+	type RuleOverride = { enabled?: boolean; threshold?: number; exempt_users?: string[] }
+
+	function ruleOverride(id: string): RuleOverride {
 		return setting.rules?.[id] ?? {}
 	}
 
-	function updateRule(id: string, patch: { enabled?: boolean; threshold?: number }) {
+	function updateRule(id: string, patch: RuleOverride) {
 		const rule = RULES.find((r) => r.id === id)
 		const merged = { ...ruleOverride(id), ...patch }
 		// Only what differs from the default is stored, so a later default change still applies.
 		if (merged.enabled === rule?.defaultEnabled) delete merged.enabled
 		if (merged.threshold === undefined || merged.threshold === rule?.defaultThreshold)
 			delete merged.threshold
+		if (!merged.exempt_users?.length) delete merged.exempt_users
 		const rules = { ...(setting.rules ?? {}) }
 		if (Object.keys(merged).length) rules[id] = merged
 		else delete rules[id]
 		update({ rules })
+	}
+
+	let userEmails = resource(
+		() => !disabled && !!setting.enabled,
+		async (on) => {
+			if (!on) return []
+			const users = await UserService.listUsersAsSuperAdmin({ perPage: 100000, activeOnly: true })
+			return users.map((u) => u.email)
+		}
+	)
+
+	function addExempt(id: string, email: string) {
+		const value = email.trim().toLowerCase()
+		const current = ruleOverride(id).exempt_users ?? []
+		if (value && !current.includes(value)) updateRule(id, { exempt_users: [...current, value] })
 	}
 
 	// Before the first triage call there is nothing measured: a scan's findings and the prompt
@@ -121,9 +151,9 @@
 			}))
 		)
 	)
-	let ai = $derived(setting.ai as
-		| { provider: string; model: string; monthly_token_budget?: number }
-		| undefined)
+	let ai = $derived(
+		setting.ai as { provider: string; model: string; monthly_token_budget?: number } | undefined
+	)
 
 	function selectModel(value: string | undefined) {
 		if (!value) return
@@ -151,7 +181,9 @@
 		}
 	)
 
-	let price = $derived(ai ? resolveModelPrice(ai.provider, ai.model, aiConfig.model_pricing) : undefined)
+	let price = $derived(
+		ai ? resolveModelPrice(ai.provider, ai.model, aiConfig.model_pricing) : undefined
+	)
 	let measured = $derived.by(() => {
 		const buckets = spend.current?.usage.buckets ?? []
 		if (!buckets.length) return undefined
@@ -226,6 +258,22 @@
 				rightTooltip: 'Sent through the instance SMTP settings.'
 			}}
 		/>
+		<Toggle
+			{disabled}
+			checked={setting.digest_medium ?? true}
+			on:change={(e) => update({ digest_medium: e.detail })}
+			options={{
+				right: 'Send medium-severity alerts as an hourly digest',
+				rightTooltip:
+					'High-severity alerts are always sent at once. After a quiet hour, the first medium alert is sent at once too. The critical alerts list shows every finding as it happens.'
+			}}
+		/>
+		<a
+			class="text-xs"
+			href="https://www.windmill.dev/docs/advanced/security_monitor"
+			target="_blank"
+			rel="noopener noreferrer">How the security monitor works</a
+		>
 	</div>
 
 	<div class="flex flex-col gap-1">
@@ -252,14 +300,36 @@
 		</div>
 		{#each RULES as rule (rule.id)}
 			{@const override = ruleOverride(rule.id)}
+			{@const enabled = override.enabled ?? rule.defaultEnabled}
 			<div class="flex items-start justify-between gap-4">
-				<Toggle
-					size="xs"
-					{disabled}
-					checked={override.enabled ?? rule.defaultEnabled}
-					on:change={(e) => updateRule(rule.id, { enabled: e.detail })}
-					options={{ right: rule.label, rightTooltip: rule.description }}
-				/>
+				<div class="flex flex-col gap-1 min-w-0">
+					<div class="flex items-center gap-2">
+						<Toggle
+							size="xs"
+							{disabled}
+							checked={enabled}
+							on:change={(e) => updateRule(rule.id, { enabled: e.detail })}
+							options={{ right: rule.label }}
+						/>
+						<Badge small color={rule.severity === 'high' ? 'red' : 'yellow'}>{rule.severity}</Badge>
+					</div>
+					<span class="text-2xs text-secondary">{rule.description}</span>
+					{#if rule.exemptLabel && enabled}
+						<MultiSelect
+							size="sm"
+							class="w-96 max-w-full"
+							{disabled}
+							items={(userEmails.current ?? []).map((email) => ({ label: email, value: email }))}
+							bind:value={
+								() => override.exempt_users ?? [],
+								(exempt_users) => updateRule(rule.id, { exempt_users })
+							}
+							onCreateItem={(email) => addExempt(rule.id, email)}
+							createText="Press Enter to add this email"
+							placeholder={`${rule.exemptLabel} (none)`}
+						/>
+					{/if}
+				</div>
 				{#if rule.defaultThreshold !== undefined}
 					<div class="flex items-center gap-2 shrink-0">
 						<TextInput
@@ -357,7 +427,8 @@
 					<span>
 						Last 30 days:
 						{#if measured}
-							{measured.requests} {measured.requests === 1 ? 'call' : 'calls'}, {measured.tokens.toLocaleString()} tokens{measured.cost !==
+							{measured.requests}
+							{measured.requests === 1 ? 'call' : 'calls'}, {measured.tokens.toLocaleString()} tokens{measured.cost !==
 							undefined
 								? `, ${formatUsd(measured.cost)}`
 								: ', no price set for this model'}
