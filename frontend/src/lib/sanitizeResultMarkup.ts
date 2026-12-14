@@ -1,21 +1,19 @@
 import DOMPurify from 'dompurify'
 import {
+	actingLinkTarget,
 	cssHasActingApiUrl,
 	DROPPED_IMAGE_TEXT,
-	droppedLinkTitle,
 	isActingInstanceApiUrl,
+	isOtherSiteAddress,
 	srcsetHasActingApiUrl,
 	SUBRESOURCE_ATTRIBUTES
 } from './instanceApiUrl'
 
 let purifier: ReturnType<typeof DOMPurify> | undefined
 
-/** A result is shown, not submitted: no form, and nothing that names where a form goes. Inputs,
- * buttons and selects stay for display (a checkbox in a table, a disabled field). */
-const RESULT_CONFIG = {
-	FORBID_TAGS: ['form'],
-	FORBID_ATTR: ['action', 'method', 'form', 'formaction', 'formmethod', 'formenctype', 'formtarget']
-}
+/** A form in a result posts only to another site, which the viewer's session does not reach:
+ * any other form is unwrapped, its inputs, buttons and selects kept for display. */
+const RESULT_CONFIG = { FORBID_ATTR: ['form'] }
 
 /**
  * DOMPurify for html and svg results, which also drops every subresource address of an API
@@ -27,16 +25,27 @@ function resultPurifier() {
 	if (purifier) return purifier
 	const p = DOMPurify(window)
 	const dropped = new WeakSet<Element>()
-	const droppedLinks = new WeakMap<Element, string>()
+	const linkTitles = new WeakMap<Element, string>()
+	const reloads = new WeakSet<Element>()
 	p.addHook('uponSanitizeAttribute', (node, data) => {
 		const base = window.location.href
 		const name = data.attrName.toLowerCase()
 		const value = data.attrValue
 		const tag = node.nodeName.toLowerCase()
+		if (name === 'action' || name === 'formaction') {
+			if (!isOtherSiteAddress(value, base)) data.keepAttr = false
+			return
+		}
 		const link = (name === 'href' || name === 'xlink:href') && (tag === 'a' || tag === 'area')
 		if (link && isActingInstanceApiUrl(value, base)) {
-			data.keepAttr = false
-			droppedLinks.set(node, value)
+			const target = actingLinkTarget(value, base)
+			if (target.href === undefined) {
+				data.keepAttr = false
+				if (target.title) linkTitles.set(node, target.title)
+			} else {
+				data.attrValue = target.href
+				if (target.reload) reloads.add(node)
+			}
 			return
 		}
 		const fetched =
@@ -54,11 +63,24 @@ function resultPurifier() {
 	})
 	p.addHook('afterSanitizeAttributes', (node) => {
 		if (dropped.has(node) && node.nodeName === 'IMG') node.setAttribute('alt', DROPPED_IMAGE_TEXT)
-		const href = droppedLinks.get(node)
-		if (href !== undefined) node.setAttribute('title', droppedLinkTitle(href))
-		if (node.nodeName === 'BUTTON') node.setAttribute('type', 'button')
+		const title = linkTitles.get(node)
+		if (title !== undefined) node.setAttribute('title', title)
+		if (reloads.has(node)) node.setAttribute('data-sveltekit-reload', '')
+		// Outside a kept form, a submit control would submit whatever form of the page the result
+		// is rendered in.
+		const control = node.nodeName === 'BUTTON' || node.nodeName === 'INPUT'
+		if (control && !node.parentElement?.closest('form')) {
+			const type = (node.getAttribute('type') ?? '').toLowerCase()
+			if (node.nodeName === 'BUTTON' || type === 'submit' || type === 'image') {
+				node.setAttribute('type', 'button')
+			}
+		}
 	})
 	p.addHook('uponSanitizeElement', (node, data) => {
+		if (data.tagName === 'form') {
+			const action = (node as Element).getAttribute?.('action')
+			data.allowedTags.form = !!action && isOtherSiteAddress(action, window.location.href)
+		}
 		if (
 			data.tagName === 'style' &&
 			cssHasActingApiUrl(node.textContent ?? '', window.location.href)

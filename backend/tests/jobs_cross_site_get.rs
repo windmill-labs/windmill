@@ -20,8 +20,9 @@
 //!   - a cookie GET from the instance's own pages, a typed URL or a non-browser client, and one
 //!     from a site listed in `SESSION_COOKIE_TRUSTED_ORIGINS`, reaches the handler,
 //!   - a cookie request starting a run is refused unless its Fetch Metadata shows a script's
-//!     request: a run opened as a page gets a page whose button runs it, a form submitted to a
-//!     run route gets a page saying nothing ran, and a cookie POST takes only a JSON body,
+//!     request: a run opened as a page gets a page whose button opens it again with a
+//!     confirmation that lets it through, a frame and a form submitted to a run route get a
+//!     page saying nothing ran, and without Fetch Metadata a cookie POST takes only a JSON body,
 //!   - a signed approval link is refused only as a subresource,
 //!   - a POST from another site does not authenticate on the cookie, but does on its own
 //!     `?token=`,
@@ -188,7 +189,6 @@ async fn test_cross_site_get_cannot_start_runs(db: Pool<Postgres>) -> anyhow::Re
     for path in WORKSPACE_GETS {
         for (site, dest, mode, user) in [
             ("same-origin", "image", "no-cors", None),
-            ("same-origin", "iframe", "navigate", None),
             ("same-origin", "empty", "no-cors", None),
             ("same-origin", "style", "no-cors", None),
         ] {
@@ -203,8 +203,17 @@ async fn test_cross_site_get_cannot_start_runs(db: Pool<Postgres>) -> anyhow::Re
                 "{path} [{dest}/{mode}] must name what the browser sent: {body}"
             );
         }
+        let resp = fetch_metadata(path, "same-origin", "iframe", "navigate", None)
+            .send()
+            .await?;
+        let frame = resp.headers().get("x-frame-options").cloned();
+        let (status, body) = (resp.status(), resp.text().await?);
+        assert!(
+            status == StatusCode::FORBIDDEN && body.contains("This frame asked") && frame.is_none(),
+            "{path} in a frame must show in the frame that nothing ran (got {status}): {body}"
+        );
         // A run opened as a page, a link clicked or a URL typed included, gets a page naming
-        // the run whose button sends it with `fetch`; the page may not be framed.
+        // the run whose button opens it with a confirmation; the page may not be framed.
         for (site, user) in [
             ("same-origin", Some("?1")),
             ("same-origin", None),
@@ -227,6 +236,32 @@ async fn test_cross_site_get_cannot_start_runs(db: Pool<Postgres>) -> anyhow::Re
                 "{path} [{site} {user:?}] must offer to run it: {body}"
             );
             assert_eq!(frame.as_ref().map(|v| v.as_bytes()), Some(&b"DENY"[..]));
+            if user.is_none() {
+                continue;
+            }
+            let confirmed = body
+                .split(r#"data-href=""#)
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .expect("the Run button names its URL")
+                .replace("&amp;", "&");
+            let (status, body) = send(
+                client
+                    .get(format!(
+                        "http://localhost:{}{confirmed}",
+                        server.addr.port()
+                    ))
+                    .header("Cookie", "token=SECRET_TOKEN")
+                    .header("Sec-Fetch-Site", "same-origin")
+                    .header("Sec-Fetch-Dest", "document")
+                    .header("Sec-Fetch-Mode", "navigate")
+                    .header("Sec-Fetch-User", "?1"),
+            )
+            .await?;
+            assert!(
+                status != StatusCode::FORBIDDEN,
+                "{path} [{site}] opened with its confirmation must reach the handler (got {status}): {body}"
+            );
         }
         for (site, dest, mode, user) in [
             ("same-origin", "empty", "cors", None),
@@ -316,8 +351,8 @@ async fn test_cross_site_get_cannot_start_runs(db: Pool<Postgres>) -> anyhow::Re
         );
     }
 
-    // ---- A form submitted to a run route runs nothing, and a cookie run takes a JSON body
-    // only; a bearer header takes any type.
+    // ---- A form submitted to a run route runs nothing; a script's cookie run takes any body,
+    // and without Fetch Metadata only JSON; a bearer header takes any type.
     let run = format!("{base}/run/p/u/test-user/absent");
     let (status, body) = send(
         client
@@ -350,6 +385,21 @@ async fn test_cross_site_get_cannot_start_runs(db: Pool<Postgres>) -> anyhow::Re
             "{content_type} on the cookie: {body}"
         );
     }
+    let (status, body) = send(
+        client
+            .post(&run)
+            .header("Cookie", "token=SECRET_TOKEN")
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Dest", "empty")
+            .header("Sec-Fetch-Mode", "cors")
+            .header("Content-Type", "text/plain")
+            .body("a=1"),
+    )
+    .await?;
+    assert!(
+        status == StatusCode::NOT_FOUND,
+        "a script's cookie run takes any body type (got {status}): {body}"
+    );
     let (status, body) = send(
         client
             .post(&run)

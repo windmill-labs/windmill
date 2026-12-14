@@ -213,8 +213,8 @@ pub enum JobCookieRefusal {
     Foreign(Foreign),
     /// Not sent by a script of the page ([`script_request_refusal`]).
     NotScript(FetchMetadata),
-    /// A body that is not JSON, the only type the application sends: a form sends `text/plain`,
-    /// url-encoded and multipart bodies without any script.
+    /// Without Fetch Metadata, a body that is not JSON: a form sends `text/plain`, url-encoded
+    /// and multipart bodies without any script, and only the body type tells it apart there.
     BodyType(String),
 }
 
@@ -231,7 +231,10 @@ pub fn job_cookie_refusal(
     if let Some(metadata) = script_request_refusal(headers) {
         return Some(JobCookieRefusal::NotScript(metadata));
     }
-    if method != http::Method::GET {
+    // With Fetch Metadata, `script_request_refusal` has already told a form from a script.
+    let has_fetch_metadata =
+        headers.contains_key("sec-fetch-dest") || headers.contains_key("sec-fetch-mode");
+    if method != http::Method::GET && !has_fetch_metadata {
         if let Some(content_type) = headers.get(header::CONTENT_TYPE) {
             let content_type = String::from_utf8_lossy(content_type.as_bytes()).into_owned();
             let media = content_type
@@ -597,7 +600,7 @@ mod fetch_metadata_tests {
     }
 
     #[test]
-    fn jobs_take_scripts_json_bodies_on_the_cookie() {
+    fn jobs_take_script_bodies_and_json_without_fetch_metadata() {
         let uri: Uri = "/api/w/ws/jobs/run/p/u/a/b".parse().unwrap();
         let post = http::Method::POST;
         let script = [("sec-fetch-dest", "empty"), ("sec-fetch-mode", "cors")];
@@ -605,9 +608,13 @@ mod fetch_metadata_tests {
             "application/json",
             "application/json; charset=utf-8",
             "application/cloudevents+json",
+            "text/plain",
+            "application/x-www-form-urlencoded",
         ] {
             let h = headers(&[script[0], script[1], ("content-type", ct)]);
             assert!(job_cookie_refusal(&post, &h, &uri).is_none(), "{ct}");
+            let h = headers(&[("content-type", "application/json")]);
+            assert!(job_cookie_refusal(&post, &h, &uri).is_none());
         }
         assert!(job_cookie_refusal(&post, &headers(&script), &uri).is_none());
         assert!(job_cookie_refusal(&post, &headers(&[]), &uri).is_none());

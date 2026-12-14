@@ -7,8 +7,8 @@ import type { Element, Root } from 'hast'
 import { visit } from 'unist-util-visit'
 import MarkdownCodeBlock from './MarkdownCodeBlock.svelte'
 import {
+	actingLinkTarget,
 	DROPPED_IMAGE_TEXT,
-	droppedLinkTitle,
 	isActingInstanceApiUrl,
 	srcsetHasActingApiUrl
 } from '$lib/instanceApiUrl'
@@ -17,8 +17,8 @@ import {
 const FETCHED = ['src', 'poster', 'data', 'background', 'href', 'xLinkHref']
 
 /** Drops subresource addresses of API routes that act on a GET (see `instanceApiUrl.ts`). An
- * image whose address is dropped is replaced by a note saying so, and a link to such a route is
- * left as its text. */
+ * image whose address is dropped is replaced by a note saying so, and a link to such a route
+ * goes where `actingLinkTarget` says. */
 function rehypeNoActingApiSubresources() {
 	return (tree: Root) => {
 		if (typeof window === 'undefined') return
@@ -29,8 +29,14 @@ function rehypeNoActingApiSubresources() {
 			const isLink = node.tagName === 'a' || node.tagName === 'area'
 			const href = props.href
 			if (isLink && typeof href === 'string' && isActingInstanceApiUrl(href, base)) {
-				delete props.href
-				props.title = droppedLinkTitle(href)
+				const target = actingLinkTarget(href, base)
+				if (target.href === undefined) {
+					delete props.href
+					props.title = target.title
+				} else {
+					props.href = target.href
+					if (target.reload) props['data-sveltekit-reload'] = ''
+				}
 			}
 			for (const name of FETCHED) {
 				if (name === 'href' && isLink) continue

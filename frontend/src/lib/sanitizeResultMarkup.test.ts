@@ -5,21 +5,33 @@ import { sanitizeResultMarkup } from './sanitizeResultMarkup'
 const run = '/api/w/demo/jobs/run/p/u/admin/s'
 
 describe('sanitizeResultMarkup', () => {
-	it('shows a form result without the form', () => {
-		const out = sanitizeResultMarkup(
-			`<form method="post" action="${run}"><input name="a" value="1"><button formaction="${run}">Go</button></form>`
+	it('keeps only forms that post to another site', () => {
+		const local = sanitizeResultMarkup(
+			`<form method="post" action="${run}"><input name="a" value="1"><button formaction="${run}">Go</button><input type="submit"></form>`
 		)
-		expect(out).not.toContain('<form')
-		expect(out).not.toContain('action')
-		expect(out).toContain('<input name="a" value="1">')
-		expect(out).toContain('<button type="button">Go</button>')
+		expect(local).not.toContain('<form')
+		expect(local).not.toContain('action')
+		expect(local).toContain('<input name="a" value="1">')
+		expect(local).toContain('<button type="button">Go</button>')
+		expect(local).toContain('<input type="button">')
+
+		const other = sanitizeResultMarkup(
+			`<form method="post" action="https://example.com/f"><button formaction="${run}">Send</button></form>`
+		)
+		expect(other).toContain('<form method="post" action="https://example.com/f">')
+		expect(other).toContain('<button>Send</button>')
 	})
 
-	it('keeps a link to a run as text and other links as links', () => {
+	it('sends run and approval links to pages that ask first, and keeps other acting links as text', () => {
 		const out = sanitizeResultMarkup(
-			`<a href="${run}?x=1">run</a><a href="/scripts/get/u/a/b">page</a><a href="https://example.com">site</a>`
+			`<a href="${run}?x=1">run</a>` +
+				`<a href="/api/w/demo/jobs_u/resume/j1/2/sig?approver=bob">approve</a>` +
+				`<a href="/api/auth/logout">out</a>` +
+				`<a href="/scripts/get/u/a/b">page</a><a href="https://example.com">site</a>`
 		)
-		expect(out).not.toContain(`href="${run}`)
+		expect(out).toContain(`href="${run}?x=1" data-sveltekit-reload=""`)
+		expect(out).toContain('href="/approve/demo/j1/2/sig?approver=bob"')
+		expect(out).not.toContain('href="/api/auth/logout"')
 		expect(out).toContain('Not a link: it would act on this instance')
 		expect(out).toContain('href="/scripts/get/u/a/b"')
 		expect(out).toContain('href="https://example.com"')
@@ -27,10 +39,9 @@ describe('sanitizeResultMarkup', () => {
 
 	it('drops SVG references to a run', () => {
 		const out = sanitizeResultMarkup(
-			`<svg><rect filter="url(${run}#f)" mask="url(#m)"></rect><a href="${run}"><text>t</text></a></svg>`
+			`<svg><rect filter="url(${run}#f)" mask="url(#m)"></rect></svg>`
 		)
 		expect(out).not.toContain('filter=')
-		expect(out).not.toContain('href=')
 		expect(out).toContain('mask="url(#m)"')
 	})
 })

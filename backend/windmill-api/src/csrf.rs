@@ -7,7 +7,7 @@
  */
 
 use axum::extract::{FromRequestParts, OriginalUri, Request};
-use axum::http::{header, request::Parts, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{header, request::Parts, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
@@ -87,14 +87,16 @@ impl<S: Send + Sync> FromRequestParts<S> for CrossSiteGetGuard {
 /// the cookie to whatever a page of the instance makes it load, a link a member wrote in a
 /// description or an html result included, so only a `fetch` (Fetch Metadata destination
 /// `empty`, mode `cors` or `same-origin`, from this origin or a trusted one) shows the
-/// application chose to run. Its body must be JSON, the only type the application sends: a
-/// form can send `text/plain`, url-encoded and multipart bodies without any script.
+/// application chose to run. Without Fetch Metadata its body must be JSON: a form can send
+/// `text/plain`, url-encoded and multipart bodies without any script.
 ///
 /// What is refused instead:
 /// - a GET loaded as a page (a link followed, a URL typed) gets a page naming the run, whose
-///   button runs it with `fetch`;
+///   button opens the URL again with a confirmation ([`CONFIRMATION_PARAM`]) that lets it
+///   through, so the run answers that page load as it always has;
 /// - a POST loaded as a page (a form submitted) gets a page saying it was not run;
-/// - anything else (an image, a frame, a `no-cors` request) gets a JSON refusal.
+/// - a frame gets a page saying it was not run and how to embed one;
+/// - anything else (an image, a `no-cors` request) gets a JSON refusal.
 ///
 /// A bearer header is the caller's own credential and is never judged. A `token` query
 /// parameter is too: on a refused request it authenticates instead of the cookie. A request
@@ -122,27 +124,168 @@ pub async fn run_request_guard(req: Request, next: Next) -> Response {
     let Some(refusal) = request_site::job_cookie_refusal(req.method(), req.headers(), &uri) else {
         return next.run(req).await;
     };
-    let path_and_query = uri
-        .path_and_query()
-        .map_or_else(|| uri.path().to_owned(), |pq| pq.as_str().to_owned());
-    refusal.respond(req.method(), req.headers(), &path_and_query)
+    let session = req
+        .extensions()
+        .get::<tower_cookies::Cookies>()
+        .and_then(|cookies| cookies.get(COOKIE_NAME))
+        .map(|cookie| cookie.value().to_owned())
+        .unwrap_or_default();
+    let (unconfirmed, ticket) = split_confirmation(&uri);
+    if let (Some(ticket), JobCookieRefusal::NotScript(_), &Method::GET) =
+        (&ticket, &refusal, req.method())
+    {
+        if is_page_load(req.headers())
+            && confirmation_is_valid(&session, &unconfirmed, ticket, now_secs())
+        {
+            return next.run(without_confirmation(req)).await;
+        }
+    }
+    refusal.respond(req.method(), req.headers(), &unconfirmed, &session)
+}
+
+/// The query parameter the confirmation page adds to the run URL when its Run button is
+/// pressed. It is valid only for the session that was shown the page, for that exact URL, and
+/// for [`CONFIRMATION_TTL_SECS`]: only a page served to the viewer on the instance's own origin
+/// can hold one, so no other page can make the viewer's browser carry it.
+const CONFIRMATION_PARAM: &str = "wm_confirm";
+const CONFIRMATION_TTL_SECS: i64 = 60;
+
+fn now_secs() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn is_page_load(headers: &HeaderMap) -> bool {
+    let is = |name: &str, value: &str| {
+        headers
+            .get(name)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(value.as_bytes()))
+    };
+    is("sec-fetch-dest", "document") && is("sec-fetch-mode", "navigate")
+}
+
+/// The run URL's path and query without the confirmation, and the confirmation. The rest of
+/// the query keeps its exact encoding, which is what the confirmation signs.
+fn split_confirmation(uri: &Uri) -> (String, Option<String>) {
+    let Some(query) = uri.query() else {
+        return (uri.path().to_owned(), None);
+    };
+    let prefix = format!("{CONFIRMATION_PARAM}=");
+    let mut ticket = None;
+    let rest: Vec<&str> = query
+        .split('&')
+        .filter(|pair| match pair.strip_prefix(&prefix) {
+            Some(value) => {
+                ticket = Some(value.to_owned());
+                false
+            }
+            None => true,
+        })
+        .collect();
+    let path_and_query = if rest.is_empty() {
+        uri.path().to_owned()
+    } else {
+        format!("{}?{}", uri.path(), rest.join("&"))
+    };
+    (path_and_query, ticket)
+}
+
+/// The request as the handler must see it: the confirmation is the guard's, not an argument.
+fn without_confirmation(mut req: Request) -> Request {
+    let strip = |uri: &Uri| -> Uri {
+        let (path_and_query, _) = split_confirmation(uri);
+        let mut parts = uri.clone().into_parts();
+        parts.path_and_query = path_and_query.parse().ok();
+        Uri::from_parts(parts).unwrap_or_else(|_| uri.clone())
+    };
+    let stripped = strip(req.uri());
+    *req.uri_mut() = stripped;
+    if let Some(OriginalUri(original)) = req.extensions().get::<OriginalUri>().cloned() {
+        req.extensions_mut().insert(OriginalUri(strip(&original)));
+    }
+    req
+}
+
+fn confirmation_key() -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    lazy_static::lazy_static! {
+        static ref PROCESS_KEY: [u8; 32] = rand::random();
+    }
+    let secret = windmill_common::jwt::JWT_SECRET.load();
+    if secret.is_empty() {
+        return PROCESS_KEY.to_vec();
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"windmill run confirmation\n");
+    hasher.update(secret.as_bytes());
+    hasher.finalize().to_vec()
+}
+
+fn confirmation_mac(session: &str, path_and_query: &str, expires: i64) -> hmac::Hmac<sha2::Sha256> {
+    use hmac::Mac;
+    use sha2::{Digest, Sha256};
+    let mut mac = <hmac::Hmac<Sha256> as Mac>::new_from_slice(&confirmation_key())
+        .expect("hmac takes any key length");
+    mac.update(&Sha256::digest(session.as_bytes()));
+    mac.update(format!("\n{path_and_query}\n{expires}").as_bytes());
+    mac
+}
+
+fn confirmation(session: &str, path_and_query: &str, now: i64) -> String {
+    use base64::Engine;
+    use hmac::Mac;
+    let expires = now + CONFIRMATION_TTL_SECS;
+    let tag = confirmation_mac(session, path_and_query, expires)
+        .finalize()
+        .into_bytes();
+    format!(
+        "{expires}.{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tag)
+    )
+}
+
+fn confirmation_is_valid(session: &str, path_and_query: &str, ticket: &str, now: i64) -> bool {
+    use base64::Engine;
+    use hmac::Mac;
+    let Some((expires, tag)) = ticket.split_once('.') else {
+        return false;
+    };
+    let (Ok(expires), Ok(tag)) = (
+        expires.parse::<i64>(),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(tag),
+    ) else {
+        return false;
+    };
+    !session.is_empty()
+        && now <= expires
+        && expires <= now + CONFIRMATION_TTL_SECS
+        && confirmation_mac(session, path_and_query, expires)
+            .verify_slice(&tag)
+            .is_ok()
 }
 
 trait Respond {
-    fn respond(&self, method: &Method, headers: &HeaderMap, path_and_query: &str) -> Response;
+    fn respond(
+        &self,
+        method: &Method,
+        headers: &HeaderMap,
+        path_and_query: &str,
+        session: &str,
+    ) -> Response;
 }
 
 impl Respond for JobCookieRefusal {
-    fn respond(&self, method: &Method, headers: &HeaderMap, path_and_query: &str) -> Response {
-        let is = |name: &str, value: &str| {
-            headers
-                .get(name)
-                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(value.as_bytes()))
-        };
-        if is("sec-fetch-dest", "document") && is("sec-fetch-mode", "navigate") {
+    fn respond(
+        &self,
+        method: &Method,
+        headers: &HeaderMap,
+        path_and_query: &str,
+        session: &str,
+    ) -> Response {
+        if is_page_load(headers) {
             tracing::info!(page = ?page_of(headers), "a run opened as a page on the session cookie");
             return if *method == Method::GET {
-                confirm_run_page(path_and_query)
+                let ticket = confirmation(session, path_and_query, now_secs());
+                confirm_run_page(path_and_query, &ticket)
             } else {
                 form_refused_page(path_and_query)
             };
@@ -157,6 +300,17 @@ impl Respond for JobCookieRefusal {
                     request_site::TRUSTED_ORIGINS_HINT
                 ))
                 .into_response()
+            }
+            JobCookieRefusal::NotScript(metadata)
+                if ["iframe", "frame", "embed", "object"]
+                    .contains(&metadata.dest.to_ascii_lowercase().as_str()) =>
+            {
+                tracing::warn!(
+                    page = page_of(headers).as_deref().unwrap_or("unknown"),
+                    sec_fetch_dest = %metadata.dest,
+                    "refusing a run embedded in a frame on the session cookie"
+                );
+                embedded_refused_page(path_and_query)
             }
             JobCookieRefusal::NotScript(metadata) => {
                 tracing::warn!(
@@ -308,65 +462,44 @@ main{background:#1f2937;border-color:#374151}pre{background:#111827}\
 .button{background:#1f2937;color:#e5e7eb;border-color:#4b5563}\
 .run{background:#3b82f6;border-color:#3b82f6;color:#fff}}";
 
-/// Sends the run when the button is pressed, from this page, which is served at the run's own
-/// URL: so the request is the page's own `fetch`, which the guard accepts. Nothing on the page
-/// or in its URL presses the button.
+/// Opens the run URL with the confirmation the page was served with when the button is pressed,
+/// so the run answers as it would have without the confirmation: an html, pdf or file result,
+/// or a redirect. Only a press by the user does: nothing on the page or in its URL presses it.
 const RUN_SCRIPT: &str = r#"
 const run = document.getElementById('run');
-const out = document.getElementById('out');
-const status = document.getElementById('status');
-const result = document.getElementById('result');
-const open = document.getElementById('open');
-run.addEventListener('click', async (event) => {
+run.addEventListener('click', (event) => {
   if (!event.isTrusted) return;
   run.disabled = true;
   run.textContent = 'Running…';
-  out.hidden = false;
-  status.textContent = 'Running…';
-  try {
-    const response = await fetch(location.href, { credentials: 'same-origin' });
-    const type = response.headers.get('content-type') || '';
-    status.textContent = response.ok ? 'Done.' : 'The run answered with status ' + response.status + '.';
-    if (/^(text\/(?!html)|application\/(json|x-ndjson)|application\/[^;]*\+json)/i.test(type) || !type) {
-      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        result.textContent += value;
-      }
-      result.hidden = false;
-    } else {
-      const blob = await response.blob();
-      open.href = URL.createObjectURL(blob);
-      open.textContent = 'Open the result (' + type.split(';')[0] + ')';
-      open.hidden = false;
-    }
-  } catch (error) {
-    status.textContent = 'The answer could not be read here (' + error + '). The run may still have started: check the runs page.';
-  }
-  run.textContent = 'Run';
+  location.assign(run.dataset.href);
 });
 "#;
 
-fn html_response(body: String, script_nonce: Option<&str>) -> Response {
+/// `framed`: whether the page may show inside a frame, for a page with nothing to press.
+fn html_response(body: String, script_nonce: Option<&str>, framed: bool) -> Response {
     let mut response = (StatusCode::FORBIDDEN, body).into_response();
-    let csp = match script_nonce {
-        Some(nonce) => format!(
-            "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; \
-             connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-        ),
-        None => "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; \
-                 form-action 'none'; frame-ancestors 'none'"
-            .to_string(),
+    let script = script_nonce
+        .map(|nonce| format!(" script-src 'nonce-{nonce}';"))
+        .unwrap_or_default();
+    let frame_ancestors = if framed {
+        ""
+    } else {
+        " frame-ancestors 'none';"
     };
+    let csp = format!(
+        "default-src 'none'; style-src 'unsafe-inline';{script} base-uri 'none'; \
+         form-action 'none';{frame_ancestors}"
+    );
     let headers = response.headers_mut();
     for (name, value) in [
         (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-        (header::X_FRAME_OPTIONS, "DENY"),
         (header::CACHE_CONTROL, "no-store"),
         (header::REFERRER_POLICY, "no-referrer"),
     ] {
         headers.insert(name, HeaderValue::from_static(value));
+    }
+    if !framed {
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     }
     if let Ok(csp) = HeaderValue::from_str(&csp) {
         headers.insert(header::CONTENT_SECURITY_POLICY, csp);
@@ -377,7 +510,7 @@ fn html_response(body: String, script_nonce: Option<&str>) -> Response {
 /// The page a run URL opened as a page gets instead of running: what it runs, with which
 /// arguments, and a button that runs it. It may not be framed, so another page cannot overlay
 /// the button.
-fn confirm_run_page(uri: &str) -> Response {
+fn confirm_run_page(uri: &str, ticket: &str) -> Response {
     let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
     let (workspace, what, _) = describe_run(path);
     let (args, options) = describe_args(query);
@@ -395,6 +528,8 @@ fn confirm_run_page(uri: &str) -> Response {
             escape_html(&options)
         ));
     }
+    let separator = if uri.contains('?') { '&' } else { '?' };
+    let run_href = format!("{uri}{separator}{CONFIRMATION_PARAM}={ticket}");
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let body = format!(
         r#"<!doctype html>
@@ -405,15 +540,15 @@ fn confirm_run_page(uri: &str) -> Response {
 <h1>Run from link</h1>
 <p>This link runs {what} in workspace {workspace} as you.</p>
 {args}
-<div class="actions"><button id="run" class="button run" type="button">Run</button><a class="button" href="/">Cancel</a></div>
-<div id="out" hidden><p id="status"></p><pre id="result" hidden></pre><p><a id="open" class="button" hidden></a></p></div>
+<div class="actions"><button id="run" class="button run" type="button" data-href="{run_href}">Run</button><a class="button" href="/">Cancel</a></div>
 </main>
 <script nonce="{nonce}">{RUN_SCRIPT}</script>
 </body></html>"#,
         what = escape_html(&what),
         workspace = escape_html(&workspace),
+        run_href = escape_html(&run_href),
     );
-    html_response(body, Some(&nonce))
+    html_response(body, Some(&nonce), false)
 }
 
 /// The page a form submitted to a run route gets: nothing ran, and where to run it instead.
@@ -441,12 +576,88 @@ fn form_refused_page(uri: &str) -> Response {
         what = escape_html(&what),
         workspace = escape_html(&workspace),
     );
-    html_response(body, None)
+    html_response(body, None, false)
+}
+
+/// The page a run embedded in a frame gets, shown in the frame: nothing ran, and how to embed it.
+fn embedded_refused_page(uri: &str) -> Response {
+    let path = uri.split_once('?').map_or(uri, |(p, _)| p);
+    let (workspace, what, page) = describe_run(path);
+    let open = page
+        .map(|href| {
+            format!(
+                r#"<a class="button run" href="{}" target="_blank" rel="noopener">Open it in Windmill</a>"#,
+                escape_html(&href)
+            )
+        })
+        .unwrap_or_default();
+    let body = format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Not run</title>
+<style>{PAGE_STYLE}</style></head>
+<body><main>
+<h1>Not run</h1>
+<p>This frame asked to run {what} in workspace {workspace} with your session, so nothing ran. To embed a run, add a <code>token</code> query parameter with a token that may run it.</p>
+<div class="actions">{open}</div>
+</main></body></html>"#,
+        what = escape_html(&what),
+        workspace = escape_html(&workspace),
+    );
+    html_response(body, None, true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_confirmation_holds_for_its_session_and_url_only() {
+        let url = "/api/w/ws/jobs/run_wait_result/p/u/a/b?payload=e30%3D&x=1";
+        let ticket = confirmation("session", url, 1_000);
+        assert!(confirmation_is_valid("session", url, &ticket, 1_000));
+        assert!(confirmation_is_valid(
+            "session",
+            url,
+            &ticket,
+            1_000 + CONFIRMATION_TTL_SECS
+        ));
+        assert!(!confirmation_is_valid(
+            "session",
+            url,
+            &ticket,
+            1_001 + CONFIRMATION_TTL_SECS
+        ));
+        assert!(!confirmation_is_valid("other", url, &ticket, 1_000));
+        assert!(!confirmation_is_valid(
+            "",
+            url,
+            &confirmation("", url, 1_000),
+            1_000
+        ));
+        assert!(!confirmation_is_valid(
+            "session",
+            &format!("{url}&y=2"),
+            &ticket,
+            1_000
+        ));
+        let (expires, tag) = ticket.split_once('.').unwrap();
+        let later = format!("{}.{tag}", expires.parse::<i64>().unwrap() + 3_600);
+        assert!(!confirmation_is_valid("session", url, &later, 1_000));
+
+        let confirmed: Uri = format!(
+            "/api/w/ws/jobs/run_wait_result/p/u/a/b?payload=e30%3D&{CONFIRMATION_PARAM}={ticket}&x=1"
+        )
+        .parse()
+        .unwrap();
+        let (unconfirmed, found) = split_confirmation(&confirmed);
+        assert_eq!(unconfirmed, url);
+        assert_eq!(found.as_deref(), Some(ticket.as_str()));
+        let bare: Uri = format!("/api/w/ws/jobs/run/p/u/a/b?{CONFIRMATION_PARAM}=t")
+            .parse()
+            .unwrap();
+        assert_eq!(split_confirmation(&bare).0, "/api/w/ws/jobs/run/p/u/a/b");
+    }
 
     #[test]
     fn lists_only_what_the_run_receives_as_arguments() {
