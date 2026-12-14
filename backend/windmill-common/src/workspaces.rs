@@ -488,6 +488,48 @@ pub fn sync_script_meets_min_version(path: &str, min_version: u32) -> bool {
     current >= min_version // this works on assumption that all scripts in hub have sequential ids
 }
 
+/// First hub version of the git sync script that runs git with argument lists
+/// instead of `sh` command lines; `None` until that version is pinned. Earlier
+/// versions and workspace scripts get the stricter input checks they need.
+pub const GIT_SYNC_ARGUMENT_LISTS_HUB_VERSION: Option<u32> = None;
+
+/// Whether the git sync script queued at `path` passes its inputs to git as
+/// separate arguments, never through a shell command line.
+pub fn git_sync_script_takes_argument_lists(path: &str) -> bool {
+    git_sync_script_is_at_least(path, GIT_SYNC_ARGUMENT_LISTS_HUB_VERSION)
+}
+
+fn git_sync_script_is_at_least(path: &str, min: Option<u32>) -> bool {
+    let mut parts = path.split('/');
+    let (Some("hub"), Some(id), Some(name), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let latest_name = LATEST_GIT_SYNC_SCRIPT_PATH.rsplit('/').next();
+    min.is_some_and(|min| Some(name) == latest_name && id.parse::<u32>().is_ok_and(|id| id >= min))
+}
+
+#[cfg(test)]
+mod git_sync_script_version_tests {
+    use super::git_sync_script_is_at_least as at_least;
+
+    #[test]
+    fn only_the_hub_sync_script_from_that_version_on() {
+        let p = |id: u32| format!("hub/{id}/sync-script-to-git-repo-windmill");
+        assert!(at_least(&p(40000), Some(40000)));
+        assert!(at_least(&p(40001), Some(40000)));
+        assert!(!at_least(&p(39999), Some(40000)));
+        assert!(!at_least(&p(40000), None));
+        assert!(!at_least("hub/40000/some-other-script", Some(40000)));
+        assert!(!at_least(
+            "f/40000/sync-script-to-git-repo-windmill",
+            Some(40000)
+        ));
+        assert!(!at_least("f/sync/new_sync", Some(1)));
+    }
+}
+
 /// How auto-pull triggers are delivered for a repository.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]

@@ -6209,6 +6209,9 @@ async fn handle_code_execution_job(
                         db,
                         &job.workspace_id,
                         &repo,
+                        !job.runnable_path.as_deref().is_some_and(
+                            windmill_common::workspaces::git_sync_script_takes_argument_lists,
+                        ),
                     )
                     .await?;
                 }

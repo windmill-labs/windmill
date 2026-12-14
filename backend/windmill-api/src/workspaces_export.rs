@@ -665,10 +665,29 @@ async fn narrow_git_sync_job_export(
                 .to_string(),
         );
     }
+    if ignored.is_empty() {
+        return Ok(());
+    }
+    // A sync can ask for the export more than once; say each line once.
+    let logged: String =
+        sqlx::query_scalar("SELECT coalesce(logs, '') FROM job_logs WHERE job_id = $1")
+            .bind(job_id)
+            .fetch_optional(db)
+            .await?
+            .unwrap_or_default();
+    ignored.retain(|line| !logged.contains(line.as_str()));
+    if ignored.is_empty() {
+        return Ok(());
+    }
+    let start = if logged.is_empty() || logged.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
     windmill_queue::append_logs(
         &job_id,
         w_id,
-        ignored.concat(),
+        format!("{start}{}", ignored.concat()),
         &windmill_common::worker::Connection::Sql(db.clone()),
     )
     .await;
