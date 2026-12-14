@@ -127,7 +127,11 @@ const ERROR_JSON_JS: &str = r#"function errorJson(e, includeEnv = false) {
             if (['line', 'name', 'stack', 'column', 'message', 'sourceURL', 'originalLine', 'originalColumn'].includes(key)) {
                 return;
             }
-            extra[key] = e[key];
+            try {
+                extra[key] = e[key];
+            } catch {
+                extra[key] = '[unserializable]';
+            }
         });
         if (Object.keys(extra).length > 0) {
             err["extra"] = extra;
