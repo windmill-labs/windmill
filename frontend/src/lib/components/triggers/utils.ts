@@ -94,7 +94,6 @@ export type TriggerType =
 
 export const jobTriggerKinds: JobTriggerKind[] = [
 	'webhook',
-	'default_email',
 	'http',
 	'websocket',
 	'kafka',

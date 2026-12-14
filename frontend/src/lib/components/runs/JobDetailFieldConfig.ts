@@ -129,6 +129,18 @@ export function isFlowVersionHash(job: Job): boolean {
 }
 
 /**
+ * Names a run's trigger kind. A runnable's built-in email address has no trigger object, so a
+ * run it started is stored as `email` without a path: that is all that sets it apart from an
+ * email trigger's.
+ */
+export function getTriggerKindLabel(job: Job): string | undefined {
+	const kind = job.trigger_kind
+	if (!kind) return undefined
+	if (kind === 'email' && !job.trigger_path) return triggerDisplayNamesMap.default_email
+	return triggerDisplayNamesMap[kind] ?? kind
+}
+
+/**
  * Gets trigger information from a job
  */
 export function getTriggerInfo(job: Job): { type: string; icon: any; detail?: string } | null {
@@ -144,7 +156,7 @@ export function getTriggerInfo(job: Job): { type: string; icon: any; detail?: st
 	const triggerKind = job.trigger_kind
 	if (triggerKind && triggerKind in triggerIconMap) {
 		return {
-			type: triggerDisplayNamesMap[triggerKind],
+			type: getTriggerKindLabel(job) ?? triggerKind,
 			icon: triggerIconMap[triggerKind],
 			detail: job.trigger_path || undefined
 		}

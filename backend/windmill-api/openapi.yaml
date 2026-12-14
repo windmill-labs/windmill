@@ -37043,7 +37043,6 @@ components:
       type: string
       enum:
         - webhook
-        - default_email
         - email
         - schedule
         - http
