@@ -31,7 +31,6 @@
 	import Skeleton from '$lib/components/common/skeleton/Skeleton.svelte'
 	import { APP_VIEW_PREFIXES, appNavigationTarget } from '$lib/components/apps/appNavigation'
 	import { parseHttpUrl } from '$lib/navigationTarget'
-	import { sendUserToast } from '$lib/toast'
 	import {
 		applyRawAppStorageOp,
 		rawAppStorageKey,
@@ -714,7 +713,7 @@
 						`app navigates only to app views (${APP_VIEW_PREFIXES.join(', ')}) and http(s) URLs. ` +
 						'Open other pages in a new tab, with a link whose target is "_blank".'
 				)
-				offerNewTab(href)
+				void offerNewTab(href)
 			}
 		}
 	}
@@ -722,13 +721,16 @@
 	// A page of this instance the app asked for that it may not open in place: the viewer is told,
 	// and opens it in a new tab with one click if they want it. One notice at a time.
 	let newTabNotice: { destroy: () => void } | undefined
-	function offerNewTab(href: string) {
+	async function offerNewTab(href: string) {
 		let url: URL | undefined
 		try {
 			url = parseHttpUrl(new URL(href, window.location.origin).href)
 		} catch {}
 		if (!url || url.origin !== window.location.origin) return
 		const shown = (url.pathname + url.search).slice(0, 120)
+		// Loaded on demand: `$lib/toast` reaches melt-ui, which a public app page must not
+		// load statically (see publicAppApi.ts).
+		const { sendUserToast } = await import('$lib/toast')
 		newTabNotice?.destroy()
 		newTabNotice = sendUserToast(
 			`This app wanted to open ${shown} here. Apps open only other apps in place.`,
