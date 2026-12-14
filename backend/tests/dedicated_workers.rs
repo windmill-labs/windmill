@@ -1449,6 +1449,55 @@ export async function main() {
         Ok(())
     }
 
+    /// A process that exits before it is ready fails the jobs handed to it with its output, and
+    /// the worker keeps running rather than restarting into the same failure.
+    #[sqlx::test(fixtures("base", "dedicated_flows"))]
+    #[serial]
+    async fn test_dedicated_process_exits_before_ready(db: Pool<Postgres>) -> anyhow::Result<()> {
+        initialize_tracing().await;
+        let server = ApiServer::start(db.clone()).await?;
+        let port = server.addr.port();
+        let code = r#"
+console.error("cannot start here");
+process.exit(1);
+export async function main() { return 1; }"#;
+        insert_dedicated_script(&db, 300914, "bun", code).await;
+        let path = "f/system/identity_bun";
+        let uuid = RunJob::from(JobPayload::ScriptHash {
+            hash: windmill_common::scripts::ScriptHash(300914),
+            path: path.to_string(),
+            cache_ttl: None,
+            cache_ignore_s3_path: None,
+            dedicated_worker: Some(true),
+            language: windmill_common::scripts::ScriptLang::Bun,
+            priority: None,
+            apply_preprocessor: false,
+            labels: None,
+            concurrency_settings: Default::default(),
+            debouncing_settings: Default::default(),
+            job_token_scopes: None,
+        })
+        .push(&db)
+        .await;
+        let listener = listen_for_completed_jobs(&db).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            in_test_worker_dedicated(
+                db.clone(),
+                listener.find(&uuid),
+                port,
+                vec![wp("test-workspace", path)],
+            ),
+        )
+        .await?;
+        let job = completed_job(uuid, &db).await;
+        assert!(!job.success);
+        let result = job.json_result().unwrap().to_string();
+        assert!(result.contains("exited before it was ready"), "{result}");
+        assert!(result.contains("cannot start here"), "{result}");
+        Ok(())
+    }
+
     /// Test a dedicated Python worker script that uses a relative import.
     /// Verifies that the Python loader resolves relative imports correctly.
     #[cfg(feature = "python")]
