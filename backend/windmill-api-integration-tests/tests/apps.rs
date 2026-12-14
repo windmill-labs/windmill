@@ -232,13 +232,15 @@ async fn test_app_endpoints(db: Pool<Postgres>) -> anyhow::Result<()> {
         resp.status()
     );
 
+    // An app the public Hub has not approved is refused with 404, and whether id 1 is
+    // approved is the Hub's data, not something this test controls.
     // --- hub/get ---
     let resp = authed(client().get(format!("http://localhost:{port}/api/apps/hub/get/1")))
         .send()
         .await
         .unwrap();
     assert!(
-        resp.status() == 200 || resp.status() == 500,
+        [200, 404, 500].contains(&resp.status().as_u16()),
         "hub/get: unexpected status {}",
         resp.status()
     );
@@ -249,7 +251,7 @@ async fn test_app_endpoints(db: Pool<Postgres>) -> anyhow::Result<()> {
         .await
         .unwrap();
     assert!(
-        resp.status() == 200 || resp.status() == 500,
+        [200, 404, 500].contains(&resp.status().as_u16()),
         "hub/get_raw: unexpected status {}",
         resp.status()
     );
