@@ -17277,9 +17277,10 @@ paths:
                   trust_prompt:
                     type: object
                     description: >
-                      Set when the caller did not deploy the app's live version.
-                      The answer is remembered per deployer, shared with the viewer's
-                      prompt.
+                      Set when the caller did not deploy the version, or on the cloud
+                      when they did and the app is not sandboxed. The answer is
+                      remembered per deployer, shared with the viewer's prompt; for a
+                      version of the caller's own, per version.
                     properties:
                       version:
                         type: integer
@@ -17289,7 +17290,13 @@ paths:
                         type: string
                         description: >
                           The deploying member's account, which a reused username
-                          never repeats. Absent when that account is gone or disabled.
+                          never repeats. Absent when that account is gone, disabled or
+                          the caller's own.
+                      deployed_by_viewer:
+                        type: boolean
+                        description: >
+                          The version is attributed to the caller (asked about on the
+                          cloud only); the answer then holds for this version.
                       works_isolated:
                         type: boolean
                         description: >
@@ -41546,8 +41553,8 @@ components:
           nullable: true
           description: >
             Set when the app runs with this viewer's session and the viewer did
-            not deploy its live version: 1.908.1
-            its code runs, or to open it isolated.
+            not deploy its live version (on the cloud, also when they did): the
+            viewer is asked before its code runs, or to open it isolated.
           properties:
             version:
               type: integer
@@ -41559,7 +41566,13 @@ components:
               description: >
                 The deploying member's account, which a reused username never
                 repeats; an answer is remembered under it. Absent when that account
-                is gone or disabled, and the answer is then kept for this version.
+                is gone or disabled, or is the viewer's own, and the answer is then
+                kept for this version.
+            deployed_by_viewer:
+              type: boolean
+              description: >
+                The version is attributed to the viewer (asked about on the cloud
+                only); the answer then holds for this version.
             works_isolated:
               type: boolean
               description: >

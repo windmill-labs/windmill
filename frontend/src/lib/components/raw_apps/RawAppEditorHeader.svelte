@@ -22,6 +22,7 @@
 	} from '$lib/components/sessions/OpenInSessionButton.svelte'
 	import { discardDraftAfterDeploy } from '$lib/userDraftToast'
 	import { enterpriseLicense, userStore, userWorkspaces } from '$lib/stores'
+	import { rememberOwnCreate, rememberOwnDeploy } from '$lib/components/apps/appTrust'
 	import {
 		Bug,
 		DiffIcon,
@@ -313,7 +314,8 @@
 			return
 		}
 		if (onOpenFork) onOpenFork(forkPath)
-		else if (tab) tab.location.href = `${itemRoute('/apps_raw/edit', forkPath)}?workspace=${encodeURIComponent(workspace ?? '')}`
+		else if (tab)
+			tab.location.href = `${itemRoute('/apps_raw/edit', forkPath)}?workspace=${encodeURIComponent(workspace ?? '')}`
 	}
 
 	$effect(() => {
@@ -481,6 +483,7 @@
 					path: appPath
 				})
 			}
+			void rememberOwnCreate($userStore?.email, opWorkspace!, path)
 			onSavedNewAppPath?.(path)
 			onDeploy?.({ path })
 			return true
@@ -720,6 +723,7 @@
 				path: appPath
 			})
 		}
+		rememberOwnDeploy($userStore?.email, opWorkspace!, deployed.path, deployed.version)
 		if (appPath !== npath) {
 			onSavedNewAppPath?.(npath)
 		}

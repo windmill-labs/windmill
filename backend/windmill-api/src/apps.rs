@@ -2037,7 +2037,7 @@ pub async fn build_embed_token_response(
     // An external JWT's issuer embeds the app it chose, so its viewers are not asked.
     let VersionTrust { version: trust_version, prompt: trust_prompt } = match opt_authed {
         Some(authed) if !sandbox && !is_ext_jwt_bearer(viewer_token) => {
-            version_trust(db, w_id, app_path, authed, None).await?
+            version_trust(db, w_id, app_path, authed, None, true).await?
         }
         _ => VersionTrust::default(),
     };
@@ -2169,6 +2169,11 @@ struct VersionTrust {
 /// Whether `authed` is asked before `version` of `app_path` (its live version when `None`) runs
 /// with their session: not when they deployed it, nor when no such version exists.
 ///
+/// On the cloud a version of an `unsandboxed` app attributed to them is asked about too: their
+/// name on it does not show they deployed it themselves (a job or token can run as them), and
+/// their session reaches every workspace of theirs. Without a `deployer_key` the answer holds for
+/// that version only.
+///
 /// `created_by` is a workspace username, which a later member can be given once its holder is
 /// removed. So the deployer is the enabled member who held that username when the version was
 /// deployed (their row predates it; a rename keeps the row), matched to the viewer by email.
@@ -2178,6 +2183,7 @@ async fn version_trust(
     app_path: &str,
     authed: &ApiAuthed,
     version: Option<i64>,
+    unsandboxed: bool,
 ) -> Result<VersionTrust> {
     // The deployer is the account that held `created_by` when the version was deployed: a
     // name reused since then, or a disabled account, never counts.
@@ -2201,14 +2207,16 @@ async fn version_trust(
         None => VersionTrust::default(),
         Some((version, deployed_by, deployer_email, deployer_key, value)) => VersionTrust {
             version: Some(version),
-            prompt: (deployer_email.as_deref() != Some(authed.email.as_str())).then(|| {
-                TrustPrompt {
+            prompt: {
+                let own = deployer_email.as_deref() == Some(authed.email.as_str());
+                (!own || (*CLOUD_HOSTED && unsandboxed)).then(|| TrustPrompt {
                     version,
                     deployed_by,
-                    deployer_key,
+                    deployer_key: if own { None } else { deployer_key },
+                    deployed_by_viewer: own,
                     works_isolated: !may_need_main_origin(&value),
-                }
-            }),
+                })
+            },
         },
     })
 }
@@ -2267,7 +2275,7 @@ async fn get_app_editor_trust(
     let policy = parse_embed_policy(&policy)?;
     let viewer_isolates =
         policy.sandbox || !viewer_gets_unsandboxed_render(&db, &w_id, Some(&authed), None).await?;
-    let trust = version_trust(&db, &w_id, path, &authed, query.version).await?;
+    let trust = version_trust(&db, &w_id, path, &authed, query.version, !policy.sandbox).await?;
     Ok(Json(AppEditorTrust {
         trust_prompt: trust.prompt,
         version: trust.version,
@@ -2404,6 +2412,9 @@ pub struct TrustPrompt {
     /// this version only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deployer_key: Option<String>,
+    /// The version is attributed to the viewer: asked about on the cloud only, for this version.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deployed_by_viewer: bool,
     /// The app's code shows no use of what only the page's origin gives (its cookies,
     /// storage, address or API): the viewer then opens it isolated without asking.
     pub works_isolated: bool,

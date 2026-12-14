@@ -111,6 +111,9 @@
 			// draft-presence state so it doesn't bleed onto the fresh draft.
 			otherDraftsUsers = []
 			loadedFromDraft = false
+			// Nothing is deployed at the new path: the trust gate asks about nothing.
+			loadedVersion = undefined
+			draftOwner = undefined
 			draftSavedAt = undefined
 			deployedAt = undefined
 			// New-draft returns before the version assignment below, so clear the

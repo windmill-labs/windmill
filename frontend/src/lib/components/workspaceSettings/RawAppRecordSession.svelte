@@ -41,7 +41,10 @@
 	let renderTrusted = $state(false)
 	let viewerIsolates = $state(true)
 	/** Set while the viewer is to be asked about the version loaded here. */
-	let trustPrompt = $state<{ version: number; deployed_by: string; email: string } | undefined>()
+	let trustPrompt = $state<
+		| { version: number; deployed_by: string; deployed_by_viewer?: boolean; email: string }
+		| undefined
+	>()
 	let sandboxed = $derived(viewerIsolates || !renderTrusted)
 	setContext('IS_APP_UNSANDBOXED', {
 		get value() {
@@ -201,6 +204,7 @@
 	{:else if trustPrompt && !viewerIsolates}
 		<AppTrustPrompt
 			deployedBy={trustPrompt.deployed_by}
+			deployedByViewer={trustPrompt.deployed_by_viewer}
 			onContinue={() => {
 				if (!trustPrompt) return
 				storeAppTrust(trustPrompt.email, workspace, path, trustPrompt)

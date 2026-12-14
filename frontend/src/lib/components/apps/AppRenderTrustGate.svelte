@@ -16,7 +16,12 @@
 	import { Alert } from '$lib/components/common'
 	import MarkupApprovalGate from '$lib/components/MarkupApprovalGate.svelte'
 	import { setAppRunHold } from './appRunHold'
-	import { hasStoredAppTrust, storeAppTrust, type TrustSubject } from './appTrust'
+	import {
+		hasStoredAppTrust,
+		SANDBOX_ISSUE_URL,
+		storeAppTrust,
+		type TrustSubject
+	} from './appTrust'
 
 	// An app's editor runs its expressions, frontend scripts, previews and bundle in this page
 	// with the viewer's session. It mounts at once, but runs the app with that access only once
@@ -57,7 +62,10 @@
 
 	// Asked once for the app this gate opened on: a later path change (a first deploy, a
 	// rename) is the same app in the same editor, which must not unmount.
-	let prompt = $state<(TrustSubject & { deployed_by: string; email: string }) | undefined>()
+	let prompt = $state<
+		| (TrustSubject & { deployed_by: string; deployed_by_viewer?: boolean; email: string })
+		| undefined
+	>()
 	let trusted = $state<boolean | undefined>(undefined)
 	// The preview is isolated for this viewer whatever they choose (its sandbox setting, or a
 	// non-member): the bar shows only once a backend run waits for them.
@@ -91,6 +99,11 @@
 
 	let releaseRuns: (() => void) | undefined
 	const runsReleased = new Promise<void>((resolve) => (releaseRuns = resolve))
+
+	function subject(p: { deployed_by: string; deployed_by_viewer?: boolean }): string {
+		if (draftOf) return `draft of ${draftOf}`
+		return p.deployed_by_viewer ? 'deployed under your name' : `deployed by ${p.deployed_by}`
+	}
 
 	function onContinue() {
 		if (prompt && prompt.version >= 0) {
@@ -151,14 +164,15 @@
 					type="info"
 					size="xs"
 					notRounded
-					title={draftOf
-						? `Preview paused: draft of ${draftOf}`
-						: `Preview paused: deployed by ${prompt.deployed_by}`}
+					title={`Preview paused: ${subject(prompt)}`}
 					actions={[{ label: 'Run preview', onClick: onContinue }]}
 				>
 					Its components, expressions and runnables don't run until you run the preview, with your
 					access.
-					{#if !draftOf}
+					{#if prompt.deployed_by_viewer}
+						You'll be asked again after its next deploy.
+						{@render sandboxHint()}
+					{:else if !draftOf}
 						You won't be asked again about what {prompt.deployed_by} deploys here.
 					{/if}
 				</Alert>
@@ -167,9 +181,7 @@
 					type="info"
 					size="xs"
 					notRounded
-					title={draftOf
-						? `Preview isolated: draft of ${draftOf}`
-						: `Preview isolated: deployed by ${prompt.deployed_by}`}
+					title={`Preview isolated: ${subject(prompt)}`}
 					actions={[{ label: 'Run with your access', onClick: onContinue }]}
 				>
 					{#if runsWaiting > 0}
@@ -177,7 +189,10 @@
 					{:else}
 						It can't act as you, so what in it needs your access may not work.
 					{/if}
-					{#if !draftOf}
+					{#if prompt.deployed_by_viewer}
+						You'll be asked again after its next deploy.
+						{@render sandboxHint()}
+					{:else if !draftOf}
 						You won't be asked again about what {prompt.deployed_by} deploys here.
 					{/if}
 				</Alert>
@@ -188,3 +203,11 @@
 		</div>
 	</div>
 {/if}
+
+{#snippet sandboxHint()}
+	Turn on Sandbox isolation in the app's settings and you won't be asked again. If something in the
+	app stops working once sandboxed,
+	<a href={SANDBOX_ISSUE_URL} target="_blank" rel="noopener noreferrer" class="underline"
+		>report it as a GitHub issue</a
+	>.
+{/snippet}
