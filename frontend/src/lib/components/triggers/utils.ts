@@ -10,7 +10,7 @@ import {
 	Zap,
 	LayoutDashboard,
 	MousePointerClick,
-	CornerDownRight
+	Play
 } from 'lucide-svelte'
 import KafkaIcon from '$lib/components/icons/KafkaIcon.svelte'
 import NatsIcon from '$lib/components/icons/NatsIcon.svelte'
@@ -157,7 +157,7 @@ export const triggerIconMap = {
 	freshness: Timer,
 	app: LayoutDashboard,
 	ui: MousePointerClick,
-	job: CornerDownRight
+	job: Play
 }
 
 /**
