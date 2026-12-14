@@ -634,11 +634,11 @@ async fn get_resource(
         (now() > account.expires_at) as is_expired, account.refresh_token != '' as is_refreshed,
         account.refresh_error, account.scopes as \"scopes?\", account.client as \"client?\",
         account.is_workspace_integration as \"is_workspace_integration?\",
-        EXISTS(SELECT 1 FROM jsonb_path_query(resource.value, 'lax $.**') AS r(node)
-            JOIN variable lv ON lv.workspace_id = resource.workspace_id
-             AND jsonb_typeof(r.node) = 'string' AND left(r.node #>> '{}', 5) = '$var:'
-             AND lv.path = substr(r.node #>> '{}', 6)
-            WHERE lv.path = resource.path OR starts_with(lv.path, resource.path || '_')) as is_linked,
+        EXISTS(SELECT 1 FROM variable lv WHERE lv.workspace_id = resource.workspace_id
+            AND lv.path = ANY(ARRAY(SELECT substr(r.node #>> '{}', 6)
+                FROM jsonb_path_query(resource.value, 'lax $.**') AS r(node)
+                WHERE jsonb_typeof(r.node) = 'string' AND (r.node #>> '{}' = '$var:' || resource.path
+                 OR starts_with(r.node #>> '{}', '$var:' || resource.path || '_'))))) as is_linked,
         variable.is_oauth as \"is_oauth?\",
         variable.account,
         ws_specific.path IS NOT NULL as ws_specific,
@@ -1807,14 +1807,16 @@ fn collect_refs_with_prefixes(value: &serde_json::Value, prefixes: &[&str], out:
 }
 
 /// Whether the resource's value references a variable it owns ([`is_owned_linked_var`]). The
-/// `strpos` guard skips the walk of every value that names no variable under its path.
+/// `strpos` guard skips the walk of every value that names no variable under its path. The paths
+/// go through `ARRAY(..)` because, joined directly, RLS keeps them out of the index condition
+/// and a non-admin's listing scans every variable of the workspace per resource.
 const RESOURCE_IS_LINKED_SQL: &str =
     "(strpos(resource.value::text, '\"$var:' || resource.path) > 0 AND \
-     EXISTS(SELECT 1 FROM jsonb_path_query(resource.value, 'lax $.**') AS r(node) \
-     JOIN variable lv ON lv.workspace_id = resource.workspace_id \
-      AND jsonb_typeof(r.node) = 'string' AND left(r.node #>> '{}', 5) = '$var:' \
-      AND lv.path = substr(r.node #>> '{}', 6) \
-     WHERE lv.path = resource.path OR starts_with(lv.path, resource.path || '_'))) as is_linked";
+     EXISTS(SELECT 1 FROM variable lv WHERE lv.workspace_id = resource.workspace_id \
+      AND lv.path = ANY(ARRAY(SELECT substr(r.node #>> '{}', 6) \
+       FROM jsonb_path_query(resource.value, 'lax $.**') AS r(node) \
+       WHERE jsonb_typeof(r.node) = 'string' AND (r.node #>> '{}' = '$var:' || resource.path \
+        OR starts_with(r.node #>> '{}', '$var:' || resource.path || '_')))))) as is_linked";
 
 /// Recursively collect all `$var:path` references from a JSON value.
 fn collect_var_refs(value: &serde_json::Value, out: &mut Vec<String>) {
