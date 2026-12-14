@@ -408,7 +408,7 @@ export function unsandboxedRawAppHtml(
 					}
 				} catch (_) {}
 			}
-			var initialHash = ${JSON.stringify(initialHash)};
+			var initialHash = ${JSON.stringify(initialHash).replace(/</g, '\\u003c')};
 			if (initialHash && initialHash !== '#' && !window.location.hash) {
 				try { history.replaceState(null, '', initialHash); } catch (_) {}
 			}

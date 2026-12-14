@@ -196,18 +196,17 @@ pub fn parse_code_for_imports(code: &str, path: &str) -> anyhow::Result<Vec<NImp
     // Note: We're still using the original code for finding pins,
     // as the TextRange values from the parsed AST would be based on code_with_fake_main
     // but we want to match against the original code
+    // `stmt_end` is a byte offset; read only the rest of that line so the cost per
+    // import stays bounded by the line, not the file.
     let find_pin = |stmt_end: usize, key: String| {
-        let hs = code
-            .chars()
-            .skip(stmt_end)
-            .take_while(|e| *e != '\n')
-            .collect::<String>();
+        let rest = code.get(stmt_end..)?;
+        let hs = rest.split('\n').next().unwrap_or_default();
 
         if hs.trim_start().is_empty() {
             return None;
         }
 
-        PIN_RE.captures(&hs).and_then(|x| {
+        PIN_RE.captures(hs).and_then(|x| {
             x.get(1).zip(x.get(2)).and_then(|(ty_m, pkg_m)| {
                 let pkg = pkg_m.as_str().to_owned();
                 if ty_m.as_str() == "pin" {

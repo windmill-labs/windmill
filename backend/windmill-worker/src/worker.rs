@@ -5972,6 +5972,58 @@ async fn try_validate_schema(
     Ok(())
 }
 
+const MAX_PARTITION_VALUE_LEN_ENV: &str = "PARTITION_MAX_VALUE_BYTES";
+
+lazy_static::lazy_static! {
+    /// The default fits an object key (1024 bytes), the longest value a dynamic key
+    /// commonly carries.
+    static ref MAX_PARTITION_VALUE_LEN: usize = std::env::var(MAX_PARTITION_VALUE_LEN_ENV)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1024);
+}
+
+/// A partition value names a slice in SQL, storage paths and run records: bounded,
+/// and a single line. Dynamic keys are free-form payload values (ids, timestamps),
+/// so nothing narrower is required.
+fn check_partition_value(value: &str) -> error::Result<()> {
+    let limit = *MAX_PARTITION_VALUE_LEN;
+    if value.len() > limit {
+        return Err(Error::ExecutionErr(format!(
+            "partition: the value is {} bytes, more than the {limit} allowed. The limit is set \
+             by the environment variable {MAX_PARTITION_VALUE_LEN_ENV} on workers.",
+            value.len()
+        )));
+    }
+    if let Some(c) = value.chars().find(|c| c.is_control()) {
+        return Err(Error::ExecutionErr(format!(
+            "partition: the value contains the control character {c:?}; a partition value \
+             must be a single line of text"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod partition_value_tests {
+    use super::check_partition_value;
+
+    #[test]
+    fn single_line_values_up_to_the_limit_are_accepted() {
+        for v in [
+            "2026-12-01",
+            "2026-12-01T10:00:00Z",
+            "o'brien \"x\" $$ -- /* ; é 日本 🙂",
+            "bucket/some dir/file name.parquet",
+            &"k".repeat(1024),
+        ] {
+            assert!(check_partition_value(v).is_ok(), "{v}");
+        }
+        assert!(check_partition_value(&"k".repeat(1025)).is_err());
+        assert!(check_partition_value("a\nb").is_err());
+    }
+}
+
 /// Pipeline partition resolution at execution time. The script content is
 /// already loaded for this job, so parsing the `// partitioned` annotation
 /// here is free (no extra fetch / no DB column). The concrete partition
@@ -6002,26 +6054,31 @@ async fn resolve_partition_for_job(
     // for both `in_pipeline` (→ WM_PIPELINE env, read by the wmll.ducklake SDK to
     // record state) and `partition` resolution — no second parse downstream. The
     // bool is whether the script is a `// pipeline` member.
-    if !matches!(job.kind, JobKind::Script)
-        || !(code.contains("pipeline") || code.contains("partitioned"))
-    {
+    // Other kinds only have a `partition` arg to check.
+    let is_script = matches!(job.kind, JobKind::Script);
+    if !(code.contains("partitioned") || (is_script && code.contains("pipeline"))) {
         return Ok((None, false));
     }
     let ann = windmill_parser::asset_parser::parse_pipeline_annotations(code);
-    let in_pipeline = ann.in_pipeline;
+    let in_pipeline = ann.in_pipeline && is_script;
     let Some(spec) = ann.partition else {
         return Ok((None, in_pipeline));
     };
 
     // Already resolved upstream — explicit run arg, backfill, or
     // cascade-propagated (push_subscriber injects a top-level `partition`).
-    // Run identity is immutable: use it as-is, do not re-resolve.
-    let already_set = job.args.as_ref().is_some_and(|a| {
-        a.0.get(PARTITION_ARG)
-            .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
-            .is_some_and(|s| !s.is_empty())
-    });
-    if already_set {
+    // Run identity is immutable: use it as-is, do not re-resolve. Checked for
+    // every job kind, since a preview of a partitioned script takes it as an arg.
+    let existing = job
+        .args
+        .as_ref()
+        .and_then(|a| a.0.get(PARTITION_ARG))
+        .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
+        .filter(|s| !s.is_empty());
+    if let Some(value) = &existing {
+        check_partition_value(value)?;
+    }
+    if existing.is_some() || !is_script {
         return Ok((None, in_pipeline));
     }
 
@@ -6057,6 +6114,7 @@ async fn resolve_partition_for_job(
         );
         return Ok((None, in_pipeline));
     };
+    check_partition_value(&value)?;
 
     // Persist back so dispatch_asset_triggers (which reads the producer's
     // completed v2_job.args) propagates the same value down the cascade.
