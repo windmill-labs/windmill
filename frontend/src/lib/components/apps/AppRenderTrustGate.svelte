@@ -1,21 +1,36 @@
+<script module lang="ts">
+	export type TrustGateRender = {
+		/** The editor must render its preview isolated: the viewer has not chosen to run this
+		 * app with their access yet. */
+		isolated: boolean
+		/** Holds the preview's backend runs, which run with the viewer's permissions, until the
+		 * viewer chooses to run the app with their access. */
+		confirmInlineRun: (runnableId: string, runnable: unknown) => Promise<boolean>
+	}
+</script>
+
 <script lang="ts">
 	import { untrack, type Snippet } from 'svelte'
 	import { AppService } from '$lib/gen'
 	import { Loader2 } from 'lucide-svelte'
+	import { Alert } from '$lib/components/common'
 	import MarkupApprovalGate from '$lib/components/MarkupApprovalGate.svelte'
 	import AppTrustPrompt from './editor/AppTrustPrompt.svelte'
-	import { hasStoredAppTrust, storeAppTrust } from './appTrust'
+	import { hasStoredAppTrust, storeAppTrust, type TrustSubject } from './appTrust'
 
 	// Mounts an app's editor, whose expressions, frontend scripts, previews and bundle run in
 	// this page with the viewer's session, only once the viewer trusts the loaded version: they
-	// deployed it, or answered the viewer's trust prompt for it (here or in the viewer).
-	// An app seeded from elsewhere (`seedSource`) waits for the viewer to run it instead: its
+	// deployed it, or chose to trust its deployer (here or in the viewer).
+	// With `isolatable`, the editor can render its preview isolated: it mounts at once, isolated,
+	// with one inline action to run it with the viewer's access, instead of asking first.
+	// An app seeded from elsewhere (`seedSource`) waits for the viewer to open it instead: its
 	// content is not the workspace's, and a link alone can seed it.
 	let {
 		workspace,
 		path,
 		version,
 		seedSource,
+		isolatable = false,
 		children
 	}: {
 		workspace: string
@@ -27,14 +42,15 @@
 		version?: number
 		/** Where the editor's content came from, when it is not a saved app or draft. */
 		seedSource?: string
-		children: Snippet
+		isolatable?: boolean
+		children: Snippet<[TrustGateRender]>
 	} = $props()
 
 	let seedRun = $state(false)
 
 	// Asked once for the app this gate opened on: a later path change (a first deploy, a
 	// rename) is the same app in the same editor, which must not unmount.
-	let prompt = $state<{ version: number; deployed_by: string; email: string } | undefined>()
+	let prompt = $state<(TrustSubject & { deployed_by: string; email: string }) | undefined>()
 	let trusted = $state<boolean | undefined>(undefined)
 	untrack(() => {
 		if (!path || seedSource) {
@@ -47,7 +63,7 @@
 				if (version !== undefined && r.version !== version) {
 					throw new Error(`asked about version ${version}, answered about ${r.version}`)
 				}
-				if (!p || hasStoredAppTrust(r.viewer_email, workspace, path, p.version)) {
+				if (!p || hasStoredAppTrust(r.viewer_email, workspace, path, p)) {
 					trusted = true
 				} else {
 					prompt = { ...p, email: r.viewer_email }
@@ -61,26 +77,37 @@
 			})
 	})
 
+	let releaseRuns: (() => void) | undefined
+	const runsReleased = new Promise<void>((resolve) => (releaseRuns = resolve))
+
 	function onContinue() {
 		if (prompt && prompt.version >= 0) {
-			storeAppTrust(prompt.email, workspace, path, prompt.version)
+			storeAppTrust(prompt.email, workspace, path, prompt)
 		}
 		trusted = true
+		releaseRuns?.()
+	}
+
+	const render: TrustGateRender = {
+		get isolated() {
+			return trusted !== true
+		},
+		confirmInlineRun: () => (trusted ? Promise.resolve(true) : runsReleased.then(() => true))
 	}
 </script>
 
 {#if seedSource && !seedRun}
 	<div class="p-4">
 		<MarkupApprovalGate
-			title="This app has not run yet"
-			approveLabel="Run this app"
+			title="Create an app from {seedSource}"
+			approveLabel="Open in the editor"
 			onApprove={() => (seedRun = true)}
 		>
 			{#snippet message()}
 				<p>
-					This app was loaded from {seedSource}. Running it evaluates its expressions, starts its
-					frontend scripts and previews its runnables in this page, with your session. Run it only
-					if you trust where it comes from.
+					This opens a new, unsaved app with the content of {seedSource}. In the editor its
+					expressions, frontend scripts and runnable previews run in this page with your session, so
+					open it only if you trust where it comes from.
 				</p>
 			{/snippet}
 		</MarkupApprovalGate>
@@ -89,8 +116,28 @@
 	<div class="flex h-full w-full items-center justify-center">
 		<Loader2 class="animate-spin" />
 	</div>
+{:else if isolatable}
+	<!-- One tree whether trusted or not: running it with the viewer's access must not lose
+	     what they did in the editor meanwhile. -->
+	<div class="flex h-full w-full flex-col">
+		{#if !trusted && prompt}
+			<Alert
+				type="info"
+				size="xs"
+				notRounded
+				title="Preview isolated: deployed by {prompt.deployed_by}"
+				actions={[{ label: 'Run with your access', onClick: onContinue }]}
+			>
+				It can't act as you, and its backend runs wait until you choose to run it with your access.
+				You won't be asked again about what {prompt.deployed_by} deploys here.
+			</Alert>
+		{/if}
+		<div class="min-h-0 flex-1">
+			{@render children(render)}
+		</div>
+	</div>
 {:else if trusted}
-	{@render children()}
+	{@render children(render)}
 {:else if prompt}
 	<AppTrustPrompt deployedBy={prompt.deployed_by} {onContinue} />
 {/if}

@@ -17275,16 +17275,27 @@ paths:
                     type: object
                     description: >
                       Set when the caller did not deploy the app's live version.
-                      The answer is remembered per version, shared with the viewer's
+                      The answer is remembered per deployer, shared with the viewer's
                       prompt.
                     properties:
                       version:
                         type: integer
                       deployed_by:
                         type: string
+                      deployer_key:
+                        type: string
+                        description: >
+                          The deploying member's account, which a reused username
+                          never repeats. Absent when that account is gone or disabled.
+                      works_isolated:
+                        type: boolean
+                        description: >
+                          The app's code shows no use of what only the page's origin
+                          gives, so it is opened isolated without asking.
                     required:
                       - version
                       - deployed_by
+                      - works_isolated
                   version:
                     type: integer
                     description: The version this answer is about.
@@ -41520,12 +41531,24 @@ components:
           properties:
             version:
               type: integer
-              description: The live app version; an answer is remembered per version.
+              description: The live app version.
             deployed_by:
               type: string
+            deployer_key:
+              type: string
+              description: >
+                The deploying member's account, which a reused username never
+                repeats; an answer is remembered under it. Absent when that account
+                is gone or disabled, and the answer is then kept for this version.
+            works_isolated:
+              type: boolean
+              description: >
+                The app's code shows no use of what only the page's origin gives:
+                the viewer opens it isolated without asking.
           required:
             - version
             - deployed_by
+            - works_isolated
         trust_version:
           type: integer
           nullable: true

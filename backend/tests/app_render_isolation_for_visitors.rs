@@ -225,6 +225,11 @@ async fn reused_username_is_not_the_deployer(db: Pool<Postgres>) -> anyhow::Resu
     assert_eq!(resp.status(), 200, "{}", resp.text().await?);
     let trust: serde_json::Value = resp.json().await?;
     assert_eq!(trust["trust_prompt"]["deployed_by"], "test-user", "{trust}");
+    // An answer about the account that deployed must not cover the one holding its name now.
+    assert!(
+        trust["trust_prompt"].get("deployer_key").is_none(),
+        "{trust}"
+    );
     assert_eq!(trust["viewer_isolates"], false, "{trust}");
     Ok(())
 }

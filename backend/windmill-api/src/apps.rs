@@ -2116,27 +2116,36 @@ async fn version_trust(
     authed: &ApiAuthed,
     version: Option<i64>,
 ) -> Result<VersionTrust> {
-    let row: Option<(i64, String, bool)> = sqlx::query_as(
-        "SELECT av.id, av.created_by, EXISTS (
-                SELECT 1 FROM usr u
-                WHERE u.workspace_id = a.workspace_id AND u.username = av.created_by
-                    AND u.email = $3 AND NOT u.disabled AND u.created_at <= av.created_at
-            ) FROM app a
+    // The deployer is the account that held `created_by` when the version was deployed: a
+    // name reused since then, or a disabled account, never counts.
+    let row: Option<(i64, String, Option<String>, Option<String>, String)> = sqlx::query_as(
+        "SELECT av.id, av.created_by, u.email,
+                u.username || ':' || (extract(epoch FROM u.created_at) * 1000000)::bigint,
+                av.value::text
+            FROM app a
             JOIN app_version av ON av.app_id = a.id
-                AND av.id = COALESCE($4, a.versions[array_upper(a.versions, 1)])
+                AND av.id = COALESCE($3, a.versions[array_upper(a.versions, 1)])
+            LEFT JOIN usr u ON u.workspace_id = a.workspace_id AND u.username = av.created_by
+                AND NOT u.disabled AND u.created_at <= av.created_at
             WHERE a.workspace_id = $1 AND a.path = $2",
     )
     .bind(w_id)
     .bind(app_path)
-    .bind(&authed.email)
     .bind(version)
     .fetch_optional(db)
     .await?;
     Ok(match row {
         None => VersionTrust::default(),
-        Some((version, deployed_by, deployed_by_viewer)) => VersionTrust {
+        Some((version, deployed_by, deployer_email, deployer_key, value)) => VersionTrust {
             version: Some(version),
-            prompt: (!deployed_by_viewer).then(|| TrustPrompt { version, deployed_by }),
+            prompt: (deployer_email.as_deref() != Some(authed.email.as_str())).then(|| {
+                TrustPrompt {
+                    version,
+                    deployed_by,
+                    deployer_key,
+                    works_isolated: !may_need_main_origin(&value),
+                }
+            }),
         },
     })
 }
@@ -2323,10 +2332,29 @@ pub struct EmbedTokenResponse {
 
 #[derive(Serialize)]
 pub struct TrustPrompt {
-    /// The live app version. A viewer's answer is remembered per version, so any
-    /// redeploy asks again.
     pub version: i64,
     pub deployed_by: String,
+    /// The deploying member's account: their username and when that account joined the
+    /// workspace, which a username given to someone else later never repeats. A viewer's
+    /// answer is remembered under it, so it covers what that member deploys next. Absent when
+    /// the account that deployed the version is gone or disabled: the answer is then kept for
+    /// this version only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployer_key: Option<String>,
+    /// The app's code shows no use of what only the page's origin gives (its cookies,
+    /// storage, address or API): the viewer then opens it isolated without asking.
+    pub works_isolated: bool,
+}
+
+/// Whether an app's code, as deployed, may use what an isolated render takes away. A
+/// conservative scan of its value: a match only means it is asked about rather than isolated.
+fn may_need_main_origin(value: &str) -> bool {
+    lazy_static::lazy_static! {
+        static ref MAIN_ORIGIN: regex::Regex = regex::Regex::new(
+            r"(?i)document\.cookie|localstorage|sessionstorage|indexeddb|\b(top|parent|opener)\s*\.\s*(location|document|window|postmessage)|window\s*\.\s*(top|parent|opener)\b|/api/|customcomponent"
+        ).unwrap();
+    }
+    MAIN_ORIGIN.is_match(value)
 }
 
 /// Mint a short-lived, narrowly-scoped embed token for `app_path` when a caller

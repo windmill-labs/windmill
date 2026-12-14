@@ -63,8 +63,7 @@
 			viewerIsolates = trust.viewer_isolates
 			const sameVersion = version !== undefined && trust.version === version
 			renderTrusted =
-				sameVersion &&
-				(!prompt || hasStoredAppTrust(trust.viewer_email, workspace, path, prompt.version))
+				sameVersion && (!prompt || hasStoredAppTrust(trust.viewer_email, workspace, path, prompt))
 			trustPrompt =
 				sameVersion && prompt && !renderTrusted
 					? { ...prompt, email: trust.viewer_email }
@@ -204,7 +203,7 @@
 			deployedBy={trustPrompt.deployed_by}
 			onContinue={() => {
 				if (!trustPrompt) return
-				storeAppTrust(trustPrompt.email, workspace, path, trustPrompt.version)
+				storeAppTrust(trustPrompt.email, workspace, path, trustPrompt)
 				trustPrompt = undefined
 				renderTrusted = true
 			}}

@@ -29,7 +29,7 @@
 			<p class="text-sm text-secondary">
 				This app isn't isolated, so it can act as you. Its current version was deployed by <span
 					class="font-medium text-primary">{deployedBy}</span
-				>. Continue if you trust them.
+				>. Continue if you trust them: you won't be asked again about what they deploy here.
 			</p>
 			{#if onIsolate}
 				<p class="text-xs text-tertiary">

@@ -87,7 +87,12 @@
 		sdk_scopes?: string[] | null
 		viewer_email?: string | null
 		moved_to?: string | null
-		trust_prompt?: { version: number; deployed_by: string } | null
+		trust_prompt?: {
+			version: number
+			deployed_by: string
+			deployer_key?: string
+			works_isolated?: boolean
+		} | null
 		trust_version?: number | null
 	}
 
@@ -354,15 +359,16 @@
 	const MAX_MODE_CHANGE_RESTARTS = 3
 
 	// Trust prompt: shown before an app runs with the viewer's session, when someone else
-	// deployed its live version. "Continue" is remembered per version; "Open isolated" is
-	// not, so reloading asks again and is the way back to the unsandboxed render.
-	let trustPrompt: { version: number; deployed_by: string } | undefined = $state(undefined)
+	// deployed its live version and its code may need the page's origin; an app that shows no
+	// such need opens isolated without asking. "Continue" is remembered per deployer; "Open
+	// isolated" is not, so reloading asks again and is the way back to the unsandboxed render.
+	let trustPrompt: NonNullable<EmbedToken['trust_prompt']> | undefined = $state(undefined)
 	// `<viewer email>:<version>`: a sign-in as someone else through this frame must not
 	// inherit the previous viewer's answer.
 	let trusted: string | undefined = $state(undefined)
 	let isolated = false
-	function hasStoredTrust(version: number): boolean {
-		return hasStoredAppTrust(viewerEmail, workspaceId ?? '', appPath ?? '', version)
+	function hasStoredTrust(prompt: NonNullable<EmbedToken['trust_prompt']>): boolean {
+		return hasStoredAppTrust(viewerEmail, workspaceId ?? '', appPath ?? '', prompt)
 	}
 	setContext(APP_TRUSTED_CONTEXT_KEY, {
 		get value() {
@@ -469,8 +475,12 @@
 			trustPrompt = resp.trust_prompt ?? undefined
 			trustVersion = resp.trust_version ?? undefined
 			const answer = trustPrompt ? `${viewerEmail}:${trustPrompt.version}` : undefined
-			if (trustPrompt && trusted !== answer && !hasStoredTrust(trustPrompt.version)) {
+			if (trustPrompt && trusted !== answer && !hasStoredTrust(trustPrompt)) {
 				trusted = undefined
+				if (trustPrompt.works_isolated && !isolated) {
+					isolated = true
+					return initEmbedder()
+				}
 				status = 'trustPrompt'
 				return
 			}
@@ -597,7 +607,7 @@
 	function onTrustContinue() {
 		if (!trustPrompt) return
 		trusted = `${viewerEmail}:${trustPrompt.version}`
-		storeAppTrust(viewerEmail, workspaceId ?? '', appPath ?? '', trustPrompt.version)
+		storeAppTrust(viewerEmail, workspaceId ?? '', appPath ?? '', trustPrompt)
 		initEmbedder()
 	}
 
