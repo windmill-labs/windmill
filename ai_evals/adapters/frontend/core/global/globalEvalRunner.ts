@@ -61,7 +61,7 @@ import {
   type BenchmarkWorkspaceRunnables,
 } from "../../mockBackend";
 import { createRealWorkspace } from "./realWorkspace";
-import { runEval } from "../shared";
+import { runEval } from "../shared/baseEvalRunner";
 import type { TokenUsage, ToolCallDetail } from "../shared/types";
 
 const MUTATING_GLOBAL_TOOLS = new Set([

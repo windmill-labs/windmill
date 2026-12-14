@@ -177,7 +177,7 @@ async function loadDatatables(fixturePath: string): Promise<DataTableSchema[]> {
  * @param fixturePath - Path to the fixture directory
  * @returns the fixture's frontend files, backend runnables and datatables
  */
-async function loadAppFixture(fixturePath: string): Promise<AppFilesState> {
+export async function loadAppFixture(fixturePath: string): Promise<AppFilesState> {
   // @ts-ignore - Node.js path
   const { join } = await import("path");
 
@@ -186,20 +186,4 @@ async function loadAppFixture(fixturePath: string): Promise<AppFilesState> {
   const datatables = await loadDatatables(fixturePath);
 
   return { frontend, backend, datatables };
-}
-
-/**
- * Loads an app fixture and returns the separate frontend and backend objects.
- */
-export async function loadAppFixtureForEval(fixturePath: string): Promise<{
-  initialFrontend: Record<string, string>;
-  initialBackend: AppFilesState["backend"];
-  initialDatatables: DataTableSchema[];
-}> {
-  const { frontend, backend, datatables } = await loadAppFixture(fixturePath);
-  return {
-    initialFrontend: frontend,
-    initialBackend: backend,
-    initialDatatables: datatables,
-  };
 }
