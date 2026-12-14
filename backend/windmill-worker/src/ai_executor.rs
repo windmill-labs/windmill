@@ -2728,10 +2728,7 @@ pub async fn run_agent(
                             Err(e) => {
                                 let status = resp.status();
                                 let headers = resp.headers().clone();
-                                let text = resp
-                                    .text()
-                                    .await
-                                    .unwrap_or_else(|_| "<failed to read body>".to_string());
+                                let text = windmill_ai::retry::read_error_body(resp).await;
 
                                 // Common error patterns: 400 Bad Request with mentions of stream_options or include_usage
                                 let rejects_usage_tracking = include_usage

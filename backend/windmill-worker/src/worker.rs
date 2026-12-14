@@ -5222,7 +5222,99 @@ impl Drop for RunningJobMasks {
     }
 }
 
+/// Message of a caught panic payload.
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_string())
+}
+
+/// Runs one job. A panic while handling it is returned as the job's error, so the caller
+/// fails that job and the worker task keeps pulling: a panic escaping a worker task ends the
+/// whole process, and the job would then be restarted as a zombie and panic again.
 pub async fn handle_queued_job(
+    job: Arc<MiniPulledJob>,
+    raw_code: Option<String>,
+    raw_lock: Option<String>,
+    raw_flow: Option<Json<Box<RawValue>>>,
+    parent_runnable_path: Option<String>,
+    conn: &Connection,
+    client: &AuthedClient,
+    hostname: &str,
+    worker_name: &str,
+    worker_dir: &str,
+    job_dir: &str,
+    same_worker_tx: Option<SameWorkerSender>,
+    base_internal_url: &str,
+    job_completed_tx: JobCompletedSender,
+    occupancy_metrics: &mut OccupancyMetrics,
+    killpill_rx: &mut tokio::sync::broadcast::Receiver<()>,
+    precomputed_agent_info: Option<PrecomputedAgentInfo>,
+    flow_runners: Option<Arc<FlowRunners>>,
+    #[cfg(feature = "benchmark")] bench: &mut BenchmarkIter,
+) -> windmill_common::error::Result<JobOutcome> {
+    let job_id = job.id;
+    let fut = Box::pin(handle_queued_job_inner(
+        job,
+        raw_code,
+        raw_lock,
+        raw_flow,
+        parent_runnable_path,
+        conn,
+        client,
+        hostname,
+        worker_name,
+        worker_dir,
+        job_dir,
+        same_worker_tx,
+        base_internal_url,
+        job_completed_tx,
+        occupancy_metrics,
+        killpill_rx,
+        precomputed_agent_info,
+        flow_runners,
+        #[cfg(feature = "benchmark")]
+        bench,
+    ));
+    catch_job_panic(job_id, fut).await
+}
+
+async fn catch_job_panic<T>(
+    job_id: Uuid,
+    fut: impl std::future::Future<Output = windmill_common::error::Result<T>>,
+) -> windmill_common::error::Result<T> {
+    use futures::FutureExt;
+    match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+        Ok(result) => result,
+        Err(payload) => {
+            let msg = panic_message(payload.as_ref());
+            tracing::error!(job_id = %job_id, "worker panicked while handling job {job_id}: {msg}");
+            Err(Error::InternalErr(format!(
+                "The worker hit an internal error while handling this job: {msg}"
+            )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod job_panic_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panicking_job_is_its_own_error() {
+        let id = Uuid::new_v4();
+        let failed = catch_job_panic::<()>(id, async { panic!("index out of range") }).await;
+        match failed {
+            Err(Error::InternalErr(msg)) => assert!(msg.contains("index out of range"), "{msg}"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(catch_job_panic(id, async { Ok(7) }).await.unwrap(), 7);
+    }
+}
+
+async fn handle_queued_job_inner(
     job: Arc<MiniPulledJob>,
     raw_code: Option<String>,
     raw_lock: Option<String>,

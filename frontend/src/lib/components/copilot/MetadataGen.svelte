@@ -266,6 +266,8 @@ Generate a tool name for the script below:
 	use:triggerableByAI={{
 		id: aiId,
 		description: aiDescription,
+		// Fills a field of a form the user still saves themselves: no card, as for navigation.
+		navigation: true,
 		callback: (value) => {
 			if (value) {
 				content = value

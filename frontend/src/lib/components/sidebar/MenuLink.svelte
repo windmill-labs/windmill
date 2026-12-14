@@ -81,7 +81,8 @@
 				description: aiDescription,
 				callback: () => {
 					goto(href)
-				}
+				},
+				navigation: true
 			}}
 			{onclick}
 			class={twMerge(

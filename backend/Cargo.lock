@@ -17030,6 +17030,7 @@ dependencies = [
 name = "windmill-parser"
 version = "1.908.1"
 dependencies = [
+ "chrono",
  "convert_case 0.6.0",
  "serde",
  "serde_json",
@@ -17369,6 +17370,7 @@ dependencies = [
  "v8",
  "winapi",
  "windmill-common",
+ "windmill-parser",
  "windmill-parser-ts",
  "windmill-queue",
 ]

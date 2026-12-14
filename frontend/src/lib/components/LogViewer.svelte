@@ -161,7 +161,20 @@
 		const startOfPath = position + prefix.length
 		const endOfLine = truncateContent.indexOf('\n', startOfPath)
 
-		return truncateContent.substring(startOfPath, endOfLine === -1 ? undefined : endOfLine)
+		const path = truncateContent.substring(startOfPath, endOfLine === -1 ? undefined : endOfLine)
+		return isOwnLogFile(path.trim()) ? path.trim() : undefined
+	}
+
+	// The marker line is ordinary log text, which the job itself can print: only a file of this
+	// job's own log directory is fetched.
+	function isOwnLogFile(path: string): boolean {
+		if (!jobId) return false
+		const [dir, file, ...rest] = path.split('/')
+		return (
+			rest.length === 0 &&
+			dir?.toLowerCase() === jobId.toLowerCase() &&
+			/^[\w-]+(\.[\w-]+)*\.txt$/.test(file ?? '')
+		)
 	}
 
 	function splitAtWindmillLine(

@@ -252,6 +252,20 @@ impl PartitionKind {
 }
 
 impl PartitionSpec {
+    /// Rejects a `format=` chrono cannot render: rendering an unsupported specifier fails.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(fmt) = self.format.as_deref() {
+            if chrono::format::StrftimeItems::new(fmt)
+                .any(|item| matches!(item, chrono::format::Item::Error))
+            {
+                return Err(format!(
+                    "invalid `format` in the `partitioned` annotation: {fmt}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Effective identity format for a TIME partition: the explicit `format=`
     /// override, else the per-grain default. `None` for `dynamic` — its
     /// identity is a caller-supplied key, not a formatted instant, so there is
@@ -2377,6 +2391,18 @@ mod pipeline_annotation_tests {
         assert_eq!(p.tz.as_deref(), Some("UTC"));
         assert_eq!(p.format.as_deref(), Some("YYYY-MM-DD"));
         assert_eq!(p.start.as_deref(), Some("2024-01-01"));
+    }
+
+    #[test]
+    fn partitioned_format_must_render() {
+        let spec = |fmt: &str| {
+            parse_pipeline_annotations(&format!("// partitioned daily format=\"{fmt}\""))
+                .partition
+                .expect("partition")
+        };
+        assert!(spec("%Y-%m-%d").validate().is_ok());
+        assert!(spec("%Q").validate().is_err());
+        assert!(spec("%Y-%").validate().is_err());
     }
 
     #[test]

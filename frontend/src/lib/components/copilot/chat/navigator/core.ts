@@ -158,6 +158,7 @@ function getTriggerableComponents(): string {
 				ID: "${id}"
 				Description: ${component.description}
 				Triggerable: ${component.onTrigger ? 'Yes' : 'No'}
+				Kind: ${component.navigation ? 'navigation' : 'action (the user confirms it first)'}
 				\n`
 		})
 
@@ -226,16 +227,46 @@ async function getAvailableResources(args: { resource_type: string }): Promise<s
 	return JSON.stringify(resources)
 }
 
+/** The registered description of the component `id` names, when triggering it acts rather than
+ * navigates: the card shows that, never the model's own account of the click. */
+export function actionToConfirm(id: unknown): string | undefined {
+	const component = typeof id === 'string' ? triggerablesByAi[id] : undefined
+	return component && !component.navigation ? component.description : undefined
+}
+
+const confirmedDescriptions = new Map<string, string>()
+
 const triggerComponentTool: Tool<{}> = {
 	def: EXECUTE_COMMAND_TOOL,
+	requiresConfirmation: ({ args }) => actionToConfirm(args?.id) !== undefined,
+	confirmationMessage: (args) => `Click "${truncate(actionToConfirm(args?.id) ?? String(args?.id))}"`,
+	onConfirmationRequested: ({ args, toolId }) => {
+		const description = actionToConfirm(args?.id)
+		if (description !== undefined) confirmedDescriptions.set(toolId, description)
+	},
 	fn: async ({ args, toolId, toolCallbacks }) => {
+		const confirmed = confirmedDescriptions.get(toolId)
+		confirmedDescriptions.delete(toolId)
+		const current = actionToConfirm(args?.id)
+		// The page may have changed while the card waited: only the component the user saw runs.
+		if (confirmed !== undefined && current !== confirmed) {
+			const refused = `The component ${args?.id} changed before it was triggered; scan the page again.`
+			toolCallbacks.setToolStatus(toolId, { content: refused, error: refused })
+			return refused
+		}
 		toolCallbacks.setToolStatus(toolId, { content: 'Triggering component...' })
 		const result = triggerComponent(args)
+		const description = typeof args?.id === 'string' ? triggerablesByAi[args.id]?.description : undefined
 		toolCallbacks.setToolStatus(toolId, {
-			content: args.actionTaken.charAt(0).toUpperCase() + args.actionTaken.slice(1)
+			content: description ? `Triggered "${truncate(description)}"` : result
 		})
 		return result
 	}
+}
+
+function truncate(text: string): string {
+	const line = text.split('\n')[0]
+	return line.length > 120 ? `${line.slice(0, 119)}…` : line
 }
 
 const getTriggerableComponentsTool: Tool<{}> = {
@@ -304,7 +335,7 @@ export function prepareNavigatorSystemMessage(
 
 	// If there's a custom prompt, append it to the system prompt
 	if (customPrompt?.trim()) {
-		content = `${content}\n\nUSER GIVEN INSTRUCTIONS:\n${customPrompt.trim()}`
+		content = `${content}\n\n${customPrompt.trim()}`
 	}
 
 	return {
