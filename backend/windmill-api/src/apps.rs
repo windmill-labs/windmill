@@ -1163,6 +1163,8 @@ fn raw_app_wrapper_html(secret: &str) -> String {
   if (window.origin === 'null') (function () {
     var Orig = window.Worker;
     if (typeof Orig !== 'function') return;
+    var codeUrls = new WeakMap();
+    var loaded = 'wm-worker-loaded-' + Math.random().toString(36).slice(2);
     var fixOrigin = 'try{Object.defineProperty(Object.getPrototypeOf(self.location),"origin",' +
       '{configurable:true,get:function(){return ' + JSON.stringify(location.origin) + ';}});}catch(_){}\n';
     function readBlob(url) {
@@ -1189,15 +1191,28 @@ fn raw_app_wrapper_html(secret: &str) -> String {
         // The code runs untouched in a script of its own, so its directive prologue holds.
         var codeUrl = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
         var preludeUrl = URL.createObjectURL(new Blob([fixOrigin +
-          '(function(b,c){var i=self.importScripts;self.importScripts=function(){return i.apply(self,' +
-          'Array.prototype.map.call(arguments,function(u){return new URL(u,b).href;}));};i.call(self,c);})(' +
-          JSON.stringify(document.baseURI) + ',' + JSON.stringify(codeUrl) + ');'], { type: 'text/javascript' }));
+          '(function(b,c,l){var i=self.importScripts,p=self.postMessage;self.importScripts=function(){' +
+          'return i.apply(self,Array.prototype.map.call(arguments,function(u){return new URL(u,b).href;}));};' +
+          'try{i.call(self,c);}finally{p.call(self,l);}})(' + JSON.stringify(document.baseURI) + ',' +
+          JSON.stringify(codeUrl) + ',' + JSON.stringify(loaded) + ');'], { type: 'text/javascript' }));
         super(preludeUrl, opts);
         URL.revokeObjectURL(preludeUrl);
-        // The worker loads the code before it can post anything.
-        var done = function () { URL.revokeObjectURL(codeUrl); };
-        this.addEventListener('message', done, { once: true });
-        this.addEventListener('error', done, { once: true });
+        // Only the page can revoke the code's blob (Chromium and WebKit ignore a worker's revoke).
+        // Added before any listener of the app's, so the app never sees the signal.
+        codeUrls.set(this, codeUrl);
+        var w = this;
+        this.addEventListener('message', function onLoaded(e) {
+          if (e.data !== loaded) return;
+          e.stopImmediatePropagation();
+          w.removeEventListener('message', onLoaded);
+          URL.revokeObjectURL(codeUrl);
+          codeUrls.delete(w);
+        });
+      }
+      terminate() {
+        var c = codeUrls.get(this);
+        if (c) URL.revokeObjectURL(c);
+        return super.terminate();
       }
     };
     try { Object.defineProperty(Shim, 'name', { value: 'Worker' }); } catch (_) {}
