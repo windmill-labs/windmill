@@ -44,6 +44,33 @@ mod ci_tests {
         }
     }
 
+    /// The tests panel of a script: each test with why it would not run, if it would not.
+    async fn ci_test_panel(
+        port: u16,
+        w: &str,
+        path: &str,
+    ) -> anyhow::Result<Vec<(String, Option<String>)>> {
+        let panel = reqwest::Client::new()
+            .get(format!(
+                "http://localhost:{port}/api/w/{w}/scripts/ci_test_results/script/{path}"
+            ))
+            .bearer_auth("SECRET_TOKEN")
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Vec<serde_json::Value>>()
+            .await?;
+        Ok(panel
+            .iter()
+            .map(|r| {
+                (
+                    r["test_script_path"].as_str().unwrap_or_default().to_string(),
+                    r["skipped_reason"].as_str().map(str::to_string),
+                )
+            })
+            .collect())
+    }
+
     /// Test 2: Deploying a script automatically triggers CI test jobs for test scripts
     /// that reference it via the `# test:` annotation.
     #[sqlx::test(fixtures("base"))]
@@ -193,6 +220,11 @@ mod ci_tests {
             "ran a test naming an item its author cannot write"
         );
         assert_eq!(runs.skipped.len(), 1);
+        let panel = ci_test_panel(port, W, admin_item).await?;
+        assert!(
+            panel[0].1.as_deref().is_some_and(|r| r.contains("Give u/test-user-2 write access")),
+            "{panel:?}"
+        );
 
         deploy(
             "SECRET_TOKEN",
@@ -270,11 +302,7 @@ mod ci_tests {
         )
         .await?
         .error_for_status()?;
-        assert!(
-            warning(&member).is_some_and(|w| w.contains("script/f/**")),
-            "{:?}",
-            warning(&member)
-        );
+        assert_eq!(warning(&member), None);
 
         let runs_as = |job_ids: Vec<uuid::Uuid>| {
             sqlx::query_scalar::<_, String>(
@@ -315,6 +343,12 @@ mod ci_tests {
                 .contains("cannot write script/f/locked/item"),
             "{:?}",
             runs.skipped
+        );
+
+        // The member's pattern does not test an item they cannot write, so the panel omits it.
+        assert_eq!(
+            ci_test_panel(port, W, "f/locked/item").await?,
+            [("u/test-user/ci_all_folders".to_string(), None)]
         );
 
         let suite = windmill_dep_map::ci_tests::trigger_all_ci_tests(&db, W).await?;

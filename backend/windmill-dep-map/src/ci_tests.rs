@@ -91,12 +91,6 @@ fn ci_test_pattern_namespace(pattern: &str) -> Option<String> {
     Some(namespace.join("/"))
 }
 
-/// A wildcard pattern that can match items of more than one user or folder, such as `f/**`,
-/// `u/*/x` or `**`.
-pub fn ci_test_pattern_spans_namespaces(pattern: &str) -> bool {
-    pattern.contains('*') && ci_test_pattern_namespace(pattern).is_none()
-}
-
 /// Whether a CI test running as `authed` may name `kind/path`: it must be able to write the
 /// item, or, for a wildcard pattern, the user or folder the pattern stays within. Read access
 /// to a folder is not enough. A pattern spanning several users or folders is accepted for
@@ -320,6 +314,15 @@ pub async fn trigger_ci_tests_for_item(
     _item_kind: &str,
 ) -> error::Result<CiTestRuns> {
     Ok(CiTestRuns::default())
+}
+
+#[cfg(not(feature = "private"))]
+pub async fn ci_test_run_skips(
+    _db: &sqlx::Pool<sqlx::Postgres>,
+    _w_id: &str,
+    _runs: Vec<(String, String, String)>,
+) -> error::Result<Vec<CiTestSkip>> {
+    Ok(vec![])
 }
 
 #[cfg(not(feature = "private"))]
