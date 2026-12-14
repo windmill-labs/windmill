@@ -34354,6 +34354,9 @@ components:
           type: boolean
         success:
           type: boolean
+        resolved:
+          type: boolean
+          description: A failed run that was marked as handled.
       required:
         - id
         - name

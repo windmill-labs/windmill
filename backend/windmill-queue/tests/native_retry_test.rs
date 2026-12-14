@@ -189,7 +189,9 @@ mod native_retry {
         root.job_token_scopes = Some(vec!["jobs:run".to_string()]);
 
         assert!(maybe_enqueue_native_script_retry(&db, &root, &None, &no_result).await?);
-        let (r1_id, ..) = retry_by_attempt(&db, root_id, 1).await.expect("retry 1 exists");
+        let (r1_id, ..) = retry_by_attempt(&db, root_id, 1)
+            .await
+            .expect("retry 1 exists");
         let scopes: Option<Vec<String>> =
             sqlx::query_scalar("SELECT job_token_scopes FROM job_perms WHERE job_id = $1")
                 .bind(r1_id)
@@ -679,6 +681,66 @@ mod native_retry {
         assert!(
             !maybe_enqueue_native_script_retry(&db, &canceled_retry, &None, &no_result).await?,
             "a canceled retry does not enqueue the next attempt"
+        );
+        Ok(())
+    }
+
+    // A restart ("restart from step") that succeeds resolves the failed run it was made from,
+    // through failed restarts in between, and stops at a run that did not fail.
+    #[sqlx::test(migrations = "../migrations", fixtures("base", "schedule_push"))]
+    async fn succeeding_restart_resolves_the_flows_it_restarted(
+        db: Pool<Postgres>,
+    ) -> anyhow::Result<()> {
+        let [canceled, a, b, c] = [(); 4].map(|_| Uuid::new_v4());
+        for (id, status, restarted_from) in [
+            (canceled, "canceled", None),
+            (a, "failure", Some(canceled)),
+            (b, "failure", Some(a)),
+            (c, "success", Some(b)),
+        ] {
+            sqlx::query(
+                "INSERT INTO v2_job (id, workspace_id, kind, runnable_path)
+                 VALUES ($1, $2, 'flow', 'f/system/flow')",
+            )
+            .bind(id)
+            .bind(WS)
+            .execute(&db)
+            .await?;
+            sqlx::query(
+                "INSERT INTO v2_job_completed (id, workspace_id, duration_ms, status, flow_status)
+                 VALUES ($1, $2, 1, $3::job_status,
+                    jsonb_build_object('restarted_from', jsonb_build_object('flow_job_id', $4::uuid)))",
+            )
+            .bind(id)
+            .bind(WS)
+            .bind(status)
+            .bind(restarted_from)
+            .execute(&db)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO job_resolution (job_id, workspace_id, note) VALUES ($1, $2, 'explained')",
+        )
+        .bind(b)
+        .bind(WS)
+        .execute(&db)
+        .await?;
+
+        let mut restart = mini(c, None, None);
+        restart.kind = JobKind::Flow;
+        windmill_queue::jobs::resolve_restarted_flows_if_succeeded(&db, &restart).await?;
+
+        let resolved: Vec<(Uuid, Option<String>)> =
+            sqlx::query_as("SELECT job_id, note FROM job_resolution ORDER BY resolved_at")
+                .fetch_all(&db)
+                .await?;
+        assert_eq!(
+            resolved,
+            vec![
+                (b, Some("explained".to_string())),
+                (a, Some(format!("Restarted as {c}"))),
+            ],
+            "both failed runs resolve, a human note is kept, the canceled run is left alone"
         );
         Ok(())
     }
