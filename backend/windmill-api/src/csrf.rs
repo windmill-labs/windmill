@@ -107,8 +107,8 @@ pub async fn run_request_guard(req: Request, next: Next) -> Response {
         .extensions()
         .get::<OriginalUri>()
         .map_or_else(|| req.uri().clone(), |o| o.0.clone());
-    if matches!(*req.method(), Method::HEAD | Method::OPTIONS)
-        || !request_site::is_job_start_path(uri.path())
+    // HEAD is answered by the GET handler, which starts the run.
+    if *req.method() == Method::OPTIONS || !request_site::is_job_start_path(uri.path())
     {
         return next.run(req).await;
     }

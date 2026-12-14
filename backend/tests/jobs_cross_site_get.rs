@@ -116,6 +116,12 @@ async fn test_cross_site_get_cannot_start_runs(db: Pool<Postgres>) -> anyhow::Re
         for (name, site, dest, mode) in [
             ("cross-site link", "cross-site", "document", "navigate"),
             (
+                "link on the instance's page",
+                "same-origin",
+                "document",
+                "navigate",
+            ),
+            (
                 "image on the instance's page",
                 "same-origin",
                 "image",

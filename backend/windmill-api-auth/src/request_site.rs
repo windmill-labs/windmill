@@ -262,7 +262,6 @@ pub fn query_token_outranks_cookie(method: &http::Method, headers: &HeaderMap, u
         && ((method == http::Method::GET
             && (intent_refusal(headers).is_some() || foreign_request(headers, uri).is_some()))
             || (is_job_start_path(uri.path())
-                && method != http::Method::HEAD
                 && method != http::Method::OPTIONS
                 && job_cookie_refusal(method, headers, uri).is_some()))
 }
