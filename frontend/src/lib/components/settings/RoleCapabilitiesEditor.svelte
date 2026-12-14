@@ -67,7 +67,7 @@
 	const effective = $derived(resolveCapabilities(base, patch, baseSetsFork))
 	const error = $derived(capabilitiesError(effective))
 
-	type BoolKey = 'code' | 'manage_schedules' | 'manage_triggers' | 'run' | 'fork'
+	type BoolKey = 'code' | 'manage_schedules' | 'manage_triggers' | 'run' | 'fork' | 'fork_data'
 	type LevelKey = 'flows' | 'apps'
 
 	function boolValue(path: string): boolean {
@@ -155,6 +155,12 @@
 			label: 'Fork the workspace',
 			description:
 				'Create forks of this workspace. Their role in the fork is this one, unless a ruleset maps it.'
+		},
+		{
+			key: 'fork_data',
+			label: 'Fork with data',
+			description:
+				'Copy the rows of data tables into their forks, not only the schema. The copy holds every row, whatever this role can read here. Data tables under roles stay schema only.'
 		}
 	]
 </script>
