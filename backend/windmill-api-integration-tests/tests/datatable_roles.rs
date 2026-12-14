@@ -2191,8 +2191,8 @@ async fn a_role_connects_only_to_the_databases_whose_data_tables_list_it(
     db: Pool<Postgres>,
 ) -> anyhow::Result<()> {
     use windmill_common::datatable_roles::{
-        converge_connect_grants, reconverge_connect_for_login, restore_datatable_login_password,
-        DatatableRoleCluster,
+        converge_connect_grants, reconverge_connect_for_login, restore_changed_login_passwords,
+        restore_datatable_login_password, DatatableRoleCluster,
     };
 
     initialize_tracing().await;
@@ -2322,6 +2322,43 @@ async fn a_role_connects_only_to_the_databases_whose_data_tables_list_it(
         assert!(!can_connect(&names[0], &dbs[1]).await?);
         assert!(can_connect(&names[0], &dbs[0]).await?);
 
+        // A read that fails, here for want of a second connection, leaves the grants as they were.
+        let starved = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_millis(500))
+            .connect_with((*db.connect_options()).clone())
+            .await?;
+        assert!(
+            converge_connect_grants(&starved, DatatableRoleCluster::Instance, &dbs[0])
+                .await
+                .is_err()
+        );
+        starved.close().await;
+        assert!(can_connect(&names[0], &dbs[0]).await?);
+
+        // Two entries under roles swapping databases take their roles with them.
+        let swap = |a: &str, b: &str| {
+            authed(
+                client().post(format!("{base}/edit_datatable_config")),
+                "SECRET_TOKEN",
+            )
+            .json(&json!({"settings": {"datatables": {
+                "a": {"database": {"resource_type": "instance", "resource_path": a}},
+                "b": {"database": {"resource_type": "instance", "resource_path": b}},
+                "a_copy": {
+                    "database": {"resource_type": "instance", "resource_path": dbs[2]},
+                    "governed_by": {"workspace_id": "test-workspace", "datatable": "a"}
+                },
+            }}}))
+            .send()
+        };
+        swap(&dbs[1], &dbs[0]).await?.error_for_status()?;
+        assert!(can_connect(&names[0], &dbs[1]).await?);
+        assert!(!can_connect(&names[0], &dbs[0]).await?);
+        swap(&dbs[0], &dbs[1]).await?.error_for_status()?;
+        assert!(can_connect(&names[0], &dbs[0]).await?);
+        assert!(!can_connect(&names[0], &dbs[1]).await?);
+
         // A login whose password no longer matches the stored one gets the stored one back, and
         // only a caller holding the stored one can make that happen.
         let stored: String = sqlx::query_scalar("SELECT pwd FROM datatable_role WHERE id = $1")
@@ -2344,8 +2381,37 @@ async fn a_role_connects_only_to_the_databases_whose_data_tables_list_it(
         let changed = verifier().await?;
         assert!(!restore_datatable_login_password(&db, &names[0], "changed-in-session").await?);
         assert_eq!(verifier().await?, changed);
+        let open = |password: &str| {
+            let options = (*db.connect_options())
+                .clone()
+                .username(&names[0])
+                .password(password)
+                .database(&dbs[0]);
+            async move { sqlx::ConnectOptions::connect(&options).await }
+        };
+        let mut before = open("changed-in-session").await?;
         assert!(restore_datatable_login_password(&db, &names[0], &stored).await?);
         assert_ne!(verifier().await?, changed);
+        assert!(sqlx::query("SELECT 1").execute(&mut before).await.is_err());
+
+        // With the stored password in place, nothing is rewritten and no session ends.
+        let restored = verifier().await?;
+        let mut after = open(&stored).await?;
+        assert!(restore_datatable_login_password(&db, &names[0], &stored).await?);
+        restore_changed_login_passwords(&db).await?;
+        assert_eq!(verifier().await?, restored);
+        sqlx::query("SELECT 1").execute(&mut after).await?;
+
+        // The periodic pass restores a login no connection is made with.
+        sqlx::query(&format!(
+            "ALTER ROLE \"{}\" PASSWORD 'changed-in-session'",
+            names[0]
+        ))
+        .execute(&db)
+        .await?;
+        restore_changed_login_passwords(&db).await?;
+        assert!(sqlx::query("SELECT 1").execute(&mut after).await.is_err());
+        open(&stored).await?;
 
         // A listed role refused `CONNECT`, as when its convergence failed, gets it on its next
         // login; a role the database's data tables do not list stays refused.

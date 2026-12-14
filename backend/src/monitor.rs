@@ -4835,6 +4835,11 @@ pub async fn monitor_db(
                     {
                         tracing::error!("Error converging data table CONNECT grants: {e}");
                     }
+                    if let Err(e) =
+                        windmill_common::datatable_roles::restore_changed_login_passwords(&db).await
+                    {
+                        tracing::error!("Error checking data table login passwords: {e}");
+                    }
                 });
             }
         }
