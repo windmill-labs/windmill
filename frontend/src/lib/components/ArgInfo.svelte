@@ -24,11 +24,19 @@
 
 	let { value, workspace = undefined }: Props = $props()
 	let effectiveWorkspace = $derived(workspace ?? $operatingWorkspace!)
-	const editRights = useEditRights(() => effectiveWorkspace)
+	// The reference the viewer shows. Rights are asked for only once one is opened: a job's args
+	// render on public pages, where looking up the viewer's role on mount is a wasted request.
+	let opened:
+		| { kind: 'resource' | 'variable'; path: string; extraPerms: Record<string, boolean> }
+		| undefined = $state()
+	const editRights = useEditRights(() => (opened ? effectiveWorkspace : undefined))
+	let editable = $derived(
+		opened && editRights.canEditItem(opened.kind, opened.path, opened.extraPerms)
+			? opened
+			: undefined
+	)
 	let jsonViewer: Drawer | undefined = $state()
 	let jsonViewerContent: any | undefined = $state()
-	// The resource or variable the viewer shows, when the user may edit it.
-	let editable: { kind: 'resource' | 'variable'; path: string } | undefined = $state()
 	// Loaded on first Edit: job args render on public run and approval pages, which must not
 	// carry the editors.
 	let ResourceEditorCmp: Component<any> | undefined = $state()
@@ -42,30 +50,24 @@
 
 	async function getResource(path: string) {
 		const workspace = effectiveWorkspace
-		editable = undefined
+		opened = undefined
 		const [content, resource] = await Promise.all([
 			ResourceService.getResourceValue({ workspace, path }),
 			ResourceService.getResource({ workspace, path }).catch(() => undefined)
 		])
 		jsonViewerContent = content
-		if (resource && editRights.canEditItem('resource', path, resource.extra_perms)) {
-			editable = { kind: 'resource', path }
-		}
+		if (resource) opened = { kind: 'resource', path, extraPerms: resource.extra_perms ?? {} }
 	}
 
 	async function getVariable(path: string) {
 		const workspace = effectiveWorkspace
-		editable = undefined
+		opened = undefined
 		const [content, variable] = await Promise.all([
 			VariableService.getVariableValue({ workspace, path }),
-			VariableService.getVariable({ workspace, path, decryptSecret: false }).catch(
-				() => undefined
-			)
+			VariableService.getVariable({ workspace, path, decryptSecret: false }).catch(() => undefined)
 		])
 		jsonViewerContent = content
-		if (variable && editRights.canEditItem('variable', path, variable.extra_perms)) {
-			editable = { kind: 'variable', path }
-		}
+		if (variable) opened = { kind: 'variable', path, extraPerms: variable.extra_perms ?? {} }
 	}
 
 	async function openEditor() {
@@ -97,12 +99,7 @@
 	<DrawerContent title="Argument Details" on:close={jsonViewer.closeDrawer}>
 		{#snippet actions()}
 			{#if editable}
-				<Button
-					onClick={openEditor}
-					variant="default"
-					unifiedSize="md"
-					startIcon={{ icon: Pen }}
-				>
+				<Button onClick={openEditor} variant="default" unifiedSize="md" startIcon={{ icon: Pen }}>
 					Edit {editable.kind}
 				</Button>
 			{/if}
@@ -161,7 +158,7 @@
 			<button
 				class="text-xs text-accent"
 				onclick={() => {
-					editable = undefined
+					opened = undefined
 					jsonViewerContent = value
 					jsonViewer?.toggleDrawer()
 				}}>See expanded</button
@@ -174,7 +171,7 @@
 			<button
 				class="text-xs absolute top-0 right-8 text-primary"
 				onclick={() => {
-					editable = undefined
+					opened = undefined
 					jsonViewerContent = value
 					jsonViewer?.toggleDrawer()
 				}}><Expand size={18} /></button
