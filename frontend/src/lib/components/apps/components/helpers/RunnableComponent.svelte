@@ -846,8 +846,10 @@
 		runnable && isRunnableByName(runnable) ? (runnable.inlineScript?.refreshOn ?? []) : []
 	)
 	$effect(() => {
+		// The form shows only the user inputs, so an input changing type changes the schema.
+		const fieldTypes = Object.values(fields ?? {}).map((field) => field.type)
 		;(autoRefresh || forceSchemaDisplay) &&
-			Object.keys(fields ?? {}).length > 0 &&
+			fieldTypes.length > 0 &&
 			untrack(() => (schemaStripped = stripSchema(fields, $stateId)))
 	})
 </script>
