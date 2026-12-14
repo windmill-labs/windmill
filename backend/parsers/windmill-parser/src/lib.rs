@@ -265,7 +265,8 @@ pub fn max_parsed_source_bytes() -> usize {
     *LIMIT.get_or_init(|| env_limit("PARSER_MAX_SOURCE_BYTES", MAX_PARSED_SOURCE_BYTES))
 }
 
-fn max_bracket_nesting() -> usize {
+/// [`MAX_BRACKET_NESTING`], raised or lowered by `PARSER_MAX_BRACKET_NESTING`.
+pub fn max_bracket_nesting() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| env_limit("PARSER_MAX_BRACKET_NESTING", MAX_BRACKET_NESTING))
 }
@@ -317,7 +318,7 @@ fn check_parser_stack(source: &str, max_stack: usize) -> Result<usize, String> {
     let estimate = parser_stack_estimate(source);
     if estimate > max_stack {
         return Err(format!(
-            "parsing the script's signature could take up to {} MiB of stack, over the limit of \
+            "parsing the script could take up to {} MiB of stack, over the limit of \
              {} MiB (raise it with the PARSER_MAX_STACK_BYTES environment variable)",
             estimate.div_ceil(1024 * 1024),
             max_stack / (1024 * 1024)

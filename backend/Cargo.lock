@@ -17369,6 +17369,7 @@ dependencies = [
  "v8",
  "winapi",
  "windmill-common",
+ "windmill-parser",
  "windmill-parser-ts",
  "windmill-queue",
 ]
