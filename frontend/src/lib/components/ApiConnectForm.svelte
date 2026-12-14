@@ -364,7 +364,7 @@
 	<SchemaForm
 		onlyMaskPassword
 		noDelete
-		collapseDeprecated
+		deprecatedLast
 		{linkedSecretCandidates}
 		bind:linkedSecrets
 		isValid

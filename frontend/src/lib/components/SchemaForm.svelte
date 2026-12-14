@@ -11,7 +11,6 @@
 	import VariablePicker from './VariablePicker.svelte'
 	import ToggleButtonGroup from './common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from './common/toggleButton-v2/ToggleButton.svelte'
-	import Toggle from './Toggle.svelte'
 	import { getResourceTypes } from './resourceTypesStore'
 	import ArgInput from './ArgInput.svelte'
 	import { createEventDispatcher, untrack } from 'svelte'
@@ -32,8 +31,8 @@
 	interface Props {
 		schema: Schema | any
 		hiddenArgs?: string[]
-		/** Puts empty `deprecated` fields behind a toggle. A field holding a value always shows. */
-		collapseDeprecated?: boolean
+		/** Lists `deprecated` fields after the others, without touching the schema's own order. */
+		deprecatedLast?: boolean
 		schemaFieldTooltip?: Record<string, string>
 		/** Per-field warning, shown on hover of a warning icon next to the field name. */
 		schemaFieldWarnings?: Record<string, string>
@@ -90,7 +89,7 @@
 	let {
 		schema = $bindable(),
 		hiddenArgs = [],
-		collapseDeprecated = false,
+		deprecatedLast = false,
 		schemaFieldTooltip = {},
 		schemaFieldWarnings = {},
 		args = $bindable(undefined),
@@ -222,27 +221,13 @@
 	}
 
 	let hidden: Record<string, boolean> = $state({})
-
-	let showDeprecated = $state(false)
-	const isEmptyArg = (k: string) => [undefined, null, ''].includes(args?.[k])
-	// Recorded once per schema, and a field leaves it for good once it holds a value: re-deriving
-	// it from `args` would hide a field the moment the user clears it.
-	let emptyDeprecated: string[] = $state([])
-	$effect.pre(() => {
-		keys
-		collapseDeprecated
-		untrack(() => {
-			emptyDeprecated = collapseDeprecated
-				? keys.filter((k) => schema?.properties?.[k]?.deprecated === true && isEmptyArg(k))
-				: []
-		})
-	})
-	$effect.pre(() => {
-		const stillEmpty = emptyDeprecated.filter(isEmptyArg)
-		if (stillEmpty.length !== emptyDeprecated.length) emptyDeprecated = stillEmpty
-	})
-	let collapsedArgs = $derived(showDeprecated ? [] : emptyDeprecated)
-	let fields = $derived(items ?? keys.map((x) => ({ id: x, value: x })))
+	const isDeprecated = (k: string) => schema?.properties?.[k]?.deprecated === true
+	let orderedKeys = $derived(
+		deprecatedLast
+			? [...keys].sort((a, b) => Number(isDeprecated(a)) - Number(isDeprecated(b)))
+			: keys
+	)
+	let fields = $derived(items ?? orderedKeys.map((x) => ({ id: x, value: x })))
 
 	function handleHiddenFields(schema: Schema | any, args: Record<string, any>) {
 		for (const x of fields) {
@@ -308,9 +293,8 @@
 		untrack(() => handleHiddenFields(schema, args ?? {}))
 	})
 	$effect.pre(() => {
-		// A field that left the schema, or was collapsed, keeps its last check here; it must not
-		// block validity.
-		isValid = keys.every((k) => collapsedArgs.includes(k) || !(k in inputCheck) || !!inputCheck[k])
+		// A field that left the schema keeps its last check here; it must not block validity.
+		isValid = keys.every((k) => !(k in inputCheck) || !!inputCheck[k])
 	})
 </script>
 
@@ -352,7 +336,7 @@
 				innerClass="w-full"
 			>
 				<!-- svelte-ignore a11y_click_events_have_key_events -->
-				{#if !hiddenArgs.includes(argName) && !collapsedArgs.includes(argName) && keys.includes(argName)}
+				{#if !hiddenArgs.includes(argName) && keys.includes(argName)}
 					{#if typeof diff[argName] === 'object' && diff[argName].oldSchema}
 						{@const formerProperty = diff[argName].oldSchema}
 						<div class="px-2">
@@ -533,13 +517,6 @@
 		<div class="text-secondary text-xs">No inputs</div>
 	{/if}
 </div>
-{#if emptyDeprecated.length > 0}
-	<Toggle
-		size="xs"
-		bind:checked={showDeprecated}
-		options={{ right: `Show deprecated fields (${emptyDeprecated.length})` }}
-	/>
-{/if}
 {#if !noVariablePicker}
 	<VariablePicker
 		bind:itemPicker
