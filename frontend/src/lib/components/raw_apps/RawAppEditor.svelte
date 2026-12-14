@@ -2084,17 +2084,25 @@ addEventListener('message', function (e) {
 		// one-shot bundle of the current files answers with exactly one result or error.
 		if (!lastBuild?.js && opWorkspace) {
 			sendUserToast('Building the app before deploying…')
-			// Returned with the bundle so the deploy stores the source it was built from: an
-			// edit made during the build reaches `files` before the deploy reads them.
-			const bundledFiles = $state.snapshot(files)
+			// Returned with the bundle so the deploy stores the source it was built from. The
+			// editor stays editable during the build, and the code editor reports an edit a few
+			// hundred ms late, so files that changed meanwhile are bundled again: the reload after
+			// a deploy would otherwise drop those edits.
 			try {
-				const bundle = await bundleRawAppDraft({
-					workspace: opWorkspace,
-					files: bundledFiles,
-					sharedUiFiles: sharedUiLoaded ? $state.snapshot(sharedUiFiles) : undefined,
-					bundlerType
-				})
-				return { ...bundle, files: bundledFiles }
+				let bundledFiles = $state.snapshot(files)
+				for (let attempt = 0; ; attempt++) {
+					const bundle = await bundleRawAppDraft({
+						workspace: opWorkspace,
+						files: bundledFiles,
+						sharedUiFiles: sharedUiLoaded ? $state.snapshot(sharedUiFiles) : undefined,
+						bundlerType
+					})
+					const current = $state.snapshot(files)
+					if (attempt >= 2 || JSON.stringify(current) === JSON.stringify(bundledFiles)) {
+						return { ...bundle, files: bundledFiles }
+					}
+					bundledFiles = current
+				}
 			} catch (e) {
 				throw new Error(
 					`The app build failed, so there is nothing to deploy:\n${e instanceof Error ? e.message : String(e)}`
