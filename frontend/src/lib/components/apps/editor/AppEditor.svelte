@@ -204,6 +204,9 @@
 	const panzoomActive = writable(false)
 
 	summaryStore.subscribe((s) => {
+		// The preview builds its own `ctx` from `context`, which would otherwise keep the summary
+		// the editor was opened with.
+		context.summary = s
 		$worldStore?.outputsById['ctx'].summary.set(s)
 	})
 
