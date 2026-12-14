@@ -929,9 +929,11 @@ export const svelte5Template = {
 	'/index.ts': indexSvelte,
 	'/App.svelte': appSvelte,
 	'/index.css': indexCss,
+	// Exact: the UI builder compiles with its own bundled svelte (5.56.8), and a newer
+	// runtime (5.59+) cannot run that output, so the app renders blank.
 	'/package.json': `{
     "dependencies": {
-        "svelte": "^5.56.8"
+        "svelte": "5.56.8"
     }
 }`
 }

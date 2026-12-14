@@ -67,7 +67,7 @@ async fn read_all<R: tokio::io::AsyncRead + Unpin>(pipe: Option<&mut R>) -> io::
 
 /// The process group a child was spawned at the head of (its pgid is its pid).
 /// Dropping it kills whatever is left in the group and, as PID 1, reaps it.
-struct ProcessGroup(Option<u32>);
+struct ProcessGroup(#[cfg_attr(not(unix), allow(dead_code))] Option<u32>);
 
 impl ProcessGroup {
     fn kill(&self) {

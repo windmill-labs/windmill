@@ -5378,12 +5378,8 @@ pub async fn handle_queued_job(
 
     if let Some(db) = conn.as_sql() {
         if let Some(cached_res_path) = cached_res_path.as_ref() {
-            let cached_result_maybe = get_cached_resource_value_if_valid(
-                db,
-                &client,
-                &job.workspace_id,
-                &cached_res_path,
-            )
+            let cached_result_maybe =
+                get_cached_resource_value_if_valid(db, &job.workspace_id, &cached_res_path)
             .warn_after_seconds(5)
             .await;
             if let Some(result) = cached_result_maybe {
