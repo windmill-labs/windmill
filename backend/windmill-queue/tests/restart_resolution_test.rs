@@ -4,41 +4,10 @@
 use sqlx::{Pool, Postgres};
 use uuid::Uuid;
 
-use windmill_common::jobs::JobKind;
-use windmill_common::users::username_to_permissioned_as;
-use windmill_queue::jobs::{resolve_restarted_flows_if_succeeded, MiniCompletedJob};
+use windmill_queue::jobs::resolve_restarted_flows_if_succeeded;
 
 const WS: &str = "test-workspace";
 const FLOW: &str = "f/system/flow";
-
-fn restart(id: Uuid, kind: JobKind) -> MiniCompletedJob {
-    MiniCompletedJob {
-        id,
-        workspace_id: WS.to_string(),
-        runnable_id: None,
-        scheduled_for: chrono::Utc::now(),
-        parent_job: None,
-        flow_innermost_root_job: None,
-        runnable_path: Some(FLOW.to_string()),
-        kind,
-        started_at: Some(chrono::Utc::now()),
-        permissioned_as: username_to_permissioned_as("test-user"),
-        created_by: "test-user".to_string(),
-        script_lang: None,
-        permissioned_as_email: "test@windmill.dev".to_string(),
-        flow_step_id: None,
-        trigger_kind: None,
-        trigger: None,
-        priority: None,
-        concurrent_limit: None,
-        tag: "flow".to_string(),
-        cache_ttl: None,
-        cache_ignore_s3_path: None,
-        runnable_settings_handle: None,
-        build_binary_only: false,
-        job_token_scopes: None,
-    }
-}
 
 async fn seed(db: &Pool<Postgres>, id: Uuid, kind: &str, status: &str, from: Option<Uuid>) {
     sqlx::query(
@@ -73,33 +42,33 @@ async fn resolutions(db: &Pool<Postgres>) -> Vec<(Uuid, Option<String>)> {
         .unwrap()
 }
 
-// The walk goes back through failed restarts, keeps a human's note, and stops at a run that
-// did not fail.
+// The walk goes back through failed restarts, each named after its own restart, keeps a
+// human's note, and stops at a run that did not fail.
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
 async fn succeeding_restart_resolves_the_flows_it_restarted(db: Pool<Postgres>) {
-    let [canceled, a, b, c] = [(); 4].map(|_| Uuid::new_v4());
+    let [canceled, a, b, c, d] = [(); 5].map(|_| Uuid::new_v4());
     seed(&db, canceled, "flow", "canceled", None).await;
     seed(&db, a, "flow", "failure", Some(canceled)).await;
     seed(&db, b, "flow", "failure", Some(a)).await;
-    seed(&db, c, "flow", "success", Some(b)).await;
+    seed(&db, c, "flow", "failure", Some(b)).await;
+    seed(&db, d, "flow", "success", Some(c)).await;
     sqlx::query(
         "INSERT INTO job_resolution (job_id, workspace_id, note) VALUES ($1, $2, 'explained')",
     )
-    .bind(b)
+    .bind(c)
     .bind(WS)
     .execute(&db)
     .await
     .unwrap();
 
-    resolve_restarted_flows_if_succeeded(&db, &restart(c, JobKind::Flow))
-        .await
-        .unwrap();
+    resolve_restarted_flows_if_succeeded(&db, d).await.unwrap();
 
     assert_eq!(
         resolutions(&db).await,
         vec![
-            (b, Some("explained".to_string())),
-            (a, Some(format!("Restarted as {c}"))),
+            (c, Some("explained".to_string())),
+            (b, Some(format!("Restarted as {c}"))),
+            (a, Some(format!("Restarted as {b}"))),
         ],
     );
 }
@@ -112,7 +81,7 @@ async fn preview_restart_does_not_resolve_a_deployed_run(db: Pool<Postgres>) {
     seed(&db, deployed, "flow", "failure", None).await;
     seed(&db, preview, "flowpreview", "success", Some(deployed)).await;
 
-    resolve_restarted_flows_if_succeeded(&db, &restart(preview, JobKind::FlowPreview))
+    resolve_restarted_flows_if_succeeded(&db, preview)
         .await
         .unwrap();
 

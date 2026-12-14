@@ -1605,7 +1605,7 @@ pub async fn add_completed_job<T: Serialize + Send + Sync + ValidableJson>(
         && !completed_job.is_flow_step()
         && matches!(completed_job.kind, JobKind::Flow | JobKind::FlowPreview)
     {
-        if let Err(e) = resolve_restarted_flows_if_succeeded(db, completed_job).await {
+        if let Err(e) = resolve_restarted_flows_if_succeeded(db, completed_job.id).await {
             tracing::error!(
                 "Error auto-resolving the flows restarted as {}: {e:#}",
                 completed_job.id
@@ -2484,19 +2484,30 @@ const MAX_RESTART_CHAIN: usize = 20;
 /// `flow_status.restarted_from` back until a run that did not fail. One primary-key lookup per
 /// hop rather than a recursive CTE, whose plan could scan every failure of the instance.
 /// `DO NOTHING` keeps a resolution someone already explained.
+///
+/// It writes through a privileged pool, so it takes only the id of a completed job and reads
+/// everything that decides what to resolve (status, workspace, kind, path) from the database:
+/// any caller may pass any id, and a job that is not a successful top-level flow resolves nothing.
 pub async fn resolve_restarted_flows_if_succeeded(
     db: &Pool<Postgres>,
-    completed_job: &MiniCompletedJob,
+    job_id: Uuid,
 ) -> Result<(), Error> {
-    let mut source = sqlx::query_scalar!(
-        "SELECT (flow_status->'restarted_from'->>'flow_job_id')::uuid
-            FROM v2_job_completed WHERE id = $1 AND status = 'success'",
-        completed_job.id,
+    let Some(restart) = sqlx::query!(
+        "SELECT (c.flow_status->'restarted_from'->>'flow_job_id')::uuid AS restarted_from,
+                c.workspace_id, j.kind AS \"kind: JobKind\", j.runnable_path
+            FROM v2_job_completed c
+            JOIN v2_job j ON j.id = c.id
+            WHERE c.id = $1 AND c.status = 'success' AND j.flow_step_id IS NULL
+                AND j.kind IN ('flow', 'flowpreview')",
+        job_id,
     )
     .fetch_optional(db)
     .await?
-    .flatten();
-    let note = format!("Restarted as {}", completed_job.id);
+    else {
+        return Ok(());
+    };
+    let mut restarted_as = job_id;
+    let mut source = restart.restarted_from;
     for _ in 0..MAX_RESTART_CHAIN {
         let Some(id) = source else { break };
         // Resolution is a top-level triage state, as in `resolve_completed_jobs`. The same kind
@@ -2519,14 +2530,15 @@ pub async fn resolve_restarted_flows_if_succeeded(
             )
             SELECT restarted_from FROM failed",
             id,
-            &completed_job.workspace_id,
-            &note,
-            completed_job.kind as JobKind,
-            completed_job.runnable_path.as_deref(),
+            &restart.workspace_id,
+            format!("Restarted as {restarted_as}"),
+            restart.kind.clone() as JobKind,
+            restart.runnable_path.as_deref(),
         )
         .fetch_optional(db)
         .await?
         .flatten();
+        restarted_as = id;
     }
     Ok(())
 }
