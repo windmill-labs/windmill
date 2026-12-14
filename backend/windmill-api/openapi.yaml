@@ -3630,6 +3630,9 @@ paths:
               properties:
                 job_token:
                   type: string
+                repo_url:
+                  type: string
+                  description: the repository url the job holds; the credential is issued only when the repository resource names this same url
               required:
                 - job_token
       responses:
