@@ -1156,6 +1156,54 @@ fn raw_app_wrapper_html(secret: &str) -> String {
     } catch (_) {}
   }
 
+  // Worker shim for blob: workers in this opaque origin. Its code is read synchronously and
+  // restarted with a prelude: the worker's location.origin reads as ours (libraries such as
+  // MapLibre <6 drop messages whose sender's origin differs, and a worker here is "null"
+  // while location.origin is the URL's), and relative importScripts resolve against our base
+  // URL. A module worker goes through data:, since Chromium refuses a blob: one ("cross-origin
+  // redirects of the top-level worker script"); a classic one stays a blob, since Chromium
+  // refuses a data: URL over 2MB. Mirrored in app-preview.html (windmill-code-ui-builder).
+  if (window.origin === 'null') (function () {
+    var Orig = window.Worker;
+    if (typeof Orig !== 'function') return;
+    function prelude(isModule) {
+      return '(function(o,b){try{Object.defineProperty(Object.getPrototypeOf(self.location),"origin",' +
+        '{configurable:true,get:function(){return o;}});}catch(_){}' +
+        (isModule ? '' : 'var i=self.importScripts;self.importScripts=function(){return i.apply(self,' +
+          'Array.prototype.map.call(arguments,function(u){return new URL(u,b).href;}));};') +
+        '})(' + JSON.stringify(location.origin) + ',' + JSON.stringify(document.baseURI) + ');\n';
+    }
+    function rewrite(url, opts) {
+      var s;
+      try { s = url instanceof URL ? url.href : String(url); } catch (_) { return url; }
+      if (s.slice(0, 5) !== 'blob:') return url;
+      var code;
+      try {
+        var x = new XMLHttpRequest();
+        x.open('GET', s, false);
+        x.send();
+        code = x.responseText;
+      } catch (_) { return url; }
+      var isModule = !!opts && typeof opts === 'object' && opts.type === 'module';
+      // After a leading directive, which would otherwise stop being one.
+      var d = /^\s*(['"])use strict\1/.exec(code);
+      var head = d ? d[0] + ';\n' : '';
+      code = head + prelude(isModule) + code.slice(d ? d[0].length : 0);
+      if (isModule) return 'data:text/javascript;charset=utf-8,' + encodeURIComponent(code);
+      return URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+    }
+    var Shim = class extends Orig {
+      constructor(url, opts) {
+        var u = rewrite(url, opts);
+        super(u, opts);
+        // The constructor has resolved the blob, so it can go.
+        if (u !== url && String(u).slice(0, 5) === 'blob:') URL.revokeObjectURL(u);
+      }
+    };
+    try { Object.defineProperty(Shim, 'name', { value: 'Worker' }); } catch (_) {}
+    window.Worker = Shim;
+  })();
+
   // Keep the iframe hash in sync with the parent so app URLs stay shareable.
   function notifyParent() {
     try { if (window.parent !== window) { window.parent.postMessage({ type: 'windmill:hashchange', hash: window.location.hash }, '*'); } } catch (_) {}
