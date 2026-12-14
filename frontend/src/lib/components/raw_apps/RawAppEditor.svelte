@@ -242,6 +242,8 @@
 		ownsPageHeader?: boolean
 		/** Previews in the opaque shell whatever the app's `policy.sandbox` says. */
 		forceSandbox?: boolean
+		/** Awaited before the preview starts a backend run as the editor's user. */
+		waitToRun?: () => Promise<void>
 	}
 
 	let {
@@ -287,6 +289,7 @@
 		onRestore,
 		onSavedNewAppPath,
 		forceSandbox = false,
+		waitToRun,
 		condensedHeader = false,
 		ownsPageHeader = false,
 		version = undefined,
@@ -2804,6 +2807,7 @@ addEventListener('message', function (e) {
 	{previewOnBehalfOf}
 	gateJobIds={sandboxed}
 	extraSourceWindow={() => externalPreviewWindow}
+	{waitToRun}
 />
 <div
 	bind:clientWidth={rootWidth}

@@ -3,6 +3,9 @@
 		/** The editor must render its preview isolated: the viewer has not chosen to run this
 		 * app with their access yet. */
 		isolated: boolean
+		/** Resolves once the viewer chooses to run this app with their access; the preview's
+		 * backend runs that would run as them wait on it. */
+		waitToRun: () => Promise<void>
 	}
 </script>
 
@@ -56,6 +59,10 @@
 	// rename) is the same app in the same editor, which must not unmount.
 	let prompt = $state<(TrustSubject & { deployed_by: string; email: string }) | undefined>()
 	let trusted = $state<boolean | undefined>(undefined)
+	// The preview is isolated for this viewer whatever they choose (its sandbox setting, or a
+	// non-member): the bar shows only once a backend run waits for them.
+	let alwaysIsolated = $state(false)
+	let runsWaiting = $state(0)
 	untrack(() => {
 		if (!path || seedSource) {
 			trusted = true
@@ -69,10 +76,9 @@
 				const p = draftOf ? { version: -1, deployed_by: draftOf } : r.trust_prompt
 				if (!p || (!draftOf && hasStoredAppTrust(r.viewer_email, workspace, path, p))) {
 					trusted = true
-				} else if (inline === 'isolate' && r.viewer_isolates) {
-					trusted = false
 				} else {
 					prompt = { ...p, email: r.viewer_email }
+					alwaysIsolated = inline === 'isolate' && r.viewer_isolates
 					trusted = false
 				}
 			})
@@ -103,7 +109,12 @@
 
 	const render: TrustGateRender = {
 		get isolated() {
-			return trusted !== true
+			return trusted !== true || alwaysIsolated
+		},
+		waitToRun: async () => {
+			if (trusted) return
+			runsWaiting++
+			await runsReleased
 		}
 	}
 </script>
@@ -134,7 +145,7 @@
 	<!-- One tree whether trusted or not: running it with the viewer's access must not lose
 	     what they did in the editor meanwhile. -->
 	<div class="flex h-full w-full flex-col">
-		{#if !trusted && prompt}
+		{#if !trusted && prompt && (!alwaysIsolated || runsWaiting > 0)}
 			{#if inline === 'pause'}
 				<Alert
 					type="info"
@@ -161,7 +172,11 @@
 						: `Preview isolated: deployed by ${prompt.deployed_by}`}
 					actions={[{ label: 'Run with your access', onClick: onContinue }]}
 				>
-					It can't act as you, so what in it needs your access may not work.
+					{#if runsWaiting > 0}
+						Its backend runs wait until you run it with your access.
+					{:else}
+						It can't act as you, so what in it needs your access may not work.
+					{/if}
 					{#if !draftOf}
 						You won't be asked again about what {prompt.deployed_by} deploys here.
 					{/if}
