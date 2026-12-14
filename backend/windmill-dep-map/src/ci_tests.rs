@@ -47,10 +47,28 @@ pub struct CiTestSkip {
     pub test_script_path: String,
     /// `<kind>/<path>` of the item the run would have tested.
     pub tested_item: String,
+    /// Ends with the action that has the test run; rendered after "Not run: ", so it starts
+    /// lowercase and has no closing period.
     pub reason: String,
-    /// Skipped only because the test's identity cannot write the tested item.
-    #[serde(skip)]
-    pub cannot_write: bool,
+}
+
+/// One run of a CI test: its test script against one tested item.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CiTestRun {
+    pub test_script_path: String,
+    pub item_kind: String,
+    pub item_path: String,
+    /// Named only by a wildcard pattern, not by the item's own path.
+    pub by_pattern: bool,
+}
+
+/// What admitting a set of runs would do, without queueing any.
+#[derive(Default)]
+pub struct CiTestRunCheck {
+    pub skipped: Vec<CiTestSkip>,
+    /// Runs named only by a pattern whose identity cannot write the item: a pattern names the
+    /// items its test can write, so these test nothing and are neither queued nor skipped.
+    pub untested: Vec<CiTestRun>,
 }
 
 #[derive(Default)]
@@ -316,13 +334,14 @@ pub async fn trigger_ci_tests_for_item(
     Ok(CiTestRuns::default())
 }
 
+/// Without the enterprise build no CI test is ever queued, so none is reported as skipped.
 #[cfg(not(feature = "private"))]
-pub async fn ci_test_run_skips(
+pub async fn check_ci_test_runs(
     _db: &sqlx::Pool<sqlx::Postgres>,
     _w_id: &str,
-    _runs: Vec<(String, String, String)>,
-) -> error::Result<Vec<CiTestSkip>> {
-    Ok(vec![])
+    _runs: Vec<CiTestRun>,
+) -> error::Result<CiTestRunCheck> {
+    Ok(CiTestRunCheck::default())
 }
 
 #[cfg(not(feature = "private"))]

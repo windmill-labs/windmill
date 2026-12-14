@@ -253,7 +253,7 @@ mod ci_tests {
 
     /// A pattern spanning several folders is kept for anyone and runs for each matched item
     /// its test's identity can write: an admin's for every folder, a member's only for the
-    /// folders they can write, skipped with the reason elsewhere, and left out of the suite.
+    /// folders they can write, and nothing elsewhere, the suite included.
     #[sqlx::test(fixtures("base"))]
     async fn test_ci_test_pattern_across_folders(db: Pool<Postgres>) -> anyhow::Result<()> {
         const W: &str = "test-workspace";
@@ -332,20 +332,9 @@ mod ci_tests {
         )
         .await?;
         assert_eq!(runs_as(runs.job_ids).await?, ["u/test-user"]);
-        assert_eq!(runs.skipped.len(), 1);
-        assert_eq!(
-            runs.skipped[0].test_script_path,
-            "u/test-user-2/ci_all_folders"
-        );
-        assert!(
-            runs.skipped[0]
-                .reason
-                .contains("cannot write script/f/locked/item"),
-            "{:?}",
-            runs.skipped
-        );
-
-        // The member's pattern does not test an item they cannot write, so the panel omits it.
+        // The member's pattern does not test an item they cannot write: not reported as
+        // skipped on a deploy, nor listed in the item's panel.
+        assert!(runs.skipped.is_empty(), "{:?}", runs.skipped);
         assert_eq!(
             ci_test_panel(port, W, "f/locked/item").await?,
             [("u/test-user/ci_all_folders".to_string(), None)]
