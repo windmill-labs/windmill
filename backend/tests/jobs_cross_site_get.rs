@@ -19,9 +19,10 @@
 //!     a valid one runs as itself,
 //!   - a cookie GET from the instance's own pages, a typed URL or a non-browser client, and one
 //!     from a site listed in `SESSION_COOKIE_TRUSTED_ORIGINS`, reaches the handler,
-//!   - a cookie GET from the instance's own page is refused unless its Fetch Metadata shows a
-//!     script's request or a navigation by the user, and a signed approval link is refused
-//!     only as such a subresource,
+//!   - a cookie request starting a run is refused unless its Fetch Metadata shows a script's
+//!     request: a run opened as a page gets a page whose button runs it, a form submitted to a
+//!     run route gets a page saying nothing ran, and a cookie POST takes only a JSON body,
+//!   - a signed approval link is refused only as a subresource,
 //!   - a POST from another site does not authenticate on the cookie, but does on its own
 //!     `?token=`,
 //!   - a Hub-script request with its own credential (bearer, or `?token=` and no cookie), or
@@ -202,12 +203,13 @@ async fn test_cross_site_get_cannot_start_runs(db: Pool<Postgres>) -> anyhow::Re
                 "{path} [{dest}/{mode}] must name what the browser sent: {body}"
             );
         }
-        // A page load that is refused gets a page naming the run, whose button opens the same
-        // URL from this origin; the page may not be framed.
+        // A run opened as a page, a link clicked or a URL typed included, gets a page naming
+        // the run whose button sends it with `fetch`; the page may not be framed.
         for (site, user) in [
+            ("same-origin", Some("?1")),
             ("same-origin", None),
+            ("none", None),
             ("cross-site", Some("?1")),
-            ("cross-site", None),
         ] {
             let resp = fetch_metadata(path, site, "document", "navigate", user)
                 .send()
@@ -221,8 +223,7 @@ async fn test_cross_site_get_cannot_start_runs(db: Pool<Postgres>) -> anyhow::Re
                 "{path} [{site} {user:?}]: {body}"
             );
             assert!(
-                body.contains("Run from link")
-                    && body.contains(&format!("href=\"/api/w/test-workspace/jobs/{path}\"")),
+                body.contains("Run from link") && body.contains(r#"<button id="run""#),
                 "{path} [{site} {user:?}] must offer to run it: {body}"
             );
             assert_eq!(frame.as_ref().map(|v| v.as_bytes()), Some(&b"DENY"[..]));
@@ -230,9 +231,6 @@ async fn test_cross_site_get_cannot_start_runs(db: Pool<Postgres>) -> anyhow::Re
         for (site, dest, mode, user) in [
             ("same-origin", "empty", "cors", None),
             ("same-origin", "empty", "same-origin", None),
-            ("same-origin", "document", "navigate", Some("?1")),
-            ("none", "document", "navigate", Some("?1")),
-            ("none", "document", "navigate", None),
         ] {
             let (status, body) = send(fetch_metadata(path, site, dest, mode, user)).await?;
             assert!(
@@ -317,6 +315,53 @@ async fn test_cross_site_get_cannot_start_runs(db: Pool<Postgres>) -> anyhow::Re
             "POST [{name}] must not use the cookie: {body}"
         );
     }
+
+    // ---- A form submitted to a run route runs nothing, and a cookie run takes a JSON body
+    // only; a bearer header takes any type.
+    let run = format!("{base}/run/p/u/test-user/absent");
+    let (status, body) = send(
+        client
+            .post(&run)
+            .header("Cookie", "token=SECRET_TOKEN")
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Dest", "document")
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-User", "?1")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body("a=1"),
+    )
+    .await?;
+    assert!(
+        status == StatusCode::FORBIDDEN && body.contains("Not run"),
+        "a submitted form must not run (got {status}): {body}"
+    );
+    for content_type in ["text/plain", "application/x-www-form-urlencoded"] {
+        let (status, body) = send(
+            client
+                .post(&run)
+                .header("Cookie", "token=SECRET_TOKEN")
+                .header("Content-Type", content_type)
+                .body("a=1"),
+        )
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{content_type} on the cookie: {body}"
+        );
+    }
+    let (status, body) = send(
+        client
+            .post(&run)
+            .header("Authorization", "Bearer SECRET_TOKEN")
+            .header("Content-Type", "text/plain")
+            .body("a=1"),
+    )
+    .await?;
+    assert!(
+        status == StatusCode::NOT_FOUND,
+        "a bearer run takes any body type (got {status}): {body}"
+    );
 
     // ---- A Hub-script request that carries its own credential, or is a same-origin POST,
     // gets through.

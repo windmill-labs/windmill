@@ -6,80 +6,29 @@
  * LICENSE-AGPL for a copy of the license.
  */
 
-use axum::extract::{FromRequestParts, OriginalUri};
-use axum::http::{header, request::Parts, HeaderValue, Method, StatusCode};
+use axum::extract::{FromRequestParts, OriginalUri, Request};
+use axum::http::{header, request::Parts, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
-use base64::Engine;
-use windmill_api_auth::request_site::{self, intent_refusal, FetchMetadata, Foreign};
+use windmill_api_auth::request_site::{self, intent_refusal, FetchMetadata, JobCookieRefusal};
 use windmill_common::error::Error;
 use windmill_common::users::COOKIE_NAME;
 
-/// Whether a GET authenticating on the session cookie alone may act. Every GET handler that
-/// starts a run calls [`Self::check`] first; the signed approval links call
-/// [`Self::check_intent`].
-///
-/// The cookie is `SameSite=Lax`, so browsers attach it to top-level GET navigations from any
-/// site, and to every request from a same-site page (a sibling subdomain). Arguments written
-/// `$var:<path>` or `$res:<path>` are resolved as the caller before the job sees them, so such a
-/// GET would let any page run a deployed script or flow, or any public Hub script, as the
-/// signed-in user with arguments it chose. What counts as another origin is decided by
-/// [`request_site::foreign_request`], so `SESSION_COOKIE_TRUSTED_ORIGINS` admits named sites.
-///
-/// A page of the instance itself also makes the browser send cookie GETs it never chose: an
-/// image, a frame or a stylesheet in rendered markdown or in an html result. So the request must
-/// also be one the user or the application's script made, as its Fetch Metadata states
-/// ([`request_site::intent_refusal`]).
-///
-/// The cookie is the only ambient credential. A bearer header is explicit, and so is the
-/// `token` query parameter the webhook URLs carry — a cross-origin `EventSource` has no other
-/// way to authenticate, since it cannot set headers. On a GET this guard would refuse,
-/// `extract_token` authenticates on `token=` rather than the cookie
-/// ([`request_site::query_token_outranks_cookie`]), so such a request is let through here and a
-/// junk `token=` fails to authenticate instead of falling back to the session. Other methods
-/// never get here with the cookie: `extract_token` sets it aside on a state-changing request
-/// from another origin.
+/// Lets a signed approval link (`jobs_u/resume|cancel`) act on the session cookie only when the
+/// user or a script asked for it: the signature authorizes, the cookie only names the approver,
+/// so a link followed from another site is accepted, and an image or frame pointing at it is
+/// not. HEAD is judged as GET, since axum answers it with the GET handler.
 pub struct CrossSiteGetGuard {
-    foreign: Option<Foreign>,
     intent: Option<FetchMetadata>,
     /// The page that sent the request, for the log (the request span carries its URI).
     page: Option<String>,
-    /// The request's own path and query when the browser loads it as a page, so a refusal can
-    /// be a page that offers to run it.
-    navigation: Option<String>,
 }
 
 impl CrossSiteGetGuard {
     /// For a handler called directly by the server rather than for a browser request.
-    pub const SERVER_CALL: Self =
-        CrossSiteGetGuard { foreign: None, intent: None, page: None, navigation: None };
+    pub const SERVER_CALL: Self = CrossSiteGetGuard { intent: None, page: None };
 
-    /// Refuses a cookie GET from another site, or one the browser sent as a subresource. A
-    /// page load is answered with a page that names the run and offers to start it: its button
-    /// is a click on this origin, which this check accepts.
-    pub fn check(&self) -> std::result::Result<(), Response> {
-        if self.foreign.is_none() && self.intent.is_none() {
-            return Ok(());
-        }
-        if let Some(uri) = &self.navigation {
-            tracing::info!("asking to confirm a GET run opened on the session cookie");
-            return Err(confirm_run_page(uri));
-        }
-        if let Some(signal) = &self.foreign {
-            signal.log("refusing a GET run on the session cookie");
-            return Err(Error::PermissionDenied(format!(
-                "a GET request from another site cannot start a run with the session cookie: \
-                 authenticate it with a token (a `token` query parameter or the `Authorization` \
-                 header), or open the link from the instance itself. {}",
-                request_site::TRUSTED_ORIGINS_HINT
-            ))
-            .into_response());
-        }
-        self.check_intent().map_err(IntoResponse::into_response)
-    }
-
-    /// Refuses only a cookie GET the browser sent as a subresource; a link followed from
-    /// another site is accepted.
     pub fn check_intent(&self) -> windmill_common::error::Result<()> {
         let Some(metadata) = &self.intent else {
             return Ok(());
@@ -113,29 +62,15 @@ impl<S: Send + Sync> FromRequestParts<S> for CrossSiteGetGuard {
         state: &S,
     ) -> std::result::Result<Self, Self::Rejection> {
         let pass = Self::SERVER_CALL;
-        if parts.method != Method::GET {
+        if parts.method != Method::GET && parts.method != Method::HEAD {
             return Ok(pass);
         }
-        let foreign = request_site::foreign_request(&parts.headers, &parts.uri);
-        let intent = intent_refusal(&parts.headers);
-        if foreign.is_none() && intent.is_none() {
+        let Some(intent) = intent_refusal(&parts.headers) else {
+            return Ok(pass);
+        };
+        if request_site::has_query_token(&parts.uri) || has_bearer(&parts.headers) {
             return Ok(pass);
         }
-
-        // The request then authenticates on its own `token`, never on the cookie.
-        if request_site::query_token_outranks_cookie(&parts.method, &parts.headers, &parts.uri) {
-            return Ok(pass);
-        }
-
-        let has_bearer = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("Bearer "));
-        if has_bearer {
-            return Ok(pass);
-        }
-
         let has_session_cookie =
             Extension::<tower_cookies::Cookies>::from_request_parts(parts, state)
                 .await
@@ -143,67 +78,194 @@ impl<S: Send + Sync> FromRequestParts<S> for CrossSiteGetGuard {
         if !has_session_cookie {
             return Ok(pass);
         }
-        let is_navigation = |name: &str, value: &str| {
-            parts
-                .headers
+        Ok(CrossSiteGetGuard { intent: Some(intent), page: page_of(&parts.headers) })
+    }
+}
+
+/// Layered on the jobs router: a request that would start a job and authenticates on the session
+/// cookie alone must be sent by a script of one of the instance's own pages. A browser attaches
+/// the cookie to whatever a page of the instance makes it load, a link a member wrote in a
+/// description or an html result included, so only a `fetch` (Fetch Metadata destination
+/// `empty`, mode `cors` or `same-origin`, from this origin or a trusted one) shows the
+/// application chose to run. Its body must be JSON, the only type the application sends: a
+/// form can send `text/plain`, url-encoded and multipart bodies without any script.
+///
+/// What is refused instead:
+/// - a GET loaded as a page (a link followed, a URL typed) gets a page naming the run, whose
+///   button runs it with `fetch`;
+/// - a POST loaded as a page (a form submitted) gets a page saying it was not run;
+/// - anything else (an image, a frame, a `no-cors` request) gets a JSON refusal.
+///
+/// A bearer header is the caller's own credential and is never judged. A `token` query
+/// parameter is too: on a refused request it authenticates instead of the cookie. A request
+/// without Fetch Metadata (plain http, older browsers, non-browser clients) is judged only on
+/// where it comes from (`request_site::foreign_request`) and on its body type.
+pub async fn run_request_guard(req: Request, next: Next) -> Response {
+    let uri = req
+        .extensions()
+        .get::<OriginalUri>()
+        .map_or_else(|| req.uri().clone(), |o| o.0.clone());
+    if matches!(*req.method(), Method::HEAD | Method::OPTIONS)
+        || !request_site::is_job_start_path(uri.path())
+    {
+        return next.run(req).await;
+    }
+    let has_session_cookie = req
+        .extensions()
+        .get::<tower_cookies::Cookies>()
+        .is_some_and(|cookies| cookies.get(COOKIE_NAME).is_some());
+    // With a `token` parameter, `extract_token` already set the cookie aside wherever it is
+    // refused here ([`request_site::query_token_outranks_cookie`]).
+    if !has_session_cookie || has_bearer(req.headers()) || request_site::has_query_token(&uri) {
+        return next.run(req).await;
+    }
+    let Some(refusal) = request_site::job_cookie_refusal(req.method(), req.headers(), &uri) else {
+        return next.run(req).await;
+    };
+    let path_and_query = uri
+        .path_and_query()
+        .map_or_else(|| uri.path().to_owned(), |pq| pq.as_str().to_owned());
+    refusal.respond(req.method(), req.headers(), &path_and_query)
+}
+
+trait Respond {
+    fn respond(&self, method: &Method, headers: &HeaderMap, path_and_query: &str) -> Response;
+}
+
+impl Respond for JobCookieRefusal {
+    fn respond(&self, method: &Method, headers: &HeaderMap, path_and_query: &str) -> Response {
+        let is = |name: &str, value: &str| {
+            headers
                 .get(name)
                 .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(value.as_bytes()))
         };
-        let navigation = (is_navigation("sec-fetch-dest", "document")
-            && is_navigation("sec-fetch-mode", "navigate"))
-        .then(|| {
-            let uri = parts
-                .extensions
-                .get::<OriginalUri>()
-                .map_or(&parts.uri, |o| &o.0);
-            uri.path_and_query()
-                .map_or_else(|| uri.path().to_owned(), |pq| pq.as_str().to_owned())
-        });
-        let page = [header::REFERER, header::ORIGIN]
-            .into_iter()
-            .find_map(|h| parts.headers.get(h).and_then(|v| v.to_str().ok()))
-            .map(str::to_owned);
-        Ok(CrossSiteGetGuard { foreign, intent, page, navigation })
-    }
-}
-
-/// What a run URL starts, in words: `the script u/a/b in workspace w`.
-fn describe_run(path: &str) -> String {
-    let rest = path.split_once("/api/w/").map_or(path, |(_, r)| r);
-    let (workspace, rest) = rest.split_once('/').unwrap_or((rest, ""));
-    let rest = rest.strip_prefix("jobs/").unwrap_or(rest);
-    let rest = rest
-        .strip_prefix("run_wait_result/")
-        .or_else(|| rest.strip_prefix("run_and_stream/"))
-        .unwrap_or(rest);
-    let what = match rest.split_once('/') {
-        Some(("p", p)) => format!("the script {p}"),
-        Some(("h", h)) => format!("the script with hash {h}"),
-        Some(("f", p)) => format!("the flow {p}"),
-        Some(("fv", v)) => format!("the flow version {v}"),
-        _ => rest.to_string(),
-    };
-    format!("{what} in workspace {workspace}")
-}
-
-/// The arguments a run URL passes, as the run will receive them where they can be read.
-fn describe_args(query: &str) -> String {
-    let mut lines = vec![];
-    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-        match key.as_ref() {
-            "token" => {}
-            "payload" => {
-                let decoded = base64::engine::general_purpose::STANDARD
-                    .decode(value.as_bytes())
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                    .and_then(|v| serde_json::to_string_pretty(&v).ok());
-                lines.push(decoded.unwrap_or_else(|| format!("payload = {value}")));
+        if is("sec-fetch-dest", "document") && is("sec-fetch-mode", "navigate") {
+            tracing::info!(page = ?page_of(headers), "a run opened as a page on the session cookie");
+            return if *method == Method::GET {
+                confirm_run_page(path_and_query)
+            } else {
+                form_refused_page(path_and_query)
+            };
+        }
+        match self {
+            JobCookieRefusal::Foreign(signal) => {
+                signal.log("refusing a run on the session cookie");
+                Error::PermissionDenied(format!(
+                    "a request from another site cannot start a run with the session cookie: \
+                     authenticate it with a token (a `token` query parameter or the \
+                     `Authorization` header), or open the link from the instance itself. {}",
+                    request_site::TRUSTED_ORIGINS_HINT
+                ))
+                .into_response()
             }
-            _ => lines.push(format!("{key} = {value}")),
+            JobCookieRefusal::NotScript(metadata) => {
+                tracing::warn!(
+                    page = page_of(headers).as_deref().unwrap_or("unknown"),
+                    sec_fetch_dest = %metadata.dest,
+                    sec_fetch_mode = %metadata.mode,
+                    "refusing a run on the session cookie that a script of the page did not send; \
+                     embed it with a `token` query parameter, or send it with `fetch`"
+                );
+                Error::PermissionDenied(format!(
+                    "a run that authenticates with the session cookie must be sent by a script \
+                     (`fetch`, `EventSource`), and the browser sent this one with Sec-Fetch-Dest \
+                     `{}` and Sec-Fetch-Mode `{}`. Send it with `fetch`, or authenticate it with \
+                     a token: a `token` query parameter or the `Authorization` header.",
+                    metadata.dest, metadata.mode
+                ))
+                .into_response()
+            }
+            JobCookieRefusal::BodyType(content_type) => (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                format!(
+                    "a run that authenticates with the session cookie takes a JSON body, and this \
+                     one is `{content_type}`. Send it as `application/json`, or authenticate it \
+                     with a token (the `Authorization` header or a `token` query parameter) to \
+                     send any other type."
+                ),
+            )
+                .into_response(),
         }
     }
-    let mut text = lines.join("\n");
+}
+
+fn has_bearer(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("Bearer "))
+}
+
+fn page_of(headers: &HeaderMap) -> Option<String> {
+    [header::REFERER, header::ORIGIN]
+        .into_iter()
+        .find_map(|h| headers.get(h).and_then(|v| v.to_str().ok()))
+        .map(str::to_owned)
+}
+
+/// The workspace and the runnable a run URL names: (`w`, `the script u/a/b`, a page of the
+/// application showing that runnable when there is one).
+fn describe_run(path: &str) -> (String, String, Option<String>) {
+    let rest = path.split_once("/api/w/").map_or(path, |(_, r)| r);
+    let (workspace, rest) = rest.split_once('/').unwrap_or((rest, ""));
+    let workspace = urlencoding::decode(workspace)
+        .map(|w| w.into_owned())
+        .unwrap_or_else(|_| workspace.to_owned());
+    let rest = rest.strip_prefix("jobs/").unwrap_or(rest);
+    let rest = ["run_wait_result/", "run_and_stream/", "run_inline/", "run/"]
+        .iter()
+        .find_map(|p| rest.strip_prefix(p))
+        .unwrap_or(rest);
+    let ws = urlencoding::encode(&workspace).into_owned();
+    let (what, page) = match rest.split_once('/') {
+        Some(("p", p)) => (
+            format!("the script {p}"),
+            (!p.starts_with("hub/")).then(|| format!("/scripts/get/{p}?workspace={ws}")),
+        ),
+        Some(("h", h)) => (format!("the script with hash {h}"), None),
+        Some(("f", p)) => (
+            format!("the flow {p}"),
+            Some(format!("/flows/get/{p}?workspace={ws}")),
+        ),
+        Some(("fv", v)) => (format!("the flow version {v}"), None),
+        _ => (format!("a job ({rest})"), None),
+    };
+    (workspace, what, page)
+}
+
+/// What a GET run URL passes, as the run receives it: its arguments (the base64 JSON `payload`,
+/// and the query keys named by `include_query`), then its other parameters (tag, timeout, …).
+fn describe_args(query: &str) -> (String, String) {
+    let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let included: Vec<String> = pairs
+        .iter()
+        .filter(|(k, _)| k == "include_query")
+        .flat_map(|(_, v)| {
+            v.split(',')
+                .map(|k| k.trim().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let (mut args, mut options) = (vec![], vec![]);
+    for (key, value) in &pairs {
+        match key.as_str() {
+            "token" => {}
+            "payload" => args.push(
+                windmill_api_jobs::types::decode_payload::<serde_json::Value>(value.clone())
+                    .ok()
+                    .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                    .unwrap_or_else(|| format!("payload = {value}")),
+            ),
+            k if included.iter().any(|i| i == k) => args.push(format!("{key} = {value}")),
+            _ => options.push(format!("{key} = {value}")),
+        }
+    }
+    (truncated(args.join("\n")), truncated(options.join("\n")))
+}
+
+fn truncated(mut text: String) -> String {
     if text.len() > 4000 {
         let cut = (0..=4000)
             .rev()
@@ -230,13 +292,96 @@ fn escape_html(text: &str) -> String {
     out
 }
 
-/// The page a run link opened on the session cookie gets instead of running: what it runs,
-/// and a button that opens it again from this origin. It may not be framed, so another page
-/// cannot overlay the button.
+const PAGE_STYLE: &str = "body{font-family:system-ui,-apple-system,sans-serif;background:#f7f7f8;\
+color:#1f2937;margin:0;display:flex;justify-content:center;padding:64px 16px}\
+main{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:24px;max-width:640px;\
+width:100%;box-sizing:border-box}h1{font-size:18px;margin:0 0 12px}\
+p{font-size:14px;line-height:1.5;margin:8px 0}\
+pre{font-size:12px;background:#f3f4f6;border-radius:6px;padding:8px;overflow:auto;\
+max-height:360px;white-space:pre-wrap;word-break:break-word}\
+.actions{display:flex;gap:8px;margin-top:16px}\
+.button{font:inherit;font-size:14px;padding:6px 14px;border-radius:6px;text-decoration:none;\
+border:1px solid #d1d5db;color:#1f2937;background:#fff;cursor:pointer}\
+.run{background:#3b82f6;border-color:#3b82f6;color:#fff}.run:disabled{opacity:.6;cursor:default}\
+@media (prefers-color-scheme:dark){body{background:#111827;color:#e5e7eb}\
+main{background:#1f2937;border-color:#374151}pre{background:#111827}\
+.button{background:#1f2937;color:#e5e7eb;border-color:#4b5563}\
+.run{background:#3b82f6;border-color:#3b82f6;color:#fff}}";
+
+/// Sends the run when the button is pressed, from this page, which is served at the run's own
+/// URL: so the request is the page's own `fetch`, which the guard accepts. Nothing on the page
+/// or in its URL presses the button.
+const RUN_SCRIPT: &str = r#"
+const run = document.getElementById('run');
+const out = document.getElementById('out');
+const status = document.getElementById('status');
+const result = document.getElementById('result');
+const open = document.getElementById('open');
+run.addEventListener('click', async (event) => {
+  if (!event.isTrusted) return;
+  run.disabled = true;
+  run.textContent = 'Running…';
+  out.hidden = false;
+  status.textContent = 'Running…';
+  try {
+    const response = await fetch(location.href, { credentials: 'same-origin' });
+    const type = response.headers.get('content-type') || '';
+    status.textContent = response.ok ? 'Done.' : 'The run answered with status ' + response.status + '.';
+    if (/^(text\/(?!html)|application\/(json|x-ndjson)|application\/[^;]*\+json)/i.test(type) || !type) {
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        result.textContent += value;
+      }
+      result.hidden = false;
+    } else {
+      const blob = await response.blob();
+      open.href = URL.createObjectURL(blob);
+      open.textContent = 'Open the result (' + type.split(';')[0] + ')';
+      open.hidden = false;
+    }
+  } catch (error) {
+    status.textContent = 'The answer could not be read here (' + error + '). The run may still have started: check the runs page.';
+  }
+  run.textContent = 'Run';
+});
+"#;
+
+fn html_response(body: String, script_nonce: Option<&str>) -> Response {
+    let mut response = (StatusCode::FORBIDDEN, body).into_response();
+    let csp = match script_nonce {
+        Some(nonce) => format!(
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; \
+             connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        ),
+        None => "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; \
+                 form-action 'none'; frame-ancestors 'none'"
+            .to_string(),
+    };
+    let headers = response.headers_mut();
+    for (name, value) in [
+        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::CACHE_CONTROL, "no-store"),
+        (header::REFERRER_POLICY, "no-referrer"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    if let Ok(csp) = HeaderValue::from_str(&csp) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, csp);
+    }
+    response
+}
+
+/// The page a run URL opened as a page gets instead of running: what it runs, with which
+/// arguments, and a button that runs it. It may not be framed, so another page cannot overlay
+/// the button.
 fn confirm_run_page(uri: &str) -> Response {
     let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
-    let args = describe_args(query);
-    let args = if args.is_empty() {
+    let (workspace, what, _) = describe_run(path);
+    let (args, options) = describe_args(query);
+    let mut args = if args.is_empty() {
         "<p>It passes no arguments.</p>".to_string()
     } else {
         format!(
@@ -244,41 +389,90 @@ fn confirm_run_page(uri: &str) -> Response {
             escape_html(&args)
         )
     };
+    if !options.is_empty() {
+        args.push_str(&format!(
+            "<p>And these options:</p><pre>{}</pre>",
+            escape_html(&options)
+        ));
+    }
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
     let body = format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Run from link</title>
-<style>
-body{{font-family:system-ui,-apple-system,sans-serif;background:#f7f7f8;color:#1f2937;margin:0;display:flex;justify-content:center;padding:64px 16px}}
-main{{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:24px;max-width:560px;width:100%}}
-h1{{font-size:18px;margin:0 0 12px}}p{{font-size:14px;line-height:1.5;margin:8px 0}}
-pre{{font-size:12px;background:#f3f4f6;border-radius:6px;padding:8px;overflow:auto;max-height:240px}}
-.actions{{display:flex;gap:8px;margin-top:16px}}
-a.button{{font-size:14px;padding:6px 14px;border-radius:6px;text-decoration:none;border:1px solid #d1d5db;color:#1f2937}}
-a.run{{background:#3b82f6;border-color:#3b82f6;color:#fff}}
-</style></head>
+<style>{PAGE_STYLE}</style></head>
 <body><main>
 <h1>Run from link</h1>
-<p>This link runs {what} as you.</p>
+<p>This link runs {what} in workspace {workspace} as you.</p>
 {args}
-<div class="actions"><a class="button run" href="{href}">Run</a><a class="button" href="/">Cancel</a></div>
-</main></body></html>"#,
-        what = escape_html(&describe_run(path)),
-        href = escape_html(uri),
+<div class="actions"><button id="run" class="button run" type="button">Run</button><a class="button" href="/">Cancel</a></div>
+<div id="out" hidden><p id="status"></p><pre id="result" hidden></pre><p><a id="open" class="button" hidden></a></p></div>
+</main>
+<script nonce="{nonce}">{RUN_SCRIPT}</script>
+</body></html>"#,
+        what = escape_html(&what),
+        workspace = escape_html(&workspace),
     );
-    let mut response = (StatusCode::FORBIDDEN, body).into_response();
-    let headers = response.headers_mut();
-    for (name, value) in [
-        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-        (
-            header::CONTENT_SECURITY_POLICY,
-            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
-        ),
-        (header::X_FRAME_OPTIONS, "DENY"),
-        (header::CACHE_CONTROL, "no-store"),
-        (header::REFERRER_POLICY, "no-referrer"),
-    ] {
-        headers.insert(name, HeaderValue::from_static(value));
+    html_response(body, Some(&nonce))
+}
+
+/// The page a form submitted to a run route gets: nothing ran, and where to run it instead.
+fn form_refused_page(uri: &str) -> Response {
+    let path = uri.split_once('?').map_or(uri, |(p, _)| p);
+    let (workspace, what, page) = describe_run(path);
+    let open = page
+        .map(|href| {
+            format!(
+                r#"<a class="button run" href="{}">Open it in Windmill</a>"#,
+                escape_html(&href)
+            )
+        })
+        .unwrap_or_default();
+    let body = format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Not run</title>
+<style>{PAGE_STYLE}</style></head>
+<body><main>
+<h1>Not run</h1>
+<p>A form asked to run {what} in workspace {workspace} as you. Runs are started from Windmill itself, so nothing ran.</p>
+<div class="actions">{open}<a class="button" href="/">Home</a></div>
+</main></body></html>"#,
+        what = escape_html(&what),
+        workspace = escape_html(&workspace),
+    );
+    html_response(body, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_only_what_the_run_receives_as_arguments() {
+        // {"a":1}
+        let (args, options) =
+            describe_args("payload=eyJhIjoxfQ%3D%3D&b=2&include_query=b&tag=x&token=t");
+        assert_eq!(args, "{\n  \"a\": 1\n}\nb = 2");
+        assert_eq!(options, "include_query = b\ntag = x");
+        let (args, options) = describe_args("x=1");
+        assert_eq!((args.as_str(), options.as_str()), ("", "x = 1"));
     }
-    response
+
+    #[test]
+    fn describes_what_a_run_url_starts() {
+        assert_eq!(
+            describe_run("/api/w/ws/jobs/run_wait_result/p/u/a/b"),
+            (
+                "ws".to_string(),
+                "the script u/a/b".to_string(),
+                Some("/scripts/get/u/a/b?workspace=ws".to_string())
+            )
+        );
+        assert_eq!(
+            describe_run("/api/w/ws/jobs/run/f/f/x/y").1,
+            "the flow f/x/y"
+        );
+        assert_eq!(describe_run("/api/w/ws/jobs/run/p/hub/1/x").2, None);
+    }
 }

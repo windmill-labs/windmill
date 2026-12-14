@@ -8,6 +8,7 @@ import { visit } from 'unist-util-visit'
 import MarkdownCodeBlock from './MarkdownCodeBlock.svelte'
 import {
 	DROPPED_IMAGE_TEXT,
+	droppedLinkTitle,
 	isActingInstanceApiUrl,
 	srcsetHasActingApiUrl
 } from '$lib/instanceApiUrl'
@@ -16,7 +17,8 @@ import {
 const FETCHED = ['src', 'poster', 'data', 'background', 'href', 'xLinkHref']
 
 /** Drops subresource addresses of API routes that act on a GET (see `instanceApiUrl.ts`). An
- * image whose address is dropped is replaced by a note saying so. */
+ * image whose address is dropped is replaced by a note saying so, and a link to such a route is
+ * left as its text. */
 function rehypeNoActingApiSubresources() {
 	return (tree: Root) => {
 		if (typeof window === 'undefined') return
@@ -24,8 +26,14 @@ function rehypeNoActingApiSubresources() {
 		visit(tree, 'element', (node: Element) => {
 			const props = node.properties
 			let dropped = false
+			const isLink = node.tagName === 'a' || node.tagName === 'area'
+			const href = props.href
+			if (isLink && typeof href === 'string' && isActingInstanceApiUrl(href, base)) {
+				delete props.href
+				props.title = droppedLinkTitle(href)
+			}
 			for (const name of FETCHED) {
-				if (name === 'href' && (node.tagName === 'a' || node.tagName === 'area')) continue
+				if (name === 'href' && isLink) continue
 				const value = props[name]
 				if (typeof value === 'string' && isActingInstanceApiUrl(value, base)) {
 					delete props[name]
@@ -59,9 +67,9 @@ function rehypeNoActingApiSubresources() {
  *                            from the raw-parsed tree. Without this stage the raw
  *                            HTML reaches the DOM and executes (stored XSS).
  *  4. `rehypeNoActingApiSubresources` — drops image and other subresource
- *                            addresses of this instance's API routes that act on
- *                            a GET, which the viewer's browser would request with
- *                            their session.
+ *                            addresses, and link targets, of this instance's API
+ *                            routes that act on a GET, which the viewer's browser
+ *                            would request with their session.
  *  5. `rehypeGithubAlerts` — runs AFTER sanitize so the trusted alert markup it
  *                            injects (including inline SVG icons) is preserved
  *                            without having to allowlist SVG for user input.

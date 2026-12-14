@@ -5,8 +5,9 @@
  * route of this instance that acts on a GET: one that starts a run, resumes or cancels a flow,
  * records a capture, serves an HTTP route, or touches the session or an OAuth connection. Other
  * API addresses (file previews, result renders) only read, and the page cannot read what they
- * return, so they are kept. The server refuses such runs too; this keeps the request from being
- * sent at all.
+ * return, so they are kept. A link to such a route is left as its text, since one click on it
+ * would act as the viewer too. The server refuses such runs as well; this keeps the request from
+ * being sent at all.
  *
  * The address is resolved the way the browser will resolve it: relative to the page, with `\`
  * read as `/` and `.`/`..` segments, encoded or not, folded away.
@@ -59,17 +60,37 @@ export function srcsetHasActingApiUrl(value: string, base: string): boolean {
 		.some((url) => !!url && isActingInstanceApiUrl(url, base))
 }
 
-/** Whether CSS text loads such an address through `url(...)` or `@import`. */
+/** CSS text with its escapes resolved: `\2f ` and `\00002F` are `/`, `\/` is `/`. */
+function unescapeCss(css: string): string {
+	return css.replace(/\\(?:([0-9a-fA-F]{1,6})[ \t\n\r\f]?|([^\n]))/g, (_, hex, char) => {
+		if (hex) {
+			const code = parseInt(hex, 16)
+			return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '\uFFFD'
+		}
+		return char
+	})
+}
+
+/** Whether CSS text, or an attribute value read as CSS (an SVG `filter`, `mask`, `fill`, …),
+ * loads such an address: through `url(...)`, or a string in `@import`, `image-set(...)` or any
+ * other function taking one. */
 export function cssHasActingApiUrl(css: string, base: string): boolean {
+	const text = unescapeCss(css)
 	const refs = [
-		...css.matchAll(/url\(\s*(['"]?)(.*?)\1\s*\)/gi),
-		...css.matchAll(/@import\s+(['"])(.*?)\1/gi)
+		...[...text.matchAll(/url\(\s*(['"]?)(.*?)\1\s*\)/gi)].map((m) => m[2]),
+		...[...text.matchAll(/(['"])(.*?)\1/g)].map((m) => m[2])
 	]
-	return refs.some((m) => isActingInstanceApiUrl(m[2].replace(/\\(.)/g, '$1'), base))
+	return refs.some((ref) => isActingInstanceApiUrl(ref, base))
 }
 
 /** Attributes whose value the browser fetches on render, whatever the element. */
 export const SUBRESOURCE_ATTRIBUTES = ['src', 'poster', 'data', 'background', 'xlink:href'] as const
+
+/** The title of a link whose address was dropped, which is left as its text. The address is
+ * kept in the title, so it can still be opened deliberately: a run asks first. */
+export function droppedLinkTitle(href: string): string {
+	return `Not a link: it would act on this instance (${href})`
+}
 
 /** Shown in place of an image whose address was dropped, so it does not fail silently. */
 export const DROPPED_IMAGE_TEXT =
