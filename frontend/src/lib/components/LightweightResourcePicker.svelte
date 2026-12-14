@@ -8,7 +8,7 @@
 	import { sendUserToast } from '$lib/toast'
 	import Select from './select/Select.svelte'
 	import IconedResourceType from './IconedResourceType.svelte'
-	import { addResourceTitle } from './resourceTypeDisplay'
+	import { addResourceTitle, resourceTypesToList } from './resourceTypeDisplay'
 	import { loadResourceTypeDisplayName } from './displayNameLoaders'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { isOpaqueOrigin } from '$lib/opaqueOrigin'
@@ -46,12 +46,11 @@
 	async function loadResources(resourceType: string | undefined) {
 		loading = true
 		try {
-			// gcloud scripts also take a google_service_account key
-			const types =
-				resourceType === 'gcloud' ? ['gcloud', 'google_service_account'] : [resourceType]
 			const nc = (
 				await Promise.all(
-					types.map((rt) => ResourceService.listResource({ workspace: ws, resourceType: rt }))
+					resourceTypesToList(resourceType).map((rt) =>
+						ResourceService.listResource({ workspace: ws, resourceType: rt })
+					)
 				)
 			)
 				.flat()
