@@ -1372,6 +1372,10 @@ async fn run_setting_pre_write_hook(
             instance_ip_allowlist::parse_setting(Some(value))
                 .map_err(|e| error::Error::BadRequest(format!("{key}: {e}")))?;
         }
+        windmill_common::global_settings::SECURITY_MONITOR_SETTING if !value.is_null() => {
+            windmill_common::security_monitor::SecurityMonitorSettings::parse(value)
+                .map_err(error::Error::BadRequest)?;
+        }
         MAX_TOKEN_EXPIRATION_DAYS_SETTING => {
             windmill_common::global_settings::parse_max_token_expiration_days(Some(value))
                 .map_err(|e| {

@@ -373,6 +373,8 @@ pub struct GlobalSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub critical_alerts_on_db_oversize: Option<DbOversizeAlert>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub security_monitor: Option<crate::security_monitor::SecurityMonitorSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ducklake_settings: Option<DucklakeSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_instance_pg_databases: Option<CustomInstancePgDatabases>,
@@ -1704,6 +1706,15 @@ pub async fn sync_global_settings_declarative(
             // The validator's messages name the offending field and its expected type,
             // never the submitted value, so they are safe to surface here.
             .map_err(|e| anyhow::anyhow!("{banner_key}: {e}"))?,
+    }
+
+    // An invalid value would read as "disabled" to the monitor, silently stopping it.
+    let monitor_key = crate::global_settings::SECURITY_MONITOR_SETTING;
+    match desired.get(monitor_key) {
+        None | Some(serde_json::Value::Null) => {}
+        Some(v) => crate::security_monitor::SecurityMonitorSettings::parse(v)
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("{monitor_key}: {e}"))?,
     }
 
     let accent_key = crate::global_settings::ACCENT_COLOR_SETTING;

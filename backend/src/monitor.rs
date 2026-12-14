@@ -4693,6 +4693,14 @@ pub async fn monitor_db(
         }
     };
 
+    let security_monitor_f = async {
+        if server_mode && iteration.is_some() && iteration.as_ref().unwrap().should_run(2) {
+            if let Some(db) = conn.as_sql() {
+                windmill_common::security_monitor::tick(db).await;
+            }
+        }
+    };
+
     // Run every 5 minutes (10 iterations * 30s)
     let dispatch_expiring_variables_f = async {
         if server_mode && iteration.is_some() && iteration.as_ref().unwrap().should_run(10) {
@@ -4956,6 +4964,7 @@ pub async fn monitor_db(
         native_triggers_sync_f,
         cleanup_notify_events_f,
         check_expiring_tokens_f,
+        security_monitor_f,
         dispatch_expiring_variables_f,
         cleanup_stale_server_heartbeats_f,
         manage_audit_partitions_f,
