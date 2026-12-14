@@ -242,8 +242,6 @@
 		ownsPageHeader?: boolean
 		/** Previews in the opaque shell whatever the app's `policy.sandbox` says. */
 		forceSandbox?: boolean
-		/** Asked before the preview starts an inline runnable as a job. */
-		confirmInlineRun?: (runnableId: string, runnable: Runnable) => Promise<boolean>
 	}
 
 	let {
@@ -289,7 +287,6 @@
 		onRestore,
 		onSavedNewAppPath,
 		forceSandbox = false,
-		confirmInlineRun = undefined,
 		condensedHeader = false,
 		ownsPageHeader = false,
 		version = undefined,
@@ -2807,7 +2804,6 @@ addEventListener('message', function (e) {
 	{previewOnBehalfOf}
 	gateJobIds={sandboxed}
 	extraSourceWindow={() => externalPreviewWindow}
-	{confirmInlineRun}
 />
 <div
 	bind:clientWidth={rootWidth}

@@ -729,7 +729,6 @@
 						<div class="h-full">
 							<RawAppEditor
 								forceSandbox={gate.isolated}
-								confirmInlineRun={gate.confirmInlineRun}
 								bind:this={rawAppEditor}
 								ownsPageHeader
 								compact={page.url.searchParams.get('view') === 'preview'}

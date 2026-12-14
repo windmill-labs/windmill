@@ -3,9 +3,6 @@
 		/** The editor must render its preview isolated: the viewer has not chosen to run this
 		 * app with their access yet. */
 		isolated: boolean
-		/** Holds the preview's backend runs, which run with the viewer's permissions, until the
-		 * viewer chooses to run the app with their access. */
-		confirmInlineRun: (runnableId: string, runnable: unknown) => Promise<boolean>
 	}
 </script>
 
@@ -23,7 +20,8 @@
 	// the viewer trusts the loaded version: they deployed it, or chose to trust its deployer
 	// (here or in the viewer). Until then a raw app's preview renders isolated (`isolate`) and a
 	// low-code app's does not run at all (`pause`, see appRunHold.ts), with one inline action to
-	// run it.
+	// run it. A raw app isolated for the viewer anyway (its sandbox setting, or a non-member)
+	// shows nothing: running it with their access would not change its preview.
 	// An app seeded from elsewhere (`seedSource`) waits for the viewer to open it instead: its
 	// content is not the workspace's, and a link alone can seed it.
 	let {
@@ -67,6 +65,8 @@
 				}
 				if (!p || hasStoredAppTrust(r.viewer_email, workspace, path, p)) {
 					trusted = true
+				} else if (inline === 'isolate' && r.viewer_isolates) {
+					trusted = false
 				} else {
 					prompt = { ...p, email: r.viewer_email }
 					trusted = false
@@ -100,8 +100,7 @@
 	const render: TrustGateRender = {
 		get isolated() {
 			return trusted !== true
-		},
-		confirmInlineRun: () => (trusted ? Promise.resolve(true) : runsReleased.then(() => true))
+		}
 	}
 </script>
 
@@ -149,8 +148,8 @@
 					title="Preview isolated: deployed by {prompt.deployed_by}"
 					actions={[{ label: 'Run with your access', onClick: onContinue }]}
 				>
-					It can't act as you, and its backend runs wait until you choose to run it with your
-					access. You won't be asked again about what {prompt.deployed_by} deploys here.
+					It can't act as you, so what in it needs your access may not work. You won't be asked
+					again about what {prompt.deployed_by} deploys here.
 				</Alert>
 			{/if}
 		{/if}
