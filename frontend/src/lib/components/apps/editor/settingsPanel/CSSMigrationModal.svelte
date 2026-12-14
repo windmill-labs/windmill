@@ -54,7 +54,17 @@
 		if (!selector || isPending(scope, cssKey)) {
 			return
 		}
-		pending = [...pending, { scope, cssKey, selector, style }]
+		// Rules that share a selector are written one after the other, so each must end with `;`.
+		const declarations = style.trim()
+		pending = [
+			...pending,
+			{
+				scope,
+				cssKey,
+				selector,
+				style: declarations.endsWith(';') ? declarations : `${declarations};`
+			}
+		]
 	}
 
 	function groupBySelector(pending: PendingMigration[]) {
@@ -79,7 +89,7 @@
 	function generateCodeFromMigrations(migrations: Map<string, string[]>) {
 		let code = ''
 		for (const [key, value] of migrations) {
-			code += `${key} {\n\t${value.join(';\n\t')}\n}\n\n`
+			code += `${key} {\n\t${value.join('\n\t')}\n}\n\n`
 		}
 
 		return code
