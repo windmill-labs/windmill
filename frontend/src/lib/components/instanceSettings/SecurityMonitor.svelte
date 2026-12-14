@@ -142,7 +142,8 @@
 		<div class="flex flex-col gap-1">
 			<span class="text-xs font-semibold text-emphasis">Rules</span>
 			<span class="text-xs text-secondary">
-				Changes to these settings are always alerted, to the contacts before and after the change.
+				Changes to the monitor itself always raise an alert, sent to the contacts from before and
+				after the change.
 			</span>
 		</div>
 		{#each RULES as rule (rule.id)}

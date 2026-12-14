@@ -12,7 +12,8 @@ INSERT INTO security_monitor_state (id) VALUES (1);
 
 -- What the monitor raised. Repeats of the same rule and key fold into one row while it stays
 -- active, so a burst becomes one alert; evidence names audit ids and token prefixes, never values.
--- Read only by the server: no grant to windmill_user or windmill_admin.
+-- Read only by the server: the default privileges granted to windmill_user and windmill_admin are
+-- revoked below, so a job's or a user's connection cannot read or forge findings.
 CREATE TABLE security_finding (
     id BIGSERIAL PRIMARY KEY,
     rule_id TEXT NOT NULL,
@@ -29,3 +30,6 @@ CREATE TABLE security_finding (
 );
 CREATE INDEX security_finding_key_idx ON security_finding (rule_id, dedupe_key, last_seen DESC);
 CREATE INDEX security_finding_last_seen_idx ON security_finding (last_seen);
+
+REVOKE ALL ON security_monitor_state, security_finding FROM windmill_user, windmill_admin;
+REVOKE ALL ON SEQUENCE security_finding_id_seq FROM windmill_user, windmill_admin;

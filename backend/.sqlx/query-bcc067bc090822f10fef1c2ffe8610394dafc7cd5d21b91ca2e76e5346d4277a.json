@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id AS \"id!\", workspace_id AS \"workspace_id!\", email, operation AS \"operation!\",\n                  parameters->>'impersonated' AS impersonated\n           FROM audit_partitioned\n           WHERE operation IN ('users.impersonate', 'users.impersonate_service_account')\n             AND timestamp > $1",
+  "query": "SELECT id AS \"id!\", workspace_id AS \"workspace_id!\", email, operation AS \"operation!\",\n                  COALESCE(parameters->>'impersonated', parameters->>'service_account')\n                      AS impersonated\n           FROM audit_partitioned\n           WHERE operation IN ('users.impersonate', 'users.impersonate_service_account')\n             AND timestamp > $1",
   "describe": {
     "columns": [
       {
@@ -42,5 +42,5 @@
       null
     ]
   },
-  "hash": "456f5dd59a47bb7a7adab8c5bb72974364656f6036018e66f16b856a3529f998"
+  "hash": "bcc067bc090822f10fef1c2ffe8610394dafc7cd5d21b91ca2e76e5346d4277a"
 }
