@@ -311,7 +311,7 @@ pub struct WorkspaceSettings {
     pub slack_oauth_client_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slack_oauth_client_secret: Option<String>,
-    /// Why the Slack connection was removed, until Slack is connected again.
+    /// Why Slack needs to be reconnected, until it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slack_connection_notice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

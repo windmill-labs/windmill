@@ -4854,6 +4854,15 @@ pub async fn monitor_db(
         }
     };
 
+    // every 10 iterations (~5min at the default LISTEN_NEW_EVENTS_INTERVAL_SEC)
+    let confirm_slack_bindings_f = async {
+        if server_mode && iteration.is_some() && iteration.as_ref().unwrap().should_run(10) {
+            if let Some(db) = conn.as_sql() {
+                windmill_common::slack_binding::confirm_pending_bindings(db).await;
+            }
+        }
+    };
+
     // Tried every iteration until done: a user whose email is longer than the narrow columns
     // cannot create a workspace, and their cloud usage is not counted, before it is.
     let widen_email_columns_f = async {
@@ -4966,6 +4975,7 @@ pub async fn monitor_db(
         datatable_role_set_sweep_f,
         ai_session_retention_f,
         legacy_secret_upgrade_f,
+        confirm_slack_bindings_f,
         pipeline_freshness_watchdog_f,
         widen_email_columns_f,
         reconcile_unarmed_schedules_f,

@@ -1967,10 +1967,10 @@
 								</Tabs>
 
 								{#if slack_tabs === 'slack_commands'}
-									{#if slack_connection_notice && !slack_team_name}
+									{#if slack_connection_notice}
 										<Alert
 											type="warning"
-											title="Slack is no longer connected"
+											title="Slack needs to be reconnected"
 											class="mb-4"
 											actions={[
 												{

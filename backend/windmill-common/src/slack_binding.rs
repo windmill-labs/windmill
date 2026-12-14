@@ -30,10 +30,10 @@ pub enum TokenCheck {
         /// Empty when Slack names no app for the token.
         app_id: String,
     },
-    /// Slack answered that the token is not valid, with its error code.
+    /// Slack answered that the token is not, or no longer, valid, with its error code.
     Refused(String),
-    /// Slack could not be asked: nothing is known about the token.
-    Unreachable(String),
+    /// Slack could not be asked or gave another answer: nothing is known about the token.
+    Unconfirmed(String),
 }
 
 pub async fn check_bot_token(token: &str) -> TokenCheck {
@@ -48,8 +48,8 @@ pub async fn check_bot_token(token: &str) -> TokenCheck {
     };
     let body = match tokio::time::timeout(Duration::from_secs(5), call).await {
         Ok(Ok(body)) => body,
-        Ok(Err(e)) => return TokenCheck::Unreachable(e.to_string()),
-        Err(_) => return TokenCheck::Unreachable("Slack did not answer in time".to_string()),
+        Ok(Err(e)) => return TokenCheck::Unconfirmed(e.to_string()),
+        Err(_) => return TokenCheck::Unconfirmed("Slack did not answer in time".to_string()),
     };
     match (body["ok"].as_bool(), body["team_id"].as_str()) {
         (Some(true), Some(team_id)) => TokenCheck::Owner {
@@ -59,17 +59,14 @@ pub async fn check_bot_token(token: &str) -> TokenCheck {
         },
         (Some(false), _) => {
             let error = body["error"].as_str().unwrap_or("unknown_error");
+            // Only these say the token itself is unusable; a connection is removed on no other.
             match error {
-                // Slack's own trouble says nothing about the token.
-                "ratelimited"
-                | "internal_error"
-                | "fatal_error"
-                | "service_unavailable"
-                | "request_timeout" => TokenCheck::Unreachable(error.to_string()),
-                _ => TokenCheck::Refused(error.to_string()),
+                "invalid_auth" | "not_authed" | "token_revoked" | "token_expired"
+                | "account_inactive" => TokenCheck::Refused(error.to_string()),
+                _ => TokenCheck::Unconfirmed(error.to_string()),
             }
         }
-        _ => TokenCheck::Unreachable("unexpected answer from auth.test".to_string()),
+        _ => TokenCheck::Unconfirmed("unexpected answer from auth.test".to_string()),
     }
 }
 
@@ -84,8 +81,9 @@ pub async fn token_owner_for_team(token: &str, team_id: &str) -> Result<(String,
         TokenCheck::Refused(e) => Err(Error::BadRequest(format!(
             "Slack did not accept the bot token ({e}). Use the app's Bot User OAuth Token (xoxb-…)."
         ))),
-        TokenCheck::Unreachable(e) => Err(Error::BadRequest(format!(
-            "Could not ask Slack about the bot token ({e}). Try again in a moment."
+        TokenCheck::Unconfirmed(e) => Err(Error::BadRequest(format!(
+            "Slack could not confirm the bot token ({e}). Try again in a moment, and check that \
+             it is the app's Bot User OAuth Token (xoxb-…)."
         ))),
     }
 }
@@ -114,7 +112,7 @@ pub async fn confirm_binding(db: &DB, w_id: &str) -> Result<Option<String>> {
     let check = match get_secret_value_as_admin(db, w_id, WORKSPACE_SLACK_BOT_TOKEN_PATH).await {
         Ok(token) => check_bot_token(&token).await,
         Err(Error::NotFound(_)) => TokenCheck::Refused("no bot token".to_string()),
-        Err(e) => TokenCheck::Unreachable(e.to_string()),
+        Err(e) => TokenCheck::Unconfirmed(e.to_string()),
     };
     let reason = match check {
         TokenCheck::Owner { team_id: owner, app_id, .. } if owner == team_id => {
@@ -129,7 +127,7 @@ pub async fn confirm_binding(db: &DB, w_id: &str) -> Result<Option<String>> {
             .await?;
             return Ok(Some(app_id));
         }
-        TokenCheck::Unreachable(e) => {
+        TokenCheck::Unconfirmed(e) => {
             tracing::warn!(workspace_id = %w_id, "could not confirm the Slack connection: {e}");
             return Ok(None);
         }
@@ -175,4 +173,49 @@ pub async fn confirm_binding(db: &DB, w_id: &str) -> Result<Option<String>> {
         report_critical_error(notice, db.clone(), Some(w_id), None).await;
     }
     Ok(None)
+}
+
+/// Confirms connections made before their app was recorded, a few per call, so that a
+/// workspace's first Slack request after an upgrade does not wait on Slack.
+pub async fn confirm_pending_bindings(db: &DB) {
+    let pending = match sqlx::query_scalar!(
+        "SELECT workspace_id FROM workspace_settings
+         WHERE slack_team_id IS NOT NULL AND slack_app_id IS NULL
+         ORDER BY random() LIMIT 50"
+    )
+    .fetch_all(db)
+    .await
+    {
+        Ok(pending) => pending,
+        Err(e) => {
+            tracing::error!("could not list Slack connections to confirm: {e}");
+            return;
+        }
+    };
+    for w_id in pending {
+        if let Err(e) = confirm_binding(db, &w_id).await {
+            tracing::warn!(workspace_id = %w_id, "could not confirm the Slack connection: {e}");
+        }
+    }
+}
+
+/// Tells the admins of `w_ids`, once, that a request their Slack team sent through another app
+/// reached no workspace: they are connected with a bot token of a different app than the one
+/// their team's members use.
+pub async fn note_other_app(db: &DB, w_ids: &[String]) -> Result<()> {
+    let noted = sqlx::query!(
+        "UPDATE workspace_settings SET slack_connection_notice =
+             'Slack commands and messages from ''' || COALESCE(slack_name, slack_team_id) ||
+             ''' come through another Slack app than the one this workspace is connected with, \
+              so they do not reach it. Reconnect Slack to connect through that app.'
+         WHERE workspace_id = ANY($1) AND slack_connection_notice IS NULL
+         RETURNING workspace_id, slack_connection_notice AS \"notice!\"",
+        w_ids
+    )
+    .fetch_all(db)
+    .await?;
+    for row in noted {
+        report_critical_error(row.notice, db.clone(), Some(&row.workspace_id), None).await;
+    }
+    Ok(())
 }

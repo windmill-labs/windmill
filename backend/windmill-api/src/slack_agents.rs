@@ -200,6 +200,7 @@ pub async fn verify_slack_request(
     .await?;
     let mut req = SlackRequest::default();
     let mut connected = false;
+    let mut other_app = vec![];
     for w in workspaces {
         if !(w.own_app && w.slack_signing_secret.is_some()) {
             let app_id = match w.slack_app_id {
@@ -209,6 +210,9 @@ pub async fn verify_slack_request(
                 }
             };
             if app_id.is_none() || app_id.as_deref() != api_app_id {
+                if app_id.is_some() {
+                    other_app.push(w.workspace_id);
+                }
                 continue;
             }
         }
@@ -227,6 +231,11 @@ pub async fn verify_slack_request(
         }
     }
     if !connected {
+        // Signed by a shared secret and taken by no workspace of the team: those connected through
+        // another app are most likely the ones its members are trying to reach.
+        if instance_verified == Some(true) && !other_app.is_empty() {
+            windmill_common::slack_binding::note_other_app(db, &other_app).await?;
+        }
         return match instance_verified {
             Some(false) => signature_rejected(),
             _ => Ok(SlackRequest::default()),
