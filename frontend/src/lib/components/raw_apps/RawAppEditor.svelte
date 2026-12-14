@@ -111,6 +111,7 @@
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import { conformBuilderAppPolicy } from './builderAppPolicy'
+	import { parseInspectorElement } from './rawAppInspector'
 
 	const operatingWorkspace = useOperatingWorkspace()
 	const roleCaps = useRoleCapabilities()
@@ -229,7 +230,7 @@
 		// Restoring an older deployment from the history drawer. A callback prop
 		// (not `on:restore` forwarding): forwarding a `createEventDispatcher`
 		// event up through these runes-mode components silently drops it.
-		onRestore?: (restoredApp: any) => void
+		onRestore?: (restoredApp: any, version?: number) => void
 		// Deploy created the app at a new path; the page navigates to it. Callback
 		// prop for the same reason as `onRestore` — `on:savedNewAppPath` forwarding
 		// through these runes-mode components is dropped.
@@ -240,6 +241,10 @@
 		condensedHeader?: boolean
 		/** True for the route's own editor: its top bar becomes the page header. */
 		ownsPageHeader?: boolean
+		/** Previews in the opaque shell whatever the app's `policy.sandbox` says. */
+		forceSandbox?: boolean
+		/** Awaited before the preview starts a backend run as the editor's user. */
+		waitToRun?: () => Promise<void>
 	}
 
 	let {
@@ -284,6 +289,8 @@
 		onScreenshotRequester = undefined,
 		onRestore,
 		onSavedNewAppPath,
+		forceSandbox = false,
+		waitToRun,
 		condensedHeader = false,
 		ownsPageHeader = false,
 		version = undefined,
@@ -465,8 +472,9 @@
 	})
 	// An app with sandbox isolation previews the way it runs once deployed: in the
 	// served, opaque-origin shell, framed with the deployed wrapper's flags. The nonce
-	// in its URL authenticates its `windmill:ready`, as in `RawAppPreview`.
-	const sandboxed = $derived(policy?.sandbox === true)
+	// in its URL only ties a `windmill:ready` to a document that knows that URL: app code
+	// in the frame can read it, so it does not tell the shell from the app.
+	const sandboxed = $derived(forceSandbox || policy?.sandbox === true)
 	const previewStorageKey = $derived(rawAppStorageKey(opWorkspace ?? '', path, true))
 	const handshakeNonce = randomSecret()
 	const sandboxedShellUrl = `${PREVIEW_SHELL_URL}?wm_hs=${handshakeNonce}`
@@ -517,8 +525,9 @@ addEventListener('message', function (e) {
 	// chip handed in from the editor before it is sent.
 	let previewShellBuild: { css: string; js: string } | undefined = undefined
 	let previewClearsToSkip = 0
-	// Sandboxed only: the handshake's port, the one channel to the preview that
-	// can't reach a document app code navigated the frame to.
+	// Sandboxed only: the handshake's port. A document the frame is navigated to does
+	// not inherit it, but one that sends a fresh `windmill:ready` with the nonce (which
+	// app code can read) replaces it, so it carries nothing the preview's app may not see.
 	let previewPort: MessagePort | undefined = undefined
 	let externalPreviewPort: MessagePort | undefined = undefined
 	let lastBuild: { css: string; js: string } | undefined = undefined
@@ -784,7 +793,10 @@ addEventListener('message', function (e) {
 		const content = stored === undefined ? undefined : editorFiles({ [path]: stored })[path]
 		if (iframeLoaded && (content === undefined || iframeFiles?.[path] === content)) {
 			iframeFocusPending = undefined
-			iframe?.contentWindow?.postMessage({ type: 'selectFile', path, focus }, '*')
+			iframe?.contentWindow?.postMessage(
+				{ type: 'selectFile', path, focus },
+				window.location.origin
+			)
 		} else {
 			iframeFocusPending = focus ? path : undefined
 		}
@@ -1077,7 +1089,7 @@ addEventListener('message', function (e) {
 				files: filesSnap,
 				version: sharedUiVersion
 			},
-			'*'
+			window.location.origin
 		)
 	}
 
@@ -1123,7 +1135,7 @@ addEventListener('message', function (e) {
 				type: 'setFiles',
 				files: files
 			},
-			'*'
+			window.location.origin
 		)
 	}
 
@@ -1143,7 +1155,7 @@ addEventListener('message', function (e) {
 				pathToSelect: pathToSelect,
 				focus
 			},
-			'*'
+			window.location.origin
 		)
 	}
 
@@ -1153,7 +1165,7 @@ addEventListener('message', function (e) {
 				type: 'setRunnables',
 				dts: genWmillTs(runnables)
 			},
-			'*'
+			window.location.origin
 		)
 	}
 
@@ -1668,7 +1680,17 @@ addEventListener('message', function (e) {
 
 		// Inspector events come exclusively from the preview iframe.
 		if (fromPreview && e.data.type === 'inspectorSelect') {
-			inspectorElement = e.data.element as InspectorElementInfo
+			// Only a pick the user is making: the preview runs the app's code, which can post
+			// this on its own.
+			if (!inspectorEnabled) return
+			const element = parseInspectorElement(e.data.element)
+			if (!element) {
+				console.warn(
+					'The preview reported a picked element of an unexpected shape or size; it was not attached.'
+				)
+				return
+			}
+			inspectorElement = element
 			// Session preview: forward the pick so it can be attached to the chat as a
 			// selector context chip (the app-mode SelectedContext path is separate).
 			// App mode picks one element then exits; the session stays on to keep
@@ -1845,7 +1867,7 @@ addEventListener('message', function (e) {
 	$effect(() => {
 		// Frontend SDK access is sandbox-only, so isolation off gets no credential
 		// here either, however the policy's scope list reads.
-		const scopes = sandboxed ? (policy?.frontend_sdk_scopes ?? []) : []
+		const scopes = policy?.sandbox === true ? (policy?.frontend_sdk_scopes ?? []) : []
 		const ws = opWorkspace
 		// `sandboxed` too: toggling it swaps the shell, which is a new realm.
 		const key = `${sandboxed}|${ws ?? ''}|${scopes.join(',')}`
@@ -2065,7 +2087,7 @@ addEventListener('message', function (e) {
 		const id = randomUUID()
 		return new Promise((resolve) => {
 			flushWaiters.set(id, resolve)
-			target.postMessage({ type: 'flushFiles', id }, '*')
+			target.postMessage({ type: 'flushFiles', id }, window.location.origin)
 		})
 	}
 
@@ -2512,7 +2534,7 @@ addEventListener('message', function (e) {
 		if (iframe && iframeLoaded) {
 			iframe.contentWindow?.postMessage(
 				{ type: 'setDarkMode', dark: darkMode, variant: darkVariant },
-				'*'
+				window.location.origin
 			)
 		}
 		if (previewIframeLoaded) {
@@ -2523,7 +2545,10 @@ addEventListener('message', function (e) {
 	$effect(() => {
 		// Match VS Code's editor font size to Windmill's text-xs.
 		if (iframe && iframeLoaded) {
-			iframe.contentWindow?.postMessage({ type: 'setFontSize', px: editorFontSize.regular }, '*')
+			iframe.contentWindow?.postMessage(
+				{ type: 'setFontSize', px: editorFontSize.regular },
+				window.location.origin
+			)
 		}
 	})
 	$effect(() => {
@@ -2808,6 +2833,7 @@ addEventListener('message', function (e) {
 	{previewOnBehalfOf}
 	gateJobIds={sandboxed}
 	extraSourceWindow={() => externalPreviewWindow}
+	{waitToRun}
 />
 <div
 	bind:clientWidth={rootWidth}
@@ -3065,7 +3091,7 @@ addEventListener('message', function (e) {
 														bundlerType = next
 														iframe?.contentWindow?.postMessage(
 															{ type: 'setBundlerType', bundlerType: next },
-															'*'
+															window.location.origin
 														)
 													}}
 												>
