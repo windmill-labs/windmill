@@ -9,8 +9,9 @@
 	import { Button, DrawerContent } from './common'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { useEditRights } from '$lib/operatorWriteRights'
-	import ResourceEditorDrawer from './ResourceEditorDrawer.svelte'
-	import VariableEditor from './VariableEditor.svelte'
+	import type { Component } from 'svelte'
+	import type ResourceEditorDrawer from './ResourceEditorDrawer.svelte'
+	import type VariableEditor from './VariableEditor.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -28,7 +29,10 @@
 	let jsonViewerContent: any | undefined = $state()
 	// The resource or variable the viewer shows, when the user may edit it.
 	let editable: { kind: 'resource' | 'variable'; path: string } | undefined = $state()
-	let editorMounted: 'resource' | 'variable' | undefined = $state()
+	// Loaded on first Edit: job args render on public run and approval pages, which must not
+	// carry the editors.
+	let ResourceEditorCmp: Component<any> | undefined = $state()
+	let VariableEditorCmp: Component<any> | undefined = $state()
 	let resourceEditor: ResourceEditorDrawer | undefined = $state()
 	let variableEditor: VariableEditor | undefined = $state()
 
@@ -67,8 +71,12 @@
 	async function openEditor() {
 		if (!editable) return
 		const { kind, path } = editable
+		if (kind === 'resource') {
+			ResourceEditorCmp ??= (await import('./ResourceEditorDrawer.svelte')).default
+		} else {
+			VariableEditorCmp ??= (await import('./VariableEditor.svelte')).default
+		}
 		jsonViewer?.closeDrawer()
-		editorMounted = kind
 		await tick()
 		if (kind === 'resource') {
 			await resourceEditor?.initEdit(path)
@@ -78,10 +86,11 @@
 	}
 </script>
 
-{#if editorMounted === 'resource'}
-	<ResourceEditorDrawer bind:this={resourceEditor} workspace={effectiveWorkspace} />
-{:else if editorMounted === 'variable'}
-	<VariableEditor bind:this={variableEditor} workspace={effectiveWorkspace} />
+{#if ResourceEditorCmp}
+	<ResourceEditorCmp bind:this={resourceEditor} workspace={effectiveWorkspace} />
+{/if}
+{#if VariableEditorCmp}
+	<VariableEditorCmp bind:this={variableEditor} workspace={effectiveWorkspace} />
 {/if}
 
 <Drawer bind:this={jsonViewer} size="800px">
