@@ -13,13 +13,17 @@
 	import VariableEditor from './VariableEditor.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
-	const editRights = useEditRights()
 
 	interface Props {
 		value: any
+		/** The job's workspace: a job list can span workspaces, and a path names a different
+		 * item in each. */
+		workspace?: string
 	}
 
-	let { value }: Props = $props()
+	let { value, workspace = undefined }: Props = $props()
+	let effectiveWorkspace = $derived(workspace ?? $operatingWorkspace!)
+	const editRights = useEditRights(() => effectiveWorkspace)
 	let jsonViewer: Drawer | undefined = $state()
 	let jsonViewerContent: any | undefined = $state()
 	// The resource or variable the viewer shows, when the user may edit it.
@@ -33,7 +37,7 @@
 	}
 
 	async function getResource(path: string) {
-		const workspace = $operatingWorkspace!
+		const workspace = effectiveWorkspace
 		editable = undefined
 		const [content, resource] = await Promise.all([
 			ResourceService.getResourceValue({ workspace, path }),
@@ -46,7 +50,7 @@
 	}
 
 	async function getVariable(path: string) {
-		const workspace = $operatingWorkspace!
+		const workspace = effectiveWorkspace
 		editable = undefined
 		const [content, variable] = await Promise.all([
 			VariableService.getVariableValue({ workspace, path }),
@@ -75,9 +79,9 @@
 </script>
 
 {#if editorMounted === 'resource'}
-	<ResourceEditorDrawer bind:this={resourceEditor} workspace={$operatingWorkspace} />
+	<ResourceEditorDrawer bind:this={resourceEditor} workspace={effectiveWorkspace} />
 {:else if editorMounted === 'variable'}
-	<VariableEditor bind:this={variableEditor} workspace={$operatingWorkspace} />
+	<VariableEditor bind:this={variableEditor} workspace={effectiveWorkspace} />
 {/if}
 
 <Drawer bind:this={jsonViewer} size="800px">
