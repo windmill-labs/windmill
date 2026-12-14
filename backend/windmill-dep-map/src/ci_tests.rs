@@ -47,7 +47,28 @@ pub struct CiTestSkip {
     pub test_script_path: String,
     /// `<kind>/<path>` of the item the run would have tested.
     pub tested_item: String,
+    /// Ends with the action that has the test run; rendered after "Not run: ", so it starts
+    /// lowercase and has no closing period.
     pub reason: String,
+}
+
+/// One run of a CI test: its test script against one tested item.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CiTestRun {
+    pub test_script_path: String,
+    pub item_kind: String,
+    pub item_path: String,
+    /// Named only by a wildcard pattern, not by the item's own path.
+    pub by_pattern: bool,
+}
+
+/// What admitting a set of runs would do, without queueing any.
+#[derive(Default)]
+pub struct CiTestRunCheck {
+    pub skipped: Vec<CiTestSkip>,
+    /// Runs named only by a pattern whose identity cannot write the item: a pattern names the
+    /// items its test can write, so these test nothing and are neither queued nor skipped.
+    pub untested: Vec<CiTestRun>,
 }
 
 #[derive(Default)]
@@ -78,10 +99,22 @@ pub fn ci_test_item_perms_query(kind: &str) -> Option<&'static str> {
     }
 }
 
+/// The `u/<user>` or `f/<folder>` a wildcard pattern stays within, when its first two
+/// segments are literal.
+fn ci_test_pattern_namespace(pattern: &str) -> Option<String> {
+    let namespace: Vec<&str> = pattern.splitn(3, '/').take(2).collect();
+    if namespace.len() < 2 || namespace.iter().any(|s| s.contains('*') || s.is_empty()) {
+        return None;
+    }
+    Some(namespace.join("/"))
+}
+
 /// Whether a CI test running as `authed` may name `kind/path`: it must be able to write the
 /// item, or, for a wildcard pattern, the user or folder the pattern stays within. Read access
-/// to a folder is not enough. Checked when the test is deployed and again for every run, since
-/// grants change after a deploy and a wildcard only names concrete items at run time.
+/// to a folder is not enough. A pattern spanning several users or folders is accepted for
+/// anyone: what it names is only known per run, and each run is checked against the concrete
+/// item it tests. Checked when the test is deployed and again for every run, since grants
+/// change after a deploy and a wildcard only names concrete items at run time.
 pub async fn can_name_ci_test_target(
     authed: &windmill_api_auth::ApiAuthed,
     db: &sqlx::Pool<sqlx::Postgres>,
@@ -104,19 +137,13 @@ pub async fn can_name_ci_test_target(
         .await
         .is_ok());
     }
-    let namespace: Vec<&str> = path.splitn(3, '/').take(2).collect();
-    if namespace.len() < 2 || namespace.iter().any(|s| s.contains('*') || s.is_empty()) {
-        return Ok(false);
-    }
+    let Some(namespace) = ci_test_pattern_namespace(path) else {
+        return Ok(true);
+    };
     Ok(
-        windmill_api_auth::require_rename_destination_writer(
-            authed,
-            &namespace.join("/"),
-            w_id,
-            db,
-        )
-        .await
-        .is_ok(),
+        windmill_api_auth::require_rename_destination_writer(authed, &namespace, w_id, db)
+            .await
+            .is_ok(),
     )
 }
 
@@ -305,6 +332,16 @@ pub async fn trigger_ci_tests_for_item(
     _item_kind: &str,
 ) -> error::Result<CiTestRuns> {
     Ok(CiTestRuns::default())
+}
+
+/// Without the enterprise build no CI test is ever queued, so none is reported as skipped.
+#[cfg(not(feature = "private"))]
+pub async fn check_ci_test_runs(
+    _db: &sqlx::Pool<sqlx::Postgres>,
+    _w_id: &str,
+    _runs: Vec<CiTestRun>,
+) -> error::Result<CiTestRunCheck> {
+    Ok(CiTestRunCheck::default())
 }
 
 #[cfg(not(feature = "private"))]

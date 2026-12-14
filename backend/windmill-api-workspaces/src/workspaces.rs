@@ -6452,6 +6452,32 @@ async fn get_default_scripts(
 }
 
 #[cfg(feature = "enterprise")]
+/// The default app is opened by the frontend as `/apps/get/<path>`, so it must be an app path
+/// of the workspace's shape: `u/`, `f/` or `g/` and at least two names, none empty, `.` or `..`,
+/// and no character that would end or re-read a URL path (`?`, `#`, `%`, `\`, control
+/// characters). Wider than `check_proper_path`, so apps stored before that check can still be
+/// chosen. An empty value clears the setting.
+fn check_default_app_path(path: &str) -> Result<()> {
+    if path.is_empty() {
+        return Ok(());
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    let valid = segments.len() >= 3
+        && matches!(segments[0], "u" | "f" | "g")
+        && segments.iter().all(|s| !s.is_empty() && *s != "." && *s != "..")
+        && !path
+            .chars()
+            .any(|c| matches!(c, '?' | '#' | '%' | '\\') || c.is_control());
+    if valid {
+        return Ok(());
+    }
+    Err(Error::BadRequest(format!(
+        "Default app path '{path}' is not an app path: it must be of the form u/<user>/<name>, \
+         f/<folder>/<name> or g/<group>/<name>"
+    )))
+}
+
+#[cfg(feature = "enterprise")]
 async fn edit_default_app(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
@@ -6467,6 +6493,9 @@ async fn edit_default_app(
     }
 
     require_admin(authed.is_admin, &authed.username)?;
+    if let Some(path) = new_config.default_app_path.as_deref() {
+        check_default_app_path(path)?;
+    }
 
     let mut tx = db.begin().await?;
 
@@ -7521,7 +7550,7 @@ async fn user_workspaces(
     for r in rows {
         let role = windmill_common::roles::resolve_role_name(r.workspace_role, r.operator);
         let (capabilities, hub) = if r.is_admin {
-            (windmill_common::roles::RoleCapabilities::FULL, None)
+            (windmill_common::roles::RoleCapabilities::ADMIN, None)
         } else {
             match windmill_common::roles::workspace_roles(&db, &r.id)
                 .await?

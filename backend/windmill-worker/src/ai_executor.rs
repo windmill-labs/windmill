@@ -890,6 +890,7 @@ pub async fn handle_ai_agent_job(
             job,
             conn,
             0,
+            &windmill_common::workspaces::InterpolationBudget::new(),
         )
         .await?;
         let mut brain = match brain {

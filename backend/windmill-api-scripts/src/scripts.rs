@@ -2158,8 +2158,8 @@ async fn create_script_internal<'c>(
             } else {
                 ci_test_warnings.push(format!(
                     "The test reference {}/{} was not saved: {} cannot write it. A CI test can \
-                     only name items its deployer can write, and a wildcard must stay within a \
-                     user or folder they can write, as in f/<folder>/**.",
+                     only name items its deployer can write, and a wildcard within one user or \
+                     folder, as in f/<folder>/**, only one they can write.",
                     item.kind, item.path, authed.username
                 ));
             }
@@ -5154,12 +5154,90 @@ async fn diff_raw_scripts_with_deployed(
     Ok(Json(mismatched))
 }
 
-#[derive(Serialize, FromRow)]
+#[derive(Serialize)]
 struct CiTestResult {
     test_script_path: String,
     job_id: Option<sqlx::types::Uuid>,
     status: Option<String>,
     started_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Why the test would not run for this item if it were deployed now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped_reason: Option<String>,
+    /// Named by a wildcard pattern rather than by its own path.
+    #[serde(skip)]
+    by_pattern: bool,
+}
+
+#[derive(FromRow)]
+struct CiTestResultRow {
+    test_script_path: String,
+    job_id: Option<sqlx::types::Uuid>,
+    status: Option<String>,
+    started_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl From<CiTestResultRow> for CiTestResult {
+    fn from(r: CiTestResultRow) -> Self {
+        CiTestResult {
+            test_script_path: r.test_script_path,
+            job_id: r.job_id,
+            status: r.status,
+            started_at: r.started_at,
+            skipped_reason: None,
+            by_pattern: false,
+        }
+    }
+}
+
+/// Results of tested items keyed by `(kind, path)`: for each, one result per test, the run
+/// named by the item's own path kept over one reached through a pattern, with
+/// `skipped_reason` set where the test would be skipped if the item were deployed now, and
+/// without the runs that test nothing. The reasons are advisory: when they cannot be worked
+/// out the results are returned without them.
+async fn attach_ci_test_skips(
+    db: &DB,
+    w_id: &str,
+    results: &mut HashMap<(String, String), Vec<CiTestResult>>,
+) {
+    let mut runs = vec![];
+    for ((kind, path), item_results) in results.iter_mut() {
+        item_results.sort_by(|a, b| {
+            (&a.test_script_path, a.by_pattern).cmp(&(&b.test_script_path, b.by_pattern))
+        });
+        item_results.dedup_by(|a, b| a.test_script_path == b.test_script_path);
+        runs.extend(item_results.iter().map(|r| windmill_dep_map::ci_tests::CiTestRun {
+            test_script_path: r.test_script_path.clone(),
+            item_kind: kind.clone(),
+            item_path: path.clone(),
+            by_pattern: r.by_pattern,
+        }));
+    }
+    if runs.is_empty() {
+        return;
+    }
+    let check = match windmill_dep_map::ci_tests::check_ci_test_runs(db, w_id, runs).await {
+        Ok(check) => check,
+        Err(e) => {
+            tracing::warn!("could not check the CI test runs of {w_id}: {e:#}");
+            return;
+        }
+    };
+    for run in check.untested {
+        if let Some(item_results) = results.get_mut(&(run.item_kind, run.item_path)) {
+            item_results.retain(|r| r.test_script_path != run.test_script_path);
+        }
+    }
+    for skip in check.skipped {
+        let Some((kind, path)) = skip.tested_item.split_once('/') else {
+            continue;
+        };
+        if let Some(r) = results
+            .get_mut(&(kind.to_string(), path.to_string()))
+            .and_then(|rs| rs.iter_mut().find(|r| r.test_script_path == skip.test_script_path))
+        {
+            r.skipped_reason = Some(skip.reason);
+        }
+    }
 }
 
 #[derive(FromRow)]
@@ -5178,6 +5256,8 @@ impl From<CiTestResultWithPattern> for CiTestResult {
             job_id: r.job_id,
             status: r.status,
             started_at: r.started_at,
+            skipped_reason: None,
+            by_pattern: false,
         }
     }
 }
@@ -5193,7 +5273,7 @@ async fn get_ci_test_results(
     // Exact matches — uses the primary ci_test_reference index.
     // Job lookup is scoped by trigger so multi-target tests report the right job per target.
     let exact = sqlx::query_as!(
-        CiTestResult,
+        CiTestResultRow,
         r#"SELECT
             ctr.test_script_path,
             j.id as "job_id?",
@@ -5258,16 +5338,20 @@ async fn get_ci_test_results(
     let mut results: Vec<CiTestResult> = exact
         .into_iter()
         .filter(|r| allowed(&r.test_script_path))
+        .map(CiTestResult::from)
         .collect();
     results.extend(
         wildcard
             .into_iter()
             .filter(|r| allowed(&r.test_script_path))
             .filter(|r| windmill_common::schema::ci_test_path_matches(path, &r.tested_item_path))
-            .map(CiTestResult::from),
+            .map(|r| CiTestResult { by_pattern: true, ..r.into() }),
     );
+    let key = (kind, path.to_string());
+    let mut by_item = HashMap::from([(key.clone(), results)]);
+    attach_ci_test_skips(&db, &w_id, &mut by_item).await;
 
-    Ok(Json(results))
+    Ok(Json(by_item.remove(&key).unwrap_or_default()))
 }
 
 #[derive(Deserialize)]
@@ -5338,10 +5422,10 @@ async fn get_ci_test_results_batch(
     let allowed = build_scope_path_predicate(&authed, "scripts", "read");
 
     // Initialize every requested key with an empty vec so the response shape matches input.
-    let mut result_map: HashMap<String, Vec<CiTestResult>> = req
+    let mut result_map: HashMap<(String, String), Vec<CiTestResult>> = req
         .items
         .iter()
-        .map(|it| (format!("{}:{}", it.kind, it.path), Vec::new()))
+        .map(|it| ((it.kind.clone(), it.path.clone()), Vec::new()))
         .collect();
 
     // Group paths by kind so we can do one exact query + one wildcard query per distinct kind.
@@ -5389,7 +5473,7 @@ async fn get_ci_test_results_batch(
         .await?;
 
         for row in exact.into_iter().filter(|r| allowed(&r.test_script_path)) {
-            let key = format!("{}:{}", kind, row.tested_item_path);
+            let key = (kind.clone(), row.tested_item_path.clone());
             if let Some(bucket) = result_map.get_mut(&key) {
                 bucket.push(row.into());
             }
@@ -5434,20 +5518,29 @@ async fn get_ci_test_results_batch(
                     &row.tested_item_path,
                 )
             {
-                let key = format!("{}:{}", kind, row.requested_path);
+                let key = (kind.clone(), row.requested_path);
                 if let Some(bucket) = result_map.get_mut(&key) {
                     bucket.push(CiTestResult {
                         test_script_path: row.test_script_path,
                         job_id: row.job_id,
                         status: row.status,
                         started_at: row.started_at,
+                        skipped_reason: None,
+                        by_pattern: true,
                     });
                 }
             }
         }
     }
 
-    Ok(Json(result_map))
+    attach_ci_test_skips(&db, &w_id, &mut result_map).await;
+
+    Ok(Json(
+        result_map
+            .into_iter()
+            .map(|((kind, path), results)| (format!("{kind}:{path}"), results))
+            .collect(),
+    ))
 }
 
 #[derive(Deserialize)]

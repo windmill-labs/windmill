@@ -186,6 +186,27 @@ pub struct WorkspaceGitSyncSettings {
     pub extra_include_path: Option<Vec<String>>,
 }
 
+impl WorkspaceGitSyncSettings {
+    /// The object types the repository at `resource_path` (with or without its
+    /// `$res:` prefix) syncs: its own include types, else the workspace's. Empty
+    /// for a repository these settings do not list.
+    pub fn repo_include_types(&self, resource_path: &str) -> Vec<ObjectType> {
+        let wanted = resource_path.strip_prefix("$res:").unwrap_or(resource_path);
+        let Some(repo) = self.repositories.iter().find(|r| {
+            r.git_repo_resource_path
+                .strip_prefix("$res:")
+                .unwrap_or(&r.git_repo_resource_path)
+                == wanted
+        }) else {
+            return vec![];
+        };
+        match repo.settings.as_ref() {
+            Some(s) if !s.include_type.is_empty() => s.include_type.clone(),
+            _ => self.include_type.clone().unwrap_or_default(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Default)]
 pub struct WorkspaceDeploymentUISettings {
     pub include_path: Vec<String>,
@@ -465,6 +486,48 @@ pub fn sync_script_meets_min_version(path: &str, min_version: u32) -> bool {
         });
 
     current >= min_version // this works on assumption that all scripts in hub have sequential ids
+}
+
+/// First hub version of the git sync script that runs git with argument lists
+/// instead of `sh` command lines; `None` until that version is pinned. Earlier
+/// versions and workspace scripts get the stricter input checks they need.
+pub const GIT_SYNC_ARGUMENT_LISTS_HUB_VERSION: Option<u32> = None;
+
+/// Whether the git sync script queued at `path` passes its inputs to git as
+/// separate arguments, never through a shell command line.
+pub fn git_sync_script_takes_argument_lists(path: &str) -> bool {
+    git_sync_script_is_at_least(path, GIT_SYNC_ARGUMENT_LISTS_HUB_VERSION)
+}
+
+fn git_sync_script_is_at_least(path: &str, min: Option<u32>) -> bool {
+    let mut parts = path.split('/');
+    let (Some("hub"), Some(id), Some(name), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let latest_name = LATEST_GIT_SYNC_SCRIPT_PATH.rsplit('/').next();
+    min.is_some_and(|min| Some(name) == latest_name && id.parse::<u32>().is_ok_and(|id| id >= min))
+}
+
+#[cfg(test)]
+mod git_sync_script_version_tests {
+    use super::git_sync_script_is_at_least as at_least;
+
+    #[test]
+    fn only_the_hub_sync_script_from_that_version_on() {
+        let p = |id: u32| format!("hub/{id}/sync-script-to-git-repo-windmill");
+        assert!(at_least(&p(40000), Some(40000)));
+        assert!(at_least(&p(40001), Some(40000)));
+        assert!(!at_least(&p(39999), Some(40000)));
+        assert!(!at_least(&p(40000), None));
+        assert!(!at_least("hub/40000/some-other-script", Some(40000)));
+        assert!(!at_least(
+            "f/40000/sync-script-to-git-repo-windmill",
+            Some(40000)
+        ));
+        assert!(!at_least("f/sync/new_sync", Some(1)));
+    }
 }
 
 /// How auto-pull triggers are delivered for a repository.
@@ -2390,7 +2453,7 @@ async fn resolve_datatable_connection_unchecked(
     } else {
         // Name the data table too: the caller asked for one by name, and a bare
         // "resource f/x/y does not exist" leaves them to work out which one points at it.
-        transform_json_unchecked(
+        transform_json_value_unchecked(
             &serde_json::Value::String(format!("$res:{}", database.resource_path)),
             &governing.workspace_id,
             db,
@@ -3649,7 +3712,7 @@ async fn ducklake_conn_data(
             serde_json::to_value(&pg_creds)
                 .map_err(|e| Error::internal_err(format!("Error serializing pg creds: {}", e)))?
         } else {
-            transform_json_unchecked(
+            transform_json_value_unchecked(
                 &serde_json::Value::String(format!("$res:{}", ducklake.catalog.resource_path)),
                 w_id,
                 db,
@@ -4131,7 +4194,177 @@ pub async fn transform_json_value_unchecked(
     w_id: &str,
     db: &DB,
 ) -> Result<serde_json::Value> {
-    transform_json_unchecked(value, w_id, db).await
+    transform_json_unchecked(value, w_id, db, 0, &InterpolationBudget::new()).await
+}
+
+/// Most object/array levels plus `$res:`/`$var:` indirections one interpolation may go
+/// through. Every resolver counts against it, so a circular `$res:` reference ends in
+/// an error instead of recursing forever.
+pub const MAX_RESOURCE_INTERPOLATION_DEPTH: u8 = 50;
+
+pub fn interpolation_depth_exceeded() -> Error {
+    Error::internal_err(format!(
+        "Maximum resource/variable interpolation depth ({MAX_RESOURCE_INTERPOLATION_DEPTH}) \
+         exceeded; this usually indicates a circular `$res:` or `$var:` reference"
+    ))
+}
+
+pub const MAX_INTERPOLATION_LOOKUPS_ENV: &str = "RESOURCE_INTERPOLATION_MAX_REFERENCES";
+pub const MAX_INTERPOLATED_REPEAT_MB_ENV: &str = "RESOURCE_INTERPOLATION_MAX_REPEATED_MB";
+
+lazy_static::lazy_static! {
+    /// Most `$res:`/`$var:`/`$jsonvar:` references one interpolation resolves, repeats
+    /// included. A resource value typically holds a handful of references.
+    pub static ref MAX_INTERPOLATION_LOOKUPS: u32 = std::env::var(MAX_INTERPOLATION_LOOKUPS_ENV)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10_000);
+    /// Most bytes one interpolation copies from resources and variables it already resolved
+    /// once. Content resolved for the first time is not counted: it is bounded by what is
+    /// stored, while repeats are what let a chain of resources each referencing the next N
+    /// times expand to N^depth copies.
+    pub static ref MAX_INTERPOLATED_REPEAT_BYTES: usize = std::env::var(MAX_INTERPOLATED_REPEAT_MB_ENV)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(64)
+        .saturating_mul(1024 * 1024);
+}
+
+/// The work one top-level interpolation may do, shared down its recursion, and the
+/// resources it already resolved, so a resource referenced many times is fetched once.
+/// A cached value is returned only after the caller ran its per-reference checks.
+#[derive(Default)]
+pub struct InterpolationBudget {
+    lookups: std::sync::atomic::AtomicU32,
+    bytes: std::sync::atomic::AtomicUsize,
+    resolved: std::sync::Mutex<std::collections::HashMap<String, (serde_json::Value, usize)>>,
+    resolving: std::sync::Mutex<std::collections::HashSet<String>>,
+    variables_seen: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl InterpolationBudget {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Counts one reference.
+    pub fn lookup(&self) -> Result<()> {
+        let n = self
+            .lookups
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let limit = *MAX_INTERPOLATION_LOOKUPS;
+        if n > limit {
+            return Err(Error::BadRequest(format!(
+                "Resource/variable interpolation resolves more than {limit} `$res:`/`$var:` \
+                 references. The limit is set by the environment variable \
+                 {MAX_INTERPOLATION_LOOKUPS_ENV} on servers and workers."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Counts `n` bytes of already resolved content copied again into the output.
+    fn charge_repeat(&self, n: usize) -> Result<()> {
+        let total = self
+            .bytes
+            .fetch_add(n, std::sync::atomic::Ordering::Relaxed)
+            + n;
+        let limit = *MAX_INTERPOLATED_REPEAT_BYTES;
+        if total > limit {
+            return Err(Error::BadRequest(format!(
+                "Resource/variable interpolation copies more than {} MiB of resources and \
+                 variables it references more than once ({total} bytes so far). The limit is \
+                 set in MiB by the environment variable {MAX_INTERPOLATED_REPEAT_MB_ENV} on \
+                 servers and workers.",
+                limit / (1024 * 1024)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Counts a variable value of `len` bytes, when this interpolation already resolved
+    /// variable `path`.
+    pub fn charge_variable(&self, path: &str, len: usize) -> Result<()> {
+        let first = self
+            .variables_seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_string());
+        if first {
+            Ok(())
+        } else {
+            self.charge_repeat(len)
+        }
+    }
+
+    /// The resolved value of resource `path`, if this interpolation resolved it before;
+    /// its size is charged again, since it is copied again.
+    pub fn cached(&self, path: &str) -> Result<Option<serde_json::Value>> {
+        let hit = self
+            .resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .map(|(v, size)| (v.clone(), *size));
+        match hit {
+            Some((v, size)) => {
+                self.charge_repeat(size)?;
+                Ok(Some(v))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Marks resource `path` as being resolved. Reaching it again before `remember` means its
+    /// value references itself: that ends here, since each level of the recursion costs tens
+    /// of KB of stack and the depth bound alone is reached only after the stack runs out.
+    /// A failed resolution leaves the mark, which is harmless as the error ends the
+    /// interpolation that owns this budget.
+    pub fn enter(&self, path: &str) -> Result<()> {
+        let new = self
+            .resolving
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_string());
+        if !new {
+            return Err(Error::BadRequest(format!(
+                "{path} references itself through its `$res:` references. Point one of them \
+                 at another resource."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Records the resolved value of resource `path` and ends its `enter`.
+    pub fn remember(&self, path: &str, v: &serde_json::Value) {
+        self.resolving
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(path);
+        let size = json_size(v);
+        self.resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_string(), (v.clone(), size));
+    }
+}
+
+/// Length of `v` serialized as JSON, without building the string.
+fn json_size(v: &serde_json::Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut c = Count(0);
+    let _ = serde_json::to_writer(&mut c, v);
+    c.0
 }
 
 // This does not check for any permission. Should never be displayed to a user.
@@ -4140,21 +4373,28 @@ async fn transform_json_unchecked(
     value: &serde_json::Value,
     w_id: &str,
     db: &DB,
+    depth: u8,
+    budget: &InterpolationBudget,
 ) -> Result<serde_json::Value> {
+    if depth >= MAX_RESOURCE_INTERPOLATION_DEPTH {
+        return Err(interpolation_depth_exceeded());
+    }
     let value = match value {
         serde_json::Value::Object(map) => {
             let mut transformed_map = serde_json::Map::new();
             for (key, val) in map {
-                let transformed_val = transform_json_unchecked(val, w_id, db).await?;
-                transformed_map.insert(key.clone(), serde_json::to_value(transformed_val)?);
+                let transformed_val =
+                    transform_json_unchecked(val, w_id, db, depth + 1, budget).await?;
+                transformed_map.insert(key.clone(), transformed_val);
             }
             serde_json::Value::Object(transformed_map)
         }
         serde_json::Value::Array(arr) => {
             let mut transformed_array = Vec::new();
             for val in arr {
-                let transformed_val = transform_json_unchecked(val, w_id, db).await?;
-                transformed_array.push(serde_json::to_value(transformed_val)?);
+                let transformed_val =
+                    transform_json_unchecked(val, w_id, db, depth + 1, budget).await?;
+                transformed_array.push(transformed_val);
             }
             serde_json::Value::Array(transformed_array)
         }
@@ -4163,6 +4403,11 @@ async fn transform_json_unchecked(
             // `fetch_one` reports it as "no rows returned by a query that expected to
             // return at least one row" -- which names neither what was missing nor where.
             let path = &s[5..];
+            budget.lookup()?;
+            if let Some(v) = budget.cached(path)? {
+                return Ok(v);
+            }
+            budget.enter(path)?;
             let resource = sqlx::query_scalar!(
                 "SELECT value AS \"value!: _\" FROM resource WHERE workspace_id = $1 AND path = $2",
                 &w_id,
@@ -4172,10 +4417,13 @@ async fn transform_json_unchecked(
             .await
             .map_err(to_anyhow)?
             .ok_or_else(|| Error::NotFound(format!("resource {path} does not exist")))?;
-            transform_json_unchecked(&resource, w_id, db).await?
+            let resolved = transform_json_unchecked(&resource, w_id, db, depth + 1, budget).await?;
+            budget.remember(path, &resolved);
+            resolved
         }
         serde_json::Value::String(s) if s.starts_with("$var:") => {
             let path = &s[5..];
+            budget.lookup()?;
             let (value, is_secret): (String, bool) = sqlx::query_as(
                 "SELECT value::text, is_secret FROM variable WHERE workspace_id = $1 AND path = $2",
             )
@@ -4197,6 +4445,7 @@ async fn transform_json_unchecked(
             } else {
                 value
             };
+            budget.charge_variable(path, value.len())?;
             serde_json::Value::String(value)
         }
         s @ serde_json::Value::String(_) => s.clone(),

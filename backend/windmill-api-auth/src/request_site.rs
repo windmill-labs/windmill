@@ -120,6 +120,60 @@ impl Foreign {
     }
 }
 
+/// The Fetch Metadata of a request refused by [`intent_refusal`], for the error and the log.
+#[derive(Debug, PartialEq)]
+pub struct FetchMetadata {
+    pub dest: String,
+    pub mode: String,
+    pub user: String,
+}
+
+/// `None` when the request's Fetch Metadata shows a request the user or the application chose:
+/// - a script's `fetch`, XHR or `EventSource`: destination `empty`, mode `cors` or
+///   `same-origin` (a `no-cors` fetch is what a page uses to fire a request it cannot read);
+/// - a top-level navigation (destination `document`, mode `navigate`) the user made: a link
+///   clicked or a URL typed (`Sec-Fetch-User: ?1`), or one the browser itself started
+///   (`Sec-Fetch-Site: none`: a bookmark, the address bar, a link from another application).
+///
+/// Everything else is refused: images, frames, embeds, stylesheets, scripts, and navigations a
+/// page made without the user. A request with neither `Sec-Fetch-Dest` nor `Sec-Fetch-Mode` is
+/// not refused: browsers send them only to potentially trustworthy URLs (so never on plain
+/// http) and non-browser clients never do.
+pub fn intent_refusal(headers: &HeaderMap) -> Option<FetchMetadata> {
+    let value = |name: &str| {
+        headers
+            .get(name)
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).to_ascii_lowercase())
+    };
+    let (dest, mode) = (value("sec-fetch-dest"), value("sec-fetch-mode"));
+    if dest.is_none() && mode.is_none() {
+        return None;
+    }
+    let (dest, mode) = (dest.unwrap_or_default(), mode.unwrap_or_default());
+    let user = value("sec-fetch-user").unwrap_or_default();
+    let deliberate = match (dest.as_str(), mode.as_str()) {
+        ("empty", "cors" | "same-origin") => true,
+        ("document", "navigate") => {
+            user == "?1" || value("sec-fetch-site").as_deref() == Some("none")
+        }
+        _ => false,
+    };
+    (!deliberate).then_some(FetchMetadata { dest, mode, user })
+}
+
+/// Whether a GET the session cookie may not act on, because it comes from another site or
+/// was sent without the user or a script choosing it, authenticates on its own `token` query
+/// parameter instead. The viewer's session is then never used, and a junk `token` fails to
+/// authenticate rather than falling back to the cookie, so an embedded `?token=` URL keeps
+/// working for a signed-in viewer.
+pub fn query_token_outranks_cookie(method: &http::Method, headers: &HeaderMap, uri: &Uri) -> bool {
+    method == http::Method::GET
+        && uri.query().is_some_and(|q| {
+            url::form_urlencoded::parse(q.as_bytes()).any(|(k, v)| k == "token" && !v.is_empty())
+        })
+        && (intent_refusal(headers).is_some() || foreign_request(headers, uri).is_some())
+}
+
 /// How to let pages of another site use the session cookie.
 pub const TRUSTED_ORIGINS_HINT: &str =
     "To allow another site, add it to SESSION_COOKIE_TRUSTED_ORIGINS (comma-separated).";
@@ -360,5 +414,119 @@ mod tests {
         );
         assert_eq!(host_of(""), None);
         assert_eq!(host_of("not a host"), None);
+    }
+}
+
+#[cfg(test)]
+mod fetch_metadata_tests {
+    use super::*;
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(*k, v.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn requests_the_user_or_a_script_made_are_accepted() {
+        for pairs in [
+            &[][..],
+            &[("sec-fetch-site", "same-origin")][..],
+            &[("sec-fetch-dest", "empty"), ("sec-fetch-mode", "cors")][..],
+            &[
+                ("sec-fetch-dest", "empty"),
+                ("sec-fetch-mode", "same-origin"),
+            ][..],
+            &[
+                ("sec-fetch-dest", "document"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-user", "?1"),
+            ][..],
+            &[
+                ("sec-fetch-dest", "document"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-site", "none"),
+            ][..],
+        ] {
+            assert_eq!(intent_refusal(&headers(pairs)), None, "{pairs:?}");
+        }
+    }
+
+    #[test]
+    fn subresources_and_unprompted_navigations_are_refused() {
+        for pairs in [
+            &[("sec-fetch-dest", "image"), ("sec-fetch-mode", "no-cors")][..],
+            &[
+                ("sec-fetch-dest", "iframe"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-user", "?1"),
+            ][..],
+            &[("sec-fetch-dest", "empty"), ("sec-fetch-mode", "no-cors")][..],
+            &[
+                ("sec-fetch-dest", "document"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-site", "same-origin"),
+            ][..],
+            &[("sec-fetch-mode", "navigate")][..],
+        ] {
+            assert!(intent_refusal(&headers(pairs)).is_some(), "{pairs:?}");
+        }
+    }
+
+    #[test]
+    fn query_token_outranks_the_cookie_only_where_the_cookie_may_not_act() {
+        let image = &[
+            ("sec-fetch-site", "same-origin"),
+            ("sec-fetch-dest", "image"),
+            ("sec-fetch-mode", "no-cors"),
+        ][..];
+        let script = &[
+            ("sec-fetch-site", "same-origin"),
+            ("sec-fetch-dest", "empty"),
+            ("sec-fetch-mode", "cors"),
+        ][..];
+        let get = http::Method::GET;
+        let with = |q: &str| {
+            format!("/api/w/x/jobs/run_wait_result/p/u/a/b{q}")
+                .parse::<Uri>()
+                .unwrap()
+        };
+        assert!(query_token_outranks_cookie(
+            &get,
+            &headers(image),
+            &with("?token=t")
+        ));
+        assert!(query_token_outranks_cookie(
+            &get,
+            &headers(&[("sec-fetch-site", "cross-site")]),
+            &with("?a=1&token=t")
+        ));
+        assert!(!query_token_outranks_cookie(
+            &get,
+            &headers(image),
+            &with("")
+        ));
+        assert!(!query_token_outranks_cookie(
+            &get,
+            &headers(image),
+            &with("?token=")
+        ));
+        assert!(!query_token_outranks_cookie(
+            &get,
+            &headers(script),
+            &with("?token=t")
+        ));
+        assert!(!query_token_outranks_cookie(
+            &get,
+            &headers(&[]),
+            &with("?token=t")
+        ));
+        assert!(!query_token_outranks_cookie(
+            &http::Method::POST,
+            &headers(image),
+            &with("?token=t")
+        ));
     }
 }
