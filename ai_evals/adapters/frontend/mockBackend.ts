@@ -70,14 +70,6 @@ export interface BenchmarkWorkspaceResource {
 	resource_type: string
 	value?: Record<string, unknown>
 	description?: string
-	/** A database's tables, as `get_db_schema` reads them: schema, table, then column. */
-	dbSchema?: Record<string, Record<string, Record<string, BenchmarkDbColumn>>>
-}
-
-export interface BenchmarkDbColumn {
-	type: string
-	required: boolean
-	default?: string
 }
 
 /** A resource type the instance holds. */
