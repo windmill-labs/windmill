@@ -2471,7 +2471,14 @@ async fn proxy(
                 Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
             ))
         } else {
-            let bytes = response.bytes().await.map_err(to_anyhow)?;
+            let bytes = windmill_ai::retry::read_body_capped(
+                response,
+                windmill_ai::retry::MAX_RESPONSE_BODY_BYTES,
+            )
+            .await
+            .map_err(|e| {
+                Error::internal_err(format!("Failed to read the AI provider's response: {e}"))
+            })?;
             crate::ai_free_tier_oss::record_json_usage(db.clone(), lease, &bytes);
             axum::body::Body::from(bytes)
         };
