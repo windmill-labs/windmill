@@ -431,7 +431,7 @@
 					"type": "string"
 				},
 				"resource_value": {
-					"description": "With resource_type: the resource's non-secret fields, matching the type's schema. The user can correct them on the card.",
+					"description": "With resource_type: the resource's non-secret fields, matching the type's schema, as literal values (no \"$var:\" or \"$res:\" references). The user can correct them on the card.",
 					"type": "object",
 					"propertyNames": {
 						"type": "string"
@@ -476,7 +476,7 @@
 	},
 	{
 		"name": "update_user_instructions",
-		"description": "Modify your own persistent personal instructions for the Global assistant. Use when the user asks you to remember a preference, always/never do something, or change/stop a behavior. Edits only the user-level instructions (the USER INSTRUCTIONS block, not workspace-level); changes persist in this browser and take effect on your next message.",
+		"description": "Modify your own persistent personal instructions for the Global assistant. Use when the user asks you to remember a preference, always/never do something, or change/stop a behavior. Edits only the user-level instructions (the USER INSTRUCTIONS block, not workspace-level); changes persist in this browser and take effect on your next message once the user accepts them.",
 		"parameters": {
 			"type": "object",
 			"properties": {

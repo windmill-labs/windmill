@@ -168,6 +168,7 @@
 	use:triggerableByAI={{
 		id: aiId,
 		description: aiDescription,
+		navigation: true,
 		callback: () => buttonEl?.click()
 	}}
 	class={twMerge('flex items-center justify-end', fixedHeight && 'h-8', classNames)}

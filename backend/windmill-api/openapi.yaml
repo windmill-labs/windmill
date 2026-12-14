@@ -33447,6 +33447,9 @@ components:
         record:
           type: object
           additionalProperties: true
+        older_cipher:
+          type: boolean
+          description: the record was opened with the cipher from before the instance-derived one; the browser carries none of its approvals over
 
     AISessionBackup:
       type: object
@@ -33481,6 +33484,9 @@ components:
         moved:
           type: boolean
           description: the backup kept changing while this page was read, so it may mix two versions; the browser starts the session over
+        older_cipher:
+          type: boolean
+          description: the head was opened with the cipher from before the instance-derived one, which anyone holding the workspace key can also write; the browser keeps no arrangement (pin) it carries
 
     AISessionBackupCursor:
       type: object
