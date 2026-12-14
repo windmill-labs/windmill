@@ -109,7 +109,9 @@
 		<MarkupApprovalGate
 			title="Create an app from {seedSource}"
 			approveLabel="Open in the editor"
-			onApprove={() => (seedRun = true)}
+			onApprove={() => {
+				seedRun = true
+			}}
 		>
 			{#snippet message()}
 				<p>
