@@ -4,7 +4,10 @@ Symbols, not line numbers, are cited: they drift less.
 
 - **Credential precedence** (`windmill-api-auth/src/auth.rs` `extract_token`): `Authorization: Bearer`
   → `token` cookie → `?token=` query param. A URL with `?token=` is a credential on every route, but
-  an existing cookie silently wins over it.
+  an existing cookie wins over it, except on a GET from another site or one the browser sent
+  without the user or a script choosing it (`query_token_outranks_cookie` in `request_site.rs`):
+  there `?token=` is used and the cookie ignored, so an embedded or linked `?token=` URL works for
+  a signed-in viewer and a junk one fails instead of acting as the viewer.
 - **The cookie counts only on requests from the instance's own origin**
   (`windmill-api-auth/src/request_site.rs`). On a non-GET/HEAD/OPTIONS request `extract_token`
   sets the cookie aside unless `Sec-Fetch-Site` is `same-origin` or `none`; without that header

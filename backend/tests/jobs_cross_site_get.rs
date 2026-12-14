@@ -8,15 +8,15 @@
 //! user's secrets. CORS hides the response but not the side effect.
 //!
 //! `CrossSiteGetGuard` refuses such a request. A request carrying its own credential is
-//! allowed; the one case that regresses is a signed-in user clicking a `?token=` link from
-//! another site, because `extract_token` gives the cookie precedence and exempting the
-//! parameter would let `?token=junk` reinstate the vector.
+//! allowed, and on such a GET `extract_token` authenticates on a `?token=` parameter rather
+//! than the cookie, so a junk one fails instead of acting as the signed-in user.
 //!
 //! This test pins down:
 //!   - every GET run endpoint, Hub and workspace paths alike, refuses a cookie GET from
 //!     another site, same-site included, whether `Sec-Fetch-Site` says so or, with no such
 //!     header (plain http), a cross-host `Referer`,
-//!   - a junk `token` query parameter does not buy a pass,
+//!   - a `token` query parameter outranks the cookie there: a junk one does not authenticate,
+//!     a valid one runs as itself,
 //!   - a cookie GET from the instance's own pages, a typed URL or a non-browser client, and one
 //!     from a site listed in `SESSION_COOKIE_TRUSTED_ORIGINS`, reaches the handler,
 //!   - a cookie GET from the instance's own page is refused unless its Fetch Metadata shows a
@@ -93,14 +93,6 @@ async fn test_cross_site_get_cannot_start_runs(db: Pool<Postgres>) -> anyhow::Re
                 "cross-host Referer with no Sec-Fetch-Site",
                 cookie_get(path).header("Referer", "http://other.example/page"),
             ),
-            // The cookie outranks a `token` query parameter when authenticating.
-            (
-                "junk ?token= next to the cookie",
-                client
-                    .get(format!("{base}/{path}?token=junk"))
-                    .header("Cookie", "token=SECRET_TOKEN")
-                    .header("Sec-Fetch-Site", "cross-site"),
-            ),
         ];
         for (name, req) in refused {
             let (status, body) = send(req).await?;
@@ -112,6 +104,40 @@ async fn test_cross_site_get_cannot_start_runs(db: Pool<Postgres>) -> anyhow::Re
             assert!(
                 body.contains("SESSION_COOKIE_TRUSTED_ORIGINS"),
                 "{path} [{name}] must name the setting: {body}"
+            );
+        }
+    }
+
+    // ---- On such a GET a `token` query parameter outranks the cookie: a valid one runs as its
+    // own identity, a junk one fails to authenticate rather than falling back to the session.
+    for path in WORKSPACE_GETS {
+        for (name, site, dest, mode) in [
+            ("cross-site link", "cross-site", "document", "navigate"),
+            (
+                "image on the instance's page",
+                "same-origin",
+                "image",
+                "no-cors",
+            ),
+        ] {
+            let with_token = |token: &str, cookie: &str| {
+                client
+                    .get(format!("{base}/{path}?token={token}"))
+                    .header("Cookie", format!("token={cookie}"))
+                    .header("Sec-Fetch-Site", site)
+                    .header("Sec-Fetch-Dest", dest)
+                    .header("Sec-Fetch-Mode", mode)
+            };
+            let (status, body) = send(with_token("junk", "SECRET_TOKEN")).await?;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "{path} [{name}] with a junk ?token= must not use the cookie: {body}"
+            );
+            let (status, body) = send(with_token("SECRET_TOKEN", "junk")).await?;
+            assert!(
+                status != StatusCode::FORBIDDEN && status != StatusCode::UNAUTHORIZED,
+                "{path} [{name}] with a valid ?token= must reach the handler (got {status}): {body}"
             );
         }
     }
@@ -162,7 +188,6 @@ async fn test_cross_site_get_cannot_start_runs(db: Pool<Postgres>) -> anyhow::Re
         for (site, dest, mode, user) in [
             ("same-origin", "image", "no-cors", None),
             ("same-origin", "iframe", "navigate", None),
-            ("same-origin", "document", "navigate", None),
             ("same-origin", "empty", "no-cors", None),
             ("same-origin", "style", "no-cors", None),
         ] {
@@ -176,6 +201,31 @@ async fn test_cross_site_get_cannot_start_runs(db: Pool<Postgres>) -> anyhow::Re
                 body.contains(&format!("Sec-Fetch-Dest `{dest}`")),
                 "{path} [{dest}/{mode}] must name what the browser sent: {body}"
             );
+        }
+        // A page load that is refused gets a page naming the run, whose button opens the same
+        // URL from this origin; the page may not be framed.
+        for (site, user) in [
+            ("same-origin", None),
+            ("cross-site", Some("?1")),
+            ("cross-site", None),
+        ] {
+            let resp = fetch_metadata(path, site, "document", "navigate", user)
+                .send()
+                .await?;
+            let frame = resp.headers().get("x-frame-options").cloned();
+            let status = resp.status();
+            let body = resp.text().await?;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{path} [{site} {user:?}]: {body}"
+            );
+            assert!(
+                body.contains("Run from link")
+                    && body.contains(&format!("href=\"/api/w/test-workspace/jobs/{path}\"")),
+                "{path} [{site} {user:?}] must offer to run it: {body}"
+            );
+            assert_eq!(frame.as_ref().map(|v| v.as_bytes()), Some(&b"DENY"[..]));
         }
         for (site, dest, mode, user) in [
             ("same-origin", "empty", "cors", None),
@@ -223,7 +273,11 @@ async fn test_cross_site_get_cannot_start_runs(db: Pool<Postgres>) -> anyhow::Re
         }
     };
     let (status, body) = send(approval("image", "no-cors", None)).await?;
-    assert_eq!(status, StatusCode::FORBIDDEN, "approval link as an image: {body}");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "approval link as an image: {body}"
+    );
     let (status, body) = send(approval("document", "navigate", Some("?1"))).await?;
     assert!(
         !body.contains("Sec-Fetch-Dest"),

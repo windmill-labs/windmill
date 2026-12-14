@@ -1,63 +1,53 @@
 import { describe, expect, it } from 'vitest'
-import {
-	cssHasInstanceApiUrl,
-	isInstanceApiSubresource,
-	srcsetHasInstanceApiUrl
-} from './instanceApiUrl'
+import { cssHasActingApiUrl, isActingInstanceApiUrl, srcsetHasActingApiUrl } from './instanceApiUrl'
 
-const page = 'https://wm.example.com/scripts/get/abc?workspace=demo'
+const page = 'https://wm.example.com/scripts/get/u/admin/doc?workspace=demo'
+const run = '/api/w/demo/jobs/run_wait_result/p/u/admin/s'
 
-describe('isInstanceApiSubresource', () => {
+describe('isActingInstanceApiUrl', () => {
 	it.each([
-		'/api/w/demo/jobs/run_wait_result/p/u/x/y?payload=e30',
-		'../../api/w/demo/jobs/run_wait_result/p/u/x/y',
-		'https://wm.example.com/api/w/demo/jobs/run_and_stream/f/u/x/y',
-		'//wm.example.com/api/users/logout',
-		'/x\\..\\api\\w\\demo\\jobs\\run_wait_result\\p\\u\\x\\y',
-		'/x/%2e%2e/api/w/demo/jobs_u/resume/a/0/b',
-		'/x/..%2fapi/w/demo/jobs/run_wait_result/p/u/x/y',
-		'/API/w/demo/jobs/run_wait_result/p/u/x/y',
-		'/api'
-	])('drops %s', (url) => {
-		expect(isInstanceApiSubresource(url, page)).toBe(true)
+		run,
+		`https://wm.example.com${run}`,
+		'/api/w/demo/jobs/run_and_stream/h/abc',
+		'/api/w/demo/jobs_u/resume/0000/0/sig',
+		'/api/w/demo/capture_u/http/script/u/a/b',
+		'/api/r/my/route',
+		'/api/auth/logout',
+		'/api/users/refresh_token',
+		'/api/oauth/connect/github',
+		'/api/mcp/oauth/start',
+		'../../../../../api/w/demo/jobs/run_wait_result/p/u/admin/s',
+		'/x\\..\\api\\w\\demo\\jobs\\run_wait_result\\p\\u\\a\\s',
+		'/x/%2e%2e/api/w/demo/jobs/run_wait_result/p/u/a/s',
+		'/x/..%2fapi/w/demo/jobs/run_wait_result/p/u/a/s',
+		'/API/W/demo/JOBS/run_wait_result/p/u/a/s'
+	])('drops %s', (value) => {
+		expect(isActingInstanceApiUrl(value, page)).toBe(true)
 	})
 
 	it.each([
-		'https://images.example.org/api/logo.png',
-		'/static/logo.png',
-		'/apis/logo.png',
-		'data:image/png;base64,AAAA',
+		`https://other.example.com${run}`,
 		'/api/w/demo/job_helpers/load_image_preview?file_key=a.png',
-		'/api/w/demo/job_helpers/download_s3_file?file_key=a.png',
-		'/api/w/demo/apps_u/download_s3_file/f/app/x?s3=a.png',
-		'not a url ::'
-	])('keeps %s', (url) => {
-		expect(isInstanceApiSubresource(url, page)).toBe(false)
-	})
-
-	it('keeps a file preview path only when the whole path is one', () => {
-		expect(
-			isInstanceApiSubresource(
-				'/api/w/demo/job_helpers/load_image_preview/../../jobs/run_wait_result/p/u/x',
-				page
-			)
-		).toBe(true)
+		'/api/w/demo/jobs_u/get_root_job_id/abc',
+		'/api/w/demo/scripts/get/p/u/a/b',
+		'/static/logo.png',
+		'/apis/run',
+		'data:image/png;base64,AAAA',
+		'::not a url'
+	])('keeps %s', (value) => {
+		expect(isActingInstanceApiUrl(value, page)).toBe(false)
 	})
 })
 
 describe('srcset and css', () => {
-	it('checks every srcset candidate', () => {
-		expect(
-			srcsetHasInstanceApiUrl('https://cdn.example.org/a.png 1x, /api/w/d/jobs/x 2x', page)
-		).toBe(true)
-		expect(srcsetHasInstanceApiUrl('https://cdn.example.org/a.png 1x, /b.png 2x', page)).toBe(false)
+	it('finds an acting address among srcset candidates', () => {
+		expect(srcsetHasActingApiUrl(`/a.png 1x, ${run} 2x`, page)).toBe(true)
+		expect(srcsetHasActingApiUrl('/a.png 1x, https://cdn.example.com/b.png 2x', page)).toBe(false)
 	})
 
-	it('reads url() and @import', () => {
-		expect(
-			cssHasInstanceApiUrl('background:url("/api/w/d/jobs/run_wait_result/p/u/x")', page)
-		).toBe(true)
-		expect(cssHasInstanceApiUrl("@import '/api/w/d/x';", page)).toBe(true)
-		expect(cssHasInstanceApiUrl('background:url(https://cdn.example.org/bg.png)', page)).toBe(false)
+	it('finds an acting address in url() and @import', () => {
+		expect(cssHasActingApiUrl(`background: url("${run}")`, page)).toBe(true)
+		expect(cssHasActingApiUrl(`@import '${run}';`, page)).toBe(true)
+		expect(cssHasActingApiUrl('background: url(/static/bg.png)', page)).toBe(false)
 	})
 })
