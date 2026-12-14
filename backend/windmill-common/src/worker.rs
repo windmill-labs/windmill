@@ -3025,9 +3025,12 @@ pub fn dedicated_worker_tag(workspace_id: &str, path: &str) -> String {
     let hash = <sha2::Sha256 as sha2::Digest>::digest(full_tag.as_bytes());
     let hex_hash = hex::encode(hash);
     let prefix_len = MAX_TAG_LEN - 1 - HASH_SUFFIX_LEN;
+    // The prefix is cut on a char boundary and padded back to `prefix_len` bytes, so a
+    // multi-byte path keeps the exact shape `is_hashed_dedicated_worker_tag` checks.
+    let prefix = crate::utils::truncate_bytes(&full_tag, prefix_len);
     format!(
-        "{}#{}",
-        &full_tag[..prefix_len],
+        "{prefix}{}#{}",
+        "_".repeat(prefix_len - prefix.len()),
         &hex_hash[..HASH_SUFFIX_LEN]
     )
 }
@@ -4546,6 +4549,13 @@ mod tests {
         );
         assert_eq!(tag.len(), MAX_TAG_LEN);
         assert_eq!(tag, "my_workspace:u/engineering/team/a#5bc26db79926d4f0");
+    }
+
+    #[test]
+    fn test_dedicated_worker_tag_multibyte_at_cut() {
+        let tag = dedicated_worker_tag("ws", &format!("{}é{}", "a".repeat(29), "b".repeat(40)));
+        assert!(is_hashed_dedicated_worker_tag(&tag));
+        assert!(tag.starts_with(&format!("ws:{}_#", "a".repeat(29))));
     }
 
     #[test]
