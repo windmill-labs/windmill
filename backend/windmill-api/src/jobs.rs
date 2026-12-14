@@ -137,8 +137,8 @@ use windmill_common::{
     get_script_info_for_hash, utils::empty_as_none, ScriptHashInfo, BASE_URL,
 };
 use windmill_queue::{
-    get_result_and_success_by_id_from_flow, job_is_complete, push, PushArgs, PushArgsOwned,
-    PushIsolationLevel,
+    asset_dispatch::SKIP_ASSET_DISPATCH_ARG, get_result_and_success_by_id_from_flow,
+    job_is_complete, push, PushArgs, PushArgsOwned, PushIsolationLevel,
 };
 
 pub fn workspaced_service() -> Router {
@@ -10410,6 +10410,43 @@ fn preview_push_identity(
     }
 }
 
+/// A preview at a deployed producer's path starts its downstream subscribers on
+/// success, like the deployed run (the pipeline editor's "Test + trigger
+/// downstream"). Only someone who can write that path may run their own code
+/// as it; anyone else's preview runs with asset dispatch skipped.
+async fn skip_asset_dispatch_unless_writer(
+    authed: &ApiAuthed,
+    db: &DB,
+    w_id: &str,
+    path: Option<&str>,
+    args: &mut HashMap<String, Box<RawValue>>,
+) -> error::Result<()> {
+    let Some(path) = path.filter(|p| !p.is_empty()) else {
+        return Ok(());
+    };
+    if args
+        .get(SKIP_ASSET_DISPATCH_ARG)
+        .is_some_and(|v| serde_json::from_str::<bool>(v.get()).unwrap_or(false))
+    {
+        return Ok(());
+    }
+    let writer = windmill_api_auth::require_is_writer(
+        authed,
+        path,
+        w_id,
+        db.clone(),
+        "SELECT extra_perms FROM script WHERE path = $1 AND workspace_id = $2 \
+         ORDER BY created_at DESC LIMIT 1",
+        "script",
+    )
+    .await
+    .is_ok();
+    if !writer {
+        args.insert(SKIP_ASSET_DISPATCH_ARG.to_string(), to_raw_value(&true));
+    }
+    Ok(())
+}
+
 async fn run_preview_script(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
@@ -10469,7 +10506,15 @@ async fn run_preview_script(
     // code reading data as them: only a direct caller, reading as themselves, may ask for it.
     let viewer_data_access = authed.job_id.is_none() && preview.viewer_data_access.unwrap_or(false);
 
-    let preview_args = preview.args.unwrap_or_default();
+    let mut preview_args = preview.args.unwrap_or_default();
+    skip_asset_dispatch_unless_writer(
+        &authed,
+        &db,
+        &w_id,
+        preview.path.as_deref(),
+        &mut preview_args,
+    )
+    .await?;
     let mut extra = HashMap::new();
     if let Some(fp) = &preview.flow_path {
         extra.insert("_FLOW_PATH".to_string(), to_raw_value(fp));
@@ -10909,7 +10954,15 @@ async fn run_bundle_preview_script(
                 preview_push_identity(&authed, &user_db, &db, obo.as_ref());
             let audited_path = preview.path.clone();
 
-            let args = preview.args.unwrap_or_default();
+            let mut args = preview.args.unwrap_or_default();
+            skip_asset_dispatch_unless_writer(
+                &authed,
+                &db,
+                &w_id,
+                preview.path.as_deref(),
+                &mut args,
+            )
+            .await?;
 
             // The bundle's runtime still resolves workspace-path imports
             // (`/f/...`) via loader.bun.js, so pass through temp_script_refs the

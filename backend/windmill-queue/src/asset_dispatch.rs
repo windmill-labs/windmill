@@ -15,7 +15,8 @@
 //! gate on the producer side; subscriptions alone define the graph.
 //!
 //! Eligibility (V1, narrow on purpose):
-//!   - Producer kind is `Script` or `Preview`. Flows defer.
+//!   - Producer kind is `Script` or `Preview`. Flows defer. The preview routes
+//!     set the skip arg below on a preview whose caller cannot write its path.
 //!   - Producer is top-level (no `parent_job`, no `flow_step_id`).
 //!   - Producer succeeded.
 //!   - The producer's args do not contain `_wmill_skip_asset_dispatch: true`.
