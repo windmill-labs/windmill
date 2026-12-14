@@ -35,8 +35,12 @@ pub fn parse_assets(code: &str) -> anyhow::Result<ParseAssetsOutput> {
             anyhow::anyhow!("Error while parsing code, it is invalid TypeScript: {err_s}, {e:?}")
         })?
         .body;
-    let mut assets_finder =
-        AssetsFinder { assets: vec![], sql_queries: vec![], var_identifiers: HashMap::new() };
+    let mut assets_finder = AssetsFinder {
+        assets: vec![],
+        sql_queries: vec![],
+        var_identifiers: HashMap::new(),
+        var_undo: vec![],
+    };
     assets_finder.visit_module_items(&ast);
     let pipeline = parse_pipeline_annotations(code);
     Ok(ParseAssetsOutput::new(
@@ -57,9 +61,21 @@ struct AssetsFinder {
     // The goal is to remember that the identifier "sql" corresponds to the datatable "main"
     // so that when we see a tagged template expression with tag "sql" we know which datatable it
     // corresponds to. This allows us to infer if a datatable is Read or Write based on the SQL query.
-    var_identifiers: HashMap<String, (AssetKind, VarAssetName, VarAssetSchema)>,
+    var_identifiers: HashMap<String, VarAsset>,
+    // Every write to `var_identifiers` with the value it replaced, so a block
+    // undoes only its own writes on exit instead of copying the whole map.
+    var_undo: Vec<(String, Option<VarAsset>)>,
 
     sql_queries: Vec<SqlQueryDetails>,
+}
+
+type VarAsset = (AssetKind, VarAssetName, VarAssetSchema);
+
+impl AssetsFinder {
+    fn set_var(&mut self, name: String, value: VarAsset) {
+        let previous = self.var_identifiers.insert(name.clone(), value);
+        self.var_undo.push((name, previous));
+    }
 }
 
 /// Helper function to extract wmill.datatable() or wmill.ducklake() calls,
@@ -178,8 +194,7 @@ impl Visit for AssetsFinder {
         // Check if right side is a wmill.datatable() or wmill.ducklake() call
         if let Some((kind, asset_name, schema)) = extract_wmill_datatable_call(node.right.as_ref())
         {
-            self.var_identifiers
-                .insert(var_name, (kind, asset_name, schema));
+            self.set_var(var_name, (kind, asset_name, schema));
             return;
         }
 
@@ -188,30 +203,44 @@ impl Visit for AssetsFinder {
     }
 
     fn visit_block_stmt(&mut self, node: &swc_ecma_ast::BlockStmt) {
-        // Save current state before entering the block
-        let saved_var_identifiers = self.var_identifiers.clone();
+        let scope_start = self.var_undo.len();
 
         // Visit children (this may add new identifiers)
         node.visit_children_with(self);
 
-        for var in self.var_identifiers.keys() {
-            if saved_var_identifiers.contains_key(var) {
+        let block_changes = self.var_undo.split_off(scope_start);
+
+        for (var, previous) in &block_changes {
+            // Only identifiers absent when the block was entered are new to it;
+            // a later reassignment of the same name in the block has `Some` here.
+            if previous.is_some() {
                 continue;
             }
-            let (kind, ref path, _) = self.var_identifiers[var];
-            if asset_was_used(&self.assets, (kind, path)) {
+            let Some((kind, path, _)) = self.var_identifiers.get(var) else {
+                continue;
+            };
+            if asset_was_used(&self.assets, (*kind, path)) {
                 continue;
             }
             self.assets.push(ParseAssetsResult {
-                kind,
+                kind: *kind,
                 access_type: None,
                 path: path.clone(),
                 columns: None,
             });
         }
 
-        // Restore state - identifiers declared in this block go out of scope
-        self.var_identifiers = saved_var_identifiers;
+        // Identifiers declared in this block go out of scope
+        for (var, previous) in block_changes.into_iter().rev() {
+            match previous {
+                Some(value) => {
+                    self.var_identifiers.insert(var, value);
+                }
+                None => {
+                    self.var_identifiers.remove(&var);
+                }
+            }
+        }
     }
 
     fn visit_var_declarator(&mut self, node: &swc_ecma_ast::VarDeclarator) {
@@ -228,8 +257,7 @@ impl Visit for AssetsFinder {
         // optionally with .schema() chained
         if let Some(init) = &node.init {
             if let Some((kind, asset_name, schema)) = extract_wmill_datatable_call(init.as_ref()) {
-                self.var_identifiers
-                    .insert(var_name, (kind, asset_name, schema));
+                self.set_var(var_name, (kind, asset_name, schema));
                 return;
             }
         }

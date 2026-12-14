@@ -3025,9 +3025,16 @@ pub fn dedicated_worker_tag(workspace_id: &str, path: &str) -> String {
     let hash = <sha2::Sha256 as sha2::Digest>::digest(full_tag.as_bytes());
     let hex_hash = hex::encode(hash);
     let prefix_len = MAX_TAG_LEN - 1 - HASH_SUFFIX_LEN;
+    // Cut on a char boundary, then pad, so a hashed tag keeps the length and `#`
+    // position `is_hashed_dedicated_worker_tag` reads.
+    let cut = (0..=prefix_len)
+        .rev()
+        .find(|&i| full_tag.is_char_boundary(i))
+        .unwrap_or(0);
     format!(
-        "{}#{}",
-        &full_tag[..prefix_len],
+        "{}{}#{}",
+        &full_tag[..cut],
+        "_".repeat(prefix_len - cut),
         &hex_hash[..HASH_SUFFIX_LEN]
     )
 }
@@ -4546,6 +4553,16 @@ mod tests {
         );
         assert_eq!(tag.len(), MAX_TAG_LEN);
         assert_eq!(tag, "my_workspace:u/engineering/team/a#5bc26db79926d4f0");
+    }
+
+    #[test]
+    fn test_dedicated_worker_tag_cut_inside_a_multibyte_char() {
+        // "ws:" + 29 ASCII bytes puts byte 33 inside the two-byte 'é'.
+        let path = format!("{}é{}", "a".repeat(29), "b".repeat(30));
+        let tag = dedicated_worker_tag("ws", &path);
+        assert_eq!(tag.len(), MAX_TAG_LEN);
+        assert!(tag.starts_with(&format!("ws:{}_#", "a".repeat(29))));
+        assert!(is_hashed_dedicated_worker_tag(&tag));
     }
 
     #[test]
