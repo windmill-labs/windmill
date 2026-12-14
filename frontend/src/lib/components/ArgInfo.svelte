@@ -9,7 +9,6 @@
 	import { Button, DrawerContent } from './common'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { useEditRights } from '$lib/operatorWriteRights'
-	import type { Component } from 'svelte'
 	import type ResourceEditorDrawer from './ResourceEditorDrawer.svelte'
 	import type VariableEditor from './VariableEditor.svelte'
 
@@ -39,8 +38,8 @@
 	let jsonViewerContent: any | undefined = $state()
 	// Loaded on first Edit: job args render on public run and approval pages, which must not
 	// carry the editors.
-	let ResourceEditorCmp: Component<any> | undefined = $state()
-	let VariableEditorCmp: Component<any> | undefined = $state()
+	let ResourceEditorCmp: typeof ResourceEditorDrawer | undefined = $state()
+	let VariableEditorCmp: typeof VariableEditor | undefined = $state()
 	let resourceEditor: ResourceEditorDrawer | undefined = $state()
 	let variableEditor: VariableEditor | undefined = $state()
 
