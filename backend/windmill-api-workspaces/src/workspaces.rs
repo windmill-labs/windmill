@@ -5215,32 +5215,20 @@ async fn edit_datatable_config(
         }
     }
 
-    // `CONNECT` on a managed database follows the roles of the data tables naming it, so a
-    // database an entry under roles moves onto or off is converged once this commits.
-    // Compared per entry: a database keeping one entry under roles still gains or loses another's.
-    let under_roles = |(name, dt): (&String, &DataTable)| {
+    // `CONNECT` on a managed database follows the roles of the data tables naming it, so every
+    // database under roles before or after the save is converged once this commits. Not only those
+    // that look changed: entries can trade names, roles and databases in one save.
+    let under_roles = |dt: &DataTable| {
         let database = dt.database.as_ref()?;
         let cluster =
             windmill_common::datatable_roles::DatatableRoleCluster::of(database.resource_type)?;
-        (dt.permissions.is_some() || dt.governed_by.is_some()).then(|| {
-            (
-                name.clone(),
-                cluster.as_str(),
-                database.resource_path.clone(),
-            )
-        })
+        (dt.permissions.is_some() || dt.governed_by.is_some())
+            .then(|| (cluster.as_str(), database.resource_path.clone()))
     };
-    let governed_before: std::collections::BTreeSet<_> =
-        old_datatables.iter().filter_map(under_roles).collect();
-    let governed_after: std::collections::BTreeSet<_> = new_config
-        .settings
-        .datatables
-        .iter()
+    let reconverge: std::collections::BTreeSet<_> = old_datatables
+        .values()
+        .chain(new_config.settings.datatables.values())
         .filter_map(under_roles)
-        .collect();
-    let reconverge: std::collections::BTreeSet<(&str, String)> = governed_before
-        .symmetric_difference(&governed_after)
-        .map(|(_, cluster, dbname)| (*cluster, dbname.clone()))
         .collect();
 
     let config: serde_json::Value = serde_json::to_value(new_config.settings)

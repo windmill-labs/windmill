@@ -2336,8 +2336,8 @@ async fn a_role_connects_only_to_the_databases_whose_data_tables_list_it(
         starved.close().await;
         assert!(can_connect(&names[0], &dbs[0]).await?);
 
-        // Two entries under roles swapping databases take their roles with them.
-        let swap = |a: &str, b: &str| {
+        // Two entries under roles trading databases, or names, take their roles with them.
+        let save = |a: &str, b: &str, renames: Value| {
             authed(
                 client().post(format!("{base}/edit_datatable_config")),
                 "SECRET_TOKEN",
@@ -2349,13 +2349,21 @@ async fn a_role_connects_only_to_the_databases_whose_data_tables_list_it(
                     "database": {"resource_type": "instance", "resource_path": dbs[2]},
                     "governed_by": {"workspace_id": "test-workspace", "datatable": "a"}
                 },
-            }}}))
+            }}, "renames": renames}))
             .send()
         };
-        swap(&dbs[1], &dbs[0]).await?.error_for_status()?;
+        save(&dbs[1], &dbs[0], json!([]))
+            .await?
+            .error_for_status()?;
         assert!(can_connect(&names[0], &dbs[1]).await?);
         assert!(!can_connect(&names[0], &dbs[0]).await?);
-        swap(&dbs[0], &dbs[1]).await?.error_for_status()?;
+        let traded = json!([{"from": "a", "to": "b"}, {"from": "b", "to": "a"}]);
+        save(&dbs[1], &dbs[0], traded.clone())
+            .await?
+            .error_for_status()?;
+        assert!(can_connect(&names[0], &dbs[0]).await?);
+        assert!(!can_connect(&names[0], &dbs[1]).await?);
+        save(&dbs[0], &dbs[1], traded).await?.error_for_status()?;
         assert!(can_connect(&names[0], &dbs[0]).await?);
         assert!(!can_connect(&names[0], &dbs[1]).await?);
 
@@ -2402,9 +2410,9 @@ async fn a_role_connects_only_to_the_databases_whose_data_tables_list_it(
         assert_eq!(verifier().await?, restored);
         sqlx::query("SELECT 1").execute(&mut after).await?;
 
-        // The periodic pass restores a login no connection is made with.
+        // The periodic pass restores a login no connection is made with, an expiry included.
         sqlx::query(&format!(
-            "ALTER ROLE \"{}\" PASSWORD 'changed-in-session'",
+            "ALTER ROLE \"{}\" PASSWORD 'changed-in-session' VALID UNTIL '2020-01-01'",
             names[0]
         ))
         .execute(&db)

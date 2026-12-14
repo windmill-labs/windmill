@@ -42,16 +42,16 @@ instance setting, and keeps what it generates in the hidden `external_instance_p
   own workspace.
 - **Roles are per cluster.** `datatable_role.cluster` splits the catalog, so the same role name can
   exist on both clusters. Role names are unique per cluster, as they are in Postgres.
-- **`CONNECT` follows the role lists.** `converge_connect_grants` grants it on a database to
-  exactly the enabled roles named by the governing entry of some data table on that database (a
-  clone's included) and revokes it from every other catalog role and from `PUBLIC`. It runs, per
-  database and under a lock, after a role is created or updated (every database), after a roles save
-  (the saved entry's database before the save answers, then every other database of the cluster in
-  the background, since clones take their roles from the saved entry), when a connection Windmill
-  resolved is refused `CONNECT` (that database, then one retry), after a settings save that moves an
-  entry under roles onto or off a database, after a fork that copies one is written, when a database
-  is created, and on every managed database from the monitor loop about every 40 minutes, which is
-  what narrows the grants an older version left on an upgraded instance.
+- **`CONNECT` follows the role lists.** `converge_connect_grants` grants it on a database to exactly
+  the enabled roles named by the governing entry of some data table on that database (a clone's
+  included) and revokes it from every other catalog role and from `PUBLIC`. It runs, per database
+  and under a lock, after a role is created or updated (every database), after a roles save (the
+  saved entry's database before the save answers, then every other database of the cluster in the
+  background, since clones take their roles from the saved entry), when a connection Windmill
+  resolved is refused `CONNECT` (that database, then one retry), after a settings save (every
+  database an entry under roles was or is on), after a fork that copies one is written, when a
+  database is created, and on every managed database from the monitor loop about every 40 minutes,
+  which is what narrows the grants an older version left on an upgraded instance.
 - **A changed role password is put back.** When a connection Windmill resolved is refused for its
   password, `PgDatabase::connect` asks `restore_datatable_login_password` to set the stored one
   again and retries once. The monitor loop checks every stored login about every 40 minutes, which
