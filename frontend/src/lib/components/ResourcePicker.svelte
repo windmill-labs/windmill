@@ -118,7 +118,11 @@
 		loading = true
 		try {
 			const resourceTypesToQuery = [
-				...(resourceType === 'snowflake' ? ['snowflake', 'snowflake_oauth'] : [resourceType]),
+				...(resourceType === 'snowflake'
+					? ['snowflake', 'snowflake_oauth']
+					: resourceType === 'gcloud'
+						? ['gcloud', 'google_service_account']
+						: [resourceType]),
 				...additionalResourceTypes
 			]
 

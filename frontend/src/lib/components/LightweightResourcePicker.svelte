@@ -46,15 +46,19 @@
 	async function loadResources(resourceType: string | undefined) {
 		loading = true
 		try {
+			// gcloud scripts also take a google_service_account key
+			const types =
+				resourceType === 'gcloud' ? ['gcloud', 'google_service_account'] : [resourceType]
 			const nc = (
-				await ResourceService.listResource({
-					workspace: ws,
-					resourceType
-				})
-			).map((x) => ({
-				value: x.path,
-				label: x.path
-			}))
+				await Promise.all(
+					types.map((rt) => ResourceService.listResource({ workspace: ws, resourceType: rt }))
+				)
+			)
+				.flat()
+				.map((x) => ({
+					value: x.path,
+					label: x.path
+				}))
 
 			// TODO check if this is needed
 			if (!nc.find((x) => x.value == value) && value) {
