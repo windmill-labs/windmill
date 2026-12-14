@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO notify_event (channel, payload)\n         SELECT $2, $3\n         WHERE EXISTS (SELECT 1 FROM notify_event WHERE channel = $1 AND payload = $3)\n           AND NOT EXISTS (SELECT 1 FROM notify_event WHERE channel = $2 AND payload = $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9da585c7565309238f8571afb064d8f908a2881887d34ab7282bd7fab51fbfda"
+}

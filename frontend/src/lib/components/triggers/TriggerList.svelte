@@ -518,7 +518,7 @@
 			row.local_part,
 			row.workspaced_local_part ?? false,
 			row.workspace_id!,
-			emailDomain ?? ''
+			emailDomain
 		)
 	}
 

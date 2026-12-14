@@ -2286,6 +2286,9 @@ async fn process_notify_event(
                 }
             }
         }
+        // Read by id from the settings API, nothing to do on arrival.
+        windmill_common::inbound_email::TEST_PENDING_CHANNEL
+        | windmill_common::inbound_email::TEST_RECEIVED_CHANNEL => {}
         _ => {
             tracing::warn!("Unknown notification channel: {}", channel);
         }

@@ -2368,6 +2368,68 @@ paths:
               schema:
                 type: boolean
 
+  /settings/check_email_domain:
+    post:
+      summary: check whether emails sent to a domain can reach the email triggers of this instance (require superadmin)
+      operationId: checkEmailDomain
+      tags:
+        - setting
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                domain:
+                  type: string
+              required:
+                - domain
+      responses:
+        "200":
+          description: the result of each check, in the order to fix them
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/EmailDomainCheckStep"
+
+  /settings/email_domain_test:
+    post:
+      summary: start a test of the saved email domain, sending an email to a one-time address if instance SMTP is configured (require superadmin)
+      operationId: startEmailDomainTest
+      tags:
+        - setting
+      responses:
+        "200":
+          description: the one-time address, valid for 10 minutes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EmailDomainTest"
+
+  /settings/email_domain_test/{id}:
+    get:
+      summary: whether the email of an email domain test was received (require superadmin)
+      operationId: isEmailDomainTestReceived
+      tags:
+        - setting
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: whether an email to the one-time address was received
+          content:
+            application/json:
+              schema:
+                type: boolean
+
   /settings/test_smtp:
     post:
       summary: test smtp
@@ -35856,6 +35918,39 @@ components:
         - networks
         - hosts
         - cloudflare
+
+    EmailDomainCheckStep:
+      type: object
+      properties:
+        label:
+          type: string
+        status:
+          type: string
+          enum: [ok, warning, error]
+        message:
+          type: string
+      required:
+        - label
+        - status
+        - message
+
+    EmailDomainTest:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        address:
+          type: string
+        sent:
+          type: boolean
+          description: whether an email was sent to the address through the instance SMTP settings
+        send_error:
+          type: string
+      required:
+        - id
+        - address
+        - sent
 
     ClientIpDiagnostics:
       type: object
