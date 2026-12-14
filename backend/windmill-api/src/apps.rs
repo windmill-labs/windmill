@@ -1156,45 +1156,48 @@ fn raw_app_wrapper_html(secret: &str) -> String {
     } catch (_) {}
   }
 
-  // A blob: worker restarts with a prelude: location.origin reads as ours (MapLibre <6 drops
+  // A blob: worker restarts behind a prelude: location.origin reads as ours (MapLibre <6 drops
   // messages from a "null" one) and relative importScripts resolve against our base. Chromium
   // refuses a blob: module worker and a data: URL over 2MB, so only module workers go through
   // data:. Mirrored in app-preview.html (windmill-code-ui-builder).
   if (window.origin === 'null') (function () {
     var Orig = window.Worker;
     if (typeof Orig !== 'function') return;
-    function prelude(isModule) {
-      return '(function(o,b){try{Object.defineProperty(Object.getPrototypeOf(self.location),"origin",' +
-        '{configurable:true,get:function(){return o;}});}catch(_){}' +
-        (isModule ? '' : 'var i=self.importScripts;self.importScripts=function(){return i.apply(self,' +
-          'Array.prototype.map.call(arguments,function(u){return new URL(u,b).href;}));};') +
-        '})(' + JSON.stringify(location.origin) + ',' + JSON.stringify(document.baseURI) + ');\n';
-    }
-    function rewrite(url, opts) {
+    var fixOrigin = 'try{Object.defineProperty(Object.getPrototypeOf(self.location),"origin",' +
+      '{configurable:true,get:function(){return ' + JSON.stringify(location.origin) + ';}});}catch(_){}\n';
+    function readBlob(url) {
       var s;
-      try { s = url instanceof URL ? url.href : String(url); } catch (_) { return url; }
-      if (s.slice(0, 5) !== 'blob:') return url;
-      var code;
+      try { s = url instanceof URL ? url.href : String(url); } catch (_) { return; }
+      if (s.slice(0, 5) !== 'blob:') return;
       try {
         var x = new XMLHttpRequest();
         x.open('GET', s, false);
         x.send();
-        code = x.responseText;
-      } catch (_) { return url; }
-      var isModule = !!opts && typeof opts === 'object' && opts.type === 'module';
-      // After a leading directive, which would otherwise stop being one.
-      var d = /^\s*(['"])use strict\1/.exec(code);
-      var head = d ? d[0] + ';\n' : '';
-      code = head + prelude(isModule) + code.slice(d ? d[0].length : 0);
-      if (isModule) return 'data:text/javascript;charset=utf-8,' + encodeURIComponent(code);
-      return URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+        return x.responseText;
+      } catch (_) {}
     }
     var Shim = class extends Orig {
       constructor(url, opts) {
-        var u = rewrite(url, opts);
-        super(u, opts);
-        // The constructor has resolved the blob, so it can go.
-        if (u !== url && String(u).slice(0, 5) === 'blob:') URL.revokeObjectURL(u);
+        var code = readBlob(url);
+        if (code === undefined) { super(url, opts); return; }
+        if (opts && typeof opts === 'object' && opts.type === 'module') {
+          // A module is strict whatever comes first; only a hashbang must stay first.
+          super('data:text/javascript;charset=utf-8,' +
+            encodeURIComponent(fixOrigin + code.replace(/^#!/, '//')), opts);
+          return;
+        }
+        // The code runs untouched in a script of its own, so its directive prologue holds.
+        var codeUrl = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+        var preludeUrl = URL.createObjectURL(new Blob([fixOrigin +
+          '(function(b,c){var i=self.importScripts;self.importScripts=function(){return i.apply(self,' +
+          'Array.prototype.map.call(arguments,function(u){return new URL(u,b).href;}));};i.call(self,c);})(' +
+          JSON.stringify(document.baseURI) + ',' + JSON.stringify(codeUrl) + ');'], { type: 'text/javascript' }));
+        super(preludeUrl, opts);
+        URL.revokeObjectURL(preludeUrl);
+        // The worker loads the code before it can post anything.
+        var done = function () { URL.revokeObjectURL(codeUrl); };
+        this.addEventListener('message', done, { once: true });
+        this.addEventListener('error', done, { once: true });
       }
     };
     try { Object.defineProperty(Shim, 'name', { value: 'Worker' }); } catch (_) {}
