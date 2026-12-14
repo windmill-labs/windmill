@@ -34582,7 +34582,7 @@ components:
           $ref: "#/components/schemas/JobTriggerKind"
         trigger_path:
           type: string
-          description: Path of the trigger, schedule or app that started the job, if any
+          description: Path of the trigger, schedule or app that started the job, or the id of the job that did, if any
         token_prefix:
           type: string
           description: >-
@@ -34742,7 +34742,7 @@ components:
           $ref: "#/components/schemas/JobTriggerKind"
         trigger_path:
           type: string
-          description: Path of the trigger, schedule or app that started the job, if any
+          description: Path of the trigger, schedule or app that started the job, or the id of the job that did, if any
         token_prefix:
           type: string
           description: >-
@@ -37128,7 +37128,6 @@ components:
       type: string
       enum:
         - webhook
-        - default_email
         - email
         - schedule
         - http
@@ -37148,6 +37147,7 @@ components:
         - freshness
         - app
         - ui
+        - job
 
     TriggerMode:
       description: job trigger mode
