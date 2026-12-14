@@ -52,6 +52,10 @@ pub struct SecurityMonitorSettings {
     /// Also email every superadmin (through the instance SMTP settings).
     #[serde(default = "default_true")]
     pub notify_superadmins: bool,
+    /// Send medium-severity alerts as one digest at most once an hour. High severity is always
+    /// sent at once.
+    #[serde(default = "default_true")]
+    pub digest_medium: bool,
     /// Per-rule overrides, keyed by [`Rule::id`]. A rule missing here keeps its defaults.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rules: BTreeMap<String, RuleSettings>,
@@ -83,6 +87,9 @@ pub struct RuleSettings {
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threshold: Option<u32>,
+    /// Users whose own actions do not raise this rule, by email (case-insensitive).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exempt_users: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -165,13 +172,19 @@ impl SecurityMonitorSettings {
                 Some(0) => return Err(format!("rule `{id}`: threshold must be at least 1")),
                 _ => {}
             }
+            // Its subject is the targeted email, which whoever sends the logins chooses.
+            if !overrides.exempt_users.is_empty() && known.id == BRUTE_FORCE.id {
+                return Err(format!("rule `{id}` takes no exempt users"));
+            }
         }
         if let Some(ai) = &settings.ai {
             if ai.provider.trim().is_empty() || ai.model.trim().is_empty() {
                 return Err("security monitor AI triage needs a provider and a model".into());
             }
             if ai.monthly_token_budget == Some(0) {
-                return Err("security monitor AI triage: the token budget must be at least 1".into());
+                return Err(
+                    "security monitor AI triage: the token budget must be at least 1".into(),
+                );
             }
         }
         Ok(settings)
@@ -182,6 +195,17 @@ impl SecurityMonitorSettings {
             .get(rule.id)
             .and_then(|r| r.enabled)
             .unwrap_or(rule.default_enabled)
+    }
+
+    /// Whether `actor`, the authenticated user behind a finding, is exempt from `rule`.
+    pub fn exempt(&self, rule: &Rule, actor: Option<&str>) -> bool {
+        let (Some(actor), Some(overrides)) = (actor, self.rules.get(rule.id)) else {
+            return false;
+        };
+        overrides
+            .exempt_users
+            .iter()
+            .any(|u| u.trim().eq_ignore_ascii_case(actor.trim()))
     }
 
     pub fn threshold(&self, rule: &Rule) -> u32 {
@@ -201,5 +225,15 @@ mod tests {
     fn monitor_tamper_cannot_be_configured() {
         let value = serde_json::json!({ "enabled": true, "rules": { "monitor_tamper": { "enabled": false } } });
         assert!(SecurityMonitorSettings::parse(&value).is_err());
+    }
+
+    #[test]
+    fn exemptions_never_cover_the_targeted_email() {
+        let rules = |id: &str| serde_json::json!({ "enabled": true, "rules": { id: { "exempt_users": ["a@b.c"] } } });
+        assert!(SecurityMonitorSettings::parse(&rules("brute_force")).is_err());
+        let s = SecurityMonitorSettings::parse(&rules("impersonation")).unwrap();
+        assert!(s.exempt(&IMPERSONATION, Some("A@B.c")));
+        assert!(!s.exempt(&IMPERSONATION, None));
+        assert!(!s.exempt(&PRIVILEGE_GRANT, Some("a@b.c")));
     }
 }
