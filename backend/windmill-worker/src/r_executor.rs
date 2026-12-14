@@ -156,7 +156,7 @@ impl RRuntime {
     }
 
     async fn for_rscript(rscript: String) -> Result<RRuntime, Error> {
-        if let Some(version) = R_VERSIONS.lock().unwrap().get(&rscript) {
+        if let Some(version) = R_VERSIONS.lock().unwrap_or_else(|e| e.into_inner()).get(&rscript) {
             return Ok(RRuntime { rscript, version: version.clone() });
         }
         let out = Command::new(&rscript)
@@ -186,7 +186,7 @@ impl RRuntime {
         }
         R_VERSIONS
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(rscript.clone(), version.clone());
         Ok(RRuntime { rscript, version })
     }

@@ -566,6 +566,77 @@ async fn test_resource_value_cache_is_identity_scoped(db: Pool<Postgres>) -> any
     Ok(())
 }
 
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_interpolation_work_is_bounded(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let base = format!("http://localhost:{port}/api/w/test-workspace/resources");
+    let create = |path: &str, value: serde_json::Value| {
+        authed(client().post(format!("{base}/create")))
+            .json(&json!({"path": path, "value": value, "resource_type": "object", "description": ""}))
+            .send()
+    };
+
+    let resp = create(
+        "u/test-user/itself",
+        json!({"a": "$res:u/test-user/itself"}),
+    )
+    .await?;
+    assert_eq!(resp.status(), 400);
+
+    for (path, other) in [
+        ("u/test-user/one", "u/test-user/two"),
+        ("u/test-user/two", "u/test-user/one"),
+    ] {
+        let resp = create(path, json!({"other": format!("$res:{other}")})).await?;
+        assert_eq!(resp.status(), 201);
+    }
+    let resp = authed_get(port, "get_value_interpolated", "u/test-user/one").await;
+    assert_eq!(resp.status(), 400);
+    assert!(resp.text().await?.contains("references itself"));
+
+    // 300 references to a value holding 300 references to a 1 KB value.
+    let refs = |path: &str| {
+        serde_json::Value::Object(
+            (0..300)
+                .map(|i| (format!("k{i}"), json!(format!("$res:{path}"))))
+                .collect(),
+        )
+    };
+    assert_eq!(
+        create("u/test-user/leaf", json!("x".repeat(1024)))
+            .await?
+            .status(),
+        201
+    );
+    assert_eq!(
+        create("u/test-user/mid", refs("u/test-user/leaf"))
+            .await?
+            .status(),
+        201
+    );
+    assert_eq!(
+        create("u/test-user/top", refs("u/test-user/mid"))
+            .await?
+            .status(),
+        201
+    );
+
+    let started = std::time::Instant::now();
+    let resp = authed_get(port, "get_value_interpolated", "u/test-user/top").await;
+    assert_eq!(resp.status(), 400);
+    assert!(resp.text().await?.contains("copies more than"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+
+    let resp = authed_get(port, "get_value_interpolated", "u/test-user/mid").await;
+    assert_eq!(resp.status(), 200);
+    let mid = resp.json::<serde_json::Value>().await?;
+    assert_eq!(mid.as_object().unwrap().len(), 300);
+    assert_eq!(mid["k299"], json!("x".repeat(1024)));
+    Ok(())
+}
+
 /// A token scoped to one resource must not read, through the `$var:`/`$res:` references it
 /// writes into that resource, what its scopes would refuse to read directly.
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]

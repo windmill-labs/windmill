@@ -3,10 +3,6 @@
 import { Command, InvalidArgumentError } from "commander";
 import { loadCases, loadSelectedCases } from "../core/cases";
 import {
-  BACKEND_VALIDATION_MODES,
-  parseBackendValidationMode,
-} from "../core/backendValidation";
-import {
   EVAL_MODELS,
   type EvalModelSpec,
   formatRunModelLabel,
@@ -25,9 +21,9 @@ import {
 import { runSuite } from "../core/runSuite";
 import { EVAL_MODES, type EvalMode } from "../core/types";
 import { DEFAULT_JUDGE_MODEL } from "../core/judge";
-// createCliModeRunner is imported lazily in runCliBenchmark so the non-cli modes
-// (global/flow/script/app) don't pull in the wmill CLI toolchain and its JSR deps
-// (e.g. @cliffy/*) just to load this entrypoint.
+// createCliModeRunner is imported lazily in runCliBenchmark so the global mode
+// doesn't pull in the wmill CLI toolchain and its JSR deps (e.g. @cliffy/*) just to
+// load this entrypoint.
 import { runFrontendBenchmarkAdapter } from "../adapters/frontend/runtime";
 import { resolveWindmillBackendSettings } from "../core/windmillBackendSettings";
 import { assertWindmillBackendReachable } from "../adapters/frontend/windmillBackend";
@@ -47,15 +43,13 @@ async function main() {
         "Examples:",
         "  bun run cli -- models",
         "  bun run cli -- cases",
-        "  bun run cli -- cases flow",
-        "  bun run cli -- run flow",
-        "  bun run cli -- run flow --model 4o",
-        "  bun run cli -- run flow --models haiku,opus,4o",
-        "  bun run cli -- run flow flow-test0-sum-two-numbers --verbose",
-        "  bun run cli -- run flow --record",
-        "  bun run cli -- run flow --backend-validation preview",
-        "  bun run cli -- run flow flow-test5-simple-modification --runs 3",
-        "  bun run cli -- run global global-test1-script-create",
+        "  bun run cli -- cases global",
+        "  bun run cli -- run global",
+        "  bun run cli -- run global --model 4o",
+        "  bun run cli -- run global --models haiku,opus,4o",
+        "  bun run cli -- run global global-test1-script-create --verbose",
+        "  bun run cli -- run global --record",
+        "  bun run cli -- run global global-test3-flow-create --runs 3",
         "  bun run cli -- run cli bun-hello-script",
         "",
         "Models:",
@@ -73,7 +67,7 @@ async function main() {
   program
     .command("cases")
     .description("List available cases")
-    .argument("[mode]", "cli, flow, script, app, or global", parseOptionalMode)
+    .argument("[mode]", "cli or global", parseOptionalMode)
     .action(async (mode?: EvalMode) => {
       await handleCases(mode);
     });
@@ -81,7 +75,7 @@ async function main() {
   program
     .command("run")
     .description("Run one benchmark mode")
-    .argument("<mode>", "cli, flow, script, app, or global", parseMode)
+    .argument("<mode>", "cli or global", parseMode)
     .argument("[caseIds...]", "specific case ids to run")
     .option(
       "--runs <n>",
@@ -98,7 +92,7 @@ async function main() {
       "--models <names>",
       "comma-separated model aliases to run sequentially",
     )
-    .option("--verbose", "stream assistant output during frontend runs")
+    .option("--verbose", "stream assistant output during global runs")
     .option("--skip-judge", "skip LLM judge scoring for this run")
     .option(
       "--execution-only",
@@ -110,11 +104,7 @@ async function main() {
     )
     .option(
       "--reasoning <effort>",
-      "reasoning effort for frontend modes (e.g. off, low, medium, high, max); default: the product's",
-    )
-    .option(
-      "--backend-validation <mode>",
-      `backend smoke validation (${BACKEND_VALIDATION_MODES.join(", ")})`,
+      "reasoning effort for global runs (e.g. off, low, medium, high, max); default: the product's",
     )
     .action(
       async (
@@ -129,7 +119,6 @@ async function main() {
           skipJudge?: boolean;
           executionOnly?: boolean;
           record?: boolean;
-          backendValidation?: string;
           reasoning?: string;
         },
       ) => {
@@ -144,7 +133,6 @@ async function main() {
           skipJudge: options.skipJudge ?? false,
           executionOnly: options.executionOnly ?? false,
           record: options.record ?? false,
-          backendValidation: options.backendValidation,
           reasoning: options.reasoning,
         });
       },
@@ -170,7 +158,7 @@ function handleModels() {
   process.stdout.write("Available models\n");
   for (const model of EVAL_MODELS) {
     const supports = [
-      ...(model.frontend ? ["flow", "script", "app", "global"] : []),
+      ...(model.frontend ? ["global"] : []),
       ...(model.cli ? ["cli"] : []),
     ];
     const aliases = [
@@ -195,7 +183,6 @@ async function handleRun(input: {
   skipJudge: boolean;
   executionOnly: boolean;
   record: boolean;
-  backendValidation?: string;
   reasoning?: string;
 }) {
   if (input.record && input.caseIds.length > 0) {
@@ -209,24 +196,12 @@ async function handleRun(input: {
 
   const selectedCases = await loadSelectedCases(input.mode, input.caseIds);
   const models = resolveRequestedModels(input.mode, input.model, input.models);
-  const backendValidation = parseBackendValidationMode(
-    input.backendValidation ?? process.env.WMILL_AI_EVAL_BACKEND_VALIDATION,
-  );
   if (input.outputPath && models.length > 1) {
     throw new Error("--output only supports a single model run");
   }
-  if (
-    backendValidation !== "off" &&
-    input.mode !== "flow" &&
-    input.mode !== "script"
-  ) {
-    throw new Error(
-      "--backend-validation currently supports only flow and script modes",
-    );
-  }
   if (input.reasoning) {
     if (input.mode === "cli") {
-      throw new Error("--reasoning only applies to frontend modes");
+      throw new Error("--reasoning only applies to the global mode");
     }
     // The frontend runtime runs in a child process, which inherits it.
     process.env.WMILL_AI_EVAL_REASONING = input.reasoning;
@@ -261,14 +236,12 @@ async function handleRun(input: {
             input.executionOnly,
           )
         : await runFrontendBenchmarkAdapter({
-            mode: input.mode,
             caseIds: input.caseIds,
             runs: input.runs,
             model: model.id,
             verbose: input.verbose,
             skipJudge: input.skipJudge,
             executionOnly: input.executionOnly,
-            backendValidation,
           });
 
     if (input.reasoning && result.runModel) {

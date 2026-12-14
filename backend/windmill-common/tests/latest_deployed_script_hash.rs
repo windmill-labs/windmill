@@ -1,5 +1,5 @@
 use sqlx::{Pool, Postgres};
-use windmill_common::get_latest_deployed_script_hash;
+use windmill_common::{get_latest_deployed_hash_for_path, get_latest_deployed_script_hash};
 
 const WORKSPACE: &str = "test-workspace";
 
@@ -83,4 +83,32 @@ async fn pending_lock_gives_up_on_a_dependency_job_that_will_not_land(db: Pool<P
         .unwrap();
     assert_eq!(latest.hash, Some(3));
     assert!(!latest.pending_lock);
+}
+
+/// A path whose only version failed to lock reports that failure rather than a bare not found,
+/// which hid the lock error, the only record of why. Without the caller's RLS view, the lock
+/// error itself is left out: the lookup runs without it.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn a_path_that_failed_to_lock_says_so(db: Pool<Postgres>) {
+    let path = "f/test/unlocked";
+    deploy_version(&db, path, 1, None, 1.0).await;
+    sqlx::query("UPDATE script SET lock_error_logs = 'nsjail: clone failed' WHERE hash = 1")
+        .execute(&db)
+        .await
+        .expect("failed to report the lock error");
+
+    let err = get_latest_deployed_hash_for_path(None, db.clone(), WORKSPACE, path)
+        .await
+        .err()
+        .expect("no version to run")
+        .to_string();
+    assert!(err.contains("dependency job of its latest version failed"), "{err}");
+    assert!(!err.contains("nsjail"), "{err}");
+
+    let err = get_latest_deployed_hash_for_path(None, db.clone(), WORKSPACE, "f/test/absent")
+        .await
+        .err()
+        .expect("no such path")
+        .to_string();
+    assert!(err.contains("script not found at name f/test/absent"), "{err}");
 }

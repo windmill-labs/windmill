@@ -9319,7 +9319,6 @@ async fn log_job_view(
 }
 
 pub async fn run_wait_result_job_by_path_get(
-    cross_site: CrossSiteGetGuard,
     method: hyper::http::Method,
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
@@ -9328,9 +9327,6 @@ pub async fn run_wait_result_job_by_path_get(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
-    if let Err(refused) = cross_site.check() {
-        return Ok(refused);
-    }
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
     let run_query = caller_run_query(&authed, run_query)?;
@@ -9451,7 +9447,6 @@ pub async fn run_wait_result_job_by_path_get(
 }
 
 pub async fn run_wait_result_flow_by_path_get(
-    cross_site: CrossSiteGetGuard,
     method: hyper::http::Method,
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
@@ -9460,9 +9455,6 @@ pub async fn run_wait_result_flow_by_path_get(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
-    if let Err(refused) = cross_site.check() {
-        return Ok(refused);
-    }
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
     let run_query = caller_run_query(&authed, run_query)?;
@@ -9826,7 +9818,6 @@ pub async fn run_wait_result_flow_by_path(
 }
 
 pub async fn stream_flow_by_path(
-    cross_site: CrossSiteGetGuard,
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
@@ -9835,9 +9826,6 @@ pub async fn stream_flow_by_path(
     method: hyper::http::Method,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
-    if let Err(refused) = cross_site.check() {
-        return Ok(refused);
-    }
     stream_job(
         authed,
         db,
@@ -9852,7 +9840,6 @@ pub async fn stream_flow_by_path(
 }
 
 pub async fn stream_flow_by_version(
-    cross_site: CrossSiteGetGuard,
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
@@ -9861,9 +9848,6 @@ pub async fn stream_flow_by_version(
     method: hyper::http::Method,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
-    if let Err(refused) = cross_site.check() {
-        return Ok(refused);
-    }
     stream_job(
         authed,
         db,
@@ -9878,7 +9862,6 @@ pub async fn stream_flow_by_version(
 }
 
 pub async fn stream_script_by_path(
-    cross_site: CrossSiteGetGuard,
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
@@ -9887,9 +9870,6 @@ pub async fn stream_script_by_path(
     method: hyper::http::Method,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
-    if let Err(refused) = cross_site.check() {
-        return Ok(refused);
-    }
     let runnable_id = RunnableId::from_ref(&RunnableRef::from_path(&script_path.0, false)?);
     stream_job(
         authed,
@@ -9905,7 +9885,6 @@ pub async fn stream_script_by_path(
 }
 
 pub async fn stream_script_by_hash(
-    cross_site: CrossSiteGetGuard,
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
@@ -9914,9 +9893,6 @@ pub async fn stream_script_by_hash(
     method: hyper::http::Method,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
-    if let Err(refused) = cross_site.check() {
-        return Ok(refused);
-    }
     stream_job(
         authed,
         db,
@@ -10113,7 +10089,6 @@ pub async fn run_wait_result_flow_by_path_internal(
 }
 
 pub async fn run_wait_result_flow_by_version_get(
-    cross_site: CrossSiteGetGuard,
     method: hyper::http::Method,
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
@@ -10122,9 +10097,6 @@ pub async fn run_wait_result_flow_by_version_get(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
-    if let Err(refused) = cross_site.check() {
-        return Ok(refused);
-    }
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
     let run_query = caller_run_query(&authed, run_query)?;

@@ -28,6 +28,7 @@
 	import { tick } from 'svelte'
 	import { useEditRights } from '$lib/operatorWriteRights'
 	import { roleCapabilities, userStore } from '$lib/stores'
+	import { consentToSeed, seedKey } from '$lib/components/apps/seedConsent'
 	import { AppService } from '$lib/gen'
 	import { SvelteMap } from 'svelte/reactivity'
 	import { copyToClipboard, type Item } from '$lib/utils'
@@ -191,6 +192,9 @@
 				displayName: 'Duplicate/Fork',
 				icon: GitFork,
 				href: `/${base}/add?template=${item.path}`,
+				action: () => {
+					if (kind === 'app') consentToSeed(seedKey('template', item.path, workspace))
+				},
 				// Agents are authored without code, by whoever may build flows.
 				hide:
 					!showEditButtons ||

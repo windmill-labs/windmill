@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAppRunHold } from '../appRunHold'
 	import { getContext, untrack } from 'svelte'
 	import type { AppEditorContext, AppViewerContext } from '../types'
 	import { gridColumns, isFixed, toggleFixed } from '../gridUtils'
@@ -125,6 +126,8 @@
 			$focusedGrid = undefined
 		}
 	}
+
+	const runHold = getAppRunHold()
 </script>
 
 <div class="w-full z-[1000] overflow-visible h-full">
@@ -296,7 +299,7 @@
 
 {#if $app.hiddenInlineScripts}
 	{#each $app.hiddenInlineScripts as runnable, index}
-		{#if runnable}
+		{#if runnable && !runHold?.held}
 			<HiddenComponent id={BG_PREFIX + index} {runnable} />
 		{/if}
 	{/each}

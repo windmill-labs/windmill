@@ -48,6 +48,7 @@
 		use:triggerableByAI={{
 			id: aiId,
 			description: aiDescription,
+			navigation: !!href,
 			callback: () => {
 				aRef?.click()
 			}
