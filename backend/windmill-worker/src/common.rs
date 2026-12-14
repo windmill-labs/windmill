@@ -862,7 +862,15 @@ async fn get_job_variables(
         });
     }
 
-    Ok(build_envs_map(variables).await)
+    let mut envs = build_envs_map(variables).await;
+    if windmill_common::git_sync_oss::is_git_sync_job(&job.kind, job.runnable_path.as_deref()) {
+        envs.extend(
+            windmill_common::git_sync_oss::GIT_SYNC_JOB_GIT_ENV
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string())),
+        );
+    }
+    Ok(envs)
 }
 
 #[cfg(feature = "private")]
