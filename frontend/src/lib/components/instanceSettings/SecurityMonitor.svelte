@@ -8,12 +8,7 @@
 	import MultiSelect from '../select/MultiSelect.svelte'
 	import { Badge } from '../common'
 	import { AiService, SettingService, UserService, type AIConfig } from '$lib/gen'
-	import {
-		estimateCost,
-		formatUsd,
-		priceSpend,
-		resolveModelPrice
-	} from '../copilot/modelPricing'
+	import { estimateCost, formatUsd, priceSpend, resolveModelPrice } from '../copilot/modelPricing'
 	import { resource } from 'runed'
 
 	interface Props {
@@ -69,7 +64,6 @@
 			label: 'Risky tokens',
 			description: 'A token is created that holds superadmin rights and never expires.',
 			severity: 'medium',
-			exemptLabel: 'Users who may create such tokens',
 			defaultEnabled: true
 		},
 		{
@@ -157,9 +151,9 @@
 			}))
 		)
 	)
-	let ai = $derived(setting.ai as
-		| { provider: string; model: string; monthly_token_budget?: number }
-		| undefined)
+	let ai = $derived(
+		setting.ai as { provider: string; model: string; monthly_token_budget?: number } | undefined
+	)
 
 	function selectModel(value: string | undefined) {
 		if (!value) return
@@ -187,7 +181,9 @@
 		}
 	)
 
-	let price = $derived(ai ? resolveModelPrice(ai.provider, ai.model, aiConfig.model_pricing) : undefined)
+	let price = $derived(
+		ai ? resolveModelPrice(ai.provider, ai.model, aiConfig.model_pricing) : undefined
+	)
 	let measured = $derived.by(() => {
 		const buckets = spend.current?.usage.buckets ?? []
 		if (!buckets.length) return undefined
@@ -321,6 +317,7 @@
 					{#if rule.exemptLabel && enabled}
 						<MultiSelect
 							size="sm"
+							class="w-96 max-w-full"
 							{disabled}
 							items={(userEmails.current ?? []).map((email) => ({ label: email, value: email }))}
 							bind:value={
@@ -430,7 +427,8 @@
 					<span>
 						Last 30 days:
 						{#if measured}
-							{measured.requests} {measured.requests === 1 ? 'call' : 'calls'}, {measured.tokens.toLocaleString()} tokens{measured.cost !==
+							{measured.requests}
+							{measured.requests === 1 ? 'call' : 'calls'}, {measured.tokens.toLocaleString()} tokens{measured.cost !==
 							undefined
 								? `, ${formatUsd(measured.cost)}`
 								: ', no price set for this model'}

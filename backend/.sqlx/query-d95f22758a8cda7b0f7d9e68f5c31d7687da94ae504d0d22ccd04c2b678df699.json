@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.email, a.timestamp FROM audit_partitioned a\n         WHERE a.workspace_id = $1 AND a.timestamp > $3\n           AND a.operation IN ('users.update', 'users.add_to_workspace', 'users.scim_update')\n           AND (a.resource = $2 OR a.resource IN (\n               SELECT username FROM usr WHERE workspace_id = $1 AND email = $2))\n         ORDER BY a.timestamp DESC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "email",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "timestamp",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "d95f22758a8cda7b0f7d9e68f5c31d7687da94ae504d0d22ccd04c2b678df699"
+}

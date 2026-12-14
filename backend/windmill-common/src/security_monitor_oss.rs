@@ -145,6 +145,11 @@ pub const MONITOR_TAMPER: Rule = rule("monitor_tamper", true, None, Severity::Hi
 /// Sent once a month when the triage budget runs out. Not configurable, like [`MONITOR_TAMPER`].
 pub const AI_BUDGET: Rule = rule("ai_budget", true, None, Severity::Medium);
 
+/// Rules whose findings name no user who can be trusted to have acted: a brute force's subject is
+/// the targeted email, chosen by whoever sends the logins, and a risky token's is its owner,
+/// whom anyone impersonating them can create one for.
+const NOT_EXEMPTIBLE: &[&str] = &[BRUTE_FORCE.id, RISKY_TOKEN.id];
+
 /// The rules settings may name. `frontend/src/lib/components/instanceSettings/SecurityMonitor.svelte`
 /// lists the same ids and defaults to draw them.
 pub const RULES: &[Rule] = &[
@@ -172,8 +177,7 @@ impl SecurityMonitorSettings {
                 Some(0) => return Err(format!("rule `{id}`: threshold must be at least 1")),
                 _ => {}
             }
-            // Its subject is the targeted email, which whoever sends the logins chooses.
-            if !overrides.exempt_users.is_empty() && known.id == BRUTE_FORCE.id {
+            if !overrides.exempt_users.is_empty() && NOT_EXEMPTIBLE.contains(&known.id) {
                 return Err(format!("rule `{id}` takes no exempt users"));
             }
         }
@@ -197,15 +201,19 @@ impl SecurityMonitorSettings {
             .unwrap_or(rule.default_enabled)
     }
 
-    /// Whether `actor`, the authenticated user behind a finding, is exempt from `rule`.
-    pub fn exempt(&self, rule: &Rule, actor: Option<&str>) -> bool {
-        let (Some(actor), Some(overrides)) = (actor, self.rules.get(rule.id)) else {
+    /// Whether a finding of `rule` is exempt: every user who may have acted (`actors`) is
+    /// exempt, and there is at least one.
+    pub fn exempt(&self, rule: &Rule, actors: &[String]) -> bool {
+        let Some(overrides) = self.rules.get(rule.id) else {
             return false;
         };
-        overrides
-            .exempt_users
-            .iter()
-            .any(|u| u.trim().eq_ignore_ascii_case(actor.trim()))
+        !actors.is_empty()
+            && actors.iter().all(|actor| {
+                overrides
+                    .exempt_users
+                    .iter()
+                    .any(|u| u.trim().eq_ignore_ascii_case(actor.trim()))
+            })
     }
 
     pub fn threshold(&self, rule: &Rule) -> u32 {
@@ -228,12 +236,16 @@ mod tests {
     }
 
     #[test]
-    fn exemptions_never_cover_the_targeted_email() {
+    fn exemptions_skip_only_when_every_actor_is_exempt() {
         let rules = |id: &str| serde_json::json!({ "enabled": true, "rules": { id: { "exempt_users": ["a@b.c"] } } });
         assert!(SecurityMonitorSettings::parse(&rules("brute_force")).is_err());
+        assert!(SecurityMonitorSettings::parse(&rules("risky_token")).is_err());
         let s = SecurityMonitorSettings::parse(&rules("impersonation")).unwrap();
-        assert!(s.exempt(&IMPERSONATION, Some("A@B.c")));
-        assert!(!s.exempt(&IMPERSONATION, None));
-        assert!(!s.exempt(&PRIVILEGE_GRANT, Some("a@b.c")));
+        let users = |u: &[&str]| u.iter().map(|u| u.to_string()).collect::<Vec<_>>();
+        assert!(s.exempt(&IMPERSONATION, &users(&["A@B.c"])));
+        // No known actor, or one candidate who is not exempt, is never skipped.
+        assert!(!s.exempt(&IMPERSONATION, &[]));
+        assert!(!s.exempt(&IMPERSONATION, &users(&["a@b.c", "x@y.z"])));
+        assert!(!s.exempt(&PRIVILEGE_GRANT, &users(&["a@b.c"])));
     }
 }
