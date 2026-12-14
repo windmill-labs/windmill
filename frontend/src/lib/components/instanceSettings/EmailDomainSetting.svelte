@@ -154,13 +154,7 @@
 			<div class="min-w-0 flex flex-col gap-1 text-secondary">
 				{#if test.status === 'received'}
 					<span class="font-semibold text-emphasis">Test email received</span>
-					<span>
-						Windmill receives emails sent to {domain}.
-						{#if test.sent}
-							This email came from your instance SMTP server. If that server is on your own network,
-							also send one from an outside mailbox.
-						{/if}
-					</span>
+					<span>Windmill receives emails sent to {domain}.</span>
 				{:else if test.status === 'expired'}
 					<span class="font-semibold text-emphasis">No email received after 10 minutes</span>
 					<span>
@@ -174,20 +168,10 @@
 				{:else}
 					<span class="font-semibold text-emphasis">Waiting for an email</span>
 					<span>
-						{#if test.sent}
-							Windmill sent an email to this address through your instance SMTP server. You can also
-							send one from your own mailbox.
-						{:else}
-							Send any email to this address from your own mailbox. This page waits for it for 10
-							minutes.
-						{/if}
+						Send any email to this address from your own mailbox. This page waits for it for 10
+						minutes.
 					</span>
 					<ClipboardPanel content={test.address} />
-					{#if test.send_error}
-						<span class="text-yellow-600 dark:text-yellow-500 break-words">
-							Windmill could not send it through your instance SMTP server: {test.send_error}
-						</span>
-					{/if}
 				{/if}
 			</div>
 		</div>

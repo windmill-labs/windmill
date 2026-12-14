@@ -2397,7 +2397,7 @@ paths:
 
   /settings/email_domain_test:
     post:
-      summary: start a test of the saved email domain, sending an email to a one-time address if instance SMTP is configured (require superadmin)
+      summary: start a test of the saved email domain, which waits for an email to a one-time address (require superadmin)
       operationId: startEmailDomainTest
       tags:
         - setting
@@ -35951,15 +35951,9 @@ components:
           format: uuid
         address:
           type: string
-        sent:
-          type: boolean
-          description: whether an email was sent to the address through the instance SMTP settings
-        send_error:
-          type: string
       required:
         - id
         - address
-        - sent
 
     ClientIpDiagnostics:
       type: object

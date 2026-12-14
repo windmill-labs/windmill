@@ -17,17 +17,14 @@ use tokio::{
 use uuid::Uuid;
 use windmill_api_auth::{require_super_admin, ApiAuthed};
 use windmill_common::{
-    email_oss::{send_email_plain_text, SMTP_ENABLED},
     error::{Error, JsonResult, Result},
     global_settings::{load_value_from_global_settings, EMAIL_DOMAIN_SETTING},
     inbound_email::{self, ListenerStatus},
-    server::{is_smtp_configured, load_smtp_config},
     DB,
 };
 
 /// Start of the greeting `smtp_server_ee.rs` sends.
 const WINDMILL_GREETING: &str = "220 Windmill SMTP";
-const MAX_MX_HOSTS: usize = 3;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq)]
@@ -78,11 +75,11 @@ pub async fn check_email_domain(
     let resolver = TokioResolver::builder_tokio()
         .map_err(|e| Error::internal_err(format!("Could not read the DNS configuration: {e}")))?
         .build();
-    let (mx_step, hosts) = mx_step(&resolver, &domain).await;
+    let (mx_step, host) = mx_step(&resolver, &domain).await;
     steps.push(mx_step);
-    steps.extend(
-        futures::future::join_all(hosts.iter().map(|host| port_25_step(&resolver, host))).await,
-    );
+    if let Some(host) = host {
+        steps.push(port_25_step(&resolver, &host).await);
+    }
     Ok(Json(steps))
 }
 
@@ -121,8 +118,8 @@ fn is_absent(e: &ResolveError) -> bool {
     )
 }
 
-/// The MX step, and the hosts to probe, by preference.
-async fn mx_step(resolver: &TokioResolver, domain: &str) -> (CheckStep, Vec<String>) {
+/// The MX step, and the host senders try first.
+async fn mx_step(resolver: &TokioResolver, domain: &str) -> (CheckStep, Option<String>) {
     const LABEL: &str = "MX record";
     // The trailing dot keeps the resolver's search domains (Kubernetes sets several) out of it.
     let records = match resolver.mx_lookup(format!("{domain}.")).await {
@@ -140,17 +137,11 @@ async fn mx_step(resolver: &TokioResolver, domain: &str) -> (CheckStep, Vec<Stri
         Err(e) if is_absent(&e) => vec![],
         Err(e) => {
             let message = format!("Could not look up the MX record of {domain}: {e}");
-            return (CheckStep::new(LABEL, CheckStatus::Warning, message), vec![]);
+            return (CheckStep::new(LABEL, CheckStatus::Warning, message), None);
         }
     };
 
-    let mut hosts: Vec<String> = vec![];
-    for (_, host) in records {
-        if !host.is_empty() && !hosts.contains(&host) {
-            hosts.push(host);
-        }
-    }
-    if hosts.is_empty() {
+    let Some((_, host)) = records.into_iter().next() else {
         // RFC 5321 §5.1: without an MX record, senders deliver to the domain's own address.
         return match resolver.lookup_ip(format!("{domain}.")).await {
             Ok(_) => (
@@ -162,7 +153,7 @@ async fn mx_step(resolver: &TokioResolver, domain: &str) -> (CheckStep, Vec<Stri
                          {domain} itself, but adding an MX record is recommended."
                     ),
                 ),
-                vec![domain.to_string()],
+                Some(domain.to_string()),
             ),
             Err(_) => (
                 CheckStep::new(
@@ -173,16 +164,13 @@ async fn mx_step(resolver: &TokioResolver, domain: &str) -> (CheckStep, Vec<Stri
                          host name that exposes port 25. New records can take a while to propagate."
                     ),
                 ),
-                vec![],
+                None,
             ),
         };
-    }
+    };
 
-    let message = format!("{domain} points to {}.", hosts.join(", "));
-    (
-        CheckStep::new(LABEL, CheckStatus::Ok, message),
-        hosts.into_iter().take(MAX_MX_HOSTS).collect(),
-    )
+    let message = format!("{domain} points to {host}.");
+    (CheckStep::new(LABEL, CheckStatus::Ok, message), Some(host))
 }
 
 async fn port_25_step(resolver: &TokioResolver, host: &str) -> CheckStep {
@@ -266,10 +254,6 @@ fn judge_greeting(greeting: &str) -> (CheckStatus, String) {
 pub struct EmailDomainTest {
     id: Uuid,
     address: String,
-    /// Whether Windmill sent an email to `address` through the instance SMTP settings.
-    sent: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    send_error: Option<String>,
 }
 
 pub async fn start_email_domain_test(
@@ -281,34 +265,16 @@ pub async fn start_email_domain_test(
         .await?
         .ok_or_else(|| Error::BadRequest("Save an email domain first".to_string()))?;
 
-    // A relay refused now may only retry after the test has expired.
+    // A sender refused now may only retry after the page stopped waiting.
     if let Some(problem) = listener_problem() {
         return Err(Error::BadRequest(problem.message));
     }
 
     let id = inbound_email::start_test(&db).await?;
-    let address = inbound_email::test_address(id, &domain);
-
-    let mut sent = false;
-    let mut send_error = None;
-    if SMTP_ENABLED && is_smtp_configured(&db).await? {
-        if let Some(smtp) = load_smtp_config(&db).await? {
-            match send_email_plain_text(
-                "Windmill email trigger test",
-                "This email checks that Windmill receives emails sent to its email domain.",
-                vec![address.clone()],
-                smtp,
-                Some(Duration::from_secs(20)),
-            )
-            .await
-            {
-                Ok(()) => sent = true,
-                Err(Error::Anyhow { error, .. }) => send_error = Some(format!("{error:#}")),
-                Err(e) => send_error = Some(e.to_string()),
-            }
-        }
-    }
-    Ok(Json(EmailDomainTest { id, address, sent, send_error }))
+    Ok(Json(EmailDomainTest {
+        id,
+        address: inbound_email::test_address(id, &domain),
+    }))
 }
 
 pub async fn is_email_domain_test_received(
