@@ -19,6 +19,8 @@
 	import { instanceUi } from '$lib/instanceUi'
 	import {
 		appLinkOrigin,
+		CUSTOM_PATH_RE,
+		CUSTOM_PATH_RULE,
 		customPathError,
 		customUrlBaseOf,
 		secretUrlOf,
@@ -134,8 +136,21 @@
 	let savingCustomPath = $state(false)
 	// Shown to admins on EE; the dialog's own writes disable the controls rather than hide them.
 	let mayEditCustomPath = $derived(!!$enterpriseLicense && isAdmin)
+	// Checked as the user types; whether the path is free is asked only on save.
+	let customPathFormatErr = $derived(
+		customPathInput !== '' && !CUSTOM_PATH_RE.test(customPathInput) ? CUSTOM_PATH_RULE : undefined
+	)
+	// A save's error stays only while the field still holds the value it was raised for.
+	let customPathErrFor: string | undefined = $state(undefined)
+	let shownCustomPathErr = $derived(
+		customPathFormatErr ?? (customPathErrFor === customPathInput ? customPathErr : undefined)
+	)
 	let canSaveCustomPath = $derived(
-		!disabled && !savingCustomPath && customPathInput !== '' && customPathInput !== customPath
+		!disabled &&
+			!savingCustomPath &&
+			customPathInput !== '' &&
+			customPathInput !== customPath &&
+			!customPathFormatErr
 	)
 	let customUrlBase = $derived(customUrlBaseOf(workspace, globalWorkspacedRoute, linkOrigin))
 	let fullCustomUrl = $derived(customUrlBase + (customPath ?? ''))
@@ -151,6 +166,7 @@
 	async function saveCustomPath(next: string | null) {
 		if (!onCustomPathChange || savingCustomPath) return
 		savingCustomPath = true
+		customPathErrFor = next ?? customPathInput
 		try {
 			customPathErr = next === null ? undefined : await customPathError(workspace, next, customPath)
 			if (customPathErr) return
@@ -383,10 +399,10 @@
 							}}
 							size="sm"
 							bind:value={customPathInput}
-							error={customPathErr}
+							error={shownCustomPathErr}
 						/>
-						{#if customPathErr}
-							<span class="text-2xs text-red-600 dark:text-red-400">{customPathErr}</span>
+						{#if shownCustomPathErr}
+							<span class="text-2xs text-red-600 dark:text-red-400">{shownCustomPathErr}</span>
 						{:else}
 							<span class="text-2xs text-secondary truncate">
 								{customUrlBase}{customPathInput || 'invoices'}

@@ -1355,7 +1355,14 @@ pub(crate) async fn extract_token<S: Send + Sync>(parts: &mut Parts, state: &S) 
                             .map(|c| c.value_trimmed().to_owned())
                     })
             };
-            cookie.filter(|_| !refuse_foreign_cookie(parts))
+            cookie.filter(|_| {
+                !refuse_foreign_cookie(parts)
+                    && !crate::request_site::query_token_outranks_cookie(
+                        &parts.method,
+                        &parts.headers,
+                        &parts.uri,
+                    )
+            })
         }
     };
 
