@@ -19,7 +19,6 @@ use std::collections::BTreeSet;
 use windmill_api_auth::ApiAuthed;
 use windmill_common::datatable_roles::{lock_role_catalog, read_role_catalog_tx};
 use windmill_common::error::{pg_error_message, Error, Result};
-use windmill_common::utils::require_admin;
 use windmill_common::worker::CLOUD_HOSTED;
 use windmill_common::workspaces::{
     get_datatable_resource_from_db_unchecked, DataTableCatalogResourceType, DataTableDatabase,
@@ -239,9 +238,12 @@ pub(crate) struct CopyRequest<'a> {
 /// Check that `authed` may copy each data table of `parent_w_id` as asked, before anything is
 /// created.
 ///
-/// Who may copy is what it was before data table roles — anyone for the schema, an admin of the
-/// workspace for the rows — narrowed under roles to whoever may connect as one of them: even the
-/// schema alone lists every table, which under roles only role holders can read in the parent.
+/// Anyone may copy the schema, and the rows take an admin or a role holding
+/// [`RoleCapabilities::fork_data`](windmill_common::roles::RoleCapabilities::fork_data), narrowed
+/// under roles to whoever may connect as one of them: even the schema alone lists every table,
+/// which under roles only role holders can read in the parent. The rows of a data table under
+/// roles stay an admin's: the copy is made with Windmill's own login, so it would hand a role
+/// holder every row the grants withhold from them.
 pub(crate) async fn authorize_copies(
     db: &DB,
     authed: &ApiAuthed,
@@ -249,6 +251,10 @@ pub(crate) async fn authorize_copies(
     requests: &[CopyRequest<'_>],
 ) -> Result<()> {
     let mut sources: Vec<(&CopyRequest<'_>, GoverningDatatable)> = Vec::new();
+    let can_copy_rows = requests
+        .iter()
+        .any(|r| r.behavior == DataTableForkBehavior::SchemaAndData)
+        && windmill_common::roles::caller_can_fork_data(db, parent_w_id, authed).await?;
     for request in requests {
         match request.behavior {
             DataTableForkBehavior::KeepOriginal => {
@@ -259,7 +265,13 @@ pub(crate) async fn authorize_copies(
             }
             DataTableForkBehavior::SchemaOnly => {}
             DataTableForkBehavior::SchemaAndData => {
-                require_admin(authed.is_admin, &authed.username)?;
+                if !can_copy_rows {
+                    return Err(Error::PermissionDenied(format!(
+                        "Copying the rows of data table '{}' requires being an admin of {parent_w_id} \
+                         or a role allowed to fork with data",
+                        request.name
+                    )));
+                }
                 if *CLOUD_HOSTED {
                     return Err(Error::BadRequest(
                         "Cloning schema and data is not available on cloud".to_string(),
@@ -279,6 +291,12 @@ pub(crate) async fn authorize_copies(
             .await?;
         let under_roles = governing.datatable.permissions.is_some();
         if under_roles {
+            if request.behavior == DataTableForkBehavior::SchemaAndData && !authed.is_admin {
+                return Err(Error::PermissionDenied(format!(
+                    "Data table '{}' is under roles: only an admin of {parent_w_id} may copy its rows",
+                    request.name
+                )));
+            }
             crate::datatable_replay_oss::ensure_replay()?;
         }
         if let Some((first, first_governing)) = sources

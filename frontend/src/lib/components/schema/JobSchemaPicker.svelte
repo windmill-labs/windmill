@@ -40,8 +40,12 @@
 	{#snippet start()}
 		<div class="center-center relative">
 			<div
-				class="rounded-full w-2 h-2 {job.success ? 'bg-green-400' : 'bg-red-400'}"
-				title={job.success ? 'Success' : 'Failed'}
+				class="rounded-full w-2 h-2 {job.success
+					? 'bg-green-400'
+					: job.resolved
+						? 'bg-orange-300 dark:bg-orange-700'
+						: 'bg-red-400'}"
+				title={job.success ? 'Success' : job.resolved ? 'Failed, marked as resolved' : 'Failed'}
 			></div>
 			{#if isPreview}
 				<span

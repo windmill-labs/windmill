@@ -1,6 +1,11 @@
 import type { OperatorSettings, RoleCapabilities, RoleVisibility } from '$lib/gen'
 import type { UserExt, UserWorkspace } from '$lib/stores'
-import { capabilitiesRestricted, FULL_CAPABILITIES, VISIBILITY_KEYS } from '$lib/workspaceRoles'
+import {
+	ADMIN_CAPABILITIES,
+	capabilitiesRestricted,
+	FULL_CAPABILITIES,
+	VISIBILITY_KEYS
+} from '$lib/workspaceRoles'
 
 /**
  * What a member's workspace role lets them author, manage and see: the frontend's copy of
@@ -34,6 +39,7 @@ export function legacyOperatorCapabilities(
 		manage_triggers: settings?.manage_triggers !== false,
 		run: true,
 		fork: false,
+		fork_data: false,
 		visibility
 	}
 }
@@ -51,7 +57,7 @@ export function capabilitiesIn(
 	user: CapabilitiesUser | undefined,
 	workspace: CapabilitiesWorkspace | undefined
 ): RoleCapabilities {
-	if (user?.is_admin || user?.is_super_admin) return FULL_CAPABILITIES
+	if (user?.is_admin || user?.is_super_admin) return ADMIN_CAPABILITIES
 	if (workspace?.capabilities) return workspace.capabilities
 	const operator = user?.operator ?? workspace?.operator_settings != null
 	return operator ? legacyOperatorCapabilities(workspace?.operator_settings) : FULL_CAPABILITIES
@@ -67,6 +73,12 @@ export function isRestricted(caps: RoleCapabilities): boolean {
  * then refused every restricted role in the UI. */
 export function canFork(caps: RoleCapabilities): boolean {
 	return caps.fork ?? !isRestricted(caps)
+}
+
+/** Whether the role may fork with the rows of data tables (`RoleCapabilities::fork_data`). A
+ * server that predates the capability sends none, and gave the rows to admins only. */
+export function canForkData(caps: RoleCapabilities): boolean {
+	return caps.fork_data === true
 }
 
 /** The role with nothing left to build and the same pages in view: what a session in Use mode
