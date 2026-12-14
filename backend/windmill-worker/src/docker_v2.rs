@@ -106,17 +106,20 @@ async fn pull_policy() -> String {
     }
 }
 
-/// Compressed image size limit when `sandbox_image_max_size_mb` is unset.
-const DEFAULT_IMAGE_MAX_SIZE_MB: u64 = 2048;
+/// Compressed image size limit when `sandbox_image_max_size_mb` is unset on the hosted cloud,
+/// where workers are shared between tenants. Self-hosted instances have no limit unless set:
+/// GPU and ML images are commonly larger.
+const CLOUD_DEFAULT_IMAGE_MAX_SIZE_MB: u64 = 2048;
 
 /// How much larger than its compressed size limit an image's exported rootfs may be.
 const MAX_UNPACKED_RATIO: u64 = 5;
 
-/// `sandbox_image_max_size_mb` instance setting: [`DEFAULT_IMAGE_MAX_SIZE_MB`] when unset,
-/// no limit when set to 0 or less.
+/// `sandbox_image_max_size_mb` instance setting: no limit when set to 0 or less, and when
+/// unset, [`CLOUD_DEFAULT_IMAGE_MAX_SIZE_MB`] on the hosted cloud and no limit elsewhere.
 async fn max_image_size_mb() -> u64 {
     match *SANDBOX_IMAGE_MAX_SIZE_MB.read().await {
-        None => DEFAULT_IMAGE_MAX_SIZE_MB,
+        None if *CLOUD_HOSTED => CLOUD_DEFAULT_IMAGE_MAX_SIZE_MB,
+        None => 0,
         Some(mb) => mb.max(0) as u64,
     }
 }
@@ -411,12 +414,27 @@ async fn crane(args: &[&str], auth_dir: Option<&str>) -> Result<std::process::Ou
         .take()
         .expect("piped stderr")
         .take(MAX_CRANE_OUTPUT_BYTES);
-    let (read_out, read_err) =
-        tokio::join!(out.read_to_end(&mut stdout), errs.read_to_end(&mut stderr),);
+    // Both pipes are read until crane exits: one left full blocks crane on its write, and the
+    // other then never reaches its end. Stderr past the cap is discarded, stdout past it stops
+    // crane.
+    let read_out = async {
+        let read = out.read_to_end(&mut stdout).await;
+        if stdout.len() as u64 > MAX_CRANE_OUTPUT_BYTES {
+            let _ = child.start_kill();
+        }
+        read
+    };
+    let read_err = async {
+        errs.read_to_end(&mut stderr).await?;
+        tokio::io::copy(&mut errs.into_inner(), &mut tokio::io::sink())
+            .await
+            .map(|_| ())
+    };
+    let (read_out, read_err) = tokio::join!(read_out, read_err);
     read_out.map_err(err)?;
     read_err.map_err(err)?;
     if stdout.len() as u64 > MAX_CRANE_OUTPUT_BYTES {
-        let _ = child.kill().await;
+        let _ = child.wait().await;
         return Err(Error::ExecutionErr(format!(
             "crane {} printed more than {} MiB",
             args.first().unwrap_or(&""),
@@ -778,7 +796,9 @@ fn export_rootfs_tar_inner(
     let stderr = child.stderr.take().expect("piped stderr");
     let stderr_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stderr.take(MAX_CRANE_OUTPUT_BYTES).read_to_end(&mut buf);
+        let mut stderr = stderr.take(MAX_CRANE_OUTPUT_BYTES);
+        let _ = stderr.read_to_end(&mut buf);
+        let _ = std::io::copy(&mut stderr.into_inner(), &mut std::io::sink());
         buf
     });
     let stdout = child.stdout.take().expect("piped stdout");

@@ -506,9 +506,9 @@ export const settings: Record<string, Setting[]> = {
 			label: 'Sandbox image max size (MB)',
 			key: 'sandbox_image_max_size_mb',
 			description:
-				'Reject a <code># sandbox &lt;image&gt;</code> whose compressed download size exceeds this many MB, before any layer is downloaded. Leave empty for the default of 2048 MB; set 0 for no limit.',
+				'Reject a <code># sandbox &lt;image&gt;</code> whose compressed download size exceeds this many MB, before any layer is downloaded. Leave empty for no limit.',
 			fieldType: 'number',
-			placeholder: '2048',
+			placeholder: 'no limit',
 			storage: 'setting'
 		},
 		{
