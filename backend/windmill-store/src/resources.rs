@@ -4218,33 +4218,7 @@ async fn validate_git_url(url: &str, caller: GitRemoteCaller) -> Result<()> {
     Ok(())
 }
 
-/// Validates a git branch/ref name to prevent injection attacks.
-fn validate_git_ref(ref_name: &str) -> Result<()> {
-    let ref_name = ref_name.trim();
-    if ref_name.is_empty() {
-        return Err(Error::BadRequest("Git ref cannot be empty".to_string()));
-    }
-    if ref_name.starts_with('-') {
-        return Err(Error::BadRequest(
-            "Git ref cannot start with '-' (potential option injection)".to_string(),
-        ));
-    }
-    // Git ref names have specific rules - block dangerous characters
-    if ref_name.contains('\0')
-        || ref_name.contains('\n')
-        || ref_name.contains('\r')
-        || ref_name.contains("..")
-        || ref_name.contains("@{")
-        || ref_name.ends_with('.')
-        || ref_name.ends_with('/')
-        || ref_name.contains("//")
-    {
-        return Err(Error::BadRequest(
-            "Git ref contains invalid characters or patterns".to_string(),
-        ));
-    }
-    Ok(())
-}
+use windmill_common::git_sync_oss::validate_git_ref;
 
 #[derive(Serialize)]
 struct GitCommitHashResponse {
