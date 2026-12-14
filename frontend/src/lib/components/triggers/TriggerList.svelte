@@ -507,7 +507,7 @@
 							value: getHttpRoute(`${triggerKind}/w`, row.path, true, row.workspace_id!)
 						}
 			case 'email':
-				return { label: 'Copy email address', value: emailAddress(row) }
+				return emailDomain ? { label: 'Copy email address', value: emailAddress(row) } : undefined
 			default:
 				return undefined
 		}
