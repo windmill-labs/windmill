@@ -7,8 +7,6 @@
 // their apps does not ask again. Per app would let a different member's deploy run on an answer
 // about someone else; per version re-asks on every deploy. Without a deployer key (the
 // deploying account is gone) the answer holds for that version of that app only.
-import { AppService } from '$lib/gen'
-
 /** Where a sandboxed app that stops working is reported. */
 export const SANDBOX_ISSUE_URL =
 	'https://github.com/windmill-labs/windmill/issues/new?title=' +
@@ -74,6 +72,9 @@ export async function rememberOwnCreate(
 	path: string
 ) {
 	try {
+		// Imported here: public app pages load this module, and must not load the generated
+		// client statically (see publicAppApi.ts).
+		const { AppService } = await import('$lib/gen')
 		const app = await AppService.getAppLiteByPath({ workspace, path })
 		const versions = (app as { versions?: number[] }).versions
 		if (versions?.length === 1) rememberOwnDeploy(email, workspace, path, versions[0])
