@@ -7550,7 +7550,7 @@ async fn user_workspaces(
     for r in rows {
         let role = windmill_common::roles::resolve_role_name(r.workspace_role, r.operator);
         let (capabilities, hub) = if r.is_admin {
-            (windmill_common::roles::RoleCapabilities::FULL, None)
+            (windmill_common::roles::RoleCapabilities::ADMIN, None)
         } else {
             match windmill_common::roles::workspace_roles(&db, &r.id)
                 .await?

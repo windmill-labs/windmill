@@ -42805,9 +42805,12 @@ components:
         fork:
           type: boolean
           description: Fork the workspace.
+        fork_data:
+          type: boolean
+          description: Fork with the rows of data tables, not only their schema. Withheld unless set; an admin always holds it. Never covers a data table under roles.
         visibility:
           $ref: "#/components/schemas/RoleVisibility"
-      required: [code, flows, apps, manage_schedules, manage_triggers, run, fork, visibility]
+      required: [code, flows, apps, manage_schedules, manage_triggers, run, fork, fork_data, visibility]
 
     RoleCapabilitiesPatch:
       type: object
@@ -42822,6 +42825,7 @@ components:
         manage_triggers: { type: boolean }
         run: { type: boolean }
         fork: { type: boolean }
+        fork_data: { type: boolean }
         visibility:
           type: object
           additionalProperties:
