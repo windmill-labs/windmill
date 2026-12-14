@@ -75,6 +75,7 @@ mod ai_free_tier_oss;
 mod ai_sessions;
 #[cfg(feature = "parquet")]
 pub use ai_sessions::sweep_expired_ai_session_backups;
+pub use ai::SecurityTriageModel;
 mod ai_shared_artifacts;
 mod ai_shared_sessions;
 mod app_versions_retention;

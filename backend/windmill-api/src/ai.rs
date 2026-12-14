@@ -1299,11 +1299,31 @@ async fn configured_credentials(
     if let Some(cached) = AI_REQUEST_CACHE.get(&cache_key).filter(|c| !c.is_expired()) {
         return Ok(Some((cached.credentials, cached.policy)));
     }
-    let Some((mut ai_config, resource_workspace, instance_ai_config_revision)) =
+    let Some((ai_config, resource_workspace, instance_ai_config_revision)) =
         effective_ai_config(db, w_id).await?
     else {
         return Ok(None);
     };
+    let (credentials, policy) =
+        credentials_from_config(db, ai_config, &resource_workspace, provider).await?;
+    AI_REQUEST_CACHE.insert(
+        cache_key,
+        ExpiringProviderCredentials::new(
+            credentials.clone(),
+            policy.clone(),
+            instance_ai_config_revision,
+        ),
+    );
+    Ok(Some((credentials, policy)))
+}
+
+/// Credentials for `provider` from `ai_config`, whose resources live in `resource_workspace`.
+async fn credentials_from_config(
+    db: &DB,
+    mut ai_config: AIConfig,
+    resource_workspace: &str,
+    provider: &AIProvider,
+) -> Result<(ProviderCredentials, ModelPolicy)> {
     let policy = ModelPolicy::new(&ai_config, provider);
     let provider_config = ai_config
         .providers
@@ -1322,23 +1342,15 @@ async fn configured_credentials(
         "SELECT value FROM resource WHERE path = $1 AND workspace_id = $2",
     )
     .bind(&resource_path)
-    .bind(&resource_workspace)
+    .bind(resource_workspace)
     .fetch_optional(db)
     .await?;
     let resource = parse_ai_resource(res, &resource_path)?;
     let credentials = ProviderCredentials {
         instance_headers: true,
-        ..resolve_provider_credentials(provider, db, &resource_workspace, resource, None).await?
+        ..resolve_provider_credentials(provider, db, resource_workspace, resource, None).await?
     };
-    AI_REQUEST_CACHE.insert(
-        cache_key,
-        ExpiringProviderCredentials::new(
-            credentials.clone(),
-            policy.clone(),
-            instance_ai_config_revision,
-        ),
-    );
-    Ok(Some((credentials, policy)))
+    Ok((credentials, policy))
 }
 
 /// Fills `custom_ai_reasoning_levels` from the Custom AI resource of `config`, a config whose
@@ -1702,7 +1714,10 @@ async fn list_ai_usage(
     // lives only in the browser that made it, so a bucket keyed on one is a label
     // nobody can resolve. `session_id` is still stored, at the grain the client
     // batches on, should sessions ever gain a server-side name.
-    if !matches!(query.source.as_deref(), None | Some("chat" | "agent")) {
+    if !matches!(
+        query.source.as_deref(),
+        None | Some("chat" | "agent" | windmill_common::security_monitor::USAGE_SOURCE)
+    ) {
         return Err(Error::BadRequest("Unsupported source".to_string()));
     }
     if !matches!(group_by, "day" | "user" | "model" | "agent") {
@@ -1990,6 +2005,116 @@ async fn complete(
     )
     .await?;
     Ok(Json(CompleteResponse { text, model }))
+}
+
+/// The security monitor's model: the instance `ai_config` (never the `admins` workspace's own
+/// override), with its resources read from `admins` and no user behind the call. Providers that authenticate per request (OIDC roles, federation, workload identity)
+/// need the caller's identity, so they are refused rather than resolved as someone.
+pub struct SecurityTriageModel {
+    pub db: DB,
+}
+
+#[async_trait::async_trait]
+impl windmill_common::security_monitor::TriageModel for SecurityTriageModel {
+    async fn complete(
+        &self,
+        ai: &windmill_common::security_monitor::AiTriageSettings,
+        system: &str,
+        user: &str,
+    ) -> std::result::Result<String, String> {
+        use windmill_common::security_monitor::{USAGE_EMAIL, USAGE_SOURCE};
+        const W_ID: &str = "admins";
+        let provider = AIProvider::try_from(ai.provider.as_str()).map_err(|e| e.to_string())?;
+        if provider.is_decision_provider() {
+            return Err(format!("{provider:?} serves decision models, not text"));
+        }
+        let model = ai.model.strip_suffix("/thinking").unwrap_or(&ai.model);
+        // The instance config itself, which the settings page offers models from: `admins` may
+        // configure providers of its own, which `configured_credentials` would prefer.
+        let instance_config =
+            sqlx::query_scalar!("SELECT value FROM global_settings WHERE name = 'ai_config'")
+                .fetch_optional(&self.db)
+                .await
+                .map_err(|e| e.to_string())?
+                .and_then(|v| serde_json::from_value::<AIConfig>(v).ok())
+                .filter(AIConfig::has_providers)
+                .ok_or_else(|| "no AI provider is configured for the instance".to_string())?;
+        let (credentials, policy) =
+            credentials_from_config(&self.db, instance_config, W_ID, &provider)
+                .await
+                .map_err(|e| e.to_string())?;
+        if credentials.oidc_role_arn.is_some()
+            || credentials.anthropic_federation.is_some()
+            || credentials.vertex_workload_identity.is_some()
+            || credentials.access_token.is_some()
+        {
+            return Err(format!(
+                "the {provider:?} resource authenticates per user, which the security monitor \
+                 cannot do: give it an API key"
+            ));
+        }
+        policy.check_model(model).map_err(|e| e.to_string())?;
+        let mut query_builder = create_query_builder(&credentials, model);
+        if query_builder.supports_chat_completions_fallback(&credentials.base_url)
+            && is_chat_completions_only(&credentials.provider, &credentials.base_url, model)
+        {
+            query_builder = create_chat_completions_query_builder(&credentials);
+        }
+        let messages = [("system", system), ("user", user)].map(|(role, text)| OpenAIMessage {
+            role: role.to_string(),
+            content: Some(OpenAIContent::Text(text.to_string())),
+            ..Default::default()
+        });
+        let client = AuthedClient::new(String::new(), W_ID.to_string(), String::new(), None);
+        let (text, usage) = complete_text(
+            &messages,
+            &OneShotRequest {
+                query_builder: query_builder.as_ref(),
+                credentials: &credentials,
+                model,
+                max_tokens: Some(2000),
+                reasoning_effort: None,
+                timeout: Duration::from_secs(*AI_TIMEOUT_SECS),
+                client: &client,
+                workspace_id: W_ID,
+                federated_token: None,
+                include_usage: true,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        // The monthly budget is enforced on recorded tokens, so a call must never be recorded as
+        // free: a gateway may report no usage, an empty one, or only a total. Lacking counts, the
+        // total is used, and lacking that, about four characters per token.
+        let mut totals = usage.as_ref().map(|u| u.billed(1)).unwrap_or_default();
+        totals.requests = 1;
+        if totals.input + totals.cache_read + totals.cache_write + totals.output == 0 {
+            match usage.and_then(|u| u.total_tokens).filter(|t| *t > 0) {
+                Some(total) => totals.input = total as i64,
+                None => {
+                    totals.input = ((system.len() + user.len()) / 4) as i64;
+                    totals.output = (text.len() / 4) as i64;
+                }
+            }
+        }
+        let key = UsageKey {
+            provider: ai.provider.clone(),
+            model: model.to_string(),
+            ..Default::default()
+        };
+        if let Err(e) = record_token_usage(
+            &self.db,
+            W_ID,
+            USAGE_EMAIL,
+            USAGE_SOURCE,
+            HashMap::from([(key, totals)]),
+        )
+        .await
+        {
+            tracing::error!("security monitor: recording AI usage: {e:#}");
+        }
+        Ok(text)
+    }
 }
 
 async fn global_proxy(

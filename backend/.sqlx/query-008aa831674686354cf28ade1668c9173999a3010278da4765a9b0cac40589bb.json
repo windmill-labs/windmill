@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COUNT(*) AS \"alerts!\",\n                  COUNT(DISTINCT date_trunc('minute', created_at)) AS \"scans!\"\n           FROM alerts a\n           JOIN security_finding f ON a.resource = 'security_finding:' || f.id\n           WHERE a.alert_type = 'security_alert' AND a.created_at > now() - interval '30 days'\n             AND f.rule_id NOT IN ('monitor_tamper', 'ai_budget')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "alerts!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "scans!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "008aa831674686354cf28ade1668c9173999a3010278da4765a9b0cac40589bb"
+}

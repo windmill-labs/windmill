@@ -4696,7 +4696,8 @@ pub async fn monitor_db(
     let security_monitor_f = async {
         if server_mode && iteration.is_some() && iteration.as_ref().unwrap().should_run(2) {
             if let Some(db) = conn.as_sql() {
-                windmill_common::security_monitor::tick(db).await;
+                let model = windmill_api::SecurityTriageModel { db: db.clone() };
+                windmill_common::security_monitor::tick(db, &model).await;
             }
         }
     };
