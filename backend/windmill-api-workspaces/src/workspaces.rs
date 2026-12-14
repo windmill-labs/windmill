@@ -1721,8 +1721,7 @@ async fn edit_slack_command(
             &w_id
         )
         .fetch_one(&mut *tx)
-        .await?
-        .unwrap_or(false);
+        .await?.unwrap_or(false);
 
         if exists_slack_command_with_team_id {
             return Err(Error::BadRequest(
@@ -4621,9 +4620,7 @@ async fn import_pg_database(
         &schema_only_tables,
     )
     .await?;
-    let dump = extensions
-        .dump(&db, &source_pg, schema_only, no_acl)
-        .await?;
+    let dump = extensions.dump(&db, &source_pg, schema_only, no_acl).await?;
     let applied = match migrations_lock {
         Some(client) => Some(crate::datatable_migrations::read_applied_migrations(&client).await?),
         None => None,
@@ -6479,9 +6476,7 @@ fn check_default_app_path(path: &str) -> Result<()> {
     let segments: Vec<&str> = path.split('/').collect();
     let valid = segments.len() >= 3
         && matches!(segments[0], "u" | "f" | "g")
-        && segments
-            .iter()
-            .all(|s| !s.is_empty() && *s != "." && *s != "..")
+        && segments.iter().all(|s| !s.is_empty() && *s != "." && *s != "..")
         && !path
             .chars()
             .any(|c| matches!(c, '?' | '#' | '%' | '\\') || c.is_control());
@@ -10361,7 +10356,10 @@ async fn apply_forked_datatable(
     )
     .bind(forked_w_id)
     .bind(&fdt.name)
-    .bind((!copy.schema_only_tables.is_empty()).then(|| serde_json::json!(copy.schema_only_tables)))
+    .bind(
+        (!copy.schema_only_tables.is_empty())
+            .then(|| serde_json::json!(copy.schema_only_tables)),
+    )
     .execute(&mut **tx)
     .await?;
 
@@ -11676,11 +11674,7 @@ async fn write_workspace_fork(
         let started = start_post_fork_script(&db, &authed, &forked_id, &runnable).await;
         windmill_common::feature_usage::log_feature_usage(
             "post_fork_script",
-            if started.is_ok() {
-                "started"
-            } else {
-                "skipped"
-            },
+            if started.is_ok() { "started" } else { "skipped" },
             match (&started, runnable.is_flow()) {
                 (Err(_), _) => "start_failed",
                 (Ok(_), true) => "flow",
