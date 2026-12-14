@@ -4,12 +4,15 @@ export interface TriggerableByAIOptions {
 	id?: string
 	description?: string
 	callback?: (value?: string) => void
+	/** Set when the callback only navigates, opens a menu or fills a form for the user to
+	 * review. Without it a component with a callback is an action the chat confirms first. */
+	navigation?: boolean
 	disabled?: boolean
 	showAnimation?: boolean
 }
 
 export function triggerableByAI(element: HTMLElement, options: TriggerableByAIOptions = {}) {
-	let { id, description, callback, showAnimation = true } = options
+	let { id, description, callback, navigation, showAnimation = true } = options
 
 	// Component is not discoverable if id or description is not provided
 	const isDisabled = !id || !description
@@ -59,7 +62,7 @@ export function triggerableByAI(element: HTMLElement, options: TriggerableByAIOp
 		if (isDisabled || !id || !description) return
 
 		// register the triggerable
-		const currentData = { description, onTrigger: handleTrigger }
+		const currentData = { description, onTrigger: handleTrigger, navigation: navigation ?? !callback }
 		triggerablesByAi[id] = currentData
 		element.setAttribute('ai-description', description)
 	}
@@ -80,7 +83,7 @@ export function triggerableByAI(element: HTMLElement, options: TriggerableByAIOp
 
 	return {
 		update(newOptions: TriggerableByAIOptions) {
-			;({ id, description, callback, showAnimation = true } = newOptions)
+			;({ id, description, callback, navigation, showAnimation = true } = newOptions)
 			register()
 		},
 		destroy() {

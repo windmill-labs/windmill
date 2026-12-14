@@ -84,7 +84,7 @@ struct CachedToken {
 
 impl TokenSlot {
     fn token_valid_for(&self, remaining: Duration) -> Option<String> {
-        let cached = self.token.read().unwrap();
+        let cached = self.token.read().unwrap_or_else(|e| e.into_inner());
         cached
             .as_ref()
             .filter(|cached| Instant::now() + remaining < cached.expires_at)
@@ -182,7 +182,7 @@ impl WorkloadIdentityConfig {
         match self.request_token(scope).await {
             Ok(fresh) => {
                 let token = fresh.token.clone();
-                *slot.token.write().unwrap() = Some(fresh);
+                *slot.token.write().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
                 *last_failure = None;
                 Ok(token)
             }
@@ -202,7 +202,7 @@ impl WorkloadIdentityConfig {
     }
 
     fn slot(&self, scope: &str) -> Arc<TokenSlot> {
-        let mut cache = TOKEN_CACHE.lock().unwrap();
+        let mut cache = TOKEN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         // Drop what has expired and that no in-flight request is holding.
         cache.retain(|_, slot| {
             Arc::strong_count(slot) > 1 || slot.token_valid_for(TOKEN_MIN_LIFETIME).is_some()

@@ -25,6 +25,8 @@
 			title?: string
 			aiId?: string
 			aiDescription?: string
+			/** The click only opens an editor or a drawer: see `Button`'s `aiNavigation`. */
+			aiNavigation?: boolean
 		}
 		children?: Snippet
 	}
@@ -57,6 +59,7 @@
 			onClick={action.onClick}
 			aiId={action.aiId}
 			aiDescription={action.aiDescription}
+			aiNavigation={action.aiNavigation}
 		>
 			{action.label}
 		</Button>

@@ -128,6 +128,9 @@ pub struct ResourceType {
     /// Skipped when absent, so the type files of a synced repo gain nothing until one is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Set by the hub sync. Skipped when false, for the same reason as `display_name`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deprecated: bool,
 }
 
 #[derive(Deserialize)]
@@ -909,6 +912,7 @@ pub async fn get_resource_value_interpolated_internal<'a>(
             0,
             &used_job_context,
             Some(path),
+            &InterpolationBudget::new(),
         )
         .await?;
         if let Some(identity) = cache_identity.as_deref() {
@@ -922,13 +926,8 @@ pub async fn get_resource_value_interpolated_internal<'a>(
     }
 }
 
-// Maximum recursion depth for variable/resource interpolation. Each nested
-// object/array level and each `$res:`/`$var:` indirection consumes one unit of
-// depth. This bounds runtime cost and, crucially, prevents a stack overflow
-// from mutually-recursive `$res:` references (e.g. resource A -> `$res:B` and
-// resource B -> `$res:A`), which any workspace member with resource write
-// access could otherwise use to crash the API process.
-pub const MAX_RESOURCE_INTERPOLATION_DEPTH: u8 = 50;
+use windmill_common::workspaces::InterpolationBudget;
+pub use windmill_common::workspaces::MAX_RESOURCE_INTERPOLATION_DEPTH;
 
 pub async fn transform_json_value(
     db_with_opt_authed: &DbWithOptAuthed<'_, ApiAuthed>,
@@ -949,6 +948,7 @@ pub async fn transform_json_value(
         depth,
         &used_job_context,
         None,
+        &InterpolationBudget::new(),
     )
     .await
 }
@@ -1028,29 +1028,32 @@ pub async fn transform_json_value_tracked(
     depth: u8,
     used_job_context: &std::sync::atomic::AtomicBool,
     resource_path: Option<&str>,
+    budget: &InterpolationBudget,
 ) -> Result<Value> {
     if depth >= MAX_RESOURCE_INTERPOLATION_DEPTH {
-        return Err(Error::internal_err(format!(
-            "Maximum resource/variable interpolation depth ({MAX_RESOURCE_INTERPOLATION_DEPTH}) exceeded; this usually indicates a circular `$res:` or `$var:` reference"
-        )));
+        return Err(windmill_common::workspaces::interpolation_depth_exceeded());
     }
     match v {
         Value::String(y) if y.starts_with("$var:") => {
             let path = y.strip_prefix("$var:").unwrap();
             check_interpolation_scope(db_with_opt_authed, "variables", path, resource_path)?;
+            budget.lookup()?;
 
             let v =
                 crate::variables::get_value_internal(&db_with_opt_authed, workspace, path, false)
                     .await?;
+            budget.charge_variable(path, v.len())?;
             Ok(Value::String(v))
         }
         Value::String(y) if y.starts_with("$jsonvar:") => {
             let path = y.strip_prefix("$jsonvar:").unwrap();
             check_interpolation_scope(db_with_opt_authed, "variables", path, resource_path)?;
+            budget.lookup()?;
 
             let v =
                 crate::variables::get_value_internal(&db_with_opt_authed, workspace, path, false)
                     .await?;
+            budget.charge_variable(path, v.len())?;
             serde_json::from_str::<Value>(&v).map_err(|e| {
                 Error::internal_err(format!("Failed to parse $jsonvar value as JSON: {e}"))
             })
@@ -1064,6 +1067,11 @@ pub async fn transform_json_value_tracked(
             }
             refuse_custom_instance_db(path)?;
             check_interpolation_scope(db_with_opt_authed, "resources", path, None)?;
+            budget.lookup()?;
+            if let Some(v) = budget.cached(path)? {
+                return Ok(v);
+            }
+            budget.enter(path)?;
             let mut tx: Transaction<'_, Postgres> = db_with_opt_authed.begin().await?;
             let v = sqlx::query_scalar!(
                 "SELECT value from resource WHERE path = $1 AND workspace_id = $2",
@@ -1075,7 +1083,7 @@ pub async fn transform_json_value_tracked(
             tx.commit().await?;
             let v = not_found_if_none(v, "Resource", path)?;
             if let Some(v) = v {
-                transform_json_value_tracked(
+                let resolved = transform_json_value_tracked(
                     db_with_opt_authed,
                     workspace,
                     v,
@@ -1084,9 +1092,13 @@ pub async fn transform_json_value_tracked(
                     depth + 1,
                     used_job_context,
                     Some(path),
+                    budget,
                 )
-                .await
+                .await?;
+                budget.remember(path, &resolved);
+                Ok(resolved)
             } else {
+                budget.remember(path, &Value::Null);
                 Ok(Value::Null)
             }
         }
@@ -1184,6 +1196,7 @@ pub async fn transform_json_value_tracked(
                     depth + 1,
                     used_job_context,
                     resource_path,
+                    budget,
                 )
                 .await?;
             }
@@ -1209,6 +1222,7 @@ pub async fn transform_json_value_tracked(
                     depth + 1,
                     used_job_context,
                     resource_path,
+                    budget,
                 )
                 .await?;
                 m.insert(a.clone(), v);
@@ -1217,6 +1231,30 @@ pub async fn transform_json_value_tracked(
         }
         a @ _ => Ok(a),
     }
+}
+
+/// A value referencing its own resource can never resolve. Longer cycles are left to the
+/// read-side depth and work bounds.
+fn refuse_self_reference(path: &str, value: Option<&serde_json::Value>) -> Result<()> {
+    let own = format!("$res:{path}");
+    let mut stack: Vec<&serde_json::Value> = value.into_iter().collect();
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::String(s) if *s == own => {
+                return Err(Error::BadRequest(format!(
+                    "{path} references itself (`{own}`). Point it at another resource."
+                )));
+            }
+            Value::Array(a) => stack.extend(a),
+            Value::Object(m) => stack.extend(m.values()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_raw_value(v: Option<&RawValue>) -> Option<serde_json::Value> {
+    v.and_then(|v| serde_json::from_str(v.get()).ok())
 }
 
 async fn check_path_conflict<'c>(
@@ -1307,6 +1345,10 @@ async fn create_resource(
     check_scopes(&authed, || format!("resources:write:{}", resource.path))?;
     check_proper_path(&resource.path)?;
     check_proper_type_name(&resource.resource_type)?;
+    refuse_self_reference(
+        &resource.path,
+        parse_raw_value(resource.value.as_deref()).as_ref(),
+    )?;
     let only_as_deployed_job = check_runtime_write_deploy_rules(&authed, &w_id, &db).await?;
     // Marking a resource workspace-specific also marks the variables its value links: that
     // changes existing items' configuration.
@@ -2235,6 +2277,10 @@ async fn update_resource(
     if let Some(nrt) = ns.resource_type.as_deref() {
         check_proper_type_name(nrt)?;
     }
+    refuse_self_reference(
+        ns.path.as_deref().unwrap_or(path),
+        parse_raw_value(ns.value.as_deref()).as_ref(),
+    )?;
     // An agent's value, identity and Hub tools included, is resolved from the value the request
     // carries. Refused before anything is written: a rename moves a linked external secret first.
     if ns.value.is_none() && ns.resource_type.as_deref() == Some("ai_agent") {
@@ -2302,13 +2348,16 @@ async fn update_resource(
             // locked through the caller's transaction first: that applies the UPDATE policies,
             // and a row the caller may not write is not found.
             let resource = sqlx::query_scalar!(
-                "SELECT path FROM resource WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
+                "SELECT value FROM resource WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
                 path,
                 w_id
             )
             .fetch_optional(&mut *tx)
             .await?;
-            not_found_if_none(resource, "Resource", path)?;
+            let stored_value = not_found_if_none(resource, "Resource", path)?;
+            if ns.value.is_none() {
+                refuse_self_reference(&npath, stored_value.as_ref())?;
+            }
             let linked_var = sqlx::query!(
                 "SELECT value::text AS \"value!\", is_secret FROM variable
                  WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
@@ -2756,6 +2805,7 @@ async fn set_resource_value(
     value: Option<serde_json::Value>,
     audit_action: &str,
 ) -> Result<()> {
+    refuse_self_reference(path, value.as_ref())?;
     authorize_value_references(authed, db, user_db, w_id, path, value.as_ref()).await?;
     authorize_azure_devops_reference(authed, db, user_db, w_id, value.as_ref()).await?;
     let hub = agent_hub_naming(authed, db, w_id, value.as_ref()).await?;
@@ -3200,7 +3250,7 @@ async fn list_resource_types(
 ) -> JsonResult<Vec<ResourceType>> {
     let rows = sqlx::query_as!(
         ResourceType,
-        "SELECT workspace_id, name, schema, description, created_by, edited_at, format_extension, is_fileset, display_name from resource_type WHERE (workspace_id = $1 OR workspace_id = 'admins') ORDER \
+        "SELECT workspace_id, name, schema, description, created_by, edited_at, format_extension, is_fileset, display_name, deprecated from resource_type WHERE (workspace_id = $1 OR workspace_id = 'admins') ORDER \
          BY name",
         &w_id
     )
@@ -3580,7 +3630,7 @@ async fn get_resource_type(
 
     let resource_type_o = sqlx::query_as!(
         ResourceType,
-        "SELECT workspace_id, name, schema, description, created_by, edited_at, format_extension, is_fileset, display_name from resource_type WHERE name = $1 AND (workspace_id = $2 OR workspace_id = 'admins')",
+        "SELECT workspace_id, name, schema, description, created_by, edited_at, format_extension, is_fileset, display_name, deprecated from resource_type WHERE name = $1 AND (workspace_id = $2 OR workspace_id = 'admins')",
         &name,
         &w_id
     )
@@ -4171,33 +4221,7 @@ async fn validate_git_url(url: &str, caller: GitRemoteCaller) -> Result<()> {
     Ok(())
 }
 
-/// Validates a git branch/ref name to prevent injection attacks.
-fn validate_git_ref(ref_name: &str) -> Result<()> {
-    let ref_name = ref_name.trim();
-    if ref_name.is_empty() {
-        return Err(Error::BadRequest("Git ref cannot be empty".to_string()));
-    }
-    if ref_name.starts_with('-') {
-        return Err(Error::BadRequest(
-            "Git ref cannot start with '-' (potential option injection)".to_string(),
-        ));
-    }
-    // Git ref names have specific rules - block dangerous characters
-    if ref_name.contains('\0')
-        || ref_name.contains('\n')
-        || ref_name.contains('\r')
-        || ref_name.contains("..")
-        || ref_name.contains("@{")
-        || ref_name.ends_with('.')
-        || ref_name.ends_with('/')
-        || ref_name.contains("//")
-    {
-        return Err(Error::BadRequest(
-            "Git ref contains invalid characters or patterns".to_string(),
-        ));
-    }
-    Ok(())
-}
+use windmill_common::git_sync_oss::validate_git_ref;
 
 #[derive(Serialize)]
 struct GitCommitHashResponse {
@@ -5418,7 +5442,7 @@ mod tests {
 
     // Regression test for WIN-1957: two resources whose values reference each
     // other via `$res:` must NOT recurse forever (stack overflow / process
-    // crash). With the depth guard the resolution terminates with an error.
+    // crash). The resolution terminates with an error at the first repeat.
     //
     // This test needs the real `workspace`/`resource` schema, so it uses
     // `#[sqlx::test]` which provisions a migrated ephemeral database per test
@@ -5462,9 +5486,24 @@ mod tests {
         // row cleanup is required.
         let err = result.expect_err("mutually recursive resources should error, not crash");
         assert!(
-            err.to_string().contains("interpolation depth"),
+            err.to_string().contains("references itself"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_only_a_reference_to_the_resource_itself_is_refused() {
+        let path = "f/test/a";
+        assert!(refuse_self_reference(path, Some(&json!({"x": ["$res:f/test/a"]}))).is_err());
+        for value in [
+            json!({"x": "$res:f/test/ab"}),
+            json!({"x": "$res:f/test"}),
+            json!({"x": "see $res:f/test/a"}),
+            json!({"$res:f/test/a": 1}),
+            json!({"x": "$var:f/test/a"}),
+        ] {
+            assert!(refuse_self_reference(path, Some(&value)).is_ok(), "{value}");
+        }
     }
 
     #[test]

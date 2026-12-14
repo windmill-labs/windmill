@@ -360,6 +360,7 @@ pub async fn transform_json<'a>(
     if !has_match {
         return Ok(None);
     }
+    let budget = InterpolationBudget::new();
     let mut r = HashMap::new();
     for (k, v) in vs {
         let inner_vs = v.get();
@@ -368,7 +369,7 @@ pub async fn transform_json<'a>(
                 error::Error::internal_err(format!("Error while parsing inner arg: {e:#}"))
             })?;
             let transformed =
-                transform_json_value(&k, &client, workspace, value, job, db, 0).await?;
+                transform_json_value(&k, &client, workspace, value, job, db, 0, &budget).await?;
             let as_raw = serde_json::from_value(transformed).map_err(|e| {
                 error::Error::internal_err(format!("Error while parsing inner arg: {e:#}"))
             })?;
@@ -388,6 +389,7 @@ pub async fn transform_json_as_values<'a>(
     db: &Connection,
 ) -> error::Result<HashMap<String, serde_json::Value>> {
     let mut r: HashMap<String, serde_json::Value> = HashMap::new();
+    let budget = InterpolationBudget::new();
     for (k, v) in vs {
         let inner_vs = v.get();
         if arg_needs_interpolation(inner_vs) {
@@ -395,7 +397,7 @@ pub async fn transform_json_as_values<'a>(
                 error::Error::internal_err(format!("Error while parsing inner arg: {e:#}"))
             })?;
             let transformed =
-                transform_json_value(&k, &client, workspace, value, job, db, 0).await?;
+                transform_json_value(&k, &client, workspace, value, job, db, 0, &budget).await?;
             let as_raw = serde_json::from_value(transformed).map_err(|e| {
                 error::Error::internal_err(format!("Error while parsing inner arg: {e:#}"))
             })?;
@@ -428,12 +430,11 @@ pub fn parse_npm_config(s: &str) -> (String, Option<String>) {
     return (url, token_opt);
 }
 
-// Defense-in-depth bound on worker-side interpolation recursion. `$res:`
-// resolution is delegated to the API (which enforces its own
-// MAX_RESOURCE_INTERPOLATION_DEPTH), so this only bounds nested
-// object/array structure here, but a finite cap guards against pathological
-// inputs regardless of the API-side guard.
-const MAX_INTERPOLATION_DEPTH: u8 = 50;
+// `$res:` resolution is delegated to the API, which counts against the same
+// limits within each resource; here they bound nested structure and the job's arguments.
+use windmill_common::workspaces::{
+    InterpolationBudget, MAX_RESOURCE_INTERPOLATION_DEPTH as MAX_INTERPOLATION_DEPTH,
+};
 
 #[async_recursion]
 pub async fn transform_json_value(
@@ -444,6 +445,7 @@ pub async fn transform_json_value(
     job: &MiniPulledJob,
     conn: &Connection,
     depth: u8,
+    budget: &InterpolationBudget,
 ) -> error::Result<Value> {
     if depth >= MAX_INTERPOLATION_DEPTH {
         return Err(Error::internal_err(format!(
@@ -453,19 +455,20 @@ pub async fn transform_json_value(
     match v {
         Value::String(y) if y.starts_with("$var:") => {
             let path = y.strip_prefix("$var:").unwrap();
-            client
-                .get_variable_value(path)
-                .await
-                .map(|x| json!(x))
-                .map_err(|e| {
-                    Error::NotFound(format!("Variable {path} not found for `{name}`: {e:#}"))
-                })
-        }
-        Value::String(y) if y.starts_with("$jsonvar:") => {
-            let path = y.strip_prefix("$jsonvar:").unwrap();
+            budget.lookup()?;
             let v = client.get_variable_value(path).await.map_err(|e| {
                 Error::NotFound(format!("Variable {path} not found for `{name}`: {e:#}"))
             })?;
+            budget.charge_variable(path, v.len())?;
+            Ok(json!(v))
+        }
+        Value::String(y) if y.starts_with("$jsonvar:") => {
+            let path = y.strip_prefix("$jsonvar:").unwrap();
+            budget.lookup()?;
+            let v = client.get_variable_value(path).await.map_err(|e| {
+                Error::NotFound(format!("Variable {path} not found for `{name}`: {e:#}"))
+            })?;
+            budget.charge_variable(path, v.len())?;
             serde_json::from_str::<serde_json::Value>(&v).map_err(|e| {
                 Error::internal_err(format!("Failed to parse $jsonvar value as JSON: {e}"))
             })
@@ -478,7 +481,11 @@ pub async fn transform_json_value(
                     "Argument `{name}` is an invalid resource path: {path}",
                 )));
             }
-            client
+            budget.lookup()?;
+            if let Some(v) = budget.cached(path)? {
+                return Ok(v);
+            }
+            let v = client
                 .get_resource_value_interpolated::<serde_json::Value>(
                     path,
                     Some(job.id.to_string()),
@@ -486,7 +493,9 @@ pub async fn transform_json_value(
                 .await
                 .map_err(|e| {
                     Error::NotFound(format!("Resource {path} not found for `{name}`: {e:#}"))
-                })
+                })?;
+            budget.remember(path, &v);
+            Ok(v)
         }
         Value::String(y) if y.starts_with("$encrypted:") => {
             match conn {
@@ -547,8 +556,17 @@ pub async fn transform_json_value(
         Value::Array(mut arr) if depth <= 2 && arr.len() <= 1000 => {
             for i in 0..arr.len() {
                 let val = std::mem::take(&mut arr[i]);
-                arr[i] = transform_json_value(name, client, workspace, val, job, conn, depth + 1)
-                    .await?;
+                arr[i] = transform_json_value(
+                    name,
+                    client,
+                    workspace,
+                    val,
+                    job,
+                    conn,
+                    depth + 1,
+                    budget,
+                )
+                .await?;
             }
             Ok(Value::Array(arr))
         }
@@ -565,7 +583,8 @@ pub async fn transform_json_value(
             for (a, b) in m.clone().into_iter() {
                 m.insert(
                     a.clone(),
-                    transform_json_value(&a, client, workspace, b, job, conn, depth + 1).await?,
+                    transform_json_value(&a, client, workspace, b, job, conn, depth + 1, budget)
+                        .await?,
                 );
             }
             Ok(Value::Object(m))
@@ -3416,9 +3435,18 @@ mod tests {
         let arr: Vec<Value> = (0..1001).map(|i| json!(format!("$var:x/{i}"))).collect();
         let input = Value::Array(arr.clone());
 
-        let result = transform_json_value("test", &client, "test", input, &job, &conn, 0)
-            .await
-            .unwrap();
+        let result = transform_json_value(
+            "test",
+            &client,
+            "test",
+            input,
+            &job,
+            &conn,
+            0,
+            &InterpolationBudget::new(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(result, Value::Array(arr));
     }
@@ -3434,9 +3462,18 @@ mod tests {
 
         let input = json!(["hello", "world", 42, true, null, {"key": "val"}]);
 
-        let result = transform_json_value("test", &client, "test", input.clone(), &job, &conn, 0)
-            .await
-            .unwrap();
+        let result = transform_json_value(
+            "test",
+            &client,
+            "test",
+            input.clone(),
+            &job,
+            &conn,
+            0,
+            &InterpolationBudget::new(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(result, input);
     }
@@ -3452,7 +3489,17 @@ mod tests {
 
         let input = json!({"urls": ["$var:u/test/nonexistent", "plain"]});
 
-        let result = transform_json_value("test", &client, "test", input, &job, &conn, 0).await;
+        let result = transform_json_value(
+            "test",
+            &client,
+            "test",
+            input,
+            &job,
+            &conn,
+            0,
+            &InterpolationBudget::new(),
+        )
+        .await;
 
         assert!(result.is_err());
     }
@@ -3468,7 +3515,17 @@ mod tests {
 
         let input = json!(["$var:u/test/nonexistent", "plain"]);
 
-        let result = transform_json_value("test", &client, "test", input, &job, &conn, 0).await;
+        let result = transform_json_value(
+            "test",
+            &client,
+            "test",
+            input,
+            &job,
+            &conn,
+            0,
+            &InterpolationBudget::new(),
+        )
+        .await;
 
         assert!(result.is_err());
     }
@@ -3483,9 +3540,18 @@ mod tests {
         let job = test_job();
 
         let input = json!(["$WM_TOKEN", "$WM_JOB_ID"]);
-        let result = transform_json_value("test", &client, "test", input, &job, &conn, 0)
-            .await
-            .unwrap();
+        let result = transform_json_value(
+            "test",
+            &client,
+            "test",
+            input,
+            &job,
+            &conn,
+            0,
+            &InterpolationBudget::new(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(result, json!(["$WM_TOKEN", job.id.to_string()]));
     }

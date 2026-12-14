@@ -1156,6 +1156,69 @@ fn raw_app_wrapper_html(secret: &str) -> String {
     } catch (_) {}
   }
 
+  // A blob: worker restarts behind a prelude: location.origin reads as ours (MapLibre <6 drops
+  // messages from a "null" one) and relative importScripts resolve against our base. Chromium
+  // refuses a blob: module worker and a data: URL over 2MB, so only module workers go through
+  // data:. Mirrored in app-preview.html (windmill-code-ui-builder).
+  if (window.origin === 'null') (function () {
+    var Orig = window.Worker;
+    if (typeof Orig !== 'function') return;
+    var codeUrls = new WeakMap();
+    var loaded = 'wm-worker-loaded-' + Math.random().toString(36).slice(2);
+    var fixOrigin = 'try{Object.defineProperty(Object.getPrototypeOf(self.location),"origin",' +
+      '{configurable:true,get:function(){return ' + JSON.stringify(location.origin) + ';}});}catch(_){}\n';
+    function readBlob(url) {
+      var s;
+      try { s = url instanceof URL ? url.href : String(url); } catch (_) { return; }
+      if (s.slice(0, 5) !== 'blob:') return;
+      try {
+        var x = new XMLHttpRequest();
+        x.open('GET', s, false);
+        x.send();
+        return x.responseText;
+      } catch (_) {}
+    }
+    var Shim = class extends Orig {
+      constructor(url, opts) {
+        var code = readBlob(url);
+        if (code === undefined) { super(url, opts); return; }
+        if (opts && typeof opts === 'object' && opts.type === 'module') {
+          // A module is strict whatever comes first; only a hashbang must stay first.
+          super('data:text/javascript;charset=utf-8,' +
+            encodeURIComponent(fixOrigin + code.replace(/^#!/, '//')), opts);
+          return;
+        }
+        // The code runs untouched in a script of its own, so its directive prologue holds.
+        var codeUrl = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+        var preludeUrl = URL.createObjectURL(new Blob([fixOrigin +
+          '(function(b,c,l){var i=self.importScripts,p=self.postMessage;self.importScripts=function(){' +
+          'return i.apply(self,Array.prototype.map.call(arguments,function(u){return new URL(u,b).href;}));};' +
+          'try{i.call(self,c);}finally{p.call(self,l);}})(' + JSON.stringify(document.baseURI) + ',' +
+          JSON.stringify(codeUrl) + ',' + JSON.stringify(loaded) + ');'], { type: 'text/javascript' }));
+        super(preludeUrl, opts);
+        URL.revokeObjectURL(preludeUrl);
+        // Only the page can revoke the code's blob (Chromium and WebKit ignore a worker's revoke).
+        // Added before any listener of the app's, so the app never sees the signal.
+        codeUrls.set(this, codeUrl);
+        var w = this;
+        this.addEventListener('message', function onLoaded(e) {
+          if (e.data !== loaded) return;
+          e.stopImmediatePropagation();
+          w.removeEventListener('message', onLoaded);
+          URL.revokeObjectURL(codeUrl);
+          codeUrls.delete(w);
+        });
+      }
+      terminate() {
+        var c = codeUrls.get(this);
+        if (c) URL.revokeObjectURL(c);
+        return super.terminate();
+      }
+    };
+    try { Object.defineProperty(Shim, 'name', { value: 'Worker' }); } catch (_) {}
+    window.Worker = Shim;
+  })();
+
   // Keep the iframe hash in sync with the parent so app URLs stay shareable.
   function notifyParent() {
     try { if (window.parent !== window) { window.parent.postMessage({ type: 'windmill:hashchange', hash: window.location.hash }, '*'); } } catch (_) {}

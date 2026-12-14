@@ -43,6 +43,7 @@
 		<AddTriggersButton {onAddDraftTrigger} setDropdownWidthToButtonWidth class="w-full" {isEditor}>
 			<Button
 				aiId="add-trigger"
+				aiNavigation
 				aiDescription="Add a new trigger"
 				unifiedSize="md"
 				nonCaptureEvent
@@ -69,7 +70,8 @@
 					use:triggerableByAI={{
 						id: `trigger-${trigger.id}`,
 						description: `See ${trigger.type} triggers`,
-						callback: () => onSelect?.(index)
+						callback: () => onSelect?.(index),
+						navigation: true
 					}}
 				>
 					<td class="w-8 text-center py-2 px-2">

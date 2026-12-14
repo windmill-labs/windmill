@@ -1530,7 +1530,8 @@ export async function parseOpenAICompletion(
 				toolCallbacks: callbacks,
 				workspace: options?.workspace,
 				messages,
-				live: options?.live
+				live: options?.live,
+				turnCalls: toolCalls.filter((c) => !invalidToolCallIds.has(c.id))
 			})
 			messages.push(messageToAdd)
 			addedMessages.push(messageToAdd)

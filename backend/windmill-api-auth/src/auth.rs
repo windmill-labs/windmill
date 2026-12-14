@@ -152,7 +152,7 @@ pub fn invalidate_token_from_cache(token_prefix: &str) {
     });
     tracing::info!(
         "Invalidated token(s) from auth cache with prefix: {}...",
-        &token_prefix[..token_prefix.len().min(8)]
+        windmill_common::utils::truncate_bytes(token_prefix, 8)
     );
 }
 
