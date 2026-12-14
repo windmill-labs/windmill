@@ -146,6 +146,10 @@ pub mod schema;
 pub mod scopes;
 pub mod scripts;
 pub mod secret_backend;
+pub mod security_monitor_oss;
+pub use security_monitor_oss as security_monitor;
+#[cfg(all(feature = "private", feature = "enterprise"))]
+mod security_monitor_ee;
 pub mod sensitive_log_masks;
 pub mod server;
 pub mod ssrf;

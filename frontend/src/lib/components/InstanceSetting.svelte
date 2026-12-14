@@ -24,6 +24,7 @@
 	import AgentWorkloadIdentityIssuers from './instanceSettings/AgentWorkloadIdentityIssuers.svelte'
 	import McpExternalIdp from './instanceSettings/McpExternalIdp.svelte'
 	import InstanceIpAllowlist from './instanceSettings/InstanceIpAllowlist.svelte'
+	import SecurityMonitor from './instanceSettings/SecurityMonitor.svelte'
 	import OtelAuditLogsSettings from './instanceSettings/OtelAuditLogsSettings.svelte'
 	import WorkspaceRolesSetting from './instanceSettings/WorkspaceRolesSetting.svelte'
 	import SmtpSettings from './instanceSettings/SmtpSettings.svelte'
@@ -654,6 +655,8 @@
 					<McpExternalIdp {values} disabled={!$enterpriseLicense} />
 				{:else if setting.fieldType == 'instance_ip_allowlist'}
 					<InstanceIpAllowlist {values} licensed={!!$enterpriseLicense} />
+				{:else if setting.fieldType == 'security_monitor'}
+					<SecurityMonitor {values} {openSmtpSettings} {oauths} />
 				{:else if setting.fieldType == 'critical_error_channels'}
 					<CriticalAlertChannels {values} {openSmtpSettings} {oauths} />
 				{:else if setting.fieldType == 'otel'}

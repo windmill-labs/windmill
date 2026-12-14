@@ -203,6 +203,7 @@ pub const CRITICAL_ALERTS_ON_TOKEN_EXPIRY_SETTING: &str = "critical_alerts_on_to
 pub const CRITICAL_ALERT_MUTE_ZOMBIE_JOB_RESTART_SETTING: &str =
     "critical_alert_mute_zombie_job_restart";
 pub const CRITICAL_ALERT_MUTE_STRANDED_JOBS_SETTING: &str = "critical_alert_mute_stranded_jobs";
+pub const SECURITY_MONITOR_SETTING: &str = "security_monitor";
 pub const DEV_INSTANCE_SETTING: &str = "dev_instance";
 pub const JWT_SECRET_SETTING: &str = "jwt_secret";
 pub const EMAIL_DOMAIN_SETTING: &str = "email_domain";
@@ -568,6 +569,7 @@ pub const AGENT_WORKER_BLOCKED_SETTINGS: &[&str] = &[
     // Server-only configs that may embed credentials, webhook URLs or tokens and
     // are never loaded by an agent worker.
     CRITICAL_ERROR_CHANNELS_SETTING,
+    SECURITY_MONITOR_SETTING,
     INSTANCE_EVENTS_WEBHOOK_SETTING,
     OTEL_SETTING,
     OTEL_TRACING_PROXY_SETTING,

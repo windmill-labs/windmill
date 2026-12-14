@@ -4,7 +4,7 @@
 	import Head from '$lib/components/table/Head.svelte'
 	import Row from '$lib/components/table/Row.svelte'
 	import Button from '$lib/components/common/button/Button.svelte'
-	import { AlertCircle, CheckCircle2 } from 'lucide-svelte'
+	import { AlertCircle, CheckCircle2, ShieldAlert } from 'lucide-svelte'
 	import { devopsRole } from '$lib/stores'
 	import List from '$lib/components/common/layout/List.svelte'
 	import { Skeleton } from '../common'
@@ -117,6 +117,10 @@
 									{#if alert_type === 'recovered_critical_error'}
 										<span title="Recovered Critical Alert">
 											<CheckCircle2 size="20" color="green" />
+										</span>
+									{:else if alert_type === 'security_alert'}
+										<span title="Security Alert">
+											<ShieldAlert size="20" color="orange" />
 										</span>
 									{:else}
 										<span title="Critical Alert">

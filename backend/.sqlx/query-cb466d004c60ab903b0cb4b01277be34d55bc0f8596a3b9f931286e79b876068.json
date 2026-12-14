@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT email FROM audit_partitioned\n         WHERE operation IN ('global_settings.update', 'global_settings.delete')\n           AND resource = $1 AND timestamp > now() - interval '1 day'\n         ORDER BY timestamp DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "email",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "cb466d004c60ab903b0cb4b01277be34d55bc0f8596a3b9f931286e79b876068"
+}

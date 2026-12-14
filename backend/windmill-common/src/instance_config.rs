@@ -373,6 +373,8 @@ pub struct GlobalSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub critical_alerts_on_db_oversize: Option<DbOversizeAlert>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub security_monitor: Option<crate::security_monitor::SecurityMonitorSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ducklake_settings: Option<DucklakeSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_instance_pg_databases: Option<CustomInstancePgDatabases>,

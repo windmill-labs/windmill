@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, notified_at FROM security_finding\n         WHERE rule_id = $1 AND dedupe_key = $2\n           AND ($3 OR last_seen > now() - interval '1 hour')\n         ORDER BY last_seen DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "notified_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "9ea876e8bc997920bc81716574adaac1b257ad17efcafbe52080c4c951eb824c"
+}
