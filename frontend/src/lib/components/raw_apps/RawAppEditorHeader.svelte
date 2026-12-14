@@ -165,12 +165,12 @@
 		data: RawAppData
 		jobs: string[]
 		jobsById: Record<string, any>
-		/** `files`, when set, is the source the bundle was built from, to deploy in place of
-		 * the editor's current files. */
+		/** `files` is the source the bundle was built from: the deploy stores it, not the
+		 * editor's current files, which may hold edits made since. */
 		getBundle: () => Promise<{
 			js: string
 			css: string
-			files?: Record<string, string>
+			files: Record<string, string>
 		}>
 		canUndo?: boolean
 		canRedo?: boolean
@@ -436,7 +436,7 @@
 		try {
 			const bundle = await getBundle()
 			const { js, css } = bundle
-			const value = valueToDeploy(bundle.files)
+			const value = { ...app!, files: bundle.files }
 			const deployedPolicy = await policyWithTriggerables()
 			await AppService.createAppRaw({
 				workspace: opWorkspace!,
@@ -670,7 +670,7 @@
 		}
 		const bundle = await getBundle()
 		const { js, css } = bundle
-		const value = valueToDeploy(bundle.files)
+		const value = { ...app!, files: bundle.files }
 		setDeployedOnBehalfOf(policy, actingUser)
 		const deployedPolicy = await policyWithTriggerables()
 		const deployed = await AppService.updateAppRaw({
@@ -1002,12 +1002,6 @@
 	let jobsDrawerOpen = $state(false)
 
 	let app = $derived(files ? { runnables: runnables, files, data } : undefined)
-
-	// The deployed JS must come from the deployed source, so a bundle built from a snapshot
-	// deploys that snapshot rather than files edited since.
-	function valueToDeploy(bundledFiles: Record<string, string> | undefined) {
-		return bundledFiles ? { ...app!, files: bundledFiles } : app!
-	}
 
 	// Editor-side value for diffing/comparison against the deployed app, with the
 	// same noise stripped as the deployed side (see stripRawAppDiffNoise).

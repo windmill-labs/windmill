@@ -1585,6 +1585,7 @@ addEventListener('message', function (e) {
 		const fromPreview = e.source === previewIframe?.contentWindow
 		if (!fromUiBuilder && !fromPreview) return
 
+		if (fromUiBuilder) uiBuilderWindow = e.source as Window
 		if (fromUiBuilder && !uiBuilderSpoke) {
 			uiBuilderSpoke = true
 			const held = heldUnparsedNotices
@@ -1719,23 +1720,9 @@ addEventListener('message', function (e) {
 				lastUserInputAt = Date.now()
 				historyManager.markPendingChanges()
 			}
-		} else if (e.data.type === 'getBundle') {
-			// The UI Builder omits `css` entirely when the app has no styles. Saving
-			// `undefined` drops the multipart field, and the backend then stores no
-			// css blob at all for that version. `js` gets no such default: the
-			// backend accepts any present `js` field regardless of length, so an
-			// empty one would publish a blank app instead of failing.
-			// `rawAppBundlerBridge` holds the same invariant over its own
-			// `bundleRawAppResult` message for the chat/draft path.
-			const bundle = e.data.bundle
-			if (!bundle?.js) {
-				getBundleReject?.(new Error('Raw app bundler returned an empty JavaScript bundle.'))
-			} else {
-				getBundleResolve?.({
-					js: String(bundle.js),
-					css: String(bundle.css ?? '')
-				})
-			}
+		} else if (e.data.type === 'filesFlushed') {
+			flushWaiters.get(e.data.id)?.()
+			flushWaiters.delete(e.data.id)
 		} else if (e.data.type === 'updateModules') {
 			modules = e.data.modules
 		} else if (e.data.type === 'setActiveDocument') {
@@ -2065,60 +2052,58 @@ addEventListener('message', function (e) {
 		})
 	}
 
-	let getBundleResolve: (({ css, js }: { css: string; js: string }) => void) | undefined = undefined
-	let getBundleReject: ((reason: Error) => void) | undefined = undefined
-
-	type DeployBundle = { css: string; js: string; files?: Record<string, string> }
-	let bundleRequest: Promise<DeployBundle> | undefined = undefined
-	// Shared: a second deploy started before the first gets its bundle would otherwise
-	// take over `getBundleResolve`, leaving the first one pending forever.
-	function getBundle(): Promise<DeployBundle> {
-		bundleRequest ??= requestBundle().finally(() => (bundleRequest = undefined))
-		return bundleRequest
+	// The UI Builder reports edits to `files` on a debounce of up to 1 s; `flushFiles` makes
+	// it post what it holds and ack. Its `setFiles` arrives first, so `files` is current once
+	// this resolves. Only a builder that has posted to this iframe's window is asked: one
+	// still loading has no edits, and would never ack.
+	let uiBuilderWindow: Window | undefined = undefined
+	const flushWaiters = new Map<string, () => void>()
+	onDestroy(() => flushWaiters.forEach((resolve) => resolve()))
+	function flushUiBuilderFiles(): Promise<void> {
+		const target = iframe?.contentWindow
+		if (!target || target !== uiBuilderWindow) return Promise.resolve()
+		const id = randomUUID()
+		return new Promise((resolve) => {
+			flushWaiters.set(id, resolve)
+			target.postMessage({ type: 'flushFiles', id }, '*')
+		})
 	}
 
-	async function requestBundle(): Promise<DeployBundle> {
-		// The UI Builder answers `getBundle` at once with whatever it holds, which has no JS
-		// until its first build lands, and it does not report whether a failed build will be
-		// retried (a new app's first build runs before its own packages are installed). A
-		// one-shot bundle of the current files answers with exactly one result or error.
-		if (!lastBuild?.js && opWorkspace) {
-			sendUserToast('Building the app before deploying…')
-			// Returned with the bundle so the deploy stores the source it was built from. The
-			// editor stays editable during the build, and the code editor reports an edit a few
-			// hundred ms late, so files that changed meanwhile are bundled again: the reload after
-			// a deploy would otherwise drop those edits.
+	// Bundles the current files and returns them with the bundle, so the deploy stores the
+	// source its JS was built from. The UI Builder's own preview build can't serve: it may
+	// predate the latest edits, and before its first build it has no JS at all. The editor
+	// stays editable during the build, so files that changed meanwhile are bundled again:
+	// the reload after a deploy would otherwise drop those edits. Files still changing after
+	// the last build fail the deploy for the same reason.
+	async function getBundle(): Promise<{ css: string; js: string; files: Record<string, string> }> {
+		if (!opWorkspace) throw new Error('No workspace to build the app in')
+		sendUserToast('Building the app before deploying…')
+		await flushUiBuilderFiles()
+		let bundledFiles = $state.snapshot(files) ?? {}
+		for (let attempt = 0; attempt < 3; attempt++) {
+			let bundle: { css: string; js: string }
 			try {
-				let bundledFiles = $state.snapshot(files)
-				for (let attempt = 0; ; attempt++) {
-					const bundle = await bundleRawAppDraft({
-						workspace: opWorkspace,
-						files: bundledFiles,
-						sharedUiFiles: sharedUiLoaded ? $state.snapshot(sharedUiFiles) : undefined,
-						bundlerType
-					})
-					const current = $state.snapshot(files)
-					if (attempt >= 2 || JSON.stringify(current) === JSON.stringify(bundledFiles)) {
-						return { ...bundle, files: bundledFiles }
-					}
-					bundledFiles = current
-				}
+				bundle = await bundleRawAppDraft({
+					workspace: opWorkspace,
+					files: bundledFiles,
+					sharedUiFiles: sharedUiLoaded ? $state.snapshot(sharedUiFiles) : undefined,
+					bundlerType
+				})
 			} catch (e) {
 				throw new Error(
 					`The app build failed, so there is nothing to deploy:\n${e instanceof Error ? e.message : String(e)}`
 				)
 			}
+			await flushUiBuilderFiles()
+			const current = $state.snapshot(files) ?? {}
+			if (JSON.stringify(current) === JSON.stringify(bundledFiles)) {
+				return { ...bundle, files: bundledFiles }
+			}
+			bundledFiles = current
 		}
-		return new Promise((resolve, reject) => {
-			getBundleResolve = resolve
-			getBundleReject = reject
-			iframe?.contentWindow?.postMessage(
-				{
-					type: 'getBundle'
-				},
-				'*'
-			)
-		})
+		throw new Error(
+			'The app kept changing while it was being built. Deploy again once you have finished editing.'
+		)
 	}
 
 	// The preview may be an opaque-origin document, so everything the editor reads
