@@ -32167,6 +32167,9 @@ components:
           type: string
           format: date-time
           nullable: true
+        skipped_reason:
+          type: string
+          description: Why the test would not run for this item if it were deployed now, and how to have it run. Absent when it would run.
       required:
         - test_script_path
 
