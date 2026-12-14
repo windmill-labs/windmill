@@ -275,6 +275,57 @@ fn max_prefix_operator_run() -> usize {
     *LIMIT.get_or_init(|| env_limit("PARSER_MAX_PREFIX_OPERATOR_RUN", MAX_PREFIX_OPERATOR_RUN))
 }
 
+/// Most stack one parse may reserve, so that a source of chained operators cannot make a parse
+/// commit gigabytes; at about 25 times the largest estimate of real scripts measured.
+pub const MAX_PARSER_STACK_BYTES: usize = 512 * 1024 * 1024;
+
+fn max_parser_stack() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| env_limit("PARSER_MAX_STACK_BYTES", MAX_PARSER_STACK_BYTES))
+}
+
+/// An upper bound of the stack a release build needs to parse `source` and walk its tree. Each
+/// level of recursion consumes at least one token, so the cost of every token that can open one
+/// is summed. Weights are twice the most stack one level was measured to take, per shape and
+/// parser: `A<A<…` and `x=>x=>…` about 2.4 KiB, `a=a=…` 460 B, `f()()…` 420 B, `a?a:a?…`
+/// 260 B, `a.b.b…` and `a+a+…` under 100 B.
+fn parser_stack_estimate(source: &str) -> usize {
+    let mut cost = 0usize;
+    let mut prev_word = false;
+    for &b in source.as_bytes() {
+        let word = b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+        cost += match b {
+            _ if word => {
+                if prev_word {
+                    0
+                } else {
+                    512
+                }
+            }
+            b'<' | b'=' => 5 * 1024,
+            b'(' | b'?' | b'*' => 1024,
+            b'.' | b'+' | b'-' | b'/' | b'%' | b'&' | b'|' | b'^' | b'!' | b'~' | b',' | b':'
+            | b';' | b'[' | b'{' | b'@' => 512,
+            _ => 0,
+        };
+        prev_word = word;
+    }
+    cost
+}
+
+fn check_parser_stack(source: &str, max_stack: usize) -> Result<usize, String> {
+    let estimate = parser_stack_estimate(source);
+    if estimate > max_stack {
+        return Err(format!(
+            "parsing the script's signature could take up to {} MiB of stack, over the limit of \
+             {} MiB (raise it with the PARSER_MAX_STACK_BYTES environment variable)",
+            estimate.div_ceil(1024 * 1024),
+            max_stack / (1024 * 1024)
+        ));
+    }
+    Ok(estimate)
+}
+
 /// Why `source` is refused before it is parsed, if it is.
 pub fn check_parsed_source(source: &str) -> Result<(), String> {
     check_parsed_source_with(
@@ -282,7 +333,8 @@ pub fn check_parsed_source(source: &str) -> Result<(), String> {
         max_parsed_source_bytes(),
         max_bracket_nesting(),
         max_prefix_operator_run(),
-    )
+    )?;
+    check_parser_stack(source, max_parser_stack()).map(|_| ())
 }
 
 fn check_parsed_source_with(
@@ -313,24 +365,27 @@ fn check_parsed_source_with(
     Ok(())
 }
 
-/// Runs `parse` over `source` after [`check_parsed_source`], on a thread whose stack grows with
-/// the source's size. Parsers, the walks over their trees and dropping them recurse once per
-/// nesting level or chained operator of the source, a depth the script's author controls, and
-/// overflowing a stack aborts the whole process. The stack is reserved, not committed, so a
+/// Runs `parse` over `source` after [`check_parsed_source`], on a thread whose stack covers
+/// [`parser_stack_estimate`]. Parsers, the walks over their trees and dropping them recurse once
+/// per nesting level or chained operator of the source, a depth the script's author controls,
+/// and overflowing a stack aborts the whole process. The stack is reserved, not committed, so a
 /// shallow source costs no more than usual.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn with_parser_stack<T: Send>(
     source: &str,
     parse: impl FnOnce() -> T + Send,
 ) -> Result<T, String> {
-    // Measured on the deepest shapes per byte of source (`T[][]…`, `a ? b : …`, `{ a: { a: …`);
-    // unoptimized builds spend several times more stack per level.
-    const STACK_BYTES_PER_SOURCE_BYTE: usize = if cfg!(debug_assertions) { 1024 } else { 256 };
+    // Unoptimized builds spend several times more stack per level.
+    const DEBUG_FACTOR: usize = if cfg!(debug_assertions) { 4 } else { 1 };
     const MIN_STACK: usize = 64 * 1024 * 1024;
-    check_parsed_source(source)?;
-    let stack = source
-        .len()
-        .saturating_mul(STACK_BYTES_PER_SOURCE_BYTE)
+    check_parsed_source_with(
+        source,
+        max_parsed_source_bytes(),
+        max_bracket_nesting(),
+        max_prefix_operator_run(),
+    )?;
+    let stack = check_parser_stack(source, max_parser_stack())?
+        .saturating_mul(DEBUG_FACTOR)
         .max(MIN_STACK);
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
@@ -448,6 +503,18 @@ mod test {
     #[test]
     fn test_leading_and_trailing_spaces() {
         assert_eq!(to_snake_case("  test case  "), "test_case");
+    }
+
+    #[test]
+    fn chains_are_refused_by_their_stack_estimate_not_their_size() {
+        let arrows = format!("export const main = {}1;", "x=>".repeat(1000));
+        let sums = format!("export const main = 1{};", "+1".repeat(1000));
+        assert!(arrows.len() > sums.len());
+        let limit = parser_stack_estimate(&sums);
+        assert_eq!(check_parser_stack(&sums, limit), Ok(limit));
+        let err = check_parser_stack(&arrows, limit).unwrap_err();
+        assert!(err.contains("PARSER_MAX_STACK_BYTES"), "{err}");
+        assert!(parser_stack_estimate(&arrows) > 4 * limit);
     }
 
     #[test]

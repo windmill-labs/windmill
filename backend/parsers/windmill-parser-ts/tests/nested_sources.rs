@@ -49,14 +49,20 @@ fn deeply_nested_sources_fail_or_parse_without_aborting() {
     .unwrap();
     signature_json(format!(
         "const y = {}1;\nexport function main(x: string) {{}}",
-        "1 + ".repeat(1_000_000)
+        "1 + ".repeat(200_000)
     ))
     .unwrap();
     signature_json(format!(
         "const y = {}1;\nexport function main(x: string) {{}}",
-        "1 ? 1 : ".repeat(200_000)
+        "1 ? 1 : ".repeat(50_000)
     ))
     .unwrap();
+    let err = signature_json(format!(
+        "const y = {}1;\nexport function main(x: string) {{}}",
+        "x => ".repeat(200_000)
+    ))
+    .unwrap_err();
+    assert!(err.contains("PARSER_MAX_STACK_BYTES"), "{err}");
 
     let err = signature_json(format!(
         "export function main(x = {}1{}) {{}}",
