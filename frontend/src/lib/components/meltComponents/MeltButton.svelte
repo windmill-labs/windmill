@@ -6,6 +6,9 @@
 	interface Props {
 		aiId?: string | undefined
 		aiDescription?: string | undefined
+		/** The click only opens a menu, a drawer or a page for the user: the chat triggers it
+		 * without a confirmation card. */
+		aiNavigation?: boolean
 		meltElement?: AnyMeltElement | undefined
 		type?: 'button' | 'submit' | 'reset' | null | undefined
 		title?: string
@@ -18,6 +21,7 @@
 	let {
 		aiId = undefined,
 		aiDescription = undefined,
+		aiNavigation = undefined,
 		meltElement = undefined,
 		type = undefined,
 		title = '',
@@ -36,6 +40,7 @@
 	use:triggerableByAI={{
 		id: aiId,
 		description: aiDescription,
+		navigation: aiNavigation,
 		callback: () => {
 			buttonRef?.click()
 		}

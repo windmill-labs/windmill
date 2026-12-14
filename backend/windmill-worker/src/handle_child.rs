@@ -65,7 +65,7 @@ lazy_static::lazy_static! {
 
 /// CPU time of the children run so far for the job, which stops being tracked.
 pub(crate) fn take_job_cpu_time_ms(job_id: &Uuid) -> Option<i64> {
-    JOB_CPU_TIME_MS.lock().unwrap().remove(job_id)
+    JOB_CPU_TIME_MS.lock().unwrap_or_else(|e| e.into_inner()).remove(job_id)
 }
 
 /// CPU time in ms from the content of `/proc/<pid>/stat`: the process's own user and
@@ -331,7 +331,7 @@ pub async fn handle_child(
                 #[cfg(target_os = "linux")]
                 if let Some(pid) = pid.filter(|_| job_id != Uuid::nil()) {
                     if let Some(cpu) = wait_for_exit_cpu_time_ms(pid).await {
-                        *JOB_CPU_TIME_MS.lock().unwrap().entry(job_id).or_insert(0) += cpu;
+                        *JOB_CPU_TIME_MS.lock().unwrap_or_else(|e| e.into_inner()).entry(job_id).or_insert(0) += cpu;
                     }
                 }
                 Box::into_pin(child.wait()).await

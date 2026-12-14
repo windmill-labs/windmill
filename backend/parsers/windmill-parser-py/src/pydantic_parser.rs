@@ -14,7 +14,7 @@
 use ruff_python_ast::{
     Decorator, Expr, ExprAttribute, ExprCall, ExprName, ExprTuple, Stmt, StmtAnnAssign,
 };
-use std::collections::HashSet;
+use std::{cell::Cell, collections::HashSet};
 use windmill_parser::{ObjectProperty, ObjectType, Typ};
 
 // ==================================================================
@@ -25,8 +25,9 @@ use windmill_parser::{ObjectProperty, ObjectType, Typ};
 /// This prevents malicious code from defining models with thousands of fields.
 const MAX_MODEL_FIELDS: usize = 200;
 
-/// Maximum recursion depth for nested types.
-const MAX_RECURSION_DEPTH: u8 = 10;
+/// Maximum nesting of a field's type, counted from the signature's argument through every
+/// nested model, so that the signature serializes to JSON under 128 levels deep.
+pub const MAX_RECURSION_DEPTH: usize = windmill_parser::MAX_TYP_DEPTH;
 
 // ==================================================================
 // Pydantic/Dataclass Detection
@@ -38,9 +39,34 @@ const MAX_RECURSION_DEPTH: u8 = 10;
 /// # Arguments
 /// * `class_name` - The name of the class to look up
 /// * `module` - The AST statements to search in
-pub fn detect_model_type(class_name: &str, module: &[Stmt]) -> Option<ObjectType> {
-    let mut visited = HashSet::new();
-    detect_model_type_impl(class_name, module, &mut visited)
+/// Most fields expanded across every model of one signature. A model referenced by several
+/// fields is expanded once per reference, so models that each reference the next one several
+/// times grow exponentially with the source's size without such a budget.
+const MAX_EXPANDED_FIELDS: usize = 2_000;
+
+/// The module models are looked up in, and what is left of the signature's field budget.
+pub struct ModelScope<'a> {
+    module: &'a [Stmt],
+    fields_left: Cell<usize>,
+}
+
+impl<'a> ModelScope<'a> {
+    pub fn new(module: &'a [Stmt]) -> Self {
+        Self { module, fields_left: Cell::new(MAX_EXPANDED_FIELDS) }
+    }
+
+    /// Detects if a class name refers to a Pydantic model or dataclass.
+    /// Returns ObjectType with parsed fields if detected, None otherwise.
+    pub fn detect_model_type(&self, class_name: &str, depth: usize) -> Option<ObjectType> {
+        let mut visited = HashSet::new();
+        detect_model_type_impl(
+            class_name,
+            self.module,
+            &mut visited,
+            &self.fields_left,
+            depth,
+        )
+    }
 }
 
 /// Internal implementation with visited tracking
@@ -48,6 +74,8 @@ fn detect_model_type_impl(
     class_name: &str,
     module: &[Stmt],
     visited: &mut HashSet<String>,
+    fields_left: &Cell<usize>,
+    depth: usize,
 ) -> Option<ObjectType> {
     // Cycle detection: if we're already parsing this class, return a placeholder
     if visited.contains(class_name) {
@@ -66,12 +94,26 @@ fn detect_model_type_impl(
 
                 let result = if is_pydantic_base(class_def.bases()) {
                     // Pydantic BaseModel
-                    parse_model_fields(&class_def.body, class_def.name.as_str(), module, visited)
+                    parse_model_fields(
+                        &class_def.body,
+                        class_def.name.as_str(),
+                        module,
+                        visited,
+                        fields_left,
+                        depth,
+                    )
                 } else if has_dataclass_decorator(&class_def.decorator_list)
                     || has_pydantic_dataclass_decorator(&class_def.decorator_list)
                 {
                     // Standard dataclass or Pydantic dataclass
-                    parse_model_fields(&class_def.body, class_def.name.as_str(), module, visited)
+                    parse_model_fields(
+                        &class_def.body,
+                        class_def.name.as_str(),
+                        module,
+                        visited,
+                        fields_left,
+                        depth,
+                    )
                 } else {
                     // Found class but it's neither Pydantic nor dataclass
                     None
@@ -218,21 +260,31 @@ fn parse_model_fields(
     class_name: &str,
     module: &[Stmt],
     visited: &mut HashSet<String>,
+    fields_left: &Cell<usize>,
+    depth: usize,
 ) -> Option<ObjectType> {
+    // Once the signature's field budget is spent a model is not expanded: it stays an untyped
+    // object, so no field goes missing from the form.
+    if fields_left.get() == 0 {
+        return Some(ObjectType { name: Some(class_name.to_string()), props: None });
+    }
     let mut properties = Vec::new();
 
     for stmt in body {
         // Extract annotated assignments: field_name: field_type
         if let Stmt::AnnAssign(ann_assign) = stmt {
-            if let Some(prop) = parse_annotated_field(ann_assign, module, visited) {
-                if properties.len() >= MAX_MODEL_FIELDS {
-                    eprintln!(
-                        "Model {model} exceeds maximum field count {limit}, truncating",
-                        model = class_name,
-                        limit = MAX_MODEL_FIELDS.to_string(),
-                    );
-                    break;
-                }
+            if properties.len() >= MAX_MODEL_FIELDS {
+                eprintln!(
+                    "Model {model} exceeds maximum field count {limit}, truncating",
+                    model = class_name,
+                    limit = MAX_MODEL_FIELDS.to_string(),
+                );
+                break;
+            }
+            fields_left.set(fields_left.get().saturating_sub(1));
+            if let Some(prop) =
+                parse_annotated_field(ann_assign, module, visited, fields_left, depth)
+            {
                 properties.push(prop);
             }
         }
@@ -251,9 +303,17 @@ fn parse_annotated_field(
     ann_assign: &StmtAnnAssign,
     module: &[Stmt],
     visited: &mut HashSet<String>,
+    fields_left: &Cell<usize>,
+    depth: usize,
 ) -> Option<ObjectProperty> {
     if let Expr::Name(ExprName { id: field_name, .. }) = ann_assign.target.as_ref() {
-        let field_type = extract_field_type(&ann_assign.annotation, 0, module, visited);
+        let field_type = extract_field_type(
+            &ann_assign.annotation,
+            depth + 1,
+            module,
+            visited,
+            fields_left,
+        );
         Some(ObjectProperty { key: field_name.to_string(), typ: Box::new(field_type) })
     } else {
         None
@@ -273,9 +333,10 @@ fn parse_annotated_field(
 /// * `visited` - Set of class names currently being parsed (for cycle detection)
 fn extract_field_type(
     annotation: &Expr,
-    depth: u8,
+    depth: usize,
     module: &[Stmt],
     visited: &mut HashSet<String>,
+    fields_left: &Cell<usize>,
 ) -> Typ {
     // Prevent infinite recursion
     if depth >= MAX_RECURSION_DEPTH {
@@ -299,7 +360,9 @@ fn extract_field_type(
             "Any" => Typ::Unknown, // typing.Any maps to Unknown
             // Custom class - check if it's a model
             custom_type => {
-                if let Some(object_type) = detect_model_type_impl(custom_type, module, visited) {
+                if let Some(object_type) =
+                    detect_model_type_impl(custom_type, module, visited, fields_left, depth)
+                {
                     Typ::Object(object_type)
                 } else {
                     // Unknown type - return Unknown instead of Resource
@@ -314,13 +377,24 @@ fn extract_field_type(
                 match id.as_str() {
                     // List[T]
                     "List" | "list" => {
-                        let inner_type =
-                            extract_field_type(&subscript.slice, depth + 1, module, visited);
+                        let inner_type = extract_field_type(
+                            &subscript.slice,
+                            depth + 1,
+                            module,
+                            visited,
+                            fields_left,
+                        );
                         Typ::List(Box::new(inner_type))
                     }
 
                     // Optional[T] - unwrap to T
-                    "Optional" => extract_field_type(&subscript.slice, depth + 1, module, visited),
+                    "Optional" => extract_field_type(
+                        &subscript.slice,
+                        depth + 1,
+                        module,
+                        visited,
+                        fields_left,
+                    ),
 
                     // Dict[K, V] - return generic Object
                     "Dict" | "dict" => Typ::Object(ObjectType::new(None, Some(vec![]))),
@@ -328,7 +402,7 @@ fn extract_field_type(
                     // Annotated[T, ...] - extract the first type argument (Pydantic v2)
                     "Annotated" => match subscript.slice.as_ref() {
                         Expr::Tuple(ExprTuple { elts, .. }) if !elts.is_empty() => {
-                            extract_field_type(&elts[0], depth + 1, module, visited)
+                            extract_field_type(&elts[0], depth + 1, module, visited, fields_left)
                         }
                         _ => Typ::Unknown,
                     },
