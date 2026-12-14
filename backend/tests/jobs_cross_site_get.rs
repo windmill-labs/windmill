@@ -113,19 +113,28 @@ async fn test_cross_site_get_cannot_start_runs(db: Pool<Postgres>) -> anyhow::Re
     // ---- On such a GET a `token` query parameter outranks the cookie: a valid one runs as its
     // own identity, a junk one fails to authenticate rather than falling back to the session.
     for path in WORKSPACE_GETS {
-        for (name, site, dest, mode) in [
-            ("cross-site link", "cross-site", "document", "navigate"),
+        for (name, site, dest, mode, user) in [
             (
-                "link on the instance's page",
+                "cross-site link",
+                "cross-site",
+                "document",
+                "navigate",
+                "?1",
+            ),
+            (
+                "click on the instance's page",
                 "same-origin",
                 "document",
                 "navigate",
+                "?1",
             ),
+            ("typed URL", "none", "document", "navigate", "?1"),
             (
                 "image on the instance's page",
                 "same-origin",
                 "image",
                 "no-cors",
+                "?0",
             ),
         ] {
             let with_token = |token: &str, cookie: &str| {
@@ -135,6 +144,7 @@ async fn test_cross_site_get_cannot_start_runs(db: Pool<Postgres>) -> anyhow::Re
                     .header("Sec-Fetch-Site", site)
                     .header("Sec-Fetch-Dest", dest)
                     .header("Sec-Fetch-Mode", mode)
+                    .header("Sec-Fetch-User", user)
             };
             let (status, body) = send(with_token("junk", "SECRET_TOKEN")).await?;
             assert_eq!(
@@ -418,6 +428,32 @@ async fn test_cross_site_get_cannot_start_runs(db: Pool<Postgres>) -> anyhow::Re
         status == StatusCode::NOT_FOUND,
         "a bearer run takes any body type (got {status}): {body}"
     );
+    for (name, headers) in [
+        (
+            "form post",
+            &[
+                ("Sec-Fetch-Site", "same-origin"),
+                ("Sec-Fetch-Dest", "document"),
+                ("Sec-Fetch-Mode", "navigate"),
+            ][..],
+        ),
+        ("client without Fetch Metadata", &[][..]),
+    ] {
+        let mut req = client
+            .post(format!("{run}?token=junk"))
+            .header("Cookie", "token=SECRET_TOKEN")
+            .header("Content-Type", "text/plain")
+            .body("a=1");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let (status, body) = send(req).await?;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "a cookie run [{name}] with a junk ?token= must not use the cookie: {body}"
+        );
+    }
 
     // ---- A Hub-script request that carries its own credential, or is a same-origin POST,
     // gets through.

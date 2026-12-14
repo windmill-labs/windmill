@@ -107,9 +107,8 @@ pub async fn run_request_guard(req: Request, next: Next) -> Response {
         .extensions()
         .get::<OriginalUri>()
         .map_or_else(|| req.uri().clone(), |o| o.0.clone());
-    // HEAD is answered by the GET handler, which starts the run.
-    if *req.method() == Method::OPTIONS || !request_site::is_job_start_path(uri.path())
-    {
+    // HEAD is judged like GET, so no route needs to answer HEAD without starting a run.
+    if *req.method() == Method::OPTIONS || !request_site::is_job_start_path(uri.path()) {
         return next.run(req).await;
     }
     let has_session_cookie = req
@@ -124,12 +123,7 @@ pub async fn run_request_guard(req: Request, next: Next) -> Response {
     let Some(refusal) = request_site::job_cookie_refusal(req.method(), req.headers(), &uri) else {
         return next.run(req).await;
     };
-    let session = req
-        .extensions()
-        .get::<tower_cookies::Cookies>()
-        .and_then(|cookies| cookies.get(COOKIE_NAME))
-        .map(|cookie| cookie.value().to_owned())
-        .unwrap_or_default();
+    let session = session_cookies(req.headers());
     let (unconfirmed, ticket) = split_confirmation(&uri);
     if let (Some(ticket), JobCookieRefusal::NotScript(_), &Method::GET) =
         (&ticket, &refusal, req.method())
@@ -203,6 +197,22 @@ fn without_confirmation(mut req: Request) -> Request {
         req.extensions_mut().insert(OriginalUri(strip(&original)));
     }
     req
+}
+
+/// Every `token` cookie the request carries, sorted. A browser can send two, and authentication
+/// keeps whichever is live, so a ticket is bound to all of them rather than to one it may not use.
+fn session_cookies(headers: &HeaderMap) -> String {
+    let mut values: Vec<String> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .flat_map(|h| h.split(';'))
+        .filter_map(|c| tower_cookies::Cookie::parse_encoded(c.trim()).ok())
+        .filter(|c| c.name() == COOKIE_NAME && !c.value().trim().is_empty())
+        .map(|c| c.value().trim().to_owned())
+        .collect();
+    values.sort();
+    values.join("\n")
 }
 
 fn confirmation_key() -> Vec<u8> {
@@ -629,6 +639,23 @@ mod tests {
             1_001 + CONFIRMATION_TTL_SECS
         ));
         assert!(!confirmation_is_valid("other", url, &ticket, 1_000));
+        let cookies = |values: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for v in values {
+                headers.append(header::COOKIE, HeaderValue::from_str(v).unwrap());
+            }
+            session_cookies(&headers)
+        };
+        let both = cookies(&["a=1; token=mine", "token=parent"]);
+        assert_eq!(both, cookies(&["token=parent; token=mine"]));
+        let ticket_both = confirmation(&both, url, 1_000);
+        assert!(confirmation_is_valid(&both, url, &ticket_both, 1_000));
+        assert!(!confirmation_is_valid(
+            &cookies(&["token=parent"]),
+            url,
+            &ticket_both,
+            1_000
+        ));
         assert!(!confirmation_is_valid(
             "",
             url,
