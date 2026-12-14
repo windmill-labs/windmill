@@ -1913,6 +1913,18 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
     }
 }
 
+/// Longest prefix of `s` that is at most `max_bytes` bytes and ends on a character boundary.
+pub fn truncate_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Keep at most `max_chars` characters of `s`, appending `...` when anything was dropped —
 /// so a truncated result is `max_chars + 3` characters long, not `max_chars`.
 pub fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
@@ -2013,6 +2025,13 @@ mod connect_opener_origin_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncate_bytes_stays_on_a_char_boundary() {
+        assert_eq!(truncate_bytes("abcdé", 5), "abcd");
+        assert_eq!(truncate_bytes("abcdé", 6), "abcdé");
+        assert_eq!(truncate_bytes("ab", 10), "ab");
+    }
 
     #[test]
     fn test_paginate_optional_answers_whole_but_bounds_what_is_asked_for() {

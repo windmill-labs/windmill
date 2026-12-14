@@ -38,7 +38,7 @@ use crate::{
         start_child_process, OccupancyMetrics, DEV_CONF_NSJAIL,
     },
     get_run_proxy_envs,
-    handle_child::handle_child,
+    handle_child::{handle_child, run_future_with_polling_update_job_poller},
     nsjail_clone_newnet, DISABLE_NUSER, NSJAIL_AVAILABLE, NSJAIL_PATH, SANDBOX_IMAGE_CACHE_MAX_MB,
     SANDBOX_IMAGE_DEFAULT_REGISTRY, SANDBOX_IMAGE_MAX_SIZE_MB, SANDBOX_IMAGE_PULL_POLICY,
     SANDBOX_REGISTRY_AUTH,
@@ -106,9 +106,32 @@ async fn pull_policy() -> String {
     }
 }
 
-/// `sandbox_image_max_size_mb` instance setting; 0 (or unset/non-positive) = no limit.
+/// Compressed image size limit when `sandbox_image_max_size_mb` is unset on the hosted cloud,
+/// where workers are shared between tenants. Self-hosted instances have no limit unless set:
+/// GPU and ML images are commonly larger.
+const CLOUD_DEFAULT_IMAGE_MAX_SIZE_MB: u64 = 2048;
+
+/// How much larger than its compressed size limit an image's exported rootfs may be.
+const MAX_UNPACKED_RATIO: u64 = 5;
+
+/// `sandbox_image_max_size_mb` instance setting: no limit when set to 0 or less, and when
+/// unset, [`CLOUD_DEFAULT_IMAGE_MAX_SIZE_MB`] on the hosted cloud and no limit elsewhere.
 async fn max_image_size_mb() -> u64 {
-    SANDBOX_IMAGE_MAX_SIZE_MB.read().await.unwrap_or(0).max(0) as u64
+    match *SANDBOX_IMAGE_MAX_SIZE_MB.read().await {
+        None if *CLOUD_HOSTED => CLOUD_DEFAULT_IMAGE_MAX_SIZE_MB,
+        None => 0,
+        Some(mb) => mb.max(0) as u64,
+    }
+}
+
+/// Most bytes an exported rootfs tar may take on disk.
+async fn max_exported_bytes() -> u64 {
+    match max_image_size_mb().await {
+        0 => u64::MAX,
+        mb => mb
+            .saturating_mul(MAX_UNPACKED_RATIO)
+            .saturating_mul(1_000_000),
+    }
 }
 
 /// `sandbox_image_cache_max_mb` instance setting; 0 (or unset/non-positive) = unbounded.
@@ -364,11 +387,62 @@ fn crane_command(args: &[&str], auth_dir: Option<&str>) -> std::process::Command
     cmd
 }
 
+/// Most bytes read from the stdout or stderr of a `crane` call other than `export`: digests,
+/// manifests and configs are a few KB.
+const MAX_CRANE_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Runs `crane`, killed if the caller's future is dropped (job cancelled or timed out).
 async fn crane(args: &[&str], auth_dir: Option<&str>) -> Result<std::process::Output, Error> {
-    Command::from(crane_command(args, auth_dir))
-        .output()
-        .await
-        .map_err(|e| Error::ExecutionErr(format!("failed to run crane {}: {e}", args.join(" "))))
+    use tokio::io::AsyncReadExt;
+    let err = |e: std::io::Error| {
+        Error::ExecutionErr(format!("failed to run crane {}: {e}", args.join(" ")))
+    };
+    let mut child = Command::from(crane_command(args, auth_dir))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(err)?;
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut out = child
+        .stdout
+        .take()
+        .expect("piped stdout")
+        .take(MAX_CRANE_OUTPUT_BYTES + 1);
+    let mut errs = child
+        .stderr
+        .take()
+        .expect("piped stderr")
+        .take(MAX_CRANE_OUTPUT_BYTES);
+    // Both pipes are read until crane exits: one left full blocks crane on its write, and the
+    // other then never reaches its end. Stderr past the cap is discarded, stdout past it stops
+    // crane.
+    let read_out = async {
+        let read = out.read_to_end(&mut stdout).await;
+        if stdout.len() as u64 > MAX_CRANE_OUTPUT_BYTES {
+            let _ = child.start_kill();
+        }
+        read
+    };
+    let read_err = async {
+        errs.read_to_end(&mut stderr).await?;
+        tokio::io::copy(&mut errs.into_inner(), &mut tokio::io::sink())
+            .await
+            .map(|_| ())
+    };
+    let (read_out, read_err) = tokio::join!(read_out, read_err);
+    read_out.map_err(err)?;
+    read_err.map_err(err)?;
+    if stdout.len() as u64 > MAX_CRANE_OUTPUT_BYTES {
+        let _ = child.wait().await;
+        return Err(Error::ExecutionErr(format!(
+            "crane {} printed more than {} MiB",
+            args.first().unwrap_or(&""),
+            MAX_CRANE_OUTPUT_BYTES / (1024 * 1024)
+        )));
+    }
+    let status = child.wait().await.map_err(err)?;
+    Ok(std::process::Output { status, stdout, stderr })
 }
 
 /// Path of a cache file for `digest` without its extension (`.tar`, `.json`, `.size`).
@@ -599,16 +673,21 @@ async fn fetch_into_cache(
 ) -> Result<(), Error> {
     let tar_tmp = format!("{tar}.tmp.{token}");
     let cfg_tmp = format!("{cfg}.tmp.{token}");
+    let max_bytes = max_exported_bytes().await;
     let exported = {
         let (pinned, auth, tar_tmp) = (
             pinned.to_string(),
             auth.map(str::to_string),
             tar_tmp.clone(),
         );
-        tokio::task::spawn_blocking(move || export_rootfs_tar(&pinned, auth.as_deref(), &tar_tmp))
-            .await
-            .map_err(|e| Error::ExecutionErr(format!("failed to export image: {e}")))
-            .and_then(|r| r)
+        let running = ExportChild::default();
+        let _kill = KillExportOnDrop(running.clone());
+        tokio::task::spawn_blocking(move || {
+            export_rootfs_tar(&pinned, auth.as_deref(), &tar_tmp, max_bytes, &running)
+        })
+        .await
+        .map_err(|e| Error::ExecutionErr(format!("failed to export image: {e}")))
+        .and_then(|r| r)
     };
     if let Err(e) = exported {
         let _ = tokio::fs::remove_file(&tar_tmp).await;
@@ -632,8 +711,76 @@ async fn fetch_into_cache(
     Ok(())
 }
 
-/// Stream `crane export` of `pinned` through [`copy_plain_entries`] into `dst`.
-fn export_rootfs_tar(pinned: &str, auth: Option<&str>, dst: &str) -> Result<(), Error> {
+/// Pid of a running `crane export`, cleared before the child is reaped.
+#[derive(Clone, Default)]
+struct ExportChild(std::sync::Arc<std::sync::Mutex<Option<u32>>>);
+
+/// Kills the export still running when the job's future is dropped: it runs on a blocking
+/// thread, which the job's cancellation and timeout do not reach.
+struct KillExportOnDrop(ExportChild);
+
+impl Drop for KillExportOnDrop {
+    fn drop(&mut self) {
+        let pid = self.0 .0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(pid) = pid {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid as i32),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+}
+
+/// Writer that fails once more than `remaining` bytes went through it.
+struct CappedWriter<W> {
+    inner: W,
+    remaining: u64,
+    limit: u64,
+}
+
+impl<W: std::io::Write> std::io::Write for CappedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() as u64 > self.remaining {
+            return Err(std::io::Error::other(format!(
+                "the image unpacks to more than {} MB, {MAX_UNPACKED_RATIO} times the \
+                 SANDBOX_IMAGE_MAX_SIZE_MB limit; raise that instance setting, or set it to 0 \
+                 for no limit",
+                self.limit / 1_000_000
+            )));
+        }
+        let n = self.inner.write(buf)?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Stream `crane export` of `pinned` through [`copy_plain_entries`] into `dst`, writing no
+/// more than `max_bytes`. On failure `dst` is removed.
+fn export_rootfs_tar(
+    pinned: &str,
+    auth: Option<&str>,
+    dst: &str,
+    max_bytes: u64,
+    running: &ExportChild,
+) -> Result<(), Error> {
+    let r = export_rootfs_tar_inner(pinned, auth, dst, max_bytes, running);
+    if r.is_err() {
+        let _ = std::fs::remove_file(dst);
+    }
+    r
+}
+
+fn export_rootfs_tar_inner(
+    pinned: &str,
+    auth: Option<&str>,
+    dst: &str,
+    max_bytes: u64,
+    running: &ExportChild,
+) -> Result<(), Error> {
     use std::io::Read;
     let err =
         |e: std::io::Error| Error::ExecutionErr(format!("failed to export image {pinned}: {e}"));
@@ -645,23 +792,46 @@ fn export_rootfs_tar(pinned: &str, auth: Option<&str>, dst: &str) -> Result<(), 
     .stderr(Stdio::piped())
     .spawn()
     .map_err(err)?;
-    let mut stderr = child.stderr.take().expect("piped stderr");
+    *running.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(child.id());
+    let stderr = child.stderr.take().expect("piped stderr");
     let stderr_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
+        let mut stderr = stderr.take(MAX_CRANE_OUTPUT_BYTES);
         let _ = stderr.read_to_end(&mut buf);
+        let _ = std::io::copy(&mut stderr.into_inner(), &mut std::io::sink());
         buf
     });
     let stdout = child.stdout.take().expect("piped stdout");
-    let copied = std::fs::File::create(dst)
-        .and_then(|f| copy_plain_entries(stdout, std::io::BufWriter::new(f)));
-    if copied.is_err() {
+    let copied = std::fs::File::create(dst).and_then(|f| {
+        copy_plain_entries(
+            stdout,
+            CappedWriter {
+                inner: std::io::BufWriter::new(f),
+                remaining: max_bytes,
+                limit: max_bytes,
+            },
+        )
+    });
+    // Cleared before the child is reaped, so a late kill cannot reach a reused pid.
+    let still_running = running.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if copied.is_err() || still_running.is_none() {
         let _ = child.kill();
     }
     let status = child.wait().map_err(err)?;
     let stderr = stderr_reader.join().unwrap_or_default();
-    if !status.success() {
+    if still_running.is_none() {
         return Err(Error::ExecutionErr(format!(
-            "failed to export image {pinned}: {}",
+            "export of image {pinned} was stopped"
+        )));
+    }
+    if !status.success() {
+        let copy_err = copied
+            .as_ref()
+            .err()
+            .map(|e| format!(" ({e})"))
+            .unwrap_or_default();
+        return Err(Error::ExecutionErr(format!(
+            "failed to export image {pinned}: {}{copy_err}",
             String::from_utf8_lossy(&stderr)
         )));
     }
@@ -867,7 +1037,7 @@ struct CraneManifest {
 /// Runs on EVERY job (so lowering the limit rejects already-cached images too); the size
 /// is read from a `{digest}.size` sidecar when present (no registry call on cache reuse)
 /// and otherwise fetched once via `crane manifest` (before any layer download) and cached.
-/// No-op when the limit is 0 (unset).
+/// An image whose size cannot be read is rejected. No-op when the limit is set to 0.
 async fn enforce_image_size_limit(
     pinned: &str,
     size_file: &str,
@@ -890,25 +1060,23 @@ async fn enforce_image_size_limit(
             )
             .await?;
             if !out.status.success() {
-                // Don't silently bypass the guard — surface it so an operator can see the
-                // size limit isn't being enforced for this image.
-                tracing::warn!(
-                    "sandbox image size guard: `crane manifest {pinned}` failed, not enforcing \
-                    SANDBOX_IMAGE_MAX_SIZE_MB: {}",
+                return Err(Error::ExecutionErr(format!(
+                    "cannot check the size of image {pinned} against the \
+                     SANDBOX_IMAGE_MAX_SIZE_MB limit (set it to 0 to skip the check): {}",
                     String::from_utf8_lossy(&out.stderr)
-                );
-                return Ok(());
+                )));
             }
-            let manifest: CraneManifest = match serde_json::from_slice(&out.stdout) {
-                Ok(m) => m,
-                Err(e) => {
-                    tracing::warn!(
-                        "sandbox image size guard: cannot parse `crane manifest` json: {e}"
-                    );
-                    return Ok(());
-                }
-            };
-            let b = manifest.config.size + manifest.layers.iter().map(|l| l.size).sum::<u64>();
+            let manifest: CraneManifest = serde_json::from_slice(&out.stdout).map_err(|e| {
+                Error::ExecutionErr(format!(
+                    "cannot check the size of image {pinned} against the \
+                     SANDBOX_IMAGE_MAX_SIZE_MB limit (set it to 0 to skip the check): \
+                     unreadable manifest: {e}"
+                ))
+            })?;
+            let b = manifest
+                .layers
+                .iter()
+                .fold(manifest.config.size, |acc, l| acc.saturating_add(l.size));
             let _ = tokio::fs::write(size_file, b.to_string()).await;
             b
         }
@@ -916,7 +1084,8 @@ async fn enforce_image_size_limit(
     let mb = bytes / 1_000_000;
     if mb > max {
         return Err(Error::ExecutionErr(format!(
-            "image {pinned} is {mb} MB (compressed), over the SANDBOX_IMAGE_MAX_SIZE_MB limit of {max} MB"
+            "image {pinned} is {mb} MB (compressed), over the SANDBOX_IMAGE_MAX_SIZE_MB limit of \
+             {max} MB; raise that instance setting, or set it to 0 for no limit"
         )));
     }
     Ok(())
@@ -1078,7 +1247,21 @@ pub async fn handle_docker_v2_job(
     )
     .await;
 
-    let config = extract_image(image, job_dir).await?;
+    // Under the job poller: the pull talks to a registry the script names, so it must end
+    // with the job's timeout or cancellation (dropping it kills the crane children).
+    let config = run_future_with_polling_update_job_poller(
+        job.id,
+        job.timeout,
+        conn,
+        mem_peak,
+        canceled_by,
+        extract_image(image, job_dir),
+        worker_name,
+        &job.workspace_id,
+        &mut Some(&mut *occupancy_metrics),
+        Box::pin(futures::stream::once(async { 0 })),
+    )
+    .await?;
     let rootfs = format!("{job_dir}/rootfs");
 
     // Best-effort: keep the cached rootfs tars under their size cap (overlaps the run).

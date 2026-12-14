@@ -341,6 +341,17 @@ pub fn parse_python_signature(
     override_main: Option<String>,
     skip_params: bool,
 ) -> anyhow::Result<MainArgSignature> {
+    windmill_parser::with_parser_stack(code, || {
+        parse_python_signature_inner(code, override_main, skip_params)
+    })
+    .map_err(anyhow::Error::msg)?
+}
+
+fn parse_python_signature_inner(
+    code: &str,
+    override_main: Option<String>,
+    skip_params: bool,
+) -> anyhow::Result<MainArgSignature> {
     let main_name = override_main.unwrap_or("main".to_string());
 
     let has_preprocessor = !filter_non_main(code, "preprocessor").is_empty();
@@ -422,7 +433,8 @@ pub fn parse_python_signature(
         // This ensures zero overhead for scripts without enums/docstrings
 
         let empty_enums = HashMap::new();
-        let module_ref = module.as_ref().map(|m| m.as_slice());
+        let scope = module.as_deref().map(pydantic_parser::ModelScope::new);
+        let module_ref = scope.as_ref();
         let args_first_pass: Vec<_> = params
             .args
             .iter()
@@ -434,7 +446,7 @@ pub fn parse_python_signature(
                     .annotation
                     .as_deref()
                     .map_or((Typ::Unknown, false), |e| {
-                        parse_expr(e, &empty_enums, module_ref)
+                        parse_expr(e, &empty_enums, module_ref, 0)
                     });
                 (i, arg_name, typ, has_default)
             })
@@ -461,14 +473,14 @@ pub fn parse_python_signature(
                     if matches!(typ, Typ::Resource(_)) && !metadata.enums.is_empty() {
                         if let Some(annotation) = params.args[i].parameter.annotation.as_deref() {
                             (typ, has_default) =
-                                parse_expr(annotation, &metadata.enums, module_ref);
+                                parse_expr(annotation, &metadata.enums, module_ref, 0);
                         }
                     }
 
                     let default = params.args[i]
                         .default
                         .as_deref()
-                        .and_then(|expr| to_value(expr, &metadata.enums));
+                        .and_then(|expr| to_value(expr, &metadata.enums, 0));
 
                     let should_get_type_from_default = match &typ {
                         Typ::Unknown => true,
@@ -540,16 +552,29 @@ pub fn parse_python_signature(
     }
 }
 
-fn parse_expr(e: &Expr, enums: &HashMap<String, EnumInfo>, module: Option<&[Stmt]>) -> (Typ, bool) {
+/// Deepest nesting of an annotation or a default value turned into a schema. The schema is
+/// serialized and parsed again downstream, by code that recurses per level and refuses JSON
+/// nested more than 128 levels deep.
+const MAX_SCHEMA_DEPTH: usize = pydantic_parser::MAX_RECURSION_DEPTH;
+
+fn parse_expr(
+    e: &Expr,
+    enums: &HashMap<String, EnumInfo>,
+    module: Option<&pydantic_parser::ModelScope>,
+    depth: usize,
+) -> (Typ, bool) {
+    if depth > MAX_SCHEMA_DEPTH {
+        return (Typ::Unknown, false);
+    }
     match e {
-        Expr::Name(ExprName { id, .. }) => (parse_typ(id.as_ref(), enums, module), false),
+        Expr::Name(ExprName { id, .. }) => (parse_typ(id.as_ref(), enums, module, depth), false),
         Expr::Attribute(x) => {
             if let Some(name) = x.value.as_name_expr() {
                 match name.id.as_str() {
-                    "wmill" => (parse_typ(x.attr.as_str(), enums, module), false),
+                    "wmill" => (parse_typ(x.attr.as_str(), enums, module, depth), false),
                     "datetime" => {
                         let full_name = format!("datetime.{}", x.attr.as_str());
-                        (parse_typ(&full_name, enums, module), false)
+                        (parse_typ(&full_name, enums, module, depth), false)
                     }
                     _ => (Typ::Unknown, false),
                 }
@@ -559,7 +584,7 @@ fn parse_expr(e: &Expr, enums: &HashMap<String, EnumInfo>, module: Option<&[Stmt
         }
         Expr::BinOp(x) => {
             if x.right.is_none_literal_expr() {
-                (parse_expr(&x.left, enums, module).0, true)
+                (parse_expr(&x.left, enums, module, depth + 1).0, true)
             } else if detect_py_union_array_otyp(e).is_some() {
                 // T | list[T] — parsed type is Unknown; otyp is set separately
                 (Typ::Unknown, false)
@@ -592,10 +617,10 @@ fn parse_expr(e: &Expr, enums: &HashMap<String, EnumInfo>, module: Option<&[Stmt
                     (Typ::Str(values), false)
                 }
                 "List" | "list" => (
-                    Typ::List(Box::new(parse_expr(&x.slice, enums, module).0)),
+                    Typ::List(Box::new(parse_expr(&x.slice, enums, module, depth + 1).0)),
                     false,
                 ),
-                "Optional" => (parse_expr(&x.slice, enums, module).0, true),
+                "Optional" => (parse_expr(&x.slice, enums, module, depth + 1).0, true),
                 _ => (Typ::Unknown, false),
             },
             _ => (Typ::Unknown, false),
@@ -604,7 +629,12 @@ fn parse_expr(e: &Expr, enums: &HashMap<String, EnumInfo>, module: Option<&[Stmt
     }
 }
 
-fn parse_typ(id: &str, enums: &HashMap<String, EnumInfo>, module: Option<&[Stmt]>) -> Typ {
+fn parse_typ(
+    id: &str,
+    enums: &HashMap<String, EnumInfo>,
+    module: Option<&pydantic_parser::ModelScope>,
+    depth: usize,
+) -> Typ {
     if let Some(enum_info) = enums.get(id) {
         return Typ::Str(Some(enum_info.values.clone()));
     }
@@ -631,7 +661,7 @@ fn parse_typ(id: &str, enums: &HashMap<String, EnumInfo>, module: Option<&[Stmt]
         _ => {
             // Check if it's a Pydantic model or dataclass
             if let Some(module) = module {
-                if let Some(object_type) = pydantic_parser::detect_model_type(id, module) {
+                if let Some(object_type) = module.detect_model_type(id, depth) {
                     return Typ::Object(object_type);
                 }
             }
@@ -649,7 +679,14 @@ fn map_resource_name(x: &str) -> String {
     }
 }
 
-fn to_value(et: &Expr, enums: &HashMap<String, EnumInfo>) -> Option<serde_json::Value> {
+fn to_value(
+    et: &Expr,
+    enums: &HashMap<String, EnumInfo>,
+    depth: usize,
+) -> Option<serde_json::Value> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return None;
+    }
     match et {
         Expr::NoneLiteral(_) => Some(json!(null)),
         Expr::BooleanLiteral(b) => Some(json!(b.value)),
@@ -670,14 +707,14 @@ fn to_value(et: &Expr, enums: &HashMap<String, EnumInfo>) -> Option<serde_json::
                     let key = item
                         .key
                         .as_ref()
-                        .map(|e| to_value(e, enums))
+                        .map(|e| to_value(e, enums, depth + 1))
                         .flatten()
                         .and_then(|x| match x {
                             serde_json::Value::String(s) => Some(s),
                             _ => None,
                         })
                         .unwrap_or_else(|| "no_key".to_string());
-                    (key, to_value(&item.value, enums))
+                    (key, to_value(&item.value, enums, depth + 1))
                 })
                 .collect::<HashMap<String, _>>();
             Some(json!(v))
@@ -685,7 +722,7 @@ fn to_value(et: &Expr, enums: &HashMap<String, EnumInfo>) -> Option<serde_json::
         Expr::List(ExprList { elts, .. }) => {
             let v = elts
                 .into_iter()
-                .map(|x| to_value(&x, enums))
+                .map(|x| to_value(&x, enums, depth + 1))
                 .collect::<Vec<_>>();
             Some(json!(v))
         }
