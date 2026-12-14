@@ -121,17 +121,20 @@ pub const EMPTY_FILE: &str = "<empty>";
 const ERROR_JSON_JS: &str = r#"function errorJson(e, includeEnv = false) {
     let err;
     if (e !== null && (typeof e === 'object' || typeof e === 'function')) {
-        err = { message: e.message, name: e.name, stack: e.stack };
-        const extra = {};
+        const readProp = (k) => {
+            try {
+                return e[k];
+            } catch {
+                return '[unserializable]';
+            }
+        };
+        err = { message: readProp('message'), name: readProp('name'), stack: readProp('stack') };
+        const extra = Object.create(null);
         Object.getOwnPropertyNames(e).forEach((key) => {
-            if (['line', 'name', 'stack', 'column', 'message', 'sourceURL', 'originalLine', 'originalColumn'].includes(key)) {
+            if (['line', 'name', 'stack', 'column', 'message', 'sourceURL', 'originalLine', 'originalColumn', 'toJSON'].includes(key)) {
                 return;
             }
-            try {
-                extra[key] = e[key];
-            } catch {
-                extra[key] = '[unserializable]';
-            }
+            extra[key] = readProp(key);
         });
         if (Object.keys(extra).length > 0) {
             err["extra"] = extra;

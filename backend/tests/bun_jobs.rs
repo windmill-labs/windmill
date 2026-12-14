@@ -383,6 +383,10 @@ async fn test_bun_job_non_error_throws(db: Pool<Postgres>) -> anyhow::Result<()>
             "export function main() { const e: any = {}; e.message = e; throw e; }",
             "[unserializable]",
         ),
+        (
+            "export function main() { throw { message: 'boom', toJSON() { throw new Error('bad'); } }; }",
+            "boom",
+        ),
     ] {
         let job = JobPayload::Code(RawCode {
             hash: None,
