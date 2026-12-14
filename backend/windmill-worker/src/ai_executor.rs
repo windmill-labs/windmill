@@ -1606,7 +1606,8 @@ async fn adopt_handed_jobs(
     let ids: Vec<Uuid> = jobs.iter().map(|j| j.job_id).collect();
     if !ids.is_empty() {
         sqlx::query!(
-            "UPDATE v2_job SET parent_job = $2, root_job = $3, flow_innermost_root_job = $4
+            "UPDATE v2_job SET parent_job = $2, root_job = $3, flow_innermost_root_job = $4,
+             otel_trace_context = NULL
              WHERE id = ANY($1) AND workspace_id = $5",
             &ids,
             job.id,

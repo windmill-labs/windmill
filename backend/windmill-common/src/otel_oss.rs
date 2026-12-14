@@ -16,7 +16,12 @@ use crate::{jobs::QueuedJob, utils::Mode};
 use uuid::Uuid;
 
 #[cfg(not(feature = "private"))]
-pub fn set_span_parent(_span: &tracing::Span, _rj: &Uuid) {}
+pub fn set_span_parent(
+    _span: &tracing::Span,
+    _rj: &Uuid,
+    _stored: Option<&crate::jobs::JobTraceContext>,
+) {
+}
 
 #[cfg(all(
     not(all(feature = "otel", feature = "enterprise")),

@@ -1,0 +1,1 @@
+ALTER TABLE v2_job ADD COLUMN IF NOT EXISTS otel_trace_context BYTEA;

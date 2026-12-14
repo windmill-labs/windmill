@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE v2_job SET parent_job = $2, root_job = $3, flow_innermost_root_job = $4,\n             otel_trace_context = NULL\n             WHERE id = ANY($1) AND workspace_id = $5",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4dd2a0b1ba39cdb820721d1c9c619e7cd70d34be49f71937e44a6ee59cd81445"
+}

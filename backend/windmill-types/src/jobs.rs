@@ -787,6 +787,115 @@ pub const RESERVED_CONTROL_ARGS: [&str; 7] = [
 /// OTLP span to the originating distributed trace (EE/OTel only).
 pub const WM_TRACEPARENT: &str = "_wm_traceparent";
 
+/// A job's OpenTelemetry trace context, decided once when it is queued and stored in
+/// `v2_job.otel_trace_context`, so spans built later don't recompute it from args and ancestry
+/// that change during the job's life.
+///
+/// Stored as bytes: a presence byte, then `trace_id` (16), `trace_flags` (1), then each optional
+/// field whose presence bit is set, in bit order. A field is added by
+/// taking the next bit and appending it: older readers decode the prefix they know and ignore
+/// the rest, and existing rows need no migration. Sent to agent workers as the hex of those bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobTraceContext {
+    pub trace_id: [u8; 16],
+    /// The caller's flags when the trace came from a caller, sampled otherwise.
+    pub trace_flags: u8,
+    /// The caller's span, when the trace came from the `traceparent` that queued the job.
+    pub caller_span_id: Option<[u8; 8]>,
+}
+
+const TRACE_CONTEXT_HAS_CALLER_SPAN: u8 = 1;
+const TRACE_SAMPLED: u8 = 1;
+
+impl JobTraceContext {
+    /// The caller's trace when `traceparent` is valid, else the trace of `trace_job`'s UUID.
+    pub fn new(traceparent: Option<&str>, trace_job: Uuid) -> Self {
+        match traceparent.and_then(parse_traceparent) {
+            Some((trace_id, span_id, trace_flags)) => {
+                Self { trace_id, trace_flags, caller_span_id: Some(span_id) }
+            }
+            None => Self {
+                trace_id: trace_job.as_u128().to_be_bytes(),
+                trace_flags: TRACE_SAMPLED,
+                caller_span_id: None,
+            },
+        }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(26);
+        b.push(if self.caller_span_id.is_some() {
+            TRACE_CONTEXT_HAS_CALLER_SPAN
+        } else {
+            0
+        });
+        b.extend_from_slice(&self.trace_id);
+        b.push(self.trace_flags);
+        if let Some(s) = &self.caller_span_id {
+            b.extend_from_slice(s);
+        }
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let (&present, rest) = b.split_first()?;
+        let (trace_id, rest) = rest.split_first_chunk::<16>()?;
+        let (&trace_flags, rest) = rest.split_first()?;
+        let caller_span_id = if present & TRACE_CONTEXT_HAS_CALLER_SPAN != 0 {
+            Some(*rest.first_chunk::<8>()?)
+        } else {
+            None
+        };
+        Some(Self { trace_id: *trace_id, trace_flags, caller_span_id })
+    }
+}
+
+/// `(trace_id, span_id, flags)` of a W3C `traceparent`, `None` when malformed.
+pub fn parse_traceparent(tp: &str) -> Option<([u8; 16], [u8; 8], u8)> {
+    let mut parts = tp.trim().split('-');
+    let (version, trace_id, span_id, flags) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || version.len() != 2 || flags.len() != 2 {
+        return None;
+    }
+    let mut t = [0u8; 16];
+    let mut s = [0u8; 8];
+    hex::decode_to_slice(trace_id, &mut t).ok()?;
+    hex::decode_to_slice(span_id, &mut s).ok()?;
+    if t == [0; 16] || s == [0; 8] {
+        return None;
+    }
+    Some((t, s, u8::from_str_radix(flags, 16).ok()?))
+}
+
+impl Serialize for JobTraceContext {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&hex::encode(self.to_bytes()))
+    }
+}
+
+impl<'de> Deserialize<'de> for JobTraceContext {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        hex::decode(String::deserialize(d)?)
+            .ok()
+            .and_then(|b| Self::from_bytes(&b))
+            .ok_or_else(|| serde::de::Error::custom("invalid job trace context"))
+    }
+}
+
+impl sqlx::Type<sqlx::Postgres> for JobTraceContext {
+    fn type_info() -> sqlx::postgres::PgTypeInfo {
+        <Vec<u8> as sqlx::Type<sqlx::Postgres>>::type_info()
+    }
+}
+
+impl<'r> sqlx::Decode<'r, sqlx::Postgres> for JobTraceContext {
+    fn decode(value: sqlx::postgres::PgValueRef<'r>) -> Result<Self, sqlx::error::BoxDynError> {
+        let b = <&[u8] as sqlx::Decode<sqlx::Postgres>>::decode(value)?;
+        Self::from_bytes(b).ok_or_else(|| "invalid job trace context".into())
+    }
+}
+
 /// The entrypoint override (`_ENTRYPOINT_OVERRIDE` job arg ->
 /// `v2_job.script_entrypoint_override`) is interpolated verbatim into
 /// generated worker wrappers in a code position (e.g. the NativeTS

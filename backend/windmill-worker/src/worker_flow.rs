@@ -51,7 +51,7 @@ use windmill_common::flow_status::{
 };
 use windmill_common::flows::{add_virtual_items_if_necessary, Branch, FlowNodeId, StopAfterIf};
 use windmill_common::jobs::{
-    script_path_to_payload, JobKind, JobPayload, OnBehalfOf, RawCode, RunOrigin, TriggerKindLabel,
+    script_path_to_payload, JobKind, JobPayload, JobTraceContext, OnBehalfOf, RawCode, RunOrigin, TriggerKindLabel,
     ENTRYPOINT_OVERRIDE,
 };
 use windmill_common::runnable_ref::RunnableRef;
@@ -2765,7 +2765,8 @@ async fn advance_flow_status(
             NULL as permissioned_as_end_user_email,
             NULL::boolean as viewer_data_access,
             job_perms.job_token_scopes,
-            NULL::varchar as mcp_client",
+            NULL::varchar as mcp_client,
+            v2_job.otel_trace_context as \"otel_trace_context: JobTraceContext\"",
         flow,
         &step_path as &[&str],
         step,
