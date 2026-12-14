@@ -18,6 +18,7 @@
 
 <script lang="ts">
 	import { goto } from '$lib/navigation'
+	import { defaultAppRoute } from '$lib/defaultAppRoute'
 	import { isWorkspaceId } from '$lib/utils/workspaceId'
 	import Auth0Icon from '$lib/components/icons/Auth0Icon.svelte'
 	import GithubIcon from '$lib/components/icons/GithubIcon.svelte'
@@ -30,7 +31,7 @@
 
 	import { OauthService, UserService, WorkspaceService } from '$lib/gen'
 	import { usersWorkspaceStore, workspaceStore, userStore, roleCapabilities } from '$lib/stores'
-	import { emptyString, escapeHtml, parseQueryParams } from '$lib/utils'
+	import { escapeHtml, parseQueryParams } from '$lib/utils'
 	import { getUserExt } from '$lib/user'
 	import { sendUserToast } from '$lib/toast'
 	import { isCloudHosted } from '$lib/cloud'
@@ -473,9 +474,9 @@
 					let defaultApp = await WorkspaceService.getWorkspaceDefaultApp({
 						workspace: $workspaceStore!
 					})
-					if (!emptyString(defaultApp.default_app_path)) {
-						const prefix = defaultApp.default_app_raw ? '/apps_raw/get' : '/apps/get'
-						goto(`${prefix}/${defaultApp.default_app_path}`)
+					const defaultAppPage = defaultAppRoute(defaultApp)
+					if (defaultAppPage) {
+						goto(defaultAppPage)
 					} else {
 						goto(resolvedRd ?? '/')
 					}
