@@ -437,6 +437,20 @@ pub async fn converge_connect_grants_everywhere(db: &DB) -> Result<()> {
     crate::datatable_roles_oss::converge_connect_grants_everywhere(db).await
 }
 
+/// Converge `CONNECT` on `dbname` once more when data table login `user`, presenting its stored
+/// `password`, was refused it. Returns whether it did, for the caller to retry once.
+///
+/// Authorization: applies the role lists Windmill already holds, so whoever calls it can only make
+/// the grants match them. Does nothing without the stored password.
+pub async fn reconverge_connect_for_login(
+    db: &DB,
+    user: &str,
+    password: &str,
+    dbname: &str,
+) -> Result<bool> {
+    crate::datatable_roles_oss::reconverge_connect_for_login(db, user, password, dbname).await
+}
+
 /// Set data table login `user` back to its stored password when `password` is that stored
 /// password and the cluster refused it. Returns whether it did, for the caller to retry once.
 ///

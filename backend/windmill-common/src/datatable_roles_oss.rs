@@ -28,9 +28,10 @@ pub(crate) use crate::datatable_roles_ee::{
     delete_role_catalog_entry, drop_datatable_role, ensure_can_use_datatable_role,
     ensure_datatable_admin_access, ensure_instance_db_grant_options_unchecked,
     forget_datatable_role_everywhere, insert_role_catalog_entry, read_role_catalog,
-    read_role_catalog_tx, registered_instance_databases, rename_datatable_role,
-    resolve_datatable_role_connection, restore_datatable_login_password, role_cluster,
-    set_datatable_role_login, sweep_unused_role_set_logins, update_role_catalog_entry,
+    read_role_catalog_tx, reconverge_connect_for_login, registered_instance_databases,
+    rename_datatable_role, resolve_datatable_role_connection, restore_datatable_login_password,
+    role_cluster, set_datatable_role_login, sweep_unused_role_set_logins,
+    update_role_catalog_entry,
 };
 
 #[cfg(not(all(feature = "private", feature = "enterprise")))]
@@ -244,6 +245,16 @@ mod ce {
     /// As [`converge_connect_grants`].
     pub(crate) async fn converge_connect_grants_everywhere(_db: &DB) -> Result<()> {
         Ok(())
+    }
+
+    /// No roles, so no data table login to let connect.
+    pub(crate) async fn reconverge_connect_for_login(
+        _db: &DB,
+        _user: &str,
+        _password: &str,
+        _dbname: &str,
+    ) -> Result<bool> {
+        Ok(false)
     }
 
     /// No roles, so no stored login password to restore.

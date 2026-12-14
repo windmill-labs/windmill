@@ -2191,7 +2191,8 @@ async fn a_role_connects_only_to_the_databases_whose_data_tables_list_it(
     db: Pool<Postgres>,
 ) -> anyhow::Result<()> {
     use windmill_common::datatable_roles::{
-        converge_connect_grants, restore_datatable_login_password, DatatableRoleCluster,
+        converge_connect_grants, reconverge_connect_for_login, restore_datatable_login_password,
+        DatatableRoleCluster,
     };
 
     initialize_tracing().await;
@@ -2345,6 +2346,21 @@ async fn a_role_connects_only_to_the_databases_whose_data_tables_list_it(
         assert_eq!(verifier().await?, changed);
         assert!(restore_datatable_login_password(&db, &names[0], &stored).await?);
         assert_ne!(verifier().await?, changed);
+
+        // A listed role refused `CONNECT`, as when its convergence failed, gets it on its next
+        // login; a role the database's data tables do not list stays refused.
+        for (name, dbname) in [(&names[0], &dbs[0]), (&names[1], &dbs[0])] {
+            sqlx::query(&format!("REVOKE CONNECT ON DATABASE \"{dbname}\" FROM \"{name}\""))
+                .execute(&db)
+                .await?;
+        }
+        assert!(!reconverge_connect_for_login(&db, &names[0], "not-stored", &dbs[0]).await?);
+        assert!(!can_connect(&names[0], &dbs[0]).await?);
+        assert!(reconverge_connect_for_login(&db, &names[0], &stored, &dbs[0]).await?);
+        assert!(can_connect(&names[0], &dbs[0]).await?);
+        assert!(can_connect(&names[1], &dbs[0]).await?);
+        assert!(reconverge_connect_for_login(&db, &names[0], &stored, &dbs[1]).await?);
+        assert!(!can_connect(&names[0], &dbs[1]).await?);
         Ok::<_, anyhow::Error>(())
     }
     .await;
