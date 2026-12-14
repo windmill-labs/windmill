@@ -367,6 +367,10 @@
 	// inherit the previous viewer's answer.
 	let trusted: string | undefined = $state(undefined)
 	let isolated = false
+	// The prompt skipped because the app's code showed no use of the page: it opened isolated,
+	// and the viewer can still ask for it with their access.
+	let autoIsolated: NonNullable<EmbedToken['trust_prompt']> | undefined = $state(undefined)
+	let askInsteadOfIsolating = false
 	function hasStoredTrust(prompt: NonNullable<EmbedToken['trust_prompt']>): boolean {
 		return hasStoredAppTrust(viewerEmail, workspaceId ?? '', appPath ?? '', prompt)
 	}
@@ -477,7 +481,8 @@
 			const answer = trustPrompt ? `${viewerEmail}:${trustPrompt.version}` : undefined
 			if (trustPrompt && trusted !== answer && !hasStoredTrust(trustPrompt)) {
 				trusted = undefined
-				if (trustPrompt.works_isolated && !isolated) {
+				if (trustPrompt.works_isolated && !isolated && !askInsteadOfIsolating) {
+					autoIsolated = trustPrompt
 					isolated = true
 					return initEmbedder()
 				}
@@ -608,11 +613,22 @@
 		if (!trustPrompt) return
 		trusted = `${viewerEmail}:${trustPrompt.version}`
 		storeAppTrust(viewerEmail, workspaceId ?? '', appPath ?? '', trustPrompt)
+		isolated = false
+		autoIsolated = undefined
 		initEmbedder()
 	}
 
 	function onTrustIsolate() {
 		isolated = true
+		initEmbedder()
+	}
+
+	/** Asked from a fresh response, not the one the app opened isolated on: that one carries no
+	 * viewer email to remember the answer under, and may be about an older version. */
+	function openWithAccess() {
+		askInsteadOfIsolating = true
+		isolated = false
+		autoIsolated = undefined
 		initEmbedder()
 	}
 
@@ -781,6 +797,11 @@
 			allow="clipboard-read; clipboard-write; fullscreen"
 			referrerpolicy="no-referrer"
 		></iframe>
+	{/if}
+	{#if autoIsolated && !framed}
+		{#await import('./AutoIsolatedAction.svelte') then { default: AutoIsolatedAction }}
+			<AutoIsolatedAction deployedBy={autoIsolated.deployed_by} onOpen={openWithAccess} />
+		{/await}
 	{/if}
 {:else}
 	{#await loadFrameUi() then { Alert, Login, RawAppSdkConsent, AppTrustPrompt }}
