@@ -263,6 +263,11 @@ fn parse_model_fields(
     fields_left: &Cell<usize>,
     depth: usize,
 ) -> Option<ObjectType> {
+    // Once the signature's field budget is spent a model is not expanded: it stays an untyped
+    // object, so no field goes missing from the form.
+    if fields_left.get() == 0 {
+        return Some(ObjectType { name: Some(class_name.to_string()), props: None });
+    }
     let mut properties = Vec::new();
 
     for stmt in body {
@@ -276,10 +281,7 @@ fn parse_model_fields(
                 );
                 break;
             }
-            let Some(left) = fields_left.get().checked_sub(1) else {
-                break;
-            };
-            fields_left.set(left);
+            fields_left.set(fields_left.get().saturating_sub(1));
             if let Some(prop) =
                 parse_annotated_field(ann_assign, module, visited, fields_left, depth)
             {

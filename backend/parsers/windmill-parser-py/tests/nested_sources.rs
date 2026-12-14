@@ -45,9 +45,15 @@ fn deeply_nested_sources_fail_or_parse_without_aborting() {
     signature_json(format!("def main(x = {}1):\n  pass\n", "-".repeat(4_000))).unwrap();
     signature_json(format!(
         "def main(x = {}1):\n  pass\n",
-        "1+".repeat(1_000_000)
+        "1+".repeat(200_000)
     ))
     .unwrap();
+    let err = signature_json(format!(
+        "def main(x = {}1):\n  pass\n",
+        "1+".repeat(1_000_000)
+    ))
+    .unwrap_err();
+    assert!(err.contains("PARSER_MAX_STACK_BYTES"), "{err}");
 
     let err = signature_json(format!(
         "def main(x = {}{}):\n  pass\n",
@@ -83,4 +89,10 @@ fn models_referencing_each_other_expand_within_a_budget() {
     code += "def main(x: M0):\n  pass\n";
     let json = signature_json(code).unwrap();
     assert!(json.len() < 1_000_000, "{} bytes", json.len());
+    // Past the budget models are left unexpanded rather than cut: every model shown keeps all
+    // its fields.
+    assert_eq!(
+        json.matches("\"f0\"").count(),
+        json.matches("\"f7\"").count()
+    );
 }
