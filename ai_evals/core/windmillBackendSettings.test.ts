@@ -8,7 +8,6 @@ const ENV_KEYS = [
   "REMOTE",
   "WMILL_AI_EVAL_BACKEND_EMAIL",
   "WMILL_AI_EVAL_BACKEND_PASSWORD",
-  "WMILL_AI_EVAL_BACKEND_WORKSPACE",
 ] as const;
 
 const ORIGINAL_ENV = Object.fromEntries(
@@ -27,18 +26,16 @@ afterEach(() => {
 });
 
 describe("resolveWindmillBackendSettings", () => {
-  it("uses backend URL/auth defaults and the optional explicit workspace", () => {
+  it("uses backend URL/auth defaults", () => {
     delete process.env.WMILL_AI_EVAL_BACKEND_URL;
     delete process.env.WINDMILL_URL;
     delete process.env.WINDMILL_BASE_URL;
     delete process.env.REMOTE;
-    process.env.WMILL_AI_EVAL_BACKEND_WORKSPACE = "shared-evals";
 
     expect(resolveWindmillBackendSettings()).toEqual({
       baseUrl: "http://127.0.0.1:8000",
       email: "admin@windmill.dev",
       password: "changeme",
-      workspaceOverride: "shared-evals",
     });
   });
 
@@ -51,13 +48,11 @@ describe("resolveWindmillBackendSettings", () => {
       baseUrl: "http://backend.test",
       email: "admin@windmill.dev",
       password: "changeme",
-      workspaceOverride: undefined,
     });
     expect(Object.keys(settings).sort()).toEqual([
       "baseUrl",
       "email",
       "password",
-      "workspaceOverride",
     ]);
   });
 });

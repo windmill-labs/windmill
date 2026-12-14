@@ -1,6 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import { basename } from "node:path";
-import { loadAppFixtureForEval } from "../adapters/frontend/core/app/appFixtureLoader";
+import { loadAppFixtureForEval } from "../adapters/frontend/core/global/appFixtureLoader";
 import {
   runGlobalEval,
   type GlobalLiveEditorDraftFixture,

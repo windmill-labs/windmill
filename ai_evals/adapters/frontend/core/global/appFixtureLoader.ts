@@ -1,8 +1,8 @@
 import type {
   BackendRunnable,
-  DataTableSchema,
   InlineScript,
 } from "../../../../../frontend/src/lib/components/copilot/chat/app/core";
+import type { DataTableSchema } from "../../../../../frontend/src/lib/gen/types.gen";
 import type { AppFilesState } from "../../../../core/validators";
 
 /**
@@ -175,11 +175,9 @@ async function loadDatatables(fixturePath: string): Promise<DataTableSchema[]> {
  * ```
  *
  * @param fixturePath - Path to the fixture directory
- * @returns AppFiles object with frontend and backend
+ * @returns the fixture's frontend files, backend runnables and datatables
  */
-export async function loadAppFixture(
-  fixturePath: string,
-): Promise<AppFilesState> {
+async function loadAppFixture(fixturePath: string): Promise<AppFilesState> {
   // @ts-ignore - Node.js path
   const { join } = await import("path");
 
@@ -192,7 +190,6 @@ export async function loadAppFixture(
 
 /**
  * Loads an app fixture and returns the separate frontend and backend objects.
- * Convenience function for use with runAppEval options.
  */
 export async function loadAppFixtureForEval(fixturePath: string): Promise<{
   initialFrontend: Record<string, string>;
