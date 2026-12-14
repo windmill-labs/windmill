@@ -22,7 +22,7 @@ describe('sanitizeResultMarkup', () => {
 		expect(other).toContain('<button>Send</button>')
 	})
 
-	it('sends run and approval links to pages that ask first, and keeps other acting links as text', () => {
+	it('keeps run and approval links, and keeps other acting links as text', () => {
 		const out = sanitizeResultMarkup(
 			`<a href="${run}?x=1">run</a>` +
 				`<a href="/api/w/demo/jobs_u/resume/j1/2/sig?approver=bob">approve</a>` +
@@ -30,7 +30,9 @@ describe('sanitizeResultMarkup', () => {
 				`<a href="/scripts/get/u/a/b">page</a><a href="https://example.com">site</a>`
 		)
 		expect(out).toContain(`href="${run}?x=1" data-sveltekit-reload=""`)
-		expect(out).toContain('href="/approve/demo/j1/2/sig?approver=bob"')
+		expect(out).toContain(
+			'href="/api/w/demo/jobs_u/resume/j1/2/sig?approver=bob" data-sveltekit-reload=""'
+		)
 		expect(out).not.toContain('href="/api/auth/logout"')
 		expect(out).toContain('Not a link: it would act on this instance')
 		expect(out).toContain('href="/scripts/get/u/a/b"')

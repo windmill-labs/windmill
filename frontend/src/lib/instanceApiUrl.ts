@@ -89,13 +89,15 @@ export const SUBRESOURCE_ATTRIBUTES = ['src', 'poster', 'data', 'background', 'x
 /** The title of a link whose address was dropped, which is left as its text. The address is
  * kept in the title, so it can still be opened deliberately: a run asks first. */
 const RUN_PATH = /^\/api\/w\/[^/]+\/jobs\/run[^/]*\//i
-const APPROVAL_PATH = /^\/api\/w\/([^/]+)\/jobs_u\/(?:resume|cancel)\/([^/]+)\/([^/]+)\/([^/]+)\/?$/i
+const APPROVAL_PATH = /^\/api\/w\/[^/]+\/jobs_u\/(?:resume|cancel)\/[^/]+\/[^/]+\/[^/]+\/?$/i
 
 /** What a link in rendered content to an acting route (`isActingInstanceApiUrl`) becomes:
  * - a run keeps its address: the server answers a run opened as a page with a page that names
- *   it and runs it only when the user presses Run, so `reload` skips the client router;
- * - an approval or cancel link of a suspended flow opens the approval page, whose buttons act;
- * - anything else keeps no address, and `title` says why. */
+ *   it and runs it only when the user presses Run;
+ * - an approval or cancel link of a suspended flow keeps its address: its signature is what
+ *   authorizes it, and the session adds nothing but a default approver name;
+ * - anything else keeps no address, and `title` says why.
+ * A kept address is an API route, so `reload` skips the client router. */
 export function actingLinkTarget(
 	value: string,
 	base: string
@@ -106,15 +108,8 @@ export function actingLinkTarget(
 	} catch {
 		return { title: droppedLinkTitle(value) }
 	}
-	if (RUN_PATH.test(url.pathname)) {
+	if (RUN_PATH.test(url.pathname) || APPROVAL_PATH.test(url.pathname)) {
 		return { href: url.pathname + url.search + url.hash, reload: true }
-	}
-	const approval = url.pathname.match(APPROVAL_PATH)
-	if (approval) {
-		const [, workspace, job, resume, secret] = approval
-		const approver = url.searchParams.get('approver')
-		const query = approver ? `?approver=${encodeURIComponent(approver)}` : ''
-		return { href: `/approve/${workspace}/${job}/${resume}/${secret}${query}` }
 	}
 	return { title: droppedLinkTitle(value) }
 }
