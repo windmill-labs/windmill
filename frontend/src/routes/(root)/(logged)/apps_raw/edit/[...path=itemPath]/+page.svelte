@@ -721,7 +721,7 @@
 			path={page.params.path ?? ''}
 			version={loadedVersion}
 			{seedSource}
-			isolatable
+			inline="isolate"
 		>
 			{#snippet children(gate)}
 				{#if files}

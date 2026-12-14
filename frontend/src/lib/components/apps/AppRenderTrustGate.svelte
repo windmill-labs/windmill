@@ -15,14 +15,15 @@
 	import { Loader2 } from 'lucide-svelte'
 	import { Alert } from '$lib/components/common'
 	import MarkupApprovalGate from '$lib/components/MarkupApprovalGate.svelte'
-	import AppTrustPrompt from './editor/AppTrustPrompt.svelte'
+	import { setAppRunHold } from './appRunHold'
 	import { hasStoredAppTrust, storeAppTrust, type TrustSubject } from './appTrust'
 
-	// Mounts an app's editor, whose expressions, frontend scripts, previews and bundle run in
-	// this page with the viewer's session, only once the viewer trusts the loaded version: they
-	// deployed it, or chose to trust its deployer (here or in the viewer).
-	// With `isolatable`, the editor can render its preview isolated: it mounts at once, isolated,
-	// with one inline action to run it with the viewer's access, instead of asking first.
+	// An app's editor runs its expressions, frontend scripts, previews and bundle in this page
+	// with the viewer's session. It mounts at once, but runs the app with that access only once
+	// the viewer trusts the loaded version: they deployed it, or chose to trust its deployer
+	// (here or in the viewer). Until then a raw app's preview renders isolated (`isolate`) and a
+	// low-code app's does not run at all (`pause`, see appRunHold.ts), with one inline action to
+	// run it.
 	// An app seeded from elsewhere (`seedSource`) waits for the viewer to open it instead: its
 	// content is not the workspace's, and a link alone can seed it.
 	let {
@@ -30,7 +31,7 @@
 		path,
 		version,
 		seedSource,
-		isolatable = false,
+		inline,
 		children
 	}: {
 		workspace: string
@@ -42,7 +43,8 @@
 		version?: number
 		/** Where the editor's content came from, when it is not a saved app or draft. */
 		seedSource?: string
-		isolatable?: boolean
+		/** What the editor does until the viewer chooses to run the app with their access. */
+		inline: 'isolate' | 'pause'
 		children: Snippet<[TrustGateRender]>
 	} = $props()
 
@@ -88,6 +90,13 @@
 		releaseRuns?.()
 	}
 
+	setAppRunHold({
+		get held() {
+			return inline === 'pause' && trusted !== true
+		},
+		released: runsReleased
+	})
+
 	const render: TrustGateRender = {
 		get isolated() {
 			return trusted !== true
@@ -116,28 +125,37 @@
 	<div class="flex h-full w-full items-center justify-center">
 		<Loader2 class="animate-spin" />
 	</div>
-{:else if isolatable}
+{:else}
 	<!-- One tree whether trusted or not: running it with the viewer's access must not lose
 	     what they did in the editor meanwhile. -->
 	<div class="flex h-full w-full flex-col">
 		{#if !trusted && prompt}
-			<Alert
-				type="info"
-				size="xs"
-				notRounded
-				title="Preview isolated: deployed by {prompt.deployed_by}"
-				actions={[{ label: 'Run with your access', onClick: onContinue }]}
-			>
-				It can't act as you, and its backend runs wait until you choose to run it with your access.
-				You won't be asked again about what {prompt.deployed_by} deploys here.
-			</Alert>
+			{#if inline === 'pause'}
+				<Alert
+					type="info"
+					size="xs"
+					notRounded
+					title="Preview paused: deployed by {prompt.deployed_by}"
+					actions={[{ label: 'Run preview', onClick: onContinue }]}
+				>
+					Its components, expressions and runnables don't run until you run the preview, with your
+					access. You won't be asked again about what {prompt.deployed_by} deploys here.
+				</Alert>
+			{:else}
+				<Alert
+					type="info"
+					size="xs"
+					notRounded
+					title="Preview isolated: deployed by {prompt.deployed_by}"
+					actions={[{ label: 'Run with your access', onClick: onContinue }]}
+				>
+					It can't act as you, and its backend runs wait until you choose to run it with your
+					access. You won't be asked again about what {prompt.deployed_by} deploys here.
+				</Alert>
+			{/if}
 		{/if}
 		<div class="min-h-0 flex-1">
 			{@render children(render)}
 		</div>
 	</div>
-{:else if trusted}
-	{@render children(render)}
-{:else if prompt}
-	<AppTrustPrompt deployedBy={prompt.deployed_by} {onContinue} />
 {/if}

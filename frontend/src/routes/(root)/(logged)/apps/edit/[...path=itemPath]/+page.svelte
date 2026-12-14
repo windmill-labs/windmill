@@ -529,6 +529,7 @@
 			path={page.params.path ?? ''}
 			version={loadedVersion}
 			{seedSource}
+			inline="pause"
 		>
 			{#snippet children()}
 				{#if app}

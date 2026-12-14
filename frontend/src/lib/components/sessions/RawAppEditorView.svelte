@@ -413,7 +413,7 @@
 					workspace={workspaceId}
 					{path}
 					version={cell.saved.val?.deployed_version}
-					isolatable
+					inline="isolate"
 				>
 					{#snippet children(gate)}
 						{#if cell.store.val}
