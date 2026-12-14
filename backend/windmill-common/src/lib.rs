@@ -3030,7 +3030,8 @@ pub fn get_latest_deployed_hash_for_path<'e>(
 /// still waiting on its dependency job, says so: a bare not found hides the lock error, the only
 /// place a dependency job's failure (a worker that cannot install, or cannot jail the install)
 /// is recorded. The lock error is the script's own content, given only to a caller whose RLS
-/// view, `db`, shows the script; that the path exists is not hidden (see the check above).
+/// view, `db`, shows the script. That the path exists is not hidden: a caller who cannot see a
+/// runnable version is told so too, by `get_latest_deployed_hash_for_path`.
 async fn no_runnable_version_error(
     db: Option<&UserDbWithAuthed<'_, AuthedRef<'_>>>,
     db2: &DB,
