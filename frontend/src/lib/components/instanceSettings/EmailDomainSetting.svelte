@@ -5,6 +5,7 @@
 	import { SettingService, type EmailDomainCheckStep, type EmailDomainTest } from '$lib/gen'
 	import { Button } from '../common'
 	import ClipboardPanel from '../details/ClipboardPanel.svelte'
+	import Tooltip from '../meltComponents/Tooltip.svelte'
 	import TextInput from '../text_input/TextInput.svelte'
 
 	interface Props {
@@ -110,19 +111,21 @@
 			<Button variant="default" unifiedSize="sm" onclick={runCheck} loading={checking}>
 				Check setup
 			</Button>
-			<Button
-				variant="default"
-				unifiedSize="sm"
-				onclick={startTest}
-				loading={starting}
-				disabled={!saved}
-				startIcon={{ icon: Mail }}
-			>
-				Test with an email
-			</Button>
-			{#if !saved}
-				<span class="text-xs text-secondary">Save the domain to test it with an email.</span>
-			{/if}
+			<Tooltip disablePopup={saved}>
+				<Button
+					variant="default"
+					unifiedSize="sm"
+					onclick={startTest}
+					loading={starting}
+					disabled={!saved}
+					startIcon={{ icon: Mail }}
+				>
+					Test with an email
+				</Button>
+				{#snippet text()}
+					Save the domain to test it with an email.
+				{/snippet}
+			</Tooltip>
 		</div>
 	{/if}
 
