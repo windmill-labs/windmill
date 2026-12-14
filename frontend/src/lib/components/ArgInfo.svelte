@@ -1,14 +1,19 @@
 <script lang="ts">
 	import { ResourceService, VariableService } from '$lib/gen'
 	import { copyToClipboard, truncate } from '$lib/utils'
-	import { ClipboardCopy, Expand } from 'lucide-svelte'
+	import { ClipboardCopy, Expand, Pen } from 'lucide-svelte'
+	import { tick } from 'svelte'
 	import Drawer from './common/drawer/Drawer.svelte'
 	import ObjectViewer from './propertyPicker/ObjectViewer.svelte'
 	import Tooltip from './Tooltip.svelte'
 	import { Button, DrawerContent } from './common'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { useEditRights } from '$lib/operatorWriteRights'
+	import ResourceEditorDrawer from './ResourceEditorDrawer.svelte'
+	import VariableEditor from './VariableEditor.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
+	const editRights = useEditRights()
 
 	interface Props {
 		value: any
@@ -17,29 +22,77 @@
 	let { value }: Props = $props()
 	let jsonViewer: Drawer | undefined = $state()
 	let jsonViewerContent: any | undefined = $state()
+	// The resource or variable the viewer shows, when the user may edit it.
+	let editable: { kind: 'resource' | 'variable'; path: string } | undefined = $state()
+	let editorMounted: 'resource' | 'variable' | undefined = $state()
+	let resourceEditor: ResourceEditorDrawer | undefined = $state()
+	let variableEditor: VariableEditor | undefined = $state()
 
 	function isString(value: any) {
 		return typeof value === 'string' || value instanceof String
 	}
 
 	async function getResource(path: string) {
-		jsonViewerContent = await ResourceService.getResourceValue({
-			workspace: $operatingWorkspace!,
-			path
-		})
+		const workspace = $operatingWorkspace!
+		editable = undefined
+		const [content, resource] = await Promise.all([
+			ResourceService.getResourceValue({ workspace, path }),
+			ResourceService.getResource({ workspace, path }).catch(() => undefined)
+		])
+		jsonViewerContent = content
+		if (resource && editRights.canEditItem('resource', path, resource.extra_perms)) {
+			editable = { kind: 'resource', path }
+		}
 	}
 
 	async function getVariable(path: string) {
-		jsonViewerContent = await VariableService.getVariableValue({
-			workspace: $operatingWorkspace!,
-			path
-		})
+		const workspace = $operatingWorkspace!
+		editable = undefined
+		const [content, variable] = await Promise.all([
+			VariableService.getVariableValue({ workspace, path }),
+			VariableService.getVariable({ workspace, path, decryptSecret: false }).catch(
+				() => undefined
+			)
+		])
+		jsonViewerContent = content
+		if (variable && editRights.canEditItem('variable', path, variable.extra_perms)) {
+			editable = { kind: 'variable', path }
+		}
+	}
+
+	async function openEditor() {
+		if (!editable) return
+		const { kind, path } = editable
+		jsonViewer?.closeDrawer()
+		editorMounted = kind
+		await tick()
+		if (kind === 'resource') {
+			await resourceEditor?.initEdit(path)
+		} else {
+			variableEditor?.editVariable(path)
+		}
 	}
 </script>
+
+{#if editorMounted === 'resource'}
+	<ResourceEditorDrawer bind:this={resourceEditor} workspace={$operatingWorkspace} />
+{:else if editorMounted === 'variable'}
+	<VariableEditor bind:this={variableEditor} workspace={$operatingWorkspace} />
+{/if}
 
 <Drawer bind:this={jsonViewer} size="800px">
 	<DrawerContent title="Argument Details" on:close={jsonViewer.closeDrawer}>
 		{#snippet actions()}
+			{#if editable}
+				<Button
+					onClick={openEditor}
+					variant="default"
+					unifiedSize="md"
+					startIcon={{ icon: Pen }}
+				>
+					Edit {editable.kind}
+				</Button>
+			{/if}
 			<Button
 				on:click={() => copyToClipboard(JSON.stringify(jsonViewerContent, null, 4))}
 				variant="subtle"
@@ -95,6 +148,7 @@
 			<button
 				class="text-xs text-accent"
 				onclick={() => {
+					editable = undefined
 					jsonViewerContent = value
 					jsonViewer?.toggleDrawer()
 				}}>See expanded</button
@@ -107,6 +161,7 @@
 			<button
 				class="text-xs absolute top-0 right-8 text-primary"
 				onclick={() => {
+					editable = undefined
 					jsonViewerContent = value
 					jsonViewer?.toggleDrawer()
 				}}><Expand size={18} /></button
