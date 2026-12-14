@@ -5,26 +5,34 @@ Symbols, not line numbers, are cited: they drift less.
 - **Credential precedence** (`windmill-api-auth/src/auth.rs` `extract_token`): `Authorization: Bearer`
   → `token` cookie → `?token=` query param. A URL with `?token=` is a credential on every route, but
   an existing cookie wins over it, except on a GET from another site or one the browser sent
-  without the user or a script choosing it (`query_token_outranks_cookie` in `request_site.rs`):
-  there `?token=` is used and the cookie ignored, so an embedded or linked `?token=` URL works for
-  a signed-in viewer and a junk one fails instead of acting as the viewer.
+  without the user or a script choosing it, and on any request starting a job that
+  `job_cookie_refusal` refuses (`query_token_outranks_cookie` in `request_site.rs`): there
+  `?token=` is used and the cookie ignored, so an embedded or linked `?token=` URL works for a
+  signed-in viewer and a junk one fails instead of acting as the viewer.
 - **The cookie counts only on requests from the instance's own origin**
   (`windmill-api-auth/src/request_site.rs`). On a non-GET/HEAD/OPTIONS request `extract_token`
   sets the cookie aside unless `Sec-Fetch-Site` is `same-origin` or `none`; without that header
   (plain http, old Safari), `Origin`, then `Referer`, must name the request's `Host`,
   `X-Forwarded-Host` or `BASE_URL` host (ports ignored); with none of the three the request is
   not from a browser page and keeps the cookie. A set-aside request authenticates as if it had
-  no cookie: on its `?token=` if any, else anonymously on optional-auth routes, else 403. GETs
-  are not covered except by `CrossSiteGetGuard`, which refuses the cookie on every GET that
-  starts a run (`run_wait_result`, `run_and_stream`). It also refuses a cookie GET the
-  browser sent without the user or a script choosing it (`intent_refusal` in
-  `windmill-api/src/csrf.rs`): with Fetch Metadata present, only `Sec-Fetch-Dest: empty` with
-  mode `cors`/`same-origin`, or a `document` navigation with `Sec-Fetch-User: ?1` or
-  `Sec-Fetch-Site: none`, passes, so an image or frame on the instance's own page does not run
-  as its viewer. The signed approval links (`jobs_u/resume|cancel` GET) take only that second
-  check, since they are opened from email and chat. `same-site` is foreign: the
-  `SameSite=Lax` cookie reaches every sibling subdomain. `SESSION_COOKIE_TRUSTED_ORIGINS`
-  (comma-separated hosts or origins, `*` for all) admits named sites for both checks.
+  no cookie: on its `?token=` if any, else anonymously on optional-auth routes, else 403.
+  `SameSite=Lax` sends the cookie to every sibling subdomain, so `same-site` counts as foreign.
+  `SESSION_COOKIE_TRUSTED_ORIGINS` (comma-separated hosts or origins, `*` for all) admits named
+  sites for every check here.
+- **A job starts on the cookie only from a script of the instance's own page**
+  (`run_request_guard` in `windmill-api/src/csrf.rs`, on the routes `is_job_start_path` names:
+  `run*`, `restart`, `add_batch_jobs`, every method but OPTIONS). With Fetch Metadata present the
+  request must be `Sec-Fetch-Dest: empty` with mode `cors` or `same-origin`. A GET opened as a
+  page instead gets a "Run from link" page whose Run button reloads the URL with `wm_confirm`, a
+  60 s HMAC bound to the session and the URL, which the guard accepts on a page load and strips
+  before the handler. A form POST gets a refusal page, a frame a framable one naming `?token=`,
+  and anything else a JSON 403. Without Fetch Metadata the request passes, but a non-GET body must
+  be JSON. Bearer and `?token=` requests are not judged here.
+- **Other GETs that act** go through `CrossSiteGetGuard`, which refuses a cookie GET the browser
+  sent without the user or a script choosing it (`intent_refusal`): only `Sec-Fetch-Dest: empty`
+  with mode `cors`/`same-origin`, or a `document` navigation with `Sec-Fetch-User: ?1` or
+  `Sec-Fetch-Site: none`, passes. The signed approval links (`jobs_u/resume|cancel` GET) take
+  only this check: their signature authorizes them, the cookie only names a default approver.
 - **`AUTH_CACHE`** caches a token's identity for 120 s. Deleting a token row purges it only for
   some rows: the delete trigger (`notify_token_invalidation`, last replaced in
   `migrations/20261106141303_mcp_oauth_token_delete_revokes_grant.up.sql`) notifies every
