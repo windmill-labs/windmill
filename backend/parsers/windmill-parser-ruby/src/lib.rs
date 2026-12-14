@@ -26,7 +26,6 @@ pub fn parse_ruby_sig_meta(code: &str) -> anyhow::Result<MainArgSignature> {
         .ok_or(anyhow!("Failed to parse code"))?;
     let root_node = tree.root_node();
 
-    root_node.clone().to_string();
     // Traverse the AST to find the Main method signature
     let args = find_main_signature(root_node, code)?;
     let auto_kind = if args.is_none() {
@@ -64,7 +63,6 @@ pub fn parse_ruby_requirements(code: &str) -> anyhow::Result<String> {
         .ok_or(anyhow!("Failed to parse code"))?;
     let root_node = tree.root_node();
 
-    root_node.clone().to_string();
     let mut cursor = root_node.walk();
     'top_level: for x in root_node.children(&mut cursor) {
         if x.kind() == "call" {

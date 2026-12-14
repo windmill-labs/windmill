@@ -3,7 +3,17 @@
 	import { createEventDispatcher, onDestroy, untrack, type Snippet } from 'svelte'
 	import ResizeTransitionWrapper from '$lib/components/common/ResizeTransitionWrapper.svelte'
 
-	import { AtSign, Eye, Folder, FolderTree, Pen, User } from 'lucide-svelte'
+	import {
+		AtSign,
+		Eye,
+		Folder,
+		FolderOpen,
+		FolderTree,
+		Pen,
+		Trash,
+		UploadCloud,
+		User
+	} from 'lucide-svelte'
 	import { userStore } from '$lib/stores'
 	import Dropdown from '$lib/components/DropdownV2.svelte'
 	import TreeOwnerRow from './TreeOwnerRow.svelte'
@@ -67,9 +77,14 @@
 		// Remembers which nodes the user opened by hand, so they reopen on the next visit
 		// while expand/collapse-all is in its collapsed state.
 		openMemory?: Pick<TreeOpenMemory, 'isOpen' | 'setOpen'>
-		// Adds a "Manage folder" menu ("View folder" for a non-owner) to top-level folder rows.
+		// Adds "Manage folder" ("View folder" for a non-owner) and a link to the Folders page to
+		// top-level folder rows.
 		// Subfolders are path segments, not folders with permissions of their own, so get none.
 		onManageFolder?: (folderName: string) => void
+		// Adds "Publish to Hub" to top-level folder rows. Pass it only to users allowed to publish.
+		onPublishFolder?: (folderName: string) => void
+		// Adds "Delete" to top-level folder rows the user can write to.
+		onDeleteFolder?: (folderName: string) => void
 		// An always-visible control before a folder/user row's icon, given the node's
 		// full path prefix (e.g. a checkbox selecting everything under it).
 		ownerLead?: Snippet<[string]>
@@ -96,6 +111,8 @@
 		leaf,
 		openMemory,
 		onManageFolder,
+		onPublishFolder,
+		onDeleteFolder,
 		ownerLead,
 		ownerDetail
 	}: Props = $props()
@@ -135,18 +152,37 @@
 				action: () => homeComposerContext.attach(folderContextElement(path))
 			})
 		}
-		if (onManageFolder && isFolder(item) && depth === 0) {
-			const folderName = item.folderName
-			// The Folders page's write rule. A non-owner's drawer opens read-only.
-			const canWrite =
-				$userStore?.is_admin ||
-				$userStore?.is_super_admin ||
-				$userStore?.folders_owners.includes(folderName)
+		if (!isFolder(item) || depth !== 0) return items
+		const folderName = item.folderName
+		// The Folders page's write rule. A non-owner's drawer opens read-only.
+		const canWrite =
+			$userStore?.is_admin ||
+			$userStore?.is_super_admin ||
+			$userStore?.folders_owners.includes(folderName)
+		if (onManageFolder) {
 			items.push({
 				displayName: canWrite ? 'Manage folder' : 'View folder',
 				icon: canWrite ? Pen : Eye,
 				action: () => onManageFolder?.(folderName)
 			})
+		}
+		if (onPublishFolder) {
+			items.push({
+				displayName: 'Publish to Hub',
+				icon: UploadCloud,
+				action: () => onPublishFolder?.(folderName)
+			})
+		}
+		if (onDeleteFolder && canWrite) {
+			items.push({
+				displayName: 'Delete',
+				icon: Trash,
+				type: 'delete',
+				action: () => onDeleteFolder?.(folderName)
+			})
+		}
+		if (onManageFolder) {
+			items.push({ displayName: 'Show in Folders page', icon: FolderOpen, href: '/folders' })
 		}
 		return items
 	})
@@ -466,6 +502,8 @@
 							{indent}
 							{leaf}
 							{onManageFolder}
+							{onPublishFolder}
+							{onDeleteFolder}
 							{ownerLead}
 							{ownerDetail}
 						/>

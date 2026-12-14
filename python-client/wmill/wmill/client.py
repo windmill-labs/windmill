@@ -12,7 +12,7 @@ import time
 import warnings
 import json
 from json import JSONDecodeError
-from typing import Callable, Dict, Any, Union, Literal, Optional
+from typing import Callable, Dict, Any, Union, Literal, Optional, get_args
 import re
 
 import httpx
@@ -60,6 +60,24 @@ def _sign_s3_objects_body(s3_objects: list, expiry_secs: int | None) -> dict:
     if expiry_secs is not None:
         body["expiry_secs"] = expiry_secs
     return body
+
+
+# Google AI is left out: the proxy serves it on its own route, which retries on top of the
+# library's retries and translates only `chat/completions`. Bedrock goes only through its
+# own SDK. TypeSafe and Cloudflare serve decision models only.
+AiSettingsProvider = Literal[
+    "openai",
+    "azure_openai",
+    "azure_foundry",
+    "anthropic",
+    "mistral",
+    "deepseek",
+    "groq",
+    "openrouter",
+    "togetherai",
+    "customai",
+]
+AI_SETTINGS_PROVIDERS = get_args(AiSettingsProvider)
 
 
 class Windmill:
@@ -665,6 +683,39 @@ class Windmill:
         if expires_in is not None:
             params["expires_in"] = expires_in
         return self.post(f"/w/{self.workspace}/oidc/token/{audience}", params=params).text
+
+    def get_ai_settings_connection(
+        self,
+        provider: AiSettingsProvider,
+        library: Optional[Literal["openai", "anthropic"]] = None,
+    ) -> dict:
+        """Keyword arguments for a provider's own client library that send its calls through
+        the models enabled in the workspace AI settings, with their limits, instead of an AI
+        resource. ``anthropic`` gives arguments for ``anthropic.Anthropic``, every other
+        provider for ``openai.OpenAI``; ``library`` overrides that, for Claude models on
+        ``azure_foundry``. Google AI and AWS Bedrock are not served.
+
+        Example:
+            >>> client = OpenAI(**wmill.get_ai_settings_connection("openai"))
+            >>> client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
+            >>> client = Anthropic(**wmill.get_ai_settings_connection("azure_foundry", "anthropic"))
+        """
+        if provider not in AI_SETTINGS_PROVIDERS:
+            raise ValueError(
+                f"{provider} can't be used through the AI settings: use one of "
+                f"{', '.join(AI_SETTINGS_PROVIDERS)}, or an AI resource"
+            )
+        connection = {
+            "base_url": f"{self.base_url}/w/{self.workspace}/ai/proxy",
+            "default_headers": {
+                "X-Provider": provider,
+                "x-windmill-ai-settings": "sdk",
+            },
+        }
+        if (library or ("anthropic" if provider == "anthropic" else "openai")) == "anthropic":
+            # Anthropic's api_key goes out as x-api-key, which Windmill does not authenticate.
+            return {**connection, "auth_token": self.token}
+        return {**connection, "api_key": self.token}
 
     def get_job_status(self, job_id: str) -> JobStatus:
         """Get the status of a job.
@@ -2060,6 +2111,21 @@ def get_id_token(audience: str) -> str:
     Get a JWT token for the given audience for OIDC purposes to login into third parties like AWS, Vault, GCP, etc.
     """
     return _client.get_id_token(audience)
+
+
+@init_global_client
+def get_ai_settings_connection(
+    provider: AiSettingsProvider, library: Optional[Literal["openai", "anthropic"]] = None
+) -> dict:
+    """Keyword arguments for ``openai.OpenAI`` (or ``anthropic.Anthropic`` for ``anthropic``,
+    or with ``library="anthropic"``) that use the models enabled in the workspace AI
+    settings instead of an AI resource.
+
+    Example:
+        >>> client = OpenAI(**wmill.get_ai_settings_connection("openai"))
+        >>> client = Anthropic(**wmill.get_ai_settings_connection("azure_foundry", "anthropic"))
+    """
+    return _client.get_ai_settings_connection(provider, library)
 
 
 @init_global_client

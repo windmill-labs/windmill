@@ -6,6 +6,7 @@ import {
 	FlowService,
 	GcpTriggerService,
 	HttpTriggerService,
+	JobService,
 	KafkaTriggerService,
 	MqttTriggerService,
 	AmqpTriggerService,
@@ -127,6 +128,7 @@ import {
 	type PreviewCardKind,
 	type RunFormAnswer,
 	type RunFormDisplay,
+	type ApprovalRequestDisplay,
 	type ToolCallbacks,
 	type ToolDisplayAction
 } from '../shared'
@@ -153,7 +155,7 @@ import { UserDraft } from '$lib/userDraft.svelte'
 import { agentEditHref } from '../workspaceItems.svelte'
 import { markAgentWritten } from '$lib/components/flows/agentEditorStore.svelte'
 import { emptySchema } from '$lib/utils'
-import type { Schema } from '$lib/common'
+import { mergeSchema, type Schema } from '$lib/common'
 import { inferArgs } from '$lib/infer'
 import {
 	resourceRequestSchema,
@@ -446,7 +448,7 @@ const requestSecretSchema = z.object({
 		.record(z.string(), z.unknown())
 		.optional()
 		.describe(
-			"With resource_type: the resource's non-secret fields, matching the type's schema. The user can correct them on the card."
+			'With resource_type: the resource\'s non-secret fields, matching the type\'s schema, as literal values (no "$var:" or "$res:" references). The user can correct them on the card.'
 		),
 	secret_fields: z
 		.array(
@@ -474,6 +476,56 @@ const requestSecretSchema = z.object({
 // Matches the per-mode cap enforced by the prompt-settings UI (AIPromptsModal) and
 // the backend workspace prompt (MAX_CUSTOM_PROMPT_LENGTH).
 export const MAX_USER_INSTRUCTIONS_LENGTH = 5000
+
+/** What `update_user_instructions` would leave, or why it cannot: computed before the card,
+ * which shows it, and again when the call runs. */
+function userInstructionsEdit(
+	args: unknown,
+	h: GlobalToolHelpers | undefined
+): { current: string; next: string } | { error: string; result: string } {
+	const fail = (error: string, result = error) => ({ error, result })
+	const parsed = updateUserInstructionsSchema.safeParse(args)
+	if (!parsed.success) return fail(`Invalid arguments: ${parsed.error.message}`)
+	if (!h?.getUserInstructions || !h?.setUserInstructions) {
+		return fail('This chat context cannot modify user instructions.')
+	}
+	const { operation, text, old_string, new_string, replace_all } = parsed.data
+	const current = h.getUserInstructions()
+	let next: string
+	if (operation === 'append') {
+		const added = text?.trim()
+		if (!added) return fail("operation 'append' requires a non-empty text.")
+		next = current.trim() ? `${current.trim()}\n\n${added}` : added
+	} else {
+		if (old_string === undefined || new_string === undefined) {
+			return fail("operation 'replace' requires old_string and new_string.")
+		}
+		try {
+			next = findAndReplace(
+				current,
+				old_string,
+				new_string,
+				replace_all ?? false,
+				'personal instructions'
+			).trim()
+		} catch (e) {
+			const detail = e instanceof Error ? e.message : String(e)
+			// Echo the current text on this rare recovery path so the model can rebuild a
+			// correct old_string. The system prompt's USER INSTRUCTIONS block can be stale
+			// within a turn that already made a successful edit, but `current` is always live.
+			const hint = current.trim()
+				? `Your current personal instructions are:\n${current.trim()}`
+				: "You have no personal instructions yet; use operation 'append' to add one."
+			return fail(detail, `${detail} ${hint}`)
+		}
+	}
+	if (next.length > MAX_USER_INSTRUCTIONS_LENGTH) {
+		return fail(
+			`Resulting instructions would be ${next.length} characters, over the ${MAX_USER_INSTRUCTIONS_LENGTH} limit. Make them more concise.`
+		)
+	}
+	return { current, next }
+}
 
 const updateUserInstructionsSchema = z.object({
 	operation: z
@@ -592,9 +644,7 @@ const draftOverrideField = z
 const writeScriptSchema = z.object({
 	path: z.string().describe('Workspace path of the script, e.g. f/folder/name or u/user/name.'),
 	summary: z.string().optional().describe('Short human-readable summary.'),
-	language: scriptLangSchema
-		.optional()
-		.describe('Script language. Required with `content`.'),
+	language: scriptLangSchema.optional().describe('Script language. Required with `content`.'),
 	content: z
 		.string()
 		.optional()
@@ -781,6 +831,25 @@ const getRunSchema = z.object({
 
 const cancelJobSchema = z.object({
 	id: z.string().describe('The UUID of the job to cancel.')
+})
+
+const listPendingApprovalsSchema = z.object({
+	path: z.string().optional().describe('Only runs of the flow at this exact path.')
+})
+
+const approveRunSchema = z.object({
+	id: z.string().describe('The suspended run to answer: a job_id from list_pending_approvals.'),
+	approved: z
+		.boolean()
+		.optional()
+		.describe('false denies the approval, which stops the flow. Defaults to true.'),
+	payload: z
+		.record(z.string(), z.any())
+		.optional()
+		.describe(
+			"The approval form's values, when the approval step has a form: the flow's later steps read them as `resume`. `{}` approves with the form's defaults."
+		),
+	reason: z.string().optional().describe('Why the run is denied, recorded in the audit log.')
 })
 
 const listRunsSchema = z.object({
@@ -2051,6 +2120,10 @@ ${testDraftRule}
 - After creating or editing a flow draft, run test_run_flow with representative args before reporting that it works. It prefers drafts, so testing does not require deployment.`
 	)}
 - Use list_runs to find recent runs (optionally filtered by path, creator, label, or status), then get_run with a returned id to see what that run was called with, what it returned and what it logged — without starting a new test run.
+- Use list_pending_approvals for the flow runs waiting on an approval the user can give${when(
+		!access || access.has('run'),
+		', and approve_run to approve or deny one the user names'
+	)}.
 - get_run also covers what a flow run did per step — statuses and results across the whole execution tree, subflow steps and loop iterations included — and works while the flow is still running. Pass step to read one step's result in full (capped at 12k chars).
 - Use open_page to show a workspace page with filters applied — Runs, Schedules, Variables, Resources, Assets, Audit logs, or Workspace settings on a specific tab (e.g. "open the failed runs of f/foo/bar", "open the schedule for X", "open the git sync settings"). Carry over every filter the user described — Runs takes the page's whole filter set (time window, path, user, folder, label, tag, worker, trigger kind, args/result, ...), so don't drop a criterion just because it wasn't in the request's main clause. Only the pages listed for this user in the tool are available; don't offer pages that aren't listed. Don't use it as a substitute for list_runs when you just need the data yourself.
 - When you need the user to do a step in the UI that you cannot do for them — fill in a resource's credentials, set a secret variable's value, adjust a schedule or setting — call open_page in the same message, targeted at that item (pass open with its path to land in its editor, or the page's filters otherwise). Never just describe where to click. Once nothing is left for them to do, as when an item is saved, offer to open it instead of opening it.${when(
@@ -3726,65 +3799,43 @@ export const globalTools: SessionTool<{}>[] = [
 		def: createToolDef(
 			updateUserInstructionsSchema,
 			'update_user_instructions',
-			'Modify your own persistent personal instructions for the Global assistant. Use when the user asks you to remember a preference, always/never do something, or change/stop a behavior. Edits only the user-level instructions (the USER INSTRUCTIONS block, not workspace-level); changes persist in this browser and take effect on your next message.'
+			'Modify your own persistent personal instructions for the Global assistant. Use when the user asks you to remember a preference, always/never do something, or change/stop a behavior. Edits only the user-level instructions (the USER INSTRUCTIONS block, not workspace-level); changes persist in this browser and take effect on your next message once the user accepts them.'
 		),
 		// Writes this browser's preference, not the workspace.
 		readOnlySafe: true,
 		showDetails: true,
+		// The text steers every later chat of this browser, so the user reads it before it is
+		// kept, whatever the posture.
+		requiresConfirmation: true,
+		confirmsInEveryPosture: true,
+		confirmAction: 'apply',
+		confirmationMessage: 'Update your personal instructions',
+		cancellationMessage:
+			'The user did not accept this change to their personal instructions. Nothing was saved.',
+		validateBeforeConfirmation: ({ args, helpers }) => {
+			const edit = userInstructionsEdit(args, helpers as GlobalToolHelpers)
+			return 'error' in edit ? { label: edit.error, result: edit.result } : undefined
+		},
+		onConfirmationRequested: ({ args, toolCallbacks, toolId, helpers }) => {
+			const edit = userInstructionsEdit(args, helpers as GlobalToolHelpers)
+			if ('next' in edit) {
+				toolCallbacks.setToolStatus(toolId, {
+					codeDiff: { before: edit.current, after: edit.next, lang: 'markdown' }
+				})
+			}
+		},
 		fn: async ({ args, toolId, toolCallbacks, helpers }) => {
 			const parsed = updateUserInstructionsSchema.parse(args)
 			const h = helpers as GlobalToolHelpers
-			if (!h?.getUserInstructions || !h?.setUserInstructions) {
-				const message = 'This chat context cannot modify user instructions.'
-				toolCallbacks.setToolStatus(toolId, { content: message, error: message })
-				return message
+			// Again: the text may have changed while the card waited.
+			const edit = userInstructionsEdit(parsed, h)
+			if ('error' in edit) {
+				toolCallbacks.setToolStatus(toolId, { content: edit.error, error: edit.error })
+				return edit.result
 			}
+			const { next } = edit
 
-			const current = h.getUserInstructions()
-			let next: string
-			if (parsed.operation === 'append') {
-				const text = parsed.text?.trim()
-				if (!text) {
-					const message = "operation 'append' requires a non-empty text."
-					toolCallbacks.setToolStatus(toolId, { content: message, error: message })
-					return message
-				}
-				next = current.trim() ? `${current.trim()}\n\n${text}` : text
-			} else {
-				if (parsed.old_string === undefined || parsed.new_string === undefined) {
-					const message = "operation 'replace' requires old_string and new_string."
-					toolCallbacks.setToolStatus(toolId, { content: message, error: message })
-					return message
-				}
-				try {
-					next = findAndReplace(
-						current,
-						parsed.old_string,
-						parsed.new_string,
-						parsed.replace_all ?? false,
-						'personal instructions'
-					).trim()
-				} catch (e) {
-					const detail = e instanceof Error ? e.message : String(e)
-					// Echo the current text on this rare recovery path so the model can rebuild a
-					// correct old_string. The system prompt's USER INSTRUCTIONS block can be stale
-					// within a turn that already made a successful edit, but `current` is always live.
-					const hint = current.trim()
-						? `Your current personal instructions are:\n${current.trim()}`
-						: "You have no personal instructions yet; use operation 'append' to add one."
-					const message = `${detail} ${hint}`
-					toolCallbacks.setToolStatus(toolId, { content: detail, error: detail })
-					return message
-				}
-			}
-
-			if (next.length > MAX_USER_INSTRUCTIONS_LENGTH) {
-				const message = `Resulting instructions would be ${next.length} characters, over the ${MAX_USER_INSTRUCTIONS_LENGTH} limit. Make them more concise.`
-				toolCallbacks.setToolStatus(toolId, { content: message, error: message })
-				return message
-			}
-
-			h.setUserInstructions(next)
+			h.setUserInstructions?.(next)
 
 			const summary = next
 				? parsed.operation === 'append'
@@ -4286,6 +4337,11 @@ export const globalTools: SessionTool<{}>[] = [
 		// A run the session may start, it may also stop.
 		readOnlySafe: true,
 		showDetails: true,
+		// A run this chat started is its own to stop; anyone else's is the user's call.
+		requiresConfirmation: ({ args, toolCallbacks }) =>
+			!(typeof args?.id === 'string' && toolCallbacks.startedJob?.(args.id)),
+		confirmAction: 'confirm',
+		confirmationMessage: (args: any) => `Cancel job ${args?.id ?? ''}`,
 		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 			const parsed = cancelJobSchema.parse(args)
 			toolCallbacks.setToolStatus(toolId, { content: `Canceling job ${parsed.id}...` })
@@ -4303,6 +4359,78 @@ export const globalTools: SessionTool<{}>[] = [
 					: { content: `Canceled job ${parsed.id}` }
 			)
 			return text
+		}
+	},
+	{
+		requires: NONE,
+		def: createToolDef(
+			listPendingApprovalsSchema,
+			'list_pending_approvals',
+			"List the flow runs suspended on an approval step that the user can approve or deny, newest first, leaving out those the user already approved. Each entry gives the run's job_id, the flow, the approval step, who started it and how many approvals it has of those it needs. Answer one with approve_run."
+		),
+		planModeSafe: true,
+		lookup: true,
+		showDetails: true,
+		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
+			listPendingApprovalsSchema.parse(args)
+			toolCallbacks.setToolStatus(toolId, { content: 'Listing pending approvals...' })
+			const { text } = await runOnServer('list_pending_approvals', workspace, args)
+			toolCallbacks.setToolStatus(toolId, {
+				content: `Listed ${JSON.parse(text).approvals.length} pending approval(s)`,
+				result: text
+			})
+			return text
+		}
+	},
+	{
+		requires: RUN,
+		def: createToolDef(
+			approveRunSchema,
+			'approve_run',
+			"Approve or deny a flow run suspended on an approval step, as the user. Approving resumes the run (once it has all the approvals it needs); denying stops it. Only answer an approval the user asked you to answer, naming the run: never approve on your own judgment. If the step has a form, put the user's values in payload; fields left out keep their defaults. Where the user is shown an approval card, they review the form and decide there, and the result says what they chose. Otherwise an approval without payload on a step with a form approves nothing and returns the form (its fields, defaults, options and the step's description): fill it with the user, then call again with its values in payload.",
+			{ strict: false }
+		),
+		// Resuming a deployed run is what a production workspace keeps, as running one is.
+		readOnlySafe: true,
+		// The user's answer to someone else's approval step: never given for them. The approval
+		// card is the confirmation where the host draws one, a plain card elsewhere.
+		requiresConfirmation: ({ toolCallbacks }) => !toolCallbacks.requestApproval,
+		confirmsInEveryPosture: true,
+		confirmationMessage: (args) =>
+			args?.approved === false ? 'Deny the approval' : 'Approve the run',
+		showDetails: true,
+		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
+			const parsed = approveRunSchema.parse(args)
+			const card = !!toolCallbacks.requestApproval
+			let sent = parsed
+			let display: ApprovalRequestDisplay | undefined
+			if (card) {
+				const shown = await approvalCard(parsed, workspace, toolId, toolCallbacks)
+				if (typeof shown === 'string') return shown
+				;({ sent, display } = shown)
+			}
+			const verb = sent.approved === false ? 'deny' : 'approve'
+			toolCallbacks.setToolStatus(toolId, { content: `Sending ${verb} for run ${sent.id}...` })
+			try {
+				const { text } = await runOnServer('approve_run', workspace, sent)
+				toolCallbacks.setToolStatus(toolId, { content: text, isLoading: false })
+				if (!display) return text
+				const values =
+					sent.approved !== false && Object.keys(sent.payload ?? {}).length
+						? ` with ${JSON.stringify(sent.payload)}`
+						: sent.reason
+							? ` (reason: ${sent.reason})`
+							: ''
+				return `The user chose to ${verb} on the approval card${values}. ${text}`
+			} catch (e) {
+				const error = e instanceof Error ? e.message : String(e)
+				toolCallbacks.setToolStatus(toolId, {
+					content: `Could not ${verb} run ${sent.id}`,
+					error,
+					isLoading: false
+				})
+				return error
+			}
 		}
 	},
 	{
@@ -4737,6 +4865,9 @@ export const globalTools: SessionTool<{}>[] = [
 			'Change who can open a DEPLOYED app and run its backend runnables, as its Share dialog does. Applies immediately, without a deploy. A new app takes the access the user picks on the deploy card instead.'
 		),
 		requiresConfirmation: true,
+		// Opening the app beyond the workspace's members outlasts the chat; keeping it to them is
+		// a change of the kind a deploy makes, which auto-accept already answers.
+		confirmsInEveryPosture: (args) => args?.access !== 'publisher',
 		confirmAction: 'apply',
 		confirmationMessage: (args) =>
 			`Make ${pathLeaf(args?.path, 'the app')} open to ${APP_ACCESS_LABELS[args?.access as AppAccess] ?? args?.access}`,
@@ -4793,6 +4924,15 @@ export const globalTools: SessionTool<{}>[] = [
 		},
 		fn: async (ctx) => {
 			const parsed = openPreviewSchema.parse(ctx.args)
+			// A preview runs the item's own code in this origin; in a workspace the user is not a
+			// member of, its author is someone the user never chose to trust.
+			const previewWorkspace = operatingWorkspaceFromHelpers(ctx.helpers)
+			if (previewWorkspace) {
+				const lookup = await getWorkspaceRole(previewWorkspace)
+				if (lookup.kind === 'resolved' && lookup.user.non_member) {
+					return `Previews are not opened in ${previewWorkspace}: the user is not a member of it. Give them the item's path to open it themselves.`
+				}
+			}
 			return openSessionPreview(
 				parsed,
 				sessionIdFromCtx(ctx),
@@ -6268,6 +6408,106 @@ async function runDeployedScript(
 		},
 		ctx
 	)
+}
+
+/** Shows the approval step on a card and waits for the user. A string is what the model reads
+ * when nothing is to be sent: the step could not be read, or the user dismissed the card. */
+async function approvalCard(
+	parsed: z.infer<typeof approveRunSchema>,
+	workspace: string,
+	toolId: string,
+	toolCallbacks: ToolCallbacks
+): Promise<string | { sent: z.infer<typeof approveRunSchema>; display: ApprovalRequestDisplay }> {
+	let info: Awaited<ReturnType<typeof JobService.getApprovalInfo>>
+	try {
+		info = await JobService.getApprovalInfo({ workspace, jobId: parsed.id })
+	} catch (e: any) {
+		const error = `Run ${parsed.id} is not waiting on an approval you can give: ${e?.body ?? e?.message ?? e}`
+		toolCallbacks.setToolStatus(toolId, {
+			content: `Could not read the approval of run ${parsed.id}`,
+			error,
+			isLoading: false
+		})
+		return error
+	}
+	if (!info.can_approve) {
+		const error = `You cannot approve run ${parsed.id}.`
+		toolCallbacks.setToolStatus(toolId, { content: error, error, isLoading: false })
+		return error
+	}
+	// The approval page's reading of the form: a flow step nests it under `schema`, a
+	// workflow-as-code step gives the fields map alone.
+	const raw = ((info.form_schema as any)?.schema ?? info.form_schema ?? {}) as Record<string, any>
+	const form =
+		Object.keys(raw).length === 0
+			? undefined
+			: 'properties' in raw
+				? raw
+				: { properties: raw, order: Object.keys(raw) }
+	const job = await JobService.getJob({ workspace, id: parsed.id, noCode: true, noLogs: true })
+		.then((j) => j.script_path ?? undefined)
+		.catch(() => undefined)
+	const display: ApprovalRequestDisplay = {
+		workspace,
+		jobId: parsed.id,
+		flowPath: job,
+		description: info.description ?? undefined,
+		schema: form
+			? (mergeSchema(form, ((info as any).enums as Record<string, any>) ?? {}) as any)
+			: undefined,
+		args: {
+			...(((info as any).default_args as Record<string, any>) ?? {}),
+			...(parsed.payload ?? {})
+		},
+		proposed: parsed.approved === false ? 'deny' : 'approve',
+		reason: parsed.reason
+	}
+	toolCallbacks.setToolStatus(toolId, {
+		content: `Waiting for you to answer the approval of run ${parsed.id}`,
+		approvalRequest: display,
+		isLoading: true
+	})
+	const answer = await toolCallbacks.requestApproval!(toolId, display)
+	if (!answer) {
+		toolCallbacks.setToolStatus(toolId, {
+			content: `Approval of run ${parsed.id} dismissed`,
+			approvalRequest: { ...display, schema: undefined, canceled: true },
+			isLoading: false,
+			error: 'Dismissed by user',
+			declinedByUser: true
+		})
+		return `The user dismissed the approval card: run ${parsed.id} was neither approved nor denied.`
+	}
+	// The card is this call's confirmation, so processToolCall's gate never sees the answer, and
+	// plan mode can be switched on while the card waits.
+	if (toolCallbacks.isPlanModeActive?.()) {
+		toolCallbacks.onToolBlockedByPlanMode?.()
+		toolCallbacks.setToolStatus(toolId, {
+			content: PLAN_MODE_MESSAGES.blockedLabel,
+			approvalRequest: { ...display, schema: undefined, canceled: true },
+			isLoading: false,
+			isStreamingArguments: false,
+			error: PLAN_MODE_MESSAGES.blockedResult,
+			blockedByPlanMode: true
+		})
+		return PLAN_MODE_MESSAGES.blockedResult
+	}
+	const settled: ApprovalRequestDisplay = {
+		...display,
+		schema: undefined,
+		args: answer.approved ? answer.payload : {},
+		answered: { approved: answer.approved }
+	}
+	toolCallbacks.setToolStatus(toolId, { approvalRequest: settled, parameters: answer })
+	return {
+		sent: {
+			id: parsed.id,
+			approved: answer.approved,
+			payload: answer.approved ? answer.payload : undefined,
+			reason: answer.reason
+		},
+		display: settled
+	}
 }
 
 async function runDeployedFlow(

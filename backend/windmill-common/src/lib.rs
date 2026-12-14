@@ -23,6 +23,7 @@ use tokio::{spawn, sync::broadcast};
 
 use ee_oss::CriticalErrorChannel;
 use error::Error;
+use pg_params::typed;
 use scripts::ScriptLang;
 use sqlx::{Acquire, Postgres};
 
@@ -119,6 +120,7 @@ pub mod otel_oss;
 pub mod partition_ee;
 pub mod partition_oss;
 pub mod per_minute_counter;
+pub mod pg_params;
 #[cfg(feature = "private")]
 pub use partition_ee as partition;
 #[cfg(not(feature = "private"))]
@@ -163,6 +165,7 @@ pub mod tz;
 pub mod user_drafts;
 pub mod usernames;
 pub mod users;
+pub mod child_process;
 pub mod utils;
 pub mod variables;
 pub mod wac;
@@ -183,10 +186,14 @@ pub const DEFAULT_SERVICE_LOG_RETENTION_SECS: i64 = 60 * 60 * 24 * 14; // 2 week
 pub const DEFAULT_OTEL_TRACES_RETENTION_SECS: i64 = 60 * 60 * 24 * 7; // 1 week retention period for HTTP request spans
 pub const DEFAULT_AI_SHARED_ARTIFACT_RETENTION_SECS: i64 = 60 * 60 * 24 * 30;
 pub const WM_DEPLOYERS_GROUP: &str = "wm_deployers";
+/// Cached results are stored as `cache` resources under `g/<RESULT_CACHE_GROUP>/`.
+pub const RESULT_CACHE_GROUP: &str = "results";
 /// Groups Windmill defines and grants permissions to, some created lazily (`ON CONFLICT DO
-/// NOTHING`); a member who created one first would inherit those grants.
+/// NOTHING`), or whose `g/<name>/` namespace it writes into; a member who created one first would
+/// inherit those grants.
 pub const RESERVED_GROUP_NAMES: &[&str] = &[
     WM_DEPLOYERS_GROUP,
+    RESULT_CACHE_GROUP,
     "error_handler",
     "success_handler",
     "variable_expiration_handler",
@@ -196,14 +203,15 @@ pub const RESERVED_GROUP_NAMES: &[&str] = &[
 ];
 
 /// Folders Windmill creates or writes into by name (`f/slack_bot/bot_token`, the global Teams
-/// tokens, app themes, groups and custom components). Their owners can write everything Windmill
-/// keeps there, so only an admin may create one.
+/// tokens, app themes, groups and custom components, the managed ducklake maintenance schedules).
+/// Their owners can write everything Windmill keeps there, so only an admin may create one.
 pub const RESERVED_FOLDER_NAMES: &[&str] = &[
     "slack_bot",
     "teams_bot",
     "app_themes",
     "app_groups",
     "app_custom",
+    "ducklake_maintenance",
 ];
 
 /// A century. Every consumer has to survive `now - retention`, and the ceilings are much lower
@@ -2227,7 +2235,7 @@ pub(crate) async fn provision_extensions(
         .await
         .map_err(|e| err("Preparing", e))?;
     let foreign: Vec<String> = client
-        .query(
+        .query_typed(
             "SELECT DISTINCT pg_get_userbyid(o.owner)::text FROM (
                  SELECT relowner AS owner FROM pg_class UNION ALL
                  SELECT proowner FROM pg_proc UNION ALL
@@ -2263,7 +2271,7 @@ pub(crate) async fn provision_extensions(
     // Only a schema made here is handed over: one the database already has, `public` and
     // `pg_catalog` among them, keeps its owner.
     let existing: std::collections::BTreeSet<String> = client
-        .query("SELECT nspname::text FROM pg_namespace", &[])
+        .query_typed("SELECT nspname::text FROM pg_namespace", &[])
         .await
         .map_err(|e| err("Checking", e))?
         .iter()
@@ -2296,11 +2304,11 @@ pub(crate) async fn provision_extensions(
     let wrappers: Vec<&String> = extensions.iter().flat_map(|e| &e.wrappers).collect();
     if !wrappers.is_empty() {
         let lacking: Vec<String> = client
-            .query(
+            .query_typed(
                 "SELECT fdwname::text FROM pg_foreign_data_wrapper
                  WHERE fdwname = ANY($1)
                    AND NOT has_foreign_data_wrapper_privilege('custom_instance_user', oid, 'USAGE')",
-                &[&wrappers],
+                &[typed(&wrappers)],
             )
             .await
             .map_err(|e| err("Checking", e))?
@@ -2326,12 +2334,12 @@ pub(crate) async fn provision_extensions(
             continue;
         };
         let statement: Option<String> = client
-            .query_opt(
+            .query_typed_opt(
                 "SELECT format('COMMENT ON SCHEMA %I IS %L', $1::text, $2::text)
                  FROM pg_namespace
                  WHERE nspname = $1::text
                    AND obj_description(oid, 'pg_namespace') IS DISTINCT FROM $2::text",
-                &[&extension.schema, comment],
+                &[typed(&extension.schema), typed(comment)],
             )
             .await
             .map_err(|e| err("Checking", e))?

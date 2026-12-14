@@ -292,7 +292,7 @@ export function prepareScriptSystemMessage(
 
 	// If there's a custom prompt, append it to the system prompt
 	if (customPrompt?.trim()) {
-		content = `${content}\n\nUSER GIVEN INSTRUCTIONS:\n${customPrompt.trim()}`
+		content = `${content}\n\n${customPrompt.trim()}`
 	}
 
 	return {

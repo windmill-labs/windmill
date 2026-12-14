@@ -890,6 +890,7 @@ pub async fn handle_ai_agent_job(
             job,
             conn,
             0,
+            &windmill_common::workspaces::InterpolationBudget::new(),
         )
         .await?;
         let mut brain = match brain {
@@ -1019,6 +1020,16 @@ pub async fn handle_ai_agent_job(
                         resource_path: mcp_config.resource_path.clone(),
                         include_tools: Some(mcp_config.include_tools.clone()),
                         exclude_tools: Some(mcp_config.exclude_tools.clone()),
+                        // Read from the step's own args even for a linked agent, whose brain is
+                        // the agent's: the run passes the resource, the agent never holds it.
+                        passed: mcp_config.input.as_ref().map(|input| {
+                            (
+                                input.clone(),
+                                local_args
+                                    .get(input)
+                                    .and_then(|v| serde_json::from_str(v.get()).ok()),
+                            )
+                        }),
                     });
                 }
 
@@ -2717,10 +2728,7 @@ pub async fn run_agent(
                             Err(e) => {
                                 let status = resp.status();
                                 let headers = resp.headers().clone();
-                                let text = resp
-                                    .text()
-                                    .await
-                                    .unwrap_or_else(|_| "<failed to read body>".to_string());
+                                let text = windmill_ai::retry::read_error_body(resp).await;
 
                                 // Common error patterns: 400 Bad Request with mentions of stream_options or include_usage
                                 let rejects_usage_tracking = include_usage
@@ -4026,6 +4034,8 @@ mod tests {
                     resource_path: "u/test/mcp".to_string(),
                     include_tools: vec![],
                     exclude_tools: vec![],
+                    input: None,
+                    provider: None,
                 }),
             },
         ];
@@ -4096,6 +4106,8 @@ mod tests {
                     resource_path: path.to_string(),
                     include_tools: vec![],
                     exclude_tools: vec![],
+                    input: None,
+                    provider: None,
                 }),
             }
         }
