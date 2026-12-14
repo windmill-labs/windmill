@@ -139,7 +139,12 @@ export function createApiTools(
 
 						// Check if this is a path parameter
 						if (url.includes(`{${key}}`)) {
-							url = url.replace(`{${key}}`, encodeURIComponent(String(value)))
+							// Encoding keeps `.` and `..`, which the URL would resolve as segments.
+							const segment = String(value)
+							if (segment === '.' || segment === '..') {
+								throw new Error(`Invalid value for path parameter ${key}: ${segment}`)
+							}
+							url = url.replace(`{${key}}`, encodeURIComponent(segment))
 						} else {
 							// Assume it's a query parameter
 							queryParams[key] = String(value)

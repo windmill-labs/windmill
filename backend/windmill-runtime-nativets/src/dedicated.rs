@@ -111,8 +111,14 @@ impl PrewarmedIsolate {
                 let exec_result = tokio::select! {
                     r = execute_main(&mut js_runtime, entrypoint.as_deref(), false, None) => r,
                     _ = memory_limit_rx.recv() => {
-                        Err(ExecuteError::Script("Memory limit reached, killing isolate".to_string()))
+                        Err(ExecuteError::Script(crate::MEMORY_LIMIT_MSG.to_string()))
                     }
+                };
+                let exec_result = match exec_result {
+                    Err(_) if memory_limit_rx.try_recv().is_ok() => {
+                        Err(ExecuteError::Script(crate::MEMORY_LIMIT_MSG.to_string()))
+                    }
+                    r => r,
                 };
 
                 let result = match exec_result {

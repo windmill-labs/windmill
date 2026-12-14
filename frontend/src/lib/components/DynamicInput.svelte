@@ -22,7 +22,8 @@
 	import { safeSelectItems } from './select/utils.svelte'
 	import Tooltip from './Tooltip.svelte'
 	import { Loader2 } from 'lucide-svelte'
-	import { type DynamicInput } from '$lib/utils'
+	import { canWrite, type DynamicInput } from '$lib/utils'
+	import { userStore, workspaceStore } from '$lib/stores'
 	import { deepEqual } from 'fast-equals'
 	import { untrack } from 'svelte'
 	import { getHelperEntrypointArgs } from '$lib/infer'
@@ -112,14 +113,20 @@
 
 	let neverLoaded = $state(true)
 
-	// Inline helper code comes from the editor, whose content can be seeded from a link: running it
-	// as soon as the form mounts would execute code the viewer never chose to run. Wait for the
-	// dropdown to be opened before loading; deployed helpers keep loading eagerly.
+	// Loading the options runs the helper as the viewer. Inline helper code comes from the editor,
+	// whose content can be seeded from a link, and a deployed helper is its author's code: run either
+	// only once the viewer opens the dropdown, unless the viewer could write the deployed helper
+	// themselves. `extra_perms` are not read, so a helper writable only through a share loads on open.
 	let openedOnce = $state(false)
 	$effect(() => {
 		if (open) openedOnce = true
 	})
-	let canLoad = $derived(helperScript?.source !== 'inline' || open || openedOnce)
+	let viewerWritesHelper = $derived(
+		helperScript?.source === 'deployed' &&
+			(workspace === undefined || workspace === $workspaceStore) &&
+			canWrite(helperScript.path, {}, $userStore)
+	)
+	let canLoad = $derived(viewerWritesHelper || open || openedOnce)
 
 	$effect(() => {
 		if (_items.value && value !== undefined && isSelect) {

@@ -15,8 +15,7 @@ static IP_RATE_LIMIT: LazyLock<PerMinuteCounter<String>> = LazyLock::new(PerMinu
 static ACCOUNT_RATE_LIMIT: LazyLock<PerMinuteCounter<String>> =
     LazyLock::new(PerMinuteCounter::new);
 
-static GLOBAL_COUNT: AtomicI32 = AtomicI32::new(0);
-static GLOBAL_MINUTE: AtomicI64 = AtomicI64::new(0);
+static GLOBAL: GlobalCounter = GlobalCounter::new();
 
 static PER_IP_LIMIT: LazyLock<u32> = LazyLock::new(|| {
     std::env::var("LOGIN_RATE_LIMIT_PER_IP")
@@ -60,53 +59,92 @@ fn too_many_attempts() -> Error {
     )
 }
 
-/// Called BEFORE authentication. Checks and increments global + per-IP counters.
-/// The global counter counts all login attempts (not just failures), so it acts as
-/// a general throttle on login traffic per server instance.
+/// Called BEFORE authentication. Checks the per-IP and per-account limits, then counts
+/// the attempt against the global limit. The global counter counts every attempt that
+/// passes the narrower limits (not just failures), so it acts as a general throttle on
+/// login traffic per server instance; an attempt refused for its own address or account
+/// does not use it up.
 /// Per-IP is only active on CLOUD_HOSTED or when LOGIN_RATE_LIMIT_PER_IP is explicitly set.
 pub fn check_and_increment_login_attempt(
     client_ip: Option<std::net::IpAddr>,
     email: &str,
 ) -> Result<()> {
-    // Global limit: always on, uses atomics (single key, no need for a map)
-    check_and_increment_global()?;
+    let limits = Limits {
+        per_ip: (*CLOUD_HOSTED || *PER_IP_LIMIT_EXPLICIT).then_some(*PER_IP_LIMIT),
+        per_account: (*CLOUD_HOSTED || *PER_ACCOUNT_LIMIT_EXPLICIT).then_some(*PER_ACCOUNT_LIMIT),
+        global: *GLOBAL_LIMIT,
+    };
+    check_attempt(
+        &limits,
+        &IP_RATE_LIMIT,
+        &ACCOUNT_RATE_LIMIT,
+        &GLOBAL,
+        Utc::now().timestamp() / 60,
+        client_ip,
+        email,
+    )
+}
 
-    // Per-IP limit: CLOUD_HOSTED or explicit opt-in
-    if *CLOUD_HOSTED || *PER_IP_LIMIT_EXPLICIT {
-        if let Some(ip) = client_ip {
-            if !IP_RATE_LIMIT.try_increment(ip.to_string(), *PER_IP_LIMIT) {
-                return Err(too_many_attempts());
-            }
-        }
-    }
+struct Limits {
+    per_ip: Option<u32>,
+    per_account: Option<u32>,
+    global: i32,
+}
 
-    // Per-account check (read-only, does not increment — failures are recorded separately)
-    if *CLOUD_HOSTED || *PER_ACCOUNT_LIMIT_EXPLICIT {
-        if ACCOUNT_RATE_LIMIT.count(email) >= *PER_ACCOUNT_LIMIT {
+fn check_attempt(
+    limits: &Limits,
+    ip_counter: &PerMinuteCounter<String>,
+    account_counter: &PerMinuteCounter<String>,
+    global: &GlobalCounter,
+    current_minute: i64,
+    client_ip: Option<std::net::IpAddr>,
+    email: &str,
+) -> Result<()> {
+    if let (Some(limit), Some(ip)) = (limits.per_ip, client_ip) {
+        if !ip_counter.try_increment(ip.to_string(), limit) {
             return Err(too_many_attempts());
         }
     }
 
-    Ok(())
+    // Read-only: failures are recorded separately.
+    if let Some(limit) = limits.per_account {
+        if account_counter.count(email) >= limit {
+            return Err(too_many_attempts());
+        }
+    }
+
+    global.check_and_increment(limits.global, current_minute)
 }
 
-fn check_and_increment_global() -> Result<()> {
-    let current_minute = Utc::now().timestamp() / 60;
-    let stored_minute = GLOBAL_MINUTE.load(Ordering::Relaxed);
-    if stored_minute != current_minute {
-        // Minute rolled over — reset. Race here is benign: worst case two threads
-        // both reset, and we lose a few counts at the boundary.
-        GLOBAL_MINUTE.store(current_minute, Ordering::Relaxed);
-        GLOBAL_COUNT.store(1, Ordering::Relaxed);
-        return Ok(());
+/// Login attempts in the current minute on this server. A single key, so atomics
+/// rather than a map.
+struct GlobalCounter {
+    count: AtomicI32,
+    minute: AtomicI64,
+}
+
+impl GlobalCounter {
+    const fn new() -> Self {
+        Self { count: AtomicI32::new(0), minute: AtomicI64::new(0) }
     }
 
-    let count = GLOBAL_COUNT.fetch_add(1, Ordering::Relaxed);
-    if count >= *GLOBAL_LIMIT {
-        return Err(too_many_attempts());
-    }
+    fn check_and_increment(&self, limit: i32, current_minute: i64) -> Result<()> {
+        let stored_minute = self.minute.load(Ordering::Relaxed);
+        if stored_minute != current_minute {
+            // Minute rolled over — reset. Race here is benign: worst case two threads
+            // both reset, and we lose a few counts at the boundary.
+            self.minute.store(current_minute, Ordering::Relaxed);
+            self.count.store(1, Ordering::Relaxed);
+            return Ok(());
+        }
 
-    Ok(())
+        let count = self.count.fetch_add(1, Ordering::Relaxed);
+        if count >= limit {
+            return Err(too_many_attempts());
+        }
+
+        Ok(())
+    }
 }
 
 /// Called AFTER authentication failure. Records per-account failure.
@@ -114,5 +152,43 @@ fn check_and_increment_global() -> Result<()> {
 pub fn record_login_failure(email: &str) {
     if *CLOUD_HOSTED || *PER_ACCOUNT_LIMIT_EXPLICIT {
         ACCOUNT_RATE_LIMIT.increment(email.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_past_its_limit_leaves_the_global_count_unchanged() {
+        let limits = Limits { per_ip: Some(3), per_account: None, global: 100 };
+        let ips = PerMinuteCounter::new();
+        let accounts = PerMinuteCounter::new();
+        let global = GlobalCounter::new();
+        let first: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        let second: std::net::IpAddr = "10.0.0.2".parse().unwrap();
+        let attempt = |ip| {
+            check_attempt(
+                &limits,
+                &ips,
+                &accounts,
+                &global,
+                7,
+                Some(ip),
+                "a@example.com",
+            )
+        };
+
+        for _ in 0..3 {
+            attempt(first).unwrap();
+        }
+        let counted = global.count.load(Ordering::Relaxed);
+        assert_eq!(counted, 3);
+        for _ in 0..50 {
+            assert!(attempt(first).is_err());
+        }
+        assert_eq!(global.count.load(Ordering::Relaxed), counted);
+        attempt(second).unwrap();
+        assert_eq!(global.count.load(Ordering::Relaxed), counted + 1);
     }
 }

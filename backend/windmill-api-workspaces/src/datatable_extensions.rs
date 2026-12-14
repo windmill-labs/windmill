@@ -21,6 +21,7 @@ use std::collections::BTreeSet;
 use std::io::Write;
 
 use windmill_common::error::{pg_error_message, Error, Result};
+use windmill_common::pg_params::typed;
 use windmill_common::{DatabaseExtension, PgDatabase, DB};
 
 use crate::workspaces::{
@@ -55,6 +56,8 @@ pub(crate) struct ExtensionPlan {
     plain_hypertables: Vec<String>,
     /// Continuous aggregates and the views built on them, quoted: the copy goes without them.
     left_out_views: Vec<String>,
+    /// User mappings whose options the source's login cannot read, as `server for role`.
+    unreadable_user_mappings: Vec<String>,
 }
 
 fn quote_ident(name: &str) -> String {
@@ -95,7 +98,7 @@ async fn read_plan(
     // An extension's schema is dumped unless it is Postgres's own, `public`, which every database
     // already has, or one an extension created as part of itself.
     let rows = client
-        .query(
+        .query_typed(
             "SELECT e.extname::text, n.nspname::text,
                     n.nspname NOT IN ('public', 'pg_catalog') AND NOT EXISTS (
                         SELECT 1 FROM pg_depend d
@@ -139,6 +142,7 @@ async fn read_plan(
         });
     }
     plan.extension_schemas = extension_schemas.into_iter().collect();
+    plan.unreadable_user_mappings = read_unreadable_user_mappings(client, dbname).await?;
 
     if !schema_only {
         read_schema_only_tables(client, dbname, schema_only_tables, &mut plan).await?;
@@ -152,6 +156,28 @@ async fn read_plan(
     Ok(plan)
 }
 
+/// Postgres shows a user mapping's options, its password among them, only to the mapped role or,
+/// for `PUBLIC`, to the server's users, so `pg_dump` writes any other mapping without them and the
+/// copy's foreign tables fail at first use. A mapping made without options reads the same.
+async fn read_unreadable_user_mappings(
+    client: &tokio_postgres::Client,
+    dbname: &str,
+) -> Result<Vec<String>> {
+    Ok(client
+        .query_typed(
+            "SELECT format('%s for %s', srvname, usename)
+             FROM pg_user_mappings
+             WHERE umoptions IS NULL
+             ORDER BY 1",
+            &[],
+        )
+        .await
+        .map_err(source_err(dbname))?
+        .iter()
+        .map(|row| row.get(0))
+        .collect())
+}
+
 /// Refuse a copy with data of a database whose extensions' configuration tables hold rows of its
 /// users, such as PostGIS's custom spatial references: leaving the extensions out of the dump
 /// leaves those rows out too, and the copy's role could not write them anyway. TimescaleDB's always
@@ -160,14 +186,14 @@ async fn read_plan(
 async fn refuse_extension_rows(client: &tokio_postgres::Client, dbname: &str) -> Result<()> {
     // `extcondition` is the filter pg_dump applies to pick the rows that are the user's.
     let tables = client
-        .query(
+        .query_typed(
             "SELECT e.extname::text, c.oid::regclass::text, COALESCE(e.extcondition[i], '')
              FROM pg_extension e
              CROSS JOIN LATERAL generate_subscripts(e.extconfig, 1) AS i
              JOIN pg_class c ON c.oid = e.extconfig[i]
              WHERE c.relkind = 'r' AND e.extname <> $1
              ORDER BY 1, 2",
-            &[&TIMESCALEDB],
+            &[typed(&TIMESCALEDB)],
         )
         .await
         .map_err(source_err(dbname))?;
@@ -176,7 +202,7 @@ async fn refuse_extension_rows(client: &tokio_postgres::Client, dbname: &str) ->
         let (extension, relation, condition): (String, String, String) =
             (table.get(0), table.get(1), table.get(2));
         let has_rows: bool = client
-            .query_one(
+            .query_typed_one(
                 &format!("SELECT EXISTS (SELECT 1 FROM {relation} {condition})"),
                 &[],
             )
@@ -211,7 +237,7 @@ async fn match_patterns(
     // `_wm_migrations` never matches: in a copy with data its rows are what tells the copy which
     // migrations its schema already has. Nor does an extension's own table, whose rows are its.
     let rows = client
-        .query(
+        .query_typed(
             "SELECT p.i, n.nspname::text, c.relname::text, c.oid
              FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS p(schema_like, name_like, i)
              LEFT JOIN (pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace)
@@ -224,7 +250,7 @@ async fn match_patterns(
                                 AND x.deptype = 'e')
               AND n.nspname LIKE p.schema_like AND c.relname LIKE p.name_like
              ORDER BY 1, 2, 3",
-            &[&schemas, &names, &TIMESCALEDB_INTERNAL],
+            &[typed(&schemas), typed(&names), typed(&TIMESCALEDB_INTERNAL)],
         )
         .await
         .map_err(source_err(dbname))?;
@@ -269,7 +295,7 @@ async fn read_schema_only_tables(
     // its rows cannot reference one copied without. The partitions and chunks of a matched table
     // are copied without rows too.
     let references: Vec<String> = client
-        .query(
+        .query_typed(
             "WITH RECURSIVE emptied(oid) AS (
                  SELECT unnest($1::oid[])
                  UNION
@@ -287,7 +313,7 @@ async fn read_schema_only_tables(
                    SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                    WHERE n.nspname = $2)
              ORDER BY 1",
-            &[&oids, &TIMESCALEDB_INTERNAL],
+            &[typed(&oids), typed(&TIMESCALEDB_INTERNAL)],
         )
         .await
         .map_err(source_err(dbname))?
@@ -320,7 +346,7 @@ async fn list_hypertables(
     dbname: &str,
 ) -> Result<Vec<Hypertable>> {
     Ok(client
-        .query(
+        .query_typed(
             "SELECT h.id, h.schema_name::text, h.table_name::text,
                     h.associated_schema_name::text, h.associated_table_prefix::text,
                     NOT EXISTS (SELECT 1 FROM _timescaledb_catalog.continuous_agg a
@@ -386,14 +412,14 @@ async fn read_hypertables(
         )));
     }
     let triggers = client
-        .query(
+        .query_typed(
             "SELECT 'pg_trigger'::regclass::oid, t.oid
              FROM pg_trigger t
              JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = t.tgfoid
                              AND d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e'
              JOIN pg_extension e ON e.oid = d.refobjid AND e.extname = $1
              WHERE NOT t.tgisinternal",
-            &[&TIMESCALEDB],
+            &[typed(&TIMESCALEDB)],
         )
         .await
         .map_err(source_err(dbname))?;
@@ -401,7 +427,7 @@ async fn read_hypertables(
         .extend(triggers.iter().map(|row| (row.get(0), row.get(1))));
 
     let left_out = client
-        .query(
+        .query_typed(
             "WITH RECURSIVE dependent(oid) AS (
                  SELECT format('%I.%I', view_schema, view_name)::regclass::oid
                  FROM timescaledb_information.continuous_aggregates
@@ -437,7 +463,7 @@ async fn read_hypertables(
     // and fail to replay without them.
     let oids: Vec<u32> = left_out.iter().map(|row| row.get(2)).collect();
     let dependents: Vec<String> = client
-        .query(
+        .query_typed(
             "SELECT DISTINCT pg_describe_object(d.classid, d.objid, d.objsubid)
              FROM pg_depend d
              WHERE d.deptype = 'n'
@@ -447,7 +473,7 @@ async fn read_hypertables(
                AND NOT (d.classid = 'pg_rewrite'::regclass AND EXISTS (
                    SELECT 1 FROM pg_rewrite r WHERE r.oid = d.objid AND r.ev_class = ANY($1)))
              ORDER BY 1",
-            &[&oids],
+            &[typed(&oids)],
         )
         .await
         .map_err(source_err(dbname))?
@@ -482,6 +508,13 @@ impl ExtensionPlan {
             warnings.push(format!(
                 "Copied as plain empty tables, without TimescaleDB's partitioning: {}",
                 self.plain_hypertables.join(", ")
+            ));
+        }
+        if !self.unreadable_user_mappings.is_empty() {
+            warnings.push(format!(
+                "User mappings copied without their options, password included, which only the \
+                 mapped role can read: {}. Set them again in the copy",
+                self.unreadable_user_mappings.join(", ")
             ));
         }
         if !self.unmatched_patterns.is_empty() {
@@ -677,12 +710,12 @@ impl ExtensionPlan {
                 continue;
             };
             let statement: Option<String> = client
-                .query_opt(
+                .query_typed_opt(
                     "SELECT format('COMMENT ON SCHEMA %I IS %L', $1::text, $2::text)
                      FROM pg_namespace
                      WHERE nspname = $1::text
                        AND obj_description(oid, 'pg_namespace') IS DISTINCT FROM $2::text",
-                    &[&extension.schema, comment],
+                    &[typed(&extension.schema), typed(comment)],
                 )
                 .await
                 .map_err(target_err)?
@@ -703,7 +736,7 @@ impl ExtensionPlan {
         }
         // Creating an extension the database has would still need the rights to.
         let present: BTreeSet<String> = client
-            .query("SELECT extname::text FROM pg_extension", &[])
+            .query_typed("SELECT extname::text FROM pg_extension", &[])
             .await
             .map_err(target_err)?
             .iter()
@@ -738,11 +771,11 @@ impl ExtensionPlan {
             return Ok(());
         }
         let denied: Vec<String> = client
-            .query(
+            .query_typed(
                 "SELECT fdwname::text FROM pg_foreign_data_wrapper
                  WHERE fdwname = ANY($1) AND NOT has_foreign_data_wrapper_privilege(oid, 'USAGE')
                  ORDER BY 1",
-                &[&wrappers],
+                &[typed(&wrappers)],
             )
             .await
             .map_err(target_err)?

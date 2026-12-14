@@ -90,6 +90,11 @@ vi.mock('$lib/gen', async () => {
 			runFlowPreview: vi.fn(async () => 'job-flow-preview'),
 			runFlowByPath: vi.fn(async () => 'job-flow-by-path'),
 			runScriptByPath: vi.fn(async () => 'job-script-by-path'),
+			getApprovalInfo: vi.fn(async () => ({
+				can_approve: true,
+				form_schema: { schema: { properties: { budget: { type: 'number' } } } },
+				default_args: { budget: 5 }
+			})),
 			getJob: vi.fn(async () => ({
 				type: 'CompletedJob',
 				id: 'job-123',
@@ -2916,6 +2921,27 @@ describe('global AI tools', () => {
 		expect(result).toContain('plan mode is active')
 	})
 
+	// The approval card is its own confirmation too, so the same switch must stop the answer.
+	it('approve_run sends nothing when plan mode is entered while the approval card is open', async () => {
+		stubSessionTools(() => 'approved')
+		let planning = false
+		const result = await callGlobalTool(
+			'approve_run',
+			{ id: 'job-waiting' },
+			{
+				...toolCallbacks,
+				isPlanModeActive: () => planning,
+				requestApproval: async (_toolId, request) => {
+					planning = true
+					return { approved: true, payload: request.args }
+				}
+			}
+		)
+
+		expect(AiService.callAiSessionTool).not.toHaveBeenCalled()
+		expect(result).toContain('plan mode is active')
+	})
+
 	// A form that reaches the screen mints a proposed secret on mount, which the gate after
 	// the user answers is too late to unmake — so plan mode arriving during the fetch counts.
 	it('run_script opens no form when plan mode is entered during the schema fetch', async () => {
@@ -4407,9 +4433,14 @@ describe('item settings tools', () => {
 		const tool = getGlobalTool('set_app_access')
 		expect(tool.requiresConfirmation).toBe(true)
 		expect(tool.requires).toEqual(['deploy', 'manage_apps'])
-		stubSessionTools(({ name }) =>
-			JSON.stringify({ success: true, message: `${name}: changed` })
-		)
+		// Auto-accept never answers an approval, nor opening an app beyond the workspace's members.
+		expect(getGlobalTool('approve_run').confirmsInEveryPosture).toBe(true)
+		expect(getGlobalTool('approve_run').bypassedByAutoAccept).toBeFalsy()
+		const everyPosture = tool.confirmsInEveryPosture as (args: object) => boolean
+		expect(everyPosture({ path: 'u/admin/app', access: 'anonymous' })).toBe(true)
+		expect(everyPosture({ path: 'u/admin/app', access: 'guest' })).toBe(true)
+		expect(everyPosture({ path: 'u/admin/app', access: 'publisher' })).toBe(false)
+		stubSessionTools(({ name }) => JSON.stringify({ success: true, message: `${name}: changed` }))
 		const result = await callGlobalTool('set_app_access', {
 			path: 'u/admin/app',
 			access: 'anonymous'

@@ -285,6 +285,7 @@
 
 	<MeltButton
 		aiId={`trigger-button-${type}`}
+		aiNavigation
 		aiDescription={`Trigger button for ${type}`}
 		class={twMerge(
 			'hover:bg-surface-hover rounded-md text-xs relative center-center cursor-pointer border border-border-light',

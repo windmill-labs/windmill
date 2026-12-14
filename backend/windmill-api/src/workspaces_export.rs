@@ -577,6 +577,123 @@ struct SettingsRow {
     slack_command_script: Option<String>,
 }
 
+/// The kinds a git sync job's export may include: those of its repository's git
+/// sync settings on the server, whatever the job's checkout (its `wmill.yaml`)
+/// asks for. `None` when the caller is not a git sync job.
+async fn git_sync_job_include_types(
+    db: &DB,
+    w_id: &str,
+    job_id: uuid::Uuid,
+) -> Result<Option<Vec<windmill_common::workspaces::ObjectType>>> {
+    let job: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT kind::text, args->>'repo_url_resource_path' FROM v2_job \
+         WHERE id = $1 AND workspace_id = $2",
+    )
+    .bind(job_id)
+    .bind(w_id)
+    .fetch_optional(db)
+    .await?;
+    let Some(("deploymentcallback", Some(repo))) =
+        job.as_ref().map(|(k, r)| (k.as_str(), r.clone()))
+    else {
+        return Ok(None);
+    };
+    let git_sync: Option<Value> =
+        sqlx::query_scalar("SELECT git_sync FROM workspace_settings WHERE workspace_id = $1")
+            .bind(w_id)
+            .fetch_optional(db)
+            .await?
+            .flatten();
+    Ok(Some(
+        git_sync
+            .and_then(|v| {
+                serde_json::from_value::<windmill_common::workspaces::WorkspaceGitSyncSettings>(v)
+                    .ok()
+            })
+            .map(|settings| settings.repo_include_types(&repo))
+            .unwrap_or_default(),
+    ))
+}
+
+/// Narrows a git sync job's export to its repository's settings, and tells the
+/// job's log about each option it ignores, so a checkout asking for more keeps
+/// syncing what the settings allow.
+async fn narrow_git_sync_job_export(
+    db: &DB,
+    w_id: &str,
+    job_id: uuid::Uuid,
+    include_key: &mut Option<bool>,
+    include_users: &mut Option<bool>,
+    include_groups: &mut Option<bool>,
+    include_settings: &mut Option<bool>,
+    plain_secrets: &mut Option<bool>,
+) -> Result<()> {
+    use windmill_common::workspaces::ObjectType;
+    let Some(allowed) = git_sync_job_include_types(db, w_id, job_id).await? else {
+        return Ok(());
+    };
+    let mut ignored = vec![];
+    for (flag, ty, key, label) in [
+        (
+            include_key,
+            ObjectType::Key,
+            "includeKey",
+            "the workspace encryption key",
+        ),
+        (include_users, ObjectType::User, "includeUsers", "users"),
+        (include_groups, ObjectType::Group, "includeGroups", "groups"),
+        (
+            include_settings,
+            ObjectType::Settings,
+            "includeSettings",
+            "workspace settings",
+        ),
+    ] {
+        if flag.unwrap_or(false) && !allowed.contains(&ty) {
+            *flag = Some(false);
+            ignored.push(format!(
+                "Ignoring '{key}: true': this repository's git sync settings do not include \
+                 {label}. Add it to the repository's git sync settings in Windmill to sync it.\n"
+            ));
+        }
+    }
+    if plain_secrets.unwrap_or(false) {
+        *plain_secrets = Some(false);
+        ignored.push(
+            "Ignoring 'plainSecrets: true': git sync deployments write secrets encrypted. Run \
+             'wmill sync pull --plain-secrets' yourself to get them in plain text.\n"
+                .to_string(),
+        );
+    }
+    if ignored.is_empty() {
+        return Ok(());
+    }
+    // A sync can ask for the export more than once; say each line once.
+    let logged: String =
+        sqlx::query_scalar("SELECT coalesce(logs, '') FROM job_logs WHERE job_id = $1")
+            .bind(job_id)
+            .fetch_optional(db)
+            .await?
+            .unwrap_or_default();
+    ignored.retain(|line| !logged.contains(line.as_str()));
+    if ignored.is_empty() {
+        return Ok(());
+    }
+    let start = if logged.is_empty() || logged.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    windmill_queue::append_logs(
+        &job_id,
+        w_id,
+        format!("{start}{}", ignored.concat()),
+        &windmill_common::worker::Connection::Sql(db.clone()),
+    )
+    .await;
+    Ok(())
+}
+
 pub(crate) async fn tarball_workspace(
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
@@ -612,6 +729,23 @@ pub(crate) async fn tarball_workspace(
         skip_variables,
         skip_resources
     );
+
+    let (mut include_key, mut include_users, mut include_groups, mut include_settings) =
+        (include_key, include_users, include_groups, include_settings);
+    let mut plain_secrets = plain_secret.or(plain_secrets);
+    if let Some(job_id) = authed.job_id {
+        narrow_git_sync_job_export(
+            &db,
+            &w_id,
+            job_id,
+            &mut include_key,
+            &mut include_users,
+            &mut include_groups,
+            &mut include_settings,
+            &mut plain_secrets,
+        )
+        .await?;
+    }
 
     // The workspace key decrypts every secret offline, so it takes an admin *and* an
     // unscoped token. Checked before the item scopes below so that a scoped token
@@ -688,7 +822,7 @@ pub(crate) async fn tarball_workspace(
         Some(t) => Err(Error::BadRequest(format!("Invalid Archive Type {t}"))),
     }?;
 
-    let export_plain_secrets = plain_secret.or(plain_secrets).unwrap_or(false)
+    let export_plain_secrets = plain_secrets.unwrap_or(false)
         && !skip_secrets.unwrap_or(false)
         && !skip_variables.unwrap_or(false);
 
@@ -913,7 +1047,7 @@ pub(crate) async fn tarball_workspace(
     if !skip_resource_types.unwrap_or(false) {
         let resource_types = sqlx::query_as!(
             ResourceType,
-            "SELECT workspace_id, name, schema, description, created_by, edited_at, format_extension, is_fileset, display_name FROM resource_type WHERE workspace_id = $1",
+            "SELECT workspace_id, name, schema, description, created_by, edited_at, format_extension, is_fileset, display_name, deprecated FROM resource_type WHERE workspace_id = $1",
             &w_id
         )
         .fetch_all(&mut *tx)
@@ -983,7 +1117,7 @@ pub(crate) async fn tarball_workspace(
         let mc = build_crypt(&db, &w_id).await?;
 
         for mut var in variables {
-            if plain_secret.or(plain_secrets).unwrap_or(false)
+            if plain_secrets.unwrap_or(false)
                 && var.value.is_some()
                 && var.is_secret
                 && !var

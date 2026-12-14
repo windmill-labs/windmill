@@ -1344,18 +1344,20 @@ fn parse_npm_refused_fetch(
 /// env, including files redirected by `npm_config_userconfig` / `globalconfig`): `npm config
 /// ls` lists only those. A check that fails counts as set, so it never relaxes the policy.
 async fn npm_config_sets(key: &str, job_dir: &str, envs: &HashMap<String, String>) -> bool {
-    let output = Command::new(&*NPM_PATH)
-        .current_dir(job_dir)
+    let mut cmd = Command::new(&*NPM_PATH);
+    cmd.current_dir(job_dir)
         .env_clear()
         .envs(envs)
         // The config can set `json` or `long`: JSON output hides an explicit value from
         // `npm_config_ls_sets`, and `long` also lists npm's defaults.
-        .args(["config", "ls", "--json=false", "--long=false"])
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(std::time::Duration::from_secs(30), output).await {
-        Ok(Ok(o)) if o.status.success() => {
+        .args(["config", "ls", "--json=false", "--long=false"]);
+    let output = windmill_common::child_process::output_with_timeout(
+        cmd,
+        std::time::Duration::from_secs(30),
+    )
+    .await;
+    match output {
+        Ok(Some(o)) if o.status.success() => {
             npm_config_ls_sets(&String::from_utf8_lossy(&o.stdout), key)
         }
         _ => true,

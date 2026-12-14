@@ -115,6 +115,7 @@ pub fn workspaced_service(raw_app_body_limit: usize) -> Router {
         .route("/list_search", get(list_search_apps))
         .route("/get/p/{*path}", get(get_app))
         .route("/embed_token/p/{*path}", get(get_app_embed_token_for_path))
+        .route("/editor_trust/p/{*path}", get(get_app_editor_trust))
         .route("/preview_sdk_token", post(mint_preview_sdk_token))
         .route("/get/lite/{*path}", get(get_app_lite))
         .route("/icon/{*path}", get(get_app_icon))
@@ -989,7 +990,7 @@ async fn get_raw_app_data(
                 http::header::CONTENT_SECURITY_POLICY,
                 "sandbox allow-scripts allow-forms allow-popups \
                  allow-popups-to-escape-sandbox allow-downloads allow-modals \
-                 allow-top-navigation",
+                 allow-top-navigation-by-user-activation",
             );
         // When the public app page is embedded in a cross-origin-isolated page
         // (`wm_coep` opt-in, COEP `require-corp`), this nested wrapper document
@@ -1155,6 +1156,69 @@ fn raw_app_wrapper_html(secret: &str) -> String {
       });
     } catch (_) {}
   }
+
+  // A blob: worker restarts behind a prelude: location.origin reads as ours (MapLibre <6 drops
+  // messages from a "null" one) and relative importScripts resolve against our base. Chromium
+  // refuses a blob: module worker and a data: URL over 2MB, so only module workers go through
+  // data:. Mirrored in app-preview.html (windmill-code-ui-builder).
+  if (window.origin === 'null') (function () {
+    var Orig = window.Worker;
+    if (typeof Orig !== 'function') return;
+    var codeUrls = new WeakMap();
+    var loaded = 'wm-worker-loaded-' + Math.random().toString(36).slice(2);
+    var fixOrigin = 'try{Object.defineProperty(Object.getPrototypeOf(self.location),"origin",' +
+      '{configurable:true,get:function(){return ' + JSON.stringify(location.origin) + ';}});}catch(_){}\n';
+    function readBlob(url) {
+      var s;
+      try { s = url instanceof URL ? url.href : String(url); } catch (_) { return; }
+      if (s.slice(0, 5) !== 'blob:') return;
+      try {
+        var x = new XMLHttpRequest();
+        x.open('GET', s, false);
+        x.send();
+        return x.responseText;
+      } catch (_) {}
+    }
+    var Shim = class extends Orig {
+      constructor(url, opts) {
+        var code = readBlob(url);
+        if (code === undefined) { super(url, opts); return; }
+        if (opts && typeof opts === 'object' && opts.type === 'module') {
+          // A module is strict whatever comes first; only a hashbang must stay first.
+          super('data:text/javascript;charset=utf-8,' +
+            encodeURIComponent(fixOrigin + code.replace(/^#!/, '//')), opts);
+          return;
+        }
+        // The code runs untouched in a script of its own, so its directive prologue holds.
+        var codeUrl = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+        var preludeUrl = URL.createObjectURL(new Blob([fixOrigin +
+          '(function(b,c,l){var i=self.importScripts,p=self.postMessage;self.importScripts=function(){' +
+          'return i.apply(self,Array.prototype.map.call(arguments,function(u){return new URL(u,b).href;}));};' +
+          'try{i.call(self,c);}finally{p.call(self,l);}})(' + JSON.stringify(document.baseURI) + ',' +
+          JSON.stringify(codeUrl) + ',' + JSON.stringify(loaded) + ');'], { type: 'text/javascript' }));
+        super(preludeUrl, opts);
+        URL.revokeObjectURL(preludeUrl);
+        // Only the page can revoke the code's blob (Chromium and WebKit ignore a worker's revoke).
+        // Added before any listener of the app's, so the app never sees the signal.
+        codeUrls.set(this, codeUrl);
+        var w = this;
+        this.addEventListener('message', function onLoaded(e) {
+          if (e.data !== loaded) return;
+          e.stopImmediatePropagation();
+          w.removeEventListener('message', onLoaded);
+          URL.revokeObjectURL(codeUrl);
+          codeUrls.delete(w);
+        });
+      }
+      terminate() {
+        var c = codeUrls.get(this);
+        if (c) URL.revokeObjectURL(c);
+        return super.terminate();
+      }
+    };
+    try { Object.defineProperty(Shim, 'name', { value: 'Worker' }); } catch (_) {}
+    window.Worker = Shim;
+  })();
 
   // Keep the iframe hash in sync with the parent so app URLs stay shareable.
   function notifyParent() {
@@ -1417,6 +1481,7 @@ async fn get_app(
 async fn get_app_lite(
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
+    Extension(db): Extension<DB>,
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<AppWithLastVersion> {
     let path = path.to_path();
@@ -1438,7 +1503,11 @@ async fn get_app_lite(
 
     tx.commit().await?;
 
-    let app = not_found_if_none(app_o, "App", path)?;
+    let mut app = not_found_if_none(app_o, "App", path)?;
+    // The bundle of the version read here: fetched apart, it could be a later deploy's.
+    if app.raw_app {
+        app.bundle_secret = Some(compute_bundle_secret(&db, &w_id, &app.versions).await?);
+    }
     Ok(Json(app))
 }
 
@@ -1966,19 +2035,11 @@ pub async fn build_embed_token_response(
         || query.isolate
         || !viewer_gets_unsandboxed_render(db, w_id, opt_authed, viewer_token).await?;
     // An external JWT's issuer embeds the app it chose, so its viewers are not asked.
-    let trust_prompt = match opt_authed {
-        Some(authed) if !sandbox && !is_ext_jwt_bearer(viewer_token) => sqlx::query!(
-            "SELECT av.id, av.created_by FROM app a
-                    JOIN app_version av ON av.id = a.versions[array_upper(a.versions, 1)]
-                    WHERE a.workspace_id = $1 AND a.path = $2",
-            w_id,
-            app_path
-        )
-        .fetch_optional(db)
-        .await?
-        .filter(|v| v.created_by != authed.username)
-        .map(|v| TrustPrompt { version: v.id, deployed_by: v.created_by }),
-        _ => None,
+    let VersionTrust { version: trust_version, prompt: trust_prompt } = match opt_authed {
+        Some(authed) if !sandbox && !is_ext_jwt_bearer(viewer_token) => {
+            version_trust(db, w_id, app_path, authed, None, true).await?
+        }
+        _ => VersionTrust::default(),
     };
     // Only advertise scopes where a token could actually be minted, so the viewer
     // is never shown a permission prompt that can grant nothing: an anonymous
@@ -2059,6 +2120,7 @@ pub async fn build_embed_token_response(
         sdk_scopes,
         viewer_email,
         trust_prompt,
+        trust_version,
         icon,
         moved_to: None,
     })
@@ -2095,6 +2157,131 @@ async fn viewer_gets_unsandboxed_render(
     .fetch_one(db)
     .await?;
     Ok(trusted)
+}
+
+#[derive(Default)]
+struct VersionTrust {
+    /// The version the answer is about: what the caller may render on it, and nothing else.
+    version: Option<i64>,
+    prompt: Option<TrustPrompt>,
+}
+
+/// Whether `authed` is asked before `version` of `app_path` (its live version when `None`) runs
+/// with their session: not when they deployed it, nor when no such version exists.
+///
+/// On the cloud a version of an `unsandboxed` app attributed to them is asked about too: their
+/// name on it does not show they deployed it themselves (a job or token can run as them), and
+/// their session reaches every workspace of theirs. Without a `deployer_key` the answer holds for
+/// that version only.
+///
+/// `created_by` is a workspace username, which a later member can be given once its holder is
+/// removed. So the deployer is the enabled member who held that username when the version was
+/// deployed (their row predates it; a rename keeps the row), matched to the viewer by email.
+async fn version_trust(
+    db: &DB,
+    w_id: &str,
+    app_path: &str,
+    authed: &ApiAuthed,
+    version: Option<i64>,
+    unsandboxed: bool,
+) -> Result<VersionTrust> {
+    // The deployer is the account that held `created_by` when the version was deployed: a
+    // name reused since then, or a disabled account, never counts.
+    let row: Option<(i64, String, Option<String>, Option<String>, String)> = sqlx::query_as(
+        "SELECT av.id, av.created_by, u.email,
+                u.username || ':' || (extract(epoch FROM u.created_at) * 1000000)::bigint,
+                av.value::text
+            FROM app a
+            JOIN app_version av ON av.app_id = a.id
+                AND av.id = COALESCE($3, a.versions[array_upper(a.versions, 1)])
+            LEFT JOIN usr u ON u.workspace_id = a.workspace_id AND u.username = av.created_by
+                AND NOT u.disabled AND u.created_at <= av.created_at
+            WHERE a.workspace_id = $1 AND a.path = $2",
+    )
+    .bind(w_id)
+    .bind(app_path)
+    .bind(version)
+    .fetch_optional(db)
+    .await?;
+    Ok(match row {
+        None => VersionTrust::default(),
+        Some((version, deployed_by, deployer_email, deployer_key, value)) => VersionTrust {
+            version: Some(version),
+            prompt: {
+                let own = deployer_email.as_deref() == Some(authed.email.as_str());
+                (!own || (*CLOUD_HOSTED && unsandboxed)).then(|| TrustPrompt {
+                    version,
+                    deployed_by,
+                    deployer_key: if own { None } else { deployer_key },
+                    deployed_by_viewer: own,
+                    works_isolated: !may_need_main_origin(&value),
+                })
+            },
+        },
+    })
+}
+
+#[derive(Serialize)]
+struct AppEditorTrust {
+    /// Set when the caller did not deploy the app's live version: the editors ask, with
+    /// the viewer's prompt, before running its code in the page. One answer per version
+    /// covers both.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trust_prompt: Option<TrustPrompt>,
+    /// The version this answer is about: the one asked for, or the live one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<i64>,
+    /// Whether the viewer renders the app isolated for the caller (`build_embed_token_response`),
+    /// for the pages that render it outside an editor.
+    viewer_isolates: bool,
+    viewer_email: String,
+}
+
+#[derive(Deserialize)]
+struct AppEditorTrustQuery {
+    /// The version the editor loaded, when it is not to be asked about the live one.
+    version: Option<i64>,
+}
+
+/// What the editors need to ask before mounting `path`, whose expressions, frontend scripts
+/// and bundle run in the page with the caller's session whatever the app's `sandbox`.
+async fn get_app_editor_trust(
+    authed: ApiAuthed,
+    Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
+    Path((w_id, path)): Path<(String, StripPath)>,
+    Query(query): Query<AppEditorTrustQuery>,
+) -> JsonResult<AppEditorTrust> {
+    let path = path.to_path();
+    check_scopes(&authed, || format!("apps:read:{}", path))?;
+    // The answer below is read past the caller's row-level access, so it is only for an app they
+    // can read. Any other path, a new app's included, has nothing deployed to ask about.
+    let mut tx = user_db.begin(&authed).await?;
+    let policy: Option<String> =
+        sqlx::query_scalar("SELECT policy::text FROM app WHERE workspace_id = $1 AND path = $2")
+            .bind(&w_id)
+            .bind(path)
+            .fetch_optional(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    let Some(policy) = policy else {
+        return Ok(Json(AppEditorTrust {
+            trust_prompt: None,
+            version: None,
+            viewer_isolates: true,
+            viewer_email: authed.email.clone(),
+        }));
+    };
+    let policy = parse_embed_policy(&policy)?;
+    let viewer_isolates =
+        policy.sandbox || !viewer_gets_unsandboxed_render(&db, &w_id, Some(&authed), None).await?;
+    let trust = version_trust(&db, &w_id, path, &authed, query.version, !policy.sandbox).await?;
+    Ok(Json(AppEditorTrust {
+        trust_prompt: trust.prompt,
+        version: trust.version,
+        viewer_isolates,
+        viewer_email: authed.email.clone(),
+    }))
 }
 
 #[derive(Deserialize)]
@@ -2201,6 +2388,10 @@ pub struct EmbedTokenResponse {
     /// its live version: the viewer is asked to trust it before its code runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_prompt: Option<TrustPrompt>,
+    /// The version `trust_prompt` (or its absence) was decided on, when the app renders with the
+    /// viewer's session: the viewer renders that version only, and asks again for any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_version: Option<i64>,
     /// The app's icon, an image with its data URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<serde_json::Value>,
@@ -2212,10 +2403,32 @@ pub struct EmbedTokenResponse {
 
 #[derive(Serialize)]
 pub struct TrustPrompt {
-    /// The live app version. A viewer's answer is remembered per version, so any
-    /// redeploy asks again.
     pub version: i64,
     pub deployed_by: String,
+    /// The deploying member's account: their username and when that account joined the
+    /// workspace, which a username given to someone else later never repeats. A viewer's
+    /// answer is remembered under it, so it covers what that member deploys next. Absent when
+    /// the account that deployed the version is gone or disabled: the answer is then kept for
+    /// this version only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployer_key: Option<String>,
+    /// The version is attributed to the viewer: asked about on the cloud only, for this version.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deployed_by_viewer: bool,
+    /// The app's code shows no use of what only the page's origin gives (its cookies,
+    /// storage, address or API): the viewer then opens it isolated without asking.
+    pub works_isolated: bool,
+}
+
+/// Whether an app's code, as deployed, may use what an isolated render takes away. A
+/// conservative scan of its value: a match only means it is asked about rather than isolated.
+fn may_need_main_origin(value: &str) -> bool {
+    lazy_static::lazy_static! {
+        static ref MAIN_ORIGIN: regex::Regex = regex::Regex::new(
+            r"(?i)document\.cookie|localstorage|sessionstorage|indexeddb|\b(top|parent|opener)\s*\.\s*(location|document|window|postmessage)|window\s*\.\s*(top|parent|opener)\b|/api/|customcomponent"
+        ).unwrap();
+    }
+    MAIN_ORIGIN.is_match(value)
 }
 
 /// Mint a short-lived, narrowly-scoped embed token for `app_path` when a caller
@@ -2317,6 +2530,7 @@ pub async fn mint_app_embed_token(
         sdk_scopes: None,
         viewer_email: None,
         trust_prompt: None,
+        trust_version: None,
         icon: None,
         moved_to: None,
     })
@@ -3030,7 +3244,9 @@ macro_rules! process_app_multipart {
                     Error::BadRequest(format!("failed to read multipart stream: {e}. Could be due to the request size limit for raw app bundles which is {raw_app_limit_mb}MB (adjustable in instance settings)"))
                 })?;
                 if name == "app" {
-                    let app = serde_json::from_slice(&data).map_err(to_anyhow)?;
+                    let app = serde_json::from_slice(&data).map_err(|e| {
+                        Error::BadRequest(format!("invalid `app` field: {e}"))
+                    })?;
                     let (ntx, npath, nid) = $internal_fn(
                         $authed.clone(),
                         $db.clone(),
@@ -3176,6 +3392,28 @@ async fn create_app(
     );
 
     Ok((StatusCode::CREATED, path))
+}
+
+lazy_static! {
+    /// The `app_custom_path_check` constraint, `^[\w-]+(/[\w-]+)*$`, with Postgres' `\w`
+    /// spelled out as `check_proper_path` spells it.
+    static ref CUSTOM_PATH_RE: regex::Regex =
+        regex::Regex::new(r"^[\p{Alphabetic}\p{Nd}_-]+(/[\p{Alphabetic}\p{Nd}_-]+)*$").unwrap();
+}
+
+/// A custom path is served at `/a/<custom path>` and placed in URLs the frontend builds. The
+/// database constraint already holds it to names of letters, digits, `_` and `-` separated by
+/// `/`; checking first gives the caller a plain 400. Where the two classify a letter differently
+/// (Postgres' `\w` follows the database locale), an update that leaves the stored value
+/// unchanged is not checked, so a row the database accepted stays editable.
+fn check_custom_path(custom_path: &str) -> Result<()> {
+    if CUSTOM_PATH_RE.is_match(custom_path) {
+        return Ok(());
+    }
+    Err(Error::BadRequest(format!(
+        "Custom path '{custom_path}' is not valid: use letters, digits, '-' and '_', in names \
+         separated by '/'"
+    )))
 }
 
 /// Actionable error when a custom path is already taken. In global mode (not
@@ -3369,6 +3607,9 @@ async fn create_app_internal<'a>(
     }
     if let Some(custom_path) = &app.custom_path {
         require_admin(authed.is_admin, &authed.username)?;
+        if !custom_path.is_empty() {
+            check_custom_path(custom_path)?;
+        }
         let scoped =
             *CLOUD_HOSTED || APP_WORKSPACED_ROUTE.load(std::sync::atomic::Ordering::Relaxed);
 
@@ -3553,40 +3794,101 @@ async fn list_hub_apps(Extension(db): Extension<DB>) -> impl IntoResponse {
     Ok::<_, Error>((status_code, headers, body))
 }
 
-pub async fn get_hub_app_by_id(
-    Path(id): Path<i32>,
-    Extension(db): Extension<DB>,
-) -> JsonResult<Box<serde_json::value::RawValue>> {
-    let value = http_get_from_hub(
+#[derive(Deserialize)]
+struct HubAppReview {
+    app: Option<HubAppReviewFields>,
+}
+
+#[derive(Deserialize)]
+struct HubAppReviewFields {
+    approved: Option<bool>,
+    project_id: Option<serde::de::IgnoredAny>,
+}
+
+/// The public Hub serves an app by id whether or not a reviewer passed it. Only an approved
+/// one, or an item of a project (which the Hub serves only once its project version is
+/// approved), seeds an editor. An operator-configured Hub (`HUB_BASE_URL` set elsewhere) is
+/// the operator's own and is served as is.
+fn refuse_unapproved_hub_app(raw: &serde_json::value::RawValue, kind: &str, id: i32) -> Result<()> {
+    if **HUB_BASE_URL.load() != windmill_common::DEFAULT_HUB_BASE_URL {
+        return Ok(());
+    }
+    if hub_app_is_approved(raw) {
+        Ok(())
+    } else {
+        Err(Error::NotFound(format!(
+            "hub {kind} {id} has not been approved on the Hub, so it cannot be opened from it here. \
+             To use it anyway, export its JSON from the Hub and import it as a new app"
+        )))
+    }
+}
+
+fn hub_app_is_approved(raw: &serde_json::value::RawValue) -> bool {
+    matches!(
+        serde_json::from_str::<HubAppReview>(raw.get()),
+        Ok(HubAppReview { app: Some(app) }) if app.approved == Some(true) || app.project_id.is_some()
+    )
+}
+
+#[cfg(test)]
+mod hub_app_review_tests {
+    use super::hub_app_is_approved;
+
+    fn approved(json: &str) -> bool {
+        hub_app_is_approved(&serde_json::value::RawValue::from_string(json.to_string()).unwrap())
+    }
+
+    #[test]
+    fn only_reviewed_hub_apps_seed_an_editor() {
+        assert!(approved(
+            r#"{"app":{"approved":true,"project_id":null,"value":{}}}"#
+        ));
+        assert!(approved(
+            r#"{"app":{"approved":false,"project_id":7,"value":{}}}"#
+        ));
+        assert!(!approved(
+            r#"{"app":{"approved":false,"project_id":null,"value":{}}}"#
+        ));
+        assert!(!approved(r#"{"app":{"value":{}}}"#));
+        assert!(!approved(r#"{"error":"Raw app not found"}"#));
+    }
+}
+
+async fn get_hub_app_json(
+    db: &DB,
+    kind: &str,
+    route: &str,
+    id: i32,
+) -> Result<Box<serde_json::value::RawValue>> {
+    let value: Box<serde_json::value::RawValue> = http_get_from_hub(
         &HTTP_CLIENT,
-        &format!("{}/apps/{}/json", **HUB_BASE_URL.load(), id),
+        &format!("{}/{route}/{id}/json", **HUB_BASE_URL.load()),
         false,
         None,
-        Some(&db),
+        Some(db),
     )
     .await?
     .json()
     .await
     .map_err(to_anyhow)?;
-    Ok(Json(value))
+    refuse_unapproved_hub_app(&value, kind, id)?;
+    Ok(value)
+}
+
+pub async fn get_hub_app_by_id(
+    Path(id): Path<i32>,
+    Extension(db): Extension<DB>,
+) -> JsonResult<Box<serde_json::value::RawValue>> {
+    Ok(Json(get_hub_app_json(&db, "app", "apps", id).await?))
 }
 
 pub async fn get_hub_raw_app_by_id(
     Path(id): Path<i32>,
     Extension(db): Extension<DB>,
 ) -> JsonResult<Box<serde_json::value::RawValue>> {
-    let value = http_get_from_hub(
-        &HTTP_CLIENT,
-        &format!("{}/raw_apps/{}/json", **HUB_BASE_URL.load(), id),
-        false,
-        None,
-        Some(&db),
-    )
-    .await?
-    .json()
-    .await
-    .map_err(to_anyhow)?;
-    Ok(Json(value))
+    Ok(Json(
+        get_hub_app_json(&db, "raw app", "raw_apps", id).await?,
+    ))
 }
 
 async fn delete_app(
@@ -4235,9 +4537,18 @@ async fn update_app_raw<'a>(
         multipart,
         // `/apps/update_raw` carries a whole prebuilt app: its policy comes from
         // the caller (the editor, the CLI), which derived the triggerables itself.
-        |authed, db, user_db, w_id, path, raw_app, app| update_app_internal(
-            authed, db, user_db, w_id, path, raw_app, app, None
-        )
+        |authed, db, user_db, w_id, path, raw_app, app: EditApp| async move {
+            // The js/css parts are stored under the version this update creates; without a
+            // value there is none, and they would overwrite the deployed version's bundle.
+            if app.value.is_none() {
+                return Err(Error::BadRequest(
+                    "a raw app update must carry a `value`: use /apps/update to change only \
+                     the app's metadata"
+                        .to_string(),
+                ));
+            }
+            update_app_internal(authed, db, user_db, w_id, path, raw_app, app, None).await
+        }
     )
     .await?;
     tally_app_rename(&db2, &w_id, &opath, &npath, v_id).await;
@@ -4412,7 +4723,6 @@ async fn update_app_internal<'a>(
         || ns.path.is_some()
         || ns.summary.is_some()
         || ns.custom_path.is_some()
-        || ns.labels.is_some()
         || new_icon.is_some()
         || ns.execution_mode.is_some()
         // A source deploy may send nothing but the value, and its runnables are
@@ -4507,6 +4817,19 @@ async fn update_app_internal<'a>(
             if ncustom_path.is_empty() {
                 sqlb.set("custom_path", "NULL");
             } else {
+                if check_custom_path(ncustom_path).is_err() {
+                    let stored = sqlx::query_scalar::<_, Option<String>>(
+                        "SELECT custom_path FROM app WHERE path = $1 AND workspace_id = $2",
+                    )
+                    .bind(path)
+                    .bind(w_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .flatten();
+                    if stored.as_deref() != Some(ncustom_path.as_str()) {
+                        check_custom_path(ncustom_path)?;
+                    }
+                }
                 // Same predicate as before (the check is correct): the app's
                 // own row in this workspace is excluded, so a single-workspace
                 // edit still works. In global mode a copy of this app in
@@ -4685,23 +5008,22 @@ async fn update_app_internal<'a>(
 
         let sql = sqlb.sql().map_err(|e| Error::internal_err(e.to_string()))?;
         let npath_o: Option<String> = sqlx::query_scalar(&sql).fetch_optional(&mut *tx).await?;
-        let npath_val = not_found_if_none(npath_o, "App", path)?;
-
-        if let Some(nlabels) = &ns.labels {
-            sqlx::query!(
-                "UPDATE app SET labels = $1 WHERE path = $2 AND workspace_id = $3",
-                nlabels as &[String],
-                &npath_val,
-                w_id
-            )
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        npath_val
+        not_found_if_none(npath_o, "App", path)?
     } else {
         path.to_owned()
     };
+    // Outside the builder above, which needs at least one column of its own to SET.
+    if let Some(nlabels) = &ns.labels {
+        let updated = sqlx::query_scalar!(
+            "UPDATE app SET labels = $1 WHERE path = $2 AND workspace_id = $3 RETURNING path",
+            nlabels as &[String],
+            &npath,
+            w_id
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        not_found_if_none(updated, "App", &npath)?;
+    }
     let v_id = if let Some(nvalue) = &ns.value {
         let app_id = sqlx::query_scalar!(
             "SELECT id FROM app WHERE path = $1 AND workspace_id = $2",
@@ -8193,5 +8515,33 @@ mod raw_app_file_key_tests {
             validate_raw_app_path_keys(&v).is_err(),
             "the last of duplicate `files` fields must be validated"
         );
+    }
+}
+
+#[cfg(test)]
+mod custom_path_tests {
+    use super::check_custom_path;
+
+    #[test]
+    fn custom_path_grammar() {
+        for ok in ["dashboard", "sales/q3-report", "a_b_v2", "équipe/tableau"] {
+            assert!(check_custom_path(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "a//b",
+            "/a",
+            "a/",
+            "a/../b",
+            "./a",
+            "a\\..\\api",
+            "a%2e%2e",
+            "a?b",
+            "a#b",
+            "a b",
+            "a.b",
+        ] {
+            assert!(check_custom_path(bad).is_err(), "{bad}");
+        }
     }
 }

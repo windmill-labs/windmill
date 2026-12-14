@@ -46,6 +46,7 @@
 	<Button
 		id="create-app-button"
 		aiId="apps-create-actions-app"
+		aiNavigation
 		aiDescription="Create a new app"
 		unifiedSize="lg"
 		startIcon={{ icon: Plus }}

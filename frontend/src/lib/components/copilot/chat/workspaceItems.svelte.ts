@@ -100,6 +100,7 @@ export function itemHref(entry: WorkspaceItemEntry, workspace?: string): string 
 		offboardingItemHref(entry.kind, entry.path) ||
 		'#'
 	if (!workspace) return raw
+	workspace = encodeURIComponent(workspace)
 	const hashIdx = raw.indexOf('#')
 	if (hashIdx === -1) {
 		return raw.includes('?') ? `${raw}&workspace=${workspace}` : `${raw}?workspace=${workspace}`

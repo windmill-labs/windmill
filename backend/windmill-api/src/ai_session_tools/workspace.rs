@@ -1405,7 +1405,9 @@ pub(super) fn infer_script_schema(
         kind.as_ref(),
         content,
         previous,
-    )?;
+    )
+    .ok()
+    .flatten()?;
     serde_json::to_value(schema).ok()
 }
 

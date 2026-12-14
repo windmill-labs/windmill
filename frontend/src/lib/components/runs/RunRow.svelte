@@ -29,7 +29,7 @@
 	import RunLabels from './RunLabels.svelte'
 	import type { RunsColumnId } from './runsColumns'
 	import { triggerDisplayNamesMap, triggerIconMap } from '../triggers/utils'
-	import { getTriggerHref } from './JobDetailFieldConfig'
+	import { getTriggerHref, getTriggerKindLabel } from './JobDetailFieldConfig'
 
 	const dispatch = createEventDispatcher()
 	const hosted = useHostedPage()
@@ -316,7 +316,7 @@
 				{@const KindIcon = triggerIconMap[job.trigger_kind]}
 				{#if KindIcon}<KindIcon size={12} class="flex-shrink-0" />{/if}
 				<span class="text-xs text-primary font-normal truncate">
-					{triggerDisplayNamesMap[job.trigger_kind] ?? job.trigger_kind}
+					{getTriggerKindLabel(job)}
 				</span>
 				{#if !isExternal}
 					<DropdownV2

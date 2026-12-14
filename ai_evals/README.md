@@ -3,9 +3,6 @@
 Small benchmark runner for the Windmill AI generation modes:
 
 - `cli`
-- `flow`
-- `script`
-- `app`
 - `global`
 
 The benchmark always tests the current production prompts, tools, and guidance in this checkout.
@@ -23,7 +20,7 @@ cd ai_evals
 bun install
 ```
 
-Frontend modes also require frontend dependencies:
+Global mode also requires frontend dependencies:
 
 ```bash
 cd frontend
@@ -44,21 +41,18 @@ List cases:
 ```bash
 cd ai_evals
 bun run cli -- cases
-bun run cli -- cases flow
+bun run cli -- cases global
 ```
 
 Run benchmarks:
 
 ```bash
 cd ai_evals
-bun run cli -- run flow
-bun run cli -- run flow flow-test4-order-processing-loop --model opus
-bun run cli -- run flow flow-test0-sum-two-numbers --models haiku,opus,4o
-bun run cli -- run flow flow-test0-sum-two-numbers --runs 3 --verbose
-bun run cli -- run flow --record
-GEMINI_API_KEY=... bun run cli -- run app app-test1-counter-create --model gemini-3-flash-preview
-WMILL_AI_EVAL_BACKEND_URL=http://127.0.0.1:8000 bun run cli -- run flow --backend-validation preview
-bun run cli -- run global global-test1-script-create
+bun run cli -- run global
+bun run cli -- run global global-test1-script-create --model opus
+bun run cli -- run global global-test1-script-create --models haiku,opus,4o
+bun run cli -- run global global-test1-script-create --runs 3 --verbose
+bun run cli -- run global --record
 bun run cli -- run cli bun-hello-script
 ```
 
@@ -74,12 +68,11 @@ Public CLI surface:
 - `--output <path>`: custom result JSON path
 - `--model <alias>`: choose the model under test
 - `--models <a,b,c>`: run the same cases sequentially against several model aliases
-- `--verbose`: stream assistant output for frontend runs
+- `--verbose`: stream assistant output for global runs
 - `--skip-judge`: skip LLM judge scoring for the run
-- `--execution-only`: only require the model/proxy/frontend loop to complete; skip validators, tool expectations, backend artifact validation, and judge scoring
-- `--reasoning <effort>`: reasoning effort for frontend modes (`off`, `low`, `medium`, `high`, `max`, …); without it the product's default applies (`high` on models that can reason). The effort is appended to the recorded model label (`anthropic:claude-sonnet-5-5@max`)
+- `--execution-only`: only require the model/proxy/frontend loop to complete; skip validators, tool expectations, and judge scoring
+- `--reasoning <effort>`: reasoning effort for global runs (`off`, `low`, `medium`, `high`, `max`, …); without it the product's default applies (`high` on models that can reason). The effort is appended to the recorded model label (`anthropic:claude-sonnet-5-5@max`)
 - `--record`: append a compact tracked summary line to `ai_evals/history/<mode>.jsonl` for full-suite runs only
-- `--backend-validation <mode>`: optional backend smoke validation (`off` or `preview`) for `script` and `flow` evals
 
 ## Models
 
@@ -88,7 +81,7 @@ Use `bun run cli -- models` to see the current aliases; `core/models.ts` is the 
 Notes:
 
 - the command also prints accepted alias spellings such as `gpt-4o`, `gpt-55`, `claude-opus-4.6`, and `claude-haiku-4.5`
-- frontend modes (`flow`, `script`, `app`, `global`) can use Anthropic, OpenAI, Gemini, and DeepSeek-backed aliases
+- `global` mode can use Anthropic, OpenAI, Gemini, and DeepSeek-backed aliases
 - `cli` mode runs a coding agent over the workspace, chosen by the alias's `cli` entry; aliases without one are rejected there:
 
   | Agent | Models | Label | Needs |
@@ -113,9 +106,9 @@ Cases live in one YAML file per mode under `ai_evals/cases/`.
 Minimal shape:
 
 ```yaml
-- id: flow-test0-sum-two-numbers
+- id: global-test1-script-create
   prompt: |-
-    Create a flow that takes two numbers, `a` and `b`, and returns their sum.
+    Create a script that takes two numbers, `a` and `b`, and returns their sum.
   initial: ai_evals/fixtures/...
   expected: ai_evals/fixtures/...
 ```
@@ -125,21 +118,6 @@ Optional fields:
 - `initial`: starting state fixture
 - `expected`: expected artifact fixture
 - `validate`: extra deterministic validation rules
-- `runtime.backendPreview`: optional real backend preview config for smoke validation
-
-For `flow` mode, `validate` can express requirements such as:
-
-- accepted input schema shapes
-- required `results.*` reference validity
-- required module/code/input characteristics
-
-For `app` mode, `validate` can express narrow hard requirements such as:
-
-- required frontend file paths or backend runnable keys
-- minimum backend runnable counts
-- required backend runnable types
-- minimum datatable / datatable-table counts
-- specific required datatable tables
 
 For `global` mode, `validate` can express draft-level requirements such as:
 
@@ -185,8 +163,8 @@ that backend needs:
   `postgres://postgres:changeme@localhost:5432/postgres`) naming a Postgres the worker can
   reach, where each datatable fixture gets a scratch database;
 - a superadmin login (the default `admin@windmill.dev`), since it creates and deletes
-  workspaces. `WMILL_AI_EVAL_BACKEND_WORKSPACE` does not apply to global mode. A CE backend
-  allows two workspaces besides `admins`, so attempts past that wait for a free slot;
+  workspaces. A CE backend allows two workspaces besides `admins`, so attempts past that
+  wait for a free slot;
 - `WMILL_AI_EVAL_DATABASE_URL`, the eval backend's own database, for fixtures whose `user` is
   not the admin: the harness writes that user and a token of theirs there with `psql` (CE cannot create
   users through the API), adds them to the workspace, and revokes the token afterwards;
@@ -311,32 +289,19 @@ Set `WMILL_AI_EVAL_DISABLE_ACTIVE_EDITOR_CONTEXT=1` to run those cases with
 the old behavior where the live editor is only discoverable through
 `list_workspace_items`.
 
-App fixtures can also include an optional `datatables.json` file at the fixture root.
-
-For `flow` mode, an `initial` fixture can also include a benchmark workspace catalog of
-existing scripts and flows. That lets the real `search_workspace` and
-`get_runnable_details` tools discover reusable workspace runnables during evals.
-
-If `--backend-validation preview` is enabled:
-
-- `script` evals run a real backend script preview in an isolated temp workspace
-- `flow` evals run a real backend flow preview only for cases that define `runtime.backendPreview`
-- `flow` cases with `initial.workspace` fixtures seed those scripts and flows into the preview workspace before preview
-- when `WMILL_AI_EVAL_BACKEND_WORKSPACE` is set, `ai_evals` creates or reuses that workspace as a dedicated test workspace, clears managed eval assets under `f/evals/*` before each preview run, and then reseeds the current case fixtures
+An app fixture directory can also include an optional `datatables.json` file at its root.
 
 Supported backend env vars:
 
-- `WMILL_AI_EVAL_BACKEND_VALIDATION=preview`
 - `WMILL_AI_EVAL_BACKEND_URL=http://127.0.0.1:8000`
 - `WMILL_AI_EVAL_BACKEND_EMAIL=admin@windmill.dev`
 - `WMILL_AI_EVAL_BACKEND_PASSWORD=changeme`
-- `WMILL_AI_EVAL_BACKEND_WORKSPACE=integration-tests` to reuse an existing workspace on CE installs with low workspace limits
 
-Frontend modes require a reachable Windmill backend and send model requests through the workspace AI proxy at `/api/w/{workspace}/ai/proxy`. At startup, `ai_evals` checks the resolved backend URL and fails early with setup guidance if the backend cannot be reached or login fails.
+Global mode requires a reachable Windmill backend and send model requests through the workspace AI proxy at `/api/w/{workspace}/ai/proxy`. At startup, `ai_evals` checks the resolved backend URL and fails early with setup guidance if the backend cannot be reached or login fails.
 
-For frontend modes:
+For global mode:
 
-- `ai_evals` creates a temporary backend workspace, or creates/reuses `WMILL_AI_EVAL_BACKEND_WORKSPACE` when it is set
+- `ai_evals` creates a backend workspace per attempt and deletes it afterwards
 - it upserts a provider resource under `f/evals/ai/<provider>`
 - frontend requests go through `/api/w/{workspace}/ai/proxy`
 
@@ -349,9 +314,6 @@ Every run writes:
 
 If `--record` is used, the CLI also appends one compact JSON line to:
 
-- `ai_evals/history/flow.jsonl`
-- `ai_evals/history/script.jsonl`
-- `ai_evals/history/app.jsonl`
 - `ai_evals/history/global.jsonl`
 - `ai_evals/history/cli.jsonl`
 
@@ -369,17 +331,13 @@ letting failed attempts skew success cost comparisons.
 
 Example:
 
-- summary: `ai_evals/results/2026-04-09T09-40-33.051Z__flow.json`
-- artifacts: `ai_evals/results/2026-04-09T09-40-33.051Z__flow/`
+- summary: `ai_evals/results/2026-04-09T09-40-33.051Z__global.json`
+- artifacts: `ai_evals/results/2026-04-09T09-40-33.051Z__global/`
 
 Typical artifacts by mode:
 
-- `flow`: `flow.json`
-- `script`: `script.json` plus the generated script file
-- `app`: `app.json` plus frontend/backend files
 - `global`: `global-drafts.json`
 - `cli`: `assistant-output.txt`, `trace.json`, `wmill-invocations.jsonl`, plus generated workspace files
-- backend-validated attempts also include `backend-preview.json`
 
 ## Layout
 
@@ -396,7 +354,7 @@ frontend code (Svelte runes, SvelteKit aliases) that bun cannot load.
 
 ## Notes
 
-- Frontend modes reuse the production frontend chat code through the Vitest bridge.
+- Global mode reuses the production frontend chat code through the Vitest bridge.
 - Global mode evaluates the production global AI tools and validates the resulting AI draft store.
 - CLI mode creates an isolated workspace, writes the current checkout guidance into it, and benchmarks the real skills / `AGENTS.md` flow.
 - CLI mode now also records a structured trace of invoked skills, tool calls, proposed `wmill` commands, and any attempted `wmill` executions.

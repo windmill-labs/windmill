@@ -189,20 +189,23 @@ fn build_materialized_query(
         sync_prepass: None,
     };
 
-    // `{partition}` → escaped SQL literal substitution, applied to the managed
-    // SELECT, its setup, and any custom-test body so a partitioned test can
-    // filter by the active slice. Always a complete `'…'` literal (with `'`
-    // doubled) whether or not the author quoted it, so a run caller can't break
-    // out and alter statement boundaries. The pre-quoted `'{partition}'` form is
-    // matched first so it doesn't become `''…''`. No-op when unpartitioned.
+    // `{partition}` → the partition value as SQL literal text, applied to the
+    // managed SELECT, its setup, and any custom-test body so a partitioned test
+    // can filter by the active slice. A bare token becomes a complete `'…'`
+    // literal; a token inside a string, quoted identifier or dollar-quoted
+    // string becomes text escaped for it (`'{partition}'` included), so the value
+    // never alters statement boundaries. No-op when unpartitioned.
     let lit = format!("'{}'", partition.replace('\'', "''"));
-    let substitute = |s: &str| -> String {
+    let substitute = |s: &str| -> Result<String> {
         if !partitioned {
-            return s.to_string();
+            return Ok(s.to_string());
         }
-        let tok = windmill_common::assets::PARTITION_TOKEN;
-        let quoted_tok = format!("'{tok}'");
-        s.replace(&quoted_tok, &lit).replace(tok, &lit)
+        windmill_parser::sql_materialize::substitute_literal(
+            s,
+            windmill_common::assets::PARTITION_TOKEN,
+            &partition,
+        )
+        .map_err(|e| Error::ExecutionErr(format!("partition: {e}")))
     };
 
     if m.manual {
@@ -226,9 +229,9 @@ fn build_materialized_query(
         )));
     }
     let mut plan = classify_wrap_or_err(query)?;
-    plan.output = substitute(&plan.output);
+    plan.output = substitute(&plan.output)?;
     for s in plan.setup.iter_mut() {
-        *s = substitute(s);
+        *s = substitute(s)?;
     }
     // Prepend the `wm_partition(ts)` helper macro for a time-partitioned
     // materialize so the SELECT can filter to the active slice with
@@ -285,7 +288,7 @@ fn build_materialized_query(
                     ))
                 })?;
                 resolved
-                    .push(DataTestResolved::Custom { path: path.clone(), body: substitute(raw) });
+                    .push(DataTestResolved::Custom { path: path.clone(), body: substitute(raw)? });
             }
             other => resolved.push(DataTestResolved::BuiltIn(other.clone())),
         }

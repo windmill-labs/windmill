@@ -424,6 +424,7 @@
 				onDeploy={(e) => runtime.itemDeployed(workspaceId, 'raw_app', path, e.path)}
 				sidebarCollapsedState={fullscreen ? fullscreenSidebarCollapsed : panelSidebarCollapsed}
 				splitWithPreviewState={fullscreen ? fullscreenSplitWithPreview : panelSplitWithPreview}
+				forceSandbox
 				defaultSplitWithPreview={false}
 				onRuntimeLogRequester={registerRuntimeLogRequester}
 				onRunsProvider={registerRunsProvider}
