@@ -990,7 +990,7 @@ async fn restart_perpetual_run(
         if let Some(tag) = tag.filter(|tag| !tag.is_empty()) {
             let is_super_admin =
                 windmill_common::auth::is_super_admin_in_workspace(db, &email, w_id).await?;
-            if let Err(e) = check_tag_available_for_push(
+            let checked = check_tag_available_for_push(
                 db,
                 w_id,
                 tag,
@@ -998,7 +998,9 @@ async fn restart_perpetual_run(
                 is_super_admin,
                 None,
             )
-            .await
+            .await;
+            if let Err(e) =
+                windmill_common::auth::explain_tag_refusal(db, &email, w_id, checked).await
             {
                 tracing::warn!(
                     "Perpetual run {} stays on its version: the deployed version of \

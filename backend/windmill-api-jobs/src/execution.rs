@@ -82,7 +82,8 @@ pub async fn check_tag_available_for_workspace(
     if let Some(tag) = tag.as_deref().filter(|t| !t.is_empty()) {
         let tags = get_scope_tags(authed);
         let is_super_admin = is_super_admin_for_tags(db, authed, w_id).await?;
-        check_tag_available_for_push(db, w_id, tag, args, is_super_admin, tags).await
+        let checked = check_tag_available_for_push(db, w_id, tag, args, is_super_admin, tags).await;
+        windmill_common::auth::explain_tag_refusal(db, &authed.email, w_id, checked).await
     } else {
         Ok(())
     }
@@ -99,7 +100,7 @@ pub async fn check_tag_as_written_available_for_workspace(
     if let Some(tag) = tag.as_deref().filter(|t| !t.is_empty()) {
         let tags = get_scope_tags(authed);
         let is_super_admin = is_super_admin_for_tags(db, authed, w_id).await?;
-        check_tag_available_for_workspace_internal(
+        let checked = check_tag_available_for_workspace_internal(
             db,
             w_id,
             tag,
@@ -108,7 +109,8 @@ pub async fn check_tag_as_written_available_for_workspace(
             is_super_admin,
             tags,
         )
-        .await
+        .await;
+        windmill_common::auth::explain_tag_refusal(db, &authed.email, w_id, checked).await
     } else {
         Ok(())
     }

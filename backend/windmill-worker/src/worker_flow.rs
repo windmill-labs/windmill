@@ -5608,7 +5608,7 @@ async fn push_next_flow_job(
                 &flow_job.workspace_id,
             )
             .await?;
-            check_tag_written_as_available_for_push(
+            let checked = check_tag_written_as_available_for_push(
                 db,
                 &flow_job.workspace_id,
                 written_tag.as_deref().unwrap_or(tag_str),
@@ -5618,7 +5618,9 @@ async fn push_next_flow_job(
                 None, // no token for flow substeps so no scopes so no scope_tags
             )
             .warn_after_seconds_with_sql(1, "check_tag_available_for_push".to_string())
-            .await?;
+            .await;
+            windmill_common::auth::explain_tag_refusal(db, email, &flow_job.workspace_id, checked)
+                .await?;
         }
 
         let evaluated_timeout = if let Some(timeout_transform) = &module.timeout {

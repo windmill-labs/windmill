@@ -517,6 +517,27 @@ pub fn validate_on_behalf_of(
     Ok(())
 }
 
+/// Says, on a refused tag, why a superadmin identity was not exempt from it: the identity is not a
+/// member of `w_id`. Without it the refusal reads like one for an ordinary member, and an admin
+/// has nothing to act on. Only reads the database on the error path.
+pub async fn explain_tag_refusal<T>(db: &DB, email: &str, w_id: &str, r: Result<T>) -> Result<T> {
+    let Err(Error::BadRequest(msg)) = r else {
+        return r;
+    };
+    let non_member_super_admin = is_super_admin_email(db, email).await.unwrap_or(false)
+        && !is_super_admin_in_workspace(db, email, w_id)
+            .await
+            .unwrap_or(true);
+    if !non_member_super_admin {
+        return Err(Error::BadRequest(msg));
+    }
+    Err(Error::BadRequest(format!(
+        "{msg}. It runs as {email}, an instance superadmin who is not a member of workspace \
+         {w_id}: superadmins use restricted tags only in workspaces they belong to. Add {email} \
+         to {w_id}, or run it as a member of {w_id}"
+    )))
+}
+
 pub async fn is_devops_email(db: &DB, email: &str) -> Result<bool> {
     if is_super_admin_email(db, email).await? {
         return Ok(true);

@@ -4251,7 +4251,7 @@ pub async fn handle_wac_v2_output(
                         (!matches!(runnable, ChildRunnable::Parent)).then(|| own_args(step));
                     let args =
                         PushArgs { args: step_args.as_ref().unwrap_or(&parent_args), extra: None };
-                    check_tag_available_for_push(
+                    let checked = check_tag_available_for_push(
                         db,
                         &job.workspace_id,
                         tag,
@@ -4260,6 +4260,13 @@ pub async fn handle_wac_v2_output(
                         None,
                     )
                     .warn_after_seconds_with_sql(1, "check_tag_available_for_push".to_string())
+                    .await;
+                    windmill_common::auth::explain_tag_refusal(
+                        db,
+                        &email,
+                        &job.workspace_id,
+                        checked,
+                    )
                     .await
                     .map_err(|e| match e {
                         error::Error::BadRequest(msg) => error::Error::BadRequest(format!(

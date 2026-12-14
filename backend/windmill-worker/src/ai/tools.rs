@@ -1011,13 +1011,20 @@ async fn enqueue_windmill_tool(
                 &ctx.job.workspace_id,
             )
             .await?;
-            check_tag_available_for_push(
+            let checked = check_tag_available_for_push(
                 ctx.db,
                 &ctx.job.workspace_id,
                 tag,
                 &push_args,
                 is_super_admin,
                 None,
+            )
+            .await;
+            windmill_common::auth::explain_tag_refusal(
+                ctx.db,
+                email,
+                &ctx.job.workspace_id,
+                checked,
             )
             .await
             .map_err(|e| match e {
