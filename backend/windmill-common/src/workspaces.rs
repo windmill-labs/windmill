@@ -234,7 +234,7 @@ pub enum ObjectType {
     DatatableMigration,
 }
 
-pub const LATEST_GIT_SYNC_SCRIPT_PATH: &str = "hub/30453/sync-script-to-git-repo-windmill";
+pub const LATEST_GIT_SYNC_SCRIPT_PATH: &str = "hub/30879/sync-script-to-git-repo-windmill";
 
 /// Hub script that applies a repository's state back into a workspace
 /// (the repo → Windmill / "pull" direction). Same script the UI runs from
@@ -489,9 +489,9 @@ pub fn sync_script_meets_min_version(path: &str, min_version: u32) -> bool {
 }
 
 /// First hub version of the git sync script that runs git with argument lists
-/// instead of `sh` command lines; `None` until that version is pinned. Earlier
-/// versions and workspace scripts get the stricter input checks they need.
-pub const GIT_SYNC_ARGUMENT_LISTS_HUB_VERSION: Option<u32> = None;
+/// instead of `sh` command lines. Earlier versions and workspace scripts get
+/// the stricter input checks they need.
+pub const GIT_SYNC_ARGUMENT_LISTS_HUB_VERSION: Option<u32> = Some(30879);
 
 /// Whether the git sync script queued at `path` passes its inputs to git as
 /// separate arguments, never through a shell command line.
