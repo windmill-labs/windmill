@@ -310,10 +310,11 @@
 									<span class="text-xs font-semibold text-emphasis truncate">{label}</span>
 									{#if hubNames.has(name) && level(name) !== 'none'}
 										{@const readOnly = level(name) === 'read' ? '&read_only=true' : ''}
+										{@const href = `${$hubBaseUrlStore}/integrations/${encodeURIComponent(name)}/scripts?approved_only=true${readOnly}`}
 										<Button
 											variant="subtle"
 											unifiedSize="xs"
-											href="{$hubBaseUrlStore}/scripts?app={encodeURIComponent(name)}{readOnly}"
+											{href}
 											target="_blank"
 											endIcon={{ icon: ExternalLink }}
 											btnClasses="px-0 text-secondary hover:bg-transparent hover:underline"
