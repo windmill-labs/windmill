@@ -78,6 +78,8 @@ export interface EvalCaseProfile {
     manage_schedules?: boolean;
     manage_triggers?: boolean;
   };
+  /** The operator role's Hub setting: `"all"` or `{ <integration>: "none" | "read" | "write" }`. */
+  hub?: "all" | Record<string, "none" | "read" | "write">;
 }
 
 export interface FlowValidationSpec {

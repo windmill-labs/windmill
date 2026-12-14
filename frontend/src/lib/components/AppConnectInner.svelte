@@ -41,7 +41,13 @@
 	import { apiTokenApps, forceSecretValue, linkedSecretValue } from './app_connect'
 	import type { SchemaProperty } from '$lib/common'
 	import TextInput from './text_input/TextInput.svelte'
-	import { sameTopDomainOrigin } from '$lib/cookies'
+	import { connectResultOrigin } from '$lib/cookies'
+	import {
+		clearStoredOAuthResults,
+		listenOAuthChannel,
+		NATIVE_OAUTH_CHANNEL,
+		newOAuthChannel
+	} from '$lib/oauthChannel'
 	import SyncResourceTypes from './SyncResourceTypes.svelte'
 	import {
 		alphabetical,
@@ -704,44 +710,40 @@
 		} catch (e) {}
 	}
 
-	function popupListener(event) {
-		console.log('Received oauth popup message', event)
+	// The window the connect was opened in: only its callback page may complete it.
+	let connectPopup: Window | null = null
+
+	function popupListener(event: MessageEvent) {
 		let data = event.data
-		if (!sameTopDomainOrigin(event.origin, window.location.origin)) {
-			console.log(
-				'Received oauth popup message from different origin',
-				event.origin,
-				window.location.origin
-			)
-			return
-		}
+		if (!connectResultOrigin(event.origin, window.location.origin)) return
+		if (event.source !== connectPopup) return
 
 		if (data.type == 'success' || data.type == 'error') {
-			window.removeEventListener('message', popupListener)
+			stopListening()
 			processPopupData(data)
 		}
 	}
 
-	function handleStorageEvent(event) {
-		if (event.key === 'oauth-callback') {
-			try {
-				processPopupData(JSON.parse(event.newValue))
-				console.log('OAuth from storage', event.newValue)
-				// Clean up
-				localStorage.removeItem('oauth-callback')
-				window.removeEventListener('storage', handleStorageEvent)
-			} catch (e) {
-				console.error('Error processing oauth-callback', e)
-			}
-		} else {
-			console.log('Storage event', event.key)
-		}
+	// Where the callback answers when the provider severed the popup's `window.opener`.
+	let closeResultChannel: (() => void) | undefined = undefined
+
+	function listenForResult(channel: string) {
+		closeResultChannel?.()
+		closeResultChannel = listenOAuthChannel(channel, (data) => {
+			if (data?.type !== 'success' && data?.type !== 'error') return
+			stopListening()
+			processPopupData(data)
+		})
 	}
 
-	onDestroy(() => {
+	function stopListening() {
 		window.removeEventListener('message', popupListener)
-		window.removeEventListener('storage', handleStorageEvent)
-	})
+		closeResultChannel?.()
+		closeResultChannel = undefined
+	}
+
+	clearStoredOAuthResults()
+	onDestroy(stopListening)
 
 	$effect(() => {
 		if (!effectiveWorkspace) {
@@ -920,6 +922,7 @@
 				 * Opens popup for user to authenticate with OAuth provider
 				 */
 				let url: string
+				let resultChannel = NATIVE_OAUTH_CHANNEL
 				if (workspaceAppService) {
 					try {
 						url = await WorkspaceIntegrationService.generateNativeTriggerServiceConnectUrl({
@@ -939,11 +942,15 @@
 						instanceUrl.searchParams.append('user_scope', scopes.join(','))
 					}
 					extra_params.forEach(([key, value]) => instanceUrl.searchParams.append(key, value))
+					resultChannel = newOAuthChannel()
+					instanceUrl.searchParams.set('channel', resultChannel)
+					instanceUrl.searchParams.set('opener', window.location.origin)
 					url = instanceUrl.toString()
 				}
+				stopListening()
 				window.addEventListener('message', popupListener)
-				window.addEventListener('storage', handleStorageEvent)
-				window.open(url, '_blank', 'popup=true')
+				listenForResult(resultChannel)
+				connectPopup = window.open(url, '_blank', 'popup=true')
 				step += 1
 			}
 		} else {

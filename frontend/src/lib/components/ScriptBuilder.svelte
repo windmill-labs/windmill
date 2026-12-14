@@ -2273,6 +2273,7 @@
 				{#if customUi?.topBar?.settings != false}
 					<Button
 						aiId="script-builder-settings"
+						aiNavigation
 						aiDescription="Script builder settings to configure metadata, runtime, triggers, and generated UI."
 						variant="default"
 						unifiedSize={headerBtnSize}

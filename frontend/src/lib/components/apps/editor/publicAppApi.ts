@@ -8,6 +8,7 @@ import type { AppWithLastVersion, User } from '$lib/gen/types.gen'
 import type { UserExt } from '$lib/stores'
 import { mapUserToUserExt } from '$lib/userExt'
 import { encodePathParam } from '$lib/apiPathParams'
+import { applyDarkModeVariant } from '$lib/darkModeVariant'
 
 export type PublicAppValue = AppWithLastVersion & { value: any; workspace_id?: string }
 
@@ -144,5 +145,16 @@ let appCss: Promise<unknown> | undefined
 /** The app-wide stylesheet, which these routes need only off the raw-app path: sign-in,
  * errors, skeletons and low-code apps. A raw app's bundle brings its own styles. */
 export function loadAppCss(): Promise<unknown> {
+	applyViewerDarkMode()
 	return (appCss ??= import('$lib/assets/app.css'))
+}
+
+/** These routes skip the layout that sets `dark` on `<html>`, so every styled render here,
+ * the frame's own pages (moved, not found, sign-in) included, must set it itself. */
+export function applyViewerDarkMode(): void {
+	const mode =
+		window.localStorage.getItem('dark-mode') ??
+		(window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+	document.documentElement.classList.toggle('dark', mode === 'dark')
+	applyDarkModeVariant()
 }

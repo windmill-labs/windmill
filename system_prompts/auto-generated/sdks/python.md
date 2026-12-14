@@ -155,6 +155,18 @@ def get_root_job_id(job_id: str | None = None) -> dict
 #     JWT token string
 def get_id_token(audience: str, expires_in: int | None = None) -> str
 
+# Keyword arguments for a provider's own client library that send its calls through
+# the models enabled in the workspace AI settings, with their limits, instead of an AI
+# resource. ``anthropic`` gives arguments for ``anthropic.Anthropic``, every other
+# provider for ``openai.OpenAI``; ``library`` overrides that, for Claude models on
+# ``azure_foundry``. Google AI and AWS Bedrock are not served.
+# 
+# Example:
+#     >>> client = OpenAI(**wmill.get_ai_settings_connection("openai"))
+#     >>> client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
+#     >>> client = Anthropic(**wmill.get_ai_settings_connection("azure_foundry", "anthropic"))
+def get_ai_settings_connection(provider: AiSettingsProvider, library: Optional[Literal['openai', 'anthropic']] = None) -> dict
+
 # Get the status of a job.
 # 
 # Args:

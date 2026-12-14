@@ -1,6 +1,6 @@
 use serde::Serialize;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 // Token recognized inside declared asset URIs that the runtime substitutes
 // with the current partition value (e.g. `s3://lake/{partition}.parquet`
@@ -21,7 +21,7 @@ pub enum AssetUsageAccessType {
 
 use AssetUsageAccessType::*;
 
-#[derive(Serialize, PartialEq, Clone, Copy, Debug)]
+#[derive(Serialize, PartialEq, Eq, Hash, Clone, Copy, Debug)]
 #[serde(rename_all(serialize = "lowercase"))]
 pub enum AssetKind {
     S3Object,
@@ -152,7 +152,7 @@ pub struct ParseAssetsOutput {
     pub use_libs: Vec<String>,
 }
 
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Debug, PartialEq, Eq, Hash, Clone)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum TriggerSpec {
     // Refresh when `<asset>` changes. Kind comes from parse_asset_syntax so
@@ -252,6 +252,20 @@ impl PartitionKind {
 }
 
 impl PartitionSpec {
+    /// Rejects a `format=` chrono cannot render: rendering an unsupported specifier fails.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(fmt) = self.format.as_deref() {
+            if chrono::format::StrftimeItems::new(fmt)
+                .any(|item| matches!(item, chrono::format::Item::Error))
+            {
+                return Err(format!(
+                    "invalid `format` in the `partitioned` annotation: {fmt}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Effective identity format for a TIME partition: the explicit `format=`
     /// override, else the per-grain default. `None` for `dynamic` — its
     /// identity is a caller-supplied key, not a formatted instant, so there is
@@ -705,12 +719,11 @@ pub struct DelegateToGitRepoDetails {
 
 pub fn merge_assets(assets: Vec<ParseAssetsResult>) -> Vec<ParseAssetsResult> {
     let mut arr: Vec<ParseAssetsResult> = vec![];
+    let mut index: HashMap<(AssetKind, String), usize> = HashMap::new();
     for asset in assets {
         // Remove duplicates
-        if let Some(existing) = arr
-            .iter_mut()
-            .find(|x| x.path == asset.path && x.kind == asset.kind)
-        {
+        if let Some(&i) = index.get(&(asset.kind, asset.path.clone())) {
+            let existing = &mut arr[i];
             // merge access types — a None on either side means ambiguous
             // usage (unknown access), which poisons the merge to None;
             // otherwise delegate to the shared truth table.
@@ -721,6 +734,7 @@ pub fn merge_assets(assets: Vec<ParseAssetsResult>) -> Vec<ParseAssetsResult> {
             // merge columns: union the column sets and merge access types per column
             existing.columns = merge_column_maps(existing.columns.take(), asset.columns);
         } else {
+            index.insert((asset.kind, asset.path.clone()), arr.len());
             arr.push(asset);
         }
     }
@@ -1086,6 +1100,13 @@ fn consume_keyword<'a>(rest: &'a str, kw: &str) -> Option<&'a str> {
 
 pub fn parse_pipeline_annotations(code: &str) -> PipelineAnnotations {
     let mut out = PipelineAnnotations::default();
+    // Accumulating annotations dedup through these sets so a long header stays
+    // linear; the output vectors keep first-seen order.
+    let mut seen_libs: HashSet<String> = HashSet::new();
+    let mut seen_mute: HashSet<TriggerSpec> = HashSet::new();
+    let mut seen_measures: HashSet<String> = HashSet::new();
+    let mut seen_dimensions: HashSet<String> = HashSet::new();
+    let mut seen_triggers: HashSet<TriggerSpec> = HashSet::new();
 
     for raw_line in code.lines() {
         let line = raw_line.trim_start();
@@ -1133,7 +1154,7 @@ pub fn parse_pipeline_annotations(code: &str) -> PipelineAnnotations {
             if !path.is_empty()
                 && !path.contains(char::is_whitespace)
                 && path.contains('/')
-                && !out.use_libs.iter().any(|p| p == path)
+                && seen_libs.insert(path.to_string())
             {
                 out.use_libs.push(path.to_string());
             }
@@ -1218,7 +1239,7 @@ pub fn parse_pipeline_annotations(code: &str) -> PipelineAnnotations {
             if arg == "all" {
                 out.mute_all = true;
             } else if let Some(spec @ TriggerSpec::Asset { .. }) = parse_trigger_spec(arg) {
-                if !out.mute.contains(&spec) {
+                if seen_mute.insert(spec.clone()) {
                     out.mute.push(spec);
                 }
             }
@@ -1254,7 +1275,7 @@ pub fn parse_pipeline_annotations(code: &str) -> PipelineAnnotations {
         // Malformed lines drop fail-safe like the rest of the annotation family.
         if let Some(after_kw) = consume_keyword(rest, "measure") {
             if let Some(spec) = parse_measure_spec(after_kw.trim()) {
-                if !out.measures.iter().any(|m| m.name == spec.name) {
+                if seen_measures.insert(spec.name.clone()) {
                     out.measures.push(spec);
                 }
             }
@@ -1263,7 +1284,7 @@ pub fn parse_pipeline_annotations(code: &str) -> PipelineAnnotations {
 
         if let Some(after_kw) = consume_keyword(rest, "dimension") {
             if let Some(spec) = parse_dimension_spec(after_kw.trim()) {
-                if !out.dimensions.iter().any(|d| d.name == spec.name) {
+                if seen_dimensions.insert(spec.name.clone()) {
                     out.dimensions.push(spec);
                 }
             }
@@ -1287,7 +1308,7 @@ pub fn parse_pipeline_annotations(code: &str) -> PipelineAnnotations {
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty());
                 }
-                if !out.triggers.contains(&trig) {
+                if seen_triggers.insert(trig.clone()) {
                     out.triggers.push(trig);
                 }
             }
@@ -2370,6 +2391,18 @@ mod pipeline_annotation_tests {
         assert_eq!(p.tz.as_deref(), Some("UTC"));
         assert_eq!(p.format.as_deref(), Some("YYYY-MM-DD"));
         assert_eq!(p.start.as_deref(), Some("2024-01-01"));
+    }
+
+    #[test]
+    fn partitioned_format_must_render() {
+        let spec = |fmt: &str| {
+            parse_pipeline_annotations(&format!("// partitioned daily format=\"{fmt}\""))
+                .partition
+                .expect("partition")
+        };
+        assert!(spec("%Y-%m-%d").validate().is_ok());
+        assert!(spec("%Q").validate().is_err());
+        assert!(spec("%Y-%").validate().is_err());
     }
 
     #[test]

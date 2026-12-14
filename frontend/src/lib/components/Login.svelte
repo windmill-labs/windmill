@@ -18,6 +18,7 @@
 
 <script lang="ts">
 	import { goto } from '$lib/navigation'
+	import { defaultAppRoute } from '$lib/defaultAppRoute'
 	import { isWorkspaceId } from '$lib/utils/workspaceId'
 	import Auth0Icon from '$lib/components/icons/Auth0Icon.svelte'
 	import GithubIcon from '$lib/components/icons/GithubIcon.svelte'
@@ -30,7 +31,7 @@
 
 	import { OauthService, UserService, WorkspaceService } from '$lib/gen'
 	import { usersWorkspaceStore, workspaceStore, userStore, roleCapabilities } from '$lib/stores'
-	import { emptyString, escapeHtml, parseQueryParams } from '$lib/utils'
+	import { escapeHtml, parseQueryParams } from '$lib/utils'
 	import { getUserExt } from '$lib/user'
 	import { sendUserToast } from '$lib/toast'
 	import { isCloudHosted } from '$lib/cloud'
@@ -244,9 +245,6 @@
 	let disablePasswordLogin = $state(false)
 	let autoRedirecting = $state(false)
 	let oauthFlowDone = false
-
-	// The method that worked last time leads: the form takes the top of the card, already open.
-	let passwordFirst = $derived(lastUsedPassword && !disablePasswordLogin && !autoRedirecting)
 
 	// Errors that belong to the credentials the user just submitted: they stay under the
 	// password field until either field changes, so a stale message can't outlive its attempt.
@@ -476,9 +474,9 @@
 					let defaultApp = await WorkspaceService.getWorkspaceDefaultApp({
 						workspace: $workspaceStore!
 					})
-					if (!emptyString(defaultApp.default_app_path)) {
-						const prefix = defaultApp.default_app_raw ? '/apps_raw/get' : '/apps/get'
-						goto(`${prefix}/${defaultApp.default_app_path}`)
+					const defaultAppPage = defaultAppRoute(defaultApp)
+					if (defaultAppPage) {
+						goto(defaultAppPage)
 					} else {
 						goto(resolvedRd ?? '/')
 					}
@@ -509,9 +507,7 @@
 			lastUsed = previewConfig.lastUsed
 			showPassword =
 				!disablePasswordLogin &&
-				(lastUsedPassword ||
-					(logins.length === 0 && !saml) ||
-					(email != undefined && email.length > 0))
+				((logins.length === 0 && !saml) || (email != undefined && email.length > 0))
 			onOptionsLoaded?.({ hasThirdParty: logins.length > 0 || !!saml })
 			return
 		}
@@ -544,11 +540,11 @@
 		}
 
 		lastUsed = getLastLoginMethod()
+		// A remembered password login only badges the entry point: the form stays closed while
+		// third-party logins exist, so a stale record cannot change the card's layout.
 		showPassword =
 			!disablePasswordLogin &&
-			(lastUsedPassword ||
-				(logins?.length === 0 && !saml) ||
-				(email != undefined && email.length > 0))
+			((logins?.length === 0 && !saml) || (email != undefined && email.length > 0))
 
 		onOptionsLoaded?.({ hasThirdParty: (logins?.length ?? 0) > 0 || !!saml })
 
@@ -618,9 +614,12 @@
 		}
 	})
 
-	function popupListener(event) {
+	// The window the login was opened in: only its callback page may complete it.
+	let loginPopup: Window | null = null
+
+	function popupListener(event: MessageEvent) {
 		let data = event.data
-		// console.log('popupListener', data, event.origin, window.location.origin)
+		if (event.source !== loginPopup) return
 		if (!sameTopDomainOrigin(event.origin, window.location.origin)) {
 			console.log('popupListener from different origin', event.origin, window.location.origin)
 			return
@@ -718,6 +717,7 @@
 			window.addEventListener('message', popupListener)
 			window.addEventListener('storage', handleStorageEvent)
 			const win = window.open(url, '_blank', 'popup')
+			loginPopup = win
 			if (!win) {
 				window.removeEventListener('message', popupListener)
 				window.removeEventListener('storage', handleStorageEvent)
@@ -972,25 +972,26 @@
 			</div>
 		</div>
 	{:else}
-		{#if !passwordFirst}
-			{@render providerButtons()}
-			{#if !autoRedirecting && !disablePasswordLogin && (saml || (logins && logins.length > 0))}
-				{@render orDivider()}
-				<!-- Only an entry point to the form below: once that is open the divider is what
-				separates the two ways in. -->
-				{#if !showPassword}
-					<div class="center-center">
-						<Button
-							unifiedSize="sm"
-							variant="subtle"
-							onClick={() => {
-								showPassword = true
-							}}
-						>
-							Log in without third-party
-						</Button>
-					</div>
-				{/if}
+		{@render providerButtons()}
+		{#if !autoRedirecting && !disablePasswordLogin && (saml || (logins && logins.length > 0))}
+			{@render orDivider()}
+			<!-- Only an entry point to the form below: once that is open the divider is what
+			separates the two ways in. -->
+			{#if !showPassword}
+				<div class="center-center gap-1">
+					<Button
+						unifiedSize="sm"
+						variant="subtle"
+						onClick={() => {
+							showPassword = true
+						}}
+					>
+						Log in without third-party
+					</Button>
+					{#if lastUsedPassword}
+						<Badge color="blue" small class="!px-1 !py-0 !text-[10px] leading-4">Last used</Badge>
+					{/if}
+				</div>
 			{/if}
 		{/if}
 
@@ -1102,11 +1103,6 @@
 					</p>
 				{/if}
 			</div>
-		{/if}
-
-		{#if passwordFirst && (saml || (logins && logins.length > 0))}
-			{@render orDivider()}
-			{@render providerButtons()}
 		{/if}
 	{/if}
 </div>

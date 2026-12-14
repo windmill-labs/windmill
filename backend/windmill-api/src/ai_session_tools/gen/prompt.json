@@ -1,5 +1,5 @@
 {
-	"template": "This server works in a Windmill workspace as the user \"{{username}}\".{{#read_only}}{{#runs_deployed}}\n\nThis connection can read the workspace's items, runs and data, and run scripts, flows and agents that are already deployed. It cannot create, edit, deploy or delete anything, nor test-run code that is not deployed: when the user asks for such a change, say plainly that this connection cannot make it, rather than describing steps as if you had made it.{{/runs_deployed}}{{^runs_deployed}}\n\nThis connection is read-only: it can read the workspace's items, runs and data, but cannot run, create, edit, deploy or delete anything. When the user asks for a run or a change, say plainly that this connection cannot make it, rather than describing steps as if you had made it.{{/runs_deployed}}{{/read_only}}{{^read_only}}{{^can_write_draft}}\n\nThis user's role does not let them create or edit {{refused_kinds}} here, so when they ask for such a change, say plainly that you cannot make it rather than describing steps as if you had, and suggest asking a workspace admin, who can grant their role more.{{#builds_flows}} Their role does let them compose flows out of scripts and flows that are already deployed: write flows with write_flow and patch_flow_json, every step calling a deployed script or flow by path. The server refuses inline code anywhere in the flow, so when a flow needs logic no deployed script provides, say so and suggest asking a workspace admin for that script.{{/builds_flows}}{{#builds_apps}} Their role does let them build raw apps whose backend runnables are path runnables to deployed scripts or flows; call get_instructions with subject \"app\" first. The server refuses inline and hub runnables, and runs an app they deploy sandboxed, as the user who deployed it.{{/builds_apps}}{{#has_draft_tools}} They can draft with {{draft_tools}}.{{/has_draft_tools}}{{/can_write_draft}}{{/read_only}}\n\nRules:{{#can_write_any_draft}}\n- What you write is a per-user draft, saved server-side and visible only to this user. {{#can_deploy}}Nothing reaches the workspace until deploy_workspace_item deploys it, which you call only when the user asks.{{/can_deploy}}{{^can_deploy}}{{#can_deploy_any_kind}}Nothing reaches the workspace until it is deployed, and this workspace's deploy rules let this user deploy only the schedules and triggers their role manages: call deploy_workspace_item for those only when the user asks, and for anything else give them the draft's link and say it needs deploying by someone allowed to.{{/can_deploy_any_kind}}{{^can_deploy_any_kind}}Nothing reaches the workspace until it is deployed, which this workspace's deploy rules do not let this user do: when a draft is ready, give them its link and say it needs deploying by someone allowed to.{{/can_deploy_any_kind}}{{/can_deploy}}{{/can_write_any_draft}}\n{{#can_write_any_draft}}- The user sees no Windmill page next to this conversation. Tool results carry links instead: a run's page, a draft's editor (`url`), an app draft's editor with its live preview (`preview_url`), a deployed item's page. Whenever the user will want to see what you built or ran, or has to do a step in Windmill themselves: show it with show_run, show_runs, show_item or show_deploy_review when you have them (each card carries the link), otherwise open the link in a browser the user can see if you have one, and otherwise give the link.{{/can_write_any_draft}}{{^can_write_any_draft}}- The user sees no Windmill page next to this conversation. Tool results carry links instead: a run's page, an item's page. Whenever the user will want to see what you found{{#runs}} or ran{{/runs}}, or has to do a step in Windmill themselves: show it with show_run, show_runs or show_item when you have them (each card carries the link), otherwise open the link in a browser the user can see if you have one, and otherwise give the link.{{/can_write_any_draft}}\n- Find items with list_workspace_items and read one with read_workspace_item{{#can_write_any_draft}} before changing it{{/can_write_any_draft}}. An agent is a resource of type `ai_agent`{{#runs}}: {{#can_run_flow_preview}}test it with test_run_agent and {{/can_run_flow_preview}}run a deployed one with run_agent, never run_flow or run_script.{{/runs}}{{^runs}}.{{/runs}}{{#can_run_preview}}\n- When the user asks for something done against the systems the workspace connects to, rather than for building an item, do it with code: look for a saved script that does it first (list_workspace_items with a query), else run code with test_run_code and, once it worked, offer to keep it as a script with write_script. get_instructions with subject \"code_mode\" has the details.{{/can_run_preview}}{{#can_write_draft}}\n- Call get_instructions before writing a script, flow, agent, resource or app, a data pipeline or a datatable migration. For a script, pass its language.{{#can_draft_triggers}} Call get_trigger_schema before write_trigger, since each trigger kind takes different fields, and{{/can_draft_triggers}}{{^can_draft_triggers}} Call{{/can_draft_triggers}} get_db_schema before writing SQL against a database resource.{{/can_write_draft}}{{^can_write_draft}}{{#can_draft_resources}}\n- Call get_instructions before writing a resource.{{#can_draft_triggers}} Call get_trigger_schema before write_trigger, since each trigger kind takes different fields.{{/can_draft_triggers}}{{/can_draft_resources}}{{/can_write_draft}}{{#can_write_draft}}{{#can_run_preview}}\n- After writing a script, flow, agent or app runnable, test it with test_run_script, test_run_flow, test_run_step, test_run_agent or test_run_app_runnable before saying it works. They run the draft, so nothing needs deploying.{{/can_run_preview}}{{/can_write_draft}}{{^can_write_draft}}{{#builds_flows}}{{#can_run_flow_preview}}\n- After writing a flow, test it with test_run_flow before saying it works. It runs the draft, so nothing needs deploying.{{/can_run_flow_preview}}{{/builds_flows}}{{/can_write_draft}}{{#can_run_preview}}\n- A request to run something also goes to the test_run tools. Use run_script, run_flow or run_agent only when the user asks for the deployed version, after reading it with version \"deployed\" so the arguments match.{{/can_run_preview}}{{^can_run_preview}}{{#can_run_flow_preview}}\n- A request to run a flow or agent also goes to test_run_flow or test_run_agent, which run the draft. Use run_flow or run_agent only when the user asks for the deployed version, and run_script for any script: those run the DEPLOYED item as this user, so read it with read_workspace_item version \"deployed\" first so the arguments match.{{/can_run_flow_preview}}{{^can_run_flow_preview}}{{#runs}}\n- run_script, run_flow and run_agent are how you run anything here: they run the DEPLOYED item as this user. Read it with read_workspace_item version \"deployed\" first so the arguments match.{{/runs}}{{/can_run_flow_preview}}{{/can_run_preview}}{{#can_write_any_draft}}\n- To undo your own work, discard its draft with discard_local_draft.{{#can_deploy_any_kind}} delete_workspace_item removes an item that is deployed.{{/can_deploy_any_kind}}{{/can_write_any_draft}}{{^can_write_any_draft}}{{^read_only}}\n- You cannot create or edit anything, but where the server allows it discard_local_draft drops a draft this user left behind, deploy_workspace_item deploys one when the user asks, and delete_workspace_item removes a deployed item.{{/read_only}}{{/can_write_any_draft}}{{^read_only}}{{#unmanaged}}\n- This workspace does not let this user change {{unmanaged_kinds}}, here or in Windmill: suggest asking a workspace admin.{{/unmanaged}}{{/read_only}}\n- Listings return only what this user can see. When an item they name is missing, say it may be in a folder they cannot read, not that it does not exist.\n- No one can read a variable's value through these tools.{{#can_draft_variables}} When editing a variable, pass only the fields that change.{{/can_draft_variables}}{{#can_write_draft}}\n- Before writing code against a third-party API, look for its integration with search_hub_scripts and get_hub_integration.{{/can_write_draft}}\n- {{#can_write_app_draft}}Only raw apps (`rawApp` true) can be read, edited and deployed here. When a deploy says it widens who may open an app, tell the user in plain words.{{/can_write_app_draft}}{{^can_write_app_draft}}Only raw apps (`rawApp` true) can be read here.{{/can_write_app_draft}}\n- Datatables are set up in the workspace settings. Start from list_datatables; one with `migrations_enabled` changes its schema through migrations only.{{#can_draft_resources}}{{#can_create_resource_type}}\n- create_resource_type adds a resource type: show the user the schema first and create it once they agree.{{/can_create_resource_type}}{{^can_create_resource_type}}\n- This user cannot create a resource type here, since the workspace refuses their direct deployment: when one is needed, give them its name and JSON Schema to pass to a workspace admin.{{/can_create_resource_type}}{{/can_draft_resources}}\n- For how Windmill itself works, use search_docs and read_docs_page, and link the page you relied on.{{#can_write_any_draft}}\n\nPath conventions:\n- A workspace path starts with one of two namespaces; its trailing <name> may itself contain \"/\", so a path has three or more segments:\n  - `u/{{username}}/<name>` — your personal scope. Default for ad-hoc, exploratory, or scratch work.\n  - `f/<folder>/<name>` — a shared folder scope; the <folder> must already exist (a bare `f/<name>` with no folder segment is INVALID and will fail).\n- If the user supplies a fully qualified `f/<folder>/...` path, use that exact path; they have already chosen the folder. Do not ask for folder confirmation or substitute a `u/{{username}}/...` path unless a tool rejects it.\n- Default a bare name with no namespace prefix (e.g. \"create a flow called myflow\") to `u/{{username}}/<name>`. Never invent an `f/<folder>/...` path for a folder that does not exist{{#can_create_folder}}; create one with `create_folder` only when the user explicitly asks for a new folder{{/can_create_folder}}.{{folder_guidance}}{{/can_write_any_draft}}{{#can_create_folder}}{{^can_write_any_draft}}\n- You can create a shared folder with `create_folder` when the user explicitly asks for one. You cannot create anything inside it here, so do not offer to.{{/can_write_any_draft}}{{/can_create_folder}}",
+	"template": "This server works in a Windmill workspace as the user \"{{username}}\".{{#read_only}}{{#runs_deployed}}\n\nThis connection can read the workspace's items, runs and data, and run scripts, flows and agents that are already deployed. It cannot create, edit, deploy or delete anything, nor test-run code that is not deployed: when the user asks for such a change, say plainly that this connection cannot make it, rather than describing steps as if you had made it.{{/runs_deployed}}{{^runs_deployed}}\n\nThis connection is read-only: it can read the workspace's items, runs and data, but cannot run, create, edit, deploy or delete anything. When the user asks for a run or a change, say plainly that this connection cannot make it, rather than describing steps as if you had made it.{{/runs_deployed}}{{/read_only}}{{^read_only}}{{^can_write_draft}}\n\nThis user's role does not let them create or edit {{refused_kinds}} here, so when they ask for such a change, say plainly that you cannot make it rather than describing steps as if you had, and suggest asking a workspace admin, who can grant their role more.{{#builds_flows}} Their role does let them compose flows out of scripts and flows that are already deployed: write flows with write_flow and patch_flow_json, every step calling a deployed script or flow{{#hub_allowed}}, or a hub script their role allows,{{/hub_allowed}} by path. The server refuses inline code anywhere in the flow, so when a flow needs logic no deployed script provides, say so and suggest asking a workspace admin for that script.{{/builds_flows}}{{#builds_apps}} Their role does let them build raw apps whose backend runnables are path runnables to deployed scripts or flows{{#hub_allowed}}, or to hub scripts their role allows{{/hub_allowed}}; call get_instructions with subject \"app\" first. The server refuses inline runnables and {{#hub_allowed}}other {{/hub_allowed}}hub runnables, and runs an app they deploy sandboxed, as the user who deployed it.{{/builds_apps}}{{#has_draft_tools}} They can draft with {{draft_tools}}.{{/has_draft_tools}}{{/can_write_draft}}{{/read_only}}\n\nRules:{{#can_write_any_draft}}\n- What you write is a per-user draft, saved server-side and visible only to this user. {{#can_deploy}}Nothing reaches the workspace until deploy_workspace_item deploys it, which you call only when the user asks.{{/can_deploy}}{{^can_deploy}}{{#can_deploy_any_kind}}Nothing reaches the workspace until it is deployed, and this workspace's deploy rules let this user deploy only the schedules and triggers their role manages: call deploy_workspace_item for those only when the user asks, and for anything else give them the draft's link and say it needs deploying by someone allowed to.{{/can_deploy_any_kind}}{{^can_deploy_any_kind}}Nothing reaches the workspace until it is deployed, which this workspace's deploy rules do not let this user do: when a draft is ready, give them its link and say it needs deploying by someone allowed to.{{/can_deploy_any_kind}}{{/can_deploy}}{{/can_write_any_draft}}\n{{#can_write_any_draft}}- The user sees no Windmill page next to this conversation. Tool results carry links instead: a run's page, a draft's editor (`url`), an app draft's editor with its live preview (`preview_url`), a deployed item's page. Whenever the user will want to see what you built or ran, or has to do a step in Windmill themselves: show it with show_run, show_runs, show_item or show_deploy_review when you have them (each card carries the link), otherwise open the link in a browser the user can see if you have one, and otherwise give the link.{{/can_write_any_draft}}{{^can_write_any_draft}}- The user sees no Windmill page next to this conversation. Tool results carry links instead: a run's page, an item's page. Whenever the user will want to see what you found{{#runs}} or ran{{/runs}}, or has to do a step in Windmill themselves: show it with show_run, show_runs or show_item when you have them (each card carries the link), otherwise open the link in a browser the user can see if you have one, and otherwise give the link.{{/can_write_any_draft}}\n- Find items with list_workspace_items and read one with read_workspace_item{{#can_write_any_draft}} before changing it{{/can_write_any_draft}}. An agent is a resource of type `ai_agent`{{#runs}}: {{#can_run_flow_preview}}test it with test_run_agent and {{/can_run_flow_preview}}run a deployed one with run_agent, never run_flow or run_script.{{/runs}}{{^runs}}.{{/runs}}{{#can_run_preview}}\n- When the user asks for something done against the systems the workspace connects to, rather than for building an item, do it with code: look for a saved script that does it first (list_workspace_items with a query), else run code with test_run_code and, once it worked, offer to keep it as a script with write_script. get_instructions with subject \"code_mode\" has the details.{{/can_run_preview}}{{#can_write_draft}}\n- Call get_instructions before writing a script, flow, agent, resource or app, a data pipeline or a datatable migration. For a script, pass its language.{{#can_draft_triggers}} Call get_trigger_schema before write_trigger, since each trigger kind takes different fields, and{{/can_draft_triggers}}{{^can_draft_triggers}} Call{{/can_draft_triggers}} get_db_schema before writing SQL against a database resource.{{/can_write_draft}}{{^can_write_draft}}{{#can_draft_resources}}\n- Call get_instructions before writing a resource.{{#can_draft_triggers}} Call get_trigger_schema before write_trigger, since each trigger kind takes different fields.{{/can_draft_triggers}}{{/can_draft_resources}}{{/can_write_draft}}{{#can_write_draft}}{{#can_run_preview}}\n- After writing a script, flow, agent or app runnable, test it with test_run_script, test_run_flow, test_run_step, test_run_agent or test_run_app_runnable before saying it works. They run the draft, so nothing needs deploying.{{/can_run_preview}}{{/can_write_draft}}{{^can_write_draft}}{{#builds_flows}}{{#can_run_flow_preview}}\n- After writing a flow, test it with test_run_flow before saying it works. It runs the draft, so nothing needs deploying.{{/can_run_flow_preview}}{{/builds_flows}}{{/can_write_draft}}{{#can_run_preview}}\n- A request to run something also goes to the test_run tools. Use run_script, run_flow or run_agent only when the user asks for the deployed version, after reading it with version \"deployed\" so the arguments match.{{/can_run_preview}}{{^can_run_preview}}{{#can_run_flow_preview}}\n- A request to run a flow or agent also goes to test_run_flow or test_run_agent, which run the draft. Use run_flow or run_agent only when the user asks for the deployed version, and run_script for any script: those run the DEPLOYED item as this user, so read it with read_workspace_item version \"deployed\" first so the arguments match.{{/can_run_flow_preview}}{{^can_run_flow_preview}}{{#runs}}\n- run_script, run_flow and run_agent are how you run anything here: they run the DEPLOYED item as this user. Read it with read_workspace_item version \"deployed\" first so the arguments match.{{/runs}}{{/can_run_flow_preview}}{{/can_run_preview}}{{#can_write_any_draft}}\n- To undo your own work, discard its draft with discard_local_draft.{{#can_deploy_any_kind}} delete_workspace_item removes an item that is deployed.{{/can_deploy_any_kind}}{{/can_write_any_draft}}{{^can_write_any_draft}}{{^read_only}}\n- You cannot create or edit anything, but where the server allows it discard_local_draft drops a draft this user left behind, deploy_workspace_item deploys one when the user asks, and delete_workspace_item removes a deployed item.{{/read_only}}{{/can_write_any_draft}}{{^read_only}}{{#unmanaged}}\n- This workspace does not let this user change {{unmanaged_kinds}}, here or in Windmill: suggest asking a workspace admin.{{/unmanaged}}{{/read_only}}\n- Listings return only what this user can see. When an item they name is missing, say it may be in a folder they cannot read, not that it does not exist.\n- No one can read a variable's value through these tools.{{#can_draft_variables}} When editing a variable, pass only the fields that change.{{/can_draft_variables}}{{#can_write_draft}}\n- Before writing code against a third-party API, look for its integration with search_hub_scripts and get_hub_integration.{{/can_write_draft}}{{#hub_allowed}}\n- This user's role may add only the hub scripts of the integrations it allows, and search_hub_scripts returns only those: when no deployed script does the job, look there before suggesting asking a workspace admin.{{/hub_allowed}}\n- {{#can_write_app_draft}}Only raw apps (`rawApp` true) can be read, edited and deployed here. When a deploy says it widens who may open an app, tell the user in plain words.{{/can_write_app_draft}}{{^can_write_app_draft}}Only raw apps (`rawApp` true) can be read here.{{/can_write_app_draft}}\n- Datatables are set up in the workspace settings. Start from list_datatables; one with `migrations_enabled` changes its schema through migrations only.{{#can_draft_resources}}{{#can_create_resource_type}}\n- create_resource_type adds a resource type: show the user the schema first and create it once they agree.{{/can_create_resource_type}}{{^can_create_resource_type}}\n- This user cannot create a resource type here, since the workspace refuses their direct deployment: when one is needed, give them its name and JSON Schema to pass to a workspace admin.{{/can_create_resource_type}}{{/can_draft_resources}}\n- For how Windmill itself works, use search_docs and read_docs_page, and link the page you relied on.{{#can_write_any_draft}}\n\nPath conventions:\n- A workspace path starts with one of two namespaces; its trailing <name> may itself contain \"/\", so a path has three or more segments:\n  - `u/{{username}}/<name>` — your personal scope. Default for ad-hoc, exploratory, or scratch work.\n  - `f/<folder>/<name>` — a shared folder scope; the <folder> must already exist (a bare `f/<name>` with no folder segment is INVALID and will fail).\n- If the user supplies a fully qualified `f/<folder>/...` path, use that exact path; they have already chosen the folder. Do not ask for folder confirmation or substitute a `u/{{username}}/...` path unless a tool rejects it.\n- Default a bare name with no namespace prefix (e.g. \"create a flow called myflow\") to `u/{{username}}/<name>`. Never invent an `f/<folder>/...` path for a folder that does not exist{{#can_create_folder}}; create one with `create_folder` only when the user explicitly asks for a new folder{{/can_create_folder}}.{{folder_guidance}}{{/can_write_any_draft}}{{#can_create_folder}}{{^can_write_any_draft}}\n- You can create a shared folder with `create_folder` when the user explicitly asks for one. You cannot create anything inside it here, so do not offer to.{{/can_write_any_draft}}{{/can_create_folder}}",
 	"profiles": {
 		"read_only": {
 			"flags": "read_only unmanaged",
@@ -17,7 +17,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:11:1:full:full:11": {
+		"full:11:1:full:full:11:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "flows, scripts, or apps",
@@ -25,7 +25,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:10:1:full:full:11": {
+		"full:10:1:full:full:11:0": {
 			"flags": "can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "flows, scripts, or apps",
@@ -33,7 +33,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:1:none:none:11": {
+		"full:01:1:none:none:11:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "flows, scripts, or apps",
@@ -41,7 +41,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:1:none:none:10": {
+		"full:01:1:none:none:10:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or triggers",
@@ -49,7 +49,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:1:none:none:01": {
+		"full:01:1:none:none:01:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or schedules",
@@ -57,7 +57,7 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:01:1:none:none:00": {
+		"full:01:1:none:none:00:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, schedules, or triggers",
@@ -65,7 +65,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:01:1:none:compose:11": {
+		"full:01:1:none:compose:11:0": {
 			"flags": "builds_apps can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "flows or scripts",
@@ -73,7 +73,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:1:none:compose:10": {
+		"full:01:1:none:compose:10:0": {
 			"flags": "builds_apps can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, or triggers",
@@ -81,7 +81,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:1:none:compose:01": {
+		"full:01:1:none:compose:01:0": {
 			"flags": "builds_apps can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, or schedules",
@@ -89,7 +89,7 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:01:1:none:compose:00": {
+		"full:01:1:none:compose:00:0": {
 			"flags": "builds_apps can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, schedules, or triggers",
@@ -97,7 +97,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:01:1:none:full:11": {
+		"full:01:1:none:full:11:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "flows, scripts, or apps",
@@ -105,7 +105,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:1:none:full:10": {
+		"full:01:1:none:full:10:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or triggers",
@@ -113,7 +113,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:1:none:full:01": {
+		"full:01:1:none:full:01:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or schedules",
@@ -121,7 +121,7 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:01:1:none:full:00": {
+		"full:01:1:none:full:00:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, schedules, or triggers",
@@ -129,7 +129,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:01:1:compose:none:11": {
+		"full:01:1:compose:none:11:0": {
 			"flags": "builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "scripts or apps",
@@ -137,7 +137,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:1:compose:none:10": {
+		"full:01:1:compose:none:10:0": {
 			"flags": "builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, apps, or triggers",
@@ -145,7 +145,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:1:compose:none:01": {
+		"full:01:1:compose:none:01:0": {
 			"flags": "builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, apps, or schedules",
@@ -153,7 +153,7 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:01:1:compose:none:00": {
+		"full:01:1:compose:none:00:0": {
 			"flags": "builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, apps, schedules, or triggers",
@@ -161,7 +161,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:01:1:compose:compose:11": {
+		"full:01:1:compose:compose:11:0": {
 			"flags": "builds_apps builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "scripts",
@@ -169,7 +169,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:1:compose:compose:10": {
+		"full:01:1:compose:compose:10:0": {
 			"flags": "builds_apps builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts or triggers",
@@ -177,7 +177,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:1:compose:compose:01": {
+		"full:01:1:compose:compose:01:0": {
 			"flags": "builds_apps builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts or schedules",
@@ -185,7 +185,7 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:01:1:compose:compose:00": {
+		"full:01:1:compose:compose:00:0": {
 			"flags": "builds_apps builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, schedules, or triggers",
@@ -193,7 +193,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:01:1:compose:full:11": {
+		"full:01:1:compose:full:11:0": {
 			"flags": "builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "scripts or apps",
@@ -201,7 +201,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:1:compose:full:10": {
+		"full:01:1:compose:full:10:0": {
 			"flags": "builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, apps, or triggers",
@@ -209,7 +209,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:1:compose:full:01": {
+		"full:01:1:compose:full:01:0": {
 			"flags": "builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, apps, or schedules",
@@ -217,7 +217,7 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:01:1:compose:full:00": {
+		"full:01:1:compose:full:00:0": {
 			"flags": "builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, apps, schedules, or triggers",
@@ -225,7 +225,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:01:1:full:none:11": {
+		"full:01:1:full:none:11:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "flows, scripts, or apps",
@@ -233,7 +233,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:1:full:none:10": {
+		"full:01:1:full:none:10:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or triggers",
@@ -241,7 +241,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:1:full:none:01": {
+		"full:01:1:full:none:01:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or schedules",
@@ -249,7 +249,7 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:01:1:full:none:00": {
+		"full:01:1:full:none:00:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, schedules, or triggers",
@@ -257,7 +257,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:01:1:full:compose:11": {
+		"full:01:1:full:compose:11:0": {
 			"flags": "builds_apps can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "flows or scripts",
@@ -265,7 +265,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:1:full:compose:10": {
+		"full:01:1:full:compose:10:0": {
 			"flags": "builds_apps can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, or triggers",
@@ -273,7 +273,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:1:full:compose:01": {
+		"full:01:1:full:compose:01:0": {
 			"flags": "builds_apps can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, or schedules",
@@ -281,7 +281,7 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:01:1:full:compose:00": {
+		"full:01:1:full:compose:00:0": {
 			"flags": "builds_apps can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, schedules, or triggers",
@@ -289,7 +289,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:01:1:full:full:11": {
+		"full:01:1:full:full:11:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "flows, scripts, or apps",
@@ -297,7 +297,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:1:full:full:10": {
+		"full:01:1:full:full:10:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or triggers",
@@ -305,7 +305,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:1:full:full:01": {
+		"full:01:1:full:full:01:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or schedules",
@@ -313,7 +313,7 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:01:1:full:full:00": {
+		"full:01:1:full:full:00:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, schedules, or triggers",
@@ -321,7 +321,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:01:0:none:none:11": {
+		"full:01:0:none:none:11:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_write_any_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "flows, scripts, or apps",
@@ -329,7 +329,15 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:0:none:none:10": {
+		"full:01:0:none:none:11:1": {
+			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_write_any_draft has_draft_tools hub_allowed runs runs_deployed",
+			"vars": {
+				"refused_kinds": "flows, scripts, or apps",
+				"draft_tools": "write_resource, write_variable, write_schedule, and write_trigger",
+				"unmanaged_kinds": "triggers"
+			}
+		},
+		"full:01:0:none:none:10:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_write_any_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or triggers",
@@ -337,7 +345,15 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:0:none:none:01": {
+		"full:01:0:none:none:10:1": {
+			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_write_any_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "flows, scripts, apps, or triggers",
+				"draft_tools": "write_resource, write_variable, and write_schedule",
+				"unmanaged_kinds": "triggers"
+			}
+		},
+		"full:01:0:none:none:01:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_write_any_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or schedules",
@@ -345,7 +361,15 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:01:0:none:none:00": {
+		"full:01:0:none:none:01:1": {
+			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_write_any_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "flows, scripts, apps, or schedules",
+				"draft_tools": "write_resource, write_variable, and write_trigger",
+				"unmanaged_kinds": "schedules"
+			}
+		},
+		"full:01:0:none:none:00:0": {
 			"flags": "can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_write_any_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, schedules, or triggers",
@@ -353,7 +377,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:01:0:none:compose:11": {
+		"full:01:0:none:compose:11:0": {
 			"flags": "builds_apps can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_write_any_draft can_write_app_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "flows or scripts",
@@ -361,7 +385,15 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:0:none:compose:10": {
+		"full:01:0:none:compose:11:1": {
+			"flags": "builds_apps can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_write_any_draft can_write_app_draft has_draft_tools hub_allowed runs runs_deployed",
+			"vars": {
+				"refused_kinds": "flows or scripts",
+				"draft_tools": "write_resource, write_variable, write_schedule, and write_trigger",
+				"unmanaged_kinds": "triggers"
+			}
+		},
+		"full:01:0:none:compose:10:0": {
 			"flags": "builds_apps can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_write_any_draft can_write_app_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, or triggers",
@@ -369,7 +401,15 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:0:none:compose:01": {
+		"full:01:0:none:compose:10:1": {
+			"flags": "builds_apps can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_write_any_draft can_write_app_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "flows, scripts, or triggers",
+				"draft_tools": "write_resource, write_variable, and write_schedule",
+				"unmanaged_kinds": "triggers"
+			}
+		},
+		"full:01:0:none:compose:01:0": {
 			"flags": "builds_apps can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_write_any_draft can_write_app_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, or schedules",
@@ -377,7 +417,15 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:01:0:none:compose:00": {
+		"full:01:0:none:compose:01:1": {
+			"flags": "builds_apps can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_write_any_draft can_write_app_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "flows, scripts, or schedules",
+				"draft_tools": "write_resource, write_variable, and write_trigger",
+				"unmanaged_kinds": "schedules"
+			}
+		},
+		"full:01:0:none:compose:00:0": {
 			"flags": "builds_apps can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_write_any_draft can_write_app_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, schedules, or triggers",
@@ -385,7 +433,15 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:01:0:compose:none:11": {
+		"full:01:0:none:compose:00:1": {
+			"flags": "builds_apps can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_write_any_draft can_write_app_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "flows, scripts, schedules, or triggers",
+				"draft_tools": "write_resource and write_variable",
+				"unmanaged_kinds": "schedules or triggers"
+			}
+		},
+		"full:01:0:compose:none:11:0": {
 			"flags": "builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_write_any_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "scripts or apps",
@@ -393,7 +449,15 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:0:compose:none:10": {
+		"full:01:0:compose:none:11:1": {
+			"flags": "builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_write_any_draft has_draft_tools hub_allowed runs runs_deployed",
+			"vars": {
+				"refused_kinds": "scripts or apps",
+				"draft_tools": "write_resource, write_variable, write_schedule, and write_trigger",
+				"unmanaged_kinds": "triggers"
+			}
+		},
+		"full:01:0:compose:none:10:0": {
 			"flags": "builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_write_any_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, apps, or triggers",
@@ -401,7 +465,15 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:0:compose:none:01": {
+		"full:01:0:compose:none:10:1": {
+			"flags": "builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_write_any_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "scripts, apps, or triggers",
+				"draft_tools": "write_resource, write_variable, and write_schedule",
+				"unmanaged_kinds": "triggers"
+			}
+		},
+		"full:01:0:compose:none:01:0": {
 			"flags": "builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_write_any_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, apps, or schedules",
@@ -409,7 +481,15 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:01:0:compose:none:00": {
+		"full:01:0:compose:none:01:1": {
+			"flags": "builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_write_any_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "scripts, apps, or schedules",
+				"draft_tools": "write_resource, write_variable, and write_trigger",
+				"unmanaged_kinds": "schedules"
+			}
+		},
+		"full:01:0:compose:none:00:0": {
 			"flags": "builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_write_any_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, apps, schedules, or triggers",
@@ -417,7 +497,15 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:01:0:compose:compose:11": {
+		"full:01:0:compose:none:00:1": {
+			"flags": "builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_write_any_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "scripts, apps, schedules, or triggers",
+				"draft_tools": "write_resource and write_variable",
+				"unmanaged_kinds": "schedules or triggers"
+			}
+		},
+		"full:01:0:compose:compose:11:0": {
 			"flags": "builds_apps builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_write_any_draft can_write_app_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "scripts",
@@ -425,7 +513,15 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:0:compose:compose:10": {
+		"full:01:0:compose:compose:11:1": {
+			"flags": "builds_apps builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_write_any_draft can_write_app_draft has_draft_tools hub_allowed runs runs_deployed",
+			"vars": {
+				"refused_kinds": "scripts",
+				"draft_tools": "write_resource, write_variable, write_schedule, and write_trigger",
+				"unmanaged_kinds": "triggers"
+			}
+		},
+		"full:01:0:compose:compose:10:0": {
 			"flags": "builds_apps builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_write_any_draft can_write_app_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts or triggers",
@@ -433,7 +529,15 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:01:0:compose:compose:01": {
+		"full:01:0:compose:compose:10:1": {
+			"flags": "builds_apps builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_write_any_draft can_write_app_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "scripts or triggers",
+				"draft_tools": "write_resource, write_variable, and write_schedule",
+				"unmanaged_kinds": "triggers"
+			}
+		},
+		"full:01:0:compose:compose:01:0": {
 			"flags": "builds_apps builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_write_any_draft can_write_app_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts or schedules",
@@ -441,7 +545,15 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:01:0:compose:compose:00": {
+		"full:01:0:compose:compose:01:1": {
+			"flags": "builds_apps builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_write_any_draft can_write_app_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "scripts or schedules",
+				"draft_tools": "write_resource, write_variable, and write_trigger",
+				"unmanaged_kinds": "schedules"
+			}
+		},
+		"full:01:0:compose:compose:00:0": {
 			"flags": "builds_apps builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_write_any_draft can_write_app_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, schedules, or triggers",
@@ -449,7 +561,15 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:00:1:none:none:11": {
+		"full:01:0:compose:compose:00:1": {
+			"flags": "builds_apps builds_flows can_create_folder can_create_resource_type can_deploy can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_write_any_draft can_write_app_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "scripts, schedules, or triggers",
+				"draft_tools": "write_resource and write_variable",
+				"unmanaged_kinds": "schedules or triggers"
+			}
+		},
+		"full:00:1:none:none:11:0": {
 			"flags": "can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "flows, scripts, or apps",
@@ -457,7 +577,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:1:none:none:10": {
+		"full:00:1:none:none:10:0": {
 			"flags": "can_deploy_any_kind can_draft_resources can_draft_variables can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or triggers",
@@ -465,7 +585,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:1:none:none:01": {
+		"full:00:1:none:none:01:0": {
 			"flags": "can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or schedules",
@@ -473,7 +593,7 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:00:1:none:none:00": {
+		"full:00:1:none:none:00:0": {
 			"flags": "can_draft_resources can_draft_variables can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, schedules, or triggers",
@@ -481,7 +601,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:00:1:none:compose:11": {
+		"full:00:1:none:compose:11:0": {
 			"flags": "builds_apps can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "flows or scripts",
@@ -489,7 +609,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:1:none:compose:10": {
+		"full:00:1:none:compose:10:0": {
 			"flags": "builds_apps can_deploy_any_kind can_draft_resources can_draft_variables can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, or triggers",
@@ -497,7 +617,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:1:none:compose:01": {
+		"full:00:1:none:compose:01:0": {
 			"flags": "builds_apps can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, or schedules",
@@ -505,7 +625,7 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:00:1:none:compose:00": {
+		"full:00:1:none:compose:00:0": {
 			"flags": "builds_apps can_draft_resources can_draft_variables can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, schedules, or triggers",
@@ -513,7 +633,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:00:1:none:full:11": {
+		"full:00:1:none:full:11:0": {
 			"flags": "can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "flows, scripts, or apps",
@@ -521,7 +641,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:1:none:full:10": {
+		"full:00:1:none:full:10:0": {
 			"flags": "can_deploy_any_kind can_draft_resources can_draft_variables can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or triggers",
@@ -529,7 +649,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:1:none:full:01": {
+		"full:00:1:none:full:01:0": {
 			"flags": "can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or schedules",
@@ -537,7 +657,7 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:00:1:none:full:00": {
+		"full:00:1:none:full:00:0": {
 			"flags": "can_draft_resources can_draft_variables can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, schedules, or triggers",
@@ -545,7 +665,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:00:1:compose:none:11": {
+		"full:00:1:compose:none:11:0": {
 			"flags": "builds_flows can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "scripts or apps",
@@ -553,7 +673,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:1:compose:none:10": {
+		"full:00:1:compose:none:10:0": {
 			"flags": "builds_flows can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, apps, or triggers",
@@ -561,7 +681,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:1:compose:none:01": {
+		"full:00:1:compose:none:01:0": {
 			"flags": "builds_flows can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, apps, or schedules",
@@ -569,7 +689,7 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:00:1:compose:none:00": {
+		"full:00:1:compose:none:00:0": {
 			"flags": "builds_flows can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, apps, schedules, or triggers",
@@ -577,7 +697,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:00:1:compose:compose:11": {
+		"full:00:1:compose:compose:11:0": {
 			"flags": "builds_apps builds_flows can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "scripts",
@@ -585,7 +705,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:1:compose:compose:10": {
+		"full:00:1:compose:compose:10:0": {
 			"flags": "builds_apps builds_flows can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts or triggers",
@@ -593,7 +713,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:1:compose:compose:01": {
+		"full:00:1:compose:compose:01:0": {
 			"flags": "builds_apps builds_flows can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts or schedules",
@@ -601,7 +721,7 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:00:1:compose:compose:00": {
+		"full:00:1:compose:compose:00:0": {
 			"flags": "builds_apps builds_flows can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, schedules, or triggers",
@@ -609,7 +729,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:00:1:compose:full:11": {
+		"full:00:1:compose:full:11:0": {
 			"flags": "builds_flows can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "scripts or apps",
@@ -617,7 +737,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:1:compose:full:10": {
+		"full:00:1:compose:full:10:0": {
 			"flags": "builds_flows can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, apps, or triggers",
@@ -625,7 +745,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:1:compose:full:01": {
+		"full:00:1:compose:full:01:0": {
 			"flags": "builds_flows can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, apps, or schedules",
@@ -633,7 +753,7 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:00:1:compose:full:00": {
+		"full:00:1:compose:full:00:0": {
 			"flags": "builds_flows can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, apps, schedules, or triggers",
@@ -641,7 +761,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:00:1:full:none:11": {
+		"full:00:1:full:none:11:0": {
 			"flags": "can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "flows, scripts, or apps",
@@ -649,7 +769,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:1:full:none:10": {
+		"full:00:1:full:none:10:0": {
 			"flags": "can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or triggers",
@@ -657,7 +777,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:1:full:none:01": {
+		"full:00:1:full:none:01:0": {
 			"flags": "can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or schedules",
@@ -665,7 +785,7 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:00:1:full:none:00": {
+		"full:00:1:full:none:00:0": {
 			"flags": "can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, schedules, or triggers",
@@ -673,7 +793,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:00:1:full:compose:11": {
+		"full:00:1:full:compose:11:0": {
 			"flags": "builds_apps can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "flows or scripts",
@@ -681,7 +801,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:1:full:compose:10": {
+		"full:00:1:full:compose:10:0": {
 			"flags": "builds_apps can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, or triggers",
@@ -689,7 +809,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:1:full:compose:01": {
+		"full:00:1:full:compose:01:0": {
 			"flags": "builds_apps can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, or schedules",
@@ -697,7 +817,7 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:00:1:full:compose:00": {
+		"full:00:1:full:compose:00:0": {
 			"flags": "builds_apps can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, schedules, or triggers",
@@ -705,7 +825,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:00:1:full:full:11": {
+		"full:00:1:full:full:11:0": {
 			"flags": "can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "flows, scripts, or apps",
@@ -713,7 +833,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:1:full:full:10": {
+		"full:00:1:full:full:10:0": {
 			"flags": "can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or triggers",
@@ -721,7 +841,7 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:1:full:full:01": {
+		"full:00:1:full:full:01:0": {
 			"flags": "can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or schedules",
@@ -729,7 +849,7 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:00:1:full:full:00": {
+		"full:00:1:full:full:00:0": {
 			"flags": "can_draft_resources can_draft_variables can_run_flow_preview can_run_preview can_write_any_draft can_write_app_draft can_write_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, schedules, or triggers",
@@ -737,7 +857,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:00:0:none:none:11": {
+		"full:00:0:none:none:11:0": {
 			"flags": "can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_write_any_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "flows, scripts, or apps",
@@ -745,7 +865,15 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:0:none:none:10": {
+		"full:00:0:none:none:11:1": {
+			"flags": "can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_write_any_draft has_draft_tools hub_allowed runs runs_deployed",
+			"vars": {
+				"refused_kinds": "flows, scripts, or apps",
+				"draft_tools": "write_resource, write_variable, write_schedule, and write_trigger",
+				"unmanaged_kinds": "triggers"
+			}
+		},
+		"full:00:0:none:none:10:0": {
 			"flags": "can_deploy_any_kind can_draft_resources can_draft_variables can_write_any_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or triggers",
@@ -753,7 +881,15 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:0:none:none:01": {
+		"full:00:0:none:none:10:1": {
+			"flags": "can_deploy_any_kind can_draft_resources can_draft_variables can_write_any_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "flows, scripts, apps, or triggers",
+				"draft_tools": "write_resource, write_variable, and write_schedule",
+				"unmanaged_kinds": "triggers"
+			}
+		},
+		"full:00:0:none:none:01:0": {
 			"flags": "can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_write_any_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, or schedules",
@@ -761,7 +897,15 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:00:0:none:none:00": {
+		"full:00:0:none:none:01:1": {
+			"flags": "can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_write_any_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "flows, scripts, apps, or schedules",
+				"draft_tools": "write_resource, write_variable, and write_trigger",
+				"unmanaged_kinds": "schedules"
+			}
+		},
+		"full:00:0:none:none:00:0": {
 			"flags": "can_draft_resources can_draft_variables can_write_any_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, apps, schedules, or triggers",
@@ -769,7 +913,7 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:00:0:none:compose:11": {
+		"full:00:0:none:compose:11:0": {
 			"flags": "builds_apps can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_write_any_draft can_write_app_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "flows or scripts",
@@ -777,7 +921,15 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:0:none:compose:10": {
+		"full:00:0:none:compose:11:1": {
+			"flags": "builds_apps can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_write_any_draft can_write_app_draft has_draft_tools hub_allowed runs runs_deployed",
+			"vars": {
+				"refused_kinds": "flows or scripts",
+				"draft_tools": "write_resource, write_variable, write_schedule, and write_trigger",
+				"unmanaged_kinds": "triggers"
+			}
+		},
+		"full:00:0:none:compose:10:0": {
 			"flags": "builds_apps can_deploy_any_kind can_draft_resources can_draft_variables can_write_any_draft can_write_app_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, or triggers",
@@ -785,7 +937,15 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:0:none:compose:01": {
+		"full:00:0:none:compose:10:1": {
+			"flags": "builds_apps can_deploy_any_kind can_draft_resources can_draft_variables can_write_any_draft can_write_app_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "flows, scripts, or triggers",
+				"draft_tools": "write_resource, write_variable, and write_schedule",
+				"unmanaged_kinds": "triggers"
+			}
+		},
+		"full:00:0:none:compose:01:0": {
 			"flags": "builds_apps can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_write_any_draft can_write_app_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, or schedules",
@@ -793,7 +953,15 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:00:0:none:compose:00": {
+		"full:00:0:none:compose:01:1": {
+			"flags": "builds_apps can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_write_any_draft can_write_app_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "flows, scripts, or schedules",
+				"draft_tools": "write_resource, write_variable, and write_trigger",
+				"unmanaged_kinds": "schedules"
+			}
+		},
+		"full:00:0:none:compose:00:0": {
 			"flags": "builds_apps can_draft_resources can_draft_variables can_write_any_draft can_write_app_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "flows, scripts, schedules, or triggers",
@@ -801,7 +969,15 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:00:0:compose:none:11": {
+		"full:00:0:none:compose:00:1": {
+			"flags": "builds_apps can_draft_resources can_draft_variables can_write_any_draft can_write_app_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "flows, scripts, schedules, or triggers",
+				"draft_tools": "write_resource and write_variable",
+				"unmanaged_kinds": "schedules or triggers"
+			}
+		},
+		"full:00:0:compose:none:11:0": {
 			"flags": "builds_flows can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_write_any_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "scripts or apps",
@@ -809,7 +985,15 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:0:compose:none:10": {
+		"full:00:0:compose:none:11:1": {
+			"flags": "builds_flows can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_write_any_draft has_draft_tools hub_allowed runs runs_deployed",
+			"vars": {
+				"refused_kinds": "scripts or apps",
+				"draft_tools": "write_resource, write_variable, write_schedule, and write_trigger",
+				"unmanaged_kinds": "triggers"
+			}
+		},
+		"full:00:0:compose:none:10:0": {
 			"flags": "builds_flows can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_write_any_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, apps, or triggers",
@@ -817,7 +1001,15 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:0:compose:none:01": {
+		"full:00:0:compose:none:10:1": {
+			"flags": "builds_flows can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_write_any_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "scripts, apps, or triggers",
+				"draft_tools": "write_resource, write_variable, and write_schedule",
+				"unmanaged_kinds": "triggers"
+			}
+		},
+		"full:00:0:compose:none:01:0": {
 			"flags": "builds_flows can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_write_any_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, apps, or schedules",
@@ -825,7 +1017,15 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:00:0:compose:none:00": {
+		"full:00:0:compose:none:01:1": {
+			"flags": "builds_flows can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_write_any_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "scripts, apps, or schedules",
+				"draft_tools": "write_resource, write_variable, and write_trigger",
+				"unmanaged_kinds": "schedules"
+			}
+		},
+		"full:00:0:compose:none:00:0": {
 			"flags": "builds_flows can_draft_resources can_draft_variables can_run_flow_preview can_write_any_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, apps, schedules, or triggers",
@@ -833,7 +1033,15 @@
 				"unmanaged_kinds": "schedules or triggers"
 			}
 		},
-		"full:00:0:compose:compose:11": {
+		"full:00:0:compose:none:00:1": {
+			"flags": "builds_flows can_draft_resources can_draft_variables can_run_flow_preview can_write_any_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "scripts, apps, schedules, or triggers",
+				"draft_tools": "write_resource and write_variable",
+				"unmanaged_kinds": "schedules or triggers"
+			}
+		},
+		"full:00:0:compose:compose:11:0": {
 			"flags": "builds_apps builds_flows can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_write_any_draft can_write_app_draft has_draft_tools runs runs_deployed",
 			"vars": {
 				"refused_kinds": "scripts",
@@ -841,7 +1049,15 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:0:compose:compose:10": {
+		"full:00:0:compose:compose:11:1": {
+			"flags": "builds_apps builds_flows can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_write_any_draft can_write_app_draft has_draft_tools hub_allowed runs runs_deployed",
+			"vars": {
+				"refused_kinds": "scripts",
+				"draft_tools": "write_resource, write_variable, write_schedule, and write_trigger",
+				"unmanaged_kinds": "triggers"
+			}
+		},
+		"full:00:0:compose:compose:10:0": {
 			"flags": "builds_apps builds_flows can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_write_any_draft can_write_app_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts or triggers",
@@ -849,7 +1065,15 @@
 				"unmanaged_kinds": "triggers"
 			}
 		},
-		"full:00:0:compose:compose:01": {
+		"full:00:0:compose:compose:10:1": {
+			"flags": "builds_apps builds_flows can_deploy_any_kind can_draft_resources can_draft_variables can_run_flow_preview can_write_any_draft can_write_app_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "scripts or triggers",
+				"draft_tools": "write_resource, write_variable, and write_schedule",
+				"unmanaged_kinds": "triggers"
+			}
+		},
+		"full:00:0:compose:compose:01:0": {
 			"flags": "builds_apps builds_flows can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_write_any_draft can_write_app_draft has_draft_tools runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts or schedules",
@@ -857,8 +1081,24 @@
 				"unmanaged_kinds": "schedules"
 			}
 		},
-		"full:00:0:compose:compose:00": {
+		"full:00:0:compose:compose:01:1": {
+			"flags": "builds_apps builds_flows can_deploy_any_kind can_draft_resources can_draft_triggers can_draft_variables can_run_flow_preview can_write_any_draft can_write_app_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "scripts or schedules",
+				"draft_tools": "write_resource, write_variable, and write_trigger",
+				"unmanaged_kinds": "schedules"
+			}
+		},
+		"full:00:0:compose:compose:00:0": {
 			"flags": "builds_apps builds_flows can_draft_resources can_draft_variables can_run_flow_preview can_write_any_draft can_write_app_draft has_draft_tools runs runs_deployed unmanaged",
+			"vars": {
+				"refused_kinds": "scripts, schedules, or triggers",
+				"draft_tools": "write_resource and write_variable",
+				"unmanaged_kinds": "schedules or triggers"
+			}
+		},
+		"full:00:0:compose:compose:00:1": {
+			"flags": "builds_apps builds_flows can_draft_resources can_draft_variables can_run_flow_preview can_write_any_draft can_write_app_draft has_draft_tools hub_allowed runs runs_deployed unmanaged",
 			"vars": {
 				"refused_kinds": "scripts, schedules, or triggers",
 				"draft_tools": "write_resource and write_variable",
@@ -887,112 +1127,142 @@
 	"rendered_sha256": {
 		"read_only": "a2a002ef12a3714f73938b5451482d5e226144c10f4f3bc09495f6f886dd3624",
 		"read_run": "b1dccd011a0bab7180e949e60f3637759e36dc167a99684c3e76e0d21666f827",
-		"full:11:1:full:full:11": "6b96eb1058aab08349cdefbd7ad11e67449b92b7b2696ab6c074bec2fef13e8b",
-		"full:10:1:full:full:11": "827a11412a41d2da5d4a8537fa460d4387a7ffd042d581df457f13610043c9f5",
-		"full:01:1:none:none:11": "56f2dc9cdc1e694826715076eb94d6441a3462585a8bb1ff3debcb9aed51b0f4",
-		"full:01:1:none:none:10": "9932459c899b37f7c160818ab9cd06cc1feed5fe1e64432a3e64656aa032b02d",
-		"full:01:1:none:none:01": "cd8b075e561da3bf5071170a40bcd1c64797a33f0ff1f8fe26a68f7921eff864",
-		"full:01:1:none:none:00": "6771b63c3fc122c349a2e9b4e65f08371c3bd929147744dbefe90e67d7d95ffd",
-		"full:01:1:none:compose:11": "585f2679e2bdcb15a151d629c6a1626a55109e9ccefcb15ea053f9b1c54b0f20",
-		"full:01:1:none:compose:10": "a0b9521f2aa0372f9008e8101ad768e4ebd1e95a803a9b6ee3957d730ec4e240",
-		"full:01:1:none:compose:01": "8a833a5cd8dab2f2251cec5d4f83a6379791830460c866431b9edb5b988751bd",
-		"full:01:1:none:compose:00": "ff27653a0e6b9f43407c1ebb0304da83b047892e27023092d44b8a5be96e8140",
-		"full:01:1:none:full:11": "585f2679e2bdcb15a151d629c6a1626a55109e9ccefcb15ea053f9b1c54b0f20",
-		"full:01:1:none:full:10": "a0b9521f2aa0372f9008e8101ad768e4ebd1e95a803a9b6ee3957d730ec4e240",
-		"full:01:1:none:full:01": "8a833a5cd8dab2f2251cec5d4f83a6379791830460c866431b9edb5b988751bd",
-		"full:01:1:none:full:00": "ff27653a0e6b9f43407c1ebb0304da83b047892e27023092d44b8a5be96e8140",
-		"full:01:1:compose:none:11": "2b92fb20c609678429a38ca8ed5fb6f2dd6631b5aa05b7e3ea64d3eadcb35f18",
-		"full:01:1:compose:none:10": "208386afbd6605dbdf1d2b0471f9547ff34a19491927df12dfaa74f4acd9040b",
-		"full:01:1:compose:none:01": "acf1063d5964f61e6ba2943b06727dc7b97e30fa3742c1030b84b70360e7a787",
-		"full:01:1:compose:none:00": "8e61f4f27a6fc8cde669afb2d65927e89ea13974a8a1878103ead7f15f4e75b5",
-		"full:01:1:compose:compose:11": "6b96eb1058aab08349cdefbd7ad11e67449b92b7b2696ab6c074bec2fef13e8b",
-		"full:01:1:compose:compose:10": "e0fcdc4eef17305afa2f14f35534c246efd6a9510e5af604f40e48a9eb89d1e5",
-		"full:01:1:compose:compose:01": "1843039bd39e5b0def916c838ac8f0b2d8778a4f9d15face0031da8618066cf1",
-		"full:01:1:compose:compose:00": "456471d15cf59e2507aa454457fa02eee6bd1565aae9a83a16aba73675d11028",
-		"full:01:1:compose:full:11": "6b96eb1058aab08349cdefbd7ad11e67449b92b7b2696ab6c074bec2fef13e8b",
-		"full:01:1:compose:full:10": "e0fcdc4eef17305afa2f14f35534c246efd6a9510e5af604f40e48a9eb89d1e5",
-		"full:01:1:compose:full:01": "1843039bd39e5b0def916c838ac8f0b2d8778a4f9d15face0031da8618066cf1",
-		"full:01:1:compose:full:00": "456471d15cf59e2507aa454457fa02eee6bd1565aae9a83a16aba73675d11028",
-		"full:01:1:full:none:11": "2b92fb20c609678429a38ca8ed5fb6f2dd6631b5aa05b7e3ea64d3eadcb35f18",
-		"full:01:1:full:none:10": "208386afbd6605dbdf1d2b0471f9547ff34a19491927df12dfaa74f4acd9040b",
-		"full:01:1:full:none:01": "acf1063d5964f61e6ba2943b06727dc7b97e30fa3742c1030b84b70360e7a787",
-		"full:01:1:full:none:00": "8e61f4f27a6fc8cde669afb2d65927e89ea13974a8a1878103ead7f15f4e75b5",
-		"full:01:1:full:compose:11": "6b96eb1058aab08349cdefbd7ad11e67449b92b7b2696ab6c074bec2fef13e8b",
-		"full:01:1:full:compose:10": "e0fcdc4eef17305afa2f14f35534c246efd6a9510e5af604f40e48a9eb89d1e5",
-		"full:01:1:full:compose:01": "1843039bd39e5b0def916c838ac8f0b2d8778a4f9d15face0031da8618066cf1",
-		"full:01:1:full:compose:00": "456471d15cf59e2507aa454457fa02eee6bd1565aae9a83a16aba73675d11028",
-		"full:01:1:full:full:11": "6b96eb1058aab08349cdefbd7ad11e67449b92b7b2696ab6c074bec2fef13e8b",
-		"full:01:1:full:full:10": "e0fcdc4eef17305afa2f14f35534c246efd6a9510e5af604f40e48a9eb89d1e5",
-		"full:01:1:full:full:01": "1843039bd39e5b0def916c838ac8f0b2d8778a4f9d15face0031da8618066cf1",
-		"full:01:1:full:full:00": "456471d15cf59e2507aa454457fa02eee6bd1565aae9a83a16aba73675d11028",
-		"full:01:0:none:none:11": "6e298c3aa2c213e11284300395cffa5a50973c08ca99217a8527dac29a1edc39",
-		"full:01:0:none:none:10": "dc91d71b9d073ed7373719375889d3decad8ea8edb55f74592ab743d310c03f0",
-		"full:01:0:none:none:01": "1d57273309c06e5d471da0abf3fe20413766a4e9ec4b4a8844f44a8fee5ea41b",
-		"full:01:0:none:none:00": "291acf6c1aa45d0878839335592f5ad592187cf89bbc22ca2dc0bb3081077a9c",
-		"full:01:0:none:compose:11": "d758f422f6380b3ed8538d10080335fe1997c3d4c023bababe331bb5f6bb6bf4",
-		"full:01:0:none:compose:10": "99ebe299170d1446794ae7c5a3ea3d721719083d49465e73be28cdbf9959486f",
-		"full:01:0:none:compose:01": "63bacd0a11ff0b56da10f61d0b8d07f287bc4a60a6f55dbd9383c738e9b27e38",
-		"full:01:0:none:compose:00": "71121299c61f1317cd9d9cf3d1110e2cd8eeeeb750081ffab831d711d7579ec5",
-		"full:01:0:compose:none:11": "222da08c7bfd03cc4727f7f8b61d5a42f25c8411a94f935cf8b767afad9e4914",
-		"full:01:0:compose:none:10": "10e25b3903215e2187d2b7c073fb9fad3f6742080f6590b4c64fedaf83fcd223",
-		"full:01:0:compose:none:01": "7823826226be878294fcdaa56d2ed9758176527f2bcaac04195f7c4f03255701",
-		"full:01:0:compose:none:00": "c86c23430fbf494f63c71ceb885566e4dfebbf5bcc57f665a984a6fc8fffbb8a",
-		"full:01:0:compose:compose:11": "137549c360e6427c8ff8b04e98f3ad56102326fddd486a76155a2a601a2962ae",
-		"full:01:0:compose:compose:10": "5ea1a20c7f9b390d9bc3e4edc91529387876b7c547bee4a75472979f58c8f0cb",
-		"full:01:0:compose:compose:01": "b3d9ef9882e8d4e17e7899403ab0184c1313d003eebab4de6cf41b59819e2ebb",
-		"full:01:0:compose:compose:00": "f2c815c82abccfdcbf8a6e3c39b17c9a7cbe08db32e531b84cc0f1ae91655335",
-		"full:00:1:none:none:11": "c2a8683bd89eeb2af4144bfd5529447e7e4dc0e82b4dd77cf194d6b721865f7f",
-		"full:00:1:none:none:10": "ff424218521348cdea10160e74bc74f043656608a1b8b0575bbef945764a292e",
-		"full:00:1:none:none:01": "8f2e89f8a9f9d48ba52464acf105939af60d29bdb3cbf44bbf52767a1b3a7b44",
-		"full:00:1:none:none:00": "d284fca767d795a9ee77bc04075f69d7b2ae32343144227ed0b932eb3bd2f7f7",
-		"full:00:1:none:compose:11": "b6502094c8164041311ad9bbbfa08a71ba31a436ac95bd85bff53163b39c381d",
-		"full:00:1:none:compose:10": "9e15044c0f3e33795ca946102b4740bae18e7a6f0a78caa117cab693919ed2ff",
-		"full:00:1:none:compose:01": "86c0ba117eaa08b9298c81a6509f3a3a4dffcc1eb59c36b37202044d6c4dcc1e",
-		"full:00:1:none:compose:00": "a456236a3939e332f6c6afe6b0c034b05aaae129141c506c56f62ad13e0d007f",
-		"full:00:1:none:full:11": "b6502094c8164041311ad9bbbfa08a71ba31a436ac95bd85bff53163b39c381d",
-		"full:00:1:none:full:10": "9e15044c0f3e33795ca946102b4740bae18e7a6f0a78caa117cab693919ed2ff",
-		"full:00:1:none:full:01": "86c0ba117eaa08b9298c81a6509f3a3a4dffcc1eb59c36b37202044d6c4dcc1e",
-		"full:00:1:none:full:00": "a456236a3939e332f6c6afe6b0c034b05aaae129141c506c56f62ad13e0d007f",
-		"full:00:1:compose:none:11": "9b2e8c8998f5b1d74ca4e81075426a920b791f82b238fae31bd9cf9b414173a2",
-		"full:00:1:compose:none:10": "9ac5f04a542d1c00bbfed4bc96c77ed60097052962e616b0f2a85b0650be5ee7",
-		"full:00:1:compose:none:01": "5432d7d60e135eaa648dda95cab5a1dc0659d8344deef6946ac2c23b74002675",
-		"full:00:1:compose:none:00": "ee728ec68da0479f894dfa732149a4483b02a3dc1c2306f6ca18ae5c1586bab8",
-		"full:00:1:compose:compose:11": "827a11412a41d2da5d4a8537fa460d4387a7ffd042d581df457f13610043c9f5",
-		"full:00:1:compose:compose:10": "87b1cd9fe77fbf1aee76f121ed54ae488d1efc8e622d5b247440c134c85fef2e",
-		"full:00:1:compose:compose:01": "3e8a0ff1d4643f62514fbc8dac721f946772bb49381a14007bcce419ebb3c0cd",
-		"full:00:1:compose:compose:00": "d714e81fec0d4015a9798a929d52ace788dbf3fa6fd5597b8141163814111f57",
-		"full:00:1:compose:full:11": "827a11412a41d2da5d4a8537fa460d4387a7ffd042d581df457f13610043c9f5",
-		"full:00:1:compose:full:10": "87b1cd9fe77fbf1aee76f121ed54ae488d1efc8e622d5b247440c134c85fef2e",
-		"full:00:1:compose:full:01": "3e8a0ff1d4643f62514fbc8dac721f946772bb49381a14007bcce419ebb3c0cd",
-		"full:00:1:compose:full:00": "d714e81fec0d4015a9798a929d52ace788dbf3fa6fd5597b8141163814111f57",
-		"full:00:1:full:none:11": "9b2e8c8998f5b1d74ca4e81075426a920b791f82b238fae31bd9cf9b414173a2",
-		"full:00:1:full:none:10": "9ac5f04a542d1c00bbfed4bc96c77ed60097052962e616b0f2a85b0650be5ee7",
-		"full:00:1:full:none:01": "5432d7d60e135eaa648dda95cab5a1dc0659d8344deef6946ac2c23b74002675",
-		"full:00:1:full:none:00": "ee728ec68da0479f894dfa732149a4483b02a3dc1c2306f6ca18ae5c1586bab8",
-		"full:00:1:full:compose:11": "827a11412a41d2da5d4a8537fa460d4387a7ffd042d581df457f13610043c9f5",
-		"full:00:1:full:compose:10": "87b1cd9fe77fbf1aee76f121ed54ae488d1efc8e622d5b247440c134c85fef2e",
-		"full:00:1:full:compose:01": "3e8a0ff1d4643f62514fbc8dac721f946772bb49381a14007bcce419ebb3c0cd",
-		"full:00:1:full:compose:00": "d714e81fec0d4015a9798a929d52ace788dbf3fa6fd5597b8141163814111f57",
-		"full:00:1:full:full:11": "827a11412a41d2da5d4a8537fa460d4387a7ffd042d581df457f13610043c9f5",
-		"full:00:1:full:full:10": "87b1cd9fe77fbf1aee76f121ed54ae488d1efc8e622d5b247440c134c85fef2e",
-		"full:00:1:full:full:01": "3e8a0ff1d4643f62514fbc8dac721f946772bb49381a14007bcce419ebb3c0cd",
-		"full:00:1:full:full:00": "d714e81fec0d4015a9798a929d52ace788dbf3fa6fd5597b8141163814111f57",
-		"full:00:0:none:none:11": "636f56186fb922e1d8a0a2eb2e47ffcb50dffbc5ede80d1cd6070c31f0ba5d6f",
-		"full:00:0:none:none:10": "7107bcee6ec708a56bb154d6126a5fc50ee06c12f9b08601f4b916861e97bdf3",
-		"full:00:0:none:none:01": "c2f6200dfb97afd78860fe1d38a49992f177a5565d2ffd7bdf846c9c5116eeb5",
-		"full:00:0:none:none:00": "7dc058744dda38885db1952bc4fbf989f36d09a5d00498992d5906fb132d156c",
-		"full:00:0:none:compose:11": "dc5384ae37ad402ff5b70380c5333a4d6bbcd317b4add339fa3b43d87fff4abc",
-		"full:00:0:none:compose:10": "542a4866c165b7f753fda6e4cbee3cf8bdbc33e4f3ac03f009254146f29aa101",
-		"full:00:0:none:compose:01": "05aacb2dca48f9186e8d21b9e147b2761def418279169a79d62d814a3bd555ce",
-		"full:00:0:none:compose:00": "2056da0f3fe9e5fc82861c655808a1d093aabca4619a6d3e2dfabdeb784d007a",
-		"full:00:0:compose:none:11": "d7f332285e0a03bf906ef55b7178cd96bd7d9b6198fba4108d32bfbcc5369f6c",
-		"full:00:0:compose:none:10": "780577681385ce98328e9a15c8a3417cddb2086e2292e7070a77e2e02d5da448",
-		"full:00:0:compose:none:01": "471be94a0143cc25b7a8ac9b7c991fde9be35ad4b939771afb6ec4f5c1c675e4",
-		"full:00:0:compose:none:00": "297f68c33d0a1b93faf873b5406530313c43e40c7f8d678621ce9a44383c64a4",
-		"full:00:0:compose:compose:11": "725154189ee3c9122ed8cc724f4e063afe781d67ca2a3d0c5520b8f879e2eae8",
-		"full:00:0:compose:compose:10": "6d1f7510ad6b84212bd120614d57a38500146c97bf10c2fdcd7160bc3d3bd9a0",
-		"full:00:0:compose:compose:01": "48fd52f95e7fc135245b7028c527552a435a8999abcea57d97d2e8fa55382486",
-		"full:00:0:compose:compose:00": "36166430066476c6763bd29ab0efddf044d17627c4fd2d690b96aea15db843c6"
+		"full:11:1:full:full:11:0": "6b96eb1058aab08349cdefbd7ad11e67449b92b7b2696ab6c074bec2fef13e8b",
+		"full:10:1:full:full:11:0": "827a11412a41d2da5d4a8537fa460d4387a7ffd042d581df457f13610043c9f5",
+		"full:01:1:none:none:11:0": "56f2dc9cdc1e694826715076eb94d6441a3462585a8bb1ff3debcb9aed51b0f4",
+		"full:01:1:none:none:10:0": "9932459c899b37f7c160818ab9cd06cc1feed5fe1e64432a3e64656aa032b02d",
+		"full:01:1:none:none:01:0": "cd8b075e561da3bf5071170a40bcd1c64797a33f0ff1f8fe26a68f7921eff864",
+		"full:01:1:none:none:00:0": "6771b63c3fc122c349a2e9b4e65f08371c3bd929147744dbefe90e67d7d95ffd",
+		"full:01:1:none:compose:11:0": "585f2679e2bdcb15a151d629c6a1626a55109e9ccefcb15ea053f9b1c54b0f20",
+		"full:01:1:none:compose:10:0": "a0b9521f2aa0372f9008e8101ad768e4ebd1e95a803a9b6ee3957d730ec4e240",
+		"full:01:1:none:compose:01:0": "8a833a5cd8dab2f2251cec5d4f83a6379791830460c866431b9edb5b988751bd",
+		"full:01:1:none:compose:00:0": "ff27653a0e6b9f43407c1ebb0304da83b047892e27023092d44b8a5be96e8140",
+		"full:01:1:none:full:11:0": "585f2679e2bdcb15a151d629c6a1626a55109e9ccefcb15ea053f9b1c54b0f20",
+		"full:01:1:none:full:10:0": "a0b9521f2aa0372f9008e8101ad768e4ebd1e95a803a9b6ee3957d730ec4e240",
+		"full:01:1:none:full:01:0": "8a833a5cd8dab2f2251cec5d4f83a6379791830460c866431b9edb5b988751bd",
+		"full:01:1:none:full:00:0": "ff27653a0e6b9f43407c1ebb0304da83b047892e27023092d44b8a5be96e8140",
+		"full:01:1:compose:none:11:0": "2b92fb20c609678429a38ca8ed5fb6f2dd6631b5aa05b7e3ea64d3eadcb35f18",
+		"full:01:1:compose:none:10:0": "208386afbd6605dbdf1d2b0471f9547ff34a19491927df12dfaa74f4acd9040b",
+		"full:01:1:compose:none:01:0": "acf1063d5964f61e6ba2943b06727dc7b97e30fa3742c1030b84b70360e7a787",
+		"full:01:1:compose:none:00:0": "8e61f4f27a6fc8cde669afb2d65927e89ea13974a8a1878103ead7f15f4e75b5",
+		"full:01:1:compose:compose:11:0": "6b96eb1058aab08349cdefbd7ad11e67449b92b7b2696ab6c074bec2fef13e8b",
+		"full:01:1:compose:compose:10:0": "e0fcdc4eef17305afa2f14f35534c246efd6a9510e5af604f40e48a9eb89d1e5",
+		"full:01:1:compose:compose:01:0": "1843039bd39e5b0def916c838ac8f0b2d8778a4f9d15face0031da8618066cf1",
+		"full:01:1:compose:compose:00:0": "456471d15cf59e2507aa454457fa02eee6bd1565aae9a83a16aba73675d11028",
+		"full:01:1:compose:full:11:0": "6b96eb1058aab08349cdefbd7ad11e67449b92b7b2696ab6c074bec2fef13e8b",
+		"full:01:1:compose:full:10:0": "e0fcdc4eef17305afa2f14f35534c246efd6a9510e5af604f40e48a9eb89d1e5",
+		"full:01:1:compose:full:01:0": "1843039bd39e5b0def916c838ac8f0b2d8778a4f9d15face0031da8618066cf1",
+		"full:01:1:compose:full:00:0": "456471d15cf59e2507aa454457fa02eee6bd1565aae9a83a16aba73675d11028",
+		"full:01:1:full:none:11:0": "2b92fb20c609678429a38ca8ed5fb6f2dd6631b5aa05b7e3ea64d3eadcb35f18",
+		"full:01:1:full:none:10:0": "208386afbd6605dbdf1d2b0471f9547ff34a19491927df12dfaa74f4acd9040b",
+		"full:01:1:full:none:01:0": "acf1063d5964f61e6ba2943b06727dc7b97e30fa3742c1030b84b70360e7a787",
+		"full:01:1:full:none:00:0": "8e61f4f27a6fc8cde669afb2d65927e89ea13974a8a1878103ead7f15f4e75b5",
+		"full:01:1:full:compose:11:0": "6b96eb1058aab08349cdefbd7ad11e67449b92b7b2696ab6c074bec2fef13e8b",
+		"full:01:1:full:compose:10:0": "e0fcdc4eef17305afa2f14f35534c246efd6a9510e5af604f40e48a9eb89d1e5",
+		"full:01:1:full:compose:01:0": "1843039bd39e5b0def916c838ac8f0b2d8778a4f9d15face0031da8618066cf1",
+		"full:01:1:full:compose:00:0": "456471d15cf59e2507aa454457fa02eee6bd1565aae9a83a16aba73675d11028",
+		"full:01:1:full:full:11:0": "6b96eb1058aab08349cdefbd7ad11e67449b92b7b2696ab6c074bec2fef13e8b",
+		"full:01:1:full:full:10:0": "e0fcdc4eef17305afa2f14f35534c246efd6a9510e5af604f40e48a9eb89d1e5",
+		"full:01:1:full:full:01:0": "1843039bd39e5b0def916c838ac8f0b2d8778a4f9d15face0031da8618066cf1",
+		"full:01:1:full:full:00:0": "456471d15cf59e2507aa454457fa02eee6bd1565aae9a83a16aba73675d11028",
+		"full:01:0:none:none:11:0": "6e298c3aa2c213e11284300395cffa5a50973c08ca99217a8527dac29a1edc39",
+		"full:01:0:none:none:11:1": "af9f4a3e4632ae5989c4d052c9e0f5e4e362d77bcca136caac0faadf4e181f3a",
+		"full:01:0:none:none:10:0": "dc91d71b9d073ed7373719375889d3decad8ea8edb55f74592ab743d310c03f0",
+		"full:01:0:none:none:10:1": "21fe8a8139d48136f1604c5efd268699f6f506da2108304a2cea296199156272",
+		"full:01:0:none:none:01:0": "1d57273309c06e5d471da0abf3fe20413766a4e9ec4b4a8844f44a8fee5ea41b",
+		"full:01:0:none:none:01:1": "ed2eec97c015d8576f029ac8a0044e27f42ff4338f6a483cc41c81138348fdeb",
+		"full:01:0:none:none:00:0": "291acf6c1aa45d0878839335592f5ad592187cf89bbc22ca2dc0bb3081077a9c",
+		"full:01:0:none:compose:11:0": "dfc3b42e13cb87d48378155ac228898cd4f103f1923e593f51f202a01c24db77",
+		"full:01:0:none:compose:11:1": "e2fefa70fe1e4329e583545e7c6214f71be40e644fa5b0785f86c0710d730917",
+		"full:01:0:none:compose:10:0": "5848c6cf4b3ac1d6d74e7dbf6180684630c7d1ab0fd788714a6bd4ffc6a9f731",
+		"full:01:0:none:compose:10:1": "822a7ae22d55ef2a4f910f943510b00954de5b57c1305a29db7e8d73800951b8",
+		"full:01:0:none:compose:01:0": "ce2fcfe0bdcb21e84126b2d715b2d0ab129c83f743384a9347b5ca2c3ecc7f28",
+		"full:01:0:none:compose:01:1": "dd6244d6af46f0c460861c40c27292bd8bb5439ef8cd1206d5be3cbc5e67b17f",
+		"full:01:0:none:compose:00:0": "10ccdaaad594ef6b21e1092cd64cba272937697377c8f211128263047cfbf0e9",
+		"full:01:0:none:compose:00:1": "70a52038c6fea0909047c1a2523001d5a353edf117d63521d0a17a3c8e029d7c",
+		"full:01:0:compose:none:11:0": "222da08c7bfd03cc4727f7f8b61d5a42f25c8411a94f935cf8b767afad9e4914",
+		"full:01:0:compose:none:11:1": "6dfc3e10223f1a6474915fb44478460f80f0e7b75cfbebc8e5f956267e7eb176",
+		"full:01:0:compose:none:10:0": "10e25b3903215e2187d2b7c073fb9fad3f6742080f6590b4c64fedaf83fcd223",
+		"full:01:0:compose:none:10:1": "5206ac0b15d00ba9a65b0aa69479c1fa7e0af99e27716b63508ca6aa59591c7c",
+		"full:01:0:compose:none:01:0": "7823826226be878294fcdaa56d2ed9758176527f2bcaac04195f7c4f03255701",
+		"full:01:0:compose:none:01:1": "ecbfe6f3f1c0786871589a8662d99d9b283b004530750a18948d41a13cb746ea",
+		"full:01:0:compose:none:00:0": "c86c23430fbf494f63c71ceb885566e4dfebbf5bcc57f665a984a6fc8fffbb8a",
+		"full:01:0:compose:none:00:1": "57c237ef7a3dc786f17d14aa6688e09c455384a89a0163c503020cfe22ff2bc0",
+		"full:01:0:compose:compose:11:0": "4b373152cfead3b4e36a1bb51429f59301c1da1e4d6a4cdc23d5e9fb53506574",
+		"full:01:0:compose:compose:11:1": "4718080f9f3eb7c8eb57f8ee2be199980ff1642353a89971585109af27885236",
+		"full:01:0:compose:compose:10:0": "8b294f53334b63e1dac8313e1ff1628360b6288823948274994758da2edba958",
+		"full:01:0:compose:compose:10:1": "ab85ea322854dba799a837cac9128af46eab3deda6c5f178394ac7cd13e41d48",
+		"full:01:0:compose:compose:01:0": "0ab0e65e8a502c0e06cafbb8fa1b02ab2ed0f97164b63bf7d71ccad3be4fd9b2",
+		"full:01:0:compose:compose:01:1": "d29b586a8be0d0586d188b239911096be3b6682a96eff94b38f69d3693da77c1",
+		"full:01:0:compose:compose:00:0": "e1f9d9964ac7bd9ebedcdcd0042fa976492396d243cf3b5fa672e821a373341c",
+		"full:01:0:compose:compose:00:1": "1f03a30f4769816e714b8bf4c8687af1aa3aa481a30d78973a93305063aeea75",
+		"full:00:1:none:none:11:0": "c2a8683bd89eeb2af4144bfd5529447e7e4dc0e82b4dd77cf194d6b721865f7f",
+		"full:00:1:none:none:10:0": "ff424218521348cdea10160e74bc74f043656608a1b8b0575bbef945764a292e",
+		"full:00:1:none:none:01:0": "8f2e89f8a9f9d48ba52464acf105939af60d29bdb3cbf44bbf52767a1b3a7b44",
+		"full:00:1:none:none:00:0": "d284fca767d795a9ee77bc04075f69d7b2ae32343144227ed0b932eb3bd2f7f7",
+		"full:00:1:none:compose:11:0": "b6502094c8164041311ad9bbbfa08a71ba31a436ac95bd85bff53163b39c381d",
+		"full:00:1:none:compose:10:0": "9e15044c0f3e33795ca946102b4740bae18e7a6f0a78caa117cab693919ed2ff",
+		"full:00:1:none:compose:01:0": "86c0ba117eaa08b9298c81a6509f3a3a4dffcc1eb59c36b37202044d6c4dcc1e",
+		"full:00:1:none:compose:00:0": "a456236a3939e332f6c6afe6b0c034b05aaae129141c506c56f62ad13e0d007f",
+		"full:00:1:none:full:11:0": "b6502094c8164041311ad9bbbfa08a71ba31a436ac95bd85bff53163b39c381d",
+		"full:00:1:none:full:10:0": "9e15044c0f3e33795ca946102b4740bae18e7a6f0a78caa117cab693919ed2ff",
+		"full:00:1:none:full:01:0": "86c0ba117eaa08b9298c81a6509f3a3a4dffcc1eb59c36b37202044d6c4dcc1e",
+		"full:00:1:none:full:00:0": "a456236a3939e332f6c6afe6b0c034b05aaae129141c506c56f62ad13e0d007f",
+		"full:00:1:compose:none:11:0": "9b2e8c8998f5b1d74ca4e81075426a920b791f82b238fae31bd9cf9b414173a2",
+		"full:00:1:compose:none:10:0": "9ac5f04a542d1c00bbfed4bc96c77ed60097052962e616b0f2a85b0650be5ee7",
+		"full:00:1:compose:none:01:0": "5432d7d60e135eaa648dda95cab5a1dc0659d8344deef6946ac2c23b74002675",
+		"full:00:1:compose:none:00:0": "ee728ec68da0479f894dfa732149a4483b02a3dc1c2306f6ca18ae5c1586bab8",
+		"full:00:1:compose:compose:11:0": "827a11412a41d2da5d4a8537fa460d4387a7ffd042d581df457f13610043c9f5",
+		"full:00:1:compose:compose:10:0": "87b1cd9fe77fbf1aee76f121ed54ae488d1efc8e622d5b247440c134c85fef2e",
+		"full:00:1:compose:compose:01:0": "3e8a0ff1d4643f62514fbc8dac721f946772bb49381a14007bcce419ebb3c0cd",
+		"full:00:1:compose:compose:00:0": "d714e81fec0d4015a9798a929d52ace788dbf3fa6fd5597b8141163814111f57",
+		"full:00:1:compose:full:11:0": "827a11412a41d2da5d4a8537fa460d4387a7ffd042d581df457f13610043c9f5",
+		"full:00:1:compose:full:10:0": "87b1cd9fe77fbf1aee76f121ed54ae488d1efc8e622d5b247440c134c85fef2e",
+		"full:00:1:compose:full:01:0": "3e8a0ff1d4643f62514fbc8dac721f946772bb49381a14007bcce419ebb3c0cd",
+		"full:00:1:compose:full:00:0": "d714e81fec0d4015a9798a929d52ace788dbf3fa6fd5597b8141163814111f57",
+		"full:00:1:full:none:11:0": "9b2e8c8998f5b1d74ca4e81075426a920b791f82b238fae31bd9cf9b414173a2",
+		"full:00:1:full:none:10:0": "9ac5f04a542d1c00bbfed4bc96c77ed60097052962e616b0f2a85b0650be5ee7",
+		"full:00:1:full:none:01:0": "5432d7d60e135eaa648dda95cab5a1dc0659d8344deef6946ac2c23b74002675",
+		"full:00:1:full:none:00:0": "ee728ec68da0479f894dfa732149a4483b02a3dc1c2306f6ca18ae5c1586bab8",
+		"full:00:1:full:compose:11:0": "827a11412a41d2da5d4a8537fa460d4387a7ffd042d581df457f13610043c9f5",
+		"full:00:1:full:compose:10:0": "87b1cd9fe77fbf1aee76f121ed54ae488d1efc8e622d5b247440c134c85fef2e",
+		"full:00:1:full:compose:01:0": "3e8a0ff1d4643f62514fbc8dac721f946772bb49381a14007bcce419ebb3c0cd",
+		"full:00:1:full:compose:00:0": "d714e81fec0d4015a9798a929d52ace788dbf3fa6fd5597b8141163814111f57",
+		"full:00:1:full:full:11:0": "827a11412a41d2da5d4a8537fa460d4387a7ffd042d581df457f13610043c9f5",
+		"full:00:1:full:full:10:0": "87b1cd9fe77fbf1aee76f121ed54ae488d1efc8e622d5b247440c134c85fef2e",
+		"full:00:1:full:full:01:0": "3e8a0ff1d4643f62514fbc8dac721f946772bb49381a14007bcce419ebb3c0cd",
+		"full:00:1:full:full:00:0": "d714e81fec0d4015a9798a929d52ace788dbf3fa6fd5597b8141163814111f57",
+		"full:00:0:none:none:11:0": "636f56186fb922e1d8a0a2eb2e47ffcb50dffbc5ede80d1cd6070c31f0ba5d6f",
+		"full:00:0:none:none:11:1": "6e07d0f1a85072a7a5a172a61af4fcca816f5563489a4628b9041f94d9a4cf67",
+		"full:00:0:none:none:10:0": "7107bcee6ec708a56bb154d6126a5fc50ee06c12f9b08601f4b916861e97bdf3",
+		"full:00:0:none:none:10:1": "e1e205fd016803dc05a5c02c79c0ec39b3c4517553db135a331b6af9e263b152",
+		"full:00:0:none:none:01:0": "c2f6200dfb97afd78860fe1d38a49992f177a5565d2ffd7bdf846c9c5116eeb5",
+		"full:00:0:none:none:01:1": "17806a48a919a391838da8ee43b89e57c320ba89d6173ad7ef48adffd8775412",
+		"full:00:0:none:none:00:0": "7dc058744dda38885db1952bc4fbf989f36d09a5d00498992d5906fb132d156c",
+		"full:00:0:none:compose:11:0": "84e87d00eea9ab361571e32f4bfbe0a8bfb1f9d27d1a86b0640e7c6df31de3ea",
+		"full:00:0:none:compose:11:1": "a97a15f418a499fa01e270074b3b36b477be9bff2334eba698273e08641e7f56",
+		"full:00:0:none:compose:10:0": "340ca6a08315763c0861c1f55e973129dd9578537adab917e3ea6bd6c6bc15ce",
+		"full:00:0:none:compose:10:1": "f4b005239aa84128a41c47ca5de4e723308cd94f608a4f7ddff651e49e42d2df",
+		"full:00:0:none:compose:01:0": "8fdca340d13e8c9033fe38ceedbd3bad3674958a55ad597635dd43e06cd1ebc9",
+		"full:00:0:none:compose:01:1": "73d3d4599ab95b7ccb3d3266d333cffea4e4af1641ac4f519747f2b7474bfc52",
+		"full:00:0:none:compose:00:0": "3ea11b6a1f61a04b2c9032d30c80597e6ceab6fd3fe97c6c81ebcc742023f40c",
+		"full:00:0:none:compose:00:1": "171814f9ee516ea9828925f055f04264c4a4bccd83c55afb8d8208caa40ce686",
+		"full:00:0:compose:none:11:0": "d7f332285e0a03bf906ef55b7178cd96bd7d9b6198fba4108d32bfbcc5369f6c",
+		"full:00:0:compose:none:11:1": "68d7b967da8863411706b7fd0e0dde256a3bdb2165032044980ab0936840e6ca",
+		"full:00:0:compose:none:10:0": "780577681385ce98328e9a15c8a3417cddb2086e2292e7070a77e2e02d5da448",
+		"full:00:0:compose:none:10:1": "8d912ad3ec6ddf75c21af8afe2d6584a7a067e858000cbae410e974a26edab9e",
+		"full:00:0:compose:none:01:0": "471be94a0143cc25b7a8ac9b7c991fde9be35ad4b939771afb6ec4f5c1c675e4",
+		"full:00:0:compose:none:01:1": "f45ee2f3102a9cc92a8be26d2ad565ad2713d4181380e2cfd218b46a1db134a0",
+		"full:00:0:compose:none:00:0": "297f68c33d0a1b93faf873b5406530313c43e40c7f8d678621ce9a44383c64a4",
+		"full:00:0:compose:none:00:1": "312a793efcf3b3502bd683a7171cf7c89394bee37db1fe69b04aa3229719f7cc",
+		"full:00:0:compose:compose:11:0": "b0e39c0944e524bf4248a22fbabf52995af8b220ce4c592ed2350547614da758",
+		"full:00:0:compose:compose:11:1": "a5ece9e3bc422a581fc13a05488cedafa12549a43e24e34f180023cd2c6d32af",
+		"full:00:0:compose:compose:10:0": "b2e3361044790b242b2f24c2d79189853d7ce8e42aa3a801038bf0b4a50bf9cb",
+		"full:00:0:compose:compose:10:1": "00333930ddeef4b828dfede3e00aefa3283e64391cbdc1d80015ff09bf9f6001",
+		"full:00:0:compose:compose:01:0": "a906c326d76284eb88dab300a73cd320d8acd2c73da380762cd022694b59f6b0",
+		"full:00:0:compose:compose:01:1": "e10ff4443cbc0f762f972a0b3e64f8a1217668d0d3dee290da9a1c6a557bf91a",
+		"full:00:0:compose:compose:00:0": "fc88be3effd6875bf5594c5bf186d75d6a9375dd375c8a162d71b5f04ec1551e",
+		"full:00:0:compose:compose:00:1": "591e810e03d3a30573ddfe5bbf8e5d61c5298d5b446126902c13f1252acb77df"
 	},
 	"skills_header": "\n\nSkills:\n- This workspace keeps skills, guidance documents for specific kinds of tasks, listed below by path and description. read_skill returns one: read it when a request matches its description, then do the work with your tools.\n",
 	"skill_line": "- {{skill_path}}: {{skill_description}}",

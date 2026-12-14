@@ -4,7 +4,10 @@ Symbols, not line numbers, are cited: they drift less.
 
 - **Credential precedence** (`windmill-api-auth/src/auth.rs` `extract_token`): `Authorization: Bearer`
   → `token` cookie → `?token=` query param. A URL with `?token=` is a credential on every route, but
-  an existing cookie silently wins over it.
+  an existing cookie wins over it, except on a GET from another site or one the browser sent
+  without the user or a script choosing it (`query_token_outranks_cookie` in `request_site.rs`):
+  there `?token=` is used and the cookie ignored, so an embedded or linked `?token=` URL works for
+  a signed-in viewer and a junk one fails instead of acting as the viewer.
 - **The cookie counts only on requests from the instance's own origin**
   (`windmill-api-auth/src/request_site.rs`). On a non-GET/HEAD/OPTIONS request `extract_token`
   sets the cookie aside unless `Sec-Fetch-Site` is `same-origin` or `none`; without that header
@@ -13,7 +16,13 @@ Symbols, not line numbers, are cited: they drift less.
   not from a browser page and keeps the cookie. A set-aside request authenticates as if it had
   no cookie: on its `?token=` if any, else anonymously on optional-auth routes, else 403. GETs
   are not covered except by `CrossSiteGetGuard`, which refuses the cookie on every GET that
-  starts a run (`run_wait_result`, `run_and_stream`). `same-site` is foreign: the
+  starts a run (`run_wait_result`, `run_and_stream`). It also refuses a cookie GET the
+  browser sent without the user or a script choosing it (`intent_refusal` in
+  `windmill-api/src/csrf.rs`): with Fetch Metadata present, only `Sec-Fetch-Dest: empty` with
+  mode `cors`/`same-origin`, or a `document` navigation with `Sec-Fetch-User: ?1` or
+  `Sec-Fetch-Site: none`, passes, so an image or frame on the instance's own page does not run
+  as its viewer. The signed approval links (`jobs_u/resume|cancel` GET) take only that second
+  check, since they are opened from email and chat. `same-site` is foreign: the
   `SameSite=Lax` cookie reaches every sibling subdomain. `SESSION_COOKIE_TRUSTED_ORIGINS`
   (comma-separated hosts or origins, `*` for all) admits named sites for both checks.
 - **`AUTH_CACHE`** caches a token's identity for 120 s. Deleting a token row purges it only for
@@ -228,8 +237,9 @@ Symbols, not line numbers, are cited: they drift less.
   authenticates a token itself instead of through the route layer must call
   `check_job_token_scope`. A restricted job never runs on a dedicated worker, which shares its
   process between jobs. `$var:`/`$res:` args are resolved through the API with the job's
-  own token, so they need read scopes. An AI agent or AI decision step on `$ai_settings` calls the AI
-  proxy with the job's token on every model call, so it needs `ai:write`; it is deliberately not an own-job
+  own token, so they need read scopes. An AI agent or AI decision step on `$ai_settings`, or a script
+  using the SDK's AI settings connection, calls the AI proxy with the job's token on every model
+  call, so it needs `ai:write`; it is deliberately not an own-job
   route, since it spends the workspace's AI budget. A deploy that omits the setting keeps the deployed value
   and `null` clears it, so an unaware client cannot drop a restriction; setting one is refused
   until every worker supports it, since an older worker mints without it. The OIDC

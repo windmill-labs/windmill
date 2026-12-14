@@ -41,8 +41,10 @@ use windmill_common::{
         PS_DEBUG_ARG, PS_VERBOSE_ARG, RESERVED_CONTROL_ARGS,
     },
     runnable_ref::RunnableRef,
+    scripts::get_full_hub_script_by_path,
     triggers::TriggerMetadata,
     users::username_to_permissioned_as,
+    utils::{StripPath, HTTP_CLIENT},
     variables::{
         build_crypt_with_key_suffix, encrypt, omit_untrusted_interpolation,
         untrusted_arg_interpolates, UNRESOLVED_RESOURCE,
@@ -256,12 +258,15 @@ pub async fn unclaimable_run_lineage(
 pub enum RunSchema {
     Script(i64),
     Flow(i64),
+    /// A Hub script, by its `hub/<id>/...` path. It has no deployment, so no deployed settings.
+    Hub(String),
 }
 
 impl RunSchema {
     pub fn of(payload: &JobPayload) -> Option<Self> {
         match payload {
             JobPayload::ScriptHash { hash, .. } => Some(Self::Script(hash.0)),
+            JobPayload::ScriptHub { path, .. } => Some(Self::Hub(path.clone())),
             _ => None,
         }
     }
@@ -513,9 +518,11 @@ fn refuse_restricted_run_query(run_query: &RunJobQuery) -> error::Result<()> {
 }
 
 /// Whether runs of the deployed runnable are visible to their runner only (its
-/// `visible_to_runner_only`). Read from the flow, not its version, for a flow.
-async fn runner_only(db: &DB, w_id: &str, schema: &RunSchema) -> error::Result<bool> {
+/// `visible_to_runner_only`). Read from the flow, not its version, for a flow. `None` for a
+/// Hub script, which has no deployment.
+async fn runner_only(db: &DB, w_id: &str, schema: &RunSchema) -> error::Result<Option<bool>> {
     let runner_only = match schema {
+        RunSchema::Hub(_) => return Ok(None),
         RunSchema::Script(hash) => sqlx::query_scalar!(
             "SELECT visible_to_runner_only FROM script WHERE hash = $1 AND workspace_id = $2",
             hash,
@@ -536,7 +543,7 @@ async fn runner_only(db: &DB, w_id: &str, schema: &RunSchema) -> error::Result<b
         .await?
         .flatten(),
     };
-    Ok(runner_only.unwrap_or(false))
+    Ok(Some(runner_only.unwrap_or(false)))
 }
 
 /// [`runner_only`] of the flow at `path`, read without the caller's permissions: the caller
@@ -588,7 +595,9 @@ async fn deployed_visibility(
     run_as: Option<&OnBehalfOf>,
     run_query: &mut RunJobQuery,
 ) -> error::Result<()> {
-    let runner_only = runner_only(db, w_id, schema).await?;
+    let Some(runner_only) = runner_only(db, w_id, schema).await? else {
+        return Ok(());
+    };
     apply_deployed_visibility(
         authed,
         runner_only,
@@ -626,7 +635,7 @@ async fn input_formats(
         .collect())
 }
 
-/// The deployed JSON schema of the runnable's inputs.
+/// The JSON schema of the runnable's inputs: the deployed one, or a Hub script's own.
 async fn runnable_schema(
     db: &DB,
     w_id: &str,
@@ -649,6 +658,12 @@ async fn runnable_schema(
         .fetch_optional(db)
         .await?
         .flatten(),
+        RunSchema::Hub(path) => {
+            let script =
+                get_full_hub_script_by_path(StripPath(path.clone()), &HTTP_CLIENT, Some(db))
+                    .await?;
+            Some(serde_json::from_str(script.schema.get())?)
+        }
     })
 }
 

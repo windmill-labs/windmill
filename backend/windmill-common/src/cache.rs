@@ -1145,14 +1145,26 @@ pub mod raw_script_temp {
         format!("{:x}", hasher.finalize())
     }
 
-    /// Load content from cache, falling back to DB.
-    pub fn load(hash: String, db: &DB) -> impl Future<Output = error::Result<String>> + '_ {
-        CACHE.get_or_insert_async(hash.clone(), async move {
-            sqlx::query_scalar!("SELECT content FROM raw_script_temp WHERE hash = $1", &hash)
-                .fetch_optional(db)
-                .await?
-                .ok_or_else(|| error::Error::NotFound(format!("raw_script_temp hash: {}", hash)))
-        })
+    /// Load content from cache, falling back to DB. Anything but a hash of
+    /// [`compute_hash`]'s shape is not found: the hash names the cache file.
+    pub(crate) fn has_hash_shape(hash: &str) -> bool {
+        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    pub async fn load(hash: String, db: &DB) -> error::Result<String> {
+        if !has_hash_shape(&hash) {
+            return Err(error::Error::NotFound("raw_script_temp hash".to_string()));
+        }
+        CACHE
+            .get_or_insert_async(hash.clone(), async move {
+                sqlx::query_scalar!("SELECT content FROM raw_script_temp WHERE hash = $1", &hash)
+                    .fetch_optional(db)
+                    .await?
+                    .ok_or_else(|| {
+                        error::Error::NotFound(format!("raw_script_temp hash: {}", hash))
+                    })
+            })
+            .await
     }
 }
 
@@ -1403,6 +1415,27 @@ mod tests {
         assert!(run.extras().notes.is_some());
         let again = flow::as_run_version(run.clone()).unwrap();
         assert!(Arc::ptr_eq(&run, &again));
+    }
+
+    #[tokio::test]
+    async fn raw_script_temp_hash_of_another_shape_is_not_found() {
+        // Never connects: every hash below is refused before a query.
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .unwrap();
+        let long = "a".repeat(65);
+        for hash in ["", "../self", "/etc", &"g".repeat(64), &long[..63], &long] {
+            assert!(
+                matches!(
+                    raw_script_temp::load(hash.to_string(), &db).await,
+                    Err(error::Error::NotFound(_))
+                ),
+                "{hash}"
+            );
+        }
+        assert!(raw_script_temp::has_hash_shape(
+            &raw_script_temp::compute_hash("w", "export function main() {}")
+        ));
     }
 
     #[test]

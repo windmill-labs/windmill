@@ -152,7 +152,7 @@ pub fn invalidate_token_from_cache(token_prefix: &str) {
     });
     tracing::info!(
         "Invalidated token(s) from auth cache with prefix: {}...",
-        &token_prefix[..token_prefix.len().min(8)]
+        windmill_common::utils::truncate_bytes(token_prefix, 8)
     );
 }
 
@@ -1355,7 +1355,14 @@ pub(crate) async fn extract_token<S: Send + Sync>(parts: &mut Parts, state: &S) 
                             .map(|c| c.value_trimmed().to_owned())
                     })
             };
-            cookie.filter(|_| !refuse_foreign_cookie(parts))
+            cookie.filter(|_| {
+                !refuse_foreign_cookie(parts)
+                    && !crate::request_site::query_token_outranks_cookie(
+                        &parts.method,
+                        &parts.headers,
+                        &parts.uri,
+                    )
+            })
         }
     };
 

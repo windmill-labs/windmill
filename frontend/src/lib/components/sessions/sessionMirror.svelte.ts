@@ -59,6 +59,8 @@ import {
 	jsonBytes,
 	operationsOf,
 	planSessionPush,
+	chatFromBackup,
+	sessionFromHead,
 	splitEntry,
 	storageName,
 	type ChatSnapshot,
@@ -1174,9 +1176,12 @@ function unpackBackup(
 			sync: MirrorSyncState
 	  }
 	| undefined {
-	const head = asRecord(backup.head)
-	if (!head || head.id !== backup.id || head.workspace_id !== ws) return undefined
-	if (typeof head.createdAt !== 'number') return undefined
+	const rawHead = asRecord(backup.head)
+	const head = rawHead && sessionFromHead(rawHead, { id: backup.id, workspaceId: ws })
+	if (!head) return undefined
+	// A head the server could only open with the older cipher may not be this user's own
+	// session's: it is restored, but not into the pinned rows.
+	if (backup.older_cipher) delete head.pinned
 	const chats: StoredChat[] = []
 	for (const c of backup.chats) {
 		const record = asRecord(c.record)
@@ -1190,7 +1195,9 @@ function unpackBackup(
 		) {
 			continue
 		}
-		chats.push(record as unknown as StoredChat)
+		chats.push(
+			chatFromBackup(record, { olderCipher: c.older_cipher === true }) as unknown as StoredChat
+		)
 	}
 	// An image's chat may have come on an earlier page of the session.
 	const chatIds = new Set([...chats.map((c) => c.id), ...earlierChats])
@@ -1207,7 +1214,7 @@ function unpackBackup(
 	).filter((v) => asRecord(v) && itemIds.has(v.artifactId) && typeof v.key === 'string')
 	const active = chats.find((c) => c.id === head.chatId)
 	const session: Session = {
-		...(head as unknown as Session),
+		...head,
 		// Everything in the backup has been read here: no unread badge, and the last
 		// activity is the backup's own time.
 		lastSeenCount: active?.displayMessages.length ?? 0,

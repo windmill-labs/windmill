@@ -65,6 +65,19 @@ vi.mock('$lib/utils', () => ({
 	emptyString: (value: string | undefined | null) => !value
 }))
 
+// What the caller's role may add from the Hub; everything unless a test narrows it.
+const hubPicksState = vi.hoisted(() => ({
+	current: { hub: true, allowed: undefined, allows: () => true } as {
+		hub: boolean
+		allowed: string | undefined
+		allows: (app: string, readOnly: boolean | undefined) => boolean
+	}
+}))
+vi.mock('$lib/hubPicks', () => ({
+	hubPicksIn: () => hubPicksState.current,
+	sentAllowed: async (allowed: string | undefined) => allowed
+}))
+
 vi.mock('$lib/scripts', () => ({
 	scriptLangToEditorLang: (language: string) => language
 }))
@@ -363,6 +376,94 @@ describe('processToolCall', () => {
 		expect(add).toHaveBeenCalledWith('f/analytics')
 	})
 
+	it('asks once for a target the user has not allowed, and in every posture when told to', async () => {
+		const { createToolDef, processToolCall } = await import('./shared')
+		const fetchPage = vi.fn(async () => 'page')
+		const remember = vi.fn(async () => 'remembered')
+		const tools = [
+			{
+				def: createToolDef(z.object({ host: z.string() }), 'fetch_page', 'Fetch'),
+				outboundTarget: (args: { host: string }) => ({
+					key: `web:${args.host}`,
+					label: args.host,
+					mention: args.host
+				}),
+				fn: fetchPage
+			},
+			{
+				def: createToolDef(z.object({}), 'remember', 'Remember'),
+				requiresConfirmation: true,
+				confirmsInEveryPosture: true,
+				fn: remember
+			}
+		]
+		const allowed = new Set<string>()
+		let answer = true
+		const requestConfirmation = vi.fn(async () => answer)
+		const setToolStatus = vi.fn((_id: string, status: Partial<ToolDisplayMessage>) => {
+			if (status.allowedTarget) allowed.add(status.allowedTarget)
+			for (const key of status.allowedTargets ?? []) allowed.add(key)
+		})
+		const toolCall = (name: string, args: object) => ({
+			id: `${name}:${JSON.stringify(args)}`,
+			type: 'function' as const,
+			function: { name, arguments: JSON.stringify(args) }
+		})
+		const call = (
+			name: string,
+			args: object,
+			autoAccept = false,
+			turnCalls = [toolCall(name, args)]
+		) =>
+			processToolCall({
+				tools,
+				toolCall: toolCall(name, args),
+				turnCalls,
+				helpers: {},
+				workspace: 'test-workspace',
+				toolCallbacks: {
+					setToolStatus,
+					removeToolStatus: vi.fn(),
+					requestConfirmation,
+					shouldAutoAcceptToolConfirmations: () => autoAccept,
+					outboundTargetAllowed: (t) => allowed.has(t.key) || t.mention === 'named.example'
+				}
+			}).then((m) => m.content)
+
+		expect(await call('fetch_page', { host: 'named.example' })).toBe('page')
+		expect(requestConfirmation).not.toHaveBeenCalled()
+
+		answer = false
+		await call('fetch_page', { host: 'other.example' })
+		expect(fetchPage).toHaveBeenCalledTimes(1)
+		answer = true
+		expect(await call('fetch_page', { host: 'other.example' })).toBe('page')
+		expect(await call('fetch_page', { host: 'other.example' })).toBe('page')
+		expect(requestConfirmation).toHaveBeenCalledTimes(2)
+
+		// One card covers every outside party the turn's later calls reach.
+		const turn = ['a.example', 'b.example', 'a.example', 'c.example'].map((host) =>
+			toolCall('fetch_page', { host })
+		)
+		for (const c of turn) {
+			await call('fetch_page', JSON.parse(c.function.arguments), false, turn)
+		}
+		expect(requestConfirmation).toHaveBeenCalledTimes(3)
+		expect(setToolStatus).toHaveBeenCalledWith(
+			turn[0].id,
+			expect.objectContaining({
+				content: 'Allow reaching a.example, b.example and c.example in this chat',
+				askedTargets: ['web:a.example', 'web:b.example', 'web:c.example']
+			})
+		)
+
+		// Auto-accept answers an ordinary card, never one the tool keeps for the user.
+		expect(await call('remember', {}, true)).toBe('remembered')
+		expect(requestConfirmation).toHaveBeenLastCalledWith('remember:{}', 'remember', {
+			everyPosture: true
+		})
+	})
+
 	it('returns pre-confirmation validation errors without asking for confirmation', async () => {
 		const { createToolDef, processToolCall } = await import('./shared')
 		const error = 'the script needs to be deployed before doing this action'
@@ -505,7 +606,9 @@ describe('processToolCall', () => {
 			}
 		})
 
-		expect(requestConfirmation).toHaveBeenCalledWith('call_2', 'create_schedule')
+		expect(requestConfirmation).toHaveBeenCalledWith('call_2', 'create_schedule', {
+			everyPosture: false
+		})
 		expect(fn).toHaveBeenCalled()
 		expect(setToolStatus).toHaveBeenCalledWith(
 			'call_2',
@@ -2093,6 +2196,45 @@ describe('createSearchHubScriptsTool', () => {
 		})
 		expect(ScriptService.getTopHubScripts).not.toHaveBeenCalled()
 		expect(JSON.parse(raw).results.map((r: any) => r.integration)).toEqual(['salesforce'])
+	})
+
+	// The search runs in the browser, so it applies the role's Hub setting itself, as the
+	// server does at save: a role allowed Slack at read gets only its read-only scripts.
+	it('offers only the Hub scripts the role allows', async () => {
+		const { ScriptService } = await import('$lib/gen')
+		const queryHubScripts = vi.fn(async () => [
+			{ ...hit(1, 'Slack', 'List channels'), read_only: true },
+			hit(2, 'slack', 'Send a message'),
+			{ ...hit(3, 'discord', 'List channels'), read_only: true }
+		])
+		Object.assign(ScriptService, { queryHubScripts })
+		const { createSearchHubScriptsTool } = await import('./shared')
+		const run = () =>
+			createSearchHubScriptsTool().fn({
+				args: { query: 'list channels' },
+				toolId: 't1',
+				toolCallbacks: { setToolStatus: vi.fn() }
+			} as any)
+
+		hubPicksState.current = {
+			hub: true,
+			allowed: '{"slack":"read"}',
+			allows: (app, readOnly) => app.toLowerCase() === 'slack' && readOnly === true
+		}
+		try {
+			const raw = await run()
+			expect(queryHubScripts).toHaveBeenCalledWith(
+				expect.objectContaining({ allowed: '{"slack":"read"}' })
+			)
+			expect(JSON.parse(raw).results.map((r: any) => r.path)).toEqual(['hub/1/Slack/list_channels'])
+
+			hubPicksState.current = { hub: false, allowed: '{}', allows: () => false }
+			queryHubScripts.mockClear()
+			expect(await run()).toContain('allowed no Hub integrations')
+			expect(queryHubScripts).not.toHaveBeenCalled()
+		} finally {
+			hubPicksState.current = { hub: true, allowed: undefined, allows: () => true }
+		}
 	})
 
 	// A search below the similarity floor otherwise dead-ends; the slug is what

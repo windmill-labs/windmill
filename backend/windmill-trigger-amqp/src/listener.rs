@@ -6,7 +6,7 @@ use lapin::options::{BasicAckOptions, BasicNackOptions};
 use tokio::sync::RwLock;
 use windmill_common::{
     db::UserDB,
-    error::Result,
+    error::{Error, Result},
     jobs::JobTriggerKind,
     worker::to_raw_value,
     DB,
@@ -17,7 +17,7 @@ use windmill_trigger::listener::{transient_error, update_rw_lock, ListeningTrigg
 use windmill_trigger::trigger_helpers::TriggerJobArgs;
 use windmill_trigger::Listener;
 
-use super::{AmqpClientBuilder, AmqpConfig, AmqpConsumer, AmqpResource, AmqpTrigger};
+use super::{AmqpClientBuilder, AmqpConfig, AmqpConsumer, AmqpError, AmqpResource, AmqpTrigger};
 
 // Back off after a failed dispatch so a poison message that always fails can't
 // spin a tight redelivery loop; the connection stays up for other messages.
@@ -54,10 +54,11 @@ impl AmqpTrigger {
 
         // lapin has no transparent reconnect: a broker outage surfaces here, retried by
         // the listener loop like any other failed connection.
-        client_builder
-            .build_consumer()
-            .await
-            .map_err(|e| transient_error(format!("Failed to build AMQP consumer: {}", e)))
+        client_builder.build_consumer().await.map_err(|e| match e {
+            // A host the instance refuses stays refused.
+            AmqpError::Common(e @ Error::BadRequest(_)) => e,
+            e => transient_error(format!("Failed to build AMQP consumer: {}", e)),
+        })
     }
 }
 

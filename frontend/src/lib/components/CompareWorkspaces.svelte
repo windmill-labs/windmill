@@ -7,6 +7,7 @@
 		Building,
 		CircleCheck,
 		CircleX,
+		CircleSlash,
 		DiffIcon,
 		FileJson,
 		FlaskConical,
@@ -24,6 +25,7 @@
 		AppService,
 		FlowService,
 		FolderService,
+		GitSyncService,
 		ResourceService,
 		ScriptService,
 		UserService,
@@ -1037,11 +1039,33 @@
 			} catch (e) {
 				console.error('Failed to resolve open deployment request after merge', e)
 			}
+			// The parent's own git sync now carries these changes, so the pull request from the
+			// fork's branch has nothing left to merge. The server closes it only once nothing is
+			// left to deploy, so a partial deploy leaves it open.
+			closeForkPullRequests(currentWorkspaceId)
 		}
 
 		// Deployed items are now in sync and should drop off the comparison; ask
 		// the page to re-fetch so the list and toggle badges reflect the new state.
 		onChanged?.()
+	}
+
+	async function closeForkPullRequests(fork: string) {
+		try {
+			const closed = await GitSyncService.closeForkPullRequests({ workspace: fork })
+			const done = closed.filter((c) => !c.error)
+			if (done.length > 0) {
+				sendUserToast(
+					`Closed ${done.map((c) => `#${c.number}`).join(', ')} on the git host: deployed from Windmill`
+				)
+			}
+			if (closed.some((c) => c.error)) {
+				sendUserToast('Could not close the fork pull request on the git host', true)
+			}
+		} catch (e) {
+			// Absent outside EE, and a fork without git sync has nothing to close.
+			console.debug('Closing the fork pull requests failed', e)
+		}
 	}
 
 	/**
@@ -1295,12 +1319,15 @@
 		}
 	})
 
-	function getCiTestStatus(diff: WorkspaceItemDiff): 'pass' | 'fail' | 'running' | null {
+	function getCiTestStatus(
+		diff: WorkspaceItemDiff
+	): 'pass' | 'fail' | 'running' | 'skipped' | null {
 		const key = `${diff.kind}:${diff.path}`
 		const results = ciTestResults[key]
 		if (!results || results.length === 0) return null
 		if (results.some((r) => r.status === 'failure' || r.status === 'canceled')) return 'fail'
 		if (results.some((r) => r.status === 'running' || (r.job_id && !r.status))) return 'running'
+		if (results.some((r) => r.skipped_reason)) return 'skipped'
 		if (results.every((r) => r.status === 'success')) return 'pass'
 		return null
 	}
@@ -1311,9 +1338,13 @@
 		for (const results of Object.values(ciTestResults)) {
 			for (const r of results) {
 				const existing = seen.get(r.test_script_path)
+				// A test skipped for one of the items is shown with its reason.
 				if (
 					!existing ||
-					(r.started_at && (!existing.started_at || r.started_at > existing.started_at))
+					(r.skipped_reason && !existing.skipped_reason) ||
+					(!existing.skipped_reason &&
+						r.started_at &&
+						(!existing.started_at || r.started_at > existing.started_at))
 				) {
 					seen.set(r.test_script_path, r)
 				}
@@ -1576,7 +1607,9 @@
 						<div class="flex flex-col gap-1">
 							{#each allCiTests as test (test.test_script_path)}
 								<div class="flex items-center gap-2">
-									{#if test.status === 'success'}
+									{#if test.skipped_reason}
+										<CircleSlash size={14} class="text-tertiary shrink-0" />
+									{:else if test.status === 'success'}
 										<CircleCheck size={14} class="text-green-600" />
 									{:else if test.status === 'failure' || test.status === 'canceled'}
 										<CircleX size={14} class="text-red-600" />
@@ -1595,6 +1628,9 @@
 										</a>
 									{/if}
 								</div>
+								{#if test.skipped_reason}
+									<div class="text-2xs text-tertiary pl-5">Not run: {test.skipped_reason}.</div>
+								{/if}
 							{/each}
 						</div>
 					</div>
@@ -1851,6 +1887,8 @@
 						<Badge color="yellow" size="xs"
 							><Loader2 size={10} class="mr-0.5 animate-spin" />CI</Badge
 						>
+					{:else if ciStatus === 'skipped'}
+						<Badge color="gray" size="xs"><CircleSlash size={10} class="mr-0.5" />CI not run</Badge>
 					{/if}
 					{#if !deploymentStatus[key] || deploymentStatus[key].status != 'deployed'}
 						<div class="flex items-center gap-2">

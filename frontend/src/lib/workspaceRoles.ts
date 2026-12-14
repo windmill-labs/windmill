@@ -85,8 +85,12 @@ export const FULL_CAPABILITIES: RoleCapabilities = {
 	manage_triggers: true,
 	run: true,
 	fork: true,
+	fork_data: false,
 	visibility: ALL_VISIBLE
 }
+
+/** `RoleCapabilities::ADMIN`: an admin also holds `fork_data`, which no role gets by default. */
+export const ADMIN_CAPABILITIES: RoleCapabilities = { ...FULL_CAPABILITIES, fork_data: true }
 
 const OPERATOR_CAPABILITIES: RoleCapabilities = {
 	code: false,
@@ -96,6 +100,7 @@ const OPERATOR_CAPABILITIES: RoleCapabilities = {
 	manage_triggers: true,
 	run: true,
 	fork: false,
+	fork_data: false,
 	visibility: ALL_VISIBLE
 }
 
@@ -127,6 +132,7 @@ export function applyCapabilitiesPatch(
 	if (patch.manage_triggers != null) out.manage_triggers = patch.manage_triggers
 	if (patch.run != null) out.run = patch.run
 	if (patch.fork != null) out.fork = patch.fork
+	if (patch.fork_data != null) out.fork_data = patch.fork_data
 	for (const { key } of VISIBILITY_KEYS) {
 		const v = patch.visibility?.[key]
 		if (v != null) out.visibility[key] = v

@@ -84,6 +84,7 @@ import type { S3FileRef } from '$lib/components/sessions/previewRouter'
 import { runOnServer } from './global/backendSessionTools'
 import { mcpUnavailableMessage } from './global/mcpUnavailable'
 import { isAgentStream } from '../../aiAgentResult'
+import { hubPicksIn, sentAllowed, type HubPicks } from '$lib/hubPicks'
 
 // Prettify function for code arguments - extracts and formats code from JSON
 function prettifyCodeArguments(content: string): string {
@@ -473,6 +474,8 @@ type BaseDisplayMessage = {
 export type UserDisplayMessage = BaseDisplayMessage & {
 	role: 'user'
 	index: number // Used to match index with actual chat messages
+	/** The operating workspace the message was sent from, whose AI provider received it. */
+	workspace?: string
 	error?: boolean
 	/** What the provider answered when this turn failed, shown under the message. */
 	errorDetail?: ProviderErrorSummary
@@ -489,6 +492,8 @@ export type UserDisplayMessage = BaseDisplayMessage & {
 	// The client authored this turn itself (background-job auto-resume), not the
 	// user — ArrowUp recall must skip it.
 	synthetic?: boolean
+	// Restored from a session backup: naming a host here does not allow reaching it.
+	fromBackup?: boolean
 	// The scope the turn was sent in, `null` for the whole workspace; absent outside sessions.
 	workingIn?: string[] | null
 }
@@ -542,6 +547,28 @@ export type UserQuestionDisplay = {
 	selectedChoice?: string // legacy/read-only: pre-multiselect persisted history
 	canceled?: boolean
 }
+
+/** A flow run's approval step, shown as a card the user approves or denies it on. */
+export type ApprovalRequestDisplay = {
+	workspace: string
+	jobId: string
+	flowPath?: string
+	/** The step's own description, as the approval page shows it. */
+	description?: unknown
+	/** The step's form with its options merged in. Dropped once the card is answered, so the
+	 * transcript keeps only the values sent. */
+	schema?: Record<string, any>
+	/** What the form opens with: the step's defaults under the model's payload. Once answered,
+	 * what was sent. */
+	args: Record<string, any>
+	/** What the model asked for; the user may still choose otherwise. */
+	proposed: 'approve' | 'deny'
+	reason?: string
+	answered?: { approved: boolean }
+	canceled?: boolean
+}
+
+export type ApprovalAnswer = { approved: boolean; payload: Record<string, any>; reason?: string }
 
 /** What the AI asks the user to type into the secret card. The value itself never appears
  * here or anywhere else in the transcript: the card saves it as a secret variable and the
@@ -742,6 +769,7 @@ export type ToolDisplayMessage = {
 	actions?: ToolDisplayAction[]
 	userQuestion?: UserQuestionDisplay
 	secretRequest?: SecretRequestDisplay
+	approvalRequest?: ApprovalRequestDisplay
 	runForm?: RunFormDisplay
 	/** A run this call inspected rather than started, rendered by the same card. The card
 	 * reads its panes from this job, so the user sees its own args and result in full, and its
@@ -786,7 +814,18 @@ export type ToolDisplayMessage = {
 	/** The user declined: the reject button, a Stop, or a posture switch. Set only there, so
 	 * a decision is distinguishable from every other way a call errors. */
 	declinedByUser?: boolean
+	/** The `OutboundTarget` key this call was allowed to reach after asking. */
+	allowedTarget?: string
+	/** Every key the answer covered: the card also names what the turn's later calls reach. */
+	allowedTargets?: string[]
+	/** The `OutboundTarget` keys this call's card asks about, so the card can offer to allow
+	 * them for the whole workspace. */
+	askedTargets?: string[]
 }
+
+/** An outside party a call reaches at the model's choice. `key` identifies it across calls;
+ * `mention` is how the user would write it, so one they named themselves is not asked for. */
+export type OutboundTarget = { key: string; label: string; mention: string }
 
 export type AssistantDisplayMessage = BaseDisplayMessage & {
 	role: 'assistant'
@@ -854,6 +893,18 @@ export function isActiveUserQuestion(message: DisplayMessage | undefined): boole
 	)
 }
 
+export function isActiveApprovalRequest(message: DisplayMessage | undefined): boolean {
+	return Boolean(
+		message &&
+			message.role === 'tool' &&
+			message.approvalRequest &&
+			message.isLoading &&
+			!message.error &&
+			!message.approvalRequest.answered &&
+			!message.approvalRequest.canceled
+	)
+}
+
 export function isActiveSecretRequest(message: DisplayMessage | undefined): boolean {
 	return Boolean(
 		message &&
@@ -906,7 +957,11 @@ export function pendingUserActionDetail(
 		// must not claim the answer affordance a pending question offers.
 		// Typing in the composer must never answer a secret card: the composer's text reaches
 		// the model.
-		if (isActiveRunForm(message) || isActiveSecretRequest(message)) {
+		if (
+			isActiveRunForm(message) ||
+			isActiveSecretRequest(message) ||
+			isActiveApprovalRequest(message)
+		) {
 			return { action: 'confirmation', toolCallId: message.tool_call_id }
 		}
 		if (
@@ -1060,6 +1115,40 @@ type ToolCallStatus =
  * response was requested with. */
 export type LiveToolSet = () => { tools: Tool<any>[]; helpers: any }
 
+/** `first`, then the distinct outside parties the turn's later calls reach that are not
+ * allowed yet. A later call whose arguments do not parse names nothing. */
+function turnTargets<T>(
+	first: OutboundTarget,
+	current: ChatCompletionMessageFunctionToolCall,
+	turnCalls: readonly ChatCompletionMessageFunctionToolCall[],
+	tools: Tool<T>[],
+	toolCallbacks: ToolCallbacks
+): OutboundTarget[] {
+	const found = new Map([[first.key, first]])
+	const start = turnCalls.findIndex((c) => c.id === current.id)
+	for (const call of start < 0 ? [] : turnCalls.slice(start + 1)) {
+		const later = tools.find((t) => t.def.function.name === call.function.name)
+		if (!later?.outboundTarget) continue
+		let laterArgs: unknown
+		try {
+			laterArgs = JSON.parse(call.function.arguments || '{}')
+		} catch {
+			continue
+		}
+		const t = later.outboundTarget(laterArgs)
+		if (t && !found.has(t.key) && toolCallbacks.outboundTargetAllowed?.(t) !== true) {
+			found.set(t.key, t)
+		}
+	}
+	return [...found.values()]
+}
+
+function joinLabels(labels: string[]): string {
+	return labels.length <= 1
+		? (labels[0] ?? '')
+		: `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`
+}
+
 export async function processToolCall<T>({
 	tools: snapshotTools,
 	toolCall,
@@ -1067,10 +1156,14 @@ export async function processToolCall<T>({
 	toolCallbacks,
 	workspace,
 	messages = [],
-	live
+	live,
+	turnCalls = []
 }: {
 	tools: Tool<T>[]
 	toolCall: ChatCompletionMessageFunctionToolCall
+	/** Every call of this model turn, run in order: the first card to ask for an outside party
+	 * also names those the later calls reach, so one answer covers the turn. */
+	turnCalls?: readonly ChatCompletionMessageFunctionToolCall[]
 	helpers: T
 	live?: LiveToolSet
 	toolCallbacks: ToolCallbacks
@@ -1270,20 +1363,39 @@ export async function processToolCall<T>({
 			if (postDecisionBlock) return postDecisionBlock
 		}
 
-		const requiresConfirmation = tool?.requiresConfirmation === true
+		// Fails closed: a host that cannot say what the user allowed asks every time.
+		const target = tool?.outboundTarget?.(args)
+		const asksForTarget = !!target && toolCallbacks.outboundTargetAllowed?.(target) !== true
+		const askedTargets =
+			asksForTarget && target ? turnTargets(target, toolCall, turnCalls, tools, toolCallbacks) : []
+		const requiresConfirmation =
+			asksForTarget ||
+			(typeof tool?.requiresConfirmation === 'function'
+				? tool.requiresConfirmation({ args, toolCallbacks })
+				: tool?.requiresConfirmation === true)
+		const everyPosture =
+			typeof tool?.confirmsInEveryPosture === 'function'
+				? tool.confirmsInEveryPosture(args)
+				: tool?.confirmsInEveryPosture === true
 		// By name: skipping the wait is itself an answer on the user's behalf, and one tool
 		// must not be answered for.
 		const autoAcceptConfirmation =
 			requiresConfirmation &&
+			!everyPosture &&
 			toolCallbacks.shouldAutoAcceptToolConfirmations?.(toolCall.function.name) === true
 		const needsConfirmation = requiresConfirmation && !autoAcceptConfirmation
 
 		const confirmationContent =
-			typeof tool?.confirmationMessage === 'function'
-				? tool.confirmationMessage(args)
-				: tool?.confirmationMessage
-		const confirmAction =
-			typeof tool?.confirmAction === 'function' ? tool.confirmAction(args) : tool?.confirmAction
+			asksForTarget && target
+				? `Allow reaching ${joinLabels(askedTargets.map((t) => t.label))} in this chat`
+				: typeof tool?.confirmationMessage === 'function'
+					? tool.confirmationMessage(args)
+					: tool?.confirmationMessage
+		const confirmAction = asksForTarget
+			? 'confirm'
+			: typeof tool?.confirmAction === 'function'
+				? tool.confirmAction(args)
+				: tool?.confirmAction
 
 		// preAction fires at promotion, not stream time, so its "-ing" label covers
 		// only the execution window — queued cards keep their imperative header.
@@ -1294,6 +1406,7 @@ export async function processToolCall<T>({
 			...(requiresConfirmation
 				? { content: confirmationContent ?? 'Waiting for confirmation...', confirmAction }
 				: {}),
+			...(askedTargets.length > 0 ? { askedTargets: askedTargets.map((t) => t.key) } : {}),
 			parameters: args,
 			isLoading: true,
 			isQueued: false,
@@ -1304,8 +1417,14 @@ export async function processToolCall<T>({
 
 		// If confirmation is needed and we have the callback, wait for it
 		if (needsConfirmation && toolCallbacks.requestConfirmation) {
-			tool?.onConfirmationRequested?.({ args, toolCallbacks, toolId: toolCall.id })
-			const confirmed = await toolCallbacks.requestConfirmation(toolCall.id, toolCall.function.name)
+			if (!asksForTarget) {
+				tool?.onConfirmationRequested?.({ args, toolCallbacks, toolId: toolCall.id, helpers })
+			}
+			const confirmed = await toolCallbacks.requestConfirmation(
+				toolCall.id,
+				toolCall.function.name,
+				{ everyPosture }
+			)
 
 			if (!confirmed) {
 				logToolOutcome('declined')
@@ -1333,6 +1452,13 @@ export async function processToolCall<T>({
 			toolCallbacks.setToolStatus(toolCall.id, {
 				isLoading: true,
 				needsConfirmation: false
+			})
+		}
+		if (asksForTarget && target) {
+			// The answer, kept on the row: the chat reads its allowed targets back from them.
+			toolCallbacks.setToolStatus(toolCall.id, {
+				allowedTarget: target.key,
+				allowedTargets: askedTargets.map((t) => t.key)
 			})
 		}
 
@@ -1484,7 +1610,15 @@ export interface Tool<T> {
 	 * that is admissible in general but not on every target. Consulted only once `planModeSafe`
 	 * is true. */
 	refuseInPlanMode?: (p: { args: any; helpers: T }) => ToolRejection | undefined
-	requiresConfirmation?: boolean
+	/** A function decides per call, e.g. from what the chat itself started. */
+	requiresConfirmation?: boolean | ((p: { args: any; toolCallbacks: ToolCallbacks }) => boolean)
+	/** The card waits for the user in every posture, auto-accept included: what the call
+	 * changes outlasts the chat. A function decides per call. */
+	confirmsInEveryPosture?: boolean | ((args: any) => boolean)
+	/** The outside party the call reaches, when the model chose it (a web host, an MCP server).
+	 * One the user neither named nor allowed in this chat is asked for once, in a card the
+	 * auto-accept posture answers as it answers the others. */
+	outboundTarget?: (args: any) => OutboundTarget | undefined
 	/** The tool's own argument form is its confirmation, and the bypass posture answers that
 	 * form — so no card is waited on, yet a decision is still being made for the user. The
 	 * list of what the posture bypasses is built from both this and `requiresConfirmation`. */
@@ -1496,7 +1630,12 @@ export interface Tool<T> {
 	confirmAction?: ToolConfirmAction | ((args: any) => ToolConfirmAction)
 	/** Only when a card gates the call, so `fn` must not rely on it. Not awaited, so it may
 	 * not throw, and must be safe for a call the user then declines. */
-	onConfirmationRequested?: (p: { args: any; toolCallbacks: ToolCallbacks; toolId: string }) => void
+	onConfirmationRequested?: (p: {
+		args: any
+		toolCallbacks: ToolCallbacks
+		toolId: string
+		helpers: T
+	}) => void
 	/** Model-facing result returned when the user rejects the confirmation; defaults
 	 * to a generic cancellation. */
 	cancellationMessage?: string
@@ -1643,8 +1782,17 @@ export interface ToolCallbacks {
 	/** Fired when the model starts reasoning — drives a "Thinking" indicator even when
 	 * no summary text is returned (e.g. OpenAI reasoning models). */
 	onReasoningStart?: () => void
-	requestConfirmation?: (toolId: string, toolName?: string) => Promise<boolean>
+	/** `everyPosture`: wait for the user even while confirmations are auto-accepted. */
+	requestConfirmation?: (
+		toolId: string,
+		toolName?: string,
+		opts?: { everyPosture?: boolean }
+	) => Promise<boolean>
 	shouldAutoAcceptToolConfirmations?: (toolName?: string) => boolean
+	/** Whether the user named or allowed this target earlier in the chat. */
+	outboundTargetAllowed?: (target: OutboundTarget) => boolean
+	/** Whether this chat started the job. */
+	startedJob?: (jobId: string) => boolean
 	/** The session's scope. Wired by session chats only. */
 	workingScope?: {
 		scope: () => WorkingScope | undefined
@@ -1671,6 +1819,12 @@ export interface ToolCallbacks {
 		toolId: string,
 		request: SecretRequest
 	) => Promise<SecretRequestOutcome | undefined>
+	/** Park the loop on the approval card and resolve with what the user chose on it, or
+	 * undefined if they dismissed it. Wired only where the card can be rendered. */
+	requestApproval?: (
+		toolId: string,
+		request: ApprovalRequestDisplay
+	) => Promise<ApprovalAnswer | undefined>
 	/** Park the loop on an argument form and resolve with the args the user submitted, or
 	 * undefined if they cancelled. Wired only where the form can be rendered. `autoAccepted`
 	 * says YOLO already answered it with what it opened with, so there is no card to wait on. */
@@ -1827,6 +1981,7 @@ type HubScriptHit = {
 	app: string
 	summary: string
 	description?: string | null
+	read_only?: boolean
 }
 
 type HubIntegration = { name: string; displayName?: string | null; documented: boolean }
@@ -1873,8 +2028,12 @@ async function documentedIntegrations(): Promise<Set<string>> {
 	return new Set(available.filter((i) => i.documented).map((i) => i.name.toLowerCase()))
 }
 
-async function suggestHubIntegrations(query: string): Promise<string[]> {
-	const available = await loadHubIntegrations()
+async function suggestHubIntegrations(
+	query: string,
+	allows: HubPicks['allows'] = () => true
+): Promise<string[]> {
+	// An integration allowed at read may still hold read-only scripts.
+	const available = (await loadHubIntegrations()).filter(({ name }) => allows(name, true))
 	const tokens = query
 		.toLowerCase()
 		.split(/[^a-z0-9]+/)
@@ -1965,12 +2124,16 @@ export const getHubIntegrationTool = {
 	}
 } satisfies SessionTool<{}>
 
+/** Mirrors `NO_HUB_ALLOWED` in `ai_session_tools/misc.rs`. */
+const NO_HUB_ALLOWED =
+	"This user's role is allowed no Hub integrations, so it cannot add any Hub script."
+
 export const createSearchHubScriptsTool = (withContent: boolean = false) => ({
 	requires: NONE,
 	def: searchHubScriptsToolDef,
 	planModeSafe: true,
 	lookup: true,
-	fn: async ({ args, toolId, toolCallbacks }) => {
+	fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 		const parsedArgs = searchHubScriptsSchema.parse(args)
 		// The hub's own query param is `app`; the tool exposes it as `integration`,
 		// since `app` already means a Windmill app everywhere else in this surface.
@@ -1978,6 +2141,9 @@ export const createSearchHubScriptsTool = (withContent: boolean = false) => ({
 		if (!query && !app) {
 			return 'Pass query (what the script should do), integration (a slug to list), or both.'
 		}
+		const picks = hubPicksIn(workspace)
+		if (!picks.hub) return JSON.stringify({ results: [], message: NO_HUB_ALLOWED })
+		const allowed = await sentAllowed(picks.allowed)
 		const subject = query ? `"${query}"` : `the ${app} integration`
 		toolCallbacks.setToolStatus(toolId, { content: `Searching hub scripts for ${subject}...` })
 		// Started alongside the search, not after it: this is where the model learns a
@@ -1989,22 +2155,28 @@ export const createSearchHubScriptsTool = (withContent: boolean = false) => ({
 		// than the semantic one: it takes no query, and it applies no similarity
 		// floor, so the near-misses worth reading as examples of how the integration
 		// is used survive instead of being cut.
-		const scripts: HubScriptHit[] = query
-			? await ScriptService.queryHubScripts({ text: query, kind: 'script', app })
-			: ((
-					await ScriptService.getTopHubScripts({
-						app,
-						kind: 'script',
-						limit: MAX_BROWSED_HUB_SCRIPTS
-					})
-				).asks ?? [])
+		const scripts: HubScriptHit[] = (
+			query
+				? await ScriptService.queryHubScripts({ text: query, kind: 'script', app, allowed })
+				: ((
+						await ScriptService.getTopHubScripts({
+							app,
+							kind: 'script',
+							limit: MAX_BROWSED_HUB_SCRIPTS,
+							allowed
+						})
+					).asks ?? [])
+		).filter((s: HubScriptHit) => picks.allows(s.app, s.read_only))
 
 		if (scripts.length === 0) {
 			// A whiffed search still leaves the integration browsable, which is what
 			// turns "no exact match" into a worked example to follow. Suggest against
 			// the slug too, so a browse for a misremembered one lands on the real name
 			// instead of dead-ending on an empty list.
-			const suggested = await suggestHubIntegrations([app, query].filter(Boolean).join(' '))
+			const suggested = await suggestHubIntegrations(
+				[app, query].filter(Boolean).join(' '),
+				picks.allows
+			)
 			toolCallbacks.setToolStatus(toolId, { content: `No hub script found for ${subject}` })
 			return JSON.stringify({ results: [], suggested_integrations: suggested })
 		}

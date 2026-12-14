@@ -21,6 +21,7 @@ code is `windmill_common::roles`.
 | `manage_schedules`, `manage_triggers` | bool | yes, see `docs/operator-write-rights.md` |
 | `run` | bool | yes, see [Runs](#runs) |
 | `fork` | bool | yes, at both fork routes; unset by every layer, it is granted exactly to an unrestricted role |
+| `fork_data` | bool | yes, at the fork routes' data table copy (`authorize_copies`); see [Forks](#forks) |
 | `visibility.*` | bool per page | no, UI only |
 
 `compose` is the former operator builder right: the composition-only checks of
@@ -79,8 +80,8 @@ version not approved or not on the Hub, or the Hub unreachable or too old to ans
 allows nothing refuses without asking. Hub flows stay code-only. The UI offers less than the server
 allows: the flow step "+" menu, trigger script, error handler, AI agent tool, "Use pre-made …
 script", app runnable and schedule pickers offer the Hub scripts the role allows
-(`frontend/src/lib/hubPicks.ts`), while the AI chat (MCP instructions included) and the pickers
-that copy a script's code still follow `code` alone. Those pickers send the
+(`frontend/src/lib/hubPicks.ts`), while the pickers that copy a script's code still follow `code`
+alone. Those pickers send the
 role's list as `allowed` to both sources they list from, which apply it before cutting their
 results, so scripts the role cannot use never push out the ones it can. A list longer than its inverse
 over the Hub's integrations (`*` at write, the others at their own level) is sent inverted
@@ -92,6 +93,13 @@ of the Hub's search index, pulled at startup and then every `HUB_EMBEDDINGS_PULL
 (a day by default), so it trails the Hub: it can offer a script the Hub no longer flags
 read-only, which the save then refuses, and it lists nothing in an integration allowed at Read
 until a pull brings the flags.
+
+The AI chat and the MCP server's `search_hub_scripts`, and the example scripts of
+`get_hub_integration`, also return only the scripts the role allows (with `HubAllowance::allows` on
+the server, `hubPicks` in the flow, app and script chat modes), and their instructions tell such a
+role it may add those: the MCP access profile carries one bit for "allowed some integration", never
+the list. The server's browse of one integration sends the Hub only that integration's entry, so it
+needs no inversion; its typed search sends the list as set to Windmill's copy of the index.
 
 A save resolves the rule before opening its transaction (`HubNaming::resolve`: the caller's role,
 what it allows and the Hub's answer for every Hub path the save may name) and only decides inside it
@@ -169,6 +177,15 @@ re-adding cannot undo a mapping that restricts.
 `fork`, like `visibility`, does not make a role restricted: withdrawing it from `developer` must not
 turn every developer into an operator for the raw `is_operator` checks. So the fork routes read it
 from the member's role (`caller_can_fork`), never through `caller_capabilities`' fast path.
+
+`fork_data` lets a fork copy a data table's rows, not only its schema. The copy is a dump made with
+Windmill's own login, so a role holding it gets every row of the data table in a workspace it may
+then write code in, whatever it could read in the parent: it is withheld from every role,
+`developer` included, until a layer sets it, and an admin always holds it (`RoleCapabilities::ADMIN`
+in the role listings). It never covers a data table under roles, whose rows stay an admin's to copy,
+since the copy would bypass the grants. It is read like `fork` (`caller_can_fork_data`) and does
+not make a role restricted. The DB manager's import (`import_pg_database`) is not a fork and keeps
+rows to admins.
 
 ## Who is restricted
 

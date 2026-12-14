@@ -21,4 +21,5 @@ regex.workspace = true
 pulldown-cmark.workspace = true
 toml.workspace = true
 syn.workspace = true
+proc-macro2.workspace = true
 quote.workspace = true
