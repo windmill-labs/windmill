@@ -46,7 +46,15 @@
 		render && !everRender && (everRender = true)
 	})
 
-	function onFocus() {
+	function onFocus(e: PointerEvent) {
+		// The splitter starts its drag on mousedown, which the browser never fires once the
+		// editor grid item has called preventDefault on this pointerdown to move the component.
+		if (e.target instanceof Element && e.target.closest('.splitpanes__splitter')) {
+			e.stopPropagation()
+			if (!$connectingInput.opened) {
+				$selectedComponent = [id]
+			}
+		}
 		$focusedGrid = {
 			parentComponentId: id,
 			subGridIndex: 0
