@@ -182,20 +182,25 @@
 						{:else}
 							<Minus size={12} class="shrink-0 mt-0.5 text-hint" />
 						{/if}
-						<!-- Not a Button: its fixed one-line height would cut off long summaries instead of wrapping them. -->
-						<a
+						<Button
+							variant="subtle"
+							unifiedSize="xs"
 							href="{$hubBaseUrlStore}/scripts/{name}/{script.ask_id}/"
 							target="_blank"
 							title="Open on the Hub"
-							class="group/script min-w-0 hover:underline {group.allowed
+							wrapperClasses="min-w-0 shrink"
+							btnClasses="group/script !h-auto min-w-0 px-0 justify-start text-left hover:bg-transparent hover:underline {group.allowed
 								? 'text-primary'
 								: 'text-hint'}"
 						>
-							{script.summary}<ExternalLink
-								size={11}
-								class="inline ml-1 align-baseline text-hint invisible group-hover/script:visible"
-							/>
-						</a>
+							<!-- One inline span, so the icon follows the last word of a wrapped summary. -->
+							<span
+								>{script.summary}<ExternalLink
+									size={11}
+									class="inline ml-1 align-baseline text-hint invisible group-hover/script:visible"
+								/></span
+							>
+						</Button>
 					</div>
 				{:else}
 					<p class="px-3 pb-2 text-xs text-hint">{query !== '' ? 'None match.' : group.empty}</p>
