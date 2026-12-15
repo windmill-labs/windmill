@@ -50,4 +50,12 @@ describe('srcset and css', () => {
 		expect(cssHasActingApiUrl(`@import '${run}';`, page)).toBe(true)
 		expect(cssHasActingApiUrl('background: url(/static/bg.png)', page)).toBe(false)
 	})
+
+	it('reads CSS escapes and SVG url() attribute values', () => {
+		expect(cssHasActingApiUrl('background: url(\\2f api\\2fw/demo/jobs/run/p/u/a/s)', page)).toBe(true)
+		expect(cssHasActingApiUrl('background: url(\\00002Fapi/w/demo/jobs/run/p/u/a/s)', page)).toBe(true)
+		expect(cssHasActingApiUrl(`url(${run}#f)`, page)).toBe(true)
+		expect(cssHasActingApiUrl(`background: image-set("${run}" 1x)`, page)).toBe(true)
+		expect(cssHasActingApiUrl('url(#local-filter)', page)).toBe(false)
+	})
 })

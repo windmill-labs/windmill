@@ -8,7 +8,7 @@
 	import { sendUserToast } from '$lib/toast'
 	import Select from './select/Select.svelte'
 	import IconedResourceType from './IconedResourceType.svelte'
-	import { addResourceTitle } from './resourceTypeDisplay'
+	import { addResourceTitle, resourceTypesToList } from './resourceTypeDisplay'
 	import { loadResourceTypeDisplayName } from './displayNameLoaders'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { isOpaqueOrigin } from '$lib/opaqueOrigin'
@@ -47,14 +47,17 @@
 		loading = true
 		try {
 			const nc = (
-				await ResourceService.listResource({
-					workspace: ws,
-					resourceType
-				})
-			).map((x) => ({
-				value: x.path,
-				label: x.path
-			}))
+				await Promise.all(
+					resourceTypesToList(resourceType).map((rt) =>
+						ResourceService.listResource({ workspace: ws, resourceType: rt })
+					)
+				)
+			)
+				.flat()
+				.map((x) => ({
+					value: x.path,
+					label: x.path
+				}))
 
 			// TODO check if this is needed
 			if (!nc.find((x) => x.value == value) && value) {

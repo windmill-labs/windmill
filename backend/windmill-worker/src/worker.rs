@@ -3006,6 +3006,23 @@ fn worker_shared_dir(worker_dir: &str, target: &str) -> Option<String> {
     (canonical == id).then(|| format!("{worker_dir}/{canonical}/shared"))
 }
 
+/// The empty user-level git configuration file of a git sync job, created in its job
+/// directory. A device such as `/dev/null` would be replaced by the file an older script's
+/// `git config --global` writes when the job runs as root.
+async fn git_sync_job_global_config(job_dir: &str) -> error::Result<String> {
+    let path = windmill_common::git_sync_oss::git_sync_job_global_config(job_dir);
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(&path).await.map_err(|e| {
+        Error::internal_err(format!(
+            "Could not create the git configuration file {path}: {e}"
+        ))
+    })?;
+    Ok(path)
+}
+
 pub async fn create_job_dir(worker_directory: &str, job_id: impl Display) -> String {
     let job_dir_path = format!("{}/{}", worker_directory, job_id);
 
@@ -7407,6 +7424,12 @@ mount {{
     if is_sandboxing_enabled() {
         envs.extend(
             windmill_common::variables::get_cached_workspace_envs(conn, &job.workspace_id).await,
+        );
+    }
+    if windmill_common::git_sync_oss::is_git_sync_job(&job.kind, job.runnable_path.as_deref()) {
+        envs.insert(
+            "GIT_CONFIG_GLOBAL".to_string(),
+            git_sync_job_global_config(job_dir).await?,
         );
     }
     // Signal pipeline context to the script so the wmll.ducklake SDK helpers

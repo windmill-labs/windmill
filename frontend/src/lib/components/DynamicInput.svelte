@@ -112,14 +112,14 @@
 
 	let neverLoaded = $state(true)
 
-	// Inline helper code comes from the editor, whose content can be seeded from a link: running it
-	// as soon as the form mounts would execute code the viewer never chose to run. Wait for the
-	// dropdown to be opened before loading; deployed helpers keep loading eagerly.
+	// Loading the options runs the helper as the viewer, without their admin rights. Inline helper
+	// code comes from the editor, whose content can be seeded from a link: it runs only once the
+	// viewer opens the dropdown. A deployed helper loads with the form.
 	let openedOnce = $state(false)
 	$effect(() => {
 		if (open) openedOnce = true
 	})
-	let canLoad = $derived(helperScript?.source !== 'inline' || open || openedOnce)
+	let canLoad = $derived(helperScript?.source === 'deployed' || open || openedOnce)
 
 	$effect(() => {
 		if (_items.value && value !== undefined && isSelect) {
