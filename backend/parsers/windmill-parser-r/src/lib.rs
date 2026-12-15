@@ -78,6 +78,9 @@ pub fn parse_r_requirements(code: &str) -> anyhow::Result<String> {
 }
 
 /// `bare_p_load` collects the packages of `p_load()` calls not written `pacman::p_load()`.
+///
+/// One pass over the tree with an explicit stack: each node is visited once, whatever the
+/// nesting depth, with a flag for whether it sits inside the arguments of a `module()` call.
 fn find_library_calls(
     node: Node,
     code: &str,
@@ -85,8 +88,22 @@ fn find_library_calls(
     bare_p_load: &mut Vec<String>,
 ) {
     let text = |n: Node| n.utf8_text(code.as_bytes()).unwrap_or("");
+    let mut stack: Vec<(Node, bool)> = vec![];
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
+    stack.extend(node.children(&mut cursor).map(|c| (c, false)));
+    while let Some((child, in_module)) = stack.pop() {
+        // Arguments of a `module()` call met below this node.
+        let mut module_args = None;
+        if in_module && child.kind() == "call" {
+            if let (Some(func), Some(args)) = (
+                child.child_by_field_name("function"),
+                child.child_by_field_name("arguments"),
+            ) {
+                if text(func) == "import" {
+                    packages.extend(modules_import_package(args, code));
+                }
+            }
+        }
         match child.kind() {
             "call" => {
                 if let (Some(func_node), Some(args_node)) = (
@@ -144,7 +161,7 @@ fn find_library_calls(
                             packages.extend(modules_import_package(args_node, code))
                         }
                         "modules::module" | "modules:::module" | "module" => {
-                            bare_modules_imports(args_node, code, packages)
+                            module_args = Some(args_node)
                         }
                         "targets::tar_option_set"
                         | "targets:::tar_option_set"
@@ -170,7 +187,11 @@ fn find_library_calls(
             }
             _ => {}
         }
-        find_library_calls(child, code, packages, bare_p_load);
+        let mut cursor = child.walk();
+        for grandchild in child.children(&mut cursor) {
+            let inside = in_module || module_args.is_some_and(|a| a.id() == grandchild.id());
+            stack.push((grandchild, inside));
+        }
     }
 }
 
@@ -257,39 +278,22 @@ fn modules_import_package(args_node: Node, code: &str) -> Option<String> {
     (!pkg.is_empty()).then(|| pkg.to_string())
 }
 
-/// Inside `modules::module({ ... })`, `import()` is `modules::import()`.
-fn bare_modules_imports(node: Node, code: &str, packages: &mut Vec<String>) {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.kind() == "call" {
-            if let (Some(func), Some(args)) = (
-                child.child_by_field_name("function"),
-                child.child_by_field_name("arguments"),
-            ) {
-                if func.utf8_text(code.as_bytes()).unwrap_or("") == "import" {
-                    packages.extend(modules_import_package(args, code));
-                }
-            }
-        }
-        bare_modules_imports(child, code, packages);
-    }
-}
-
 /// Every string literal under `node`, such as each package of `c("a", "b")`.
 fn collect_strings(node: Node, code: &str, out: &mut Vec<String>) {
-    if node.kind() == "string" {
-        let s = node
-            .utf8_text(code.as_bytes())
-            .unwrap_or("")
-            .trim_matches(['"', '\'']);
-        if !s.is_empty() {
-            out.push(s.to_string());
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "string" {
+            let s = node
+                .utf8_text(code.as_bytes())
+                .unwrap_or("")
+                .trim_matches(['"', '\'']);
+            if !s.is_empty() {
+                out.push(s.to_string());
+            }
+            continue;
         }
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_strings(child, code, out);
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
     }
 }
 

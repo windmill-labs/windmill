@@ -467,7 +467,7 @@ pub fn compute_highest_workspace_role(
 
 pub fn truncate_token(token: &str) -> String {
     if token.len() > 10 {
-        let mut s = token[..10].to_owned();
+        let mut s = crate::utils::truncate_bytes(token, 10).to_owned();
         s.push_str("*****");
         s
     } else {

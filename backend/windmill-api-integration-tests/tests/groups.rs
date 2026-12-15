@@ -1167,6 +1167,84 @@ async fn test_reserved_group_names_admin_only(db: Pool<Postgres>) -> anyhow::Res
     Ok(())
 }
 
+/// Group membership reaches the group's own resources, never the cached results kept under
+/// `g/results/`, even when a group of that name exists.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_group_members_do_not_reach_cached_results(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let api = format!("http://localhost:{port}/api/w/test-workspace");
+    let group = windmill_common::RESULT_CACHE_GROUP;
+
+    let resp = authed(client().post(format!("{api}/groups/create")))
+        .json(&json!({ "name": group }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    let resp = authed(client().post(group_url(port, "adduser", group)))
+        .json(&json!({ "username": "test-user-2" }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+
+    let cached = format!("g/{group}/{}", "a".repeat(64));
+    sqlx::query(
+        "INSERT INTO resource (workspace_id, path, value, resource_type, created_by)
+         VALUES ('test-workspace', $1, '{\"expire\": 2000000000, \"value\": 1}', 'cache', 'test-user')",
+    )
+    .bind(&cached)
+    .execute(&db)
+    .await?;
+
+    // A token of its own: authentication is cached per token across the tests of this binary.
+    sqlx::query(
+        "INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin)
+         VALUES (encode(sha256('RESULTS_MEMBER'::bytea), 'hex'), 'RESULTS_ME', 'RESULTS_MEMBER',
+                 'test2@windmill.dev', 'member', false)",
+    )
+    .execute(&db)
+    .await?;
+    let member = |b: reqwest::RequestBuilder| b.header("Authorization", "Bearer RESULTS_MEMBER");
+
+    let resp = member(client().post(format!("{api}/resources/create")))
+        .json(&json!({ "path": format!("g/{group}/own"), "value": {}, "resource_type": "any" }))
+        .send()
+        .await?;
+    assert_eq!(
+        resp.status(),
+        201,
+        "member creates a group resource: {}",
+        resp.text().await?
+    );
+    let resp = member(client().get(format!("{api}/resources/get_value/g/{group}/own")))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200, "member reads a group resource");
+
+    let resp = member(client().get(format!("{api}/resources/get_value/{cached}")))
+        .send()
+        .await?;
+    assert!(!resp.status().is_success(), "member reads a cached result");
+    let resp = member(client().post(format!("{api}/resources/update_value/{cached}")))
+        .json(&json!({ "value": { "expire": 2000000000, "value": 2 } }))
+        .send()
+        .await?;
+    assert!(!resp.status().is_success(), "member overwrites a cached result");
+    let resp = member(client().delete(format!("{api}/resources/delete/{cached}")))
+        .send()
+        .await?;
+    assert!(!resp.status().is_success(), "member deletes a cached result");
+    let value: serde_json::Value = sqlx::query_scalar(
+        "SELECT value FROM resource WHERE workspace_id = 'test-workspace' AND path = $1",
+    )
+    .bind(&cached)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(value["value"], 1, "member changed a cached result");
+    Ok(())
+}
+
 /// A workspace group and an instance group of the same name are one principal, `g/<name>`: the
 /// instance group takes over, and no workspace group can be created under its name.
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]

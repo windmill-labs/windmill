@@ -1,13 +1,9 @@
-import { randomUUID } from 'node:crypto'
 import confluenceFixture from '../../fixtures/frontend/global/hub/confluence.json'
 import servicenowFixture from '../../fixtures/frontend/global/hub/servicenow.json'
 import outreachFixture from '../../fixtures/frontend/global/hub/outreach.json'
 import syncedResourceTypesFixture from '../../fixtures/frontend/global/hub/synced_resource_types.json'
 import type { CompletedJob, Flow, Script } from '../../../frontend/src/lib/gen'
-import type { DataMetric, ScriptLang } from '../../../frontend/src/lib/gen/types.gen'
-import { buildScriptLintResult } from './core/script/preview'
-
-const BENCHMARK_TIMESTAMP = '1970-01-01T00:00:00.000Z'
+import type { DataMetric } from '../../../frontend/src/lib/gen/types.gen'
 
 export interface BenchmarkWorkspaceScript {
 	path: string
@@ -74,14 +70,6 @@ export interface BenchmarkWorkspaceResource {
 	resource_type: string
 	value?: Record<string, unknown>
 	description?: string
-	/** A database's tables, as `get_db_schema` reads them: schema, table, then column. */
-	dbSchema?: Record<string, Record<string, Record<string, BenchmarkDbColumn>>>
-}
-
-export interface BenchmarkDbColumn {
-	type: string
-	required: boolean
-	default?: string
 }
 
 /** A resource type the instance holds. */
@@ -201,43 +189,10 @@ export interface BenchmarkWorkspaceRunnables {
 	workspaceSettings?: Record<string, unknown>
 }
 
-type BenchmarkCompletedJob = CompletedJob & { type: 'CompletedJob' }
-
-const benchmarkWorkspaces = new Set<string>()
-const benchmarkWorkspaceRunnables = new Map<string, BenchmarkWorkspaceRunnables>()
-// Keyed by `${workspace}::${jobId}` so a job is only visible from the workspace that ran it.
-const benchmarkJobs = new Map<string, { workspace: string; job: BenchmarkCompletedJob }>()
-
-function benchmarkJobKey(workspace: string, jobId: string): string {
-	return `${workspace}::${jobId}`
-}
+const benchmarkAiModels = new Map<string, BenchmarkWorkspaceAiProvider[]>()
 
 export function resetBenchmarkMockBackend(): void {
-	benchmarkWorkspaces.clear()
-	benchmarkWorkspaceRunnables.clear()
-	benchmarkJobs.clear()
-}
-
-export function registerBenchmarkWorkspace(workspace: string): void {
-	benchmarkWorkspaces.add(workspace)
-}
-
-export function registerBenchmarkWorkspaceRunnables(
-	workspace: string,
-	runnables: BenchmarkWorkspaceRunnables
-): void {
-	benchmarkWorkspaces.add(workspace)
-	benchmarkWorkspaceRunnables.set(workspace, runnables)
-}
-
-export function unregisterBenchmarkWorkspace(workspace: string): void {
-	benchmarkWorkspaces.delete(workspace)
-	benchmarkWorkspaceRunnables.delete(workspace)
-	for (const [jobId, entry] of benchmarkJobs.entries()) {
-		if (entry.workspace === workspace) {
-			benchmarkJobs.delete(jobId)
-		}
-	}
+	benchmarkAiModels.clear()
 }
 
 /** Answer a real workspace's provider model listings from its fixture, which no eval run can
@@ -246,318 +201,11 @@ export function registerBenchmarkAiModels(
 	workspace: string,
 	aiProviders: BenchmarkWorkspaceAiProvider[]
 ): void {
-	benchmarkWorkspaceRunnables.set(workspace, { aiProviders })
+	benchmarkAiModels.set(workspace, aiProviders)
 }
 
-export function unregisterBenchmarkWorkspaceRunnables(workspace: string): void {
-	unregisterBenchmarkWorkspace(workspace)
-}
-
-export function hasBenchmarkWorkspace(workspace: string): boolean {
-	return benchmarkWorkspaces.has(workspace)
-}
-
-export function listBenchmarkScripts(workspace: string): Script[] | null {
-	const runnables = benchmarkWorkspaceRunnables.get(workspace)
-	if (!runnables) {
-		return null
-	}
-	return (runnables.scripts ?? []).map(buildBenchmarkScript)
-}
-
-export function listBenchmarkFlows(workspace: string): Flow[] | null {
-	const runnables = benchmarkWorkspaceRunnables.get(workspace)
-	if (!runnables) {
-		return null
-	}
-	return (runnables.flows ?? []).map(buildBenchmarkFlow)
-}
-
-export function getBenchmarkScriptByPath(workspace: string, path: string): Script | null {
-	const script = benchmarkWorkspaceRunnables
-		.get(workspace)
-		?.scripts?.find((entry) => entry.path === path)
-
-	return script ? buildBenchmarkScript(script) : null
-}
-
-export function getBenchmarkScriptByHash(workspace: string, hash: string): Script | null {
-	const script = benchmarkWorkspaceRunnables
-		.get(workspace)
-		?.scripts?.find((entry) => buildBenchmarkScriptHash(entry.path) === hash)
-
-	return script ? buildBenchmarkScript(script) : null
-}
-
-export function getBenchmarkFlowByPath(workspace: string, path: string): Flow | null {
-	const flow = benchmarkWorkspaceRunnables
-		.get(workspace)
-		?.flows?.find((entry) => entry.path === path)
-
-	return flow ? buildBenchmarkFlow(flow) : null
-}
-
-/** Resource type names of a benchmark workspace, as `ResourceService.listResourceTypeNames`
- * returns them. Null when the workspace is not a benchmark one. */
-export function listBenchmarkResourceTypeNames(workspace: string): string[] | null {
-	if (!benchmarkWorkspaces.has(workspace)) {
-		return null
-	}
-	return syncedResourceTypes().map((rt) => rt.name)
-}
-
-/** Stands in for the resource type search: a type matches when a word of the query appears in
- * its name or description, ranked by how many do. */
-export function queryBenchmarkResourceTypes(
-	text: string,
-	limit = 10
-): { name: string; schema?: unknown; score: number }[] {
-	const words = text
-		.toLowerCase()
-		.split(/[^a-z0-9]+/)
-		.filter((word) => word.length >= 3)
-	return syncedResourceTypes()
-		.map((rt) => {
-			const haystack = `${rt.name} ${rt.description ?? ''}`.toLowerCase()
-			return { name: rt.name, schema: rt.schema, score: words.filter((w) => haystack.includes(w)).length }
-		})
-		.filter((rt) => rt.score > 0)
-		.sort((a, b) => b.score - a.score)
-		.slice(0, limit)
-}
-
-export function createBenchmarkCompletedJob(input: {
-	workspace: string
-	jobKind: CompletedJob['job_kind']
-	success?: boolean
-	result?: unknown
-	logs?: string
-	scriptPath?: string
-	args?: Record<string, unknown>
-}): string {
-	const jobId = `benchmark-job-${randomUUID()}`
-	const now = new Date().toISOString()
-	const job: BenchmarkCompletedJob = {
-		type: 'CompletedJob',
-		id: jobId,
-		workspace_id: input.workspace,
-		created_by: 'ai-evals',
-		created_at: now,
-		started_at: now,
-		completed_at: now,
-		duration_ms: 0,
-		success: input.success ?? true,
-		script_path: input.scriptPath,
-		args: input.args,
-		result: input.result,
-		logs: input.logs,
-		canceled: false,
-		job_kind: input.jobKind,
-		permissioned_as: 'u/ai-evals',
-		is_flow_step: false,
-		is_skipped: false,
-		email: 'ai-evals@local',
-		visible_to_owner: true,
-		tag: 'benchmark'
-	}
-
-	benchmarkJobs.set(benchmarkJobKey(input.workspace, jobId), {
-		workspace: input.workspace,
-		job
-	})
-	return jobId
-}
-
-export function getBenchmarkCompletedJob(
-	workspace: string,
-	jobId: string
-): BenchmarkCompletedJob | null {
-	const entry = benchmarkJobs.get(benchmarkJobKey(workspace, jobId))
-	if (!entry || entry.job.type !== 'CompletedJob') {
-		return null
-	}
-	return structuredClone(entry.job)
-}
-
-export function runBenchmarkScriptPreview(input: {
-	workspace: string
-	requestBody: {
-		content?: string
-		language?: ScriptLang | 'bunnative'
-		args?: Record<string, unknown>
-		path?: string
-	}
-}): string {
-	const content = input.requestBody.content ?? ''
-	const language = input.requestBody.language ?? 'bun'
-	const lintResult = buildScriptLintResult(content, language)
-	const success = lintResult.errorCount === 0
-
-	return createBenchmarkCompletedJob({
-		workspace: input.workspace,
-		jobKind: 'preview',
-		success,
-		scriptPath: input.requestBody.path,
-		args: input.requestBody.args,
-		result: success
-			? {
-					path: input.requestBody.path,
-					args: input.requestBody.args ?? {},
-					validated: true
-				}
-			: {
-					path: input.requestBody.path,
-					args: input.requestBody.args ?? {},
-					errorCount: lintResult.errorCount,
-					errors: lintResult.errors.map((entry) => ({
-						line: entry.startLineNumber,
-						message: entry.message
-					}))
-				}
-	})
-}
-
-export function runBenchmarkFlowByPath(input: {
-	workspace: string
-	path: string
-	args?: Record<string, unknown>
-}): string {
-	const flow = getBenchmarkFlowByPath(input.workspace, input.path)
-	return createBenchmarkCompletedJob({
-		workspace: input.workspace,
-		jobKind: 'flowpreview',
-		success: flow !== null,
-		args: input.args,
-		result:
-			flow !== null
-				? {
-						path: input.path,
-						args: input.args ?? {},
-						mocked: true
-					}
-				: {
-						error: `Flow "${input.path}" not found in benchmark workspace`
-					},
-		logs:
-			flow !== null
-				? 'Mock benchmark flow run completed successfully.'
-				: `Flow "${input.path}" not found in benchmark workspace.`
-	})
-}
-
-export function runBenchmarkFlowPreview(input: {
-	workspace: string
-	requestBody?: { path?: string; args?: unknown }
-}): string {
-	const args = (input.requestBody?.args ?? {}) as Record<string, unknown>
-	return createBenchmarkCompletedJob({
-		workspace: input.workspace,
-		jobKind: 'flowpreview',
-		success: true,
-		args,
-		result: { path: input.requestBody?.path, args, mocked: true },
-		logs: 'Mock benchmark flow preview completed successfully.'
-	})
-}
-
-export function previewBenchmarkSchedule(input: {
-	requestBody?: Record<string, unknown>
-}): Record<string, unknown> {
-	const schedule = input.requestBody?.schedule
-	if (typeof schedule !== 'string' || schedule.trim().split(/\s+/).length !== 6) {
-		throw new Error(
-			`schedule must use a six-field cron expression, got ${JSON.stringify(schedule)}`
-		)
-	}
-
-	return {
-		next_runs: ['1970-01-02T00:00:00.000Z']
-	}
-}
-
-export function createBenchmarkSchedule(input: {
-	workspace: string
-	requestBody: Record<string, unknown>
-}): Record<string, unknown> {
-	assertBenchmarkWorkspacePath('schedule', input.requestBody.path)
-	assertBenchmarkWorkspacePath('target', input.requestBody.script_path)
-	return {
-		path: input.requestBody.path,
-		target_path: input.requestBody.script_path,
-		is_flow: input.requestBody.is_flow,
-		mocked: true
-	}
-}
-
-export function createBenchmarkHttpTrigger(input: {
-	workspace: string
-	requestBody: Record<string, unknown>
-}): Record<string, unknown> {
-	assertBenchmarkWorkspacePath('trigger', input.requestBody.path)
-	assertBenchmarkWorkspacePath('target', input.requestBody.script_path)
-	if (
-		typeof input.requestBody.route_path === 'string' &&
-		input.requestBody.route_path.startsWith('/')
-	) {
-		throw new Error(
-			`HTTP trigger route_path must not start with /, got "${input.requestBody.route_path}"`
-		)
-	}
-	return {
-		path: input.requestBody.path,
-		target_path: input.requestBody.script_path,
-		route_path: input.requestBody.route_path,
-		is_flow: input.requestBody.is_flow,
-		mocked: true
-	}
-}
-
-function assertBenchmarkWorkspacePath(label: string, value: unknown): void {
-	if (typeof value !== 'string' || (!value.startsWith('f/') && !value.startsWith('u/'))) {
-		throw new Error(`${label} path must start with f/ or u/, got ${JSON.stringify(value)}`)
-	}
-}
-
-function buildBenchmarkScriptHash(path: string): string {
-	return `benchmark:${path}`
-}
-
-function buildBenchmarkScript(script: BenchmarkWorkspaceScript): Script {
-	return {
-		workspace_id: 'benchmark',
-		hash: buildBenchmarkScriptHash(script.path),
-		path: script.path,
-		parent_hashes: [],
-		summary: script.summary,
-		description: script.description ?? '',
-		content: script.content,
-		created_by: 'benchmark',
-		created_at: BENCHMARK_TIMESTAMP,
-		archived: false,
-		schema: script.schema ?? {},
-		deleted: false,
-		is_template: false,
-		extra_perms: {},
-		language: script.language,
-		kind: 'script',
-		starred: false,
-		has_preprocessor: false,
-		modules: null
-	}
-}
-
-function buildBenchmarkFlow(flow: BenchmarkWorkspaceFlow): Flow {
-	return {
-		path: flow.path,
-		summary: flow.summary,
-		description: flow.description ?? '',
-		value: flow.value,
-		schema: flow.schema ?? {},
-		edited_by: 'benchmark',
-		edited_at: BENCHMARK_TIMESTAMP,
-		archived: false,
-		extra_perms: {}
-	} as Flow
+export function unregisterBenchmarkAiModels(workspace: string): void {
+	benchmarkAiModels.delete(workspace)
 }
 
 // A stand-in Windmill hub. `search_hub_scripts` and a `hub/` read go out over
@@ -765,7 +413,7 @@ export async function main(
 ]
 
 /** Naive whole-word overlap — enough to rank a handful of fixtures for a natural
- * query without pulling an embedding model into the benchmark. Every frontend eval
+ * query without pulling an embedding model into the benchmark. Every global case
  * shares this handler, so the bar to match is deliberately high: naming the
  * integration, or overlapping on three meaningful words. A looser bar answers
  * "send a Slack message" with the Discord fixture, handing an unrelated case a
@@ -879,9 +527,8 @@ function getBenchmarkHubScript(path: string) {
 /** True when `handleBenchmarkApiFetch` has an answer for this `/api/...` url.
  * Any other relative fetch must keep its normal (non-benchmark) behavior —
  * intercepting it with a synthetic 404 sends the model into retry loops. */
-// Not anchored: the frontend builds this URL from location.origin, so it arrives absolute. The
-// workspace id is greedy because an eval workspace is a temp directory path, slashes and all.
-const BENCHMARK_AI_MODELS_PATH = /\/api\/w\/(.+)\/ai\/proxy\/models$/
+// Not anchored: the frontend builds this URL from location.origin, so it arrives absolute.
+const BENCHMARK_AI_MODELS_PATH = /\/api\/w\/([^/]+)\/ai\/proxy\/models$/
 
 export function hasBenchmarkApiHandler(url: string): boolean {
 	const path = url.split('?')[0]
@@ -894,7 +541,7 @@ export function hasBenchmarkApiHandler(url: string): boolean {
 	)
 }
 
-/** Answer the relative `/api/...` fetches no mocked service covers. */
+/** Answer the `/api/...` fetches `hasBenchmarkApiHandler` accepts. */
 export function handleBenchmarkApiFetch(url: string, init?: RequestInit): Response {
 	const path = url.split('?')[0]
 	// The provider's own model listing, which grounds an AI agent step's model id. Keyed by the
@@ -903,9 +550,9 @@ export function handleBenchmarkApiFetch(url: string, init?: RequestInit): Respon
 	if (aiModels) {
 		const headers = new Headers(init?.headers)
 		const resourcePath = headers.get('X-Resource-Path') ?? ''
-		const seed = benchmarkWorkspaceRunnables
+		const seed = benchmarkAiModels
 			.get(decodeURIComponent(aiModels[1]))
-			?.aiProviders?.find((entry) => entry.path === resourcePath)
+			?.find((entry) => entry.path === resourcePath)
 		return Response.json({ data: (seed?.models ?? []).map((id) => ({ id })) })
 	}
 	if (path === '/api/embeddings/query_hub_scripts') {

@@ -130,6 +130,7 @@
 	]
 
 	const confirmAction = $derived(TOOL_CONFIRM_ACTIONS[message.confirmAction ?? 'confirm'])
+	const askedTargets = $derived(message.askedTargets ?? [])
 
 	const hasParameters = $derived(
 		message.parameters !== undefined && Object.keys(message.parameters).length > 0
@@ -228,6 +229,21 @@
 			: message.content
 	)
 </script>
+
+{#snippet allowInWorkspace()}
+	<Button
+		variant="subtle"
+		unifiedSize="sm"
+		title="Don't ask again for this in any chat in this workspace. Remove it under Permissions in the assistant settings."
+		on:click={() => {
+			if (message.tool_call_id && askedTargets.length > 0) {
+				chatHost.allowTargetInWorkspace?.(message.tool_call_id, askedTargets)
+			}
+		}}
+	>
+		Always allow in this workspace
+	</Button>
+{/snippet}
 
 {#if message.secretRequest && (!message.error || message.secretRequest.canceled)}
 	{@const { saveSecret, dismissSecret } = chatHost}
@@ -333,6 +349,7 @@
 				</Button>
 			{/if}
 		</div>
+
 
 		{#snippet confirmFooter(extraClass: string)}
 			<ToolConfirmationFooter
@@ -476,6 +493,9 @@
 				confirmLabel={confirmAction.label}
 				confirmIcon={confirmAction.icon}
 				confirmDestructive={confirmAction.destructive}
+				leading={askedTargets.length > 0 && chatHost.allowTargetInWorkspace
+					? allowInWorkspace
+					: undefined}
 			/>
 		{:else if pendingOutOfScope}
 			<OutOfScopeFooter

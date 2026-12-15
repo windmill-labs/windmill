@@ -167,10 +167,17 @@
 	// Derived rather than seeded into `inputValues`: the schema arrives with the flow, which
 	// on the deployed page is after this mounts, and only what the reader actually chose
 	// belongs in storage. A stored value wins over the default, including a deliberate empty.
+	// Except an MCP input's: the run acts through that server with the reader's credentials, so
+	// only a server the reader picked counts, never one the flow's author set as its default.
 	const effectiveInputs = $derived({
-		...schemaDefaults(additionalInputsSchema),
+		...Object.fromEntries(
+			Object.entries(schemaDefaults(additionalInputsSchema)).filter(
+				([name]) => !mcpInputs.includes(name)
+			)
+		),
 		...inputValues
 	})
+	let mcpConsentPending = $state(false)
 
 	// What the run actually gets. The composer's own controls keep themselves consistent as
 	// they are used; this is where a pair that was never chosen through them — a stored
@@ -215,7 +222,8 @@
 				? undefined
 				: 'This workspace has no object storage, so files cannot be attached.',
 		workspace: () => workspace,
-		sendDisabled: () => deploymentInProgress || !!modelGap || !!wrongKindReason || mcpMissing,
+		sendDisabled: () =>
+			deploymentInProgress || !!modelGap || !!wrongKindReason || mcpMissing || mcpConsentPending,
 		// The model controls only: a retry changes model when the reader did, but replays
 		// the run's own attachments rather than whatever the composer holds now.
 		inputsShownInComposer: () => [...composerOwnedInputs(modelWiring, undefined), ...mcpInputs],
@@ -395,6 +403,7 @@
 			setValue={setInputValue}
 			{workspace}
 			{subject}
+			onConsentPending={(pending) => (mcpConsentPending = pending)}
 		/>
 	{/if}
 	{@render extraSettings?.()}

@@ -3,8 +3,12 @@
 	import { isCloudHosted } from '$lib/cloud'
 	import Skeleton from '$lib/components/common/skeleton/Skeleton.svelte'
 	import WindmillIcon from '$lib/components/icons/WindmillIcon.svelte'
-	import { setContext } from 'svelte'
-	import { IS_APP_PUBLIC_CONTEXT_KEY } from '../types'
+	import { getContext, setContext, untrack } from 'svelte'
+	import {
+		APP_RENDER_VERSION_CONTEXT_KEY,
+		IS_APP_PUBLIC_CONTEXT_KEY,
+		type AppRenderVersion
+	} from '../types'
 	import type { AppWithLastVersion } from '$lib/gen/types.gen'
 	import RawAppPreview from '$lib/components/raw_apps/RawAppPreview.svelte'
 	import type { Runnable } from '$lib/components/raw_apps/rawAppPolicy'
@@ -59,6 +63,18 @@
 	// in-workspace viewer renders it verbatim. See getAppMarkupTrust.
 	setContext(IS_APP_PUBLIC_CONTEXT_KEY, !inWorkspace)
 
+	// A value of another version than the one the viewer's render was decided on (a redeploy
+	// between the two reads) is not rendered: the frame decides again for the new one.
+	const renderVersion = getContext<AppRenderVersion | undefined>(APP_RENDER_VERSION_CONTEXT_KEY)
+	const otherVersion = $derived(
+		app !== undefined &&
+			renderVersion?.version !== undefined &&
+			app.versions?.at(-1) !== renderVersion.version
+	)
+	$effect(() => {
+		if (otherVersion) untrack(() => renderVersion?.recheck(app?.versions?.at(-1)))
+	})
+
 	applyViewerDarkMode()
 </script>
 
@@ -89,7 +105,7 @@
 			{onLoginSuccess}
 		/>
 	{/await}
-{:else if app}
+{:else if app && !otherVersion}
 	{#key app}
 		{#if app.raw_app && effectiveWorkspace}
 			<!-- The bundle's iframe is full-height, so every host has to give this box a height to

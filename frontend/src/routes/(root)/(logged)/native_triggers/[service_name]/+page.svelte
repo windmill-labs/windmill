@@ -311,6 +311,7 @@
 							disabled: !!$triggerLock || !canDirectDeploy,
 							title: $triggerLock,
 							aiId: 'native-triggers-empty-add',
+							aiNavigation: true,
 							aiDescription: 'Add integration trigger'
 						}}
 					/>
