@@ -504,6 +504,7 @@ pub async fn update_flow_status_after_job_completion_internal(
         _cleanup_module,
         chat_ai_info,
         own_timeout,
+        flow_perms,
     ) = {
         // tracing::debug!("UPDATE FLOW STATUS: {flow:?} {success} {result:?} {w_id} {depth}");
 
@@ -553,6 +554,7 @@ pub async fn update_flow_status_after_job_completion_internal(
         // `client` carries the token of the step that completed: its identity and scopes, and
         // a lifetime that ends with that step. The flow's own expressions run on the flow's.
         let (permissioned_as, email, created_by, root_job, perms) = flow_identity;
+        let flow_perms = perms.clone().map(|p| (flow, p));
         let token = create_token_for_owner(
             db,
             w_id,
@@ -2142,6 +2144,7 @@ pub async fn update_flow_status_after_job_completion_internal(
             old_status.cleanup_module,
             chat_ai_info,
             own_timeout,
+            flow_perms,
         )
     };
 
@@ -2436,6 +2439,7 @@ pub async fn update_flow_status_after_job_completion_internal(
             flow_runners,
             &killpill_rx,
             step_failure,
+            flow_perms,
         ))
         .warn_after_seconds(10)
         .await
@@ -3488,6 +3492,8 @@ pub async fn handle_flow(
     // How the step this flow is resuming from failed, which bounds what may be pushed next:
     // see [`StepFailureKind`].
     step_failure: StepFailureKind,
+    // A job's `job_perms`, already read by the caller, with that job's id.
+    known_perms: Option<(Uuid, JobPerms)>,
 ) -> anyhow::Result<()> {
     let flow = flow_data.value();
 
@@ -3718,6 +3724,7 @@ pub async fn handle_flow(
             job_completed_tx.clone(),
             &killpill_rx,
             step_failure,
+            known_perms.as_ref(),
         ))
         .warn_after_seconds(10)
         .await?;
@@ -4104,6 +4111,8 @@ async fn push_next_flow_job(
     // How the prior step failed, which bounds what may be pushed next: see
     // [`StepFailureKind`].
     step_failure: StepFailureKind,
+    // A job's `job_perms`, already read by the caller, with that job's id.
+    known_perms: Option<&(Uuid, JobPerms)>,
 ) -> error::Result<PushNextFlowJob> {
     let job_root = flow_job
         .flow_innermost_root_job
@@ -5225,8 +5234,10 @@ async fn push_next_flow_job(
     let (end_user_email, job_perms) = if job_payloads.is_empty() {
         (None, None)
     } else {
-        let root_job_perms =
-            get_job_perms(&mut *tx, &flow_root_job, &flow_job.workspace_id).await?;
+        let root_job_perms = match known_perms {
+            Some((id, perms)) if *id == flow_root_job => Some(perms.clone()),
+            _ => get_job_perms(&mut *tx, &flow_root_job, &flow_job.workspace_id).await?,
+        };
         // The end user is a property of whoever triggered the root run, so every step (and
         // transitively every subflow's step) must see the same WM_END_USER_EMAIL as the run.
         // It is read from the root's `job_perms` rather than off `flow_job`: only a freshly
