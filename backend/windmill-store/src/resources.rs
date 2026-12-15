@@ -978,7 +978,12 @@ fn check_interpolation_scope(
 ) -> Result<()> {
     match (db_with_opt_authed.authed(), resource_path) {
         (Some(authed), Some(r)) if domain == "variables" => {
-            check_resource_var_ref_scope(authed, r, path)
+            check_resource_var_ref_scope(authed, r, path)?;
+            if is_owned_linked_var(r, path) {
+                Ok(())
+            } else {
+                windmill_api_auth::check_read_scope(authed, "variables", Some(path))
+            }
         }
         (Some(authed), _) => check_scopes(authed, || format!("{domain}:read:{path}")),
         (None, _) => Ok(()),
@@ -1053,7 +1058,7 @@ pub async fn transform_json_value_tracked(
             budget.lookup()?;
 
             let v =
-                crate::variables::get_value_internal(&db_with_opt_authed, workspace, path, false)
+                crate::variables::get_value_past_read_scope(&db_with_opt_authed, workspace, path, false)
                     .await?;
             budget.charge_variable(path, v.len())?;
             Ok(Value::String(v))
@@ -1064,7 +1069,7 @@ pub async fn transform_json_value_tracked(
             budget.lookup()?;
 
             let v =
-                crate::variables::get_value_internal(&db_with_opt_authed, workspace, path, false)
+                crate::variables::get_value_past_read_scope(&db_with_opt_authed, workspace, path, false)
                     .await?;
             budget.charge_variable(path, v.len())?;
             serde_json::from_str::<Value>(&v).map_err(|e| {

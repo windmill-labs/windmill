@@ -987,7 +987,17 @@ async fn dynamic_select_reaches_only_its_folder_and_passed_items(
            VALUES ('test-workspace', 'u/test-user/helper_cfg', 'cfg', false, '',
                    '{"u/test-user-2": false}'),
                   ('test-workspace', 'u/test-user-2/passed', 'passed', false, '', '{}'),
-                  ('test-workspace', 'u/test-user-2/secret', 'secret', false, '', '{}')"#,
+                  ('test-workspace', 'u/test-user-2/secret', 'secret', false, '', '{}'),
+                  ('test-workspace', 'u/test-user-2/db_password', 'pw', false, '', '{}')"#,
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        r#"INSERT INTO resource (workspace_id, path, value, resource_type)
+           VALUES ('test-workspace', 'u/test-user-2/db',
+                   '{"password": "$var:u/test-user-2/db_password"}', 'postgresql'),
+                  ('test-workspace', 'u/test-user-2/leaky',
+                   '{"password": "$var:u/test-user-2/secret"}', 'postgresql')"#,
     )
     .execute(&db)
     .await?;
@@ -1032,7 +1042,8 @@ async fn dynamic_select_reaches_only_its_folder_and_passed_items(
         "run/dynamic_select",
         json!({
             "entrypoint_function": "zone",
-            "args": { "cfg": "$var:u/test-user-2/passed" },
+            "args": { "cfg": "$var:u/test-user-2/passed", "db": "$res:u/test-user-2/db",
+                "leaky": "$res:u/test-user-2/leaky" },
             "runnable_ref": { "source": "deployed", "path": "u/test-user/dyn_reach",
                 "runnable_kind": "script" }
         }),
@@ -1042,6 +1053,16 @@ async fn dynamic_select_reaches_only_its_folder_and_passed_items(
     assert_eq!(read(token.clone(), "u/test-user/helper_cfg").await?, 200);
     assert_eq!(read(token.clone(), "u/test-user-2/passed").await?, 200);
     assert_eq!(read(token.clone(), "u/test-user-2/secret").await?, 403);
+    // A passed resource brings its own linked secret, but not another variable it names.
+    for (path, status) in [("u/test-user-2/db", 200), ("u/test-user-2/leaky", 403)] {
+        let resp = authed(
+            client().get(format!("{ws}/resources/get_value_interpolated/{path}")),
+            &token,
+        )
+        .send()
+        .await?;
+        assert_eq!(resp.status(), status, "{path}: {}", resp.text().await?);
+    }
 
     let listed: Vec<Value> = authed(client().get(format!("{ws}/variables/list")), &token)
         .send()
@@ -1063,14 +1084,20 @@ async fn dynamic_select_reaches_only_its_folder_and_passed_items(
     .send()
     .await?;
     assert_eq!(minted.status(), 403, "{}", minted.text().await?);
-    // A schedule would later run as the viewer, past the limit.
-    let resp = authed(client().post(format!("{ws}/schedules/create")), &token)
-        .json(&json!({ "path": "u/test-user/dyn_sched", "schedule": "0 0 */6 * * *",
-            "timezone": "UTC", "script_path": "u/test-user/dyn_reach", "is_flow": false,
-            "args": {}, "enabled": true }))
-        .send()
-        .await?;
-    assert_eq!(resp.status(), 403, "{}", resp.text().await?);
+    // A schedule or an agent resource would later run as the viewer, past the limit.
+    for (route, body) in [
+        ("schedules/create", json!({ "path": "u/test-user/dyn_sched",
+            "schedule": "0 0 */6 * * *", "timezone": "UTC", "script_path": "u/test-user/dyn_reach",
+            "is_flow": false, "args": {}, "enabled": true })),
+        ("resources/create", json!({ "path": "u/test-user/dyn_agent", "resource_type": "ai_agent",
+            "value": { "run_on_behalf_of": true } })),
+    ] {
+        let resp = authed(client().post(format!("{ws}/{route}")), &token)
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(resp.status(), 403, "{route}: {}", resp.text().await?);
+    }
 
     let run = post(&ws, "SECRET_TOKEN_2", "run/p/u/test-user/dyn_reach", json!({})).await?;
     let token = job_token(run).await?;

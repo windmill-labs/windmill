@@ -232,11 +232,12 @@ Symbols, not line numbers, are cited: they drift less.
   read values without `check_scopes`. It rides on `Authed`, so every job the token starts and
   every flow step pushed with the job's permissions inherits it, and every JWT minted from it
   carries it; a `token` row cannot, so `tokens/create` refuses such a caller. A job started as
-  a runnable's owner (`on_behalf_of`) is re-resolved and does not inherit it, and so is anything
-  saved to run later as its creator: a schedule, a trigger, a runnable deployed to run as its
-  deployer. So the route layer (`check_read_scope_for_route`) refuses such a token every write
-  outside its own job's routes and the variables and resources it may reach. A new route that
-  writes in one of those allowed domains must not persist an identity.
+  another user's runnable (`on_behalf_of`) is re-resolved and does not inherit it, and neither
+  does anything saved to run later as its creator: a schedule, a trigger, an `ai_agent` resource
+  or a runnable deployed to run as its deployer. So the route layer (`check_read_scope_for_route`)
+  refuses such a token every write outside the `jobs`, `job_helpers` and `ai` domains. A new
+  route that writes in one of those must not persist an identity. A resource's own linked
+  secret (`<path>_<field>`) is reachable wherever the resource is.
 - **Write access to a folder steers its readers' AI chat.** An `ai_instruction` resource's body is
   delivered to the global chat of everyone who can read the resource, with no opt-in, whenever the
   chat touches a path under its folder (`copilot/chat/folderInstructions.ts`); the chat then acts

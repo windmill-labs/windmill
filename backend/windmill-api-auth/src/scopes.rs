@@ -1217,17 +1217,11 @@ pub fn flow_run_read_route_job(route_path: &str, http_method: &str) -> Option<uu
 }
 
 /// The domains a job token with a read scope (`ApiAuthed::read_scope`) may write to: its own
-/// job's runtime routes and the variables and resources its handlers hold to the read scope.
-/// Anything else it could write (a schedule or trigger that later runs as its user, a script,
-/// flow or app, a folder's or group's members, an OIDC token) would outlive or widen the
-/// limit, so the route is refused.
-const READ_SCOPED_WRITE_DOMAINS: [ScopeDomain; 5] = [
-    ScopeDomain::Jobs,
-    ScopeDomain::JobHelpers,
-    ScopeDomain::Variables,
-    ScopeDomain::Resources,
-    ScopeDomain::AI,
-];
+/// job's runtime routes. Anything else it could write would outlive or widen the limit: a
+/// schedule, trigger or `ai_agent` resource that later runs as its user, a script, flow or app,
+/// a folder's or group's members, an OIDC token.
+const READ_SCOPED_WRITE_DOMAINS: [ScopeDomain; 3] =
+    [ScopeDomain::Jobs, ScopeDomain::JobHelpers, ScopeDomain::AI];
 
 /// Refuses a write route outside [`READ_SCOPED_WRITE_DOMAINS`] to a token with a read scope.
 pub fn check_read_scope_for_route(

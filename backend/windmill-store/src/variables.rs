@@ -1924,6 +1924,17 @@ pub async fn get_value_internal<'a>(
     if let Some(authed) = db_with_opt_authed.authed() {
         windmill_api_auth::check_read_scope(authed, "variables", Some(path))?;
     }
+    get_value_past_read_scope(db_with_opt_authed, w_id, path, allow_cache).await
+}
+
+/// [`get_value_internal`] for a caller that has already held `path` to the caller's read
+/// scope, or exempted it: a resource's own linked secret is reachable wherever the resource is.
+pub(crate) async fn get_value_past_read_scope<'a>(
+    db_with_opt_authed: &'a DbWithOptAuthed<'a, ApiAuthed>,
+    w_id: &str,
+    path: &str,
+    allow_cache: bool,
+) -> Result<String> {
     // Scope the cache to the caller's full authorization identity (not just email): the
     // cached value is the decrypted variable, resolved under this caller's RLS context.
     let cache_identity = allow_cache.then(|| match db_with_opt_authed.authed() {
