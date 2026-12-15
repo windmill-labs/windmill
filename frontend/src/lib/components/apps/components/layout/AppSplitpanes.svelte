@@ -3,7 +3,8 @@
 
 	import { getContext, untrack } from 'svelte'
 	import SubGridEditor from '../../editor/SubGridEditor.svelte'
-	import type { AppViewerContext, ComponentCustomCSS } from '../../types'
+	import type { AppEditorContext, AppViewerContext, ComponentCustomCSS } from '../../types'
+	import { push } from '$lib/history.svelte'
 	import { initCss } from '../../utils'
 	import { Pane, Splitpanes } from 'svelte-splitpanes'
 	import { deepEqual } from 'fast-equals'
@@ -70,6 +71,11 @@
 		}
 	}
 
+	const editorContext = getContext<AppEditorContext>('AppEditorContext')
+
+	// The sizes the last divider drag wrote, until the effect that follows `panes` sees them.
+	let draggedSizes: number[] | undefined
+
 	function savePaneSizes(e: CustomEvent<{ size: number }[]>) {
 		if (!isEditor || $mode !== 'dnd') return
 		const data = findGridItem($app, id)?.data
@@ -78,6 +84,8 @@
 		const sizes = e.detail.map((pane) => Math.round(pane.size))
 		sizes[sizes.length - 1] = 100 - sizes.slice(0, -1).reduce((a, b) => a + b, 0)
 		if (deepEqual(sizes, data.panes)) return
+		push(editorContext?.history, $app)
+		draggedSizes = sizes
 		data.panes = sizes
 		$app = $app
 	}
@@ -112,7 +120,13 @@
 	let sumedup = $state(untrack(() => panes).map((x) => (x / panes.reduce((a, b) => a + b, 0)) * 100))
 	$effect.pre(() => {
 		let ns = panes.map((x) => (x / panes.reduce((a, b) => a + b, 0)) * 100)
-		if (!deepEqual(ns, sumedup)) {
+		if (deepEqual(ns, sumedup)) return
+		if (deepEqual(panes, draggedSizes)) {
+			// The Splitpanes already shows these sizes. Writing them in place keeps its key:
+			// a new array would remount every component inside the panes.
+			draggedSizes = undefined
+			ns.forEach((size, i) => (sumedup[i] = size))
+		} else {
 			sumedup = ns
 		}
 	})
