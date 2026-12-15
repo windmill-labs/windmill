@@ -5215,21 +5215,10 @@ async fn edit_datatable_config(
         }
     }
 
-    // `CONNECT` on a managed database follows the roles of the data tables naming it, so every
-    // database under roles before or after the save is converged once this commits. Not only those
-    // that look changed: entries can trade names, roles and databases in one save.
-    let under_roles = |dt: &DataTable| {
-        let database = dt.database.as_ref()?;
-        let cluster =
-            windmill_common::datatable_roles::DatatableRoleCluster::of(database.resource_type)?;
-        (dt.permissions.is_some() || dt.governed_by.is_some())
-            .then(|| (cluster.as_str(), database.resource_path.clone()))
-    };
-    let reconverge: std::collections::BTreeSet<_> = old_datatables
+    let under_roles = old_datatables
         .values()
         .chain(new_config.settings.datatables.values())
-        .filter_map(under_roles)
-        .collect();
+        .any(|dt| dt.permissions.is_some() || dt.governed_by.is_some());
 
     let config: serde_json::Value = serde_json::to_value(new_config.settings)
         .map_err(|err| Error::internal_err(err.to_string()))?;
@@ -5295,13 +5284,18 @@ async fn edit_datatable_config(
 
     tx.commit().await?;
 
-    for (cluster, dbname) in reconverge {
-        let cluster = windmill_common::datatable_roles::DatatableRoleCluster::parse(cluster)?;
-        if let Err(e) =
-            windmill_common::datatable_roles::converge_connect_grants(&db, cluster, &dbname).await
-        {
-            tracing::warn!("Could not refresh CONNECT grants on '{dbname}': {e}");
-        }
+    // `CONNECT` follows the roles of the data tables naming a database, clones in other workspaces
+    // included, so all of them converge rather than those this save looks to change. In the
+    // background: each external one costs an admin connection, which a save should not wait on.
+    if under_roles {
+        let db = db.clone();
+        tokio::spawn(async move {
+            if let Err(e) =
+                windmill_common::datatable_roles::converge_connect_grants_everywhere(&db).await
+            {
+                tracing::warn!("Could not refresh CONNECT grants: {e}");
+            }
+        });
     }
 
     for substrate in created_substrates {

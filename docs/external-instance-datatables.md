@@ -48,8 +48,8 @@ instance setting, and keeps what it generates in the hidden `external_instance_p
   and under a lock, after a role is created or updated (every database), after a roles save (the
   saved entry's database before the save answers, then every other database of the cluster in the
   background, since clones take their roles from the saved entry), when a connection Windmill
-  resolved is refused `CONNECT` (that database, then one retry), after a settings save (every
-  database an entry under roles was or is on), after a fork that copies one is written, when a
+  resolved is refused `CONNECT` (that database, then one retry), after a settings save with an entry
+  under roles (every database, in the background), after a fork that copies one is written, when a
   database is created, and on every managed database from the monitor loop about every 40 minutes,
   which is what narrows the grants an older version left on an upgraded instance.
 - **A changed role password is put back.** When a connection Windmill resolved is refused for its

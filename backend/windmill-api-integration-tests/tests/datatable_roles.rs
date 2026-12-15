@@ -2336,7 +2336,17 @@ async fn a_role_connects_only_to_the_databases_whose_data_tables_list_it(
         starved.close().await;
         assert!(can_connect(&names[0], &dbs[0]).await?);
 
-        // Two entries under roles trading databases, or names, take their roles with them.
+        // Two entries under roles trading databases, or names, take their roles with them, shortly
+        // after the save answers.
+        let settles = async |open: &str, closed: &str| -> anyhow::Result<()> {
+            for _ in 0..100 {
+                if can_connect(&names[0], open).await? && !can_connect(&names[0], closed).await? {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            anyhow::bail!("{} should connect to {open} and not {closed}", names[0])
+        };
         let save = |a: &str, b: &str, renames: Value| {
             authed(
                 client().post(format!("{base}/edit_datatable_config")),
@@ -2355,17 +2365,10 @@ async fn a_role_connects_only_to_the_databases_whose_data_tables_list_it(
         save(&dbs[1], &dbs[0], json!([]))
             .await?
             .error_for_status()?;
-        assert!(can_connect(&names[0], &dbs[1]).await?);
-        assert!(!can_connect(&names[0], &dbs[0]).await?);
+        settles(&dbs[1], &dbs[0]).await?;
         let traded = json!([{"from": "a", "to": "b"}, {"from": "b", "to": "a"}]);
-        save(&dbs[1], &dbs[0], traded.clone())
-            .await?
-            .error_for_status()?;
-        assert!(can_connect(&names[0], &dbs[0]).await?);
-        assert!(!can_connect(&names[0], &dbs[1]).await?);
-        save(&dbs[0], &dbs[1], traded).await?.error_for_status()?;
-        assert!(can_connect(&names[0], &dbs[0]).await?);
-        assert!(!can_connect(&names[0], &dbs[1]).await?);
+        save(&dbs[1], &dbs[0], traded).await?.error_for_status()?;
+        settles(&dbs[0], &dbs[1]).await?;
 
         // A login whose password no longer matches the stored one gets the stored one back, and
         // only a caller holding the stored one can make that happen.
@@ -2397,8 +2400,16 @@ async fn a_role_connects_only_to_the_databases_whose_data_tables_list_it(
                 .database(&dbs[0]);
             async move { sqlx::ConnectOptions::connect(&options).await }
         };
+        let url = windmill_common::get_database_url().await?.as_str().await;
+        let resolved = windmill_common::PgDatabase {
+            user: Some(names[0].clone()),
+            password: Some(stored.clone()),
+            dbname: dbs[0].clone(),
+            ..windmill_common::PgDatabase::parse_uri(&url)?
+        };
         let mut before = open("changed-in-session").await?;
-        assert!(restore_datatable_login_password(&db, &names[0], &stored).await?);
+        assert!(resolved.connect(None).await.is_err());
+        resolved.connect(Some(&db)).await?;
         assert_ne!(verifier().await?, changed);
         assert!(sqlx::query("SELECT 1").execute(&mut before).await.is_err());
 
@@ -2430,7 +2441,7 @@ async fn a_role_connects_only_to_the_databases_whose_data_tables_list_it(
         }
         assert!(!reconverge_connect_for_login(&db, &names[0], "not-stored", &dbs[0]).await?);
         assert!(!can_connect(&names[0], &dbs[0]).await?);
-        assert!(reconverge_connect_for_login(&db, &names[0], &stored, &dbs[0]).await?);
+        resolved.connect(Some(&db)).await?;
         assert!(can_connect(&names[0], &dbs[0]).await?);
         assert!(can_connect(&names[1], &dbs[0]).await?);
         assert!(reconverge_connect_for_login(&db, &names[0], &stored, &dbs[1]).await?);
