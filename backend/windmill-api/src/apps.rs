@@ -800,7 +800,7 @@ async fn list_apps(
     if lq.with_deployment_msg.unwrap_or(false) {
         sqlb.join("deployment_metadata dm")
             .left()
-            .on("dm.app_version = app.versions[array_upper(app.versions, 1)]")
+            .on("dm.app_version = app.versions[array_upper(app.versions, 1)] AND dm.workspace_id = app.workspace_id")
             .fields(&["dm.deployment_msg"]);
     }
 
@@ -1541,7 +1541,7 @@ async fn get_app_history(
             LIMIT $3 OFFSET $4
         ) page ON TRUE
         JOIN app_version av ON av.id = page.id
-        LEFT JOIN deployment_metadata dm ON av.id = dm.app_version
+        LEFT JOIN deployment_metadata dm ON av.id = dm.app_version AND dm.workspace_id = a.workspace_id
         WHERE a.workspace_id = $1 AND a.path = $2
         ORDER BY page.ord DESC",
         w_id,
@@ -1583,7 +1583,7 @@ async fn get_latest_version(
                 av.created_by as created_by, av.created_at as created_at
         FROM app a JOIN app_version av
              ON av.id = a.versions[array_upper(a.versions, 1)] AND av.app_id = a.id
-        LEFT JOIN deployment_metadata dm ON av.id = dm.app_version
+        LEFT JOIN deployment_metadata dm ON av.id = dm.app_version AND dm.workspace_id = a.workspace_id
         WHERE a.workspace_id = $1 AND a.path = $2",
         w_id,
         path,
@@ -1614,15 +1614,25 @@ async fn update_app_history(
     Json(app_history_update): Json<AppHistoryUpdate>,
 ) -> Result<()> {
     let mut tx = user_db.begin(&authed).await?;
-    let app_path = sqlx::query_scalar!("SELECT path FROM app WHERE id = $1", app_id)
-        .fetch_optional(&mut *tx)
-        .await?;
+    // `FOR UPDATE` makes row-level security apply the app's update policies, so only a
+    // caller who can edit the app can change its history.
+    let app_path = sqlx::query_scalar!(
+        "SELECT a.path FROM app a
+         WHERE a.id = $1 AND a.workspace_id = $2
+           AND EXISTS (SELECT 1 FROM app_version av WHERE av.id = $3 AND av.app_id = a.id)
+         FOR UPDATE OF a",
+        app_id,
+        &w_id,
+        app_version,
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
 
     let Some(app_path) = app_path else {
         tx.commit().await?;
-        return Err(Error::NotFound(
-            format!("App with ID {app_id} not found").to_string(),
-        ));
+        return Err(Error::NotFound(format!(
+            "App with ID {app_id} and version {app_version} not found"
+        )));
     };
 
     check_scopes(&authed, || format!("apps:write:{}", &app_path))?;
