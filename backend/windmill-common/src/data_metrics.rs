@@ -145,6 +145,9 @@ pub async fn sync_metric_catalog(
                 .map(|d| (KIND_DIMENSION, &d.name, d.expr.as_str())),
         )
     {
+        if let Some(e) = windmill_parser_sql_asset::sql_parse_limit_error(body) {
+            return Err(Error::BadRequest(format!("{kind} `{name}`: {e}")));
+        }
         if !windmill_parser_sql_asset::is_single_sql_expression(body) {
             return Err(Error::BadRequest(format!(
                 "{kind} `{name}` must be a single SQL expression; `{body}` is not \
