@@ -67,6 +67,7 @@
 	use:triggerableByAI={{
 		id: aiId,
 		description: aiDescription,
+		navigation: true,
 		callback: () => {
 			if (hashNavigation) {
 				window.location.hash = value

@@ -1600,6 +1600,18 @@ pub async fn add_completed_job<T: Serialize + Send + Sync + ValidableJson>(
             tracing::error!("Error auto-resolving native retry chain {root}: {e:#}");
         }
     }
+    if success
+        && !skipped
+        && !completed_job.is_flow_step()
+        && matches!(completed_job.kind, JobKind::Flow | JobKind::FlowPreview)
+    {
+        if let Err(e) = resolve_restarted_flows_if_succeeded(db, completed_job.id).await {
+            tracing::error!(
+                "Error auto-resolving the flows restarted as {}: {e:#}",
+                completed_job.id
+            );
+        }
+    }
 
     #[cfg(feature = "cloud")]
     apply_completed_job_cloud_usage(db, completed_job, span.last_run_ms);
@@ -2461,6 +2473,72 @@ async fn restart_job_if_perpetual_inner(
         )
         .await?;
         tx.commit().await?;
+    }
+    Ok(())
+}
+
+const MAX_RESTART_CHAIN: usize = 20;
+
+/// Resolves the failed flow a successful "restart from step" was made from, and the failed
+/// restarts before it: a failed restart can itself be restarted, so the walk follows
+/// `flow_status.restarted_from` back until a run that did not fail. One primary-key lookup per
+/// hop rather than a recursive CTE, whose plan could scan every failure of the instance.
+/// `DO NOTHING` keeps a resolution someone already explained.
+///
+/// It writes through a privileged pool, so it takes only the id of a completed job and reads
+/// everything that decides what to resolve (status, workspace, kind, path) from the database:
+/// any caller may pass any id, and a job that is not a successful top-level flow resolves nothing.
+pub async fn resolve_restarted_flows_if_succeeded(
+    db: &Pool<Postgres>,
+    job_id: Uuid,
+) -> Result<(), Error> {
+    let Some(restart) = sqlx::query!(
+        "SELECT (c.flow_status->'restarted_from'->>'flow_job_id')::uuid AS restarted_from,
+                c.workspace_id, j.kind AS \"kind: JobKind\", j.runnable_path
+            FROM v2_job_completed c
+            JOIN v2_job j ON j.id = c.id
+            WHERE c.id = $1 AND c.status = 'success' AND j.flow_step_id IS NULL
+                AND j.kind IN ('flow', 'flowpreview')",
+        job_id,
+    )
+    .fetch_optional(db)
+    .await?
+    else {
+        return Ok(());
+    };
+    let mut restarted_as = job_id;
+    let mut source = restart.restarted_from;
+    for _ in 0..MAX_RESTART_CHAIN {
+        let Some(id) = source else { break };
+        // Resolution is a top-level triage state, as in `resolve_completed_jobs`. The same kind
+        // and path are what make the success evidence: a flow preview runs whatever definition
+        // its request carried, so it may only resolve other previews of that path.
+        source = sqlx::query_scalar!(
+            "WITH failed AS (
+                SELECT c.id, c.workspace_id,
+                        (c.flow_status->'restarted_from'->>'flow_job_id')::uuid AS restarted_from
+                    FROM v2_job_completed c
+                    JOIN v2_job j ON j.id = c.id
+                    WHERE c.id = $1 AND c.workspace_id = $2 AND c.status = 'failure'
+                        AND j.flow_step_id IS NULL
+                        AND j.kind = $4
+                        AND j.runnable_path IS NOT DISTINCT FROM $5
+            ), resolved AS (
+                INSERT INTO job_resolution (job_id, workspace_id, resolved_by, note, automatic)
+                    SELECT id, workspace_id, NULL, $3, true FROM failed
+                ON CONFLICT (job_id) DO NOTHING
+            )
+            SELECT restarted_from FROM failed",
+            id,
+            &restart.workspace_id,
+            format!("Restarted as {restarted_as}"),
+            restart.kind.clone() as JobKind,
+            restart.runnable_path.as_deref(),
+        )
+        .fetch_optional(db)
+        .await?
+        .flatten();
+        restarted_as = id;
     }
     Ok(())
 }

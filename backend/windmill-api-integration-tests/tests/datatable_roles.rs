@@ -829,6 +829,66 @@ async fn a_data_table_under_roles_is_cloned_only_with_its_grants(
 }
 
 #[sqlx::test(migrations = "../migrations", fixtures("base", "datatable_roles"))]
+async fn rows_are_copied_by_a_role_holding_fork_data_except_under_roles(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    sqlx::query(
+        "UPDATE workspace_settings SET datatable = jsonb_set(datatable, '{datatables,plain}',
+             '{\"database\": {\"resource_type\": \"instance\", \"resource_path\": \"dt_plain\"}}')
+         WHERE workspace_id = 'test-workspace'",
+    )
+    .execute(&db)
+    .await?;
+    let fork = |name: &str| {
+        authed(
+            client().post(format!(
+                "http://localhost:{port}/api/w/test-workspace/workspaces/create_fork"
+            )),
+            "SECRET_TOKEN_2",
+        )
+        .json(
+            &json!({"id": "wm-fork-rows", "name": "rows", "forked_datatables": [
+                {"name": name, "new_dbname": format!("wm_fork_rows__{name}"),
+                 "fork_behavior": "schema_and_data"}
+            ]}),
+        )
+    };
+
+    // A developer does not hold it unless a layer sets it.
+    let resp = fork("plain").send().await?;
+    assert_eq!(resp.status(), 403);
+    assert!(resp.text().await?.contains("fork with data"));
+
+    let resp = authed(
+        client().post(format!(
+            "http://localhost:{port}/api/w/test-workspace/workspaces/role_overrides"
+        )),
+        "SECRET_TOKEN",
+    )
+    .json(&json!({"developer": {"capabilities": {"fork_data": true}}}))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+
+    // Past the gate: the fixture's database does not exist, so the copy fails further on.
+    let resp = fork("plain").send().await?;
+    let status = resp.status();
+    let body = resp.text().await?;
+    assert_ne!(status, 403, "{body}");
+    assert!(!body.contains("fork with data"), "{body}");
+
+    // A copy made with Windmill's own login would hand over every row the grants withhold.
+    let resp = fork("main").send().await?;
+    assert_eq!(resp.status(), 403);
+    assert!(resp.text().await?.contains("under roles"));
+    assert!(!database_exists(&db, "wm_fork_rows__main").await?);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../migrations", fixtures("base", "datatable_roles"))]
 async fn a_clone_takes_its_roles_from_the_data_table_it_was_cloned_from(
     db: Pool<Postgres>,
 ) -> anyhow::Result<()> {

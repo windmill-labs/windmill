@@ -6679,6 +6679,7 @@ async fn get_approval_step_detail(
 // --- End new approval system endpoints ---
 
 pub async fn resume_suspended_job(
+    cross_site: CrossSiteGetGuard,
     authed: Option<ApiAuthed>,
     opt_tokened: OptTokened,
     Extension(db): Extension<DB>,
@@ -6686,6 +6687,9 @@ pub async fn resume_suspended_job(
     Query(approver): Query<QueryApprover>,
     QueryOrBody(value): QueryOrBody<PlainValue>,
 ) -> error::Result<StatusCode> {
+    // The signature authorizes; the cookie only names the approver, so a link opened from
+    // another site is accepted.
+    cross_site.check_intent()?;
     resume_suspended_job_internal(
         value.map(|v| v.0),
         db,
@@ -7121,6 +7125,7 @@ async fn get_suspended_flow_info<'c>(
 }
 
 pub async fn cancel_suspended_job(
+    cross_site: CrossSiteGetGuard,
     authed: Option<ApiAuthed>,
     opt_tokened: OptTokened,
     Extension(db): Extension<DB>,
@@ -7128,6 +7133,7 @@ pub async fn cancel_suspended_job(
     Query(approver): Query<QueryApprover>,
     QueryOrBody(value): QueryOrBody<PlainValue>,
 ) -> error::Result<StatusCode> {
+    cross_site.check_intent()?;
     resume_suspended_job_internal(
         value.map(|v| v.0),
         db,
@@ -9313,7 +9319,6 @@ async fn log_job_view(
 }
 
 pub async fn run_wait_result_job_by_path_get(
-    cross_site: CrossSiteGetGuard,
     method: hyper::http::Method,
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
@@ -9322,7 +9327,6 @@ pub async fn run_wait_result_job_by_path_get(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
-    cross_site.check()?;
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
     let run_query = caller_run_query(&authed, run_query)?;
@@ -9443,7 +9447,6 @@ pub async fn run_wait_result_job_by_path_get(
 }
 
 pub async fn run_wait_result_flow_by_path_get(
-    cross_site: CrossSiteGetGuard,
     method: hyper::http::Method,
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
@@ -9452,7 +9455,6 @@ pub async fn run_wait_result_flow_by_path_get(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
-    cross_site.check()?;
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
     let run_query = caller_run_query(&authed, run_query)?;
@@ -9816,7 +9818,6 @@ pub async fn run_wait_result_flow_by_path(
 }
 
 pub async fn stream_flow_by_path(
-    cross_site: CrossSiteGetGuard,
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
@@ -9825,7 +9826,6 @@ pub async fn stream_flow_by_path(
     method: hyper::http::Method,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
-    cross_site.check()?;
     stream_job(
         authed,
         db,
@@ -9840,7 +9840,6 @@ pub async fn stream_flow_by_path(
 }
 
 pub async fn stream_flow_by_version(
-    cross_site: CrossSiteGetGuard,
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
@@ -9849,7 +9848,6 @@ pub async fn stream_flow_by_version(
     method: hyper::http::Method,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
-    cross_site.check()?;
     stream_job(
         authed,
         db,
@@ -9864,7 +9862,6 @@ pub async fn stream_flow_by_version(
 }
 
 pub async fn stream_script_by_path(
-    cross_site: CrossSiteGetGuard,
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
@@ -9873,7 +9870,6 @@ pub async fn stream_script_by_path(
     method: hyper::http::Method,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
-    cross_site.check()?;
     let runnable_id = RunnableId::from_ref(&RunnableRef::from_path(&script_path.0, false)?);
     stream_job(
         authed,
@@ -9889,7 +9885,6 @@ pub async fn stream_script_by_path(
 }
 
 pub async fn stream_script_by_hash(
-    cross_site: CrossSiteGetGuard,
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
@@ -9898,7 +9893,6 @@ pub async fn stream_script_by_hash(
     method: hyper::http::Method,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
-    cross_site.check()?;
     stream_job(
         authed,
         db,
@@ -10095,7 +10089,6 @@ pub async fn run_wait_result_flow_by_path_internal(
 }
 
 pub async fn run_wait_result_flow_by_version_get(
-    cross_site: CrossSiteGetGuard,
     method: hyper::http::Method,
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
@@ -10104,7 +10097,6 @@ pub async fn run_wait_result_flow_by_version_get(
     Query(run_query): Query<RunJobQuery>,
     args: RawWebhookArgs,
 ) -> error::Result<Response> {
-    cross_site.check()?;
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
     let run_query = caller_run_query(&authed, run_query)?;
@@ -11813,12 +11805,16 @@ async fn run_dynamic_select(
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
 
-    if matches!(
-        request.runnable_ref,
-        DynamicSelectRunnableRef::Inline { .. }
-    ) && !role_can_code(&db, &w_id, &authed).await?
-    {
-        return Err(operator_preview_refusal(None));
+    match request.runnable_ref {
+        DynamicSelectRunnableRef::Inline { .. } => {
+            if !role_can_code(&db, &w_id, &authed).await? {
+                return Err(operator_preview_refusal(None));
+            }
+        }
+        // Runs the runnable's own code as the caller, so it needs what running it needs.
+        DynamicSelectRunnableRef::Deployed { .. } => {
+            check_role_can_run(&db, &w_id, &authed).await?
+        }
     }
 
     if !is_valid_entrypoint_name(&request.entrypoint_function) {
@@ -11914,12 +11910,12 @@ async fn run_dynamic_select(
                 };
                 tag = flow_tag;
 
-                let dynamic_input_res = match DYNAMIC_INPUT_CACHE.get(&format!("{}:{}", w_id, path))
-                {
-                    Some(cached) => cached.as_ref().clone(),
-                    None => {
-                        let dynamic_input = sqlx::query_scalar!(
-                            r#"
+                let (dynamic_input_res, declared) =
+                    match DYNAMIC_INPUT_CACHE.get(&format!("{}:{}", w_id, path)) {
+                        Some(cached) => cached.as_ref().clone(),
+                        None => {
+                            let schema = sqlx::query_scalar!(
+                                r#"
                             SELECT
                                 schema
                             FROM
@@ -11928,32 +11924,45 @@ async fn run_dynamic_select(
                                 workspace_id = $1 AND
                                 path = $2
                         "#,
-                            &w_id,
-                            &path
-                        )
-                        .fetch_one(&mut *conn)
-                        .await?
-                        .and_then(|dynamic_input| {
-                            Some(serde_json::from_value::<DynamicInput>(dynamic_input))
-                        })
-                        .transpose()?;
+                                &w_id,
+                                &path
+                            )
+                            .fetch_one(&mut *conn)
+                            .await?;
+                            let dynamic_input = schema
+                                .clone()
+                                .map(serde_json::from_value::<DynamicInput>)
+                                .transpose()?;
 
-                        let Some(dynamic_input) = dynamic_input else {
-                            return Err(Error::BadRequest(format!(
-                                "Flow at path {} does not have a dynamic select schema",
-                                path
-                            )));
-                        };
+                            let Some(dynamic_input) = dynamic_input else {
+                                return Err(Error::BadRequest(format!(
+                                    "Flow at path {} does not have a dynamic select schema",
+                                    path
+                                )));
+                            };
+                            let declared = schema
+                                .as_ref()
+                                .map(declared_dynamic_select_functions)
+                                .unwrap_or_default();
 
-                        let dynamic_input_key =
-                            windmill_common::jobs::generate_dynamic_input_key(&w_id, &path);
-                        DYNAMIC_INPUT_CACHE
-                            .insert(dynamic_input_key, Arc::new(dynamic_input.clone()));
-                        dynamic_input
-                    }
-                };
+                            let dynamic_input_key =
+                                windmill_common::jobs::generate_dynamic_input_key(&w_id, &path);
+                            let entry = (dynamic_input, declared);
+                            DYNAMIC_INPUT_CACHE.insert(dynamic_input_key, Arc::new(entry.clone()));
+                            entry
+                        }
+                    };
 
                 conn.commit().await?;
+
+                if !declared.contains(&request.entrypoint_function) {
+                    return Err(Error::BadRequest(format!(
+                        "`{}` is not a dynamic-select function of the flow {path}: the function \
+                         must be named by an input of its schema (`format: dynselect-<name>` or \
+                         `dynmultiselect-<name>`)",
+                        request.entrypoint_function
+                    )));
+                }
 
                 dynamic_input = dynamic_input_res;
                 runnable_path = Some(path);
@@ -12029,7 +12038,7 @@ async fn run_dynamic_select(
         run_query.timeout,
         None,
         None,
-        Some(&authed.clone().into()),
+        Some(&job_authed(&authed, true)),
         false,
         None,
         authed.trigger_or_fallback(None),

@@ -260,6 +260,8 @@
 	style="display: none"
 	use:triggerableByAI={{
 		id: `run-form-${runnable?.path ?? ''}`,
+		// Fills the form for the user to review; running it stays their click.
+		navigation: true,
 		description: `Form to fill the inputs to run ${runnable?.summary && runnable?.summary.length > 0 ? runnable?.summary : runnable?.path}.
 	## Script description: ${runnable?.description ?? ''}.
 	## Schema used: ${JSON.stringify(runnable?.schema)}.

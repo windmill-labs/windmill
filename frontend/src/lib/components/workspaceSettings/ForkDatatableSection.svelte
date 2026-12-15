@@ -9,7 +9,8 @@
 
 <script lang="ts">
 	import { WorkspaceService } from '$lib/gen'
-	import { workspaceStore, userStore, enterpriseLicense } from '$lib/stores'
+	import { workspaceStore, userStore, userWorkspaces, enterpriseLicense } from '$lib/stores'
+	import { canForkData, capabilitiesIn } from '$lib/roleCapabilities'
 	import { isCloudHosted } from '$lib/cloud'
 	import { resource } from 'runed'
 	import Select from '../select/Select.svelte'
@@ -42,6 +43,18 @@
 	}: Props = $props()
 
 	let effectiveSource = $derived(sourceWorkspace ?? $workspaceStore ?? undefined)
+
+	// The server's rule (`authorize_copies`): rows take an admin of the source or a role holding
+	// `fork_data`, and the rows of a data table under roles stay an admin's.
+	const isAdmin = $derived(!!($userStore?.is_admin || $userStore?.is_super_admin))
+	const roleForksData = $derived.by(() => {
+		const entry = $userWorkspaces.find((w) => w.id === effectiveSource)
+		return entry ? canForkData(capabilitiesIn(undefined, entry)) : false
+	})
+	function canCopyRows(dt: { permissioned?: boolean }): boolean {
+		if (isCloudHosted()) return false
+		return isAdmin || (!dt.permissioned && roleForksData)
+	}
 
 	let allDatatables = resource(
 		() => effectiveSource,
@@ -156,7 +169,7 @@
 								? []
 								: [
 										{ value: 'schema_only', label: 'Clone schema only' },
-										...(!isCloudHosted() && $userStore?.is_admin
+										...(canCopyRows(dt)
 											? [{ value: 'schema_and_data', label: 'Clone schema and data' }]
 											: [])
 									])

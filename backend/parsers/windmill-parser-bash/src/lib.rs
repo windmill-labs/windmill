@@ -188,7 +188,7 @@ pub fn extract_powershell_param_block_with_attributes(
 /// The extracted param block or contents, or None if not found.
 pub fn extract_powershell_param_block(code: &str, include_keyword: bool) -> Option<&str> {
     // Scan through the code looking for "param" while validating everything before it
-    let mut chars = code.chars().enumerate().peekable();
+    let mut chars = code.char_indices().peekable();
     let mut in_block_comment = false;
     let mut in_attribute_bracket = false;
     let mut bracket_depth = 0;
@@ -253,7 +253,7 @@ pub fn extract_powershell_param_block(code: &str, include_keyword: bool) -> Opti
                     // Check if this is the start of "param" keyword
                     let remaining = &code[idx..];
                     if remaining.len() >= 5 {
-                        let next_four = &remaining[1..5];
+                        let next_four = remaining.get(1..5).unwrap_or_default();
                         if next_four.eq_ignore_ascii_case("aram") {
                             // Check word boundaries
                             let before_ok = idx == 0 || {
@@ -575,7 +575,7 @@ fn parse_powershell_parameters(content: &str) -> anyhow::Result<Vec<Arg>> {
                         let mut name_end = name_start;
                         while let Some(&(_, next_ch)) = chars.peek() {
                             if next_ch.is_alphanumeric() || next_ch == '_' {
-                                name_end += 1;
+                                name_end += next_ch.len_utf8();
                                 chars.next();
                             } else {
                                 break;
@@ -602,7 +602,7 @@ fn parse_powershell_parameters(content: &str) -> anyhow::Result<Vec<Arg>> {
                         while let Some((i, ch)) = chars.peek().copied() {
                             if in_string {
                                 if ch == string_char
-                                    && content.chars().nth(i.saturating_sub(1)) != Some('`')
+                                    && content[..i].chars().next_back() != Some('`')
                                 {
                                     in_string = false;
                                     default_end = i + 1;
@@ -698,8 +698,9 @@ fn finalize_parameter(
 
     let default = if let Some(default_str) = default_value {
         // Try to parse as string (quoted)
-        if (default_str.starts_with('"') && default_str.ends_with('"'))
-            || (default_str.starts_with('\'') && default_str.ends_with('\''))
+        if default_str.len() >= 2
+            && ((default_str.starts_with('"') && default_str.ends_with('"'))
+                || (default_str.starts_with('\'') && default_str.ends_with('\'')))
         {
             Some(json!(default_str[1..default_str.len() - 1].to_string()))
         } else {
@@ -751,6 +752,19 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn powershell_params_with_multibyte_text() -> anyhow::Result<()> {
+        let sig =
+            parse_powershell_sig("# déjà\n<# é #>\nparam(\n  [string]$nämé = 'x',\n  $b\n)\n")?;
+        let names: Vec<_> = sig.args.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["nämé", "b"]);
+        assert_eq!(sig.args[0].default, Some(json!("x")));
+        let lone_quote =
+            finalize_parameter("q".to_string(), None, Some("'".to_string()), false, None)?;
+        assert_eq!(lone_quote.default, None);
+        Ok(())
+    }
 
     #[test]
     fn test_parse_bash_sig() -> anyhow::Result<()> {

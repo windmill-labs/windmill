@@ -941,7 +941,7 @@ async fn request_federated_token(
 
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::retry::read_error_body(response).await;
         // Anthropic answers every denied assertion with the same opaque 401; the
         // reason is only recorded in the Console's authentication history.
         let hint = if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -954,14 +954,11 @@ async fn request_federated_token(
         )));
     }
 
-    let token = response
-        .json::<FederatedTokenResponse>()
-        .await
-        .map_err(|e| {
-            Error::internal_err(format!(
-                "Failed to parse the Anthropic token exchange response: {e}"
-            ))
-        })?;
+    let token = crate::retry::read_json_capped::<FederatedTokenResponse>(
+        response,
+        "Anthropic token exchange",
+    )
+    .await?;
     Ok(FederatedAccessToken::new(
         token.access_token,
         std::time::Duration::from_secs(token.expires_in),
