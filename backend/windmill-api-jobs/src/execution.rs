@@ -464,11 +464,21 @@ async fn drop_reserved_run_args(
 
 /// The identity a run is pushed with, which its job token is minted from. A dynamic select runs
 /// the runnable's code as the caller to list an input's options, often as a form loads, so it
-/// gets the caller's identity without admin rights.
-pub fn job_authed(authed: &ApiAuthed, dynamic_select: bool) -> windmill_common::db::Authed {
+/// gets the caller's identity without admin rights. `read_scope`, when the code is not the
+/// caller's own, confines it to those variables and resources
+/// ([`windmill_common::scopes::caller_args_read_scope`]); a caller already holding one keeps
+/// its own, which nothing may widen.
+pub fn job_authed(
+    authed: &ApiAuthed,
+    dynamic_select: bool,
+    read_scope: Option<Vec<String>>,
+) -> windmill_common::db::Authed {
     let mut job_authed: windmill_common::db::Authed = authed.clone().into();
     if dynamic_select {
         job_authed.is_admin = false;
+    }
+    if let Some(read_scope) = read_scope {
+        job_authed.read_scope.get_or_insert(read_scope);
     }
     job_authed
 }
@@ -2315,12 +2325,22 @@ pub async fn push_script_job_by_path_into_queue<'c>(
     let job_payload = with_run_retry(&run_query, job_payload, &push_args, &tag)?;
 
     let return_tx = tx_o.is_some();
+    let dynamic_select_read_scope = run_query.dynamic_select.then(|| {
+        windmill_common::scopes::caller_args_read_scope(
+            Some(script_path),
+            args.args.values().map(|v| &**v),
+        )
+    });
 
     let (email, permissioned_as, push_authed, tx) = if let Some(tx) = tx_o {
         (
             authed.email.as_str(),
             username_to_permissioned_as(&authed.username),
-            Some(job_authed(&authed, run_query.dynamic_select)),
+            Some(job_authed(
+                &authed,
+                run_query.dynamic_select,
+                dynamic_select_read_scope.clone(),
+            )),
             PushIsolationLevel::Transaction(tx),
         )
     } else if let Some(on_behalf_of) = on_behalf_of.as_ref() {
@@ -2334,7 +2354,11 @@ pub async fn push_script_job_by_path_into_queue<'c>(
         (
             authed.email.as_str(),
             username_to_permissioned_as(&authed.username),
-            Some(job_authed(&authed, run_query.dynamic_select)),
+            Some(job_authed(
+                &authed,
+                run_query.dynamic_select,
+                dynamic_select_read_scope.clone(),
+            )),
             PushIsolationLevel::Isolated(user_db, authed.clone().into()),
         )
     };

@@ -1921,6 +1921,9 @@ pub async fn get_value_internal<'a>(
     path: &str,
     allow_cache: bool,
 ) -> Result<String> {
+    if let Some(authed) = db_with_opt_authed.authed() {
+        windmill_api_auth::check_read_scope(authed, "variables", Some(path))?;
+    }
     // Scope the cache to the caller's full authorization identity (not just email): the
     // cached value is the decrypted variable, resolved under this caller's RLS context.
     let cache_identity = allow_cache.then(|| match db_with_opt_authed.authed() {

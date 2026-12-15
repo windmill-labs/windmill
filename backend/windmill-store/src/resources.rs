@@ -870,12 +870,19 @@ pub async fn get_resource_value_interpolated_internal<'a>(
     allow_cache: bool,
 ) -> Result<Option<serde_json::Value>> {
     refuse_custom_instance_db(path)?;
+    if let Some(authed) = db_with_opt_authed.authed() {
+        windmill_api_auth::check_read_scope(authed, "resources", Some(path))?;
+    }
     // Scope the cache to the caller's full authorization identity (not just email): the
     // cached value is already decrypted/interpolated under this caller's RLS context, so it
     // must never be served to a context that resolves to different permissions. Only
     // job-independent values are ever stored (see the write below), so a hit is always safe
-    // to return regardless of the current `job_id`.
-    let cache_identity = allow_cache.then(|| match db_with_opt_authed.authed() {
+    // to return regardless of the current `job_id`. The identity leaves out a read scope,
+    // which can refuse a reference the value interpolates, so a read-scoped caller skips it.
+    let read_scoped = db_with_opt_authed
+        .authed()
+        .is_some_and(|a| a.read_scope.is_some());
+    let cache_identity = (allow_cache && !read_scoped).then(|| match db_with_opt_authed.authed() {
         Some(authed) => auth_identity(authed),
         None => format!("\0system:{}", db_with_opt_authed.email()),
     });

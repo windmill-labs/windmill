@@ -50,6 +50,7 @@ async fn job(
         token_prefix: None,
         mcp_client: None,
         capabilities: None,
+        read_scope: None,
     };
     Ok(create_jwt_token(authed, "parent-ws", 3600, Some(id), None, None, None).await?)
 }

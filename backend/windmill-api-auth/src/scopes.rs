@@ -1216,6 +1216,38 @@ pub fn flow_run_read_route_job(route_path: &str, http_method: &str) -> Option<uu
     uuid::Uuid::parse_str(id).ok()
 }
 
+/// The domains a job token with a read scope (`ApiAuthed::read_scope`) may write to: its own
+/// job's runtime routes and the variables and resources its handlers hold to the read scope.
+/// Anything else it could write (a schedule or trigger that later runs as its user, a script,
+/// flow or app, a folder's or group's members, an OIDC token) would outlive or widen the
+/// limit, so the route is refused.
+const READ_SCOPED_WRITE_DOMAINS: [ScopeDomain; 5] = [
+    ScopeDomain::Jobs,
+    ScopeDomain::JobHelpers,
+    ScopeDomain::Variables,
+    ScopeDomain::Resources,
+    ScopeDomain::AI,
+];
+
+/// Refuses a write route outside [`READ_SCOPED_WRITE_DOMAINS`] to a token with a read scope.
+pub fn check_read_scope_for_route(
+    read_scope: Option<&[String]>,
+    route_path: &str,
+    http_method: &str,
+) -> Result<()> {
+    if read_scope.is_none()
+        || map_http_method_to_action(http_method, route_path) != ScopeAction::Write
+    {
+        return Ok(());
+    }
+    match extract_domain_from_route(route_path) {
+        Ok((domain, _, _)) if READ_SCOPED_WRITE_DOMAINS.contains(&domain) => Ok(()),
+        _ => Err(Error::PermissionDenied(format!(
+            "This job runs another user's code with your identity, so it cannot write {route_path}"
+        ))),
+    }
+}
+
 /// Helper function to check if scopes allow access to a route
 pub fn check_scopes_for_route(
     token_scopes: Option<&[String]>,

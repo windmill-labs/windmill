@@ -221,6 +221,22 @@ Symbols, not line numbers, are cited: they drift less.
   helper as the viewer, often as a form loads, so it pushes with `is_admin` false
   (`job_authed` in `windmill-api-jobs`), which `job_perms` and the minted token keep. A script
   deployed to run as its owner keeps the owner's rights.
+- **A job token can carry a read scope** (`job_perms.read_scope`, the JWT's `read_scope` claim,
+  `ApiAuthed::read_scope`): the only variable and resource paths it reaches, whatever its user
+  can, for every action. A deployed dynamic select sets it to the runnable's folder plus every
+  `$var:`/`$jsonvar:`/`$res:` its caller passed (`caller_args_read_scope`); an inline one runs the
+  caller's own code and sets none. It is part of the identity, not of `scopes`, so it restricts
+  no other route: `check_scopes` refuses `variables:*`/`resources:*` outside it,
+  `build_scope_path_predicate` drops those paths from listings, and the store's
+  `get_value_internal` / `get_resource_value_interpolated_internal` check it for routes that
+  read values without `check_scopes`. It rides on `Authed`, so every job the token starts and
+  every flow step pushed with the job's permissions inherits it, and every JWT minted from it
+  carries it; a `token` row cannot, so `tokens/create` refuses such a caller. A job started as
+  a runnable's owner (`on_behalf_of`) is re-resolved and does not inherit it, and so is anything
+  saved to run later as its creator: a schedule, a trigger, a runnable deployed to run as its
+  deployer. So the route layer (`check_read_scope_for_route`) refuses such a token every write
+  outside its own job's routes and the variables and resources it may reach. A new route that
+  writes in one of those allowed domains must not persist an identity.
 - **Write access to a folder steers its readers' AI chat.** An `ai_instruction` resource's body is
   delivered to the global chat of everyone who can read the resource, with no opt-in, whenever the
   chat touches a path under its folder (`copilot/chat/folderInstructions.ts`); the chat then acts

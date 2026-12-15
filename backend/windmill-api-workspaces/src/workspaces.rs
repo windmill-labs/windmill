@@ -15202,6 +15202,7 @@ async fn workspace_authed_if_member(
             allowed_ips: None,
             admin_withheld: base_authed.admin_withheld,
             super_admin_withheld: base_authed.super_admin_withheld,
+            read_scope: base_authed.read_scope.clone(),
         }));
     };
 
@@ -15252,6 +15253,7 @@ async fn workspace_authed_if_member(
         allowed_ips: None,
         admin_withheld: base_authed.admin_withheld,
         super_admin_withheld: base_authed.super_admin_withheld,
+        read_scope: base_authed.read_scope.clone(),
     }))
 }
 

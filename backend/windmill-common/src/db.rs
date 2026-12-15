@@ -24,6 +24,8 @@ pub struct Authed {
     pub mcp_client: Option<String>,
     /// See `ApiAuthed::capabilities`.
     pub capabilities: Option<RoleCapabilities>,
+    /// See `ApiAuthed::read_scope`.
+    pub read_scope: Option<Vec<String>>,
 }
 
 impl Authed {

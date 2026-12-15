@@ -308,7 +308,7 @@ pub enum ScopeDomain {
     Configs,
     OAuth,
     AI,
-    AiEvals, // AI agent eval datasets
+    AiEvals,     // AI agent eval datasets
     SlackAgents, // AI agents answering in Slack channels
 
     Indexer,
@@ -640,7 +640,9 @@ pub fn intersect_job_token_scopes(
             let (pc, po) = (parse(c), parse(o));
             let mut out: Vec<String> = vec![];
             let mut keep_covered =
-                |raw: &[String], parsed: &[Option<ScopeDefinition>], by: &[Option<ScopeDefinition>]| {
+                |raw: &[String],
+                 parsed: &[Option<ScopeDefinition>],
+                 by: &[Option<ScopeDefinition>]| {
                     for (s, p) in raw.iter().zip(parsed) {
                         let Some(p) = p else { continue };
                         if by.iter().flatten().any(|b| scope_contains(b, p))
@@ -702,6 +704,70 @@ pub fn log_job_token_scopes_deploy(kind: &'static str, scopes: Option<&[String]>
 /// does not validate restricts the step to no API access rather than being trusted as is.
 pub fn step_job_token_scopes(scopes: Option<&[String]>) -> Option<Vec<String>> {
     scopes.map(|s| validate_job_token_scopes(s).unwrap_or_default())
+}
+
+/// Whether a job token's read scope (`job_perms.read_scope`) reaches the variable or resource
+/// at `path`: an entry equal to it, or a `<prefix>/*` entry it sits under. `path` is taken
+/// whole and only the entries are patterns; no entry spans every path.
+pub fn read_scope_allows(read_scope: &[String], path: &str) -> bool {
+    read_scope
+        .iter()
+        .any(|entry| match entry.strip_suffix("/*") {
+            Some(prefix) => path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/')),
+            None => entry == path,
+        })
+}
+
+/// The read scope of a job that runs code on behalf of its caller: the folder of the runnable
+/// (`f/<folder>/*` or `u/<user>/*`, which the runnable's author controls) and the variables and
+/// resources the caller's arguments name with `$var:`, `$jsonvar:` or `$res:`, at any depth.
+pub fn caller_args_read_scope<'a>(
+    runnable_path: Option<&str>,
+    args: impl IntoIterator<Item = &'a serde_json::value::RawValue>,
+) -> Vec<String> {
+    fn walk(v: &serde_json::Value, out: &mut Vec<String>, depth: u8) {
+        if depth > 32 {
+            return;
+        }
+        match v {
+            serde_json::Value::String(s) => {
+                let path = ["$var:", "$jsonvar:", "$res:"]
+                    .iter()
+                    .find_map(|p| s.strip_prefix(p));
+                if let Some(path) = path.filter(|p| !p.is_empty() && !p.contains('*')) {
+                    if !out.iter().any(|x| x == path) {
+                        out.push(path.to_string());
+                    }
+                }
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|v| walk(v, out, depth + 1)),
+            serde_json::Value::Object(o) => o.values().for_each(|v| walk(v, out, depth + 1)),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    if let Some(folder) = runnable_path.and_then(runnable_folder) {
+        out.push(format!("{folder}/*"));
+    }
+    for arg in args {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(arg.get()) {
+            walk(&v, &mut out, 0);
+        }
+    }
+    out
+}
+
+/// `f/<folder>` or `u/<user>` of a runnable path, `None` for any other shape.
+fn runnable_folder(path: &str) -> Option<String> {
+    let mut parts = path.splitn(3, '/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(kind @ ("f" | "u")), Some(owner), Some(_)) if !owner.is_empty() => {
+            Some(format!("{kind}/{owner}"))
+        }
+        _ => None,
+    }
 }
 
 /// The `scopes` claim of a job token minted from the job's effective scopes.
@@ -797,14 +863,17 @@ mod job_token_scopes_tests {
     fn intersect_never_widens() {
         assert_eq!(intersect_job_token_scopes(None, None), None);
         let oidc = v(&["oidc:write"]);
-        assert_eq!(intersect_job_token_scopes(Some(&oidc), None), Some(oidc.clone()));
-        assert_eq!(intersect_job_token_scopes(None, Some(&oidc)), Some(oidc.clone()));
+        assert_eq!(
+            intersect_job_token_scopes(Some(&oidc), None),
+            Some(oidc.clone())
+        );
+        assert_eq!(
+            intersect_job_token_scopes(None, Some(&oidc)),
+            Some(oidc.clone())
+        );
         // A child setting asking for more than its parent holds gets only the common part.
         assert_eq!(
-            intersect_job_token_scopes(
-                Some(&oidc),
-                Some(&v(&["oidc:write", "variables:read"]))
-            ),
+            intersect_job_token_scopes(Some(&oidc), Some(&v(&["oidc:write", "variables:read"]))),
             Some(oidc.clone())
         );
         // Narrower entries win from either side.
@@ -870,5 +939,42 @@ mod job_token_scopes_tests {
             step_job_token_scopes(Some(&v(&["if_jobs:filter_tags:bun"]))),
             Some(vec![])
         );
+    }
+
+    #[test]
+    fn read_scope_reaches_its_folder_and_exact_paths_only() {
+        let scope = v(&["f/team/*", "u/alice/db"]);
+        assert!(read_scope_allows(&scope, "f/team/db"));
+        assert!(read_scope_allows(&scope, "f/team/sub/db"));
+        assert!(read_scope_allows(&scope, "u/alice/db"));
+        // The folder itself is no item, and the request path is never a pattern.
+        assert!(!read_scope_allows(&scope, "f/team"));
+        assert!(!read_scope_allows(&scope, "f/teamx/db"));
+        assert!(!read_scope_allows(&scope, "u/alice/db2"));
+        assert!(!read_scope_allows(&scope, "*"));
+        assert!(!read_scope_allows(&[], "f/team/db"));
+    }
+
+    #[test]
+    fn caller_args_read_scope_takes_the_folder_and_every_named_item() {
+        let args: Vec<Box<serde_json::value::RawValue>> = [
+            r#""$res:u/alice/db""#,
+            r#"{"nested": ["$var:f/other/token", "$res:u/alice/db", "plain"]}"#,
+            r#""$jsonvar:f/x/cfg""#,
+            r#""$res:f/wild/*""#,
+            r#"42"#,
+        ]
+        .iter()
+        .map(|a| serde_json::value::RawValue::from_string(a.to_string()).unwrap())
+        .collect();
+        assert_eq!(
+            caller_args_read_scope(Some("f/team/sub/helper"), args.iter().map(|a| &**a)),
+            v(&["f/team/*", "u/alice/db", "f/other/token", "f/x/cfg"])
+        );
+        assert_eq!(
+            caller_args_read_scope(Some("u/bob/helper"), std::iter::empty()),
+            v(&["u/bob/*"])
+        );
+        assert!(caller_args_read_scope(Some("hub/1/x"), std::iter::empty()).is_empty());
     }
 }

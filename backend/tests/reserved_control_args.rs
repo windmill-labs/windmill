@@ -95,6 +95,7 @@ fn trigger_authed() -> windmill_api_auth::ApiAuthed {
         allowed_ips: None,
         admin_withheld: false,
         super_admin_withheld: false,
+        read_scope: None,
     }
 }
 
@@ -956,5 +957,123 @@ async fn dynamic_select_runs_without_admin_rights(db: Pool<Postgres>) -> anyhow:
     }
     let run = post(&ws, "SECRET_TOKEN", "run/p/u/test-user/dyn_admin", json!({})).await?;
     assert!(job_is_admin(run).await?);
+    Ok(())
+}
+
+/// A dynamic select runs its author's code as the viewer, so the job's token reaches only the
+/// variables and resources of the runnable's folder and those the viewer passed as arguments,
+/// and cannot mint a token that drops that limit. The viewer's own runs reach all of theirs.
+#[sqlx::test(fixtures("base"))]
+async fn dynamic_select_reaches_only_its_folder_and_passed_items(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    let (server, ws) = server_ws(&db).await?;
+    set_jwt_secret().await;
+    deploy(
+        &db,
+        Deployed {
+            content: "export async function main(zone: DynSelect_zone, cfg: string) { return zone }
+                      export async function zone() { return [] }",
+            schema: json!({ "type": "object", "properties": {
+                "zone": { "type": "object", "format": "dynselect-zone" },
+                "cfg": { "type": "string" } } }),
+            on_behalf_of: false,
+            ..plain(323410, "u/test-user/dyn_reach")
+        },
+    )
+    .await?;
+    sqlx::query(
+        r#"INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms)
+           VALUES ('test-workspace', 'u/test-user/helper_cfg', 'cfg', false, '',
+                   '{"u/test-user-2": false}'),
+                  ('test-workspace', 'u/test-user-2/passed', 'passed', false, '', '{}'),
+                  ('test-workspace', 'u/test-user-2/secret', 'secret', false, '', '{}')"#,
+    )
+    .execute(&db)
+    .await?;
+
+    let job_token = |run: Run| {
+        let db = db.clone();
+        async move {
+            assert_eq!(run.status, 201, "{}", run.body);
+            let id = uuid::Uuid::parse_str(run.body.trim().trim_matches('"'))?;
+            anyhow::Ok(
+                windmill_common::auth::create_token_for_owner(
+                    &db,
+                    "test-workspace",
+                    "u/test-user-2",
+                    "ephemeral-script",
+                    3600,
+                    "test2@windmill.dev",
+                    &id,
+                    None,
+                    None,
+                )
+                .await?,
+            )
+        }
+    };
+    let read = |token: String, path: &'static str| {
+        let ws = ws.clone();
+        async move {
+            let resp = authed(
+                client().get(format!("{ws}/variables/get_value/{path}")),
+                &token,
+            )
+            .send()
+            .await?;
+            anyhow::Ok(resp.status().as_u16())
+        }
+    };
+
+    let run = post(
+        &ws,
+        "SECRET_TOKEN_2",
+        "run/dynamic_select",
+        json!({
+            "entrypoint_function": "zone",
+            "args": { "cfg": "$var:u/test-user-2/passed" },
+            "runnable_ref": { "source": "deployed", "path": "u/test-user/dyn_reach",
+                "runnable_kind": "script" }
+        }),
+    )
+    .await?;
+    let token = job_token(run).await?;
+    assert_eq!(read(token.clone(), "u/test-user/helper_cfg").await?, 200);
+    assert_eq!(read(token.clone(), "u/test-user-2/passed").await?, 200);
+    assert_eq!(read(token.clone(), "u/test-user-2/secret").await?, 403);
+
+    let listed: Vec<Value> = authed(client().get(format!("{ws}/variables/list")), &token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let mut listed: Vec<&str> = listed.iter().filter_map(|v| v["path"].as_str()).collect();
+    listed.sort();
+    assert_eq!(listed, ["u/test-user-2/passed", "u/test-user/helper_cfg"]);
+
+    let minted = authed(
+        client().post(format!(
+            "http://localhost:{}/api/users/tokens/create",
+            server.addr.port()
+        )),
+        &token,
+    )
+    .json(&json!({ "label": "escape" }))
+    .send()
+    .await?;
+    assert_eq!(minted.status(), 403, "{}", minted.text().await?);
+    // A schedule would later run as the viewer, past the limit.
+    let resp = authed(client().post(format!("{ws}/schedules/create")), &token)
+        .json(&json!({ "path": "u/test-user/dyn_sched", "schedule": "0 0 */6 * * *",
+            "timezone": "UTC", "script_path": "u/test-user/dyn_reach", "is_flow": false,
+            "args": {}, "enabled": true }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 403, "{}", resp.text().await?);
+
+    let run = post(&ws, "SECRET_TOKEN_2", "run/p/u/test-user/dyn_reach", json!({})).await?;
+    let token = job_token(run).await?;
+    assert_eq!(read(token, "u/test-user-2/secret").await?, 200);
     Ok(())
 }
