@@ -349,7 +349,7 @@ async fn list_scripts(
     if lq.with_deployment_msg.unwrap_or(false) {
         sqlb.join("deployment_metadata dm")
             .left()
-            .on("dm.script_hash = o.hash")
+            .on("dm.script_hash = o.hash AND dm.workspace_id = o.workspace_id")
             .fields(&["dm.deployment_msg"]);
     }
 
@@ -3687,7 +3687,7 @@ async fn get_script_history(
     let mut tx = user_db.begin(&authed).await?;
     let query_result = sqlx::query!(
         "SELECT s.hash as hash, dm.deployment_msg as deployment_msg, s.created_at as created_at, s.created_by as created_by
-        FROM script s LEFT JOIN deployment_metadata dm ON s.hash = dm.script_hash
+        FROM script s LEFT JOIN deployment_metadata dm ON s.hash = dm.script_hash AND dm.workspace_id = s.workspace_id
         WHERE s.workspace_id = $1 AND s.path = $2
         ORDER by s.created_at DESC
         LIMIT $3 OFFSET $4",
@@ -3722,7 +3722,7 @@ async fn get_latest_version(
     let mut tx = user_db.begin(&authed).await?;
     let row_o = sqlx::query!(
         "SELECT s.hash as hash, dm.deployment_msg as deployment_msg, s.created_at as created_at, s.created_by as created_by
-        FROM script s LEFT JOIN deployment_metadata dm ON s.hash = dm.script_hash
+        FROM script s LEFT JOIN deployment_metadata dm ON s.hash = dm.script_hash AND dm.workspace_id = s.workspace_id
         WHERE s.workspace_id = $1 AND s.path = $2
         ORDER by s.created_at DESC LIMIT 1",
         w_id,
@@ -3755,6 +3755,22 @@ async fn update_script_history(
     check_scopes(&authed, || format!("scripts:write:{}", script_path))?;
 
     let mut tx = user_db.begin(&authed).await?;
+    // `FOR UPDATE` makes row-level security apply the script's update policies, so only a
+    // caller who can edit the script can change its history.
+    let found = sqlx::query_scalar!(
+        "SELECT 1 FROM script WHERE workspace_id = $1 AND hash = $2 AND path = $3 FOR UPDATE",
+        &w_id,
+        script_hash.0,
+        script_path,
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if found.is_none() {
+        return Err(Error::NotFound(format!(
+            "Script {script_path} with hash {script_hash} not found"
+        )));
+    }
+
     sqlx::query!(
         "INSERT INTO deployment_metadata (workspace_id, path, script_hash, deployment_msg) VALUES ($1, $2, $3, $4) ON CONFLICT (workspace_id, script_hash) WHERE script_hash IS NOT NULL
          DO UPDATE SET deployment_msg = EXCLUDED.deployment_msg",
