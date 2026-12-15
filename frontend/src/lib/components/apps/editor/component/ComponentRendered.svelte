@@ -228,6 +228,7 @@
 				bind:initializing
 				bind:errorHandledByComponent
 				{inlineEditorOpened}
+				onInlineEditRequest={() => (inlineEditorOpened = true)}
 			/>
 		{/if}
 	</div>

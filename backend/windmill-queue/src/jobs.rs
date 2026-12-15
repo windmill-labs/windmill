@@ -4379,9 +4379,8 @@ impl MiniPulledJob {
 
     pub async fn mark_as_started_if_step(&self, db: &DB) -> Result<(), Error> {
         if self.is_flow_step() {
-            let _ = update_flow_status_in_progress(
+            update_flow_status_in_progress(
                 db,
-                &self.workspace_id,
                 self.parent_job
                     .ok_or_else(|| Error::internal_err(format!("expected parent job")))?,
                 self.id,

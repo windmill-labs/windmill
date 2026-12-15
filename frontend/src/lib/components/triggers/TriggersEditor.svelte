@@ -82,7 +82,7 @@
 
 	let config: Record<string, any> = $state({})
 	let width = $state(0)
-	let emailDomain: string | undefined = $state(undefined)
+	let emailDomain: string | null | undefined = $state(undefined)
 	let isValid = $state(false)
 	let renderCount = $state(0)
 	let loading = $state(false)

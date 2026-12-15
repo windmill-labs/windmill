@@ -20,8 +20,6 @@
 		eeOnly?: boolean
 		/** Lets a host scroll to the row: `[data-setting="<key>"]`. */
 		setting?: string
-		aiId?: string
-		aiDescription?: string
 		/** Shown under the row whatever its state, e.g. why it is disabled. */
 		hint?: Snippet
 		/** The setting's parameters. */
@@ -37,8 +35,6 @@
 		disabled = false,
 		eeOnly = false,
 		setting,
-		aiId,
-		aiDescription,
 		hint,
 		children
 	}: Props = $props()
@@ -68,8 +64,6 @@
 		}
 		{disabled}
 		{eeOnly}
-		{aiId}
-		{aiDescription}
 		options={{ right: label, rightTooltip: tooltip, rightDocumentationLink: documentationLink }}
 	/>
 	{#if hint}

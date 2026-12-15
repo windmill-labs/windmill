@@ -38,7 +38,7 @@
 		onUpdate?: (path: string) => void
 		onDelete?: () => void
 		onReset?: () => void
-		onEmailDomain: (domain: string) => void
+		onEmailDomain: (domain: string | null) => void
 		/** A flow in chat mode: its webhook examples then name a conversation. */
 		chatMode?: boolean
 	}

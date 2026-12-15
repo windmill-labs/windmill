@@ -102,7 +102,6 @@
 	// when the session-pane PR lands. Untyped getContext to avoid coupling to
 	// the AIChatManager class export (which lives on the chat-visuals PR).
 	const inSessionPane = !!getContext('aiChatManager')
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import AssetsDropdownButton from './assets/AssetsDropdownButton.svelte'
 	import { canHavePreprocessor } from '$lib/script_helpers'
 	import { assetEq, type AssetWithAltAccessType } from './assets/lib'
@@ -1633,7 +1632,6 @@
 		aiChatManager.scriptEditorGetLintErrors = undefined
 		aiChatManager.scriptEditorOptions = undefined
 		aiChatManager.saveAndClear()
-		aiChatManager.changeMode(AIMode.NAVIGATOR)
 		// Clean up debug mode
 		if (debugMode) {
 			stopDebugging()
@@ -1872,15 +1870,6 @@
 />
 
 <HostWindow onkeydown={onKeyDown} />
-
-<!-- Standalone triggerable registration for the script editor -->
-<div
-	style="display: none"
-	use:triggerableByAI={{
-		id: 'script-editor',
-		description: 'Component to edit a script'
-	}}
-></div>
 
 <Modal title="Invite others" bind:open={showCollabPopup}>
 	<div>Have others join by sharing the following url:</div>

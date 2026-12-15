@@ -112,6 +112,11 @@ debug = false
 [profile.dev.package.php-parser-rs]
 opt-level = 1
 
+# The parser limit tests bisect over sources of up to 8 MB with this crate's scanners; unoptimized
+# they took ~10 minutes of the backend test suite.
+[profile.dev.package.windmill-parser]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 debug = "line-tables-only"
@@ -513,6 +518,8 @@ ruff_text_size = "=0.0.17"
 pep440_rs = "0.7.3"
 php-parser-rs = { git = "https://github.com/php-rust-tools/parser", rev = "ec4cb411dec09450946ef57920b7ffced7f6495d" }
 cron = "^0"
+# Feature-trimmed: only plain lookups through the system resolver.
+hickory-resolver = { version = "0.25.2", default-features = false, features = ["system-config", "tokio"] }
 mail-send = { version = "0.4.0", features = ["builder"], default-features=false }
 urlencoding = "^2"
 quick-xml = { version = "^0.37", features = ["serialize"] }

@@ -16,15 +16,9 @@
 	import SideBarNotification from './SideBarNotification.svelte'
 	import { conditionalMelt } from '$lib/utils'
 	import type { MenubarMenuElements } from '@melt-ui/svelte'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import { ChevronDown } from 'lucide-svelte'
 
 	interface Props {
-		aiId?: string | undefined
-		aiDescription?: string | undefined
-		/** The click only opens a menu, a drawer or a page for the user: the chat triggers it
-		 * without a confirmation card. */
-		aiNavigation?: boolean
 		label?: string | undefined
 		sublabel?: string | undefined
 		icon?: any | undefined
@@ -64,9 +58,6 @@
 	}
 
 	let {
-		aiId = undefined,
-		aiDescription = undefined,
-		aiNavigation = undefined,
 		label = undefined,
 		sublabel = undefined,
 		icon = undefined,
@@ -92,7 +83,6 @@
 		compact = false
 	}: Props = $props()
 
-	let buttonRef: HTMLButtonElement | HTMLAnchorElement | undefined = $state(undefined)
 	const meltElement = $derived(trigger ?? item)
 
 	let dispatch = createEventDispatcher()
@@ -111,17 +101,6 @@
 	>
 		<svelte:element
 			this={Element}
-			bind:this={buttonRef}
-			use:triggerableByAI={{
-				id: aiId,
-				description: aiDescription,
-				navigation: aiNavigation ?? !!href,
-				callback: () => {
-					if (buttonRef) {
-						buttonRef.click()
-					}
-				}
-			}}
 			onclick={href
 				? undefined
 				: (e) => {

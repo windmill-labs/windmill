@@ -2368,6 +2368,78 @@ paths:
               schema:
                 type: boolean
 
+  /settings/check_email_domain:
+    post:
+      summary: check whether emails sent to a domain can reach the email triggers of this instance (require superadmin)
+      operationId: checkEmailDomain
+      tags:
+        - setting
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                domain:
+                  type: string
+              required:
+                - domain
+      responses:
+        "200":
+          description: the result of each check, in the order to fix them
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/EmailDomainCheckStep"
+
+  /settings/email_domain_test:
+    post:
+      summary: start a test of the saved email domain, which waits for an email to a one-time address (require superadmin)
+      operationId: startEmailDomainTest
+      tags:
+        - setting
+      responses:
+        "200":
+          description: the one-time address, valid until the next test starts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EmailDomainTest"
+
+  /settings/email_domain_test/{id}:
+    get:
+      summary: the email received for an email domain test, null while none has arrived (require superadmin)
+      operationId: getEmailDomainTestEmail
+      tags:
+        - setting
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: the first email received at the one-time address
+          content:
+            application/json:
+              schema:
+                type: object
+                nullable: true
+                properties:
+                  from:
+                    type: string
+                  received_at:
+                    type: string
+                    format: date-time
+                required:
+                  - from
+                  - received_at
+
   /settings/test_smtp:
     post:
       summary: test smtp
@@ -35943,6 +36015,33 @@ components:
         - networks
         - hosts
         - cloudflare
+
+    EmailDomainCheckStep:
+      type: object
+      properties:
+        label:
+          type: string
+        status:
+          type: string
+          enum: [ok, warning, error]
+        message:
+          type: string
+      required:
+        - label
+        - status
+        - message
+
+    EmailDomainTest:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        address:
+          type: string
+      required:
+        - id
+        - address
 
     ClientIpDiagnostics:
       type: object

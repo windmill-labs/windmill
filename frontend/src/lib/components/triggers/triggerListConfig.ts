@@ -74,8 +74,6 @@ export type TriggerListConfig = {
 		title: string
 		description: string
 		actionLabel: string
-		aiId: string
-		aiDescription: string
 	}
 	/** Disabled in the multi-tenant cloud. */
 	cloudDisabled: boolean
@@ -144,9 +142,7 @@ export const TRIGGER_LIST_CONFIG: Record<TriggerKind, TriggerListConfig> = {
 			title: 'No custom HTTP routes yet',
 			description:
 				'Every script and flow already has a canonical HTTP endpoint attached to it. These are additional parametrizable ones.',
-			actionLabel: 'Add a route',
-			aiId: 'routes-empty-add',
-			aiDescription: 'Add route'
+			actionLabel: 'Add a route'
 		},
 		cloudDisabled: false,
 		operatorGate: true,
@@ -172,9 +168,7 @@ export const TRIGGER_LIST_CONFIG: Record<TriggerKind, TriggerListConfig> = {
 			title: 'No WebSocket triggers yet',
 			description:
 				'Windmill can listen to WebSocket events and trigger scripts or flows based on them.',
-			actionLabel: 'Add a WebSocket trigger',
-			aiId: 'websocket-triggers-empty-add',
-			aiDescription: 'Add WebSocket trigger'
+			actionLabel: 'Add a WebSocket trigger'
 		},
 		cloudDisabled: true,
 		operatorGate: false,
@@ -210,9 +204,7 @@ export const TRIGGER_LIST_CONFIG: Record<TriggerKind, TriggerListConfig> = {
 			title: 'No Postgres triggers yet',
 			description:
 				'Windmill can listen to database transactions — inserts, updates and deletes — and trigger scripts or flows in response.',
-			actionLabel: 'Add a Postgres trigger',
-			aiId: 'postgres-triggers-empty-add',
-			aiDescription: 'Add Postgres trigger'
+			actionLabel: 'Add a Postgres trigger'
 		},
 		cloudDisabled: true,
 		operatorGate: false,
@@ -246,9 +238,7 @@ export const TRIGGER_LIST_CONFIG: Record<TriggerKind, TriggerListConfig> = {
 		empty: {
 			title: 'No Kafka triggers yet',
 			description: 'Windmill can consume kafka events and trigger scripts or flows based on them.',
-			actionLabel: 'Add a Kafka trigger',
-			aiId: 'kafka-triggers-empty-add',
-			aiDescription: 'Add Kafka trigger'
+			actionLabel: 'Add a Kafka trigger'
 		},
 		cloudDisabled: true,
 		operatorGate: true,
@@ -274,9 +264,7 @@ export const TRIGGER_LIST_CONFIG: Record<TriggerKind, TriggerListConfig> = {
 		empty: {
 			title: 'No NATS triggers yet',
 			description: 'Windmill can consume NATS events and trigger scripts or flows based on them.',
-			actionLabel: 'Add a NATS trigger',
-			aiId: 'nats-triggers-empty-add',
-			aiDescription: 'Add NATS trigger'
+			actionLabel: 'Add a NATS trigger'
 		},
 		cloudDisabled: true,
 		operatorGate: true,
@@ -303,9 +291,7 @@ export const TRIGGER_LIST_CONFIG: Record<TriggerKind, TriggerListConfig> = {
 			title: 'No SQS triggers yet',
 			description:
 				'Windmill can consume messages from an SQS queue and trigger scripts or flows on each one.',
-			actionLabel: 'Add an SQS trigger',
-			aiId: 'sqs-triggers-empty-add',
-			aiDescription: 'Add SQS trigger'
+			actionLabel: 'Add an SQS trigger'
 		},
 		cloudDisabled: true,
 		operatorGate: false,
@@ -339,9 +325,7 @@ export const TRIGGER_LIST_CONFIG: Record<TriggerKind, TriggerListConfig> = {
 			title: 'No GCP Pub/Sub triggers yet',
 			description:
 				'Windmill can subscribe to a GCP Pub/Sub topic and trigger scripts or flows on each message.',
-			actionLabel: 'Add a GCP Pub/Sub trigger',
-			aiId: 'gcp-triggers-empty-add',
-			aiDescription: 'Add GCP Pub/Sub trigger'
+			actionLabel: 'Add a GCP Pub/Sub trigger'
 		},
 		cloudDisabled: true,
 		operatorGate: false,
@@ -375,9 +359,7 @@ export const TRIGGER_LIST_CONFIG: Record<TriggerKind, TriggerListConfig> = {
 			title: 'No Azure Event Grid triggers yet',
 			description:
 				'Windmill can subscribe to an Azure Event Grid topic and trigger scripts or flows on each event.',
-			actionLabel: 'Add an Azure Event Grid trigger',
-			aiId: 'azure-triggers-empty-add',
-			aiDescription: 'Add Azure Event Grid trigger'
+			actionLabel: 'Add an Azure Event Grid trigger'
 		},
 		cloudDisabled: true,
 		operatorGate: false,
@@ -410,9 +392,7 @@ export const TRIGGER_LIST_CONFIG: Record<TriggerKind, TriggerListConfig> = {
 		empty: {
 			title: 'No MQTT triggers yet',
 			description: brokerTooltip('MQTT'),
-			actionLabel: 'Add an MQTT trigger',
-			aiId: 'mqtt-triggers-empty-add',
-			aiDescription: 'Add MQTT trigger'
+			actionLabel: 'Add an MQTT trigger'
 		},
 		cloudDisabled: true,
 		operatorGate: false,
@@ -446,9 +426,7 @@ export const TRIGGER_LIST_CONFIG: Record<TriggerKind, TriggerListConfig> = {
 		empty: {
 			title: 'No AMQP triggers yet',
 			description: brokerTooltip('AMQP'),
-			actionLabel: 'Add an AMQP trigger',
-			aiId: 'amqp-triggers-empty-add',
-			aiDescription: 'Add AMQP trigger'
+			actionLabel: 'Add an AMQP trigger'
 		},
 		cloudDisabled: true,
 		operatorGate: false,
@@ -485,9 +463,7 @@ export const TRIGGER_LIST_CONFIG: Record<TriggerKind, TriggerListConfig> = {
 			title: 'No custom email triggers yet',
 			description:
 				'Every script and flow already has a canonical email trigger attached to it. These are additional parametrizable ones.',
-			actionLabel: 'Add an email trigger',
-			aiId: 'email-triggers-empty-add',
-			aiDescription: 'Add email trigger'
+			actionLabel: 'Add an email trigger'
 		},
 		cloudDisabled: false,
 		operatorGate: true,

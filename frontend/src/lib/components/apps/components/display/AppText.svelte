@@ -28,6 +28,7 @@
 		customCss?: ComponentCustomCSS<'textcomponent'> | undefined
 		render: boolean
 		editorMode?: boolean
+		onEditRequest?: () => void
 	}
 
 	let {
@@ -39,7 +40,8 @@
 		initializing = $bindable(undefined),
 		customCss = undefined,
 		render,
-		editorMode = $bindable(false)
+		editorMode = false,
+		onEditRequest = undefined
 	}: Props = $props()
 
 	let resolvedConfig = $state(
@@ -203,7 +205,7 @@
 		style={css?.container?.style}
 		ondblclick={() => {
 			if (!editorMode) {
-				editorMode = true
+				onEditRequest?.()
 				document.getElementById(`text-${id}`)?.focus()
 			}
 		}}

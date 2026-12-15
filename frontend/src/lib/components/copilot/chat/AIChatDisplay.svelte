@@ -121,7 +121,6 @@
 		disabled = false,
 		disabledMessage = '',
 		sendBlockedReason = undefined,
-		suggestions = [],
 		hideHeader = false,
 		hideModeSelector = false,
 		wideLayout = false,
@@ -157,7 +156,6 @@
 		disabledMessage?: string
 		/** Why sending is refused while the composer and its controls stay usable. */
 		sendBlockedReason?: string
-		suggestions?: string[]
 		hideHeader?: boolean
 		hideModeSelector?: boolean
 		// Center the messages + input columns inside a max-w-3xl px-8
@@ -446,10 +444,6 @@
 		// down; before the host's own paging, which waits until nothing here is left to mount.
 		revealOlder()
 		onTranscriptScroll?.()
-	}
-
-	function submitSuggestion(suggestion: string) {
-		chatHost.sendRequest({ instructions: suggestion })
 	}
 
 	export function focusInput(selection?: ComposerSelection) {
@@ -1740,22 +1734,6 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 				{/if}
 			</div>
 		</div>
-		{#if (chatHost.mode === AIMode.NAVIGATOR || chatHost.mode === AIMode.ASK) && suggestions.length > 0 && messages.filter((m) => m.role === 'user').length === 0 && !disabled}
-			<div class="px-2 mt-4">
-				<div class="flex flex-col gap-2">
-					{#each suggestions as suggestion (suggestion)}
-						<Button
-							on:click={() => submitSuggestion(suggestion)}
-							variant="subtle"
-							size="xs2"
-							btnClasses="whitespace-normal text-center font-normal"
-						>
-							{suggestion}
-						</Button>
-					{/each}
-				</div>
-			</div>
-		{/if}
 	</div>
 </div>
 <!-- Outside the composer: Home's folded composer drops its toolbar, and the folder badges open

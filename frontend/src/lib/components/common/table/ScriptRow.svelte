@@ -160,8 +160,6 @@
 {/if}
 
 <Row
-	aiId={`script-run-button-${script.path}`}
-	aiDescription={`Button to access the form to run the script ${script.summary ?? script.path}`}
 	href={script.draft_only || (script.auto_kind === 'lib' && script.kind !== 'preprocessor')
 		? `/scripts/edit/${script.path}`
 		: `/scripts/get/${script.hash}?workspace=${$workspaceStore}`}
@@ -246,8 +244,6 @@
 					{:else if script.canWrite && !script.archived}
 						<div>
 							<Button
-								aiId={`edit-script-button-${script.summary?.length > 0 ? script.summary : script.path}`}
-								aiDescription={`Edits the script ${script.summary?.length > 0 ? script.summary : script.path}`}
 								variant="subtle"
 								unifiedSize="sm"
 								startIcon={{ icon: Pen }}
@@ -265,8 +261,6 @@
 		</span>
 		<Dropdown
 			size="sm"
-			aiId={`script-row-dropdown-${script.summary?.length > 0 ? script.summary : script.path}`}
-			aiDescription={`Open dropdown for script ${script.summary?.length > 0 ? script.summary : script.path} options`}
 			items={() => {
 				let owner = isOwner(script.path, $userStore, $workspaceStore)
 				const canEdit = script.canWrite && showEditButton
