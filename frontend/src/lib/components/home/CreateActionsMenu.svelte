@@ -558,9 +558,6 @@
 		<Button
 			{...$menuTrigger}
 			id="create-new-button"
-			aiId="home-create-new"
-			aiNavigation
-			aiDescription="Create a new script, flow or app"
 			unifiedSize="md"
 			variant="accent"
 			btnClasses={QUIET_AS_DEFAULT}

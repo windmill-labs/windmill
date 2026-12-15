@@ -104,13 +104,6 @@
 							: ''
 	)
 
-	const suggestions = [
-		'Where can I see my latest runs?',
-		'How do I trigger a script with a webhook endpoint?',
-		'How can I connect to a database?',
-		'How do I schedule a recurring job?'
-	]
-
 	export async function sendRequest(
 		options: {
 			removeDiff?: boolean
@@ -222,7 +215,6 @@
 	diffMode={aiChatManager.scriptEditorOptions?.diffMode ?? false}
 	{disabled}
 	{disabledMessage}
-	{suggestions}
 	{hideHeader}
 	{hideModeSelector}
 	{wideLayout}

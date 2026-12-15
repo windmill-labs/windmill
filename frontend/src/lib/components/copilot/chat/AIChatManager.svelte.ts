@@ -52,14 +52,11 @@ import type {
 } from 'openai/resources/chat/completions.mjs'
 import { prepareScriptSystemMessage, prepareScriptTools } from './script/core'
 import type { ScriptLintResult } from './shared'
-import { navigatorTools, prepareNavigatorSystemMessage } from './navigator/core'
-import { loadApiTools } from './api/apiTools'
 import {
 	prepareScriptUserMessage,
 	resolveResourceTypeSync,
 	type ResourceTypeSync
 } from './script/core'
-import { prepareNavigatorUserMessage } from './navigator/core'
 import { sendUserToast } from '$lib/toast'
 import { AI_PROVIDERS, workspaceAIClients, getStreamedCompletionText } from '../lib'
 import { logFeatureUsage } from '$lib/utils/featureUsage'
@@ -117,11 +114,8 @@ import {
 	type CopilotInfo
 } from '$lib/aiStore'
 import type { ReasoningProviderModel } from '../reasoningRegistry'
-import { askTools, prepareAskSystemMessage, prepareAskUserMessage } from './ask/core'
-import { readDocsPageTool, searchDocsTool } from './docs/core'
 import { withWebSearchFallback } from './web/core'
 import { prefersInstantReveal, TypewriterReveal } from './typewriterReveal'
-import { triggerablesByAi } from './sharedChatState.svelte'
 import {
 	createAppBackendRunnableContextElement,
 	createAppFrontendFileContextElement,
@@ -135,7 +129,6 @@ import {
 	type AppDatatableElement
 } from './context'
 import type AIChatInput from './AIChatInput.svelte'
-import { prepareApiSystemMessage, prepareApiUserMessage } from './api/core'
 import {
 	closeInterruptedToolBatch,
 	runChatLoop,
@@ -321,10 +314,7 @@ export enum AIMode {
 	SCRIPT = 'script',
 	FLOW = 'flow',
 	APP = 'app',
-	NAVIGATOR = 'navigator',
-	API = 'API',
-	GLOBAL = 'global',
-	ASK = 'ask'
+	GLOBAL = 'global'
 }
 
 export enum AIAutonomyMode {
@@ -333,7 +323,6 @@ export enum AIAutonomyMode {
 	YOLO = 'yolo'
 }
 
-const ALL_AI_MODES = Object.values(AIMode)
 const ALL_AI_AUTONOMY_MODES = Object.values(AIAutonomyMode)
 const AUTO_ACCEPT_EDIT_MODES = new Set<AIMode>([AIMode.SCRIPT, AIMode.FLOW])
 const AUTO_ACCEPT_TOOL_CONFIRMATION_MODES = new Set<AIMode>([
@@ -343,10 +332,6 @@ const AUTO_ACCEPT_TOOL_CONFIRMATION_MODES = new Set<AIMode>([
 	AIMode.GLOBAL
 ])
 const PLAN_MODES = new Set<AIMode>([AIMode.GLOBAL])
-
-export function isAIMode(mode: unknown): mode is AIMode {
-	return ALL_AI_MODES.includes(mode as AIMode)
-}
 
 export function isAIAutonomyMode(mode: unknown): mode is AIAutonomyMode {
 	return ALL_AI_AUTONOMY_MODES.includes(mode as AIAutonomyMode)
@@ -548,7 +533,7 @@ export class AIChatManager implements ChatViewHost {
 	// Flag to skip Responses API if it's not available (e.g., Azure region doesn't support it)
 	skipResponsesApi = $state(false)
 
-	mode = $state<AIMode>(AIMode.NAVIGATOR)
+	mode = $state<AIMode>(AIMode.GLOBAL)
 	// One per mounted pipeline editor; a session can have several folders open.
 	#pipelineEditors = new Set<PipelineAIChatHelpers>()
 	// Resolved when a pipeline editor registers its tools. open_preview(pipeline)
@@ -561,7 +546,6 @@ export class AIChatManager implements ChatViewHost {
 	#pipelineReopener: ((folder: string) => void) | undefined = undefined
 	#openedPipelineFolders = new Set<string>()
 	instructions = $state<string>('')
-	pendingPrompt = $state<string>('')
 	// Message queued while a turn is streaming. There is only ever one queued
 	// draft; pressing Enter again appends another line to it. Auto-sent when
 	// the turn finishes (clean completion or user cancel). Ephemeral — never
@@ -1010,7 +994,6 @@ export class AIChatManager implements ChatViewHost {
 		roles?: Record<string, string>
 	}>({ enabled: false, datatable: undefined, schema: undefined, roles: undefined })
 	pendingNewCode = $state<string | undefined>(undefined)
-	apiTools = $state<Tool<any>[]>([])
 	aiChatInput = $state<AIChatInput | null>(null)
 	/** Cached datatables for app context (fetched asynchronously) */
 	cachedDatatables = $state<AppDatatableElement[]>([])
@@ -1051,7 +1034,6 @@ export class AIChatManager implements ChatViewHost {
 	#runForms = new SvelteMap<string, PendingRunForm>()
 	private appDatatablesRefreshTimeout: ReturnType<typeof setTimeout> | undefined = undefined
 
-	disabledModes: Partial<Record<AIMode, boolean>> = $state({})
 	// The session this manager belongs to (session chats only). Carried into the
 	// tool `helpers` in GLOBAL mode so the preview/deploy tools dispatch to THIS
 	// session rather than the UI-active one — keeps backgrounded sessions isolated.
@@ -1892,19 +1874,9 @@ export class AIChatManager implements ChatViewHost {
 		script:
 			this.flowAiChatHelpers === undefined &&
 			this.scriptEditorOptions !== undefined &&
-			!this.disabledModes.script &&
 			navCapabilities.current.code,
-		flow:
-			this.flowAiChatHelpers !== undefined &&
-			!this.disabledModes.flow &&
-			navCapabilities.current.flows === 'full',
-		app:
-			this.appAiChatHelpers !== undefined &&
-			!this.disabledModes.app &&
-			navCapabilities.current.apps === 'full',
-		navigator: !this.disabledModes.navigator,
-		ask: !this.disabledModes.ask,
-		API: !this.disabledModes.API,
+		flow: this.flowAiChatHelpers !== undefined && navCapabilities.current.flows === 'full',
+		app: this.appAiChatHelpers !== undefined && navCapabilities.current.apps === 'full',
 		global: true
 	})
 
@@ -2356,18 +2328,6 @@ export class AIChatManager implements ChatViewHost {
 			if (accepted === false) {
 				this.#restoreQueue(next)
 			}
-		}
-	}
-
-	loadApiTools = async () => {
-		try {
-			this.apiTools = await loadApiTools()
-			if (this.mode === AIMode.API) {
-				this.#assembledTools = [searchDocsTool, readDocsPageTool, ...this.apiTools]
-			}
-		} catch (err) {
-			console.error('Error loading api tools', err)
-			this.apiTools = []
 		}
 	}
 
@@ -3193,9 +3153,7 @@ export class AIChatManager implements ChatViewHost {
 
 	changeMode(
 		mode: AIMode,
-		pendingPrompt?: string,
 		options?: {
-			closeScriptSettings?: boolean
 			lang?: ScriptLang | 'bunnative'
 			isPreprocessor?: boolean
 			workflowAsCode?: boolean
@@ -3210,7 +3168,6 @@ export class AIChatManager implements ChatViewHost {
 		}
 		if (mode === AIMode.SCRIPT && !tryGetCurrentModel()) return
 		this.mode = mode
-		this.pendingPrompt = pendingPrompt ?? ''
 		if (mode === AIMode.SCRIPT) {
 			const currentModel = getCurrentModel()
 			const customPrompt = getCombinedCustomPrompt(mode)
@@ -3247,12 +3204,6 @@ export class AIChatManager implements ChatViewHost {
 					return { errorCount: 0, warningCount: 0, errors: [], warnings: [] }
 				}
 			}
-			if (options?.closeScriptSettings) {
-				const closeComponent = triggerablesByAi['close-script-builder-settings']
-				if (closeComponent) {
-					closeComponent.onTrigger?.()
-				}
-			}
 		} else if (mode === AIMode.FLOW) {
 			const customPrompt = getCombinedCustomPrompt(mode)
 			this.systemMessage = prepareFlowSystemMessage(customPrompt)
@@ -3263,21 +3214,6 @@ export class AIChatManager implements ChatViewHost {
 				...(this.flowAiChatHelpers ?? {}),
 				getWorkspaceMutationTarget: this.getFlowWorkspaceMutationTarget
 			}
-		} else if (mode === AIMode.NAVIGATOR) {
-			const customPrompt = getCombinedCustomPrompt(mode)
-			this.systemMessage = prepareNavigatorSystemMessage(customPrompt)
-			this.#assembledTools = [this.changeModeTool, ...navigatorTools]
-			this.helpers = {}
-		} else if (mode === AIMode.ASK) {
-			const customPrompt = getCombinedCustomPrompt(mode)
-			this.systemMessage = prepareAskSystemMessage(customPrompt)
-			this.#assembledTools = [...askTools]
-			this.helpers = {}
-		} else if (mode === AIMode.API) {
-			const customPrompt = getCombinedCustomPrompt(mode)
-			this.systemMessage = prepareApiSystemMessage(customPrompt)
-			this.#assembledTools = [searchDocsTool, readDocsPageTool, ...this.apiTools]
-			this.helpers = {}
 		} else if (mode === AIMode.GLOBAL) {
 			this.configureGlobalMode()
 			void this.refreshGlobalIdentity()
@@ -3577,55 +3513,6 @@ export class AIChatManager implements ChatViewHost {
 	}
 
 	canApplyCode = $derived(this.allowedModes.script && this.mode === AIMode.SCRIPT)
-
-	private changeModeTool = {
-		def: {
-			type: 'function' as const,
-			function: {
-				name: 'change_mode',
-				description:
-					'Change the AI mode to the one specified. Script mode is used to create scripts. Flow mode is used to create flows.' +
-					' Global mode is used to inspect workspace scripts and flows and create draft changes.' +
-					' Navigator mode is used to navigate the application and help the user find what they are looking for. API mode is used to make API calls to the Windmill backend.',
-				parameters: {
-					type: 'object',
-					properties: {
-						mode: {
-							type: 'string',
-							description: 'The mode to change to',
-							enum: ['script', 'flow', 'global', 'navigator', 'API']
-						},
-						pendingPrompt: {
-							type: 'string',
-							description:
-								"A prompt for the new mode that fulfills the user request. It is put in the user's message box as a draft for them to review and send; it is not sent.",
-							default: ''
-						}
-					},
-					required: ['mode']
-				}
-			}
-		},
-		fn: async ({ args, toolId, toolCallbacks }) => {
-			if (!isAIMode(args.mode)) {
-				throw new Error(`AI mode "${args.mode}" is not enabled`)
-			}
-			toolCallbacks.setToolStatus(toolId, { content: 'Switching to ' + args.mode + ' mode...' })
-			this.changeMode(args.mode, undefined, {
-				closeScriptSettings: true
-			})
-			toolCallbacks.setToolStatus(toolId, { content: 'Switched to ' + args.mode + ' mode' })
-			// The model wrote this prompt, so it is the user's to send: a draft, never a user turn.
-			const draft = typeof args.pendingPrompt === 'string' ? args.pendingPrompt.trim() : ''
-			if (!draft) return 'Mode changed to ' + args.mode
-			this.restoreToInput(draft)
-			return (
-				'Mode changed to ' +
-				args.mode +
-				". Your prompt is in the user's message box as a draft; it was not sent. End your turn and tell the user to review and send it."
-			)
-		}
-	}
 
 	askAi = (
 		prompt: string,
@@ -3932,8 +3819,8 @@ export class AIChatManager implements ChatViewHost {
 		const onReasoningSummaryUnavailable = () => this.notifyReasoningSummaryUnavailable()
 		try {
 			// Use JS getters so runChatLoop re-reads tools/helpers/systemMessage/modelProvider
-			// on each iteration. This is critical for changeModeTool (Navigator → Script/Flow)
-			// which reassigns #assembledTools, this.helpers, this.systemMessage mid-loop.
+			// on each iteration: a pipeline editor mounting mid-turn reassigns #assembledTools,
+			// this.helpers and this.systemMessage.
 			const self = this
 			// Pinned for the whole turn, like the `workspace` the loop routes through:
 			// the global chat's operating workspace follows workspaceStore, so a switch
@@ -3998,36 +3885,6 @@ export class AIChatManager implements ChatViewHost {
 				},
 				onWebSearchUnavailable,
 				onReasoningSummaryUnavailable,
-				getPendingUserMessage: () => {
-					const pendingPrompt = this.pendingPrompt
-					if (!pendingPrompt) return undefined
-					this.pendingPrompt = ''
-					if (this.mode === AIMode.SCRIPT) {
-						return prepareScriptUserMessage(pendingPrompt, this.contextManager.getSelectedContext())
-					} else if (this.mode === AIMode.FLOW) {
-						return prepareFlowUserMessage(
-							pendingPrompt,
-							this.flowAiChatHelpers!.getFlowAndSelectedId(),
-							[],
-							this.flowAiChatHelpers!.inlineScriptSession,
-							{ flowInputsLocked: !this.flowAiChatHelpers!.canEditFlowInputs() }
-						)
-					} else if (this.mode === AIMode.NAVIGATOR) {
-						return prepareNavigatorUserMessage(pendingPrompt)
-					} else if (this.mode === AIMode.GLOBAL) {
-						return prepareGlobalUserMessage(
-							pendingPrompt,
-							this.contextManager.getSelectedContext(),
-							{
-								workspace: this.operatingWorkspace,
-								activePreview: this.activePreviewResolver?.(),
-								activeEditor: this.activeEditorResolver?.(),
-								resourceTypeSync: this.resourceTypeSync
-							}
-						)
-					}
-					return undefined
-				},
 				onUsage: (usage, modelProvider) => {
 					// Accounting must never take a turn down with it.
 					try {
@@ -4128,14 +3985,8 @@ export class AIChatManager implements ChatViewHost {
 					this.flowAiChatHelpers!.inlineScriptSession,
 					{ flowInputsLocked: !this.flowAiChatHelpers!.canEditFlowInputs() }
 				)
-			case AIMode.NAVIGATOR:
-				return prepareNavigatorUserMessage(text)
-			case AIMode.ASK:
-				return prepareAskUserMessage(text)
 			case AIMode.SCRIPT:
 				return prepareScriptUserMessage(text, context)
-			case AIMode.API:
-				return prepareApiUserMessage(text)
 			case AIMode.GLOBAL:
 				return prepareGlobalUserMessage(text, context, {
 					workspace: this.operatingWorkspace,
@@ -4344,7 +4195,7 @@ export class AIChatManager implements ChatViewHost {
 		// releases the right key.
 		let reservationKey = options.resendReservationKey
 		const requestedMode = options.mode ?? this.mode
-		this.changeMode(requestedMode, undefined, {
+		this.changeMode(requestedMode, {
 			lang: options.lang,
 			isPreprocessor: options.isPreprocessor
 		})
@@ -5060,10 +4911,6 @@ export class AIChatManager implements ChatViewHost {
 						return images
 					}
 				}
-			}
-
-			if (this.mode === AIMode.API && this.apiTools.length === 0) {
-				await this.loadApiTools()
 			}
 
 			const result = await this.chatRequest({

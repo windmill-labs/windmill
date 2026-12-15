@@ -1475,27 +1475,19 @@ export const instanceSettingsNavigationGroups = [
 		items: [
 			{
 				id: 'users',
-				label: 'Users',
-				aiId: 'instance-settings-users',
-				aiDescription: 'Instance users settings'
+				label: 'Users'
 			},
 			{
 				id: 'general',
-				label: 'General',
-				aiId: 'instance-settings-general',
-				aiDescription: 'Instance general settings'
+				label: 'General'
 			},
 			{
 				id: 'jobs',
-				label: 'Jobs',
-				aiId: 'instance-settings-jobs',
-				aiDescription: 'Instance jobs settings'
+				label: 'Jobs'
 			},
 			{
 				id: 'workspace_roles',
 				label: 'Workspace roles',
-				aiId: 'instance-settings-workspace-roles',
-				aiDescription: 'Roles workspace members can hold and their capabilities',
 				isEE: true
 			}
 		]
@@ -1505,42 +1497,29 @@ export const instanceSettingsNavigationGroups = [
 		items: [
 			{
 				id: 'sso',
-				label: 'SSO',
-				aiId: 'instance-settings-sso',
-				aiDescription: 'Instance SSO settings'
+				label: 'SSO'
 			},
 			{
 				id: 'oauth',
-				label: 'OAuth',
-				aiId: 'instance-settings-oauth',
-				aiDescription: 'Instance OAuth settings'
+				label: 'OAuth'
 			},
 			{
 				id: 'scim_saml',
 				label: 'SCIM/SAML',
-				aiId: 'instance-settings-scim-saml',
-				aiDescription: 'Instance SCIM/SAML settings',
 				isEE: true
 			},
 			{
 				id: 'client_ip',
-				label: 'Client IP',
-				aiId: 'instance-settings-client-ip',
-				aiDescription:
-					'Which proxies are trusted to report the client address recorded in audit logs and used by login rate limits and token IP allowlists'
+				label: 'Client IP'
 			},
 			{
 				id: 'agent_workers',
 				label: 'Agent workers',
-				aiId: 'instance-settings-agent-workers',
-				aiDescription: 'Workload identity issuers agent workers can authenticate with',
 				isEE: true
 			},
 			{
 				id: 'oidc_signing',
 				label: 'OIDC signing',
-				aiId: 'instance-settings-oidc-signing',
-				aiDescription: 'Keys that sign and verify the OIDC tokens Windmill issues',
 				isEE: true
 			}
 		]
@@ -1550,29 +1529,20 @@ export const instanceSettingsNavigationGroups = [
 		items: [
 			{
 				id: 'smtp',
-				label: 'SMTP',
-				aiId: 'instance-settings-smtp',
-				aiDescription: 'Instance SMTP settings'
+				label: 'SMTP'
 			},
 			{
 				id: 'registries',
-				label: 'Registries',
-				aiId: 'instance-settings-registries',
-				aiDescription: 'Instance registries settings'
+				label: 'Registries'
 			},
 			{
 				id: 'object_storage',
 				label: 'Object Storage',
-				aiId: 'instance-settings-object-storage',
-				aiDescription: 'Instance object storage settings',
 				isEE: true
 			},
 			{
 				id: 'managed_postgres',
 				label: 'Managed Postgres',
-				aiId: 'instance-settings-managed-postgres',
-				aiDescription:
-					'Postgres substrates Windmill administers for data tables and Ducklake catalogs: its own database and an external cluster',
 				isEE: true
 			}
 		]
@@ -1583,41 +1553,29 @@ export const instanceSettingsNavigationGroups = [
 			{
 				id: 'alerts',
 				label: 'Alerts',
-				aiId: 'instance-settings-alerts',
-				aiDescription: 'Instance alerts settings',
 				isEE: true
 			},
 			{
 				id: 'webhooks',
-				label: 'Webhooks',
-				aiId: 'instance-settings-webhooks',
-				aiDescription: 'Instance events webhook settings'
+				label: 'Webhooks'
 			},
 			{
 				id: 'otel_prom',
 				label: 'OTEL/Prometheus',
-				aiId: 'instance-settings-otel-prom',
-				aiDescription: 'Instance OTEL/Prometheus settings',
 				isEE: true
 			},
 			{
 				id: 'service_logs',
-				label: 'Service logs',
-				aiId: 'instance-settings-service-logs',
-				aiDescription: 'Service log retention settings'
+				label: 'Service logs'
 			},
 			{
 				id: 'indexer',
 				label: 'Indexer',
-				aiId: 'instance-settings-indexer',
-				aiDescription: 'Instance indexer settings',
 				isEE: true
 			},
 			{
 				id: 'db_health',
-				label: 'DB Health',
-				aiId: 'instance-settings-db-health',
-				aiDescription: 'Database health diagnostics and performance insights'
+				label: 'DB Health'
 			}
 		]
 	},
@@ -1626,9 +1584,7 @@ export const instanceSettingsNavigationGroups = [
 		items: [
 			{
 				id: 'ai',
-				label: 'AI',
-				aiId: 'instance-settings-ai',
-				aiDescription: 'Instance AI settings (providers, models, prompts)'
+				label: 'AI'
 			}
 		]
 	},
@@ -1638,40 +1594,28 @@ export const instanceSettingsNavigationGroups = [
 			{
 				id: 'github_enterprise_app',
 				label: 'GitHub App',
-				aiId: 'instance-settings-github-enterprise-app',
-				aiDescription: 'Self-managed GitHub App for git sync',
 				isEE: true
 			},
 			{
 				id: 'private_hub',
 				label: 'Private Hub',
-				aiId: 'instance-settings-private-hub',
-				aiDescription: 'Instance private hub settings',
 				isEE: true
 			},
 			{
 				id: 'telemetry',
-				label: 'Telemetry',
-				aiId: 'instance-settings-telemetry',
-				aiDescription: 'Instance telemetry settings'
+				label: 'Telemetry'
 			},
 			{
 				id: 'secret_storage',
-				label: 'Secret Storage',
-				aiId: 'instance-settings-secret-storage',
-				aiDescription: 'Instance secret storage settings'
+				label: 'Secret Storage'
 			},
 			{
 				id: 'websocket',
-				label: 'WebSocket',
-				aiId: 'instance-settings-websocket',
-				aiDescription: 'WebSocket connectivity test and URL override'
+				label: 'WebSocket'
 			},
 			{
 				id: 'lsp',
-				label: 'LSP',
-				aiId: 'instance-settings-lsp',
-				aiDescription: 'Language server protocol settings (ruff config, editor linting)'
+				label: 'LSP'
 			}
 		]
 	}

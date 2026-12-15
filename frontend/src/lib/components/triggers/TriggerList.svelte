@@ -1060,9 +1060,7 @@
 								icon: Plus,
 								onClick: () => editor?.openNew(false),
 								disabled: !!$triggerLock,
-								title: $triggerLock,
-								aiId: config.empty.aiId,
-								aiDescription: config.empty.aiDescription
+								title: $triggerLock
 							}
 						: undefined}
 				/>

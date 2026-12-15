@@ -1618,13 +1618,7 @@
 		bind:open={metadataOpen}
 		size={selectedTab === 'ui' || selectedTab === 'triggers' ? '1200px' : '800px'}
 	>
-		<DrawerContent
-			noPadding
-			title="Settings"
-			on:close={() => (metadataOpen = false)}
-			aiId="script-builder-settings"
-			aiDescription="Script builder settings"
-		>
+		<DrawerContent noPadding title="Settings" on:close={() => (metadataOpen = false)}>
 			{#snippet titleExtra()}
 				{#if customUi?.settingsPanel?.disableRuntime !== true}
 					<ActiveSettingChips
@@ -1640,30 +1634,15 @@
 			<div class="flex flex-col h-full">
 				<Tabs bind:selected={selectedTab} wrapperClass="flex-none w-full">
 					{#if customUi?.settingsPanel?.disableMetadata !== true}
-						<Tab
-							value="metadata"
-							aiId="script-builder-metadata"
-							aiDescription="Metadata settings"
-							label="Metadata"
-						/>
+						<Tab value="metadata" label="Metadata" />
 					{/if}
 					{#if customUi?.settingsPanel?.disableRuntime !== true}
-						<Tab
-							value="runtime"
-							aiId="script-builder-runtime"
-							aiDescription="Runtime settings"
-							label="Runtime"
-						>
+						<Tab value="runtime" label="Runtime">
 							{#snippet extra()}
 								<SettingIcons badges={runtimeBadges} />
 							{/snippet}
 						</Tab>
-						<Tab
-							value="permissions"
-							aiId="script-builder-permissions"
-							aiDescription="Permissions settings: run on behalf of, runs visibility, job token"
-							label="Permissions"
-						>
+						<Tab value="permissions" label="Permissions">
 							{#snippet extra()}
 								<SettingIcons badges={permissionBadges} />
 							{/snippet}
@@ -1673,12 +1652,7 @@
 					     (`dbt_arg_schema`), so anything refined here is overwritten by the
 					     next deploy. -->
 					{#if customUi?.settingsPanel?.disableGeneratedUi !== true && !isDbt}
-						<Tab
-							value="ui"
-							aiId="script-builder-ui"
-							aiDescription="Generated UI settings"
-							label="Generated UI"
-						>
+						<Tab value="ui" label="Generated UI">
 							{#snippet extra()}
 								<Tooltip
 									documentationLink="https://www.windmill.dev/docs/core_concepts/json_schema_and_parsing"
@@ -1690,12 +1664,7 @@
 						</Tab>
 					{/if}
 					{#if customUi?.settingsPanel?.disableTriggers !== true}
-						<Tab
-							value="triggers"
-							aiId="script-builder-triggers"
-							aiDescription="Triggers settings"
-							label="Triggers"
-						>
+						<Tab value="triggers" label="Triggers">
 							{#snippet extra()}
 								<Tooltip documentationLink="https://www.windmill.dev/docs/getting_started/triggers">
 									Configure how this script will be triggered.
@@ -1711,8 +1680,6 @@
 									<div class="flex flex-col gap-6">
 										<Label label="Summary">
 											<MetadataGen
-												aiId="create-script-summary-input"
-												aiDescription="Summary / Title of the new script"
 												bind:content={script.summary}
 												code={script.content}
 												promptConfigName="summary"
@@ -1795,8 +1762,6 @@
 														disablePopup={!enterpriseLangs.includes(lang) || !!$enterpriseLicense}
 													>
 														<Button
-															aiId={`create-script-language-button-${lang}`}
-															aiDescription={`Choose ${lang} as the language of the script`}
 															unifiedSize="lg"
 															variant="default"
 															selected={isPicked}
@@ -2268,9 +2233,6 @@
 			{#snippet settingsButton()}
 				{#if customUi?.topBar?.settings != false}
 					<Button
-						aiId="script-builder-settings"
-						aiNavigation
-						aiDescription="Script builder settings to configure metadata, runtime, triggers, and generated UI."
 						variant="default"
 						unifiedSize={headerBtnSize}
 						on:click={() => (metadataOpen = true)}

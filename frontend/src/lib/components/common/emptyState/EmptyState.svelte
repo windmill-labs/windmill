@@ -23,10 +23,6 @@
 			/** Hover text on the button, not the heading above. Pass the reason whenever `disabled`
 			 *  comes from a permission — on an empty surface this button is the only thing to read. */
 			title?: string
-			aiId?: string
-			aiDescription?: string
-			/** The click only opens an editor or a drawer: see `Button`'s `aiNavigation`. */
-			aiNavigation?: boolean
 		}
 		children?: Snippet
 	}
@@ -57,9 +53,6 @@
 			title={action.title}
 			startIcon={action.icon ? { icon: action.icon } : undefined}
 			onClick={action.onClick}
-			aiId={action.aiId}
-			aiDescription={action.aiDescription}
-			aiNavigation={action.aiNavigation}
 		>
 			{action.label}
 		</Button>

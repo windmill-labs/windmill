@@ -2,13 +2,10 @@
 	import type { TabsContext } from '$lib/components/apps/editor/settingsPanel/inputEditor/tabs.svelte'
 	import { createEventDispatcher, getContext } from 'svelte'
 	import { twMerge } from 'tailwind-merge'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 
 	const dispatch = createEventDispatcher<{ onpointerdown: any }>()
 
 	interface Props {
-		aiId?: string | undefined
-		aiDescription?: string | undefined
 		value: string
 		label?: string
 		icon?: any | undefined
@@ -29,8 +26,6 @@
 	}
 
 	let {
-		aiId = undefined,
-		aiDescription = undefined,
 		value,
 		label,
 		icon = undefined,
@@ -64,18 +59,6 @@
 </script>
 
 <button
-	use:triggerableByAI={{
-		id: aiId,
-		description: aiDescription,
-		navigation: true,
-		callback: () => {
-			if (hashNavigation) {
-				window.location.hash = value
-			} else {
-				update(value)
-			}
-		}
-	}}
 	class={twMerge(
 		'border-b-2 border-border-light py-1 cursor-pointer transition-all z-10 ease-linear text-primary font-normal text-xs',
 		isSelected

@@ -309,10 +309,7 @@
 							icon: Plus,
 							onClick: () => editor?.openNew(),
 							disabled: !!$triggerLock || !canDirectDeploy,
-							title: $triggerLock,
-							aiId: 'native-triggers-empty-add',
-							aiNavigation: true,
-							aiDescription: 'Add integration trigger'
+							title: $triggerLock
 						}}
 					/>
 				{:else if items?.length}
