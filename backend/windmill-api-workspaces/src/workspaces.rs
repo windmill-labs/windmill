@@ -311,6 +311,9 @@ pub struct WorkspaceSettings {
     pub slack_oauth_client_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slack_oauth_client_secret: Option<String>,
+    /// Why the Slack connection was removed, until Slack is connected again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slack_connection_notice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub customer_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1217,6 +1220,7 @@ async fn get_settings(
             slack_email::text AS "slack_email!",
             slack_oauth_client_id,
             slack_oauth_client_secret,
+            slack_connection_notice,
             customer_id,
             plan,
             webhook,
@@ -1694,22 +1698,31 @@ async fn edit_slack_command(
     Json(es): Json<EditCommandScript>,
 ) -> Result<String> {
     require_admin(authed.is_admin, &authed.username)?;
+    if es.slack_command_script.is_some() {
+        windmill_common::slack_binding::confirm_binding(&db, &w_id).await?;
+    }
     let mut tx = db.begin().await?;
 
     if es.slack_command_script.is_some() {
+        // One command script per Slack app in a team, as each app has its own command. A
+        // connection Slack has not confirmed yet takes no slot from a confirmed one.
         let exists_slack_command_with_team_id = sqlx::query_scalar!(
             r#"
                 SELECT EXISTS (SELECT 1
-                FROM workspace_settings
-                WHERE workspace_id <> $1
-                    AND slack_command_script IS NOT NULL
-                    AND slack_team_id IS NOT NULL
-                    AND slack_team_id = (SELECT slack_team_id FROM workspace_settings WHERE workspace_id = $1))
+                FROM workspace_settings o, workspace_settings me
+                WHERE me.workspace_id = $1
+                    AND o.workspace_id <> $1
+                    AND o.slack_command_script IS NOT NULL
+                    AND o.slack_team_id = me.slack_team_id
+                    AND (o.slack_app_id = me.slack_app_id
+                        OR (o.slack_app_id IS NOT NULL AND me.slack_app_id IS NULL)
+                        OR (o.slack_app_id IS NULL AND me.slack_app_id IS NULL)))
             "#,
             &w_id
         )
         .fetch_one(&mut *tx)
-        .await?.unwrap_or(false);
+        .await?
+        .unwrap_or(false);
 
         if exists_slack_command_with_team_id {
             return Err(Error::BadRequest(
@@ -4608,7 +4621,9 @@ async fn import_pg_database(
         &schema_only_tables,
     )
     .await?;
-    let dump = extensions.dump(&db, &source_pg, schema_only, no_acl).await?;
+    let dump = extensions
+        .dump(&db, &source_pg, schema_only, no_acl)
+        .await?;
     let applied = match migrations_lock {
         Some(client) => Some(crate::datatable_migrations::read_applied_migrations(&client).await?),
         None => None,
@@ -6464,7 +6479,9 @@ fn check_default_app_path(path: &str) -> Result<()> {
     let segments: Vec<&str> = path.split('/').collect();
     let valid = segments.len() >= 3
         && matches!(segments[0], "u" | "f" | "g")
-        && segments.iter().all(|s| !s.is_empty() && *s != "." && *s != "..")
+        && segments
+            .iter()
+            .all(|s| !s.is_empty() && *s != "." && *s != "..")
         && !path
             .chars()
             .any(|c| matches!(c, '?' | '#' | '%' | '\\') || c.is_control());
@@ -10344,10 +10361,7 @@ async fn apply_forked_datatable(
     )
     .bind(forked_w_id)
     .bind(&fdt.name)
-    .bind(
-        (!copy.schema_only_tables.is_empty())
-            .then(|| serde_json::json!(copy.schema_only_tables)),
-    )
+    .bind((!copy.schema_only_tables.is_empty()).then(|| serde_json::json!(copy.schema_only_tables)))
     .execute(&mut **tx)
     .await?;
 
@@ -11662,7 +11676,11 @@ async fn write_workspace_fork(
         let started = start_post_fork_script(&db, &authed, &forked_id, &runnable).await;
         windmill_common::feature_usage::log_feature_usage(
             "post_fork_script",
-            if started.is_ok() { "started" } else { "skipped" },
+            if started.is_ok() {
+                "started"
+            } else {
+                "skipped"
+            },
             match (&started, runnable.is_flow()) {
                 (Err(_), _) => "start_failed",
                 (Ok(_), true) => "flow",

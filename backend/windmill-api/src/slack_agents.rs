@@ -173,10 +173,16 @@ fn signature_rejected<T>() -> Result<T> {
 /// of the app it is connected through (see [`workspace_verified`]). For a team no workspace is
 /// connected to, only the instance's secret applies. An error when the request can reach no
 /// workspace.
+///
+/// A secret shared by several apps' workspaces (the instance's, or `SLACK_SIGNING_SECRET` behind a
+/// workspace app with no secret of its own) does not tell which app sent the request: such a
+/// workspace is reachable only by requests from `api_app_id`, the app Slack reported for its bot
+/// token.
 #[cfg(feature = "oauth2")]
 pub async fn verify_slack_request(
     db: &DB,
     team_id: &str,
+    api_app_id: Option<&str>,
     sig: &str,
     ts: &str,
     body: &str,
@@ -186,20 +192,27 @@ pub async fn verify_slack_request(
 
     let workspaces = sqlx::query!(
         "SELECT workspace_id, slack_oauth_client_id IS NOT NULL AS \"own_app!\",
-                slack_signing_secret
+                slack_signing_secret, slack_app_id
          FROM workspace_settings WHERE slack_team_id = $1",
         team_id
     )
     .fetch_all(db)
     .await?;
-    if workspaces.is_empty() {
-        return match instance_verified {
-            Some(false) => signature_rejected(),
-            _ => Ok(SlackRequest::default()),
-        };
-    }
     let mut req = SlackRequest::default();
+    let mut connected = false;
     for w in workspaces {
+        if !(w.own_app && w.slack_signing_secret.is_some()) {
+            let app_id = match w.slack_app_id {
+                Some(app_id) => Some(app_id),
+                None => {
+                    windmill_common::slack_binding::confirm_binding(db, &w.workspace_id).await?
+                }
+            };
+            if app_id.is_none() || app_id.as_deref() != api_app_id {
+                continue;
+            }
+        }
+        connected = true;
         let verified = workspace_verified(
             w.own_app,
             w.slack_signing_secret,
@@ -212,6 +225,12 @@ pub async fn verify_slack_request(
         if verified == Some(true) {
             req.verified.push(w.workspace_id);
         }
+    }
+    if !connected {
+        return match instance_verified {
+            Some(false) => signature_rejected(),
+            _ => Ok(SlackRequest::default()),
+        };
     }
     if req.reachable.is_empty() {
         return signature_rejected();
@@ -385,7 +404,7 @@ async fn bot_identity(db: &DB, w_id: &str) -> Option<(String, Vec<String>)> {
     let token = bot_token(db, w_id).await.ok()?;
     let call = async {
         let res = HTTP_CLIENT
-            .post("https://slack.com/api/auth.test")
+            .post(windmill_common::slack_binding::slack_api_url("auth.test"))
             .bearer_auth(&token)
             .send()
             .await
@@ -601,7 +620,7 @@ async fn slack_call(
     form: &[(&str, String)],
 ) -> anyhow::Result<serde_json::Value> {
     let res: serde_json::Value = HTTP_CLIENT
-        .post(format!("https://slack.com/api/{method}"))
+        .post(windmill_common::slack_binding::slack_api_url(method))
         .bearer_auth(token)
         .form(form)
         .send()
@@ -1293,5 +1312,33 @@ mod tests {
         assert_eq!(split_agent_name("+helper"), (Some("helper"), ""));
         assert_eq!(split_agent_name("what is +x"), (None, "what is +x"));
         assert_eq!(split_agent_name("+ spaced"), (None, "+ spaced"));
+    }
+
+    #[cfg(feature = "oauth2")]
+    #[sqlx::test(migrations = "../migrations")]
+    async fn slack_request_reaches_only_its_apps_workspaces(
+        db: crate::db::DB,
+    ) -> anyhow::Result<()> {
+        sqlx::raw_sql(
+            "INSERT INTO workspace (id, name, owner) VALUES ('w-one', 'w-one', 'o'), ('w-two', 'w-two', 'o');
+             INSERT INTO workspace_settings (workspace_id, slack_team_id, slack_app_id)
+             VALUES ('w-one', 'T1', 'AONE'), ('w-two', 'T1', 'ATWO')",
+        )
+        .execute(&db)
+        .await?;
+        let ts = chrono::Utc::now().timestamp().to_string();
+        let reach = |app: Option<&'static str>| {
+            let (db, ts) = (db.clone(), ts.clone());
+            async move {
+                super::verify_slack_request(&db, "T1", app, "v0=0", &ts, "body")
+                    .await
+                    .map(|r| r.reachable)
+            }
+        };
+        assert_eq!(reach(Some("AONE")).await?, vec!["w-one".to_string()]);
+        assert_eq!(reach(Some("ATWO")).await?, vec!["w-two".to_string()]);
+        assert!(reach(Some("ATHREE")).await?.is_empty());
+        assert!(reach(None).await?.is_empty());
+        Ok(())
     }
 }
