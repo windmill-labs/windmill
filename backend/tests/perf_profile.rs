@@ -539,6 +539,14 @@ async fn insert_flow(db: &Pool<Postgres>, path: &str, version: i64, value: serde
     .execute(db)
     .await
     .unwrap();
+    // A deployed flow's dependency job writes its lite row. Without one, every flow transition
+    // misses the lite fetch (misses are not cached) and pays a query production does not.
+    sqlx::query("INSERT INTO flow_version_lite (id, value) VALUES ($1, $2)")
+        .bind(version)
+        .bind(&value)
+        .execute(db)
+        .await
+        .unwrap();
 }
 
 fn flow_payload(path: &str, version: i64) -> JobPayload {
@@ -598,4 +606,22 @@ async fn perf_flow_bash(db: Pool<Postgres>) {
     let value = json!({"modules": [step("a"), step("b"), step("c")]});
     insert_flow(&db, "f/perf/bashflow", 910002, value).await;
     profile_workload(db, "flow_bash", || flow_payload("f/perf/bashflow", 910002)).await;
+}
+
+#[sqlx::test(fixtures("base"))]
+#[ignore = "profiling harness, see docs/perf-profiling.md"]
+async fn perf_flow_parallel_loop(db: Pool<Postgres>) {
+    let iterations: Vec<i32> = (0..20).collect();
+    let value = json!({"modules": [{"id": "a", "value": {
+        "type": "forloopflow",
+        "iterator": {"type": "static", "value": iterations},
+        "skip_failures": false,
+        "parallel": true,
+        "modules": [{"id": "b", "value": {"type": "identity"}}],
+    }}]});
+    insert_flow(&db, "f/perf/parallel_loop", 910003, value).await;
+    profile_workload(db, "flow_parallel_loop", || {
+        flow_payload("f/perf/parallel_loop", 910003)
+    })
+    .await;
 }
