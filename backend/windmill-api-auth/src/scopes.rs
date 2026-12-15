@@ -1220,25 +1220,31 @@ pub fn flow_run_read_route_job(route_path: &str, http_method: &str) -> Option<uu
 /// job's runtime routes. Anything else it could write would outlive or widen the limit: a
 /// schedule, trigger or `ai_agent` resource that later runs as its user, a script, flow or app,
 /// a folder's or group's members, an OIDC token.
-const READ_SCOPED_WRITE_DOMAINS: [ScopeDomain; 3] =
-    [ScopeDomain::Jobs, ScopeDomain::JobHelpers, ScopeDomain::AI];
+const READ_SCOPED_WRITE_DOMAINS: [ScopeDomain; 2] = [ScopeDomain::Jobs, ScopeDomain::JobHelpers];
 
-/// Refuses a write route outside [`READ_SCOPED_WRITE_DOMAINS`] to a token with a read scope.
+/// Refuses a write route outside [`READ_SCOPED_WRITE_DOMAINS`] to a token with a read scope, and
+/// every `ai` route: the AI proxy resolves an AI resource's `$var:` credentials by RLS alone and
+/// sends them to the resource's `base_url`, which an in-scope resource can point anywhere.
 pub fn check_read_scope_for_route(
     read_scope: Option<&[String]>,
     route_path: &str,
     http_method: &str,
 ) -> Result<()> {
-    if read_scope.is_none()
-        || map_http_method_to_action(http_method, route_path) != ScopeAction::Write
-    {
+    if read_scope.is_none() {
         return Ok(());
     }
-    match extract_domain_from_route(route_path) {
-        Ok((domain, _, _)) if READ_SCOPED_WRITE_DOMAINS.contains(&domain) => Ok(()),
-        _ => Err(Error::PermissionDenied(format!(
-            "This job runs another user's code with your identity, so it cannot write {route_path}"
-        ))),
+    let domain = extract_domain_from_route(route_path).ok().map(|(d, _, _)| d);
+    let allowed = match domain {
+        Some(ScopeDomain::AI) => false,
+        Some(d) if READ_SCOPED_WRITE_DOMAINS.contains(&d) => true,
+        _ => map_http_method_to_action(http_method, route_path) != ScopeAction::Write,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(Error::PermissionDenied(format!(
+            "This job runs another user's code with your identity, so it cannot reach {route_path}"
+        )))
     }
 }
 

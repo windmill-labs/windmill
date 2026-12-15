@@ -1084,6 +1084,10 @@ async fn dynamic_select_reaches_only_its_folder_and_passed_items(
     .send()
     .await?;
     assert_eq!(minted.status(), 403, "{}", minted.text().await?);
+    // The AI proxy would resolve an AI resource's credentials by RLS alone.
+    let resp = authed(client().get(format!("{ws}/ai/proxy/models")), &token).send().await?;
+    assert_eq!(resp.status(), 403);
+    assert!(resp.text().await?.contains("cannot reach"));
     // A schedule or an agent resource would later run as the viewer, past the limit.
     for (route, body) in [
         ("schedules/create", json!({ "path": "u/test-user/dyn_sched",
