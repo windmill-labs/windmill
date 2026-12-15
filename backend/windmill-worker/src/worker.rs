@@ -5558,6 +5558,7 @@ async fn handle_queued_job_inner(
                 // A freshly pulled flow job is being executed by a live worker; the prior
                 // step (if any) completed normally.
                 StepFailureKind::Normal,
+                None,
             ))
             .warn_after_seconds(10)
             .await?;
