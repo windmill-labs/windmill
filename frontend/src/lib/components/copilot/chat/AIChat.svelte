@@ -1,13 +1,11 @@
 <script lang="ts">
 	import AIChatDisplay from './AIChatDisplay.svelte'
 	import { untrack } from 'svelte'
-	import { type ScriptLang } from '$lib/gen'
 	import { aiUserDisabled, dbSchemas, userStore, workspaceStore } from '$lib/stores'
 	import { AIMode } from './AIChatManager.svelte'
 	import { getAiChatManager } from './aiChatManagerContext'
 
 	const aiChatManager = getAiChatManager()
-	import { SUPPORTED_CHAT_SCRIPT_LANGUAGES } from './script/core'
 	import type { ComposerSelection } from './composerBox'
 	import { overlayHostActive } from '$lib/components/common/overlayHost.svelte'
 
@@ -66,14 +64,7 @@
 	// Another tab is running a turn on this session: transcript stays readable,
 	// composer locks, and the chat re-reads the shared record when the turn ends.
 	const runHeldElsewhere = $derived(aiChatManager.runHeldElsewhere)
-	const disabled = $derived(
-		forceDisabled ||
-			runHeldElsewhere ||
-			!hasCopilot ||
-			(aiChatManager.mode === AIMode.SCRIPT &&
-				aiChatManager.scriptEditorOptions?.lang &&
-				!SUPPORTED_CHAT_SCRIPT_LANGUAGES.includes(aiChatManager.scriptEditorOptions.lang))
-	)
+	const disabled = $derived(forceDisabled || runHeldElsewhere || !hasCopilot)
 	// A spent free grant is not an unconfigured workspace: AIChatDisplay already shows an
 	// in-thread banner naming the real cause and linking to the key settings, so the generic
 	// "enable Windmill AI" line would both duplicate it and misstate why the chat is off.
@@ -97,21 +88,13 @@
 								: isAdmin
 									? 'Enable Windmill AI in your [workspace settings](/workspace_settings?tab=ai) to use this chat, or hide AI sessions there'
 									: 'Ask an admin to enable Windmill AI in this workspace to use this chat'
-						: aiChatManager.mode === AIMode.SCRIPT &&
-							  aiChatManager.scriptEditorOptions?.lang &&
-							  !SUPPORTED_CHAT_SCRIPT_LANGUAGES.includes(aiChatManager.scriptEditorOptions.lang)
-							? `Windmill AI does not support the ${aiChatManager.scriptEditorOptions.lang} language yet.`
-							: ''
+						: ''
 	)
 
 	export async function sendRequest(
 		options: {
-			removeDiff?: boolean
-			addBackCode?: boolean
 			instructions?: string
 			mode?: AIMode
-			lang?: ScriptLang | 'bunnative'
-			isPreprocessor?: boolean
 		} = {}
 	) {
 		aiChatManager.sendRequest(options)
@@ -207,12 +190,6 @@
 	loadPastChat={(id) => {
 		aiChatManager.loadPastChat(id)
 	}}
-	askAi={aiChatManager.askAi}
-	hasDiff={aiChatManager.scriptEditorOptions &&
-		!!aiChatManager.scriptEditorOptions.lastDeployedCode &&
-		aiChatManager.scriptEditorOptions.lastDeployedCode !==
-			aiChatManager.scriptEditorOptions.getCode()}
-	diffMode={aiChatManager.scriptEditorOptions?.diffMode ?? false}
 	{disabled}
 	{disabledMessage}
 	{hideHeader}

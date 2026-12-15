@@ -86,37 +86,6 @@ import { mcpUnavailableMessage } from './global/mcpUnavailable'
 import { isAgentStream } from '../../aiAgentResult'
 import { hubPicksIn, sentAllowed, type HubPicks } from '$lib/hubPicks'
 
-// Prettify function for code arguments - extracts and formats code from JSON
-function prettifyCodeArguments(content: string): string {
-	let codeContent = content
-
-	// If it's a JSON string, try to extract the code property
-	if (typeof content === 'string' && content.trim().startsWith('{')) {
-		try {
-			const parsed = JSON.parse(content)
-			if (parsed.code) {
-				codeContent = parsed.code
-			}
-		} catch {
-			// If JSON is incomplete during streaming, try to extract manually
-			// Remove leading { "code": " or {"code":"
-			codeContent = content.replace(/^\{\s*"code"\s*:\s*"/, '')
-			// Remove trailing } if it exists
-			codeContent = codeContent.replace(/"\s*}\s*$/, '')
-		}
-	}
-
-	// Convert escaped newlines to actual newlines
-	codeContent = codeContent.replace(/\\n/g, '\n')
-
-	// Convert other common escape sequences
-	codeContent = codeContent.replace(/\\t/g, '\t')
-	codeContent = codeContent.replace(/\\"/g, '"')
-	codeContent = codeContent.replace(/\\\\/g, '\\')
-
-	return codeContent
-}
-
 function decodeEscapedToolString(content: string): string {
 	return content
 		.replace(/\\n/g, '\n')
@@ -271,7 +240,6 @@ function prettifyModuleValue(content: string): string {
 
 // Map of tool names to their prettify functions
 export const TOOL_PRETTIFY_MAP: Record<string, (content: string) => string> = {
-	edit_code: prettifyCodeArguments,
 	set_module_code: prettifySetModuleCode,
 	patch_flow_json: prettifyPatchFlowJson,
 	patch_file: prettifyPatchFile,
