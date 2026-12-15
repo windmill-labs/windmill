@@ -112,6 +112,11 @@ debug = false
 [profile.dev.package.php-parser-rs]
 opt-level = 1
 
+# The parser limit tests bisect over sources of up to 8 MB with this crate's scanners; unoptimized
+# they took ~10 minutes of the backend test suite.
+[profile.dev.package.windmill-parser]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 debug = "line-tables-only"
