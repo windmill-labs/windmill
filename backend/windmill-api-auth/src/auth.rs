@@ -514,6 +514,7 @@ impl AuthCache {
                     allowed_ips: None,
                     admin_withheld: false,
                     super_admin_withheld: false,
+                    extra_scopes: None,
                 };
                 AUTH_CACHE.insert(
                     key,
@@ -564,6 +565,7 @@ impl AuthCache {
                             allowed_ips: None,
                             admin_withheld: claims.admin_withheld,
                             super_admin_withheld: claims.super_admin_withheld,
+                            extra_scopes: claims.extra_scopes,
                         };
                         // Fail closed: a `job_id` claim that does not parse must reject
                         // the token rather than resolve to `None`, which would clear the
@@ -738,6 +740,7 @@ impl AuthCache {
                                                 allowed_ips: None,
                                                 admin_withheld: false,
                                                 super_admin_withheld: false,
+                                                extra_scopes: None,
                                             })
                                         } else {
                                             tracing::warn!(
@@ -799,6 +802,7 @@ impl AuthCache {
                                                 allowed_ips: None,
                                                 admin_withheld: false,
                                                 super_admin_withheld: false,
+                                                extra_scopes: None,
                                             })
                                         } else {
                                             tracing::warn!(
@@ -925,6 +929,7 @@ impl AuthCache {
                                                 allowed_ips: None,
                                                 admin_withheld: false,
                                                 super_admin_withheld: false,
+                                                extra_scopes: None,
                                             })
                                         }
                                         None if super_admin => {
@@ -955,6 +960,7 @@ impl AuthCache {
                                                     allowed_ips: None,
                                                     admin_withheld: false,
                                                     super_admin_withheld: false,
+                                                    extra_scopes: None,
                                                 }),
                                                 Err(e) => {
                                                     tracing::error!(
@@ -998,6 +1004,7 @@ impl AuthCache {
                                                 allowed_ips: None,
                                                 admin_withheld: false,
                                                 super_admin_withheld: false,
+                                                extra_scopes: None,
                                             })
                                         }
                                         None => None,
@@ -1023,6 +1030,7 @@ impl AuthCache {
                                         allowed_ips: None,
                                         admin_withheld: false,
                                         super_admin_withheld: false,
+                                        extra_scopes: None,
                                     })
                                 }
                             }
@@ -1069,6 +1077,7 @@ impl AuthCache {
                         allowed_ips: None,
                         admin_withheld: false,
                         super_admin_withheld: false,
+                        extra_scopes: None,
                     };
                     Some(OptJobAuthed { authed, job_id: None })
                 } else {
@@ -1612,6 +1621,7 @@ fn no_auth_admin_authed() -> ApiAuthed {
         allowed_ips: None,
         admin_withheld: false,
         super_admin_withheld: false,
+        extra_scopes: None,
     }
 }
 
@@ -1782,6 +1792,7 @@ pub async fn check_route_layer(
         }
         crate::scopes::check_scopes_for_route(authed.scopes.as_deref(), path, method)?;
     }
+    crate::scopes::check_extra_scopes_for_route(authed.extra_scopes.as_deref(), path, method)?;
     if authed.read_only {
         // MCP transport runs over POST (streamable HTTP / SSE handshake),
         // so the middleware can't safely reject mutating methods on it —

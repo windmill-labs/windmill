@@ -9,7 +9,7 @@
 use std::mem::discriminant;
 
 use convert_case::{Boundary, Case, Casing};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod asset_parser;
@@ -35,7 +35,7 @@ pub fn s3_mode_extension(format: S3ModeFormat) -> &'static str {
     }
 }
 
-#[derive(Serialize, Debug, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Default)]
 pub struct MainArgSignature {
     pub star_args: bool,
     pub star_kwargs: bool,
@@ -48,8 +48,8 @@ pub struct MainArgSignature {
     pub supports_should_process: Option<bool>,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
-#[serde(rename_all(serialize = "lowercase"))]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
 pub struct ObjectProperty {
     pub key: String,
     pub typ: Box<Typ>,
@@ -61,7 +61,7 @@ impl ObjectProperty {
     }
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ObjectType {
     pub name: Option<String>,
     pub props: Option<Vec<ObjectProperty>>,
@@ -73,15 +73,15 @@ impl ObjectType {
     }
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
-#[serde(rename_all(serialize = "lowercase"))]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
 pub struct OneOfVariant {
     pub label: String,
     pub properties: Vec<ObjectProperty>,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Default)]
-#[serde(rename_all(serialize = "lowercase"))]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum Typ {
     Str(Option<Vec<String>>),
     Int,
@@ -102,7 +102,7 @@ pub enum Typ {
     Unknown,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Arg {
     pub name: String,
     pub otyp: Option<String>,

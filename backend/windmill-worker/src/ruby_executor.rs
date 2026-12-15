@@ -17,7 +17,6 @@ use windmill_common::{
     worker::{write_file, Connection, RubyAnnotations},
 };
 use windmill_parser::Arg;
-use windmill_parser_ruby::parse_ruby_signature;
 use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 
 use crate::{
@@ -291,11 +290,14 @@ Your Gemfile syntax will continue to work as-is."
         .into());
     }
 
-    let gemfile: String = windmill_parser_ruby::parse_ruby_requirements(&inner_content)?
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with('#'))
-        .join("\n");
+    let gemfile: String = windmill_parse_helper::ruby_requirements_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        &inner_content,
+    )?
+    .lines()
+    .map(str::trim)
+    .filter(|s| !s.is_empty() && !s.starts_with('#'))
+    .join("\n");
 
     if let Some(caps) = UNSUPPORTED_SOURCE_RE.captures(&gemfile) {
         if let (Some(src_m), Some(usr_m), Some(passwd_m)) =
@@ -988,7 +990,10 @@ mount {{
     Ok(())
 }
 fn wrap(inner_content: &str) -> Result<String, Error> {
-    let sig = parse_ruby_signature(inner_content)?;
+    let sig = windmill_parse_helper::ruby_signature_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        inner_content,
+    )?;
     let spread = sig
         .args
         .clone()

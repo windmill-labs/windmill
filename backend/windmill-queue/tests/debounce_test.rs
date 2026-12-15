@@ -3462,6 +3462,7 @@ mod debounce {
             visible_to_owner: false,
             permissioned_as_end_user_email: None,
             viewer_data_access: None,
+            confined: false,
             runnable_settings_handle: rs_handle,
             job_token_scopes: None,
             mcp_client: None,
@@ -3479,6 +3480,7 @@ mod debounce {
             permissioned_as_is_operator: None,
             permissioned_as_groups: None,
             permissioned_as_folders: None,
+            permissioned_as_extra_scopes: None,
         };
 
         let mut result = PulledJobResult {
@@ -3706,6 +3708,7 @@ mod debounce {
             visible_to_owner: false,
             permissioned_as_end_user_email: None,
             viewer_data_access: None,
+            confined: false,
             runnable_settings_handle: rs_handle,
             job_token_scopes: None,
             mcp_client: None,
@@ -3723,6 +3726,7 @@ mod debounce {
             permissioned_as_is_operator: None,
             permissioned_as_groups: None,
             permissioned_as_folders: None,
+            permissioned_as_extra_scopes: None,
         };
 
         PulledJobResult {

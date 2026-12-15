@@ -34,7 +34,6 @@
 	import AutonomyModePicker from './AutonomyModePicker.svelte'
 	import { availableAutonomyModeOptions, resolveAutonomyMode } from './autonomyModes'
 	import type { ContextElement } from './context'
-	import ChatQuickActions from './ChatQuickActions.svelte'
 	import ContextUsageIndicator from './ContextUsageIndicator.svelte'
 	import AIChatModelSettings from './AIChatModelSettings.svelte'
 	import ScrollFade from '$lib/components/ScrollFade.svelte'
@@ -108,14 +107,11 @@
 	let {
 		messages,
 		pastChats,
-		hasDiff,
-		diffMode = false, // todo: remove default
 		selectedContext = $bindable([]), // todo: remove default
 		availableContext = [], // todo: remove default
 		loadPastChat,
 		deletePastChat,
 		saveAndClear,
-		askAi = () => {}, // todo: remove default,
 		headerLeft,
 		headerRight,
 		disabled = false,
@@ -142,14 +138,11 @@
 	}: {
 		messages: DisplayMessage[]
 		pastChats: { id: string; title: string }[]
-		hasDiff?: boolean
-		diffMode: boolean
 		selectedContext: ContextElement[]
 		availableContext: ContextElement[]
 		loadPastChat: (id: string) => void
 		deletePastChat: (id: string) => void
 		saveAndClear: () => void
-		askAi?: (instructions: string, options?: { withCode?: boolean; withDiff?: boolean }) => void
 		headerLeft?: Snippet
 		headerRight?: Snippet
 		disabled?: boolean
@@ -483,13 +476,11 @@
 		(chatHost.loading && !chatHost.backgroundWait) || chatHost.runHeldElsewhere
 	)
 
-	// The manual `@` context-picker button. Shown in SCRIPT/FLOW (workspace items +
-	// code blocks) and APP (datatables, frontend files). Hidden in GLOBAL — there
+	// The manual `@` context-picker button. Shown in FLOW (workspace items + code
+	// blocks) and APP (datatables, frontend files). Hidden in GLOBAL — there
 	// `@`-context is still invoked inline by typing `@` in the input, so the button
-	// is redundant. NAVIGATOR/ASK/API don't take @-context at all.
-	const showContextPicker = $derived(
-		chatHost.mode === AIMode.SCRIPT || chatHost.mode === AIMode.FLOW || chatHost.mode === AIMode.APP
-	)
+	// is redundant.
+	const showContextPicker = $derived(chatHost.mode === AIMode.FLOW || chatHost.mode === AIMode.APP)
 
 	// Why attaching is off, when this chat takes attachments but cannot right now. The `+` is
 	// kept and disabled rather than dropped: the input is the composer's either way, so the
@@ -909,8 +900,7 @@
 				!!actingOn ||
 				attachmentsOffReason !== undefined ||
 				showContextPicker ||
-				showAutonomyModeSelector ||
-				(chatHost.mode === AIMode.SCRIPT && hasDiff))
+				showAutonomyModeSelector)
 	)
 </script>
 
@@ -1618,9 +1608,6 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 								{/if}
 								{#if chatHost.mode === AIMode.GLOBAL}
 									<WorkingInPicker ws={aiChatManager.operatingWorkspace ?? ''} />
-								{/if}
-								{#if chatHost.mode === AIMode.SCRIPT && hasDiff && !disabled}
-									<ChatQuickActions {askAi} {diffMode} />
 								{/if}
 							</div>
 						{/if}

@@ -1265,12 +1265,18 @@ async fn update_flow_history(
     let mut tx = user_db.begin(&authed).await?;
 
     // Fetch path and perform authorization check early
-    let path: Option<String> =
-        sqlx::query_scalar("SELECT path FROM flow_version WHERE workspace_id = $1 AND id = $2")
-            .bind(&w_id)
-            .bind(version)
-            .fetch_optional(&mut *tx)
-            .await?;
+    // `FOR UPDATE` makes row-level security apply the flow's update policies, so only a
+    // caller who can edit the flow can change its history.
+    let path: Option<String> = sqlx::query_scalar(
+        "SELECT fv.path FROM flow_version fv
+         JOIN flow f ON f.workspace_id = fv.workspace_id AND f.path = fv.path
+         WHERE fv.workspace_id = $1 AND fv.id = $2
+         FOR UPDATE OF f",
+    )
+    .bind(&w_id)
+    .bind(version)
+    .fetch_optional(&mut *tx)
+    .await?;
 
     let path = not_found_if_none(
         path,

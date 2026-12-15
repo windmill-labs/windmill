@@ -95,18 +95,19 @@ pub fn sanitize_untrusted_args(args: &mut HashMap<String, Box<RawValue>>) {
     }
 }
 
-pub fn get_has_preprocessor_from_content_and_lang(
+pub async fn get_has_preprocessor_from_content_and_lang(
     content: &str,
     language: &ScriptLang,
 ) -> error::Result<bool> {
+    let ctx = windmill_parse_helper::ParseCtx::NONE;
     let has_preprocessor = match language {
         ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => {
-            let args = windmill_parser_ts::parse_deno_signature(&content, true, true, None)?;
+            let args = windmill_parse_helper::ts_signature(&ctx, &content, true, true, None).await?;
             args.has_preprocessor.unwrap_or(false)
         }
         #[cfg(feature = "python")]
         ScriptLang::Python3 => {
-            let args = windmill_parser_py::parse_python_signature(&content, None, true)?;
+            let args = windmill_parse_helper::py_signature(&ctx, &content, None, true).await?;
             args.has_preprocessor.unwrap_or(false)
         }
         _ => false,
@@ -360,7 +361,8 @@ pub async fn script_path_to_payload<'e>(
             let has_preprocessor = get_has_preprocessor_from_content_and_lang(
                 &hub_script.content,
                 &hub_script.language,
-            )?;
+            )
+            .await?;
 
             (
                 JobPayload::ScriptHub {
@@ -824,6 +826,8 @@ pub struct RunInlinePreviewScriptFnParams {
     /// `job_perms.viewer_data_access` of the calling job: the code is the caller's own, so its
     /// data table connections are made the way the caller's are.
     pub viewer_data_access: bool,
+    /// The caller's token carries [`CONFINED_SCOPE`](crate::scopes::CONFINED_SCOPE).
+    pub confined: bool,
     pub base_internal_url: String,
     pub worker_name: String,
     pub conn: crate::worker::Connection,
@@ -850,6 +854,8 @@ pub struct RunInlineScriptFnParams {
     pub permissioned_as_email: String,
     /// The caller's recorded end user: `job_perms.end_user_email` of the calling job.
     pub end_user_email: Option<String>,
+    /// The caller's token carries [`CONFINED_SCOPE`](crate::scopes::CONFINED_SCOPE).
+    pub confined: bool,
     pub base_internal_url: String,
     pub worker_name: String,
     pub conn: crate::worker::Connection,

@@ -1164,6 +1164,8 @@ pub async fn do_postgresql(
                                     job.viewer_data_access.unwrap_or(false),
                                     job.permissioned_as_end_user_email.as_deref(),
                                 ),
+                                job_id: job.id,
+                                confined: job.confined,
                             },
                         )
                         .await?

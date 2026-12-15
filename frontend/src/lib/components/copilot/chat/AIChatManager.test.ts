@@ -2,8 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { writable } from 'svelte/store'
 import type { FlowAIChatHelpers } from './flow/core'
 import type { PipelineAIChatHelpers } from './pipeline/core'
-import type { CurrentEditor } from '$lib/components/flows/types'
-import type { ReviewChangesOpts } from './monaco-adapter'
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions.mjs'
 import type { DisplayMessage } from './shared'
 import type { AttachedImage } from './imageUtils'
@@ -984,11 +982,11 @@ describe('AIChatManager autonomy mode', () => {
 		vi.clearAllMocks()
 	})
 
-	it('accepts pending flow edits when auto-accept is enabled from script mode', async () => {
+	it('accepts pending flow edits when auto-accept is enabled', async () => {
 		const manager = new AIChatManager()
 		const acceptAllModuleActions = vi.fn()
 
-		manager.mode = AIMode.SCRIPT
+		manager.mode = AIMode.FLOW
 		manager.setFlowHelpers(
 			createFlowHelpers({
 				hasPendingChanges: () => true,
@@ -1005,7 +1003,7 @@ describe('AIChatManager autonomy mode', () => {
 		const manager = new AIChatManager()
 		const acceptAllModuleActions = vi.fn()
 
-		manager.mode = AIMode.SCRIPT
+		manager.mode = AIMode.FLOW
 		manager.setAutonomyMode(AIAutonomyMode.ACCEPT_EDIT)
 		manager.setFlowHelpers(
 			createFlowHelpers({
@@ -1015,48 +1013,6 @@ describe('AIChatManager autonomy mode', () => {
 		)
 
 		expect(acceptAllModuleActions).toHaveBeenCalledTimes(1)
-	})
-
-	it('waits for flow step editor review before resolving applyScriptEditorCode', async () => {
-		const manager = new AIChatManager()
-		let finishReview: (() => void) | undefined
-		const reviewPromise = new Promise<void>((resolve) => {
-			finishReview = resolve
-		})
-		const hideDiffMode = vi.fn()
-		const reviewAndApplyCode = vi.fn(() => reviewPromise)
-		const opts = { mode: 'apply' } satisfies ReviewChangesOpts
-
-		manager.listenForCurrentEditorChanges({
-			type: 'script',
-			stepId: 'step-a',
-			editor: {
-				reviewAndApplyCode,
-				getLintErrors: vi.fn()
-			},
-			showDiffMode: vi.fn(),
-			hideDiffMode,
-			diffMode: false,
-			lastDeployedCode: undefined
-		} as unknown as CurrentEditor)
-
-		let applied = false
-		const applyPromise = manager
-			.applyScriptEditorCode('export async function main() {}', opts)
-			.then(() => {
-				applied = true
-			})
-
-		await Promise.resolve()
-
-		expect(hideDiffMode).toHaveBeenCalledTimes(1)
-		expect(reviewAndApplyCode).toHaveBeenCalledWith('export async function main() {}', opts)
-		expect(applied).toBe(false)
-
-		finishReview?.()
-		await applyPromise
-
-		expect(applied).toBe(true)
 	})
 
 	it('does not pass the AI session id as a flow test conversation id in global mode', async () => {
@@ -1137,13 +1093,9 @@ describe('AIChatManager plan mode posture', () => {
 		const manager = sessionManager(AIAutonomyMode.ACCEPT_EDIT)
 		manager.setWorkMode(AIWorkMode.PLAN)
 		expect(manager.planModeActive).toBe(true)
-		// Without a configured model changeMode returns early on SCRIPT, and the case would pass
-		// against the very guard it is meant to pin.
-		mocks.getCurrentModel.mockReturnValue({ provider: 'openai', model: 'gpt-4o' })
-		mocks.tryGetCurrentModel.mockReturnValue({ provider: 'openai', model: 'gpt-4o' })
 		const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
 
-		manager.changeMode(AIMode.SCRIPT)
+		manager.changeMode(AIMode.FLOW)
 
 		expect(manager.mode).toBe(AIMode.GLOBAL)
 		expect(manager.planModeActive).toBe(true)
@@ -3009,15 +2961,15 @@ describe('AIChatManager queued messages', () => {
 	// The mode switcher stays live while a turn streams, so the restore is keyed
 	// to the mode the send was submitted in. Reading the mode at rollback time
 	// would strand the mention behind a `@` token that resolves to nothing.
-	it('restores a GLOBAL send’s @ mentions after a mid-turn switch to SCRIPT', async () => {
+	it('restores a GLOBAL send’s @ mentions after a mid-turn switch to FLOW', async () => {
 		const manager = createManager(createInputMock())
 		manager.mode = AIMode.GLOBAL
 		const cm = manager.contextManager
 		const mention = { type: 'workspace_script' as const, path: 'f/etl/sync', title: 'f/etl/sync' }
 		cm.setSelectedContext([])
 		mocks.runChatLoop.mockImplementationOnce(async ({ abortController }: any) => {
-			// The user navigates to a script editor while the turn is streaming.
-			manager.mode = AIMode.SCRIPT
+			// The user navigates to a flow editor while the turn is streaming.
+			manager.mode = AIMode.FLOW
 			abortController.abort('user_cancelled')
 			throw new Error('aborted')
 		})
@@ -3045,7 +2997,7 @@ describe('AIChatManager queued messages', () => {
 			images: [{ id: 'img-1', dataUrl: 'data:image/png;base64,AAAA' } as any],
 			contextOverride: [mention]
 		})
-		manager.mode = AIMode.SCRIPT
+		manager.mode = AIMode.FLOW
 		await pending
 
 		expect(cm.getSelectedContext()).toEqual([mention])
@@ -3055,7 +3007,7 @@ describe('AIChatManager queued messages', () => {
 	// restore must never re-add one they removed.
 	it('leaves an editor mode’s context alone when a queued draft comes back', () => {
 		const manager = createManager(createInputMock())
-		manager.mode = AIMode.SCRIPT
+		manager.mode = AIMode.FLOW
 		const cm = manager.contextManager
 		const mention = { type: 'workspace_script' as const, path: 'f/etl/sync', title: 'f/etl/sync' }
 		manager.queueMessage('fix this', [], [mention])
@@ -3338,7 +3290,7 @@ describe('AIChatManager queued messages', () => {
 	it('leaves an editor mode’s selection untouched through the same bailout', async () => {
 		const input = createInputMock()
 		const manager = createManager(input)
-		manager.mode = AIMode.SCRIPT
+		manager.mode = AIMode.FLOW
 		const mention = { type: 'workspace_script' as const, path: 'f/etl/sync', title: 'f/etl/sync' }
 		manager.contextManager.setSelectedContext([])
 		manager.beforeSend = vi.fn().mockRejectedValue(new Error('workspace fork failed'))
@@ -5322,15 +5274,12 @@ describe('AIChatManager tool views', () => {
 
 	// Every mode assigns the private base separately. A missed site leaves it empty on a fresh
 	// manager, which is what these catch — silently, since nothing throws on an empty tool set.
-	it.each([AIMode.SCRIPT, AIMode.FLOW, AIMode.GLOBAL, AIMode.APP])(
-		'assembles tools for %s',
-		async (mode) => {
-			const manager = new AIChatManager()
-			await manager.changeMode(mode)
-			expect(manager.tools.length).toBeGreaterThan(0)
-			expect(manager.availableTools.length).toBeGreaterThan(0)
-		}
-	)
+	it.each([AIMode.FLOW, AIMode.GLOBAL, AIMode.APP])('assembles tools for %s', async (mode) => {
+		const manager = new AIChatManager()
+		await manager.changeMode(mode)
+		expect(manager.tools.length).toBeGreaterThan(0)
+		expect(manager.availableTools.length).toBeGreaterThan(0)
+	})
 
 	const OPERATOR_WHOAMI = {
 		username: 'op',

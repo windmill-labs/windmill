@@ -10558,7 +10558,7 @@ async fn run_inline_preview_script(
     check_scopes(&authed, || format!("jobs:run"))?;
     windmill_queue::tags::check_inline_run_allowed(&w_id, &db).await?;
     if let Some(job_id) = job_id {
-        register_potential_assets_on_inline_execution(job_id, &w_id, &preview);
+        register_potential_assets_on_inline_execution(job_id, &w_id, &preview).await;
     }
     let (end_user_email, viewer_data_access) =
         run_inline_preview_end_user(&db, &w_id, &authed).await?;
@@ -10574,6 +10574,7 @@ async fn run_inline_preview_script(
         permissioned_as_email: authed.email.clone(),
         end_user_email,
         viewer_data_access,
+        confined: windmill_common::scopes::is_confined(authed.extra_scopes.as_deref()),
         lang: preview.language,
         worker_name: "".to_string(),
         worker_dir: "".to_string(),
@@ -10726,6 +10727,7 @@ async fn run_inline_script_inner(
         permissioned_as: username_to_permissioned_as(&authed.username),
         permissioned_as_email: authed.email.clone(),
         end_user_email,
+        confined: windmill_common::scopes::is_confined(authed.extra_scopes.as_deref()),
         worker_name: "".to_string(),
         worker_dir: "".to_string(),
         client: AuthedClient {
@@ -10742,13 +10744,18 @@ async fn run_inline_script_inner(
 }
 
 #[cfg(feature = "run_inline")]
-fn register_potential_assets_on_inline_execution(
+async fn register_potential_assets_on_inline_execution(
     job_id: Uuid,
     w_id: &str,
     preview: &PreviewInline,
 ) {
+    let ctx = windmill_parse_helper::ParseCtx::workspace(w_id);
     let assets = if preview.language == ScriptLang::DuckDb {
-        Some(windmill_parser_sql_asset::parse_assets(&preview.content).map(|a| a.assets))
+        Some(
+            windmill_parse_helper::sql_assets(&ctx, &preview.content)
+                .await
+                .map(|a| a.assets),
+        )
     } else if preview.language == ScriptLang::Postgresql {
         let datatable = preview
             .args
@@ -10771,12 +10778,14 @@ fn register_potential_assets_on_inline_execution(
                 (None, None)
             };
             let content = content.as_deref().unwrap_or(&preview.content);
-            windmill_parser_sql_asset::parse_wmill_sdk_sql_assets(
+            windmill_parse_helper::sql_sdk_assets(
+                &ctx,
                 AssetKind::DataTable,
                 datatable,
                 schema.as_deref(),
                 content,
             )
+            .await
             .transpose()
         } else {
             None
@@ -11995,6 +12004,13 @@ async fn run_dynamic_select(
 
     let scheduled_for = run_query.get_scheduled_for(&db).await?;
     let tx = PushIsolationLevel::Isolated(user_db.clone(), authed.clone().into());
+    // A deployed flow's code is its author's; an inline snippet is the caller's own.
+    let extra_scopes = runnable_path.is_some().then(|| {
+        windmill_common::scopes::confined_extra_scopes(
+            runnable_path.as_deref(),
+            args.values().map(|v| &**v),
+        )
+    });
 
     let scope_ceiling = windmill_api_auth::caller_scope_ceiling(&db, &authed).await?;
     let (uuid, tx) = push(
@@ -12038,7 +12054,7 @@ async fn run_dynamic_select(
         run_query.timeout,
         None,
         None,
-        Some(&job_authed(&authed, true)),
+        Some(&job_authed(&authed, true, extra_scopes)),
         false,
         None,
         authed.trigger_or_fallback(None),
@@ -14390,6 +14406,7 @@ mod approval_view_gate_tests {
             allowed_ips: None,
             admin_withheld: false,
             super_admin_withheld: false,
+            extra_scopes: None,
         }
     }
 
