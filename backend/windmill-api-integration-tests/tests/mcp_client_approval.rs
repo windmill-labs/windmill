@@ -54,7 +54,7 @@ async fn test_mcp_client_approval_needs_own_credential_and_mcp_scopes(
             token_prefix: None,
             mcp_client: None,
             capabilities: None,
-            read_scope: None,
+            extra_scopes: None,
         },
         "test-workspace",
         3600,

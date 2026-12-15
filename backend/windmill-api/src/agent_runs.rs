@@ -82,7 +82,7 @@ pub(crate) async fn run_agent_as(
         (
             &obo.email,
             obo.permissioned_as.clone(),
-            // An agent set to run as the caller itself keeps the caller's identity, read scope
+            // An agent set to run as the caller itself keeps the caller's identity, extra scopes
             // included, rather than being re-resolved without it.
             (authed.mcp_client.is_some() || obo.email == authed.email)
                 .then(|| authed.clone().into()),

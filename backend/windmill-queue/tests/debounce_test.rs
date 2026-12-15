@@ -3479,7 +3479,7 @@ mod debounce {
             permissioned_as_is_operator: None,
             permissioned_as_groups: None,
             permissioned_as_folders: None,
-            permissioned_as_read_scope: None,
+            permissioned_as_extra_scopes: None,
         };
 
         let mut result = PulledJobResult {
@@ -3724,7 +3724,7 @@ mod debounce {
             permissioned_as_is_operator: None,
             permissioned_as_groups: None,
             permissioned_as_folders: None,
-            permissioned_as_read_scope: None,
+            permissioned_as_extra_scopes: None,
         };
 
         PulledJobResult {

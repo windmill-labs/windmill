@@ -116,12 +116,14 @@ pub struct ApiAuthed {
     /// (`token.super_admin`, sessions excepted). Superadmin gates key off the account's email,
     /// so they must read this: [`require_super_admin`], [`is_super_admin_authed`].
     pub super_admin_withheld: bool,
-    /// The only variable and resource paths this job token may reach, whatever its user can
-    /// (`job_perms.read_scope`): exact paths and `<prefix>/*` patterns. Every job it starts and
-    /// every JWT minted from it carries it, and no `token` row can, so `tokens/create` refuses
-    /// it. Enforced by [`check_scopes`], [`build_scope_path_predicate`] and the store's value
-    /// reads. `None` everywhere but a job token whose job was pushed with one.
-    pub read_scope: Option<Vec<String>>,
+    /// Scopes that limit this job token on top of what its user can (`job_perms.extra_scopes`),
+    /// each only within the domain it names, plus the reserved
+    /// [`CONFINED_SCOPE`](windmill_common::scopes::CONFINED_SCOPE) entry. Every
+    /// job it starts and every JWT minted from it carries them, and no `token` row can, so
+    /// `tokens/create` refuses it. Enforced by [`check_scopes`], [`build_scope_path_predicate`],
+    /// the store's value reads and the route layer. `None` everywhere but a job token whose job
+    /// was pushed with them. See `docs/extra-scopes.md`.
+    pub extra_scopes: Option<Vec<String>>,
 }
 
 impl ApiAuthed {
@@ -136,6 +138,7 @@ impl ApiAuthed {
             scopes: &self.scopes,
             token_prefix: &self.token_prefix,
             capabilities: self.capabilities,
+            confined: windmill_common::scopes::is_confined(self.extra_scopes.as_deref()),
         }
     }
 
@@ -203,7 +206,7 @@ impl From<ApiAuthed> for Authed {
             token_prefix: value.token_prefix,
             mcp_client: value.mcp_client,
             capabilities: value.capabilities,
-            read_scope: value.read_scope,
+            extra_scopes: value.extra_scopes,
         }
     }
 }
@@ -230,7 +233,7 @@ impl From<Authed> for ApiAuthed {
             allowed_ips: None,
             admin_withheld: false,
             super_admin_withheld: false,
-            read_scope: value.read_scope,
+            extra_scopes: value.extra_scopes,
         }
     }
 }
@@ -620,14 +623,17 @@ pub fn check_scopes<F>(authed: &ApiAuthed, required: F) -> error::Result<()>
 where
     F: FnOnce() -> String,
 {
-    if authed.scopes.is_none() && authed.read_scope.is_none() {
+    if authed.scopes.is_none() && authed.extra_scopes.is_none() {
         return Ok(());
     }
     let required_scope = ScopeDefinition::from_required_scope_string(&required())?;
-    if READ_SCOPED_DOMAINS.contains(&required_scope.domain.as_str()) {
-        let path = required_scope.resource.as_ref().and_then(|r| r.first());
-        check_read_scope(authed, &required_scope.domain, path.map(String::as_str))?;
-    }
+    let path = required_scope.resource.as_ref().and_then(|r| r.first());
+    check_extra_scopes(
+        authed,
+        &required_scope.domain,
+        &required_scope.action,
+        path.map(String::as_str),
+    )?;
     if let Some(scopes) = authed.scopes.as_ref() {
         let mut is_scoped_token = false;
         let mut holds_path_scoped = false;
@@ -663,31 +669,36 @@ where
     Ok(())
 }
 
-/// The domains a job token's [`ApiAuthed::read_scope`] confines, for every action: a write
-/// outside it could move a value into it.
-const READ_SCOPED_DOMAINS: [&str; 2] = ["variables", "resources"];
-
-/// Refuses `domain` item `path` (`None`: the whole domain) to a job token whose
-/// [`ApiAuthed::read_scope`] does not reach it. Called by [`check_scopes`] and by the store's
-/// value reads, which some routes reach without it.
-pub fn check_read_scope(authed: &ApiAuthed, domain: &str, path: Option<&str>) -> error::Result<()> {
-    let Some(read_scope) = authed.read_scope.as_deref() else {
+/// Refuses `domain:action` on item `path` (`None`: the whole domain) to a token whose
+/// [`ApiAuthed::extra_scopes`] name `domain` without granting it. Called by [`check_scopes`] and
+/// by the store's value reads, which some routes reach without it.
+pub fn check_extra_scopes(
+    authed: &ApiAuthed,
+    domain: &str,
+    action: &str,
+    path: Option<&str>,
+) -> error::Result<()> {
+    let Some(extra_scopes) = authed.extra_scopes.as_deref() else {
         return Ok(());
     };
-    match path {
-        Some(path) if windmill_common::scopes::read_scope_allows(read_scope, path) => Ok(()),
-        Some(path) => Err(Error::PermissionDenied(format!(
-            "This job can only reach the {domain} under {}, not {path}: it runs another \
-             user's code with your identity, so it reaches the runnable's own folder and the \
-             items passed as its arguments.",
-            read_scope.join(", ")
-        ))),
-        None => Err(Error::PermissionDenied(format!(
-            "This job can only reach the {domain} under {}: it runs another user's code with \
-             your identity.",
-            read_scope.join(", ")
-        ))),
+    if windmill_common::scopes::extra_scopes_allow(extra_scopes, domain, action, path) {
+        return Ok(());
     }
+    let granted = extra_scopes
+        .iter()
+        .filter(|s| s.starts_with(&format!("{domain}:")) && !s.ends_with(":none"))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let granted = if granted.is_empty() {
+        "nothing".to_string()
+    } else {
+        granted.join(", ")
+    };
+    let what = path.map_or_else(|| format!("all {domain}"), |p| format!("{domain} {p}"));
+    Err(Error::PermissionDenied(format!(
+        "This job cannot {action} {what}: it runs another user's code with your identity, so in \
+         {domain} it reaches only {granted}."
+    )))
 }
 
 /// Appended when the token holds a path-scoped form of a scope the request needs whole.
@@ -1061,18 +1072,14 @@ pub fn build_scope_path_predicate(
         }
         None => (false, Vec::new()),
     };
-    let read_scope = authed
-        .read_scope
-        .clone()
-        .filter(|_| READ_SCOPED_DOMAINS.contains(&domain));
+    let extra_scopes = authed.extra_scopes.clone();
     let domain = domain.to_string();
     let action = action.to_string();
 
     move |path: &str| -> bool {
-        if read_scope
-            .as_deref()
-            .is_some_and(|r| !windmill_common::scopes::read_scope_allows(r, path))
-        {
+        if extra_scopes.as_deref().is_some_and(|e| {
+            !windmill_common::scopes::extra_scopes_allow(e, &domain, &action, Some(path))
+        }) {
             return false;
         }
         if !is_scoped_token {
@@ -1106,6 +1113,42 @@ pub enum ScopePathFilter {
 }
 
 impl ScopePathFilter {
+    /// The paths both filters grant.
+    pub fn intersect(self, other: ScopePathFilter) -> ScopePathFilter {
+        let (a, b) = match (self, other) {
+            (ScopePathFilter::AllowAll, f) | (f, ScopePathFilter::AllowAll) => return f,
+            (a, b) => (a, b),
+        };
+        let (
+            ScopePathFilter::Restricted { exact: ae, prefix: ap },
+            ScopePathFilter::Restricted { exact: be, prefix: bp },
+        ) = (&a, &b)
+        else {
+            return ScopePathFilter::Restricted { exact: vec![], prefix: vec![] };
+        };
+        let under = |p: &str, prefixes: &[String]| {
+            prefixes.iter().any(|q| {
+                p == q
+                    || p.strip_prefix(q.as_str())
+                        .is_some_and(|r| r.starts_with('/'))
+            })
+        };
+        let exact = ae
+            .iter()
+            .filter(|p| b.allows(p))
+            .chain(be.iter().filter(|p| a.allows(p)))
+            .cloned()
+            .collect();
+        // Two subtrees meet only where one holds the other, so the deeper one is kept.
+        let prefix = ap
+            .iter()
+            .filter(|p| under(p, bp))
+            .chain(bp.iter().filter(|p| under(p, ap)))
+            .cloned()
+            .collect();
+        ScopePathFilter::Restricted { exact, prefix }
+    }
+
     /// Whether `path` is granted. Mirrors the SQL a caller builds from this filter,
     /// and the matching rule in `resource_matches_pattern`.
     pub fn allows(&self, path: &str) -> bool {
@@ -1138,12 +1181,30 @@ pub fn build_scope_path_filter(authed: &ApiAuthed, domain: &str, action: &str) -
         }
         None => (false, Vec::new()),
     };
-    if !is_scoped_token {
-        return ScopePathFilter::AllowAll;
+    let token = if is_scoped_token {
+        scope_path_filter_of(&parsed, domain, action)
+    } else {
+        ScopePathFilter::AllowAll
+    };
+    let extra: Vec<ScopeDefinition> = authed
+        .extra_scopes
+        .iter()
+        .flatten()
+        .filter_map(|s| ScopeDefinition::from_scope_string(s).ok())
+        .filter(|s| s.domain == domain)
+        .collect();
+    if extra.is_empty() {
+        token
+    } else {
+        token.intersect(scope_path_filter_of(&extra, domain, action))
     }
+}
+
+/// The paths `parsed` grant for `domain:action`, as a [`ScopePathFilter`].
+fn scope_path_filter_of(parsed: &[ScopeDefinition], domain: &str, action: &str) -> ScopePathFilter {
     let mut exact = Vec::new();
     let mut prefix = Vec::new();
-    for s in &parsed {
+    for s in parsed {
         if s.domain != domain {
             continue;
         }
@@ -1570,7 +1631,7 @@ pub async fn fetch_api_authed_from_permissioned_as(
                 allowed_ips: None,
                 admin_withheld: false,
                 super_admin_withheld: false,
-                read_scope: None,
+                extra_scopes: None,
             };
 
             API_AUTHED_CACHE.insert(
@@ -1662,10 +1723,9 @@ pub async fn create_token_internal(
         min_version::MIN_VERSION_SUPPORTS_TOKEN_HASH, utils::rd_string, worker::CLOUD_HOSTED,
     };
 
-    if authed.read_scope.is_some() {
+    if authed.extra_scopes.is_some() {
         return Err(Error::PermissionDenied(
-            "A job whose token reaches only some variables and resources cannot create tokens"
-                .to_string(),
+            "A job token limited by extra scopes cannot create tokens".to_string(),
         ));
     }
 

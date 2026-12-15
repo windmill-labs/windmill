@@ -146,7 +146,7 @@ async fn a_hub_step_is_refused_on_a_one_connection_pool(db: Pool<Postgres>) -> a
             token_prefix: None,
             mcp_client: None,
             capabilities: None,
-            read_scope: None,
+            extra_scopes: None,
         },
         "test-workspace",
         3600,

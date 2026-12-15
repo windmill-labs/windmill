@@ -2730,6 +2730,7 @@ async fn transform_attach_datatable(
                         job.viewer_data_access.unwrap_or(false),
                         job.permissioned_as_end_user_email.as_deref(),
                     ),
+                    job_id: job.id,
                 },
             )
             .await?

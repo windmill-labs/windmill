@@ -1922,14 +1922,14 @@ pub async fn get_value_internal<'a>(
     allow_cache: bool,
 ) -> Result<String> {
     if let Some(authed) = db_with_opt_authed.authed() {
-        windmill_api_auth::check_read_scope(authed, "variables", Some(path))?;
+        windmill_api_auth::check_extra_scopes(authed, "variables", "read", Some(path))?;
     }
-    get_value_past_read_scope(db_with_opt_authed, w_id, path, allow_cache).await
+    get_value_past_extra_scopes(db_with_opt_authed, w_id, path, allow_cache).await
 }
 
-/// [`get_value_internal`] for a caller that has already held `path` to the caller's read
-/// scope, or exempted it: a resource's own linked secret is reachable wherever the resource is.
-pub(crate) async fn get_value_past_read_scope<'a>(
+/// [`get_value_internal`] for a caller that has already checked `path` against the caller's extra
+/// scopes, or exempted it: a resource's own linked secret is reachable wherever the resource is.
+pub(crate) async fn get_value_past_extra_scopes<'a>(
     db_with_opt_authed: &'a DbWithOptAuthed<'a, ApiAuthed>,
     w_id: &str,
     path: &str,

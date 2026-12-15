@@ -3437,6 +3437,7 @@ mod perms_cache_item_tests {
             scopes: &scopes,
             token_prefix: &prefix,
             capabilities: None,
+            confined: false,
         };
         let cache = PermsCache::new();
         let in_cache = |w_id, path| {

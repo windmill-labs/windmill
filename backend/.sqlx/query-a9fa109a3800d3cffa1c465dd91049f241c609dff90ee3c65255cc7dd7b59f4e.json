@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT email, username, is_admin, is_operator, groups, folders, end_user_email,\n            job_token_scopes, viewer_data_access, mcp_client, read_scope\n        FROM job_perms WHERE job_id = $1 AND workspace_id = $2",
+  "query": "SELECT email, username, is_admin, is_operator, groups, folders, end_user_email,\n            job_token_scopes, viewer_data_access, mcp_client, extra_scopes\n        FROM job_perms WHERE job_id = $1 AND workspace_id = $2",
   "describe": {
     "columns": [
       {
@@ -55,7 +55,7 @@
       },
       {
         "ordinal": 10,
-        "name": "read_scope",
+        "name": "extra_scopes",
         "type_info": "TextArray"
       }
     ],
@@ -79,5 +79,5 @@
       true
     ]
   },
-  "hash": "64ff5a3c856f2662ca13e1299ab2039a1691a7eb8d57314a62aab0caf9bc748d"
+  "hash": "a9fa109a3800d3cffa1c465dd91049f241c609dff90ee3c65255cc7dd7b59f4e"
 }

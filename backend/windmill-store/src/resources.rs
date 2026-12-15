@@ -871,18 +871,18 @@ pub async fn get_resource_value_interpolated_internal<'a>(
 ) -> Result<Option<serde_json::Value>> {
     refuse_custom_instance_db(path)?;
     if let Some(authed) = db_with_opt_authed.authed() {
-        windmill_api_auth::check_read_scope(authed, "resources", Some(path))?;
+        windmill_api_auth::check_extra_scopes(authed, "resources", "read", Some(path))?;
     }
     // Scope the cache to the caller's full authorization identity (not just email): the
     // cached value is already decrypted/interpolated under this caller's RLS context, so it
     // must never be served to a context that resolves to different permissions. Only
     // job-independent values are ever stored (see the write below), so a hit is always safe
-    // to return regardless of the current `job_id`. The identity leaves out a read scope,
-    // which can refuse a reference the value interpolates, so a read-scoped caller skips it.
-    let read_scoped = db_with_opt_authed
+    // to return regardless of the current `job_id`. The identity leaves out extra scopes,
+    // which can refuse a reference the value interpolates, so a caller with them skips it.
+    let extra_scoped = db_with_opt_authed
         .authed()
-        .is_some_and(|a| a.read_scope.is_some());
-    let cache_identity = (allow_cache && !read_scoped).then(|| match db_with_opt_authed.authed() {
+        .is_some_and(|a| a.extra_scopes.is_some());
+    let cache_identity = (allow_cache && !extra_scoped).then(|| match db_with_opt_authed.authed() {
         Some(authed) => auth_identity(authed),
         None => format!("\0system:{}", db_with_opt_authed.email()),
     });
@@ -982,7 +982,7 @@ fn check_interpolation_scope(
             if is_owned_linked_var(r, path) {
                 Ok(())
             } else {
-                windmill_api_auth::check_read_scope(authed, "variables", Some(path))
+                windmill_api_auth::check_extra_scopes(authed, "variables", "read", Some(path))
             }
         }
         (Some(authed), _) => check_scopes(authed, || format!("{domain}:read:{path}")),
@@ -1057,9 +1057,13 @@ pub async fn transform_json_value_tracked(
             check_interpolation_scope(db_with_opt_authed, "variables", path, resource_path)?;
             budget.lookup()?;
 
-            let v =
-                crate::variables::get_value_past_read_scope(&db_with_opt_authed, workspace, path, false)
-                    .await?;
+            let v = crate::variables::get_value_past_extra_scopes(
+                &db_with_opt_authed,
+                workspace,
+                path,
+                false,
+            )
+            .await?;
             budget.charge_variable(path, v.len())?;
             Ok(Value::String(v))
         }
@@ -1068,9 +1072,13 @@ pub async fn transform_json_value_tracked(
             check_interpolation_scope(db_with_opt_authed, "variables", path, resource_path)?;
             budget.lookup()?;
 
-            let v =
-                crate::variables::get_value_past_read_scope(&db_with_opt_authed, workspace, path, false)
-                    .await?;
+            let v = crate::variables::get_value_past_extra_scopes(
+                &db_with_opt_authed,
+                workspace,
+                path,
+                false,
+            )
+            .await?;
             budget.charge_variable(path, v.len())?;
             serde_json::from_str::<Value>(&v).map_err(|e| {
                 Error::internal_err(format!("Failed to parse $jsonvar value as JSON: {e}"))

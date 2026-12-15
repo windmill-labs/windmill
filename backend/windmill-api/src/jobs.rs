@@ -11996,8 +11996,8 @@ async fn run_dynamic_select(
     let scheduled_for = run_query.get_scheduled_for(&db).await?;
     let tx = PushIsolationLevel::Isolated(user_db.clone(), authed.clone().into());
     // A deployed flow's code is its author's; an inline snippet is the caller's own.
-    let read_scope = runnable_path.is_some().then(|| {
-        windmill_common::scopes::caller_args_read_scope(
+    let extra_scopes = runnable_path.is_some().then(|| {
+        windmill_common::scopes::confined_extra_scopes(
             runnable_path.as_deref(),
             args.values().map(|v| &**v),
         )
@@ -12045,7 +12045,7 @@ async fn run_dynamic_select(
         run_query.timeout,
         None,
         None,
-        Some(&job_authed(&authed, true, read_scope)),
+        Some(&job_authed(&authed, true, extra_scopes)),
         false,
         None,
         authed.trigger_or_fallback(None),
@@ -14397,7 +14397,7 @@ mod approval_view_gate_tests {
             allowed_ips: None,
             admin_withheld: false,
             super_admin_withheld: false,
-            read_scope: None,
+            extra_scopes: None,
         }
     }
 

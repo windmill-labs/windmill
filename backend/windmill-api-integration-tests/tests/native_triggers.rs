@@ -72,7 +72,7 @@ fn test_authed() -> ApiAuthed {
         allowed_ips: None,
         admin_withheld: false,
         super_admin_withheld: false,
-        read_scope: None,
+        extra_scopes: None,
     }
 }
 
