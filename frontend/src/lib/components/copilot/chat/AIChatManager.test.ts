@@ -2089,7 +2089,7 @@ describe('AIChatManager queued messages', () => {
 	it('refuses and restores an image-bearing send outside GLOBAL mode', async () => {
 		const input = createInputMock()
 		const manager = createManager(input)
-		manager.mode = AIMode.APP
+		manager.mode = AIMode.FLOW
 
 		const pending = manager.sendRequest({ instructions: 'find it', images: [img('a')] })
 		// The composer clears itself synchronously right after calling sendRequest:
@@ -2107,7 +2107,7 @@ describe('AIChatManager queued messages', () => {
 	it('does not double-restore a queued image draft refused outside GLOBAL mode', async () => {
 		const input = createInputMock()
 		const manager = createManager(input)
-		manager.mode = AIMode.APP
+		manager.mode = AIMode.FLOW
 
 		const accepted = await manager.sendRequest({
 			instructions: 'queued one',
@@ -5274,7 +5274,7 @@ describe('AIChatManager tool views', () => {
 
 	// Every mode assigns the private base separately. A missed site leaves it empty on a fresh
 	// manager, which is what these catch — silently, since nothing throws on an empty tool set.
-	it.each([AIMode.FLOW, AIMode.GLOBAL, AIMode.APP])('assembles tools for %s', async (mode) => {
+	it.each([AIMode.FLOW, AIMode.GLOBAL])('assembles tools for %s', async (mode) => {
 		const manager = new AIChatManager()
 		await manager.changeMode(mode)
 		expect(manager.tools.length).toBeGreaterThan(0)

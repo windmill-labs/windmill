@@ -52,13 +52,11 @@
 
 	const placeholders: Record<AIMode, string> = {
 		[AIMode.FLOW]: 'Enter custom instructions for workflow creation and automation',
-		[AIMode.APP]: 'Enter custom instructions for UI and app development',
 		[AIMode.GLOBAL]: 'Enter custom instructions for workspace-wide draft assistance'
 	}
 
 	const modeLabels: Record<AIMode, string> = {
 		[AIMode.FLOW]: 'Flow Mode',
-		[AIMode.APP]: 'App Mode',
 		[AIMode.GLOBAL]: 'Global Mode'
 	}
 

@@ -436,7 +436,7 @@ export function buildContextString(selectedContext: ContextElement[]): string {
 type BaseDisplayMessage = {
 	content: string
 	contextElements?: ContextElement[]
-	snapshot?: { type: 'flow'; value: ExtendedOpenFlow } | { type: 'app'; value: number }
+	snapshot?: { type: 'flow'; value: ExtendedOpenFlow }
 }
 
 export type UserDisplayMessage = BaseDisplayMessage & {

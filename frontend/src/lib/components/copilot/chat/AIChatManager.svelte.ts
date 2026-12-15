@@ -11,12 +11,6 @@ import {
 	prepareFlowUserMessage,
 	type FlowAIChatHelpers
 } from './flow/core'
-import {
-	getAppTools,
-	prepareAppSystemMessage,
-	prepareAppUserMessage,
-	type AppAIChatHelpers
-} from './app/core'
 import ContextManager from './ContextManager.svelte'
 import HistoryManager from './HistoryManager.svelte'
 import {
@@ -107,16 +101,12 @@ import type { ReasoningProviderModel } from '../reasoningRegistry'
 import { withWebSearchFallback } from './web/core'
 import { prefersInstantReveal, TypewriterReveal } from './typewriterReveal'
 import {
-	createAppBackendRunnableContextElement,
-	createAppFrontendFileContextElement,
-	flattenDatatablesToAppContextElements,
 	isMentionContext,
 	isPickContext,
 	isSameContextElement,
 	type CodeSelection,
 	type ContextElement,
-	type PickContext,
-	type AppDatatableElement
+	type PickContext
 } from './context'
 import type AIChatInput from './AIChatInput.svelte'
 import {
@@ -300,7 +290,6 @@ function reasoningSummaryUnavailableMessage(provider: string): string {
 
 export enum AIMode {
 	FLOW = 'flow',
-	APP = 'app',
 	GLOBAL = 'global'
 }
 
@@ -312,11 +301,6 @@ export enum AIAutonomyMode {
 
 const ALL_AI_AUTONOMY_MODES = Object.values(AIAutonomyMode)
 const AUTO_ACCEPT_EDIT_MODES = new Set<AIMode>([AIMode.FLOW])
-const AUTO_ACCEPT_TOOL_CONFIRMATION_MODES = new Set<AIMode>([
-	AIMode.FLOW,
-	AIMode.APP,
-	AIMode.GLOBAL
-])
 const PLAN_MODES = new Set<AIMode>([AIMode.GLOBAL])
 
 export function isAIAutonomyMode(mode: unknown): mode is AIAutonomyMode {
@@ -325,10 +309,6 @@ export function isAIAutonomyMode(mode: unknown): mode is AIAutonomyMode {
 
 export function supportsAutoAcceptEdits(mode: AIMode): boolean {
 	return AUTO_ACCEPT_EDIT_MODES.has(mode)
-}
-
-export function supportsAutoAcceptToolConfirmations(mode: AIMode): boolean {
-	return AUTO_ACCEPT_TOOL_CONFIRMATION_MODES.has(mode)
 }
 
 export function supportsPlanMode(mode: AIMode): boolean {
@@ -816,7 +796,7 @@ export class AIChatManager implements ChatViewHost {
 			(this.autonomyMode === AIAutonomyMode.ACCEPT_EDIT ||
 				this.autonomyMode === AIAutonomyMode.YOLO)
 	)
-	autoAcceptToolConfirmationsAvailable = $derived(supportsAutoAcceptToolConfirmations(this.mode))
+	readonly autoAcceptToolConfirmationsAvailable = true
 	/** Use, Plan or Build. A session keeps its own: the runtime seeds it from the session record
 	 * and stores each change through `onWorkModeChanged`. */
 	workMode = $state<AIWorkMode>(AIWorkMode.BUILD)
@@ -848,9 +828,7 @@ export class AIChatManager implements ChatViewHost {
 	planModeActive = $derived(this.workMode === AIWorkMode.PLAN && this.planModeAvailable)
 	// Not while planning: approving the plan is the user's to do, and Yolo applies once they have.
 	autoAcceptToolConfirmationsActive = $derived(
-		this.autonomyMode === AIAutonomyMode.YOLO &&
-			this.autoAcceptToolConfirmationsAvailable &&
-			!this.planModeActive
+		this.autonomyMode === AIAutonomyMode.YOLO && !this.planModeActive
 	)
 	/** The chat is in Use, by the user's pick or because Use is the only mode. */
 	useModeActive = $derived(
@@ -960,19 +938,8 @@ export class AIChatManager implements ChatViewHost {
 	flowAiChatHelpers = $state<FlowAIChatHelpers | undefined>(undefined)
 	/** Every mounted flow editor. */
 	#flowEditors = new Set<FlowAIChatHelpers>()
-	appAiChatHelpers = $state<AppAIChatHelpers | undefined>(undefined)
-	/** Datatable creation policy: enabled flag, datatable name, optional schema, and the role the
-	 * app uses each data table through */
-	datatableCreationPolicy = $state<{
-		enabled: boolean
-		datatable: string | undefined
-		schema: string | undefined
-		roles?: Record<string, string>
-	}>({ enabled: false, datatable: undefined, schema: undefined, roles: undefined })
 	pendingNewCode = $state<string | undefined>(undefined)
 	aiChatInput = $state<AIChatInput | null>(null)
-	/** Cached datatables for app context (fetched asynchronously) */
-	cachedDatatables = $state<AppDatatableElement[]>([])
 
 	private confirmationCallbacks = new Map<
 		string,
@@ -1008,7 +975,6 @@ export class AIChatManager implements ChatViewHost {
 	 * `draft` keeps its identity across a replacement, which is what the form is bound to.
 	 */
 	#runForms = new SvelteMap<string, PendingRunForm>()
-	private appDatatablesRefreshTimeout: ReturnType<typeof setTimeout> | undefined = undefined
 
 	// The session this manager belongs to (session chats only). Carried into the
 	// tool `helpers` in GLOBAL mode so the preview/deploy tools dispatch to THIS
@@ -1844,11 +1810,10 @@ export class AIChatManager implements ChatViewHost {
 			.map((s) => ({ ...s, kind: 'skill' as const }))
 	])
 
-	// The flow and app builders both write code, which the backend refuses from a role that
-	// only composes: leaving them reachable would only produce work that cannot be deployed.
+	// The flow builder writes code, which the backend refuses from a role that only composes:
+	// leaving it reachable would only produce work that cannot be deployed.
 	allowedModes: Record<AIMode, boolean> = $derived({
 		flow: this.flowAiChatHelpers !== undefined && navCapabilities.current.flows === 'full',
-		app: this.appAiChatHelpers !== undefined && navCapabilities.current.apps === 'full',
 		global: true
 	})
 
@@ -3125,11 +3090,6 @@ export class AIChatManager implements ChatViewHost {
 			void this.refreshGlobalSkills()
 			void this.refreshGlobalFolderInstructions()
 			void this.refreshMcpServers()
-		} else if (mode === AIMode.APP) {
-			const customPrompt = getCombinedCustomPrompt(mode)
-			this.systemMessage = prepareAppSystemMessage(customPrompt)
-			this.#assembledTools = [...getAppTools()]
-			this.helpers = this.appAiChatHelpers
 		}
 	}
 
@@ -3877,8 +3837,6 @@ export class AIChatManager implements ChatViewHost {
 					files,
 					resourceTypeSync: this.resourceTypeSync
 				})
-			case AIMode.APP:
-				return prepareAppUserMessage(text, this.appAiChatHelpers?.getSelectedContext(), context)
 		}
 	}
 
@@ -4531,15 +4489,10 @@ export class AIChatManager implements ChatViewHost {
 				throw new Error('No flow helpers found')
 			}
 
-			let snapshot:
-				| { type: 'flow'; value: ExtendedOpenFlow }
-				| { type: 'app'; value: number }
-				| undefined = undefined
+			let snapshot: { type: 'flow'; value: ExtendedOpenFlow } | undefined = undefined
 			if (this.mode === AIMode.FLOW) {
 				snapshot = { type: 'flow', value: this.flowAiChatHelpers!.getFlowAndSelectedId().flow }
 				this.flowAiChatHelpers!.setSnapshot(snapshot.value)
-			} else if (this.mode === AIMode.APP) {
-				snapshot = { type: 'app', value: this.appAiChatHelpers!.snapshot() }
 			}
 
 			// Attach the enrichments that are only known after beforeSend (selected
@@ -5443,85 +5396,6 @@ export class AIChatManager implements ChatViewHost {
 			this.#pipelineHelpersWaiters.add(onRegister)
 			setTimeout(() => finish(false), timeoutMs)
 		})
-	}
-
-	/**
-	 * Refresh cached datatables from the app helpers (async)
-	 * Creates one context element per table (not per datatable)
-	 */
-	refreshDatatables = async (): Promise<void> => {
-		if (!this.appAiChatHelpers) {
-			this.cachedDatatables = []
-			return
-		}
-
-		try {
-			const datatables = await this.appAiChatHelpers.listDatatableTables()
-			this.cachedDatatables = flattenDatatablesToAppContextElements(datatables)
-		} catch (err) {
-			console.error('Failed to refresh datatables:', err)
-			this.cachedDatatables = []
-		}
-	}
-
-	/**
-	 * Get available context elements for app mode (frontend files + backend runnables + datatables)
-	 */
-	getAppAvailableContext = (): ContextElement[] => {
-		if (!this.appAiChatHelpers) {
-			return []
-		}
-
-		const context: ContextElement[] = []
-
-		// Add frontend files
-		const frontendFiles = this.appAiChatHelpers.listFrontendFiles()
-		for (const path of frontendFiles) {
-			const content = this.appAiChatHelpers.getFrontendFile(path)
-			if (content !== undefined) {
-				context.push(createAppFrontendFileContextElement(path, content))
-			}
-		}
-
-		// Add backend runnables
-		const runnables = this.appAiChatHelpers.listBackendRunnables()
-		for (const { key } of runnables) {
-			const runnable = this.appAiChatHelpers.getBackendRunnable(key)
-			if (runnable) {
-				context.push(createAppBackendRunnableContextElement(key, runnable))
-			}
-		}
-
-		// Add cached datatables
-		context.push(...this.cachedDatatables)
-
-		return context
-	}
-
-	setAppHelpers = (appHelpers: AppAIChatHelpers) => {
-		this.appAiChatHelpers = appHelpers
-		// Refresh datatables when app helpers are set (deferred to avoid loop)
-		// Use setTimeout to ensure this runs after the effect completes
-		if (this.appDatatablesRefreshTimeout) {
-			clearTimeout(this.appDatatablesRefreshTimeout)
-		}
-		this.appDatatablesRefreshTimeout = setTimeout(() => {
-			this.appDatatablesRefreshTimeout = undefined
-			if (this.appAiChatHelpers === appHelpers) {
-				void this.refreshDatatables()
-			}
-		}, 50)
-
-		return () => {
-			if (this.appDatatablesRefreshTimeout) {
-				clearTimeout(this.appDatatablesRefreshTimeout)
-				this.appDatatablesRefreshTimeout = undefined
-			}
-			if (this.appAiChatHelpers === appHelpers) {
-				this.appAiChatHelpers = undefined
-				this.cachedDatatables = []
-			}
-		}
 	}
 
 	// In-flight and queued tool cards settled into a terminal state. Persisting

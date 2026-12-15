@@ -2498,7 +2498,7 @@ def main():
     (OUTPUT_SDKS_DIR / "python.md").write_text(py_sdk_md)
     print(f"  Found {len(py_functions)} functions, {len(py_classes)} classes")
 
-    # Extract datatable-specific SDK docs (for app mode system prompt)
+    # Extract datatable-specific SDK docs (for getDatatableSdkReference)
     print("Extracting datatable SDK docs...")
     datatable_ts_md = extract_datatable_ts_sdk()
     datatable_py_md = extract_datatable_py_sdk(py_content)
@@ -2593,7 +2593,7 @@ def main():
         'WAC_SDK_TYPESCRIPT': wac_ts_md,
         'WAC_SDK_PYTHON': wac_py_md,
 
-        # Datatable-specific SDK docs (for app mode)
+        # Datatable-specific SDK docs (for getDatatableSdkReference)
         'DATATABLE_SDK_TYPESCRIPT': datatable_ts_md,
         'DATATABLE_SDK_PYTHON': datatable_py_md,
 
