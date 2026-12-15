@@ -782,7 +782,12 @@ pub async fn handle_python_job(
                     .map(|(path, code)| (path.as_str(), code.as_str())),
             )
             .flat_map(|(path, code)| {
-                windmill_parser_py_imports::parse_relative_imports(code, path).unwrap_or_default()
+                windmill_parse_helper::py_relative_imports_blocking(
+                    &crate::common::parse_ctx(job),
+                    code,
+                    path,
+                )
+                .unwrap_or_default()
             });
         crate::check_no_network_imports(imports, &script_path, modules.as_ref(), "Python")?;
     }
@@ -1423,8 +1428,15 @@ pub fn compute_py_codegen(content: &str, script_path: &str) -> PyScriptCodegen {
         last
     };
 
-    let sig = windmill_parser_py::parse_python_signature(content, None, false).unwrap_or_default();
-    let pre_sig = windmill_parser_py::parse_python_signature(
+    let sig = windmill_parse_helper::py_signature_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        content,
+        None,
+        false,
+    )
+    .unwrap_or_default();
+    let pre_sig = windmill_parse_helper::py_signature_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
         content,
         Some("preprocessor".to_string()),
         false,
@@ -1864,14 +1876,16 @@ async fn prepare_wrapper(
         )?;
     }
 
-    let sig = windmill_parser_py::parse_python_signature(
+    let sig = windmill_parse_helper::py_signature_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
         inner_content,
         main_override.map(ToString::to_string),
         false,
     )?;
 
     let pre_sig = if apply_preprocessor {
-        Some(windmill_parser_py::parse_python_signature(
+        Some(windmill_parse_helper::py_signature_blocking(
+            &windmill_parse_helper::ParseCtx::NONE,
             inner_content,
             Some("preprocessor".to_string()),
             false,

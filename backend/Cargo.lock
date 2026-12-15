@@ -15905,6 +15905,7 @@ dependencies = [
  "windmill-indexer",
  "windmill-object-store",
  "windmill-operator",
+ "windmill-parse-helper",
  "windmill-parser-ts",
  "windmill-queue",
  "windmill-runtime-nativets",
@@ -16094,6 +16095,7 @@ dependencies = [
  "windmill-native-triggers",
  "windmill-oauth",
  "windmill-object-store",
+ "windmill-parse-helper",
  "windmill-parser",
  "windmill-parser-py",
  "windmill-parser-py-imports",
@@ -16157,6 +16159,7 @@ dependencies = [
  "uuid",
  "windmill-api-auth",
  "windmill-common",
+ "windmill-parse-helper",
  "windmill-parser-sql-asset",
 ]
 
@@ -16497,6 +16500,7 @@ dependencies = [
  "windmill-git-sync",
  "windmill-native-triggers",
  "windmill-object-store",
+ "windmill-parse-helper",
  "windmill-parser",
  "windmill-parser-bash",
  "windmill-parser-go",
@@ -16786,6 +16790,7 @@ dependencies = [
  "uuid",
  "webpki-roots 1.0.12",
  "windmill-macros",
+ "windmill-parse-helper",
  "windmill-parser",
  "windmill-parser-py",
  "windmill-parser-sql",
@@ -16810,8 +16815,7 @@ dependencies = [
  "uuid",
  "windmill-api-auth",
  "windmill-common",
- "windmill-parser-py-imports",
- "windmill-parser-ts",
+ "windmill-parse-helper",
  "windmill-queue",
 ]
 
@@ -17027,6 +17031,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "windmill-parse-helper"
+version = "1.909.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "prometheus",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "windmill-parser",
+ "windmill-parser-csharp",
+ "windmill-parser-go",
+ "windmill-parser-java",
+ "windmill-parser-nu",
+ "windmill-parser-php",
+ "windmill-parser-py",
+ "windmill-parser-py-asset",
+ "windmill-parser-r",
+ "windmill-parser-ruby",
+ "windmill-parser-rust",
+ "windmill-parser-sql-asset",
+ "windmill-parser-ts",
+ "windmill-parser-ts-asset",
+ "windmill-parser-yaml",
+ "yaml-rust",
+]
+
+[[package]]
 name = "windmill-parser"
 version = "1.909.0"
 dependencies = [
@@ -17124,8 +17157,13 @@ version = "1.909.0"
 dependencies = [
  "anyhow",
  "itertools 0.14.0",
+ "lazy_static",
+ "phf 0.11.3",
+ "regex",
+ "regex-lite",
  "ruff_python_ast",
  "ruff_python_parser",
+ "serde",
  "serde_json",
  "windmill-parser",
 ]
@@ -17150,18 +17188,16 @@ dependencies = [
  "itertools 0.14.0",
  "lazy_static",
  "pep440_rs",
- "phf 0.11.3",
  "regex",
- "regex-lite",
- "ruff_python_ast",
- "ruff_python_parser",
  "serde",
  "serde_json",
  "sqlx",
  "toml",
  "tracing",
  "windmill-common",
+ "windmill-parse-helper",
  "windmill-parser",
+ "windmill-parser-py",
 ]
 
 [[package]]
@@ -17169,6 +17205,7 @@ name = "windmill-parser-r"
 version = "1.909.0"
 dependencies = [
  "anyhow",
+ "serde",
  "serde_json",
  "tree-sitter",
  "tree-sitter-r",
@@ -17370,6 +17407,7 @@ dependencies = [
  "v8",
  "winapi",
  "windmill-common",
+ "windmill-parse-helper",
  "windmill-parser",
  "windmill-parser-ts",
  "windmill-queue",
@@ -17472,9 +17510,8 @@ dependencies = [
  "windmill-audit",
  "windmill-common",
  "windmill-git-sync",
+ "windmill-parse-helper",
  "windmill-parser",
- "windmill-parser-py",
- "windmill-parser-ts",
  "windmill-queue",
 ]
 
@@ -17902,6 +17939,7 @@ dependencies = [
  "windmill-macros",
  "windmill-mcp",
  "windmill-object-store",
+ "windmill-parse-helper",
  "windmill-parser",
  "windmill-parser-bash",
  "windmill-parser-csharp",

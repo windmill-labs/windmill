@@ -3819,3 +3819,11 @@ mod job_file_tests {
         assert!(read_and_check_file(result.to_str().unwrap()).await.is_err());
     }
 }
+
+/// The job a parse is for, named in the log line of a parse stopped over a limit.
+pub(crate) fn parse_ctx(job: &MiniPulledJob) -> windmill_parse_helper::ParseCtx<'_> {
+    windmill_parse_helper::ParseCtx {
+        workspace: Some(&job.workspace_id),
+        path: job.runnable_path.as_deref(),
+    }
+}
