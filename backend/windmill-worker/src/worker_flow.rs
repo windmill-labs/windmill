@@ -6039,10 +6039,14 @@ async fn push_next_flow_job(
 
     tracing::debug!("STATUS STEP: {:?} {step:?} {:#?}", status.step, new_status);
 
+    // Each advance also clears the flow's ping. The ping update rides in an unreferenced
+    // data-modifying CTE, which Postgres runs after the main UPDATE, so the status row is still
+    // locked before the runtime row, the order the two separate statements took.
     match step {
         Step::FailureStep => {
             sqlx::query!(
-                "UPDATE v2_job_status SET
+                "WITH ping AS (UPDATE v2_job_runtime SET ping = null WHERE id = $3)
+                 UPDATE v2_job_status SET
                      flow_status = JSONB_SET(
                          JSONB_SET(flow_status, ARRAY['failure_module'], $1),
                          ARRAY['step'],
@@ -6062,7 +6066,8 @@ async fn push_next_flow_job(
         }
         Step::PreprocessorStep => {
             sqlx::query!(
-                "UPDATE v2_job_status SET
+                "WITH ping AS (UPDATE v2_job_runtime SET ping = null WHERE id = $3)
+                 UPDATE v2_job_status SET
                      flow_status = JSONB_SET(
                          JSONB_SET(flow_status, ARRAY['preprocessor_module'], $1),
                          ARRAY['step'],
@@ -6079,7 +6084,8 @@ async fn push_next_flow_job(
         }
         Step::Step { idx: i, .. } => {
             sqlx::query!(
-                "UPDATE v2_job_status SET
+                "WITH ping AS (UPDATE v2_job_runtime SET ping = null WHERE id = $4)
+                 UPDATE v2_job_status SET
                      flow_status = JSONB_SET(
                          JSONB_SET(flow_status, ARRAY['modules', $1::TEXT], $2),
                          ARRAY['step'],
@@ -6098,14 +6104,6 @@ async fn push_next_flow_job(
     };
 
     potentially_crash_for_testing();
-
-    sqlx::query!(
-        "UPDATE v2_job_runtime SET ping = null WHERE id = $1",
-        flow_job.id
-    )
-    .execute(&mut *tx)
-    .warn_after_seconds(3)
-    .await?;
 
     if continue_on_same_worker || continue_with_runners {
         if !is_one_uuid {
