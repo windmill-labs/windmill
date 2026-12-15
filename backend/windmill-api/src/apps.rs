@@ -6072,6 +6072,29 @@ async fn execute_component(
         match (runnable.as_ref(), payload.raw_code, payload.id) {
             (None, None, None) if agent_path.is_some() => {
                 let agent = agent_path.as_deref().unwrap_or_default();
+                // An agent the app does not declare is a direct run, scoped as
+                // `/jobs/run/agent` scopes it.
+                if caller_named_path {
+                    match opt_authed.as_ref() {
+                        Some(viewer)
+                            if windmill_api_auth::scopes::has_app_embed_sentinel(
+                                viewer.scopes.as_deref(),
+                            ) =>
+                        {
+                            return Err(Error::NotAuthorized(format!(
+                                "{agent} is not declared by this app"
+                            )));
+                        }
+                        Some(viewer) => {
+                            check_scopes(viewer, || format!("jobs:run:agents:{agent}"))?
+                        }
+                        None => {
+                            return Err(Error::NotAuthorized(
+                                "Required to be authed in viewer mode".to_string(),
+                            ))
+                        }
+                    }
+                }
                 // Read as the identity the app runs as: reading the agent is what allows running
                 // it. The app's identity is also the run's, never the agent's own on-behalf-of.
                 let run_as = windmill_api_auth::fetch_api_authed_from_permissioned_as(
