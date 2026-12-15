@@ -420,16 +420,7 @@
 					: {
 							displayName: `Filter by trigger: ${truncateRev(path, 20)}`,
 							action: () => dispatch('filterByTriggerPath', job)
-						},
-				// The Triggered by cell shows the trigger in place of the user, so it keeps their filter.
-				...(KindIcon
-					? [
-							{
-								displayName: `Filter by triggered by: ${job.created_by}`,
-								action: () => dispatch('filterByUser', job.created_by ?? '')
-							}
-						]
-					: [])
+						}
 			]}
 			class="w-fit"
 		>
