@@ -217,7 +217,8 @@
 			{componentContainerHeight}
 			bind:initializing
 			bind:errorHandledByComponent
-			bind:inlineEditorOpened
+			{inlineEditorOpened}
+			onInlineEditRequest={() => (inlineEditorOpened = true)}
 		/>
 	</div>
 </div>
