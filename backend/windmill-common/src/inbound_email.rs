@@ -13,8 +13,9 @@ use crate::{error::Result, DB};
 /// carries the id of the last test, so a test address takes nothing away from triggers.
 const TEST_LOCAL_PART_PREFIX: &str = "windmill-setup-test-";
 
-/// The `background_task_state` row holding the last test, as `{ id, received }`: any replica may
-/// receive the mail another one is polled for. A new test replaces the previous one.
+/// The `background_task_state` row holding the last test, as `{ id }` until its first email adds
+/// `{ from, received_at }`: any replica may receive the mail another one is polled for. A new
+/// test replaces the previous one.
 const TEST_STATE_NAME: &str = "email_domain_test";
 
 #[derive(Clone, Debug, PartialEq)]
