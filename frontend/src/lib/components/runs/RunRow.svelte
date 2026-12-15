@@ -279,10 +279,10 @@
 					{/snippet}
 				</DropdownV2>
 			</div>
-		{:else if job.trigger_path && job.trigger_kind && job.trigger_kind in triggerIconMap}
+		{:else if job.trigger_path && job.trigger_kind && job.trigger_kind !== 'job' && job.trigger_kind in triggerIconMap}
 			{@const KindIcon = triggerIconMap[job.trigger_kind]}
 			{@const href = isExternal ? null : getTriggerHref(job, job.workspace_id ?? '')}
-			{@const title = `${triggerDisplayNamesMap[job.trigger_kind] ?? job.trigger_kind}: ${job.trigger_path}${job.created_by ? ` (by ${job.created_by})` : ''}`}
+			{@const title = `${getTriggerKindLabel(job)}: ${job.trigger_path}${job.created_by ? ` (by ${job.created_by})` : ''}`}
 			<div class="flex flex-row items-center gap-1 w-full min-w-0">
 				{#if href}
 					<a
@@ -328,7 +328,7 @@
 					{@const KindIcon = triggerIconMap[job.trigger_kind]}
 					<span
 						class="flex-shrink-0"
-						title={triggerDisplayNamesMap[job.trigger_kind] ?? job.trigger_kind}
+						title={getTriggerKindLabel(job)}
 					>
 						<KindIcon size={14} />
 					</span>
