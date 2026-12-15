@@ -324,6 +324,15 @@
 			</div>
 		{:else}
 			<div class="flex flex-row gap-1 items-center w-full">
+				{#if job.trigger_kind && job.trigger_kind in triggerIconMap}
+					{@const KindIcon = triggerIconMap[job.trigger_kind]}
+					<span
+						class="flex-shrink-0"
+						title={triggerDisplayNamesMap[job.trigger_kind] ?? job.trigger_kind}
+					>
+						<KindIcon size={14} />
+					</span>
+				{/if}
 				<div
 					class="text-xs font-normal text-primary truncate text-ellipsis text-left"
 					dir="rtl"
