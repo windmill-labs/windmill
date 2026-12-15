@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH updated AS (\n            UPDATE v2_job_status\n            SET flow_status = CASE\n                WHEN (flow_status->>'step')::integer < 0 THEN\n                    jsonb_set(\n                        jsonb_set(flow_status, ARRAY['preprocessor_module', 'job'], to_jsonb($1::UUID::TEXT)),\n                        ARRAY['preprocessor_module', 'type'],\n                        to_jsonb('InProgress'::text)\n                    )\n                WHEN (flow_status->>'step')::integer < COALESCE(jsonb_array_length(flow_status->'modules'), 0) THEN\n                    jsonb_set(\n                        jsonb_set(flow_status, ARRAY['modules', (flow_status->>'step')::integer::TEXT, 'job'], to_jsonb($1::UUID::TEXT)),\n                        ARRAY['modules', (flow_status->>'step')::integer::TEXT, 'type'],\n                        to_jsonb('InProgress'::text)\n                    )\n                ELSE\n                    jsonb_set(\n                        jsonb_set(flow_status, ARRAY['failure_module', 'job'], to_jsonb($1::UUID::TEXT)),\n                        ARRAY['failure_module', 'type'],\n                        to_jsonb('InProgress'::text)\n                    )\n            END\n            WHERE id = $2\n              AND (flow_status->>'step')::integer IS NOT NULL\n              AND NOT (\n                  (flow_status->>'step')::integer >= 0\n                  AND (flow_status->>'step')::integer < COALESCE(jsonb_array_length(flow_status->'modules'), 0)\n                  AND COALESCE(\n                      flow_status->'modules'->((flow_status->>'step')::integer) @> '{\"type\": \"InProgress\", \"parallel\": true}',\n                      false\n                  )\n              )\n            RETURNING\n                (flow_status->>'step')::integer AS step,\n                COALESCE(jsonb_array_length(flow_status->'modules'), 0) AS len\n        )\n        SELECT step, len FROM updated\n        UNION ALL\n        SELECT\n            (flow_status->>'step')::integer AS step,\n            COALESCE(jsonb_array_length(flow_status->'modules'), 0) AS len\n        FROM v2_job_status\n        WHERE id = $2\n          AND NOT EXISTS (SELECT 1 FROM updated)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "step",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 1,
+        "name": "len",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "507440cac2aa4a4ac98c9645df0673238334a18c29eb15975b6569a1a89ea238"
+}
