@@ -38,7 +38,7 @@
 	// Keyed by call id: a bare flag would carry the expansion onto the next message that
 	// reuses this instance. An active or failed call opens by itself, and remains open
 	// when it settles so the new diff does not disappear under the user. A call whose diff is a
-	// whole file (`write_script`, full-code `edit_code`, raw app writes and deletes) opens only
+	// whole file (`write_script`, raw app writes and deletes) opens only
 	// on failure. The key also changes on failure, so a collapse made while running cannot hide
 	// the error.
 	const toggleKey = $derived(`${message.tool_call_id}:${message.error ? 'error' : ''}`)

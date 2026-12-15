@@ -188,8 +188,6 @@
 		}
 
 		switch (chatHost.mode) {
-			case AIMode.SCRIPT:
-				return 'Modify this script...'
 			case AIMode.FLOW:
 				return 'Modify this flow...'
 			case AIMode.APP:
@@ -616,9 +614,7 @@
 	// Modes that show the rich textarea with @-context support (workspace
 	// scripts, workspace flows, code blocks, DBs, etc.).
 	const isContextEnabledMode = $derived(
-		chatHost.mode === AIMode.SCRIPT ||
-			chatHost.mode === AIMode.FLOW ||
-			chatHost.mode === AIMode.GLOBAL
+		chatHost.mode === AIMode.FLOW || chatHost.mode === AIMode.GLOBAL
 	)
 
 	const pickChips = $derived((selectedContext ?? []).filter(isPickContext))

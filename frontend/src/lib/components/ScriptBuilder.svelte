@@ -2425,7 +2425,6 @@
 				autoKind={script.auto_kind}
 				{template}
 				tag={script.tag}
-				lastSavedCode={savedScript?.content}
 				lastDeployedCode={savedScript?.content}
 				bind:args
 				bind:hasPreprocessor

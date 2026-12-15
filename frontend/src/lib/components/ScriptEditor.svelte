@@ -9,7 +9,6 @@
 		type Job,
 		JobService,
 		type Preview,
-		type ScriptLang,
 		type ScriptModule
 	} from '$lib/gen'
 	import { enterpriseLicense, userStore } from '$lib/stores'
@@ -86,9 +85,6 @@
 	import HideButton from './apps/editor/settingsPanel/HideButton.svelte'
 	import DispatchEventsButton from '$lib/components/runs/DispatchEventsButton.svelte'
 	import { SUPPORTED_CHAT_SCRIPT_LANGUAGES } from './copilot/chat/script/core'
-	import { getStringError } from './copilot/chat/utils'
-	import type { ScriptOptions } from './copilot/chat/ContextManager.svelte'
-	import { aiChatManager, AIMode } from './copilot/chat/AIChatManager.svelte'
 	import OpenInSessionButton, {
 		type OpenInSessionSource
 	} from './sessions/OpenInSessionButton.svelte'
@@ -112,7 +108,6 @@
 		type SchemaContractGraphContext
 	} from './assets/AssetGraph/schemaContracts'
 	import { editor as meditor } from 'monaco-editor'
-	import type { ReviewChangesOpts } from './copilot/chat/monaco-adapter'
 	import GitRepoViewer from './GitRepoViewer.svelte'
 	import GitRepoResourcePicker from './GitRepoResourcePicker.svelte'
 	import { updateDelegateToGitRepoConfig, insertAdditionalInventories } from '$lib/ansibleUtils'
@@ -183,7 +178,6 @@
 		captureTable?: CaptureTable | undefined
 		showCaptures?: boolean
 		stablePathForCaptures?: string
-		lastSavedCode?: string | undefined
 		lastDeployedCode?: string | undefined
 		disableAi?: boolean
 		assets?: AssetWithAltAccessType[]
@@ -261,7 +255,6 @@
 		captureTable = $bindable(undefined),
 		showCaptures = true,
 		stablePathForCaptures = '',
-		lastSavedCode = undefined,
 		lastDeployedCode = undefined,
 		disableAi = false,
 		assets = $bindable(),
@@ -1510,8 +1503,6 @@
 		if (!validCode && code && lang) {
 			await inferSchema(code, { applyInitialArgs: true })
 		}
-		aiChatManager.saveAndClear()
-		aiChatManager.changeMode(AIMode.SCRIPT)
 		if (customUi?.previewPanel?.loadLastRunOnMount) {
 			void loadLastRunIntoTestPanel()
 		}
@@ -1627,11 +1618,6 @@
 		pastPreviewsRequest?.cancel()
 		pastPreviewsRequest = undefined
 		disableCollaboration()
-		aiChatManager.scriptEditorApplyCode = undefined
-		aiChatManager.scriptEditorShowDiffMode = undefined
-		aiChatManager.scriptEditorGetLintErrors = undefined
-		aiChatManager.scriptEditorOptions = undefined
-		aiChatManager.saveAndClear()
 		// Clean up debug mode
 		if (debugMode) {
 			stopDebugging()
@@ -1798,13 +1784,6 @@
 		})
 	})
 
-	function getError(job: Job | undefined) {
-		if (job != undefined && job.type === 'CompletedJob' && !job.success) {
-			return getStringError(job.result)
-		}
-		return undefined
-	}
-
 	function showDiffMode() {
 		const model = editor?.getModel()
 		if (model == undefined) return
@@ -1818,46 +1797,6 @@
 		diffEditor?.hide()
 		editor?.show()
 	}
-
-	let error = $derived(getError(testJob))
-
-	$effect(() => {
-		;[
-			editor,
-			lastSavedCode,
-			lastDeployedCode,
-			diffMode,
-			workflowAsCodeAiContext,
-			args,
-			error,
-			lang,
-			path
-		]
-		untrack(() => {
-			const options: ScriptOptions = {
-				getCode: () => code,
-				lang: lang as ScriptLang,
-				error,
-				args: args ?? {},
-				path,
-				lastSavedCode,
-				lastDeployedCode,
-				diffMode,
-				workflowAsCode: workflowAsCodeAiContext
-			}
-			aiChatManager.scriptEditorOptions = options
-			aiChatManager.scriptEditorApplyCode = async (code: string, opts?: ReviewChangesOpts) => {
-				hideDiffMode()
-				await editor?.reviewAndApplyCode(code, opts)
-			}
-			aiChatManager.scriptEditorShowDiffMode = showDiffMode
-			aiChatManager.scriptEditorGetLintErrors = () => {
-				return (
-					editor?.getLintErrors() ?? { errorCount: 0, warningCount: 0, errors: [], warnings: [] }
-				)
-			}
-		})
-	})
 </script>
 
 <JobLoader

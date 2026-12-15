@@ -52,8 +52,8 @@ const PATHLESS_FLOW_MODE_TOOLS = new Set([
 	'get_lint_errors'
 ])
 // The edits a test group takes between two runs of a script, besides the flow and app tools
-// above. edit_code is the script editor's own, which acts on the open script.
-const SCRIPT_EDIT_TOOLS = new Set(['write_script', 'edit_script', 'edit_code'])
+// above.
+const SCRIPT_EDIT_TOOLS = new Set(['write_script', 'edit_script'])
 
 /** What the definitions in the chat showing the transcript declare, by tool name: the tools
  * that set `lookup`, those that set `testRun` with the kind of item they run, and those that
@@ -366,12 +366,11 @@ function touchesTestedItem(message: DisplayMessage, item: TestedItem): boolean {
 				? 'agent'
 				: undefined)
 	if (!kind) return false
-	const path = callPath(message, PATHLESS_FLOW_MODE_TOOLS.has(tool) || tool === 'edit_code')
+	const path = callPath(message, PATHLESS_FLOW_MODE_TOOLS.has(tool))
 	return sameTestedItem(item, { kind, path })
 }
 
-// An editor holds one item, so two pathless calls act on the same one whatever their kind:
-// the script editor's lint check is filed under the flow tools.
+// An editor holds one item, so two pathless calls act on the same one whatever their kind.
 // A call whose path has not arrived yet stays with the group, as in an edit group.
 function sameTestedItem(item: TestedItem, other: TestedItem): boolean {
 	if (item.path === '' && (other.path === '' || other.path === undefined)) return true

@@ -424,7 +424,6 @@
 		bind:scrollElement
 		onTranscriptScroll={handleTranscriptScroll}
 		pastChats={[]}
-		diffMode={false}
 		selectedContext={[]}
 		availableContext={[]}
 		hideHeader
