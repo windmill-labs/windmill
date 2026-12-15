@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+	datatableRefusal,
 	getAppTools,
 	prepareAppUserMessage,
 	type AppAIChatHelpers,
@@ -470,5 +471,31 @@ describe('prepareAppUserMessage app context', () => {
 		expect(content).toContain('**Table: main/users**')
 		expect(content).toContain('"id": "int4"')
 		expect(content).toContain('"email": "text"')
+	})
+})
+
+describe('datatableRefusal', () => {
+	const off = { enabled: false, datatable: undefined }
+
+	it("accepts only the app's own data tables", () => {
+		expect(datatableRefusal('main', ['main', 'other'], off, false)).toBeUndefined()
+		expect(datatableRefusal('billing', ['main'], off, false)).toContain('"billing" is not one')
+		expect(datatableRefusal('main', [], off, false)).toBeDefined()
+	})
+
+	it('accepts a data table added to the app during the turn', () => {
+		const tables = ['main']
+		expect(datatableRefusal('added', tables, off, false)).toBeDefined()
+		tables.push('added')
+		expect(datatableRefusal('added', tables, off, false)).toBeUndefined()
+	})
+
+	it('lets a new table go only to the data table chosen for creating them', () => {
+		const chosen = { enabled: true, datatable: 'scratch' }
+		expect(datatableRefusal('scratch', [], chosen, true)).toBeUndefined()
+		expect(datatableRefusal('scratch', [], chosen, false)).toBeDefined()
+		expect(datatableRefusal('elsewhere', [], chosen, true)).toBeDefined()
+		expect(datatableRefusal('main', [], { enabled: true, datatable: undefined }, true)).toBeUndefined()
+		expect(datatableRefusal('scratch', [], { ...chosen, enabled: false }, true)).toBeDefined()
 	})
 })

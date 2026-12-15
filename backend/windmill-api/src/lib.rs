@@ -807,7 +807,10 @@ pub async fn run_server(
                         .nest(
                             "/jobs",
                             jobs::workspaced_service()
-                                .layer(axum::middleware::from_fn(gate_role_runs)),
+                                .layer(axum::middleware::from_fn(gate_role_runs))
+                                // Outside the role gate, which authenticates the caller: the
+                                // guard decides whether the session cookie may be used at all.
+                                .layer(axum::middleware::from_fn(csrf::run_request_guard)),
                         )
                         .nest("/debug", windmill_api_debug::workspaced_service())
                         .nest("/native_triggers", {

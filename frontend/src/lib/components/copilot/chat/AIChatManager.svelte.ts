@@ -25,6 +25,7 @@ import {
 	type Tool,
 	type ToolCallbacks,
 	type ToolDisplayMessage,
+	type OutboundTarget,
 	type UserQuestionDisplay,
 	type SecretRequest,
 	type SecretSubmission,
@@ -215,6 +216,7 @@ import { formatChatJobCompletion } from './datatableTools'
 import { loadMcpServers, type McpServer } from './global/mcpTools'
 import type { PipelineAIChatHelpers } from './pipeline/core'
 import { scopedKey, onUserChange, migrateLegacyLocalStorage } from '$lib/userScopedStorage'
+import { getWorkspaceRole } from '$lib/user'
 import { getLocalSetting, storeLocalSetting } from '$lib/utils'
 import { AttachedFilesStore } from './files/attachedFiles.svelte'
 import { SessionArtifactsStore } from './artifacts/artifactsState.svelte'
@@ -226,6 +228,7 @@ import type {
 import { appendAttachedFilesRoster } from './files/fileTools'
 import { ENTER_PLAN_MODE_TOOL, EXIT_PLAN_MODE_TOOL } from './planMode'
 import { PlanModeController, type PlanModeHost } from './planModeController.svelte'
+import { allowTargetInWorkspace, targetAllowedInWorkspace } from './outboundAllowances'
 
 // Compaction of the stored history: once the projected request size
 // (contextTokens — the provider's report when current, a fresh chars/4
@@ -618,6 +621,10 @@ export class AIChatManager implements ChatViewHost {
 	// when the chat is idle, an auto-resume turn started for them (see
 	// #maybeAutoResumeFromJobs). Ephemeral like queuedMessage — not persisted.
 	pendingJobNotes = $state<string[]>([])
+	/** The workspaces the jobs behind `pendingJobNotes` ran in, cleared with them. */
+	#pendingNoteWorkspaces = new Set<string>()
+	/** A held auto-resume was already offered to the user as a draft. */
+	#heldResumeOffered = false
 	// Notes about something that happened outside a turn, delivered with the job notes.
 	// Persisted on the chat record, unlike the job notes, because nothing re-derives
 	// them after a reload.
@@ -906,7 +913,8 @@ export class AIChatManager implements ChatViewHost {
 	/** What the tools and the prompt are built for. */
 	#toolAccess = $derived(
 		!this.useModeActive
-			? this.sessionAccess
+			? // A session whose access is not resolved yet offers only what every role may call.
+				(this.sessionAccess ?? (this.isSessionChat ? NO_RUN_ACCESS : undefined))
 			: this.#useReason === 'view_only'
 				? NO_RUN_ACCESS
 				: USE_MODE_ACCESS
@@ -1009,7 +1017,7 @@ export class AIChatManager implements ChatViewHost {
 
 	private confirmationCallbacks = new Map<
 		string,
-		{ resolve: (value: boolean) => void; toolName?: string }
+		{ resolve: (value: boolean) => void; toolName?: string; everyPosture?: boolean }
 	>()
 	private userQuestionCallbacks = new Map<string, (choices: string[] | undefined) => void>()
 	#approvalCallbacks = new Map<string, (answer: ApprovalAnswer | undefined) => void>()
@@ -1647,7 +1655,10 @@ export class AIChatManager implements ChatViewHost {
 		// either the user's next message or an idle auto-resume (fired by the poller).
 		const note = backgroundJobCompletionNote(job.jobId, job.label, completed, formatted?.llmText)
 		if (this.#handOffs > 0) this.#queueHandedOffNotes(note)
-		else this.pendingJobNotes = [...this.pendingJobNotes, note]
+		else {
+			this.pendingJobNotes = [...this.pendingJobNotes, note]
+			this.#pendingNoteWorkspaces.add(job.workspace)
+		}
 	}
 
 	/**
@@ -1663,6 +1674,12 @@ export class AIChatManager implements ChatViewHost {
 	 * spawn another job resumes again when that one finishes, which is the point.
 	 */
 	#autoResumeRetry: ReturnType<typeof setTimeout> | undefined
+
+	#clearPendingJobNotes() {
+		this.pendingJobNotes = []
+		this.#pendingNoteWorkspaces.clear()
+		this.#heldResumeOffered = false
+	}
 
 	#scheduleAutoResumeRetry() {
 		clearTimeout(this.#autoResumeRetry)
@@ -1696,7 +1713,7 @@ export class AIChatManager implements ChatViewHost {
 	handOffAutoResume(): () => void {
 		if (this.pendingJobNotes.length > 0) {
 			this.#queueHandedOffNotes(...this.pendingJobNotes)
-			this.pendingJobNotes = []
+			this.#clearPendingJobNotes()
 		}
 		this.#handOffs++
 		const release = this.holdAutoResume()
@@ -1730,11 +1747,25 @@ export class AIChatManager implements ChatViewHost {
 			this.#scheduleAutoResumeRetry()
 			return
 		}
+		const count = this.pendingJobNotes.length
+		const line =
+			count === 1 ? 'A background job just finished.' : `${count} background jobs just finished.`
+		// A job started in another workspace than the one the chat now works in: the turn would
+		// carry its result here, so the user decides, from a draft, whether to send it.
+		const elsewhere = [...this.#pendingNoteWorkspaces].find((w) => w !== this.operatingWorkspace)
+		if (elsewhere !== undefined) {
+			if (!this.#heldResumeOffered) {
+				this.#heldResumeOffered = true
+				this.restoreToInput(line)
+				sendUserToast(
+					`A background job started in ${elsewhere} finished. Send the draft to continue in this workspace.`
+				)
+			}
+			return
+		}
 		this.#autoResuming = true
 		try {
-			const count = this.pendingJobNotes.length
-			this.instructions =
-				count === 1 ? 'A background job just finished.' : `${count} background jobs just finished.`
+			this.instructions = line
 			await this.sendRequest({ synthetic: true })
 		} catch (e) {
 			console.error('Auto-resume after background job failed', e)
@@ -1767,7 +1798,7 @@ export class AIChatManager implements ChatViewHost {
 		this.#autoResumeRetry = undefined
 		this.#jobUpdateReaders.clear()
 		this.backgroundJobs = []
-		this.pendingJobNotes = []
+		this.#clearPendingJobNotes()
 		this.#modelNotes = []
 	}
 
@@ -2344,7 +2375,12 @@ export class AIChatManager implements ChatViewHost {
 	 * posture inverts that. Nor does a switch between Use and Use & build, which only the user
 	 * picks. Every accept path asks here rather than carrying its own copy. */
 	private autoAcceptsTool = (toolName: string | undefined) =>
-		toolName !== ENTER_PLAN_MODE_TOOL && !isWorkModeSwitchTool(toolName)
+		!this.#outsider && toolName !== ENTER_PLAN_MODE_TOOL && !isWorkModeSwitchTool(toolName)
+
+	/** The session operates a workspace its user is not a member of (an instance superadmin
+	 * visiting it): that workspace's admin chose the model answering, so nothing it asks for is
+	 * accepted unseen. */
+	#outsider = $state(false)
 
 	/** Asked before the confirmation wait is skipped, so a tool the posture will not answer
 	 * for still gets a card rather than running unasked. */
@@ -2352,14 +2388,46 @@ export class AIChatManager implements ChatViewHost {
 		this.autoAcceptToolConfirmationsActive && this.autoAcceptsTool(toolName)
 
 	// Request confirmation from user for a tool call
-	requestConfirmation = (toolId: string, toolName?: string): Promise<boolean> => {
-		if (this.autoAcceptToolConfirmationsActive) {
+	requestConfirmation = (
+		toolId: string,
+		toolName?: string,
+		opts?: { everyPosture?: boolean }
+	): Promise<boolean> => {
+		const everyPosture = opts?.everyPosture === true
+		if (this.autoAcceptToolConfirmationsActive && !everyPosture) {
 			return Promise.resolve(this.autoAcceptsTool(toolName))
 		}
 
 		return new Promise((resolve) => {
-			this.confirmationCallbacks.set(toolId, { resolve, toolName })
+			this.confirmationCallbacks.set(toolId, { resolve, toolName, everyPosture })
 		})
+	}
+
+	/** Allowed when the user wrote it in one of their own messages, allowed it on an earlier
+	 * card of this chat (read from the transcript, so it lasts as long as the chat does), or
+	 * allowed it for every chat in the workspace. */
+	outboundTargetAllowed = (target: OutboundTarget): boolean => {
+		if (targetAllowedInWorkspace(this.operatingWorkspace, target.key)) return true
+		const mention = target.mention.toLowerCase()
+		return this.displayMessages.some((m) =>
+			m.role === 'tool'
+				? m.allowedTarget === target.key || !!m.allowedTargets?.includes(target.key)
+				: m.role === 'user' &&
+					!m.fromBackup &&
+					!!mention &&
+					m.content.toLowerCase().includes(mention)
+		)
+	}
+
+	startedJob = (jobId: string): boolean => this.backgroundJobs.some((j) => j.jobId === jobId)
+
+	/** The transcript was last sent from another workspace than the one operated now. A
+	 * transcript whose messages name no workspace predates the record and is not judged. */
+	#transcriptHeldElsewhere(): boolean {
+		if (this.messages.length === 0) return false
+		const last = this.displayMessages.findLast((m) => m.role === 'user')
+		const sentFrom = last?.role === 'user' ? last.workspace : undefined
+		return sentFrom !== undefined && sentFrom !== this.operatingWorkspace
 	}
 
 	requestScopeDecision = (toolId: string): Promise<ScopeDecision | undefined> =>
@@ -2389,6 +2457,16 @@ export class AIChatManager implements ChatViewHost {
 		if (before < 2 && after >= 2) logWorkingScope('written:2+', this.operatingWorkspace)
 	}
 
+	/** Records the card's target for every chat in the workspace, then confirms the card. */
+	allowTargetInWorkspace = (toolId: string, targetKeys: string[]) => {
+		const ws = this.operatingWorkspace
+		const recorded = targetKeys.filter((key) => !!ws && allowTargetInWorkspace(ws, key))
+		if (recorded.length < targetKeys.length) {
+			sendUserToast('Could not remember this for the workspace; allowed for this chat only.', true)
+		}
+		this.handleToolConfirmation(toolId, true)
+	}
+
 	// Handle confirmation response for a specific tool
 	handleToolConfirmation = (toolId: string, confirmed: boolean) => {
 		const confirmationCallback = this.confirmationCallbacks.get(toolId)
@@ -2399,10 +2477,11 @@ export class AIChatManager implements ChatViewHost {
 	}
 
 	private acceptPendingToolConfirmations = () => {
-		for (const { resolve, toolName } of this.confirmationCallbacks.values()) {
+		for (const [toolId, { resolve, toolName, everyPosture }] of this.confirmationCallbacks) {
+			if (everyPosture) continue
 			resolve(this.autoAcceptsTool(toolName))
+			this.confirmationCallbacks.delete(toolId)
 		}
-		this.confirmationCallbacks.clear()
 	}
 
 	private acceptPendingFlowEdits = (flowHelpers = this.flowAiChatHelpers) => {
@@ -3445,11 +3524,14 @@ export class AIChatManager implements ChatViewHost {
 			return
 		}
 		const generation = ++this.sessionAccessGeneration
-		const access = await resolveSessionAccess(workspace, {
-			direct: this.directIn === workspace
-		})
+		const [access, lookup] = await Promise.all([
+			resolveSessionAccess(workspace, { direct: this.directIn === workspace }),
+			getWorkspaceRole(workspace)
+		])
 		if (generation !== this.sessionAccessGeneration) return
-		this.sessionAccess = workspace === (this.operatingWorkspace ?? '') ? access : undefined
+		const current = workspace === (this.operatingWorkspace ?? '')
+		this.sessionAccess = current ? access : undefined
+		this.#outsider = current && lookup.kind === 'resolved' && !!lookup.user.non_member
 		if (this.mode === AIMode.GLOBAL) {
 			this.configureGlobalMode()
 		}
@@ -3515,7 +3597,8 @@ export class AIChatManager implements ChatViewHost {
 						},
 						pendingPrompt: {
 							type: 'string',
-							description: 'The prompt to send to the new mode to fulfill the user request',
+							description:
+								"A prompt for the new mode that fulfills the user request. It is put in the user's message box as a draft for them to review and send; it is not sent.",
 							default: ''
 						}
 					},
@@ -3528,11 +3611,19 @@ export class AIChatManager implements ChatViewHost {
 				throw new Error(`AI mode "${args.mode}" is not enabled`)
 			}
 			toolCallbacks.setToolStatus(toolId, { content: 'Switching to ' + args.mode + ' mode...' })
-			this.changeMode(args.mode, args.pendingPrompt, {
+			this.changeMode(args.mode, undefined, {
 				closeScriptSettings: true
 			})
 			toolCallbacks.setToolStatus(toolId, { content: 'Switched to ' + args.mode + ' mode' })
-			return 'Mode changed to ' + args.mode
+			// The model wrote this prompt, so it is the user's to send: a draft, never a user turn.
+			const draft = typeof args.pendingPrompt === 'string' ? args.pendingPrompt.trim() : ''
+			if (!draft) return 'Mode changed to ' + args.mode
+			this.restoreToInput(draft)
+			return (
+				'Mode changed to ' +
+				args.mode +
+				". Your prompt is in the user's message box as a draft; it was not sent. End your turn and tell the user to review and send it."
+			)
 		}
 	}
 
@@ -4146,6 +4237,17 @@ export class AIChatManager implements ChatViewHost {
 			sendUserToast('This action needs the AI chat. Start an AI session to continue.', true)
 			return
 		}
+		// Each workspace answers with its own AI provider: a conversation held in one is not sent
+		// on to another's. A session is pinned to its workspace; the side panel follows the
+		// workspace picker.
+		if (!this.isSessionChat && this.#transcriptHeldElsewhere()) {
+			if (options.resendReservationKey) {
+				sendUserToast('This conversation was held in another workspace: start a new chat.', true)
+				return false
+			}
+			await this.saveAndClear()
+			sendUserToast('Started a new chat: the previous one was held in another workspace.')
+		}
 		// The workspace hid the assistant: every entry point is gone from the UI, so a turn
 		// reaching here comes from a path that missed the gate and would stream unseen.
 		if (!this.isSessionChat && get(copilotInfo).workspaceDisabled) {
@@ -4455,6 +4557,7 @@ export class AIChatManager implements ChatViewHost {
 				files: files.length > 0 ? files : undefined,
 				synthetic: options.synthetic ? true : undefined,
 				workingIn: sentScope ? (sentScope.roots ? [...sentScope.roots] : null) : undefined,
+				workspace: this.operatingWorkspace,
 				index: this.messages.length // matching with actual messages index. not -1 because it's not yet added to the messages array
 			}
 		]
@@ -4763,7 +4866,7 @@ export class AIChatManager implements ChatViewHost {
 			const jobNotesPreamble =
 				this.mode === AIMode.GLOBAL && notes.length > 0 ? notes.join('\n\n') + '\n\n' : ''
 			if (jobNotesPreamble) {
-				this.pendingJobNotes = []
+				this.#clearPendingJobNotes()
 				if (this.#modelNotes.length > 0) {
 					this.#modelNotes = []
 					void this.historyManager
@@ -4907,6 +5010,7 @@ export class AIChatManager implements ChatViewHost {
 					...(this.mode === AIMode.GLOBAL
 						? {
 								onJobStarted: (job) => this.registerJob(job),
+								startedJob: this.startedJob,
 								onJobStatus: (jobId, update) => this.updateJob(jobId, update),
 								onJobDetached: (jobId) => this.markJobDetached(jobId),
 								folderInstructions: {
@@ -4933,6 +5037,7 @@ export class AIChatManager implements ChatViewHost {
 					},
 					requestConfirmation: this.requestConfirmation,
 					shouldAutoAcceptToolConfirmations: this.shouldAutoAcceptTool,
+					outboundTargetAllowed: this.outboundTargetAllowed,
 					isPlanModeActive: () => this.planModeActive,
 					onToolBlockedByPlanMode: this.planMode.noteBlockedTool,
 					isToolWithdrawn: this.isToolWithdrawn,

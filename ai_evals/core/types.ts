@@ -1,31 +1,6 @@
-export const EVAL_MODES = ["cli", "flow", "script", "app", "global"] as const;
+export const EVAL_MODES = ["cli", "global"] as const;
 
 export type EvalMode = (typeof EVAL_MODES)[number];
-
-export interface EvalCaseRuntimeBackendPreview {
-  args?: Record<string, unknown>;
-  timeoutSeconds?: number;
-}
-
-export type EvalCaseRuntimeAppAdditionalContext =
-  | {
-      type: "frontend";
-      path: string;
-    }
-  | {
-      type: "backend";
-      key: string;
-    }
-  | {
-      type: "datatable";
-      datatableName: string;
-      schema: string;
-      table: string;
-    };
-
-export interface EvalCaseRuntimeAppContextSpec {
-  additional?: EvalCaseRuntimeAppAdditionalContext[];
-}
 
 export interface EvalCaseRuntimeSpec {
   maxTurns?: number;
@@ -36,8 +11,6 @@ export interface EvalCaseRuntimeSpec {
   // Global mode: the user's side of each request_secret card, in the order the cards open; a
   // card past the last one is dismissed. Unset, the tool reports that it cannot show the card.
   secretRequests?: EvalSecretRequestAnswer[];
-  backendPreview?: EvalCaseRuntimeBackendPreview;
-  appContext?: EvalCaseRuntimeAppContextSpec;
   // Global mode: code the user selected in an editor and attached to the prompt.
   codeSelections?: EvalCaseCodeSelection[];
   // Global mode: run as a session chat (preview tools + session prompt) vs the standalone chat.
@@ -80,81 +53,6 @@ export interface EvalCaseProfile {
   };
   /** The operator role's Hub setting: `"all"` or `{ <integration>: "none" | "read" | "write" }`. */
   hub?: "all" | Record<string, "none" | "read" | "write">;
-}
-
-export interface FlowValidationSpec {
-  schemaRequiredPaths?: string[];
-  schemaAnyOf?: Array<{
-    requiredPaths: string[];
-  }>;
-  exactTopLevelStepIds?: string[];
-  topLevelStepIds?: string[];
-  topLevelStepOrder?: string[];
-  topLevelStepTypeCountsAtLeast?: Array<{
-    type: string;
-    count: number;
-  }>;
-  topLevelStepTypes?: Array<{
-    id: string;
-    type: string | string[];
-  }>;
-  moduleRules?: Array<{
-    id: string;
-    hasStopAfterIf?: boolean;
-    hasStopAfterAllItersIf?: boolean;
-    immediateChildStepIds?: string[];
-    exactImmediateChildStepIds?: string[];
-    immediateChildStepTypes?: Array<{
-      id: string;
-      type: string;
-    }>;
-    requiredInputTransforms?: Array<{
-      type?: string;
-      expr?: string;
-      exprAnyOf?: string[];
-      value?: string | number | boolean | null;
-    }>;
-  }>;
-  moduleFieldRules?: Array<{
-    id: string;
-    path: string;
-    equals: string | number | boolean | null;
-  }>;
-  resolveResultsRefs?: boolean;
-  requireSpecialModules?: Array<"preprocessor_module" | "failure_module">;
-  requireSuspendSteps?: Array<{
-    id: string;
-    requiredEvents?: number;
-    resumeRequiredStringFieldAnyOf?: string[];
-  }>;
-}
-
-export interface AppValidationSpec {
-  requiredFrontendPaths?: string[];
-  requiredFrontendFileContent?: Array<{
-    path: string;
-    includes: string[];
-  }>;
-  requiredBackendRunnableKeys?: string[];
-  requiredBackendRunnableTypes?: Array<{
-    key: string;
-    type: string;
-  }>;
-  requiredBackendRunnableContent?: Array<{
-    key: string;
-    includes: string[];
-  }>;
-  backendRunnableCountAtLeast?: number;
-  datatableCountAtLeast?: number;
-  datatableTableCountAtLeast?: number;
-  datatableTableCountExactly?: number;
-  requiredDatatables?: Array<{
-    schema: string;
-    table: string;
-    datatableName?: string;
-  }>;
-  requiredToolsUsed?: string[];
-  forbiddenAppContent?: string[];
 }
 
 export interface GlobalDraftRequirement {
@@ -258,7 +156,7 @@ export interface ToolCallArgumentRule {
    * Universal over calls: every recorded call to `tool` must carry `field` as
    * exactly one of these strings. Use when a near-miss would still satisfy a
    * prefix — a resource reference like `$res:f/a/b` shares its prefix with the
-   * wrong `$res:f/a/b_backup`, and the mock never resolves it to catch that.
+   * wrong `$res:f/a/b_backup`.
    */
   stringEqualsAnyOf?: string[];
   /**
@@ -316,11 +214,6 @@ export interface ToolValidationSpec {
   toolCallArgsSameCall?: ToolCallSameCallRule[];
 }
 
-export type EvalValidationSpec =
-  | FlowValidationSpec
-  | AppValidationSpec
-  | GlobalValidationSpec;
-
 /**
  * Expectations on what the assistant SAID, for cases where the deliverable is
  * partly a warning to the user. The `global` judge only ever sees the resulting
@@ -350,7 +243,7 @@ export interface EvalCase {
   prompt: string;
   initialPath?: string;
   expectedPath?: string;
-  validate?: EvalValidationSpec;
+  validate?: GlobalValidationSpec;
   toolExpect?: ToolValidationSpec;
   cliExpect?: CliValidationSpec;
   assistantExpect?: AssistantValidationSpec;
@@ -381,11 +274,6 @@ export interface JudgeResult {
 export interface BenchmarkArtifactFile {
   path: string;
   content: string;
-}
-
-export interface BackendValidationResult {
-  checks: BenchmarkCheck[];
-  artifactFiles?: BenchmarkArtifactFile[];
 }
 
 export interface BenchmarkTokenUsage {
@@ -472,15 +360,6 @@ export interface ModeRunner<TInitial, TExpected, TActual> {
     actual: TActual;
     run: ModeRunOutput<TActual>;
   }): BenchmarkCheck[];
-  backendValidate?(input: {
-    evalCase: EvalCase;
-    prompt: string;
-    initial: TInitial | undefined;
-    expected: TExpected | undefined;
-    actual: TActual;
-    run: ModeRunOutput<TActual>;
-    context: ModeRunContext;
-  }): Promise<BackendValidationResult | null>;
   buildArtifacts?(actual: TActual): BenchmarkArtifactFile[];
   /**
    * Optional transform applied to `actual` before it is handed to the LLM judge.
@@ -544,14 +423,12 @@ export interface BenchmarkRunResult {
 export type FrontendBenchmarkProgressEvent =
   | {
       type: "run-start";
-      surface: Exclude<EvalMode, "cli">;
       totalCases: number;
       runs: number;
       concurrency: number;
     }
   | {
       type: "attempt-start";
-      surface: Exclude<EvalMode, "cli">;
       caseId: string;
       caseNumber: number;
       totalCases: number;
@@ -560,7 +437,6 @@ export type FrontendBenchmarkProgressEvent =
     }
   | {
       type: "attempt-finish";
-      surface: Exclude<EvalMode, "cli">;
       caseId: string;
       caseNumber: number;
       totalCases: number;
@@ -573,7 +449,6 @@ export type FrontendBenchmarkProgressEvent =
     }
   | {
       type: "assistant-message-start";
-      surface: Exclude<EvalMode, "cli">;
       caseId: string;
       caseNumber: number;
       totalCases: number;
@@ -582,7 +457,6 @@ export type FrontendBenchmarkProgressEvent =
     }
   | {
       type: "assistant-chunk";
-      surface: Exclude<EvalMode, "cli">;
       caseId: string;
       caseNumber: number;
       totalCases: number;
@@ -592,7 +466,6 @@ export type FrontendBenchmarkProgressEvent =
     }
   | {
       type: "assistant-message-end";
-      surface: Exclude<EvalMode, "cli">;
       caseId: string;
       caseNumber: number;
       totalCases: number;
@@ -601,7 +474,6 @@ export type FrontendBenchmarkProgressEvent =
     }
   | {
       type: "tool-call";
-      surface: Exclude<EvalMode, "cli">;
       caseId: string;
       caseNumber: number;
       totalCases: number;

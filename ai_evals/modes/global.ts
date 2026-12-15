@@ -1,6 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import { basename } from "node:path";
-import { loadAppFixtureForEval } from "../adapters/frontend/core/app/appFixtureLoader";
+import { loadAppFixture } from "../adapters/frontend/core/global/appFixtureLoader";
 import {
   runGlobalEval,
   type GlobalLiveEditorDraftFixture,
@@ -106,8 +106,7 @@ async function loadGlobalInitialFixture(
   path: string,
 ): Promise<GlobalInitialFixture> {
   if ((await stat(path)).isDirectory()) {
-    const { initialFrontend, initialBackend, initialDatatables } =
-      await loadAppFixtureForEval(path);
+    const { frontend, backend, datatables } = await loadAppFixture(path);
     const name = basename(path);
     return {
       workspace: {
@@ -116,9 +115,9 @@ async function loadGlobalInitialFixture(
             path: `f/evals/global/${name}`,
             summary: name,
             value: {
-              files: initialFrontend,
-              runnables: initialBackend,
-              data: initialDatatables,
+              files: frontend,
+              runnables: backend,
+              data: datatables,
             },
           },
         ],

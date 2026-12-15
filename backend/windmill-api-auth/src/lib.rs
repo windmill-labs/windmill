@@ -155,21 +155,31 @@ impl ApiAuthed {
     }
 
     /// The `trigger_kind` a run started through a `/jobs/run*` route is stamped with: a trigger
-    /// that built its own metadata always wins, and a run driven by any other token — webhooks,
-    /// the CLI, the SDKs — is `webhook`, matching the `wm_trigger.kind` the preprocessor already
-    /// reports for these routes. Derived from the token, never from the request, because the
-    /// column is authority-bearing for other kinds (`app` marks a file as app-produced).
+    /// that built its own metadata always wins, a run started with a job's own `WM_TOKEN` is
+    /// [`JobTriggerKind::Job`] and names that job, and a run driven by any other token —
+    /// webhooks, the CLI, the SDKs outside a job — is `webhook`, matching the `wm_trigger.kind`
+    /// the preprocessor already reports for these routes. Derived from the token, never from the
+    /// request, because the column is authority-bearing for other kinds (`app` marks a file as
+    /// app-produced).
     ///
-    /// A browser session is [`JobTriggerKind::Ui`], left unstamped until every worker can decode
-    /// that label: an older one would strand the jobs carrying it.
+    /// A browser session is [`JobTriggerKind::Ui`]. Until every worker can decode those two
+    /// labels, a session's run is left unstamped and a job's is `webhook`: an older worker
+    /// would strand the jobs carrying them.
     pub fn trigger_or_fallback(&self, trigger: Option<TriggerMetadata>) -> Option<TriggerMetadata> {
         if trigger.is_some() {
             return trigger;
         }
+        let any_kind_decodes = || {
+            windmill_common::min_version::MIN_VERSION_SUPPORTS_ANY_TRIGGER_KIND.met_conservatively()
+        };
         if self.is_session_token {
-            return windmill_common::min_version::MIN_VERSION_SUPPORTS_UI_TRIGGER_KIND
-                .met_conservatively()
-                .then(|| TriggerMetadata::new(None, JobTriggerKind::Ui));
+            return any_kind_decodes().then(|| TriggerMetadata::new(None, JobTriggerKind::Ui));
+        }
+        if let Some(job_id) = self.job_id.filter(|_| any_kind_decodes()) {
+            return Some(TriggerMetadata::new(
+                Some(job_id.to_string()),
+                JobTriggerKind::Job,
+            ));
         }
         Some(TriggerMetadata::new(None, JobTriggerKind::Webhook))
     }
@@ -1296,7 +1306,7 @@ pub async fn gate_operator_writes(
 /// prefix is, so a run route added later is gated without its author doing anything; the
 /// exceptions are code tooling gated by `code` (dependency locks, inline dynamic selects) or steps
 /// of a run already started (workflow-as-code), which a view-only member's scheduled or triggered
-/// runs still need.
+/// runs still need. A deployed dynamic select checks `run` in its handler, which tells it apart.
 fn starts_run(path: &str) -> bool {
     let mut segments = path.trim_start_matches('/').split('/');
     match (segments.next(), segments.next()) {
@@ -2068,10 +2078,11 @@ mod tests {
         );
     }
 
-    /// A browser session is the one shape stamped `ui`, and only once every worker can decode
-    /// it. Every other label — every shape a member can pass to `create_token` — is `webhook`.
+    /// A browser session is the one shape stamped `ui` and a job's token the one stamped `job`,
+    /// each only once every worker can decode it. Every other label — every shape a member can
+    /// pass to `create_token` — is `webhook`.
     #[test]
-    fn only_a_browser_session_is_stamped_ui() {
+    fn only_sessions_and_job_tokens_are_not_stamped_webhook() {
         use windmill_common::min_version::MIN_VERSION;
         let kind_of = |label: Option<&str>| {
             ApiAuthed {
@@ -2089,6 +2100,15 @@ mod tests {
         assert_eq!(kind_of(Some("session")), None, "a worker predates ui");
         MIN_VERSION.store(std::sync::Arc::new(semver::Version::new(1, 776, 0)));
         assert_eq!(kind_of(Some("session")).as_deref(), Some("ui"));
+        let job_id = uuid::Uuid::from_u128(1);
+        let from_job = ApiAuthed { job_id: Some(job_id), ..Default::default() };
+        let stamped = from_job.trigger_or_fallback(None).unwrap();
+        assert_eq!(stamped.trigger_kind.to_string(), "job");
+        assert_eq!(stamped.trigger_path, Some(job_id.to_string()));
+        MIN_VERSION.store(std::sync::Arc::new(semver::Version::new(1, 775, 0)));
+        let stamped = from_job.trigger_or_fallback(None).unwrap();
+        assert_eq!(stamped.trigger_kind.to_string(), "webhook");
+        assert_eq!(stamped.trigger_path, None);
         MIN_VERSION.store(before);
 
         for label in [
@@ -2099,7 +2119,7 @@ mod tests {
             Some("ephemeral-webhook-google-abc12"),
             Some("mcp-oauth-mcp-client-9f3a1c"),
             Some(""),
-            // A label-less token: the job WM_TOKEN, and any token created without one.
+            // A token created without a label.
             None,
         ] {
             assert_eq!(

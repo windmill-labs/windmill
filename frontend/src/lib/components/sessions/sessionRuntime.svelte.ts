@@ -868,6 +868,11 @@ function createRuntime(session: Session): SessionRuntime {
 	let appRunsProvider: RawAppRunsProvider | undefined = undefined
 	let screenshotRequester: RawAppScreenshotRequester | undefined = undefined
 
+	// Before the first send: until it resolves the session offers only read-only tools.
+	void manager
+		.refreshSessionAccess()
+		.catch((e) => console.error('Failed to resolve session access', e))
+
 	return {
 		sessionId: session.id,
 		manager,
@@ -1484,7 +1489,7 @@ setOpenPreviewHandler(async ({ sessionId: callerSessionId, kind, path, mode }) =
 		const view = mode === 'view'
 		const result = getOrCreateRuntime(session).previewTabs.open(
 			view
-				? { type: 'page', href: `/agents/get/${path}`, label: path }
+				? { type: 'page', href: itemRoute('/agents/get', path), label: path }
 				: { type: 'pageitem', ref: { kind: 'resource', path } }
 		)
 		const side = view ? 'deployed page' : 'editor'

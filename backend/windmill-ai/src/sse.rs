@@ -100,6 +100,83 @@ lazy_static::lazy_static! {
         .parse::<bool>()
         .unwrap_or(false);
 }
+/// Most bytes one SSE event may span. The SSE decoder buffers an event until the blank line
+/// that ends it, so without a bound a provider that never sends one grows it without limit.
+pub const MAX_SSE_EVENT_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug)]
+pub enum SseBodyError {
+    Transport(reqwest::Error),
+    EventTooLarge,
+}
+
+impl std::fmt::Display for SseBodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SseBodyError::Transport(e) => e.fmt(f),
+            SseBodyError::EventTooLarge => write!(
+                f,
+                "stream event larger than {} MiB",
+                MAX_SSE_EVENT_BYTES / (1024 * 1024)
+            ),
+        }
+    }
+}
+
+/// Bytes since the last blank line, so since the start of the event being decoded.
+#[derive(Default)]
+struct EventSpan {
+    bytes: usize,
+    after_newline: bool,
+}
+
+impl EventSpan {
+    /// Whether the event in progress stays within [`MAX_SSE_EVENT_BYTES`] after `chunk`.
+    fn feed(&mut self, chunk: &[u8]) -> bool {
+        for &b in chunk {
+            match b {
+                b'\n' => {
+                    if self.after_newline {
+                        self.bytes = 0;
+                    }
+                    self.after_newline = true;
+                }
+                b'\r' => {}
+                _ => {
+                    self.after_newline = false;
+                    self.bytes += 1;
+                }
+            }
+            if self.bytes > MAX_SSE_EVENT_BYTES {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// The response body, ending in [`SseBodyError::EventTooLarge`] once one event passes
+/// [`MAX_SSE_EVENT_BYTES`].
+pub fn bounded_events(
+    response: Response,
+) -> impl futures::Stream<Item = Result<bytes::Bytes, SseBodyError>> {
+    let mut span = EventSpan::default();
+    let mut failed = false;
+    response.bytes_stream().map_while(move |chunk| {
+        if failed {
+            return None;
+        }
+        Some(match chunk {
+            Ok(chunk) if span.feed(&chunk) => Ok(chunk),
+            Ok(_) => {
+                failed = true;
+                Err(SseBodyError::EventTooLarge)
+            }
+            Err(e) => Err(SseBodyError::Transport(e)),
+        })
+    })
+}
+
 #[allow(async_fn_in_trait)]
 pub trait SSEParser {
     async fn parse_event_data(&mut self, data: &str) -> Result<(), Error>;
@@ -113,7 +190,7 @@ pub trait SSEParser {
     }
 
     async fn parse_events(&mut self, response: Response) -> Result<(), Error> {
-        let mut stream = response.bytes_stream().eventsource();
+        let mut stream = bounded_events(response).eventsource();
         let mut consecutive_errors = 0;
 
         while let Some(event) = stream.next().await {
@@ -126,10 +203,16 @@ pub trait SSEParser {
 
                     self.parse_event_data(&event.data).await?;
                 }
+                Err(EventStreamError::Transport(SseBodyError::EventTooLarge)) => {
+                    return Err(Error::AIError(format!(
+                        "The AI provider sent a stream event larger than {} MiB",
+                        MAX_SSE_EVENT_BYTES / (1024 * 1024)
+                    )));
+                }
                 // The body ends right after a transport error, so it cannot be skipped
                 // like a malformed event. A timeout spent the caller's whole budget.
                 Err(EventStreamError::Transport(_)) if self.is_complete() => break,
-                Err(EventStreamError::Transport(e)) => {
+                Err(EventStreamError::Transport(SseBodyError::Transport(e))) => {
                     let message =
                         format!("The connection to the AI provider broke off mid-response: {e}");
                     return Err(if e.is_timeout() {
@@ -1162,6 +1245,19 @@ impl SSEParser for OpenAIResponsesSSEParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_size_is_counted_per_event() {
+        let mut span = EventSpan::default();
+        let small = format!("data: {}\n\n", "x".repeat(1024 * 1024));
+        for _ in 0..64 {
+            assert!(span.feed(small.as_bytes()), "small events never add up");
+        }
+        let mut span = EventSpan::default();
+        let one_line = "x".repeat(1024 * 1024);
+        let fed = (0..64).all(|_| span.feed(one_line.as_bytes()));
+        assert!(!fed, "a single event past the cap is refused");
+    }
 
     #[test]
     fn reasoning_token_delta_serializes_with_snake_case_tag() {

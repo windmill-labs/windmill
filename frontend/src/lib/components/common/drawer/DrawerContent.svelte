@@ -88,6 +88,7 @@
 					use:triggerableByAI={{
 						id: `close-${aiId}`,
 						description: `Close ${aiDescription}`,
+						navigation: true,
 						callback: () => {
 							dispatch('close')
 						}
