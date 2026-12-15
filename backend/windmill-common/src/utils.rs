@@ -1526,19 +1526,38 @@ pub async fn get_custom_pg_instance_password(db: &DB) -> Result<String> {
 /// capability is carried by the `rds_replication` role instead. Both privilege failures
 /// raise `insufficient_privilege`, so the attribute is attempted first and the provider
 /// role is the fallback.
+///
+/// Each grant is skipped when already in place: on PG 16+ a non-superuser may neither alter a
+/// role that has REPLICATION nor re-grant a membership without ADMIN OPTION on the granted role,
+/// so an unconditional statement fails every boot once the role was set up by a superuser.
 const GRANT_REPLICATION_CAPABILITY_PLPGSQL: &str = r#"
-            BEGIN
-                EXECUTE 'ALTER ROLE custom_instance_replication_user REPLICATION';
-            EXCEPTION WHEN insufficient_privilege THEN
-                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rds_replication') THEN
-                    EXECUTE 'GRANT rds_replication TO custom_instance_replication_user';
-                ELSE
-                    RAISE;
-                END IF;
-            END;
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'custom_instance_replication_user' AND rolreplication)
+                AND NOT EXISTS (
+                    SELECT 1 FROM pg_auth_members m
+                    JOIN pg_roles g ON g.oid = m.roleid
+                    JOIN pg_roles u ON u.oid = m.member
+                    WHERE g.rolname = 'rds_replication' AND u.rolname = 'custom_instance_replication_user')
+            THEN
+                BEGIN
+                    EXECUTE 'ALTER ROLE custom_instance_replication_user REPLICATION';
+                EXCEPTION WHEN insufficient_privilege THEN
+                    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rds_replication') THEN
+                        EXECUTE 'GRANT rds_replication TO custom_instance_replication_user';
+                    ELSE
+                        RAISE;
+                    END IF;
+                END;
+            END IF;
 
             IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'custom_instance_user') THEN
-                EXECUTE 'GRANT custom_instance_user TO custom_instance_replication_user';
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_auth_members m
+                    JOIN pg_roles g ON g.oid = m.roleid
+                    JOIN pg_roles u ON u.oid = m.member
+                    WHERE g.rolname = 'custom_instance_user' AND u.rolname = 'custom_instance_replication_user')
+                THEN
+                    EXECUTE 'GRANT custom_instance_user TO custom_instance_replication_user';
+                END IF;
                 -- Stripping REPLICATION off custom_instance_user is a cleanup, so it is both
                 -- guarded and best-effort: the clause is superuser-only on PG <= 15 even when the
                 -- attribute is already unset, and failing it must not roll back the role above.

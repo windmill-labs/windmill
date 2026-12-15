@@ -35,8 +35,10 @@ pub async fn custom_migrations(migrator: &mut CustomMigrator) -> Result<(), Erro
             "Could not provision custom_instance_replication_user: {err:#}. Postgres triggers on \
              custom-instance datatables will not work until the role can open replication \
              connections: grant the role owning DATABASE_URL either SUPERUSER or (PG 16+) the \
-             REPLICATION attribute. On AWS RDS this is handled by granting rds_replication, which \
-             requires no change; other managed providers are not covered"
+             REPLICATION attribute, plus (PG 16+, non-superuser) ADMIN OPTION on custom_instance_user: \
+             GRANT custom_instance_user TO <user> WITH ADMIN OPTION, INHERIT FALSE, SET FALSE. On AWS \
+             RDS replication is handled by granting rds_replication, which requires no change; other \
+             managed providers are not covered"
         );
     }
 
