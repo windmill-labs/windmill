@@ -289,6 +289,9 @@ pub async fn caller_run_args(
     run_query: &mut RunJobQuery,
     args: PushArgsOwned,
 ) -> error::Result<PushArgsOwned> {
+    if run_query.dynamic_select {
+        require_declared_dynamic_select(db, w_id, schema.as_ref(), &args).await?;
+    }
     let restricted = restricted_caller(authed);
     if restricted {
         refuse_restricted_run_query(run_query)?;
@@ -459,13 +462,62 @@ async fn drop_reserved_run_args(
     Ok(())
 }
 
-/// The dynamic-select functions `schema` declares (`format: dynselect-<name>` or
-/// `dynmultiselect-<name>`), at any depth: a property of an object input can be one.
+/// The identity a run is pushed with, which its job token is minted from. A dynamic select runs
+/// the runnable's code as the caller to list an input's options, often as a form loads, so it
+/// gets the caller's identity without admin rights.
+pub fn job_authed(authed: &ApiAuthed, dynamic_select: bool) -> windmill_common::db::Authed {
+    let mut job_authed: windmill_common::db::Authed = authed.clone().into();
+    if dynamic_select {
+        job_authed.is_admin = false;
+    }
+    job_authed
+}
+
+/// The dynamic-select functions the runnable's schema declares; see
+/// [`declared_dynamic_select_functions`].
 async fn dynamic_select_functions(
     db: &DB,
     w_id: &str,
     schema: &RunSchema,
 ) -> error::Result<HashSet<String>> {
+    Ok(match runnable_schema(db, w_id, schema).await? {
+        Some(schema) => declared_dynamic_select_functions(&schema),
+        None => HashSet::new(),
+    })
+}
+
+/// Refuses a dynamic-select run whose `_ENTRYPOINT_OVERRIDE` is missing or names a function the
+/// version being run does not declare: the route lists an input's options, nothing else.
+async fn require_declared_dynamic_select(
+    db: &DB,
+    w_id: &str,
+    schema: Option<&RunSchema>,
+    args: &PushArgsOwned,
+) -> error::Result<()> {
+    let name = args
+        .args
+        .get(ENTRYPOINT_OVERRIDE)
+        .and_then(|v| serde_json::from_str::<String>(v.get()).ok());
+    let declared = match (name.as_deref(), schema) {
+        (Some(name), Some(schema)) => dynamic_select_functions(db, w_id, schema)
+            .await?
+            .contains(name),
+        _ => false,
+    };
+    if !declared {
+        return Err(Error::BadRequest(format!(
+            "`{}` is not a dynamic-select function of this script: the function must be named by \
+             an input of its deployed schema (`format: dynselect-<name>` or \
+             `dynmultiselect-<name>`)",
+            name.unwrap_or_default()
+        )));
+    }
+    Ok(())
+}
+
+/// The dynamic-select functions `schema` declares (`format: dynselect-<name>` or
+/// `dynmultiselect-<name>`), at any depth: a property of an object input can be one.
+pub fn declared_dynamic_select_functions(schema: &serde_json::Value) -> HashSet<String> {
     // Only schema nodes are walked: a `format` inside a `default` or `examples` value is data
     // the deployer wrote, not a declared input, and must not name an entrypoint.
     fn walk(node: &serde_json::Value, out: &mut HashSet<String>) {
@@ -491,10 +543,8 @@ async fn dynamic_select_functions(
         }
     }
     let mut out = HashSet::new();
-    if let Some(schema) = runnable_schema(db, w_id, schema).await? {
-        walk(&schema, &mut out);
-    }
-    Ok(out)
+    walk(schema, &mut out);
+    out
 }
 
 /// A path-scoped token runs the runnable on the worker group and cache policy it was deployed
@@ -2270,7 +2320,7 @@ pub async fn push_script_job_by_path_into_queue<'c>(
         (
             authed.email.as_str(),
             username_to_permissioned_as(&authed.username),
-            Some(authed.clone().into()),
+            Some(job_authed(&authed, run_query.dynamic_select)),
             PushIsolationLevel::Transaction(tx),
         )
     } else if let Some(on_behalf_of) = on_behalf_of.as_ref() {
@@ -2284,7 +2334,7 @@ pub async fn push_script_job_by_path_into_queue<'c>(
         (
             authed.email.as_str(),
             username_to_permissioned_as(&authed.username),
-            Some(authed.clone().into()),
+            Some(job_authed(&authed, run_query.dynamic_select)),
             PushIsolationLevel::Isolated(user_db, authed.clone().into()),
         )
     };
