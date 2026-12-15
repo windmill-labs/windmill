@@ -508,6 +508,27 @@ entry!(
     text
 );
 
+#[cfg(feature = "rlang")]
+entry!(
+    /// `windmill_parser_r::parse_r_source_imports`.
+    r_source_imports, r_source_imports_blocking(code: &str, script_path: &str)
+        -> Vec<windmill_parser_r::RSourceImport> = ParseOp::RSourceImports {
+        code: code.to_string(),
+        script_path: script_path.to_string(),
+    },
+    |out| match out {
+        ParseOutput::RSourceImports(i) => Ok(i),
+        o => Err(unexpected(o)),
+    }
+);
+
+entry!(
+    /// `windmill_parser_r::parse_r_comments`.
+    r_comments, r_comments_blocking(code: &str) -> Vec<String> =
+        ParseOp::RComments { code: code.to_string() },
+    strings
+);
+
 entry!(
     /// `windmill_parser_ruby::parse_ruby_signature`.
     ruby_signature, ruby_signature_blocking(code: &str) -> MainArgSignature =

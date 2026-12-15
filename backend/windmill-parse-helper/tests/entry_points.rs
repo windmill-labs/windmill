@@ -42,22 +42,26 @@ const ENTRY_POINTS: &[&str] = &[
     "parse_csharp_signature",
     "parse_r_signature",
     "parse_r_requirements",
+    "parse_r_source_imports",
+    "parse_r_comments",
+    "parse_r_sig_meta",
+    "parse_ruby_sig_meta",
+    "parse_workflow",
+    "parse_python_workflow",
+    "parse_ts_workflow",
+    "parse_delegate_to_git_repo",
     "parse_ruby_signature",
     "parse_ruby_requirements",
 ];
 
 /// Directories (relative to `backend/`) whose code may call the parsers directly.
-const ALLOWED_DIRS: &[&str] = &[
-    "parsers/",
-    "windmill-parse-helper/",
-    "target/",
-    "windmill-worker/",
-    "windmill-runtime-nativets/",
-    "tests/",
-];
+const ALLOWED_DIRS: &[&str] = &["parsers/", "windmill-parse-helper/", "target/"];
 
 /// Single files that may, each with its reason.
-const ALLOWED_FILES: &[(&str, &str)] = &[];
+const ALLOWED_FILES: &[(&str, &str)] = &[(
+    "tests/nativets_dedicated.rs",
+    "a test comparing the native runtime's argument order with the parser's",
+)];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -136,7 +140,9 @@ fn parsers_are_called_only_through_the_helper() {
                 continue;
             }
             if code.starts_with("#[cfg(test)]")
-                && lines.get(n + 1).is_some_and(|l| l.trim_start().starts_with("mod "))
+                && lines
+                    .get(n + 1)
+                    .is_some_and(|l| l.trim_start().starts_with("mod "))
             {
                 in_tests = Some(0);
                 continue;

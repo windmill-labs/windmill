@@ -17195,6 +17195,7 @@ dependencies = [
  "toml",
  "tracing",
  "windmill-common",
+ "windmill-parse-helper",
  "windmill-parser",
  "windmill-parser-py",
 ]
@@ -17204,6 +17205,7 @@ name = "windmill-parser-r"
 version = "1.909.0"
 dependencies = [
  "anyhow",
+ "serde",
  "serde_json",
  "tree-sitter",
  "tree-sitter-r",
@@ -17405,6 +17407,7 @@ dependencies = [
  "v8",
  "winapi",
  "windmill-common",
+ "windmill-parse-helper",
  "windmill-parser",
  "windmill-parser-ts",
  "windmill-queue",

@@ -126,6 +126,13 @@ pub(crate) enum ParseOp {
     RRequirements {
         code: String,
     },
+    RSourceImports {
+        code: String,
+        script_path: String,
+    },
+    RComments {
+        code: String,
+    },
     RubySignature {
         code: String,
     },
@@ -170,6 +177,8 @@ impl ParseOp {
             ParseOp::CsharpSignature { .. } => "csharp_signature",
             ParseOp::RSignature { .. } => "r_signature",
             ParseOp::RRequirements { .. } => "r_requirements",
+            ParseOp::RSourceImports { .. } => "r_source_imports",
+            ParseOp::RComments { .. } => "r_comments",
             ParseOp::RubySignature { .. } => "ruby_signature",
             ParseOp::RubyRequirements { .. } => "ruby_requirements",
         }
@@ -205,6 +214,8 @@ impl ParseOp {
             | ParseOp::CsharpSignature { code }
             | ParseOp::RSignature { code }
             | ParseOp::RRequirements { code }
+            | ParseOp::RSourceImports { code, .. }
+            | ParseOp::RComments { code }
             | ParseOp::RubySignature { code }
             | ParseOp::RubyRequirements { code } => code.len(),
             ParseOp::SqlSdkAssets { sql, .. } => sql.len(),
@@ -229,6 +240,8 @@ pub(crate) enum ParseOutput {
     AssetResults(Option<Vec<ParseAssetsResult>>),
     #[cfg(feature = "python")]
     PyImports(Vec<windmill_parser_py::imports::NImport>),
+    #[cfg(feature = "rlang")]
+    RSourceImports(Vec<windmill_parser_r::RSourceImport>),
     AnsibleRequirements(
         String,
         Option<windmill_parser_yaml::AnsibleRequirements>,
@@ -420,8 +433,17 @@ pub(crate) fn execute(op: ParseOp) -> Result<ParseOutput, ErrorChain> {
         RRequirements { code } => {
             windmill_parser_r::parse_r_requirements(&code).map(ParseOutput::Text)
         }
+        #[cfg(feature = "rlang")]
+        RSourceImports { code, script_path } => {
+            windmill_parser_r::parse_r_source_imports(&code, &script_path)
+                .map(ParseOutput::RSourceImports)
+        }
+        #[cfg(feature = "rlang")]
+        RComments { code } => windmill_parser_r::parse_r_comments(&code).map(ParseOutput::Strings),
         #[cfg(not(feature = "rlang"))]
-        RSignature { .. } | RRequirements { .. } => not_built("rlang"),
+        RSignature { .. } | RRequirements { .. } | RSourceImports { .. } | RComments { .. } => {
+            not_built("rlang")
+        }
         #[cfg(feature = "ruby")]
         RubySignature { code } => sig(windmill_parser_ruby::parse_ruby_signature(&code)),
         #[cfg(feature = "ruby")]

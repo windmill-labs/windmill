@@ -326,7 +326,7 @@ fn exit_description(helper: &Helper) -> String {
         use std::os::unix::process::ExitStatusExt;
         if let Some(sig) = status.signal() {
             return match sig {
-                libc::SIGABRT => "aborted (usually a stack overflow on deeply nested code)".into(),
+                libc::SIGABRT => "aborted (the source nests too deeply, or parsing ran out of memory)".into(),
                 libc::SIGKILL => "was killed (usually out of memory)".into(),
                 libc::SIGSEGV => "crashed".into(),
                 s => format!("ended on signal {s}"),
@@ -415,6 +415,7 @@ fn command() -> std::io::Result<Command> {
         let parent = std::process::id() as libc::pid_t;
         let limits = crate::sandbox::Limits::for_config(config());
         use std::os::unix::process::CommandExt;
+        cmd.arg0("windmill");
         // SAFETY: only async-signal-safe calls between fork and exec.
         unsafe {
             cmd.pre_exec(move || crate::sandbox::in_child(parent, &limits));

@@ -10,11 +10,11 @@ pub const QUEUE_TIMEOUT_ENV: &str = "PARSE_HELPER_QUEUE_TIMEOUT_SECS";
 pub const MAX_REQUEST_ENV: &str = "PARSE_HELPER_MAX_REQUEST_MB";
 pub const MAX_RESPONSE_ENV: &str = "PARSE_HELPER_MAX_RESPONSE_MB";
 
-/// The slowest parse of a real script measured was under 0.2 s; this leaves room for a loaded
-/// machine and an unoptimized build.
-const DEFAULT_TIMEOUT_SECS: u64 = 10;
-/// The largest resident size measured while parsing a real script was under 400 MiB.
-const DEFAULT_MAX_MEMORY_MB: u64 = 2048;
+/// The slowest parse among ~16k hub scripts and repository fixtures took 10 ms (a 340 KB
+/// script); sources are capped at 8 MiB, about 25 times that, before parsing.
+const DEFAULT_TIMEOUT_SECS: u64 = 5;
+/// Parsing those scripts peaked under 20 MiB above the helper's idle size.
+const DEFAULT_MAX_MEMORY_MB: u64 = 1024;
 const DEFAULT_QUEUE_TIMEOUT_SECS: u64 = 60;
 /// Sources are refused over 8 MiB before parsing; a request carries one plus its options.
 const DEFAULT_MAX_REQUEST_MB: u64 = 16;
@@ -70,7 +70,9 @@ pub fn config() -> &'static Config {
     })
 }
 
-/// Environment variables a helper process keeps: the parsers' own limits.
+/// Environment variables a helper process keeps: the parsers' own limits and these.
 pub(crate) fn forwarded_env() -> impl Iterator<Item = (String, String)> {
-    std::env::vars().filter(|(k, _)| k.starts_with("PARSER_") || k.starts_with("YAML_MAX_"))
+    std::env::vars().filter(|(k, _)| {
+        k.starts_with("PARSER_") || k.starts_with("YAML_MAX_") || k.starts_with("PARSE_HELPER_")
+    })
 }

@@ -19,9 +19,6 @@ use std::str::FromStr;
 #[cfg(not(target_arch = "wasm32"))]
 use regex::Regex;
 
-pub use windmill_parser_py::imports::{
-    parse_code_for_imports, parse_relative_imports, ImportPin, NImport,
-};
 #[cfg(not(target_arch = "wasm32"))]
 use sqlx::{Pool, Postgres};
 #[cfg(not(target_arch = "wasm32"))]
@@ -32,6 +29,9 @@ use windmill_common::{
         PythonAnnotations,
     },
     workspace_dependencies::{RawWorkspaceDependencies, WorkspaceDependenciesPrefetched},
+};
+pub use windmill_parser_py::imports::{
+    parse_code_for_imports, parse_relative_imports, ImportPin, NImport,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -46,7 +46,6 @@ enum NImportResolved {
     Pin { pins: Vec<ImportPin>, key: String },
     Auto { pkg: String, key: Option<String> },
 }
-
 
 /// A runnable's Python modules as [`parse_python_imports`]' `module_sources`: content keyed
 /// by the path a relative import of each resolves to from `script_path` (`shared.py` next
@@ -314,7 +313,12 @@ async fn parse_python_imports_inner(
         return Ok(requirements);
     }
     // Will get unsorted vector of imports found in current script
-    let mut nimports = windmill_parser_py::imports::parse_code_for_imports(code, path)?;
+    let parse = windmill_parse_helper::py_imports(
+        &windmill_parse_helper::ParseCtx { workspace: Some(w_id), path: Some(path) },
+        code,
+        path,
+    );
+    let mut nimports = parse.await?;
     tracing::debug!("Found {} imports in code", nimports.len());
 
     // It is important to note, that sorting is important and will always result in this pattern:
@@ -528,4 +532,3 @@ fn extract_nimports_from_content(
     }
     locked_version
 }
-

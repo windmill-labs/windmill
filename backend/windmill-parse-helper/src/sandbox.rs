@@ -31,8 +31,8 @@ impl Limits {
     }
 }
 
-/// Address space of an idle helper is about 1.2 GiB in a release build with every language (most
-/// of it the mapped binary and allocator reservations); this leaves room for unoptimized builds.
+/// An idle helper maps about 350 MiB (a debug build, most of it the binary); this leaves room for
+/// allocator arenas and larger builds.
 #[cfg(target_os = "linux")]
 const BASE_ADDRESS_SPACE: u64 = 8 * 1024 * 1024 * 1024;
 
