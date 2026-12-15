@@ -231,5 +231,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("step is null"), "{err}");
+        assert_eq!(read_flow_status(&db, flow).await, json!({"step": null, "modules": []}));
     }
 }
