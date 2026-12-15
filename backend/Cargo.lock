@@ -16522,6 +16522,7 @@ dependencies = [
  "chrono",
  "ed25519-dalek 2.2.0",
  "futures",
+ "hickory-resolver",
  "lazy_static",
  "regex",
  "rsa",

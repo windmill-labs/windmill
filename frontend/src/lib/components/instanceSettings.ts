@@ -78,6 +78,7 @@ export interface Setting {
 		| 'instance_pg'
 		| 'github_enterprise_app'
 		| 'webhook_base_url'
+		| 'email_domain'
 		| 'api_base_url'
 		| 'ws_connectivity'
 		| 'retention_overrides'
@@ -263,9 +264,10 @@ export const settings: Record<string, Setting[]> = {
 		},
 		{
 			label: 'Email domain',
-			description: 'Domain to display in webhooks for email triggers (should match the MX record)',
+			description:
+				'Domain that receives the emails of <a href="https://www.windmill.dev/docs/triggers/email_triggers">email triggers</a>. It needs an MX record pointing to a host that forwards port 25 to port 2525 of the Windmill server. <a href="https://www.windmill.dev/docs/triggers/email_triggers#self-hosted">Setup guide</a>',
 			key: 'email_domain',
-			fieldType: 'text',
+			fieldType: 'email_domain',
 			placeholder: 'mail.windmill.com',
 			storage: 'setting',
 			triggersRestart: true,

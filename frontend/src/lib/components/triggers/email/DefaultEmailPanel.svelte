@@ -9,6 +9,7 @@
 	import Description from '../../Description.svelte'
 	import Section from '../../Section.svelte'
 	import DefaultEmailConfigSection from './DefaultEmailConfigSection.svelte'
+	import EmailDomainMissingAlert from './EmailDomainMissingAlert.svelte'
 	import { getEmailDomain } from './utils'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
@@ -21,7 +22,7 @@
 		isFlow?: boolean
 		runnableVersion?: string | undefined
 		path: string
-		onEmailDomain: (domain: string) => void
+		onEmailDomain: (domain: string | null) => void
 	}
 
 	let {
@@ -33,7 +34,7 @@
 		onEmailDomain
 	}: Props = $props()
 
-	let emailDomain: string | null = $state(null)
+	let emailDomain: string | null | undefined = $state(undefined)
 	let triggerTokens: TriggerTokens | undefined = $state(undefined)
 
 	let loading = $state(true)
@@ -44,7 +45,7 @@
 	})
 
 	$effect(() => {
-		if (emailDomain) {
+		if (emailDomain !== undefined) {
 			onEmailDomain(emailDomain)
 		}
 	})
@@ -81,14 +82,7 @@
 				{emailDomain}
 			/>
 		{:else}
-			<div>
-				<Alert title="Email triggers are disabled" size="xs" type="warning">
-					Ask an instance superadmin to set up the instance for email triggering (<a
-						target="_blank"
-						href="https://windmill.dev/docs/advanced/email_triggers">docs</a
-					>) and to set the email domain in the instance settings.
-				</Alert>
-			</div>
+			<EmailDomainMissingAlert />
 		{/if}
 
 		{#if !$enterpriseLicense}
