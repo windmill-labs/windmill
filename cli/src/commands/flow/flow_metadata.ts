@@ -471,7 +471,7 @@ export async function updateFlow(
     {
       method: "POST",
       headers: {
-        Cookie: `token=${workspace.token}`,
+        Authorization: `Bearer ${workspace.token}`,
         "Content-Type": "application/json",
         ...extraHeaders,
       },
