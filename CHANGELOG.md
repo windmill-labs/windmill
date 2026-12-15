@@ -1,5 +1,44 @@
 # Changelog
 
+## [1.909.0](https://github.com/windmill-labs/windmill/compare/v1.908.1...v1.909.0) (2026-12-15)
+
+
+### Features
+
+* edit a $res/$var job argument from its details drawer ([#13133](https://github.com/windmill-labs/windmill/issues/13133)) ([c73b72e](https://github.com/windmill-labs/windmill/commit/c73b72e76ebffc947224589020790c5bb9c341ae))
+* let a role fork with data table rows via fork_data capability ([#13144](https://github.com/windmill-labs/windmill/issues/13144)) ([5137adb](https://github.com/windmill-labs/windmill/commit/5137adb12218d813cb5a6aadd4e5e564e8fc6652))
+* resource type and field deprecation from the hub ([#13121](https://github.com/windmill-labs/windmill/issues/13121)) ([0e3ae5f](https://github.com/windmill-labs/windmill/commit/0e3ae5f04d5c00248376efd64414825378f2c58f))
+* use google_service_account resources in gcp triggers ([#13138](https://github.com/windmill-labs/windmill/issues/13138)) ([4b7f422](https://github.com/windmill-labs/windmill/commit/4b7f4225b3eea6ceb4e882ded37425306ef8ee29))
+
+
+### Bug Fixes
+
+* **ai:** keep chat tool steps and restored sessions in the user's hands ([#13155](https://github.com/windmill-labs/windmill/issues/13155)) ([d895a32](https://github.com/windmill-labs/windmill/commit/d895a32d05eba51aeabdfb0bcb101f1d31976d4b))
+* align instance database user attributes with external clusters ([#13140](https://github.com/windmill-labs/windmill/issues/13140)) ([f35445c](https://github.com/windmill-labs/windmill/commit/f35445ce0d3614ce09cdfa4f90c50ac16007a8a1))
+* ask on cloud before running an unsandboxed app version under your name ([#13173](https://github.com/windmill-labs/windmill/issues/13173))z ([bcadeec](https://github.com/windmill-labs/windmill/commit/bcadeecda014d2594088f141d6cd86d30b8c21b9))
+* bound input parsing and reference resolution work ([#13149](https://github.com/windmill-labs/windmill/issues/13149)) ([6c87b02](https://github.com/windmill-labs/windmill/commit/6c87b028838318c3a32ac000520ca21b7f4171fd))
+* **git sync:** run git sync jobs with a fixed git configuration scope ([#13169](https://github.com/windmill-labs/windmill/issues/13169)) ([4f35bf6](https://github.com/windmill-labs/windmill/commit/4f35bf678f20c4c9ad5cb3791d7ae2e014f0db22))
+* **git-sync:** pass sync job inputs to git as data ([#13153](https://github.com/windmill-labs/windmill/issues/13153)) ([9164613](https://github.com/windmill-labs/windmill/commit/9164613e849b9caad556527a0c4d63bfbeca520c))
+* keep cached results per workspace and out of group grants ([#13129](https://github.com/windmill-labs/windmill/issues/13129)) ([f4eee85](https://github.com/windmill-labs/windmill/commit/f4eee853330e665606cb5828458b3c3d0d9a5af9))
+* open teammates' apps isolated or paused until you run them with your access ([#13062](https://github.com/windmill-labs/windmill/issues/13062)) ([3779671](https://github.com/windmill-labs/windmill/commit/37796710136364f9077bf013f584a06d624f0a4e))
+* point the Slack/Teams connection help at the official hub ([#13147](https://github.com/windmill-labs/windmill/issues/13147)) ([6df7ac7](https://github.com/windmill-labs/windmill/commit/6df7ac76ae41250b1a1cc365d9351fc4412538cc))
+* refuse storage resources without credentials for every caller on cloud-hosted ([#13178](https://github.com/windmill-labs/windmill/issues/13178)) ([4fce1bd](https://github.com/windmill-labs/windmill/commit/4fce1bd2478c54dfd650e0de3cb6c45375b8fffe))
+* report failed dependency jobs and stop dedicated worker restart loops ([#13159](https://github.com/windmill-labs/windmill/issues/13159)) ([dc8f0a4](https://github.com/windmill-labs/windmill/commit/dc8f0a4ac95d5852db2f606951ef8bd409e5dc29))
+* require a user or script request for cookie GET runs, check app paths ([#13143](https://github.com/windmill-labs/windmill/issues/13143)) ([efd8dea](https://github.com/windmill-labs/windmill/commit/efd8dea1f71812cb9ce61cac78c0caa6f87f92a0))
+* require fork membership to compare a fork with its parent ([#13174](https://github.com/windmill-labs/windmill/issues/13174)) ([6d1bf47](https://github.com/windmill-labs/windmill/commit/6d1bf47a948a241e679fb2a6e122329413663d6a))
+* resolve a failed flow once its restart from a step succeeds ([#13135](https://github.com/windmill-labs/windmill/issues/13135)) ([a8e638c](https://github.com/windmill-labs/windmill/commit/a8e638c5c1f7e99a64148f5e04fc34dfd618137c))
+* route Slack requests by the team and app Slack reports for each connection ([#13179](https://github.com/windmill-labs/windmill/issues/13179)) ([0f89172](https://github.com/windmill-labs/windmill/commit/0f89172720c6d9a0365f1ee40e18047c6fe19605))
+* run CI tests named by a pattern spanning several folders ([#13146](https://github.com/windmill-labs/windmill/issues/13146)) ([7ce4230](https://github.com/windmill-labs/windmill/commit/7ce4230c58b18f5afa7fa733e687f8dd9d3a33cb))
+* run dynamic select helpers without the viewer's admin rights ([#13177](https://github.com/windmill-labs/windmill/issues/13177)) ([e4494dc](https://github.com/windmill-labs/windmill/commit/e4494dcfd1954810fb708e1fb918e737a015df08))
+* run every script parser on a bounded parser stack ([#13171](https://github.com/windmill-labs/windmill/issues/13171)) ([330b070](https://github.com/windmill-labs/windmill/commit/330b070dc787897a5831cdb441514d4946838a07))
+* stamp runs started by another job as job, not webhook ([#13167](https://github.com/windmill-labs/windmill/issues/13167)) ([9a28b20](https://github.com/windmill-labs/windmill/commit/9a28b20dcfbe30f61c815212f89ad2f5d2e75968))
+* start blob: workers in sandboxed raw apps ([#13148](https://github.com/windmill-labs/windmill/issues/13148)) ([f7dce73](https://github.com/windmill-labs/windmill/commit/f7dce73dbd62b549676509893d17a4b3c986a9b7))
+* start cookie-authenticated runs from scripts, confirm run links ([#13172](https://github.com/windmill-labs/windmill/issues/13172)) ([8938eb1](https://github.com/windmill-labs/windmill/commit/8938eb13b36810e3db9f4c03e531c67c1acfaf9b))
+* treat a resource's &lt;path&gt;_&lt;field&gt; secrets like its same-path one ([#13122](https://github.com/windmill-labs/windmill/issues/13122)) ([12dc241](https://github.com/windmill-labs/windmill/commit/12dc241f9d8d359d1001fc18338eaac151ddefc3))
+* unbreak the main image build and the MCP token exfil test ([#13165](https://github.com/windmill-labs/windmill/issues/13165)) ([e6e024d](https://github.com/windmill-labs/windmill/commit/e6e024d02adcacf90bd28f287c6d2f58c92174ba))
+* use only named or .git repositories and a per-job git config in git sync jobs ([#13180](https://github.com/windmill-labs/windmill/issues/13180)) ([29e8ab8](https://github.com/windmill-labs/windmill/commit/29e8ab8cb93c9546feb169a445ced3edb839a222))
+* **worker:** fail the job, not the worker, when handling one job goes wrong ([#13151](https://github.com/windmill-labs/windmill/issues/13151)) ([4e44d31](https://github.com/windmill-labs/windmill/commit/4e44d315321399e62ab4be240fbe372bbf8535fe))
+
 ## [1.908.1](https://github.com/windmill-labs/windmill/compare/v1.908.0...v1.908.1) (2026-12-12)
 
 
