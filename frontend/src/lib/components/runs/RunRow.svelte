@@ -281,46 +281,8 @@
 			</div>
 		{:else if job.trigger_path && job.trigger_kind && job.trigger_kind !== 'job' && job.trigger_kind in triggerIconMap}
 			{@const KindIcon = triggerIconMap[job.trigger_kind]}
-			{@const href = isExternal ? null : getTriggerHref(job, job.workspace_id ?? '')}
-			{@const title = `${getTriggerKindLabel(job)}: ${job.trigger_path}${job.created_by ? ` (by ${job.created_by})` : ''}`}
 			<div class="flex flex-row items-center gap-1 w-full min-w-0">
-				{#if href}
-					<a
-						{href}
-						target="_blank"
-						rel="noopener noreferrer"
-						class="flex items-center gap-1 min-w-0 text-xs text-primary font-normal"
-						{title}
-					>
-						<KindIcon size={14} class="flex-shrink-0" />
-						<span class="truncate" dir="rtl">{job.trigger_path}</span>
-						<ExternalLink size={12} class="flex-shrink-0" />
-					</a>
-				{:else}
-					<div class="flex items-center gap-1 min-w-0 text-xs text-primary font-normal" {title}>
-						<KindIcon size={14} class="flex-shrink-0" />
-						<span class="truncate" dir="rtl">{job.trigger_path}</span>
-					</div>
-				{/if}
-				{#if !isExternal}
-					<DropdownV2
-						items={[
-							{
-								displayName: `Filter by trigger: ${truncateRev(job.trigger_path, 20)}`,
-								action: () => dispatch('filterByTriggerPath', job)
-							},
-							{
-								displayName: `Filter by triggered by: ${job.created_by}`,
-								action: () => dispatch('filterByUser', job.created_by ?? '')
-							}
-						]}
-						class="w-fit"
-					>
-						{#snippet buttonReplacement()}
-							{@render filterButton()}
-						{/snippet}
-					</DropdownV2>
-				{/if}
+				{@render triggerLink(job.trigger_path, KindIcon)}
 			</div>
 		{:else}
 			<div class="flex flex-row gap-1 items-center w-full">
@@ -392,42 +354,7 @@
 	{#if shown.has('trigger_path')}
 		<div class="flex flex-row gap-1 items-center min-w-0 pr-2">
 			{#if job.trigger_path}
-				{@const href = isExternal ? null : getTriggerHref(job, job.workspace_id ?? '')}
-				{#if href}
-					<a
-						{href}
-						target="_blank"
-						rel="noopener noreferrer"
-						class="flex items-center gap-1 min-w-0 text-xs text-primary font-normal"
-						title={job.trigger_path}
-					>
-						<span class="truncate" dir="rtl">{job.trigger_path}</span>
-						<ExternalLink size={12} class="flex-shrink-0" />
-					</a>
-				{:else}
-					<div
-						class="text-xs text-primary font-normal truncate text-left"
-						dir="rtl"
-						title={job.trigger_path}
-					>
-						{job.trigger_path}
-					</div>
-				{/if}
-				{#if !isExternal}
-					<DropdownV2
-						items={[
-							{
-								displayName: `Filter by trigger: ${truncateRev(job.trigger_path, 20)}`,
-								action: () => dispatch('filterByTriggerPath', job)
-							}
-						]}
-						class="w-fit"
-					>
-						{#snippet buttonReplacement()}
-							{@render filterButton()}
-						{/snippet}
-					</DropdownV2>
-				{/if}
+				{@render triggerLink(job.trigger_path)}
 			{/if}
 		</div>
 	{/if}
@@ -499,6 +426,55 @@
 		</div>
 	{/if}
 </div>
+
+{#snippet triggerLink(path: string, KindIcon?: any)}
+	{@const href = isExternal ? null : getTriggerHref(job, job.workspace_id ?? '')}
+	{@const title = KindIcon
+		? `${getTriggerKindLabel(job)}: ${path}${job.created_by ? ` (by ${job.created_by})` : ''}`
+		: path}
+	{#if href}
+		<a
+			{href}
+			target="_blank"
+			rel="noopener noreferrer"
+			class="flex items-center gap-1 min-w-0 text-xs text-primary font-normal"
+			{title}
+		>
+			{#if KindIcon}<KindIcon size={14} class="flex-shrink-0" />{/if}
+			<span class="truncate" dir="rtl">{path}</span>
+			<ExternalLink size={12} class="flex-shrink-0" />
+		</a>
+	{:else}
+		<div class="flex items-center gap-1 min-w-0 text-xs text-primary font-normal" {title}>
+			{#if KindIcon}<KindIcon size={14} class="flex-shrink-0" />{/if}
+			<span class="truncate" dir="rtl">{path}</span>
+		</div>
+	{/if}
+	{#if !isExternal}
+		<DropdownV2
+			items={[
+				{
+					displayName: `Filter by trigger: ${truncateRev(path, 20)}`,
+					action: () => dispatch('filterByTriggerPath', job)
+				},
+				// The Triggered by cell shows the trigger in place of the user, so it keeps their filter.
+				...(KindIcon
+					? [
+							{
+								displayName: `Filter by triggered by: ${job.created_by}`,
+								action: () => dispatch('filterByUser', job.created_by ?? '')
+							}
+						]
+					: [])
+			]}
+			class="w-fit"
+		>
+			{#snippet buttonReplacement()}
+				{@render filterButton()}
+			{/snippet}
+		</DropdownV2>
+	{/if}
+{/snippet}
 
 {#snippet filterButton()}
 	<div class="p-1 cursor-pointer rounded-md text-hint/50 hover:text-primary">
