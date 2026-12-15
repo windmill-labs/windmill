@@ -2536,6 +2536,8 @@ pub enum DatatableAccess<'a> {
         connect_as: DatatableConnectAs<'a>,
         /// The job, read for whether its `job_perms.extra_scopes` confine it.
         job_id: uuid::Uuid,
+        /// Known to be confined without reading the job: an inline run, which has no row.
+        confined: bool,
     },
     /// A job identified by id; its owner is read from `v2_job` and how it connects from
     /// `job_perms`. For agent workers and anything else that authenticates as infrastructure
@@ -2659,6 +2661,7 @@ async fn datatable_access_is_confined(
 ) -> Result<bool> {
     let job_id = match access {
         DatatableAccess::Authed(authed) => return Ok(authed.confined),
+        DatatableAccess::PermissionedAs { confined: true, .. } => return Ok(true),
         DatatableAccess::PermissionedAs { job_id, .. } | DatatableAccess::Job(job_id) => *job_id,
         DatatableAccess::Unchecked | DatatableAccess::NoIdentity => return Ok(false),
     };

@@ -378,19 +378,35 @@ async fn a_confined_job_reaches_a_permissioned_data_table_not_at_all(
     .bind(job_id)
     .execute(&db)
     .await?;
-    let access = |job_id| DatatableAccess::PermissionedAs {
+    let access = |job_id, confined| DatatableAccess::PermissionedAs {
         permissioned_as: "u/test-user-2",
         email: "test2@windmill.dev",
         connect_as: DatatableConnectAs::Job,
         job_id,
+        confined,
     };
     let refused =
-        get_datatable_resource_from_db(&db, "test-workspace", "main", None, access(job_id))
+        get_datatable_resource_from_db(&db, "test-workspace", "main", None, access(job_id, false))
             .await
             .expect_err("a confined job connected with its caller's roles");
     assert!(
         refused.to_string().contains("another user's code"),
         "{refused}"
+    );
+    // An inline run (`wmill.datatable()` goes through `run_inline/preview`) has no `job_perms`
+    // row of its own: it is confined by what its caller's token carries.
+    let inline = get_datatable_resource_from_db(
+        &db,
+        "test-workspace",
+        "main",
+        None,
+        access(uuid::Uuid::new_v4(), true),
+    )
+    .await
+    .expect_err("a confined inline run connected with its caller's roles");
+    assert!(
+        inline.to_string().contains("another user's code"),
+        "{inline}"
     );
 
     sqlx::query(
@@ -401,7 +417,8 @@ async fn a_confined_job_reaches_a_permissioned_data_table_not_at_all(
     .execute(&db)
     .await?;
     let resolved =
-        get_datatable_resource_from_db(&db, "test-workspace", "main", None, access(job_id)).await?;
+        get_datatable_resource_from_db(&db, "test-workspace", "main", None, access(job_id, false))
+            .await?;
     assert_eq!(resolved["dbname"], "dt_main", "{resolved}");
     Ok(())
 }
@@ -2095,6 +2112,7 @@ async fn a_connection_naming_no_role_holds_the_default_one_and_its_identitys(
                 email,
                 connect_as,
                 job_id: uuid::Uuid::nil(),
+                confined: false,
             },
         )
     };

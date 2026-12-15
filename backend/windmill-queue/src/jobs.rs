@@ -4072,6 +4072,12 @@ pub struct MiniPulledJob {
     /// `job_perms.viewer_data_access`: `None` where the job was read without it.
     #[serde(default)]
     pub viewer_data_access: Option<bool>,
+    /// An inline run (`run_inline`) started by a job token carrying
+    /// [`CONFINED_SCOPE`](windmill_common::scopes::CONFINED_SCOPE): it has no `job_perms` row
+    /// of its own to read that from. Other jobs leave it false and are read by id.
+    #[sqlx(default)]
+    #[serde(default)]
+    pub confined: bool,
     pub runnable_settings_handle: Option<i64>,
     /// The job's effective token scopes (`job_perms.job_token_scopes`), minted into its token.
     /// No `sqlx(default)`: a query that forgets the column must fail rather than mint an
@@ -4149,6 +4155,7 @@ impl MiniPulledJob {
             visible_to_owner: false,
             permissioned_as_end_user_email: None,
             viewer_data_access: None,
+            confined: false,
             runnable_settings_handle: None,
             concurrent_limit: None,
             concurrency_time_window_s: None,
@@ -4580,6 +4587,7 @@ pub async fn get_mini_pulled_job<'c>(
         visible_to_owner,
         NULL as permissioned_as_end_user_email,
         NULL::boolean as viewer_data_access,
+        false as \"confined!\",
         job_perms.job_token_scopes,
         job_perms.mcp_client
         FROM v2_job_queue INNER JOIN v2_job ON v2_job.id = v2_job_queue.id LEFT JOIN v2_job_status ON v2_job_status.id = v2_job_queue.id

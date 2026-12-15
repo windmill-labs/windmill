@@ -2327,6 +2327,31 @@ mod tests {
     }
 
     #[test]
+    fn path_filters_intersect_to_what_both_grant() {
+        let restricted = |exact: &[&str], prefix: &[&str]| ScopePathFilter::Restricted {
+            exact: exact.iter().map(|s| s.to_string()).collect(),
+            prefix: prefix.iter().map(|s| s.to_string()).collect(),
+        };
+        let both = restricted(&["f/a/x", "u/bob/y"], &["f/team", "f/other/sub"])
+            .intersect(restricted(&["u/bob/y"], &["f/team/deep", "f/other", "f/a"]));
+        for (path, allowed) in [
+            ("f/a/x", true),
+            ("u/bob/y", true),
+            ("f/team/deep/z", true),
+            ("f/other/sub/z", true),
+            ("f/team/z", false),
+            ("f/other/z", false),
+            ("f/a/other", false),
+        ] {
+            assert_eq!(both.allows(path), allowed, "{path}");
+        }
+        assert!(matches!(
+            ScopePathFilter::AllowAll.intersect(restricted(&[], &[])),
+            ScopePathFilter::Restricted { .. }
+        ));
+    }
+
+    #[test]
     fn check_scopes_reads_the_required_path_literally() {
         let authed = authed_with_scopes(Some(vec![
             "jobs:run:scripts:u/alice/ping",

@@ -2731,6 +2731,7 @@ async fn transform_attach_datatable(
                         job.permissioned_as_end_user_email.as_deref(),
                     ),
                     job_id: job.id,
+                    confined: job.confined,
                 },
             )
             .await?

@@ -1230,7 +1230,8 @@ pub fn confined_policy(domain: ScopeDomain) -> ConfinedPolicy {
     use ConfinedPolicy::*;
     use ScopeDomain::*;
     match domain {
-        // The job's own runtime: starting jobs (which inherit the scopes), results, its files.
+        // The job's runtime: starting jobs (which inherit the scopes), results, its files. Job
+        // reads are not limited to its own tree, so it reads the caller's other runs too.
         Jobs | JobHelpers => Allow,
         // The AI proxy resolves an AI resource's `$var:` credentials by RLS alone and sends them
         // to the resource's `base_url`. MCP runs tools over POST, which this layer cannot read.

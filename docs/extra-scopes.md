@@ -56,7 +56,7 @@ They ride on the identity (`windmill_common::db::Authed`), so:
 A confined job runs code its caller did not write, with the caller's identity. Its other entries
 keep it from reading the caller's secrets; `confined` keeps it from going around them:
 
-- **No writes outside its own job's routes.** `confined_policy` in
+- **No writes outside the job runtime.** `confined_policy` in
   `windmill-api-auth/src/scopes.rs` gives every domain `Allow` (only `jobs` and `job_helpers`),
   `ReadOnly` or `Refuse`. A write elsewhere could store the caller's identity for later, where
   no limit applies: a schedule, a trigger, an `ai_agent` resource, a runnable deployed to run as
@@ -95,6 +95,9 @@ The compiler does not see these, so check them by hand:
 ## Known limits
 
 - A worker older than the release that added `job_perms.extra_scopes` mints tokens without them.
+- `jobs` reads are not limited to the job's own tree: a confined helper can list and read the
+  caller's other runs, their arguments and results included. Limiting them would mean confining
+  every job read route to a job tree, which the jobs handlers do not support today.
 - A confined helper gets 403 on `ai/*` (so the SDK's AI calls fail), on
   `variables/list_contextual` and `resources/list_counts_by_type` (no path to check), and on data
   tables under roles.
