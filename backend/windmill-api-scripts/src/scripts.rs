@@ -154,7 +154,13 @@ pub fn workspaced_service() -> Router {
         .route("/ci_test_results_batch", post(get_ci_test_results_batch))
         .route("/trigger_ci_tests_batch", post(trigger_ci_tests_batch))
         // Save-time schema-contract check (pipelines gap #2b)
-        .route("/check_schema_contracts", post(check_schema_contracts))
+        .route(
+            "/check_schema_contracts",
+            post(check_schema_contracts).layer(axum::extract::DefaultBodyLimit::max(
+                // The code, JSON-escaped, next to a path and a language.
+                windmill_parser::max_parsed_source_bytes().saturating_mul(2) + 64 * 1024,
+            )),
+        )
 }
 
 #[derive(Serialize, FromRow)]
@@ -1306,19 +1312,33 @@ async fn validate_dbt_relation(
         })
 }
 
-/// Runs a signature parser over a script's code, refusing code no parser takes and turning a
-/// panic in the parser into a 400 for this request alone.
-fn guard_parser<T>(content: &str, parse: impl FnOnce() -> T) -> Result<T> {
-    windmill_parser::check_parsed_source(content)
-        .map_err(|e| Error::BadRequest(format!("cannot parse the script's signature: {e}")))?;
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(parse)).map_err(|payload| {
-        let msg = payload
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| payload.downcast_ref::<String>().cloned())
-            .unwrap_or_default();
-        Error::BadRequest(format!("cannot parse the script's signature: {msg}"))
+/// The signature parsers, here and on workers, refuse code over this size.
+fn check_source_size(content: &str) -> Result<()> {
+    let max_source_bytes = windmill_parser::max_parsed_source_bytes();
+    if content.len() > max_source_bytes {
+        return Err(Error::BadRequest(format!(
+            "the script's code is {} bytes, over the limit of {max_source_bytes} bytes (raise it \
+             with the PARSER_MAX_SOURCE_BYTES environment variable on servers and workers)",
+            content.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Runs a signature parser over a script's code on a parser thread, refusing code no parser
+/// takes and turning a panic in the parser into a 400 for this request alone.
+fn guard_parser<T: Send>(content: &str, parse: impl FnOnce() -> T + Send) -> Result<T> {
+    windmill_parser::with_parser_stack(content, || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(parse)).map_err(|payload| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_default()
+        })
     })
+    .and_then(|r| r)
+    .map_err(|e| Error::BadRequest(format!("cannot parse the script's signature: {e}")))
 }
 
 /// The schema the editor would have derived from `content`, for a deploy that sends
@@ -1443,15 +1463,7 @@ async fn create_script_internal<'c>(
 )> {
     windmill_common::workspaces::check_role_can_code(&db, &w_id, &authed, "create scripts").await?;
     check_scopes(&authed, || format!("scripts:write:{}", ns.path))?;
-    // The signature parsers, here and on workers, refuse code over this size.
-    let max_source_bytes = windmill_parser::max_parsed_source_bytes();
-    if ns.content.len() > max_source_bytes {
-        return Err(Error::BadRequest(format!(
-            "the script's code is {} bytes, over the limit of {max_source_bytes} bytes (raise it \
-             with the PARSER_MAX_SOURCE_BYTES environment variable on servers and workers)",
-            ns.content.len()
-        )));
-    }
+    check_source_size(&ns.content)?;
     if ns.language == ScriptLang::Deno {
         windmill_common::worker::check_deno_enabled(&w_id)?;
     }
@@ -5567,10 +5579,13 @@ struct CheckSchemaContractsResponse {
 // `parse_pipeline_annotations`) so the verdict matches what deployed.
 async fn check_schema_contracts(
     authed: ApiAuthed,
+    Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
     Path(w_id): Path<String>,
     Json(req): Json<CheckSchemaContractsRequest>,
 ) -> JsonResult<CheckSchemaContractsResponse> {
+    windmill_common::workspaces::check_role_can_code(&db, &w_id, &authed, "check scripts").await?;
+    check_source_size(&req.content)?;
     let assets = crate::asset_inference::effective_script_assets(&req.language, &req.content, None)
         .unwrap_or_default();
     let mut ann = parse_pipeline_annotations(&req.content);

@@ -96,3 +96,14 @@ fn models_referencing_each_other_expand_within_a_budget() {
         json.matches("\"f7\"").count()
     );
 }
+
+#[test]
+fn a_model_keeps_every_field() {
+    let mut code = String::from("from pydantic import BaseModel\nclass M(BaseModel):\n");
+    for f in 0..450 {
+        code += &format!("  f{f}: int\n");
+    }
+    code += "def main(x: M):\n  pass\n";
+    let json = signature_json(code).unwrap();
+    assert!(json.contains("\"f449\""), "{json}");
+}

@@ -2,7 +2,6 @@ export interface WindmillBackendSettings {
   baseUrl: string;
   email: string;
   password: string;
-  workspaceOverride?: string;
 }
 
 export function resolveWindmillBackendSettings(): WindmillBackendSettings {
@@ -16,9 +15,6 @@ export function resolveWindmillBackendSettings(): WindmillBackendSettings {
     ),
     email: process.env.WMILL_AI_EVAL_BACKEND_EMAIL ?? "admin@windmill.dev",
     password: process.env.WMILL_AI_EVAL_BACKEND_PASSWORD ?? "changeme",
-    workspaceOverride: sanitizeOptionalWorkspaceId(
-      process.env.WMILL_AI_EVAL_BACKEND_WORKSPACE,
-    ),
   };
 }
 
@@ -35,11 +31,4 @@ export function parsePositiveInteger(
 
 function normalizeBaseUrl(value: string): string {
   return value.replace(/\/+$/, "");
-}
-
-function sanitizeOptionalWorkspaceId(
-  value: string | undefined,
-): string | undefined {
-  const trimmed = value?.trim();
-  return trimmed ? trimmed : undefined;
 }

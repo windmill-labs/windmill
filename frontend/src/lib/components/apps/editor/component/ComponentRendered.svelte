@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+	import { getAppRunHold } from '../../appRunHold'
 	import { stopPropagation } from 'svelte/legacy'
 
 	import { getContext, onMount, untrack } from 'svelte'
@@ -111,6 +112,8 @@
 			updateCache(componentDraggedId)
 		})
 	})
+
+	const runHold = getAppRunHold()
 </script>
 
 <!-- svelte-ignore a11y_mouse_events_have_key_events -->
@@ -211,17 +214,25 @@
 		bind:clientHeight={componentContainerHeight}
 		bind:clientWidth={componentContainerWidth}
 	>
-		<ComponentInner
-			{component}
-			{render}
-			{componentContainerHeight}
-			bind:initializing
-			bind:errorHandledByComponent
-			{inlineEditorOpened}
-		/>
+		{#if runHold?.held}
+			<div
+				class="h-full w-full flex items-center justify-center border border-dashed text-2xs text-hint"
+			>
+				{component.type.replace(/component$/, '')}
+			</div>
+		{:else}
+			<ComponentInner
+				{component}
+				{render}
+				{componentContainerHeight}
+				bind:initializing
+				bind:errorHandledByComponent
+				{inlineEditorOpened}
+			/>
+		{/if}
 	</div>
 </div>
-{#if initializing && render && showSkeleton}
+{#if initializing && render && showSkeleton && !runHold?.held}
 	<!-- svelte-ignore a11y_mouse_events_have_key_events -->
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<div

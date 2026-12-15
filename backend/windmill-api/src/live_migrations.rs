@@ -23,7 +23,11 @@ pub async fn custom_migrations(migrator: &mut CustomMigrator) -> Result<(), Erro
     }
 
     if let Err(err) = normalize_custom_instance_user_attributes(migrator).await {
-        tracing::error!("Could not normalize custom_instance_user attributes: {err:#}");
+        tracing::error!(
+            "Could not normalize custom_instance_user attributes: {err:#}. If this repeats on every \
+             start, run as a Postgres superuser: \
+             ALTER ROLE custom_instance_user NOCREATEROLE NOREPLICATION"
+        );
     }
 
     if let Err(err) = ensure_custom_instance_replication_user(migrator).await {
@@ -61,16 +65,28 @@ async fn ensure_custom_instance_replication_user(
 
 // Converged on every boot, not once: the one-shot migration swallows errors (it must not
 // abort startup without superuser), and an older instance sharing the cluster can re-add
-// the attribute. REPLICATION belongs only on custom_instance_replication_user.
+// the attributes. REPLICATION belongs only on custom_instance_replication_user, and roles are
+// managed by the DATABASE_URL user, as on an external instance cluster.
 async fn normalize_custom_instance_user_attributes(
     migrator: &mut CustomMigrator,
 ) -> Result<(), Error> {
-    let has_replication = sqlx::query_scalar::<_, bool>(
-        "SELECT rolreplication FROM pg_roles WHERE rolname = 'custom_instance_user'",
+    let Some((has_createrole, has_replication)) = sqlx::query_as::<_, (bool, bool)>(
+        "SELECT rolcreaterole, rolreplication FROM pg_roles WHERE rolname = 'custom_instance_user'",
     )
     .fetch_optional(migrator.connection())
-    .await?;
-    if has_replication == Some(true) {
+    .await?
+    else {
+        return Ok(());
+    };
+    // A statement of its own, before NOREPLICATION: on PG 16+ a non-superuser may be allowed this
+    // one and refused the other.
+    if has_createrole {
+        sqlx::query("ALTER ROLE custom_instance_user NOCREATEROLE")
+            .execute(migrator.connection())
+            .await?;
+        tracing::info!("Normalized custom_instance_user role management attribute");
+    }
+    if has_replication {
         sqlx::query("ALTER ROLE custom_instance_user NOREPLICATION")
             .execute(migrator.connection())
             .await?;

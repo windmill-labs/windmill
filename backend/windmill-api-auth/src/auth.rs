@@ -1355,12 +1355,17 @@ pub(crate) async fn extract_token<S: Send + Sync>(parts: &mut Parts, state: &S) 
                             .map(|c| c.value_trimmed().to_owned())
                     })
             };
+            // A nested router sees its own suffix in `parts.uri`; the rule reads the full path.
+            let uri = parts
+                .extensions
+                .get::<OriginalUri>()
+                .map_or_else(|| parts.uri.clone(), |o| o.0.clone());
             cookie.filter(|_| {
                 !refuse_foreign_cookie(parts)
                     && !crate::request_site::query_token_outranks_cookie(
                         &parts.method,
                         &parts.headers,
-                        &parts.uri,
+                        &uri,
                     )
             })
         }

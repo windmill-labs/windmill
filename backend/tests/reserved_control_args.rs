@@ -871,37 +871,90 @@ async fn powershell_output_switches_reach_an_owner_run(db: Pool<Postgres>) -> an
     Ok(())
 }
 
-/// Dynamic select on a script that runs as its owner calls the function a nested input
-/// declares, and refuses one the schema does not declare instead of running `main`.
+/// Dynamic select on a script, whether it runs as its owner or as its caller, calls the function
+/// a nested input declares, and refuses one the schema does not declare instead of running `main`.
 #[sqlx::test(fixtures("base"))]
 async fn dynamic_select_never_falls_back_to_main(db: Pool<Postgres>) -> anyhow::Result<()> {
     let (_server, ws) = server_ws(&db).await?;
-    let path = "u/test-user/dyn";
+    for (hash, path, on_behalf_of) in [
+        (323407, "u/test-user/dyn", true),
+        (323408, "u/test-user/dyn_as_caller", false),
+    ] {
+        deploy(
+            &db,
+            Deployed {
+                content: "export async function main(opts: { zone: DynSelect_zone }) { return opts }
+                          export async function zone() { return [] }
+                          export async function apply() { return 1 }",
+                schema: json!({ "type": "object", "properties": { "opts": { "type": "object",
+                    "properties": { "zone": { "type": "object", "format": "dynselect-zone" } },
+                    // Data, not a declared input: it must not let `apply` run.
+                    "default": { "format": "dynselect-apply" } } } }),
+                on_behalf_of,
+                ..plain(hash, path)
+            },
+        )
+        .await?;
+        let select = |function: &str| {
+            json!({
+                "entrypoint_function": function,
+                "args": {},
+                "runnable_ref": { "source": "deployed", "path": path, "runnable_kind": "script" }
+            })
+        };
+        let run = post(&ws, "SECRET_TOKEN_2", "run/dynamic_select", select("zone")).await?;
+        assert_eq!(queued(&db, &run).await?.1.as_deref(), Some("zone"));
+        let run = post(&ws, "SECRET_TOKEN_2", "run/dynamic_select", select("apply")).await?;
+        assert_eq!(run.status, 400, "{path}: {}", run.body);
+        assert!(
+            run.body.contains("not a dynamic-select function"),
+            "{path}: {}",
+            run.body
+        );
+    }
+    Ok(())
+}
+
+/// A dynamic select runs as its caller without admin rights, whichever way its code is given;
+/// the caller's own runs keep them.
+#[sqlx::test(fixtures("base"))]
+async fn dynamic_select_runs_without_admin_rights(db: Pool<Postgres>) -> anyhow::Result<()> {
+    let (_server, ws) = server_ws(&db).await?;
     deploy(
         &db,
         Deployed {
-            content: "export async function main(opts: { zone: DynSelect_zone }) { return opts }
-                      export async function zone() { return [] }
-                      export async function apply() { return 1 }",
-            schema: json!({ "type": "object", "properties": { "opts": { "type": "object",
-                "properties": { "zone": { "type": "object", "format": "dynselect-zone" } },
-                // Data, not a declared input: it must not let `apply` run.
-                "default": { "format": "dynselect-apply" } } } }),
-            ..plain(323407, path)
+            content: "export async function main(zone: DynSelect_zone) { return zone }
+                      export async function zone() { return [] }",
+            schema: json!({ "type": "object", "properties":
+                { "zone": { "type": "object", "format": "dynselect-zone" } } }),
+            on_behalf_of: false,
+            ..plain(323409, "u/test-user/dyn_admin")
         },
     )
     .await?;
-    let select = |function: &str| {
-        json!({
-            "entrypoint_function": function,
-            "args": {},
-            "runnable_ref": { "source": "deployed", "path": path, "runnable_kind": "script" }
-        })
+    let job_is_admin = |run: Run| {
+        let db = db.clone();
+        async move {
+            assert_eq!(run.status, 201, "{}", run.body);
+            let id = uuid::Uuid::parse_str(run.body.trim().trim_matches('"'))?;
+            anyhow::Ok(
+                sqlx::query_scalar::<_, bool>("SELECT is_admin FROM job_perms WHERE job_id = $1")
+                    .bind(id)
+                    .fetch_one(&db)
+                    .await?,
+            )
+        }
     };
-    let run = post(&ws, "SECRET_TOKEN_2", "run/dynamic_select", select("zone")).await?;
-    assert_eq!(queued(&db, &run).await?.1.as_deref(), Some("zone"));
-    let run = post(&ws, "SECRET_TOKEN_2", "run/dynamic_select", select("apply")).await?;
-    assert_eq!(run.status, 400, "{}", run.body);
-    assert!(run.body.contains("_ENTRYPOINT_OVERRIDE"), "{}", run.body);
+    for runnable_ref in [
+        json!({ "source": "deployed", "path": "u/test-user/dyn_admin", "runnable_kind": "script" }),
+        json!({ "source": "inline", "code": "export async function zone() { return [] }",
+            "lang": "bun" }),
+    ] {
+        let body = json!({ "entrypoint_function": "zone", "args": {}, "runnable_ref": runnable_ref });
+        let run = post(&ws, "SECRET_TOKEN", "run/dynamic_select", body).await?;
+        assert!(!job_is_admin(run).await?, "{runnable_ref}");
+    }
+    let run = post(&ws, "SECRET_TOKEN", "run/p/u/test-user/dyn_admin", json!({})).await?;
+    assert!(job_is_admin(run).await?);
     Ok(())
 }

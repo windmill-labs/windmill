@@ -24,7 +24,12 @@
 
 	let { value = $bindable(), notPickable = false, nonePickable = false }: Props = $props()
 
-	let resources: { name: string; description?: string; searchText: string }[] = $state([])
+	let resources: {
+		name: string
+		description?: string
+		deprecated?: boolean
+		searchText: string
+	}[] = $state([])
 
 	async function loadResources() {
 		const types = await ResourceService.listResourceType({ workspace: $operatingWorkspace! })
@@ -32,6 +37,7 @@
 		resources = types.map((t) => ({
 			name: t.name,
 			description: t.description,
+			deprecated: t.deprecated,
 			searchText: resourceTypeSearchText(t.name, t.description)
 		}))
 	}
@@ -58,7 +64,7 @@
 			search,
 			(r) => r.name,
 			(r) => r.description
-		)
+		).sort((a, b) => Number(!!a.deprecated) - Number(!!b.deprecated))
 	)
 </script>
 
@@ -109,6 +115,9 @@
 						}}
 					>
 						<IconedResourceType name={r.name} after={true} width="20px" height="20px" />
+						{#if r.deprecated}
+							<Badge verySmall class="px-2 shrink-0 ml-1">Deprecated</Badge>
+						{/if}
 					</Button>
 				{/each}
 

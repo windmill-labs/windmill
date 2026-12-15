@@ -3,15 +3,15 @@ import { formatRunModelLabel, resolveEvalModel } from "./models";
 
 describe("resolveEvalModel", () => {
   it("supports GPT-5.5 aliases for frontend evals", () => {
-    expect(resolveEvalModel("flow", "gpt-5.5").frontend).toEqual({
+    expect(resolveEvalModel("global", "gpt-5.5").frontend).toEqual({
       provider: "openai",
       model: "gpt-5.5",
     });
-    expect(resolveEvalModel("app", "gpt-55").frontend).toEqual({
+    expect(resolveEvalModel("global", "gpt-55").frontend).toEqual({
       provider: "openai",
       model: "gpt-5.5",
     });
-    expect(resolveEvalModel("script", "5.5").frontend).toEqual({
+    expect(resolveEvalModel("global", "5.5").frontend).toEqual({
       provider: "openai",
       model: "gpt-5.5",
     });
@@ -19,12 +19,12 @@ describe("resolveEvalModel", () => {
 
   it("supports Gemini aliases for frontend evals", () => {
     expect(
-      resolveEvalModel("script", "gemini-3-flash-preview").frontend,
+      resolveEvalModel("global", "gemini-3-flash-preview").frontend,
     ).toEqual({
       provider: "googleai",
       model: "gemini-3-flash-preview",
     });
-    expect(resolveEvalModel("flow", "gemini-3.1-pro-preview").frontend).toEqual(
+    expect(resolveEvalModel("global", "gemini-3.1-pro-preview").frontend).toEqual(
       {
         provider: "googleai",
         model: "gemini-3.1-pro-preview",
@@ -33,15 +33,15 @@ describe("resolveEvalModel", () => {
   });
 
   it("supports DeepSeek aliases for frontend evals", () => {
-    expect(resolveEvalModel("flow", "deepseek").frontend).toEqual({
+    expect(resolveEvalModel("global", "deepseek").frontend).toEqual({
       provider: "deepseek",
       model: "deepseek-flash",
     });
-    expect(resolveEvalModel("flow", "deepseek-v4-flash").frontend).toEqual({
+    expect(resolveEvalModel("global", "deepseek-v4-flash").frontend).toEqual({
       provider: "deepseek",
       model: "deepseek-v4-flash",
     });
-    expect(resolveEvalModel("script", "deepseek-v4-pro").frontend).toEqual({
+    expect(resolveEvalModel("global", "deepseek-v4-pro").frontend).toEqual({
       provider: "deepseek",
       model: "deepseek-v4-pro",
     });
