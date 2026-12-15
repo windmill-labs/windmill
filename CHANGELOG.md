@@ -1,5 +1,35 @@
 # Changelog
 
+## [1.910.0](https://github.com/windmill-labs/windmill/compare/v1.909.0...v1.910.0) (2026-12-15)
+
+
+### Features
+
+* check the email trigger setup from instance settings ([#13168](https://github.com/windmill-labs/windmill/issues/13168)) ([3bb55c5](https://github.com/windmill-labs/windmill/commit/3bb55c5fff158a6d025162b01e2cfcc7f6358114))
+* confine dynamic select helpers with per-domain job token scopes ([#13181](https://github.com/windmill-labs/windmill/issues/13181)) ([b27b420](https://github.com/windmill-labs/windmill/commit/b27b420816c43b21fc61f45b143195e2134e5564))
+* link each allowed integration to the Hub scripts its level allows ([#13150](https://github.com/windmill-labs/windmill/issues/13150)) ([db91df7](https://github.com/windmill-labs/windmill/commit/db91df7f9acceb867896c6f52ad1675cebd8d0fc))
+* link each run's trigger from the runs list's Triggered by column ([#13193](https://github.com/windmill-labs/windmill/issues/13193)) ([87632de](https://github.com/windmill-labs/windmill/commit/87632decd5c87daa96f0956db7bfa8aae45972bf))
+* match multiplayer avatars to draft avatars and cap the header ([#13186](https://github.com/windmill-labs/windmill/issues/13186)) ([941f151](https://github.com/windmill-labs/windmill/commit/941f151f73cac4bea09edde63e22e0f6ca2e5a6f))
+
+
+### Bug Fixes
+
+* **app:** open the text inline editor on double-click in the app editor ([#13161](https://github.com/windmill-labs/windmill/issues/13161)) ([d4bc43a](https://github.com/windmill-labs/windmill/commit/d4bc43ab75424e9e1297c6569145dd9958449744))
+* **apps:** require the direct agent-run scope for agents a Viewer-mode app does not declare ([#13189](https://github.com/windmill-labs/windmill/issues/13189)) ([b11556a](https://github.com/windmill-labs/windmill/commit/b11556a310df62cedb1846fdc9035545baeec2b1))
+* copy app component style between local and global css ([#13164](https://github.com/windmill-labs/windmill/issues/13164)) ([96146d1](https://github.com/windmill-labs/windmill/commit/96146d1038a70052e34c531c72f75712d4dd1458))
+* keep deployment messages per workspace and check edit rights on update ([#13209](https://github.com/windmill-labs/windmill/issues/13209)) ([eb1fa6e](https://github.com/windmill-labs/windmill/commit/eb1fa6ebc5d76ba40b6044794769f5392e9cfe1f))
+* **mcp:** keep Hub tool names within the MCP tool-name charset ([#13208](https://github.com/windmill-labs/windmill/issues/13208)) ([a15af9b](https://github.com/windmill-labs/windmill/commit/a15af9b831235fb326326985035d208648b0ee82))
+* scope the dedicated worker start-up token and load login settings on workers ([#13198](https://github.com/windmill-labs/windmill/issues/13198)) ([d242351](https://github.com/windmill-labs/windmill/commit/d2423515a19f77ea3ed029038bb768876d8d9ee8))
+* show the current app summary in the editor preview's top bar ([#13162](https://github.com/windmill-labs/windmill/issues/13162)) ([3d9c76a](https://github.com/windmill-labs/windmill/commit/3d9c76ac8a11f845c394e11dc78b73e0d6873ab9))
+* skip replication grants already in place for non-superuser boots ([#13194](https://github.com/windmill-labs/windmill/issues/13194)) ([4ccfc54](https://github.com/windmill-labs/windmill/commit/4ccfc54d22ce19ced88810d76fe435a355403086))
+
+
+### Performance Improvements
+
+* clear a flow's ping in the same statement that advances its step ([#13202](https://github.com/windmill-labs/windmill/issues/13202)) ([95c1c25](https://github.com/windmill-labs/windmill/commit/95c1c25bb9365f68d0883ff2c0b444f47faffdcf))
+* mark a flow step started in one statement ([#13196](https://github.com/windmill-labs/windmill/issues/13196)) ([3ff4c4b](https://github.com/windmill-labs/windmill/commit/3ff4c4b4608419bdadd777c2ea344b5108ff5f0b))
+* read a flow push's root job permissions once, not per pushed job ([#13201](https://github.com/windmill-labs/windmill/issues/13201)) ([89da208](https://github.com/windmill-labs/windmill/commit/89da2084891c947107d29ee78cdfdafaf82386a1))
+
 ## [1.909.0](https://github.com/windmill-labs/windmill/compare/v1.908.1...v1.909.0) (2026-12-15)
 
 
