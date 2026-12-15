@@ -1,6 +1,6 @@
 //! Which Slack team and app a workspace's Slack connection belongs to, as Slack itself reports it
-//! for the workspace's bot token. Inbound Slack requests reach a workspace only through the app its
-//! token belongs to, so a connection is recorded with the `team_id` and `app_id` Slack answered.
+//! for the workspace's bot token. A connection is recorded with the `team_id` and `app_id` Slack
+//! answered; one made before the app was recorded has none and is matched on its team alone.
 
 use std::time::Duration;
 
@@ -27,8 +27,7 @@ pub enum TokenCheck {
     Owner {
         team_id: String,
         team_name: Option<String>,
-        /// Empty when Slack names no app for the token.
-        app_id: String,
+        app_id: Option<String>,
     },
     /// Slack answered that the token is not, or no longer, valid, with its error code.
     Refused(String),
@@ -55,7 +54,7 @@ pub async fn check_bot_token(token: &str) -> TokenCheck {
         (Some(true), Some(team_id)) => TokenCheck::Owner {
             team_id: team_id.to_string(),
             team_name: body["team"].as_str().map(str::to_string),
-            app_id: body["app_id"].as_str().unwrap_or_default().to_string(),
+            app_id: body["app_id"].as_str().filter(|a| !a.is_empty()).map(str::to_string),
         },
         (Some(false), _) => {
             let error = body["error"].as_str().unwrap_or("unknown_error");
@@ -70,10 +69,20 @@ pub async fn check_bot_token(token: &str) -> TokenCheck {
     }
 }
 
-/// The token's team and app, refusing a token Slack does not report as issued in `team_id`.
+/// The token's team and app, refusing a token Slack does not report as issued in `team_id` by
+/// a named app.
 pub async fn token_owner_for_team(token: &str, team_id: &str) -> Result<(String, String)> {
     match check_bot_token(token).await {
-        TokenCheck::Owner { team_id: owner, app_id, .. } if owner == team_id => Ok((owner, app_id)),
+        TokenCheck::Owner { team_id: owner, app_id: Some(app_id), .. } if owner == team_id => {
+            Ok((owner, app_id))
+        }
+        TokenCheck::Owner { team_id: owner, app_id: None, .. } if owner == team_id => {
+            Err(Error::BadRequest(
+                "Slack did not say which app the bot token belongs to. Use the Bot User OAuth \
+                 Token (xoxb-…) of the app installed in the team."
+                    .to_string(),
+            ))
+        }
         TokenCheck::Owner { team_id: owner, .. } => Err(Error::BadRequest(format!(
             "The bot token was issued in Slack team {owner}, not {team_id}. \
              Use the bot token of the app installed in team {team_id}."
@@ -88,58 +97,22 @@ pub async fn token_owner_for_team(token: &str, team_id: &str) -> Result<(String,
     }
 }
 
-/// The app of `w_id`'s Slack connection, asking Slack for a connection made before it was
-/// recorded. A connection Slack does not confirm, its token missing, refused or issued in
-/// another team, is removed and the workspace's admins are told. `None` when the workspace is
-/// not confirmed, including when Slack could not be asked, which leaves the connection as it is.
-pub async fn confirm_binding(db: &DB, w_id: &str) -> Result<Option<String>> {
-    let Some(row) = sqlx::query!(
-        "SELECT slack_team_id, slack_name, slack_app_id FROM workspace_settings
-         WHERE workspace_id = $1",
-        w_id
-    )
-    .fetch_optional(db)
-    .await?
-    else {
-        return Ok(None);
+/// Removes a connection made before its app was recorded whose bot token Slack reports as issued
+/// in another team, and tells the workspace's admins. Such a connection otherwise keeps being
+/// matched on its team alone; nothing else about its token removes it.
+async fn check_unconfirmed_binding(db: &DB, w_id: &str, team_id: &str, name: &str) -> Result<()> {
+    let token = match get_secret_value_as_admin(db, w_id, WORKSPACE_SLACK_BOT_TOKEN_PATH).await {
+        Ok(token) => token,
+        Err(Error::NotFound(_)) => return Ok(()),
+        Err(e) => return Err(e),
     };
-    let Some(team_id) = row.slack_team_id else {
-        return Ok(None);
+    let owner = match check_bot_token(&token).await {
+        TokenCheck::Owner { team_id: owner, .. } if owner != team_id => owner,
+        _ => return Ok(()),
     };
-    if row.slack_app_id.is_some() {
-        return Ok(row.slack_app_id);
-    }
-    let check = match get_secret_value_as_admin(db, w_id, WORKSPACE_SLACK_BOT_TOKEN_PATH).await {
-        Ok(token) => check_bot_token(&token).await,
-        Err(Error::NotFound(_)) => TokenCheck::Refused("no bot token".to_string()),
-        Err(e) => TokenCheck::Unconfirmed(e.to_string()),
-    };
-    let reason = match check {
-        TokenCheck::Owner { team_id: owner, app_id, .. } if owner == team_id => {
-            sqlx::query!(
-                "UPDATE workspace_settings SET slack_app_id = $3
-                 WHERE workspace_id = $1 AND slack_team_id = $2 AND slack_app_id IS NULL",
-                w_id,
-                team_id,
-                app_id
-            )
-            .execute(db)
-            .await?;
-            return Ok(Some(app_id));
-        }
-        TokenCheck::Unconfirmed(e) => {
-            tracing::warn!(workspace_id = %w_id, "could not confirm the Slack connection: {e}");
-            return Ok(None);
-        }
-        TokenCheck::Owner { team_id: owner, .. } => {
-            format!("its bot token belongs to Slack team {owner}")
-        }
-        TokenCheck::Refused(e) => format!("Slack no longer accepts its bot token ({e})"),
-    };
-    let name = row.slack_name.unwrap_or_else(|| team_id.clone());
     let notice = format!(
-        "The connection to the Slack workspace '{name}' was removed: {reason}. Reconnect Slack to \
-         receive commands and messages from it again."
+        "The connection to the Slack workspace '{name}' was removed: its bot token belongs to \
+         Slack team {owner}. Reconnect Slack to receive commands and messages from it again."
     );
     let mut tx = db.begin().await?;
     let dropped = sqlx::query!(
@@ -172,31 +145,45 @@ pub async fn confirm_binding(db: &DB, w_id: &str) -> Result<Option<String>> {
     if dropped {
         report_critical_error(notice, db.clone(), Some(w_id), None).await;
     }
-    Ok(None)
+    Ok(())
 }
 
-/// Confirms connections made before their app was recorded, a few per call, so that a
-/// workspace's first Slack request after an upgrade does not wait on Slack.
-pub async fn confirm_pending_bindings(db: &DB) {
-    let pending = match sqlx::query_scalar!(
-        "SELECT workspace_id FROM workspace_settings
-         WHERE slack_team_id IS NOT NULL AND slack_app_id IS NULL
-         ORDER BY random() LIMIT 50"
+/// Where this process is in its single pass over connections made before their app was
+/// recorded: `None` once done. No connection is made without its app any more, so one pass
+/// per process start covers them.
+static UNCONFIRMED_CURSOR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(Some(String::new()));
+
+/// Checks the next few connections made before their app was recorded (see
+/// [`check_unconfirmed_binding`]).
+pub async fn check_unconfirmed_bindings(db: &DB) {
+    let Some(after) = UNCONFIRMED_CURSOR.lock().unwrap().clone() else {
+        return;
+    };
+    let batch = match sqlx::query!(
+        "SELECT workspace_id, slack_team_id AS \"slack_team_id!\", slack_name
+         FROM workspace_settings
+         WHERE slack_team_id IS NOT NULL AND slack_app_id IS NULL AND workspace_id > $1
+         ORDER BY workspace_id LIMIT 50",
+        after
     )
     .fetch_all(db)
     .await
     {
-        Ok(pending) => pending,
+        Ok(batch) => batch,
         Err(e) => {
-            tracing::error!("could not list Slack connections to confirm: {e}");
+            tracing::error!("could not list Slack connections to check: {e}");
             return;
         }
     };
-    for w_id in pending {
-        if let Err(e) = confirm_binding(db, &w_id).await {
-            tracing::warn!(workspace_id = %w_id, "could not confirm the Slack connection: {e}");
+    let next = batch.last().map(|w| w.workspace_id.clone());
+    for w in batch {
+        let name = w.slack_name.as_deref().unwrap_or(&w.slack_team_id);
+        if let Err(e) = check_unconfirmed_binding(db, &w.workspace_id, &w.slack_team_id, name).await
+        {
+            tracing::warn!(workspace_id = %w.workspace_id, "could not check the Slack connection: {e}");
         }
     }
+    *UNCONFIRMED_CURSOR.lock().unwrap() = next;
 }
 
 /// Tells the admins of `w_ids`, once, that a request their Slack team sent through another app

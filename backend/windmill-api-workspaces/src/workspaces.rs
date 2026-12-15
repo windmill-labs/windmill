@@ -1698,9 +1698,6 @@ async fn edit_slack_command(
     Json(es): Json<EditCommandScript>,
 ) -> Result<String> {
     require_admin(authed.is_admin, &authed.username)?;
-    if es.slack_command_script.is_some() {
-        windmill_common::slack_binding::confirm_binding(&db, &w_id).await?;
-    }
     let mut tx = db.begin().await?;
 
     if es.slack_command_script.is_some() {

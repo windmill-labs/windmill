@@ -177,7 +177,7 @@ fn signature_rejected<T>() -> Result<T> {
 /// A secret shared by several apps' workspaces (the instance's, or `SLACK_SIGNING_SECRET` behind a
 /// workspace app with no secret of its own) does not tell which app sent the request: such a
 /// workspace is reachable only by requests from `api_app_id`, the app Slack reported for its bot
-/// token.
+/// token, or, connected before that app was recorded, when no such workspace is.
 #[cfg(feature = "oauth2")]
 pub async fn verify_slack_request(
     db: &DB,
@@ -198,39 +198,28 @@ pub async fn verify_slack_request(
     )
     .fetch_all(db)
     .await?;
-    let mut req = SlackRequest::default();
-    let mut connected = false;
+    let mut candidates = vec![];
     let mut other_app = vec![];
     for w in workspaces {
-        if !(w.own_app && w.slack_signing_secret.is_some()) {
-            let app_id = match w.slack_app_id {
-                Some(app_id) => Some(app_id),
-                None => {
-                    windmill_common::slack_binding::confirm_binding(db, &w.workspace_id).await?
-                }
-            };
-            if app_id.is_none() || app_id.as_deref() != api_app_id {
-                if app_id.is_some() {
-                    other_app.push(w.workspace_id);
-                }
+        let own_secret = w.own_app && w.slack_signing_secret.is_some();
+        let confirmed = match w.slack_app_id {
+            _ if own_secret => true,
+            None => false,
+            Some(app_id) if Some(app_id.as_str()) == api_app_id => true,
+            Some(_) => {
+                other_app.push(w.workspace_id);
                 continue;
             }
-        }
-        connected = true;
+        };
         let verified = workspace_verified(
             w.own_app,
             w.slack_signing_secret,
             instance_verified,
             &matches,
         );
-        if verified != Some(false) {
-            req.reachable.push(w.workspace_id.clone());
-        }
-        if verified == Some(true) {
-            req.verified.push(w.workspace_id);
-        }
+        candidates.push((w.workspace_id, confirmed, verified));
     }
-    if !connected {
+    if candidates.is_empty() {
         // Signed by a shared secret and taken by no workspace of the team: those connected through
         // another app are most likely the ones its members are trying to reach.
         if instance_verified == Some(true) && !other_app.is_empty() {
@@ -240,6 +229,20 @@ pub async fn verify_slack_request(
             Some(false) => signature_rejected(),
             _ => Ok(SlackRequest::default()),
         };
+    }
+    // A connection made before apps were recorded is matched on its team alone, unless one known
+    // to belong to the sending app can take the request.
+    if candidates.iter().any(|(_, confirmed, verified)| *confirmed && *verified != Some(false)) {
+        candidates.retain(|(_, confirmed, _)| *confirmed);
+    }
+    let mut req = SlackRequest::default();
+    for (w_id, _, verified) in candidates {
+        if verified != Some(false) {
+            req.reachable.push(w_id.clone());
+        }
+        if verified == Some(true) {
+            req.verified.push(w_id);
+        }
     }
     if req.reachable.is_empty() {
         return signature_rejected();
@@ -1325,13 +1328,14 @@ mod tests {
 
     #[cfg(feature = "oauth2")]
     #[sqlx::test(migrations = "../migrations")]
-    async fn slack_request_reaches_only_its_apps_workspaces(
+    async fn slack_request_reaches_its_apps_workspaces_first(
         db: crate::db::DB,
     ) -> anyhow::Result<()> {
         sqlx::raw_sql(
-            "INSERT INTO workspace (id, name, owner) VALUES ('w-one', 'w-one', 'o'), ('w-two', 'w-two', 'o');
+            "INSERT INTO workspace (id, name, owner) VALUES ('w-one', 'w-one', 'o'), ('w-two', 'w-two', 'o'),
+                 ('w-old', 'w-old', 'o');
              INSERT INTO workspace_settings (workspace_id, slack_team_id, slack_app_id)
-             VALUES ('w-one', 'T1', 'AONE'), ('w-two', 'T1', 'ATWO')",
+             VALUES ('w-one', 'T1', 'AONE'), ('w-two', 'T1', 'ATWO'), ('w-old', 'T1', NULL)",
         )
         .execute(&db)
         .await?;
@@ -1346,8 +1350,8 @@ mod tests {
         };
         assert_eq!(reach(Some("AONE")).await?, vec!["w-one".to_string()]);
         assert_eq!(reach(Some("ATWO")).await?, vec!["w-two".to_string()]);
-        assert!(reach(Some("ATHREE")).await?.is_empty());
-        assert!(reach(None).await?.is_empty());
+        assert_eq!(reach(Some("ATHREE")).await?, vec!["w-old".to_string()]);
+        assert_eq!(reach(None).await?, vec!["w-old".to_string()]);
         Ok(())
     }
 }
