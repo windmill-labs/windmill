@@ -3,6 +3,8 @@
 
 use std::sync::RwLock;
 
+use chrono::{DateTime, Utc};
+use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{error::Result, DB};
@@ -55,38 +57,46 @@ pub async fn start_test(db: &DB) -> Result<Uuid> {
         "INSERT INTO background_task_state (name, value) VALUES ($1, $2)
          ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
         TEST_STATE_NAME,
-        serde_json::json!({ "id": id, "received": false })
+        serde_json::json!({ "id": id })
     )
     .execute(db)
     .await?;
     Ok(id)
 }
 
-/// Anyone can mail any id, so only the one of the last test is recorded.
-pub async fn record_test_email(db: &DB, id: Uuid) -> Result<()> {
+/// Anyone can mail any id, so only the first email to the last test is recorded.
+pub async fn record_test_email(db: &DB, id: Uuid, from: &str) -> Result<()> {
     sqlx::query!(
         "UPDATE background_task_state
-         SET value = jsonb_set(value, '{received}', 'true'), updated_at = now()
-         WHERE name = $1 AND value->>'id' = $2",
+         SET value = value || jsonb_build_object('from', $3::text, 'received_at', now()),
+             updated_at = now()
+         WHERE name = $1 AND value->>'id' = $2 AND NOT value ? 'received_at'",
         TEST_STATE_NAME,
-        id.to_string()
+        id.to_string(),
+        from
     )
     .execute(db)
     .await?;
     Ok(())
 }
 
-pub async fn is_test_received(db: &DB, id: Uuid) -> Result<bool> {
-    Ok(sqlx::query_scalar!(
-        "SELECT EXISTS(
-            SELECT 1 FROM background_task_state
-            WHERE name = $1 AND value->>'id' = $2 AND value->'received' = 'true'
-         ) AS \"e!\"",
+#[derive(Serialize)]
+pub struct TestEmail {
+    pub from: String,
+    pub received_at: DateTime<Utc>,
+}
+
+pub async fn get_test_email(db: &DB, id: Uuid) -> Result<Option<TestEmail>> {
+    let row = sqlx::query!(
+        "SELECT value->>'from' AS \"from!\", (value->>'received_at')::timestamptz AS \"received_at!\"
+         FROM background_task_state
+         WHERE name = $1 AND value->>'id' = $2 AND value ? 'received_at'",
         TEST_STATE_NAME,
         id.to_string()
     )
-    .fetch_one(db)
-    .await?)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|r| TestEmail { from: r.from, received_at: r.received_at }))
 }
 
 #[cfg(test)]

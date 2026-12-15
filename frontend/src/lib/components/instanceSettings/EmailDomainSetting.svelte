@@ -2,7 +2,13 @@
 	import { onDestroy } from 'svelte'
 	import type { Writable } from 'svelte/store'
 	import { CheckCircle2, Loader2, Mail, TriangleAlert, XCircle } from 'lucide-svelte'
-	import { SettingService, type EmailDomainCheckStep, type EmailDomainTest } from '$lib/gen'
+	import {
+		SettingService,
+		type EmailDomainCheckStep,
+		type EmailDomainTest,
+		type GetEmailDomainTestEmailResponse
+	} from '$lib/gen'
+	import { displayDate } from '$lib/utils'
 	import { Button } from '../common'
 	import ClipboardPanel from '../details/ClipboardPanel.svelte'
 	import Tooltip from '../meltComponents/Tooltip.svelte'
@@ -28,7 +34,12 @@
 	let check = $state<{ domain: string; steps: EmailDomainCheckStep[] } | undefined>()
 	let starting = $state(false)
 	let test = $state<
-		(EmailDomainTest & { domain: string; status: 'waiting' | 'received' | 'expired' }) | undefined
+		| (EmailDomainTest & {
+				domain: string
+				status: 'waiting' | 'received' | 'expired'
+				email?: GetEmailDomainTestEmailResponse
+		  })
+		| undefined
 	>()
 	let error = $state<string | undefined>()
 	let timer: ReturnType<typeof setTimeout> | undefined
@@ -72,11 +83,17 @@
 		}
 	}
 
+	function stopTest() {
+		clearTimeout(timer)
+		test = undefined
+	}
+
 	async function poll(id: string, deadline: number) {
 		// A failed poll is retried: the server restarts shortly after the domain is saved.
-		const received = await SettingService.isEmailDomainTestReceived({ id }).catch(() => false)
-		if (test?.id !== id) return
-		if (received) {
+		const email = await SettingService.getEmailDomainTestEmail({ id }).catch(() => null)
+		if (test?.id !== id || test.status !== 'waiting') return
+		if (email) {
+			test.email = email
 			test.status = 'received'
 		} else if (Date.now() > deadline) {
 			test.status = 'expired'
@@ -154,7 +171,10 @@
 			<div class="min-w-0 flex flex-col gap-1 text-secondary">
 				{#if test.status === 'received'}
 					<span class="font-semibold text-emphasis">Test email received</span>
-					<span>Windmill receives emails sent to {domain}.</span>
+					<span>
+						From {test.email?.from} at {displayDate(test.email?.received_at, true, false)}. Windmill
+						receives emails sent to {domain}.
+					</span>
 				{:else if test.status === 'expired'}
 					<span class="font-semibold text-emphasis">No email received after 10 minutes</span>
 					<span>
@@ -172,6 +192,9 @@
 						minutes.
 					</span>
 					<ClipboardPanel content={test.address} />
+					<div class="flex">
+						<Button variant="subtle" unifiedSize="xs" onclick={stopTest}>Stop waiting</Button>
+					</div>
 				{/if}
 			</div>
 		</div>

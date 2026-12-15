@@ -277,13 +277,14 @@ pub async fn start_email_domain_test(
     }))
 }
 
-pub async fn is_email_domain_test_received(
+/// The email received for a test, `null` while none has arrived.
+pub async fn get_email_domain_test_email(
     Extension(db): Extension<DB>,
     authed: ApiAuthed,
     Path(id): Path<Uuid>,
-) -> Result<Json<bool>> {
+) -> JsonResult<Option<inbound_email::TestEmail>> {
     require_super_admin(&db, &authed).await?;
-    Ok(Json(inbound_email::is_test_received(&db, id).await?))
+    Ok(Json(inbound_email::get_test_email(&db, id).await?))
 }
 
 #[cfg(test)]

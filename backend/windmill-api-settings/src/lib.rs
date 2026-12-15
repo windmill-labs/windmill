@@ -178,7 +178,7 @@ pub fn global_service() -> Router {
         )
         .route(
             "/email_domain_test/{id}",
-            get(email_domain_check::is_email_domain_test_received),
+            get(email_domain_check::get_email_domain_test_email),
         )
         .route("/smtp_configured", get(get_smtp_configured))
         .route("/test_license_key", post(test_license_key))

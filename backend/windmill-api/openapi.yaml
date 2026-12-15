@@ -2411,8 +2411,8 @@ paths:
 
   /settings/email_domain_test/{id}:
     get:
-      summary: whether the email of an email domain test was received (require superadmin)
-      operationId: isEmailDomainTestReceived
+      summary: the email received for an email domain test, null while none has arrived (require superadmin)
+      operationId: getEmailDomainTestEmail
       tags:
         - setting
       parameters:
@@ -2424,11 +2424,21 @@ paths:
             format: uuid
       responses:
         "200":
-          description: whether an email to the one-time address was received
+          description: the first email received at the one-time address
           content:
             application/json:
               schema:
-                type: boolean
+                type: object
+                nullable: true
+                properties:
+                  from:
+                    type: string
+                  received_at:
+                    type: string
+                    format: date-time
+                required:
+                  - from
+                  - received_at
 
   /settings/test_smtp:
     post:
