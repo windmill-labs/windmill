@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte'
 	import type { Writable } from 'svelte/store'
-	import { CheckCircle2, Loader2, Mail, TriangleAlert, XCircle } from 'lucide-svelte'
+	import { CheckCircle2, CircleStop, Loader2, Mail, TriangleAlert, XCircle } from 'lucide-svelte'
 	import {
 		SettingService,
 		type EmailDomainCheckStep,
@@ -105,13 +105,13 @@
 
 {#snippet statusIcon(status: EmailDomainCheckStep['status'] | 'waiting')}
 	{#if status === 'ok'}
-		<CheckCircle2 size={14} class="shrink-0 mt-0.5 text-green-600" aria-label="OK" />
+		<CheckCircle2 size={16} class="shrink-0 text-green-500" aria-label="OK" />
 	{:else if status === 'warning'}
-		<TriangleAlert size={14} class="shrink-0 mt-0.5 text-yellow-500" aria-label="Warning" />
+		<TriangleAlert size={16} class="shrink-0 text-yellow-500" aria-label="Warning" />
 	{:else if status === 'error'}
-		<XCircle size={14} class="shrink-0 mt-0.5 text-red-500" aria-label="Error" />
+		<XCircle size={16} class="shrink-0 text-red-500" aria-label="Error" />
 	{:else}
-		<Loader2 size={14} class="shrink-0 mt-0.5 animate-spin text-tertiary" aria-label="Waiting" />
+		<Loader2 size={16} class="shrink-0 animate-spin text-tertiary" aria-label="Waiting" />
 	{/if}
 {/snippet}
 
@@ -186,15 +186,25 @@
 						>.
 					</span>
 				{:else}
-					<span class="font-semibold text-emphasis">Waiting for an email</span>
+					<div class="flex items-center gap-1">
+						<span class="font-semibold text-emphasis">Waiting for an email</span>
+						<Tooltip>
+							<Button
+								variant="subtle"
+								unifiedSize="2xs"
+								iconOnly
+								startIcon={{ icon: CircleStop }}
+								onclick={stopTest}
+								aria-label="Stop waiting"
+							/>
+							{#snippet text()}Stop waiting{/snippet}
+						</Tooltip>
+					</div>
 					<span>
 						Send any email to this address from your own mailbox. This page waits for it for 10
 						minutes.
 					</span>
 					<ClipboardPanel content={test.address} />
-					<div class="flex">
-						<Button variant="subtle" unifiedSize="xs" onclick={stopTest}>Stop waiting</Button>
-					</div>
 				{/if}
 			</div>
 		</div>
