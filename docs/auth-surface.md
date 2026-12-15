@@ -262,7 +262,9 @@ Symbols, not line numbers, are cited: they drift less.
   restricted caller still caps it). Write scopes on scripts, flows, schedules or triggers let a
   job escape its restriction.
 - **A dedicated worker's process runs code outside `main` with a workspace admin token** (a JWT
-  for the `dedicated_worker` identity, never super admin); each job then gets its own job token.
+  for the `dedicated_worker` identity, never super admin, scoped to `scripts:read`,
+  `resources:read` and `variables:read`: the imports it fetches and what its start-up code
+  reads); each job then gets its own job token.
   So only admins deploy a script or flow with `dedicated_worker`. The scripts it imports and a
   flow's steps run there too, but anyone who can write them may still deploy them, as for any
   script an admin runs: the editor warns that they should live where only admins write. A flow

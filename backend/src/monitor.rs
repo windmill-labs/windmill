@@ -320,6 +320,18 @@ pub async fn initial_load(
         // Every mode: a worker's API is served too, and the trust must be in place before the
         // server accepts requests.
         pass.action(windmill_common::client_ip::reload(db));
+        // Every mode, for the same reason: a worker's API serves the login routes to its jobs.
+        pass.setting(
+            REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING,
+            false,
+            |v| async move { apply_require_preexisting_user(v) },
+        );
+        pass.setting(DISABLE_PASSWORD_LOGIN_SETTING, false, |v| async move {
+            apply_disable_password_login(v)
+        });
+        pass.setting(REQUIRE_TOTP_SETTING, false, |v| async move {
+            apply_require_totp(v)
+        });
         pass.setting(
             windmill_common::global_settings::INSTANCE_IP_ALLOWLIST_SETTING,
             false,
@@ -408,17 +420,6 @@ pub async fn initial_load(
 
     if server_mode {
         if let Some(db) = conn.as_sql() {
-            pass.setting(
-                REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING,
-                false,
-                |v| async move { apply_require_preexisting_user(v) },
-            );
-            pass.setting(DISABLE_PASSWORD_LOGIN_SETTING, false, |v| async move {
-                apply_disable_password_login(v)
-            });
-            pass.setting(REQUIRE_TOTP_SETTING, false, |v| async move {
-                apply_require_totp(v)
-            });
             pass.action(async move {
                 if let Err(e) = reload_critical_alerts_on_db_oversize(db).await {
                     tracing::error!(
