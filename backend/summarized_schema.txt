@@ -16,7 +16,7 @@ http_method: get, post, put, delete, patch
 importer_kind: script, flow, app
 job_kind: script, preview, flow, dependencies, flowpreview, script_hub, identity, flowdependencies, http, graphql, postgresql, noop, appdependencies, deploymentcallback, singlestepflow, flowscript, flownode, appscript, aiagent, unassigned_script, unassigned_flow, unassigned_singlestepflow
 job_status: success, failure, canceled, skipped
-job_trigger_kind: webhook, http, websocket, kafka, email, nats, schedule, app, ui, postgres, sqs, gcp, mqtt, nextcloud, ci_test
+job_trigger_kind: webhook, http, websocket, kafka, email, nats, schedule, app, ui, postgres, sqs, gcp, mqtt, nextcloud, ci_test, job
 log_mode: standalone, server, worker, agent, indexer, mcp
 login_type: password, github
 materialization_status: running, materialized, failed

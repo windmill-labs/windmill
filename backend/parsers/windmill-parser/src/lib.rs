@@ -280,36 +280,61 @@ fn max_prefix_operator_run() -> usize {
 /// commit gigabytes; at about 25 times the largest estimate of real scripts measured.
 pub const MAX_PARSER_STACK_BYTES: usize = 512 * 1024 * 1024;
 
-fn max_parser_stack() -> usize {
+pub fn max_parser_stack() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| env_limit("PARSER_MAX_STACK_BYTES", MAX_PARSER_STACK_BYTES))
 }
 
 /// An upper bound of the stack a release build needs to parse `source` and walk its tree. Each
 /// level of recursion consumes at least one token, so the cost of every token that can open one
-/// is summed. Weights are twice the most stack one level was measured to take, per shape and
-/// parser: `A<A<…` and `x=>x=>…` about 2.4 KiB, `a=a=…` 460 B, `f()()…` 420 B, `a?a:a?…`
-/// 260 B, `a.b.b…` and `a+a+…` under 100 B.
-fn parser_stack_estimate(source: &str) -> usize {
+/// is summed. Weights are at least twice the most stack one level was measured to take, per
+/// shape, over the TypeScript, Python and Go parsers: `A<A<…` and `x=>x=>…` about 2.4 KiB,
+/// prefix operators (`- - …` in Python, `!!…` in Go, `await await …`) up to 870 B, `a=a=…`
+/// 460 B, `f()()…` 420 B, `a?a:a?…` 260 B, `a.b.b…`, `a+a+…` and `$>$>…` under 100 B.
+pub fn parser_stack_estimate(source: &str) -> usize {
+    const WORD_WEIGHT: usize = 512;
+    const PREFIX_WEIGHT: usize = 2048;
+    const PREFIX_KEYWORDS: [&[u8]; 7] = [
+        b"not", b"await", b"typeof", b"void", b"delete", b"new", b"yield",
+    ];
+    let bytes = source.as_bytes();
     let mut cost = 0usize;
-    let mut prev_word = false;
-    for &b in source.as_bytes() {
-        let word = b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
-        cost += match b {
-            _ if word => {
-                if prev_word {
-                    0
-                } else {
-                    512
-                }
+    // Whether the last byte that is not whitespace ends an operand, after which `-` and the
+    // like are binary operators rather than prefix ones.
+    let mut after_operand = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
+        if word(b) {
+            let start = i;
+            while i < bytes.len() && word(bytes[i]) {
+                i += 1;
             }
+            cost += if PREFIX_KEYWORDS.contains(&&bytes[start..i]) {
+                PREFIX_WEIGHT
+            } else {
+                WORD_WEIGHT
+            };
+            after_operand = true;
+            continue;
+        }
+        cost += match b {
+            // Quotes delimit an operand; two operands nest only through the operator between
+            // them (`''>>''`), which is charged. Backticks are, since `` f`a``b` `` nests.
+            _ if b.is_ascii_whitespace() => 0,
+            b'\'' | b'"' => 0,
+            b'-' | b'+' | b'!' | b'~' | b'^' | b'*' | b'&' if !after_operand => PREFIX_WEIGHT,
             b'<' | b'=' => 5 * 1024,
             b'(' | b'?' | b'*' => 1024,
-            b'.' | b'+' | b'-' | b'/' | b'%' | b'&' | b'|' | b'^' | b'!' | b'~' | b',' | b':'
-            | b';' | b'[' | b'{' | b'@' => 512,
-            _ => 0,
+            // Every other byte can stand between two operands (`a>a`, `a#a`) or open a level
+            // of its own, so none is free.
+            _ => 512,
         };
-        prev_word = word;
+        if !b.is_ascii_whitespace() {
+            after_operand = matches!(b, b')' | b']' | b'}' | b'\'' | b'"' | b'`');
+        }
+        i += 1;
     }
     cost
 }
@@ -371,28 +396,116 @@ fn check_parsed_source_with(
 /// per nesting level or chained operator of the source, a depth the script's author controls,
 /// and overflowing a stack aborts the whole process. The stack is reserved, not committed, so a
 /// shallow source costs no more than usual.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn with_parser_stack<T: Send>(
     source: &str,
     parse: impl FnOnce() -> T + Send,
 ) -> Result<T, String> {
-    // Unoptimized builds spend several times more stack per level.
-    const DEBUG_FACTOR: usize = if cfg!(debug_assertions) { 4 } else { 1 };
-    const MIN_STACK: usize = 64 * 1024 * 1024;
     check_parsed_source_with(
         source,
         max_parsed_source_bytes(),
         max_bracket_nesting(),
         max_prefix_operator_run(),
     )?;
-    let stack = check_parser_stack(source, max_parser_stack())?
+    let estimate = check_parser_stack(source, max_parser_stack())?;
+    run_on_parser_stack(estimate, parse)
+}
+
+/// [`with_parser_stack`] for a parser that bounds its own stack use more tightly than
+/// [`parser_stack_estimate`] does: `estimate` must be an upper bound, in bytes of a release
+/// build, of what parsing `source`, walking its tree and dropping it take beyond the minimum
+/// parser stack, and the caller has already checked it against [`max_parser_stack`].
+pub fn with_parser_stack_estimate<T: Send>(
+    source: &str,
+    estimate: usize,
+    parse: impl FnOnce() -> T + Send,
+) -> Result<T, String> {
+    check_parsed_source_with(
+        source,
+        max_parsed_source_bytes(),
+        max_bracket_nesting(),
+        max_prefix_operator_run(),
+    )?;
+    run_on_parser_stack(estimate, parse)
+}
+
+/// Stack every parse is given at least, which also covers what any parser takes for the nesting
+/// its own recursion limit allows.
+pub const MIN_PARSER_STACK_BYTES: usize = 64 * 1024 * 1024;
+
+/// Most stack all parses running at once may commit together, in bytes of their estimates.
+pub const MAX_PARSER_STACK_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod stack_budget {
+    use std::sync::{Condvar, Mutex};
+
+    static USED: Mutex<usize> = Mutex::new(0);
+    static FREED: Condvar = Condvar::new();
+
+    thread_local! {
+        static ON_PARSER_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub struct Reservation(usize);
+
+    /// Waits until `bytes` fit in the budget next to the parses already running. A parse
+    /// started from a parser thread takes nothing: its parent holds a reservation already, and
+    /// waiting there for the parent's own bytes would never end.
+    pub fn reserve(bytes: usize, budget: usize) -> Reservation {
+        if ON_PARSER_THREAD.with(|on| on.get()) {
+            return Reservation(0);
+        }
+        let bytes = bytes.min(budget);
+        let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
+        while *used + bytes > budget {
+            used = FREED.wait(used).unwrap_or_else(|e| e.into_inner());
+        }
+        *used += bytes;
+        Reservation(bytes)
+    }
+
+    pub fn mark_parser_thread() {
+        ON_PARSER_THREAD.with(|on| on.set(true));
+    }
+
+    impl Drop for Reservation {
+        fn drop(&mut self) {
+            if self.0 > 0 {
+                let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
+                *used -= self.0;
+                FREED.notify_all();
+            }
+        }
+    }
+}
+
+fn parser_stack_budget() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| env_limit("PARSER_STACK_BUDGET_BYTES", MAX_PARSER_STACK_BUDGET_BYTES))
+}
+
+/// Runs `parse` on a thread of its own whose stack covers `estimate`. The stack is reserved,
+/// not committed, so a shallow source costs no more than usual; what deep ones commit together
+/// is held under [`MAX_PARSER_STACK_BUDGET_BYTES`] by making later ones wait.
+#[cfg(not(target_arch = "wasm32"))]
+fn run_on_parser_stack<T: Send>(
+    estimate: usize,
+    parse: impl FnOnce() -> T + Send,
+) -> Result<T, String> {
+    // Unoptimized builds spend several times more stack per level.
+    const DEBUG_FACTOR: usize = if cfg!(debug_assertions) { 4 } else { 1 };
+    let stack = estimate
         .saturating_mul(DEBUG_FACTOR)
-        .max(MIN_STACK);
+        .saturating_add(MIN_PARSER_STACK_BYTES);
+    let _reservation = stack_budget::reserve(estimate, parser_stack_budget());
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
             .name("signature-parser".to_string())
             .stack_size(stack)
-            .spawn_scoped(scope, parse)
+            .spawn_scoped(scope, move || {
+                stack_budget::mark_parser_thread();
+                parse()
+            })
             .map_err(|e| format!("cannot start the signature parser: {e}"))?;
         handle
             .join()
@@ -401,12 +514,125 @@ pub fn with_parser_stack<T: Send>(
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn with_parser_stack<T: Send>(
-    source: &str,
+fn run_on_parser_stack<T: Send>(
+    _estimate: usize,
     parse: impl FnOnce() -> T + Send,
 ) -> Result<T, String> {
-    check_parsed_source(source)?;
     Ok(parse())
+}
+
+/// For the tests of every parser: each repeated unit is one token class, or the shortest
+/// operand-operator pair of a chain, repeated as often as the checks before parsing accept.
+#[doc(hidden)]
+pub mod repeated_tokens {
+    const UNITS: &[&str] = &[
+        "a",
+        "1",
+        " ",
+        "\n",
+        "$>",
+        "''>",
+        "''>>",
+        "\"\">",
+        "``>",
+        "1+",
+        "a.",
+        "x=>",
+        "a=",
+        "a?a:",
+        "f()",
+        "a[0]",
+        "1 OR ",
+        "'a'||",
+        "::INT",
+        "- ",
+        "not ",
+        "@a",
+        "#a",
+        "\\a",
+        "$a+",
+        "'' ",
+        "a``",
+        "lambda:",
+        "a if a else ",
+    ];
+
+    /// Sources made of one unit (every ASCII punctuation byte alone, then [`UNITS`]) repeated
+    /// as far as [`crate::check_parsed_source`] lets it, each after `prefix`.
+    pub fn longest_accepted(prefix: &str) -> Vec<String> {
+        let punctuation = (b'!'..=b'~')
+            .filter(u8::is_ascii_punctuation)
+            .map(|b| (b as char).to_string());
+        punctuation
+            .chain(UNITS.iter().map(|u| u.to_string()))
+            .map(|unit| {
+                let accepted =
+                    |n: usize| crate::check_parsed_source(&format!("{prefix}{}", unit.repeat(n)));
+                // The estimate grows by the same amount per repetition, so the stack limit
+                // gives the count directly; other limits are found by bisection below it.
+                let per_unit = crate::parser_stack_estimate(&unit.repeat(3))
+                    - crate::parser_stack_estimate(&unit.repeat(2));
+                let by_size =
+                    crate::max_parsed_source_bytes().saturating_sub(prefix.len()) / unit.len();
+                let by_stack = crate::max_parser_stack() / per_unit.max(1);
+                let top = by_size.min(by_stack);
+                let ok = if accepted(top).is_ok() {
+                    top
+                } else {
+                    let (mut ok, mut over) = (0usize, top);
+                    while over - ok > 1 {
+                        let mid = ok + (over - ok) / 2;
+                        if accepted(mid).is_ok() {
+                            ok = mid;
+                        } else {
+                            over = mid;
+                        }
+                    }
+                    ok
+                };
+                format!("{prefix}{}", unit.repeat(ok))
+            })
+            .collect()
+    }
+
+    /// Runs `parse` over every one of `sources` in a child process, the test binary itself
+    /// running `test_name` alone, so that an overflowed stack fails the test instead of
+    /// aborting the test runner.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn survive_in_child_process(
+        test_name: &str,
+        sources: impl FnOnce() -> Vec<String>,
+        parse: impl Fn(&str),
+    ) {
+        const CHILD: &str = "WM_REPEATED_TOKENS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            for source in sources() {
+                eprintln!(
+                    "parsing …{:?} ({} bytes)",
+                    &source[source.len().saturating_sub(24)..],
+                    source.len()
+                );
+                parse(&source);
+            }
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test_name, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "the parser process ended with {:?}; last lines:\n{}",
+            out.status,
+            stderr.lines().rev().take(5).collect::<Vec<_>>().join("\n")
+        );
+        assert!(
+            stderr.contains("parsing"),
+            "the child process ran no parse:\n{stderr}"
+        );
+    }
 }
 
 pub fn to_snake_case(s: &str) -> String {

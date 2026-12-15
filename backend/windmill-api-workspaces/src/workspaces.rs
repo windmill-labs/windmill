@@ -311,6 +311,9 @@ pub struct WorkspaceSettings {
     pub slack_oauth_client_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slack_oauth_client_secret: Option<String>,
+    /// Why Slack needs to be reconnected, until it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slack_connection_notice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub customer_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1217,6 +1220,7 @@ async fn get_settings(
             slack_email::text AS "slack_email!",
             slack_oauth_client_id,
             slack_oauth_client_secret,
+            slack_connection_notice,
             customer_id,
             plan,
             webhook,
@@ -1697,14 +1701,19 @@ async fn edit_slack_command(
     let mut tx = db.begin().await?;
 
     if es.slack_command_script.is_some() {
+        // One command script per Slack app in a team, as each app has its own command. A
+        // connection Slack has not confirmed yet takes no slot from a confirmed one.
         let exists_slack_command_with_team_id = sqlx::query_scalar!(
             r#"
                 SELECT EXISTS (SELECT 1
-                FROM workspace_settings
-                WHERE workspace_id <> $1
-                    AND slack_command_script IS NOT NULL
-                    AND slack_team_id IS NOT NULL
-                    AND slack_team_id = (SELECT slack_team_id FROM workspace_settings WHERE workspace_id = $1))
+                FROM workspace_settings o, workspace_settings me
+                WHERE me.workspace_id = $1
+                    AND o.workspace_id <> $1
+                    AND o.slack_command_script IS NOT NULL
+                    AND o.slack_team_id = me.slack_team_id
+                    AND (o.slack_app_id = me.slack_app_id
+                        OR (o.slack_app_id IS NOT NULL AND me.slack_app_id IS NULL)
+                        OR (o.slack_app_id IS NULL AND me.slack_app_id IS NULL)))
             "#,
             &w_id
         )
@@ -14249,8 +14258,8 @@ pub struct CompareSummary {
 /// Whether `fork_id` has nothing left to deploy to its parent `parent_id`, as the caller sees
 /// it: the lineage comparison, run as the caller in the parent, lists no change ahead and hides
 /// none from them. False for a fork that predates the diff tally, whose comparison is skipped.
-/// The caller is authorized in the fork; a non-member of the parent sees nothing there, so its
-/// ahead changes count as hidden and the answer is false.
+/// `authed` is the caller's identity in the fork. A caller who is not a member of the parent
+/// cannot see what it holds, so the answer is false for them.
 pub async fn fork_fully_deployed(
     db: &DB,
     user_db: UserDB,
@@ -14258,17 +14267,69 @@ pub async fn fork_fully_deployed(
     fork_id: &str,
     parent_id: &str,
 ) -> Result<bool> {
-    let parent_authed = load_workspace_authed(db, authed, parent_id).await?;
-    let Json(cmp) = compare_workspaces(
-        parent_authed,
-        Path((parent_id.to_string(), fork_id.to_string())),
-        Extension(db.clone()),
-        Extension(user_db),
+    if !is_lineage_pair(db, parent_id, fork_id).await? {
+        return Ok(false);
+    }
+    let Some(parent_authed) = workspace_authed_if_member(db, authed, parent_id).await? else {
+        return Ok(false);
+    };
+    let cmp = compare_pair(
+        db,
+        &user_db,
+        &parent_authed,
+        authed,
+        parent_id,
+        fork_id,
+        true,
     )
     .await?;
     Ok(!cmp.skipped_comparison
         && cmp.hidden_ahead.total == 0
         && cmp.diffs.iter().all(|d| d.ahead == 0))
+}
+
+/// Authorizes an HTTP caller, authenticated in `source_workspace_id`, to compare it with
+/// `fork_workspace_id`, and returns the caller's identity in the fork with whether the pair is
+/// the fork lineage. The caller must be a member of the fork, or a superadmin, for either kind of
+/// pair: the comparison reads the fork's items under that identity. A pair outside the lineage
+/// also requires being an admin of both workspaces.
+async fn authorize_comparison(
+    db: &DB,
+    authed: &ApiAuthed,
+    source_workspace_id: &str,
+    fork_workspace_id: &str,
+) -> Result<(ApiAuthed, bool)> {
+    // Only the lineage pair (source is the fork's parent) is kept current by the deploy tally.
+    // Any other pair is an explicit arbitrary-target comparison, which needs an explicit full
+    // scan to have a candidate set at all and re-evaluates every candidate instead of trusting
+    // the cache.
+    let is_lineage_pair = sqlx::query_scalar!(
+        "SELECT parent_workspace_id = $2 FROM workspace WHERE id = $1",
+        fork_workspace_id,
+        source_workspace_id,
+    )
+    .fetch_optional(db)
+    .await?
+    .flatten()
+    .unwrap_or(false);
+
+    let fork_authed = workspace_authed_if_member(db, authed, fork_workspace_id).await?;
+    if is_lineage_pair {
+        let Some(fork_authed) = fork_authed else {
+            return Err(Error::PermissionDenied(format!(
+                "Comparing {source_workspace_id} with its fork {fork_workspace_id} requires being a member of {fork_workspace_id}"
+            )));
+        };
+        return Ok((fork_authed, true));
+    }
+    // An arbitrary pair exposes the two workspaces to each other (superadmin folds into
+    // `is_admin` on either side).
+    match fork_authed {
+        Some(fa) if authed.is_admin && fa.is_admin => Ok((fa, false)),
+        _ => Err(Error::BadRequest(format!(
+            "Comparing {fork_workspace_id} with {source_workspace_id}, which is not its parent workspace, requires being an admin of both workspaces"
+        ))),
+    }
 }
 
 async fn reset_workspace_diffs(
@@ -14277,12 +14338,26 @@ async fn reset_workspace_diffs(
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
 ) -> JsonResult<()> {
+    let (fork_authed, is_lineage_pair) =
+        authorize_comparison(&db, &authed, &w_id, &target_workspace_id).await?;
+    // The reset follows a deploy into this workspace, so it takes the same deploy rules.
+    windmill_common::workspaces::require_deploy_allowed(
+        &w_id,
+        AuditAuthorable::username(&authed),
+        &authed.groups,
+        authed.is_admin,
+        &db,
+    )
+    .await?;
     // Needed to compute the has_changes: Option<bool>. Otherwise it will be None, and the query will not hit the items
-    let _ = compare_workspaces(
-        authed,
-        Path((w_id.clone(), target_workspace_id.clone())),
-        Extension(db.clone()),
-        Extension(user_db),
+    let _ = compare_pair(
+        &db,
+        &user_db,
+        &authed,
+        &fork_authed,
+        &w_id,
+        &target_workspace_id,
+        is_lineage_pair,
     )
     .await?;
 
@@ -14335,48 +14410,44 @@ async fn compare_workspaces(
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
 ) -> JsonResult<WorkspaceComparison> {
-    // require_admin(authed.is_admin, &authed.username)?;
+    let (fork_authed, is_lineage_pair) =
+        authorize_comparison(&db, &authed, &source_workspace_id, &fork_workspace_id).await?;
+    Ok(Json(
+        compare_pair(
+            &db,
+            &user_db,
+            &authed,
+            &fork_authed,
+            &source_workspace_id,
+            &fork_workspace_id,
+            is_lineage_pair,
+        )
+        .await?,
+    ))
+}
 
-    // Only the lineage pair (source is the fork's parent) is kept current by the
-    // deploy tally. Any other pair is an explicit arbitrary-target comparison,
-    // which behaves differently on three counts, all handled below: it needs an
-    // explicit full scan to have a candidate set at all, it re-evaluates every
-    // candidate instead of trusting the cache, and it demands admin on both sides.
-    let is_lineage_pair = sqlx::query_scalar!(
-        "SELECT parent_workspace_id = $2 FROM workspace WHERE id = $1",
-        fork_workspace_id,
-        source_workspace_id,
-    )
-    .fetch_optional(&db)
-    .await?
-    .flatten()
-    .unwrap_or(false);
-
-    // Loaded eagerly only for the arbitrary pair, whose authorization needs it; the
-    // lineage path keeps it out of its early returns and loads it below.
-    let mut fork_authed: Option<ApiAuthed> = None;
-
+/// The comparison of `source_workspace_id` with `fork_workspace_id`, each side's items read
+/// under the caller's identity in that workspace. Callers authorize first
+/// ([`authorize_comparison`] for a request).
+async fn compare_pair(
+    db: &DB,
+    user_db: &UserDB,
+    authed: &ApiAuthed,
+    fork_authed: &ApiAuthed,
+    source_workspace_id: &str,
+    fork_workspace_id: &str,
+    is_lineage_pair: bool,
+) -> Result<WorkspaceComparison> {
     let full_scan_at = if is_lineage_pair {
         None
     } else {
-        // An arbitrary pair exposes the two workspaces to each other, so require the
-        // caller to be an admin of both (superadmin folds into `is_admin` on either
-        // side). Without this, being an admin of one workspace would be enough to
-        // learn how many items of each kind differ in a workspace one merely belongs to.
-        let fa = load_workspace_authed(&db, &authed, &fork_workspace_id).await?;
-        if !(authed.is_admin && fa.is_admin) {
-            return Err(Error::BadRequest(format!(
-                "Comparing {fork_workspace_id} with {source_workspace_id}, which is not its parent workspace, requires being an admin of both workspaces"
-            )));
-        }
-        fork_authed = Some(fa);
         sqlx::query_scalar!(
             "SELECT scanned_at FROM workspace_diff_full_scan
             WHERE source_workspace_id = $1 AND fork_workspace_id = $2",
             source_workspace_id,
             fork_workspace_id,
         )
-        .fetch_optional(&db)
+        .fetch_optional(db)
         .await?
     };
 
@@ -14392,13 +14463,13 @@ async fn compare_workspaces(
             WHERE workspace_id = $1
         )",
         )
-        .bind(&fork_workspace_id)
-        .fetch_one(&db)
+        .bind(fork_workspace_id)
+        .fetch_one(db)
         .await?
     };
 
     if skipped_comparison || (!is_lineage_pair && full_scan_at.is_none()) {
-        return Ok(Json(WorkspaceComparison {
+        return Ok(WorkspaceComparison {
             all_ahead_items_visible: true,
             all_behind_items_visible: true,
             skipped_comparison,
@@ -14407,7 +14478,7 @@ async fn compare_workspaces(
             hidden_ahead: Default::default(),
             hidden_behind: Default::default(),
             full_scan_at,
-        }));
+        });
     }
 
     // Honor ws_specific at read time: a workspace-specific resource/variable keeps its own value per
@@ -14431,7 +14502,7 @@ async fn compare_workspaces(
         source_workspace_id,
         fork_workspace_id,
     )
-    .fetch_all(&db)
+    .fetch_all(db)
     .await?;
 
     // A cached `has_changes = true` row is trusted without re-running the
@@ -14475,8 +14546,8 @@ async fn compare_workspaces(
             }
         }
         (
-            existing_runnables(&db, &source_workspace_id, &cached_source).await?,
-            existing_runnables(&db, &fork_workspace_id, &cached_fork).await?,
+            existing_runnables(db, source_workspace_id, &cached_source).await?,
+            existing_runnables(db, fork_workspace_id, &cached_fork).await?,
         )
     };
 
@@ -14506,42 +14577,34 @@ async fn compare_workspaces(
 
         let item_comparison = match item.kind.as_str() {
             "script" => Some(
-                compare_two_scripts(&db, &source_workspace_id, &fork_workspace_id, &item.path)
-                    .await?,
+                compare_two_scripts(db, source_workspace_id, fork_workspace_id, &item.path).await?,
             ),
             "flow" => Some(
-                compare_two_flows(&db, &source_workspace_id, &fork_workspace_id, &item.path)
-                    .await?,
+                compare_two_flows(db, source_workspace_id, fork_workspace_id, &item.path).await?,
             ),
             "app" | "raw_app" => Some(
-                compare_two_apps(&db, &source_workspace_id, &fork_workspace_id, &item.path).await?,
+                compare_two_apps(db, source_workspace_id, fork_workspace_id, &item.path).await?,
             ),
             "resource" => Some(
-                compare_two_resources(&db, &source_workspace_id, &fork_workspace_id, &item.path)
+                compare_two_resources(db, source_workspace_id, fork_workspace_id, &item.path)
                     .await?,
             ),
             "variable" => Some(
-                compare_two_variables(&db, &source_workspace_id, &fork_workspace_id, &item.path)
+                compare_two_variables(db, source_workspace_id, fork_workspace_id, &item.path)
                     .await?,
             ),
             "resource_type" => Some(
-                compare_two_resource_types(
-                    &db,
-                    &source_workspace_id,
-                    &fork_workspace_id,
-                    &item.path,
-                )
-                .await?,
+                compare_two_resource_types(db, source_workspace_id, fork_workspace_id, &item.path)
+                    .await?,
             ),
             "folder" => Some(
-                compare_two_folders(&db, &source_workspace_id, &fork_workspace_id, &item.path)
-                    .await?,
+                compare_two_folders(db, source_workspace_id, fork_workspace_id, &item.path).await?,
             ),
             "datatable_migration" => Some(
                 crate::datatable_migrations::compare_two_datatable_migration(
-                    &db,
-                    &source_workspace_id,
-                    &fork_workspace_id,
+                    db,
+                    source_workspace_id,
+                    fork_workspace_id,
                     &item.path,
                 )
                 .await?,
@@ -14552,10 +14615,10 @@ async fn compare_workspaces(
             // mode/enabled flag — don't show as diffs.
             k if TRIGGER_OR_SCHEDULE_TABLES.contains(&k) => Some(
                 compare_two_trigger_or_schedule(
-                    &db,
+                    db,
                     item.kind.as_str(),
-                    &source_workspace_id,
-                    &fork_workspace_id,
+                    source_workspace_id,
+                    fork_workspace_id,
                     &item.path,
                 )
                 .await?,
@@ -14586,7 +14649,7 @@ async fn compare_workspaces(
                     item_comparison.exists_in_source,
                     item_comparison.exists_in_fork,
                 )
-                .execute(&db)
+                .execute(db)
                 .await?;
                 confirmed_diffs.push(WorkspaceDiffRow {
                     has_changes: Some(item_comparison.has_changes),
@@ -14605,32 +14668,19 @@ async fn compare_workspaces(
                     item.path,
                     item.kind,
                 )
-                .execute(&db)
+                .execute(db)
                 .await?;
             }
         }
     }
 
-    // The authed in `authed` is loaded for the source workspace (the one in the
-    // URL path). Its `folders`/`groups`/`is_admin` reflect membership in the
-    // source workspace only. Using it as the RLS context when querying the
-    // fork's tables would hide items the user can only see via fork-specific
-    // permissions (e.g. a folder the user owns in the fork but that does not
-    // exist in the source), causing the spurious
-    // "this fork has changes not visible to your user" warning. Build a
-    // matching authed for the fork so each side's visibility check uses the
-    // right RLS context.
-    let fork_authed = match fork_authed {
-        Some(fa) => fa,
-        None => load_workspace_authed(&db, &authed, &fork_workspace_id).await?,
-    };
     let visible_diffs = filter_visible_diffs(
         &confirmed_diffs,
-        &source_workspace_id,
-        &fork_workspace_id,
-        &authed,
-        &fork_authed,
-        &user_db,
+        source_workspace_id,
+        fork_workspace_id,
+        authed,
+        fork_authed,
+        user_db,
     )
     .await?;
 
@@ -14731,7 +14781,7 @@ async fn compare_workspaces(
     // source AND the fork (superadmin satisfies both), which guarantees full
     // visibility of every item on every side. `fork_authed.is_admin` already folds
     // in superadmin; `authed.is_admin` (source side) does not, so OR it in.
-    let is_super_admin = windmill_api_auth::is_super_admin_authed(&db, &authed).await?;
+    let is_super_admin = windmill_api_auth::is_super_admin_authed(db, authed).await?;
     let sees_all_items = is_super_admin || (authed.is_admin && fork_authed.is_admin);
     let all_ahead_items_visible = all_ahead_items_visible || sees_all_items;
     let all_behind_items_visible = all_behind_items_visible || sees_all_items;
@@ -14775,7 +14825,7 @@ async fn compare_workspaces(
         }
     }
 
-    return Ok(Json(WorkspaceComparison {
+    Ok(WorkspaceComparison {
         all_ahead_items_visible,
         all_behind_items_visible,
         skipped_comparison: false,
@@ -14784,7 +14834,7 @@ async fn compare_workspaces(
         hidden_ahead,
         hidden_behind,
         full_scan_at,
-    }));
+    })
 }
 
 /// Every `(kind, path)` deployable item currently in a workspace, keyed the same
@@ -15000,8 +15050,10 @@ async fn seed_full_diff_scan(
         )));
     }
 
-    let target_authed = load_workspace_authed(&db, &authed, &target_workspace_id).await?;
-    if !target_authed.is_admin {
+    let target_is_admin = workspace_authed_if_member(&db, &authed, &target_workspace_id)
+        .await?
+        .is_some_and(|a| a.is_admin);
+    if !target_is_admin {
         return Err(Error::BadRequest(format!(
             "Computing a diff against {target_workspace_id} requires being an admin of it"
         )));
@@ -15112,37 +15164,37 @@ async fn seed_full_diff_scan(
     }))
 }
 
-/// Build an `ApiAuthed` for the same user but scoped to a different workspace.
+/// The caller's identity in `workspace_id`, a workspace other than the request's own, for use as
+/// the row-policy context of queries there.
 ///
-/// Reloads `is_admin`, `groups`, and `folders` from the target workspace's
-/// `usr` / `group_` / `folder` tables (keyed by the caller's email) so the
-/// returned authed can be used as the RLS context for queries against that
-/// workspace. `is_admin` is OR'd with the user's superadmin status so cross-
-/// workspace superadmins keep their RLS bypass.
-///
-/// If the user is not a member of `workspace_id`, returns an authed with no
-/// folders/groups/operator/admin (except for superadmins, who stay admin) —
-/// i.e. they will only see what RLS explicitly allows for unknown users.
-async fn load_workspace_authed(
+/// Built from the caller's own member row there (keyed by email): its username, admin flag,
+/// groups and folders, with `is_admin` OR'd with superadmin. A superadmin without a row gets the
+/// identity a superadmin has in any workspace they do not belong to: their instance username and
+/// no groups or folders. Anyone else gets `None`; a username from another workspace may name a
+/// different person here, so it is never reused.
+async fn workspace_authed_if_member(
     db: &DB,
     base_authed: &ApiAuthed,
     workspace_id: &str,
-) -> Result<ApiAuthed> {
+) -> Result<Option<ApiAuthed>> {
     // Refuses a job token, whose email is chosen by the admins of its own workspace.
     let user_row =
         windmill_api_auth::own_membership_in_other_workspace(db, base_authed, workspace_id).await?;
     let is_super_admin = windmill_api_auth::is_super_admin_authed(db, base_authed).await?;
 
-    let mut conn = db
-        .acquire()
-        .await
-        .map_err(|e| Error::internal_err(e.to_string()))?;
-
     let Some(user_row) = user_row else {
-        return Ok(ApiAuthed {
+        if !is_super_admin {
+            return Ok(None);
+        }
+        let username = windmill_common::usernames::get_instance_username_or_fallback_to_email(
+            db,
+            &base_authed.email,
+        )
+        .await?;
+        return Ok(Some(ApiAuthed {
             email: base_authed.email.clone(),
-            username: base_authed.username.clone(),
-            is_admin: is_super_admin,
+            username,
+            is_admin: true,
             is_operator: false,
             groups: vec![],
             folders: vec![],
@@ -15159,8 +15211,13 @@ async fn load_workspace_authed(
             allowed_ips: None,
             admin_withheld: base_authed.admin_withheld,
             super_admin_withheld: base_authed.super_admin_withheld,
-        });
+        }));
     };
+
+    let mut conn = db
+        .acquire()
+        .await
+        .map_err(|e| Error::internal_err(e.to_string()))?;
 
     let groups = windmill_common::auth::get_groups_for_user(
         workspace_id,
@@ -15177,7 +15234,7 @@ async fn load_workspace_authed(
     )
     .await?;
 
-    Ok(ApiAuthed {
+    Ok(Some(ApiAuthed {
         email: base_authed.email.clone(),
         username: user_row.username,
         is_admin: is_super_admin || user_row.is_admin,
@@ -15204,7 +15261,7 @@ async fn load_workspace_authed(
         allowed_ips: None,
         admin_withheld: base_authed.admin_withheld,
         super_admin_withheld: base_authed.super_admin_withheld,
-    })
+    }))
 }
 
 async fn filter_visible_diffs(
@@ -15261,6 +15318,9 @@ async fn filter_visible_diffs(
     Ok(visible_diffs)
 }
 
+/// `resource_type` and `datatable_migrations` have no row policy, so every name asked for that
+/// exists comes back whoever `tx` runs as: `tx` must run as the caller's own identity in
+/// `workspace_id`, from [`workspace_authed_if_member`].
 async fn query_visible_items<'c>(
     tx: &mut Transaction<'c, Postgres>,
     workspace_id: &str,

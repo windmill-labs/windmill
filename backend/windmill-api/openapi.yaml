@@ -1,7 +1,7 @@
 openapi: "3.0.3"
 
 info:
-  version: 1.908.1
+  version: 1.909.0
   title: Windmill API
 
   contact:
@@ -3702,6 +3702,9 @@ paths:
               properties:
                 job_token:
                   type: string
+                repo_url:
+                  type: string
+                  description: the repository url the job holds; the credential is issued only when the repository resource names this same url
               required:
                 - job_token
       responses:
@@ -4959,6 +4962,9 @@ paths:
                     type: string
                   slack_oauth_client_secret:
                     type: string
+                  slack_connection_notice:
+                    type: string
+                    description: Why Slack needs to be reconnected, until it is.
                   teams_team_id:
                     type: string
                   teams_command_script:
@@ -17320,6 +17326,74 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/EmbedTokenResponse"
+
+  /w/{workspace}/apps/editor_trust/p/{path}:
+    get:
+      summary: what the app editors ask before running the app's code in the page
+      operationId: getAppEditorTrust
+      tags:
+        - app
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/ScriptPath"
+        - name: version
+          description: the app version the editor loaded; the live version when omitted
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: editor trust
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  trust_prompt:
+                    type: object
+                    description: >
+                      Set when the caller did not deploy the version, or on the cloud
+                      when they did and the app is not sandboxed. The answer is
+                      remembered per deployer, shared with the viewer's prompt; for a
+                      version of the caller's own, per version.
+                    properties:
+                      version:
+                        type: integer
+                      deployed_by:
+                        type: string
+                      deployer_key:
+                        type: string
+                        description: >
+                          The deploying member's account, which a reused username
+                          never repeats. Absent when that account is gone, disabled or
+                          the caller's own.
+                      deployed_by_viewer:
+                        type: boolean
+                        description: >
+                          The version is attributed to the caller (asked about on the
+                          cloud only); the answer then holds for this version.
+                      works_isolated:
+                        type: boolean
+                        description: >
+                          The app's code shows no use of what only the page's origin
+                          gives, so it is opened isolated without asking.
+                    required:
+                      - version
+                      - deployed_by
+                      - works_isolated
+                  version:
+                    type: integer
+                    description: The version this answer is about.
+                  viewer_isolates:
+                    type: boolean
+                    description: >
+                      Whether the app viewer renders this app isolated for the
+                      caller.
+                  viewer_email:
+                    type: string
+                required:
+                  - viewer_isolates
+                  - viewer_email
 
   /w/{workspace}/apps/get/lite/{path}:
     get:
@@ -34583,7 +34657,7 @@ components:
           $ref: "#/components/schemas/JobTriggerKind"
         trigger_path:
           type: string
-          description: Path of the trigger, schedule or app that started the job, if any
+          description: Path of the trigger, schedule or app that started the job, or the id of the job that did, if any
         token_prefix:
           type: string
           description: >-
@@ -34743,7 +34817,7 @@ components:
           $ref: "#/components/schemas/JobTriggerKind"
         trigger_path:
           type: string
-          description: Path of the trigger, schedule or app that started the job, if any
+          description: Path of the trigger, schedule or app that started the job, or the id of the job that did, if any
         token_prefix:
           type: string
           description: >-
@@ -35761,6 +35835,10 @@ components:
           type: string
         is_linked:
           type: boolean
+          description: A resource owns this variable, at the variable's own path or as one of its `<resource path>_<field>` secrets
+        linked_resource:
+          type: string
+          description: Path of the resource that owns this variable, when is_linked
         is_refreshed:
           type: boolean
         expires_at:
@@ -37156,7 +37234,6 @@ components:
       type: string
       enum:
         - webhook
-        - default_email
         - email
         - schedule
         - http
@@ -37176,6 +37253,7 @@ components:
         - freshness
         - app
         - ui
+        - job
 
     TriggerMode:
       description: job trigger mode
@@ -41581,17 +41659,42 @@ components:
           nullable: true
           description: >
             Set when the app runs with this viewer's session and the viewer did
-            not deploy its live version: 1.908.1
-            its code runs, or to open it isolated.
+            not deploy its live version (on the cloud, also when they did): the
+            viewer is asked before its code runs, or to open it isolated.
           properties:
             version:
               type: integer
-              description: The live app version; an answer is remembered per version.
+              description: The live app version.
             deployed_by:
               type: string
+            deployer_key:
+              type: string
+              description: >
+                The deploying member's account, which a reused username never
+                repeats; an answer is remembered under it. Absent when that account
+                is gone or disabled, or is the viewer's own, and the answer is then
+                kept for this version.
+            deployed_by_viewer:
+              type: boolean
+              description: >
+                The version is attributed to the viewer (asked about on the cloud
+                only); the answer then holds for this version.
+            works_isolated:
+              type: boolean
+              description: >
+                The app's code shows no use of what only the page's origin gives:
+                the viewer opens it isolated without asking.
           required:
             - version
             - deployed_by
+            - works_isolated
+        trust_version:
+          type: integer
+          nullable: true
+          description: >
+            The app version trust_prompt (or its absence) was decided on, when
+            the app renders with the viewer's session. The viewer renders that
+            version only, and asks again for any other.
         icon:
           $ref: "#/components/schemas/AppIcon"
           description: >

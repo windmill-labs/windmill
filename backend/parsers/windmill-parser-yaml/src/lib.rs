@@ -36,13 +36,30 @@ fn max_alias_expanded_nodes() -> usize {
     })
 }
 
+/// Deepest nesting of sequences and mappings a loaded document may have, aliases expanded.
+/// Dropping, emitting and walking a `Yaml` tree recurse once per level on the caller's
+/// thread, so this keeps every tree a loader hands out within a few hundred kilobytes of
+/// stack. Ansible playbooks and requirement files nest well under 30 levels.
+pub const MAX_NESTING: usize = 256;
+pub const MAX_NESTING_ENV: &str = "YAML_MAX_NESTING";
+
+fn max_nesting() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var(MAX_NESTING_ENV)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(MAX_NESTING)
+    })
+}
+
 /// Loads every document of `source` with `yaml_rust`, refusing input whose aliases
 /// would add more than [`MAX_ALIAS_EXPANDED_NODES`] nodes (or the value of
 /// [`MAX_ALIAS_EXPANDED_NODES_ENV`]) and more than [`MAX_ALIAS_EXPANSION_RATIO`] times the
-/// nodes the document writes out. Use it instead of `YamlLoader::load_from_str` for any
-/// text a user supplies.
+/// nodes the document writes out, or that nests deeper than [`MAX_NESTING`]. Use it instead
+/// of `YamlLoader::load_from_str` for any text a user supplies.
 pub fn load_yaml_documents(source: &str) -> anyhow::Result<Vec<Yaml>> {
-    check_alias_expansion(source, max_alias_expanded_nodes())?;
+    check_alias_expansion(source, max_alias_expanded_nodes(), max_nesting())?;
     YamlLoader::load_from_str(source).map_err(|e| anyhow!("{e}"))
 }
 
@@ -50,13 +67,13 @@ pub fn load_yaml_documents(source: &str) -> anyhow::Result<Vec<Yaml>> {
 /// would copy, stopping as soon as the total exceeds both `budget` and
 /// [`MAX_ALIAS_EXPANSION_RATIO`] times the nodes seen so far. An anchor precedes its
 /// aliases, so the nodes an alias copies have always been seen already.
-fn check_alias_expansion(source: &str, budget: usize) -> anyhow::Result<()> {
+fn check_alias_expansion(source: &str, budget: usize, max_nesting: usize) -> anyhow::Result<()> {
     use yaml_rust::parser::{Event, Parser};
 
-    // Node count of every anchored node, by anchor id.
-    let mut anchor_sizes: HashMap<usize, usize> = HashMap::new();
-    // Open sequences and mappings: (nodes so far, anchor id).
-    let mut open: Vec<(usize, usize)> = Vec::new();
+    // Node count and height of every anchored node, by anchor id.
+    let mut anchor_sizes: HashMap<usize, (usize, usize)> = HashMap::new();
+    // Open sequences and mappings: (nodes so far, anchor id, height so far).
+    let mut open: Vec<(usize, usize, usize)> = Vec::new();
     let mut alias_nodes: usize = 0;
     let mut written_nodes: usize = 0;
     let mut parser = Parser::new(source.chars());
@@ -67,16 +84,16 @@ fn check_alias_expansion(source: &str, budget: usize) -> anyhow::Result<()> {
             Event::StreamEnd => return Ok(()),
             Event::SequenceStart(aid) | Event::MappingStart(aid) => {
                 written_nodes += 1;
-                open.push((1, aid));
+                open.push((1, aid, 1));
                 None
             }
             Event::SequenceEnd | Event::MappingEnd => open.pop(),
             Event::Scalar(_, _, aid, _) => {
                 written_nodes += 1;
-                Some((1, aid))
+                Some((1, aid, 0))
             }
             Event::Alias(id) => {
-                let size = anchor_sizes.get(&id).copied().unwrap_or(1);
+                let (size, height) = anchor_sizes.get(&id).copied().unwrap_or((1, 0));
                 alias_nodes = alias_nodes.saturating_add(size);
                 let limit = budget.max(written_nodes.saturating_mul(MAX_ALIAS_EXPANSION_RATIO));
                 if alias_nodes > limit {
@@ -88,19 +105,35 @@ fn check_alias_expansion(source: &str, budget: usize) -> anyhow::Result<()> {
                          {MAX_ALIAS_EXPANDED_NODES_ENV} on servers and workers."
                     ));
                 }
-                Some((size, 0))
+                Some((size, 0, height))
             }
             _ => None,
         };
-        if let Some((size, aid)) = closed {
-            if aid > 0 {
-                anchor_sizes.insert(aid, size);
+        let Some((size, aid, height)) = closed else {
+            if open.len() > max_nesting {
+                return Err(nesting_error(max_nesting));
             }
-            if let Some(parent) = open.last_mut() {
-                parent.0 = parent.0.saturating_add(size);
-            }
+            continue;
+        };
+        if open.len() + height > max_nesting {
+            return Err(nesting_error(max_nesting));
+        }
+        if aid > 0 {
+            anchor_sizes.insert(aid, (size, height));
+        }
+        if let Some(parent) = open.last_mut() {
+            parent.0 = parent.0.saturating_add(size);
+            parent.2 = parent.2.max(height + 1);
         }
     }
+}
+
+fn nesting_error(max_nesting: usize) -> anyhow::Error {
+    anyhow!(
+        "YAML nests sequences and mappings more than {max_nesting} levels deep, aliases \
+         included. The limit is set by the environment variable {MAX_NESTING_ENV} on servers \
+         and workers."
+    )
 }
 
 pub fn parse_ansible_sig(inner_content: &str) -> anyhow::Result<MainArgSignature> {
@@ -1135,6 +1168,26 @@ mod tests {
         assert!(err.contains("aliases expand"), "{err}");
         assert!(load_yaml_documents(&doc).is_err());
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn nesting_is_counted_with_aliases_expanded() {
+        let nested = |levels: usize| format!("{}x\n", "- ".repeat(levels));
+        assert!(load_yaml_documents(&nested(MAX_NESTING)).is_ok());
+        let err = load_yaml_documents(&nested(MAX_NESTING + 1)).unwrap_err();
+        assert!(err.to_string().contains("more than 256 levels"), "{err}");
+
+        let half = MAX_NESTING / 2;
+        let anchored = |outer: usize| {
+            format!(
+                "a: &deep\n  {}x\nb:\n  {}*deep\n",
+                "- ".repeat(half),
+                "- ".repeat(outer)
+            )
+        };
+        assert!(load_yaml_documents(&anchored(1)).is_ok());
+        let err = load_yaml_documents(&anchored(half)).unwrap_err();
+        assert!(err.to_string().contains("levels deep"), "{err}");
     }
 
     #[test]

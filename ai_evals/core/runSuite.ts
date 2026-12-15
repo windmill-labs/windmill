@@ -32,7 +32,6 @@ export async function runSuite<TInitial, TExpected, TActual>(input: {
   if (input.modeRunner.mode !== "cli") {
     input.onProgress?.({
       type: "run-start",
-      surface: input.modeRunner.mode,
       totalCases: input.cases.length,
       runs: input.runs,
       concurrency,
@@ -87,13 +86,12 @@ async function runCaseAttempts<TInitial, TExpected, TActual>(input: {
   onProgress?: (event: FrontendBenchmarkProgressEvent) => void;
 }): Promise<BenchmarkAttemptResult[]> {
   const attempts: BenchmarkAttemptResult[] = [];
-  const surface = input.modeRunner.mode === "cli" ? null : input.modeRunner.mode;
+  const reportsProgress = input.modeRunner.mode !== "cli";
 
   for (let attempt = 1; attempt <= input.runs; attempt += 1) {
-    if (surface) {
+    if (reportsProgress) {
       input.onProgress?.({
         type: "attempt-start",
-        surface,
         caseId: input.evalCase.id,
         caseNumber: input.caseIndex + 1,
         totalCases: input.totalCases,
@@ -118,11 +116,10 @@ async function runCaseAttempts<TInitial, TExpected, TActual>(input: {
         runs: input.runs,
         verbose: input.verbose,
         executionOnly: input.executionOnly,
-        onAssistantMessageStart: input.verbose && surface
+        onAssistantMessageStart: input.verbose && reportsProgress
           ? () =>
               input.onProgress?.({
                 type: "assistant-message-start",
-                surface,
                 caseId: input.evalCase.id,
                 caseNumber: input.caseIndex + 1,
                 totalCases: input.totalCases,
@@ -130,11 +127,10 @@ async function runCaseAttempts<TInitial, TExpected, TActual>(input: {
                 runs: input.runs,
               })
           : undefined,
-        onAssistantChunk: input.verbose && surface
+        onAssistantChunk: input.verbose && reportsProgress
           ? (chunk: string) =>
               input.onProgress?.({
                 type: "assistant-chunk",
-                surface,
                 caseId: input.evalCase.id,
                 caseNumber: input.caseIndex + 1,
                 totalCases: input.totalCases,
@@ -143,11 +139,10 @@ async function runCaseAttempts<TInitial, TExpected, TActual>(input: {
                 chunk,
               })
           : undefined,
-        onAssistantMessageEnd: input.verbose && surface
+        onAssistantMessageEnd: input.verbose && reportsProgress
           ? () =>
               input.onProgress?.({
                 type: "assistant-message-end",
-                surface,
                 caseId: input.evalCase.id,
                 caseNumber: input.caseIndex + 1,
                 totalCases: input.totalCases,
@@ -155,11 +150,10 @@ async function runCaseAttempts<TInitial, TExpected, TActual>(input: {
                 runs: input.runs,
               })
           : undefined,
-        onToolCall: input.verbose && surface
+        onToolCall: input.verbose && reportsProgress
           ? ({ toolName, argumentsText }) =>
               input.onProgress?.({
                 type: "tool-call",
-                surface,
                 caseId: input.evalCase.id,
                 caseNumber: input.caseIndex + 1,
                 totalCases: input.totalCases,
@@ -194,48 +188,6 @@ async function runCaseAttempts<TInitial, TExpected, TActual>(input: {
         );
       }
       const artifactFiles = input.modeRunner.buildArtifacts?.(run.actual) ?? [];
-
-      if (
-        run.success &&
-        !input.executionOnly &&
-        input.modeRunner.backendValidate
-      ) {
-        try {
-          const backendValidation = await input.modeRunner.backendValidate({
-            evalCase: input.evalCase,
-            prompt: input.evalCase.prompt,
-            initial,
-            expected,
-            actual: run.actual,
-            run,
-            context: {
-              evalCase: input.evalCase,
-              caseId: input.evalCase.id,
-              caseNumber: input.caseIndex + 1,
-              totalCases: input.totalCases,
-              attempt,
-              runs: input.runs,
-              verbose: input.verbose,
-              onAssistantMessageStart: undefined,
-              onAssistantChunk: undefined,
-              onAssistantMessageEnd: undefined,
-            },
-          });
-
-          if (backendValidation) {
-            checks.push(...backendValidation.checks);
-            artifactFiles.push(...(backendValidation.artifactFiles ?? []));
-          }
-        } catch (error) {
-          checks.push(
-            buildCheck(
-              "backend validation succeeded",
-              false,
-              error instanceof Error ? error.message : String(error)
-            )
-          );
-        }
-      }
 
       let judgeScore: number | null = null;
       let judgeSummary: string | null = null;
@@ -292,10 +244,9 @@ async function runCaseAttempts<TInitial, TExpected, TActual>(input: {
         artifactFiles,
       };
 
-      if (surface) {
+      if (reportsProgress) {
         input.onProgress?.({
           type: "attempt-finish",
-          surface,
           caseId: input.evalCase.id,
           caseNumber: input.caseIndex + 1,
           totalCases: input.totalCases,
@@ -326,10 +277,9 @@ async function runCaseAttempts<TInitial, TExpected, TActual>(input: {
         tokenUsage: null,
         finalContextTokens: null,
       };
-      if (surface) {
+      if (reportsProgress) {
         input.onProgress?.({
           type: "attempt-finish",
-          surface,
           caseId: input.evalCase.id,
           caseNumber: input.caseIndex + 1,
           totalCases: input.totalCases,

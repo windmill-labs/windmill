@@ -862,7 +862,15 @@ async fn get_job_variables(
         });
     }
 
-    Ok(build_envs_map(variables).await)
+    let mut envs = build_envs_map(variables).await;
+    if windmill_common::git_sync_oss::is_git_sync_job(&job.kind, job.runnable_path.as_deref()) {
+        // `run_language_executor` sets the job's own user-level file.
+        envs.remove("GIT_CONFIG_GLOBAL");
+        envs.extend(windmill_common::git_sync_oss::git_sync_job_git_env(
+            job.runnable_path.as_deref(),
+        ));
+    }
+    Ok(envs)
 }
 
 #[cfg(feature = "private")]

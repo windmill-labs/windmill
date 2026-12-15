@@ -1,16 +1,12 @@
-export type FrontendBenchmarkProgressSurface = 'flow' | 'app' | 'script' | 'global'
-
 export type FrontendBenchmarkProgressEvent =
 	| {
 			type: 'run-start'
-			surface: FrontendBenchmarkProgressSurface
 			totalCases: number
 			runs: number
 			concurrency: number
 	  }
 	| {
 			type: 'attempt-start'
-			surface: FrontendBenchmarkProgressSurface
 			caseId: string
 			caseNumber: number
 			totalCases: number
@@ -19,7 +15,6 @@ export type FrontendBenchmarkProgressEvent =
 	  }
 	| {
 			type: 'attempt-finish'
-			surface: FrontendBenchmarkProgressSurface
 			caseId: string
 			caseNumber: number
 			totalCases: number
@@ -32,7 +27,6 @@ export type FrontendBenchmarkProgressEvent =
 	  }
 	| {
 			type: 'assistant-message-start'
-			surface: FrontendBenchmarkProgressSurface
 			caseId: string
 			caseNumber: number
 			totalCases: number
@@ -41,7 +35,6 @@ export type FrontendBenchmarkProgressEvent =
 	  }
 	| {
 			type: 'assistant-chunk'
-			surface: FrontendBenchmarkProgressSurface
 			caseId: string
 			caseNumber: number
 			totalCases: number
@@ -51,7 +44,6 @@ export type FrontendBenchmarkProgressEvent =
 	  }
 	| {
 			type: 'assistant-message-end'
-			surface: FrontendBenchmarkProgressSurface
 			caseId: string
 			caseNumber: number
 			totalCases: number
@@ -60,7 +52,6 @@ export type FrontendBenchmarkProgressEvent =
 	  }
 	| {
 			type: 'tool-call'
-			surface: FrontendBenchmarkProgressSurface
 			caseId: string
 			caseNumber: number
 			totalCases: number
@@ -100,7 +91,7 @@ export function formatFrontendBenchmarkProgressEvent(
 ): string {
 	switch (event.type) {
 		case 'run-start':
-			return `Running ${event.surface}: ${event.totalCases} cases x ${event.runs} run${event.runs === 1 ? '' : 's'}, concurrency ${event.concurrency}`
+			return `Running global: ${event.totalCases} cases x ${event.runs} run${event.runs === 1 ? '' : 's'}, concurrency ${event.concurrency}`
 		case 'attempt-start':
 			return `${formatCasePrefix(event.caseNumber, event.totalCases)} ${event.caseId} attempt ${event.attempt}/${event.runs}...`
 		case 'attempt-finish': {
