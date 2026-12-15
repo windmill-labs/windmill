@@ -311,6 +311,9 @@ pub struct WorkspaceSettings {
     pub slack_oauth_client_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slack_oauth_client_secret: Option<String>,
+    /// Why Slack needs to be reconnected, until it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slack_connection_notice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub customer_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1217,6 +1220,7 @@ async fn get_settings(
             slack_email::text AS "slack_email!",
             slack_oauth_client_id,
             slack_oauth_client_secret,
+            slack_connection_notice,
             customer_id,
             plan,
             webhook,
@@ -1697,14 +1701,19 @@ async fn edit_slack_command(
     let mut tx = db.begin().await?;
 
     if es.slack_command_script.is_some() {
+        // One command script per Slack app in a team, as each app has its own command. A
+        // connection Slack has not confirmed yet takes no slot from a confirmed one.
         let exists_slack_command_with_team_id = sqlx::query_scalar!(
             r#"
                 SELECT EXISTS (SELECT 1
-                FROM workspace_settings
-                WHERE workspace_id <> $1
-                    AND slack_command_script IS NOT NULL
-                    AND slack_team_id IS NOT NULL
-                    AND slack_team_id = (SELECT slack_team_id FROM workspace_settings WHERE workspace_id = $1))
+                FROM workspace_settings o, workspace_settings me
+                WHERE me.workspace_id = $1
+                    AND o.workspace_id <> $1
+                    AND o.slack_command_script IS NOT NULL
+                    AND o.slack_team_id = me.slack_team_id
+                    AND (o.slack_app_id = me.slack_app_id
+                        OR (o.slack_app_id IS NOT NULL AND me.slack_app_id IS NULL)
+                        OR (o.slack_app_id IS NULL AND me.slack_app_id IS NULL)))
             "#,
             &w_id
         )

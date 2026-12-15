@@ -4890,6 +4890,9 @@ paths:
                     type: string
                   slack_oauth_client_secret:
                     type: string
+                  slack_connection_notice:
+                    type: string
+                    description: Why Slack needs to be reconnected, until it is.
                   teams_team_id:
                     type: string
                   teams_command_script:
