@@ -279,6 +279,45 @@
 					{/snippet}
 				</DropdownV2>
 			</div>
+		{:else if job.trigger_path && job.trigger_kind && job.trigger_kind in triggerIconMap}
+			{@const KindIcon = triggerIconMap[job.trigger_kind]}
+			{@const href = isExternal ? null : getTriggerHref(job, job.workspace_id ?? '')}
+			{@const title = `${triggerDisplayNamesMap[job.trigger_kind] ?? job.trigger_kind}: ${job.trigger_path}`}
+			<div class="flex flex-row items-center gap-1 w-full min-w-0">
+				{#if href}
+					<a
+						{href}
+						target="_blank"
+						rel="noopener noreferrer"
+						class="flex items-center gap-1 min-w-0 text-xs text-primary font-normal"
+						{title}
+					>
+						<KindIcon size={14} class="flex-shrink-0" />
+						<span class="truncate" dir="rtl">{job.trigger_path}</span>
+						<ExternalLink size={12} class="flex-shrink-0" />
+					</a>
+				{:else}
+					<div class="flex items-center gap-1 min-w-0 text-xs text-primary font-normal" {title}>
+						<KindIcon size={14} class="flex-shrink-0" />
+						<span class="truncate" dir="rtl">{job.trigger_path}</span>
+					</div>
+				{/if}
+				{#if !isExternal}
+					<DropdownV2
+						items={[
+							{
+								displayName: `Filter by trigger: ${truncateRev(job.trigger_path, 20)}`,
+								action: () => dispatch('filterByTriggerPath', job)
+							}
+						]}
+						class="w-fit"
+					>
+						{#snippet buttonReplacement()}
+							{@render filterButton()}
+						{/snippet}
+					</DropdownV2>
+				{/if}
+			</div>
 		{:else}
 			<div class="flex flex-row gap-1 items-center w-full">
 				<div
