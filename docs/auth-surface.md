@@ -221,6 +221,14 @@ Symbols, not line numbers, are cited: they drift less.
   helper as the viewer, often as a form loads, so it pushes with `is_admin` false
   (`job_authed` in `windmill-api-jobs`), which `job_perms` and the minted token keep. A script
   deployed to run as its owner keeps the owner's rights.
+- **A job token can carry extra scopes** (`job_perms.extra_scopes`, the JWT's `extra_scopes`
+  claim, `ApiAuthed::extra_scopes`), which limit it within each domain they name and leave the
+  others alone. A deployed dynamic select runs its author's code as the viewer, so it sets them to
+  `confined` plus variables and resources limited to the runnable's folder and the items the
+  viewer passed. They ride on the identity, so the jobs the token starts inherit them and a
+  `token` row cannot hold them (`tokens/create` refuses). See `docs/extra-scopes.md` for what
+  enforces them, what `confined` refuses, and what to check when adding a domain or a route that
+  resolves secrets.
 - **Write access to a folder steers its readers' AI chat.** An `ai_instruction` resource's body is
   delivered to the global chat of everyone who can read the resource, with no opt-in, whenever the
   chat touches a path under its folder (`copilot/chat/folderInstructions.ts`); the chat then acts

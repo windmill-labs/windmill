@@ -10574,6 +10574,7 @@ async fn run_inline_preview_script(
         permissioned_as_email: authed.email.clone(),
         end_user_email,
         viewer_data_access,
+        confined: windmill_common::scopes::is_confined(authed.extra_scopes.as_deref()),
         lang: preview.language,
         worker_name: "".to_string(),
         worker_dir: "".to_string(),
@@ -10726,6 +10727,7 @@ async fn run_inline_script_inner(
         permissioned_as: username_to_permissioned_as(&authed.username),
         permissioned_as_email: authed.email.clone(),
         end_user_email,
+        confined: windmill_common::scopes::is_confined(authed.extra_scopes.as_deref()),
         worker_name: "".to_string(),
         worker_dir: "".to_string(),
         client: AuthedClient {
@@ -11995,6 +11997,13 @@ async fn run_dynamic_select(
 
     let scheduled_for = run_query.get_scheduled_for(&db).await?;
     let tx = PushIsolationLevel::Isolated(user_db.clone(), authed.clone().into());
+    // A deployed flow's code is its author's; an inline snippet is the caller's own.
+    let extra_scopes = runnable_path.is_some().then(|| {
+        windmill_common::scopes::confined_extra_scopes(
+            runnable_path.as_deref(),
+            args.values().map(|v| &**v),
+        )
+    });
 
     let scope_ceiling = windmill_api_auth::caller_scope_ceiling(&db, &authed).await?;
     let (uuid, tx) = push(
@@ -12038,7 +12047,7 @@ async fn run_dynamic_select(
         run_query.timeout,
         None,
         None,
-        Some(&job_authed(&authed, true)),
+        Some(&job_authed(&authed, true, extra_scopes)),
         false,
         None,
         authed.trigger_or_fallback(None),
@@ -14390,6 +14399,7 @@ mod approval_view_gate_tests {
             allowed_ips: None,
             admin_withheld: false,
             super_admin_withheld: false,
+            extra_scopes: None,
         }
     }
 

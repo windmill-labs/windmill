@@ -355,6 +355,9 @@ pub struct JWTAuthClaims {
     pub admin_withheld: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub super_admin_withheld: bool,
+    /// [`Authed::extra_scopes`]: scopes limiting a job token within the domains they name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_scopes: Option<Vec<String>>,
 }
 
 impl JWTAuthClaims {
@@ -404,6 +407,9 @@ pub struct JobPerms {
     /// The OAuth client of an external issuer the root run was started through.
     #[serde(default)]
     pub mcp_client: Option<String>,
+    /// `job_perms.extra_scopes`, minted into the job's token: see `ApiAuthed::extra_scopes`.
+    #[serde(default)]
+    pub extra_scopes: Option<Vec<String>>,
 }
 
 impl From<JobPerms> for Authed {
@@ -423,6 +429,7 @@ impl From<JobPerms> for Authed {
             token_prefix: None,
             mcp_client: value.mcp_client,
             capabilities: None,
+            extra_scopes: value.extra_scopes,
         }
     }
 }
@@ -642,6 +649,7 @@ async fn fetch_authed_from_permissioned_as_inner(
                 token_prefix: None,
                 mcp_client: None,
                 capabilities: None,
+                extra_scopes: None,
             })
         } else {
             let groups = vec![name.to_string()];
@@ -657,6 +665,7 @@ async fn fetch_authed_from_permissioned_as_inner(
                 token_prefix: None,
                 mcp_client: None,
                 capabilities: None,
+                extra_scopes: None,
             })
         }
     } else {
@@ -680,6 +689,7 @@ async fn fetch_authed_from_permissioned_as_inner(
             token_prefix: None,
             mcp_client: None,
             capabilities: None,
+            extra_scopes: None,
         })
     }
 }
@@ -737,7 +747,7 @@ pub async fn get_job_perms<'a, E: sqlx::PgExecutor<'a>>(
     sqlx::query_as!(
         JobPerms,
         "SELECT email, username, is_admin, is_operator, groups, folders, end_user_email,
-            job_token_scopes, viewer_data_access, mcp_client
+            job_token_scopes, viewer_data_access, mcp_client, extra_scopes
         FROM job_perms WHERE job_id = $1 AND workspace_id = $2",
         job_id,
         w_id
@@ -919,6 +929,7 @@ pub async fn create_jwt_token_withholding(
         mcp_client: authed.mcp_client.clone(),
         admin_withheld,
         super_admin_withheld,
+        extra_scopes: authed.extra_scopes.clone(),
     };
 
     let token = jwt::encode_with_internal_secret(&payload)
@@ -1060,6 +1071,7 @@ mod tests {
             mcp_client: None,
             admin_withheld: false,
             super_admin_withheld: false,
+            extra_scopes: None,
         };
         // Signature is irrelevant — the gate decodes without verifying — so any key works.
         let token = jsonwebtoken::encode(

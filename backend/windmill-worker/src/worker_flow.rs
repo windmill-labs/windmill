@@ -2768,6 +2768,7 @@ async fn advance_flow_status(
             v2_job.visible_to_owner,
             NULL as permissioned_as_end_user_email,
             NULL::boolean as viewer_data_access,
+            false as \"confined!\",
             job_perms.job_token_scopes,
             NULL::varchar as mcp_client",
         flow,
