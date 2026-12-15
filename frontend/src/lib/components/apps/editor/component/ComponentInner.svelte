@@ -83,6 +83,7 @@
 		componentContainerHeight: number
 		errorHandledByComponent: boolean
 		inlineEditorOpened: boolean
+		onInlineEditRequest?: () => void
 		initializing?: boolean | undefined
 	}
 
@@ -91,7 +92,8 @@
 		render,
 		componentContainerHeight,
 		errorHandledByComponent = $bindable(),
-		inlineEditorOpened = $bindable(),
+		inlineEditorOpened,
+		onInlineEditRequest = undefined,
 		initializing = $bindable(undefined)
 	}: Props = $props()
 
@@ -904,7 +906,8 @@
 				configuration={component.configuration}
 				customCss={component.customCss}
 				bind:initializing
-				bind:editorMode={inlineEditorOpened}
+				editorMode={inlineEditorOpened}
+				onEditRequest={onInlineEditRequest}
 				componentInput={component.componentInput}
 				{render}
 			/>
