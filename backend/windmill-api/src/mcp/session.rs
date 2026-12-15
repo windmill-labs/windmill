@@ -143,11 +143,76 @@ pub(super) fn session_tools(session_access: SessionAccess, granted: SessionAcces
         .collect()
 }
 
+fn check_session_folder_scopes(ctx: &Ctx<'_>, args: &Value) -> BackendResult<()> {
+    let Some(scopes) = ctx.auth.scopes.as_deref() else {
+        return Ok(());
+    };
+    let scope_config = windmill_mcp::parse_mcp_scopes(scopes)
+        .map_err(|e| ErrorData::invalid_params(e, None))?;
+    let Some(ref folders) = scope_config.folders else {
+        return Ok(());
+    };
+    if folders.is_empty() {
+        return Ok(());
+    }
+    const PATH_FIELDS: &[&str] = &[
+        "path",
+        "script_path",
+        "flow_path",
+        "app_path",
+        "resource_path",
+        "variable_path",
+        "item_path",
+        "folder",
+        "prefix",
+        "path_prefix",
+        "new_path",
+        "target_path",
+        "from_path",
+        "to_path",
+    ];
+    if let Some(obj) = args.as_object() {
+        for field in PATH_FIELDS {
+            if let Some(val) = obj.get(*field).and_then(Value::as_str) {
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                // Bare folder name on `folder` field -> normalize to `f/<name>`
+                let candidate = if *field == "folder"
+                    && !trimmed.starts_with("f/")
+                    && !trimmed.starts_with("u/")
+                    && !trimmed.starts_with("g/")
+                {
+                    format!("f/{trimmed}")
+                } else {
+                    trimmed.to_string()
+                };
+                if (candidate.starts_with("f/")
+                    || candidate.starts_with("u/")
+                    || candidate.starts_with("g/"))
+                    && !scope_config.allows_folder_path(&candidate)
+                {
+                    return Err(ErrorData::invalid_request(
+                        format!(
+                            "Path `{trimmed}` is outside this token's allowed folders ({})",
+                            folders.join(", ")
+                        ),
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn call_session_tool(
     ctx: &Ctx<'_>,
     name: &str,
     args: Value,
 ) -> BackendResult<CallToolResult> {
+    check_session_folder_scopes(ctx, &args)?;
     let call = json!({ "tool": name, "workspace_id": ctx.w_id, "arguments": args.clone() });
     let outcome =
         tools::call_session_tool(ctx, name, args)

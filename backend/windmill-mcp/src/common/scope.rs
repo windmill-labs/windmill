@@ -33,6 +33,9 @@ pub struct McpScopeConfig {
     pub no_endpoints: bool,
     /// Defined MCP toolset paths/patterns granted by `mcp:toolset:<path>` / `mcp:toolsets:<p1,p2>`.
     pub toolsets: Vec<String>,
+    /// Folder/owner prefixes restricting session MCP tools (`mcp:folders:f/team,u/alice`).
+    /// `None` means no extra folder restriction beyond the user's normal RLS permissions.
+    pub folders: Option<Vec<String>>,
 }
 
 /// The most a member's workspace role lets an MCP connection do, whatever its token grants.
@@ -113,6 +116,26 @@ impl McpScopeConfig {
         self.all || self.toolsets.iter().any(|p| pattern_covers(p, path))
     }
 
+    pub fn allows_folder_path(&self, path: &str) -> bool {
+        let Some(folders) = self.folders.as_ref() else {
+            return true;
+        };
+        if folders.is_empty() {
+            return true;
+        }
+        let cleaned = path.trim().trim_start_matches('/').trim_end_matches("/*").trim_end_matches('/');
+        folders.iter().any(|folder| {
+            let f = folder
+                .trim()
+                .trim_start_matches('/')
+                .trim_end_matches("/*")
+                .trim_end_matches('/');
+            cleaned == f
+                || (cleaned.starts_with(f)
+                    && cleaned.as_bytes().get(f.len()) == Some(&b'/'))
+        })
+    }
+
     /// Whether the token grants access to *any* concrete resource of this type by
     /// path. Used to decide whether to advertise the run-by-path tools in
     /// multi-workspace mode (a `mcp:scripts:*`-only token should see
@@ -161,6 +184,17 @@ impl McpScopeConfig {
         if let Some(caller_ws) = self.workspaces.as_ref() {
             match requested.workspaces.as_ref() {
                 Some(req_ws) if req_ws.iter().all(|w| caller_ws.contains(w)) => {}
+                _ => return false,
+            }
+        }
+        if let Some(caller_folders) = self.folders.as_ref() {
+            if caller_folders.is_empty() {
+                return false;
+            }
+            match requested.folders.as_ref() {
+                Some(req_folders)
+                    if !req_folders.is_empty()
+                        && req_folders.iter().all(|rf| self.allows_folder_path(rf)) => {}
                 _ => return false,
             }
         }
@@ -361,6 +395,17 @@ pub fn parse_mcp_scopes(scopes: &[String]) -> Result<McpScopeConfig, String> {
         if let Some(paths) = scope.strip_prefix("mcp:toolsets:") {
             config.toolsets.extend(parse_resource_list(paths));
             config.no_endpoints = true;
+            continue;
+        }
+
+        if let Some(folders) = scope.strip_prefix("mcp:folders:") {
+            let parsed = parse_resource_list(folders);
+            if !parsed.is_empty() {
+                config
+                    .folders
+                    .get_or_insert_with(Vec::new)
+                    .extend(parsed);
+            }
             continue;
         }
 
@@ -713,5 +758,21 @@ mod tests {
         assert!(!folder.allows_toolset("f/other/crm"));
         assert!(folder.contains(&single));
         assert!(!single.contains(&folder));
+    }
+
+    #[test]
+    fn test_session_folder_scopes_and_containment() {
+        let scoped = cfg(&["mcp:all", "mcp:session", "mcp:folders:f/team,u/alice"]);
+        assert!(scoped.allows_folder_path("f/team"));
+        assert!(scoped.allows_folder_path("f/team/my_script"));
+        assert!(scoped.allows_folder_path("u/alice/helper"));
+        assert!(!scoped.allows_folder_path("f/team2/script"));
+        assert!(!scoped.allows_folder_path("f/other/script"));
+
+        // Narrowing only: cannot widen or drop folder scopes
+        assert!(scoped.contains(&cfg(&["mcp:all", "mcp:session", "mcp:folders:f/team"])));
+        assert!(!scoped.contains(&cfg(&["mcp:all", "mcp:session", "mcp:folders:f/team,f/other"])));
+        assert!(!scoped.contains(&cfg(&["mcp:all", "mcp:session"])));
+        assert!(cfg(&["mcp:all", "mcp:session"]).contains(&scoped));
     }
 }

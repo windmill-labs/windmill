@@ -6,9 +6,11 @@
 	import McpScopeSelector from '$lib/components/mcp/McpScopeSelector.svelte'
 	import type { McpRoleSetting, RoleCapabilities } from '$lib/gen'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
+	import Toggle from '$lib/components/Toggle.svelte'
 	import Modal from '$lib/components/common/modal/Modal.svelte'
-	import { Badge, Button } from '$lib/components/common'
-	import { Eye, Pen, RotateCcw } from 'lucide-svelte'
+	import { Alert, Badge, Button } from '$lib/components/common'
+	import { base } from '$app/paths'
+	import { ExternalLink, Eye, Pen, RotateCcw } from 'lucide-svelte'
 	import {
 		MCP_ROLE_INSTRUCTIONS_MAX_CHARS,
 		MCP_ROLE_LIMIT_LABELS,
@@ -65,17 +67,16 @@
 	}
 
 	const effective = $derived(setting?.access ?? instanceLimit?.access ?? ROLE)
+	const effectiveAllowToolsets = $derived(
+		setting?.allow_toolsets ?? instanceLimit?.allow_toolsets ?? effective !== 'off'
+	)
 	// Unset follows the layer below: the instance's setting, or the role itself.
 	const unset = $derived(inherits ? INHERIT : ROLE)
 	const selected = $derived(setting?.access ?? unset)
 
-	// Only what lowers the access: a role that cannot run already reads only, and gets nothing
-	// from running tools. Read only stays, since workspace admins holding the role still run. A
-	// stored entry stays listed.
+	// Session-only profiles for new configs; legacy `runnables` stays visible only if already stored.
 	const lowers = (value: Access) =>
-		value === 'off' ||
-		value === 'read_only' ||
-		(canRun !== false && (workspace !== undefined || value !== 'runnables'))
+		value === 'off' || value === 'read_only' || (canRun !== false && value === 'read_run')
 
 	const items = $derived(
 		[
@@ -162,9 +163,29 @@
 	function setAccess(value: string) {
 		if (value === selected) return
 		if (value === INHERIT) return onchange(undefined)
+		const nextAllowToolsets =
+			value === 'off' ? false : (setting?.allow_toolsets ?? instanceLimit?.allow_toolsets ?? true)
 		// Over an instance role, following the role is stored: it holds whatever the instance sets.
-		if (value === ROLE) return onchange(inherits ? { access: ROLE } : undefined)
-		onchange({ access: value as Access })
+		if (value === ROLE) {
+			return onchange(
+				inherits || !nextAllowToolsets
+					? { access: ROLE, allow_toolsets: nextAllowToolsets }
+					: undefined
+			)
+		}
+		onchange({ access: value as Access, allow_toolsets: nextAllowToolsets })
+	}
+
+	function setAllowToolsets(allowed: boolean) {
+		const nextAccess = setting?.access ?? (inherits ? (instanceLimit?.access ?? ROLE) : ROLE)
+		if (!inherits && nextAccess === ROLE && allowed) {
+			return onchange(undefined)
+		}
+		onchange({
+			...(setting ?? { access: nextAccess }),
+			access: nextAccess,
+			allow_toolsets: allowed
+		})
 	}
 
 	function setPaths(scripts: string[], flows: string[]) {
@@ -244,9 +265,10 @@
 	<div class="flex flex-col gap-1 pb-1.5">
 		<div class="flex items-center gap-4 pt-1.5">
 			<div class="flex flex-col grow min-w-0">
-				<span class="text-xs font-semibold text-emphasis">Access</span>
+				<span class="text-xs font-semibold text-emphasis">Session MCP</span>
 				<span class="text-2xs text-secondary">
-					What an AI client may do for members of this role.
+					What an AI client may do in a Windmill MCP session (<code class="text-2xs">/api/mcp</code>)
+					for members of this role.
 				</span>
 				{#if details}
 					<span class="text-2xs text-secondary">{details}</span>
@@ -288,6 +310,33 @@
 			{@render urls()}
 		{/if}
 	</div>
+	<div class="flex items-center justify-between gap-4 py-2">
+		<div class="flex flex-col grow min-w-0">
+			<div class="flex items-center gap-2">
+				<span class="text-xs font-semibold text-emphasis">MCP Toolsets</span>
+				<a
+					href="{base}/mcp"
+					class="inline-flex items-center gap-0.5 text-2xs font-medium text-accent hover:underline"
+				>
+					Manage toolsets
+					<ExternalLink size={10} />
+				</a>
+			</div>
+			<span class="text-2xs text-secondary">
+				Allow members of this role to connect to defined MCP Toolsets
+				(<code class="text-2xs">/api/mcp/w/&lt;workspace&gt;/mcp/&lt;path&gt;</code>). Folder and
+				item permissions still control which toolsets each member can access.
+			</span>
+		</div>
+		<div class="shrink-0">
+			<Toggle
+				checked={effectiveAllowToolsets}
+				disabled={disabled || frozen}
+				size="sm"
+				on:change={(e) => setAllowToolsets(e.detail)}
+			/>
+		</div>
+	</div>
 </div>
 
 <Modal
@@ -298,9 +347,9 @@
 	enterConfirms={false}
 	class="sm:max-w-3xl"
 >
-	<div class="flex flex-col gap-2">
+	<div class="flex flex-col gap-3">
 		<div class="flex flex-col gap-1">
-			<span class="text-xs font-semibold text-emphasis">Access</span>
+			<span class="text-xs font-semibold text-emphasis">Session MCP access</span>
 			<Select
 				size="sm"
 				{items}
@@ -312,7 +361,28 @@
 			<span class="font-semibold">Members get:</span>
 			{gets}
 		</span>
+		<div class="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
+			<div class="flex flex-col">
+				<span class="text-xs font-semibold text-emphasis">Allow MCP Toolsets</span>
+				<span class="text-2xs text-secondary">
+					Let members call workspace-defined MCP Toolsets they have folder access to.
+					<a href="{base}/mcp" class="text-accent hover:underline font-medium">Open MCP page</a>
+				</span>
+			</div>
+			<Toggle
+				checked={effectiveAllowToolsets}
+				disabled={disabled || frozen}
+				size="sm"
+				on:change={(e) => setAllowToolsets(e.detail)}
+			/>
+		</div>
 		{#if setting?.access === 'runnables'}
+			<Alert type="info" title="Legacy runnables-as-tools role override" size="xs">
+				Runnables-as-tools are now defined as <a href="{base}/mcp" class="underline font-medium"
+					>MCP Toolsets</a
+				> with their own URLs and folder permissions. This legacy override still works for existing clients;
+				switch Session MCP above to migrate.
+			</Alert>
 			{#if frozen || disabled}
 				<span class="text-2xs text-secondary font-mono break-all">
 					{[...(setting.scripts ?? []), ...(setting.flows ?? [])].join(', ')}

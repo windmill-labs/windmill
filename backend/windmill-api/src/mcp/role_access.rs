@@ -56,6 +56,27 @@ pub(super) async fn mcp_limit(
         })
 }
 
+/// Whether the caller's role in `workspace_id` allows calling defined MCP toolsets
+/// (`/api/mcp/w/{workspace}/mcp/{path}`). Fails closed on error.
+pub(super) async fn allows_toolsets(
+    db: &DB,
+    authed: &ApiAuthed,
+    workspace_id: &str,
+) -> BackendResult<bool> {
+    roles::caller_mcp_limit(db, workspace_id, authed)
+        .await
+        .map(|s| s.as_ref().map_or(true, |m| m.allow_toolsets))
+        .map_err(|e| {
+            tracing::error!("reading the MCP toolset access of a role in {workspace_id}: {e:#}");
+            ErrorData::internal_error(
+                format!(
+                    "The MCP access of your role in '{workspace_id}' could not be read. Try again."
+                ),
+                None,
+            )
+        })
+}
+
 /// What a connection gets in one workspace, once its member's role and the workspace's rules have
 /// narrowed the access it was granted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

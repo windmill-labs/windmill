@@ -45,6 +45,11 @@
 	// Get OAuth params from URL
 	let isGateway = page.url.searchParams.get('gateway') === 'true'
 	let workspaceId = $state(page.url.searchParams.get('workspace_id') || '')
+	let resourceParam = page.url.searchParams.get('resource') || ''
+	const toolsetMatch = resourceParam.match(/\/api\/mcp\/w\/[^/]+\/mcp\/(.+)$/)
+	const toolsetPath = toolsetMatch
+		? decodeURIComponent(toolsetMatch[1]).replace(/^\/+/, '')
+		: ''
 	let clientId = page.url.searchParams.get('client_id') || ''
 	let redirectUri = page.url.searchParams.get('redirect_uri') || ''
 	// The name and redirect URIs come from the client's registration, not from the URL: anyone
@@ -70,16 +75,22 @@
 		askedScopes.includes('mcp:read_run')
 			? askedScopes.filter((s) => s !== 'mcp:read_only' && s !== 'mcp:read_run')
 			: askedScopes
-	const requestedAccess = mcpAccessOf(requestedScopes)
+	const requestedAccess = toolsetPath
+		? 'full'
+		: isGateway && mcpAccessOf(requestedScopes) === 'selected'
+			? 'full'
+			: mcpAccessOf(requestedScopes)
 	// What the client asked for, until the user edits the access in the dialog.
 	let access = $state<McpAccess>(requestedAccess)
 	let scopes = $state<string[]>(
-		requestedAccess === 'selected'
-			? [
-					...requestedScopes.filter((s) => s !== RUNNABLES_AS_TOOLS && s !== MCP_SESSION),
-					RUNNABLES_AS_TOOLS
-				]
-			: ACCESS_SCOPES[requestedAccess]
+		toolsetPath
+			? [`mcp:toolset:${toolsetPath}`]
+			: requestedAccess === 'selected'
+				? [
+						...requestedScopes.filter((s) => s !== RUNNABLES_AS_TOOLS && s !== MCP_SESSION),
+						RUNNABLES_AS_TOOLS
+					]
+				: ACCESS_SCOPES[requestedAccess]
 	)
 	let oauthState = page.url.searchParams.get('state') || ''
 	let codeChallenge = page.url.searchParams.get('code_challenge') || ''
@@ -652,7 +663,17 @@
 					/>
 				{/if}
 			{/snippet}
-			{#if !loadingWorkspaces && (served.length > 0 || access === 'selected')}
+			{#if toolsetPath}
+				<div class="mb-6 rounded-md border bg-surface-secondary/50 px-3.5 py-3 text-xs">
+					<div class="font-semibold text-emphasis mb-1">
+						MCP Toolset: <code class="font-mono">{toolsetPath}</code>
+					</div>
+					<p class="text-secondary">
+						This client will only be able to list and call the scripts and flows exposed by this
+						toolset in workspace <code class="font-mono">{workspaceId}</code>.
+					</p>
+				</div>
+			{:else if !loadingWorkspaces && (served.length > 0 || access === 'selected')}
 				<div class="mb-6">
 					<McpAccessSection tools={{ level: connectionTools, workspace: runnablesHere }}>
 						{#if served.length > 0}
@@ -678,6 +699,8 @@
 					workspaceId={scopeWorkspaceId ?? ''}
 					max={ceiling}
 					initialScopes={scopes}
+					sessionOnly={isGateway}
+					allowFolderScopes={Boolean(scopeWorkspaceId)}
 					bind:scopes
 					bind:access={() => access, setAccess}
 				>

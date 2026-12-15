@@ -1023,11 +1023,11 @@ pub async fn setup_mcp_server(
                             .into_response();
                     }
 
-                    match super::role_access::mcp_limit(&db, &authed, &workspace_id).await {
-                        Ok(Some(windmill_mcp::common::scope::McpLimit::Off)) => {
+                    match super::role_access::allows_toolsets(&db, &authed, &workspace_id).await {
+                        Ok(false) => {
                             return (
                                 StatusCode::FORBIDDEN,
-                                format!("MCP access is disabled for your role in workspace `{workspace_id}`"),
+                                format!("MCP toolsets are disabled for your role in workspace `{workspace_id}`"),
                             )
                                 .into_response();
                         }
@@ -1035,7 +1035,7 @@ pub async fn setup_mcp_server(
                             return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
                                 .into_response();
                         }
-                        _ => {}
+                        Ok(true) => {}
                     }
 
                     let toolset = match super::toolsets::fetch_mcp_toolset_for_authed(

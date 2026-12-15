@@ -9,6 +9,24 @@
 	 *  tools. Grants nothing, so it is never shown. */
 	export const MCP_SESSION = 'mcp:session'
 
+	export const MCP_FOLDERS_PREFIX = 'mcp:folders:'
+
+	export function parseFolderScopes(scopes: string[]): string[] {
+		const out: string[] = []
+		for (const s of scopes) {
+			if (s.startsWith(MCP_FOLDERS_PREFIX)) {
+				out.push(
+					...s
+						.slice(MCP_FOLDERS_PREFIX.length)
+						.split(',')
+						.map((p) => p.trim())
+						.filter(Boolean)
+				)
+			}
+		}
+		return out
+	}
+
 	export const ACCESS_SCOPES: Record<Exclude<McpAccess, 'selected'>, string[]> = {
 		read: ['mcp:all', 'mcp:read_only'],
 		read_run: ['mcp:all', 'mcp:read_run'],
@@ -18,7 +36,9 @@
 	/** The access a token's MCP scopes give: `mcp:all` and how it is narrowed, or else a
 	 *  selection of scripts, flows and endpoints. */
 	export function mcpAccessOf(scopes: string[]): McpAccess {
-		scopes = scopes.filter((s) => s !== RUNNABLES_AS_TOOLS && s !== MCP_SESSION)
+		scopes = scopes.filter(
+			(s) => s !== RUNNABLES_AS_TOOLS && s !== MCP_SESSION && !s.startsWith(MCP_FOLDERS_PREFIX)
+		)
 		if (!scopes.includes('mcp:all')) return scopes.length > 0 ? 'selected' : 'full'
 		if (scopes.includes('mcp:read_only')) return 'read'
 		if (scopes.includes('mcp:read_run')) return 'read_run'
@@ -29,6 +49,10 @@
 <script lang="ts">
 	import McpScopeSelector from './McpScopeSelector.svelte'
 	import Select from '$lib/components/select/Select.svelte'
+	import MultiSelect from '$lib/components/select/MultiSelect.svelte'
+	import { safeSelectItems } from '$lib/components/select/utils.svelte'
+	import { FolderService } from '$lib/gen'
+	import { base } from '$app/paths'
 	import McpAccessSection from './McpAccessSection.svelte'
 	import type { Snippet } from 'svelte'
 	import { ACCESS_HINTS, RANK, connectionLevel } from './workspaceAccess'
@@ -52,6 +76,10 @@
 		served?: McpWorkspaceAccess[]
 		/** The highest level offered; scripts and flows as tools stay offered under it. */
 		max?: ToolsetLevel
+		/** Hide "Scripts and flows as tools" (global session MCP only) and offer folder scopes. */
+		sessionOnly?: boolean
+		/** Show optional folder scope picker for session access. */
+		allowFolderScopes?: boolean
 	}
 
 	let {
@@ -63,7 +91,9 @@
 		afterAccess,
 		showTools = false,
 		max,
-		served
+		served,
+		sessionOnly = false,
+		allowFolderScopes = false
 	}: Props = $props()
 
 	const LEVELS = $derived(
@@ -71,26 +101,49 @@
 			{ value: 'full', label: 'Everything your role allows' },
 			{ value: 'read_run', label: 'Read and run' },
 			{ value: 'read', label: 'Read only' },
-			{ value: 'selected', label: 'Scripts and flows as tools' }
+			...(sessionOnly ? [] : [{ value: 'selected', label: 'Scripts and flows as tools' }])
 		].filter((l) => !max || l.value === 'selected' || RANK[l.value as ToolsetLevel] <= RANK[max])
 	)
 
 	const initialAccess = mcpAccessOf(initialScopes)
-	access = initialAccess
+	access = sessionOnly && initialAccess === 'selected' ? 'full' : initialAccess
 	const initialSelection =
 		initialAccess === 'selected'
 			? initialScopes.filter((s) => s !== RUNNABLES_AS_TOOLS && s !== MCP_SESSION).join(' ')
 			: undefined
 	let selection = $state(initialSelection ?? 'mcp:favorites')
+	let selectedFolders = $state<string[]>(parseFolderScopes(initialScopes))
+	let availableFolders = $state<string[]>([])
 
 	$effect(() => {
-		scopes =
-			access === 'selected' || access === undefined
-				? [
-						...selection.split(' ').filter((s) => s.length > 0 && s !== RUNNABLES_AS_TOOLS),
-						RUNNABLES_AS_TOOLS
-					]
-				: ACCESS_SCOPES[access]
+		if (!allowFolderScopes || !workspaceId) {
+			availableFolders = []
+			return
+		}
+		FolderService.listFolderNames({ workspace: workspaceId })
+			.then((names) => {
+				availableFolders = names
+					.filter((n) => n !== 'app_groups' && n !== 'app_custom' && n !== 'app_themes')
+					.map((n) => `f/${n}`)
+			})
+			.catch(() => {
+				availableFolders = []
+			})
+	})
+
+	$effect(() => {
+		if (access === 'selected' || access === undefined) {
+			scopes = [
+				...selection.split(' ').filter((s) => s.length > 0 && s !== RUNNABLES_AS_TOOLS),
+				RUNNABLES_AS_TOOLS
+			]
+		} else {
+			const baseScopes = [...ACCESS_SCOPES[access]]
+			if (selectedFolders.length > 0) {
+				baseScopes.push(`${MCP_FOLDERS_PREFIX}${selectedFolders.join(',')}`)
+			}
+			scopes = baseScopes
+		}
 	})
 
 	const toolsetAccess = $derived(
@@ -111,6 +164,28 @@
 		{@render belowAccess?.()}
 	</McpAccessSection>
 	{@render afterAccess?.()}
+	{#if allowFolderScopes && access !== 'selected' && availableFolders.length > 0}
+		<div class="flex flex-col gap-1">
+			<span class="text-xs font-semibold text-emphasis">
+				Folder scope <span class="font-normal text-secondary">(optional)</span>
+			</span>
+			<MultiSelect
+				items={safeSelectItems(availableFolders)}
+				bind:value={selectedFolders}
+				placeholder="All accessible folders"
+			/>
+			<p class="text-2xs text-secondary">
+				Restricts session tools to items inside the chosen folders.
+			</p>
+		</div>
+	{/if}
+	{#if sessionOnly}
+		<p class="text-2xs text-secondary">
+			Want to expose specific scripts or flows as dedicated MCP tools? Define an
+			<a href="{base}/mcp" class="text-accent hover:underline font-medium">MCP Toolset</a>
+			with its own endpoint URL.
+		</p>
+	{/if}
 	{#if access === 'selected'}
 		<!-- A selection names paths of one workspace, so switching workspace starts it over. -->
 		{#key workspaceId}

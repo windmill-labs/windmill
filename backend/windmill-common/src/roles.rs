@@ -489,9 +489,18 @@ pub enum McpRoleAccess {
 /// the role included. Apart from [`RoleCapabilities`], which it must not affect: seats and every
 /// authoring gate read those. Set where capabilities are overridden, so on Community too, on a
 /// workspace's override of a default role.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+fn default_allow_toolsets() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct McpRoleSetting {
     pub access: McpRoleAccess,
+    /// Whether members holding this role may call defined MCP toolsets
+    /// (`/api/mcp/w/{workspace}/mcp/{path}`). Folder and extra permissions still govern
+    /// which individual toolsets each member can access.
+    #[serde(default = "default_allow_toolsets")]
+    pub allow_toolsets: bool,
     /// Paths as an `mcp:scripts:` scope names them: `*`, an exact path or a `<prefix>/*` subtree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scripts: Vec<String>,
@@ -503,17 +512,33 @@ pub struct McpRoleSetting {
     pub instructions: Option<String>,
 }
 
+impl Default for McpRoleSetting {
+    fn default() -> Self {
+        Self {
+            access: McpRoleAccess::default(),
+            allow_toolsets: true,
+            scripts: Vec::new(),
+            flows: Vec::new(),
+            instructions: None,
+        }
+    }
+}
+
 /// Clients cut server instructions (Claude Code at 4096 characters); this leaves room for the
 /// tools server's own text.
 pub const MCP_ROLE_INSTRUCTIONS_MAX_CHARS: usize = 2000;
 
 impl McpRoleSetting {
     fn off() -> Self {
-        Self { access: McpRoleAccess::Off, ..Default::default() }
+        Self {
+            access: McpRoleAccess::Off,
+            allow_toolsets: false,
+            ..Default::default()
+        }
     }
 
     fn limits(&self) -> bool {
-        self.access != McpRoleAccess::FollowRole
+        self.access != McpRoleAccess::FollowRole || !self.allow_toolsets
     }
 
     pub fn validate(&self, role: &str) -> Result<()> {
