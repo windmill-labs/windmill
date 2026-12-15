@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT ws.workspace_id, ws.slack_command_script, ws.slack_email::text AS \"slack_email!\"\n         FROM workspace_settings ws JOIN workspace w ON w.id = ws.workspace_id AND NOT w.deleted\n         WHERE ws.slack_team_id = $1 AND ws.slack_command_script IS NOT NULL\n           AND ws.workspace_id = ANY($2)\n         ORDER BY ws.workspace_id = ANY($3) DESC, w.parent_workspace_id IS NULL DESC,\n                  ws.workspace_id\n         LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "workspace_id",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "slack_command_script",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "slack_email!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "b6cb74710a7b629ed0769bacff789d7f062e0e9484e7da7cde6dfdc3b77eb8f8"
+}

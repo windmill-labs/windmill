@@ -144,6 +144,7 @@
 	let teamsInitialPath: string = $state('')
 	let teamsScriptPath: string = $state('')
 	let slack_team_name: string | undefined = $state()
+	let slack_connection_notice: string | undefined = $state()
 	let teams_team_id: string | undefined = $state()
 	let teams_team_name: string | undefined = $state()
 
@@ -879,6 +880,7 @@
 				})
 			])
 		slack_team_name = settings.slack_name
+		slack_connection_notice = settings.slack_connection_notice
 		teams_team_id = settings.teams_team_id
 		teams_team_name = settings.teams_team_name
 		const commandScript = settings.teams_command_script || settings.slack_command_script
@@ -1965,6 +1967,23 @@
 								</Tabs>
 
 								{#if slack_tabs === 'slack_commands'}
+									{#if slack_connection_notice}
+										<Alert
+											type="warning"
+											title="Slack needs to be reconnected"
+											class="mb-4"
+											actions={[
+												{
+													label: 'Reconnect Slack',
+													onClick: () => {
+														window.location.href = `/api/oauth/connect_slack${slackAgents ? '?agents=true' : ''}`
+													}
+												}
+											]}
+										>
+											{slack_connection_notice}
+										</Alert>
+									{/if}
 									<ConnectionSection
 										platform="slack"
 										teamName={slack_team_name}
