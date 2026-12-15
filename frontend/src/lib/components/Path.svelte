@@ -26,6 +26,7 @@
 		AzureTriggerService,
 		EmailTriggerService
 	} from '$lib/gen'
+	import { existsMcpToolset } from '$lib/components/mcp/mcpToolsetApi'
 	import { superadmin, type UserExt } from '$lib/stores'
 	import { createEventDispatcher, getContext, untrack } from 'svelte'
 	import { writable } from 'svelte/store'
@@ -73,6 +74,7 @@
 		| 'gcp_trigger'
 		| 'azure_trigger'
 		| 'email_trigger'
+		| 'mcp_toolset'
 	let meta: Meta | undefined = $state(undefined)
 	interface Props {
 		fullNamePlaceholder?: string | undefined
@@ -359,6 +361,8 @@
 				workspace: ws!,
 				path: path
 			})
+		} else if (kind === 'mcp_toolset') {
+			return await existsMcpToolset(ws!, path)
 		} else {
 			return false
 		}

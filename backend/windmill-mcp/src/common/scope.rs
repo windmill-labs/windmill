@@ -31,6 +31,8 @@ pub struct McpScopeConfig {
     /// No endpoint tools on any URL: set by `mcp:read_only`, `mcp:read_run` and
     /// `mcp:runnables_as_tools`, and by the server on `/api/mcp` for a selection.
     pub no_endpoints: bool,
+    /// Defined MCP toolset paths/patterns granted by `mcp:toolset:<path>` / `mcp:toolsets:<p1,p2>`.
+    pub toolsets: Vec<String>,
 }
 
 /// The most a member's workspace role lets an MCP connection do, whatever its token grants.
@@ -105,6 +107,10 @@ impl McpScopeConfig {
         self.workspaces
             .as_ref()
             .is_none_or(|ws| ws.iter().any(|w| w == workspace_id))
+    }
+
+    pub fn allows_toolset(&self, path: &str) -> bool {
+        self.all || self.toolsets.iter().any(|p| pattern_covers(p, path))
     }
 
     /// Whether the token grants access to *any* concrete resource of this type by
@@ -195,6 +201,7 @@ impl McpScopeConfig {
         resource_list_covers(&self.scripts, &requested.scripts)
             && resource_list_covers(&self.flows, &requested.flows)
             && resource_list_covers(&self.endpoints, &requested.endpoints)
+            && resource_list_covers(&self.toolsets, &requested.toolsets)
     }
 }
 
@@ -342,6 +349,18 @@ pub fn parse_mcp_scopes(scopes: &[String]) -> Result<McpScopeConfig, String> {
         if let Some(resources) = scope.strip_prefix("mcp:endpoints:") {
             // New granular endpoint scope: mcp:endpoints:name1,name2
             config.endpoints.extend(parse_resource_list(resources));
+            continue;
+        }
+
+        if let Some(path) = scope.strip_prefix("mcp:toolset:") {
+            config.toolsets.extend(parse_resource_list(path));
+            config.no_endpoints = true;
+            continue;
+        }
+
+        if let Some(paths) = scope.strip_prefix("mcp:toolsets:") {
+            config.toolsets.extend(parse_resource_list(paths));
+            config.no_endpoints = true;
             continue;
         }
 
@@ -679,5 +698,20 @@ mod tests {
         assert!(fenced.contains(&cfg(&["mcp:favorites", "mcp:runnables_as_tools"])));
         assert!(!fenced.contains(&cfg(&["mcp:favorites"])));
         assert!(cfg(&["mcp:all"]).contains(&fenced));
+    }
+
+    #[test]
+    fn test_toolset_scope_matching_and_containment() {
+        let single = cfg(&["mcp:toolset:f/team/crm"]);
+        assert!(single.no_endpoints);
+        assert!(single.allows_toolset("f/team/crm"));
+        assert!(!single.allows_toolset("f/team/other"));
+        assert!(cfg(&["mcp:all"]).allows_toolset("f/team/crm"));
+
+        let folder = cfg(&["mcp:toolsets:f/team/*"]);
+        assert!(folder.allows_toolset("f/team/crm"));
+        assert!(!folder.allows_toolset("f/other/crm"));
+        assert!(folder.contains(&single));
+        assert!(!single.contains(&folder));
     }
 }

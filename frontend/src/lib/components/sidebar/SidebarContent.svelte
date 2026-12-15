@@ -195,6 +195,10 @@
 				}, 100)
 			}
 		},
+		MCP: {
+			aiId: 'sidebar-menu-link-mcp',
+			aiDescription: 'Button to navigate to MCP toolsets and connections'
+		},
 		Variables: {
 			aiId: 'sidebar-menu-link-variables',
 			aiDescription: 'Button to navigate to variables'

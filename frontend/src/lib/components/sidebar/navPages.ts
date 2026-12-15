@@ -7,6 +7,7 @@ import {
 	Home,
 	HardHat,
 	Play,
+	Plug,
 	Pyramid,
 	Unplug,
 	Users
@@ -35,6 +36,7 @@ export type NavPage = {
 export const NAV_PAGES: NavPage[] = [
 	{ label: 'Home', path: '/', icon: Home },
 	{ label: 'Runs', path: '/runs', icon: Play, visibilityKey: 'runs' },
+	{ label: 'MCP', path: '/mcp', icon: Plug },
 	{ label: 'Variables', path: '/variables', icon: DollarSign, visibilityKey: 'variables' },
 	{ label: 'Resources', path: '/resources', icon: Boxes, visibilityKey: 'resources' },
 	{ label: 'Assets', path: '/assets', icon: Pyramid, visibilityKey: 'assets' },

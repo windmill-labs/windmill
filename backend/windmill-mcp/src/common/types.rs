@@ -27,6 +27,21 @@ pub struct MultiWorkspaceMcp;
 #[derive(Clone, Debug)]
 pub struct NoEndpointTools;
 
+/// Path of the defined MCP toolset addressed by `/api/mcp/w/{workspace_id}/mcp/{*path}`.
+#[derive(Clone, Debug)]
+pub struct ToolsetPath(pub String);
+
+/// Resolved MCP toolset inserted into request extensions when serving
+/// `/api/mcp/w/{workspace_id}/mcp/{*path}`. Overrides the token's script/flow
+/// selection and appends the toolset's instructions.
+#[derive(Clone, Debug)]
+pub struct ToolsetOverride {
+    pub path: String,
+    pub scripts: Vec<String>,
+    pub flows: Vec<String>,
+    pub instructions: Option<String>,
+}
+
 /// Raw bearer token wrapper for Axum extensions. In multi-workspace mode the
 /// runner needs the raw token to re-resolve auth for each requested workspace,
 /// and the request's client address, which an IP-restricted token is checked

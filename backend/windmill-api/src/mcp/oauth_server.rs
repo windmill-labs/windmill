@@ -342,6 +342,21 @@ pub async fn protected_resource_metadata_by_path(
     ))
 }
 
+/// GET /.well-known/oauth-protected-resource/api/mcp/w/:workspace_id/mcp/*path
+pub async fn protected_resource_metadata_by_toolset_path(
+    Path((workspace_id, path)): Path<(String, String)>,
+) -> Json<ProtectedResourceMetadata> {
+    let base_url = BASE_URL.load();
+    let cleaned = path.trim_start_matches('/');
+    let resource_path = format!("/api/mcp/w/{}/mcp/{}", workspace_id, cleaned);
+    let oauth_prefix = format!("/api/w/{}/mcp/oauth/server", workspace_id);
+    Json(build_protected_resource_metadata(
+        &resource_path,
+        &oauth_prefix,
+        &base_url,
+    ))
+}
+
 /// Schemes that a browser executes as script or uses to read local content. The
 /// consent page navigates the user's browser to the registered redirect_uri
 /// (`window.location` / anchor `href`), so accepting any of these turns dynamic

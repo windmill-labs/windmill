@@ -1796,6 +1796,7 @@ pub async fn check_route_layer(
             || path == "/api/mcp"
             || (path.starts_with("/api/mcp/w/")
                 && (path.ends_with("/mcp")
+                    || path.contains("/mcp/")
                     || path.ends_with("/sse")
                     || path.ends_with("/list_tools")));
         if !is_mcp_transport {

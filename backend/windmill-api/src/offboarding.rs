@@ -815,6 +815,7 @@ async fn check_path_conflicts(
         "gcp_trigger",
         "azure_trigger",
         "email_trigger",
+        "mcp_toolset",
     ];
 
     for table_name in &tables {
