@@ -33,16 +33,10 @@
 	// import { getCompletion } from '$lib/components/copilot/lib'
 	// import { getStringError } from '$lib/components/copilot/chat/utils'
 	// import {
-	// 	navigatorTools,
-	// 	prepareNavigatorSystemMessage,
-	// 	prepareNavigatorUserMessage
-	// } from '$lib/components/copilot/chat/navigator/core'
-	// import {
 	// 	prepareScriptSystemMessage,
 	// 	prepareScriptTools,
 	// 	prepareScriptUserMessage
 	// } from '$lib/components/copilot/chat/script/core'
-	// import { loadApiTools } from '$lib/components/copilot/chat/navigator/apiTools'
 	// import { langToExt } from '$lib/editorUtils'
 	// import { langToExt } from '$lib/editorLangUtils'
 
@@ -51,9 +45,6 @@
 
 	// import HistoryManager from '$lib/components/copilot/chat/HistoryManager.svelte'
 	// import ContextManager from '$lib/components/copilot/chat/ContextManager.svelte'
-	// loadApiTools
-	// import { askTools, prepareAskSystemMessage } from './ask/core'
-	// import { chatState, DEFAULT_SIZE, triggerablesByAi } from './sharedChatState.svelte'
 
 	// import FlowStatusViewerInner from '$lib/components/FlowStatusViewerInner.svelte'
 

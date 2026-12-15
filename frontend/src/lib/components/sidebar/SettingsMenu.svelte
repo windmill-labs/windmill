@@ -317,8 +317,6 @@
 		icon={ServerCog}
 		disabled={!$roleCapabilities.visibility.workers}
 		{isCollapsed}
-		aiId="sidebar-menu-link-workers"
-		aiDescription="Button to navigate to workers"
 	/>
 	{#if $devopsRole || $userStore?.is_admin}
 		<DropdownV2
@@ -327,8 +325,6 @@
 			class="w-full min-w-0 justify-start"
 			fixedHeight={false}
 			enableFlyTransition
-			aiId="sidebar-menu-link-logs"
-			aiDescription="Button to open the logs menu (audit logs, service logs, critical alerts)"
 		>
 			{#snippet buttonReplacement()}
 				<span
@@ -362,8 +358,6 @@
 			icon={Eye}
 			disabled={!$roleCapabilities.visibility.audit_logs}
 			{isCollapsed}
-			aiId="sidebar-menu-link-audit-logs"
-			aiDescription="Button to navigate to audit logs"
 		/>
 	{/if}
 </div>

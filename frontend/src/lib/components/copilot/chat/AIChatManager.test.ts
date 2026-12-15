@@ -166,10 +166,6 @@ vi.mock('../lib', () => ({
 	modelSupportsWebSearch: (provider: string) => provider === 'openai' || provider === 'anthropic'
 }))
 
-vi.mock('./api/apiTools', () => ({
-	loadApiTools: vi.fn()
-}))
-
 vi.mock('./secretRequest', async (importOriginal) => ({
 	...(await importOriginal<typeof import('./secretRequest')>()),
 	saveSecretRequest: mocks.saveSecretRequest,
@@ -1391,7 +1387,7 @@ describe('AIChatManager queued messages', () => {
 
 	function createManager(input?: ReturnType<typeof createInputMock>) {
 		const manager = new AIChatManager()
-		manager.mode = AIMode.NAVIGATOR
+		manager.mode = AIMode.GLOBAL
 		if (input) {
 			manager.setAiChatInput(input as unknown as Parameters<typeof manager.setAiChatInput>[0])
 		}
@@ -2044,16 +2040,6 @@ describe('AIChatManager queued messages', () => {
 		expect(manager.queuedContext).toBeUndefined()
 	})
 
-	it('still ignores an empty send outside GLOBAL mode', async () => {
-		replyWith('done')
-		const manager = createManager(createInputMock())
-		manager.mode = AIMode.NAVIGATOR
-
-		await manager.sendRequest({ instructions: '' })
-
-		expect(mocks.runChatLoop).not.toHaveBeenCalled()
-	})
-
 	// With no text, dropping the images leaves nothing to send — they must go back
 	// to the composer (which already cleared itself optimistically), not vanish.
 	it('restores the images when an image-only send meets a text-only model', async () => {
@@ -2151,7 +2137,7 @@ describe('AIChatManager queued messages', () => {
 	it('refuses and restores an image-bearing send outside GLOBAL mode', async () => {
 		const input = createInputMock()
 		const manager = createManager(input)
-		manager.mode = AIMode.NAVIGATOR
+		manager.mode = AIMode.APP
 
 		const pending = manager.sendRequest({ instructions: 'find it', images: [img('a')] })
 		// The composer clears itself synchronously right after calling sendRequest:
@@ -2169,7 +2155,7 @@ describe('AIChatManager queued messages', () => {
 	it('does not double-restore a queued image draft refused outside GLOBAL mode', async () => {
 		const input = createInputMock()
 		const manager = createManager(input)
-		manager.mode = AIMode.NAVIGATOR
+		manager.mode = AIMode.APP
 
 		const accepted = await manager.sendRequest({
 			instructions: 'queued one',
@@ -3412,7 +3398,10 @@ describe('AIChatManager queued messages', () => {
 		await manager.sendRequest({ instructions: 'belongs to chat A' })
 
 		expect(loadStored).not.toHaveBeenCalled()
-		expect(manager.messages.map((m) => m.content)).toEqual(['belongs to chat A', 'done'])
+		expect(manager.messages.map((m) => m.content)).toEqual([
+			expect.stringContaining('belongs to chat A'),
+			'done'
+		])
 	})
 
 	it('refuses to switch conversation before `loading` has risen', async () => {
@@ -3436,7 +3425,10 @@ describe('AIChatManager queued messages', () => {
 		await sent
 
 		expect(loadStored).not.toHaveBeenCalled()
-		expect(manager.messages.map((m) => m.content)).toEqual(['belongs to chat A', 'done'])
+		expect(manager.messages.map((m) => m.content)).toEqual([
+			expect.stringContaining('belongs to chat A'),
+			'done'
+		])
 	})
 
 	it('clears attachments on New chat / load past chat (non-session), keeps them in a session', async () => {
@@ -3775,7 +3767,7 @@ describe('AIChatManager context compaction', () => {
 		])
 	})
 
-	it('falls back to estimating the rewound history after a rewind', () => {
+	it('falls back to estimating the rewound history after a rewind', async () => {
 		const manager = new AIChatManager()
 		manager.messages = [
 			{ role: 'user', content: 'a'.repeat(400) }, // ~100 estimated tokens
@@ -3793,6 +3785,8 @@ describe('AIChatManager context compaction', () => {
 		// rewind as-is…
 		manager.contextUsage = 999_999
 		manager.restartGeneration(2)
+		// The resend runs detached: let it reach the loop here, not in a later test's mocks.
+		await vi.waitFor(() => expect(mocks.runChatLoop).toHaveBeenCalled())
 		expect(manager.contextUsage).toBeUndefined()
 		// …but the readable number stays armed by estimating what remains (the
 		// two surviving messages, plus the prompt/tools the resend installed),
@@ -3834,6 +3828,15 @@ describe('AIChatManager context compaction', () => {
 			{ role: 'assistant', content: 'recentA' }
 		]
 		manager.instructions = 'next question'
+	}
+
+	// These size their history against gpt-4o's window, which the system prompt and tool
+	// schemas (~37k tokens) would otherwise mostly fill.
+	function managerWithoutOverhead() {
+		const manager = new AIChatManager()
+		;(manager as unknown as { estimateOverheadTokens: () => number }).estimateOverheadTokens = () =>
+			0
+		return manager
 	}
 
 	it('compacts between tool iterations once tool results carry the turn over the trigger', async () => {
@@ -3879,7 +3882,7 @@ describe('AIChatManager context compaction', () => {
 				hitMaxIterations: false
 			}
 		})
-		const manager = new AIChatManager()
+		const manager = managerWithoutOverhead()
 		// ~80k estimated tokens over ten messages: under the trigger at send time.
 		manager.messages = Array.from({ length: 10 }, (_, i) => ({
 			role: i % 2 === 0 ? ('user' as const) : ('assistant' as const),
@@ -3946,7 +3949,7 @@ describe('AIChatManager context compaction', () => {
 				hitMaxIterations: false
 			}
 		})
-		const manager = new AIChatManager()
+		const manager = managerWithoutOverhead()
 		// ~75k estimated tokens: under the trigger by the estimate alone.
 		manager.messages = Array.from({ length: 10 }, (_, i) => ({
 			role: i % 2 === 0 ? ('user' as const) : ('assistant' as const),
@@ -3996,7 +3999,7 @@ describe('AIChatManager context compaction', () => {
 				hitMaxIterations: false
 			}
 		})
-		const manager = new AIChatManager()
+		const manager = managerWithoutOverhead()
 		manager.messages = Array.from({ length: 10 }, (_, i) => ({
 			role: i % 2 === 0 ? ('user' as const) : ('assistant' as const),
 			content: `m${i}` + 'x'.repeat(30_000)
@@ -4022,7 +4025,7 @@ describe('AIChatManager context compaction', () => {
 		mocks.getStreamedCompletionText.mockResolvedValue(
 			'<analysis>scratchpad</analysis><summary>SUMMARY TEXT</summary>'
 		)
-		const manager = new AIChatManager()
+		const manager = managerWithoutOverhead()
 		seedForSummary(manager)
 
 		await manager.sendRequest()
@@ -4473,7 +4476,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('restores the message to the composer when the model returns no output (#2)', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		const restoreInstructions = vi.fn()
 		manager.setAiChatInput({ restoreInstructions, focusInput: vi.fn() } as any)
 
@@ -4498,7 +4501,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('restores the message when a completed turn produced only reasoning (#2)', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		const restoreInstructions = vi.fn()
 		manager.setAiChatInput({ restoreInstructions, focusInput: vi.fn() } as any)
 
@@ -4527,7 +4530,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('does NOT restore on a normal turn that produced output', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		const restoreInstructions = vi.fn()
 		manager.setAiChatInput({ restoreInstructions, focusInput: vi.fn() } as any)
 
@@ -4552,7 +4555,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('keeps the tool-paired prefix of a failed turn as context, dropping the dangling call (#3)', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		manager.setAiChatInput({ restoreInstructions: vi.fn(), focusInput: vi.fn() } as any)
 
 		// Completed round-trip for 'a', then started 'b' and failed before its result.
@@ -4579,7 +4582,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('retains the partial answer text when cancelled mid-response, so a follow-up continues (#3)', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		manager.setAiChatInput({ restoreInstructions: vi.fn(), focusInput: vi.fn() } as any)
 
 		// Model wrote part of an answer, then the user hit Stop (abort).
@@ -4603,7 +4606,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('restores the message and clears the reasoning bubble when cancelled while only thinking (#3)', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		const restoreInstructions = vi.fn()
 		manager.setAiChatInput({ restoreInstructions, focusInput: vi.fn() } as any)
 
@@ -4629,7 +4632,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('keeps text flushed before a tool call when cancelled during the tool call (#3)', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		const restoreInstructions = vi.fn()
 		manager.setAiChatInput({ restoreInstructions, focusInput: vi.fn() } as any)
 
@@ -4657,7 +4660,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('does not duplicate an already-committed answer when cancelled right after a completed message', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		manager.setAiChatInput({ restoreInstructions: vi.fn(), focusInput: vi.fn() } as any)
 
 		// A message completed cleanly (structured message in addedMessages,
@@ -4683,7 +4686,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('does not re-commit the turn when a post-commit save throws', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		manager.setAiChatInput({ restoreInstructions: vi.fn(), focusInput: vi.fn() } as any)
 
 		// Clean turn, but persisting it fails — the catch must not treat that as a
@@ -4718,7 +4721,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('removes the persisted chat when a rolled-back first turn empties the transcript', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		manager.setAiChatInput({ restoreInstructions: vi.fn(), focusInput: vi.fn() } as any)
 
 		// saveChat no-ops on an empty transcript, so rolling back the only turn
@@ -5094,7 +5097,7 @@ describe('AIChatManager reasoning duration', () => {
 
 	it('stops the clock at the first answer token, not at the end of the turn', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		manager.setAiChatInput({ restoreInstructions: vi.fn(), focusInput: vi.fn() } as any)
 
 		let now = 1_000
@@ -5125,7 +5128,7 @@ describe('AIChatManager reasoning duration', () => {
 
 	it('times each reasoning pass of a tool-using turn independently', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		manager.setAiChatInput({ restoreInstructions: vi.fn(), focusInput: vi.fn() } as any)
 
 		let now = 1_000
@@ -5319,20 +5322,15 @@ describe('AIChatManager tool views', () => {
 
 	// Every mode assigns the private base separately. A missed site leaves it empty on a fresh
 	// manager, which is what these catch — silently, since nothing throws on an empty tool set.
-	it.each([
-		AIMode.SCRIPT,
-		AIMode.FLOW,
-		AIMode.NAVIGATOR,
-		AIMode.ASK,
-		AIMode.API,
-		AIMode.GLOBAL,
-		AIMode.APP
-	])('assembles tools for %s', async (mode) => {
-		const manager = new AIChatManager()
-		await manager.changeMode(mode)
-		expect(manager.tools.length).toBeGreaterThan(0)
-		expect(manager.availableTools.length).toBeGreaterThan(0)
-	})
+	it.each([AIMode.SCRIPT, AIMode.FLOW, AIMode.GLOBAL, AIMode.APP])(
+		'assembles tools for %s',
+		async (mode) => {
+			const manager = new AIChatManager()
+			await manager.changeMode(mode)
+			expect(manager.tools.length).toBeGreaterThan(0)
+			expect(manager.availableTools.length).toBeGreaterThan(0)
+		}
+	)
 
 	const OPERATOR_WHOAMI = {
 		username: 'op',

@@ -7,7 +7,6 @@
 	import AddTriggersButton from './AddTriggersButton.svelte'
 	import TriggerLabel from './TriggerLabel.svelte'
 	import DeleteTriggerButton from './DeleteTriggerButton.svelte'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 
 	interface Props {
 		// Props
@@ -41,15 +40,7 @@
 <div class="flex flex-col space-y-2 w-full">
 	<div class="w-full flex justify-start">
 		<AddTriggersButton {onAddDraftTrigger} setDropdownWidthToButtonWidth class="w-full" {isEditor}>
-			<Button
-				aiId="add-trigger"
-				aiNavigation
-				aiDescription="Add a new trigger"
-				unifiedSize="md"
-				nonCaptureEvent
-				variant="accent"
-				startIcon={{ icon: Plus }}
-			>
+			<Button unifiedSize="md" nonCaptureEvent variant="accent" startIcon={{ icon: Plus }}>
 				Add trigger
 			</Button>
 		</AddTriggersButton>
@@ -67,12 +58,6 @@
 							: 'hover:bg-surface-hover'
 					)}
 					onclick={() => onSelect?.(index)}
-					use:triggerableByAI={{
-						id: `trigger-${trigger.id}`,
-						description: `See ${trigger.type} triggers`,
-						callback: () => onSelect?.(index),
-						navigation: true
-					}}
 				>
 					<td class="w-8 text-center py-2 px-2">
 						<div class="relative flex justify-center items-center">

@@ -194,14 +194,8 @@
 				return 'Modify this flow...'
 			case AIMode.APP:
 				return 'Modify this app...'
-			case AIMode.NAVIGATOR:
-				return 'Navigate Windmill UI...'
-			case AIMode.API:
-				return 'Make API calls...'
 			case AIMode.GLOBAL:
 				return globalSuggestion
-			case AIMode.ASK:
-				return 'Ask questions about Windmill...'
 			default:
 				return 'Ask anything'
 		}

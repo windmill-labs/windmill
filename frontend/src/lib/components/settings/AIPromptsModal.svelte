@@ -54,20 +54,14 @@
 		[AIMode.SCRIPT]: 'Enter custom instructions for script generation and editing',
 		[AIMode.FLOW]: 'Enter custom instructions for workflow creation and automation',
 		[AIMode.APP]: 'Enter custom instructions for UI and app development',
-		[AIMode.NAVIGATOR]: 'Enter custom instructions for navigation and guidance',
-		[AIMode.API]: 'Enter custom instructions for API interactions and integrations',
-		[AIMode.GLOBAL]: 'Enter custom instructions for workspace-wide draft assistance',
-		[AIMode.ASK]: 'Enter custom instructions for general questions and assistance'
+		[AIMode.GLOBAL]: 'Enter custom instructions for workspace-wide draft assistance'
 	}
 
 	const modeLabels: Record<AIMode, string> = {
 		[AIMode.SCRIPT]: 'Script Mode',
 		[AIMode.FLOW]: 'Flow Mode',
 		[AIMode.APP]: 'App Mode',
-		[AIMode.NAVIGATOR]: 'Navigator Mode',
-		[AIMode.API]: 'API Mode',
-		[AIMode.GLOBAL]: 'Global Mode',
-		[AIMode.ASK]: 'Ask Mode'
+		[AIMode.GLOBAL]: 'Global Mode'
 	}
 
 	let visibleModes = $derived(modes ?? Object.values(AIMode))

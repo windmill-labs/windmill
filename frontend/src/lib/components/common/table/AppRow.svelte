@@ -158,8 +158,6 @@
 			{#if showEditButton && app.canWrite}
 				<div>
 					<Button
-						aiId={`edit-app-button-${app.summary?.length > 0 ? app.summary : app.path}`}
-						aiDescription={`Edits the app ${app.summary?.length > 0 ? app.summary : app.path}`}
 						variant="subtle"
 						unifiedSize="sm"
 						startIcon={{ icon: Pen }}
@@ -175,8 +173,6 @@
 		</span>
 		<Dropdown
 			size="sm"
-			aiId={`app-row-dropdown-${app.summary?.length > 0 ? app.summary : app.path}`}
-			aiDescription={`Open dropdown for app ${app.summary?.length > 0 ? app.summary : app.path} options`}
 			items={() => {
 				let { draft_only, canWrite, summary, execution_mode, path } = app
 

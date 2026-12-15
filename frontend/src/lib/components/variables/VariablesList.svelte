@@ -424,10 +424,7 @@
 									? {
 											label: 'Add a variable',
 											icon: Plus,
-											onClick: () => variableEditor?.initNew(),
-											aiId: 'variables-empty-add-variable',
-											aiNavigation: true,
-											aiDescription: 'Add variable'
+											onClick: () => variableEditor?.initNew()
 										}
 									: undefined}
 							/>
@@ -717,10 +714,7 @@
 									? {
 											label: 'Add a contextual variable',
 											icon: Plus,
-											onClick: () => contextualVariableEditor?.initNew(),
-											aiId: 'variables-empty-add-contextual-variable',
-											aiNavigation: true,
-											aiDescription: 'Add contextual variable'
+											onClick: () => contextualVariableEditor?.initNew()
 										}
 									: undefined}
 							/>
