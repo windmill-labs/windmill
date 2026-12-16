@@ -338,7 +338,7 @@
 				<div class="flex items-center gap-2">
 					<span class="text-xs font-semibold text-emphasis">Windmill MCP URL</span>
 					<Badge color="blue">Session</Badge>
-					{#if selectedFolders.length > 0}
+					{#if authMethod === 'token' && selectedFolders.length > 0}
 						<Badge color="indigo">{selectedFolders.length} folder scope(s)</Badge>
 					{/if}
 				</div>
@@ -357,6 +357,12 @@
 						Paste the URL above into Claude, ChatGPT, Cursor, or any Streamable HTTP MCP client.
 						You'll be prompted to sign in and confirm your workspace, access level, and optional
 						folder scopes.
+						{#if selectedFolders.length > 0}
+							<strong class="text-primary">
+								Note: OAuth scopes are confirmed during browser sign-in — re-select your folders
+								({selectedFolders.join(', ')}) on the approval screen.
+							</strong>
+						{/if}
 					</span>
 				</div>
 			{:else}

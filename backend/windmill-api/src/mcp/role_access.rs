@@ -65,7 +65,7 @@ pub(super) async fn allows_toolsets(
 ) -> BackendResult<bool> {
     roles::caller_mcp_limit(db, workspace_id, authed)
         .await
-        .map(|s| s.as_ref().map_or(true, |m| m.allow_toolsets))
+        .map(|s| s.as_ref().map_or(true, |m| m.allows_toolsets()))
         .map_err(|e| {
             tracing::error!("reading the MCP toolset access of a role in {workspace_id}: {e:#}");
             ErrorData::internal_error(

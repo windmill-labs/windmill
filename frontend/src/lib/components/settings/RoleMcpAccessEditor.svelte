@@ -68,7 +68,7 @@
 
 	const effective = $derived(setting?.access ?? instanceLimit?.access ?? ROLE)
 	const effectiveAllowToolsets = $derived(
-		setting?.allow_toolsets ?? instanceLimit?.allow_toolsets ?? effective !== 'off'
+		effective !== 'off' && (setting?.allow_toolsets ?? instanceLimit?.allow_toolsets ?? true)
 	)
 	// Unset follows the layer below: the instance's setting, or the role itself.
 	const unset = $derived(inherits ? INHERIT : ROLE)
@@ -331,7 +331,7 @@
 		<div class="shrink-0">
 			<Toggle
 				checked={effectiveAllowToolsets}
-				disabled={disabled || frozen}
+				disabled={disabled || frozen || effective === 'off'}
 				size="sm"
 				on:change={(e) => setAllowToolsets(e.detail)}
 			/>
@@ -371,7 +371,7 @@
 			</div>
 			<Toggle
 				checked={effectiveAllowToolsets}
-				disabled={disabled || frozen}
+				disabled={disabled || frozen || effective === 'off'}
 				size="sm"
 				on:change={(e) => setAllowToolsets(e.detail)}
 			/>
