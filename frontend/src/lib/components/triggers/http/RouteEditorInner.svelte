@@ -169,7 +169,6 @@
 			.then((settings) => (workspaceStorage = settings.large_file_storage ?? undefined))
 			.catch(() => (workspaceStorage = undefined))
 	})
-	const canEditFolder = $derived(can_write && (isWorkspaceAdmin || !is_static_website))
 	const folderWriteAccess = $derived(
 		is_static_website && isWorkspaceAdmin && workspaceStorage && static_asset_config?.s3
 			? nonAdminFolderWriteAccess(
@@ -193,6 +192,7 @@
 			? editRights.roleCanAuthor('trigger')
 			: editRights.canEditItem('trigger', permsPath, permsForWrite)
 	)
+	const canEditFolder = $derived(can_write && (isWorkspaceAdmin || !is_static_website))
 	let extraPerms = $state<Record<string, boolean> | undefined>(undefined)
 	let summary: string | undefined = $state()
 	let routeDescription: string | undefined = $state()
