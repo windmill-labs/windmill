@@ -2810,6 +2810,29 @@ async fn resolve_agent_on_behalf_of(
         windmill_api_auth::composed::validate_operator_agent(value, authed, db, tx, w_id, hub)
             .await?;
     }
+    // Every writer of an agent, who names the runnables its tools start.
+    let old = if created {
+        None
+    } else {
+        sqlx::query_scalar::<_, Option<sqlx::types::Json<serde_json::Value>>>(
+            "SELECT value FROM resource WHERE workspace_id = $1 AND path = $2",
+        )
+        .bind(w_id)
+        .bind(path)
+        .fetch_optional(&mut **tx)
+        .await?
+        .flatten()
+        .map(|v| v.0)
+    };
+    windmill_api_auth::composed::authorize_agent_named_runnables(
+        value,
+        old.as_ref(),
+        authed,
+        db,
+        tx,
+        w_id,
+    )
+    .await?;
     let Some(obj) = value.as_object_mut() else {
         return Ok(());
     };
