@@ -1970,7 +1970,7 @@ describe('AIChatManager queued messages', () => {
 		// the dropped message resolves no images...
 		expect(manager.storedImages(0)).toBeUndefined()
 		// ...while the surviving one still resolves its own
-		expect(manager.storedImages(2)?.[0]?.dataUrl).toBe('data:image/png;base64,NEW')
+		expect(manager.storedImages(3)?.[0]?.dataUrl).toBe('data:image/png;base64,NEW')
 	})
 
 	// Enter with an image but no text must send, not silently discard the image
@@ -3770,8 +3770,21 @@ describe('AIChatManager context compaction', () => {
 		expect(manager.displayMessages.map((m) => ('index' in m ? m.index : undefined))).toEqual([
 			-2,
 			undefined,
+			undefined,
 			0,
 			1
+		])
+		// One line marks where the model's history now starts, however often it compacts.
+		manager.messages = [...manager.messages, { role: 'user', content: 'e' }]
+		manager.displayMessages = [...manager.displayMessages, { role: 'user', content: 'e', index: 2 }]
+		manager.compactOldestMessages(1)
+		expect(manager.displayMessages.map((m) => (m.role === 'event' ? m.kind : m.content))).toEqual([
+			'first',
+			'answer',
+			'second',
+			'third',
+			'dropped',
+			'e'
 		])
 	})
 

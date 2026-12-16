@@ -56,6 +56,7 @@
 	import { getAiChatManager } from './aiChatManagerContext'
 	import ChatTypingIndicator from './ChatTypingIndicator.svelte'
 	import ToolGroupDisplay from './ToolGroupDisplay.svelte'
+	import FailedMessageNotice from './FailedMessageNotice.svelte'
 	import { chatItemKey, createChatItemGrouper } from './toolGroups'
 	import AIChatInput from './AIChatInput.svelte'
 	import {
@@ -843,6 +844,26 @@
 	})
 
 	// The turns sent in another scope than the turn before, with the scope they took.
+	// A failed turn that kept some output shows its failure after its last row, where the
+	// request failed, rather than under the user message above that output. Keyed by that
+	// last row's index, valued by the user message a retry restarts from.
+	const turnFailures = $derived.by(() => {
+		const failures = new Map<number, number>()
+		let failedUser = -1
+		const close = (end: number) => {
+			if (failedUser >= 0 && end > failedUser) failures.set(end, failedUser)
+			failedUser = -1
+		}
+		messages.forEach((m, i) => {
+			if (m.role !== 'user' && m.role !== 'summary') return
+			close(i - 1)
+			if (m.role === 'user' && m.error) failedUser = i
+		})
+		close(messages.length - 1)
+		return failures
+	})
+	const failuresShownBelow = $derived(new Set(turnFailures.values()))
+
 	const scopeChanges = $derived.by(() => {
 		// The whole workspace (`null`) and no folders (`[]`) both have an empty scopeLabel.
 		const changes = new Map<number, string[] | null>()
@@ -1120,7 +1141,10 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 							</p>
 						{/if}
 						{@const hasStickyCopy =
-							stickyUserMessage && message.role === 'user' && message.content.trim() !== ''}
+							stickyUserMessage &&
+							message.role === 'user' &&
+							!message.synthetic &&
+							message.content.trim() !== ''}
 						{#if hasStickyCopy}
 							{@const pinned = pinnedUserIndex === messageIndex}
 							<!-- Keeps its full height (the bubble's one line) inside the turn, so the turn's
@@ -1160,6 +1184,7 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 								{isLast}
 								{inGroup}
 								showAnswerActions={showsAnswerActions[messageIndex]}
+								errorShownBelow={failuresShownBelow.has(messageIndex)}
 							/>
 						</div>
 					{/snippet}
@@ -1187,6 +1212,23 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 										item.index === messages.length - 1,
 										false
 									)}
+								{/if}
+								{@const lastIndex = item.kind === 'group' ? item.entries.at(-1)?.index : item.index}
+								{@const failedUserIndex =
+									lastIndex === undefined ? undefined : turnFailures.get(lastIndex)}
+								{@const failedUser =
+									failedUserIndex === undefined ? undefined : messages[failedUserIndex]}
+								{#if failedUserIndex !== undefined && failedUser?.role === 'user'}
+									<div
+										class={twMerge('mb-4', lastIndex === messages.length - 1 && '-mt-10 mb-12')}
+										data-chat-event="failed"
+									>
+										<FailedMessageNotice
+											errorDetail={failedUser.errorDetail}
+											workspace={chatHost.operatingWorkspace}
+											onRetry={() => chatHost.retryRequest(failedUserIndex)}
+										/>
+									</div>
 								{/if}
 							{/each}
 						</div>
