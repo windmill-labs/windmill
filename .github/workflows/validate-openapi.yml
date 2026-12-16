@@ -23,7 +23,7 @@ jobs:
       # cached across runs and fetched with backoff on a cache miss.
       - name: Cache openapi-generator jar
         id: jar-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v3.5.0
         with:
           path: .openapi-generator
           key: openapi-generator-cli-${{ env.GENERATOR_VERSION }}
