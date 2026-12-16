@@ -194,6 +194,7 @@ import VercelIcon from './VercelIcon.svelte'
 import WebflowIcon from './WebflowIcon.svelte'
 import WhatsappBusinessIcon from './WhatsappBusinessIcon.svelte'
 import WiseIcon from './WiseIcon.svelte'
+import SvixIcon from './SvixIcon.svelte'
 import WooCommerceIcon from './WooCommerceIcon.svelte'
 import WordpressIcon from './WordpressIcon.svelte'
 import XataIcon from './XataIcon.svelte'
@@ -577,6 +578,7 @@ export const APP_TO_ICON_COMPONENT = {
 	webflow: WebflowIcon,
 	whatsapp_business: WhatsappBusinessIcon,
 	wise: WiseIcon,
+	svix: SvixIcon,
 	woocommerce: WooCommerceIcon,
 	wordpress: WordpressIcon,
 	xata: XataIcon,
@@ -928,6 +930,7 @@ export {
 	VercelIcon,
 	WebflowIcon,
 	WiseIcon,
+	SvixIcon,
 	WooCommerceIcon,
 	WordpressIcon,
 	XataIcon,
