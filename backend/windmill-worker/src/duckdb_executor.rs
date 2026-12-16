@@ -984,14 +984,28 @@ async fn inject_workspace_macros(
     }
     let not_loaded: Vec<(&MacroRow, String)> = all
         .iter()
-        .filter_map(|r| windmill_common::assets::macro_not_loaded_reason(&r.name, &r.provider_path, r.publisher_allowed).map(|why| (r, why)))
+        .filter_map(|r| {
+            windmill_common::assets::macro_not_loaded_reason(
+                &r.name,
+                &r.provider_path,
+                r.publisher_allowed,
+            )
+            .map(|why| (r, why))
+        })
         .collect();
     let registry: std::borrow::Cow<[MacroRow]> = if not_loaded.is_empty() {
         std::borrow::Cow::Borrowed(&all[..])
     } else {
         std::borrow::Cow::Owned(
             all.iter()
-                .filter(|r| windmill_common::assets::macro_not_loaded_reason(&r.name, &r.provider_path, r.publisher_allowed).is_none())
+                .filter(|r| {
+                    windmill_common::assets::macro_not_loaded_reason(
+                        &r.name,
+                        &r.provider_path,
+                        r.publisher_allowed,
+                    )
+                    .is_none()
+                })
                 .cloned()
                 .collect(),
         )
@@ -1078,7 +1092,12 @@ async fn inject_workspace_macros(
             let hash = registry
                 .iter()
                 .find(|r| r.provider_path == path)
-                .and_then(|r| r.provider_hash);
+                .and_then(|r| r.provider_hash)
+                .ok_or_else(|| {
+                    Error::ExecutionErr(format!(
+                        "`// use {path}`: no deployed macro library at this path"
+                    ))
+                })?;
             let content = fetch_macro_lib_body(conn, w_id, &path, hash).await?;
             let statements = windmill_parser::duckdb_macros::parse_macro_library(&content)
                 .map_err(|e| {
@@ -1098,30 +1117,19 @@ async fn inject_workspace_macros(
 // Fetch a macro library's deployed body — for its setup statements; the
 // macro definitions themselves come from the registry. Used both for `// use`
 // libs and for the provider of every selected macro. Same server-worker
-// fetch path as custom data tests. `hash` is the version the registry rows were written by;
-// without one (a row no deploy recorded it on) the latest version at `path` is read.
+// fetch path as custom data tests. `hash` is the version the registry rows were written by.
 async fn fetch_macro_lib_body(
     conn: &Connection,
     w_id: &str,
     path: &str,
-    hash: Option<i64>,
+    hash: i64,
 ) -> Result<String> {
-    let Connection::Sql(db) = conn else {
+    if !matches!(conn, Connection::Sql(_)) {
         return Err(Error::ExecutionErr(
             "workspace macros require a server worker (not supported on agent workers in v1)"
                 .to_string(),
         ));
-    };
-    let hash = match hash {
-        Some(h) => h,
-        None => windmill_common::get_latest_script_hash(db, path, w_id)
-            .await?
-            .ok_or_else(|| {
-                Error::ExecutionErr(format!(
-                    "macro library `{path}`: no deployed script found at this path"
-                ))
-            })?,
-    };
+    }
     let content =
         crate::get_script_content_by_hash(&windmill_common::scripts::ScriptHash(hash), w_id, conn)
             .await?;
@@ -1470,8 +1478,7 @@ pub async fn do_duckdb(
         let materialize = if query.contains("materialize") || query.contains("data_test") {
             // Custom-test bodies need a DB read; fetch them first so the codegen
             // itself stays pure/sync.
-            let custom_test_bodies =
-                fetch_custom_test_bodies(query, conn, job).await?;
+            let custom_test_bodies = fetch_custom_test_bodies(query, conn, job).await?;
             // A deployed script, run directly or from a flow, names an untabled target after
             // its own path. An inline flow step's path is `<flow>/<step id>`, which would name
             // one shared table per step id across every flow, so it has to name its table.

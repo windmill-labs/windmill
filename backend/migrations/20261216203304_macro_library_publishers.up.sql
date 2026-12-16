@@ -38,7 +38,8 @@ BEGIN
     FOR ws IN SELECT workspace_id FROM group_ WHERE name = 'wm_macros' LOOP
         backup := 'wm_macros_previous';
         n := 1;
-        WHILE EXISTS (SELECT 1 FROM group_ WHERE workspace_id = ws AND name = backup) LOOP
+        WHILE EXISTS (SELECT 1 FROM group_ WHERE workspace_id = ws AND name = backup)
+              OR EXISTS (SELECT 1 FROM instance_group WHERE name = backup) LOOP
             n := n + 1;
             backup := 'wm_macros_previous_' || n;
         END LOOP;
