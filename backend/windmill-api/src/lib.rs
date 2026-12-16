@@ -807,7 +807,11 @@ pub async fn run_server(
                         .nest("/groups", groups::workspaced_service())
                         .nest("/groups_history", group_history::workspaced_service())
                         .nest("/triggers_history", trigger_history::workspaced_service())
-                        .nest("/inputs", windmill_api_inputs::workspaced_service())
+                        .nest(
+                            "/inputs",
+                            windmill_api_inputs::workspaced_service()
+                                .route("/{job_or_input_id}/args", get(jobs::get_input_or_job_args)),
+                        )
                         .nest("/internal_db", internal_db::workspaced_service())
                         .route("/labels/list", get(list_workspace_labels))
                         .nest("/job_metrics", job_metrics::workspaced_service())
