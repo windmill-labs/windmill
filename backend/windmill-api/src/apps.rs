@@ -7316,8 +7316,12 @@ async fn get_on_behalf_authed_from_app(
     w_id: &str,
     opt_authed: &Option<ApiAuthed>,
     force_allowed_s3_keys: Option<Vec<S3Key>>,
+    file_query: &AppS3FileQuery,
 ) -> Result<(ApiAuthed, Policy)> {
     let is_preview_policy = force_allowed_s3_keys.is_some();
+    // A signed key is readable by whoever holds the link: its signature is validated by the
+    // gate that follows, and app access adds nothing to it. Unsigned keys need the app.
+    let is_signed = cfg!(feature = "private") && file_query.sig.is_some();
     let policy = if let Some(force_allowed_s3_keys) = force_allowed_s3_keys {
         Policy {
             stated_execution_mode: Some(ExecutionMode::Viewer),
@@ -7357,7 +7361,7 @@ async fn get_on_behalf_authed_from_app(
     };
 
     let opt_authed = guest_caller_for_mode(opt_authed.clone(), policy.execution_mode(), path)?;
-    if !is_preview_policy {
+    if !is_preview_policy && !is_signed {
         require_member_app_read_for_files(db, &policy, &opt_authed, path, w_id).await?;
     }
     let (username, permissioned_as, email) =
@@ -7568,9 +7572,15 @@ async fn download_s3_file_from_app(
         None
     };
 
-    let (on_behalf_authed, policy) =
-        get_on_behalf_authed_from_app(&db, &path, &w_id, &opt_authed, force_viewer_allowed_s3_keys)
-            .await?;
+    let (on_behalf_authed, policy) = get_on_behalf_authed_from_app(
+        &db,
+        &path,
+        &w_id,
+        &opt_authed,
+        force_viewer_allowed_s3_keys,
+        &query.file_query,
+    )
+    .await?;
 
     let read_authed = match check_if_allowed_to_access_s3_file_from_app(
         &db,
@@ -7636,7 +7646,7 @@ async fn app_s3_on_behalf_and_provenance(
 ) -> Result<crate::db::OptJobAuthed> {
     check_app_s3_read_scope(opt_authed, path)?;
     let (on_behalf_authed, policy) =
-        get_on_behalf_authed_from_app(db, path, w_id, opt_authed, None).await?;
+        get_on_behalf_authed_from_app(db, path, w_id, opt_authed, None, file_query).await?;
     let read_authed = match check_if_allowed_to_access_s3_file_from_app(
         db, opt_authed, file_query, w_id, path, &policy,
     )
