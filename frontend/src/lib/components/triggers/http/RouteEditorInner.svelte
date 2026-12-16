@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button } from '$lib/components/common'
+	import { Alert, Button } from '$lib/components/common'
 	import {
 		clearPageDrawerAnchor,
 		setPageDrawerAnchor
@@ -13,7 +13,9 @@
 	import {
 		HttpTriggerService,
 		SettingService,
+		WorkspaceService,
 		type AuthenticationMethod,
+		type LargeFileStorage,
 		type HttpTrigger,
 		type NewHttpTrigger,
 		type Retry,
@@ -42,6 +44,8 @@
 	import {
 		HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING,
 		HUB_SCRIPT_ID,
+		nonAdminFolderWriteAccess,
+		STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING,
 		allowedOriginsError,
 		isOriginRestricted,
 		parseAllowedOriginsSetting,
@@ -147,6 +151,34 @@
 		}
 	}
 	loadInstanceDefaultOrigins()
+	// Publishing a static website, or changing the folder it serves, is a workspace admin's
+	// decision; the server refuses it from anyone else.
+	const isWorkspaceAdmin = $derived(!!actingUser?.is_admin || !!actingUser?.is_super_admin)
+	let websitesOnInstanceOrigin = $state<boolean | undefined>(undefined)
+	SettingService.getGlobal({ key: STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING })
+		.then((v) => (websitesOnInstanceOrigin = v === true))
+		.catch(() => (websitesOnInstanceOrigin = undefined))
+	let workspaceStorage = $state<LargeFileStorage | undefined>(undefined)
+	let workspaceStorageLoadedFor: string | undefined = undefined
+	$effect(() => {
+		if (!is_static_website || !isWorkspaceAdmin || !wsId) return
+		if (workspaceStorageLoadedFor === wsId) return
+		const ws = wsId
+		workspaceStorageLoadedFor = ws
+		WorkspaceService.getSettings({ workspace: ws })
+			.then((settings) => (workspaceStorage = settings.large_file_storage ?? undefined))
+			.catch(() => (workspaceStorage = undefined))
+	})
+	const canEditFolder = $derived(can_write && (isWorkspaceAdmin || !is_static_website))
+	const folderWriteAccess = $derived(
+		is_static_website && isWorkspaceAdmin && workspaceStorage && static_asset_config?.s3
+			? nonAdminFolderWriteAccess(
+					workspaceStorage,
+					static_asset_config.storage,
+					static_asset_config.s3
+				)
+			: undefined
+	)
 	let drawerLoading = $state(true)
 	let showLoader = $state(false)
 	let authentication_resource_path = $state('')
@@ -681,7 +713,12 @@
 										label="Static website"
 										value="static_website"
 										{item}
-										disabled={disabled || mode === 'suspended'}
+										disabled={disabled ||
+											mode === 'suspended' ||
+											(!isWorkspaceAdmin && !is_static_website)}
+										tooltip={!isWorkspaceAdmin && !is_static_website
+											? 'Only workspace admins can publish a static website'
+											: undefined}
 									/>
 								{/snippet}
 							</ToggleButtonGroup>
@@ -695,20 +732,44 @@
 										its files will be served under the path above. Use this full path as the base URL
 										of your website to ensure relative imports work correctly.
 									</p>
+									{#if websitesOnInstanceOrigin === false}
+										<Alert type="info" size="xs" title="Served in a sandbox">
+											This instance serves static websites in a sandbox: pages load and run their
+											scripts, but cannot use cookies, local storage or the visitor's Windmill
+											session. A superadmin can change this in the instance settings.
+										</Alert>
+									{:else if websitesOnInstanceOrigin}
+										<Alert type="warning" size="xs" title="Who can change this site">
+											Anyone who can write to this folder can run scripts as the visitors who are
+											signed in to Windmill.
+											{#if folderWriteAccess?.writable}
+												Members who are not admins can write to it now: {folderWriteAccess.reason}.
+												Restrict it in the workspace object storage settings.
+											{:else if folderWriteAccess}
+												Only admins can write to it through Windmill ({folderWriteAccess.reason}),
+												but anyone holding the storage's credentials still can.
+											{/if}
+										</Alert>
+									{/if}
+									{#if !isWorkspaceAdmin}
+										<p class="text-xs text-secondary">
+											Only a workspace admin can change the folder this website serves.
+										</p>
+									{/if}
 								{/if}
 								<div class="flex flex-col gap-4">
 									<div class="flex flex-col w-full gap-1">
-										{#if can_write}
+										{#if canEditFolder}
 											<Toggle
 												class="flex justify-end"
 												bind:checked={s3FileUploadRawMode}
 												size="xs"
 												options={{ left: 'Raw S3 object input' }}
-												disabled={!can_write}
+												disabled={!canEditFolder}
 											/>
 										{/if}
 										{#if s3FileUploadRawMode}
-											{#if can_write}
+											{#if canEditFolder}
 												<JsonEditor
 													bind:editor={s3Editor}
 													code={JSON.stringify(static_asset_config ?? { s3: '' }, null, 2)}
@@ -724,7 +785,7 @@
 											{#key is_static_website}
 												<FileUpload
 													folderOnly={is_static_website}
-													disabled={!can_write}
+													disabled={!canEditFolder}
 													allowMultiple={false}
 													randomFileKey={true}
 													on:addition={(evt) => {
@@ -741,7 +802,7 @@
 												/>
 											{/key}
 										{/if}
-										{#if can_write}
+										{#if canEditFolder}
 											<Button
 												variant="default"
 												size="xs"

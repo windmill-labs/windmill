@@ -100,6 +100,38 @@ enum CorsDecision {
     Unavailable,
 }
 
+/// Whether a static website is served as a page of the instance's own origin, where its
+/// scripts act with the session of whoever opens it. Otherwise it gets the opaque-origin
+/// sandbox a single-file asset always gets. A fork's admin is whoever created it, so a fork
+/// never serves one unsandboxed.
+async fn static_website_on_instance_origin(db: &DB, w_id: &str) -> bool {
+    if !windmill_common::global_settings::STATIC_WEBSITES_ON_INSTANCE_ORIGIN
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return false;
+    }
+    match windmill_common::workspaces::fork_ancestor_chain(db, w_id).await {
+        Ok(chain) => chain.is_empty(),
+        Err(e) => {
+            tracing::warn!("serving static website of {w_id} sandboxed: {e:#}");
+            false
+        }
+    }
+}
+
+/// A browser revalidating a page keeps the headers it stored with it, so the ETag differs
+/// between a sandboxed and an unsandboxed copy of the same object: turning the sandbox on
+/// must not be answered with a 304 that keeps an unsandboxed page alive.
+fn served_etag(e_tag: &str, sandboxed_website: bool) -> String {
+    if !sandboxed_website {
+        return e_tag.to_string();
+    }
+    match e_tag.strip_suffix('"') {
+        Some(head) => format!("{head}-sandboxed\""),
+        None => format!("{e_tag}-sandboxed"),
+    }
+}
+
 /// Whether a route actually serves a static website, rather than merely saying
 /// it does.
 ///
@@ -718,10 +750,24 @@ async fn route_job(
                 Error::internal_err(msg)
             })?;
 
+            let sandboxed = !trigger.is_static_website
+                || !static_website_on_instance_origin(&db, &trigger.workspace_id).await;
             let mut response_headers = http::HeaderMap::new();
+            if sandboxed {
+                response_headers.insert(
+                    "content-security-policy",
+                    "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads"
+                        .parse()
+                        .unwrap(),
+                );
+            }
+            if !matches!(trigger.authentication_method, AuthenticationMethod::None) {
+                response_headers.insert("cache-control", "private, no-cache".parse().unwrap());
+            }
             if let Some(ref e_tag) = s3_object.meta.e_tag {
+                let e_tag = served_etag(e_tag, trigger.is_static_website && sandboxed);
                 if let Some(if_none_match) = headers.get(http::header::IF_NONE_MATCH) {
-                    if if_none_match == e_tag {
+                    if if_none_match == e_tag.as_str() {
                         return Ok::<_, Error>((
                             StatusCode::NOT_MODIFIED,
                             response_headers,
@@ -761,19 +807,6 @@ async fn route_job(
                                 .unwrap_or("inline".parse().unwrap())
                         },
                     ),
-                );
-                // For single-file triggers, sandbox any HTML/SVG so it can't
-                // reach the viewer's session cookie. Allow-scripts/forms/etc.
-                // keep the opaque origin (cookies still blocked) while
-                // preserving JS for legitimate HTML payloads. Static-website
-                // triggers intentionally serve a live web app and cannot be
-                // sandboxed; restrict write access to those buckets at the
-                // workspace level.
-                response_headers.insert(
-                    "content-security-policy",
-                    "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads"
-                        .parse()
-                        .unwrap(),
                 );
             }
 
