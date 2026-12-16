@@ -1167,6 +1167,30 @@ async fn update_username_in_workpsace<'c>(
         .await?;
     }
 
+    sqlx::query(
+        "UPDATE mcp_toolset SET
+            path = CASE WHEN starts_with(path, 'u/' || $2 || '/')
+                THEN 'u/' || $1 || substr(path, char_length($2) + 3) ELSE path END,
+            scripts = ARRAY(SELECT CASE WHEN starts_with(elem, 'u/' || $2 || '/')
+                THEN 'u/' || $1 || substr(elem, char_length($2) + 3) ELSE elem END FROM unnest(scripts) AS elem),
+            flows = ARRAY(SELECT CASE WHEN starts_with(elem, 'u/' || $2 || '/')
+                THEN 'u/' || $1 || substr(elem, char_length($2) + 3) ELSE elem END FROM unnest(flows) AS elem),
+            edited_by = CASE WHEN edited_by = $2 THEN $1 ELSE edited_by END,
+            extra_perms = CASE WHEN extra_perms ? ('u/' || $2)
+                THEN extra_perms - ('u/' || $2) || jsonb_build_object('u/' || $1, extra_perms->('u/' || $2))
+                ELSE extra_perms END
+        WHERE workspace_id = $3
+          AND (starts_with(path, 'u/' || $2 || '/')
+               OR EXISTS (SELECT 1 FROM unnest(scripts) AS s WHERE starts_with(s, 'u/' || $2 || '/'))
+               OR EXISTS (SELECT 1 FROM unnest(flows) AS f WHERE starts_with(f, 'u/' || $2 || '/'))
+               OR edited_by = $2 OR extra_perms ? ('u/' || $2))",
+    )
+    .bind(new_username)
+    .bind(old_username)
+    .bind(w_id)
+    .execute(&mut **tx)
+    .await?;
+
     // ---- run-as principal ----
     // Canonicalised, not `'u/' || name`: an email-shaped username is stored bare, so the
     // prefixed form would miss those rows and leave them naming a user that no longer exists.

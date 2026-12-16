@@ -545,6 +545,14 @@ async fn preview_mcp_toolset_tools(
         return Ok(Json(Vec::new()));
     }
     validate_toolset_patterns(&req.scripts, &req.flows, None)?;
+    // Enforce token scopes on the requested script/flow patterns so a token scoped only to
+    // `mcp_toolsets:*` cannot enumerate arbitrary workspace runnables via preview.
+    for pattern in &req.scripts {
+        check_scopes(&authed, || format!("scripts:read:{pattern}"))?;
+    }
+    for pattern in &req.flows {
+        check_scopes(&authed, || format!("flows:read:{pattern}"))?;
+    }
     let runner = windmill_mcp::server::Runner::new(super::core::WindmillBackend::new(
         db,
         user_db,
