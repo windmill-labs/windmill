@@ -5,6 +5,7 @@ ALTER TABLE macro_definition
     ADD COLUMN provider_hash BIGINT,
     ADD COLUMN publisher_allowed BOOLEAN NOT NULL DEFAULT false;
 
+-- Nothing records a deployer's role at deploy time, so existing rows go by their role now.
 UPDATE macro_definition m
 SET provider_hash = s.hash,
     publisher_allowed = EXISTS (
