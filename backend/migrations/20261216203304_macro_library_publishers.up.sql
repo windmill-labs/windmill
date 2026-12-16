@@ -25,24 +25,47 @@ FROM (
 ) s
 WHERE s.workspace_id = m.workspace_id AND s.path = m.provider_path;
 
--- wm_macros is Windmill's own group from now on. One a member created earlier keeps its members
--- and owners under wm_macros_previous, and wm_macros starts empty with no owner, so only an admin
--- adds publishers.
-INSERT INTO group_ (workspace_id, name, summary, extra_perms)
-SELECT workspace_id, 'wm_macros_previous', summary, extra_perms
-FROM group_ g
-WHERE name = 'wm_macros'
-  AND (extra_perms <> '{}'::jsonb
-       OR EXISTS (SELECT 1 FROM usr_to_group ug WHERE ug.workspace_id = g.workspace_id AND ug.group_ = 'wm_macros'))
-ON CONFLICT DO NOTHING;
+-- wm_macros is Windmill's own group from now on. One that existed before keeps its members,
+-- owners and grants under a new group of an unused name, and wm_macros starts with no member, no
+-- owner and no grant, so only an admin adds publishers and they inherit nothing.
+DO $$
+DECLARE
+    ws TEXT;
+    backup TEXT;
+    n INT;
+    tbl TEXT;
+BEGIN
+    FOR ws IN SELECT workspace_id FROM group_ WHERE name = 'wm_macros' LOOP
+        backup := 'wm_macros_previous';
+        n := 1;
+        WHILE EXISTS (SELECT 1 FROM group_ WHERE workspace_id = ws AND name = backup) LOOP
+            n := n + 1;
+            backup := 'wm_macros_previous_' || n;
+        END LOOP;
 
-INSERT INTO usr_to_group (workspace_id, group_, usr)
-SELECT workspace_id, 'wm_macros_previous', usr
-FROM usr_to_group
-WHERE group_ = 'wm_macros'
-ON CONFLICT DO NOTHING;
+        INSERT INTO group_ (workspace_id, name, summary, extra_perms)
+        SELECT workspace_id, backup, summary, extra_perms
+        FROM group_ WHERE workspace_id = ws AND name = 'wm_macros';
 
-DELETE FROM usr_to_group WHERE group_ = 'wm_macros';
+        UPDATE usr_to_group SET group_ = backup WHERE workspace_id = ws AND group_ = 'wm_macros';
+
+        FOR tbl IN
+            SELECT table_name FROM information_schema.columns
+            WHERE table_schema = current_schema() AND column_name = 'extra_perms'
+              AND data_type = 'jsonb'
+        LOOP
+            EXECUTE format(
+                'UPDATE %I SET extra_perms = (extra_perms - ''g/wm_macros'')
+                     || jsonb_build_object($2, extra_perms -> ''g/wm_macros'')
+                 WHERE workspace_id = $1 AND extra_perms ? ''g/wm_macros''',
+                tbl)
+            USING ws, 'g/' || backup;
+        END LOOP;
+
+        UPDATE folder SET owners = array_replace(owners, 'g/wm_macros', 'g/' || backup)
+        WHERE workspace_id = ws AND 'g/wm_macros' = ANY(owners);
+    END LOOP;
+END $$;
 
 -- Archived workspaces too: unarchiving one keeps the group it finds.
 UPDATE group_ SET extra_perms = '{}'::jsonb,

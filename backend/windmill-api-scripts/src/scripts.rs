@@ -1939,7 +1939,19 @@ async fn create_script_internal<'c>(
             // sync / promotion callbacks — the whole point is that idempotent
             // CLI pushes must not produce phantom commits on the downstream
             // git repository.
+            // An unchanged push by a publisher is what makes a library's unloaded macros load.
+            let loads_macros = skip_if_noop
+                && windmill_common::can_publish_macros(&authed)
+                && sqlx::query_scalar!(
+                    r#"SELECT EXISTS(SELECT 1 FROM macro_definition WHERE workspace_id = $1
+                        AND provider_path = $2 AND NOT publisher_allowed) AS "e!""#,
+                    &w_id,
+                    &ns.path
+                )
+                .fetch_one(&mut *tx)
+                .await?;
             if skip_if_noop
+                && !loads_macros
                 && is_noop_deploy_against_parent(
                     &ns,
                     &ps,
