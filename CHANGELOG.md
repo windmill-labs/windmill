@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.910.1](https://github.com/windmill-labs/windmill/compare/v1.910.0...v1.910.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* let Node CLIs queue lock jobs again ([#13212](https://github.com/windmill-labs/windmill/issues/13212)) ([5f83ae2](https://github.com/windmill-labs/windmill/commit/5f83ae2e727d98b8f789a838d0e792b69cf5e458)), closes [#13211](https://github.com/windmill-labs/windmill/issues/13211)
+
 ## [1.910.0](https://github.com/windmill-labs/windmill/compare/v1.909.0...v1.910.0) (2026-12-15)
 
 
