@@ -287,6 +287,12 @@ pub struct AppWithLastVersion {
     #[sqlx(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<serde_json::Value>,
+    /// The app was not isolated when new apps started running isolated, so its deployer may
+    /// turn isolation on and off.
+    /// Read by `get_app` and `get_app_lite` only; elsewhere it reads as `false`.
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox_optional: bool,
 }
 
 #[derive(Serialize, FromRow)]
@@ -580,11 +586,11 @@ pub struct Policy {
     stated_execution_mode: Option<ExecutionMode>,
     pub s3_inputs: Option<Vec<S3Input>>,
     pub allowed_s3_keys: Option<Vec<S3Key>>,
-    // WIN-2006: publisher opt-in to iframe sandbox isolation (alpha). When true the
-    // app is isolated from each viewer's Windmill session: low-code renders in an
-    // opaque-origin iframe with a scoped embed token, raw renders its bundle in an
-    // opaque iframe. Default/absent means unsandboxed — the app runs same-origin
-    // with the viewer's full session, the pre-isolation behavior.
+    // Sandbox isolation. When true or absent the app is isolated from each viewer's
+    // Windmill session: low-code renders in an opaque-origin iframe with a scoped embed
+    // token, raw renders its bundle in an opaque iframe. Only `false` runs the app
+    // same-origin with the viewer's full session, and only an app with
+    // `app.sandbox_optional` may store it (`require_isolation_unless_optional`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<bool>,
     /// Raw apps: scopes a viewer may mint a token for, so the bundle's
@@ -1426,7 +1432,7 @@ async fn get_app(
             const_format::concatcp!(
             "SELECT app.id, app.path, app.summary, app.versions, app.policy, app.custom_path,
             app.extra_perms, app_version.value,
-            app_version.created_at, app_version.created_by, favorite.path IS NOT NULL as starred, app_version.raw_app, app.labels,
+            app_version.created_at, app_version.created_by, favorite.path IS NOT NULL as starred, app_version.raw_app, app.labels, app.sandbox_optional,
             ", WHOLE_ICON_SQL, " AS icon
             FROM app
             JOIN app_version
@@ -1449,7 +1455,7 @@ async fn get_app(
             const_format::concatcp!(
             "SELECT app.id, app.path, app.summary, app.versions, app.policy, app.custom_path,
             app.extra_perms, app_version.value,
-            app_version.created_at, app_version.created_by, NULL as starred, app_version.raw_app, app.labels,
+            app_version.created_at, app_version.created_by, NULL as starred, app_version.raw_app, app.labels, app.sandbox_optional,
             ", WHOLE_ICON_SQL, " AS icon
             FROM app, app_version
             WHERE app.path = $1 AND app.workspace_id = $2 AND app_version.id = app.versions[array_upper(app.versions, 1)]"
@@ -1498,7 +1504,8 @@ async fn get_app_lite(
     let app_o = sqlx::query_as::<_, AppWithLastVersion>(
         "SELECT app.id, app.path, app.summary, app.versions, app.policy, app.custom_path,
         app.extra_perms, coalesce(app_version_lite.value::json, app_version.value) as value,
-        app_version.created_at, app_version.created_by, NULL as starred, app_version.raw_app, app.labels, app.icon
+        app_version.created_at, app_version.created_by, NULL as starred, app_version.raw_app, app.labels, app.icon,
+        app.sandbox_optional
         FROM app, app_version
         LEFT JOIN app_version_lite ON app_version_lite.id = app_version.id
         WHERE app.path = $1 AND app.workspace_id = $2 AND app_version.id = app.versions[array_upper(app.versions, 1)]",
@@ -3068,7 +3075,9 @@ pub fn parse_embed_policy(policy_str: &str) -> Result<EmbedPolicyView> {
         anonymous_execution: v.get("execution_mode").and_then(|m| m.as_str()) == Some("anonymous"),
         guest_execution: v.get("execution_mode").and_then(|m| m.as_str()) == Some("guest"),
         viewer_execution: v.get("execution_mode").and_then(|m| m.as_str()) == Some("viewer"),
-        sandbox: v.get("sandbox").and_then(|b| b.as_bool()).unwrap_or(false),
+        // Only an explicit `false` renders unsandboxed: the migration that introduced
+        // `app.sandbox_optional` wrote it on every app that was not sandboxed then.
+        sandbox: v.get("sandbox").and_then(|b| b.as_bool()) != Some(false),
         frontend_sdk_scopes: v
             .get("frontend_sdk_scopes")
             .and_then(|s| s.as_array())
@@ -3319,6 +3328,32 @@ async fn store_raw_app_file<'a>(
 pub(crate) enum BuilderAppWrite {
     Deploy,
     Draft,
+}
+
+/// Holds an app to sandbox isolation unless it is marked `app.sandbox_optional`: set by the
+/// migration on every app that was not sandboxed then, and kept by fork, restore and rename.
+/// `sandbox_optional` is read from the stored row, never from the request.
+fn require_isolation_unless_optional(
+    path: &str,
+    policy: &mut Policy,
+    sandbox_optional: bool,
+) -> Result<()> {
+    if sandbox_optional {
+        return Ok(());
+    }
+    if policy.sandbox == Some(false) {
+        return Err(Error::BadRequest(new_apps_run_isolated_message(path)));
+    }
+    policy.sandbox = Some(true);
+    Ok(())
+}
+
+pub(crate) fn new_apps_run_isolated_message(path: &str) -> String {
+    format!(
+        "App {path} runs isolated and cannot turn it off, so `sandbox: false` is not accepted. \
+         Remove it from the policy. A full-code app reaches Windmill through the frontend SDK \
+         token and the scopes it declares; a low-code app through its components."
+    )
 }
 
 /// The half of the builder-app check that needs no DB (see `docs/operator-builder-rights.md`).
@@ -3970,6 +4005,7 @@ async fn create_app_internal<'a>(
     check_scopes(&authed, || format!("apps:write:{}", &app.path))?;
     check_proper_path(&app.path)?;
     validate_frontend_sdk_scopes(&app.policy)?;
+    require_isolation_unless_optional(&app.path, &mut app.policy, false)?;
     let (icon, icon_image) = match icon_columns(app.icon.as_ref())? {
         (icon, IconImage::Set(src)) => (icon, Some(src)),
         (_, IconImage::Stored(_)) => {
@@ -5359,13 +5395,15 @@ async fn update_app_internal<'a>(
             // until this transaction's UPDATE commits, so a policy edit landing
             // between the read and the write cannot be clobbered by this stale
             // snapshot.
-            let deployed = sqlx::query_scalar!(
-                "SELECT policy FROM app WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
+            let deployed_row = sqlx::query!(
+                "SELECT policy, sandbox_optional FROM app WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
                 path,
                 w_id
             )
             .fetch_optional(&mut *tx)
             .await?;
+            let sandbox_optional = deployed_row.as_ref().is_some_and(|r| r.sandbox_optional);
+            let deployed = deployed_row.map(|r| r.policy);
             let deployed_policy = deployed
                 .as_ref()
                 .and_then(|p| serde_json::from_value::<Policy>(p.clone()).ok());
@@ -5386,6 +5424,7 @@ async fn update_app_internal<'a>(
                 npolicy.triggerables = None;
                 npolicy.triggerables_v2 = Some(triggerables);
             }
+            require_isolation_unless_optional(path, &mut npolicy, sandbox_optional)?;
             if let Some(mode) = ns.execution_mode {
                 // A policy write from someone who cannot keep the run-as user rebinds it
                 // to them, so the mode alone must not let them open an app running as
@@ -5414,9 +5453,9 @@ async fn update_app_internal<'a>(
                 }
                 npolicy.set_execution_mode(mode);
                 if composes_only {
-                    // The check below sandboxes an app whose policy leaves `sandbox` unset; a
-                    // mode-only change keeps every other field, so that is left to a deploy.
-                    if npolicy.sandbox != Some(true) {
+                    // A mode-only change keeps every other field, so turning an unsandboxed app
+                    // into a sandboxed one is left to a deploy.
+                    if npolicy.sandbox == Some(false) {
                         return Err(Error::PermissionDenied(format!(
                             "app {path} is not sandboxed: change who can open it by deploying it"
                         )));
@@ -9499,9 +9538,10 @@ mod embed_token_tests {
 
         // Quirky legacy policy: triggerables_v2 entry missing required fields,
         // no execution_mode at all — must still parse, and absent `sandbox`
-        // resolves to the unsandboxed default.
+        // resolves to sandboxed; only an explicit `false` does not.
         let p = parse_embed_policy(r#"{"triggerables_v2": {"x": {}}}"#).unwrap();
-        assert!(!p.sandbox);
+        assert!(p.sandbox);
+        assert!(!parse_embed_policy(r#"{"sandbox": false}"#).unwrap().sandbox);
         assert!(
             !p.anonymous_execution,
             "missing execution_mode must not grant anonymous access"
@@ -9523,7 +9563,10 @@ mod embed_token_tests {
 
 #[cfg(test)]
 mod operator_app_tests {
-    use super::{check_operator_composed_app, AppRunnableKind, BuilderAppWrite, Policy};
+    use super::{
+        check_operator_composed_app, require_isolation_unless_optional, AppRunnableKind,
+        BuilderAppWrite, Policy,
+    };
     use windmill_common::error::Result;
     use windmill_common::worker::to_raw_value;
 
@@ -9547,6 +9590,31 @@ mod operator_app_tests {
     ) -> Result<Vec<(AppRunnableKind, String)>> {
         let value = to_raw_value(&value);
         check_operator_composed_app(BuilderAppWrite::Deploy, true, Some(&value), Some(policy))
+    }
+
+    #[test]
+    fn app_runs_isolated_unless_it_is_marked_optional() {
+        let policy = |sandbox: Option<bool>| {
+            let mut p: Policy = serde_json::from_value(serde_json::json!({})).unwrap();
+            p.sandbox = sandbox;
+            p
+        };
+        // An app created after the rule: isolated whatever the request states, `false` refused.
+        for stated in [None, Some(true)] {
+            let mut p = policy(stated);
+            require_isolation_unless_optional("u/a/x", &mut p, false).unwrap();
+            assert_eq!(p.sandbox, Some(true));
+        }
+        let err = require_isolation_unless_optional("u/a/x", &mut policy(Some(false)), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("runs isolated"), "{err}");
+        // An app marked optional keeps what is stated, off included.
+        for stated in [None, Some(false), Some(true)] {
+            let mut p = policy(stated);
+            require_isolation_unless_optional("u/a/x", &mut p, true).unwrap();
+            assert_eq!(p.sandbox, stated);
+        }
     }
 
     #[test]

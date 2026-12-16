@@ -285,6 +285,47 @@ export function statedIsolation(
   return sandbox === undefined ? undefined : { sandbox, frontendApi: scopes };
 }
 
+export function newAppsRunIsolatedMessage(path: string): string {
+  return `App ${path} runs isolated and cannot turn it off, so \`sandbox: false\` is not accepted. ` +
+    "Remove it from the policy. A full-code app reaches Windmill through the frontend SDK " +
+    "token and the scopes it declares; a low-code app through its components.";
+}
+
+// Same scan as the server's `may_need_main_origin`: a match only means the code may rely on
+// what an isolated render takes away.
+const MAIN_ORIGIN =
+  /document\.cookie|localstorage|sessionstorage|indexeddb|\b(top|parent|opener)\s*\.\s*(location|document|window|postmessage)|window\s*\.\s*(top|parent|opener)\b|\/api\/|customcomponent/i;
+
+/** Refuses `sandbox: false` where the server would, before anything is uploaded: on an app
+ * that does not exist yet, and on one the server holds isolated. Only apps that were not
+ * isolated when new apps started running isolated (`sandbox_optional` on the deployed app)
+ * may turn it off. A new app that states nothing is isolated by the server, which this
+ * says in one line. */
+export function checkIsolationForPush(
+  remotePath: string,
+  policy: Policy | undefined,
+  deployed: { policy?: Policy; sandbox_optional?: boolean } | undefined,
+  value: unknown,
+) {
+  if (policy?.sandbox === false) {
+    // A server that predates the marker sends none: there only an app it already
+    // holds isolated is refused, which is what the marker allows on a new server too.
+    const held = !deployed ||
+      (deployed.sandbox_optional !== true && deployed.policy?.sandbox === true);
+    if (held) {
+      throw new Error(newAppsRunIsolatedMessage(remotePath));
+    }
+  }
+  if (!deployed && policy?.sandbox !== true) {
+    const scan = MAIN_ORIGIN.test(JSON.stringify(value ?? ""))
+      ? " Its code uses the page's cookies, storage, parent window, /api/ or a custom component: check that it works isolated."
+      : "";
+    log.info(
+      colors.yellow(`App ${remotePath} is new in this workspace and runs isolated, as new apps do.${scan}`),
+    );
+  }
+}
+
 /** Whether the deployed policy already has the stated isolation. The file's two
  * keys are kept out of the superset comparison against the deployed app, which
  * could not see a key the file dropped. */
@@ -386,6 +427,12 @@ export async function pushApp(
     executionModeForPush(localApp, deployedPolicy),
     basePolicy(localApp, deployedPolicy, !!preserveFields.preserve_on_behalf_of),
     isolation
+  );
+  checkIsolationForPush(
+    remotePath,
+    localApp.policy as Policy | undefined,
+    app ? { policy: deployedPolicy, sandbox_optional: app.sandbox_optional } : undefined,
+    localApp.value,
   );
 
   // extra_perms goes through /acls/* — strip from the body so a perms-only

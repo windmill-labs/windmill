@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels,\n                icon, icon_image\n         FROM app\n         WHERE workspace_id = $1",
+  "query": "SELECT id, workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels,\n                icon, icon_image, sandbox_optional\n         FROM app\n         WHERE workspace_id = $1",
   "describe": {
     "columns": [
       {
@@ -57,6 +57,11 @@
         "ordinal": 10,
         "name": "icon_image",
         "type_info": "Text"
+      },
+      {
+        "ordinal": 11,
+        "name": "sandbox_optional",
+        "type_info": "Bool"
       }
     ],
     "parameters": {
@@ -75,8 +80,9 @@
       true,
       true,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "f64d356bec41215b6f273c501e38bb2636126f1fc1e8e6bf8d5e4c4dc429bbb0"
+  "hash": "356155868da90d2cb4471635d1fe1eeb54b3bcc3befabe74cb8e9c90c061f3d5"
 }
