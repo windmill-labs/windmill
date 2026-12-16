@@ -528,6 +528,54 @@ fn refused(id: &str, what: &str) -> Error {
     ))
 }
 
+/// The id of the first step, or agent tool, of `value` that names the script or flow at `path`.
+pub fn step_naming(value: &FlowValue, is_flow: bool, path: &str) -> Option<String> {
+    fn in_modules<'a>(
+        modules: impl IntoIterator<Item = &'a FlowModule>,
+        is_flow: bool,
+        path: &str,
+    ) -> Option<String> {
+        modules.into_iter().find_map(|m| {
+            let value = m.get_value().ok()?;
+            in_value(&value, &m.id, is_flow, path)
+        })
+    }
+    fn in_value(value: &FlowModuleValue, id: &str, is_flow: bool, path: &str) -> Option<String> {
+        match value {
+            FlowModuleValue::Script { path: p, .. } if !is_flow && p == path => Some(id.into()),
+            FlowModuleValue::Flow { path: p, .. } if is_flow && p == path => Some(id.into()),
+            FlowModuleValue::ForloopFlow { modules, .. }
+            | FlowModuleValue::WhileloopFlow { modules, .. } => in_modules(modules, is_flow, path),
+            FlowModuleValue::BranchOne { branches, default, .. } => {
+                in_modules(default, is_flow, path).or_else(|| {
+                    branches
+                        .iter()
+                        .find_map(|b| in_modules(&b.modules, is_flow, path))
+                })
+            }
+            FlowModuleValue::BranchAll { branches, .. } => branches
+                .iter()
+                .find_map(|b| in_modules(&b.modules, is_flow, path)),
+            FlowModuleValue::AIAgent { tools, .. } => {
+                tools.iter().find_map(|tool| match &tool.value {
+                    ToolValue::FlowModule(v) => in_value(v, &tool.id, is_flow, path),
+                    _ => None,
+                })
+            }
+            _ => None,
+        }
+    }
+    in_modules(
+        value
+            .modules
+            .iter()
+            .chain(value.preprocessor_module.as_deref())
+            .chain(value.failure_module.as_deref()),
+        is_flow,
+        path,
+    )
+}
+
 fn push_runnable(refs: &mut ComposedFlowRefs, path: &str, is_flow: bool) -> Result<(), Error> {
     if !path.is_empty() {
         let runnable = RunnableRef::from_path(path, is_flow)?;

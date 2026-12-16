@@ -641,6 +641,7 @@ async fn validate_flow(
             value,
             old.as_ref(),
             authed,
+            db,
             user_db,
             w_id,
         )

@@ -2828,6 +2828,7 @@ async fn resolve_agent_on_behalf_of(
         value,
         old.as_ref(),
         authed,
+        db,
         tx,
         w_id,
     )

@@ -11707,6 +11707,7 @@ async fn authorize_preview_named_runnables(
         value,
         old.as_ref(),
         authed,
+        db,
         user_db,
         w_id,
     )

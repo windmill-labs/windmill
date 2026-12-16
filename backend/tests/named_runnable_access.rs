@@ -1,6 +1,6 @@
-//! A runnable named by a job or a definition is held to what its namer could start through the
-//! run API: a job's own identity when its code picks the path while it runs, the author when a
-//! flow or an agent is saved or previewed.
+//! A runnable a job's code picks while it runs is held to what the job's identity could start
+//! through the run API. One a saved or previewed definition names is refused only when its author
+//! cannot read it and it runs as someone else.
 
 use serde_json::{json, Value};
 use sqlx::{Pool, Postgres};
@@ -14,17 +14,24 @@ use windmill_test_utils::*;
 const W_ID: &str = "test-workspace";
 const MEMBER: &str = "SECRET_TOKEN_2";
 
-/// `f/closed` is readable by the admin only, `f/open` by every member.
+/// `f/closed` is readable by the admin only, `f/open` by every member. `f/closed/s` runs as the
+/// admin, `f/closed/plain` as whoever runs it, and `f/closed/f` steps through `f/closed/s`.
 async fn plant(db: &Pool<Postgres>) -> anyhow::Result<()> {
     sqlx::raw_sql(
         r#"INSERT INTO folder (workspace_id, name, display_name, owners, extra_perms) VALUES
              ('test-workspace', 'closed', 'closed', '{u/test-user}', '{"u/test-user": true}'),
              ('test-workspace', 'open', 'open', '{u/test-user}', '{"u/test-user": true, "g/all": false}');
-           INSERT INTO script (workspace_id, created_by, content, schema, summary, description, path, hash, language, lock) VALUES
-             ('test-workspace', 'test-user', 'echo', '{}', '', '', 'f/closed/s', 4101, 'bash', ''),
-             ('test-workspace', 'test-user', 'echo', '{}', '', '', 'f/open/s', 4102, 'bash', '');
+           INSERT INTO script (workspace_id, created_by, content, schema, summary, description, path, hash, language, lock, on_behalf_of) VALUES
+             ('test-workspace', 'test-user', 'echo', '{}', '', '', 'f/closed/s', 4101, 'bash', '', 'u/test-user'),
+             ('test-workspace', 'test-user', 'echo', '{}', '', '', 'f/open/s', 4102, 'bash', '', NULL),
+             ('test-workspace', 'test-user', 'echo', '{}', '', '', 'f/closed/plain', 4103, 'bash', '', NULL);
            INSERT INTO flow (workspace_id, summary, description, path, versions, schema, value, edited_by) VALUES
              ('test-workspace', '', '', 'f/closed/f', '{}', '{}', '{"modules": []}', 'test-user');
+           WITH v AS (
+             INSERT INTO flow_version (workspace_id, path, value, schema, created_by) VALUES ('test-workspace', 'f/closed/f',
+               '{"modules": [{"id": "a", "value": {"type": "script", "path": "f/closed/s", "input_transforms": {}}}]}', '{}', 'test-user')
+             RETURNING id)
+           UPDATE flow SET versions = ARRAY[(SELECT id FROM v)] WHERE path = 'f/closed/f';
            INSERT INTO usr_to_group (workspace_id, group_, usr) VALUES ('test-workspace', 'all', 'test-user-2');"#,
     )
     .execute(db)
@@ -88,7 +95,7 @@ async fn a_job_starts_only_what_its_identity_can_read(db: Pool<Postgres>) -> any
 }
 
 #[sqlx::test(fixtures("base"))]
-async fn a_saved_definition_names_only_what_its_author_can_read(
+async fn a_saved_definition_names_what_runs_as_others_only_if_its_author_can_read_it(
     db: Pool<Postgres>,
 ) -> anyhow::Result<()> {
     initialize_tracing().await;
@@ -133,13 +140,13 @@ async fn a_saved_definition_names_only_what_its_author_can_read(
 
     let cases = [
         (
-            "create, closed script",
+            "create, closed script running as another user",
             format!("{ws}/flows/create"),
             json!({"path": "u/test-user-2/a", "summary": "", "value": flow(vec![step("script", "f/closed/s")])}),
             false,
         ),
         (
-            "create, closed subflow in a loop",
+            "create, closed subflow in a loop stepping through it",
             format!("{ws}/flows/create"),
             json!({"path": "u/test-user-2/b", "summary": "", "value": flow(vec![json!({"id": "l", "value": {
              "type": "forloopflow", "iterator": {"type": "static", "value": [1]}, "skip_failures": false,
@@ -147,23 +154,17 @@ async fn a_saved_definition_names_only_what_its_author_can_read(
             false,
         ),
         (
-            "create, open script",
+            "create, closed script running as the runner",
             format!("{ws}/flows/create"),
-            json!({"path": "u/test-user-2/c", "summary": "", "value": flow(vec![step("script", "f/open/s")])}),
+            json!({"path": "u/test-user-2/c", "summary": "", "value": flow(vec![step("script", "f/closed/plain")])}),
             true,
         ),
         (
-            "create, own path not created yet",
+            "create, open script and paths not created yet",
             format!("{ws}/flows/create"),
-            json!({"path": "u/test-user-2/d", "summary": "", "value": flow(vec![step("script", "u/test-user-2/later"),
-             json!({"id": "b", "value": {"type": "flow", "path": "u/test-user-2/later_flow", "input_transforms": {}}})])}),
+            json!({"path": "u/test-user-2/d", "summary": "", "value": flow(vec![step("script", "f/open/s"),
+             json!({"id": "b", "value": {"type": "script", "path": "f/closed/later", "input_transforms": {}}})])}),
             true,
-        ),
-        (
-            "create, path not created yet in a closed folder",
-            format!("{ws}/flows/create"),
-            json!({"path": "u/test-user-2/e", "summary": "", "value": flow(vec![step("script", "f/closed/later")])}),
-            false,
         ),
         (
             "update, kept closed step",
@@ -172,7 +173,7 @@ async fn a_saved_definition_names_only_what_its_author_can_read(
             true,
         ),
         (
-            "update, added closed step",
+            "update, added closed subflow",
             format!("{ws}/flows/update/u/test-user-2/kept"),
             json!({"path": "u/test-user-2/kept", "summary": "", "value": flow(vec![step("script", "f/closed/s"),
              json!({"id": "b", "value": {"type": "flow", "path": "f/closed/f", "input_transforms": {}}})])}),
@@ -220,7 +221,7 @@ async fn a_saved_definition_names_only_what_its_author_can_read(
             assert!((200..300).contains(&status), "{case}: {status} {text}");
         } else {
             assert!(
-                status == 403 && text.contains("is not readable by you"),
+                status == 403 && text.contains("as another user and is not readable by you"),
                 "{case}: {status} {text}"
             );
         }

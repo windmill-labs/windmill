@@ -19,7 +19,7 @@ use std::str::FromStr;
 use windmill_api_auth::{
     build_scope_path_predicate, check_run_scopes, check_scopes,
     composed::{
-        check_builder_can_name_hub, check_new_hub_paths, require_runnables_readable,
+        check_builder_can_name_hub, check_new_hub_paths, require_named_runnables_run_as_runner,
         resolve_hub_naming,
     },
     maybe_refresh_folders, require_super_admin, ApiAuthed,
@@ -292,9 +292,9 @@ fn handler_runnables(handlers: [Option<&str>; 3]) -> Vec<RunnableRef> {
         .collect()
 }
 
-/// A handler runs as its own runnable's identity, whoever saves the schedule, so naming one is
-/// held to reading it, as `jobs/run` is. A handler kept from `old` is not checked again.
-async fn require_handlers_readable(
+/// A handler kept from `old` is not checked again.
+async fn authorize_new_handlers(
+    db: &DB,
     tx: &mut Transaction<'_, Postgres>,
     authed: &ApiAuthed,
     w_id: &str,
@@ -309,14 +309,10 @@ async fn require_handlers_readable(
         .filter(|r| !r.path().starts_with("hub/") && !old.contains(r))
         .map(|r| (r.is_flow(), r.path().to_string()))
         .collect();
-    require_runnables_readable(tx, authed, w_id, &named, &[])
-        .await
-        .map_err(|e| match e {
-            Error::PermissionDenied(msg) => {
-                Error::PermissionDenied(format!("Schedule handler: {msg}"))
-            }
-            e => e,
-        })
+    require_named_runnables_run_as_runner(db, tx, authed, w_id, &named, &[], &|_, _| {
+        Some("Schedule handler: ".to_string())
+    })
+    .await
 }
 
 async fn create_schedule(
@@ -434,7 +430,8 @@ async fn create_schedule(
 
     let mut tx: Transaction<'_, Postgres> = user_db.begin(&authed).await?;
 
-    require_handlers_readable(
+    authorize_new_handlers(
+        &db,
         &mut tx,
         &authed,
         &w_id,
@@ -711,7 +708,7 @@ async fn edit_schedule(
             .map(|f| before.as_ref().and_then(|b| b.get(f)?.as_str())),
     );
     check_new_hub_paths(&hub, &new_handlers, &old_handlers)?;
-    require_handlers_readable(&mut tx, &authed, &w_id, &new_handlers, &old_handlers).await?;
+    authorize_new_handlers(&db, &mut tx, &authed, &w_id, &new_handlers, &old_handlers).await?;
     // The edit sets the stored target's args, so its run scope is checked as on create.
     let target = before.as_ref().and_then(|b| {
         RunnableRef::from_path(
