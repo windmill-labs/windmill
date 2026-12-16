@@ -999,7 +999,7 @@
 						{/if}
 
 						<div class="flex flex-col gap-0.5 mb-1">
-							{#if script.language === 'duckdb' && script.path && !script.archived}
+							{#if workspace && script.language === 'duckdb' && script.path && !script.archived}
 								<MacrosNotLoadedAlert {workspace} path={script.path} content={script.content} />
 							{/if}
 							{#if script.lock_error_logs || topHash || script.archived || script.deleted}
