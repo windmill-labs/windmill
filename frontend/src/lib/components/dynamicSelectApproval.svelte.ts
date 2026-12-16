@@ -2,7 +2,7 @@ import { untrack } from 'svelte'
 import { JobService, type GetDynamicSelectApprovalResponse, type RunnableKind } from '$lib/gen'
 
 // One approval covers every dynamic select input of a runnable, so the inputs of one runnable on a
-// page share it: one read per approval epoch, one prompt (shown by the first input mounted), and
+// page share it: one read per approval epoch, one prompt (the form's banner, or else the first input), and
 // approving through it moves the epoch, so every input reads its approval again.
 let epochs = $state<Record<string, number>>({})
 let prompters = $state<Record<string, string[]>>({})
@@ -37,10 +37,14 @@ export function readApproval(
 	return read
 }
 
-/** Registers an input that may show the prompt; returns its unregistration. */
-export function registerPrompter(key: string, input: string): () => void {
+/** Registers a place that may show the prompt, `first` for a form's banner; returns its
+ * unregistration. */
+export function registerPrompter(key: string, input: string, first = false): () => void {
 	// Called from an effect, which must not depend on the list it writes.
-	untrack(() => (prompters[key] = [...(prompters[key] ?? []), input]))
+	untrack(() => {
+		const others = prompters[key] ?? []
+		prompters[key] = first ? [input, ...others] : [...others, input]
+	})
 	return () => untrack(() => (prompters[key] = (prompters[key] ?? []).filter((x) => x !== input)))
 }
 

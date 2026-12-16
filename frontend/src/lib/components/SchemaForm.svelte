@@ -13,6 +13,7 @@
 	import ToggleButton from './common/toggleButton-v2/ToggleButton.svelte'
 	import { getResourceTypes } from './resourceTypesStore'
 	import ArgInput from './ArgInput.svelte'
+	import DynamicSelectApprovalPrompt from './DynamicSelectApprovalPrompt.svelte'
 	import { createEventDispatcher, untrack } from 'svelte'
 	import { deepEqual } from 'fast-equals'
 	import {
@@ -296,8 +297,17 @@
 		// A field that left the schema keeps its last check here; it must not block validity.
 		isValid = keys.every((k) => !(k in inputCheck) || !!inputCheck[k])
 	})
+
+	let hasDynamicSelect = $derived(
+		Object.values(schema?.properties ?? {}).some((p: any) =>
+			/^dyn(multi)?select-/.test(p?.format ?? '')
+		)
+	)
 </script>
 
+{#if helperScript && hasDynamicSelect && !nestedParent}
+	<DynamicSelectApprovalPrompt {helperScript} {workspace} banner />
+{/if}
 {#if showReset}
 	<div class="flex flex-row-reverse w-full">
 		<Button size="xs" color="light" on:click={() => setDefaults()}>

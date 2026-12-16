@@ -27,19 +27,14 @@
 	import { untrack } from 'svelte'
 	import { getHelperEntrypointArgs } from '$lib/infer'
 	import { resource } from 'runed'
-	import { JobService } from '$lib/gen'
 	import { workspaceStore } from '$lib/stores'
-	import { Button } from './common'
-	import HighlightCode from './HighlightCode.svelte'
 	import {
 		approvalEpoch,
 		approvalKey as toApprovalKey,
 		bumpApprovalEpoch,
-		isPrompter,
-		readApproval,
-		registerPrompter
+		readApproval
 	} from './dynamicSelectApproval.svelte'
-	import { randomUUID } from '$lib/utils/uuid'
+	import DynamicSelectApprovalPrompt from './DynamicSelectApprovalPrompt.svelte'
 
 	interface Props {
 		value?: any
@@ -112,15 +107,23 @@
 				},
 				cancel: () => reject(),
 				doneError({ id, error }) {
-					reject(error)
+					const failed = error as { status?: number; body?: unknown } | undefined
+					// Deployed again since the page read its approval: read it again, which brings the
+					// prompt back with the new code.
+					if (approvalKey && (failed?.status === 428 || failed?.status === 409)) {
+						bumpApprovalEpoch(approvalKey)
+					}
+					reject(failed?.body ?? error?.message ?? error)
 				}
 			}
-			resultJobLoader?.runDynamicInputScript(
-				entrypoint,
-				helperScript!,
-				{ ...otherArgs, filterText, _ENTRYPOINT_OVERRIDE: entrypoint },
-				cb
-			)
+			resultJobLoader
+				?.runDynamicInputScript(
+					entrypoint,
+					helperScript!,
+					{ ...otherArgs, filterText, _ENTRYPOINT_OVERRIDE: entrypoint },
+					cb
+				)
+				.catch(() => {})
 		})
 	}
 
@@ -154,39 +157,8 @@
 				? readApproval(key, epoch, workspace, runnableKind, path)
 				: undefined
 	)
-	const inputId = randomUUID()
-	$effect(() => {
-		if (approvalKey) return registerPrompter(approvalKey, inputId)
-	})
-	let prompter = $derived(approvalKey ? isPrompter(approvalKey, inputId) : false)
 	let approved = $derived(deployed ? approval.current?.approved === true : true)
 	let canLoad = $derived(deployed ? approved : open || openedOnce)
-
-	let showCode = $state(false)
-	let approving = $state(false)
-	let approveError = $state<string | undefined>(undefined)
-	async function approve() {
-		const current = approval.current
-		const key = approvalKey
-		if (!deployed || !current || !key) return
-		approving = true
-		approveError = undefined
-		try {
-			await JobService.approveDynamicSelect({
-				workspace: helperWorkspace,
-				requestBody: {
-					path: deployed.path,
-					runnable_kind: deployed.runnable_kind,
-					version: current.version
-				}
-			})
-		} catch (e: any) {
-			approveError = e?.body ?? String(e)
-		} finally {
-			approving = false
-			bumpApprovalEpoch(key)
-		}
-	}
 
 	$effect(() => {
 		if (_items.value && value !== undefined && isSelect) {
@@ -291,41 +263,8 @@
 				Unsupported dynamic input type: {inputType}
 			</div>
 		{/if}
-		{#if deployed && approval.current && !approved && !prompter}
-			<span class="text-2xs text-secondary mt-1">Loads once the first input above is approved.</span>
-		{:else if deployed && approval.current && !approved}
-			<div class="flex flex-col gap-1 mt-1">
-				<div class="flex flex-wrap items-center gap-2">
-					<span class="text-2xs text-secondary">
-						The options of this form come from code by {approval.current.author}, which runs as
-						you. Approve this version to load them.
-					</span>
-					<Button variant="subtle" unifiedSize="xs" onclick={() => (showCode = !showCode)}>
-						{showCode ? 'Hide code' : 'View code'}
-					</Button>
-					<Button variant="accent" unifiedSize="xs" loading={approving} onclick={approve}>
-						Approve and load
-					</Button>
-				</div>
-				{#if showCode}
-					<div class="max-h-80 overflow-auto rounded-md border border-light">
-						<HighlightCode
-							language={approval.current.language}
-							code={approval.current.code}
-							className="p-2"
-						/>
-					</div>
-				{/if}
-				{#if approveError}
-					<div class="text-red-400 text-2xs">{approveError}</div>
-				{/if}
-			</div>
-		{:else if deployed && approval.error}
-			<div class="text-red-400 text-2xs">
-				error: <Tooltip>{approval.error.message}</Tooltip>
-			</div>
-		{/if}
-		{#if _items.error}
+		<DynamicSelectApprovalPrompt {helperScript} {workspace} />
+		{#if _items.error && approved}
 			<div class="text-red-400 text-2xs">
 				error: <Tooltip>{_items.error}</Tooltip>
 			</div>

@@ -11891,6 +11891,8 @@ async fn deployed_helper(
     w_id: &str,
     path: &str,
     runnable_kind: &RunnableKind,
+    // A script's code is only shown for review; its run takes the code by hash.
+    with_script_code: bool,
 ) -> error::Result<DeployedHelper> {
     match runnable_kind {
         RunnableKind::Script => {
@@ -11903,13 +11905,17 @@ async fn deployed_helper(
                 &path,
             )
             .await?;
-            let code = sqlx::query_scalar!(
-                "SELECT content FROM script WHERE hash = $1 AND workspace_id = $2",
-                info.hash,
-                w_id
-            )
-            .fetch_one(db)
-            .await?;
+            let code = if with_script_code {
+                sqlx::query_scalar!(
+                    "SELECT content FROM script WHERE hash = $1 AND workspace_id = $2",
+                    info.hash,
+                    w_id
+                )
+                .fetch_one(db)
+                .await?
+            } else {
+                String::new()
+            };
             Ok(DeployedHelper {
                 version: info.hash,
                 author: info.created_by,
@@ -12018,7 +12024,8 @@ async fn get_dynamic_select_approval(
             code: String::new(),
         }));
     }
-    let helper = deployed_helper(&authed, &db, &user_db, &w_id, &q.path, &q.runnable_kind).await?;
+    let helper =
+        deployed_helper(&authed, &db, &user_db, &w_id, &q.path, &q.runnable_kind, true).await?;
     let approved = helper_approved(&db, &authed, &w_id, &q.path, &q.runnable_kind, &helper).await?;
     Ok(Json(DynamicSelectApproval {
         approved,
@@ -12047,7 +12054,8 @@ async fn approve_dynamic_select(
     check_role_can_run(&db, &w_id, &authed).await?;
     check_runnable_scope(&authed, &req.path, &req.runnable_kind)?;
     let helper =
-        deployed_helper(&authed, &db, &user_db, &w_id, &req.path, &req.runnable_kind).await?;
+        deployed_helper(&authed, &db, &user_db, &w_id, &req.path, &req.runnable_kind, false)
+            .await?;
     if req.version.parse::<i64>().ok() != Some(helper.version) {
         return Err(Error::Generic(
             StatusCode::CONFLICT,
@@ -12112,7 +12120,8 @@ async fn run_dynamic_select(
             check_runnable_scope(&authed, path, runnable_kind)?;
             if !is_hub_script(path, runnable_kind) {
                 let helper =
-                    deployed_helper(&authed, &db, &user_db, &w_id, path, runnable_kind).await?;
+                    deployed_helper(&authed, &db, &user_db, &w_id, path, runnable_kind, false)
+                        .await?;
                 if !helper_approved(&db, &authed, &w_id, path, runnable_kind, &helper).await? {
                     return Err(Error::Generic(
                         StatusCode::PRECONDITION_REQUIRED,
