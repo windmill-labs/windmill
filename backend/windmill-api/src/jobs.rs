@@ -6801,7 +6801,10 @@ async fn resume_suspended_job_internal(
     .unwrap_or(false);
 
     if exists {
-        return Err(anyhow::anyhow!("resume request already sent").into());
+        return Err(Error::Generic(
+            StatusCode::CONFLICT,
+            "resume request already sent".to_string(),
+        ));
     }
 
     let approver_value = if authed.as_ref().is_none()
@@ -6941,11 +6944,12 @@ async fn verify_suspended_secret(
         job_id,
         resume_id,
         approver.approver.as_deref(),
-        &hex::decode(secret)?,
+        &hex::decode(secret)
+            .map_err(|_| Error::BadRequest("Invalid signature: not a hex string".to_string()))?,
     )
     .await?;
     if !valid {
-        return Err(anyhow::anyhow!("Invalid signature").into());
+        return Err(Error::NotAuthorized("Invalid signature".to_string()));
     }
     Ok(())
 }
