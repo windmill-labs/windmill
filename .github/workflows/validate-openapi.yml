@@ -4,31 +4,44 @@ on:
   push:
     paths:
       - 'backend/windmill-api/openapi*'
+      - '.github/workflows/validate-openapi.yml'
   pull_request:
     paths:
       - 'backend/windmill-api/openapi*'
+      - '.github/workflows/validate-openapi.yml'
 jobs:
   validate:
     runs-on: ubuntu-latest
+    env:
+      GENERATOR_VERSION: 7.28.0
+      GENERATOR_JAR: ${{ github.workspace }}/.openapi-generator/openapi-generator-cli.jar
     steps:
       - name: Checkout code
         uses: actions/checkout@v4.4.0
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v7.1.0
+      # Maven Central rate-limits shared runner IPs (HTTP 429), so the jar is
+      # cached across runs and fetched with backoff on a cache miss.
+      - name: Cache openapi-generator jar
+        id: jar-cache
+        uses: actions/cache@v3.5.0
         with:
-          node-version: '20'
+          path: .openapi-generator
+          key: openapi-generator-cli-${{ env.GENERATOR_VERSION }}
 
-      - name: Install openapi-generator-cli
-        run: npm install @openapitools/openapi-generator-cli -g
+      - name: Download openapi-generator jar
+        if: steps.jar-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$(dirname "$GENERATOR_JAR")"
+          curl -fsSL --retry 8 --retry-all-errors --retry-delay 15 --retry-max-time 300 \
+            -o "$GENERATOR_JAR" \
+            "https://repo1.maven.org/maven2/org/openapitools/openapi-generator-cli/${GENERATOR_VERSION}/openapi-generator-cli-${GENERATOR_VERSION}.jar"
 
       - name: Validate openapi.yaml
-        run: npx @openapitools/openapi-generator-cli validate -i backend/windmill-api/openapi.yaml
+        run: java -jar "$GENERATOR_JAR" validate -i backend/windmill-api/openapi.yaml
 
       - name: Validate openapi-deref.json
-        run: npx @openapitools/openapi-generator-cli validate -i backend/windmill-api/openapi-deref.json
+        run: java -jar "$GENERATOR_JAR" validate -i backend/windmill-api/openapi-deref.json
 
       # Does not work well with dereferenced yaml
       # - name: Validate openapi-deref.yaml
-      #   run: npx @openapitools/openapi-generator-cli validate -i backend/windmill-api/openapi-deref.yaml
-
+      #   run: java -jar "$GENERATOR_JAR" validate -i backend/windmill-api/openapi-deref.yaml
