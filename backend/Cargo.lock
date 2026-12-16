@@ -16223,6 +16223,7 @@ dependencies = [
  "chrono",
  "globset",
  "lazy_static",
+ "quick_cache",
  "regex",
  "serde",
  "serde_json",

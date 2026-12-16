@@ -1,17 +1,17 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT DISTINCT ON (path) path AS \"path!\", hash AS \"hash!\",\n                language AS \"language!: ScriptLang\", content AS \"content!\",\n                schema AS \"schema?\", modules AS \"modules?\", on_behalf_of AS \"on_behalf_of?\"\n            FROM script\n            WHERE workspace_id = $1 AND path = ANY($2) AND deleted = false\n            ORDER BY path, (lock IS NOT NULL AND lock_error_logs IS NULL) DESC, created_at DESC",
+  "query": "SELECT hash AS \"hash!\", path AS \"path!\", language AS \"language!: ScriptLang\",\n                content AS \"content!\", schema AS \"schema?\", modules AS \"modules?\"\n            FROM script\n            WHERE workspace_id = $1 AND hash = ANY($2)",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "path!",
-        "type_info": "Varchar"
+        "name": "hash!",
+        "type_info": "Int8"
       },
       {
         "ordinal": 1,
-        "name": "hash!",
-        "type_info": "Int8"
+        "name": "path!",
+        "type_info": "Varchar"
       },
       {
         "ordinal": 2,
@@ -65,17 +65,12 @@
         "ordinal": 5,
         "name": "modules?",
         "type_info": "Jsonb"
-      },
-      {
-        "ordinal": 6,
-        "name": "on_behalf_of?",
-        "type_info": "Varchar"
       }
     ],
     "parameters": {
       "Left": [
         "Text",
-        "TextArray"
+        "Int8Array"
       ]
     },
     "nullable": [
@@ -84,9 +79,8 @@
       false,
       false,
       true,
-      true,
       true
     ]
   },
-  "hash": "47ff60ebf7524c590818a7f61874966fde6268fe108fdfa6ee6703e804b4e799"
+  "hash": "33dbbdba334a099de5e915b296b4f3c1e58c978cf9acaea97a19f3767cb71481"
 }

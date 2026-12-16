@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT path AS \"path!\", hash AS \"hash!\", on_behalf_of AS \"on_behalf_of?\"\n            FROM script\n            WHERE workspace_id = $1 AND hash = ANY($2) AND deleted = false",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "path!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "hash!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "on_behalf_of?",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "cdb6896bac58b879c79b6633fde6ead30901f9c58e8bca9f97521f73ff842485"
+}

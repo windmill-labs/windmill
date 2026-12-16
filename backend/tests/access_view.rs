@@ -135,11 +135,19 @@ async fn test_browse_items_kind_and_blocked(db: Pool<Postgres>) -> anyhow::Resul
 }
 
 async fn reads(port: u16, body: serde_json::Value) -> anyhow::Result<(u16, serde_json::Value)> {
+    reads_as(port, "READS_TOKEN", body).await
+}
+
+async fn reads_as(
+    port: u16,
+    token: &str,
+    body: serde_json::Value,
+) -> anyhow::Result<(u16, serde_json::Value)> {
     let resp = reqwest::Client::new()
         .post(format!(
             "http://localhost:{port}/api/w/test-workspace/access/reads"
         ))
-        .header("Authorization", "Bearer READS_TOKEN")
+        .header("Authorization", format!("Bearer {token}"))
         .json(&body)
         .send()
         .await?;
@@ -255,5 +263,60 @@ async fn test_access_reads_app(db: Pool<Postgres>) -> anyhow::Result<()> {
             "errors": [],
         })
     );
+    Ok(())
+}
+
+/// The check reads each performer's grants in their own session: `run_by` for an item that
+/// runs as its caller, a step's account for that step. A member may check only themselves.
+#[sqlx::test(fixtures("base", "access_reads"))]
+async fn test_access_reads_check(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let request = json!({
+        "kind": "script",
+        "path": "u/test-user-2/checked",
+        "source": {"language": "bun", "content": "import * as wmill from 'windmill-client'
+await wmill.setVariable('u/test-user-2/own_var', 'x')
+await wmill.getVariable('u/test-user/shared_var')
+await wmill.setVariable('u/test-user/shared_var', 'y')
+await wmill.getVariable('u/test-user/secret_var')
+await wmill.runScriptByPath('u/test-user-2/bot')"},
+        "check": {"run_by": "u/test-user-2"},
+    });
+    let root = json!({"type": "root"});
+    let source = json!(["u/test-user-2/checked"]);
+    let by_member = |path: &str, access: &str, held: bool| {
+        json!({"kind": "variable", "path": path, "access": access, "reader": root,
+               "sources": source, "performer": "u/test-user-2", "held": held})
+    };
+    let mut expected = json!([
+        // The step's account, which test-user-2 may not check.
+        {"kind": "variable", "path": "u/test-user-2/bot_token", "access": "read",
+         "reader": {"type": "account", "principal": "u/test-user"},
+         "sources": ["u/test-user-2/bot"], "performer": "u/test-user"},
+        by_member("u/test-user-2/own_var", "write", true),
+        by_member("u/test-user/secret_var", "read", false),
+        by_member("u/test-user/shared_var", "read", true),
+        // Shared read-only.
+        by_member("u/test-user/shared_var", "write", false),
+        {"kind": "script", "path": "u/test-user-2/bot", "access": "run", "reader": root,
+         "sources": source, "performer": "u/test-user-2", "held": true},
+    ]);
+
+    let (status, member) = reads(port, request.clone()).await?;
+    assert_eq!(status, 200, "{member}");
+    assert_eq!(member["references"], expected);
+    assert_eq!(
+        member["errors"],
+        json!(["u/test-user: what they hold was not checked: Permission denied: only workspace admins can view the access of another member or of a group you are not in"])
+    );
+
+    // An admin may check the account, which holds every item there is as an admin.
+    let (status, admin) = reads_as(port, "SECRET_TOKEN", request).await?;
+    assert_eq!(status, 200, "{admin}");
+    expected[0]["held"] = json!(true);
+    assert_eq!(admin["references"], expected);
+    assert_eq!(admin["errors"], json!([]));
     Ok(())
 }

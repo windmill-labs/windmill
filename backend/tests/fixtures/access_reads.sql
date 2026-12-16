@@ -21,6 +21,14 @@ export async function main(input: object) { return await wmill.getVariable("u/te
     ('test-workspace', 4, 'u/test-user/private', 'export async function main() {}',
      'bun', 'test-user', now(), '{}', '', '', '', false, NULL);
 
+-- What the check finds each performer holds: test-user-2 owns one, reads one, and cannot see the
+-- third.
+INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms) VALUES
+    ('test-workspace', 'u/test-user-2/own_var', 'x', false, '', '{}'),
+    ('test-workspace', 'u/test-user-2/bot_token', 'x', false, '', '{}'),
+    ('test-workspace', 'u/test-user/shared_var', 'x', false, '', '{"u/test-user-2": false}'),
+    ('test-workspace', 'u/test-user/secret_var', 'x', false, '', '{}');
+
 INSERT INTO resource (workspace_id, path, value, resource_type, extra_perms, created_by) VALUES
     ('test-workspace', 'u/test-user-2/bot_input', '{"password": "$var:u/test-user-2/linked"}',
      'object', '{}', 'test-user-2');

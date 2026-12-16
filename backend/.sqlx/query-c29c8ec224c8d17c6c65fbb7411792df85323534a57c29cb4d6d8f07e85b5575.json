@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT policy AS \"policy!\", versions[array_upper(versions, 1)] AS \"version?\"\n                FROM app\n                WHERE workspace_id = $1 AND path = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "policy!",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 1,
+        "name": "version?",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "c29c8ec224c8d17c6c65fbb7411792df85323534a57c29cb4d6d8f07e85b5575"
+}

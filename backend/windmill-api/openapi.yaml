@@ -39786,6 +39786,18 @@ components:
           type: string
         source:
           $ref: "#/components/schemas/AccessReadsSource"
+        check:
+          description: >-
+            also check whether whoever performs each read holds the access it takes, as
+            `performer` and `held` on each reference. A performer whose access the caller may
+            not view is named under `errors` and their reads carry no `held`.
+          type: object
+          properties:
+            run_by:
+              description: >-
+                `u/<user>` or `g/<group>`: who runs the item when it runs as its caller, and who
+                opens the app
+              type: string
       required: [kind]
 
     AccessReadsSource:
@@ -39876,6 +39888,14 @@ components:
           type: array
           items:
             type: string
+        performer:
+          description: >-
+            with `check`, the principal who performs the read: the account, or `check.run_by`
+            for a read by the caller or the viewer. Missing when none is named.
+          type: string
+        held:
+          description: with `check`, whether `performer` holds the access. Missing when not checked.
+          type: boolean
       required: [kind, path, access, reader, sources]
 
     AccessOtherAsset:

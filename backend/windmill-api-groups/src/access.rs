@@ -8,6 +8,8 @@
 
 //! What a workspace member or group can reach, and why.
 
+use std::collections::HashMap;
+
 use axum::{
     extract::{DefaultBodyLimit, Extension, Path, Query},
     routing::{get, post},
@@ -146,14 +148,22 @@ fn kind_column(kind: &str, table: &str) -> String {
     }
 }
 
-fn items_query() -> String {
+/// Every item the session's principal can read or, with `only`, the items of those kinds at the
+/// paths bound to `$2`.
+fn items_query(only: Option<&[&str]>) -> String {
+    let paths = if only.is_some() {
+        " AND path = ANY($2)"
+    } else {
+        ""
+    };
     let union = ITEM_TABLES
         .iter()
+        .filter(|(kind, ..)| only.map_or(true, |kinds| kinds.contains(kind)))
         .map(|(kind, table, filter)| {
             let kind = kind_column(kind, table);
             format!(
                 "SELECT {kind} AS kind, path::text AS path, extra_perms FROM {table} \
-                 WHERE workspace_id = $1 {filter}"
+                 WHERE workspace_id = $1 {filter}{paths}"
             )
         })
         .collect::<Vec<_>>()
@@ -214,8 +224,35 @@ impl From<ItemRow> for ItemAccess {
     }
 }
 
+/// Which of `paths` the principal of `target` can read, of the given kinds, by `(kind, path)`:
+/// true where it can also write. Read in `target`'s own RLS session, as `/access/get` reads.
+pub(crate) async fn held_items(
+    user_db: UserDB,
+    target: &windmill_common::db::Authed,
+    w_id: &str,
+    kinds: &[&str],
+    paths: &[String],
+) -> Result<HashMap<(String, String), bool>> {
+    let mut tx = user_db.begin(target).await?;
+    let rows = sqlx::query_as::<_, ItemRow>(&items_query(Some(kinds)))
+        .bind(w_id)
+        .bind(paths)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let mut held = HashMap::new();
+    for row in rows {
+        let item = ItemAccess::from(row);
+        *held.entry((item.kind, item.path)).or_insert(false) |= item.write;
+    }
+    Ok(held)
+}
+
 /// Splits `u/<user>` or `g/<group>` and refuses callers who may not look at that principal.
-fn check_principal<'a>(authed: &ApiAuthed, principal: &'a str) -> Result<(&'a str, &'a str)> {
+pub(crate) fn check_principal<'a>(
+    authed: &ApiAuthed,
+    principal: &'a str,
+) -> Result<(&'a str, &'a str)> {
     let (prefix, name) = principal
         .split_once('/')
         .filter(|(prefix, name)| matches!(*prefix, "u" | "g") && !name.is_empty())
@@ -238,7 +275,7 @@ fn check_principal<'a>(authed: &ApiAuthed, principal: &'a str) -> Result<(&'a st
 }
 
 /// The principal as it would be authenticated, with its groups and the folders it reaches.
-async fn fetch_target(
+pub(crate) async fn fetch_target(
     db: &DB,
     w_id: &str,
     prefix: &str,
@@ -345,7 +382,7 @@ async fn get_access(
     .await?
     .into_iter()
     .map(|r| (r.name, (r.via, r.grant)))
-    .collect::<std::collections::HashMap<_, _>>();
+    .collect::<HashMap<_, _>>();
     let mut folders = target
         .folders
         .iter()
@@ -361,7 +398,7 @@ async fn get_access(
     folders.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut tx = user_db.begin(&target).await?;
-    let rows = sqlx::query_as::<_, ItemRow>(&items_query())
+    let rows = sqlx::query_as::<_, ItemRow>(&items_query(None))
         .bind(&w_id)
         .fetch_all(&mut *tx)
         .await?;

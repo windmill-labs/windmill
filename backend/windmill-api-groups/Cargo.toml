@@ -27,6 +27,7 @@ axum.workspace = true
 chrono.workspace = true
 globset.workspace = true
 lazy_static.workspace = true
+quick_cache.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
