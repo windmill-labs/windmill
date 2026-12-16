@@ -117,8 +117,8 @@
 	{@render afterAccess?.()}
 	{#if sessionOnly}
 		<p class="text-2xs text-secondary">
-			Want to expose specific scripts or flows as dedicated MCP tools? Define an
-			<a href="{base}/mcp" class="text-accent hover:underline font-medium">MCP toolset</a>
+			Want to expose specific scripts or flows as dedicated MCP tools? Create an
+			<a href="{base}/mcp" class="text-accent hover:underline font-medium">MCP server</a>
 			with its own endpoint URL.
 		</p>
 	{/if}

@@ -238,16 +238,16 @@
 				<p class="text-2xs text-secondary">{ACCESS_HINTS[accessLevel]}</p>
 			</div>
 
-			<!-- Discoverability cross-link to MCP toolsets -->
+			<!-- Discoverability cross-link to MCP servers -->
 			<Alert type="info" size="xs" title="Need to expose specific scripts or flows as tools?">
 				Global Windmill MCP is for AI sessions (build, read, run). To expose curated runnables as
-				individual MCP tools, define an
+				individual MCP tools, create an
 				<a
 					href="{base}/mcp"
 					class="font-medium underline"
 					onclick={() => onClose?.()}
 				>
-					MCP toolset
+					MCP server
 				</a>
 				with its own URL.
 			</Alert>

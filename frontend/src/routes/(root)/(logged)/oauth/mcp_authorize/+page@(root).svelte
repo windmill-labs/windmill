@@ -683,13 +683,13 @@
 				{/if}
 			{/snippet}
 			{#if toolsetPath}
-				<div class="mb-6 rounded-md border bg-surface-secondary/50 px-3.5 py-3 text-xs">
+				<div class="mb-6 rounded-md border border-light bg-surface-secondary/50 px-3.5 py-3 text-xs">
 					<div class="font-semibold text-emphasis mb-1">
-						MCP Toolset: <code class="font-mono">{toolsetPath}</code>
+						MCP server: <code class="font-mono">{toolsetPath}</code>
 					</div>
 					<p class="text-secondary">
 						This client will only be able to list and call the scripts and flows exposed by this
-						toolset in workspace <code class="font-mono">{workspaceId}</code>.
+						MCP server in workspace <code class="font-mono">{workspaceId}</code>.
 					</p>
 				</div>
 			{:else if !loadingWorkspaces && (served.length > 0 || access === 'selected')}

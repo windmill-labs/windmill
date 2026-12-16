@@ -320,19 +320,19 @@
 	<div class="flex items-center justify-between gap-4 py-2">
 		<div class="flex flex-col grow min-w-0">
 			<div class="flex items-center gap-2">
-				<span class="text-xs font-semibold text-emphasis">MCP toolsets</span>
+				<span class="text-xs font-semibold text-emphasis">MCP servers</span>
 				<a
 					href="{base}/mcp"
 					class="inline-flex items-center gap-0.5 text-2xs font-medium text-accent hover:underline"
 				>
-					Manage toolsets
+					Manage MCP servers
 					<ExternalLink size={10} />
 				</a>
 			</div>
 			<span class="text-2xs text-secondary">
-				Allow members of this role to connect to defined MCP toolsets
+				Allow members of this role to connect to workspace MCP servers
 				(<code class="text-2xs">/api/mcp/w/&lt;workspace&gt;/mcp/&lt;path&gt;</code>). Folder and
-				item permissions still control which toolsets each member can access.
+				item permissions still control which MCP servers each member can access.
 			</span>
 		</div>
 		<div class="shrink-0">
@@ -370,10 +370,10 @@
 		</span>
 		<div class="flex items-center justify-between gap-3 rounded-md border border-light px-3 py-2">
 			<div class="flex flex-col">
-				<span class="text-xs font-semibold text-emphasis">Allow MCP toolsets</span>
+				<span class="text-xs font-semibold text-emphasis">Allow MCP servers</span>
 				<span class="text-2xs text-secondary">
-					Let members call workspace-defined MCP toolsets they have folder access to.
-					<a href="{base}/mcp" class="text-accent hover:underline font-medium">Open MCP page</a>
+					Let members call workspace MCP servers they have folder access to.
+					<a href="{base}/mcp" class="text-accent hover:underline font-medium">Manage MCP servers</a>
 				</span>
 			</div>
 			<Toggle
@@ -386,7 +386,7 @@
 		{#if setting?.access === 'runnables'}
 			<Alert type="info" title="Legacy runnables-as-tools role override" size="xs">
 				Runnables-as-tools are now defined as <a href="{base}/mcp" class="underline font-medium"
-					>MCP Toolsets</a
+					>MCP servers</a
 				> with their own URLs and folder permissions. This legacy override still works for existing clients;
 				switch Session MCP above to migrate.
 			</Alert>
