@@ -46,6 +46,9 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
         { "id": "a", "value": { "type": "script", "path": step, "input_transforms": {} } },
         { "id": "b", "value": { "type": "rawscript", "language": "bun", "input_transforms": {},
             "content": format!("import {{ x }} from '/{dep}'\nexport function main() {{ return x }}") } },
+        // Imports the script step `a` runs as a draft, which must be imported as that draft too.
+        { "id": "c", "value": { "type": "rawscript", "language": "bun", "input_transforms": {},
+            "content": format!("import {{ main as m }} from '/{step}'\nexport function main() {{ return m() }}") } },
     ]});
     let (flow, db) = (&flow, &db);
     let preview = |use_drafts: bool| async move {
@@ -76,6 +79,7 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
     assert_eq!(a["path"], step);
     assert!(a["content"].as_str().unwrap().contains("mine"), "{a}");
     assert!(args["_TEMP_SCRIPT_REFS"][dep].is_string(), "{args}");
+    assert!(args["_TEMP_SCRIPT_REFS"][step].is_string(), "{args}");
 
     let (raw_flow, args) = preview(false).await;
     assert_eq!(raw_flow["modules"][0]["value"]["type"], "script");

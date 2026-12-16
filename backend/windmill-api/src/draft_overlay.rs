@@ -228,6 +228,8 @@ impl<'a> DraftOverlay<'a> {
     /// following deployed scripts too, since a deployed module can import a drafted one.
     pub async fn import_refs(&mut self, mut queue: Vec<Seed>) -> Result<HashMap<String, String>> {
         let mut refs = HashMap::new();
+        // A seed is walked once, but is still imported as its draft: a drafted flow step can be
+        // another step's import.
         let mut seen: HashSet<String> = queue.iter().map(|s| s.path.clone()).collect();
         while let Some(seed) = queue.pop() {
             let imports = tokio::task::spawn_blocking(move || {
@@ -241,9 +243,10 @@ impl<'a> DraftOverlay<'a> {
             .map_err(to_anyhow)?
             .unwrap_or_default();
             for path in imports {
-                if seen.len() >= MAX_IMPORT_WALK || !seen.insert(path.clone()) {
+                if refs.contains_key(&path) || seen.len() >= MAX_IMPORT_WALK {
                     continue;
                 }
+                let first = seen.insert(path.clone());
                 if let Some(d) = self.draft(&path).await? {
                     let hash = if self.store {
                         windmill_common::cache::raw_script_temp::store(
@@ -257,7 +260,11 @@ impl<'a> DraftOverlay<'a> {
                     };
                     refs.insert(path.clone(), hash);
                     self.used.insert(path.clone());
-                    queue.push(Seed { path, content: d.content, language: d.language });
+                    if first {
+                        queue.push(Seed { path, content: d.content, language: d.language });
+                    }
+                } else if !first {
+                    continue;
                 } else if let Some(r) = sqlx::query!(
                     r#"SELECT content, language as "language: ScriptLang" FROM script
                        WHERE workspace_id = $1 AND path = $2 AND archived = false AND deleted = false
