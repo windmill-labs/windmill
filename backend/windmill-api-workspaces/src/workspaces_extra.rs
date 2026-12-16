@@ -157,8 +157,11 @@ pub(crate) async fn change_workspace_id(
     )
     .execute(&mut *tx)
     .await?;
+    // Every `wm-fork-` id is a fork: renaming a dev workspace onto one keeps it a fork once detached.
     sqlx::query(
-        "UPDATE workspace SET is_fork = (SELECT is_fork FROM workspace WHERE id = $2) WHERE id = $1",
+        "UPDATE workspace
+         SET is_fork = (SELECT is_fork FROM workspace WHERE id = $2) OR starts_with($1, 'wm-fork-')
+         WHERE id = $1",
     )
     .bind(&rw.new_id)
     .bind(&old_id)
