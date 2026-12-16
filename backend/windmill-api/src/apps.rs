@@ -2047,7 +2047,7 @@ pub async fn build_embed_token_response(
     // An external JWT's issuer embeds the app it chose, so its viewers are not asked.
     let VersionTrust { version: trust_version, prompt: trust_prompt } = match opt_authed {
         Some(authed) if !sandbox && !is_ext_jwt_bearer(viewer_token) => {
-            version_trust(db, w_id, app_path, authed, None, true).await?
+            version_trust(db, w_id, app_path, authed, None).await?
         }
         _ => VersionTrust::default(),
     };
@@ -2177,12 +2177,9 @@ struct VersionTrust {
 }
 
 /// Whether `authed` is asked before `version` of `app_path` (its live version when `None`) runs
-/// with their session: not when they deployed it, nor when no such version exists.
-///
-/// On the cloud a version of an `unsandboxed` app attributed to them is asked about too: their
-/// name on it does not show they deployed it themselves (a job or token can run as them), and
-/// their session reaches every workspace of theirs. Without a `deployer_key` the answer holds for
-/// that version only.
+/// with their session: not when they deployed it, nor when no such version exists. A version a
+/// job deploys names whoever started the job (`version_author`), so the caller's name on it means
+/// they deployed it. Without a `deployer_key` the answer holds for that version only.
 ///
 /// `created_by` is a workspace username, which a later member can be given once its holder is
 /// removed. So the deployer is the enabled member who held that username when the version was
@@ -2193,7 +2190,6 @@ async fn version_trust(
     app_path: &str,
     authed: &ApiAuthed,
     version: Option<i64>,
-    unsandboxed: bool,
 ) -> Result<VersionTrust> {
     // The deployer is the account that held `created_by` when the version was deployed: a
     // name reused since then, or a disabled account, never counts.
@@ -2219,11 +2215,10 @@ async fn version_trust(
             version: Some(version),
             prompt: {
                 let own = deployer_email.as_deref() == Some(authed.email.as_str());
-                (!own || (*CLOUD_HOSTED && unsandboxed)).then(|| TrustPrompt {
+                (!own).then(|| TrustPrompt {
                     version,
                     deployed_by,
-                    deployer_key: if own { None } else { deployer_key },
-                    deployed_by_viewer: own,
+                    deployer_key,
                     works_isolated: !may_need_main_origin(&value),
                 })
             },
@@ -2285,7 +2280,7 @@ async fn get_app_editor_trust(
     let policy = parse_embed_policy(&policy)?;
     let viewer_isolates =
         policy.sandbox || !viewer_gets_unsandboxed_render(&db, &w_id, Some(&authed), None).await?;
-    let trust = version_trust(&db, &w_id, path, &authed, query.version, !policy.sandbox).await?;
+    let trust = version_trust(&db, &w_id, path, &authed, query.version).await?;
     Ok(Json(AppEditorTrust {
         trust_prompt: trust.prompt,
         version: trust.version,
@@ -2422,9 +2417,6 @@ pub struct TrustPrompt {
     /// this version only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deployer_key: Option<String>,
-    /// The version is attributed to the viewer: asked about on the cloud only, for this version.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub deployed_by_viewer: bool,
     /// The app's code shows no use of what only the page's origin gives (its cookies,
     /// storage, address or API): the viewer then opens it isolated without asking.
     pub works_isolated: bool,
@@ -3490,6 +3482,71 @@ fn validate_raw_app_path_keys(value: &RawValue) -> Result<()> {
     Ok(())
 }
 
+/// Who started the job `authed` comes from, when that is not the user the job runs as: a job can
+/// run as another member (an on-behalf-of run, a trigger or schedule's identity). `None` outside a
+/// job, for a job that user started, and for one run from a schedule or trigger they last edited.
+/// A schedule or trigger starter is a name like `schedule-<path>`, which no member holds
+/// (usernames are `[A-Za-z0-9_]`), cut to the 50 characters `created_by` columns take.
+pub(crate) async fn job_started_by_other(
+    db: &DB,
+    authed: &ApiAuthed,
+    w_id: &str,
+) -> Result<Option<String>> {
+    let Some(job_id) = authed.job_id else {
+        return Ok(None);
+    };
+    // A flow step carries its flow's trigger on the root job.
+    let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT j.created_by, r.trigger_kind::text, r.trigger
+            FROM v2_job j
+            LEFT JOIN v2_job r ON r.id = COALESCE(j.root_job, j.parent_job, j.id)
+            WHERE j.id = $1 AND j.workspace_id = $2",
+    )
+    .bind(job_id)
+    .bind(w_id)
+    .fetch_optional(db)
+    .await?;
+    let Some((started_by, trigger_kind, trigger)) = row else {
+        return Ok(None);
+    };
+    if started_by == authed.username {
+        return Ok(None);
+    }
+    let table = match trigger_kind.as_deref() {
+        Some("schedule") => Some("schedule"),
+        Some("http") => Some("http_trigger"),
+        Some("websocket") => Some("websocket_trigger"),
+        Some("kafka") => Some("kafka_trigger"),
+        Some("email") => Some("email_trigger"),
+        Some("nats") => Some("nats_trigger"),
+        Some("postgres") => Some("postgres_trigger"),
+        Some("sqs") => Some("sqs_trigger"),
+        Some("gcp") => Some("gcp_trigger"),
+        Some("mqtt") => Some("mqtt_trigger"),
+        _ => None,
+    };
+    if let (Some(table), Some(trigger)) = (table, trigger) {
+        let edited_by: Option<String> = sqlx::query_scalar(&format!(
+            "SELECT edited_by FROM {table} WHERE workspace_id = $1 AND path = $2"
+        ))
+        .bind(w_id)
+        .bind(&trigger)
+        .fetch_optional(db)
+        .await?;
+        if edited_by.as_deref() == Some(authed.username.as_str()) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(started_by.chars().take(50).collect()))
+}
+
+/// The username a new app version is stamped with, which `version_trust` reads as who deployed it.
+async fn version_author(db: &DB, authed: &ApiAuthed, w_id: &str) -> Result<String> {
+    Ok(job_started_by_other(db, authed, w_id)
+        .await?
+        .unwrap_or_else(|| authed.username.clone()))
+}
+
 async fn create_app_internal<'a>(
     authed: ApiAuthed,
     db: sqlx::Pool<sqlx::Postgres>,
@@ -3705,13 +3762,14 @@ async fn create_app_internal<'a>(
     if matches!(value, Cow::Owned(_)) {
         tracing::warn!(path = %app.path, "stripped NUL character(s) from app value on create");
     }
+    let author = version_author(&db, &authed, w_id).await?;
     let v_id = sqlx::query_scalar!(
         "INSERT INTO app_version
             (app_id, value, created_by, raw_app)
             VALUES ($1, $2::text::json, $3, $4) RETURNING id",
         id,
         value.as_ref(),
-        authed.username,
+        author,
         raw_app
     )
     .fetch_one(&mut *tx)
@@ -5049,13 +5107,14 @@ async fn update_app_internal<'a>(
         if matches!(value, Cow::Owned(_)) {
             tracing::warn!(path = %npath, "stripped NUL character(s) from app value on update");
         }
+        let author = version_author(&db, &authed, w_id).await?;
         let v_id = sqlx::query_scalar!(
             "INSERT INTO app_version
                 (app_id, value, created_by, raw_app)
                 VALUES ($1, $2::text::json, $3, $4) RETURNING id",
             app_id,
             value.as_ref(),
-            authed.username,
+            author,
             raw_app
         )
         .fetch_one(&mut *tx)
