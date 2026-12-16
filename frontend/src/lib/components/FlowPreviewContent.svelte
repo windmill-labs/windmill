@@ -9,18 +9,21 @@
 		type ScriptLang
 	} from '$lib/gen'
 	import { Badge, Button } from './common'
+	import SavedInputsV2 from './SavedInputsV2.svelte'
+	import InputSelectedBadge from './schema/InputSelectedBadge.svelte'
+	import Popover from './meltComponents/Popover.svelte'
 	import { createEventDispatcher, getContext, untrack } from 'svelte'
 	import type { FlowEditorContext } from './flows/types'
 	import { runFlowPreview } from './flows/utils.svelte'
 	import { processSecretArgs } from './secretArgUtils'
 	import SchemaForm from './SchemaForm.svelte'
-	import SchemaFormWithArgPicker from './SchemaFormWithArgPicker.svelte'
 	import FlowStatusViewer from '../components/FlowStatusViewer.svelte'
 	import FlowProgressBar from './flows/FlowProgressBar.svelte'
 	import FlowExecutionStatus from './runs/FlowExecutionStatus.svelte'
 	import JobDetailHeader from './runs/JobDetailHeader.svelte'
 	import {
 		AlertTriangle,
+		ChevronDown,
 		Circle,
 		CornerDownLeft,
 		Download,
@@ -32,7 +35,6 @@
 	import { apiErrorMessage, DynamicInput, sendUserToast, type StateStore } from '$lib/utils'
 	import { dfs } from './flows/dfs'
 	import { sliceModules } from './flows/flowStateUtils.svelte'
-	import InputSelectedBadge from './schema/InputSelectedBadge.svelte'
 	import Toggle from './Toggle.svelte'
 	import JsonInputs from './JsonInputs.svelte'
 	import { argsToJsonPayload } from '$lib/schema'
@@ -125,9 +127,9 @@
 	})
 	let isRunning: boolean = $state(false)
 	let jsonView: boolean = $state(false)
-	let jsonEditor: JsonInputs | undefined = $state(undefined)
 	let schemaHeight = $state(0)
-	let isValid: boolean = $state(true)
+	let isValid = $state(true)
+	let jsonEditor: JsonInputs | undefined = $state(undefined)
 	let isOwner: boolean = $state(false)
 
 	export async function test(conversationId?: string): Promise<string | undefined> {
@@ -153,7 +155,6 @@
 	const dispatch = createEventDispatcher()
 
 	let renderCount: number = $state(0)
-	let schemaFormWithArgPicker: SchemaFormWithArgPicker | undefined = $state(undefined)
 	let currentJobId: string | undefined = $state(undefined)
 	let stepHistoryLoader = getStepHistoryLoaderContext()
 	let flowProgressBar: FlowProgressBar | undefined = $state(undefined)
@@ -224,10 +225,8 @@
 			)
 			jobId = newJobId
 			isRunning = true
-			if (inputSelected) {
-				savedArgs = $state.snapshot(previewArgs.val)
-				inputSelected = undefined
-			}
+			// Running with picked arguments keeps them: there is nothing left to undo.
+			if (inputSelected) setInputSelected(undefined)
 			onRunPreview?.(newJobId)
 		} catch (e) {
 			isRunning = false
@@ -237,7 +236,6 @@
 			if (conversationId && e instanceof ApiError && e.status === 409) throw e
 			sendUserToast('Could not run preview', true, undefined, apiErrorMessage(e))
 		}
-		schemaFormWithArgPicker?.refreshHistory()
 		return newJobId
 	}
 
@@ -252,8 +250,8 @@
 					break
 
 				case 'Escape':
-					if (preventEscape) {
-						selectInput(undefined)
+					if (inputSelected) {
+						rejectSelectedInput()
 						event.preventDefault()
 						event.stopPropagation()
 					}
@@ -262,25 +260,47 @@
 		}
 	}
 
-	let savedArgs = $state(previewArgs.val)
-	let inputSelected: 'captures' | 'history' | 'saved' | undefined = $state(undefined)
-	async function selectInput(input, type?: 'captures' | 'history' | 'saved' | undefined) {
-		if (!input) {
-			previewArgs.val = savedArgs
-			inputSelected = undefined
-			setTimeout(() => {
-				preventEscape = false
-			}, 100)
-		} else {
-			previewArgs.val = input
-			inputSelected = type
-			preventEscape = true
+	let hasInputs = $derived(Object.keys(flowStore.val.schema?.properties ?? {}).length > 0)
+
+	// Where the form's arguments came from when picked in "Fill from", and what the form held
+	// before, so the badge's reject can put it back after the picker has closed and unmounted.
+	let inputSelected: 'saved' | 'history' | undefined = $state(undefined)
+	let argsBeforeSelection: Record<string, any> | undefined = undefined
+
+	function setInputSelected(source: 'saved' | 'history' | undefined) {
+		inputSelected = source
+		if (!source) argsBeforeSelection = undefined
+		// The drawer answers Escape too; while a pick can be undone, Escape is the undo.
+		preventEscape = !!source
+	}
+
+	function setArgs(args: Record<string, any>) {
+		previewArgs.val = args
+		jsonEditor?.setCode(argsToJsonPayload(flowStore.val.schema as Schema | undefined, args))
+		refresh()
+	}
+
+	let fillFromOpen = $state(false)
+	// Bound to the picker, which forgets it when the dropdown closes; `inputSelected` outlives it.
+	let pickerSelected: 'saved' | 'history' | undefined = $state(undefined)
+
+	function onSelectedArgs(args: Record<string, any>) {
+		// The saved inputs list reports a deselection when it unmounts, which here is just the
+		// dropdown closing: the pick has to survive that.
+		if (!fillFromOpen) return
+		const source = pickerSelected
+		if (!source) {
+			rejectSelectedInput()
+			return
 		}
-		// Deselecting restores the args the same way selecting replaced them, so both branches
-		// owe the editor an overwrite — it holds a payload for the input being left behind.
-		jsonEditor?.setCode(
-			argsToJsonPayload(flowStore.val.schema as Schema | undefined, previewArgs.val)
-		)
+		argsBeforeSelection ??= $state.snapshot(previewArgs.val)
+		setArgs(JSON.parse(JSON.stringify(args)))
+		setInputSelected(source)
+	}
+
+	function rejectSelectedInput() {
+		if (argsBeforeSelection) setArgs(argsBeforeSelection)
+		setInputSelected(undefined)
 	}
 
 	export function refresh() {
@@ -503,95 +523,93 @@
 						flowModules={flowStore.val.value?.modules}
 					/>
 				</div>
+			{:else if !hasInputs}
+				<p class="pb-4 text-xs text-secondary">This flow takes no inputs.</p>
 			{:else}
-				<div>
-					<SchemaFormWithArgPicker
-						bind:this={schemaFormWithArgPicker}
-						runnableId={$initialPathStore}
-						stablePathForCaptures={$initialPathStore || fakeInitialPath}
-						runnableType={'FlowPath'}
-						workspace={opWs}
-						previewArgs={previewArgs.val}
-						on:openTriggers
-						on:select={(e) => {
-							selectInput(e.detail.payload, e.detail?.type)
-						}}
-						{isValid}
-						{jsonView}
-					>
-						<div class="w-full flex flex-row justify-between">
-							<InputSelectedBadge
-								onReject={() => schemaFormWithArgPicker?.resetSelected()}
-								{inputSelected}
+				<div class="pb-4">
+					<div class="flex flex-row items-start justify-between gap-2">
+						<InputSelectedBadge onReject={rejectSelectedInput} {inputSelected} />
+						<div class="flex flex-row items-center gap-2">
+							<Popover placement="bottom-end" bind:isOpen={fillFromOpen}>
+								{#snippet trigger()}
+									<Button
+										nonCaptureEvent
+										variant="default"
+										unifiedSize="sm"
+										endIcon={{ icon: ChevronDown }}
+									>
+										Fill from
+									</Button>
+								{/snippet}
+								{#snippet content()}
+									<div class="w-[520px] h-[560px] max-h-[70vh]">
+										<SavedInputsV2
+											schema={flowStore.val.schema}
+											{jsonView}
+											flowPath={$initialPathStore || null}
+											{isValid}
+											args={previewArgs.val ?? {}}
+											bind:inputSelected={pickerSelected}
+											on:selected_args={(e) => onSelectedArgs(e.detail)}
+										/>
+									</div>
+								{/snippet}
+							</Popover>
+							<Toggle
+								bind:checked={jsonView}
+								size="xs"
+								options={{
+									right: 'JSON',
+									rightTooltip: 'Fill args from JSON'
+								}}
+								lightMode
+								on:change={() => {
+									refresh()
+								}}
 							/>
-							<div class="flex flex-row gap-2">
-								<Toggle
-									bind:checked={jsonView}
-									size="xs"
-									options={{
-										right: 'JSON',
-										rightTooltip: 'Fill args from JSON'
-									}}
-									lightMode
-									on:change={() => {
-										refresh()
-									}}
-								/>
-							</div>
 						</div>
-						{#if jsonView}
-							<div class="py-2" style="height: {Math.max(schemaHeight, 100)}px" data-schema-picker>
-								<JsonInputs
-									bind:this={jsonEditor}
-									on:select={(e) => {
-										if (e.detail) {
-											previewArgs.val = e.detail
-										}
-									}}
-									initialCode={argsToJsonPayload(
-										flowStore.val.schema as Schema | undefined,
-										previewArgs.val
+					</div>
+					{#if jsonView}
+						<div class="py-2" style="height: {Math.max(schemaHeight, 100)}px" data-schema-picker>
+							<JsonInputs
+								bind:this={jsonEditor}
+								on:select={(e) => {
+									if (e.detail) {
+										previewArgs.val = e.detail
+									}
+								}}
+								initialCode={argsToJsonPayload(
+									flowStore.val.schema as Schema | undefined,
+									previewArgs.val
+								)}
+								updateOnBlur={false}
+								placeholder={`Write args as JSON.<br/><br/>Example:<br/><br/>{<br/>&nbsp;&nbsp;"foo": "12"<br/>}`}
+							/>
+						</div>
+					{:else}
+						{#key renderCount}
+							<div bind:clientHeight={schemaHeight}>
+								<SchemaForm
+									noVariablePicker
+									compact
+									workspace={opWs}
+									schema={flowStore.val.schema}
+									bind:args={previewArgs.val}
+									bind:isValid
+									helperScript={DynamicInput.flowHelperScript(
+										flowStore.val.schema?.['x-windmill-dyn-select-code'] as string | undefined,
+										flowStore.val.schema?.['x-windmill-dyn-select-lang'] as ScriptLang | undefined,
+										$initialPathStore,
+										!$roleCaps.code
 									)}
-									updateOnBlur={false}
-									placeholder={`Write args as JSON.<br/><br/>Example:<br/><br/>{<br/>&nbsp;&nbsp;"foo": "12"<br/>}`}
 								/>
 							</div>
-						{:else}
-							{#key renderCount}
-								<div bind:clientHeight={schemaHeight} class="min-h-[40vh]">
-									<SchemaForm
-										noVariablePicker
-										compact
-										workspace={opWs}
-										schema={flowStore.val.schema}
-										bind:args={previewArgs.val}
-										on:change={() => {
-											savedArgs = $state.snapshot(previewArgs.val)
-										}}
-										bind:isValid
-										helperScript={DynamicInput.flowHelperScript(
-											flowStore.val.schema?.['x-windmill-dyn-select-code'] as string | undefined,
-											flowStore.val.schema?.['x-windmill-dyn-select-lang'] as
-												| ScriptLang
-												| undefined,
-											$initialPathStore,
-											!$roleCaps.code
-										)}
-									/>
-								</div>
-							{/key}
-						{/if}
-					</SchemaFormWithArgPicker>
+						{/key}
+					{/if}
 				</div>
 			{/if}
 		{/if}
-		<!-- The rule divides the inputs form from its results. Chat mode has no form: the
-		     chat is its own panel, and a second line right under it reads as a stray edge. -->
-		<div
-			class="pt-4 flex flex-col relative {flowStore.val.value?.chat_input_enabled
-				? ''
-				: 'border-t'}"
-		>
+		<div class="pt-4 flex flex-col relative">
 			{#if flowHasChanged()}
 				<div class="pb-2">
 					<div
