@@ -28,6 +28,7 @@
 	import { Button } from '$lib/components/common'
 	import { workspaceStore } from '$lib/stores'
 	import { countErrorHandlersUnder, firstIterationWithHandler } from '../../nestedErrorHandlers'
+	import { getFlowRunEditedSteps } from '../../flowRunEditedSteps'
 
 	interface Props {
 		data: ModuleN['data']
@@ -38,6 +39,7 @@
 	// Get NoteEditor context for group note creation
 	const noteEditorContext = getNoteEditorContext()
 	const flowRunStatus = getFlowRunStatusContext()
+	const editedSinceRun = getFlowRunEditedSteps()
 
 	let state = $derived.by(() => {
 		const state = data.testModuleState
@@ -377,6 +379,17 @@
 				: undefined}
 		/>
 
+		{#if editedSinceRun?.()?.has(data.id)}
+			<!-- The run shown predates an edit of this step: its state is the old step's. -->
+			<div
+				class="pointer-events-none absolute -inset-1 rounded-lg border border-dashed border-orange-500"
+			></div>
+			<div
+				class="absolute -left-2 -top-2 z-10 h-3 w-3 rounded-full border-2 border-surface-sunken bg-orange-600"
+				title="Edited since this run"
+				data-edited-since-run
+			></div>
+		{/if}
 		{#if type === 'WaitingForExecutor' && state?.waiting_reason}
 			<WaitingMark
 				reason={state.waiting_reason}

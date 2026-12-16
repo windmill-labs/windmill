@@ -62,7 +62,8 @@
 		publishLinkedAgentTools
 	} from './flows/flowState'
 	import FlowImportExportMenu from './flows/header/FlowImportExportMenu.svelte'
-	import FlowPreviewButtons from './flows/header/FlowPreviewButtons.svelte'
+	import FlowTestView from './flows/header/FlowTestView.svelte'
+	import FlowModeToggle from './flows/header/FlowModeToggle.svelte'
 	import type {
 		ExtendedOpenFlow,
 		FlowEditorContext,
@@ -307,7 +308,9 @@
 	let aiChangesConfirmCallback = $state<() => void>(() => {})
 
 	// Flow preview
-	let flowPreviewButtons: FlowPreviewButtons | undefined = $state()
+	let flowPreviewButtons: FlowTestView | undefined = $state()
+	// Test mode is on screen in place of the editor.
+	let testOpen = $state(false)
 	const flowPreviewContent = $derived(flowPreviewButtons?.getFlowPreviewContent())
 	const job: Job | undefined = $derived(flowPreviewContent?.getJob())
 	let showJobStatus = $state(false)
@@ -1248,6 +1251,8 @@
 		// stay PascalCase to match their switch cases.
 		switch (event.key.length === 1 ? event.key.toLowerCase() : event.key) {
 			case 'z':
+				// The flow is read-only while Test mode covers the editor.
+				if (testOpen) break
 				if (event.ctrlKey || event.metaKey) {
 					if (event.shiftKey) handleRedo()
 					else handleUndo()
@@ -1724,6 +1729,9 @@
 	let suspendStatus: StateStore<Record<string, { job: Job; nb: number }>> = $state({ val: {} })
 
 	const flowHasChanged = $derived(flowPreviewContent?.flowHasChanged())
+	// The editor's graph carries the statuses of the last run started here, and none while Test
+	// mode shows a past run: those would read as the outcome of the last one.
+	const runStatusOnGraph = $derived(showJobStatus && !flowPreviewContent?.isPastRunOnScreen())
 </script>
 
 <HostWindow onkeydown={onKeyDown} />
@@ -1872,9 +1880,7 @@
 								</Button>
 							</div>
 						{/if}
-						{#if !compactTopbar}
-							{@render previewButtons()}
-						{/if}
+						{@render previewButtons()}
 
 						{#if offersSharing}
 							<ShareButton
@@ -1995,7 +2001,7 @@
 						</Button>
 					</div>
 				{/if}
-				{#if !compactTopbar && !phoneTopbar}
+				{#if !phoneTopbar}
 					{@render previewButtons()}
 				{/if}
 
@@ -2018,15 +2024,40 @@
 				/>
 			{/snippet}
 
-			<!-- Rendered either inline in the top bar (wide) or as a graph overlay. The two
-			     conditions are exact complements: testing the flow is reachable at every width,
-			     and FlowPreviewButtons — which owns the preview state and the handles the graph
-			     calls into — is mounted exactly once. Crossing a threshold remounts it, so any
-			     open preview resets. -->
+			<!-- In the top bar, without its labels once the bar folds, and in a row of its own under
+			     a bar that has no room left for it. In both it stays where it is when the mode
+			     changes: a switch that moved with the mode it sets would have to be found again
+			     after each press. It holds no state: Test mode itself lives in `testView`. -->
 			{#snippet previewButtons()}
-				<FlowPreviewButtons
+				<FlowModeToggle
+					{testOpen}
+					runState={flowPreviewButtons?.getRunState()}
+					size={headerBtnSize}
+					iconOnly={compactTopbar && !phoneTopbar}
+					onSelect={(mode) =>
+						mode === 'test' ? flowPreviewButtons?.openPreview() : flowPreviewButtons?.close()}
+				/>
+			{/snippet}
+			{#snippet testView()}
+				<FlowTestView
+					bind:open={testOpen}
 					{suspendStatus}
-					unifiedSize={headerBtnSize}
+					onShow={() => flowEditor?.closePanelModal()}
+					onEditStep={(id) => {
+						flowPreviewButtons?.close()
+						selectionManager.selectId(id, { openPanel: true })
+					}}
+					onShowChanges={diffDrawer
+						? (ran, current) => {
+								diffDrawer?.openDrawer()
+								diffDrawer?.setDiff({
+									mode: 'simple',
+									title: 'This run compared with the flow now',
+									original: { ...ran, path: $pathStore },
+									current: { ...current, path: $pathStore }
+								})
+							}
+						: undefined}
 					on:openTriggers={(e) => {
 						select('Trigger')
 						handleSelectTriggerFromKind(triggersState, triggersCount, initialPath, e.detail.kind)
@@ -2048,11 +2079,15 @@
 					}}
 				/>
 			{/snippet}
+			{#if phoneTopbar}
+				<div class="flex shrink-0 justify-center border-t bg-surface py-1">
+					{@render previewButtons()}
+				</div>
+			{/if}
 			<!-- metadata -->
 			{#if flowStateStore.val}
 				<FlowEditor
 					bind:this={flowEditor}
-					graphOverlay={compactTopbar || phoneTopbar ? previewButtons : undefined}
 					{disabledFlowInputs}
 					disableAi={disableAi || customUi?.stepInputs?.ai == false}
 					disableSettings={customUi?.settingsPanel === false}
@@ -2092,12 +2127,16 @@
 					{highlightArg}
 					{showFlowAiButton}
 					{sessionOpen}
-					onOpenPreview={flowPreviewButtons?.openPreview}
-					localModuleStates={showJobStatus ? localModuleStates : {}}
-					{showJobStatus}
+					onOpenPreview={() => flowPreviewButtons?.openPreview()}
+					{testView}
+					{testOpen}
+					localModuleStates={runStatusOnGraph ? localModuleStates : {}}
+					showJobStatus={runStatusOnGraph}
 					testModuleStates={modulesTestStates}
 					isOwner={flowPreviewContent?.getIsOwner()}
-					onTestFlow={flowPreviewButtons?.runPreview}
+					onTestFlow={(conversationId) =>
+						flowPreviewButtons?.runPreview(conversationId) ?? Promise.resolve(undefined)}
+					onUserTestFlow={() => flowPreviewButtons?.testFromEditor() ?? Promise.resolve(undefined)}
 					isRunning={flowPreviewContent?.getIsRunning()}
 					onCancelTestFlow={flowPreviewContent?.cancelTest}
 					onHideJobStatus={() => {
@@ -2111,7 +2150,7 @@
 						delete modulesTestStates.states[id]
 					}}
 					{flowHasChanged}
-					previewOpen={flowPreviewButtons?.getPreviewOpen() ?? false}
+					previewOpen={testOpen}
 				/>
 			{:else}
 				<CenteredPage>Loading...</CenteredPage>

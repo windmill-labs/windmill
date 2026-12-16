@@ -243,6 +243,9 @@
 		/** Fires when the computed graph height changes. Diff views can use
 		 * this to equalize heights of side-by-side graphs. */
 		onHeight?: (height: number) => void
+		/** Another view covers the graph: it must not act on keys, which would otherwise
+		 * delete or move the selection of a graph nobody sees. */
+		suspended?: boolean
 	}
 
 	let {
@@ -321,7 +324,8 @@
 		controlsPosition = 'top',
 		outerDivClass = '',
 		fitOnLoad = false,
-		onHeight = undefined
+		onHeight = undefined,
+		suspended = false
 	}: Props = $props()
 
 	// Hold the scope this graph draws from while it is mounted: the store's cap must never drop a
@@ -1155,7 +1159,7 @@
 	const hostActive = overlayHostActive()
 	onMount(() => {
 		function globalKeyDownHandler(event: KeyboardEvent) {
-			if (!hostActive()) return
+			if (!hostActive() || suspended) return
 			handleKeyDown(event)
 		}
 

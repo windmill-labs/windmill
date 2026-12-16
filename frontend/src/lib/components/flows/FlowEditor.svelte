@@ -78,7 +78,10 @@
 		localModuleStates?: Record<string, GraphModuleState>
 		testModuleStates?: ModulesTestStates
 		isOwner?: boolean
+		/** Runs a test without leaving the editor, for a caller that reports the run itself. */
 		onTestFlow?: (conversationId?: string) => Promise<string | undefined>
+		/** A test the user asked for from the graph or the inputs panel: shown in Test mode. */
+		onUserTestFlow?: () => Promise<string | undefined>
 		isRunning?: boolean
 		onCancelTestFlow?: () => void
 		onOpenPreview?: () => void
@@ -89,7 +92,9 @@
 		onDelete?: (id: string) => void
 		flowHasChanged?: boolean
 		previewOpen: boolean
-		graphOverlay?: Snippet
+		/** Test mode, drawn over the editor while `testOpen`. It stays mounted when hidden. */
+		testView?: Snippet
+		testOpen?: boolean
 		/** Allow the step-details pane to open as a modal. Whitelabel embeds turn this off
 		 *  to keep the classic always-docked pane. */
 		modalPanel?: boolean
@@ -116,6 +121,7 @@
 		sessionOpen,
 		isOwner,
 		onTestFlow,
+		onUserTestFlow,
 		isRunning,
 		onCancelTestFlow,
 		onOpenPreview,
@@ -126,9 +132,24 @@
 		onDelete,
 		flowHasChanged,
 		previewOpen,
-		graphOverlay,
+		testView,
+		testOpen = false,
 		modalPanel = true
 	}: Props = $props()
+
+	// The graph and the inputs panel start a run the user watches; a chat that carries a
+	// conversation reports its own, so it stays in the editor.
+	const testFlowFromEditor = $derived(
+		onUserTestFlow
+			? async (conversationId?: string) =>
+					conversationId ? await onTestFlow?.(conversationId) : await onUserTestFlow()
+			: onTestFlow
+	)
+
+	/** Test mode covers the editor: a step modal left open would sit above it. */
+	export function closePanelModal() {
+		panelModalOpen = false
+	}
 
 	let flowModuleSchemaMap: FlowModuleSchemaMap | undefined = $state()
 
@@ -203,7 +224,7 @@
 
 	// In modal mode a step's editor is a click or two away but invisible until then —
 	// keep a standing hint whenever the graph is showing (modal closed).
-	const showStepHint = $derived.by(() => panelMode === 'modal' && !panelModalOpen)
+	const showStepHint = $derived.by(() => panelMode === 'modal' && !panelModalOpen && !testOpen)
 	const stepHintText = $derived.by(() => {
 		const ids = selectionManager.selectedIds
 		return ids.length === 1 && !isFlowLevelPanelTarget(ids[0])
@@ -211,9 +232,7 @@
 			: 'Double click a step to explore its content'
 	})
 
-	// When the graph pane is narrow, fall back to a top-centered overlay so the
-	// preview buttons don't overlap the rightmost node ports (matches the dev
-	// page layout).
+	// A narrow graph pane has its controls at the bottom, clear of the toolbar at its top.
 	let graphPaneWidth = $state(0)
 	const compactGraphOverlay = $derived(graphPaneWidth > 0 && graphPaneWidth < 800)
 
@@ -345,7 +364,7 @@
 		{onDeployTrigger}
 		{forceTestTab}
 		{highlightArg}
-		{onTestFlow}
+		onTestFlow={testFlowFromEditor}
 		{job}
 		{isOwner}
 		{suspendStatus}
@@ -364,117 +383,118 @@
 		description: 'Component to edit a flow'
 	}}
 >
-	<Splitpanes>
-		<Pane size={panelMode === 'docked' ? 50 : 100} minSize={15} class="h-full relative z-0">
-			<!-- svelte-ignore a11y_no_static_element_interactions -->
-			<div
-				bind:clientWidth={graphPaneWidth}
-				ondblclick={panelMode === 'modal' ? openPanelModalFromGraph : undefined}
-				onpointerdowncapture={panelMode === 'modal' ? noteSelectionBeforeClick : undefined}
-				onclick={panelMode === 'modal' ? openPanelModalIfReselected : undefined}
-				class="grow overflow-hidden bg-gray h-full bg-surface-secondary relative"
-			>
-				{#if graphOverlay}
-					<div
-						class="absolute z-30 flex gap-2 {compactGraphOverlay
-							? 'top-14 left-1/2 -translate-x-1/2'
-							: 'top-2 right-2'}"
-					>
-						{@render graphOverlay()}
-					</div>
-				{/if}
-				{#if loading}
-					<div class="p-2 pt-10">
-						{#each new Array(6) as _}
-							<Skeleton layout={[[2], 1.5]} />
-						{/each}
-					</div>
-				{:else if flowStore.val.value.modules}
-					<FlowModuleSchemaMap
-						bind:this={flowModuleSchemaMap}
-						controlsPosition={compactGraphOverlay ? 'bottom' : 'top'}
-						{disableStaticInputs}
-						{disableAi}
-						{disableSettings}
-						{smallErrorHandler}
-						{newFlow}
-						{showJobStatus}
-						on:reload
-						on:generateStep={({ detail }) => {
-							// The step is already inserted; the prompt describes what it should
-							// contain. Hand it to a session opened on that step. Sent on arrival: the
-							// user already said what they wanted in the description field.
-							if (!sessionScopedManager && sessionOpen) {
-								void openSourceInSession(sessionOpen, {
-									previewParams: { selected: detail.moduleId },
-									seedPrompt: stepInstructionsPrompt(detail.moduleId, detail.instructions),
-									autoSend: true
-								})
-								return
-							}
-							// Already in a session: its chat is on screen, so ask it directly.
-							// Not `generateStep` — that forces the request into SCRIPT mode, and
-							// changeMode is persistent, so it would strand the session outside
-							// GLOBAL. Global mode writes step code through set_flow_module_code.
-							sessionScopedManager?.sendOrQueue(
-								stepInstructionsPrompt(detail.moduleId, detail.instructions)
-							)
-						}}
-						{onTestUpTo}
-						{onEditInput}
-						{localModuleStates}
-						{testModuleStates}
-						{showFlowAiButton}
-						{sessionOpen}
-						{isOwner}
-						{onTestFlow}
-						{isRunning}
-						{onCancelTestFlow}
-						{onOpenPreview}
-						{onHideJobStatus}
-						{individualStepTests}
-						flowJob={job}
-						{suspendStatus}
-						{onDelete}
-						{flowHasChanged}
-					/>
-				{/if}
-			</div>
-		</Pane>
-		{#if panelMode === 'docked'}
-			<!-- The wrapper around the panel body scrolls, not the pane: scrolling the pane would
+	<!-- `inert` while Test mode covers the editor, so no field or node under it keeps the focus. -->
+	<div class="h-full" inert={testOpen}>
+		<Splitpanes>
+			<Pane size={panelMode === 'docked' ? 50 : 100} minSize={15} class="h-full relative z-0">
+				<!-- svelte-ignore a11y_no_static_element_interactions -->
+				<div
+					bind:clientWidth={graphPaneWidth}
+					ondblclick={panelMode === 'modal' ? openPanelModalFromGraph : undefined}
+					onpointerdowncapture={panelMode === 'modal' ? noteSelectionBeforeClick : undefined}
+					onclick={panelMode === 'modal' ? openPanelModalIfReselected : undefined}
+					class="grow overflow-hidden bg-gray h-full bg-surface-secondary relative"
+				>
+					{#if loading}
+						<div class="p-2 pt-10">
+							{#each new Array(6) as _}
+								<Skeleton layout={[[2], 1.5]} />
+							{/each}
+						</div>
+					{:else if flowStore.val.value.modules}
+						<FlowModuleSchemaMap
+							bind:this={flowModuleSchemaMap}
+							controlsPosition={compactGraphOverlay ? 'bottom' : 'top'}
+							{disableStaticInputs}
+							{disableAi}
+							{disableSettings}
+							{smallErrorHandler}
+							{newFlow}
+							{showJobStatus}
+							on:reload
+							on:generateStep={({ detail }) => {
+								// The step is already inserted; the prompt describes what it should
+								// contain. Hand it to a session opened on that step. Sent on arrival: the
+								// user already said what they wanted in the description field.
+								if (!sessionScopedManager && sessionOpen) {
+									void openSourceInSession(sessionOpen, {
+										previewParams: { selected: detail.moduleId },
+										seedPrompt: stepInstructionsPrompt(detail.moduleId, detail.instructions),
+										autoSend: true
+									})
+									return
+								}
+								// Already in a session: its chat is on screen, so ask it directly.
+								// Not `generateStep` — that forces the request into SCRIPT mode, and
+								// changeMode is persistent, so it would strand the session outside
+								// GLOBAL. Global mode writes step code through set_flow_module_code.
+								sessionScopedManager?.sendOrQueue(
+									stepInstructionsPrompt(detail.moduleId, detail.instructions)
+								)
+							}}
+							{onTestUpTo}
+							{onEditInput}
+							{localModuleStates}
+							{testModuleStates}
+							{showFlowAiButton}
+							{sessionOpen}
+							{isOwner}
+							onTestFlow={testFlowFromEditor}
+							suspended={testOpen}
+							{isRunning}
+							{onCancelTestFlow}
+							{onOpenPreview}
+							{onHideJobStatus}
+							{individualStepTests}
+							flowJob={job}
+							{suspendStatus}
+							{onDelete}
+							{flowHasChanged}
+						/>
+					{/if}
+				</div>
+			</Pane>
+			{#if panelMode === 'docked'}
+				<!-- The wrapper around the panel body scrolls, not the pane: scrolling the pane would
 			     carry the placement strip away. A panel with its own scrolling must fill the wrapper
 			     exactly, or a second scrollbar appears. `!` because splitpanes' own `overflow: auto`
 			     rule has equal specificity and wins on cascade order. -->
-			<Pane class="relative z-10 !overflow-hidden" size={50} minSize={20}>
-				{#if loading}
-					<div class="w-full h-full">
-						<div class="block m-auto pt-40 w-10">
-							<WindmillIcon height="40px" width="40px" spin="fast" />
+				<Pane class="relative z-10 !overflow-hidden" size={50} minSize={20}>
+					{#if loading}
+						<div class="w-full h-full">
+							<div class="block m-auto pt-40 w-10">
+								<WindmillIcon height="40px" width="40px" spin="fast" />
+							</div>
 						</div>
-					</div>
-				{:else}
-					<div class="flex h-full flex-col">
-						<!-- Fallback for panels without a card header hosting the placement
+					{:else}
+						<div class="flex h-full flex-col">
+							<!-- Fallback for panels without a card header hosting the placement
 						     picker: a slim strip so moving the panel stays reachable. Toggled
 						     around a stable panelBody — re-parenting it would re-mount
 						     the claiming header and loop. -->
-						{#if modalPanel && detachClaims === 0}
-							<div class="flex items-center justify-end border-b px-1">
-								<FlowPanelPlacementPicker variant="header" />
+							{#if modalPanel && detachClaims === 0}
+								<div class="flex items-center justify-end border-b px-1">
+									<FlowPanelPlacementPicker variant="header" />
+								</div>
+							{/if}
+							<div class="min-h-0 flex-1 overflow-auto" {@attach scrollToTopOnSelect}>
+								{@render panelBody()}
 							</div>
-						{/if}
-						<div class="min-h-0 flex-1 overflow-auto" {@attach scrollToTopOnSelect}>
-							{@render panelBody()}
 						</div>
-					</div>
-				{/if}
-			</Pane>
-		{/if}
-		{#if !disableAi}
-			<FlowAIChat {flowModuleSchemaMap} {onTestFlow} />
-		{/if}
-	</Splitpanes>
+					{/if}
+				</Pane>
+			{/if}
+			{#if !disableAi}
+				<FlowAIChat {flowModuleSchemaMap} {onTestFlow} />
+			{/if}
+		</Splitpanes>
+	</div>
+
+	{#if testView}
+		<div class="absolute inset-0 z-40 bg-surface {testOpen ? '' : 'hidden'}">
+			{@render testView()}
+		</div>
+	{/if}
 
 	{#if showStepHint}
 		<div

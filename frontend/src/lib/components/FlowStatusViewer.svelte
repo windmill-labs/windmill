@@ -1,7 +1,7 @@
 <script lang="ts">
 	import FlowStatusViewerInner from './FlowStatusViewerInner.svelte'
 	import type { FlowState } from './flows/flowState'
-	import { setContext, untrack } from 'svelte'
+	import { setContext, untrack, type Snippet } from 'svelte'
 	import type { DurationStatus, FlowStatusViewerContext, GraphModuleState } from './graph'
 	import { isOwner as loadIsOwner, type StateStore } from '$lib/utils'
 	import { userStore } from '$lib/stores'
@@ -52,6 +52,8 @@
 		/** Let the details panel be closed, leaving the graph the full width until a step is
 		 * selected again. */
 		closableDetails?: boolean
+		/** Rendered over the details of the selected node, whose id it is given. */
+		stepActions?: Snippet<[string]>
 	}
 
 	let {
@@ -92,7 +94,8 @@
 		groups: groupsProp = undefined,
 		fillHeight = false,
 		hideRunTabs = false,
-		closableDetails = false
+		closableDetails = false,
+		stepActions = undefined
 	}: Props = $props()
 
 	let lastJobId: string = untrack(() => jobId)
@@ -219,5 +222,6 @@
 		{fillHeight}
 		{hideRunTabs}
 		{closableDetails}
+		{stepActions}
 	/>
 {/key}

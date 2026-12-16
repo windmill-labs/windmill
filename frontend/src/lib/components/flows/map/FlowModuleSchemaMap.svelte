@@ -82,6 +82,8 @@
 		suspendStatus?: StateStore<Record<string, { job: Job; nb: number }>>
 		onDelete?: (id: string) => void
 		flowHasChanged?: boolean
+		/** Another view covers the graph, which must then leave the keyboard alone. */
+		suspended?: boolean
 		controlsPosition?: 'top' | 'bottom'
 	}
 
@@ -110,7 +112,8 @@
 		suspendStatus = $bindable({ val: {} }),
 		onDelete,
 		controlsPosition = 'top',
-		flowHasChanged
+		flowHasChanged,
+		suspended = false
 	}: Props = $props()
 
 	const aiChat = getAiChatManager()
@@ -140,7 +143,7 @@
 		if (!moveManager.movingModuleId) return
 
 		function onKeyDown(e: KeyboardEvent) {
-			if (hostActive() && e.key === 'Escape') {
+			if (hostActive() && !suspended && e.key === 'Escape') {
 				moveManager.clearMoving()
 			}
 		}
@@ -548,6 +551,7 @@
 			{showJobStatus}
 			suspendStatus={suspendStatus.val}
 			{flowHasChanged}
+			{suspended}
 			chatInputEnabled={Boolean(flowStore.val.value?.chat_input_enabled)}
 			onDelete={(id) => requestDelete([id])}
 			onDismissRunNode={(id) => onDelete?.(id)}

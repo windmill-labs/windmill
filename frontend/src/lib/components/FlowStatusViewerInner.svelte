@@ -21,7 +21,7 @@
 	import WorkflowTimeline from './WorkflowTimeline.svelte'
 	import DisplayResult from './DisplayResult.svelte'
 
-	import { getContext, setContext, tick, untrack } from 'svelte'
+	import { getContext, setContext, tick, untrack, type Snippet } from 'svelte'
 	import { onDestroy } from 'svelte'
 	import { Badge, Button, Skeleton, Tab } from './common'
 	import Tabs from './common/tabs/Tabs.svelte'
@@ -173,6 +173,7 @@
 		fillHeight?: boolean
 		hideRunTabs?: boolean
 		closableDetails?: boolean
+		stepActions?: Snippet<[string]>
 	}
 
 	let {
@@ -220,7 +221,8 @@
 		groups: groupsProp = undefined,
 		fillHeight = false,
 		hideRunTabs = false,
-		closableDetails = false
+		closableDetails = false,
+		stepActions = undefined
 	}: Props = $props()
 
 	let getTopModuleStates = $derived(topModuleStates ?? localModuleStates)
@@ -2387,6 +2389,9 @@
 											/>
 										{/if}
 									</div>
+									{#if stepActions && selectedNode}
+										{@render stepActions(selectedNode)}
+									{/if}
 									<div class="overflow-auto grow min-h-0">
 										{#if rightColumnSelect == 'timeline'}
 											<FlowTimeline

@@ -171,11 +171,11 @@
 				{/if}
 				{#key status + isWaitingForEvents + stepId + isCanceled + isScheduled + isSkipped + waitingText}
 					<span in:fade={{ duration: 150 }}>
-						{#if status == 'error'}
+						{#if status == 'error' && !isCanceled}
 							Error occurred
 						{:else if isSkipped}
 							Skipped
-						{:else if status == 'done' && isCanceled}
+						{:else if (status == 'done' || status == 'error') && isCanceled}
 							Canceled
 						{:else if status == 'done'}
 							Done

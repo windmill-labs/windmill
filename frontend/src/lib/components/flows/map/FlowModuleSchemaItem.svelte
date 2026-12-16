@@ -510,7 +510,7 @@
 							}}
 							dropdownItems={[
 								{
-									label: 'Test up to here',
+									label: 'Run flow up to here',
 									onClick: () => {
 										if (id) {
 											onTestUpTo?.(id)
