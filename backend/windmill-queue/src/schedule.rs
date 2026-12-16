@@ -825,12 +825,7 @@ pub async fn push_scheduled_job<'c>(
     };
 
     if let Some(tag) = tag.as_deref().filter(|t| !t.is_empty()) {
-        let is_super_admin = windmill_common::auth::is_super_admin_in_workspace(
-            &mut *tx,
-            &email,
-            &schedule.workspace_id,
-        )
-        .await?;
+        let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(&email);
         let checked = crate::check_tag_available_for_push(
             db,
             &schedule.workspace_id,

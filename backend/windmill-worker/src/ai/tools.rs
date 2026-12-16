@@ -1005,12 +1005,7 @@ async fn enqueue_windmill_tool(
             .await
             .is_some_and(|resolved| resolved != ctx.job.tag)
         {
-            let is_super_admin = windmill_common::auth::is_super_admin_in_workspace(
-                ctx.db,
-                email,
-                &ctx.job.workspace_id,
-            )
-            .await?;
+            let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(email);
             let checked = check_tag_available_for_push(
                 ctx.db,
                 &ctx.job.workspace_id,

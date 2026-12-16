@@ -7015,6 +7015,21 @@ async fn test_flow_substep_tag_availability_check(db: Pool<Postgres>) -> anyhow:
         error_message
     );
 
+    // A superadmin run identity, even one that is a member, does not lift a step's tag: a
+    // workspace admin can set it, and add the superadmin as a member.
+    let result =
+        RunJob::from(JobPayload::RawFlow { value: flow.clone(), path: None, restarted_from: None })
+            .as_user("test-user", "test@windmill.dev")
+            .run_until_complete(&db, false, server.addr.port())
+            .await;
+    assert!(!result.success, "a superadmin run identity must not lift the step's tag");
+    let error_result = result.json_result().unwrap();
+    let error_message = error_result["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        error_message.contains("an instance superadmin"),
+        "the refusal should say why: {error_message}"
+    );
+
     // Clean up: reset custom tags
     CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(CustomTags::default()));
 

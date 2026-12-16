@@ -74,9 +74,9 @@ pub async fn check_tag_available_for_workspace(
 ) -> error::Result<()> {
     if let Some(tag) = tag.as_deref().filter(|t| !t.is_empty()) {
         let tags = get_scope_tags(authed);
-        let is_super_admin = windmill_api_auth::is_super_admin_for_tags(db, authed, w_id).await?;
-        let checked = check_tag_available_for_push(db, w_id, tag, args, is_super_admin, tags).await;
-        windmill_api_auth::explain_tag_refusal_authed(db, authed, w_id, checked).await
+        // Job-aware: a WM_TOKEN running as a superadmin must not unlock restricted tags.
+        let is_super_admin = windmill_api_auth::is_super_admin_authed(db, authed).await?;
+        check_tag_available_for_push(db, w_id, tag, args, is_super_admin, tags).await
     } else {
         Ok(())
     }
@@ -92,8 +92,9 @@ pub async fn check_tag_as_written_available_for_workspace(
 ) -> error::Result<()> {
     if let Some(tag) = tag.as_deref().filter(|t| !t.is_empty()) {
         let tags = get_scope_tags(authed);
-        let is_super_admin = windmill_api_auth::is_super_admin_for_tags(db, authed, w_id).await?;
-        let checked = check_tag_available_for_workspace_internal(
+        // Job-aware: a WM_TOKEN running as a superadmin must not unlock restricted tags.
+        let is_super_admin = windmill_api_auth::is_super_admin_authed(db, authed).await?;
+        check_tag_available_for_workspace_internal(
             db,
             w_id,
             tag,
@@ -102,8 +103,7 @@ pub async fn check_tag_as_written_available_for_workspace(
             is_super_admin,
             tags,
         )
-        .await;
-        windmill_api_auth::explain_tag_refusal_authed(db, authed, w_id, checked).await
+        .await
     } else {
         Ok(())
     }

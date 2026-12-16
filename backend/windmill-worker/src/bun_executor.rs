@@ -4350,12 +4350,9 @@ pub async fn handle_wac_v2_output(
                     .filter(|t| !t.is_empty() && *t != job.tag.as_str())
                 {
                     // The workflow's identity picks the tag, whichever identity the task runs as.
-                    let is_super_admin = windmill_common::auth::is_super_admin_in_workspace(
-                        db,
+                    let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(
                         &job.permissioned_as_email,
-                        &job.workspace_id,
-                    )
-                    .await?;
+                    );
                     let step_args =
                         (!matches!(runnable, ChildRunnable::Parent)).then(|| own_args(step));
                     let args =

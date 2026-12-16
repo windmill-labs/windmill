@@ -13,7 +13,7 @@ use windmill_common::{
     DB,
 };
 
-use crate::{explain_tag_refusal_authed, get_scope_tags, is_super_admin_for_tags, ApiAuthed};
+use crate::{get_scope_tags, is_super_admin_authed, ApiAuthed};
 
 /// The run-time rule for naming a Hub path, applied to those a builder saves. A refusal names the
 /// path it is about.
@@ -160,9 +160,10 @@ pub async fn authorize_composed_flow(
     // a job onto a privileged one.
     refs.tags.extend(flow_tag.clone().filter(|t| !t.is_empty()));
     if !refs.tags.is_empty() {
-        let is_super_admin = is_super_admin_for_tags(db, authed, w_id).await?;
+        // Job-aware: a WM_TOKEN running as a superadmin must not unlock restricted tags.
+        let is_super_admin = is_super_admin_authed(db, authed).await?;
         for tag in &refs.tags {
-            let checked = windmill_common::jobs::check_tag_available_for_workspace_internal(
+            windmill_common::jobs::check_tag_available_for_workspace_internal(
                 db,
                 w_id,
                 tag,
@@ -171,8 +172,7 @@ pub async fn authorize_composed_flow(
                 is_super_admin,
                 get_scope_tags(authed),
             )
-            .await;
-            explain_tag_refusal_authed(db, authed, w_id, checked).await?;
+            .await?;
         }
     }
 

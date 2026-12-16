@@ -441,37 +441,12 @@ pub async fn is_super_admin_email<'c>(db: impl sqlx::PgExecutor<'c>, email: &str
     Ok(is_admin)
 }
 
-/// Superadmin status of a job's run identity within the job's workspace: an
-/// instance superadmin counts only while an active member of `w_id`. A job can
-/// run as a superadmin who belongs to no `usr` row there, and the tag and quota
-/// exemptions derived from this must not reach past what a member could do.
-/// `admins` is the superadmins' own workspace, often with no `usr` row for them
-/// (a fresh instance has none), so there every superadmin counts as a member.
-pub async fn is_super_admin_in_workspace<'c>(
-    db: impl sqlx::PgExecutor<'c>,
-    email: &str,
-    w_id: &str,
-) -> Result<bool> {
-    if email == SUPERADMIN_SECRET_EMAIL || email == SUPERADMIN_NOTIFICATION_EMAIL {
-        return Ok(true);
-    }
-    if w_id == "admins" {
-        return is_super_admin_email(db, email).await;
-    }
-
-    sqlx::query_scalar!(
-        "SELECT EXISTS (
-            SELECT 1 FROM password p
-            JOIN usr u ON u.email = p.email AND u.workspace_id = $2 AND NOT u.disabled
-            WHERE p.email = $1 AND p.super_admin
-        )",
-        email,
-        w_id
-    )
-    .fetch_one(db)
-    .await
-    .map_err(|e| Error::internal_err(format!("fetching super admin: {e:#}")))
-    .map(|b| b.unwrap_or(false))
+/// Whether a job's run identity lifts its tag restrictions: only for the reserved internal
+/// identities. A workspace admin can make a flow, schedule or script run as a superadmin (and can
+/// add that superadmin to the workspace), so a superadmin run identity says nothing about who
+/// chose the tag. A superadmin starting a job directly is exempt at the API, from their session.
+pub fn run_identity_lifts_tag_restrictions(email: &str) -> bool {
+    email == SUPERADMIN_SECRET_EMAIL || email == SUPERADMIN_NOTIFICATION_EMAIL
 }
 
 /// The three reserved internal identities that grant instance-superadmin at
@@ -517,25 +492,24 @@ pub fn validate_on_behalf_of(
     Ok(())
 }
 
-/// Says, on a refused tag, why a superadmin identity was not exempt from it: the identity is not a
-/// member of `w_id`. Without it the refusal reads like one for an ordinary member, and an admin
-/// has nothing to act on. Only reads the database on the error path. Every `BadRequest` the tag
-/// checks return is a refusal a member superadmin is exempt from; one that is not must not reach here.
+/// Says, on a refused tag, why a superadmin run identity was not exempt from it (see
+/// [`run_identity_lifts_tag_restrictions`]). Without it the refusal reads like one for an ordinary
+/// member, and the superadmin has nothing to act on. Only reads the database on the error path.
+/// Every `BadRequest` the tag checks return is a tag refusal; one that is not must not reach here.
 pub async fn explain_tag_refusal<T>(db: &DB, email: &str, w_id: &str, r: Result<T>) -> Result<T> {
     let Err(Error::BadRequest(msg)) = r else {
         return r;
     };
-    let non_member_super_admin = is_super_admin_email(db, email).await.unwrap_or(false)
-        && !is_super_admin_in_workspace(db, email, w_id)
-            .await
-            .unwrap_or(true);
-    if !non_member_super_admin {
+    if run_identity_lifts_tag_restrictions(email)
+        || !is_super_admin_email(db, email).await.unwrap_or(false)
+    {
         return Err(Error::BadRequest(msg));
     }
     Err(Error::BadRequest(format!(
-        "{msg}. It runs as {email}, an instance superadmin who is not a member of workspace \
-         {w_id}: superadmins use restricted tags only in workspaces they belong to. Add {email} \
-         to {w_id}, or run it as a member of {w_id}"
+        "{msg}. It runs as {email}, an instance superadmin, but only a job a superadmin starts \
+         directly may use tags reserved for other workspaces: flow steps, schedules and tasks \
+         follow the tags of {w_id}. To use this tag here, a superadmin can add {w_id} to the \
+         custom tag, or set the tag on the flow itself"
     )))
 }
 
@@ -779,8 +753,7 @@ pub async fn get_groups_for_user<'e, E: sqlx::PgExecutor<'e>>(
     )
     .fetch_all(db)
     .await?
-    .into_iter()
-    .filter_map(|x| x)
+    .into_iter().filter_map(|x| x)
     .collect();
     Ok(groups)
 }

@@ -369,31 +369,6 @@ pub async fn is_super_admin_authed(db: &DB, authed: &ApiAuthed) -> error::Result
     is_super_admin_email(db, &authed.email).await
 }
 
-/// The tag exemption a superadmin caller gets, held to the same membership rule as the workers'
-/// checks ([`windmill_common::auth::is_super_admin_in_workspace`]). A job token never gets it.
-pub async fn is_super_admin_for_tags(
-    db: &DB,
-    authed: &ApiAuthed,
-    w_id: &str,
-) -> error::Result<bool> {
-    Ok(is_super_admin_authed(db, authed).await?
-        && windmill_common::auth::is_super_admin_in_workspace(db, &authed.email, w_id).await?)
-}
-
-/// [`windmill_common::auth::explain_tag_refusal`] for a caller. A job token or a withheld session
-/// is never exempt, whatever its membership, so its refusal is left as it is.
-pub async fn explain_tag_refusal_authed<T>(
-    db: &DB,
-    authed: &ApiAuthed,
-    w_id: &str,
-    r: error::Result<T>,
-) -> error::Result<T> {
-    if authed.job_id.is_some() || authed.super_admin_withheld {
-        return r;
-    }
-    windmill_common::auth::explain_tag_refusal(db, &authed.email, w_id, r).await
-}
-
 /// The caller's row in a workspace other than the one the request was authenticated against.
 pub struct OtherWorkspaceMembership {
     pub username: String,

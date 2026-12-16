@@ -988,8 +988,7 @@ async fn restart_perpetual_run(
     // tag is the script's own and names no worker group to gain access to.
     if dedicated_worker != Some(true) {
         if let Some(tag) = tag.filter(|tag| !tag.is_empty()) {
-            let is_super_admin =
-                windmill_common::auth::is_super_admin_in_workspace(db, &email, w_id).await?;
+            let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(&email);
             let checked = check_tag_available_for_push(
                 db,
                 w_id,
@@ -6817,8 +6816,8 @@ lazy_static::lazy_static! {
 
 #[cfg(feature = "cloud")]
 lazy_static::lazy_static! {
-    // (workspace_id, email) -> (is_super_admin, expiry_timestamp)
-    static ref SUPERADMIN_CACHE: Arc<RwLock<HashMap<(String, String), (bool, std::time::Instant)>>> =
+    // Cache for superadmin status: email -> (is_super_admin, expiry_timestamp)
+    static ref SUPERADMIN_CACHE: Arc<RwLock<HashMap<String, (bool, std::time::Instant)>>> =
         Arc::new(RwLock::new(HashMap::new()));
 }
 
@@ -6826,29 +6825,33 @@ lazy_static::lazy_static! {
 const SUPERADMIN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[cfg(feature = "cloud")]
-async fn is_superadmin_cached(
-    db: &Pool<Postgres>,
-    email: &str,
-    workspace_id: &str,
-) -> Result<bool, Error> {
+async fn is_superadmin_cached(db: &Pool<Postgres>, email: &str) -> Result<bool, Error> {
     let now = std::time::Instant::now();
-    let key = (workspace_id.to_string(), email.to_string());
 
+    // Try to get from cache first
     {
         let cache = SUPERADMIN_CACHE.read().await;
-        if let Some((is_super_admin, expiry)) = cache.get(&key) {
+        if let Some((is_super_admin, expiry)) = cache.get(email) {
             if *expiry > now {
                 return Ok(*is_super_admin);
             }
         }
     }
 
+    // Cache miss or expired, fetch from database
     let is_super_admin =
-        windmill_common::auth::is_super_admin_in_workspace(db, email, workspace_id).await?;
+        sqlx::query_scalar!("SELECT super_admin FROM password WHERE email = $1", email)
+            .fetch_optional(db)
+            .await?
+            .unwrap_or(false);
 
+    // Update cache
     {
         let mut cache = SUPERADMIN_CACHE.write().await;
-        cache.insert(key, (is_super_admin, now + SUPERADMIN_CACHE_TTL));
+        cache.insert(
+            email.to_string(),
+            (is_super_admin, now + SUPERADMIN_CACHE_TTL),
+        );
     }
 
     Ok(is_super_admin)
@@ -7194,7 +7197,10 @@ async fn push_inner<'c, 'd>(
         };
 
         if !team_plan_status.premium || team_plan_status.is_past_due {
-            let is_super_admin = is_superadmin_cached(db, email, workspace_id).await?;
+            // A superadmin's identity can be any job's run identity, set by a workspace admin, so
+            // it lifts the quota only in the superadmins' own workspace.
+            let is_super_admin =
+                workspace_id == "admins" && is_superadmin_cached(db, email).await?;
 
             #[cfg(feature = "private")]
             let recovery_email = crate::jobs_ee::SCHEDULE_RECOVERY_HANDLER_USER_EMAIL;
