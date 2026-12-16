@@ -478,6 +478,7 @@ pub async fn push_scheduled_job<'c>(
         } else {
             None
         };
+    let is_maintenance = maintenance_payload.is_some();
 
     // If schedule handler is defined, wrap the scheduled job in a synthetic flow
     // with the handler as the first step (with stop_after_if to skip if handler returns false)
@@ -824,7 +825,13 @@ pub async fn push_scheduled_job<'c>(
         }
     };
 
-    if let Some(tag) = tag.as_deref().filter(|t| !t.is_empty()) {
+    // A managed maintenance occurrence pins `duckdb` itself (the schedule API refuses its reserved
+    // path), so no caller chose that tag: checking it against the custom tags would refuse every
+    // occurrence on an instance that does not list `duckdb` there.
+    if let Some(tag) = tag
+        .as_deref()
+        .filter(|t| !t.is_empty() && !(is_maintenance && *t == "duckdb"))
+    {
         let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(&email);
         let checked = crate::check_tag_available_for_push(
             db,

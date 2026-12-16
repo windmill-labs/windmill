@@ -154,7 +154,8 @@
 				if ('value' in importRaw) {
 					seedSummary = importRaw.summary ?? ''
 					seedValue = importRaw.value
-					seedPolicy = importRaw.policy ?? emptyPolicy
+					// The import becomes a new app, which runs isolated whatever the file says.
+					seedPolicy = importRaw.policy ? { ...importRaw.policy, sandbox: true } : emptyPolicy
 				} else {
 					seedValue = importRaw
 				}

@@ -41217,11 +41217,13 @@ components:
         sandbox:
           type: boolean
           description: >
-            Publisher opt-in to app sandbox isolation (alpha). When true the app
-            is isolated from each viewer's Windmill session. When false/absent
-            the app runs same-origin with the session of viewers who are members
-            of the app's workspace; anonymous viewers and everyone else always
-            get the isolated render.
+            App sandbox isolation. When true or absent the app is isolated from
+            each viewer's Windmill session. New apps always run isolated: the
+            server stores true on create and refuses false, except on an app
+            that was not isolated when this rule came in (`sandbox_optional`), where false runs the
+            app same-origin with the session of viewers who are members of the
+            app's workspace; anonymous viewers and everyone else always get the
+            isolated render.
         frontend_sdk_scopes:
           type: array
           items:
@@ -41638,6 +41640,12 @@ components:
           default: []
         icon:
           $ref: "#/components/schemas/AppIcon"
+        sandbox_optional:
+          type: boolean
+          description: |
+            The app was not isolated when new apps started running isolated, so its deployer may turn
+            `policy.sandbox` off. Absent means false: the app always runs isolated.
+            Returned by the get-app-by-path endpoints (full and lite) only.
       required:
         - id
         - workspace_id
