@@ -64,13 +64,6 @@ use crate::types::RunJobQuery;
 // Tag / license checks
 // ---------------------------------------------------------------------------
 
-/// The tag exemption a superadmin caller gets, held to the same membership rule as the workers'
-/// checks ([`windmill_common::auth::is_super_admin_in_workspace`]). A job token never gets it.
-async fn is_super_admin_for_tags(db: &DB, authed: &ApiAuthed, w_id: &str) -> error::Result<bool> {
-    Ok(windmill_api_auth::is_super_admin_authed(db, authed).await?
-        && windmill_common::auth::is_super_admin_in_workspace(db, &authed.email, w_id).await?)
-}
-
 /// `args` must be the ones the job is pushed with, see [`windmill_queue::check_tag_available_for_push`].
 pub async fn check_tag_available_for_workspace(
     db: &DB,
@@ -81,9 +74,9 @@ pub async fn check_tag_available_for_workspace(
 ) -> error::Result<()> {
     if let Some(tag) = tag.as_deref().filter(|t| !t.is_empty()) {
         let tags = get_scope_tags(authed);
-        let is_super_admin = is_super_admin_for_tags(db, authed, w_id).await?;
+        let is_super_admin = windmill_api_auth::is_super_admin_for_tags(db, authed, w_id).await?;
         let checked = check_tag_available_for_push(db, w_id, tag, args, is_super_admin, tags).await;
-        windmill_common::auth::explain_tag_refusal(db, &authed.email, w_id, checked).await
+        windmill_api_auth::explain_tag_refusal_authed(db, authed, w_id, checked).await
     } else {
         Ok(())
     }
@@ -99,7 +92,7 @@ pub async fn check_tag_as_written_available_for_workspace(
 ) -> error::Result<()> {
     if let Some(tag) = tag.as_deref().filter(|t| !t.is_empty()) {
         let tags = get_scope_tags(authed);
-        let is_super_admin = is_super_admin_for_tags(db, authed, w_id).await?;
+        let is_super_admin = windmill_api_auth::is_super_admin_for_tags(db, authed, w_id).await?;
         let checked = check_tag_available_for_workspace_internal(
             db,
             w_id,
@@ -110,7 +103,7 @@ pub async fn check_tag_as_written_available_for_workspace(
             tags,
         )
         .await;
-        windmill_common::auth::explain_tag_refusal(db, &authed.email, w_id, checked).await
+        windmill_api_auth::explain_tag_refusal_authed(db, authed, w_id, checked).await
     } else {
         Ok(())
     }

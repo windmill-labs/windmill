@@ -519,7 +519,8 @@ pub fn validate_on_behalf_of(
 
 /// Says, on a refused tag, why a superadmin identity was not exempt from it: the identity is not a
 /// member of `w_id`. Without it the refusal reads like one for an ordinary member, and an admin
-/// has nothing to act on. Only reads the database on the error path.
+/// has nothing to act on. Only reads the database on the error path. Every `BadRequest` the tag
+/// checks return is a refusal a member superadmin is exempt from; one that is not must not reach here.
 pub async fn explain_tag_refusal<T>(db: &DB, email: &str, w_id: &str, r: Result<T>) -> Result<T> {
     let Err(Error::BadRequest(msg)) = r else {
         return r;
