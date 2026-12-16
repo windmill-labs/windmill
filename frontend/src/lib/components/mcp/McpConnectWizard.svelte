@@ -7,18 +7,13 @@
 		RadioCard
 	} from '$lib/components/common'
 	import Select from '$lib/components/select/Select.svelte'
-	import MultiSelect from '$lib/components/select/MultiSelect.svelte'
-	import { safeSelectItems } from '$lib/components/select/utils.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import CopyableCodeBlock from '$lib/components/details/CopyableCodeBlock.svelte'
 	import McpToolsModal from '$lib/components/mcp/McpToolsModal.svelte'
-	import {
-		ACCESS_SCOPES,
-		MCP_FOLDERS_PREFIX
-	} from '$lib/components/mcp/McpAccessPicker.svelte'
+	import { ACCESS_SCOPES } from '$lib/components/mcp/McpAccessPicker.svelte'
 	import { ACCESS_HINTS } from '$lib/components/mcp/workspaceAccess'
 	import type { ToolsetLevel } from '$lib/components/mcp/toolsets.svelte'
-	import { FolderService, UserService, WorkspaceService } from '$lib/gen'
+	import { UserService, WorkspaceService } from '$lib/gen'
 	import { workspaceStore } from '$lib/stores'
 	import { apiBaseUrl } from '$lib/apiBaseUrl.svelte'
 	import { base } from '$app/paths'
@@ -50,8 +45,6 @@
 	let selectedWorkspace = $state<string>($workspaceStore ?? '')
 	let workspaces = $state<Array<{ id: string; name: string }>>([])
 	let accessLevel = $state<ToolsetLevel>('full')
-	let selectedFolders = $state<string[]>([])
-	let availableFolders = $state<string[]>([])
 
 	// Step 2: Connect method
 	let authMethod = $state<'oauth' | 'token'>('oauth')
@@ -73,23 +66,6 @@
 			.catch(() => {})
 	})
 
-	$effect(() => {
-		if (workspaceMode !== 'specific' || !selectedWorkspace) {
-			availableFolders = []
-			selectedFolders = []
-			return
-		}
-		FolderService.listFolderNames({ workspace: selectedWorkspace })
-			.then((names) => {
-				availableFolders = names
-					.filter((n) => n !== 'app_groups' && n !== 'app_custom' && n !== 'app_themes')
-					.map((n) => `f/${n}`)
-			})
-			.catch(() => {
-				availableFolders = []
-			})
-	})
-
 	const mcpOrigin = $derived(typeof window === 'undefined' ? '' : apiBaseUrl('mcp'))
 	const mcpUrl = $derived(
 		workspaceMode === 'specific' && selectedWorkspace && authMethod === 'oauth'
@@ -101,9 +77,6 @@
 		const s = [...ACCESS_SCOPES[accessLevel]]
 		if (workspaceMode === 'specific' && selectedWorkspace) {
 			s.push(`mcp:workspaces:${selectedWorkspace}`)
-		}
-		if (selectedFolders.length > 0) {
-			s.push(`${MCP_FOLDERS_PREFIX}${selectedFolders.join(',')}`)
 		}
 		return s
 	})
@@ -140,9 +113,7 @@
 
 	function goToStep2() {
 		step = 2
-		logFeatureUsage('mcp', 'connect_wizard', {
-			key: selectedFolders.length > 0 ? 'with_folders' : 'oauth_session'
-		})
+		logFeatureUsage('mcp', 'connect_wizard', { key: 'oauth_session' })
 	}
 
 	async function handleGenerateToken() {
@@ -265,24 +236,6 @@
 				<p class="text-2xs text-secondary">{ACCESS_HINTS[accessLevel]}</p>
 			</div>
 
-			<!-- Optional folder scope -->
-			{#if workspaceMode === 'specific' && selectedWorkspace}
-				<div class="flex flex-col gap-1">
-					<span class="text-xs font-semibold text-emphasis">
-						Folder scope <span class="font-normal text-secondary">(optional)</span>
-					</span>
-					<MultiSelect
-						items={safeSelectItems(availableFolders)}
-						bind:value={selectedFolders}
-						placeholder="All accessible folders"
-					/>
-					<p class="text-2xs text-secondary">
-						Restricts session tools (list, read, edit, run, deploy) to items under the selected
-						folders.
-					</p>
-				</div>
-			{/if}
-
 			<!-- Discoverability cross-link to MCP Toolsets -->
 			<div
 				class="flex items-start gap-2.5 rounded-md border bg-surface-secondary/50 px-3 py-2.5 text-xs text-secondary"
@@ -338,9 +291,6 @@
 				<div class="flex items-center gap-2">
 					<span class="text-xs font-semibold text-emphasis">Windmill MCP URL</span>
 					<Badge color="blue">Session</Badge>
-					{#if authMethod === 'token' && selectedFolders.length > 0}
-						<Badge color="indigo">{selectedFolders.length} folder scope(s)</Badge>
-					{/if}
 				</div>
 				<div
 					class="flex items-center justify-between gap-2 rounded-md border bg-surface-secondary px-2.5 py-1.5"
@@ -355,14 +305,7 @@
 					<ShieldCheck size={15} class="mt-0.5 shrink-0 text-green-600" />
 					<span>
 						Paste the URL above into Claude, ChatGPT, Cursor, or any Streamable HTTP MCP client.
-						You'll be prompted to sign in and confirm your workspace, access level, and optional
-						folder scopes.
-						{#if selectedFolders.length > 0}
-							<strong class="text-primary">
-								Note: OAuth scopes are confirmed during browser sign-in — re-select your folders
-								({selectedFolders.join(', ')}) on the approval screen.
-							</strong>
-						{/if}
+						You'll be prompted to sign in and confirm your workspace and access level.
 					</span>
 				</div>
 			{:else}

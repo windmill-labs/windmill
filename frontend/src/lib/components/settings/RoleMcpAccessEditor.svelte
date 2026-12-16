@@ -68,7 +68,10 @@
 
 	const effective = $derived(setting?.access ?? instanceLimit?.access ?? ROLE)
 	const effectiveAllowToolsets = $derived(
-		effective !== 'off' && (setting?.allow_toolsets ?? instanceLimit?.allow_toolsets ?? true)
+		effective !== 'off' &&
+			(setting !== undefined
+				? (setting.allow_toolsets ?? true)
+				: (instanceLimit?.allow_toolsets ?? true))
 	)
 	// Unset follows the layer below: the instance's setting, or the role itself.
 	const unset = $derived(inherits ? INHERIT : ROLE)

@@ -700,7 +700,6 @@
 					max={ceiling}
 					initialScopes={scopes}
 					sessionOnly={isGateway}
-					allowFolderScopes={Boolean(scopeWorkspaceId)}
 					bind:scopes
 					bind:access={() => access, setAccess}
 				>
