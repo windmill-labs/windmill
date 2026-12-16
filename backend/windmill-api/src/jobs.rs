@@ -1653,9 +1653,11 @@ async fn get_flow_job_debug_info(
                 JobResult::SingleJob(job) => job_ids.push(job.clone()),
             }
         }
+        let scope_tags = opt_authed.as_ref().and_then(get_scope_tags);
         for job_id in job_ids {
             let job = GetQuery::new()
                 .with_auth(&opt_authed)
+                .with_in_tags(scope_tags.as_ref())
                 .fetch(&db, &job_id, &w_id)
                 .await;
             if let Ok(job) = job {
@@ -4591,6 +4593,53 @@ async fn get_args(
     }
 }
 
+#[derive(Deserialize)]
+pub(crate) struct InputArgsQuery {
+    input: Option<bool>,
+    allow_large: Option<bool>,
+}
+
+/// `inputs/{id}/args`: a saved input's arguments, or a past run's, read under the same gate
+/// as `get_args` so a token reads no run there that it could not read through the jobs routes.
+pub(crate) async fn get_input_or_job_args(
+    authed: ApiAuthed,
+    tokened: Tokened,
+    Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
+    Query(q): Query<InputArgsQuery>,
+    Path((w_id, id)): Path<(String, Uuid)>,
+) -> JsonResult<Value> {
+    let allow_large = q.allow_large.unwrap_or(true);
+    if q.input != Some(true) {
+        let tags = get_scope_tags(&authed);
+        let record = sqlx::query!(
+            "SELECT created_by AS \"created_by!\",
+                CASE WHEN pg_column_size(args) < 40000 OR $4 THEN args
+                    ELSE '\"WINDMILL_TOO_BIG\"'::jsonb END AS args
+            FROM v2_job
+            WHERE id = $1 AND workspace_id = $2 AND ($3::text[] IS NULL OR tag = ANY($3))",
+            id,
+            &w_id,
+            tags.as_ref().map(|v| v.as_slice()) as Option<&[&str]>,
+            allow_large,
+        )
+        .fetch_optional(&db)
+        .await?;
+        if let Some(record) = record {
+            require_job_read_access(&db, &user_db, &authed, &w_id, &id, &record.created_by, None)
+                .await?;
+            log_job_view(&db, Some(&authed), Some(&tokened.token), &w_id, &id).await?;
+            return Ok(Json(record.args.unwrap_or_default()));
+        }
+        if q.input == Some(false) {
+            return Err(Error::NotFound(format!("Input args {id} not found")));
+        }
+    }
+    let args =
+        windmill_api_inputs::get_saved_input_args(&authed, user_db, &w_id, id, allow_large).await?;
+    Ok(Json(not_found_if_none(args, "Input args", id.to_string())?))
+}
+
 async fn get_started_at_by_ids(
     Extension(db): Extension<DB>,
     Path(w_id): Path<String>,
@@ -4646,10 +4695,8 @@ struct ListableQueuedJob {
 /// top-level runs of the runnables it names. A step is read by id, under its flow. No-op
 /// for every caller whose lists are not path-filtered (see `job_list_path_filter`).
 fn confine_list_to_read_scope(sqlb: &mut SqlBuilder, authed: &ApiAuthed) {
-    if let windmill_api_auth::ScopePathFilter::Restricted { exact, prefix } =
-        windmill_api_auth::scopes::job_list_path_filter(authed.scopes.as_deref())
-    {
-        and_where_root_run_at_paths(sqlb, &exact, &prefix);
+    if let Some(clause) = job_list_read_scope_clause(authed.scopes.as_deref()) {
+        sqlb.and_where(clause);
     }
 }
 
@@ -5946,9 +5993,11 @@ async fn get_approval_info(
     // of the run, and with it the answer to an approval without conditions, which the
     // holder of this approval could give already.
     // Not for a token whose reads are confined: the link would outlive it and serve any
-    // member, which is why `job_view_token` is refused to it too.
+    // member, which is why `job_view_token` is refused to it too. A tag-scoped token gets one
+    // only for a run its tags reach, as from `job_view_token`.
     let confined = opt_authed.as_ref().is_some_and(|authed| {
         windmill_api_auth::scopes::job_read_confinement(authed.scopes.as_deref()).is_some()
+            || (get_scope_tags(authed).is_some() && !reads_run)
     });
     let view_token = if confined {
         None
@@ -7374,10 +7423,8 @@ pub async fn get_flow_user_state(
     Extension(user_db): Extension<UserDB>,
     Path((w_id, job_id, key)): Path<(String, Uuid, String)>,
 ) -> error::JsonResult<Option<serde_json::Value>> {
-    // Reachable by a `jobs:run` token (it is one of the by-id routes a run needs), so
-    // apply the same run-scope confinement as the other single-job reads. RLS below
-    // still governs which jobs the owner's identity can see at all.
-    require_job_within_read_scope(&db, &authed, &w_id, &job_id).await?;
+    // Neither table read below carries the job's visibility, so the job's read gate decides.
+    require_job_update_read_access(&db, &user_db, &authed, &w_id, &job_id, None).await?;
     let mut tx = user_db.begin(&authed).await?;
     let r = sqlx::query_scalar!(
         r#"

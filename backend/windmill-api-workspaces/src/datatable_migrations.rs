@@ -1083,11 +1083,11 @@ pub struct DatatableMigration {
 }
 
 async fn list_datatable_migrations(
-    _authed: ApiAuthed,
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path(w_id): Path<String>,
 ) -> JsonResult<Vec<DatatableMigration>> {
-    let migrations = sqlx::query_as!(
+    let mut migrations = sqlx::query_as!(
         DatatableMigration,
         "SELECT datatable, timestamp, name, code_up, code_down FROM datatable_migrations \
          WHERE workspace_id = $1 ORDER BY datatable, timestamp ASC",
@@ -1095,6 +1095,35 @@ async fn list_datatable_migrations(
     )
     .fetch_all(&db)
     .await?;
+
+    // Only the data tables the caller reaches, as `datatable_migrations_status` answers per table.
+    // When the governing data table cannot be resolved (removed from the settings, a dangling
+    // pointer), nobody is shown to reach it, so only workspace admins see its migrations.
+    let mut reached = HashMap::new();
+    for m in &migrations {
+        if !reached.contains_key(&m.datatable) {
+            let ok = match windmill_common::workspaces::resolve_governing_datatable(
+                &db,
+                &w_id,
+                &m.datatable,
+            )
+            .await
+            {
+                Ok(governing) => crate::datatable_permissions::ensure_reaches_governing_datatable(
+                    &db,
+                    &w_id,
+                    &m.datatable,
+                    &governing,
+                    &authed,
+                )
+                .await
+                .is_ok(),
+                Err(_) => authed.is_admin,
+            };
+            reached.insert(m.datatable.clone(), ok);
+        }
+    }
+    migrations.retain(|m| reached.get(&m.datatable).copied().unwrap_or(false));
 
     Ok(Json(migrations))
 }

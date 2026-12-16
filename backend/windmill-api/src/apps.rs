@@ -5555,6 +5555,12 @@ async fn execute_component(
                 "Your role cannot run preview jobs in this workspace".to_string(),
             ));
         }
+        // A preview runs as the caller, not on the app's policy.
+        if !caps.run {
+            return Err(Error::PermissionDenied(
+                "Your role cannot run scripts, flows or AI agents in this workspace".to_string(),
+            ));
+        }
         check_scopes(authed, || format!("jobs:run"))?;
         require_path_read_access_for_preview(authed, &preview_path.map(str::to_string))?;
         if let Some(id) = payload.id {
