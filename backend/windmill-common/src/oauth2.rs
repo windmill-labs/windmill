@@ -224,20 +224,6 @@ pub fn entra_login_entry_problem(
     (tenancy.names_no_tenant() && !previously_unbounded).then(|| ENTRA_TENANT_REQUIRED.to_string())
 }
 
-/// The Microsoft logins of an `oauths` setting that name no tenant.
-pub fn entra_logins_naming_no_tenant(oauths: &serde_json::Value) -> Vec<String> {
-    let Some(entries) = oauths.as_object() else {
-        return vec![];
-    };
-    entries
-        .iter()
-        .filter(|(name, entry)| {
-            entry_entra_tenancy(name, entry).is_some_and(|t| t.names_no_tenant())
-        })
-        .map(|(name, _)| name.clone())
-        .collect()
-}
-
 /// Whether the claims of an Entra ID token belong to one of `expected` tenant ids: `tid` is
 /// one of them, and the issuer, when present, is that tenant's
 /// (`https://<host>/<tid>/v2.0`, or `https://sts.windows.net/<tid>/` for v1 tokens).
