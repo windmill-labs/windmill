@@ -159,6 +159,10 @@
 	)
 	let approved = $derived(deployed ? approval.current?.approved === true : true)
 	let canLoad = $derived(deployed ? approved : open || openedOnce)
+	// A redeploy takes the approval back: load again once the new version is approved.
+	$effect(() => {
+		if (!approved) neverLoaded = true
+	})
 
 	$effect(() => {
 		if (_items.value && value !== undefined && isSelect) {
