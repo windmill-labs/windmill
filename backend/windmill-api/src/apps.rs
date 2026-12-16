@@ -3490,6 +3490,73 @@ fn validate_raw_app_path_keys(value: &RawValue) -> Result<()> {
     Ok(())
 }
 
+/// Who started the job `authed` comes from, when that is not the user the job runs as: a job can
+/// run as another member (an on-behalf-of run, a trigger or schedule's identity). `None` outside a
+/// job, for a job that user started, and for one run from a schedule or trigger they last edited.
+/// A schedule or trigger starter is a name like `schedule-<path>`, which no member holds
+/// (usernames are `[A-Za-z0-9_]`), cut to the 50 characters `created_by` columns take.
+pub(crate) async fn job_started_by_other(
+    db: &DB,
+    authed: &ApiAuthed,
+    w_id: &str,
+) -> Result<Option<String>> {
+    let Some(job_id) = authed.job_id else {
+        return Ok(None);
+    };
+    // A flow step carries its flow's trigger on the root job.
+    let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT j.created_by, r.trigger_kind::text, r.trigger
+            FROM v2_job j
+            LEFT JOIN v2_job r ON r.id = COALESCE(j.root_job, j.parent_job, j.id)
+            WHERE j.id = $1 AND j.workspace_id = $2",
+    )
+    .bind(job_id)
+    .bind(w_id)
+    .fetch_optional(db)
+    .await?;
+    let Some((started_by, trigger_kind, trigger)) = row else {
+        return Ok(None);
+    };
+    if started_by == authed.username {
+        return Ok(None);
+    }
+    let table = match trigger_kind.as_deref() {
+        Some("schedule") => Some("schedule"),
+        Some("http") => Some("http_trigger"),
+        Some("websocket") => Some("websocket_trigger"),
+        Some("kafka") => Some("kafka_trigger"),
+        Some("email") => Some("email_trigger"),
+        Some("nats") => Some("nats_trigger"),
+        Some("postgres") => Some("postgres_trigger"),
+        Some("sqs") => Some("sqs_trigger"),
+        Some("gcp") => Some("gcp_trigger"),
+        Some("mqtt") => Some("mqtt_trigger"),
+        Some("amqp") => Some("amqp_trigger"),
+        Some("azure") => Some("azure_trigger"),
+        _ => None,
+    };
+    if let (Some(table), Some(trigger)) = (table, trigger) {
+        let edited_by: Option<String> = sqlx::query_scalar(&format!(
+            "SELECT edited_by FROM {table} WHERE workspace_id = $1 AND path = $2"
+        ))
+        .bind(w_id)
+        .bind(&trigger)
+        .fetch_optional(db)
+        .await?;
+        if edited_by.as_deref() == Some(authed.username.as_str()) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(started_by.chars().take(50).collect()))
+}
+
+/// The username a new app version is stamped with, which `version_trust` reads as who deployed it.
+async fn version_author(db: &DB, authed: &ApiAuthed, w_id: &str) -> Result<String> {
+    Ok(job_started_by_other(db, authed, w_id)
+        .await?
+        .unwrap_or_else(|| authed.username.clone()))
+}
+
 async fn create_app_internal<'a>(
     authed: ApiAuthed,
     db: sqlx::Pool<sqlx::Postgres>,
@@ -3705,13 +3772,14 @@ async fn create_app_internal<'a>(
     if matches!(value, Cow::Owned(_)) {
         tracing::warn!(path = %app.path, "stripped NUL character(s) from app value on create");
     }
+    let author = version_author(&db, &authed, w_id).await?;
     let v_id = sqlx::query_scalar!(
         "INSERT INTO app_version
             (app_id, value, created_by, raw_app)
             VALUES ($1, $2::text::json, $3, $4) RETURNING id",
         id,
         value.as_ref(),
-        authed.username,
+        author,
         raw_app
     )
     .fetch_one(&mut *tx)
@@ -5049,13 +5117,14 @@ async fn update_app_internal<'a>(
         if matches!(value, Cow::Owned(_)) {
             tracing::warn!(path = %npath, "stripped NUL character(s) from app value on update");
         }
+        let author = version_author(&db, &authed, w_id).await?;
         let v_id = sqlx::query_scalar!(
             "INSERT INTO app_version
                 (app_id, value, created_by, raw_app)
                 VALUES ($1, $2::text::json, $3, $4) RETURNING id",
             app_id,
             value.as_ref(),
-            authed.username,
+            author,
             raw_app
         )
         .fetch_one(&mut *tx)
