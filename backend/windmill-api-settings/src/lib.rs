@@ -23,6 +23,7 @@ mod datatable_roles_oss;
 #[cfg(feature = "private")]
 mod ee;
 pub mod ee_oss;
+mod email_domain_check;
 #[cfg(feature = "parquet")]
 mod log_cleanup;
 #[cfg(feature = "parquet")]
@@ -167,6 +168,18 @@ pub fn global_service() -> Router {
         )
         .route("/instance_config/yaml", get(get_instance_config_yaml))
         .route("/test_smtp", post(test_email))
+        .route(
+            "/check_email_domain",
+            post(email_domain_check::check_email_domain),
+        )
+        .route(
+            "/email_domain_test",
+            post(email_domain_check::start_email_domain_test),
+        )
+        .route(
+            "/email_domain_test/{id}",
+            get(email_domain_check::get_email_domain_test_email),
+        )
         .route("/smtp_configured", get(get_smtp_configured))
         .route("/test_license_key", post(test_license_key))
         .route("/send_stats", post(send_stats))

@@ -86,37 +86,6 @@ import { mcpUnavailableMessage } from './global/mcpUnavailable'
 import { isAgentStream } from '../../aiAgentResult'
 import { hubPicksIn, sentAllowed, type HubPicks } from '$lib/hubPicks'
 
-// Prettify function for code arguments - extracts and formats code from JSON
-function prettifyCodeArguments(content: string): string {
-	let codeContent = content
-
-	// If it's a JSON string, try to extract the code property
-	if (typeof content === 'string' && content.trim().startsWith('{')) {
-		try {
-			const parsed = JSON.parse(content)
-			if (parsed.code) {
-				codeContent = parsed.code
-			}
-		} catch {
-			// If JSON is incomplete during streaming, try to extract manually
-			// Remove leading { "code": " or {"code":"
-			codeContent = content.replace(/^\{\s*"code"\s*:\s*"/, '')
-			// Remove trailing } if it exists
-			codeContent = codeContent.replace(/"\s*}\s*$/, '')
-		}
-	}
-
-	// Convert escaped newlines to actual newlines
-	codeContent = codeContent.replace(/\\n/g, '\n')
-
-	// Convert other common escape sequences
-	codeContent = codeContent.replace(/\\t/g, '\t')
-	codeContent = codeContent.replace(/\\"/g, '"')
-	codeContent = codeContent.replace(/\\\\/g, '\\')
-
-	return codeContent
-}
-
 function decodeEscapedToolString(content: string): string {
 	return content
 		.replace(/\\n/g, '\n')
@@ -271,7 +240,6 @@ function prettifyModuleValue(content: string): string {
 
 // Map of tool names to their prettify functions
 export const TOOL_PRETTIFY_MAP: Record<string, (content: string) => string> = {
-	edit_code: prettifyCodeArguments,
 	set_module_code: prettifySetModuleCode,
 	patch_flow_json: prettifyPatchFlowJson,
 	patch_file: prettifyPatchFile,
@@ -1005,21 +973,21 @@ async function callTool<T>({
 }): Promise<string> {
 	const tool = tools.find((t) => t.def.function.name === functionName)
 	if (!tool) {
-		// The pipeline tools exist only while a pipeline editor is mounted, and change_mode
-		// cannot mount one, so the generic hint would send the model probing.
+		// The pipeline tools exist only while a pipeline editor is mounted, so the generic
+		// hint would send the model probing.
 		if (/_pipeline_node$|^get_pipeline_graph$/.test(functionName)) {
 			throw new Error(
 				`${functionName} is not available yet: no pipeline editor is open for this chat. Call open_preview(kind="pipeline", path="<folder>") first and wait for its result; once it reports the editor open, the pipeline tools are callable. Do not fall back to write_script.`
 			)
 		}
 		// The MCP tools exist only in global mode and only while the user has a server
-		// turned on, a per-browser setting change_mode cannot reach.
+		// turned on, a per-browser setting the model cannot reach.
 		if (/^(search_mcp_tools|call_mcp_(read|write)_tool)$/.test(functionName)) {
 			const server = typeof args?.server === 'string' ? args.server : undefined
 			throw new Error(await mcpUnavailableMessage(workspace, server))
 		}
 		throw new Error(
-			`Unknown tool call: ${functionName}. Probably not in the correct mode, use the change_mode tool to switch to the correct mode.`
+			`Unknown tool call: ${functionName}. It is not available in this chat.`
 		)
 	}
 	const result = await tool.fn({ args, workspace, helpers, toolCallbacks, toolId })
@@ -1110,7 +1078,7 @@ type ToolCallStatus =
 	| 'held_for_instructions'
 
 /** Re-reads the chat loop's current tools and helpers. A call earlier in the same
- * response can register tools (open_preview mounting the pipeline editor, change_mode),
+ * response can register tools (open_preview mounting the pipeline editor),
  * so a later call in that batch must resolve against the live set, not the snapshot the
  * response was requested with. */
 export type LiveToolSet = () => { tools: Tool<any>[]; helpers: any }

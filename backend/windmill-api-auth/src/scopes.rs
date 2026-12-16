@@ -9,6 +9,7 @@
 use windmill_common::error::{Error, Result};
 
 pub use windmill_common::scopes::{ScopeAction, ScopeDefinition, ScopeDomain};
+use windmill_common::scopes::is_confined;
 
 pub fn check_route_access(
     token_scopes: &[String],
@@ -1214,6 +1215,92 @@ pub fn flow_run_read_route_job(route_path: &str, http_method: &str) -> Option<uu
         _ => return None,
     };
     uuid::Uuid::parse_str(id).ok()
+}
+
+/// What a job token carrying [`CONFINED_SCOPE`](windmill_common::scopes::CONFINED_SCOPE) may
+/// do in each domain, whatever its other scopes grant. Such a job runs another user's code
+/// with its caller's identity, so it must not leave anything behind that acts as that caller
+/// later, nor reach secrets or data its `extra_scopes` do not gate.
+///
+/// No wildcard arm, on purpose: a new domain does not compile until it is placed here. Before
+/// placing one, answer the questions in `docs/extra-scopes.md`: can a write store the caller's
+/// identity for later (a schedule, trigger, token, deploy or publish), and can a read resolve a
+/// secret or connect to data on the caller's behalf without the variables and resources checks?
+pub fn confined_policy(domain: ScopeDomain) -> ConfinedPolicy {
+    use ConfinedPolicy::*;
+    use ScopeDomain::*;
+    match domain {
+        // The job's runtime: starting jobs (which inherit the scopes), results, its files. Job
+        // reads are not limited to its own tree, so it reads the caller's other runs too.
+        Jobs | JobHelpers => Allow,
+        // The AI proxy resolves an AI resource's `$var:` credentials by RLS alone and sends them
+        // to the resource's `base_url`. MCP runs tools over POST, which this layer cannot read.
+        AI | Mcp => Refuse,
+        Scripts | DataMetrics | Flows | FlowConversations | Apps | Variables | Resources
+        | Schedules | Folders | Users | Groups | Workspaces | HttpTriggers | WebsocketTriggers
+        | KafkaTriggers | NatsTriggers | MqttTriggers | AmqpTriggers | SqsTriggers | GcpTriggers
+        | AzureTriggers | PostgresTriggers | EmailTriggers | NativeTriggers | TriggersHistory
+        | Audit | Settings | Workers | ServiceLogs | Configs | OAuth | AiEvals | SlackAgents
+        | Indexer | Teams | GitSync | Capture | Drafts | Favorites | Inputs | ConcurrencyGroups
+        | Oidc | Openapi | Acls | RawApps | AgentWorkers | Docs => ReadOnly,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfinedPolicy {
+    Allow,
+    ReadOnly,
+    Refuse,
+}
+
+/// The route-layer half of [`ApiAuthed::extra_scopes`](crate::ApiAuthed::extra_scopes): a route
+/// in a domain they name needs one of their entries for that domain, path aside (handlers check
+/// paths, as for `scopes`), and a token carrying
+/// [`CONFINED_SCOPE`](windmill_common::scopes::CONFINED_SCOPE) is held to
+/// [`confined_policy`]. A route whose domain is unknown is read-only to a confined token.
+pub fn check_extra_scopes_for_route(
+    extra_scopes: Option<&[String]>,
+    route_path: &str,
+    http_method: &str,
+) -> Result<()> {
+    let Some(extra_scopes) = extra_scopes else {
+        return Ok(());
+    };
+    let action = map_http_method_to_action(http_method, route_path);
+    let route = extract_domain_from_route(route_path).ok();
+    let refused = || {
+        Err(Error::PermissionDenied(format!(
+            "This job runs another user's code with your identity, so it cannot reach {route_path}"
+        )))
+    };
+    if is_confined(Some(extra_scopes)) {
+        let policy = route
+            .as_ref()
+            .map_or(ConfinedPolicy::ReadOnly, |(d, _, _)| confined_policy(*d));
+        match policy {
+            ConfinedPolicy::Allow => {}
+            ConfinedPolicy::ReadOnly if action != ScopeAction::Write => {}
+            _ => return refused(),
+        }
+    }
+    let Some((domain, kind, suffix)) = route else {
+        return Ok(());
+    };
+    let listed: Vec<ScopeDefinition> = extra_scopes
+        .iter()
+        .filter_map(|s| ScopeDefinition::from_scope_string(s).ok())
+        .filter(|s| ScopeDomain::from_str(&s.domain) == Some(domain))
+        .collect();
+    let granted = listed.is_empty()
+        || listed.iter().any(|s| {
+            scope_grants_access(s, domain, action, kind.as_deref(), suffix.as_deref())
+                .unwrap_or(false)
+        });
+    if granted {
+        Ok(())
+    } else {
+        refused()
+    }
 }
 
 /// Helper function to check if scopes allow access to a route

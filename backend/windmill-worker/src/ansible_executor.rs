@@ -1665,8 +1665,11 @@ fn check_galaxy_collection(entry: &Yaml) -> error::Result<()> {
 /// Galaxy server, an http(s) archive or a git repository, and are named so that galaxy
 /// installs them inside the install dirs.
 fn validate_galaxy_requirements(requirements: &str) -> error::Result<()> {
-    let docs = windmill_parser_yaml::load_yaml_documents(requirements)
-        .map_err(|e| galaxy_requirement_error(format!("not valid YAML: {e}")))?;
+    let docs = windmill_parse_helper::yaml_documents_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        requirements,
+    )
+    .map_err(|e| galaxy_requirement_error(format!("not valid YAML: {e}")))?;
     let each = |v: &Yaml, check: fn(&Yaml) -> error::Result<()>| match v {
         Yaml::Null => Ok(()),
         Yaml::Array(entries) => entries.iter().try_for_each(check),
@@ -2298,7 +2301,10 @@ pub async fn handle_ansible_job(
         None
     };
 
-    let (logs, reqs, playbook) = windmill_parser_yaml::parse_ansible_reqs(inner_content)?;
+    let (logs, reqs, playbook) = windmill_parse_helper::ansible_requirements_blocking(
+        &crate::common::parse_ctx(job),
+        inner_content,
+    )?;
     append_logs(&job.id, &job.workspace_id, logs, conn).await;
     write_file(job_dir, "main.yml", &playbook)?;
 

@@ -13,7 +13,7 @@
 //! `*.windmill.dev` host for a `<name>.windmill.dev` instance, every `*.corp.com` host for
 //! `windmill.corp.com`), forms and top-level GETs alike. The cookie is therefore only treated
 //! as the caller's intent on requests from the instance's own origin, a bookmark or a typed
-//! URL, or a non-browser client.
+//! URL, or a non-browser client (which sends no Fetch Metadata, or `Sec-Fetch-Mode` alone).
 
 use http::{header, HeaderMap, Uri};
 use url::Url;
@@ -129,8 +129,7 @@ pub struct FetchMetadata {
 }
 
 /// `None` when the request's Fetch Metadata shows a request the user or the application chose:
-/// - a script's `fetch`, XHR or `EventSource`: destination `empty`, mode `cors` or
-///   `same-origin` (a `no-cors` fetch is what a page uses to fire a request it cannot read);
+/// - a script's `fetch`, XHR or `EventSource` ([`is_script_request`]);
 /// - a top-level navigation (destination `document`, mode `navigate`) the user made: a link
 ///   clicked or a URL typed (`Sec-Fetch-User: ?1`), or one the browser itself started
 ///   (`Sec-Fetch-Site: none`: a bookmark, the address bar, a link from another application).
@@ -138,7 +137,7 @@ pub struct FetchMetadata {
 /// Everything else is refused: images, frames, embeds, stylesheets, scripts, and navigations a
 /// page made without the user. A request with neither `Sec-Fetch-Dest` nor `Sec-Fetch-Mode` is
 /// not refused: browsers send them only to potentially trustworthy URLs (so never on plain
-/// http) and non-browser clients never do.
+/// http), and most non-browser clients send neither.
 pub fn intent_refusal(headers: &HeaderMap) -> Option<FetchMetadata> {
     let value = |name: &str| {
         headers
@@ -149,24 +148,33 @@ pub fn intent_refusal(headers: &HeaderMap) -> Option<FetchMetadata> {
     if dest.is_none() && mode.is_none() {
         return None;
     }
+    let script = is_script_request(dest.as_deref(), mode.as_deref());
     let (dest, mode) = (dest.unwrap_or_default(), mode.unwrap_or_default());
     let user = value("sec-fetch-user").unwrap_or_default();
-    let deliberate = match (dest.as_str(), mode.as_str()) {
-        ("empty", "cors" | "same-origin") => true,
-        ("document", "navigate") => {
-            user == "?1" || value("sec-fetch-site").as_deref() == Some("none")
-        }
-        _ => false,
-    };
+    let deliberate = script
+        || match (dest.as_str(), mode.as_str()) {
+            ("document", "navigate") => {
+                user == "?1" || value("sec-fetch-site").as_deref() == Some("none")
+            }
+            _ => false,
+        };
     (!deliberate).then_some(FetchMetadata { dest, mode, user })
 }
 
-/// `None` when the request's Fetch Metadata shows a request made by a script of the page: a
-/// `fetch`, XHR or `EventSource` (destination `empty`, mode `cors` or `same-origin`). This is
-/// the only kind of browser request that may start a run on the session cookie: a navigation
-/// (a link followed, a form submitted, a URL typed) is content or the user asking, and is
-/// answered with a page that names the run instead. A request with neither `Sec-Fetch-Dest` nor
-/// `Sec-Fetch-Mode` is not refused, as in [`intent_refusal`].
+/// Whether Fetch Metadata shows a script's `fetch`, XHR or `EventSource`: mode `cors` or
+/// `same-origin` (a `no-cors` fetch is what a page uses to fire a request it cannot read), with
+/// destination `empty` or no `Sec-Fetch-Dest` at all. A browser sends the two headers together,
+/// so a mode alone comes from a non-browser client: Node's `fetch` sends `Sec-Fetch-Mode: cors`
+/// and no destination, and installed CLIs run on Node.
+fn is_script_request(dest: Option<&str>, mode: Option<&str>) -> bool {
+    matches!(dest, None | Some("empty")) && matches!(mode, Some("cors" | "same-origin"))
+}
+
+/// `None` when the request's Fetch Metadata shows a request made by a script of the page
+/// ([`is_script_request`]). This is the only kind of browser request that may start a run on
+/// the session cookie: a navigation (a link followed, a form submitted, a URL typed) is content
+/// or the user asking, and is answered with a page that names the run instead. A request with
+/// neither `Sec-Fetch-Dest` nor `Sec-Fetch-Mode` is not refused, as in [`intent_refusal`].
 pub fn script_request_refusal(headers: &HeaderMap) -> Option<FetchMetadata> {
     let value = |name: &str| {
         headers
@@ -177,8 +185,8 @@ pub fn script_request_refusal(headers: &HeaderMap) -> Option<FetchMetadata> {
     if dest.is_none() && mode.is_none() {
         return None;
     }
+    let script = is_script_request(dest.as_deref(), mode.as_deref());
     let (dest, mode) = (dest.unwrap_or_default(), mode.unwrap_or_default());
-    let script = dest == "empty" && (mode == "cors" || mode == "same-origin");
     (!script).then(|| FetchMetadata {
         dest,
         mode,
@@ -617,6 +625,13 @@ mod fetch_metadata_tests {
         }
         assert!(job_cookie_refusal(&post, &headers(&script), &uri).is_none());
         assert!(job_cookie_refusal(&post, &headers(&[]), &uri).is_none());
+        // Node's `fetch` sends a mode and no destination.
+        let node = headers(&[("sec-fetch-mode", "cors")]);
+        assert!(job_cookie_refusal(&post, &node, &uri).is_none());
+        assert!(matches!(
+            job_cookie_refusal(&post, &headers(&[("sec-fetch-mode", "no-cors")]), &uri),
+            Some(JobCookieRefusal::NotScript(_))
+        ));
         for ct in [
             "text/plain",
             "application/x-www-form-urlencoded",
