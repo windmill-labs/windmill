@@ -2286,19 +2286,34 @@ struct ScriptUsage {
 
 impl Drop for ScriptUsage {
     fn drop(&mut self) {
-        if let Some(json) = self.json.take() {
-            self.meter.read(&String::from_utf8_lossy(&json));
-        }
-        let Some(usage) = self.meter.usage() else {
+        let json = self.json.take().filter(|json| !json.is_empty());
+        if json.is_none() && self.meter.usage().is_none() {
             return;
-        };
+        }
+        let mut meter =
+            std::mem::replace(&mut self.meter, UsageMeter::new(UsageFormat::OpenAIChat));
         let key = std::mem::take(&mut self.key);
-        let totals = usage.billed(1);
-        if totals.input + totals.cache_read + totals.cache_write + totals.output == 0 {
-            return;
-        }
         let (db, w_id, email) = (self.db.clone(), self.w_id.clone(), self.email.clone());
         tokio::spawn(async move {
+            if let Some(json) = json {
+                // Up to MAX_METERED_JSON_BYTES: parsed on a runtime thread, it would stall it.
+                let Ok(parsed) = tokio::task::spawn_blocking(move || {
+                    meter.read(&String::from_utf8_lossy(&json));
+                    meter
+                })
+                .await
+                else {
+                    return;
+                };
+                meter = parsed;
+            }
+            let Some(usage) = meter.usage() else {
+                return;
+            };
+            let totals = usage.billed(1);
+            if totals.input + totals.cache_read + totals.cache_write + totals.output == 0 {
+                return;
+            }
             let rows = HashMap::from([(key, totals)]);
             if let Err(e) = record_token_usage(&db, &w_id, &email, "script", rows).await {
                 tracing::error!("Failed to record a script's AI usage in {w_id}: {e}");
