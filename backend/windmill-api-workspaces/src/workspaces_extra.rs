@@ -296,6 +296,15 @@ pub(crate) async fn change_workspace_id(
     .execute(&mut *tx)
     .await?;
 
+    info!("Updating mcp_toolset table");
+    sqlx::query!(
+        "UPDATE mcp_toolset SET workspace_id = $1 WHERE workspace_id = $2",
+        &rw.new_id,
+        &old_id
+    )
+    .execute(&mut *tx)
+    .await?;
+
     info!("Updating websocket_trigger table");
     sqlx::query!(
         "UPDATE websocket_trigger SET workspace_id = $1 WHERE workspace_id = $2",
@@ -1357,6 +1366,10 @@ pub(crate) async fn delete_workspace(
         .await?;
 
     sqlx::query!("DELETE FROM http_trigger WHERE workspace_id = $1", &w_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query!("DELETE FROM mcp_toolset WHERE workspace_id = $1", &w_id)
         .execute(&mut *tx)
         .await?;
 
