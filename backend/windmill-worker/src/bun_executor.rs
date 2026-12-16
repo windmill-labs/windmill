@@ -4200,9 +4200,8 @@ pub async fn handle_wac_v2_output(
                 windmill_common::jobs::sanitize_untrusted_args(&mut args);
                 args
             };
-            // The workflow's own identity, with its extra scopes: a task's runnable is chosen by the
-            // workflow's code, so starting it is held to what this identity may start, and a task
-            // running as this identity inherits the same limits.
+            // The workflow's own identity: a task's runnable is chosen by the workflow's code, so
+            // starting it is held to what this identity may start.
             let starter: windmill_common::db::Authed =
                 match windmill_common::auth::get_job_perms(db, &job.id, &job.workspace_id).await? {
                     Some(perms) => perms.into(),
@@ -4593,8 +4592,7 @@ pub async fn handle_wac_v2_output(
                         } else {
                             windmill_common::queue::passed_on_priority(job.priority)
                         }),
-                        // `push` keeps it only for a task running as the workflow's identity.
-                        Some(&starter),
+                        None,  // authed
                         false, // running
                         job.permissioned_as_end_user_email.clone(),
                         None, // trigger

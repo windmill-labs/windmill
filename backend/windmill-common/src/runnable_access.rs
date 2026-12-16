@@ -9,7 +9,7 @@ use crate::{
     jobs::{check_can_name_runnables, RunOrigin},
     roles::caller_capabilities,
     runnable_ref::RunnableRef,
-    scopes::{extra_scopes_allow, ScopeDefinition},
+    scopes::ScopeDefinition,
     DB,
 };
 
@@ -22,7 +22,7 @@ pub struct StartTarget {
 
 /// Refuses the first of `targets` that `starter`, the identity of the job asking (never the
 /// on-behalf-of identity of a target), could not start through the run API: its role must allow
-/// running, `token_scopes` (the job's `job_token_scopes`) and its extra scopes must grant
+/// running, `token_scopes` (the job's `job_token_scopes`) must grant
 /// `jobs:run:<scripts|flows>:<path>`, a Hub path must be one its role may name, and a workspace
 /// path must be readable by it. Reads in one transaction, whatever the number of targets. A
 /// refusal about one target comes with its index.
@@ -56,11 +56,7 @@ pub async fn check_can_start(
             "scripts"
         };
         let required = format!("jobs:run:{kind}:{path}");
-        let extra_allows = starter
-            .extra_scopes
-            .as_deref()
-            .map_or(true, |e| extra_scopes_allow(e, "jobs", "run", Some(path)));
-        if !extra_allows || !scopes_grant(token_scopes, &required).map_err(any)? {
+        if !scopes_grant(token_scopes, &required).map_err(any)? {
             return Err((
                 Some(i),
                 Error::PermissionDenied(format!(
