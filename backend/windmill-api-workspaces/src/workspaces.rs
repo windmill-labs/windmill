@@ -7745,13 +7745,21 @@ async fn ensure_instance_alert_fallback_allowed<'c>(
 
 /// Ids the code gives a meaning of their own: `global` holds instance-wide log entries,
 /// `instance` the subject of the instance's own identity tokens, and `admins` is the instance's
-/// own workspace. Only taking one is refused, in any letter case: a workspace that already has
-/// such an id keeps working.
+/// own workspace. On the cloud, `demo` is the shared demo workspace, which the job quota and
+/// group membership rules treat apart. Only taking one is refused, in any letter case: a workspace
+/// that already has such an id keeps working.
 const RESERVED_WORKSPACE_IDS: &[&str] = &["admins", "global", "instance"];
+const CLOUD_RESERVED_WORKSPACE_IDS: &[&str] = &["demo"];
 
 fn check_w_id_not_reserved(w_id: &str) -> Result<()> {
+    let cloud_reserved: &[&str] = if *CLOUD_HOSTED {
+        CLOUD_RESERVED_WORKSPACE_IDS
+    } else {
+        &[]
+    };
     if RESERVED_WORKSPACE_IDS
         .iter()
+        .chain(cloud_reserved)
         .any(|reserved| reserved.eq_ignore_ascii_case(w_id))
     {
         return Err(Error::BadRequest(format!(
@@ -7761,8 +7769,95 @@ fn check_w_id_not_reserved(w_id: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn check_w_id_conflict<'c>(tx: &mut Transaction<'c, Postgres>, w_id: &str) -> Result<()> {
+/// Ids only a fork route hands out: forks are recognised by their prefix in several places (their
+/// git branch, their data table copies, the tag they run on), so a workspace that is not a fork
+/// does not take one.
+fn check_w_id_not_reserved_for_forks(w_id: &str) -> Result<()> {
+    if w_id.starts_with(windmill_common::workspaces::WM_FORK_PREFIX) {
+        return Err(Error::BadRequest(format!(
+            "'{w_id}': workspace ids starting with '{}' are given to forks only. Create a fork \
+             to get one, or choose an id without that prefix",
+            windmill_common::workspaces::WM_FORK_PREFIX
+        )));
+    }
+    Ok(())
+}
+
+lazy_static::lazy_static! {
+    /// Cloud only: how long a deleted workspace's id stays with its last holder.
+    static ref WORKSPACE_ID_REUSE_HOLD_DAYS: i64 = std::env::var("WORKSPACE_ID_REUSE_HOLD_DAYS")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| *v >= 0)
+        .unwrap_or(30);
+}
+
+/// On the cloud, a deleted workspace's id is taken again within the hold only by its last owner,
+/// by a fork of the same parent, or by a superadmin: anything outside the database that still
+/// names the id (a mail address, a custom tag, a git branch, a link) keeps reaching the team that
+/// held it.
+async fn check_w_id_released_to(
+    tx: &mut Transaction<'_, Postgres>,
+    db: &DB,
+    authed: &ApiAuthed,
+    w_id: &str,
+    parent_workspace_id: Option<&str>,
+) -> Result<()> {
+    if !*CLOUD_HOSTED {
+        return Ok(());
+    }
+    let release = sqlx::query_as::<_, (String, Option<String>, chrono::DateTime<chrono::Utc>)>(
+        "SELECT owner, parent_workspace_id, released_at + make_interval(days => $2::int)
+         FROM workspace_id_release
+         WHERE workspace_id = $1 AND released_at > now() - make_interval(days => $2::int)",
+    )
+    .bind(w_id)
+    .bind(*WORKSPACE_ID_REUSE_HOLD_DAYS as i32)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((owner, parent, held_until)) = release else {
+        return Ok(());
+    };
+    if owner == authed.email
+        || (parent.is_some() && parent.as_deref() == parent_workspace_id)
+        || windmill_api_auth::is_super_admin_authed(db, authed).await?
+    {
+        return Ok(());
+    }
+    Err(Error::BadRequest(format!(
+        "Workspace id '{w_id}' belonged to a workspace deleted recently and is held until {}. \
+         Choose a different id",
+        held_until.format("%Y-%m-%d")
+    )))
+}
+
+/// Takes `w_id` for the workspace this transaction creates, a fork of `fork_of` or a root
+/// workspace: refused while the id is taken or held, then cleared of rows older versions'
+/// deletion left under it. The hold is read after the existence check in the same transaction: a
+/// deletion still in flight keeps the row visible there, and a committed one has recorded its
+/// release.
+async fn claim_w_id(
+    tx: &mut Transaction<'_, Postgres>,
+    db: &DB,
+    authed: &ApiAuthed,
+    w_id: &str,
+    fork_of: Option<&str>,
+) -> Result<()> {
+    check_w_id_conflict(tx, w_id, fork_of.is_some()).await?;
+    check_w_id_released_to(tx, db, authed, w_id, fork_of).await?;
+    crate::workspaces_extra::delete_leftover_rows(tx, w_id).await
+}
+
+/// `fork`: the workspace taking the id is a fork, which may take a fork-style id.
+pub async fn check_w_id_conflict<'c>(
+    tx: &mut Transaction<'c, Postgres>,
+    w_id: &str,
+    fork: bool,
+) -> Result<()> {
     check_w_id_not_reserved(w_id)?;
+    if !fork {
+        check_w_id_not_reserved_for_forks(w_id)?;
+    }
     let exists = sqlx::query_scalar!("SELECT EXISTS(SELECT 1 FROM workspace WHERE id = $1)", w_id)
         .fetch_one(&mut **tx)
         .await?
@@ -7930,7 +8025,7 @@ async fn create_workspace(
 
     let mut tx: Transaction<'_, Postgres> = db.begin().await?;
 
-    check_w_id_conflict(&mut tx, &nw.id).await?;
+    claim_w_id(&mut tx, &db, &authed, &nw.id, None).await?;
     sqlx::query!(
         "INSERT INTO workspace
             (id, name, owner)
@@ -11365,6 +11460,14 @@ async fn write_workspace_fork(
 
     let forked_id = nw.id;
 
+    claim_w_id(
+        &mut tx,
+        &db,
+        &authed,
+        &forked_id,
+        Some(&parent_workspace_id),
+    )
+    .await?;
     sqlx::query!(
         "INSERT INTO workspace
             (id, name, owner, parent_workspace_id, is_dev_workspace, dev_workspace_label)
@@ -11376,6 +11479,15 @@ async fn write_workspace_fork(
         nw.is_dev_workspace,
         dev_workspace_label,
     )
+    .execute(&mut *tx)
+    .await?;
+    // A dev workspace is a lasting environment: once detached, it is a workspace of its own, unless
+    // its id has the fork prefix, which detaching keeps as a fork of its parent.
+    sqlx::query(
+        "UPDATE workspace SET is_fork = NOT is_dev_workspace OR starts_with(id, 'wm-fork-')
+         WHERE id = $1",
+    )
+    .bind(&forked_id)
     .execute(&mut *tx)
     .await?;
 
@@ -13130,9 +13242,26 @@ async fn delete_invite(
 }
 
 async fn exists_username(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Json(vu): Json<ValidateUsername>,
 ) -> Result<String> {
+    // Asked while accepting an invite: answered for a workspace the caller is invited to or a
+    // member of.
+    let may_ask = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM workspace_invite WHERE workspace_id = $1 AND email = $2)
+             OR EXISTS(SELECT 1 FROM usr WHERE workspace_id = $1 AND email = $2)",
+    )
+    .bind(&vu.id)
+    .bind(&authed.email)
+    .fetch_one(&db)
+    .await?;
+    if !may_ask && !windmill_api_auth::is_super_admin_authed(&db, &authed).await? {
+        return Err(Error::NotFound(format!(
+            "no invite to workspace {} for {}",
+            vu.id, authed.email
+        )));
+    }
     let exists = sqlx::query_scalar!(
         "SELECT EXISTS(SELECT 1 FROM usr WHERE username = $1 AND workspace_id = $2)",
         vu.username,
