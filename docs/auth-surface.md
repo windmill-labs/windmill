@@ -22,15 +22,17 @@ Symbols, not line numbers, are cited: they drift less.
 - **A job starts on the cookie only from a script of the instance's own page**
   (`run_request_guard` in `windmill-api/src/csrf.rs`, on the routes `is_job_start_path` names:
   `run*`, `restart`, `add_batch_jobs`, every method but OPTIONS). With Fetch Metadata present the
-  request must be `Sec-Fetch-Dest: empty` with mode `cors` or `same-origin`. A GET opened as a
+  request must have mode `cors` or `same-origin` and `Sec-Fetch-Dest: empty` or no destination
+  at all (browsers send both headers; Node's `fetch`, which installed CLIs run on, sends
+  `Sec-Fetch-Mode: cors` alone). A GET opened as a
   page instead gets a "Run from link" page whose Run button reloads the URL with `wm_confirm`, a
   60 s HMAC bound to the session and the URL, which the guard accepts on a page load and strips
   before the handler. A form POST gets a refusal page, a frame a framable one naming `?token=`,
   and anything else a JSON 403. Without Fetch Metadata the request passes, but a non-GET body must
   be JSON. Bearer and `?token=` requests are not judged here.
 - **Other GETs that act** go through `CrossSiteGetGuard`, which refuses a cookie GET the browser
-  sent without the user or a script choosing it (`intent_refusal`): only `Sec-Fetch-Dest: empty`
-  with mode `cors`/`same-origin`, or a `document` navigation with `Sec-Fetch-User: ?1` or
+  sent without the user or a script choosing it (`intent_refusal`): only mode `cors`/`same-origin`
+  with `Sec-Fetch-Dest: empty` or no destination, or a `document` navigation with `Sec-Fetch-User: ?1` or
   `Sec-Fetch-Site: none`, passes. The signed approval links (`jobs_u/resume|cancel` GET) take
   only this check: their signature authorizes them, the cookie only names a default approver.
 - **`AUTH_CACHE`** caches a token's identity for 120 s. Deleting a token row purges it only for
@@ -221,6 +223,14 @@ Symbols, not line numbers, are cited: they drift less.
   helper as the viewer, often as a form loads, so it pushes with `is_admin` false
   (`job_authed` in `windmill-api-jobs`), which `job_perms` and the minted token keep. A script
   deployed to run as its owner keeps the owner's rights.
+- **A job token can carry extra scopes** (`job_perms.extra_scopes`, the JWT's `extra_scopes`
+  claim, `ApiAuthed::extra_scopes`), which limit it within each domain they name and leave the
+  others alone. A deployed dynamic select runs its author's code as the viewer, so it sets them to
+  `confined` plus variables and resources limited to the runnable's folder and the items the
+  viewer passed. They ride on the identity, so the jobs the token starts inherit them and a
+  `token` row cannot hold them (`tokens/create` refuses). See `docs/extra-scopes.md` for what
+  enforces them, what `confined` refuses, and what to check when adding a domain or a route that
+  resolves secrets.
 - **Write access to a folder steers its readers' AI chat.** An `ai_instruction` resource's body is
   delivered to the global chat of everyone who can read the resource, with no opt-in, whenever the
   chat touches a path under its folder (`copilot/chat/folderInstructions.ts`); the chat then acts
@@ -262,7 +272,9 @@ Symbols, not line numbers, are cited: they drift less.
   restricted caller still caps it). Write scopes on scripts, flows, schedules or triggers let a
   job escape its restriction.
 - **A dedicated worker's process runs code outside `main` with a workspace admin token** (a JWT
-  for the `dedicated_worker` identity, never super admin); each job then gets its own job token.
+  for the `dedicated_worker` identity, never super admin, scoped to `scripts:read`,
+  `resources:read` and `variables:read`: the imports it fetches and what its start-up code
+  reads); each job then gets its own job token.
   So only admins deploy a script or flow with `dedicated_worker`. The scripts it imports and a
   flow's steps run there too, but anyone who can write them may still deploy them, as for any
   script an admin runs: the editor warns that they should live where only admins write. A flow

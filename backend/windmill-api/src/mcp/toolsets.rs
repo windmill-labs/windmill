@@ -157,7 +157,12 @@ pub fn workspaced_service() -> Router {
         .route("/update/{*path}", post(update_mcp_toolset))
         .route("/set_enabled/{*path}", post(set_mcp_toolset_enabled))
         .route("/delete/{*path}", delete(delete_mcp_toolset))
-        .route("/preview_tools", post(preview_mcp_toolset_tools))
+}
+
+/// Read-only preview route kept outside `gate_operator_writes` so users with read access
+/// to a toolset can inspect its resolved tools without needing trigger-manage rights.
+pub fn workspaced_preview_service() -> Router {
+    Router::new().route("/preview_tools", post(preview_mcp_toolset_tools))
 }
 
 async fn list_mcp_toolsets(
@@ -370,6 +375,8 @@ async fn update_mcp_toolset(
     check_scopes(&authed, || format!("mcp_toolsets:write:{path}"))?;
     if new_path != path {
         check_scopes(&authed, || format!("mcp_toolsets:write:{new_path}"))?;
+        windmill_api_auth::require_rename_destination_writer(&authed, &new_path, &w_id, &db)
+            .await?;
     }
     require_deploy_allowed(&w_id, &authed.username, &authed.groups, authed.is_admin, &db).await?;
 

@@ -19,6 +19,8 @@ use ruff_python_ast::{
 };
 use ruff_python_parser::parse_module;
 
+pub mod imports;
+mod imports_mapping;
 pub mod pydantic_parser;
 
 const FUNCTION_CALL: &str = "<function call>";

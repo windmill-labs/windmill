@@ -921,6 +921,7 @@ impl<B: McpBackend> Runner<B> {
             scripts: scripts.to_vec(),
             flows: flows.to_vec(),
             no_endpoints: true,
+            granular: true,
             ..Default::default()
         };
         let read_only = auth.read_only();

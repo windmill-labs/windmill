@@ -204,6 +204,9 @@
 	const panzoomActive = writable(false)
 
 	summaryStore.subscribe((s) => {
+		// The preview builds its own `ctx` from `context`, which would otherwise keep the summary
+		// the editor was opened with.
+		context.summary = s
 		$worldStore?.outputsById['ctx'].summary.set(s)
 	})
 
@@ -746,6 +749,9 @@
 			maxZoom: 1.5,
 			minZoom: 0.3,
 			zoomDoubleClickSpeed: 1,
+			// Returning false keeps panzoom from stopping the event, which would
+			// otherwise never reach the components' delegated dblclick handlers.
+			onDoubleClick: () => false,
 			smoothScroll: false,
 			initialZoom: $scale / 100.0,
 			beforeMouseDown: (e) => {

@@ -53,6 +53,7 @@ async fn wm_token(db: &Pool<Postgres>, email: &str, is_admin: bool) -> String {
         token_prefix: None,
         mcp_client: None,
         capabilities: Some(windmill_common::roles::RoleCapabilities::FULL),
+        extra_scopes: None,
     };
     create_jwt_token(
         authed,
@@ -1232,6 +1233,7 @@ async fn test_privilege_gates_reject_a_job_token_directly(
             allowed_ips: None,
             admin_withheld: false,
             super_admin_withheld: false,
+            extra_scopes: None,
         }
     }
 

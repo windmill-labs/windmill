@@ -318,21 +318,6 @@
 	})
 
 	$effect(() => {
-		const cleanup = aiChatManager.listenForSelectedIdChanges(
-			selectedId,
-			flowStore.val,
-			flowStateStore.val,
-			$currentEditor
-		)
-		return () => {
-			cleanup()
-		}
-	})
-
-	$effect(() => {
-		const cleanup = aiChatManager.listenForCurrentEditorChanges($currentEditor)
-		return () => {
-			cleanup()
-		}
+		aiChatManager.listenForSelectedIdChanges(selectedId)
 	})
 </script>

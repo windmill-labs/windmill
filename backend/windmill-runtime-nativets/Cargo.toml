@@ -20,6 +20,7 @@ windmill-common = { workspace = true, default-features = false }
 windmill-queue.workspace = true
 windmill-parser.workspace = true
 windmill-parser-ts.workspace = true
+windmill-parse-helper.workspace = true
 deno_fetch.workspace = true
 deno_webidl.workspace = true
 deno_web.workspace = true

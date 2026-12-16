@@ -22,7 +22,6 @@ use windmill_common::{
     worker::{write_file, Connection},
 };
 use windmill_parser::Arg;
-use windmill_parser_java::parse_java_sig_meta;
 use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 
 use crate::{
@@ -1331,7 +1330,10 @@ async fn get_no_default(job_id: Uuid, w_id: &str, conn: &Connection) -> String {
 /// that upon execution reads args.json (which are piped and transformed from previous flow step or top level inputs)
 /// Also wrapper takes output of program and serializes to result.json (Which windmill will know how to use later)
 fn wrap(inner_content: &str) -> Result<String, Error> {
-    let sig = parse_java_sig_meta(inner_content)?;
+    let sig = windmill_parse_helper::java_signature_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        inner_content,
+    )?;
     let ret_void = sig.returns_void;
     let spread = sig
         .main_sig

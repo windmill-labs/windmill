@@ -1,56 +1,12 @@
+import {
+	McpToolsetService,
+	type CreateMcpToolset,
+	type McpToolset,
+	type UpdateMcpToolset
+} from '$lib/gen'
 import type { ToolsetEntry } from './toolsets.svelte'
 
-export interface McpToolset {
-	path: string
-	workspace_id: string
-	description?: string
-	instructions?: string
-	scripts: string[]
-	flows: string[]
-	enabled: boolean
-	edited_by: string
-	email: string
-	edited_at: string
-	extra_perms: Record<string, boolean>
-}
-
-export interface CreateMcpToolsetRequest {
-	path: string
-	description?: string
-	instructions?: string
-	scripts: string[]
-	flows: string[]
-	enabled?: boolean
-}
-
-export interface UpdateMcpToolsetRequest {
-	path?: string
-	description?: string
-	instructions?: string
-	scripts: string[]
-	flows: string[]
-	enabled: boolean
-}
-
-async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
-	const res = await fetch(url, {
-		credentials: 'same-origin',
-		...init,
-		headers: {
-			'Content-Type': 'application/json',
-			...(init?.headers ?? {})
-		}
-	})
-	if (!res.ok) {
-		const text = await res.text().catch(() => res.statusText)
-		throw new Error(text || `${res.status} ${res.statusText}`)
-	}
-	const contentType = res.headers.get('content-type') ?? ''
-	if (contentType.includes('application/json')) {
-		return (await res.json()) as T
-	}
-	return (await res.text()) as unknown as T
-}
+export type { McpToolset, CreateMcpToolset as CreateMcpToolsetRequest, UpdateMcpToolset as UpdateMcpToolsetRequest }
 
 export function toolsetMcpUrl(workspace: string, path: string): string {
 	const origin = typeof window !== 'undefined' ? window.location.origin : ''
@@ -93,43 +49,35 @@ export async function listMcpToolsets(
 	workspace: string,
 	opts?: { page?: number; perPage?: number; pathStart?: string }
 ): Promise<McpToolset[]> {
-	const params = new URLSearchParams()
-	if (opts?.page) params.set('page', String(opts.page))
-	if (opts?.perPage) params.set('per_page', String(opts.perPage))
-	if (opts?.pathStart) params.set('path_start', opts.pathStart)
-	const qs = params.toString()
-	return apiFetch<McpToolset[]>(
-		`/api/w/${encodeURIComponent(workspace)}/mcp_toolsets/list${qs ? `?${qs}` : ''}`
-	)
+	return McpToolsetService.listMcpToolsets({
+		workspace,
+		page: opts?.page,
+		perPage: opts?.perPage,
+		pathStart: opts?.pathStart
+	})
 }
 
 export async function getMcpToolset(workspace: string, path: string): Promise<McpToolset> {
-	return apiFetch<McpToolset>(`/api/w/${encodeURIComponent(workspace)}/mcp_toolsets/get/${path}`)
+	return McpToolsetService.getMcpToolset({ workspace, path })
 }
 
 export async function existsMcpToolset(workspace: string, path: string): Promise<boolean> {
-	return apiFetch<boolean>(`/api/w/${encodeURIComponent(workspace)}/mcp_toolsets/exists/${path}`)
+	return McpToolsetService.existsMcpToolset({ workspace, path })
 }
 
 export async function createMcpToolset(
 	workspace: string,
-	body: CreateMcpToolsetRequest
+	requestBody: CreateMcpToolset
 ): Promise<string> {
-	return apiFetch<string>(`/api/w/${encodeURIComponent(workspace)}/mcp_toolsets/create`, {
-		method: 'POST',
-		body: JSON.stringify(body)
-	})
+	return McpToolsetService.createMcpToolset({ workspace, requestBody })
 }
 
 export async function updateMcpToolset(
 	workspace: string,
 	path: string,
-	body: UpdateMcpToolsetRequest
+	requestBody: UpdateMcpToolset
 ): Promise<string> {
-	return apiFetch<string>(`/api/w/${encodeURIComponent(workspace)}/mcp_toolsets/update/${path}`, {
-		method: 'POST',
-		body: JSON.stringify(body)
-	})
+	return McpToolsetService.updateMcpToolset({ workspace, path, requestBody })
 }
 
 export async function setMcpToolsetEnabled(
@@ -137,19 +85,15 @@ export async function setMcpToolsetEnabled(
 	path: string,
 	enabled: boolean
 ): Promise<string> {
-	return apiFetch<string>(
-		`/api/w/${encodeURIComponent(workspace)}/mcp_toolsets/set_enabled/${path}`,
-		{
-			method: 'POST',
-			body: JSON.stringify({ enabled })
-		}
-	)
+	return McpToolsetService.setMcpToolsetEnabled({
+		workspace,
+		path,
+		requestBody: { enabled }
+	})
 }
 
 export async function deleteMcpToolset(workspace: string, path: string): Promise<string> {
-	return apiFetch<string>(`/api/w/${encodeURIComponent(workspace)}/mcp_toolsets/delete/${path}`, {
-		method: 'DELETE'
-	})
+	return McpToolsetService.deleteMcpToolset({ workspace, path })
 }
 
 export async function previewMcpToolsetTools(
@@ -157,11 +101,8 @@ export async function previewMcpToolsetTools(
 	scripts: string[],
 	flows: string[]
 ): Promise<ToolsetEntry[]> {
-	return apiFetch<ToolsetEntry[]>(
-		`/api/w/${encodeURIComponent(workspace)}/mcp_toolsets/preview_tools`,
-		{
-			method: 'POST',
-			body: JSON.stringify({ scripts, flows })
-		}
-	)
+	return McpToolsetService.previewMcpToolsetTools({
+		workspace,
+		requestBody: { scripts, flows }
+	})
 }
