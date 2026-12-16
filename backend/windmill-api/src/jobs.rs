@@ -2061,11 +2061,10 @@ async fn require_job_within_read_scope(
     };
     // A job whose token is restricted by `job_token_scopes` still reads its own flow run
     // (step results, user state), which the route check lets through whatever the
-    // scopes. A read path names what else it may read, not a fence around its own run.
+    // scopes. A run or read path names what else it may start or read, not a fence around
+    // its own run.
     if let Some(own_job) = authed.job_id {
-        if confinement.has_read_paths()
-            && windmill_api_auth::auth::job_in_same_flow_run(db, own_job, *job_id).await
-        {
+        if windmill_api_auth::auth::job_in_same_flow_run(db, own_job, *job_id).await {
             return Ok(());
         }
     }
