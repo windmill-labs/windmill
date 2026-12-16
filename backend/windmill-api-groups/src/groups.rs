@@ -6,7 +6,7 @@
  * LICENSE-AGPL for a copy of the license.
  */
 
-use windmill_api_auth::{require_super_admin, ApiAuthed};
+use windmill_api_auth::{check_scopes, require_super_admin, ApiAuthed};
 use windmill_common::DB;
 
 use axum::{
@@ -251,6 +251,7 @@ async fn create_group(
     Path(w_id): Path<String>,
     Json(ng): Json<NewGroup>,
 ) -> Result<String> {
+    check_scopes(&authed, || format!("groups:write:g/{}", ng.name))?;
     crate::check_demo_workspace_restriction(&authed, &w_id, "Group creation")?;
     // Admins stay allowed: `wmill sync push` recreates exported groups through this endpoint.
     if !authed.is_admin && windmill_common::RESERVED_GROUP_NAMES.contains(&ng.name.as_str()) {
@@ -819,6 +820,7 @@ async fn get_group(
     Extension(user_db): Extension<UserDB>,
     Path((w_id, name)): Path<(String, String)>,
 ) -> JsonResult<GroupInfo> {
+    check_scopes(&authed, || format!("groups:read:g/{name}"))?;
     if *CLOUD_HOSTED && w_id == "demo" && name == "all" && !authed.is_admin {
         return Ok(Json(GroupInfo {
             workspace_id: w_id,
@@ -859,6 +861,7 @@ async fn delete_group(
     Extension(user_db): Extension<UserDB>,
     Path((w_id, name)): Path<(String, String)>,
 ) -> Result<String> {
+    check_scopes(&authed, || format!("groups:write:g/{name}"))?;
     let mut tx = user_db.begin(&authed).await?;
 
     if name == "all" {
@@ -939,6 +942,7 @@ async fn update_group(
     Path((w_id, name)): Path<(String, String)>,
     Json(eg): Json<EditGroup>,
 ) -> Result<String> {
+    check_scopes(&authed, || format!("groups:write:g/{name}"))?;
     let mut tx = user_db.begin(&authed).await?;
     if !authed.is_admin {
         require_is_owner(&name, &authed.username, &authed.groups, &w_id, &db).await?;
@@ -999,6 +1003,7 @@ async fn add_user(
     Path((w_id, name)): Path<(String, String)>,
     Json(Username { username: user_username }): Json<Username>,
 ) -> Result<String> {
+    check_scopes(&authed, || format!("groups:write:g/{name}"))?;
     let mut tx = user_db.begin(&authed).await?;
     if !authed.is_admin {
         require_is_owner(&name, &authed.username, &authed.groups, &w_id, &db).await?;
@@ -1364,6 +1369,7 @@ async fn remove_user(
     Path((w_id, name)): Path<(String, String)>,
     Json(Username { username: user_username }): Json<Username>,
 ) -> Result<String> {
+    check_scopes(&authed, || format!("groups:write:g/{name}"))?;
     let mut tx = user_db.begin(&authed).await?;
     if !authed.is_admin {
         require_is_owner(&name, &authed.username, &authed.groups, &w_id, &db).await?;

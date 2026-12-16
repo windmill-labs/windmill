@@ -377,6 +377,16 @@ async fn list_resources(
     Path(w_id): Path<String>,
 ) -> JsonResult<Vec<ListedResource>> {
     let (per_page, offset) = paginate(pagination);
+    // A confined job lists what its caller sees, as a dynamic select of resources does, but only
+    // paths and metadata: a filter on values would read them past its extra scopes.
+    let confined = windmill_common::scopes::is_confined(authed.extra_scopes.as_deref());
+    if confined && lq.value.is_some() {
+        return Err(Error::PermissionDenied(
+            "This job runs another user's code with your identity, so it lists resources \
+             without filtering on their values"
+                .to_string(),
+        ));
+    }
 
     let mut sqlb = SqlBuilder::select_from("resource")
         .fields(&[
@@ -468,10 +478,17 @@ async fn list_resources(
     if let Some(broad_filter) = &lq.broad_filter {
         let pat = format!("%{}%", escape_ilike_pattern(broad_filter));
         // `binds` fills every `?` in one pass; chained `bind`s would re-scan a `?` in the bound value
-        sqlb.and_where(
-            "(resource.path ILIKE ? OR resource.description ILIKE ? OR resource_type ILIKE ? OR resource.value::text ILIKE ?)"
-                .binds(&[&pat]),
-        );
+        if confined {
+            sqlb.and_where(
+                "(resource.path ILIKE ? OR resource.description ILIKE ? OR resource_type ILIKE ?)"
+                    .binds(&[&pat]),
+            );
+        } else {
+            sqlb.and_where(
+                "(resource.path ILIKE ? OR resource.description ILIKE ? OR resource_type ILIKE ? OR resource.value::text ILIKE ?)"
+                    .binds(&[&pat]),
+            );
+        }
     }
 
     if lq.starred_only.unwrap_or(false) {
@@ -495,11 +512,22 @@ async fn list_resources(
     let sql = sqlb.sql().map_err(|e| Error::internal_err(e.to_string()))?;
     let mut tx = user_db.begin(&authed).await?;
     let allowed = build_scope_path_predicate(&authed, "resources", "read");
+    let listable = build_scope_path_predicate(
+        &ApiAuthed { extra_scopes: None, ..authed.clone() },
+        "resources",
+        "read",
+    );
     let mut rows = sqlx::query_as::<_, ListedResource>(&sql)
         .fetch_all(&mut *tx)
         .await?
         .into_iter()
-        .filter(|r| allowed(&r.resource.path))
+        .filter(|r| if confined { listable(&r.resource.path) } else { allowed(&r.resource.path) })
+        .map(|mut r| {
+            if !allowed(&r.resource.path) {
+                r.agent_memory = None;
+            }
+            r
+        })
         .collect::<Vec<_>>();
 
     tx.commit().await?;

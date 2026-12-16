@@ -541,7 +541,7 @@ impl AuthCache {
                         let (username_override, username_override_is_token_label) =
                             username_override_from_label(claims.label);
 
-                        let authed = ApiAuthed {
+                        let mut authed = ApiAuthed {
                             email: claims.email,
                             username: claims.username,
                             is_admin: claims.is_admin,
@@ -567,6 +567,12 @@ impl AuthCache {
                             super_admin_withheld: claims.super_admin_withheld,
                             extra_scopes: claims.extra_scopes,
                         };
+                        // A confined token never carries admin rights or `wm_deployers`,
+                        // whatever `job_perms` row it was minted from.
+                        if windmill_common::scopes::is_confined(authed.extra_scopes.as_deref()) {
+                            authed.is_admin = false;
+                            authed.groups.retain(|g| g != windmill_common::WM_DEPLOYERS_GROUP);
+                        }
                         // Fail closed: a `job_id` claim that does not parse must reject
                         // the token rather than resolve to `None`, which would clear the
                         // job provenance and uncap the token (GHSA-hfh4-cx4h-3fcr).
@@ -1792,7 +1798,25 @@ pub async fn check_route_layer(
         }
         crate::scopes::check_scopes_for_route(authed.scopes.as_deref(), path, method)?;
     }
-    crate::scopes::check_extra_scopes_for_route(authed.extra_scopes.as_deref(), path, method)?;
+    let confined_own_run_route = match opt_job_authed.job_id {
+        Some(job_id) if windmill_common::scopes::is_confined(authed.extra_scopes.as_deref()) => {
+            own_job_runtime_route
+                || crate::scopes::is_own_job_runtime_route(path, method, job_id)
+                || match crate::scopes::confined_job_read_target(path, method)
+                    .or_else(|| crate::scopes::flow_run_read_route_job(path, method))
+                {
+                    Some(target) => job_in_same_flow_run(db, job_id, target).await,
+                    None => false,
+                }
+        }
+        _ => false,
+    };
+    crate::scopes::check_extra_scopes_for_route(
+        authed.extra_scopes.as_deref(),
+        path,
+        method,
+        confined_own_run_route,
+    )?;
     if authed.read_only {
         // MCP transport runs over POST (streamable HTTP / SSE handshake),
         // so the middleware can't safely reject mutating methods on it —

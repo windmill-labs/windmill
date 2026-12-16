@@ -1891,10 +1891,12 @@ struct DeploymentStatus {
     job_id: Option<sqlx::types::Uuid>,
 }
 async fn get_deployment_status(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<DeploymentStatus> {
     let path = path.to_path();
+    check_scopes(&authed, || format!("flows:read:{path}"))?;
     let mut tx = db.begin().await?;
     let status_o = sqlx::query!(
         "SELECT f.lock_error_logs, dm.job_id

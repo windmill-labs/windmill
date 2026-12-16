@@ -154,7 +154,7 @@ pub(crate) async fn run_agent_as(
         end_user_email,
         authed.trigger_or_fallback(None),
         None,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
 

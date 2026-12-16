@@ -1653,9 +1653,11 @@ async fn get_flow_job_debug_info(
                 JobResult::SingleJob(job) => job_ids.push(job.clone()),
             }
         }
+        let scope_tags = opt_authed.as_ref().and_then(get_scope_tags);
         for job_id in job_ids {
             let job = GetQuery::new()
                 .with_auth(&opt_authed)
+                .with_in_tags(scope_tags.as_ref())
                 .fetch(&db, &job_id, &w_id)
                 .await;
             if let Ok(job) = job {
@@ -4591,6 +4593,58 @@ async fn get_args(
     }
 }
 
+#[derive(Deserialize)]
+pub(crate) struct InputArgsQuery {
+    input: Option<bool>,
+    allow_large: Option<bool>,
+}
+
+/// `inputs/{id}/args`: a saved input's arguments, or a past run's, read under the same gate
+/// as `get_args` so a token reads no run there that it could not read through the jobs routes.
+pub(crate) async fn get_input_or_job_args(
+    authed: ApiAuthed,
+    tokened: Tokened,
+    Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
+    Query(q): Query<InputArgsQuery>,
+    Path((w_id, id)): Path<(String, Uuid)>,
+) -> JsonResult<Value> {
+    let allow_large = q.allow_large.unwrap_or(true);
+    // A token whose scopes name no jobs reaches no run, as `inputs/history` lists none for it;
+    // `job_read_confinement` alone would let it read any run its owner sees.
+    let reaches_jobs =
+        windmill_api_jobs::query::job_list_read_scope_clause(authed.scopes.as_deref()).is_none()
+            || windmill_api_auth::scopes::job_read_confinement(authed.scopes.as_deref()).is_some();
+    if q.input != Some(true) && reaches_jobs {
+        let tags = get_scope_tags(&authed);
+        let record = sqlx::query!(
+            "SELECT created_by AS \"created_by!\",
+                CASE WHEN pg_column_size(args) < 40000 OR $4 THEN args
+                    ELSE '\"WINDMILL_TOO_BIG\"'::jsonb END AS args
+            FROM v2_job
+            WHERE id = $1 AND workspace_id = $2 AND ($3::text[] IS NULL OR tag = ANY($3))",
+            id,
+            &w_id,
+            tags.as_ref().map(|v| v.as_slice()) as Option<&[&str]>,
+            allow_large,
+        )
+        .fetch_optional(&db)
+        .await?;
+        if let Some(record) = record {
+            require_job_read_access(&db, &user_db, &authed, &w_id, &id, &record.created_by, None)
+                .await?;
+            log_job_view(&db, Some(&authed), Some(&tokened.token), &w_id, &id).await?;
+            return Ok(Json(record.args.unwrap_or_default()));
+        }
+    }
+    if q.input == Some(false) {
+        return Err(Error::NotFound(format!("Input args {id} not found")));
+    }
+    let args =
+        windmill_api_inputs::get_saved_input_args(&authed, user_db, &w_id, id, allow_large).await?;
+    Ok(Json(not_found_if_none(args, "Input args", id.to_string())?))
+}
+
 async fn get_started_at_by_ids(
     Extension(db): Extension<DB>,
     Path(w_id): Path<String>,
@@ -4646,10 +4700,8 @@ struct ListableQueuedJob {
 /// top-level runs of the runnables it names. A step is read by id, under its flow. No-op
 /// for every caller whose lists are not path-filtered (see `job_list_path_filter`).
 fn confine_list_to_read_scope(sqlb: &mut SqlBuilder, authed: &ApiAuthed) {
-    if let windmill_api_auth::ScopePathFilter::Restricted { exact, prefix } =
-        windmill_api_auth::scopes::job_list_path_filter(authed.scopes.as_deref())
-    {
-        and_where_root_run_at_paths(sqlb, &exact, &prefix);
+    if let Some(clause) = job_list_read_scope_clause(authed.scopes.as_deref()) {
+        sqlb.and_where(clause);
     }
 }
 
@@ -5946,9 +5998,11 @@ async fn get_approval_info(
     // of the run, and with it the answer to an approval without conditions, which the
     // holder of this approval could give already.
     // Not for a token whose reads are confined: the link would outlive it and serve any
-    // member, which is why `job_view_token` is refused to it too.
+    // member, which is why `job_view_token` is refused to it too. A tag-scoped token gets one
+    // only for a run its tags reach, as from `job_view_token`.
     let confined = opt_authed.as_ref().is_some_and(|authed| {
         windmill_api_auth::scopes::job_read_confinement(authed.scopes.as_deref()).is_some()
+            || (get_scope_tags(authed).is_some() && !reads_run)
     });
     let view_token = if confined {
         None
@@ -7374,10 +7428,8 @@ pub async fn get_flow_user_state(
     Extension(user_db): Extension<UserDB>,
     Path((w_id, job_id, key)): Path<(String, Uuid, String)>,
 ) -> error::JsonResult<Option<serde_json::Value>> {
-    // Reachable by a `jobs:run` token (it is one of the by-id routes a run needs), so
-    // apply the same run-scope confinement as the other single-job reads. RLS below
-    // still governs which jobs the owner's identity can see at all.
-    require_job_within_read_scope(&db, &authed, &w_id, &job_id).await?;
+    // Neither table read below carries the job's visibility, so the job's read gate decides.
+    require_job_update_read_access(&db, &user_db, &authed, &w_id, &job_id, None).await?;
     let mut tx = user_db.begin(&authed).await?;
     let r = sqlx::query_scalar!(
         r#"
@@ -7845,6 +7897,9 @@ struct DynamicSelectRequest {
     pub entrypoint_function: String,
     pub args: Option<HashMap<String, Box<JsonRawValue>>>,
     pub runnable_ref: DynamicSelectRunnableRef,
+    /// The form loads the options itself, before the viewer opens the input.
+    #[serde(default)]
+    pub load_on_mount: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -8762,7 +8817,7 @@ pub async fn restart_flow(
         None,
         authed.trigger_or_fallback(None),
         run_query.suspended_mode,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     tx.commit().await?;
@@ -9101,7 +9156,7 @@ pub async fn run_workflow_as_code(
         end_user_email,
         None,
         None,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
 
@@ -9436,7 +9491,7 @@ pub async fn run_wait_result_job_by_path_get(
         end_user_email,
         authed.trigger_or_fallback(None),
         run_query.suspended_mode,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     tx.commit().await?;
@@ -9622,7 +9677,7 @@ pub async fn run_wait_result_script_by_path_internal(
         end_user_email,
         authed.trigger_or_fallback(None),
         run_query.suspended_mode,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     tx.commit().await?;
@@ -9768,7 +9823,7 @@ pub async fn run_wait_result_script_by_hash(
         end_user_email,
         authed.trigger_or_fallback(None),
         run_query.suspended_mode,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     tx.commit().await?;
@@ -10508,7 +10563,7 @@ async fn run_preview_script(
         end_user_email,
         authed.trigger_or_fallback(None),
         None,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     let mut tx = tx;
@@ -10959,7 +11014,7 @@ async fn run_bundle_preview_script(
                 end_user_email,
                 authed.trigger_or_fallback(None),
                 None,
-                scope_ceiling.as_deref(),
+                scope_ceiling.as_ref(),
             )
             .await?;
             let mut ntx = ntx;
@@ -11136,7 +11191,7 @@ async fn push_dependencies_job(
         None,
         None,
         None,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     tx.commit().await?;
@@ -11273,7 +11328,7 @@ async fn push_flow_dependencies_job(
         None,
         None,
         None,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     tx.commit().await?;
@@ -11731,7 +11786,7 @@ pub(crate) async fn push_preview_flow_job(
         end_user_email,
         authed.trigger_or_fallback(None),
         None,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
 
@@ -11824,6 +11879,19 @@ async fn run_dynamic_select(
         DynamicSelectRunnableRef::Deployed { .. } => {
             check_role_can_run(&db, &w_id, &authed).await?
         }
+    }
+
+    // An unknown fleet counts as old: the form then loads the options when the input is opened.
+    if request.load_on_mount
+        && !windmill_common::min_version::MIN_VERSION_SUPPORTS_CONFINED_HELPERS.met_conservatively()
+    {
+        return Err(Error::Generic(
+            StatusCode::PRECONDITION_FAILED,
+            format!(
+                "Options load when the input is opened until every worker runs at least {}",
+                windmill_common::min_version::MIN_VERSION_SUPPORTS_CONFINED_HELPERS.version()
+            ),
+        ));
     }
 
     if !is_valid_entrypoint_name(&request.entrypoint_function) {
@@ -12005,12 +12073,33 @@ async fn run_dynamic_select(
     let scheduled_for = run_query.get_scheduled_for(&db).await?;
     let tx = PushIsolationLevel::Isolated(user_db.clone(), authed.clone().into());
     // A deployed flow's code is its author's; an inline snippet is the caller's own.
-    let extra_scopes = runnable_path.is_some().then(|| {
-        windmill_common::scopes::confined_extra_scopes(
-            runnable_path.as_deref(),
-            args.values().map(|v| &**v),
-        )
-    });
+    let extra_scopes = match runnable_path.as_deref() {
+        Some(path) => {
+            let picked = if args.values().any(|v| v.get().starts_with("\"$res:")) {
+                let schema: Option<serde_json::Value> = sqlx::query_scalar(
+                    "SELECT schema::jsonb FROM flow WHERE workspace_id = $1 AND path = $2",
+                )
+                .bind(&w_id)
+                .bind(path)
+                .fetch_optional(&db)
+                .await?
+                .flatten();
+                let types = schema
+                    .as_ref()
+                    .map(windmill_api_jobs::execution::schema_resource_inputs)
+                    .unwrap_or_default();
+                windmill_api_jobs::execution::resources_of_type(&db, &w_id, &types, &args).await?
+            } else {
+                Default::default()
+            };
+            Some(windmill_common::scopes::confined_extra_scopes(
+                Some(path),
+                picked.resources,
+                picked.variables,
+            ))
+        }
+        None => None,
+    };
 
     let scope_ceiling = windmill_api_auth::caller_scope_ceiling(&db, &authed).await?;
     let (uuid, tx) = push(
@@ -12059,7 +12148,7 @@ async fn run_dynamic_select(
         None,
         authed.trigger_or_fallback(None),
         None,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     tx.commit().await?;
@@ -12229,7 +12318,7 @@ pub async fn run_job_by_hash_inner(
         end_user_email,
         authed.trigger_or_fallback(trigger),
         run_query.suspended_mode,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     tx.commit().await?;

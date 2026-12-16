@@ -807,17 +807,6 @@ async fn deploy_script(
     ns: NewScript,
     supersede_head_at: Option<String>,
 ) -> Result<(StatusCode, http::HeaderMap, String)> {
-    if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
-        &w_id,
-        AuditAuthorable::username(&authed),
-        &authed.groups,
-        authed.is_admin,
-        &db,
-    )
-    .await?
-    {
-        return Err(Error::PermissionDenied(msg));
-    }
     let script_path = ns.path.clone();
     // Only a perpetual deploy can have runs to move, so every other one skips the lookups that
     // would find that out.
@@ -1486,6 +1475,19 @@ async fn create_script_internal<'c>(
     Vec<MovedNativeTrigger>,
     Vec<String>,
 )> {
+    // Every route that deploys a script version passes here, so the workspace's deploy rules
+    // are checked here rather than by each route.
+    if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
+        &w_id,
+        AuditAuthorable::username(&authed),
+        &authed.groups,
+        authed.is_admin,
+        &db,
+    )
+    .await?
+    {
+        return Err(Error::PermissionDenied(msg));
+    }
     windmill_common::workspaces::check_role_can_code(&db, &w_id, &authed, "create scripts").await?;
     check_scopes(&authed, || format!("scripts:write:{}", ns.path))?;
     check_source_size(&ns.content)?;

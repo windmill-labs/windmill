@@ -61,6 +61,7 @@ use windmill_common::otel_oss::{
     otel_incr_queue_delete_count, otel_incr_queue_pull_count, otel_incr_queue_push_count,
     otel_incr_worker_execution_failed,
 };
+pub use windmill_common::scopes::ScopeCeiling;
 use windmill_common::{
     auth::permissioned_as_to_username,
     cache::{self, FlowData},
@@ -939,6 +940,20 @@ struct RestartOnVersion<'a> {
     on_behalf_of: Option<&'a windmill_common::jobs::OnBehalfOf>,
 }
 
+/// The ceiling of a job queued again in place of `job_id`: the scopes and extra scopes it ran
+/// with, which the new one keeps whatever identity it is pushed as.
+async fn requeue_ceiling(
+    db: &Pool<Postgres>,
+    job_id: Uuid,
+    w_id: &str,
+    job_token_scopes: Option<Vec<String>>,
+) -> Result<ScopeCeiling, Error> {
+    let extra_scopes = windmill_common::auth::get_job_perms(db, &job_id, w_id)
+        .await?
+        .and_then(|p| p.extra_scopes);
+    Ok(ScopeCeiling { job_token_scopes, extra_scopes })
+}
+
 async fn restart_perpetual_run(
     db: &Pool<Postgres>,
     w_id: &str,
@@ -1034,7 +1049,7 @@ async fn restart_perpetual_run(
         // an earlier version the next pass picks up.
         return Ok(());
     }
-    let scope_ceiling = run.job_token_scopes;
+    let scope_ceiling = requeue_ceiling(db, run.id, w_id, run.job_token_scopes).await?;
     let (_, tx) = push(
         db,
         PushIsolationLevel::Transaction(tx),
@@ -1065,7 +1080,7 @@ async fn restart_perpetual_run(
         None,
         None,
         None,
-        scope_ceiling.as_deref(),
+        Some(&scope_ceiling),
     )
     .await?;
     tx.commit().await?;
@@ -2418,7 +2433,13 @@ async fn restart_job_if_perpetual_inner(
         .flatten()
         .unwrap_or_default();
         // The replacement never holds a wider token than the run it replaces.
-        let scope_ceiling = queued_job.job_token_scopes.clone();
+        let scope_ceiling = requeue_ceiling(
+            db,
+            queued_job.id,
+            &queued_job.workspace_id,
+            queued_job.job_token_scopes.clone(),
+        )
+        .await?;
         let (_uuid, tx) = push(
             db,
             tx,
@@ -2469,7 +2490,7 @@ async fn restart_job_if_perpetual_inner(
             None,
             None,
             None,
-            scope_ceiling.as_deref(),
+            Some(&scope_ceiling),
         )
         .await?;
         tx.commit().await?;
@@ -2818,7 +2839,8 @@ pub async fn maybe_enqueue_native_script_retry(
         .await?;
     let tx = PushIsolationLevel::IsolatedRoot(db.clone());
     // The retry never holds a wider token than the attempt it replaces.
-    let scope_ceiling = job.job_token_scopes.clone();
+    let scope_ceiling =
+        requeue_ceiling(db, job.id, &job.workspace_id, job.job_token_scopes.clone()).await?;
     let (new_id, mut tx) = match push(
         db,
         tx,
@@ -2867,7 +2889,7 @@ pub async fn maybe_enqueue_native_script_retry(
         None,
         trigger,
         None,
-        scope_ceiling.as_deref(),
+        Some(&scope_ceiling),
     )
     .await
     {
@@ -6893,10 +6915,11 @@ pub async fn push<'c, 'd>(
     end_user_email: Option<String>,
     trigger: Option<TriggerMetadata>,
     suspended_mode: Option<bool>,
-    // Caps the new job's token on top of the target's own `job_token_scopes`: the scopes of
-    // the job (or job token) this push acts for, `None` when nothing above it restricts it.
-    // A job may never hold a token wider than the job that created it.
-    scope_ceiling: Option<&[String]>,
+    // Caps the new job's token on top of the target's own `job_token_scopes` and the extra
+    // scopes of the identity it runs as: what the job (or job token) this push acts for holds,
+    // `None` when nothing above it restricts it. A job may never hold a token wider than the
+    // job that created it, whatever identity it runs as.
+    scope_ceiling: Option<&ScopeCeiling>,
 ) -> Result<(Uuid, Transaction<'c, Postgres>), Error> {
     Box::pin(push_inner(
         db,
@@ -7048,7 +7071,7 @@ async fn push_inner<'c, 'd>(
     end_user_email: Option<String>,
     trigger: Option<TriggerMetadata>,
     suspended_mode: Option<bool>,
-    scope_ceiling: Option<&[String]>,
+    scope_ceiling: Option<&ScopeCeiling>,
 ) -> Result<(Uuid, Transaction<'c, Postgres>), Error> {
     // Normalize the names and values to what the INSERT below will actually store before
     // anything here goes by a name: `strip_json_nul` runs over the serialized args just
@@ -7194,7 +7217,7 @@ async fn push_inner<'c, 'd>(
                         && !matches!(job_payload, JobPayload::AppDependencies { .. })
                     {
                         return Err(error::Error::QuotaExceeded(format!(
-                            "User {email} has exceeded the free usage limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
+                            "The user this job runs as has exceeded the free usage limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
                         )));
                     }
 
@@ -7208,7 +7231,7 @@ async fn push_inner<'c, 'd>(
 
                     if in_queue > MAX_FREE_EXECS as i64 {
                         return Err(error::Error::QuotaExceeded(format!(
-                            "User {email} has exceeded the jobs in queue limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
+                            "The user this job runs as has exceeded the jobs in queue limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
                         )));
                     }
 
@@ -7222,7 +7245,7 @@ async fn push_inner<'c, 'd>(
 
                     if concurrent_runs > MAX_FREE_CONCURRENT_RUNS as i64 {
                         return Err(error::Error::QuotaExceeded(format!(
-                            "User {email} has exceeded the concurrent runs limit of {MAX_FREE_CONCURRENT_RUNS} that applies outside of premium workspaces."
+                            "The user this job runs as has exceeded the concurrent runs limit of {MAX_FREE_CONCURRENT_RUNS} that applies outside of premium workspaces."
                         )));
                     }
                 }
@@ -8246,7 +8269,7 @@ async fn push_inner<'c, 'd>(
         .unwrap_or_else(|| (None, None));
 
     let job_token_scopes = windmill_common::scopes::intersect_job_token_scopes(
-        scope_ceiling,
+        scope_ceiling.and_then(|c| c.job_token_scopes.as_deref()),
         job_token_scopes.as_deref(),
     );
 
@@ -8459,7 +8482,7 @@ async fn push_inner<'c, 'd>(
         _ => None,
     });
 
-    let job_authed = match authed {
+    let mut job_authed = match authed {
         Some(authed)
             if authed.email == email
                 && authed.username == permissioned_as_to_username(&permissioned_as) =>
@@ -8486,6 +8509,13 @@ async fn push_inner<'c, 'd>(
             })?
         }
     };
+
+    // The re-fetch above knows nothing of the pusher's extra scopes: they come from the ceiling.
+    job_authed.extra_scopes = windmill_common::scopes::intersect_extra_scopes(
+        job_authed.extra_scopes.as_deref(),
+        scope_ceiling.and_then(|c| c.extra_scopes.as_deref()),
+    );
+    job_authed.drop_confined_authority();
 
     let folders = job_authed
         .folders
