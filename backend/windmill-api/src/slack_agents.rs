@@ -266,7 +266,7 @@ pub async fn verify_slack_request(
         .filter(|w| req.verified.contains(w))
         .collect();
     if let (Some(app_id), false) = (api_app_id, learned.is_empty()) {
-        sqlx::query!(
+        if let Err(e) = sqlx::query!(
             "UPDATE workspace_settings SET slack_app_id = $2
              WHERE workspace_id = ANY($1) AND slack_team_id = $3 AND slack_app_id IS NULL",
             &learned,
@@ -274,7 +274,10 @@ pub async fn verify_slack_request(
             team_id
         )
         .execute(db)
-        .await?;
+        .await
+        {
+            tracing::warn!(workspaces = ?learned, "could not record the Slack app {app_id}: {e}");
+        }
     }
     Ok(req)
 }
