@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 use crate::ops::{ErrorChain, ParseOp, ParseOutput};
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Request {
+pub(crate) struct Request<Op = ParseOp> {
     /// How long the parent lets this parse run; the helper exits on its own past twice that, in
     /// case the parent is gone and cannot kill it.
     pub timeout_ms: u64,
-    pub op: ParseOp,
+    pub op: Op,
 }
 
 pub(crate) type Response = Result<ParseOutput, ErrorChain>;

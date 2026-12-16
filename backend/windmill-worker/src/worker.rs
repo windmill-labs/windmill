@@ -5134,11 +5134,12 @@ async fn do_nativets(
     };
 
     let stream_notifier = StreamNotifier::new(conn, job);
+    let transpiled = transpile_ts(&job.workspace_id, &code).await?;
 
     Ok(eval_fetch_timeout(
         env_code,
-        code.clone(),
-        transpile_ts(code)?,
+        code,
+        transpiled,
         job_args,
         None,
         job.id,

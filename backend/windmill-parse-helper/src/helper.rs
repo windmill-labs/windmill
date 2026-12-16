@@ -90,11 +90,9 @@ pub fn run() -> ! {
         });
         if bytes.len() > max_response {
             bytes = serde_json::to_vec(&Err::<ParseOutput, _>(vec![format!(
-                "the parse result is {} bytes, over the limit of {} bytes (raise it with the {} \
-                 environment variable)",
+                "the parse result is {} bytes, over the limit of {} bytes",
                 bytes.len(),
                 max_response,
-                crate::config::MAX_RESPONSE_ENV
             )]))
             .unwrap_or_default();
         }

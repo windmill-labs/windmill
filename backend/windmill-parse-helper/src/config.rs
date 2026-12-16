@@ -9,6 +9,7 @@ pub const MAX_MEMORY_ENV: &str = "PARSE_HELPER_MAX_MEMORY_MB";
 pub const QUEUE_TIMEOUT_ENV: &str = "PARSE_HELPER_QUEUE_TIMEOUT_SECS";
 pub const MAX_REQUEST_ENV: &str = "PARSE_HELPER_MAX_REQUEST_MB";
 pub const MAX_RESPONSE_ENV: &str = "PARSE_HELPER_MAX_RESPONSE_MB";
+pub const IDLE_TIMEOUT_ENV: &str = "PARSE_HELPER_IDLE_TIMEOUT_SECS";
 
 /// The slowest parse among ~16k hub scripts and repository fixtures took 10 ms (a 340 KB
 /// script); sources are capped at 8 MiB, about 25 times that, before parsing.
@@ -19,6 +20,9 @@ const DEFAULT_QUEUE_TIMEOUT_SECS: u64 = 60;
 /// Sources are refused over 8 MiB before parsing; a request carries one plus its options.
 const DEFAULT_MAX_REQUEST_MB: u64 = 16;
 const DEFAULT_MAX_RESPONSE_MB: u64 = 64;
+/// Helpers idle for this long are stopped, all but one, which keeps a parse after a quiet spell
+/// from waiting for a process to start.
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -29,6 +33,7 @@ pub struct Config {
     pub queue_timeout: Duration,
     pub max_request_bytes: usize,
     pub max_response_bytes: usize,
+    pub idle_timeout: Duration,
 }
 
 fn env_u64(name: &str) -> Option<u64> {
@@ -67,12 +72,19 @@ pub fn config() -> &'static Config {
             .saturating_mul(1024 * 1024),
         max_response_bytes: (env_u64(MAX_RESPONSE_ENV).unwrap_or(DEFAULT_MAX_RESPONSE_MB) as usize)
             .saturating_mul(1024 * 1024),
+        idle_timeout: Duration::from_secs(
+            env_u64(IDLE_TIMEOUT_ENV)
+                .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS)
+                .max(1),
+        ),
     })
 }
 
-/// Environment variables a helper process keeps: the parsers' own limits and these.
+/// Prefixes of the environment variables a helper process keeps: the parsers' own limits and
+/// these. A limit a parser reads that is missing here is raised on the server but not where the
+/// parse runs.
+const FORWARDED_PREFIXES: &[&str] = &["PARSER_", "YAML_MAX_", "PARSE_HELPER_", "SQL_PARSER_"];
+
 pub(crate) fn forwarded_env() -> impl Iterator<Item = (String, String)> {
-    std::env::vars().filter(|(k, _)| {
-        k.starts_with("PARSER_") || k.starts_with("YAML_MAX_") || k.starts_with("PARSE_HELPER_")
-    })
+    std::env::vars().filter(|(k, _)| FORWARDED_PREFIXES.iter().any(|p| k.starts_with(p)))
 }
