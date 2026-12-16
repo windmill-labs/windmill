@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT job_token_scopes, extra_scopes FROM job_perms WHERE job_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_token_scopes",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 1,
+        "name": "extra_scopes",
+        "type_info": "TextArray"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "ac5fe36c5d6502512f864040c794a4653615073d0e981ada2702bfd1be688da1"
+}

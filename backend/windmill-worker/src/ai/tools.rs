@@ -1027,7 +1027,7 @@ async fn enqueue_windmill_tool(
 
     let mut tx = ctx.db.begin().await?;
 
-    let job_perms =
+    let job_perms: Option<windmill_common::db::Authed> =
         windmill_common::auth::get_job_perms(&mut *tx, &ctx.job.id, &ctx.job.workspace_id)
             .await?
             .map(|x| x.into());
@@ -1068,13 +1068,17 @@ async fn enqueue_windmill_tool(
         None,
         None,
         // A tool never holds a wider token than the agent calling it, and its own setting
-        // narrows that further.
-        windmill_common::scopes::intersect_job_token_scopes(
-            ctx.job.job_token_scopes.as_deref(),
-            windmill_common::scopes::step_job_token_scopes(tool_module.job_token_scopes.as_deref())
+        // narrows that further. It keeps the agent's extra scopes whatever identity it runs as.
+        Some(&windmill_common::scopes::ScopeCeiling {
+            job_token_scopes: windmill_common::scopes::intersect_job_token_scopes(
+                ctx.job.job_token_scopes.as_deref(),
+                windmill_common::scopes::step_job_token_scopes(
+                    tool_module.job_token_scopes.as_deref(),
+                )
                 .as_deref(),
-        )
-        .as_deref(),
+            ),
+            extra_scopes: job_perms.as_ref().and_then(|p| p.extra_scopes.clone()),
+        }),
     )
     .await?;
 

@@ -695,9 +695,14 @@ pub fn check_extra_scopes(
         granted.join(", ")
     };
     let what = path.map_or_else(|| format!("all {domain}"), |p| format!("{domain} {p}"));
+    let way = match domain {
+        "resources" => " Pick it in a resource input of the form, or keep it in the runnable's folder.",
+        "variables" => " Keep it in the runnable's folder.",
+        _ => "",
+    };
     Err(Error::PermissionDenied(format!(
         "This job cannot {action} {what}: it runs another user's code with your identity, so in \
-         {domain} it reaches only {granted}."
+         {domain} it reaches only {granted}.{way}"
     )))
 }
 
@@ -791,33 +796,50 @@ where
 }
 
 /// The cap on the token of a job pushed on `authed`'s request, to pass to `push` as its
-/// scope ceiling. A job token caps every job it starts at its own job's scopes, so a
-/// restricted job cannot widen its reach by running another one; the job row is the
-/// source rather than the token's claims, which the MCP proxy narrows per route. Any
-/// other credential caps nothing: the jobs it runs act as their owner, as they always did.
+/// scope ceiling. A job token caps every job it starts at its own job's scopes and extra
+/// scopes, so a restricted or confined job cannot widen its reach by running another one,
+/// whatever identity that one runs as; the job row is the source rather than the token's
+/// claims, which the MCP proxy narrows per route. Any other credential caps nothing beyond
+/// its own extra scopes: the jobs it runs act as their owner, as they always did.
 pub async fn caller_scope_ceiling(
     db: &windmill_common::DB,
     authed: &ApiAuthed,
-) -> error::Result<Option<Vec<String>>> {
-    let Some(job_id) = authed.job_id else {
-        return Ok(None);
-    };
-    // A job token is minted with scopes exactly when its job is restricted, so an unscoped one
-    // has nothing to read.
-    if authed.scopes.is_none() {
+) -> error::Result<Option<windmill_common::scopes::ScopeCeiling>> {
+    // A job token is minted with scopes or extra scopes exactly when its job holds them, so
+    // one without either has nothing to read.
+    if authed.scopes.is_none() && authed.extra_scopes.is_none() {
         return Ok(None);
     }
-    let row = sqlx::query_scalar!(
-        "SELECT job_token_scopes FROM job_perms WHERE job_id = $1",
+    let Some(job_id) = authed.job_id else {
+        return Ok(authed.extra_scopes.clone().map(|extra_scopes| {
+            windmill_common::scopes::ScopeCeiling {
+                job_token_scopes: None,
+                extra_scopes: Some(extra_scopes),
+            }
+        }));
+    };
+    let row = sqlx::query!(
+        "SELECT job_token_scopes, extra_scopes FROM job_perms WHERE job_id = $1",
         job_id
     )
     .fetch_optional(db)
     .await?;
-    Ok(match row {
-        Some(scopes) => scopes,
+    let ceiling = match row {
+        Some(row) => windmill_common::scopes::ScopeCeiling {
+            job_token_scopes: row.job_token_scopes,
+            // Never narrower than the token itself carries.
+            extra_scopes: windmill_common::scopes::intersect_extra_scopes(
+                row.extra_scopes.as_deref(),
+                authed.extra_scopes.as_deref(),
+            ),
+        },
         // The job left the queue and its row was swept: only the token's own claims are left.
-        None => authed.scopes.clone(),
-    })
+        None => windmill_common::scopes::ScopeCeiling {
+            job_token_scopes: authed.scopes.clone(),
+            extra_scopes: authed.extra_scopes.clone(),
+        },
+    };
+    Ok((!ceiling.is_empty()).then_some(ceiling))
 }
 
 /// Enforce monotonic privilege when a token lifecycle endpoint mints or rescopes

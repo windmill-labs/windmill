@@ -1219,68 +1219,105 @@ pub fn flow_run_read_route_job(route_path: &str, http_method: &str) -> Option<uu
 
 /// What a job token carrying [`CONFINED_SCOPE`](windmill_common::scopes::CONFINED_SCOPE) may
 /// do in each domain, whatever its other scopes grant. Such a job runs another user's code
-/// with its caller's identity, so it must not leave anything behind that acts as that caller
-/// later, nor reach secrets or data its `extra_scopes` do not gate.
+/// with its caller's identity: it may read what the caller can (within its other extra
+/// scopes) and follow its own run, and nothing else. It must not leave anything behind that
+/// acts as the caller later, start or steer anything as the caller, nor reach secrets or data
+/// its `extra_scopes` do not gate.
 ///
 /// No wildcard arm, on purpose: a new domain does not compile until it is placed here. Before
-/// placing one, answer the questions in `docs/extra-scopes.md`: can a write store the caller's
-/// identity for later (a schedule, trigger, token, deploy or publish), and can a read resolve a
-/// secret or connect to data on the caller's behalf without the variables and resources checks?
+/// placing one, answer the questions in `docs/extra-scopes.md`.
 pub fn confined_policy(domain: ScopeDomain) -> ConfinedPolicy {
     use ConfinedPolicy::*;
     use ScopeDomain::*;
     match domain {
-        // The job's runtime: starting jobs (which inherit the scopes), results, its files. Job
-        // reads are not limited to its own tree, so it reads the caller's other runs too.
-        Jobs | JobHelpers => Allow,
+        // Other jobs' runs, args and results, starting, resuming and cancelling jobs: only the
+        // routes about its own run (`confined_job_read_target`, `is_own_job_runtime_route`).
+        Jobs => OwnJob,
         // The AI proxy resolves an AI resource's `$var:` credentials by RLS alone and sends them
         // to the resource's `base_url`. MCP runs tools over POST, which this layer cannot read.
-        AI | Mcp => Refuse,
-        Scripts | DataMetrics | Flows | FlowConversations | Apps | Variables | Resources
-        | Schedules | Folders | Users | Groups | Workspaces | HttpTriggers | WebsocketTriggers
-        | KafkaTriggers | NatsTriggers | MqttTriggers | AmqpTriggers | SqsTriggers | GcpTriggers
-        | AzureTriggers | PostgresTriggers | EmailTriggers | NativeTriggers | TriggersHistory
-        | Audit | Settings | Workers | ServiceLogs | Configs | OAuth | AiEvals | SlackAgents
-        | Indexer | Teams | GitSync | Capture | Drafts | Favorites | Inputs | ConcurrencyGroups
-        | Oidc | Openapi | Acls | RawApps | AgentWorkers | Docs => ReadOnly,
+        // An OIDC token is a credential of the caller that outlives the job.
+        AI | Mcp | Oidc => Refuse,
+        JobHelpers | Scripts | DataMetrics | Flows | FlowConversations | Apps | Variables
+        | Resources | Schedules | Folders | Users | Groups | Workspaces | HttpTriggers
+        | WebsocketTriggers | KafkaTriggers | NatsTriggers | MqttTriggers | AmqpTriggers
+        | SqsTriggers | GcpTriggers | AzureTriggers | PostgresTriggers | EmailTriggers
+        | NativeTriggers | TriggersHistory | Audit | Settings | Workers | ServiceLogs | Configs
+        | OAuth | AiEvals | SlackAgents | Indexer | Teams | GitSync | Capture | Drafts
+        | Favorites | Inputs | ConcurrencyGroups | Openapi | Acls | RawApps | AgentWorkers
+        | Docs => ReadOnly,
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfinedPolicy {
-    Allow,
+    /// Only the routes about the job's own run.
+    OwnJob,
+    /// Reads (`GET`, `HEAD`, `OPTIONS`) only: no write, run, resume or cancel.
     ReadOnly,
     Refuse,
+}
+
+/// The job a by-id read of a job's state, logs or result names. A confined token reaches these
+/// only for a job of its own run.
+pub fn confined_job_read_target(route_path: &str, http_method: &str) -> Option<uuid::Uuid> {
+    if http_method != "GET" {
+        return None;
+    }
+    let rest = route_path.strip_prefix("/api/w/")?;
+    let (_workspace, rest) = rest.split_once('/')?;
+    let segments: Vec<&str> = rest.split('/').collect();
+    let id = match segments.as_slice() {
+        ["jobs_u", "get" | "get_logs" | "getupdate" | "get_args", id, ..] => id,
+        ["jobs_u", "completed", "get" | "get_result" | "get_result_maybe", id, ..] => id,
+        _ => return None,
+    };
+    uuid::Uuid::parse_str(id).ok()
+}
+
+fn confined_refusal(action: ScopeAction, route_path: &str, http_method: &str) -> Error {
+    let what = match action {
+        ScopeAction::Run => "start, resume or approve a job",
+        ScopeAction::Cancel => "cancel a job",
+        ScopeAction::Write => "change anything",
+        ScopeAction::Read => "read this",
+    };
+    Error::PermissionDenied(format!(
+        "This job runs another user's code with your identity, so it may only read what you \
+         can read and follow its own run: it cannot {what} ({http_method} {route_path})"
+    ))
 }
 
 /// The route-layer half of [`ApiAuthed::extra_scopes`](crate::ApiAuthed::extra_scopes): a route
 /// in a domain they name needs one of their entries for that domain, path aside (handlers check
 /// paths, as for `scopes`), and a token carrying
-/// [`CONFINED_SCOPE`](windmill_common::scopes::CONFINED_SCOPE) is held to
-/// [`confined_policy`]. A route whose domain is unknown is read-only to a confined token.
+/// [`CONFINED_SCOPE`](windmill_common::scopes::CONFINED_SCOPE) is held to [`confined_policy`].
+/// `own_run_route`: the route is about the token's own run (see `check_route_layer`). For a
+/// confined token, a workspaced route whose domain is unknown is refused unless it is one of
+/// those, and so is any method that is not a standard one.
 pub fn check_extra_scopes_for_route(
     extra_scopes: Option<&[String]>,
     route_path: &str,
     http_method: &str,
+    own_run_route: bool,
 ) -> Result<()> {
     let Some(extra_scopes) = extra_scopes else {
         return Ok(());
     };
     let action = map_http_method_to_action(http_method, route_path);
     let route = extract_domain_from_route(route_path).ok();
-    let refused = || {
-        Err(Error::PermissionDenied(format!(
-            "This job runs another user's code with your identity, so it cannot reach {route_path}"
-        )))
-    };
-    if is_confined(Some(extra_scopes)) {
-        let policy = route
-            .as_ref()
-            .map_or(ConfinedPolicy::ReadOnly, |(d, _, _)| confined_policy(*d));
-        match policy {
-            ConfinedPolicy::Allow => {}
-            ConfinedPolicy::ReadOnly if action != ScopeAction::Write => {}
-            _ => return refused(),
+    if is_confined(Some(extra_scopes)) && !own_run_route {
+        let method = http_method.to_ascii_uppercase();
+        let read = action == ScopeAction::Read
+            && matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
+        let allowed = match route.as_ref().map(|(d, _, _)| confined_policy(*d)) {
+            Some(ConfinedPolicy::ReadOnly) => read,
+            Some(ConfinedPolicy::OwnJob | ConfinedPolicy::Refuse) => false,
+            // A workspace-less route a job token reaches at all is a read
+            // (`check_job_token_for_global_route`).
+            None => read && !route_path.starts_with("/api/w/"),
+        };
+        if !allowed {
+            return Err(confined_refusal(action, route_path, http_method));
         }
     }
     let Some((domain, kind, suffix)) = route else {
@@ -1299,7 +1336,11 @@ pub fn check_extra_scopes_for_route(
     if granted {
         Ok(())
     } else {
-        refused()
+        Err(Error::PermissionDenied(format!(
+            "This job runs another user's code with your identity, so it may only read the \
+             variables and resources of its own folder and the resources picked for it in the \
+             form: it cannot reach {route_path}"
+        )))
     }
 }
 
@@ -2273,5 +2314,58 @@ mod tests {
         // A cancel scope neither confines nor frees a run token's reads.
         let run = scopes(&["jobs:run:flows:f/a/b", "jobs:cancel"]);
         assert!(job_read_confinement(Some(&run)).is_some());
+    }
+
+    #[test]
+    fn confined_token_reads_and_follows_its_own_run_only() {
+        let confined: Vec<String> = ["confined", "variables:none", "resources:none"]
+            .iter()
+            .chain(["resources:read:f/team/*"].iter())
+            .map(|s| s.to_string())
+            .collect();
+        let id = "00000000-0000-0000-0000-000000000001";
+        let check = |method: &str, path: &str, own: bool| {
+            check_extra_scopes_for_route(Some(&confined), path, method, own).is_ok()
+        };
+        // Reads in the caller's view, within the extra scopes.
+        assert!(check("GET", "/api/w/ws/resources/get/f/team/db", false));
+        assert!(check("GET", "/api/w/ws/resources/list", false));
+        assert!(check("GET", "/api/w/ws/scripts/get/p/u/a/s", false));
+        assert!(check("GET", "/api/w/ws/job_helpers/download_s3_file", false));
+        assert!(check("GET", "/api/version", false));
+        // Its own run.
+        assert!(check("GET", &format!("/api/w/ws/jobs_u/get/{id}"), true));
+        assert!(check("POST", &format!("/api/w/ws/job_metrics/set_progress/{id}"), true));
+        // Not someone else's run, and nothing that starts, resumes, cancels or writes.
+        assert!(!check("GET", &format!("/api/w/ws/jobs_u/get/{id}"), false));
+        assert!(!check("GET", "/api/w/ws/jobs/list", false));
+        assert!(!check("POST", "/api/w/ws/jobs/run/p/u/a/s", false));
+        assert!(!check("POST", "/api/w/ws/jobs/run/preview", false));
+        assert!(!check("POST", &format!("/api/w/ws/jobs_u/resume/{id}/0/sig"), false));
+        assert!(!check("POST", &format!("/api/w/ws/jobs_u/queue/cancel/{id}"), false));
+        assert!(!check("POST", "/api/w/ws/apps_u/execute_component/u/a/app", false));
+        assert!(!check("POST", "/api/w/ws/apps_u/upload_s3_file/u/a/app", false));
+        assert!(!check("POST", "/api/w/ws/job_helpers/upload_s3_file", false));
+        assert!(!check("POST", "/api/w/ws/job_helpers/v2/s3_resource_info", false));
+        assert!(!check("POST", "/api/w/ws/resources/create", false));
+        assert!(!check("GET", "/api/w/ws/jobs/run/p/u/a/s", false));
+        assert!(!check("POST", "/api/w/ws/oidc/token/aud", false));
+        assert!(!check("GET", "/api/w/ws/ai/proxy/models", false));
+        // Unknown domains and methods.
+        assert!(!check("GET", "/api/w/ws/assets/list", false));
+        assert!(!check("PROPFIND", "/api/w/ws/resources/list", false));
+        // Extra scopes without `confined` only limit the domains they name.
+        let unconfined = vec!["resources:read:f/team/*".to_string()];
+        assert!(check_extra_scopes_for_route(
+            Some(&unconfined),
+            "/api/w/ws/jobs/run/p/u/a/s",
+            "POST",
+            false
+        )
+        .is_ok());
+
+        assert!(confined_job_read_target("/api/w/ws/jobs_u/completed/get_result/x", "GET").is_none());
+        assert!(confined_job_read_target(&format!("/api/w/ws/jobs_u/get_logs/{id}"), "GET").is_some());
+        assert!(confined_job_read_target(&format!("/api/w/ws/jobs_u/get_logs/{id}"), "POST").is_none());
     }
 }

@@ -20,12 +20,12 @@
 	import Select from './select/Select.svelte'
 	import MultiSelect from './select/MultiSelect.svelte'
 	import { safeSelectItems } from './select/utils.svelte'
-	import Tooltip from './Tooltip.svelte'
 	import { Loader2 } from 'lucide-svelte'
 	import { type DynamicInput } from '$lib/utils'
 	import { deepEqual } from 'fast-equals'
 	import { untrack } from 'svelte'
 	import { getHelperEntrypointArgs } from '$lib/infer'
+	import { withPickedResourcesOnly } from './pickedResources'
 
 	interface Props {
 		value?: any
@@ -98,15 +98,30 @@
 				},
 				cancel: () => reject(),
 				doneError({ id, error }) {
-					reject(error)
+					// Some workers cannot load options before the input is opened yet.
+					const failed = error as { status?: number; body?: unknown } | undefined
+					if (loadOnMount && failed?.status === 412) {
+						waitForOpen = true
+						resolve([])
+						return
+					}
+					reject(failed?.body ?? error?.message ?? error)
 				}
 			}
-			resultJobLoader?.runDynamicInputScript(
-				entrypoint,
-				helperScript!,
-				{ ...otherArgs, filterText, _ENTRYPOINT_OVERRIDE: entrypoint },
-				cb
-			)
+			const loadOnMount = !open && !openedOnce
+			resultJobLoader
+				?.runDynamicInputScript(
+					entrypoint,
+					helperScript!,
+					withPickedResourcesOnly({
+						...otherArgs,
+						filterText,
+						_ENTRYPOINT_OVERRIDE: entrypoint
+					}),
+					cb,
+					loadOnMount
+				)
+				.catch(() => {})
 		})
 	}
 
@@ -119,7 +134,10 @@
 	$effect(() => {
 		if (open) openedOnce = true
 	})
-	let canLoad = $derived(helperScript?.source === 'deployed' || open || openedOnce)
+	let waitForOpen = $state(false)
+	let canLoad = $derived(
+		(helperScript?.source === 'deployed' && !waitForOpen) || open || openedOnce
+	)
 
 	$effect(() => {
 		if (_items.value && value !== undefined && isSelect) {
@@ -225,8 +243,8 @@
 			</div>
 		{/if}
 		{#if _items.error}
-			<div class="text-red-400 text-2xs">
-				error: <Tooltip>{_items.error}</Tooltip>
+			<div class="text-red-400 text-2xs line-clamp-3 break-words" title={String(_items.error)}>
+				{_items.error}
 			</div>
 		{/if}
 	</div>

@@ -42145,6 +42145,9 @@ components:
         args:
           type: object
           description: Arguments to pass to the function
+        load_on_mount:
+          type: boolean
+          description: The form loads the options before the input is opened. Refused with 412 until every worker supports confined helpers; the form then loads them when the input is opened.
         runnable_ref:
           type: object
           oneOf:
