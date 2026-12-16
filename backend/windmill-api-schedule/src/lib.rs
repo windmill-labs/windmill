@@ -309,7 +309,7 @@ async fn require_handlers_readable(
         .filter(|r| !r.path().starts_with("hub/") && !old.contains(r))
         .map(|r| (r.is_flow(), r.path().to_string()))
         .collect();
-    require_runnables_readable(tx, w_id, &named, &[])
+    require_runnables_readable(tx, authed, w_id, &named, &[])
         .await
         .map_err(|e| match e {
             Error::PermissionDenied(msg) => {

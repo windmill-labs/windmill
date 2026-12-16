@@ -187,7 +187,7 @@ pub async fn authorize_composed_flow(
         .sort_by_key(|(path, hash)| (path.clone(), hash.0));
     refs.pinned_scripts
         .dedup_by_key(|(path, hash)| (path.clone(), hash.0));
-    require_runnables_readable(tx, w_id, &refs.runnables, &refs.pinned_scripts).await
+    require_runnables_readable(tx, authed, w_id, &refs.runnables, &refs.pinned_scripts).await
 }
 
 /// What any author of a flow, or a preview of one, must pass for the runnables it names that `old`,
@@ -205,7 +205,8 @@ pub async fn authorize_named_runnables(
         return Ok(());
     };
     let mut tx = user_db.clone().begin(authed).await?;
-    require_runnables_readable(&mut tx, w_id, &refs.runnables, &refs.pinned_scripts).await?;
+    require_runnables_readable(&mut tx, authed, w_id, &refs.runnables, &refs.pinned_scripts)
+        .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -249,7 +250,7 @@ pub async fn authorize_agent_named_runnables(
     let Some(refs) = newly_named(&flow, old.as_ref(), authed)? else {
         return Ok(());
     };
-    require_runnables_readable(tx, w_id, &refs.runnables, &refs.pinned_scripts)
+    require_runnables_readable(tx, authed, w_id, &refs.runnables, &refs.pinned_scripts)
         .await
         .map_err(|e| match e {
             Error::PermissionDenied(msg) => Error::PermissionDenied(format!("Agent tool: {msg}")),
@@ -263,8 +264,13 @@ pub async fn authorize_agent_named_runnables(
 /// The worker resolves a step's path with the root DB handle and runs it as that runnable's
 /// `on_behalf_of`, so naming an unreadable path would run code the caller cannot see, as someone
 /// else.
+///
+/// A path the caller may write is accepted when nothing there is readable, as nothing exists
+/// there yet: a deploy pushes a flow and the runnables it names in no guaranteed order, and
+/// whatever is later created there is created by someone who may write it.
 pub async fn require_runnables_readable(
     tx: &mut Transaction<'_, Postgres>,
+    authed: &ApiAuthed,
     w_id: &str,
     runnables: &[(bool, String)],
     pinned_scripts: &[(String, windmill_common::scripts::ScriptHash)],
@@ -286,7 +292,7 @@ pub async fn require_runnables_readable(
         .fetch_one(&mut **tx)
         .await?
         .unwrap_or(false);
-        if !readable {
+        if !readable && !crate::is_namespace_writer(authed, path, w_id, &mut **tx).await? {
             return Err(Error::PermissionDenied(format!(
                 "{} {path} does not exist or is not readable by you",
                 if *is_flow { "Flow" } else { "Script" }

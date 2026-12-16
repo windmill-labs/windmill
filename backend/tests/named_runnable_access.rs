@@ -153,6 +153,19 @@ async fn a_saved_definition_names_only_what_its_author_can_read(
             true,
         ),
         (
+            "create, own path not created yet",
+            format!("{ws}/flows/create"),
+            json!({"path": "u/test-user-2/d", "summary": "", "value": flow(vec![step("script", "u/test-user-2/later"),
+             json!({"id": "b", "value": {"type": "flow", "path": "u/test-user-2/later_flow", "input_transforms": {}}})])}),
+            true,
+        ),
+        (
+            "create, path not created yet in a closed folder",
+            format!("{ws}/flows/create"),
+            json!({"path": "u/test-user-2/e", "summary": "", "value": flow(vec![step("script", "f/closed/later")])}),
+            false,
+        ),
+        (
             "update, kept closed step",
             format!("{ws}/flows/update/u/test-user-2/kept"),
             json!({"path": "u/test-user-2/kept", "summary": "edited", "value": flow(vec![step("script", "f/closed/s")])}),
