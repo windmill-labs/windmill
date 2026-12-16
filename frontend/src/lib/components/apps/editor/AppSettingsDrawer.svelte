@@ -105,7 +105,7 @@
 		}
 	})
 
-	// Only an app that predates new apps running isolated may turn isolation off; the server
+	// Only an app that was not isolated when new apps started running isolated may turn it off; the server
 	// holds every other one to it.
 	const sandboxLoading = $derived(!!deployedPath && !deployedApp)
 	const sandboxLocked = $derived(
@@ -240,7 +240,7 @@
 				<Section label="Permissions">
 					{#snippet labelExtra()}
 						<SettingIcons
-							badges={getAppPermissionBadges(policy, sandboxLocked || policy.sandbox == true)}
+							badges={getAppPermissionBadges(policy, sandboxLocked || policy.sandbox !== false)}
 						/>
 					{/snippet}
 					<div class="flex flex-col gap-6">
@@ -259,14 +259,14 @@
 						<SettingToggle
 							setting="sandbox"
 							label="Sandbox isolation"
-							tooltip="Controls what the app's browser-side code can reach in each viewer's browser, separately from who its runnables run as. A sandboxed app gets a narrowly scoped token on every surface, public URL and in-workspace. New apps always run isolated. An app created before that may turn it off if it needs IndexedDB, third-party sign-in or OAuth redirects. Viewers who are not members of this workspace (public link, guests, other workspaces) always get the isolated render, whatever this setting says."
-							checked={sandboxLocked || policy.sandbox == true}
+							tooltip="Controls what the app's browser-side code can reach in each viewer's browser, separately from who its runnables run as. A sandboxed app gets a narrowly scoped token on every surface, public URL and in-workspace. New apps always run isolated. An app that was not isolated before that may turn it off if it needs IndexedDB, third-party sign-in or OAuth redirects. Viewers who are not members of this workspace (public link, guests, other workspaces) always get the isolated render, whatever this setting says."
+							checked={sandboxLocked || policy.sandbox !== false}
 							disabled={sandboxLocked || sandboxLoading}
-							hint={sandboxLocked || (!sandboxLoading && policy.sandbox != true)
+							hint={sandboxLocked || (!sandboxLoading && policy.sandbox === false)
 								? sandboxHint
 								: undefined}
 							onchange={(on) => {
-								policy.sandbox = on || undefined
+								policy.sandbox = on
 								// Counted where the toggle is flipped rather than where the policy is
 								// persisted, so a choice made before the first deploy counts too.
 								logFeatureUsage('app_sandbox', 'toggled', {

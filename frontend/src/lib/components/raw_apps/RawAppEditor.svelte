@@ -376,7 +376,7 @@
 	// served, opaque-origin shell, framed with the deployed wrapper's flags. The nonce
 	// in its URL only ties a `windmill:ready` to a document that knows that URL: app code
 	// in the frame can read it, so it does not tell the shell from the app.
-	const sandboxed = $derived(forceSandbox || policy?.sandbox === true)
+	const sandboxed = $derived(forceSandbox || policy?.sandbox !== false)
 	const previewStorageKey = $derived(rawAppStorageKey(opWorkspace ?? '', path, true))
 	const handshakeNonce = randomSecret()
 	const sandboxedShellUrl = `${PREVIEW_SHELL_URL}?wm_hs=${handshakeNonce}`
@@ -1357,7 +1357,7 @@ addEventListener('message', function (e) {
 	$effect(() => {
 		// Frontend SDK access is sandbox-only, so isolation off gets no credential
 		// here either, however the policy's scope list reads.
-		const scopes = policy?.sandbox === true ? (policy?.frontend_sdk_scopes ?? []) : []
+		const scopes = policy?.sandbox !== false ? (policy?.frontend_sdk_scopes ?? []) : []
 		const ws = opWorkspace
 		// `sandboxed` too: toggling it swaps the shell, which is a new realm.
 		const key = `${sandboxed}|${ws ?? ''}|${scopes.join(',')}`

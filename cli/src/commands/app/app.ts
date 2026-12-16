@@ -286,7 +286,7 @@ export function statedIsolation(
 }
 
 export function newAppsRunIsolatedMessage(path: string): string {
-  return `App ${path} runs isolated, as every new app does, so \`sandbox: false\` is not accepted. ` +
+  return `App ${path} runs isolated and cannot turn it off, so \`sandbox: false\` is not accepted. ` +
     "Remove it from the policy. A full-code app reaches Windmill through the frontend SDK " +
     "token and the scopes it declares; a low-code app through its components.";
 }
@@ -297,9 +297,10 @@ const MAIN_ORIGIN =
   /document\.cookie|localstorage|sessionstorage|indexeddb|\b(top|parent|opener)\s*\.\s*(location|document|window|postmessage)|window\s*\.\s*(top|parent|opener)\b|\/api\/|customcomponent/i;
 
 /** Refuses `sandbox: false` where the server would, before anything is uploaded: on an app
- * that does not exist yet, and on one the server holds isolated. Only apps that predate
- * new apps running isolated (`sandbox_optional` on the deployed app) may turn it off. A new
- * app that states nothing is isolated by the server, which this says in one line. */
+ * that does not exist yet, and on one the server holds isolated. Only apps that were not
+ * isolated when new apps started running isolated (`sandbox_optional` on the deployed app)
+ * may turn it off. A new app that states nothing is isolated by the server, which this
+ * says in one line. */
 export function checkIsolationForPush(
   remotePath: string,
   policy: Policy | undefined,
