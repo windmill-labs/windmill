@@ -949,10 +949,12 @@ pub async fn run_server(
                         .nest("/mcp_toolsets", {
                             #[cfg(feature = "mcp")]
                             {
-                                mcp::toolsets::workspaced_service().layer(from_fn_with_state(
-                                    ManageKind::Triggers,
-                                    gate_operator_writes,
-                                ))
+                                mcp::toolsets::workspaced_service()
+                                    .layer(from_fn_with_state(
+                                        ManageKind::Triggers,
+                                        gate_operator_writes,
+                                    ))
+                                    .merge(mcp::toolsets::workspaced_preview_service())
                             }
 
                             #[cfg(not(feature = "mcp"))]

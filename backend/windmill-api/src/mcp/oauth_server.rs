@@ -351,7 +351,9 @@ pub async fn protected_resource_metadata_by_toolset_path(
     let resource_path = format!("/api/mcp/w/{}/mcp/{}", workspace_id, cleaned);
     let oauth_prefix = format!("/api/w/{}/mcp/oauth/server", workspace_id);
     let mut meta = build_protected_resource_metadata(&resource_path, &oauth_prefix, &base_url);
-    meta.scopes_supported = vec![format!("mcp:toolset:{cleaned}")];
+    if super::external_idp::configured().is_none() {
+        meta.scopes_supported = Some(vec![format!("mcp:toolset:{cleaned}")]);
+    }
     Json(meta)
 }
 

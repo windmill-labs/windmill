@@ -249,6 +249,16 @@ async fn get_offboard_preview(
             triggers.insert(table.to_string(), paths);
         }
     }
+    let mcp_toolset_paths: Vec<String> = sqlx::query_scalar(
+        "SELECT path FROM mcp_toolset WHERE starts_with(path, $1) AND workspace_id = $2",
+    )
+    .bind(&user_prefix)
+    .bind(w_id)
+    .fetch_all(db)
+    .await?;
+    if !mcp_toolset_paths.is_empty() {
+        triggers.insert("mcp_toolset".to_string(), mcp_toolset_paths);
+    }
 
     // ---- Tokens (all workspace-scoped tokens that will be deleted) ----
     let token_rows = sqlx::query!(
@@ -1207,6 +1217,21 @@ async fn offboard_user_from_workspace<'c>(
         .execute(&mut **tx)
         .await?;
     }
+
+    let mcp_toolsets_count: i64 = sqlx::query_scalar(
+        "WITH updated AS ( \
+            UPDATE mcp_toolset SET \
+                path = REGEXP_REPLACE(path, '^u/' || $1 || '/(.*)', $2 || '/\\1') \
+            WHERE starts_with(path, 'u/' || $1 || '/') AND workspace_id = $3 \
+            RETURNING 1 \
+        ) SELECT COUNT(*) FROM updated",
+    )
+    .bind(username)
+    .bind(&new_prefix)
+    .bind(w_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    triggers_reassigned += mcp_toolsets_count;
 
     crate::users::move_handler_paths(
         tx,

@@ -1237,7 +1237,7 @@ pub fn confined_policy(domain: ScopeDomain) -> ConfinedPolicy {
         // to the resource's `base_url`. MCP runs tools over POST, which this layer cannot read.
         AI | Mcp => Refuse,
         Scripts | DataMetrics | Flows | FlowConversations | Apps | Variables | Resources
-        | Schedules | Folders | Users | Groups | Workspaces | HttpTriggers | WebsocketTriggers
+        | Schedules | Folders | Users | Groups | Workspaces | HttpTriggers | McpToolsets | WebsocketTriggers
         | KafkaTriggers | NatsTriggers | MqttTriggers | AmqpTriggers | SqsTriggers | GcpTriggers
         | AzureTriggers | PostgresTriggers | EmailTriggers | NativeTriggers | TriggersHistory
         | Audit | Settings | Workers | ServiceLogs | Configs | OAuth | AiEvals | SlackAgents

@@ -285,6 +285,7 @@ pub enum ScopeDomain {
 
     // Trigger domains
     HttpTriggers,
+    McpToolsets,
     WebsocketTriggers,
     KafkaTriggers,
     NatsTriggers,
@@ -350,6 +351,7 @@ impl ScopeDomain {
             Self::Groups => "groups",
             Self::Workspaces => "workspaces",
             Self::HttpTriggers => "http_triggers",
+            Self::McpToolsets => "mcp_toolsets",
             Self::WebsocketTriggers => "websocket_triggers",
             Self::KafkaTriggers => "kafka_triggers",
             Self::NatsTriggers => "nats_triggers",
@@ -410,6 +412,7 @@ impl ScopeDomain {
             "groups" => Some(Self::Groups),
             "workspaces" => Some(Self::Workspaces),
             "http_triggers" => Some(Self::HttpTriggers),
+            "mcp_toolsets" => Some(Self::McpToolsets),
             "websocket_triggers" => Some(Self::WebsocketTriggers),
             "kafka_triggers" => Some(Self::KafkaTriggers),
             "nats_triggers" => Some(Self::NatsTriggers),
