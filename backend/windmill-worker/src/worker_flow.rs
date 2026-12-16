@@ -504,6 +504,7 @@ pub async fn update_flow_status_after_job_completion_internal(
         _cleanup_module,
         chat_ai_info,
         own_timeout,
+        flow_perms,
     ) = {
         // tracing::debug!("UPDATE FLOW STATUS: {flow:?} {success} {result:?} {w_id} {depth}");
 
@@ -553,6 +554,7 @@ pub async fn update_flow_status_after_job_completion_internal(
         // `client` carries the token of the step that completed: its identity and scopes, and
         // a lifetime that ends with that step. The flow's own expressions run on the flow's.
         let (permissioned_as, email, created_by, root_job, perms) = flow_identity;
+        let flow_perms = perms.clone().map(|p| (flow, p));
         let token = create_token_for_owner(
             db,
             w_id,
@@ -2142,6 +2144,7 @@ pub async fn update_flow_status_after_job_completion_internal(
             old_status.cleanup_module,
             chat_ai_info,
             own_timeout,
+            flow_perms,
         )
     };
 
@@ -2436,6 +2439,7 @@ pub async fn update_flow_status_after_job_completion_internal(
             flow_runners,
             &killpill_rx,
             step_failure,
+            flow_perms,
         ))
         .warn_after_seconds(10)
         .await
@@ -2764,6 +2768,7 @@ async fn advance_flow_status(
             v2_job.visible_to_owner,
             NULL as permissioned_as_end_user_email,
             NULL::boolean as viewer_data_access,
+            false as \"confined!\",
             job_perms.job_token_scopes,
             NULL::varchar as mcp_client",
         flow,
@@ -3488,6 +3493,8 @@ pub async fn handle_flow(
     // How the step this flow is resuming from failed, which bounds what may be pushed next:
     // see [`StepFailureKind`].
     step_failure: StepFailureKind,
+    // A job's `job_perms`, already read by the caller, with that job's id.
+    known_perms: Option<(Uuid, JobPerms)>,
 ) -> anyhow::Result<()> {
     let flow = flow_data.value();
 
@@ -3718,6 +3725,7 @@ pub async fn handle_flow(
             job_completed_tx.clone(),
             &killpill_rx,
             step_failure,
+            known_perms.as_ref(),
         ))
         .warn_after_seconds(10)
         .await?;
@@ -4104,6 +4112,8 @@ async fn push_next_flow_job(
     // How the prior step failed, which bounds what may be pushed next: see
     // [`StepFailureKind`].
     step_failure: StepFailureKind,
+    // A job's `job_perms`, already read by the caller, with that job's id.
+    known_perms: Option<&(Uuid, JobPerms)>,
 ) -> error::Result<PushNextFlowJob> {
     let job_root = flow_job
         .flow_innermost_root_job
@@ -5219,6 +5229,27 @@ async fn push_next_flow_job(
 
     let mut tx = db.begin().warn_after_seconds(3).await?;
     let nargs = args.as_ref();
+    let flow_root_job = get_root_job_id(&flow_job);
+    // Forward the root job's permissions to every pushed job: read once for the whole push, not
+    // once per job, which a parallel loop would otherwise do for each iteration.
+    let (end_user_email, job_perms) = if job_payloads.is_empty() {
+        (None, None)
+    } else {
+        let root_job_perms = match known_perms {
+            Some((id, perms)) if *id == flow_root_job => Some(perms.clone()),
+            _ => get_job_perms(&mut *tx, &flow_root_job, &flow_job.workspace_id).await?,
+        };
+        // The end user is a property of whoever triggered the root run, so every step (and
+        // transitively every subflow's step) must see the same WM_END_USER_EMAIL as the run.
+        // It is read from the root's `job_perms` rather than off `flow_job`: only a freshly
+        // pulled job carries `permissioned_as_end_user_email`, and every step past the first
+        // is pushed from a flow job re-fetched by `get_mini_pulled_job`, which does not.
+        let end_user_email = root_job_perms
+            .as_ref()
+            .and_then(|x| x.end_user_email.clone());
+        let job_perms: Option<Authed> = root_job_perms.map(|x| x.into());
+        (end_user_email, job_perms)
+    };
     for (i, mut payload_tag) in job_payloads.into_iter().enumerate() {
         let slot = slots.as_ref().map_or(i, |s| s[i]);
         // A `FlowNode` here is a branch/loop sub-flow from `payload_from_modules`: it never defines
@@ -5512,21 +5543,6 @@ async fn push_next_flow_job(
                 .or_else(|| Some(flow_job.id))
         };
 
-        let flow_root_job = get_root_job_id(&flow_job);
-
-        // forward root job permissions to the new job
-        let root_job_perms =
-            get_job_perms(&mut *tx, &flow_root_job, &flow_job.workspace_id).await?;
-        // The end user is a property of whoever triggered the root run, so every step (and
-        // transitively every subflow's step) must see the same WM_END_USER_EMAIL as the run.
-        // It is read from the root's `job_perms` rather than off `flow_job`: only a freshly
-        // pulled job carries `permissioned_as_end_user_email`, and every step past the first
-        // is pushed from a flow job re-fetched by `get_mini_pulled_job`, which does not.
-        let end_user_email = root_job_perms
-            .as_ref()
-            .and_then(|x| x.end_user_email.clone());
-        let job_perms: Option<Authed> = root_job_perms.map(|x| x.into());
-
         tracing::debug!(id = %flow_job.id, root_id = %job_root, "computed perms for job {i} of {len}");
         let tag = resolve_flow_step_tag(
             step.is_preprocessor_step(),
@@ -5669,7 +5685,7 @@ async fn push_next_flow_job(
             new_job_priority_override,
             job_perms.as_ref(),
             continue_with_runners,
-            end_user_email,
+            end_user_email.clone(),
             None,
             None,
             // A step never holds a wider token than the flow running it, and its own setting
@@ -6039,10 +6055,14 @@ async fn push_next_flow_job(
 
     tracing::debug!("STATUS STEP: {:?} {step:?} {:#?}", status.step, new_status);
 
+    // Each advance also clears the flow's ping. The ping update rides in an unreferenced
+    // data-modifying CTE, which Postgres runs after the main UPDATE, so the status row is still
+    // locked before the runtime row, the order the two separate statements took.
     match step {
         Step::FailureStep => {
             sqlx::query!(
-                "UPDATE v2_job_status SET
+                "WITH ping AS (UPDATE v2_job_runtime SET ping = null WHERE id = $3)
+                 UPDATE v2_job_status SET
                      flow_status = JSONB_SET(
                          JSONB_SET(flow_status, ARRAY['failure_module'], $1),
                          ARRAY['step'],
@@ -6062,7 +6082,8 @@ async fn push_next_flow_job(
         }
         Step::PreprocessorStep => {
             sqlx::query!(
-                "UPDATE v2_job_status SET
+                "WITH ping AS (UPDATE v2_job_runtime SET ping = null WHERE id = $3)
+                 UPDATE v2_job_status SET
                      flow_status = JSONB_SET(
                          JSONB_SET(flow_status, ARRAY['preprocessor_module'], $1),
                          ARRAY['step'],
@@ -6079,7 +6100,8 @@ async fn push_next_flow_job(
         }
         Step::Step { idx: i, .. } => {
             sqlx::query!(
-                "UPDATE v2_job_status SET
+                "WITH ping AS (UPDATE v2_job_runtime SET ping = null WHERE id = $4)
+                 UPDATE v2_job_status SET
                      flow_status = JSONB_SET(
                          JSONB_SET(flow_status, ARRAY['modules', $1::TEXT], $2),
                          ARRAY['step'],
@@ -6098,14 +6120,6 @@ async fn push_next_flow_job(
     };
 
     potentially_crash_for_testing();
-
-    sqlx::query!(
-        "UPDATE v2_job_runtime SET ping = null WHERE id = $1",
-        flow_job.id
-    )
-    .execute(&mut *tx)
-    .warn_after_seconds(3)
-    .await?;
 
     if continue_on_same_worker || continue_with_runners {
         if !is_one_uuid {

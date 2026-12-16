@@ -3,8 +3,7 @@ import { SvelteSet } from 'svelte/reactivity'
 import Anthropic from '@anthropic-ai/sdk'
 import type {
 	ChatCompletionMessageParam,
-	ChatCompletionSystemMessageParam,
-	ChatCompletionUserMessageParam
+	ChatCompletionSystemMessageParam
 } from 'openai/resources/chat/completions.mjs'
 import { getCompletion, parseOpenAICompletion, modelSupportsWebSearch } from '../lib'
 import {
@@ -69,13 +68,11 @@ export interface ChatLoopConfig {
 	 * without summaries, so reasoning happens but stays hidden.
 	 */
 	onReasoningSummaryUnavailable?: () => void
-	/** Return a pending user message to inject between iterations, or undefined. */
-	getPendingUserMessage?: () => ChatCompletionUserMessageParam | undefined
 	/**
 	 * A message the user sent while this turn runs, for the model to read in the same turn.
 	 * Asked before every request but the first, when each tool call so far has its result.
-	 * Unlike `getPendingUserMessage`, the message joins `messages` and `addedMessages`, so
-	 * the following requests and the stored history keep it.
+	 * The message joins `messages` and `addedMessages`, so the following requests and the
+	 * stored history keep it.
 	 */
 	takeMidTurnMessage?: () => ChatCompletionMessageParam | undefined
 	/**
@@ -385,7 +382,6 @@ export async function runChatLoop(config: ChatLoopConfig): Promise<ChatLoopResul
 		maxIterations,
 		onSkipResponsesApi,
 		onReasoningSummaryUnavailable,
-		getPendingUserMessage,
 		onBeforeIteration
 	} = config
 	let skipResponsesApi = config.skipResponsesApi ?? false
@@ -426,7 +422,7 @@ export async function runChatLoop(config: ChatLoopConfig): Promise<ChatLoopResul
 		iterations++
 
 		// Re-read these from config each iteration so that mode changes
-		// (e.g. changeModeTool in Navigator) take effect immediately.
+		// (e.g. a pipeline editor mounting mid-turn) take effect immediately.
 		// Callers can use JS getter properties to provide dynamic values.
 		const helpers = config.helpers
 		const systemMessage = config.systemMessage
@@ -451,8 +447,6 @@ export async function runChatLoop(config: ChatLoopConfig): Promise<ChatLoopResul
 			)
 		let tools = await resolveTools()
 
-		const pendingUserMessage = getPendingUserMessage?.()
-
 		// DeepSeek's own search exists only on its Responses API, so a request carrying it goes
 		// there; the rest of DeepSeek's traffic stays on Chat Completions.
 		const isOpenAI =
@@ -473,11 +467,7 @@ export async function runChatLoop(config: ChatLoopConfig): Promise<ChatLoopResul
 		const visibleMessages = modelSupportsVision(modelProvider.provider, modelProvider.model)
 			? boundImagePartBytes(messages)
 			: stripImagePartsFromMessages(messages)
-		const messageParams = [
-			systemMessage,
-			...sanitizeToolCallArguments(visibleMessages),
-			...(pendingUserMessage ? [pendingUserMessage] : [])
-		]
+		const messageParams = [systemMessage, ...sanitizeToolCallArguments(visibleMessages)]
 		let toolDefs = tools.map((t) => t.def)
 		// Losing the provider's own search (it refused the tool, or the Responses API is off)
 		// makes the toolset offer the workspace's search tools, and the retry of this same

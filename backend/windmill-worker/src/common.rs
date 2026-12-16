@@ -3328,6 +3328,7 @@ mod tests {
             visible_to_owner: false,
             permissioned_as_end_user_email: None,
             viewer_data_access: None,
+            confined: false,
             runnable_settings_handle: None,
             job_token_scopes: None,
             mcp_client: None,
@@ -3816,5 +3817,13 @@ mod job_file_tests {
             .unwrap();
         assert!(read_result(job_dir, None).await.is_err());
         assert!(read_and_check_file(result.to_str().unwrap()).await.is_err());
+    }
+}
+
+/// The job a parse is for, named in the log line of a parse stopped over a limit.
+pub(crate) fn parse_ctx(job: &MiniPulledJob) -> windmill_parse_helper::ParseCtx<'_> {
+    windmill_parse_helper::ParseCtx {
+        workspace: Some(&job.workspace_id),
+        path: job.runnable_path.as_deref(),
     }
 }

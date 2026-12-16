@@ -1621,9 +1621,7 @@
 						items: [
 							{
 								id: 'users',
-								label: 'Members',
-								aiId: 'workspace-settings-users',
-								aiDescription: 'Members of the fork you created'
+								label: 'Members'
 							}
 						]
 					}

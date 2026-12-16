@@ -20,9 +20,6 @@ use windmill_common::{
     workspace_dependencies::clean_lock_from_annotations,
 };
 use windmill_parser::Arg;
-use windmill_parser_r::{
-    parse_r_comments, parse_r_requirements, parse_r_signature, parse_r_source_imports,
-};
 use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 
 use crate::{
@@ -156,7 +153,11 @@ impl RRuntime {
     }
 
     async fn for_rscript(rscript: String) -> Result<RRuntime, Error> {
-        if let Some(version) = R_VERSIONS.lock().unwrap_or_else(|e| e.into_inner()).get(&rscript) {
+        if let Some(version) = R_VERSIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&rscript)
+        {
             return Ok(RRuntime { rscript, version: version.clone() });
         }
         let out = Command::new(&rscript)
@@ -252,11 +253,14 @@ fn lock_r_minor(lockfile: &str) -> Option<String> {
 
 impl RDeps {
     fn parse(inner_content: &str) -> Result<RDeps, Error> {
-        let mut packages = parse_r_requirements(inner_content)?
-            .lines()
-            .filter(|p| *p != "renv")
-            .map(str::to_string)
-            .collect_vec();
+        let mut packages = windmill_parse_helper::r_requirements_blocking(
+            &windmill_parse_helper::ParseCtx::NONE,
+            inner_content,
+        )?
+        .lines()
+        .filter(|p| *p != "renv")
+        .map(str::to_string)
+        .collect_vec();
         if !packages.iter().any(|p| p == "jsonlite") {
             packages.push("jsonlite".to_string());
             packages.sort();
@@ -330,7 +334,8 @@ lazy_static::lazy_static! {
 
 fn parse_pins(code: &str) -> Result<BTreeMap<String, String>, Error> {
     let mut pins = BTreeMap::new();
-    let comments = parse_r_comments(code)?;
+    let comments =
+        windmill_parse_helper::r_comments_blocking(&windmill_parse_helper::ParseCtx::NONE, code)?;
     for cap in comments.iter().filter_map(|c| PIN_RE.captures(c)) {
         let pin = &cap[1];
         let Some((name, version)) = pin.split_once('@') else {
@@ -615,10 +620,14 @@ pub async fn source_imports(
     temp_script_refs: Option<&HashMap<String, String>>,
 ) -> Result<SourceImports, Error> {
     let mut found = SourceImports::default();
-    let mut queue: Vec<(String, bool)> = parse_r_source_imports(code, script_path)?
-        .into_iter()
-        .map(|i| (i.path, i.relative))
-        .collect();
+    let mut queue: Vec<(String, bool)> = windmill_parse_helper::r_source_imports_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        code,
+        script_path,
+    )?
+    .into_iter()
+    .map(|i| (i.path, i.relative))
+    .collect();
     while let Some((path, relative)) = queue.pop() {
         if found.scripts.iter().any(|(p, _)| *p == path) {
             continue;
@@ -652,9 +661,13 @@ pub async fn source_imports(
             .await
             .map_err(|e| Error::ExecutionErr(format!("could not read the script {path}: {e}")))?;
         queue.extend(
-            parse_r_source_imports(&content, &path)?
-                .into_iter()
-                .map(|i| (i.path, i.relative)),
+            windmill_parse_helper::r_source_imports_blocking(
+                &windmill_parse_helper::ParseCtx::NONE,
+                &content,
+                &path,
+            )?
+            .into_iter()
+            .map(|i| (i.path, i.relative)),
         );
         found.scripts.push((path, content));
     }
@@ -680,10 +693,14 @@ fn rewrite_source_imports(
     local_root: &str,
 ) -> Result<String, Error> {
     let mut code = code.to_string();
-    for import in parse_r_source_imports(&code, script_path)?
-        .into_iter()
-        .rev()
-        .filter(|i| scripts.iter().any(|(path, _)| *path == i.path))
+    for import in windmill_parse_helper::r_source_imports_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        &code,
+        script_path,
+    )?
+    .into_iter()
+    .rev()
+    .filter(|i| scripts.iter().any(|(path, _)| *path == i.path))
     {
         let local = escape_r_double_quoted(&format!("{local_root}/{}.r", import.path));
         code.replace_range(import.range, &format!("\"{local}\""));
@@ -1659,7 +1676,10 @@ async fn run<'a>(
 }
 
 fn wrap(inner_content: &str) -> Result<String, Error> {
-    let sig = parse_r_signature(inner_content)?;
+    let sig = windmill_parse_helper::r_signature_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        inner_content,
+    )?;
     let spread = sig
         .args
         .clone()

@@ -81,6 +81,7 @@ pub mod folders;
 pub mod global_settings;
 pub mod guest_jwt;
 pub mod hub_resource_types;
+pub mod inbound_email;
 pub mod indexer;
 pub mod instance_config;
 pub mod instance_ip_allowlist_oss;
@@ -3477,6 +3478,7 @@ mod perms_cache_item_tests {
             scopes: &scopes,
             token_prefix: &prefix,
             capabilities: None,
+            confined: false,
         };
         let cache = PermsCache::new();
         let in_cache = |w_id, path| {

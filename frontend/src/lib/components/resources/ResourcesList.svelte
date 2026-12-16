@@ -1167,9 +1167,6 @@
 						unifiedSize="md"
 						startIcon={{ icon: Plus }}
 						on:click={startNewType}
-						aiId="resources-add-resource-type"
-						aiNavigation
-						aiDescription="Add resource type"
 					>
 						Add resource type
 					</Button>
@@ -1178,9 +1175,6 @@
 						variant="accent"
 						startIcon={{ icon: Boxes }}
 						on:click={() => appConnect?.open?.()}
-						aiId="resources-add-resource"
-						aiNavigation
-						aiDescription="Add resource"
 					>
 						Add resource
 					</Button>
@@ -1296,10 +1290,7 @@
 									? {
 											label: 'Add a resource',
 											icon: Boxes,
-											onClick: () => appConnect?.open?.(),
-											aiId: 'resources-empty-add-resource',
-											aiNavigation: true,
-											aiDescription: 'Add resource'
+											onClick: () => appConnect?.open?.()
 										}
 									: undefined}
 							/>

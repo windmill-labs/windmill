@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use uuid::Uuid;
 use windmill_common::{db::DB, error::Result};
 
 use crate::types::TokenUsage;
@@ -124,4 +125,93 @@ pub async fn record_token_usage(
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// The step a job's spend is filed under: its path without the segments the flow engine adds for
+/// each loop iteration and branch, so a step in a loop is one line rather than one per iteration.
+/// Only segments that are such a job's own are dropped: a flow named like one keeps its name.
+/// Performs no authorization: the caller MUST have taken `flow_job_id` from a job it already
+/// knows to be in the workspace the usage is recorded in, never from a request.
+pub async fn usage_step(db: &DB, step_path: &str, flow_job_id: Uuid) -> String {
+    if !["/loop-", "/forloop-", "/branchone-", "/branchall-"]
+        .iter()
+        .any(|segment| step_path.contains(segment))
+    {
+        return step_path.to_string();
+    }
+    let found = sqlx::query!(
+        r#"WITH RECURSIVE up AS (
+            SELECT id, parent_job, runnable_path, 0 AS depth FROM v2_job WHERE id = $1
+            UNION ALL
+            SELECT p.id, p.parent_job, p.runnable_path, up.depth + 1
+            FROM up JOIN v2_job p ON p.id = up.parent_job
+            WHERE starts_with(up.runnable_path, p.runnable_path || '/')
+                AND substr(up.runnable_path, length(p.runnable_path) + 2)
+                    ~ '^(loop|forloop|branchone|branchall)-[0-9]+$'
+        ), outer_job AS (SELECT id, runnable_path FROM up ORDER BY depth DESC LIMIT 1)
+        SELECT (SELECT runnable_path FROM up WHERE depth = 0) AS inner_path,
+            (SELECT runnable_path FROM outer_job) AS outer_path,
+            (SELECT j.args ? $2 FROM v2_job j JOIN outer_job o ON o.id = j.id) AS is_eval"#,
+        flow_job_id,
+        windmill_common::flows::EVAL_RUN_ARG,
+    )
+    .fetch_one(db)
+    .await;
+    match found {
+        Ok(row) => match (row.inner_path, row.outer_path) {
+            (Some(inner), Some(outer)) if step_path.starts_with(&format!("{inner}/")) => {
+                let step = format!("{outer}{}", &step_path[inner.len()..]);
+                match row.is_eval {
+                    Some(true) => eval_usage_step(&step).unwrap_or(step),
+                    _ => step,
+                }
+            }
+            _ => step_path.to_string(),
+        },
+        Err(e) => {
+            tracing::error!("Failed to resolve the usage step of {step_path}: {e}");
+            step_path.to_string()
+        }
+    }
+}
+
+/// The names an evaluation's agent step and judges are filed under in the usage, which the
+/// usage panel reads. Their step ids in the run (`a`, `s_<id>`) are too short to tell apart from
+/// a flow's own steps there.
+pub const USAGE_EVAL_AGENT: &str = "__wm_eval_agent";
+pub const USAGE_EVAL_JUDGE: &str = "__wm_eval_judge_";
+
+fn eval_usage_step(step: &str) -> Option<String> {
+    use windmill_common::flows::{EVAL_AGENT_STEP_ID, EVAL_JUDGE_STEP_PREFIX};
+    let (flow, id) = step.rsplit_once('/')?;
+    if id == EVAL_AGENT_STEP_ID {
+        return Some(format!("{flow}/{USAGE_EVAL_AGENT}"));
+    }
+    let scorer = id.strip_prefix(EVAL_JUDGE_STEP_PREFIX)?;
+    Some(format!("{flow}/{USAGE_EVAL_JUDGE}{scorer}"))
+}
+
+/// Whether a 400's body refuses `stream_options`, which not every OpenAI-compatible gateway accepts.
+pub fn rejects_stream_usage(error_body: &str) -> bool {
+    error_body.contains("stream_options")
+        || error_body.contains("include_usage")
+        || error_body.contains("Additional properties are not allowed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_an_evaluation_under_its_agent_and_judges() {
+        assert_eq!(
+            eval_usage_step("u/a/triage/a").as_deref(),
+            Some("u/a/triage/__wm_eval_agent")
+        );
+        assert_eq!(
+            eval_usage_step("u/a/triage/s_tone").as_deref(),
+            Some("u/a/triage/__wm_eval_judge_tone")
+        );
+        assert_eq!(eval_usage_step("u/a/triage/ab"), None);
+    }
 }

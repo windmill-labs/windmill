@@ -107,32 +107,24 @@
 					label: 'Docs',
 					href: 'https://www.windmill.dev/docs/intro/',
 					icon: BookOpen,
-					aiId: 'sidebar-menu-link-docs',
-					aiDescription: 'Button to navigate to docs',
 					external: true
 				},
 				{
 					label: 'Feedbacks',
 					href: 'https://discord.gg/V7PM2YHsPB',
 					icon: DiscordIcon,
-					aiId: 'sidebar-menu-link-feedbacks',
-					aiDescription: 'Button to navigate to feedbacks',
 					external: true
 				},
 				{
 					label: 'Issues',
 					href: 'https://github.com/windmill-labs/windmill/issues/new',
 					icon: Github,
-					aiId: 'sidebar-menu-link-issues',
-					aiDescription: 'Button to navigate to issues',
 					external: true
 				},
 				{
 					label: 'Changelog',
 					href: 'https://www.windmill.dev/changelog/',
 					icon: Newspaper,
-					aiId: 'sidebar-menu-link-changelog',
-					aiDescription: 'Button to navigate to changelog',
 					external: true
 				}
 			]
@@ -177,33 +169,18 @@
 	)
 	// Labels, paths and icons come from the shared page table, so the nav and the page header's
 	// breadcrumb always call a page the same thing. Everything else here is nav-only.
-	const MAIN_MENU_EXTRAS: Record<
-		string,
-		{ aiId: string; aiDescription: string; onclick?: () => void }
-	> = {
-		Home: {
-			aiId: 'sidebar-menu-link-home',
-			aiDescription:
-				"Button to navigate to home which contains all the user's scripts, flows and apps"
-		},
+	const MAIN_MENU_EXTRAS: Record<string, { onclick?: () => void }> = {
+		Home: {},
 		Runs: {
-			aiId: 'sidebar-menu-link-runs',
-			aiDescription: 'Button to navigate to runs',
 			onclick: () => {
 				setTimeout(() => {
 					window.dispatchEvent(new Event('popstate'))
 				}, 100)
 			}
 		},
-		Variables: {
-			aiId: 'sidebar-menu-link-variables',
-			aiDescription: 'Button to navigate to variables'
-		},
-		Resources: {
-			aiId: 'sidebar-menu-link-resources',
-			aiDescription: 'Button to navigate to resources'
-		},
-		Assets: { aiId: 'sidebar-menu-link-assets', aiDescription: 'Button to navigate to assets' }
+		Variables: {},
+		Resources: {},
+		Assets: {}
 	}
 	let mainMenuLinks = $derived(
 		NAV_PAGES.filter((p) => p.label in MAIN_MENU_EXTRAS)
@@ -235,99 +212,77 @@
 			href: '/routes',
 			icon: Route,
 			disabled: !allows('triggers'),
-			kind: 'http',
-			aiId: 'sidebar-menu-link-http',
-			aiDescription: 'Button to navigate to HTTP routes'
+			kind: 'http'
 		},
 		{
 			label: 'WebSockets',
 			href: '/websocket_triggers',
 			icon: Unplug,
 			disabled: !allows('triggers'),
-			kind: 'ws',
-			aiId: 'sidebar-menu-link-ws',
-			aiDescription: 'Button to navigate to websocket triggers'
+			kind: 'ws'
 		},
 		{
 			label: 'Postgres',
 			href: '/postgres_triggers',
 			icon: Database,
 			disabled: !allows('triggers'),
-			kind: 'postgres',
-			aiId: 'sidebar-menu-link-postgres',
-			aiDescription: 'Button to navigate to Postgres triggers'
+			kind: 'postgres'
 		},
 		{
 			label: 'Kafka' + ($enterpriseLicense ? '' : ' (EE)'),
 			href: '/kafka_triggers',
 			icon: KafkaIcon,
 			disabled: !allows('triggers') || !$enterpriseLicense,
-			kind: 'kafka',
-			aiId: 'sidebar-menu-link-kafka',
-			aiDescription: 'Button to navigate to Kafka triggers'
+			kind: 'kafka'
 		},
 		{
 			label: 'NATS' + ($enterpriseLicense ? '' : ' (EE)'),
 			href: '/nats_triggers',
 			icon: NatsIcon,
 			disabled: !allows('triggers') || !$enterpriseLicense,
-			kind: 'nats',
-			aiId: 'sidebar-menu-link-nats',
-			aiDescription: 'Button to navigate to NATS triggers'
+			kind: 'nats'
 		},
 		{
 			label: 'SQS' + ($enterpriseLicense ? '' : ' (EE)'),
 			href: '/sqs_triggers',
 			icon: AwsIcon,
 			disabled: !allows('triggers') || !$enterpriseLicense,
-			kind: 'sqs',
-			aiId: 'sidebar-menu-link-sqs',
-			aiDescription: 'Button to navigate to SQS triggers'
+			kind: 'sqs'
 		},
 		{
 			label: 'GCP Pub/Sub' + ($enterpriseLicense ? '' : ' (EE)'),
 			href: '/gcp_triggers',
 			icon: GoogleCloudIcon,
 			disabled: !allows('triggers') || !$enterpriseLicense,
-			kind: 'gcp',
-			aiId: 'sidebar-menu-link-gcp',
-			aiDescription: 'Button to navigate to GCP Pub/Sub triggers'
+			kind: 'gcp'
 		},
 		{
 			label: 'Azure Event Grid' + ($enterpriseLicense ? '' : ' (EE)'),
 			href: '/azure_triggers',
 			icon: AzureIcon,
 			disabled: !allows('triggers') || !$enterpriseLicense,
-			kind: 'azure',
-			aiId: 'sidebar-menu-link-azure',
-			aiDescription: 'Button to navigate to Azure Event Grid triggers'
+			kind: 'azure'
 		},
 		{
 			label: 'MQTT',
 			href: '/mqtt_triggers',
 			icon: MqttIcon,
 			disabled: !allows('triggers'),
-			kind: 'mqtt',
-			aiId: 'sidebar-menu-link-mqtt',
-			aiDescription: 'Button to navigate to MQTT triggers'
+			kind: 'mqtt'
 		},
 		{
 			label: 'AMQP',
 			href: '/amqp_triggers',
 			icon: AmqpIcon,
 			disabled: !allows('triggers'),
-			kind: 'amqp',
-			aiId: 'sidebar-menu-link-amqp',
-			aiDescription: 'Button to navigate to AMQP triggers'
+			kind: 'amqp'
 		},
 		{
 			label: 'Email',
 			href: '/email_triggers',
 			icon: MailIcon,
 			disabled: !allows('triggers'),
-			kind: 'email',
-			aiId: 'sidebar-menu-link-email',
-			aiDescription: 'Button to navigate to Email triggers'
+			kind: 'email'
 		}
 	])
 
@@ -337,9 +292,7 @@
 			href: `/native_triggers/${service}`,
 			icon: icon,
 			disabled: !allows('triggers'),
-			kind: service,
-			aiId: `sidebar-menu-link-${service}`,
-			aiDescription: `Button to navigate to ${config?.serviceDisplayName || service} triggers`
+			kind: service
 		}))
 	)
 
@@ -350,9 +303,7 @@
 			label: 'Schedules',
 			href: '/schedules',
 			icon: Calendar,
-			disabled: !SIDEBAR_SHOW_SCHEDULES || !allows('schedules'),
-			aiId: 'sidebar-menu-link-schedules',
-			aiDescription: 'Button to navigate to schedules'
+			disabled: !SIDEBAR_SHOW_SCHEDULES || !allows('schedules')
 		},
 		...allTriggerLinks.filter(
 			(link) => $usedTriggerKinds.includes(link.kind) || page.url.pathname.includes(link.href)
@@ -377,24 +328,17 @@
 		{
 			label: 'Settings',
 			icon: Settings,
-			aiId: 'sidebar-menu-link-settings',
-			aiDescription:
-				'Button to navigate to settings, including account, workspace, and instance settings',
 			subItems: [
 				{
 					label: 'Account',
 					href: '#user-settings',
 					icon: UserCog,
-					aiId: 'sidebar-menu-link-account',
-					aiDescription: 'Button to navigate to account settings',
 					faIcon: undefined
 				},
 				{
 					label: 'Workspace',
 					href: '/workspace_settings',
 					icon: FolderCog,
-					aiId: 'sidebar-menu-link-workspace',
-					aiDescription: 'Button to navigate to workspace settings',
 					faIcon: undefined
 				},
 				...($superadmin
@@ -403,8 +347,6 @@
 								label: 'Instance',
 								href: '#superadmin-settings',
 								icon: ServerCog,
-								aiId: 'sidebar-menu-link-instance',
-								aiDescription: 'Button to navigate to instance settings',
 								faIcon: undefined
 							}
 						]
@@ -416,32 +358,24 @@
 			label: 'Workers',
 			href: '/workers',
 			icon: ServerCog,
-			disabled: !allows('workers'),
-			aiId: 'sidebar-menu-link-workers',
-			aiDescription: 'Button to navigate to workers'
+			disabled: !allows('workers')
 		},
 		$devopsRole || $userStore?.is_admin
 			? {
 					label: 'Logs',
 					icon: Logs,
-					aiId: 'sidebar-menu-link-logs',
-					aiDescription: 'Button to navigate to logs',
 					subItems: [
 						{
 							label: 'Audit logs',
 							href: '/audit_logs',
-							icon: Eye,
-							aiId: 'sidebar-menu-link-audit-logs',
-							aiDescription: 'Button to navigate to audit logs'
+							icon: Eye
 						},
 						...($devopsRole
 							? [
 									{
 										label: 'Service logs',
 										href: '/service_logs',
-										icon: Logs,
-										aiId: 'sidebar-menu-link-service-logs',
-										aiDescription: 'Button to navigate to service logs'
+										icon: Logs
 									}
 								]
 							: []),
@@ -453,9 +387,7 @@
 											isCriticalAlertsUIOpen.set(true)
 										},
 										icon: AlertCircle,
-										notificationCount: numUnacknowledgedCriticalAlerts,
-										aiId: 'sidebar-menu-link-critical-alerts',
-										aiDescription: 'Button to navigate to critical alerts'
+										notificationCount: numUnacknowledgedCriticalAlerts
 									}
 								]
 							: [])
@@ -465,9 +397,7 @@
 					label: 'Audit logs',
 					href: '/audit_logs',
 					icon: Eye,
-					disabled: !allows('audit_logs'),
-					aiId: 'sidebar-menu-link-audit-logs',
-					aiDescription: 'Button to navigate to audit logs'
+					disabled: !allows('audit_logs')
 				}
 	])
 </script>
@@ -521,9 +451,6 @@
 				>
 					{#snippet triggr({ trigger })}
 						<MenuButton
-							aiId="sidebar-menu-link-add-trigger"
-							aiNavigation
-							aiDescription="Button to add a new trigger. Can be HTTP, WebSocket, Postgres, Kafka, NATS, SQS, GCP Pub/Sub, or MQTT"
 							icon={Plus}
 							label="New trigger"
 							isCollapsed={rail}
@@ -534,8 +461,6 @@
 					{#snippet children({ item })}
 						{#each extraTriggerLinks as subItem (subItem.href ?? subItem.label)}
 							<MenuItem
-								aiId={subItem.aiId}
-								aiDescription={subItem.aiDescription}
 								href={subItem.disabled ? '' : subItem.href}
 								class={twMerge(itemClass, subItem.disabled ? 'pointer-events-none opacity-50' : '')}
 								{item}
@@ -635,8 +560,6 @@
 													onClick={() => {
 														subItem?.['action']?.()
 													}}
-													aiId={subItem.aiId}
-													aiDescription={subItem.aiDescription}
 												>
 													<div class="flex flex-row items-center gap-2">
 														{#if subItem.icon}

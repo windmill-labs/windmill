@@ -2534,6 +2534,10 @@ pub enum DatatableAccess<'a> {
         permissioned_as: &'a str,
         email: &'a str,
         connect_as: DatatableConnectAs<'a>,
+        /// The job, read for whether its `job_perms.extra_scopes` confine it.
+        job_id: uuid::Uuid,
+        /// Known to be confined without reading the job: an inline run, which has no row.
+        confined: bool,
     },
     /// A job identified by id; its owner is read from `v2_job` and how it connects from
     /// `job_perms`. For agent workers and anything else that authenticates as infrastructure
@@ -2628,6 +2632,14 @@ pub async fn get_datatable_resource_from_db(
     if governing.datatable.permissions.is_none() && role.is_none_or(|r| r == ADMIN_DATATABLE_ROLE) {
         return Ok(db_resource);
     }
+    // Past this point the connection depends on who asks, and a confined job asks with its
+    // caller's identity for code the caller did not write.
+    if datatable_access_is_confined(db, w_id, &access).await? {
+        return Err(Error::PermissionDenied(format!(
+            "This job runs another user's code with your identity, so it cannot connect to data \
+             table {name}, whose connection depends on who runs it"
+        )));
+    }
     crate::datatable_roles_oss::resolve_datatable_role_connection(
         db,
         w_id,
@@ -2638,6 +2650,30 @@ pub async fn get_datatable_resource_from_db(
         access,
     )
     .await
+}
+
+/// Whether `access` is a job token or job carrying
+/// [`CONFINED_SCOPE`](crate::scopes::CONFINED_SCOPE).
+async fn datatable_access_is_confined(
+    db: &DB,
+    w_id: &str,
+    access: &DatatableAccess<'_>,
+) -> Result<bool> {
+    let job_id = match access {
+        DatatableAccess::Authed(authed) => return Ok(authed.confined),
+        DatatableAccess::PermissionedAs { confined: true, .. } => return Ok(true),
+        DatatableAccess::PermissionedAs { job_id, .. } | DatatableAccess::Job(job_id) => *job_id,
+        DatatableAccess::Unchecked | DatatableAccess::NoIdentity => return Ok(false),
+    };
+    let extra_scopes: Option<Vec<String>> = sqlx::query_scalar(
+        "SELECT extra_scopes FROM job_perms WHERE job_id = $1 AND workspace_id = $2",
+    )
+    .bind(job_id)
+    .bind(w_id)
+    .fetch_optional(db)
+    .await?
+    .flatten();
+    Ok(crate::scopes::is_confined(extra_scopes.as_deref()))
 }
 
 /// Would the chokepoint accept this identity connecting as this role? Answers without resolving
@@ -4603,6 +4639,7 @@ mod tests {
             scopes: &scopes,
             token_prefix: &token_prefix,
             capabilities: Some(crate::roles::RoleCapabilities::FULL),
+            confined: false,
         };
 
         assert!(can_use_datatable_role(&tenants(&["u/alice"]), &authed));
@@ -4642,6 +4679,7 @@ mod tests {
             scopes: &scopes,
             token_prefix: &token_prefix,
             capabilities: Some(crate::roles::RoleCapabilities::FULL),
+            confined: false,
         };
         assert!(!can_use_datatable_role(&tenants(&["*"]), &admin));
         assert!(!can_use_datatable_role(&tenants(&["u/alice"]), &admin));
