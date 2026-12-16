@@ -1349,7 +1349,7 @@ components:
           properties:
             # A provider config whose kind is 'typesafe' (model 'jev-latest' unless pinned),
             # 'cloudflare' (model 'clef' or 'clef-flash'), 'openai' (model 'gpt-6-luna') or
-            # 'googleai' (model 'gemini-decision-1').
+            # 'googleai' (model 'gemini-decision-2' or 'gemini-decision-1').
             provider:
               $ref: '#/components/schemas/ProviderTransform'
             state:
