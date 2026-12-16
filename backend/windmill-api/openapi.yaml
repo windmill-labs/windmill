@@ -30124,6 +30124,12 @@ paths:
                       description: >-
                         set when DuckDB jobs do not load this macro: why, and what makes
                         them load it
+                    refused_name:
+                      type: boolean
+                      description: >-
+                        set when the name is one a macro may not take (a DuckDB keyword, or a
+                        built-in or extension function), so `<name>(` in a script is ordinary
+                        SQL rather than a call to this macro
 
   /w/{workspace}/assets/pipelines:
     get:

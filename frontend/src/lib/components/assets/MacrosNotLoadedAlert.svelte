@@ -28,8 +28,7 @@
 			(m) =>
 				!!m.not_loaded &&
 				(m.provider_path === path ||
-					// A name refused as a keyword or built-in reads as ordinary SQL, not as a call.
-					(!m.not_loaded.startsWith('its name') &&
+					(!m.refused_name &&
 						new RegExp(`(^|[^.\\w])${escapeRegExp(m.name)}\\s*\\(`, 'i').test(content)))
 		)
 	)

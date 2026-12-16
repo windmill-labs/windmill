@@ -57,6 +57,10 @@ struct MacroListItem {
     /// Set when jobs do not load this macro, with why and what restores it.
     #[serde(skip_serializing_if = "Option::is_none")]
     not_loaded: Option<String>,
+    /// The name is one a macro may not take (a keyword or a built-in or extension function), so
+    /// `<name>(` in a script is ordinary SQL rather than a call to it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    refused_name: bool,
 }
 
 // Every workspace macro (`// macros` libraries), grouped client-side by
@@ -100,6 +104,7 @@ async fn list_macros(
                     &r.provider_path,
                     r.publisher_allowed,
                 ),
+                refused_name: windmill_common::assets::is_refused_macro_name(&r.name),
                 name: r.name,
                 params: r.params,
                 body: r.body,

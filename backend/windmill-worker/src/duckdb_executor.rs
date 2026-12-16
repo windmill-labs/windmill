@@ -1027,7 +1027,7 @@ async fn inject_workspace_macros(
             // `<name>(` with a refused name is ordinary SQL (`OVER (`, `coalesce(`), not a call.
             .filter(|n| {
                 !local.contains(n)
-                    && windmill_parser::duckdb_macros::refused_macro_name(n).is_none()
+                    && !windmill_common::assets::is_refused_macro_name(n)
             })
             .collect();
         let mut called: Vec<String> =

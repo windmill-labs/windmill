@@ -31,6 +31,11 @@ pub struct MacroRegistryEntry {
     pub publisher_allowed: bool,
 }
 
+/// A name a macro may not take: `<name>(` with it in a script is ordinary SQL, not a call.
+pub fn is_refused_macro_name(name: &str) -> bool {
+    windmill_parser::duckdb_macros::refused_macro_name(name).is_some()
+}
+
 /// Why jobs do not load a registry macro, if they do not: its library version was deployed by
 /// someone who could not publish macros, or its name is one a macro may not take.
 pub fn macro_not_loaded_reason(
