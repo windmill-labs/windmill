@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO usr (workspace_id, email, username, is_admin, role)\n         VALUES ('wm-fork-test-workspace', 'test2@windmill.dev', 'test-user-2', false, 'User')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "61856d6dcf8465707ac362298e9f46dc3782201ff2ddb6c27fc3c849ee51af33"
+}

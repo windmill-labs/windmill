@@ -1956,7 +1956,7 @@ export function s3ImagePreviewUrl(
 	s3object: { s3: string; storage?: string }
 ): string {
 	let url = apiPath`/api/w/${workspace}/job_helpers/load_image_preview?file_key=${encodeURIComponent(s3object.s3)}`
-	if (s3object.storage) url += `&storage=${s3object.storage}`
+	if (s3object.storage) url += `&storage=${encodeURIComponent(s3object.storage)}`
 	return url
 }
 

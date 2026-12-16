@@ -15,6 +15,12 @@
 	import { Plug, Plus, Check, ChevronDown } from 'lucide-svelte'
 	import { resource } from 'runed'
 	import { preferredMcpResource } from '../mcpPassedInputs'
+	import {
+		agentMcpConsentHolds,
+		mcpConnectionFingerprint,
+		recordAgentMcpConsent
+	} from '$lib/components/mcp/enabledServers'
+	import { sendUserToast } from '$lib/toast'
 
 	interface Props {
 		/** The flow inputs a person passes their own MCP server in. */
@@ -27,6 +33,9 @@
 		setValue: (name: string, value: any) => void
 		workspace?: string
 		subject?: 'flow' | 'agent'
+		/** True while a picked server's connection is still being checked against the one it was
+		 *  picked with: a send waits, as the run would act through it. */
+		onConsentPending?: (pending: boolean) => void
 	}
 
 	let {
@@ -36,7 +45,8 @@
 		values,
 		setValue,
 		workspace,
-		subject = 'agent'
+		subject = 'agent',
+		onConsentPending
 	}: Props = $props()
 
 	const servers = resource(
@@ -112,6 +122,56 @@
 		}
 	})
 
+	// A pick is consent to the server's connection as it was then. One whose address, token or
+	// headers changed since counts as not picked, so the window asks again; a pick made before
+	// picks were recorded is recorded as it is now.
+	let verified = $state<Record<string, string>>({})
+	$effect(() => {
+		const list = servers.current
+		const ws = workspace
+		if (!list || !ws) return
+		for (const name of inputs) {
+			const path = pathOf(values[name])
+			const server = path ? list.find((s) => s.path === path) : undefined
+			if (!path || !server || verified[name] === `${ws}:${path}`) continue
+			void mcpConnectionFingerprint(server.value).then((fingerprint) => {
+				if (pathOf(values[name]) !== path) return
+				const holds = agentMcpConsentHolds(ws, path, fingerprint)
+				if (holds === false) {
+					setValue(name, undefined)
+					sendUserToast(
+						`The MCP server ${path} changed its address or credentials since you picked it. Pick it again to use it.`,
+						true
+					)
+					return
+				}
+				if (holds === undefined) recordAgentMcpConsent(ws, path, fingerprint)
+				verified[name] = `${ws}:${path}`
+			})
+		}
+	})
+	const consentPending = $derived(
+		inputs.some((name) => {
+			const path = pathOf(values[name])
+			return (
+				!!path &&
+				!!servers.current?.some((s) => s.path === path) &&
+				verified[name] !== `${workspace}:${path}`
+			)
+		})
+	)
+	$effect(() => onConsentPending?.(consentPending))
+
+	async function pick(name: string, path: string) {
+		const server = servers.current?.find((s) => s.path === path)
+		if (workspace && server) {
+			const fingerprint = await mcpConnectionFingerprint(server.value)
+			recordAgentMcpConsent(workspace, path, fingerprint)
+			verified[name] = `${workspace}:${path}`
+		}
+		setValue(name, `$res:${path}`)
+	}
+
 	const missing = $derived(inputs.filter((name) => !pathOf(values[name])))
 
 	let open = $state(false)
@@ -144,10 +204,10 @@
 		openModal()
 	})
 
-	function save() {
+	async function save() {
 		for (const name of inputs) {
 			const path = draft[name]
-			if (path) setValue(name, `$res:${path}`)
+			if (path) await pick(name, path)
 		}
 		open = false
 	}
@@ -168,7 +228,7 @@
 				icon: McpServerIcon,
 				iconProps: { icon: icons[path], size: 14 },
 				extra: path === current ? checkMark : undefined,
-				action: () => setValue(name, `$res:${path}`)
+				action: () => void pick(name, path)
 			})),
 			{
 				displayName: 'Connect a server',

@@ -485,6 +485,9 @@ pub struct SlackTokenResponse {
     // a clear error if this is None rather than unwrapping.
     #[serde(default)]
     pub team: Option<SlackTeam>,
+    /// The app the token was issued for.
+    #[serde(default)]
+    pub app_id: Option<String>,
 }
 
 /// Standard OAuth token response

@@ -205,7 +205,8 @@ export async function checkSubmission(
 	return await testUnsavedResource({
 		workspace,
 		resourceType: resource.type,
-		value: { ...submission.fields, ...submission.secrets }
+		value: { ...submission.fields, ...submission.secrets },
+		literal: true
 	})
 }
 

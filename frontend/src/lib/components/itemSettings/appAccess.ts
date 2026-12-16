@@ -5,7 +5,9 @@ import { instanceUi } from '$lib/instanceUi'
 
 export type AppAccessMode = 'publisher' | 'guest' | 'anonymous'
 
-export const CUSTOM_PATH_RE = /^[\w-]+(\/[\w-]+)*$/
+/** The rule the server and the `app_custom_path_check` constraint apply: letters of any script. */
+export const CUSTOM_PATH_RE = /^[\p{Alphabetic}\p{Nd}_-]+(\/[\p{Alphabetic}\p{Nd}_-]+)*$/u
+export const CUSTOM_PATH_RULE = 'Use letters, digits, - and _, separated by /'
 
 /** Where an app's public links open. An app anyone can open is served only from the instance's
  *  public app domain when it has one; an app that needs a sign-in stays on this host, which holds
@@ -66,7 +68,7 @@ export async function customPathError(
 	customPath: string,
 	own: string | undefined
 ): Promise<string | undefined> {
-	if (!CUSTOM_PATH_RE.test(customPath)) return 'Use letters, digits, - and _, separated by /'
+	if (!CUSTOM_PATH_RE.test(customPath)) return CUSTOM_PATH_RULE
 	if (customPath !== own && (await AppService.customPathExists({ workspace, customPath }))) {
 		return 'Path already taken'
 	}

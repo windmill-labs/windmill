@@ -1057,7 +1057,7 @@ async fn test_wm_token_cannot_destroy_its_on_behalf_account(
     Ok(())
 }
 
-/// `load_workspace_authed` grants an admin claim in a workspace the caller may have
+/// `workspace_authed_if_member` grants an admin claim in a workspace the caller may have
 /// no relationship with, and carries `job_id` into the result — so deriving it from
 /// the on-behalf email would hand a WM_TOKEN admin over every workspace on the
 /// instance, and with it the cross-workspace diff (GHSA-hfh4-cx4h-3fcr).

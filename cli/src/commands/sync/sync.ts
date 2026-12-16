@@ -10,6 +10,10 @@ import {
   mkdir,
 } from "node:fs/promises";
 import { existsSync, type Dirent } from "node:fs";
+import {
+  assertPlainTargetInside,
+  linkResolvesInside,
+} from "../../utils/checkout_paths.ts";
 import { colors } from "@cliffy/ansi/colors";
 import { Command } from "@cliffy/command";
 import { Confirm } from "@cliffy/prompt/confirm";
@@ -515,6 +519,51 @@ function mergeCliWithEffectiveOptions<
   return Object.assign({}, effectiveOpts, cliOpts) as T;
 }
 
+export type GitDeployIncludeKey =
+  | "includeKey"
+  | "includeSettings"
+  | "includeUsers"
+  | "includeGroups";
+
+const GIT_DEPLOY_INCLUDE_LABELS: Record<GitDeployIncludeKey, string> = {
+  includeKey: "the workspace encryption key",
+  includeSettings: "workspace settings",
+  includeUsers: "users",
+  includeGroups: "groups",
+};
+
+/**
+ * In git-deploy mode under a server that states what the repository's git sync
+ * settings include (`allowed`), the checkout's wmill.yaml may narrow what the
+ * export carries but not widen it: an include it sets beyond `allowed`, and
+ * `plainSecrets`, are ignored with a warning. `forced` are the includes the
+ * deployed items themselves need. Every other option is left as merged.
+ */
+export function gitDeployRestrictedOptions(
+  merged: SyncOptions,
+  forced: Partial<Record<GitDeployIncludeKey, boolean>>,
+  allowed: Record<GitDeployIncludeKey, boolean>,
+): { options: Partial<SyncOptions>; ignored: string[] } {
+  const options: Partial<SyncOptions> = {};
+  const ignored: string[] = [];
+  for (const key of Object.keys(allowed) as GitDeployIncludeKey[]) {
+    if (forced[key]) continue;
+    if (merged[key] && !allowed[key]) {
+      options[key] = false;
+      ignored.push(
+        `Ignoring '${key}: true' from wmill.yaml: this repository's git sync settings do not include ${GIT_DEPLOY_INCLUDE_LABELS[key]}. Add it to the repository's git sync settings in Windmill to sync it.`,
+      );
+    }
+  }
+  if (merged.plainSecrets) {
+    options.plainSecrets = false;
+    ignored.push(
+      "Ignoring 'plainSecrets: true' from wmill.yaml: git sync deployments write secrets encrypted. Run 'wmill sync pull --plain-secrets' yourself to get them in plain text.",
+    );
+  }
+  return { options, ignored };
+}
+
 // Resolve effective sync options using workspace-based configuration
 async function resolveEffectiveSyncOptions(
   workspace: Workspace,
@@ -711,6 +760,15 @@ export async function FSFSElement(
         try {
           const entries = await readdir(localP, { withFileTypes: true });
           for (const e of entries) {
+            if (
+              e.isSymbolicLink() &&
+              !(await linkResolvesInside(p, path.join(localP, e.name)))
+            ) {
+              log.warn(
+                `Skipping ${path.join(localP, e.name)}: it is a symbolic link that does not resolve inside ${p} (outside its .git)`,
+              );
+              continue;
+            }
             yield _internal_element(
               path.join(localP, e.name),
               e.isDirectory(),
@@ -3999,6 +4057,16 @@ export async function pull(
 
   // Merge CLI flags with resolved settings (CLI flags take precedence only for explicit overrides)
   opts = mergeCliWithEffectiveOptions(originalCliOpts, effectiveOpts);
+  const allowedIncludes = (originalCliOpts as any).gitDeployAllowedIncludes;
+  if (allowedIncludes) {
+    const { options, ignored } = gitDeployRestrictedOptions(
+      opts,
+      (originalCliOpts as any).gitDeployForcedIncludes ?? {},
+      allowedIncludes,
+    );
+    Object.assign(opts, options);
+    for (const line of ignored) log.warn(line);
+  }
 
   if (opts.stateful) {
     await mkdir(path.join(process.cwd(), ".wmill"), { recursive: true });
@@ -4175,6 +4243,10 @@ export async function pull(
 
       const target = path.join(process.cwd(), targetPath);
       const stateTarget = path.join(process.cwd(), ".wmill", targetPath);
+      await assertPlainTargetInside(process.cwd(), target);
+      if (opts.stateful) {
+        await assertPlainTargetInside(process.cwd(), stateTarget);
+      }
       // ABSENCE is the state to reach, never an empty file: writing one would
       // put a Windmill file inside a project that has none. So both copies are
       // removed if present, and their being missing — a project pulled for the
@@ -4659,6 +4731,22 @@ export async function gitDeploy(
   // script's regexFromPath + per-kind --include-* construction).
   const includes = deriveGitSyncDeployIncludes(items, useIndividualBranch);
 
+  // With --server-includes, the --include-* flags state what the repository's
+  // git sync settings include: they bound wmill.yaml instead of setting the
+  // includes, so they are taken out of the options pull merges.
+  const pullOpts: Record<string, unknown> = { ...opts };
+  let allowedIncludes: Record<GitDeployIncludeKey, boolean> | undefined;
+  if ((opts as any).serverIncludes) {
+    allowedIncludes = {
+      includeKey: !!opts.includeKey,
+      includeSettings: !!opts.includeSettings,
+      includeUsers: !!opts.includeUsers,
+      includeGroups: !!opts.includeGroups,
+    };
+    for (const key of Object.keys(allowedIncludes)) delete pullOpts[key];
+    delete pullOpts.serverIncludes;
+  }
+
   // Promotion: in individual-branch mode, apply promotionOverrides from the
   // base branch the repo was cloned on (read now, before `pull` checks out
   // the wm_deploy branch). Mirrors the hub script's `--promotion <branch>`.
@@ -4668,7 +4756,9 @@ export async function gitDeploy(
       : opts.promotion;
 
   await pull({
-    ...opts,
+    ...pullOpts,
+    gitDeployAllowedIncludes: allowedIncludes,
+    gitDeployForcedIncludes: includes.forcedIncludes,
     yes: true,
     skipBranchValidation: true,
     extraIncludes: [...(opts.extraIncludes ?? []), ...includes.extraIncludes],
@@ -5321,7 +5411,9 @@ export async function push(
     dropDeletions(changes, "remote");
   }
 
-  const autoRegenerate = !!(opts as any).autoMetadata;
+  // A dry run only reports: regenerating metadata uploads scripts and runs
+  // dependency jobs on the server, so it is left to the real push.
+  const autoRegenerate = !!(opts as any).autoMetadata && !opts.dryRun;
   const staleScripts: string[] = [];
   const staleFlows: string[] = [];
   const staleApps: string[] = [];
@@ -6106,6 +6198,7 @@ export async function push(
               try {
                 stateTarget = path.join(process.cwd(), ".wmill", change.path);
                 await stat(stateTarget);
+                await assertPlainTargetInside(process.cwd(), stateTarget);
               } catch {
                 stateTarget = undefined;
               }
@@ -7253,6 +7346,20 @@ const command = new Command()
     "Environment label of the parent dev workspace; roots a fork-of-dev branch on it",
   )
   .option("--skip-secrets", "Skip syncing only secrets variables")
+  .option("--include-users", "Include users, as the repository's settings do")
+  .option("--include-groups", "Include groups, as the repository's settings do")
+  .option(
+    "--include-settings",
+    "Include workspace settings, as the repository's settings do",
+  )
+  .option(
+    "--include-key",
+    "Include the workspace encryption key, as the repository's settings do",
+  )
+  .option(
+    "--server-includes",
+    "The --include-* flags state the repository's git sync settings: wmill.yaml may narrow them but not widen them, and its plainSecrets is ignored",
+  )
   .option(
     "--git-committer-email <email:string>",
     "Committer email for the deploy commit (GPG-signed repos pass the GPG key email; defaults to WM_EMAIL)",

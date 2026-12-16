@@ -533,7 +533,8 @@ pub async fn handle_deno_job(
 
     let write_wrapper_f = async {
         // let mut start = Instant::now();
-        let args = windmill_parser_ts::parse_deno_signature(
+        let args = windmill_parse_helper::ts_signature_blocking(
+            &crate::common::parse_ctx(job),
             inner_content,
             true,
             false,
@@ -543,7 +544,8 @@ pub async fn handle_deno_job(
 
         let pre_args = if apply_preprocessor {
             Some(
-                windmill_parser_ts::parse_deno_signature(
+                windmill_parse_helper::ts_signature_blocking(
+                    &crate::common::parse_ctx(job),
                     inner_content,
                     true,
                     false,
@@ -991,7 +993,14 @@ use crate::{dedicated_worker_oss::handle_dedicated_process, JobCompletedSender};
 pub fn generate_dedicated_worker_wrapper(inner_content: &str) -> Result<String> {
     use crate::common::JOB_ENV_JS;
 
-    let args = windmill_parser_ts::parse_deno_signature(inner_content, true, false, None)?.args;
+    let args = windmill_parse_helper::ts_signature_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        inner_content,
+        true,
+        false,
+        None,
+    )?
+    .args;
     let dates = args
         .iter()
         .filter_map(|x| {
@@ -1006,7 +1015,8 @@ pub fn generate_dedicated_worker_wrapper(inner_content: &str) -> Result<String> 
 
     let spread = args.into_iter().map(|x| x.name).join(",");
 
-    let pre_spread = windmill_parser_ts::parse_deno_signature(
+    let pre_spread = windmill_parse_helper::ts_signature_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
         inner_content,
         true,
         false,

@@ -189,12 +189,12 @@ pub fn add_step_context(
 }
 
 #[cfg(feature = "deno_core")]
-pub fn transpile_ts(expr: String) -> anyhow::Result<String> {
-    windmill_runtime_nativets::transpile_ts(expr)
+pub async fn transpile_ts(workspace_id: &str, code: &str) -> anyhow::Result<String> {
+    windmill_runtime_nativets::transpile_ts_for(workspace_id, code).await
 }
 
 #[cfg(not(feature = "deno_core"))]
-pub fn transpile_ts(_expr: String) -> anyhow::Result<String> {
+pub async fn transpile_ts(_workspace_id: &str, _code: &str) -> anyhow::Result<String> {
     Ok("require deno".to_string())
 }
 

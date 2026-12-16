@@ -202,7 +202,7 @@ async fn match_resource_types_by_text(
         .map(str::to_string)
         .collect();
     let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT workspace_id, name, description FROM resource_type WHERE workspace_id = $1 OR workspace_id = 'admins'",
+        "SELECT workspace_id, name, description FROM resource_type WHERE (workspace_id = $1 OR workspace_id = 'admins') AND NOT deprecated",
     )
     .bind(w_id)
     .fetch_all(db)
@@ -762,7 +762,7 @@ impl EmbeddingsDb {
 #[cfg(feature = "embedding")]
 async fn resource_types_fingerprint(pg_db: &Pool<Postgres>) -> Result<Option<String>> {
     Ok(sqlx::query_scalar(
-        "SELECT count(*)::text || ':' || coalesce(sum(('x' || left(md5(workspace_id || '/' || name || '/' || coalesce(description, '') || '/' || coalesce(schema::text, '')), 15))::bit(60)::bigint), 0)::text FROM resource_type",
+        "SELECT count(*)::text || ':' || coalesce(sum(('x' || left(md5(workspace_id || '/' || name || '/' || coalesce(description, '') || '/' || coalesce(schema::text, '') || '/' || deprecated::text), 15))::bit(60)::bigint), 0)::text FROM resource_type",
     )
     .fetch_one(pg_db)
     .await?)
@@ -778,8 +778,10 @@ async fn resource_type_index(
     known_custom_vectors: &HashMap<String, Vec<f32>>,
 ) -> Result<ResourceTypeIndex> {
     let fingerprint = resource_types_fingerprint(pg_db).await?;
+    // A deprecated type still works, but suggesting it would steer generated code to it
+    // rather than to the replacement its description names.
     let resource_types: Vec<ResourceType> =
-        sqlx::query_as!(ResourceType, "SELECT workspace_id, name, schema, description, created_by, edited_at, format_extension, is_fileset, display_name from resource_type ORDER BY name",)
+        sqlx::query_as!(ResourceType, "SELECT workspace_id, name, schema, description, created_by, edited_at, format_extension, is_fileset, display_name, deprecated from resource_type WHERE NOT deprecated ORDER BY name",)
             .fetch_all(pg_db)
             .await?;
 

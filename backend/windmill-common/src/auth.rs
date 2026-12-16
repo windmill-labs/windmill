@@ -384,7 +384,7 @@ impl JWTAuthClaims {
     }
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
 pub struct JobPerms {
     pub email: String,
     pub username: String,

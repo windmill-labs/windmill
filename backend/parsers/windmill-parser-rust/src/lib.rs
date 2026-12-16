@@ -8,20 +8,126 @@ pub fn otyp_to_string(otyp: Option<String>) -> String {
     otyp.unwrap()
 }
 
-pub fn parse_rust_signature(code: &str) -> anyhow::Result<MainArgSignature> {
-    let ast: syn::File = syn::parse_file(code)?;
+// Most tokens the header of `main` (attributes, qualifiers, parameters, return type and
+// where clause) may hold. syn parses recursively, one level per nested type or operator,
+// so this bounds the depth it can reach.
+const MAX_MAIN_HEADER_TOKENS: usize = 4096;
+// Enough for `MAX_MAIN_HEADER_TOKENS` levels of syn's recursion in a debug build.
+#[cfg(not(target_arch = "wasm32"))]
+const SIGNATURE_PARSE_STACK_SIZE: usize = 64 * 1024 * 1024;
 
-    if let Some(main_fn) = ast.items.iter().find_map(|item| match item {
-        syn::Item::Fn(f) if f.sig.ident == "main" => Some(f),
-        _ => None,
-    }) {
+pub fn parse_rust_signature(code: &str) -> anyhow::Result<MainArgSignature> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .name("rust-signature".to_string())
+                .stack_size(SIGNATURE_PARSE_STACK_SIZE)
+                .spawn_scoped(s, || parse_rust_signature_inner(code))
+                .map_err(|e| anyhow!("Could not start the signature parser: {e}"))?
+                .join()
+                .map_err(|_| anyhow!("The signature parser stopped unexpectedly"))?
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        parse_rust_signature_inner(code)
+    }
+}
+
+/// The tokens of the top-level `fn main` item up to its body, followed by an empty body,
+/// or `None` when the file has no such item. Only these are handed to syn: the lexer that
+/// splits the file into token trees is iterative, while syn's parser of bodies is not.
+fn main_fn_header(code: &str) -> anyhow::Result<Option<proc_macro2::TokenStream>> {
+    use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
+
+    let file: TokenStream = code
+        .parse()
+        .map_err(|e| anyhow!("Error parsing Rust code: {e}"))?;
+    let tokens: Vec<TokenTree> = file.into_iter().collect();
+
+    let is_ident = |tt: &TokenTree, s: &str| matches!(tt, TokenTree::Ident(i) if i == s);
+    let Some(fn_idx) = tokens
+        .windows(2)
+        .position(|w| is_ident(&w[0], "fn") && is_ident(&w[1], "main"))
+    else {
+        return Ok(None);
+    };
+
+    // The item starts after the previous item's `;` or body.
+    let mut start = tokens[..fn_idx]
+        .iter()
+        .rposition(|tt| match tt {
+            TokenTree::Punct(p) => p.as_char() == ';',
+            TokenTree::Group(g) => g.delimiter() == Delimiter::Brace,
+            _ => false,
+        })
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    // Inner attributes (`#![...]`) of the file are not part of the item.
+    while let [TokenTree::Punct(hash), TokenTree::Punct(bang), TokenTree::Group(g), ..] =
+        &tokens[start..fn_idx]
+    {
+        if hash.as_char() == '#' && bang.as_char() == '!' && g.delimiter() == Delimiter::Bracket {
+            start += 3;
+        } else {
+            break;
+        }
+    }
+
+    let Some(body_idx) = tokens[fn_idx..]
+        .iter()
+        .position(|tt| matches!(tt, TokenTree::Group(g) if g.delimiter() == Delimiter::Brace))
+        .map(|i| fn_idx + i)
+    else {
+        anyhow::bail!("Error parsing Rust code: `fn main` has no body");
+    };
+
+    let header = &tokens[start..body_idx];
+    let mut count = 0usize;
+    let mut stack: Vec<TokenTree> = header.to_vec();
+    while let Some(tt) = stack.pop() {
+        count += 1;
+        if count > MAX_MAIN_HEADER_TOKENS {
+            anyhow::bail!(
+                "The signature of `main` is too large to parse (over {MAX_MAIN_HEADER_TOKENS} tokens)"
+            );
+        }
+        if let TokenTree::Group(g) = tt {
+            stack.extend(g.stream());
+        }
+    }
+
+    let mut item: TokenStream = header.iter().cloned().collect();
+    item.extend([TokenTree::Group(Group::new(
+        Delimiter::Brace,
+        TokenStream::new(),
+    ))]);
+    Ok(Some(item))
+}
+
+fn parse_rust_signature_inner(code: &str) -> anyhow::Result<MainArgSignature> {
+    let main_fn = match main_fn_header(code)? {
+        Some(item) => Some(syn::parse2::<syn::ItemFn>(item)?),
+        None => None,
+    };
+
+    if let Some(main_fn) = main_fn {
         let args = main_fn
             .sig
             .inputs
             .iter()
             .map(|param| {
                 let (otyp, typ, name) = parse_rust_typ(param);
-                Arg { name, otyp, typ, default: None, has_default: false, oidx: None, otyp_inferred: false }
+                Arg {
+                    name,
+                    otyp,
+                    typ,
+                    default: None,
+                    has_default: false,
+                    oidx: None,
+                    otyp_inferred: false,
+                }
             })
             .collect_vec();
         Ok(MainArgSignature {
@@ -184,9 +290,9 @@ fn default_manifest() -> toml::value::Table {
 }
 
 /**
-* Get a `Manifest` that can be made into a TOML table. The format and logic are the same as in
-* the rust-script or cargo-eval projects.
-*/
+ * Get a `Manifest` that can be made into a TOML table. The format and logic are the same as in
+ * the rust-script or cargo-eval projects.
+ */
 fn find_embedded_manifest(s: &str) -> Option<Manifest> {
     find_short_hand_manifest(s).or_else(|| find_code_block_manifest(s))
 }
@@ -275,7 +381,18 @@ fn scrape_markdown_manifest(content: &str) -> Option<String> {
 Extracts the contents of a Rust doc comment.
 */
 fn extract_comment(s: &str) -> Option<String> {
-    use std::cmp::min;
+    // The margin is measured on the first indented line; a later line may be indented
+    // differently, so only its own leading whitespace, up to `max` bytes, is removed.
+    fn strip_leading_space(line: &str, max: usize) -> &str {
+        let mut end = 0;
+        for (i, c) in line.char_indices() {
+            if !c.is_whitespace() || i + c.len_utf8() > max {
+                break;
+            }
+            end = i + c.len_utf8();
+        }
+        &line[end..]
+    }
 
     fn extract_block(s: &str) -> Option<String> {
         /*
@@ -337,8 +454,7 @@ fn extract_comment(s: &str) -> Option<String> {
 
             leading_space = leading_space.or_else(|| space_re.find(line).map(|m| m.end()));
 
-            let strip_len = min(leading_space.unwrap_or(0), line.len());
-            let line = &line[strip_len..];
+            let line = strip_leading_space(line, leading_space.unwrap_or(0));
 
             r.push_str(line);
 
@@ -370,8 +486,7 @@ fn extract_comment(s: &str) -> Option<String> {
                     .map(|m| m.end())
             });
 
-            let strip_len = min(leading_space.unwrap_or(0), content.len());
-            let content = &content[strip_len..];
+            let content = strip_leading_space(content, leading_space.unwrap_or(0));
 
             r.push_str(content);
 

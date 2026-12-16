@@ -87,7 +87,7 @@ mount {
 	rw: true
 }
 
-# A directory of its own, not the job dir, discarded after the install.
+# This package's own home and /tmp, shared with no other package or the job, discarded after the install.
 mount {
     src: "{STAGING_DIR}"
     dst: "/tmp"

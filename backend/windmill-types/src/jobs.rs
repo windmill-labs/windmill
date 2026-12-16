@@ -60,6 +60,10 @@ pub enum JobTriggerKind {
     // Attribution, not authority, unlike `App` — a member can have a session token minted for
     // a script (`/users/refresh_token`), so no access decision may gate on it.
     Ui,
+    // A run started by another job through its own `WM_TOKEN` (SDK or API). `trigger` carries
+    // the id of that job. Attribution only: `parent_job` is the one that ties flow state and
+    // run lineage together, and the SDKs leave it out of the flows they start by default.
+    Job,
 }
 
 impl JobTriggerKind {
@@ -86,6 +90,7 @@ impl JobTriggerKind {
             JobTriggerKind::Freshness => "freshness",
             JobTriggerKind::App => "app",
             JobTriggerKind::Ui => "ui",
+            JobTriggerKind::Job => "job",
         }
     }
 }
@@ -308,7 +313,8 @@ pub struct QueuedJob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[sqlx(default)]
     pub trigger_kind: Option<TriggerKindLabel>,
-    // `v2_job.trigger`: the path of the trigger, schedule or app that started the run.
+    // `v2_job.trigger`: the path of the trigger, schedule or app that started the run, or the id
+    // of the job that did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[sqlx(default)]
     pub trigger_path: Option<String>,
@@ -484,7 +490,8 @@ pub struct CompletedJob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[sqlx(default)]
     pub trigger_kind: Option<TriggerKindLabel>,
-    // `v2_job.trigger`: the path of the trigger, schedule or app that started the run.
+    // `v2_job.trigger`: the path of the trigger, schedule or app that started the run, or the id
+    // of the job that did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[sqlx(default)]
     pub trigger_path: Option<String>,
@@ -814,11 +821,6 @@ pub fn is_valid_entrypoint_name(name: &str) -> bool {
 
 pub const LARGE_LOG_THRESHOLD_SIZE: usize = 9000;
 pub const EMAIL_ERROR_HANDLER_USER_EMAIL: &str = "email_error_handler@windmill.dev";
-
-#[inline(always)]
-pub fn generate_dynamic_input_key(workspace_id: &str, path: &str) -> String {
-    format!("{workspace_id}:{path}")
-}
 
 #[cfg(test)]
 mod tests {

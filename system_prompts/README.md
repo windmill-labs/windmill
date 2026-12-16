@@ -55,8 +55,6 @@ a CLI-only workflow file (`flow-cli.md`, `script-cli.md`, `raw-app-cli.md`).
 | rich results | `getDisplayPrompt()` | `rich-results` | `display-results.md`, `display-catalog.gen.md` (written by `npm run gen:display-catalog` in `frontend/` from the zod catalog) |
 | triggers, schedules, preview, CLI commands | — | same names | CLI only |
 
-The app chat embeds `RAW_APP_BASE` directly (`chat/app/core.ts`).
-
 ## Consumer fences
 
 A sentence that only one consumer should see stays in the shared file, fenced:

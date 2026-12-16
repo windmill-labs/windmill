@@ -132,7 +132,7 @@ pub async fn sync_metric_catalog(
     // Declarations are interpolated verbatim into SQL that a *reader* executes, so
     // each one must be a single expression. Otherwise `count(*) FROM t; DELETE …`
     // stored as a measure would run as whoever opens the drawer.
-    for (kind, name, body) in ann
+    let declarations: Vec<(&str, &String, &str)> = ann
         .measures
         .iter()
         .flat_map(|m| {
@@ -144,8 +144,19 @@ pub async fn sync_metric_catalog(
                 .iter()
                 .map(|d| (KIND_DIMENSION, &d.name, d.expr.as_str())),
         )
-    {
-        if !windmill_parser_sql_asset::is_single_sql_expression(body) {
+        .collect();
+    let budget =
+        windmill_parse_helper::Budget::new(crate::schema_contracts::SCHEMA_CHECK_PARSE_BUDGET);
+    let ctx = windmill_parse_helper::ParseCtx::new(w_id, script_path);
+    let not_checked = |kind: &str, name: &str, e: anyhow::Error| {
+        Error::BadRequest(format!("{kind} `{name}` could not be checked: {e:#}"))
+    };
+    for (kind, name, body) in declarations {
+        if let Some(e) = windmill_parser_sql_asset::sql_parse_limit_error(body) {
+            return Err(Error::BadRequest(format!("{kind} `{name}`: {e}")));
+        }
+        let check = windmill_parse_helper::sql_is_single_expression_within(&ctx, &budget, body);
+        if !check.await.map_err(|e| not_checked(kind, name, e))? {
             return Err(Error::BadRequest(format!(
                 "{kind} `{name}` must be a single SQL expression; `{body}` is not \
                  (it would be executed by anyone reading this table's metrics)"
@@ -157,8 +168,16 @@ pub async fn sync_metric_catalog(
     // SQL binds FILTER to one aggregate call. A composite like `sum(a)/count(b)`
     // would filter only `count(b)`, silently corrupting the canonical number, so a
     // filtered measure must be a single aggregate call.
-    for m in ann.measures.iter().filter(|m| m.filter.is_some()) {
-        if !windmill_parser_sql_asset::is_single_function_call(&m.expr) {
+    for m in ann.measures.iter() {
+        if m.filter.is_none() {
+            continue;
+        }
+        let check =
+            windmill_parse_helper::sql_is_single_function_call_within(&ctx, &budget, &m.expr);
+        if !check
+            .await
+            .map_err(|e| not_checked(KIND_MEASURE, &m.name, e))?
+        {
             return Err(Error::BadRequest(format!(
                 "measure `{}` has a `where` filter, so `{}` must be a single aggregate call \
                  (e.g. `sum(amount)`): a `where` on a composite like `sum(a)/count(b)` would \

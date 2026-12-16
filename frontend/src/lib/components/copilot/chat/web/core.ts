@@ -1,7 +1,7 @@
 import type { ChatCompletionTool } from 'openai/resources/index.mjs'
 import { AiService } from '$lib/gen'
 import { NONE, type SessionTool } from '../sessionCapabilities'
-import { formatToolError } from '../shared'
+import { formatToolError, type OutboundTarget } from '../shared'
 
 // The workspace's search API (`ai_config.web_search`), reached through /ai/web_search and
 // /ai/web_fetch, which read its key server-side. Offered only to a model whose provider
@@ -82,11 +82,29 @@ export const searchWebTool: SessionTool<{}> = {
 	}
 }
 
+/** The host a fetch reaches. A URL that does not parse names none, and the fetch fails on it. */
+export function webHostTarget(url: unknown): OutboundTarget | undefined {
+	if (typeof url !== 'string') return undefined
+	let host: string
+	try {
+		host = new URL(url.trim()).hostname.toLowerCase()
+	} catch {
+		return undefined
+	}
+	if (!host) return undefined
+	return { key: `web:${host}`, label: host, mention: host }
+}
+
 export const fetchWebPageTool: SessionTool<{}> = {
 	requires: NONE,
 	def: FETCH_WEB_PAGE_TOOL,
 	planModeSafe: true,
 	lookup: true,
+	// The URL is the model's to pick and carries what it puts in it, so a host the user has not
+	// named is theirs to allow.
+	outboundTarget: (args) => webHostTarget(args?.url),
+	cancellationMessage:
+		'The user did not allow reading from this host. Do not fetch from it again unless they ask.',
 	fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 		const url = typeof args?.url === 'string' ? args.url.trim() : ''
 		if (!url) return 'No URL was provided. Provide a `url`.'

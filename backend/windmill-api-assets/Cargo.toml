@@ -18,6 +18,9 @@ private = ["windmill-common/private"]
 windmill-api-auth.workspace = true
 windmill-common = { workspace = true, default-features = false }
 windmill-parser-sql-asset.workspace = true
+windmill-parse-helper.workspace = true
+quick_cache.workspace = true
+sha2.workspace = true
 axum.workspace = true
 chrono.workspace = true
 serde.workspace = true

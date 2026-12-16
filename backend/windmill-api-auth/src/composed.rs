@@ -187,10 +187,281 @@ pub async fn authorize_composed_flow(
         .sort_by_key(|(path, hash)| (path.clone(), hash.0));
     refs.pinned_scripts
         .dedup_by_key(|(path, hash)| (path.clone(), hash.0));
-    // The worker resolves a step's path with the root DB handle and runs it as that runnable's
-    // `on_behalf_of`, so composing an unreadable path would run code the builder cannot see. RLS
-    // on this transaction is the check.
-    for (is_flow, path) in &refs.runnables {
+    require_runnables_readable(tx, w_id, &refs.runnables, &refs.pinned_scripts).await
+}
+
+/// What any author of a flow, or a preview of one, must pass for the runnables it names that `old`,
+/// the value it replaces, did not (see [`require_named_runnables_run_as_runner`]). A path kept from
+/// `old` is not checked again, so a flow stays editable by someone who cannot read every step of it.
+pub async fn authorize_named_runnables(
+    value: &FlowValue,
+    old: Option<&FlowValue>,
+    authed: &ApiAuthed,
+    db: &DB,
+    user_db: &windmill_common::db::UserDB,
+    w_id: &str,
+) -> error::Result<()> {
+    let Some(refs) = newly_named(value, old, authed)? else {
+        return Ok(());
+    };
+    let mut tx = user_db.clone().begin(authed).await?;
+    require_named_runnables_run_as_runner(
+        db,
+        &mut tx,
+        authed,
+        w_id,
+        &refs.runnables,
+        &refs.pinned_scripts,
+        &|is_flow, path| {
+            windmill_common::flows::step_naming(value, is_flow, path)
+                .map(|id| format!("Step `{id}`: "))
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The runnables `value` names that `old` does not, or `None` when there is nothing to check.
+fn newly_named(
+    value: &FlowValue,
+    old: Option<&FlowValue>,
+    authed: &ApiAuthed,
+) -> error::Result<Option<windmill_common::flows::ComposedFlowRefs>> {
+    if authed.is_admin {
+        return Ok(None);
+    }
+    let mut refs = windmill_common::flows::flow_named_runnables(value)?;
+    if let Some(old) = old.and_then(|o| windmill_common::flows::flow_named_runnables(o).ok()) {
+        refs.runnables.retain(|r| !old.runnables.contains(r));
+        refs.pinned_scripts
+            .retain(|p| !old.pinned_scripts.contains(p));
+    }
+    if refs.runnables.is_empty() && refs.pinned_scripts.is_empty() {
+        return Ok(None);
+    }
+    refs.runnables.sort();
+    refs.runnables.dedup();
+    Ok(Some(refs))
+}
+
+/// [`authorize_named_runnables`] for the tools of an `ai_agent` value, on the write's own
+/// transaction, begun as the caller. `old` is the value it replaces.
+pub async fn authorize_agent_named_runnables(
+    value: &serde_json::Value,
+    old: Option<&serde_json::Value>,
+    authed: &ApiAuthed,
+    db: &DB,
+    tx: &mut Transaction<'_, Postgres>,
+    w_id: &str,
+) -> error::Result<()> {
+    let Ok(flow) = agent_flow(value) else {
+        return Ok(());
+    };
+    let old = old.and_then(|o| agent_flow(o).ok());
+    let Some(refs) = newly_named(&flow, old.as_ref(), authed)? else {
+        return Ok(());
+    };
+    require_named_runnables_run_as_runner(
+        db,
+        tx,
+        authed,
+        w_id,
+        &refs.runnables,
+        &refs.pinned_scripts,
+        &|is_flow, path| {
+            Some(
+                match windmill_common::flows::step_naming(&flow, is_flow, path) {
+                    Some(id) => format!("Agent tool `{id}`: "),
+                    None => "Agent tool: ".to_string(),
+                },
+            )
+        },
+    )
+    .await
+}
+
+/// A runnable a definition names starts as its own `on_behalf_of` identity when it has one, or else
+/// as whoever runs the definition. Only the first can reach beyond the runner's own access, so a
+/// non-admin naming a runnable they cannot read is refused only when it, or a step of a flow it
+/// names, runs as someone other than them. A path with nothing there yet is not refused.
+pub async fn require_named_runnables_run_as_runner(
+    db: &DB,
+    tx: &mut Transaction<'_, Postgres>,
+    authed: &ApiAuthed,
+    w_id: &str,
+    runnables: &[(bool, String)],
+    pinned_scripts: &[(String, windmill_common::scripts::ScriptHash)],
+    named_at: &(dyn Fn(bool, &str) -> Option<String> + Sync),
+) -> error::Result<()> {
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    enum Target {
+        Path(bool, String),
+        Pinned(String, i64),
+    }
+    let tops = runnables
+        .iter()
+        .map(|(is_flow, path)| Target::Path(*is_flow, path.clone()))
+        .chain(
+            pinned_scripts
+                .iter()
+                .map(|(path, hash)| Target::Pinned(path.clone(), hash.0)),
+        );
+    // `on_behalf_of` is the identity a runnable starts as; rows from before it existed carry only
+    // the email.
+    const RUNS_AS_OTHER: &str = "COALESCE(on_behalf_of <> $3, on_behalf_of_email <> $4, false)";
+    let me = format!("u/{}", authed.username);
+    for top in tops {
+        let mut queue = vec![top.clone()];
+        let mut seen = std::collections::HashSet::new();
+        let mut refused = false;
+        let mut via_step = false;
+        while let Some(target) = queue.pop() {
+            if !seen.insert(target.clone()) {
+                continue;
+            }
+            let readable = match &target {
+                Target::Path(true, path) => sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM flow WHERE workspace_id = $1 AND path = $2)",
+                    w_id,
+                    path,
+                )
+                .fetch_one(&mut **tx)
+                .await?,
+                Target::Path(false, path) => sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND path = $2)",
+                    w_id,
+                    path,
+                )
+                .fetch_one(&mut **tx)
+                .await?,
+                Target::Pinned(path, hash) => sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND path = $2 AND hash = $3)",
+                    w_id,
+                    path,
+                    hash,
+                )
+                .fetch_one(&mut **tx)
+                .await?,
+            }
+            .unwrap_or(false);
+            if readable {
+                continue;
+            }
+            // Read past the caller's row-level security: the caller cannot see these rows.
+            match &target {
+                Target::Path(false, path) => {
+                    refused = sqlx::query_scalar::<_, bool>(&format!(
+                        "SELECT {RUNS_AS_OTHER} FROM script WHERE workspace_id = $1 AND path = $2
+                         AND NOT deleted ORDER BY created_at DESC LIMIT 1"
+                    ))
+                    .bind(w_id)
+                    .bind(path)
+                    .bind(&me)
+                    .bind(&authed.email)
+                    .fetch_optional(db)
+                    .await?
+                    .unwrap_or(false);
+                }
+                Target::Pinned(_, hash) => {
+                    refused = sqlx::query_scalar::<_, bool>(&format!(
+                        "SELECT {RUNS_AS_OTHER} FROM script WHERE workspace_id = $1 AND hash = $2"
+                    ))
+                    .bind(w_id)
+                    .bind(hash)
+                    .bind(&me)
+                    .bind(&authed.email)
+                    .fetch_optional(db)
+                    .await?
+                    .unwrap_or(false);
+                }
+                Target::Path(true, path) => {
+                    let row = sqlx::query_as::<
+                        _,
+                        (
+                            bool,
+                            Option<sqlx::types::Json<Box<serde_json::value::RawValue>>>,
+                        ),
+                    >(&format!(
+                        "SELECT {RUNS_AS_OTHER}, flow_version.value FROM flow
+                         LEFT JOIN flow_version
+                           ON flow_version.id = flow.versions[array_upper(flow.versions, 1)]
+                         WHERE flow.workspace_id = $1 AND flow.path = $2"
+                    ))
+                    .bind(w_id)
+                    .bind(path)
+                    .bind(&me)
+                    .bind(&authed.email)
+                    .fetch_optional(db)
+                    .await?;
+                    let Some((runs_as_other, value)) = row else {
+                        continue;
+                    };
+                    refused = runs_as_other;
+                    let steps = value
+                        .and_then(|v| serde_json::from_str::<FlowValue>(v.0.get()).ok())
+                        .and_then(|v| windmill_common::flows::flow_named_runnables(&v).ok());
+                    if let Some(steps) = steps {
+                        queue.extend(
+                            steps
+                                .runnables
+                                .into_iter()
+                                .map(|(is_flow, path)| Target::Path(is_flow, path)),
+                        );
+                        queue.extend(
+                            steps
+                                .pinned_scripts
+                                .into_iter()
+                                .map(|(path, hash)| Target::Pinned(path, hash.0)),
+                        );
+                    }
+                }
+            }
+            if refused {
+                via_step = target != top;
+                break;
+            }
+        }
+        if refused {
+            let (is_flow, path) = match &top {
+                Target::Path(is_flow, path) => (*is_flow, path.as_str()),
+                Target::Pinned(path, _) => (false, path.as_str()),
+            };
+            let named = match &top {
+                Target::Pinned(path, hash) => format!(
+                    "Version {} of script {path}",
+                    windmill_common::scripts::ScriptHash(*hash)
+                ),
+                _ => format!("{} {path}", if is_flow { "Flow" } else { "Script" }),
+            };
+            return Err(Error::PermissionDenied(format!(
+                "{}{named} {} and is not readable by you: ask for read access to it, or have \
+                 someone who can read it make this change",
+                named_at(is_flow, path).unwrap_or_default(),
+                if via_step {
+                    "runs a step as another user"
+                } else {
+                    "runs as another user"
+                }
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a workspace runnable, or a version-pinned script, that the session of `tx` cannot read.
+/// `tx` must have been begun as the caller (`UserDB::begin`): its row-level security is the check.
+///
+/// The worker resolves a step's path with the root DB handle and runs it as that runnable's
+/// `on_behalf_of`, so naming an unreadable path would run code the caller cannot see, as someone
+/// else.
+pub async fn require_runnables_readable(
+    tx: &mut Transaction<'_, Postgres>,
+    w_id: &str,
+    runnables: &[(bool, String)],
+    pinned_scripts: &[(String, windmill_common::scripts::ScriptHash)],
+) -> error::Result<()> {
+    for (is_flow, path) in runnables {
         let readable = if *is_flow {
             sqlx::query_scalar!(
                 "SELECT EXISTS(SELECT 1 FROM flow WHERE workspace_id = $1 AND path = $2)",
@@ -216,7 +487,7 @@ pub async fn authorize_composed_flow(
     }
     // A pinned step is dispatched by its hash alone, ignoring the path beside it, so a readable
     // path paired with another script's hash would still run that other script.
-    for (path, hash) in &refs.pinned_scripts {
+    for (path, hash) in pinned_scripts {
         let exists = sqlx::query_scalar!(
             "SELECT EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND path = $2 AND hash = $3)",
             w_id,

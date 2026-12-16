@@ -68,7 +68,8 @@
 			'manage_schedules',
 			'manage_triggers',
 			'run',
-			'fork'
+			'fork',
+			'fork_data'
 		].filter((k) => c[k] != null)
 		for (const { key } of VISIBILITY_KEYS) {
 			if (c.visibility?.[key] != null) keys.push(`visibility.${key}`)

@@ -101,3 +101,49 @@ async fn resume_signatures_have_their_own_key(db: Pool<Postgres>) -> anyhow::Res
     server.close().await?;
     Ok(())
 }
+
+/// A stale, mistyped or replayed approval link is the caller's error, not the server's.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn rejected_resume_requests_are_client_errors(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace",
+        server.addr.port()
+    );
+    let client = reqwest::Client::new();
+    let send = async |action: &str, job: Uuid, sig: &str| {
+        client
+            .post(format!("{base}/jobs_u/{action}/{job}/1/{sig}"))
+            .query(&[("approver", "bob")])
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+
+    let job = Uuid::new_v4();
+    suspended_flow(&db, job, 0).await?;
+    let wrong = "00".repeat(32);
+    for action in ["resume", "cancel"] {
+        assert_eq!(send(action, job, "not-hex").await, 400, "{action}");
+        assert_eq!(send(action, job, &wrong).await, 401, "{action}");
+    }
+
+    let sig = client
+        .get(format!("{base}/jobs/job_signature/{job}/1?approver=bob"))
+        .bearer_auth("SECRET_TOKEN")
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    assert_eq!(send("resume", job, &sig).await, 201);
+    assert_eq!(send("resume", job, &sig).await, 409);
+    assert_eq!(send("cancel", job, &sig).await, 409);
+
+    server.close().await?;
+    Ok(())
+}

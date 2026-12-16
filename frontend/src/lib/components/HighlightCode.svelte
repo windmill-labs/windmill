@@ -33,10 +33,7 @@
 		highlightLanguage?: LanguageType<string> | undefined
 		lines?: boolean
 		className?: string
-		onApplyCode?: () => void
-		showApplyButton?: boolean
-		applyButtonIcon?: typeof ClipboardCopy
-		/** Keep the copy/apply buttons hidden until the block is hovered, and render them subtly. */
+		/** Keep the copy button hidden until the block is hovered, and render it subtly. */
 		buttonsOnHover?: boolean
 		/** Wrap the code in ScrollableX (native scroll, subtle hover-revealed scrollbar) for horizontal overflow. */
 		customScrollbarX?: boolean
@@ -48,9 +45,6 @@
 		highlightLanguage = undefined,
 		lines = false,
 		className = '',
-		onApplyCode = undefined,
-		showApplyButton = false,
-		applyButtonIcon = undefined,
 		buttonsOnHover = false,
 		customScrollbarX = false
 	}: Props = $props()
@@ -142,19 +136,6 @@
 			startIcon={{ icon: ClipboardCopy }}
 			iconOnly
 			title="Copy to clipboard"
-		/>
-	{/if}
-	{#if showApplyButton}
-		<Button
-			wrapperClasses="absolute top-2 right-10 z-20 {hoverButtonClasses}"
-			onclick={onApplyCode}
-			color="light"
-			size="xs2"
-			startIcon={{
-				icon: applyButtonIcon
-			}}
-			iconOnly
-			title="Apply code"
 		/>
 	{/if}
 	{#if customScrollbarX}

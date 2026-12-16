@@ -146,18 +146,16 @@ async fn post_decision<T: Serialize>(
 
     let status = response.status();
     if !status.is_success() {
-        let body = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "<failed to read body>".to_string());
+        let body = crate::retry::read_error_body(response).await;
         return Err(Error::ExecutionErr(format!(
             "{vendor} error calling {endpoint}: {status} - {body}"
         )));
     }
 
-    response
-        .text()
+    let body = crate::retry::read_body_capped(response, crate::retry::MAX_RESPONSE_BODY_BYTES)
         .await
+        .map_err(|e| Error::ExecutionErr(format!("Failed to read the {vendor} response: {e}")))?;
+    String::from_utf8(body.to_vec())
         .map_err(|e| Error::ExecutionErr(format!("Failed to read the {vendor} response: {e}")))
 }
 

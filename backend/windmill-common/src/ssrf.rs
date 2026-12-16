@@ -214,6 +214,11 @@ fn allow_private_webhook_urls() -> bool {
         .is_some_and(|v| v == "true" || v == "1")
 }
 
+/// Whether the instance opted into git remotes on the local network or disk.
+pub fn local_git_remotes_allowed() -> bool {
+    allow_local_git_remotes()
+}
+
 fn allow_local_git_remotes() -> bool {
     std::env::var(ALLOW_LOCAL_GIT_REMOTES_ENV)
         .ok()

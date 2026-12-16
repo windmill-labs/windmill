@@ -78,6 +78,7 @@ export const AUDIT_OPERATIONS: string[] = [
 	'jobs.cancel',
 	'jobs.cancel_persistent',
 	'jobs.delete',
+	'jobs.dynamic_select_approve',
 	'jobs.force_cancel',
 	'jobs.resolve',
 	'jobs.run.ai_agent',

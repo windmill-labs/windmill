@@ -1,11 +1,11 @@
 <script lang="ts">
-	import { storeLocalSetting } from '$lib/utils'
 	import Button from '../common/button/Button.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import {
 		DEFAULT_AI_FIX_REQUEST,
 		getUserCustomPrompts,
 		setUserAiFixRequest,
+		setUserCustomPrompts,
 		userAiFixRequest
 	} from '$lib/aiStore'
 	import { get } from 'svelte/store'
@@ -18,8 +18,6 @@
 	const operatingUser = useOperatingUser()
 	const actingUser = $derived(operatingUser.current)
 
-	const USER_CUSTOM_PROMPTS_KEY = 'userCustomAIPrompts'
-
 	const userCustomPrompts = getUserCustomPrompts()
 
 	let initialPrompts = $state({ ...userCustomPrompts })
@@ -29,7 +27,10 @@
 	let modalOpen = $state(false)
 
 	function save() {
-		storeLocalSetting(USER_CUSTOM_PROMPTS_KEY, JSON.stringify(customPrompts))
+		if (!setUserCustomPrompts($state.snapshot(customPrompts))) {
+			sendUserToast('Could not save: your account is still loading', true)
+			return
+		}
 		initialPrompts = { ...customPrompts }
 		setUserAiFixRequest(fixRequest)
 		fixRequest = fixRequest.trim()

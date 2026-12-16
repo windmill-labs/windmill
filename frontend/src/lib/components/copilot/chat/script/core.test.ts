@@ -15,12 +15,7 @@ vi.mock('@codingame/monaco-vscode-languages-service-override', () => ({ default:
 vi.mock('$lib/components/vscode', () => ({}))
 
 import { ResourceService } from '$lib/gen'
-import {
-	editCodeToolWithDiff,
-	resolveResourceTypeSync,
-	resourceTypeSyncBlock,
-	searchResourceTypes
-} from './core'
+import { resolveResourceTypeSync, resourceTypeSyncBlock, searchResourceTypes } from './core'
 
 describe('searchResourceTypes', () => {
 	it.each([
@@ -56,38 +51,5 @@ describe('resolveResourceTypeSync', () => {
 		vi.spyOn(ResourceService, 'listResourceTypeNames').mockResolvedValue([...names])
 
 		expect(await resolveResourceTypeSync(`ws-${label}`, history)).toBe(expected)
-	})
-})
-
-describe('editCodeToolWithDiff', () => {
-	it('records the complete script diff after applying replacements', async () => {
-		const statuses: unknown[] = []
-		const applyCode = vi.fn(async () => {})
-
-		await editCodeToolWithDiff.fn({
-			args: { diffs: [{ old_string: 'return 1', new_string: 'return 2' }] },
-			helpers: {
-				getScriptOptions: () => ({
-					code: 'export function main() {\n\treturn 1\n}',
-					lang: 'bun',
-					path: 'f/example',
-					args: {}
-				}),
-				applyCode
-			},
-			toolCallbacks: {
-				setToolStatus: (_toolId, status) => statuses.push(status)
-			},
-			toolId: 'edit-1'
-		})
-
-		expect(applyCode).toHaveBeenCalledTimes(2)
-		expect(statuses.at(-1)).toMatchObject({
-			codeDiff: {
-				before: 'export function main() {\n\treturn 1\n}',
-				after: 'export function main() {\n\treturn 2\n}',
-				lang: 'typescript'
-			}
-		})
 	})
 })

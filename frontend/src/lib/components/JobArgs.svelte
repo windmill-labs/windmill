@@ -158,7 +158,7 @@ ${Object.entries(displayArgs)
 					{#each Object.entries(displayArgs ?? {}).sort( (a, b) => a?.[0]?.localeCompare(b?.[0]) ) as [arg, value]}
 						<Row>
 							<Cell first>{arg}</Cell>
-							<Cell><ArgInfo {value} /></Cell>
+							<Cell><ArgInfo {value} {workspace} /></Cell>
 						</Row>
 					{/each}
 				{:else if displayArgs && typeof displayArgs !== 'object'}
