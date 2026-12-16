@@ -21,7 +21,7 @@
 		type Retry,
 		type TriggerMode
 	} from '$lib/gen'
-	import { usedTriggerKinds } from '$lib/stores'
+	import { usedTriggerKinds, userWorkspaces } from '$lib/stores'
 	import { capitalize, emptyString, generateRandomString, sendUserToast } from '$lib/utils'
 	import { useEditRights } from '$lib/operatorWriteRights'
 	import Section from '$lib/components/Section.svelte'
@@ -154,10 +154,15 @@
 	// Publishing a static website, or changing the folder it serves, is a workspace admin's
 	// decision; the server refuses it from anyone else.
 	const isWorkspaceAdmin = $derived(!!actingUser?.is_admin || !!actingUser?.is_super_admin)
-	let websitesOnInstanceOrigin = $state<boolean | undefined>(undefined)
+	let instanceServesWebsitesOnOrigin = $state<boolean | undefined>(undefined)
 	SettingService.getGlobal({ key: STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING })
-		.then((v) => (websitesOnInstanceOrigin = v === true))
-		.catch(() => (websitesOnInstanceOrigin = undefined))
+		.then((v) => (instanceServesWebsitesOnOrigin = v === true))
+		.catch(() => (instanceServesWebsitesOnOrigin = undefined))
+	// The server keeps a fork's static websites sandboxed whatever the instance setting says.
+	const inFork = $derived(!!$userWorkspaces.find((w) => w.id === wsId)?.parent_workspace_id)
+	const websitesOnInstanceOrigin = $derived(
+		inFork ? false : instanceServesWebsitesOnOrigin
+	)
 	let workspaceStorage = $state<LargeFileStorage | undefined>(undefined)
 	let workspaceStorageLoadedFor: string | undefined = undefined
 	$effect(() => {
@@ -736,7 +741,12 @@
 										<Alert type="info" size="xs" title="Served in a sandbox">
 											This instance serves static websites in a sandbox: pages load and run their
 											scripts, but cannot use cookies, local storage or the visitor's Windmill
-											session. A superadmin can change this in the instance settings.
+											session.
+											{#if inFork}
+												Static websites in a fork are always served this way.
+											{:else}
+												A superadmin can change this in the instance settings.
+											{/if}
 										</Alert>
 									{:else if websitesOnInstanceOrigin}
 										<Alert type="warning" size="xs" title="Who can change this site">
