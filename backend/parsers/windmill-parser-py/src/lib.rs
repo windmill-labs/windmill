@@ -1497,4 +1497,13 @@ SELECT 1
         assert_eq!(result.args[0].default, Some(json!("red")));
         Ok(())
     }
+
+    // `json_schema.rs` gives this name the AI provider picker's format.
+    #[test]
+    fn test_parse_ai_provider() -> anyhow::Result<()> {
+        let code = "import wmill\n\ndef main(llm: wmill.AiProvider): return\n";
+        let sig = parse_python_signature(code, None, false)?;
+        assert_eq!(sig.args[0].typ, Typ::Resource("AiProvider".to_string()));
+        Ok(())
+    }
 }
