@@ -41,7 +41,7 @@ a restricted role the second column can be narrower.
 		return active ? workspaceAllowedTargets(ws) : []
 	})
 	function targetLabel(key: string): string {
-		return key.startsWith('mcp:') ? `MCP server ${key.slice(4)}` : key.replace(/^web:/, '')
+		return key.startsWith('mcp:') ? `MCP connection ${key.slice(4)}` : key.replace(/^web:/, '')
 	}
 </script>
 
