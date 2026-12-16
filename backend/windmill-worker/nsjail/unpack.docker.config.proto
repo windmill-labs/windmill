@@ -1,0 +1,69 @@
+name: "docker v2 unpack"
+
+mode: ONCE
+hostname: "unpack"
+log_level: ERROR
+time_limit: 900
+
+# A rootfs tar holds files far above nsjail's default RLIMIT_FSIZE.
+disable_rl: true
+
+clone_newnet: true
+clone_newuser: {CLONE_NEWUSER}
+
+skip_setsid: true
+keep_caps: false
+keep_env: false
+
+# uid 0 inside maps to the worker user only: without capabilities in the parent
+# namespace, tar can neither create device nodes nor give files another owner.
+uidmap {
+    inside_id: "0"
+    outside_id: ""
+    count: 1
+}
+gidmap {
+    inside_id: "0"
+    outside_id: ""
+    count: 1
+}
+
+mount {
+    src: "/bin"
+    dst: "/bin"
+    is_bind: true
+}
+mount {
+    src: "/lib"
+    dst: "/lib"
+    is_bind: true
+}
+mount {
+    src: "/lib64"
+    dst: "/lib64"
+    is_bind: true
+    mandatory: false
+}
+mount {
+    src: "/usr"
+    dst: "/usr"
+    is_bind: true
+}
+
+mount {
+    src: {IMAGE_TAR}
+    dst: "/image.tar"
+    is_bind: true
+}
+
+# The only writable path in the jail.
+mount {
+    src: {ROOTFS}
+    dst: "/rootfs"
+    is_bind: true
+    rw: true
+    nodev: true
+    nosuid: true
+}
+
+#{DEV}

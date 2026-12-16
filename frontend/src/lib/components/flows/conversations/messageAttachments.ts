@@ -5,6 +5,7 @@ import {
 	type ContextElement
 } from '$lib/components/copilot/chat/context'
 import type { AttachedImage } from '$lib/components/copilot/chat/imageUtils'
+import { apiPath } from '$lib/apiPathParams'
 
 const IMAGE_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg', '.avif']
 
@@ -23,7 +24,7 @@ function looksLikeImage(attachment: ChatAttachment): boolean {
 function downloadUrl(workspace: string, attachment: ChatAttachment): string {
 	const params = new URLSearchParams({ file_key: attachment.s3 })
 	if (attachment.storage) params.set('storage', attachment.storage)
-	return `/api/w/${workspace}/job_helpers/download_s3_file?${params.toString()}`
+	return apiPath`/api/w/${workspace}/job_helpers/download_s3_file?${params.toString()}`
 }
 
 /** Without a workspace there is no link to build, so an image falls back to a file chip. */

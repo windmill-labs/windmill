@@ -3,20 +3,18 @@
 	import { twMerge } from 'tailwind-merge'
 	import Button from '$lib/components/common/button/Button.svelte'
 	import { X } from 'lucide-svelte'
-	import type { Snippet } from 'svelte'
 
 	interface Props {
 		/** `pending_run` is the odd one: the others report where the arguments in the form came
 		 * from and undo that substitution on reject, while this one reports a chat tool call
 		 * waiting on the form and declines it. */
-		inputSelected: 'history' | 'captures' | 'saved' | 'ai' | 'pending_run' | undefined
+		inputSelected: 'history' | 'captures' | 'saved' | 'pending_run' | undefined
 		labelColor?: string
 		className?: string
-		acceptButton?: Snippet
 		onReject: () => void
 	}
 
-	let { inputSelected, className = '', acceptButton, onReject, labelColor = '' }: Props = $props()
+	let { inputSelected, className = '', onReject, labelColor = '' }: Props = $props()
 </script>
 
 <div class="min-h-[38px]">
@@ -36,14 +34,9 @@
 					? 'historic'
 					: inputSelected === 'captures'
 						? 'captures'
-						: inputSelected === 'ai'
-							? 'AI generated'
-							: 'saved'} input arguments
+						: 'saved'} input arguments
 			{/if}
 		</p>
-		{#if acceptButton}
-			{@render acceptButton()}
-		{/if}
 		<Button
 			unifiedSize="2xs"
 			variant="subtle"

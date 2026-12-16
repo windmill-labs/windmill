@@ -8,68 +8,50 @@ use windmill_common::{
 
 pub async fn update_flow_status_in_progress(
     db: &DB,
-    _w_id: &str,
     flow: Uuid,
     job_in_progress: Uuid,
-) -> error::Result<Step> {
-    let step = get_step_of_flow_status(db, flow).await?;
-    match step {
-        Step::Step { idx: step, .. } => {
-            // Children of a parallel module start concurrently and are tracked in `flow_jobs`, so its
-            // `job` would only hold whichever child started last. Writing it rewrites the parent's
-            // whole flow_status under its row lock once per child, serializing large parallel loops.
-            sqlx::query!(
-                "UPDATE v2_job_status SET
-                    flow_status = jsonb_set(
-                        jsonb_set(flow_status, ARRAY['modules', $3::INTEGER::TEXT, 'job'], to_jsonb($1::UUID::TEXT)),
-                        ARRAY['modules', $3::INTEGER::TEXT, 'type'],
-                        to_jsonb('InProgress'::text)
-                    )
-                WHERE id = $2
-                  AND NOT COALESCE(
-                      flow_status->'modules'->$3::INTEGER @> '{\"type\": \"InProgress\", \"parallel\": true}',
-                      false
-                  )",
-                job_in_progress,
-                flow,
-                step as i32
-            )
-            .execute(db)
-            .await?;
-        }
-        Step::PreprocessorStep => {
-            sqlx::query!(
-                "UPDATE v2_job_status SET
-                    flow_status = jsonb_set(
-                        jsonb_set(flow_status, ARRAY['preprocessor_module', 'job'], to_jsonb($1::UUID::TEXT)),
-                        ARRAY['preprocessor_module', 'type'],
-                        to_jsonb('InProgress'::text)
-                    )
-                WHERE id = $2",
-                job_in_progress,
-                flow
-            )
-            .execute(db)
-            .await?;
-        }
-        Step::FailureStep => {
-            sqlx::query!(
-                "UPDATE v2_job_status SET
-                    flow_status = jsonb_set(
-                        jsonb_set(flow_status, ARRAY['failure_module', 'job'], to_jsonb($1::UUID::TEXT)),
-                        ARRAY['failure_module', 'type'],
-                        to_jsonb('InProgress'::text)
-                    )
-                WHERE id = $2",
-                job_in_progress,
-                flow
-            )
-            .execute(db)
-            .await?;
-        }
-    }
+) -> error::Result<()> {
+    // The CASE classifies the step as `Step::from_i32_and_len` does; keep the two in step.
+    // Children of a parallel module start concurrently and are tracked in `flow_jobs`, so its
+    // `job` would only hold whichever child started last. Writing it rewrites the parent's
+    // whole flow_status under its row lock once per child, serializing large parallel loops.
+    sqlx::query!(
+        "UPDATE v2_job_status SET flow_status = CASE
+            WHEN (flow_status->'step')::integer < 0 THEN
+                jsonb_set(
+                    jsonb_set(flow_status, ARRAY['preprocessor_module', 'job'], to_jsonb($1::UUID::TEXT)),
+                    ARRAY['preprocessor_module', 'type'],
+                    to_jsonb('InProgress'::text)
+                )
+            WHEN (flow_status->'step')::integer < COALESCE(jsonb_array_length(flow_status->'modules'), 0) THEN
+                jsonb_set(
+                    jsonb_set(flow_status, ARRAY['modules', (flow_status->'step')::integer::TEXT, 'job'], to_jsonb($1::UUID::TEXT)),
+                    ARRAY['modules', (flow_status->'step')::integer::TEXT, 'type'],
+                    to_jsonb('InProgress'::text)
+                )
+            ELSE
+                jsonb_set(
+                    jsonb_set(flow_status, ARRAY['failure_module', 'job'], to_jsonb($1::UUID::TEXT)),
+                    ARRAY['failure_module', 'type'],
+                    to_jsonb('InProgress'::text)
+                )
+            END
+        WHERE id = $2
+          AND (flow_status->'step')::integer IS NOT NULL
+          AND NOT (
+              (flow_status->'step')::integer >= 0
+              AND COALESCE(
+                  flow_status->'modules'->(flow_status->'step')::integer @> '{\"type\": \"InProgress\", \"parallel\": true}',
+                  false
+              )
+          )",
+        job_in_progress,
+        flow,
+    )
+    .execute(db)
+    .await?;
 
-    Ok(step)
+    Ok(())
 }
 
 pub async fn update_workflow_as_code_status(
@@ -104,7 +86,6 @@ pub async fn update_workflow_as_code_status(
     Ok(())
 }
 
-// TODO: merge as a CTE
 #[tracing::instrument(level = "trace", skip_all)]
 pub async fn get_step_of_flow_status(db: &DB, id: Uuid) -> error::Result<Step> {
     let r = sqlx::query!(

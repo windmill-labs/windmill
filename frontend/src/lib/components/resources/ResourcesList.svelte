@@ -359,7 +359,12 @@
 	}
 
 	async function loadResources(): Promise<void> {
-		const result = await loadResourceInternal('workspace', undefined, 'cache,state,app_theme')
+		// Agents are listed with the other runnables on the home page.
+		const result = await loadResourceInternal(
+			'workspace',
+			undefined,
+			'cache,state,app_theme,ai_agent'
+		)
 		if (result) resources = result
 	}
 
@@ -807,7 +812,11 @@
 			const openingFor = handledHash
 			try {
 				resourceType = (
-					await ResourceService.getResource({ workspace: $operatingWorkspace!, path })
+					await ResourceService.getResource({
+						workspace: $operatingWorkspace!,
+						path,
+						getDraft: true
+					})
 				).resource_type
 			} catch (err) {
 				if (handledHash !== openingFor) return
@@ -879,9 +888,9 @@
 			>?</span
 		>
 		{#if deleteIsLinked}
-			<Alert type="warning" title="Linked variable">
-				This resource is linked with a variable of the same path. That variable is deleted with it,
-				unless another resource still references it.
+			<Alert type="warning" title="Linked variables">
+				This resource stores its secrets in linked variables. They are deleted with it, unless
+				another resource still references them.
 			</Alert>
 		{/if}
 		<Alert type="info" title="Bypass confirmation">
@@ -1158,8 +1167,6 @@
 						unifiedSize="md"
 						startIcon={{ icon: Plus }}
 						on:click={startNewType}
-						aiId="resources-add-resource-type"
-						aiDescription="Add resource type"
 					>
 						Add resource type
 					</Button>
@@ -1168,8 +1175,6 @@
 						variant="accent"
 						startIcon={{ icon: Boxes }}
 						on:click={() => appConnect?.open?.()}
-						aiId="resources-add-resource"
-						aiDescription="Add resource"
 					>
 						Add resource
 					</Button>
@@ -1285,9 +1290,7 @@
 									? {
 											label: 'Add a resource',
 											icon: Boxes,
-											onClick: () => appConnect?.open?.(),
-											aiId: 'resources-empty-add-resource',
-											aiDescription: 'Add resource'
+											onClick: () => appConnect?.open?.()
 										}
 									: undefined}
 							/>
@@ -1390,8 +1393,8 @@
 																<Link size={16} />
 																{#snippet text()}
 																	<div>
-																		This resource is linked with a variable of the same path. They
-																		are deleted and renamed together.
+																		This resource stores its secrets in linked variables, which are
+																		deleted and renamed with it.
 																	</div>
 																{/snippet}
 															</Popover>
@@ -1503,30 +1506,6 @@
 																	openResourceEditor(path, resource_type)
 																}
 															},
-															// The agent form covers an agent's configuration, not everything a
-															// resource carries: the workspace-specific toggle in particular is
-															// only in the generic editor. JSON rather than that editor's form,
-															// which would render the configuration field by field and write a
-															// default into every one the agent leaves unset. Both write the same
-															// draft row, so this is a second view of the same edits.
-															...(resource_type === 'ai_agent'
-																? [
-																		{
-																			displayName: 'Edit as JSON',
-																			icon: Braces,
-																			disabled: !canWrite || !showCreateButtons,
-																			action: () => {
-																				// The drawer anchors itself in the hash, which the deep-link
-																				// effect would then read and route back to the agent editor.
-																				// Claim it first, as the row's own link does.
-																				handledHash = `#/resource/${path}`
-																				// A host's item tab opens an agent on JSON already.
-																				if (hosted) hosted.openItem(path)
-																				else resourceEditor?.initEdit?.(path, { json: true })
-																			}
-																		}
-																	]
-																: []),
 															...(!ws_specific && isDeployable('resource', path, deployUiSettings)
 																? [
 																		{

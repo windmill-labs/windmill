@@ -29,8 +29,6 @@
 		Trash,
 		Copy
 	} from 'lucide-svelte'
-	import { goto as gotoUrl } from '$app/navigation'
-	import { page } from '$app/state'
 	import type DeployWorkspaceDrawer from '$lib/components/DeployWorkspaceDrawer.svelte'
 	import { copyToClipboard } from '$lib/utils'
 	import AppDeploymentHistory from '$lib/components/apps/editor/AppDeploymentHistory.svelte'
@@ -40,6 +38,8 @@
 	import { editInForkAllowed, editInForkLabel, onEditInForkClick } from '$lib/utils/editInFork'
 	import EditInForkButton from './EditInForkButton.svelte'
 	import { isCloudHosted } from '$lib/cloud'
+	import { appLinkOrigin, secretUrlOf } from '$lib/components/itemSettings/appAccess'
+	import { consentToSeed, seedKey } from '$lib/components/apps/seedConsent'
 
 	interface Props {
 		app: ListableApp & { draft_only?: boolean; canWrite: boolean }
@@ -116,6 +116,7 @@
 		? `/apps${app.raw_app ? '_raw' : ''}/edit/${app.path}`
 		: `/apps${app.raw_app ? '_raw' : ''}/get/${app.path}`}
 	kind="app"
+	icon={app.icon}
 	{keyboardSelected}
 	{marked}
 	path={(app as any).draft_path ?? app.path}
@@ -147,12 +148,16 @@
 	{/snippet}
 	{#snippet actions()}
 		<span class="hidden md:inline-flex">
-			<AskAiRowButton kind="app" path={app.path} summary={app.summary} rawApp={!!app.raw_app} />
+			<AskAiRowButton
+				kind="app"
+				path={app.path}
+				summary={app.summary}
+				rawApp={!!app.raw_app}
+				icon={app.icon}
+			/>
 			{#if showEditButton && app.canWrite}
 				<div>
 					<Button
-						aiId={`edit-app-button-${app.summary?.length > 0 ? app.summary : app.path}`}
-						aiDescription={`Edits the app ${app.summary?.length > 0 ? app.summary : app.path}`}
 						variant="subtle"
 						unifiedSize="sm"
 						startIcon={{ icon: Pen }}
@@ -168,8 +173,6 @@
 		</span>
 		<Dropdown
 			size="sm"
-			aiId={`app-row-dropdown-${app.summary?.length > 0 ? app.summary : app.path}`}
-			aiDescription={`Open dropdown for app ${app.summary?.length > 0 ? app.summary : app.path} options`}
 			items={() => {
 				let { draft_only, canWrite, summary, execution_mode, path } = app
 
@@ -249,11 +252,11 @@
 									workspace: $workspaceStore ?? '',
 									path
 								})
-								let url =
-									page.url.protocol +
-									'//' +
-									`${page.url.hostname}/public/${$workspaceStore}/${secretUrl}`
-								gotoUrl(url)
+								window.location.href = secretUrlOf(
+									$workspaceStore ?? '',
+									secretUrl,
+									appLinkOrigin(true)
+								)
 							},
 							hide: execution_mode != 'anonymous'
 						},
@@ -269,6 +272,7 @@
 							displayName: 'Duplicate/Fork',
 							icon: GitFork,
 							href: `/apps${app.raw_app ? '_raw' : ''}/add?template=${path}`,
+							action: () => consentToSeed(seedKey('template', path, $workspaceStore)),
 							disabled: !showEditButton,
 							hide: !fullApps
 						},

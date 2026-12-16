@@ -16,6 +16,7 @@ export { sendUserToast }
 import type { AnyMeltElement } from '@melt-ui/svelte'
 import type { TriggerKind } from './components/triggers'
 import { stateSnapshot } from './svelte5Utils.svelte'
+import { apiPath } from './apiPathParams'
 
 export namespace OpenApi {
 	export enum OpenApiVersion {
@@ -663,16 +664,18 @@ export namespace DynamicInput {
 		| { source: 'deployed'; path: string; runnable_kind: RunnableKind }
 		| { source: 'inline'; code: string; lang: ScriptLang }
 
-	/** A flow's dropdown options for its editor. An operator may not run request-supplied code, and
-	 * a builder cannot change the stored code, so an operator reads it from the deployed flow. */
+	/** A flow's dropdown options. An operator may not run request-supplied code, and a builder
+	 * cannot change the stored code, so an operator reads it from the deployed flow. A deployed
+	 * flow's page must too: only a deployed helper is confined to the flow's folder, and its code
+	 * is the author's, not the viewer's. */
 	export function flowHelperScript(
 		code: string | undefined,
 		lang: ScriptLang | undefined,
 		deployedPath: string | undefined,
-		operator: boolean | undefined
+		useDeployed: boolean | undefined
 	): HelperScript | undefined {
 		if (!code || !lang) return undefined
-		return operator && deployedPath
+		return useDeployed && deployedPath
 			? { source: 'deployed', path: deployedPath, runnable_kind: 'flow' }
 			: { source: 'inline', code, lang }
 	}
@@ -1943,11 +1946,10 @@ export function parseS3Object(s3Object: S3Object): { s3: string; storage?: strin
 	return { storage: match?.[1] || undefined, s3: match?.[2] ?? '' }
 }
 
-const S3_IMAGE_EXTENSIONS = ['.png', '.jpeg', '.jpg', '.webp']
-
-/** Whether a result's S3 object renders as an image. */
+/** Whether an S3 file renders as an image: the extensions `load_image_preview` serves with an
+ * image type, in any case. */
 export function isS3ImageKey(key: string): boolean {
-	return S3_IMAGE_EXTENSIONS.some((ext) => key.endsWith(ext))
+	return /\.(png|jpe?g|gif|webp)$/i.test(key)
 }
 
 /** The workspace's preview URL for an S3 image a job returned. */
@@ -1955,8 +1957,8 @@ export function s3ImagePreviewUrl(
 	workspace: string,
 	s3object: { s3: string; storage?: string }
 ): string {
-	let url = `/api/w/${workspace}/job_helpers/load_image_preview?file_key=${encodeURIComponent(s3object.s3)}`
-	if (s3object.storage) url += `&storage=${s3object.storage}`
+	let url = apiPath`/api/w/${workspace}/job_helpers/load_image_preview?file_key=${encodeURIComponent(s3object.s3)}`
+	if (s3object.storage) url += `&storage=${encodeURIComponent(s3object.storage)}`
 	return url
 }
 

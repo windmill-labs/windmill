@@ -9,6 +9,7 @@
 use windmill_common::error::{Error, Result};
 
 pub use windmill_common::scopes::{ScopeAction, ScopeDefinition, ScopeDomain};
+use windmill_common::scopes::is_confined;
 
 pub fn check_route_access(
     token_scopes: &[String],
@@ -257,10 +258,9 @@ const CANCEL_PATH_ACTIONS: [&'static str; 4] = [
     "jobs/queue/cancel_selection",
 ];
 
-fn is_cancel_route(method: &str, route_path: &str) -> bool {
-    if !method.eq_ignore_ascii_case("POST") {
-        return false;
-    }
+/// The part of a workspaced route after `/api/w/<workspace>/`. Route classification matches on
+/// this prefix only: object paths are free text and may contain any route's segments.
+fn workspaced_route_suffix(route_path: &str) -> Option<&str> {
     let mut parts = route_path.splitn(5, '/');
     let (Some(""), Some("api"), Some("w"), Some(_), Some(suffix)) = (
         parts.next(),
@@ -269,24 +269,37 @@ fn is_cancel_route(method: &str, route_path: &str) -> bool {
         parts.next(),
         parts.next(),
     ) else {
-        return false;
+        return None;
     };
-    CANCEL_PATH_ACTIONS.iter().any(|p| suffix.starts_with(p))
+    Some(suffix)
 }
+
+fn is_cancel_route(method: &str, route_path: &str) -> bool {
+    method.eq_ignore_ascii_case("POST")
+        && workspaced_route_suffix(route_path)
+            .is_some_and(|suffix| CANCEL_PATH_ACTIONS.iter().any(|p| suffix.starts_with(p)))
+}
+
+/// Routes that change state whatever their method: older clients still send a GET.
+const WRITE_ON_ANY_METHOD: [&'static str; 1] = ["job_helpers/move_s3_file"];
 
 fn map_http_method_to_action(method: &str, route_path: &str) -> ScopeAction {
     if is_cancel_route(method, route_path) {
         return ScopeAction::Cancel;
     }
+    let suffix = workspaced_route_suffix(route_path).unwrap_or_default();
     if RUN_PATH_ACTIONS
         .iter()
-        .any(|run_path| route_path.contains(run_path))
+        .any(|run_path| suffix.starts_with(run_path))
     {
         return ScopeAction::Run;
     }
+    if WRITE_ON_ANY_METHOD.contains(&suffix) {
+        return ScopeAction::Write;
+    }
 
     // Lists a resource's tools; a POST only so that a navigation cannot reach it.
-    if method.eq_ignore_ascii_case("POST") && route_path.contains("/resources/mcp_tools/") {
+    if method.eq_ignore_ascii_case("POST") && suffix.starts_with("resources/mcp_tools/") {
         return ScopeAction::Read;
     }
 
@@ -553,7 +566,7 @@ fn is_version_route(route_path: &str) -> bool {
 
 /// Tokens that stand for an app's viewer, who may be no member of the workspace at all.
 /// They see what a logged-out caller sees on routes outside the app surface.
-fn is_app_surface_token(token_scopes: &[String]) -> bool {
+pub fn is_app_surface_token(token_scopes: &[String]) -> bool {
     let scopes = Some(token_scopes);
     has_app_embed_sentinel(scopes) || has_guest_sentinel(scopes) || has_raw_app_sdk_sentinel(scopes)
 }
@@ -914,11 +927,15 @@ pub fn has_job_cancel_grant(scopes: Option<&[String]>) -> bool {
 
 /// Whether a job of `runnable_path` is inside a [`job_cancel_path_confinement`] set.
 pub fn cancel_confinement_admits(confinement: &[ScopeDefinition], runnable_path: &str) -> bool {
+    // As in `JobReadConfinement::admits`: a path that is not a scope literal needs a grant
+    // covering every path.
+    let resource = windmill_common::auth::is_scope_literal_path(runnable_path)
+        .then(|| vec![runnable_path.to_string()]);
     let required = ScopeDefinition::new(
         ScopeDomain::Jobs.as_str(),
         ScopeAction::Cancel.as_str(),
         None,
-        Some(vec![runnable_path.to_string()]),
+        resource,
     );
     confinement.iter().any(|scope| scope.includes(&required))
 }
@@ -1200,6 +1217,92 @@ pub fn flow_run_read_route_job(route_path: &str, http_method: &str) -> Option<uu
     uuid::Uuid::parse_str(id).ok()
 }
 
+/// What a job token carrying [`CONFINED_SCOPE`](windmill_common::scopes::CONFINED_SCOPE) may
+/// do in each domain, whatever its other scopes grant. Such a job runs another user's code
+/// with its caller's identity, so it must not leave anything behind that acts as that caller
+/// later, nor reach secrets or data its `extra_scopes` do not gate.
+///
+/// No wildcard arm, on purpose: a new domain does not compile until it is placed here. Before
+/// placing one, answer the questions in `docs/extra-scopes.md`: can a write store the caller's
+/// identity for later (a schedule, trigger, token, deploy or publish), and can a read resolve a
+/// secret or connect to data on the caller's behalf without the variables and resources checks?
+pub fn confined_policy(domain: ScopeDomain) -> ConfinedPolicy {
+    use ConfinedPolicy::*;
+    use ScopeDomain::*;
+    match domain {
+        // The job's runtime: starting jobs (which inherit the scopes), results, its files. Job
+        // reads are not limited to its own tree, so it reads the caller's other runs too.
+        Jobs | JobHelpers => Allow,
+        // The AI proxy resolves an AI resource's `$var:` credentials by RLS alone and sends them
+        // to the resource's `base_url`. MCP runs tools over POST, which this layer cannot read.
+        AI | Mcp => Refuse,
+        Scripts | DataMetrics | Flows | FlowConversations | Apps | Variables | Resources
+        | Schedules | Folders | Users | Groups | Workspaces | HttpTriggers | WebsocketTriggers
+        | KafkaTriggers | NatsTriggers | MqttTriggers | AmqpTriggers | SqsTriggers | GcpTriggers
+        | AzureTriggers | PostgresTriggers | EmailTriggers | NativeTriggers | TriggersHistory
+        | Audit | Settings | Workers | ServiceLogs | Configs | OAuth | AiEvals | SlackAgents
+        | Indexer | Teams | GitSync | Capture | Drafts | Favorites | Inputs | ConcurrencyGroups
+        | Oidc | Openapi | Acls | RawApps | AgentWorkers | Docs => ReadOnly,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfinedPolicy {
+    Allow,
+    ReadOnly,
+    Refuse,
+}
+
+/// The route-layer half of [`ApiAuthed::extra_scopes`](crate::ApiAuthed::extra_scopes): a route
+/// in a domain they name needs one of their entries for that domain, path aside (handlers check
+/// paths, as for `scopes`), and a token carrying
+/// [`CONFINED_SCOPE`](windmill_common::scopes::CONFINED_SCOPE) is held to
+/// [`confined_policy`]. A route whose domain is unknown is read-only to a confined token.
+pub fn check_extra_scopes_for_route(
+    extra_scopes: Option<&[String]>,
+    route_path: &str,
+    http_method: &str,
+) -> Result<()> {
+    let Some(extra_scopes) = extra_scopes else {
+        return Ok(());
+    };
+    let action = map_http_method_to_action(http_method, route_path);
+    let route = extract_domain_from_route(route_path).ok();
+    let refused = || {
+        Err(Error::PermissionDenied(format!(
+            "This job runs another user's code with your identity, so it cannot reach {route_path}"
+        )))
+    };
+    if is_confined(Some(extra_scopes)) {
+        let policy = route
+            .as_ref()
+            .map_or(ConfinedPolicy::ReadOnly, |(d, _, _)| confined_policy(*d));
+        match policy {
+            ConfinedPolicy::Allow => {}
+            ConfinedPolicy::ReadOnly if action != ScopeAction::Write => {}
+            _ => return refused(),
+        }
+    }
+    let Some((domain, kind, suffix)) = route else {
+        return Ok(());
+    };
+    let listed: Vec<ScopeDefinition> = extra_scopes
+        .iter()
+        .filter_map(|s| ScopeDefinition::from_scope_string(s).ok())
+        .filter(|s| ScopeDomain::from_str(&s.domain) == Some(domain))
+        .collect();
+    let granted = listed.is_empty()
+        || listed.iter().any(|s| {
+            scope_grants_access(s, domain, action, kind.as_deref(), suffix.as_deref())
+                .unwrap_or(false)
+        });
+    if granted {
+        Ok(())
+    } else {
+        refused()
+    }
+}
+
 /// Helper function to check if scopes allow access to a route
 pub fn check_scopes_for_route(
     token_scopes: Option<&[String]>,
@@ -1218,6 +1321,68 @@ pub fn check_scopes_for_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_action_is_read_from_the_route_not_the_object_path() {
+        use ScopeAction::*;
+        for (method, path, action) in [
+            ("POST", "/api/w/ws/jobs/run/p/u/a/s", Run),
+            ("GET", "/api/w/ws/jobs/run/p/u/a/s", Run),
+            ("POST", "/api/w/ws/apps_u/execute_component/u/a/app", Run),
+            (
+                "POST",
+                "/api/w/ws/jobs_u/queue/cancel/00000000-0000-0000-0000-000000000000",
+                Cancel,
+            ),
+            ("POST", "/api/w/ws/resources/mcp_tools/u/a/mcp", Read),
+            ("GET", "/api/w/ws/job_helpers/move_s3_file", Write),
+            ("POST", "/api/w/ws/job_helpers/move_s3_file", Write),
+            (
+                "POST",
+                "/api/w/ws/resources/update_value/u/a/resources/mcp_tools/x",
+                Write,
+            ),
+            ("POST", "/api/w/ws/variables/update/u/a/jobs/run/p/v", Write),
+            (
+                "DELETE",
+                "/api/w/ws/variables/delete/u/a/jobs/run/f/v",
+                Write,
+            ),
+            (
+                "POST",
+                "/api/w/ws/apps/update/u/a/apps_u/execute_component/x",
+                Write,
+            ),
+            (
+                "POST",
+                "/api/w/ws/resources/update/u/a/jobs/resume/x",
+                Write,
+            ),
+            (
+                "POST",
+                "/api/w/ws/flows/update/u/a/jobs_u/queue/cancel/x",
+                Write,
+            ),
+            (
+                "POST",
+                "/api/w/ws/scripts/create/u/a/jobs/run/dependencies",
+                Write,
+            ),
+            ("GET", "/api/w/ws/variables/get/u/a/jobs/run/p/v", Read),
+        ] {
+            assert_eq!(
+                map_http_method_to_action(method, path),
+                action,
+                "{method} {path}"
+            );
+        }
+        assert!(check_read_only_for_route(
+            "/api/w/ws/resources/update_value/u/a/resources/mcp_tools/x",
+            "POST"
+        )
+        .is_err());
+        assert!(check_read_only_for_route("/api/w/ws/job_helpers/move_s3_file", "GET").is_err());
+    }
 
     #[test]
     fn provision_routes_match_exactly() {
@@ -2084,6 +2249,15 @@ mod tests {
         assert!(cancel_confinement_admits(&conf, "u/svc/kill_me"));
         assert!(!cancel_confinement_admits(&conf, "f/other/etl"));
         assert!(!cancel_confinement_admits(&conf, "f/served_not/etl"));
+        // A stored path with `*` is a literal, not a pattern over the grant.
+        assert!(!cancel_confinement_admits(&conf, "f/served/*"));
+        assert!(!cancel_confinement_admits(&conf, "*"));
+        let all = job_cancel_path_confinement(Some(&scopes(&["jobs:cancel:*"]))).unwrap();
+        assert!(cancel_confinement_admits(&all, "f/served/*"));
+
+        let conf = job_cancel_path_confinement(Some(&scopes(&["jobs:cancel:f/café/*"]))).unwrap();
+        assert!(cancel_confinement_admits(&conf, "f/café/etl"));
+        assert!(!cancel_confinement_admits(&conf, "f/caféx/etl"));
 
         // A cancel grant that is not path-scoped leaves cancels unconfined.
         for s in [

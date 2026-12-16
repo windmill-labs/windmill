@@ -43,6 +43,12 @@ lazy_static::lazy_static! {
 
 const COMPOSER_LOCK_SPLIT: &str = "\nLOCK\n";
 
+/// Installed `vendor/` trees, keyed by requirements + lock. Only the worker writes here, by
+/// copying a finished install out of its staging dir; no jail mounts the directory writable.
+fn installed_vendor_path(hash: &str) -> String {
+    format!("{}/installed/{hash}", *COMPOSER_CACHE_DIR)
+}
+
 fn ensure_php_tool_installed(tool: &str, path: &str) -> Result<()> {
     // A bare name is resolved through PATH when the process starts, not here.
     let path_ref = Path::new(path);
@@ -61,14 +67,14 @@ fn ensure_php_tool_installed(tool: &str, path: &str) -> Result<()> {
 
 static PHP_PARSER_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-pub(crate) async fn parse_php_signature(
+pub(crate) async fn php_main_signature(
     code: &str,
     main_override: Option<String>,
 ) -> Result<MainArgSignature> {
-    parse_php_signature_with_slot(code, main_override, &PHP_PARSER_SLOT).await
+    php_main_signature_with_slot(code, main_override, &PHP_PARSER_SLOT).await
 }
 
-async fn parse_php_signature_with_slot(
+async fn php_main_signature_with_slot(
     code: &str,
     main_override: Option<String>,
     slot: &'static tokio::sync::Semaphore,
@@ -89,7 +95,11 @@ async fn parse_php_signature_with_slot(
         // Parsing walks the entire AST. Keep its stack off async workers and retain
         // the process-wide CPU limit even if the awaiting job is cancelled.
         let _permit = permit;
-        windmill_parser_php::parse_php_signature(&code, main_override)
+        windmill_parse_helper::php_signature_blocking(
+            &windmill_parse_helper::ParseCtx::NONE,
+            &code,
+            main_override,
+        )
     })
     .await
     .map_err(|e| error::Error::internal_err(format!("PHP signature parsing task failed: {e}")))?
@@ -166,7 +176,7 @@ pub async fn composer_install(
     let vendor_cache_hit = if !*COMPOSER_VENDOR_CACHE_DISABLED {
         if let Some(ref lock_content) = lock {
             let hash = calculate_hash(&format!("{requirements}{lock_content}"));
-            let vendor_cache_path = format!("{}/vendor/{hash}", *COMPOSER_CACHE_DIR);
+            let vendor_cache_path = installed_vendor_path(&hash);
             let remote_path = format!("composer/vendor/{hash}");
 
             let (hit, cache_logs) =
@@ -222,22 +232,34 @@ pub async fn composer_install(
         write_file(&staging.path, "composer.lock", lock)?;
     }
 
+    // COMPOSER_HOME (config.json, auth.json, global plugins) and composer's download cache
+    // are trusted by every later composer run that reads them, so each install gets fresh
+    // ones inside its staging dir and they are discarded with it. Reuse across jobs comes
+    // from the installed vendor/ trees only.
+    let composer_home = staging.entry(".composer-home");
+    let composer_download_cache = staging.entry(".composer-cache");
+    tokio::fs::create_dir(&composer_home).await?;
+    tokio::fs::create_dir(&composer_download_cache).await?;
+    // Operators keep private-repository credentials in `<cache>/composer/auth.json`, which no
+    // job can write. Only that file is carried into the job's home, not a `config.json`
+    // beside it. `COMPOSER_AUTH` works too.
+    if let Ok(auth) = read_regular_file(&format!("{}/auth.json", *COMPOSER_CACHE_DIR)).await {
+        write_file(&composer_home, "auth.json", &auth)?;
+    }
+
     // `composer install` runs the plugin and script code of installed packages, so
-    // when sandboxing is on it is confined under nsjail like the run step. Inside the
-    // jail the environment is cleared down to what composer needs: PATH, COMPOSER_HOME
-    // (pointed at the mounted cache dir), the proxies, the operator-controlled
-    // WHITELIST_ENVS, and every other COMPOSER_* var from the worker env — Windmill has
-    // no managed composer-registry setting, so operators supply private Packagist auth
-    // and composer tuning (COMPOSER_AUTH, COMPOSER_PROCESS_TIMEOUT, …) through those.
-    // COMPOSER_CACHE_DIR is dropped so it can't point composer outside the jail, and a
+    // when sandboxing is on it is confined under nsjail like the run step, with only
+    // the staging dir writable. Inside the jail the environment is cleared down to
+    // what composer needs: PATH, COMPOSER_HOME and COMPOSER_CACHE_DIR (both in the
+    // staging dir), the proxies, the operator-controlled WHITELIST_ENVS, and every
+    // other COMPOSER_* var from the worker env — Windmill has no managed
+    // composer-registry setting, so operators supply private Packagist auth and
+    // composer tuning (COMPOSER_AUTH, COMPOSER_PROCESS_TIMEOUT, …) through those. A
     // custom COMPOSER_CAFILE/COMPOSER_CAPATH is bind-mounted so TLS to private feeds
     // keeps working. COMPOSER_PATH is Windmill-internal. Without sandboxing composer
     // runs directly, with no isolation.
     let composer_args = ["install", "--no-dev", "--no-progress"];
     let child_cmd = if is_sandboxing_enabled() {
-        // The cache dir is bind-mounted into the jail, so it must exist before
-        // nsjail builds the mount tree.
-        std::fs::create_dir_all(&*COMPOSER_CACHE_DIR)?;
         let nsjail_timeout = resolve_nsjail_timeout(conn, w_id, *job_id, None).await;
         // A custom CA bundle/dir lives outside the jail's mounts; bind it in so
         // composer's TLS can read it (mandatory: false → skipped when the path is unset).
@@ -256,7 +278,6 @@ pub async fn composer_install(
             NSJAIL_CONFIG_LOCK_PHP_CONTENT
                 .replace("{TIMEOUT}", &nsjail_timeout)
                 .replace("{STAGING_DIR}", &staging.path)
-                .replace("{COMPOSER_CACHE_DIR}", &*COMPOSER_CACHE_DIR)
                 .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
                 .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
                 .replace("{CA_MOUNT}", &ca_mount)
@@ -294,7 +315,8 @@ pub async fn composer_install(
             .envs(PROXY_ENVS.clone())
             .envs(&*crate::worker::WHITELIST_ENVS)
             .envs(composer_passthrough_envs)
-            .env("COMPOSER_HOME", &*COMPOSER_CACHE_DIR)
+            .env("COMPOSER_HOME", &composer_home)
+            .env("COMPOSER_CACHE_DIR", &composer_download_cache)
             .args(nsjail_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -303,7 +325,8 @@ pub async fn composer_install(
         let mut child_cmd = Command::new(&*COMPOSER_PATH);
         child_cmd
             .current_dir(&staging.path)
-            .env("COMPOSER_HOME", &*COMPOSER_CACHE_DIR)
+            .env("COMPOSER_HOME", &composer_home)
+            .env("COMPOSER_CACHE_DIR", &composer_download_cache)
             .args(composer_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -350,7 +373,7 @@ pub async fn composer_install(
     // Save the freshly installed vendor/ to the cache for future executions.
     if !*COMPOSER_VENDOR_CACHE_DISABLED {
         let hash = calculate_hash(&format!("{requirements}{resolved_lock}"));
-        let vendor_cache_path = format!("{}/vendor/{hash}", *COMPOSER_CACHE_DIR);
+        let vendor_cache_path = installed_vendor_path(&hash);
         if let Err(e) = crate::global_cache::save_cache(
             &vendor_cache_path,
             &format!("composer/vendor/{hash}"),
@@ -490,7 +513,7 @@ pub async fn handle_php_job(
     let main_override = job.script_entrypoint_override.as_deref();
 
     let write_wrapper_f = async {
-        let args = parse_php_signature(inner_content, main_override.map(ToString::to_string))
+        let args = php_main_signature(inner_content, main_override.map(ToString::to_string))
             .await?
             .args;
 
@@ -595,7 +618,6 @@ try {{
             .env_clear()
             .envs(reserved_variables)
             .envs(crate::get_otel_context_envs(&job.id))
-            .env("COMPOSER_HOME", &*COMPOSER_CACHE_DIR)
             .env("BASE_INTERNAL_URL", base_internal_url)
             .args(args)
             .stdout(Stdio::piped())
@@ -626,7 +648,6 @@ try {{
             .envs(envs)
             .envs(reserved_variables)
             .envs(crate::get_otel_context_envs(&job.id))
-            .env("COMPOSER_HOME", &*COMPOSER_CACHE_DIR)
             .env("BASE_INTERNAL_URL", base_internal_url)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -657,7 +678,23 @@ try {{
 
 #[cfg(test)]
 mod tests {
-    use super::parse_php_signature_with_slot;
+    use super::{php_main_signature_with_slot, NSJAIL_CONFIG_LOCK_PHP_CONTENT};
+
+    #[test]
+    fn install_jail_writes_only_to_its_staging_dir() {
+        let writable: Vec<&str> = NSJAIL_CONFIG_LOCK_PHP_CONTENT
+            .split("mount {")
+            .skip(1)
+            .filter_map(|m| m.split("\n}").next())
+            .filter(|m| m.lines().any(|l| l.trim() == "rw: true"))
+            .filter_map(|m| {
+                m.lines()
+                    .find_map(|l| l.trim().strip_prefix("src: "))
+                    .map(|s| s.trim_matches('"'))
+            })
+            .collect();
+        assert_eq!(writable, ["/dev/null", "{STAGING_DIR}"]);
+    }
 
     #[test]
     fn cancelled_parse_retains_slot_until_blocking_work_finishes() {
@@ -676,7 +713,7 @@ mod tests {
 
         runtime.block_on(async {
             started_rx.await.unwrap();
-            let parse = tokio::spawn(parse_php_signature_with_slot(
+            let parse = tokio::spawn(php_main_signature_with_slot(
                 "<?php function main() {}",
                 None,
                 &SLOT,

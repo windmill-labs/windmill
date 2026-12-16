@@ -507,7 +507,7 @@
 							value: getHttpRoute(`${triggerKind}/w`, row.path, true, row.workspace_id!)
 						}
 			case 'email':
-				return { label: 'Copy email address', value: emailAddress(row) }
+				return emailDomain ? { label: 'Copy email address', value: emailAddress(row) } : undefined
 			default:
 				return undefined
 		}
@@ -518,7 +518,7 @@
 			row.local_part,
 			row.workspaced_local_part ?? false,
 			row.workspace_id!,
-			emailDomain ?? ''
+			emailDomain
 		)
 	}
 
@@ -1060,9 +1060,7 @@
 								icon: Plus,
 								onClick: () => editor?.openNew(false),
 								disabled: !!$triggerLock,
-								title: $triggerLock,
-								aiId: config.empty.aiId,
-								aiDescription: config.empty.aiDescription
+								title: $triggerLock
 							}
 						: undefined}
 				/>

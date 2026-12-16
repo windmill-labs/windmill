@@ -20,10 +20,9 @@ export interface EvalRunnerOptions {
   // the last one is dismissed. Unset, the run cannot be asked anything.
   userAnswers?: string[];
   model?: string;
-  workspace?: string;
+  /** The workspace the model proxy runs in, which must already exist. */
+  workspace: string;
   provider?: AIProvider;
-  caseId?: string;
-  attempt?: number;
 }
 
 export interface RawEvalResult<TOutput> {

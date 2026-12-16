@@ -550,15 +550,28 @@ async fn set_autoscaling_recording(
 }
 
 #[cfg(all(feature = "enterprise", feature = "private"))]
+#[derive(Deserialize)]
+struct KubernetesHealthcheckQuery {
+    worker_group: Option<String>,
+    #[serde(flatten)]
+    target: windmill_autoscaling::autoscaling_ee::KubernetesTarget,
+}
+
+#[cfg(all(feature = "enterprise", feature = "private"))]
 async fn native_kubernetes_autoscaling_healthcheck(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
+    Query(query): Query<KubernetesHealthcheckQuery>,
 ) -> Result<(), windmill_autoscaling::kubernetes_integration_ee::KubeError> {
     require_devops_role(&db, &authed).await.map_err(|e| {
         windmill_autoscaling::kubernetes_integration_ee::KubeError::Other(e.to_string())
     })?;
 
-    windmill_autoscaling::kubernetes_integration_ee::kubernetes_healthcheck().await
+    windmill_autoscaling::kubernetes_integration_ee::kubernetes_healthcheck(
+        query.worker_group.as_deref(),
+        &query.target,
+    )
+    .await
 }
 
 #[cfg(not(all(feature = "enterprise", feature = "private")))]

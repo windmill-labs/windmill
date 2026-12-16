@@ -189,20 +189,23 @@ fn build_materialized_query(
         sync_prepass: None,
     };
 
-    // `{partition}` → escaped SQL literal substitution, applied to the managed
-    // SELECT, its setup, and any custom-test body so a partitioned test can
-    // filter by the active slice. Always a complete `'…'` literal (with `'`
-    // doubled) whether or not the author quoted it, so a run caller can't break
-    // out and alter statement boundaries. The pre-quoted `'{partition}'` form is
-    // matched first so it doesn't become `''…''`. No-op when unpartitioned.
+    // `{partition}` → the partition value as SQL literal text, applied to the
+    // managed SELECT, its setup, and any custom-test body so a partitioned test
+    // can filter by the active slice. A bare token becomes a complete `'…'`
+    // literal; a token inside a string, quoted identifier or dollar-quoted
+    // string becomes text escaped for it (`'{partition}'` included), so the value
+    // never alters statement boundaries. No-op when unpartitioned.
     let lit = format!("'{}'", partition.replace('\'', "''"));
-    let substitute = |s: &str| -> String {
+    let substitute = |s: &str| -> Result<String> {
         if !partitioned {
-            return s.to_string();
+            return Ok(s.to_string());
         }
-        let tok = windmill_common::assets::PARTITION_TOKEN;
-        let quoted_tok = format!("'{tok}'");
-        s.replace(&quoted_tok, &lit).replace(tok, &lit)
+        windmill_parser::sql_materialize::substitute_literal(
+            s,
+            windmill_common::assets::PARTITION_TOKEN,
+            &partition,
+        )
+        .map_err(|e| Error::ExecutionErr(format!("partition: {e}")))
     };
 
     if m.manual {
@@ -226,9 +229,9 @@ fn build_materialized_query(
         )));
     }
     let mut plan = classify_wrap_or_err(query)?;
-    plan.output = substitute(&plan.output);
+    plan.output = substitute(&plan.output)?;
     for s in plan.setup.iter_mut() {
-        *s = substitute(s);
+        *s = substitute(s)?;
     }
     // Prepend the `wm_partition(ts)` helper macro for a time-partitioned
     // materialize so the SELECT can filter to the active slice with
@@ -285,7 +288,7 @@ fn build_materialized_query(
                     ))
                 })?;
                 resolved
-                    .push(DataTestResolved::Custom { path: path.clone(), body: substitute(raw) });
+                    .push(DataTestResolved::Custom { path: path.clone(), body: substitute(raw)? });
             }
             other => resolved.push(DataTestResolved::BuiltIn(other.clone())),
         }
@@ -2727,6 +2730,8 @@ async fn transform_attach_datatable(
                         job.viewer_data_access.unwrap_or(false),
                         job.permissioned_as_end_user_email.as_deref(),
                     ),
+                    job_id: job.id,
+                    confined: job.confined,
                 },
             )
             .await?
@@ -2846,32 +2851,46 @@ async fn transform_s3_uris(query: &str) -> Result<String> {
     Ok(transformed_query.unwrap_or(query.to_string()))
 }
 
-// BigQuery extension requires a json file as credentials
-// The file path is set as an env var by do_duckdb
-// It is created by transform_attach_db_resource_query (when bigquery is detected)
-// and deleted by do_duckdb after the query is executed.
+// The BigQuery extension reads its credentials from the json file named by
+// GOOGLE_APPLICATION_CREDENTIALS. The job's file is written while a
+// `TYPE bigquery` ATTACH is in use and deleted once the query is done; the
+// runner is given that file only, never the worker's own variable of the same
+// name.
 //
 // This relies on the fact that DuckDB does not run in native worker, so
 // a worker will only run a single job at a time.
+static JOB_BIGQUERY_CREDENTIALS: Mutex<Option<String>> = Mutex::new(None);
+
+pub(crate) fn job_bigquery_credentials_path() -> Option<String> {
+    JOB_BIGQUERY_CREDENTIALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 pub struct UseBigQueryCredentialsFile {
     path: String,
 }
 impl UseBigQueryCredentialsFile {
     fn new(job_id: Uuid, bigquery_resource: &str) -> Result<Self> {
         let path = format!("/tmp/service-account-credentials-{}.json", job_id);
-        unsafe {
-            env::set_var("GOOGLE_APPLICATION_CREDENTIALS", &path);
-        }
         std::fs::write(&path, bigquery_resource)
             .map_err(|e| Error::ExecutionErr(format!("Failed to write BigQuery creds: {e}")))?;
+        *JOB_BIGQUERY_CREDENTIALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
         Ok(Self { path })
     }
 }
 impl Drop for UseBigQueryCredentialsFile {
     fn drop(&mut self) {
-        unsafe {
-            env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
+        let mut current = JOB_BIGQUERY_CREDENTIALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if current.as_deref() == Some(self.path.as_str()) {
+            *current = None;
         }
+        drop(current);
         if matches!(std::fs::exists(&self.path), Ok(true)) {
             let _ = std::fs::remove_file(&self.path);
         }

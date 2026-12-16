@@ -2939,6 +2939,90 @@ fn start_interactive_worker_shell(
     })
 }
 
+/// The host directory a `same_worker` step's jail binds as its shared directory. nsjail
+/// resolves a linked mount source on the host, so the source is taken only as one of the
+/// shapes the worker creates: a real `{job_dir}{folder}/shared` directory, or a link from it
+/// to the parent flow's `{worker_dir}/{parent}/shared`. A step nested in a branch, loop or
+/// subflow has a flow as parent whose own `shared` is in turn such a link, so the chain is
+/// followed through links whose target is exactly `{worker_dir}/<uuid>/shared`, up to
+/// [`MAX_SHARED_DIR_LINK_HOPS`], and the real directory it ends on is the source.
+fn shared_dir_mount_source(
+    job_dir: &str,
+    folder: &str,
+    worker_dir: &str,
+    parent_job: Option<Uuid>,
+) -> error::Result<String> {
+    let path = format!("{job_dir}{folder}/shared");
+    let is_real_dir = |p: &str| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let parents_real = |p: &str| {
+        std::path::Path::new(p)
+            .ancestors()
+            .skip(1)
+            .take_while(|a| a.starts_with(worker_dir) && *a != std::path::Path::new(worker_dir))
+            .all(|a| a.to_str().is_some_and(is_real_dir))
+    };
+    if is_real_dir(&path) && parents_real(&path) {
+        return Ok(path);
+    }
+    if let Some(parent) = parent_job {
+        let parent_shared = format!("{worker_dir}/{parent}/shared");
+        if std::fs::read_link(&path).is_ok_and(|t| t == std::path::Path::new(&parent_shared))
+            && parents_real(&path)
+        {
+            let mut current = parent_shared;
+            for _ in 0..MAX_SHARED_DIR_LINK_HOPS {
+                if !parents_real(&current) {
+                    break;
+                }
+                if is_real_dir(&current) {
+                    return Ok(current);
+                }
+                match std::fs::read_link(&current)
+                    .ok()
+                    .and_then(|t| worker_shared_dir(worker_dir, t.to_str()?))
+                {
+                    Some(next) => current = next,
+                    None => break,
+                }
+            }
+        }
+    }
+    Err(Error::ExecutionErr(format!(
+        "{path} is not a shared directory created by the worker"
+    )))
+}
+
+/// Flows nest a few levels deep at most; the bound also ends a cycle of links.
+const MAX_SHARED_DIR_LINK_HOPS: usize = 16;
+
+/// `target` when it is exactly `{worker_dir}/<uuid>/shared`, the path the worker links a
+/// `same_worker` job's shared directory to.
+fn worker_shared_dir(worker_dir: &str, target: &str) -> Option<String> {
+    let id = target
+        .strip_prefix(worker_dir)?
+        .strip_prefix('/')?
+        .strip_suffix("/shared")?;
+    let canonical = Uuid::parse_str(id).ok()?.to_string();
+    (canonical == id).then(|| format!("{worker_dir}/{canonical}/shared"))
+}
+
+/// The empty user-level git configuration file of a git sync job, created in its job
+/// directory. A device such as `/dev/null` would be replaced by the file an older script's
+/// `git config --global` writes when the job runs as root.
+async fn git_sync_job_global_config(job_dir: &str) -> error::Result<String> {
+    let path = windmill_common::git_sync_oss::git_sync_job_global_config(job_dir);
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(&path).await.map_err(|e| {
+        Error::internal_err(format!(
+            "Could not create the git configuration file {path}: {e}"
+        ))
+    })?;
+    Ok(path)
+}
+
 pub async fn create_job_dir(worker_directory: &str, job_id: impl Display) -> String {
     let job_dir_path = format!("{}/{}", worker_directory, job_id);
 
@@ -4118,8 +4202,16 @@ pub async fn run_worker(
                     // A dedicated worker or flow runner shares its process between jobs, so a job
                     // with a restricted token runs here, in its own, whichever tag brought it.
                     let restricted = job.job_token_scopes.is_some();
+                    // A dedicated Deno subprocess does not start where Deno is refused, so such a
+                    // job runs here and fails with the reason instead of waiting on it.
+                    let deno_refused = job.script_lang == Some(ScriptLang::Deno)
+                        && windmill_common::worker::check_deno_enabled(&job.workspace_id).is_err();
 
-                    if !dedicated_workers.is_empty() && !fails_before_running && !restricted {
+                    if !dedicated_workers.is_empty()
+                        && !fails_before_running
+                        && !restricted
+                        && !deno_refused
+                    {
                         let dedicated_worker_tx = job
                             .runnable_path
                             .as_ref()
@@ -4187,8 +4279,8 @@ pub async fn run_worker(
                         NextJob::Http(_) => None,
                     };
 
-                    if let Some(flow_runners) =
-                        flow_runners.filter(|_| !fails_before_running && !restricted)
+                    if let Some(flow_runners) = flow_runners
+                        .filter(|_| !fails_before_running && !restricted && !deno_refused)
                     {
                         if let Some(flow_runner_tx) = flow_runners.for_job(&job) {
                             tracing::info!(
@@ -5147,7 +5239,99 @@ impl Drop for RunningJobMasks {
     }
 }
 
+/// Message of a caught panic payload.
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_string())
+}
+
+/// Runs one job. A panic while handling it is returned as the job's error, so the caller
+/// fails that job and the worker task keeps pulling: a panic escaping a worker task ends the
+/// whole process, and the job would then be restarted as a zombie and panic again.
 pub async fn handle_queued_job(
+    job: Arc<MiniPulledJob>,
+    raw_code: Option<String>,
+    raw_lock: Option<String>,
+    raw_flow: Option<Json<Box<RawValue>>>,
+    parent_runnable_path: Option<String>,
+    conn: &Connection,
+    client: &AuthedClient,
+    hostname: &str,
+    worker_name: &str,
+    worker_dir: &str,
+    job_dir: &str,
+    same_worker_tx: Option<SameWorkerSender>,
+    base_internal_url: &str,
+    job_completed_tx: JobCompletedSender,
+    occupancy_metrics: &mut OccupancyMetrics,
+    killpill_rx: &mut tokio::sync::broadcast::Receiver<()>,
+    precomputed_agent_info: Option<PrecomputedAgentInfo>,
+    flow_runners: Option<Arc<FlowRunners>>,
+    #[cfg(feature = "benchmark")] bench: &mut BenchmarkIter,
+) -> windmill_common::error::Result<JobOutcome> {
+    let job_id = job.id;
+    let fut = Box::pin(handle_queued_job_inner(
+        job,
+        raw_code,
+        raw_lock,
+        raw_flow,
+        parent_runnable_path,
+        conn,
+        client,
+        hostname,
+        worker_name,
+        worker_dir,
+        job_dir,
+        same_worker_tx,
+        base_internal_url,
+        job_completed_tx,
+        occupancy_metrics,
+        killpill_rx,
+        precomputed_agent_info,
+        flow_runners,
+        #[cfg(feature = "benchmark")]
+        bench,
+    ));
+    catch_job_panic(job_id, fut).await
+}
+
+async fn catch_job_panic<T>(
+    job_id: Uuid,
+    fut: impl std::future::Future<Output = windmill_common::error::Result<T>>,
+) -> windmill_common::error::Result<T> {
+    use futures::FutureExt;
+    match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+        Ok(result) => result,
+        Err(payload) => {
+            let msg = panic_message(payload.as_ref());
+            tracing::error!(job_id = %job_id, "worker panicked while handling job {job_id}: {msg}");
+            Err(Error::InternalErr(format!(
+                "The worker hit an internal error while handling this job: {msg}"
+            )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod job_panic_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panicking_job_is_its_own_error() {
+        let id = Uuid::new_v4();
+        let failed = catch_job_panic::<()>(id, async { panic!("index out of range") }).await;
+        match failed {
+            Err(Error::InternalErr(msg)) => assert!(msg.contains("index out of range"), "{msg}"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(catch_job_panic(id, async { Ok(7) }).await.unwrap(), 7);
+    }
+}
+
+async fn handle_queued_job_inner(
     job: Arc<MiniPulledJob>,
     raw_code: Option<String>,
     raw_lock: Option<String>,
@@ -5303,14 +5487,10 @@ pub async fn handle_queued_job(
 
     if let Some(db) = conn.as_sql() {
         if let Some(cached_res_path) = cached_res_path.as_ref() {
-            let cached_result_maybe = get_cached_resource_value_if_valid(
-                db,
-                &client,
-                &job.workspace_id,
-                &cached_res_path,
-            )
-            .warn_after_seconds(5)
-            .await;
+            let cached_result_maybe =
+                get_cached_resource_value_if_valid(db, &job.workspace_id, &cached_res_path)
+                    .warn_after_seconds(5)
+                    .await;
             if let Some(result) = cached_result_maybe {
                 {
                     let logs = "Job skipped because args & path found in cache and not expired"
@@ -5378,6 +5558,7 @@ pub async fn handle_queued_job(
                 // A freshly pulled flow job is being executed by a live worker; the prior
                 // step (if any) completed normally.
                 StepFailureKind::Normal,
+                None,
             ))
             .warn_after_seconds(10)
             .await?;
@@ -5901,6 +6082,58 @@ async fn try_validate_schema(
     Ok(())
 }
 
+const MAX_PARTITION_VALUE_LEN_ENV: &str = "PARTITION_MAX_VALUE_BYTES";
+
+lazy_static::lazy_static! {
+    /// The default fits an object key (1024 bytes), the longest value a dynamic key
+    /// commonly carries.
+    static ref MAX_PARTITION_VALUE_LEN: usize = std::env::var(MAX_PARTITION_VALUE_LEN_ENV)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1024);
+}
+
+/// A partition value names a slice in SQL, storage paths and run records: bounded,
+/// and a single line. Dynamic keys are free-form payload values (ids, timestamps),
+/// so nothing narrower is required.
+fn check_partition_value(value: &str) -> error::Result<()> {
+    let limit = *MAX_PARTITION_VALUE_LEN;
+    if value.len() > limit {
+        return Err(Error::ExecutionErr(format!(
+            "partition: the value is {} bytes, more than the {limit} allowed. The limit is set \
+             by the environment variable {MAX_PARTITION_VALUE_LEN_ENV} on workers.",
+            value.len()
+        )));
+    }
+    if let Some(c) = value.chars().find(|c| c.is_control()) {
+        return Err(Error::ExecutionErr(format!(
+            "partition: the value contains the control character {c:?}; a partition value \
+             must be a single line of text"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod partition_value_tests {
+    use super::check_partition_value;
+
+    #[test]
+    fn single_line_values_up_to_the_limit_are_accepted() {
+        for v in [
+            "2026-12-01",
+            "2026-12-01T10:00:00Z",
+            "o'brien \"x\" $$ -- /* ; é 日本 🙂",
+            "bucket/some dir/file name.parquet",
+            &"k".repeat(1024),
+        ] {
+            assert!(check_partition_value(v).is_ok(), "{v}");
+        }
+        assert!(check_partition_value(&"k".repeat(1025)).is_err());
+        assert!(check_partition_value("a\nb").is_err());
+    }
+}
+
 /// Pipeline partition resolution at execution time. The script content is
 /// already loaded for this job, so parsing the `// partitioned` annotation
 /// here is free (no extra fetch / no DB column). The concrete partition
@@ -5931,26 +6164,31 @@ async fn resolve_partition_for_job(
     // for both `in_pipeline` (→ WM_PIPELINE env, read by the wmll.ducklake SDK to
     // record state) and `partition` resolution — no second parse downstream. The
     // bool is whether the script is a `// pipeline` member.
-    if !matches!(job.kind, JobKind::Script)
-        || !(code.contains("pipeline") || code.contains("partitioned"))
-    {
+    // Other kinds only have a `partition` arg to check.
+    let is_script = matches!(job.kind, JobKind::Script);
+    if !(code.contains("partitioned") || (is_script && code.contains("pipeline"))) {
         return Ok((None, false));
     }
     let ann = windmill_parser::asset_parser::parse_pipeline_annotations(code);
-    let in_pipeline = ann.in_pipeline;
+    let in_pipeline = ann.in_pipeline && is_script;
     let Some(spec) = ann.partition else {
         return Ok((None, in_pipeline));
     };
 
     // Already resolved upstream — explicit run arg, backfill, or
     // cascade-propagated (push_subscriber injects a top-level `partition`).
-    // Run identity is immutable: use it as-is, do not re-resolve.
-    let already_set = job.args.as_ref().is_some_and(|a| {
-        a.0.get(PARTITION_ARG)
-            .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
-            .is_some_and(|s| !s.is_empty())
-    });
-    if already_set {
+    // Run identity is immutable: use it as-is, do not re-resolve. Checked for
+    // every job kind, since a preview of a partitioned script takes it as an arg.
+    let existing = job
+        .args
+        .as_ref()
+        .and_then(|a| a.0.get(PARTITION_ARG))
+        .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
+        .filter(|s| !s.is_empty());
+    if let Some(value) = &existing {
+        check_partition_value(value)?;
+    }
+    if existing.is_some() || !is_script {
         return Ok((None, in_pipeline));
     }
 
@@ -5986,6 +6224,7 @@ async fn resolve_partition_for_job(
         );
         return Ok((None, in_pipeline));
     };
+    check_partition_value(&value)?;
 
     // Persist back so dispatch_asset_triggers (which reads the producer's
     // completed v2_job.args) propagates the same value down the cascade.
@@ -6029,6 +6268,10 @@ async fn handle_code_execution_job(
     precomputed_agent_info: Option<PrecomputedAgentInfo>,
     has_stream: &mut bool,
 ) -> error::Result<Box<RawValue>> {
+    // Before the code is fetched or any file of the script is written.
+    if job.script_lang == Some(ScriptLang::Ansible) {
+        windmill_common::worker::check_ansible_enabled()?;
+    }
     let _custom_timeout = crate::common::RunningJobCustomTimeout::register(job.id, job.timeout);
     let script_hash = || {
         job.runnable_id
@@ -6103,6 +6346,7 @@ async fn handle_code_execution_job(
         JobKind::AppScript => {
             arc_data = Box::pin(cache::app::fetch_script(
                 conn,
+                &job.workspace_id,
                 AppScriptId(script_hash()?.0),
             ))
             .await?;
@@ -6117,6 +6361,24 @@ async fn handle_code_execution_job(
         }
         JobKind::DeploymentCallback => match conn {
             Connection::Sql(db) => {
+                // Checked when queued too, but the script reads the resource itself,
+                // and it can change while the job waits.
+                if let Some(repo) = job
+                    .args
+                    .as_ref()
+                    .and_then(|a| a.get("repo_url_resource_path"))
+                    .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
+                {
+                    windmill_common::git_sync_oss::check_git_sync_repo_resource(
+                        db,
+                        &job.workspace_id,
+                        &repo,
+                        !job.runnable_path.as_deref().is_some_and(
+                            windmill_common::workspaces::git_sync_script_takes_argument_lists,
+                        ),
+                    )
+                    .await?;
+                }
                 let script_path = job
                     .runnable_path
                     .as_ref()
@@ -6355,7 +6617,11 @@ pub async fn write_module_files(
     job_dir: &str,
     modules: &std::collections::HashMap<String, ScriptModule>,
     base_dir: Option<&str>,
+    main_lang: Option<ScriptLang>,
 ) -> error::Result<()> {
+    // Checked again here, not only on save: modules saved before the rule existed, and
+    // preview modules, reach the worker too.
+    windmill_common::scripts::check_module_paths(main_lang, modules)?;
     // base_dir is derived from the runnable path, which on a preview run can
     // carry `..` traversal (it is not the validated module-map key). Reject it
     // before it is used to build any write target, otherwise a module could
@@ -6476,6 +6742,76 @@ mod byte_size_tests {
                 "format_byte_size({bytes}) = {rendered:?}, which names a different limit"
             );
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shared_dir_mount_source_tests {
+    use super::shared_dir_mount_source;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn shared_dir_resolves_only_to_a_worker_created_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worker_dir = tmp.path().to_str().unwrap();
+        let parent = uuid::Uuid::new_v4();
+        let parent_shared = format!("{worker_dir}/{parent}/shared");
+        std::fs::create_dir_all(&parent_shared).unwrap();
+        let elsewhere = format!("{worker_dir}/elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+
+        let own = format!("{worker_dir}/own");
+        std::fs::create_dir_all(format!("{own}/shared")).unwrap();
+        assert_eq!(
+            shared_dir_mount_source(&own, "", worker_dir, None).unwrap(),
+            format!("{own}/shared")
+        );
+
+        let child = format!("{worker_dir}/child");
+        std::fs::create_dir_all(&child).unwrap();
+        symlink(&parent_shared, format!("{child}/shared")).unwrap();
+        assert_eq!(
+            shared_dir_mount_source(&child, "", worker_dir, Some(parent)).unwrap(),
+            parent_shared
+        );
+        assert!(shared_dir_mount_source(&child, "", worker_dir, None).is_err());
+
+        let other = format!("{worker_dir}/other");
+        std::fs::create_dir_all(&other).unwrap();
+        symlink(&elsewhere, format!("{other}/shared")).unwrap();
+        assert!(shared_dir_mount_source(&other, "", worker_dir, Some(parent)).is_err());
+
+        let linked_folder = format!("{worker_dir}/linked");
+        std::fs::create_dir_all(&linked_folder).unwrap();
+        std::fs::create_dir_all(format!("{elsewhere}/shared")).unwrap();
+        symlink(&elsewhere, format!("{linked_folder}/go")).unwrap();
+        assert!(shared_dir_mount_source(&linked_folder, "/go", worker_dir, None).is_err());
+    }
+
+    #[test]
+    fn shared_dir_follows_nested_flow_links_to_the_root_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = tmp.path().to_str().unwrap();
+        let [root, branch, step, a, b] = [(); 5].map(|_| uuid::Uuid::new_v4());
+        let link = |from: uuid::Uuid, to: &str| {
+            std::fs::create_dir_all(format!("{w}/{from}")).unwrap();
+            symlink(to, format!("{w}/{from}/shared")).unwrap();
+        };
+        std::fs::create_dir_all(format!("{w}/{root}/shared")).unwrap();
+        link(branch, &format!("{w}/{root}/shared"));
+        link(step, &format!("{w}/{branch}/shared"));
+        let source = |parent| shared_dir_mount_source(&format!("{w}/{step}"), "", w, Some(parent));
+        assert_eq!(source(branch).unwrap(), format!("{w}/{root}/shared"));
+
+        // a hop outside the worker dir, and a cycle, are refused
+        std::fs::remove_file(format!("{w}/{branch}/shared")).unwrap();
+        link(branch, tmp.path().parent().unwrap().to_str().unwrap());
+        assert!(source(branch).is_err());
+        std::fs::remove_file(format!("{w}/{branch}/shared")).unwrap();
+        link(branch, &format!("{w}/{a}/shared"));
+        link(a, &format!("{w}/{b}/shared"));
+        link(b, &format!("{w}/{a}/shared"));
+        assert!(source(branch).is_err());
     }
 }
 
@@ -6601,22 +6937,46 @@ mod write_module_files_tests {
         let job = tempfile::tempdir().unwrap();
         let job_dir = job.path().to_str().unwrap();
         // Sentinel just outside job_dir that a successful traversal would create.
-        let outside = job.path().parent().unwrap().join("wm_escaped_marker");
+        let outside = job.path().parent().unwrap().join("wm_escaped_marker.py");
 
         let mut modules = HashMap::new();
-        modules.insert(
-            "wm_escaped_marker".to_string(),
-            module("* * * * * root id\n"),
-        );
+        modules.insert("wm_escaped_marker.py".to_string(), module("x = 1\n"));
 
         // base_dir derived from a preview path carrying `..` traversal.
-        let res = write_module_files(job_dir, &modules, Some("u/x/../../../../../..")).await;
+        let res = write_module_files(
+            job_dir,
+            &modules,
+            Some("u/x/../../../../../.."),
+            Some(ScriptLang::Python3),
+        )
+        .await;
         assert!(res.is_err(), "traversal base_dir must be rejected");
         assert!(!outside.exists(), "no file may be written outside job_dir");
     }
 
     #[tokio::test]
-    async fn relpath_traversal_is_skipped() {
+    async fn module_named_like_tool_config_is_refused_and_writes_nothing() {
+        let job = tempfile::tempdir().unwrap();
+        let job_dir = job.path().to_str().unwrap();
+
+        let ts = |c: &str| ScriptModule {
+            content: c.to_string(),
+            language: ScriptLang::Bun,
+            lock: None,
+        };
+        let modules = HashMap::from([
+            ("helper.ts".to_string(), ts("export const a = 1")),
+            ("bunfig.toml".to_string(), ts("preload = [\"./helper.ts\"]")),
+        ]);
+
+        let res = write_module_files(job_dir, &modules, None, Some(ScriptLang::Bun)).await;
+        assert!(res.is_err());
+        assert!(!job.path().join("bunfig.toml").exists());
+        assert!(!job.path().join("helper.ts").exists());
+    }
+
+    #[tokio::test]
+    async fn relpath_traversal_writes_nothing() {
         let job = tempfile::tempdir().unwrap();
         let job_dir = job.path().to_str().unwrap();
         let outside = job.path().parent().unwrap().join("wm_relpath_escape.py");
@@ -6624,7 +6984,8 @@ mod write_module_files_tests {
         let mut modules = HashMap::new();
         modules.insert("../wm_relpath_escape.py".to_string(), module("x = 1"));
 
-        write_module_files(job_dir, &modules, None).await.unwrap();
+        let res = write_module_files(job_dir, &modules, None, Some(ScriptLang::Python3)).await;
+        assert!(res.is_err());
         assert!(!outside.exists());
     }
 
@@ -6636,9 +6997,14 @@ mod write_module_files_tests {
         let mut modules = HashMap::new();
         modules.insert("pkg/sub/mod.py".to_string(), module("VALUE = 42"));
 
-        write_module_files(job_dir, &modules, Some("u/admin"))
-            .await
-            .unwrap();
+        write_module_files(
+            job_dir,
+            &modules,
+            Some("u/admin"),
+            Some(ScriptLang::Python3),
+        )
+        .await
+        .unwrap();
 
         let base = job.path().join("u/admin");
         assert_eq!(
@@ -6728,7 +7094,7 @@ pub async fn run_language_executor(
         };
         #[cfg(not(feature = "python"))]
         let base_dir: Option<String> = None;
-        write_module_files(job_dir, modules, base_dir.as_deref()).await?;
+        write_module_files(job_dir, modules, base_dir.as_deref(), language).await?;
     }
 
     if language == Some(ScriptLang::Postgresql) {
@@ -7021,17 +7387,25 @@ pub async fn run_language_executor(
         job.id
     );
 
+    // Deno is jailed on unix only; elsewhere it reads `./shared` itself.
+    let mounts_shared =
+        job.same_worker && (cfg!(unix) || job.script_lang != Some(ScriptLang::Deno));
     #[allow(unused_mut)]
-    let mut shared_mount = if job.same_worker && job.script_lang != Some(ScriptLang::Deno) {
+    let mut shared_mount = if mounts_shared {
         let folder = if job.script_lang == Some(ScriptLang::Go) {
             "/go"
         } else {
             ""
         };
+        let src = if crate::is_sandboxing_enabled() {
+            shared_dir_mount_source(job_dir, folder, worker_dir, job.parent_job)?
+        } else {
+            format!("{job_dir}{folder}/shared")
+        };
         format!(
             r#"
 mount {{
-    src: "{job_dir}{folder}/shared"
+    src: "{src}"
     dst: "/tmp{folder}/shared"
     is_bind: true
     rw: true
@@ -7051,6 +7425,12 @@ mount {{
     if is_sandboxing_enabled() {
         envs.extend(
             windmill_common::variables::get_cached_workspace_envs(conn, &job.workspace_id).await,
+        );
+    }
+    if windmill_common::git_sync_oss::is_git_sync_job(&job.kind, job.runnable_path.as_deref()) {
+        envs.insert(
+            "GIT_CONFIG_GLOBAL".to_string(),
+            git_sync_job_global_config(job_dir).await?,
         );
     }
     // Signal pipeline context to the script so the wmll.ducklake SDK helpers
@@ -7128,9 +7508,20 @@ mount {{
             }
             interpolated.push(v);
         }
-        if let Err(e) = windmill_worker_volumes::validate_volume_mounts(&interpolated) {
+        if let Err(e) =
+            windmill_worker_volumes::validate_volume_mounts(&interpolated).and_then(|()| {
+                // Without the sandbox a relative target is a link in the job directory, which
+                // always holds a `shared` folder.
+                windmill_worker_volumes::check_shared_folder_targets(
+                    &interpolated,
+                    language,
+                    job.same_worker || !is_sandboxing_enabled(),
+                )
+            })
+        {
             return Err(Error::ExecutionErr(e));
         }
+        windmill_worker_volumes::order_volume_mounts(&mut interpolated, language);
         interpolated
     };
 
@@ -7256,6 +7647,7 @@ mount {{
                 base_internal_url,
                 worker_name,
                 envs,
+                &shared_mount,
                 new_args,
                 occupancy_metrics,
                 has_stream,
@@ -7768,25 +8160,22 @@ pub async fn parse_sig_of_lang(
     language: Option<&ScriptLang>,
     main_override: Option<String>,
 ) -> Result<Option<MainArgSignature>> {
+    let ctx = windmill_parse_helper::ParseCtx::NONE;
     Ok(if let Some(lang) = language {
         match lang {
             ScriptLang::Nativets | ScriptLang::Deno | ScriptLang::Bun | ScriptLang::Bunnative => {
-                Some(windmill_parser_ts::parse_deno_signature(
-                    code,
-                    true,
-                    false,
-                    main_override,
-                )?)
+                Some(
+                    windmill_parse_helper::ts_signature(&ctx, code, true, false, main_override)
+                        .await?,
+                )
             }
             #[cfg(feature = "python")]
-            ScriptLang::Python3 => Some(windmill_parser_py::parse_python_signature(
-                code,
-                main_override,
-                false,
-            )?),
+            ScriptLang::Python3 => {
+                Some(windmill_parse_helper::py_signature(&ctx, code, main_override, false).await?)
+            }
             #[cfg(not(feature = "python"))]
             ScriptLang::Python3 => None,
-            ScriptLang::Go => Some(windmill_parser_go::parse_go_sig(code)?),
+            ScriptLang::Go => Some(windmill_parse_helper::go_signature(&ctx, code).await?),
             ScriptLang::Bash => Some(windmill_parser_bash::parse_bash_sig(code)?),
             ScriptLang::Powershell => Some(windmill_parser_bash::parse_powershell_sig(code)?),
             ScriptLang::Postgresql => Some(windmill_parser_sql::parse_pgsql_sig(code)?),
@@ -7799,36 +8188,46 @@ pub async fn parse_sig_of_lang(
             ScriptLang::OracleDB => Some(windmill_parser_sql::parse_oracledb_sig(code)?),
             #[cfg(feature = "php")]
             ScriptLang::Php => {
-                Some(crate::php_executor::parse_php_signature(code, main_override).await?)
+                Some(crate::php_executor::php_main_signature(code, main_override).await?)
             }
             #[cfg(not(feature = "php"))]
             ScriptLang::Php => None,
             #[cfg(feature = "rust")]
-            ScriptLang::Rust => Some(windmill_parser_rust::parse_rust_signature(code)?),
+            ScriptLang::Rust => Some(windmill_parse_helper::rust_signature(&ctx, code).await?),
             #[cfg(not(feature = "rust"))]
             ScriptLang::Rust => None,
-            ScriptLang::Ansible => Some(windmill_parser_yaml::parse_ansible_sig(code)?),
+            ScriptLang::Ansible => {
+                Some(windmill_parse_helper::ansible_signature(&ctx, code).await?)
+            }
             #[cfg(feature = "csharp")]
-            ScriptLang::CSharp => Some(windmill_parser_csharp::parse_csharp_signature(code)?),
+            ScriptLang::CSharp => Some(
+                windmill_parse_helper::csharp_signature(&ctx, code)
+                    .await?
+                    .main_sig,
+            ),
             #[cfg(not(feature = "csharp"))]
             ScriptLang::CSharp => None,
             #[cfg(feature = "nu")]
-            ScriptLang::Nu => Some(windmill_parser_nu::parse_nu_signature(code)?),
+            ScriptLang::Nu => Some(windmill_parse_helper::nu_signature(&ctx, code).await?),
             #[cfg(not(feature = "nu"))]
             ScriptLang::Nu => None,
             #[cfg(feature = "java")]
-            ScriptLang::Java => Some(windmill_parser_java::parse_java_signature(code)?),
+            ScriptLang::Java => Some(
+                windmill_parse_helper::java_signature(&ctx, code)
+                    .await?
+                    .main_sig,
+            ),
             #[cfg(not(feature = "java"))]
             ScriptLang::Java => None,
             #[cfg(feature = "ruby")]
-            ScriptLang::Ruby => Some(windmill_parser_ruby::parse_ruby_signature(code)?),
+            ScriptLang::Ruby => Some(windmill_parse_helper::ruby_signature(&ctx, code).await?),
             #[cfg(not(feature = "ruby"))]
             ScriptLang::Ruby => None,
             #[cfg(feature = "rlang")]
-            ScriptLang::Rlang => Some(windmill_parser_r::parse_r_signature(code)?),
+            ScriptLang::Rlang => Some(windmill_parse_helper::r_signature(&ctx, code).await?),
             #[cfg(not(feature = "rlang"))]
             ScriptLang::Rlang => None,
-            ScriptLang::Dbt => Some(windmill_parser_yaml::parse_dbt_sig(code)?),
+            ScriptLang::Dbt => Some(windmill_parse_helper::dbt_signature(&ctx, code).await?),
             // for related places search: ADD_NEW_LANG
         }
     } else {
@@ -7885,6 +8284,7 @@ pub fn init_worker_internal_server_inline_utils(
             );
             job.permissioned_as_end_user_email = params.end_user_email;
             job.viewer_data_access = Some(params.viewer_data_access);
+            job.confined = params.confined;
             Box::pin(async move {
                 let mut mem_peak: i32 = -1;
                 let mut canceled_by: Option<CanceledBy> = None;
@@ -7948,6 +8348,7 @@ pub fn init_worker_internal_server_inline_utils(
                     content_info.language,
                 );
                 job.permissioned_as_end_user_email = params.end_user_email;
+                job.confined = params.confined;
                 let mut mem_peak: i32 = -1;
                 let mut canceled_by: Option<CanceledBy> = None;
                 let mut column_order: Option<Vec<String>> = None;

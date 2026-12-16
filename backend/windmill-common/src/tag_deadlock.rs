@@ -150,7 +150,7 @@ async fn deadlock_for_waiting_parent(
 
     let cached = CACHE
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get(&tag)
         .filter(|(at, _)| at.elapsed() < CACHE_TTL)
         .map(|(_, d)| d.clone());
@@ -161,7 +161,7 @@ async fn deadlock_for_waiting_parent(
                 .await?
                 .into_iter()
                 .next();
-            let mut cache = CACHE.lock().unwrap();
+            let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
             cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
             cache.insert(tag, (Instant::now(), d.clone()));
             d

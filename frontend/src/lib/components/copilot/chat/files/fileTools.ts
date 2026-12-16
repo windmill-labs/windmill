@@ -391,7 +391,7 @@ export const showImageTool: SessionTool<{}> = {
 			}
 			const s3 = parsed.s3!
 			if (!isS3ImageKey(s3.s3)) {
-				return `"${s3.s3}" is not an image the viewer can show (png, jpeg or webp).`
+				return `"${s3.s3}" is not an image the viewer can show (png, jpeg, gif or webp).`
 			}
 			openImage(
 				{ kind: 'url', url: s3ImagePreviewUrl(workspace, s3) },

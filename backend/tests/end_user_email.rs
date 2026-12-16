@@ -361,6 +361,7 @@ async fn test_job_token_run_keeps_end_user_email(db: Pool<Postgres>) -> anyhow::
             token_prefix: None,
             mcp_client: None,
             capabilities: Some(windmill_common::roles::RoleCapabilities::FULL),
+            extra_scopes: None,
         },
         "test-workspace",
         3600,
@@ -539,7 +540,10 @@ async fn test_app_viewer_data_access_is_stamped_on_inline_runnables_only(
     .json(&json!({
         "path": app_path,
         "summary": "",
-        "value": { "type": "app", "grid": [], "subgrids": {}, "hiddenInlineScripts": [] },
+        "value": { "type": "app", "grid": [], "subgrids": {}, "hiddenInlineScripts": [{
+            "name": "get_email",
+            "inlineScript": { "language": "bun", "content": GET_EMAIL_CONTENT }
+        }] },
         "policy": {
             "execution_mode": "anonymous",
             "on_behalf_of": null,

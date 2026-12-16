@@ -1600,6 +1600,18 @@ pub async fn add_completed_job<T: Serialize + Send + Sync + ValidableJson>(
             tracing::error!("Error auto-resolving native retry chain {root}: {e:#}");
         }
     }
+    if success
+        && !skipped
+        && !completed_job.is_flow_step()
+        && matches!(completed_job.kind, JobKind::Flow | JobKind::FlowPreview)
+    {
+        if let Err(e) = resolve_restarted_flows_if_succeeded(db, completed_job.id).await {
+            tracing::error!(
+                "Error auto-resolving the flows restarted as {}: {e:#}",
+                completed_job.id
+            );
+        }
+    }
 
     #[cfg(feature = "cloud")]
     apply_completed_job_cloud_usage(db, completed_job, span.last_run_ms);
@@ -1984,7 +1996,12 @@ async fn commit_completed_job<T: Serialize + Send + Sync + ValidableJson>(
                         .await;
                 }
             } else {
-                tracing::error!("Could not apply schedule recovery handler: {}", err);
+                tracing::error!(
+                    "Could not apply the success or recovery handler of schedule {} in {} after job {}: {err}",
+                    schedule.path,
+                    completed_job.workspace_id,
+                    completed_job.id
+                );
             }
         };
     }
@@ -2456,6 +2473,72 @@ async fn restart_job_if_perpetual_inner(
         )
         .await?;
         tx.commit().await?;
+    }
+    Ok(())
+}
+
+const MAX_RESTART_CHAIN: usize = 20;
+
+/// Resolves the failed flow a successful "restart from step" was made from, and the failed
+/// restarts before it: a failed restart can itself be restarted, so the walk follows
+/// `flow_status.restarted_from` back until a run that did not fail. One primary-key lookup per
+/// hop rather than a recursive CTE, whose plan could scan every failure of the instance.
+/// `DO NOTHING` keeps a resolution someone already explained.
+///
+/// It writes through a privileged pool, so it takes only the id of a completed job and reads
+/// everything that decides what to resolve (status, workspace, kind, path) from the database:
+/// any caller may pass any id, and a job that is not a successful top-level flow resolves nothing.
+pub async fn resolve_restarted_flows_if_succeeded(
+    db: &Pool<Postgres>,
+    job_id: Uuid,
+) -> Result<(), Error> {
+    let Some(restart) = sqlx::query!(
+        "SELECT (c.flow_status->'restarted_from'->>'flow_job_id')::uuid AS restarted_from,
+                c.workspace_id, j.kind AS \"kind: JobKind\", j.runnable_path
+            FROM v2_job_completed c
+            JOIN v2_job j ON j.id = c.id
+            WHERE c.id = $1 AND c.status = 'success' AND j.flow_step_id IS NULL
+                AND j.kind IN ('flow', 'flowpreview')",
+        job_id,
+    )
+    .fetch_optional(db)
+    .await?
+    else {
+        return Ok(());
+    };
+    let mut restarted_as = job_id;
+    let mut source = restart.restarted_from;
+    for _ in 0..MAX_RESTART_CHAIN {
+        let Some(id) = source else { break };
+        // Resolution is a top-level triage state, as in `resolve_completed_jobs`. The same kind
+        // and path are what make the success evidence: a flow preview runs whatever definition
+        // its request carried, so it may only resolve other previews of that path.
+        source = sqlx::query_scalar!(
+            "WITH failed AS (
+                SELECT c.id, c.workspace_id,
+                        (c.flow_status->'restarted_from'->>'flow_job_id')::uuid AS restarted_from
+                    FROM v2_job_completed c
+                    JOIN v2_job j ON j.id = c.id
+                    WHERE c.id = $1 AND c.workspace_id = $2 AND c.status = 'failure'
+                        AND j.flow_step_id IS NULL
+                        AND j.kind = $4
+                        AND j.runnable_path IS NOT DISTINCT FROM $5
+            ), resolved AS (
+                INSERT INTO job_resolution (job_id, workspace_id, resolved_by, note, automatic)
+                    SELECT id, workspace_id, NULL, $3, true FROM failed
+                ON CONFLICT (job_id) DO NOTHING
+            )
+            SELECT restarted_from FROM failed",
+            id,
+            &restart.workspace_id,
+            format!("Restarted as {restarted_as}"),
+            restart.kind.clone() as JobKind,
+            restart.runnable_path.as_deref(),
+        )
+        .fetch_optional(db)
+        .await?
+        .flatten();
+        restarted_as = id;
     }
     Ok(())
 }
@@ -3610,6 +3693,29 @@ async fn error_handler_identity(
     Ok((email.to_string(), ERROR_HANDLER_USER_GROUP.to_string()))
 }
 
+/// The `extra_args` a schedule's author wrote for one of its handlers, which runs as `run_as` when
+/// deployed on behalf of someone: see [`crate::schedule::args_readable_by`].
+pub async fn schedule_handler_args(
+    db: &Pool<Postgres>,
+    w_id: &str,
+    schedule_permissioned_as: &str,
+    run_as: Option<&windmill_common::jobs::OnBehalfOf>,
+    args: HashMap<String, Box<RawValue>>,
+) -> windmill_common::error::Result<HashMap<String, Box<RawValue>>> {
+    match run_as {
+        Some(o) if o.permissioned_as != schedule_permissioned_as => {
+            crate::schedule::args_readable_by(
+                &mut *db.acquire().await?,
+                w_id,
+                schedule_permissioned_as,
+                args,
+            )
+            .await
+        }
+        _ => Ok(args),
+    }
+}
+
 pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
     db: &Pool<Postgres>,
     job_id: Uuid,
@@ -3652,7 +3758,12 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
     }
 
     if let Some(args_v) = extra_args {
-        if let Ok(args_m) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(args_v.get()) {
+        if let Ok(mut args_m) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(args_v.get())
+        {
+            if let Some(author) = schedule_permissioned_as {
+                args_m =
+                    schedule_handler_args(db, w_id, author, on_behalf_of.as_ref(), args_m).await?;
+            }
             extra.extend(args_m);
         } else {
             return Err(error::Error::ExecutionErr(
@@ -3961,6 +4072,12 @@ pub struct MiniPulledJob {
     /// `job_perms.viewer_data_access`: `None` where the job was read without it.
     #[serde(default)]
     pub viewer_data_access: Option<bool>,
+    /// An inline run (`run_inline`) started by a job token carrying
+    /// [`CONFINED_SCOPE`](windmill_common::scopes::CONFINED_SCOPE): it has no `job_perms` row
+    /// of its own to read that from. Other jobs leave it false and are read by id.
+    #[sqlx(default)]
+    #[serde(default)]
+    pub confined: bool,
     pub runnable_settings_handle: Option<i64>,
     /// The job's effective token scopes (`job_perms.job_token_scopes`), minted into its token.
     /// No `sqlx(default)`: a query that forgets the column must fail rather than mint an
@@ -4038,6 +4155,7 @@ impl MiniPulledJob {
             visible_to_owner: false,
             permissioned_as_end_user_email: None,
             viewer_data_access: None,
+            confined: false,
             runnable_settings_handle: None,
             concurrent_limit: None,
             concurrency_time_window_s: None,
@@ -4268,9 +4386,8 @@ impl MiniPulledJob {
 
     pub async fn mark_as_started_if_step(&self, db: &DB) -> Result<(), Error> {
         if self.is_flow_step() {
-            let _ = update_flow_status_in_progress(
+            update_flow_status_in_progress(
                 db,
-                &self.workspace_id,
                 self.parent_job
                     .ok_or_else(|| Error::internal_err(format!("expected parent job")))?,
                 self.id,
@@ -4298,6 +4415,9 @@ pub struct PulledJob {
     pub permissioned_as_is_operator: Option<bool>,
     pub permissioned_as_groups: Option<Vec<String>>,
     pub permissioned_as_folders: Option<Vec<serde_json::Value>>,
+    /// `job_perms.extra_scopes`. No `sqlx(default)`, like `job_token_scopes`: a pull query that
+    /// forgets it must fail rather than mint a token without it.
+    pub permissioned_as_extra_scopes: Option<Vec<String>>,
 }
 
 // NOTE:
@@ -4358,6 +4478,7 @@ impl PulledJob {
                 job_token_scopes: self.job.job_token_scopes.clone(),
                 viewer_data_access: self.job.viewer_data_access.unwrap_or(false),
                 mcp_client: self.job.mcp_client.clone(),
+                extra_scopes: self.permissioned_as_extra_scopes,
             }),
             _ => None,
         };
@@ -4466,6 +4587,7 @@ pub async fn get_mini_pulled_job<'c>(
         visible_to_owner,
         NULL as permissioned_as_end_user_email,
         NULL::boolean as viewer_data_access,
+        false as \"confined!\",
         job_perms.job_token_scopes,
         job_perms.mcp_client
         FROM v2_job_queue INNER JOIN v2_job ON v2_job.id = v2_job_queue.id LEFT JOIN v2_job_status ON v2_job_status.id = v2_job_queue.id
@@ -4714,10 +4836,11 @@ impl PulledJobResult {
 
                 // No accumulation on this path: just clean up the batch rows.
                 sqlx::query!(
-                    "DELETE FROM v2_job_debounce_batch WHERE debounce_batch = (
+                    "DELETE FROM v2_job_debounce_batch b WHERE b.debounce_batch = (
                         SELECT debounce_batch FROM v2_job_debounce_batch WHERE id = $1
-                    )",
+                    ) AND EXISTS (SELECT 1 FROM v2_job j WHERE j.id = b.id AND j.workspace_id = $2)",
                     j_id,
+                    &j.workspace_id,
                 )
                 .execute(db)
                 .await?;
@@ -4756,6 +4879,8 @@ impl PulledJobResult {
                         UPDATE v2_job_debounce_batch SET consumed_at = now(), consumed_by = $1
                         WHERE debounce_batch = (SELECT debounce_batch FROM mine)
                           AND consumed_at IS NULL
+                          AND EXISTS (SELECT 1 FROM v2_job j
+                                      WHERE j.id = v2_job_debounce_batch.id AND j.workspace_id = $2)
                         RETURNING id
                     )
                     SELECT
@@ -4765,6 +4890,7 @@ impl PulledJobResult {
                         EXISTS (SELECT 1 FROM claimed WHERE id = $1) AS \"claimed_self!\"
                     ",
                     j_id,
+                    &j.workspace_id,
                 )
                 .fetch_one(&mut *tx)
                 .await?;
@@ -4790,9 +4916,10 @@ impl PulledJobResult {
 
                     let mut accumulated_arg: Vec<Box<RawValue>> = vec![];
                     for str_o in sqlx::query_scalar!(
-                        "SELECT args->>$2 FROM v2_job WHERE id = ANY($1)",
+                        "SELECT args->>$2 FROM v2_job WHERE id = ANY($1) AND workspace_id = $3",
                         &ids,
                         arg_name_to_accumulate,
+                        &j.workspace_id,
                     )
                     .fetch_all(&mut *tx)
                     .await?
@@ -4886,10 +5013,11 @@ impl PulledJobResult {
                 // Debounced but no args to accumulate (plain debounce / dependency job):
                 // consume the batch by removing this job's rows.
                 sqlx::query!(
-                    "DELETE FROM v2_job_debounce_batch WHERE debounce_batch = (
+                    "DELETE FROM v2_job_debounce_batch b WHERE b.debounce_batch = (
                         SELECT debounce_batch FROM v2_job_debounce_batch WHERE id = $1
-                    )",
+                    ) AND EXISTS (SELECT 1 FROM v2_job j WHERE j.id = b.id AND j.workspace_id = $2)",
                     j_id,
+                    &j.workspace_id,
                 )
                 .execute(db)
                 .await?;
@@ -5785,25 +5913,25 @@ pub fn resolve_debounce_key<'b>(
         original_debounce_key
     );
 
-    // If debounce_key is not too long (< 255 chars), keep it as is, otherwise hash it.
-    // On cloud, we prepend "{workspace_id}:" so we must reserve space for that prefix
-    // to avoid exceeding the VARCHAR(255) column limit.
+    scope_debounce_key(workspace_id, original_debounce_key)
+}
+
+/// `debounce_key` holds every workspace's keys in one VARCHAR(255) primary key, so a key
+/// always carries its workspace, whatever the template or its arguments render to. The prefix
+/// is reserved before hashing an over-long key, so the stored key still fits the column.
+pub fn scope_debounce_key(workspace_id: &str, key: String) -> String {
     const MAX_DEBOUNCE_KEY_LENGTH: usize = 255;
 
-    #[cfg(feature = "cloud")]
     let prefix = format!("{workspace_id}:");
-    #[cfg(not(feature = "cloud"))]
-    let prefix = String::new();
+    let max_key_length = MAX_DEBOUNCE_KEY_LENGTH.saturating_sub(prefix.len());
 
-    let max_key_length = MAX_DEBOUNCE_KEY_LENGTH - prefix.len();
-
-    let resolved = if original_debounce_key.len() <= max_key_length {
-        original_debounce_key
+    let key = if key.len() <= max_key_length {
+        key
     } else {
-        let hash = calculate_hash(&original_debounce_key);
+        let hash = calculate_hash(&key);
         tracing::debug!(
             "Debounce key too long ({}), using hash: {}",
-            original_debounce_key.len(),
+            key.len(),
             hash
         );
         if hash.len() > max_key_length {
@@ -5813,8 +5941,7 @@ pub fn resolve_debounce_key<'b>(
         }
     };
 
-    let resolved = format!("{prefix}{resolved}");
-
+    let resolved = format!("{prefix}{key}");
     tracing::debug!("Final debounce key (len={}): {}", resolved.len(), resolved);
     resolved
 }
@@ -5956,12 +6083,13 @@ fn interpolate_args_with(
     workspace_id: &str,
     render: impl Fn(Option<&RawValue>, &str) -> String,
 ) -> String {
-    // Save this value to avoid parsing twice
-    let workspaced = x.as_str().replace("$workspace", workspace_id).to_string();
-    if RE_ARG_TAG.is_match(&workspaced) {
-        let mut interpolated = workspaced.clone();
-        for cap in RE_ARG_TAG.captures_iter(&workspaced) {
-            let arg_name = cap.get(1).unwrap().as_str();
+    // One pass over the template: a rendered value is never scanned again, so a placeholder
+    // inside an argument value, or one formed by the workspace id, stays literal text.
+    RE_KEY_PLACEHOLDER
+        .replace_all(&x, |cap: &regex::Captures| {
+            let Some(arg_name) = cap.get(1).map(|m| m.as_str()) else {
+                return workspace_id.to_string();
+            };
             let (root, rest) = arg_name.split_once('.').unwrap_or((arg_name, ""));
             // `push` strips a caller's `_MODULES` only after a run handler has authorized the
             // tag, so reading it here would let the authorized tag and the queued one differ.
@@ -5972,14 +6100,9 @@ fn interpolate_args_with(
                         .or(args.extra.as_ref().and_then(|x| x.get(root)))
                 })
                 .flatten();
-            let arg_value = render(root_value.map(|x| &**x), rest);
-            interpolated =
-                interpolated.replace(format!("$args[{}]", arg_name).as_str(), &arg_value);
-        }
-        interpolated
-    } else {
-        workspaced
-    }
+            render(root_value.map(|x| &**x), rest)
+        })
+        .into_owned()
 }
 
 /// The queue an explicit `tag` sends a job pushed with `args` to, or `None` when `push` drops the
@@ -6642,6 +6765,8 @@ pub fn empty_result() -> Box<RawValue> {
 
 lazy_static::lazy_static! {
     pub static ref RE_ARG_TAG: Regex = Regex::new(r#"\$args\[((?:\w+\.)*\w+)\]"#).unwrap();
+    static ref RE_KEY_PLACEHOLDER: Regex =
+        Regex::new(r#"\$workspace|\$args\[((?:\w+\.)*\w+)\]"#).unwrap();
     pub static ref RE_FLOW_EXPR_TAG: Regex =
         Regex::new(r#"\$flow_expr\[((?:\w+\.)*\w+)\]"#).unwrap();
 }
@@ -8029,6 +8154,13 @@ async fn push_inner<'c, 'd>(
         },
     };
 
+    if language == Some(ScriptLang::Deno) {
+        windmill_common::worker::check_deno_enabled(workspace_id)?;
+    }
+    if language == Some(ScriptLang::Ansible) {
+        windmill_common::worker::check_ansible_enabled()?;
+    }
+
     // Guard against an already-stored `concurrent_limit <= 0` reaching the queue: it would
     // register a zero-slot concurrency key and permanently block the job. Coerce it to
     // disabled before it is persisted onto the job row / concurrency key here.
@@ -8470,9 +8602,9 @@ async fn push_inner<'c, 'd>(
             INSERT INTO v2_job_runtime (id, ping) VALUES ($1, null)
         ),
         inserted_job_perms AS (
-            INSERT INTO job_perms (job_id, email, username, is_admin, is_operator, folders, groups, workspace_id, end_user_email, job_token_scopes, mcp_client)
-            values ($1, $32, $33, $34, $35, $36, $37, $2, $41, $47, $48)
-            ON CONFLICT (job_id) DO UPDATE SET email = EXCLUDED.email, username = EXCLUDED.username, is_admin = EXCLUDED.is_admin, is_operator = EXCLUDED.is_operator, folders = EXCLUDED.folders, groups = EXCLUDED.groups, workspace_id = EXCLUDED.workspace_id, end_user_email = EXCLUDED.end_user_email, job_token_scopes = EXCLUDED.job_token_scopes, mcp_client = EXCLUDED.mcp_client
+            INSERT INTO job_perms (job_id, email, username, is_admin, is_operator, folders, groups, workspace_id, end_user_email, job_token_scopes, mcp_client, extra_scopes)
+            values ($1, $32, $33, $34, $35, $36, $37, $2, $41, $47, $48, $50)
+            ON CONFLICT (job_id) DO UPDATE SET email = EXCLUDED.email, username = EXCLUDED.username, is_admin = EXCLUDED.is_admin, is_operator = EXCLUDED.is_operator, folders = EXCLUDED.folders, groups = EXCLUDED.groups, workspace_id = EXCLUDED.workspace_id, end_user_email = EXCLUDED.end_user_email, job_token_scopes = EXCLUDED.job_token_scopes, mcp_client = EXCLUDED.mcp_client, extra_scopes = EXCLUDED.extra_scopes
         ),
         inserted_job_token AS (
             INSERT INTO job_token (job_id, workspace_id, token_prefix)
@@ -8542,6 +8674,9 @@ async fn push_inner<'c, 'd>(
         // carries the JWT's own first characters, the same for every guest. The length check
         // spares that lookup to the `job-span-<id>` of the steps workers push.
         token_prefix.filter(|p| p.len() == windmill_common::auth::TOKEN_PREFIX_LEN),
+        // The identity's own: a job started by a job token with extra scopes, or a flow step
+        // pushed with its root's permissions, keeps the same reach.
+        job_authed.extra_scopes.as_deref() as Option<&[String]>,
     )
     .execute(&mut *tx)
     .warn_after_seconds(1)
@@ -8684,6 +8819,29 @@ async fn push_inner<'c, 'd>(
     Ok((job_id, tx))
 }
 
+/// Keys are shared across workspaces by string. On the managed cloud, workspaces belong to
+/// different owners, so the resolved key, not the template, must carry the workspace: a template
+/// can name `$workspace` and still resolve to another workspace's key through its arguments.
+/// Self-hosted, a template naming `$workspace` keeps the key it resolves to.
+#[cfg(feature = "cloud")]
+fn scope_custom_concurrency_key(
+    interpolated: String,
+    template: &str,
+    workspace_id: &str,
+    cloud_hosted: bool,
+) -> String {
+    let scoped = if cloud_hosted {
+        interpolated.starts_with(&format!("{workspace_id}/"))
+    } else {
+        template.contains("$workspace")
+    };
+    if scoped {
+        interpolated
+    } else {
+        format!("{workspace_id}/{interpolated}")
+    }
+}
+
 fn resolve_concurrency_key<'d>(
     workspace_id: &str,
     args: &PushArgs<'d>,
@@ -8694,15 +8852,9 @@ fn resolve_concurrency_key<'d>(
     custom_concurrency_key
         .map(|x| {
             let interpolated = interpolate_args(x.clone(), args, workspace_id);
-            // In cloud mode, enforce workspace isolation by prefixing with workspace
-            // if the custom key doesn't already specify $workspace
             #[cfg(feature = "cloud")]
             {
-                if !x.contains("$workspace") {
-                    format!("{}/{}", workspace_id, interpolated)
-                } else {
-                    interpolated
-                }
+                scope_custom_concurrency_key(interpolated, &x, workspace_id, *CLOUD_HOSTED)
             }
             #[cfg(not(feature = "cloud"))]
             {
@@ -9624,7 +9776,7 @@ pub async fn get_same_worker_job(
                     v2_job.raw_flow,
                     COALESCE(pj.runnable_path, CASE WHEN v2_job.kind = 'preview' THEN v2_job.args->>'_FLOW_PATH' END) as parent_runnable_path,
                     p.email as permissioned_as_email, p.username as permissioned_as_username, p.is_admin as permissioned_as_is_admin,
-                    p.is_operator as permissioned_as_is_operator, p.groups as permissioned_as_groups, p.folders as permissioned_as_folders, p.end_user_email as permissioned_as_end_user_email,
+                    p.is_operator as permissioned_as_is_operator, p.groups as permissioned_as_groups, p.folders as permissioned_as_folders, p.end_user_email as permissioned_as_end_user_email, p.extra_scopes as permissioned_as_extra_scopes,
                     p.viewer_data_access, p.mcp_client
                     FROM v2_job_queue
                     INNER JOIN v2_job ON v2_job.id = v2_job_queue.id
@@ -9881,6 +10033,49 @@ mod render_tag_path_tests {
             interpolate_args("k-$args[r]".to_string(), &push_args, "ws"),
             "k-null"
         );
+    }
+
+    #[test]
+    fn rendered_values_are_not_interpolated_again() {
+        let args = HashMap::from([
+            ("a".to_string(), raw(r#""$args[b]/$workspace""#)),
+            ("b".to_string(), raw(r#""x""#)),
+            ("ws".to_string(), raw(r#""y""#)),
+        ]);
+        let push_args = PushArgs { args: &args, extra: None };
+        assert_eq!(
+            interpolate_args("$args[a]-$args[b]".to_string(), &push_args, "ws"),
+            "$args[b]/$workspace-x"
+        );
+        assert_eq!(
+            interpolate_args("$args[$workspace]".to_string(), &push_args, "ws"),
+            "$args[ws]"
+        );
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn custom_concurrency_key_resolves_inside_its_workspace() {
+        use super::scope_custom_concurrency_key;
+        let args = HashMap::from([
+            ("ws".to_string(), raw(r#""other/script/f/x""#)),
+            ("k".to_string(), raw(r#""$workspace/$args[ws]""#)),
+        ]);
+        let push_args = PushArgs { args: &args, extra: None };
+        let resolve = |key: &str, cloud_hosted: bool| {
+            let interpolated = interpolate_args(key.to_string(), &push_args, "ws");
+            scope_custom_concurrency_key(interpolated, key, "ws", cloud_hosted)
+        };
+        for cloud_hosted in [true, false] {
+            assert_eq!(resolve("foo", cloud_hosted), "ws/foo");
+            assert_eq!(resolve("$workspace/foo", cloud_hosted), "ws/foo");
+            assert_eq!(resolve("$args[ws]", cloud_hosted), "ws/other/script/f/x");
+        }
+        assert_eq!(resolve("$workspace-foo", true), "ws/ws-foo");
+        assert_eq!(resolve("$args[$workspace]", true), "ws/$args[ws]");
+        assert_eq!(resolve("$args[k]", true), "ws/$workspace/$args[ws]");
+        assert_eq!(resolve("$workspace-foo", false), "ws-foo");
+        assert_eq!(resolve("$args[$workspace]", false), "$args[ws]");
     }
 
     fn raw(json: &str) -> Box<RawValue> {

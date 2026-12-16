@@ -179,7 +179,7 @@ async fn install_missing_extensions(
 ) -> Result<()> {
     let key = |s: &String| format!("{jail_cache}:{s}");
     let missing: Vec<String> = {
-        let installed = INSTALLED.lock().unwrap();
+        let installed = INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
         needed_extensions(blocks)
             .into_iter()
             .filter(|s| s.starts_with("FORCE ") || !installed.contains(&key(s)))
@@ -224,7 +224,7 @@ async fn install_missing_extensions(
     }
     INSTALLED
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .extend(missing.iter().filter(|s| !s.starts_with("FORCE ")).map(key));
     Ok(())
 }
@@ -399,16 +399,26 @@ async fn spawn_runner(
     tokio::fs::create_dir_all(&work_dir).await?;
     let result_path = format!("{work_dir}/result_{call_id}.out");
     let spill_cap = max_temp_directory_size();
+    // Without the sandbox a job reads the worker's own files anyway, so the worker's credentials
+    // stand in when the job brings none. A jail never gets them: they are the worker's, not the
+    // job's.
+    let bigquery_credentials =
+        crate::duckdb_executor::job_bigquery_credentials_path().or_else(|| {
+            (mode != RunnerMode::Jailed && !*windmill_common::worker::CLOUD_HOSTED)
+                .then(|| std::env::var("GOOGLE_APPLICATION_CREDENTIALS").ok())
+                .flatten()
+                .filter(|p| !p.is_empty())
+        });
 
     let mut cmd = match mode {
         RunnerMode::Jailed => {
             let ext_dir = extension_dir();
             tokio::fs::create_dir_all(&ext_dir).await?;
-            let bigquery_mount = match std::env::var("GOOGLE_APPLICATION_CREDENTIALS") {
-                Ok(p) if !p.is_empty() => format!(
+            let bigquery_mount = match &bigquery_credentials {
+                Some(p) => format!(
                     "mount {{\n    src: \"{p}\"\n    dst: \"{p}\"\n    is_bind: true\n    mandatory: false\n}}"
                 ),
-                _ => String::new(),
+                None => String::new(),
             };
             let config_name = format!("run.duckdb.{call_id}.config.proto");
             tokio::fs::write(
@@ -467,8 +477,8 @@ async fn spawn_runner(
     if let Some(cap) = &spill_cap {
         cmd.env("DUCKDB_MAX_TEMP_DIRECTORY_SIZE", cap);
     }
-    if let Ok(v) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS") {
-        cmd.env("GOOGLE_APPLICATION_CREDENTIALS", v);
+    if let Some(p) = &bigquery_credentials {
+        cmd.env("GOOGLE_APPLICATION_CREDENTIALS", p);
     }
     // An `Install` request only fetches extensions, a dependency install that keeps the proxy.
     if matches!(req.mode, RequestMode::Install) || crate::passes_proxy_to_jobs() {

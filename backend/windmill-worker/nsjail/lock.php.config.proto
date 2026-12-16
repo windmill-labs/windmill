@@ -95,18 +95,11 @@ mount {
 
 # composer.json/composer.lock live here and vendor/ is written here; cwd of composer.
 # A directory of its own, not the job dir: the worker takes back vendor/ and composer.lock.
+# COMPOSER_HOME and the download cache are in it too. It is the only writable mount: the
+# shared composer cache dir holds installed vendor/ trees other jobs run, so it is not mounted.
 mount {
     src: "{STAGING_DIR}"
     dst: "{STAGING_DIR}"
-    is_bind: true
-    rw: true
-}
-
-# COMPOSER_HOME: package download cache. Writable, like the install/run jails'
-# shared caches.
-mount {
-    src: "{COMPOSER_CACHE_DIR}"
-    dst: "{COMPOSER_CACHE_DIR}"
     is_bind: true
     rw: true
 }

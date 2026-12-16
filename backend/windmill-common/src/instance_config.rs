@@ -992,6 +992,8 @@ pub struct AutoscalingConfig {
 ///
 /// The `type` field selects the backend: `"script"`, `"dryrun"`, or `"kubernetes"`.
 /// For `"script"`, `path` is required and `tag` is optional.
+/// For `"kubernetes"`, `namespace` and `deployment` are optional and default to the server's
+/// own namespace and `windmill-workers-<worker group>`.
 #[derive(Deserialize, Serialize, Clone, Debug, Default)]
 #[cfg_attr(feature = "instance_config_schema", derive(schemars::JsonSchema))]
 pub struct AutoscalingIntegration {
@@ -1001,6 +1003,10 @@ pub struct AutoscalingIntegration {
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1147,6 +1153,10 @@ pub const PROTECTED_SETTINGS: &[&str] = &[
     "instance_python_version",
     // Deleting it would let a worker sign OIDC tokens with a local key again.
     "oidc_external_signer",
+    // Recreated as now() when missing, which would read older-cipher AI session backups again.
+    "ai_session_backup_cipher_since",
+    // Recreated as a new secret when missing, which every existing AI session backup is lost to.
+    "ai_session_backup_secret",
 ];
 
 /// Secrets the server signs with or generated for itself. `jwt_secret` signs API and job
@@ -1160,6 +1170,8 @@ pub const SERVER_SECRET_SETTINGS: &[&str] = &[
     "rsa_keys",
     "custom_instance_replication_pwd",
     "external_instance_pg_state",
+    // With the workspace key and the bucket, enough to write an AI session backup a user restores.
+    "ai_session_backup_secret",
 ];
 
 /// Whether superadmin API reads (settings list, single-setting read, config export) return
@@ -1188,6 +1200,8 @@ pub const HIDDEN_SETTINGS: &[&str] = &[
     "min_keep_alive_version",
     "automate_username_creation",
     "_restart_coordination",
+    // When the instance first sealed AI session backups with the derived cipher (`ai_sessions.rs`).
+    "ai_session_backup_cipher_since",
     // Legacy ghost: worker configs live in the `config` table with a
     // `worker__` prefix, not as a single blob in `global_settings`. Older
     // Windmill versions stored them here and the row would be resurrected on

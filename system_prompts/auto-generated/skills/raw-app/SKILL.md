@@ -313,7 +313,7 @@ Svelte (`index.ts`): `mount(App, { target: document.getElementById('root')! })`.
 
 **Set the browser tab title with `document.title = '...'`** (or a `<title>` the framework renders into `<head>`). The app has no `index.html` of its own, so a `<title>` written there is never served; the deployed app's page shows whatever `document.title` holds, and follows it when it changes.
 
-**Read the page's context from `window.ctx`**: `ctx` is the viewer (absent for anonymous visitors), `workspace` and `path` the app's (`path` is not set under `wmill app dev`), and `query` the page URL's query parameters as strings (`…/apps/get/u/me/app?customer=42` gives `window.ctx.query.customer === '42'`, and no query gives `{}`). Read it there, not from `window.location`, which in a sandboxed app is not the page's address. It is read once when the app loads.
+**Read the page's context from `window.ctx`**: `ctx` is the viewer (absent for anonymous visitors), `workspace` and `path` the app's (`path` is not set under `wmill app dev`), and `query` the page URL's query parameters as strings (`…/apps/get/u/me/app?customer=42` gives `window.ctx.query.customer === '42'`, and no query gives `{}`). Read it there, not from `window.location`, which in a sandboxed app is not the page's address. It is read once when the app loads. Keep in-app routes in `location.hash` (hash routing): the page's address follows the app's hash, so a route can be shared and reloaded. Never read or set `top.location` or `window.parent.location`: a sandboxed app cannot reach the page around it, and the read throws.
 
 **Always begin every React file (`.tsx`/`.jsx`) that uses JSX with `import React from 'react'`.** esbuild uses the classic JSX transform, so `React` must be in scope wherever JSX appears — a missing import compiles fine but throws `React is not defined` at runtime, leaving a blank screen.
 
@@ -327,7 +327,7 @@ The frontend imports a generated module that mirrors the backend runnables. **Ne
 
 ### Calling backend runnables
 
-Import the generated bindings and call the runnable like a function. `./wmill` is the **only** way the frontend reaches anything server-side — datatables, workspace items, external services. Never `fetch` the Windmill API from frontend code: the bundle holds no token and builds no API URL.
+Import the generated bindings and call the runnable like a function. `./wmill` is how the frontend reaches anything server-side — datatables, workspace items, external services. The frontend calls the Windmill API itself only when the app declares frontend API scopes (see "Sandbox isolation and frontend API access"), and then through `windmill-client`, never a hand-built `fetch('/api/...')`.
 
 | Export | Resolves to | Use it for |
 |---|---|---|
@@ -510,11 +510,25 @@ Either one lets those people run the app's backend runnables, so never open an a
 
 An app's custom URL is not in `raw_app.yaml`: each workspace has its own file next to the app folder, `<app path>.<workspace>.custom_path.yaml` (for example `f/sales/dashboard.prod.custom_path.yaml` holding `custom_path: dashboard`), where `<workspace>` is the workspace's name in `wmill.yaml`, or its id. A push applies only the target workspace's file and leaves the deployed custom URL alone when there is none, so deleting the file does not remove the URL: `custom_path: ''` does. Setting or clearing one takes a workspace admin.
 
+## App icon
+
+An app can have an icon, a Lucide icon on a color or an image, shown in place of the app glyph wherever the app is listed, in its page header and in its browser tab.
+In `raw_app.yaml`, a Lucide icon by its kebab-case name and a `#rrggbb` color:
+
+```yaml
+icon:
+  kind: lucide
+  name: bar-chart-3
+  color: '#2563eb'
+```
+
+or an image, inline as a PNG, JPEG or WebP data URL of at most 64 KB (SVG is refused): `icon: { kind: image, src: 'data:image/webp;base64,...' }`. Without an `icon` key a push keeps the deployed icon; the user removes it in the editor or on the app's page.
+
 ## Sandbox isolation and frontend API access
 
 New apps are sandboxed: the frontend is isolated from the viewer's own Windmill session and reaches Windmill only through its backend runnables, plus whatever frontend API scopes the app declares, which each viewer approves before the app runs. With isolation turned off, the frontend runs with the viewer's full session. The scopes are `jobs:run`, `jobs:read`, `resources:read`, `variables:read`, `flow_conversations:read` and `flow_conversations:write`; grant only the ones the frontend calls. The viewer's identity needs no scope: it is in `window.ctx`, and whoami works with any of them.
 
-Inside the sandbox, IndexedDB is unavailable, third-party sign-in and OAuth redirects fail, and requests to other services carry `Origin: null`, which an API that checks the origin rejects. Work around these first: call the service from a backend runnable, keep state in a data table or `localStorage`, or grant the frontend API scope the code needs. Suggest turning isolation off only when none of that works, and say plainly that it is a security risk: the app's code, and any XSS bug in it, then runs with the full Windmill permissions of everyone who opens the app.
+Inside the sandbox, IndexedDB is unavailable, third-party sign-in and OAuth redirects fail, and requests to other services carry `Origin: null`, which an API that checks the origin rejects. Work around these first: call the service from a backend runnable, keep state in a data table or `localStorage`, or grant the frontend API scope the code needs. Web Workers work, including those started from `blob:` URLs (as MapLibre does), but `SharedWorker` throws in Chrome and Firefox, and a module worker started from a `blob:` URL cannot resolve relative imports: use absolute URLs there. Suggest turning isolation off only when none of that works, and say plainly that it is a security risk: the app's code, and any XSS bug in it, then runs with the full Windmill permissions of everyone who opens the app.
 In `raw_app.yaml`:
 
 ```yaml

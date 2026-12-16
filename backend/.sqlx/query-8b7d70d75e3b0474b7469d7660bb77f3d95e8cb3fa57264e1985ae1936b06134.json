@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE background_task_state\n         SET value = value || jsonb_build_object('from', $3::text, 'received_at', now()),\n             updated_at = now()\n         WHERE name = $1 AND value->>'id' = $2 AND NOT value ? 'received_at'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8b7d70d75e3b0474b7469d7660bb77f3d95e8cb3fa57264e1985ae1936b06134"
+}

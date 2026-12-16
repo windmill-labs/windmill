@@ -26,9 +26,44 @@ export const SESSION_ENV_VARS = [
 	'NODE_EXTRA_CA_CERTS'
 ]
 
+/**
+ * What `windmill prepare-deps` reads from its environment (prepare_deps.rs and the worker
+ * statics it uses), beyond the PATH and HOME every spawned command gets. Unlike a session it
+ * is given the registry fallbacks: it is the one that installs from them.
+ */
+const INSTALLER_ENV_VARS = [
+	...SESSION_ENV_VARS,
+	'PY_INDEX_CERT',
+	'PIP_INDEX_CERT',
+	'PY_NATIVE_CERT',
+	'UV_SYSTEM_CERTS',
+	'UV_NATIVE_TLS',
+	'PY_TRUSTED_HOST',
+	'PIP_TRUSTED_HOST',
+	'PY_INDEX_URL',
+	'PIP_INDEX_URL',
+	'PY_EXTRA_INDEX_URL',
+	'PIP_EXTRA_INDEX_URL',
+	'UV_INDEX_STRATEGY',
+	'UV_HTTP_TIMEOUT',
+	'UV_HTTP_RETRIES',
+	'BUN_CONFIG_HTTP_RETRY_COUNT',
+	'UV_PATH',
+	'BUN_PATH',
+	'WINDMILL_DIR'
+]
+
 export function sessionEnv(): Record<string, string> {
+	return pick(SESSION_ENV_VARS)
+}
+
+export function installerEnv(): Record<string, string> {
+	return pick(INSTALLER_ENV_VARS)
+}
+
+function pick(keys: string[]): Record<string, string> {
 	const env: Record<string, string> = {}
-	for (const key of SESSION_ENV_VARS) {
+	for (const key of keys) {
 		const value = process.env[key]
 		if (value) {
 			env[key] = value

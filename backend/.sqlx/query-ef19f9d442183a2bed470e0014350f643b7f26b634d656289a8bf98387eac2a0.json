@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO group_ (workspace_id, name, summary, extra_perms)\n            VALUES ($1, $2, 'Members can preserve the original author when deploying to this workspace', '{}'::jsonb)\n            ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Varchar"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ef19f9d442183a2bed470e0014350f643b7f26b634d656289a8bf98387eac2a0"
+}

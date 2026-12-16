@@ -157,8 +157,13 @@ if [ "${ENABLE_LSP:-true}" = "true" ]; then
         echo "[entrypoint] WARNING: ENABLE_GATEWAY=false: the language servers are served on" \
             "port ${LSP_PORT:-3001} without the signed-token check the gateway applies" >&2
     fi
+    # Each language server session then runs in its own jail.
+    LSP_NSJAIL_CONFIG=
+    if [ "${ENABLE_NSJAIL:-false}" = "true" ]; then
+        LSP_NSJAIL_CONFIG=/pyls/nsjail.lsp.config.proto
+    fi
     echo "[entrypoint] Starting LSP on $LSP_HOST:$LSP_LAUNCHER_PORT..."
-    PORT=$LSP_LAUNCHER_PORT LSP_HOST=$LSP_HOST python3 pyls_launcher.py &
+    PORT=$LSP_LAUNCHER_PORT LSP_HOST=$LSP_HOST LSP_NSJAIL_CONFIG=$LSP_NSJAIL_CONFIG python3 pyls_launcher.py &
     PIDS+=($!)
     NAMES+=("LSP")
     echo "[entrypoint] LSP started (PID: ${PIDS[-1]})"
@@ -186,6 +191,9 @@ if [ "${ENABLE_DEBUGGER:-true}" = "true" ]; then
     # Enable nsjail if requested
     if [ "${ENABLE_NSJAIL:-false}" = "true" ]; then
         DEBUGGER_ARGS="$DEBUGGER_ARGS --nsjail --nsjail-config /debugger/nsjail.debug.config.proto"
+    else
+        echo "[entrypoint] WARNING: ENABLE_NSJAIL=false: debug sessions run as this container's" \
+            "user without a private filesystem, so they are not isolated from each other" >&2
     fi
 
     bun run dap_debug_service.ts $DEBUGGER_ARGS &

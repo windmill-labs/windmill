@@ -8,8 +8,8 @@ use windmill_common::{client::AuthedClient, error::Error};
 use crate::{
     ai_providers::AIProvider,
     credentials::ProviderCredentials,
-    proxy::{common_outbound_headers, retain_effective_credentials},
     providers::{create_chat_completions_query_builder, remember_chat_completions_only},
+    proxy::{common_outbound_headers, retain_effective_credentials},
     query_builder::{
         is_context_length_error, BuildRequestArgs, ParsedResponse, QueryBuilder, StreamEventSink,
     },
@@ -164,23 +164,19 @@ async fn send_http(
 
         if let Err(e) = resp.error_for_status_ref() {
             let status = resp.status();
-            let text = resp
-                .text()
-                .await
-                .unwrap_or_else(|_| "<failed to read body>".to_string());
-            // Not every OpenAI-compatible gateway accepts `stream_options`.
+            let text = crate::retry::read_error_body(resp).await;
             if include_usage
                 && query_builder.supports_retry_without_usage()
                 && status.as_u16() == 400
-                && (text.contains("stream_options")
-                    || text.contains("include_usage")
-                    || text.contains("Additional properties are not allowed"))
+                && crate::usage::rejects_stream_usage(&text)
             {
                 include_usage = false;
                 continue;
             }
             if fallback.is_none()
-                && request.query_builder.supports_chat_completions_fallback(base_url)
+                && request
+                    .query_builder
+                    .supports_chat_completions_fallback(base_url)
                 && matches!(status.as_u16(), 400 | 404)
                 && !is_context_length_error(&text)
             {

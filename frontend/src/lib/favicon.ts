@@ -51,6 +51,10 @@ export function setStatusFavicon(status: JobStatusKind): void {
 	faviconLink().href = `data:image/svg+xml,${encodeURIComponent(svg)}`
 }
 
+export function setFavicon(href: string): void {
+	faviconLink().href = href
+}
+
 export function resetFavicon(): void {
 	faviconLink().href = DEFAULT_FAVICON
 }

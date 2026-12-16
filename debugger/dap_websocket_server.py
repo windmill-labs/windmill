@@ -17,6 +17,7 @@ Usage:
 
 import asyncio
 import bdb
+import hmac
 import json
 import linecache
 import logging
@@ -40,7 +41,7 @@ logger = logging.getLogger("dap_server")
 
 try:
     import websockets
-    from websockets.server import serve
+    from websockets.server import serve, unix_serve
 except ImportError:
     print("websockets package required. Install with: pip install websockets")
     sys.exit(1)
@@ -1006,10 +1007,36 @@ class DebugSession:
 # already installed the script's dependencies, the venv to use instead of installing here.
 _windmill_path: str | None = None
 _prepared_venv_path: str | None = None
+# Set by the debug service, which presents it as the first message of its connection. Read
+# out of the environment at startup so the debugged script, which runs in this process, does
+# not inherit it.
+_session_secret: str | None = None
+
+SESSION_SECRET_ENV = "WM_DAP_SESSION_SECRET"
+AUTH_TIMEOUT_S = 5
+
+
+async def authenticate(websocket) -> bool:
+    if _session_secret is None:
+        return True
+    try:
+        message = await asyncio.wait_for(websocket.recv(), timeout=AUTH_TIMEOUT_S)
+        data = json.loads(message)
+    except Exception:
+        return False
+    secret = data.get("secret") if isinstance(data, dict) and data.get("type") == "auth" else None
+    return isinstance(secret, str) and hmac.compare_digest(
+        secret.encode(), _session_secret.encode()
+    )
 
 
 async def handle_connection(websocket) -> None:
     """Handle a WebSocket connection."""
+    if not await authenticate(websocket):
+        logger.warning("Refused a connection without the session secret")
+        await websocket.close(code=1008, reason="session secret required")
+        return
+
     session = DebugSession(
         websocket, windmill_path=_windmill_path, prepared_venv_path=_prepared_venv_path
     )
@@ -1041,19 +1068,26 @@ async def main(
     port: int = 5679,
     windmill_path: str | None = None,
     prepared_venv_path: str | None = None,
+    unix_socket: str | None = None,
 ) -> None:
     """Start the DAP WebSocket server."""
-    global _windmill_path, _prepared_venv_path
+    global _windmill_path, _prepared_venv_path, _session_secret
     _windmill_path = windmill_path
     _prepared_venv_path = prepared_venv_path
+    _session_secret = os.environ.pop(SESSION_SECRET_ENV, None) or None
 
     if windmill_path:
         logger.info(f"Windmill binary path: {windmill_path}")
     if prepared_venv_path:
         logger.info(f"Dependencies prepared by the debug service: {prepared_venv_path}")
-    logger.info(f"Starting DAP WebSocket server on ws://{host}:{port}")
 
-    async with serve(handle_connection, host, port):
+    if unix_socket:
+        logger.info(f"Starting DAP WebSocket server on {unix_socket}")
+        server = unix_serve(handle_connection, unix_socket)
+    else:
+        logger.info(f"Starting DAP WebSocket server on ws://{host}:{port}")
+        server = serve(handle_connection, host, port)
+    async with server:
         await asyncio.Future()  # Run forever
 
 
@@ -1063,6 +1097,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="DAP WebSocket Server for Python debugging")
     parser.add_argument("--host", default="localhost", help="Host to bind to")
     parser.add_argument("--port", type=int, default=5679, help="Port to listen on")
+    parser.add_argument("--unix-socket", help="Serve on this unix socket instead of --host/--port")
     parser.add_argument("--windmill", help="Path to windmill binary for dependency preparation (or set WINDMILL_PATH env var)")
     parser.add_argument("--venv-path", help="Site-packages directory of a venv the caller already prepared; skips dependency installation")
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
@@ -1078,6 +1113,8 @@ if __name__ == "__main__":
     windmill_path = args.windmill or os.environ.get("WINDMILL_PATH")
 
     try:
-        asyncio.run(main(args.host, args.port, windmill_path, args.venv_path))
+        asyncio.run(
+            main(args.host, args.port, windmill_path, args.venv_path, args.unix_socket)
+        )
     except KeyboardInterrupt:
         logger.info("Server stopped")

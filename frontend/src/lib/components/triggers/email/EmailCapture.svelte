@@ -11,7 +11,7 @@
 
 	interface Props {
 		local_part: string | undefined
-		emailDomain: string | null
+		emailDomain: string | null | undefined
 		captureInfo?: CaptureInfo | undefined
 		isValid?: boolean | undefined
 		hasPreprocessor?: boolean
@@ -21,7 +21,7 @@
 
 	let {
 		local_part,
-		emailDomain = null,
+		emailDomain,
 		captureInfo = undefined,
 		isValid = undefined,
 		hasPreprocessor = false,
@@ -57,8 +57,10 @@
 				</p>
 			{/if}
 		{/snippet}
-		<Label label="Test email address" disabled={!captureInfo.active}>
-			<ClipboardPanel content={captureEmail} disabled={!captureInfo.active} />
-		</Label>
+		{#if emailDomain !== null}
+			<Label label="Test email address" disabled={!captureInfo.active}>
+				<ClipboardPanel content={captureEmail} disabled={!captureInfo.active} />
+			</Label>
+		{/if}
 	</CaptureSection>
 {/if}

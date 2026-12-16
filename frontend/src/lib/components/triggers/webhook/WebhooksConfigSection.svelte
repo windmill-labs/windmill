@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { encodePathParam } from '$lib/apiPathParams'
 	import Label from '../../Label.svelte'
 	import Tooltip from '$lib/components/Tooltip.svelte'
 	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
@@ -65,7 +66,7 @@
 	const operatingWorkspace = useOperatingWorkspace()
 	const wsId = $derived($operatingWorkspace)
 
-	const WEBHOOK_BASE_URL = $derived(`${apiBaseUrl('webhooks')}/api/w/${wsId}/jobs`)
+	const WEBHOOK_BASE_URL = $derived(`${apiBaseUrl('webhooks')}/api/w/${encodePathParam('workspace', wsId ?? '')}/jobs`)
 
 	let baseWebhookUrl = $derived.by(() => {
 		let webhookUrlPath: string
@@ -91,7 +92,7 @@
 	 * or by-version route is gated by the same runnable scope, which the check only resolves
 	 * from a path. */
 	const webhookRoutePath = $derived.by(() => {
-		const base = `/api/w/${wsId}/jobs`
+		const base = `/api/w/${encodePathParam('workspace', wsId ?? '')}/jobs`
 		if (agent) return `${base}/run/agent/${path}`
 		const endpoint =
 			requestType == 'async' ? 'run' : requestType == 'sync' ? 'run_wait_result' : 'run_and_stream'
@@ -142,7 +143,7 @@
 	}
 	let url: string = $derived(urlWith('<conversation id>'))
 	let target: WebhookTarget = $derived({
-		api: `${apiBaseUrl('webhooks')}/api/w/${wsId}`,
+		api: `${apiBaseUrl('webhooks')}/api/w/${encodePathParam('workspace', wsId ?? '')}`,
 		kind,
 		path,
 		chat,
@@ -283,7 +284,7 @@ async function triggerJob() {
 function waitForJobCompletion(UUID) {
   return new Promise(async (resolve, reject) => {
     try {
-      const endpoint = \`${apiBaseUrl('webhooks')}/api/w/${wsId}/jobs_u/completed/get_result_maybe/\${UUID}\`;
+      const endpoint = \`${apiBaseUrl('webhooks')}/api/w/${encodePathParam('workspace', wsId ?? '')}/jobs_u/completed/get_result_maybe/\${UUID}\`;
       const checkResponse = await fetch(endpoint, {
         method: 'GET',
         headers: ${JSON.stringify(headers(), null, 2).replaceAll('\n', '\n\t\t\t\t')}
@@ -332,7 +333,7 @@ ${
 		? 'echo -E $RESULT | jq'
 		: requestType === 'async'
 			? `
-URL="${apiBaseUrl('webhooks')}/api/w/${wsId}/jobs_u/completed/get_result_maybe/$UUID"
+URL="${apiBaseUrl('webhooks')}/api/w/${encodePathParam('workspace', wsId ?? '')}/jobs_u/completed/get_result_maybe/$UUID"
 while true; do
   curl -s -H "Authorization: Bearer $TOKEN" $URL -o res.json
   COMPLETED=$(cat res.json | jq .completed)

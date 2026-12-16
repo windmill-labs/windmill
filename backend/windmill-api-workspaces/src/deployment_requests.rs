@@ -455,9 +455,11 @@ async fn close_deployment_request_merged(
     .await?
     .ok_or_else(|| Error::NotFound(format!("deployment request {id} not found")))?;
 
-    // Check deployer membership against the parent workspace, not the fork.
-    let is_parent_deployer = sqlx::query_scalar!(
-        r#"
+    // Check deployer membership against the parent workspace, not the fork. A job token's
+    // identity counts in its own workspace only.
+    let is_parent_deployer = authed.job_id.is_none()
+        && sqlx::query_scalar!(
+            r#"
             SELECT EXISTS(
                 SELECT 1
                 FROM usr u
@@ -470,12 +472,12 @@ async fn close_deployment_request_merged(
                   )
             ) as "exists!"
         "#,
-        row.source_workspace_id,
-        &authed.email,
-        WM_DEPLOYERS_GROUP,
-    )
-    .fetch_one(&db)
-    .await?;
+            row.source_workspace_id,
+            &authed.email,
+            WM_DEPLOYERS_GROUP,
+        )
+        .fetch_one(&db)
+        .await?;
 
     if !authed.is_admin && !is_parent_deployer {
         return Err(Error::NotAuthorized(

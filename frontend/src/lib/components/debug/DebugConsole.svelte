@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { X, AlertCircle, Trash2 } from 'lucide-svelte'
 	import type { DAPClient } from './dapClient'
+	import { apiPath } from '$lib/apiPathParams'
 
 	interface Props {
 		client: DAPClient | null
@@ -41,7 +42,7 @@
 		}
 
 		try {
-			const response = await fetch(`/api/w/${workspace}/debug/sign_expression`, {
+			const response = await fetch(apiPath`/api/w/${workspace}/debug/sign_expression`, {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ expression, job_id: jobId })

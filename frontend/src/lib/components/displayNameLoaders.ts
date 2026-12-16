@@ -58,6 +58,15 @@ export function listHubIntegrationsShared(kind?: string, refresh = 0) {
 }
 
 /**
+ * The hub's integration names, lowercased as a role's Hub setting and the hub's integration pages
+ * name them: the hub can hold both `Slack` and `slack`. Rejects when the hub is off or unreachable.
+ */
+export function listHubIntegrationNames(): Promise<string[]> {
+	if (get(disableHubStore)) return Promise.reject(new Error('The hub is disabled'))
+	return listHubIntegrationsShared().then((i) => i.map((e) => e.name.toLowerCase()))
+}
+
+/**
  * Fill `integrationDisplayName` for a picker whose integrations come from its own items rather
  * than the hub's integration list, as the hub app and flow pickers do. Unfiltered: `kind`
  * narrows by script kind, so asking for an app or a flow would name nothing.

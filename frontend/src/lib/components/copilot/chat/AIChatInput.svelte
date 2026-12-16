@@ -76,6 +76,8 @@
 		selectedContext: ContextElement[]
 		isFirstMessage?: boolean
 		disabled?: boolean
+		/** Why sending is refused while the composer stays usable, shown on the send button. */
+		sendBlockedReason?: string
 		placeholder?: string
 		initialInstructions?: string
 		initialPastes?: PasteAttachment[]
@@ -125,6 +127,7 @@
 		availableContext,
 		selectedContext = $bindable([]),
 		disabled = false,
+		sendBlockedReason = undefined,
 		isFirstMessage = false,
 		placeholder,
 		initialInstructions = '',
@@ -185,20 +188,12 @@
 		}
 
 		switch (chatHost.mode) {
-			case AIMode.SCRIPT:
-				return 'Modify this script...'
 			case AIMode.FLOW:
 				return 'Modify this flow...'
 			case AIMode.APP:
 				return 'Modify this app...'
-			case AIMode.NAVIGATOR:
-				return 'Navigate Windmill UI...'
-			case AIMode.API:
-				return 'Make API calls...'
 			case AIMode.GLOBAL:
 				return globalSuggestion
-			case AIMode.ASK:
-				return 'Ask questions about Windmill...'
 			default:
 				return 'Ask anything'
 		}
@@ -619,9 +614,7 @@
 	// Modes that show the rich textarea with @-context support (workspace
 	// scripts, workspace flows, code blocks, DBs, etc.).
 	const isContextEnabledMode = $derived(
-		chatHost.mode === AIMode.SCRIPT ||
-			chatHost.mode === AIMode.FLOW ||
-			chatHost.mode === AIMode.GLOBAL
+		chatHost.mode === AIMode.FLOW || chatHost.mode === AIMode.GLOBAL
 	)
 
 	const pickChips = $derived((selectedContext ?? []).filter(isPickContext))
@@ -1334,6 +1327,7 @@
 	{@const needsTextForAttachment = needsText && !emptyDraft}
 	{@const sendDisabled =
 		disabled ||
+		!!sendBlockedReason ||
 		pendingImages > 0 ||
 		pendingFiles > 0 ||
 		pendingBlobs > 0 ||
@@ -1359,7 +1353,9 @@
 			iconOnly
 			title={isLoading
 				? 'Stop'
-				: needsTextForAttachment
+				: sendBlockedReason
+					? sendBlockedReason
+					: needsTextForAttachment
 					? 'Write a message to send with the attachment'
 					: 'Send'}
 			startIcon={{ icon: isLoading ? Square : ArrowUp }}

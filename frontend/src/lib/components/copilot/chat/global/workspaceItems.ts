@@ -1,3 +1,4 @@
+import type { AppIcon } from '$lib/components/apps/appIcon'
 import type {
 	AzureTriggerData,
 	CreateResource,
@@ -79,6 +80,8 @@ export type AppDraftValue = {
 	policy?: Policy
 	custom_path?: string
 	labels?: string[]
+	/** `null` for none; absent in a draft that predates the icon, which keeps the deployed one. */
+	icon?: AppIcon | null
 	// Fork base: the deployed app version this draft was started from, pinned at
 	// fork. The app analog of a script's parent_hash / a flow's version_id.
 	parent_version?: number

@@ -34,6 +34,7 @@
 	import GhesAppSettings from './instanceSettings/GhesAppSettings.svelte'
 	import WebhookBaseUrlSetting from './instanceSettings/WebhookBaseUrlSetting.svelte'
 	import ApiBaseUrlSetting from './instanceSettings/ApiBaseUrlSetting.svelte'
+	import EmailDomainSetting from './instanceSettings/EmailDomainSetting.svelte'
 	import WsConnectivityTest from './instanceSettings/WsConnectivityTest.svelte'
 	import InstanceBannerSetting from './instanceSettings/InstanceBannerSetting.svelte'
 	import AccentColorSetting from './instanceSettings/AccentColorSetting.svelte'
@@ -53,6 +54,8 @@
 		oauths?: Record<string, any>
 		warning?: string
 		markSettingSaved?: (key: string) => void
+		/** The setting as last loaded or saved. */
+		savedValue?: unknown
 	}
 
 	let {
@@ -63,7 +66,8 @@
 		openSmtpSettings,
 		oauths,
 		warning,
-		markSettingSaved
+		markSettingSaved,
+		savedValue
 	}: Props = $props()
 	const dispatch = createEventDispatcher()
 
@@ -356,7 +360,7 @@
 		     them). -->
 		<RetentionPeriodOverrides {values} disabled={!$enterpriseLicense || loading} />
 	{:else if setting.fieldType == 'workspace_roles'}
-		<WorkspaceRolesSetting {values} {loading} unlicensed={!$enterpriseLicense} />
+		<WorkspaceRolesSetting {values} {savedValue} {loading} unlicensed={!$enterpriseLicense} />
 	{:else}
 		<SettingCard
 			label={setting.key === 'disable_stats'
@@ -912,6 +916,13 @@
 					/>
 				{:else if setting.fieldType == 'webhook_base_url'}
 					<WebhookBaseUrlSetting {values} disabled={loading || !$enterpriseLicense} />
+				{:else if setting.fieldType == 'email_domain'}
+					<EmailDomainSetting
+						{values}
+						{savedValue}
+						valid={!hasError}
+						placeholder={setting.placeholder}
+					/>
 				{:else if setting.fieldType == 'ws_connectivity'}
 					<WsConnectivityTest {values} />
 				{:else if setting.fieldType == 'instance_banner'}

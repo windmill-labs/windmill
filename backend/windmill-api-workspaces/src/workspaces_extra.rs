@@ -18,6 +18,7 @@ use tracing::info;
 use windmill_audit::audit_oss::audit_log;
 use windmill_audit::ActionKind;
 
+use windmill_common::pg_params::typed;
 use windmill_common::worker::CLOUD_HOSTED;
 
 use windmill_common::{
@@ -152,7 +153,7 @@ pub(crate) async fn change_workspace_id(
     // Duplicate workspace settings (keep copy in old workspace for reference)
     info!("Duplicating workspace_settings table");
     sqlx::query!(
-        "INSERT INTO workspace_settings (workspace_id, slack_team_id, slack_name, slack_command_script, slack_email, customer_id, plan, webhook, webhook_events, ai_config, large_file_storage, git_sync, default_app, default_scripts, deploy_ui, mute_critical_alerts, color, operator_settings, role_overrides, teams_command_script, teams_team_id, teams_team_name, git_app_installations, git_credentials, ducklake, dbt_warehouses, slack_oauth_client_id, slack_oauth_client_secret, slack_signing_secret, datatable, teams_team_guid, auto_invite, error_handler, success_handler, public_app_execution_limit_per_minute, error_handler_fallback_to_instance_alerts, guest_jwt_public_key, guest_jwt_jwks_url, add_admins_and_developers_to_forks, remote_deploy_target, remote_deploy_target_changed_at, variable_expiration_handler, post_fork_script) SELECT $1, slack_team_id, slack_name, slack_command_script, slack_email, customer_id, plan, webhook, webhook_events, ai_config, large_file_storage, git_sync, default_app, default_scripts, deploy_ui, mute_critical_alerts, color, operator_settings, role_overrides, teams_command_script, teams_team_id, teams_team_name, git_app_installations, git_credentials, ducklake, dbt_warehouses, slack_oauth_client_id, slack_oauth_client_secret, slack_signing_secret, datatable, teams_team_guid, auto_invite, error_handler, success_handler, public_app_execution_limit_per_minute, error_handler_fallback_to_instance_alerts, guest_jwt_public_key, guest_jwt_jwks_url, add_admins_and_developers_to_forks, remote_deploy_target, remote_deploy_target_changed_at, variable_expiration_handler, post_fork_script FROM workspace_settings WHERE workspace_id = $2",
+        "INSERT INTO workspace_settings (workspace_id, slack_team_id, slack_name, slack_command_script, slack_email, customer_id, plan, webhook, webhook_events, ai_config, large_file_storage, git_sync, default_app, default_scripts, deploy_ui, mute_critical_alerts, color, operator_settings, role_overrides, teams_command_script, teams_team_id, teams_team_name, git_app_installations, git_credentials, ducklake, dbt_warehouses, slack_oauth_client_id, slack_oauth_client_secret, slack_signing_secret, datatable, teams_team_guid, auto_invite, error_handler, success_handler, public_app_execution_limit_per_minute, error_handler_fallback_to_instance_alerts, guest_jwt_public_key, guest_jwt_jwks_url, add_admins_and_developers_to_forks, remote_deploy_target, remote_deploy_target_changed_at, variable_expiration_handler, post_fork_script, slack_app_id) SELECT $1, slack_team_id, slack_name, slack_command_script, slack_email, customer_id, plan, webhook, webhook_events, ai_config, large_file_storage, git_sync, default_app, default_scripts, deploy_ui, mute_critical_alerts, color, operator_settings, role_overrides, teams_command_script, teams_team_id, teams_team_name, git_app_installations, git_credentials, ducklake, dbt_warehouses, slack_oauth_client_id, slack_oauth_client_secret, slack_signing_secret, datatable, teams_team_guid, auto_invite, error_handler, success_handler, public_app_execution_limit_per_minute, error_handler_fallback_to_instance_alerts, guest_jwt_public_key, guest_jwt_jwks_url, add_admins_and_developers_to_forks, remote_deploy_target, remote_deploy_target_changed_at, variable_expiration_handler, post_fork_script, slack_app_id FROM workspace_settings WHERE workspace_id = $2",
         &rw.new_id,
         &old_id
     )
@@ -897,7 +898,7 @@ pub(crate) async fn change_workspace_id(
 
     info!("Duplicating usr table");
     sqlx::query!(
-        "INSERT INTO usr (workspace_id, username, email, is_admin, created_at, operator, disabled, role, workspace_role) SELECT $1, username, email, is_admin, created_at, operator, disabled, role, workspace_role FROM usr WHERE workspace_id = $2",
+        "INSERT INTO usr (workspace_id, username, email, is_admin, created_at, operator, disabled, role, workspace_role, added_via) SELECT $1, username, email, is_admin, created_at, operator, disabled, role, workspace_role, added_via FROM usr WHERE workspace_id = $2",
         &rw.new_id,
         &old_id
     )
@@ -1088,15 +1089,11 @@ pub(crate) async fn delete_workspace(
     authed: ApiAuthed,
     Query(dwq): Query<DeleteWorkspaceQuery>,
 ) -> Result<String> {
-    let w_id = match w_id.as_str() {
-        "starter" => Err(Error::BadRequest(
-            "starter workspace cannot be deleted".to_string(),
-        )),
-        "admins" => Err(Error::BadRequest(
+    if w_id == "admins" {
+        return Err(Error::BadRequest(
             "admins workspace cannot be deleted".to_string(),
-        )),
-        _ => Ok(w_id),
-    }?;
+        ));
+    }
 
     let is_fork = workspace_is_fork(&db, &w_id).await?;
     if dwq.only_delete_forks.unwrap_or(false) && !is_fork {
@@ -1887,22 +1884,22 @@ async fn drop_database_with_sessions(
     dbname: &str,
 ) -> std::result::Result<(), tokio_postgres::Error> {
     let version = client
-        .query_one("SELECT current_setting('server_version_num')::int", &[])
+        .query_typed_one("SELECT current_setting('server_version_num')::int", &[])
         .await?
         .get::<_, i32>(0);
     if version >= 130000 {
         client
-            .execute(&format!("DROP DATABASE \"{dbname}\" WITH (FORCE)"), &[])
+            .execute_typed(&format!("DROP DATABASE \"{dbname}\" WITH (FORCE)"), &[])
             .await?;
         return Ok(());
     }
     // No `FORCE` before 13. The drop below waits a few seconds for the sessions to exit, and
     // reports the ones this role was not allowed to terminate.
     if let Err(e) = client
-        .execute(
+        .execute_typed(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
              WHERE datname = $1 AND pid <> pg_backend_pid()",
-            &[&dbname],
+            &[typed(&dbname)],
         )
         .await
     {
@@ -1912,7 +1909,7 @@ async fn drop_database_with_sessions(
         );
     }
     client
-        .execute(&format!("DROP DATABASE \"{dbname}\""), &[])
+        .execute_typed(&format!("DROP DATABASE \"{dbname}\""), &[])
         .await?;
     Ok(())
 }
@@ -2232,7 +2229,7 @@ async fn drop_fork_ducklake_metadata_schema(
     let (client, connection) = pg.connect(Some(db)).await?;
     let join_handle = tokio::spawn(async move { connection.await });
     let res = client
-        .execute(
+        .execute_typed(
             &format!(
                 "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
                 metadata_schema.replace('"', "\"\"")
@@ -2576,16 +2573,7 @@ async fn require_prod_admin_for_dev_workspace(
     .await?
     .flatten()
     {
-        let is_prod_admin = sqlx::query_scalar!(
-            "SELECT is_admin FROM usr WHERE workspace_id = $1 AND email = $2 AND NOT disabled",
-            &prod,
-            &authed.email
-        )
-        .fetch_optional(db)
-        .await?
-        .unwrap_or(false)
-            && !authed.admin_withheld;
-        if !is_prod_admin && !windmill_api_auth::is_super_admin_authed(db, &authed).await? {
+        if !windmill_api_auth::is_own_admin_of_other_workspace(db, authed, &prod).await? {
             return Err(Error::PermissionDenied(format!(
                 "Destroying dev workspace '{w_id}' or its data requires being an admin of its parent prod workspace '{prod}' (or a superadmin)"
             )));
@@ -2629,6 +2617,7 @@ async fn workspace_is_fork(db: &DB, w_id: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::drop_database_with_sessions;
+    use windmill_common::pg_params::typed;
 
     #[sqlx::test(migrations = false)]
     async fn a_database_is_dropped_under_a_connected_session(pool: sqlx::PgPool) {
@@ -2644,7 +2633,7 @@ mod tests {
         // The test database's name already fills an identifier.
         let held_db = format!("held_{}", &test_db[test_db.len().saturating_sub(40)..]);
         client
-            .execute(&format!("CREATE DATABASE \"{held_db}\""), &[])
+            .execute_typed(&format!("CREATE DATABASE \"{held_db}\""), &[])
             .await
             .unwrap();
         let (_session, connection) = config
@@ -2659,9 +2648,9 @@ mod tests {
             .unwrap();
 
         let left = client
-            .query_one(
+            .query_typed_one(
                 "SELECT count(*) FROM pg_database WHERE datname = $1",
-                &[&held_db],
+                &[typed(&held_db)],
             )
             .await
             .unwrap()

@@ -250,7 +250,7 @@ fn resource_matches_pattern(scope_resource: &str, accepted_resource: &str) -> bo
 
         // If the resource is longer, the next character must be '/' for a valid match
         // This prevents "u/user" from matching "u/use/*"
-        resource.chars().nth(prefix.len()) == Some('/')
+        resource.as_bytes().get(prefix.len()) == Some(&b'/')
     };
 
     // Check if either resource is a wildcard pattern and matches the other
@@ -308,7 +308,7 @@ pub enum ScopeDomain {
     Configs,
     OAuth,
     AI,
-    AiEvals, // AI agent eval datasets
+    AiEvals,     // AI agent eval datasets
     SlackAgents, // AI agents answering in Slack channels
 
     Indexer,
@@ -640,7 +640,9 @@ pub fn intersect_job_token_scopes(
             let (pc, po) = (parse(c), parse(o));
             let mut out: Vec<String> = vec![];
             let mut keep_covered =
-                |raw: &[String], parsed: &[Option<ScopeDefinition>], by: &[Option<ScopeDefinition>]| {
+                |raw: &[String],
+                 parsed: &[Option<ScopeDefinition>],
+                 by: &[Option<ScopeDefinition>]| {
                     for (s, p) in raw.iter().zip(parsed) {
                         let Some(p) = p else { continue };
                         if by.iter().flatten().any(|b| scope_contains(b, p))
@@ -704,6 +706,107 @@ pub fn step_job_token_scopes(scopes: Option<&[String]>) -> Option<Vec<String>> {
     scopes.map(|s| validate_job_token_scopes(s).unwrap_or_default())
 }
 
+/// The reserved [`extra_scopes`](crate::db::Authed::extra_scopes) entry of a job that runs
+/// another user's code with its caller's identity: no write outside its own job's routes, no
+/// route that reaches secrets or data the other scopes do not gate (`windmill_api_auth::scopes::
+/// confined_policy`), and no data table whose connection depends on who asks. See
+/// `docs/extra-scopes.md`.
+pub const CONFINED_SCOPE: &str = "confined";
+
+pub fn is_confined(extra_scopes: Option<&[String]>) -> bool {
+    extra_scopes.is_some_and(|s| s.iter().any(|e| e == CONFINED_SCOPE))
+}
+
+/// Whether `extra_scopes` let `domain:action` reach `path` (`None`: the whole domain). They
+/// limit only the domains they name, each to what its entries grant; `<domain>:none` names a
+/// domain and grants nothing in it. `path` is taken whole and only the entries are patterns.
+pub fn extra_scopes_allow(
+    extra_scopes: &[String],
+    domain: &str,
+    action: &str,
+    path: Option<&str>,
+) -> bool {
+    let required = ScopeDefinition::new(domain, action, None, path.map(|p| vec![p.to_string()]));
+    let mut listed = false;
+    for entry in extra_scopes {
+        let Ok(scope) = ScopeDefinition::from_scope_string(entry) else {
+            continue;
+        };
+        if scope.domain != domain {
+            continue;
+        }
+        listed = true;
+        if scope.grants(&required) {
+            return true;
+        }
+    }
+    !listed
+}
+
+/// The extra scopes of a job that runs code on behalf of its caller: [`CONFINED_SCOPE`],
+/// variables and resources limited to the runnable's folder (`f/<folder>/*` or `u/<user>/*`,
+/// which its author controls) and to the items the caller's arguments name with `$var:`,
+/// `$jsonvar:` or `$res:`, at any depth.
+pub fn confined_extra_scopes<'a>(
+    runnable_path: Option<&str>,
+    args: impl IntoIterator<Item = &'a serde_json::value::RawValue>,
+) -> Vec<String> {
+    fn walk(v: &serde_json::Value, out: &mut Vec<String>, depth: u8) {
+        if depth > 32 {
+            return;
+        }
+        match v {
+            serde_json::Value::String(s) => {
+                let entry = [
+                    ("$var:", "variables"),
+                    ("$jsonvar:", "variables"),
+                    ("$res:", "resources"),
+                ]
+                .iter()
+                .find_map(|(prefix, domain)| s.strip_prefix(prefix).map(|p| (domain, p)));
+                // `*` would be a pattern, and `,` or `:` would split the entry into others.
+                if let Some((domain, path)) =
+                    entry.filter(|(_, p)| !p.is_empty() && !p.contains(['*', ',', ':']))
+                {
+                    let entry = format!("{domain}:read:{path}");
+                    if !out.contains(&entry) {
+                        out.push(entry);
+                    }
+                }
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|v| walk(v, out, depth + 1)),
+            serde_json::Value::Object(o) => o.values().for_each(|v| walk(v, out, depth + 1)),
+            _ => {}
+        }
+    }
+    let mut out = vec![
+        CONFINED_SCOPE.to_string(),
+        "variables:none".to_string(),
+        "resources:none".to_string(),
+    ];
+    if let Some(folder) = runnable_path.and_then(runnable_folder) {
+        out.push(format!("variables:read:{folder}/*"));
+        out.push(format!("resources:read:{folder}/*"));
+    }
+    for arg in args {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(arg.get()) {
+            walk(&v, &mut out, 0);
+        }
+    }
+    out
+}
+
+/// `f/<folder>` or `u/<user>` of a runnable path, `None` for any other shape.
+fn runnable_folder(path: &str) -> Option<String> {
+    let mut parts = path.splitn(3, '/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(kind @ ("f" | "u")), Some(owner), Some(_)) if !owner.is_empty() => {
+            Some(format!("{kind}/{owner}"))
+        }
+        _ => None,
+    }
+}
+
 /// The `scopes` claim of a job token minted from the job's effective scopes.
 pub fn job_token_jwt_scopes(effective: Option<Vec<String>>) -> Option<Vec<String>> {
     match effective {
@@ -721,17 +824,93 @@ mod job_token_scopes_tests {
     }
 
     #[test]
+    fn subtree_grant_with_non_ascii_segment_covers_only_its_children() {
+        assert!(resource_matches_pattern("f/café/*", "f/café/x"));
+        assert!(resource_matches_pattern("f/café/*", "f/café"));
+        assert!(!resource_matches_pattern("f/café/*", "f/caféx/y"));
+        assert!(!resource_matches_pattern("f/café/*", "f/cafés"));
+    }
+
+    #[test]
+    fn subtree_grants_on_ascii_paths_match_as_with_a_char_index() {
+        // The boundary check as it was written with a char index, which reads the same byte
+        // as `as_bytes` on ASCII input.
+        fn char_indexed(scope_resource: &str, accepted_resource: &str) -> bool {
+            let m = |pattern: &str, resource: &str| {
+                pattern.ends_with("/*") && {
+                    let prefix = &pattern[..pattern.len() - 2];
+                    resource.starts_with(prefix)
+                        && (resource.len() == prefix.len()
+                            || resource.chars().nth(prefix.len()) == Some('/'))
+                }
+            };
+            scope_resource == accepted_resource
+                || m(scope_resource, accepted_resource)
+                || m(accepted_resource, scope_resource)
+        }
+        let paths = [
+            "*",
+            "/*",
+            "",
+            "a",
+            "f/a/*",
+            "f/a/b",
+            "f/a",
+            "f/ab",
+            "f/ab/c",
+            "f/folder/*",
+            "f/folder",
+            "f/folder/x",
+            "f/folder/x/y",
+            "f/folders/x",
+            "f/team/*",
+            "f/served/*",
+            "f/served/etl",
+            "f/served_not/etl",
+            "f/other/etl",
+            "u/admin/script",
+            "u/admin/script1",
+            "u/admin/*",
+            "u/svc/kill_me",
+            "u/svc/report",
+            "u/user",
+            "u/use/*",
+            "u/user/*",
+            "u/user/x",
+            "u/*",
+            "path1",
+            "path2",
+            "f/a/b/*",
+            "f/a/b/c",
+            "f//x",
+            "f/*/*",
+        ];
+        for s in paths {
+            for a in paths {
+                assert_eq!(
+                    resource_matches_pattern(s, a),
+                    char_indexed(s, a),
+                    "{s:?} vs {a:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn intersect_never_widens() {
         assert_eq!(intersect_job_token_scopes(None, None), None);
         let oidc = v(&["oidc:write"]);
-        assert_eq!(intersect_job_token_scopes(Some(&oidc), None), Some(oidc.clone()));
-        assert_eq!(intersect_job_token_scopes(None, Some(&oidc)), Some(oidc.clone()));
+        assert_eq!(
+            intersect_job_token_scopes(Some(&oidc), None),
+            Some(oidc.clone())
+        );
+        assert_eq!(
+            intersect_job_token_scopes(None, Some(&oidc)),
+            Some(oidc.clone())
+        );
         // A child setting asking for more than its parent holds gets only the common part.
         assert_eq!(
-            intersect_job_token_scopes(
-                Some(&oidc),
-                Some(&v(&["oidc:write", "variables:read"]))
-            ),
+            intersect_job_token_scopes(Some(&oidc), Some(&v(&["oidc:write", "variables:read"]))),
             Some(oidc.clone())
         );
         // Narrower entries win from either side.
@@ -797,5 +976,72 @@ mod job_token_scopes_tests {
             step_job_token_scopes(Some(&v(&["if_jobs:filter_tags:bun"]))),
             Some(vec![])
         );
+    }
+
+    #[test]
+    fn extra_scopes_limit_only_the_domains_they_name() {
+        let extra = v(&[
+            "confined",
+            "variables:none",
+            "resources:none",
+            "variables:read:f/team/*",
+            "resources:read:u/alice/db",
+        ]);
+        let allow = |d, a, p| extra_scopes_allow(&extra, d, a, p);
+        assert!(allow("variables", "read", Some("f/team/db")));
+        assert!(allow("variables", "read", Some("f/team/sub/db")));
+        assert!(allow("resources", "read", Some("u/alice/db")));
+        // A request path is never a pattern, and a grant on one domain is not one on another.
+        assert!(!allow("variables", "read", Some("f/teamx/db")));
+        assert!(!allow("variables", "read", Some("*")));
+        assert!(!allow("variables", "read", Some("u/alice/db")));
+        assert!(!allow("resources", "read", Some("f/team/db")));
+        // Writes and whole-domain requests are not granted by path reads.
+        assert!(!allow("variables", "write", Some("f/team/db")));
+        assert!(!allow("variables", "read", None));
+        // `<domain>:none` names a domain with nothing granted; unnamed domains are untouched.
+        assert!(!extra_scopes_allow(
+            &v(&["resources:none"]),
+            "resources",
+            "read",
+            Some("f/a/b")
+        ));
+        assert!(allow("scripts", "write", Some("u/bob/s")));
+        assert!(allow("schedules", "read", None));
+    }
+
+    #[test]
+    fn confined_extra_scopes_take_the_folder_and_every_named_item() {
+        let args: Vec<Box<serde_json::value::RawValue>> = [
+            r#""$res:u/alice/db""#,
+            r#"{"nested": ["$var:f/other/token", "$res:u/alice/db", "plain"]}"#,
+            r#""$jsonvar:f/x/cfg""#,
+            r#""$res:f/wild/*""#,
+            r#""$res:u/alice/db,u/bob/secret""#,
+            r#"42"#,
+        ]
+        .iter()
+        .map(|a| serde_json::value::RawValue::from_string(a.to_string()).unwrap())
+        .collect();
+        let base = ["confined", "variables:none", "resources:none"];
+        assert_eq!(
+            confined_extra_scopes(Some("f/team/sub/helper"), args.iter().map(|a| &**a)),
+            v(&[
+                &base[..],
+                &[
+                    "variables:read:f/team/*",
+                    "resources:read:f/team/*",
+                    "resources:read:u/alice/db",
+                    "variables:read:f/other/token",
+                    "variables:read:f/x/cfg",
+                ][..]
+            ]
+            .concat())
+        );
+        assert_eq!(
+            confined_extra_scopes(Some("hub/1/x"), std::iter::empty()),
+            v(&base)
+        );
+        assert!(is_confined(Some(&v(&base))));
     }
 }

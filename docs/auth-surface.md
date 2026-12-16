@@ -4,17 +4,35 @@ Symbols, not line numbers, are cited: they drift less.
 
 - **Credential precedence** (`windmill-api-auth/src/auth.rs` `extract_token`): `Authorization: Bearer`
   → `token` cookie → `?token=` query param. A URL with `?token=` is a credential on every route, but
-  an existing cookie silently wins over it.
+  an existing cookie wins over it, except on a GET from another site or one the browser sent
+  without the user or a script choosing it, and on any request starting a job that
+  `job_cookie_refusal` refuses (`query_token_outranks_cookie` in `request_site.rs`): there
+  `?token=` is used and the cookie ignored, so an embedded or linked `?token=` URL works for a
+  signed-in viewer and a junk one fails instead of acting as the viewer.
 - **The cookie counts only on requests from the instance's own origin**
   (`windmill-api-auth/src/request_site.rs`). On a non-GET/HEAD/OPTIONS request `extract_token`
   sets the cookie aside unless `Sec-Fetch-Site` is `same-origin` or `none`; without that header
   (plain http, old Safari), `Origin`, then `Referer`, must name the request's `Host`,
   `X-Forwarded-Host` or `BASE_URL` host (ports ignored); with none of the three the request is
   not from a browser page and keeps the cookie. A set-aside request authenticates as if it had
-  no cookie: on its `?token=` if any, else anonymously on optional-auth routes, else 403. GETs
-  are not covered except by `CrossSiteGetGuard` (Hub script runs). `same-site` is foreign: the
-  `SameSite=Lax` cookie reaches every sibling subdomain. `SESSION_COOKIE_TRUSTED_ORIGINS`
-  (comma-separated hosts or origins, `*` for all) admits named sites for both checks.
+  no cookie: on its `?token=` if any, else anonymously on optional-auth routes, else 403.
+  `SameSite=Lax` sends the cookie to every sibling subdomain, so `same-site` counts as foreign.
+  `SESSION_COOKIE_TRUSTED_ORIGINS` (comma-separated hosts or origins, `*` for all) admits named
+  sites for every check here.
+- **A job starts on the cookie only from a script of the instance's own page**
+  (`run_request_guard` in `windmill-api/src/csrf.rs`, on the routes `is_job_start_path` names:
+  `run*`, `restart`, `add_batch_jobs`, every method but OPTIONS). With Fetch Metadata present the
+  request must be `Sec-Fetch-Dest: empty` with mode `cors` or `same-origin`. A GET opened as a
+  page instead gets a "Run from link" page whose Run button reloads the URL with `wm_confirm`, a
+  60 s HMAC bound to the session and the URL, which the guard accepts on a page load and strips
+  before the handler. A form POST gets a refusal page, a frame a framable one naming `?token=`,
+  and anything else a JSON 403. Without Fetch Metadata the request passes, but a non-GET body must
+  be JSON. Bearer and `?token=` requests are not judged here.
+- **Other GETs that act** go through `CrossSiteGetGuard`, which refuses a cookie GET the browser
+  sent without the user or a script choosing it (`intent_refusal`): only `Sec-Fetch-Dest: empty`
+  with mode `cors`/`same-origin`, or a `document` navigation with `Sec-Fetch-User: ?1` or
+  `Sec-Fetch-Site: none`, passes. The signed approval links (`jobs_u/resume|cancel` GET) take
+  only this check: their signature authorizes them, the cookie only names a default approver.
 - **`AUTH_CACHE`** caches a token's identity for 120 s. Deleting a token row purges it only for
   some rows: the delete trigger (`notify_token_invalidation`, last replaced in
   `migrations/20261106141303_mcp_oauth_token_delete_revokes_grant.up.sql`) notifies every
@@ -83,6 +101,13 @@ Symbols, not line numbers, are cited: they drift less.
   expiry or another login changes or drops it. A session revoked server-side keeps its hint,
   so until `whoami` answers that browser still renders as its own last user.
 - **`tokens/impersonate`** (superadmin) returns a multi-use token and sets no cookie.
+- **Token path scopes are applied by each handler.** The route-level check
+  (`windmill-api-auth/src/scopes.rs` `scope_grants_access`) matches a scope's domain and action
+  only, so `folders:write:f/a` passes every `folders` write route. A handler that acts on a path
+  or name from the request calls `check_scopes(&authed, || format!("<domain>:<action>:<path>"))`
+  (folders and groups as `f/<name>` and `g/<name>`), on both paths of a move, and a listing filters
+  with `build_scope_path_predicate` or `build_scope_path_filter`. This holds for domains the token
+  forms offer without a path too (`acls`, `drafts`, `capture`): the API stores a path written there.
 - **Token risk flags** (rights the token was minted with and no scope narrows, not bound to a
   workspace, no expiration, unused 90 days) are computed once, by the `token_risk` view, which also
   marks the tokens the server expires or renews on its own (`self_managed`, no flags). The user's
@@ -192,6 +217,18 @@ Symbols, not line numbers, are cited: they drift less.
   steps' inputs, up through every enclosing flow. Checking only the root is not enough: an error
   or success handler flow is a child of the job it handles, which has already ended. A test
   minting a job token needs a queued job (`queued_job_id`).
+- **A dynamic select's job token is never admin**: `run/dynamic_select` runs the runnable's
+  helper as the viewer, often as a form loads, so it pushes with `is_admin` false
+  (`job_authed` in `windmill-api-jobs`), which `job_perms` and the minted token keep. A script
+  deployed to run as its owner keeps the owner's rights.
+- **A job token can carry extra scopes** (`job_perms.extra_scopes`, the JWT's `extra_scopes`
+  claim, `ApiAuthed::extra_scopes`), which limit it within each domain they name and leave the
+  others alone. A deployed dynamic select runs its author's code as the viewer, so it sets them to
+  `confined` plus variables and resources limited to the runnable's folder and the items the
+  viewer passed. They ride on the identity, so the jobs the token starts inherit them and a
+  `token` row cannot hold them (`tokens/create` refuses). See `docs/extra-scopes.md` for what
+  enforces them, what `confined` refuses, and what to check when adding a domain or a route that
+  resolves secrets.
 - **Write access to a folder steers its readers' AI chat.** An `ai_instruction` resource's body is
   delivered to the global chat of everyone who can read the resource, with no opt-in, whenever the
   chat touches a path under its folder (`copilot/chat/folderInstructions.ts`); the chat then acts
@@ -220,8 +257,9 @@ Symbols, not line numbers, are cited: they drift less.
   authenticates a token itself instead of through the route layer must call
   `check_job_token_scope`. A restricted job never runs on a dedicated worker, which shares its
   process between jobs. `$var:`/`$res:` args are resolved through the API with the job's
-  own token, so they need read scopes. An AI agent or AI decision step on `$ai_settings` calls the AI
-  proxy with the job's token on every model call, so it needs `ai:write`; it is deliberately not an own-job
+  own token, so they need read scopes. An AI agent or AI decision step on `$ai_settings`, or a script
+  using the SDK's AI settings connection, calls the AI proxy with the job's token on every model
+  call, so it needs `ai:write`; it is deliberately not an own-job
   route, since it spends the workspace's AI budget. A deploy that omits the setting keeps the deployed value
   and `null` clears it, so an unaware client cannot drop a restriction; setting one is refused
   until every worker supports it, since an older worker mints without it. The OIDC
@@ -232,7 +270,9 @@ Symbols, not line numbers, are cited: they drift less.
   restricted caller still caps it). Write scopes on scripts, flows, schedules or triggers let a
   job escape its restriction.
 - **A dedicated worker's process runs code outside `main` with a workspace admin token** (a JWT
-  for the `dedicated_worker` identity, never super admin); each job then gets its own job token.
+  for the `dedicated_worker` identity, never super admin, scoped to `scripts:read`,
+  `resources:read` and `variables:read`: the imports it fetches and what its start-up code
+  reads); each job then gets its own job token.
   So only admins deploy a script or flow with `dedicated_worker`. The scripts it imports and a
   flow's steps run there too, but anyone who can write them may still deploy them, as for any
   script an admin runs: the editor warns that they should live where only admins write. A flow
@@ -287,6 +327,12 @@ Symbols, not line numbers, are cited: they drift less.
   reset require `login_type = 'password'`; `set_password` also accepts `pending_oauth` and turns
   the account into a `password` one in the same statement (an account created ahead of its owner
   gets its first credential that way, or through the OAuth claim below).
+- **Choosing the account's own password takes a credential holding all of the account**
+  (`require_unrestricted_credentials` in `windmill-api-auth`): `POST /users/setpassword`, and
+  `set_password_of/{user}` naming the caller, refuse a job, read-only, scoped or `allowed_ips`
+  token, and one withholding admin or superadmin rights the account holds, since a login with the
+  new password is a session with none of those limits. It takes no current password: a session or
+  an unrestricted token already acts as the account, and a `pending_oauth` account has none.
 - **`RequireSso` protection rule** (workspace-level, `check_new_member_sso` /
   `check_password_login_allowed` in `windmill-common/src/workspaces.rs`): a `password` account
   held by it (not a service account, not a bypasser by username or group, admins included) cannot
@@ -312,14 +358,19 @@ Symbols, not line numbers, are cited: they drift less.
 - **OAuth login** (`oauth2_ee.rs` `login_externally`, decision in `existing_login_decision`)
   matches an existing account by lowercased email only. Same provider → login; a
   `pending_oauth` account (see `PENDING_OAUTH_LOGIN_TYPE`) is **claimed** by the first login
-  whose address the provider itself asserted and did not mark unverified — `login_type` becomes
+  whose address the provider itself asserted (an unverified mark refuses it on cloud only, as it
+  does every login there: `email_proven`; so on self-hosted, an IdP that lets users register an
+  address they do not own can claim an invite to it) — `login_type` becomes
   the client key and the hash is nulled; otherwise `require_preexisting_user_for_oauth` decides:
   on, *every* existing account is loggable-into by any provider; off, "exists but with a
   different login type". A new account gets `login_type = <client key>`.
 - **OAuth email trust**: `LoginUserInfo.email_verified` is read leniently (bool or
-  "true"/"false" strings) and is only consulted for the claim above; only GitHub is filtered to
-  `primary && verified`; a missing email is fabricated from `name` as `<name>@windmill.dev` and
-  reaches `login_externally` with `email_asserted = false`.
+  "true"/"false" strings) and refuses a login it marks unverified on cloud only; only GitHub is
+  filtered to `primary && verified`; a missing email is derived from the profile name only with
+  `OAUTH_ALLOW_NAME_DERIVED_EMAIL` on self-hosted, as `<name>@windmill.dev` (spaces and `@`
+  become `_`), and reaches `login_externally` with `email_asserted = false`. Never the verbatim
+  name, even where an account holds that address: nothing tells an account created from a name
+  apart from one created from an address the provider returned.
 - **SSO claim names** (`sso_email_claim`, `sso_username_claim`, instance-wide, OIDC and SAML
   alike): a configured claim absent from a login falls back to the protocol default (OIDC
   `email` and the chain above, SAML NameID; `preferred_username` / the SAML username list),
@@ -422,8 +473,8 @@ Symbols, not line numbers, are cited: they drift less.
   none is asked for). That is `create_token_internal` (`tokens/create`, app SDK and embed
   tokens, native trigger webhook tokens, which then only work from those networks),
   `tokens/impersonate` and service-account impersonation. `refresh_token`, the MCP OAuth
-  approve and `login_links` refuse a restricted caller, since what they lead to is a session
-  with no restriction. Not inherited, by design: a job's `WM_TOKEN` (a JWT; starting the job
+  approve, `login_links` and setting one's own password refuse a restricted caller, since what
+  they lead to is a session with no restriction. Not inherited, by design: a job's `WM_TOKEN` (a JWT; starting the job
   already passed the check) and JWTs the server mints for its own loopback calls.
 - **The instance IP allowlist** (`instance_ip_allowlist` setting, EE, `instance_ip_allowlist_ee.rs`)
   refuses an `/api/` request before routing and authentication when its *enforced* client IP is

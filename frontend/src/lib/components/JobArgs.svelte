@@ -15,6 +15,7 @@
 	import { isWindmillTooBigObject } from './job_args'
 	import { downloadViaClient, shouldDownloadViaClient } from '$lib/utils/downloadFile'
 	import { appendViewToken } from '$lib/viewToken'
+	import { apiPath } from '$lib/apiPathParams'
 	import { apiBaseUrl } from '$lib/apiBaseUrl.svelte'
 
 	interface Props {
@@ -63,7 +64,7 @@
 
 	const argsDownloadName = 'windmill-args.json'
 	let argsApiPath = $derived(
-		id && workspace ? appendViewToken(`/w/${workspace}/jobs_u/get_args/${id}`) : undefined
+		id && workspace ? appendViewToken(apiPath`/w/${workspace}/jobs_u/get_args/${id}`) : undefined
 	)
 	let argsDataHref = $derived(`data:text/json;charset=utf-8,${encodeURIComponent(jsonStr)}`)
 
@@ -157,7 +158,7 @@ ${Object.entries(displayArgs)
 					{#each Object.entries(displayArgs ?? {}).sort( (a, b) => a?.[0]?.localeCompare(b?.[0]) ) as [arg, value]}
 						<Row>
 							<Cell first>{arg}</Cell>
-							<Cell><ArgInfo {value} /></Cell>
+							<Cell><ArgInfo {value} {workspace} /></Cell>
 						</Row>
 					{/each}
 				{:else if displayArgs && typeof displayArgs !== 'object'}

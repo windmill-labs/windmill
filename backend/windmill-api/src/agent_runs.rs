@@ -21,9 +21,8 @@ use windmill_common::{
     jobs::JobPayload,
     users::username_to_permissioned_as,
     utils::{not_found_if_none, StripPath},
-    variables::{omit_untrusted_interpolation, UNRESOLVED_RESOURCE},
 };
-use windmill_queue::{push, PushArgs, PushIsolationLevel};
+use windmill_queue::{push, PushArgs, PushArgsOwned, PushIsolationLevel};
 
 use crate::ai_evals::run::config_to_draft;
 use crate::ai_evals::subject::AgentDraft;
@@ -35,7 +34,7 @@ use crate::jobs::{
 
 /// The id the agent's step carries in the run, as the editor's chat names it. A token scoped to
 /// `jobs:run:agents:<path>` reads its runs back by it (`require_job_within_read_scope`).
-pub(crate) const AGENT_NODE_ID: &str = "__wm_agent_root";
+pub(crate) const AGENT_NODE_ID: &str = windmill_common::flows::AGENT_STEP_ID;
 
 /// A turn of the agent's chat when `memory_id` names a conversation, a single run otherwise.
 /// Returns the job id.
@@ -83,7 +82,10 @@ pub(crate) async fn run_agent_as(
         (
             &obo.email,
             obo.permissioned_as.clone(),
-            authed.mcp_client.is_some().then(|| authed.clone().into()),
+            // An agent set to run as the caller itself keeps the caller's identity, extra scopes
+            // included, rather than being re-resolved without it.
+            (authed.mcp_client.is_some() || obo.email == authed.email)
+                .then(|| authed.clone().into()),
             PushIsolationLevel::IsolatedRoot(db.clone()),
         )
     } else {
@@ -94,13 +96,23 @@ pub(crate) async fn run_agent_as(
             PushIsolationLevel::Isolated(user_db.clone(), authed.clone().into()),
         )
     };
-    let omitted;
-    let args = if crate::jobs::omits_references(authed, on_behalf_of.as_ref()) {
-        omitted = omit_untrusted_interpolation(args.clone(), UNRESOLVED_RESOURCE);
-        &omitted
-    } else {
-        args
-    };
+    // As a flow run resolves them: a reference the caller can read, such as the MCP resource an
+    // agent takes from each caller, is resolved as the caller and passed encrypted.
+    let mut run_query = run_query.clone();
+    let args = crate::jobs::caller_run_args(
+        db,
+        user_db,
+        authed,
+        w_id,
+        on_behalf_of.as_ref(),
+        None,
+        &mut run_query,
+        PushArgsOwned { args: args.clone(), extra: None },
+    )
+    .await?
+    .args;
+    let run_query = &run_query;
+    let args = &args;
     if on_behalf_of.is_some() {
         #[cfg(all(feature = "parquet", feature = "private"))]
         check_attachments_readable(db, authed, w_id, args).await?;
@@ -127,7 +139,8 @@ pub(crate) async fn run_agent_as(
         None,
         None,
         None,
-        None,
+        // The id the resolved references were encrypted for.
+        run_query.job_id,
         false,
         false,
         None,
@@ -322,6 +335,20 @@ pub(crate) fn agent_step_flow(
             serde_json::json!({ "type": "javascript", "expr": format!("flow_input.{}", key) }),
         );
     }
+    // The MCP servers each caller passes their own of are run inputs too.
+    for input in config
+        .tools
+        .iter()
+        .filter(|t| t.pointer("/value/tool_type").and_then(|v| v.as_str()) == Some("mcp"))
+        .filter_map(|t| t.pointer("/value/input")?.as_str())
+    {
+        // Bracket access, so a name set through the API that is no identifier still resolves.
+        let expr = format!("flow_input[{}]", serde_json::Value::from(input));
+        input_transforms.insert(
+            input.to_string(),
+            serde_json::json!({ "type": "javascript", "expr": expr }),
+        );
+    }
     let mut flow = serde_json::json!({
         "modules": [{
             "id": id,
@@ -357,7 +384,11 @@ mod tests {
             ]
         }))
         .unwrap();
-        let keys: Vec<_> = run_attachments(&args).unwrap().into_iter().map(|f| f.s3).collect();
+        let keys: Vec<_> = run_attachments(&args)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.s3)
+            .collect();
         assert_eq!(keys, ["u/a/attached.png", "u/b/quoted.png"]);
     }
 }

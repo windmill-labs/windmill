@@ -13,8 +13,6 @@
 		icon?: ComponentType
 		disabled?: boolean
 		count?: number
-		aiId?: string
-		aiDescription?: string
 		showIf?: boolean
 		isEE?: boolean
 	}
@@ -65,8 +63,6 @@
 							unifiedSize="sm"
 							selected={isSelected}
 							disabled={item.disabled}
-							aiId={item.aiId}
-							aiDescription={item.aiDescription}
 							startIcon={item.icon ? { icon: item.icon } : undefined}
 							btnClasses="group/nav-item !justify-start text-left !w-full"
 							href={itemHref?.(item.id)}

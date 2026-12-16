@@ -8,14 +8,13 @@ use windmill_common::{
     worker::{write_file, Connection},
 };
 use windmill_parser::Arg;
-use windmill_parser_nu::parse_nu_signature;
 use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 
 use crate::{
     common::{
         build_command_with_isolation, create_args_and_out_file, get_reserved_variables,
-        read_result, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block, script_envars, script_overrides,
-        start_child_process, OccupancyMetrics, DEV_CONF_NSJAIL,
+        read_result, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block, script_envars,
+        script_overrides, start_child_process, OccupancyMetrics, DEV_CONF_NSJAIL,
     },
     get_proxy_envs_for_lang, handle_child, is_sandboxing_enabled, DISABLE_NUSER, NSJAIL_PATH,
     PATH_ENV, TRACING_PROXY_CA_CERT_PATH,
@@ -156,7 +155,10 @@ pub async fn handle_nu_job<'a>(mut args: JobHandlerInput<'a>) -> Result<Box<RawV
 /// that upon execution reads args.json (which are piped and transformed from previous flow step or top level inputs)
 /// Also wrapper takes output of program and serializes to result.json (Which windmill will know how to use later)
 fn wrap(inner_content: &str) -> Result<String, Error> {
-    let sig = parse_nu_signature(inner_content)?;
+    let sig = windmill_parse_helper::nu_signature_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        inner_content,
+    )?;
     let spread = sig
         .args
         .clone()
@@ -293,7 +295,11 @@ async fn run<'a>(
                 .replace("{TIMEOUT}", &nsjail_timeout)
                 .replace(
                     "{ENVARS}",
-                    &script_envars(&envs, &nsjail_cmd, &script_overrides(&["PATH", "BASE_INTERNAL_URL"], &reserved_variables)),
+                    &script_envars(
+                        &envs,
+                        &nsjail_cmd,
+                        &script_overrides(&["PATH", "BASE_INTERNAL_URL"], &reserved_variables),
+                    ),
                 ),
         )?;
         start_child_process(nsjail_cmd, NSJAIL_PATH.as_str(), false).await?

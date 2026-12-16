@@ -35,6 +35,7 @@ chrono.workspace = true
 quick_cache.workspace = true
 sqlx.workspace = true
 lazy_static.workspace = true
+constant_time_eq.workspace = true
 tokio.workspace = true
 time.workspace = true
 anyhow.workspace = true

@@ -2,7 +2,7 @@ use super::*;
 
 /// Node id of the agent step. The answer is read back by this id, so it is part of the stored
 /// shape rather than an implementation detail.
-pub const AGENT_NODE_ID: &str = "a";
+pub const AGENT_NODE_ID: &str = windmill_common::flows::EVAL_AGENT_STEP_ID;
 
 /// Node id of the step that assembles what the scorers are handed.
 const PAYLOAD_NODE_ID: &str = "p";
@@ -777,7 +777,7 @@ async fn push_run_flow(
     // So the job says what it was evaluating when opened cold from the runs page. Every iteration
     // inherits these, so they are the stamp and nothing bulkier.
     args.insert(
-        "_eval".to_string(),
+        windmill_common::flows::EVAL_RUN_ARG.to_string(),
         serde_json::value::to_raw_value(&serde_json::json!({
             "subject": subject.stamp(),
             "dataset": dataset,

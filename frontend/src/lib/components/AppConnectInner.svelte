@@ -38,10 +38,16 @@
 	import Toggle from './Toggle.svelte'
 	import { Pen, Search } from 'lucide-svelte'
 	import GfmMarkdown from './GfmMarkdown.svelte'
-	import { apiTokenApps, forceSecretValue, linkedSecretValue } from './app_connect'
+	import { apiTokenApps, defaultSecretFields } from './app_connect'
 	import type { SchemaProperty } from '$lib/common'
 	import TextInput from './text_input/TextInput.svelte'
-	import { sameTopDomainOrigin } from '$lib/cookies'
+	import { connectResultOrigin } from '$lib/cookies'
+	import {
+		clearStoredOAuthResults,
+		listenOAuthChannel,
+		NATIVE_OAUTH_CHANNEL,
+		newOAuthChannel
+	} from '$lib/oauthChannel'
 	import SyncResourceTypes from './SyncResourceTypes.svelte'
 	import {
 		alphabetical,
@@ -177,6 +183,7 @@
 	// workspace reads from. `created_by` looks like the same signal but isn't: seeded hub
 	// types carry a username too.
 	let customResourceTypes: Set<string> = $state(new Set())
+	let deprecatedResourceTypes: Set<string> = $state(new Set())
 
 	// Hub descriptions are markdown; a row shows one line of it, where fenced blocks and
 	// backticks read as noise.
@@ -189,33 +196,8 @@
 	let args: any = $state({})
 	let renderDescription = $state(true)
 
-	function computeCandidates(resourceType: string, argsKeys: string[], passwords: string[]) {
-		return apiTokenApps[resourceType]?.linkedSecret
-			? ([apiTokenApps[resourceType]?.linkedSecret] as string[])
-			: argsKeys.filter(
-					(x) =>
-						passwords.includes(x) ||
-						['token', 'secret', 'key', 'pass', 'private'].some((y) => x.toLowerCase().includes(y))
-				)
-	}
-
 	let linkedSecrets: string[] = $state([])
 	let linkedSecretCandidates: string[] | undefined = $state(undefined)
-	function computeDefaultLinkedSecrets(
-		resourceType: string,
-		argsKeys: string[],
-		passwords: string[]
-	): string[] {
-		linkedSecretCandidates = computeCandidates(resourceType, argsKeys, passwords)
-		const forced = forceSecretValue(resourceType)
-		if (forced) {
-			return [forced]
-		}
-		const best = linkedSecretCandidates?.sort(
-			(ua, ub) => linkedSecretValue(ub) - linkedSecretValue(ua)
-		)?.[0]
-		return best ? [best] : []
-	}
 
 	let scopes: string[] = $state([])
 	/** The authorization-code default scopes (instance entry / registry), kept so
@@ -669,6 +651,7 @@
 				resourceTypeDescriptions = Object.fromEntries(
 					types.filter((t) => t.description).map((t) => [t.name, t.description!])
 				)
+				deprecatedResourceTypes = new Set(types.filter((t) => t.deprecated).map((t) => t.name))
 				// A type sitting in this workspace was made here too, but only the full list carries
 				// `workspace_id`. Inside `admins` the two are indistinguishable — every type lives
 				// there — so the prefix is all there is to go on.
@@ -704,44 +687,40 @@
 		} catch (e) {}
 	}
 
-	function popupListener(event) {
-		console.log('Received oauth popup message', event)
+	// The window the connect was opened in: only its callback page may complete it.
+	let connectPopup: Window | null = null
+
+	function popupListener(event: MessageEvent) {
 		let data = event.data
-		if (!sameTopDomainOrigin(event.origin, window.location.origin)) {
-			console.log(
-				'Received oauth popup message from different origin',
-				event.origin,
-				window.location.origin
-			)
-			return
-		}
+		if (!connectResultOrigin(event.origin, window.location.origin)) return
+		if (event.source !== connectPopup) return
 
 		if (data.type == 'success' || data.type == 'error') {
-			window.removeEventListener('message', popupListener)
+			stopListening()
 			processPopupData(data)
 		}
 	}
 
-	function handleStorageEvent(event) {
-		if (event.key === 'oauth-callback') {
-			try {
-				processPopupData(JSON.parse(event.newValue))
-				console.log('OAuth from storage', event.newValue)
-				// Clean up
-				localStorage.removeItem('oauth-callback')
-				window.removeEventListener('storage', handleStorageEvent)
-			} catch (e) {
-				console.error('Error processing oauth-callback', e)
-			}
-		} else {
-			console.log('Storage event', event.key)
-		}
+	// Where the callback answers when the provider severed the popup's `window.opener`.
+	let closeResultChannel: (() => void) | undefined = undefined
+
+	function listenForResult(channel: string) {
+		closeResultChannel?.()
+		closeResultChannel = listenOAuthChannel(channel, (data) => {
+			if (data?.type !== 'success' && data?.type !== 'error') return
+			stopListening()
+			processPopupData(data)
+		})
 	}
 
-	onDestroy(() => {
+	function stopListening() {
 		window.removeEventListener('message', popupListener)
-		window.removeEventListener('storage', handleStorageEvent)
-	})
+		closeResultChannel?.()
+		closeResultChannel = undefined
+	}
+
+	clearStoredOAuthResults()
+	onDestroy(stopListening)
 
 	$effect(() => {
 		if (!effectiveWorkspace) {
@@ -817,13 +796,9 @@
 			})
 			addResourceTypeDisplayName(resourceTypeInfo)
 			const props: Record<string, SchemaProperty> = resourceTypeInfo?.schema?.['properties'] ?? {}
-			const newArgsKeys = Object.keys(props).filter((x) => props?.[x]?.type == 'string') ?? []
-
-			const passwords = newArgsKeys.filter((x) => {
-				return props?.[x]?.password
-			})
+			linkedSecretCandidates = Object.keys(props).filter((x) => props?.[x]?.type == 'string')
 			if (linkedSecrets.length === 0) {
-				linkedSecrets = computeDefaultLinkedSecrets(resourceType, newArgsKeys, passwords)
+				linkedSecrets = defaultSecretFields(resourceType, props)
 			}
 		} catch (err) {
 			resourceTypeInfo = undefined
@@ -920,6 +895,7 @@
 				 * Opens popup for user to authenticate with OAuth provider
 				 */
 				let url: string
+				let resultChannel = NATIVE_OAUTH_CHANNEL
 				if (workspaceAppService) {
 					try {
 						url = await WorkspaceIntegrationService.generateNativeTriggerServiceConnectUrl({
@@ -932,18 +908,25 @@
 						return
 					}
 				} else {
-					const instanceUrl = new URL(`/api/oauth/connect/${connectClient}`, window.location.origin)
+					const instanceUrl = new URL(
+						`/api/oauth/connect/${encodeURIComponent(connectClient)}`,
+						window.location.origin
+					)
 					// An empty `scopes` still overrides the instance's bot scopes.
 					instanceUrl.searchParams.append('scopes', useUserToken ? '' : scopes.join('+'))
 					if (useUserToken) {
 						instanceUrl.searchParams.append('user_scope', scopes.join(','))
 					}
 					extra_params.forEach(([key, value]) => instanceUrl.searchParams.append(key, value))
+					resultChannel = newOAuthChannel()
+					instanceUrl.searchParams.set('channel', resultChannel)
+					instanceUrl.searchParams.set('opener', window.location.origin)
 					url = instanceUrl.toString()
 				}
+				stopListening()
 				window.addEventListener('message', popupListener)
-				window.addEventListener('storage', handleStorageEvent)
-				window.open(url, '_blank', 'popup=true')
+				listenForResult(resultChannel)
+				connectPopup = window.open(url, '_blank', 'popup=true')
 				step += 1
 			}
 		} else {
@@ -1304,11 +1287,17 @@
 				: nativeLanguagesCategory.includes(key)
 					? 2
 					: 3
+	// A deprecated type sinks below everything else, searching or browsing: its description
+	// names the replacement, which should be the one picked.
+	const isDeprecated = (key: string) => (deprecatedResourceTypes.has(key) ? 1 : 0)
 	let navItems = $derived(
-		(searching
-			? (rankedConnectsManual ?? [])
-			: [...(rankedConnectsManual ?? [])].sort((a, b) => browseGroup(a.key) - browseGroup(b.key))
-		).map((x) => x.key)
+		[...(rankedConnectsManual ?? [])]
+			.sort(
+				(a, b) =>
+					isDeprecated(a.key) - isDeprecated(b.key) ||
+					(searching ? 0 : browseGroup(a.key) - browseGroup(b.key))
+			)
+			.map((x) => x.key)
 	)
 
 	// The list starts undefined and renders skeletons; "nothing found" only means something
@@ -1392,6 +1381,9 @@
 					{#if customResourceTypes.has(key)}
 						<Badge verySmall class="px-2 shrink-0">Custom</Badge>
 					{/if}
+					{#if deprecatedResourceTypes.has(key)}
+						<Badge verySmall class="px-2 shrink-0">Deprecated</Badge>
+					{/if}
 					{#if configured && connectsInfo[key].supports_authorization_code}
 						<Badge verySmall color="blue" class="px-2 shrink-0">Log in with your account</Badge>
 					{/if}
@@ -1406,8 +1398,6 @@
 				     the row's own hover is off — two lit rows at once would be ambiguous. -->
 				<ListRow
 					id={rowDomId(index)}
-					aiId={`app-connect-inner-${key}`}
-					aiDescription={`Connect to ${key}${configured ? ', which has an instance OAuth client' : ''}`}
 					{icon}
 					{title}
 					subtitle={resourceTypeDescriptions[key] ? subtitle : undefined}
@@ -1493,6 +1483,7 @@
 					initialPath={fillPath ?? ''}
 					namePlaceholder={resourceType}
 					kind="resource"
+					workspaceOverride={effectiveWorkspace}
 				/>
 			</Label>
 			<LabelsInput bind:labels class="-mt-5" />
@@ -1584,11 +1575,12 @@
 						{resourceTypeInfo}
 						workspace={effectiveWorkspace}
 						onCredentialStored={() => {
-							// `forceSecretValue` files a git_repository's `url` in a secret
-							// variable, for the URLs that carry a token in them. The picker's
-							// does not: the token is stored separately, so that variable would
-							// hold nothing secret and add a second place to keep in step with
-							// the resource.
+							// `defaultSecretFields` files a git_repository's `url` in a secret
+							// variable, for the URLs that carry a token in them. A GitLab or
+							// GitHub App picker's does not: its token is held server-side, so
+							// that variable would hold nothing secret, and a GitHub App
+							// resource whose `url` is a `$var:` is never approved for
+							// non-admin repo_archive reads.
 							linkedSecrets = linkedSecrets.filter((f) => f !== 'url')
 						}}
 						bind:args
@@ -1695,6 +1687,7 @@
 				bind:error={pathError}
 				bind:path
 				kind="resource"
+				workspaceOverride={effectiveWorkspace}
 			/>
 		</Label>
 		<LabelsInput bind:labels class="-mt-5" />

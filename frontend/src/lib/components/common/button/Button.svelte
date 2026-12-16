@@ -12,7 +12,6 @@
 	import type { Placement } from '@floating-ui/core'
 	import { conditionalMelt } from '$lib/utils'
 	import { createDispatcherIfMounted } from '$lib/createDispatcherIfMounted'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 
 	type MenuItem = {
 		label: string
@@ -28,8 +27,6 @@
 	}
 	interface Props {
 		id?: string
-		aiId?: string | undefined
-		aiDescription?: string | undefined
 		/**
 		 * @deprecated Use `unifiedSize` instead
 		 */
@@ -108,8 +105,6 @@
 
 	let {
 		id,
-		aiId = undefined,
-		aiDescription = undefined,
 		size = 'md',
 		spacingSize = size,
 		unifiedSize = undefined,
@@ -363,13 +358,6 @@
 	)}
 	style={wrapperStyle}
 	data-interactive
-	use:triggerableByAI={{
-		id: aiId,
-		description: aiDescription,
-		callback: () => {
-			element?.click()
-		}
-	}}
 >
 	{#if href && !disabled}
 		<a
@@ -497,8 +485,6 @@
 
 	{#if hasDropdown && dropdownItems}
 		<Dropdown
-			aiId={aiId ? `${aiId}-dropdown` : undefined}
-			aiDescription={aiDescription ? `${aiDescription} dropdown` : undefined}
 			items={computeDropdowns(dropdownItems)}
 			class="h-auto w-fit"
 			hidePopup={hideDropdown}

@@ -399,6 +399,7 @@ impl ProviderWithResource {
         } else {
             self.resource.platform.clone()
         };
+        let instance_headers = anthropic_federation.is_some() || self.resource.base_url.is_none();
         let base_url = if self.kind == AIProvider::AWSBedrock {
             String::new()
         } else if anthropic_federation.is_some() {
@@ -440,6 +441,7 @@ impl ProviderWithResource {
                 Default::default()
             },
             windmill_ai_proxy: false,
+            instance_headers,
         })
     }
 
@@ -490,6 +492,7 @@ impl ProviderWithResource {
             // The proxy applies the configured resource's overrides.
             request_overrides: Default::default(),
             windmill_ai_proxy: true,
+            instance_headers: false,
         })
     }
 

@@ -261,6 +261,42 @@ pub async fn read_regular_file(path: &str) -> error::Result<String> {
     .map_err(|e| Error::internal_err(format!("read task failed: {e}")))?
 }
 
+/// Copies `src` to `dst` (created or truncated, mode 0755 on unix), refusing anything but a
+/// regular file at `src` the way [`read_regular_file`] does. Callers check the directories
+/// leading to `src` with [`ensure_regular_job_files`].
+pub async fn copy_regular_file(src: &str, dst: &str) -> error::Result<()> {
+    let (src, dst) = (src.to_string(), dst.to_string());
+    tokio::task::spawn_blocking(move || {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+        }
+        #[cfg(not(unix))]
+        if std::fs::symlink_metadata(&src)?.file_type().is_symlink() {
+            return Err(Error::ExecutionErr(format!("{src} is not a regular file")));
+        }
+        let mut file = opts.open(&src).map_err(|e| {
+            Error::ExecutionErr(format!("{src} could not be opened as a regular file: {e}"))
+        })?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::ExecutionErr(format!("{src} is not a regular file")));
+        }
+        let mut out = std::fs::File::create(&dst)?;
+        std::io::copy(&mut file, &mut out)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            out.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| Error::internal_err(format!("copy task failed: {e}")))?
+}
+
 /// A fresh, uniquely named directory under `job_dir` for a phase that runs package code
 /// (dependency resolution, a build) to write into, so that phase never holds the job dir
 /// itself. The worker takes back only the files it expects (with [`read_regular_file`]), and
@@ -324,6 +360,7 @@ pub async fn transform_json<'a>(
     if !has_match {
         return Ok(None);
     }
+    let budget = InterpolationBudget::new();
     let mut r = HashMap::new();
     for (k, v) in vs {
         let inner_vs = v.get();
@@ -332,7 +369,7 @@ pub async fn transform_json<'a>(
                 error::Error::internal_err(format!("Error while parsing inner arg: {e:#}"))
             })?;
             let transformed =
-                transform_json_value(&k, &client, workspace, value, job, db, 0).await?;
+                transform_json_value(&k, &client, workspace, value, job, db, 0, &budget).await?;
             let as_raw = serde_json::from_value(transformed).map_err(|e| {
                 error::Error::internal_err(format!("Error while parsing inner arg: {e:#}"))
             })?;
@@ -352,6 +389,7 @@ pub async fn transform_json_as_values<'a>(
     db: &Connection,
 ) -> error::Result<HashMap<String, serde_json::Value>> {
     let mut r: HashMap<String, serde_json::Value> = HashMap::new();
+    let budget = InterpolationBudget::new();
     for (k, v) in vs {
         let inner_vs = v.get();
         if arg_needs_interpolation(inner_vs) {
@@ -359,7 +397,7 @@ pub async fn transform_json_as_values<'a>(
                 error::Error::internal_err(format!("Error while parsing inner arg: {e:#}"))
             })?;
             let transformed =
-                transform_json_value(&k, &client, workspace, value, job, db, 0).await?;
+                transform_json_value(&k, &client, workspace, value, job, db, 0, &budget).await?;
             let as_raw = serde_json::from_value(transformed).map_err(|e| {
                 error::Error::internal_err(format!("Error while parsing inner arg: {e:#}"))
             })?;
@@ -392,12 +430,11 @@ pub fn parse_npm_config(s: &str) -> (String, Option<String>) {
     return (url, token_opt);
 }
 
-// Defense-in-depth bound on worker-side interpolation recursion. `$res:`
-// resolution is delegated to the API (which enforces its own
-// MAX_RESOURCE_INTERPOLATION_DEPTH), so this only bounds nested
-// object/array structure here, but a finite cap guards against pathological
-// inputs regardless of the API-side guard.
-const MAX_INTERPOLATION_DEPTH: u8 = 50;
+// `$res:` resolution is delegated to the API, which counts against the same
+// limits within each resource; here they bound nested structure and the job's arguments.
+use windmill_common::workspaces::{
+    InterpolationBudget, MAX_RESOURCE_INTERPOLATION_DEPTH as MAX_INTERPOLATION_DEPTH,
+};
 
 #[async_recursion]
 pub async fn transform_json_value(
@@ -408,6 +445,7 @@ pub async fn transform_json_value(
     job: &MiniPulledJob,
     conn: &Connection,
     depth: u8,
+    budget: &InterpolationBudget,
 ) -> error::Result<Value> {
     if depth >= MAX_INTERPOLATION_DEPTH {
         return Err(Error::internal_err(format!(
@@ -417,19 +455,20 @@ pub async fn transform_json_value(
     match v {
         Value::String(y) if y.starts_with("$var:") => {
             let path = y.strip_prefix("$var:").unwrap();
-            client
-                .get_variable_value(path)
-                .await
-                .map(|x| json!(x))
-                .map_err(|e| {
-                    Error::NotFound(format!("Variable {path} not found for `{name}`: {e:#}"))
-                })
-        }
-        Value::String(y) if y.starts_with("$jsonvar:") => {
-            let path = y.strip_prefix("$jsonvar:").unwrap();
+            budget.lookup()?;
             let v = client.get_variable_value(path).await.map_err(|e| {
                 Error::NotFound(format!("Variable {path} not found for `{name}`: {e:#}"))
             })?;
+            budget.charge_variable(path, v.len())?;
+            Ok(json!(v))
+        }
+        Value::String(y) if y.starts_with("$jsonvar:") => {
+            let path = y.strip_prefix("$jsonvar:").unwrap();
+            budget.lookup()?;
+            let v = client.get_variable_value(path).await.map_err(|e| {
+                Error::NotFound(format!("Variable {path} not found for `{name}`: {e:#}"))
+            })?;
+            budget.charge_variable(path, v.len())?;
             serde_json::from_str::<serde_json::Value>(&v).map_err(|e| {
                 Error::internal_err(format!("Failed to parse $jsonvar value as JSON: {e}"))
             })
@@ -442,7 +481,11 @@ pub async fn transform_json_value(
                     "Argument `{name}` is an invalid resource path: {path}",
                 )));
             }
-            client
+            budget.lookup()?;
+            if let Some(v) = budget.cached(path)? {
+                return Ok(v);
+            }
+            let v = client
                 .get_resource_value_interpolated::<serde_json::Value>(
                     path,
                     Some(job.id.to_string()),
@@ -450,7 +493,9 @@ pub async fn transform_json_value(
                 .await
                 .map_err(|e| {
                     Error::NotFound(format!("Resource {path} not found for `{name}`: {e:#}"))
-                })
+                })?;
+            budget.remember(path, &v);
+            Ok(v)
         }
         Value::String(y) if y.starts_with("$encrypted:") => {
             match conn {
@@ -511,8 +556,17 @@ pub async fn transform_json_value(
         Value::Array(mut arr) if depth <= 2 && arr.len() <= 1000 => {
             for i in 0..arr.len() {
                 let val = std::mem::take(&mut arr[i]);
-                arr[i] = transform_json_value(name, client, workspace, val, job, conn, depth + 1)
-                    .await?;
+                arr[i] = transform_json_value(
+                    name,
+                    client,
+                    workspace,
+                    val,
+                    job,
+                    conn,
+                    depth + 1,
+                    budget,
+                )
+                .await?;
             }
             Ok(Value::Array(arr))
         }
@@ -529,7 +583,8 @@ pub async fn transform_json_value(
             for (a, b) in m.clone().into_iter() {
                 m.insert(
                     a.clone(),
-                    transform_json_value(&a, client, workspace, b, job, conn, depth + 1).await?,
+                    transform_json_value(&a, client, workspace, b, job, conn, depth + 1, budget)
+                        .await?,
                 );
             }
             Ok(Value::Object(m))
@@ -538,39 +593,102 @@ pub async fn transform_json_value(
     }
 }
 
-pub async fn read_file_content(path: &str) -> error::Result<String> {
-    let mut file = File::open(path).await?;
-    let mut content = "".to_string();
+/// Opens `path` for reading as a regular file of at most `max_len` bytes. The job's code can
+/// replace any file it leaves in its directory, so the last component is not followed when it is
+/// a link, a FIFO or device is never read from, and the size is checked before the read.
+async fn open_regular_file(path: &str, max_len: u64) -> error::Result<tokio::io::Take<File>> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(true);
+    // NONBLOCK so a FIFO cannot hold the open; it is then refused below.
+    #[cfg(unix)]
+    opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    #[cfg(not(unix))]
+    if tokio::fs::symlink_metadata(path)
+        .await?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(Error::ExecutionErr(format!("{path} is not a regular file")));
+    }
+    let file = opts.open(path).await.map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => Error::from(e),
+        // ELOOP: the last component is a link.
+        _ => Error::ExecutionErr(format!("{path} could not be opened as a regular file: {e}")),
+    })?;
+    let metadata = file.metadata().await?;
+    if !metadata.is_file() {
+        return Err(Error::ExecutionErr(format!("{path} is not a regular file")));
+    }
+    if metadata.len() > max_len {
+        return Err(file_too_big(path, max_len));
+    }
+    // The file can still grow after the check; never read past the limit.
+    Ok(file.take(max_len + 1))
+}
+
+fn file_too_big(path: &str, max_len: u64) -> Error {
+    if *CLOUD_HOSTED && max_len == MAX_RESULT_SIZE as u64 {
+        return cloud_result_too_big();
+    }
+    Error::ExecutionErr(format!(
+        "{path} is larger than the {}MB limit (MAX_RESULT_SIZE_MB)",
+        max_len / (1024 * 1024)
+    ))
+}
+
+/// The most a job-dir file read by the worker may hold.
+fn max_job_file_len() -> u64 {
+    (*windmill_queue::MAX_RESULT_SIZE_MB as u64).saturating_mul(1024 * 1024)
+}
+
+/// The most a result file may hold: the cloud result limit, else `MAX_RESULT_SIZE_MB`.
+fn max_result_file_len() -> u64 {
+    if *CLOUD_HOSTED {
+        MAX_RESULT_SIZE as u64
+    } else {
+        max_job_file_len()
+    }
+}
+
+async fn read_regular_file_capped(path: &str, max_len: u64) -> error::Result<String> {
+    let mut file = open_regular_file(path, max_len).await?;
+    let mut content = String::new();
     file.read_to_string(&mut content).await?;
+    if content.len() as u64 > max_len {
+        return Err(file_too_big(path, max_len));
+    }
     Ok(content)
 }
 
+/// Reads a file of the job directory as text. See [`open_regular_file`] for what is refused.
+pub async fn read_file_content(path: &str) -> error::Result<String> {
+    read_regular_file_capped(path, max_job_file_len()).await
+}
+
 pub async fn read_file_bytes(path: &str) -> error::Result<Vec<u8>> {
-    let mut file = File::open(path).await?;
+    let max_len = max_job_file_len();
+    let mut file = open_regular_file(path, max_len).await?;
     let mut content = Vec::new();
     file.read_to_end(&mut content).await?;
+    if content.len() as u64 > max_len {
+        return Err(file_too_big(path, max_len));
+    }
     Ok(content)
 }
 
 pub use windmill_common::utils::unsafe_raw;
 
-fn check_result_too_big(size: usize) -> error::Result<()> {
-    if *CLOUD_HOSTED && size > MAX_RESULT_SIZE {
-        return Err(error::Error::ExecutionErr("Result is too large for the cloud app (limit 2MB).
+fn cloud_result_too_big() -> Error {
+    error::Error::ExecutionErr("Result is too large for the cloud app (limit 2MB).
 We highly recommend using object to store and pass heavy data (https://www.windmill.dev/docs/core_concepts/object_storage_in_windmill#read-a-file-from-s3-within-a-script)
-Alternatively, if using this script as part of a flow, activate shared folder and use the shared folder to pass heavy data between steps.".to_owned()));
-    };
-    Ok(())
+Alternatively, if using this script as part of a flow, activate shared folder and use the shared folder to pass heavy data between steps.".to_owned())
 }
 
 /// This function assumes that the file contains valid json and will result in UB if it isn't. If
 /// the file is user generated or otherwise not guaranteed to be valid used the
 /// `read_and_check_file` instead
 pub async fn read_file(path: &str) -> error::Result<Box<RawValue>> {
-    let content = read_file_content(path).await?;
-
-    check_result_too_big(content.len())?;
-
+    let content = read_regular_file_capped(path, max_result_file_len()).await?;
     let r = unsafe_raw(content);
     return Ok(r);
 }
@@ -613,9 +731,7 @@ pub async fn read_result(
 }
 
 pub async fn read_and_check_file(path: &str) -> error::Result<Box<RawValue>> {
-    let content = read_file_content(path).await?;
-
-    check_result_too_big(content.len())?;
+    let content = read_regular_file_capped(path, max_result_file_len()).await?;
 
     let raw_value: Box<RawValue> =
         serde_json::from_str(&content).map_err(|e| anyhow!("{} is not valid json: {}", path, e))?;
@@ -746,7 +862,15 @@ async fn get_job_variables(
         });
     }
 
-    Ok(build_envs_map(variables).await)
+    let mut envs = build_envs_map(variables).await;
+    if windmill_common::git_sync_oss::is_git_sync_job(&job.kind, job.runnable_path.as_deref()) {
+        // `run_language_executor` sets the job's own user-level file.
+        envs.remove("GIT_CONFIG_GLOBAL");
+        envs.extend(windmill_common::git_sync_oss::git_sync_job_git_env(
+            job.runnable_path.as_deref(),
+        ));
+    }
+    Ok(envs)
 }
 
 #[cfg(feature = "private")]
@@ -788,7 +912,10 @@ pub(crate) async fn dedicated_job_env(
         ("WM_FLOW_JOB_ID", id(job.parent_job)),
         ("WM_ROOT_FLOW_JOB_ID", id(job.flow_innermost_root_job)),
         ("WM_ROOT_JOB_ID", get_root_job_id(job).to_string()),
-        ("WM_FLOW_STEP_ID", job.flow_step_id.clone().unwrap_or_default()),
+        (
+            "WM_FLOW_STEP_ID",
+            job.flow_step_id.clone().unwrap_or_default(),
+        ),
         ("WM_FLOW_PATH", flow_path.unwrap_or_default()),
         ("WM_TOKEN", token.to_string()),
         ("WM_EMAIL", job.permissioned_as_email.clone()),
@@ -1887,8 +2014,8 @@ fn bind_mount_block(jail_tmp: &str) -> String {
 ///
 /// **Caller contract**: `job_dir` must be a trusted, worker-allocated job
 /// directory (typically `{worker_dir}/{job_id}`). In disk-backed mode this
-/// function creates `{job_dir}/jail_tmp` and bind-mounts it as `/tmp` with
-/// `rw: true`. Callers must not pass user-controlled paths.
+/// function creates `{job_dir}/jail_tmp` and bind-mounts a new subdirectory of
+/// it as `/tmp` with `rw: true`. Callers must not pass user-controlled paths.
 ///
 /// Some executors (e.g. the bun codebase path) extract user-supplied archives
 /// into `job_dir` before this resolver runs, so the resolver actively refuses
@@ -1896,21 +2023,72 @@ fn bind_mount_block(jail_tmp: &str) -> String {
 /// avoid bind-mounting an attacker-controlled host directory as `/tmp`.
 ///
 /// When the `nsjail_tmp_backing` instance setting is `"disk"`, returns a
-/// disk-backed bind mount of `{job_dir}/jail_tmp` after creating the
-/// directory. If creation or the pre-existence check fails, logs an error and
+/// disk-backed bind mount of a new directory under `{job_dir}/jail_tmp`. If creation or the pre-existence check fails, logs an error and
 /// falls back to the historical tmpfs block so the job can still start. For
 /// any other value (including unset, `"tmpfs"`, or unrecognized), returns the
 /// historical RAM-backed tmpfs mount sized via `nsjail_tmpfs_size_mb`.
 pub(crate) async fn resolve_nsjail_tmp_mount_block(job_dir: &str) -> String {
+    resolve_nsjail_tmp(job_dir).await.mount_block()
+}
+
+/// The `/tmp` backing of the jails of one job dir, resolved once. Each
+/// [`NsjailTmp::mount_block`] is a `/tmp` of its own, so what one jail leaves in
+/// its `/tmp` (a build, a download) is never seen by another.
+#[derive(Clone)]
+pub(crate) struct NsjailTmp {
+    size_bytes: String,
+    /// `{job_dir}/jail_tmp` in disk-backed mode.
+    disk_root: Option<String>,
+}
+
+impl NsjailTmp {
+    pub(crate) fn mount_block(&self) -> String {
+        self.mount().0
+    }
+
+    /// The mount block, and the directory backing it when it is on disk.
+    fn mount(&self) -> (String, Option<String>) {
+        let Some(root) = &self.disk_root else {
+            return (tmpfs_mount_block(&self.size_bytes), None);
+        };
+        let dir = format!("{root}/{}", uuid::Uuid::new_v4().simple());
+        match std::fs::create_dir(&dir) {
+            Ok(()) => (bind_mount_block(&dir), Some(dir)),
+            Err(e) => {
+                tracing::error!(
+                    "Failed to create nsjail disk-backed /tmp at {dir}: {e:?}; \
+                     falling back to tmpfs for this jail."
+                );
+                (tmpfs_mount_block(&self.size_bytes), None)
+            }
+        }
+    }
+}
+
+pub(crate) async fn resolve_nsjail_tmp(job_dir: &str) -> NsjailTmp {
     let disk_backed = NSJAIL_TMP_BACKING
         .read()
         .await
         .as_deref()
         .map(|v| v.eq_ignore_ascii_case(NSJAIL_TMP_BACKING_DISK))
         .unwrap_or(false);
+    resolve_nsjail_tmp_backing(job_dir, disk_backed).await
+}
+
+/// The `/tmp` of a dedicated worker's long-lived jail: on the worker's disk whatever the
+/// `nsjail_tmp_backing` setting, since what its jobs leave there adds up over the life of
+/// the process instead of going with each job. Returns the mount block and the directory
+/// backing it, for the caller to remove when the process ends.
+#[cfg(feature = "private")]
+pub(crate) async fn dedicated_nsjail_tmp(job_dir: &str) -> (String, Option<String>) {
+    resolve_nsjail_tmp_backing(job_dir, true).await.mount()
+}
+
+async fn resolve_nsjail_tmp_backing(job_dir: &str, disk_backed: bool) -> NsjailTmp {
     let size_bytes = resolve_nsjail_tmpfs_size_bytes().await;
+    let tmpfs = |size_bytes| NsjailTmp { size_bytes, disk_root: None };
     if !disk_backed {
-        return tmpfs_mount_block(&size_bytes);
+        return tmpfs(size_bytes);
     }
     let jail_tmp = format!("{job_dir}/{NSJAIL_TMP_BIND_SUBDIR}");
 
@@ -1932,12 +2110,12 @@ pub(crate) async fn resolve_nsjail_tmp_mount_block(job_dir: &str) -> String {
                     "Failed to create nsjail disk-backed /tmp at {jail_tmp}: {e:?}; \
                      falling back to tmpfs for this job."
                 );
-                return tmpfs_mount_block(&size_bytes);
+                return tmpfs(size_bytes);
             }
         }
         Ok(meta) if meta.is_dir() => {
             // Real directory left over from an earlier nsjail invocation in
-            // this same job_dir — safe to reuse.
+            // this same job_dir; each jail gets its own subdirectory of it.
         }
         Ok(_) => {
             tracing::error!(
@@ -1946,17 +2124,17 @@ pub(crate) async fn resolve_nsjail_tmp_mount_block(job_dir: &str) -> String {
                  planted by a user-controlled archive). Falling back to \
                  RAM-backed tmpfs for this job."
             );
-            return tmpfs_mount_block(&size_bytes);
+            return tmpfs(size_bytes);
         }
         Err(e) => {
             tracing::error!(
                 "Failed to stat nsjail disk-backed /tmp at {jail_tmp}: {e:?}; \
                  falling back to tmpfs for this job."
             );
-            return tmpfs_mount_block(&size_bytes);
+            return tmpfs(size_bytes);
         }
     }
-    bind_mount_block(&jail_tmp)
+    NsjailTmp { size_bytes, disk_root: Some(jail_tmp) }
 }
 
 #[cfg(test)]
@@ -2098,7 +2276,7 @@ mod nsjail_tmp_mount_tests {
             "jail_tmp dir should have been created at {expected_dir}"
         );
         assert!(block.contains("is_bind: true"));
-        assert!(block.contains(&format!("src: \"{expected_dir}\"")));
+        assert!(block.contains(&format!("src: \"{expected_dir}/")));
     }
 
     /// Disk-backed branch fallback: if `create_dir_all` fails, we must emit
@@ -2170,10 +2348,9 @@ mod nsjail_tmp_mount_tests {
     /// Sequential resolver calls in the same `job_dir` (e.g. Python uv install
     /// → Python run, Ruby install → run, Rust build → run) must keep using
     /// the bind mount instead of silently falling back to tmpfs on the
-    /// second call. The first call creates `jail_tmp`; subsequent calls see
-    /// it as a pre-existing real directory and must accept it.
+    /// second call, each with a `/tmp` of its own under `jail_tmp`.
     #[tokio::test]
-    async fn disk_backed_reuses_jail_tmp_across_sequential_calls() {
+    async fn disk_backed_gives_each_call_its_own_dir_under_jail_tmp() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let job_dir = tmp.path().to_str().expect("utf8 path").to_string();
         let expected_dir = format!("{job_dir}/{NSJAIL_TMP_BIND_SUBDIR}");
@@ -2194,7 +2371,13 @@ mod nsjail_tmp_mount_tests {
             second.contains("is_bind: true"),
             "second call regressed to tmpfs: {second}"
         );
-        assert!(second.contains(&format!("src: \"{expected_dir}\"")));
+        for block in [&first, &second] {
+            assert!(
+                block.contains(&format!("src: \"{expected_dir}/")),
+                "{block}"
+            );
+        }
+        assert_ne!(first, second);
     }
 }
 
@@ -2312,7 +2495,11 @@ pub async fn cached_result_path(
         job.cache_ignore_s3_path.unwrap_or(false),
     )
     .await;
-    Ok(format!("g/results/{:064x}", hasher.finalize()))
+    Ok(format!(
+        "g/{}/{:064x}",
+        windmill_common::RESULT_CACHE_GROUP,
+        hasher.finalize()
+    ))
 }
 
 /// The checkpoint step key a workflow-as-code parent seeded for this child at push
@@ -2464,42 +2651,55 @@ impl CachedResource {
 }
 
 lazy_static! {
-    /// In-memory cache for resources.
+    /// In-memory cache of results, keyed by `memory_key`.
     static ref CACHED_RESULTS: Cache<String, Arc<CachedResource>> = Cache::new(1000);
 }
 
+/// The digest in a cached result's path does not cover the workspace, and one worker serves
+/// several workspaces.
+fn memory_key(workspace_id: &str, cached_res_path: &str) -> String {
+    format!("{workspace_id}/{cached_res_path}")
+}
+
+/// Read on the root pool, and only from a row of type `cache`: the row policies give no group
+/// access to cached results, so what a job is served never depends on who holds the group.
 pub async fn get_cached_resource_value_if_valid(
-    _db: &DB,
-    client: &AuthedClient,
-    _workspace_id: &str,
+    db: &DB,
+    workspace_id: &str,
     cached_res_path: &str,
 ) -> Option<Arc<Box<RawValue>>> {
-    let resource = match CACHED_RESULTS
-        .get_value_or_guard_async(cached_res_path)
-        .await
-    {
+    let key = memory_key(workspace_id, cached_res_path);
+    let resource = match CACHED_RESULTS.get_value_or_guard_async(&key).await {
         // check for cache expiration.
         Ok(resource) if resource.expired() => {
-            let _ = CACHED_RESULTS.remove(cached_res_path);
+            let _ = CACHED_RESULTS.remove(&key);
             return None;
         }
         // resource is in cache and not expired, return it.
         Ok(resource) => resource,
         // resource is not in cache, fetch it from the database.
-        Err(entry) => match client
-            .get_resource_value::<CachedResource>(cached_res_path)
-            .await
-            .ok()
-        {
-            None => return None,
-            // check for cache expiration.
-            Some(resource) if resource.expired() => return None,
-            Some(resource) => {
-                let resource = Arc::new(resource);
-                let _ = entry.insert(resource.clone());
-                resource
+        Err(entry) => {
+            let row = sqlx::query_scalar::<_, Json<CachedResource>>(
+                "SELECT value FROM resource
+                 WHERE workspace_id = $1 AND path = $2 AND resource_type = 'cache'",
+            )
+            .bind(workspace_id)
+            .bind(cached_res_path)
+            .fetch_optional(db)
+            .await;
+            match row {
+                Ok(Some(Json(resource))) if !resource.expired() => {
+                    let resource = Arc::new(resource);
+                    let _ = entry.insert(resource.clone());
+                    resource
+                }
+                Ok(_) => return None,
+                Err(e) => {
+                    tracing::warn!("Error reading cached result {cached_res_path}: {e:#}");
+                    return None;
+                }
             }
-        },
+        }
     };
 
     Some(resource.value.clone())
@@ -2517,11 +2717,13 @@ pub async fn save_in_cache(
     let store_cache_resource = CachedResource { expire, value: r };
     let raw_json = Json(&store_cache_resource);
 
+    // A row already at the path is made a plain cache entry again: only those are read back.
     if let Err(e) = sqlx::query!(
         "INSERT INTO resource
         (workspace_id, path, value, resource_type, created_by, edited_at)
         VALUES ($1, $2, $3, $4, $5, now()) ON CONFLICT (workspace_id, path)
-        DO UPDATE SET value = EXCLUDED.value, edited_at = now()",
+        DO UPDATE SET value = EXCLUDED.value, resource_type = EXCLUDED.resource_type,
+            extra_perms = '{}'::jsonb, edited_at = now()",
         job.workspace_id,
         &cached_path,
         raw_json as Json<&CachedResource>,
@@ -2535,7 +2737,10 @@ pub async fn save_in_cache(
     }
 
     // Cache result in-memory.
-    CACHED_RESULTS.insert(cached_path, Arc::new(store_cache_resource));
+    CACHED_RESULTS.insert(
+        memory_key(&job.workspace_id, &cached_path),
+        Arc::new(store_cache_resource),
+    );
 }
 
 pub(crate) fn deno_not_installed_error() -> Error {
@@ -3123,10 +3328,39 @@ mod tests {
             visible_to_owner: false,
             permissioned_as_end_user_email: None,
             viewer_data_access: None,
+            confined: false,
             runnable_settings_handle: None,
             job_token_scopes: None,
             mcp_client: None,
         }
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn a_cached_result_is_served_only_in_its_workspace(pool: sqlx::PgPool) {
+        sqlx::raw_sql(
+            "INSERT INTO workspace (id, name, owner) VALUES ('other', 'other', 'admin');
+             INSERT INTO resource (workspace_id, path, value, resource_type, created_by) VALUES
+               ('admins', 'g/results/a', '{\"expire\": 2000000000, \"value\": 1}', 'cache', 'admin'),
+               ('admins', 'g/results/b', '{\"expire\": 2000000000, \"value\": 2}', 'any', 'admin')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let hit = get_cached_resource_value_if_valid(&pool, "admins", "g/results/a").await;
+        assert_eq!(hit.map(|v| v.get().to_string()).as_deref(), Some("1"));
+        assert!(
+            get_cached_resource_value_if_valid(&pool, "other", "g/results/a")
+                .await
+                .is_none(),
+            "served from another workspace's entry"
+        );
+        assert!(
+            get_cached_resource_value_if_valid(&pool, "admins", "g/results/b")
+                .await
+                .is_none(),
+            "served from a resource that is not a cache entry"
+        );
     }
 
     // A cache hit returns before the job runs, so the key is all that keeps a result computed
@@ -3210,9 +3444,18 @@ mod tests {
         let arr: Vec<Value> = (0..1001).map(|i| json!(format!("$var:x/{i}"))).collect();
         let input = Value::Array(arr.clone());
 
-        let result = transform_json_value("test", &client, "test", input, &job, &conn, 0)
-            .await
-            .unwrap();
+        let result = transform_json_value(
+            "test",
+            &client,
+            "test",
+            input,
+            &job,
+            &conn,
+            0,
+            &InterpolationBudget::new(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(result, Value::Array(arr));
     }
@@ -3228,9 +3471,18 @@ mod tests {
 
         let input = json!(["hello", "world", 42, true, null, {"key": "val"}]);
 
-        let result = transform_json_value("test", &client, "test", input.clone(), &job, &conn, 0)
-            .await
-            .unwrap();
+        let result = transform_json_value(
+            "test",
+            &client,
+            "test",
+            input.clone(),
+            &job,
+            &conn,
+            0,
+            &InterpolationBudget::new(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(result, input);
     }
@@ -3246,7 +3498,17 @@ mod tests {
 
         let input = json!({"urls": ["$var:u/test/nonexistent", "plain"]});
 
-        let result = transform_json_value("test", &client, "test", input, &job, &conn, 0).await;
+        let result = transform_json_value(
+            "test",
+            &client,
+            "test",
+            input,
+            &job,
+            &conn,
+            0,
+            &InterpolationBudget::new(),
+        )
+        .await;
 
         assert!(result.is_err());
     }
@@ -3262,7 +3524,17 @@ mod tests {
 
         let input = json!(["$var:u/test/nonexistent", "plain"]);
 
-        let result = transform_json_value("test", &client, "test", input, &job, &conn, 0).await;
+        let result = transform_json_value(
+            "test",
+            &client,
+            "test",
+            input,
+            &job,
+            &conn,
+            0,
+            &InterpolationBudget::new(),
+        )
+        .await;
 
         assert!(result.is_err());
     }
@@ -3277,9 +3549,18 @@ mod tests {
         let job = test_job();
 
         let input = json!(["$WM_TOKEN", "$WM_JOB_ID"]);
-        let result = transform_json_value("test", &client, "test", input, &job, &conn, 0)
-            .await
-            .unwrap();
+        let result = transform_json_value(
+            "test",
+            &client,
+            "test",
+            input,
+            &job,
+            &conn,
+            0,
+            &InterpolationBudget::new(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(result, json!(["$WM_TOKEN", job.id.to_string()]));
     }
@@ -3308,10 +3589,6 @@ mod tests {
             (
                 "ansible",
                 include_str!("../nsjail/run.ansible.config.proto"),
-            ),
-            (
-                "gem install",
-                include_str!("../nsjail/download.ruby.config.proto"),
             ),
         ] {
             // Line by line: a Windows checkout gives the profiles CRLF endings.
@@ -3464,7 +3741,10 @@ pub(crate) fn validate_relative_path(path: &str, field_name: &str) -> error::Res
 
 #[cfg(all(test, unix))]
 mod job_file_tests {
-    use super::{ensure_regular_job_files, read_regular_file};
+    use super::{
+        ensure_regular_job_files, max_result_file_len, read_and_check_file, read_file_content,
+        read_regular_file, read_result,
+    };
     use std::os::unix::fs::symlink;
 
     #[tokio::test]
@@ -3494,5 +3774,56 @@ mod job_file_tests {
 
         symlink(&outside, job.join("out")).unwrap();
         assert!(ensure_regular_job_files(job_dir, &["out/f"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn result_is_read_only_from_a_regular_file_within_the_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let job = root.path().join("job");
+        std::fs::create_dir(&job).unwrap();
+        std::fs::write(root.path().join("outside.json"), r#"{"kept":true}"#).unwrap();
+        let job_dir = job.to_str().unwrap();
+        let result = job.join("result.json");
+
+        std::fs::write(&result, r#"{"a":1}"#).unwrap();
+        assert_eq!(
+            read_result(job_dir, None).await.unwrap().get(),
+            r#"{"a":1}"#
+        );
+
+        std::fs::remove_file(&result).unwrap();
+        symlink(root.path().join("outside.json"), &result).unwrap();
+        assert!(read_result(job_dir, None).await.is_err());
+        assert!(read_file_content(result.to_str().unwrap()).await.is_err());
+
+        std::fs::remove_file(&result).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&result)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let fifo = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_result(job_dir, None),
+        )
+        .await
+        .expect("a FIFO is refused without blocking");
+        assert!(fifo.is_err());
+
+        std::fs::remove_file(&result).unwrap();
+        std::fs::File::create(&result)
+            .unwrap()
+            .set_len(max_result_file_len() + 1)
+            .unwrap();
+        assert!(read_result(job_dir, None).await.is_err());
+        assert!(read_and_check_file(result.to_str().unwrap()).await.is_err());
+    }
+}
+
+/// The job a parse is for, named in the log line of a parse stopped over a limit.
+pub(crate) fn parse_ctx(job: &MiniPulledJob) -> windmill_parse_helper::ParseCtx<'_> {
+    windmill_parse_helper::ParseCtx {
+        workspace: Some(&job.workspace_id),
+        path: job.runnable_path.as_deref(),
     }
 }

@@ -221,6 +221,8 @@ pub async fn update_dataset(
             // USING, and the row's own extra_perms travels with the rename and would satisfy it
             // for any destination.
             windmill_api_auth::require_owner_of_path(&authed, &path)?;
+            windmill_api_auth::require_rename_destination_writer(&authed, &new_path, &w_id, &db)
+                .await?;
             Some(new_path)
         }
         None => None,

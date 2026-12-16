@@ -34,14 +34,15 @@ fn parse_assets_for_lang(
     lang: &ScriptLang,
     content: &str,
 ) -> Option<Vec<windmill_parser::asset_parser::ParseAssetsResult>> {
+    let ctx = windmill_parse_helper::ParseCtx::NONE;
     let parsed = match lang {
-        ScriptLang::DuckDb => windmill_parser_sql_asset::parse_assets(content),
+        ScriptLang::DuckDb => windmill_parse_helper::sql_assets_blocking(&ctx, content),
         ScriptLang::Bun | ScriptLang::Deno | ScriptLang::Nativets => {
-            windmill_parser_ts_asset::parse_assets(content)
+            windmill_parse_helper::ts_assets_blocking(&ctx, content)
         }
         #[cfg(feature = "python")]
-        ScriptLang::Python3 => windmill_parser_py_asset::parse_assets(content),
-        ScriptLang::Ansible => windmill_parser_yaml::parse_assets(content),
+        ScriptLang::Python3 => windmill_parse_helper::py_assets_blocking(&ctx, content),
+        ScriptLang::Ansible => windmill_parse_helper::ansible_assets_blocking(&ctx, content),
         // dbt is the one language whose assets are not a function of the script
         // content: they come from `manifest.json`, which needs a clone of the
         // project's repo and a dbt invocation. The deploy-time dependency job

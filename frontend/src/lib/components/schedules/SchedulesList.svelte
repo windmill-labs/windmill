@@ -741,8 +741,6 @@
 					disabled={!!$scheduleLock}
 					title={$scheduleLock}
 					on:click={() => scheduleEditor?.openNew(false)}
-					aiId="schedules-add-schedule"
-					aiDescription="Add schedule"
 				>
 					New schedule
 				</Button>
@@ -787,9 +785,7 @@
 							icon: Plus,
 							onClick: () => scheduleEditor?.openNew(false),
 							disabled: !!$scheduleLock || !canDirectDeploy,
-							title: $scheduleLock,
-							aiId: 'schedules-empty-add',
-							aiDescription: 'Add schedule'
+							title: $scheduleLock
 						}}
 					/>
 				{/if}

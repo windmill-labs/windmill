@@ -21,6 +21,7 @@ code is `windmill_common::roles`.
 | `manage_schedules`, `manage_triggers` | bool | yes, see `docs/operator-write-rights.md` |
 | `run` | bool | yes, see [Runs](#runs) |
 | `fork` | bool | yes, at both fork routes; unset by every layer, it is granted exactly to an unrestricted role |
+| `fork_data` | bool | yes, at the fork routes' data table copy (`authorize_copies`); see [Forks](#forks) |
 | `visibility.*` | bool per page | no, UI only |
 
 `compose` is the former operator builder right: the composition-only checks of
@@ -35,6 +36,78 @@ deleting one that a member, invite, auto-invite or instance group mapping still 
 and so is deleting an instance role that a workspace still overrides (the override would fall onto
 `base_for` instead of the definition it was written against).
 
+## Hub scripts
+
+A role without `code` may not name a Hub script or flow (`check_can_name_runnable`), except the
+Hub scripts its role allows (`EffectiveRole::hub_allowance`). A role carries a setting beside its
+capabilities, `hub`: `"all"` (every integration at `write`, those the Hub adds later included) or
+a list `{ <integration>: none | read | write }`, the integration being the script's `app`. The
+`*` key is the level of every integration the list does not name, those the Hub adds later
+included, so `"all"` is `{"*": "write"}`, and `none` excludes one under it. Layered like
+the MCP setting: a workspace override's list replaces the instance definition's as a
+whole, and is not license-gated (a workspace-only role's, like the role, is frozen without one).
+Keys are lowercased on read, since the Hub has both `Slack` and `slack`, and one containing `/` is
+refused, as `<integration>/<ask_id>` is reserved for per-script entries. Forks get it with the
+role overrides.
+
+What the role allows, when it lacks `code`:
+
+- nothing unless it picks scripts (`RoleCapabilities::picks_scripts`: composes flows or apps, or
+  manages schedules or triggers). A list on any other role is kept but never applies, and the
+  settings do not show it;
+- what it sets, `{}` allowing nothing;
+- nothing when no layer sets anything. Absence is closed on purpose: a role stored, applied from a
+  settings file or reconciled from an instance config written before the setting existed carries
+  none, and must not gain the Hub from that. The role editors write `"all"` when a role gains a
+  capability that picks scripts with nothing set, which is how a new role switched to Compose gets
+  every integration.
+
+In the editors, an integration picked by hand is stored even at the `*` level, so a later change
+of the default leaves it where it was; only its reset (or the bulk "Use default") drops the key so
+it follows `*` again. A list that is only `{"*": "write"}` is saved as `"all"`.
+
+The rule reads it through `caller_hub_allowance`, from the role caches. It is not a capability:
+only this rule reads it.
+
+When the role allows anything, naming `hub/<id>/…` asks the Hub (`hub_script_meta`, `GET
+{hub}/scripts/access_meta`, cached 5 minutes per version, with the private Hub's fallback to the
+public one for ids below `PRIVATE_HUB_MIN_VERSION`), and allows it when the version's `app` (from
+the Hub, never the path) is allowed at `write`, or at `read` and the script is read-only, and the
+script is approved and this version was ever approved. An approver marks the whole script read-only,
+and the Hub reports it on each of its versions; a script with no flag can write. Refused
+otherwise, saying which: integration not allowed, script can write but is allowed at read,
+version not approved or not on the Hub, or the Hub unreachable or too old to answer. A role that
+allows nothing refuses without asking. Hub flows stay code-only. The UI offers less than the server
+allows: the flow step "+" menu, trigger script, error handler, AI agent tool, "Use pre-made …
+script", app runnable and schedule pickers offer the Hub scripts the role allows
+(`frontend/src/lib/hubPicks.ts`), while the pickers that copy a script's code still follow `code`
+alone. Those pickers send the
+role's list as `allowed` to both sources they list from, which apply it before cutting their
+results, so scripts the role cannot use never push out the ones it can. A list longer than its inverse
+over the Hub's integrations (`*` at write, the others at their own level) is sent inverted
+(`shorterAllowed`), since pinning hundreds of integrations passes a common proxy's 8 KB URL limit. Every Hub
+gets the list as sent. A private Hub must be updated to windmillhub#250 for it: an older one reads
+`*` as an integration's name, so lists too little, and refuses a list holding `none`, which leaves
+the picker empty. Typed search reads Windmill's copy
+of the Hub's search index, pulled at startup and then every `HUB_EMBEDDINGS_PULLING_INTERVAL_SECS`
+(a day by default), so it trails the Hub: it can offer a script the Hub no longer flags
+read-only, which the save then refuses, and it lists nothing in an integration allowed at Read
+until a pull brings the flags.
+
+The AI chat and the MCP server's `search_hub_scripts`, and the example scripts of
+`get_hub_integration`, also return only the scripts the role allows (with `HubAllowance::allows` on
+the server, `hubPicks` in the flow, app and script chat modes), and their instructions tell such a
+role it may add those: the MCP access profile carries one bit for "allowed some integration", never
+the list. The server's browse of one integration sends the Hub only that integration's entry, so it
+needs no inversion; its typed search sends the list as set to Windmill's copy of the index.
+
+A save resolves the rule before opening its transaction (`HubNaming::resolve`: the caller's role,
+what it allows and the Hub's answer for every Hub path the save may name) and only decides inside it
+(`HubNaming::check`), so an open transaction never waits on the Hub. A trigger or schedule edit
+decides on the paths it adds, which it knows only once it has locked its row. The check runs when
+a path is chosen, never when something saved fires, so a
+saved flow, trigger or schedule keeps running after an integration is withdrawn or a script unapproved.
+
 ## Runs
 
 `run` withdrawn makes a role view-only: its members see what folder and item rights grant,
@@ -42,7 +115,9 @@ runs, logs and results included, and start nothing. `gate_role_runs` sits on the
 refuses every path under `run/`, `run_wait_result/`, `run_and_stream/`, `run_inline/`, `restart/`
 and `add_batch_jobs/` (GET included, which starts runs there), so a run route added under those
 prefixes is gated for free. It lets through the dependency-lock and dynamic-select routes, which
-`code` gates, and `run/workflow_as_code`, a step of a run already started. The three script
+`code` gates, and `run/workflow_as_code`, a step of a run already started. A dynamic select of a
+deployed script or flow runs that runnable's code as the caller, so its handler checks `run`.
+The three script
 preview routes (`run/preview`, `run_inline/preview`, `run_wait_result/preview`) check `run` in
 their handlers instead, after the exemption that lets a running job's SDK send a data table query
 there, since jobs a view-only member owns still run as them. Callers that push
@@ -104,6 +179,15 @@ re-adding cannot undo a mapping that restricts.
 `fork`, like `visibility`, does not make a role restricted: withdrawing it from `developer` must not
 turn every developer into an operator for the raw `is_operator` checks. So the fork routes read it
 from the member's role (`caller_can_fork`), never through `caller_capabilities`' fast path.
+
+`fork_data` lets a fork copy a data table's rows, not only its schema. The copy is a dump made with
+Windmill's own login, so a role holding it gets every row of the data table in a workspace it may
+then write code in, whatever it could read in the parent: it is withheld from every role,
+`developer` included, until a layer sets it, and an admin always holds it (`RoleCapabilities::ADMIN`
+in the role listings). It never covers a data table under roles, whose rows stay an admin's to copy,
+since the copy would bypass the grants. It is read like `fork` (`caller_can_fork_data`) and does
+not make a role restricted. The DB manager's import (`import_pg_database`) is not a fork and keeps
+rows to admins.
 
 ## Who is restricted
 

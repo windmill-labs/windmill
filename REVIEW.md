@@ -58,6 +58,7 @@ For any new `pub fn` / `pub async fn` / exported Svelte component / exported pro
 - (b) the function is placed in a module whose stated purpose matches what it does. Check the module-level doc comment (`//!`) — a config-file reader inside `external_ip.rs` is a P2.
 - (c) it is not half-finished. `pub fn` + `#[allow(dead_code)]` + a `TODO` is a smell that says the function should land together with its caller, not separately. Cite the relevant `AGENTS.md` rule.
 - (d) input validation defends against injection / traversal / overflow / NUL bytes at every parameter that may be caller-controlled.
+- (e) a new or changed route handler that reads or writes an object named by the request applies the token's path scope itself (see "Token path scopes" in `docs/auth-surface.md`). A handler that acts on a request-named path without `check_scopes`, or a listing without the scope path filter, is a P1.
 
 ## Test coverage assessment
 
