@@ -5,7 +5,8 @@
 	import AssistantMessage from './AssistantMessage.svelte'
 	import { getChatViewHost } from './chatViewHost'
 	import { Button } from '$lib/components/common'
-	import { Undo2Icon } from 'lucide-svelte'
+	import { Pin, Undo2Icon } from 'lucide-svelte'
+	import { isPinnable } from './pinnedMessages'
 	import AIChatInput from './AIChatInput.svelte'
 	import { createAttachedFileContextElement, type ContextElement } from './context'
 	import ToolExecutionDisplay from './ToolExecutionDisplay.svelte'
@@ -63,6 +64,9 @@
 		inGroup = false
 	}: Props = $props()
 
+	const pinnable = $derived(!!chatHost.supportsPinning && isPinnable(message))
+	const pinned = $derived(pinnable && (chatHost.isPinned?.(message) ?? false))
+
 	// The edit box edits a copy of THIS message's original context, not the live
 	// selection: chips are one-shot and gone from the selection by edit time, so
 	// binding the live selection would show the wrong chips and let a submit send
@@ -101,6 +105,7 @@
 		)}
 		role="button"
 		tabindex="0"
+		data-chat-message={messageIndex}
 		onclick={() => editMessage()}
 		onkeydown={() => {}}
 	>
@@ -163,6 +168,8 @@
 							{message}
 							workspace={messageWorkspace}
 							showActions={showAnswerActions}
+							{pinned}
+							onTogglePin={pinnable ? () => chatHost.togglePin?.(message) : undefined}
 						/></div
 					>
 				{:else if message.role === 'tool'}
@@ -195,24 +202,51 @@
 					     chips — no empty bubble (empty sends require chips, images, or
 					     files to go out). -->
 					{#if message.content.trim() !== ''}
-						<div
-							data-user-bubble={messageIndex}
-							class="text-xs px-3 py-2 w-fit max-w-[min(32rem,100%)] bg-surface-accent-selected text-accent rounded-lg relative group break-words"
-						>
-							{#each segments(messageDraft(message)) as seg}{#if seg.type === 'text'}<span
-										class="whitespace-pre-wrap">{seg.value}</span
-									>{:else if expandedPastes.has(seg.att.id)}<button
-										type="button"
-										class="my-0.5 px-1.5 py-0.5 rounded bg-surface-secondary text-secondary text-2xs"
-										onclick={(e) => togglePaste(e, seg.att.id)}
-										>{lineCountLabel(seg.att.lines)} · click to collapse</button
-									><span class="block whitespace-pre-wrap mt-1">{seg.att.content}</span
-									>{:else}<button
-										type="button"
-										class="px-1.5 py-0.5 rounded bg-surface-secondary text-secondary text-2xs"
-										onclick={(e) => togglePaste(e, seg.att.id)}
-										>Pasted {lineCountLabel(seg.att.lines)} · click to expand</button
-									>{/if}{/each}
+						<!-- The pin sits beside the bubble, outside it: the bubble's own click edits the
+						     message. Shown on hover, and kept on show once pinned. -->
+						<div class="group/user flex items-center gap-1">
+							<div
+								data-user-bubble={messageIndex}
+								class="text-xs px-3 py-2 w-fit max-w-[min(32rem,100%)] bg-surface-accent-selected text-accent rounded-lg relative group break-words"
+							>
+								{#each segments(messageDraft(message)) as seg}{#if seg.type === 'text'}<span
+											class="whitespace-pre-wrap">{seg.value}</span
+										>{:else if expandedPastes.has(seg.att.id)}<button
+											type="button"
+											class="my-0.5 px-1.5 py-0.5 rounded bg-surface-secondary text-secondary text-2xs"
+											onclick={(e) => togglePaste(e, seg.att.id)}
+											>{lineCountLabel(seg.att.lines)} · click to collapse</button
+										><span class="block whitespace-pre-wrap mt-1">{seg.att.content}</span
+										>{:else}<button
+											type="button"
+											class="px-1.5 py-0.5 rounded bg-surface-secondary text-secondary text-2xs"
+											onclick={(e) => togglePaste(e, seg.att.id)}
+											>Pasted {lineCountLabel(seg.att.lines)} · click to expand</button
+										>{/if}{/each}
+							</div>
+							{#if pinnable}
+								<!-- svelte-ignore a11y_no_static_element_interactions -->
+								<div
+									class={twMerge(
+										'shrink-0 transition-opacity duration-150',
+										pinned
+											? 'opacity-100'
+											: 'opacity-0 group-hover/user:opacity-100 focus-within:opacity-100'
+									)}
+									onclick={(e) => e.stopPropagation()}
+									onkeydown={(e) => e.stopPropagation()}
+								>
+									<Button
+										variant="subtle"
+										unifiedSize="xs"
+										iconOnly
+										selected={pinned}
+										title={pinned ? 'Unpin' : 'Pin to this session'}
+										startIcon={{ icon: Pin, classes: pinned ? 'fill-current' : '' }}
+										onClick={() => chatHost.togglePin?.(message)}
+									/>
+								</div>
+							{/if}
 						</div>
 					{/if}
 				{/if}

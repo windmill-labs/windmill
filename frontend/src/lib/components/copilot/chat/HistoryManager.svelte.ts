@@ -6,6 +6,7 @@ import {
 } from 'idb'
 import type { ChatJob, DisplayMessage } from './shared'
 import { expanded, messageDraft } from './chatDraft'
+import type { PinnedMessage } from './pinnedMessages'
 import { createLongHash } from '$lib/editorLangUtils'
 import { userScopedDb, type UserScopedDbMigrateDeps } from '$lib/userScopedDb'
 import { emailOfScopedKey, scopedKey, scopedKeyFor } from '$lib/userScopedStorage'
@@ -55,6 +56,9 @@ interface ChatSchema extends IDBSchema {
 			// Notes queued for the model's next turn (see AIChatManager.queueModelNote),
 			// so one queued before a reload still reaches it. Written by setModelNotes.
 			modelNotes?: string[]
+			// Messages the user pinned, each with its own copy of the text so it outlives
+			// compaction. Written by setPinnedMessages.
+			pinnedMessages?: PinnedMessage[]
 		}
 		indexes: { 'by-session': string }
 	}
@@ -333,6 +337,7 @@ export default class HistoryManager {
 			modifiedItems?: string[]
 			backgroundJobs?: ChatJob[]
 			modelNotes?: string[]
+			pinnedMessages?: PinnedMessage[]
 		}
 	> = $state({})
 
@@ -479,6 +484,29 @@ export default class HistoryManager {
 				markSessionDirty(updated.sessionId, chatId, emailOfScopedKey(DB_NAME, db.name))
 			}
 		})
+	}
+
+	// Pins made before the chat's first save, which has no record to write them on yet.
+	#unsavedPins = new Map<string, PinnedMessage[]>()
+
+	async setPinnedMessages(chatId: string, pins: PinnedMessage[]) {
+		const existing = this.savedChats[chatId]
+		if (!existing) {
+			this.#unsavedPins.set(chatId, pins)
+			return
+		}
+		const updated = { ...$state.snapshot(existing), pinnedMessages: pins }
+		this.savedChats = { ...this.savedChats, [chatId]: updated }
+		await this.enqueueDbWrite(async (db) => {
+			await db.put('chats', updated)
+			if (updated.sessionId) {
+				markSessionDirty(updated.sessionId, chatId, emailOfScopedKey(DB_NAME, db.name))
+			}
+		})
+	}
+
+	getPinnedMessages(id: string): PinnedMessage[] {
+		return this.#unsavedPins.get(id) ?? this.savedChats[id]?.pinnedMessages ?? []
 	}
 
 	getPastChats() {
@@ -732,8 +760,17 @@ export default class HistoryManager {
 				// Only setModelNotes changes this field, so every save keeps what it last wrote.
 				...(this.savedChats[this.currentChatId]?.modelNotes !== undefined
 					? { modelNotes: $state.snapshot(this.savedChats[this.currentChatId].modelNotes) }
-					: {})
+					: {}),
+				// Only setPinnedMessages changes this field too.
+				...(this.#unsavedPins.has(this.currentChatId)
+					? { pinnedMessages: this.#unsavedPins.get(this.currentChatId) }
+					: this.savedChats[this.currentChatId]?.pinnedMessages !== undefined
+						? {
+								pinnedMessages: $state.snapshot(this.savedChats[this.currentChatId].pinnedMessages)
+							}
+						: {})
 			}
+			this.#unsavedPins.delete(this.currentChatId)
 			// The mirror mirrors what the DB holds (refs — the snapshot is
 			// dehydrated below before either sees it): a reopened chat hydrates
 			// through the store, reseeding stable blob ids. When IndexedDB is
