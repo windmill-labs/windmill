@@ -866,8 +866,36 @@ export const getAppTools = memo((): Tool<AppAIChatHelpers>[] => [
 	},
 	{
 		def: getExecDatatableSqlToolDef(),
+		requiresConfirmation: true,
+		confirmAction: 'run',
+		confirmationMessage: 'Execute SQL on datatable',
+		showDetails: true,
+		validateBeforeConfirmation: ({ args, helpers }) => {
+			const parsed = getExecDatatableSqlSchema().safeParse(args)
+			if (!parsed.success) return undefined
+			const refused = datatableRefusal(
+				parsed.data.datatable_name,
+				helpers.getAvailableDatatableNames(),
+				aiChatManager.datatableCreationPolicy,
+				!!parsed.data.new_table
+			)
+			return refused
+				? { label: refused, result: JSON.stringify({ success: false, error: refused }) }
+				: undefined
+		},
 		fn: async ({ args, helpers, toolId, toolCallbacks }) => {
 			const parsedArgs = getExecDatatableSqlSchema().parse(args)
+			// Again after the card: the app's data tables may have changed while it waited.
+			const refused = datatableRefusal(
+				parsedArgs.datatable_name,
+				helpers.getAvailableDatatableNames(),
+				aiChatManager.datatableCreationPolicy,
+				!!parsedArgs.new_table
+			)
+			if (refused) {
+				toolCallbacks.setToolStatus(toolId, { content: refused, error: refused })
+				return JSON.stringify({ success: false, error: refused })
+			}
 
 			// Enforce datatable creation policy when new_table is specified
 			if (parsedArgs.new_table) {
@@ -940,6 +968,26 @@ export const getAppTools = memo((): Tool<AppAIChatHelpers>[] => [
 		}
 	}
 ])
+
+/** Why the app chat may not run SQL on `name`, or undefined when it may: the app's own data
+ * tables, plus, for a new table, the data table the user chose for creating them. */
+export function datatableRefusal(
+	name: string,
+	appDatatables: readonly string[],
+	policy: { enabled: boolean; datatable: string | undefined },
+	createsTable: boolean
+): string | undefined {
+	if (appDatatables.includes(name)) return undefined
+	if (
+		createsTable &&
+		policy.enabled &&
+		(policy.datatable ?? 'main') === name
+	) {
+		return undefined
+	}
+	const known = appDatatables.length > 0 ? appDatatables.map((d) => `"${d}"`).join(', ') : 'none'
+	return `"${name}" is not one of this app's data tables (${known}). Ask the user to add it to the app first.`
+}
 
 export function prepareAppSystemMessage(customPrompt?: string): ChatCompletionSystemMessageParam {
 	// Get policy early so we can use it in the template
@@ -1140,7 +1188,7 @@ ${policy.schema ? `\n**IMPORTANT**: Always use the schema prefix \`${schemaPrefi
 	}
 
 	if (customPrompt?.trim()) {
-		content = `${content}\nUSER GIVEN INSTRUCTIONS:\n${customPrompt.trim()}`
+		content = `${content}\n\n${customPrompt.trim()}`
 	}
 
 	return {

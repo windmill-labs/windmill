@@ -2,6 +2,7 @@
 	import ResourceDescriptionField from '$lib/components/ResourceDescriptionField.svelte'
 	import { Button, Drawer, DrawerContent } from '$lib/components/common'
 	import Alert from '$lib/components/common/alert/Alert.svelte'
+	import { isWorkspaceModels } from '$lib/components/copilot/workspaceModels'
 	import Badge from '$lib/components/common/badge/Badge.svelte'
 	import Path from '$lib/components/Path.svelte'
 	import Label from '$lib/components/Label.svelte'
@@ -36,6 +37,8 @@
 	} from '../linkedAgentToolsStore.svelte'
 	import { logReusableAgentUsage } from '../agentTelemetry'
 	import { claimLinkedToolsFetch } from '../flowState'
+	import { mcpPassedInputs, wireMcpInputs } from '../mcpPassedInputs'
+	import type { FlowEditorContext } from '../types'
 	import {
 		AgentDraftUnavailable,
 		fetchAgentWithDraft,
@@ -46,7 +49,7 @@
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import type { AgentTool as AgentToolStrict } from '../agentToolUtils'
 	import { resource } from 'runed'
-	import { untrack } from 'svelte'
+	import { getContext, untrack } from 'svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
@@ -182,8 +185,9 @@
 			}
 			const tools = (cfg.tools ?? []) as AgentTool[]
 			const providerRef = cfg.provider?.resource
+			// Workspace models need no access to the key's resource.
 			const providerPath =
-				typeof providerRef === 'string' && providerRef
+				typeof providerRef === 'string' && providerRef && !isWorkspaceModels(providerRef)
 					? providerRef.replace(/^\$res:/, '').replace(/^res:\/\//, '')
 					: undefined
 			let providerOk = true
@@ -231,6 +235,15 @@
 		linkedAgent = linkedInfo
 			? { memory: linkedInfo.config?.memory, provider: linkedInfo.config?.provider }
 			: undefined
+	})
+	// A linked agent whose MCP servers each user passes needs the step to pass them: wired to flow
+	// inputs of the same name once its roster is known, unless the step already sets them.
+	const flowEditorContext = getContext<FlowEditorContext | undefined>('FlowEditorContext')
+	$effect(() => {
+		const tools = linkedInfo?.tools
+		const flowStore = flowEditorContext?.flowStore
+		if (!tools || fromAgentEditor || !flowStore) return
+		untrack(() => wireMcpInputs(flowStore.val, inputTransforms, tools))
 	})
 	let inheritedTools = $derived(linkedInfo?.tools ?? [])
 	let brainParams = $derived(summarizeAgentBrain(linkedInfo?.config))
@@ -457,8 +470,8 @@
 		}
 		agent = path
 		// The brain + tools now live in the resource; a linked step keeps only the flow-local inputs.
+		inputTransforms = flowLocalInputs(inputTransforms, mcpPassedInputs(tools))
 		tools = []
-		inputTransforms = flowLocalInputs(inputTransforms)
 		return true
 	}
 
@@ -504,7 +517,7 @@
 		const cfg = (draft?.args ?? response.value ?? {}) as AIAgentConfig
 		// Preserve the flow-local inputs already wired in the step.
 		const local: Record<string, InputTransform> = {}
-		for (const key of AGENT_FLOW_LOCAL_KEYS) {
+		for (const key of [...AGENT_FLOW_LOCAL_KEYS, ...mcpPassedInputs(cfg.tools)]) {
 			if (inputTransforms?.[key]) {
 				local[key] = inputTransforms[key]
 			}

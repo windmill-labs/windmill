@@ -5,6 +5,7 @@
 	// where the alternative is reading `N of M OK created` out of the log.
 	import { onDestroy, untrack } from 'svelte'
 	import { OpenAPI, JobService } from '$lib/gen'
+	import { apiPath } from '$lib/apiPathParams'
 	import { nodeSelector, parseDbtRun, splitRelation, splitUniqueId } from './parseDbtRun'
 	import { Button } from '$lib/components/common'
 	import { ClipboardCopy, Code2, RefreshCw, TableProperties } from 'lucide-svelte'
@@ -95,7 +96,10 @@
 			if (scriptHash != undefined) params.set('dbt_script_hash', String(scriptHash))
 			// Through the JOB when there is one: `/assets/graph` answers the
 			// workspace-wide question and cannot pin to a run.
-			const path = jobId != undefined ? `/w/${ws}/jobs/dbt_graph/${jobId}` : `/w/${ws}/assets/graph`
+			const path =
+				jobId != undefined
+					? apiPath`/w/${ws}/jobs/dbt_graph/${jobId}`
+					: apiPath`/w/${ws}/assets/graph`
 			// `appendViewToken`, because this is a raw `fetch`: the interceptor that
 			// adds `X-View-Token` is installed on the generated client only, and a
 			// shared run page carries its access in that token.

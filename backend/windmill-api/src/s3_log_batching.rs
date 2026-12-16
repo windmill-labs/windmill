@@ -116,7 +116,7 @@ pub fn flush_s3_batches() {
 pub async fn s3_proxy_log_middleware(request: Request, next: Next) -> Response {
     let s3_info = if request.uri().path().contains("/s3_proxy/") {
         Some(S3ProxyRequest {
-            uri: request.uri().to_string(),
+            uri: crate::tracing_init::RedactedUri(request.uri()).to_string(),
             method: request.method().to_string(),
         })
     } else {

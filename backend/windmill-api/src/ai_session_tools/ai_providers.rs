@@ -7,8 +7,10 @@
 //! client gets one built here from the resources and the AI settings alone, without model
 //! listings, so it can rule out a malformed or unknown provider but never a model id.
 
+use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use windmill_ai::types::AI_SETTINGS_MARKER;
 
 use super::chat::Effect;
 use super::{array, truthy, Ctx, Surface};
@@ -22,6 +24,20 @@ pub(crate) struct Catalog {
     /// not a resource at all.
     #[serde(default)]
     resources_are_complete: bool,
+    /// The models of the workspace AI settings, which a step references with
+    /// `AI_SETTINGS_MARKER`. `None` when the settings could not be read.
+    #[serde(default)]
+    workspace_models: Option<Vec<WorkspaceModel>>,
+    /// The workspace turned workspace models off for flows and agents, so the proxy refuses every step on
+    /// `AI_SETTINGS_MARKER`.
+    #[serde(default)]
+    workspace_models_disabled: bool,
+}
+
+#[derive(Deserialize, Clone)]
+struct WorkspaceModel {
+    kind: String,
+    model: String,
 }
 
 #[derive(Deserialize, Clone)]
@@ -51,7 +67,9 @@ const CHAT_KIND_DECISION_MODELS: &[(&str, &str, &str)] = &[
 ];
 const DECISION_PROVIDER_KINDS: &[&str] = &["typesafe", "cloudflare", "openai", "googleai"];
 const MAX_PROMPTED_MODELS: usize = 25;
-const PROVIDER_SHAPE: &str = r#"{ "type": "static", "value": { "kind": "<provider kind>", "resource": "$res:<resource path>", "model": "<model id>" } }"#;
+const PROVIDER_SHAPE: &str = r#"{ "type": "static", "value": { "kind": "<provider kind>", "resource": "$res:<resource path>" or "$ai_settings", "model": "<model id>" } }"#;
+/// Kinds the workspace models path refuses: their requests need the provider's own client.
+const RESOURCE_ONLY_KINDS: &[&str] = &["googleai", "aws_bedrock"];
 
 /// Every AI agent and AI decision module of a module tree, agent tools included, in the
 /// order the editor's `forEachAiAgentModule` visits them.
@@ -113,6 +131,7 @@ fn provider_refs(modules: &Value) -> Option<Vec<String>> {
             .get("value")
             .and_then(|v| v.get("resource"))
             .and_then(Value::as_str)
+            .filter(|resource| *resource != AI_SETTINGS_MARKER)
         {
             if !refs.iter().any(|r| r == resource) {
                 refs.push(resource.to_string());
@@ -209,6 +228,32 @@ async fn listed_catalog(ctx: &Ctx<'_>) -> Catalog {
         Some(_) => 1,
     };
     candidates.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.1.cmp(&b.1)));
+    // The workspace models path never serves the free tier, so its config offers none.
+    let workspace_models = (!config.is_null()).then(|| {
+        if config.get("free_tier").is_some_and(|v| !v.is_null()) {
+            return vec![];
+        }
+        providers
+            .into_iter()
+            .flatten()
+            .flat_map(|(kind, p)| {
+                array(p.get("models"))
+                    .iter()
+                    .filter_map(|m| m.as_str())
+                    // The proxy serves a legacy `x/thinking` entry as `x`.
+                    .map(|m| m.strip_suffix("/thinking").unwrap_or(m))
+                    .unique()
+                    .map(|model| WorkspaceModel { kind: kind.clone(), model: model.to_string() })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    });
+    let workspace_models_disabled = config
+        .get("workspace_models_in_flows_disabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let workspace_models =
+        workspace_models.map(|m| if workspace_models_disabled { vec![] } else { m });
     let complete = listed_all && candidates.len() <= MAX_PROVIDER_RESOURCES;
     let options = candidates
         .into_iter()
@@ -231,7 +276,12 @@ async fn listed_catalog(ctx: &Ctx<'_>) -> Catalog {
             }
         })
         .collect();
-    Catalog { options, resources_are_complete: complete }
+    Catalog {
+        options,
+        resources_are_complete: complete,
+        workspace_models,
+        workspace_models_disabled,
+    }
 }
 
 struct Issue {
@@ -278,15 +328,18 @@ fn check_provider(value: Option<&Value>, catalog: &Catalog, step_type: &str) -> 
     if step_type != "aidecision" && DECISION_ONLY_KINDS.contains(&kind) {
         return blocking(format!("\"{kind}\" serves decision models, which answer typed questions rather than messages: use an \"aidecision\" step rather than an AI agent"));
     }
-    if !resource.starts_with("$res:") {
+    if !resource.starts_with("$res:") && resource != AI_SETTINGS_MARKER {
         return blocking(format!(
-            "provider.resource must be a \"$res:<resource path>\" reference. Expected {PROVIDER_SHAPE}"
+            "provider.resource must be a \"$res:<resource path>\" reference or \"{AI_SETTINGS_MARKER}\". Expected {PROVIDER_SHAPE}"
         ));
     }
     if model.is_empty() {
         return blocking(format!(
             "provider.model is missing. Expected {PROVIDER_SHAPE}"
         ));
+    }
+    if resource == AI_SETTINGS_MARKER {
+        return check_workspace_model(kind, model, catalog, step_type);
     }
     if catalog.options.is_empty() {
         return catalog.resources_are_complete.then(|| Issue {
@@ -332,6 +385,81 @@ fn check_provider(value: Option<&Value>, catalog: &Catalog, step_type: &str) -> 
         });
     }
     None
+}
+
+/// A provider on the workspace models: the kind must be one the path serves, and the model one
+/// the settings enable.
+fn check_workspace_model(
+    kind: &str,
+    model: &str,
+    catalog: &Catalog,
+    step_type: &str,
+) -> Option<Issue> {
+    if catalog.workspace_models_disabled {
+        return blocking("workspace models are turned off for flows and agents in the AI settings: reference a \"$res:\" AI provider resource instead".to_string());
+    }
+    if RESOURCE_ONLY_KINDS.contains(&kind) {
+        return blocking(format!("\"{kind}\" cannot run on the workspace models: reference a \"$res:\" AI provider resource instead"));
+    }
+    if step_type == "aidecision" && kind != "openai" {
+        return blocking(
+            "an AI decision step on the workspace models runs on kind \"openai\" only".to_string(),
+        );
+    }
+    let Some(models) = &catalog.workspace_models else {
+        return Some(Issue {
+            message: format!(
+                "model \"{model}\" of kind \"{kind}\" may not be enabled in the AI settings"
+            ),
+            blocking: false,
+            settled: false,
+        });
+    };
+    if !models.iter().any(|m| m.kind == kind && m.model == model) {
+        return blocking(format!(
+            "model \"{model}\" of kind \"{kind}\" is not enabled in the AI settings"
+        ));
+    }
+    if let (true, Some((_, decision_model, api))) = (
+        step_type == "aidecision",
+        CHAT_KIND_DECISION_MODELS
+            .iter()
+            .find(|(k, _, _)| *k == kind),
+    ) {
+        if model != *decision_model {
+            return Some(Issue {
+                message: format!(
+                    "model \"{model}\" is not the model {api} is known to serve, \"{decision_model}\""
+                ),
+                blocking: false,
+                settled: false,
+            });
+        }
+    }
+    None
+}
+
+fn describe_workspace_models(models: &[WorkspaceModel]) -> String {
+    let mut by_kind: Vec<(&str, Vec<&str>)> = Vec::new();
+    for m in models
+        .iter()
+        .filter(|m| !RESOURCE_ONLY_KINDS.contains(&m.kind.as_str()))
+    {
+        match by_kind.iter_mut().find(|(kind, _)| *kind == m.kind) {
+            Some((_, ids)) => ids.push(&m.model),
+            None => by_kind.push((&m.kind, vec![&m.model])),
+        }
+    }
+    by_kind
+        .iter()
+        .map(|(kind, ids)| {
+            format!(
+                "- `{AI_SETTINGS_MARKER}` (kind `{kind}`) — models: {}",
+                ids.join(", ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn describe_option(option: &ProviderOption) -> String {
@@ -392,11 +520,18 @@ pub(super) fn validate(
     if errors.is_empty() {
         return Ok(());
     }
+    let workspace = catalog
+        .workspace_models
+        .as_deref()
+        .map(describe_workspace_models)
+        .filter(|d| !d.is_empty())
+        .map(|d| format!("\nWorkspace models:\n{d}"))
+        .unwrap_or_default();
     let hint = if catalog.options.is_empty() {
-        String::new()
+        workspace
     } else {
         format!(
-            "\nAI provider resources in this workspace:\n{}",
+            "{workspace}\nAI provider resources in this workspace:\n{}",
             catalog
                 .options
                 .iter()
@@ -439,6 +574,75 @@ mod tests {
             }]
         }))
         .unwrap()
+    }
+
+    /// A step on the workspace models needs a model the settings enable, not a resource.
+    #[test]
+    fn a_workspace_model_is_checked_against_the_ai_settings() {
+        let step_of = |step_type: &str, kind: &str, model: &str| {
+            json!([{ "id": "a", "value": { "type": step_type, "input_transforms": { "provider": {
+                "type": "static",
+                "value": { "kind": kind, "resource": AI_SETTINGS_MARKER, "model": model }
+            } } } }])
+        };
+        let catalog: Catalog = serde_json::from_value(json!({
+            "resourcesAreComplete": true,
+            "workspaceModels": [
+                { "kind": "anthropic", "model": "claude-x" },
+                { "kind": "openai", "model": "gpt-6-luna" },
+                { "kind": "openai", "model": "gpt-6" }
+            ]
+        }))
+        .unwrap();
+        let mut warnings = vec![];
+        assert!(validate(
+            &step_of("aiagent", "anthropic", "claude-x"),
+            Some(&catalog),
+            &mut warnings
+        )
+        .is_ok());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(validate(
+            &step_of("aiagent", "anthropic", "claude-y"),
+            Some(&catalog),
+            &mut warnings
+        )
+        .is_err());
+        assert!(validate(
+            &step_of("aiagent", "googleai", "gemini"),
+            Some(&catalog),
+            &mut warnings
+        )
+        .is_err());
+
+        // A decision on the workspace models runs on OpenAI only, and is warned off its chat models.
+        let decision = |kind: &str, model: &str| step_of("aidecision", kind, model);
+        assert!(validate(
+            &decision("typesafe", "jev-latest"),
+            Some(&catalog),
+            &mut warnings
+        )
+        .unwrap_err()
+        .contains("runs on kind \"openai\" only"));
+        assert!(validate(
+            &decision("openai", "gpt-6-luna"),
+            Some(&catalog),
+            &mut warnings
+        )
+        .is_ok());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(validate(&decision("openai", "gpt-6"), Some(&catalog), &mut warnings).is_ok());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+
+        // A workspace that turned workspace models off for flows and agents refuses even an enabled model.
+        let off = Catalog { workspace_models_disabled: true, ..catalog };
+        assert!(validate(
+            &step_of("aiagent", "anthropic", "claude-x"),
+            Some(&off),
+            &mut warnings
+        )
+        .unwrap_err()
+        .contains("turned off for flows and agents"));
     }
 
     #[test]

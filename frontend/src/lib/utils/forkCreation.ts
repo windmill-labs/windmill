@@ -1,4 +1,5 @@
 import { WorkspaceService, type CreateWorkspaceFork } from '$lib/gen'
+import { sendUserToast } from '$lib/toast'
 
 const POLL_INTERVAL_MS = 1500
 // How long polls may keep failing, which a rolling deploy's replicas without the status route cause.
@@ -8,6 +9,13 @@ const MAX_FAILING_POLLS_MS = 3 * 60 * 1000
  *  `wm-fork-` prefix; its copies are named like a fork's. */
 export function forkDatatableDbName(forkId: string, name: string): string {
 	return `wm_fork_${forkId.replace(/^wm-fork-/, '').replace(/-/g, '_')}__${name}`
+}
+
+/** What a created fork goes without, such as objects a data table copy could not carry. */
+function reportForkWarnings(warnings: string[]) {
+	for (const warning of warnings) {
+		if (warning) sendUserToast(warning, 'warning', [], undefined, 20000)
+	}
 }
 
 /**
@@ -29,7 +37,10 @@ export async function createWorkspaceForkAndWait(
 		requestBody: fork
 	})
 	// A server without background forks ignores the flag and answers once the fork is created.
-	if (response.startsWith('Created forked workspace')) return
+	if (response.startsWith('Created forked workspace')) {
+		reportForkWarnings(response.split('\n').slice(1))
+		return
+	}
 	opts.onCreationStarted?.(response)
 	await waitForForkCreation(parentWorkspace, response, opts.onStep)
 }
@@ -60,7 +71,10 @@ export async function waitForForkCreation(
 			if (Date.now() - failingSince >= maxFailingMs) throw e
 		}
 		if (result?.status === 'running' && result.step) onStep?.(result.step)
-		if (result?.status === 'completed') return
+		if (result?.status === 'completed') {
+			reportForkWarnings(result.warnings ?? [])
+			return
+		}
 		if (result?.status === 'failed') throw new Error(result.error ?? 'Unknown error')
 		await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS))
 	}

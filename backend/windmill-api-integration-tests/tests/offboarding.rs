@@ -532,6 +532,23 @@ async fn test_offboard_conflicts_underscore_username(db: Pool<Postgres>) -> anyh
     )
     .execute(&db)
     .await?;
+    sqlx::query(
+        "INSERT INTO schedule (workspace_id, path, edited_by, schedule, script_path, permissioned_as)
+         VALUES ('test-workspace', 'u/testxuser/sched', 'testxuser', '0 0 0 * * *', 'u/testxuser/s', 'u/testxuser')",
+    )
+    .execute(&db)
+    .await?;
+
+    let preview: serde_json::Value =
+        authed(client().get(ws_url(port, "offboard_preview/test_user")))
+            .send()
+            .await?
+            .json()
+            .await?;
+    assert!(
+        preview["owned"].as_object().is_some_and(|o| o.is_empty()),
+        "{preview}"
+    );
 
     let resp = authed(client().post(ws_url(port, "offboard/test_user")))
         .json(&json!({ "reassign_to": "u/test-user", "delete_user": false }))
@@ -543,11 +560,16 @@ async fn test_offboard_conflicts_underscore_username(db: Pool<Postgres>) -> anyh
     let untouched: i64 = sqlx::query_scalar(
         "SELECT (SELECT COUNT(*) FROM asset WHERE usage_path = 'u/testxuser/s')
               + (SELECT COUNT(*) FROM dependency_map WHERE importer_path = 'u/testxuser/s')
-              + (SELECT COUNT(*) FROM variable WHERE path = 'u/testxuser/var')",
+              + (SELECT COUNT(*) FROM variable WHERE path = 'u/testxuser/var')
+              + (SELECT COUNT(*) FROM schedule WHERE path = 'u/testxuser/sched'
+                   AND script_path = 'u/testxuser/s' AND permissioned_as = 'u/testxuser')",
     )
     .fetch_one(&db)
     .await?;
-    assert_eq!(untouched, 3, "another user's rows must survive the reassignment");
+    assert_eq!(
+        untouched, 4,
+        "another user's rows must survive the reassignment"
+    );
 
     Ok(())
 }

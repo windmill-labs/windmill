@@ -35,6 +35,26 @@ export type SharedSessionEdit = {
 	draftOnly?: boolean
 }
 
+const LINKABLE_KINDS = new Set([
+	'script',
+	'flow',
+	'app',
+	'raw_app',
+	'resource',
+	'variable',
+	'schedule'
+])
+// The characters the backend's path and workspace id checks accept (any letter or digit, `_`
+// and `-`), plus `.` inside an item segment, never a `.` or `..` segment.
+const ITEM_PATH = /^[ufg](\/(?!\.\.?(\/|$))[\p{Alphabetic}\p{Nd}_.-]+){2,}$/u
+const WORKSPACE_ID = /^[\p{Alphabetic}\p{Nd}_-]+$/u
+
+/** The snapshot's author wrote these fields: only a plain item path in a plain workspace makes
+ * a link, so neither can point the reader at another page or query. */
+export function isLinkableEdit(edit: Pick<SharedSessionEdit, 'kind' | 'path'>, workspace: string) {
+	return LINKABLE_KINDS.has(edit.kind) && ITEM_PATH.test(edit.path) && WORKSPACE_ID.test(workspace)
+}
+
 export type SessionSnapshot = {
 	messages: DisplayMessage[]
 	artifacts: SharedSessionArtifact[]

@@ -1,6 +1,7 @@
 import type { AppInput, EvalInputV2 } from '../inputType'
 import type { App, RichConfigurations } from '../types'
 import { collectOneOfFields } from './appUtilsCore'
+import { apiPath } from '$lib/apiPathParams'
 function filenameExprToRegex(template: string) {
 	const filenameEscaped = template.replaceAll('${file.name}', '<file_name>') // replace filename with placeholder
 	const escapedTemplate = filenameEscaped
@@ -129,7 +130,7 @@ export async function getS3File({
 		if (token && token != '') {
 			params.append('token', token)
 		}
-		return `/api/w/${workspace}/job_helpers/download_s3_file?${params.toString()}${presigned ? `&${presigned}` : ''}`
+		return apiPath`/api/w/${workspace}/job_helpers/download_s3_file?${params.toString()}${presigned ? `&${presigned}` : ''}`
 	}
 
 	const appPathOrUser = defaultIfEmptyString(appPath, `u/${username ?? 'unknown'}/newapp`)
@@ -142,7 +143,7 @@ export async function getS3File({
 		params.append('token', token)
 	}
 
-	return `/api/w/${workspace}/apps_u/download_s3_file/${appPathOrUser}?${params.toString()}${presigned ? `&${presigned}` : ''}`
+	return apiPath`/api/w/${workspace}/apps_u/download_s3_file/${appPathOrUser}?${params.toString()}${presigned ? `&${presigned}` : ''}`
 }
 
 export function computeS3FileViewerPolicy(config: RichConfigurations) {

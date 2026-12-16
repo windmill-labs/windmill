@@ -307,18 +307,67 @@ export function canTestUnsaved(resourceType: string, value?: Record<string, any>
 	return resourceType in objectStorageBody || !!aiResourceProvider(resourceType, value)
 }
 
+/** A string shaped like `$<kind>:<path>` (`$var:`, `$res:`, `$encrypted:`...), which the browser
+ * or the API server would resolve as the caller rather than send as typed. */
+export function findReference(value: unknown): string | undefined {
+	if (typeof value === 'string') return /^\$[a-z_]+:/.test(value) ? value : undefined
+	if (Array.isArray(value)) {
+		for (const v of value) {
+			const found = findReference(v)
+			if (found) return found
+		}
+		return undefined
+	}
+	if (value && typeof value === 'object') return findReference(Object.values(value))
+	return undefined
+}
+
+const ADDRESS_KEY = /url|endpoint|host|domain|server/i
+
+/** Where `testUnsavedResource` sends the value: each field naming an address, or, with none
+ * set, the default the type falls back to. Shown before the test, since the test hands the
+ * secrets to whatever these name. */
+export function connectionTestTargets(resourceType: string, value: Record<string, any>): string[] {
+	const named = Object.entries(value).flatMap(([k, v]) =>
+		ADDRESS_KEY.test(k) && (typeof v === 'string' || typeof v === 'number') && String(v).trim()
+			? [String(v).trim()]
+			: []
+	)
+	if (named.length) return named
+	if (resourceType === 'azure_blob') {
+		return value.accountName ? [`${value.accountName}.blob.core.windows.net`] : []
+	}
+	if (resourceType in objectStorageBody) return ['the default AWS S3 endpoint']
+	const provider = aiResourceProvider(resourceType, value)
+	return provider ? [`the default ${provider} API`] : []
+}
+
 /** Tests values the user has typed but not saved. Only where the test writes nothing: a storage
  * test is a request to the API server and an AI key goes to the AI proxy in a header. A database
- * test runs as a job whose arguments stay in its run history, so it waits for the save. */
+ * test runs as a job whose arguments stay in its run history, so it waits for the save.
+ *
+ * `literal`: the value is tested exactly as given, and one holding a reference is refused
+ * rather than resolved — for values someone other than the user prepared. */
 export async function testUnsavedResource({
 	workspace,
 	resourceType,
-	value
+	value,
+	literal = false
 }: {
 	workspace: string
 	resourceType: string
 	value: Record<string, any>
+	literal?: boolean
 }): Promise<ConnectionTestResult | undefined> {
+	if (literal) {
+		const reference = findReference(value)
+		if (reference) {
+			return {
+				ok: false,
+				error: `"${reference}" is a reference, not a value: enter the value itself to test it.`
+			}
+		}
+	}
 	if (resourceType in objectStorageBody) {
 		return await testResourceConnection({ workspace, resourceType, args: value })
 	}

@@ -160,6 +160,7 @@ pub async fn handle_resume_action(
     // Call the appropriate function based on the action
     let res = if action == "resume" {
         resume_suspended_job(
+            crate::csrf::CrossSiteGetGuard::SERVER_CALL,
             authed,
             opt_tokened,
             Extension(db.clone()),
@@ -175,6 +176,7 @@ pub async fn handle_resume_action(
         .await
     } else {
         cancel_suspended_job(
+            crate::csrf::CrossSiteGetGuard::SERVER_CALL,
             authed,
             opt_tokened,
             Extension(db.clone()),
@@ -348,7 +350,7 @@ async fn fetch_approval_step(
         ));
     };
     let flow_data =
-        cache::job::fetch_flow_or_preview(db, &job_kind, script_hash, flow_job_id, raw_flow)
+        cache::job::fetch_flow_or_preview(db, w_id, &job_kind, script_hash, flow_job_id, raw_flow)
             .await?;
 
     let flow_value = flow_data.value();

@@ -45,6 +45,7 @@ use db::DB;
 use tokio::task::JoinHandle;
 use windmill_common::global_settings::load_value_from_global_settings;
 use windmill_common::global_settings::EMAIL_DOMAIN_SETTING;
+use windmill_common::inbound_email::{set_listener_status, ListenerStatus};
 use windmill_common::worker::HUB_CACHE_DIR;
 
 use std::fs::DirBuilder;
@@ -79,6 +80,7 @@ mod ai_shared_artifacts;
 mod ai_shared_sessions;
 mod app_versions_retention;
 pub use app_versions_retention::prune_raw_app_versions;
+mod app_icon;
 mod apps;
 mod apps_raw_bundle;
 pub use apps::invalidate_app_policy_cache;
@@ -385,49 +387,53 @@ type ServiceLogIndexReader = windmill_indexer::service_logs_oss::ServiceLogIndex
 #[derive(Clone)]
 pub struct AgentWorkerName(pub String);
 
-/// Middleware that injects a synthetic `ApiAuthed` and JWT-derived worker name
-/// into request extensions.
+/// Refuses any request under `/w/{workspace_id}/agent_workers` without a valid agent token
+/// and records the token's worker name.
 ///
-/// Used for volume proxy endpoints under the agent_workers path, where the
-/// agent JWT auth layer has already validated the request. The volume handlers
-/// need `ApiAuthed` to resolve the workspace S3 client, but the agent JWT
-/// format is incompatible with the standard auth extractor.
-///
-/// The worker name is extracted from the JWT claims rather than trusting
-/// self-reported values in request bodies/query params.
+/// That router is nested after the API's auth layers, so this is the only check its routes
+/// are guaranteed: a handler there that forgets its own `AgentAuth` extractor stays closed.
 #[cfg(feature = "agent_worker_server")]
-async fn inject_agent_authed(
-    request: axum::extract::Request,
+async fn require_agent_token(
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let mut request = request;
+    let token = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").map(|t| t.to_string()));
+    let cache = request.extensions().get::<Arc<AgentCache>>().cloned();
+    let db = request.extensions().get::<DB>().cloned();
+    let worker_name = match (token, cache, db) {
+        (Some(token), Some(cache), Some(db)) => cache.extract_worker_name(&token, &db).await,
+        _ => None,
+    };
+    let Some(worker_name) = worker_name else {
+        return axum::response::IntoResponse::into_response((
+            http::StatusCode::UNAUTHORIZED,
+            "Unauthorized",
+        ));
+    };
+    request
+        .extensions_mut()
+        .insert(AgentWorkerName(worker_name));
+    next.run(request).await
+}
 
-    // Extract worker name from agent JWT via AgentCache
-    // (OSS returns None; EE decodes the JWT and returns the worker name)
-    {
-        let extracted = {
-            let token = request
-                .headers()
-                .get(axum::http::header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.strip_prefix("Bearer ").map(|t| t.to_string()));
-            let cache = request.extensions().get::<Arc<AgentCache>>().cloned();
-            let db = request.extensions().get::<DB>().cloned();
-            match (token, cache, db) {
-                (Some(token), Some(cache), Some(db)) => Some((token, cache, db)),
-                _ => None,
-            }
-        };
-
-        if let Some((token, cache, db)) = extracted {
-            if let Some(worker_name) = cache.extract_worker_name(&token, &db).await {
-                request
-                    .extensions_mut()
-                    .insert(AgentWorkerName(worker_name));
-            }
-        }
+/// Injects a synthetic `ApiAuthed` for the agent volume endpoints, which need one to resolve
+/// the workspace S3 client although the agent JWT format is incompatible with the standard
+/// auth extractor. Only valid behind `require_agent_token`.
+#[cfg(feature = "agent_worker_server")]
+async fn inject_agent_authed(
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if request.extensions().get::<AgentWorkerName>().is_none() {
+        return axum::response::IntoResponse::into_response((
+            http::StatusCode::UNAUTHORIZED,
+            "Unauthorized",
+        ));
     }
-
     request
         .extensions_mut()
         .insert(windmill_api_auth::OptJobAuthed {
@@ -451,6 +457,7 @@ async fn inject_agent_authed(
                 allowed_ips: None,
                 admin_withheld: false,
                 super_admin_withheld: false,
+                extra_scopes: None,
             },
             job_id: None,
         });
@@ -484,7 +491,7 @@ pub async fn run_server(
     let ext_jwks = ExternalJwks::load().await;
     let auth_cache = Arc::new(crate::auth::AuthCache::new(
         db.clone(),
-        std::env::var("SUPERADMIN_SECRET").ok(),
+        windmill_api_auth::SUPERADMIN_SECRET.clone(),
         #[cfg(feature = "enterprise")]
         ext_jwks,
     ));
@@ -577,13 +584,20 @@ pub async fn run_server(
                 let addr = listener
                     .local_addr()
                     .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
-                if let Err(err) = smtp_server.start_listener_thread(addr).await {
-                    tracing::error!("Error starting SMTP server: {err:#}");
-                }
+                set_listener_status(match smtp_server.start_listener_thread(addr).await {
+                    Ok(()) => ListenerStatus::Listening,
+                    Err(err) => {
+                        tracing::error!("Error starting SMTP server: {err:#}");
+                        ListenerStatus::Failed(format!("{err:#}"))
+                    }
+                });
             }
             #[cfg(not(feature = "smtp"))]
             {
                 tracing::info!("SMTP server not started because SMTP feature is not enabled");
+                set_listener_status(ListenerStatus::Failed(
+                    "this Windmill build does not support email triggers".to_string(),
+                ));
             }
         }
     }
@@ -802,7 +816,10 @@ pub async fn run_server(
                         .nest(
                             "/jobs",
                             jobs::workspaced_service()
-                                .layer(axum::middleware::from_fn(gate_role_runs)),
+                                .layer(axum::middleware::from_fn(gate_role_runs))
+                                // Outside the role gate, which authenticates the caller: the
+                                // guard decides whether the session cookie may be used at all.
+                                .layer(axum::middleware::from_fn(csrf::run_request_guard)),
                         )
                         .nest("/debug", windmill_api_debug::workspaced_service())
                         .nest("/native_triggers", {
@@ -840,6 +857,15 @@ pub async fn run_server(
                             {
                                 // Only /approve requires authentication (called by frontend)
                                 mcp::oauth_server::workspaced_authed_service()
+                            }
+
+                            #[cfg(not(feature = "mcp"))]
+                            Router::new()
+                        })
+                        .nest("/mcp/runnable_tools", {
+                            #[cfg(feature = "mcp")]
+                            {
+                                mcp::runnable_tools_service()
                             }
 
                             #[cfg(not(feature = "mcp"))]
@@ -1065,6 +1091,7 @@ pub async fn run_server(
                                 volumes_oss::agent_workspaced_service()
                                     .layer(axum::middleware::from_fn(inject_agent_authed)),
                             )
+                            .layer(axum::middleware::from_fn(require_agent_token))
                             .layer(Extension(agent_cache.clone()))
                     }
                     #[cfg(not(feature = "agent_worker_server"))]
@@ -1219,7 +1246,7 @@ pub async fn run_server(
                 .nest("/health/status", health::status_service())
                 .route("/min_keep_alive_version", get(min_keep_alive_version))
                 .route("/uptodate", get(is_up_to_date))
-                .route("/ee_license", get(ee_license))
+                .route("/ee_license", get(ee_license).layer(cors.clone()))
                 .route("/openapi.yaml", get(openapi))
                 .route("/openapi.json", get(openapi_json)),
         )
@@ -1330,7 +1357,10 @@ pub async fn run_server(
     };
 
     let app = if let Some(domain) = public_app_layer::PUBLIC_APP_DOMAIN.as_ref() {
-        tracing::info!("Public app domain filter enabled for domain: {}", domain);
+        tracing::info!(
+            "Public app domain filter enabled for domain: {domain}, anonymous apps confined to it: {}",
+            windmill_common::apps::anonymous_app_domain().is_some()
+        );
         app.layer(axum::middleware::from_fn(
             public_app_layer::public_app_domain_filter,
         ))

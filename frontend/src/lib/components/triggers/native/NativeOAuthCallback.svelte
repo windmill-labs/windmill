@@ -5,11 +5,13 @@
 	import Alert from '$lib/components/common/alert/Alert.svelte'
 	import { Loader2 } from 'lucide-svelte'
 	import { decodeNativeOAuthState, NATIVE_TRIGGER_SERVICES } from './utils'
+	import { NATIVE_OAUTH_CHANNEL, postToOpener, sendOAuthChannel } from '$lib/oauthChannel'
 
 	/** Finishes a connect made with a workspace OAuth app: exchanges the code, then hands the
 	 * token to the resource connect drawer that opened this window, which saves it. */
 	let error = $state<string | undefined>()
 	let done = $state(false)
+	let undelivered = $state(false)
 
 	async function finish() {
 		const providerError = page.url.searchParams.get('error')
@@ -47,11 +49,12 @@
 		const message = await finish()
 		if (message.type === 'error') error = message.error
 		else done = true
-		if (window.opener) {
-			window.opener.postMessage(message, window.location.origin)
+		if (postToOpener(message)) {
 			window.close()
-		} else {
-			localStorage.setItem('oauth-callback', JSON.stringify(message))
+		} else if (await sendOAuthChannel(NATIVE_OAUTH_CHANNEL, message)) {
+			window.close()
+		} else if (message.type === 'success') {
+			undelivered = true
 		}
 	})
 </script>
@@ -59,6 +62,11 @@
 <div class="max-w-lg mx-auto mt-16 px-4">
 	{#if error}
 		<Alert type="error" title="Could not connect the account">{error}</Alert>
+	{:else if undelivered}
+		<Alert type="warning" title="Connection not saved">
+			The window this connection was started from is no longer waiting for it. Start the
+			connection again from there.
+		</Alert>
 	{:else if done}
 		<Alert type="success" title="Account connected">
 			Return to the window you connected from to save it.

@@ -1,6 +1,6 @@
 use sqlx::postgres::Postgres;
 use sqlx::Pool;
-use windmill_test_utils::{initialize_tracing, set_jwt_secret, ApiServer};
+use windmill_test_utils::{initialize_tracing, queued_job_id, set_jwt_secret, ApiServer};
 
 /// Integration test: exercises every explicit-column query in `tarball_workspace`.
 ///
@@ -391,7 +391,7 @@ async fn test_tarball_export_settings_are_admin_only(db: Pool<Postgres>) -> anyh
         "git-sync",
         300,
         sync_email,
-        &uuid::Uuid::new_v4(),
+        &queued_job_id(&db).await,
         None,
         None,
     )

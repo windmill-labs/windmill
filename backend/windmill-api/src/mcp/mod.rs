@@ -6,6 +6,7 @@
 mod auto_generated_endpoints;
 mod core;
 pub mod external_idp;
+mod role_access;
 mod session;
 mod utils;
 
@@ -16,3 +17,4 @@ pub use core::{
     extract_and_store_workspace_id, extract_workspace_from_token, list_tools_service,
     reject_token_query_param, setup_mcp_server, toolset_service, McpEndpoint,
 };
+pub use role_access::runnable_tools_service;

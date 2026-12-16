@@ -254,6 +254,15 @@
   .image-box img { max-width: 100%; height: auto; }
   .image-box.cut { cursor: zoom-in; }
   .image-box.cut img { max-height: 240px; }
+  .files { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
+  .file-tile { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 8px; border-radius: var(--radius); background: var(--bg-2); }
+  .file-tile .thumb { height: 120px; display: flex; align-items: center; justify-content: center; color: var(--fg-3); }
+  .file-tile .thumb img { max-width: 100%; max-height: 100%; }
+  .file-tile .name { display: flex; align-items: center; gap: 4px; min-width: 0; min-height: 28px; font-size: var(--t-sm); }
+  .file-tile .name span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  button.file-tile { height: auto; padding: 7px; border: 1px solid transparent; font: inherit; color: var(--fg-2); text-align: left; }
+  button.file-tile:hover { background: var(--bg-2); border-color: var(--line); color: var(--fg-em); }
+  button.file-tile .thumb { font-size: calc(var(--t-md) * 2); font-weight: var(--w-medium); color: inherit; }
   .openable .corner { position: absolute; top: 4px; right: 4px; display: flex; gap: 2px; }
   .openable .corner button { min-height: 24px; width: 24px; border: 0; background: var(--bg-2); color: var(--fg-3); }
   .openable .corner button:hover { background: var(--bg); color: var(--fg-em); }
@@ -358,6 +367,7 @@
   let nextId = 1;
   const pending = new Map();
   let host = {};
+  let hostCapabilities = {};
   let toolArgs = {};
   let view = null;
   let run = null;
@@ -440,7 +450,9 @@
     loader: [['path', { d: 'M21 12a9 9 0 1 1-6.219-8.56' }]],
     save: [['path', { d: 'M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z' }], ['path', { d: 'M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7' }], ['path', { d: 'M7 3v4a1 1 0 0 0 1 1h7' }]],
     arrowUp: [['path', { d: 'm5 12 7-7 7 7' }], ['path', { d: 'M12 19V5' }]],
-    arrowDown: [['path', { d: 'M12 5v14' }], ['path', { d: 'm19 12-7 7-7-7' }]]
+    arrowDown: [['path', { d: 'M12 5v14' }], ['path', { d: 'm19 12-7 7-7-7' }]],
+    download: [['path', { d: 'M12 15V3' }], ['path', { d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4' }], ['path', { d: 'm7 10 5 5 5-5' }]],
+    file: [['path', { d: 'M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z' }], ['path', { d: 'M14 2v4a2 2 0 0 0 2 2h4' }]]
   };
   function icon(name) {
     const ns = 'http://www.w3.org/2000/svg';
@@ -577,6 +589,69 @@
     const { type, data } = of.image;
     const src = type === 'svg' ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(data)}` : `data:image/${type};base64,${data}`;
     return el('div', { class: 'image-box' }, el('img', { src, alt: of.result ?? 'Image result' }));
+  }
+
+  // A sandboxed card cannot save a file itself: the host does, from the bytes `load_file`
+  // reads as the user, on a host that says it can.
+  const canDownload = (of) => !!(hostCapabilities.downloadFile && of?.download && of.id);
+  function downloadButton(of, index, label = 'Download') {
+    const button = el('button', { class: label ? 'more-line' : 'icon', type: 'button', title: 'Download', 'aria-label': 'Download' }, icon('download'), label);
+    button.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      setBusy(button, true, 'download');
+      let saved = false;
+      try {
+        const loaded = await callTool('load_file', { workspace_id: of.workspace ?? run.workspace, id: of.id, index });
+        const file = cardData(loaded)['windmill/file'];
+        if (file) {
+          const resource = { uri: `file:///${encodeURIComponent(file.name)}`, mimeType: file.mime_type, blob: file.data };
+          const answer = await request('ui/download-file', { contents: [{ type: 'resource', resource }] });
+          saved = !answer?.isError;
+        }
+      } catch {}
+      setBusy(button, false, 'download');
+      button.title = saved ? 'Download' : 'Not downloaded';
+    });
+    return button;
+  }
+  // A list of files: the first few as tiles, images drawn from small copies, and the rest as one
+  // more tile that opens the run page.
+  function fileTiles(of, url) {
+    const tiles = of.files.map((file, index) => {
+      const thumb = file.image
+        ? el('img', { src: `data:image/${file.image.type};base64,${file.image.data}`, alt: file.name })
+        : icon('file');
+      return el('div', { class: 'file-tile', title: file.name },
+        el('div', { class: 'thumb' }, thumb),
+        el('div', { class: 'name' }, el('span', {}, file.name), canDownload(of) && file.download ? downloadButton(of, index, '') : null));
+    });
+    const more = (of.files_total ?? 0) - of.files.length;
+    if (more > 0) tiles.push(el('button', { class: 'file-tile', type: 'button', title: 'Open the run in Windmill', onclick: () => openLink(url) },
+      el('div', { class: 'thumb' }, `+${more}`),
+      el('div', { class: 'name' }, el('span', {}, plural(more, 'more file')), icon('external'))));
+    return el('div', { class: 'files' }, ...tiles);
+  }
+  // An image drawn from a copy says what the file is: Download saves the file, not the copy.
+  function copyNote({ width, height, bytes, type }) {
+    const size = bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1e3))} KB`;
+    const kind = type === 'webp' ? 'WebP' : String(type).toUpperCase();
+    return `Smaller copy · original ${width} × ${height}, ${size} ${kind}`;
+  }
+  // Under a file result: its tiles, its name, the run page, and saving it.
+  function fileParts(of, url) {
+    const parts = [];
+    const tiled = of.files?.length > 0;
+    if (tiled) parts.push(fileTiles(of, url));
+    if (!of.image) parts.push(el('div', { class: 'step' }, of.result));
+    else if (of.image.original) parts.push(el('div', { class: 'step' }, copyNote(of.image.original)));
+    // A drawn image opens on the run page from its own corner, and a list's other files from
+    // their tile.
+    const more = (of.files_total ?? 0) - (of.files?.length ?? 0);
+    const named = (of.files_total ?? 1) > 1 ? 'Files in Windmill' : 'File in Windmill';
+    const link = of.image || (tiled && more > 0) ? null : linkButton(more > 0 ? `${plural(more, 'more file')} in Windmill` : named, url);
+    const save = canDownload(of) && !of.files?.length ? downloadButton(of, 0) : null;
+    if (link || save) parts.push(el('div', { style: 'display: flex; align-items: center; gap: 12px' }, link, save));
+    return parts;
   }
 
   // A block's corner holds its copy control, as in Windmill, and when it is cut the control
@@ -886,7 +961,8 @@
     more.replaceChildren();
     // A file, image, page or map is named here and shown on the run page.
     if (inline && run?.image && !running) more.append(openable(imageBox(run), true, run.url, 'result'));
-    else if (inline && described && !running) more.append(el('div', { class: 'step' }, run.result), linkButton('File in Windmill', run.url, 'margin-top: 8px'));
+    const files = inline && described && !running ? fileParts(run, run.url) : [];
+    if (files.length) more.append(el('div', { class: 'section', style: run.image ? 'margin-top: 8px' : null }, ...files));
     // A flow waiting on an approval or another event is resumed or canceled on its page.
     if (inline && (status === 'suspended' || (running && run?.waiting))) more.append(...waitingView(run));
     // A saved agent says it once, on its steps line.
@@ -1156,8 +1232,8 @@
     if (failed && stackBody(of)) parts.push(openable(el('pre', { class: 'stack' }, stackBody(of)), false, url, null, errorText(of)));
     if (failed && of.result_cut) parts.push(linkButton('Full error in Windmill', url));
     if (!failed && of.image) parts.push(imageBox(of));
-    else if (!failed && of.result_kind === 'file') parts.push(el('div', { class: 'step' }, of.result), linkButton('File in Windmill', url));
-    else if (!failed && of.result != null) {
+    if (!failed && of.result_kind === 'file') parts.push(...fileParts(of, url));
+    else if (!failed && of.result != null && !of.image) {
       const records = of.status === 'success' ? recordsTable(of.result) : null;
       parts.push(openable(records ?? el('pre', { class: 'result' }, of.result), false, url, null, of.result));
       if (of.result_cut) parts.push(linkButton('Full result in Windmill', url));
@@ -1802,6 +1878,7 @@
     appInfo: { name: 'windmill-card', version: '1.0.0' },
     appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] }
   }).then((result) => {
+    hostCapabilities = result?.hostCapabilities ?? {};
     applyContext(result?.hostContext);
     post({ method: 'ui/notifications/initialized', params: {} });
   }).catch(() => {});

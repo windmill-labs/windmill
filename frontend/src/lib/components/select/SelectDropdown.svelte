@@ -92,7 +92,7 @@
 				keyArrowPos = Math.min(processedItems.length - 1, keyArrowPos + 1)
 			}
 		} else if (e.key === 'Enter' && keyArrowPos !== undefined && processedItems?.[keyArrowPos]) {
-			onSelectValue(processedItems[keyArrowPos])
+			if (!processedItems[keyArrowPos].disabled) onSelectValue(processedItems[keyArrowPos])
 		} else {
 			keyArrowPos = undefined
 			return

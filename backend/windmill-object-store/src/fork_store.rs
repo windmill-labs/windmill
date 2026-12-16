@@ -54,6 +54,15 @@ impl ForkStore {
         &self.keys
     }
 
+    /// This store also reading volume `volume` of `w_id`. The caller must have checked that the
+    /// requester may use that volume.
+    pub fn with_volume_reads(&self, w_id: &str, volume: &str) -> Arc<ForkStore> {
+        Arc::new(ForkStore {
+            inner: self.inner.clone(),
+            keys: Arc::new(self.keys.with_volume_reads(w_id, volume)),
+        })
+    }
+
     /// This store with reads confined to the workspace's own copies.
     pub fn own_only(&self) -> Arc<dyn ObjectStore> {
         Arc::new(ForkStore { inner: self.inner.clone(), keys: Arc::new(self.keys.own_only()) })

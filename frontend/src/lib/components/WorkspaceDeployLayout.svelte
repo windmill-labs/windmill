@@ -18,6 +18,8 @@
 		path: string
 		kind: Kind
 		triggerKind?: string
+		/** An app's icon, drawn in place of its kind glyph. */
+		icon?: unknown
 		[key: string]: unknown
 	}
 
@@ -70,6 +72,9 @@
 		footer?: Snippet
 		/** A resource row that is an AI agent, drawn with the agent's icon. */
 		isAgent?: (item: DeployableItem) => boolean
+		/** The workspace an item's image icon is served from, for an icon read without its
+		 *  image data. */
+		iconWorkspace?: string
 
 		// Callbacks
 		onToggleItem?: (item: DeployableItem) => void
@@ -99,6 +104,7 @@
 		itemActions,
 		footer,
 		isAgent,
+		iconWorkspace,
 		onToggleItem,
 		onSelectAll,
 		onDeselectAll
@@ -212,8 +218,9 @@
 		marked={undefined}
 		kind={isAgent?.(item) ? 'agent' : item.kind}
 		triggerKind={item.triggerKind}
+		icon={item.icon}
 		canFavorite={false}
-		workspaceId=""
+		workspaceId={iconWorkspace ?? ''}
 		{depth}
 	>
 		{#snippet customSummary()}

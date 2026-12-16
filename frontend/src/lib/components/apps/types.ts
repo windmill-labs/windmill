@@ -1,5 +1,6 @@
 import type { Policy } from '$lib/gen'
 import type { History } from '$lib/history.svelte'
+import type { AppIcon } from './appIcon'
 
 import type { Writable } from 'svelte/store'
 import type {
@@ -146,6 +147,8 @@ export interface AppEditorProps {
 	summary: string
 	/** Initial labels for the app, threaded from the loaded app data. */
 	labels?: string[]
+	/** Initial icon, threaded like `labels`. */
+	icon?: AppIcon
 	/** Deployed app value the autosave `discardIf` compares against, so an
 	 * edit reverting to deployed clears the draft instead of leaving a no-op.
 	 * `undefined` for draft-only paths (no deployed baseline). */
@@ -160,6 +163,7 @@ export interface AppEditorProps {
 				policy: any
 				custom_path?: string
 				labels?: string[]
+				icon?: AppIcon
 		  }
 		| undefined
 	version?: number | undefined
@@ -182,7 +186,7 @@ export interface AppEditorProps {
 	// Restoring an older deployment from the history drawer. Threaded through
 	// AppEditorHeader as a callback prop rather than `on:restore` forwarding,
 	// which does not propagate through these runes-mode components.
-	onRestore?: (restoredApp: any) => void
+	onRestore?: (restoredApp: any, version?: number) => void
 	// Fired after a successful deploy, which keeps this editor open: `version` is what
 	// the deploy wrote, for the next draft's fork base, and `head` what is deployed now,
 	// with its author and time. `version` and `head` differ when another deploy landed
@@ -245,6 +249,8 @@ export type App = {
 	 */
 	policy?: Partial<Policy>
 	labels?: string[]
+	/** `null` for none, so a draft that removes the deployed icon says so. */
+	icon?: AppIcon | null
 }
 
 export type ConnectingInput = {
@@ -398,6 +404,18 @@ export type EditorMode = 'dnd' | 'preview'
 export type EditorBreakpoint = 'sm' | 'lg'
 
 export const IS_APP_PUBLIC_CONTEXT_KEY = 'isAppPublicContext' as const
+
+// Set by PublicAppFrame: `value` is true once the viewer trusted this app version in the
+// trust prompt, which covers the markup approval too.
+export const APP_TRUSTED_CONTEXT_KEY = 'appTrustedByViewer' as const
+
+/** The app version the viewer's render decision was made on, when the app renders with the
+ * viewer's session: a loaded value of any other version is not rendered, and `recheck` asks again. */
+export const APP_RENDER_VERSION_CONTEXT_KEY = 'appRenderVersion' as const
+export type AppRenderVersion = {
+	readonly version: number | undefined
+	recheck(loadedVersion: number | undefined): void
+}
 
 // Set by PublicAppFrame in opaque-viewer mode (WIN-2006). Lets the app relay
 // top-level navigations (e.g. navbar links to another app) to the embedder,

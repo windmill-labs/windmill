@@ -31,6 +31,8 @@
 	interface Props {
 		schema: Schema | any
 		hiddenArgs?: string[]
+		/** Lists `deprecated` fields after the others, without touching the schema's own order. */
+		deprecatedLast?: boolean
 		schemaFieldTooltip?: Record<string, string>
 		/** Per-field warning, shown on hover of a warning icon next to the field name. */
 		schemaFieldWarnings?: Record<string, string>
@@ -87,6 +89,7 @@
 	let {
 		schema = $bindable(),
 		hiddenArgs = [],
+		deprecatedLast = false,
 		schemaFieldTooltip = {},
 		schemaFieldWarnings = {},
 		args = $bindable(undefined),
@@ -218,7 +221,13 @@
 	}
 
 	let hidden: Record<string, boolean> = $state({})
-	let fields = $derived(items ?? keys.map((x) => ({ id: x, value: x })))
+	const isDeprecated = (k: string) => schema?.properties?.[k]?.deprecated === true
+	let orderedKeys = $derived(
+		deprecatedLast
+			? [...keys].sort((a, b) => Number(isDeprecated(a)) - Number(isDeprecated(b)))
+			: keys
+	)
+	let fields = $derived(items ?? orderedKeys.map((x) => ({ id: x, value: x })))
 
 	function handleHiddenFields(schema: Schema | any, args: Record<string, any>) {
 		for (const x of fields) {

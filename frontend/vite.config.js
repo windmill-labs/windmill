@@ -178,7 +178,10 @@ const isClientBuild = (bundle) =>
  */
 function assertLeanPublicAppRoutes() {
 	// Route directories, so +page.js counts as well as +page.svelte.
-	const routes = ['/src/routes/public/[workspace]/[...secret]/', '/src/routes/a/[...path]/']
+	const routes = [
+		'/src/routes/public/[workspace]/[...secret]/',
+		'/src/routes/a/[...path=itemPath]/'
+	]
 	const forbidden = [
 		'/src/lib/components/apps/editor/AppPreview.svelte',
 		'/node_modules/monaco-editor/',

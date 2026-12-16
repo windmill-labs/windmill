@@ -24,6 +24,8 @@ pub struct Authed {
     pub mcp_client: Option<String>,
     /// See `ApiAuthed::capabilities`.
     pub capabilities: Option<RoleCapabilities>,
+    /// See `ApiAuthed::extra_scopes`.
+    pub extra_scopes: Option<Vec<String>>,
 }
 
 impl Authed {
@@ -38,6 +40,7 @@ impl Authed {
             scopes: &self.scopes,
             token_prefix: &self.token_prefix,
             capabilities: self.capabilities,
+            confined: crate::scopes::is_confined(self.extra_scopes.as_deref()),
         }
     }
 }
@@ -54,6 +57,8 @@ pub struct AuthedRef<'a> {
     pub scopes: &'a Option<Vec<String>>,
     pub token_prefix: &'a Option<String>,
     pub capabilities: Option<RoleCapabilities>,
+    /// Its `extra_scopes` hold [`CONFINED_SCOPE`](crate::scopes::CONFINED_SCOPE).
+    pub confined: bool,
 }
 
 impl Authable for AuthedRef<'_> {
@@ -231,21 +236,6 @@ impl UserDB {
     where
         T: Authable,
     {
-        let (folders_write, folders_read): &(Vec<_>, Vec<_>) =
-            &authed.folders().into_iter().partition(|x| x.1);
-
-        let mut folders_read = folders_read.clone();
-        folders_read.extend(folders_write.clone());
-
-        // tracing::debug!(
-        //     "Setting role to {} {:?} {:?} {:?} {:?}",
-        //     user,
-        //     authed.username(),
-        //     authed.groups(),
-        //     folders_read,
-        //     folders_write
-        // );
-
         let mut tx = self.db.begin().await?;
 
         if let Some(schema) = PG_SCHEMA.as_ref() {
@@ -255,33 +245,47 @@ impl UserDB {
                 .await?;
         }
 
-        sqlx::query!(
-            "SELECT set_session_context($1, $2, $3, $4, $5, $6)",
-            authed.is_admin(),
-            authed.username(),
-            authed.groups().join(","),
-            authed
-                .groups()
-                .iter()
-                .map(|x| format!("g/{}", x))
-                .collect::<Vec<_>>()
-                .join(","),
-            folders_read
-                .iter()
-                .map(|x| x.0.clone())
-                .collect::<Vec<_>>()
-                .join(","),
-            folders_write
-                .iter()
-                .map(|x| x.0.clone())
-                .collect::<Vec<_>>()
-                .join(",")
-        )
-        .execute(&mut *tx)
-        .await?;
-
+        set_session_context(&mut tx, authed).await?;
         Ok(tx)
     }
+}
+
+/// Makes the rest of the transaction `conn` is in run under `authed`'s row-level security.
+pub async fn set_session_context<T: Authable>(
+    conn: &mut PgConnection,
+    authed: &T,
+) -> Result<(), sqlx::Error> {
+    let (folders_write, folders_read): &(Vec<_>, Vec<_>) =
+        &authed.folders().into_iter().partition(|x| x.1);
+
+    let mut folders_read = folders_read.clone();
+    folders_read.extend(folders_write.clone());
+
+    sqlx::query!(
+        "SELECT set_session_context($1, $2, $3, $4, $5, $6)",
+        authed.is_admin(),
+        authed.username(),
+        authed.groups().join(","),
+        authed
+            .groups()
+            .iter()
+            .map(|x| format!("g/{}", x))
+            .collect::<Vec<_>>()
+            .join(","),
+        folders_read
+            .iter()
+            .map(|x| x.0.clone())
+            .collect::<Vec<_>>()
+            .join(","),
+        folders_write
+            .iter()
+            .map(|x| x.0.clone())
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 pub trait DbExecutor<'b>: Send + Sized + PgExecutor<'b> {

@@ -11,6 +11,7 @@
 	import SettingCard from './instanceSettings/SettingCard.svelte'
 	import SlackAppSetup from './common/slack/SlackAppSetup.svelte'
 	import PkceToggle from './PkceToggle.svelte'
+	import SsoLogoutUrl from './SsoLogoutUrl.svelte'
 
 	interface Props {
 		name: string
@@ -210,6 +211,7 @@
 			{/if}
 			{#if login}
 				<PkceToggle bind:pkce={value['pkce']} />
+				<SsoLogoutUrl bind:logoutUrl={value['logout_url']} />
 			{/if}
 			{#if name == 'google'}
 				<CollapseLink text="Instructions">

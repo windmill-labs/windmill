@@ -36,10 +36,15 @@ struct ToolResponse {
     #[serde(flatten)]
     outcome: ToolOutcome,
     effects: Vec<Effect>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    images: Vec<super::ToolImage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    documents: Vec<super::ToolDocument>,
 }
 
 async fn call_tool(
     authed: ApiAuthed,
+    Extension(db): Extension<windmill_common::DB>,
     Extension(BaseInternalUrl(base_internal_url)): Extension<BaseInternalUrl>,
     Path((w_id, name)): Path<(String, String)>,
     Json(call): Json<ToolCall>,
@@ -51,7 +56,7 @@ async fn call_tool(
             "The AI session tools are only reachable with an unscoped user token".to_string(),
         ));
     }
-    let mut ctx = Ctx::new(&authed, &w_id, &base_internal_url, SessionAccess::Full);
+    let mut ctx = Ctx::new(&authed, &db, &w_id, &base_internal_url, SessionAccess::Full);
     ctx.surface = Surface::Chat;
     ctx.chat = Some(&call.context);
     let outcome =
@@ -63,7 +68,14 @@ async fn call_tool(
                 | CallRefused::NotAvailable(message) => Error::BadRequest(message),
             })?;
     let effects = ctx.effects.into_inner().unwrap();
-    Ok(Json(ToolResponse { outcome, effects }))
+    let (images, documents) = match outcome.is_error {
+        true => (Vec::new(), Vec::new()),
+        false => (
+            ctx.images.into_inner().unwrap(),
+            ctx.documents.into_inner().unwrap(),
+        ),
+    };
+    Ok(Json(ToolResponse { outcome, effects, images, documents }))
 }
 
 /// Browser-held state a tool needs and the server cannot see.
@@ -101,6 +113,10 @@ pub(crate) struct ChatContext {
     /// resolves what will run, `start` queues it with the arguments the form settled on.
     #[serde(default)]
     pub run: Option<RunPhase>,
+    /// The session's model reads images, which the chat hands it in a message after the
+    /// tool results. A text-only model would fail the turn on that message.
+    #[serde(default)]
+    pub reads_images: bool,
 }
 
 #[derive(Deserialize)]

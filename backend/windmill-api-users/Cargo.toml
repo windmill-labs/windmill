@@ -16,10 +16,12 @@ enterprise = ["windmill-common/enterprise"]
 private = ["windmill-common/private"]
 parquet = []
 no_auth = ["windmill-api-auth/no_auth"]
+oauth2 = ["dep:windmill-oauth"]
 
 [dependencies]
 windmill-common = { workspace = true, default-features = false }
 windmill-api-auth.workspace = true
+windmill-oauth = { workspace = true, optional = true }
 windmill-audit.workspace = true
 windmill-git-sync.workspace = true
 

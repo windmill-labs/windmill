@@ -10,10 +10,6 @@ rlimit_cpu: 1000
 rlimit_fsize: 1024
 rlimit_nofile: 64
 
-# The script's env vars, proto-escaped. Set here rather than on the process that
-# execs nsjail: the loader honours `LD_PRELOAD` before the jail exists.
-{ENVARS}
-
 envar: "HOME=/user"
 envar: "LD_LIBRARY_PATH=/usr/local/lib:$LD_LIBRARY_PATH"
 
@@ -25,6 +21,8 @@ clone_newuser: {CLONE_NEWUSER}
 skip_setsid: true
 # No capability needed: writes go to the rw-mounted dirs as the jail's own uid, like the run.* profiles.
 keep_caps: false
+# The worker clears the launcher's environment and sets a fixed list (PATH, HOME, the
+# instance proxies): the gems installed here are shared by every workspace.
 keep_env: true
 mount_proc: true
 
@@ -99,6 +97,12 @@ mount {
     is_bind: true
     mandatory: false
     rw: true
+}
+
+mount {
+    src: {GEMRC}
+    dst: {GEMRC}
+    is_bind: true
 }
 
 mount {

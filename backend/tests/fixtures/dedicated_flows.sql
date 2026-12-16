@@ -326,7 +326,7 @@ E'{"modules":[{"id":"a","value":{"type":"forloopflow","iterator":{"type":"javasc
 -- ============================================================
 INSERT INTO public.script(workspace_id, created_by, content, schema, summary, description, path, hash, language, lock, dedicated_worker) VALUES (
 'test-workspace',
-'system',
+'test-user',
 E'# extra_requirements: f/system/dedicated_double\nfrom .py_dedicated_helper import helper\n\ndef main(x: int):\n    return helper(x) + 100',
 '{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"x":{"type":"number","description":""}},"required":["x"],"type":"object"}',
 '', '',
@@ -456,7 +456,7 @@ E'export function helper(x: number) { return x * 10; }',
 
 INSERT INTO public.script(workspace_id, created_by, content, schema, summary, description, path, hash, language, lock, dedicated_worker) VALUES (
 'test-workspace',
-'system',
+'test-user',
 E'import { helper } from "./dedicated_helper.ts";\n\nexport function main(x: number) { return helper(x) + 1; }',
 '{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"x":{"type":"number","description":""}},"required":["x"],"type":"object"}',
 '', '',
@@ -477,7 +477,7 @@ E'def helper(x: int):\n    return x * 10',
 
 INSERT INTO public.script(workspace_id, created_by, content, schema, summary, description, path, hash, language, lock, dedicated_worker) VALUES (
 'test-workspace',
-'system',
+'test-user',
 E'from .py_dedicated_helper import helper\n\ndef main(x: int):\n    return helper(x) + 1',
 '{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"x":{"type":"number","description":""}},"required":["x"],"type":"object"}',
 '', '',
@@ -598,3 +598,7 @@ E'{"modules":[{"id":"a","value":{"type":"forloopflow","iterator":{"type":"javasc
 'system'
 );
 
+-- Only a flow that enables dedicated_worker gets dedicated subprocesses. The squashed-loop flows
+-- are not dedicated: regular workers run them, and start their loops' runners.
+UPDATE public.flow SET dedicated_worker = true
+WHERE path NOT IN ('f/system/dedicated_flow_runners', 'f/system/dedicated_flow_runners_bash');

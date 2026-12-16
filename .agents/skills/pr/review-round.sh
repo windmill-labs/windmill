@@ -51,7 +51,8 @@ all_verdicts_in() {
         [.[][] | select(.updated_at > $t) | select(.body // "" | test($re))] as $c
         | ($c | any(.user.login == "github-actions[bot]" and (.body | startswith("## Codex Review"))))
           and ($c | any(.user.login == "github-actions[bot]" and (.body | startswith("## Pi Review"))))
-          and ($c | any(.user.login == "claude[bot]"))' >/dev/null
+          and ($c | any(.user.login == "claude[bot]"
+                        or (.user.login == "github-actions[bot]" and (.body | startswith("**Claude")))))' >/dev/null
 }
 DEADLINE=$(( $(date +%s) + 20 * 60 ))
 NO_RUN_DEADLINE=$(( $(date +%s) + 5 * 60 ))
@@ -153,6 +154,13 @@ body_by_header() { # <file> <header-substring>
 body_by_login() { # <file> <login>
   jq -r --arg l "$2" '[.[] | select(.user.login == $l)] | last | .body // empty' "$1"
 }
+# Claude's review is its tracking comment, posted as github-actions[bot] since the action
+# runs on the job's token (claude[bot] on older PRs); the comment opens with "**Claude".
+body_by_claude() { # <file>
+  jq -r '[.[] | select(.user.login == "claude[bot]"
+    or (.user.login == "github-actions[bot]" and (.body // "" | startswith("**Claude"))))]
+    | last | .body // empty' "$1"
+}
 head_ok() { [ "$(head_run_state "$1")" = "completed success" ]; }
 # Latest verdict for a reviewer: prefer this round's comment; if none and the reviewer's
 # head run succeeded (an idempotent /review skipped re-reviewing an already-green head),
@@ -184,7 +192,7 @@ echo
 echo "=== Review round verdicts for $REPO#$PR (head $HEAD_SHA) ==="
 CODEX_BODY=$(verdict_body header '## Codex Review' codex-pr-review.yml)
 report codex "$CODEX_BODY"
-report claude "$(verdict_body login 'claude[bot]' pr-ready-review.yml)"
+report claude "$(verdict_body claude '' pr-ready-review.yml)"
 report pi "$(verdict_body header '## Pi Review' pi-pr-review.yml)"
 CUBIC_BODY=$(jq -r '[.[] | select(.user.login | test("^cubic(-dev-ai)?(\\[bot\\])?$"; "i"))] | last | .body // empty' \
   "$OUT_DIR/pr-reviews.json")

@@ -288,6 +288,20 @@ pub async fn get_item_paths(
     Ok(rows.into_iter().map(|(path,)| path).collect())
 }
 
+/// How many tools `get_items` would list, its cap included, without fetching them.
+pub async fn count_items(
+    user_db: &UserDB,
+    authed: &ApiAuthed,
+    workspace_id: &str,
+    item_type: &str,
+    path_filter: Option<PathFilter<'_>>,
+) -> Result<usize, ErrorData> {
+    let mut sqlb = items_query(authed, workspace_id, "all", item_type, path_filter);
+    sqlb.distinct().field("o.path").limit(ITEMS_FETCH_MAX_LIMIT);
+    let rows: Vec<(String,)> = fetch_items(user_db, authed, &sqlb, item_type).await?;
+    Ok(rows.len())
+}
+
 /// Get scripts from the Hub
 pub async fn get_scripts_from_hub(
     db: &DB,
@@ -811,6 +825,8 @@ pub async fn prepare_push_args(
             main_args.insert(k, to_raw_value(&v));
         }
     }
+    // A tool's arguments are the runnable's inputs, never how it runs.
+    windmill_common::jobs::sanitize_untrusted_args(&mut main_args);
 
     // MCP is not one of the `TRIGGER_KIND` enum values and does not need to be:
     // the per-kind arms of the no-preprocessor heuristic are payload-shape
@@ -1492,6 +1508,7 @@ mod tests {
             allowed_ips: None,
             admin_withheld: false,
             super_admin_withheld: false,
+            extra_scopes: None,
         }
     }
 

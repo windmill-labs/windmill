@@ -5,6 +5,7 @@
 	import { Check, LoaderCircle, Server, X, Cpu } from 'lucide-svelte'
 	import Button from './common/button/Button.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { apiPath } from '$lib/apiPathParams'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -31,7 +32,9 @@
 		apiResult = null
 
 		try {
-			const response = await fetch(`/api/w/${$operatingWorkspace}/ai/check_bedrock_credentials`)
+			const response = await fetch(
+				apiPath`/api/w/${$operatingWorkspace}/ai/check_bedrock_credentials`
+			)
 			if (!response.ok) {
 				throw new Error(`HTTP error: ${response.status}`)
 			}

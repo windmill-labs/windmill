@@ -86,6 +86,37 @@ async fn policy(db: &Pool<Postgres>, path: &str) -> anyhow::Result<Value> {
     .await?)
 }
 
+async fn update_raw(
+    ws: &str,
+    path: &str,
+    token: &str,
+    app: Value,
+) -> anyhow::Result<(u16, String)> {
+    let form = multipart::Form::new()
+        .part(
+            "app",
+            multipart::Part::text(app.to_string()).mime_str("application/json")?,
+        )
+        .part("js", multipart::Part::text("console.log('app')"));
+    let resp = client()
+        .post(format!("{ws}/apps/update_raw/{path}"))
+        .bearer_auth(token)
+        .multipart(form)
+        .send()
+        .await?;
+    Ok((resp.status().as_u16(), resp.text().await?))
+}
+
+async fn versions(db: &Pool<Postgres>, path: &str) -> anyhow::Result<i32> {
+    Ok(sqlx::query_scalar(
+        "SELECT array_length(versions, 1) FROM app
+         WHERE path = $1 AND workspace_id = 'test-workspace'",
+    )
+    .bind(path)
+    .fetch_one(db)
+    .await?)
+}
+
 fn triggerable(key: &str) -> Value {
     json!({ key: { "static_inputs": {}, "one_of_inputs": {} } })
 }
@@ -149,6 +180,57 @@ async fn test_access_mode_only_update(db: Pool<Postgres>) -> anyhow::Result<()> 
     assert_eq!(status, 403, "{body}");
     assert!(body.contains("wm_deployers"), "{body}");
     assert_eq!(policy(&db, SHARED).await?["execution_mode"], "anonymous");
+
+    // Nor can they deploy a value to it without its policy: the app would keep its run-as user,
+    // and the value chooses what runs as them (the modules and lock of a pinned inline script).
+    const VALUE_ONLY: &str = "u/test-user-2/value_only";
+    create(
+        &ws,
+        ADMIN,
+        VALUE_ONLY,
+        json!({ "execution_mode": "publisher" }),
+    )
+    .await?;
+    let (status, body) = update(&ws, VALUE_ONLY, USER, json!({ "value": { "v": 1 } })).await?;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("wm_deployers"), "{body}");
+    assert_eq!(versions(&db, VALUE_ONLY).await?, 1);
+    // Someone who may keep the run-as user does.
+    let (status, body) = update(&ws, VALUE_ONLY, ADMIN, json!({ "value": { "v": 2 } })).await?;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        policy(&db, VALUE_ONLY).await?["on_behalf_of"],
+        "u/test-user"
+    );
+    // With its policy the deploy goes through and rebinds the app to its deployer, after
+    // which a value alone is theirs to deploy.
+    let (status, body) = update(
+        &ws,
+        VALUE_ONLY,
+        USER,
+        json!({ "value": { "v": 3 }, "policy": { "execution_mode": "publisher" } }),
+    )
+    .await?;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        policy(&db, VALUE_ONLY).await?["on_behalf_of"],
+        "u/test-user-2"
+    );
+    let (status, body) = update(&ws, VALUE_ONLY, USER, json!({ "value": { "v": 4 } })).await?;
+    assert_eq!(status, 200, "{body}");
+
+    // The multipart deploy of a full-code app is held to the same rule.
+    const RAW_VALUE_ONLY: &str = "u/test-user-2/raw_value_only";
+    create_raw(&ws, ADMIN, RAW_VALUE_ONLY).await?;
+    let (status, body) = update_raw(
+        &ws,
+        RAW_VALUE_ONLY,
+        USER,
+        json!({ "value": { "files": {}, "runnables": {} } }),
+    )
+    .await?;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(versions(&db, RAW_VALUE_ONLY).await?, 1);
 
     // ========================================
     // 3. A policy without a mode keeps the deployed one.

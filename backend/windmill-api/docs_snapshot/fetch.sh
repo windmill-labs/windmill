@@ -14,6 +14,10 @@ fetch() {
   local name="$1"
   echo "Fetching ${DOCS_ORIGIN}/${name} ..."
   curl -fSL "${DOCS_ORIGIN}/${name}" -o "${DIR}/${name}"
+  # windmill.dev also lists the marketing site's comparison, use-case and
+  # solution pages; the backend embeds this snapshot only for docs search, so
+  # drop everything outside /docs/. The parser filters to /docs/ too, as a guard.
+  python3 "${DIR}/strip_non_docs.py" "${DIR}/${name}"
   # -9 max compression; -n omit the original name/timestamp so the artifact is
   # reproducible and diffs only when the docs actually change.
   gzip -9 -n -c "${DIR}/${name}" > "${DIR}/${name}.gz"

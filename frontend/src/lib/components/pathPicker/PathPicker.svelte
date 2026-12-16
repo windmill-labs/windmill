@@ -22,7 +22,7 @@ is offered as is, so a pattern needs no second input.
 	import { FolderService } from '$lib/gen'
 	import { clickOutside } from '$lib/utils'
 	import GenericDropdown from '../select/GenericDropdown.svelte'
-	import RowIcon from '../common/table/RowIcon.svelte'
+	import ItemIcon from '../common/table/ItemIcon.svelte'
 	import { inputBaseClass, inputBorderClass } from '../text_input/TextInput.svelte'
 	import { useWorkspaceItemsLoader } from '../workspaceItemsLoader.svelte'
 	import {
@@ -443,7 +443,13 @@ is offered as is, so a pattern needs no second input.
 								{@render selectedMark(row.path)}
 							{/if}
 						{:else if row.type === 'item'}
-							<RowIcon kind={row.item.kind} size={12} />
+							<ItemIcon
+								kind={row.item.kind}
+								path={row.item.path}
+								icon={row.item.icon}
+								{workspace}
+								size={12}
+							/>
 							<span class="font-mono truncate shrink-0 max-w-[60%]">
 								{query || navigation === 'flat' ? row.path : lastSegment(row.path)}
 							</span>

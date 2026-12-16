@@ -413,6 +413,13 @@
 		</Alert>
 	{/if}
 
+	{#if !isNew && groupPerms && instance_group && name !== 'all'}
+		<Alert type="warning" title="Ignored">
+			An instance group named {name} takes over this group: everything shared with this group reaches
+			the instance group's members instead, and the members listed here get nothing from it.
+		</Alert>
+	{/if}
+
 	{#if mode === 'new'}
 		<Label label="Group name">
 			<!-- Frozen once the group exists: `createGroup` lands before the member calls, so a

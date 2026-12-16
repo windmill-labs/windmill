@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use anyhow::anyhow;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use windmill_parser::{Arg, MainArgSignature, ObjectProperty, ObjectType, Typ};
 use yaml_rust::{Yaml, YamlEmitter, YamlLoader};
@@ -16,12 +16,132 @@ pub use dbt::{
     DBT_DEFAULT_WAREHOUSE,
 };
 
+/// Nodes that aliases may always add to a document set. `yaml_rust` deep-copies the
+/// anchored node on every alias, so anchors that reference earlier anchors grow the
+/// loaded tree exponentially in the number of nesting levels.
+pub const MAX_ALIAS_EXPANDED_NODES: usize = 100_000;
+/// Beyond [`MAX_ALIAS_EXPANDED_NODES`], aliases may add this many times the nodes written
+/// in the document: heavy but linear reuse (a dereferenced OpenAPI spec expands about 6
+/// times) loads, while nested anchors that double at each level do not.
+pub const MAX_ALIAS_EXPANSION_RATIO: usize = 10;
+pub const MAX_ALIAS_EXPANDED_NODES_ENV: &str = "YAML_MAX_ALIAS_EXPANDED_NODES";
+
+fn max_alias_expanded_nodes() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var(MAX_ALIAS_EXPANDED_NODES_ENV)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(MAX_ALIAS_EXPANDED_NODES)
+    })
+}
+
+/// Deepest nesting of sequences and mappings a loaded document may have, aliases expanded.
+/// Dropping, emitting and walking a `Yaml` tree recurse once per level on the caller's
+/// thread, so this keeps every tree a loader hands out within a few hundred kilobytes of
+/// stack. Ansible playbooks and requirement files nest well under 30 levels.
+pub const MAX_NESTING: usize = 256;
+pub const MAX_NESTING_ENV: &str = "YAML_MAX_NESTING";
+
+fn max_nesting() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var(MAX_NESTING_ENV)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(MAX_NESTING)
+    })
+}
+
+/// Loads every document of `source` with `yaml_rust`, refusing input whose aliases
+/// would add more than [`MAX_ALIAS_EXPANDED_NODES`] nodes (or the value of
+/// [`MAX_ALIAS_EXPANDED_NODES_ENV`]) and more than [`MAX_ALIAS_EXPANSION_RATIO`] times the
+/// nodes the document writes out, or that nests deeper than [`MAX_NESTING`]. Use it instead
+/// of `YamlLoader::load_from_str` for any text a user supplies.
+pub fn load_yaml_documents(source: &str) -> anyhow::Result<Vec<Yaml>> {
+    check_alias_expansion(source, max_alias_expanded_nodes(), max_nesting())?;
+    YamlLoader::load_from_str(source).map_err(|e| anyhow!("{e}"))
+}
+
+/// Walks the event stream without building the tree and counts the nodes each alias
+/// would copy, stopping as soon as the total exceeds both `budget` and
+/// [`MAX_ALIAS_EXPANSION_RATIO`] times the nodes seen so far. An anchor precedes its
+/// aliases, so the nodes an alias copies have always been seen already.
+fn check_alias_expansion(source: &str, budget: usize, max_nesting: usize) -> anyhow::Result<()> {
+    use yaml_rust::parser::{Event, Parser};
+
+    // Node count and height of every anchored node, by anchor id.
+    let mut anchor_sizes: HashMap<usize, (usize, usize)> = HashMap::new();
+    // Open sequences and mappings: (nodes so far, anchor id, height so far).
+    let mut open: Vec<(usize, usize, usize)> = Vec::new();
+    let mut alias_nodes: usize = 0;
+    let mut written_nodes: usize = 0;
+    let mut parser = Parser::new(source.chars());
+
+    loop {
+        let (event, _) = parser.next().map_err(|e| anyhow!("{e}"))?;
+        let closed = match event {
+            Event::StreamEnd => return Ok(()),
+            Event::SequenceStart(aid) | Event::MappingStart(aid) => {
+                written_nodes += 1;
+                open.push((1, aid, 1));
+                None
+            }
+            Event::SequenceEnd | Event::MappingEnd => open.pop(),
+            Event::Scalar(_, _, aid, _) => {
+                written_nodes += 1;
+                Some((1, aid, 0))
+            }
+            Event::Alias(id) => {
+                let (size, height) = anchor_sizes.get(&id).copied().unwrap_or((1, 0));
+                alias_nodes = alias_nodes.saturating_add(size);
+                let limit = budget.max(written_nodes.saturating_mul(MAX_ALIAS_EXPANSION_RATIO));
+                if alias_nodes > limit {
+                    return Err(anyhow!(
+                        "YAML aliases expand to more than {limit} nodes, the larger of \
+                         {budget} and {MAX_ALIAS_EXPANSION_RATIO} times the {written_nodes} \
+                         nodes written so far: anchors that reference other anchors grow \
+                         exponentially. The fixed part is set by the environment variable \
+                         {MAX_ALIAS_EXPANDED_NODES_ENV} on servers and workers."
+                    ));
+                }
+                Some((size, 0, height))
+            }
+            _ => None,
+        };
+        let Some((size, aid, height)) = closed else {
+            if open.len() > max_nesting {
+                return Err(nesting_error(max_nesting));
+            }
+            continue;
+        };
+        if open.len() + height > max_nesting {
+            return Err(nesting_error(max_nesting));
+        }
+        if aid > 0 {
+            anchor_sizes.insert(aid, (size, height));
+        }
+        if let Some(parent) = open.last_mut() {
+            parent.0 = parent.0.saturating_add(size);
+            parent.2 = parent.2.max(height + 1);
+        }
+    }
+}
+
+fn nesting_error(max_nesting: usize) -> anyhow::Error {
+    anyhow!(
+        "YAML nests sequences and mappings more than {max_nesting} levels deep, aliases \
+         included. The limit is set by the environment variable {MAX_NESTING_ENV} on servers \
+         and workers."
+    )
+}
+
 pub fn parse_ansible_sig(inner_content: &str) -> anyhow::Result<MainArgSignature> {
-    let docs = YamlLoader::load_from_str(inner_content)
-        .map_err(|e| anyhow!("Failed to parse yaml: {}", e))?;
+    let docs =
+        load_yaml_documents(inner_content).map_err(|e| anyhow!("Failed to parse yaml: {}", e))?;
 
     let mut delegating_to_git_repo = false;
-    if let Yaml::Hash(doc) = &docs[0] {
+    if let Some(Yaml::Hash(doc)) = docs.first() {
         if let Some(v) = doc.get(&Yaml::String("delegate_to_git_repo".to_string())) {
             delegating_to_git_repo = extract_delegate_to_git_repo_details(v).is_some();
         }
@@ -39,7 +159,7 @@ pub fn parse_ansible_sig(inner_content: &str) -> anyhow::Result<MainArgSignature
     }
 
     let mut args = vec![];
-    if let Yaml::Hash(doc) = &docs[0] {
+    if let Some(Yaml::Hash(doc)) = docs.first() {
         for (key, value) in doc {
             match key {
                 Yaml::String(key) if key == "extra_vars" => {
@@ -215,7 +335,20 @@ fn parse_ansible_typ(arg: &Yaml) -> Typ {
     }
 }
 
-#[derive(Debug, Clone)]
+/// `Option<()>` as a boolean: serde writes `Some(())` and `None` both as `null`.
+mod opt_unit {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &Option<()>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bool(v.is_some())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<()>, D::Error> {
+        Ok(bool::deserialize(d)?.then_some(()))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnsiblePlaybookOptions {
     // There are a lot more options
     // TODO: Add the options as customers require them
@@ -223,25 +356,27 @@ pub struct AnsiblePlaybookOptions {
     pub verbosity: Option<String>,
     pub forks: Option<i64>,
     pub timeout: Option<i64>,
+    #[serde(with = "opt_unit")]
     pub flush_cache: Option<()>,
+    #[serde(with = "opt_unit")]
     pub force_handlers: Option<()>,
     pub limit: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ResourceOrVariablePath {
     Resource(String),
     Variable(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileResource {
     pub resource_path: ResourceOrVariablePath,
     pub target_path: String,
     pub mode: Option<u32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnsibleInventory {
     pub default: Option<String>,
     pub name: String,
@@ -249,19 +384,19 @@ pub struct AnsibleInventory {
     pub pinned_resource: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PreexistingAnsibleInventory {
     Static(String),
     PassedInArgs(InventoryFilenameListDefinition),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InventoryFilenameListDefinition {
     pub options: Option<Vec<String>>,
     pub name: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitRepo {
     pub url: String,
     pub commit: Option<String>,
@@ -269,7 +404,7 @@ pub struct GitRepo {
     pub target_path: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DelegateToGitRepoDetails {
     pub resource: String,
     pub playbook: Option<String>,
@@ -286,7 +421,7 @@ pub struct DelegateToGitRepoDetails {
     pub install_requirements: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnsibleRequirements {
     pub python_reqs: Vec<String>,
     pub roles_and_collections: Option<String>,
@@ -402,6 +537,7 @@ fn parse_inventories(inventory_yaml: &Yaml) -> anyhow::Result<Vec<AnsibleInvento
                     .and_then(|v| v.as_str())
                     .unwrap_or(name.as_str())
                     .to_string();
+                validate_file_path_chars(&name, "inventory `name`")?;
 
                 let pin = inv
                     .get(&Yaml::String("resource".to_string()))
@@ -428,12 +564,12 @@ pub struct DelegateWithSSHAuth {
 }
 
 pub fn parse_delegate_to_git_repo(inner_content: &str) -> anyhow::Result<DelegateWithSSHAuth> {
-    let docs = YamlLoader::load_from_str(inner_content)
-        .map_err(|e| anyhow!("Failed to parse yaml: {}", e))?;
+    let docs =
+        load_yaml_documents(inner_content).map_err(|e| anyhow!("Failed to parse yaml: {}", e))?;
 
     let mut git_ssh_identity: Vec<String> = vec![];
 
-    if let Yaml::Hash(doc) = &docs[0] {
+    if let Some(Yaml::Hash(doc)) = docs.first() {
         if let Some(v) = doc.get(&Yaml::String("git_ssh_identity".to_string())) {
             let _ = extract_ssh_identity(&v, &mut git_ssh_identity);
         }
@@ -467,16 +603,70 @@ pub fn validate_vault_id(value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// File `target`s and inventory `name`s become paths in the job dir and in the sandbox
+/// profile's mount entries, so they are kept to characters that need no quoting there.
+fn validate_file_path_chars(value: &str, field: &str) -> anyhow::Result<()> {
+    if value.is_empty() {
+        return Err(anyhow!("The {field} must not be empty"));
+    }
+    if let Some(c) = value
+        .chars()
+        .find(|c| c.is_control() || matches!(c, '"' | '\'' | '\\'))
+    {
+        return Err(anyhow!(
+            "Invalid {field} {value:?}: quotes, backslashes and control characters are not allowed (found {c:?})"
+        ));
+    }
+    Ok(())
+}
+
+/// Job-dir entries the sandboxed install steps write into (galaxy's install roots, its
+/// staging dirs, the jails' disk-backed `/tmp`). The run sandbox mounts file targets from
+/// the job dir after those steps, so a target is kept out of them.
+const INSTALL_DIRS: &[&str] = &["roles", "ansible_collections", "jail_tmp"];
+const INSTALL_DIR_PREFIX: &str = ".wm-";
+
+/// The install dir that `path`, relative to the job dir, lies in, if any.
+pub fn install_dir_of(path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = vec![];
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    parts
+        .first()
+        .filter(|first| INSTALL_DIRS.contains(*first) || first.starts_with(INSTALL_DIR_PREFIX))
+        .map(|first| first.to_string())
+}
+
+/// A file `target` or inventory `name` the worker writes in the job dir and binds into the
+/// run sandbox, so it must stay out of the install dirs. Without the sandbox the playbook
+/// reads the job dir directly, and a target there (a local role under `roles/`) is the
+/// user's own; the worker applies this check only where the run is sandboxed.
+pub fn check_file_target_install_dir(value: &str, field: &str) -> anyhow::Result<()> {
+    if let Some(dir) = install_dir_of(value) {
+        return Err(anyhow!(
+            "Invalid {field} {value:?}: `{dir}/` is reserved for the roles and collections install, place the file outside it"
+        ));
+    }
+    Ok(())
+}
+
 pub fn parse_ansible_reqs(
     inner_content: &str,
 ) -> anyhow::Result<(String, Option<AnsibleRequirements>, String)> {
     let mut logs = String::new();
-    let docs = YamlLoader::load_from_str(inner_content)
-        .map_err(|e| anyhow!("Failed to parse yaml: {}", e))?;
+    let docs =
+        load_yaml_documents(inner_content).map_err(|e| anyhow!("Failed to parse yaml: {}", e))?;
 
     let mut ret = AnsibleRequirements::default();
 
-    if let Yaml::Hash(doc) = &docs[0] {
+    if let Some(Yaml::Hash(doc)) = docs.first() {
         if let Some(v) = doc.get(&Yaml::String("delegate_to_git_repo".to_string())) {
             ret.delegate_to_git_repo = extract_delegate_to_git_repo_details(v);
         }
@@ -486,7 +676,7 @@ pub fn parse_ansible_reqs(
         return Ok((logs, None, inner_content.to_string()));
     }
 
-    if let Yaml::Hash(doc) = &docs[0] {
+    if let Some(Yaml::Hash(doc)) = docs.first() {
         for (key, value) in doc {
             match key {
                 Yaml::String(key) if key == "dependencies" => {
@@ -665,6 +855,34 @@ fn extract_delegate_to_git_repo_details(value: &Yaml) -> Option<DelegateToGitRep
     return None;
 }
 
+/// A clone `target` must name a plain subdirectory of the job directory. Reject an empty or
+/// `.`-only target (which would resolve to the job directory itself) and any `.git` path
+/// component (any case), which would give the cloned subtree the shape of a git directory. The
+/// worker re-checks this before each clone, so parsing and execution agree on what is allowed.
+fn validate_git_repo_target(target: &str) -> anyhow::Result<()> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("git repo `target` must not be empty"));
+    }
+    let mut has_normal = false;
+    for component in std::path::Path::new(trimmed).components() {
+        if let std::path::Component::Normal(c) = component {
+            has_normal = true;
+            if c.to_string_lossy().eq_ignore_ascii_case(".git") {
+                return Err(anyhow!(
+                    "git repo `target` `{target}` must not contain a `.git` path component"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(anyhow!(
+            "git repo `target` `{target}` must name a subdirectory of the job directory"
+        ));
+    }
+    Ok(())
+}
+
 fn parse_git_repo(r: &Yaml) -> anyhow::Result<GitRepo> {
     let Yaml::Hash(repo) = r else {
         return Err(anyhow!("Should be a Map"));
@@ -683,6 +901,7 @@ fn parse_git_repo(r: &Yaml) -> anyhow::Result<GitRepo> {
         .ok_or(anyhow!(
             "Expected `target` field (target directory for cloning the repo)"
         ))?;
+    validate_git_repo_target(&target_path)?;
 
     let branch = repo
         .get(&Yaml::String("branch".to_string()))
@@ -786,6 +1005,7 @@ fn parse_file_resource(yaml: &Yaml) -> anyhow::Result<FileResource> {
             .ok_or(anyhow!(
                 "No `target` provided for the file. Please input a target path (only relative paths are allowed) where the ansible playbook can read this file.",
             ))?;
+        validate_file_path_chars(&target_path, "file `target`")?;
 
         let mut mode = None;
         if let Some(u) = f.get(&Yaml::String("mode".to_string())) {
@@ -916,9 +1136,10 @@ pub fn add_versions_to_requirements_yaml(
     role_versions: &HashMap<String, String>,
     collection_versions: &HashMap<String, String>,
 ) -> anyhow::Result<(String, String)> {
-    let mut docs =
-        YamlLoader::load_from_str(input).map_err(|e| anyhow!("YAML parse error: {}", e))?;
-    let doc = &mut docs[0];
+    let mut docs = load_yaml_documents(input).map_err(|e| anyhow!("YAML parse error: {}", e))?;
+    let doc = docs
+        .first_mut()
+        .ok_or_else(|| anyhow!("YAML parse error: empty document"))?;
 
     let mut logs = String::new();
 
@@ -949,6 +1170,182 @@ pub fn add_versions_to_requirements_yaml(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_doubling_anchors_are_refused() {
+        let mut doc = String::from("a0: &a0 [x, x]\n");
+        for i in 1..30 {
+            doc.push_str(&format!("a{i}: &a{i} [*a{}, *a{}]\n", i - 1, i - 1));
+        }
+        let script = format!("---\n{doc}---\n- hosts: all\n");
+        let start = std::time::Instant::now();
+        let err = parse_ansible_sig(&script).unwrap_err().to_string();
+        assert!(err.contains("aliases expand"), "{err}");
+        assert!(load_yaml_documents(&doc).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn nesting_is_counted_with_aliases_expanded() {
+        let nested = |levels: usize| format!("{}x\n", "- ".repeat(levels));
+        assert!(load_yaml_documents(&nested(MAX_NESTING)).is_ok());
+        let err = load_yaml_documents(&nested(MAX_NESTING + 1)).unwrap_err();
+        assert!(err.to_string().contains("more than 256 levels"), "{err}");
+
+        let half = MAX_NESTING / 2;
+        let anchored = |outer: usize| {
+            format!(
+                "a: &deep\n  {}x\nb:\n  {}*deep\n",
+                "- ".repeat(half),
+                "- ".repeat(outer)
+            )
+        };
+        assert!(load_yaml_documents(&anchored(1)).is_ok());
+        let err = load_yaml_documents(&anchored(half)).unwrap_err();
+        assert!(err.to_string().contains("levels deep"), "{err}");
+    }
+
+    #[test]
+    fn one_anchor_reused_by_many_entries_loads() {
+        let fields: Vec<String> = (0..20).map(|i| format!("f{i}: v")).collect();
+        let mut doc = format!("base: &base {{{}}}\n", fields.join(", "));
+        for i in 0..4000 {
+            doc.push_str(&format!("e{i}: {{name: n{i}, spec: *base}}\n"));
+        }
+        let docs = load_yaml_documents(&doc).unwrap();
+        assert_eq!(docs[0]["e3999"]["spec"]["f19"].as_str(), Some("v"));
+    }
+
+    #[test]
+    fn aliases_in_a_playbook_load_as_expanded() {
+        let with_aliases = r#"
+extra_vars:
+  region: &region
+    type: string
+    default: eu-west-1
+  backup_region: *region
+  ports: &ports
+    type: array
+    default: [80, 443]
+  admin_ports: *ports
+---
+- hosts: all
+  vars: &common
+    user: deploy
+  tasks:
+    - debug: { msg: "{{ region }}" }
+- hosts: db
+  vars: *common
+"#;
+        let expanded = r#"
+extra_vars:
+  region:
+    type: string
+    default: eu-west-1
+  backup_region:
+    type: string
+    default: eu-west-1
+  ports:
+    type: array
+    default: [80, 443]
+  admin_ports:
+    type: array
+    default: [80, 443]
+---
+- hosts: all
+  vars:
+    user: deploy
+  tasks:
+    - debug: { msg: "{{ region }}" }
+- hosts: db
+  vars:
+    user: deploy
+"#;
+        assert_eq!(
+            load_yaml_documents(with_aliases).unwrap(),
+            YamlLoader::load_from_str(expanded).unwrap()
+        );
+        let sig = parse_ansible_sig(with_aliases).unwrap();
+        assert_eq!(sig.args.len(), 4);
+        assert_eq!(
+            format!("{:?}", sig),
+            format!("{:?}", parse_ansible_sig(expanded).unwrap())
+        );
+    }
+
+    #[test]
+    fn file_target_and_inventory_name_with_quotes_are_rejected() {
+        let script = |section: &str| format!("---\n{section}\n---\n- hosts: all\n");
+        for section in [
+            "files:\n  - variable: u/a/b\n    target: 'a\"b'",
+            "files:\n  - variable: u/a/b\n    target: \"a\\nb\"",
+            "files:\n  - variable: u/a/b\n    target: 'a\\b'",
+            "inventory:\n  - name: \"inv'.ini\"",
+        ] {
+            assert!(parse_ansible_reqs(&script(section)).is_err(), "{section}");
+        }
+        for section in [
+            "files:\n  - variable: u/a/b\n    target: conf/app settings.ini",
+            "inventory:\n  - name: hosts/prod.ini",
+        ] {
+            assert!(parse_ansible_reqs(&script(section)).is_ok(), "{section}");
+        }
+    }
+
+    #[test]
+    fn file_target_in_an_install_dir_is_rejected() {
+        let script = |section: &str| format!("---\n{section}\n---\n- hosts: all\n");
+        for target in [
+            "roles/x",
+            "./roles/x/vars/main.yml",
+            "a/../ansible_collections/ns/c/f",
+            "ansible_collections",
+            "jail_tmp/f",
+            ".wm-galaxy-1/f",
+        ] {
+            assert!(
+                check_file_target_install_dir(target, "target").is_err(),
+                "{target}"
+            );
+            // Refused only where the run is sandboxed, which the parser does not know.
+            let files = format!("files:\n  - variable: u/a/b\n    target: {target}");
+            assert!(parse_ansible_reqs(&script(&files)).is_ok(), "{target}");
+        }
+        for target in [
+            "roles.yml",
+            "my_roles/x",
+            "conf/roles/x",
+            "ansible_collections.ini",
+        ] {
+            assert!(
+                check_file_target_install_dir(target, "target").is_ok(),
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_repo_target_must_be_a_plain_subdirectory() {
+        for target in [
+            ".git",
+            "a/.git",
+            "a/.GIT/b",
+            "sub/.git/hooks",
+            "",
+            ".",
+            "./",
+        ] {
+            assert!(validate_git_repo_target(target).is_err(), "{target:?}");
+        }
+        for target in ["repo", "a/b", "my.gitignore", ".github/x", "a/gitdir"] {
+            assert!(validate_git_repo_target(target).is_ok(), "{target:?}");
+        }
+        let script = |target: &str| {
+            format!("---\ngit_repos:\n  - url: https://example.com/r.git\n    target: '{target}'\n---\n- hosts: all\n")
+        };
+        assert!(parse_ansible_reqs(&script(".git")).is_err());
+        assert!(parse_ansible_reqs(&script("repo")).is_ok());
+    }
 
     #[test]
     fn test_parse_ansible_assets() {

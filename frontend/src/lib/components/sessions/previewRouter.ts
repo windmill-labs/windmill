@@ -1,3 +1,4 @@
+import { isJobId } from '$lib/itemPath'
 import {
 	ASSETS_PATH,
 	AUDIT_LOGS_PATH,
@@ -237,6 +238,29 @@ export function pageItemLocation(location: string): string {
 
 // Query params the preview host injects into an iframe URL (`nomenubar` hides the nav,
 // `workspace` scopes the page). Never part of what a location means.
+/** Whether a stored tab url is one this app opens: a scheme the router mounts in process, or a
+ * path on this origin. A tab can come from a backup other hands may have written, and a path
+ * that normalizes to `//host` (`/.//host`) loads another site in the frame. */
+export function isOwnTabUrl(url: unknown): url is string {
+	if (typeof url !== 'string' || url === '') return false
+	if (!url.startsWith('/')) {
+		return !!(
+			parseArtifactRoute(url) ||
+			parseRunFormRoute(url) ||
+			parsePageItemRoute(url) ||
+			parseS3FileRoute(url) ||
+			parseImageRoute(url)
+		)
+	}
+	if (url.includes('\\')) return false
+	try {
+		const u = new URL(url, 'http://_')
+		return u.origin === 'http://_' && !u.pathname.startsWith('//')
+	} catch {
+		return false
+	}
+}
+
 const INJECTED_PARAMS = ['nomenubar', 'workspace'] as const
 
 /** Drop the params the preview host injects, so a location observed in the frame can be
@@ -643,8 +667,10 @@ export function parseRunRoute(
 	if (!m) return null
 	try {
 		const query = new URL(url, 'http://_').searchParams
+		const jobId = decodeURIComponent(m[1])
+		if (!isJobId(jobId)) return null
 		return {
-			jobId: decodeURIComponent(m[1]),
+			jobId,
 			workspace: query.get('workspace') || undefined,
 			viewToken: query.has('view_token')
 		}
@@ -653,9 +679,8 @@ export function parseRunRoute(
 	}
 }
 
-// A file in the workspace's object storage. A scheme for the same reason as artifacts: the tab
-// mounts a viewer, there is no page to frame. `_default_` stands for the primary storage, as
-// the storage endpoints name it.
+// A file in the workspace's object storage, under a scheme as images are. `_default_` stands
+// for the primary storage, as the storage endpoints name it.
 export function parseS3FileRoute(url: string): S3FileRef | null {
 	const m = url.match(/^s3file:([^/?#]+)\/([^?#]+)$/)
 	if (!m) return null

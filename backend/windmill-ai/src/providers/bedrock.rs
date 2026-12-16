@@ -266,6 +266,7 @@ async fn create_bedrock_control_client(
             Ok(aws_sdk_bedrock::Client::from_conf(config))
         }
         BedrockAuthConfig::Environment => {
+            crate::ai_bedrock::require_own_aws_credentials_off_cloud()?;
             let config = aws_config::defaults(BehaviorVersion::latest())
                 .region(region_provider)
                 .load()

@@ -19,7 +19,6 @@ use std::collections::BTreeSet;
 use windmill_api_auth::ApiAuthed;
 use windmill_common::datatable_roles::{lock_role_catalog, read_role_catalog_tx};
 use windmill_common::error::{pg_error_message, Error, Result};
-use windmill_common::utils::require_admin;
 use windmill_common::worker::CLOUD_HOSTED;
 use windmill_common::workspaces::{
     get_datatable_resource_from_db_unchecked, DataTableCatalogResourceType, DataTableDatabase,
@@ -52,6 +51,11 @@ pub(crate) struct MadeCopy {
     pub(crate) replayed: bool,
     /// For a resource-backed copy, the resource and variables its connection was resolved from.
     pub(crate) connection: Option<ConnectionSnapshot>,
+    /// What the copy goes without, for the user who forked.
+    pub(crate) warnings: Vec<String>,
+    /// The source's `schema_only_tables` the copy was made with, which the fork's entry takes: a
+    /// save to the source's while it was copied must not leave the two disagreeing.
+    pub(crate) schema_only_tables: Vec<String>,
 }
 
 /// What a resource-backed data table's connection is resolved from: its resource, and every
@@ -134,7 +138,8 @@ impl ConnectionSnapshot {
     /// substituted, secrets decrypted.
     pub(crate) async fn resolve(&self, db: &DB, w_id: &str) -> Result<serde_json::Value> {
         let root = self.resource(&self.root)?;
-        self.substitute(db, w_id, root, 0).await
+        let budget = windmill_common::workspaces::InterpolationBudget::new();
+        self.substitute(db, w_id, root, 0, &budget).await
     }
 
     /// Whether the resource itself holds the connection's fields, which the fork repoints by setting
@@ -156,6 +161,7 @@ impl ConnectionSnapshot {
         w_id: &'a str,
         value: &'a serde_json::Value,
         depth: usize,
+        budget: &'a windmill_common::workspaces::InterpolationBudget,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value>> + Send + 'a>>
     {
         Box::pin(async move {
@@ -168,24 +174,36 @@ impl ConnectionSnapshot {
                 serde_json::Value::Object(map) => {
                     let mut out = serde_json::Map::new();
                     for (key, val) in map {
-                        out.insert(key.clone(), self.substitute(db, w_id, val, depth).await?);
+                        out.insert(
+                            key.clone(),
+                            self.substitute(db, w_id, val, depth, budget).await?,
+                        );
                     }
                     serde_json::Value::Object(out)
                 }
                 serde_json::Value::Array(items) => {
                     let mut out = vec![];
                     for val in items {
-                        out.push(self.substitute(db, w_id, val, depth).await?);
+                        out.push(self.substitute(db, w_id, val, depth, budget).await?);
                     }
                     serde_json::Value::Array(out)
                 }
                 serde_json::Value::String(s) if s.starts_with("$res:") => {
                     let path = &s[5..];
-                    self.substitute(db, w_id, self.resource(path)?, depth + 1)
-                        .await?
+                    budget.lookup()?;
+                    if let Some(v) = budget.cached(path)? {
+                        return Ok(v);
+                    }
+                    budget.enter(path)?;
+                    let resolved = self
+                        .substitute(db, w_id, self.resource(path)?, depth + 1, budget)
+                        .await?;
+                    budget.remember(path, &resolved);
+                    resolved
                 }
                 serde_json::Value::String(s) if s.starts_with("$var:") => {
                     let path = &s[5..];
+                    budget.lookup()?;
                     let (stored, secret) = self
                         .variables
                         .get(path)
@@ -193,7 +211,7 @@ impl ConnectionSnapshot {
                         .ok_or_else(|| {
                             Error::NotFound(format!("variable {path} does not exist"))
                         })?;
-                    serde_json::Value::String(match (secret, self.external_secrets.get(path)) {
+                    let value = match (secret, self.external_secrets.get(path)) {
                         (false, _) => stored.clone(),
                         (true, Some(external)) => external.clone(),
                         (true, None) => windmill_common::variables::decrypt(
@@ -203,7 +221,9 @@ impl ConnectionSnapshot {
                         .map_err(|e| {
                             Error::internal_err(format!("Error decrypting variable {s}: {e}"))
                         })?,
-                    })
+                    };
+                    budget.charge_variable(path, value.len())?;
+                    serde_json::Value::String(value)
                 }
                 other => other.clone(),
             })
@@ -234,9 +254,12 @@ pub(crate) struct CopyRequest<'a> {
 /// Check that `authed` may copy each data table of `parent_w_id` as asked, before anything is
 /// created.
 ///
-/// Who may copy is what it was before data table roles — anyone for the schema, an admin of the
-/// workspace for the rows — narrowed under roles to whoever may connect as one of them: even the
-/// schema alone lists every table, which under roles only role holders can read in the parent.
+/// Anyone may copy the schema, and the rows take an admin or a role holding
+/// [`RoleCapabilities::fork_data`](windmill_common::roles::RoleCapabilities::fork_data), narrowed
+/// under roles to whoever may connect as one of them: even the schema alone lists every table,
+/// which under roles only role holders can read in the parent. The rows of a data table under
+/// roles stay an admin's: the copy is made with Windmill's own login, so it would hand a role
+/// holder every row the grants withhold from them.
 pub(crate) async fn authorize_copies(
     db: &DB,
     authed: &ApiAuthed,
@@ -244,6 +267,10 @@ pub(crate) async fn authorize_copies(
     requests: &[CopyRequest<'_>],
 ) -> Result<()> {
     let mut sources: Vec<(&CopyRequest<'_>, GoverningDatatable)> = Vec::new();
+    let can_copy_rows = requests
+        .iter()
+        .any(|r| r.behavior == DataTableForkBehavior::SchemaAndData)
+        && windmill_common::roles::caller_can_fork_data(db, parent_w_id, authed).await?;
     for request in requests {
         match request.behavior {
             DataTableForkBehavior::KeepOriginal => {
@@ -254,7 +281,13 @@ pub(crate) async fn authorize_copies(
             }
             DataTableForkBehavior::SchemaOnly => {}
             DataTableForkBehavior::SchemaAndData => {
-                require_admin(authed.is_admin, &authed.username)?;
+                if !can_copy_rows {
+                    return Err(Error::PermissionDenied(format!(
+                        "Copying the rows of data table '{}' requires being an admin of {parent_w_id} \
+                         or a role allowed to fork with data",
+                        request.name
+                    )));
+                }
                 if *CLOUD_HOSTED {
                     return Err(Error::BadRequest(
                         "Cloning schema and data is not available on cloud".to_string(),
@@ -274,13 +307,25 @@ pub(crate) async fn authorize_copies(
             .await?;
         let under_roles = governing.datatable.permissions.is_some();
         if under_roles {
+            if request.behavior == DataTableForkBehavior::SchemaAndData && !authed.is_admin {
+                return Err(Error::PermissionDenied(format!(
+                    "Data table '{}' is under roles: only an admin of {parent_w_id} may copy its rows",
+                    request.name
+                )));
+            }
             crate::datatable_replay_oss::ensure_replay()?;
         }
         if let Some((first, first_governing)) = sources
             .iter()
             .find(|(_, earlier)| same_source(earlier, &governing))
         {
-            ensure_shares_copy(first.name, first.behavior, request)?;
+            ensure_shares_copy(
+                first.name,
+                first.behavior,
+                &first_governing.datatable.schema_only_tables,
+                request,
+                &governing,
+            )?;
             if first_governing.datatable.permissions.is_some() != under_roles {
                 return Err(Error::BadRequest(format!(
                     "Data tables '{}' and '{}' use the same database, which the fork copies once, \
@@ -304,16 +349,30 @@ fn same_source(a: &GoverningDatatable, b: &GoverningDatatable) -> bool {
                 .is_some_and(|d| d.resource_type.is_windmill_managed()))
 }
 
+fn pattern_set(patterns: &[String]) -> BTreeSet<&str> {
+    patterns.iter().map(String::as_str).collect()
+}
+
 /// Data tables on one database get one copy, made as the first of them asks.
 fn ensure_shares_copy(
     first: &str,
     behavior: DataTableForkBehavior,
+    first_tables: &[String],
     request: &CopyRequest<'_>,
+    governing: &GoverningDatatable,
 ) -> Result<()> {
     if behavior != request.behavior {
         return Err(Error::BadRequest(format!(
             "Data tables '{}' and '{}' use the same database, which the fork copies once: fork \
              them with the same behavior",
+            first, request.name
+        )));
+    }
+    // Even for a schema-only copy: the fork's entries all take the list the copy was made with.
+    if pattern_set(first_tables) != pattern_set(&governing.datatable.schema_only_tables) {
+        return Err(Error::BadRequest(format!(
+            "Data tables '{}' and '{}' use the same database, which the fork copies once, but \
+             name different tables to copy without rows: give them the same list",
             first, request.name
         )));
     }
@@ -340,7 +399,14 @@ pub(crate) async fn make_copies(
         };
         let shared = sources.iter().position(|s| same_source(s, &governing));
         if let Some(c) = shared {
-            if let Err(e) = ensure_shares_copy(&copies[c].names[0], copies[c].behavior, request) {
+            if let Err(e) = ensure_shares_copy(
+                &copies[c].names[0],
+                copies[c].behavior,
+                // What the copy was made with, which a save since the first read may have changed.
+                &copies[c].schema_only_tables,
+                request,
+                &governing,
+            ) {
                 return Err(drop_copies_after(db, copies, e).await);
             }
             copies[c].names.push(request.name.to_string());
@@ -468,7 +534,13 @@ async fn make_copy(
     // Ownership never carries over: the restore runs as the target's connection user. Grants do,
     // except on a cluster Windmill manages, which plants its own and where the replay below is what
     // reproduces the roles'.
-    let extensions = read_extension_plan(db, &server, schema_only).await?;
+    let extensions = read_extension_plan(
+        db,
+        &server,
+        schema_only,
+        &governing.datatable.schema_only_tables,
+    )
+    .await?;
     let dump = extensions.dump(db, &server, schema_only, managed).await?;
     let applied = match migrations_lock {
         Some(client) => Some(read_applied_migrations(&client).await?),
@@ -529,6 +601,12 @@ async fn make_copy(
             source_database,
             replayed,
             connection,
+            warnings: extensions
+                .warnings()
+                .into_iter()
+                .map(|w| format!("Data table '{}': {w}", request.name))
+                .collect(),
+            schema_only_tables: governing.datatable.schema_only_tables.clone(),
         }),
         Err(e) => {
             if let Err(drop_err) = drop_copy(db, &source_database, request.dbname).await {
@@ -681,5 +759,58 @@ pub(crate) fn same_database(a: &Option<DataTableDatabase>, b: &Option<DataTableD
             a.resource_type == b.resource_type && a.resource_path == b.resource_path
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn snapshot(resources: Vec<(&str, serde_json::Value)>) -> ConnectionSnapshot {
+        ConnectionSnapshot {
+            root: resources[0].0.to_string(),
+            resources: resources
+                .into_iter()
+                .map(|(p, v)| (p.to_string(), Some(v)))
+                .collect(),
+            variables: Default::default(),
+            external_secrets: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn references_resolve_within_the_interpolation_budget() {
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused")
+            .unwrap();
+
+        let shared = snapshot(vec![
+            ("f/x/root", json!({"a": "$res:f/x/host", "b": "$res:f/x/host"})),
+            ("f/x/host", json!({"host": "db", "port": 5432})),
+        ]);
+        assert_eq!(
+            shared.resolve(&db, "w").await.unwrap(),
+            json!({"a": {"host": "db", "port": 5432}, "b": {"host": "db", "port": 5432}})
+        );
+
+        let mut levels = vec![];
+        for i in 0..30 {
+            levels.push((
+                format!("f/x/l{i}"),
+                json!([format!("$res:f/x/l{}", i + 1), format!("$res:f/x/l{}", i + 1)]),
+            ));
+        }
+        levels.push(("f/x/l30".to_string(), json!("x".repeat(1 << 20))));
+        let wide = snapshot(levels.iter().map(|(p, v)| (p.as_str(), v.clone())).collect());
+        let err = wide.resolve(&db, "w").await.unwrap_err().to_string();
+        assert!(err.contains("copies more than"), "{err}");
+
+        let cycle = snapshot(vec![
+            ("f/x/one", json!({"next": "$res:f/x/two"})),
+            ("f/x/two", json!({"next": "$res:f/x/one"})),
+        ]);
+        let err = cycle.resolve(&db, "w").await.unwrap_err().to_string();
+        assert!(err.contains("references itself"), "{err}");
     }
 }

@@ -58,6 +58,13 @@ mount {
 
 
 mount {
+    src: "{JOB_DIR}/wm_imports"
+    dst: "/tmp/wm_imports"
+    is_bind: true
+    mandatory: false
+}
+
+mount {
     src: "{JOB_DIR}/main.r"
     dst: "/tmp/main.r"
     is_bind: true

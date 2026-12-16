@@ -99,6 +99,9 @@ pub struct Input {
     success: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     is_preview: bool,
+    /// A failed run someone or something marked as handled (see `job_resolution`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    resolved: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, FromRow)]
@@ -109,6 +112,7 @@ pub struct CompletedJobMini {
     created_by: String,
     success: bool,
     is_preview: bool,
+    resolved: bool,
 }
 
 #[derive(Deserialize)]
@@ -180,7 +184,9 @@ async fn get_input_history(
     let inner_limit = 2 * (per_page + offset);
 
     let sql = &format!(
-        "SELECT id, completed_at, created_by, args, success, is_preview FROM (\
+        "SELECT id, completed_at, created_by, args, success, is_preview, \
+            NOT success AND EXISTS (SELECT 1 FROM job_resolution r WHERE r.job_id = t.id) AS resolved \
+            FROM (\
             SELECT id, v2_job_completed.completed_at, created_by, 'null'::jsonb as args, \
             status = 'success' as success, \
             kind IN ('preview', 'flowpreview') as is_preview \
@@ -257,6 +263,7 @@ async fn get_input_history(
             is_public: true,
             success: row.success,
             is_preview: row.is_preview,
+            resolved: row.resolved,
         });
     }
 
@@ -357,6 +364,7 @@ async fn list_saved_inputs(
             is_public: row.is_public,
             success: true,
             is_preview: false,
+            resolved: false,
         })
     }
 

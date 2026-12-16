@@ -95,7 +95,7 @@ export async function pushWorkspaceDependencies(
   if (!res) {
     throw new Error(
       `Unknown workspace dependencies file format: ${path}. ` +
-      `Valid files: package.json, requirements.in, composer.json, go.mod, modules.json`
+      `Valid files: package.json, requirements.in, composer.json, go.mod, modules.json, renv.lock`
     );
   }
 

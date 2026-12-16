@@ -13,6 +13,7 @@
 	import FlowChatInterface from './FlowChatInterface.svelte'
 	import { getContext, untrack } from 'svelte'
 	import { afterNavigate } from '$app/navigation'
+	import { page } from '$app/state'
 	import type { FlowEditorContext } from '../types'
 	import { ApiError, type FlowModule } from '$lib/gen'
 	import { FlowChatPool, type FlowChatPoolState } from './flowChatPool'
@@ -107,6 +108,27 @@
 	// wherever the chat is rebuilt below, since this component is reused from one flow to the
 	// next and would otherwise send one flow's settings with another's messages.
 	let inputValues = $state<Record<string, any>>({})
+
+	// The message is the `user_message` input, so a link carries it in the fragment as it carries
+	// any run input, JSON-encoded as the run form writes it (plain text is taken too). Put in the
+	// composer for the reader to send, again in each pool the chat is rebuilt into. `page.url`
+	// keeps the link's fragment when the run form rewrites it with `replaceState`.
+	$effect(() => {
+		const created = pool
+		const raw = new URLSearchParams(page.url.hash.slice(1)).get('user_message')
+		if (!created || !raw) return
+		let text = raw
+		try {
+			const parsed = JSON.parse(raw)
+			if (typeof parsed === 'string') text = parsed
+		} catch {}
+		if (!text.trim()) return
+		untrack(() => {
+			if (openConversation) created.select(openConversation)
+			else created.newChat()
+			created.get(created.getState().shownKey)!.host.prefill(text)
+		})
+	})
 
 	$effect(() => {
 		const ws = workspace

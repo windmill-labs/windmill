@@ -19,7 +19,9 @@ use crate::{
     JobCompletedSender, PreviousResult, SameWorkerSender, SendResultPayload, StepFailureKind,
     UpdateFlow, KEEP_JOB_DIR,
 };
-use windmill_common::variables::{build_crypt_with_key_suffix, encrypt, WorkspaceCrypt};
+use windmill_common::variables::{
+    build_crypt_with_key_suffix, encrypt, ReferenceSources, WorkspaceCrypt,
+};
 
 use anyhow::Context;
 use async_once_cell::Lazy;
@@ -32,7 +34,10 @@ use sqlx::types::Json;
 use sqlx::{Acquire, FromRow, Postgres, Transaction};
 use tracing::instrument;
 use uuid::Uuid;
-use windmill_common::auth::get_job_perms;
+use windmill_common::auth::{
+    create_token_for_owner, ephemeral_script_token_label, get_job_perms, job_token_expiry_secs,
+    JobPerms,
+};
 #[cfg(feature = "benchmark")]
 use windmill_common::bench::BenchmarkIter;
 use windmill_common::cache::{self, RawData};
@@ -485,6 +490,8 @@ pub async fn update_flow_status_after_job_completion_internal(
         is_ai_agent_step: bool,
         omit_output_from_conversation: bool,
     }
+    let flow_client;
+    let mut client = client;
     let (
         should_continue_flow,
         flow_job,
@@ -497,15 +504,22 @@ pub async fn update_flow_status_after_job_completion_internal(
         _cleanup_module,
         chat_ai_info,
         own_timeout,
+        flow_perms,
     ) = {
         // tracing::debug!("UPDATE FLOW STATUS: {flow:?} {success} {result:?} {w_id} {depth}");
 
-        let (job_kind, script_hash, old_status, raw_flow) = sqlx::query!(
+        let (job_kind, script_hash, old_status, raw_flow, flow_identity) = sqlx::query!(
              "SELECT
                  kind AS \"job_kind!: JobKind\",
                  runnable_id AS \"script_hash: ScriptHash\",
                  flow_status AS \"flow_status!: Json<Box<RawValue>>\",
-                 raw_flow AS \"raw_flow: Json<Box<RawValue>>\"
+                 raw_flow AS \"raw_flow: Json<Box<RawValue>>\",
+                 permissioned_as,
+                 permissioned_as_email,
+                 created_by,
+                 flow_innermost_root_job,
+                 (SELECT to_jsonb(p) FROM job_perms p WHERE p.job_id = v2_job.id AND p.workspace_id = v2_job.workspace_id)
+                     AS \"perms: Json<JobPerms>\"
              FROM v2_job INNER JOIN v2_job_status ON v2_job.id = v2_job_status.id WHERE v2_job.id = $1 AND v2_job.workspace_id = $2 LIMIT 1",
              flow,
              w_id
@@ -527,11 +541,38 @@ pub async fn update_flow_status_after_job_completion_internal(
                      ))
                  })?,
                  record.raw_flow,
+                 (
+                     record.permissioned_as,
+                     record.permissioned_as_email,
+                     record.created_by,
+                     record.flow_innermost_root_job.unwrap_or(flow),
+                     record.perms.map(|p| p.0),
+                 ),
              ))
          })?;
 
+        // `client` carries the token of the step that completed: its identity and scopes, and
+        // a lifetime that ends with that step. The flow's own expressions run on the flow's.
+        let (permissioned_as, email, created_by, root_job, perms) = flow_identity;
+        let flow_perms = perms.clone().map(|p| (flow, p));
+        let token = create_token_for_owner(
+            db,
+            w_id,
+            &permissioned_as,
+            &ephemeral_script_token_label(&permissioned_as, &created_by),
+            job_token_expiry_secs(db, w_id).await,
+            &email,
+            &flow,
+            perms,
+            Some(format!("job-span-{root_job}")),
+        )
+        .await?;
+        flow_client = AuthedClient { token, ..client.clone() };
+        client = &flow_client;
+
         let flow_data =
-            cache::job::fetch_flow_or_preview(db, &job_kind, script_hash, &flow, raw_flow).await?;
+            cache::job::fetch_flow_or_preview(db, w_id, &job_kind, script_hash, &flow, raw_flow)
+                .await?;
         let flow_value = flow_data.value();
 
         let module_step = Step::from_i32_and_len(old_status.step, old_status.modules.len());
@@ -1734,7 +1775,7 @@ pub async fn update_flow_status_after_job_completion_internal(
         tx.commit().await?;
 
         if module_step.is_preprocessor_step() && success {
-            let tag_and_concurrency_key = get_tag_and_concurrency(&flow, db).await;
+            let tag_and_concurrency_key = get_tag_and_concurrency(&flow, w_id, db).await;
             let has_debouncing = flow_value
                 .debouncing_settings
                 .debounce_delay_s
@@ -2103,6 +2144,7 @@ pub async fn update_flow_status_after_job_completion_internal(
             old_status.cleanup_module,
             chat_ai_info,
             own_timeout,
+            flow_perms,
         )
     };
 
@@ -2397,6 +2439,7 @@ pub async fn update_flow_status_after_job_completion_internal(
             flow_runners,
             &killpill_rx,
             step_failure,
+            flow_perms,
         ))
         .warn_after_seconds(10)
         .await
@@ -2725,6 +2768,7 @@ async fn advance_flow_status(
             v2_job.visible_to_owner,
             NULL as permissioned_as_end_user_email,
             NULL::boolean as viewer_data_access,
+            false as \"confined!\",
             job_perms.job_token_scopes,
             NULL::varchar as mcp_client",
         flow,
@@ -3310,6 +3354,30 @@ impl FlowEnvSecrets {
     }
 }
 
+/// Refuses what `expr` computed when it holds a reference the job it feeds would resolve as the
+/// flow's identity, unless the expression spells it out or the flow's own inputs hold it: the
+/// expression may have built it from a step result or a resume payload.
+pub(crate) fn check_built_reference(
+    sources: &ReferenceSources<'_>,
+    produced: &RawValue,
+    expr: &str,
+    target: impl FnOnce() -> String,
+) -> error::Result<()> {
+    match sources.built_reference(produced.get(), Some(expr)) {
+        None => Ok(()),
+        Some(r) => Err(Error::ExecutionErr(format!(
+            "{}: {}",
+            target(),
+            r.describe(
+                "the expression produced",
+                "neither written in the expression nor passed as a flow input",
+                "Write it literally (at least up to its folder or user, as in \
+                 `$res:f/folder/${...}`), pass it as a flow input, or "
+            )
+        ))),
+    }
+}
+
 /// resumes should be in order of timestamp ascending, so that more recent are at the end
 #[instrument(level = "trace", skip_all)]
 async fn transform_input(
@@ -3325,8 +3393,10 @@ async fn transform_input(
     failure_context: Option<FailureContext>,
     by_id: &IdContext,
     client: &AuthedClient,
+    step_id: &str,
 ) -> windmill_common::error::Result<HashMap<String, Box<RawValue>>> {
     let mut mapped = HashMap::new();
+    let sources = ReferenceSources::new(&flow_args);
 
     let mut env = HashMap::new();
 
@@ -3385,6 +3455,9 @@ async fn transform_input(
                         "Error during isolated evaluation of expression `{expr}`:\n{e:#}"
                     ))
                 })?;
+                check_built_reference(&sources, &v, expr, || {
+                    format!("Step `{step_id}`, input `{key}`")
+                })?;
                 let secrets = match env_refs {
                     Some(r) => Some(r.secrets().await?),
                     None => None,
@@ -3420,6 +3493,8 @@ pub async fn handle_flow(
     // How the step this flow is resuming from failed, which bounds what may be pushed next:
     // see [`StepFailureKind`].
     step_failure: StepFailureKind,
+    // A job's `job_perms`, already read by the caller, with that job's id.
+    known_perms: Option<(Uuid, JobPerms)>,
 ) -> anyhow::Result<()> {
     let flow = flow_data.value();
 
@@ -3650,6 +3725,7 @@ pub async fn handle_flow(
             job_completed_tx.clone(),
             &killpill_rx,
             step_failure,
+            known_perms.as_ref(),
         ))
         .warn_after_seconds(10)
         .await?;
@@ -3845,7 +3921,8 @@ pub(crate) async fn enclosing_flow_preserves_step_tags(
         }
         let flow_data = match ancestor.kind {
             JobKind::Flow | JobKind::FlowNode => {
-                cache::job::fetch_flow(db, &ancestor.kind, ancestor.runnable_id).await?
+                cache::job::fetch_flow(db, workspace_id, &ancestor.kind, ancestor.runnable_id)
+                    .await?
             }
             JobKind::FlowPreview => cache::job::fetch_preview_flow(db, &ancestor.id, None).await?,
             // Its `runnable_id` is the wrapped runnable's, and its own flow never preserves tags.
@@ -4035,6 +4112,8 @@ async fn push_next_flow_job(
     // How the prior step failed, which bounds what may be pushed next: see
     // [`StepFailureKind`].
     step_failure: StepFailureKind,
+    // A job's `job_perms`, already read by the caller, with that job's id.
+    known_perms: Option<&(Uuid, JobPerms)>,
 ) -> error::Result<PushNextFlowJob> {
     let job_root = flow_job
         .flow_innermost_root_job
@@ -4899,6 +4978,7 @@ async fn push_next_flow_job(
                     failure_context,
                     by_id,
                     client,
+                    &module.id,
                 )
                 .warn_after_seconds(3)
                 .await
@@ -5025,15 +5105,33 @@ async fn push_next_flow_job(
     };
 
     // only start runners if we're not already in a squash for loop
-    // Runners would run its steps with their own unscoped token: a restricted flow, or a loop
-    // that restricts itself or any step in it, runs them as regular jobs.
-    let start_runners = flow_runners.is_none()
+    // A restricted flow, or a loop that restricts itself or any step in it, runs its steps as
+    // regular jobs rather than in a shared process.
+    let start_runners = cfg!(feature = "private")
+        && flow_runners.is_none()
         && flow_job.job_token_scopes.is_none()
         && matches!(
             next_status,
             NextStatus::NextLoopIteration { start_runners: true, .. }
         )
         && !restricts_any_step(module);
+    // A runner's process starts outside nsjail.
+    let start_runners = if start_runners && crate::is_sandboxing_enabled() {
+        let log = format!(
+            "Squash is ignored for step {}: this worker runs jobs in nsjail, so each iteration runs as a regular job\n",
+            module.id
+        );
+        append_logs(
+            &root_flow_id_for(&flow_job),
+            &flow_job.workspace_id,
+            log,
+            &db.into(),
+        )
+        .await;
+        false
+    } else {
+        start_runners
+    };
 
     let do_not_pass_runners = matches!(next_status, NextStatus::NextStep { .. })
         && flow_runners
@@ -5131,6 +5229,27 @@ async fn push_next_flow_job(
 
     let mut tx = db.begin().warn_after_seconds(3).await?;
     let nargs = args.as_ref();
+    let flow_root_job = get_root_job_id(&flow_job);
+    // Forward the root job's permissions to every pushed job: read once for the whole push, not
+    // once per job, which a parallel loop would otherwise do for each iteration.
+    let (end_user_email, job_perms) = if job_payloads.is_empty() {
+        (None, None)
+    } else {
+        let root_job_perms = match known_perms {
+            Some((id, perms)) if *id == flow_root_job => Some(perms.clone()),
+            _ => get_job_perms(&mut *tx, &flow_root_job, &flow_job.workspace_id).await?,
+        };
+        // The end user is a property of whoever triggered the root run, so every step (and
+        // transitively every subflow's step) must see the same WM_END_USER_EMAIL as the run.
+        // It is read from the root's `job_perms` rather than off `flow_job`: only a freshly
+        // pulled job carries `permissioned_as_end_user_email`, and every step past the first
+        // is pushed from a flow job re-fetched by `get_mini_pulled_job`, which does not.
+        let end_user_email = root_job_perms
+            .as_ref()
+            .and_then(|x| x.end_user_email.clone());
+        let job_perms: Option<Authed> = root_job_perms.map(|x| x.into());
+        (end_user_email, job_perms)
+    };
     for (i, mut payload_tag) in job_payloads.into_iter().enumerate() {
         let slot = slots.as_ref().map_or(i, |s| s[i]);
         // A `FlowNode` here is a branch/loop sub-flow from `payload_from_modules`: it never defines
@@ -5242,6 +5361,7 @@ async fn push_next_flow_job(
                         None,
                         &ctx,
                         client,
+                        &module.id,
                     )
                     .warn_after_seconds(3)
                     .await
@@ -5301,6 +5421,7 @@ async fn push_next_flow_job(
                             None,
                             &ctx,
                             client,
+                            &module.id,
                         )
                         .warn_after_seconds(3)
                         .await
@@ -5328,6 +5449,7 @@ async fn push_next_flow_job(
             _ => nargs,
         };
 
+        let readable_args;
         let mut push_args;
         let err;
         let ov;
@@ -5343,6 +5465,36 @@ async fn push_next_flow_job(
                 err = Some(e);
             }
         };
+
+        // A step running as another identity than the flow takes from the flow only what the
+        // flow's identity may choose: no reserved control args, and only the variable and
+        // resource references the flow's identity can read, which the step resolves as its own.
+        let other_identity = payload_tag
+            .on_behalf_of
+            .as_ref()
+            .filter(|o| o.permissioned_as != flow_job.permissioned_as);
+        if let Some(runs_as) = other_identity {
+            let log;
+            (readable_args, log) = windmill_queue::schedule::args_chosen_by(
+                &mut *tx,
+                &flow_job.workspace_id,
+                &flow_job.permissioned_as,
+                &runs_as.permissioned_as,
+                &format!("Step `{}`", module.id),
+                push_args.args.clone(),
+            )
+            .await?;
+            push_args.args = &readable_args;
+            if let Some(log) = log {
+                append_logs(
+                    &root_flow_id_for(&flow_job),
+                    &flow_job.workspace_id,
+                    log,
+                    &db.into(),
+                )
+                .await;
+            }
+        }
 
         // Propagate temp script refs from the flow preview job to each step so
         // relative imports in inline scripts resolve from not-yet-deployed local
@@ -5390,21 +5542,6 @@ async fn push_next_flow_job(
                 .flow_innermost_root_job
                 .or_else(|| Some(flow_job.id))
         };
-
-        let flow_root_job = get_root_job_id(&flow_job);
-
-        // forward root job permissions to the new job
-        let root_job_perms =
-            get_job_perms(&mut *tx, &flow_root_job, &flow_job.workspace_id).await?;
-        // The end user is a property of whoever triggered the root run, so every step (and
-        // transitively every subflow's step) must see the same WM_END_USER_EMAIL as the run.
-        // It is read from the root's `job_perms` rather than off `flow_job`: only a freshly
-        // pulled job carries `permissioned_as_end_user_email`, and every step past the first
-        // is pushed from a flow job re-fetched by `get_mini_pulled_job`, which does not.
-        let end_user_email = root_job_perms
-            .as_ref()
-            .and_then(|x| x.end_user_email.clone());
-        let job_perms: Option<Authed> = root_job_perms.map(|x| x.into());
 
         tracing::debug!(id = %flow_job.id, root_id = %job_root, "computed perms for job {i} of {len}");
         let tag = resolve_flow_step_tag(
@@ -5548,7 +5685,7 @@ async fn push_next_flow_job(
             new_job_priority_override,
             job_perms.as_ref(),
             continue_with_runners,
-            end_user_email,
+            end_user_email.clone(),
             None,
             None,
             // A step never holds a wider token than the flow running it, and its own setting
@@ -5918,10 +6055,14 @@ async fn push_next_flow_job(
 
     tracing::debug!("STATUS STEP: {:?} {step:?} {:#?}", status.step, new_status);
 
+    // Each advance also clears the flow's ping. The ping update rides in an unreferenced
+    // data-modifying CTE, which Postgres runs after the main UPDATE, so the status row is still
+    // locked before the runtime row, the order the two separate statements took.
     match step {
         Step::FailureStep => {
             sqlx::query!(
-                "UPDATE v2_job_status SET
+                "WITH ping AS (UPDATE v2_job_runtime SET ping = null WHERE id = $3)
+                 UPDATE v2_job_status SET
                      flow_status = JSONB_SET(
                          JSONB_SET(flow_status, ARRAY['failure_module'], $1),
                          ARRAY['step'],
@@ -5941,7 +6082,8 @@ async fn push_next_flow_job(
         }
         Step::PreprocessorStep => {
             sqlx::query!(
-                "UPDATE v2_job_status SET
+                "WITH ping AS (UPDATE v2_job_runtime SET ping = null WHERE id = $3)
+                 UPDATE v2_job_status SET
                      flow_status = JSONB_SET(
                          JSONB_SET(flow_status, ARRAY['preprocessor_module'], $1),
                          ARRAY['step'],
@@ -5958,7 +6100,8 @@ async fn push_next_flow_job(
         }
         Step::Step { idx: i, .. } => {
             sqlx::query!(
-                "UPDATE v2_job_status SET
+                "WITH ping AS (UPDATE v2_job_runtime SET ping = null WHERE id = $4)
+                 UPDATE v2_job_status SET
                      flow_status = JSONB_SET(
                          JSONB_SET(flow_status, ARRAY['modules', $1::TEXT], $2),
                          ARRAY['step'],
@@ -5977,14 +6120,6 @@ async fn push_next_flow_job(
     };
 
     potentially_crash_for_testing();
-
-    sqlx::query!(
-        "UPDATE v2_job_runtime SET ping = null WHERE id = $1",
-        flow_job.id
-    )
-    .execute(&mut *tx)
-    .warn_after_seconds(3)
-    .await?;
 
     if continue_on_same_worker || continue_with_runners {
         if !is_one_uuid {
@@ -6023,6 +6158,8 @@ async fn push_next_flow_job(
                 runners: new_flow_runners,
                 handles: new_flow_runner_handles,
                 job_id: flow_job.id,
+                root_job: root_flow_id_for(&flow_job),
+                permissioned_as: flow_job.permissioned_as.clone(),
             };
             Some(Arc::new(flow_runners))
         } else if !do_not_pass_runners {
@@ -6500,6 +6637,7 @@ async fn compute_next_flow_transform(
         FlowModuleValue::WhileloopFlow {
             modules,
             modules_node,
+            squash,
             skip_failures,
             failure_threshold,
             ..
@@ -6535,7 +6673,7 @@ async fn compute_next_flow_transform(
             };
             let next_loop_idx = flow_jobs.len();
 
-            let start_runners = false;
+            let start_runners = next_loop_idx == 0 && squash.unwrap_or(false);
             next_loop_iteration(
                 flow,
                 status,
@@ -6572,6 +6710,7 @@ async fn compute_next_flow_transform(
             modules_node,
             iterator,
             parallel,
+            squash,
             iteration_label,
             skip_failures,
             failure_threshold,
@@ -6626,6 +6765,7 @@ async fn compute_next_flow_transform(
                     client,
                     &parallel,
                     db,
+                    &module.id,
                 )
                 .await?
             };
@@ -6657,8 +6797,7 @@ async fn compute_next_flow_transform(
                 ForLoopStatus::NextIteration(mut ns) => {
                     ns.iteration_label = iteration_label;
                     ns.failure_threshold = failure_threshold;
-                    // A squashed loop runs each iteration as a regular job, like any other loop.
-                    let start_runners = false;
+                    let start_runners = ns.index == 0 && squash.unwrap_or(false);
                     next_loop_iteration(
                         flow,
                         status,
@@ -6785,7 +6924,7 @@ async fn compute_next_flow_transform(
                             if let Err(e) = &pred_res {
                                 append_predicate_error_to_root_logs(
                                     db,
-                                    root_flow_id_for(flow_job),
+                                    root_flow_id_for(&flow_job),
                                     &flow_job.workspace_id,
                                     Some(&module.id),
                                     &format!("branchone branch {i}"),
@@ -7210,6 +7349,7 @@ async fn next_forloop_status(
     client: &AuthedClient,
     parallel: &bool,
     db: &DB,
+    step_id: &str,
 ) -> Result<ForLoopStatus, Error> {
     let next_loop_status = match status_module {
         FlowStatusModule::WaitingForPriorSteps { .. }
@@ -7236,16 +7376,23 @@ async fn next_forloop_status(
                     context.insert("resume".to_string(), resume);
                     context.insert("approvers".to_string(), approvers);
 
-                    eval_timeout(
+                    let itered = eval_timeout(
                         expr.to_string(),
                         context,
-                        Some(arc_flow_job_args),
+                        Some(arc_flow_job_args.clone()),
                         flow_env,
                         Some(client),
                         Some(&by_id),
                         None,
                     )
-                    .await?
+                    .await?;
+                    check_built_reference(
+                        &ReferenceSources::new(&arc_flow_job_args),
+                        &itered,
+                        expr,
+                        || format!("Step `{step_id}`, iterator"),
+                    )?;
+                    itered
                 }
             };
             let itered = serde_json::from_str::<Vec<Box<RawValue>>>(itered_raw.get()).map_err(
@@ -7308,16 +7455,23 @@ async fn next_forloop_status(
                         context.insert("resume".to_string(), resume);
                         context.insert("approvers".to_string(), approvers);
 
-                        eval_timeout(
+                        let itered = eval_timeout(
                             expr.to_string(),
                             context,
-                            Some(arc_flow_job_args),
+                            Some(arc_flow_job_args.clone()),
                             flow_env,
                             Some(client),
                             Some(&by_id),
                             None,
                         )
-                        .await?
+                        .await?;
+                        check_built_reference(
+                            &ReferenceSources::new(&arc_flow_job_args),
+                            &itered,
+                            expr,
+                            || format!("Step `{step_id}`, iterator"),
+                        )?;
+                        itered
                     }
                     InputTransform::Ai => {
                         return Err(Error::ExecutionErr(format!(

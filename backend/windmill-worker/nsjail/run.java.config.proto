@@ -77,9 +77,11 @@ mount {
     is_bind: true
 }
 
+# The jars on the classpath. The classes come from {JOB_DIR}/target above, a link to this
+# script's own cached build when there is one; nothing else of the java cache is mounted.
 mount {
-    src: "{CACHE_DIR}"
-    dst: "{CACHE_DIR}"
+    src: "{REPOSITORY_DIR}"
+    dst: "{REPOSITORY_DIR}"
     is_bind: true
     mandatory: false
 }

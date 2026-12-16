@@ -159,7 +159,7 @@
 								selectedItem = r
 								selectedWorkspace = r?.document.workspace_id[0]
 								if (shift) {
-									window.open(`/run/${r?.document.id[0]}`, '_blank')
+									window.open(`/run/${encodeURIComponent(r?.document.id[0] ?? '')}`, '_blank')
 								}
 							}}
 							onkeyboardSpecificSelect={(shift) => {
@@ -167,7 +167,7 @@
 									open = false
 									goto(`/run/${r?.document.id[0]}`)
 								} else {
-									window.open(`/run/${r?.document.id[0]}`, '_blank')
+									window.open(`/run/${encodeURIComponent(r?.document.id[0] ?? '')}`, '_blank')
 								}
 							}}
 							id={r?.document.id[0]}

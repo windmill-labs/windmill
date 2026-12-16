@@ -15,6 +15,7 @@
 		type OpenFlow
 	} from '$lib/gen'
 	import { getViewToken } from '$lib/viewToken'
+	import { apiPath } from '$lib/apiPathParams'
 	import { WM_LOGS_SKIPPED } from '$lib/consts'
 	import { getContext, onDestroy, tick, untrack } from 'svelte'
 	import type { SupportedLanguage } from '$lib/common'
@@ -457,6 +458,9 @@
 											: completedResult
 									njob.raw_code ??= job?.raw_code
 									njob.raw_flow = job?.raw_flow ?? njob.raw_flow
+									njob.token_prefix ??= job?.token_prefix
+									njob.token_label ??= job?.token_label
+									njob.token_owner ??= job?.token_owner
 									job = njob
 									await onJobCompleted(testId, job, callbacks)
 								}
@@ -817,7 +821,7 @@
 						params.set('view_token', viewToken)
 					}
 
-					const sseUrl = `/api/w/${workspace}/jobs_u/getupdate_sse/${id}?${params.toString()}`
+					const sseUrl = apiPath`/api/w/${workspace}/jobs_u/getupdate_sse/${id}?${params.toString()}`
 
 					currentEventSource = new EventSource(sseUrl)
 
@@ -891,6 +895,10 @@
 									// steps), so keep the code fetched with the initial job.
 									njob.raw_code ??= job?.raw_code
 									njob.raw_flow = job?.raw_flow ?? njob.raw_flow
+									// Only the single-job GET carries the token that started the run.
+									njob.token_prefix ??= job?.token_prefix
+									njob.token_label ??= job?.token_label
+									njob.token_owner ??= job?.token_owner
 									job = njob
 									onJobCompleted(id, job, callbacks)
 								}

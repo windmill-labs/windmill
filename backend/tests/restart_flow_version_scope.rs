@@ -68,7 +68,7 @@ async fn test_restart_rejects_flow_version_of_another_path(
 ) -> anyhow::Result<()> {
     // A completed run of f/system/hello_flow (version 1443253234253453).
     let version = 1443253234253453;
-    let flow = cache::flow::fetch_version(&db, version).await?;
+    let flow = cache::flow::fetch_version(&db, "test-workspace", version).await?;
     let completed_job_id = uuid::Uuid::new_v4();
     sqlx::query(
         "INSERT INTO v2_job (id, workspace_id, kind, runnable_path, runnable_id, created_by,

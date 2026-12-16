@@ -24,7 +24,7 @@ Content is materialized at message-prep time by `AIChatManager` — see PR #9216
 	import { Database, Diff, FileText, Folder, Layers } from 'lucide-svelte'
 	import BarsStaggered from '$lib/components/icons/BarsStaggered.svelte'
 	import FlowModuleIcon from '$lib/components/flows/FlowModuleIcon.svelte'
-	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
+	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
 	import type { FlowModule } from '$lib/gen/types.gen'
 	import DrillPicker from '$lib/components/DrillPicker.svelte'
 	import type { DrillBranch, DrillIcon, DrillLeaf, DrillNode } from '$lib/components/drillPicker'
@@ -328,6 +328,7 @@ Content is materialized at message-prep time by `AIChatManager` — see PR #9216
 					path: d.path,
 					title: d.path,
 					summary: d.summary,
+					icon: d.icon,
 					deletable: true
 				}
 				onSelectWorkspaceItem(element)
@@ -395,7 +396,7 @@ Content is materialized at message-prep time by `AIChatManager` — see PR #9216
 		{@const Icon = fi.icon}
 		<Icon size={12} class="shrink-0 {fi.className ?? 'text-tertiary'}" />
 	{:else if 'kind' in d}
-		<RowIcon kind={d.kind} size={12} />
+		<ItemIcon kind={d.kind} path={d.path} icon={d.icon} workspace={$operatingWorkspace} size={12} />
 	{:else if d.type === 'flow_module'}
 		<FlowModuleIcon module={d as unknown as FlowModule} size={14} />
 	{:else}

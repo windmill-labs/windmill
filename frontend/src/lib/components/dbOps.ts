@@ -12,6 +12,7 @@ import { datatableReference, type DbInput, type DbType } from './dbTypes'
 import { withMigrationRole } from './datatableMigrationRole'
 import { assert } from '$lib/utils'
 import { WorkspaceService } from '$lib/gen'
+import { apiPath } from '$lib/apiPathParams'
 import { pendingMigrations } from './workspaceSettings/datatableMigrationUtils'
 import {
 	buildTableEditorValues,
@@ -689,7 +690,7 @@ export function getDatabaseArg(input: DbInput | undefined) {
 }
 
 async function expandMarker(workspace: string, language: string, content: string): Promise<string> {
-	const response = await fetch(`/api/w/${workspace}/internal_db/expand_marker`, {
+	const response = await fetch(apiPath`/api/w/${workspace}/internal_db/expand_marker`, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify({ language, content })

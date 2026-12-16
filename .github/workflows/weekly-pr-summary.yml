@@ -14,18 +14,21 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-      issues: write
-      id-token: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4.4.0
         with:
           fetch-depth: 1
 
+      - name: Compute date range
+        id: dates
+        run: echo "cutoff=$(date --date='7 days ago' --iso-8601)" >> "$GITHUB_OUTPUT"
+
       - name: Generate Weekly PR Summary
         uses: anthropics/claude-code-action@v1.0.271
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
           prompt: |
             REPO: ${{ github.repository }}
 
@@ -33,13 +36,10 @@ jobs:
 
             ## Your Task:
 
-            1. **Calculate Date Range**:
-               - Run: `CUTOFF_DATE=$(date --date='7 days ago' --iso-8601)`
-               - Run: `TODAY=$(date --iso-8601)`
-               - This gives you the exact 7-day window (store these in variables for use in commands)
+            1. **Date Range**: the window starts at ${{ steps.dates.outputs.cutoff }} (7 days ago) and ends today.
 
             2. **Fetch ONLY Merged PRs from Past Week**:
-               - Command: `gh pr list --repo ${{ github.repository }} --state merged --search "merged:>=$CUTOFF_DATE" --limit 100 --json number,title,author,mergedAt,url,body --jq '[.[] | select((.body // "") | contains("[skip-ai-review]") | not) | del(.body)]'`
+               - Command: `gh pr list --repo ${{ github.repository }} --state merged --search "merged:>=${{ steps.dates.outputs.cutoff }}" --limit 100 --json number,title,author,mergedAt,url,body --jq '[.[] | select((.body // "") | contains("[skip-ai-review]") | not) | del(.body)]'`
                - This returns ONLY PRs that were merged in the last 7 days
                - The --search flag filters by merge date using GitHub's search syntax
                - The --jq filter drops PRs whose body contains `[skip-ai-review]`; never fetch or mention those PRs
@@ -96,24 +96,18 @@ jobs:
             - Sort PRs within each category by merge date (most recent first)
             - If a PR has no description, write "(No description provided)"
             - Extract meaningful summary from PR body - look for the first paragraph or key bullet points
-            - Parse JSON responses carefully using `jq` or similar tools
+            - Parse JSON responses with `gh`'s `--jq` flag
             - If summary exceeds 5000 chars, shorten PR descriptions and add "_and X more PRs_" at the end
             - Count PRs in each category and display in both overview and section headers
 
             ## Saving the Markdown Output:
             After generating the markdown summary, save it to a file, BUT DO NOT COMMIT IT TO THE REPOSITORY.
 
-            ## Write Tool Fallback:
-            - First, attempt to use the Write tool to create `summary.md` with the markdown content
-            - If the Write tool returns ANY error or fails:
-              1. Use the Bash tool with the `echo` command instead
-              2. Use a heredoc to write the content: `cat > summary.md << 'EOF'` followed by your markdown content and `EOF` on a new line
-              3. Example: `cat > summary.md << 'EOF'\n[your markdown content here]\nEOF`
-              4. This ensures the file is always created regardless of Write tool issues
-            - Verify the file was created by running: `ls -lh summary.md`
+            Use the Write tool to create `summary.md` with the markdown content, then verify it exists by running `ls -lh summary.md`.
           claude_args: |
-            --allowedTools "Edit,MultiEdit,Write,Read,Glob,Grep,LS,Bash"
+            --allowedTools "Write,Read,Glob,Grep,LS,Bash(gh pr list:*),Bash(gh pr view:*),Bash(ls:*)"
             --model haiku
+            --setting-sources user
 
       - name: Send Summary to Windmill
         if: hashFiles('summary.md') != ''

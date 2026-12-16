@@ -700,7 +700,8 @@ export async function parseOpenAIResponsesCompletion(
 				toolCallbacks: callbacks,
 				workspace: options?.workspace,
 				messages,
-				live: options?.live
+				live: options?.live,
+				turnCalls: toolCallsToProcess
 			})
 			messages.push(messageToAdd)
 			addedMessages.push(messageToAdd)

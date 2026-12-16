@@ -12,6 +12,7 @@
 	import { sendUserToast } from '$lib/toast'
 	import { WorkspaceService } from '$lib/gen'
 	import { untrack } from 'svelte'
+	import { settingAnchor, workspaceSetting } from '../workspaceSettings/workspaceSettings'
 
 	// Forks have no customizable display name — the unique id is the name
 	// (same convention as the create-fork form), so the editor is hidden.
@@ -64,9 +65,11 @@
 </script>
 
 {#if !isFork}
-	<div class="flex flex-col gap-1">
-		<p class="font-semibold text-xs text-emphasis">Workspace name</p>
-		<p class="text-xs text-secondary font-normal">Displayable name</p>
+	<div class="flex flex-col gap-1" {...settingAnchor('workspace_name')}>
+		<p class="font-semibold text-xs text-emphasis">{workspaceSetting('workspace_name').label}</p>
+		<p class="text-xs text-secondary font-normal">
+			{workspaceSetting('workspace_name').description}
+		</p>
 		<div class="flex flex-row gap-2 items-center">
 			<TextInput
 				bind:value={newName}

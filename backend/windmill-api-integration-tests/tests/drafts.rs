@@ -446,9 +446,10 @@ async fn test_transfer_drafts_to_fork(db: Pool<Postgres>) -> anyhow::Result<()> 
             mcp_client: None,
             admin_withheld: false,
             super_admin_withheld: false,
+            extra_scopes: None,
         })
     };
-    let job_id = uuid::Uuid::new_v4().to_string();
+    let job_id = queued_job_id(&db).await.to_string();
     let r = c
         .post(save_url(port, "script", "u/someone-else/x"))
         .json(&json!({ "value": { "content": "x" } }))

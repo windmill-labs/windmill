@@ -38,13 +38,48 @@ pub async fn static_handler(OriginalUri(original_uri): OriginalUri) -> StaticFil
 struct Asset;
 pub struct StaticFile(Uri);
 
+/// Whether `path` names a file of the embedded frontend: a path that does not is answered with
+/// the SPA shell instead.
+pub fn is_embedded_file(path: &str) -> bool {
+    #[cfg(feature = "static_frontend")]
+    {
+        Asset::get(path.trim_start_matches('/')).is_some()
+    }
+    #[cfg(not(feature = "static_frontend"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 impl IntoResponse for StaticFile {
     fn into_response(self) -> Response<Body> {
         let original_path = self.0.path();
         let query = self.0.query();
-        let path = original_path.trim_start_matches('/');
-        serve_path(path, original_path, query)
+        let path = asset_path(original_path);
+        serve_path(&path, original_path, query)
     }
+}
+
+/// The asset a request path names, with empty and dot segments resolved the way a build
+/// served from disk resolves them, and `\` read as `/` as `Asset::get` reads it, so every
+/// check on `path` below sees the file that is served however the request spells it.
+fn asset_path(original_path: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in original_path.split(['/', '\\']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            s => segments.push(s),
+        }
+    }
+    let mut path = segments.join("/");
+    if !path.is_empty() && original_path.ends_with('/') {
+        path.push('/');
+    }
+    path
 }
 
 #[cfg(feature = "static_frontend")]
@@ -89,6 +124,30 @@ fn needs_noindex(original_path: &str, cloud_hosted: bool) -> bool {
             && (original_path.starts_with("/public/") || original_path.starts_with("/a/")))
 }
 
+/// The raw app editor's documents (the editor page and VS Code's frames) run on this origin.
+/// Scripts load from it alone, and connections go to it and to the fixed hosts the editor uses:
+/// unpkg and the npm registry for package installs, unpkg for the svelte language server's wasm,
+/// schemastore for JSON schemas. Mirrors `EXTENSION_HOST_CONNECT_HOSTS` in the UI builder's
+/// `vite.config.ts`. Inline scripts are left to each frame's own hash-pinned meta policy.
+#[cfg(feature = "static_frontend")]
+const UI_BUILDER_CSP: &str = "script-src 'self' 'unsafe-inline' 'unsafe-eval' \
+     'wasm-unsafe-eval' data: blob: extension-file:; \
+     connect-src 'self' data: blob: extension-file: https://unpkg.com \
+     https://registry.npmjs.org https://www.schemastore.org https://json.schemastore.org; \
+     worker-src 'self' data: blob:";
+
+/// `app-preview.html` runs the app's own code and gets its sandbox policy instead.
+#[cfg(feature = "static_frontend")]
+fn is_ui_builder_document(path: &str) -> bool {
+    path.starts_with("ui_builder/") && path.ends_with(".html") && !is_app_preview(path)
+}
+
+/// Case-insensitive because a debug build reads `Asset` from disk, which may not be.
+#[cfg(feature = "static_frontend")]
+fn is_app_preview(path: &str) -> bool {
+    path.eq_ignore_ascii_case("ui_builder/app-preview.html")
+}
+
 fn serve_path(path: &str, original_path: &str, query: Option<&str>) -> Response<Body> {
     if path.starts_with("api/") {
         return Response::builder().status(404).body(Body::empty()).unwrap();
@@ -116,16 +175,17 @@ fn serve_path(path: &str, original_path: &str, query: Option<&str>) -> Response<
 
             // The raw-app preview shell evaluates whatever js is posted to it, so it is
             // only ever served opaque-origin, with the deployed app wrapper's exact flags
-            // (`get_raw_app_data`). Matched on the embedded file, not the request path,
-            // so `//ui_builder/...` is covered. A sandboxed app's editor preview loads it
+            // (`get_raw_app_data`). Matched on the normalised asset path, not the request
+            // path, so `//ui_builder/...` and `ui_builder/./...` are covered. A sandboxed
+            // app's editor preview loads it
             // as served, framed with the same flags (`RAW_APP_SANDBOX_FLAGS` in the
             // frontend); an unsandboxed one loads a same-origin blob: copy.
-            if path == "ui_builder/app-preview.html" {
+            if is_app_preview(path) {
                 res = res.header(
                     header::CONTENT_SECURITY_POLICY,
                     "sandbox allow-scripts allow-forms allow-popups \
                      allow-popups-to-escape-sandbox allow-downloads allow-modals \
-                     allow-top-navigation",
+                     allow-top-navigation-by-user-activation",
                 );
             }
 
@@ -134,6 +194,8 @@ fn serve_path(path: &str, original_path: &str, query: Option<&str>) -> Response<
                 if let Ok(header_value) = HeaderValue::try_from(CSP_POLICY.as_str()) {
                     res = res.header("Content-Security-Policy", header_value);
                 }
+            } else if is_ui_builder_document(path) {
+                res = res.header(header::CONTENT_SECURITY_POLICY, UI_BUILDER_CSP);
             }
             if mime.as_ref() == mime::APPLICATION_JAVASCRIPT
                 || mime.as_ref() == mime::TEXT_JAVASCRIPT
@@ -160,6 +222,30 @@ fn serve_path(path: &str, original_path: &str, query: Option<&str>) -> Response<
     {
         let _ = (original_path, query); // suppress unused warning
         Response::builder().status(404).body(Body::empty()).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod asset_path_tests {
+    use super::asset_path;
+
+    #[test]
+    fn asset_path_resolves_dot_and_empty_segments() {
+        for p in [
+            "/ui_builder/app-preview.html",
+            "//ui_builder/app-preview.html",
+            "/ui_builder/./app-preview.html",
+            "/ui_builder//app-preview.html",
+            "/x/../ui_builder/app-preview.html",
+            "/../ui_builder/app-preview.html",
+            "/ui_builder\\app-preview.html",
+        ] {
+            assert_eq!(asset_path(p), "ui_builder/app-preview.html", "{p}");
+        }
+        assert_eq!(asset_path("/_app/../api/version"), "api/version");
+        assert_eq!(asset_path("/api/"), "api/");
+        assert_eq!(asset_path("/apps/get/u/a/b/"), "apps/get/u/a/b/");
+        assert_eq!(asset_path("/"), "");
     }
 }
 
@@ -250,5 +336,17 @@ mod tests {
             // nor `/users...` by `/user/`
             assert!(!needs_noindex("/users", cloud));
         }
+    }
+
+    #[test]
+    fn test_ui_builder_documents_get_the_editor_policy() {
+        assert!(is_ui_builder_document("ui_builder/index.html"));
+        assert!(is_ui_builder_document(
+            "ui_builder/assets/webWorkerExtensionHostIframe-abc.html"
+        ));
+        assert!(!is_ui_builder_document("ui_builder/app-preview.html"));
+        assert!(!is_ui_builder_document("ui_builder/assets/index-abc.js"));
+        assert!(!is_ui_builder_document("200.html"));
+        assert!(!UI_BUILDER_CSP.contains("https:;") && !UI_BUILDER_CSP.contains("https: "));
     }
 }

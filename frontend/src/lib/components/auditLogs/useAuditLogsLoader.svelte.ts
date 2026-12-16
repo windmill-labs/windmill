@@ -11,6 +11,7 @@ export interface AuditLogsLoaderArgs {
 	operation: string
 	resource: string | undefined
 	jobId: string | undefined
+	tokenPrefix: string | undefined
 	actionKind: ActionKind | 'all'
 	before: string | undefined
 	after: string | undefined
@@ -60,6 +61,7 @@ export function useAuditLogsLoader(args: () => AuditLogsLoaderArgs) {
 			resource: a.resource === 'all' || a.resource === '' ? undefined : a.resource,
 			actionKind: a.actionKind === 'all' ? undefined : a.actionKind,
 			jobId: a.jobId || undefined,
+			span: a.tokenPrefix || undefined,
 			allWorkspaces: a.scope === 'all_workspaces'
 		})
 	}

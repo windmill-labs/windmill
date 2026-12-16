@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT g FROM user_groups($1, $2, $3) g",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "g",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Varchar",
+        "Varchar"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "566fbda3db7ad81391e9fbbeb488022e1760ac3d8025d025ee35909845c80105"
+}

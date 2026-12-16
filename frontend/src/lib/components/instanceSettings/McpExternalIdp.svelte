@@ -93,7 +93,7 @@
 	}
 
 	const ACCESS_LABELS = {
-		full: 'Build and run',
+		full: 'Everything your role allows',
 		read_run: 'Read and run',
 		read: 'Read only'
 	}

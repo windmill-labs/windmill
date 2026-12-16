@@ -354,12 +354,16 @@ async fn list_paths(
 ) -> JsonResult<Vec<String>> {
     let mut tx = user_db.begin(&authed).await?;
 
+    let allowed = build_scope_path_predicate(&authed, "flows", "read");
     let flows = sqlx::query_scalar!(
         "SELECT distinct(path) FROM flow WHERE  workspace_id = $1",
         w_id
     )
     .fetch_all(&mut *tx)
-    .await?;
+    .await?
+    .into_iter()
+    .filter(|p| allowed(p))
+    .collect::<Vec<_>>();
     tx.commit().await?;
 
     Ok(Json(flows))
@@ -555,7 +559,13 @@ async fn list_paths_from_workspace_runnable(
     };
 
     tx.commit().await?;
-    Ok(Json(runnables))
+    let allowed = build_scope_path_predicate(&authed, "flows", "read");
+    Ok(Json(
+        runnables
+            .into_iter()
+            .filter(|p| allowed(p))
+            .collect::<Vec<_>>(),
+    ))
 }
 
 /// Flows with a step linked to the `ai_agent` resource at `path`, as of their last deploy.
@@ -579,7 +589,10 @@ async fn list_paths_linking_agent(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Json(flows))
+    let allowed = build_scope_path_predicate(&authed, "flows", "read");
+    Ok(Json(
+        flows.into_iter().filter(|p| allowed(p)).collect::<Vec<_>>(),
+    ))
 }
 
 async fn validate_flow(
@@ -600,9 +613,15 @@ async fn validate_flow(
 
     guard_flow_from_debounce_data(new_flow).await?;
 
+    let value = new_flow.parse_flow_value();
+    if let Ok(value) = &value {
+        windmill_common::flows::check_no_flow_node_refs(value)?;
+        windmill_common::worker::check_deno_enabled_in_flow(w_id, value)?;
+        windmill_common::worker::check_ansible_enabled_in_flow(value)?;
+    }
     if flows_level == AuthorLevel::Compose {
         validate_operator_flow(
-            &new_flow.parse_flow_value()?,
+            &value?,
             &new_flow.tag,
             new_flow.schema.as_ref().map(|s| s.0.get()),
             authed,
@@ -650,12 +669,45 @@ pub async fn validate_operator_composed_flow(
     user_db: &UserDB,
     w_id: &str,
 ) -> error::Result<()> {
+    let hub = windmill_api_auth::composed::resolve_flow_hub_naming(value, authed, db, w_id).await?;
     let mut tx = user_db.clone().begin(authed).await?;
     windmill_api_auth::composed::authorize_composed_flow(
-        value, flow_tag, authed, db, &mut tx, w_id,
+        value, flow_tag, authed, db, &mut tx, w_id, &hub,
     )
     .await?;
     tx.commit().await?;
+    Ok(())
+}
+
+/// A dedicated flow's steps load in a process that starts with a workspace admin token, so only
+/// admins enable `dedicated_worker` on a flow or deploy one that has it.
+async fn require_admin_for_dedicated_flow(
+    authed: &ApiAuthed,
+    db: &DB,
+    w_id: &str,
+    dedicated_worker: Option<bool>,
+    paths: &[&str],
+) -> Result<()> {
+    if authed.is_admin {
+        return Ok(());
+    }
+    let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+    let dedicated = dedicated_worker == Some(true)
+        || sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM flow WHERE workspace_id = $1 AND path = ANY($2)
+                AND dedicated_worker IS TRUE) AS "dedicated!""#,
+            w_id,
+            &paths
+        )
+        .fetch_one(db)
+        .await?;
+    if dedicated {
+        return Err(Error::PermissionDenied(format!(
+            "only workspace admins can deploy {}: it runs on dedicated workers. Ask a workspace \
+             admin to deploy it.",
+            paths.last().map(String::as_str).unwrap_or_default()
+        )));
+    }
     Ok(())
 }
 
@@ -671,6 +723,7 @@ async fn create_flow(
     let flows_level =
         check_operator_can_build(&db, &w_id, &authed, BuilderKind::Flows, "create flows").await?;
     check_scopes(&authed, || format!("flows:write:{}", nf.path))?;
+    require_admin_for_dedicated_flow(&authed, &db, &w_id, nf.dedicated_worker, &[&nf.path]).await?;
 
     // A `<= 0` flow timeout is "unset", not a 0-second limit that kills every run instantly.
     // (The concurrency settings inside the flow value are normalized on deserialization; see
@@ -972,16 +1025,12 @@ async fn create_flow(
         let db2 = db.clone();
         let w_id2 = w_id.clone();
         let flow_path2 = nf.path.clone();
-        let email2 = authed.email.clone();
-        let username2 = authed.username.clone();
         tokio::spawn(async move {
             if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_for_item(
                 &db2,
                 &w_id2,
                 &flow_path2,
                 "flow",
-                &email2,
-                &username2,
             )
             .await
             {
@@ -1216,12 +1265,18 @@ async fn update_flow_history(
     let mut tx = user_db.begin(&authed).await?;
 
     // Fetch path and perform authorization check early
-    let path: Option<String> =
-        sqlx::query_scalar("SELECT path FROM flow_version WHERE workspace_id = $1 AND id = $2")
-            .bind(&w_id)
-            .bind(version)
-            .fetch_optional(&mut *tx)
-            .await?;
+    // `FOR UPDATE` makes row-level security apply the flow's update policies, so only a
+    // caller who can edit the flow can change its history.
+    let path: Option<String> = sqlx::query_scalar(
+        "SELECT fv.path FROM flow_version fv
+         JOIN flow f ON f.workspace_id = fv.workspace_id AND f.path = fv.path
+         WHERE fv.workspace_id = $1 AND fv.id = $2
+         FOR UPDATE OF f",
+    )
+    .bind(&w_id)
+    .bind(version)
+    .fetch_optional(&mut *tx)
+    .await?;
 
     let path = not_found_if_none(
         path,
@@ -1300,6 +1355,14 @@ async fn update_flow(
     if nf.path != flow_path {
         check_scopes(&authed, || format!("flows:write:{}", nf.path))?;
     }
+    require_admin_for_dedicated_flow(
+        &authed,
+        &db,
+        &w_id,
+        nf.dedicated_worker,
+        &[flow_path, &nf.path],
+    )
+    .await?;
 
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
@@ -1549,6 +1612,10 @@ async fn update_flow(
 
         if !authed.is_admin {
             require_owner_of_path(&authed, flow_path)?;
+            windmill_api_auth::require_rename_destination_writer(
+                &authed, &nf.path, &w_id, &mut *tx,
+            )
+            .await?;
         }
     }
 
@@ -1791,16 +1858,12 @@ async fn update_flow(
         let db2 = db.clone();
         let w_id2 = w_id.clone();
         let flow_path2 = nf.path.clone();
-        let email2 = authed.email.clone();
-        let username2 = authed.username.clone();
         tokio::spawn(async move {
             if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_for_item(
                 &db2,
                 &w_id2,
                 &flow_path2,
                 "flow",
-                &email2,
-                &username2,
             )
             .await
             {
@@ -1977,10 +2040,12 @@ async fn get_flow_by_path(
 }
 
 async fn exists_flow_by_path(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<bool> {
     let path = path.to_path();
+    check_scopes(&authed, || format!("flows:read:{}", path))?;
 
     let exists = sqlx::query_scalar!(
         "SELECT EXISTS(SELECT 1 FROM flow WHERE path = $1 AND workspace_id = $2)",
@@ -2023,14 +2088,18 @@ async fn archive_flow_by_path(
     }
     let mut tx = user_db.begin(&authed).await?;
 
-    sqlx::query!(
+    let updated = sqlx::query!(
         "UPDATE flow SET archived = $1 WHERE path = $2 AND workspace_id = $3",
         archived.archived.unwrap_or(true),
         path,
         &w_id
     )
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        return Err(Error::NotFound(format!("Flow {path} not found")));
+    }
 
     clear_static_asset_usage(&mut *tx, &w_id, path, AssetUsageKind::Flow).await?;
 
@@ -2195,14 +2264,8 @@ async fn delete_flow_by_path(
     .fetch_all(&mut *tx)
     .await?;
 
-    sqlx::query!(
-        "DELETE FROM draft WHERE path = $1 AND workspace_id = $2 AND typ = 'flow'",
-        path,
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-
+    // First, and checked: the drafts, captures and deployment metadata below go only with a
+    // flow row this statement actually removed.
     let deleted = sqlx::query!(
         "DELETE FROM flow WHERE path = $1 AND workspace_id = $2",
         path,
@@ -2211,10 +2274,19 @@ async fn delete_flow_by_path(
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    if deleted == 0 {
+        return Err(Error::NotFound(format!("Flow {path} not found")));
+    }
 
-    // Row-level security can let a caller read a flow it may not delete; its versions must
-    // then stay where they are.
-    if let Some(flow_data) = trash_flow.filter(|_| deleted > 0) {
+    sqlx::query!(
+        "DELETE FROM draft WHERE path = $1 AND workspace_id = $2 AND typ = 'flow'",
+        path,
+        &w_id
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    if let Some(flow_data) = trash_flow {
         let mut trash_data = serde_json::json!({"row": flow_data});
         if !trash_flow_versions.is_empty() {
             trash_data["flow_versions"] = serde_json::Value::Array(trash_flow_versions);

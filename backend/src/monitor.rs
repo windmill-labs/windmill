@@ -320,6 +320,18 @@ pub async fn initial_load(
         // Every mode: a worker's API is served too, and the trust must be in place before the
         // server accepts requests.
         pass.action(windmill_common::client_ip::reload(db));
+        // Every mode, for the same reason: a worker's API serves the login routes to its jobs.
+        pass.setting(
+            REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING,
+            false,
+            |v| async move { apply_require_preexisting_user(v) },
+        );
+        pass.setting(DISABLE_PASSWORD_LOGIN_SETTING, false, |v| async move {
+            apply_disable_password_login(v)
+        });
+        pass.setting(REQUIRE_TOTP_SETTING, false, |v| async move {
+            apply_require_totp(v)
+        });
         pass.setting(
             windmill_common::global_settings::INSTANCE_IP_ALLOWLIST_SETTING,
             false,
@@ -408,17 +420,6 @@ pub async fn initial_load(
 
     if server_mode {
         if let Some(db) = conn.as_sql() {
-            pass.setting(
-                REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING,
-                false,
-                |v| async move { apply_require_preexisting_user(v) },
-            );
-            pass.setting(DISABLE_PASSWORD_LOGIN_SETTING, false, |v| async move {
-                apply_disable_password_login(v)
-            });
-            pass.setting(REQUIRE_TOTP_SETTING, false, |v| async move {
-                apply_require_totp(v)
-            });
             pass.action(async move {
                 if let Err(e) = reload_critical_alerts_on_db_oversize(db).await {
                     tracing::error!(
@@ -2052,6 +2053,10 @@ async fn delete_expired_otel_traces(db: &DB, retention_secs: i64) -> u64 {
     deleted
 }
 
+/// Set once no token is left for the cleanup to delete.
+static DEDICATED_WORKER_TOKENS_DELETED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub async fn delete_expired_items(db: &DB) -> () {
     let expired_tokens_r = sqlx::query_as!(
         TokenRow,
@@ -2723,19 +2728,17 @@ async fn delete_expired_jobs_batch(
             tracing::error!("Error deleting job stats: {:?}", e);
         }
 
-        match sqlx::query_scalar!(
-            "DELETE FROM job_logs WHERE job_id = ANY($1) RETURNING log_file_index",
+        match sqlx::query!(
+            "DELETE FROM job_logs WHERE job_id = ANY($1) RETURNING job_id, log_file_index",
             &deleted_jobs
         )
         .fetch_all(&mut *tx)
         .await
         {
-            Ok(log_file_index) => {
-                let paths = log_file_index
-                    .into_iter()
-                    .filter_map(|opt| opt)
-                    .flat_map(|inner_vec| inner_vec.into_iter())
-                    .collect();
+            Ok(rows) => {
+                let paths = windmill_common::jobs::job_log_file_paths(
+                    rows.into_iter().map(|r| (r.job_id, r.log_file_index)),
+                );
                 delete_log_files_from_disk_and_store(paths, &*WINDMILL_DIR, "").await;
             }
             Err(e) => tracing::error!("Error deleting job logs: {:?}", e),
@@ -4493,6 +4496,32 @@ pub async fn monitor_db(
         }
     };
 
+    // run every 40 minutes or more: 240 iterations of at least 10s
+    let dedicated_worker_tokens_f = async {
+        if server_mode
+            && !DEDICATED_WORKER_TOKENS_DELETED.load(std::sync::atomic::Ordering::Relaxed)
+            && iteration.is_some()
+            && iteration.as_ref().unwrap().should_run(240)
+            && windmill_common::min_version::MIN_VERSION_SUPPORTS_DEDICATED_JOB_TOKENS
+                .met_conservatively()
+        {
+            if let Some(db) = conn.as_sql() {
+                match windmill_worker::delete_dedicated_worker_tokens(db).await {
+                    Ok((deleted, left)) => {
+                        if deleted > 0 {
+                            tracing::info!("deleted {deleted} unused dedicated worker tokens");
+                        }
+                        if !left {
+                            DEDICATED_WORKER_TOKENS_DELETED
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    Err(e) => tracing::error!("Error deleting dedicated worker tokens: {e:#}"),
+                }
+            }
+        }
+    };
+
     // Not gated on server_mode: feature-usage counters accumulate wherever an
     // instrumented call site runs, and a worker that never flushed would lose
     // its counts on shutdown.
@@ -4826,6 +4855,30 @@ pub async fn monitor_db(
         }
     };
 
+    // every 10 iterations (~5min at the default LISTEN_NEW_EVENTS_INTERVAL_SEC)
+    let check_slack_bindings_f = async {
+        if server_mode && iteration.is_some() && iteration.as_ref().unwrap().should_run(10) {
+            if let Some(db) = conn.as_sql() {
+                windmill_common::slack_binding::check_unconfirmed_bindings(db).await;
+            }
+        }
+    };
+
+    // Tried every iteration until done: a user whose email is longer than the narrow columns
+    // cannot create a workspace, and their cloud usage is not counted, before it is.
+    let widen_email_columns_f = async {
+        if server_mode
+            && iteration.is_some()
+            && windmill_common::workspaces::email_columns_widen_pending()
+        {
+            if let Some(db) = conn.as_sql() {
+                if let Err(e) = windmill_common::workspaces::widen_email_columns(db).await {
+                    tracing::warn!("could not widen the email columns, retrying later: {e:#}");
+                }
+            }
+        }
+    };
+
     // Delete the AI session backups older than their workspace's retention. Every ~40 min
     // (240 iterations at the default 10 s, the most a u8 `should_run` counts): the retention
     // counts in days. Spawned for the same reason as the credential maintenance above, a
@@ -4887,6 +4940,7 @@ pub async fn monitor_db(
 
     join!(
         expired_items_f,
+        dedicated_worker_tokens_f,
         feature_usage_f,
         zombie_jobs_f,
         stale_jobs_f,
@@ -4922,7 +4976,9 @@ pub async fn monitor_db(
         datatable_role_set_sweep_f,
         ai_session_retention_f,
         legacy_secret_upgrade_f,
+        check_slack_bindings_f,
         pipeline_freshness_watchdog_f,
+        widen_email_columns_f,
         reconcile_unarmed_schedules_f,
         stranded_jobs_f,
         wake_ai_agents_f,
@@ -8240,14 +8296,42 @@ async fn audit_log_retention_days() -> i64 {
 /// just a dropped audit row.
 const AUDIT_PARTITION_LOOKAHEAD_DAYS: i64 = 3;
 
+async fn list_audit_partitions(db: &DB) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT c.relname::text \
+         FROM pg_inherits i \
+         JOIN pg_class c ON c.oid = i.inhrelid \
+         WHERE i.inhparent = 'audit_partitioned'::regclass",
+    )
+    .fetch_all(db)
+    .await
+}
+
 async fn manage_audit_partitions(db: &DB, retention_days: i64) {
     let today = chrono::Utc::now().date_naive();
+
+    // Only issue CREATE for partitions that are actually missing. `CREATE TABLE IF NOT
+    // EXISTS` is a no-op when the partition exists, but it is still DDL: logical
+    // replication (e.g. RDS Blue/Green, used for zero-downtime major upgrades) treats
+    // any DDL on the source as fatal, and this loop runs hourly on every server.
+    // If listing fails, fall back to attempting every CREATE (the old behavior): a missing
+    // partition breaks audit inserts and logins, which is worse than a no-op DDL.
+    let existing_before = match list_audit_partitions(db).await {
+        Ok(p) => p.into_iter().collect::<std::collections::HashSet<String>>(),
+        Err(e) => {
+            tracing::error!("Error listing audit partitions, creating all lookahead partitions: {e:?}");
+            std::collections::HashSet::new()
+        }
+    };
 
     // Create partitions for today and the next few days
     for days_ahead in 0..=AUDIT_PARTITION_LOOKAHEAD_DAYS {
         let date = today + chrono::Duration::days(days_ahead);
         let next_date = date + chrono::Duration::days(1);
         let partition_name = format!("audit_{}", date.format("%Y%m%d"));
+        if existing_before.contains(&partition_name) {
+            continue;
+        }
         let quoted_name = format!("\"{}\"", partition_name.replace('"', "\"\""));
         let sql = format!(
             "CREATE TABLE IF NOT EXISTS {quoted_name} PARTITION OF audit_partitioned \
@@ -8260,14 +8344,7 @@ async fn manage_audit_partitions(db: &DB, retention_days: i64) {
         }
     }
 
-    let partitions = sqlx::query_scalar::<_, String>(
-        "SELECT c.relname::text \
-         FROM pg_inherits i \
-         JOIN pg_class c ON c.oid = i.inhrelid \
-         WHERE i.inhparent = 'audit_partitioned'::regclass",
-    )
-    .fetch_all(db)
-    .await;
+    let partitions = list_audit_partitions(db).await;
 
     let partitions = match partitions {
         Ok(partitions) => partitions,

@@ -98,7 +98,9 @@
 							>
 								<!-- svelte-ignore a11y_missing_attribute -->
 								<img
-									class="dark:invert"
+									class="h-6 w-6 dark:invert"
+									width="24"
+									height="24"
 									loading="lazy"
 									src="https://cdn.jsdelivr.net/npm/lucide-static@0.367.0/icons/{label}.svg"
 								/>

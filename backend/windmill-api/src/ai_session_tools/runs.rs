@@ -5,12 +5,14 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use windmill_common::flows::normalize_agent_ref;
 
 use super::chat::{Effect, RunPhase};
 use super::images::{
-    decode_inline_image, image_from_bytes, not_image, read_slot, too_large, unreadable, Attachment,
-    Unattached, MAX_IMAGE_BYTES, MAX_SOURCE_BYTES, MAX_SOURCE_CHARS,
+    decode_inline_image, not_image, read_slot, too_large, unreadable, Attachment, Fit, ReadSlot,
+    Unattached, MAX_IMAGE_BYTES, MAX_SOURCE_BYTES, MAX_SOURCE_CHARS, MODEL_FIT,
 };
+use super::storage::{has_image_extension, read_s3_image};
 use super::workspace::{
     api_message, get_draft, infer_script_schema, load_flow, load_script_to_run, path_enc,
 };
@@ -28,6 +30,8 @@ pub(super) const TOOLS: &[&str] = &[
     "list_runs",
     "get_run",
     "cancel_job",
+    "list_pending_approvals",
+    "approve_run",
 ];
 
 pub(super) async fn call(ctx: &Ctx<'_>, name: &str, args: &Value) -> ToolResult {
@@ -43,6 +47,8 @@ pub(super) async fn call(ctx: &Ctx<'_>, name: &str, args: &Value) -> ToolResult 
         "list_runs" => list_runs(ctx, args).await,
         "get_run" => get_run(ctx, args).await,
         "cancel_job" => cancel_job(ctx, args).await,
+        "list_pending_approvals" => list_pending_approvals(ctx, args).await,
+        "approve_run" => approve_run(ctx, args).await,
         _ => unreachable!("{name} is not a runs tool"),
     }
 }
@@ -1553,11 +1559,6 @@ fn agent_test_transforms(
     out
 }
 
-fn normalize_agent_ref(agent: &str) -> &str {
-    let agent = agent.strip_prefix("$res:").unwrap_or(agent);
-    agent.strip_prefix("res://").unwrap_or(agent)
-}
-
 fn linked_agent_paths(module: &Value, paths: &mut Vec<String>) {
     let value = &module["value"];
     if value["type"] != "aiagent" {
@@ -1590,7 +1591,18 @@ fn inline_agent_draft(module: &mut Value, drafts: &HashMap<String, Value>) {
                 transforms.insert(key.clone(), json!({ "type": "static", "value": arg }));
             }
         }
-        for key in AGENT_FLOW_LOCAL_KEYS.into_iter().chain(AGENT_OVERRIDE_KEYS) {
+        // A per-user MCP server reaches the step in an input of its own, as in `inlineAgentDraft`.
+        let mcp_inputs: Vec<&str> = draft["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["value"]["input"].as_str())
+            .collect();
+        for key in AGENT_FLOW_LOCAL_KEYS
+            .into_iter()
+            .chain(AGENT_OVERRIDE_KEYS)
+            .chain(mcp_inputs)
+        {
             if let Some(own) = map
                 .get("input_transforms")
                 .and_then(|t| t.get(key))
@@ -1942,6 +1954,146 @@ async fn cancel_job(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
             ),
         },
     )
+}
+
+async fn list_pending_approvals(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
+    let listed = ctx.get(&ctx.ws("jobs/approvals/waiting?all=true")).await?;
+    let path = opt_str_arg(args, "path");
+    let approvals: Vec<Value> = listed["approvals"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| path.is_none_or(|p| a["flow_path"].as_str() == Some(p)))
+        .cloned()
+        .collect();
+    let total = listed["total"].as_u64().unwrap_or(approvals.len() as u64);
+    let mut out = json!({ "approvals": approvals });
+    // The server returns the most recent of what it lists; a path filter applies to those only.
+    if total > listed["approvals"].as_array().map_or(0, |a| a.len() as u64) {
+        out["note"] = format!(
+            "Only the {} most recent of {total} waiting approvals were read.",
+            listed["approvals"].as_array().map_or(0, Vec::len)
+        )
+        .into();
+    }
+    Ok(pretty(&out))
+}
+
+/// An approval step's form as the approval page reads it: a flow step's `resume_form` nests the
+/// schema under `schema`, and a workflow as code may give the field map alone, with no
+/// `properties`, which would otherwise read as a step without a form.
+fn approval_form(form_schema: &Value) -> Value {
+    let raw = form_schema.get("schema").unwrap_or(form_schema);
+    match raw.as_object() {
+        Some(fields) if !fields.is_empty() && !fields.contains_key("properties") => json!({
+            "properties": raw,
+            "order": fields.keys().collect::<Vec<_>>(),
+        }),
+        _ => raw.clone(),
+    }
+}
+
+async fn approve_run(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
+    let id = str_arg(args, "id")?;
+    let approved = args
+        .get("approved")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let given_payload = match args.get("payload") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) => Some(m.clone()),
+        Some(_) => return Err("`payload` must be an object".to_string()),
+    };
+    let info = ctx
+        .get(&ctx.ws(&format!("jobs_u/flow/approval_info/{}", enc(id))))
+        .await
+        .map_err(|e| {
+            format!(
+                "Could not read the approval of run {id}: {}",
+                api_message(&e)
+            )
+        })?;
+    if info["can_approve"].as_bool() == Some(false) {
+        return Err(format!(
+            "You cannot approve or deny run {id}: its approval step limits who may answer it."
+        ));
+    }
+    let form = &approval_form(&info["form_schema"]);
+    let has_form = form["properties"]
+        .as_object()
+        .is_some_and(|p| !p.is_empty());
+    // What the approval page shows the user: the form prefilled with the step's defaults,
+    // its fields' options, and the step's description.
+    let form_text = || {
+        let mut out = json!({ "schema": form });
+        for key in ["default_args", "enums", "description"] {
+            if !info[key].is_null() {
+                out[key] = info[key].clone();
+            }
+        }
+        out.to_string()
+    };
+    let mut payload = Map::new();
+    if approved {
+        // The form is the flow's next steps' inputs: the model is shown it before approving,
+        // as the user would be, rather than approving past it with empty values.
+        if has_form && given_payload.is_none() {
+            return Err(format!(
+                "Run {id} was not approved: its approval step has a form. Fill it with the user and pass its values in `payload` (`{{}}` keeps the defaults). The form: {}",
+                form_text()
+            ));
+        }
+        // As the approval page submits it: the step's defaults, under the values given.
+        if let Some(defaults) = info["default_args"].as_object() {
+            payload.extend(defaults.clone());
+        }
+    }
+    payload.extend(given_payload.unwrap_or_default());
+    if let Some(reason) = opt_str_arg(args, "reason").filter(|r| !r.trim().is_empty()) {
+        payload.insert("reason".into(), reason.into());
+    }
+    if approved {
+        let missing: Vec<&str> = form["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|k| payload.get(*k).is_none_or(Value::is_null))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "Run {id} was not approved: its approval form requires {}. Ask the user for them and pass them in `payload`. The form: {}",
+                missing.join(", "),
+                form_text()
+            ));
+        }
+    }
+    let body = json!({ "approved": approved, "payload": Value::Object(payload) });
+    ctx.post(
+        &ctx.ws(&format!("jobs_u/flow/resume_suspended/{}", enc(id))),
+        body,
+    )
+    .await
+    .map_err(|e| {
+        let verb = if approved { "approve" } else { "deny" };
+        if e.starts_with("404") {
+            format!("Failed to {verb} run {id}: it is not waiting on an approval (it may have finished, been canceled or been answered already).")
+        } else {
+            format!("Failed to {verb} run {id}: {}", api_message(&e))
+        }
+    })?;
+    let given = info["approvers"].as_array().map_or(0, Vec::len) as u64 + 1;
+    Ok(match info["required_events"].as_u64() {
+        _ if !approved => format!("Run {id} was denied: its flow stops at the approval step."),
+        Some(required) if given < required => format!(
+            "Your approval of run {id} was recorded ({given} of {required} required); the run stays suspended until the rest approve."
+        ),
+        Some(_) => format!("Run {id} was approved and resumes."),
+        // A workflow as code does not say how many approvals its step needs.
+        None => format!(
+            "Your approval of run {id} was recorded; the run resumes once it has every approval it needs."
+        ),
+    })
 }
 
 /// Per-entry result budget asked of the server for the tree view.
@@ -2399,10 +2551,29 @@ async fn read_run(ctx: &Ctx<'_>, args: &Value, card: bool) -> ToolResult {
                 }
             }
         }
-        match big_image_result(ctx, id, job, entries.first()).await {
-            Some(image) => {
+        let (mut whole, slot) = big_image_result(ctx, id, job, entries.first())
+            .await
+            .unzip();
+        if whole.is_none() {
+            whole = big_file_result(ctx, id, job, entries.first()).await;
+        }
+        if let Some(result) = whole.as_ref().or(job.get("result")) {
+            if let Some(image) = read_card_image(ctx, result, slot.flatten()).await {
+                details.insert("image".into(), image);
+            }
+            let files = result_files(result);
+            if files.iter().any(ResultFile::downloadable) {
+                details.insert("download".into(), true.into());
+            }
+            if result.is_array() && !files.is_empty() {
+                details.insert("files".into(), card_files(ctx, &files).await.into());
+                details.insert("files_total".into(), files.len().into());
+            }
+        }
+        match whole {
+            Some(whole) => {
                 let mut job = job.clone();
-                job["result"] = image;
+                job["result"] = whole;
                 report_run(ctx, id, Some(&job), details);
             }
             None => report_run(ctx, id, Some(job), details),
@@ -2439,38 +2610,331 @@ fn too_big_image<'a>(result: Option<&Value>, root: Option<&'a Value>) -> Option<
         .then_some((kind, root["result_length"].as_u64()?))
 }
 
-/// The job read swaps a result past ~90 KB for a marker, so an image under the card's cap
-/// is read again by its one field. The step tree's head of the result says which it is.
+/// The job read swaps a result past ~90 KB for a marker, so the card reads an image again
+/// by its one field. The step tree's head of the result says which it is.
 async fn big_image_result(
     ctx: &Ctx<'_>,
     id: &str,
     job: &Value,
     root: Option<&Value>,
-) -> Option<Value> {
+) -> Option<(Value, Option<ReadSlot>)> {
     let (kind, length) = too_big_image(job.get("result"), root)?;
-    if length > CARD_IMAGE_CHARS as u64 + 64 {
-        return None;
-    }
-    read_whole_image(ctx, id, kind, length).await.ok().flatten()
+    // An SVG is drawn from its markup, never from a copy.
+    let max = if kind == "svg" {
+        CARD_IMAGE_CHARS
+    } else {
+        MAX_SOURCE_CHARS
+    };
+    read_whole_image(ctx, id, kind, length, max)
+        .await
+        .ok()
+        .flatten()
 }
 
-/// A swapped result read again by its one field `kind`, `length` being the result's text in
-/// characters: `None` when the result holds more than that field.
+/// A PDF or file result the job read swapped for a marker, as the card names it and offers
+/// it to download: its shape, from its keys and its `filename` read on its own, with the
+/// payload left out. `load_file` reads the bytes when the user downloads it.
+async fn big_file_result(
+    ctx: &Ctx<'_>,
+    id: &str,
+    job: &Value,
+    root: Option<&Value>,
+) -> Option<Value> {
+    if job.get("result")? != TOO_BIG {
+        return None;
+    }
+    let root = root?;
+    let prefix = root["result_prefix"].as_str()?;
+    let readable = root["result_length"].as_u64()? <= MAX_FILE_RESULT_CHARS as u64;
+    if !readable
+        || !["{\"pdf\": ", "{\"file\": "]
+            .iter()
+            .any(|p| prefix.starts_with(p))
+    {
+        return None;
+    }
+    let route = ctx.ws(&format!("jobs_u/completed/get_result_shape/{}", enc(id)));
+    let shape = ctx.get(&route).await.ok()?;
+    let keys: Vec<&str> = shape["keys"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    // The card names `{file, filename}` by its filename; `load_file` reads the name of any
+    // file from the result itself.
+    let name = match keys[..] {
+        ["file", "filename"] => {
+            let route = ctx.ws(&format!(
+                "jobs/completed/get_result/{}?json_path=filename",
+                enc(id)
+            ));
+            ctx.get(&route)
+                .await
+                .ok()
+                .and_then(|n| n.as_str().map(str::to_string))
+        }
+        _ => None,
+    };
+    file_stand_in(&keys, prefix.starts_with("{\"file\": {"), name.as_deref())
+}
+
+/// The shape `big_file_result` hands the card for a file result with these top-level `keys`,
+/// `nested` when its `file` is an object: a payload that reads as base64 where the result's
+/// is, so the card names it and offers to download it as it does a small one.
+fn file_stand_in(keys: &[&str], nested: bool, name: Option<&str>) -> Option<Value> {
+    const LEFT_OUT: &str = "AA==";
+    Some(match (keys, nested, name) {
+        (["pdf"], false, _) => json!({ "pdf": LEFT_OUT }),
+        (["file"], false, _) => json!({ "file": LEFT_OUT }),
+        (["file"], true, _) => json!({ "file": { "content": LEFT_OUT } }),
+        (["file", "filename"], false, Some(name)) => json!({ "file": LEFT_OUT, "filename": name }),
+        _ => return None,
+    })
+}
+
+/// The image the card draws for a result `card_image` leaves out: an inline image past the
+/// card's size, from a JPEG copy, and a file in object storage, read as the caller. `slot` is
+/// the one an inline image's read took. A copy names the file it stands for, which the card
+/// tells the user it is not showing.
+async fn read_card_image(ctx: &Ctx<'_>, result: &Value, slot: Option<ReadSlot>) -> Option<Value> {
+    let read = match image_refs(result).as_slice() {
+        [ImageRef::Inline { data, .. }] if data.len() > CARD_IMAGE_CHARS => {
+            decode_inline_image(data, slot, CARD_FIT).await
+        }
+        // A list of files is named and linked: the card draws one image.
+        [ImageRef::S3 { key, storage }] if !result.is_array() => {
+            read_s3_image(ctx, key, *storage, CARD_FIT).await
+        }
+        _ => return None,
+    };
+    let Attachment { image, copy } = read.ok()?;
+    let kind = image.mime_type.strip_prefix("image/")?;
+    let mut drawn = json!({ "type": kind, "data": image.data });
+    if let Some(copy) = copy {
+        drawn["original"] = json!({
+            "width": copy.of_width,
+            "height": copy.of_height,
+            "bytes": copy.of_bytes,
+            "type": copy.of_mime_type.strip_prefix("image/"),
+        });
+    }
+    Some(drawn)
+}
+
+/// A file a run's result is, which the card's Download button hands the user.
+#[derive(Debug, PartialEq)]
+enum ResultFile<'a> {
+    /// `disabled` by the file's `disable_download`, which hides the run page's download too.
+    S3 { key: &'a str, storage: Option<&'a str>, disabled: bool },
+    /// An image, PDF or other file as base64, or an SVG's markup, under the kind its key
+    /// names, and the name a `file` gives itself.
+    Inline { kind: &'a str, data: &'a str, name: Option<&'a str> },
+}
+
+impl ResultFile<'_> {
+    /// Object storage is read through Enterprise Edition's routes only.
+    fn downloadable(&self) -> bool {
+        match self {
+            ResultFile::S3 { disabled, .. } => {
+                !disabled && cfg!(all(feature = "private", feature = "parquet"))
+            }
+            ResultFile::Inline { .. } => true,
+        }
+    }
+}
+
+/// The files a result is, in the shapes the run page offers to download: a file in object
+/// storage or a list of them, whatever their extension, or a PNG, JPEG, GIF, PDF, SVG or
+/// named file inline.
+fn result_files(result: &Value) -> Vec<ResultFile<'_>> {
+    if let Some(items) = result.as_array() {
+        let files = items.iter().map(s3_object).collect::<Option<Vec<_>>>();
+        return files.filter(|_| items.len() <= 100).unwrap_or_default();
+    }
+    s3_object(result)
+        .or_else(|| inline_file(result))
+        .into_iter()
+        .collect()
+}
+
+fn s3_object(file: &Value) -> Option<ResultFile<'_>> {
+    let (key, storage) = s3_file(file).filter(|_| file.is_object())?;
+    let disabled = file.get("disable_download").and_then(Value::as_bool) == Some(true);
+    Some(ResultFile::S3 { key, storage, disabled })
+}
+
+fn inline_file(result: &Value) -> Option<ResultFile<'_>> {
+    let named = result.get("filename").and_then(Value::as_str);
+    let (kind, data, name) = match (result.get("file").and_then(Value::as_str), named) {
+        (Some(data), Some(name)) => ("file", data, Some(name)),
+        _ => {
+            let (kind, data) = single_file(result)?;
+            let name = result.pointer("/file/filename").and_then(Value::as_str);
+            (kind, data, name)
+        }
+    };
+    let inline = match kind {
+        "png" | "jpeg" | "gif" | "pdf" | "file" => is_base64(data),
+        "svg" => true,
+        _ => false,
+    };
+    inline.then_some(ResultFile::Inline { kind, data, name })
+}
+
+fn file_name(key: &str) -> &str {
+    key.rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(key)
+}
+
+/// The tiles of a list's card, each image drawn from a copy of at most 640 px on a side and
+/// 180 KB, so that together they stay within one image's `CARD_IMAGE_CHARS`. A longer list
+/// tiles one file fewer: its last tile counts the files left out.
+const CARD_FILES: usize = 4;
+const THUMB_FIT: Fit = Fit { max_bytes: 180_000, copy_side: 640 };
+
+/// The first files of a list result as the card tiles them: each named, and an image drawn
+/// from a small copy. Read one at a time, as `get_run` reads a list. A read that waited its
+/// 5 s for a slot ends the reads, so a card waits that long once, not once per tile.
+async fn card_files(ctx: &Ctx<'_>, files: &[ResultFile<'_>]) -> Vec<Value> {
+    let mut tiles = Vec::new();
+    let mut busy = false;
+    let shown = if files.len() > CARD_FILES {
+        CARD_FILES - 1
+    } else {
+        CARD_FILES
+    };
+    for file in files.iter().take(shown) {
+        let ResultFile::S3 { key, storage, .. } = *file else {
+            continue;
+        };
+        let mut tile = json!({ "name": file_name(key), "download": file.downloadable() });
+        if has_image_extension(key) && !busy {
+            match read_s3_image(ctx, key, storage, THUMB_FIT).await {
+                Ok(read) => {
+                    if let Some(kind) = read.image.mime_type.strip_prefix("image/") {
+                        tile["image"] = json!({ "type": kind, "data": read.image.data });
+                    }
+                }
+                Err(unattached) => busy = unattached.key == "busy",
+            }
+        }
+        tiles.push(tile);
+    }
+    tiles
+}
+
+/// The longest result `load_file` reads: a file's base64 within the 30 MB limit, and the
+/// JSON around it. The card offers to download a result past the job read's cut up to it.
+const MAX_FILE_RESULT_CHARS: usize = MAX_SOURCE_CHARS + 1024;
+
+/// One file of a finished run's result, for the card's Download button: `index` picks one of
+/// a list. A file in object storage is read as the caller through the route the run page
+/// downloads it with, so the same storage permission rules apply. The whole result is read,
+/// past the job read's cut, holding a read slot.
+pub(super) async fn load_file(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
+    use base64::Engine;
+    let id = str_arg(args, "id")?;
+    let index = args.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let _slot = read_slot().await.map_err(|busy| busy.why)?;
+    let route = ctx.ws(&format!("jobs/completed/get_result/{}", enc(id)));
+    let result: Value = match ctx.get_bytes(&route, MAX_FILE_RESULT_CHARS).await? {
+        Some(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|_| format!("Run {id}'s result cannot be read."))?,
+        None => return Err(format!("Run {id}'s result is {}.", too_large().why)),
+    };
+    let files = result_files(&result);
+    let file = files
+        .get(index)
+        .filter(|file| file.downloadable())
+        .ok_or_else(|| format!("File {index} of run {id}'s result cannot be downloaded."))?;
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let (name, mime_type, data) = match *file {
+        ResultFile::S3 { key, storage, .. } => {
+            let storage = storage
+                .map(|s| format!("&storage={}", enc(s)))
+                .unwrap_or_default();
+            let route = ctx.ws(&format!(
+                "job_helpers/download_s3_file?file_key={}{storage}",
+                enc(key)
+            ));
+            let bytes = ctx
+                .get_bytes(&route, MAX_SOURCE_BYTES)
+                .await?
+                .ok_or_else(|| format!("{key} is {}.", too_large().why))?;
+            let mime_type = mime_guess::from_path(key).first_or_octet_stream();
+            (
+                file_name(key).to_string(),
+                mime_type.to_string(),
+                encode(&bytes),
+            )
+        }
+        ResultFile::Inline { kind, data, name } => {
+            let (extension, mime_type) = match kind {
+                "png" => ("png", "image/png"),
+                "jpeg" => ("jpg", "image/jpeg"),
+                "gif" => ("gif", "image/gif"),
+                "svg" => ("svg", "image/svg+xml"),
+                "pdf" => ("pdf", "application/pdf"),
+                _ => ("bin", "application/octet-stream"),
+            };
+            let (name, mime_type) = match name {
+                Some(name) => {
+                    let mime_type = mime_guess::from_path(name).first_or_octet_stream();
+                    (file_name(name).to_string(), mime_type.to_string())
+                }
+                None => {
+                    let stem = id.get(..8).unwrap_or(id);
+                    (format!("{stem}.{extension}"), mime_type.to_string())
+                }
+            };
+            let data = match kind {
+                "svg" => encode(data.as_bytes()),
+                _ => data.chars().filter(|c| !matches!(c, '\n' | '\r')).collect(),
+            };
+            (name, mime_type, data)
+        }
+    };
+    let text = format!("{name} ({mime_type}), {} base64 characters.", data.len());
+    ctx.set_view(
+        "windmill/file",
+        json!({ "name": name, "mime_type": mime_type, "data": data }),
+    );
+    Ok(text)
+}
+
+/// A swapped result read again by its one field `kind` if its text, `length` characters, is
+/// within `max`: `None` when the result holds more than that field. A result past the card's
+/// size is read holding a read slot, handed on to be kept through the image's copy.
 async fn read_whole_image(
     ctx: &Ctx<'_>,
     id: &str,
     kind: &str,
     length: u64,
-) -> Result<Option<Value>, String> {
+    max: usize,
+) -> Result<Option<(Value, Option<ReadSlot>)>, Unattached> {
+    if length > max as u64 + 64 {
+        return Err(too_large());
+    }
+    let slot = match length > CARD_IMAGE_CHARS as u64 + 64 {
+        true => Some(read_slot().await?),
+        false => None,
+    };
     let route = ctx.ws(&format!(
         "jobs/completed/get_result/{}?json_path={kind}",
         enc(id)
     ));
-    let field = ctx.get(&route).await?;
+    let field = ctx.get(&route).await.map_err(|error| {
+        unreadable(format!(
+            "its read failed: {}",
+            js_head(api_message(&error), 300)
+        ))
+    })?;
     // The field alone must be the whole result, as `card_image` requires: a result with more
     // keys is no image, and keeps its marker. The length is the result's text, in characters.
     let whole = json!({ kind: field });
-    Ok((jsonb_text_len(&whole) == length).then_some(whole))
+    Ok((jsonb_text_len(&whole) == length).then_some((whole, slot)))
 }
 
 /// The length in characters of a value as PostgreSQL prints a jsonb: `", "` between items
@@ -2495,14 +2959,12 @@ fn jsonb_text_len(value: &Value) -> u64 {
 
 // ============================================================================
 // Images the model reads: a result Windmill draws as an image, attached to
-// `get_run`'s answer for an MCP client.
+// `get_run`'s answer when `Ctx::reads_images`.
 // ============================================================================
 
 /// The images one answer carries at most, and their bytes together.
 const MAX_IMAGES: usize = 4;
 const MAX_IMAGES_BYTES: usize = 2 * MAX_IMAGE_BYTES;
-/// The object storage files the run page draws as an image, and GIFs, which models read.
-const IMAGE_EXTENSIONS: [&str; 5] = [".png", ".jpg", ".jpeg", ".gif", ".webp"];
 
 /// Where an image result's bytes are.
 #[derive(Debug, PartialEq)]
@@ -2553,11 +3015,7 @@ fn s3_file(value: &Value) -> Option<(&str, Option<&str>)> {
 
 fn s3_image(value: &Value) -> Option<ImageRef<'_>> {
     let (key, storage) = s3_file(value)?;
-    let lower = key.to_ascii_lowercase();
-    IMAGE_EXTENSIONS
-        .iter()
-        .any(|ext| lower.ends_with(ext))
-        .then_some(ImageRef::S3 { key, storage })
+    has_image_extension(key).then_some(ImageRef::S3 { key, storage })
 }
 
 /// A one-key result's value as text, bare or as a file's `content`: how a script returns
@@ -2645,7 +3103,7 @@ async fn attach_result_images(
                 }
                 budget -= bytes;
                 ctx.images.lock().unwrap().push(image);
-                Ok(copy)
+                Ok(copy.map(|copy| copy.to_string()))
             });
             // Only an object storage file is named, by its key.
             let source = if name.is_some() { "s3" } else { "inline" };
@@ -2654,7 +3112,11 @@ async fn attach_result_images(
                 Ok(None) => source,
                 Err(skip) => skip.key,
             };
-            windmill_common::feature_usage::log_feature_usage("mcp_workspace", "result_image", key);
+            windmill_common::feature_usage::log_feature_usage(
+                ctx.usage_feature(),
+                "result_image",
+                key,
+            );
             (name, outcome.map_err(|skip| skip.why))
         })
         .collect();
@@ -2709,8 +3171,8 @@ fn image_note_text(
 /// One image as the model is handed it, or why not.
 async fn read_image(ctx: &Ctx<'_>, image: &ImageRef<'_>) -> Result<Attachment, Unattached> {
     match *image {
-        ImageRef::Inline { data, .. } => decode_inline_image(data, None).await,
-        ImageRef::S3 { key, storage } => read_s3_image(ctx, key, storage).await,
+        ImageRef::Inline { data, .. } => decode_inline_image(data, None, MODEL_FIT).await,
+        ImageRef::S3 { key, storage } => read_s3_image(ctx, key, storage, MODEL_FIT).await,
     }
 }
 
@@ -2722,53 +3184,14 @@ async fn read_swapped_image(
     kind: &str,
     length: u64,
 ) -> Option<Result<Attachment, Unattached>> {
-    if length > MAX_SOURCE_CHARS as u64 + 64 {
-        return Some(Err(too_large()));
-    }
-    let slot = match read_slot().await {
-        Ok(slot) => slot,
-        Err(busy) => return Some(Err(busy)),
-    };
-    let whole = match read_whole_image(ctx, job_id, kind, length).await {
+    let (whole, slot) = match read_whole_image(ctx, job_id, kind, length, MAX_SOURCE_CHARS).await {
         Ok(whole) => whole?,
-        Err(error) => {
-            let why = format!("its read failed: {}", js_head(api_message(&error), 300));
-            return Some(Err(unreadable(why)));
-        }
+        Err(skip) => return Some(Err(skip)),
     };
     Some(match inline_image(&whole) {
-        Some(ImageRef::Inline { data, .. }) => decode_inline_image(data, Some(slot)).await,
+        Some(ImageRef::Inline { data, .. }) => decode_inline_image(data, slot, MODEL_FIT).await,
         _ => Err(not_image("its content is not base64")),
     })
-}
-
-/// A file of the workspace's object storage, read as the caller through the route the run
-/// page previews it with, so the same storage permission rules apply.
-pub(super) async fn read_s3_image(
-    ctx: &Ctx<'_>,
-    key: &str,
-    storage: Option<&str>,
-) -> Result<Attachment, Unattached> {
-    if !cfg!(all(feature = "private", feature = "parquet")) {
-        let why = "reading object storage needs Windmill Enterprise Edition";
-        return Err(unreadable(why.to_string()));
-    }
-    let storage = storage
-        .map(|s| format!("&storage={}", enc(s)))
-        .unwrap_or_default();
-    let route = ctx.ws(&format!(
-        "job_helpers/load_image_preview?file_key={}{storage}",
-        enc(key)
-    ));
-    let slot = read_slot().await?;
-    match ctx.get_bytes(&route, MAX_SOURCE_BYTES).await {
-        Ok(Some(bytes)) => image_from_bytes(bytes.into(), Some(slot)).await,
-        Ok(None) => Err(too_large()),
-        Err(error) => Err(unreadable(format!(
-            "object storage answered: {}",
-            js_head(api_message(&error), 300)
-        ))),
-    }
 }
 
 /// The images of a finished step's result. Its entry carries the whole result when it is
@@ -3038,9 +3461,10 @@ pub(super) async fn show_runs(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
 const CARD_RESULT_CHARS: usize = 1500;
 /// A loop's iterations the card lists, the latest ones: the rest are on the run page.
 const CARD_ITERATIONS: usize = 10;
-/// Past this an image result is named and linked rather than drawn: every refresh of the
-/// card carries it again.
+/// The most base64 the card draws an image from: every refresh of the card carries it
+/// again. A larger image is drawn from a JPEG copy, a larger SVG named and linked.
 const CARD_IMAGE_CHARS: usize = 1_000_000;
+const CARD_FIT: Fit = Fit { max_bytes: CARD_IMAGE_CHARS / 4 * 3, copy_side: 1600 };
 /// What the job read returns in place of a result too big to send.
 const TOO_BIG: &str = "WINDMILL_TOO_BIG";
 /// The card's `result` for a result too large to store.
@@ -3553,6 +3977,20 @@ fn step_result(response: &Value, step: &str, images: Option<&ImageNote>) -> Stri
 mod tests {
     use super::*;
 
+    // A workflow as code may hand over its form as a bare field map: read as a schema with no
+    // `properties`, it would be approved past with empty values.
+    #[test]
+    fn approval_form_reads_every_shape_the_approval_page_does() {
+        let fields = json!({ "budget": { "type": "number" } });
+        let as_form = json!({ "properties": fields, "order": ["budget"] });
+        assert_eq!(approval_form(&fields), as_form);
+        assert_eq!(approval_form(&json!({ "schema": fields })), as_form);
+        let flow = json!({ "schema": { "properties": fields, "required": ["budget"] } });
+        assert_eq!(approval_form(&flow), flow["schema"]);
+        assert_eq!(approval_form(&Value::Null), Value::Null);
+        assert_eq!(approval_form(&json!({})), json!({}));
+    }
+
     // The text is all a client that draws no card shows of a run: it must carry the outcome
     // and the link, and a running run must not invite the model to poll by showing it again.
     #[test]
@@ -3980,6 +4418,80 @@ mod tests {
         ] {
             assert!(image_refs(&not_an_image).is_empty(), "{not_an_image}");
         }
+    }
+
+    #[test]
+    fn a_result_is_downloadable_in_the_shapes_the_run_page_offers() {
+        let s3 = |key, storage| ResultFile::S3 { key, storage, disabled: false };
+        let inline = |kind, data, name| ResultFile::Inline { kind, data, name };
+        assert_eq!(
+            result_files(&json!({ "s3": "out/report.pdf" })),
+            vec![s3("out/report.pdf", None)]
+        );
+        assert_eq!(
+            result_files(&json!([{ "s3": "a.csv" }, { "s3": "b.png", "storage": "x" }])),
+            vec![s3("a.csv", None), s3("b.png", Some("x"))]
+        );
+        let hidden = json!({ "s3": "a.csv", "disable_download": true });
+        assert!(!result_files(&hidden)[0].downloadable());
+        assert_eq!(
+            result_files(&json!({ "file": "aGk=", "filename": "notes.txt" })),
+            vec![inline("file", "aGk=", Some("notes.txt"))]
+        );
+        assert_eq!(
+            result_files(&json!({ "file": { "content": "aGk=", "filename": "a.txt" } })),
+            vec![inline("file", "aGk=", Some("a.txt"))]
+        );
+        assert_eq!(
+            result_files(&json!({ "pdf": "JVBERi0=" })),
+            vec![inline("pdf", "JVBERi0=", None)]
+        );
+        assert_eq!(
+            result_files(&json!({ "svg": "<svg/>" })),
+            vec![inline("svg", "<svg/>", None)]
+        );
+        for no_file in [
+            json!("s3://bucket/a.csv"),
+            json!([{ "s3": "a.csv" }, 1]),
+            json!({ "html": "<p/>" }),
+            json!({ "png": "not base64!" }),
+            json!({ "rows": 1 }),
+        ] {
+            assert!(result_files(&no_file).is_empty(), "{no_file}");
+        }
+    }
+
+    /// A file result past the job read's cut reaches the card as a stand-in: it must be named
+    /// and offered to download as the result itself would be.
+    #[test]
+    fn a_big_file_stands_in_as_the_card_names_and_downloads_it() {
+        for (keys, nested, name, label, file_name) in [
+            (&["pdf"][..], false, None, "PDF document", None),
+            (&["file"], false, None, "File", None),
+            (&["file"], true, None, "File", None),
+            (
+                &["file", "filename"],
+                false,
+                Some("b.bin"),
+                "File b.bin",
+                Some("b.bin"),
+            ),
+        ] {
+            let stand_in = file_stand_in(keys, nested, name).unwrap();
+            assert_eq!(
+                describe_result(&stand_in).as_deref(),
+                Some(label),
+                "{stand_in}"
+            );
+            let files = result_files(&stand_in);
+            let [ResultFile::Inline { name, .. }] = &files[..] else {
+                panic!("{stand_in}: {files:?}");
+            };
+            assert_eq!(*name, file_name, "{stand_in}");
+            assert!(card_image(&stand_in).is_none(), "{stand_in}");
+        }
+        assert!(file_stand_in(&["file", "filename", "x"], false, Some("c")).is_none());
+        assert!(file_stand_in(&["file", "filename"], false, None).is_none());
     }
 
     #[test]

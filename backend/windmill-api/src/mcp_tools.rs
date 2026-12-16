@@ -81,6 +81,14 @@ async fn connect_mcp_client(
     if let Some(token_var_path) = token_var_path {
         check_resource_var_ref_scope(authed, path, token_var_path)?;
     }
+    let referenced = token_var_path.into_iter().chain(
+        std::iter::once(&mcp_resource.url)
+            .chain(mcp_resource.headers.iter().flatten().map(|(_, v)| v))
+            .filter_map(|v| v.strip_prefix("$var:")),
+    );
+    for var_path in referenced.collect::<Vec<_>>() {
+        check_editor_can_read(authed, db, user_db, w_id, path, var_path).await?;
+    }
 
     #[cfg(feature = "oauth2")]
     {
@@ -146,6 +154,74 @@ async fn connect_mcp_client(
     windmill_mcp::McpClient::from_resource(mcp_resource, token)
         .await
         .map_err(|e| Error::ExecutionErr(format!("Failed to connect to MCP server: {}", e)))
+}
+
+/// The variables an `mcp` resource names are read as the caller and sent to the URL it names, so
+/// its last writer picks where the caller's values go. One resolves only when that writer could
+/// read it too (or it is the resource's own linked variable): otherwise a writer of a shared
+/// server could re-point it at another address and collect what its users can read.
+async fn check_editor_can_read(
+    authed: &ApiAuthed,
+    db: &DB,
+    user_db: &UserDB,
+    w_id: &str,
+    resource_path: &str,
+    var_path: &str,
+) -> Result<()> {
+    if var_path == resource_path
+        || var_path
+            .strip_prefix(resource_path)
+            .is_some_and(|suffix| suffix.starts_with('_'))
+    {
+        return Ok(());
+    }
+    let editor: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(
+            (SELECT created_by FROM resource_version
+             WHERE workspace_id = $1 AND path = $2 ORDER BY id DESC LIMIT 1),
+            (SELECT created_by FROM resource WHERE workspace_id = $1 AND path = $2))",
+    )
+    .bind(w_id)
+    .bind(resource_path)
+    .fetch_one(db)
+    .await?;
+    let refused = || {
+        Error::BadRequest(format!(
+            "The MCP server {resource_path} names the variable {var_path}, which its last editor \
+             cannot read. Ask someone with access to that variable to save the server again."
+        ))
+    };
+    let Some(editor) = editor else {
+        return Err(refused());
+    };
+    if editor == authed.username {
+        return Ok(());
+    }
+    let email: String = sqlx::query_scalar(
+        "SELECT email FROM usr WHERE workspace_id = $1 AND username = $2 AND NOT disabled",
+    )
+    .bind(w_id)
+    .bind(&editor)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(refused)?;
+    let editor_authed = windmill_api_auth::fetch_api_authed(editor, email, w_id, db, None)
+        .await
+        .map_err(|_| refused())?;
+    let mut tx = user_db.clone().begin(&editor_authed).await?;
+    let readable: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM variable WHERE workspace_id = $1 AND path = $2)",
+    )
+    .bind(w_id)
+    .bind(var_path)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if readable {
+        Ok(())
+    } else {
+        Err(refused())
+    }
 }
 
 async fn shutdown_mcp_client(client: windmill_mcp::McpClient) {

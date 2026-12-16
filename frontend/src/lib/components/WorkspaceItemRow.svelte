@@ -20,7 +20,7 @@ doesn't steal focus from a sibling search input (matches the picker).
 </script>
 
 <script lang="ts">
-	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
+	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
 	import type { Snippet } from 'svelte'
 
 	interface Props {
@@ -31,6 +31,10 @@ doesn't steal focus from a sibling search input (matches the picker).
 		/** For `kind: 'raw_app_file'`, the file name/path — forwarded to RowIcon
 		 * to pick an extension-specific icon. */
 		iconPath?: string
+		/** An app's icon, drawn in place of its kind glyph; `iconPath` is then the app's path. */
+		icon?: unknown
+		/** The workspace an image icon is served from, for one read without its image data. */
+		iconWorkspace?: string
 		/** Optional summary text shown above the path. */
 		summary?: string
 		/** Mono path (or any secondary identifier). When summary is empty
@@ -78,6 +82,8 @@ doesn't steal focus from a sibling search input (matches the picker).
 		kind,
 		triggerKind,
 		iconPath,
+		icon,
+		iconWorkspace,
 		summary,
 		secondary,
 		highlighted = false,
@@ -107,7 +113,7 @@ doesn't steal focus from a sibling search input (matches the picker).
 </script>
 
 {#snippet body()}
-	<RowIcon {kind} {triggerKind} path={iconPath} size={12} />
+	<ItemIcon {kind} {triggerKind} path={iconPath} {icon} workspace={iconWorkspace} size={12} />
 	<div class={contentClass}>
 		{#if singleLine}
 			<!-- `||` not `??`: an empty-string summary (some draft rows carry `''`)

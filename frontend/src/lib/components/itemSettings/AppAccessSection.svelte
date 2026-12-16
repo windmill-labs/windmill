@@ -16,7 +16,16 @@
 	import { isCloudHosted } from '$lib/cloud'
 	import { canUserBypassRuleKind, protectionRulesState } from '$lib/workspaceProtectionRules.svelte'
 	import { useOperatingUser } from '$lib/components/operatingWorkspace.svelte'
-	import { customPathError, customUrlBaseOf, secretUrlOf, type AppAccessMode } from './appAccess'
+	import { instanceUi } from '$lib/instanceUi'
+	import {
+		appLinkOrigin,
+		CUSTOM_PATH_RE,
+		CUSTOM_PATH_RULE,
+		customPathError,
+		customUrlBaseOf,
+		secretUrlOf,
+		type AppAccessMode
+	} from './appAccess'
 
 	interface Props {
 		workspace: string
@@ -112,7 +121,10 @@
 	load()
 
 	let embedMode = $state(false)
-	let secretUrlHref = $derived(secretUrl ? secretUrlOf(workspace, secretUrl) : undefined)
+	let linkOrigin = $derived(appLinkOrigin(mode === 'anonymous', $instanceUi))
+	let secretUrlHref = $derived(
+		secretUrl ? secretUrlOf(workspace, secretUrl, linkOrigin) : undefined
+	)
 	let appUrl = $derived(
 		`${window.location.origin}/${rawApp ? 'apps_raw' : 'apps'}/get/${appPath}?workspace=${workspace}`
 	)
@@ -124,10 +136,23 @@
 	let savingCustomPath = $state(false)
 	// Shown to admins on EE; the dialog's own writes disable the controls rather than hide them.
 	let mayEditCustomPath = $derived(!!$enterpriseLicense && isAdmin)
-	let canSaveCustomPath = $derived(
-		!disabled && !savingCustomPath && customPathInput !== '' && customPathInput !== customPath
+	// Checked as the user types; whether the path is free is asked only on save.
+	let customPathFormatErr = $derived(
+		customPathInput !== '' && !CUSTOM_PATH_RE.test(customPathInput) ? CUSTOM_PATH_RULE : undefined
 	)
-	let customUrlBase = $derived(customUrlBaseOf(workspace, globalWorkspacedRoute))
+	// A save's error stays only while the field still holds the value it was raised for.
+	let customPathErrFor: string | undefined = $state(undefined)
+	let shownCustomPathErr = $derived(
+		customPathFormatErr ?? (customPathErrFor === customPathInput ? customPathErr : undefined)
+	)
+	let canSaveCustomPath = $derived(
+		!disabled &&
+			!savingCustomPath &&
+			customPathInput !== '' &&
+			customPathInput !== customPath &&
+			!customPathFormatErr
+	)
+	let customUrlBase = $derived(customUrlBaseOf(workspace, globalWorkspacedRoute, linkOrigin))
 	let fullCustomUrl = $derived(customUrlBase + (customPath ?? ''))
 	// The guest JWT rides on the custom URL when set, else on the secret URL.
 	let guestJwtBase = $derived(customPath ? fullCustomUrl : secretUrlHref)
@@ -141,6 +166,7 @@
 	async function saveCustomPath(next: string | null) {
 		if (!onCustomPathChange || savingCustomPath) return
 		savingCustomPath = true
+		customPathErrFor = next ?? customPathInput
 		try {
 			customPathErr = next === null ? undefined : await customPathError(workspace, next, customPath)
 			if (customPathErr) return
@@ -373,10 +399,10 @@
 							}}
 							size="sm"
 							bind:value={customPathInput}
-							error={customPathErr}
+							error={shownCustomPathErr}
 						/>
-						{#if customPathErr}
-							<span class="text-2xs text-red-600 dark:text-red-400">{customPathErr}</span>
+						{#if shownCustomPathErr}
+							<span class="text-2xs text-red-600 dark:text-red-400">{shownCustomPathErr}</span>
 						{:else}
 							<span class="text-2xs text-secondary truncate">
 								{customUrlBase}{customPathInput || 'invoices'}

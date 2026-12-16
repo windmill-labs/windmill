@@ -108,6 +108,7 @@ async function migrateStatus(
     name: string;
     status: string;
     schemas?: string[];
+    modified_since_run?: boolean;
   }[] = [
     ...status.migrations,
     ...listLocalMigrations(dt)
@@ -142,7 +143,9 @@ async function migrateStatus(
       migrations.map((m) => [
         String(m.timestamp),
         m.name,
-        label[m.status] ?? m.status,
+        m.modified_since_run
+          ? "ran, modified since"
+          : (label[m.status] ?? m.status),
         m.status === "local"
           ? ""
           : (m.schemas?.join(", ") ?? "whole database"),
@@ -221,7 +224,7 @@ async function create(
       `Workspace already has datatable(s): ${existing
         .map((d) => d.name)
         .join(", ")}. Re-run with --force to add '${dtName}' ` +
-        "(note: fork metadata on existing datatables is not preserved)",
+        "(note: fork metadata and settings such as tables forked without rows are not preserved on existing datatables)",
     );
   }
 

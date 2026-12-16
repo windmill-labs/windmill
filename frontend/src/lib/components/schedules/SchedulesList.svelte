@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { MediaQuery } from 'svelte/reactivity'
 	import { getLocalDraftHint } from '$lib/localDraftHints.svelte'
 	import {
 		ScheduleService,
@@ -13,6 +14,7 @@
 	import { Badge, Button, EmptyState, Skeleton } from '$lib/components/common'
 	import Dropdown from '$lib/components/DropdownV2.svelte'
 	import PageHeader from '$lib/components/PageHeader.svelte'
+	import NoDirectDeployAlert from '$lib/components/NoDirectDeployAlert.svelte'
 	import Popover from '$lib/components/Popover.svelte'
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import ScheduleUpcomingEvents from '$lib/components/schedules/ScheduleUpcomingEvents.svelte'
@@ -85,6 +87,7 @@
 	let schedules: ScheduleWJobs[] = $state([])
 	let shareModal: ShareModal | undefined = $state()
 	let loading = $state(true)
+	let canDirectDeploy = $state(false)
 	let loadingSchedulesWithJobStats = $state(true)
 	let deploymentDrawer: DeployWorkspaceDrawer | undefined = $state()
 	let deployUiSettings: WorkspaceDeployUISettings | undefined = $state(undefined)
@@ -383,6 +386,8 @@
 	})
 
 	let items = $derived(filteredItems)
+	// The row's buttons show from md up; their menu entries are there for narrower screens.
+	const wide = new MediaQuery('min-width: 768px')
 </script>
 
 {#snippet scheduleRow(s: ScheduleWJobs, inTree: boolean, depth: number)}
@@ -567,7 +572,6 @@
 				{/key}
 			</div>
 			<div class="flex gap-2 items-center justify-end shrink-0">
-				<!-- Below md these two live only in the dropdown, which has both. -->
 				<Button
 					href={`/runs/?schedule_path=${path}&job_trigger_kind=schedule&show_future_jobs=true`}
 					disabled={draft_only}
@@ -598,7 +602,7 @@
 						{
 							displayName: `Duplicate schedule`,
 							icon: Copy,
-							disabled: !!$scheduleLock,
+							disabled: !!$scheduleLock || !canDirectDeploy,
 							tooltip: $scheduleLock,
 							action: () => {
 								scheduleEditor?.openNew(is_flow, script_path, path)
@@ -621,6 +625,7 @@
 						{
 							displayName: canEdit ? 'Edit' : 'View',
 							icon: canEdit ? Pen : Eye,
+							hide: wide.current,
 							action: () => {
 								editSchedule(path, is_flow)
 							}
@@ -644,6 +649,7 @@
 							displayName: 'View runs',
 							icon: List,
 							disabled: draft_only,
+							hide: wide.current,
 							href: `/runs/?schedule_path=${path}&job_trigger_kind=schedule&show_future_jobs=true`
 						},
 						{
@@ -727,19 +733,20 @@
 			tooltip="Trigger Scripts and Flows according to a cron schedule"
 			documentationLink="https://www.windmill.dev/docs/core_concepts/scheduling"
 		>
-			<Button
-				unifiedSize="md"
-				variant="accent"
-				startIcon={{ icon: Plus }}
-				disabled={!!$scheduleLock}
-				title={$scheduleLock}
-				on:click={() => scheduleEditor?.openNew(false)}
-				aiId="schedules-add-schedule"
-				aiDescription="Add schedule"
-			>
-				New schedule
-			</Button>
+			{#if canDirectDeploy}
+				<Button
+					unifiedSize="md"
+					variant="accent"
+					startIcon={{ icon: Plus }}
+					disabled={!!$scheduleLock}
+					title={$scheduleLock}
+					on:click={() => scheduleEditor?.openNew(false)}
+				>
+					New schedule
+				</Button>
+			{/if}
 		</PageHeader>
+		<NoDirectDeployAlert kind="schedule" onUpdateCanEditStatus={(v) => (canDirectDeploy = v)} />
 		<div class="w-full h-full flex flex-col">
 			<div class="flex flex-row flex-wrap items-center justify-end gap-x-4 gap-y-2 pb-4">
 				<TreeViewControls {tree} forceExpanded={treeForceExpanded} class="mr-auto" />
@@ -777,10 +784,8 @@
 							label: 'Add a schedule',
 							icon: Plus,
 							onClick: () => scheduleEditor?.openNew(false),
-							disabled: !!$scheduleLock,
-							title: $scheduleLock,
-							aiId: 'schedules-empty-add',
-							aiDescription: 'Add schedule'
+							disabled: !!$scheduleLock || !canDirectDeploy,
+							title: $scheduleLock
 						}}
 					/>
 				{/if}

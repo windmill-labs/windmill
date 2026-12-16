@@ -2,8 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { writable } from 'svelte/store'
 import type { FlowAIChatHelpers } from './flow/core'
 import type { PipelineAIChatHelpers } from './pipeline/core'
-import type { CurrentEditor } from '$lib/components/flows/types'
-import type { ReviewChangesOpts } from './monaco-adapter'
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions.mjs'
 import type { DisplayMessage } from './shared'
 import type { AttachedImage } from './imageUtils'
@@ -164,10 +162,6 @@ vi.mock('../lib', () => ({
 	},
 	getStreamedCompletionText: mocks.getStreamedCompletionText,
 	modelSupportsWebSearch: (provider: string) => provider === 'openai' || provider === 'anthropic'
-}))
-
-vi.mock('./api/apiTools', () => ({
-	loadApiTools: vi.fn()
 }))
 
 vi.mock('./secretRequest', async (importOriginal) => ({
@@ -593,7 +587,11 @@ describe('AIChatManager secret request', () => {
 			workspace: 'test_workspace',
 			path: 'u/a/s3',
 			label: 'S3',
-			resource: { type: 's3', value: {}, secretFields: [{ field: 'secretKey', label: 'Secret key' }] }
+			resource: {
+				type: 's3',
+				value: {},
+				secretFields: [{ field: 'secretKey', label: 'Secret key' }]
+			}
 		}
 		manager.displayMessages = [
 			{ role: 'tool', tool_call_id: 'call_l', content: '', isLoading: true, secretRequest: request }
@@ -608,7 +606,10 @@ describe('AIChatManager secret request', () => {
 		land({ path: 'u/a/s3', replaced: false, variables: ['u/a/s3'] })
 		await saved
 
-		expect([...(manager.modifiedItems ?? [])].sort()).toEqual(['resource:u/a/s3', 'variable:u/a/s3'])
+		expect([...(manager.modifiedItems ?? [])].sort()).toEqual([
+			'resource:u/a/s3',
+			'variable:u/a/s3'
+		])
 		expect(note).toHaveBeenCalledWith(expect.stringContaining('InvalidAccessKeyId'))
 	})
 })
@@ -722,18 +723,25 @@ describe('AIChatManager request errors', () => {
 		mocks.tryGetCurrentModel.mockReturnValue(openaiModel)
 	})
 
-	it('does not add a web-search hint to generic request errors', async () => {
+	const failedMessage = (manager: AIChatManager) =>
+		manager.displayMessages.findLast((m) => m.role === 'user') as
+			| { error?: boolean; errorDetail?: { text: string; hint?: string } }
+			| undefined
+	const errorToasts = () => mocks.sendUserToast.mock.calls.filter((c: unknown[]) => c[1] === true)
+
+	it('shows the error under the message, without a web-search hint or a toast', async () => {
 		const manager = new AIChatManager()
 		manager.instructions = 'Search for recent docs'
 		mocks.isWebSearchEnabledForProvider.mockReturnValue(true)
+		mocks.sendUserToast.mockClear()
 		mocks.runChatLoop.mockRejectedValueOnce(new Error('provider quota exceeded'))
 
 		await manager.sendRequest()
 
-		expect(mocks.sendUserToast).toHaveBeenLastCalledWith(
-			'Failed to send request: provider quota exceeded',
-			true
-		)
+		expect(failedMessage(manager)?.error).toBe(true)
+		expect(failedMessage(manager)?.errorDetail?.text).toBe('provider quota exceeded')
+		expect(failedMessage(manager)?.errorDetail?.hint).toBeUndefined()
+		expect(errorToasts()).toEqual([])
 	})
 
 	it('adds the web-search hint when fallback happened and the request still fails', async () => {
@@ -747,23 +755,8 @@ describe('AIChatManager request errors', () => {
 
 		await manager.sendRequest()
 
-		expect(mocks.sendUserToast).toHaveBeenLastCalledWith(
-			'Failed to send request: provider quota exceeded. Web search is unavailable for this provider/model/key. Disable web search in workspace settings and try again.',
-			true
-		)
-	})
-
-	it('does not add the web search settings hint when web search is disabled', async () => {
-		const manager = new AIChatManager()
-		manager.instructions = 'Search for recent docs'
-		mocks.isWebSearchEnabledForProvider.mockReturnValue(false)
-		mocks.runChatLoop.mockRejectedValueOnce(new Error('provider quota exceeded'))
-
-		await manager.sendRequest()
-
-		expect(mocks.sendUserToast).toHaveBeenLastCalledWith(
-			'Failed to send request: provider quota exceeded',
-			true
+		expect(failedMessage(manager)?.errorDetail?.hint).toBe(
+			'Web search is unavailable for this provider/model/key. Disable web search in workspace settings and try again.'
 		)
 	})
 })
@@ -989,11 +982,11 @@ describe('AIChatManager autonomy mode', () => {
 		vi.clearAllMocks()
 	})
 
-	it('accepts pending flow edits when auto-accept is enabled from script mode', async () => {
+	it('accepts pending flow edits when auto-accept is enabled', async () => {
 		const manager = new AIChatManager()
 		const acceptAllModuleActions = vi.fn()
 
-		manager.mode = AIMode.SCRIPT
+		manager.mode = AIMode.FLOW
 		manager.setFlowHelpers(
 			createFlowHelpers({
 				hasPendingChanges: () => true,
@@ -1010,7 +1003,7 @@ describe('AIChatManager autonomy mode', () => {
 		const manager = new AIChatManager()
 		const acceptAllModuleActions = vi.fn()
 
-		manager.mode = AIMode.SCRIPT
+		manager.mode = AIMode.FLOW
 		manager.setAutonomyMode(AIAutonomyMode.ACCEPT_EDIT)
 		manager.setFlowHelpers(
 			createFlowHelpers({
@@ -1020,48 +1013,6 @@ describe('AIChatManager autonomy mode', () => {
 		)
 
 		expect(acceptAllModuleActions).toHaveBeenCalledTimes(1)
-	})
-
-	it('waits for flow step editor review before resolving applyScriptEditorCode', async () => {
-		const manager = new AIChatManager()
-		let finishReview: (() => void) | undefined
-		const reviewPromise = new Promise<void>((resolve) => {
-			finishReview = resolve
-		})
-		const hideDiffMode = vi.fn()
-		const reviewAndApplyCode = vi.fn(() => reviewPromise)
-		const opts = { mode: 'apply' } satisfies ReviewChangesOpts
-
-		manager.listenForCurrentEditorChanges({
-			type: 'script',
-			stepId: 'step-a',
-			editor: {
-				reviewAndApplyCode,
-				getLintErrors: vi.fn()
-			},
-			showDiffMode: vi.fn(),
-			hideDiffMode,
-			diffMode: false,
-			lastDeployedCode: undefined
-		} as unknown as CurrentEditor)
-
-		let applied = false
-		const applyPromise = manager
-			.applyScriptEditorCode('export async function main() {}', opts)
-			.then(() => {
-				applied = true
-			})
-
-		await Promise.resolve()
-
-		expect(hideDiffMode).toHaveBeenCalledTimes(1)
-		expect(reviewAndApplyCode).toHaveBeenCalledWith('export async function main() {}', opts)
-		expect(applied).toBe(false)
-
-		finishReview?.()
-		await applyPromise
-
-		expect(applied).toBe(true)
 	})
 
 	it('does not pass the AI session id as a flow test conversation id in global mode', async () => {
@@ -1142,13 +1093,9 @@ describe('AIChatManager plan mode posture', () => {
 		const manager = sessionManager(AIAutonomyMode.ACCEPT_EDIT)
 		manager.setWorkMode(AIWorkMode.PLAN)
 		expect(manager.planModeActive).toBe(true)
-		// Without a configured model changeMode returns early on SCRIPT, and the case would pass
-		// against the very guard it is meant to pin.
-		mocks.getCurrentModel.mockReturnValue({ provider: 'openai', model: 'gpt-4o' })
-		mocks.tryGetCurrentModel.mockReturnValue({ provider: 'openai', model: 'gpt-4o' })
 		const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
 
-		manager.changeMode(AIMode.SCRIPT)
+		manager.changeMode(AIMode.FLOW)
 
 		expect(manager.mode).toBe(AIMode.GLOBAL)
 		expect(manager.planModeActive).toBe(true)
@@ -1166,6 +1113,27 @@ describe('AIChatManager plan mode posture', () => {
 		before.setAutonomyMode(AIAutonomyMode.YOLO)
 		expect(await enterPending).toBe(false)
 		expect(await writePending).toBe(true)
+	})
+
+	it('leaves a card kept for the user open through YOLO, before and after the switch', async () => {
+		const manager = sessionManager()
+		let before: boolean | undefined
+		void manager
+			.requestConfirmation('call_a', 'update_user_instructions', { everyPosture: true })
+			.then((v) => (before = v))
+		manager.setAutonomyMode(AIAutonomyMode.YOLO)
+		let after: boolean | undefined
+		void manager
+			.requestConfirmation('call_b', 'update_user_instructions', { everyPosture: true })
+			.then((v) => (after = v))
+		await Promise.resolve()
+		expect(before).toBeUndefined()
+		expect(after).toBeUndefined()
+		manager.handleToolConfirmation('call_a', true)
+		manager.handleToolConfirmation('call_b', false)
+		await Promise.resolve()
+		expect(before).toBe(true)
+		expect(after).toBe(false)
 	})
 
 	it('declines an enter_plan_mode that arrives after the switch to YOLO', async () => {
@@ -1237,6 +1205,7 @@ describe('AIChatManager plan mode posture', () => {
 	it('does not run a write approved after the session switched to Use', async () => {
 		const { processToolCall } = await import('./shared')
 		const manager = sessionManager()
+		await manager.refreshSessionAccess()
 		manager.configureGlobalMode()
 		const write = manager.availableTools.find((t) => t.def.function.name === 'write_script')!
 		const fn = vi.fn(async () => 'written')
@@ -1370,7 +1339,7 @@ describe('AIChatManager queued messages', () => {
 
 	function createManager(input?: ReturnType<typeof createInputMock>) {
 		const manager = new AIChatManager()
-		manager.mode = AIMode.NAVIGATOR
+		manager.mode = AIMode.GLOBAL
 		if (input) {
 			manager.setAiChatInput(input as unknown as Parameters<typeof manager.setAiChatInput>[0])
 		}
@@ -1691,6 +1660,29 @@ describe('AIChatManager queued messages', () => {
 		mocks.tryGetCurrentModel.mockReturnValue(model)
 	})
 
+	it('starts a new chat rather than send a conversation held in another workspace', async () => {
+		replyWith('done')
+		const manager = createManager(createInputMock())
+		manager.mode = AIMode.GLOBAL
+		manager.displayMessages = [
+			{ role: 'user', content: 'earlier turn', index: 0, workspace: 'other' },
+			{ role: 'assistant', content: 'ok' }
+		]
+		manager.messages = [
+			{ role: 'user', content: 'earlier turn' },
+			{ role: 'assistant', content: 'ok' }
+		]
+
+		await manager.sendRequest({ instructions: 'follow-up' })
+
+		const sent = mocks.runChatLoop.mock.calls[0][0].messages
+		expect(JSON.stringify(sent)).not.toContain('earlier turn')
+		expect(manager.displayMessages.find((m) => m.role === 'user')).toMatchObject({
+			content: 'follow-up',
+			workspace: mocks.workspace
+		})
+	})
+
 	// Empty instructions are a valid image-only send; they must override, not
 	// keep, text a failed or cancelled earlier turn left in this.instructions.
 	it('does not attach stale instructions to an image-only send', async () => {
@@ -2000,16 +1992,6 @@ describe('AIChatManager queued messages', () => {
 		expect(manager.queuedContext).toBeUndefined()
 	})
 
-	it('still ignores an empty send outside GLOBAL mode', async () => {
-		replyWith('done')
-		const manager = createManager(createInputMock())
-		manager.mode = AIMode.NAVIGATOR
-
-		await manager.sendRequest({ instructions: '' })
-
-		expect(mocks.runChatLoop).not.toHaveBeenCalled()
-	})
-
 	// With no text, dropping the images leaves nothing to send — they must go back
 	// to the composer (which already cleared itself optimistically), not vanish.
 	it('restores the images when an image-only send meets a text-only model', async () => {
@@ -2107,7 +2089,7 @@ describe('AIChatManager queued messages', () => {
 	it('refuses and restores an image-bearing send outside GLOBAL mode', async () => {
 		const input = createInputMock()
 		const manager = createManager(input)
-		manager.mode = AIMode.NAVIGATOR
+		manager.mode = AIMode.APP
 
 		const pending = manager.sendRequest({ instructions: 'find it', images: [img('a')] })
 		// The composer clears itself synchronously right after calling sendRequest:
@@ -2125,7 +2107,7 @@ describe('AIChatManager queued messages', () => {
 	it('does not double-restore a queued image draft refused outside GLOBAL mode', async () => {
 		const input = createInputMock()
 		const manager = createManager(input)
-		manager.mode = AIMode.NAVIGATOR
+		manager.mode = AIMode.APP
 
 		const accepted = await manager.sendRequest({
 			instructions: 'queued one',
@@ -2979,15 +2961,15 @@ describe('AIChatManager queued messages', () => {
 	// The mode switcher stays live while a turn streams, so the restore is keyed
 	// to the mode the send was submitted in. Reading the mode at rollback time
 	// would strand the mention behind a `@` token that resolves to nothing.
-	it('restores a GLOBAL send’s @ mentions after a mid-turn switch to SCRIPT', async () => {
+	it('restores a GLOBAL send’s @ mentions after a mid-turn switch to FLOW', async () => {
 		const manager = createManager(createInputMock())
 		manager.mode = AIMode.GLOBAL
 		const cm = manager.contextManager
 		const mention = { type: 'workspace_script' as const, path: 'f/etl/sync', title: 'f/etl/sync' }
 		cm.setSelectedContext([])
 		mocks.runChatLoop.mockImplementationOnce(async ({ abortController }: any) => {
-			// The user navigates to a script editor while the turn is streaming.
-			manager.mode = AIMode.SCRIPT
+			// The user navigates to a flow editor while the turn is streaming.
+			manager.mode = AIMode.FLOW
 			abortController.abort('user_cancelled')
 			throw new Error('aborted')
 		})
@@ -3015,7 +2997,7 @@ describe('AIChatManager queued messages', () => {
 			images: [{ id: 'img-1', dataUrl: 'data:image/png;base64,AAAA' } as any],
 			contextOverride: [mention]
 		})
-		manager.mode = AIMode.SCRIPT
+		manager.mode = AIMode.FLOW
 		await pending
 
 		expect(cm.getSelectedContext()).toEqual([mention])
@@ -3025,7 +3007,7 @@ describe('AIChatManager queued messages', () => {
 	// restore must never re-add one they removed.
 	it('leaves an editor mode’s context alone when a queued draft comes back', () => {
 		const manager = createManager(createInputMock())
-		manager.mode = AIMode.SCRIPT
+		manager.mode = AIMode.FLOW
 		const cm = manager.contextManager
 		const mention = { type: 'workspace_script' as const, path: 'f/etl/sync', title: 'f/etl/sync' }
 		manager.queueMessage('fix this', [], [mention])
@@ -3308,7 +3290,7 @@ describe('AIChatManager queued messages', () => {
 	it('leaves an editor mode’s selection untouched through the same bailout', async () => {
 		const input = createInputMock()
 		const manager = createManager(input)
-		manager.mode = AIMode.SCRIPT
+		manager.mode = AIMode.FLOW
 		const mention = { type: 'workspace_script' as const, path: 'f/etl/sync', title: 'f/etl/sync' }
 		manager.contextManager.setSelectedContext([])
 		manager.beforeSend = vi.fn().mockRejectedValue(new Error('workspace fork failed'))
@@ -3368,7 +3350,10 @@ describe('AIChatManager queued messages', () => {
 		await manager.sendRequest({ instructions: 'belongs to chat A' })
 
 		expect(loadStored).not.toHaveBeenCalled()
-		expect(manager.messages.map((m) => m.content)).toEqual(['belongs to chat A', 'done'])
+		expect(manager.messages.map((m) => m.content)).toEqual([
+			expect.stringContaining('belongs to chat A'),
+			'done'
+		])
 	})
 
 	it('refuses to switch conversation before `loading` has risen', async () => {
@@ -3392,7 +3377,10 @@ describe('AIChatManager queued messages', () => {
 		await sent
 
 		expect(loadStored).not.toHaveBeenCalled()
-		expect(manager.messages.map((m) => m.content)).toEqual(['belongs to chat A', 'done'])
+		expect(manager.messages.map((m) => m.content)).toEqual([
+			expect.stringContaining('belongs to chat A'),
+			'done'
+		])
 	})
 
 	it('clears attachments on New chat / load past chat (non-session), keeps them in a session', async () => {
@@ -3731,7 +3719,7 @@ describe('AIChatManager context compaction', () => {
 		])
 	})
 
-	it('falls back to estimating the rewound history after a rewind', () => {
+	it('falls back to estimating the rewound history after a rewind', async () => {
 		const manager = new AIChatManager()
 		manager.messages = [
 			{ role: 'user', content: 'a'.repeat(400) }, // ~100 estimated tokens
@@ -3749,6 +3737,8 @@ describe('AIChatManager context compaction', () => {
 		// rewind as-is…
 		manager.contextUsage = 999_999
 		manager.restartGeneration(2)
+		// The resend runs detached: let it reach the loop here, not in a later test's mocks.
+		await vi.waitFor(() => expect(mocks.runChatLoop).toHaveBeenCalled())
 		expect(manager.contextUsage).toBeUndefined()
 		// …but the readable number stays armed by estimating what remains (the
 		// two surviving messages, plus the prompt/tools the resend installed),
@@ -3790,6 +3780,15 @@ describe('AIChatManager context compaction', () => {
 			{ role: 'assistant', content: 'recentA' }
 		]
 		manager.instructions = 'next question'
+	}
+
+	// These size their history against gpt-4o's window, which the system prompt and tool
+	// schemas (~37k tokens) would otherwise mostly fill.
+	function managerWithoutOverhead() {
+		const manager = new AIChatManager()
+		;(manager as unknown as { estimateOverheadTokens: () => number }).estimateOverheadTokens = () =>
+			0
+		return manager
 	}
 
 	it('compacts between tool iterations once tool results carry the turn over the trigger', async () => {
@@ -3835,7 +3834,7 @@ describe('AIChatManager context compaction', () => {
 				hitMaxIterations: false
 			}
 		})
-		const manager = new AIChatManager()
+		const manager = managerWithoutOverhead()
 		// ~80k estimated tokens over ten messages: under the trigger at send time.
 		manager.messages = Array.from({ length: 10 }, (_, i) => ({
 			role: i % 2 === 0 ? ('user' as const) : ('assistant' as const),
@@ -3902,7 +3901,7 @@ describe('AIChatManager context compaction', () => {
 				hitMaxIterations: false
 			}
 		})
-		const manager = new AIChatManager()
+		const manager = managerWithoutOverhead()
 		// ~75k estimated tokens: under the trigger by the estimate alone.
 		manager.messages = Array.from({ length: 10 }, (_, i) => ({
 			role: i % 2 === 0 ? ('user' as const) : ('assistant' as const),
@@ -3952,7 +3951,7 @@ describe('AIChatManager context compaction', () => {
 				hitMaxIterations: false
 			}
 		})
-		const manager = new AIChatManager()
+		const manager = managerWithoutOverhead()
 		manager.messages = Array.from({ length: 10 }, (_, i) => ({
 			role: i % 2 === 0 ? ('user' as const) : ('assistant' as const),
 			content: `m${i}` + 'x'.repeat(30_000)
@@ -3978,7 +3977,7 @@ describe('AIChatManager context compaction', () => {
 		mocks.getStreamedCompletionText.mockResolvedValue(
 			'<analysis>scratchpad</analysis><summary>SUMMARY TEXT</summary>'
 		)
-		const manager = new AIChatManager()
+		const manager = managerWithoutOverhead()
 		seedForSummary(manager)
 
 		await manager.sendRequest()
@@ -4429,7 +4428,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('restores the message to the composer when the model returns no output (#2)', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		const restoreInstructions = vi.fn()
 		manager.setAiChatInput({ restoreInstructions, focusInput: vi.fn() } as any)
 
@@ -4454,7 +4453,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('restores the message when a completed turn produced only reasoning (#2)', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		const restoreInstructions = vi.fn()
 		manager.setAiChatInput({ restoreInstructions, focusInput: vi.fn() } as any)
 
@@ -4483,7 +4482,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('does NOT restore on a normal turn that produced output', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		const restoreInstructions = vi.fn()
 		manager.setAiChatInput({ restoreInstructions, focusInput: vi.fn() } as any)
 
@@ -4508,7 +4507,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('keeps the tool-paired prefix of a failed turn as context, dropping the dangling call (#3)', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		manager.setAiChatInput({ restoreInstructions: vi.fn(), focusInput: vi.fn() } as any)
 
 		// Completed round-trip for 'a', then started 'b' and failed before its result.
@@ -4535,7 +4534,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('retains the partial answer text when cancelled mid-response, so a follow-up continues (#3)', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		manager.setAiChatInput({ restoreInstructions: vi.fn(), focusInput: vi.fn() } as any)
 
 		// Model wrote part of an answer, then the user hit Stop (abort).
@@ -4559,7 +4558,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('restores the message and clears the reasoning bubble when cancelled while only thinking (#3)', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		const restoreInstructions = vi.fn()
 		manager.setAiChatInput({ restoreInstructions, focusInput: vi.fn() } as any)
 
@@ -4585,7 +4584,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('keeps text flushed before a tool call when cancelled during the tool call (#3)', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		const restoreInstructions = vi.fn()
 		manager.setAiChatInput({ restoreInstructions, focusInput: vi.fn() } as any)
 
@@ -4613,7 +4612,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('does not duplicate an already-committed answer when cancelled right after a completed message', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		manager.setAiChatInput({ restoreInstructions: vi.fn(), focusInput: vi.fn() } as any)
 
 		// A message completed cleanly (structured message in addedMessages,
@@ -4639,7 +4638,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('does not re-commit the turn when a post-commit save throws', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		manager.setAiChatInput({ restoreInstructions: vi.fn(), focusInput: vi.fn() } as any)
 
 		// Clean turn, but persisting it fails — the catch must not treat that as a
@@ -4674,7 +4673,7 @@ describe('AIChatManager sendRequest lifecycle', () => {
 
 	it('removes the persisted chat when a rolled-back first turn empties the transcript', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		manager.setAiChatInput({ restoreInstructions: vi.fn(), focusInput: vi.fn() } as any)
 
 		// saveChat no-ops on an empty transcript, so rolling back the only turn
@@ -4762,6 +4761,28 @@ describe('AIChatManager background job completion', () => {
 		await completeDetachedJob(manager)
 
 		expect(manager.backgroundJobs[0]?.status).toBe('success')
+	})
+
+	it('offers a job from another workspace as a draft instead of sending by itself', async () => {
+		const manager = new AIChatManager()
+		const input = { prependText: vi.fn().mockReturnValue(false), focusInput: vi.fn() }
+		manager.setAiChatInput(input as unknown as Parameters<typeof manager.setAiChatInput>[0])
+		manager.mode = AIMode.GLOBAL
+		manager.messages = [
+			{ role: 'user', content: 'run it' },
+			{ role: 'assistant', content: 'started' }
+		]
+		manager.registerJob({ ...datatableJob, workspace: 'elsewhere' })
+		mocks.getJob.mockResolvedValue(completed())
+
+		await completeDetachedJob(manager)
+		await vi.waitFor(() => expect(input.prependText).toHaveBeenCalled())
+
+		expect(input.prependText.mock.calls[0][0]).toBe('A background job just finished.')
+		expect(mocks.sendUserToast.mock.calls.at(-1)?.[0]).toContain('started in elsewhere')
+		expect(mocks.runChatLoop).not.toHaveBeenCalled()
+		// The result still rides the user's own send.
+		expect(manager.pendingJobNotes).toHaveLength(1)
 	})
 
 	it('reconstructs the datatable result contract from the persisted resultFormat', async () => {
@@ -5028,7 +5049,7 @@ describe('AIChatManager reasoning duration', () => {
 
 	it('stops the clock at the first answer token, not at the end of the turn', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		manager.setAiChatInput({ restoreInstructions: vi.fn(), focusInput: vi.fn() } as any)
 
 		let now = 1_000
@@ -5059,7 +5080,7 @@ describe('AIChatManager reasoning duration', () => {
 
 	it('times each reasoning pass of a tool-using turn independently', async () => {
 		const manager = new AIChatManager()
-		manager.changeMode(AIMode.ASK)
+		manager.changeMode(AIMode.GLOBAL)
 		manager.setAiChatInput({ restoreInstructions: vi.fn(), focusInput: vi.fn() } as any)
 
 		let now = 1_000
@@ -5253,15 +5274,7 @@ describe('AIChatManager tool views', () => {
 
 	// Every mode assigns the private base separately. A missed site leaves it empty on a fresh
 	// manager, which is what these catch — silently, since nothing throws on an empty tool set.
-	it.each([
-		AIMode.SCRIPT,
-		AIMode.FLOW,
-		AIMode.NAVIGATOR,
-		AIMode.ASK,
-		AIMode.API,
-		AIMode.GLOBAL,
-		AIMode.APP
-	])('assembles tools for %s', async (mode) => {
+	it.each([AIMode.FLOW, AIMode.GLOBAL, AIMode.APP])('assembles tools for %s', async (mode) => {
 		const manager = new AIChatManager()
 		await manager.changeMode(mode)
 		expect(manager.tools.length).toBeGreaterThan(0)
@@ -5318,29 +5331,31 @@ describe('AIChatManager tool views', () => {
 		}
 	})
 
-	// The assistant settings modal resolves the profile on open, before any send, so the
-	// list it shows is the one the first request will carry, prompt included.
-	it('narrows the toolset and prompt when the profile resolves outside a send', async () => {
+	// The list a session shows before its first send is the one that request will carry: until
+	// the profile resolves that is reads only, never everything.
+	it('offers no writes until the profile resolves, then only what it allows', async () => {
 		onTestFinished(() => mocks.whoami.mockReset())
-		mocks.whoami.mockResolvedValue(OPERATOR_WHOAMI)
 		const manager = new AIChatManager()
 		manager.mode = AIMode.GLOBAL
 		manager.isSessionChat = true
 		manager.configureGlobalMode()
-		expect(manager.availableTools.map((t) => t.def.function.name)).toContain('write_script')
+		const names = () => manager.availableTools.map((t) => t.def.function.name)
+		expect(names()).toContain('list_workspace_items')
+		expect(names()).not.toContain('write_script')
 
+		mocks.whoami.mockResolvedValue(OPERATOR_WHOAMI)
 		await manager.refreshSessionAccess()
-
-		expect(manager.availableTools.map((t) => t.def.function.name)).not.toContain('write_script')
+		expect(names()).not.toContain('write_script')
 		expect(manager.systemMessage.content).not.toContain('write_script')
 	})
 
 	// Use is the user's own pick, so no profile resolves for it: the switch alone has to strip
 	// the writes from the tools and the prompt, and hand them back on Build.
-	it('ships only reads and runs in Use, and the writes again in Build', () => {
+	it('ships only reads and runs in Use, and the writes again in Build', async () => {
 		const manager = new AIChatManager()
 		manager.mode = AIMode.GLOBAL
 		manager.isSessionChat = true
+		await manager.refreshSessionAccess()
 		manager.configureGlobalMode()
 		const names = () => manager.availableTools.map((t) => t.def.function.name)
 		expect(names()).toContain('write_script')
@@ -5376,6 +5391,7 @@ describe('AIChatManager tool views', () => {
 		const manager = new AIChatManager()
 		manager.mode = AIMode.GLOBAL
 		manager.isSessionChat = true
+		await manager.refreshSessionAccess()
 		manager.configureGlobalMode()
 		// The posture is persisted, and the test above leaves it on Yolo.
 		manager.setAutonomyMode(AIAutonomyMode.DEFAULT)

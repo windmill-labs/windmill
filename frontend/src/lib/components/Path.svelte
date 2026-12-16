@@ -45,14 +45,13 @@
 	import Select from './select/Select.svelte'
 	import { twMerge } from 'tailwind-merge'
 	import InputError from './InputError.svelte'
+	import { useActingUser } from '$lib/actingUser.svelte'
 	import {
-		useOperatingUser,
 		useOperatingWorkspace,
 		useOperatingWorkspaceHref
 	} from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
-	const operatingUser = useOperatingUser()
 	const operatingHref = useOperatingWorkspaceHref()
 
 	type PathKind =
@@ -131,10 +130,11 @@
 	}: Props = $props()
 
 	let ws = $derived(workspaceOverride ?? $operatingWorkspace)
+	const wsUser = useActingUser(() => ws)
 	// Sole place this component falls back to an ambient user, and only for a caller that passed
 	// none: the one acting in `ws`, never the navigation user, whose memberships belong to
 	// another workspace. Everything below reads `user`.
-	let user = $derived(actingUser === undefined ? operatingUser.in(ws) : (actingUser ?? undefined))
+	let user = $derived(actingUser === undefined ? wsUser.in(ws) : (actingUser ?? undefined))
 
 	$effect.pre(() => {
 		if (path == undefined) {
@@ -566,6 +566,7 @@
 					<label class="block grow">
 						<FolderPicker
 							bind:folderName={meta.owner}
+							workspace={ws}
 							{initialPath}
 							{disabled}
 							{disableEditing}

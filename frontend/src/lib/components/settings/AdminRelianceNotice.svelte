@@ -11,9 +11,11 @@
 		/** The token's scopes; undefined or empty for an unscoped token. */
 		scopes: string[] | undefined
 		readOnly?: boolean
+		/** What reaches less: a token, or a connection being approved. */
+		noun?: 'token' | 'connection'
 	}
 
-	let { workspaceIds, scopes, readOnly = false }: Props = $props()
+	let { workspaceIds, scopes, readOnly = false, noun = 'token' }: Props = $props()
 
 	let adding = $state(false)
 
@@ -70,13 +72,14 @@
 {#if reliance.length > 0}
 	<Alert
 		type="warning"
-		title="Without your admin rights, this token reaches less than you do"
+		title={`Without your admin rights, this ${noun} reaches less than you do`}
 		size="xs"
+		collapsible
 	>
 		<div class="flex flex-col gap-3">
 			<p>
-				Workspace admin rights are off, so the token, and the jobs it starts, act as a regular
-				member. Your admin role gives you the access below; the token will not have it.
+				Workspace admin rights are off, so the {noun}, and the jobs it starts, act as a regular
+				member. Your admin role gives you the access below; the {noun} will not have it.
 			</p>
 			<!-- Up to 50 workspaces of up to 50 folders each: unbounded, this list pushes the form
 				it sits in (the CLI login page, the token drawer) out of the window. -->
@@ -119,7 +122,7 @@
 						{/if}
 						{#if r.assets.length > 0}
 							<div class="flex flex-col gap-0.5">
-								<span>What the token's scripts and flows use, outside your own access:</span>
+								<span>What the {noun}'s scripts and flows use, outside your own access:</span>
 								<ul class="list-disc pl-4">
 									{#each r.assets as a (`${a.runnable_kind}:${a.runnable_path}:${a.kind}:${a.path}`)}
 										<li>

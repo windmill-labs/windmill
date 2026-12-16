@@ -34,6 +34,9 @@ pub const MIN_VERSION_SUPPORTS_AEAD_SECRETS: VC = vc(1, 832, 0, "AES-GCM secret 
 // closes. Must name the release this ships in.
 pub const MIN_VERSION_SUPPORTS_VARIABLE_VALUE_WIDENING: VC =
     vc(1, 848, 0, "variable.value widening");
+// Gates widening the narrow email columns (`workspaces::EMAIL_COLUMNS`), for the same reason as
+// `variable.value` above: every query returning them casts them to text from this release on.
+pub const MIN_VERSION_SUPPORTS_EMAIL_COLUMN_WIDENING: VC = vc(1, 900, 0, "email column widening");
 // A renewed license key replaces the one every process reads, and a worker that predates
 // Ed25519 support rejects an Ed25519-signed key and stops pulling jobs, so renewal only offers
 // to accept one once this is met. Only worker versions are seen here, not servers. Must name
@@ -53,9 +56,16 @@ pub const MIN_VERSION_SUPPORTS_FAILED_ONLY_RESTART: VC =
 // so a step the test mocks would run for real. Must name the release this ships in.
 pub const MIN_VERSION_SUPPORTS_FLOW_TEST_SUBFLOWS: VC =
     vc(1, 879, 0, "Overriding steps inside subflows in flow tests");
-// A worker before this release decodes `trigger_kind` strictly and cannot read `ui`, so a job
-// stamped with it would fail on every pull of that worker.
-pub const MIN_VERSION_SUPPORTS_UI_TRIGGER_KIND: VC = vc(1, 776, 0, "ui trigger kind");
+// A dedicated worker that predates per-job tokens uses one `token` row for as long as it runs,
+// so the rows left behind are only deleted once no such worker is live. Must name the release
+// this ships in or a later one. When the keep-alive minimum passes it, the deletion can become
+// a migration.
+pub const MIN_VERSION_SUPPORTS_DEDICATED_JOB_TOKENS: VC =
+    vc(1, 897, 0, "Per-job tokens on dedicated workers");
+// A worker before this release decodes `trigger_kind` strictly and cannot read `ui` or any kind
+// added later, so a job stamped with one would fail on every pull of that worker.
+pub const MIN_VERSION_SUPPORTS_ANY_TRIGGER_KIND: VC =
+    vc(1, 776, 0, "unfamiliar trigger kinds");
 pub const MIN_VERSION_SUPPORTS_NODE_DEBOUNCING: VC = vc(1, 658, 0, "Flow node debouncing");
 pub const MIN_VERSION_SUPPORTS_TOKEN_HASH: VC = vc(1, 659, 0, "Token hash storage");
 pub const MIN_VERSION_SUPPORTS_SYNC_JOBS_DEBOUNCING: VC = vc(1, 602, 0, "Sync jobs debouncing");

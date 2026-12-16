@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM flow WHERE starts_with(path, 'u/' || $1 || '/') AND workspace_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7b487be4712cd87fac6ea72fefded720dfe0e26163b06baf796b9ce6ebb6d11c"
+}

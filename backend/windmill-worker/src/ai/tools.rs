@@ -9,8 +9,8 @@ use crate::common::{get_root_job_id, OccupancyMetrics};
 use crate::result_processor::handle_non_flow_job_error;
 use crate::worker::{create_span_with_name, log_context_for_job, record_job_span_status};
 use crate::worker_flow::{
-    evaluate_input_transform, raw_script_to_payload, resolve_flow_step_tag, script_to_payload,
-    JobPayloadWithTag,
+    check_built_reference, evaluate_input_transform, raw_script_to_payload, resolve_flow_step_tag,
+    script_to_payload, JobPayloadWithTag,
 };
 use crate::{create_job_dir, handle_queued_job, JobCompletedSender};
 use anyhow::Context;
@@ -26,8 +26,9 @@ use std::{
 use tracing::Instrument;
 use uuid::Uuid;
 use windmill_ai::{ai_types::OpenAIToolCall, query_builder::StreamEventSink, types::*};
+use windmill_common::flows::InputTransform;
 use windmill_common::jobs::JobPayload;
-use windmill_common::variables::untrusted_arg_interpolates;
+use windmill_common::variables::{untrusted_arg_interpolates, ReferenceSources};
 
 #[cfg(feature = "mcp")]
 use windmill_mcp::McpClient;
@@ -816,6 +817,10 @@ async fn enqueue_windmill_tool(
         .as_ref()
         .map(|args| Marc::new(args.clone()));
 
+    let no_inputs = HashMap::new();
+    let sources =
+        ReferenceSources::new(ctx.flow_context.flow_inputs.as_ref().unwrap_or(&no_inputs));
+
     // Evaluate each input transform and merge with AI-provided args
     for (key, transform) in input_transforms.iter() {
         // We skip static empty / null values, those are the one the AI will fill in
@@ -831,6 +836,11 @@ async fn enqueue_windmill_tool(
             ctx.id_context.as_ref(),
         )
         .await?;
+        if let InputTransform::Javascript { expr } = transform {
+            check_built_reference(&sources, &result, expr, || {
+                format!("Tool `{}`, input `{key}`", tool_call.function.name)
+            })?;
+        }
 
         tool_call_args.insert(key.clone(), result);
     }
@@ -943,6 +953,24 @@ async fn enqueue_windmill_tool(
             ctx.job.permissioned_as.to_owned(),
         )
     };
+
+    // A tool running as another identity than the agent takes from it only what the agent's
+    // identity may choose, as a flow step does.
+    if permissioned_as != ctx.job.permissioned_as {
+        let log;
+        (tool_call_args, log) = windmill_queue::schedule::args_chosen_by(
+            &mut *ctx.db.acquire().await?,
+            &ctx.job.workspace_id,
+            &ctx.job.permissioned_as,
+            &permissioned_as,
+            &format!("Tool `{}`", tool_call.function.name),
+            tool_call_args,
+        )
+        .await?;
+        if let Some(log) = log {
+            append_logs(&ctx.job.id, &ctx.job.workspace_id, log, ctx.conn).await;
+        }
+    }
 
     let push_args = PushArgs { args: &tool_call_args, extra: None };
 

@@ -14,8 +14,73 @@ use axum::response::Response as AxumResponse;
 use hyper::Response;
 use tower_http::trace::{MakeSpan, OnFailure, OnResponse};
 use uuid::Uuid;
-use windmill_api_workspaces::remote_deploy::RedactedUri;
 use windmill_common::log_context::{with_log_context, LogContext};
+
+/// Routes that take a credential as a path segment, each given as the segments that precede it
+/// (`*` matches any one). A route that takes a secret in its path belongs here, or the secret is
+/// written to the request logs.
+const SECRET_PATH_SEGMENTS: &[&[&str]] = &[
+    &["scripts_u", "tokened_raw", "*"],
+    &["jobs_u", "resume", "*", "*"],
+    &["jobs_u", "cancel", "*", "*"],
+    &["jobs_u", "get_flow", "*", "*"],
+    &["apps_u", "public_app"],
+    &["apps_u", "guest_entry"],
+    &["apps_u", "embed_token"],
+    &["auth", "login_link"],
+    &["remote_deploy", "proxy"],
+];
+
+fn is_secret_query_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == "code"
+        || [
+            "token",
+            "secret",
+            "password",
+            "signature",
+            "api_key",
+            "apikey",
+        ]
+        .iter()
+        .any(|s| key.contains(s))
+}
+
+/// A request URI as logs record it: with the credentials it may carry masked.
+pub(crate) struct RedactedUri<'a>(pub &'a axum::http::Uri);
+
+impl std::fmt::Display for RedactedUri<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut segments: Vec<&str> = self.0.path().split('/').collect();
+        for i in 0..segments.len() {
+            for prefix in SECRET_PATH_SEGMENTS {
+                let secret = i + prefix.len();
+                if secret < segments.len()
+                    && prefix
+                        .iter()
+                        .zip(&segments[i..])
+                        .all(|(p, s)| *p == "*" || p == s)
+                {
+                    segments[secret] = "***";
+                }
+            }
+        }
+        f.write_str(&segments.join("/"))?;
+        if let Some(query) = self.0.query() {
+            f.write_str("?")?;
+            for (i, pair) in query.split('&').enumerate() {
+                if i > 0 {
+                    f.write_str("&")?;
+                }
+                match pair.split_once('=') {
+                    Some((key, _)) if is_secret_query_key(key) => write!(f, "{key}=***")?,
+                    _ => f.write_str(pair)?,
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 lazy_static::lazy_static! {
     static ref LOG_REQUESTS: bool = std::env::var("LOG_REQUESTS")
@@ -122,4 +187,45 @@ pub async fn log_context_middleware(request: Request, next: Next) -> AxumRespons
     };
 
     with_log_context(ctx, next.run(request)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RedactedUri;
+
+    fn redacted(uri: &str) -> String {
+        RedactedUri(&uri.parse().unwrap()).to_string()
+    }
+
+    #[test]
+    fn redacted_uri_masks_credentials() {
+        for (uri, expected) in [
+            (
+                "/api/scripts_u/tokened_raw/ws/abc123/u/admin/foo.ts",
+                "/api/scripts_u/tokened_raw/ws/***/u/admin/foo.ts",
+            ),
+            (
+                "/api/w/ws/jobs_u/resume/0191/42/deadbeef?approver=bob",
+                "/api/w/ws/jobs_u/resume/0191/42/***?approver=bob",
+            ),
+            (
+                "/api/w/ws/jobs_u/get_flow/0191/42/deadbeef",
+                "/api/w/ws/jobs_u/get_flow/0191/42/***",
+            ),
+            ("/api/w/ws/apps_u/public_app/s3cr3t", "/api/w/ws/apps_u/public_app/***"),
+            ("/api/auth/login_link/tok", "/api/auth/login_link/***"),
+            (
+                "/api/w/dev/remote_deploy/proxy/key/flows/get/f/a?x=1",
+                "/api/w/dev/remote_deploy/proxy/***/flows/get/f/a?x=1",
+            ),
+            (
+                "/api/w/ws/jobs/run_wait_result/p/f/a?token=abc&x=1&view_token=v",
+                "/api/w/ws/jobs/run_wait_result/p/f/a?token=***&x=1&view_token=***",
+            ),
+            ("/api/w/ws/flows/list?x=1", "/api/w/ws/flows/list?x=1"),
+            ("/api/w/ws/jobs_u/resume", "/api/w/ws/jobs_u/resume"),
+        ] {
+            assert_eq!(redacted(uri), expected, "{uri}");
+        }
+    }
 }

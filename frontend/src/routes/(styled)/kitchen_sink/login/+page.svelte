@@ -107,7 +107,7 @@
 		},
 		{
 			title: 'Last used: email and password',
-			note: 'The form leads the card, already open, with the providers under the divider.',
+			note: 'The form stays closed; its entry point carries the badge.',
 			preview: {
 				logins: [github, google],
 				smtpConfigured: true,

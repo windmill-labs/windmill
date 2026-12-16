@@ -8,8 +8,10 @@
 		getReasoningCapability,
 		resolveEffectiveReasoning,
 		REASONING_OFF,
+		type CustomAiReasoningLevels,
 		type ReasoningProviderModel
 	} from '../reasoningRegistry'
+	import { carriedReasoning, REASONING_PROVIDER_DEFAULT } from '../chatModelSettings'
 
 	interface Props {
 		/** The model a request would send, as resolved from the pick. */
@@ -17,10 +19,13 @@
 		onPick: (pick: ReasoningProviderModel) => void
 		/** The models offered, when they are not the tab's workspace's (an AI session's). */
 		models?: AIProviderModel[]
+		/** The Custom AI levels of the workspace `models` come from. */
+		customAi?: CustomAiReasoningLevels
 	}
 
-	let { model, onPick, models }: Props = $props()
+	let { model, onPick, models, customAi }: Props = $props()
 	let offered = $derived(models ?? $copilotInfo.aiModels)
+	let customAiLevels = $derived(models ? customAi : $copilotInfo.customAiReasoningLevels)
 
 	let providerModel = $derived(
 		(model ?? {
@@ -32,12 +37,22 @@
 	let multipleModels = $derived(offered.length > 1)
 
 	let capability = $derived(
-		getReasoningCapability(providerModel.provider as AIProvider, providerModel.model)
+		getReasoningCapability(
+			providerModel.provider as AIProvider,
+			providerModel.model,
+			customAiLevels
+		)
 	)
 	// Effective effort accounts for the default-on level on capable models.
 	let currentEffort = $derived(resolveEffectiveReasoning(providerModel))
-	// Effort tokens are shown verbatim (lowercase), matching the provider-native values.
-	let effortLabel = $derived(currentEffort ?? REASONING_OFF)
+	// Effort tokens are shown verbatim (lowercase), matching the provider-native values. Unset
+	// is off, except on Custom AI, which then sends nothing and leaves it to the endpoint.
+	let effortLabel = $derived(
+		currentEffort ??
+			(providerModel.provider === 'customai' && providerModel.reasoning === undefined
+				? REASONING_PROVIDER_DEFAULT
+				: REASONING_OFF)
+	)
 
 	function selectReasoning(value: string) {
 		// Pin the current model selection so the reasoning choice persists with it.
@@ -52,16 +67,12 @@
 				displayName: m.model,
 				selected: m.model === providerModel.model && m.provider === providerModel.provider,
 				action: () => {
-					// Carry the effort onto the new model only if it supports that level
-					// ('off' only where the model can truly disable); otherwise drop it so
-					// the model's default applies.
-					const carried = providerModel.reasoning
-					const cap = getReasoningCapability(m.provider, m.model)
-					const keep =
-						carried === REASONING_OFF
-							? cap.canDisable
-							: carried !== undefined && cap.levels.includes(carried)
-					onPick({ ...m, ...(keep ? { reasoning: carried } : {}) })
+					const keep = carriedReasoning(
+						providerModel.reasoning,
+						REASONING_OFF,
+						getReasoningCapability(m.provider, m.model, customAiLevels)
+					)
+					onPick({ ...m, ...(keep !== undefined ? { reasoning: keep } : {}) })
 				}
 			}))}
 		placement="bottom-end"

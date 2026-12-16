@@ -63,6 +63,7 @@ mod apps;
 mod data;
 mod deploy;
 mod flows;
+mod forks;
 mod guidance;
 mod images;
 #[cfg(feature = "mcp")]
@@ -78,9 +79,7 @@ mod views;
 mod workspace;
 
 #[cfg(feature = "mcp")]
-pub(crate) use instructions::{
-    generic_session_instructions, prompt_profile, session_instructions, workspace_context,
-};
+pub(crate) use instructions::{generic_session_instructions, prompt_profile, session_instructions};
 
 #[derive(Deserialize)]
 struct ToolDef {
@@ -160,6 +159,7 @@ const DESTRUCTIVE: &[&str] = &[
     "test_run_app_runnable",
     "test_run_code",
     "cancel_job",
+    "approve_run",
     "exec_datatable_sql",
     "create_datatable_migration",
     "run_datatable_migrations",
@@ -168,6 +168,7 @@ const DESTRUCTIVE: &[&str] = &[
     "rebase_draft",
     "delete_app_file",
     "delete_app_runnable",
+    "set_app_access",
     "delete_s3_file",
     "move_s3_file",
 ];
@@ -183,6 +184,7 @@ const OPEN_WORLD: &[&str] = &[
     "run_script",
     "run_flow",
     "run_agent",
+    "approve_run",
     "test_run_script",
     "test_run_flow",
     "test_run_agent",
@@ -201,8 +203,9 @@ const OPEN_WORLD: &[&str] = &[
 /// nothing on the tools server, so it runs nothing here either.
 const RUNS_A_JOB: &[&str] = &["get_db_schema"];
 
-/// Tools that run a deployed script, flow or agent, the one write a read-and-run token keeps.
-const RUNS_DEPLOYED: &[&str] = &["run_script", "run_flow", "run_agent"];
+/// Tools that run a deployed script, flow or agent, or resume one waiting on an approval: the
+/// writes a read-and-run token keeps.
+const RUNS_DEPLOYED: &[&str] = &["run_script", "run_flow", "run_agent", "approve_run"];
 
 fn allowed(def: &ToolDef, access: SessionAccess) -> bool {
     let read = def.read_only && !RUNS_A_JOB.contains(&def.name.as_str());
@@ -268,8 +271,9 @@ pub(crate) fn session_tools(access: SessionAccess) -> impl Iterator<Item = ToolI
 pub(super) type ToolResult = Result<String, String>;
 
 /// An image the model reads beside a tool's text: an MCP `image` content block, or for the
-/// chat, an image it attaches to the conversation.
-#[derive(Serialize)]
+/// chat, an image of the message that follows the tool results.
+#[derive(serde::Serialize)]
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
 pub(crate) struct ToolImage {
     /// Standard base64.
     pub data: String,
@@ -293,6 +297,7 @@ pub(crate) struct ToolDocument {
 /// The caller, and the API reached as them.
 pub(crate) struct Ctx<'a> {
     pub auth: &'a ApiAuthed,
+    pub db: &'a windmill_common::DB,
     pub w_id: &'a str,
     pub base_internal_url: &'a str,
     pub access: SessionAccess,
@@ -309,8 +314,7 @@ pub(crate) struct Ctx<'a> {
     /// What the card draws of this call, as `(key, value)`: returned in the result's
     /// `_meta`, which the model never reads.
     pub view: std::sync::Mutex<Option<(&'static str, Value)>>,
-    /// The images the model reads beside the text: MCP sends them as image content, the chat
-    /// attaches them to the conversation.
+    /// The images the model reads beside the text.
     pub images: std::sync::Mutex<Vec<ToolImage>>,
     /// The documents the model reads beside the text, as `images`.
     pub documents: std::sync::Mutex<Vec<ToolDocument>>,
@@ -319,12 +323,14 @@ pub(crate) struct Ctx<'a> {
 impl<'a> Ctx<'a> {
     pub(crate) fn new(
         auth: &'a ApiAuthed,
+        db: &'a windmill_common::DB,
         w_id: &'a str,
         base_internal_url: &'a str,
         access: SessionAccess,
     ) -> Self {
         Ctx {
             auth,
+            db,
             w_id,
             base_internal_url,
             access,
@@ -339,19 +345,30 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// Whether the model reads images beside the text. The chat's providers take a tool
-    /// result as text only (OpenAI's tool messages cannot carry an image), so only an MCP
-    /// client is handed any.
+    /// Whether the model reads images beside the text. The chat's tool results are text
+    /// only (OpenAI's tool messages cannot carry an image), so the chat hands them over in
+    /// a message of their own, and only when its model reads images.
     pub(super) fn reads_images(&self) -> bool {
-        self.surface == Surface::Mcp
+        match self.surface {
+            Surface::Mcp => true,
+            Surface::Chat => self.chat.is_some_and(|chat| chat.reads_images),
+        }
+    }
+
+    /// The `feature_usage` feature this surface's tool calls count under.
+    pub(super) fn usage_feature(&self) -> &'static str {
+        match self.surface {
+            Surface::Mcp => "mcp_workspace",
+            Surface::Chat => "ai_chat",
+        }
     }
 
     /// Whether the model reads PDFs beside the text: over MCP as an embedded resource, and in
     /// the chat when its provider takes a document part, which the chat says with each call.
     pub(super) fn reads_documents(&self) -> bool {
-        match self.chat {
-            Some(chat) => chat.pdf_documents,
-            None => self.surface == Surface::Mcp,
+        match self.surface {
+            Surface::Mcp => true,
+            Surface::Chat => self.chat.is_some_and(|chat| chat.pdf_documents),
         }
     }
 
@@ -666,9 +683,14 @@ fn guarded_url(
         .strip_prefix("/w/")
         .and_then(|rest| rest.strip_prefix(w_id))
         .is_some_and(|rest| rest.starts_with('/'));
+    // `delete_fork` deletes the workspace it is called in, and no other.
+    let deletes_this_workspace =
+        method == "DELETE" && route == format!("/workspaces/delete/{w_id}");
     if path.contains('#')
         || !is_plain_workspace_id(w_id)
-        || !(in_workspace || INSTANCE_ROUTES.iter().any(|r| route.starts_with(r)))
+        || !(in_workspace
+            || deletes_this_workspace
+            || INSTANCE_ROUTES.iter().any(|r| route.starts_with(r)))
     {
         return Err(refused());
     }
@@ -680,9 +702,15 @@ fn guarded_url(
     }
     // Runs of deployed items by path only: the preview routes take code, so they are writes.
     // A run also stores its secret arguments as expiring variables; the write tools that
-    // could create other variables are not offered to a read-and-run token.
+    // could create other variables are not offered to a read-and-run token. Answering an
+    // approval resumes a run already started.
     let run_writes = method == "POST"
-        && ["jobs/run/p/", "jobs/run/f/", "jobs/run/agent/"]
+        && [
+            "jobs/run/p/",
+            "jobs/run/f/",
+            "jobs/run/agent/",
+            "jobs_u/flow/resume_suspended/",
+        ]
             .iter()
             .any(|run| route.starts_with(&format!("/w/{w_id}/{run}")))
         || method == "POST" && route == format!("/w/{w_id}/variables/create");
@@ -717,6 +745,19 @@ pub(super) fn pretty(value: &Value) -> String {
 /// Percent-encode one query-string value.
 pub(super) fn enc(value: &str) -> String {
     urlencoding::encode(value).into_owned()
+}
+
+/// `path?k=v&...` over the parameters that are set.
+pub(super) fn with_query(path: String, params: &[(&str, Option<&str>)]) -> String {
+    let query: Vec<String> = params
+        .iter()
+        .filter_map(|(k, v)| v.map(|v| format!("{k}={}", enc(v))))
+        .collect();
+    if query.is_empty() {
+        path
+    } else {
+        format!("{path}?{}", query.join("&"))
+    }
 }
 
 pub(super) fn bool_arg(args: &Value, name: &str) -> bool {
@@ -880,32 +921,31 @@ pub(crate) enum CallRefused {
 pub(crate) struct ToolOutcome {
     pub text: String,
     pub is_error: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub images: Vec<ToolImage>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub documents: Vec<ToolDocument>,
 }
 
 /// The card tools only MCP Apps clients draw; the chat draws its own cards.
 #[cfg(feature = "mcp")]
-pub(crate) use views::{allowed as view_allowed, definitions as view_definitions, LOAD_CARD};
+pub(crate) use views::{
+    allowed as view_allowed, definitions as view_definitions, APP_ONLY, LOAD_FILE,
+};
+
+/// The tools that create and delete a fork, which only MCP clients are offered.
+#[cfg(feature = "mcp")]
+pub(crate) use forks::{definitions as fork_definitions, TOOLS as FORK_TOOLS};
 
 pub(crate) async fn call_session_tool(
     ctx: &Ctx<'_>,
     name: &str,
     args: Value,
 ) -> Result<ToolOutcome, CallRefused> {
-    let result = if ctx.surface == Surface::Mcp && views::TOOLS.contains(&name) {
-        views::call(ctx, name, &args).await
-    } else {
-        call_generated_tool(ctx, name, &args).await?
-    };
-    let mut outcome = outcome(result);
-    if !outcome.is_error {
-        outcome.images = std::mem::take(&mut *ctx.images.lock().unwrap());
-        outcome.documents = std::mem::take(&mut *ctx.documents.lock().unwrap());
+    if ctx.surface == Surface::Mcp && views::TOOLS.contains(&name) {
+        return Ok(outcome(views::call(ctx, name, &args).await));
     }
-    Ok(outcome)
+    if ctx.surface == Surface::Mcp && forks::TOOLS.contains(&name) {
+        return Ok(outcome(forks::call(ctx, name, &args).await));
+    }
+    let result = call_generated_tool(ctx, name, &args).await?;
+    Ok(outcome(result))
 }
 
 /// A generated session tool, refused when the caller's access does not cover it.
@@ -918,12 +958,14 @@ async fn call_generated_tool(
         return Err(CallRefused::UnknownTool(format!("Unknown tool '{name}'")));
     };
     if !allowed(def, ctx.access) {
-        let token = match ctx.access {
-            SessionAccess::ReadAndRun => "can only read and run deployed scripts and flows",
-            _ => "is read-only",
+        // Named per workspace: a session covering several gives each its own access.
+        let can = match ctx.access {
+            SessionAccess::ReadAndRun => "only read and run deployed scripts and flows",
+            _ => "only read",
         };
         return Err(CallRefused::NotAllowed(format!(
-            "Tool '{name}' changes or runs something, and this session {token}"
+            "Tool '{name}' changes or runs something, and in workspace {} this session can {can}",
+            ctx.w_id
         )));
     }
     dispatch(ctx, name, args).await.ok_or_else(|| {
@@ -933,17 +975,12 @@ async fn call_generated_tool(
 
 fn outcome(result: ToolResult) -> ToolOutcome {
     match result {
-        Ok(text) => ToolOutcome { text, is_error: false, images: vec![], documents: vec![] },
+        Ok(text) => ToolOutcome { text, is_error: false },
         // Without the status code `Ctx` prefixes an API failure with, as the session reads it.
         Err(message) => {
             let body = workspace::api_message(&message);
             let text = if body.is_empty() { &message } else { body };
-            ToolOutcome {
-                text: text.to_string(),
-                is_error: true,
-                images: vec![],
-                documents: vec![],
-            }
+            ToolOutcome { text: text.to_string(), is_error: true }
         }
     }
 }
@@ -979,11 +1016,23 @@ mod tests {
         assert!(url("POST", "/w/ws/jobs/run/p/u/a/b", ReadAndRun).is_ok());
         assert!(url("POST", "/w/ws/jobs/run/f/u/a/b", ReadAndRun).is_ok());
         assert!(url("POST", "/w/ws/jobs/run/agent/u/a/b", ReadAndRun).is_ok());
+        assert!(url("POST", "/w/ws/jobs_u/flow/resume_suspended/0191", ReadAndRun).is_ok());
+        assert!(url("POST", "/w/ws/jobs_u/flow/resume_suspended/0191", ReadOnly).is_err());
         assert!(url("POST", "/w/ws/jobs/run/preview", ReadAndRun).is_err());
         assert!(url("POST", "/w/ws/drafts/update", ReadAndRun).is_err());
         assert!(url("POST", "/w/ws/variables/create", ReadAndRun).is_ok());
         assert!(url("POST", "/w/ws/variables/update/u/a/b", ReadAndRun).is_err());
         assert!(url("POST", "/w/ws/variables/create", ReadOnly).is_err());
+        // The one route outside the workspace that deletes: this workspace, by a full session.
+        assert!(url(
+            "DELETE",
+            "/workspaces/delete/ws?only_delete_forks=true",
+            Full
+        )
+        .is_ok());
+        assert!(url("DELETE", "/workspaces/delete/other", Full).is_err());
+        assert!(url("POST", "/workspaces/delete/ws", Full).is_err());
+        assert!(url("DELETE", "/workspaces/delete/ws", ReadAndRun).is_err());
     }
 
     #[test]
@@ -1008,7 +1057,7 @@ mod tests {
                 "`{name}` is not a session tool any more"
             );
         }
-        for name in views::TOOLS {
+        for name in views::TOOLS.iter().chain(forks::TOOLS) {
             assert!(
                 !TOOL_DEFS.iter().any(|def| def.name == *name),
                 "`{name}` is generated too"

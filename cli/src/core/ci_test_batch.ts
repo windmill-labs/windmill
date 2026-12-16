@@ -52,6 +52,12 @@ export async function closeCiTestBatch(workspace: string): Promise<string[]> {
         if (res.job_ids.length > 0) {
           log.info(`Queued ${res.job_ids.length} CI test job(s)`);
         }
+        // Absent from servers that predate it.
+        for (const s of res.skipped ?? []) {
+          log.warn(
+            `CI test ${s.test_script_path} for ${s.tested_item} not run: ${s.reason}`,
+          );
+        }
         return res.job_ids;
       }
       if (!announced) {

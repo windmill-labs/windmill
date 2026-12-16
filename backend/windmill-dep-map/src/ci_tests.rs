@@ -6,7 +6,10 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use uuid::Uuid;
+use windmill_common::cache::workspace_dependencies::EXISTS_CACHE_TIMEOUT;
 use windmill_common::error;
+use windmill_common::scripts::ScriptLang;
+use windmill_common::workspace_dependencies::WorkspaceDependencies;
 
 use crate::scoped_dependency_map::ScopedDependencyMap;
 
@@ -35,21 +38,126 @@ pub struct CiTestBatchOutcome {
     /// did not ask to ignore it, nothing was queued.
     pub pending: Vec<String>,
     pub job_ids: Vec<Uuid>,
+    pub skipped: Vec<CiTestSkip>,
+}
+
+/// A CI test run that was not queued, and why.
+#[derive(serde::Serialize, Clone, Debug)]
+pub struct CiTestSkip {
+    pub test_script_path: String,
+    /// `<kind>/<path>` of the item the run would have tested.
+    pub tested_item: String,
+    /// Ends with the action that has the test run; rendered after "Not run: ", so it starts
+    /// lowercase and has no closing period.
+    pub reason: String,
+}
+
+/// One run of a CI test: its test script against one tested item.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CiTestRun {
+    pub test_script_path: String,
+    pub item_kind: String,
+    pub item_path: String,
+    /// Named only by a wildcard pattern, not by the item's own path.
+    pub by_pattern: bool,
+}
+
+/// What admitting a set of runs would do, without queueing any.
+#[derive(Default)]
+pub struct CiTestRunCheck {
+    pub skipped: Vec<CiTestSkip>,
+    /// Runs named only by a pattern whose identity cannot write the item: a pattern names the
+    /// items its test can write, so these test nothing and are neither queued nor skipped.
+    pub untested: Vec<CiTestRun>,
+}
+
+#[derive(Default)]
+pub struct CiTestRuns {
+    pub job_ids: Vec<Uuid>,
+    pub skipped: Vec<CiTestSkip>,
+}
+
+impl CiTestRuns {
+    pub fn extend(&mut self, other: CiTestRuns) {
+        self.job_ids.extend(other.job_ids);
+        self.skipped.extend(other.skipped);
+    }
+}
+
+/// The query `require_is_writer` reads an item's own grants with, per kind a CI test can name.
+pub fn ci_test_item_perms_query(kind: &str) -> Option<&'static str> {
+    match kind {
+        "script" => Some(
+            "SELECT extra_perms FROM script WHERE path = $1 AND workspace_id = $2 \
+             ORDER BY created_at DESC LIMIT 1",
+        ),
+        "flow" => Some("SELECT extra_perms FROM flow WHERE path = $1 AND workspace_id = $2"),
+        "resource" => {
+            Some("SELECT extra_perms FROM resource WHERE path = $1 AND workspace_id = $2")
+        }
+        _ => None,
+    }
+}
+
+/// The `u/<user>` or `f/<folder>` a wildcard pattern stays within, when its first two
+/// segments are literal.
+fn ci_test_pattern_namespace(pattern: &str) -> Option<String> {
+    let namespace: Vec<&str> = pattern.splitn(3, '/').take(2).collect();
+    if namespace.len() < 2 || namespace.iter().any(|s| s.contains('*') || s.is_empty()) {
+        return None;
+    }
+    Some(namespace.join("/"))
+}
+
+/// Whether a CI test running as `authed` may name `kind/path`: it must be able to write the
+/// item, or, for a wildcard pattern, the user or folder the pattern stays within. Read access
+/// to a folder is not enough. A pattern spanning several users or folders is accepted for
+/// anyone: what it names is only known per run, and each run is checked against the concrete
+/// item it tests. Checked when the test is deployed and again for every run, since grants
+/// change after a deploy and a wildcard only names concrete items at run time.
+pub async fn can_name_ci_test_target(
+    authed: &windmill_api_auth::ApiAuthed,
+    db: &sqlx::Pool<sqlx::Postgres>,
+    w_id: &str,
+    kind: &str,
+    path: &str,
+) -> error::Result<bool> {
+    let Some(perms_query) = ci_test_item_perms_query(kind) else {
+        return Ok(false);
+    };
+    if !path.contains('*') {
+        return Ok(windmill_api_auth::require_is_writer(
+            authed,
+            path,
+            w_id,
+            db.clone(),
+            perms_query,
+            kind,
+        )
+        .await
+        .is_ok());
+    }
+    let Some(namespace) = ci_test_pattern_namespace(path) else {
+        return Ok(true);
+    };
+    Ok(
+        windmill_api_auth::require_rename_destination_writer(authed, &namespace, w_id, db)
+            .await
+            .is_ok(),
+    )
 }
 
 /// Queue the CI tests of a batch deployed with `skip_ci_tests`, once nothing those tests read
 /// is still being locked. The relocks a deployed script causes in the scripts importing it
 /// carry the flag too, so those importers' tests are part of the batch.
 ///
-/// Checks no permission and queues the tests as `email`/`username`: the caller must have
-/// verified that this identity may deploy each of `items`, as a deploy would.
+/// Checks no permission of the caller: it must have verified that the caller may deploy each
+/// of `items`, as a deploy would. Each test runs as its own script's identity.
 pub async fn trigger_ci_tests_for_batch(
     db: &sqlx::Pool<sqlx::Postgres>,
     w_id: &str,
     items: Vec<CiTestBatchItem>,
     ignore_pending: bool,
-    email: &str,
-    username: &str,
 ) -> error::Result<CiTestBatchOutcome> {
     let mut items: BTreeSet<CiTestBatchItem> = items
         .into_iter()
@@ -84,7 +192,7 @@ pub async fn trigger_ci_tests_for_batch(
     )
     .fetch_all(db)
     .await?;
-    // What a test run reads: the tested item, the test script and everything it imports.
+    // What a test run reads: the tested item, the test script and everything either imports.
     // Any of them still being locked would have the test run on its previous lock.
     let mut watched: BTreeSet<String> = BTreeSet::new();
     let mut visited: BTreeSet<String> = BTreeSet::new();
@@ -104,7 +212,12 @@ pub async fn trigger_ci_tests_for_batch(
         if tested.peek().is_none() {
             continue;
         }
-        watched.extend(tested.map(|i| i.path.clone()));
+        for i in tested {
+            watched.insert(i.path.clone());
+            if i.kind == "script" && visited.insert(i.path.clone()) {
+                to_visit.push(i.path.clone());
+            }
+        }
         if visited.insert(r.test_script_path.clone()) {
             to_visit.push(r.test_script_path);
         }
@@ -157,22 +270,58 @@ pub async fn trigger_ci_tests_for_batch(
     )
     .fetch_all(db)
     .await?;
+    // Workspace dependencies queue their dependents' relocks in a task that outlives the push
+    // (after `EXISTS_CACHE_TIMEOUT` for a workspace's first unnamed ones): until it has run,
+    // no queue shows them, so a recent version of one the tests read is pending. Archiving or
+    // deleting one queues them the same way but leaves no row dated by it, so is not covered.
+    let recent_dependencies = sqlx::query!(
+        "SELECT DISTINCT name, language AS \"language: ScriptLang\" FROM workspace_dependencies \
+         WHERE workspace_id = $1 AND created_at > now() - make_interval(secs => $2)",
+        w_id,
+        (*EXISTS_CACHE_TIMEOUT + Duration::from_secs(5)).as_secs_f64()
+    )
+    .fetch_all(db)
+    .await?;
+    let recently_deployed = recently_deployed.into_iter().chain(
+        recent_dependencies
+            .into_iter()
+            .filter_map(|d| WorkspaceDependencies::to_path(&d.name, d.language).ok())
+            .filter(|p| watched.contains(p)),
+    );
     for path in recently_deployed {
         if !pending.contains(&path) {
             pending.push(path);
         }
     }
     if !pending.is_empty() && !ignore_pending {
-        return Ok(CiTestBatchOutcome { pending, job_ids: vec![] });
+        return Ok(CiTestBatchOutcome { pending, ..Default::default() });
     }
 
-    let mut job_ids = vec![];
+    let mut runs = CiTestRuns::default();
     for item in items {
-        job_ids.extend(
-            trigger_ci_tests_for_item(db, w_id, &item.path, &item.kind, email, username).await?,
-        );
+        runs.extend(trigger_ci_tests_for_item(db, w_id, &item.path, &item.kind).await?);
     }
-    Ok(CiTestBatchOutcome { pending, job_ids })
+    Ok(CiTestBatchOutcome { pending, job_ids: runs.job_ids, skipped: runs.skipped })
+}
+
+/// Queue the CI tests a script's new lock affects, once its dependency job has committed it:
+/// the tests of the script, and, when the lock is a relock caused by something the script
+/// imports (`relocked_by_import`), the script's own runs as a test script. A run is pinned to
+/// the test script's version when queued, so a run queued when the tested item landed used the
+/// test's previous lock if the test was still being relocked: its relock queues it again.
+///
+/// Every CI test runs as its test script's own identity (its on-behalf-of identity, else its
+/// last deployer), as a schedule of that script would, never as whoever deployed the tested
+/// item. A run whose identity is no longer an active member, or cannot write the tested item,
+/// is skipped and reported in `skipped`.
+#[cfg(not(feature = "private"))]
+pub async fn trigger_ci_tests_after_lock(
+    _db: &sqlx::Pool<sqlx::Postgres>,
+    _w_id: &str,
+    _script_path: &str,
+    _relocked_by_import: bool,
+) -> error::Result<CiTestRuns> {
+    Ok(CiTestRuns::default())
 }
 
 #[cfg(not(feature = "private"))]
@@ -181,18 +330,24 @@ pub async fn trigger_ci_tests_for_item(
     _w_id: &str,
     _item_path: &str,
     _item_kind: &str,
-    _email: &str,
-    _username: &str,
-) -> error::Result<Vec<Uuid>> {
-    Ok(vec![])
+) -> error::Result<CiTestRuns> {
+    Ok(CiTestRuns::default())
+}
+
+/// Without the enterprise build no CI test is ever queued, so none is reported as skipped.
+#[cfg(not(feature = "private"))]
+pub async fn check_ci_test_runs(
+    _db: &sqlx::Pool<sqlx::Postgres>,
+    _w_id: &str,
+    _runs: Vec<CiTestRun>,
+) -> error::Result<CiTestRunCheck> {
+    Ok(CiTestRunCheck::default())
 }
 
 #[cfg(not(feature = "private"))]
 pub async fn trigger_all_ci_tests(
     _db: &sqlx::Pool<sqlx::Postgres>,
     _w_id: &str,
-    _email: &str,
-    _username: &str,
-) -> error::Result<Vec<Uuid>> {
-    Ok(vec![])
+) -> error::Result<CiTestRuns> {
+    Ok(CiTestRuns::default())
 }

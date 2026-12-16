@@ -41,7 +41,7 @@ fn authed(builder: reqwest::RequestBuilder, token: &str) -> reqwest::RequestBuil
 
 /// Mint a WM_TOKEN: an internally-signed job JWT (note the `job_id` claim) for
 /// `email`, exactly as a running app/flow job is issued.
-async fn wm_token(email: &str, is_admin: bool) -> String {
+async fn wm_token(db: &Pool<Postgres>, email: &str, is_admin: bool) -> String {
     let authed = Authed {
         email: email.to_string(),
         username: "runner".to_string(),
@@ -53,12 +53,13 @@ async fn wm_token(email: &str, is_admin: bool) -> String {
         token_prefix: None,
         mcp_client: None,
         capabilities: Some(windmill_common::roles::RoleCapabilities::FULL),
+        extra_scopes: None,
     };
     create_jwt_token(
         authed,
         "test-workspace",
         3600,
-        Some(uuid::Uuid::new_v4()),
+        Some(queued_job_id(db).await),
         Some("app".to_string()),
         None,
         None,
@@ -81,9 +82,9 @@ async fn test_wm_token_is_confined_to_its_workspace(db: Pool<Postgres>) -> anyho
 
     // A superadmin-capable WM_TOKEN — the exact thing a deployer obtains via an
     // app on_behalf_of pointed at a superadmin.
-    let sa_wm = wm_token("test@windmill.dev", true).await;
+    let sa_wm = wm_token(&db, "test@windmill.dev", true).await;
     // ...and one for a plain user: neither may leave its workspace.
-    let user_wm = wm_token("test2@windmill.dev", false).await;
+    let user_wm = wm_token(&db, "test2@windmill.dev", false).await;
 
     // 1. Cannot mint a (superadmin) token.
     let resp = authed(client().post(format!("{base}/tokens/create")), &sa_wm)
@@ -432,7 +433,7 @@ async fn test_wm_token_rejected_by_require_super_admin(db: Pool<Postgres>) -> an
     let base = format!("http://localhost:{port}/api");
 
     // The exact token a deployer obtains via an app on_behalf_of pointed at a superadmin.
-    let sa_wm = wm_token("test@windmill.dev", true).await;
+    let sa_wm = wm_token(&db, "test@windmill.dev", true).await;
     let resp = authed(client().get(format!("{base}/settings/list_global")), &sa_wm)
         .send()
         .await?;
@@ -505,7 +506,7 @@ async fn test_wm_token_rejected_by_direct_super_admin_gates(
     let port = server.addr.port();
     let base = format!("http://localhost:{port}/api");
 
-    let sa_wm = wm_token("test@windmill.dev", true).await;
+    let sa_wm = wm_token(&db, "test@windmill.dev", true).await;
 
     // 1. Global workspace deletion (destructive) — must be forbidden.
     let resp = authed(
@@ -564,7 +565,7 @@ async fn test_wm_token_rejected_by_require_devops_role(db: Pool<Postgres>) -> an
     let port = server.addr.port();
     let base = format!("http://localhost:{port}/api");
 
-    let sa_wm = wm_token("test@windmill.dev", true).await;
+    let sa_wm = wm_token(&db, "test@windmill.dev", true).await;
     let resp = authed(
         client().get(format!("{base}/service_logs/list_files")),
         &sa_wm,
@@ -629,7 +630,7 @@ async fn test_wm_token_rejected_by_admin_or_devops_gate(db: Pool<Postgres>) -> a
 
     // superadmin-external is a superadmin but not a member of test-workspace, so
     // its workspace-level is_admin is false — the exact exploit precondition.
-    let sa_wm = wm_token("superadmin-external@windmill.dev", false).await;
+    let sa_wm = wm_token(&db, "superadmin-external@windmill.dev", false).await;
     let resp = authed(client().get(format!("{base}/critical_alerts")), &sa_wm)
         .send()
         .await?;
@@ -679,7 +680,7 @@ async fn test_wm_token_rejected_by_instance_admin_gates(db: Pool<Postgres>) -> a
 
     // The exact token a deployer obtains via an app on_behalf_of pointed at a
     // superadmin: is_admin=true, but carrying a job_id.
-    let sa_wm = wm_token("test@windmill.dev", true).await;
+    let sa_wm = wm_token(&db, "test@windmill.dev", true).await;
 
     // 1. Arbitrary workspace unarchive (mutation on any workspace by id).
     let resp = authed(
@@ -782,7 +783,7 @@ async fn test_wm_token_cannot_mint_a_provenance_free_credential(
 
     // 1. Session refresh: a superadmin-identity job token must not obtain a session
     //    token, which would authenticate with no job provenance at all.
-    let sa_wm = wm_token("test@windmill.dev", true).await;
+    let sa_wm = wm_token(&db, "test@windmill.dev", true).await;
     let resp = authed(client().get(format!("{base}/refresh_token")), &sa_wm)
         .send()
         .await?;
@@ -793,10 +794,18 @@ async fn test_wm_token_cannot_mint_a_provenance_free_credential(
         resp.text().await?
     );
 
-    // No false positive: a real superadmin API token still refreshes.
+    // No false positive: a real superadmin session still refreshes. Only a session
+    // renews into one, so the fixture's API token would be refused for that reason.
+    sqlx::query(
+        "INSERT INTO token(token_hash, token_prefix, token, email, label, super_admin)
+         VALUES (encode(sha256('SA_SESSION_TOKEN'::bytea), 'hex'), 'SA_SESSIO',
+                 'SA_SESSION_TOKEN', 'test@windmill.dev', 'session', true)",
+    )
+    .execute(&db)
+    .await?;
     let resp = authed(
         client().get(format!("{base}/refresh_token")),
-        "SECRET_TOKEN",
+        "SA_SESSION_TOKEN",
     )
     .send()
     .await?;
@@ -809,7 +818,7 @@ async fn test_wm_token_cannot_mint_a_provenance_free_credential(
 
     // 2. Token mint, devops tier: `require_devops_role` rejects this job token, so
     //    minting one that would pass it by email must be refused too.
-    let devops_wm = wm_token("devops@windmill.dev", false).await;
+    let devops_wm = wm_token(&db, "devops@windmill.dev", false).await;
     let resp = authed(client().post(format!("{base}/tokens/create")), &devops_wm)
         .json(&json!({ "label": "from-script" }))
         .send()
@@ -864,7 +873,7 @@ async fn test_wm_token_cannot_mint_via_mcp_oauth_approval(
         "code_challenge_method": "S256",
     });
 
-    let sa_wm = wm_token("test@windmill.dev", true).await;
+    let sa_wm = wm_token(&db, "test@windmill.dev", true).await;
     let resp = authed(
         client().post(format!("{base}/w/test-workspace/mcp/oauth/server/approve")),
         &sa_wm,
@@ -932,7 +941,7 @@ async fn test_wm_token_cannot_mint_or_widen_an_app_embed_token(
     let port = server.addr.port();
     let base = format!("http://localhost:{port}/api");
 
-    let sa_wm = wm_token("test@windmill.dev", true).await;
+    let sa_wm = wm_token(&db, "test@windmill.dev", true).await;
     let resp = authed(
         client().get(format!(
             "{base}/w/test-workspace/apps/embed_token/p/u/test-user/embedded"
@@ -981,7 +990,7 @@ async fn test_wm_token_cannot_destroy_its_on_behalf_account(
     let base = format!("http://localhost:{port}/api/users");
 
     // An ordinary member's identity: the cap here does not depend on elevation.
-    let user_wm = wm_token("test2@windmill.dev", false).await;
+    let user_wm = wm_token(&db, "test2@windmill.dev", false).await;
 
     let resp = authed(client().post(format!("{base}/leave_instance")), &user_wm)
         .send()
@@ -1049,7 +1058,7 @@ async fn test_wm_token_cannot_destroy_its_on_behalf_account(
     Ok(())
 }
 
-/// `load_workspace_authed` grants an admin claim in a workspace the caller may have
+/// `workspace_authed_if_member` grants an admin claim in a workspace the caller may have
 /// no relationship with, and carries `job_id` into the result — so deriving it from
 /// the on-behalf email would hand a WM_TOKEN admin over every workspace on the
 /// instance, and with it the cross-workspace diff (GHSA-hfh4-cx4h-3fcr).
@@ -1071,7 +1080,7 @@ async fn test_wm_token_gets_no_admin_claim_in_a_foreign_workspace(
     let port = server.addr.port();
     let base = format!("http://localhost:{port}/api");
 
-    let sa_wm = wm_token("test@windmill.dev", true).await;
+    let sa_wm = wm_token(&db, "test@windmill.dev", true).await;
     let resp = authed(
         client().get(format!(
             "{base}/w/test-workspace/workspaces/compare/other-workspace"
@@ -1105,6 +1114,96 @@ async fn test_wm_token_gets_no_admin_claim_in_a_foreign_workspace(
     Ok(())
 }
 
+/// Routes of one workspace that check the caller's membership in another one take it only
+/// from the caller's own credentials: a job token resolves its identity in its own workspace
+/// alone, while the same user's own token keeps the membership.
+#[sqlx::test(fixtures("preserve_on_behalf_of"))]
+async fn test_wm_token_resolves_membership_only_in_its_workspace(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    set_jwt_secret().await;
+
+    sqlx::query("UPDATE usr SET is_admin = true WHERE email = 'test2@windmill.dev'")
+        .execute(&db)
+        .await?;
+    sqlx::query(
+        "INSERT INTO workspace (id, name, owner) VALUES ('other-workspace', 'Other', 'test-user-2')",
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO workspace_settings (workspace_id, git_app_installations) VALUES
+         ('other-workspace', '[{\"installation_id\": 42, \"account_id\": \"acme\"}]'::jsonb)",
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO usr (workspace_id, email, username, is_admin, role)
+         VALUES ('other-workspace', 'test2@windmill.dev', 'test-user-2', true, 'Admin')",
+    )
+    .execute(&db)
+    .await?;
+
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace",
+        server.addr.port()
+    );
+    let job_token = wm_token(&db, "test2@windmill.dev", true).await;
+
+    let send = |token: String, req: reqwest::RequestBuilder| async move {
+        let resp = authed(req, &token).send().await.unwrap();
+        let status = resp.status();
+        (status, resp.text().await.unwrap())
+    };
+    let compare = || client().get(format!("{base}/workspaces/compare/other-workspace"));
+    let seed = || client().post(format!("{base}/workspaces/seed_full_diff/other-workspace"));
+    let attach = || {
+        client()
+            .post(format!("{base}/workspaces/attach_dev_workspace"))
+            .json(&json!({ "dev_workspace_id": "other-workspace" }))
+    };
+    #[cfg(feature = "enterprise")]
+    let install = || {
+        client()
+            .post(format!("{base}/github_app/install_from_workspace"))
+            .json(&json!({ "source_workspace_id": "other-workspace", "installation_id": 42 }))
+    };
+
+    let mut job_requests = vec![
+        ("compare", compare()),
+        ("seed", seed()),
+        ("attach", attach()),
+    ];
+    #[cfg(feature = "enterprise")]
+    job_requests.push(("install", install()));
+    for (name, req) in job_requests {
+        let (status, body) = send(job_token.clone(), req).await;
+        assert_eq!(status, 403, "{name} with a job token: {body}");
+    }
+    let installations: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT git_app_installations FROM workspace_settings WHERE workspace_id = 'test-workspace'",
+    )
+    .fetch_one(&db)
+    .await?;
+    assert!(
+        installations.as_ref().map_or(true, |v| v == &json!([])),
+        "{installations:?}"
+    );
+
+    let mut own_requests = vec![("seed", seed()), ("compare", compare())];
+    #[cfg(feature = "enterprise")]
+    own_requests.push(("install", install()));
+    own_requests.push(("attach", attach()));
+    for (name, req) in own_requests {
+        let (status, body) = send("SECRET_TOKEN_2".to_string(), req).await;
+        assert_eq!(status, 200, "{name} with the user's own token: {body}");
+    }
+
+    Ok(())
+}
+
 /// The guards below cap a job token on routes that name no workspace, which confinement
 /// now answers first — so no request can reach them and no HTTP case would notice if they
 /// stopped capping. They are called directly for that reason; deleting them because the
@@ -1134,6 +1233,7 @@ async fn test_privilege_gates_reject_a_job_token_directly(
             allowed_ips: None,
             admin_withheld: false,
             super_admin_withheld: false,
+            extra_scopes: None,
         }
     }
 

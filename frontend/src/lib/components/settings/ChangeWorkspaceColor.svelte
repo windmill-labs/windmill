@@ -9,13 +9,14 @@
 	import Toggle from '$lib/components/Toggle.svelte'
 	import WorkspaceScopeTrigger from '../WorkspaceScopeTrigger.svelte'
 	import DarkModeToggle from '../sidebar/DarkModeToggle.svelte'
+	import { settingAnchor, workspaceSetting } from '../workspaceSettings/workspaceSettings'
 
 	let { open = false }: { open?: boolean } = $props()
 
 	// A fork's color themes the fork pickers, so the section takes the
 	// create-fork form's "Fork color" shape — live picker preview included.
 	const isFork = $derived(workspaceIsFork($workspaceStore, $userWorkspaces))
-	const colorLabel = $derived(isFork ? 'Fork color' : 'Workspace color')
+	const colorLabel = $derived(isFork ? 'Fork color' : workspaceSetting('workspace_color').label)
 
 	let colorEnabled = $state(false)
 	let editingColor = $state<string | undefined>(undefined)
@@ -59,12 +60,12 @@
 	}
 </script>
 
-<div class="flex flex-col gap-1">
+<div class="flex flex-col gap-1" {...settingAnchor('workspace_color')}>
 	<p class="font-semibold text-xs text-emphasis">{colorLabel}</p>
 	<p class="text-xs text-secondary font-normal">
 		{isFork
 			? 'Color to identify this fork in the pickers'
-			: 'Color to identify the current workspace in the list of workspaces'}
+			: workspaceSetting('workspace_color').description}
 	</p>
 	<div class="flex flex-row gap-0.5 items-center">
 		{#if $workspaceColor}

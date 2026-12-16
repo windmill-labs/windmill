@@ -119,12 +119,7 @@ async fn list_eligible_deployers(
               AND u.disabled = false
               AND (
                   u.is_admin = true
-                  OR EXISTS (
-                      SELECT 1 FROM usr_to_group g
-                      WHERE g.workspace_id = $1
-                        AND g.group_ = $2
-                        AND g.usr = u.username
-                  )
+                  OR $2 IN (SELECT g FROM user_groups($1, u.username, u.email) g)
               )
             ORDER BY u.username
         "#,
@@ -261,12 +256,7 @@ async fn create_deployment_request(
               AND u.username = ANY($2::text[])
               AND (
                   u.is_admin = true
-                  OR EXISTS (
-                      SELECT 1 FROM usr_to_group g
-                      WHERE g.workspace_id = $1
-                        AND g.group_ = $3
-                        AND g.usr = u.username
-                  )
+                  OR $3 IN (SELECT g FROM user_groups($1, u.username, u.email) g)
               )
         "#,
         &parent,
@@ -465,9 +455,11 @@ async fn close_deployment_request_merged(
     .await?
     .ok_or_else(|| Error::NotFound(format!("deployment request {id} not found")))?;
 
-    // Check deployer membership against the parent workspace, not the fork.
-    let is_parent_deployer = sqlx::query_scalar!(
-        r#"
+    // Check deployer membership against the parent workspace, not the fork. A job token's
+    // identity counts in its own workspace only.
+    let is_parent_deployer = authed.job_id.is_none()
+        && sqlx::query_scalar!(
+            r#"
             SELECT EXISTS(
                 SELECT 1
                 FROM usr u
@@ -476,21 +468,16 @@ async fn close_deployment_request_merged(
                   AND u.disabled = false
                   AND (
                       u.is_admin = true
-                      OR EXISTS (
-                          SELECT 1 FROM usr_to_group g
-                          WHERE g.workspace_id = $1
-                            AND g.group_ = $3
-                            AND g.usr = u.username
-                      )
+                      OR $3 IN (SELECT g FROM user_groups($1, u.username, u.email) g)
                   )
             ) as "exists!"
         "#,
-        row.source_workspace_id,
-        &authed.email,
-        WM_DEPLOYERS_GROUP,
-    )
-    .fetch_one(&db)
-    .await?;
+            row.source_workspace_id,
+            &authed.email,
+            WM_DEPLOYERS_GROUP,
+        )
+        .fetch_one(&db)
+        .await?;
 
     if !authed.is_admin && !is_parent_deployer {
         return Err(Error::NotAuthorized(

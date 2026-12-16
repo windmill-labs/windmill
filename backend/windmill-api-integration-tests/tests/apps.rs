@@ -219,7 +219,7 @@ async fn test_app_endpoints(db: Pool<Postgres>) -> anyhow::Result<()> {
     let resp = authed_get(port, "exists", "u/test-user/another_app").await;
     assert_eq!(resp.json::<bool>().await?, false);
 
-    // ===== Hub endpoints (require external network, expect 500 or 200) =====
+    // ===== Hub endpoints (require external network, expect 200, 404 or 500) =====
 
     // --- hub/list ---
     let resp = authed(client().get(format!("http://localhost:{port}/api/apps/hub/list")))
@@ -233,12 +233,14 @@ async fn test_app_endpoints(db: Pool<Postgres>) -> anyhow::Result<()> {
     );
 
     // --- hub/get ---
+    // An app the public Hub has not approved is refused with 404, and whether id 1 is
+    // approved is the Hub's data, not something this test controls.
     let resp = authed(client().get(format!("http://localhost:{port}/api/apps/hub/get/1")))
         .send()
         .await
         .unwrap();
     assert!(
-        resp.status() == 200 || resp.status() == 500,
+        [200, 404, 500].contains(&resp.status().as_u16()),
         "hub/get: unexpected status {}",
         resp.status()
     );
@@ -249,7 +251,7 @@ async fn test_app_endpoints(db: Pool<Postgres>) -> anyhow::Result<()> {
         .await
         .unwrap();
     assert!(
-        resp.status() == 200 || resp.status() == 500,
+        [200, 404, 500].contains(&resp.status().as_u16()),
         "hub/get_raw: unexpected status {}",
         resp.status()
     );

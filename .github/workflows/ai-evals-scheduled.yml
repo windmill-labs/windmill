@@ -5,14 +5,14 @@ name: AI Evals (scheduled)
 # tracked over time. Weekly: one global pass at --runs 3 is about 45M tokens per
 # model. Each mode and model is its own job, so a slow model neither delays nor
 # shares a timeout with the others. Run it by hand to measure a branch against
-# main, or to include the flow, app and script suites.
+# main.
 on:
   schedule:
     - cron: "0 3 * * 1"
   workflow_dispatch:
     inputs:
       modes:
-        description: "Space-separated modes (global, cli, flow, app, script)"
+        description: "Space-separated modes (global, cli)"
         default: "global cli"
       models:
         description: "Space-separated model aliases (bun run cli -- models); cli skips those it has no agent for"
@@ -21,7 +21,7 @@ on:
         description: "Runs per case"
         default: "3"
       reasoning:
-        description: "Reasoning effort for frontend modes (empty: the product default)"
+        description: "Reasoning effort for global runs (empty: the product default)"
         default: ""
 
 concurrency:
@@ -59,7 +59,7 @@ jobs:
               .flatMap((m) => [m.id, ...m.aliases]).map((a) => a.toLowerCase())));')
           echo "matrix=$(jq -cn --arg modes "$MODES" --arg models "$MODELS" --argjson cli "$cli_models" '
             def words: split(" ") | map(select(. != ""));
-            [ $modes | words[] | select(IN("global", "flow", "app", "script", "cli")) as $mode
+            [ $modes | words[] | select(IN("global", "cli")) as $mode
               | $models | words[]
               | select($mode != "cli" or (ascii_downcase | IN($cli[])))
               | {mode: $mode, model: .} ]')" >> "$GITHUB_OUTPUT"
@@ -150,7 +150,6 @@ jobs:
           MODE: ${{ matrix.mode }}
           MODEL: ${{ matrix.model }}
           WMILL_AI_EVAL_BACKEND_URL: http://localhost:8000
-          WMILL_AI_EVAL_BACKEND_WORKSPACE: integration-tests
           # Global fixtures whose user is not the admin are created in the backend's database.
           WMILL_AI_EVAL_DATABASE_URL: postgres://postgres:changeme@localhost:5432/windmill
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

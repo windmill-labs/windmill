@@ -72,6 +72,7 @@ fn test_authed() -> ApiAuthed {
         allowed_ips: None,
         admin_withheld: false,
         super_admin_withheld: false,
+        extra_scopes: None,
     }
 }
 
@@ -811,6 +812,20 @@ async fn test_rename_moves_native_trigger(db: Pool<Postgres>) -> anyhow::Result<
         2,
         "the moved trigger should be listed under the new path"
     );
+
+    // Pages start at 1, as the shared `page` parameter documents.
+    let first_page = list_native_triggers(
+        &db,
+        "test-workspace",
+        ServiceName::Nextcloud,
+        Some(1),
+        Some(2),
+        Some("f/test/after"),
+        Some(false),
+        ScopePathFilter::AllowAll,
+    )
+    .await?;
+    assert_eq!(first_page.len(), 2);
 
     Ok(())
 }

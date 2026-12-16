@@ -9,6 +9,7 @@
 	import { page } from '$app/stores'
 	import { slide } from 'svelte/transition'
 	import { MultiplayerConnection } from '$lib/multiplayerConnection'
+	import { userColorClass, userInitials } from '../userInitials'
 
 	let awareness: Awareness | undefined = $state(undefined)
 	let connection: MultiplayerConnection | undefined = undefined
@@ -135,12 +136,12 @@
 			{#each peers as [user, url] (user)}
 				<div class="inline-flex gap-2 px-2 items-center">
 					<span
-						class="inline-flex h-6 w-6 px-1 items-center justify-center rounded-full ring-2 ring-white bg-gray-600"
+						class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[9px] font-semibold text-white {userColorClass(
+							user
+						)}"
 						title={user}
 					>
-						<span class="text-sm font-medium leading-none text-white"
-							>{user?.substring(0, 2).toLocaleUpperCase()}</span
-						>
+						{userInitials(user)}
 					</span>
 					<div class="flex flex-col">
 						<span class="text-xs text-primary truncate">{user}</span>

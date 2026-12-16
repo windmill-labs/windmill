@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, untrack } from 'svelte'
+	import { MediaQuery } from 'svelte/reactivity'
 	import { page } from '$app/stores'
 	import {
 		AzureTriggerService,
@@ -34,6 +35,7 @@
 		Database,
 		Eye,
 		FileUp,
+		List,
 		Mail,
 		Pause,
 		Pen,
@@ -62,6 +64,7 @@
 	import ListFilters from '$lib/components/home/ListFilters.svelte'
 	import NoItemFound from '$lib/components/home/NoItemFound.svelte'
 	import PageHeader from '$lib/components/PageHeader.svelte'
+	import NoDirectDeployAlert from '$lib/components/NoDirectDeployAlert.svelte'
 	import Popover from '$lib/components/Popover.svelte'
 	import SearchItems from '$lib/components/SearchItems.svelte'
 	import SharedBadge from '$lib/components/SharedBadge.svelte'
@@ -95,6 +98,13 @@
 	const hosted = useHostedPage()
 
 	const config = $derived(TRIGGER_LIST_CONFIG[triggerKind])
+	// The row's buttons show from md up; their menu entries are there for narrower screens.
+	const wide = new MediaQuery('min-width: 768px')
+	// The runnable's path is what lets the runs query use an index: `trigger` has none, so a
+	// trigger with no runs would otherwise scan every job of the workspace. The cost: runs made
+	// before the trigger was pointed at its current script or flow are not listed.
+	const runsHref = (path: string, runnablePath: string) =>
+		`/runs?trigger_path=${encodeURIComponent(path)}&job_trigger_kind=${triggerKind}&path=${encodeURIComponent(runnablePath)}`
 	const isAdmin = $derived(
 		!!(operatingUser.current?.is_admin || operatingUser.current?.is_super_admin)
 	)
@@ -497,7 +507,7 @@
 							value: getHttpRoute(`${triggerKind}/w`, row.path, true, row.workspace_id!)
 						}
 			case 'email':
-				return { label: 'Copy email address', value: emailAddress(row) }
+				return emailDomain ? { label: 'Copy email address', value: emailAddress(row) } : undefined
 			default:
 				return undefined
 		}
@@ -508,7 +518,7 @@
 			row.local_part,
 			row.workspaced_local_part ?? false,
 			row.workspace_id!,
-			emailDomain ?? ''
+			emailDomain
 		)
 	}
 
@@ -552,7 +562,8 @@
 	const operatorBlocked = $derived(
 		config.operatorGate && !!$operatingWorkspace && !editRights.capabilities.visibility.triggers
 	)
-	const canCreate = $derived(!config.adminOnly || isAdmin)
+	let canDirectDeploy = $state(false)
+	const canCreate = $derived((!config.adminOnly || isAdmin) && canDirectDeploy)
 </script>
 
 {#snippet rowTitle(row: TriggerRow & { marked?: any }, hasDraft: boolean | undefined)}
@@ -802,7 +813,16 @@
 			</div>
 
 			<div class="flex gap-2 items-center justify-end shrink-0">
-				<!-- Below md these two live only in the dropdown, which has both. -->
+				<Button
+					href={runsHref(path, script_path)}
+					disabled={draft_only}
+					unifiedSize="md"
+					startIcon={{ icon: List }}
+					variant="subtle"
+					wrapperClasses="max-md:hidden"
+				>
+					Runs
+				</Button>
 				{#if copy}
 					<Button
 						on:click={() => copyToClipboard(copy.value)}
@@ -835,6 +855,7 @@
 									{
 										displayName: copy.label,
 										icon: ClipboardCopy,
+										hide: wide.current,
 										action: () => copyToClipboard(copy.value)
 									}
 								]
@@ -853,7 +874,15 @@
 						{
 							displayName: canEdit ? 'Edit' : 'View',
 							icon: canEdit ? Pen : Eye,
+							hide: wide.current,
 							action: () => openEdit(path, is_flow)
+						},
+						{
+							displayName: 'View runs',
+							icon: List,
+							disabled: draft_only,
+							hide: wide.current,
+							href: runsHref(path, script_path)
 						},
 						...(isDeployable('trigger', path, deployUiSettings)
 							? [
@@ -941,16 +970,18 @@
 		>
 			<div class="flex flex-row flex-wrap gap-2">
 				{#if triggerKind === 'http'}
-					<Button
-						unifiedSize="md"
-						variant="default"
-						startIcon={{ icon: Plus }}
-						disabled={!!$triggerLock}
-						title={$triggerLock}
-						on:click={() => routesGenerator?.openDrawer()}
-					>
-						From OpenAPI spec
-					</Button>
+					{#if canDirectDeploy}
+						<Button
+							unifiedSize="md"
+							variant="default"
+							startIcon={{ icon: Plus }}
+							disabled={!!$triggerLock}
+							title={$triggerLock}
+							on:click={() => routesGenerator?.openDrawer()}
+						>
+							From OpenAPI spec
+						</Button>
+					{/if}
 					<Button
 						unifiedSize="md"
 						variant="default"
@@ -974,6 +1005,7 @@
 				{/if}
 			</div>
 		</PageHeader>
+		<NoDirectDeployAlert kind="trigger" onUpdateCanEditStatus={(v) => (canDirectDeploy = v)} />
 
 		{#if config.cloudDisabled && isCloudHosted()}
 			<Alert title="Not compatible with multi-tenant cloud" type="warning">
@@ -1028,9 +1060,7 @@
 								icon: Plus,
 								onClick: () => editor?.openNew(false),
 								disabled: !!$triggerLock,
-								title: $triggerLock,
-								aiId: config.empty.aiId,
-								aiDescription: config.empty.aiDescription
+								title: $triggerLock
 							}
 						: undefined}
 				/>

@@ -156,7 +156,7 @@ ARG HELM_VERSION=3.22.1
 ARG GO_VERSION
 # Pinned to the patch: an unpinned install is cached by the image build and stops picking up
 # security releases.
-ARG NODE_VERSION=24.22.1
+ARG NODE_VERSION=24.22.3
 ARG APP=/usr/src/app
 ARG WITH_POWERSHELL=true
 ARG WITH_KUBECTL=true

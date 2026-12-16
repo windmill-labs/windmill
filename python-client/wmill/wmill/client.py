@@ -12,7 +12,7 @@ import time
 import warnings
 import json
 from json import JSONDecodeError
-from typing import Callable, Dict, Any, Union, Literal, Optional
+from typing import Callable, Dict, Any, Union, Literal, Optional, get_args
 import re
 
 import httpx
@@ -60,6 +60,24 @@ def _sign_s3_objects_body(s3_objects: list, expiry_secs: int | None) -> dict:
     if expiry_secs is not None:
         body["expiry_secs"] = expiry_secs
     return body
+
+
+# Google AI is left out: the proxy serves it on its own route, which retries on top of the
+# library's retries and translates only `chat/completions`. Bedrock goes only through its
+# own SDK. TypeSafe and Cloudflare serve decision models only.
+AiSettingsProvider = Literal[
+    "openai",
+    "azure_openai",
+    "azure_foundry",
+    "anthropic",
+    "mistral",
+    "deepseek",
+    "groq",
+    "openrouter",
+    "togetherai",
+    "customai",
+]
+AI_SETTINGS_PROVIDERS = get_args(AiSettingsProvider)
 
 
 class Windmill:
@@ -666,6 +684,39 @@ class Windmill:
             params["expires_in"] = expires_in
         return self.post(f"/w/{self.workspace}/oidc/token/{audience}", params=params).text
 
+    def get_ai_settings_connection(
+        self,
+        provider: AiSettingsProvider,
+        library: Optional[Literal["openai", "anthropic"]] = None,
+    ) -> dict:
+        """Keyword arguments for a provider's own client library that send its calls through
+        the models enabled in the workspace AI settings, with their limits, instead of an AI
+        resource. ``anthropic`` gives arguments for ``anthropic.Anthropic``, every other
+        provider for ``openai.OpenAI``; ``library`` overrides that, for Claude models on
+        ``azure_foundry``. Google AI and AWS Bedrock are not served.
+
+        Example:
+            >>> client = OpenAI(**wmill.get_ai_settings_connection("openai"))
+            >>> client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
+            >>> client = Anthropic(**wmill.get_ai_settings_connection("azure_foundry", "anthropic"))
+        """
+        if provider not in AI_SETTINGS_PROVIDERS:
+            raise ValueError(
+                f"{provider} can't be used through the AI settings: use one of "
+                f"{', '.join(AI_SETTINGS_PROVIDERS)}, or an AI resource"
+            )
+        connection = {
+            "base_url": f"{self.base_url}/w/{self.workspace}/ai/proxy",
+            "default_headers": {
+                "X-Provider": provider,
+                "x-windmill-ai-settings": "sdk",
+            },
+        }
+        if (library or ("anthropic" if provider == "anthropic" else "openai")) == "anthropic":
+            # Anthropic's api_key goes out as x-api-key, which Windmill does not authenticate.
+            return {**connection, "auth_token": self.token}
+        return {**connection, "api_key": self.token}
+
     def get_job_status(self, job_id: str) -> JobStatus:
         """Get the status of a job.
 
@@ -904,7 +955,6 @@ class Windmill:
             value: Progress percentage
             job_id: Job ID (defaults to current WM_JOB_ID)
         """
-        workspace = get_workspace()
         flow_id = os.environ.get("WM_FLOW_JOB_ID")
         job_id = job_id or os.environ.get("WM_JOB_ID")
 
@@ -913,7 +963,7 @@ class Windmill:
             flow_id = job.get("parent_job")
 
         self.post(
-            f"/w/{workspace}/job_metrics/set_progress/{job_id}",
+            f"/w/{self.workspace}/job_metrics/set_progress/{job_id}",
             json={
                 "percent": value,
                 "flow_job_id": flow_id or None,
@@ -929,11 +979,10 @@ class Windmill:
         Returns:
             Progress value (0-100) or None if not set
         """
-        workspace = get_workspace()
         job_id = job_id or os.environ.get("WM_JOB_ID")
 
         r = self.get(
-            f"/w/{workspace}/job_metrics/get_progress/{job_id}",
+            f"/w/{self.workspace}/job_metrics/get_progress/{job_id}",
         )
         if r.status_code == 404:
             print(f"Job {job_id} does not exist")
@@ -1539,6 +1588,12 @@ class Windmill:
     def get_resume_urls(self, approver: str = None, flow_level: bool = None) -> dict:
         """Get URLs needed for resuming a flow after suspension.
 
+        Send ``approvalPage`` to people who approve: the approval page enforces the
+        step's approval conditions (sign-in required, required groups, self-approval
+        disabled). ``resume`` and ``cancel`` are standalone capability URLs for
+        programmatic use: whoever holds one can resume or cancel the step, and the
+        approval conditions are not checked.
+
         Args:
             approver: Optional approver name
             flow_level: If True, generate resume URLs for the parent flow instead of the
@@ -1561,6 +1616,11 @@ class Windmill:
 
     def get_approval_urls(self, step_key: str = "approval", approver: str = None) -> dict:
         """Get the resume URLs bound to one ``wait_for_approval`` step of this workflow.
+
+        Only ``approvalPage`` enforces the step's approval conditions (e.g.
+        ``self_approval=False``). ``resume`` and ``cancel`` are standalone capability
+        URLs: whoever holds one can resume or cancel the step. When the step sets
+        approval conditions, send ``approvalPage`` to approvers instead.
 
         Args:
             step_key: Checkpoint key of the approval step, as passed to
@@ -2054,6 +2114,21 @@ def get_id_token(audience: str) -> str:
 
 
 @init_global_client
+def get_ai_settings_connection(
+    provider: AiSettingsProvider, library: Optional[Literal["openai", "anthropic"]] = None
+) -> dict:
+    """Keyword arguments for ``openai.OpenAI`` (or ``anthropic.Anthropic`` for ``anthropic``,
+    or with ``library="anthropic"``) that use the models enabled in the workspace AI
+    settings instead of an AI resource.
+
+    Example:
+        >>> client = OpenAI(**wmill.get_ai_settings_connection("openai"))
+        >>> client = Anthropic(**wmill.get_ai_settings_connection("azure_foundry", "anthropic"))
+    """
+    return _client.get_ai_settings_connection(provider, library)
+
+
+@init_global_client
 def get_job_status(job_id: str) -> JobStatus:
     """Get the status of a job.
 
@@ -2442,6 +2517,12 @@ def get_state_path() -> str:
 def get_resume_urls(approver: str = None, flow_level: bool = None) -> dict:
     """Get URLs needed for resuming a flow after suspension.
 
+    Send ``approvalPage`` to people who approve: the approval page enforces the
+    step's approval conditions (sign-in required, required groups, self-approval
+    disabled). ``resume`` and ``cancel`` are standalone capability URLs for
+    programmatic use: whoever holds one can resume or cancel the step, and the
+    approval conditions are not checked.
+
     Args:
         approver: Optional approver name
         flow_level: If True, generate resume URLs for the parent flow instead of the
@@ -2461,6 +2542,11 @@ def get_approval_urls(step_key: str = "approval", approver: str = None) -> dict:
     Unlike :func:`get_resume_urls`, which signs a random nonce, these address the
     very ``resume_job`` record the step's built-in approval buttons use, so they
     are stable across replays and safe to embed in a custom notification.
+
+    Only ``approvalPage`` enforces the step's approval conditions (e.g.
+    ``self_approval=False``). ``resume`` and ``cancel`` are standalone capability
+    URLs: whoever holds one can resume or cancel the step. When the step sets
+    approval conditions, send ``approvalPage`` to approvers instead.
 
     Args:
         step_key: Checkpoint key of the approval step, as passed to

@@ -19,6 +19,12 @@ class TaskError(Exception):
 
 # Get URLs needed for resuming a flow after suspension.
 #
+# Send ``approvalPage`` to people who approve: the approval page enforces the
+# step's approval conditions (sign-in required, required groups, self-approval
+# disabled). ``resume`` and ``cancel`` are standalone capability URLs for
+# programmatic use: whoever holds one can resume or cancel the step, and the
+# approval conditions are not checked.
+#
 # Args:
 #     approver: Optional approver name
 #     flow_level: If True, generate resume URLs for the parent flow instead of the
@@ -165,6 +171,11 @@ async def wait_for_approval(timeout: int = 1800, form: dict | None = None, self_
 # Unlike :func:`get_resume_urls`, which signs a random nonce, these address the
 # very ``resume_job`` record the step's built-in approval buttons use, so they
 # are stable across replays and safe to embed in a custom notification.
+#
+# Only ``approvalPage`` enforces the step's approval conditions (e.g.
+# ``self_approval=False``). ``resume`` and ``cancel`` are standalone capability
+# URLs: whoever holds one can resume or cancel the step. When the step sets
+# approval conditions, send ``approvalPage`` to approvers instead.
 #
 # Args:
 #     step_key: Checkpoint key of the approval step, as passed to

@@ -7,7 +7,7 @@ import type {
   EvalCase,
   EvalCaseRuntimeSpec,
   EvalMode,
-  EvalValidationSpec,
+  GlobalValidationSpec,
 } from "./types";
 
 const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -18,7 +18,7 @@ interface RawEvalCase {
   prompt: string;
   initial?: string;
   expected?: string;
-  validate?: EvalValidationSpec;
+  validate?: GlobalValidationSpec;
   toolExpect?: EvalCase["toolExpect"];
   cliExpect?: CliValidationSpec;
   assistantExpect?: EvalCase["assistantExpect"];

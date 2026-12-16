@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { encodePathParam } from '$lib/apiPathParams'
 	import { run } from 'svelte/legacy'
 
 	import ScriptPicker from '$lib/components/ScriptPicker.svelte'
@@ -29,11 +30,11 @@
 			let webhook: string
 			switch (kind) {
 				case 'script':
-					webhook = `${apiBaseUrl('webhooks')}/api/w/${$workspaceStore}/jobs/run/p/${path}`
+					webhook = `${apiBaseUrl('webhooks')}/api/w/${encodePathParam('workspace', $workspaceStore ?? '')}/jobs/run/p/${path}`
 					redirectSuccess(webhook, token)
 					break
 				case 'flow':
-					webhook = `${apiBaseUrl('webhooks')}/api/w/${$workspaceStore}/jobs/run/f/${path}`
+					webhook = `${apiBaseUrl('webhooks')}/api/w/${encodePathParam('workspace', $workspaceStore ?? '')}/jobs/run/f/${path}`
 					redirectSuccess(webhook, token)
 					break
 				default:

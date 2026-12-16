@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO token\n            (token_hash, token_prefix, token, email, label, expiration, super_admin, owner, allowed_ips, admin, workspace_id)\n            VALUES ($1, $2, $3, $4, $5, $6, false, $7, $8::text[]::cidr[], true, $9)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Varchar",
+        "Varchar",
+        "Varchar",
+        "Varchar",
+        "Timestamptz",
+        "Varchar",
+        "TextArray",
+        "Varchar"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "27c12e93975e57ac6dfb8d4723b48b037a309bc494f80f448c811cb4c5a09d8e"
+}

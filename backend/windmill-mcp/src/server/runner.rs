@@ -4,7 +4,7 @@
 //! and delegates to a McpBackend for actual functionality.
 
 use crate::common::schema::extract_resource_types_from_schema;
-use crate::common::scope::parse_mcp_scopes;
+use crate::common::scope::{parse_mcp_scopes, McpLimit};
 use crate::common::transform::{
     assign_tool_names, extract_hub_version_id_from_hashed, extract_path_prefix_from_hashed,
     is_encoded_tool_name, parse_tool_prefix, reverse_transform, reverse_transform_key,
@@ -19,11 +19,12 @@ use crate::server::endpoints::{
     endpoint_tool_to_mcp_tool, endpoint_tool_to_mcp_tool_multi, list_workspaces_tool, EndpointTool,
 };
 use crate::server::list_changes::ListChanges;
+use crate::server::session::limit_refusal;
 use crate::server::tools::create_tool_from_item;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
-    Implementation, InitializeRequestParams, InitializeResult, ListPromptsResult,
+    DiscoverResult, Implementation, InitializeRequestParams, InitializeResult, ListPromptsResult,
     ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
     ProtocolVersion, ServerCapabilities, ServerInfo, SubscriptionFilter,
 };
@@ -526,6 +527,30 @@ fn find_matching_path<T: ToolableItem>(candidates: Vec<T>, request_name: &str) -
         .map(|item| item.get_full_path().to_string())
 }
 
+impl<B: McpBackend> Runner<B> {
+    /// The server info, with the instructions of a role limited to chosen scripts and flows
+    /// appended: those connections are the only ones it serves under a role's limit.
+    async fn info_for(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<ServerInfo, ErrorData> {
+        let mut info = self.get_info();
+        let McpContext { auth, mode, .. } = Self::extract_context(context)?;
+        if let McpMode::Single(workspace_id) = &mode {
+            if let Some(McpLimit::Runnables { instructions: Some(text), .. }) =
+                self.backend.mcp_limit(&auth, workspace_id).await?
+            {
+                let text = text.trim();
+                if !text.is_empty() {
+                    let own = info.instructions.take().unwrap_or_default();
+                    info.instructions = Some(format!("{own}\n\n{text}"));
+                }
+            }
+        }
+        Ok(info)
+    }
+}
+
 impl<B: McpBackend> ServerHandler for Runner<B> {
     fn get_info(&self) -> ServerInfo {
         // Not `Implementation::from_build_env()`: its `env!` expands inside rmcp, so it
@@ -566,7 +591,7 @@ impl<B: McpBackend> ServerHandler for Runner<B> {
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, ErrorData> {
         context.peer.set_peer_info(request.clone());
-        let mut info = self.get_info();
+        let mut info = self.info_for(&context).await?;
         if let Some(tools) = info.capabilities.tools.as_mut() {
             tools.list_changed = None;
         }
@@ -574,6 +599,16 @@ impl<B: McpBackend> ServerHandler for Runner<B> {
             info.protocol_version = request.protocol_version;
         }
         Ok(info)
+    }
+
+    async fn discover(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, ErrorData> {
+        Ok(DiscoverResult::from_server_info(
+            SUPPORTED_PROTOCOL_VERSIONS.to_vec(),
+            self.info_for(&context).await?,
+        ))
     }
 
     /// `None` for a request that asks for nothing this server sends, so the client is
@@ -647,6 +682,13 @@ impl<B: McpBackend> ServerHandler for Runner<B> {
         scope_config.no_endpoints |= no_endpoints;
 
         // v1 has no read-and-run access: such a token reads only.
+        // Multi-workspace mode lists before any workspace is named: a role's limit refuses there
+        // at call time.
+        if let McpMode::Single(workspace_id) = &mode {
+            if let Some(limit) = self.backend.mcp_limit(&auth, workspace_id).await? {
+                scope_config = scope_config.limited_by(&limit);
+            }
+        }
         let read_only = auth.read_only() || scope_config.read_run || scope_config.read_only;
 
         match mode {
@@ -675,6 +717,20 @@ impl<B: McpBackend> ServerHandler for Runner<B> {
         let mut scope_config =
             parse_mcp_scopes(scopes).map_err(|e| ErrorData::internal_error(e, None))?;
         scope_config.no_endpoints |= no_endpoints;
+        // Refused in the single-workspace arm, so the refusal is audited as any other.
+        let mut refused = None;
+        if let McpMode::Single(workspace_id) = &mode {
+            match self.backend.mcp_limit(&auth, workspace_id).await {
+                Ok(Some(limit)) => {
+                    if matches!(limit, McpLimit::Off | McpLimit::ReadOnly) {
+                        refused = Some(limit_refusal(workspace_id, &limit));
+                    }
+                    scope_config = scope_config.limited_by(&limit);
+                }
+                Ok(None) => {}
+                Err(e) => refused = Some(e),
+            }
+        }
         let read_only = auth.read_only() || scope_config.read_run || scope_config.read_only;
 
         let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
@@ -684,17 +740,21 @@ impl<B: McpBackend> ServerHandler for Runner<B> {
         // client for input, so the MRTR variants of `CallToolResponse` are never built.
         let result = match mode {
             McpMode::Single(workspace_id) => {
-                let result = self
-                    .call_tool_single(
-                        &auth,
-                        &workspace_id,
-                        &scope_config,
-                        read_only,
-                        request.name.clone(),
-                        args,
-                        &mcp_request,
-                    )
-                    .await;
+                let result = match refused {
+                    Some(e) => Err(e),
+                    None => {
+                        self.call_tool_single(
+                            &auth,
+                            &workspace_id,
+                            &scope_config,
+                            read_only,
+                            request.name.clone(),
+                            args,
+                            &mcp_request,
+                        )
+                        .await
+                    }
+                };
                 let refusal = result.as_ref().err().map(|e| e.message.as_ref());
                 self.backend
                     .after_tool_call(&auth, &workspace_id, &request.name, refusal)
@@ -791,6 +851,27 @@ impl<B: McpBackend> Runner<B> {
             .zip(names)
             .map(|((t, p), n)| (t, p, n))
             .collect())
+    }
+
+    /// What a sign-in bound to `workspace_id` lists where the caller's role offers scripts and
+    /// flows as tools, for the consent page to show; empty under any other role. `auth` is the
+    /// caller as a member of that workspace.
+    pub async fn role_runnable_tools(
+        &self,
+        auth: &B::Auth,
+        workspace_id: &str,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let Some(limit @ McpLimit::Runnables { .. }) =
+            self.backend.mcp_limit(auth, workspace_id).await?
+        else {
+            return Ok(ListToolsResult::default());
+        };
+        let scope_config = parse_mcp_scopes(&["mcp:all".to_string()])
+            .map_err(|e| ErrorData::internal_error(e, None))?
+            .limited_by(&limit);
+        let read_only = auth.read_only() || scope_config.read_run || scope_config.read_only;
+        self.list_tools_single(auth, workspace_id, &scope_config, read_only)
+            .await
     }
 
     /// List tools for a single, bound workspace (URL-path or token-bound).
@@ -1294,6 +1375,10 @@ impl<B: McpBackend> Runner<B> {
                 .resolve_workspace_auth(token, &workspace_id)
                 .await
                 .map_err(|e| ErrorData::internal_error(e.message, None))?;
+            // Endpoint tools, the only ones here, are never served under a role's limit.
+            if let Some(limit) = self.backend.mcp_limit(&resolved, &workspace_id).await? {
+                return Err(limit_refusal(&workspace_id, &limit));
+            }
             (workspace_id, resolved)
         } else {
             (String::new(), base_auth.clone())

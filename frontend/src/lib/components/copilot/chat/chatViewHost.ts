@@ -4,7 +4,7 @@ import type { AIWorkMode } from './workMode'
 import type { ReasoningProviderModel } from '../reasoningRegistry'
 import type { CopilotInfo } from '$lib/aiStore'
 import { getAiChatManager } from './aiChatManagerContext'
-import type { DisplayMessage, SecretSubmission, Tool } from './shared'
+import type { ApprovalAnswer, DisplayMessage, SecretSubmission, Tool } from './shared'
 import type { ContextElement } from './context'
 import type { AttachedBlob } from './blobUtils'
 import type { AttachedImage } from './imageUtils'
@@ -132,7 +132,13 @@ export interface ChatViewHost {
 	 * elsewhere. `saveSecret` rejects with the server's refusal, leaving the request open. */
 	saveSecret?: (toolId: string, submission: SecretSubmission) => Promise<void>
 	dismissSecret?: (toolId: string) => void
+	/** Only a host whose loop can call `approve_run` serves this; the card is inert elsewhere.
+	 * Undefined dismisses the card. */
+	answerApproval?: (toolId: string, answer: ApprovalAnswer | undefined) => void
 	handleToolConfirmation: (toolId: string, confirmed: boolean) => void
+	/** Confirms a card asking to reach an outside party, and allows that party for every chat
+	 * in the workspace. Hosts without per-workspace allowances leave it undefined. */
+	allowTargetInWorkspace?: (toolId: string, targetKeys: string[]) => void
 	handleScopeDecision: (toolId: string, decision: ScopeDecision) => void
 	/** A tool is waiting on a run form the user is filling in. Escape belongs to that form
 	 * then, not to the turn — see AIChatDisplay's window handler. */

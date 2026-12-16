@@ -25,7 +25,12 @@ function clearCredentialsFromStorage(): void {
 	}
 }
 
-export async function clearUser() {
+/**
+ * Returns the identity provider's sign-out URL when the session signed in through an SSO
+ * provider configured with one. Only an explicit sign-out should follow it: the provider may
+ * itself load /user/logout (front-channel logout), and a session expiry is not a sign-out.
+ */
+export async function clearUser(): Promise<string | undefined> {
 	try {
 		// Before clearStores: the cache is found by the email it clears.
 		await clearPersistedCache()
@@ -35,6 +40,10 @@ export async function clearUser() {
 		accountSetup.reset()
 		clearStores()
 		clearCredentialsFromStorage()
-		await UserService.logout()
+		const res = await UserService.logout()
+		if (typeof res === 'string' && /^https?:\/\//.test(res)) {
+			return res
+		}
 	} catch (error) {}
+	return undefined
 }

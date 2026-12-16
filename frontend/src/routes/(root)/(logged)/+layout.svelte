@@ -9,7 +9,10 @@
 
 <script lang="ts">
 	import { BROWSER } from 'esm-env'
+	import '$lib/deployWarnings'
+	import { isWorkspaceId } from '$lib/utils/workspaceId'
 	import { isMac, type Item } from '$lib/utils'
+	import { pageManifest } from '$lib/components/apps/installAsApp.svelte'
 
 	import {
 		AppService,
@@ -81,6 +84,7 @@
 		getFavoriteHref,
 		getFavoriteLabel
 	} from '$lib/components/sidebar/FavoriteMenu.svelte'
+	import { asAppIconRef } from '$lib/components/apps/appIcon'
 	import {
 		parseAccountSettingsHash,
 		parseSuperadminSettingsHash
@@ -154,12 +158,6 @@
 	import { persistedValue } from '$lib/persistedResource.svelte'
 	interface Props {
 		children?: import('svelte').Snippet
-	}
-
-	const remoteUrlParam = page.url.searchParams.get('remote_url')
-	if (remoteUrlParam) {
-		document.cookie = `remote_url=${remoteUrlParam}; path=/; secure; samesite=strict`
-		page.url.searchParams.delete('remote_url')
 	}
 
 	let { children }: Props = $props()
@@ -339,6 +337,9 @@
 	let darkMode = $derived(isDarkMode.val)
 
 	let onSessionsPage = $derived(page.url.pathname.startsWith('/sessions'))
+	// An app page links no manifest until its own is ready: Chromium keeps the manifest it was
+	// fetching at load even if the link changes meanwhile, so the console's would stick.
+	let onAppPage = $derived(/^\/apps(_raw)?\/get\//.test(page.url.pathname))
 	// A session's page points the bottom settings entry at the open session's own
 	// workspace. An unsent session hasn't committed one yet, so it falls back to
 	// the family root.
@@ -378,10 +379,17 @@
 		}
 	}
 
+	let warnedQueryWorkspace: string | undefined = undefined
 	function onQueryChange() {
 		let queryWorkspace = page.url.searchParams.get('workspace')
-		if (queryWorkspace) {
+		if (isWorkspaceId(queryWorkspace)) {
 			$workspaceStore = queryWorkspace
+		} else if (queryWorkspace && queryWorkspace !== warnedQueryWorkspace) {
+			warnedQueryWorkspace = queryWorkspace
+			sendUserToast(
+				`"${queryWorkspace}" in the link is not a workspace id, so the current workspace stays open`,
+				true
+			)
 		}
 
 		// Pages read the same rule (a page whose only control lives in the band has to carry it
@@ -395,7 +403,8 @@
 	// the effect that sets the user.
 	let optimisticPending = $state(
 		(() => {
-			const ws = page.url.searchParams.get('workspace') ?? $workspaceStore
+			const queryWorkspace = page.url.searchParams.get('workspace')
+			const ws = isWorkspaceId(queryWorkspace) ? queryWorkspace : $workspaceStore
 			return !$userStore && !!ws && !!optimisticUser(ws)
 		})()
 	)
@@ -817,7 +826,8 @@
 
 	// Home holds its Favorites and Recent shortcuts back until the favorites are in, so they are
 	// painted from the last answer as soon as the user is known: Home's first frame then has them,
-	// as the snapshot of it painted before boot (homeSnapshot.ts) does. Paths and summaries only.
+	// as the snapshot of it painted before boot (homeSnapshot.ts) does. Paths, summaries and app
+	// icons without their image data only.
 	const favoritesCache = persistedValue<typeof favoriteManager.current>('favorites', 1)
 	$effect(() => {
 		const workspace = $workspaceStore
@@ -831,8 +841,25 @@
 		})
 	})
 
-	async function loadFavorites() {
+	// Home reloads them on each visit, since a deploy elsewhere can change a starred app's icon or
+	// summary; a reload asked for while one is out for the same workspace joins it.
+	let favoritesLoading: { workspace: string; done: Promise<void> } | undefined
+	favoriteManager.reload = () => {
 		const workspace = $workspaceStore ?? ''
+		if (favoritesLoading?.workspace === workspace) return favoritesLoading.done
+		return loadFavorites()
+	}
+
+	function loadFavorites(): Promise<void> {
+		const workspace = $workspaceStore ?? ''
+		const done = loadFavoritesOnce(workspace).finally(() => {
+			if (favoritesLoading?.done === done) favoritesLoading = undefined
+		})
+		favoritesLoading = { workspace, done }
+		return done
+	}
+
+	async function loadFavoritesOnce(workspace: string) {
 		try {
 			await loadFavoritesFor(workspace)
 		} catch (e) {
@@ -881,7 +908,8 @@
 				label: f.summary || getFavoriteLabel(f.path, 'app'),
 				path: f.path,
 				href: getFavoriteHref(f.path, 'app'),
-				kind: 'app' as const
+				kind: 'app' as const,
+				icon: asAppIconRef(f.icon)
 			})),
 			...agents.map((a) => ({
 				label: a.description || getFavoriteLabel(a.path, 'agent'),
@@ -995,10 +1023,10 @@
 		!$workspaceStore && !!$devopsRole && isInstanceRoute(page.url.pathname)
 	)
 
-	async function loadDefaultScripts(workspace: string, user: UserExt | undefined) {
-		if (!user?.operator) {
-			$defaultScripts = await WorkspaceService.getDefaultScripts({ workspace })
-		}
+	// Loaded for every member: `operator` is set for any restricted role, including a developer
+	// that keeps `code` and still opens the script editor's language picker.
+	async function loadDefaultScripts(workspace: string) {
+		$defaultScripts = await WorkspaceService.getDefaultScripts({ workspace })
 	}
 	let timeout: number | undefined
 	async function onUserStore(u: UserExt | undefined) {
@@ -1251,7 +1279,7 @@
 		untrack(() => onUserStore($userStore))
 	})
 	$effect(() => {
-		$workspaceStore && $userStore && untrack(() => loadDefaultScripts($workspaceStore!, $userStore))
+		$workspaceStore && $userStore && untrack(() => loadDefaultScripts($workspaceStore!))
 	})
 	$effect(() => {
 		if (
@@ -1317,10 +1345,13 @@
 
 <!-- A manifest's start_url replaces the URL a home-screen shortcut was added from, so only the
 console links it: shared pages (public apps, public runs, shared sessions, approval links) live
-outside this layout, and their shortcut must reopen the URL that is their credential. -->
+outside this layout, and their shortcut must reopen the URL that is their credential. An app page
+links its own, which installs that app alone. -->
 <svelte:head>
-	<link rel="manifest" href="/manifest.webmanifest" />
-	<meta name="apple-mobile-web-app-title" content="Windmill" />
+	{#if pageManifest.href || !onAppPage}
+		<link rel="manifest" href={pageManifest.href ?? '/manifest.webmanifest'} />
+	{/if}
+	<meta name="apple-mobile-web-app-title" content={pageManifest.name ?? 'Windmill'} />
 </svelte:head>
 
 <!-- Runs lifted to the top of the workspace nav. Excluded from SidebarContent (via
@@ -1333,8 +1364,6 @@ outside this layout, and their shortcut must reopen the URL that is their creden
 		icon={Play}
 		disabled={!$roleCapabilities.visibility.runs}
 		isCollapsed={collapsed}
-		aiId="sidebar-menu-link-runs"
-		aiDescription="Button to navigate to runs"
 		onclick={(e) => {
 			if (isNewTabClick(e)) return
 			setTimeout(() => {
@@ -1440,8 +1469,6 @@ outside this layout, and their shortcut must reopen the URL that is their creden
 					hoverIcon={House}
 					hoverLabel="Home"
 					isCollapsed={collapsed}
-					aiId="sidebar-menu-link-home"
-					aiDescription="Button to navigate to home which contains all the user's scripts, flows and apps"
 				/>
 			</div>
 		</div>

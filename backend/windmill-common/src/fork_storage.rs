@@ -4,7 +4,9 @@
 //! `__wm_forks/<fork segment>/k` and reads `k` from the first of its own and its ancestors'
 //! locations that has it. Everything under `__wm_forks/` is reachable only through the areas of
 //! the workspace's own chain, which is also what DuckLake's fork namespaces live in: those keys
-//! arrive already prefixed and pass through unchanged.
+//! arrive already prefixed and pass through unchanged. Workspace volumes (`volumes/`) are written
+//! only by the volume code; a key under them is readable only through a mapping granted that
+//! one volume ([`ForkStorageKeys::with_volume_reads`]).
 
 use std::sync::Arc;
 
@@ -28,6 +30,8 @@ pub struct ForkStorageKeys {
     own_area: String,
     /// The fork areas of this workspace and its ancestors, readable as is.
     readable_areas: Vec<String>,
+    /// `volumes/<workspace>/<volume>`, readable (and listable) as is: volumes are not mapped.
+    volume_read_area: Option<String>,
 }
 
 /// A listing request translated to the physical storage.
@@ -36,8 +40,9 @@ pub struct ListMapping {
     pub physical_prefix: String,
     /// Stripped from each physical key to get the logical key returned to the caller.
     strip: String,
-    /// Logical keys under `__wm_forks/` are dropped: reached only by listing that area itself.
-    hide_fork_area: bool,
+    /// Logical keys under `__wm_forks/` or `volumes/` are dropped: each is reached only by
+    /// listing that area itself.
+    hide_reserved_areas: bool,
 }
 
 impl ListMapping {
@@ -45,8 +50,11 @@ impl ListMapping {
     /// be passed through untouched.
     pub fn rewrites(&self) -> bool {
         let fork_dir = format!("{FORK_DUCKLAKE_DATA_DIR}/");
+        let volumes_dir = format!("{VOLUMES_DIR}/");
         !self.strip.is_empty()
-            || (self.hide_fork_area && fork_dir.starts_with(&self.physical_prefix))
+            || (self.hide_reserved_areas
+                && (fork_dir.starts_with(&self.physical_prefix)
+                    || volumes_dir.starts_with(&self.physical_prefix)))
     }
 
     /// The physical form of a logical key of this listing, e.g. a start-after cursor.
@@ -57,18 +65,38 @@ impl ListMapping {
     /// The logical key for a listed physical key, or None when the caller must not see it.
     pub fn logical_key(&self, physical: &str) -> Option<String> {
         let logical = physical.strip_prefix(self.strip.as_str())?;
-        if self.hide_fork_area && in_fork_area(logical) {
+        if self.hide_reserved_areas && (in_fork_area(logical) || in_volume_area(logical)) {
             return None;
         }
         Some(logical.to_string())
     }
 }
 
+/// Top-level directory of workspace volume objects (`volumes/<workspace>/...`), written with the
+/// storage's own client by the volume routes and the worker, under the volumes' own permissions.
+pub const VOLUMES_DIR: &str = "volumes";
+
+fn in_dir(key: &str, dir: &str) -> bool {
+    key.strip_prefix(dir)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 fn in_fork_area(key: &str) -> bool {
-    key == FORK_DUCKLAKE_DATA_DIR
-        || key
-            .strip_prefix(FORK_DUCKLAKE_DATA_DIR)
-            .is_some_and(|rest| rest.starts_with('/'))
+    in_dir(key, FORK_DUCKLAKE_DATA_DIR)
+}
+
+fn in_volume_area(key: &str) -> bool {
+    in_dir(key, VOLUMES_DIR)
+}
+
+/// A volume's objects, its link manifest included, are restored into the jobs of everyone who
+/// may use it, so they follow the volume's permissions rather than the storage's.
+fn volume_refused(key: &str) -> Error {
+    Error::NotAuthorized(format!(
+        "`{key}` is in the workspace volumes area (`{VOLUMES_DIR}/`), which only volumes write: \
+         read a volume's files as a user of that volume through `{VOLUMES_DIR}/<workspace>/<volume>/`, \
+         and keep other objects outside `{VOLUMES_DIR}/`"
+    ))
 }
 
 fn fork_area(w_id: &str) -> String {
@@ -126,6 +154,20 @@ impl ForkStorageKeys {
             read_prefixes,
             own_area: fork_area(&own.w_id),
             readable_areas: chain.iter().map(|l| fork_area(&l.w_id)).collect(),
+            volume_read_area: None,
+        }
+    }
+
+    /// The same mapping, also reading `volumes/<w_id>/<volume>`. The caller must have checked
+    /// that the requester may use that volume.
+    pub fn with_volume_reads(&self, w_id: &str, volume: &str) -> Self {
+        Self { volume_read_area: Some(format!("{VOLUMES_DIR}/{w_id}/{volume}")), ..self.clone() }
+    }
+
+    fn volume_readable(&self, key: &str) -> Result<()> {
+        match &self.volume_read_area {
+            Some(area) if in_dir(key, area) => Ok(()),
+            _ => Err(volume_refused(key)),
         }
     }
 
@@ -143,6 +185,9 @@ impl ForkStorageKeys {
     /// The physical key a write (put, multipart, delete, copy destination) of `key` goes to.
     pub fn write_key(&self, key: &str) -> Result<String> {
         let key = reject_dot_segments(key)?;
+        if in_volume_area(key) {
+            return Err(volume_refused(key));
+        }
         if in_fork_area(key) {
             return if key.starts_with(&self.own_area) {
                 Ok(key.to_string())
@@ -156,6 +201,10 @@ impl ForkStorageKeys {
     /// The physical keys a read of `key` tries, in order, until one exists.
     pub fn read_keys(&self, key: &str) -> Result<Vec<String>> {
         let key = reject_dot_segments(key)?;
+        if in_volume_area(key) {
+            self.volume_readable(key)?;
+            return Ok(vec![key.to_string()]);
+        }
         if in_fork_area(key) {
             return if self.readable_areas.iter().any(|a| key.starts_with(a)) {
                 Ok(vec![key.to_string()])
@@ -174,20 +223,28 @@ impl ForkStorageKeys {
     /// not list its ancestors' keys.
     pub fn list(&self, prefix: &str) -> Result<ListMapping> {
         let prefix = reject_dot_segments(prefix)?;
-        if in_fork_area(prefix) {
+        let in_reserved_area = if in_volume_area(prefix) {
+            self.volume_readable(prefix)?;
+            true
+        } else if in_fork_area(prefix) {
             if !self.readable_areas.iter().any(|a| prefix.starts_with(a)) {
                 return Err(forbidden(prefix));
             }
+            true
+        } else {
+            false
+        };
+        if in_reserved_area {
             return Ok(ListMapping {
                 physical_prefix: prefix.to_string(),
                 strip: String::new(),
-                hide_fork_area: false,
+                hide_reserved_areas: false,
             });
         }
         Ok(ListMapping {
             physical_prefix: format!("{}{prefix}", self.write_prefix),
             strip: self.write_prefix.clone(),
-            hide_fork_area: true,
+            hide_reserved_areas: true,
         })
     }
 }
@@ -379,6 +436,52 @@ mod tests {
             keys.write_key("a..b/c.d").unwrap(),
             format!("{area}a..b/c.d")
         );
+    }
+
+    #[test]
+    fn volume_objects_are_read_only_through_a_granted_volume() {
+        let s = "S3Storage:u/a/s3";
+        for keys in [
+            ForkStorageKeys::from_chain(&[link("prod", s, false)]),
+            ForkStorageKeys::from_chain(&[link("wm-fork-a", s, true), link("prod", s, false)]),
+        ] {
+            for key in [
+                "volumes",
+                "volumes/prod/v/f",
+                "/volumes/prod/.meta/v/symlinks.json",
+            ] {
+                assert!(keys.write_key(key).is_err(), "{key}");
+                assert!(keys.read_keys(key).is_err(), "{key}");
+                assert!(keys.list(key).is_err(), "{key}");
+            }
+            assert!(keys.write_key("volumes_old/f").is_ok());
+            let granted = keys.with_volume_reads("prod", "v");
+            assert_eq!(
+                granted.read_keys("volumes/prod/v/f").unwrap(),
+                vec!["volumes/prod/v/f"]
+            );
+            assert_eq!(
+                granted.list("volumes/prod/v").unwrap().physical_prefix,
+                "volumes/prod/v"
+            );
+            assert!(granted.write_key("volumes/prod/v/f").is_err());
+            for other in [
+                "volumes/prod/v2/f",
+                "volumes/prod/.meta/v/symlinks.json",
+                "volumes/prod",
+            ] {
+                assert!(granted.read_keys(other).is_err(), "{other}");
+                assert!(granted.list(other).is_err(), "{other}");
+            }
+            let listing = keys.list("").unwrap();
+            assert!(listing.rewrites());
+            let own = listing.physical_key("");
+            assert_eq!(listing.logical_key(&format!("{own}volumes/prod/v/f")), None);
+            assert_eq!(listing.logical_key(&format!("{own}volumes")), None);
+            assert!(listing
+                .logical_key(&format!("{own}volumes_old/f"))
+                .is_some());
+        }
     }
 
     #[test]

@@ -12,14 +12,14 @@ doctest = false
 
 [features]
 default = []
-python = ["dep:windmill-parser-py-imports"]
+python = ["windmill-parse-helper/python"]
 private = []
 
 [dependencies]
 windmill-common = { workspace = true, default-features = false }
+windmill-api-auth.workspace = true
 windmill-queue.workspace = true
-windmill-parser-ts.workspace = true
-windmill-parser-py-imports = { workspace = true, optional = true }
+windmill-parse-helper.workspace = true
 sqlx.workspace = true
 serde.workspace = true
 serde_json.workspace = true

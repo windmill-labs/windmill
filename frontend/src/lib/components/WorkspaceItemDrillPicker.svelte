@@ -12,6 +12,7 @@ in a live editor) are still navigable.
 -->
 <script lang="ts">
 	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
+	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
 	import { untrack } from 'svelte'
 	import {
 		workspaceItemDisplayPath,
@@ -145,7 +146,13 @@ in a live editor) are still navigable.
 </script>
 
 {#snippet leafIcon(leaf: DrillLeaf<WorkspaceItem>)}
-	<RowIcon kind={leaf.data.kind} size={12} />
+	<ItemIcon
+		kind={leaf.data.kind}
+		path={leaf.data.path}
+		icon={leaf.data.icon}
+		workspace={effectiveWorkspace}
+		size={12}
+	/>
 {/snippet}
 
 {#snippet branchIcon(branch: DrillBranch<WorkspaceItem>)}

@@ -542,7 +542,7 @@
 					postgres_resource_path
 				}
 			})
-			window.open(operatingHref(`/scripts/add?id=${templateId}`))
+			window.open(operatingHref(`/scripts/add?id=${encodeURIComponent(templateId)}`))
 			loading = false
 		} catch (error) {
 			loading = false

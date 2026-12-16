@@ -49,6 +49,7 @@ pub async fn store_secret_value(
     plain_value: &str,
 ) -> Result<String> {
     let backend = get_secret_backend(db).await?;
+    backend.check_path(path)?;
 
     match backend.backend_name() {
         "database" => {
@@ -71,10 +72,7 @@ pub async fn store_secret_value(
         }
         // Read-only store: an empty value creates a reference to the key the path maps to, and
         // the value itself is managed in the store.
-        "http_store" if plain_value.is_empty() => {
-            backend.check_path(path)?;
-            Ok(format!("$http_store:{}", path))
-        }
+        "http_store" if plain_value.is_empty() => Ok(format!("$http_store:{}", path)),
         "http_store" => Err(Error::BadRequest(format!(
             "Secrets are read from an external HTTP secret store, which Windmill cannot write to. \
              Set the value of {path} in the store and save this secret with an empty value to \
@@ -202,6 +200,7 @@ pub(crate) async fn store_oauth_token_value(
 pub async fn delete_secret_from_backend(db: &DB, workspace_id: &str, path: &str) -> Result<()> {
     if is_vault_backend_configured(db).await? {
         let backend = get_secret_backend(db).await?;
+        backend.check_path(path)?;
         // Ignore NotFound errors during deletion (secret might not exist in Vault)
         match backend.delete_secret(workspace_id, path).await {
             Ok(()) => Ok(()),
@@ -287,6 +286,8 @@ pub async fn rename_vault_secret(
     }
 
     let backend = get_secret_backend(db).await?;
+    backend.check_path(old_path)?;
+    backend.check_path(new_path)?;
 
     let secret_value = match backend.get_secret(workspace_id, old_path).await {
         Ok(value) => value,

@@ -19,6 +19,7 @@ import type { ReasoningProviderModel } from '../copilot/reasoningRegistry'
 import { workspaceRootId } from './sessionScope.svelte'
 import { type DBSchema, type IDBPDatabase } from 'idb'
 import { userScopedDb } from '$lib/userScopedDb'
+import { isOpaqueOrigin } from '$lib/opaqueOrigin'
 import { emailOfScopedKey, scopedKeyFor } from '$lib/userScopedStorage'
 import { deleteItemsForSession } from '../copilot/chat/files/attachedFilesDB'
 import {
@@ -130,6 +131,10 @@ export type Session = {
 	// archived (not by the user). Lets reconciliation auto-unarchive the session
 	// when the workspace is unarchived, while leaving user-archived sessions be.
 	archivedByWorkspace?: boolean
+	// Listed in the sidebar's Pinned section, above every other group, whatever its age.
+	pinned?: boolean
+	// The sidebar row's icon, a key of SESSION_ICONS. An unknown key draws none.
+	icon?: string
 	// How many times the session moved to another workspace. The backup keeps it
 	// with the session's marker, so a restore that finds a copy in two workspaces
 	// (moved, the old copy not yet removed) takes the later one without a clock.
@@ -886,7 +891,10 @@ function retentionPending(email: string): string[] {
 }
 
 function webLocks(): LockManager | undefined {
-	return typeof navigator === 'undefined' ? undefined : (navigator as { locks?: LockManager }).locks
+	// The Locks API throws in a sandboxed app's frame, which keeps no sessions anyway.
+	return typeof navigator === 'undefined' || isOpaqueOrigin()
+		? undefined
+		: (navigator as { locks?: LockManager }).locks
 }
 
 // Held, shared, by every tab from before it reads the user's sessions until it stops using
@@ -1758,6 +1766,24 @@ export function setSessionArchived(id: string, archived: boolean) {
 		delete s.archivedByWorkspace
 	}
 	persistTouched(s)
+}
+
+// Pinning and picking an icon arrange the list rather than use the session, so neither is a
+// touch: a touch would move the session's activity date and with it its date group.
+export function setSessionPinned(id: string, pinned: boolean) {
+	const s = sessionState.sessions.find((x) => x.id === id)
+	if (!s || !!s.pinned === pinned) return
+	if (pinned) s.pinned = true
+	else delete s.pinned
+	void putSession(s)
+}
+
+export function setSessionIcon(id: string, icon: string | undefined) {
+	const s = sessionState.sessions.find((x) => x.id === id)
+	if (!s || s.icon === icon) return
+	if (icon) s.icon = icon
+	else delete s.icon
+	void putSession(s)
 }
 
 // A counter rather than a flag: an inner teardown finishing must not reopen the

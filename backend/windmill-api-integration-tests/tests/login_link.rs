@@ -163,6 +163,13 @@ async fn cloud_trial_offer_go_refuses_a_job_token(db: Pool<Postgres>) -> anyhow:
     .bind(job_id)
     .execute(&db)
     .await?;
+    sqlx::query(
+        "INSERT INTO v2_job_queue (id, workspace_id, scheduled_for, running)
+         VALUES ($1, 'test-workspace', now(), true)",
+    )
+    .bind(job_id)
+    .execute(&db)
+    .await?;
     let job_token = windmill_common::auth::create_token_for_owner(
         &db,
         "test-workspace",

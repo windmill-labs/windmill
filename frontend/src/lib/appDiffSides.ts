@@ -12,6 +12,8 @@ export function classicAppDraftParts(json: unknown): {
 	draftPath?: string
 	policy?: Record<string, unknown>
 	labels?: string[]
+	/** Absent in a draft that predates the icon; `null` in one that removes it. */
+	icon?: unknown
 } {
 	if (json === null || typeof json !== 'object' || Array.isArray(json)) {
 		return { value: json }
@@ -33,12 +35,13 @@ export function classicAppDraftParts(json: unknown): {
 			draftPath: (obj.draft_path as string | undefined) ?? inner.draftPath
 		}
 	}
-	const { parent_version: _pv, draft_path, summary, policy, labels, ...value } = obj
+	const { parent_version: _pv, draft_path, summary, policy, labels, icon, ...value } = obj
 	return {
 		value,
 		summary: summary as string | undefined,
 		draftPath: draft_path as string | undefined,
 		policy: policy as Record<string, unknown> | undefined,
-		labels: labels as string[] | undefined
+		labels: labels as string[] | undefined,
+		icon
 	}
 }

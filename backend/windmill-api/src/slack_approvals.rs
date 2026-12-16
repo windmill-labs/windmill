@@ -390,7 +390,7 @@ pub async fn slack_app_callback_handler(
 }
 
 pub async fn request_slack_approval(
-    _authed: ApiAuthed,
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, job_id)): Path<(String, Uuid)>,
     Query(approver): Query<QueryApprover>,
@@ -402,6 +402,8 @@ pub async fn request_slack_approval(
     Query(dynamic_enums_json): Query<QueryDynamicEnumJson>,
     Query(button_text): Query<QueryButtonText>,
 ) -> Result<StatusCode, Error> {
+    crate::jobs::require_resume_mint_authority(&db, &w_id, &authed, job_id).await?;
+
     let slack_resource_path = slack_resource_path.slack_resource_path;
     let channel_id = channel_id.channel_id;
     let flow_step_id = flow_step_id.flow_step_id;

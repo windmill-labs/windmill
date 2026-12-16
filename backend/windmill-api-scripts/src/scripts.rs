@@ -82,7 +82,6 @@ use windmill_common::{
     HUB_BASE_URL,
 };
 use windmill_git_sync::{handle_deployment_metadata, DeployedObject};
-use windmill_parser_ts::remove_pinned_imports;
 use windmill_queue::{
     schedule::push_scheduled_job, PushIsolationLevel, WMDEBUG_FORCE_NO_LEGACY_DEBOUNCING_COMPAT,
 };
@@ -124,9 +123,9 @@ pub fn workspaced_service() -> Router {
         .route("/delete/p/{*path}", post(delete_script_by_path))
         .route("/delete_bulk", delete(delete_scripts_bulk))
         // By hash, a script is read without the folder/path ACL that `/get/p` and `/raw/p`
-        // apply (`get/h` only does with `?authed=true`), and `raw/h` also skips the token-scope
-        // check. Ideally these would be authorized too, but the hash acts as the secret: a member
-        // reaching one (e.g. via a flow they can read) is by design, not a vulnerability.
+        // apply (`get/h` only does with `?authed=true`); both still enforce the token's
+        // `scripts:read:<path>` scope. Ideally the ACL would apply too, but the hash acts as the
+        // secret: a member reaching one (e.g. via a flow they can read) is by design.
         .route("/get/h/{hash}", get(get_script_by_hash))
         .route("/raw/h/{hash}", get(raw_script_by_hash))
         .route("/deployment_status/h/{hash}", get(get_deployment_status))
@@ -154,7 +153,13 @@ pub fn workspaced_service() -> Router {
         .route("/ci_test_results_batch", post(get_ci_test_results_batch))
         .route("/trigger_ci_tests_batch", post(trigger_ci_tests_batch))
         // Save-time schema-contract check (pipelines gap #2b)
-        .route("/check_schema_contracts", post(check_schema_contracts))
+        .route(
+            "/check_schema_contracts",
+            post(check_schema_contracts).layer(axum::extract::DefaultBodyLimit::max(
+                // The code, JSON-escaped, next to a path and a language.
+                windmill_parser::max_parsed_source_bytes().saturating_mul(2) + 64 * 1024,
+            )),
+        )
 }
 
 #[derive(Serialize, FromRow)]
@@ -344,7 +349,7 @@ async fn list_scripts(
     if lq.with_deployment_msg.unwrap_or(false) {
         sqlb.join("deployment_metadata dm")
             .left()
-            .on("dm.script_hash = o.hash")
+            .on("dm.script_hash = o.hash AND dm.workspace_id = o.workspace_id")
             .fields(&["dm.deployment_msg"]);
     }
 
@@ -495,6 +500,7 @@ struct TopHubScriptsQuery {
     limit: Option<i64>,
     app: Option<String>,
     kind: Option<String>,
+    allowed: Option<String>,
 }
 
 async fn get_top_hub_scripts(
@@ -510,6 +516,9 @@ async fn get_top_hub_scripts(
     }
     if let Some(query_kind) = query.kind {
         query_params.push(("kind", query_kind.to_string().clone()));
+    }
+    if let Some(allowed) = query.allowed {
+        query_params.push(("allowed", allowed));
     }
 
     let (status_code, headers, response) = query_elems_from_hub(
@@ -551,6 +560,30 @@ fn reregister_moved_native_triggers(
     let _ = (db, authed, w_id, moved);
 }
 
+/// Carries what a deploy saved without, one header per warning, so the body stays the bare
+/// hash every client already parses. Percent-encoded (as `decodeURIComponent` reads it)
+/// because a path may hold non-ASCII letters, which a header value cannot; `,` is encoded too
+/// so a client reading the joined header can split it on ", ".
+const DEPLOY_WARNING_HEADER: &str = "x-windmill-warning";
+
+fn deploy_response(hash: String, warnings: &[String]) -> (StatusCode, http::HeaderMap, String) {
+    let mut headers = http::HeaderMap::new();
+    for w in warnings {
+        let mut enc = String::with_capacity(w.len());
+        for b in w.bytes() {
+            if (0x20..0x7f).contains(&b) && b != b'%' && b != b',' {
+                enc.push(b as char);
+            } else {
+                enc.push_str(&format!("%{b:02X}"));
+            }
+        }
+        if let Ok(v) = http::HeaderValue::from_str(&enc) {
+            headers.append(DEPLOY_WARNING_HEADER, v);
+        }
+    }
+    (StatusCode::CREATED, headers, hash)
+}
+
 async fn create_snapshot_script(
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
@@ -559,13 +592,14 @@ async fn create_snapshot_script(
     Path(w_id): Path<String>,
     Query(query): Query<CreateScriptQuery>,
     mut multipart: Multipart,
-) -> Result<(StatusCode, String)> {
+) -> Result<(StatusCode, http::HeaderMap, String)> {
     // TODO: Check for debouncing here as well.
     let mut script_hash = None;
     let mut tx = None;
     let mut uploaded = false;
     let mut handle_deployment_metadata = None;
     let mut moved_native_triggers = Vec::new();
+    let mut ci_test_warnings = Vec::new();
     let mut deployed_path = None;
     let mut deployed_perpetual = false;
     while let Some(field) = multipart.next_field().await.unwrap() {
@@ -577,7 +611,7 @@ async fn create_snapshot_script(
             let use_esm = ns.codebase.as_ref().is_some_and(|x| x.contains(".esm"));
             deployed_path = Some(ns.path.clone());
             deployed_perpetual = ns.restart_unless_cancelled == Some(true);
-            let (new_hash, ntx, hdm, moved) = create_script_internal(
+            let (new_hash, ntx, hdm, moved, warnings) = create_script_internal(
                 ns,
                 w_id.clone(),
                 authed.clone(),
@@ -600,6 +634,7 @@ async fn create_snapshot_script(
             tx = Some(ntx);
             handle_deployment_metadata = hdm;
             moved_native_triggers = moved;
+            ci_test_warnings = warnings;
         }
         if name == "file" {
             let hash = script_hash.as_ref().ok_or_else(|| {
@@ -650,7 +685,7 @@ async fn create_snapshot_script(
         }
         hdm.handle(&db).await?;
     }
-    return Ok((StatusCode::CREATED, format!("{}", script_hash.unwrap())));
+    return Ok(deploy_response(script_hash.unwrap(), &ci_test_warnings));
 }
 
 async fn list_paths_from_workspace_runnable(
@@ -659,14 +694,26 @@ async fn list_paths_from_workspace_runnable(
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<Vec<String>> {
     let mut tx = user_db.begin(&authed).await?;
-    let runnables = sqlx::query_scalar!(
-        r#"SELECT importer_path FROM dependency_map 
-            WHERE workspace_id = $1 AND imported_path = $2"#,
-        w_id,
-        path.to_path(),
+    let script_allowed = build_scope_path_predicate(&authed, "scripts", "read");
+    let flow_allowed = build_scope_path_predicate(&authed, "flows", "read");
+    let app_allowed = build_scope_path_predicate(&authed, "apps", "read");
+    let runnables = sqlx::query_as::<_, (String, String)>(
+        "SELECT importer_path, importer_kind::text FROM dependency_map
+            WHERE workspace_id = $1 AND imported_path = $2",
     )
+    .bind(&w_id)
+    .bind(path.to_path())
     .fetch_all(&mut *tx)
-    .await?;
+    .await?
+    .into_iter()
+    .filter(|(p, kind)| match kind.as_str() {
+        "script" => script_allowed(p),
+        "flow" => flow_allowed(p),
+        "app" => app_allowed(p),
+        _ => false,
+    })
+    .map(|(p, _)| p)
+    .collect::<Vec<_>>();
     tx.commit().await?;
     Ok(Json(runnables))
 }
@@ -692,7 +739,7 @@ async fn create_script(
     Path(w_id): Path<String>,
     Query(query): Query<CreateScriptQuery>,
     Json(ns): Json<NewScript>,
-) -> Result<(StatusCode, String)> {
+) -> Result<(StatusCode, http::HeaderMap, String)> {
     deploy_script(
         authed,
         user_db,
@@ -722,7 +769,7 @@ async fn update_script(
     Path((w_id, path)): Path<(String, StripPath)>,
     Query(query): Query<CreateScriptQuery>,
     Json(mut ns): Json<NewScript>,
-) -> Result<(StatusCode, String)> {
+) -> Result<(StatusCode, http::HeaderMap, String)> {
     let path = path.to_path();
     // Superseding the version at this path is a write to it, checked before anything
     // reads the row so a path outside the token's scope answers the same whether or
@@ -759,7 +806,7 @@ async fn deploy_script(
     skip_ci_tests: bool,
     ns: NewScript,
     supersede_head_at: Option<String>,
-) -> Result<(StatusCode, String)> {
+) -> Result<(StatusCode, http::HeaderMap, String)> {
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
@@ -775,10 +822,9 @@ async fn deploy_script(
     // Only a perpetual deploy can have runs to move, so every other one skips the lookups that
     // would find that out.
     let perpetual = ns.restart_unless_cancelled == Some(true);
-    let email = authed.email.clone();
     let username = authed.username.clone();
     let authed_for_triggers = authed.clone();
-    let (hash, tx, hdm, moved_native_triggers) = create_script_internal(
+    let (hash, tx, hdm, moved_native_triggers, ci_test_warnings) = create_script_internal(
         ns,
         w_id.clone(),
         authed,
@@ -821,8 +867,6 @@ async fn deploy_script(
                     &w_id,
                     &script_path,
                     "script",
-                    &email,
-                    &username,
                 )
                 .await
                 {
@@ -831,7 +875,7 @@ async fn deploy_script(
             });
         }
     }
-    Ok((StatusCode::CREATED, format!("{}", hash)))
+    Ok(deploy_response(hash.to_string(), &ci_test_warnings))
 }
 
 /// Drop the path -> hash entries a just-committed deploy made stale, so this process resolves the
@@ -1059,7 +1103,13 @@ async fn is_noop_deploy_against_parent(
     // previous version's or none at all. Comparing what they sent makes every
     // unchanged push differ.
     let dbt_schema = matches!(language, ScriptLang::Dbt)
-        .then(|| windmill_parser_yaml::dbt_arg_schema(content).ok())
+        .then(|| {
+            windmill_parse_helper::dbt_arg_schema_blocking(
+                &windmill_parse_helper::ParseCtx::NONE,
+                content,
+            )
+            .ok()
+        })
         .flatten()
         .and_then(|v| serde_json::value::to_raw_value(&v).ok())
         .map(|v| Schema(sqlx::types::Json(v)));
@@ -1267,15 +1317,56 @@ async fn validate_dbt_relation(
         })
 }
 
+/// The signature parsers, here and on workers, refuse code over this size.
+fn check_source_size(content: &str) -> Result<()> {
+    let max_source_bytes = windmill_parser::max_parsed_source_bytes();
+    if content.len() > max_source_bytes {
+        return Err(Error::BadRequest(format!(
+            "the script's code is {} bytes, over the limit of {max_source_bytes} bytes (raise it \
+             with the PARSER_MAX_SOURCE_BYTES environment variable on servers and workers)",
+            content.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Runs a signature parser over a script's code on a parser thread, refusing code no parser
+/// takes and turning a panic in the parser into a 400 for this request alone.
+fn guard_parser<T: Send>(content: &str, parse: impl FnOnce() -> T + Send) -> Result<T> {
+    windmill_parser::with_parser_stack(content, || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(parse)).map_err(|payload| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_default()
+        })
+    })
+    .and_then(|r| r)
+    .map_err(|e| Error::BadRequest(format!("cannot parse the script's signature: {e}")))
+}
+
+/// Turns a parse that was stopped (over a limit, or its process died) into a 400 for this
+/// request, and leaves the parser's own verdict on the source to the caller.
+fn refuse_stopped<T>(r: anyhow::Result<T>) -> Result<anyhow::Result<T>> {
+    match r {
+        Err(e) if windmill_parse_helper::is_stopped(&e) => Err(Error::BadRequest(format!(
+            "cannot parse the script's signature: {e}"
+        ))),
+        r => Ok(r),
+    }
+}
+
 /// The schema the editor would have derived from `content`, for a deploy that sends
 /// none (MCP, a bare API call). `None` for a language whose parser this build lacks,
-/// or code that does not parse.
+/// or code that does not parse; an error for code no parser takes or that the parser
+/// fails on.
 pub fn infer_main_schema(
     language: &ScriptLang,
     kind: Option<&ScriptKind>,
     content: &str,
     previous: Option<&serde_json::Value>,
-) -> Option<Schema> {
+) -> Result<Option<Schema>> {
     let entrypoint =
         matches!(kind, Some(ScriptKind::Preprocessor)).then(|| "preprocessor".to_string());
     // The database a SQL script runs against is an argument unless the code names
@@ -1295,53 +1386,67 @@ pub fn infer_main_schema(
             sig
         })
     };
-    let sig = match language {
-        ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => {
-            windmill_parser_ts::parse_deno_signature(content, false, false, entrypoint)
-        }
+    let ctx = windmill_parse_helper::ParseCtx::NONE;
+    let isolated = match language {
+        ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => Some(
+            windmill_parse_helper::ts_signature_blocking(&ctx, content, false, false, entrypoint),
+        ),
         #[cfg(feature = "python")]
-        ScriptLang::Python3 => {
-            windmill_parser_py::parse_python_signature(content, entrypoint, false)
-        }
-        ScriptLang::Go => windmill_parser_go::parse_go_sig(content),
-        ScriptLang::Bash => windmill_parser_bash::parse_bash_sig(content),
-        ScriptLang::Powershell => windmill_parser_bash::parse_powershell_sig(content),
-        ScriptLang::Postgresql => {
-            with_db(windmill_parser_sql::parse_pgsql_sig(content), "postgresql")
-        }
-        ScriptLang::Mysql => with_db(windmill_parser_sql::parse_mysql_sig(content), "mysql"),
-        ScriptLang::Bigquery => {
-            with_db(windmill_parser_sql::parse_bigquery_sig(content), "bigquery")
-        }
-        ScriptLang::Snowflake => with_db(
-            windmill_parser_sql::parse_snowflake_sig(content),
-            "snowflake",
-        ),
-        ScriptLang::Mssql => with_db(
-            windmill_parser_sql::parse_mssql_sig(content),
-            "ms_sql_server",
-        ),
-        ScriptLang::OracleDB => {
-            with_db(windmill_parser_sql::parse_oracledb_sig(content), "oracledb")
-        }
-        ScriptLang::DuckDb => windmill_parser_sql::parse_duckdb_sig(content),
-        ScriptLang::Graphql => {
-            windmill_parser_graphql::parse_graphql_sig(content).map(|mut sig| {
-                sig.args.insert(
-                    0,
-                    windmill_parser::Arg {
-                        name: "api".to_string(),
-                        typ: windmill_parser::Typ::Resource("graphql".to_string()),
-                        ..Default::default()
-                    },
-                );
-                sig
-            })
-        }
-        ScriptLang::Ansible => windmill_parser_yaml::parse_ansible_sig(content),
-        _ => return None,
+        ScriptLang::Python3 => Some(windmill_parse_helper::py_signature_blocking(
+            &ctx, content, entrypoint, false,
+        )),
+        ScriptLang::Go => Some(windmill_parse_helper::go_signature_blocking(&ctx, content)),
+        ScriptLang::Ansible => Some(windmill_parse_helper::ansible_signature_blocking(
+            &ctx, content,
+        )),
+        _ => None,
     };
-    match sig {
+    let sig = match isolated {
+        Some(sig) => Some(refuse_stopped(sig)?),
+        None => guard_parser(content, || {
+        Some(match language {
+            ScriptLang::Bash => windmill_parser_bash::parse_bash_sig(content),
+            ScriptLang::Powershell => windmill_parser_bash::parse_powershell_sig(content),
+            ScriptLang::Postgresql => {
+                with_db(windmill_parser_sql::parse_pgsql_sig(content), "postgresql")
+            }
+            ScriptLang::Mysql => with_db(windmill_parser_sql::parse_mysql_sig(content), "mysql"),
+            ScriptLang::Bigquery => {
+                with_db(windmill_parser_sql::parse_bigquery_sig(content), "bigquery")
+            }
+            ScriptLang::Snowflake => with_db(
+                windmill_parser_sql::parse_snowflake_sig(content),
+                "snowflake",
+            ),
+            ScriptLang::Mssql => with_db(
+                windmill_parser_sql::parse_mssql_sig(content),
+                "ms_sql_server",
+            ),
+            ScriptLang::OracleDB => {
+                with_db(windmill_parser_sql::parse_oracledb_sig(content), "oracledb")
+            }
+            ScriptLang::DuckDb => windmill_parser_sql::parse_duckdb_sig(content),
+            ScriptLang::Graphql => {
+                windmill_parser_graphql::parse_graphql_sig(content).map(|mut sig| {
+                    sig.args.insert(
+                        0,
+                        windmill_parser::Arg {
+                            name: "api".to_string(),
+                            typ: windmill_parser::Typ::Resource("graphql".to_string()),
+                            ..Default::default()
+                        },
+                    );
+                    sig
+                })
+            }
+            _ => return None,
+        })
+    })?,
+    };
+    let Some(sig) = sig else {
+        return Ok(None);
+    };
+    Ok(match sig {
         Ok(sig) => serde_json::value::to_raw_value(&windmill_parser::json_schema::main_arg_schema(
             &sig,
             previous,
@@ -1359,7 +1464,7 @@ pub fn infer_main_schema(
             );
             None
         }
-    }
+    })
 }
 
 async fn create_script_internal<'c>(
@@ -1379,9 +1484,57 @@ async fn create_script_internal<'c>(
     Transaction<'c, Postgres>,
     Option<PostCommitDeploy>,
     Vec<MovedNativeTrigger>,
+    Vec<String>,
 )> {
     windmill_common::workspaces::check_role_can_code(&db, &w_id, &authed, "create scripts").await?;
     check_scopes(&authed, || format!("scripts:write:{}", ns.path))?;
+    check_source_size(&ns.content)?;
+    if ns.language == ScriptLang::Deno {
+        windmill_common::worker::check_deno_enabled(&w_id)?;
+    }
+    if ns.language == ScriptLang::Ansible {
+        windmill_common::worker::check_ansible_enabled()?;
+    }
+    if !authed.is_admin {
+        let mut paths = vec![ns.path.clone()];
+        paths.extend(supersede_head_at.clone());
+        if let Some(parent) = &ns.parent_hash {
+            paths.extend(
+                sqlx::query_scalar!(
+                    "SELECT path FROM script WHERE hash = $1 AND workspace_id = $2",
+                    parent.0,
+                    &w_id
+                )
+                .fetch_optional(&db)
+                .await?,
+            );
+        }
+        // The process of a dedicated script starts with a workspace admin token.
+        let runs_dedicated = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM (
+                SELECT DISTINCT ON (path) dedicated_worker FROM script
+                WHERE workspace_id = $1 AND path = ANY($2) AND archived = false
+                ORDER BY path, created_at DESC
+            ) s WHERE s.dedicated_worker IS TRUE) AS "e!""#,
+            &w_id,
+            &paths
+        )
+        .fetch_one(&db)
+        .await?;
+        let reason = if ns.dedicated_worker == Some(true) {
+            "it would run on dedicated workers"
+        } else if runs_dedicated {
+            "it runs on dedicated workers"
+        } else {
+            ""
+        };
+        if !reason.is_empty() {
+            return Err(Error::PermissionDenied(format!(
+                "only workspace admins can deploy {}: {reason}. Ask a workspace admin to deploy it.",
+                ns.path
+            )));
+        }
+    }
 
     // Normalize positive-only settings so a `<= 0` value (e.g. a CLI-pushed `0`) persists as
     // disabled rather than as a zero-slot concurrency cap or a 0-second timeout. Deserialization
@@ -1669,7 +1822,7 @@ async fn create_script_internal<'c>(
             ns.kind.as_ref(),
             &ns.content,
             previous.as_ref(),
-        )
+        )?
         .or_else(|| {
             previous
                 .and_then(|p| serde_json::value::to_raw_value(&p).ok())
@@ -1745,8 +1898,8 @@ async fn create_script_internal<'c>(
             if let Some(clashing_hash) = clashing_hash_o {
                 // Named only when the caller could already read it. The probe above has to be
                 // unscoped to be correct, but a hash alone reads a script's content back
-                // through `raw/h/{hash}`, which authorizes nothing per script — so echoing one
-                // the caller cannot see hands them a way to fetch it.
+                // through `raw/h/{hash}`, which applies no folder/path ACL, so echoing one the
+                // caller cannot see hands them a way to fetch it.
                 let visible_to_caller = sqlx::query_scalar!(
                     "SELECT 1 FROM script WHERE hash = $1 AND workspace_id = $2",
                     clashing_hash,
@@ -1801,7 +1954,7 @@ async fn create_script_internal<'c>(
                 if let Some(lock) = ps.lock.as_deref() {
                     record_lock_hashes(&mut tx, &w_id, &lock_hash_entry(&ns.path, lock)).await?;
                 }
-                return Ok((p_hash.clone(), tx, None, Vec::new()));
+                return Ok((p_hash.clone(), tx, None, Vec::new(), Vec::new()));
             }
 
             if ps.path != ns.path {
@@ -1812,6 +1965,10 @@ async fn create_script_internal<'c>(
                 // and re-registering them under that token's identity.
                 check_scopes(&authed, || format!("scripts:write:{}", ps.path))?;
                 require_owner_of_path(&authed, &ps.path)?;
+                windmill_api_auth::require_rename_destination_writer(
+                    &authed, &ns.path, &w_id, &mut *tx,
+                )
+                .await?;
             }
 
             let ph = {
@@ -1867,6 +2024,9 @@ async fn create_script_internal<'c>(
     // script's manifest graph. Honouring a supplied one would skip it, leaving
     // the script with no graph — including on the UI paths that round-trip an
     // existing lock, like rename and unarchive.
+    if let Some(modules) = ns.modules.as_ref() {
+        windmill_common::scripts::check_module_paths(Some(ns.language), modules)?;
+    }
     if matches!(ns.language, ScriptLang::Dbt) {
         ns.lock = None;
         // A codebase is a bundle of JS/TS sources; a dbt script's project is
@@ -1940,7 +2100,11 @@ async fn create_script_internal<'c>(
     // `windmill-parser-wasm`, whose published package has no dbt arm, so they
     // send whatever the previous version had (nothing, for a new script).
     if matches!(lang, ScriptLang::Dbt) {
-        match windmill_parser_yaml::dbt_arg_schema(&ns.content) {
+        let parse = windmill_parse_helper::dbt_arg_schema(
+            &windmill_parse_helper::ParseCtx::new(&w_id, &ns.path),
+            &ns.content,
+        );
+        match parse.await {
             Ok(schema) => {
                 ns.schema = serde_json::value::to_raw_value(&schema)
                     .ok()
@@ -1959,7 +2123,14 @@ async fn create_script_internal<'c>(
     } else {
         match lang {
             ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => {
-                let args = windmill_parser_ts::parse_deno_signature(&ns.content, true, true, None);
+                let parse = windmill_parse_helper::ts_signature(
+                    &windmill_parse_helper::ParseCtx::new(&w_id, &ns.path),
+                    &ns.content,
+                    true,
+                    true,
+                    None,
+                );
+                let args = refuse_stopped(parse.await)?;
                 match args {
                     Ok(args) => (
                         ns.auto_kind.clone().or(args.auto_kind),
@@ -1977,7 +2148,13 @@ async fn create_script_internal<'c>(
             }
             #[cfg(feature = "python")]
             ScriptLang::Python3 => {
-                let args = windmill_parser_py::parse_python_signature(&ns.content, None, true);
+                let parse = windmill_parse_helper::py_signature(
+                    &windmill_parse_helper::ParseCtx::new(&w_id, &ns.path),
+                    &ns.content,
+                    None,
+                    true,
+                );
+                let args = refuse_stopped(parse.await)?;
                 match args {
                     Ok(args) => (
                         ns.auto_kind.clone().or(args.auto_kind),
@@ -2013,13 +2190,43 @@ async fn create_script_internal<'c>(
         auto_kind
     };
 
-    let ci_test_refs =
+    let mut ci_test_refs =
         windmill_common::schema::parse_ci_test_annotation(&ns.content, &lang.as_comment_lit());
+    // A reference the deployer cannot write is not stored, and the deploy answers with a warning
+    // naming it, so the script still saves but the dropped target is never silent. Runs are
+    // checked again against the identity they run as.
+    let mut ci_test_warnings = Vec::new();
+    if let Some(refs) = ci_test_refs.take() {
+        let mut kept = Vec::with_capacity(refs.len());
+        for item in refs {
+            if windmill_dep_map::ci_tests::can_name_ci_test_target(
+                &authed, &db, &w_id, &item.kind, &item.path,
+            )
+            .await?
+            {
+                kept.push(item);
+            } else {
+                ci_test_warnings.push(format!(
+                    "The test reference {}/{} was not saved: {} cannot write it. A CI test can \
+                     only name items its deployer can write, and a wildcard within one user or \
+                     folder, as in f/<folder>/**, only one they can write.",
+                    item.kind, item.path, authed.username
+                ));
+            }
+        }
+        ci_test_refs = Some(kept);
+    }
+    for w in &ci_test_warnings {
+        tracing::warn!(workspace_id = %w_id, script_path = %ns.path, "{w}");
+    }
     // `pipeline` wins over `test` and any client-supplied auto_kind. The
     // bare `// pipeline` marker is the opt-in signal for pipeline
     // membership; parsed writes tell us what is produced (we don't record
     // them in auto_kind itself).
     let pipeline_annotations = parse_pipeline_annotations(&ns.content).for_script(&ns.path);
+    if let Some(partition) = &pipeline_annotations.partition {
+        partition.validate().map_err(Error::BadRequest)?;
+    }
     // `// materialize` names what this script produces. Two target kinds, and the
     // runtime behind each is what constrains the annotation:
     //   • `ducklake://<name>/<table>` — the DuckDB executor generates the write
@@ -3190,7 +3397,13 @@ async fn create_script_internal<'c>(
                         parent_path: None,
                     },
                 });
-        Ok((hash, new_tx, vacated, moved_native_triggers))
+        Ok((
+            hash,
+            new_tx,
+            vacated,
+            moved_native_triggers,
+            ci_test_warnings,
+        ))
     } else {
         if codebase.is_none() {
             let db2 = db.clone();
@@ -3315,6 +3528,7 @@ async fn create_script_internal<'c>(
                 renamed_from: p_path_opt,
             }),
             moved_native_triggers,
+            ci_test_warnings,
         ))
     }
 }
@@ -3473,7 +3687,7 @@ async fn get_script_history(
     let mut tx = user_db.begin(&authed).await?;
     let query_result = sqlx::query!(
         "SELECT s.hash as hash, dm.deployment_msg as deployment_msg, s.created_at as created_at, s.created_by as created_by
-        FROM script s LEFT JOIN deployment_metadata dm ON s.hash = dm.script_hash
+        FROM script s LEFT JOIN deployment_metadata dm ON s.hash = dm.script_hash AND dm.workspace_id = s.workspace_id
         WHERE s.workspace_id = $1 AND s.path = $2
         ORDER by s.created_at DESC
         LIMIT $3 OFFSET $4",
@@ -3508,7 +3722,7 @@ async fn get_latest_version(
     let mut tx = user_db.begin(&authed).await?;
     let row_o = sqlx::query!(
         "SELECT s.hash as hash, dm.deployment_msg as deployment_msg, s.created_at as created_at, s.created_by as created_by
-        FROM script s LEFT JOIN deployment_metadata dm ON s.hash = dm.script_hash
+        FROM script s LEFT JOIN deployment_metadata dm ON s.hash = dm.script_hash AND dm.workspace_id = s.workspace_id
         WHERE s.workspace_id = $1 AND s.path = $2
         ORDER by s.created_at DESC LIMIT 1",
         w_id,
@@ -3541,6 +3755,22 @@ async fn update_script_history(
     check_scopes(&authed, || format!("scripts:write:{}", script_path))?;
 
     let mut tx = user_db.begin(&authed).await?;
+    // `FOR UPDATE` makes row-level security apply the script's update policies, so only a
+    // caller who can edit the script can change its history.
+    let found = sqlx::query_scalar!(
+        "SELECT 1 FROM script WHERE workspace_id = $1 AND hash = $2 AND path = $3 FOR UPDATE",
+        &w_id,
+        script_hash.0,
+        script_path,
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if found.is_none() {
+        return Err(Error::NotFound(format!(
+            "Script {script_path} with hash {script_hash} not found"
+        )));
+    }
+
     sqlx::query!(
         "INSERT INTO deployment_metadata (workspace_id, path, script_hash, deployment_msg) VALUES ($1, $2, $3, $4) ON CONFLICT (workspace_id, script_hash) WHERE script_hash IS NOT NULL
          DO UPDATE SET deployment_msg = EXCLUDED.deployment_msg",
@@ -3562,12 +3792,16 @@ async fn list_paths(
 ) -> JsonResult<Vec<String>> {
     let mut tx = user_db.begin(&authed).await?;
 
+    let allowed = build_scope_path_predicate(&authed, "scripts", "read");
     let scripts = sqlx::query_scalar!(
         "SELECT distinct(path) FROM script WHERE  workspace_id = $1",
         w_id
     )
     .fetch_all(&mut *tx)
-    .await?;
+    .await?
+    .into_iter()
+    .filter(|p| allowed(p))
+    .collect::<Vec<_>>();
     tx.commit().await?;
 
     Ok(Json(scripts))
@@ -3833,9 +4067,10 @@ async fn raw_script_by_path_internal(
         && !path.ends_with(".ts")
         && !path.ends_with(".go")
         && !path.ends_with(".sh")
+        && !path.ends_with(".r")
     {
         return Err(Error::BadRequest(format!(
-            "Path must ends with a .py, .ts, .go. or .sh extension: {}",
+            "Path must ends with a .py, .ts, .go, .sh or .r extension: {}",
             path
         )));
     }
@@ -3845,7 +4080,8 @@ async fn raw_script_by_path_internal(
         .trim_end_matches(".deno.ts")
         .trim_end_matches(".ts")
         .trim_end_matches(".go")
-        .trim_end_matches(".sh");
+        .trim_end_matches(".sh")
+        .trim_end_matches(".r");
 
     // Content cache is keyed by the IMPORTED script's own latest hash, not by the
     // importer's runnable hash (`query.cache_key`). The importer hash never moves
@@ -3990,7 +4226,11 @@ async fn raw_script_by_path_internal(
     let content = not_found_if_none(content_o, "Script", path)?;
 
     let content = if unpin {
-        remove_pinned_imports(&content)?
+        let parse = windmill_parse_helper::ts_remove_pinned_imports(
+            &windmill_parse_helper::ParseCtx::new(&w_id, path),
+            &content,
+        );
+        parse.await?
     } else {
         content
     };
@@ -4019,10 +4259,12 @@ async fn raw_script_by_path_internal(
 }
 
 async fn exists_script_by_path(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<bool> {
     let path = path.to_path();
+    check_scopes(&authed, || format!("scripts:read:{}", path))?;
 
     let exists = sqlx::query_scalar!(
         "SELECT EXISTS(SELECT 1 FROM script WHERE path = $1 AND workspace_id = $2 AND archived = false ORDER BY created_at DESC LIMIT 1)",
@@ -4116,6 +4358,7 @@ async fn get_script_by_hash(
 
 async fn raw_script_by_hash(
     Extension(db): Extension<DB>,
+    Extension(authed): Extension<ApiAuthed>,
     Path((w_id, hash_str)): Path<(String, String)>,
 ) -> Result<String> {
     let mut tx = db.begin().await?;
@@ -4124,6 +4367,8 @@ async fn raw_script_by_hash(
     })?)?);
     let r = get_script_by_hash_internal(&mut tx, &w_id, &hash, None).await?;
     tx.commit().await?;
+
+    check_scopes(&authed, || format!("scripts:read:{}", &r.script.path))?;
 
     Ok(r.script.content)
 }
@@ -4137,10 +4382,11 @@ struct DeploymentStatus {
 async fn get_deployment_status(
     Extension(db): Extension<DB>,
     Path((w_id, hash)): Path<(String, ScriptHash)>,
+    Extension(authed): Extension<ApiAuthed>,
 ) -> JsonResult<DeploymentStatus> {
     let mut tx = db.begin().await?;
     let status_o = sqlx::query!(
-        "SELECT s.lock, s.lock_error_logs, dm.job_id
+        "SELECT s.path, s.lock, s.lock_error_logs, dm.job_id
          FROM script s
          LEFT JOIN deployment_metadata dm ON s.hash = dm.script_hash AND s.workspace_id = dm.workspace_id
          WHERE s.hash = $1 AND s.workspace_id = $2",
@@ -4151,6 +4397,7 @@ async fn get_deployment_status(
     .await?;
 
     let status = not_found_if_none(status_o, "DeploymentStatus", hash.to_string())?;
+    check_scopes(&authed, || format!("scripts:read:{}", status.path))?;
 
     let deployment_status = DeploymentStatus {
         lock: status.lock,
@@ -4829,8 +5076,10 @@ async fn list_dedicated_with_deps(
 
     tx.commit().await?;
 
+    let allowed = build_scope_path_predicate(&authed, "scripts", "read");
     let result = rows
         .into_iter()
+        .filter(|row| allowed(&row.path))
         .map(|row| {
             let dep_names =
                 windmill_common::scripts::extract_workspace_dependencies_annotated_refs(
@@ -4975,12 +5224,90 @@ async fn diff_raw_scripts_with_deployed(
     Ok(Json(mismatched))
 }
 
-#[derive(Serialize, FromRow)]
+#[derive(Serialize)]
 struct CiTestResult {
     test_script_path: String,
     job_id: Option<sqlx::types::Uuid>,
     status: Option<String>,
     started_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Why the test would not run for this item if it were deployed now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped_reason: Option<String>,
+    /// Named by a wildcard pattern rather than by its own path.
+    #[serde(skip)]
+    by_pattern: bool,
+}
+
+#[derive(FromRow)]
+struct CiTestResultRow {
+    test_script_path: String,
+    job_id: Option<sqlx::types::Uuid>,
+    status: Option<String>,
+    started_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl From<CiTestResultRow> for CiTestResult {
+    fn from(r: CiTestResultRow) -> Self {
+        CiTestResult {
+            test_script_path: r.test_script_path,
+            job_id: r.job_id,
+            status: r.status,
+            started_at: r.started_at,
+            skipped_reason: None,
+            by_pattern: false,
+        }
+    }
+}
+
+/// Results of tested items keyed by `(kind, path)`: for each, one result per test, the run
+/// named by the item's own path kept over one reached through a pattern, with
+/// `skipped_reason` set where the test would be skipped if the item were deployed now, and
+/// without the runs that test nothing. The reasons are advisory: when they cannot be worked
+/// out the results are returned without them.
+async fn attach_ci_test_skips(
+    db: &DB,
+    w_id: &str,
+    results: &mut HashMap<(String, String), Vec<CiTestResult>>,
+) {
+    let mut runs = vec![];
+    for ((kind, path), item_results) in results.iter_mut() {
+        item_results.sort_by(|a, b| {
+            (&a.test_script_path, a.by_pattern).cmp(&(&b.test_script_path, b.by_pattern))
+        });
+        item_results.dedup_by(|a, b| a.test_script_path == b.test_script_path);
+        runs.extend(item_results.iter().map(|r| windmill_dep_map::ci_tests::CiTestRun {
+            test_script_path: r.test_script_path.clone(),
+            item_kind: kind.clone(),
+            item_path: path.clone(),
+            by_pattern: r.by_pattern,
+        }));
+    }
+    if runs.is_empty() {
+        return;
+    }
+    let check = match windmill_dep_map::ci_tests::check_ci_test_runs(db, w_id, runs).await {
+        Ok(check) => check,
+        Err(e) => {
+            tracing::warn!("could not check the CI test runs of {w_id}: {e:#}");
+            return;
+        }
+    };
+    for run in check.untested {
+        if let Some(item_results) = results.get_mut(&(run.item_kind, run.item_path)) {
+            item_results.retain(|r| r.test_script_path != run.test_script_path);
+        }
+    }
+    for skip in check.skipped {
+        let Some((kind, path)) = skip.tested_item.split_once('/') else {
+            continue;
+        };
+        if let Some(r) = results
+            .get_mut(&(kind.to_string(), path.to_string()))
+            .and_then(|rs| rs.iter_mut().find(|r| r.test_script_path == skip.test_script_path))
+        {
+            r.skipped_reason = Some(skip.reason);
+        }
+    }
 }
 
 #[derive(FromRow)]
@@ -4999,12 +5326,14 @@ impl From<CiTestResultWithPattern> for CiTestResult {
             job_id: r.job_id,
             status: r.status,
             started_at: r.started_at,
+            skipped_reason: None,
+            by_pattern: false,
         }
     }
 }
 
 async fn get_ci_test_results(
-    _authed: ApiAuthed,
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, kind, path)): Path<(String, String, StripPath)>,
 ) -> JsonResult<Vec<CiTestResult>> {
@@ -5014,7 +5343,7 @@ async fn get_ci_test_results(
     // Exact matches — uses the primary ci_test_reference index.
     // Job lookup is scoped by trigger so multi-target tests report the right job per target.
     let exact = sqlx::query_as!(
-        CiTestResult,
+        CiTestResultRow,
         r#"SELECT
             ctr.test_script_path,
             j.id as "job_id?",
@@ -5073,15 +5402,26 @@ async fn get_ci_test_results(
     .fetch_all(&db)
     .await?;
 
-    let mut results = exact;
+    // The route scope check covers only domain and action, so a path-scoped token's
+    // scripts:read paths are applied to the test scripts here.
+    let allowed = build_scope_path_predicate(&authed, "scripts", "read");
+    let mut results: Vec<CiTestResult> = exact
+        .into_iter()
+        .filter(|r| allowed(&r.test_script_path))
+        .map(CiTestResult::from)
+        .collect();
     results.extend(
         wildcard
             .into_iter()
+            .filter(|r| allowed(&r.test_script_path))
             .filter(|r| windmill_common::schema::ci_test_path_matches(path, &r.tested_item_path))
-            .map(CiTestResult::from),
+            .map(|r| CiTestResult { by_pattern: true, ..r.into() }),
     );
+    let key = (kind, path.to_string());
+    let mut by_item = HashMap::from([(key.clone(), results)]);
+    attach_ci_test_skips(&db, &w_id, &mut by_item).await;
 
-    Ok(Json(results))
+    Ok(Json(by_item.remove(&key).unwrap_or_default()))
 }
 
 #[derive(Deserialize)]
@@ -5102,32 +5442,19 @@ async fn trigger_ci_tests_batch(
     Path(w_id): Path<String>,
     Json(req): Json<TriggerCiTestsBatchRequest>,
 ) -> JsonResult<CiTestBatchOutcome> {
-    // The tests run as the caller, as a deploy runs them as the deployer, so queueing them
-    // takes a role that may run and the authority deploying the items does: the tests can be
-    // ones the caller cannot read. No cap on the items: a batch is as large as its push.
+    // Each test runs as its own script's identity, so queueing them takes the authority
+    // deploying the items does, as a deploy would queue them. No cap on the items: a batch is
+    // as large as its push.
     windmill_common::workspaces::check_role_can_run(&db, &w_id, &authed).await?;
     for item in &req.items {
-        let (perms_query, scope) = match item.kind.as_str() {
-            "script" => (
-                "SELECT extra_perms FROM script WHERE path = $1 AND workspace_id = $2 \
-                 ORDER BY created_at DESC LIMIT 1",
-                "scripts",
-            ),
-            "flow" => (
-                "SELECT extra_perms FROM flow WHERE path = $1 AND workspace_id = $2",
-                "flows",
-            ),
-            "resource" => (
-                "SELECT extra_perms FROM resource WHERE path = $1 AND workspace_id = $2",
-                "resources",
-            ),
-            other => {
-                return Err(Error::BadRequest(format!(
-                    "CI tests cannot target an item of kind {other}"
-                )))
-            }
+        let Some(perms_query) = windmill_dep_map::ci_tests::ci_test_item_perms_query(&item.kind)
+        else {
+            return Err(Error::BadRequest(format!(
+                "CI tests cannot target an item of kind {}",
+                item.kind
+            )));
         };
-        check_scopes(&authed, || format!("{scope}:write:{}", item.path))?;
+        check_scopes(&authed, || format!("{}s:write:{}", item.kind, item.path))?;
         require_is_writer(
             &authed,
             &item.path,
@@ -5145,15 +5472,13 @@ async fn trigger_ci_tests_batch(
             &w_id,
             req.items,
             req.ignore_pending,
-            &authed.email,
-            &authed.username,
         )
         .await?,
     ))
 }
 
 async fn get_ci_test_results_batch(
-    _authed: ApiAuthed,
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path(w_id): Path<String>,
     Json(req): Json<CiTestBatchRequest>,
@@ -5164,11 +5489,13 @@ async fn get_ci_test_results_batch(
         ));
     }
 
+    let allowed = build_scope_path_predicate(&authed, "scripts", "read");
+
     // Initialize every requested key with an empty vec so the response shape matches input.
-    let mut result_map: HashMap<String, Vec<CiTestResult>> = req
+    let mut result_map: HashMap<(String, String), Vec<CiTestResult>> = req
         .items
         .iter()
-        .map(|it| (format!("{}:{}", it.kind, it.path), Vec::new()))
+        .map(|it| ((it.kind.clone(), it.path.clone()), Vec::new()))
         .collect();
 
     // Group paths by kind so we can do one exact query + one wildcard query per distinct kind.
@@ -5215,8 +5542,8 @@ async fn get_ci_test_results_batch(
         .fetch_all(&db)
         .await?;
 
-        for row in exact {
-            let key = format!("{}:{}", kind, row.tested_item_path);
+        for row in exact.into_iter().filter(|r| allowed(&r.test_script_path)) {
+            let key = (kind.clone(), row.tested_item_path.clone());
             if let Some(bucket) = result_map.get_mut(&key) {
                 bucket.push(row.into());
             }
@@ -5255,24 +5582,35 @@ async fn get_ci_test_results_batch(
         .await?;
 
         for row in wildcard {
-            if windmill_common::schema::ci_test_path_matches(
-                &row.requested_path,
-                &row.tested_item_path,
-            ) {
-                let key = format!("{}:{}", kind, row.requested_path);
+            if allowed(&row.test_script_path)
+                && windmill_common::schema::ci_test_path_matches(
+                    &row.requested_path,
+                    &row.tested_item_path,
+                )
+            {
+                let key = (kind.clone(), row.requested_path);
                 if let Some(bucket) = result_map.get_mut(&key) {
                     bucket.push(CiTestResult {
                         test_script_path: row.test_script_path,
                         job_id: row.job_id,
                         status: row.status,
                         started_at: row.started_at,
+                        skipped_reason: None,
+                        by_pattern: true,
                     });
                 }
             }
         }
     }
 
-    Ok(Json(result_map))
+    attach_ci_test_skips(&db, &w_id, &mut result_map).await;
+
+    Ok(Json(
+        result_map
+            .into_iter()
+            .map(|((kind, path), results)| (format!("{kind}:{path}"), results))
+            .collect(),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -5299,10 +5637,13 @@ struct CheckSchemaContractsResponse {
 // `parse_pipeline_annotations`) so the verdict matches what deployed.
 async fn check_schema_contracts(
     authed: ApiAuthed,
+    Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
     Path(w_id): Path<String>,
     Json(req): Json<CheckSchemaContractsRequest>,
 ) -> JsonResult<CheckSchemaContractsResponse> {
+    windmill_common::workspaces::check_role_can_code(&db, &w_id, &authed, "check scripts").await?;
+    check_source_size(&req.content)?;
     let assets = crate::asset_inference::effective_script_assets(&req.language, &req.content, None)
         .unwrap_or_default();
     let mut ann = parse_pipeline_annotations(&req.content);

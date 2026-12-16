@@ -2,7 +2,9 @@ import { z } from 'zod'
 import { createToolDef } from './shared'
 import { NONE, type SessionTool } from './sessionCapabilities'
 import { runOnServer } from './global/backendSessionTools'
-import { chatModelReadsPdfs, chatModelSeesImages, toolImagesFor } from './global/toolImages'
+import { sessionModel } from './global/sessionModel'
+import { modelReadsPdfs, modelSupportsVision } from '../modelConfig'
+import { normalizeImageDataUrl } from './imageUtils'
 import type { GlobalToolHelpers } from './global/core'
 
 /**
@@ -77,7 +79,9 @@ const queryS3TableSchema = z.object({
 	sort: z
 		.object({ column: z.string(), desc: z.boolean().optional() })
 		.optional()
-		.describe('Sort the matching rows by one column, ascending unless `desc` is true.'),
+		.describe(
+			'Sort the matching rows by one column, ascending unless `desc` is true. Without it, they come in file order, or sorted by the first column when you filter or search.'
+		),
 	offset: z
 		.number()
 		.int()
@@ -173,21 +177,30 @@ export function getStorageTools(): SessionTool<{}>[] {
 			showDetails: true,
 			fn: async ({ args, workspace, toolId, toolCallbacks, helpers }) => {
 				const parsed = readS3FileSchema.parse(args)
-				const s3 = parsed.s3
-				const storage = parsed.storage === '_default_' ? undefined : parsed.storage || undefined
-				toolCallbacks.setToolStatus(toolId, { content: `Reading ${s3}${storageLabel(storage)}...` })
+				toolCallbacks.setToolStatus(toolId, {
+					content: `Reading ${parsed.s3}${storageLabel(parsed.storage)}...`
+				})
+				const model = sessionModel(helpers)
 				const response = await runOnServer('read_s3_file', workspace, args, {
-					pdf_documents: chatModelReadsPdfs(helpers)
+					reads_images: !model || modelSupportsVision(model.provider, model.model),
+					pdf_documents: !!model && modelReadsPdfs(model.provider, model.model)
 				})
 				const result = JSON.parse(response.text)
-				const { images, omitted } = await toolImagesFor(
-					(response.images ?? []).map((i) => ({ name: s3, mimeType: i.mime_type, data: i.data })),
-					chatModelSeesImages(helpers)
-				)
-				const caption = `${s3}${storageLabel(storage)}, as read_s3_file returned it:`
-				for (const image of images) toolCallbacks.attachToolImage?.(toolId, { image, caption })
-				if (images.length > 0) result.image = 'attached in the following message'
-				else if (omitted.length > 0) result.image = `not shown: ${omitted.join('; ')}`
+				// The server's S3 object: the primary storage has no `storage`, however the call named it.
+				const file = { s3: result.s3, ...(result.storage ? { storage: result.storage } : {}) }
+				const label = `${file.s3}${storageLabel(file.storage)}`
+				const sent = response.images?.[0]
+				const image =
+					sent &&
+					(await normalizeImageDataUrl(`data:${sent.mime_type};base64,${sent.data}`).catch(
+						() => undefined
+					))
+				const caption = `${label}, as read_s3_file returned it:`
+				if (image) {
+					toolCallbacks.attachToolImage?.(toolId, { image, caption })
+				} else if (sent) {
+					result.image = 'not attached: it could not be decoded'
+				}
 				for (const document of response.documents ?? []) {
 					toolCallbacks.attachToolImage?.(toolId, {
 						document: { name: document.name, data: document.data },
@@ -195,19 +208,18 @@ export function getStorageTools(): SessionTool<{}>[] {
 					})
 					result.document = 'attached in the following message'
 				}
-				const file = { s3, ...(storage ? { storage } : {}) }
 				const openS3File = (helpers as GlobalToolHelpers | undefined)?.openS3File
 				if (parsed.open_in_preview) {
-					if (openS3File) openS3File(file)
+					openS3File?.(file)
 					result.side_panel = openS3File
 						? 'opened: the user now sees the file next to the chat'
 						: 'this chat has no side panel'
 				}
 				toolCallbacks.setToolStatus(toolId, {
-					content: `Read ${s3}${storageLabel(storage)}`,
+					content: `Read ${label}`,
 					result,
 					s3File: file,
-					...(images.length > 0 ? { imageUrl: images[0].dataUrl } : {})
+					...(image ? { imageUrl: image.dataUrl } : {})
 				})
 				return JSON.stringify(result, null, 2)
 			}

@@ -223,6 +223,9 @@ pub struct User {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub added_via: Option<serde_json::Value>,
     pub is_service_account: bool,
+    /// Whether `email` has an instance account (a `password` row). A member without one cannot
+    /// log in until a superadmin creates it, or until they first sign in through SSO.
+    pub has_instance_account: bool,
 }
 
 #[derive(Serialize)]
@@ -450,7 +453,8 @@ async fn list_users(
         "
         SELECT workspace_id, username, email, is_admin, created_at, operator, disabled,
                COALESCE(workspace_role, CASE WHEN operator THEN 'operator' ELSE 'developer' END) AS role,
-               added_via, is_service_account
+               added_via, is_service_account,
+               EXISTS(SELECT 1 FROM password WHERE password.email = usr.email) AS \"has_instance_account!\"
           FROM usr
          WHERE workspace_id = $1
          ORDER BY email
@@ -695,17 +699,39 @@ struct LogoutQuery {
     rd: Option<String>,
 }
 async fn logout(
+    method: http::Method,
+    headers: http::HeaderMap,
     Tokened { token }: Tokened,
     cookies: Cookies,
     Extension(db): Extension<DB>,
     Query(LogoutQuery { rd }): Query<LogoutQuery>,
 ) -> Result<Response> {
+    // A GET logout ends the session it rides on, so an image or a frame pointing at it must not:
+    // only a page load (a link, a typed URL, a sign-out redirect) or a script may.
+    if method == http::Method::GET {
+        let is = |name: &str, values: &[&str]| {
+            headers.get(name).map_or(true, |v| {
+                values
+                    .iter()
+                    .any(|x| v.as_bytes().eq_ignore_ascii_case(x.as_bytes()))
+            })
+        };
+        if !(is("sec-fetch-dest", &["document", "empty"])
+            && is("sec-fetch-mode", &["navigate", "cors", "same-origin"]))
+        {
+            return Err(Error::PermissionDenied(
+                "logout must be opened as a page or sent by a script, not loaded as an image or a frame".to_string(),
+            ));
+        }
+    }
     let mut cookie = Cookie::new(COOKIE_NAME, "");
     cookie.set_path(COOKIE_PATH);
     if COOKIE_DOMAIN.is_some() {
         cookie.set_domain(COOKIE_DOMAIN.clone().unwrap());
     }
     cookies.remove(cookie);
+    #[cfg(feature = "oauth2")]
+    let sso_login = windmill_oauth::take_sso_login(&cookies);
     let mut tx = db.begin().await?;
     let t_hash = windmill_common::auth::hash_token(&token);
     let t_prefix = token.get(..TOKEN_PREFIX_LEN).unwrap_or(&token);
@@ -732,6 +758,13 @@ async fn logout(
         .fetch_optional(&mut *tx)
         .await?
     };
+
+    #[cfg(feature = "oauth2")]
+    let provider_logout = sso_login
+        .filter(|sso| email.as_ref().and_then(|e| e.as_deref()) == Some(sso.email.as_str()))
+        .and_then(|sso| sso.logout_url(&BASE_URL.load()));
+    #[cfg(not(feature = "oauth2"))]
+    let provider_logout: Option<String> = None;
 
     if let Some(email) = email {
         let email = email.unwrap_or("noemail".to_string());
@@ -764,6 +797,8 @@ async fn logout(
             tracing::warn!("Blocked logout redirect to non-whitelisted URL: {}", rd);
             Ok((StatusCode::OK, "logged out successfully".to_string()).into_response())
         }
+    } else if let Some(url) = provider_logout {
+        Ok((StatusCode::OK, url).into_response())
     } else {
         Ok((StatusCode::OK, "logged out successfully".to_string()).into_response())
     }
@@ -923,7 +958,10 @@ async fn global_whoami(
             super_admin: user.super_admin && !super_admin_withheld,
             ..user
         }))
-    } else if std::env::var("SUPERADMIN_SECRET").ok() == Some(token) {
+    } else if windmill_api_auth::is_superadmin_secret(
+        windmill_api_auth::SUPERADMIN_SECRET.as_deref(),
+        &token,
+    ) {
         Ok(Json(GlobalUserInfo {
             email: email.clone(),
             login_type: Some("superadmin_secret".to_string()),
@@ -1411,7 +1449,8 @@ async fn get_workspace_user(
         User,
         "SELECT workspace_id, username, email, is_admin, created_at, operator, disabled,
                 COALESCE(workspace_role, CASE WHEN operator THEN 'operator' ELSE 'developer' END) AS role,
-                added_via, is_service_account
+                added_via, is_service_account,
+                EXISTS(SELECT 1 FROM password WHERE password.email = usr.email) AS \"has_instance_account!\"
          FROM usr WHERE username = $1 AND workspace_id = $2",
         &username_to_update,
         &w_id
@@ -1814,6 +1853,24 @@ async fn delete_user(
     forbid_superadmin_job_token(&db, &authed.email, job_id).await?;
     let mut tx = db.begin().await?;
 
+    if windmill_api_auth::scopes::is_provision_token(&authed) {
+        // A missing row locks nothing: an account created at that address meanwhile would be
+        // deleted unchecked, so only an existing, locked account goes further.
+        let privileged = sqlx::query_scalar!(
+            "SELECT super_admin OR devops FROM password WHERE email = $1 FOR UPDATE",
+            &email_to_delete
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("no account for {email_to_delete}")))?
+        .unwrap_or(false);
+        if privileged {
+            return Err(Error::PermissionDenied(
+                "this token cannot delete superadmin or devops accounts".to_string(),
+            ));
+        }
+    }
+
     revoke_mcp_oauth_grants(&mut *tx, &email_to_delete, None).await?;
     sqlx::query!("DELETE FROM token WHERE email = $1", &email_to_delete)
         .execute(&mut *tx)
@@ -1890,8 +1947,8 @@ struct ChangeUserEmail {
 }
 
 /// `workspace.owner`, `workspace_settings.slack_email` and `usage.id` hold an email in a
-/// `varchar(50)`, and `v2_job.permissioned_as` in a `varchar(55)`; every other email column is
-/// `varchar(255)`. The strictest of the two bounds is used for all of them.
+/// `varchar(50)` until `widen_email_columns` has run. Postgres checks a value against the width
+/// when planning the statement, so a longer address fails their updates even with no row to change.
 const SHORT_EMAIL_COLUMN_MAX_LEN: usize = 50;
 
 /// Move an account to a new email address, in place: the `password` row (and with it the
@@ -1981,25 +2038,6 @@ async fn change_user_email(
         )));
     }
 
-    if new_email.len() > SHORT_EMAIL_COLUMN_MAX_LEN {
-        let referenced_by_short_column = sqlx::query_scalar!(
-            "SELECT EXISTS(
-                SELECT 1 FROM workspace WHERE owner = $1
-                UNION ALL SELECT 1 FROM workspace_settings WHERE slack_email = $1
-                UNION ALL SELECT 1 FROM usage WHERE id = $1 AND NOT is_workspace
-                UNION ALL SELECT 1 FROM v2_job WHERE permissioned_as = $1 AND id IN (SELECT id FROM v2_job_queue))",
-            &old_email
-        )
-        .fetch_one(&mut *tx)
-        .await?
-        .unwrap_or(false);
-        if referenced_by_short_column {
-            return Err(Error::BadRequest(format!(
-                "{new_email} is longer than {SHORT_EMAIL_COLUMN_MAX_LEN} characters and this user owns a workspace, a Slack connection, usage counters or a queued job, whose columns cannot hold it"
-            )));
-        }
-    }
-
     // An account named by its address carries that address into every principal column, and
     // `v2_job.permissioned_as` is narrower than all of them: the move would leave runnables that
     // look configured but cannot enqueue. Same limit the deploy path applies.
@@ -2034,6 +2072,34 @@ async fn change_user_email(
             return Err(Error::BadRequest(format!(
                 "{new_email} is longer than the {PERMISSIONED_AS_MAX_LEN} characters a job can \
                  carry, and runnables or triggers run on behalf of this account by its address"
+            )));
+        }
+    }
+
+    if new_email.len() > SHORT_EMAIL_COLUMN_MAX_LEN
+        && !windmill_common::workspaces::narrow_email_columns(&mut *tx)
+            .await?
+            .is_empty()
+    {
+        return Err(Error::BadRequest(format!(
+            "{new_email} is longer than the {SHORT_EMAIL_COLUMN_MAX_LEN} characters the workspace \
+             owner, Slack and usage columns can hold until they are widened"
+        )));
+    }
+    // The queued jobs' `permissioned_as` is not rewritten to a principal too long for it (see
+    // below), so none may carry the old one.
+    if username_to_permissioned_as(&new_email).chars().count() > PERMISSIONED_AS_MAX_LEN {
+        let queued = sqlx::query_scalar!(
+            "SELECT EXISTS(SELECT 1 FROM v2_job WHERE permissioned_as = $1 AND id IN (SELECT id FROM v2_job_queue))",
+            username_to_permissioned_as(&old_email)
+        )
+        .fetch_one(&mut *tx)
+        .await?
+        .unwrap_or(false);
+        if queued {
+            return Err(Error::BadRequest(format!(
+                "{new_email} is longer than the {PERMISSIONED_AS_MAX_LEN} characters a job can \
+                 carry, and a job queued on behalf of this account carries its address"
             )));
         }
     }
@@ -2464,13 +2530,17 @@ async fn change_user_email(
     .execute(&mut *tx)
     .await?;
 
-    sqlx::query!(
-        "UPDATE v2_job SET permissioned_as = $1 WHERE permissioned_as = $2 AND id IN (SELECT id FROM v2_job_queue)",
-        &new_principal,
-        &old_principal
-    )
-    .execute(&mut *tx)
-    .await?;
+    // Too long a principal fails this statement even with no row to update (Postgres checks the
+    // width when planning), and no queued job carries the old one then: that was refused above.
+    if new_principal.chars().count() <= PERMISSIONED_AS_MAX_LEN {
+        sqlx::query!(
+            "UPDATE v2_job SET permissioned_as = $1 WHERE permissioned_as = $2 AND id IN (SELECT id FROM v2_job_queue)",
+            &new_principal,
+            &old_principal
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
 
     sqlx::query!(
         "UPDATE job_perms SET email = $1 WHERE email = $2 AND job_id IN (SELECT id FROM v2_job_queue)",
@@ -2717,7 +2787,7 @@ pub async fn delete_workspace_user_internal(
 
     // ---- Delete personal data ----
     sqlx::query!(
-        "DELETE FROM draft WHERE path LIKE ('u/' || $1 || '/%') AND workspace_id = $2",
+        "DELETE FROM draft WHERE starts_with(path, 'u/' || $1 || '/') AND workspace_id = $2",
         username_to_delete,
         w_id
     )
@@ -3031,14 +3101,15 @@ async fn verify_password_login<'c>(
                 None,
             )
             .await?;
+            tx.commit().await?;
             windmill_common::login_rate_limit::record_login_failure(email);
             Err(Error::BadRequest("Invalid login".to_string()))
         }
     }
 }
 
-/// Audits a wrong two-factor code and commits, unlike a wrong password: the transaction holds
-/// the wrong-code count, and a guessed code must leave a trace.
+/// Audits a wrong two-factor code and commits: the transaction holds the wrong-code count, and
+/// a guessed code must leave a trace.
 async fn reject_totp_code(mut tx: Transaction<'_, Postgres>, email: &str) -> Error {
     let committed = async {
         audit_log(
@@ -3251,6 +3322,14 @@ async fn refresh_token(
             ));
         }
     }
+    // Only a session renews into a session: any other token keeps the expiry it was given.
+    if !authed.is_session_token {
+        return Err(Error::BadRequest(
+            "This token is not a session and cannot be refreshed: create a token with the \
+             expiry you need instead"
+                .to_string(),
+        ));
+    }
     let t_hash = windmill_common::auth::hash_token(&token);
     // Only a live, non-impersonation row may be exchanged for a session: an impersonation must
     // end at its 24h expiry, not become a renewable service-account session billed as active.
@@ -3299,7 +3378,8 @@ async fn refresh_token(
     }
     let super_admin = account.is_some_and(|a| a.super_admin);
 
-    let new_token = create_session_token(
+    // Renewal, not a new login: keeps the browser's SSO logout cookie.
+    let new_token = new_session_token(
         &authed.email,
         super_admin,
         authed.scopes.as_deref(),
@@ -3334,7 +3414,27 @@ lazy_static::lazy_static! {
     static ref INVALIDATE_OLD_SESSIONS: bool = std::env::var("INVALIDATE_OLD_SESSIONS").ok().unwrap_or_else(|| String::new()).parse::<bool>().unwrap_or(false);
 }
 
+/// A new login: the browser's earlier SSO login no longer describes how it is signed in.
 pub async fn create_session_token<'c>(
+    email: &str,
+    super_admin: bool,
+    scopes: Option<&[String]>,
+    read_only: bool,
+    tx: &mut sqlx::Transaction<'c, sqlx::Postgres>,
+    cookies: Cookies,
+) -> Result<String> {
+    forget_sso_login(&cookies);
+    new_session_token(email, super_admin, scopes, read_only, tx, cookies).await
+}
+
+fn forget_sso_login(cookies: &Cookies) {
+    #[cfg(feature = "oauth2")]
+    windmill_oauth::clear_sso_logout_cookie(cookies);
+    #[cfg(not(feature = "oauth2"))]
+    let _ = cookies;
+}
+
+async fn new_session_token<'c>(
     email: &str,
     super_admin: bool,
     scopes: Option<&[String]>,
@@ -3520,6 +3620,7 @@ pub async fn create_guest_session_token<'c>(
     )
     .await?;
 
+    forget_sso_login(&cookies);
     set_session_cookie(&cookies, &token, *GUEST_SESSION_VALIDITY_SECONDS);
     Ok(token)
 }
@@ -3587,6 +3688,7 @@ async fn create_token(
     Extension(db): Extension<DB>,
     authed: ApiAuthed,
     OptJobAuthed { job_id, .. }: OptJobAuthed,
+    Tokened { token }: Tokened,
     Json(mut token_config): Json<NewToken>,
 ) -> Result<(StatusCode, String)> {
     forbid_elevated_job_token(&db, &authed.email, job_id).await?;
@@ -3613,6 +3715,7 @@ async fn create_token(
     token_config.admin = Some(token_config.admin.unwrap_or(false));
 
     windmill_api_auth::ensure_scopes_within_caller(&authed, token_config.scopes.as_deref())?;
+    windmill_api_auth::ensure_mcp_scopes_unmixed(token_config.scopes.as_deref())?;
     // Mirrors the MCP OAuth approve: a scoped token cannot mint superadmin access it may lack.
     if token_config.super_admin == Some(true)
         && authed
@@ -3625,13 +3728,23 @@ async fn create_token(
         ));
     }
 
-    token_config.expiration = cap_token_expiration(
-        &db,
-        &authed.email,
-        token_config.workspace_id.as_deref(),
-        token_config.expiration,
-    )
-    .await?;
+    // A session acts as its user, who may create tokens outliving it; any other token's
+    // tokens expire no later than it does.
+    let caller_expiry = if authed.is_session_token {
+        None
+    } else {
+        windmill_api_auth::caller_credential_expiry(&db, &authed, &token).await?
+    };
+    token_config.expiration = windmill_api_auth::expiry_within(
+        cap_token_expiration(
+            &db,
+            &authed.email,
+            token_config.workspace_id.as_deref(),
+            token_config.expiration,
+        )
+        .await?,
+        caller_expiry,
+    );
 
     let mut tx = db.begin().await?;
 
@@ -4592,6 +4705,10 @@ async fn update_token_scopes(
         return Err(Error::NotFound(format!(
             "token {token_prefix} not found, not owned by user, or not rescopable"
         )));
+    }
+    // A token that mixes them already stays editable.
+    if !windmill_api_auth::mixes_mcp_scopes(token.scopes.as_deref()) {
+        windmill_api_auth::ensure_mcp_scopes_unmixed(req.scopes.as_deref())?;
     }
     let widens =
         windmill_api_auth::ensure_scopes_within(token.scopes.as_deref(), req.scopes.as_deref())

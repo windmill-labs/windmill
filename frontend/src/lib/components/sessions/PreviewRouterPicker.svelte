@@ -21,7 +21,7 @@ section or the flat layout.
 	import { AssetService } from '$lib/gen'
 	import { listWorkspaceAgents } from './workspaceAgents'
 	import { workspaceStore } from '$lib/stores'
-	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
+	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
 	import {
 		workspaceItemDisplayPath,
 		type WorkspaceItem,
@@ -455,7 +455,13 @@ section or the flat layout.
 
 {#snippet leafIcon(leaf: DrillLeaf<PreviewTarget>)}
 	{#if leaf.data.type === 'item'}
-		<RowIcon kind={leaf.data.item.kind} size={12} />
+		<ItemIcon
+			kind={leaf.data.item.kind}
+			path={leaf.data.item.path}
+			icon={leaf.data.item.icon}
+			workspace={effectiveWorkspace}
+			size={12}
+		/>
 	{:else if leaf.icon}
 		{@const Icon = leaf.icon}
 		<Icon size={12} class="shrink-0 text-tertiary" />

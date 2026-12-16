@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT l.id IS NOT NULL as \"has_lite!\",\n                        CASE WHEN $3::bigint IS NULL THEN NOT EXISTS (\n                            SELECT 1 FROM app_script s\n                            WHERE s.app = a.id AND s.code_sha256 = $4::text\n                                AND jsonb_path_exists(l.value, '$.**.inlineScript.id ? (@ == $id)',\n                                    jsonb_build_object('id', s.id)))\n                        ELSE coalesce(jsonb_path_exists(coalesce(l.value, v.value::jsonb),\n                            '$.**.inlineScript.id ? (@ == $id)',\n                            jsonb_build_object('id', $3::bigint)), false)\n                        END as \"may_run!\",\n                        CASE WHEN $3::bigint IS NOT NULL OR l.id IS NULL THEN coalesce(\n                            jsonb_path_query_first(d.val,\n                                '$.** ? (@.id == $c).data.componentInput.runnable.inlineScript\n                                    ? ($id != null && @.id == $id || $id == null && @.content == $content\n                                        && @.language != \"frontend\")', d.vars),\n                            jsonb_path_query_first(d.val,\n                                '$.** ? (@.id == $c).componentInput.runnable.inlineScript\n                                    ? ($id != null && @.id == $id || $id == null && @.content == $content\n                                        && @.language != \"frontend\")', d.vars),\n                            jsonb_path_query_first(\n                                coalesce(d.val #> array['runnables', $8::text, 'inlineScript'],\n                                    d.val -> 'hiddenInlineScripts'\n                                        -> CASE WHEN $8::text ~ '^bg_[0-9]{1,6}$'\n                                            THEN substr($8::text, 4)::int END\n                                        -> 'inlineScript'),\n                                '$ ? ($id != null && @.id == $id || $id == null && @.content == $content\n                                    && @.language != \"frontend\")', d.vars),\n                            jsonb_path_query_first(d.val,\n                                '$.**.inlineScript ? ($id != null && @.id == $id || $id == null\n                                    && @.content == $content && @.language != \"frontend\")',\n                                d.vars))\n                        END as \"deployed_script: sqlx::types::Json<serde_json::Value>\",\n                        CASE WHEN $6::text IS NOT NULL THEN jsonb_path_query_first(\n                                coalesce(l.value, v.value::jsonb),\n                                '$.** ? (@.id == $id || @.id == $base_id)\n                                    ? (@.data.type == \"dbexplorercomponent\")\n                                    .data.configuration.type.selected',\n                                jsonb_build_object('id', $6::text, 'base_id', $7::text)) #>> '{}'\n                        END as explorer_type\n                    FROM app a\n                    LEFT JOIN app_version_lite l ON l.id = a.versions[array_upper(a.versions, 1)]\n                    LEFT JOIN app_version v ON v.id = a.versions[array_upper(a.versions, 1)]\n                    CROSS JOIN LATERAL (SELECT coalesce(l.value, v.value::jsonb) as val,\n                        jsonb_build_object('id', $3::bigint, 'content', $5::text, 'c', $8::text)\n                            as vars) d\n                    WHERE a.path = $1 AND a.workspace_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "has_lite!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 1,
+        "name": "may_run!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 2,
+        "name": "deployed_script: sqlx::types::Json<serde_json::Value>",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 3,
+        "name": "explorer_type",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "c965e7556ef6f5ec8285501193f6abf0f0e7a244058ced5b65eb9c52d890cc30"
+}

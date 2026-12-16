@@ -497,7 +497,7 @@
 					return
 				}
 				$initialArgsStore = job?.args
-				window.open(`/flows/add?hub=${hubFlowId}`)
+				window.open(`/flows/add?hub=${encodeURIComponent(hubFlowId)}`)
 				return
 			}
 
@@ -1417,7 +1417,6 @@
 			{#if job}
 				<JobDetailHeader
 					{job}
-					{scheduleEditor}
 					displayPersistentScriptDefinition={!!persistentScriptDefinition}
 					openPersistentScriptDrawer={() => {
 						persistentScriptDrawer?.open?.(persistentScriptDefinition)

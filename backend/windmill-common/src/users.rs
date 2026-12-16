@@ -48,6 +48,29 @@ pub const SUPERADMIN_SECRET_EMAIL: &str = "superadmin_secret@windmill.dev";
 pub const SUPERADMIN_NOTIFICATION_EMAIL: &str = "superadmin_notification@windmill.dev";
 pub const SUPERADMIN_SYNC_EMAIL: &str = "superadmin_sync@windmill.dev";
 
+/// Whether `email` is one of the internal identities above, which belong to no person.
+/// Case-insensitive, as external addresses arrive in any case.
+pub fn is_reserved_email(email: &str) -> bool {
+    let email = email.trim();
+    [
+        SUPERADMIN_SECRET_EMAIL,
+        SUPERADMIN_NOTIFICATION_EMAIL,
+        SUPERADMIN_SYNC_EMAIL,
+    ]
+    .iter()
+    .any(|reserved| reserved.eq_ignore_ascii_case(email))
+}
+
+/// Refuses an internal identity where an external identity is mapped to an address.
+pub fn refuse_reserved_email(email: &str) -> crate::error::Result<()> {
+    if is_reserved_email(email) {
+        return Err(crate::error::Error::BadRequest(format!(
+            "{email} is a reserved email address"
+        )));
+    }
+    Ok(())
+}
+
 pub const COOKIE_NAME: &str = "token";
 
 /// `password.login_type` of an account created for someone before they have signed in:
@@ -160,11 +183,30 @@ pub async fn resolve_username_to_email<'c>(
     .flatten())
 }
 
+/// Whether `g/{name}` names a group in this workspace. Instance groups are granted through the
+/// same `g/{name}` keys, so a name from either table is a group here. No authorization of its
+/// own: same contract as [`permissioned_as_exists`].
+pub async fn group_exists<'c>(
+    workspace_id: &str,
+    name: &str,
+    db: impl sqlx::PgExecutor<'c>,
+) -> crate::error::Result<bool> {
+    Ok(sqlx::query_scalar!(
+        "SELECT EXISTS(SELECT 1 FROM group_ WHERE workspace_id = $1 AND name = $2)
+            OR EXISTS(SELECT 1 FROM instance_group WHERE name = $2)",
+        workspace_id,
+        name
+    )
+    .fetch_one(db)
+    .await?
+    .unwrap_or(false))
+}
+
 /// Whether a permissioned_as names something that exists in this workspace.
 ///
 /// An existence probe over the non-RLS pool, no authorization of its own: callers must
-/// already be authorized for `w_id`. Same contract for [`permissioned_as_from_email`] and
-/// [`resolve_username_to_email`].
+/// already be authorized for `w_id`. Same contract for [`permissioned_as_from_email`],
+/// [`resolve_username_to_email`] and [`group_exists`].
 ///
 /// Accepts the three forms `username_to_permissioned_as` can produce: `u/{username}`,
 /// `g/{group}`, and a bare address when the username is itself email-shaped. Anything else
@@ -187,14 +229,7 @@ pub async fn permissioned_as_exists(
             .is_some());
     }
     if let Some(group) = permissioned_as.strip_prefix(PERMISSIONED_AS_GROUP_PREFIX) {
-        return Ok(sqlx::query_scalar!(
-            "SELECT EXISTS(SELECT 1 FROM group_ WHERE workspace_id = $1 AND name = $2)",
-            workspace_id,
-            group
-        )
-        .fetch_one(db)
-        .await?
-        .unwrap_or(false));
+        return group_exists(workspace_id, group, db).await;
     }
     // The bare form names an account acting without a `usr` row, not anyone who merely holds
     // that address: `u/{username}` is the canonical principal for a member, and the bare branch
@@ -285,14 +320,7 @@ pub async fn permissioned_as_from_email(
     else {
         return Ok(None);
     };
-    let exists = sqlx::query_scalar!(
-        "SELECT EXISTS(SELECT 1 FROM group_ WHERE workspace_id = $1 AND name = $2)",
-        workspace_id,
-        group
-    )
-    .fetch_one(&mut *conn)
-    .await?
-    .unwrap_or(false);
+    let exists = group_exists(workspace_id, group, &mut *conn).await?;
     Ok(exists.then(|| format!("{}{}", PERMISSIONED_AS_GROUP_PREFIX, group)))
 }
 
@@ -439,7 +467,7 @@ pub fn compute_highest_workspace_role(
 
 pub fn truncate_token(token: &str) -> String {
     if token.len() > 10 {
-        let mut s = token[..10].to_owned();
+        let mut s = crate::utils::truncate_bytes(token, 10).to_owned();
         s.push_str("*****");
         s
     } else {
@@ -450,6 +478,14 @@ pub fn truncate_token(token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_identities_are_reserved_in_any_case() {
+        assert!(is_reserved_email("Superadmin_Secret@windmill.dev"));
+        assert!(is_reserved_email(" superadmin_sync@windmill.dev"));
+        assert!(refuse_reserved_email(SUPERADMIN_NOTIFICATION_EMAIL).is_err());
+        assert!(refuse_reserved_email("someone@windmill.dev").is_ok());
+    }
 
     #[test]
     fn test_username_to_permissioned_as() {

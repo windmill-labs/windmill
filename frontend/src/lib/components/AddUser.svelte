@@ -1,12 +1,11 @@
 <script lang="ts">
 	import { createEventDispatcher } from 'svelte'
-	import { globalEmailInvite, superadmin, workspaceStore, enterpriseLicense } from '$lib/stores'
+	import { superadmin, workspaceStore, enterpriseLicense } from '$lib/stores'
 	import { SettingService, UserService, WorkspaceService, type EffectiveRole } from '$lib/gen'
 	import { Button } from './common'
 	import Popover from './meltComponents/Popover.svelte'
 	import { sendUserToast } from '$lib/toast'
-	import { isCloudHosted } from '$lib/cloud'
-	import { goto } from '$lib/navigation'
+	import { toastMemberAdded } from './settings/memberAddedToast'
 	import ToggleButtonGroup from './common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from './common/toggleButton-v2/ToggleButton.svelte'
 	import Toggle from './Toggle.svelte'
@@ -121,34 +120,9 @@
 				sendUserToast(`Failed to add ${email}: ${e?.body ?? e}`, true)
 				return
 			}
-			sendUserToast(`Added ${email}`)
 			// The picker excludes members server-side, so it has to refetch to drop this one.
 			addedCount++
-			if (!(await UserService.existsEmail({ email }))) {
-				let isSuperadmin = $superadmin
-				if (!isCloudHosted()) {
-					const emailCopy = email
-					sendUserToast(
-						`User ${email} is not registered yet on the instance. ${
-							!isSuperadmin
-								? `If not using SSO, ask an administrator to add ${email} to the instance`
-								: ''
-						}`,
-						true,
-						isSuperadmin
-							? [
-									{
-										label: 'Add user to the instance',
-										callback: () => {
-											$globalEmailInvite = emailCopy
-											goto('#superadmin-settings')
-										}
-									}
-								]
-							: []
-					)
-				}
-			}
+			await toastMemberAdded(email, 'Added')
 		}
 		dispatch('new')
 	}

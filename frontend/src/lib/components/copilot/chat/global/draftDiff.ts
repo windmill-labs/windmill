@@ -35,6 +35,29 @@ export function toStableYaml(value: unknown): string {
 	)
 }
 
+// An app icon's image is a data URL of up to 64 KB, which the model would read in full: the patch
+// names it by a hash, which still shows a changed image (`icon_for_model` on the server).
+function withImageIconHashed(value: unknown): unknown {
+	if (value === null || typeof value !== 'object' || Array.isArray(value)) return value
+	const icon = (value as { icon?: unknown }).icon as { kind?: unknown; src?: unknown } | undefined
+	if (icon?.kind !== 'image' || typeof icon.src !== 'string') return value
+	return { ...value, icon: { kind: 'image', hash: stringHash(icon.src) } }
+}
+
+/** cyrb53: a 53-bit string hash, enough to tell two images apart. */
+function stringHash(text: string): string {
+	let h1 = 0xdeadbeef
+	let h2 = 0x41c6ce57
+	for (let i = 0; i < text.length; i++) {
+		const c = text.charCodeAt(i)
+		h1 = Math.imul(h1 ^ c, 2654435761)
+		h2 = Math.imul(h2 ^ c, 1597334677)
+	}
+	h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
+	h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
+	return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16)
+}
+
 /** Unified patch between two sides of a workspace item.
  * Returns '' when the two sides are identical. */
 export function yamlValuePatch(
@@ -43,8 +66,8 @@ export function yamlValuePatch(
 	beforeLabel: string,
 	afterLabel: string
 ): string {
-	const beforeYaml = toStableYaml(before)
-	const afterYaml = toStableYaml(after)
+	const beforeYaml = toStableYaml(withImageIconHashed(before))
+	const afterYaml = toStableYaml(withImageIconHashed(after))
 	if (beforeYaml === afterYaml) return ''
 	return createTwoFilesPatch(beforeLabel, afterLabel, beforeYaml, afterYaml, '', '', { context: 3 })
 }

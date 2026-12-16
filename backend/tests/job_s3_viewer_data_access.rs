@@ -7,7 +7,6 @@
 
 use serde_json::json;
 use sqlx::{Pool, Postgres};
-use uuid::Uuid;
 use windmill_test_utils::*;
 
 /// A job of `test-user-3`, run for `viewer`, reading data as that viewer or not.
@@ -16,7 +15,7 @@ async fn job_token(
     viewer: Option<&str>,
     viewer_data_access: bool,
 ) -> anyhow::Result<String> {
-    let id = Uuid::new_v4();
+    let id = queued_job_id(db).await;
     sqlx::query(
         "INSERT INTO v2_job (id, workspace_id, created_by, permissioned_as, permissioned_as_email,
             kind, script_lang, runnable_path, tag)

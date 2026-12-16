@@ -69,6 +69,8 @@ function normalizeAppDraftValue(value: AppDraftValue): AppDraftValue {
 		policy: value.policy === undefined ? undefined : clone(value.policy),
 		custom_path: value.custom_path,
 		labels: value.labels,
+		// `null` removes the deployed icon: dropping it here would bring that icon back.
+		icon: value.icon,
 		// Carry the fork-base version through the whitelist — it is dropped on every
 		// save otherwise, which would defeat the stale-draft check.
 		parent_version: value.parent_version,
@@ -659,6 +661,15 @@ export function readLocalDraftCellByKind(
 ): unknown | undefined {
 	const storagePath = resolveDraftStoragePath(workspace, itemKind, path)
 	return UserDraft.get(itemKind, storagePath, { workspace })
+}
+
+/** Whether the user holds a classic (low-code) app draft at `path`, in an open
+ * editor's cell or on the server. */
+export async function hasClassicAppDraft(workspace: string, path: string): Promise<boolean> {
+	if (readLocalDraftCellByKind(workspace, 'app', path) !== undefined) return true
+	const storagePath = resolveDraftStoragePath(workspace, 'app', path)
+	const resp = await DraftService.getOwnDraft({ workspace, kind: 'app', path: storagePath })
+	return resp?.value !== undefined && resp?.value !== null
 }
 
 /** Flush every parked local draft autosave for the workspace so the server

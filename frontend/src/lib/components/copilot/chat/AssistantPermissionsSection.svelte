@@ -6,15 +6,23 @@ The assistant acts with the user's own rights, but its write tools go through dr
 a restricted role the second column can be narrower.
 -->
 <script lang="ts">
-	import { Badge, Section } from '$lib/components/common'
-	import { Check, Minus } from 'lucide-svelte'
+	import { Badge, Button, Section } from '$lib/components/common'
+	import { Check, Minus, X } from 'lucide-svelte'
+	import { forgetTargetInWorkspace, workspaceAllowedTargets } from './outboundAllowances'
 	import { userWorkspaces } from '$lib/stores'
 	import { useActingUser } from '$lib/actingUser.svelte'
 	import { capitalize } from '$lib/utils/capitalize'
 	import { capabilitiesIn, isRestricted } from '$lib/roleCapabilities'
 	import { OPERATOR_SETTINGS_LOCATION, permissionRows, roleName } from './assistantPermissions'
 
-	let { ws }: { ws: string } = $props()
+	let {
+		ws,
+		active = false
+	}: {
+		ws: string
+		/** Whether this is the section on screen: the list below is read again each time it is. */
+		active?: boolean
+	} = $props()
 
 	const acting = useActingUser(() => ws)
 
@@ -25,6 +33,16 @@ a restricted role the second column can be narrower.
 	let role = $derived(user ? roleName(user, entry) : undefined)
 	let rows = $derived(user ? permissionRows(user, caps) : [])
 	let chatNarrower = $derived(rows.some((r) => r.user && !r.assistant))
+
+	// A card in any chat can add one, so the list is read each time the section is shown.
+	let removed = $state(0)
+	const allowed = $derived.by(() => {
+		void removed
+		return active ? workspaceAllowedTargets(ws) : []
+	})
+	function targetLabel(key: string): string {
+		return key.startsWith('mcp:') ? `MCP server ${key.slice(4)}` : key.replace(/^web:/, '')
+	}
 </script>
 
 <Section
@@ -84,6 +102,28 @@ a restricted role the second column can be narrower.
 					A workspace admin can give your role more rights in {OPERATOR_SETTINGS_LOCATION}.
 				</p>
 			{/if}
+		</div>
+	{/if}
+
+	{#if allowed.length > 0}
+		<div class="flex flex-col gap-1 text-xs">
+			<span class="text-2xs text-secondary">Reached without asking in every chat here</span>
+			{#each allowed as key (key)}
+				<div class="flex max-w-sm items-center justify-between gap-2">
+					<span class="truncate text-primary">{targetLabel(key)}</span>
+					<Button
+						variant="subtle"
+						unifiedSize="2xs"
+						iconOnly
+						startIcon={{ icon: X }}
+						title="Ask again before reaching {targetLabel(key)}"
+						on:click={() => {
+							forgetTargetInWorkspace(ws, key)
+							removed++
+						}}
+					/>
+				</div>
+			{/each}
 		</div>
 	{/if}
 </Section>
