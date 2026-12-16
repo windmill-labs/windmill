@@ -516,7 +516,7 @@
 								</div>
 								<div class="p-4 rounded bg-surface-tertiary shadow-sm">
 									<label class="block pb-6">
-										<span class="text-primary font-semibold text-xs">Login button name</span>
+										<span class="text-primary font-semibold text-xs">Display name</span>
 										<span class="block text-secondary font-normal text-xs"
 											>Shown on the login page as "Continue with &lt;name&gt;". Leave empty to use the provider name.</span
 										>
