@@ -626,7 +626,7 @@ dependencies = [
  "futures-core",
  "libc",
  "portable-atomic",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "rustix 1.1.6",
  "tokio",
  "tokio-stream",
@@ -1767,7 +1767,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "regex",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "shlex 1.3.0",
  "syn 2.0.119",
 ]
@@ -1787,7 +1787,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "regex",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "shlex 1.3.0",
  "syn 2.0.119",
 ]
@@ -4214,7 +4214,7 @@ version = "0.46.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57e5e72b38015b5e478b8d739dfa818d563329e03a72d6ce5cfb2ecbcd7f8d41"
 dependencies = [
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
 ]
 
 [[package]]
@@ -4933,7 +4933,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf592ae6a864437e98ef9c6ae7936b822077e9d038a3a48ee081ab92313afad4"
 dependencies = [
  "num-bigint",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "swc_atoms",
  "swc_common",
  "swc_ecma_ast",
@@ -5250,9 +5250,9 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "erased-serde"
-version = "0.4.11"
+version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e59b668157f32d3459d4bd634861a06ffa2503a461ca5f0916b9f0252605e66"
+checksum = "8c54bb9649de9c5a40d6b8cca14d0f3d5e785b4351af73ba52de5e3b98809075"
 dependencies = [
  "serde",
  "serde_core",
@@ -6546,7 +6546,7 @@ dependencies = [
  "hashbrown 0.14.5",
  "new_debug_unreachable",
  "once_cell",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "triomphe",
 ]
 
@@ -7192,9 +7192,9 @@ checksum = "71dd52191aae121e8611f1e8dc3e324dd0dd1dee1e6dd91d10ee07a3cfb4d9d8"
 
 [[package]]
 name = "inventory"
-version = "0.3.25"
+version = "0.3.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6928282826c822ad91bf1c9a1cb90a30ba1c26770749929b4656cd6be829cd7c"
+checksum = "2f6a34cdc93c0207f6866c9d06c997c5d1dba66f39aac2866d351f5911f67da1"
 dependencies = [
  "rustversion",
 ]
@@ -7456,9 +7456,9 @@ dependencies = [
 
 [[package]]
 name = "jobserver"
-version = "0.1.35"
+version = "0.1.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
@@ -10642,7 +10642,7 @@ dependencies = [
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "rustls 0.23.40",
  "socket2 0.6.7",
  "thiserror 2.0.21",
@@ -10665,7 +10665,7 @@ dependencies = [
  "rand 0.10.5",
  "rand_pcg",
  "ring 0.17.14",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "rustls 0.23.40",
  "rustls-pki-types",
  "slab",
@@ -11500,7 +11500,7 @@ dependencies = [
  "ruff_python_trivia",
  "ruff_source_file",
  "ruff_text_size",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "thin-vec",
  "thiserror 2.0.21",
 ]
@@ -11521,7 +11521,7 @@ dependencies = [
  "ruff_python_trivia",
  "ruff_text_size",
  "ruff_unicode_names2",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "stacker",
  "static_assertions",
  "thin-vec",
@@ -11539,7 +11539,7 @@ dependencies = [
  "memchr",
  "ruff_source_file",
  "ruff_text_size",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "unicode-ident",
  "unicode-normalization",
 ]
@@ -11664,9 +11664,9 @@ checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.4"
+version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
 name = "rustc_version"
@@ -12804,7 +12804,7 @@ dependencies = [
  "data-encoding",
  "debugid",
  "if_chain",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
  "unicode-id-start",
@@ -13255,7 +13255,7 @@ dependencies = [
  "allocator-api2",
  "bumpalo",
  "hashbrown 0.14.5",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
 ]
 
 [[package]]
@@ -13284,7 +13284,7 @@ dependencies = [
  "new_debug_unreachable",
  "num-bigint",
  "once_cell",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "siphasher 0.3.11",
  "swc_atoms",
@@ -13333,7 +13333,7 @@ dependencies = [
  "num-bigint",
  "once_cell",
  "phf 0.11.3",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "string_enum",
  "swc_atoms",
@@ -13354,7 +13354,7 @@ dependencies = [
  "num-bigint",
  "once_cell",
  "regex",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "ryu-js",
  "serde",
  "swc_allocator",
@@ -13388,7 +13388,7 @@ dependencies = [
  "either",
  "num-bigint",
  "phf 0.11.3",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "seq-macro",
  "serde",
  "smallvec",
@@ -13408,7 +13408,7 @@ checksum = "c675d14700c92f12585049b22b02356f1e142f4b0c32a4d0eb4b7a968a4c0c1e"
 dependencies = [
  "anyhow",
  "pathdiff",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "swc_atoms",
  "swc_common",
@@ -13442,7 +13442,7 @@ dependencies = [
  "once_cell",
  "par-core",
  "phf 0.11.3",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "swc_atoms",
  "swc_common",
@@ -13485,7 +13485,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39b3b34f6a28348416174912009d09994ab71c867682ec78d641a9feb3a96b4e"
 dependencies = [
  "either",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "swc_atoms",
  "swc_common",
@@ -13506,7 +13506,7 @@ dependencies = [
  "bytes-str",
  "indexmap 2.15.0",
  "once_cell",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "sha1",
  "string_enum",
@@ -13527,7 +13527,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3872c006ccfdcc19f1cf5c01c15915a69964ba7982c9f581cdb7e727e77b9a2c"
 dependencies = [
  "bytes-str",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "swc_atoms",
  "swc_common",
@@ -13548,7 +13548,7 @@ dependencies = [
  "num_cpus",
  "once_cell",
  "par-core",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "ryu-js",
  "swc_atoms",
  "swc_common",
@@ -13606,7 +13606,7 @@ dependencies = [
  "data-encoding",
  "debugid",
  "if_chain",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
  "unicode-id-start",
@@ -13851,7 +13851,7 @@ dependencies = [
  "oneshot",
  "rayon",
  "regex",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
  "sketches-ddsketch",
@@ -15828,7 +15828,7 @@ dependencies = [
 
 [[package]]
 name = "windmill"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -15919,7 +15919,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-ai"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -15954,7 +15954,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-alerting"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "axum",
  "chrono",
@@ -15967,7 +15967,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -16112,7 +16112,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-agent-workers"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16136,7 +16136,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-assets"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16154,7 +16154,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-auth"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -16183,7 +16183,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-client"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
@@ -16193,7 +16193,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-configs"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16210,7 +16210,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-debug"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -16232,7 +16232,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-embeddings"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -16255,7 +16255,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-flow-conversations"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16271,7 +16271,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-flows"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16293,7 +16293,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-groups"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16315,7 +16315,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-inputs"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16329,7 +16329,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-integration-tests"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -16366,7 +16366,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-jobs"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -16394,7 +16394,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-npm-proxy"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16422,7 +16422,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-openapi"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -16444,7 +16444,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-schedule"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16463,7 +16463,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-scripts"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -16506,7 +16506,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-settings"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -16538,7 +16538,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-sse"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "lazy_static",
  "serde",
@@ -16550,7 +16550,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-users"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "argon2",
  "axum",
@@ -16579,7 +16579,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-workers"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16594,7 +16594,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-api-workspaces"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "axum",
  "chrono",
@@ -16633,7 +16633,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-audit"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "chrono",
  "lazy_static",
@@ -16648,7 +16648,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-autoscaling"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -16667,7 +16667,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-common"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "aes-gcm",
  "aho-corasick",
@@ -16790,7 +16790,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-dep-map"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "chrono",
  "futures",
@@ -16810,7 +16810,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-git-sync"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "regex",
  "serde",
@@ -16827,7 +16827,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-indexer"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "astral-tokio-tar",
@@ -16854,7 +16854,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-jseval"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -16871,7 +16871,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-macros"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "itertools 0.14.0",
  "lazy_static",
@@ -16887,7 +16887,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-mcp"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -16909,7 +16909,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-native-triggers"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -16941,7 +16941,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-oauth"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -16966,7 +16966,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-object-store"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -17002,7 +17002,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-operator"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -17021,7 +17021,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parse-helper"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -17050,7 +17050,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "chrono",
  "convert_case 0.6.0",
@@ -17060,7 +17060,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-bash"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -17072,7 +17072,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-csharp"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -17084,7 +17084,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-go"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "gosyn",
@@ -17096,7 +17096,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-graphql"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -17108,7 +17108,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-java"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -17120,7 +17120,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-nu"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "nu-parser",
@@ -17131,7 +17131,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-php"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "itertools 0.14.0",
@@ -17142,7 +17142,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-py"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "itertools 0.14.0",
@@ -17159,7 +17159,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-py-asset"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "ruff_python_ast",
@@ -17170,7 +17170,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-py-imports"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-recursion",
@@ -17191,7 +17191,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-r"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -17204,7 +17204,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-ruby"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -17218,7 +17218,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-rust"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "convert_case 0.6.0",
@@ -17236,7 +17236,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-sql"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -17249,7 +17249,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-sql-asset"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -17261,7 +17261,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-ts"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -17279,7 +17279,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-ts-asset"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "serde-wasm-bindgen",
@@ -17295,7 +17295,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-wac"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "ruff_python_ast",
@@ -17312,7 +17312,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-parser-yaml"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -17326,7 +17326,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-queue"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-recursion",
@@ -17364,7 +17364,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-runtime-nativets"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "const_format",
@@ -17404,7 +17404,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-sql-datatype-parser-wasm"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "getrandom 0.3.4",
  "wasm-bindgen",
@@ -17415,7 +17415,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-store"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-recursion",
@@ -17450,7 +17450,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-test-utils"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17474,7 +17474,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17506,7 +17506,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-amqp"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17533,7 +17533,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-azure"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17566,7 +17566,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-email"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17586,7 +17586,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-gcp"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17620,7 +17620,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-http"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17657,7 +17657,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-kafka"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17680,7 +17680,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-mqtt"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17704,7 +17704,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-nats"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -17728,7 +17728,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-postgres"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17763,7 +17763,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-sqs"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17791,7 +17791,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-trigger-websocket"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -17817,7 +17817,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-types"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -17837,7 +17837,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-worker"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "anyhow",
  "async-once-cell",
@@ -17956,7 +17956,7 @@ dependencies = [
 
 [[package]]
 name = "windmill-worker-volumes"
-version = "1.910.0"
+version = "1.910.1"
 dependencies = [
  "bytes",
  "fs4",
@@ -18843,9 +18843,9 @@ dependencies = [
 
 [[package]]
 name = "zlib-rs"
-version = "0.6.9"
+version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zmij"
@@ -18896,15 +18896,15 @@ dependencies = [
 
 [[package]]
 name = "zune-core"
-version = "0.5.4"
+version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18"
+checksum = "3514e5fd6f1c692bc739bae3db0800e91556c305919b06c4d757f69be1da4453"
 
 [[package]]
 name = "zune-jpeg"
-version = "0.5.15"
+version = "0.5.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
+checksum = "6eb1cee40a2340f6da285a47e41ff72a40a3a62b23ded56a1612683014489165"
 dependencies = [
  "zune-core",
 ]
