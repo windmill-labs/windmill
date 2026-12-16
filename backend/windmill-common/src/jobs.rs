@@ -96,10 +96,11 @@ pub fn sanitize_untrusted_args(args: &mut HashMap<String, Box<RawValue>>) {
 }
 
 pub async fn get_has_preprocessor_from_content_and_lang(
+    w_id: &str,
     content: &str,
     language: &ScriptLang,
 ) -> error::Result<bool> {
-    let ctx = windmill_parse_helper::ParseCtx::NONE;
+    let ctx = windmill_parse_helper::ParseCtx::workspace(w_id);
     let has_preprocessor = match language {
         ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => {
             let args = windmill_parse_helper::ts_signature(&ctx, &content, true, true, None).await?;
@@ -359,6 +360,7 @@ pub async fn script_path_to_payload<'e>(
             let hub_script = get_full_hub_script_by_id(hub_id, &HTTP_CLIENT, None).await?;
 
             let has_preprocessor = get_has_preprocessor_from_content_and_lang(
+                w_id,
                 &hub_script.content,
                 &hub_script.language,
             )

@@ -7944,18 +7944,30 @@ struct BatchReRunQueryReturnType {
     created_by: String,
 }
 
+enum BatchRerunEvalError {
+    TimeLimit(Error),
+    Other(Error),
+}
+
 async fn batch_rerun_compute_js_expression(
     expr: String,
     job: BatchReRunQueryReturnType,
-) -> error::Result<Box<RawValue>> {
+) -> Result<Box<RawValue>, BatchRerunEvalError> {
     let job_no_schema = BatchReRunQueryReturnType { schema: None, ..job };
-    let job_value =
-        serde_json::to_value(&job_no_schema).map_err(|e| Error::ExecutionErr(e.to_string()))?;
+    let job_value = serde_json::to_value(&job_no_schema)
+        .map_err(|e| BatchRerunEvalError::Other(Error::ExecutionErr(e.to_string())))?;
     let mut globals = std::collections::HashMap::new();
     globals.insert("job".to_string(), job_value);
     windmill_jseval::eval_simple_js(expr, globals)
         .await
-        .map_err(|e| Error::ExecutionErr(e.to_string()))
+        .map_err(|e| {
+            let err = Error::ExecutionErr(e.to_string());
+            if windmill_jseval::is_time_limit(&e) {
+                BatchRerunEvalError::TimeLimit(err)
+            } else {
+                BatchRerunEvalError::Other(err)
+            }
+        })
 }
 
 async fn batch_rerun_jobs(
@@ -8062,9 +8074,13 @@ fn batch_rerun_jobs_inner(
                 &body.job_ids,
                 w_id
             ).fetch(&db);
+        // An expression that ran out of time for one job would for the next, so it is not
+        // evaluated again within this request.
+        let mut timed_out = std::collections::HashSet::new();
         while let Some(Ok(job)) = job_stream.next().await {
             let job_result =
-                batch_rerun_handle_job(&job, &authed, &db, &user_db, &w_id, &body).await;
+                batch_rerun_handle_job(&job, &authed, &db, &user_db, &w_id, &body, &mut timed_out)
+                    .await;
             let send_to_stream_result = tx
                 .send(match job_result {
                     Ok(uuid) => format!("{}\n", uuid),
@@ -8087,6 +8103,7 @@ async fn batch_rerun_handle_job(
     user_db: &UserDB,
     w_id: &String,
     body: &BatchReRunJobsBodyArgs,
+    timed_out: &mut std::collections::HashSet<String>,
 ) -> error::Result<String> {
     // The source jobs are selected on the root pool, and a rerun copies their args into a
     // job the caller owns, so each one must pass the same read gate as `jobs_u/get`.
@@ -8155,10 +8172,23 @@ async fn batch_rerun_handle_job(
                 replaced.insert(property_name);
             }
             InputTransform::Javascript { expr } => {
-                args.insert(
-                    property_name.clone(),
-                    batch_rerun_compute_js_expression(expr.clone(), job.clone()).await?,
-                );
+                if timed_out.contains(expr) {
+                    return Err(Error::ExecutionErr(format!(
+                        "the expression for `{property_name}` was not evaluated: it took longer \
+                         than the limit of {} ms for an earlier job of this batch",
+                        windmill_jseval::EVAL_TIMEOUT_MS
+                    )));
+                }
+                let value = match batch_rerun_compute_js_expression(expr.clone(), job.clone()).await
+                {
+                    Err(BatchRerunEvalError::TimeLimit(e)) => {
+                        timed_out.insert(expr.clone());
+                        return Err(e);
+                    }
+                    Err(BatchRerunEvalError::Other(e)) => return Err(e),
+                    Ok(v) => v,
+                };
+                args.insert(property_name.clone(), value);
                 replaced.insert(property_name);
             }
             InputTransform::Ai => {}

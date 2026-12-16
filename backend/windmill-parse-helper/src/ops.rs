@@ -139,6 +139,16 @@ pub(crate) enum ParseOp {
     RubyRequirements {
         code: String,
     },
+    YamlToJson {
+        code: String,
+        /// Reads tagged values as their value and skips keys that are not strings, instead of
+        /// refusing the document, as a `serde_yml::Value` reader sees it.
+        #[serde(default)]
+        lenient: bool,
+    },
+    TsTranspile {
+        code: String,
+    },
 }
 
 impl ParseOp {
@@ -181,6 +191,8 @@ impl ParseOp {
             ParseOp::RComments { .. } => "r_comments",
             ParseOp::RubySignature { .. } => "ruby_signature",
             ParseOp::RubyRequirements { .. } => "ruby_requirements",
+            ParseOp::YamlToJson { .. } => "yaml_to_json",
+            ParseOp::TsTranspile { .. } => "ts_transpile",
         }
     }
 
@@ -217,7 +229,9 @@ impl ParseOp {
             | ParseOp::RSourceImports { code, .. }
             | ParseOp::RComments { code }
             | ParseOp::RubySignature { code }
-            | ParseOp::RubyRequirements { code } => code.len(),
+            | ParseOp::RubyRequirements { code }
+            | ParseOp::YamlToJson { code, .. }
+            | ParseOp::TsTranspile { code } => code.len(),
             ParseOp::SqlSdkAssets { sql, .. } => sql.len(),
             ParseOp::SqlIsSingleExpression { expr }
             | ParseOp::SqlIsSingleFunctionCall { expr }
@@ -452,6 +466,39 @@ pub(crate) fn execute(op: ParseOp) -> Result<ParseOutput, ErrorChain> {
         }
         #[cfg(not(feature = "ruby"))]
         RubySignature { .. } | RubyRequirements { .. } => not_built("ruby"),
+        YamlToJson { code, lenient: false } => serde_yml::from_str::<serde_json::Value>(&code)
+            .map(ParseOutput::Json)
+            .map_err(anyhow::Error::from),
+        YamlToJson { code, lenient: true } => serde_yml::from_str::<serde_yml::Value>(&code)
+            .map(|v| ParseOutput::Json(yaml_as_json(v)))
+            .map_err(anyhow::Error::from),
+        #[cfg(feature = "nativets")]
+        TsTranspile { code } => crate::transpile::transpile_ts(code).map(ParseOutput::Text),
+        #[cfg(not(feature = "nativets"))]
+        TsTranspile { .. } => Err(anyhow::anyhow!(
+            "TypeScript transpiling is not supported by this build (missing the `deno_core` \
+             feature)"
+        )),
     };
     r.map_err(|e| error_chain(&e))
+}
+
+fn yaml_as_json(v: serde_yml::Value) -> serde_json::Value {
+    use serde_yml::Value as Y;
+    match v {
+        Y::Null => serde_json::Value::Null,
+        Y::Bool(b) => b.into(),
+        Y::Number(n) => serde_json::to_value(n).unwrap_or(serde_json::Value::Null),
+        Y::String(s) => s.into(),
+        Y::Sequence(items) => items.into_iter().map(yaml_as_json).collect(),
+        Y::Mapping(m) => m
+            .into_iter()
+            .filter_map(|(k, v)| match k {
+                Y::String(k) => Some((k, yaml_as_json(v))),
+                _ => None,
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        Y::Tagged(t) => yaml_as_json(t.value),
+    }
 }

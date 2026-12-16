@@ -17,6 +17,8 @@ mod pool;
 mod protocol;
 #[cfg(unix)]
 mod sandbox;
+#[cfg(feature = "nativets")]
+mod transpile;
 mod wire;
 
 use std::path::PathBuf;

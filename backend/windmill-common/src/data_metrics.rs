@@ -145,15 +145,18 @@ pub async fn sync_metric_catalog(
                 .map(|d| (KIND_DIMENSION, &d.name, d.expr.as_str())),
         )
         .collect();
+    let budget =
+        windmill_parse_helper::Budget::new(crate::schema_contracts::SCHEMA_CHECK_PARSE_BUDGET);
+    let ctx = windmill_parse_helper::ParseCtx::new(w_id, script_path);
+    let not_checked = |kind: &str, name: &str, e: anyhow::Error| {
+        Error::BadRequest(format!("{kind} `{name}` could not be checked: {e:#}"))
+    };
     for (kind, name, body) in declarations {
         if let Some(e) = windmill_parser_sql_asset::sql_parse_limit_error(body) {
             return Err(Error::BadRequest(format!("{kind} `{name}`: {e}")));
         }
-        let check = windmill_parse_helper::sql_is_single_expression(
-            &windmill_parse_helper::ParseCtx::new(w_id, script_path),
-            body,
-        );
-        if !check.await {
+        let check = windmill_parse_helper::sql_is_single_expression_within(&ctx, &budget, body);
+        if !check.await.map_err(|e| not_checked(kind, name, e))? {
             return Err(Error::BadRequest(format!(
                 "{kind} `{name}` must be a single SQL expression; `{body}` is not \
                  (it would be executed by anyone reading this table's metrics)"
@@ -169,11 +172,12 @@ pub async fn sync_metric_catalog(
         if m.filter.is_none() {
             continue;
         }
-        let check = windmill_parse_helper::sql_is_single_function_call(
-            &windmill_parse_helper::ParseCtx::new(w_id, script_path),
-            &m.expr,
-        );
-        if !check.await {
+        let check =
+            windmill_parse_helper::sql_is_single_function_call_within(&ctx, &budget, &m.expr);
+        if !check
+            .await
+            .map_err(|e| not_checked(KIND_MEASURE, &m.name, e))?
+        {
             return Err(Error::BadRequest(format!(
                 "measure `{}` has a `where` filter, so `{}` must be a single aggregate call \
                  (e.g. `sum(amount)`): a `where` on a composite like `sum(a)/count(b)` would \

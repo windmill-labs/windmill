@@ -1822,6 +1822,7 @@ async fn process_notify_event(
                                         for version in flow_versions {
                                             for trigger_kind in TriggerKind::iter() {
                                                 let key = (windmill_common::triggers::HubOrWorkspaceId::WorkspaceId(workspace_id.to_string()), version, trigger_kind);
+                                                windmill_common::triggers::RUNNABLE_FORMAT_FAILURE_CACHE.remove(&key);
                                                 windmill_common::triggers::RUNNABLE_FORMAT_VERSION_CACHE.remove(&key);
                                             }
                                         }

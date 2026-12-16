@@ -1094,7 +1094,7 @@ async fn is_noop_deploy_against_parent(
     let dbt_schema = matches!(language, ScriptLang::Dbt)
         .then(|| {
             windmill_parse_helper::dbt_arg_schema_blocking(
-                &windmill_parse_helper::ParseCtx::NONE,
+                &windmill_parse_helper::ParseCtx::workspace(&parent.workspace_id),
                 content,
             )
             .ok()
@@ -1311,8 +1311,9 @@ fn check_source_size(content: &str) -> Result<()> {
     let max_source_bytes = windmill_parser::max_parsed_source_bytes();
     if content.len() > max_source_bytes {
         return Err(Error::BadRequest(format!(
-            "the script's code is {} bytes, over the limit of {max_source_bytes} bytes (raise it \
-             with the PARSER_MAX_SOURCE_BYTES environment variable on servers and workers)",
+            "the script's code is {} bytes, over the limit of {max_source_bytes} bytes: move \
+             large data out of the code, into a resource, a variable or a file (an instance \
+             administrator can raise this limit)",
             content.len()
         )));
     }
@@ -1351,6 +1352,7 @@ fn refuse_stopped<T>(r: anyhow::Result<T>) -> Result<anyhow::Result<T>> {
 /// or code that does not parse; an error for code no parser takes or that the parser
 /// fails on.
 pub fn infer_main_schema(
+    w_id: &str,
     language: &ScriptLang,
     kind: Option<&ScriptKind>,
     content: &str,
@@ -1375,7 +1377,7 @@ pub fn infer_main_schema(
             sig
         })
     };
-    let ctx = windmill_parse_helper::ParseCtx::NONE;
+    let ctx = windmill_parse_helper::ParseCtx::workspace(w_id);
     let isolated = match language {
         ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => Some(
             windmill_parse_helper::ts_signature_blocking(&ctx, content, false, false, entrypoint),
@@ -1820,6 +1822,7 @@ async fn create_script_internal<'c>(
         // Code the server cannot parse keeps the previous version's schema, as it
         // does in the editor, rather than losing it for good.
         ns.schema = infer_main_schema(
+            &w_id,
             &ns.language,
             ns.kind.as_ref(),
             &ns.content,
@@ -2484,6 +2487,7 @@ async fn create_script_internal<'c>(
     // client deploying `assets: null` (e.g. broken wasm inference) must not
     // silently kill the producer side while `// on` subscribers stay wired.
     let effective_assets = crate::asset_inference::effective_script_assets(
+        &w_id,
         &ns.language,
         &ns.content,
         ns.assets.take(),
@@ -5646,8 +5650,9 @@ async fn check_schema_contracts(
 ) -> JsonResult<CheckSchemaContractsResponse> {
     windmill_common::workspaces::check_role_can_code(&db, &w_id, &authed, "check scripts").await?;
     check_source_size(&req.content)?;
-    let assets = crate::asset_inference::effective_script_assets(&req.language, &req.content, None)
-        .unwrap_or_default();
+    let assets =
+        crate::asset_inference::effective_script_assets(&w_id, &req.language, &req.content, None)
+            .unwrap_or_default();
     let mut ann = parse_pipeline_annotations(&req.content);
     if let Some(path) = req.path.as_deref() {
         ann = ann.for_script(path);

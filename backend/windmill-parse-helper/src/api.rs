@@ -2,6 +2,7 @@
 //! thread on a helper, and a `_blocking` form for synchronous callers.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use windmill_parser::asset_parser::{AssetKind, ParseAssetsOutput, ParseAssetsResult};
 use windmill_parser::MainArgSignature;
@@ -14,22 +15,30 @@ use std::future::Future;
 use crate::{pool, OwnedCtx, ParseCtx};
 
 /// Owns everything it needs, so the future is `Send + 'static` whatever the caller borrowed.
-async fn dispatch(ctx: OwnedCtx, op: ParseOp) -> anyhow::Result<ParseOutput> {
+async fn dispatch(
+    ctx: OwnedCtx,
+    op: ParseOp,
+    deadline: Option<Instant>,
+) -> anyhow::Result<ParseOutput> {
     if !pool::isolated() {
         return execute(op).map_err(rebuild_error);
     }
-    tokio::task::spawn_blocking(move || dispatch_blocking(&ctx.borrow(), op))
+    tokio::task::spawn_blocking(move || dispatch_blocking(&ctx.borrow(), op, deadline))
         .await
         .map_err(|e| anyhow::anyhow!("the parse did not complete: {e}"))?
 }
 
-fn dispatch_blocking(ctx: &ParseCtx<'_>, op: ParseOp) -> anyhow::Result<ParseOutput> {
+fn dispatch_blocking(
+    ctx: &ParseCtx<'_>,
+    op: ParseOp,
+    deadline: Option<Instant>,
+) -> anyhow::Result<ParseOutput> {
     if !pool::isolated() {
         return execute(op).map_err(rebuild_error);
     }
     // A synchronous caller on a runtime thread hands that thread's other tasks to the rest of
     // the runtime while it waits, rather than holding them for up to the parse timeout.
-    let call = || pool::call(op, ctx);
+    let call = || pool::call(op, ctx, deadline);
     let answer = match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(call)
@@ -39,7 +48,10 @@ fn dispatch_blocking(ctx: &ParseCtx<'_>, op: ParseOp) -> anyhow::Result<ParseOut
     match answer {
         Ok(Ok(out)) => Ok(out),
         Ok(Err(chain)) => Err(rebuild_error(chain)),
-        Err(failure) => Err(anyhow::Error::new(ParseStopped(failure.message(config())))),
+        Err(failure) => Err(anyhow::Error::new(ParseStopped {
+            message: failure.message(config()),
+            transient: failure.is_transient(),
+        })),
     }
 }
 
@@ -47,11 +59,22 @@ fn dispatch_blocking(ctx: &ParseCtx<'_>, op: ParseOp) -> anyhow::Result<ParseOut
 /// no process was free. Distinct from the parser refusing the source, which callers may
 /// tolerate where this must fail the request.
 #[derive(Debug)]
-pub struct ParseStopped(pub String);
+pub struct ParseStopped {
+    message: String,
+    transient: bool,
+}
+
+impl ParseStopped {
+    /// Whether the same source may parse when tried again (the pool was busy, or the request's
+    /// budget ran out), as opposed to a stop this source causes every time.
+    pub fn is_transient(&self) -> bool {
+        self.transient
+    }
+}
 
 impl std::fmt::Display for ParseStopped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -60,6 +83,30 @@ impl std::error::Error for ParseStopped {}
 /// Whether `e` is a [`ParseStopped`].
 pub fn is_stopped(e: &anyhow::Error) -> bool {
     e.downcast_ref::<ParseStopped>().is_some()
+}
+
+/// The time all the parses made for one request may take together, waiting for a helper
+/// included. A parse still running when it is spent is stopped, and every later one fails at
+/// once, so a request that parses many member-written fragments holds helpers for this long at
+/// most.
+#[derive(Clone, Copy, Debug)]
+pub struct Budget {
+    deadline: Instant,
+    total: Duration,
+}
+
+impl Budget {
+    pub fn new(total: Duration) -> Self {
+        Budget { deadline: Instant::now() + total, total }
+    }
+
+    pub fn total(&self) -> Duration {
+        self.total
+    }
+
+    pub fn is_spent(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
 }
 
 fn unexpected(out: ParseOutput) -> anyhow::Error {
@@ -124,12 +171,12 @@ macro_rules! entry {
             ctx: &ParseCtx<'_>,
             $($arg: $ty),*
         ) -> impl Future<Output = anyhow::Result<$ret>> + Send + 'static {
-            let answer = dispatch(ctx.owned(), $op);
+            let answer = dispatch(ctx.owned(), $op, None);
             async move { $conv(answer.await?) }
         }
         $(#[$doc])*
         pub fn $blocking(ctx: &ParseCtx<'_>, $($arg: $ty),*) -> anyhow::Result<$ret> {
-            $conv(dispatch_blocking(ctx, $op)?)
+            $conv(dispatch_blocking(ctx, $op, None)?)
         }
     };
 }
@@ -290,12 +337,14 @@ entry!(
 
 /// Defines a best-effort SQL expression check: `$fallback` when the expression cannot be parsed,
 /// whether the parser refused it or its helper was stopped, as the parser itself answers for an
-/// expression over its limits.
+/// expression over its limits. `$within` runs the check against a request's [`Budget`] and
+/// returns a stopped parse as an error instead of the fallback, so a request that checks many
+/// expressions can report that it stopped.
 macro_rules! sql_check {
-    ($(#[$doc:meta])* $name:ident, $blocking:ident, $variant:ident, $ret:ty, $conv:expr, $fallback:expr) => {
+    ($(#[$doc:meta])* $name:ident, $blocking:ident, $within:ident, $variant:ident, $ret:ty, $conv:expr, $fallback:expr) => {
         $(#[$doc])*
         pub fn $name(ctx: &ParseCtx<'_>, expr: &str) -> impl Future<Output = $ret> + Send + 'static {
-            let answer = dispatch(ctx.owned(), ParseOp::$variant { expr: expr.to_string() });
+            let answer = dispatch(ctx.owned(), ParseOp::$variant { expr: expr.to_string() }, None);
             async move {
                 match answer.await {
                     Ok(out) => $conv(out).unwrap_or($fallback),
@@ -305,9 +354,28 @@ macro_rules! sql_check {
         }
         $(#[$doc])*
         pub fn $blocking(ctx: &ParseCtx<'_>, expr: &str) -> $ret {
-            match dispatch_blocking(ctx, ParseOp::$variant { expr: expr.to_string() }) {
+            match dispatch_blocking(ctx, ParseOp::$variant { expr: expr.to_string() }, None) {
                 Ok(out) => $conv(out).unwrap_or($fallback),
                 Err(_) => $fallback,
+            }
+        }
+        $(#[$doc])*
+        pub fn $within(
+            ctx: &ParseCtx<'_>,
+            budget: &Budget,
+            expr: &str,
+        ) -> impl Future<Output = anyhow::Result<$ret>> + Send + 'static {
+            let answer = dispatch(
+                ctx.owned(),
+                ParseOp::$variant { expr: expr.to_string() },
+                Some(budget.deadline),
+            );
+            async move {
+                match answer.await {
+                    Ok(out) => Ok($conv(out).unwrap_or($fallback)),
+                    Err(e) if is_stopped(&e) => Err(e),
+                    Err(_) => Ok($fallback),
+                }
             }
         }
     };
@@ -317,6 +385,7 @@ sql_check!(
     /// `windmill_parser_sql_asset::is_single_sql_expression`.
     sql_is_single_expression,
     sql_is_single_expression_blocking,
+    sql_is_single_expression_within,
     SqlIsSingleExpression,
     bool,
     boolean,
@@ -326,6 +395,7 @@ sql_check!(
     /// `windmill_parser_sql_asset::is_single_function_call`.
     sql_is_single_function_call,
     sql_is_single_function_call_blocking,
+    sql_is_single_function_call_within,
     SqlIsSingleFunctionCall,
     bool,
     boolean,
@@ -335,6 +405,7 @@ sql_check!(
     /// `windmill_parser_sql_asset::measure_expr_may_aggregate`.
     sql_measure_may_aggregate,
     sql_measure_may_aggregate_blocking,
+    sql_measure_may_aggregate_within,
     SqlMeasureMayAggregate,
     bool,
     boolean,
@@ -344,10 +415,56 @@ sql_check!(
     /// `windmill_parser_sql_asset::extract_expr_column_idents`.
     sql_expr_column_idents,
     sql_expr_column_idents_blocking,
+    sql_expr_column_idents_within,
     SqlExprColumnIdents,
     Vec<String>,
     strings,
     Vec::new()
+);
+
+/// [`sql_assets`] against a request's [`Budget`].
+pub fn sql_assets_within(
+    ctx: &ParseCtx<'_>,
+    budget: &Budget,
+    code: &str,
+) -> impl Future<Output = anyhow::Result<ParseAssetsOutput>> + Send + 'static {
+    let answer = dispatch(
+        ctx.owned(),
+        ParseOp::SqlAssets { code: code.to_string() },
+        Some(budget.deadline),
+    );
+    async move { assets(answer.await?) }
+}
+
+fn json(out: ParseOutput) -> anyhow::Result<serde_json::Value> {
+    match out {
+        ParseOutput::Json(v) => Ok(v),
+        o => Err(unexpected(o)),
+    }
+}
+
+entry!(
+    /// `serde_yml::from_str::<serde_json::Value>`: YAML written by a member, loaded where its
+    /// aliases and nesting cannot exhaust the caller's memory.
+    yaml_to_json, yaml_to_json_blocking(code: &str) -> serde_json::Value =
+        ParseOp::YamlToJson { code: code.to_string(), lenient: false },
+    json
+);
+
+entry!(
+    /// [`yaml_to_json`] reading what a `serde_yml::Value` reader would: a tagged value as its
+    /// value, and only the keys that are strings.
+    yaml_to_json_lenient, yaml_to_json_lenient_blocking(code: &str) -> serde_json::Value =
+        ParseOp::YamlToJson { code: code.to_string(), lenient: true },
+    json
+);
+
+entry!(
+    /// TypeScript transpiled to JavaScript with `deno_ast`, as the native runtime runs it.
+    /// Needs the `nativets` feature.
+    ts_transpile, ts_transpile_blocking(code: &str) -> String =
+        ParseOp::TsTranspile { code: code.to_string() },
+    text
 );
 
 entry!(

@@ -2618,7 +2618,8 @@ pub async fn resolve_retry_chain_if_succeeded(
 
 /// Evaluate a `retry_if` JS expression. `result`/`previous_result` are the
 /// failure output and `flow_input` the job args. Defaults to retrying on eval
-/// error (an unevaluable gate shouldn't silently swallow retries).
+/// error (an unevaluable gate shouldn't silently swallow retries), except for an
+/// expression stopped at its time limit, which does not retry.
 #[cfg(feature = "quickjs")]
 async fn eval_retry_if(
     expr: &str,
@@ -2637,6 +2638,11 @@ async fn eval_retry_if(
     );
     match windmill_jseval::eval_simple_js(format!("Boolean({expr})"), globals).await {
         Ok(v) => v.get() == "true",
+        // An expression that never returns would hold every attempt for the full limit.
+        Err(e) if windmill_jseval::is_time_limit(&e) => {
+            tracing::warn!("retry_if expression stopped, not retrying: {e:#}");
+            false
+        }
         Err(e) => {
             tracing::warn!("Failed to evaluate retry_if expression, retrying anyway: {e:#}");
             true

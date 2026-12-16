@@ -26,8 +26,20 @@ use windmill_parser::asset_parser::{
 };
 use windmill_types::assets::{AssetKind, AssetWithAltAccessType};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::materialization::SchemaColumn;
+
+/// The time the parses of one schema check may take together, waiting for a parse helper
+/// included. A pipeline's annotations each parse in milliseconds; this stops a check whose
+/// expressions keep the parser busy, and reports where it stopped.
+pub const SCHEMA_CHECK_PARSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn stopped(what: String, e: anyhow::Error) -> Error {
+    Error::BadRequest(format!(
+        "the schema checks stopped at {what} (they may spend {} s parsing in all): {e:#}",
+        SCHEMA_CHECK_PARSE_BUDGET.as_secs()
+    ))
+}
 
 /// Columns the materialize engine adds/manages; never part of the captured
 /// schema, so consumer reads of them must not warn (`_wm_partition` is
@@ -322,20 +334,25 @@ pub enum MetricRefKind {
 /// unusual-but-valid aggregate.
 pub async fn check_measures_aggregate(
     workspace_id: &str,
+    budget: &windmill_parse_helper::Budget,
     measures: &[Measure],
     materialize: Option<&MaterializeSpec>,
-) -> Vec<ContractWarning> {
+) -> Result<Vec<ContractWarning>> {
     let mut warnings = vec![];
     let target = materialize
         .filter(|m| m.target_kind == windmill_parser::asset_parser::AssetKind::Ducklake)
         .map(|m| normalize_asset_path(&m.target_path))
         .unwrap_or_default();
     for m in measures {
-        let check = windmill_parse_helper::sql_measure_may_aggregate(
+        let check = windmill_parse_helper::sql_measure_may_aggregate_within(
             &windmill_parse_helper::ParseCtx::workspace(workspace_id),
+            budget,
             &m.expr,
         );
-        if check.await {
+        if check
+            .await
+            .map_err(|e| stopped(format!("`// measure {}`", m.name), e))?
+        {
             continue;
         }
         warnings.push(ContractWarning {
@@ -353,7 +370,7 @@ pub async fn check_measures_aggregate(
             ),
         });
     }
-    warnings
+    Ok(warnings)
 }
 
 /// A metric measure/dimension plus the column names its body reads, extracted by
@@ -435,7 +452,9 @@ pub async fn check_schema_contracts(
 ) -> Result<Vec<ContractWarning>> {
     // Whether a measure aggregates is a pure property of its expression, so this
     // check runs regardless of whether a schema has been captured.
-    let mut warnings = check_measures_aggregate(workspace_id, measures, materialize).await;
+    let budget = windmill_parse_helper::Budget::new(SCHEMA_CHECK_PARSE_BUDGET);
+    let mut warnings =
+        check_measures_aggregate(workspace_id, &budget, measures, materialize).await?;
 
     // Referenced ducklake paths (normalized) across every ref family the diff
     // inspects — plus the consumer's own materialize target (for W3 types).
@@ -592,14 +611,15 @@ pub async fn check_schema_contracts(
         Vec::with_capacity(measures.len() + dimensions.len());
     let ctx = windmill_parse_helper::ParseCtx::workspace(workspace_id);
     for mm in measures {
-        let expr = windmill_parse_helper::sql_expr_column_idents(&ctx, &mm.expr);
+        let at = || format!("`// measure {}`", mm.name);
+        let expr = windmill_parse_helper::sql_expr_column_idents_within(&ctx, &budget, &mm.expr);
         let filter = mm
             .filter
             .as_deref()
-            .map(|f| windmill_parse_helper::sql_expr_column_idents(&ctx, f));
-        let mut columns = expr.await;
+            .map(|f| windmill_parse_helper::sql_expr_column_idents_within(&ctx, &budget, f));
+        let mut columns = expr.await.map_err(|e| stopped(at(), e))?;
         if let Some(filter) = filter {
-            columns.extend(filter.await);
+            columns.extend(filter.await.map_err(|e| stopped(at(), e))?);
         }
         metric_refs.push(MetricColumnRef {
             kind: MetricRefKind::Measure,
@@ -612,8 +632,11 @@ pub async fn check_schema_contracts(
             kind: MetricRefKind::Dimension,
             name: dd.name.clone(),
             columns: {
-                let parse = windmill_parse_helper::sql_expr_column_idents(&ctx, &dd.expr);
-                parse.await
+                let parse =
+                    windmill_parse_helper::sql_expr_column_idents_within(&ctx, &budget, &dd.expr);
+                parse
+                    .await
+                    .map_err(|e| stopped(format!("`// dimension {}`", dd.name), e))?
             },
         });
     }
@@ -739,7 +762,10 @@ mod tests {
         // Runs without any captured schema. Bare column and pure arithmetic warn;
         // sum/count and an unknown function (benefit of the doubt, no aggregate-name
         // list) do not.
-        let w = check_measures_aggregate("test", &ann.measures, ann.materialize.as_ref()).await;
+        let budget = windmill_parse_helper::Budget::new(SCHEMA_CHECK_PARSE_BUDGET);
+        let w = check_measures_aggregate("test", &budget, &ann.measures, ann.materialize.as_ref())
+            .await
+            .unwrap();
         assert_eq!(w.len(), 2);
         assert!(w
             .iter()
