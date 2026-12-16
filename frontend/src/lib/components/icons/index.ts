@@ -339,6 +339,7 @@ import ZabbixIcon from './ZabbixIcon.svelte'
 import EricssonIcon from './EricssonIcon.svelte'
 import LinkupIcon from './LinkupIcon.svelte'
 import SapIcon from './SapIcon.svelte'
+import InvopopIcon from './InvopopIcon.svelte'
 import type { Component } from 'svelte'
 /**
  * ./triggers/ holds desaturated variants of some marks in this folder, used by the four
@@ -728,6 +729,7 @@ export const APP_TO_ICON_COMPONENT = {
 	ericsson_ep5g: EricssonIcon,
 	linkup: LinkupIcon,
 	sap: SapIcon,
+	invopop: InvopopIcon,
 	oauth_client_credentials: OauthIcon
 } as unknown as Record<string, Component> // to generate correct svelte package types
 
@@ -1066,5 +1068,6 @@ export {
 	EricssonIcon,
 	LinkupIcon,
 	SapIcon,
+	InvopopIcon,
 	OauthIcon
 }
