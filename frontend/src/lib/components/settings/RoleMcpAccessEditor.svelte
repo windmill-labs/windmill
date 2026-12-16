@@ -167,7 +167,11 @@
 		if (value === selected) return
 		if (value === INHERIT) return onchange(undefined)
 		const nextAllowToolsets =
-			value === 'off' ? false : (setting?.allow_toolsets ?? instanceLimit?.allow_toolsets ?? true)
+			value === 'off'
+				? false
+				: selected === 'off'
+					? true
+					: (setting?.allow_toolsets ?? instanceLimit?.allow_toolsets ?? true)
 		// Over an instance role, following the role is stored: it holds whatever the instance sets.
 		if (value === ROLE) {
 			return onchange(

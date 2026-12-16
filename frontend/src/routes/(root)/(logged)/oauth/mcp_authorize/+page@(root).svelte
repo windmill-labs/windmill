@@ -46,10 +46,29 @@
 	let isGateway = page.url.searchParams.get('gateway') === 'true'
 	let workspaceId = $state(page.url.searchParams.get('workspace_id') || '')
 	let resourceParam = page.url.searchParams.get('resource') || ''
-	const toolsetMatch = resourceParam.match(/\/api\/mcp\/w\/[^/]+\/mcp\/(.+)$/)
-	const toolsetPath = toolsetMatch
-		? decodeURIComponent(toolsetMatch[1]).replace(/^\/+/, '')
-		: ''
+	const toolsetPath = (() => {
+		if (isGateway || !workspaceId || !resourceParam) return ''
+		const match = resourceParam.match(/\/api\/mcp\/w\/([^/]+)\/mcp\/(.+)$/)
+		if (!match) return ''
+		let decodedWs = ''
+		let decodedPath = ''
+		try {
+			decodedWs = decodeURIComponent(match[1])
+			decodedPath = decodeURIComponent(match[2]).replace(/^\/+/, '')
+		} catch {
+			return ''
+		}
+		if (decodedWs !== workspaceId) return ''
+		// Canonical Windmill path only — reject spaces, colons, commas, wildcards, and traversal
+		// so a crafted `resource` cannot inject extra space-separated OAuth scopes.
+		if (
+			!/^(?:u|g|f)\/[^\s,:?*]+$/.test(decodedPath) ||
+			decodedPath.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')
+		) {
+			return ''
+		}
+		return decodedPath
+	})()
 	let clientId = page.url.searchParams.get('client_id') || ''
 	let redirectUri = page.url.searchParams.get('redirect_uri') || ''
 	// The name and redirect URIs come from the client's registration, not from the URL: anyone
