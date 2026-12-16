@@ -873,8 +873,8 @@ mod tests {
 
     /// A checkout's own `.gitconfig` (and XDG config) runs nothing under the
     /// job's git environment, even with `HOME` set to the checkout.
-    // Unix only: the fixtures plant POSIX shell commands naming a temp path, which
-    // Git for Windows' sh cannot run with a backslashed path.
+    // Unix only: the fixtures put a temp path into git config values and shell
+    // commands, both of which read Windows' backslashes as escapes.
     #[cfg(unix)]
     #[test]
     fn checkout_config_is_not_read_as_user_config() {
