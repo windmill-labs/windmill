@@ -317,19 +317,13 @@
 		entrypoint_function: string,
 		runnable_ref: DynamicInput.HelperScript,
 		args: Record<string, any>,
-		callbacks?: Callbacks,
-		loadOnMount?: boolean
+		callbacks?: Callbacks
 	): Promise<string> {
 		return abstractRun(
 			() =>
 				JobService.runDynamicSelect({
 					workspace: workspace!,
-					requestBody: {
-						entrypoint_function,
-						args,
-						runnable_ref,
-						load_on_mount: loadOnMount || undefined
-					}
+					requestBody: { entrypoint_function, args, runnable_ref }
 				}),
 			callbacks
 		)

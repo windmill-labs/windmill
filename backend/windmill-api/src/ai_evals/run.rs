@@ -818,7 +818,7 @@ async fn push_run_flow(
         None,
         authed.trigger_or_fallback(None),
         None,
-        scope_ceiling.as_ref(),
+        scope_ceiling.as_deref(),
     )
     .await?;
     tx.commit().await?;

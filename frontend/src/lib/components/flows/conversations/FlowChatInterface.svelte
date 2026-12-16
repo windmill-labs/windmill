@@ -90,7 +90,7 @@
 			additionalInputsSchema?.['x-windmill-dyn-select-code'],
 			additionalInputsSchema?.['x-windmill-dyn-select-lang'],
 			path,
-			!$roleCaps.code || conversationKind === 'deployed'
+			!$roleCaps.code
 		)
 	)
 

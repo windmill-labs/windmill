@@ -48,7 +48,8 @@ use windmill_common::scopes::scope_contains;
 // Re-export key auth types and functions
 pub use auth::{
     get_end_user_email, invalidate_token_from_cache, is_no_auth, is_superadmin_secret, AuthCache,
-    ExpiringAuthCache, OptTokened, Tokened, TruncatedTokenWithEmail, AUTH_CACHE, SUPERADMIN_SECRET,
+    ExpiringAuthCache,
+    OptTokened, Tokened, TruncatedTokenWithEmail, AUTH_CACHE, SUPERADMIN_SECRET,
 };
 
 // ------------ ApiAuthed & OptJobAuthed types ------------
@@ -116,14 +117,6 @@ pub struct ApiAuthed {
     /// (`token.super_admin`, sessions excepted). Superadmin gates key off the account's email,
     /// so they must read this: [`require_super_admin`], [`is_super_admin_authed`].
     pub super_admin_withheld: bool,
-    /// Scopes that limit this job token on top of what its user can (`job_perms.extra_scopes`),
-    /// each only within the domain it names, plus the reserved
-    /// [`CONFINED_SCOPE`](windmill_common::scopes::CONFINED_SCOPE) entry. Every
-    /// job it starts and every JWT minted from it carries them, and no `token` row can, so
-    /// `tokens/create` refuses it. Enforced by [`check_scopes`], [`build_scope_path_predicate`],
-    /// the store's value reads and the route layer. `None` everywhere but a job token whose job
-    /// was pushed with them. See `docs/extra-scopes.md`.
-    pub extra_scopes: Option<Vec<String>>,
 }
 
 impl ApiAuthed {
@@ -138,7 +131,6 @@ impl ApiAuthed {
             scopes: &self.scopes,
             token_prefix: &self.token_prefix,
             capabilities: self.capabilities,
-            confined: windmill_common::scopes::is_confined(self.extra_scopes.as_deref()),
         }
     }
 
@@ -206,7 +198,6 @@ impl From<ApiAuthed> for Authed {
             token_prefix: value.token_prefix,
             mcp_client: value.mcp_client,
             capabilities: value.capabilities,
-            extra_scopes: value.extra_scopes,
         }
     }
 }
@@ -233,7 +224,6 @@ impl From<Authed> for ApiAuthed {
             allowed_ips: None,
             admin_withheld: false,
             super_admin_withheld: false,
-            extra_scopes: value.extra_scopes,
         }
     }
 }
@@ -623,20 +613,10 @@ pub fn check_scopes<F>(authed: &ApiAuthed, required: F) -> error::Result<()>
 where
     F: FnOnce() -> String,
 {
-    if authed.scopes.is_none() && authed.extra_scopes.is_none() {
-        return Ok(());
-    }
-    let required_scope = ScopeDefinition::from_required_scope_string(&required())?;
-    let path = required_scope.resource.as_ref().and_then(|r| r.first());
-    check_extra_scopes(
-        authed,
-        &required_scope.domain,
-        &required_scope.action,
-        path.map(String::as_str),
-    )?;
     if let Some(scopes) = authed.scopes.as_ref() {
         let mut is_scoped_token = false;
         let mut holds_path_scoped = false;
+        let required_scope = ScopeDefinition::from_required_scope_string(&required())?;
         for scope in scopes {
             if !scope.starts_with("if_jobs:filter_tags:") {
                 if !is_scoped_token {
@@ -667,43 +647,6 @@ where
         }
     }
     Ok(())
-}
-
-/// Refuses `domain:action` on item `path` (`None`: the whole domain) to a token whose
-/// [`ApiAuthed::extra_scopes`] name `domain` without granting it. Called by [`check_scopes`] and
-/// by the store's value reads, which some routes reach without it.
-pub fn check_extra_scopes(
-    authed: &ApiAuthed,
-    domain: &str,
-    action: &str,
-    path: Option<&str>,
-) -> error::Result<()> {
-    let Some(extra_scopes) = authed.extra_scopes.as_deref() else {
-        return Ok(());
-    };
-    if windmill_common::scopes::extra_scopes_allow(extra_scopes, domain, action, path) {
-        return Ok(());
-    }
-    let granted = extra_scopes
-        .iter()
-        .filter(|s| s.starts_with(&format!("{domain}:")) && !s.ends_with(":none"))
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    let granted = if granted.is_empty() {
-        "nothing".to_string()
-    } else {
-        granted.join(", ")
-    };
-    let what = path.map_or_else(|| format!("all {domain}"), |p| format!("{domain} {p}"));
-    let way = match domain {
-        "resources" => " Pick it in a resource input of the form, or keep it in the runnable's folder.",
-        "variables" => " Keep it in the runnable's folder.",
-        _ => "",
-    };
-    Err(Error::PermissionDenied(format!(
-        "This job cannot {action} {what}: it runs another user's code with your identity, so in \
-         {domain} it reaches only {granted}.{way}"
-    )))
 }
 
 /// Appended when the token holds a path-scoped form of a scope the request needs whole.
@@ -796,50 +739,33 @@ where
 }
 
 /// The cap on the token of a job pushed on `authed`'s request, to pass to `push` as its
-/// scope ceiling. A job token caps every job it starts at its own job's scopes and extra
-/// scopes, so a restricted or confined job cannot widen its reach by running another one,
-/// whatever identity that one runs as; the job row is the source rather than the token's
-/// claims, which the MCP proxy narrows per route. Any other credential caps nothing beyond
-/// its own extra scopes: the jobs it runs act as their owner, as they always did.
+/// scope ceiling. A job token caps every job it starts at its own job's scopes, so a
+/// restricted job cannot widen its reach by running another one; the job row is the
+/// source rather than the token's claims, which the MCP proxy narrows per route. Any
+/// other credential caps nothing: the jobs it runs act as their owner, as they always did.
 pub async fn caller_scope_ceiling(
     db: &windmill_common::DB,
     authed: &ApiAuthed,
-) -> error::Result<Option<windmill_common::scopes::ScopeCeiling>> {
-    // A job token is minted with scopes or extra scopes exactly when its job holds them, so
-    // one without either has nothing to read.
-    if authed.scopes.is_none() && authed.extra_scopes.is_none() {
+) -> error::Result<Option<Vec<String>>> {
+    let Some(job_id) = authed.job_id else {
+        return Ok(None);
+    };
+    // A job token is minted with scopes exactly when its job is restricted, so an unscoped one
+    // has nothing to read.
+    if authed.scopes.is_none() {
         return Ok(None);
     }
-    let Some(job_id) = authed.job_id else {
-        return Ok(authed.extra_scopes.clone().map(|extra_scopes| {
-            windmill_common::scopes::ScopeCeiling {
-                job_token_scopes: None,
-                extra_scopes: Some(extra_scopes),
-            }
-        }));
-    };
-    let row = sqlx::query!(
-        "SELECT job_token_scopes, extra_scopes FROM job_perms WHERE job_id = $1",
+    let row = sqlx::query_scalar!(
+        "SELECT job_token_scopes FROM job_perms WHERE job_id = $1",
         job_id
     )
     .fetch_optional(db)
     .await?;
-    let ceiling = match row {
-        Some(row) => windmill_common::scopes::ScopeCeiling {
-            job_token_scopes: row.job_token_scopes,
-            // Never narrower than the token itself carries.
-            extra_scopes: windmill_common::scopes::intersect_extra_scopes(
-                row.extra_scopes.as_deref(),
-                authed.extra_scopes.as_deref(),
-            ),
-        },
+    Ok(match row {
+        Some(scopes) => scopes,
         // The job left the queue and its row was swept: only the token's own claims are left.
-        None => windmill_common::scopes::ScopeCeiling {
-            job_token_scopes: authed.scopes.clone(),
-            extra_scopes: authed.extra_scopes.clone(),
-        },
-    };
-    Ok((!ceiling.is_empty()).then_some(ceiling))
+        None => authed.scopes.clone(),
+    })
 }
 
 /// Enforce monotonic privilege when a token lifecycle endpoint mints or rescopes
@@ -867,9 +793,7 @@ pub fn mixes_mcp_scopes(scopes: Option<&[String]>) -> bool {
         .iter()
         .filter(|s| !s.starts_with("if_jobs:filter_tags:"))
         .map(|s| s.starts_with("mcp:"));
-    scopes
-        .next()
-        .is_some_and(|first| scopes.any(|s| s != first))
+    scopes.next().is_some_and(|first| scopes.any(|s| s != first))
 }
 
 /// Refuses giving a token MCP scopes next to regular ones: an MCP token calls tools only, and a
@@ -1094,22 +1018,15 @@ pub fn build_scope_path_predicate(
         }
         None => (false, Vec::new()),
     };
-    let extra_scopes = authed.extra_scopes.clone();
     let domain = domain.to_string();
     let action = action.to_string();
 
     move |path: &str| -> bool {
-        if extra_scopes.as_deref().is_some_and(|e| {
-            !windmill_common::scopes::extra_scopes_allow(e, &domain, &action, Some(path))
-        }) {
-            return false;
-        }
         if !is_scoped_token {
             return true;
         }
         let required =
-            match ScopeDefinition::from_required_scope_string(&format!("{domain}:{action}:{path}"))
-            {
+            match ScopeDefinition::from_required_scope_string(&format!("{domain}:{action}:{path}")) {
                 Ok(r) => r,
                 Err(_) => return false,
             };
@@ -1135,42 +1052,6 @@ pub enum ScopePathFilter {
 }
 
 impl ScopePathFilter {
-    /// The paths both filters grant.
-    pub fn intersect(self, other: ScopePathFilter) -> ScopePathFilter {
-        let (a, b) = match (self, other) {
-            (ScopePathFilter::AllowAll, f) | (f, ScopePathFilter::AllowAll) => return f,
-            (a, b) => (a, b),
-        };
-        let (
-            ScopePathFilter::Restricted { exact: ae, prefix: ap },
-            ScopePathFilter::Restricted { exact: be, prefix: bp },
-        ) = (&a, &b)
-        else {
-            return ScopePathFilter::Restricted { exact: vec![], prefix: vec![] };
-        };
-        let under = |p: &str, prefixes: &[String]| {
-            prefixes.iter().any(|q| {
-                p == q
-                    || p.strip_prefix(q.as_str())
-                        .is_some_and(|r| r.starts_with('/'))
-            })
-        };
-        let exact = ae
-            .iter()
-            .filter(|p| b.allows(p))
-            .chain(be.iter().filter(|p| a.allows(p)))
-            .cloned()
-            .collect();
-        // Two subtrees meet only where one holds the other, so the deeper one is kept.
-        let prefix = ap
-            .iter()
-            .filter(|p| under(p, bp))
-            .chain(bp.iter().filter(|p| under(p, ap)))
-            .cloned()
-            .collect();
-        ScopePathFilter::Restricted { exact, prefix }
-    }
-
     /// Whether `path` is granted. Mirrors the SQL a caller builds from this filter,
     /// and the matching rule in `resource_matches_pattern`.
     pub fn allows(&self, path: &str) -> bool {
@@ -1203,30 +1084,12 @@ pub fn build_scope_path_filter(authed: &ApiAuthed, domain: &str, action: &str) -
         }
         None => (false, Vec::new()),
     };
-    let token = if is_scoped_token {
-        scope_path_filter_of(&parsed, domain, action)
-    } else {
-        ScopePathFilter::AllowAll
-    };
-    let extra: Vec<ScopeDefinition> = authed
-        .extra_scopes
-        .iter()
-        .flatten()
-        .filter_map(|s| ScopeDefinition::from_scope_string(s).ok())
-        .filter(|s| s.domain == domain)
-        .collect();
-    if extra.is_empty() {
-        token
-    } else {
-        token.intersect(scope_path_filter_of(&extra, domain, action))
+    if !is_scoped_token {
+        return ScopePathFilter::AllowAll;
     }
-}
-
-/// The paths `parsed` grant for `domain:action`, as a [`ScopePathFilter`].
-fn scope_path_filter_of(parsed: &[ScopeDefinition], domain: &str, action: &str) -> ScopePathFilter {
     let mut exact = Vec::new();
     let mut prefix = Vec::new();
-    for s in parsed {
+    for s in &parsed {
         if s.domain != domain {
             continue;
         }
@@ -1653,7 +1516,6 @@ pub async fn fetch_api_authed_from_permissioned_as(
                 allowed_ips: None,
                 admin_withheld: false,
                 super_admin_withheld: false,
-                extra_scopes: None,
             };
 
             API_AUTHED_CACHE.insert(
@@ -1744,12 +1606,6 @@ pub async fn create_token_internal(
     use windmill_common::{
         min_version::MIN_VERSION_SUPPORTS_TOKEN_HASH, utils::rd_string, worker::CLOUD_HOSTED,
     };
-
-    if authed.extra_scopes.is_some() {
-        return Err(Error::PermissionDenied(
-            "A job token limited by extra scopes cannot create tokens".to_string(),
-        ));
-    }
 
     let token = rd_string(32);
     let t_hash = hash_token(&token);
@@ -2352,31 +2208,6 @@ mod tests {
     }
 
     #[test]
-    fn path_filters_intersect_to_what_both_grant() {
-        let restricted = |exact: &[&str], prefix: &[&str]| ScopePathFilter::Restricted {
-            exact: exact.iter().map(|s| s.to_string()).collect(),
-            prefix: prefix.iter().map(|s| s.to_string()).collect(),
-        };
-        let both = restricted(&["f/a/x", "u/bob/y"], &["f/team", "f/other/sub"])
-            .intersect(restricted(&["u/bob/y"], &["f/team/deep", "f/other", "f/a"]));
-        for (path, allowed) in [
-            ("f/a/x", true),
-            ("u/bob/y", true),
-            ("f/team/deep/z", true),
-            ("f/other/sub/z", true),
-            ("f/team/z", false),
-            ("f/other/z", false),
-            ("f/a/other", false),
-        ] {
-            assert_eq!(both.allows(path), allowed, "{path}");
-        }
-        assert!(matches!(
-            ScopePathFilter::AllowAll.intersect(restricted(&[], &[])),
-            ScopePathFilter::Restricted { .. }
-        ));
-    }
-
-    #[test]
     fn check_scopes_reads_the_required_path_literally() {
         let authed = authed_with_scopes(Some(vec![
             "jobs:run:scripts:u/alice/ping",
@@ -2783,28 +2614,20 @@ mod tests {
             vec!["mcp:all", "users:write"],
             vec!["mcp:all", "mcp:workspaces:a"],
         ] {
-            assert!(
-                ensure_scopes_within_caller(&fenced, opt_scopes(Some(requested)).as_deref())
-                    .is_err()
-            );
+            assert!(ensure_scopes_within_caller(&fenced, opt_scopes(Some(requested)).as_deref())
+                .is_err());
         }
         assert!(ensure_scopes_within_caller(
             &fenced,
-            opt_scopes(Some(vec![
-                "mcp:all",
-                "mcp:workspaces:a",
-                "users:write",
-                "mcp:session"
-            ]))
-            .as_deref()
+            opt_scopes(Some(vec!["mcp:all", "mcp:workspaces:a", "users:write", "mcp:session"]))
+                .as_deref()
         )
         .is_ok());
         // A grant without MCP scopes is held to ordinary containment.
-        assert!(ensure_scopes_within_caller(
-            &fenced,
-            opt_scopes(Some(vec!["users:write"])).as_deref()
-        )
-        .is_ok());
+        assert!(
+            ensure_scopes_within_caller(&fenced, opt_scopes(Some(vec!["users:write"])).as_deref())
+                .is_ok()
+        );
     }
 
     #[test]

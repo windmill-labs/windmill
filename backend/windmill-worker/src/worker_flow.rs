@@ -2768,7 +2768,6 @@ async fn advance_flow_status(
             v2_job.visible_to_owner,
             NULL as permissioned_as_end_user_email,
             NULL::boolean as viewer_data_access,
-            false as \"confined!\",
             job_perms.job_token_scopes,
             NULL::varchar as mcp_client",
         flow,
@@ -5689,17 +5688,13 @@ async fn push_next_flow_job(
             None,
             None,
             // A step never holds a wider token than the flow running it, and its own setting
-            // narrows that further. It keeps the root's extra scopes whatever identity it runs as.
-            Some(&windmill_common::scopes::ScopeCeiling {
-                job_token_scopes: windmill_common::scopes::intersect_job_token_scopes(
-                    flow_job.job_token_scopes.as_deref(),
-                    windmill_common::scopes::step_job_token_scopes(
-                        module.job_token_scopes.as_deref(),
-                    )
+            // narrows that further.
+            windmill_common::scopes::intersect_job_token_scopes(
+                flow_job.job_token_scopes.as_deref(),
+                windmill_common::scopes::step_job_token_scopes(module.job_token_scopes.as_deref())
                     .as_deref(),
-                ),
-                extra_scopes: job_perms.as_ref().and_then(|p| p.extra_scopes.clone()),
-            }),
+            )
+            .as_deref(),
         )
         .warn_after_seconds(2)
         .await?;

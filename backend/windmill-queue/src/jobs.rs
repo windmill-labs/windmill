@@ -61,7 +61,6 @@ use windmill_common::otel_oss::{
     otel_incr_queue_delete_count, otel_incr_queue_pull_count, otel_incr_queue_push_count,
     otel_incr_worker_execution_failed,
 };
-pub use windmill_common::scopes::ScopeCeiling;
 use windmill_common::{
     auth::permissioned_as_to_username,
     cache::{self, FlowData},
@@ -940,20 +939,6 @@ struct RestartOnVersion<'a> {
     on_behalf_of: Option<&'a windmill_common::jobs::OnBehalfOf>,
 }
 
-/// The ceiling of a job queued again in place of `job_id`: the scopes and extra scopes it ran
-/// with, which the new one keeps whatever identity it is pushed as.
-async fn requeue_ceiling(
-    db: &Pool<Postgres>,
-    job_id: Uuid,
-    w_id: &str,
-    job_token_scopes: Option<Vec<String>>,
-) -> Result<ScopeCeiling, Error> {
-    let extra_scopes = windmill_common::auth::get_job_perms(db, &job_id, w_id)
-        .await?
-        .and_then(|p| p.extra_scopes);
-    Ok(ScopeCeiling { job_token_scopes, extra_scopes })
-}
-
 async fn restart_perpetual_run(
     db: &Pool<Postgres>,
     w_id: &str,
@@ -1049,7 +1034,7 @@ async fn restart_perpetual_run(
         // an earlier version the next pass picks up.
         return Ok(());
     }
-    let scope_ceiling = requeue_ceiling(db, run.id, w_id, run.job_token_scopes).await?;
+    let scope_ceiling = run.job_token_scopes;
     let (_, tx) = push(
         db,
         PushIsolationLevel::Transaction(tx),
@@ -1080,7 +1065,7 @@ async fn restart_perpetual_run(
         None,
         None,
         None,
-        Some(&scope_ceiling),
+        scope_ceiling.as_deref(),
     )
     .await?;
     tx.commit().await?;
@@ -2433,13 +2418,7 @@ async fn restart_job_if_perpetual_inner(
         .flatten()
         .unwrap_or_default();
         // The replacement never holds a wider token than the run it replaces.
-        let scope_ceiling = requeue_ceiling(
-            db,
-            queued_job.id,
-            &queued_job.workspace_id,
-            queued_job.job_token_scopes.clone(),
-        )
-        .await?;
+        let scope_ceiling = queued_job.job_token_scopes.clone();
         let (_uuid, tx) = push(
             db,
             tx,
@@ -2490,7 +2469,7 @@ async fn restart_job_if_perpetual_inner(
             None,
             None,
             None,
-            Some(&scope_ceiling),
+            scope_ceiling.as_deref(),
         )
         .await?;
         tx.commit().await?;
@@ -2839,8 +2818,7 @@ pub async fn maybe_enqueue_native_script_retry(
         .await?;
     let tx = PushIsolationLevel::IsolatedRoot(db.clone());
     // The retry never holds a wider token than the attempt it replaces.
-    let scope_ceiling =
-        requeue_ceiling(db, job.id, &job.workspace_id, job.job_token_scopes.clone()).await?;
+    let scope_ceiling = job.job_token_scopes.clone();
     let (new_id, mut tx) = match push(
         db,
         tx,
@@ -2889,7 +2867,7 @@ pub async fn maybe_enqueue_native_script_retry(
         None,
         trigger,
         None,
-        Some(&scope_ceiling),
+        scope_ceiling.as_deref(),
     )
     .await
     {
@@ -4094,12 +4072,6 @@ pub struct MiniPulledJob {
     /// `job_perms.viewer_data_access`: `None` where the job was read without it.
     #[serde(default)]
     pub viewer_data_access: Option<bool>,
-    /// An inline run (`run_inline`) started by a job token carrying
-    /// [`CONFINED_SCOPE`](windmill_common::scopes::CONFINED_SCOPE): it has no `job_perms` row
-    /// of its own to read that from. Other jobs leave it false and are read by id.
-    #[sqlx(default)]
-    #[serde(default)]
-    pub confined: bool,
     pub runnable_settings_handle: Option<i64>,
     /// The job's effective token scopes (`job_perms.job_token_scopes`), minted into its token.
     /// No `sqlx(default)`: a query that forgets the column must fail rather than mint an
@@ -4177,7 +4149,6 @@ impl MiniPulledJob {
             visible_to_owner: false,
             permissioned_as_end_user_email: None,
             viewer_data_access: None,
-            confined: false,
             runnable_settings_handle: None,
             concurrent_limit: None,
             concurrency_time_window_s: None,
@@ -4437,9 +4408,6 @@ pub struct PulledJob {
     pub permissioned_as_is_operator: Option<bool>,
     pub permissioned_as_groups: Option<Vec<String>>,
     pub permissioned_as_folders: Option<Vec<serde_json::Value>>,
-    /// `job_perms.extra_scopes`. No `sqlx(default)`, like `job_token_scopes`: a pull query that
-    /// forgets it must fail rather than mint a token without it.
-    pub permissioned_as_extra_scopes: Option<Vec<String>>,
 }
 
 // NOTE:
@@ -4500,7 +4468,6 @@ impl PulledJob {
                 job_token_scopes: self.job.job_token_scopes.clone(),
                 viewer_data_access: self.job.viewer_data_access.unwrap_or(false),
                 mcp_client: self.job.mcp_client.clone(),
-                extra_scopes: self.permissioned_as_extra_scopes,
             }),
             _ => None,
         };
@@ -4609,7 +4576,6 @@ pub async fn get_mini_pulled_job<'c>(
         visible_to_owner,
         NULL as permissioned_as_end_user_email,
         NULL::boolean as viewer_data_access,
-        false as \"confined!\",
         job_perms.job_token_scopes,
         job_perms.mcp_client
         FROM v2_job_queue INNER JOIN v2_job ON v2_job.id = v2_job_queue.id LEFT JOIN v2_job_status ON v2_job_status.id = v2_job_queue.id
@@ -6915,11 +6881,10 @@ pub async fn push<'c, 'd>(
     end_user_email: Option<String>,
     trigger: Option<TriggerMetadata>,
     suspended_mode: Option<bool>,
-    // Caps the new job's token on top of the target's own `job_token_scopes` and the extra
-    // scopes of the identity it runs as: what the job (or job token) this push acts for holds,
-    // `None` when nothing above it restricts it. A job may never hold a token wider than the
-    // job that created it, whatever identity it runs as.
-    scope_ceiling: Option<&ScopeCeiling>,
+    // Caps the new job's token on top of the target's own `job_token_scopes`: the scopes of
+    // the job (or job token) this push acts for, `None` when nothing above it restricts it.
+    // A job may never hold a token wider than the job that created it.
+    scope_ceiling: Option<&[String]>,
 ) -> Result<(Uuid, Transaction<'c, Postgres>), Error> {
     Box::pin(push_inner(
         db,
@@ -7071,7 +7036,7 @@ async fn push_inner<'c, 'd>(
     end_user_email: Option<String>,
     trigger: Option<TriggerMetadata>,
     suspended_mode: Option<bool>,
-    scope_ceiling: Option<&ScopeCeiling>,
+    scope_ceiling: Option<&[String]>,
 ) -> Result<(Uuid, Transaction<'c, Postgres>), Error> {
     // Normalize the names and values to what the INSERT below will actually store before
     // anything here goes by a name: `strip_json_nul` runs over the serialized args just
@@ -8269,7 +8234,7 @@ async fn push_inner<'c, 'd>(
         .unwrap_or_else(|| (None, None));
 
     let job_token_scopes = windmill_common::scopes::intersect_job_token_scopes(
-        scope_ceiling.and_then(|c| c.job_token_scopes.as_deref()),
+        scope_ceiling,
         job_token_scopes.as_deref(),
     );
 
@@ -8482,7 +8447,7 @@ async fn push_inner<'c, 'd>(
         _ => None,
     });
 
-    let mut job_authed = match authed {
+    let job_authed = match authed {
         Some(authed)
             if authed.email == email
                 && authed.username == permissioned_as_to_username(&permissioned_as) =>
@@ -8509,13 +8474,6 @@ async fn push_inner<'c, 'd>(
             })?
         }
     };
-
-    // The re-fetch above knows nothing of the pusher's extra scopes: they come from the ceiling.
-    job_authed.extra_scopes = windmill_common::scopes::intersect_extra_scopes(
-        job_authed.extra_scopes.as_deref(),
-        scope_ceiling.and_then(|c| c.extra_scopes.as_deref()),
-    );
-    job_authed.drop_confined_authority();
 
     let folders = job_authed
         .folders
@@ -8632,9 +8590,9 @@ async fn push_inner<'c, 'd>(
             INSERT INTO v2_job_runtime (id, ping) VALUES ($1, null)
         ),
         inserted_job_perms AS (
-            INSERT INTO job_perms (job_id, email, username, is_admin, is_operator, folders, groups, workspace_id, end_user_email, job_token_scopes, mcp_client, extra_scopes)
-            values ($1, $32, $33, $34, $35, $36, $37, $2, $41, $47, $48, $50)
-            ON CONFLICT (job_id) DO UPDATE SET email = EXCLUDED.email, username = EXCLUDED.username, is_admin = EXCLUDED.is_admin, is_operator = EXCLUDED.is_operator, folders = EXCLUDED.folders, groups = EXCLUDED.groups, workspace_id = EXCLUDED.workspace_id, end_user_email = EXCLUDED.end_user_email, job_token_scopes = EXCLUDED.job_token_scopes, mcp_client = EXCLUDED.mcp_client, extra_scopes = EXCLUDED.extra_scopes
+            INSERT INTO job_perms (job_id, email, username, is_admin, is_operator, folders, groups, workspace_id, end_user_email, job_token_scopes, mcp_client)
+            values ($1, $32, $33, $34, $35, $36, $37, $2, $41, $47, $48)
+            ON CONFLICT (job_id) DO UPDATE SET email = EXCLUDED.email, username = EXCLUDED.username, is_admin = EXCLUDED.is_admin, is_operator = EXCLUDED.is_operator, folders = EXCLUDED.folders, groups = EXCLUDED.groups, workspace_id = EXCLUDED.workspace_id, end_user_email = EXCLUDED.end_user_email, job_token_scopes = EXCLUDED.job_token_scopes, mcp_client = EXCLUDED.mcp_client
         ),
         inserted_job_token AS (
             INSERT INTO job_token (job_id, workspace_id, token_prefix)
@@ -8704,9 +8662,6 @@ async fn push_inner<'c, 'd>(
         // carries the JWT's own first characters, the same for every guest. The length check
         // spares that lookup to the `job-span-<id>` of the steps workers push.
         token_prefix.filter(|p| p.len() == windmill_common::auth::TOKEN_PREFIX_LEN),
-        // The identity's own: a job started by a job token with extra scopes, or a flow step
-        // pushed with its root's permissions, keeps the same reach.
-        job_authed.extra_scopes.as_deref() as Option<&[String]>,
     )
     .execute(&mut *tx)
     .warn_after_seconds(1)
@@ -9806,7 +9761,7 @@ pub async fn get_same_worker_job(
                     v2_job.raw_flow,
                     COALESCE(pj.runnable_path, CASE WHEN v2_job.kind = 'preview' THEN v2_job.args->>'_FLOW_PATH' END) as parent_runnable_path,
                     p.email as permissioned_as_email, p.username as permissioned_as_username, p.is_admin as permissioned_as_is_admin,
-                    p.is_operator as permissioned_as_is_operator, p.groups as permissioned_as_groups, p.folders as permissioned_as_folders, p.end_user_email as permissioned_as_end_user_email, p.extra_scopes as permissioned_as_extra_scopes,
+                    p.is_operator as permissioned_as_is_operator, p.groups as permissioned_as_groups, p.folders as permissioned_as_folders, p.end_user_email as permissioned_as_end_user_email,
                     p.viewer_data_access, p.mcp_client
                     FROM v2_job_queue
                     INNER JOIN v2_job ON v2_job.id = v2_job_queue.id

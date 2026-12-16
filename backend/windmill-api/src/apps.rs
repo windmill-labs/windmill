@@ -6304,7 +6304,7 @@ async fn execute_component(
         end_user_email,
         app_trigger,
         None,
-        scope_ceiling.as_ref(),
+        scope_ceiling.as_deref(),
     )
     .await?;
 

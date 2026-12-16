@@ -1520,7 +1520,6 @@ mod tests {
             allowed_ips: None,
             admin_withheld: false,
             super_admin_withheld: false,
-            extra_scopes: None,
         }
     }
 

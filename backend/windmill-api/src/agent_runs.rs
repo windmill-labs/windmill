@@ -82,10 +82,7 @@ pub(crate) async fn run_agent_as(
         (
             &obo.email,
             obo.permissioned_as.clone(),
-            // An agent set to run as the caller itself keeps the caller's identity, extra scopes
-            // included, rather than being re-resolved without it.
-            (authed.mcp_client.is_some() || obo.email == authed.email)
-                .then(|| authed.clone().into()),
+            authed.mcp_client.is_some().then(|| authed.clone().into()),
             PushIsolationLevel::IsolatedRoot(db.clone()),
         )
     } else {
@@ -154,7 +151,7 @@ pub(crate) async fn run_agent_as(
         end_user_email,
         authed.trigger_or_fallback(None),
         None,
-        scope_ceiling.as_ref(),
+        scope_ceiling.as_deref(),
     )
     .await?;
 

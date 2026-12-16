@@ -67,7 +67,6 @@ async fn test_token_rights_are_opt_in(db: Pool<Postgres>) -> anyhow::Result<()> 
             token_prefix: None,
             mcp_client: None,
             capabilities: None,
-            extra_scopes: None,
         },
         "test-workspace",
         3600,

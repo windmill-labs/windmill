@@ -20,12 +20,18 @@
 	import Select from './select/Select.svelte'
 	import MultiSelect from './select/MultiSelect.svelte'
 	import { safeSelectItems } from './select/utils.svelte'
+	import Tooltip from './Tooltip.svelte'
 	import { Loader2 } from 'lucide-svelte'
 	import { type DynamicInput } from '$lib/utils'
 	import { deepEqual } from 'fast-equals'
 	import { untrack } from 'svelte'
 	import { getHelperEntrypointArgs } from '$lib/infer'
-	import { withPickedResourcesOnly } from './pickedResources'
+	import { resource } from 'runed'
+	import { JobService } from '$lib/gen'
+	import { workspaceStore } from '$lib/stores'
+	import { Button } from './common'
+	import HighlightCode from './HighlightCode.svelte'
+	import { approvalEpoch, bumpApprovalEpoch } from './dynamicSelectApproval.svelte'
 
 	interface Props {
 		value?: any
@@ -98,30 +104,15 @@
 				},
 				cancel: () => reject(),
 				doneError({ id, error }) {
-					// Some workers cannot load options before the input is opened yet.
-					const failed = error as { status?: number; body?: unknown } | undefined
-					if (loadOnMount && failed?.status === 412) {
-						waitForOpen = true
-						resolve([])
-						return
-					}
-					reject(failed?.body ?? error?.message ?? error)
+					reject(error)
 				}
 			}
-			const loadOnMount = !open && !openedOnce
-			resultJobLoader
-				?.runDynamicInputScript(
-					entrypoint,
-					helperScript!,
-					withPickedResourcesOnly({
-						...otherArgs,
-						filterText,
-						_ENTRYPOINT_OVERRIDE: entrypoint
-					}),
-					cb,
-					loadOnMount
-				)
-				.catch(() => {})
+			resultJobLoader?.runDynamicInputScript(
+				entrypoint,
+				helperScript!,
+				{ ...otherArgs, filterText, _ENTRYPOINT_OVERRIDE: entrypoint },
+				cb
+			)
 		})
 	}
 
@@ -129,15 +120,59 @@
 
 	// Loading the options runs the helper as the viewer, without their admin rights. Inline helper
 	// code comes from the editor, whose content can be seeded from a link: it runs only once the
-	// viewer opens the dropdown. A deployed helper loads with the form.
+	// viewer opens the dropdown. A deployed helper loads with the form, once the viewer approved its
+	// version (or deployed it): the server refuses it otherwise.
 	let openedOnce = $state(false)
 	$effect(() => {
 		if (open) openedOnce = true
 	})
-	let waitForOpen = $state(false)
-	let canLoad = $derived(
-		(helperScript?.source === 'deployed' && !waitForOpen) || open || openedOnce
+	let deployed = $derived(helperScript?.source === 'deployed' ? helperScript : undefined)
+	let helperWorkspace = $derived(workspace ?? $workspaceStore!)
+	let approvalKey = $derived(
+		deployed ? `${helperWorkspace}:${deployed.runnable_kind}:${deployed.path}` : undefined
 	)
+	// Keyed on strings: a parent may build a new `helperScript` object on every update.
+	const approval = resource(
+		() =>
+			[
+				deployed?.path,
+				deployed?.runnable_kind,
+				helperWorkspace,
+				approvalKey ? approvalEpoch(approvalKey) : 0
+			] as const,
+		async ([path, runnableKind, workspace]) =>
+			path && runnableKind
+				? JobService.getDynamicSelectApproval({ workspace, path, runnableKind })
+				: undefined
+	)
+	let approved = $derived(deployed ? approval.current?.approved === true : true)
+	let canLoad = $derived(deployed ? approved : open || openedOnce)
+
+	let showCode = $state(false)
+	let approving = $state(false)
+	let approveError = $state<string | undefined>(undefined)
+	async function approve() {
+		const current = approval.current
+		const key = approvalKey
+		if (!deployed || !current || !key) return
+		approving = true
+		approveError = undefined
+		try {
+			await JobService.approveDynamicSelect({
+				workspace: helperWorkspace,
+				requestBody: {
+					path: deployed.path,
+					runnable_kind: deployed.runnable_kind,
+					version: current.version
+				}
+			})
+		} catch (e: any) {
+			approveError = e?.body ?? String(e)
+		} finally {
+			approving = false
+			bumpApprovalEpoch(key)
+		}
+	}
 
 	$effect(() => {
 		if (_items.value && value !== undefined && isSelect) {
@@ -223,7 +258,7 @@
 				placeholder="Select items"
 				onOpen={() => (openedOnce = true)}
 				noItemsMsg={_items.status === 'loading' ? 'Loading...' : 'No items found'}
-				disabled={disabled || _items.status === 'loading'}
+				disabled={disabled || !approved || _items.status === 'loading'}
 			/>
 		{:else if inputType === 'dynselect'}
 			<Select
@@ -232,7 +267,7 @@
 				{items}
 				bind:filterText
 				loading={!open && _items.status === 'loading'}
-				{disabled}
+				disabled={disabled || !approved}
 				clearable
 				noItemsMsg={_items.status === 'loading' ? 'Loading...' : 'No items found'}
 			/>
@@ -242,9 +277,41 @@
 				Unsupported dynamic input type: {inputType}
 			</div>
 		{/if}
+		{#if deployed && approval.current && !approved}
+			<div class="flex flex-col gap-1 mt-1">
+				<div class="flex flex-wrap items-center gap-2">
+					<span class="text-2xs text-secondary">
+						These options come from code by {approval.current.author}, which runs as you. Approve
+						this version to load them.
+					</span>
+					<Button variant="subtle" unifiedSize="xs" onclick={() => (showCode = !showCode)}>
+						{showCode ? 'Hide code' : 'View code'}
+					</Button>
+					<Button variant="default" unifiedSize="xs" loading={approving} onclick={approve}>
+						Approve and load
+					</Button>
+				</div>
+				{#if showCode}
+					<div class="max-h-80 overflow-auto rounded-md border border-light">
+						<HighlightCode
+							language={approval.current.language}
+							code={approval.current.code}
+							className="p-2"
+						/>
+					</div>
+				{/if}
+				{#if approveError}
+					<div class="text-red-400 text-2xs">{approveError}</div>
+				{/if}
+			</div>
+		{:else if deployed && approval.error}
+			<div class="text-red-400 text-2xs">
+				error: <Tooltip>{approval.error.message}</Tooltip>
+			</div>
+		{/if}
 		{#if _items.error}
-			<div class="text-red-400 text-2xs line-clamp-3 break-words" title={String(_items.error)}>
-				{_items.error}
+			<div class="text-red-400 text-2xs">
+				error: <Tooltip>{_items.error}</Tooltip>
 			</div>
 		{/if}
 	</div>
