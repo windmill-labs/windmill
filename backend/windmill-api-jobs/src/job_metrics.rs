@@ -175,18 +175,37 @@ struct JobProgressSetRequest {
 async fn set_job_progress(
     authed: windmill_api_auth::ApiAuthed,
     Extension(db): Extension<DB>,
+    Extension(user_db): Extension<windmill_common::db::UserDB>,
     Path((w_id, job_id)): Path<(String, Uuid)>,
     Json(JobProgressSetRequest { percent, flow_job_id }): Json<JobProgressSetRequest>,
 ) -> error::JsonResult<()> {
-    // A restricted job token reaches this route without a scope only for its own job
-    // (`is_own_job_runtime_route`), so the flow it reports progress to must be its own too.
-    if let (Some(flow_job_id), Some(token_job), Some(_)) =
-        (flow_job_id, authed.job_id, &authed.scopes)
-    {
+    // A job reports its own progress. Anyone else must see the job: the caller's row
+    // policies on v2_job decide, narrowed by the token's tag filter.
+    if authed.job_id != Some(job_id) {
+        let tags = windmill_api_auth::get_scope_tags(&authed)
+            .map(|tags| tags.into_iter().map(str::to_string).collect::<Vec<_>>());
+        let mut tx = user_db.begin(&authed).await?;
+        let visible = sqlx::query_scalar!(
+            "SELECT EXISTS(SELECT 1 FROM v2_job WHERE id = $1 AND workspace_id = $2
+                AND ($3::text[] IS NULL OR tag = ANY($3)))",
+            job_id,
+            w_id,
+            tags.as_deref()
+        )
+        .fetch_one(&mut *tx)
+        .await?
+        .unwrap_or(false);
+        tx.commit().await?;
+        if !visible {
+            return Err(Error::NotFound(format!("Job {job_id} not found")));
+        }
+    }
+    // The progress goes into the flow the job runs in, and no other.
+    if let Some(flow_job_id) = flow_job_id {
         let own_flow = sqlx::query_scalar!(
             "SELECT $2 IN (parent_job, root_job, flow_innermost_root_job) FROM v2_job
             WHERE id = $1 AND workspace_id = $3",
-            token_job,
+            job_id,
             flow_job_id,
             &w_id
         )
@@ -196,7 +215,7 @@ async fn set_job_progress(
         .unwrap_or(false);
         if !own_flow {
             return Err(error::Error::PermissionDenied(format!(
-                "flow job {flow_job_id} is not this job's flow"
+                "flow job {flow_job_id} is not the flow of job {job_id}"
             )));
         }
     }

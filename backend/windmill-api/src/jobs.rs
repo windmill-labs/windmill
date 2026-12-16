@@ -771,11 +771,38 @@ async fn get_job_public_view_token(
 }
 
 async fn get_root_job(
+    OptAuthed(opt_authed): OptAuthed,
     Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
     Path((w_id, id)): Path<(String, Uuid)>,
 ) -> windmill_common::error::JsonResult<String> {
-    let res = compute_root_job_for_flow(&db, &w_id, id).await?;
-    Ok(Json(res))
+    // A job always may ask for the root of its own run; anyone else must be able to read
+    // the job.
+    if let Some(own_job) = opt_authed.as_ref().and_then(|a| a.job_id) {
+        if own_job == id || windmill_api_auth::auth::job_in_same_flow_run(&db, own_job, id).await {
+            return Ok(Json(compute_root_job_for_flow(&db, &w_id, id).await?));
+        }
+    }
+    let job = sqlx::query!(
+        r#"SELECT created_by, COALESCE(root_job, flow_innermost_root_job, parent_job, id) AS "root_job!"
+        FROM v2_job WHERE id = $1 AND workspace_id = $2"#,
+        id,
+        w_id
+    )
+    .fetch_optional(&db)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("Job {id} not found")))?;
+    require_opt_authed_job_read_access(
+        &db,
+        &user_db,
+        &opt_authed,
+        &w_id,
+        &id,
+        &job.created_by,
+        None,
+    )
+    .await?;
+    Ok(Json(job.root_job.to_string()))
 }
 
 /// Whether the worker running this job has received its shutdown signal. A draining worker
@@ -7579,10 +7606,14 @@ pub async fn get_flow_user_state(
 
 pub async fn set_flow_user_state(
     authed: ApiAuthed,
+    Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
     Path((w_id, job_id, key)): Path<(String, Uuid, String)>,
     Json(value): Json<serde_json::Value>,
 ) -> error::Result<String> {
+    // Row policies alone leave out the token's tag and path restrictions: the same gate as
+    // the read.
+    require_job_update_read_access(&db, &user_db, &authed, &w_id, &job_id, None).await?;
     let mut tx = user_db.begin(&authed).await?;
     let r = sqlx::query_scalar!(
             r#"
