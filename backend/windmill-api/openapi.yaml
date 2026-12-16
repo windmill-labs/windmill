@@ -17365,7 +17365,13 @@ paths:
                         type: string
                         description: >
                           The deploying member's account, which a reused username
-                          never repeats. Absent when that account is gone or disabled.
+                          never repeats. Absent when that account is gone, disabled or
+                          the caller's own.
+                      deployed_by_viewer:
+                        type: boolean
+                        description: >
+                          The version is attributed to the caller (asked about on the
+                          cloud only); the answer then holds for this version.
                       works_isolated:
                         type: boolean
                         description: >
@@ -41746,7 +41752,13 @@ components:
               description: >
                 The deploying member's account, which a reused username never
                 repeats; an answer is remembered under it. Absent when that account
-                is gone or disabled, and the answer is then kept for this version.
+                is gone or disabled, or is the viewer's own, and the answer is then
+                kept for this version.
+            deployed_by_viewer:
+              type: boolean
+              description: >
+                The version is attributed to the viewer (asked about on the cloud
+                only); the answer then holds for this version.
             works_isolated:
               type: boolean
               description: >
