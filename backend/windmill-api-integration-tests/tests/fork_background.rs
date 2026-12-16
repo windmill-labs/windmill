@@ -81,7 +81,10 @@ async fn test_fork_created_in_background(db: Pool<Postgres>) -> anyhow::Result<(
     let status = wait_for_fork(&client, &base_url, &err_creation).await;
     assert_eq!(status["status"], "failed");
     assert!(
-        status["error"].as_str().unwrap().contains("workspace_pkey"),
+        status["error"]
+            .as_str()
+            .unwrap()
+            .contains("Workspace wm-fork-bg-err already exists"),
         "{status}"
     );
 
