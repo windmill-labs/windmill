@@ -2218,7 +2218,8 @@ async fn version_trust(
         Some((version, deployed_by, deployer_email, deployer_key, value)) => VersionTrust {
             version: Some(version),
             prompt: {
-                let own = deployer_email.as_deref() == Some(authed.email.as_str());
+                let own = deployer_email.as_deref() == Some(authed.email.as_str())
+                    && !deployed_by.contains(JOB_DEPLOY_AUTHOR_SEP);
                 (!own || (*CLOUD_HOSTED && unsandboxed)).then(|| TrustPrompt {
                     version,
                     deployed_by,
@@ -2267,14 +2268,20 @@ async fn get_app_editor_trust(
     // The answer below is read past the caller's row-level access, so it is only for an app they
     // can read. Any other path, a new app's included, has nothing deployed to ask about.
     let mut tx = user_db.begin(&authed).await?;
-    let policy: Option<String> =
-        sqlx::query_scalar("SELECT policy::text FROM app WHERE workspace_id = $1 AND path = $2")
-            .bind(&w_id)
-            .bind(path)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let row: Option<(String, bool)> = sqlx::query_as(
+        "SELECT a.policy::text, COALESCE(av.raw_app, false)
+            FROM app a
+            LEFT JOIN app_version av ON av.app_id = a.id
+                AND av.id = COALESCE($3, a.versions[array_upper(a.versions, 1)])
+            WHERE a.workspace_id = $1 AND a.path = $2",
+    )
+    .bind(&w_id)
+    .bind(path)
+    .bind(query.version)
+    .fetch_optional(&mut *tx)
+    .await?;
     tx.commit().await?;
-    let Some(policy) = policy else {
+    let Some((policy, raw_app)) = row else {
         return Ok(Json(AppEditorTrust {
             trust_prompt: None,
             version: None,
@@ -2285,7 +2292,10 @@ async fn get_app_editor_trust(
     let policy = parse_embed_policy(&policy)?;
     let viewer_isolates =
         policy.sandbox || !viewer_gets_unsandboxed_render(&db, &w_id, Some(&authed), None).await?;
-    let trust = version_trust(&db, &w_id, path, &authed, query.version, !policy.sandbox).await?;
+    // The low-code editor renders the app in this page whatever its `sandbox`; only the raw-app
+    // editor isolates a sandboxed app.
+    let unsandboxed = !raw_app || !policy.sandbox;
+    let trust = version_trust(&db, &w_id, path, &authed, query.version, unsandboxed).await?;
     Ok(Json(AppEditorTrust {
         trust_prompt: trust.prompt,
         version: trust.version,
@@ -3550,11 +3560,25 @@ pub(crate) async fn job_started_by_other(
     Ok(Some(started_by.chars().take(50).collect()))
 }
 
+/// Joins starter and run identity in the author of a version a job deployed for someone other
+/// than the user it runs as. No username holds it, and `version_trust` counts such a version as
+/// nobody's own: the code that deployed it was not necessarily its starter's or that user's.
+const JOB_DEPLOY_AUTHOR_SEP: &str = "-via-";
+
 /// The username a new app version is stamped with, which `version_trust` reads as who deployed it.
 async fn version_author(db: &DB, authed: &ApiAuthed, w_id: &str) -> Result<String> {
-    Ok(job_started_by_other(db, authed, w_id)
-        .await?
-        .unwrap_or_else(|| authed.username.clone()))
+    Ok(match job_started_by_other(db, authed, w_id).await? {
+        // The starter is cut so the separator always fits in the 50-character column.
+        Some(started_by) => format!(
+            "{}{JOB_DEPLOY_AUTHOR_SEP}{}",
+            started_by.chars().take(40).collect::<String>(),
+            authed.username
+        )
+        .chars()
+        .take(50)
+        .collect(),
+        None => authed.username.clone(),
+    })
 }
 
 async fn create_app_internal<'a>(
@@ -6089,8 +6113,15 @@ async fn execute_component(
         }
     }
 
-    let (username, mut permissioned_as, mut email) =
+    let (mut username, mut permissioned_as, mut email) =
         get_on_behalf_details_from_policy_and_authed(&policy, &opt_authed, &w_id, &db).await?;
+    // A job running as someone it was not started by starts this one under its own starter, as
+    // the run routes do, so what this job deploys is not taken for that user's own either.
+    if let Some(authed) = opt_authed.as_ref() {
+        if let Some(started_by) = job_started_by_other(&db, authed, &w_id).await? {
+            username = started_by;
+        }
+    }
     let preview_obo = match opt_authed.as_ref().filter(|_| is_preview) {
         Some(authed) => {
             crate::jobs::preview_on_behalf_of(authed, payload.on_behalf_of.as_deref(), &w_id, &db)
