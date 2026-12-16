@@ -20,9 +20,9 @@ import type { VisibilityKey } from '$lib/roleCapabilities'
  *
  * Every entry names a page for the breadcrumb, and its `icon` goes there too. Only the entries
  * `SidebarContent`'s `MAIN_MENU_EXTRAS` also lists become sidebar links from here — Schedules,
- * HTTP routes, Workers and Audit logs are grouped differently there and carry their own row, so
- * for those four the `visibilityKey` below goes unread. Keep the labels in step with those rows by
- * hand.
+ * HTTP routes, MCP, Workers and Audit logs are grouped differently there and carry their own row,
+ * so for those five the `visibilityKey` below goes unread. Keep the labels in step with those rows
+ * by hand.
  */
 export type NavPage = {
 	label: string
@@ -36,7 +36,6 @@ export type NavPage = {
 export const NAV_PAGES: NavPage[] = [
 	{ label: 'Home', path: '/', icon: Home },
 	{ label: 'Runs', path: '/runs', icon: Play, visibilityKey: 'runs' },
-	{ label: 'MCP', path: '/mcp', icon: Plug },
 	{ label: 'Variables', path: '/variables', icon: DollarSign, visibilityKey: 'variables' },
 	{ label: 'Resources', path: '/resources', icon: Boxes, visibilityKey: 'resources' },
 	{ label: 'Assets', path: '/assets', icon: Pyramid, visibilityKey: 'assets' },
@@ -45,7 +44,13 @@ export const NAV_PAGES: NavPage[] = [
 	{ label: 'Schedules', path: '/schedules', icon: Calendar, visibilityKey: 'schedules' },
 	// "Triggers" is the group the sidebar files this under, not the page: the row there reads HTTP.
 	{ label: 'HTTP routes', path: '/routes', icon: Unplug, visibilityKey: 'triggers' },
-	{ label: 'Integration triggers', path: '/native_triggers', icon: undefined, visibilityKey: 'triggers' },
+	{
+		label: 'Integration triggers',
+		path: '/native_triggers',
+		icon: undefined,
+		visibilityKey: 'triggers'
+	},
+	{ label: 'MCP server', path: '/mcp', icon: Plug, visibilityKey: 'triggers' },
 	{ label: 'Workers', path: '/workers', icon: HardHat, visibilityKey: 'workers' },
 	{ label: 'Audit logs', path: '/audit_logs', icon: Eye, visibilityKey: 'audit_logs' }
 ]

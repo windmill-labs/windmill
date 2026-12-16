@@ -1,11 +1,5 @@
 <script lang="ts">
-	import {
-		Alert,
-		Button,
-		CopyButton,
-		Drawer,
-		DrawerContent
-	} from '$lib/components/common'
+	import { Alert, Button, CopyButton, Drawer, DrawerContent } from '$lib/components/common'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import Path from '$lib/components/Path.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
@@ -54,9 +48,7 @@
 
 	const parsed = $derived(parseToolsetScopeString(scopeString))
 	const hasSelection = $derived(parsed.scripts.length > 0 || parsed.flows.length > 0)
-	const instructionsTooLong = $derived(
-		instructions.trim().length > MCP_ROLE_INSTRUCTIONS_MAX_CHARS
-	)
+	const instructionsTooLong = $derived(instructions.trim().length > MCP_ROLE_INSTRUCTIONS_MAX_CHARS)
 	const endpointUrl = $derived(path ? toolsetMcpUrl(workspace, path) : '')
 
 	export function openNew() {
@@ -106,7 +98,7 @@
 	async function handleSave() {
 		saveError = ''
 		if (!path || pathError) {
-			saveError = pathError || 'Enter a valid path for this toolset.'
+			saveError = pathError || 'Enter a valid path for this MCP server.'
 			return
 		}
 		if (!hasSelection) {
@@ -130,7 +122,7 @@
 					enabled
 				})
 				logFeatureUsage('mcp_toolset', 'crud', { key: 'update' })
-				sendUserToast(`Updated MCP toolset ${path}`)
+				sendUserToast(`Updated MCP server ${path}`)
 			} else {
 				await createMcpToolset(workspace, {
 					path,
@@ -141,7 +133,7 @@
 					enabled
 				})
 				logFeatureUsage('mcp_toolset', 'crud', { key: 'create' })
-				sendUserToast(`Created MCP toolset ${path}`)
+				sendUserToast(`Created MCP server ${path}`)
 			}
 			drawer?.closeDrawer()
 			onSaved?.(path)
@@ -155,7 +147,7 @@
 
 <Drawer bind:this={drawer} size="800px">
 	<DrawerContent
-		title={isEdit ? `Edit MCP toolset` : `New MCP toolset`}
+		title={isEdit ? `Edit MCP server` : `New MCP server`}
 		on:close={() => drawer?.closeDrawer()}
 	>
 		{#snippet actions()}
@@ -193,7 +185,7 @@
 
 		<div class="flex flex-col gap-5 py-1">
 			{#if saveError}
-				<Alert type="error" title="Could not save toolset" size="xs">
+				<Alert type="error" title="Could not save MCP server" size="xs">
 					{saveError}
 				</Alert>
 			{/if}
@@ -211,7 +203,7 @@
 						workspaceOverride={workspace}
 					/>
 					<p class="text-2xs text-secondary">
-						Folder and extra permissions on this path control who can connect to this toolset.
+						Folder and extra permissions on this path control who can connect to this MCP server.
 					</p>
 				</div>
 
@@ -235,7 +227,7 @@
 					<div class="flex flex-col">
 						<span class="text-xs font-semibold text-emphasis">Enabled</span>
 						<span class="text-2xs text-secondary">
-							Disabled toolsets reject incoming MCP requests without deleting the configuration.
+							Disabled MCP servers reject incoming requests without deleting the configuration.
 						</span>
 					</div>
 					<Toggle bind:checked={enabled} size="sm" />
@@ -248,7 +240,7 @@
 					<TextInput
 						inputProps={{
 							id: 'mcp-toolset-description',
-							placeholder: 'Short summary shown in the MCP toolsets list'
+							placeholder: 'Short summary shown in the MCP servers list'
 						}}
 						bind:value={description}
 						size="sm"
@@ -268,7 +260,9 @@
 				<div class="flex flex-col gap-1">
 					<div class="flex items-center justify-between">
 						<label for="mcp-toolset-instructions" class="text-xs font-semibold text-emphasis">
-							Instructions for the AI client <span class="font-normal text-secondary">(optional)</span>
+							Instructions for the AI client <span class="font-normal text-secondary"
+								>(optional)</span
+							>
 						</label>
 						<span
 							class="text-2xs {instructionsTooLong ? 'text-red-500 font-medium' : 'text-secondary'}"
