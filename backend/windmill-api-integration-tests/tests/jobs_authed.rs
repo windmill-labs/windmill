@@ -240,6 +240,51 @@ async fn test_jobs_authed_run_endpoints(db: Pool<Postgres>) -> anyhow::Result<()
 }
 
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn preview_skips_asset_dispatch_unless_caller_writes_path(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    sqlx::query(
+        "INSERT INTO folder (workspace_id, name, display_name, owners, extra_perms)
+         VALUES ('test-workspace', 'pipe', 'pipe', '{}', '{\"u/test-user-2\": false}')",
+    )
+    .execute(&db)
+    .await?;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace/jobs/run/preview",
+        server.addr.port()
+    );
+
+    let mut stored = vec![];
+    for token in ["SECRET_TOKEN", "SECRET_TOKEN_2"] {
+        let resp = client()
+            .post(&base)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "path": "f/pipe/producer",
+                "content": "echo 1",
+                "language": "bash",
+                "args": {}
+            }))
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await?;
+        assert_2xx(status, &body, "POST /jobs/run/preview");
+        let skip: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT args->'_wmill_skip_asset_dispatch' FROM v2_job WHERE id = $1",
+        )
+        .bind(Uuid::parse_str(&body)?)
+        .fetch_one(&db)
+        .await?;
+        stored.push(skip);
+    }
+    assert_eq!(stored, vec![None, Some(json!(true))]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
 async fn test_jobs_authed_reachability(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
