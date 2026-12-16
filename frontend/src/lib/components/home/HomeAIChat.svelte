@@ -127,7 +127,7 @@
 				startIcon={{ icon: PlugZap }}
 				onClick={() => void openConnectDrawer()}
 			>
-				CLI / MCP
+				MCP / CLI
 			</Button>
 			{#if hubOffered}
 				<Button
@@ -175,7 +175,7 @@
 							? []
 							: [
 									{
-										displayName: 'CLI / MCP',
+										displayName: 'MCP / CLI',
 										action: () => void openConnectDrawer()
 									},
 									...(hubOffered
