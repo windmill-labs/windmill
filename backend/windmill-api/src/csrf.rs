@@ -85,8 +85,8 @@ impl<S: Send + Sync> FromRequestParts<S> for CrossSiteGetGuard {
 /// Layered on the jobs router: a request that would start a job and authenticates on the session
 /// cookie alone must be sent by a script of one of the instance's own pages. A browser attaches
 /// the cookie to whatever a page of the instance makes it load, a link a member wrote in a
-/// description or an html result included, so only a `fetch` (Fetch Metadata destination
-/// `empty`, mode `cors` or `same-origin`, from this origin or a trusted one) shows the
+/// description or an html result included, so only a `fetch` (Fetch Metadata mode `cors` or
+/// `same-origin`, destination `empty` or none, from this origin or a trusted one) shows the
 /// application chose to run. Without Fetch Metadata its body must be JSON: a form can send
 /// `text/plain`, url-encoded and multipart bodies without any script.
 ///
@@ -100,8 +100,9 @@ impl<S: Send + Sync> FromRequestParts<S> for CrossSiteGetGuard {
 ///
 /// A bearer header is the caller's own credential and is never judged. A `token` query
 /// parameter is too: on a refused request it authenticates instead of the cookie. A request
-/// without Fetch Metadata (plain http, older browsers, non-browser clients) is judged only on
-/// where it comes from (`request_site::foreign_request`) and on its body type.
+/// without Fetch Metadata (plain http, older browsers, most non-browser clients) is judged only
+/// on where it comes from (`request_site::foreign_request`) and on its body type; one with a
+/// `cors` or `same-origin` mode and no destination (Node's `fetch`) only on where it comes from.
 pub async fn run_request_guard(req: Request, next: Next) -> Response {
     let uri = req
         .extensions()
