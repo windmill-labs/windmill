@@ -3,7 +3,6 @@
 	import AIChatMessage from './AIChatMessage.svelte'
 	import { messageDraft, segments } from './chatDraft'
 	import { lineCountLabel } from './pasteTokens'
-	import AppAvailableContextList from './AppAvailableContextList.svelte'
 	import ChatContextPicker from './ChatContextPicker.svelte'
 	import WorkspaceMentionPicker from './WorkspaceMentionPicker.svelte'
 	import { flushSync, untrack, type Snippet } from 'svelte'
@@ -17,11 +16,9 @@
 		Folder,
 		HistoryIcon,
 		KeyRound,
-		MousePointer2,
 		Plug,
 		Plus,
 		SlidersHorizontal,
-		TextSelect,
 		X,
 		XIcon
 	} from 'lucide-svelte'
@@ -45,7 +42,6 @@
 	import { SkillsMenu } from './skills/skillsMenu.svelte'
 	import { McpMenu } from '$lib/components/mcp/mcpMenu.svelte'
 	import ChatMode from './ChatMode.svelte'
-	import DatatableCreationPolicy from './DatatableCreationPolicy.svelte'
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import Markdown from 'svelte-exmarkdown'
 	import { twMerge } from 'tailwind-merge'
@@ -67,7 +63,6 @@
 	import QueuedMessageChip from './QueuedMessageChip.svelte'
 	import JobsSegment from './JobsSegment.svelte'
 	import { getModifierKey } from '$lib/utils'
-	import type { SelectedContext } from './app/core'
 	import { type FileToAttach } from './files/attachedFiles.svelte'
 	import { isImageFile } from './imageUtils'
 	import {
@@ -477,10 +472,9 @@
 	)
 
 	// The manual `@` context-picker button. Shown in FLOW (workspace items + code
-	// blocks) and APP (datatables, frontend files). Hidden in GLOBAL — there
-	// `@`-context is still invoked inline by typing `@` in the input, so the button
-	// is redundant.
-	const showContextPicker = $derived(chatHost.mode === AIMode.FLOW || chatHost.mode === AIMode.APP)
+	// blocks). Hidden in GLOBAL — there `@`-context is still invoked inline by typing
+	// `@` in the input, so the button is redundant.
+	const showContextPicker = $derived(chatHost.mode === AIMode.FLOW)
 
 	// Why attaching is off, when this chat takes attachments but cannot right now. The `+` is
 	// kept and disabled rather than dropped: the input is the composer's either way, so the
@@ -851,14 +845,6 @@
 		}
 		const pending = pendingUserActionDetail(messages)
 		return pending?.action === 'question' ? pending.toolCallId : undefined
-	})
-
-	// Get app context for display when in APP mode
-	const appContext = $derived.by((): SelectedContext | undefined => {
-		if (chatHost.mode !== AIMode.APP || !chatHost.appAiChatHelpers) {
-			return undefined
-		}
-		return chatHost.appAiChatHelpers.getSelectedContext()
 	})
 
 	const yoloBypassedTools = $derived.by(() => {
@@ -1387,38 +1373,27 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 											/>
 										{/snippet}
 										{#snippet content({ close })}
-											{#if chatHost.mode === AIMode.APP}
-												<AppAvailableContextList
-													{availableContext}
-													{selectedContext}
-													onSelect={(element) => {
-														void aiChatInput?.addContextToSelection(element)
-														close()
-													}}
-												/>
-											{:else}
-												<ChatContextPicker
-													{availableContext}
-													{selectedContext}
-													onSelect={(element) => {
-														void mentionWorkspaceItem(element)
-														close()
-														aiChatInput?.focusInput()
-													}}
-													onSelectWorkspaceItem={(element) => {
-														void mentionWorkspaceItem(element)
-														close()
-														aiChatInput?.focusInput()
-													}}
-													setShowing={(showing) => {
-														if (!showing) close()
-													}}
-													onSelectFile={(name) => {
-														aiChatInput?.insertFileMention(name)
-														close()
-													}}
-												/>
-											{/if}
+											<ChatContextPicker
+												{availableContext}
+												{selectedContext}
+												onSelect={(element) => {
+													void mentionWorkspaceItem(element)
+													close()
+													aiChatInput?.focusInput()
+												}}
+												onSelectWorkspaceItem={(element) => {
+													void mentionWorkspaceItem(element)
+													close()
+													aiChatInput?.focusInput()
+												}}
+												setShowing={(showing) => {
+													if (!showing) close()
+												}}
+												onSelectFile={(name) => {
+													aiChatInput?.insertFileMention(name)
+													close()
+												}}
+											/>
 										{/snippet}
 									</Popover>
 								{/if}
@@ -1623,9 +1598,6 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 								{#if !hideModeSelector}
 									<ChatMode />
 								{/if}
-								{#if chatHost.mode === AIMode.APP}
-									<DatatableCreationPolicy />
-								{/if}
 								<ContextUsageIndicator />
 								{#if chatHost.supportsModelSettings}
 									<!-- `promptSettings={false}`: in a session, GLOBAL, the settings modal's
@@ -1652,50 +1624,6 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 											</div>
 										{/snippet}
 									</Tooltip>
-								{/if}
-
-								{#if chatHost.mode === AIMode.APP && appContext && (appContext.inspectorElement || appContext.codeSelection)}
-									{#if appContext.inspectorElement}
-										<div
-											class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-900/30 text-purple-700 dark:text-purple-300 text-2xs"
-											title={appContext.inspectorElement.path}
-										>
-											<MousePointer2 class="w-3 h-3" />
-											<span class="truncate max-w-[60px]">
-												{appContext.inspectorElement.tagName.toLowerCase()}{appContext
-													.inspectorElement.id
-													? `#${appContext.inspectorElement.id}`
-													: ''}{appContext.inspectorElement.className
-													? `.${appContext.inspectorElement.className.split(' ')[0]}`
-													: ''}
-											</span>
-											<button
-												class="hover:bg-purple-200 dark:hover:bg-purple-800/50 rounded p-0.5 -mr-0.5"
-												onclick={() => appContext.clearInspector?.()}
-												title="Clear element selection"
-											>
-												<X class="w-2.5 h-2.5" />
-											</button>
-										</div>
-									{/if}
-									{#if appContext.codeSelection}
-										<div
-											class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 text-2xs"
-											title={`${appContext.codeSelection.source}: lines ${appContext.codeSelection.startLine}-${appContext.codeSelection.endLine}`}
-										>
-											<TextSelect class="w-3 h-3" />
-											<span class="truncate max-w-[80px]">
-												L{appContext.codeSelection.startLine}-{appContext.codeSelection.endLine}
-											</span>
-											<button
-												class="hover:bg-amber-200 dark:hover:bg-amber-800/50 rounded p-0.5 -mr-0.5"
-												onclick={() => appContext.clearCodeSelection?.()}
-												title="Clear code selection"
-											>
-												<X class="w-2.5 h-2.5" />
-											</button>
-										</div>
-									{/if}
 								{/if}
 							</div>
 						{/if}

@@ -1,5 +1,4 @@
 <script lang="ts">
-	import AppAvailableContextList from './AppAvailableContextList.svelte'
 	import ContextElementBadge from './ContextElementBadge.svelte'
 	import ContextTextarea from './ContextTextarea.svelte'
 	import autosize from '$lib/autosize'
@@ -28,9 +27,7 @@
 	const FIELD_PADDING_WITH_TOOLBAR = '!pl-4 !pr-4 !pt-3 !pb-1'
 	import { formatMention, hasMention, removeMentionFromText } from './mention'
 	import { twMerge } from 'tailwind-merge'
-	import { tick, untrack, type Snippet } from 'svelte'
-	import Portal from '$lib/components/Portal.svelte'
-	import { zIndexes } from '$lib/zIndexes'
+	import { untrack, type Snippet } from 'svelte'
 	import { ArrowUp, Loader2, Square, X } from 'lucide-svelte'
 	import { Button, Kbd } from '$lib/components/common'
 	import { sendUserToast } from '$lib/toast'
@@ -190,8 +187,6 @@
 		switch (chatHost.mode) {
 			case AIMode.FLOW:
 				return 'Modify this flow...'
-			case AIMode.APP:
-				return 'Modify this app...'
 			case AIMode.GLOBAL:
 				return globalSuggestion
 			default:
@@ -604,13 +599,6 @@
 		draft.blobs = draft.blobs.filter((_, i) => i !== index)
 	}
 
-	// App mode @ mention state
-	let showAppContextTooltip = $state(false)
-	let appContextTooltipWord = $state('')
-	let appTooltipPosition = $state({ x: 0, y: 0 })
-	let appTooltipElement = $state<HTMLDivElement | undefined>(undefined)
-	let appTooltipCurrentViewNumber = $state(0)
-
 	// Modes that show the rich textarea with @-context support (workspace
 	// scripts, workspace flows, code blocks, DBs, etc.).
 	const isContextEnabledMode = $derived(
@@ -680,7 +668,7 @@
 
 	/** Whether an `@` or `/` picker is open: an Escape then belongs to it. */
 	export function hasOpenPicker(): boolean {
-		return showAppContextTooltip || (contextTextareaComponent?.hasOpenPicker() ?? false)
+		return contextTextareaComponent?.hasOpenPicker() ?? false
 	}
 
 	/** Drops everything the user put in the composer: text, attachments and context chips.
@@ -907,48 +895,7 @@
 			return
 		}
 
-		let contextToAdd = contextElement
-
-		if (
-			contextElement.type === 'app_datatable' &&
-			chatHost.mode === AIMode.APP &&
-			chatHost.appAiChatHelpers
-		) {
-			const appAiChatHelpers = chatHost.appAiChatHelpers
-			appAiChatHelpers.addTableToWhitelist(
-				contextElement.datatableName,
-				contextElement.schemaName,
-				contextElement.tableName
-			)
-
-			if (!contextElement.columns) {
-				try {
-					contextToAdd = {
-						...contextElement,
-						columns: await appAiChatHelpers.getDatatableTableSchema(
-							contextElement.datatableName,
-							contextElement.schemaName,
-							contextElement.tableName
-						)
-					}
-				} catch (e) {
-					console.error('Failed to load datatable table schema:', e)
-					sendUserToast(
-						'Failed to load datatable table schema',
-						true,
-						[],
-						e instanceof Error ? e.message : String(e)
-					)
-				}
-			}
-		}
-
-		const duplicateAfterAwait = selectedContext.find(
-			(c) => c.type === contextToAdd.type && c.title === contextToAdd.title
-		)
-		if (duplicateAfterAwait) return
-
-		selectedContext = [...selectedContext, contextToAdd]
+		selectedContext = [...selectedContext, contextElement]
 	}
 
 	/** Consume inside the submit gesture, never after it: the manager's preflight
@@ -1086,198 +1033,6 @@
 		}
 	})
 
-	// Properties to copy for caret position calculation (app mode)
-	const caretProperties = [
-		'direction',
-		'boxSizing',
-		'width',
-		'height',
-		'overflowX',
-		'overflowY',
-		'borderTopWidth',
-		'borderRightWidth',
-		'borderBottomWidth',
-		'borderLeftWidth',
-		'borderStyle',
-		'paddingTop',
-		'paddingRight',
-		'paddingBottom',
-		'paddingLeft',
-		'fontStyle',
-		'fontVariant',
-		'fontWeight',
-		'fontStretch',
-		'fontSize',
-		'fontSizeAdjust',
-		'lineHeight',
-		'fontFamily',
-		'textAlign',
-		'textTransform',
-		'textIndent',
-		'textDecoration',
-		'letterSpacing',
-		'wordSpacing',
-		'tabSize',
-		'MozTabSize'
-	]
-
-	function getCaretCoordinates(element: HTMLTextAreaElement, position: number) {
-		const div = document.createElement('div')
-		div.id = 'input-textarea-caret-position-mirror-div'
-		document.body.appendChild(div)
-
-		const style = div.style
-		const computed = window.getComputedStyle(element)
-		const isInput = element.nodeName === 'INPUT'
-
-		style.whiteSpace = 'pre-wrap'
-		if (!isInput) style.wordWrap = 'break-word'
-
-		style.position = 'absolute'
-		style.visibility = 'hidden'
-
-		caretProperties.forEach(function (prop) {
-			if (isInput && prop === 'lineHeight') {
-				if (computed.boxSizing === 'border-box') {
-					const height = parseInt(computed.height)
-					const outerHeight =
-						parseInt(computed.paddingTop) +
-						parseInt(computed.paddingBottom) +
-						parseInt(computed.borderTopWidth) +
-						parseInt(computed.borderBottomWidth)
-					const targetHeight = outerHeight + parseInt(computed.lineHeight)
-					if (height > targetHeight) {
-						style.lineHeight = height - outerHeight + 'px'
-					} else if (height === targetHeight) {
-						style.lineHeight = computed.lineHeight
-					} else {
-						style.lineHeight = '0'
-					}
-				} else {
-					style.lineHeight = computed.height
-				}
-			} else {
-				style[prop] = computed[prop]
-			}
-		})
-
-		const isFirefox =
-			(window as typeof window & { mozInnerScreenX: number }).mozInnerScreenX != null
-		if (isFirefox) {
-			if (element.scrollHeight > parseInt(computed.height)) style.overflowY = 'scroll'
-		} else {
-			style.overflow = 'hidden'
-		}
-
-		div.textContent = element.value.substring(0, position)
-
-		if (isInput) div.textContent = div.textContent.replace(/\s/g, '\u00a0')
-
-		const span = document.createElement('span')
-		span.textContent = element.value.substring(position) || '.'
-		div.appendChild(span)
-
-		const coordinates = {
-			top: span.offsetTop + parseInt(computed['borderTopWidth']),
-			left: span.offsetLeft + parseInt(computed['borderLeftWidth']),
-			height: parseInt(computed['lineHeight'])
-		}
-
-		document.body.removeChild(div)
-
-		return coordinates
-	}
-
-	async function updateAppTooltipPosition(currentViewItemsNumber: number) {
-		if (!instructionsTextareaComponent) return
-
-		try {
-			const coords = getCaretCoordinates(
-				instructionsTextareaComponent,
-				instructionsTextareaComponent.selectionEnd
-			)
-			const rect = instructionsTextareaComponent.getBoundingClientRect()
-
-			const itemHeight = 28
-			const containerPadding = 8
-			const maxHeight = 192 + containerPadding
-
-			const numItems = currentViewItemsNumber
-			let uncappedHeight =
-				numItems > 0 ? numItems * itemHeight - 4 + containerPadding : containerPadding
-			uncappedHeight = Math.max(uncappedHeight, containerPadding)
-
-			const estimatedTooltipHeight = Math.min(uncappedHeight, maxHeight)
-			const margin = 6
-
-			let finalX = rect.left + coords.left - 70
-			let finalY: number
-
-			if (isFirstMessage) {
-				finalY = rect.top + coords.top + coords.height - 3
-			} else {
-				finalY = rect.top + coords.top - estimatedTooltipHeight - margin
-			}
-
-			appTooltipPosition = {
-				x: finalX,
-				y: finalY
-			}
-
-			await tick()
-
-			if (appTooltipElement) {
-				const tooltipRect = appTooltipElement.getBoundingClientRect()
-				const tooltipWidth = tooltipRect.width
-
-				if (finalX + tooltipWidth > window.innerWidth) {
-					finalX = Math.max(10, window.innerWidth - tooltipWidth - 10)
-
-					appTooltipPosition = {
-						x: finalX,
-						y: finalY
-					}
-				}
-			}
-		} catch (error) {
-			console.error('Error updating tooltip position', error)
-			showAppContextTooltip = false
-		}
-	}
-
-	function handleAppInput(_e: Event) {
-		const words = draft.text.split(/\s+/)
-		const lastWord = words[words.length - 1]
-
-		if (
-			lastWord.startsWith('@') &&
-			(!availableContext.find((c) => c.title === lastWord.slice(1)) ||
-				!selectedContext.find((c) => c.title === lastWord.slice(1)))
-		) {
-			showAppContextTooltip = true
-			appContextTooltipWord = lastWord
-		} else {
-			showAppContextTooltip = false
-			appContextTooltipWord = ''
-		}
-	}
-
-	function handleAppContextSelection(contextElement: ContextElement) {
-		void addContextToSelection(contextElement)
-		// Update instructions with the selected context title
-		const index = draft.text.lastIndexOf('@')
-		if (index !== -1) {
-			draft.text = draft.text.substring(0, index) + `@${contextElement.title}`
-		}
-		showAppContextTooltip = false
-	}
-
-	$effect(() => {
-		if (showAppContextTooltip) {
-			updateAppTooltipPosition(appTooltipCurrentViewNumber)
-		}
-	})
-
 	/**
 	 * Clipboard files on the plain composer, as ContextTextarea does for the rich one. Only
 	 * when the clipboard has no text: a spreadsheet copy carries a bitmap next to the text,
@@ -1356,8 +1111,8 @@
 				: sendBlockedReason
 					? sendBlockedReason
 					: needsTextForAttachment
-					? 'Write a message to send with the attachment'
-					: 'Send'}
+						? 'Write a message to send with the attachment'
+						: 'Send'}
 			startIcon={{ icon: isLoading ? Square : ArrowUp }}
 			disabled={!isLoading && sendDisabled}
 			on:click={() => {
@@ -1559,70 +1314,6 @@
 				</div>
 			{/if}
 		</div>
-	{:else if chatHost.mode === AIMode.APP}
-		{#if showContext}
-			{@render badgeRow()}
-		{/if}
-		<div class={twMerge('relative w-full scroll-pb-2', className)}>
-			<textarea
-				bind:this={instructionsTextareaComponent}
-				bind:value={draft.text}
-				use:autosize={{ maxHeight: '40vh' }}
-				oninput={handleAppInput}
-				onblur={() => {
-					setTimeout(() => {
-						showAppContextTooltip = false
-					}, 200)
-				}}
-				onkeydown={(e) => {
-					if (onKeyDown) {
-						onKeyDown(e)
-					}
-					if (showAppContextTooltip) {
-						// avoid new line after Enter in the tooltip
-						if (e.key === 'Enter') {
-							e.preventDefault()
-						}
-						return
-					}
-					if (e.key === 'Enter' && !e.shiftKey) {
-						sendFromEnter(e)
-					}
-				}}
-				rows={1}
-				placeholder={modePlaceholder}
-				class={twMerge('resize-none', CHAT_INPUT_PADDING)}
-				{disabled}
-			></textarea>
-			<div class="absolute bottom-1 right-1">
-				{@render sendStopButton()}
-			</div>
-		</div>
-		{#if showAppContextTooltip}
-			<Portal target="body">
-				<div
-					bind:this={appTooltipElement}
-					class="absolute bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-md shadow-lg"
-					style="left: {appTooltipPosition.x}px; top: {appTooltipPosition.y}px; z-index: {zIndexes.tooltip};"
-				>
-					<AppAvailableContextList
-						{availableContext}
-						{selectedContext}
-						onSelect={(element) => {
-							handleAppContextSelection(element)
-						}}
-						showAllAvailable={true}
-						stringSearch={appContextTooltipWord.slice(1)}
-						onViewChange={(newNumber) => {
-							appTooltipCurrentViewNumber = newNumber
-						}}
-						setShowing={(showing) => {
-							showAppContextTooltip = showing
-						}}
-					/>
-				</div>
-			</Portal>
-		{/if}
 	{:else}
 		<!-- Same box as the rich composer above, so a host on the plain textarea shows
 		     the identical chip rows inside the identical field. -->

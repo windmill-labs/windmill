@@ -222,17 +222,13 @@
 			<div
 				class="mx-2 text-2xs text-tertiary flex flex-row items-center justify-between gap-2 mt-2"
 			>
-				Saved {message.snapshot.type === 'flow' ? 'a flow' : 'an app'} snapshot
+				Saved a flow snapshot
 				<Button
 					unifiedSize="xs"
 					variant="subtle"
 					on:click={() => {
 						if (message.snapshot) {
-							if (message.snapshot.type === 'flow') {
-								chatHost.flowAiChatHelpers?.revertToSnapshot(message.snapshot.value)
-							} else if (message.snapshot.type === 'app') {
-								chatHost.appAiChatHelpers?.revertToSnapshot(message.snapshot.value)
-							}
+							chatHost.flowAiChatHelpers?.revertToSnapshot(message.snapshot.value)
 						}
 					}}
 					title="Revert to snapshot"
