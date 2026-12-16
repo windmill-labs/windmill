@@ -1,7 +1,8 @@
 //! What a job writes into apps and drafts. A job runs as some user; when someone else started it
 //! (rather than that user, or a schedule or trigger that user last edited), it gets no write to
-//! that user's drafts, and an app version it deploys is recorded as made by its starter, which
-//! is what the editor and the viewer read to decide whether to ask before running it.
+//! that user's drafts, and an app version it deploys is recorded as made by its starter through
+//! that user, which is nobody's own version: the editor and the viewer ask anyone before running
+//! it.
 //!
 //! Users from the `base` fixture:
 //!   test-user   (admin,     token SECRET_TOKEN)
@@ -14,15 +15,15 @@ use windmill_common::auth::create_jwt_token;
 use windmill_common::db::Authed;
 use windmill_test_utils::*;
 
-/// A token for a running job of `started_by`, acting as `username`, started by the schedule at
-/// `schedule` when given.
+/// A token for a running job of `started_by`, acting as `username`, with `trigger` as its
+/// `(trigger_kind, trigger)` when given.
 async fn job_token(
     db: &Pool<Postgres>,
     started_by: &str,
     username: &str,
     email: &str,
     is_admin: bool,
-    schedule: Option<&str>,
+    trigger: Option<(&str, &str)>,
 ) -> anyhow::Result<String> {
     windmill_common::jwt::JWT_SECRET.store(std::sync::Arc::new("test-secret".to_string()));
     let id = Uuid::new_v4();
@@ -30,12 +31,13 @@ async fn job_token(
         "INSERT INTO v2_job
             (id, workspace_id, kind, runnable_path, created_by, permissioned_as, trigger, trigger_kind)
          VALUES ($1, 'test-workspace', 'preview', 'u/test-user/deployer', $2, $3, $4,
-            CASE WHEN $4::text IS NULL THEN NULL ELSE 'schedule'::job_trigger_kind END)",
+            $5::job_trigger_kind)",
     )
     .bind(id)
     .bind(started_by)
     .bind(format!("u/{username}"))
-    .bind(schedule)
+    .bind(trigger.map(|t| t.1))
+    .bind(trigger.map(|t| t.0))
     .execute(db)
     .await?;
     sqlx::query(
@@ -112,7 +114,9 @@ async fn drafts_are_not_written_by_another_users_job(db: Pool<Postgres>) -> anyh
 }
 
 #[sqlx::test(fixtures("base"))]
-async fn a_version_a_job_deploys_is_made_by_its_starter(db: Pool<Postgres>) -> anyhow::Result<()> {
+async fn a_version_a_job_deploys_is_its_own_only_for_who_started_it_as_themselves(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
     let port = server.addr.port();
@@ -133,29 +137,59 @@ async fn a_version_a_job_deploys_is_made_by_its_starter(db: Pool<Postgres>) -> a
         .execute(&db)
         .await?;
     }
-    let as_test_user = |started_by: &'static str, schedule: Option<&'static str>| {
+    let as_test_user = |started_by: &'static str, trigger: Option<(&'static str, &'static str)>| {
         job_token(
             &db,
             started_by,
             "test-user",
             "test@windmill.dev",
             true,
-            schedule,
+            trigger,
         )
     };
     let started_by_other = as_test_user("test-user-2", None).await?;
     let own = as_test_user("test-user", None).await?;
-    let own_schedule = as_test_user("schedule-own", Some("u/test-user/own_sched")).await?;
-    let other_schedule = as_test_user("schedule-other", Some("u/test-user/other_sched")).await?;
+    let own_schedule =
+        as_test_user("schedule-own", Some(("schedule", "u/test-user/own_sched"))).await?;
+    let other_schedule = as_test_user(
+        "schedule-other",
+        Some(("schedule", "u/test-user/other_sched")),
+    )
+    .await?;
+    // A component of a Publisher-mode app test-user published, opened by test-user-2.
+    let publisher_component =
+        as_test_user("test-user-2", Some(("app", "u/test-user/published"))).await?;
 
-    for (path, token, made_by) in [
-        ("u/test-user/from_other", started_by_other, "test-user-2"),
-        ("u/test-user/from_own", own, "test-user"),
-        ("u/test-user/from_own_schedule", own_schedule, "test-user"),
+    for (path, token, made_by, own_for) in [
+        (
+            "u/test-user/from_other",
+            started_by_other,
+            "test-user-2-via-test-user",
+            None,
+        ),
+        (
+            "u/test-user/from_own",
+            own,
+            "test-user",
+            Some("SECRET_TOKEN"),
+        ),
+        (
+            "u/test-user/from_own_schedule",
+            own_schedule,
+            "test-user",
+            Some("SECRET_TOKEN"),
+        ),
         (
             "u/test-user/from_other_schedule",
             other_schedule,
-            "schedule-other",
+            "schedule-other-via-test-user",
+            None,
+        ),
+        (
+            "u/test-user/from_publisher_component",
+            publisher_component,
+            "test-user-2-via-test-user",
+            None,
         ),
     ] {
         let resp = client
@@ -170,6 +204,13 @@ async fn a_version_a_job_deploys_is_made_by_its_starter(db: Pool<Postgres>) -> a
             .send()
             .await?;
         assert!(resp.status().is_success(), "{}", resp.text().await?);
+        sqlx::query(
+            "UPDATE app SET extra_perms = '{\"u/test-user-2\": false}'
+             WHERE workspace_id = 'test-workspace' AND path = $1",
+        )
+        .bind(path)
+        .execute(&db)
+        .await?;
 
         let created_by: String = sqlx::query_scalar(
             "SELECT av.created_by FROM app_version av JOIN app ON app.id = av.app_id
@@ -180,18 +221,70 @@ async fn a_version_a_job_deploys_is_made_by_its_starter(db: Pool<Postgres>) -> a
         .await?;
         assert_eq!(created_by, made_by, "{path}");
 
-        let trust: Value = client
-            .get(format!("{ws}/apps/editor_trust/p/{path}"))
-            .bearer_auth("SECRET_TOKEN")
+        for viewer in ["SECRET_TOKEN", "SECRET_TOKEN_2"] {
+            let trust: Value = client
+                .get(format!("{ws}/apps/editor_trust/p/{path}"))
+                .bearer_auth(viewer)
+                .send()
+                .await?
+                .json()
+                .await?;
+            assert_eq!(
+                trust["trust_prompt"].is_null(),
+                own_for == Some(viewer),
+                "{path} for {viewer}: {trust}"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[sqlx::test(fixtures("base"))]
+async fn a_component_run_from_a_job_keeps_its_starter(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let ws = format!("http://localhost:{port}/api/w/test-workspace");
+    let client = reqwest::Client::new();
+
+    for (started_by, recorded) in [("test-user", "test-user"), ("test-user-2", "test-user-2")] {
+        let token = job_token(
+            &db,
+            started_by,
+            "test-user-2",
+            "test2@windmill.dev",
+            false,
+            None,
+        )
+        .await?;
+        let resp = client
+            .post(format!(
+                "{ws}/apps_u/execute_component/u/test-user-2/preview"
+            ))
+            .bearer_auth(token)
+            .json(&json!({
+                "args": {},
+                "component": "comp",
+                "raw_code": {
+                    "language": "deno",
+                    "content": "export function main() { return 1 }",
+                    "path": "u/test-user-2/preview/comp"
+                },
+                "force_viewer_static_fields": {}
+            }))
             .send()
-            .await?
-            .json()
             .await?;
-        assert_eq!(
-            trust["trust_prompt"].is_null(),
-            made_by == "test-user",
-            "{path}: {trust}"
-        );
+        let body = resp.text().await?;
+        let id = Uuid::parse_str(body.trim()).map_err(|_| anyhow::anyhow!("{body}"))?;
+
+        let (created_by, permissioned_as): (String, String) =
+            sqlx::query_as("SELECT created_by, permissioned_as FROM v2_job WHERE id = $1")
+                .bind(id)
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(created_by, recorded, "started by {started_by}");
+        assert_eq!(permissioned_as, "u/test-user-2", "started by {started_by}");
     }
 
     Ok(())
