@@ -65,12 +65,12 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
         { "id": "d", "value": { "type": "script", "path": lib, "input_transforms": {} } },
     ]});
     let (flow, db) = (&flow, &db);
-    let preview = |use_drafts: bool| async move {
+    let preview_as = |token: &'static str, use_drafts: bool| async move {
         let resp = reqwest::Client::new()
             .post(format!(
                 "http://localhost:{port}/api/w/test-workspace/jobs/run/preview_flow"
             ))
-            .bearer_auth("SECRET_TOKEN_2")
+            .bearer_auth(token)
             .json(
                 &json!({ "args": {}, "path": "u/test-user-2/flow", "value": &flow,
                            "use_drafts": use_drafts }),
@@ -86,6 +86,7 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
             .await
             .unwrap()
     };
+    let preview = |use_drafts: bool| preview_as("SECRET_TOKEN_2", use_drafts);
 
     let (raw_flow, args) = preview(true).await;
     let a = &raw_flow["modules"][0]["value"];
@@ -100,6 +101,22 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
         (&json!("rawscript"), &json!(lib)),
         "{d}"
     );
+
+    // A token that may not read `lib` must not get its deployed code copied into the job.
+    sqlx::query(
+        "INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin, scopes)
+         VALUES (encode(sha256('SCOPED'::bytea), 'hex'), 'SCOPED', 'SCOPED', 'test2@windmill.dev',
+                 'scoped', false, $1)",
+    )
+    .bind(vec![
+        "jobs:run",
+        "drafts:read",
+        "scripts:read:u/test-user-2/dep",
+    ])
+    .execute(db)
+    .await?;
+    let (raw_flow, _) = preview_as("SCOPED", true).await;
+    assert_eq!(raw_flow["modules"][3]["value"]["type"], "script");
 
     let (raw_flow, args) = preview(false).await;
     assert_eq!(raw_flow["modules"][0]["value"]["type"], "script");

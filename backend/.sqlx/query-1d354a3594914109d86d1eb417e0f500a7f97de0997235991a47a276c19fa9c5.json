@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT content, language as \"language: ScriptLang\", tag, concurrent_limit,\n                      concurrency_time_window_s, concurrency_key, codebase\n               FROM script\n               WHERE workspace_id = $1 AND path = $2 AND archived = false AND deleted = false\n               ORDER BY created_at DESC LIMIT 1",
+  "query": "SELECT content, language as \"language: ScriptLang\", tag, concurrent_limit,\n                      concurrency_time_window_s, concurrency_key, codebase, modules,\n                      runnable_settings_handle\n               FROM script\n               WHERE workspace_id = $1 AND path = $2 AND archived = false AND deleted = false\n               ORDER BY created_at DESC LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -70,6 +70,16 @@
         "ordinal": 6,
         "name": "codebase",
         "type_info": "Varchar"
+      },
+      {
+        "ordinal": 7,
+        "name": "modules",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 8,
+        "name": "runnable_settings_handle",
+        "type_info": "Int8"
       }
     ],
     "parameters": {
@@ -85,8 +95,10 @@
       true,
       true,
       true,
+      true,
+      true,
       true
     ]
   },
-  "hash": "320a4fb7e846a84cae2dd2b5e0abc53fdb059103b674cd35ca7da986dbcd0bfc"
+  "hash": "1d354a3594914109d86d1eb417e0f500a7f97de0997235991a47a276c19fa9c5"
 }

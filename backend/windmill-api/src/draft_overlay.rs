@@ -45,6 +45,17 @@ struct ScriptDraft {
     concurrency_key: Option<String>,
     #[serde(default)]
     codebase: Option<String>,
+    #[serde(default)]
+    modules: Option<Value>,
+}
+
+/// Neither a codebase bundle nor the extra files of a multi-file script reach an inline step,
+/// so such a script keeps running as deployed.
+fn single_file(codebase: &Option<String>, modules: &Option<Value>) -> bool {
+    codebase.is_none()
+        && modules.as_ref().map_or(true, |m| {
+            m.is_null() || m.as_object().is_some_and(|m| m.is_empty())
+        })
 }
 
 /// Code the run executes, read for the relative imports it makes.
@@ -116,10 +127,9 @@ impl<'a> DraftOverlay<'a> {
                     .await
                     .is_ok() =>
             {
-                // A codebase script runs its bundle, which a draft does not carry.
                 serde_json::from_value::<ScriptDraft>(value.clone())
                     .ok()
-                    .filter(|d| d.codebase.is_none())
+                    .filter(|d| single_file(&d.codebase, &d.modules))
             }
             _ => None,
         };
@@ -133,13 +143,30 @@ impl<'a> DraftOverlay<'a> {
     pub async fn script_code(&mut self, path: &str) -> Result<Option<RawCode>> {
         if let Some(d) = self.draft(path).await? {
             self.used.insert(path.to_string());
-            return Ok(Some(inline_code(path, d)));
+            let concurrency = ConcurrencySettingsWithCustom {
+                custom_concurrency_key: d.concurrency_key,
+                concurrent_limit: d.concurrent_limit,
+                concurrency_time_window_s: d.concurrency_time_window_s,
+                ..Default::default()
+            };
+            return Ok(Some(inline_code(
+                path,
+                d.content,
+                d.language,
+                d.tag,
+                concurrency,
+            )));
         }
-        // Read through the caller's own access: the job carries the code it runs inline.
+        // The job carries the code it runs inline, so it is read only as the caller could read
+        // it: under their token's scopes and through their own row access.
+        if check_scopes(self.authed, || format!("scripts:read:{path}")).is_err() {
+            return Ok(None);
+        }
         let mut tx = self.user_db.clone().begin(self.authed).await?;
         let deployed = sqlx::query!(
             r#"SELECT content, language as "language: ScriptLang", tag, concurrent_limit,
-                      concurrency_time_window_s, concurrency_key, codebase
+                      concurrency_time_window_s, concurrency_key, codebase, modules,
+                      runnable_settings_handle
                FROM script
                WHERE workspace_id = $1 AND path = $2 AND archived = false AND deleted = false
                ORDER BY created_at DESC LIMIT 1"#,
@@ -149,7 +176,7 @@ impl<'a> DraftOverlay<'a> {
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
-        let Some(d) = deployed.filter(|d| d.codebase.is_none()) else {
+        let Some(d) = deployed.filter(|d| single_file(&d.codebase, &d.modules)) else {
             return Ok(None);
         };
         let seed =
@@ -157,17 +184,28 @@ impl<'a> DraftOverlay<'a> {
         if self.import_refs(vec![seed]).await?.is_empty() {
             return Ok(None);
         }
-        Ok(Some(inline_code(
-            path,
-            ScriptDraft {
-                content: d.content,
-                language: d.language,
-                tag: d.tag,
+        // A script deployed with runnable settings keeps its concurrency there, not in columns.
+        let concurrency = match d.runnable_settings_handle {
+            Some(handle) => windmill_common::runnable_settings::prefetch_cached_from_handle(
+                Some(handle),
+                self.db,
+            )
+            .await?
+            .1
+            .into(),
+            None => ConcurrencySettingsWithCustom {
+                custom_concurrency_key: d.concurrency_key,
                 concurrent_limit: d.concurrent_limit,
                 concurrency_time_window_s: d.concurrency_time_window_s,
-                concurrency_key: d.concurrency_key,
-                codebase: None,
+                ..Default::default()
             },
+        };
+        Ok(Some(inline_code(
+            path,
+            d.content,
+            d.language,
+            d.tag,
+            concurrency,
         )))
     }
 
@@ -315,18 +353,19 @@ impl<'a> DraftOverlay<'a> {
     }
 }
 
-fn inline_code(path: &str, d: ScriptDraft) -> RawCode {
+fn inline_code(
+    path: &str,
+    content: String,
+    language: ScriptLang,
+    tag: Option<String>,
+    concurrency_settings: ConcurrencySettingsWithCustom,
+) -> RawCode {
     RawCode {
-        content: d.content,
+        content,
         path: Some(path.to_string()),
-        language: d.language,
-        tag: d.tag.filter(|t| !t.is_empty()),
-        concurrency_settings: ConcurrencySettingsWithCustom {
-            custom_concurrency_key: d.concurrency_key,
-            concurrent_limit: d.concurrent_limit,
-            concurrency_time_window_s: d.concurrency_time_window_s,
-            ..Default::default()
-        },
+        language,
+        tag: tag.filter(|t| !t.is_empty()),
+        concurrency_settings,
         ..Default::default()
     }
 }
