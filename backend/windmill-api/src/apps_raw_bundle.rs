@@ -199,7 +199,7 @@ pub(crate) async fn bundle_raw_app_sources(
         None,
         authed.trigger_or_fallback(None),
         None,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     tx.commit().await?;

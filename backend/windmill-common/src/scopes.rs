@@ -745,40 +745,15 @@ pub fn extra_scopes_allow(
 
 /// The extra scopes of a job that runs code on behalf of its caller: [`CONFINED_SCOPE`],
 /// variables and resources limited to the runnable's folder (`f/<folder>/*` or `u/<user>/*`,
-/// which its author controls) and to the items the caller's arguments name with `$var:`,
-/// `$jsonvar:` or `$res:`, at any depth.
-pub fn confined_extra_scopes<'a>(
+/// which its author controls), and reads of `resources`: the resources the caller picked for
+/// inputs the deployed schema declares as a resource of a type, with the `variables` their
+/// values reference, without which they cannot be read. The request's other values name
+/// nothing the job may read: the run form fills them from links and schema defaults.
+pub fn confined_extra_scopes(
     runnable_path: Option<&str>,
-    args: impl IntoIterator<Item = &'a serde_json::value::RawValue>,
+    resources: impl IntoIterator<Item = String>,
+    variables: impl IntoIterator<Item = String>,
 ) -> Vec<String> {
-    fn walk(v: &serde_json::Value, out: &mut Vec<String>, depth: u8) {
-        if depth > 32 {
-            return;
-        }
-        match v {
-            serde_json::Value::String(s) => {
-                let entry = [
-                    ("$var:", "variables"),
-                    ("$jsonvar:", "variables"),
-                    ("$res:", "resources"),
-                ]
-                .iter()
-                .find_map(|(prefix, domain)| s.strip_prefix(prefix).map(|p| (domain, p)));
-                // `*` would be a pattern, and `,` or `:` would split the entry into others.
-                if let Some((domain, path)) =
-                    entry.filter(|(_, p)| !p.is_empty() && !p.contains(['*', ',', ':']))
-                {
-                    let entry = format!("{domain}:read:{path}");
-                    if !out.contains(&entry) {
-                        out.push(entry);
-                    }
-                }
-            }
-            serde_json::Value::Array(a) => a.iter().for_each(|v| walk(v, out, depth + 1)),
-            serde_json::Value::Object(o) => o.values().for_each(|v| walk(v, out, depth + 1)),
-            _ => {}
-        }
-    }
     let mut out = vec![
         CONFINED_SCOPE.to_string(),
         "variables:none".to_string(),
@@ -788,12 +763,104 @@ pub fn confined_extra_scopes<'a>(
         out.push(format!("variables:read:{folder}/*"));
         out.push(format!("resources:read:{folder}/*"));
     }
-    for arg in args {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(arg.get()) {
-            walk(&v, &mut out, 0);
+    let named = resources
+        .into_iter()
+        .map(|p| ("resources", p))
+        .chain(variables.into_iter().map(|p| ("variables", p)));
+    for (domain, path) in named {
+        // `*` would be a pattern, and `,` or `:` would split the entry into others.
+        if path.is_empty() || path.contains(['*', ',', ':']) {
+            continue;
+        }
+        let entry = format!("{domain}:read:{path}");
+        if !out.contains(&entry) {
+            out.push(entry);
         }
     }
     out
+}
+
+/// What a job pushed on the request of a token may not exceed: the scopes of the job behind a
+/// job token, its `job_token_scopes` and its `extra_scopes`. `push` applies both whatever
+/// identity it resolves for the new job.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScopeCeiling {
+    pub job_token_scopes: Option<Vec<String>>,
+    pub extra_scopes: Option<Vec<String>>,
+}
+
+impl ScopeCeiling {
+    pub fn is_empty(&self) -> bool {
+        self.job_token_scopes.is_none() && self.extra_scopes.is_none()
+    }
+}
+
+/// The extra scopes of a pushed job: what both `own` (those of the identity it runs as) and
+/// `ceiling` (those of the job that asked for it) allow. [`CONFINED_SCOPE`] on either side
+/// stays. A domain only one side names keeps that side's entries; a domain both name keeps
+/// the entries of each that the other contains, or `<domain>:none`. Can only narrow.
+pub fn intersect_extra_scopes(
+    own: Option<&[String]>,
+    ceiling: Option<&[String]>,
+) -> Option<Vec<String>> {
+    let (a, b) = match (own, ceiling) {
+        (None, None) => return None,
+        (Some(x), None) | (None, Some(x)) => return Some(x.to_vec()),
+        (Some(a), Some(b)) if a == b => return Some(a.to_vec()),
+        (Some(a), Some(b)) => (a, b),
+    };
+    let parse = |scopes: &[String]| -> Vec<(String, ScopeDefinition)> {
+        scopes
+            .iter()
+            .filter_map(|s| Some((s.clone(), ScopeDefinition::from_scope_string(s).ok()?)))
+            .collect()
+    };
+    let (pa, pb) = (parse(a), parse(b));
+    let mut out: Vec<String> = vec![];
+    if is_confined(Some(a)) || is_confined(Some(b)) {
+        out.push(CONFINED_SCOPE.to_string());
+    }
+    let domains: Vec<&str> = pa
+        .iter()
+        .chain(&pb)
+        .map(|(_, d)| d.domain.as_str())
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    for domain in domains {
+        if !seen.insert(domain) {
+            continue;
+        }
+        let of = |p: &[(String, ScopeDefinition)]| -> Vec<(String, ScopeDefinition)> {
+            p.iter()
+                .filter(|(_, d)| d.domain == domain)
+                .cloned()
+                .collect()
+        };
+        let (da, db) = (of(&pa), of(&pb));
+        let kept: Vec<String> = if da.is_empty() || db.is_empty() {
+            da.iter().chain(&db).map(|(s, _)| s.clone()).collect()
+        } else {
+            let covered_by = |x: &[(String, ScopeDefinition)], y: &[(String, ScopeDefinition)]| {
+                x.iter()
+                    .filter(|(_, d)| d.action != "none")
+                    .filter(|(_, d)| y.iter().any(|(_, by)| scope_contains(by, d)))
+                    .map(|(s, _)| s.clone())
+                    .collect::<Vec<_>>()
+            };
+            let mut kept = covered_by(&da, &db);
+            kept.extend(covered_by(&db, &da));
+            if kept.is_empty() {
+                kept.push(format!("{domain}:none"));
+            }
+            kept
+        };
+        for s in kept {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    Some(out)
 }
 
 /// `f/<folder>` or `u/<user>` of a runnable path, `None` for any other shape.
@@ -1011,37 +1078,74 @@ mod job_token_scopes_tests {
     }
 
     #[test]
-    fn confined_extra_scopes_take_the_folder_and_every_named_item() {
-        let args: Vec<Box<serde_json::value::RawValue>> = [
-            r#""$res:u/alice/db""#,
-            r#"{"nested": ["$var:f/other/token", "$res:u/alice/db", "plain"]}"#,
-            r#""$jsonvar:f/x/cfg""#,
-            r#""$res:f/wild/*""#,
-            r#""$res:u/alice/db,u/bob/secret""#,
-            r#"42"#,
-        ]
-        .iter()
-        .map(|a| serde_json::value::RawValue::from_string(a.to_string()).unwrap())
-        .collect();
+    fn confined_extra_scopes_take_the_folder_and_the_picked_resources() {
         let base = ["confined", "variables:none", "resources:none"];
+        let picked = [
+            "u/alice/db",
+            "f/wild/*",
+            "u/alice/db,u/bob/secret",
+            "u/alice/db",
+        ];
         assert_eq!(
-            confined_extra_scopes(Some("f/team/sub/helper"), args.iter().map(|a| &**a)),
+            confined_extra_scopes(
+                Some("f/team/sub/helper"),
+                picked.iter().map(|s| s.to_string()),
+                ["u/alice/db_password".to_string(), "u/x/*".to_string()]
+            ),
             v(&[
                 &base[..],
                 &[
                     "variables:read:f/team/*",
                     "resources:read:f/team/*",
                     "resources:read:u/alice/db",
-                    "variables:read:f/other/token",
-                    "variables:read:f/x/cfg",
+                    "variables:read:u/alice/db_password",
                 ][..]
             ]
             .concat())
         );
         assert_eq!(
-            confined_extra_scopes(Some("hub/1/x"), std::iter::empty()),
+            confined_extra_scopes(Some("hub/1/x"), [], []),
             v(&base)
         );
         assert!(is_confined(Some(&v(&base))));
+    }
+
+    #[test]
+    fn pushed_job_extra_scopes_never_exceed_either_side() {
+        let helper = v(&[
+            "confined",
+            "variables:none",
+            "resources:none",
+            "resources:read:f/team/*",
+        ]);
+        assert_eq!(intersect_extra_scopes(None, None), None);
+        assert_eq!(
+            intersect_extra_scopes(None, Some(&helper)),
+            Some(helper.clone())
+        );
+        assert_eq!(
+            intersect_extra_scopes(Some(&helper), None),
+            Some(helper.clone())
+        );
+        let sorted = |s: Option<Vec<String>>| {
+            let mut s = s.unwrap();
+            s.sort();
+            s
+        };
+        let other = v(&["resources:read:f/team/db,f/other/db", "scripts:read"]);
+        assert_eq!(
+            sorted(intersect_extra_scopes(Some(&other), Some(&helper))),
+            v(&[
+                "confined",
+                "resources:none",
+                "scripts:read",
+                "variables:none"
+            ])
+        );
+        let narrower = v(&["resources:read:f/team/db"]);
+        assert_eq!(
+            sorted(intersect_extra_scopes(Some(&narrower), Some(&helper))),
+            v(&["confined", "resources:read:f/team/db", "variables:none"])
+        );
     }
 }

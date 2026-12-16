@@ -302,7 +302,7 @@ async fn run_datatable_migration_job(
         None,
         None,
         None,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
 

@@ -66,6 +66,12 @@ pub const MIN_VERSION_SUPPORTS_DEDICATED_JOB_TOKENS: VC =
 // added later, so a job stamped with one would fail on every pull of that worker.
 pub const MIN_VERSION_SUPPORTS_ANY_TRIGGER_KIND: VC =
     vc(1, 776, 0, "unfamiliar trigger kinds");
+// A deployed dynamic select helper loads as a form opens, without the viewer asking, on the
+// strength of its job's confinement. A worker that predates this release does not carry the
+// confinement to every job the helper causes, so until the whole fleet has it the server
+// refuses loads the viewer did not ask for. Must name the release this ships in.
+pub const MIN_VERSION_SUPPORTS_CONFINED_HELPERS: VC =
+    vc(1, 911, 0, "Dynamic select helpers loading with the form");
 pub const MIN_VERSION_SUPPORTS_NODE_DEBOUNCING: VC = vc(1, 658, 0, "Flow node debouncing");
 pub const MIN_VERSION_SUPPORTS_TOKEN_HASH: VC = vc(1, 659, 0, "Token hash storage");
 pub const MIN_VERSION_SUPPORTS_SYNC_JOBS_DEBOUNCING: VC = vc(1, 602, 0, "Sync jobs debouncing");

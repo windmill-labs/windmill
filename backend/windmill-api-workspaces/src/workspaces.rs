@@ -11812,7 +11812,7 @@ async fn start_post_fork_script(
         None,
         None,
         None,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     sqlx::query!(

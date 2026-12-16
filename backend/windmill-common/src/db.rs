@@ -29,6 +29,15 @@ pub struct Authed {
 }
 
 impl Authed {
+    /// A confined identity keeps what it may see (groups, folders) but not what lets it act for
+    /// others: admin rights and `wm_deployers`, which lets a run name any `on_behalf_of`.
+    pub fn drop_confined_authority(&mut self) {
+        if crate::scopes::is_confined(self.extra_scopes.as_deref()) {
+            self.is_admin = false;
+            self.groups.retain(|g| g != crate::WM_DEPLOYERS_GROUP);
+        }
+    }
+
     pub fn to_authed_ref(&self) -> AuthedRef<'_> {
         AuthedRef {
             email: &self.email,

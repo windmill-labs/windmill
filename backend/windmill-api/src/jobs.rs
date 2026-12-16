@@ -7845,6 +7845,9 @@ struct DynamicSelectRequest {
     pub entrypoint_function: String,
     pub args: Option<HashMap<String, Box<JsonRawValue>>>,
     pub runnable_ref: DynamicSelectRunnableRef,
+    /// The form loads the options itself, before the viewer opens the input.
+    #[serde(default)]
+    pub load_on_mount: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -8762,7 +8765,7 @@ pub async fn restart_flow(
         None,
         authed.trigger_or_fallback(None),
         run_query.suspended_mode,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     tx.commit().await?;
@@ -9101,7 +9104,7 @@ pub async fn run_workflow_as_code(
         end_user_email,
         None,
         None,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
 
@@ -9436,7 +9439,7 @@ pub async fn run_wait_result_job_by_path_get(
         end_user_email,
         authed.trigger_or_fallback(None),
         run_query.suspended_mode,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     tx.commit().await?;
@@ -9622,7 +9625,7 @@ pub async fn run_wait_result_script_by_path_internal(
         end_user_email,
         authed.trigger_or_fallback(None),
         run_query.suspended_mode,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     tx.commit().await?;
@@ -9768,7 +9771,7 @@ pub async fn run_wait_result_script_by_hash(
         end_user_email,
         authed.trigger_or_fallback(None),
         run_query.suspended_mode,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     tx.commit().await?;
@@ -10508,7 +10511,7 @@ async fn run_preview_script(
         end_user_email,
         authed.trigger_or_fallback(None),
         None,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     let mut tx = tx;
@@ -10959,7 +10962,7 @@ async fn run_bundle_preview_script(
                 end_user_email,
                 authed.trigger_or_fallback(None),
                 None,
-                scope_ceiling.as_deref(),
+                scope_ceiling.as_ref(),
             )
             .await?;
             let mut ntx = ntx;
@@ -11136,7 +11139,7 @@ async fn push_dependencies_job(
         None,
         None,
         None,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     tx.commit().await?;
@@ -11273,7 +11276,7 @@ async fn push_flow_dependencies_job(
         None,
         None,
         None,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     tx.commit().await?;
@@ -11731,7 +11734,7 @@ pub(crate) async fn push_preview_flow_job(
         end_user_email,
         authed.trigger_or_fallback(None),
         None,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
 
@@ -11824,6 +11827,20 @@ async fn run_dynamic_select(
         DynamicSelectRunnableRef::Deployed { .. } => {
             check_role_can_run(&db, &w_id, &authed).await?
         }
+    }
+
+    // An unknown fleet counts as old: the form then loads the options when the input is opened.
+    if request.load_on_mount
+        && !windmill_common::min_version::MIN_VERSION_SUPPORTS_CONFINED_HELPERS
+            .met_conservatively()
+    {
+        return Err(Error::Generic(
+            StatusCode::PRECONDITION_FAILED,
+            format!(
+                "Options load when the input is opened until every worker runs at least {}",
+                windmill_common::min_version::MIN_VERSION_SUPPORTS_CONFINED_HELPERS.version()
+            ),
+        ));
     }
 
     if !is_valid_entrypoint_name(&request.entrypoint_function) {
@@ -12005,12 +12022,33 @@ async fn run_dynamic_select(
     let scheduled_for = run_query.get_scheduled_for(&db).await?;
     let tx = PushIsolationLevel::Isolated(user_db.clone(), authed.clone().into());
     // A deployed flow's code is its author's; an inline snippet is the caller's own.
-    let extra_scopes = runnable_path.is_some().then(|| {
-        windmill_common::scopes::confined_extra_scopes(
-            runnable_path.as_deref(),
-            args.values().map(|v| &**v),
-        )
-    });
+    let extra_scopes = match runnable_path.as_deref() {
+        Some(path) => {
+            let picked = if args.values().any(|v| v.get().starts_with("\"$res:")) {
+                let schema: Option<serde_json::Value> = sqlx::query_scalar(
+                    "SELECT schema::jsonb FROM flow WHERE workspace_id = $1 AND path = $2",
+                )
+                .bind(&w_id)
+                .bind(path)
+                .fetch_optional(&db)
+                .await?
+                .flatten();
+                let types = schema
+                    .as_ref()
+                    .map(windmill_api_jobs::execution::schema_resource_inputs)
+                    .unwrap_or_default();
+                windmill_api_jobs::execution::resources_of_type(&db, &w_id, &types, &args).await?
+            } else {
+                Default::default()
+            };
+            Some(windmill_common::scopes::confined_extra_scopes(
+                Some(path),
+                picked.resources,
+                picked.variables,
+            ))
+        }
+        None => None,
+    };
 
     let scope_ceiling = windmill_api_auth::caller_scope_ceiling(&db, &authed).await?;
     let (uuid, tx) = push(
@@ -12059,7 +12097,7 @@ async fn run_dynamic_select(
         None,
         authed.trigger_or_fallback(None),
         None,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     tx.commit().await?;
@@ -12229,7 +12267,7 @@ pub async fn run_job_by_hash_inner(
         end_user_email,
         authed.trigger_or_fallback(trigger),
         run_query.suspended_mode,
-        scope_ceiling.as_deref(),
+        scope_ceiling.as_ref(),
     )
     .await?;
     tx.commit().await?;

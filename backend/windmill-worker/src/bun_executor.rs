@@ -4481,6 +4481,17 @@ pub async fn handle_wac_v2_output(
                         }
                     }
 
+                    // A task keeps its workflow's extra scopes whatever identity it runs as.
+                    let ceiling = windmill_common::scopes::ScopeCeiling {
+                        job_token_scopes: job.job_token_scopes.clone(),
+                        extra_scopes: windmill_common::auth::get_job_perms(
+                            db,
+                            &job.id,
+                            &job.workspace_id,
+                        )
+                        .await?
+                        .and_then(|p| p.extra_scopes),
+                    };
                     let (_, mut tx) = push(
                         db,
                         PushIsolationLevel::IsolatedRoot(db.clone()),
@@ -4515,7 +4526,7 @@ pub async fn handle_wac_v2_output(
                         job.permissioned_as_end_user_email.clone(),
                         None, // trigger
                         None, // suspended_mode
-                        job.job_token_scopes.as_deref(),
+                        Some(&ceiling),
                     )
                     .await?;
 
