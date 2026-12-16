@@ -16318,10 +16318,10 @@ paths:
             enum: [workspace, self]
         - name: source
           in: query
-          description: only the browser AI chat's usage, or only AI agent and decision steps'; both when omitted
+          description: only the browser AI chat's usage, only AI agent and decision steps', or only scripts' calls through the SDK; all when omitted
           schema:
             type: string
-            enum: [chat, agent]
+            enum: [chat, agent, script]
       responses:
         "200":
           description: usage buckets
@@ -33856,10 +33856,10 @@ components:
           description: the grouped dimension's value (the step, when grouping by agent); empty when grouping by model
         source:
           type: string
-          enum: [chat, agent]
+          enum: [chat, agent, script]
         agent:
           type: string
-          description: the saved agent the step ran as, empty for an inline step, when grouping by agent; empty otherwise
+          description: when grouping by agent, the saved agent the step ran as (empty for an inline step), or for a script row `script:<path>` or `app:<path>`, empty for an inline script; empty otherwise
         provider:
           type: string
         model:
