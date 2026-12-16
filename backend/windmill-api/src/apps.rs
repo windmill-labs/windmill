@@ -2957,7 +2957,7 @@ pub(crate) enum BuilderAppWrite {
 
 /// Holds an app to sandbox isolation unless it is marked `app.sandbox_optional`: set by the
 /// migrations on every app that existed when new apps started running isolated, kept by fork,
-/// restore and rename, and dropped when an update converts the app to the other kind.
+/// restore and rename, and dropped when an update converts the app to a kind it never had.
 /// `sandbox_optional` is read from the stored row, never from the request.
 fn require_isolation_unless_optional(
     path: &str,
@@ -4826,8 +4826,9 @@ async fn update_app_internal<'a>(
     // value deployed through the wrong one converts the app and strands its bundle.
     // `FOR UPDATE` holds the app row until this transaction appends its own version,
     // so a concurrent deploy of the other kind can't land between check and append.
-    // A conversion the caller allows makes it a new app of the other kind, which runs
-    // isolated: the policy is rewritten below with `sandbox_optional` dropped.
+    // A conversion the caller allows to a kind the app never had makes it a new app of that
+    // kind, which runs isolated: the policy is rewritten below with `sandbox_optional`
+    // dropped. Going back to a kind of its own history (a restore) keeps the marker.
     let kind_changes = if ns.value.is_some() {
         let deployed_version = sqlx::query_scalar!(
             "SELECT versions[array_upper(versions, 1)] FROM app
@@ -4852,6 +4853,15 @@ async fn update_app_internal<'a>(
             reject_kind_change(path, raw_app, deployed_raw_app)?;
         }
         deployed_raw_app.is_some_and(|deployed| deployed != raw_app)
+            && !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM app_version v JOIN app a ON a.id = v.app_id
+                 WHERE a.path = $1 AND a.workspace_id = $2 AND v.raw_app = $3)",
+            )
+            .bind(path)
+            .bind(w_id)
+            .bind(raw_app)
+            .fetch_one(&mut *tx)
+            .await?
     } else {
         false
     };

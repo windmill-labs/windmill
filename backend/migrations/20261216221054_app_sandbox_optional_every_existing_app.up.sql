@@ -2,7 +2,8 @@
 -- and off, a sandboxed one included. An app existed then if one of its versions was written
 -- before that migration was applied: forks, renames and restores keep version timestamps, a
 -- new app or a first import into a workspace writes new ones. Applied in the same run as that
--- migration, the cutoff is this run, and every app present is marked.
+-- migration, the cutoff is this run, and every app present is marked. The app row keeps no
+-- creation time, so an app whose every earlier version was pruned in between stays held.
 WITH cutoff AS (
     SELECT COALESCE(
         (SELECT installed_on FROM _sqlx_migrations WHERE version = 20261216204638),
