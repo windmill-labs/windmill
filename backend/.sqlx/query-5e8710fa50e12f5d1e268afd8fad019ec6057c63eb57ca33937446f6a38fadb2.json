@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH ping AS (UPDATE v2_job_runtime SET ping = null WHERE id = $3)\n                 UPDATE v2_job_status SET\n                     flow_status = JSONB_SET(\n                         JSONB_SET(flow_status, ARRAY['preprocessor_module'], $1),\n                         ARRAY['step'],\n                         $2\n                     )\n                 WHERE id = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "Jsonb",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5e8710fa50e12f5d1e268afd8fad019ec6057c63eb57ca33937446f6a38fadb2"
+}

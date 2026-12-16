@@ -26,7 +26,7 @@ export async function mcpUnavailableMessage(workspace: string, path?: string): P
 	}
 	// A server that is on yet has no tools registered means the chat is not in global mode.
 	if (path ? on.includes(path) : on.length > 0) {
-		return 'MCP tools are only available in global mode. Use change_mode to switch.'
+		return 'MCP tools are only available in global mode.'
 	}
 	if (visible.length === 0) {
 		return 'No MCP server is connected in this workspace. The user connects one in the chat settings, under MCP connections.'

@@ -67,6 +67,7 @@ mod schedule_push {
             token_prefix: None,
             mcp_client: None,
             capabilities: Some(windmill_common::roles::RoleCapabilities::FULL),
+            extra_scopes: None,
         }
     }
 

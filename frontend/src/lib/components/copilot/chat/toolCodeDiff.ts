@@ -9,23 +9,6 @@ import { appFileEditorLang } from './appFileEditorLang'
 const ARGS_DIFF_BY_TOOL: Record<string, (params: unknown) => ToolCodeDiff | undefined> = {
 	edit_script: (params) => argumentDiff(streamingEditArguments(params)),
 	write_script: (params) => fullContentArgumentDiff(params, 'content'),
-	edit_code: (params) => {
-		if (
-			params &&
-			typeof params === 'object' &&
-			Array.isArray((params as { diffs?: unknown }).diffs)
-		) {
-			const diffs = (params as { diffs: unknown[] }).diffs
-			return argumentDiffs(diffs.map(streamingEditArguments))
-		}
-		if (typeof params === 'string') {
-			return (
-				argumentDiffs(streamingEditArgumentsArray(params)) ??
-				fullContentArgumentDiff(params, 'code')
-			)
-		}
-		return argumentDiff(streamingEditArguments(params)) ?? fullContentArgumentDiff(params, 'code')
-	},
 	patch_app_file: (params) => {
 		const diff = argumentDiff(streamingEditArguments(params))
 		return diff && { ...diff, lang: appFileEditorLang(argumentString(params, 'file_path')) }
@@ -72,18 +55,6 @@ function argumentDiff(
 		: undefined
 }
 
-function argumentDiffs(
-	edits: ({ old_string?: string; new_string?: string } | undefined)[]
-): ToolCodeDiff | undefined {
-	const diffs = edits.map(argumentDiff).filter((diff): diff is ToolCodeDiff => diff !== undefined)
-	if (diffs.length === 0) return undefined
-	return {
-		before: diffs.map((diff) => diff.before).join('\n'),
-		after: diffs.map((diff) => diff.after).join('\n'),
-		lang: 'plaintext'
-	}
-}
-
 function streamingEditArguments(
 	params: unknown
 ): { old_string?: string; new_string?: string } | undefined {
@@ -97,34 +68,18 @@ function streamingEditArguments(
 	}
 }
 
-function streamingEditArgumentsArray(
-	partialJson: string
-): { old_string?: string; new_string?: string }[] {
-	const oldStrings = partialJsonStrings(partialJson, 'old_string')
-	const newStrings = partialJsonStrings(partialJson, 'new_string')
-	return Array.from({ length: Math.max(oldStrings.length, newStrings.length) }, (_, index) => ({
-		old_string: oldStrings[index],
-		new_string: newStrings[index]
-	}))
-}
-
 function partialJsonString(partialJson: string, key: string): string | undefined {
-	return partialJsonStrings(partialJson, key)[0]
-}
-
-function partialJsonStrings(partialJson: string, key: string): string[] {
 	const matches = partialJson.matchAll(new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)`, 'g'))
-	const result: string[] = []
-	// An empty string is a real value (a deletion): skipping it would pair the next edit's
-	// `new_string` with this edit's `old_string`.
+	// An empty string is a real value (a deletion): skipping it would return a later key's
+	// value instead.
 	for (const match of matches) {
 		try {
-			result.push(JSON.parse(`"${match[1]}"`))
+			return JSON.parse(`"${match[1]}"`)
 		} catch {
 			continue
 		}
 	}
-	return result
+	return undefined
 }
 
 export function hasToolCodeDiff(message: ToolDisplayMessage): boolean {
@@ -161,15 +116,11 @@ const WHOLE_FILE_TOOLS = new Set([
 	'delete_app_runnable'
 ])
 
-// Decided by tool and argument shape, never by the saved `codeDiff`: an overwrite's saved diff
+// Decided by tool, never by the saved `codeDiff`: an overwrite's saved diff
 // has a before side, and clearing a script leaves both argument sides empty, yet both calls sent
 // a whole file. A delete's diff is the whole removed file, saved while the call still runs.
 export function diffIsWholeFile(message: ToolDisplayMessage): boolean {
-	if (message.toolName && WHOLE_FILE_TOOLS.has(message.toolName)) return true
-	if (message.toolName !== 'edit_code') return false
-	const params = message.parameters
-	if (typeof params === 'string') return /"code"\s*:/.test(params)
-	return Boolean(params && typeof params === 'object' && 'code' in params)
+	return Boolean(message.toolName && WHOLE_FILE_TOOLS.has(message.toolName))
 }
 
 export function diffLineCounts(

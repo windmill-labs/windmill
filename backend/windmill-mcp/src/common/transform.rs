@@ -132,7 +132,8 @@ pub fn short_name_last_segments(name: &str) -> Vec<String> {
 /// For short names (≤40 chars): `hs-{id}-{summary}`
 /// For long names (>40 chars): `Hs-{id}-{summary[:N]}{sha256[:16]}`
 pub fn transform_hub_path(version_id: u64, summary: &str) -> String {
-    let escaped_summary = summary.replace(' ', "_");
+    // Keep tool names to `[A-Za-z0-9_-]`: the charset MCP and LLM clients accept for tool names.
+    let escaped_summary = summary.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
     let short_name = format!("hs-{}-{}", version_id, escaped_summary);
 
     if short_name.len() <= MAX_PATH_LENGTH {
@@ -409,6 +410,16 @@ mod tests {
         assert_eq!(result, "hs-12345-Send_Slack_Message");
         let (_, _, is_hashed) = parse_tool_prefix(&result).unwrap();
         assert!(!is_hashed);
+    }
+
+    #[test]
+    fn test_transform_hub_path_keeps_tool_name_charset() {
+        let result = transform_hub_path(18844, "Get Member's Notifications");
+        assert_eq!(result, "hs-18844-Get_Member_s_Notifications");
+        assert!(result
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        assert_eq!(reverse_transform(&result).unwrap().1, "18844");
     }
 
     #[test]

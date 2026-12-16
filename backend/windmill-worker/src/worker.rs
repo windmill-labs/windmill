@@ -3006,6 +3006,23 @@ fn worker_shared_dir(worker_dir: &str, target: &str) -> Option<String> {
     (canonical == id).then(|| format!("{worker_dir}/{canonical}/shared"))
 }
 
+/// The empty user-level git configuration file of a git sync job, created in its job
+/// directory. A device such as `/dev/null` would be replaced by the file an older script's
+/// `git config --global` writes when the job runs as root.
+async fn git_sync_job_global_config(job_dir: &str) -> error::Result<String> {
+    let path = windmill_common::git_sync_oss::git_sync_job_global_config(job_dir);
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(&path).await.map_err(|e| {
+        Error::internal_err(format!(
+            "Could not create the git configuration file {path}: {e}"
+        ))
+    })?;
+    Ok(path)
+}
+
 pub async fn create_job_dir(worker_directory: &str, job_id: impl Display) -> String {
     let job_dir_path = format!("{}/{}", worker_directory, job_id);
 
@@ -5472,8 +5489,8 @@ async fn handle_queued_job_inner(
         if let Some(cached_res_path) = cached_res_path.as_ref() {
             let cached_result_maybe =
                 get_cached_resource_value_if_valid(db, &job.workspace_id, &cached_res_path)
-            .warn_after_seconds(5)
-            .await;
+                    .warn_after_seconds(5)
+                    .await;
             if let Some(result) = cached_result_maybe {
                 {
                     let logs = "Job skipped because args & path found in cache and not expired"
@@ -5541,6 +5558,7 @@ async fn handle_queued_job_inner(
                 // A freshly pulled flow job is being executed by a live worker; the prior
                 // step (if any) completed normally.
                 StepFailureKind::Normal,
+                None,
             ))
             .warn_after_seconds(10)
             .await?;
@@ -7409,6 +7427,12 @@ mount {{
             windmill_common::variables::get_cached_workspace_envs(conn, &job.workspace_id).await,
         );
     }
+    if windmill_common::git_sync_oss::is_git_sync_job(&job.kind, job.runnable_path.as_deref()) {
+        envs.insert(
+            "GIT_CONFIG_GLOBAL".to_string(),
+            git_sync_job_global_config(job_dir).await?,
+        );
+    }
     // Signal pipeline context to the script so the wmll.ducklake SDK helpers
     // record materialization state (the grid/backfill) and skip it otherwise.
     if in_pipeline {
@@ -8136,25 +8160,22 @@ pub async fn parse_sig_of_lang(
     language: Option<&ScriptLang>,
     main_override: Option<String>,
 ) -> Result<Option<MainArgSignature>> {
+    let ctx = windmill_parse_helper::ParseCtx::NONE;
     Ok(if let Some(lang) = language {
         match lang {
             ScriptLang::Nativets | ScriptLang::Deno | ScriptLang::Bun | ScriptLang::Bunnative => {
-                Some(windmill_parser_ts::parse_deno_signature(
-                    code,
-                    true,
-                    false,
-                    main_override,
-                )?)
+                Some(
+                    windmill_parse_helper::ts_signature(&ctx, code, true, false, main_override)
+                        .await?,
+                )
             }
             #[cfg(feature = "python")]
-            ScriptLang::Python3 => Some(windmill_parser_py::parse_python_signature(
-                code,
-                main_override,
-                false,
-            )?),
+            ScriptLang::Python3 => {
+                Some(windmill_parse_helper::py_signature(&ctx, code, main_override, false).await?)
+            }
             #[cfg(not(feature = "python"))]
             ScriptLang::Python3 => None,
-            ScriptLang::Go => Some(windmill_parser_go::parse_go_sig(code)?),
+            ScriptLang::Go => Some(windmill_parse_helper::go_signature(&ctx, code).await?),
             ScriptLang::Bash => Some(windmill_parser_bash::parse_bash_sig(code)?),
             ScriptLang::Powershell => Some(windmill_parser_bash::parse_powershell_sig(code)?),
             ScriptLang::Postgresql => Some(windmill_parser_sql::parse_pgsql_sig(code)?),
@@ -8167,36 +8188,46 @@ pub async fn parse_sig_of_lang(
             ScriptLang::OracleDB => Some(windmill_parser_sql::parse_oracledb_sig(code)?),
             #[cfg(feature = "php")]
             ScriptLang::Php => {
-                Some(crate::php_executor::parse_php_signature(code, main_override).await?)
+                Some(crate::php_executor::php_main_signature(code, main_override).await?)
             }
             #[cfg(not(feature = "php"))]
             ScriptLang::Php => None,
             #[cfg(feature = "rust")]
-            ScriptLang::Rust => Some(windmill_parser_rust::parse_rust_signature(code)?),
+            ScriptLang::Rust => Some(windmill_parse_helper::rust_signature(&ctx, code).await?),
             #[cfg(not(feature = "rust"))]
             ScriptLang::Rust => None,
-            ScriptLang::Ansible => Some(windmill_parser_yaml::parse_ansible_sig(code)?),
+            ScriptLang::Ansible => {
+                Some(windmill_parse_helper::ansible_signature(&ctx, code).await?)
+            }
             #[cfg(feature = "csharp")]
-            ScriptLang::CSharp => Some(windmill_parser_csharp::parse_csharp_signature(code)?),
+            ScriptLang::CSharp => Some(
+                windmill_parse_helper::csharp_signature(&ctx, code)
+                    .await?
+                    .main_sig,
+            ),
             #[cfg(not(feature = "csharp"))]
             ScriptLang::CSharp => None,
             #[cfg(feature = "nu")]
-            ScriptLang::Nu => Some(windmill_parser_nu::parse_nu_signature(code)?),
+            ScriptLang::Nu => Some(windmill_parse_helper::nu_signature(&ctx, code).await?),
             #[cfg(not(feature = "nu"))]
             ScriptLang::Nu => None,
             #[cfg(feature = "java")]
-            ScriptLang::Java => Some(windmill_parser_java::parse_java_signature(code)?),
+            ScriptLang::Java => Some(
+                windmill_parse_helper::java_signature(&ctx, code)
+                    .await?
+                    .main_sig,
+            ),
             #[cfg(not(feature = "java"))]
             ScriptLang::Java => None,
             #[cfg(feature = "ruby")]
-            ScriptLang::Ruby => Some(windmill_parser_ruby::parse_ruby_signature(code)?),
+            ScriptLang::Ruby => Some(windmill_parse_helper::ruby_signature(&ctx, code).await?),
             #[cfg(not(feature = "ruby"))]
             ScriptLang::Ruby => None,
             #[cfg(feature = "rlang")]
-            ScriptLang::Rlang => Some(windmill_parser_r::parse_r_signature(code)?),
+            ScriptLang::Rlang => Some(windmill_parse_helper::r_signature(&ctx, code).await?),
             #[cfg(not(feature = "rlang"))]
             ScriptLang::Rlang => None,
-            ScriptLang::Dbt => Some(windmill_parser_yaml::parse_dbt_sig(code)?),
+            ScriptLang::Dbt => Some(windmill_parse_helper::dbt_signature(&ctx, code).await?),
             // for related places search: ADD_NEW_LANG
         }
     } else {
@@ -8253,6 +8284,7 @@ pub fn init_worker_internal_server_inline_utils(
             );
             job.permissioned_as_end_user_email = params.end_user_email;
             job.viewer_data_access = Some(params.viewer_data_access);
+            job.confined = params.confined;
             Box::pin(async move {
                 let mut mem_peak: i32 = -1;
                 let mut canceled_by: Option<CanceledBy> = None;
@@ -8316,6 +8348,7 @@ pub fn init_worker_internal_server_inline_utils(
                     content_info.language,
                 );
                 job.permissioned_as_end_user_email = params.end_user_email;
+                job.confined = params.confined;
                 let mut mem_peak: i32 = -1;
                 let mut canceled_by: Option<CanceledBy> = None;
                 let mut column_order: Option<Vec<String>> = None;

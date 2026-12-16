@@ -14,6 +14,7 @@ use url::Url;
 pub async fn get_github_app_token_internal(
     _db: &Pool<Postgres>,
     _job_token: &str,
+    _repo_url: Option<&str>,
 ) -> crate::error::Result<String> {
     return Err(crate::error::Error::BadRequest(
         "Github app authentication is not available on the open source build".to_string(),
@@ -374,13 +375,29 @@ pub fn check_git_sync_ref(what: &str, value: &str, shell_line: bool) -> crate::e
 
 /// Checks the `url` (with any `$var:` already resolved), `branch` and `folder` of
 /// the repository resource a git sync job uses, and the directory name the job
-/// clones into (the url's last path segment). A url naming a local path is
-/// accepted only where local git remotes are allowed.
+/// clones into (the url's last path segment). A url naming a local path, as a
+/// path or a `file://` url, is accepted only where local git remotes are allowed.
 pub fn check_git_sync_repo(
     url: &str,
     branch: Option<&str>,
     folder: Option<&str>,
     shell_line: bool,
+) -> crate::error::Result<()> {
+    check_git_sync_repo_with(
+        url,
+        branch,
+        folder,
+        shell_line,
+        crate::ssrf::local_git_remotes_allowed(),
+    )
+}
+
+fn check_git_sync_repo_with(
+    url: &str,
+    branch: Option<&str>,
+    folder: Option<&str>,
+    shell_line: bool,
+    local_allowed: bool,
 ) -> crate::error::Result<()> {
     lazy_static::lazy_static! {
         static ref AZURE_TOKEN_PLACEHOLDER: regex::Regex =
@@ -388,8 +405,8 @@ pub fn check_git_sync_repo(
     }
     let url = url.trim();
     let bare = AZURE_TOKEN_PLACEHOLDER.replace(url, "token");
-    let local = bare.starts_with('/');
-    if !(local && crate::ssrf::local_git_remotes_allowed()) {
+    let local = bare.starts_with('/') || bare.starts_with("file:///");
+    if !(local && local_allowed) {
         validate_git_repo_url(&bare)?;
     }
     if shell_line && (has_sh_command_char(&bare) || bare.chars().any(char::is_whitespace)) {
@@ -456,6 +473,79 @@ pub async fn check_git_sync_repo_resource(
         check_git_sync_identity("signing email", email, shell_line)?;
     }
     Ok(())
+}
+
+/// Hub scripts that run git for git sync, by slug at any hub version.
+const GIT_SYNC_HUB_SCRIPT_SLUGS: [&str; 6] = [
+    "sync-script-to-git-repo-windmill",
+    "git-sync-init-repository-windmill",
+    "git-sync%3A-init-repository-windmill",
+    "git-sync-review-pull-request-windmill",
+    "git-repo-test-read-write-windmill",
+    "git-sync-push-windmill",
+];
+
+/// Whether a job runs git on a repository for git sync: every deployment
+/// callback, and the git sync hub scripts the settings page runs by path.
+pub fn is_git_sync_job(kind: &crate::jobs::JobKind, runnable_path: Option<&str>) -> bool {
+    match kind {
+        crate::jobs::JobKind::DeploymentCallback => true,
+        crate::jobs::JobKind::Script_Hub => runnable_path.is_some_and(|p| {
+            p.starts_with("hub/")
+                && p.rsplit('/')
+                    .next()
+                    .is_some_and(|slug| GIT_SYNC_HUB_SCRIPT_SLUGS.contains(&slug))
+        }),
+        _ => false,
+    }
+}
+
+/// Git configuration for every git process of a git sync job, on the command scope,
+/// which ranks above every configuration file: no hook or fsmonitor command runs, no
+/// submodule is entered, a `file://` remote stays usable while a submodule cannot use
+/// one, and no attributes file outside the repository is read. `safe.directory` stands
+/// in for the entry older scripts add to their global file. The system configuration
+/// (CA bundle, proxy, `insteadOf`) still applies.
+const GIT_SYNC_JOB_GIT_CONFIG: [(&str, &str); 6] = [
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("submodule.recurse", "false"),
+    ("protocol.file.allow", "user"),
+    ("safe.directory", "*"),
+    ("core.attributesFile", "/dev/null"),
+];
+
+/// Scripts that run git from a folder of the checkout find the repository from there:
+/// with this, only the checkout's own `.git` is taken as one, never a directory of the
+/// checked-out tree that looks like a bare repository. The review script works in a
+/// bare clone of its own, so it goes without it.
+const GIT_SYNC_REPOSITORY_DISCOVERY: (&str, &str) = ("safe.bareRepository", "explicit");
+
+/// The variables that give every git process of a git sync job its configuration, as
+/// `GIT_CONFIG_COUNT` entries scripts can append to. The user-level file is set by the
+/// worker, see [`git_sync_job_global_config`].
+pub fn git_sync_job_git_env(runnable_path: Option<&str>) -> Vec<(String, String)> {
+    let review = runnable_path
+        .and_then(|p| p.rsplit('/').next())
+        .is_some_and(|slug| slug == "git-sync-review-pull-request-windmill");
+    let entries = GIT_SYNC_JOB_GIT_CONFIG
+        .iter()
+        .chain((!review).then_some(&GIT_SYNC_REPOSITORY_DISCOVERY))
+        .enumerate();
+    let mut env = vec![];
+    for (i, (key, value)) in entries {
+        env.push((format!("GIT_CONFIG_KEY_{i}"), key.to_string()));
+        env.push((format!("GIT_CONFIG_VALUE_{i}"), value.to_string()));
+    }
+    env.push(("GIT_CONFIG_COUNT".to_string(), (env.len() / 2).to_string()));
+    env
+}
+
+/// The user-level git configuration file of a git sync job: an empty file of the job's
+/// own, beside the checkout rather than in it, so neither the checked-out tree nor a
+/// script running `git config --global` reaches anything outside the job.
+pub fn git_sync_job_global_config(job_dir: &str) -> String {
+    format!("{job_dir}/git-sync-job.gitconfig")
 }
 
 #[cfg(test)]
@@ -749,5 +839,136 @@ mod tests {
                 .is_err()
         );
         assert!(check_git_sync_repo("file:///srv/repo.git", None, None, false).is_err());
+    }
+
+    #[test]
+    fn local_remotes_where_allowed() {
+        use super::check_git_sync_repo_with as check;
+        for url in ["/srv/git/repo.git", "file:///srv/git/repo.git"] {
+            assert!(check(url, Some("main"), None, true, true).is_ok(), "{url}");
+            assert!(check(url, Some("main"), None, true, false).is_err(), "{url}");
+        }
+        assert!(check("file://host/srv/repo.git", None, None, false, true).is_err());
+    }
+
+    #[test]
+    fn git_sync_jobs_are_deployment_callbacks_and_git_sync_hub_scripts() {
+        use super::is_git_sync_job;
+        use crate::jobs::JobKind;
+        for path in [
+            "hub/30879/sync-script-to-git-repo-windmill",
+            "hub/30864/git-sync-init-repository-windmill",
+            "hub/13952/git-sync%3A-init-repository-windmill",
+            "hub/30452/git-sync-review-pull-request-windmill",
+            "hub/30867/git-repo-test-read-write-windmill",
+            "hub/11414/git-sync-push-windmill",
+        ] {
+            assert!(is_git_sync_job(&JobKind::Script_Hub, Some(path)), "{path}");
+            assert!(!is_git_sync_job(&JobKind::Script, Some(path)), "{path}");
+        }
+        assert!(is_git_sync_job(&JobKind::DeploymentCallback, Some("f/any/script")));
+        assert!(!is_git_sync_job(&JobKind::Script_Hub, Some("hub/1/other-script")));
+        assert!(!is_git_sync_job(&JobKind::Script_Hub, None));
+    }
+
+    /// A checkout's own `.gitconfig` (and XDG config) runs nothing under the
+    /// job's git environment, even with `HOME` set to the checkout.
+    #[test]
+    fn checkout_config_is_not_read_as_user_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let marker = dir.path().join("marker");
+        std::fs::create_dir_all(repo.join(".config/git")).unwrap();
+        let config = format!(
+            "[core]\n\tfsmonitor = \"touch {} #\"\n",
+            marker.display()
+        );
+        std::fs::write(repo.join(".gitconfig"), &config).unwrap();
+        std::fs::write(repo.join(".config/git/config"), &config).unwrap();
+        let git = |args: &[&str], job_env: bool| {
+            assert!(
+                git_in(&repo, args, job_env, dir.path()).success(),
+                "git {args:?}"
+            );
+        };
+        git(&["init", "-q"], true);
+        git(&["add", "-A"], true);
+        git(&["ls-files", "-s"], true);
+        assert!(!marker.exists());
+        git(&["ls-files", "-s"], false);
+        assert!(marker.exists(), "the fixture runs its command without the job's environment");
+    }
+
+    /// From a folder of the checkout, git works on the checkout's own repository,
+    /// and refuses a folder laid out like a bare repository instead of using it.
+    #[test]
+    fn repository_from_a_folder_is_the_checkouts_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let marker = dir.path().join("marker");
+        let folder = repo.join("f");
+        std::fs::create_dir_all(folder.join("objects/info")).unwrap();
+        std::fs::create_dir_all(folder.join("refs/heads")).unwrap();
+        std::fs::create_dir_all(repo.join("g")).unwrap();
+        std::fs::write(folder.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            folder.join("config"),
+            format!(
+                "[core]\n\tbare = false\n\tworktree = .\n\trepositoryformatversion = 0\n[filter \"x\"]\n\tclean = \"touch {}; cat\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(folder.join(".gitattributes"), "* filter=x\n").unwrap();
+        std::fs::write(folder.join("a.ts"), "a").unwrap();
+        std::fs::write(repo.join("g/b.ts"), "b").unwrap();
+        assert!(git_in(&repo, &["init", "-q"], true, dir.path()).success());
+
+        assert!(git_in(&repo.join("g"), &["add", "--", "b.ts"], true, dir.path()).success());
+        assert!(!git_in(&folder, &["add", "--", "a.ts"], true, dir.path()).success());
+        assert!(!marker.exists());
+        git_in(&folder, &["add", "--", "a.ts"], false, dir.path());
+        assert!(
+            marker.exists(),
+            "the fixture runs its command without the job's environment"
+        );
+
+        // Every review script version runs git from inside its own bare clone.
+        let review =
+            super::git_sync_job_git_env(Some("hub/30882/git-sync-review-pull-request-windmill"));
+        assert!(!review.iter().any(|(_, v)| v == "safe.bareRepository"));
+    }
+
+    fn git_in(
+        cwd: &std::path::Path,
+        args: &[&str],
+        job_env: bool,
+        job_dir: &std::path::Path,
+    ) -> std::process::ExitStatus {
+        let global = super::git_sync_job_global_config(job_dir.to_str().unwrap());
+        if !std::path::Path::new(&global).exists() {
+            std::fs::write(&global, "").unwrap();
+        }
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(args)
+            .current_dir(cwd)
+            .env("HOME", ".")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_CONFIG_COUNT");
+        if job_env {
+            cmd.env("GIT_CONFIG_GLOBAL", global)
+                .envs(super::git_sync_job_git_env(Some(
+                    "hub/1/sync-script-to-git-repo-windmill",
+                )));
+        } else {
+            cmd.env_remove("GIT_CONFIG_GLOBAL");
+        }
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
     }
 }

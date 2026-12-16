@@ -320,7 +320,8 @@ pub enum MetricRefKind {
 /// an error: detection is deliberately lenient (any function call is accepted, to
 /// avoid a reserved aggregate-name list), so a hard block would risk rejecting an
 /// unusual-but-valid aggregate.
-pub fn check_measures_aggregate(
+pub async fn check_measures_aggregate(
+    workspace_id: &str,
     measures: &[Measure],
     materialize: Option<&MaterializeSpec>,
 ) -> Vec<ContractWarning> {
@@ -330,7 +331,11 @@ pub fn check_measures_aggregate(
         .map(|m| normalize_asset_path(&m.target_path))
         .unwrap_or_default();
     for m in measures {
-        if windmill_parser_sql_asset::measure_expr_may_aggregate(&m.expr) {
+        let check = windmill_parse_helper::sql_measure_may_aggregate(
+            &windmill_parse_helper::ParseCtx::workspace(workspace_id),
+            &m.expr,
+        );
+        if check.await {
             continue;
         }
         warnings.push(ContractWarning {
@@ -430,7 +435,7 @@ pub async fn check_schema_contracts(
 ) -> Result<Vec<ContractWarning>> {
     // Whether a measure aggregates is a pure property of its expression, so this
     // check runs regardless of whether a schema has been captured.
-    let mut warnings = check_measures_aggregate(measures, materialize);
+    let mut warnings = check_measures_aggregate(workspace_id, measures, materialize).await;
 
     // Referenced ducklake paths (normalized) across every ref family the diff
     // inspects — plus the consumer's own materialize target (for W3 types).
@@ -585,12 +590,16 @@ pub async fn check_schema_contracts(
     // too), then validate them against the producer's own captured schema.
     let mut metric_refs: Vec<MetricColumnRef> =
         Vec::with_capacity(measures.len() + dimensions.len());
+    let ctx = windmill_parse_helper::ParseCtx::workspace(workspace_id);
     for mm in measures {
-        let mut columns = windmill_parser_sql_asset::extract_expr_column_idents(&mm.expr);
-        if let Some(filter) = &mm.filter {
-            columns.extend(windmill_parser_sql_asset::extract_expr_column_idents(
-                filter,
-            ));
+        let expr = windmill_parse_helper::sql_expr_column_idents(&ctx, &mm.expr);
+        let filter = mm
+            .filter
+            .as_deref()
+            .map(|f| windmill_parse_helper::sql_expr_column_idents(&ctx, f));
+        let mut columns = expr.await;
+        if let Some(filter) = filter {
+            columns.extend(filter.await);
         }
         metric_refs.push(MetricColumnRef {
             kind: MetricRefKind::Measure,
@@ -602,7 +611,10 @@ pub async fn check_schema_contracts(
         metric_refs.push(MetricColumnRef {
             kind: MetricRefKind::Dimension,
             name: dd.name.clone(),
-            columns: windmill_parser_sql_asset::extract_expr_column_idents(&dd.expr),
+            columns: {
+                let parse = windmill_parse_helper::sql_expr_column_idents(&ctx, &dd.expr);
+                parse.await
+            },
         });
     }
 
@@ -713,8 +725,8 @@ mod tests {
         assert!(diff_metric_contract(&refs, ann.materialize.as_ref(), &HashMap::new()).is_empty());
     }
 
-    #[test]
-    fn a_measure_with_no_aggregate_warns_schema_independently() {
+    #[tokio::test]
+    async fn a_measure_with_no_aggregate_warns_schema_independently() {
         let ann = parse_pipeline_annotations(
             "-- materialize ducklake://sales/orders\n\
              -- measure revenue = amount\n\
@@ -727,7 +739,7 @@ mod tests {
         // Runs without any captured schema. Bare column and pure arithmetic warn;
         // sum/count and an unknown function (benefit of the doubt, no aggregate-name
         // list) do not.
-        let w = check_measures_aggregate(&ann.measures, ann.materialize.as_ref());
+        let w = check_measures_aggregate("test", &ann.measures, ann.materialize.as_ref()).await;
         assert_eq!(w.len(), 2);
         assert!(w
             .iter()

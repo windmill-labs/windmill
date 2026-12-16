@@ -21,10 +21,6 @@ use windmill_parser::{ObjectProperty, ObjectType, Typ};
 // Constants
 // ==================================================================
 
-/// Maximum number of fields allowed in a Pydantic model or dataclass.
-/// This prevents malicious code from defining models with thousands of fields.
-const MAX_MODEL_FIELDS: usize = 200;
-
 /// Maximum nesting of a field's type, counted from the signature's argument through every
 /// nested model, so that the signature serializes to JSON under 128 levels deep.
 pub const MAX_RECURSION_DEPTH: usize = windmill_parser::MAX_TYP_DEPTH;
@@ -273,14 +269,6 @@ fn parse_model_fields(
     for stmt in body {
         // Extract annotated assignments: field_name: field_type
         if let Stmt::AnnAssign(ann_assign) = stmt {
-            if properties.len() >= MAX_MODEL_FIELDS {
-                eprintln!(
-                    "Model {model} exceeds maximum field count {limit}, truncating",
-                    model = class_name,
-                    limit = MAX_MODEL_FIELDS.to_string(),
-                );
-                break;
-            }
             fields_left.set(fields_left.get().saturating_sub(1));
             if let Some(prop) =
                 parse_annotated_field(ann_assign, module, visited, fields_left, depth)

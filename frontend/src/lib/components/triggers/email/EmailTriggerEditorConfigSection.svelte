@@ -3,6 +3,7 @@
 	import Required from '$lib/components/Required.svelte'
 	import Section from '$lib/components/Section.svelte'
 	// import { page } from '$app/state'
+	import EmailDomainMissingAlert from './EmailDomainMissingAlert.svelte'
 	import { getEmailAddress, getEmailDomain } from './utils'
 	import { isCloudHosted } from '$lib/cloud'
 	import Toggle from '$lib/components/Toggle.svelte'
@@ -92,13 +93,13 @@
 		isValid = addressError === ''
 	})
 
-	let emailDomain: string | null = $state(null)
+	let emailDomain: string | null | undefined = $state(undefined)
 	getEmailDomain().then((domain) => {
 		emailDomain = domain
 	})
 
 	let fullEmailAddress = $derived(
-		getEmailAddress(local_part, workspaced_local_part, wsId ?? '', emailDomain ?? '')
+		getEmailAddress(local_part, workspaced_local_part, wsId ?? '', emailDomain)
 	)
 
 	$effect.pre(() => {
@@ -148,7 +149,11 @@
 			</label>
 
 			<div class="flex flex-col w-full">
-				<ClipboardPanel content={fullEmailAddress} />
+				{#if emailDomain === null}
+					<EmailDomainMissingAlert />
+				{:else}
+					<ClipboardPanel content={fullEmailAddress} />
+				{/if}
 
 				<div class="text-red-600 dark:text-red-400 text-2xs mt-1.5"
 					>{dirtyLocalPart ? addressError : ''}</div

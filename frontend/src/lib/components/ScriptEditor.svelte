@@ -9,7 +9,6 @@
 		type Job,
 		JobService,
 		type Preview,
-		type ScriptLang,
 		type ScriptModule
 	} from '$lib/gen'
 	import { enterpriseLicense, userStore } from '$lib/stores'
@@ -86,9 +85,6 @@
 	import HideButton from './apps/editor/settingsPanel/HideButton.svelte'
 	import DispatchEventsButton from '$lib/components/runs/DispatchEventsButton.svelte'
 	import { SUPPORTED_CHAT_SCRIPT_LANGUAGES } from './copilot/chat/script/core'
-	import { getStringError } from './copilot/chat/utils'
-	import type { ScriptOptions } from './copilot/chat/ContextManager.svelte'
-	import { aiChatManager, AIMode } from './copilot/chat/AIChatManager.svelte'
 	import OpenInSessionButton, {
 		type OpenInSessionSource
 	} from './sessions/OpenInSessionButton.svelte'
@@ -102,7 +98,6 @@
 	// when the session-pane PR lands. Untyped getContext to avoid coupling to
 	// the AIChatManager class export (which lives on the chat-visuals PR).
 	const inSessionPane = !!getContext('aiChatManager')
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import AssetsDropdownButton from './assets/AssetsDropdownButton.svelte'
 	import { canHavePreprocessor } from '$lib/script_helpers'
 	import { assetEq, type AssetWithAltAccessType } from './assets/lib'
@@ -113,7 +108,6 @@
 		type SchemaContractGraphContext
 	} from './assets/AssetGraph/schemaContracts'
 	import { editor as meditor } from 'monaco-editor'
-	import type { ReviewChangesOpts } from './copilot/chat/monaco-adapter'
 	import GitRepoViewer from './GitRepoViewer.svelte'
 	import GitRepoResourcePicker from './GitRepoResourcePicker.svelte'
 	import { updateDelegateToGitRepoConfig, insertAdditionalInventories } from '$lib/ansibleUtils'
@@ -184,7 +178,6 @@
 		captureTable?: CaptureTable | undefined
 		showCaptures?: boolean
 		stablePathForCaptures?: string
-		lastSavedCode?: string | undefined
 		lastDeployedCode?: string | undefined
 		disableAi?: boolean
 		assets?: AssetWithAltAccessType[]
@@ -262,7 +255,6 @@
 		captureTable = $bindable(undefined),
 		showCaptures = true,
 		stablePathForCaptures = '',
-		lastSavedCode = undefined,
 		lastDeployedCode = undefined,
 		disableAi = false,
 		assets = $bindable(),
@@ -1511,8 +1503,6 @@
 		if (!validCode && code && lang) {
 			await inferSchema(code, { applyInitialArgs: true })
 		}
-		aiChatManager.saveAndClear()
-		aiChatManager.changeMode(AIMode.SCRIPT)
 		if (customUi?.previewPanel?.loadLastRunOnMount) {
 			void loadLastRunIntoTestPanel()
 		}
@@ -1628,12 +1618,6 @@
 		pastPreviewsRequest?.cancel()
 		pastPreviewsRequest = undefined
 		disableCollaboration()
-		aiChatManager.scriptEditorApplyCode = undefined
-		aiChatManager.scriptEditorShowDiffMode = undefined
-		aiChatManager.scriptEditorGetLintErrors = undefined
-		aiChatManager.scriptEditorOptions = undefined
-		aiChatManager.saveAndClear()
-		aiChatManager.changeMode(AIMode.NAVIGATOR)
 		// Clean up debug mode
 		if (debugMode) {
 			stopDebugging()
@@ -1800,13 +1784,6 @@
 		})
 	})
 
-	function getError(job: Job | undefined) {
-		if (job != undefined && job.type === 'CompletedJob' && !job.success) {
-			return getStringError(job.result)
-		}
-		return undefined
-	}
-
 	function showDiffMode() {
 		const model = editor?.getModel()
 		if (model == undefined) return
@@ -1820,46 +1797,6 @@
 		diffEditor?.hide()
 		editor?.show()
 	}
-
-	let error = $derived(getError(testJob))
-
-	$effect(() => {
-		;[
-			editor,
-			lastSavedCode,
-			lastDeployedCode,
-			diffMode,
-			workflowAsCodeAiContext,
-			args,
-			error,
-			lang,
-			path
-		]
-		untrack(() => {
-			const options: ScriptOptions = {
-				getCode: () => code,
-				lang: lang as ScriptLang,
-				error,
-				args: args ?? {},
-				path,
-				lastSavedCode,
-				lastDeployedCode,
-				diffMode,
-				workflowAsCode: workflowAsCodeAiContext
-			}
-			aiChatManager.scriptEditorOptions = options
-			aiChatManager.scriptEditorApplyCode = async (code: string, opts?: ReviewChangesOpts) => {
-				hideDiffMode()
-				await editor?.reviewAndApplyCode(code, opts)
-			}
-			aiChatManager.scriptEditorShowDiffMode = showDiffMode
-			aiChatManager.scriptEditorGetLintErrors = () => {
-				return (
-					editor?.getLintErrors() ?? { errorCount: 0, warningCount: 0, errors: [], warnings: [] }
-				)
-			}
-		})
-	})
 </script>
 
 <JobLoader
@@ -1872,15 +1809,6 @@
 />
 
 <HostWindow onkeydown={onKeyDown} />
-
-<!-- Standalone triggerable registration for the script editor -->
-<div
-	style="display: none"
-	use:triggerableByAI={{
-		id: 'script-editor',
-		description: 'Component to edit a script'
-	}}
-></div>
 
 <Modal title="Invite others" bind:open={showCollabPopup}>
 	<div>Have others join by sharing the following url:</div>

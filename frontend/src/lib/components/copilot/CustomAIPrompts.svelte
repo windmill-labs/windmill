@@ -17,7 +17,7 @@
 		description?: string
 	} = $props()
 
-	let selectedAiMode = $state<AIMode>(AIMode.ASK)
+	let selectedAiMode = $state<AIMode>(AIMode.GLOBAL)
 	const visibleModes = Object.values(AIMode)
 </script>
 

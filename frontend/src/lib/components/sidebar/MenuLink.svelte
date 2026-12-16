@@ -3,14 +3,10 @@
 	import type { MenubarMenuElements } from '@melt-ui/svelte'
 	import { navigating, page } from '$app/stores'
 	import Popover from '../Popover.svelte'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
-	import { goto } from '$app/navigation'
 	import { twMerge } from 'tailwind-merge'
 	import { sidebarClasses } from './MenuButton.svelte'
 
 	interface Props {
-		aiId?: string | undefined
-		aiDescription?: string | undefined
 		label: string
 		// Native tooltip in every mode, for a row whose label does not say where it goes.
 		hint?: string | undefined
@@ -30,8 +26,6 @@
 	}
 
 	let {
-		aiId = undefined,
-		aiDescription = undefined,
 		label,
 		hint = undefined,
 		href,
@@ -76,14 +70,6 @@
 	>
 		<a
 			{href}
-			use:triggerableByAI={{
-				id: aiId,
-				description: aiDescription,
-				callback: () => {
-					goto(href)
-				},
-				navigation: true
-			}}
 			{onclick}
 			class={twMerge(
 				'group flex items-center px-2 py-1 text-sm font-light rounded-md gap-2',

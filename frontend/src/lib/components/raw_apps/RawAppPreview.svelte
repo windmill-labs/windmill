@@ -325,9 +325,16 @@
 				}
 			} else if (data?.type === 'windmill:hashchange') {
 				// Keep the parent URL hash in sync for shareable URLs.
-				const newHash = data.hash || ''
+				// Only a fragment of the current route: anything else would resolve against
+				// this page's URL to another path or origin.
+				const newHash = typeof data.hash === 'string' ? data.hash : ''
+				if (newHash !== '' && !newHash.startsWith('#')) return
 				if (ownsPageUrl && window.location.hash !== newHash) {
-					history.replaceState(null, '', newHash || window.location.pathname + window.location.search)
+					history.replaceState(
+						null,
+						'',
+						newHash || window.location.pathname + window.location.search
+					)
 				}
 			} else if (data?.type === 'windmill:title') {
 				if (ownsPageUrl) setAppTitle(typeof data.title === 'string' ? data.title : '')

@@ -234,7 +234,7 @@ pub enum ObjectType {
     DatatableMigration,
 }
 
-pub const LATEST_GIT_SYNC_SCRIPT_PATH: &str = "hub/30453/sync-script-to-git-repo-windmill";
+pub const LATEST_GIT_SYNC_SCRIPT_PATH: &str = "hub/30889/sync-script-to-git-repo-windmill";
 
 /// Hub script that applies a repository's state back into a workspace
 /// (the repo → Windmill / "pull" direction). Same script the UI runs from
@@ -242,12 +242,12 @@ pub const LATEST_GIT_SYNC_SCRIPT_PATH: &str = "hub/30453/sync-script-to-git-repo
 /// ignores the slug, so the slug is kept free of characters that would be
 /// percent-encoded into the run URL (a `:` becomes `%3A`, which some hardened
 /// reverse proxies reject as double-encoding when the client re-encodes it).
-pub const GIT_SYNC_PULL_SCRIPT_PATH: &str = "hub/30864/git-sync-init-repository-windmill";
+pub const GIT_SYNC_PULL_SCRIPT_PATH: &str = "hub/30886/git-sync-init-repository-windmill";
 
 /// Hub script that reviews a pull request with the workspace's AI (`ai_review_prs`): clones
 /// the base branch, fetches the pull request's head and runs `wmill review --json` from the
 /// `windmill-cli` it pins. The server posts what it returns.
-pub const GIT_SYNC_REVIEW_SCRIPT_PATH: &str = "hub/30452/git-sync-review-pull-request-windmill";
+pub const GIT_SYNC_REVIEW_SCRIPT_PATH: &str = "hub/30888/git-sync-review-pull-request-windmill";
 
 /// Prefix used to identify fork workspaces. A workspace whose id starts with this string is a
 /// fork of another workspace.
@@ -488,45 +488,46 @@ pub fn sync_script_meets_min_version(path: &str, min_version: u32) -> bool {
     current >= min_version // this works on assumption that all scripts in hub have sequential ids
 }
 
-/// First hub version of the git sync script that runs git with argument lists
-/// instead of `sh` command lines; `None` until that version is pinned. Earlier
-/// versions and workspace scripts get the stricter input checks they need.
-pub const GIT_SYNC_ARGUMENT_LISTS_HUB_VERSION: Option<u32> = None;
+/// First hub version of each git sync script that runs git with argument lists
+/// instead of `sh` command lines, by slug. Earlier versions and workspace scripts
+/// get the stricter input checks they need. Every review script version does.
+const GIT_SYNC_ARGUMENT_LISTS_HUB_VERSIONS: [(&str, u32); 3] = [
+    ("sync-script-to-git-repo-windmill", 30879),
+    ("git-sync-init-repository-windmill", 30864),
+    ("git-sync-review-pull-request-windmill", 0),
+];
 
 /// Whether the git sync script queued at `path` passes its inputs to git as
 /// separate arguments, never through a shell command line.
 pub fn git_sync_script_takes_argument_lists(path: &str) -> bool {
-    git_sync_script_is_at_least(path, GIT_SYNC_ARGUMENT_LISTS_HUB_VERSION)
-}
-
-fn git_sync_script_is_at_least(path: &str, min: Option<u32>) -> bool {
     let mut parts = path.split('/');
     let (Some("hub"), Some(id), Some(name), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
         return false;
     };
-    let latest_name = LATEST_GIT_SYNC_SCRIPT_PATH.rsplit('/').next();
-    min.is_some_and(|min| Some(name) == latest_name && id.parse::<u32>().is_ok_and(|id| id >= min))
+    GIT_SYNC_ARGUMENT_LISTS_HUB_VERSIONS
+        .iter()
+        .any(|(slug, min)| *slug == name && id.parse::<u32>().is_ok_and(|id| id >= *min))
 }
 
 #[cfg(test)]
 mod git_sync_script_version_tests {
-    use super::git_sync_script_is_at_least as at_least;
+    use super::git_sync_script_takes_argument_lists as argument_lists;
 
     #[test]
-    fn only_the_hub_sync_script_from_that_version_on() {
-        let p = |id: u32| format!("hub/{id}/sync-script-to-git-repo-windmill");
-        assert!(at_least(&p(40000), Some(40000)));
-        assert!(at_least(&p(40001), Some(40000)));
-        assert!(!at_least(&p(39999), Some(40000)));
-        assert!(!at_least(&p(40000), None));
-        assert!(!at_least("hub/40000/some-other-script", Some(40000)));
-        assert!(!at_least(
-            "f/40000/sync-script-to-git-repo-windmill",
-            Some(40000)
-        ));
-        assert!(!at_least("f/sync/new_sync", Some(1)));
+    fn hub_sync_scripts_from_their_argument_list_version_on() {
+        let sync = |id: u32| format!("hub/{id}/sync-script-to-git-repo-windmill");
+        assert!(argument_lists(&sync(30879)));
+        assert!(argument_lists(&sync(30880)));
+        assert!(!argument_lists(&sync(30878)));
+        let init = |id: u32| format!("hub/{id}/git-sync-init-repository-windmill");
+        assert!(argument_lists(&init(30864)));
+        assert!(!argument_lists(&init(30863)));
+        assert!(argument_lists("hub/30452/git-sync-review-pull-request-windmill"));
+        assert!(!argument_lists("hub/40000/some-other-script"));
+        assert!(!argument_lists("f/40000/sync-script-to-git-repo-windmill"));
+        assert!(!argument_lists("f/sync/new_sync"));
     }
 }
 
@@ -2533,6 +2534,10 @@ pub enum DatatableAccess<'a> {
         permissioned_as: &'a str,
         email: &'a str,
         connect_as: DatatableConnectAs<'a>,
+        /// The job, read for whether its `job_perms.extra_scopes` confine it.
+        job_id: uuid::Uuid,
+        /// Known to be confined without reading the job: an inline run, which has no row.
+        confined: bool,
     },
     /// A job identified by id; its owner is read from `v2_job` and how it connects from
     /// `job_perms`. For agent workers and anything else that authenticates as infrastructure
@@ -2627,6 +2632,14 @@ pub async fn get_datatable_resource_from_db(
     if governing.datatable.permissions.is_none() && role.is_none_or(|r| r == ADMIN_DATATABLE_ROLE) {
         return Ok(db_resource);
     }
+    // Past this point the connection depends on who asks, and a confined job asks with its
+    // caller's identity for code the caller did not write.
+    if datatable_access_is_confined(db, w_id, &access).await? {
+        return Err(Error::PermissionDenied(format!(
+            "This job runs another user's code with your identity, so it cannot connect to data \
+             table {name}, whose connection depends on who runs it"
+        )));
+    }
     crate::datatable_roles_oss::resolve_datatable_role_connection(
         db,
         w_id,
@@ -2637,6 +2650,30 @@ pub async fn get_datatable_resource_from_db(
         access,
     )
     .await
+}
+
+/// Whether `access` is a job token or job carrying
+/// [`CONFINED_SCOPE`](crate::scopes::CONFINED_SCOPE).
+async fn datatable_access_is_confined(
+    db: &DB,
+    w_id: &str,
+    access: &DatatableAccess<'_>,
+) -> Result<bool> {
+    let job_id = match access {
+        DatatableAccess::Authed(authed) => return Ok(authed.confined),
+        DatatableAccess::PermissionedAs { confined: true, .. } => return Ok(true),
+        DatatableAccess::PermissionedAs { job_id, .. } | DatatableAccess::Job(job_id) => *job_id,
+        DatatableAccess::Unchecked | DatatableAccess::NoIdentity => return Ok(false),
+    };
+    let extra_scopes: Option<Vec<String>> = sqlx::query_scalar(
+        "SELECT extra_scopes FROM job_perms WHERE job_id = $1 AND workspace_id = $2",
+    )
+    .bind(job_id)
+    .bind(w_id)
+    .fetch_optional(db)
+    .await?
+    .flatten();
+    Ok(crate::scopes::is_confined(extra_scopes.as_deref()))
 }
 
 /// Would the chokepoint accept this identity connecting as this role? Answers without resolving
@@ -4602,6 +4639,7 @@ mod tests {
             scopes: &scopes,
             token_prefix: &token_prefix,
             capabilities: Some(crate::roles::RoleCapabilities::FULL),
+            confined: false,
         };
 
         assert!(can_use_datatable_role(&tenants(&["u/alice"]), &authed));
@@ -4641,6 +4679,7 @@ mod tests {
             scopes: &scopes,
             token_prefix: &token_prefix,
             capabilities: Some(crate::roles::RoleCapabilities::FULL),
+            confined: false,
         };
         assert!(!can_use_datatable_role(&tenants(&["*"]), &admin));
         assert!(!can_use_datatable_role(&tenants(&["u/alice"]), &admin));

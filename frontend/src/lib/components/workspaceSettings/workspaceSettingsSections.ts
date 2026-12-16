@@ -31,8 +31,6 @@ export type WorkspaceSectionId =
 export type WorkspaceSettingsSection = {
 	id: WorkspaceSectionId
 	label: string
-	aiId: string
-	aiDescription: string
 	showIf?: boolean
 	isEE?: boolean
 }
@@ -47,27 +45,19 @@ export const WORKSPACE_SETTINGS_SECTION_GROUPS: {
 		items: [
 			{
 				id: 'general',
-				label: 'General',
-				aiId: 'workspace-settings-general',
-				aiDescription: 'General workspace settings'
+				label: 'General'
 			},
 			{
 				id: 'users',
-				label: 'Users',
-				aiId: 'workspace-settings-users',
-				aiDescription: 'Users workspace settings'
+				label: 'Users'
 			},
 			{
 				id: 'ai',
-				label: 'Windmill AI',
-				aiId: 'workspace-settings-ai',
-				aiDescription: 'Windmill AI workspace settings'
+				label: 'Windmill AI'
 			},
 			{
 				id: 'premium',
 				label: 'Premium plans',
-				aiId: 'workspace-settings-premium',
-				aiDescription: 'Premium plans workspace settings',
 				showIf: isCloudHosted()
 			}
 		]
@@ -78,22 +68,15 @@ export const WORKSPACE_SETTINGS_SECTION_GROUPS: {
 			{
 				id: 'git_sync',
 				label: 'Git sync',
-				aiId: 'workspace-settings-git-sync',
-				aiDescription: 'Git sync workspace settings',
 				isEE: true
 			},
 			{
 				id: 'dev_workspace',
-				label: 'Dev workspace',
-				aiId: 'workspace-settings-dev-workspace',
-				aiDescription:
-					'Pair this workspace with a dev workspace (same code, different environment), and choose which items its deploy UI may promote'
+				label: 'Dev workspace'
 			},
 			{
 				id: 'rulesets',
 				label: 'Rulesets',
-				aiId: 'workspace-settings-rulesets',
-				aiDescription: 'Protection Rulesets workspace settings',
 				isEE: true
 			}
 		]
@@ -104,22 +87,16 @@ export const WORKSPACE_SETTINGS_SECTION_GROUPS: {
 			{
 				id: 'slack',
 				label: 'Slack / Teams',
-				aiId: 'workspace-settings-slack',
-				aiDescription: 'Slack / Teams workspace settings',
 				showIf: WORKSPACE_SHOW_SLACK_CMD
 			},
 			{
 				id: 'webhook',
 				label: 'Webhook',
-				aiId: 'workspace-settings-webhook',
-				aiDescription: 'Webhook workspace settings',
 				showIf: WORKSPACE_SHOW_WEBHOOK_CLI_SYNC && !isCloudHosted()
 			},
 			{
 				id: 'native_triggers',
-				label: 'Integration triggers',
-				aiId: 'workspace-settings-integrations',
-				aiDescription: 'Workspace integrations for integration triggers'
+				label: 'Integration triggers'
 			}
 		]
 	},
@@ -129,22 +106,15 @@ export const WORKSPACE_SETTINGS_SECTION_GROUPS: {
 			{
 				id: 'error_handler',
 				label: 'Error / success handler',
-				aiId: 'workspace-settings-error-handler',
-				aiDescription: 'Error and success handler workspace settings',
 				isEE: true
 			},
 			{
 				id: 'variable_expiration',
-				label: 'Variable expiration',
-				aiId: 'workspace-settings-variable-expiration',
-				aiDescription:
-					'Runnable executed when a variable value is about to expire, so the value can be rotated'
+				label: 'Variable expiration'
 			},
 			{
 				id: 'critical_alerts',
 				label: 'Critical alerts',
-				aiId: 'workspace-settings-critical-alerts',
-				aiDescription: 'Critical alerts workspace settings',
 				isEE: true
 			}
 		]
@@ -154,33 +124,23 @@ export const WORKSPACE_SETTINGS_SECTION_GROUPS: {
 		items: [
 			{
 				id: 'windmill_data_tables',
-				label: 'Data tables',
-				aiId: 'workspace-settings-windmill-data-tables',
-				aiDescription: 'Data tables workspace settings'
+				label: 'Data tables'
 			},
 			{
 				id: 'windmill_lfs',
-				label: 'Object storage (S3)',
-				aiId: 'workspace-settings-windmill-lfs',
-				aiDescription: 'Object Storage (S3) workspace settings'
+				label: 'Object storage (S3)'
 			},
 			{
 				id: 'volume_storage',
-				label: 'Volumes',
-				aiId: 'workspace-settings-volume-storage',
-				aiDescription: 'Volume storage workspace settings'
+				label: 'Volumes'
 			},
 			{
 				id: 'ducklake',
-				label: 'Ducklake',
-				aiId: 'workspace-settings-ducklake',
-				aiDescription: 'Ducklake workspace settings'
+				label: 'Ducklake'
 			},
 			{
 				id: 'dbt',
-				label: 'dbt',
-				aiId: 'workspace-settings-dbt',
-				aiDescription: 'dbt warehouses workspace settings'
+				label: 'dbt'
 			}
 		]
 	},
@@ -190,33 +150,23 @@ export const WORKSPACE_SETTINGS_SECTION_GROUPS: {
 			{
 				id: 'default_app',
 				label: 'Apps',
-				aiId: 'workspace-settings-apps',
-				aiDescription: 'Apps workspace settings',
 				isEE: true
 			},
 			{
 				id: 'shared_ui',
-				label: 'Shared UI folder',
-				aiId: 'workspace-settings-shared-ui',
-				aiDescription: 'Shared frontend folder usable by raw apps'
+				label: 'Shared UI folder'
 			},
 			{
 				id: 'dependencies',
-				label: 'Dependencies',
-				aiId: 'workspace-settings-dependencies',
-				aiDescription: 'Workspace dependencies settings'
+				label: 'Dependencies'
 			},
 			{
 				id: 'encryption',
-				label: 'Encryption',
-				aiId: 'workspace-settings-encryption',
-				aiDescription: 'Encryption workspace settings'
+				label: 'Encryption'
 			},
 			{
 				id: 'trashbin',
-				label: 'Trashbin',
-				aiId: 'workspace-settings-trashbin',
-				aiDescription: 'Trashbin for recently deleted items'
+				label: 'Trashbin'
 			}
 		]
 	}

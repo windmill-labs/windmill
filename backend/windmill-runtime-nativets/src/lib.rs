@@ -908,7 +908,8 @@ pub async fn eval_fetch_timeout(
         }
     });
 
-    let parsed_args = windmill_parser_ts::parse_deno_signature(
+    let parsed_args = windmill_parse_helper::ts_signature_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
         &ts_expr,
         true,
         false,

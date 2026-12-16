@@ -188,20 +188,12 @@
 		}
 
 		switch (chatHost.mode) {
-			case AIMode.SCRIPT:
-				return 'Modify this script...'
 			case AIMode.FLOW:
 				return 'Modify this flow...'
 			case AIMode.APP:
 				return 'Modify this app...'
-			case AIMode.NAVIGATOR:
-				return 'Navigate Windmill UI...'
-			case AIMode.API:
-				return 'Make API calls...'
 			case AIMode.GLOBAL:
 				return globalSuggestion
-			case AIMode.ASK:
-				return 'Ask questions about Windmill...'
 			default:
 				return 'Ask anything'
 		}
@@ -622,9 +614,7 @@
 	// Modes that show the rich textarea with @-context support (workspace
 	// scripts, workspace flows, code blocks, DBs, etc.).
 	const isContextEnabledMode = $derived(
-		chatHost.mode === AIMode.SCRIPT ||
-			chatHost.mode === AIMode.FLOW ||
-			chatHost.mode === AIMode.GLOBAL
+		chatHost.mode === AIMode.FLOW || chatHost.mode === AIMode.GLOBAL
 	)
 
 	const pickChips = $derived((selectedContext ?? []).filter(isPickContext))
