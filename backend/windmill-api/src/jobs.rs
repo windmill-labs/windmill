@@ -539,36 +539,160 @@ async fn get_result_by_id(
         view_token.as_deref(),
     )
     .await?;
-    // The node is resolved up through the enclosing flows, so a read path that admitted
-    // `flow_id` as a step must also admit the run it is a step of. A path-scoped
-    // `jobs:read` does not reach this route; a `jobs:run` scope beside it does.
-    if windmill_api_auth::scopes::job_read_confinement(authed.scopes.as_deref())
-        .is_some_and(|c| c.has_read_paths())
-    {
-        let top = sqlx::query_scalar::<_, Uuid>(
-            "WITH RECURSIVE chain(id, parent_job) AS (
-                SELECT id, parent_job FROM v2_job WHERE id = $1 AND workspace_id = $2
-                UNION ALL
-                SELECT j.id, j.parent_job FROM v2_job j
-                    JOIN chain c ON j.id = c.parent_job AND j.workspace_id = $2
-            )
-            SELECT id FROM chain WHERE parent_job IS NULL",
-        )
-        .bind(flow_id)
-        .bind(&w_id)
-        .fetch_optional(&db)
-        .await?
-        .ok_or_else(|| Error::NotFound(format!("Job {flow_id} not found")))?;
-        require_job_within_read_scope(&db, &authed, &w_id, &top).await?;
-    }
-
-    let res =
-        windmill_queue::get_result_by_id(db.clone(), w_id.clone(), flow_id, node_id, json_path)
-            .await?;
+    let node =
+        windmill_queue::get_node_result_by_id(&db, &w_id, flow_id, &node_id, json_path).await?;
+    require_node_result_access(
+        &db,
+        &user_db,
+        &authed,
+        &w_id,
+        flow_id,
+        &node_id,
+        &node,
+        view_token.as_deref(),
+    )
+    .await?;
+    let res = node.result;
 
     log_job_view(&db, Some(&authed), Some(&tokened.token), &w_id, &flow_id).await?;
 
     Ok(Json(res))
+}
+
+/// A node is looked up past the job named in the URL, in the enclosing flow runs. Its
+/// result is served to a caller who may read the run whose status maps it, or else every
+/// job that produced it: a step's result is not readable through a sibling step. The
+/// run's own jobs read their run's results with their job token whatever identity they
+/// run as, since flow expressions (`results.<id>`) are evaluated through this route. A
+/// tag-scoped token must also reach the tags of the producing jobs, which a flow may run
+/// on other tags.
+async fn require_node_result_access(
+    db: &DB,
+    user_db: &UserDB,
+    authed: &ApiAuthed,
+    w_id: &str,
+    flow_id: Uuid,
+    node_id: &str,
+    node: &windmill_queue::NodeResult,
+    view_token: Option<&str>,
+) -> error::Result<()> {
+    if let Some(tags) = get_scope_tags(authed) {
+        let outside_tags = sqlx::query_scalar!(
+            "SELECT EXISTS(SELECT 1 FROM v2_job WHERE id = ANY($1) AND workspace_id = $2
+                AND NOT tag = ANY($3))",
+            &node.jobs[..],
+            w_id,
+            &tags.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+        )
+        .fetch_one(db)
+        .await?
+            == Some(true);
+        if outside_tags {
+            return Err(Error::NotFound(format!(
+                "Flow result by id not found (parent: {flow_id}, id: {node_id})"
+            )));
+        }
+    }
+    if node.holder == flow_id {
+        return Ok(());
+    }
+    if let Some(own_job) = authed.job_id {
+        // The holder was reached from `flow_id`, so it is in `flow_id`'s own run: the flow's
+        // token, which evaluates its expressions, needs no query.
+        if own_job == flow_id
+            || windmill_api_auth::auth::job_in_same_flow_run(db, own_job, node.holder).await
+        {
+            return Ok(());
+        }
+    }
+    let Err(holder_err) =
+        require_job_update_read_access(db, user_db, authed, w_id, &node.holder, view_token).await
+    else {
+        return Ok(());
+    };
+    let producers = sqlx::query!(
+        "SELECT id, created_by, permissioned_as_email FROM v2_job
+            WHERE id = ANY($1) AND workspace_id = $2",
+        &node.jobs[..],
+        w_id,
+    )
+    .fetch_all(db)
+    .await?;
+    let candidates = producers
+        .iter()
+        .map(|j| ReadCandidate {
+            id: j.id,
+            created_by: &j.created_by,
+            permissioned_as_email: &j.permissioned_as_email,
+        })
+        .collect::<Vec<_>>();
+    let readable = readable_jobs(db, user_db, authed, w_id, &candidates).await?;
+    let rest = node
+        .jobs
+        .iter()
+        .copied()
+        .filter(|id| !readable.contains(id))
+        .collect::<Vec<_>>();
+    // `readable_jobs` takes no share link: one for a step or sub-flow still covers the
+    // jobs below it, whose run is above what it shares.
+    let shared = match view_token {
+        Some(token)
+            if !rest.is_empty()
+                && windmill_api_auth::scopes::job_read_confinement(authed.scopes.as_deref())
+                    .is_none() =>
+        {
+            view_token_covers_all(db, w_id, &rest, token).await?
+        }
+        _ => rest.is_empty(),
+    };
+    if producers.len() == node.jobs.len() && shared {
+        return Ok(());
+    }
+    Err(match holder_err {
+        Error::PermissionDenied(_) => Error::PermissionDenied(format!(
+            "The result of step `{node_id}` comes from run {}, which you do not have access to. \
+             Ask a user who can see that run to share a read-only link with you.",
+            node.holder
+        )),
+        e => e,
+    })
+}
+
+/// Whether the share link `token` covers every job of `ids`: each is the shared job or
+/// below it, as `validate_view_token` admits one job.
+async fn view_token_covers_all(
+    db: &DB,
+    w_id: &str,
+    ids: &[Uuid],
+    token: &str,
+) -> error::Result<bool> {
+    let Some(first) = ids.first() else {
+        return Ok(true);
+    };
+    let Some(shared_id) = token
+        .split_once('.')
+        .and_then(|(id, _)| Uuid::parse_str(id).ok())
+    else {
+        return Ok(false);
+    };
+    if validate_view_token(db, w_id, first, token).await?.is_none() {
+        return Ok(false);
+    }
+    let covered: i64 = sqlx::query_scalar(
+        "WITH RECURSIVE chain(job, id, parent_job) AS (
+             SELECT id, id, parent_job FROM v2_job WHERE id = ANY($1) AND workspace_id = $2
+             UNION ALL
+             SELECT c.job, j.id, j.parent_job FROM v2_job j
+                 JOIN chain c ON j.id = c.parent_job AND j.workspace_id = $2
+         )
+         SELECT COUNT(DISTINCT job) FROM chain WHERE id = $3",
+    )
+    .bind(ids)
+    .bind(w_id)
+    .bind(shared_id)
+    .fetch_one(db)
+    .await?;
+    Ok(covered as usize == ids.iter().collect::<HashSet<_>>().len())
 }
 
 /// Mint a stateless "share read link" token for a job. Only a caller who can already

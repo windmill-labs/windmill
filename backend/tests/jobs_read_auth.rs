@@ -1387,6 +1387,68 @@ async fn test_single_job_read_authorization(db: Pool<Postgres>) -> anyhow::Resul
     Ok(())
 }
 
+/// `result_by_id` looks a node up in the run its job belongs to, so the result of a step
+/// is served to whoever may read that run or the step itself, and not to a reader of one
+/// of its sibling steps only.
+#[sqlx::test(fixtures("base", "jobs_read_auth"))]
+async fn test_result_by_id_reads_steps_the_caller_may_read(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace/jobs",
+        server.addr.port()
+    );
+    let shared_step = "a3a3a3a3-a3a3-a3a3-a3a3-a3a3a3a3a3a3";
+
+    let (status, body) = get(
+        &base,
+        &format!("result_by_id/{shared_step}/a"),
+        Some("SECRET_TOKEN_3"),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
+    assert!(!body.contains("HIDDEN_STEP_RESULT"), "{body}");
+
+    for (node, token, expected) in [
+        ("b", "SECRET_TOKEN_3", "SHARED_STEP_RESULT"),
+        ("a", "SECRET_TOKEN_2", "HIDDEN_STEP_RESULT"),
+        ("a", "SECRET_TOKEN", "HIDDEN_STEP_RESULT"),
+    ] {
+        let (status, body) = get(
+            &base,
+            &format!("result_by_id/{shared_step}/{node}"),
+            Some(token),
+        )
+        .await;
+        assert_eq!(status, 200, "{node} {token}: {body}");
+        assert!(body.contains(expected), "{node} {token}: {body}");
+    }
+
+    // A share link for a step covers that step's result, and only that step's.
+    let hidden_step = "a2a2a2a2-a2a2-a2a2-a2a2-a2a2a2a2a2a2";
+    for (shared, url_job, status) in [
+        (hidden_step, hidden_step, reqwest::StatusCode::OK),
+        (shared_step, shared_step, reqwest::StatusCode::FORBIDDEN),
+    ] {
+        let (_, link) = get(
+            &base,
+            &format!("job_view_token/{shared}"),
+            Some("SECRET_TOKEN_2"),
+        )
+        .await;
+        let (got, body) = get(
+            &base,
+            &format!("result_by_id/{url_job}/a?view_token={link}"),
+            Some("SECRET_TOKEN_3"),
+        )
+        .await;
+        assert_eq!(got, status, "link for {shared}: {body}");
+    }
+    Ok(())
+}
+
 /// `get_result_shape` outlines a result too large to send inline: the viewer draws one row per
 /// listed element and reads each one through `get_result?json_path=<path>.<index>`, so the cap,
 /// the element order and the path handling are what it relies on.
