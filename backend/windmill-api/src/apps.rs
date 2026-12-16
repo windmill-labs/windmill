@@ -5404,7 +5404,8 @@ lazy_static! {
 struct DeployedPolicy {
     policy: Policy,
     /// Runnable id -> argument -> context property (`username`, `email`, `groups`,
-    /// `workspace`, `author`), for every `ctx` field the app's runnables declare. Read
+    /// `workspace`, `author`), for every context input the app's runnables declare
+    /// (`app_ctx_inputs`). Read
     /// from the deployed app rather than taken from the request, which only says what
     /// the browser chose to send: a runnable filters rows on these. A deploy that
     /// changes them under an unchanged policy evicts nothing, so a caller still naming
@@ -5417,8 +5418,8 @@ async fn deployed_ctx_inputs(
     w_id: &str,
     path: &str,
 ) -> Result<HashMap<String, HashMap<String, String>>> {
-    let runnables = sqlx::query_scalar::<_, Option<sqlx::types::Json<serde_json::Value>>>(
-        "SELECT app_version.value -> 'runnables' FROM app
+    let value = sqlx::query_scalar::<_, Option<sqlx::types::Json<serde_json::Value>>>(
+        "SELECT app_version.value FROM app
         JOIN app_version ON app_version.id = app.versions[array_upper(app.versions, 1)]
         WHERE app.path = $1 AND app.workspace_id = $2",
     )
@@ -5427,22 +5428,87 @@ async fn deployed_ctx_inputs(
     .fetch_optional(db)
     .await?
     .flatten();
-    let Some(serde_json::Value::Object(runnables)) = runnables.map(|r| r.0) else {
-        return Ok(HashMap::new());
-    };
-    Ok(runnables
-        .into_iter()
-        .filter_map(|(id, runnable)| {
-            let ctx_inputs: HashMap<String, String> = runnable
-                .get("fields")?
-                .as_object()?
-                .iter()
+    Ok(value.map(|v| app_ctx_inputs(&v.0)).unwrap_or_default())
+}
+
+/// Runnable id -> argument -> context property, read from an app value: a raw app's
+/// `runnables.<id>.fields` of type `ctx`, and a low-code app's runnable inputs (a component's,
+/// an action's, a background runnable's `bg_<index>`) whose expression is exactly `ctx.<prop>`,
+/// which its editor shows as provided by the backend.
+fn app_ctx_inputs(value: &serde_json::Value) -> HashMap<String, HashMap<String, String>> {
+    fn low_code_fields(fields: &serde_json::Value) -> HashMap<String, String> {
+        fields
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, f)| {
+                matches!(
+                    f.get("type").and_then(|t| t.as_str()),
+                    Some("eval" | "evalv2")
+                )
+            })
+            .filter_map(|(arg, f)| {
+                let prop = f.get("expr")?.as_str()?.strip_prefix("ctx.")?;
+                matches!(
+                    prop,
+                    "workspace" | "groups" | "username" | "email" | "author"
+                )
+                .then(|| (arg.clone(), prop.to_string()))
+            })
+            .collect()
+    }
+    fn walk(v: &serde_json::Value, out: &mut HashMap<String, HashMap<String, String>>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if let (Some(id), Some(fields)) = (
+                    m.get("id").and_then(|i| i.as_str()),
+                    m.get("componentInput").and_then(|c| c.get("fields")),
+                ) {
+                    let ctx = low_code_fields(fields);
+                    if !ctx.is_empty() {
+                        out.entry(id.to_string()).or_default().extend(ctx);
+                    }
+                }
+                m.values().for_each(|v| walk(v, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = HashMap::new();
+    if let Some(serde_json::Value::Object(runnables)) = value.get("runnables") {
+        for (id, runnable) in runnables {
+            let ctx: HashMap<String, String> = runnable
+                .get("fields")
+                .and_then(|f| f.as_object())
+                .into_iter()
+                .flatten()
                 .filter(|(_, f)| f.get("type").and_then(|t| t.as_str()) == Some("ctx"))
                 .filter_map(|(arg, f)| Some((arg.clone(), f.get("ctx")?.as_str()?.to_string())))
                 .collect();
-            (!ctx_inputs.is_empty()).then_some((id, ctx_inputs))
-        })
-        .collect())
+            if !ctx.is_empty() {
+                out.insert(id.clone(), ctx);
+            }
+        }
+        return out;
+    }
+    for key in ["grid", "subgrids"] {
+        if let Some(v) = value.get(key) {
+            walk(v, &mut out);
+        }
+    }
+    if let Some(serde_json::Value::Array(scripts)) = value.get("hiddenInlineScripts") {
+        for (i, script) in scripts.iter().enumerate() {
+            let ctx = script
+                .get("fields")
+                .map(low_code_fields)
+                .unwrap_or_default();
+            if !ctx.is_empty() {
+                out.insert(format!("bg_{i}"), ctx);
+            }
+        }
+    }
+    out
 }
 
 /// Backstop time-to-live for an [`APP_POLICY_CACHE`] entry — the maximum a policy
@@ -6422,6 +6488,10 @@ struct UploadFileToS3Query {
 #[derive(Serialize, Deserialize)]
 struct S3DeleteTokenClaims {
     file_key: String,
+    /// The object the upload wrote (`uploaded_object_version`). Absent from tokens issued before
+    /// it was recorded, which then delete only a server-named upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    object_version: Option<String>,
     on_behalf_of_email: String,
     permissioned_as: String,
     username: String,
@@ -6522,7 +6592,206 @@ async fn sign_s3_objects() -> Result<()> {
 #[derive(Serialize)]
 struct AppUploadFileResponse {
     file_key: String,
-    delete_token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delete_token: Option<String>,
+}
+
+/// Folder of the keys the server picks for an unnamed upload (`get_random_file_name`) and the
+/// editor's default for a file input without a path template.
+#[cfg(feature = "parquet")]
+const APP_UPLOADS_FOLDER: &str = "windmill_uploads/";
+
+/// Whether an upload input admits `file_key` by name. The pattern must match the whole key, and
+/// an empty pattern is the input of unnamed uploads, whose key the server picks: it admits none.
+#[cfg(feature = "parquet")]
+fn s3_input_admits_named_key(file_key_regex: &str, file_key: &str) -> bool {
+    if file_key_regex.is_empty() {
+        return false;
+    }
+    match Regex::new(&format!("^(?:{file_key_regex})$")) {
+        Ok(re) => re.is_match(file_key),
+        Err(e) => {
+            tracing::error!("Error compiling app upload file_key_regex: {e}");
+            false
+        }
+    }
+}
+
+/// The folder every key a pattern admits starts with: its literal head up to the last `/`.
+/// `None` when it has no such folder or has an alternation, which this does not follow.
+#[cfg(feature = "parquet")]
+fn file_key_regex_literal_folder(file_key_regex: &str) -> Option<String> {
+    if file_key_regex.contains('|') {
+        return None;
+    }
+    let pattern = file_key_regex.strip_prefix('^').unwrap_or(file_key_regex);
+    let mut chars = pattern.chars().peekable();
+    let mut literal = String::new();
+    while let Some(c) = chars.next() {
+        let ch = match c {
+            '\\' => match chars.next() {
+                Some(e) if e.is_ascii_punctuation() => e,
+                _ => break,
+            },
+            '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' => break,
+            c => c,
+        };
+        // A quantified character may be absent: the literal head ends before it.
+        if matches!(chars.peek(), Some('?' | '*' | '{')) {
+            break;
+        }
+        literal.push(ch);
+    }
+    let end = literal.rfind('/')? + 1;
+    Some(literal[..end].to_string())
+}
+
+/// Whether a caller who is not a member of the workspace (an anonymous visitor or a guest) keeps
+/// the key it names: only under the uploads folder or under the folder the input's pattern fixes.
+#[cfg(feature = "parquet")]
+fn non_member_may_name_key(file_key_regex: &str, file_key: &str) -> bool {
+    file_key.starts_with(APP_UPLOADS_FOLDER)
+        || file_key_regex_literal_folder(file_key_regex)
+            .is_some_and(|folder| file_key.starts_with(&folder))
+}
+
+#[cfg(feature = "parquet")]
+fn is_non_member_caller(opt_authed: &Option<ApiAuthed>) -> bool {
+    opt_authed.as_ref().map_or(true, |a| {
+        windmill_api_auth::scopes::has_guest_sentinel(a.scopes.as_deref())
+    })
+}
+
+/// A key an app names is a plain relative object path: one spelling per object, so that the
+/// pattern matched is the key written. One leading `/` is accepted, as the store drops it.
+#[cfg(feature = "parquet")]
+fn validate_app_file_key(file_key: &str) -> Result<()> {
+    let key = file_key.strip_prefix('/').unwrap_or(file_key);
+    let lower = key.to_ascii_lowercase();
+    let problem = if key.is_empty() {
+        "is empty"
+    } else if key.starts_with('/') {
+        "starts with `//`"
+    } else if key.contains('\\') {
+        "contains a backslash"
+    } else if key.chars().any(char::is_control) {
+        "contains a control character"
+    } else if lower.contains("%2f") || lower.contains("%5c") {
+        "contains an encoded `/` or `\\`"
+    } else if key
+        .split('/')
+        .any(|s| s.is_empty() || s == "." || s == "..")
+    {
+        "has an empty, `.` or `..` segment"
+    } else {
+        return Ok(());
+    };
+    Err(Error::BadRequest(format!(
+        "file key {file_key:?} {problem}: use a relative path such as `folder/file.csv`"
+    )))
+}
+
+/// The extension of a server-named upload, from the name of the file sent: kept to letters,
+/// digits, `_` and `-`, so that the key stays one file under the uploads folder.
+#[cfg(feature = "parquet")]
+fn upload_extension(file_extension: Option<String>) -> Option<String> {
+    const MAX_EXTENSION_CHARS: usize = 32;
+    let ext = file_extension?
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+        .take(MAX_EXTENSION_CHARS)
+        .collect::<String>();
+    (!ext.is_empty()).then_some(ext)
+}
+
+/// What a non-member may store with an object: a valid media type, and a disposition of
+/// `inline` or `attachment` with at most a plain quoted filename.
+#[cfg(feature = "parquet")]
+fn validate_non_member_upload_headers(
+    content_type: Option<&str>,
+    content_disposition: Option<&str>,
+) -> Result<()> {
+    if let Some(ct) = content_type {
+        if ct.parse::<mime_guess::mime::Mime>().is_err() {
+            return Err(Error::BadRequest(format!(
+                "content type {ct:?} is not a valid media type"
+            )));
+        }
+    }
+    if let Some(cd) = content_disposition {
+        let mut parts = cd.split(';').map(|p| p.trim_matches(' '));
+        let kind_ok = !cd.chars().any(char::is_control)
+            && parts.next().is_some_and(|k| {
+                k.eq_ignore_ascii_case("inline") || k.eq_ignore_ascii_case("attachment")
+            });
+        let params_ok = parts.all(|p| {
+            p.strip_prefix("filename=")
+                .and_then(|v| v.strip_prefix('"'))
+                .and_then(|v| v.strip_suffix('"'))
+                .is_some_and(|name| {
+                    !name.is_empty()
+                        && !name
+                            .chars()
+                            .any(|c| c == '"' || c == '\\' || c.is_control())
+                })
+        });
+        if !kind_ok || !params_ok {
+            return Err(Error::BadRequest(format!(
+                "content disposition {cd:?} is not allowed here: use `inline`, `attachment` or \
+                 `attachment; filename=\"<name>\"`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Identifies the object an upload wrote, so that its delete token removes that object and not
+/// one written at the same key later.
+#[cfg(feature = "parquet")]
+fn uploaded_object_version(e_tag: Option<&str>, size: u64) -> String {
+    format!("{}|{size}", e_tag.unwrap_or(""))
+}
+
+/// The store refused to say whether an object exists: credentials that may write but not read.
+#[cfg(feature = "parquet")]
+fn is_read_refused(e: &windmill_object_store::object_store_reexports::ObjectStoreError) -> bool {
+    use windmill_object_store::object_store_reexports::ObjectStoreError as E;
+    matches!(e, E::PermissionDenied { .. } | E::Unauthenticated { .. })
+}
+
+/// In publisher mode a member uses the app's files as its publisher only if they can read the
+/// app, as for running its components.
+#[cfg(feature = "parquet")]
+async fn require_member_app_read_for_files(
+    db: &DB,
+    policy: &Policy,
+    opt_authed: &Option<ApiAuthed>,
+    path: &str,
+    w_id: &str,
+) -> Result<()> {
+    let Some(authed) = opt_authed.as_ref() else {
+        return Ok(());
+    };
+    if !matches!(policy.execution_mode(), ExecutionMode::Publisher)
+        || windmill_api_auth::scopes::has_guest_sentinel(authed.scopes.as_deref())
+    {
+        return Ok(());
+    }
+    let mut tx = UserDB::new(db.clone()).begin(authed).await?;
+    let row = sqlx::query_scalar!(
+        "SELECT 1 FROM app WHERE path = $1 AND workspace_id = $2 LIMIT 1",
+        path,
+        w_id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if row.flatten().is_none() {
+        return Err(Error::NotAuthorized(format!(
+            "Missing read permissions on the `{path}` app to use its files"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "parquet")]
@@ -6541,6 +6810,7 @@ async fn upload_s3_file_from_app(
     {
         check_scopes(authed, || format!("apps:run:{}", path.to_path()))?;
     }
+    let is_preview_policy = query.force_viewer_file_key_regex.is_some();
     let policy = if let Some(file_key_regex) = query.force_viewer_file_key_regex {
         // `force_viewer_*` lets the caller supply a synthetic upload policy that
         // bypasses the deployed app's file_key_regex / resource restrictions.
@@ -6595,6 +6865,16 @@ async fn upload_s3_file_from_app(
             .unwrap_or_default(),
         path.to_path(),
     )?;
+    if let Some(policy) = policy.as_ref().filter(|_| !is_preview_policy) {
+        require_member_app_read_for_files(&db, policy, &opt_authed, path.to_path(), &w_id).await?;
+    }
+    let non_member = is_non_member_caller(&opt_authed);
+    if non_member {
+        validate_non_member_upload_headers(
+            query.content_type.as_deref(),
+            query.content_disposition.as_deref(),
+        )?;
+    }
 
     let user_db = UserDB::new(db.clone());
 
@@ -6623,6 +6903,7 @@ async fn upload_s3_file_from_app(
 
         if let Some(file_key) = query.file_key {
             // file key is provided => requires workspace, user or list policy and must match the regex
+            validate_app_file_key(&file_key)?;
             let matching_s3_inputs = if let Some(ref s3_resource_path) = query.s3_resource_path {
                 s3_inputs
                     .iter()
@@ -6639,15 +6920,29 @@ async fn upload_s3_file_from_app(
                     .collect::<Vec<_>>()
             };
 
-            let matched_input = matching_s3_inputs.iter().find(|s3_input| {
-                match Regex::new(&s3_input.file_key_regex) {
-                    Ok(re) => re.is_match(&file_key),
-                    Err(e) => {
-                        tracing::error!("Error compiling regex: {}", e);
-                        false
+            let admitting_inputs = matching_s3_inputs
+                .into_iter()
+                .filter(|s3_input| s3_input_admits_named_key(&s3_input.file_key_regex, &file_key))
+                .collect::<Vec<_>>();
+            // A non-member keeps the key only inside the input's folder or the uploads folder;
+            // any other key it names is stored under a fresh folder of the uploads folder, and
+            // the response carries the key written.
+            let (matched_input, file_key) = match admitting_inputs.iter().find(|s3_input| {
+                !non_member || non_member_may_name_key(&s3_input.file_key_regex, &file_key)
+            }) {
+                Some(input) => (Some(input), file_key),
+                None => match admitting_inputs.first() {
+                    Some(input) => {
+                        let relocated = format!(
+                            "{APP_UPLOADS_FOLDER}{}/{}",
+                            Uuid::new_v4(),
+                            file_key.strip_prefix('/').unwrap_or(&file_key)
+                        );
+                        (Some(input), relocated)
                     }
-                }
-            });
+                    None => (None, file_key),
+                },
+            };
 
             if let Some(matched_input) = matched_input {
                 if let Some(ref s3_resource_path) = query.s3_resource_path {
@@ -6731,9 +7026,10 @@ async fn upload_s3_file_from_app(
                     )
                 }
             } else {
-                return Err(Error::BadRequest(
-                    "No matching s3 resource found for the given file key".to_string(),
-                ));
+                return Err(Error::BadRequest(format!(
+                    "file key {file_key:?} is not allowed by this app's upload policy: no file \
+                     input's path pattern matches the whole key"
+                )));
             }
         } else {
             // no file key => requires unnamed upload policy => allow workspace resource and file_key_regex is empty
@@ -6749,7 +7045,7 @@ async fn upload_s3_file_from_app(
 
             // for now, we place all files into `windmill_uploads` folder with a random name
             // TODO: make the folder configurable via the workspace settings
-            let file_key = get_random_file_name(query.file_extension);
+            let file_key = get_random_file_name(upload_extension(query.file_extension));
             let db_with_opt_authed =
                 DbWithOptAuthed::from_authed(&on_behalf_authed, db.clone(), None);
             let (_, s3_resource_opt) = get_workspace_s3_resource_and_check_paths(
@@ -6855,6 +7151,29 @@ async fn upload_s3_file_from_app(
         (client.clone(), client)
     };
 
+    let object_path = windmill_object_store::object_store_reexports::Path::parse(&file_key)
+        .map_err(|e| Error::BadRequest(format!("Invalid file key {file_key:?}: {e}")))?;
+    // A non-member only adds objects: what is already stored stays as it is, and the delete token
+    // below then always names an object this request created. The check and the write are not
+    // atomic; a concurrent writer of the same key wins either way.
+    // Storage whose credentials cannot read keeps the upload, without a delete token for it.
+    let mut issue_delete_token = true;
+    if non_member {
+        match s3_client.head(&object_path).await {
+            Ok(_) => {
+                return Err(Error::BadRequest(format!(
+                    "a file already exists at {file_key:?}: choose another file name, or sign in \
+                     to the workspace to replace it"
+                )))
+            }
+            Err(windmill_object_store::object_store_reexports::ObjectStoreError::NotFound {
+                ..
+            }) => {}
+            Err(e) if is_read_refused(&e) => issue_delete_token = false,
+            Err(e) => return Err(windmill_object_store::object_store_error_to_error(e)),
+        }
+    }
+
     let options = Attributes::from_iter(vec![
         (
             Attribute::ContentType,
@@ -6895,9 +7214,16 @@ async fn upload_s3_file_from_app(
     #[cfg(any(not(feature = "parquet"), feature = "enterprise"))]
     let max_size: Option<usize> = None;
 
-    match upload_file_from_req(s3_client, &file_key, request, options, max_size).await {
-        Ok((_, _size)) =>
-        {
+    let put_result = match upload_file_from_req(
+        s3_client.clone(),
+        &file_key,
+        request,
+        options,
+        max_size,
+    )
+    .await
+    {
+        Ok((put_result, _size)) => {
             #[cfg(all(feature = "parquet", not(feature = "enterprise")))]
             if _is_workspace_storage {
                 bump_storage_usage(
@@ -6908,15 +7234,24 @@ async fn upload_s3_file_from_app(
                 )
                 .await;
             }
+            (put_result, _size)
         }
         Err(e) => {
             #[cfg(all(feature = "parquet", not(feature = "enterprise")))]
             spawn_storage_usage_recount_floored(&db, &w_id);
             return Err(e);
         }
-    }
+    };
 
+    if !issue_delete_token {
+        return Ok(Json(AppUploadFileResponse { file_key, delete_token: None }));
+    }
+    let (put_result, size) = put_result;
     let delete_token = jwt::encode_with_internal_secret(S3DeleteTokenClaims {
+        object_version: Some(uploaded_object_version(
+            put_result.e_tag.as_deref(),
+            size as u64,
+        )),
         file_key: file_key.clone(),
         on_behalf_of_email,
         permissioned_as,
@@ -6927,7 +7262,10 @@ async fn upload_s3_file_from_app(
     })
     .await?;
 
-    return Ok(Json(AppUploadFileResponse { file_key, delete_token }));
+    return Ok(Json(AppUploadFileResponse {
+        file_key,
+        delete_token: Some(delete_token),
+    }));
 }
 
 #[cfg(feature = "parquet")]
@@ -6945,6 +7283,7 @@ async fn delete_s3_file_from_app(
 ) -> Result<()> {
     let S3DeleteTokenClaims {
         file_key,
+        object_version,
         on_behalf_of_email,
         permissioned_as,
         username,
@@ -7005,6 +7344,28 @@ async fn delete_s3_file_from_app(
         windmill_object_store::build_object_store_client(&s3_resource).await?
     };
 
+    match object_version {
+        // Storage that refuses reads cannot be checked; the token's holder wrote the key.
+        Some(expected) => match s3_client.head(&path).await {
+            Ok(current) => {
+                if uploaded_object_version(current.e_tag.as_deref(), current.size) != expected {
+                    return Err(Error::BadRequest(format!(
+                        "the file at {file_key:?} has changed since it was uploaded and was not \
+                         deleted"
+                    )));
+                }
+            }
+            Err(e) if is_read_refused(&e) => {}
+            Err(e) => return Err(windmill_object_store::object_store_error_to_error(e)),
+        },
+        None if !file_key.starts_with(APP_UPLOADS_FOLDER) => {
+            return Err(Error::BadRequest(
+                "this delete token has expired: upload the file again to delete it".to_string(),
+            ));
+        }
+        None => {}
+    }
+
     s3_client.delete(&path).await.map_err(|err| {
         tracing::error!("Error deleting file: {:?}", err);
         Error::internal_err(format!("Error deleting file: {}", err.to_string()))
@@ -7027,7 +7388,12 @@ async fn get_on_behalf_authed_from_app(
     w_id: &str,
     opt_authed: &Option<ApiAuthed>,
     force_allowed_s3_keys: Option<Vec<S3Key>>,
+    file_query: &AppS3FileQuery,
 ) -> Result<(ApiAuthed, Policy)> {
+    let is_preview_policy = force_allowed_s3_keys.is_some();
+    // A signed key is readable by whoever holds the link: its signature is validated by the
+    // gate that follows, and app access adds nothing to it. Unsigned keys need the app.
+    let is_signed = cfg!(feature = "private") && file_query.sig.is_some();
     let policy = if let Some(force_allowed_s3_keys) = force_allowed_s3_keys {
         Policy {
             stated_execution_mode: Some(ExecutionMode::Viewer),
@@ -7067,6 +7433,9 @@ async fn get_on_behalf_authed_from_app(
     };
 
     let opt_authed = guest_caller_for_mode(opt_authed.clone(), policy.execution_mode(), path)?;
+    if !is_preview_policy && !is_signed {
+        require_member_app_read_for_files(db, &policy, &opt_authed, path, w_id).await?;
+    }
     let (username, permissioned_as, email) =
         get_on_behalf_details_from_policy_and_authed(&policy, &opt_authed, &w_id, &db).await?;
 
@@ -7275,9 +7644,15 @@ async fn download_s3_file_from_app(
         None
     };
 
-    let (on_behalf_authed, policy) =
-        get_on_behalf_authed_from_app(&db, &path, &w_id, &opt_authed, force_viewer_allowed_s3_keys)
-            .await?;
+    let (on_behalf_authed, policy) = get_on_behalf_authed_from_app(
+        &db,
+        &path,
+        &w_id,
+        &opt_authed,
+        force_viewer_allowed_s3_keys,
+        &query.file_query,
+    )
+    .await?;
 
     let read_authed = match check_if_allowed_to_access_s3_file_from_app(
         &db,
@@ -7343,7 +7718,7 @@ async fn app_s3_on_behalf_and_provenance(
 ) -> Result<crate::db::OptJobAuthed> {
     check_app_s3_read_scope(opt_authed, path)?;
     let (on_behalf_authed, policy) =
-        get_on_behalf_authed_from_app(db, path, w_id, opt_authed, None).await?;
+        get_on_behalf_authed_from_app(db, path, w_id, opt_authed, None, file_query).await?;
     let read_authed = match check_if_allowed_to_access_s3_file_from_app(
         db, opt_authed, file_query, w_id, path, &policy,
     )
@@ -7862,10 +8237,14 @@ async fn build_args(
 
         if arg_str.starts_with("\"$ctx:") {
             let prop = arg_str.trim_start_matches("\"$ctx:").trim_end_matches("\"");
-            safe_args.insert(
-                k.to_string(),
-                ctx_value(prop, policy, authed, w_id, db).await?,
-            );
+            // Who the viewer is comes from their session, whatever argument names it. The
+            // app's author is given only to an input the app declares as `ctx.author`.
+            let value = if prop == "author" {
+                to_raw_value(&serde_json::Value::Null)
+            } else {
+                ctx_value(prop, policy, authed, w_id, db).await?
+            };
+            safe_args.insert(k.to_string(), value);
         } else {
             untrusted.insert(k, v);
         }
@@ -8581,6 +8960,100 @@ mod custom_path_tests {
             "a.b",
         ] {
             assert!(check_custom_path(bad).is_err(), "{bad}");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "parquet"))]
+mod app_upload_key_tests {
+    use super::*;
+
+    #[test]
+    fn upload_pattern_matches_whole_key_and_empty_pattern_names_nothing() {
+        assert!(!s3_input_admits_named_key("", "any/key.txt"));
+        assert!(s3_input_admits_named_key("^.*$", "any/key.txt"));
+        assert!(s3_input_admits_named_key("uploads/[^/]+", "uploads/a.csv"));
+        assert!(!s3_input_admits_named_key(
+            "uploads/[^/]+",
+            "x/uploads/a.csv"
+        ));
+        assert!(!s3_input_admits_named_key(
+            "uploads/[^/]+",
+            "uploads/a.csv/b"
+        ));
+        assert!(s3_input_admits_named_key("^a$|^b/.*$", "b/c"));
+        assert!(!s3_input_admits_named_key("a|b", "ab"));
+    }
+
+    #[test]
+    fn non_member_keys_stay_under_the_pattern_folder_or_uploads() {
+        let template = r"^reports/2024\.q1/[^/]+$";
+        assert_eq!(
+            file_key_regex_literal_folder(template).as_deref(),
+            Some("reports/2024.q1/")
+        );
+        assert!(non_member_may_name_key(template, "reports/2024.q1/a.csv"));
+        assert_eq!(file_key_regex_literal_folder("^.*$"), None);
+        assert_eq!(file_key_regex_literal_folder("^[^/]+$"), None);
+        assert_eq!(
+            file_key_regex_literal_folder("^a/b?/.*$"),
+            Some("a/".into())
+        );
+        assert_eq!(file_key_regex_literal_folder("^a/.*|^.*$"), None);
+        assert!(!non_member_may_name_key("^.*$", "data/report.csv"));
+        assert!(non_member_may_name_key(
+            "^.*$",
+            "windmill_uploads/x/report.csv"
+        ));
+    }
+
+    #[test]
+    fn app_file_keys_are_plain_relative_paths() {
+        for ok in [
+            "a.csv",
+            "folder/sub/file name (1).PDF",
+            "windmill_uploads/1f0e/données.csv",
+            "a%20b.txt",
+            "..a/b..",
+        ] {
+            assert!(validate_app_file_key(ok).is_ok(), "{ok}");
+        }
+        assert!(validate_app_file_key("/uploads/a.csv").is_ok());
+        for bad in [
+            "", "/", "//a", "a//b", "a/", "./a", "a/../b", "a\\b", "a\nb", "a%2Fb", "a%5cb",
+        ] {
+            assert!(validate_app_file_key(bad).is_err(), "{bad:?}");
+        }
+        let ext = |e: &str| upload_extension(Some(e.to_string()));
+        assert_eq!(ext("csv").as_deref(), Some("csv"));
+        assert_eq!(ext("2 final").as_deref(), Some("2final"));
+        assert_eq!(ext("x/../y").as_deref(), Some("xy"));
+        assert_eq!(ext("(1)"), Some("1".to_string()));
+        assert_eq!(ext("()"), None);
+    }
+
+    #[test]
+    fn non_member_upload_headers() {
+        assert!(validate_non_member_upload_headers(Some("image/svg+xml"), None).is_ok());
+        assert!(validate_non_member_upload_headers(Some("text/csv; charset=utf-8"), None).is_ok());
+        assert!(validate_non_member_upload_headers(Some("not a type"), None).is_err());
+        for ok in ["inline", "attachment", r#"attachment; filename="a b.pdf""#] {
+            assert!(
+                validate_non_member_upload_headers(None, Some(ok)).is_ok(),
+                "{ok}"
+            );
+        }
+        for bad in [
+            "form-data",
+            r#"attachment; filename="a"b""#,
+            "attachment; filename=a.pdf",
+            r#"inline; filename*=UTF-8''x"#,
+            "attachment; filename=\"x.pdf\"\r",
+        ] {
+            assert!(
+                validate_non_member_upload_headers(None, Some(bad)).is_err(),
+                "{bad}"
+            );
         }
     }
 }

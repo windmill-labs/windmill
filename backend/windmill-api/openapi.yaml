@@ -18148,9 +18148,9 @@ paths:
                     type: string
                   delete_token:
                     type: string
+                    description: deletes the uploaded file; absent when the storage cannot be read to check it
                 required:
                   - file_key
-                  - delete_token
 
   /w/{workspace}/apps_u/delete_s3_file:
     delete:

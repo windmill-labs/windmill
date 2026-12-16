@@ -1867,8 +1867,16 @@ async fn process_notify_event(
             windmill_api::auth::invalidate_token_from_cache(payload);
         }
         "notify_workspace_auth_reset" => {
-            tracing::info!("Workspace id {payload} freed, dropping its cached identities");
+            tracing::info!("Workspace id {payload} freed, dropping its cached state");
             windmill_api::auth::invalidate_workspace_from_cache(payload);
+            // Kept for minutes or until changed: a workspace created under the id within that
+            // time would encrypt with the deleted one's key and send its events to its webhook.
+            windmill_common::variables::WORKSPACE_CRYPT_CACHE.remove(payload);
+            windmill_common::variables::CUSTOM_ENVS_CACHE.remove(payload);
+            windmill_api::webhook_util::invalidate_webhook_cache(payload);
+            windmill_common::roles::invalidate_workspace_roles_cache(payload);
+            windmill_common::assets::MACRO_REGISTRY_CACHE.remove(payload);
+            windmill_queue::asset_dispatch::ASSET_PRODUCER_WRITES_CACHE.remove(payload);
         }
         "notify_user_email_change" => {
             // `<workspace_id>:<username>`, or `*:<username>` from a `password` change, which
