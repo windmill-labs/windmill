@@ -269,6 +269,77 @@ pub fn check_flow_is_composition_only(value: &FlowValue) -> Result<ComposedFlowR
     Ok(refs)
 }
 
+/// Every runnable `value` names by path or by hash, at any depth: steps, subflows, loop and branch
+/// bodies, the preprocessor and failure modules, and AI agent tools. Unlike
+/// [`check_flow_is_composition_only`] it accepts any step, and collects only `runnables`,
+/// `hub_runnables` and `pinned_scripts`. A linked agent's tools are its resource's, checked when
+/// that is written.
+pub fn flow_named_runnables(value: &FlowValue) -> Result<ComposedFlowRefs, Error> {
+    let mut refs = ComposedFlowRefs::default();
+    for module in value
+        .modules
+        .iter()
+        .chain(value.preprocessor_module.as_deref())
+        .chain(value.failure_module.as_deref())
+    {
+        let value = module
+            .get_value()
+            .map_err(|e| Error::BadRequest(format!("Step {} could not be read: {e}", module.id)))?;
+        collect_named_runnables(&value, &mut refs)?;
+    }
+    refs.runnables.retain(|(_, path)| !path.is_empty());
+    Ok(refs)
+}
+
+fn collect_named_runnables(
+    value: &FlowModuleValue,
+    refs: &mut ComposedFlowRefs,
+) -> Result<(), Error> {
+    let modules = |modules: &[FlowModule], refs: &mut ComposedFlowRefs| -> Result<(), Error> {
+        for module in modules {
+            let value = module.get_value().map_err(|e| {
+                Error::BadRequest(format!("Step {} could not be read: {e}", module.id))
+            })?;
+            collect_named_runnables(&value, refs)?;
+        }
+        Ok(())
+    };
+    match value {
+        FlowModuleValue::Script { path, hash, .. } => {
+            push_runnable(refs, path, false)?;
+            if let Some(hash) = hash {
+                refs.pinned_scripts.push((path.clone(), *hash));
+            }
+        }
+        FlowModuleValue::Flow { path, .. } => push_runnable(refs, path, true)?,
+        FlowModuleValue::ForloopFlow { modules: m, .. }
+        | FlowModuleValue::WhileloopFlow { modules: m, .. } => modules(m, refs)?,
+        FlowModuleValue::BranchOne { branches, default, .. } => {
+            modules(default, refs)?;
+            for branch in branches {
+                modules(&branch.modules, refs)?;
+            }
+        }
+        FlowModuleValue::BranchAll { branches, .. } => {
+            for branch in branches {
+                modules(&branch.modules, refs)?;
+            }
+        }
+        FlowModuleValue::AIAgent { tools, .. } => {
+            for tool in tools {
+                if let ToolValue::FlowModule(value) = &tool.value {
+                    collect_named_runnables(value, refs)?;
+                }
+            }
+        }
+        FlowModuleValue::RawScript { .. }
+        | FlowModuleValue::FlowScript { .. }
+        | FlowModuleValue::Identity
+        | FlowModuleValue::AIDecision { .. } => {}
+    }
+    Ok(())
+}
+
 /// What [`check_flow_is_composition_only`] collects for the caller to authorize.
 #[derive(Default)]
 pub struct ComposedFlowRefs {

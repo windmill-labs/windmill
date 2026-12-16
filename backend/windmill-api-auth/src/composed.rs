@@ -187,10 +187,89 @@ pub async fn authorize_composed_flow(
         .sort_by_key(|(path, hash)| (path.clone(), hash.0));
     refs.pinned_scripts
         .dedup_by_key(|(path, hash)| (path.clone(), hash.0));
-    // The worker resolves a step's path with the root DB handle and runs it as that runnable's
-    // `on_behalf_of`, so composing an unreadable path would run code the builder cannot see. RLS
-    // on this transaction is the check.
-    for (is_flow, path) in &refs.runnables {
+    require_runnables_readable(tx, w_id, &refs.runnables, &refs.pinned_scripts).await
+}
+
+/// What any author of a flow, or a preview of one, must pass for the runnables it names that `old`,
+/// the value it replaces, did not: the worker starts a step's runnable without asking who runs the
+/// flow, so naming one is held to reading it, as `jobs/run` is. A path kept from `old` is not
+/// checked again, so a flow stays editable by someone who cannot read every step of it.
+pub async fn authorize_named_runnables(
+    value: &FlowValue,
+    old: Option<&FlowValue>,
+    authed: &ApiAuthed,
+    user_db: &windmill_common::db::UserDB,
+    w_id: &str,
+) -> error::Result<()> {
+    let Some(refs) = newly_named(value, old, authed)? else {
+        return Ok(());
+    };
+    let mut tx = user_db.clone().begin(authed).await?;
+    require_runnables_readable(&mut tx, w_id, &refs.runnables, &refs.pinned_scripts).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The runnables `value` names that `old` does not, or `None` when there is nothing to check.
+fn newly_named(
+    value: &FlowValue,
+    old: Option<&FlowValue>,
+    authed: &ApiAuthed,
+) -> error::Result<Option<windmill_common::flows::ComposedFlowRefs>> {
+    if authed.is_admin {
+        return Ok(None);
+    }
+    let mut refs = windmill_common::flows::flow_named_runnables(value)?;
+    if let Some(old) = old.and_then(|o| windmill_common::flows::flow_named_runnables(o).ok()) {
+        refs.runnables.retain(|r| !old.runnables.contains(r));
+        refs.pinned_scripts
+            .retain(|p| !old.pinned_scripts.contains(p));
+    }
+    if refs.runnables.is_empty() && refs.pinned_scripts.is_empty() {
+        return Ok(None);
+    }
+    refs.runnables.sort();
+    refs.runnables.dedup();
+    Ok(Some(refs))
+}
+
+/// [`authorize_named_runnables`] for the tools of an `ai_agent` value, on the write's own
+/// transaction, begun as the caller. `old` is the value it replaces.
+pub async fn authorize_agent_named_runnables(
+    value: &serde_json::Value,
+    old: Option<&serde_json::Value>,
+    authed: &ApiAuthed,
+    tx: &mut Transaction<'_, Postgres>,
+    w_id: &str,
+) -> error::Result<()> {
+    let Ok(flow) = agent_flow(value) else {
+        return Ok(());
+    };
+    let old = old.and_then(|o| agent_flow(o).ok());
+    let Some(refs) = newly_named(&flow, old.as_ref(), authed)? else {
+        return Ok(());
+    };
+    require_runnables_readable(tx, w_id, &refs.runnables, &refs.pinned_scripts)
+        .await
+        .map_err(|e| match e {
+            Error::PermissionDenied(msg) => Error::PermissionDenied(format!("Agent tool: {msg}")),
+            e => e,
+        })
+}
+
+/// Refuses a workspace runnable, or a version-pinned script, that the session of `tx` cannot read.
+/// `tx` must have been begun as the caller (`UserDB::begin`): its row-level security is the check.
+///
+/// The worker resolves a step's path with the root DB handle and runs it as that runnable's
+/// `on_behalf_of`, so naming an unreadable path would run code the caller cannot see, as someone
+/// else.
+pub async fn require_runnables_readable(
+    tx: &mut Transaction<'_, Postgres>,
+    w_id: &str,
+    runnables: &[(bool, String)],
+    pinned_scripts: &[(String, windmill_common::scripts::ScriptHash)],
+) -> error::Result<()> {
+    for (is_flow, path) in runnables {
         let readable = if *is_flow {
             sqlx::query_scalar!(
                 "SELECT EXISTS(SELECT 1 FROM flow WHERE workspace_id = $1 AND path = $2)",
@@ -216,7 +295,7 @@ pub async fn authorize_composed_flow(
     }
     // A pinned step is dispatched by its hash alone, ignoring the path beside it, so a readable
     // path paired with another script's hash would still run that other script.
-    for (path, hash) in &refs.pinned_scripts {
+    for (path, hash) in pinned_scripts {
         let exists = sqlx::query_scalar!(
             "SELECT EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND path = $2 AND hash = $3)",
             w_id,

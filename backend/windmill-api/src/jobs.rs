@@ -11668,6 +11668,51 @@ async fn add_batch_jobs(
     Ok(Json(uuids))
 }
 
+/// A previewed flow is held to what its caller could deploy at its path: the runnables it names
+/// that the flow deployed there does not are checked as on save, and the deployed flow counts only
+/// when the caller may write it.
+async fn authorize_preview_named_runnables(
+    value: &windmill_common::flows::FlowValue,
+    path: Option<&str>,
+    authed: &ApiAuthed,
+    db: &DB,
+    user_db: &UserDB,
+    w_id: &str,
+) -> error::Result<()> {
+    if authed.is_admin {
+        return Ok(());
+    }
+    let refs = windmill_common::flows::flow_named_runnables(value)?;
+    if refs.runnables.is_empty() && refs.pinned_scripts.is_empty() {
+        return Ok(());
+    }
+    let old = match path.filter(|p| !p.is_empty()) {
+        Some(path)
+            if crate::drafts::require_can_write_path(
+                authed,
+                db,
+                user_db,
+                w_id,
+                windmill_common::user_drafts::UserDraftItemKind::Flow,
+                path,
+            )
+            .await
+            .is_ok() =>
+        {
+            windmill_api_flows::flows::deployed_flow_value(db, w_id, path).await?
+        }
+        _ => None,
+    };
+    windmill_api_auth::composed::authorize_named_runnables(
+        value,
+        old.as_ref(),
+        authed,
+        user_db,
+        w_id,
+    )
+    .await
+}
+
 async fn run_preview_flow_job(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
@@ -11719,6 +11764,31 @@ pub(crate) async fn push_preview_flow_job(
             &w_id,
         )
         .await?;
+    } else {
+        authorize_preview_named_runnables(
+            &raw_flow.value,
+            raw_flow.path.as_deref(),
+            &authed,
+            &db,
+            &user_db,
+            &w_id,
+        )
+        .await?;
+        for (path, value) in test_subflows.iter().flatten() {
+            if let Ok(value) =
+                serde_json::from_value::<windmill_common::flows::FlowValue>(value.clone())
+            {
+                authorize_preview_named_runnables(
+                    &value,
+                    Some(path),
+                    &authed,
+                    &db,
+                    &user_db,
+                    &w_id,
+                )
+                .await?;
+            }
+        }
     }
     // Restarting copies the source runs' step results into the new run, and the queue resolves
     // them with the service pool, so every run the request names must be readable as the caller.

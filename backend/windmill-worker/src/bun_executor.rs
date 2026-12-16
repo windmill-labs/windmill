@@ -4200,7 +4200,32 @@ pub async fn handle_wac_v2_output(
                 windmill_common::jobs::sanitize_untrusted_args(&mut args);
                 args
             };
-            let mut children: Vec<ResolvedChild> = Vec::with_capacity(num_steps);
+            // The workflow's own identity, with its extra scopes: a task's runnable is chosen by the
+            // workflow's code, so starting it is held to what this identity may start, and a task
+            // running as this identity inherits the same limits.
+            let starter: windmill_common::db::Authed =
+                match windmill_common::auth::get_job_perms(db, &job.id, &job.workspace_id).await? {
+                    Some(perms) => perms.into(),
+                    None => {
+                        windmill_common::auth::fetch_authed_from_permissioned_as(
+                            &job.permissioned_as,
+                            &job.permissioned_as_email,
+                            &job.workspace_id,
+                            db,
+                        )
+                        .await?
+                    }
+                };
+            let not_readable = |runnable: &RunnableRef, e: error::Error| match e {
+                error::Error::NotFound(_) => windmill_common::runnable_access::not_readable(
+                    runnable,
+                    &job.permissioned_as_email,
+                ),
+                e => e,
+            };
+            let mut resolved = Vec::with_capacity(num_steps);
+            let mut targets = vec![];
+            let mut target_steps = vec![];
             for step in &steps {
                 let (runnable, on_behalf_of) = match step.dispatch_type.as_str() {
                     "script" if step.script.starts_with("./") => {
@@ -4217,12 +4242,22 @@ pub async fn handle_wac_v2_output(
                         let (payload, _, _, _, _, on_behalf_of) = script_path_to_payload(
                             &script,
                             RunOrigin::Deployed,
-                            None, // no authed db for background workers
+                            None, // checked below, as the workflow's identity
                             db.clone(),
                             &job.workspace_id,
                             Some(true), // skip preprocessor
                         )
-                        .await?;
+                        .await
+                        .map_err(|e| not_readable(&script, e))?;
+                        let hash = match &payload {
+                            JobPayload::ScriptHash { hash, .. } => Some(hash.0),
+                            _ => None,
+                        };
+                        targets.push(windmill_common::runnable_access::StartTarget {
+                            runnable: script,
+                            hash,
+                        });
+                        target_steps.push(step);
                         (ChildRunnable::Deployed(payload), on_behalf_of)
                     }
                     "flow" => {
@@ -4234,7 +4269,8 @@ pub async fn handle_wac_v2_output(
                             flow.path(),
                             true,
                         )
-                        .await?;
+                        .await
+                        .map_err(|e| not_readable(&flow, e))?;
                         let payload = JobPayload::Flow {
                             path: flow.path().to_string(),
                             dedicated_worker: flow_info.dedicated_worker,
@@ -4244,12 +4280,35 @@ pub async fn handle_wac_v2_output(
                             job_token_scopes: flow_info.job_token_scopes.clone(),
                         };
                         let on_behalf_of = flow_info.on_behalf_of(&job.workspace_id, db).await?;
+                        targets.push(windmill_common::runnable_access::StartTarget {
+                            runnable: flow,
+                            hash: None,
+                        });
+                        target_steps.push(step);
                         (ChildRunnable::Deployed(payload), on_behalf_of)
                     }
                     // "inline" — re-run parent with _executing_key
                     _ => (ChildRunnable::Parent, None),
                 };
+                resolved.push((runnable, on_behalf_of));
+            }
+            windmill_common::runnable_access::check_can_start(
+                db,
+                &job.workspace_id,
+                &starter,
+                job.job_token_scopes.as_deref(),
+                &targets,
+            )
+            .await
+            .map_err(|(i, e)| match (i.and_then(|i| target_steps.get(i)), e) {
+                (Some(step), error::Error::PermissionDenied(msg)) => {
+                    error::Error::PermissionDenied(format!("Task `{}`: {msg}", step.name))
+                }
+                (_, e) => e,
+            })?;
 
+            let mut children: Vec<ResolvedChild> = Vec::with_capacity(num_steps);
+            for (step, (runnable, on_behalf_of)) in steps.iter().zip(resolved) {
                 // The workflow received its own args resolved, so a reference in a task's
                 // args was produced by its code, and the task would resolve it as the
                 // workflow's identity.
@@ -4291,8 +4350,12 @@ pub async fn handle_wac_v2_output(
                     .as_deref()
                     .filter(|t| !t.is_empty() && *t != job.tag.as_str())
                 {
-                    let is_super_admin =
-                        windmill_common::auth::is_super_admin_email(db, &email).await?;
+                    // The workflow's identity picks the tag, whichever identity the task runs as.
+                    let is_super_admin = windmill_common::auth::is_super_admin_email(
+                        db,
+                        &job.permissioned_as_email,
+                    )
+                    .await?;
                     let step_args =
                         (!matches!(runnable, ChildRunnable::Parent)).then(|| own_args(step));
                     let args =
@@ -4447,10 +4510,30 @@ pub async fn handle_wac_v2_output(
                             _ => {}
                         }
                     }
-                    if step.concurrent_limit.is_some()
+                    let sets_concurrency = step.concurrent_limit.is_some()
                         || step.concurrency_key.is_some()
-                        || step.concurrency_time_window_s.is_some()
-                    {
+                        || step.concurrency_time_window_s.is_some();
+                    // A deployed script's own concurrency limit is its author's: a task may set
+                    // one only on a script that has none, so it never moves a job out of the limit.
+                    let target_limited = matches!(
+                        &job_payload,
+                        JobPayload::ScriptHash { concurrency_settings, .. }
+                            if concurrency_settings.concurrent_limit.is_some()
+                    );
+                    if sets_concurrency && target_limited {
+                        append_logs(
+                            &job.id,
+                            &job.workspace_id,
+                            format!(
+                                "\nTask `{}`: {} has a concurrency limit of its own, so the \
+                                 task's concurrency options are not applied.\n",
+                                step.name, step.script
+                            ),
+                            conn,
+                        )
+                        .await;
+                    }
+                    if sets_concurrency && !target_limited {
                         match &mut job_payload {
                             JobPayload::ScriptHash { concurrency_settings: ref mut cs, .. }
                             | JobPayload::FlowScript { concurrency_settings: ref mut cs, .. } => {
@@ -4510,7 +4593,8 @@ pub async fn handle_wac_v2_output(
                         } else {
                             windmill_common::queue::passed_on_priority(job.priority)
                         }),
-                        None,  // authed
+                        // `push` keeps it only for a task running as the workflow's identity.
+                        Some(&starter),
                         false, // running
                         job.permissioned_as_end_user_email.clone(),
                         None, // trigger

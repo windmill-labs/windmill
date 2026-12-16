@@ -595,6 +595,7 @@ async fn list_paths_linking_agent(
     ))
 }
 
+/// `replaced` is the path of the flow this write replaces, if any.
 async fn validate_flow(
     new_flow: &NewFlow,
     flows_level: AuthorLevel,
@@ -602,6 +603,7 @@ async fn validate_flow(
     db: &DB,
     user_db: &UserDB,
     w_id: &str,
+    replaced: Option<&str>,
 ) -> error::Result<()> {
     #[cfg(not(feature = "enterprise"))]
     if new_flow.ws_error_handler_muted.is_some_and(|val| val) {
@@ -630,9 +632,40 @@ async fn validate_flow(
             w_id,
         )
         .await?;
+    } else if let Ok(value) = &value {
+        let old = match replaced {
+            Some(path) => deployed_flow_value(db, w_id, path).await?,
+            None => None,
+        };
+        windmill_api_auth::composed::authorize_named_runnables(
+            value,
+            old.as_ref(),
+            authed,
+            user_db,
+            w_id,
+        )
+        .await?;
     }
 
     return Ok(());
+}
+
+/// The value of the latest version of the flow at `path`, if it exists and parses.
+pub async fn deployed_flow_value(
+    db: &DB,
+    w_id: &str,
+    path: &str,
+) -> error::Result<Option<FlowValue>> {
+    let value = sqlx::query_scalar::<_, sqlx::types::Json<Box<serde_json::value::RawValue>>>(
+        "SELECT flow_version.value FROM flow
+         JOIN flow_version ON flow_version.id = flow.versions[array_upper(flow.versions, 1)]
+         WHERE flow.workspace_id = $1 AND flow.path = $2",
+    )
+    .bind(w_id)
+    .bind(path)
+    .fetch_optional(db)
+    .await?;
+    Ok(value.and_then(|v| serde_json::from_str(v.0.get()).ok()))
 }
 
 /// What an operator with builder rights must pass to store a flow, deployed or as a draft: a
@@ -742,7 +775,7 @@ async fn create_flow(
         return Err(Error::PermissionDenied(msg));
     }
 
-    validate_flow(&nf, flows_level, &authed, &db, &user_db, &w_id).await?;
+    validate_flow(&nf, flows_level, &authed, &db, &user_db, &w_id, None).await?;
     if *CLOUD_HOSTED {
         let nb_flows =
             sqlx::query_scalar!("SELECT COUNT(*) FROM flow WHERE workspace_id = $1", &w_id)
@@ -1376,7 +1409,16 @@ async fn update_flow(
         return Err(Error::PermissionDenied(msg));
     }
 
-    validate_flow(&nf, flows_level, &authed, &db, &user_db, &w_id).await?;
+    validate_flow(
+        &nf,
+        flows_level,
+        &authed,
+        &db,
+        &user_db,
+        &w_id,
+        Some(flow_path),
+    )
+    .await?;
 
     let authed = maybe_refresh_folders(&flow_path, &w_id, authed, &db).await;
     // Before `tx` opens, for the reason given in `create_flow`.

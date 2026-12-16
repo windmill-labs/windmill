@@ -18,7 +18,10 @@ use sqlx::{Postgres, Transaction};
 use std::str::FromStr;
 use windmill_api_auth::{
     build_scope_path_predicate, check_run_scopes, check_scopes,
-    composed::{check_builder_can_name_hub, check_new_hub_paths, resolve_hub_naming},
+    composed::{
+        check_builder_can_name_hub, check_new_hub_paths, require_runnables_readable,
+        resolve_hub_naming,
+    },
     maybe_refresh_folders, require_super_admin, ApiAuthed,
 };
 use windmill_audit::audit_oss::audit_log;
@@ -289,6 +292,33 @@ fn handler_runnables(handlers: [Option<&str>; 3]) -> Vec<RunnableRef> {
         .collect()
 }
 
+/// A handler runs as its own runnable's identity, whoever saves the schedule, so naming one is
+/// held to reading it, as `jobs/run` is. A handler kept from `old` is not checked again.
+async fn require_handlers_readable(
+    tx: &mut Transaction<'_, Postgres>,
+    authed: &ApiAuthed,
+    w_id: &str,
+    new: &[RunnableRef],
+    old: &[RunnableRef],
+) -> Result<()> {
+    if authed.is_admin {
+        return Ok(());
+    }
+    let named: Vec<(bool, String)> = new
+        .iter()
+        .filter(|r| !r.path().starts_with("hub/") && !old.contains(r))
+        .map(|r| (r.is_flow(), r.path().to_string()))
+        .collect();
+    require_runnables_readable(tx, w_id, &named, &[])
+        .await
+        .map_err(|e| match e {
+            Error::PermissionDenied(msg) => {
+                Error::PermissionDenied(format!("Schedule handler: {msg}"))
+            }
+            e => e,
+        })
+}
+
 async fn create_schedule(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
@@ -404,6 +434,18 @@ async fn create_schedule(
 
     let mut tx: Transaction<'_, Postgres> = user_db.begin(&authed).await?;
 
+    require_handlers_readable(
+        &mut tx,
+        &authed,
+        &w_id,
+        &handler_runnables([
+            ns.on_failure.as_deref(),
+            ns.on_recovery.as_deref(),
+            ns.on_success.as_deref(),
+        ]),
+        &[],
+    )
+    .await?;
     check_path_conflict(&mut tx, &w_id, &ns.path).await?;
     check_flow_conflict(&mut tx, &w_id, &ns.path, ns.is_flow, &ns.script_path).await?;
 
@@ -664,14 +706,12 @@ async fn edit_schedule(
     }
 
     let before = trigger_history::snapshot_row(&mut *tx, "schedule", &w_id, path).await?;
-    check_new_hub_paths(
-        &hub,
-        &new_handlers,
-        &handler_runnables(
-            ["on_failure", "on_recovery", "on_success"]
-                .map(|f| before.as_ref().and_then(|b| b.get(f)?.as_str())),
-        ),
-    )?;
+    let old_handlers = handler_runnables(
+        ["on_failure", "on_recovery", "on_success"]
+            .map(|f| before.as_ref().and_then(|b| b.get(f)?.as_str())),
+    );
+    check_new_hub_paths(&hub, &new_handlers, &old_handlers)?;
+    require_handlers_readable(&mut tx, &authed, &w_id, &new_handlers, &old_handlers).await?;
     // The edit sets the stored target's args, so its run scope is checked as on create.
     let target = before.as_ref().and_then(|b| {
         RunnableRef::from_path(
