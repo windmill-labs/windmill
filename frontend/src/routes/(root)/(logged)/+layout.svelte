@@ -1029,11 +1029,13 @@
 		$defaultScripts = await WorkspaceService.getDefaultScripts({ workspace })
 	}
 	let timeout: number | undefined
+	let retryDelay = 5000
 	async function onUserStore(u: UserExt | undefined) {
-		if (u && timeout) {
+		if (u) {
 			clearTimeout(timeout)
 			timeout = undefined
-		} else if (!u) {
+			retryDelay = 5000
+		} else if (!timeout) {
 			timeout = setTimeout(async () => {
 				const ws = $workspaceStore
 				if (!$userStore && ws) {
@@ -1045,7 +1047,14 @@
 						$userStore = user
 					}
 				}
-			}, 5000)
+				timeout = undefined
+				// A failed lookup leaves no user, and the periodic refresh only runs for a
+				// loaded one: keep retrying with backoff so a transient outage recovers.
+				if (!$userStore) {
+					retryDelay = Math.min(retryDelay * 2, 60000)
+					onUserStore(undefined)
+				}
+			}, retryDelay)
 		}
 	}
 
