@@ -212,7 +212,12 @@ async fn read_pdf_pages(
     download: &str,
     out: &mut Map<String, Value>,
 ) -> Result<(), String> {
-    let pages = pdf::parse_pages(opt_str_arg(args, "pages"))?;
+    // A model asking for one page often sends it as a number.
+    let pages = match args.get("pages") {
+        Some(Value::Number(page)) => Some(page.to_string()),
+        _ => opt_str_arg(args, "pages").map(str::to_string),
+    };
+    let pages = pdf::parse_pages(pages.as_deref())?;
     let budget = room(out).saturating_sub(PDF_FIELDS_ROOM);
     let read = pdf::read_pdf(ctx, download, pages, budget, ctx.reads_documents()).await;
     let usage = match read {

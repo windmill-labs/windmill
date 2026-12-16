@@ -47,7 +47,7 @@ const readS3FileSchema = z.object({
 	s3: s3KeyArg,
 	storage: storageArg,
 	pages: z
-		.string()
+		.union([z.string(), z.number().int().min(1)])
 		.optional()
 		.describe(
 			'PDF only: the pages to read, such as `"3"`, `"3-7"` or `"8-"`; at most 20 per call. Defaults to the first pages.'

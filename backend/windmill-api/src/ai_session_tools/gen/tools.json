@@ -2805,7 +2805,16 @@
 				},
 				"pages": {
 					"description": "PDF only: the pages to read, such as `\"3\"`, `\"3-7\"` or `\"8-\"`; at most 20 per call. Defaults to the first pages.",
-					"type": "string"
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 9007199254740991
+						}
+					]
 				},
 				"open_in_preview": {
 					"description": "Also open the file in the side panel next to the chat. Only when the user asks to open or display the file itself: reading it to answer a question about it does not. Only Windmill's own chat has that panel; elsewhere the result's `link` opens the file.",
