@@ -267,8 +267,29 @@ lazy_static::lazy_static! {
         .unwrap_or(10);
 }
 
+/// Keeps the parse helper pool's map of workspace to paying account current, so that the
+/// workspaces one account owns share one part of the pool. A workspace with a billing customer
+/// is charged to it, any other to its owner.
+async fn refresh_parse_payers(db: windmill_common::DB) {
+    loop {
+        let rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT w.id, COALESCE('customer:' || ws.customer_id, 'owner:' || w.owner)
+             FROM workspace w LEFT JOIN workspace_settings ws ON ws.workspace_id = w.id
+             WHERE NOT w.deleted",
+        )
+        .fetch_all(&db)
+        .await;
+        match rows {
+            Ok(rows) => windmill_parse_helper::set_workspace_payers(rows.into_iter().collect()),
+            Err(e) => tracing::warn!("cannot read the accounts of workspaces: {e}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
+}
+
 pub fn main() -> anyhow::Result<()> {
     // A parse helper serves parse requests on stdin and exits, before any of the set-up below.
+    windmill_jseval::register_helper_ops();
     windmill_parse_helper::run_as_helper_if_requested();
 
     // On Windows with enterprise feature, check if running as a service
@@ -843,6 +864,11 @@ async fn windmill_main() -> anyhow::Result<()> {
     match windmill_parse_helper::enable_current_exe() {
         Ok(()) => windmill_parse_helper::warm(1),
         Err(e) => tracing::warn!("parsing in this process, cannot locate its binary: {e}"),
+    }
+    if *windmill_common::worker::CLOUD_HOSTED {
+        if let Some(db) = conn.as_sql() {
+            tokio::spawn(refresh_parse_payers(db.clone()));
+        }
     }
 
     let is_agent = mode == Mode::Agent;

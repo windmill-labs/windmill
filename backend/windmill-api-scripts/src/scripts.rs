@@ -2724,14 +2724,18 @@ async fn create_script_internal<'c>(
     // so the catalog always describes the deployed state. Runs for every language,
     // not just DuckDB: a script that drops its declarations (or changes language,
     // or is replaced at the same path) must clear its old rows.
-    windmill_common::data_metrics::sync_metric_catalog(
+    for w in windmill_common::data_metrics::sync_metric_catalog(
         &mut *tx,
         &w_id,
         &ns.path,
         old_path,
         &ns.content,
     )
-    .await?;
+    .await?
+    {
+        tracing::warn!(workspace_id = %w_id, script_path = %ns.path, "{w}");
+        ci_test_warnings.push(w);
+    }
 
     if ns.language == ScriptLang::DuckDb {
         // Record this script's macro-call edges for the asset graph (the

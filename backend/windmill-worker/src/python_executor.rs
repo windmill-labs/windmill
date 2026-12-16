@@ -122,6 +122,9 @@ const RELATIVE_PYTHON_LOADER: &str = include_str!("../loader.py");
 /// envs so the protocol is not the user's to opt out of.
 pub const PYTHON_UTF8_ENVS: [(&str, &str); 1] = [("PYTHONUTF8", "1")];
 
+/// Output of one package install kept for its error message, per stream.
+const INSTALL_OUTPUT_KEPT_BYTES: usize = 1024 * 1024;
+
 /// Render loader.py with the TEMP_SCRIPT_REFS placeholder substituted by a
 /// Python dict literal. Preview jobs pass a path -> temp-hash map so relative
 /// imports resolve from not-yet-deployed local content; deployed runs pass
@@ -1679,6 +1682,9 @@ def forget_unresolved_imports():
         if getattr(parent, name, None) is mod:
             delattr(parent, name)
 
+# Results are told from the job's own output by a marker the worker sends first.
+_wm_res = 'wm_res'
+
 sys.stdout.write('start\n')
 sys.stdout.flush()
 
@@ -1686,6 +1692,10 @@ for line in sys.stdin:
     line = line.strip()
     if line == 'end':
         break
+
+    if line.startswith('marker:'):
+        _wm_res = line[len('marker:'):]
+        continue
 
     if line.startswith('env:'):
         os.environ.update(json.loads(line[len('env:'):]))
@@ -1706,31 +1716,31 @@ for line in sys.stdin:
             entry = scripts.get(script_path)
             if not entry:
                 err_json = json.dumps({{ "message": "Script not found: " + script_path, "name": "Error" }}, separators=(',', ':'), default=str).replace('\n', '')
-                sys.stdout.write("wm_res[error]:" + err_json + "\n")
+                sys.stdout.write(_wm_res + "[error]:" + err_json + "\n")
                 sys.stdout.flush()
                 continue
 
             mod = entry['mod']
             if not hasattr(mod, 'preprocessor') or not callable(mod.preprocessor):
                 err_json = json.dumps({{"message": "preprocessor function is missing", "name": "Error"}}, separators=(',', ':'), default=str).replace('\n', '')
-                sys.stdout.write("wm_res[error]:" + err_json + "\n")
+                sys.stdout.write(_wm_res + "[error]:" + err_json + "\n")
                 sys.stdout.flush()
                 continue
             kwargs = json.loads(args_json, strict=False)
             pre_args = entry['pre_transform'](kwargs)
             preprocessed = _await(mod.preprocessor(**pre_args))
             preprocessed_json = json.dumps(preprocessed, separators=(',', ':'), default=str).replace('\n', '')
-            sys.stdout.write("wm_res[preprocessed_args]:" + preprocessed_json + "\n")
+            sys.stdout.write(_wm_res + "[preprocessed_args]:" + preprocessed_json + "\n")
             main_args = entry['transform'](preprocessed if preprocessed else {{}})
             res = _await(mod.main(**main_args))
             typ = type(res)
             res_json = res_to_json(res, typ)
-            sys.stdout.write("wm_res[success]:" + res_json + "\n")
+            sys.stdout.write(_wm_res + "[success]:" + res_json + "\n")
         except BaseException as e:
             exc_type, exc_value, exc_traceback = sys.exc_info()
             tb = traceback.format_tb(exc_traceback)
             err_json = error_json(e, tb)
-            sys.stdout.write("wm_res[error]:" + err_json + "\n")
+            sys.stdout.write(_wm_res + "[error]:" + err_json + "\n")
         sys.stdout.flush()
         continue
 
@@ -1741,24 +1751,24 @@ for line in sys.stdin:
             mod = entry['mod']
             if not hasattr(mod, 'preprocessor') or not callable(mod.preprocessor):
                 err_json = json.dumps({{"message": "preprocessor function is missing", "name": "Error"}}, separators=(',', ':'), default=str).replace('\n', '')
-                sys.stdout.write("wm_res[error]:" + err_json + "\n")
+                sys.stdout.write(_wm_res + "[error]:" + err_json + "\n")
                 sys.stdout.flush()
                 continue
             kwargs = json.loads(args_json, strict=False)
             pre_args = entry['pre_transform'](kwargs)
             preprocessed = _await(mod.preprocessor(**pre_args))
             preprocessed_json = json.dumps(preprocessed, separators=(',', ':'), default=str).replace('\n', '')
-            sys.stdout.write("wm_res[preprocessed_args]:" + preprocessed_json + "\n")
+            sys.stdout.write(_wm_res + "[preprocessed_args]:" + preprocessed_json + "\n")
             main_args = entry['transform'](preprocessed if preprocessed else {{}})
             res = _await(mod.main(**main_args))
             typ = type(res)
             res_json = res_to_json(res, typ)
-            sys.stdout.write("wm_res[success]:" + res_json + "\n")
+            sys.stdout.write(_wm_res + "[success]:" + res_json + "\n")
         except BaseException as e:
             exc_type, exc_value, exc_traceback = sys.exc_info()
             tb = traceback.format_tb(exc_traceback)
             err_json = error_json(e, tb)
-            sys.stdout.write("wm_res[error]:" + err_json + "\n")
+            sys.stdout.write(_wm_res + "[error]:" + err_json + "\n")
         sys.stdout.flush()
         continue
 
@@ -1771,12 +1781,12 @@ for line in sys.stdin:
             res = _await(entry['mod'].main(**args))
             typ = type(res)
             res_json = res_to_json(res, typ)
-            sys.stdout.write("wm_res[success]:" + res_json + "\n")
+            sys.stdout.write(_wm_res + "[success]:" + res_json + "\n")
         except BaseException as e:
             exc_type, exc_value, exc_traceback = sys.exc_info()
             tb = traceback.format_tb(exc_traceback)
             err_json = error_json(e, tb)
-            sys.stdout.write("wm_res[error]:" + err_json + "\n")
+            sys.stdout.write(_wm_res + "[error]:" + err_json + "\n")
         sys.stdout.flush()
         continue
 
@@ -1790,7 +1800,7 @@ for line in sys.stdin:
             entry = scripts.get(script_path)
             if not entry:
                 err_json = json.dumps({{ "message": "Script not found: " + script_path, "name": "Error" }}, separators=(',', ':'), default=str).replace('\n', '')
-                sys.stdout.write("wm_res[error]:" + err_json + "\n")
+                sys.stdout.write(_wm_res + "[error]:" + err_json + "\n")
                 sys.stdout.flush()
                 continue
 
@@ -1799,12 +1809,12 @@ for line in sys.stdin:
             res = _await(entry['mod'].main(**args))
             typ = type(res)
             res_json = res_to_json(res, typ)
-            sys.stdout.write("wm_res[success]:" + res_json + "\n")
+            sys.stdout.write(_wm_res + "[success]:" + res_json + "\n")
         except BaseException as e:
             exc_type, exc_value, exc_traceback = sys.exc_info()
             tb = traceback.format_tb(exc_traceback)
             err_json = error_json(e, tb)
-            sys.stdout.write("wm_res[error]:" + err_json + "\n")
+            sys.stdout.write(_wm_res + "[error]:" + err_json + "\n")
         sys.stdout.flush()
         continue
 
@@ -3464,8 +3474,7 @@ pub async fn handle_python_reqs(
                 }
             };
 
-            let (mut stderr_buf, mut stdout_buf) = Default::default();
-            let (mut stderr_pipe, mut stdout_pipe) = (
+            let (stderr_pipe, stdout_pipe) = (
                 uv_install_proccess
                     .stderr()
                     .take()
@@ -3475,9 +3484,11 @@ pub async fn handle_python_reqs(
                     .take()
                     .ok_or(anyhow!("Cannot take stdout from uv_install_proccess"))?
             );
+            // Only shown when the install fails; a package build that prints without end
+            // must not grow the worker.
             let (stderr_future, stdout_future) = (
-                stderr_pipe.read_to_string(&mut stderr_buf),
-                stdout_pipe.read_to_string(&mut stdout_buf)
+                crate::handle_child::read_capped_to_string(stderr_pipe, INSTALL_OUTPUT_KEPT_BYTES),
+                crate::handle_child::read_capped_to_string(stdout_pipe, INSTALL_OUTPUT_KEPT_BYTES),
             );
 
             if let Some(pid) = pids.lock().await.get_mut(i) {
@@ -3514,11 +3525,13 @@ pub async fn handle_python_reqs(
                     pids.lock().await.get_mut(i).and_then(|e| e.take());
                     return Err(Error::from(anyhow::anyhow!("uv pip install was canceled")));
                 },
-                (_, _, exitstatus) = async {
+                (stderr_buf, stdout_buf, exitstatus) = async {
                     // See tokio::process::Child::wait_with_output() for more context
                     // Sometimes uv_install_proccess.wait() is not exiting if stderr is not awaited first
                     (stderr_future.await, stdout_future.await, Box::into_pin(uv_install_proccess.wait()).await)
-                } => match exitstatus {
+                } => {
+                let (stderr_buf, stdout_buf) = (stderr_buf.unwrap_or_default(), stdout_buf.unwrap_or_default());
+                match exitstatus {
                     Ok(status) => if !status.success() {
                         #[cfg(unix)]
                         let code = status.signal();
@@ -3553,6 +3566,7 @@ pub async fn handle_python_reqs(
                         pids.lock().await.get_mut(i).and_then(|e| e.take());
                         return Err(Error::from(e));
                     }
+                }
                 }
             };
 

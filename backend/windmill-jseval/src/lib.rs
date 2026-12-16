@@ -298,10 +298,96 @@ use windmill_common::utils::unsafe_raw;
 
 #[cfg(feature = "quickjs")]
 
-/// Shared state for async operations within QuickJS
+/// Where an expression's `variable()`, `resource()`, `results.<step>` and `flow_user_state()`
+/// get their values: the job's client, or, in a helper process, the process that sent the
+/// expression, which answers with its client.
+#[cfg(feature = "quickjs")]
 #[derive(Clone)]
-struct AsyncOpState {
-    client: AuthedClient,
+enum Host {
+    Client { client: AuthedClient, by_id: Option<IdContext> },
+    Parent,
+}
+
+#[cfg(feature = "quickjs")]
+impl Host {
+    async fn call(&self, kind: &str, arg: String) -> String {
+        match self {
+            Host::Client { client, by_id } => host_answer(client, by_id.as_ref(), kind, &arg).await,
+            Host::Parent => windmill_parse_helper::host_call(kind, &arg),
+        }
+    }
+}
+
+#[cfg(feature = "quickjs")]
+const HOST_ERR_PREFIX: &str = "\x00__WINDMILL_ERR__\x00";
+
+/// The value of one host call, JSON text (a plain string for `variable`), or
+/// [`HOST_ERR_PREFIX`] and the error.
+#[cfg(feature = "quickjs")]
+async fn host_answer(
+    client: &AuthedClient,
+    by_id: Option<&IdContext>,
+    kind: &str,
+    arg: &str,
+) -> String {
+    let json = |r: anyhow::Result<serde_json::Value>| match r {
+        Ok(value) => serde_json::to_string(&value).unwrap_or_else(|_| "null".to_string()),
+        Err(e) => format!("{HOST_ERR_PREFIX}{e}"),
+    };
+    match (kind, by_id) {
+        ("variable", _) => match client.get_variable_value(arg).await {
+            Ok(value) => value,
+            Err(e) => format!("{HOST_ERR_PREFIX}{e}"),
+        },
+        ("resource", _) => json(
+            client
+                .get_resource_value_interpolated::<serde_json::Value>(arg, None)
+                .await
+                .map_err(anyhow::Error::from),
+        ),
+        ("result", Some(by_id)) => {
+            let step_id = arg;
+            let result: Result<serde_json::Value, String> = match by_id.steps_results.get(step_id)
+            {
+                Some(JobResult::SingleJob(job_id)) => client
+                    .get_completed_job_result::<serde_json::Value>(&job_id.to_string(), None)
+                    .await
+                    .map_err(|e| format!("Failed to fetch result for step '{step_id}': {e}")),
+                Some(JobResult::ListJob(job_ids)) => {
+                    let futs = job_ids.iter().map(|job_id| {
+                        let job_id = job_id.to_string();
+                        async move {
+                            client
+                                .get_completed_job_result::<serde_json::Value>(&job_id, None)
+                                .await
+                        }
+                    });
+                    let results: Vec<_> = futures::future::join_all(futs).await;
+                    let collected: Result<Vec<_>, _> = results.into_iter().collect();
+                    collected.map(serde_json::Value::Array).map_err(|e| {
+                        format!("Failed to fetch results for step '{step_id}': {e}")
+                    })
+                }
+                None => Ok(client
+                    .get_result_by_id::<serde_json::Value>(
+                        &by_id.flow_job.to_string(),
+                        step_id,
+                        None,
+                    )
+                    .await
+                    .ok()
+                    .unwrap_or(serde_json::Value::Null)),
+            };
+            json(result.map_err(anyhow::Error::msg))
+        }
+        ("flow_user_state", Some(by_id)) => json(
+            client
+                .get_flow_user_state(&by_id.root_flow_job.to_string(), arg)
+                .await
+                .map_err(anyhow::Error::from),
+        ),
+        (kind, _) => format!("{HOST_ERR_PREFIX}{kind} is not available here"),
+    }
 }
 
 #[cfg(feature = "quickjs")]
@@ -327,8 +413,11 @@ pub async fn eval_timeout_quickjs(
     .await
 }
 
-/// [`eval_timeout_quickjs`] with its own time limit. QuickJS is interrupted at the limit, so a
-/// script that never returns does not keep its blocking thread busy after the caller gave up.
+/// [`eval_timeout_quickjs`] with its own time limit. The expression runs in a parse helper
+/// process, which is killed at the limit: QuickJS checks its interrupt only between bytecode
+/// instructions, not inside a built-in that loops natively (`includes` over a huge `length`),
+/// so only a process boundary bounds every expression. Without helper processes it runs on a
+/// blocking thread here, interrupted at the limit where QuickJS can be.
 #[cfg(feature = "quickjs")]
 pub async fn eval_timeout_quickjs_within(
     timeout: std::time::Duration,
@@ -348,11 +437,13 @@ pub async fn eval_timeout_quickjs_within(
         transform_context
     );
 
-    // Clone data for the blocking task
-    let by_id_clone = by_id.cloned();
-    let flow_input_clone = flow_input.clone();
+    let host = authed_client.map(|client| Host::Client {
+        client: client.clone(),
+        by_id: by_id.cloned(),
+    });
+    let workspace = authed_client.map(|c| c.workspace.clone());
+    let previous_id = by_id.map(|b| b.previous_id.clone());
     let flow_env_clone = flow_env.cloned();
-    let authed_client_clone = authed_client.cloned();
 
     // Determine which context keys are actually used in the expression
     let p_ids = by_id.map(|x| {
@@ -389,52 +480,215 @@ pub async fn eval_timeout_quickjs_within(
         .filter(|(k, _)| context_keys.contains(k))
         .collect();
 
-    let expr_clone = expr.clone();
     let memory_limit = *QUICKJS_MEMORY_LIMIT_BYTES;
+    let flow_input_json = match (&flow_input, has_flow_input) {
+        (Some(fi), true) => Some(serde_json::to_string(fi.as_ref())?),
+        _ => None,
+    };
 
-    // Run the QuickJS evaluation with a timeout.
-    // Use the current runtime handle rather than creating an independent
-    // current-thread runtime so that HTTP connections opened by the global
-    // reqwest client (HTTP_CLIENT) are managed by the main runtime.
-    // Creating a child runtime caused connection-pool dispatch tasks to be
-    // dropped when the child runtime exited, poisoning pooled connections
-    // and producing spurious "DispatchGone" / "runtime dropped the dispatch
-    // task" errors on subsequent requests from the main runtime.
-    let handle = tokio::runtime::Handle::current();
-    let deadline = std::time::Instant::now() + timeout;
-    let evaluated = tokio::time::timeout(
-        timeout,
-        tokio::task::spawn_blocking(move || {
-            handle.block_on(async move {
-                eval_quickjs_inner(
-                    &expr_clone,
-                    filtered_context,
-                    flow_input_clone,
-                    flow_env_clone,
-                    authed_client_clone,
-                    by_id_clone,
-                    ctx,
-                    context_keys,
-                    memory_limit,
-                    Some(deadline),
-                )
-                .await
-            })
-        }),
-    )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "The expression evaluation `{expr}` took too long to execute (>{}ms)",
-            timeout.as_millis()
+    let evaluated = if windmill_parse_helper::is_isolated() {
+        let request = EvalRequest::Transform {
+            expr: expr.clone(),
+            context: filtered_context
+                .into_iter()
+                .map(|(k, v)| (k, v.as_ref().clone()))
+                .collect(),
+            flow_input: flow_input_json,
+            flow_env: flow_env_clone,
+            extra_ctx: ctx,
+            context_keys,
+            memory_limit,
+            has_host: host.is_some(),
+            previous_id,
+        };
+        eval_in_helper(workspace, timeout, &request, host).await
+    } else {
+        // Use the current runtime handle rather than creating an independent current-thread
+        // runtime, so that HTTP connections opened by the global reqwest client are managed
+        // by the main runtime: a child runtime drops their dispatch tasks when it exits.
+        let handle = tokio::runtime::Handle::current();
+        let deadline = std::time::Instant::now() + timeout;
+        let expr = expr.clone();
+        tokio::time::timeout(
+            timeout,
+            tokio::task::spawn_blocking(move || {
+                handle.block_on(async move {
+                    eval_quickjs_inner(
+                        &expr,
+                        filtered_context,
+                        flow_input_json,
+                        flow_env_clone,
+                        host,
+                        previous_id,
+                        ctx,
+                        context_keys,
+                        memory_limit,
+                        Some(deadline),
+                    )
+                    .await
+                })
+            }),
         )
-    })?;
-    evaluated?.map_err(
+        .await
+        .map_err(|_| time_limit(timeout))
+        .and_then(|r| r.map_err(anyhow::Error::from))
+        .and_then(|r| r)
+    };
+    evaluated.map_err(
         |e| match bracket_lookup_hint(&expr, flow_input.as_deref()) {
             Some(hint) => anyhow::anyhow!("{e}. {hint}"),
             None => e,
         },
     )
+}
+
+/// What a helper process evaluates: an expression and everything it reads, minus what it asks
+/// its caller for while it runs.
+#[cfg(feature = "quickjs")]
+#[derive(serde::Serialize, serde::Deserialize)]
+enum EvalRequest {
+    Transform {
+        expr: String,
+        context: HashMap<String, Box<RawValue>>,
+        flow_input: Option<String>,
+        flow_env: Option<HashMap<String, Box<RawValue>>>,
+        extra_ctx: Option<Vec<(String, String)>>,
+        context_keys: Vec<String>,
+        memory_limit: usize,
+        has_host: bool,
+        previous_id: Option<String>,
+    },
+    Simple {
+        expr: String,
+        globals: HashMap<String, serde_json::Value>,
+        memory_limit: usize,
+    },
+}
+
+#[cfg(feature = "quickjs")]
+const EVAL_EXTENSION: &str = "js_eval";
+
+/// Makes this process able to evaluate expressions for others when started as a parse helper.
+/// Call before `windmill_parse_helper::run_as_helper_if_requested`.
+pub fn register_helper_ops() {
+    #[cfg(feature = "quickjs")]
+    windmill_parse_helper::register_extension(EVAL_EXTENSION, eval_in_this_helper);
+}
+
+/// The time limit of an evaluation, carried through the helper's answer as text.
+#[cfg(feature = "quickjs")]
+const TIME_LIMIT_TAG: &str = "\u{0}time-limit:";
+
+#[cfg(feature = "quickjs")]
+fn eval_in_this_helper(input: &str) -> Result<String, String> {
+    thread_local! {
+        static RUNTIME: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("cannot start the expression runtime");
+    }
+    let (request, limit): (EvalRequest, u64) =
+        serde_json::from_str(input).map_err(|e| format!("malformed expression request: {e}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(limit);
+    let result = RUNTIME.with(|rt| {
+        rt.block_on(async move {
+            match request {
+                EvalRequest::Transform {
+                    expr,
+                    context,
+                    flow_input,
+                    flow_env,
+                    extra_ctx,
+                    context_keys,
+                    memory_limit,
+                    has_host,
+                    previous_id,
+                } => {
+                    eval_quickjs_inner(
+                        &expr,
+                        context.into_iter().map(|(k, v)| (k, Arc::new(v))).collect(),
+                        flow_input,
+                        flow_env,
+                        has_host.then_some(Host::Parent),
+                        previous_id,
+                        extra_ctx,
+                        context_keys,
+                        memory_limit,
+                        Some(deadline),
+                    )
+                    .await
+                }
+                EvalRequest::Simple { expr, globals, memory_limit } => {
+                    eval_simple_js_inner(&expr, &globals, memory_limit, Some(deadline)).await
+                }
+            }
+        })
+    });
+    match result {
+        Ok(v) => Ok(v.get().to_string()),
+        Err(e) => match e.downcast_ref::<EvalTimeLimit>() {
+            Some(t) => Err(format!("{TIME_LIMIT_TAG}{}", t.ms)),
+            None => Err(format!("{e:#}")),
+        },
+    }
+}
+
+#[cfg(feature = "quickjs")]
+fn time_limit(limit: std::time::Duration) -> anyhow::Error {
+    anyhow::Error::new(EvalTimeLimit { ms: limit.as_millis() as u64 })
+}
+
+/// Sends `request` to a helper process, answering its host calls with `host`, and stops it at
+/// `limit`.
+#[cfg(feature = "quickjs")]
+async fn eval_in_helper(
+    workspace: Option<String>,
+    limit: std::time::Duration,
+    request: &EvalRequest,
+    host: Option<Host>,
+) -> anyhow::Result<Box<RawValue>> {
+    let input = serde_json::to_string(&(request, limit.as_millis() as u64))?;
+    let handle = tokio::runtime::Handle::current();
+    let answer = tokio::task::spawn_blocking(move || {
+        let mut answer_host = |kind: &str, arg: &str| match &host {
+            Some(h) => handle.block_on(h.call(kind, arg.to_string())),
+            None => format!("{HOST_ERR_PREFIX}{kind} is not available here"),
+        };
+        windmill_parse_helper::call_extension_blocking(
+            &windmill_parse_helper::ParseCtx { workspace: workspace.as_deref(), path: None },
+            EVAL_EXTENSION,
+            input,
+            limit,
+            &mut answer_host,
+        )
+    })
+    .await?;
+    match answer {
+        Ok(json) => Ok(unsafe_raw(json)),
+        Err(e) => {
+            let stopped = e.downcast_ref::<windmill_parse_helper::ParseStopped>();
+            if stopped.is_some_and(|s| s.is_time_limit()) {
+                return Err(time_limit(limit));
+            }
+            if let Some(s) = stopped {
+                // Waiting for a helper, or for the values the expression reads, is not the
+                // expression's doing: callers may try it again.
+                return Err(anyhow::anyhow!(
+                    "The expression evaluation took too long to execute: {s}"
+                ));
+            }
+            let message = format!("{e:#}");
+            match message.find(TIME_LIMIT_TAG) {
+                Some(i) => Err(anyhow::Error::new(EvalTimeLimit {
+                    ms: message[i + TIME_LIMIT_TAG.len()..]
+                        .trim()
+                        .parse()
+                        .unwrap_or(limit.as_millis() as u64),
+                })),
+                None => Err(anyhow::anyhow!(message)),
+            }
+        }
+    }
 }
 
 /// For a failed `flow_input.<key>` whose `<key>` names an argument the literal lookup did not
@@ -549,15 +803,16 @@ fn map_quickjs_error(
 async fn eval_quickjs_inner(
     expr: &str,
     transform_context: HashMap<String, Arc<Box<RawValue>>>,
-    flow_input: Option<mappable_rc::Marc<HashMap<String, Box<RawValue>>>>,
+    flow_input: Option<String>,
     flow_env: Option<HashMap<String, Box<RawValue>>>,
-    authed_client: Option<AuthedClient>,
-    by_id: Option<IdContext>,
+    host: Option<Host>,
+    previous_id: Option<String>,
     extra_ctx: Option<Vec<(String, String)>>,
     context_keys: Vec<String>,
     memory_limit: usize,
     deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<Box<RawValue>> {
+    let started = std::time::Instant::now();
     let runtime = AsyncRuntime::new()?;
     runtime.set_memory_limit(memory_limit).await;
     if let Some(deadline) = deadline {
@@ -569,16 +824,10 @@ async fn eval_quickjs_inner(
     }
     let context = AsyncContext::full(&runtime).await?;
 
-    // Create shared state for async ops if we have a client
-    let op_state = authed_client.map(|client| Arc::new(AsyncOpState { client }));
-
-    let op_state_clone = op_state.clone();
-    let by_id_clone = by_id.clone();
-
     let transformed_expr = ["variable", "resource", "flow_user_state"]
         .into_iter()
         .fold(expr.to_string(), replace_with_await);
-    let step_ids = by_id
+    let step_ids = previous_id
         .as_ref()
         .map(|_| referenced_step_ids(expr))
         .unwrap_or_default();
@@ -595,8 +844,7 @@ async fn eval_quickjs_inner(
         for key in &context_keys {
             if key == "flow_input" {
                 if let Some(ref fi) = flow_input {
-                    let json_str = serde_json::to_string(fi.as_ref())?;
-                    let val: serde_json::Value = serde_json::from_str(&json_str)?;
+                    let val: serde_json::Value = serde_json::from_str(fi)?;
                     let js_val = json_to_js(&ctx, &val)?;
                     globals.set(key.as_str(), js_val)?;
                 } else {
@@ -666,16 +914,16 @@ async fn eval_quickjs_inner(
         }
 
         // Set up async functions if we have a client
-        if let Some(ref state) = op_state_clone {
-            setup_async_ops(&ctx, &globals, state.clone())?;
+        if let Some(ref host) = host {
+            setup_async_ops(&ctx, &globals, host.clone())?;
         } else {
             // Set up stub functions that throw errors
             setup_stub_functions(&ctx, &globals)?;
         }
 
         // Set up results proxy if we have by_id context
-        if let Some(ref by_id) = by_id_clone {
-            setup_results_proxy(&ctx, &globals, by_id, op_state_clone.clone())?;
+        if let Some(ref previous_id) = previous_id {
+            setup_results_proxy(&ctx, &globals, previous_id, host.clone())?;
         }
 
         // The auto-await rewrite at the top of eval_timeout always rewrites
@@ -708,7 +956,7 @@ async fn eval_quickjs_inner(
         let settled = match deadline {
             Some(deadline) => tokio::time::timeout_at(deadline.into(), settled)
                 .await
-                .map_err(|_| anyhow::anyhow!("The expression evaluation `{expr}` took too long to execute"))?,
+                .map_err(|_| time_limit(deadline.saturating_duration_since(started)))?,
             None => settled.await,
         };
         let result: Value = settled.catch(&ctx).map_err(|e| map_quickjs_error(e, memory_limit, Some("QUICKJS_MEMORY_LIMIT_MB")))?;
@@ -719,11 +967,12 @@ async fn eval_quickjs_inner(
         Ok(unsafe_raw(json_str))
     })
     .await;
-    // Whatever the interrupt surfaced as, report it the way callers recognize (and retry) a timeout.
+    // Whatever the interrupt surfaced as, it is the expression's own time limit.
     match result {
-        Err(_) if deadline.is_some_and(|d| std::time::Instant::now() >= d) => Err(anyhow::anyhow!(
-            "The expression evaluation `{expr}` took too long to execute"
-        )),
+        Err(_) if deadline.is_some_and(|d| std::time::Instant::now() >= d) => {
+            let limit = deadline.map(|d| d.saturating_duration_since(started)).unwrap_or_default();
+            Err(time_limit(limit))
+        }
         result => result,
     }
 }
@@ -732,40 +981,22 @@ async fn eval_quickjs_inner(
 fn setup_async_ops<'js>(
     ctx: &rquickjs::Ctx<'js>,
     globals: &Object<'js>,
-    state: Arc<AsyncOpState>,
+    host: Host,
 ) -> anyhow::Result<()> {
-    const ERR_PREFIX: &str = "\x00__WINDMILL_ERR__\x00";
-
-    let state_for_var = state.clone();
+    let host_for_var = host.clone();
     globals.set(
         "__fetchVariable",
         Func::from(Async(MutFn::new(move |path: String| {
-            let client = state_for_var.client.clone();
-            async move {
-                match client.get_variable_value(&path).await {
-                    Ok(value) => value,
-                    Err(e) => format!("{}{}", ERR_PREFIX, e),
-                }
-            }
+            let host = host_for_var.clone();
+            async move { host.call("variable", path).await }
         }))),
     )?;
 
-    let state_for_res = state.clone();
     globals.set(
         "__fetchResource",
         Func::from(Async(MutFn::new(move |path: String| {
-            let client = state_for_res.client.clone();
-            async move {
-                match client
-                    .get_resource_value_interpolated::<serde_json::Value>(&path, None)
-                    .await
-                {
-                    Ok(value) => {
-                        serde_json::to_string(&value).unwrap_or_else(|_| "null".to_string())
-                    }
-                    Err(e) => format!("{}{}", ERR_PREFIX, e),
-                }
-            }
+            let host = host.clone();
+            async move { host.call("resource", path).await }
         }))),
     )?;
 
@@ -826,100 +1057,26 @@ fn setup_stub_functions<'js>(
 fn setup_results_proxy<'js>(
     ctx: &rquickjs::Ctx<'js>,
     globals: &Object<'js>,
-    by_id: &IdContext,
-    op_state: Option<Arc<AsyncOpState>>,
+    previous_id: &str,
+    host: Option<Host>,
 ) -> anyhow::Result<()> {
-    globals.set("__previous_id", by_id.previous_id.clone())?;
+    globals.set("__previous_id", previous_id.to_string())?;
 
-    if let Some(state) = op_state {
-        let by_id_for_result = by_id.clone();
-        let state_for_user_state = state.clone();
-        let root_flow_job_id_for_state = by_id.root_flow_job.to_string();
+    if let Some(host) = host {
+        let host_for_state = host.clone();
         globals.set(
             "__fetchResult",
             Func::from(Async(MutFn::new(move |step_id: String| {
-                let client = state.client.clone();
-                let by_id = by_id_for_result.clone();
-                let step_id_clone = step_id.clone();
-
-                let job_result = by_id.steps_results.get(&step_id).cloned();
-                let flow_job_id = by_id.flow_job.to_string();
-
-                async move {
-                    const ERR_PREFIX: &str = "\x00__WINDMILL_ERR__\x00";
-
-                    let result: Result<serde_json::Value, String> = match job_result {
-                        Some(jr) => match jr {
-                            JobResult::SingleJob(job_id) => client
-                                .get_completed_job_result::<serde_json::Value>(
-                                    &job_id.to_string(),
-                                    None,
-                                )
-                                .await
-                                .map_err(|e| {
-                                    format!(
-                                        "Failed to fetch result for step '{}': {}",
-                                        step_id_clone, e
-                                    )
-                                }),
-                            JobResult::ListJob(job_ids) => {
-                                let futs = job_ids.iter().map(|job_id| {
-                                    let client = client.clone();
-                                    let job_id_str = job_id.to_string();
-                                    async move {
-                                        client
-                                            .get_completed_job_result::<serde_json::Value>(
-                                                &job_id_str,
-                                                None,
-                                            )
-                                            .await
-                                    }
-                                });
-                                let results: Vec<_> = futures::future::join_all(futs).await;
-                                let collected: Result<Vec<_>, _> = results.into_iter().collect();
-                                collected.map(serde_json::Value::Array).map_err(|e| {
-                                    format!(
-                                        "Failed to fetch results for step '{}': {}",
-                                        step_id_clone, e
-                                    )
-                                })
-                            }
-                        },
-                        None => Ok(client
-                            .get_result_by_id::<serde_json::Value>(
-                                &flow_job_id,
-                                &step_id_clone,
-                                None,
-                            )
-                            .await
-                            .ok()
-                            .unwrap_or(serde_json::Value::Null)),
-                    };
-
-                    match result {
-                        Ok(value) => {
-                            serde_json::to_string(&value).unwrap_or_else(|_| "null".to_string())
-                        }
-                        Err(e) => format!("{}{}", ERR_PREFIX, e),
-                    }
-                }
+                let host = host.clone();
+                async move { host.call("result", step_id).await }
             }))),
         )?;
 
         globals.set(
             "__fetchFlowUserState",
             Func::from(Async(MutFn::new(move |key: String| {
-                let client = state_for_user_state.client.clone();
-                let job_id = root_flow_job_id_for_state.clone();
-                async move {
-                    const ERR_PREFIX: &str = "\x00__WINDMILL_ERR__\x00";
-                    match client.get_flow_user_state(&job_id, &key).await {
-                        Ok(value) => {
-                            serde_json::to_string(&value).unwrap_or_else(|_| "null".to_string())
-                        }
-                        Err(e) => format!("{}{}", ERR_PREFIX, e),
-                    }
-                }
+                let host = host_for_state.clone();
+                async move { host.call("flow_user_state", key).await }
             }))),
         )?;
 
@@ -1120,16 +1277,18 @@ fn quickjs_error_to_anyhow(err: rquickjs::CaughtError<'_>) -> anyhow::Error {
 
 // ── eval_simple_js for windmill-api batch rerun ──────────────────────
 
-/// An expression ran past [`EVAL_TIMEOUT_MS`] and was interrupted.
+/// An expression ran past its time limit and was stopped.
 #[derive(Debug)]
-pub struct EvalTimeLimit;
+pub struct EvalTimeLimit {
+    pub ms: u64,
+}
 
 impl std::fmt::Display for EvalTimeLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "The expression evaluation took longer than the limit of {EVAL_TIMEOUT_MS} ms and \
-             was stopped"
+            "The expression evaluation took longer than the limit of {} ms and was stopped",
+            self.ms
         )
     }
 }
@@ -1141,13 +1300,20 @@ pub fn is_time_limit(e: &anyhow::Error) -> bool {
     e.downcast_ref::<EvalTimeLimit>().is_some()
 }
 
+/// Evaluates `expr` with `globals`, in a parse helper process when there are any (see
+/// [`eval_timeout_quickjs_within`]), charged to `workspace`.
 #[cfg(feature = "quickjs")]
 pub async fn eval_simple_js(
+    workspace: &str,
     expr: String,
     globals: HashMap<String, serde_json::Value>,
 ) -> anyhow::Result<Box<RawValue>> {
     let memory_limit = EVAL_SIMPLE_JS_MEMORY_LIMIT_BYTES;
     let timeout = std::time::Duration::from_millis(EVAL_TIMEOUT_MS);
+    if windmill_parse_helper::is_isolated() {
+        let request = EvalRequest::Simple { expr, globals, memory_limit };
+        return eval_in_helper(Some(workspace.to_string()), timeout, &request, None).await;
+    }
     let deadline = std::time::Instant::now() + timeout;
     let handle = tokio::runtime::Handle::current();
     tokio::time::timeout(
@@ -1159,7 +1325,7 @@ pub async fn eval_simple_js(
         }),
     )
     .await
-    .map_err(|_| anyhow::Error::new(EvalTimeLimit))??
+    .map_err(|_| time_limit(timeout))??
 }
 
 #[cfg(feature = "quickjs")]
@@ -1169,6 +1335,7 @@ async fn eval_simple_js_inner(
     memory_limit: usize,
     deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<Box<RawValue>> {
+    let started = std::time::Instant::now();
     let runtime = AsyncRuntime::new()?;
     runtime.set_memory_limit(memory_limit).await;
     // The caller stops waiting at the deadline; interrupting QuickJS there is what frees the
@@ -1197,8 +1364,8 @@ async fn eval_simple_js_inner(
         let result: String = ctx.eval(code)
             .catch(&ctx)
             .map_err(|e| {
-                if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                    anyhow::Error::new(EvalTimeLimit)
+                if let Some(d) = deadline.filter(|d| std::time::Instant::now() >= *d) {
+                    anyhow::Error::new(EvalTimeLimit { ms: d.saturating_duration_since(started).as_millis() as u64 })
                 } else {
                     map_quickjs_error(e, memory_limit, None)
                 }
@@ -1240,6 +1407,7 @@ pub async fn eval_timeout_quickjs_within(
 
 #[cfg(not(feature = "quickjs"))]
 pub async fn eval_simple_js(
+    _workspace: &str,
     _expr: String,
     _globals: HashMap<String, serde_json::Value>,
 ) -> anyhow::Result<Box<RawValue>> {
@@ -3130,7 +3298,7 @@ mod tests {
         let mut globals = HashMap::new();
         globals.insert("job".to_string(), json!({"id": "abc", "input": {"x": 42}}));
 
-        let result = eval_simple_js("job.input.x".to_string(), globals)
+        let result = eval_simple_js("w", "job.input.x".to_string(), globals)
             .await
             .unwrap();
         assert_eq!(result.get(), "42");
@@ -3141,7 +3309,7 @@ mod tests {
         let mut globals = HashMap::new();
         globals.insert("name".to_string(), json!("World"));
 
-        let result = eval_simple_js("`Hello ${name}!`".to_string(), globals)
+        let result = eval_simple_js("w", "`Hello ${name}!`".to_string(), globals)
             .await
             .unwrap();
         assert_eq!(result.get(), "\"Hello World!\"");
@@ -3153,6 +3321,7 @@ mod tests {
         globals.insert("data".to_string(), json!([1, 2, 3, 4, 5]));
 
         let result = eval_simple_js(
+            "w",
             "data.filter(x => x > 2).map(x => x * 10)".to_string(),
             globals,
         )
@@ -3167,7 +3336,7 @@ mod tests {
         let mut globals = HashMap::new();
         globals.insert("x".to_string(), json!(null));
 
-        let result = eval_simple_js("x ?? 'default'".to_string(), globals)
+        let result = eval_simple_js("w", "x ?? 'default'".to_string(), globals)
             .await
             .unwrap();
         assert_eq!(result.get(), "\"default\"");
@@ -3181,6 +3350,7 @@ mod tests {
         globals.insert("prefix".to_string(), json!("result"));
 
         let result = eval_simple_js(
+            "w",
             "({ label: `${prefix}_sum`, value: a + b })".to_string(),
             globals,
         )
@@ -3195,7 +3365,7 @@ mod tests {
         let globals = HashMap::new();
 
         // Invalid JS should return an error
-        let result = eval_simple_js("this is not valid js @#$".to_string(), globals).await;
+        let result = eval_simple_js("w", "this is not valid js @#$".to_string(), globals).await;
         assert!(result.is_err());
     }
 
@@ -3366,9 +3536,8 @@ mod tests {
         )
         .await;
         let err = err
-            .expect_err("an endless script must be interrupted")
-            .to_string();
-        assert!(err.contains("took too long"), "unexpected error: {err}");
+            .expect_err("an endless script must be interrupted");
+        assert!(is_time_limit(&err), "unexpected error: {err:#}");
     }
 
     #[tokio::test]

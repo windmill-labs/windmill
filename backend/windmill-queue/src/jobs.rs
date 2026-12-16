@@ -2620,14 +2620,17 @@ pub async fn resolve_retry_chain_if_succeeded(
 
 /// Evaluate a `retry_if` JS expression. `result`/`previous_result` are the
 /// failure output and `flow_input` the job args. Defaults to retrying on eval
-/// error (an unevaluable gate shouldn't silently swallow retries), except for an
-/// expression stopped at its time limit, which does not retry.
+/// error (an unevaluable gate shouldn't silently swallow retries). An expression
+/// stopped at its time limit does not retry: evaluating it again for each attempt
+/// would only hit the same limit. That outcome is returned as a line for the job's
+/// logs, so it is not silent.
 #[cfg(feature = "quickjs")]
 async fn eval_retry_if(
+    workspace: &str,
     expr: &str,
     result: Option<&serde_json::value::RawValue>,
     args: &HashMap<String, Box<serde_json::value::RawValue>>,
-) -> bool {
+) -> Result<bool, String> {
     let result_val = result
         .and_then(|r| serde_json::from_str::<serde_json::Value>(r.get()).ok())
         .unwrap_or(serde_json::Value::Null);
@@ -2638,16 +2641,14 @@ async fn eval_retry_if(
         "flow_input".to_string(),
         serde_json::to_value(args).unwrap_or(serde_json::Value::Null),
     );
-    match windmill_jseval::eval_simple_js(format!("Boolean({expr})"), globals).await {
-        Ok(v) => v.get() == "true",
-        // An expression that never returns would hold every attempt for the full limit.
-        Err(e) if windmill_jseval::is_time_limit(&e) => {
-            tracing::warn!("retry_if expression stopped, not retrying: {e:#}");
-            false
-        }
+    match windmill_jseval::eval_simple_js(workspace, format!("Boolean({expr})"), globals).await {
+        Ok(v) => Ok(v.get() == "true"),
+        Err(e) if windmill_jseval::is_time_limit(&e) => Err(format!(
+            "\nNot retried: the retry_if expression was stopped. {e}\n"
+        )),
         Err(e) => {
             tracing::warn!("Failed to evaluate retry_if expression, retrying anyway: {e:#}");
-            true
+            Ok(true)
         }
     }
 }
@@ -2657,12 +2658,13 @@ async fn eval_retry_if(
 /// so this is not reached in practice; we fail closed and do not retry.
 #[cfg(not(feature = "quickjs"))]
 async fn eval_retry_if(
+    _workspace: &str,
     _expr: &str,
     _result: Option<&serde_json::value::RawValue>,
     _args: &HashMap<String, Box<serde_json::value::RawValue>>,
-) -> bool {
+) -> Result<bool, String> {
     tracing::warn!("retry_if is unsupported without the quickjs feature; not retrying");
-    false
+    Ok(false)
 }
 
 /// The first attempt of `job`'s native retry chain, which every later attempt is pushed
@@ -2777,8 +2779,13 @@ pub async fn maybe_enqueue_native_script_retry(
     // expression and fails closed (no retry).
     if let Some(retry_if) = policy.retry_if.as_ref() {
         let result = result_fn();
-        if !eval_retry_if(&retry_if.expr, result.as_deref(), &args.0).await {
-            return Ok(false);
+        match eval_retry_if(&job.workspace_id, &retry_if.expr, result.as_deref(), &args.0).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(line) => {
+                append_logs(&job.id, &job.workspace_id, line, &db.clone().into()).await;
+                return Ok(false);
+            }
         }
     }
 

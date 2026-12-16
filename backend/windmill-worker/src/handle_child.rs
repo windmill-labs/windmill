@@ -38,7 +38,7 @@ use uuid::Uuid;
 use windmill_common::job_metrics;
 
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::BufReader,
     sync::{broadcast, watch},
     time::{interval_at, sleep, Instant, MissedTickBehavior},
 };
@@ -1241,8 +1241,8 @@ fn child_joined_output_stream(
         .take()
         .expect("child did not have a handle to stdout");
 
-    let stdout = BufReader::new(stdout).split(b'\n');
-    let stderr = BufReader::new(stderr).split(b'\n');
+    let stdout = BoundedLines::new(BufReader::new(stdout));
+    let stderr = BoundedLines::new(BufReader::new(stderr));
     stream::select(
         lines_to_stream(stderr, true, job_id.clone(), w_id.clone())
             .map(|l| l.map(|line| OutputLine { stderr: true, line })),
@@ -1252,19 +1252,170 @@ fn child_joined_output_stream(
 }
 
 pub fn lines_to_stream<R: tokio::io::AsyncBufRead + Unpin>(
-    mut lines: tokio::io::Split<R>,
+    mut lines: BoundedLines<R>,
     stderr: bool,
     job_id: Uuid,
     w_id: String,
 ) -> impl futures::Stream<Item = io::Result<String>> {
     stream::poll_fn(move |cx| {
-        std::pin::Pin::new(&mut lines)
-            .poll_next_segment(cx)
-            .map(|result| {
-                let result = result.map(|segment| segment.map(decode_output_line));
-                process_streaming_log_lines(result, stderr, &job_id, &w_id)
-            })
+        lines.poll_next_line(cx).map(|result| {
+            let result = result.map(|segment| segment.map(decode_output_line));
+            process_streaming_log_lines(result, stderr, &job_id, &w_id)
+        })
     })
+}
+
+/// Longest line kept from a child's output, by default. Job logs are capped at 2 MB a job on
+/// the hosted service and results travel in files, so no line a job needs is near it; a
+/// printed line of tens of megabytes still fits.
+const DEFAULT_MAX_OUTPUT_LINE_BYTES: usize = 32 * 1024 * 1024;
+
+lazy_static::lazy_static! {
+    /// [`DEFAULT_MAX_OUTPUT_LINE_BYTES`], or `MAX_OUTPUT_LINE_MB` megabytes.
+    pub static ref MAX_OUTPUT_LINE_BYTES: usize = std::env::var("MAX_OUTPUT_LINE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|mb| *mb > 0)
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .unwrap_or(DEFAULT_MAX_OUTPUT_LINE_BYTES);
+}
+
+/// Ends a line cut at the limit.
+pub fn line_cut_marker(max: usize) -> String {
+    format!(
+        " [... the rest of this line was dropped: lines over {} MB are cut, set by MAX_OUTPUT_LINE_MB]",
+        max / (1024 * 1024)
+    )
+}
+
+/// Lines of a child's output, each at most a limit long. A longer line is returned as soon as
+/// it reaches the limit, ending with [`line_cut_marker`], and the rest of it up to its newline
+/// is read and dropped, so output without newlines never accumulates in the worker.
+pub struct BoundedLines<R> {
+    reader: R,
+    line: Vec<u8>,
+    max: usize,
+    /// Dropping the rest of a line already returned cut.
+    skipping: bool,
+    done: bool,
+}
+
+impl<R: tokio::io::AsyncBufRead + Unpin> BoundedLines<R> {
+    pub fn new(reader: R) -> Self {
+        Self::with_max(reader, *MAX_OUTPUT_LINE_BYTES)
+    }
+
+    pub fn with_max(reader: R, max: usize) -> Self {
+        BoundedLines { reader, line: Vec::new(), max: max.max(1), skipping: false, done: false }
+    }
+
+    #[cfg_attr(not(feature = "private"), allow(dead_code))]
+    pub async fn next_line(&mut self) -> io::Result<Option<Vec<u8>>> {
+        future::poll_fn(|cx| self.poll_next_line(cx)).await
+    }
+
+    pub fn poll_next_line(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<Option<Vec<u8>>>> {
+        use std::task::Poll;
+        loop {
+            if self.done {
+                return Poll::Ready(Ok(None));
+            }
+            let available = match std::pin::Pin::new(&mut self.reader).poll_fill_buf(cx) {
+                Poll::Ready(Ok(b)) => b,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            };
+            if available.is_empty() {
+                self.done = true;
+                if self.line.is_empty() {
+                    return Poll::Ready(Ok(None));
+                }
+                return Poll::Ready(Ok(Some(std::mem::take(&mut self.line))));
+            }
+            let newline = available.iter().position(|b| *b == b'\n');
+            let end = newline.unwrap_or(available.len());
+            if !self.skipping {
+                let room = self.max - self.line.len();
+                self.line.extend_from_slice(&available[..end.min(room)]);
+            }
+            let consumed = newline.map_or(end, |i| i + 1);
+            std::pin::Pin::new(&mut self.reader).consume(consumed);
+            if newline.is_some() {
+                if std::mem::take(&mut self.skipping) {
+                    continue;
+                }
+                return Poll::Ready(Ok(Some(std::mem::take(&mut self.line))));
+            }
+            if !self.skipping && self.line.len() >= self.max {
+                self.skipping = true;
+                let mut line = std::mem::take(&mut self.line);
+                line.extend_from_slice(line_cut_marker(self.max).as_bytes());
+                return Poll::Ready(Ok(Some(line)));
+            }
+        }
+    }
+}
+
+/// Output of a setup or build step kept per stream, as `wait_with_output` would return it.
+pub const STEP_OUTPUT_KEPT_BYTES: usize = 1024 * 1024;
+
+/// `wait_with_output` keeping at most [`STEP_OUTPUT_KEPT_BYTES`] of each stream. Both pipes are
+/// drained to their end before waiting, so a child never blocks on a full pipe.
+pub async fn capped_output<O, E, W>(
+    stdout: Option<O>,
+    stderr: Option<E>,
+    wait: W,
+) -> io::Result<std::process::Output>
+where
+    O: tokio::io::AsyncRead + Unpin,
+    E: tokio::io::AsyncRead + Unpin,
+    W: Future<Output = io::Result<ExitStatus>>,
+{
+    let (out, err) = tokio::join!(
+        async {
+            match stdout {
+                Some(p) => read_capped_to_string(p, STEP_OUTPUT_KEPT_BYTES).await,
+                None => Ok(String::new()),
+            }
+        },
+        async {
+            match stderr {
+                Some(p) => read_capped_to_string(p, STEP_OUTPUT_KEPT_BYTES).await,
+                None => Ok(String::new()),
+            }
+        }
+    );
+    let status = wait.await?;
+    Ok(std::process::Output { status, stdout: out?.into_bytes(), stderr: err?.into_bytes() })
+}
+
+/// Reads all of `pipe` into a string, keeping at most `max` bytes: what comes after is read
+/// and dropped, and the kept text ends with a note saying so.
+pub async fn read_capped_to_string<R: tokio::io::AsyncRead + Unpin>(
+    mut pipe: R,
+    max: usize,
+) -> io::Result<String> {
+    use tokio::io::AsyncReadExt;
+    let mut kept = Vec::new();
+    let mut dropped: u64 = 0;
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = pipe.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let room = max.saturating_sub(kept.len());
+        kept.extend_from_slice(&buf[..n.min(room)]);
+        dropped += n.saturating_sub(room) as u64;
+    }
+    let mut text = String::from_utf8_lossy(&kept).into_owned();
+    if dropped > 0 {
+        text.push_str(&format!("\n[... {dropped} more bytes of output were dropped]"));
+    }
+    Ok(text)
 }
 
 /// Child output is not guaranteed to be UTF-8 (e.g. pwsh on Windows writes in the
@@ -1347,7 +1498,7 @@ mod tests {
         let output: &[u8] =
             b"start\r\nPr\x81fe Benutzer\nPr\xfcfe\nGr\xc3\xbc\xc3\x9fe\r\nafter\n\nlast";
         let lines: Vec<String> = lines_to_stream(
-            BufReader::new(output).split(b'\n'),
+            BoundedLines::new(BufReader::new(output)),
             false,
             Uuid::nil(),
             "w".into(),
@@ -1380,6 +1531,7 @@ mod tests {
             .await
             .unwrap();
 
+        use tokio::io::AsyncBufReadExt;
         let stdout = child.stdout().take().unwrap();
         let mut lines = BufReader::new(stdout).lines();
         assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
@@ -1390,6 +1542,27 @@ mod tests {
             .await
             .expect("wrapper should exit once its child receives SIGTERM")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_line_past_the_limit_is_cut_and_reading_goes_on() {
+        let input = format!("short\n{}\nafter\n{}", "x".repeat(100), "y".repeat(7));
+        // A small buffer, so a line arrives over several reads.
+        let reader = tokio::io::BufReader::with_capacity(8, input.as_bytes());
+        let mut lines = BoundedLines::with_max(reader, 10);
+        let mut got = vec![];
+        while let Some(l) = lines.next_line().await.unwrap() {
+            got.push(String::from_utf8(l).unwrap());
+        }
+        assert_eq!(
+            got,
+            vec![
+                "short".to_string(),
+                format!("{}{}", "x".repeat(10), line_cut_marker(10)),
+                "after".to_string(),
+                "yyyyyyy".to_string(),
+            ]
+        );
     }
 
     #[tokio::test]

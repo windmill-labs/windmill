@@ -5,15 +5,15 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufReader, ErrorKind};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::config::{config, forwarded_env, Config};
 use crate::metrics;
 use crate::ops::ParseOp;
-use crate::protocol::{read_frame, write_frame, FrameTooLarge, Request, Response};
+use crate::protocol::{read_frame, write_frame, FrameTooLarge, FromHelper, Request, Response};
 use crate::ParseCtx;
 
 /// First argument of the windmill binary that starts it as a parse helper.
@@ -32,6 +32,20 @@ const ACTIVE_WINDOW: Duration = Duration::from_secs(60);
 /// active without any helper being released.
 const RECHECK: Duration = Duration::from_millis(500);
 
+/// How fast a tenant's past helper time stops counting against it.
+const USAGE_HALF_LIFE: Duration = Duration::from_secs(30);
+
+/// Recent helper time past which a tenant leaves the reserve of the pool to others. An
+/// ordinary parse takes milliseconds (the slowest hub script 10 ms), so this is hundreds of
+/// them within a half-life, or one parse stopped at the time limit.
+const HEAVY_USAGE_SECS: f64 = 2.0;
+
+/// How long a source stopped at the time limit is refused without being parsed again.
+const REMEMBER_STOPPED: Duration = Duration::from_secs(300);
+
+/// Most sources remembered as stopped, per process.
+const MAX_REMEMBERED: usize = 4096;
+
 static EXE: OnceLock<PathBuf> = OnceLock::new();
 
 pub(crate) fn enable(exe: PathBuf) {
@@ -45,15 +59,32 @@ pub(crate) fn isolated() -> bool {
 /// Why a request failed without an answer from the parser.
 #[derive(Debug)]
 pub(crate) enum Failure {
-    Timeout,
+    /// The parse ran past its wall-clock limit and was stopped.
+    Timeout(Duration),
+    /// The same source ran past its wall-clock limit a short while ago and was not tried again.
+    Remembered(Duration),
     Memory,
-    Exited(String),
+    Exited(Exit),
+    /// No helper became free within the queue timeout.
     Busy,
+    /// So many parses of the caller's share were already waiting that this one was not queued.
+    QueueFull,
     /// The caller's time for all the parses of one request ran out.
     Budget,
+    /// The operation's time ran out while it waited for values from its caller.
+    HostTimeout(Duration),
     RequestTooLarge(usize),
     ResponseTooLarge(usize),
     Io(String),
+}
+
+/// How a helper ended while it held a request.
+#[derive(Debug)]
+pub(crate) struct Exit {
+    pub(crate) how: String,
+    /// Killed by the system rather than by its own failure on the source (`SIGKILL` that the
+    /// watchdog did not send, usually the kernel reclaiming memory for the whole machine).
+    pub(crate) by_system: bool,
 }
 
 impl Failure {
@@ -61,25 +92,40 @@ impl Failure {
     /// change it, which only the operator can set ([`Failure::detail`] names them in the log).
     pub(crate) fn message(&self, c: &Config) -> String {
         match self {
-            Failure::Timeout => format!(
+            Failure::Timeout(limit) => format!(
                 "parsing took longer than {} s and was stopped",
-                c.timeout.as_secs()
+                limit.as_secs_f64()
+            ),
+            Failure::Remembered(limit) => format!(
+                "parsing this source took longer than {} s when it was tried less than {} min \
+                 ago, so it was not parsed again",
+                limit.as_secs_f64(),
+                REMEMBER_STOPPED.as_secs() / 60
             ),
             Failure::Memory => format!(
                 "parsing used more than {} MiB of memory and was stopped",
                 c.max_memory_bytes / (1024 * 1024)
             ),
-            Failure::Exited(how) => {
-                format!("the parser process {how} while parsing this source; it was not parsed")
+            Failure::Exited(e) => {
+                format!("the parser process {} while parsing this source; it was not parsed", e.how)
             }
             Failure::Busy => format!(
                 "no parser process became free within {} s; try again in a moment",
                 c.queue_timeout.as_secs()
             ),
+            Failure::QueueFull => {
+                "too many parses from this workspace's account are already waiting for a parser \
+                 process; try again in a moment"
+                    .to_string()
+            }
             Failure::Budget => {
                 "the time this request may spend parsing ran out before this parse finished"
                     .to_string()
             }
+            Failure::HostTimeout(limit) => format!(
+                "reading the values it uses took longer than the limit of {} s",
+                limit.as_secs_f64()
+            ),
             Failure::RequestTooLarge(n) => format!(
                 "the source to parse is {n} bytes, over the limit of {} bytes",
                 c.max_request_bytes
@@ -96,29 +142,58 @@ impl Failure {
     pub(crate) fn detail(&self, c: &Config) -> String {
         use crate::config::*;
         let setting = match self {
-            Failure::Timeout => TIMEOUT_ENV,
+            Failure::Timeout(_) | Failure::Remembered(_) => TIMEOUT_ENV,
             Failure::Memory => MAX_MEMORY_ENV,
-            Failure::Busy => POOL_SIZE_ENV,
+            Failure::Busy | Failure::QueueFull => POOL_SIZE_ENV,
             Failure::RequestTooLarge(_) => MAX_REQUEST_ENV,
             Failure::ResponseTooLarge(_) => MAX_RESPONSE_ENV,
-            Failure::Exited(_) | Failure::Budget | Failure::Io(_) => {
+            Failure::Exited(_) | Failure::Budget | Failure::HostTimeout(_) | Failure::Io(_) => {
                 return self.message(c);
             }
         };
         format!("{} (set by {setting})", self.message(c))
     }
 
-    /// Whether the same source could parse when tried again: the pool was busy, the request ran
-    /// out of time for other parses, or a helper could not be reached. Every other failure is
-    /// what this source does to a parser.
+    /// Whether the same source could parse when tried again, so that a caller must not keep
+    /// the failure for good: the pool was busy, the request ran out of time for other parses,
+    /// a helper could not be reached, the clock stopped it (wall-clock time depends on the
+    /// machine's load), or the system killed its process. Only a parser's own refusal, its
+    /// memory limit and its own crash are what this source does to a parser every time.
     pub(crate) fn is_transient(&self) -> bool {
-        matches!(self, Failure::Busy | Failure::Budget | Failure::Io(_))
+        match self {
+            Failure::Busy
+            | Failure::QueueFull
+            | Failure::Budget
+            | Failure::HostTimeout(_)
+            | Failure::Io(_)
+            | Failure::Timeout(_)
+            | Failure::Remembered(_) => true,
+            Failure::Exited(e) => e.by_system,
+            Failure::Memory | Failure::RequestTooLarge(_) | Failure::ResponseTooLarge(_) => false,
+        }
+    }
+
+    fn metric(&self) -> &'static str {
+        match self {
+            Failure::Timeout(_) => "timeout",
+            Failure::Remembered(_) => "remembered",
+            Failure::Memory => "memory",
+            Failure::Exited(_) => "exited",
+            Failure::Busy => "busy",
+            Failure::QueueFull => "queue_full",
+            Failure::Budget => "budget",
+            Failure::HostTimeout(_) => "host_timeout",
+            Failure::RequestTooLarge(_) | Failure::ResponseTooLarge(_) => "too_large",
+            Failure::Io(_) => "io",
+        }
     }
 }
 
 const KILL_NONE: u8 = 0;
 const KILL_TIMEOUT: u8 = 1;
 const KILL_MEMORY: u8 = 2;
+/// The deadline passed while the helper was waiting for a value from its parent.
+const KILL_HOST: u8 = 3;
 
 struct Helper {
     child: Arc<Mutex<Child>>,
@@ -141,54 +216,117 @@ enum Slot {
     New,
 }
 
-/// Who a parse is counted against: its workspace, or `None` for parses no workspace asked for.
-type Tenant = Option<String>;
+/// Who a parse is charged to: the account that pays for its workspace (see
+/// [`set_workspace_payers`]), the workspace itself when no account is known for it, or one
+/// bucket shared by every parse that names no workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Tenant {
+    Payer(Arc<str>),
+    Unattributed,
+}
+
+fn payers() -> &'static RwLock<Arc<HashMap<String, Arc<str>>>> {
+    static PAYERS: OnceLock<RwLock<Arc<HashMap<String, Arc<str>>>>> = OnceLock::new();
+    PAYERS.get_or_init(Default::default)
+}
+
+/// Sets, for each workspace, the account its parses are charged to, replacing the previous
+/// map. Workspaces of one account then share one part of the pool, so opening more
+/// workspaces does not give an account more of it.
+pub fn set_workspace_payers(map: HashMap<String, String>) {
+    let map = map
+        .into_iter()
+        .map(|(w, p)| (w, Arc::from(format!("account:{p}"))))
+        .collect();
+    *payers().write().unwrap_or_else(|e| e.into_inner()) = Arc::new(map);
+}
+
+pub(crate) fn tenant_of(workspace: Option<&str>) -> Tenant {
+    match workspace {
+        None => Tenant::Unattributed,
+        Some(w) => {
+            let map = payers().read().unwrap_or_else(|e| e.into_inner()).clone();
+            match map.get(w) {
+                Some(p) => Tenant::Payer(p.clone()),
+                None => Tenant::Payer(Arc::from(format!("workspace:{w}"))),
+            }
+        }
+    }
+}
 
 struct TenantState {
-    in_flight: usize,
+    /// When each of the tenant's parses now holding a helper started.
+    running: Vec<Instant>,
     /// Waiters, by id, in arrival order.
     queue: VecDeque<u64>,
     last_seen: Instant,
+    /// Helper time used by finished parses, in seconds, halved every [`USAGE_HALF_LIFE`] since
+    /// `used_at`.
+    used: f64,
+    used_at: Instant,
+}
+
+impl TenantState {
+    fn new(now: Instant) -> Self {
+        TenantState {
+            running: Vec::new(),
+            queue: VecDeque::new(),
+            last_seen: now,
+            used: 0.0,
+            used_at: now,
+        }
+    }
+
+    fn decayed(&self, now: Instant) -> f64 {
+        let age = now.saturating_duration_since(self.used_at).as_secs_f64();
+        self.used * 0.5f64.powf(age / USAGE_HALF_LIFE.as_secs_f64())
+    }
+
+    /// Helper time used recently, the parses still running included.
+    fn usage(&self, now: Instant) -> f64 {
+        self.decayed(now)
+            + self
+                .running
+                .iter()
+                .map(|s| now.saturating_duration_since(*s).as_secs_f64())
+                .sum::<f64>()
+    }
+
+    fn is_heavy(&self, now: Instant) -> bool {
+        self.usage(now) > HEAVY_USAGE_SECS
+    }
 }
 
 struct State {
     /// Idle helpers with when they became idle, the most recently used last.
     idle: Vec<(Helper, Instant)>,
     live: usize,
-    waiting: usize,
     tenants: HashMap<Tenant, TenantState>,
-    /// Tenants with waiters, in the order they are served.
-    turns: VecDeque<Tenant>,
     /// Helpers handed to a waiter that has not woken up yet, by waiter id.
-    grants: HashMap<u64, Slot>,
+    grants: HashMap<u64, (Slot, Instant)>,
     wakers: HashMap<u64, Arc<Condvar>>,
     next_waiter: u64,
 }
 
-/// How much of the pool one workspace may hold.
+/// How much of the pool each tenant may hold while others are active.
 ///
-/// A workspace alone in the pool may use every helper. Once others have parsed within
-/// [`ACTIVE_WINDOW`], each is guaranteed an equal part of the pool (at least one helper and
-/// never all of them) and a share of the queue. Past its part it may still take a helper no one
-/// else waits for, as long as one stays free, so a workspace whose parses take the full time
-/// limit cannot hold every helper when another one's parse arrives.
+/// A tenant alone in the pool may use every helper. Once others have parsed within
+/// [`ACTIVE_WINDOW`], each is guaranteed an equal part of the pool and of the queue; parses
+/// that name no workspace share a smaller part. Free helpers go to the waiting tenant that
+/// used the least helper time lately, so one whose parses run to the time limit waits behind
+/// those whose parses take milliseconds. Tenants past [`HEAVY_USAGE_SECS`] together leave
+/// `reserve` helpers to the others, so an ordinary parse finds one free however many slow
+/// parses are submitted.
 struct Shares {
     helpers: usize,
+    unattributed_helpers: usize,
+    reserve: usize,
     queue: usize,
 }
 
 impl State {
-    fn has_free(&self, c: &Config) -> bool {
-        self.free(c) > 0
-    }
-
     fn free(&self, c: &Config) -> usize {
         self.idle.len() + c.pool_size.saturating_sub(self.live)
-    }
-
-    /// Whether `tenant`, holding `in_flight` helpers, may take a free one now.
-    fn may_take(&self, c: &Config, shares: &Shares, in_flight: usize) -> bool {
-        in_flight < shares.helpers || (shares.helpers < c.pool_size && self.free(c) > 1)
     }
 
     fn take_free(&mut self, c: &Config) -> Option<Slot> {
@@ -204,7 +342,7 @@ impl State {
 
     fn forget_inactive(&mut self, now: Instant) {
         self.tenants.retain(|_, t| {
-            t.in_flight > 0
+            !t.running.is_empty()
                 || !t.queue.is_empty()
                 || now.duration_since(t.last_seen) < ACTIVE_WINDOW
         });
@@ -214,65 +352,90 @@ impl State {
         let max_waiting = c.pool_size.saturating_mul(64);
         let active = self.tenants.len();
         if active <= 1 || c.pool_size <= 1 {
-            return Shares { helpers: c.pool_size, queue: max_waiting };
+            return Shares {
+                helpers: c.pool_size,
+                unattributed_helpers: c.pool_size,
+                reserve: 0,
+                queue: max_waiting,
+            };
         }
-        Shares {
-            helpers: c.pool_size.div_ceil(active).clamp(1, c.pool_size - 1),
-            queue: (max_waiting / 2).max(1),
+        let small = (c.pool_size / 4).max(1);
+        let queue = (max_waiting / active).max(1);
+        // Workspace-less parses come with ordinary jobs, so they neither halve one account's
+        // part of the pool nor make it leave a reserve: an instance with one account uses
+        // every helper, and those parses take the next one to come free.
+        let payers = self
+            .tenants
+            .keys()
+            .filter(|t| matches!(t, Tenant::Payer(_)))
+            .count();
+        if payers <= 1 {
+            return Shares { helpers: c.pool_size, unattributed_helpers: small, reserve: 0, queue };
+        }
+        let helpers = c.pool_size.div_ceil(payers).clamp(1, c.pool_size - 1);
+        Shares { helpers, unattributed_helpers: helpers.min(small), reserve: small, queue }
+    }
+
+    fn share_of(shares: &Shares, tenant: &Tenant) -> usize {
+        match tenant {
+            Tenant::Unattributed => shares.unattributed_helpers,
+            Tenant::Payer(_) => shares.helpers,
         }
     }
 
-    /// Hands free helpers to waiters, one tenant at a time in turn: first to those under their
-    /// share, then to those past it while [`State::may_take`] allows.
+    /// Hands free helpers to waiters, the least used tenant first, while each stays within its
+    /// share (or past it, while two helpers are free and no one under their share waits) and
+    /// heavy tenants leave the reserve.
     fn dispatch(&mut self, c: &Config) {
-        let shares = self.shares(c);
-        let mut skipped = 0;
-        while skipped < self.turns.len() && self.has_free(c) {
-            let Some(tenant) = self.turns.pop_front() else {
+        let now = Instant::now();
+        while self.free(c) > 0 {
+            let shares = self.shares(c);
+            let heavy_running: usize = self
+                .tenants
+                .values()
+                .filter(|t| t.is_heavy(now))
+                .map(|t| t.running.len())
+                .sum();
+            let under_share_waiting = self.tenants.iter().any(|(k, t)| {
+                !t.queue.is_empty() && t.running.len() < Self::share_of(&shares, k)
+            });
+            let free = self.free(c);
+            let pick = self
+                .tenants
+                .iter()
+                .filter(|(_, t)| !t.queue.is_empty())
+                .filter(|(k, t)| {
+                    let share = Self::share_of(&shares, k);
+                    let within = t.running.len() < share
+                        || (share < c.pool_size && free > 1 && !under_share_waiting);
+                    within
+                        && !(t.is_heavy(now)
+                            && heavy_running + shares.reserve >= c.pool_size)
+                })
+                .min_by(|(_, a), (_, b)| {
+                    a.usage(now)
+                        .total_cmp(&b.usage(now))
+                        .then(a.queue.front().cmp(&b.queue.front()))
+                })
+                .map(|(k, _)| k.clone());
+            let Some(tenant) = pick else {
                 break;
             };
-            let Some(in_flight) = self.tenants.get(&tenant).map(|t| t.in_flight) else {
-                continue;
-            };
-            let under_share_waiting = || {
-                self.turns.iter().any(|o| {
-                    self.tenants
-                        .get(o)
-                        .is_some_and(|t| t.in_flight < shares.helpers)
-                })
-            };
-            if in_flight >= shares.helpers
-                && (!self.may_take(c, &shares, in_flight) || under_share_waiting())
-            {
-                self.turns.push_back(tenant);
-                skipped += 1;
-                continue;
-            }
-            let t = self.tenants.get_mut(&tenant).expect("looked up above");
-            let Some(id) = t.queue.pop_front() else {
-                continue;
-            };
-            t.in_flight += 1;
-            if !t.queue.is_empty() {
-                self.turns.push_back(tenant);
-            }
+            let t = self.tenants.get_mut(&tenant).expect("picked above");
+            let id = t.queue.pop_front().expect("picked with a waiter");
+            t.running.push(now);
             let slot = self.take_free(c).expect("a free helper was checked for");
-            self.grants.insert(id, slot);
+            self.grants.insert(id, (slot, now));
             if let Some(waker) = self.wakers.get(&id) {
                 waker.notify_one();
             }
-            skipped = 0;
         }
     }
 
     fn leave_queue(&mut self, tenant: &Tenant, id: u64) {
-        self.waiting -= 1;
         self.wakers.remove(&id);
         if let Some(t) = self.tenants.get_mut(tenant) {
             t.queue.retain(|w| *w != id);
-            if t.queue.is_empty() {
-                self.turns.retain(|x| x != tenant);
-            }
         }
     }
 }
@@ -287,9 +450,7 @@ fn pool() -> &'static Pool {
         state: Mutex::new(State {
             idle: Vec::new(),
             live: 0,
-            waiting: 0,
             tenants: HashMap::new(),
-            turns: VecDeque::new(),
             grants: HashMap::new(),
             wakers: HashMap::new(),
             next_waiter: 0,
@@ -301,58 +462,38 @@ fn lock_state() -> MutexGuard<'static, State> {
     pool().state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Waits for a helper the tenant may use until `deadline`.
-fn acquire(c: &Config, tenant: &Tenant, deadline: Instant) -> Result<Slot, Failure> {
+/// Waits for a helper the tenant may use until `deadline`. Returns the helper and when the
+/// tenant started being charged for it.
+fn acquire(c: &Config, tenant: &Tenant, deadline: Instant) -> Result<(Slot, Instant), Failure> {
     let mut st = lock_state();
     let now = Instant::now();
     st.forget_inactive(now);
     st.tenants
         .entry(tenant.clone())
-        .or_insert_with(|| TenantState { in_flight: 0, queue: VecDeque::new(), last_seen: now })
+        .or_insert_with(|| TenantState::new(now))
         .last_seen = now;
-    st.dispatch(c);
     let shares = st.shares(c);
     let t = st.tenants.get(tenant).expect("inserted above");
-    let under_share_waiting = st.turns.iter().any(|o| {
-        o != tenant
-            && st
-                .tenants
-                .get(o)
-                .is_some_and(|t| t.in_flight < shares.helpers)
-    });
-    if t.queue.is_empty()
-        && st.has_free(c)
-        && (t.in_flight < shares.helpers
-            || (st.may_take(c, &shares, t.in_flight) && !under_share_waiting))
-    {
-        st.tenants
-            .get_mut(tenant)
-            .expect("inserted above")
-            .in_flight += 1;
-        return Ok(st.take_free(c).expect("a free helper was checked for"));
-    }
-    if now >= deadline
-        || st.waiting >= c.pool_size.saturating_mul(64)
-        || t.queue.len() >= shares.queue
-    {
-        return Err(Failure::Busy);
+    // Only a tenant past its own share of the queue is refused, so others filling the queue
+    // cannot refuse its parses; one with nothing queued always gets a place.
+    if !t.queue.is_empty() && t.queue.len() >= shares.queue {
+        return Err(Failure::QueueFull);
     }
 
     let id = st.next_waiter;
     st.next_waiter += 1;
     let waker = Arc::new(Condvar::new());
     st.wakers.insert(id, waker.clone());
-    st.waiting += 1;
-    let t = st.tenants.get_mut(tenant).expect("inserted above");
-    t.queue.push_back(id);
-    if t.queue.len() == 1 {
-        st.turns.push_back(tenant.clone());
-    }
+    st.tenants
+        .get_mut(tenant)
+        .expect("inserted above")
+        .queue
+        .push_back(id);
+    st.dispatch(c);
     loop {
-        if let Some(slot) = st.grants.remove(&id) {
-            st.waiting -= 1;
+        if let Some(granted) = st.grants.remove(&id) {
             st.wakers.remove(&id);
-            return Ok(slot);
+            return Ok(granted);
         }
         let now = Instant::now();
         if now >= deadline {
@@ -370,12 +511,19 @@ fn acquire(c: &Config, tenant: &Tenant, deadline: Instant) -> Result<Slot, Failu
     }
 }
 
-fn release(tenant: &Tenant, helper: Option<Helper>) {
+/// Gives the helper back and charges the tenant for the time it held it since `started`.
+fn release(tenant: &Tenant, started: Instant, helper: Option<Helper>) {
     let c = config();
     let mut st = lock_state();
     let now = Instant::now();
     if let Some(t) = st.tenants.get_mut(tenant) {
-        t.in_flight = t.in_flight.saturating_sub(1);
+        if let Some(i) = t.running.iter().position(|s| *s == started) {
+            t.running.swap_remove(i);
+        } else {
+            t.running.pop();
+        }
+        t.used = t.decayed(now) + now.saturating_duration_since(started).as_secs_f64();
+        t.used_at = now;
         t.last_seen = now;
     }
     match helper {
@@ -453,31 +601,32 @@ pub(crate) fn warm(count: usize) {
         .ok();
 }
 
+/// What a caller adds to a request beyond the operation.
+#[derive(Default)]
+pub(crate) struct CallOpts<'a> {
+    /// The wall-clock limit of this operation, in place of the parse timeout.
+    pub(crate) limit: Option<Duration>,
+    /// Answers the values the helper asks for while it runs (`kind`, `argument`).
+    pub(crate) host: Option<&'a mut (dyn FnMut(&str, &str) -> String + Send)>,
+}
+
 /// Sends `op` to a helper and returns its answer, within the limits of [`config`] and, when
 /// given, before `deadline`.
 pub(crate) fn call(
     op: ParseOp,
     ctx: &ParseCtx<'_>,
     deadline: Option<Instant>,
+    opts: CallOpts<'_>,
 ) -> Result<Response, Failure> {
     let c = config();
     let op_name = op.name();
     let input_len = op.input_len();
-    let tenant: Tenant = ctx.workspace.map(str::to_string);
-    let outcome = call_as(c, &tenant, op, deadline);
+    let tenant = tenant_of(ctx.workspace);
+    let outcome = call_as(c, &tenant, op, deadline, opts);
     match &outcome {
         Ok(_) => metrics::outcome("ok"),
         Err(f) => {
-            let kind = match f {
-                Failure::Timeout => "timeout",
-                Failure::Memory => "memory",
-                Failure::Exited(_) => "exited",
-                Failure::Busy => "busy",
-                Failure::Budget => "budget",
-                Failure::RequestTooLarge(_) | Failure::ResponseTooLarge(_) => "too_large",
-                Failure::Io(_) => "io",
-            };
-            metrics::outcome(kind);
+            metrics::outcome(f.metric());
             tracing::warn!(
                 workspace = ctx.workspace.unwrap_or(""),
                 path = ctx.path.unwrap_or(""),
@@ -491,19 +640,64 @@ pub(crate) fn call(
     outcome
 }
 
+/// Sources stopped at the time limit lately, by hash of the request, with when each may be
+/// tried again.
+fn stopped_sources() -> &'static Mutex<HashMap<u64, Instant>> {
+    static STOPPED: OnceLock<Mutex<HashMap<u64, Instant>>> = OnceLock::new();
+    STOPPED.get_or_init(Default::default)
+}
+
+fn request_hash(request: &[u8]) -> u64 {
+    use std::hash::BuildHasher;
+    static KEYS: OnceLock<std::collections::hash_map::RandomState> = OnceLock::new();
+    KEYS.get_or_init(Default::default).hash_one(request)
+}
+
+fn was_stopped(hash: u64) -> bool {
+    let mut stopped = stopped_sources().lock().unwrap_or_else(|e| e.into_inner());
+    match stopped.get(&hash) {
+        Some(until) if *until > Instant::now() => true,
+        Some(_) => {
+            stopped.remove(&hash);
+            false
+        }
+        None => false,
+    }
+}
+
+fn remember_stopped(hash: u64) {
+    let now = Instant::now();
+    let mut stopped = stopped_sources().lock().unwrap_or_else(|e| e.into_inner());
+    if stopped.len() >= MAX_REMEMBERED {
+        stopped.retain(|_, until| *until > now);
+    }
+    if stopped.len() >= MAX_REMEMBERED {
+        if let Some(oldest) = stopped.iter().min_by_key(|(_, u)| **u).map(|(k, _)| *k) {
+            stopped.remove(&oldest);
+        }
+    }
+    stopped.insert(hash, now + REMEMBER_STOPPED);
+}
+
 fn call_as(
     c: &Config,
     tenant: &Tenant,
     op: ParseOp,
     deadline: Option<Instant>,
+    mut opts: CallOpts<'_>,
 ) -> Result<Response, Failure> {
+    let limit = opts.limit.unwrap_or(c.timeout);
     let encode = |timeout: Duration, op: &ParseOp| {
         serde_json::to_vec(&Request { timeout_ms: timeout.as_millis() as u64, op })
             .map_err(|e| Failure::Io(e.to_string()))
     };
-    let mut request = encode(c.timeout, &op)?;
+    let mut request = encode(limit, &op)?;
     if request.len() > c.max_request_bytes {
         return Err(Failure::RequestTooLarge(request.len()));
+    }
+    let hash = request_hash(&request);
+    if was_stopped(hash) {
+        return Err(Failure::Remembered(limit));
     }
     let queued = Instant::now();
     if deadline.is_some_and(|d| d <= queued) {
@@ -515,9 +709,9 @@ fn call_as(
         Some(d) => d.min(queued + c.queue_timeout),
         None => queued + c.queue_timeout,
     };
-    let slot = acquire(c, tenant, queue_deadline);
+    let acquired = acquire(c, tenant, queue_deadline);
     metrics::queue_wait(queued.elapsed());
-    let slot = match slot {
+    let (slot, started) = match acquired {
         Err(Failure::Busy) if deadline.is_some_and(|d| d <= Instant::now()) => {
             return Err(Failure::Budget)
         }
@@ -525,16 +719,17 @@ fn call_as(
     };
     start_reaper();
     let timeout = match deadline {
-        Some(d) => c.timeout.min(d.saturating_duration_since(Instant::now())),
-        None => c.timeout,
+        Some(d) => limit.min(d.saturating_duration_since(Instant::now())),
+        None => limit,
     };
-    let budget_bound = timeout < c.timeout;
+    let budget_bound = timeout < limit;
     if budget_bound {
         match encode(timeout, &op) {
             Ok(r) => request = r,
             Err(e) => {
                 release(
                     tenant,
+                    started,
                     match slot {
                         Slot::Warm(h) => Some(h),
                         Slot::New => None,
@@ -547,7 +742,7 @@ fn call_as(
     drop(op);
     let mut helper = match slot {
         Slot::Warm(h) => h,
-        Slot::New => spawn_or_release(tenant)?,
+        Slot::New => spawn_or_release(tenant, started)?,
     };
 
     // A warm helper may have died while idle; that is noticed when writing to it, and one fresh
@@ -555,24 +750,52 @@ fn call_as(
     if let Err(e) = write_frame(&mut helper.stdin, &request) {
         tracing::debug!("parse helper {} gone before a request: {e}", helper.pid);
         helper.discard();
-        helper = spawn_or_release(tenant)?;
+        helper = spawn_or_release(tenant, started)?;
         if let Err(e) = write_frame(&mut helper.stdin, &request) {
             helper.discard();
-            release(tenant, None);
+            release(tenant, started, None);
             return Err(Failure::Io(e.to_string()));
         }
     }
     drop(request);
 
     let killed = Arc::new(AtomicU8::new(KILL_NONE));
+    let in_host = Arc::new(AtomicBool::new(false));
     let watch_id = watchdog().watch(Watch {
         deadline: Instant::now() + timeout,
         child: helper.child.clone(),
         pid: helper.pid,
         max_rss: c.max_memory_bytes,
         killed: killed.clone(),
+        in_host: in_host.clone(),
     });
-    let read = read_frame(&mut helper.stdout, c.max_response_bytes);
+    let read = loop {
+        let frame = read_frame(&mut helper.stdout, c.max_response_bytes);
+        let Ok(Some(bytes)) = &frame else {
+            break frame;
+        };
+        if !bytes.starts_with(FromHelper::HOST_TAG) {
+            break frame;
+        }
+        let call = match serde_json::from_slice::<FromHelper>(bytes) {
+            Ok(FromHelper::Host { kind, arg }) => (kind, arg),
+            Err(_) => break frame,
+        };
+        // While the helper waits for a value it uses no time of its own: a deadline passing
+        // now is the host's, not the operation's.
+        in_host.store(true, Ordering::SeqCst);
+        let answer = match opts.host.as_mut() {
+            Some(host) => host(&call.0, &call.1),
+            None => String::new(),
+        };
+        in_host.store(false, Ordering::SeqCst);
+        let written = serde_json::to_vec(&answer)
+            .map_err(std::io::Error::other)
+            .and_then(|b| write_frame(&mut helper.stdin, &b));
+        if let Err(e) = written {
+            break Err(e);
+        }
+    };
     watchdog().unwatch(watch_id);
     helper.served += 1;
 
@@ -581,7 +804,8 @@ fn call_as(
         Ok(Some(bytes)) if kill == KILL_NONE => serde_json::from_slice::<Response>(&bytes)
             .map_err(|e| Failure::Io(format!("malformed answer from the parser process: {e}"))),
         Ok(_) | Err(_) if kill == KILL_TIMEOUT && budget_bound => Err(Failure::Budget),
-        Ok(_) | Err(_) if kill == KILL_TIMEOUT => Err(Failure::Timeout),
+        Ok(_) | Err(_) if kill == KILL_HOST => Err(Failure::HostTimeout(timeout)),
+        Ok(_) | Err(_) if kill == KILL_TIMEOUT => Err(Failure::Timeout(limit)),
         Ok(_) | Err(_) if kill == KILL_MEMORY => Err(Failure::Memory),
         Err(e)
             if e.kind() == ErrorKind::InvalidData
@@ -594,30 +818,43 @@ fn call_as(
                 .unwrap_or_default();
             Err(Failure::ResponseTooLarge(len))
         }
-        Ok(_) | Err(_) => Err(Failure::Exited(exit_description(&helper))),
+        Ok(_) | Err(_) => match exit_of(&helper) {
+            ExitOf::SelfTimeout => Err(Failure::Timeout(limit)),
+            ExitOf::Exit(e) => Err(Failure::Exited(e)),
+        },
     };
+    if matches!(outcome, Err(Failure::Timeout(_))) {
+        remember_stopped(hash);
+    }
 
     let reusable = outcome.is_ok()
         && kill == KILL_NONE
         && helper.served < MAX_REQUESTS_PER_HELPER
         && !rss_over(helper.pid, c.max_memory_bytes / 2);
     if reusable {
-        release(tenant, Some(helper));
+        release(tenant, started, Some(helper));
     } else {
         helper.discard();
-        release(tenant, None);
+        release(tenant, started, None);
     }
     outcome
 }
 
-fn spawn_or_release(tenant: &Tenant) -> Result<Helper, Failure> {
+fn spawn_or_release(tenant: &Tenant, started: Instant) -> Result<Helper, Failure> {
     spawn().map_err(|e| {
-        release(tenant, None);
+        release(tenant, started, None);
         Failure::Io(format!("cannot start a parser process: {e}"))
     })
 }
 
-fn exit_description(helper: &Helper) -> String {
+enum ExitOf {
+    /// The helper stopped itself past its own deadline.
+    SelfTimeout,
+    Exit(Exit),
+}
+
+fn exit_of(helper: &Helper) -> ExitOf {
+    let exit = |how: &str, by_system: bool| ExitOf::Exit(Exit { how: how.into(), by_system });
     let mut child = helper.child.lock().unwrap_or_else(|e| e.into_inner());
     // The pipe closes as the process exits; give the kernel a moment to report it.
     let mut status = None;
@@ -632,26 +869,29 @@ fn exit_description(helper: &Helper) -> String {
         }
     }
     let Some(status) = status else {
-        return "stopped answering".to_string();
+        return exit("stopped answering", true);
     };
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
         if let Some(sig) = status.signal() {
             return match sig {
-                libc::SIGABRT => {
-                    "aborted (the source nests too deeply, or parsing ran out of memory)".into()
-                }
-                libc::SIGKILL => "was killed (usually out of memory)".into(),
-                libc::SIGSEGV => "crashed".into(),
-                s => format!("ended on signal {s}"),
+                libc::SIGABRT => exit(
+                    "aborted (the source nests too deeply, or parsing ran out of memory)",
+                    false,
+                ),
+                // The watchdog's own kills are told apart above; this one came from elsewhere,
+                // usually the kernel freeing memory for the whole machine.
+                libc::SIGKILL => exit("was stopped by the system (usually low memory)", true),
+                libc::SIGSEGV => exit("crashed", false),
+                s => exit(&format!("ended on signal {s}"), true),
             };
         }
     }
     if status.code() == Some(crate::helper::SELF_TIMEOUT_EXIT) {
-        return "ran out of time".into();
+        return ExitOf::SelfTimeout;
     }
-    format!("exited ({status})")
+    exit(&format!("exited ({status})"), false)
 }
 
 #[cfg(target_os = "linux")]
@@ -753,6 +993,7 @@ struct Watch {
     pid: u32,
     max_rss: u64,
     killed: Arc<AtomicU8>,
+    in_host: Arc<AtomicBool>,
 }
 
 struct Watchdog {
@@ -807,7 +1048,9 @@ impl Watchdog {
                 if w.killed.load(Ordering::SeqCst) != KILL_NONE {
                     continue;
                 }
-                let reason = if now >= w.deadline {
+                let reason = if now >= w.deadline && w.in_host.load(Ordering::SeqCst) {
+                    KILL_HOST
+                } else if now >= w.deadline {
                     KILL_TIMEOUT
                 } else if rss_over(w.pid, w.max_rss) {
                     KILL_MEMORY

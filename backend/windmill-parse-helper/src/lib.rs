@@ -26,7 +26,41 @@ use std::path::PathBuf;
 pub use api::*;
 pub use config::{config as limits, Config};
 pub use metrics::{stats, Stats};
-pub use pool::HELPER_ARG;
+pub use pool::{set_workspace_payers, HELPER_ARG};
+
+/// An operation another crate runs in helper processes: it reads its input, may ask the
+/// caller for values with [`host_call`], and returns its output or an error message.
+pub type ExtensionFn = fn(input: &str) -> Result<String, String>;
+
+/// In a helper process running an [`ExtensionFn`], asks the caller for a value and waits for
+/// it; the caller answers with the `host` it gave [`call_extension_blocking`].
+pub fn host_call(kind: &str, arg: &str) -> String {
+    helper::host_call(kind, arg)
+}
+
+fn extensions() -> &'static std::sync::RwLock<std::collections::HashMap<&'static str, ExtensionFn>> {
+    static EXTENSIONS: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashMap<&'static str, ExtensionFn>>,
+    > = std::sync::OnceLock::new();
+    EXTENSIONS.get_or_init(Default::default)
+}
+
+/// Makes `run` available under `name` to [`call_extension_blocking`]. Register before
+/// [`run_as_helper_if_requested`], so that helper processes have it too.
+pub fn register_extension(name: &'static str, run: ExtensionFn) {
+    extensions()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(name, run);
+}
+
+pub(crate) fn extension(name: &str) -> Option<ExtensionFn> {
+    extensions()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(name)
+        .copied()
+}
 
 /// Where a parse comes from, for the log line written when a helper is stopped. Never carries
 /// the source itself.
