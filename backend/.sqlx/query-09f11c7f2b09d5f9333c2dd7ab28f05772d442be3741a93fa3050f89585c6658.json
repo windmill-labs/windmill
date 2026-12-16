@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO app (workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels, icon, icon_image)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)\n             RETURNING id",
+  "query": "INSERT INTO app (workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels, icon, icon_image, sandbox_optional)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)\n             RETURNING id",
   "describe": {
     "columns": [
       {
@@ -20,12 +20,13 @@
         "Text",
         "TextArray",
         "Jsonb",
-        "Text"
+        "Text",
+        "Bool"
       ]
     },
     "nullable": [
       false
     ]
   },
-  "hash": "7639f89b445f7698f06b8183e15dfa282a01a5e12dd7f5280a2befedd3ca6f0a"
+  "hash": "09f11c7f2b09d5f9333c2dd7ab28f05772d442be3741a93fa3050f89585c6658"
 }

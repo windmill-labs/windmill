@@ -302,8 +302,9 @@
 				sendUserToast('Loaded from YAML/JSON')
 				seededFrom('an import')
 				const importedSummary = ('value' in importRaw ? importRaw.summary : '') ?? ''
-				const importedPolicy =
-					('value' in importRaw ? importRaw.policy : undefined) ?? defaultPolicy
+				const statedPolicy = 'value' in importRaw ? importRaw.policy : undefined
+				// The import becomes a new app, which runs isolated whatever the file says.
+				const importedPolicy = statedPolicy ? { ...statedPolicy, sandbox: true } : defaultPolicy
 				savedApp = {
 					summary: importedSummary,
 					value: importedValue,

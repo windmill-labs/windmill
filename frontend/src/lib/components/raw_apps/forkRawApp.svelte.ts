@@ -33,12 +33,13 @@ export async function saveRawAppFork(
 		runnables: $state.snapshot(source.runnables),
 		data: $state.snapshot(source.data),
 		// The forker's identity, since the source's would publish as its owner, but the
-		// source's sandbox and SDK scopes: the copied code's SDK calls depend on them.
+		// source's SDK scopes: the copied code's SDK calls depend on them. The copy is a new
+		// app, so it runs isolated.
 		policy: {
 			on_behalf_of: user?.username.includes('@') ? user.username : `u/${user?.username}`,
 			on_behalf_of_email: user?.email,
 			execution_mode: 'publisher',
-			sandbox: source.policy?.sandbox ?? false,
+			sandbox: true,
 			frontend_sdk_scopes: $state.snapshot(source.policy?.frontend_sdk_scopes)
 		},
 		// Without it the fork would deploy under its `draft_<uuid>` storage path.
