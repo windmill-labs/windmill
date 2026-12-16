@@ -1233,6 +1233,22 @@ async fn offboard_user_from_workspace<'c>(
     .await?;
     triggers_reassigned += mcp_toolsets_count;
 
+    // Rewrite `u/{username}/...` patterns inside `scripts` and `flows` arrays across all
+    // toolsets in the workspace (including those stored in shared folders).
+    sqlx::query(
+        "UPDATE mcp_toolset SET \
+            scripts = ARRAY(SELECT REGEXP_REPLACE(elem, '^u/' || $1 || '/(.*)', $2 || '/\\1') FROM unnest(scripts) AS elem), \
+            flows = ARRAY(SELECT REGEXP_REPLACE(elem, '^u/' || $1 || '/(.*)', $2 || '/\\1') FROM unnest(flows) AS elem) \
+         WHERE workspace_id = $3 \
+           AND (EXISTS (SELECT 1 FROM unnest(scripts) AS s WHERE starts_with(s, 'u/' || $1 || '/')) \
+                OR EXISTS (SELECT 1 FROM unnest(flows) AS f WHERE starts_with(f, 'u/' || $1 || '/')))",
+    )
+    .bind(username)
+    .bind(&new_prefix)
+    .bind(w_id)
+    .execute(&mut **tx)
+    .await?;
+
     crate::users::move_handler_paths(
         tx,
         w_id,

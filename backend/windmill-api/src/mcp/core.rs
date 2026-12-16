@@ -713,11 +713,14 @@ pub async fn extract_and_store_workspace_id(
             .extensions_mut()
             .insert(WorkspaceId(workspace_id.clone()));
     }
-    let uri_path = request.uri().path().trim_start_matches('/').to_string();
-    if !uri_path.is_empty() {
+    let raw_uri_path = request.uri().path().trim_start_matches('/');
+    if !raw_uri_path.is_empty() {
+        let decoded = urlencoding::decode(raw_uri_path)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| raw_uri_path.to_string());
         request
             .extensions_mut()
-            .insert(windmill_mcp::common::ToolsetPath(uri_path));
+            .insert(windmill_mcp::common::ToolsetPath(decoded));
     }
     next.run(request).await
 }
@@ -726,10 +729,18 @@ pub async fn extract_and_store_workspace_id(
 /// a client requests: without it, Claude requests every scope the metadata lists, read-only
 /// included, and the consent page would then default to read-only access.
 fn www_authenticate_value(base_url: &str, endpoint: &str) -> String {
+    www_authenticate_value_with_scope(base_url, endpoint, "mcp:all")
+}
+
+fn www_authenticate_value_with_scope(
+    base_url: &str,
+    endpoint: &str,
+    windmill_scope: &str,
+) -> String {
     let scope = if super::external_idp::configured().is_some() {
         super::external_idp::REQUESTED_SCOPES
     } else {
-        "mcp:all"
+        windmill_scope
     };
     format!(
         "Bearer resource_metadata=\"{base_url}/.well-known/oauth-protected-resource{endpoint}\", \
@@ -767,11 +778,14 @@ pub async fn add_www_authenticate_header(
     if response.status() == StatusCode::UNAUTHORIZED {
         let base_url = BASE_URL.load();
 
-        let endpoint = match toolset_path {
-            Some(ref path) => format!("/api/mcp/w/{}/mcp/{}", workspace_id, path),
-            None => format!("/api/mcp/w/{}/mcp", workspace_id),
+        let www_authenticate = match toolset_path {
+            Some(ref path) => {
+                let endpoint = format!("/api/mcp/w/{}/mcp/{}", workspace_id, path);
+                let toolset_scope = format!("mcp:toolset:{path}");
+                www_authenticate_value_with_scope(&base_url, &endpoint, &toolset_scope)
+            }
+            None => www_authenticate_value(&base_url, &format!("/api/mcp/w/{}/mcp", workspace_id)),
         };
-        let www_authenticate = www_authenticate_value(&base_url, &endpoint);
 
         // Reconstruct response with the new header
         let (mut parts, body) = response.into_parts();
