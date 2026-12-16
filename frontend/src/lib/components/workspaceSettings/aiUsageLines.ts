@@ -1,3 +1,6 @@
+import { get } from 'svelte/store'
+import { scriptPathToHref } from '$lib/scripts'
+import { hubBaseUrlStore } from '$lib/stores'
 import { AGENT_STEP_ID, agentOfChatPath } from '../flows/conversations/agentEditorChat'
 
 /** The icon the workspace lists draw for what ran: an evaluation and its judges run as the agent. */
@@ -100,7 +103,7 @@ export function describeRunnable(owner: string): LineInfo {
 		kind,
 		title: path.slice(path.lastIndexOf('/') + 1),
 		subtitle: path,
-		href: kind === 'app' ? `/apps/get/${path}` : `/scripts/get/${path}`
+		href: kind === 'app' ? `/apps/get/${path}` : scriptPathToHref(path, get(hubBaseUrlStore))
 	}
 }
 

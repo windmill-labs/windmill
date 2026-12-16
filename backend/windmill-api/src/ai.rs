@@ -2178,7 +2178,12 @@ fn script_usage_line(job: &UsageJob) -> Option<(String, Option<uuid::Uuid>, Stri
     if let Some(app) = &job.app {
         return Some((path.to_string(), None, format!("app:{app}")));
     }
-    let saved = |saved: bool| saved.then(|| format!("script:{path}")).unwrap_or_default();
+    let is_saved = matches!(job.kind.as_str(), "script" | "script_hub");
+    let saved = || {
+        is_saved
+            .then(|| format!("script:{path}"))
+            .unwrap_or_default()
+    };
     match (&job.parent, &job.flow_step_id) {
         // A tool's calls are its agent step's, as a nested agent tool's are.
         (Some(agent), _) if agent.kind == "aiagent" => {
@@ -2195,19 +2200,15 @@ fn script_usage_line(job: &UsageJob) -> Option<(String, Option<uuid::Uuid>, Stri
             } else {
                 (caller, agent.parent_job)
             };
-            Some((caller.to_string(), flow_job, saved(job.kind == "script")))
+            Some((caller.to_string(), flow_job, saved()))
         }
         (Some(flow), Some(step_id))
             if matches!(flow.kind.as_str(), "flow" | "flowpreview" | "flownode") =>
         {
             let flow_path = flow.path.as_deref().unwrap_or(NO_PATH);
-            Some((
-                format!("{flow_path}/{step_id}"),
-                Some(flow.id),
-                saved(job.kind == "script"),
-            ))
+            Some((format!("{flow_path}/{step_id}"), Some(flow.id), saved()))
         }
-        _ if job.kind == "script" => Some((path.to_string(), None, saved(true))),
+        _ if is_saved => Some((path.to_string(), None, saved())),
         // A test run in an editor: its path may name no saved script, as an app runnable's does.
         _ => Some((NO_PATH.to_string(), None, String::new())),
     }
@@ -2953,6 +2954,10 @@ mod tests {
         assert_eq!(
             line(job("script", Some("f/x/s"), None, None)),
             owned("f/x/s", None, "script:f/x/s")
+        );
+        assert_eq!(
+            line(job("script_hub", Some("hub/7/openai/ask"), None, None)),
+            owned("hub/7/openai/ask", None, "script:hub/7/openai/ask")
         );
         assert_eq!(
             line(job("preview", Some("f/x/app/ask"), None, None)),
