@@ -20,7 +20,7 @@ import type { VisibilityKey } from '$lib/roleCapabilities'
  *
  * Every entry names a page for the breadcrumb, and its `icon` goes there too. Only the entries
  * `SidebarContent`'s `MAIN_MENU_EXTRAS` also lists become sidebar links from here — Schedules,
- * HTTP routes, MCP, Workers and Audit logs are grouped differently there and carry their own row,
+ * HTTP routes, MCP servers, Workers and Audit logs are grouped differently there and carry their own row,
  * so for those five the `visibilityKey` below goes unread. Keep the labels in step with those rows
  * by hand.
  */
