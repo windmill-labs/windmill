@@ -280,8 +280,8 @@ pub struct AppWithLastVersion {
     #[sqlx(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<serde_json::Value>,
-    /// The app was not isolated when new apps started running isolated, so its deployer may
-    /// turn isolation on and off.
+    /// The app existed when new apps started running isolated, so its deployer may turn
+    /// isolation on and off.
     /// Read by `get_app` and `get_app_lite` only; elsewhere it reads as `false`.
     #[sqlx(default)]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2956,7 +2956,8 @@ pub(crate) enum BuilderAppWrite {
 }
 
 /// Holds an app to sandbox isolation unless it is marked `app.sandbox_optional`: set by the
-/// migration on every app that was not sandboxed then, and kept by fork, restore and rename.
+/// migrations on every app that existed when new apps started running isolated, kept by fork,
+/// restore and rename, and dropped when an update converts the app to the other kind.
 /// `sandbox_optional` is read from the stored row, never from the request.
 fn require_isolation_unless_optional(
     path: &str,
@@ -3508,13 +3509,20 @@ fn custom_path_conflict_error(
 /// a puller parses with last-duplicate-wins JSON semantics. Mirror both — strip
 /// first, then parse to `serde_json::Value` — so a key that looks safe on the
 /// wire but is unsafe once stored cannot slip past.
-fn validate_raw_app_path_keys(value: &RawValue) -> Result<()> {
+fn validate_raw_app_value(value: &RawValue) -> Result<()> {
     let stored = strip_json_nul(value.get());
     // Fail closed on a value we can't parse: `Box<RawValue>` accepts JSON nested
     // past serde's recursion limit while `Value` does not, so a value that fails
     // here could hide a traversal key in a part we never inspected.
     let parsed: serde_json::Value = serde_json::from_str(&stored)
         .map_err(|e| Error::BadRequest(format!("raw app value could not be validated: {e}")))?;
+    // The low-code editor renders a `grid` in the page, so a full-code app carrying one would
+    // be rendered there under the full-code app's isolation answers.
+    if parsed.get("grid").is_some() {
+        return Err(Error::BadRequest(
+            "a full-code app value cannot carry a low-code `grid`".to_string(),
+        ));
+    }
     for map in ["files", "runnables"] {
         let Some(entries) = parsed.get(map).and_then(|f| f.as_object()) else {
             continue;
@@ -3641,7 +3649,7 @@ async fn create_app_internal<'a>(
         (icon, IconImage::Clear | IconImage::Keep) => (icon, None),
     };
     if raw_app {
-        validate_raw_app_path_keys(&app.value.0)?;
+        validate_raw_app_value(&app.value.0)?;
     }
     windmill_common::worker::check_deno_enabled_in_app(w_id, &app.value.0)?;
     windmill_common::worker::check_ansible_enabled_in_app(&app.value.0)?;
@@ -4736,7 +4744,7 @@ async fn update_app_internal<'a>(
 
     if raw_app {
         if let Some(value) = ns.value.as_ref() {
-            validate_raw_app_path_keys(&value.0)?;
+            validate_raw_app_value(&value.0)?;
         }
     }
     if let Some(value) = ns.value.as_ref() {
@@ -4818,7 +4826,9 @@ async fn update_app_internal<'a>(
     // value deployed through the wrong one converts the app and strands its bundle.
     // `FOR UPDATE` holds the app row until this transaction appends its own version,
     // so a concurrent deploy of the other kind can't land between check and append.
-    if ns.value.is_some() && !ns.allow_kind_change.unwrap_or(false) {
+    // A conversion the caller allows makes it a new app of the other kind, which runs
+    // isolated: the policy is rewritten below with `sandbox_optional` dropped.
+    let kind_changes = if ns.value.is_some() {
         let deployed_version = sqlx::query_scalar!(
             "SELECT versions[array_upper(versions, 1)] FROM app
              WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
@@ -4838,8 +4848,13 @@ async fn update_app_internal<'a>(
             }
             None => None,
         };
-        reject_kind_change(path, raw_app, deployed_raw_app)?;
-    }
+        if !ns.allow_kind_change.unwrap_or(false) {
+            reject_kind_change(path, raw_app, deployed_raw_app)?;
+        }
+        deployed_raw_app.is_some_and(|deployed| deployed != raw_app)
+    } else {
+        false
+    };
 
     // Under the row lock, so a policy naming someone else cannot land between this check and
     // the version appended below.
@@ -4867,6 +4882,7 @@ async fn update_app_internal<'a>(
         // what the derived grants describe: skipping the UPDATE here would keep
         // the grants keyed to the sources this deploy just replaced.
         || derived_triggerables.is_some()
+        || kind_changes
     {
         let mut sqlb = SqlBuilder::update_table("app");
         sqlb.and_where_eq("path", "?".bind(&path));
@@ -4999,7 +5015,11 @@ async fn update_app_internal<'a>(
         // no policy at all, in which case the rest of the deployed one carries
         // over. Either way a policy is about to be written wholesale.
         let caller_sent_policy = ns.policy.is_some();
-        if caller_sent_policy || derived_triggerables.is_some() || ns.execution_mode.is_some() {
+        if caller_sent_policy
+            || derived_triggerables.is_some()
+            || ns.execution_mode.is_some()
+            || kind_changes
+        {
             // One locked read serving everything below: the mode an omitted one
             // inherits, the already-anonymous check, and the policy a source
             // deploy or a mode-only change carries over. FOR UPDATE holds the row
@@ -5013,12 +5033,14 @@ async fn update_app_internal<'a>(
             )
             .fetch_optional(&mut *tx)
             .await?;
-            let sandbox_optional = deployed_row.as_ref().is_some_and(|r| r.sandbox_optional);
+            let sandbox_optional =
+                !kind_changes && deployed_row.as_ref().is_some_and(|r| r.sandbox_optional);
             let deployed = deployed_row.map(|r| r.policy);
             let deployed_policy = deployed
                 .as_ref()
                 .and_then(|p| serde_json::from_value::<Policy>(p.clone()).ok());
 
+            let stated_sandbox = ns.policy.as_ref().and_then(|p| p.sandbox);
             let mut npolicy = match ns.policy.take() {
                 Some(npolicy) => npolicy,
                 None if deployed.is_none() => {
@@ -5035,6 +5057,18 @@ async fn update_app_internal<'a>(
                 npolicy.triggerables = None;
                 npolicy.triggerables_v2 = Some(triggerables);
             }
+            // A policy that does not state `sandbox` keeps the app's current setting, and the
+            // stored policy always states it, so no reader depends on what a missing key means.
+            npolicy.sandbox = match stated_sandbox {
+                Some(stated) => Some(stated),
+                None if kind_changes => Some(true),
+                None => Some(
+                    deployed_policy
+                        .as_ref()
+                        .and_then(|d| d.sandbox)
+                        .unwrap_or(true),
+                ),
+            };
             require_isolation_unless_optional(path, &mut npolicy, sandbox_optional)?;
             if let Some(mode) = ns.execution_mode {
                 // A policy write from someone who cannot keep the run-as user rebinds it
@@ -5143,6 +5177,9 @@ async fn update_app_internal<'a>(
                     Error::BadRequest(format!("failed to serialize policy: {}", e))
                 })?),
             );
+            if kind_changes {
+                sqlb.set("sandbox_optional", "false");
+            }
         }
 
         sqlb.returning("path");
@@ -9012,7 +9049,7 @@ mod app_secret_tests {
 
 #[cfg(test)]
 mod raw_app_file_key_tests {
-    use super::validate_raw_app_path_keys;
+    use super::validate_raw_app_value;
     use serde_json::value::RawValue;
 
     fn value_with_files(files: &str) -> Box<RawValue> {
@@ -9022,7 +9059,7 @@ mod raw_app_file_key_tests {
     #[test]
     fn accepts_app_root_relative_keys() {
         let v = value_with_files(r#"{"/index.tsx":"x","/src/util.ts":"y","/package.json":"{}"}"#);
-        validate_raw_app_path_keys(&v).expect("legit keys must be accepted");
+        validate_raw_app_value(&v).expect("legit keys must be accepted");
     }
 
     #[test]
@@ -9038,7 +9075,7 @@ mod raw_app_file_key_tests {
         ] {
             let v = value_with_files(files);
             assert!(
-                validate_raw_app_path_keys(&v).is_err(),
+                validate_raw_app_value(&v).is_err(),
                 "traversal key must be rejected: {files}"
             );
         }
@@ -9052,16 +9089,24 @@ mod raw_app_file_key_tests {
         )
         .unwrap();
         assert!(
-            validate_raw_app_path_keys(&v).is_err(),
+            validate_raw_app_value(&v).is_err(),
             "a runnable id with a `..` segment must be rejected"
         );
     }
 
     #[test]
     fn ignores_values_without_a_files_object() {
-        // A low-code app value has no `files` map to police; validation is a no-op.
-        let v = RawValue::from_string(r#"{"grid":[]}"#.to_string()).unwrap();
-        validate_raw_app_path_keys(&v).expect("no `files` means nothing to reject");
+        let v = RawValue::from_string(r#"{"data":{}}"#.to_string()).unwrap();
+        validate_raw_app_value(&v).expect("no `files` means nothing to reject");
+    }
+
+    #[test]
+    fn rejects_a_low_code_grid() {
+        let v = value_with_files(r#"{"/index.tsx":"x"}"#);
+        let mut with_grid: serde_json::Value = serde_json::from_str(v.get()).unwrap();
+        with_grid["grid"] = serde_json::json!([]);
+        let v = RawValue::from_string(with_grid.to_string()).unwrap();
+        assert!(validate_raw_app_value(&v).is_err());
     }
 
     #[test]
@@ -9073,7 +9118,7 @@ mod raw_app_file_key_tests {
         let v =
             RawValue::from_string(format!(r#"{{"files":{{"/ok.ts":"x"}},"d":{deep}}}"#)).unwrap();
         assert!(
-            validate_raw_app_path_keys(&v).is_err(),
+            validate_raw_app_value(&v).is_err(),
             "a value too deeply nested to parse must be rejected"
         );
     }
@@ -9084,7 +9129,7 @@ mod raw_app_file_key_tests {
         // NUL is stripped before storage, leaving `/../escape.ts` for a puller.
         let v = value_with_files(r#"{"/..\u0000/escape.ts":"y"}"#);
         assert!(
-            validate_raw_app_path_keys(&v).is_err(),
+            validate_raw_app_value(&v).is_err(),
             "a key that becomes a traversal after NUL-stripping must be rejected"
         );
     }
@@ -9098,7 +9143,7 @@ mod raw_app_file_key_tests {
         )
         .unwrap();
         assert!(
-            validate_raw_app_path_keys(&v).is_err(),
+            validate_raw_app_value(&v).is_err(),
             "the last of duplicate `files` fields must be validated"
         );
     }

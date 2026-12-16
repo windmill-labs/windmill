@@ -1,0 +1,1 @@
+-- Nothing to undo: the up migration only widens `sandbox_optional` and states the value apps already had.

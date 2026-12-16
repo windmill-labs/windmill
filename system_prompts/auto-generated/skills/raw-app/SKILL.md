@@ -536,7 +536,7 @@ sandbox: true
 frontend_api: [jobs:run]
 ```
 
-A file with a `sandbox` key states both settings: `sandbox: false` turns isolation off, which only an app that was not isolated when new apps started running isolated accepts (the push refuses it for any other app, before uploading), and a missing `frontend_api` means no scopes. A new app pushed without the key runs isolated, and the push says so in one line. A file without the key leaves the deployed app's isolation and scopes as they are, so removing `sandbox: true` does not unsandbox it. `frontend_api` needs `sandbox: true`; the push fails otherwise.
+A file with a `sandbox` key states both settings: `sandbox: false` turns isolation off, which only an app that existed when new apps started running isolated accepts (the push refuses it for any other app, before uploading), and a missing `frontend_api` means no scopes. A new app pushed without the key runs isolated, and the push says so in one line. A file without the key leaves the deployed app's isolation and scopes as they are, so removing `sandbox: true` does not unsandbox it. `frontend_api` needs `sandbox: true`; the push fails otherwise.
 
 ## Reading data as the viewer
 
