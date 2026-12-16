@@ -4074,8 +4074,9 @@ pub async fn push_success_handler<'a, 'c, T: Serialize + Send + Sync>(
 /// runs as its own identity.
 fn sanitize_result<T: Serialize + Send + Sync>(result: Json<&T>) -> HashMap<String, Box<RawValue>> {
     let as_str = serde_json::to_string(result.0).unwrap_or_else(|_| "{}".to_string());
-    let args = serde_json::from_str::<HashMap<String, Box<RawValue>>>(&as_str)
+    let mut args = serde_json::from_str::<HashMap<String, Box<RawValue>>>(&as_str)
         .unwrap_or_else(|_| [("error".to_string(), RawValue::from_string(as_str).unwrap())].into());
+    windmill_common::jobs::sanitize_untrusted_args(&mut args);
     omit_untrusted_interpolation(args, windmill_common::variables::UNRESOLVED_RESOURCE)
 }
 

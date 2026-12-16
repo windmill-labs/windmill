@@ -19,7 +19,7 @@ use std::str::FromStr;
 use windmill_api_auth::{
     build_scope_path_predicate, check_run_scopes, check_scopes,
     composed::{
-        check_builder_can_name_hub, check_new_hub_paths, require_named_runnables_run_as_runner,
+        authorize_new_runnables, check_builder_can_name_hub, check_new_hub_paths,
         resolve_hub_naming,
     },
     maybe_refresh_folders, require_super_admin, ApiAuthed,
@@ -301,18 +301,7 @@ async fn authorize_new_handlers(
     new: &[RunnableRef],
     old: &[RunnableRef],
 ) -> Result<()> {
-    if authed.is_admin {
-        return Ok(());
-    }
-    let named: Vec<(bool, String)> = new
-        .iter()
-        .filter(|r| !r.path().starts_with("hub/") && !old.contains(r))
-        .map(|r| (r.is_flow(), r.path().to_string()))
-        .collect();
-    require_named_runnables_run_as_runner(db, tx, authed, w_id, &named, &[], &|_, _| {
-        Some("Schedule handler: ".to_string())
-    })
-    .await
+    authorize_new_runnables(db, tx, authed, w_id, new, old, "Schedule handler: ").await
 }
 
 async fn create_schedule(
