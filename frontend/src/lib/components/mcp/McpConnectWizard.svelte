@@ -25,9 +25,7 @@
 		ArrowRight,
 		Check,
 		Eye,
-		KeyRound,
-		Plug,
-		ShieldCheck
+		KeyRound
 	} from 'lucide-svelte'
 
 	interface Props {
@@ -111,7 +109,10 @@
 		)
 	})
 
+	const canContinue = $derived(!(workspaceMode === 'specific' && !selectedWorkspace))
+
 	function goToStep2() {
+		if (!canContinue) return
 		step = 2
 		logFeatureUsage('mcp', 'connect_wizard', { key: 'oauth_session' })
 	}
@@ -150,7 +151,7 @@
 		>
 			<span
 				class="flex h-5 w-5 items-center justify-center rounded-full text-2xs font-semibold {step === 1
-					? 'bg-accent text-white'
+					? 'bg-surface-accent-primary text-white'
 					: 'bg-surface-secondary text-primary'}"
 			>
 				{#if step > 1}
@@ -161,17 +162,18 @@
 			</span>
 			Choose scope
 		</button>
-		<div class="h-px flex-1 bg-border-normal"></div>
+		<div class="h-px flex-1 bg-border-light"></div>
 		<button
 			type="button"
-			class="flex items-center gap-1.5 font-medium {step === 2
+			disabled={!canContinue}
+			class="flex items-center gap-1.5 font-medium disabled:opacity-50 {step === 2
 				? 'text-emphasis'
 				: 'text-secondary hover:text-primary'}"
 			onclick={goToStep2}
 		>
 			<span
 				class="flex h-5 w-5 items-center justify-center rounded-full text-2xs font-semibold {step === 2
-					? 'bg-accent text-white'
+					? 'bg-surface-accent-primary text-white'
 					: 'bg-surface-secondary text-primary'}"
 			>
 				2
@@ -236,32 +238,26 @@
 				<p class="text-2xs text-secondary">{ACCESS_HINTS[accessLevel]}</p>
 			</div>
 
-			<!-- Discoverability cross-link to MCP Toolsets -->
-			<div
-				class="flex items-start gap-2.5 rounded-md border bg-surface-secondary/50 px-3 py-2.5 text-xs text-secondary"
-			>
-				<Plug size={15} class="mt-0.5 shrink-0 text-primary" />
-				<div>
-					<span class="font-medium text-primary">Need to expose specific scripts or flows as tools?</span>
-					Global Windmill MCP is for AI sessions (build, read, run). To expose curated runnables as
-					individual MCP tools, define an
-					<a
-						href="{base}/mcp"
-						class="font-medium text-accent hover:underline"
-						onclick={() => onClose?.()}
-					>
-						MCP Toolset
-					</a>
-					with its own URL.
-				</div>
-			</div>
+			<!-- Discoverability cross-link to MCP toolsets -->
+			<Alert type="info" size="xs" title="Need to expose specific scripts or flows as tools?">
+				Global Windmill MCP is for AI sessions (build, read, run). To expose curated runnables as
+				individual MCP tools, define an
+				<a
+					href="{base}/mcp"
+					class="font-medium underline"
+					onclick={() => onClose?.()}
+				>
+					MCP toolset
+				</a>
+				with its own URL.
+			</Alert>
 
 			<div class="flex justify-end">
 				<Button
 					variant="accent"
 					unifiedSize="sm"
 					endIcon={{ icon: ArrowRight }}
-					disabled={workspaceMode === 'specific' && !selectedWorkspace}
+					disabled={!canContinue}
 					onclick={goToStep2}
 				>
 					Continue
@@ -273,7 +269,7 @@
 			<!-- Auth method tabs -->
 			<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
 				<RadioCard
-					label="Sign in with OAuth (Recommended)"
+					label="Sign in with OAuth (recommended)"
 					description="No static secret — approve workspaces and scopes in your browser"
 					selected={authMethod === 'oauth'}
 					onSelect={() => (authMethod = 'oauth')}
@@ -293,7 +289,7 @@
 					<Badge color="blue">Session</Badge>
 				</div>
 				<div
-					class="flex items-center justify-between gap-2 rounded-md border bg-surface-secondary px-2.5 py-1.5"
+					class="flex items-center justify-between gap-2 rounded-md border border-light bg-surface-secondary px-2.5 py-1.5"
 				>
 					<code class="text-xs text-primary truncate">{mcpUrl}</code>
 					<CopyButton value={mcpUrl} />
@@ -301,15 +297,12 @@
 			</div>
 
 			{#if authMethod === 'oauth'}
-				<div class="flex items-start gap-2 rounded-md border bg-surface-secondary/40 px-3 py-2 text-xs text-secondary">
-					<ShieldCheck size={15} class="mt-0.5 shrink-0 text-green-600" />
-					<span>
-						Paste the URL above into Claude, ChatGPT, Cursor, or any Streamable HTTP MCP client.
-						You'll be prompted to sign in and confirm your workspace and access level.
-					</span>
-				</div>
+				<Alert type="info" size="xs" title="OAuth sign-in">
+					Paste the URL above into Claude, ChatGPT, Cursor, or any Streamable HTTP MCP client.
+					You'll be prompted to sign in and confirm your workspace and access level.
+				</Alert>
 			{:else}
-				<div class="flex flex-col gap-2.5 rounded-md border p-3">
+				<div class="flex flex-col gap-2.5 rounded-md border border-light p-3">
 					<div class="flex flex-col gap-1">
 						<label for="mcp-wizard-token-label" class="text-xs font-semibold text-emphasis">
 							Token label
