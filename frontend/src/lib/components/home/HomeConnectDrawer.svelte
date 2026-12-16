@@ -41,7 +41,7 @@ wmill sync pull`)
 			<div class="flex flex-col gap-2">
 				<div class="w-full">
 					<Tabs values={['mcp', 'cli']} bind:selected={selectedTab} wrapperClass="scrollbar-hidden">
-						<Tab value="mcp" label="MCP connections" icon={Bot} />
+						<Tab value="mcp" label="Windmill MCP" icon={Bot} />
 						<Tab value="cli" label="CLI" icon={Terminal} />
 						{#snippet content()}
 							<div class="pt-4">
