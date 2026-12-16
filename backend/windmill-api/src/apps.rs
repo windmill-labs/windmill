@@ -6520,7 +6520,8 @@ async fn sign_s3_objects() -> Result<()> {
 #[derive(Serialize)]
 struct AppUploadFileResponse {
     file_key: String,
-    delete_token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delete_token: Option<String>,
 }
 
 /// Folder of the keys the server picks for an unnamed upload (`get_random_file_name`) and the
@@ -6590,21 +6591,22 @@ fn is_non_member_caller(opt_authed: &Option<ApiAuthed>) -> bool {
 }
 
 /// A key an app names is a plain relative object path: one spelling per object, so that the
-/// pattern matched is the key written.
+/// pattern matched is the key written. One leading `/` is accepted, as the store drops it.
 #[cfg(feature = "parquet")]
 fn validate_app_file_key(file_key: &str) -> Result<()> {
-    let lower = file_key.to_ascii_lowercase();
-    let problem = if file_key.is_empty() {
+    let key = file_key.strip_prefix('/').unwrap_or(file_key);
+    let lower = key.to_ascii_lowercase();
+    let problem = if key.is_empty() {
         "is empty"
-    } else if file_key.starts_with('/') {
-        "starts with `/`"
-    } else if file_key.contains('\\') {
+    } else if key.starts_with('/') {
+        "starts with `//`"
+    } else if key.contains('\\') {
         "contains a backslash"
-    } else if file_key.chars().any(char::is_control) {
+    } else if key.chars().any(char::is_control) {
         "contains a control character"
     } else if lower.contains("%2f") || lower.contains("%5c") {
         "contains an encoded `/` or `\\`"
-    } else if file_key
+    } else if key
         .split('/')
         .any(|s| s.is_empty() || s == "." || s == "..")
     {
@@ -6617,23 +6619,17 @@ fn validate_app_file_key(file_key: &str) -> Result<()> {
     )))
 }
 
+/// The extension of a server-named upload, from the name of the file sent: kept to letters,
+/// digits, `_` and `-`, so that the key stays one file under the uploads folder.
 #[cfg(feature = "parquet")]
-fn validate_upload_extension(file_extension: Option<&str>) -> Result<()> {
-    const MAX_EXTENSION_CHARS: usize = 64;
-    match file_extension {
-        Some(ext)
-            if ext.is_empty()
-                || ext.chars().count() > MAX_EXTENSION_CHARS
-                || !ext
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-') =>
-        {
-            Err(Error::BadRequest(format!(
-                "file extension {ext:?} must be 1 to {MAX_EXTENSION_CHARS} letters, digits, `_` or `-`"
-            )))
-        }
-        _ => Ok(()),
-    }
+fn upload_extension(file_extension: Option<String>) -> Option<String> {
+    const MAX_EXTENSION_CHARS: usize = 32;
+    let ext = file_extension?
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+        .take(MAX_EXTENSION_CHARS)
+        .collect::<String>();
+    (!ext.is_empty()).then_some(ext)
 }
 
 /// What a non-member may store with an object: a valid media type, and a disposition of
@@ -6654,8 +6650,8 @@ fn validate_non_member_upload_headers(
         let mut parts = cd.split(';').map(|p| p.trim_matches(' '));
         let kind_ok = !cd.chars().any(char::is_control)
             && parts.next().is_some_and(|k| {
-            k.eq_ignore_ascii_case("inline") || k.eq_ignore_ascii_case("attachment")
-        });
+                k.eq_ignore_ascii_case("inline") || k.eq_ignore_ascii_case("attachment")
+            });
         let params_ok = parts.all(|p| {
             p.strip_prefix("filename=")
                 .and_then(|v| v.strip_prefix('"'))
@@ -6680,15 +6676,15 @@ fn validate_non_member_upload_headers(
 /// Identifies the object an upload wrote, so that its delete token removes that object and not
 /// one written at the same key later.
 #[cfg(feature = "parquet")]
-fn uploaded_object_version(
-    meta: &windmill_object_store::object_store_reexports::ObjectMeta,
-) -> String {
-    format!(
-        "{}|{}|{}",
-        meta.e_tag.as_deref().unwrap_or(""),
-        meta.last_modified.timestamp_micros(),
-        meta.size
-    )
+fn uploaded_object_version(e_tag: Option<&str>, size: u64) -> String {
+    format!("{}|{size}", e_tag.unwrap_or(""))
+}
+
+/// The store refused to say whether an object exists: credentials that may write but not read.
+#[cfg(feature = "parquet")]
+fn is_read_refused(e: &windmill_object_store::object_store_reexports::ObjectStoreError) -> bool {
+    use windmill_object_store::object_store_reexports::ObjectStoreError as E;
+    matches!(e, E::PermissionDenied { .. } | E::Unauthenticated { .. })
 }
 
 /// In publisher mode a member uses the app's files as its publisher only if they can read the
@@ -6865,8 +6861,11 @@ async fn upload_s3_file_from_app(
                 Some(input) => (Some(input), file_key),
                 None => match admitting_inputs.first() {
                     Some(input) => {
-                        let relocated =
-                            format!("{APP_UPLOADS_FOLDER}{}/{file_key}", Uuid::new_v4());
+                        let relocated = format!(
+                            "{APP_UPLOADS_FOLDER}{}/{}",
+                            Uuid::new_v4(),
+                            file_key.strip_prefix('/').unwrap_or(&file_key)
+                        );
                         (Some(input), relocated)
                     }
                     None => (None, file_key),
@@ -6974,8 +6973,7 @@ async fn upload_s3_file_from_app(
 
             // for now, we place all files into `windmill_uploads` folder with a random name
             // TODO: make the folder configurable via the workspace settings
-            validate_upload_extension(query.file_extension.as_deref())?;
-            let file_key = get_random_file_name(query.file_extension);
+            let file_key = get_random_file_name(upload_extension(query.file_extension));
             let db_with_opt_authed =
                 DbWithOptAuthed::from_authed(&on_behalf_authed, db.clone(), None);
             let (_, s3_resource_opt) = get_workspace_s3_resource_and_check_paths(
@@ -7086,6 +7084,8 @@ async fn upload_s3_file_from_app(
     // A non-member only adds objects: what is already stored stays as it is, and the delete token
     // below then always names an object this request created. The check and the write are not
     // atomic; a concurrent writer of the same key wins either way.
+    // Storage whose credentials cannot read keeps the upload, without a delete token for it.
+    let mut issue_delete_token = true;
     if non_member {
         match s3_client.head(&object_path).await {
             Ok(_) => {
@@ -7097,6 +7097,7 @@ async fn upload_s3_file_from_app(
             Err(windmill_object_store::object_store_reexports::ObjectStoreError::NotFound {
                 ..
             }) => {}
+            Err(e) if is_read_refused(&e) => issue_delete_token = false,
             Err(e) => return Err(windmill_object_store::object_store_error_to_error(e)),
         }
     }
@@ -7141,9 +7142,16 @@ async fn upload_s3_file_from_app(
     #[cfg(any(not(feature = "parquet"), feature = "enterprise"))]
     let max_size: Option<usize> = None;
 
-    match upload_file_from_req(s3_client.clone(), &file_key, request, options, max_size).await {
-        Ok((_, _size)) =>
-        {
+    let put_result = match upload_file_from_req(
+        s3_client.clone(),
+        &file_key,
+        request,
+        options,
+        max_size,
+    )
+    .await
+    {
+        Ok((put_result, _size)) => {
             #[cfg(all(feature = "parquet", not(feature = "enterprise")))]
             if _is_workspace_storage {
                 bump_storage_usage(
@@ -7154,20 +7162,24 @@ async fn upload_s3_file_from_app(
                 )
                 .await;
             }
+            (put_result, _size)
         }
         Err(e) => {
             #[cfg(all(feature = "parquet", not(feature = "enterprise")))]
             spawn_storage_usage_recount_floored(&db, &w_id);
             return Err(e);
         }
-    }
+    };
 
-    let object_version = s3_client
-        .head(&object_path)
-        .await
-        .map_err(windmill_object_store::object_store_error_to_error)?;
+    if !issue_delete_token {
+        return Ok(Json(AppUploadFileResponse { file_key, delete_token: None }));
+    }
+    let (put_result, size) = put_result;
     let delete_token = jwt::encode_with_internal_secret(S3DeleteTokenClaims {
-        object_version: Some(uploaded_object_version(&object_version)),
+        object_version: Some(uploaded_object_version(
+            put_result.e_tag.as_deref(),
+            size as u64,
+        )),
         file_key: file_key.clone(),
         on_behalf_of_email,
         permissioned_as,
@@ -7178,7 +7190,10 @@ async fn upload_s3_file_from_app(
     })
     .await?;
 
-    return Ok(Json(AppUploadFileResponse { file_key, delete_token }));
+    return Ok(Json(AppUploadFileResponse {
+        file_key,
+        delete_token: Some(delete_token),
+    }));
 }
 
 #[cfg(feature = "parquet")]
@@ -7258,17 +7273,19 @@ async fn delete_s3_file_from_app(
     };
 
     match object_version {
-        Some(expected) => {
-            let current = s3_client
-                .head(&path)
-                .await
-                .map_err(windmill_object_store::object_store_error_to_error)?;
-            if uploaded_object_version(&current) != expected {
-                return Err(Error::BadRequest(format!(
-                    "the file at {file_key:?} has changed since it was uploaded and was not deleted"
-                )));
+        // Storage that refuses reads cannot be checked; the token's holder wrote the key.
+        Some(expected) => match s3_client.head(&path).await {
+            Ok(current) => {
+                if uploaded_object_version(current.e_tag.as_deref(), current.size) != expected {
+                    return Err(Error::BadRequest(format!(
+                        "the file at {file_key:?} has changed since it was uploaded and was not \
+                         deleted"
+                    )));
+                }
             }
-        }
+            Err(e) if is_read_refused(&e) => {}
+            Err(e) => return Err(windmill_object_store::object_store_error_to_error(e)),
+        },
         None if !file_key.starts_with(APP_UPLOADS_FOLDER) => {
             return Err(Error::BadRequest(
                 "this delete token has expired: upload the file again to delete it".to_string(),
@@ -8870,8 +8887,14 @@ mod app_upload_key_tests {
         assert!(!s3_input_admits_named_key("", "any/key.txt"));
         assert!(s3_input_admits_named_key("^.*$", "any/key.txt"));
         assert!(s3_input_admits_named_key("uploads/[^/]+", "uploads/a.csv"));
-        assert!(!s3_input_admits_named_key("uploads/[^/]+", "x/uploads/a.csv"));
-        assert!(!s3_input_admits_named_key("uploads/[^/]+", "uploads/a.csv/b"));
+        assert!(!s3_input_admits_named_key(
+            "uploads/[^/]+",
+            "x/uploads/a.csv"
+        ));
+        assert!(!s3_input_admits_named_key(
+            "uploads/[^/]+",
+            "uploads/a.csv/b"
+        ));
         assert!(s3_input_admits_named_key("^a$|^b/.*$", "b/c"));
         assert!(!s3_input_admits_named_key("a|b", "ab"));
     }
@@ -8886,10 +8909,16 @@ mod app_upload_key_tests {
         assert!(non_member_may_name_key(template, "reports/2024.q1/a.csv"));
         assert_eq!(file_key_regex_literal_folder("^.*$"), None);
         assert_eq!(file_key_regex_literal_folder("^[^/]+$"), None);
-        assert_eq!(file_key_regex_literal_folder("^a/b?/.*$"), Some("a/".into()));
+        assert_eq!(
+            file_key_regex_literal_folder("^a/b?/.*$"),
+            Some("a/".into())
+        );
         assert_eq!(file_key_regex_literal_folder("^a/.*|^.*$"), None);
         assert!(!non_member_may_name_key("^.*$", "data/report.csv"));
-        assert!(non_member_may_name_key("^.*$", "windmill_uploads/x/report.csv"));
+        assert!(non_member_may_name_key(
+            "^.*$",
+            "windmill_uploads/x/report.csv"
+        ));
     }
 
     #[test]
@@ -8903,15 +8932,18 @@ mod app_upload_key_tests {
         ] {
             assert!(validate_app_file_key(ok).is_ok(), "{ok}");
         }
+        assert!(validate_app_file_key("/uploads/a.csv").is_ok());
         for bad in [
-            "", "/a", "a//b", "a/", "./a", "a/../b", "a\\b", "a\nb", "a%2Fb", "a%5cb",
+            "", "/", "//a", "a//b", "a/", "./a", "a/../b", "a\\b", "a\nb", "a%2Fb", "a%5cb",
         ] {
             assert!(validate_app_file_key(bad).is_err(), "{bad:?}");
         }
-        assert!(validate_upload_extension(Some("csv")).is_ok());
-        assert!(validate_upload_extension(Some("tar-gz_2")).is_ok());
-        assert!(validate_upload_extension(Some("x/../y")).is_err());
-        assert!(validate_upload_extension(Some("")).is_err());
+        let ext = |e: &str| upload_extension(Some(e.to_string()));
+        assert_eq!(ext("csv").as_deref(), Some("csv"));
+        assert_eq!(ext("2 final").as_deref(), Some("2final"));
+        assert_eq!(ext("x/../y").as_deref(), Some("xy"));
+        assert_eq!(ext("(1)"), Some("1".to_string()));
+        assert_eq!(ext("()"), None);
     }
 
     #[test]
@@ -8920,7 +8952,10 @@ mod app_upload_key_tests {
         assert!(validate_non_member_upload_headers(Some("text/csv; charset=utf-8"), None).is_ok());
         assert!(validate_non_member_upload_headers(Some("not a type"), None).is_err());
         for ok in ["inline", "attachment", r#"attachment; filename="a b.pdf""#] {
-            assert!(validate_non_member_upload_headers(None, Some(ok)).is_ok(), "{ok}");
+            assert!(
+                validate_non_member_upload_headers(None, Some(ok)).is_ok(),
+                "{ok}"
+            );
         }
         for bad in [
             "form-data",
@@ -8929,7 +8964,10 @@ mod app_upload_key_tests {
             r#"inline; filename*=UTF-8''x"#,
             "attachment; filename=\"x.pdf\"\r",
         ] {
-            assert!(validate_non_member_upload_headers(None, Some(bad)).is_err(), "{bad}");
+            assert!(
+                validate_non_member_upload_headers(None, Some(bad)).is_err(),
+                "{bad}"
+            );
         }
     }
 }
