@@ -3715,26 +3715,82 @@ async fn error_handler_identity(
     Ok((email.to_string(), ERROR_HANDLER_USER_GROUP.to_string()))
 }
 
-/// The `extra_args` a schedule's author wrote for one of its handlers, which runs as `run_as` when
-/// deployed on behalf of someone: see [`crate::schedule::args_readable_by`].
-pub async fn schedule_handler_args(
+/// Adds the `extra_args` configured for `handler` to `extra`, the args the server sets for it.
+/// Those and `server_keys` (args the server passes in the job's own args) keep the server's value.
+/// With `author_run_as` = `(author, run_as)`, args a schedule's author wrote for a handler running
+/// as another identity go through [`crate::schedule::args_chosen_by`]: the built-in handler
+/// identities can read what members cannot. A preset Slack handler keeps the workspace bot token in
+/// `slack`, which is what its identity reads. Returns a line for the handler job's log.
+pub async fn add_handler_extra_args(
     db: &Pool<Postgres>,
     w_id: &str,
-    schedule_permissioned_as: &str,
-    run_as: Option<&windmill_common::jobs::OnBehalfOf>,
-    args: HashMap<String, Box<RawValue>>,
-) -> windmill_common::error::Result<HashMap<String, Box<RawValue>>> {
-    match run_as {
-        Some(o) if o.permissioned_as != schedule_permissioned_as => {
-            crate::schedule::args_readable_by(
-                &mut *db.acquire().await?,
-                w_id,
-                schedule_permissioned_as,
-                args,
-            )
-            .await
-        }
-        _ => Ok(args),
+    handler: &RunnableRef,
+    extra: &mut HashMap<String, Box<RawValue>>,
+    server_keys: &[&str],
+    extra_args: Option<Json<Box<RawValue>>>,
+    author_run_as: Option<(&str, &str)>,
+) -> error::Result<Option<String>> {
+    let Some(extra_args) = extra_args else {
+        return Ok(None);
+    };
+    let Ok(mut args) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(extra_args.get())
+    else {
+        return Err(error::Error::ExecutionErr(
+            "args of scripts needs to be dict".to_string(),
+        ));
+    };
+    let mut set_by_server = args
+        .keys()
+        .filter(|k| extra.contains_key(*k) || server_keys.contains(&k.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    set_by_server.sort();
+    for k in &set_by_server {
+        args.remove(k);
+    }
+    let mut log = (!set_by_server.is_empty()).then(|| {
+        format!(
+            "Windmill sets {} for this handler, so the configured value was not passed.\n",
+            set_by_server.iter().map(|k| format!("`{k}`")).join(", ")
+        )
+    });
+    if let Some((author, run_as)) = author_run_as.filter(|(a, r)| a != r) {
+        let bot_token = format!(
+            "$res:{}",
+            windmill_common::oauth2::WORKSPACE_SLACK_BOT_TOKEN_PATH
+        );
+        let keeps_bot_token = handler
+            .preset_handler()
+            .is_some_and(|p| p.ends_with("-slack"))
+            && args.get("slack").is_some_and(|v| {
+                serde_json::from_str::<String>(v.get()).is_ok_and(|s| s == bot_token)
+            });
+        let slack_bot = keeps_bot_token
+            .then(|| args.remove_entry("slack"))
+            .flatten();
+        let chosen;
+        (args, chosen) = crate::schedule::args_chosen_by(
+            &mut *db.acquire().await?,
+            w_id,
+            author,
+            run_as,
+            &format!("Handler {}", handler.prefixed()),
+            args,
+        )
+        .await?;
+        args.extend(slack_bot);
+        log = match (log, chosen) {
+            (Some(a), Some(b)) => Some(a + b.as_str()),
+            (a, b) => a.or(b),
+        };
+    }
+    extra.extend(args);
+    Ok(log)
+}
+
+async fn append_handler_log(db: &Pool<Postgres>, job_id: &Uuid, w_id: &str, log: Option<String>) {
+    if let Some(log) = log {
+        append_logs(job_id, w_id, log, &db.into()).await;
     }
 }
 
@@ -3779,23 +3835,6 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
         extra.insert("failed_times".to_string(), to_raw_value(&failed_times));
     }
 
-    if let Some(args_v) = extra_args {
-        if let Ok(mut args_m) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(args_v.get())
-        {
-            if let Some(author) = schedule_permissioned_as {
-                args_m =
-                    schedule_handler_args(db, w_id, author, on_behalf_of.as_ref(), args_m).await?;
-            }
-            extra.extend(args_m);
-        } else {
-            return Err(error::Error::ExecutionErr(
-                "args of scripts needs to be dict".to_string(),
-            ));
-        }
-    }
-
-    let result = sanitize_result(result);
-
     let (email, permissioned_as) = if let Some(on_behalf_of) = on_behalf_of {
         (on_behalf_of.email, on_behalf_of.permissioned_as)
     } else {
@@ -3808,6 +3847,19 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
         )
         .await?
     };
+
+    let log = add_handler_extra_args(
+        db,
+        w_id,
+        on_failure,
+        &mut extra,
+        &["error"],
+        extra_args,
+        schedule_permissioned_as.map(|a| (a, permissioned_as.as_str())),
+    )
+    .await?;
+
+    let result = sanitize_result(result);
 
     let tx = PushIsolationLevel::IsolatedRoot(db.clone());
     let (uuid, tx) = push(
@@ -3850,6 +3902,7 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
     )
     .await?;
     tx.commit().await?;
+    append_handler_log(db, &uuid, handler_w_id, log).await;
     return Ok(uuid);
 }
 
@@ -3975,15 +4028,8 @@ pub async fn push_success_handler<'a, 'c, T: Serialize + Send + Sync>(
     extra.insert("started_at".to_string(), to_raw_value(&started_at));
     extra.insert("email".to_string(), to_raw_value(&email));
 
-    if let Some(args_v) = extra_args {
-        if let Ok(args_m) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(args_v.get()) {
-            extra.extend(args_m);
-        } else {
-            return Err(error::Error::ExecutionErr(
-                "args of scripts needs to be dict".to_string(),
-            ));
-        }
-    }
+    let log =
+        add_handler_extra_args(db, w_id, on_success, &mut extra, &[], extra_args, None).await?;
 
     let result = sanitize_result(result);
 
@@ -4034,6 +4080,7 @@ pub async fn push_success_handler<'a, 'c, T: Serialize + Send + Sync>(
     )
     .await?;
     tx.commit().await?;
+    append_handler_log(db, &uuid, w_id, log).await;
     return Ok(uuid);
 }
 
