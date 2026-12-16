@@ -17433,6 +17433,9 @@ paths:
                   deployed_at:
                     type: string
                     format: date-time
+                  settings_edited_by:
+                    type: string
+                    description: Who changed the app's settings since this version was deployed, without deploying one.
                   runnables:
                     type: array
                     items:

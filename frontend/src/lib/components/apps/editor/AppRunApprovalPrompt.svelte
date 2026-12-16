@@ -94,6 +94,10 @@
 				This version was deployed by <span class="font-medium text-primary">{deployedBy}</span>. Its
 				backend scripts run as you, with your access to this workspace, as the app opens and as you
 				use it.
+				{#if info?.settings_edited_by && info.settings_edited_by !== deployedBy}
+					Its settings were changed since by
+					<span class="font-medium text-primary">{info.settings_edited_by}</span>.
+				{/if}
 				{#if alsoRendersWithSession}
 					The app also runs in this page with your Windmill session.
 				{/if}

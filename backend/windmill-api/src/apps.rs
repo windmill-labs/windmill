@@ -2455,6 +2455,9 @@ struct AppRunApproval {
     settings_digest: String,
     deployed_by: String,
     deployed_at: chrono::DateTime<chrono::Utc>,
+    /// Who changed its settings since it was deployed, without deploying a version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settings_edited_by: Option<String>,
     runnables: Vec<AppRunnableView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     sdk_scopes: Vec<String>,
@@ -2604,6 +2607,7 @@ async fn get_app_run_approval(
         settings_digest: review.review_digest.to_string(),
         deployed_by: app.deployed.deployed_by,
         deployed_at: app.deployed.deployed_at,
+        settings_edited_by: app.deployed.policy_edited.as_ref().map(|(by, _)| by.clone()),
         runnables,
         sdk_scopes: app.sdk_scopes,
         changes,
