@@ -1036,16 +1036,21 @@
 			timeout = undefined
 			retryDelay = 5000
 		} else if (!timeout) {
-			timeout = setTimeout(async () => {
+			const handle = setTimeout(async () => {
 				const ws = $workspaceStore
+				let user: UserExt | undefined
 				if (!$userStore && ws) {
-					const user = await getUserExt(ws)
-					// Recovers the workspace that was left without a role. A switch
-					// mid-flight has already started the fetch for the new one, so this
-					// answer describes the workspace we left.
-					if ($workspaceStore === ws) {
-						$userStore = user
-					}
+					user = await getUserExt(ws)
+				}
+				// Superseded while awaiting: a user arrived (and may have left again, arming
+				// a newer retry) or the layout unmounted. Going on would fork a second chain
+				// or write the global store from a dead layout.
+				if (timeout !== handle) return
+				// Recovers the workspace that was left without a role. A switch
+				// mid-flight has already started the fetch for the new one, so this
+				// answer describes the workspace we left.
+				if (user && $workspaceStore === ws) {
+					$userStore = user
 				}
 				timeout = undefined
 				// A failed lookup leaves no user, and the periodic refresh only runs for a
@@ -1055,8 +1060,13 @@
 					onUserStore(undefined)
 				}
 			}, retryDelay)
+			timeout = handle
 		}
 	}
+	onDestroy(() => {
+		clearTimeout(timeout)
+		timeout = undefined
+	})
 
 	// Sticky: once opened, a drawer stays mounted, so reopening it is instant.
 	let userSettingsRequested = $state(false)
