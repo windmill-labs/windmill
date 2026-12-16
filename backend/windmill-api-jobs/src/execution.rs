@@ -2295,6 +2295,14 @@ pub async fn push_script_job_by_path_into_queue<'c>(
             run_query.skip_preprocessor,
         )
         .await?;
+    if let Some(approved) = run_query.approved_script_hash {
+        if !matches!(&job_payload, JobPayload::ScriptHash { hash, .. } if hash.0 == approved) {
+            return Err(Error::Generic(
+                StatusCode::CONFLICT,
+                format!("{script_path} was deployed again since you approved it: review it again"),
+            ));
+        }
+    }
     let resolved_delete_secs = resolve_delete_after_secs(delete_after_use, delete_after_secs);
     let scheduled_for = run_query.get_scheduled_for(&db).await?;
 

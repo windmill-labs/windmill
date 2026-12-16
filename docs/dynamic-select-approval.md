@@ -17,7 +17,11 @@ So a viewer approves each deployed version before its dynamic select functions r
   version, and Hub scripts, need no approval.
 
 Approvals live in `dynamic_select_approval`, one row per user and runnable: approving a newer
-version replaces the older one, so every deploy asks again. `DynamicInput.svelte` grays the select,
+version replaces the older one, so every deploy of the runnable asks again. A deploy of a script
+it imports does not: imports resolve at run time, as they do when the viewer presses Run, so the
+approval trusts the author for them. The run is pinned to the approved version, the script hash
+through `RunJobQuery::approved_script_hash` and a flow's code read with its version, so a deploy
+between the check and the push is refused rather than run. `DynamicInput.svelte` grays the select,
 offers the code and the approval, and reloads every input of the same runnable on the page once
 one is approved.
 

@@ -59,7 +59,6 @@ use windmill_common::workspaces::{
     check_operator_can_build, check_role_can_run, check_user_against_rule, BuilderKind,
     ProtectionRuleKind, RuleCheckResult,
 };
-use windmill_common::DYNAMIC_INPUT_CACHE;
 #[cfg(all(feature = "enterprise", feature = "instance_smtp"))]
 use windmill_common::{email_oss::send_email_html, server::load_smtp_config};
 use windmill_object_store::upload_artifact_to_store;
@@ -11869,6 +11868,20 @@ struct DeployedHelper {
     author: String,
     language: ScriptLang,
     code: String,
+    /// A flow's functions its schema names; a script's are checked by its own run.
+    declared: HashSet<String>,
+}
+
+fn check_runnable_scope(
+    authed: &ApiAuthed,
+    path: &str,
+    runnable_kind: &RunnableKind,
+) -> error::Result<()> {
+    let domain = match runnable_kind {
+        RunnableKind::Script => "scripts",
+        RunnableKind::Flow => "flows",
+    };
+    check_scopes(authed, || format!("jobs:run:{domain}:{path}"))
 }
 
 async fn deployed_helper(
@@ -11902,6 +11915,7 @@ async fn deployed_helper(
                 author: info.created_by,
                 language: info.language,
                 code,
+                declared: HashSet::new(),
             })
         }
         RunnableKind::Flow => {
@@ -11920,6 +11934,8 @@ async fn deployed_helper(
             let Some(row) = row else {
                 return Err(Error::NotFound(format!("Flow not found at path {path}")));
             };
+            let declared =
+                row.schema.as_ref().map(declared_dynamic_select_functions).unwrap_or_default();
             let helper = row
                 .schema
                 .map(serde_json::from_value::<DynamicInput>)
@@ -11934,6 +11950,7 @@ async fn deployed_helper(
                 author: row.created_by,
                 language: helper.x_windmill_dyn_select_lang,
                 code: helper.x_windmill_dyn_select_code,
+                declared,
             })
         }
     }
@@ -11991,6 +12008,7 @@ async fn get_dynamic_select_approval(
     Query(q): Query<DynamicSelectApprovalQuery>,
 ) -> error::JsonResult<DynamicSelectApproval> {
     check_role_can_run(&db, &w_id, &authed).await?;
+    check_runnable_scope(&authed, &q.path, &q.runnable_kind)?;
     if is_hub_script(&q.path, &q.runnable_kind) {
         return Ok(Json(DynamicSelectApproval {
             approved: true,
@@ -12027,6 +12045,7 @@ async fn approve_dynamic_select(
     Json(req): Json<ApproveDynamicSelect>,
 ) -> error::Result<StatusCode> {
     check_role_can_run(&db, &w_id, &authed).await?;
+    check_runnable_scope(&authed, &req.path, &req.runnable_kind)?;
     let helper =
         deployed_helper(&authed, &db, &user_db, &w_id, &req.path, &req.runnable_kind).await?;
     if req.version.parse::<i64>().ok() != Some(helper.version) {
@@ -12078,6 +12097,7 @@ async fn run_dynamic_select(
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
 
+    let mut approved_helper: Option<DeployedHelper> = None;
     match request.runnable_ref {
         DynamicSelectRunnableRef::Inline { .. } => {
             if !role_can_code(&db, &w_id, &authed).await? {
@@ -12089,24 +12109,20 @@ async fn run_dynamic_select(
         // not choose to do the way they choose to press Run.
         DynamicSelectRunnableRef::Deployed { ref path, ref runnable_kind } => {
             check_role_can_run(&db, &w_id, &authed).await?;
-            if !is_hub_script(path, runnable_kind)
-                && !helper_approved(
-                    &db,
-                    &authed,
-                    &w_id,
-                    path,
-                    runnable_kind,
-                    &deployed_helper(&authed, &db, &user_db, &w_id, path, runnable_kind).await?,
-                )
-                .await?
-            {
-                return Err(Error::Generic(
-                    StatusCode::PRECONDITION_REQUIRED,
-                    format!(
-                        "The dynamic select functions of {runnable_kind} {path} run as you: \
-                         approve this version first"
-                    ),
-                ));
+            check_runnable_scope(&authed, path, runnable_kind)?;
+            if !is_hub_script(path, runnable_kind) {
+                let helper =
+                    deployed_helper(&authed, &db, &user_db, &w_id, path, runnable_kind).await?;
+                if !helper_approved(&db, &authed, &w_id, path, runnable_kind, &helper).await? {
+                    return Err(Error::Generic(
+                        StatusCode::PRECONDITION_REQUIRED,
+                        format!(
+                            "The dynamic select functions of {runnable_kind} {path} run as you: \
+                             approve this version first"
+                        ),
+                    ));
+                }
+                approved_helper = Some(helper);
             }
         }
     }
@@ -12160,7 +12176,11 @@ async fn run_dynamic_select(
                     user_db.clone(),
                     w_id.clone(),
                     &RunnableRef::from_path(&path, false)?,
-                    RunJobQuery { dynamic_select: true, ..run_query.clone() },
+                    RunJobQuery {
+                        dynamic_select: true,
+                        approved_script_hash: approved_helper.as_ref().map(|h| h.version),
+                        ..run_query.clone()
+                    },
                     push_args,
                     None,
                 )
@@ -12204,52 +12224,13 @@ async fn run_dynamic_select(
                 };
                 tag = flow_tag;
 
-                let (dynamic_input_res, declared) =
-                    match DYNAMIC_INPUT_CACHE.get(&format!("{}:{}", w_id, path)) {
-                        Some(cached) => cached.as_ref().clone(),
-                        None => {
-                            let schema = sqlx::query_scalar!(
-                                r#"
-                            SELECT
-                                schema
-                            FROM
-                                flow
-                            WHERE
-                                workspace_id = $1 AND
-                                path = $2
-                        "#,
-                                &w_id,
-                                &path
-                            )
-                            .fetch_one(&mut *conn)
-                            .await?;
-                            let dynamic_input = schema
-                                .clone()
-                                .map(serde_json::from_value::<DynamicInput>)
-                                .transpose()?;
-
-                            let Some(dynamic_input) = dynamic_input else {
-                                return Err(Error::BadRequest(format!(
-                                    "Flow at path {} does not have a dynamic select schema",
-                                    path
-                                )));
-                            };
-                            let declared = schema
-                                .as_ref()
-                                .map(declared_dynamic_select_functions)
-                                .unwrap_or_default();
-
-                            let dynamic_input_key =
-                                windmill_common::jobs::generate_dynamic_input_key(&w_id, &path);
-                            let entry = (dynamic_input, declared);
-                            DYNAMIC_INPUT_CACHE.insert(dynamic_input_key, Arc::new(entry.clone()));
-                            entry
-                        }
-                    };
-
+                // The code approved above, not a cached schema: that could be an older version.
+                let Some(helper) = approved_helper else {
+                    return Err(Error::internal_err("deployed flow helper not read".to_string()));
+                };
                 conn.commit().await?;
 
-                if !declared.contains(&request.entrypoint_function) {
+                if !helper.declared.contains(&request.entrypoint_function) {
                     return Err(Error::BadRequest(format!(
                         "`{}` is not a dynamic-select function of the flow {path}: the function \
                          must be named by an input of its schema (`format: dynselect-<name>` or \
@@ -12257,8 +12238,10 @@ async fn run_dynamic_select(
                         request.entrypoint_function
                     )));
                 }
-
-                dynamic_input = dynamic_input_res;
+                dynamic_input = DynamicInput {
+                    x_windmill_dyn_select_code: helper.code,
+                    x_windmill_dyn_select_lang: helper.language,
+                };
                 runnable_path = Some(path);
             }
         },
