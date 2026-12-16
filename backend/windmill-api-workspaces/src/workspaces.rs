@@ -1718,7 +1718,8 @@ async fn edit_slack_command(
             &w_id
         )
         .fetch_one(&mut *tx)
-        .await?.unwrap_or(false);
+        .await?
+        .unwrap_or(false);
 
         if exists_slack_command_with_team_id {
             return Err(Error::BadRequest(
@@ -4617,7 +4618,9 @@ async fn import_pg_database(
         &schema_only_tables,
     )
     .await?;
-    let dump = extensions.dump(&db, &source_pg, schema_only, no_acl).await?;
+    let dump = extensions
+        .dump(&db, &source_pg, schema_only, no_acl)
+        .await?;
     let applied = match migrations_lock {
         Some(client) => Some(crate::datatable_migrations::read_applied_migrations(&client).await?),
         None => None,
@@ -6492,7 +6495,9 @@ fn check_default_app_path(path: &str) -> Result<()> {
     let segments: Vec<&str> = path.split('/').collect();
     let valid = segments.len() >= 3
         && matches!(segments[0], "u" | "f" | "g")
-        && segments.iter().all(|s| !s.is_empty() && *s != "." && *s != "..")
+        && segments
+            .iter()
+            .all(|s| !s.is_empty() && *s != "." && *s != "..")
         && !path
             .chars()
             .any(|c| matches!(c, '?' | '#' | '%' | '\\') || c.is_control());
@@ -8118,7 +8123,7 @@ async fn create_workspace(
     .execute(&mut *tx)
     .await?;
 
-    insert_deployers_group(&mut tx, &nw.id).await?;
+    insert_builtin_groups(&mut tx, &nw.id).await?;
 
     sqlx::query!(
         "INSERT INTO usr_to_group
@@ -9122,8 +9127,9 @@ async fn clone_macro_registry(
     target_workspace_id: &str,
 ) -> Result<()> {
     sqlx::query!(
-        "INSERT INTO macro_definition (workspace_id, name, provider_path, params, body, is_table_macro)
-         SELECT $2, name, provider_path, params, body, is_table_macro
+        "INSERT INTO macro_definition (workspace_id, name, provider_path, params, body, is_table_macro,
+             provider_hash, publisher_allowed)
+         SELECT $2, name, provider_path, params, body, is_table_macro, provider_hash, publisher_allowed
          FROM macro_definition WHERE workspace_id = $1",
         source_workspace_id,
         target_workspace_id,
@@ -10467,10 +10473,7 @@ async fn apply_forked_datatable(
     )
     .bind(forked_w_id)
     .bind(&fdt.name)
-    .bind(
-        (!copy.schema_only_tables.is_empty())
-            .then(|| serde_json::json!(copy.schema_only_tables)),
-    )
+    .bind((!copy.schema_only_tables.is_empty()).then(|| serde_json::json!(copy.schema_only_tables)))
     .execute(&mut **tx)
     .await?;
 
@@ -11819,7 +11822,11 @@ async fn write_workspace_fork(
         let started = start_post_fork_script(&db, &authed, &forked_id, &runnable).await;
         windmill_common::feature_usage::log_feature_usage(
             "post_fork_script",
-            if started.is_ok() { "started" } else { "skipped" },
+            if started.is_ok() {
+                "started"
+            } else {
+                "skipped"
+            },
             match (&started, runnable.is_flow()) {
                 (Err(_), _) => "start_failed",
                 (Ok(_), true) => "flow",
@@ -12755,8 +12762,8 @@ async fn unarchive_workspace(
     sqlx::query!("UPDATE workspace SET deleted = false WHERE id = $1", &w_id)
         .execute(&mut *tx)
         .await?;
-    // A workspace archived when the group was introduced never got it.
-    insert_deployers_group(&mut tx, &w_id).await?;
+    // A workspace archived when a built-in group was introduced never got it.
+    insert_builtin_groups(&mut tx, &w_id).await?;
 
     audit_log(
         &mut *tx,
@@ -12786,13 +12793,22 @@ async fn unarchive_workspace(
     Ok(format!("Unarchived workspace {}", &w_id))
 }
 
-async fn insert_deployers_group(tx: &mut Transaction<'_, Postgres>, w_id: &str) -> Result<()> {
+async fn insert_builtin_groups(tx: &mut Transaction<'_, Postgres>, w_id: &str) -> Result<()> {
     sqlx::query!(
         "INSERT INTO group_ (workspace_id, name, summary, extra_perms)
             VALUES ($1, $2, 'Members can preserve the original author when deploying to this workspace', '{}'::jsonb)
             ON CONFLICT DO NOTHING",
         w_id,
         windmill_common::WM_DEPLOYERS_GROUP,
+    )
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query!(
+        "INSERT INTO group_ (workspace_id, name, summary, extra_perms)
+            VALUES ($1, $2, 'Members can publish DuckDB macro libraries to this workspace', '{}'::jsonb)
+            ON CONFLICT DO NOTHING",
+        w_id,
+        windmill_common::WM_MACROS_GROUP,
     )
     .execute(&mut **tx)
     .await?;

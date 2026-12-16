@@ -75,7 +75,12 @@ struct SyncPrepass {
 // check in the materialize connection (the single-statement constraint is
 // enforced in sql_materialize.rs). Server workers only — agent (Http) workers
 // have no script cache to read deployed content from.
-async fn fetch_custom_test_body(conn: &Connection, w_id: &str, path: &str) -> Result<String> {
+async fn fetch_custom_test_body(
+    conn: &Connection,
+    job: &MiniPulledJob,
+    path: &str,
+) -> Result<String> {
+    let w_id = &job.workspace_id;
     let Connection::Sql(db) = conn else {
         return Err(Error::ExecutionErr(format!(
             "data_test custom `{path}`: custom tests require a server worker (not supported on \
@@ -89,6 +94,7 @@ async fn fetch_custom_test_body(conn: &Connection, w_id: &str, path: &str) -> Re
                 "data_test custom `{path}`: no deployed script found at this path"
             ))
         })?;
+    check_job_can_read_scripts(db, job, &[(path, hash)]).await?;
     let content =
         crate::get_script_content_by_hash(&windmill_common::scripts::ScriptHash(hash), w_id, conn)
             .await?;
@@ -103,6 +109,38 @@ async fn fetch_custom_test_body(conn: &Connection, w_id: &str, path: &str) -> Re
         )));
     }
     Ok(content.content)
+}
+
+// Another script's text a job embeds in its run is held to what the job's identity can read.
+async fn check_job_can_read_scripts(
+    db: &windmill_common::DB,
+    job: &MiniPulledJob,
+    scripts: &[(&str, i64)],
+) -> Result<()> {
+    if scripts.is_empty() {
+        return Ok(());
+    }
+    let reader: windmill_common::db::Authed =
+        match windmill_common::auth::get_job_perms(db, &job.id, &job.workspace_id).await? {
+            Some(perms) => perms.into(),
+            None => {
+                windmill_common::auth::fetch_authed_from_permissioned_as(
+                    &job.permissioned_as,
+                    &job.permissioned_as_email,
+                    &job.workspace_id,
+                    db,
+                )
+                .await?
+            }
+        };
+    windmill_common::runnable_access::check_can_read_scripts(
+        db,
+        &job.workspace_id,
+        &reader,
+        job.job_token_scopes.as_deref(),
+        scripts,
+    )
+    .await
 }
 
 // If `query` declares `// materialize <ducklake>`, return what to record plus,
@@ -536,7 +574,7 @@ fn parse_sync_drift(result: &RawValue) -> Result<(Vec<(String, String)>, Vec<Str
 async fn fetch_custom_test_bodies(
     query: &str,
     conn: &Connection,
-    w_id: &str,
+    job: &MiniPulledJob,
 ) -> Result<std::collections::HashMap<String, String>> {
     use windmill_parser::asset_parser::{parse_pipeline_annotations, DataTest};
     let ann = parse_pipeline_annotations(query);
@@ -544,7 +582,7 @@ async fn fetch_custom_test_bodies(
     for test in &ann.data_tests {
         if let DataTest::Custom { path } = test {
             if !bodies.contains_key(path) {
-                let body = fetch_custom_test_body(conn, w_id, path).await?;
+                let body = fetch_custom_test_body(conn, job, path).await?;
                 bodies.insert(path.clone(), body);
             }
         }
@@ -591,7 +629,8 @@ async fn fetch_macro_registry(
     }
     let rows = sqlx::query_as!(
         MacroRow,
-        "SELECT name, params, body, is_table_macro, provider_path FROM macro_definition WHERE workspace_id = $1",
+        "SELECT name, params, body, is_table_macro, provider_path, provider_hash, publisher_allowed \
+         FROM macro_definition WHERE workspace_id = $1",
         w_id
     )
     .fetch_all(db)
@@ -912,13 +951,17 @@ fn weave_macro_blocks(blocks: Vec<String>, injected: Vec<String>) -> Result<Vec<
 // lib redeploy applies to the next run. On agent (Http) workers — no DB — the
 // implicit path silently degrades (a called macro then fails with DuckDB's
 // clear Catalog Error) but an explicit `// use` hard-errors like custom tests.
+// Only rows `macro_not_loaded_reason` accepts are selected; a call to any other is named in the
+// job's log when `log_not_loaded`.
 async fn inject_workspace_macros(
     conn: &Connection,
-    w_id: &str,
+    job: &MiniPulledJob,
     is_macro_lib: bool,
     use_libs: &[String],
     blocks: Vec<String>,
+    log_not_loaded: bool,
 ) -> Result<Vec<String>> {
+    let w_id = &job.workspace_id;
     if is_macro_lib {
         // A library run executes its own definitions; nothing to inject.
         return Ok(blocks);
@@ -935,13 +978,72 @@ async fn inject_workspace_macros(
             return Ok(blocks);
         }
     };
-    let registry = fetch_macro_registry(db, w_id).await?;
-    if registry.is_empty() && use_libs.is_empty() {
+    let all = fetch_macro_registry(db, w_id).await?;
+    if all.is_empty() && use_libs.is_empty() {
         return Ok(blocks);
     }
-    if select_workspace_macros(&blocks, &registry, use_libs)?.is_empty() && use_libs.is_empty() {
+    let not_loaded: Vec<(&MacroRow, String)> = all
+        .iter()
+        .filter_map(|r| windmill_common::assets::macro_not_loaded_reason(&r.name, &r.provider_path, r.publisher_allowed).map(|why| (r, why)))
+        .collect();
+    let registry: std::borrow::Cow<[MacroRow]> = if not_loaded.is_empty() {
+        std::borrow::Cow::Borrowed(&all[..])
+    } else {
+        std::borrow::Cow::Owned(
+            all.iter()
+                .filter(|r| windmill_common::assets::macro_not_loaded_reason(&r.name, &r.provider_path, r.publisher_allowed).is_none())
+                .cloned()
+                .collect(),
+        )
+    };
+    for path in use_libs {
+        if !registry.iter().any(|r| &r.provider_path == path) {
+            if let Some((_, why)) = not_loaded.iter().find(|(r, _)| &r.provider_path == path) {
+                return Err(Error::ExecutionErr(format!(
+                    "`// use {path}`: its macros are not loaded: {why}"
+                )));
+            }
+        }
+    }
+    if log_not_loaded && !not_loaded.is_empty() {
+        let local = windmill_parser::duckdb_macros::locally_defined_macro_names(&blocks);
+        let names: std::collections::HashSet<String> = not_loaded
+            .iter()
+            .map(|(r, _)| r.name.clone())
+            .filter(|n| !local.contains(n))
+            .collect();
+        let mut called: Vec<String> =
+            windmill_parser::duckdb_macros::detect_macro_calls(&blocks.join("\n"), &names)
+                .into_iter()
+                .collect();
+        called.sort();
+        for name in called {
+            if let Some((r, why)) = not_loaded.iter().find(|(r, _)| r.name == name) {
+                let line = format!(
+                    "warning: macro `{name}` from library {} is not loaded into this job: {why}.\n",
+                    r.provider_path
+                );
+                append_logs(&job.id, w_id, line, conn).await;
+            }
+        }
+    }
+    let registry = &registry[..];
+    if select_workspace_macros(&blocks, registry, use_libs)?.is_empty() && use_libs.is_empty() {
         return Ok(blocks);
     }
+    // The consumer's own `// use` libraries are embedded whole by its choice, so its identity
+    // must be able to read them.
+    let mut own_libs: Vec<(&str, i64)> = vec![];
+    for path in use_libs {
+        if let Some(h) = registry
+            .iter()
+            .find(|r| &r.provider_path == path)
+            .and_then(|r| r.provider_hash)
+        {
+            own_libs.push((path.as_str(), h));
+        }
+    }
+    check_job_can_read_scripts(db, job, &own_libs).await?;
     // Every relevant provider's deployed body is fetched: its setup
     // statements are injected ahead of the definitions (a macro body may
     // reference its own lib's ATTACH, which must run before the injected
@@ -955,7 +1057,7 @@ async fn inject_workspace_macros(
     let mut lib_uses: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     let (selected, effective_use) = loop {
         let (selected, effective) =
-            resolve_macro_selection(&blocks, &registry, use_libs, &lib_uses)?;
+            resolve_macro_selection(&blocks, registry, use_libs, &lib_uses)?;
         let mut relevant: Vec<String> = effective.clone();
         for name in &selected {
             if let Some(r) = registry.iter().find(|r| &r.name == name) {
@@ -972,7 +1074,12 @@ async fn inject_workspace_macros(
             break (selected, effective);
         }
         for path in missing {
-            let content = fetch_macro_lib_body(conn, w_id, &path).await?;
+            // The version whose deploy wrote the rows, not whatever is latest at the path.
+            let hash = registry
+                .iter()
+                .find(|r| r.provider_path == path)
+                .and_then(|r| r.provider_hash);
+            let content = fetch_macro_lib_body(conn, w_id, &path, hash).await?;
             let statements = windmill_parser::duckdb_macros::parse_macro_library(&content)
                 .map_err(|e| {
                     Error::ExecutionErr(format!("macro library `{path}`: invalid content: {e}"))
@@ -984,28 +1091,37 @@ async fn inject_workspace_macros(
             lib_bodies.insert(path, statements);
         }
     };
-    let injected = plan_macro_injection(&selected, &registry, &effective_use, &lib_bodies)?;
+    let injected = plan_macro_injection(&selected, registry, &effective_use, &lib_bodies)?;
     weave_macro_blocks(blocks, injected)
 }
 
 // Fetch a macro library's deployed body — for its setup statements; the
 // macro definitions themselves come from the registry. Used both for `// use`
 // libs and for the provider of every selected macro. Same server-worker
-// fetch path as custom data tests.
-async fn fetch_macro_lib_body(conn: &Connection, w_id: &str, path: &str) -> Result<String> {
+// fetch path as custom data tests. `hash` is the version the registry rows were written by;
+// without one (a row no deploy recorded it on) the latest version at `path` is read.
+async fn fetch_macro_lib_body(
+    conn: &Connection,
+    w_id: &str,
+    path: &str,
+    hash: Option<i64>,
+) -> Result<String> {
     let Connection::Sql(db) = conn else {
         return Err(Error::ExecutionErr(
             "workspace macros require a server worker (not supported on agent workers in v1)"
                 .to_string(),
         ));
     };
-    let hash = windmill_common::get_latest_script_hash(db, path, w_id)
-        .await?
-        .ok_or_else(|| {
-            Error::ExecutionErr(format!(
-                "macro library `{path}`: no deployed script found at this path"
-            ))
-        })?;
+    let hash = match hash {
+        Some(h) => h,
+        None => windmill_common::get_latest_script_hash(db, path, w_id)
+            .await?
+            .ok_or_else(|| {
+                Error::ExecutionErr(format!(
+                    "macro library `{path}`: no deployed script found at this path"
+                ))
+            })?,
+    };
     let content =
         crate::get_script_content_by_hash(&windmill_common::scripts::ScriptHash(hash), w_id, conn)
             .await?;
@@ -1355,7 +1471,7 @@ pub async fn do_duckdb(
             // Custom-test bodies need a DB read; fetch them first so the codegen
             // itself stays pure/sync.
             let custom_test_bodies =
-                fetch_custom_test_bodies(query, conn, &job.workspace_id).await?;
+                fetch_custom_test_bodies(query, conn, job).await?;
             // A deployed script, run directly or from a flow, names an untabled target after
             // its own path. An inline flow step's path is `<flow>/<step id>`, which would name
             // one shared table per step id across every flow, so it has to name its table.
@@ -1551,10 +1667,11 @@ pub async fn do_duckdb(
             // here and the fatal probe makes `sync` unusable with macros.
             let probe_blocks = inject_workspace_macros(
                 conn,
-                &job.workspace_id,
+                job,
                 macro_ann.macros,
                 &macro_ann.use_libs,
                 probe_blocks,
+                false,
             )
             .await?;
             let alter_ddl = compute_sync_alter_ddl(
@@ -1635,10 +1752,11 @@ pub async fn do_duckdb(
         // reference the attached catalogs when DuckDB bind-checks the CREATE.
         let query_block_list = inject_workspace_macros(
             conn,
-            &job.workspace_id,
+            job,
             macro_ann.macros,
             &macro_ann.use_libs,
             query_block_list,
+            true,
         )
         .await?;
 
@@ -3297,6 +3415,8 @@ mod tests {
             body: body.to_string(),
             is_table_macro: is_table,
             provider_path: provider.to_string(),
+            provider_hash: None,
+            publisher_allowed: true,
         }
     }
 

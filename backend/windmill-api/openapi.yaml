@@ -30119,6 +30119,11 @@ paths:
                     provider_path:
                       type: string
                       description: path of the `// macros` library script
+                    not_loaded:
+                      type: string
+                      description: >-
+                        set when DuckDB jobs do not load this macro: why, and what makes
+                        them load it
 
   /w/{workspace}/assets/pipelines:
     get:

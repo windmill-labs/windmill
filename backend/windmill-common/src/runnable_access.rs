@@ -1,7 +1,8 @@
 //! What a job must pass to start a runnable that its own code picks while it runs (a
 //! workflow-as-code task): what its identity would pass to start the same runnable through the
 //! run API. Paths written in a definition are checked when the definition is saved or previewed
-//! instead (`windmill_api_auth::composed::authorize_named_runnables`).
+//! instead (`windmill_api_auth::composed::authorize_named_runnables`). A job that embeds another
+//! script's text in its own run is held to reading it the same way.
 
 use crate::{
     db::{Authed, UserDB},
@@ -141,6 +142,48 @@ pub async fn check_can_start(
         }
     }
     Ok(())
+}
+
+/// Refuses the first of `scripts` (a path and the version read) whose text a job embeds in its
+/// own run that `reader`, the job's identity, could not read through the API: `token_scopes`
+/// must grant `scripts:read:<path>` and the version must be readable under its row policies.
+pub async fn check_can_read_scripts(
+    db: &DB,
+    w_id: &str,
+    reader: &Authed,
+    token_scopes: Option<&[String]>,
+    scripts: &[(&str, i64)],
+) -> Result<()> {
+    if scripts.is_empty() {
+        return Ok(());
+    }
+    let who = &reader.email;
+    let refused = |path: &str| {
+        Error::PermissionDenied(format!(
+            "Script {path} does not exist or is not readable by {who}: give {who} read access to \
+             it to use it from this job"
+        ))
+    };
+    for (path, _) in scripts {
+        if !scopes_grant(token_scopes, &format!("scripts:read:{path}"))? {
+            return Err(refused(path));
+        }
+    }
+    let hashes: Vec<i64> = scripts.iter().map(|(_, h)| *h).collect();
+    let mut tx = UserDB::new(db.clone()).begin(reader).await?;
+    let readable: Option<Vec<i64>> = sqlx::query_scalar(
+        "SELECT array_agg(hash) FROM script WHERE workspace_id = $1 AND hash = ANY($2)",
+    )
+    .bind(w_id)
+    .bind(&hashes)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.rollback().await?;
+    let readable = readable.unwrap_or_default();
+    match scripts.iter().find(|(_, h)| !readable.contains(h)) {
+        Some((path, _)) => Err(refused(path)),
+        None => Ok(()),
+    }
 }
 
 /// The refusal for a target that is missing or not readable by `who`. One message for both: telling

@@ -54,6 +54,9 @@ struct MacroListItem {
     body: String,
     is_table: bool,
     provider_path: String,
+    /// Set when jobs do not load this macro, with why and what restores it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_loaded: Option<String>,
 }
 
 // Every workspace macro (`// macros` libraries), grouped client-side by
@@ -71,7 +74,8 @@ async fn list_macros(
     let mut tx = user_db.begin(&authed).await?;
     let rows = sqlx::query!(
         r#"SELECT m.name AS "name!", m.params AS "params!", m.body AS "body!",
-                  m.is_table_macro AS "is_table_macro!", m.provider_path AS "provider_path!"
+                  m.is_table_macro AS "is_table_macro!", m.provider_path AS "provider_path!",
+                  m.publisher_allowed AS "publisher_allowed!"
            FROM macro_definition m
            WHERE m.workspace_id = $1
              AND EXISTS (
@@ -91,6 +95,11 @@ async fn list_macros(
         rows.into_iter()
             .filter(|r| scope_allowed(&r.provider_path))
             .map(|r| MacroListItem {
+                not_loaded: windmill_common::assets::macro_not_loaded_reason(
+                    &r.name,
+                    &r.provider_path,
+                    r.publisher_allowed,
+                ),
                 name: r.name,
                 params: r.params,
                 body: r.body,

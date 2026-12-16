@@ -411,6 +411,12 @@
 			deploying scripts, flows, apps, triggers, and schedules to this workspace. Without this
 			permission, deployed items will be reassigned to the deploying user.
 		</Alert>
+	{:else if name === 'wm_macros'}
+		<Alert type="info" title="Macro publishers">
+			Members of this group, besides workspace admins, can deploy, change and remove DuckDB macro
+			libraries (scripts with a <code>// macros</code> section). Their macros run in every DuckDB job
+			of this workspace that calls them. Only admins can change who is in this group.
+		</Alert>
 	{/if}
 
 	{#if !isNew && groupPerms && instance_group && name !== 'all'}
