@@ -84,6 +84,8 @@ pub struct ClientWithScopes {
     pub pkce: bool,
     /// Set on a login client whose entry has a [`OAuthClient::logout_url`].
     pub sso_logout: Option<SsoLogout>,
+    /// Set on a Microsoft login client: the tenants its callback admits.
+    pub entra_tenancy: Option<windmill_common::oauth2::EntraTenancy>,
 }
 
 /// Where Windmill's sign-out sends a user who signed in through this provider
@@ -289,6 +291,12 @@ pub fn validate_oauths_setting(
         }
         if let Err(e) = validate_oauth_entry(name, raw, &registry) {
             errors.push(format!("{name}: {e}"));
+        } else if let Some(e) = windmill_common::oauth2::entra_login_entry_problem(
+            name,
+            raw,
+            previous.and_then(|p| p.get(name)),
+        ) {
+            errors.push(format!("{name}: {e}"));
         }
     }
     if errors.is_empty() {
@@ -380,6 +388,9 @@ pub struct OAuthClient {
     pub connect_config: Option<OAuthConfig>,
     pub login_config: Option<OAuthConfig>,
     pub tenant: Option<String>,
+    /// Entra tenant ids a Microsoft login admits; checked against the ID token's `tid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_tenants: Option<Vec<String>>,
     #[serde(default = "default_grant_types")]
     pub grant_types: Vec<String>,
     /// `Some(false)` keeps the id/secret out of client-credentials connections, so a
@@ -428,6 +439,7 @@ impl std::fmt::Debug for OAuthClient {
             .field("connect_config", &self.connect_config)
             .field("login_config", &self.login_config)
             .field("tenant", &self.tenant)
+            .field("allowed_tenants", &self.allowed_tenants)
             .field("grant_types", &self.grant_types)
             .field("share_client_credentials", &self.share_client_credentials)
             .field(
@@ -708,6 +720,7 @@ pub async fn build_client_credentials_oauth_client(
             .map(|e| e.grant_types.clone())
             .unwrap_or_else(default_grant_types),
         tenant: instance_entry.as_ref().and_then(|e| e.tenant.clone()),
+        allowed_tenants: None,
         share_client_credentials: None,
         signing_secret: None,
         pkce: None,

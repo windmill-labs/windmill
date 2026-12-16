@@ -3,7 +3,6 @@
 	import CollapseLink from './CollapseLink.svelte'
 	import IconedResourceType from './IconedResourceType.svelte'
 	import Toggle from './Toggle.svelte'
-	import { untrack } from 'svelte'
 	import { enterpriseLicense } from '$lib/stores'
 	import Button from './common/button/Button.svelte'
 	import TextInput from './text_input/TextInput.svelte'
@@ -30,62 +29,72 @@
 		gitlab: 'GitLab'
 	}
 
-	// For Microsoft SSO, tenant is embedded in the login_config URLs, so we need
-	// a local state + bidirectional sync. For Teams, we bind directly to
-	// value['tenant'] in the template — no intermediate state, no effect loops.
-	let microsoftTenant: string = $state('')
+	// For Microsoft SSO, the tenants live in the login_config URLs (several tenants:
+	// `organizations` in the URLs and the list in allowed_tenants). The field keeps what was
+	// typed while it still parses to the stored list, so a half-typed list ("a, ") is not
+	// rewritten under the cursor. For Teams, we bind directly to value['tenant'].
+	let microsoftTenantDraft: string | undefined = $state(undefined)
 
-	// Sync microsoftTenant from value.login_config whenever value changes.
-	// Uses untrack for the write to avoid circular dependencies with the
-	// push effect below. Loop termination is guaranteed because
-	// URL.split('/')[3] of a URL we constructed with tenant X always yields X.
-	$effect(() => {
-		const v = value
-		untrack(() => {
-			try {
-				if (!v) {
-					if (microsoftTenant !== '') microsoftTenant = ''
-					return
-				}
-				if (
-					name == 'microsoft' &&
-					v['login_config'] &&
-					typeof v['login_config']['auth_url'] == 'string'
-				) {
-					const urlTenant = v['login_config']['auth_url'].split('/')[3]
-					if (urlTenant !== microsoftTenant) {
-						microsoftTenant = urlTenant
-					}
-				}
-			} catch (e) {
-				console.error('Could not set tenantId', e)
-			}
-		})
+	const sharedAuthorities = ['common', 'organizations', 'consumers']
+	const tenantIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+	function parseTenants(text: string): string[] {
+		return text
+			.split(/[\s,]+/)
+			.map((t) => t.trim())
+			.filter((t) => t !== '')
+	}
+
+	function tenantsOf(v: any): string[] {
+		const authUrl = v?.['login_config']?.['auth_url']
+		if (typeof authUrl != 'string') return []
+		const allowed = v['allowed_tenants']
+		if (Array.isArray(allowed) && allowed.length > 0) return allowed
+		const authority = authUrl.split('/')[3]
+		return authority ? [authority] : []
+	}
+
+	let microsoftTenant: string = $derived.by(() => {
+		const stored = tenantsOf(value)
+		return microsoftTenantDraft !== undefined &&
+			parseTenants(microsoftTenantDraft).join(',') === stored.join(',')
+			? microsoftTenantDraft
+			: stored.join(', ')
 	})
 
-	// Push microsoftTenant edits back into value.login_config URLs.
-	$effect(() => {
-		microsoftTenant
-		if (name === 'microsoft') {
-			untrack(() => {
-				if (!value) return
-				if (microsoftTenant !== '') {
-					value = {
-						...value,
-						login_config: {
-							auth_url: `https://login.microsoftonline.com/${microsoftTenant}/oauth2/v2.0/authorize`,
-							token_url: `https://login.microsoftonline.com/${microsoftTenant}/oauth2/v2.0/token`,
-							userinfo_url: `https://graph.microsoft.com/oidc/userinfo`,
-							scopes: ['openid', 'profile', 'email']
-						}
-					}
-				} else {
-					if (value['login_config']) {
-						delete value['login_config']
-					}
-				}
-			})
+	function setMicrosoftTenant(text: string) {
+		microsoftTenantDraft = text
+		if (!value) return
+		const tenants = parseTenants(text)
+		if (tenants.join(',') === tenantsOf(value).join(',')) return
+		const { allowed_tenants: _, login_config: __, ...rest } = value
+		if (tenants.length == 0) {
+			value = rest
+			return
 		}
+		const authority = tenants.length == 1 ? tenants[0] : 'organizations'
+		value = {
+			...rest,
+			...(tenants.length > 1 ? { allowed_tenants: tenants } : {}),
+			login_config: {
+				auth_url: `https://login.microsoftonline.com/${authority}/oauth2/v2.0/authorize`,
+				token_url: `https://login.microsoftonline.com/${authority}/oauth2/v2.0/token`,
+				userinfo_url: `https://graph.microsoft.com/oidc/userinfo`,
+				scopes: ['openid', 'profile', 'email']
+			}
+		}
+	}
+
+	let microsoftTenantProblem: string | undefined = $derived.by(() => {
+		if (name != 'microsoft') return undefined
+		const tenants = parseTenants(microsoftTenant)
+		if (tenants.length == 0 || tenants.some((t) => sharedAuthorities.includes(t.toLowerCase()))) {
+			return 'Required: Microsoft sign-in is accepted only for the tenants named here. Enter your Directory (tenant) ID.'
+		}
+		if (tenants.length > 1 && tenants.some((t) => !tenantIdPattern.test(t))) {
+			return 'Several tenants are entered as Directory (tenant) IDs, e.g. 00000000-0000-0000-0000-000000000000.'
+		}
+		return undefined
 	})
 
 	let enabled = $derived(value != undefined && !(eeOnly && !$enterpriseLicense))
@@ -170,10 +179,18 @@
 							bind:value={value['tenant']}
 						/>
 					{:else}
+						<span class="block text-secondary font-normal text-xs"
+							>The Directory (tenant) ID from the app registration's Overview page. To admit several
+							tenants, separate their IDs with commas.</span
+						>
 						<TextInput
 							inputProps={{ type: 'text', placeholder: 'Tenant Id' }}
-							bind:value={microsoftTenant}
+							bind:value={() => microsoftTenant, setMicrosoftTenant}
+							error={microsoftTenantProblem}
 						/>
+						{#if microsoftTenantProblem}
+							<span class="text-red-600 dark:text-red-400 text-xs">{microsoftTenantProblem}</span>
+						{/if}
 					{/if}
 				</label>
 			{:else if login}
@@ -258,6 +275,11 @@
 											>"Accounts in this organizational directory only (Default Directory only -
 											Single tenant)"</strong
 										></li
+									>
+									<li
+										>To admit several tenants, select <strong
+											>"Accounts in any organizational directory (Multitenant)"</strong
+										> and enter each tenant's ID in the Tenant Id field</li
 									>
 								</ul>
 							</div>
