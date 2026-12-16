@@ -2077,7 +2077,9 @@ addEventListener('message', function (e) {
 	// The UI Builder reports edits to `files` on a debounce of up to 1 s; `flushFiles` makes
 	// it post what it holds and ack. Its `setFiles` arrives first, so `files` is current once
 	// this resolves. Only a builder that has posted to this iframe's window is asked: one
-	// still loading has no edits, and would never ack.
+	// still loading has no edits, and would never ack. A builder that never acks (one that
+	// predates `flushFiles`, or crashed) must not hold the deploy: after the timeout, `files`
+	// is used as it stands.
 	let uiBuilderWindow: Window | undefined = undefined
 	const flushWaiters = new Map<string, () => void>()
 	onDestroy(() => flushWaiters.forEach((resolve) => resolve()))
@@ -2086,7 +2088,14 @@ addEventListener('message', function (e) {
 		if (!target || target !== uiBuilderWindow) return Promise.resolve()
 		const id = randomUUID()
 		return new Promise((resolve) => {
-			flushWaiters.set(id, resolve)
+			const timeout = setTimeout(() => {
+				flushWaiters.delete(id)
+				resolve()
+			}, 2000)
+			flushWaiters.set(id, () => {
+				clearTimeout(timeout)
+				resolve()
+			})
 			target.postMessage({ type: 'flushFiles', id }, window.location.origin)
 		})
 	}
