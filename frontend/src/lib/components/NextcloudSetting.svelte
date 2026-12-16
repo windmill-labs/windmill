@@ -77,7 +77,7 @@
 					>Shown on the login page as "Continue with &lt;name&gt;". Leave empty to use the provider name.</span
 				>
 				<TextInput
-					inputProps={{ type: 'text', placeholder: 'Company SSO' }}
+					inputProps={{ type: 'text', placeholder: 'Nextcloud' }}
 					bind:value={value['display_name']}
 				/>
 			</label>

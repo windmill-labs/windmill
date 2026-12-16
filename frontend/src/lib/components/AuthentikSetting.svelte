@@ -70,7 +70,7 @@
 				<span class="block text-secondary font-normal text-xs"
 					>Shown on the login page as "Continue with &lt;name&gt;". Leave empty to use the provider name.</span
 				>
-				<input type="text" placeholder="Company SSO" bind:value={value['display_name']} />
+				<input type="text" placeholder="authentik" bind:value={value['display_name']} />
 			</label>
 			<label>
 				<span class="text-emphasis font-semibold text-xs">Client Id</span>

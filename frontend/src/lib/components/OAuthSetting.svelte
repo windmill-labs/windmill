@@ -22,6 +22,14 @@
 
 	let { name, value = $bindable(), login = true, eeOnly = false }: Props = $props()
 
+	// Must match the provider names Login.svelte falls back to when display_name is empty.
+	const defaultLoginName: Record<string, string> = {
+		google: 'Google',
+		microsoft: 'Microsoft',
+		github: 'GitHub',
+		gitlab: 'GitLab'
+	}
+
 	// For Microsoft SSO, tenant is embedded in the login_config URLs, so we need
 	// a local state + bidirectional sync. For Teams, we bind directly to
 	// value['tenant'] in the template — no intermediate state, no effect loops.
@@ -115,10 +123,11 @@
 				<label class="flex flex-col gap-1">
 					<span class="text-emphasis font-semibold text-xs">Display name</span>
 					<span class="block text-secondary font-normal text-xs"
-						>Shown on the login page as "Continue with &lt;name&gt;". Leave empty to use the provider name.</span
+						>Shown on the login page as "Continue with &lt;name&gt;". Leave empty to use the
+						provider name.</span
 					>
 					<TextInput
-						inputProps={{ type: 'text', placeholder: 'Company SSO' }}
+						inputProps={{ type: 'text', placeholder: defaultLoginName[name] ?? name }}
 						bind:value={value['display_name']}
 					/>
 				</label>
