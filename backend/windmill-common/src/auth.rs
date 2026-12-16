@@ -441,6 +441,14 @@ pub async fn is_super_admin_email<'c>(db: impl sqlx::PgExecutor<'c>, email: &str
     Ok(is_admin)
 }
 
+/// Whether a job's run identity lifts its tag restrictions: only for the reserved internal
+/// identities. A workspace admin can make a flow, schedule or script run as a superadmin (and can
+/// add that superadmin to the workspace), so a superadmin run identity says nothing about who
+/// chose the tag. A superadmin starting a job directly is exempt at the API, from their session.
+pub fn run_identity_lifts_tag_restrictions(email: &str) -> bool {
+    email == SUPERADMIN_SECRET_EMAIL || email == SUPERADMIN_NOTIFICATION_EMAIL
+}
+
 /// The three reserved internal identities that grant instance-superadmin at
 /// execution: `superadmin_secret@` / `superadmin_notification@` (matched on the
 /// email) and `superadmin_sync@` (matched on `permissioned_as`). They belong to
@@ -482,6 +490,27 @@ pub fn validate_on_behalf_of(
         ));
     }
     Ok(())
+}
+
+/// Says, on a refused tag, why a superadmin run identity was not exempt from it (see
+/// [`run_identity_lifts_tag_restrictions`]). Without it the refusal reads like one for an ordinary
+/// member, and the superadmin has nothing to act on. Only reads the database on the error path.
+/// Every `BadRequest` the tag checks return is a tag refusal; one that is not must not reach here.
+pub async fn explain_tag_refusal<T>(db: &DB, email: &str, w_id: &str, r: Result<T>) -> Result<T> {
+    let Err(Error::BadRequest(msg)) = r else {
+        return r;
+    };
+    if run_identity_lifts_tag_restrictions(email)
+        || !is_super_admin_email(db, email).await.unwrap_or(false)
+    {
+        return Err(Error::BadRequest(msg));
+    }
+    Err(Error::BadRequest(format!(
+        "{msg}. It runs as {email}, an instance superadmin, but only a job a superadmin starts \
+         directly may use tags reserved for other workspaces: flow steps, schedules and tasks \
+         follow the tags of {w_id}. To use this tag here, a superadmin can add {w_id} to the \
+         custom tag, or set the tag on the flow itself"
+    )))
 }
 
 pub async fn is_devops_email(db: &DB, email: &str) -> Result<bool> {

@@ -4350,16 +4350,14 @@ pub async fn handle_wac_v2_output(
                     .filter(|t| !t.is_empty() && *t != job.tag.as_str())
                 {
                     // The workflow's identity picks the tag, whichever identity the task runs as.
-                    let is_super_admin = windmill_common::auth::is_super_admin_email(
-                        db,
+                    let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(
                         &job.permissioned_as_email,
-                    )
-                    .await?;
+                    );
                     let step_args =
                         (!matches!(runnable, ChildRunnable::Parent)).then(|| own_args(step));
                     let args =
                         PushArgs { args: step_args.as_ref().unwrap_or(&parent_args), extra: None };
-                    check_tag_available_for_push(
+                    let checked = check_tag_available_for_push(
                         db,
                         &job.workspace_id,
                         tag,
@@ -4368,6 +4366,13 @@ pub async fn handle_wac_v2_output(
                         None,
                     )
                     .warn_after_seconds_with_sql(1, "check_tag_available_for_push".to_string())
+                    .await;
+                    windmill_common::auth::explain_tag_refusal(
+                        db,
+                        &job.permissioned_as_email,
+                        &job.workspace_id,
+                        checked,
+                    )
                     .await
                     .map_err(|e| match e {
                         error::Error::BadRequest(msg) => error::Error::BadRequest(format!(

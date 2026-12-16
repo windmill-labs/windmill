@@ -988,8 +988,8 @@ async fn restart_perpetual_run(
     // tag is the script's own and names no worker group to gain access to.
     if dedicated_worker != Some(true) {
         if let Some(tag) = tag.filter(|tag| !tag.is_empty()) {
-            let is_super_admin = windmill_common::auth::is_super_admin_email(db, &email).await?;
-            if let Err(e) = check_tag_available_for_push(
+            let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(&email);
+            let checked = check_tag_available_for_push(
                 db,
                 w_id,
                 tag,
@@ -997,7 +997,9 @@ async fn restart_perpetual_run(
                 is_super_admin,
                 None,
             )
-            .await
+            .await;
+            if let Err(e) =
+                windmill_common::auth::explain_tag_refusal(db, &email, w_id, checked).await
             {
                 tracing::warn!(
                     "Perpetual run {} stays on its version: the deployed version of \
@@ -7195,7 +7197,10 @@ async fn push_inner<'c, 'd>(
         };
 
         if !team_plan_status.premium || team_plan_status.is_past_due {
-            let is_super_admin = is_superadmin_cached(db, email).await?;
+            // A superadmin's identity can be any job's run identity, set by a workspace admin, so
+            // it lifts the quota only in the superadmins' own workspace.
+            let is_super_admin =
+                workspace_id == "admins" && is_superadmin_cached(db, email).await?;
 
             #[cfg(feature = "private")]
             let recovery_email = crate::jobs_ee::SCHEDULE_RECOVERY_HANDLER_USER_EMAIL;

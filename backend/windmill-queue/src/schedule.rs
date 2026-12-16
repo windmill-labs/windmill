@@ -825,8 +825,8 @@ pub async fn push_scheduled_job<'c>(
     };
 
     if let Some(tag) = tag.as_deref().filter(|t| !t.is_empty()) {
-        let is_super_admin = windmill_common::auth::is_super_admin_email(&mut *tx, &email).await?;
-        crate::check_tag_available_for_push(
+        let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(&email);
+        let checked = crate::check_tag_available_for_push(
             db,
             &schedule.workspace_id,
             &tag,
@@ -835,7 +835,9 @@ pub async fn push_scheduled_job<'c>(
             None, // no token for schedules so no scopes so no scope_tags
         )
         .warn_after_seconds_with_sql(1, "check_tag_available_for_push".to_string())
-        .await?;
+        .await;
+        windmill_common::auth::explain_tag_refusal(db, &email, &schedule.workspace_id, checked)
+            .await?;
     }
 
     tracing::info!(
