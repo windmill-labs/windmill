@@ -7217,7 +7217,7 @@ async fn push_inner<'c, 'd>(
                         && !matches!(job_payload, JobPayload::AppDependencies { .. })
                     {
                         return Err(error::Error::QuotaExceeded(format!(
-                            "User {email} has exceeded the free usage limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
+                            "The user this job runs as has exceeded the free usage limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
                         )));
                     }
 
@@ -7231,7 +7231,7 @@ async fn push_inner<'c, 'd>(
 
                     if in_queue > MAX_FREE_EXECS as i64 {
                         return Err(error::Error::QuotaExceeded(format!(
-                            "User {email} has exceeded the jobs in queue limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
+                            "The user this job runs as has exceeded the jobs in queue limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
                         )));
                     }
 
@@ -7245,7 +7245,7 @@ async fn push_inner<'c, 'd>(
 
                     if concurrent_runs > MAX_FREE_CONCURRENT_RUNS as i64 {
                         return Err(error::Error::QuotaExceeded(format!(
-                            "User {email} has exceeded the concurrent runs limit of {MAX_FREE_CONCURRENT_RUNS} that applies outside of premium workspaces."
+                            "The user this job runs as has exceeded the concurrent runs limit of {MAX_FREE_CONCURRENT_RUNS} that applies outside of premium workspaces."
                         )));
                     }
                 }

@@ -480,12 +480,28 @@ async fn get_http_route_trigger(
         None
     };
 
+    // The route's caller is told that the owner cannot be resolved, not who the owner is.
+    let owner_unresolved = |e: Error| match e {
+        Error::NotFound(_) | Error::NotAuthorized(_) | Error::PermissionDenied(_) => {
+            tracing::warn!(
+                workspace_id = %trigger.workspace_id,
+                route = %trigger.path,
+                "HTTP route owner cannot be resolved: {e}"
+            );
+            Error::PermissionDenied(
+                "The owner of this route can no longer run it. A workspace admin can reassign it."
+                    .to_string(),
+            )
+        }
+        e => e,
+    };
     let email = windmill_common::users::get_email_from_permissioned_as(
         &trigger.permissioned_as,
         &trigger.workspace_id,
         db,
     )
-    .await?;
+    .await
+    .map_err(owner_unresolved)?;
     let (username_override, caller_token_prefix) = username_override.unzip();
     let mut authed = windmill_api_auth::fetch_api_authed_from_permissioned_as(
         trigger.permissioned_as.clone(),
@@ -494,7 +510,8 @@ async fn get_http_route_trigger(
         &db,
         Some(username_override.unwrap_or(format!("HTTP-{}", trigger.path))),
     )
-    .await?;
+    .await
+    .map_err(owner_unresolved)?;
     // The run executes as the route's owner, but the caller's token is what started it.
     authed.token_prefix = caller_token_prefix.flatten();
 
