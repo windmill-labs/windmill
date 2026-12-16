@@ -11970,6 +11970,7 @@ fn is_hub_script(path: &str, runnable_kind: &RunnableKind) -> bool {
 struct DeployedHelper {
     version: i64,
     author: String,
+    deployed_at: chrono::DateTime<chrono::Utc>,
     language: ScriptLang,
     code: String,
     /// A flow's functions its schema names; a script's are checked by its own run.
@@ -12009,20 +12010,19 @@ async fn deployed_helper(
                 &path,
             )
             .await?;
-            let code = if with_script_code {
-                sqlx::query_scalar!(
-                    "SELECT content FROM script WHERE hash = $1 AND workspace_id = $2",
-                    info.hash,
-                    w_id
-                )
-                .fetch_one(db)
-                .await?
-            } else {
-                String::new()
-            };
+            let (code, deployed_at): (String, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+                "SELECT CASE WHEN $3 THEN content ELSE '' END, created_at FROM script
+                    WHERE hash = $1 AND workspace_id = $2",
+            )
+            .bind(info.hash)
+            .bind(w_id)
+            .bind(with_script_code)
+            .fetch_one(db)
+            .await?;
             Ok(DeployedHelper {
                 version: info.hash,
                 author: info.created_by,
+                deployed_at,
                 language: info.language,
                 code,
                 declared: HashSet::new(),
@@ -12055,9 +12055,15 @@ async fn deployed_helper(
                         "Flow at path {path} does not have a dynamic select schema"
                     ))
                 })?;
+            let deployed_at: chrono::DateTime<chrono::Utc> =
+                sqlx::query_scalar("SELECT created_at FROM flow_version WHERE id = $1")
+                    .bind(row.id)
+                    .fetch_one(db)
+                    .await?;
             Ok(DeployedHelper {
                 version: row.id,
                 author: row.created_by,
+                deployed_at,
                 language: helper.x_windmill_dyn_select_lang,
                 code: helper.x_windmill_dyn_select_code,
                 declared,
@@ -12066,7 +12072,8 @@ async fn deployed_helper(
     }
 }
 
-/// The caller deployed this version, or approved running its dynamic select functions as them.
+/// The caller needs no approval for this version (`run_approval::needs_approval`), or approved
+/// running its dynamic select functions as them.
 async fn helper_approved(
     db: &DB,
     authed: &ApiAuthed,
@@ -12075,21 +12082,27 @@ async fn helper_approved(
     runnable_kind: &RunnableKind,
     helper: &DeployedHelper,
 ) -> error::Result<bool> {
-    if helper.author == authed.username {
-        return Ok(true);
-    }
-    Ok(sqlx::query_scalar!(
-        "SELECT EXISTS(SELECT 1 FROM dynamic_select_approval WHERE workspace_id = $1 AND email = $2
-         AND runnable_kind = $3 AND runnable_path = $4 AND version = $5)",
+    if !crate::run_approval::needs_approval(
+        db,
         w_id,
         &authed.email,
-        runnable_kind.to_string(),
-        path,
-        helper.version
+        &helper.author,
+        helper.deployed_at,
     )
-    .fetch_one(db)
     .await?
-    .unwrap_or(false))
+    {
+        return Ok(true);
+    }
+    crate::run_approval::is_approved(
+        db,
+        w_id,
+        &authed.email,
+        &runnable_kind.to_string(),
+        path,
+        helper.version,
+        None,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -12157,6 +12170,7 @@ async fn approve_dynamic_select(
 ) -> error::Result<StatusCode> {
     check_role_can_run(&db, &w_id, &authed).await?;
     check_runnable_scope(&authed, &req.path, &req.runnable_kind)?;
+    crate::run_approval::require_interactive(&authed)?;
     let helper =
         deployed_helper(&authed, &db, &user_db, &w_id, &req.path, &req.runnable_kind, false)
             .await?;
@@ -12170,19 +12184,16 @@ async fn approve_dynamic_select(
         ));
     }
     let mut tx = db.begin().await?;
-    sqlx::query!(
-        "INSERT INTO dynamic_select_approval
-           (workspace_id, email, runnable_kind, runnable_path, version)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (workspace_id, email, runnable_kind, runnable_path)
-         DO UPDATE SET version = EXCLUDED.version, approved_at = now()",
+    crate::run_approval::record(
+        &mut tx,
         &w_id,
         &authed.email,
-        req.runnable_kind.to_string(),
+        &req.runnable_kind.to_string(),
         &req.path,
-        helper.version
+        helper.version,
+        None,
+        None,
     )
-    .execute(&mut *tx)
     .await?;
     audit_log(
         &mut *tx,

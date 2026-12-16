@@ -64,6 +64,9 @@ Open-source platform for internal tools, workflows, API integrations, background
   users, tokens or sessions.
 - **Dynamic select approval**: `docs/dynamic-select-approval.md` — why a viewer approves each
   deployed version before its dropdown code runs as them, who is exempt, and what holds anyway.
+- **Viewer-mode app approval**: `docs/viewer-mode-app-approval.md` — what a viewer approves before
+  a Viewer-mode app's runnables run as them (its version, settings and the scripts it names), the
+  routes that check it, and the exemptions it shares with dynamic selects.
 - **Audit operations**: when you add an `audit_log` call with a new operation string, or rename
   one, add it to `frontend/src/lib/components/auditLogs/auditOperations.ts`. The audit logs
   page's operation filter offers only that list, so an operation missing from it can be found

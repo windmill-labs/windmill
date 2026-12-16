@@ -1,4 +1,8 @@
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
+};
 
 /*
  * Author: Ruben Fiszel
@@ -42,7 +46,6 @@ use axum::{
     routing::{delete, get, post},
     Router,
 };
-use futures::future::{FutureExt, TryFutureExt};
 use hyper::StatusCode;
 #[cfg(feature = "parquet")]
 use itertools::Itertools;
@@ -87,7 +90,7 @@ use windmill_common::{
     variables::{build_crypt, build_crypt_with_key_suffix, encrypt, omit_untrusted_interpolation},
     worker::{to_raw_value, CLOUD_HOSTED},
     workspaces::{
-        check_deploy_rules, check_operator_can_build, check_user_against_rule,
+        check_deploy_rules, check_operator_can_build, check_role_can_run, check_user_against_rule,
         operator_builder_rights, BuilderKind, ProtectionRuleKind, RuleCheckResult,
     },
     HUB_BASE_URL,
@@ -116,6 +119,10 @@ pub fn workspaced_service(raw_app_body_limit: usize) -> Router {
         .route("/get/p/{*path}", get(get_app))
         .route("/embed_token/p/{*path}", get(get_app_embed_token_for_path))
         .route("/editor_trust/p/{*path}", get(get_app_editor_trust))
+        .route(
+            "/run_approval/p/{*path}",
+            get(get_app_run_approval).post(approve_app_run),
+        )
         .route("/preview_sdk_token", post(mint_preview_sdk_token))
         .route("/get/lite/{*path}", get(get_app_lite))
         .route("/icon/{*path}", get(get_app_icon))
@@ -2081,9 +2088,30 @@ pub async fn build_embed_token_response(
     } else {
         None
     };
+    let run_approval = match opt_authed {
+        Some(authed)
+            if policy.viewer_execution || sdk_scopes.is_some() =>
+        {
+            match live_app_version(db, w_id, app_path).await? {
+                Some((policy_text, Some(d))) => {
+                    let full_policy: Policy = serde_json::from_str(&policy_text)?;
+                    let review =
+                        review_app(db, w_id, app_path, authed, &full_policy, &d).await?;
+                    (!review.approved).then(|| RunApprovalPrompt {
+                        version: d.id,
+                        settings_digest: review.review_digest.to_string(),
+                        deployed_by: d.deployed_by,
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
     let (token, expiration) = if raw_app {
         match (&sdk_scopes, opt_authed) {
-            (Some(scopes), Some(authed)) if query.sdk_consent => {
+            // The SDK token acts as the viewer, so it waits for the same approval as the runs.
+            (Some(scopes), Some(authed)) if query.sdk_consent && run_approval.is_none() => {
                 let (t, e) = mint_raw_app_sdk_token(
                     db,
                     w_id,
@@ -2105,7 +2133,7 @@ pub async fn build_embed_token_response(
     } else {
         (None, None)
     };
-    let viewer_email = (sdk_scopes.is_some() || trust_prompt.is_some())
+    let viewer_email = (sdk_scopes.is_some() || trust_prompt.is_some() || run_approval.is_some())
         .then(|| opt_authed.map(|a| a.email.clone()))
         .flatten();
     // Whoever may view the app sees its icon, image included: a public page's tab draws it, and
@@ -2133,6 +2161,7 @@ pub async fn build_embed_token_response(
         trust_version,
         icon,
         moved_to: None,
+        run_approval,
     })
 }
 
@@ -2304,6 +2333,335 @@ async fn get_app_editor_trust(
     }))
 }
 
+/// A runnable an app's version starts on the backend: an inline script it carries, or a deployed
+/// script or flow its policy names. Frontend scripts run in the page and are not listed.
+#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord, Clone)]
+struct AppRunnableView {
+    /// `inline`, or the `runType` of a runnable named by path (`script`, `flow`, `hubscript`, …).
+    kind: String,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+    /// Who deployed the version of a runnable named by path that would run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deployed_by: Option<String>,
+}
+
+impl AppRunnableView {
+    fn label(&self) -> String {
+        match &self.path {
+            Some(path) => format!("{} {path}", self.kind),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// The inline scripts of an app value. Those named by path come from the policy, which is what
+/// decides which ones a run may name (`declared_runnables`).
+fn app_inline_runnables(value: &serde_json::Value) -> Vec<AppRunnableView> {
+    fn walk(v: &serde_json::Value, out: &mut Vec<AppRunnableView>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                let text = |o: &serde_json::Map<String, serde_json::Value>, k: &str| {
+                    o.get(k).and_then(|x| x.as_str()).map(str::to_string)
+                };
+                if let Some(serde_json::Value::Object(script)) = m.get("inlineScript") {
+                    let language = text(script, "language");
+                    if let Some(content) = text(script, "content") {
+                        if language.as_deref() != Some("frontend") {
+                            out.push(AppRunnableView {
+                                kind: "inline".to_string(),
+                                name: text(m, "name").unwrap_or_else(|| "Inline script".to_string()),
+                                path: None,
+                                language,
+                                content: Some(content),
+                                deployed_by: None,
+                            });
+                        }
+                    }
+                }
+                m.values().for_each(|v| walk(v, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(value, &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[derive(Serialize)]
+struct RunnableChanges {
+    /// The version the caller approved last.
+    since_version: i64,
+    added: Vec<String>,
+    removed: Vec<String>,
+    changed: Vec<String>,
+    /// The app's settings (its policy: execution mode, static inputs) changed.
+    settings_changed: bool,
+}
+
+fn runnable_changes(
+    since_version: i64,
+    before: &[AppRunnableView],
+    after: &[AppRunnableView],
+    settings_changed: bool,
+) -> RunnableChanges {
+    let index = |l: &[AppRunnableView]| -> HashMap<String, Vec<AppRunnableView>> {
+        let mut m: HashMap<String, Vec<AppRunnableView>> = HashMap::new();
+        for r in l {
+            m.entry(r.label()).or_default().push(r.clone());
+        }
+        m
+    };
+    let (b, a) = (index(before), index(after));
+    let mut added: Vec<String> = a.keys().filter(|k| !b.contains_key(*k)).cloned().collect();
+    let mut removed: Vec<String> = b.keys().filter(|k| !a.contains_key(*k)).cloned().collect();
+    let mut changed: Vec<String> = a
+        .iter()
+        .filter(|(k, v)| b.get(*k).is_some_and(|old| old != *v))
+        .map(|(k, _)| k.clone())
+        .collect();
+    added.sort();
+    removed.sort();
+    changed.sort();
+    RunnableChanges { since_version, added, removed, changed, settings_changed }
+}
+
+#[derive(Serialize)]
+struct AppRunApproval {
+    /// Whether the app's runnables run as the caller: it is in Viewer mode, or a raw app whose
+    /// bundle gets an SDK token.
+    runs_as_viewer: bool,
+    /// Nothing to approve: the runnables do not run as the caller, the caller or a current admin
+    /// of the workspace deployed this version, or the caller approved it with these settings.
+    approved: bool,
+    version: i64,
+    /// A string: it does not fit in a JavaScript number.
+    settings_digest: String,
+    deployed_by: String,
+    deployed_at: chrono::DateTime<chrono::Utc>,
+    runnables: Vec<AppRunnableView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sdk_scopes: Vec<String>,
+    /// What changed since the version the caller approved last, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changes: Option<RunnableChanges>,
+}
+
+struct ReadableAppVersion {
+    app_id: i64,
+    runs_as_viewer: bool,
+    sdk_scopes: Vec<String>,
+    policy: Policy,
+    deployed: DeployedVersion,
+    value: String,
+}
+
+/// The app's live version, read as the caller: only an app they can read has anything to approve.
+async fn readable_app_version(
+    authed: &ApiAuthed,
+    user_db: &UserDB,
+    w_id: &str,
+    path: &str,
+) -> Result<ReadableAppVersion> {
+    let mut tx = user_db.clone().begin(authed).await?;
+    let row: Option<(
+        i64,
+        String,
+        i64,
+        String,
+        chrono::DateTime<chrono::Utc>,
+        String,
+        bool,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    )> = sqlx::query_as(
+        "SELECT a.id, a.policy::text, av.id, av.created_by, av.created_at, av.value::text,
+                av.raw_app, a.policy_edited_by, a.policy_edited_at
+            FROM app a
+            JOIN app_version av ON av.id = a.versions[array_upper(a.versions, 1)]
+            WHERE a.workspace_id = $1 AND a.path = $2",
+    )
+    .bind(w_id)
+    .bind(path)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let (app_id, policy_text, id, deployed_by, deployed_at, value, raw_app, edited_by, edited_at) =
+        not_found_if_none(row, "App", path)?;
+    let view = parse_embed_policy(&policy_text)?;
+    let sdk_scopes = if raw_app && view.sandbox { view.frontend_sdk_scopes } else { vec![] };
+    Ok(ReadableAppVersion {
+        app_id,
+        runs_as_viewer: view.viewer_execution || !sdk_scopes.is_empty(),
+        sdk_scopes,
+        policy: serde_json::from_str(&policy_text)?,
+        deployed: DeployedVersion {
+            id,
+            deployed_by,
+            deployed_at,
+            settings_digest: settings_digest(&policy_text),
+            policy_edited: edited_by.zip(edited_at),
+        },
+        value,
+    })
+}
+
+fn runnable_label(key: &str) -> String {
+    key.replacen('/', " ", 1)
+}
+
+/// What a viewer reads before approving an app's version to run as them (`run_approval`).
+async fn get_app_run_approval(
+    authed: ApiAuthed,
+    Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
+    Path((w_id, path)): Path<(String, StripPath)>,
+) -> JsonResult<AppRunApproval> {
+    let path = path.to_path();
+    check_scopes(&authed, || format!("apps:read:{}", path))?;
+    let app = readable_app_version(&authed, &user_db, &w_id, path).await?;
+    let review = review_app(&db, &w_id, path, &authed, &app.policy, &app.deployed).await?;
+    let approved = !app.runs_as_viewer || review.approved;
+    let value: serde_json::Value = serde_json::from_str(&app.value)?;
+    let inline = app_inline_runnables(&value);
+    let mut runnables = inline.clone();
+    runnables.extend(review.pins.iter().map(|(key, pin)| {
+        let (kind, runnable_path) = key.split_once('/').unwrap_or(("script", key));
+        AppRunnableView {
+            kind: kind.to_string(),
+            name: runnable_path.to_string(),
+            path: Some(runnable_path.to_string()),
+            language: None,
+            content: None,
+            deployed_by: Some(pin.deployed_by.clone()),
+        }
+    }));
+    let changes = match review.previous.as_ref().filter(|_| !approved) {
+        Some(previous) => {
+            let mut changes = if previous.version != app.deployed.id {
+                let before: Option<String> = sqlx::query_scalar(
+                    "SELECT value::text FROM app_version WHERE id = $1 AND app_id = $2",
+                )
+                .bind(previous.version)
+                .bind(app.app_id)
+                .fetch_optional(&db)
+                .await?;
+                // The version approved may be gone (history pruned): nothing to compare with.
+                match before {
+                    Some(before) => runnable_changes(
+                        previous.version,
+                        &app_inline_runnables(&serde_json::from_str(&before)?),
+                        &inline,
+                        false,
+                    ),
+                    None => runnable_changes(previous.version, &inline, &inline, false),
+                }
+            } else {
+                runnable_changes(previous.version, &inline, &inline, false)
+            };
+            changes.settings_changed =
+                previous.settings_digest != Some(app.deployed.settings_digest);
+            for (key, pin) in &review.pins {
+                match previous.runnable_versions.get(key) {
+                    None => changes.added.push(runnable_label(key)),
+                    Some(v) if *v != pin.version => changes.changed.push(format!(
+                        "{} (deployed again by {})",
+                        runnable_label(key),
+                        pin.deployed_by
+                    )),
+                    _ => {}
+                }
+            }
+            for key in previous.runnable_versions.keys() {
+                if !review.pins.contains_key(key) {
+                    changes.removed.push(runnable_label(key));
+                }
+            }
+            Some(changes)
+        }
+        None => None,
+    };
+    Ok(Json(AppRunApproval {
+        runs_as_viewer: app.runs_as_viewer,
+        approved,
+        version: app.deployed.id,
+        settings_digest: review.review_digest.to_string(),
+        deployed_by: app.deployed.deployed_by,
+        deployed_at: app.deployed.deployed_at,
+        runnables,
+        sdk_scopes: app.sdk_scopes,
+        changes,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ApproveAppRun {
+    /// The version and the `settings_digest` the caller read, which also covers the app's
+    /// settings and the versions of the runnables it names: refused once any of those changed.
+    version: i64,
+    settings_digest: String,
+}
+
+async fn approve_app_run(
+    authed: ApiAuthed,
+    Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
+    Path((w_id, path)): Path<(String, StripPath)>,
+    Json(req): Json<ApproveAppRun>,
+) -> Result<StatusCode> {
+    let path = path.to_path();
+    check_scopes(&authed, || format!("apps:read:{}", path))?;
+    crate::run_approval::require_interactive(&authed)?;
+    let app = readable_app_version(&authed, &user_db, &w_id, path).await?;
+    let review = review_app(&db, &w_id, path, &authed, &app.policy, &app.deployed).await?;
+    if req.version != app.deployed.id
+        || req.settings_digest.parse::<i64>().ok() != Some(review.review_digest)
+    {
+        return Err(Error::Generic(
+            StatusCode::CONFLICT,
+            format!(
+                "App {path}, or a script or flow it runs, was deployed again since you read it: \
+                 review it again"
+            ),
+        ));
+    }
+    let runnable_versions: BTreeMap<String, i64> =
+        review.pins.iter().map(|(k, pin)| (k.clone(), pin.version)).collect();
+    let mut tx = db.begin().await?;
+    crate::run_approval::record(
+        &mut tx,
+        &w_id,
+        &authed.email,
+        crate::run_approval::APP_KIND,
+        path,
+        app.deployed.id,
+        Some(app.deployed.settings_digest),
+        Some(&runnable_versions),
+    )
+    .await?;
+    audit_log(
+        &mut *tx,
+        &authed,
+        "apps.run_approve",
+        ActionKind::Create,
+        &w_id,
+        Some(&format!("{path} version {}", app.deployed.id)),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 pub struct PreviewSdkTokenRequest {
     /// The app being edited. May not exist yet (a draft), so this is only used for
@@ -2419,6 +2777,19 @@ pub struct EmbedTokenResponse {
     /// nothing else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved_to: Option<String>,
+    /// Set when the app's runnables would run as this viewer (Viewer mode, or a raw app's SDK
+    /// token) and the viewer has yet to approve its live version: the app is not rendered until
+    /// they do, through `apps/run_approval`, and its runs are refused meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_approval: Option<RunApprovalPrompt>,
+}
+
+#[derive(Serialize)]
+pub struct RunApprovalPrompt {
+    pub version: i64,
+    /// A string: it does not fit in a JavaScript number.
+    pub settings_digest: String,
+    pub deployed_by: String,
 }
 
 #[derive(Serialize)]
@@ -2553,6 +2924,7 @@ pub async fn mint_app_embed_token(
         trust_version: None,
         icon: None,
         moved_to: None,
+        run_approval: None,
     })
 }
 
@@ -2686,6 +3058,8 @@ pub struct EmbedPolicyView {
     /// Raw apps: author-declared scopes for the frontend SDK token; empty when
     /// the app doesn't use the frontend SDK (non-string entries are ignored).
     pub frontend_sdk_scopes: Vec<String>,
+    /// The runnables run as the viewer.
+    pub viewer_execution: bool,
 }
 
 pub fn parse_embed_policy(policy_str: &str) -> Result<EmbedPolicyView> {
@@ -2693,6 +3067,7 @@ pub fn parse_embed_policy(policy_str: &str) -> Result<EmbedPolicyView> {
     Ok(EmbedPolicyView {
         anonymous_execution: v.get("execution_mode").and_then(|m| m.as_str()) == Some("anonymous"),
         guest_execution: v.get("execution_mode").and_then(|m| m.as_str()) == Some("guest"),
+        viewer_execution: v.get("execution_mode").and_then(|m| m.as_str()) == Some("viewer"),
         sandbox: v.get("sandbox").and_then(|b| b.as_bool()).unwrap_or(false),
         frontend_sdk_scopes: v
             .get("frontend_sdk_scopes")
@@ -4964,6 +5339,20 @@ async fn update_app_internal<'a>(
         // over. Either way a policy is about to be written wholesale.
         let caller_sent_policy = ns.policy.is_some();
         if caller_sent_policy || derived_triggerables.is_some() || ns.execution_mode.is_some() {
+            // A policy written without a new version is no longer the version author's alone: a
+            // viewer's approval exempts neither unless both are (`app_deployers_exempt`).
+            if ns.value.is_none() {
+                let editor = version_author(&db, &authed, w_id).await?;
+                sqlx::query(
+                    "UPDATE app SET policy_edited_by = $1, policy_edited_at = now()
+                        WHERE path = $2 AND workspace_id = $3",
+                )
+                .bind(editor)
+                .bind(path)
+                .bind(w_id)
+                .execute(&mut *tx)
+                .await?;
+            }
             // One locked read serving everything below: the mode an omitted one
             // inherits, the already-anonymous check, and the policy a source
             // deploy or a mode-only change carries over. FOR UPDATE holds the row
@@ -5167,6 +5556,14 @@ async fn update_app_internal<'a>(
         if updated == 0 {
             return Err(Error::NotFound(format!("App {npath} not found")));
         }
+        sqlx::query(
+            "UPDATE app SET policy_edited_by = NULL, policy_edited_at = NULL
+                WHERE path = $1 AND workspace_id = $2",
+        )
+        .bind(&npath)
+        .bind(w_id)
+        .execute(&mut *tx)
+        .await?;
         v_id
     } else {
         let v_id = sqlx::query_scalar!(
@@ -5504,24 +5901,376 @@ struct DeployedPolicy {
     /// changes them under an unchanged policy evicts nothing, so a caller still naming
     /// the replaced version keeps the previous declarations until the entry's TTL.
     ctx_inputs: HashMap<String, HashMap<String, String>>,
+    /// The version `policy` was read with, which the run's inline scripts and context inputs
+    /// come from too: a viewer's approval is checked against it, so what runs is what they
+    /// approved even when the app is deployed again meanwhile.
+    deployed: Option<DeployedVersion>,
+}
+
+/// An app's live version, as a viewer approves running it as them.
+#[derive(Clone)]
+struct DeployedVersion {
+    id: i64,
+    deployed_by: String,
+    deployed_at: chrono::DateTime<chrono::Utc>,
+    /// The policy changes without a new version on a policy-only update, and decides what runs
+    /// (static inputs, the execution mode): an approval covers the one it was given with.
+    settings_digest: i64,
+    /// Who changed the policy since this version was deployed, without deploying one.
+    policy_edited: Option<(String, chrono::DateTime<chrono::Utc>)>,
+}
+
+/// The version of a script or flow an app's policy names by path, as a viewer approves it.
+#[derive(Clone)]
+struct RunnablePin {
+    version: i64,
+    deployed_by: String,
+    deployed_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// `script/<path>` and `flow/<path>` of every deployed runnable the policy names: what the app
+/// runs by path, at whatever version is deployed there when it runs. Hub scripts are pinned by
+/// their path already.
+fn declared_runnables(policy: &Policy) -> BTreeSet<String> {
+    policy
+        .triggerables_v2
+        .iter()
+        .flat_map(|t| t.keys())
+        .chain(policy.triggerables.iter().flat_map(|t| t.keys()))
+        .filter_map(|key| {
+            let key = match key.split_once(':') {
+                Some((component, rest)) if !component.contains('/') => rest,
+                _ => key.as_str(),
+            };
+            ["script/", "flow/"].iter().find_map(|kind| {
+                key.strip_prefix(kind)
+                    .filter(|p| !p.is_empty() && !p.starts_with("hub/"))
+                    .map(|p| format!("{kind}{p}"))
+            })
+        })
+        .collect()
+}
+
+/// The version deployed now of each runnable in `keys`, as a run resolves it.
+async fn current_pins(
+    db: &DB,
+    w_id: &str,
+    keys: &BTreeSet<String>,
+) -> Result<BTreeMap<String, RunnablePin>> {
+    let paths = |kind: &str| -> Vec<String> {
+        keys.iter().filter_map(|k| k.strip_prefix(kind)).map(str::to_string).collect()
+    };
+    let (scripts, flows) = (paths("script/"), paths("flow/"));
+    let mut pins = BTreeMap::new();
+    if !scripts.is_empty() {
+        let rows: Vec<(String, i64, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+            "SELECT DISTINCT ON (path) path, hash, created_by, created_at FROM script
+                WHERE workspace_id = $1 AND path = ANY($2) AND deleted = false
+                    AND lock IS NOT NULL AND lock_error_logs IS NULL
+                ORDER BY path, created_at DESC",
+        )
+        .bind(w_id)
+        .bind(&scripts)
+        .fetch_all(db)
+        .await?;
+        for (path, version, deployed_by, deployed_at) in rows {
+            pins.insert(
+                format!("script/{path}"),
+                RunnablePin { version, deployed_by, deployed_at },
+            );
+        }
+    }
+    if !flows.is_empty() {
+        let rows: Vec<(String, i64, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+            "SELECT f.path, fv.id, fv.created_by, fv.created_at FROM flow f
+                JOIN flow_version fv ON fv.id = f.versions[array_upper(f.versions, 1)]
+                WHERE f.workspace_id = $1 AND f.path = ANY($2)",
+        )
+        .bind(w_id)
+        .bind(&flows)
+        .fetch_all(db)
+        .await?;
+        for (path, version, deployed_by, deployed_at) in rows {
+            pins.insert(
+                format!("flow/{path}"),
+                RunnablePin { version, deployed_by, deployed_at },
+            );
+        }
+    }
+    Ok(pins)
+}
+
+/// Whether the viewer need not approve the app's own code (its version and its settings): they,
+/// or a current admin, deployed the version, and changed the policy since if anyone did.
+async fn app_deployers_exempt(
+    db: &DB,
+    w_id: &str,
+    authed: &ApiAuthed,
+    deployed: &DeployedVersion,
+) -> Result<bool> {
+    use crate::run_approval::needs_approval;
+    if needs_approval(db, w_id, &authed.email, &deployed.deployed_by, deployed.deployed_at).await? {
+        return Ok(false);
+    }
+    Ok(match &deployed.policy_edited {
+        Some((by, at)) => !needs_approval(db, w_id, &authed.email, by, *at).await?,
+        None => true,
+    })
+}
+
+/// What a viewer approves of an app and whether they did: the version and settings, unless
+/// exempt, and each runnable the policy names by path at its deployed version, unless its own
+/// deployer is exempt.
+struct AppReview {
+    approved: bool,
+    /// Covers the version, its settings and the runnables' versions: what a POST must name.
+    review_digest: i64,
+    pins: BTreeMap<String, RunnablePin>,
+    previous: Option<crate::run_approval::Approval>,
+}
+
+async fn review_app(
+    db: &DB,
+    w_id: &str,
+    app_path: &str,
+    authed: &ApiAuthed,
+    policy: &Policy,
+    deployed: &DeployedVersion,
+) -> Result<AppReview> {
+    let pins = current_pins(db, w_id, &declared_runnables(policy)).await?;
+    let mut review = format!("{}:{}", deployed.id, deployed.settings_digest);
+    for (key, pin) in &pins {
+        review.push_str(&format!("|{key}={}", pin.version));
+    }
+    let previous = crate::run_approval::approved_version(
+        db,
+        w_id,
+        &authed.email,
+        crate::run_approval::APP_KIND,
+        app_path,
+    )
+    .await?;
+    let approved = if windmill_api_auth::scopes::has_guest_sentinel(authed.scopes.as_deref()) {
+        true
+    } else {
+        let mut approved = app_deployers_exempt(db, w_id, authed, deployed).await?
+            || previous.as_ref().is_some_and(|a| {
+                a.version == deployed.id && a.settings_digest == Some(deployed.settings_digest)
+            });
+        for (key, pin) in &pins {
+            if !approved {
+                break;
+            }
+            approved = previous
+                .as_ref()
+                .is_some_and(|a| a.runnable_versions.get(key) == Some(&pin.version))
+                || !crate::run_approval::needs_approval(
+                    db,
+                    w_id,
+                    &authed.email,
+                    &pin.deployed_by,
+                    pin.deployed_at,
+                )
+                .await?;
+        }
+        approved
+    };
+    Ok(AppReview { approved, review_digest: settings_digest(&review), pins, previous })
+}
+
+/// A Viewer-mode run of a runnable the app names by path: what it pushes must be the version the
+/// viewer approved, unless its deployer is exempt.
+async fn named_runnable_run_approved(
+    db: &DB,
+    w_id: &str,
+    app_path: &str,
+    authed: &ApiAuthed,
+    key: &str,
+    version: i64,
+) -> Result<bool> {
+    if windmill_api_auth::scopes::has_guest_sentinel(authed.scopes.as_deref()) {
+        return Ok(true);
+    }
+    let deployer: Option<(String, chrono::DateTime<chrono::Utc>)> = if key.starts_with("flow/") {
+        sqlx::query_as("SELECT created_by, created_at FROM flow_version WHERE id = $1")
+            .bind(version)
+            .fetch_optional(db)
+            .await?
+    } else {
+        sqlx::query_as(
+            "SELECT created_by, created_at FROM script WHERE hash = $1 AND workspace_id = $2",
+        )
+        .bind(version)
+        .bind(w_id)
+        .fetch_optional(db)
+        .await?
+    };
+    if let Some((by, at)) = deployer {
+        if !crate::run_approval::needs_approval(db, w_id, &authed.email, &by, at).await? {
+            return Ok(true);
+        }
+    }
+    Ok(crate::run_approval::approved_version(
+        db,
+        w_id,
+        &authed.email,
+        crate::run_approval::APP_KIND,
+        app_path,
+    )
+    .await?
+    .is_some_and(|a| a.runnable_versions.get(key) == Some(&version)))
+}
+
+fn settings_digest(policy_text: &str) -> i64 {
+    let hash = Sha256::digest(policy_text.as_bytes());
+    i64::from_be_bytes(hash[..8].try_into().expect("a sha256 is 32 bytes"))
+}
+
+/// The app's policy and the live version it was deployed with, read together.
+async fn live_app_version(
+    db: &DB,
+    w_id: &str,
+    path: &str,
+) -> Result<Option<(String, Option<DeployedVersion>)>> {
+    let row: Option<(
+        String,
+        Option<i64>,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    )> = sqlx::query_as(
+        "SELECT a.policy::text, av.id, av.created_by, av.created_at, a.policy_edited_by,
+                a.policy_edited_at
+            FROM app a
+            LEFT JOIN app_version av ON av.id = a.versions[array_upper(a.versions, 1)]
+            WHERE a.path = $1 AND a.workspace_id = $2",
+    )
+    .bind(path)
+    .bind(w_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|(policy, id, deployed_by, deployed_at, edited_by, edited_at)| {
+        let deployed = match (id, deployed_by, deployed_at) {
+            (Some(id), Some(deployed_by), Some(deployed_at)) => Some(DeployedVersion {
+                id,
+                deployed_by,
+                deployed_at,
+                settings_digest: settings_digest(&policy),
+                policy_edited: edited_by.zip(edited_at),
+            }),
+            _ => None,
+        };
+        (policy, deployed)
+    }))
+}
+
+async fn load_deployed_policy(db: &DB, w_id: &str, path: &str) -> Result<DeployedPolicy> {
+    let (policy, deployed) = not_found_if_none(live_app_version(db, w_id, path).await?, "App", path)?;
+    let policy: Policy = empty_triggerables(serde_json::from_str(&policy)?);
+    let ctx_inputs = deployed_ctx_inputs(db, w_id, path, deployed.as_ref().map(|d| d.id)).await?;
+    Ok(DeployedPolicy { policy, ctx_inputs, deployed })
 }
 
 async fn deployed_ctx_inputs(
     db: &DB,
     w_id: &str,
     path: &str,
+    version: Option<i64>,
 ) -> Result<HashMap<String, HashMap<String, String>>> {
     let value = sqlx::query_scalar::<_, Option<sqlx::types::Json<serde_json::Value>>>(
         "SELECT app_version.value FROM app
-        JOIN app_version ON app_version.id = app.versions[array_upper(app.versions, 1)]
+        JOIN app_version ON app_version.id = COALESCE($3, app.versions[array_upper(app.versions, 1)])
         WHERE app.path = $1 AND app.workspace_id = $2",
     )
     .bind(path)
     .bind(w_id)
+    .bind(version)
     .fetch_optional(db)
     .await?
     .flatten();
     Ok(value.map(|v| app_ctx_inputs(&v.0)).unwrap_or_default())
+}
+
+/// Whether `authed` may have `app_path`'s runnables run as them by the app: any app not in Viewer
+/// mode, and a Viewer-mode one on a version they need not approve or approved, with the settings
+/// it has (`run_approval`).
+async fn viewer_runs_approved(
+    db: &DB,
+    w_id: &str,
+    app_path: &str,
+    authed: &ApiAuthed,
+    policy: &Policy,
+    deployed: Option<&DeployedVersion>,
+) -> Result<bool> {
+    if policy.execution_mode() != ExecutionMode::Viewer {
+        return Ok(true);
+    }
+    version_runs_approved(db, w_id, app_path, authed, deployed).await
+}
+
+async fn version_runs_approved(
+    db: &DB,
+    w_id: &str,
+    app_path: &str,
+    authed: &ApiAuthed,
+    deployed: Option<&DeployedVersion>,
+) -> Result<bool> {
+    // A guest's identity exists for the app it was let into, and reaches nothing else.
+    if windmill_api_auth::scopes::has_guest_sentinel(authed.scopes.as_deref()) {
+        return Ok(true);
+    }
+    let Some(deployed) = deployed else {
+        return Ok(true);
+    };
+    if app_deployers_exempt(db, w_id, authed, deployed).await? {
+        return Ok(true);
+    }
+    crate::run_approval::is_approved(
+        db,
+        w_id,
+        &authed.email,
+        crate::run_approval::APP_KIND,
+        app_path,
+        deployed.id,
+        Some(deployed.settings_digest),
+    )
+    .await
+}
+
+fn run_approval_required(app_path: &str) -> Error {
+    Error::Generic(
+        StatusCode::PRECONDITION_REQUIRED,
+        format!(
+            "App {app_path} runs its scripts with your access: reload it to review and approve \
+             this version (or read GET and send POST /apps/run_approval/p/{app_path})"
+        ),
+    )
+}
+
+/// The check every route that acts as the viewer for a deployed app's policy makes: in Viewer
+/// mode, refused until the viewer approved the live version, and refused to a role that cannot
+/// run.
+#[cfg(feature = "parquet")]
+async fn require_viewer_runs_approved(
+    db: &DB,
+    w_id: &str,
+    app_path: &str,
+    opt_authed: &Option<ApiAuthed>,
+    policy: &Policy,
+) -> Result<()> {
+    let Some(authed) = opt_authed.as_ref() else {
+        return Ok(());
+    };
+    if policy.execution_mode() != ExecutionMode::Viewer {
+        return Ok(());
+    }
+    check_role_can_run(db, w_id, authed).await?;
+    let deployed = live_app_version(db, w_id, app_path).await?.and_then(|(_, d)| d);
+    if !viewer_runs_approved(db, w_id, app_path, authed, policy, deployed.as_ref()).await? {
+        return Err(run_approval_required(app_path));
+    }
+    Ok(())
 }
 
 /// Runnable id -> argument -> context property, read from an app value: a raw app's
@@ -5778,19 +6527,6 @@ async fn execute_component(
         ),
         // 2. "run" mode.
         _ => {
-            // Policy is fetched from the database on app `path` and `workspace_id`.
-            let policy_fut = sqlx::query_scalar!(
-                "SELECT policy as \"policy: sqlx::types::Json<Box<RawValue>>\"
-                FROM app WHERE app.path = $1 AND app.workspace_id = $2 LIMIT 1",
-                path,
-                &w_id,
-            )
-            .fetch_optional(&db)
-            .map_err(Into::<Error>::into)
-            .map(|policy_o| Result::Ok(not_found_if_none(policy_o?, "App", path)?))
-            .map(|policy| Result::Ok(serde_json::from_str(policy?.get())?))
-            .map_ok(empty_triggerables);
-
             // Serve the policy from the `(workspace, path)`-keyed cache, refetching
             // unless all three freshness signals agree (GHSA-r5v4-cxh9-7qhq): the
             // caller's `version` matches, the key wasn't evicted by
@@ -5802,24 +6538,45 @@ async fn execute_component(
                     *v == payload.version && cached_at.elapsed() < APP_POLICY_CACHE_TTL
                 })
                 .map(|(_, p, _)| p);
-            let policy = if let Some(p) = fresh {
-                arc_policy = p;
-                &arc_policy.policy
-            } else {
-                arc_policy = Arc::new(DeployedPolicy {
-                    policy: policy_fut.await?,
-                    ctx_inputs: deployed_ctx_inputs(&db, &w_id, path).await?,
-                });
+            let from_cache = fresh.is_some();
+            let mut deployed_policy = match fresh {
+                Some(p) => p,
+                None => Arc::new(load_deployed_policy(&db, &w_id, path).await?),
+            };
+            // In Viewer mode the runs are the viewer's own, started by the app's code as it opens
+            // and as it is used: they need the viewer's approval of the version (and settings)
+            // they run. Read again once before refusing, in case the cache holds an older one.
+            if let Some(authed) = opt_authed.as_ref() {
+                let p = &deployed_policy;
+                if from_cache
+                    && !viewer_runs_approved(&db, &w_id, path, authed, &p.policy, p.deployed.as_ref())
+                        .await?
+                {
+                    deployed_policy = Arc::new(load_deployed_policy(&db, &w_id, path).await?);
+                }
+                let p = &deployed_policy;
+                if !viewer_runs_approved(&db, &w_id, path, authed, &p.policy, p.deployed.as_ref())
+                    .await?
+                {
+                    return Err(run_approval_required(path));
+                }
+                if deployed_policy.policy.execution_mode() == ExecutionMode::Viewer {
+                    check_role_can_run(&db, &w_id, authed).await?;
+                }
+            }
+            if !from_cache {
                 APP_POLICY_CACHE.insert(
                     cache_key,
                     (
                         payload.version,
-                        arc_policy.clone(),
+                        deployed_policy.clone(),
                         std::time::Instant::now(),
                     ),
                 );
-                &arc_policy.policy
-            };
+            }
+            arc_policy = deployed_policy;
+            let policy = &arc_policy.policy;
+            let pinned_version = arc_policy.deployed.as_ref().map(|d| d.id);
 
             // Caller-supplied inline code (`raw_code`), with or without an
             // `app_script` id. Its resolved `rawscript/<sha>` key must be present
@@ -5902,8 +6659,10 @@ async fn execute_component(
                                 jsonb_build_object('id', $6::text, 'base_id', $7::text)) #>> '{}'
                         END as explorer_type
                     FROM app a
-                    LEFT JOIN app_version_lite l ON l.id = a.versions[array_upper(a.versions, 1)]
-                    LEFT JOIN app_version v ON v.id = a.versions[array_upper(a.versions, 1)]
+                    LEFT JOIN app_version_lite l
+                        ON l.id = COALESCE($9::bigint, a.versions[array_upper(a.versions, 1)])
+                    LEFT JOIN app_version v
+                        ON v.id = COALESCE($9::bigint, a.versions[array_upper(a.versions, 1)])
                     CROSS JOIN LATERAL (SELECT coalesce(l.value, v.value::jsonb) as val,
                         jsonb_build_object('id', $3::bigint, 'content', $5::text, 'c', $8::text)
                             as vars) d
@@ -5916,6 +6675,7 @@ async fn execute_component(
                     explorer_ids.as_ref().map(|(id, _)| id.as_str()),
                     explorer_ids.as_ref().map(|(_, base)| base.as_str()),
                     payload.component,
+                    pinned_version,
                 )
                 .fetch_optional(&db)
                 .await?;
@@ -6345,7 +7105,35 @@ async fn execute_component(
                     ),
                     None => (RunOrigin::Deployed, None),
                 };
-                runnable_ref_to_payload_with_rls(&runnable, origin, db_authed, &db, &w_id).await?
+                let resolved =
+                    runnable_ref_to_payload_with_rls(&runnable, origin, db_authed, &db, &w_id)
+                        .await?;
+                // A runnable the app names runs as the viewer at the version they approved: the
+                // app's approval covers it at that version, not whatever is deployed there since.
+                if let (false, false, ExecutionMode::Viewer, Some(authed)) = (
+                    is_preview,
+                    caller_named_path,
+                    policy.execution_mode(),
+                    opt_authed.as_ref(),
+                ) {
+                    let pinned = match &resolved.0 {
+                        JobPayload::ScriptHash { hash, path: p, .. } => {
+                            Some((format!("script/{p}"), hash.0))
+                        }
+                        JobPayload::Flow { path: p, version, .. } => {
+                            Some((format!("flow/{p}"), *version))
+                        }
+                        _ => None,
+                    };
+                    if let Some((key, version)) = pinned {
+                        if !named_runnable_run_approved(&db, &w_id, path, authed, &key, version)
+                            .await?
+                        {
+                            return Err(run_approval_required(path));
+                        }
+                    }
+                }
+                resolved
             }
             // inline script: "preview" mode, or run mode without an entry in the
             // `app_script` table (legacy `rawscript/<sha>`-keyed triggerables).
@@ -6967,6 +7755,7 @@ async fn upload_s3_file_from_app(
     )?;
     if let Some(policy) = policy.as_ref().filter(|_| !is_preview_policy) {
         require_member_app_read_for_files(&db, policy, &opt_authed, path.to_path(), &w_id).await?;
+        require_viewer_runs_approved(&db, &w_id, path.to_path(), &opt_authed, policy).await?;
     }
     let non_member = is_non_member_caller(&opt_authed);
     if non_member {
@@ -7535,6 +8324,7 @@ async fn get_on_behalf_authed_from_app(
     let opt_authed = guest_caller_for_mode(opt_authed.clone(), policy.execution_mode(), path)?;
     if !is_preview_policy && !is_signed {
         require_member_app_read_for_files(db, &policy, &opt_authed, path, w_id).await?;
+        require_viewer_runs_approved(db, w_id, path, &opt_authed, &policy).await?;
     }
     let (username, permissioned_as, email) =
         get_on_behalf_details_from_policy_and_authed(&policy, &opt_authed, &w_id, &db).await?;
