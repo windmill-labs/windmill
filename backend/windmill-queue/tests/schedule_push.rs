@@ -259,14 +259,90 @@ mod schedule_push {
     }
 
     #[sqlx::test(migrations = "../migrations", fixtures("base", "schedule_push"))]
+    async fn test_preset_handler_takes_args_its_author_can_read(
+        db: Pool<Postgres>,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms)
+             VALUES ('test-workspace', 'u/test-user-2/v', 'x', false, '', '{}'),
+                    ('test-workspace', 'f/other/x', 'x', false, '', '{\"g/error_handler\": false}')",
+        )
+        .execute(&db)
+        .await?;
+        let preset = windmill_common::runnable_ref::RunnableRef::from_prefixed(
+            "script/hub/30057/workspace-or-schedule-error-handler-slack",
+        )?;
+        let set = serde_json::json!({
+            "error": "replaced",
+            "path": "replaced",
+            "channel": "alerts",
+            "slack": "$res:f/slack_bot/bot_token",
+            "own": "$var:u/test-user-2/v",
+            "other": "$var:f/other/x",
+        });
+        let passed = |author_run_as| {
+            let db = db.clone();
+            let set = set.clone();
+            let preset = preset.clone();
+            async move {
+                let mut extra = std::collections::HashMap::from([(
+                    "path".to_string(),
+                    serde_json::value::to_raw_value("u/test-user-2/s").unwrap(),
+                )]);
+                let log = windmill_queue::add_handler_extra_args(
+                    &db,
+                    "test-workspace",
+                    &preset,
+                    &mut extra,
+                    &["error"],
+                    Some(sqlx::types::Json(serde_json::value::to_raw_value(&set)?)),
+                    author_run_as,
+                )
+                .await?;
+                anyhow::Ok((serde_json::to_value(&extra)?, log.unwrap_or_default()))
+            }
+        };
+
+        let (args, log) = passed(Some(("u/test-user-2", "g/error_handler"))).await?;
+        assert_eq!(args.get("error"), None, "{args}");
+        assert_eq!(args["path"], "u/test-user-2/s");
+        assert_eq!(args["channel"], "alerts");
+        assert_eq!(args["slack"], "$res:f/slack_bot/bot_token");
+        assert_eq!(args["own"], "$var:u/test-user-2/v");
+        assert!(
+            !args["other"].as_str().unwrap().starts_with("$var:"),
+            "{args}"
+        );
+        assert!(
+            log.contains("`error`, `path`") && log.contains("`other`"),
+            "{log}"
+        );
+
+        // A handler running as the schedule's own identity resolves what that identity reads.
+        let (args, _) = passed(Some(("u/test-user-2", "u/test-user-2"))).await?;
+        assert_eq!(args["other"], "$var:f/other/x");
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "../migrations", fixtures("base", "schedule_push"))]
     async fn test_push_reserved_args_only_for_own_identity(
         db: Pool<Postgres>,
     ) -> anyhow::Result<()> {
         // (runnable, args the schedule set, args the job gets, what the job's log says)
         let entrypoint = r#"{"_ENTRYPOINT_OVERRIDE":"other","plain":"v"}"#;
         let cases = [
-            ("f/system/obo_script", entrypoint, r#"{"plain":"v"}"#, Some("`_ENTRYPOINT_OVERRIDE` not passed")),
-            ("f/system/obo_script", r#"{"plain":"v"}"#, r#"{"plain":"v"}"#, None),
+            (
+                "f/system/obo_script",
+                entrypoint,
+                r#"{"plain":"v"}"#,
+                Some("`_ENTRYPOINT_OVERRIDE` not passed"),
+            ),
+            (
+                "f/system/obo_script",
+                r#"{"plain":"v"}"#,
+                r#"{"plain":"v"}"#,
+                None,
+            ),
             ("f/system/test_script", entrypoint, entrypoint, None),
         ];
         for (i, (script_path, set, expected, log)) in cases.into_iter().enumerate() {
