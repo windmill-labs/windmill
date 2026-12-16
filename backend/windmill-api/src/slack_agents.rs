@@ -176,8 +176,9 @@ fn signature_rejected<T>() -> Result<T> {
 ///
 /// A secret shared by several apps' workspaces (the instance's, or `SLACK_SIGNING_SECRET` behind a
 /// workspace app with no secret of its own) does not tell which app sent the request: such a
-/// workspace is reachable only by requests from `api_app_id`, the app Slack reported for its bot
-/// token, or, connected before that app was recorded, when no such workspace is.
+/// workspace is reachable only by requests from `api_app_id` when that is the app Slack named for
+/// its own bot token. A connection whose app Slack has not named yet is reachable by none, and is
+/// sent to be confirmed (see `slack_binding`).
 #[cfg(feature = "oauth2")]
 pub async fn verify_slack_request(
     db: &DB,
@@ -191,8 +192,7 @@ pub async fn verify_slack_request(
     let instance_verified = instance_verified(&matches);
 
     let workspaces = sqlx::query!(
-        "SELECT workspace_id, slack_oauth_client_id IS NOT NULL AS \"own_app!\",
-                slack_signing_secret, slack_app_id
+        "SELECT workspace_id, slack_connection_kind, slack_signing_secret, slack_app_id
          FROM workspace_settings WHERE slack_team_id = $1",
         team_id
     )
@@ -200,28 +200,28 @@ pub async fn verify_slack_request(
     .await?;
     let mut candidates = vec![];
     let mut other_app = vec![];
-    let mut unrecorded_own_app = vec![];
+    let mut unconfirmed = vec![];
     for w in workspaces {
-        let own_secret = w.own_app && w.slack_signing_secret.is_some();
-        if own_secret && w.slack_app_id.is_none() {
-            unrecorded_own_app.push(w.workspace_id.clone());
-        }
-        let confirmed = match w.slack_app_id {
-            _ if own_secret => true,
-            None => false,
-            Some(app_id) if Some(app_id.as_str()) == api_app_id => true,
-            Some(_) => {
-                other_app.push(w.workspace_id);
+        let own = match w.slack_connection_kind.as_deref() {
+            Some(windmill_common::slack_binding::KIND_OWN) => true,
+            Some(windmill_common::slack_binding::KIND_INSTANCE) => false,
+            _ => {
+                unconfirmed.push(w.workspace_id);
                 continue;
             }
         };
-        let verified = workspace_verified(
-            w.own_app,
-            w.slack_signing_secret,
-            instance_verified,
-            &matches,
-        );
-        candidates.push((w.workspace_id, confirmed, verified));
+        // Its own secret proves the request came from the workspace's own app. Any secret
+        // another app may share proves only that the request came from `api_app_id`.
+        let app_matches = w.slack_app_id.is_some() && w.slack_app_id.as_deref() == api_app_id;
+        if !app_matches && !(own && w.slack_signing_secret.is_some()) {
+            other_app.push(w.workspace_id);
+            continue;
+        }
+        let verified = workspace_verified(own, w.slack_signing_secret, instance_verified, &matches);
+        candidates.push((w.workspace_id, verified));
+    }
+    if !unconfirmed.is_empty() {
+        windmill_common::slack_binding::confirm_soon(db, unconfirmed);
     }
     if candidates.is_empty() {
         // Signed by a shared secret and taken by no workspace of the team: those connected through
@@ -234,16 +234,8 @@ pub async fn verify_slack_request(
             _ => Ok(SlackRequest::default()),
         };
     }
-    // A connection made before apps were recorded is matched on its team alone, unless one known
-    // to belong to the sending app can take the request.
-    if candidates
-        .iter()
-        .any(|(_, confirmed, verified)| *confirmed && *verified != Some(false))
-    {
-        candidates.retain(|(_, confirmed, _)| *confirmed);
-    }
     let mut req = SlackRequest::default();
-    for (w_id, _, verified) in candidates {
+    for (w_id, verified) in candidates {
         if verified != Some(false) {
             req.reachable.push(w_id.clone());
         }
@@ -258,26 +250,6 @@ pub async fn verify_slack_request(
     // to rule it out must not take it.
     if !req.verified.is_empty() {
         req.reachable = req.verified.clone();
-    }
-    // Its own secret proves the request came from the workspace's own app, which Slack names in
-    // `api_app_id`: recorded, it keeps the connection off its team alone if that secret goes.
-    let learned: Vec<String> = unrecorded_own_app
-        .into_iter()
-        .filter(|w| req.verified.contains(w))
-        .collect();
-    if let (Some(app_id), false) = (api_app_id, learned.is_empty()) {
-        if let Err(e) = sqlx::query!(
-            "UPDATE workspace_settings SET slack_app_id = $2
-             WHERE workspace_id = ANY($1) AND slack_team_id = $3 AND slack_app_id IS NULL",
-            &learned,
-            app_id,
-            team_id
-        )
-        .execute(db)
-        .await
-        {
-            tracing::warn!(workspaces = ?learned, "could not record the Slack app {app_id}: {e}");
-        }
     }
     Ok(req)
 }
@@ -294,7 +266,9 @@ pub async fn verify_approval_slack_request(
 ) -> Result<()> {
     let matches = slack_signature_matcher(sig, ts, body);
     let (own_app, own_secret) = sqlx::query!(
-        "SELECT slack_oauth_client_id IS NOT NULL AS \"own_app!\", slack_signing_secret
+        "SELECT COALESCE(slack_connection_kind = 'own',
+                    slack_oauth_client_id IS NOT NULL) AS \"own_app!\",
+                slack_signing_secret
          FROM workspace_settings WHERE workspace_id = $1",
         w_id
     )
@@ -496,6 +470,9 @@ async fn share_agent(
         )));
     }
     let team_id = connected_team(&db, &w_id).await?;
+    let token = bot_token(&db, &w_id).await?;
+    let channel_name = channel_of_team(&token, &team_id, &body.channel_id).await?;
+    let body = ShareAgent { channel_name, ..body };
 
     if body.is_default {
         // A channel belongs to the Slack team, which several workspaces may share: one agent
@@ -634,6 +611,45 @@ async fn list_available_channels(
         .filter(|c| !c.is_empty())
         .map(str::to_string);
     Ok(Json(SlackChannels { channels, next_cursor }))
+}
+
+/// The name of `channel_id` when Slack confirms, to the workspace's own bot, that it is a channel
+/// of `team_id` with the bot in it. A public channel the bot is not in yet, it joins.
+async fn channel_of_team(token: &str, team_id: &str, channel_id: &str) -> Result<String> {
+    let form = [("channel", channel_id.to_string())];
+    let info = slack_call(token, "conversations.info", &form)
+        .await
+        .map_err(|e| {
+            Error::BadRequest(format!(
+                "Slack could not find this channel in the connected Slack workspace ({})",
+                e.to_string().trim()
+            ))
+        })?;
+    let channel = &info["channel"];
+    let context_team = channel["context_team_id"].as_str();
+    if context_team.is_some_and(|t| t != team_id) {
+        return Err(Error::BadRequest(
+            "This channel is not a channel of the Slack workspace this workspace is connected to."
+                .to_string(),
+        ));
+    }
+    let name = channel["name"].as_str().unwrap_or(channel_id).to_string();
+    if channel["is_member"].as_bool() != Some(true) {
+        if channel["is_private"].as_bool() == Some(true) {
+            return Err(Error::BadRequest(format!(
+                "Add the Windmill bot to #{name} in Slack first."
+            )));
+        }
+        slack_call(token, "conversations.join", &form)
+            .await
+            .map_err(|e| {
+                Error::BadRequest(format!(
+                    "The Windmill bot could not join #{name} ({e}). Add it to the channel in \
+                     Slack first."
+                ))
+            })?;
+    }
+    Ok(name)
 }
 
 async fn connected_team(db: &DB, w_id: &str) -> Result<String> {
@@ -1355,14 +1371,18 @@ mod tests {
 
     #[cfg(feature = "oauth2")]
     #[sqlx::test(migrations = "../migrations")]
-    async fn slack_request_reaches_its_apps_workspaces_first(
+    async fn slack_request_reaches_only_connections_of_its_app(
         db: crate::db::DB,
     ) -> anyhow::Result<()> {
         sqlx::raw_sql(
             "INSERT INTO workspace (id, name, owner) VALUES ('w-one', 'w-one', 'o'), ('w-two', 'w-two', 'o'),
-                 ('w-old', 'w-old', 'o');
-             INSERT INTO workspace_settings (workspace_id, slack_team_id, slack_app_id)
-             VALUES ('w-one', 'T1', 'AONE'), ('w-two', 'T1', 'ATWO'), ('w-old', 'T1', NULL)",
+                 ('w-old', 'w-old', 'o'), ('w-own', 'w-own', 'o');
+             INSERT INTO workspace_settings (workspace_id, slack_team_id, slack_app_id,
+                 slack_connection_kind, slack_oauth_client_id, slack_signing_secret)
+             VALUES ('w-one', 'T1', 'AONE', 'instance', NULL, NULL),
+                 ('w-two', 'T1', 'ATWO', 'instance', NULL, NULL),
+                 ('w-old', 'T1', NULL, 'unconfirmed', NULL, NULL),
+                 ('w-own', 'T1', NULL, 'own', 'client', 'own-secret')",
         )
         .execute(&db)
         .await?;
@@ -1375,10 +1395,13 @@ mod tests {
                     .map(|r| r.reachable)
             }
         };
+        // No instance secret is set here, so requests go unverified: an instance connection is
+        // still reached only from its own app, an unconfirmed one never, and an own one only
+        // through its own secret, which this request fails.
         assert_eq!(reach(Some("AONE")).await?, vec!["w-one".to_string()]);
         assert_eq!(reach(Some("ATWO")).await?, vec!["w-two".to_string()]);
-        assert_eq!(reach(Some("ATHREE")).await?, vec!["w-old".to_string()]);
-        assert_eq!(reach(None).await?, vec!["w-old".to_string()]);
+        assert!(reach(Some("ATHREE")).await.is_err());
+        assert!(reach(None).await.is_err());
         Ok(())
     }
 }

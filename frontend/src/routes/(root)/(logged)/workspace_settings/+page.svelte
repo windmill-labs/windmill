@@ -1082,9 +1082,16 @@
 		}
 	}
 
-	async function saveSlackSigningSecret(): Promise<void> {
+	let confirmSigningSecretRemoval = $state(false)
+
+	async function saveSlackSigningSecret(confirmed = false): Promise<void> {
 		if (!$workspaceStore) return
 		const secret = slackSigningSecret.trim() || null
+		if (!secret && slack_team_name && !confirmed) {
+			confirmSigningSecretRemoval = true
+			return
+		}
+		confirmSigningSecretRemoval = false
 		try {
 			await WorkspaceService.setWorkspaceSlackSigningSecret({
 				workspace: $workspaceStore,
@@ -1092,6 +1099,9 @@
 			})
 			slackSigningSecret = ''
 			slackSigningSecretSet = !!secret
+			if (!secret && slack_team_name) {
+				await loadSettings()
+			}
 			sendUserToast(secret ? 'Signing secret saved' : 'Signing secret removed')
 		} catch (e) {
 			sendUserToast('Failed to save the signing secret', true)
@@ -1669,9 +1679,11 @@
 		}))
 	)
 	const visibleSections = $derived(sectionGroups.flatMap((g) => g.items))
-	const searchableItems = $derived(buildWorkspaceSearchableItems(sectionGroups, {
+	const searchableItems = $derived(
+		buildWorkspaceSearchableItems(sectionGroups, {
 			eeFork: showDeployToTab && !!$enterpriseLicense
-		}))
+		})
+	)
 	let scrollTimeout: ReturnType<typeof setTimeout> | undefined
 	let highlightTimeout: ReturnType<typeof setTimeout> | undefined
 	let highlighted: Element | undefined
@@ -2079,7 +2091,7 @@
 														<Button
 															unifiedSize="md"
 															variant="default"
-															onclick={saveSlackSigningSecret}
+															onclick={() => saveSlackSigningSecret()}
 															disabled={!slackSigningSecret.trim() && !slackSigningSecretSet}
 														>
 															{slackSigningSecret.trim() || !slackSigningSecretSet
@@ -2160,7 +2172,10 @@
 										{/snippet}
 									</ConnectionSection>
 									{#if slack_team_name && slackBotTokenReaders.current?.length}
-										<Alert type="warning" title="The Slack bot token is shared beyond Windmill's own groups">
+										<Alert
+											type="warning"
+											title="The Slack bot token is shared beyond Windmill's own groups"
+										>
 											The <a href="/folders#f/slack_bot">slack_bot</a> folder, which holds this
 											workspace's Slack bot token, is also shared with
 											{slackBotTokenReaders.current.join(', ')}. Remove them from the folder unless
@@ -3021,6 +3036,21 @@ export async function main(
 	triggerOnSearchParamsChange={true}
 	tabMode={true}
 />
+
+<ConfirmationModal
+	open={confirmSigningSecretRemoval}
+	title="Remove the signing secret"
+	confirmationText="Remove and disconnect"
+	onConfirmed={() => saveSlackSigningSecret(true)}
+	onCanceled={() => {
+		confirmSigningSecretRemoval = false
+	}}
+>
+	<span>
+		Slack is connected to {slack_team_name} through this workspace's Slack app, and that connection needs
+		the app's signing secret. Removing it disconnects Slack. You can connect again afterwards.
+	</span>
+</ConfirmationModal>
 
 <ConfirmationModal
 	open={yamlConfirm !== undefined}

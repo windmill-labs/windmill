@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT workspace_id, slack_connection_kind, slack_signing_secret, slack_app_id\n         FROM workspace_settings WHERE slack_team_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "workspace_id",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "slack_connection_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "slack_signing_secret",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "slack_app_id",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "99d90d5111923c847fa7109564c6ebde5b206d466821252a895e26525bdc303f"
+}
