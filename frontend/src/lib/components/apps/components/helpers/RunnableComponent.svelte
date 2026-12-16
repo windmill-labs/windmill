@@ -122,7 +122,6 @@
 		noBackend,
 		errorByComponent,
 		mode,
-		stateId,
 		state: stateStore,
 		componentControl,
 		initialized,
@@ -298,38 +297,30 @@
 	// Test job internal state
 	let resultJobLoader: JobLoader | undefined = $state(undefined)
 
-	let schemaStripped: Schema | undefined = $state(
-		untrack(() => autoRefresh) || untrack(() => forceSchemaDisplay) ? emptySchema() : undefined
-	)
-
-	function stripSchema(inputs: AppInputs, s: any): Schema {
-		if (inputs === undefined) {
+	// The runnable's schema without the inputs the user does not fill in.
+	let schemaStripped: Schema | undefined = $derived.by(() => {
+		if (!autoRefresh && !forceSchemaDisplay) {
+			return undefined
+		}
+		const inputs = Object.entries(fields ?? {})
+		if (inputs.length === 0) {
 			return emptySchema()
 		}
-		let schema = isRunnableByName(runnable) ? runnable.inlineScript?.schema : runnable?.schema
+		const schema = isRunnableByName(runnable) ? runnable.inlineScript?.schema : runnable?.schema
+		let stripped: Schema
 		try {
-			schemaStripped = JSON.parse(JSON.stringify(schema))
+			stripped = JSON.parse(JSON.stringify(schema))
 		} catch (e) {
 			console.warn('Error loading schema')
 			return emptySchema()
 		}
-		// schema.order = Object.keys(fields)
-		// console.log(schema.order)
-
-		// Remove hidden static inputs
-		Object.keys(inputs ?? {}).forEach((key: string) => {
-			const input = inputs[key]
-
-			if (
-				['static', 'eval', 'connected', 'evalv2'].includes(input.type) &&
-				schemaStripped !== undefined &&
-				schemaStripped.properties
-			) {
-				delete schemaStripped.properties[key]
+		for (const [key, input] of inputs) {
+			if (['static', 'eval', 'connected', 'evalv2'].includes(input.type)) {
+				delete stripped?.properties?.[key]
 			}
-		})
-		return schemaStripped as Schema
-	}
+		}
+		return stripped
+	})
 
 	function generateNextFrontendJobId() {
 		const prefix = 'Frontend: '
@@ -845,13 +836,6 @@
 	let refreshOn = $derived(
 		runnable && isRunnableByName(runnable) ? (runnable.inlineScript?.refreshOn ?? []) : []
 	)
-	$effect(() => {
-		// The form shows only the user inputs, so an input changing type changes the schema.
-		const fieldTypes = Object.values(fields ?? {}).map((field) => field.type)
-		;(autoRefresh || forceSchemaDisplay) &&
-			fieldTypes.length > 0 &&
-			untrack(() => (schemaStripped = stripSchema(fields, $stateId)))
-	})
 </script>
 
 {#each Object.entries(fields ?? {}) as [key, v] (key)}
