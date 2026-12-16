@@ -1413,6 +1413,70 @@ fn component(edges: &[DbtColumnLineageEdge], seeds: &BTreeSet<String>) -> Walked
     WalkedComponent { edges: kept.into_iter().map(|i| edges[i].clone()).collect(), truncated }
 }
 
+/// The time one asset graph request may spend inferring column lineage from DuckDB scripts not
+/// in [`INFERRED_LINEAGE`]. Past it, the remaining scripts show their annotated lineage and are
+/// inferred by a later request.
+const LINEAGE_PARSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Bytes of inferred lineage kept.
+const INFERRED_LINEAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Clone)]
+struct LineageWeight;
+
+impl quick_cache::Weighter<[u8; 32], Option<Vec<windmill_common::assets::ColumnLineage>>>
+    for LineageWeight
+{
+    fn weight(&self, _: &[u8; 32], v: &Option<Vec<windmill_common::assets::ColumnLineage>>) -> u64 {
+        // A rough size; what matters is that many scripts do not hold unbounded memory.
+        64 + v.as_ref().map_or(0, |l| {
+            serde_json::to_string(l).map_or(0, |s| s.len() as u64)
+        })
+    }
+}
+
+/// Column lineage inferred from a DuckDB script, by the SHA-256 of its content, which alone
+/// decides it; `None` where the script cannot be parsed, so a script that stops the parser costs
+/// one parse per process rather than one per graph viewer.
+static INFERRED_LINEAGE: std::sync::LazyLock<
+    quick_cache::sync::Cache<
+        [u8; 32],
+        Option<Vec<windmill_common::assets::ColumnLineage>>,
+        LineageWeight,
+    >,
+> = std::sync::LazyLock::new(|| {
+    quick_cache::sync::Cache::with_weighter(4096, INFERRED_LINEAGE_BYTES, LineageWeight)
+});
+
+/// The column lineage the SQL asset parser infers from `content`, or `None` when it cannot
+/// (DuckDB accepts grammar `sqlparser` refuses, or the parse was stopped).
+async fn inferred_column_lineage(
+    ctx: &windmill_parse_helper::ParseCtx<'_>,
+    budget: &windmill_parse_helper::Budget,
+    content: &str,
+) -> Option<Vec<windmill_common::assets::ColumnLineage>> {
+    use sha2::Digest;
+    let key: [u8; 32] = sha2::Sha256::digest(content.as_bytes()).into();
+    if let Some(hit) = INFERRED_LINEAGE.get(&key) {
+        return hit;
+    }
+    match windmill_parse_helper::sql_assets_within(ctx, budget, content).await {
+        Ok(o) => {
+            INFERRED_LINEAGE.insert(key, Some(o.column_lineage.clone()));
+            Some(o.column_lineage)
+        }
+        Err(e) => {
+            let transient = e
+                .downcast_ref::<windmill_parse_helper::ParseStopped>()
+                .is_some_and(|s| s.is_transient());
+            if !transient {
+                INFERRED_LINEAGE.insert(key, None);
+            }
+            None
+        }
+    }
+}
+
 async fn asset_graph(
     authed: ApiAuthed,
     Path(w_id): Path<String>,
@@ -1993,9 +2057,10 @@ pub async fn asset_graph_for(
     let column_lineage_by_path: std::collections::HashMap<
         String,
         Vec<windmill_common::assets::ColumnLineage>,
-    > = pipeline_member_paths
-        .iter()
-        .map(|r| {
+    > = {
+        let mut by_path = std::collections::HashMap::new();
+        let lineage_budget = windmill_parse_helper::Budget::new(LINEAGE_PARSE_BUDGET);
+        for r in pipeline_member_paths.iter() {
             let annotated = || {
                 annotations_by_path
                     .get(&r.path)
@@ -2003,15 +2068,17 @@ pub async fn asset_graph_for(
                     .unwrap_or_default()
             };
             let lineage = if r.language == windmill_common::scripts::ScriptLang::DuckDb {
-                windmill_parser_sql_asset::parse_assets(&r.content)
-                    .map(|o| o.column_lineage)
-                    .unwrap_or_else(|_| annotated())
+                let ctx = windmill_parse_helper::ParseCtx::new(&w_id, &r.path);
+                inferred_column_lineage(&ctx, &lineage_budget, &r.content)
+                    .await
+                    .unwrap_or_else(annotated)
             } else {
                 annotated()
             };
-            (r.path.clone(), lineage)
-        })
-        .collect();
+            by_path.insert(r.path.clone(), lineage);
+        }
+        by_path
+    };
     // Model → its provenance, and script → how many models it owns. Tests are
     // folded onto the model they are attached to, which is what makes dbt's
     // four generic tests render through the existing data-test node.

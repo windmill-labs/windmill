@@ -129,6 +129,18 @@ export function isFlowVersionHash(job: Job): boolean {
 }
 
 /**
+ * Names a run's trigger kind. A runnable's built-in email address has no trigger object, so a
+ * run it started is stored as `email` without a path: that is all that sets it apart from an
+ * email trigger's.
+ */
+export function getTriggerKindLabel(job: Job): string | undefined {
+	const kind = job.trigger_kind
+	if (!kind) return undefined
+	if (kind === 'email' && !job.trigger_path) return triggerDisplayNamesMap.default_email
+	return triggerDisplayNamesMap[kind] ?? kind
+}
+
+/**
  * Gets trigger information from a job
  */
 export function getTriggerInfo(job: Job): { type: string; icon: any; detail?: string } | null {
@@ -144,7 +156,7 @@ export function getTriggerInfo(job: Job): { type: string; icon: any; detail?: st
 	const triggerKind = job.trigger_kind
 	if (triggerKind && triggerKind in triggerIconMap) {
 		return {
-			type: triggerDisplayNamesMap[triggerKind],
+			type: getTriggerKindLabel(job) ?? triggerKind,
 			icon: triggerIconMap[triggerKind],
 			detail: job.trigger_path || undefined
 		}
@@ -168,13 +180,14 @@ export function getTriggerInfo(job: Job): { type: string; icon: any; detail?: st
 	return null
 }
 
-/** The page of the trigger or app that started the job, when it has one. */
+/** The page of the trigger, app or job that started the job, when it has one. */
 export function getTriggerHref(job: Job, workspaceId: string): string | null {
 	const path = job.schedule_path || job.trigger_path
 	const kind = job.schedule_path ? 'schedule' : job.trigger_kind
 	if (!path || !kind) return null
 	const workspace = `workspace=${encodeURIComponent(job.workspace_id || workspaceId)}`
 	if (kind === 'app') return `/apps/get/${path}?${workspace}`
+	if (kind === 'job') return `/run/${path}?${workspace}`
 	// A native trigger run records the trigger's external id, which its page opens by hash.
 	if (kind === 'nextcloud' || kind === 'google' || kind === 'github') {
 		return `/native_triggers/${kind}?${workspace}#${encodeURIComponent(path)}`
@@ -581,6 +594,8 @@ export function getRelevantFields(job: Job): FieldConfig[] {
 				return !!job.token_prefix
 			}
 			if (fieldName === 'trigger_info' && job.trigger_kind) {
+				// The parent row already links the same job.
+				if (job.trigger_kind === 'job' && job.trigger_path === job.parent_job) return false
 				// A stamped trigger kind is how the run was started, whatever the category — but
 				// only one `getTriggerInfo` can name, or the row renders empty.
 				return job.trigger_kind in triggerIconMap

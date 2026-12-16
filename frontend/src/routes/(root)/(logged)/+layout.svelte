@@ -1368,8 +1368,6 @@ links its own, which installs that app alone. -->
 		icon={Play}
 		disabled={!$roleCapabilities.visibility.runs}
 		isCollapsed={collapsed}
-		aiId="sidebar-menu-link-runs"
-		aiDescription="Button to navigate to runs"
 		onclick={(e) => {
 			if (isNewTabClick(e)) return
 			setTimeout(() => {
@@ -1475,8 +1473,6 @@ links its own, which installs that app alone. -->
 					hoverIcon={House}
 					hoverLabel="Home"
 					isCollapsed={collapsed}
-					aiId="sidebar-menu-link-home"
-					aiDescription="Button to navigate to home which contains all the user's scripts, flows and apps"
 				/>
 			</div>
 		</div>

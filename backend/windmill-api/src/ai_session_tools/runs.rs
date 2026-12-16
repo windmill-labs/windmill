@@ -608,6 +608,7 @@ fn has_properties(schema: Option<&Value>) -> bool {
 /// declares fields and speaks for the entrypoint about to run, else inferred from the
 /// code. `None` when this build has no parser for the language.
 fn schema_for_test_run(
+    w_id: &str,
     language: &str,
     content: &str,
     stored: Option<Value>,
@@ -616,7 +617,7 @@ fn schema_for_test_run(
     if entrypoint.is_none() && has_properties(stored.as_ref()) {
         return stored;
     }
-    infer_script_schema(language, content, None, entrypoint)
+    infer_script_schema(w_id, language, content, None, entrypoint)
 }
 
 async fn conclude(
@@ -986,6 +987,7 @@ async fn test_run_script(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
         async |mut resolved: Resolved| {
             let (code, lang) = (resolved.code.clone(), resolved.lang.clone());
             resolved.schema = schema_for_test_run(
+                ctx.w_id,
                 &lang.unwrap_or_default(),
                 &code.unwrap_or_default(),
                 resolved.schema,
@@ -1029,7 +1031,7 @@ async fn test_run_code(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
                 resolved.code.clone().unwrap_or_default(),
                 resolved.lang.clone().unwrap_or_default(),
             );
-            let schema = infer_script_schema(&lang, &code, None, None);
+            let schema = infer_script_schema(ctx.w_id, &lang, &code, None, None);
             let prepared =
                 match prepare_args(ctx, "code", proposed_args(args), schema.as_ref(), "code").await
                 {
@@ -1817,6 +1819,7 @@ async fn test_run_step(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
                 "rawscript" | "script" => {
                     let (code, lang) = (resolved.code.clone(), resolved.lang.clone());
                     resolved.schema = schema_for_test_run(
+                        ctx.w_id,
                         &lang.unwrap_or_default(),
                         &code.unwrap_or_default(),
                         resolved.schema.filter(|_| value["type"] == "script"),

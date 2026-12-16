@@ -889,9 +889,9 @@
 			>?</span
 		>
 		{#if deleteIsLinked}
-			<Alert type="warning" title="Linked variable">
-				This resource is linked with a variable of the same path. That variable is deleted with it,
-				unless another resource still references it.
+			<Alert type="warning" title="Linked variables">
+				This resource stores its secrets in linked variables. They are deleted with it, unless
+				another resource still references them.
 			</Alert>
 		{/if}
 		<Alert type="info" title="Bypass confirmation">
@@ -1168,9 +1168,6 @@
 						unifiedSize="md"
 						startIcon={{ icon: Plus }}
 						on:click={startNewType}
-						aiId="resources-add-resource-type"
-						aiNavigation
-						aiDescription="Add resource type"
 					>
 						Add resource type
 					</Button>
@@ -1179,9 +1176,6 @@
 						variant="accent"
 						startIcon={{ icon: Boxes }}
 						on:click={() => appConnect?.open?.()}
-						aiId="resources-add-resource"
-						aiNavigation
-						aiDescription="Add resource"
 					>
 						Add resource
 					</Button>
@@ -1297,10 +1291,7 @@
 									? {
 											label: 'Add a resource',
 											icon: Boxes,
-											onClick: () => appConnect?.open?.(),
-											aiId: 'resources-empty-add-resource',
-											aiNavigation: true,
-											aiDescription: 'Add resource'
+											onClick: () => appConnect?.open?.()
 										}
 									: undefined}
 							/>
@@ -1404,8 +1395,8 @@
 																<Link size={16} />
 																{#snippet text()}
 																	<div>
-																		This resource is linked with a variable of the same path. They
-																		are deleted and renamed together.
+																		This resource stores its secrets in linked variables, which are
+																		deleted and renamed with it.
 																	</div>
 																{/snippet}
 															</Popover>

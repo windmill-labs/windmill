@@ -1120,24 +1120,46 @@ fn quickjs_error_to_anyhow(err: rquickjs::CaughtError<'_>) -> anyhow::Error {
 
 // ── eval_simple_js for windmill-api batch rerun ──────────────────────
 
+/// An expression ran past [`EVAL_TIMEOUT_MS`] and was interrupted.
+#[derive(Debug)]
+pub struct EvalTimeLimit;
+
+impl std::fmt::Display for EvalTimeLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The expression evaluation took longer than the limit of {EVAL_TIMEOUT_MS} ms and \
+             was stopped"
+        )
+    }
+}
+
+impl std::error::Error for EvalTimeLimit {}
+
+/// Whether `e` is an expression stopped at the time limit.
+pub fn is_time_limit(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<EvalTimeLimit>().is_some()
+}
+
 #[cfg(feature = "quickjs")]
 pub async fn eval_simple_js(
     expr: String,
     globals: HashMap<String, serde_json::Value>,
 ) -> anyhow::Result<Box<RawValue>> {
     let memory_limit = EVAL_SIMPLE_JS_MEMORY_LIMIT_BYTES;
+    let timeout = std::time::Duration::from_millis(EVAL_TIMEOUT_MS);
+    let deadline = std::time::Instant::now() + timeout;
     let handle = tokio::runtime::Handle::current();
     tokio::time::timeout(
-        std::time::Duration::from_millis(EVAL_TIMEOUT_MS),
+        timeout,
         tokio::task::spawn_blocking(move || {
-            handle
-                .block_on(async move { eval_simple_js_inner(&expr, &globals, memory_limit).await })
+            handle.block_on(async move {
+                eval_simple_js_inner(&expr, &globals, memory_limit, Some(deadline)).await
+            })
         }),
     )
     .await
-    .map_err(|_| {
-        anyhow::anyhow!("The expression evaluation took too long to execute (>{EVAL_TIMEOUT_MS}ms)")
-    })??
+    .map_err(|_| anyhow::Error::new(EvalTimeLimit))??
 }
 
 #[cfg(feature = "quickjs")]
@@ -1145,9 +1167,19 @@ async fn eval_simple_js_inner(
     expr: &str,
     globals: &HashMap<String, serde_json::Value>,
     memory_limit: usize,
+    deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<Box<RawValue>> {
     let runtime = AsyncRuntime::new()?;
     runtime.set_memory_limit(memory_limit).await;
+    // The caller stops waiting at the deadline; interrupting QuickJS there is what frees the
+    // blocking thread an expression that never returns would otherwise keep busy.
+    if let Some(deadline) = deadline {
+        runtime
+            .set_interrupt_handler(Some(Box::new(move || {
+                std::time::Instant::now() >= deadline
+            })))
+            .await;
+    }
     let context = AsyncContext::full(&runtime).await?;
 
     async_with!(context => |ctx| {
@@ -1164,7 +1196,13 @@ async fn eval_simple_js_inner(
         // Fixed cap (EVAL_SIMPLE_JS_MEMORY_LIMIT_BYTES): no env override to suggest.
         let result: String = ctx.eval(code)
             .catch(&ctx)
-            .map_err(|e| map_quickjs_error(e, memory_limit, None))?;
+            .map_err(|e| {
+                if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    anyhow::Error::new(EvalTimeLimit)
+                } else {
+                    map_quickjs_error(e, memory_limit, None)
+                }
+            })?;
 
         Ok(unsafe_raw(result))
     })
@@ -3161,6 +3199,27 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_eval_simple_js_loop_ends_at_its_deadline() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        let handle = tokio::runtime::Handle::current();
+        let eval = tokio::task::spawn_blocking(move || {
+            handle.block_on(eval_simple_js_inner(
+                "(() => { for (;;) {} })()",
+                &HashMap::new(),
+                EVAL_SIMPLE_JS_MEMORY_LIMIT_BYTES,
+                Some(deadline),
+            ))
+        });
+        let err = tokio::time::timeout(std::time::Duration::from_secs(10), eval)
+            .await
+            .expect("the looping expression is interrupted, which releases its thread")
+            .unwrap()
+            .expect_err("a loop that never ends fails");
+        assert!(is_time_limit(&err), "{err}");
+        assert!(err.to_string().contains("20000 ms"), "{err}");
+    }
+
     // =====================================================================
     // MEMORY LIMIT
     // =====================================================================
@@ -3186,6 +3245,7 @@ mod tests {
             "Array.from({ length: 1000000 }, (_, i) => i)",
             &HashMap::new(),
             4 * 1024 * 1024,
+            None,
         )
         .await
         .expect_err("expected OOM to fail")
@@ -3234,6 +3294,7 @@ mod tests {
             "Array.from({ length: 1000000 }, (_, i) => [i, i + 1, i + 2]).flat().length",
             &HashMap::new(),
             64 * 1024 * 1024,
+            None,
         )
         .await
         .expect_err("expected OOM to fail")
@@ -3257,7 +3318,7 @@ mod tests {
             "(() => { throw new Error('out of memory later') })()",
             "(() => { throw new Error('out of memory') })()",
         ] {
-            let err = eval_simple_js_inner(expr, &HashMap::new(), 64 * 1024 * 1024)
+            let err = eval_simple_js_inner(expr, &HashMap::new(), 64 * 1024 * 1024, None)
                 .await
                 .expect_err("expected user throw to fail")
                 .to_string();
@@ -3275,7 +3336,7 @@ mod tests {
         // Absorbing these rare user throws into the OOM bucket is the deliberate
         // tradeoff for reliably catching the far more common OOM case.
         for expr in ["(() => { throw null })()", "(() => { throw undefined })()"] {
-            let err = eval_simple_js_inner(expr, &HashMap::new(), 64 * 1024 * 1024)
+            let err = eval_simple_js_inner(expr, &HashMap::new(), 64 * 1024 * 1024, None)
                 .await
                 .expect_err("expected throw to fail")
                 .to_string();

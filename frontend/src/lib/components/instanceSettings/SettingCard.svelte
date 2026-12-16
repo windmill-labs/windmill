@@ -46,47 +46,51 @@
 >
 	{#if label}
 		<div class="flex items-center justify-between gap-2 w-full">
-			<div class="flex gap-1 items-baseline">
-				<span class="text-emphasis font-semibold text-xs">{label}</span>
-				{#if ee_only != undefined && !$enterpriseLicense}
-					{#if ee_only != ''}
-						<EEOnly>{ee_only}</EEOnly>
-					{:else}
-						<EEOnly />
+			<div class="flex flex-col gap-1 flex-1 min-w-0">
+				<div class="flex items-center justify-between gap-2 w-full">
+					<div class="flex gap-1 items-baseline">
+						<span class="text-emphasis font-semibold text-xs">{label}</span>
+						{#if ee_only != undefined && !$enterpriseLicense}
+							{#if ee_only != ''}
+								<EEOnly>{ee_only}</EEOnly>
+							{:else}
+								<EEOnly />
+							{/if}
+						{/if}
+						{#if tooltip}
+							<Tooltip>{tooltip}</Tooltip>
+						{/if}
+					</div>
+					{#if actionButton?.href}
+						<Button
+							variant={actionButton.variant ?? 'default'}
+							unifiedSize="sm"
+							href={actionButton.href}
+							target="_blank"
+							endIcon={{ icon: ExternalLink }}
+						>
+							{actionButton.label}
+						</Button>
+					{:else if actionButton}
+						<Button
+							disabled={ee_only != undefined && !$enterpriseLicense}
+							variant={actionButton.variant ?? 'default'}
+							unifiedSize="sm"
+							onclick={async () => await actionButton?.onclick?.(values ?? {})}
+						>
+							{actionButton.label}
+						</Button>
 					{/if}
-				{/if}
-				{#if tooltip}
-					<Tooltip>{tooltip}</Tooltip>
+				</div>
+				{#if description}
+					<span class="text-secondary font-normal text-xs">
+						{@html description}
+					</span>
 				{/if}
 			</div>
-			{#if headerAction}
-				{@render headerAction()}
-			{:else if actionButton?.href}
-				<Button
-					variant={actionButton.variant ?? 'default'}
-					unifiedSize="sm"
-					href={actionButton.href}
-					target="_blank"
-					endIcon={{ icon: ExternalLink }}
-				>
-					{actionButton.label}
-				</Button>
-			{:else if actionButton}
-				<Button
-					disabled={ee_only != undefined && !$enterpriseLicense}
-					variant={actionButton.variant ?? 'default'}
-					unifiedSize="sm"
-					onclick={async () => await actionButton?.onclick?.(values ?? {})}
-				>
-					{actionButton.label}
-				</Button>
-			{/if}
+			<!-- Beside the label and the description together, so a tall value takes no line of its own. -->
+			{@render headerAction?.()}
 		</div>
-		{#if description}
-			<span class="text-secondary font-normal text-xs">
-				{@html description}
-			</span>
-		{/if}
 	{/if}
 
 	{@render children()}

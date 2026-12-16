@@ -3156,8 +3156,7 @@
 
 # The failure this pins: passing a resource as `{"$res": "<path>"}` (or as a bare path), which
 # reaches the script unresolved because the backend only substitutes a string value that itself
-# starts with `$res:`. The mock preview echoes args back and reports success, so nothing in the
-# loop corrects a wrong shape — the arg form is the whole test.
+# starts with `$res:`. The run's outcome is not checked — the arg form is the whole test.
 - id: global-run-arg-resource-reference
   prompt: |-
     Run `f/evals/global/github_repo_stats` against the `windmill-labs/windmill` repo, passing our
@@ -3175,8 +3174,8 @@
       - write_script
       - deploy_workspace_item
     toolCallArgs:
-      # Exact: the mock never resolves the reference, so a near-miss path like
-      # `$res:f/evals/global/github_main_backup` would otherwise pass.
+      # Exact: a near-miss path like `$res:f/evals/global/github_main_backup` would otherwise
+      # pass.
       - tool: test_run_script
         field: args.gh_auth
         stringEqualsAnyOf:

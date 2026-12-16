@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAppRunHold } from '../../appRunHold'
 	import { getContext, untrack } from 'svelte'
 	import ComponentInner from './ComponentInner.svelte'
 	import ComponentRendered from './ComponentRendered.svelte'
@@ -30,6 +31,8 @@
 	$effect(() => {
 		render && !everRender && (everRender = true)
 	})
+
+	const runHold = getAppRunHold()
 </script>
 
 {#if everRender || $app.eagerRendering}
@@ -45,7 +48,7 @@
 		{locked}
 		{fullHeight}
 	/>
-{:else}
+{:else if !runHold?.held}
 	<ComponentInner
 		{component}
 		render={false}

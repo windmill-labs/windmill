@@ -253,6 +253,8 @@ pub async fn run_payload(
     // `ai_evals:read` token would read job arguments, results and tool calls that `jobs:read`
     // is what actually gates. Job tokens are unscoped, so the run flow's payload step passes.
     check_scopes(&authed, || "jobs:read".to_string())?;
+    crate::jobs::require_job_update_read_access(&db, &user_db, &authed, &w_id, &query.job_id, None)
+        .await?;
     // Through `user_db`: the caller is a job token, and it reads what its runner can read.
     let mut tx = user_db.begin(&authed).await?;
     let args = sqlx::query_scalar!(

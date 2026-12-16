@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.path FROM variable s\n         JOIN variable d ON d.workspace_id = s.workspace_id\n          AND d.path = $3 || substr(s.path, length($2) + 1)\n         WHERE s.workspace_id = $1 AND s.path = ANY($4)\n         LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "path",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c9a99e939098529d90367d97f7a70aa0380804ed5c94e351ad3bb0c57391f281"
+}

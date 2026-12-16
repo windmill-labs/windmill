@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT f.schema, fv.id, fv.created_by FROM flow f\n                 JOIN flow_version fv ON fv.id = f.versions[array_upper(f.versions, 1)]\n                 WHERE f.workspace_id = $1 AND f.path = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "schema",
+        "type_info": "Json"
+      },
+      {
+        "ordinal": 1,
+        "name": "id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "created_by",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "6a80bcfd7b10f71c4a681565ddff57eabea92635526ead195e4e70e13f7bdf44"
+}

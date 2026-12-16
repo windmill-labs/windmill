@@ -268,6 +268,9 @@ lazy_static::lazy_static! {
 }
 
 pub fn main() -> anyhow::Result<()> {
+    // A parse helper serves parse requests on stdin and exits, before any of the set-up below.
+    windmill_parse_helper::run_as_helper_if_requested();
+
     // On Windows with enterprise feature, check if running as a service
     #[cfg(all(windows, feature = "enterprise", feature = "private"))]
     {
@@ -836,6 +839,11 @@ async fn windmill_main() -> anyhow::Result<()> {
     let environment = otel_environment(&conn).await;
 
     let _guard = windmill_common::tracing_init::initialize_tracing(&hostname, &mode, &environment);
+
+    match windmill_parse_helper::enable_current_exe() {
+        Ok(()) => windmill_parse_helper::warm(1),
+        Err(e) => tracing::warn!("parsing in this process, cannot locate its binary: {e}"),
+    }
 
     let is_agent = mode == Mode::Agent;
 
@@ -1814,6 +1822,7 @@ async fn process_notify_event(
                                         for version in flow_versions {
                                             for trigger_kind in TriggerKind::iter() {
                                                 let key = (windmill_common::triggers::HubOrWorkspaceId::WorkspaceId(workspace_id.to_string()), version, trigger_kind);
+                                                windmill_common::triggers::RUNNABLE_FORMAT_FAILURE_CACHE.remove(&key);
                                                 windmill_common::triggers::RUNNABLE_FORMAT_VERSION_CACHE.remove(&key);
                                             }
                                         }
@@ -1825,12 +1834,6 @@ async fn process_notify_event(
                             }
                         }
                         "flow" => {
-                            let dynamic_input_key =
-                                windmill_common::jobs::generate_dynamic_input_key(
-                                    workspace_id,
-                                    path,
-                                );
-                            windmill_common::DYNAMIC_INPUT_CACHE.remove(&dynamic_input_key);
                             windmill_common::FLOW_VERSION_CACHE.remove(&key);
                         }
                         _ => {
@@ -1865,8 +1868,16 @@ async fn process_notify_event(
             windmill_api::auth::invalidate_token_from_cache(payload);
         }
         "notify_workspace_auth_reset" => {
-            tracing::info!("Workspace id {payload} freed, dropping its cached identities");
+            tracing::info!("Workspace id {payload} freed, dropping its cached state");
             windmill_api::auth::invalidate_workspace_from_cache(payload);
+            // Kept for minutes or until changed: a workspace created under the id within that
+            // time would encrypt with the deleted one's key and send its events to its webhook.
+            windmill_common::variables::WORKSPACE_CRYPT_CACHE.remove(payload);
+            windmill_common::variables::CUSTOM_ENVS_CACHE.remove(payload);
+            windmill_api::webhook_util::invalidate_webhook_cache(payload);
+            windmill_common::roles::invalidate_workspace_roles_cache(payload);
+            windmill_common::assets::MACRO_REGISTRY_CACHE.remove(payload);
+            windmill_queue::asset_dispatch::ASSET_PRODUCER_WRITES_CACHE.remove(payload);
         }
         "notify_user_email_change" => {
             // `<workspace_id>:<username>`, or `*:<username>` from a `password` change, which

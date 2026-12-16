@@ -22,6 +22,7 @@
 	} from '$lib/components/sessions/OpenInSessionButton.svelte'
 	import { discardDraftAfterDeploy } from '$lib/userDraftToast'
 	import { enterpriseLicense, userStore, userWorkspaces } from '$lib/stores'
+	import { rememberOwnCreate, rememberOwnDeploy } from '$lib/components/apps/appTrust'
 	import {
 		Bug,
 		DiffIcon,
@@ -229,7 +230,7 @@
 		// Restoring an older deployment from the history drawer. A callback prop
 		// (not `on:restore` forwarding): forwarding a `createEventDispatcher`
 		// event up through these runes-mode components silently drops it.
-		onRestore?: (restoredApp: any) => void
+		onRestore?: (restoredApp: any, version?: number) => void
 		// Deploy created the app at a new path; the page navigates to it. Callback
 		// prop for the same reason as `onRestore` — `on:savedNewAppPath` forwarding
 		// through these runes-mode components is dropped.
@@ -313,7 +314,8 @@
 			return
 		}
 		if (onOpenFork) onOpenFork(forkPath)
-		else if (tab) tab.location.href = `${itemRoute('/apps_raw/edit', forkPath)}?workspace=${encodeURIComponent(workspace ?? '')}`
+		else if (tab)
+			tab.location.href = `${itemRoute('/apps_raw/edit', forkPath)}?workspace=${encodeURIComponent(workspace ?? '')}`
 	}
 
 	$effect(() => {
@@ -481,6 +483,7 @@
 					path: appPath
 				})
 			}
+			void rememberOwnCreate($userStore?.email, opWorkspace!, path)
 			onSavedNewAppPath?.(path)
 			onDeploy?.({ path })
 			return true
@@ -720,6 +723,7 @@
 				path: appPath
 			})
 		}
+		rememberOwnDeploy($userStore?.email, opWorkspace!, deployed.path, deployed.version)
 		if (appPath !== npath) {
 			onSavedNewAppPath?.(npath)
 		}
@@ -1065,7 +1069,7 @@
 
 <Drawer bind:open={historyBrowserDrawerOpen} size="1200px">
 	<DrawerContent title="Deployment History" on:close={() => (historyBrowserDrawerOpen = false)}>
-		<DeploymentHistory on:restore={(e) => onRestore?.(e.detail)} {appPath} />
+		<DeploymentHistory {onRestore} {appPath} />
 	</DrawerContent>
 </Drawer>
 
