@@ -11,7 +11,8 @@ SET provider_hash = s.hash,
         SELECT 1 FROM usr u
         WHERE u.workspace_id = s.workspace_id
           AND u.username = s.created_by
-          AND u.is_admin
+          AND (u.is_admin
+               OR EXISTS (SELECT 1 FROM password p WHERE p.email = u.email AND p.super_admin))
           AND NOT u.disabled
           -- a username freed and taken again names another account than the one that deployed
           AND u.created_at <= s.created_at
