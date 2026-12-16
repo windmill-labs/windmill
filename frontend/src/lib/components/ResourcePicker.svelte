@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { notePickedResource } from './pickedResources'
 	import { ResourceService, WorkspaceService } from '$lib/gen'
 	import { onMount, untrack } from 'svelte'
 	import AppConnect from './AppConnectDrawer.svelte'
@@ -210,7 +209,6 @@
 	on:refresh={async (e) => {
 		await loadResources(resourceType)
 		value = e.detail
-		notePickedResource(e.detail)
 		valueType = collection.find((x) => x?.value == value)?.type
 		onValueChange?.(value, valueType)
 	}}
@@ -225,7 +223,6 @@
 		await loadResources(resourceType)
 		if (e.detail) {
 			value = e.detail
-			notePickedResource(e.detail)
 			valueType = collection.find((x) => x?.value == value)?.type
 			onValueChange?.(value, valueType)
 			// valueSelect = { value: e.detail, label: e.detail, type: valueType ?? '' }
@@ -253,7 +250,6 @@
 				() => value,
 				(v) => {
 					value = v
-					notePickedResource(v)
 					valueType = collection.find((x) => x?.value == v)?.type
 					onValueChange?.(value, valueType)
 				}

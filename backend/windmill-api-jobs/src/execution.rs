@@ -255,7 +255,6 @@ pub async fn unclaimable_run_lineage(
 }
 
 /// The runnable whose schema says which inputs take a resource, and of which type.
-#[derive(Clone)]
 pub enum RunSchema {
     Script(i64),
     Flow(i64),
@@ -465,22 +464,12 @@ async fn drop_reserved_run_args(
 
 /// The identity a run is pushed with, which its job token is minted from. A dynamic select runs
 /// the runnable's code as the caller to list an input's options, often as a form loads, so it
-/// gets the caller's identity without admin rights. `extra_scopes`, when the code is not the
-/// caller's own, confine it ([`windmill_common::scopes::confined_extra_scopes`]); a caller
-/// already holding some keeps its own, which nothing may widen.
-pub fn job_authed(
-    authed: &ApiAuthed,
-    dynamic_select: bool,
-    extra_scopes: Option<Vec<String>>,
-) -> windmill_common::db::Authed {
+/// gets the caller's identity without admin rights.
+pub fn job_authed(authed: &ApiAuthed, dynamic_select: bool) -> windmill_common::db::Authed {
     let mut job_authed: windmill_common::db::Authed = authed.clone().into();
     if dynamic_select {
         job_authed.is_admin = false;
     }
-    if let Some(extra_scopes) = extra_scopes {
-        job_authed.extra_scopes.get_or_insert(extra_scopes);
-    }
-    job_authed.drop_confined_authority();
     job_authed
 }
 
@@ -678,91 +667,6 @@ async fn resource_inputs(
         .into_iter()
         .filter_map(|(k, format)| Some((k, format.strip_prefix("resource-")?.to_string())))
         .collect())
-}
-
-/// The resources a dynamic select of the runnable may read beyond its folder: the `$res:<path>`
-/// value of each input `schema` declares as a resource of a type, when that resource exists
-/// with that type. The run form sends only the values the viewer picked.
-pub async fn picked_resources(
-    db: &DB,
-    w_id: &str,
-    schema: Option<&RunSchema>,
-    args: &HashMap<String, Box<RawValue>>,
-) -> error::Result<PickedResources> {
-    let Some(schema) = schema else {
-        return Ok(PickedResources::default());
-    };
-    if !args.values().any(|v| v.get().starts_with("\"$res:")) {
-        return Ok(PickedResources::default());
-    }
-    let types = resource_inputs(db, w_id, schema).await?;
-    resources_of_type(db, w_id, &types, args).await
-}
-
-#[derive(Default)]
-pub struct PickedResources {
-    pub resources: Vec<String>,
-    /// The `$var:` paths the picked resources' values reference.
-    pub variables: Vec<String>,
-}
-
-/// The `$res:<path>` values of `args` whose input `types` names a resource type, of that type.
-pub async fn resources_of_type(
-    db: &DB,
-    w_id: &str,
-    types: &HashMap<String, String>,
-    args: &HashMap<String, Box<RawValue>>,
-) -> error::Result<PickedResources> {
-    fn referenced_variables(v: &serde_json::Value, out: &mut Vec<String>) {
-        match v {
-            serde_json::Value::String(s) => {
-                if let Some(p) = s.strip_prefix("$var:") {
-                    out.push(p.to_string());
-                }
-            }
-            serde_json::Value::Array(a) => a.iter().for_each(|v| referenced_variables(v, out)),
-            serde_json::Value::Object(o) => o.values().for_each(|v| referenced_variables(v, out)),
-            _ => {}
-        }
-    }
-    let mut out = PickedResources::default();
-    for (k, rt) in types {
-        let Some(path) = args
-            .get(k)
-            .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
-            .and_then(|s| s.strip_prefix("$res:").map(str::to_string))
-        else {
-            continue;
-        };
-        let actual: Option<(String, Option<serde_json::Value>)> = sqlx::query_as(
-            "SELECT resource_type, value FROM resource WHERE workspace_id = $1 AND path = $2",
-        )
-        .bind(w_id)
-        .bind(&path)
-        .fetch_optional(db)
-        .await?;
-        if let Some((_, value)) = actual.filter(|(t, _)| t == rt) {
-            if let Some(value) = &value {
-                referenced_variables(value, &mut out.variables);
-            }
-            out.resources.push(path);
-        }
-    }
-    Ok(out)
-}
-
-/// The inputs of a JSON `schema` declared as a resource (`format: resource-<type>`), by type.
-pub fn schema_resource_inputs(schema: &serde_json::Value) -> HashMap<String, String> {
-    schema
-        .get("properties")
-        .and_then(|p| p.as_object())
-        .into_iter()
-        .flatten()
-        .filter_map(|(k, p)| {
-            let rt = p.get("format")?.as_str()?.strip_prefix("resource-")?;
-            Some((k.clone(), rt.to_string()))
-        })
-        .collect()
 }
 
 /// The `format` of each top-level input of `schema` that has one.
@@ -2229,7 +2133,7 @@ pub async fn run_flow<'c>(
         end_user_email,
         authed.trigger_or_fallback(trigger),
         run_query.suspended_mode,
-        scope_ceiling.as_ref(),
+        scope_ceiling.as_deref(),
     )
     .await?;
 
@@ -2391,17 +2295,24 @@ pub async fn push_script_job_by_path_into_queue<'c>(
             run_query.skip_preprocessor,
         )
         .await?;
+    if let Some(approved) = run_query.approved_script_hash {
+        if !matches!(&job_payload, JobPayload::ScriptHash { hash, .. } if hash.0 == approved) {
+            return Err(Error::Generic(
+                StatusCode::CONFLICT,
+                format!("{script_path} was deployed again since you approved it: review it again"),
+            ));
+        }
+    }
     let resolved_delete_secs = resolve_delete_after_secs(delete_after_use, delete_after_secs);
     let scheduled_for = run_query.get_scheduled_for(&db).await?;
 
-    let schema = RunSchema::of(&job_payload);
     let args = caller_run_args(
         &db,
         &user_db,
         &authed,
         &w_id,
         on_behalf_of.as_ref().filter(|_| tx_o.is_none()),
-        schema.clone(),
+        RunSchema::of(&job_payload),
         &mut run_query,
         args,
     )
@@ -2412,26 +2323,12 @@ pub async fn push_script_job_by_path_into_queue<'c>(
     let job_payload = with_run_retry(&run_query, job_payload, &push_args, &tag)?;
 
     let return_tx = tx_o.is_some();
-    let dynamic_select_extra_scopes = if run_query.dynamic_select {
-        let picked = picked_resources(&db, &w_id, schema.as_ref(), &args.args).await?;
-        Some(windmill_common::scopes::confined_extra_scopes(
-            Some(script_path),
-            picked.resources,
-            picked.variables,
-        ))
-    } else {
-        None
-    };
 
     let (email, permissioned_as, push_authed, tx) = if let Some(tx) = tx_o {
         (
             authed.email.as_str(),
             username_to_permissioned_as(&authed.username),
-            Some(job_authed(
-                &authed,
-                run_query.dynamic_select,
-                dynamic_select_extra_scopes.clone(),
-            )),
+            Some(job_authed(&authed, run_query.dynamic_select)),
             PushIsolationLevel::Transaction(tx),
         )
     } else if let Some(on_behalf_of) = on_behalf_of.as_ref() {
@@ -2445,11 +2342,7 @@ pub async fn push_script_job_by_path_into_queue<'c>(
         (
             authed.email.as_str(),
             username_to_permissioned_as(&authed.username),
-            Some(job_authed(
-                &authed,
-                run_query.dynamic_select,
-                dynamic_select_extra_scopes.clone(),
-            )),
+            Some(job_authed(&authed, run_query.dynamic_select)),
             PushIsolationLevel::Isolated(user_db, authed.clone().into()),
         )
     };
@@ -2491,7 +2384,7 @@ pub async fn push_script_job_by_path_into_queue<'c>(
         end_user_email,
         authed.trigger_or_fallback(trigger),
         run_query.suspended_mode,
-        scope_ceiling.as_ref(),
+        scope_ceiling.as_deref(),
     )
     .await?;
 

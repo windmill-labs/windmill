@@ -95,7 +95,6 @@ fn trigger_authed() -> windmill_api_auth::ApiAuthed {
         allowed_ips: None,
         admin_withheld: false,
         super_admin_withheld: false,
-        extra_scopes: None,
     }
 }
 
@@ -395,6 +394,15 @@ async fn flow_dynamic_select_strips_caller_control_args(db: Pool<Postgres>) -> a
     sqlx::query(
         "UPDATE flow SET extra_perms = '{\"u/test-user-2\": false}'
          WHERE path = $1 AND workspace_id = 'test-workspace'",
+    )
+    .bind(flow_path)
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO dynamic_select_approval
+           (workspace_id, email, runnable_kind, runnable_path, version)
+         SELECT 'test-workspace', 'test2@windmill.dev', 'flow', path, versions[array_upper(versions, 1)]
+         FROM flow WHERE path = $1 AND workspace_id = 'test-workspace'",
     )
     .bind(flow_path)
     .execute(&db)
@@ -884,7 +892,8 @@ async fn dynamic_select_never_falls_back_to_main(db: Pool<Postgres>) -> anyhow::
         deploy(
             &db,
             Deployed {
-                content: "export async function main(opts: { zone: DynSelect_zone }) { return opts }
+                content:
+                    "export async function main(opts: { zone: DynSelect_zone }) { return opts }
                           export async function zone() { return [] }
                           export async function apply() { return 1 }",
                 schema: json!({ "type": "object", "properties": { "opts": { "type": "object",
@@ -895,6 +904,15 @@ async fn dynamic_select_never_falls_back_to_main(db: Pool<Postgres>) -> anyhow::
                 ..plain(hash, path)
             },
         )
+        .await?;
+        sqlx::query(
+            "INSERT INTO dynamic_select_approval
+               (workspace_id, email, runnable_kind, runnable_path, version)
+             VALUES ('test-workspace', 'test2@windmill.dev', 'script', $1, $2)",
+        )
+        .bind(path)
+        .bind(hash)
+        .execute(&db)
         .await?;
         let select = |function: &str| {
             json!({
@@ -951,160 +969,83 @@ async fn dynamic_select_runs_without_admin_rights(db: Pool<Postgres>) -> anyhow:
         json!({ "source": "inline", "code": "export async function zone() { return [] }",
             "lang": "bun" }),
     ] {
-        let body = json!({ "entrypoint_function": "zone", "args": {}, "runnable_ref": runnable_ref });
+        let body =
+            json!({ "entrypoint_function": "zone", "args": {}, "runnable_ref": runnable_ref });
         let run = post(&ws, "SECRET_TOKEN", "run/dynamic_select", body).await?;
         assert!(!job_is_admin(run).await?, "{runnable_ref}");
     }
-    let run = post(&ws, "SECRET_TOKEN", "run/p/u/test-user/dyn_admin", json!({})).await?;
+    let run = post(
+        &ws,
+        "SECRET_TOKEN",
+        "run/p/u/test-user/dyn_admin",
+        json!({}),
+    )
+    .await?;
     assert!(job_is_admin(run).await?);
     Ok(())
 }
 
-/// A dynamic select runs its author's code as the viewer, so the job's token reaches only the
-/// variables and resources of the runnable's folder and those the viewer passed as arguments,
-/// and cannot mint a token that drops that limit. The viewer's own runs reach all of theirs.
+/// A deployed runnable's dynamic select runs as a caller who did not deploy its version only once
+/// they approved that version.
 #[sqlx::test(fixtures("base"))]
-async fn dynamic_select_reaches_only_its_folder_and_passed_items(
+async fn dynamic_select_needs_the_callers_approval_of_the_version(
     db: Pool<Postgres>,
 ) -> anyhow::Result<()> {
-    let (server, ws) = server_ws(&db).await?;
-    set_jwt_secret().await;
+    let (_server, ws) = server_ws(&db).await?;
+    let path = "u/test-user/dyn_approval";
     deploy(
         &db,
         Deployed {
-            content: "export async function main(zone: DynSelect_zone, cfg: string) { return zone }
+            content: "export async function main(zone: DynSelect_zone) { return zone }
                       export async function zone() { return [] }",
-            schema: json!({ "type": "object", "properties": {
-                "zone": { "type": "object", "format": "dynselect-zone" },
-                "cfg": { "type": "string" } } }),
+            schema: json!({ "type": "object", "properties":
+                { "zone": { "type": "object", "format": "dynselect-zone" } } }),
             on_behalf_of: false,
-            ..plain(323410, "u/test-user/dyn_reach")
+            ..plain(323410, path)
         },
     )
     .await?;
-    sqlx::query(
-        r#"INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms)
-           VALUES ('test-workspace', 'u/test-user/helper_cfg', 'cfg', false, '',
-                   '{"u/test-user-2": false}'),
-                  ('test-workspace', 'u/test-user-2/passed', 'passed', false, '', '{}'),
-                  ('test-workspace', 'u/test-user-2/secret', 'secret', false, '', '{}'),
-                  ('test-workspace', 'u/test-user-2/db_password', 'pw', false, '', '{}')"#,
-    )
-    .execute(&db)
-    .await?;
-    sqlx::query(
-        r#"INSERT INTO resource (workspace_id, path, value, resource_type)
-           VALUES ('test-workspace', 'u/test-user-2/db',
-                   '{"password": "$var:u/test-user-2/db_password"}', 'postgresql'),
-                  ('test-workspace', 'u/test-user-2/leaky',
-                   '{"password": "$var:u/test-user-2/secret"}', 'postgresql')"#,
-    )
-    .execute(&db)
-    .await?;
+    let select = json!({ "entrypoint_function": "zone", "args": {},
+        "runnable_ref": { "source": "deployed", "path": path, "runnable_kind": "script" } });
 
-    let job_token = |run: Run| {
-        let db = db.clone();
-        async move {
-            assert_eq!(run.status, 201, "{}", run.body);
-            let id = uuid::Uuid::parse_str(run.body.trim().trim_matches('"'))?;
-            anyhow::Ok(
-                windmill_common::auth::create_token_for_owner(
-                    &db,
-                    "test-workspace",
-                    "u/test-user-2",
-                    "ephemeral-script",
-                    3600,
-                    "test2@windmill.dev",
-                    &id,
-                    None,
-                    None,
-                )
-                .await?,
-            )
-        }
-    };
-    let read = |token: String, path: &'static str| {
-        let ws = ws.clone();
-        async move {
-            let resp = authed(
-                client().get(format!("{ws}/variables/get_value/{path}")),
-                &token,
-            )
-            .send()
-            .await?;
-            anyhow::Ok(resp.status().as_u16())
-        }
-    };
+    // Its author runs it as deployed.
+    let run = post(&ws, "SECRET_TOKEN", "run/dynamic_select", select.clone()).await?;
+    assert_eq!(run.status, 201, "{}", run.body);
 
-    let run = post(
-        &ws,
-        "SECRET_TOKEN_2",
-        "run/dynamic_select",
-        json!({
-            "entrypoint_function": "zone",
-            "args": { "cfg": "$var:u/test-user-2/passed", "db": "$res:u/test-user-2/db",
-                "leaky": "$res:u/test-user-2/leaky" },
-            "runnable_ref": { "source": "deployed", "path": "u/test-user/dyn_reach",
-                "runnable_kind": "script" }
-        }),
-    )
-    .await?;
-    let token = job_token(run).await?;
-    assert_eq!(read(token.clone(), "u/test-user/helper_cfg").await?, 200);
-    assert_eq!(read(token.clone(), "u/test-user-2/passed").await?, 200);
-    assert_eq!(read(token.clone(), "u/test-user-2/secret").await?, 403);
-    // A passed resource brings its own linked secret, but not another variable it names.
-    for (path, status) in [("u/test-user-2/db", 200), ("u/test-user-2/leaky", 403)] {
-        let resp = authed(
-            client().get(format!("{ws}/resources/get_value_interpolated/{path}")),
-            &token,
-        )
-        .send()
-        .await?;
-        assert_eq!(resp.status(), status, "{path}: {}", resp.text().await?);
-    }
-
-    let listed: Vec<Value> = authed(client().get(format!("{ws}/variables/list")), &token)
-        .send()
-        .await?
-        .json()
-        .await?;
-    let mut listed: Vec<&str> = listed.iter().filter_map(|v| v["path"].as_str()).collect();
-    listed.sort();
-    assert_eq!(listed, ["u/test-user-2/passed", "u/test-user/helper_cfg"]);
-
-    let minted = authed(
-        client().post(format!(
-            "http://localhost:{}/api/users/tokens/create",
-            server.addr.port()
+    let run = post(&ws, "SECRET_TOKEN_2", "run/dynamic_select", select.clone()).await?;
+    assert_eq!(run.status, 428, "{}", run.body);
+    let state: Value = authed(
+        client().get(format!(
+            "{ws}/jobs/dynamic_select_approval?path={path}&runnable_kind=script"
         )),
-        &token,
+        "SECRET_TOKEN_2",
     )
-    .json(&json!({ "label": "escape" }))
     .send()
+    .await?
+    .json()
     .await?;
-    assert_eq!(minted.status(), 403, "{}", minted.text().await?);
-    // The AI proxy would resolve an AI resource's credentials by RLS alone.
-    let resp = authed(client().get(format!("{ws}/ai/proxy/models")), &token).send().await?;
-    assert_eq!(resp.status(), 403);
-    assert!(resp.text().await?.contains("cannot reach"));
-    // A schedule or an agent resource would later run as the viewer, past the limit.
-    for (route, body) in [
-        ("schedules/create", json!({ "path": "u/test-user/dyn_sched",
-            "schedule": "0 0 */6 * * *", "timezone": "UTC", "script_path": "u/test-user/dyn_reach",
-            "is_flow": false, "args": {}, "enabled": true })),
-        ("resources/create", json!({ "path": "u/test-user/dyn_agent", "resource_type": "ai_agent",
-            "value": { "run_on_behalf_of": true } })),
-    ] {
-        let resp = authed(client().post(format!("{ws}/{route}")), &token)
-            .json(&body)
-            .send()
-            .await?;
-        assert_eq!(resp.status(), 403, "{route}: {}", resp.text().await?);
-    }
+    assert_eq!(state["approved"], false, "{state}");
+    assert_eq!(state["author"], "test-user", "{state}");
+    assert!(
+        state["code"].as_str().unwrap().contains("function zone"),
+        "{state}"
+    );
 
-    let run = post(&ws, "SECRET_TOKEN_2", "run/p/u/test-user/dyn_reach", json!({})).await?;
-    let token = job_token(run).await?;
-    assert_eq!(read(token, "u/test-user-2/secret").await?, 200);
+    let approve = |version: &'static str| {
+        post(
+            &ws,
+            "SECRET_TOKEN_2",
+            "dynamic_select_approval",
+            json!({ "path": path, "runnable_kind": "script", "version": version }),
+        )
+    };
+    assert_eq!(
+        approve("323409").await?.status,
+        409,
+        "approved a version it did not read"
+    );
+    assert_eq!(approve("323410").await?.status, 204);
+    let run = post(&ws, "SECRET_TOKEN_2", "run/dynamic_select", select).await?;
+    assert_eq!(run.status, 201, "{}", run.body);
     Ok(())
 }

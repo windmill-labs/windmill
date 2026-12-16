@@ -377,16 +377,6 @@ async fn list_resources(
     Path(w_id): Path<String>,
 ) -> JsonResult<Vec<ListedResource>> {
     let (per_page, offset) = paginate(pagination);
-    // A confined job lists what its caller sees, as a dynamic select of resources does, but only
-    // paths and metadata: a filter on values would read them past its extra scopes.
-    let confined = windmill_common::scopes::is_confined(authed.extra_scopes.as_deref());
-    if confined && lq.value.is_some() {
-        return Err(Error::PermissionDenied(
-            "This job runs another user's code with your identity, so it lists resources \
-             without filtering on their values"
-                .to_string(),
-        ));
-    }
 
     let mut sqlb = SqlBuilder::select_from("resource")
         .fields(&[
@@ -478,17 +468,10 @@ async fn list_resources(
     if let Some(broad_filter) = &lq.broad_filter {
         let pat = format!("%{}%", escape_ilike_pattern(broad_filter));
         // `binds` fills every `?` in one pass; chained `bind`s would re-scan a `?` in the bound value
-        if confined {
-            sqlb.and_where(
-                "(resource.path ILIKE ? OR resource.description ILIKE ? OR resource_type ILIKE ?)"
-                    .binds(&[&pat]),
-            );
-        } else {
-            sqlb.and_where(
-                "(resource.path ILIKE ? OR resource.description ILIKE ? OR resource_type ILIKE ? OR resource.value::text ILIKE ?)"
-                    .binds(&[&pat]),
-            );
-        }
+        sqlb.and_where(
+            "(resource.path ILIKE ? OR resource.description ILIKE ? OR resource_type ILIKE ? OR resource.value::text ILIKE ?)"
+                .binds(&[&pat]),
+        );
     }
 
     if lq.starred_only.unwrap_or(false) {
@@ -512,22 +495,11 @@ async fn list_resources(
     let sql = sqlb.sql().map_err(|e| Error::internal_err(e.to_string()))?;
     let mut tx = user_db.begin(&authed).await?;
     let allowed = build_scope_path_predicate(&authed, "resources", "read");
-    let listable = build_scope_path_predicate(
-        &ApiAuthed { extra_scopes: None, ..authed.clone() },
-        "resources",
-        "read",
-    );
     let mut rows = sqlx::query_as::<_, ListedResource>(&sql)
         .fetch_all(&mut *tx)
         .await?
         .into_iter()
-        .filter(|r| if confined { listable(&r.resource.path) } else { allowed(&r.resource.path) })
-        .map(|mut r| {
-            if !allowed(&r.resource.path) {
-                r.agent_memory = None;
-            }
-            r
-        })
+        .filter(|r| allowed(&r.resource.path))
         .collect::<Vec<_>>();
 
     tx.commit().await?;
@@ -898,19 +870,12 @@ pub async fn get_resource_value_interpolated_internal<'a>(
     allow_cache: bool,
 ) -> Result<Option<serde_json::Value>> {
     refuse_custom_instance_db(path)?;
-    if let Some(authed) = db_with_opt_authed.authed() {
-        windmill_api_auth::check_extra_scopes(authed, "resources", "read", Some(path))?;
-    }
     // Scope the cache to the caller's full authorization identity (not just email): the
     // cached value is already decrypted/interpolated under this caller's RLS context, so it
     // must never be served to a context that resolves to different permissions. Only
     // job-independent values are ever stored (see the write below), so a hit is always safe
-    // to return regardless of the current `job_id`. The identity leaves out extra scopes,
-    // which can refuse a reference the value interpolates, so a caller with them skips it.
-    let extra_scoped = db_with_opt_authed
-        .authed()
-        .is_some_and(|a| a.extra_scopes.is_some());
-    let cache_identity = (allow_cache && !extra_scoped).then(|| match db_with_opt_authed.authed() {
+    // to return regardless of the current `job_id`.
+    let cache_identity = allow_cache.then(|| match db_with_opt_authed.authed() {
         Some(authed) => auth_identity(authed),
         None => format!("\0system:{}", db_with_opt_authed.email()),
     });
@@ -1006,12 +971,7 @@ fn check_interpolation_scope(
 ) -> Result<()> {
     match (db_with_opt_authed.authed(), resource_path) {
         (Some(authed), Some(r)) if domain == "variables" => {
-            check_resource_var_ref_scope(authed, r, path)?;
-            if is_owned_linked_var(r, path) {
-                Ok(())
-            } else {
-                windmill_api_auth::check_extra_scopes(authed, "variables", "read", Some(path))
-            }
+            check_resource_var_ref_scope(authed, r, path)
         }
         (Some(authed), _) => check_scopes(authed, || format!("{domain}:read:{path}")),
         (None, _) => Ok(()),
@@ -1085,13 +1045,9 @@ pub async fn transform_json_value_tracked(
             check_interpolation_scope(db_with_opt_authed, "variables", path, resource_path)?;
             budget.lookup()?;
 
-            let v = crate::variables::get_value_past_extra_scopes(
-                &db_with_opt_authed,
-                workspace,
-                path,
-                false,
-            )
-            .await?;
+            let v =
+                crate::variables::get_value_internal(&db_with_opt_authed, workspace, path, false)
+                    .await?;
             budget.charge_variable(path, v.len())?;
             Ok(Value::String(v))
         }
@@ -1100,13 +1056,9 @@ pub async fn transform_json_value_tracked(
             check_interpolation_scope(db_with_opt_authed, "variables", path, resource_path)?;
             budget.lookup()?;
 
-            let v = crate::variables::get_value_past_extra_scopes(
-                &db_with_opt_authed,
-                workspace,
-                path,
-                false,
-            )
-            .await?;
+            let v =
+                crate::variables::get_value_internal(&db_with_opt_authed, workspace, path, false)
+                    .await?;
             budget.charge_variable(path, v.len())?;
             serde_json::from_str::<Value>(&v).map_err(|e| {
                 Error::internal_err(format!("Failed to parse $jsonvar value as JSON: {e}"))

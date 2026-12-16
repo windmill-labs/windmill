@@ -153,6 +153,10 @@ const JOB_READS: Class = Class {
         ),
         ("stream_script_by_path", "starts a run and streams that run"),
         ("stream_script_by_hash", "starts a run and streams that run"),
+        (
+            "get_dynamic_select_approval",
+            "no job: a runnable's code, read under its row policies and the run path scope",
+        ),
         ("get_oldest_job", "a timestamp"),
         ("count_queue_jobs", "a count"),
         ("count_completed_jobs", "a count"),

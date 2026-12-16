@@ -11960,7 +11960,7 @@ async fn start_post_fork_script(
         None,
         None,
         None,
-        scope_ceiling.as_ref(),
+        scope_ceiling.as_deref(),
     )
     .await?;
     sqlx::query!(
@@ -15376,7 +15376,6 @@ async fn workspace_authed_if_member(
             allowed_ips: None,
             admin_withheld: base_authed.admin_withheld,
             super_admin_withheld: base_authed.super_admin_withheld,
-            extra_scopes: base_authed.extra_scopes.clone(),
         }));
     };
 
@@ -15427,7 +15426,6 @@ async fn workspace_authed_if_member(
         allowed_ips: None,
         admin_withheld: base_authed.admin_withheld,
         super_admin_withheld: base_authed.super_admin_withheld,
-        extra_scopes: base_authed.extra_scopes.clone(),
     }))
 }
 

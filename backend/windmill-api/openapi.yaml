@@ -19252,6 +19252,86 @@ paths:
               schema:
                 type: string
                 format: uuid
+        "428":
+          description: the caller has not approved the deployed version's dynamic select functions
+
+  /w/{workspace}/jobs/dynamic_select_approval:
+    get:
+      summary: get whether the caller approved a deployed runnable's dynamic select functions
+      description: >-
+        A deployed runnable's dynamic select functions run as their caller when a form opens, so a
+        caller who did not deploy its current version approves that version first. Returns the code
+        that would run, for the caller to read before approving.
+      operationId: getDynamicSelectApproval
+      tags:
+        - job
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: runnable_kind
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/RunnableKind"
+      responses:
+        "200":
+          description: approval state of the current version
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  approved:
+                    type: boolean
+                  version:
+                    type: string
+                    description: a script hash or flow version id, as a string
+                  author:
+                    type: string
+                  language:
+                    $ref: "#/components/schemas/ScriptLang"
+                  code:
+                    type: string
+                required:
+                  - approved
+                  - version
+                  - author
+                  - language
+                  - code
+    post:
+      summary: approve a deployed runnable's dynamic select functions to run as the caller
+      operationId: approveDynamicSelect
+      tags:
+        - job
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                path:
+                  type: string
+                runnable_kind:
+                  $ref: "#/components/schemas/RunnableKind"
+                version:
+                  type: string
+                  description: the version read from getDynamicSelectApproval
+              required:
+                - path
+                - runnable_kind
+                - version
+      responses:
+        "204":
+          description: approved
+        "409":
+          description: another version was deployed since the one given
 
   /w/{workspace}/jobs/queue/list:
     get:
@@ -42145,9 +42225,6 @@ components:
         args:
           type: object
           description: Arguments to pass to the function
-        load_on_mount:
-          type: boolean
-          description: The form loads the options before the input is opened. Refused with 412 until every worker supports confined helpers; the form then loads them when the input is opened.
         runnable_ref:
           type: object
           oneOf:

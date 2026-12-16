@@ -308,7 +308,7 @@ pub enum ScopeDomain {
     Configs,
     OAuth,
     AI,
-    AiEvals,     // AI agent eval datasets
+    AiEvals, // AI agent eval datasets
     SlackAgents, // AI agents answering in Slack channels
 
     Indexer,
@@ -640,9 +640,7 @@ pub fn intersect_job_token_scopes(
             let (pc, po) = (parse(c), parse(o));
             let mut out: Vec<String> = vec![];
             let mut keep_covered =
-                |raw: &[String],
-                 parsed: &[Option<ScopeDefinition>],
-                 by: &[Option<ScopeDefinition>]| {
+                |raw: &[String], parsed: &[Option<ScopeDefinition>], by: &[Option<ScopeDefinition>]| {
                     for (s, p) in raw.iter().zip(parsed) {
                         let Some(p) = p else { continue };
                         if by.iter().flatten().any(|b| scope_contains(b, p))
@@ -704,174 +702,6 @@ pub fn log_job_token_scopes_deploy(kind: &'static str, scopes: Option<&[String]>
 /// does not validate restricts the step to no API access rather than being trusted as is.
 pub fn step_job_token_scopes(scopes: Option<&[String]>) -> Option<Vec<String>> {
     scopes.map(|s| validate_job_token_scopes(s).unwrap_or_default())
-}
-
-/// The reserved [`extra_scopes`](crate::db::Authed::extra_scopes) entry of a job that runs
-/// another user's code with its caller's identity: no write outside its own job's routes, no
-/// route that reaches secrets or data the other scopes do not gate (`windmill_api_auth::scopes::
-/// confined_policy`), and no data table whose connection depends on who asks. See
-/// `docs/extra-scopes.md`.
-pub const CONFINED_SCOPE: &str = "confined";
-
-pub fn is_confined(extra_scopes: Option<&[String]>) -> bool {
-    extra_scopes.is_some_and(|s| s.iter().any(|e| e == CONFINED_SCOPE))
-}
-
-/// Whether `extra_scopes` let `domain:action` reach `path` (`None`: the whole domain). They
-/// limit only the domains they name, each to what its entries grant; `<domain>:none` names a
-/// domain and grants nothing in it. `path` is taken whole and only the entries are patterns.
-pub fn extra_scopes_allow(
-    extra_scopes: &[String],
-    domain: &str,
-    action: &str,
-    path: Option<&str>,
-) -> bool {
-    let required = ScopeDefinition::new(domain, action, None, path.map(|p| vec![p.to_string()]));
-    let mut listed = false;
-    for entry in extra_scopes {
-        let Ok(scope) = ScopeDefinition::from_scope_string(entry) else {
-            continue;
-        };
-        if scope.domain != domain {
-            continue;
-        }
-        listed = true;
-        if scope.grants(&required) {
-            return true;
-        }
-    }
-    !listed
-}
-
-/// The extra scopes of a job that runs code on behalf of its caller: [`CONFINED_SCOPE`],
-/// variables and resources limited to the runnable's folder (`f/<folder>/*` or `u/<user>/*`,
-/// which its author controls), and reads of `resources`: the resources the caller picked for
-/// inputs the deployed schema declares as a resource of a type, with the `variables` their
-/// values reference, without which they cannot be read. The request's other values name
-/// nothing the job may read: the run form fills them from links and schema defaults.
-pub fn confined_extra_scopes(
-    runnable_path: Option<&str>,
-    resources: impl IntoIterator<Item = String>,
-    variables: impl IntoIterator<Item = String>,
-) -> Vec<String> {
-    let mut out = vec![
-        CONFINED_SCOPE.to_string(),
-        "variables:none".to_string(),
-        "resources:none".to_string(),
-    ];
-    if let Some(folder) = runnable_path.and_then(runnable_folder) {
-        out.push(format!("variables:read:{folder}/*"));
-        out.push(format!("resources:read:{folder}/*"));
-    }
-    let named = resources
-        .into_iter()
-        .map(|p| ("resources", p))
-        .chain(variables.into_iter().map(|p| ("variables", p)));
-    for (domain, path) in named {
-        // `*` would be a pattern, and `,` or `:` would split the entry into others.
-        if path.is_empty() || path.contains(['*', ',', ':']) {
-            continue;
-        }
-        let entry = format!("{domain}:read:{path}");
-        if !out.contains(&entry) {
-            out.push(entry);
-        }
-    }
-    out
-}
-
-/// What a job pushed on the request of a token may not exceed: the scopes of the job behind a
-/// job token, its `job_token_scopes` and its `extra_scopes`. `push` applies both whatever
-/// identity it resolves for the new job.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ScopeCeiling {
-    pub job_token_scopes: Option<Vec<String>>,
-    pub extra_scopes: Option<Vec<String>>,
-}
-
-impl ScopeCeiling {
-    pub fn is_empty(&self) -> bool {
-        self.job_token_scopes.is_none() && self.extra_scopes.is_none()
-    }
-}
-
-/// The extra scopes of a pushed job: what both `own` (those of the identity it runs as) and
-/// `ceiling` (those of the job that asked for it) allow. [`CONFINED_SCOPE`] on either side
-/// stays. A domain only one side names keeps that side's entries; a domain both name keeps
-/// the entries of each that the other contains, or `<domain>:none`. Can only narrow.
-pub fn intersect_extra_scopes(
-    own: Option<&[String]>,
-    ceiling: Option<&[String]>,
-) -> Option<Vec<String>> {
-    let (a, b) = match (own, ceiling) {
-        (None, None) => return None,
-        (Some(x), None) | (None, Some(x)) => return Some(x.to_vec()),
-        (Some(a), Some(b)) if a == b => return Some(a.to_vec()),
-        (Some(a), Some(b)) => (a, b),
-    };
-    let parse = |scopes: &[String]| -> Vec<(String, ScopeDefinition)> {
-        scopes
-            .iter()
-            .filter_map(|s| Some((s.clone(), ScopeDefinition::from_scope_string(s).ok()?)))
-            .collect()
-    };
-    let (pa, pb) = (parse(a), parse(b));
-    let mut out: Vec<String> = vec![];
-    if is_confined(Some(a)) || is_confined(Some(b)) {
-        out.push(CONFINED_SCOPE.to_string());
-    }
-    let domains: Vec<&str> = pa
-        .iter()
-        .chain(&pb)
-        .map(|(_, d)| d.domain.as_str())
-        .collect();
-    let mut seen = std::collections::HashSet::new();
-    for domain in domains {
-        if !seen.insert(domain) {
-            continue;
-        }
-        let of = |p: &[(String, ScopeDefinition)]| -> Vec<(String, ScopeDefinition)> {
-            p.iter()
-                .filter(|(_, d)| d.domain == domain)
-                .cloned()
-                .collect()
-        };
-        let (da, db) = (of(&pa), of(&pb));
-        let kept: Vec<String> = if da.is_empty() || db.is_empty() {
-            da.iter().chain(&db).map(|(s, _)| s.clone()).collect()
-        } else {
-            let covered_by = |x: &[(String, ScopeDefinition)], y: &[(String, ScopeDefinition)]| {
-                x.iter()
-                    .filter(|(_, d)| d.action != "none")
-                    .filter(|(_, d)| y.iter().any(|(_, by)| scope_contains(by, d)))
-                    .map(|(s, _)| s.clone())
-                    .collect::<Vec<_>>()
-            };
-            let mut kept = covered_by(&da, &db);
-            kept.extend(covered_by(&db, &da));
-            if kept.is_empty() {
-                kept.push(format!("{domain}:none"));
-            }
-            kept
-        };
-        for s in kept {
-            if !out.contains(&s) {
-                out.push(s);
-            }
-        }
-    }
-    Some(out)
-}
-
-/// `f/<folder>` or `u/<user>` of a runnable path, `None` for any other shape.
-fn runnable_folder(path: &str) -> Option<String> {
-    let mut parts = path.splitn(3, '/');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(kind @ ("f" | "u")), Some(owner), Some(_)) if !owner.is_empty() => {
-            Some(format!("{kind}/{owner}"))
-        }
-        _ => None,
-    }
 }
 
 /// The `scopes` claim of a job token minted from the job's effective scopes.
@@ -967,17 +797,14 @@ mod job_token_scopes_tests {
     fn intersect_never_widens() {
         assert_eq!(intersect_job_token_scopes(None, None), None);
         let oidc = v(&["oidc:write"]);
-        assert_eq!(
-            intersect_job_token_scopes(Some(&oidc), None),
-            Some(oidc.clone())
-        );
-        assert_eq!(
-            intersect_job_token_scopes(None, Some(&oidc)),
-            Some(oidc.clone())
-        );
+        assert_eq!(intersect_job_token_scopes(Some(&oidc), None), Some(oidc.clone()));
+        assert_eq!(intersect_job_token_scopes(None, Some(&oidc)), Some(oidc.clone()));
         // A child setting asking for more than its parent holds gets only the common part.
         assert_eq!(
-            intersect_job_token_scopes(Some(&oidc), Some(&v(&["oidc:write", "variables:read"]))),
+            intersect_job_token_scopes(
+                Some(&oidc),
+                Some(&v(&["oidc:write", "variables:read"]))
+            ),
             Some(oidc.clone())
         );
         // Narrower entries win from either side.
@@ -1042,110 +869,6 @@ mod job_token_scopes_tests {
         assert_eq!(
             step_job_token_scopes(Some(&v(&["if_jobs:filter_tags:bun"]))),
             Some(vec![])
-        );
-    }
-
-    #[test]
-    fn extra_scopes_limit_only_the_domains_they_name() {
-        let extra = v(&[
-            "confined",
-            "variables:none",
-            "resources:none",
-            "variables:read:f/team/*",
-            "resources:read:u/alice/db",
-        ]);
-        let allow = |d, a, p| extra_scopes_allow(&extra, d, a, p);
-        assert!(allow("variables", "read", Some("f/team/db")));
-        assert!(allow("variables", "read", Some("f/team/sub/db")));
-        assert!(allow("resources", "read", Some("u/alice/db")));
-        // A request path is never a pattern, and a grant on one domain is not one on another.
-        assert!(!allow("variables", "read", Some("f/teamx/db")));
-        assert!(!allow("variables", "read", Some("*")));
-        assert!(!allow("variables", "read", Some("u/alice/db")));
-        assert!(!allow("resources", "read", Some("f/team/db")));
-        // Writes and whole-domain requests are not granted by path reads.
-        assert!(!allow("variables", "write", Some("f/team/db")));
-        assert!(!allow("variables", "read", None));
-        // `<domain>:none` names a domain with nothing granted; unnamed domains are untouched.
-        assert!(!extra_scopes_allow(
-            &v(&["resources:none"]),
-            "resources",
-            "read",
-            Some("f/a/b")
-        ));
-        assert!(allow("scripts", "write", Some("u/bob/s")));
-        assert!(allow("schedules", "read", None));
-    }
-
-    #[test]
-    fn confined_extra_scopes_take_the_folder_and_the_picked_resources() {
-        let base = ["confined", "variables:none", "resources:none"];
-        let picked = [
-            "u/alice/db",
-            "f/wild/*",
-            "u/alice/db,u/bob/secret",
-            "u/alice/db",
-        ];
-        assert_eq!(
-            confined_extra_scopes(
-                Some("f/team/sub/helper"),
-                picked.iter().map(|s| s.to_string()),
-                ["u/alice/db_password".to_string(), "u/x/*".to_string()]
-            ),
-            v(&[
-                &base[..],
-                &[
-                    "variables:read:f/team/*",
-                    "resources:read:f/team/*",
-                    "resources:read:u/alice/db",
-                    "variables:read:u/alice/db_password",
-                ][..]
-            ]
-            .concat())
-        );
-        assert_eq!(
-            confined_extra_scopes(Some("hub/1/x"), [], []),
-            v(&base)
-        );
-        assert!(is_confined(Some(&v(&base))));
-    }
-
-    #[test]
-    fn pushed_job_extra_scopes_never_exceed_either_side() {
-        let helper = v(&[
-            "confined",
-            "variables:none",
-            "resources:none",
-            "resources:read:f/team/*",
-        ]);
-        assert_eq!(intersect_extra_scopes(None, None), None);
-        assert_eq!(
-            intersect_extra_scopes(None, Some(&helper)),
-            Some(helper.clone())
-        );
-        assert_eq!(
-            intersect_extra_scopes(Some(&helper), None),
-            Some(helper.clone())
-        );
-        let sorted = |s: Option<Vec<String>>| {
-            let mut s = s.unwrap();
-            s.sort();
-            s
-        };
-        let other = v(&["resources:read:f/team/db,f/other/db", "scripts:read"]);
-        assert_eq!(
-            sorted(intersect_extra_scopes(Some(&other), Some(&helper))),
-            v(&[
-                "confined",
-                "resources:none",
-                "scripts:read",
-                "variables:none"
-            ])
-        );
-        let narrower = v(&["resources:read:f/team/db"]);
-        assert_eq!(
-            sorted(intersect_extra_scopes(Some(&narrower), Some(&helper))),
-            v(&["confined", "resources:read:f/team/db", "variables:none"])
         );
     }
 }

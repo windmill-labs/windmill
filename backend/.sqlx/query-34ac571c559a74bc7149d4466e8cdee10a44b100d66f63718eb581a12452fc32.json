@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS(SELECT 1 FROM dynamic_select_approval WHERE workspace_id = $1 AND email = $2\n         AND runnable_kind = $3 AND runnable_path = $4 AND version = $5)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "34ac571c559a74bc7149d4466e8cdee10a44b100d66f63718eb581a12452fc32"
+}
