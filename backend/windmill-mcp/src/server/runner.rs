@@ -533,6 +533,23 @@ fn find_matching_path<T: ToolableItem>(candidates: Vec<T>, request_name: &str) -
         .map(|item| item.get_full_path().to_string())
 }
 
+/// Apply a defined MCP toolset's script/flow selection on top of a parsed token scope config,
+/// preserving narrowing flags (`read_only`, `read_run`, `workspaces`) while clearing endpoint
+/// and Hub grants so subsequent role-limit checks apply uniformly.
+fn apply_toolset_override(
+    scope_config: &mut McpScopeConfig,
+    ts: crate::common::ToolsetOverride,
+) {
+    scope_config.scripts = ts.scripts;
+    scope_config.flows = ts.flows;
+    scope_config.endpoints.clear();
+    scope_config.hub_apps = None;
+    scope_config.no_endpoints = true;
+    scope_config.all = false;
+    scope_config.favorites = false;
+    scope_config.granular = true;
+}
+
 impl<B: McpBackend> Runner<B> {
     /// The server info, with the instructions of a role limited to chosen scripts and flows
     /// appended: those connections are the only ones it serves under a role's limit.
@@ -690,30 +707,19 @@ impl<B: McpBackend> ServerHandler for Runner<B> {
 
         // Parse MCP scopes to determine what to expose
         let scopes = auth.scopes().unwrap_or(&[]);
-        let scope_config = if let Some(ts) = toolset {
-            McpScopeConfig {
-                scripts: ts.scripts,
-                flows: ts.flows,
-                no_endpoints: true,
-                granular: true,
-                ..Default::default()
+        let mut scope_config =
+            parse_mcp_scopes(scopes).map_err(|e| ErrorData::internal_error(e, None))?;
+        scope_config.no_endpoints |= no_endpoints;
+        if let Some(ts) = toolset {
+            apply_toolset_override(&mut scope_config, ts);
+        }
+        // v1 has no read-and-run access: such a token reads only.
+        // Multi-workspace mode lists before any workspace is named: a role's limit refuses there
+        // at call time.
+        if let McpMode::Single(workspace_id) = &mode {
+            if let Some(limit) = self.backend.mcp_limit(&auth, workspace_id).await? {
+                scope_config = scope_config.limited_by(&limit);
             }
-        } else {
-            let mut sc =
-                parse_mcp_scopes(scopes).map_err(|e| ErrorData::internal_error(e, None))?;
-            sc.no_endpoints |= no_endpoints;
-            // v1 has no read-and-run access: such a token reads only.
-            // Multi-workspace mode lists before any workspace is named: a role's limit refuses there
-            // at call time.
-            if let McpMode::Single(workspace_id) = &mode {
-                if let Some(limit) = self.backend.mcp_limit(&auth, workspace_id).await? {
-                    sc = sc.limited_by(&limit);
-                }
-            }
-            sc
-        };
-        if scope_config.read_only && auth.read_only() {
-            // already read_only
         }
         let read_only = auth.read_only() || scope_config.read_run || scope_config.read_only;
 
@@ -741,34 +747,26 @@ impl<B: McpBackend> ServerHandler for Runner<B> {
 
         // Parse MCP scopes for authorization
         let scopes = auth.scopes().unwrap_or(&[]);
+        let mut scope_config =
+            parse_mcp_scopes(scopes).map_err(|e| ErrorData::internal_error(e, None))?;
+        scope_config.no_endpoints |= no_endpoints;
+        if let Some(ts) = toolset {
+            apply_toolset_override(&mut scope_config, ts);
+        }
+        // Refused in the single-workspace arm, so the refusal is audited as any other.
         let mut refused = None;
-        let scope_config = if let Some(ts) = toolset {
-            McpScopeConfig {
-                scripts: ts.scripts,
-                flows: ts.flows,
-                no_endpoints: true,
-                granular: true,
-                ..Default::default()
-            }
-        } else {
-            let mut sc =
-                parse_mcp_scopes(scopes).map_err(|e| ErrorData::internal_error(e, None))?;
-            sc.no_endpoints |= no_endpoints;
-            // Refused in the single-workspace arm, so the refusal is audited as any other.
-            if let McpMode::Single(workspace_id) = &mode {
-                match self.backend.mcp_limit(&auth, workspace_id).await {
-                    Ok(Some(limit)) => {
-                        if matches!(limit, McpLimit::Off | McpLimit::ReadOnly) {
-                            refused = Some(limit_refusal(workspace_id, &limit));
-                        }
-                        sc = sc.limited_by(&limit);
+        if let McpMode::Single(workspace_id) = &mode {
+            match self.backend.mcp_limit(&auth, workspace_id).await {
+                Ok(Some(limit)) => {
+                    if matches!(limit, McpLimit::Off | McpLimit::ReadOnly) {
+                        refused = Some(limit_refusal(workspace_id, &limit));
                     }
-                    Ok(None) => {}
-                    Err(e) => refused = Some(e),
+                    scope_config = scope_config.limited_by(&limit);
                 }
+                Ok(None) => {}
+                Err(e) => refused = Some(e),
             }
-            sc
-        };
+        }
         let read_only = auth.read_only() || scope_config.read_run || scope_config.read_only;
 
         let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
@@ -1852,5 +1850,51 @@ mod tests {
         let text = &res.content[0].as_text().unwrap().text;
         assert!(text.len() < MAX_TOOL_RESULT_BYTES + 100, "{}", text.len());
         assert!(text.contains("0192-id"));
+    }
+
+    #[test]
+    fn toolset_override_preserves_read_only_and_honors_role_limits() {
+        let mut sc = parse_mcp_scopes(&[
+            "mcp:read_only".to_string(),
+            "mcp:toolset:f/team/crm".to_string(),
+        ])
+        .unwrap();
+        apply_toolset_override(
+            &mut sc,
+            crate::common::ToolsetOverride {
+                path: "f/team/crm".to_string(),
+                scripts: vec!["f/team/*".to_string(), "f/other/foo".to_string()],
+                flows: vec!["f/team/*".to_string()],
+                instructions: None,
+            },
+        );
+        assert!(sc.read_only);
+        assert!(sc.no_endpoints);
+        assert!(!sc.all);
+        assert_eq!(sc.scripts, vec!["f/team/*", "f/other/foo"]);
+
+        // Applying a role Runnables limit intersects the toolset's patterns.
+        let limited = sc.limited_by(&McpLimit::Runnables {
+            scripts: vec!["f/team/*".to_string()],
+            flows: vec![],
+            instructions: None,
+        });
+        assert_eq!(limited.scripts, vec!["f/team/*"]);
+        assert!(limited.flows.is_empty());
+
+        // Applying a role ReadOnly limit sets read_only even on a non-read-only token.
+        let mut full_sc = parse_mcp_scopes(&["mcp:toolset:f/team/crm".to_string()]).unwrap();
+        apply_toolset_override(
+            &mut full_sc,
+            crate::common::ToolsetOverride {
+                path: "f/team/crm".to_string(),
+                scripts: vec!["*".to_string()],
+                flows: vec![],
+                instructions: None,
+            },
+        );
+        assert!(!full_sc.read_only);
+        let ro_limited = full_sc.limited_by(&McpLimit::ReadOnly);
+        assert!(ro_limited.read_only);
     }
 }
