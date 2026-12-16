@@ -51,6 +51,9 @@ export type SessionToolResponse = {
 	effects: SessionToolEffect[]
 	/** Images the model sees beside the text, base64-encoded. */
 	images?: { mime_type: string; data: string }[]
+	/** PDFs the model reads beside the text, base64-encoded; only when the call's context
+	 * set `pdf_documents`. */
+	documents?: { mime_type: string; data: string; name: string }[]
 }
 
 /** What the browser holds that a tool reads: the editor open on each draft kind, and

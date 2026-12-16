@@ -15,8 +15,12 @@ import {
 } from '../reasoningRegistry'
 import { getAnthropicCompletion, parseAnthropicCompletion } from './anthropic'
 import type { CopilotInfo } from '$lib/aiStore'
-import { modelSupportsVision, usesAnthropicMessagesApi } from '../modelConfig'
-import { boundImagePartBytes, stripImagePartsFromMessages } from './imageUtils'
+import { modelReadsPdfs, modelSupportsVision, usesAnthropicMessagesApi } from '../modelConfig'
+import {
+	boundImagePartBytes,
+	stripFilePartsFromMessages,
+	stripImagePartsFromMessages
+} from './imageUtils'
 import {
 	buildPromptCacheKey,
 	getOpenAIResponsesCompletion,
@@ -470,9 +474,12 @@ export async function runChatLoop(config: ChatLoopConfig): Promise<ChatLoopResul
 		// would otherwise send it the history's image parts and fail the turn.
 		// The byte bound is also per iteration because screenshots taken by tools
 		// grow the history mid-loop (see MAX_TOTAL_IMAGE_BYTES).
+		const readMessages = modelReadsPdfs(modelProvider.provider, modelProvider.model)
+			? messages
+			: stripFilePartsFromMessages(messages)
 		const visibleMessages = modelSupportsVision(modelProvider.provider, modelProvider.model)
-			? boundImagePartBytes(messages)
-			: stripImagePartsFromMessages(messages)
+			? boundImagePartBytes(readMessages)
+			: stripImagePartsFromMessages(readMessages)
 		const messageParams = [
 			systemMessage,
 			...sanitizeToolCallArguments(visibleMessages),

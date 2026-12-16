@@ -3,11 +3,14 @@ import type { ChatCompletionMessageParam } from 'openai/resources/index.mjs'
 import {
 	boundImagePartBytes,
 	captureScale,
+	DOCUMENT_OMITTED_PLACEHOLDER,
 	fileToAttachedImage,
 	imagesFromContent,
 	MAX_IMAGE_BYTES,
 	messagesHaveImageParts,
 	parseImageDataUrl,
+	pdfFilePart,
+	stripFilePartsFromMessages,
 	stripImagePartsFromMessages
 } from './imageUtils'
 
@@ -56,6 +59,25 @@ describe('stripImagePartsFromMessages', () => {
 		const messages: ChatCompletionMessageParam[] = [{ role: 'user', content: 'plain' }]
 		const out = stripImagePartsFromMessages(messages)
 		expect(out[0]).toBe(messages[0])
+	})
+})
+
+describe('stripFilePartsFromMessages', () => {
+	// A provider that reads no PDFs refuses the whole request over a file part left in history.
+	it('replaces a PDF part with a placeholder and keeps the rest', () => {
+		const messages: ChatCompletionMessageParam[] = [
+			{ role: 'user', content: 'plain' },
+			{
+				role: 'user',
+				content: [{ type: 'text', text: 'a.pdf:' }, pdfFilePart('a.pdf', 'PPPP')]
+			}
+		]
+		const out = stripFilePartsFromMessages(messages)
+		expect(out[0]).toBe(messages[0])
+		expect(out[1].content).toEqual([
+			{ type: 'text', text: 'a.pdf:' },
+			{ type: 'text', text: DOCUMENT_OMITTED_PLACEHOLDER }
+		])
 	})
 })
 

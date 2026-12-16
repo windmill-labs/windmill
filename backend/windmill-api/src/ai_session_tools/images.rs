@@ -15,9 +15,10 @@ pub(super) const MAX_IMAGE_BYTES: usize = 3_750_000;
 pub(super) const MAX_SOURCE_BYTES: usize = 30_000_000;
 pub(super) const MAX_SOURCE_CHARS: usize = MAX_SOURCE_BYTES / 3 * 4;
 
-/// A server reads this many images at once, from the read of a file to the end of its copy:
-/// each holds its file, up to 30 MB, and decoding the largest peaks at about 200 MB. A call
-/// that waits longer than `READ_WAIT` leaves its image out rather than queue.
+/// A server reads this many images or PDFs at once, from the read of a file to the end of
+/// its copy or parse: each holds its file, up to 30 MB, and decoding the largest image peaks
+/// at about 200 MB. A call that waits longer than `READ_WAIT` leaves its file out rather than
+/// queue.
 static READ_SLOTS: Semaphore = Semaphore::const_new(2);
 const READ_WAIT: Duration = Duration::from_secs(5);
 
@@ -28,7 +29,7 @@ pub(super) async fn read_slot() -> Result<ReadSlot, Unattached> {
         Ok(Ok(slot)) => Ok(slot),
         _ => Err(Unattached {
             key: "busy",
-            why: "the server is busy reading other images, call the tool again".to_string(),
+            why: "the server is busy reading other files, call the tool again".to_string(),
         }),
     }
 }

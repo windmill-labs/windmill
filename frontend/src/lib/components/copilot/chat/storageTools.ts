@@ -2,7 +2,7 @@ import { z } from 'zod'
 import { createToolDef } from './shared'
 import { NONE, type SessionTool } from './sessionCapabilities'
 import { runOnServer } from './global/backendSessionTools'
-import { chatModelSeesImages, toolImagesFor } from './global/toolImages'
+import { chatModelReadsPdfs, chatModelSeesImages, toolImagesFor } from './global/toolImages'
 import type { GlobalToolHelpers } from './global/core'
 
 /**
@@ -44,6 +44,12 @@ const s3KeyArg = z
 const readS3FileSchema = z.object({
 	s3: s3KeyArg,
 	storage: storageArg,
+	pages: z
+		.string()
+		.optional()
+		.describe(
+			'PDF only: the pages to read, such as `"3"`, `"3-7"` or `"8-"`; at most 20 per call. Defaults to the first pages.'
+		),
 	open_in_preview: z
 		.boolean()
 		.optional()
@@ -115,7 +121,7 @@ const listS3FilesToolDef = createToolDef(
 const readS3FileToolDef = createToolDef(
 	readS3FileSchema,
 	'read_s3_file',
-	"Read a file in the workspace's object storage: its size and last modified time, and a preview of its content: the start of a text or JSON file, the columns, their types and the first 50 rows of a CSV, TSV, NDJSON or Parquet file, or the image itself for a png, jpeg, gif or webp of up to 30 MB, which you then see (one past 3.75 MB or 8000 px comes as a smaller JPEG copy). Other files return their metadata only."
+	"Read a file in the workspace's object storage: its size and last modified time, and a preview of its content: the start of a text or JSON file, the columns, their types and the first 50 rows of a CSV, TSV, NDJSON or Parquet file, or the image itself for a png, jpeg, gif or webp of up to 30 MB, which you then see (one past 3.75 MB or 8000 px comes as a smaller JPEG copy). A PDF of up to 30 MB returns its page count and the text of up to 20 pages, cut at a page within the result's size; the `note` gives the `pages` that read the next ones. When you read PDFs, those pages also come as a document, which shows a scan or a chart the text leaves out. Other files return their metadata only."
 )
 const queryS3TableToolDef = createToolDef(
 	queryS3TableSchema,
@@ -170,7 +176,9 @@ export function getStorageTools(): SessionTool<{}>[] {
 				const s3 = parsed.s3
 				const storage = parsed.storage === '_default_' ? undefined : parsed.storage || undefined
 				toolCallbacks.setToolStatus(toolId, { content: `Reading ${s3}${storageLabel(storage)}...` })
-				const response = await runOnServer('read_s3_file', workspace, args)
+				const response = await runOnServer('read_s3_file', workspace, args, {
+					pdf_documents: chatModelReadsPdfs(helpers)
+				})
 				const result = JSON.parse(response.text)
 				const { images, omitted } = await toolImagesFor(
 					(response.images ?? []).map((i) => ({ name: s3, mimeType: i.mime_type, data: i.data })),
@@ -180,6 +188,13 @@ export function getStorageTools(): SessionTool<{}>[] {
 				for (const image of images) toolCallbacks.attachToolImage?.(toolId, { image, caption })
 				if (images.length > 0) result.image = 'attached in the following message'
 				else if (omitted.length > 0) result.image = `not shown: ${omitted.join('; ')}`
+				for (const document of response.documents ?? []) {
+					toolCallbacks.attachToolImage?.(toolId, {
+						document: { name: document.name, data: document.data },
+						caption
+					})
+					result.document = 'attached in the following message'
+				}
 				const file = { s3, ...(storage ? { storage } : {}) }
 				const openS3File = (helpers as GlobalToolHelpers | undefined)?.openS3File
 				if (parsed.open_in_preview) {

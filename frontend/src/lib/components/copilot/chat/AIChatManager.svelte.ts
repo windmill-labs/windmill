@@ -82,6 +82,7 @@ import {
 	imagesFromContent,
 	MAX_ATTACHED_IMAGES,
 	messagesHaveImageParts,
+	stripFilePartsFromMessages,
 	stripImagePartsFromMessages
 } from './imageUtils'
 import { chatDraft, expanded } from './chatDraft'
@@ -1980,9 +1981,13 @@ export class AIChatManager implements ChatViewHost {
 			// summary: without a cap the model's default max_tokens applies.
 			const raw = await getStreamedCompletionText(
 				[
-					// Strip image blobs from the summarizer input — the summary text stands in
-					// for them, so re-sending base64 to the summarizer only wastes tokens.
-					...toolExchangesAsText(stripImagePartsFromMessages(sanitizeToolCallArguments(prefix))),
+					// Strip image and PDF blobs from the summarizer input — the summary text stands
+					// in for them, so re-sending base64 to the summarizer only wastes tokens.
+					...toolExchangesAsText(
+						stripFilePartsFromMessages(
+							stripImagePartsFromMessages(sanitizeToolCallArguments(prefix))
+						)
+					),
 					{ role: 'user', content: getCompactionSummaryPrompt() }
 				],
 				abortController,

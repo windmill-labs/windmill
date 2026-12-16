@@ -6,9 +6,10 @@ use serde_json::{json, Map, Value};
 
 use super::data::with_query;
 use super::images::{Attachment, Unattached};
+use super::pdf::{self, PdfPages, Unread};
 use super::runs::read_s3_image;
 use super::workspace::path_enc;
-use super::{array, bool_arg, opt_str_arg, pretty, str_arg, Ctx, ToolResult};
+use super::{array, bool_arg, opt_str_arg, pretty, str_arg, Ctx, ToolDocument, ToolResult};
 
 pub(super) const TOOLS: &[&str] = &[
     "list_s3_files",
@@ -50,6 +51,8 @@ const TABLE_PREVIEW_ROWS: usize = 50;
 const MAX_CELL_CHARS: usize = 1000;
 const DEFAULT_QUERY_ROWS: u64 = 50;
 const MAX_QUERY_ROWS: u64 = 500;
+/// Kept free beside a PDF's text for its page count, range and document fields.
+const PDF_FIELDS_ROOM: usize = 512;
 const QUERY_HINT: &str = "Filter, sort or page it with query_s3_table.";
 /// What the S3 file browser shows as an image.
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
@@ -228,6 +231,10 @@ async fn read_s3_file(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
             Err(e) => return Err(e),
         }
     }
+    if is_pdf_key(key) {
+        read_pdf_pages(ctx, args, key, &download, &mut out).await?;
+        return Ok(pretty(&Value::Object(out)));
+    }
     if is_image_key(key) {
         // As `get_run` hands a run's images: one past the model's limits goes as a JPEG copy.
         let note = match read_s3_image(ctx, key, storage).await {
@@ -275,6 +282,82 @@ async fn read_s3_file(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
         }
     }
     Ok(pretty(&Value::Object(out)))
+}
+
+/// The text of a range of a PDF's pages, and for a model that reads documents, those pages
+/// as a PDF of their own.
+async fn read_pdf_pages(
+    ctx: &Ctx<'_>,
+    args: &Value,
+    key: &str,
+    download: &str,
+    out: &mut Map<String, Value>,
+) -> Result<(), String> {
+    let pages = pdf::parse_pages(opt_str_arg(args, "pages"))?;
+    let budget = room(out).saturating_sub(PDF_FIELDS_ROOM);
+    let read = pdf::read_pdf(ctx, download, pages, budget, ctx.reads_documents()).await;
+    let usage = match read {
+        Err(Unread::Refused(error)) => return Err(error),
+        Err(Unread::Skipped { key, why }) => {
+            out.insert("content".into(), format!("Not read: {why}.").into());
+            key
+        }
+        Ok(read) => {
+            let PdfPages { page_count, first, last, .. } = read;
+            let span = |first: u32, last: u32| match first == last {
+                true => first.to_string(),
+                false => format!("{first}-{last}"),
+            };
+            out.insert("page_count".into(), page_count.into());
+            out.insert("pages".into(), span(first, last).into());
+            let has_text = !read.text.is_empty();
+            if has_text {
+                out.insert("text".into(), read.text.into());
+            }
+            let mut note = match first == last {
+                true => format!("Page {first} of {page_count}."),
+                false => format!("Pages {first}-{last} of {page_count}."),
+            };
+            if last < page_count {
+                let next = span(last + 1, (last + pdf::MAX_PAGES).min(page_count));
+                note.push_str(&format!(" Continue with pages: \"{next}\"."));
+            }
+            for line in read.notes {
+                note.push(' ');
+                note.push_str(&line);
+            }
+            match read.document {
+                Some(Ok(document)) => {
+                    use base64::Engine;
+                    let name = key.rsplit('/').next().unwrap_or(key).to_string();
+                    ctx.documents.lock().unwrap().push(ToolDocument {
+                        data: base64::engine::general_purpose::STANDARD.encode(document),
+                        mime_type: "application/pdf",
+                        name,
+                        uri: ctx.page_url(&format!("/api{download}")),
+                    });
+                    out.insert("document".into(), "attached".into());
+                    windmill_common::feature_usage::log_feature_usage(
+                        "ai_session",
+                        "read_pdf",
+                        "document",
+                    );
+                }
+                Some(Err(why)) => {
+                    out.insert("document".into(), format!("not attached: {why}").into());
+                }
+                None => {}
+            }
+            out.insert("note".into(), note.into());
+            if has_text {
+                "text"
+            } else {
+                "no_text"
+            }
+        }
+    };
+    windmill_common::feature_usage::log_feature_usage("ai_session", "read_pdf", usage);
+    Ok(())
 }
 
 async fn text_preview(
@@ -470,6 +553,11 @@ fn add_note(out: &mut Map<String, Value>, note: impl Into<String>) {
     out.insert("note".into(), note.into());
 }
 
+fn is_pdf_key(key: &str) -> bool {
+    key.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("pdf"))
+}
+
 fn is_image_key(key: &str) -> bool {
     key.rsplit_once('.')
         .is_some_and(|(_, ext)| IMAGE_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
@@ -481,16 +569,24 @@ fn pretty_len(value: &Value, depth: usize) -> usize {
     s.len() + s.matches('\n').count() * 2 * depth
 }
 
-/// The longest prefix of `text` whose JSON-escaped form fits in `max` bytes: a control
-/// byte escapes to six.
-fn cut_escaped(text: &str, max: usize) -> &str {
+/// Bytes of `c` JSON-escaped: a control byte escapes to six.
+fn escaped_char_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+pub(super) fn escaped_len(text: &str) -> usize {
+    text.chars().map(escaped_char_len).sum()
+}
+
+/// The longest prefix of `text` whose JSON-escaped form fits in `max` bytes.
+pub(super) fn cut_escaped(text: &str, max: usize) -> &str {
     let mut used = 0;
     for (i, c) in text.char_indices() {
-        used += match c {
-            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
-            c if (c as u32) < 0x20 => 6,
-            c => c.len_utf8(),
-        };
+        used += escaped_char_len(c);
         if used > max {
             return &text[..i];
         }

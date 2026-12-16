@@ -2,8 +2,8 @@
 
 use serde_json::{json, Map, Value};
 use windmill_mcp::server::{
-    BackendResult, CallToolResult, ContentBlock, ErrorData, MetaObject, SessionAccess, Tool,
-    ToolAnnotations,
+    BackendResult, CallToolResult, ContentBlock, ErrorData, MetaObject, ResourceContents,
+    SessionAccess, Tool, ToolAnnotations,
 };
 
 use crate::ai_session_tools::{self as tools, CallRefused};
@@ -136,6 +136,16 @@ pub(super) async fn call_session_tool(
             .into_iter()
             .map(|image| ContentBlock::image(image.data, image.mime_type)),
     );
+    // MCP has no document block: a document is an embedded resource, which a host may hand
+    // its model as a document or leave out.
+    content.extend(outcome.documents.into_iter().map(|document| {
+        ContentBlock::resource(ResourceContents::BlobResourceContents {
+            uri: document.uri,
+            mime_type: Some(document.mime_type.to_string()),
+            blob: document.data,
+            meta: None,
+        })
+    }));
     let mut result = if outcome.is_error {
         CallToolResult::error(content)
     } else {

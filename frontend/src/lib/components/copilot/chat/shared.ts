@@ -37,7 +37,7 @@ export const SPECIAL_MODULE_IDS = {
 } as const
 import { get } from 'svelte/store'
 import type { PasteAttachment } from './pasteTokens'
-import { dataUrlToImagePart, type AttachedImage } from './imageUtils'
+import { dataUrlToImagePart, pdfFilePart, type AttachedImage } from './imageUtils'
 import type { AttachedTextFile } from './textFileUtils'
 import type { ContextElement } from './context'
 import { isUserContextPath } from './context'
@@ -1402,10 +1402,14 @@ export async function processToolCall<T>({
  * id is already answered by its tool result before this non-tool message. The image
  * parts ride the same `image_url` carrier that the provider converters translate.
  */
-/** An image a tool produced, with the line that tells the model what it shows. */
-export type ToolImage = { image: AttachedImage; caption: string }
+/** An image or a PDF a tool produced, with the line that tells the model what it shows. A
+ *  PDF's `data` is standard base64. */
+export type ToolImage = { caption: string } & (
+	| { image: AttachedImage }
+	| { document: { name: string; data: string } }
+)
 
-/** The message that hands tool-produced images to the model, or undefined when
+/** The message that hands tool-produced images and PDFs to the model, or undefined when
  *  there are none. Split out so a snapshot of a turn still buffering them can
  *  build the same message without draining the buffer the live turn still owns. */
 export function pendingToolImagesMessage(
@@ -1415,10 +1419,14 @@ export function pendingToolImagesMessage(
 	// One batch can mix tools, so each run of images is introduced by its own tool's caption.
 	const content: ChatCompletionContentPart[] = []
 	let caption: string | undefined
-	for (const { image, caption: next } of images) {
-		if (next !== caption) content.push({ type: 'text', text: next })
-		caption = next
-		content.push(dataUrlToImagePart(image.dataUrl))
+	for (const attachment of images) {
+		if (attachment.caption !== caption) content.push({ type: 'text', text: attachment.caption })
+		caption = attachment.caption
+		content.push(
+			'image' in attachment
+				? dataUrlToImagePart(attachment.image.dataUrl)
+				: pdfFilePart(attachment.document.name, attachment.document.data)
+		)
 	}
 	return { role: 'user', content }
 }
@@ -1692,7 +1700,7 @@ export interface ToolCallbacks {
 	/** A tool discarded a draft: the chat's touch on the item is undone. */
 	onItemDiscarded?: (itemKind: UserDraftItemKind, storagePath: string) => void
 	/**
-	 * Buffer an image a tool produced (e.g. take_screenshot). Tool results are
+	 * Buffer an image or a PDF a tool produced (e.g. take_screenshot). Tool results are
 	 * string-only and OpenAI forbids images in tool messages, so buffered images are
 	 * flushed as a follow-up user message once the whole tool batch is answered (see
 	 * appendPendingToolImages) — appending mid-batch would leave sibling tool_call ids

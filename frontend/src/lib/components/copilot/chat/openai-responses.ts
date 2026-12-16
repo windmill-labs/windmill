@@ -125,8 +125,8 @@ export function fromDeepSeekSearchToolName(name: string, tools: Tool<any>[]): st
 
 /**
  * Translate Chat-Completions message content to Responses-native content. Strings
- * pass through; a content-part array maps text→input_text and image_url→input_image
- * (Responses takes image_url as a plain string, not the {url} object).
+ * pass through; a content-part array maps text→input_text, image_url→input_image
+ * (Responses takes image_url as a plain string, not the {url} object) and file→input_file.
  */
 export function toResponsesContent(content: unknown): unknown {
 	if (!Array.isArray(content)) return content
@@ -134,6 +134,9 @@ export function toResponsesContent(content: unknown): unknown {
 		if (part?.type === 'text') return { type: 'input_text', text: part.text }
 		if (part?.type === 'image_url' && part.image_url?.url) {
 			return { type: 'input_image', image_url: part.image_url.url }
+		}
+		if (part?.type === 'file' && part.file?.file_data) {
+			return { type: 'input_file', filename: part.file.filename, file_data: part.file.file_data }
 		}
 		return part
 	})

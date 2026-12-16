@@ -33,9 +33,9 @@ import { parseImageDataUrl } from './imageUtils'
 const ANTHROPIC_IMAGE_MEDIA_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp'])
 
 /**
- * Convert an OpenAI user-message content array (text + image_url parts) to Anthropic
- * content blocks. Returns a plain string when the content is a lone text part so
- * simple messages stay unchanged. Non-image/text parts are dropped.
+ * Convert an OpenAI user-message content array (text, image_url and PDF file parts) to
+ * Anthropic content blocks. Returns a plain string when the content is a lone text part so
+ * simple messages stay unchanged. Other parts are dropped.
  */
 function openAIUserContentToAnthropic(content: unknown): string | any[] {
 	if (typeof content === 'string') return content
@@ -54,6 +54,13 @@ function openAIUserContentToAnthropic(content: unknown): string | any[] {
 					media_type: ANTHROPIC_IMAGE_MEDIA_TYPES.has(mediaType) ? mediaType : 'image/png',
 					data: base64
 				}
+			})
+		} else if (part?.type === 'file' && part.file?.file_data) {
+			const { mediaType, base64 } = parseImageDataUrl(part.file.file_data)
+			if (!base64 || mediaType !== 'application/pdf') continue
+			blocks.push({
+				type: 'document',
+				source: { type: 'base64', media_type: 'application/pdf', data: base64 }
 			})
 		}
 	}

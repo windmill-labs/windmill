@@ -83,6 +83,9 @@ pub(crate) struct ChatContext {
     /// Whether the chat's user left the skill a call reads switched on.
     #[serde(default)]
     pub skill_enabled: Option<bool>,
+    /// Whether the chat's model reads a PDF handed to it as a document part.
+    #[serde(default)]
+    pub pdf_documents: bool,
     /// The folders the session works in, which a listing defaults to.
     #[serde(default)]
     pub scope_roots: Option<Vec<String>>,

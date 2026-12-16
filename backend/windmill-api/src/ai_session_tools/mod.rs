@@ -69,6 +69,7 @@ mod images;
 mod instructions;
 mod items;
 mod misc;
+mod pdf;
 mod runs;
 mod secrets;
 mod settings;
@@ -275,6 +276,20 @@ pub(crate) struct ToolImage {
     pub mime_type: &'static str,
 }
 
+/// A document the model reads beside a tool's text: an MCP embedded resource, or for the
+/// chat, a document part it attaches to the conversation.
+#[derive(Serialize)]
+pub(crate) struct ToolDocument {
+    /// Standard base64.
+    pub data: String,
+    pub mime_type: &'static str,
+    /// The file name the provider is given.
+    pub name: String,
+    /// Where the file can be downloaded: the resource's URI over MCP.
+    #[serde(skip)]
+    pub uri: String,
+}
+
 /// The caller, and the API reached as them.
 pub(crate) struct Ctx<'a> {
     pub auth: &'a ApiAuthed,
@@ -297,6 +312,8 @@ pub(crate) struct Ctx<'a> {
     /// The images the model reads beside the text: MCP sends them as image content, the chat
     /// attaches them to the conversation.
     pub images: std::sync::Mutex<Vec<ToolImage>>,
+    /// The documents the model reads beside the text, as `images`.
+    pub documents: std::sync::Mutex<Vec<ToolDocument>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -318,6 +335,7 @@ impl<'a> Ctx<'a> {
             jwt: Default::default(),
             view: Default::default(),
             images: Default::default(),
+            documents: Default::default(),
         }
     }
 
@@ -326,6 +344,15 @@ impl<'a> Ctx<'a> {
     /// client is handed any.
     pub(super) fn reads_images(&self) -> bool {
         self.surface == Surface::Mcp
+    }
+
+    /// Whether the model reads PDFs beside the text: over MCP as an embedded resource, and in
+    /// the chat when its provider takes a document part, which the chat says with each call.
+    pub(super) fn reads_documents(&self) -> bool {
+        match self.chat {
+            Some(chat) => chat.pdf_documents,
+            None => self.surface == Surface::Mcp,
+        }
     }
 
     /// Hand the chat something to apply. A no-op for MCP, which has no editor.
@@ -855,6 +882,8 @@ pub(crate) struct ToolOutcome {
     pub is_error: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ToolImage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub documents: Vec<ToolDocument>,
 }
 
 /// The card tools only MCP Apps clients draw; the chat draws its own cards.
@@ -874,6 +903,7 @@ pub(crate) async fn call_session_tool(
     let mut outcome = outcome(result);
     if !outcome.is_error {
         outcome.images = std::mem::take(&mut *ctx.images.lock().unwrap());
+        outcome.documents = std::mem::take(&mut *ctx.documents.lock().unwrap());
     }
     Ok(outcome)
 }
@@ -903,12 +933,17 @@ async fn call_generated_tool(
 
 fn outcome(result: ToolResult) -> ToolOutcome {
     match result {
-        Ok(text) => ToolOutcome { text, is_error: false, images: vec![] },
+        Ok(text) => ToolOutcome { text, is_error: false, images: vec![], documents: vec![] },
         // Without the status code `Ctx` prefixes an API failure with, as the session reads it.
         Err(message) => {
             let body = workspace::api_message(&message);
             let text = if body.is_empty() { &message } else { body };
-            ToolOutcome { text: text.to_string(), is_error: true, images: vec![] }
+            ToolOutcome {
+                text: text.to_string(),
+                is_error: true,
+                images: vec![],
+                documents: vec![],
+            }
         }
     }
 }
