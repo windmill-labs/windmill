@@ -873,6 +873,9 @@ mod tests {
 
     /// A checkout's own `.gitconfig` (and XDG config) runs nothing under the
     /// job's git environment, even with `HOME` set to the checkout.
+    // Unix only: the fixtures put a temp path into git config values and shell
+    // commands, both of which read Windows' backslashes as escapes.
+    #[cfg(unix)]
     #[test]
     fn checkout_config_is_not_read_as_user_config() {
         let dir = tempfile::tempdir().unwrap();
@@ -901,6 +904,7 @@ mod tests {
 
     /// From a folder of the checkout, git works on the checkout's own repository,
     /// and refuses a folder laid out like a bare repository instead of using it.
+    #[cfg(unix)]
     #[test]
     fn repository_from_a_folder_is_the_checkouts_own() {
         let dir = tempfile::tempdir().unwrap();
@@ -939,6 +943,7 @@ mod tests {
         assert!(!review.iter().any(|(_, v)| v == "safe.bareRepository"));
     }
 
+    #[cfg(unix)]
     fn git_in(
         cwd: &std::path::Path,
         args: &[&str],
