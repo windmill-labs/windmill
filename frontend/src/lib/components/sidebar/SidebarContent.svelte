@@ -301,7 +301,7 @@
 
 	let triggerMenuLinks = $derived([
 		{
-			label: 'MCP server',
+			label: 'MCP servers',
 			href: '/mcp',
 			icon: Plug,
 			disabled: !allows('triggers')

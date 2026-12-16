@@ -50,7 +50,7 @@ export const NAV_PAGES: NavPage[] = [
 		icon: undefined,
 		visibilityKey: 'triggers'
 	},
-	{ label: 'MCP server', path: '/mcp', icon: Plug, visibilityKey: 'triggers' },
+	{ label: 'MCP servers', path: '/mcp', icon: Plug, visibilityKey: 'triggers' },
 	{ label: 'Workers', path: '/workers', icon: HardHat, visibilityKey: 'workers' },
 	{ label: 'Audit logs', path: '/audit_logs', icon: Eye, visibilityKey: 'audit_logs' }
 ]
