@@ -739,7 +739,7 @@
 									</p>
 									{#if websitesOnInstanceOrigin === false}
 										<Alert type="info" size="xs" title="Served in a sandbox">
-											This instance serves static websites in a sandbox: pages load and run their
+											This website is served in a sandbox: its pages load and run their
 											scripts, but cannot use cookies, local storage or the visitor's Windmill
 											session.
 											{#if inFork}
