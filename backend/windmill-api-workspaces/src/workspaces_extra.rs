@@ -2515,6 +2515,7 @@ pub(crate) const JOB_ROWS: &[&str] = &[
 ];
 
 /// Columns holding a workspace id whose rows are kept when that workspace is deleted, and why.
+#[cfg(test)]
 pub(crate) const KEPT_ON_DELETE: &[(&str, &str, &str)] = &[
     // The instance's record, read by superadmins. A workspace reads its own from its
     // `created_at` on, so a later holder of the id does not read these.
