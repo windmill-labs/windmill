@@ -7863,6 +7863,10 @@ struct Preview {
     /// Data table and object storage access as the caller rather than as the job's identity,
     /// as a full-code app's inline runnable flagged `viewer_data_access` does for its viewer.
     viewer_data_access: Option<bool>,
+    /// Run the caller's own drafts of the workspace scripts the preview reaches, by step or by
+    /// relative import, instead of their deployed versions (`draft_overlay`).
+    #[serde(default)]
+    use_drafts: bool,
 }
 
 #[cfg(feature = "run_inline")]
@@ -7897,6 +7901,9 @@ pub(crate) struct PreviewFlow {
     pub(crate) temp_script_refs: Option<HashMap<String, String>>,
     /// See `Preview::on_behalf_of`.
     pub(crate) on_behalf_of: Option<String>,
+    /// See `Preview::use_drafts`.
+    #[serde(default)]
+    pub(crate) use_drafts: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -10447,7 +10454,7 @@ async fn run_preview_script(
     Extension(user_db): Extension<UserDB>,
     Path(w_id): Path<String>,
     Query(run_query): Query<RunJobQuery>,
-    Json(preview): Json<Preview>,
+    Json(mut preview): Json<Preview>,
 ) -> error::Result<(StatusCode, String)> {
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
@@ -10484,6 +10491,22 @@ async fn run_preview_script(
     // code. Require the broad jobs:run scope, like other arbitrary-execution endpoints.
     check_scopes(&authed, || format!("jobs:run"))?;
     require_path_read_access_for_preview(&authed, &preview.path)?;
+    if preview.use_drafts && !datatable_query {
+        if let (Some(path), Some(content), Some(language)) =
+            (&preview.path, &preview.content, preview.language)
+        {
+            let seed = crate::draft_overlay::Seed {
+                path: path.clone(),
+                content: content.clone(),
+                language,
+            };
+            let mut overlay =
+                crate::draft_overlay::DraftOverlay::load(&authed, &db, &user_db, &w_id, true)
+                    .await?;
+            let refs = overlay.import_refs(vec![seed]).await?;
+            crate::draft_overlay::merge_refs(&mut preview.temp_script_refs, refs);
+        }
+    }
     if let Some(modules) = preview.modules.as_ref() {
         windmill_common::scripts::check_module_paths(
             Some(preview.language.unwrap_or(ScriptLang::Deno)),
@@ -11687,7 +11710,7 @@ pub(crate) async fn push_preview_flow_job(
     user_db: UserDB,
     w_id: String,
     run_query: RunJobQuery,
-    raw_flow: PreviewFlow,
+    mut raw_flow: PreviewFlow,
     test_subflows: Option<HashMap<String, serde_json::Value>>,
 ) -> error::Result<(StatusCode, String)> {
     let flows_level =
@@ -11697,6 +11720,17 @@ pub(crate) async fn push_preview_flow_job(
     // jobs:run scope so a narrowly-scoped token cannot escape its scope. See run_preview_script.
     check_scopes(&authed, || format!("jobs:run"))?;
     require_path_read_access_for_preview(&authed, &raw_flow.path)?;
+    // Before the checks below, which must see the inline steps drafts become. A builder who
+    // composes without code has no script drafts to run, and its check refuses inline code.
+    if raw_flow.use_drafts && flows_level != AuthorLevel::Compose {
+        let mut overlay =
+            crate::draft_overlay::DraftOverlay::load(&authed, &db, &user_db, &w_id, true).await?;
+        let seeds = overlay
+            .overlay_flow(&mut raw_flow.value, raw_flow.path.as_deref())
+            .await?;
+        let refs = overlay.import_refs(seeds).await?;
+        crate::draft_overlay::merge_refs(&mut raw_flow.temp_script_refs, refs);
+    }
     windmill_common::flows::check_no_flow_node_refs(&raw_flow.value)?;
     windmill_common::worker::check_deno_enabled_in_flow(&w_id, &raw_flow.value)?;
     windmill_common::worker::check_ansible_enabled_in_flow(&raw_flow.value)?;

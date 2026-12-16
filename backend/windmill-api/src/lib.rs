@@ -98,6 +98,7 @@ mod db;
 mod db_health;
 mod dbt;
 mod docs;
+mod draft_overlay;
 mod drafts;
 
 #[cfg(feature = "private")]

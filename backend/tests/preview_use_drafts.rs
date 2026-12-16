@@ -1,0 +1,84 @@
+//! A flow preview with `use_drafts` runs the caller's own drafts of the workspace scripts its
+//! steps name or its code imports, and never another user's.
+
+use serde_json::{json, Value};
+use sqlx::{Pool, Postgres};
+use windmill_test_utils::*;
+
+async fn save_draft(db: &Pool<Postgres>, email: &str, path: &str, content: &str) {
+    sqlx::query(
+        "INSERT INTO draft (workspace_id, path, typ, email, value)
+         VALUES ('test-workspace', $1, 'script', $2, $3)",
+    )
+    .bind(path)
+    .bind(email)
+    .bind(json!({ "content": content, "language": "bun" }))
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(fixtures("base"))]
+async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    let step = "u/test-user-2/step";
+    save_draft(
+        &db,
+        "test2@windmill.dev",
+        step,
+        "export function main() { return 'mine' }",
+    )
+    .await;
+    save_draft(
+        &db,
+        "test@windmill.dev",
+        step,
+        "export function main() { return 'theirs' }",
+    )
+    .await;
+    let dep = "u/test-user-2/dep";
+    save_draft(&db, "test2@windmill.dev", dep, "export const x = 1").await;
+
+    let flow = json!({ "modules": [
+        { "id": "a", "value": { "type": "script", "path": step, "input_transforms": {} } },
+        { "id": "b", "value": { "type": "rawscript", "language": "bun", "input_transforms": {},
+            "content": format!("import {{ x }} from '/{dep}'\nexport function main() {{ return x }}") } },
+    ]});
+    let (flow, db) = (&flow, &db);
+    let preview = |use_drafts: bool| async move {
+        let resp = reqwest::Client::new()
+            .post(format!(
+                "http://localhost:{port}/api/w/test-workspace/jobs/run/preview_flow"
+            ))
+            .bearer_auth("SECRET_TOKEN_2")
+            .json(
+                &json!({ "args": {}, "path": "u/test-user-2/flow", "value": &flow,
+                           "use_drafts": use_drafts }),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+        let id = resp.text().await.unwrap();
+        sqlx::query_as::<_, (Value, Value)>("SELECT raw_flow, args FROM v2_job WHERE id = $1::uuid")
+            .bind(id)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    };
+
+    let (raw_flow, args) = preview(true).await;
+    let a = &raw_flow["modules"][0]["value"];
+    assert_eq!(a["type"], "rawscript");
+    assert_eq!(a["path"], step);
+    assert!(a["content"].as_str().unwrap().contains("mine"), "{a}");
+    assert!(args["_TEMP_SCRIPT_REFS"][dep].is_string(), "{args}");
+
+    let (raw_flow, args) = preview(false).await;
+    assert_eq!(raw_flow["modules"][0]["value"]["type"], "script");
+    assert!(args.get("_TEMP_SCRIPT_REFS").is_none(), "{args}");
+    Ok(())
+}

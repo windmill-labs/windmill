@@ -42,6 +42,62 @@ pub fn workspaced_service() -> Router {
         .route("/move/{kind}/{*path}", post(move_draft))
         .route("/migrate_legacy/{kind}/{*path}", post(migrate_legacy_draft))
         .route("/transfer", post(transfer_drafts))
+        .route("/linked", post(linked_drafts))
+}
+
+#[derive(Deserialize)]
+struct LinkedFlow {
+    value: FlowValue,
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LinkedCode {
+    path: String,
+    content: String,
+    language: windmill_common::scripts::ScriptLang,
+}
+
+/// What a test run would execute: a flow, inline code, and workspace scripts named by path.
+#[derive(Deserialize)]
+struct LinkedDraftsRequest {
+    flow: Option<LinkedFlow>,
+    #[serde(default)]
+    code: Vec<LinkedCode>,
+    #[serde(default)]
+    scripts: Vec<String>,
+}
+
+/// The paths of the caller's script drafts a `use_drafts` test run of the request would use.
+async fn linked_drafts(
+    authed: ApiAuthed,
+    Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
+    Path(w_id): Path<String>,
+    Json(req): Json<LinkedDraftsRequest>,
+) -> Result<Json<Vec<String>>> {
+    use crate::draft_overlay::{DraftOverlay, Seed};
+    let mut overlay = DraftOverlay::load(&authed, &db, &user_db, &w_id, false).await?;
+    let mut seeds = Vec::new();
+    if let Some(mut flow) = req.flow {
+        seeds.extend(
+            overlay
+                .overlay_flow(&mut flow.value, flow.path.as_deref())
+                .await?,
+        );
+    }
+    for path in req.scripts {
+        if let Some(code) = overlay.script_code(&path).await? {
+            seeds.push(Seed { path, content: code.content, language: code.language });
+        }
+    }
+    seeds.extend(req.code.into_iter().map(|c| Seed {
+        path: c.path,
+        content: c.content,
+        language: c.language,
+    }));
+    overlay.import_refs(seeds).await?;
+    Ok(Json(overlay.used.into_iter().collect()))
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -1765,7 +1821,7 @@ async fn with_current_folders(authed: ApiAuthed, w_id: &str, db: &DB) -> Result<
 ///
 /// `refresh_from` re-reads the folder set when `path`'s folder is missing from it; a caller
 /// checking many paths passes `None` after refreshing `authed` once itself.
-async fn require_can_read_path(
+pub(crate) async fn require_can_read_path(
     authed: &ApiAuthed,
     refresh_from: Option<&DB>,
     user_db: &UserDB,

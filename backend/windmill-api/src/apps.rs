@@ -5241,6 +5241,10 @@ pub struct ExecuteApp {
     /// Preview mode only: the inline runnable's `viewer_data_access` policy setting, which run
     /// mode reads from the deployed policy instead.
     pub viewer_data_access: Option<bool>,
+    /// Preview mode only: run the caller's own drafts of the workspace scripts the runnable
+    /// names or imports, as `/jobs/run/preview` does.
+    #[serde(default)]
+    pub use_drafts: bool,
 }
 
 fn digest(code: &str) -> String {
@@ -5592,6 +5596,10 @@ async fn execute_component(
     // Run mode only: the language and cache TTL of the deployed inline script the run resolves
     // to, which the job takes in place of the request's.
     let mut deployed_inline: Option<(ScriptLang, Option<i32>)> = None;
+    // Preview with `use_drafts`: the draft a script runnable runs instead, and the temp refs of
+    // the drafts its code imports.
+    let mut draft_code: Option<RawCode> = None;
+    let mut draft_refs = HashMap::new();
 
     // Preview mode runs request-supplied code as a `Viewer`-mode job (the
     // app-editor equivalent of `/jobs/run/preview`), so it enforces the same
@@ -5644,6 +5652,29 @@ async fn execute_component(
                 ))
             })?;
             require_path_read_access_for_preview(authed, &Some(owner_path))?;
+        }
+        if payload.use_drafts && caps.code {
+            use crate::draft_overlay::{DraftOverlay, Seed};
+            let mut overlay = DraftOverlay::load(authed, &db, &user_db, &w_id, true).await?;
+            if let Some(r) = runnable
+                .as_ref()
+                .filter(|r| !r.is_flow() && r.hub_id().is_none() && !r.path().starts_with("hub/"))
+            {
+                draft_code = overlay.script_code(r.path()).await?;
+            }
+            let seeds = draft_code
+                .as_ref()
+                .or(payload.raw_code.as_ref())
+                .and_then(|c| {
+                    Some(Seed {
+                        path: c.path.clone()?,
+                        content: c.content.clone(),
+                        language: c.language,
+                    })
+                })
+                .into_iter()
+                .collect();
+            draft_refs = overlay.import_refs(seeds).await?;
         }
     }
 
@@ -6077,12 +6108,12 @@ async fn execute_component(
     )
     .await?;
 
-    if inject_temp_refs {
-        if let Some(refs) = temp_script_refs {
-            args.extra
-                .get_or_insert_with(HashMap::new)
-                .insert("_TEMP_SCRIPT_REFS".to_string(), to_raw_value(&refs));
-        }
+    let mut temp_script_refs = temp_script_refs.filter(|_| inject_temp_refs);
+    crate::draft_overlay::merge_refs(&mut temp_script_refs, draft_refs);
+    if let Some(refs) = temp_script_refs {
+        args.extra
+            .get_or_insert_with(HashMap::new)
+            .insert("_TEMP_SCRIPT_REFS".to_string(), to_raw_value(&refs));
     }
 
     let flow_path = runnable.as_ref().filter(|r| r.is_flow()).map(|r| r.path());
@@ -6205,6 +6236,12 @@ async fn execute_component(
                     None,
                     None,
                 )
+            }
+            // A script runnable the caller has a draft of, in preview with `use_drafts`.
+            (Some(_), None, None) if draft_code.is_some() => {
+                let code = draft_code.take().expect("checked by the guard");
+                let tag = resolved_inline_tag(code.tag.clone());
+                (JobPayload::Code(code), tag, None)
             }
             // flow or script:
             (Some(runnable), None, None) => {

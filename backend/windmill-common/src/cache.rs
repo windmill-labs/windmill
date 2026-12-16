@@ -1151,6 +1151,25 @@ pub mod raw_script_temp {
         hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
     }
 
+    /// Store `content` for a week, returning the hash a preview's `_TEMP_SCRIPT_REFS` names it by.
+    pub async fn store(db: &DB, workspace_id: &str, content: &str) -> error::Result<String> {
+        let hash = compute_hash(workspace_id, content);
+        sqlx::query!(
+            "INSERT INTO raw_script_temp (workspace_id, hash, content, created_at)
+             VALUES ($1, $2, $3, NOW())
+             ON CONFLICT (workspace_id, hash) DO UPDATE SET created_at = NOW()",
+            workspace_id,
+            &hash,
+            content
+        )
+        .execute(db)
+        .await?;
+        sqlx::query!("DELETE FROM raw_script_temp WHERE created_at < NOW() - INTERVAL '1 week'")
+            .execute(db)
+            .await?;
+        Ok(hash)
+    }
+
     pub async fn load(hash: String, db: &DB) -> error::Result<String> {
         if !has_hash_shape(&hash) {
             return Err(error::Error::NotFound("raw_script_temp hash".to_string()));
