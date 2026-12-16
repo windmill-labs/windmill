@@ -3523,6 +3523,8 @@ pub(crate) async fn job_started_by_other(
         Some("sqs") => Some("sqs_trigger"),
         Some("gcp") => Some("gcp_trigger"),
         Some("mqtt") => Some("mqtt_trigger"),
+        Some("amqp") => Some("amqp_trigger"),
+        Some("azure") => Some("azure_trigger"),
         _ => None,
     };
     if let (Some(table), Some(trigger)) = (table, trigger) {
