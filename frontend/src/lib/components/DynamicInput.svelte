@@ -31,7 +31,15 @@
 	import { workspaceStore } from '$lib/stores'
 	import { Button } from './common'
 	import HighlightCode from './HighlightCode.svelte'
-	import { approvalEpoch, bumpApprovalEpoch } from './dynamicSelectApproval.svelte'
+	import {
+		approvalEpoch,
+		approvalKey as toApprovalKey,
+		bumpApprovalEpoch,
+		isPrompter,
+		readApproval,
+		registerPrompter
+	} from './dynamicSelectApproval.svelte'
+	import { randomUUID } from '$lib/utils/uuid'
 
 	interface Props {
 		value?: any
@@ -129,22 +137,28 @@
 	let deployed = $derived(helperScript?.source === 'deployed' ? helperScript : undefined)
 	let helperWorkspace = $derived(workspace ?? $workspaceStore!)
 	let approvalKey = $derived(
-		deployed ? `${helperWorkspace}:${deployed.runnable_kind}:${deployed.path}` : undefined
+		deployed ? toApprovalKey(helperWorkspace, deployed.runnable_kind, deployed.path) : undefined
 	)
 	// Keyed on strings: a parent may build a new `helperScript` object on every update.
 	const approval = resource(
 		() =>
 			[
-				deployed?.path,
-				deployed?.runnable_kind,
+				approvalKey,
+				approvalKey ? approvalEpoch(approvalKey) : 0,
 				helperWorkspace,
-				approvalKey ? approvalEpoch(approvalKey) : 0
+				deployed?.runnable_kind,
+				deployed?.path
 			] as const,
-		async ([path, runnableKind, workspace]) =>
-			path && runnableKind
-				? JobService.getDynamicSelectApproval({ workspace, path, runnableKind })
+		async ([key, epoch, workspace, runnableKind, path]) =>
+			key && runnableKind && path
+				? readApproval(key, epoch, workspace, runnableKind, path)
 				: undefined
 	)
+	const inputId = randomUUID()
+	$effect(() => {
+		if (approvalKey) return registerPrompter(approvalKey, inputId)
+	})
+	let prompter = $derived(approvalKey ? isPrompter(approvalKey, inputId) : false)
 	let approved = $derived(deployed ? approval.current?.approved === true : true)
 	let canLoad = $derived(deployed ? approved : open || openedOnce)
 
@@ -277,17 +291,19 @@
 				Unsupported dynamic input type: {inputType}
 			</div>
 		{/if}
-		{#if deployed && approval.current && !approved}
+		{#if deployed && approval.current && !approved && !prompter}
+			<span class="text-2xs text-secondary mt-1">Loads once the first input above is approved.</span>
+		{:else if deployed && approval.current && !approved}
 			<div class="flex flex-col gap-1 mt-1">
 				<div class="flex flex-wrap items-center gap-2">
 					<span class="text-2xs text-secondary">
-						These options come from code by {approval.current.author}, which runs as you. Approve
-						this version to load them.
+						The options of this form come from code by {approval.current.author}, which runs as
+						you. Approve this version to load them.
 					</span>
 					<Button variant="subtle" unifiedSize="xs" onclick={() => (showCode = !showCode)}>
 						{showCode ? 'Hide code' : 'View code'}
 					</Button>
-					<Button variant="default" unifiedSize="xs" loading={approving} onclick={approve}>
+					<Button variant="accent" unifiedSize="xs" loading={approving} onclick={approve}>
 						Approve and load
 					</Button>
 				</div>
