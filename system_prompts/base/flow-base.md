@@ -249,7 +249,8 @@ is faster, cheaper, and its answers have a fixed shape.
 
 - `provider.kind` is `typesafe` (`model` `jev-latest` unless a version is pinned), `cloudflare`
   (`model` `clef`, or `clef-flash` for faster answers), `openai` (`model` `gpt-6-luna`, never a
-  chat model) or `googleai` (`model` `gemini-decision-1`, never a chat model); the resource is of
+  chat model) or `googleai` (`model` `gemini-decision-2`, or `gemini-decision-1` for flows tuned
+  against its probabilities, never a chat model); the resource is of
   that same type. On `"resource": "$ai_settings"`, only `openai` with `gpt-6-luna`, when the
   workspace AI settings enable it; as for an agent, a restricted job token must include `ai:write`
 - `state` is the content to evaluate: usually a text, such as the message to classify. To combine
