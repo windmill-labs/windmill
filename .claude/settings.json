@@ -90,7 +90,6 @@
       "mcp__claude_ai_Linear"
     ]
   },
-  "enableAllProjectMcpServers": true,
   "hooks": {
     "PreToolUse": [
       {
