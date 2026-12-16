@@ -281,6 +281,21 @@
 	}
 </script>
 
+{#snippet jobLink(prefix: string, id: string)}
+	<span class="whitespace-nowrap flex items-center gap-1" title={id}>
+		{prefix}
+		<a
+			href={`/run/${id}?workspace=${$operatingWorkspace}`}
+			target="_blank"
+			rel="noopener noreferrer"
+			class="flex items-center gap-1"
+		>
+			{truncateRev(id, 6)}
+			<ExternalLink size={12} class="flex-shrink-0" />
+		</a>
+	</span>
+{/snippet}
+
 {#snippet fieldValueRenderer(config, job, displayValue, fullValue, href)}
 	{#if config.field === 'created_at'}
 		<Tooltip small>
@@ -372,22 +387,9 @@
 			<span>{displayMem}</span>
 		</Tooltip>
 	{:else if config.field === 'parent_job' && job.parent_job}
-		<span class="whitespace-nowrap flex items-center gap-1" title={fullValue}>
-			{#if job.is_flow_step}
-				Step of flow
-			{:else}
-				Triggered by
-			{/if}
-			<a
-				href={`/run/${job.parent_job}?workspace=${$operatingWorkspace}`}
-				target="_blank"
-				rel="noopener noreferrer"
-				class="flex items-center gap-1"
-			>
-				{displayValue}
-				<ExternalLink size={12} class="flex-shrink-0" />
-			</a>
-		</span>
+		{@render jobLink(job.is_flow_step ? 'Step of flow' : 'Triggered by', job.parent_job)}
+	{:else if config.field === 'trigger_info' && job.trigger_kind === 'job' && job.trigger_path}
+		{@render jobLink('Job', job.trigger_path)}
 	{:else if config.field === 'run_id'}
 		<div class="flex items-center gap-2 whitespace-nowrap">
 			<span title={fullValue}>{displayValue}</span>

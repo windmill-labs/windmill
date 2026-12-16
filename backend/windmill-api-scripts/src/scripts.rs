@@ -82,7 +82,6 @@ use windmill_common::{
     HUB_BASE_URL,
 };
 use windmill_git_sync::{handle_deployment_metadata, DeployedObject};
-use windmill_parser_ts::remove_pinned_imports;
 use windmill_queue::{
     schedule::push_scheduled_job, PushIsolationLevel, WMDEBUG_FORCE_NO_LEGACY_DEBOUNCING_COMPAT,
 };
@@ -154,7 +153,13 @@ pub fn workspaced_service() -> Router {
         .route("/ci_test_results_batch", post(get_ci_test_results_batch))
         .route("/trigger_ci_tests_batch", post(trigger_ci_tests_batch))
         // Save-time schema-contract check (pipelines gap #2b)
-        .route("/check_schema_contracts", post(check_schema_contracts))
+        .route(
+            "/check_schema_contracts",
+            post(check_schema_contracts).layer(axum::extract::DefaultBodyLimit::max(
+                // The code, JSON-escaped, next to a path and a language.
+                windmill_parser::max_parsed_source_bytes().saturating_mul(2) + 64 * 1024,
+            )),
+        )
 }
 
 #[derive(Serialize, FromRow)]
@@ -344,7 +349,7 @@ async fn list_scripts(
     if lq.with_deployment_msg.unwrap_or(false) {
         sqlb.join("deployment_metadata dm")
             .left()
-            .on("dm.script_hash = o.hash")
+            .on("dm.script_hash = o.hash AND dm.workspace_id = o.workspace_id")
             .fields(&["dm.deployment_msg"]);
     }
 
@@ -1098,7 +1103,13 @@ async fn is_noop_deploy_against_parent(
     // previous version's or none at all. Comparing what they sent makes every
     // unchanged push differ.
     let dbt_schema = matches!(language, ScriptLang::Dbt)
-        .then(|| windmill_parser_yaml::dbt_arg_schema(content).ok())
+        .then(|| {
+            windmill_parse_helper::dbt_arg_schema_blocking(
+                &windmill_parse_helper::ParseCtx::NONE,
+                content,
+            )
+            .ok()
+        })
         .flatten()
         .and_then(|v| serde_json::value::to_raw_value(&v).ok())
         .map(|v| Schema(sqlx::types::Json(v)));
@@ -1306,19 +1317,44 @@ async fn validate_dbt_relation(
         })
 }
 
-/// Runs a signature parser over a script's code, refusing code no parser takes and turning a
-/// panic in the parser into a 400 for this request alone.
-fn guard_parser<T>(content: &str, parse: impl FnOnce() -> T) -> Result<T> {
-    windmill_parser::check_parsed_source(content)
-        .map_err(|e| Error::BadRequest(format!("cannot parse the script's signature: {e}")))?;
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(parse)).map_err(|payload| {
-        let msg = payload
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| payload.downcast_ref::<String>().cloned())
-            .unwrap_or_default();
-        Error::BadRequest(format!("cannot parse the script's signature: {msg}"))
+/// The signature parsers, here and on workers, refuse code over this size.
+fn check_source_size(content: &str) -> Result<()> {
+    let max_source_bytes = windmill_parser::max_parsed_source_bytes();
+    if content.len() > max_source_bytes {
+        return Err(Error::BadRequest(format!(
+            "the script's code is {} bytes, over the limit of {max_source_bytes} bytes (raise it \
+             with the PARSER_MAX_SOURCE_BYTES environment variable on servers and workers)",
+            content.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Runs a signature parser over a script's code on a parser thread, refusing code no parser
+/// takes and turning a panic in the parser into a 400 for this request alone.
+fn guard_parser<T: Send>(content: &str, parse: impl FnOnce() -> T + Send) -> Result<T> {
+    windmill_parser::with_parser_stack(content, || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(parse)).map_err(|payload| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_default()
+        })
     })
+    .and_then(|r| r)
+    .map_err(|e| Error::BadRequest(format!("cannot parse the script's signature: {e}")))
+}
+
+/// Turns a parse that was stopped (over a limit, or its process died) into a 400 for this
+/// request, and leaves the parser's own verdict on the source to the caller.
+fn refuse_stopped<T>(r: anyhow::Result<T>) -> Result<anyhow::Result<T>> {
+    match r {
+        Err(e) if windmill_parse_helper::is_stopped(&e) => Err(Error::BadRequest(format!(
+            "cannot parse the script's signature: {e}"
+        ))),
+        r => Ok(r),
+    }
 }
 
 /// The schema the editor would have derived from `content`, for a deploy that sends
@@ -1350,16 +1386,25 @@ pub fn infer_main_schema(
             sig
         })
     };
-    let sig = guard_parser(content, || {
+    let ctx = windmill_parse_helper::ParseCtx::NONE;
+    let isolated = match language {
+        ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => Some(
+            windmill_parse_helper::ts_signature_blocking(&ctx, content, false, false, entrypoint),
+        ),
+        #[cfg(feature = "python")]
+        ScriptLang::Python3 => Some(windmill_parse_helper::py_signature_blocking(
+            &ctx, content, entrypoint, false,
+        )),
+        ScriptLang::Go => Some(windmill_parse_helper::go_signature_blocking(&ctx, content)),
+        ScriptLang::Ansible => Some(windmill_parse_helper::ansible_signature_blocking(
+            &ctx, content,
+        )),
+        _ => None,
+    };
+    let sig = match isolated {
+        Some(sig) => Some(refuse_stopped(sig)?),
+        None => guard_parser(content, || {
         Some(match language {
-            ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => {
-                windmill_parser_ts::parse_deno_signature(content, false, false, entrypoint)
-            }
-            #[cfg(feature = "python")]
-            ScriptLang::Python3 => {
-                windmill_parser_py::parse_python_signature(content, entrypoint, false)
-            }
-            ScriptLang::Go => windmill_parser_go::parse_go_sig(content),
             ScriptLang::Bash => windmill_parser_bash::parse_bash_sig(content),
             ScriptLang::Powershell => windmill_parser_bash::parse_powershell_sig(content),
             ScriptLang::Postgresql => {
@@ -1394,10 +1439,10 @@ pub fn infer_main_schema(
                     sig
                 })
             }
-            ScriptLang::Ansible => windmill_parser_yaml::parse_ansible_sig(content),
             _ => return None,
         })
-    })?;
+    })?,
+    };
     let Some(sig) = sig else {
         return Ok(None);
     };
@@ -1443,15 +1488,7 @@ async fn create_script_internal<'c>(
 )> {
     windmill_common::workspaces::check_role_can_code(&db, &w_id, &authed, "create scripts").await?;
     check_scopes(&authed, || format!("scripts:write:{}", ns.path))?;
-    // The signature parsers, here and on workers, refuse code over this size.
-    let max_source_bytes = windmill_parser::max_parsed_source_bytes();
-    if ns.content.len() > max_source_bytes {
-        return Err(Error::BadRequest(format!(
-            "the script's code is {} bytes, over the limit of {max_source_bytes} bytes (raise it \
-             with the PARSER_MAX_SOURCE_BYTES environment variable on servers and workers)",
-            ns.content.len()
-        )));
-    }
+    check_source_size(&ns.content)?;
     if ns.language == ScriptLang::Deno {
         windmill_common::worker::check_deno_enabled(&w_id)?;
     }
@@ -2063,7 +2100,11 @@ async fn create_script_internal<'c>(
     // `windmill-parser-wasm`, whose published package has no dbt arm, so they
     // send whatever the previous version had (nothing, for a new script).
     if matches!(lang, ScriptLang::Dbt) {
-        match windmill_parser_yaml::dbt_arg_schema(&ns.content) {
+        let parse = windmill_parse_helper::dbt_arg_schema(
+            &windmill_parse_helper::ParseCtx::new(&w_id, &ns.path),
+            &ns.content,
+        );
+        match parse.await {
             Ok(schema) => {
                 ns.schema = serde_json::value::to_raw_value(&schema)
                     .ok()
@@ -2082,9 +2123,14 @@ async fn create_script_internal<'c>(
     } else {
         match lang {
             ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => {
-                let args = guard_parser(&ns.content, || {
-                    windmill_parser_ts::parse_deno_signature(&ns.content, true, true, None)
-                })?;
+                let parse = windmill_parse_helper::ts_signature(
+                    &windmill_parse_helper::ParseCtx::new(&w_id, &ns.path),
+                    &ns.content,
+                    true,
+                    true,
+                    None,
+                );
+                let args = refuse_stopped(parse.await)?;
                 match args {
                     Ok(args) => (
                         ns.auto_kind.clone().or(args.auto_kind),
@@ -2102,9 +2148,13 @@ async fn create_script_internal<'c>(
             }
             #[cfg(feature = "python")]
             ScriptLang::Python3 => {
-                let args = guard_parser(&ns.content, || {
-                    windmill_parser_py::parse_python_signature(&ns.content, None, true)
-                })?;
+                let parse = windmill_parse_helper::py_signature(
+                    &windmill_parse_helper::ParseCtx::new(&w_id, &ns.path),
+                    &ns.content,
+                    None,
+                    true,
+                );
+                let args = refuse_stopped(parse.await)?;
                 match args {
                     Ok(args) => (
                         ns.auto_kind.clone().or(args.auto_kind),
@@ -3637,7 +3687,7 @@ async fn get_script_history(
     let mut tx = user_db.begin(&authed).await?;
     let query_result = sqlx::query!(
         "SELECT s.hash as hash, dm.deployment_msg as deployment_msg, s.created_at as created_at, s.created_by as created_by
-        FROM script s LEFT JOIN deployment_metadata dm ON s.hash = dm.script_hash
+        FROM script s LEFT JOIN deployment_metadata dm ON s.hash = dm.script_hash AND dm.workspace_id = s.workspace_id
         WHERE s.workspace_id = $1 AND s.path = $2
         ORDER by s.created_at DESC
         LIMIT $3 OFFSET $4",
@@ -3672,7 +3722,7 @@ async fn get_latest_version(
     let mut tx = user_db.begin(&authed).await?;
     let row_o = sqlx::query!(
         "SELECT s.hash as hash, dm.deployment_msg as deployment_msg, s.created_at as created_at, s.created_by as created_by
-        FROM script s LEFT JOIN deployment_metadata dm ON s.hash = dm.script_hash
+        FROM script s LEFT JOIN deployment_metadata dm ON s.hash = dm.script_hash AND dm.workspace_id = s.workspace_id
         WHERE s.workspace_id = $1 AND s.path = $2
         ORDER by s.created_at DESC LIMIT 1",
         w_id,
@@ -3705,6 +3755,22 @@ async fn update_script_history(
     check_scopes(&authed, || format!("scripts:write:{}", script_path))?;
 
     let mut tx = user_db.begin(&authed).await?;
+    // `FOR UPDATE` makes row-level security apply the script's update policies, so only a
+    // caller who can edit the script can change its history.
+    let found = sqlx::query_scalar!(
+        "SELECT 1 FROM script WHERE workspace_id = $1 AND hash = $2 AND path = $3 FOR UPDATE",
+        &w_id,
+        script_hash.0,
+        script_path,
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if found.is_none() {
+        return Err(Error::NotFound(format!(
+            "Script {script_path} with hash {script_hash} not found"
+        )));
+    }
+
     sqlx::query!(
         "INSERT INTO deployment_metadata (workspace_id, path, script_hash, deployment_msg) VALUES ($1, $2, $3, $4) ON CONFLICT (workspace_id, script_hash) WHERE script_hash IS NOT NULL
          DO UPDATE SET deployment_msg = EXCLUDED.deployment_msg",
@@ -4160,7 +4226,11 @@ async fn raw_script_by_path_internal(
     let content = not_found_if_none(content_o, "Script", path)?;
 
     let content = if unpin {
-        remove_pinned_imports(&content)?
+        let parse = windmill_parse_helper::ts_remove_pinned_imports(
+            &windmill_parse_helper::ParseCtx::new(&w_id, path),
+            &content,
+        );
+        parse.await?
     } else {
         content
     };
@@ -5567,10 +5637,13 @@ struct CheckSchemaContractsResponse {
 // `parse_pipeline_annotations`) so the verdict matches what deployed.
 async fn check_schema_contracts(
     authed: ApiAuthed,
+    Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
     Path(w_id): Path<String>,
     Json(req): Json<CheckSchemaContractsRequest>,
 ) -> JsonResult<CheckSchemaContractsResponse> {
+    windmill_common::workspaces::check_role_can_code(&db, &w_id, &authed, "check scripts").await?;
+    check_source_size(&req.content)?;
     let assets = crate::asset_inference::effective_script_assets(&req.language, &req.content, None)
         .unwrap_or_default();
     let mut ann = parse_pipeline_annotations(&req.content);

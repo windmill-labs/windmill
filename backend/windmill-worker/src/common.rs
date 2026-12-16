@@ -862,7 +862,15 @@ async fn get_job_variables(
         });
     }
 
-    Ok(build_envs_map(variables).await)
+    let mut envs = build_envs_map(variables).await;
+    if windmill_common::git_sync_oss::is_git_sync_job(&job.kind, job.runnable_path.as_deref()) {
+        // `run_language_executor` sets the job's own user-level file.
+        envs.remove("GIT_CONFIG_GLOBAL");
+        envs.extend(windmill_common::git_sync_oss::git_sync_job_git_env(
+            job.runnable_path.as_deref(),
+        ));
+    }
+    Ok(envs)
 }
 
 #[cfg(feature = "private")]
@@ -3320,6 +3328,7 @@ mod tests {
             visible_to_owner: false,
             permissioned_as_end_user_email: None,
             viewer_data_access: None,
+            confined: false,
             runnable_settings_handle: None,
             job_token_scopes: None,
             mcp_client: None,
@@ -3808,5 +3817,13 @@ mod job_file_tests {
             .unwrap();
         assert!(read_result(job_dir, None).await.is_err());
         assert!(read_and_check_file(result.to_str().unwrap()).await.is_err());
+    }
+}
+
+/// The job a parse is for, named in the log line of a parse stopped over a limit.
+pub(crate) fn parse_ctx(job: &MiniPulledJob) -> windmill_parse_helper::ParseCtx<'_> {
+    windmill_parse_helper::ParseCtx {
+        workspace: Some(&job.workspace_id),
+        path: job.runnable_path.as_deref(),
     }
 }

@@ -320,6 +320,18 @@ pub async fn initial_load(
         // Every mode: a worker's API is served too, and the trust must be in place before the
         // server accepts requests.
         pass.action(windmill_common::client_ip::reload(db));
+        // Every mode, for the same reason: a worker's API serves the login routes to its jobs.
+        pass.setting(
+            REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING,
+            false,
+            |v| async move { apply_require_preexisting_user(v) },
+        );
+        pass.setting(DISABLE_PASSWORD_LOGIN_SETTING, false, |v| async move {
+            apply_disable_password_login(v)
+        });
+        pass.setting(REQUIRE_TOTP_SETTING, false, |v| async move {
+            apply_require_totp(v)
+        });
         pass.setting(
             windmill_common::global_settings::INSTANCE_IP_ALLOWLIST_SETTING,
             false,
@@ -408,17 +420,6 @@ pub async fn initial_load(
 
     if server_mode {
         if let Some(db) = conn.as_sql() {
-            pass.setting(
-                REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING,
-                false,
-                |v| async move { apply_require_preexisting_user(v) },
-            );
-            pass.setting(DISABLE_PASSWORD_LOGIN_SETTING, false, |v| async move {
-                apply_disable_password_login(v)
-            });
-            pass.setting(REQUIRE_TOTP_SETTING, false, |v| async move {
-                apply_require_totp(v)
-            });
             pass.action(async move {
                 if let Err(e) = reload_critical_alerts_on_db_oversize(db).await {
                     tracing::error!(
@@ -4854,6 +4855,15 @@ pub async fn monitor_db(
         }
     };
 
+    // every 10 iterations (~5min at the default LISTEN_NEW_EVENTS_INTERVAL_SEC)
+    let check_slack_bindings_f = async {
+        if server_mode && iteration.is_some() && iteration.as_ref().unwrap().should_run(10) {
+            if let Some(db) = conn.as_sql() {
+                windmill_common::slack_binding::check_unconfirmed_bindings(db).await;
+            }
+        }
+    };
+
     // Tried every iteration until done: a user whose email is longer than the narrow columns
     // cannot create a workspace, and their cloud usage is not counted, before it is.
     let widen_email_columns_f = async {
@@ -4966,6 +4976,7 @@ pub async fn monitor_db(
         datatable_role_set_sweep_f,
         ai_session_retention_f,
         legacy_secret_upgrade_f,
+        check_slack_bindings_f,
         pipeline_freshness_watchdog_f,
         widen_email_columns_f,
         reconcile_unarmed_schedules_f,

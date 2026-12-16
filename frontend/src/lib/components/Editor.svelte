@@ -108,7 +108,7 @@
 	import { conf, language } from '$lib/vueMonarch'
 
 	import { Autocompletor } from './copilot/autocomplete/Autocompletor'
-	import { AIChatEditorHandler, type ReviewChangesOpts } from './copilot/chat/monaco-adapter'
+	import { AIChatEditorHandler } from './copilot/chat/monaco-adapter'
 	import GlobalReviewButtons from './copilot/chat/GlobalReviewButtons.svelte'
 	import AIChatInlineWidget from './copilot/chat/AIChatInlineWidget.svelte'
 	import { writable } from 'svelte/store'
@@ -1053,10 +1053,6 @@
 	// Inline ai chat widget
 	let showInlineAIChat = $state(false)
 
-	export async function reviewAndApplyCode(code: string, opts?: ReviewChangesOpts) {
-		await aiChatEditorHandler?.reviewChanges(code, opts)
-	}
-
 	export async function reviewAppliedCode(
 		originalCode: string,
 		opts?: { onFinishedReview?: () => void }
@@ -1713,12 +1709,6 @@
 						closeAIInlineWidget()
 					}
 					aiChatEditorHandler?.rejectAll()
-				}
-			})
-
-			editor?.addCommand(KeyMod.CtrlCmd | KeyCode.DownArrow, function () {
-				if (aiChatManager.pendingNewCode) {
-					aiChatManager.scriptEditorApplyCode?.(aiChatManager.pendingNewCode)
 				}
 			})
 

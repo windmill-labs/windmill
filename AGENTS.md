@@ -62,6 +62,9 @@ Open-source platform for internal tools, workflows, API integrations, background
   scope, which token labels email their owner at expiry, how OAuth login matches `login_type`, and
   that every superadmin route refuses `$WM_TOKEN`. Read before designing anything that creates
   users, tokens or sessions.
+- **Extra scopes**: `docs/extra-scopes.md` — the per-domain limits a job token can carry, the
+  `confined` entry a dynamic select helper runs under, and what to check when adding a scope
+  domain or a route that resolves secrets or opens data table connections.
 - **Audit operations**: when you add an `audit_log` call with a new operation string, or rename
   one, add it to `frontend/src/lib/components/auditLogs/auditOperations.ts`. The audit logs
   page's operation filter offers only that list, so an operation missing from it can be found

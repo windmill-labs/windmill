@@ -18,14 +18,11 @@
 	import ResolveOpen from '$lib/components/common/menu/ResolveOpen.svelte'
 	import Button from '$lib/components/common/button/Button.svelte'
 	import { twMerge } from 'tailwind-merge'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import { untrack } from 'svelte'
 	import { placementFly } from '$lib/utils/placementFly'
 	import { ButtonType } from './common/button/model'
 
 	interface Props {
-		aiId?: string | undefined
-		aiDescription?: string | undefined
 		items?: Item[] | (() => Item[]) | (() => Promise<Item[]>)
 		disabled?: boolean
 		placement?: Placement
@@ -66,8 +63,6 @@
 	}
 
 	let {
-		aiId = undefined,
-		aiDescription = undefined,
 		items = [],
 		disabled = false,
 		placement = 'bottom-end',
@@ -89,8 +84,6 @@
 		menu,
 		maxHeight = undefined
 	}: Props = $props()
-
-	let buttonEl: HTMLButtonElement | undefined = $state(undefined)
 
 	// Overlays belong to the enclosing pane when there is one — see overlayHost.
 	const hostPortal = overlayPortalTarget('body')
@@ -164,13 +157,6 @@
 <ResolveOpen {open} on:open on:close />
 
 <button
-	bind:this={buttonEl}
-	use:triggerableByAI={{
-		id: aiId,
-		description: aiDescription,
-		navigation: true,
-		callback: () => buttonEl?.click()
-	}}
 	class={twMerge('flex items-center justify-end', fixedHeight && 'h-8', classNames)}
 	use:melt={$trigger}
 	{disabled}
@@ -221,7 +207,7 @@
 				class="bg-surface-tertiary dark:border w-56 min-h-0 origin-top-right rounded-lg shadow-lg focus:outline-none overflow-y-auto py-1"
 				style={`${customWidth ? `width: ${customWidth}px;` : ''} max-height: ${maxHeight || '80vh'};`}
 			>
-				<DropdownV2Inner {aiId} items={computeItems} meltItem={item} {builders} {close} />
+				<DropdownV2Inner items={computeItems} meltItem={item} {builders} {close} />
 			</div>
 		{/if}
 	</div>

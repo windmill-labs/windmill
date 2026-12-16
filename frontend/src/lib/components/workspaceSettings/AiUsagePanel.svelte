@@ -304,49 +304,49 @@
 			}
 		: settingCardProps('ai_usage')}
 >
-	<div class="flex flex-col gap-3">
-		<div class="flex flex-row items-center justify-between gap-3 flex-wrap">
-			<div class="flex flex-row items-center gap-2 flex-wrap">
-				<div class="w-40">
-					<Select items={rangeOptions} bind:value={days} />
-				</div>
-				<ToggleButtonGroup noWFull bind:selected={groupBy}>
-					{#snippet children({ item })}
-						<ToggleButton value="day" label="By day" {item} />
-						{#if scope !== 'self'}
-							<ToggleButton value="user" label="By user" {item} />
-						{/if}
-						<ToggleButton value="model" label="By model" {item} />
-						<ToggleButton value="agent" label="By agent" {item} />
-					{/snippet}
-				</ToggleButtonGroup>
-				<ToggleButtonGroup noWFull bind:selected={source}>
-					{#snippet children({ item })}
-						<ToggleButton value="all" label="All" {item} />
-						<ToggleButton value="chat" label="Sessions" {item} />
-						<ToggleButton value="agent" label="Agents" {item} />
-					{/snippet}
-				</ToggleButtonGroup>
+	{#snippet headerAction()}
+		{#if usage.current && !usage.error && lines.length > 0}
+			<div
+				class="flex flex-row items-baseline gap-2 shrink-0"
+				title={priced.hasUnpriced
+					? 'Models with no rate set are not counted, so this figure is lower than the real spend.'
+					: undefined}
+			>
+				<span class="text-lg font-semibold tabular-nums">
+					{priced.total === 0 && priced.hasUnpriced
+						? '—'
+						: `${totalIsEstimated ? '~' : ''}${formatUsd(priced.total)}`}
+				</span>
+				<span class="text-xs text-tertiary">
+					{usage.current?.truncated ? 'across the rows below' : 'total'}{priced.hasUnpriced
+						? ' (partial)'
+						: ''}
+				</span>
 			</div>
-			{#if usage.current && !usage.error && lines.length > 0}
-				<div
-					class="flex flex-row items-baseline gap-2"
-					title={priced.hasUnpriced
-						? 'Models with no rate set are not counted, so this figure is lower than the real spend.'
-						: undefined}
-				>
-					<span class="text-lg font-semibold tabular-nums">
-						{priced.total === 0 && priced.hasUnpriced
-							? '—'
-							: `${totalIsEstimated ? '~' : ''}${formatUsd(priced.total)}`}
-					</span>
-					<span class="text-xs text-tertiary">
-						{usage.current?.truncated ? 'across the rows below' : 'total'}{priced.hasUnpriced
-							? ' (partial)'
-							: ''}
-					</span>
-				</div>
-			{/if}
+		{/if}
+	{/snippet}
+	<div class="flex flex-col gap-3">
+		<div class="flex flex-row items-center gap-2 flex-wrap">
+			<div class="w-40">
+				<Select items={rangeOptions} bind:value={days} />
+			</div>
+			<ToggleButtonGroup noWFull bind:selected={groupBy}>
+				{#snippet children({ item })}
+					<ToggleButton value="day" label="By day" {item} />
+					{#if scope !== 'self'}
+						<ToggleButton value="user" label="By user" {item} />
+					{/if}
+					<ToggleButton value="model" label="By model" {item} />
+					<ToggleButton value="agent" label="By agent" {item} />
+				{/snippet}
+			</ToggleButtonGroup>
+			<ToggleButtonGroup noWFull bind:selected={source}>
+				{#snippet children({ item })}
+					<ToggleButton value="all" label="All" {item} />
+					<ToggleButton value="chat" label="Sessions" {item} />
+					<ToggleButton value="agent" label="Agents" {item} />
+				{/snippet}
+			</ToggleButtonGroup>
 		</div>
 
 		{#if usage.loading && !usage.current}

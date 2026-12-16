@@ -88,7 +88,7 @@
 
 			if (hasStyleValue($app.css?.[type]?.[name])) {
 				overrideGlobalCSS = () => {
-					$app.css![type]![name] = structuredClone(value)
+					$app.css![type]![name] = $state.snapshot(value)
 					app.set($app)
 				}
 			} else {
@@ -96,7 +96,7 @@
 					initGlobalCss()
 				}
 
-				$app.css![type]![name] = structuredClone(value)
+				$app.css![type]![name] = $state.snapshot(value)
 				app.set($app)
 				sendUserToast('Global CSS copied')
 			}
@@ -109,10 +109,10 @@
 		} else {
 			if (hasStyleValue(value)) {
 				overrideLocalCSS = () => {
-					updateCssProperty(id, structuredClone(value))
+					updateCssProperty(id, $state.snapshot(value))
 				}
 			} else {
-				updateCssProperty(id, structuredClone(value))
+				updateCssProperty(id, $state.snapshot(value))
 				sendUserToast('Local CSS copied')
 			}
 		}

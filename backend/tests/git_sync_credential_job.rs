@@ -50,6 +50,7 @@ async fn job(
         token_prefix: None,
         mcp_client: None,
         capabilities: None,
+        extra_scopes: None,
     };
     Ok(create_jwt_token(authed, "parent-ws", 3600, Some(id), None, None, None).await?)
 }
@@ -68,12 +69,23 @@ async fn credential_resolves_only_for_running_sync_jobs(db: Pool<Postgres>) -> a
 
     let callback = job(&db, "deploymentcallback", SYNC_PATH, Some(true)).await?;
     assert_eq!(
-        get_github_app_token_internal(&db, &callback).await?,
+        get_github_app_token_internal(&db, &callback, None).await?,
         "glpat-secret"
+    );
+    assert_eq!(
+        get_github_app_token_internal(&db, &callback, Some("https://gitlab.com/grp/proj.git"))
+            .await?,
+        "glpat-secret"
+    );
+    assert!(
+        get_github_app_token_internal(&db, &callback, Some("https://example.com/grp/proj.git"))
+            .await
+            .is_err(),
+        "the credential is issued only for the url the job holds"
     );
     let hub_run = job(&db, "script_hub", SYNC_PATH, Some(true)).await?;
     assert_eq!(
-        get_github_app_token_internal(&db, &hub_run).await?,
+        get_github_app_token_internal(&db, &hub_run, None).await?,
         "glpat-secret"
     );
 
@@ -85,7 +97,7 @@ async fn credential_resolves_only_for_running_sync_jobs(db: Pool<Postgres>) -> a
     .await?;
     let own_script = job(&db, "script", "f/sync/custom", Some(true)).await?;
     assert_eq!(
-        get_github_app_token_internal(&db, &own_script).await?,
+        get_github_app_token_internal(&db, &own_script, None).await?,
         "glpat-secret"
     );
 
@@ -99,7 +111,7 @@ async fn credential_resolves_only_for_running_sync_jobs(db: Pool<Postgres>) -> a
     ] {
         let token = job(&db, kind, path, running).await?;
         assert!(
-            get_github_app_token_internal(&db, &token).await.is_err(),
+            get_github_app_token_internal(&db, &token, None).await.is_err(),
             "a {kind} job at {path} (running: {running:?}) must not resolve the credential"
         );
     }

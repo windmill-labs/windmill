@@ -301,7 +301,78 @@ where
     Ok(raw_value)
 }
 
+/// The deepest nesting of JSON objects and arrays a flow value may have. Steps are kept as raw
+/// JSON and parsed again at each level by whatever walks the tree, so the parser's own recursion
+/// limit never sees how deep they go, and each level holds a copy of everything under it. A step
+/// nested in a loop, branch or AI agent tool adds 3 to 5 levels.
+pub const MAX_FLOW_VALUE_DEPTH: usize = 128;
+
+/// [`MAX_FLOW_VALUE_DEPTH`], raised or lowered by `FLOW_MAX_VALUE_DEPTH`.
+pub fn max_flow_value_depth() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("FLOW_MAX_VALUE_DEPTH")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(MAX_FLOW_VALUE_DEPTH)
+    })
+}
+
+/// The deepest nesting of objects and arrays in `json`, which must be valid JSON.
+fn json_nesting_depth(json: &str) -> usize {
+    let (mut depth, mut deepest) = (0usize, 0usize);
+    let (mut in_string, mut escaped) = (false, false);
+    for b in json.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+// Every flow value read from a caller, the database or a job goes through this, before anything
+// walks its steps.
+impl<'de> Deserialize<'de> for FlowValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        let depth = json_nesting_depth(raw.get());
+        let limit = max_flow_value_depth();
+        if depth > limit {
+            return Err(serde::de::Error::custom(format!(
+                "the flow value nests {depth} levels of objects and arrays, over the limit of \
+                 {limit} (each step inside a loop, branch or AI agent tool adds 3 to 5 levels; \
+                 raise the limit with the FLOW_MAX_VALUE_DEPTH environment variable)"
+            )));
+        }
+        FlowValue::deserialize(&mut serde_json::Deserializer::from_str(raw.get()))
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl Serialize for FlowValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        FlowValue::serialize(self, serializer)
+    }
+}
+
 #[derive(Deserialize, Serialize, Debug, Clone, Default)]
+#[serde(remote = "Self")]
 pub struct FlowValue {
     pub modules: Vec<FlowModule>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1504,6 +1575,46 @@ pub fn add_virtual_items_if_necessary(modules: &mut Vec<FlowModule>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn loops_in_branches(levels: usize) -> String {
+        let mut module =
+            r#"{"id":"leaf","summary":"[[{{","value":{"type":"identity"}}"#.to_string();
+        for i in 0..levels {
+            module = if i % 2 == 0 {
+                format!(
+                    r#"{{"id":"l{i}","value":{{"type":"forloopflow","iterator":{{"type":"javascript","expr":"[1]"}},"skip_failures":false,"modules":[{module}]}}}}"#
+                )
+            } else {
+                format!(
+                    r#"{{"id":"b{i}","value":{{"type":"branchone","branches":[{{"expr":"true","modules":[{module}]}}],"default":[]}}}}"#
+                )
+            };
+        }
+        format!(r#"{{"modules":[{module}]}}"#)
+    }
+
+    #[test]
+    fn flow_value_nesting_is_bounded() {
+        let nested: FlowValue = serde_json::from_str(&loops_in_branches(24)).unwrap();
+        let mut steps = 0;
+        FlowModule::traverse_modules(&nested.modules, &mut |_| {
+            steps += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(steps, 25);
+        assert_eq!(
+            serde_json::to_value(&nested).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&loops_in_branches(24)).unwrap()
+        );
+
+        let err = serde_json::from_str::<FlowValue>(&loops_in_branches(4000)).unwrap_err();
+        assert!(err.to_string().contains("FLOW_MAX_VALUE_DEPTH"), "{err}");
+        let body = json!({ "path": "f/a/b", "summary": "", "value": { "modules": [] } })
+            .to_string()
+            .replace(r#"{"modules":[]}"#, &loops_in_branches(4000));
+        assert!(serde_json::from_str::<NewFlow>(&body).is_err());
+    }
 
     #[test]
     fn edit_flow_defaults_path_from_url_and_renames_when_given() {

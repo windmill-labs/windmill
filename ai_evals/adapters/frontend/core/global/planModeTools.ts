@@ -12,7 +12,7 @@ import type { Tool as ProductionTool } from "../../../../../frontend/src/lib/com
 /**
  * `exit_plan_mode` built from the production schema, description and messages, so a case
  * exercises the real gate and wording with the posture living here rather than on the
- * manager. It resolves immediately — the runners define no `requestConfirmation`, so the
+ * manager. It resolves immediately — the runner defines no `requestConfirmation`, so the
  * plan is always approved and a refused one cannot be expressed.
  */
 export function createEvalPlanTools(artifacts: {

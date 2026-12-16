@@ -45,6 +45,7 @@ use db::DB;
 use tokio::task::JoinHandle;
 use windmill_common::global_settings::load_value_from_global_settings;
 use windmill_common::global_settings::EMAIL_DOMAIN_SETTING;
+use windmill_common::inbound_email::{set_listener_status, ListenerStatus};
 use windmill_common::worker::HUB_CACHE_DIR;
 
 use std::fs::DirBuilder;
@@ -456,6 +457,7 @@ async fn inject_agent_authed(
                 allowed_ips: None,
                 admin_withheld: false,
                 super_admin_withheld: false,
+                extra_scopes: None,
             },
             job_id: None,
         });
@@ -582,13 +584,20 @@ pub async fn run_server(
                 let addr = listener
                     .local_addr()
                     .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
-                if let Err(err) = smtp_server.start_listener_thread(addr).await {
-                    tracing::error!("Error starting SMTP server: {err:#}");
-                }
+                set_listener_status(match smtp_server.start_listener_thread(addr).await {
+                    Ok(()) => ListenerStatus::Listening,
+                    Err(err) => {
+                        tracing::error!("Error starting SMTP server: {err:#}");
+                        ListenerStatus::Failed(format!("{err:#}"))
+                    }
+                });
             }
             #[cfg(not(feature = "smtp"))]
             {
                 tracing::info!("SMTP server not started because SMTP feature is not enabled");
+                set_listener_status(ListenerStatus::Failed(
+                    "this Windmill build does not support email triggers".to_string(),
+                ));
             }
         }
     }
@@ -807,7 +816,10 @@ pub async fn run_server(
                         .nest(
                             "/jobs",
                             jobs::workspaced_service()
-                                .layer(axum::middleware::from_fn(gate_role_runs)),
+                                .layer(axum::middleware::from_fn(gate_role_runs))
+                                // Outside the role gate, which authenticates the caller: the
+                                // guard decides whether the session cookie may be used at all.
+                                .layer(axum::middleware::from_fn(csrf::run_request_guard)),
                         )
                         .nest("/debug", windmill_api_debug::workspaced_service())
                         .nest("/native_triggers", {

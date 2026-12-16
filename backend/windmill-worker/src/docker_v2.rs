@@ -722,6 +722,9 @@ struct KillExportOnDrop(ExportChild);
 impl Drop for KillExportOnDrop {
     fn drop(&mut self) {
         let pid = self.0 .0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        #[cfg(not(unix))]
+        let _ = pid;
+        #[cfg(unix)]
         if let Some(pid) = pid {
             let _ = nix::sys::signal::kill(
                 nix::unistd::Pid::from_raw(pid as i32),

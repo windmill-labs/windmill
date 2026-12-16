@@ -268,6 +268,9 @@ lazy_static::lazy_static! {
 }
 
 pub fn main() -> anyhow::Result<()> {
+    // A parse helper serves parse requests on stdin and exits, before any of the set-up below.
+    windmill_parse_helper::run_as_helper_if_requested();
+
     // On Windows with enterprise feature, check if running as a service
     #[cfg(all(windows, feature = "enterprise", feature = "private"))]
     {
@@ -836,6 +839,11 @@ async fn windmill_main() -> anyhow::Result<()> {
     let environment = otel_environment(&conn).await;
 
     let _guard = windmill_common::tracing_init::initialize_tracing(&hostname, &mode, &environment);
+
+    match windmill_parse_helper::enable_current_exe() {
+        Ok(()) => windmill_parse_helper::warm(1),
+        Err(e) => tracing::warn!("parsing in this process, cannot locate its binary: {e}"),
+    }
 
     let is_agent = mode == Mode::Agent;
 
