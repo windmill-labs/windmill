@@ -1483,11 +1483,22 @@ async fn test_run_state_routes_follow_job_read_access(db: Pool<Postgres>) -> any
         (hidden_step, run, "SECRET_TOKEN_3", 404),
         (hidden_step, APPROVAL_FLOW, "SECRET_TOKEN_2", 403),
         (hidden_step, run, "SECRET_TOKEN_2", 200),
+        // An app component the viewer launched, running as the app's owner.
+        (
+            "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+            "",
+            "SECRET_TOKEN_3",
+            200,
+        ),
     ] {
         let (status, body) = post_json(
             &progress(job),
             Some(token),
-            serde_json::json!({ "percent": 10, "flow_job_id": flow }),
+            if flow.is_empty() {
+                serde_json::json!({ "percent": 10 })
+            } else {
+                serde_json::json!({ "percent": 10, "flow_job_id": flow })
+            },
         )
         .await;
         assert_eq!(status, expected, "{job} {flow} {token}: {body}");

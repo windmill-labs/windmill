@@ -179,8 +179,10 @@ async fn set_job_progress(
     Path((w_id, job_id)): Path<(String, Uuid)>,
     Json(JobProgressSetRequest { percent, flow_job_id }): Json<JobProgressSetRequest>,
 ) -> error::JsonResult<()> {
-    // A job reports its own progress. Anyone else must see the job: the caller's row
-    // policies on v2_job decide, narrowed by the token's tag filter.
+    // A job reports its own progress. Anyone else must see the job, narrowed by the
+    // token's tag filter: through the caller's row policies on v2_job, or as the user who
+    // launched it (an app component that runs as its owner is hidden from the launcher's
+    // row policies).
     if authed.job_id != Some(job_id) {
         let tags = windmill_api_auth::get_scope_tags(&authed)
             .map(|tags| tags.into_iter().map(str::to_string).collect::<Vec<_>>());
@@ -196,6 +198,18 @@ async fn set_job_progress(
         .await?
         .unwrap_or(false);
         tx.commit().await?;
+        let visible = visible
+            || sqlx::query_scalar!(
+                "SELECT EXISTS(SELECT 1 FROM v2_job WHERE id = $1 AND workspace_id = $2
+                    AND created_by = $3 AND ($4::text[] IS NULL OR tag = ANY($4)))",
+                job_id,
+                w_id,
+                authed.username,
+                tags.as_deref()
+            )
+            .fetch_one(&db)
+            .await?
+            .unwrap_or(false);
         if !visible {
             return Err(Error::NotFound(format!("Job {job_id} not found")));
         }
