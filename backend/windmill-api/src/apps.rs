@@ -5404,7 +5404,8 @@ lazy_static! {
 struct DeployedPolicy {
     policy: Policy,
     /// Runnable id -> argument -> context property (`username`, `email`, `groups`,
-    /// `workspace`, `author`), for every `ctx` field the app's runnables declare. Read
+    /// `workspace`, `author`), for every context input the app's runnables declare
+    /// (`app_ctx_inputs`). Read
     /// from the deployed app rather than taken from the request, which only says what
     /// the browser chose to send: a runnable filters rows on these. A deploy that
     /// changes them under an unchanged policy evicts nothing, so a caller still naming
@@ -5417,8 +5418,8 @@ async fn deployed_ctx_inputs(
     w_id: &str,
     path: &str,
 ) -> Result<HashMap<String, HashMap<String, String>>> {
-    let runnables = sqlx::query_scalar::<_, Option<sqlx::types::Json<serde_json::Value>>>(
-        "SELECT app_version.value -> 'runnables' FROM app
+    let value = sqlx::query_scalar::<_, Option<sqlx::types::Json<serde_json::Value>>>(
+        "SELECT app_version.value FROM app
         JOIN app_version ON app_version.id = app.versions[array_upper(app.versions, 1)]
         WHERE app.path = $1 AND app.workspace_id = $2",
     )
@@ -5427,22 +5428,87 @@ async fn deployed_ctx_inputs(
     .fetch_optional(db)
     .await?
     .flatten();
-    let Some(serde_json::Value::Object(runnables)) = runnables.map(|r| r.0) else {
-        return Ok(HashMap::new());
-    };
-    Ok(runnables
-        .into_iter()
-        .filter_map(|(id, runnable)| {
-            let ctx_inputs: HashMap<String, String> = runnable
-                .get("fields")?
-                .as_object()?
-                .iter()
+    Ok(value.map(|v| app_ctx_inputs(&v.0)).unwrap_or_default())
+}
+
+/// Runnable id -> argument -> context property, read from an app value: a raw app's
+/// `runnables.<id>.fields` of type `ctx`, and a low-code app's runnable inputs (a component's,
+/// an action's, a background runnable's `bg_<index>`) whose expression is exactly `ctx.<prop>`,
+/// which its editor shows as provided by the backend.
+fn app_ctx_inputs(value: &serde_json::Value) -> HashMap<String, HashMap<String, String>> {
+    fn low_code_fields(fields: &serde_json::Value) -> HashMap<String, String> {
+        fields
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, f)| {
+                matches!(
+                    f.get("type").and_then(|t| t.as_str()),
+                    Some("eval" | "evalv2")
+                )
+            })
+            .filter_map(|(arg, f)| {
+                let prop = f.get("expr")?.as_str()?.strip_prefix("ctx.")?;
+                matches!(
+                    prop,
+                    "workspace" | "groups" | "username" | "email" | "author"
+                )
+                .then(|| (arg.clone(), prop.to_string()))
+            })
+            .collect()
+    }
+    fn walk(v: &serde_json::Value, out: &mut HashMap<String, HashMap<String, String>>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if let (Some(id), Some(fields)) = (
+                    m.get("id").and_then(|i| i.as_str()),
+                    m.get("componentInput").and_then(|c| c.get("fields")),
+                ) {
+                    let ctx = low_code_fields(fields);
+                    if !ctx.is_empty() {
+                        out.entry(id.to_string()).or_default().extend(ctx);
+                    }
+                }
+                m.values().for_each(|v| walk(v, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = HashMap::new();
+    if let Some(serde_json::Value::Object(runnables)) = value.get("runnables") {
+        for (id, runnable) in runnables {
+            let ctx: HashMap<String, String> = runnable
+                .get("fields")
+                .and_then(|f| f.as_object())
+                .into_iter()
+                .flatten()
                 .filter(|(_, f)| f.get("type").and_then(|t| t.as_str()) == Some("ctx"))
                 .filter_map(|(arg, f)| Some((arg.clone(), f.get("ctx")?.as_str()?.to_string())))
                 .collect();
-            (!ctx_inputs.is_empty()).then_some((id, ctx_inputs))
-        })
-        .collect())
+            if !ctx.is_empty() {
+                out.insert(id.clone(), ctx);
+            }
+        }
+        return out;
+    }
+    for key in ["grid", "subgrids"] {
+        if let Some(v) = value.get(key) {
+            walk(v, &mut out);
+        }
+    }
+    if let Some(serde_json::Value::Array(scripts)) = value.get("hiddenInlineScripts") {
+        for (i, script) in scripts.iter().enumerate() {
+            let ctx = script
+                .get("fields")
+                .map(low_code_fields)
+                .unwrap_or_default();
+            if !ctx.is_empty() {
+                out.insert(format!("bg_{i}"), ctx);
+            }
+        }
+    }
+    out
 }
 
 /// Backstop time-to-live for an [`APP_POLICY_CACHE`] entry — the maximum a policy
@@ -8171,10 +8237,14 @@ async fn build_args(
 
         if arg_str.starts_with("\"$ctx:") {
             let prop = arg_str.trim_start_matches("\"$ctx:").trim_end_matches("\"");
-            safe_args.insert(
-                k.to_string(),
-                ctx_value(prop, policy, authed, w_id, db).await?,
-            );
+            // Who the viewer is comes from their session, whatever argument names it. The
+            // app's author is given only to an input the app declares as `ctx.author`.
+            let value = if prop == "author" {
+                to_raw_value(&serde_json::Value::Null)
+            } else {
+                ctx_value(prop, policy, authed, w_id, db).await?
+            };
+            safe_args.insert(k.to_string(), value);
         } else {
             untrusted.insert(k, v);
         }
