@@ -89,9 +89,10 @@ async fn active_principal(
 }
 
 /// The identity a relock of `path` runs as, as (`created_by`, email, `permissioned_as`). A relock
-/// processes the importer's code, so it runs as its author, as its first lock did. When the author
-/// is gone or disabled: an app's `on_behalf_of`, else `trigger`, the identity whose deploy queued
-/// the relock, if it may deploy `path` itself. `None` when none of them fits.
+/// processes the importer's code: an app's relocks run as its `on_behalf_of`, the identity its
+/// runnables already run as (its version's author can be whoever started a deploying job, not the
+/// identity the deploy ran as); anything else's as its author. Failing those: `trigger`, the
+/// identity whose deploy queued the relock, if it may deploy `path` itself. `None` when none fits.
 async fn relock_identity(
     db: &sqlx::Pool<sqlx::Postgres>,
     w_id: &str,
@@ -102,7 +103,7 @@ async fn relock_identity(
 ) -> error::Result<Option<(String, String, String)>> {
     // The author's email is looked up on a miss, as it is not stored with the version.
     let author = (username_to_permissioned_as(&owner.author), String::new());
-    for key in std::iter::once(author).chain(owner.runs_as) {
+    for key in owner.runs_as.into_iter().chain(std::iter::once(author)) {
         let identity = match resolved.principals.get(&key) {
             Some(identity) => identity.clone(),
             None => {
