@@ -780,8 +780,13 @@ pub async fn add_www_authenticate_header(
 
         let www_authenticate = match toolset_path {
             Some(ref path) => {
-                let endpoint = format!("/api/mcp/w/{}/mcp/{}", workspace_id, path);
-                let toolset_scope = format!("mcp:toolset:{path}");
+                let encoded_path = path
+                    .split('/')
+                    .map(|seg| urlencoding::encode(seg))
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let endpoint = format!("/api/mcp/w/{}/mcp/{}", workspace_id, encoded_path);
+                let toolset_scope = format!("mcp:toolset:{encoded_path}");
                 www_authenticate_value_with_scope(&base_url, &endpoint, &toolset_scope)
             }
             None => www_authenticate_value(&base_url, &format!("/api/mcp/w/{}/mcp", workspace_id)),

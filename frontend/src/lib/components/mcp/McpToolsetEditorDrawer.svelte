@@ -219,7 +219,7 @@
 					<div class="flex flex-col gap-1">
 						<span class="text-xs font-semibold text-emphasis">MCP endpoint URL</span>
 						<div
-							class="flex items-center justify-between gap-2 rounded-md border bg-surface-secondary px-2.5 py-1.5"
+							class="flex items-center justify-between gap-2 rounded-md border border-light bg-surface-secondary px-2.5 py-1.5"
 						>
 							<code class="text-xs text-primary truncate">{endpointUrl}</code>
 							<CopyButton value={endpointUrl} />
@@ -231,7 +231,7 @@
 					</div>
 				{/if}
 
-				<div class="flex items-center justify-between rounded-md border px-3 py-2">
+				<div class="flex items-center justify-between rounded-md border border-light px-3 py-2">
 					<div class="flex flex-col">
 						<span class="text-xs font-semibold text-emphasis">Enabled</span>
 						<span class="text-2xs text-secondary">
@@ -276,13 +276,19 @@
 							{instructions.trim().length} / {MCP_ROLE_INSTRUCTIONS_MAX_CHARS}
 						</span>
 					</div>
-					<textarea
-						id="mcp-toolset-instructions"
+					<TextInput
+						underlyingInputEl="textarea"
 						bind:value={instructions}
-						rows="4"
-						placeholder="Guidance sent to the MCP client on connect (e.g. when to call which tool, conventions, caveats)"
-						class="w-full rounded-md border bg-surface px-2.5 py-2 text-xs text-primary focus:outline-none focus:ring-1 focus:ring-accent"
-					></textarea>
+						inputProps={{
+							id: 'mcp-toolset-instructions',
+							rows: 4,
+							maxlength: MCP_ROLE_INSTRUCTIONS_MAX_CHARS,
+							placeholder:
+								'Guidance sent to the MCP client on connect (e.g. when to call which tool, conventions, caveats)'
+						}}
+						class="min-h-20 resize-y"
+						size="sm"
+					/>
 				</div>
 			{/key}
 		</div>
