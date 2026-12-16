@@ -281,6 +281,33 @@ pub async fn authorize_agent_named_runnables(
     .await
 }
 
+/// [`require_named_runnables_run_as_runner`] for the workspace runnables a schedule or trigger save
+/// names that the row it replaces (`old`) does not, on a transaction begun as the caller.
+pub async fn authorize_new_runnables(
+    db: &DB,
+    tx: &mut Transaction<'_, Postgres>,
+    authed: &ApiAuthed,
+    w_id: &str,
+    new: &[RunnableRef],
+    old: &[RunnableRef],
+    named_at: &str,
+) -> error::Result<()> {
+    if authed.is_admin {
+        return Ok(());
+    }
+    let mut named: Vec<(bool, String)> = new
+        .iter()
+        .filter(|r| !r.path().starts_with("hub/") && !old.contains(r))
+        .map(|r| (r.is_flow(), r.path().to_string()))
+        .collect();
+    named.sort();
+    named.dedup();
+    require_named_runnables_run_as_runner(db, tx, authed, w_id, &named, &[], &|_, _| {
+        Some(named_at.to_string())
+    })
+    .await
+}
+
 /// A runnable a definition names starts as its own `on_behalf_of` identity when it has one, or else
 /// as whoever runs the definition. Only the first can reach beyond the runner's own access, so a
 /// non-admin naming a runnable they cannot read is refused only when it, or a step of a flow it

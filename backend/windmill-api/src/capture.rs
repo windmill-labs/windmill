@@ -590,6 +590,21 @@ async fn set_config(
     }
 
     let mut tx = user_db.begin(&authed).await?;
+    #[cfg(feature = "websocket")]
+    if matches!(nc.trigger_kind, TriggerKind::Websocket) {
+        use windmill_trigger::TriggerCrud;
+        let config = serde_json::to_value(&nc.trigger_config)?;
+        let new = windmill_trigger_websocket::WebsocketTrigger::config_runnables(&config);
+        windmill_trigger::handler::authorize_trigger_runnables(
+            &db,
+            &mut tx,
+            &authed,
+            &w_id,
+            &new,
+            &[],
+        )
+        .await?;
+    }
     if matches!(nc.trigger_kind, TriggerKind::Postgres) {
         windmill_common::datatable_roles::lock_datatable_streams(&mut *tx, false).await?;
     }

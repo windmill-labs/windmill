@@ -215,6 +215,24 @@ async fn a_saved_definition_names_what_runs_as_others_only_if_its_author_can_rea
             true,
         ),
     ];
+    #[allow(unused_mut)]
+    let mut cases = cases.to_vec();
+    #[cfg(feature = "http_trigger")]
+    for (case, handler, allowed) in [
+        ("http route, closed error handler", "f/closed/s", false),
+        ("http route, open error handler", "f/open/s", true),
+    ] {
+        cases.push((
+            case,
+            format!("{ws}/http_triggers/create"),
+            json!({"path": format!("u/test-user-2/{}", if allowed { "r1" } else { "r2" }),
+             "script_path": "f/open/s", "is_flow": false,
+             "route_path": if allowed { "named-open" } else { "named-closed" },
+             "request_type": "async", "authentication_method": "windmill", "http_method": "post",
+             "is_static_website": false, "workspaced_route": true, "error_handler_path": handler}),
+            allowed,
+        ));
+    }
     for (case, url, body, allowed) in cases {
         let (status, text) = post(url, body).await;
         if allowed {
