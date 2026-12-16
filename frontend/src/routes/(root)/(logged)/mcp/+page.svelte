@@ -15,6 +15,7 @@
 		Tabs
 	} from '$lib/components/common'
 	import Toggle from '$lib/components/Toggle.svelte'
+	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
 	import ShareModal from '$lib/components/ShareModal.svelte'
 	import ResourceEditorDrawer from '$lib/components/ResourceEditorDrawer.svelte'
 	import McpConnect from '$lib/components/mcp/McpConnect.svelte'
@@ -68,6 +69,13 @@
 	let previewOpen = $state(false)
 	let previewEntries = $state<ToolsetEntry[]>([])
 	let previewLoadingPath = $state<string | null>(null)
+
+	let pendingDelete = $state<
+		| { kind: 'toolset'; item: McpToolset }
+		| { kind: 'connection'; item: Resource }
+		| null
+	>(null)
+	let deleting = $state(false)
 
 	const filteredToolsets = $derived.by(() => {
 		const q = search.trim().toLowerCase()
@@ -139,19 +147,35 @@
 		}
 	}
 
-	async function handleDeleteToolset(toolset: McpToolset) {
+	function requestDeleteToolset(toolset: McpToolset) {
+		pendingDelete = { kind: 'toolset', item: toolset }
+	}
+
+	function requestDeleteConnection(resource: Resource) {
+		pendingDelete = { kind: 'connection', item: resource }
+	}
+
+	async function confirmDelete() {
+		const target = pendingDelete
 		const ws = $workspaceStore
-		if (!ws) return
-		if (!confirm(`Delete MCP toolset "${toolset.path}"? Clients using its URL will lose access.`)) {
-			return
-		}
+		if (!target || !ws) return
+		deleting = true
 		try {
-			await deleteMcpToolset(ws, toolset.path)
-			logFeatureUsage('mcp_toolset', 'crud', { key: 'delete' })
-			sendUserToast(`Deleted MCP toolset ${toolset.path}`)
-			await loadToolsets(ws)
+			if (target.kind === 'toolset') {
+				await deleteMcpToolset(ws, target.item.path)
+				logFeatureUsage('mcp_toolset', 'crud', { key: 'delete' })
+				sendUserToast(`Deleted MCP toolset ${target.item.path}`)
+				await loadToolsets(ws)
+			} else {
+				await ResourceService.deleteResource({ workspace: ws, path: target.item.path })
+				sendUserToast(`Deleted MCP connection ${target.item.path}`)
+				await loadConnections(ws)
+			}
+			pendingDelete = null
 		} catch (e: any) {
-			sendUserToast(`Failed to delete ${toolset.path}: ${e?.message ?? String(e)}`, true)
+			sendUserToast(`Failed to delete ${target.item.path}: ${e?.message ?? String(e)}`, true)
+		} finally {
+			deleting = false
 		}
 	}
 
@@ -166,19 +190,6 @@
 			sendUserToast(`Could not load tools: ${e?.message ?? String(e)}`, true)
 		} finally {
 			previewLoadingPath = null
-		}
-	}
-
-	async function handleDeleteConnection(resource: Resource) {
-		const ws = $workspaceStore
-		if (!ws) return
-		if (!confirm(`Delete MCP connection "${resource.path}"?`)) return
-		try {
-			await ResourceService.deleteResource({ workspace: ws, path: resource.path })
-			sendUserToast(`Deleted MCP connection ${resource.path}`)
-			await loadConnections(ws)
-		} catch (e: any) {
-			sendUserToast(`Failed to delete ${resource.path}: ${e?.message ?? String(e)}`, true)
 		}
 	}
 
@@ -228,40 +239,43 @@
 		</div>
 	</PageHeader>
 
-	<div class="mb-4 rounded-md border bg-surface-secondary/50 px-3.5 py-2.5 text-xs text-secondary flex flex-wrap items-center justify-between gap-2">
-		<div class="flex flex-wrap items-center gap-x-4 gap-y-1">
-			<span>
-				<strong class="text-primary">MCP Toolsets</strong> expose selected scripts &amp; flows as dedicated
-				MCP endpoints (<code class="text-2xs">/api/mcp/w/{$workspaceStore}/mcp/&lt;path&gt;</code>).
-			</span>
-			<span>
-				Need the full AI session to build &amp; run across workspaces?
-				<button
-					type="button"
-					class="font-medium text-accent hover:underline"
-					onclick={openConnectWindmillMcp}
-				>
-					Connect Windmill MCP
-				</button>
-			</span>
-		</div>
-		{#if $userStore?.is_admin || $userStore?.is_super_admin}
-			<a
-				href="{base}/workspace_settings?tab=roles"
-				class="inline-flex items-center gap-1 font-medium text-accent hover:underline shrink-0"
-			>
-				<Shield size={13} />
-				Role MCP settings
-				<ExternalLink size={11} />
-			</a>
-		{/if}
+	<div class="mb-4">
+		<Alert type="info" size="xs" title="MCP toolsets vs Windmill MCP">
+			<div class="flex flex-wrap items-center justify-between gap-2">
+				<span>
+					<strong>MCP toolsets</strong> expose selected scripts &amp; flows at dedicated endpoints
+					(<code class="text-2xs">/api/mcp/w/{$workspaceStore}/mcp/&lt;path&gt;</code>). Need the
+					full AI session to build &amp; run across workspaces?
+					<a
+						href="#user-settings-mcp"
+						class="font-medium underline"
+						onclick={(e) => {
+							e.preventDefault()
+							openConnectWindmillMcp()
+						}}
+					>
+						Connect Windmill MCP
+					</a>
+				</span>
+				{#if $userStore?.is_admin || $userStore?.is_super_admin}
+					<a
+						href="{base}/workspace_settings?tab=roles"
+						class="inline-flex items-center gap-1 font-medium underline shrink-0"
+					>
+						<Shield size={13} />
+						Role MCP settings
+						<ExternalLink size={11} />
+					</a>
+				{/if}
+			</div>
+		</Alert>
 	</div>
 
 	<div class="flex flex-col gap-3">
 		<div class="flex flex-wrap items-center justify-between gap-3">
 			<Tabs bind:selected={activeTab}>
-				<Tab value="toolsets" label="MCP Toolsets ({toolsets.length})" icon={Plug} />
-				<Tab value="connections" label="MCP Connections ({connections.length})" icon={Cable} />
+				<Tab value="toolsets" label="MCP toolsets ({toolsets.length})" icon={Plug} />
+				<Tab value="connections" label="MCP connections ({connections.length})" icon={Cable} />
 			</Tabs>
 			<div class="w-64">
 				<ClearableInput
@@ -298,7 +312,7 @@
 						: undefined}
 				/>
 			{:else}
-				<div class="divide-y rounded-md border bg-surface">
+				<div class="divide-y divide-border-light rounded-md border border-light bg-surface-tertiary">
 					{#each filteredToolsets as toolset (toolset.path)}
 						{@const writable = canWrite(toolset.path, toolset.extra_perms ?? {}, $userStore)}
 						{@const url = toolsetMcpUrl($workspaceStore ?? '', toolset.path)}
@@ -377,7 +391,7 @@
 										startIcon={{ icon: Trash2 }}
 										iconOnly
 										title="Delete toolset"
-										onclick={() => handleDeleteToolset(toolset)}
+										onclick={() => requestDeleteToolset(toolset)}
 									/>
 								{/if}
 							</div>
@@ -416,7 +430,7 @@
 						: undefined}
 				/>
 			{:else}
-				<div class="divide-y rounded-md border bg-surface">
+				<div class="divide-y divide-border-light rounded-md border border-light bg-surface-tertiary">
 					{#each filteredConnections as conn (conn.path)}
 						{@const writable = canWrite(conn.path, conn.extra_perms ?? {}, $userStore)}
 						<div class="flex items-center justify-between gap-3 px-4 py-3">
@@ -450,7 +464,7 @@
 										startIcon={{ icon: Trash2 }}
 										iconOnly
 										title="Delete connection"
-										onclick={() => handleDeleteConnection(conn)}
+										onclick={() => requestDeleteConnection(conn)}
 									/>
 								{/if}
 							</div>
@@ -496,3 +510,20 @@
 </Drawer>
 
 <McpToolsModal bind:open={previewOpen} entries={previewEntries} />
+
+<ConfirmationModal
+	open={pendingDelete !== null}
+	type="danger"
+	title={pendingDelete?.kind === 'toolset' ? 'Delete MCP toolset' : 'Delete MCP connection'}
+	confirmationText="Delete"
+	loading={deleting}
+	onConfirmed={confirmDelete}
+	onCanceled={() => (pendingDelete = null)}
+>
+	{#if pendingDelete?.kind === 'toolset'}
+		Delete MCP toolset <code class="font-mono text-xs">{pendingDelete.item.path}</code>? Clients
+		using its URL will lose access.
+	{:else if pendingDelete?.kind === 'connection'}
+		Delete MCP connection <code class="font-mono text-xs">{pendingDelete.item.path}</code>?
+	{/if}
+</ConfirmationModal>
