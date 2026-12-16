@@ -104,20 +104,16 @@
 	}
 
 	function appendMigrationsToCss(migrations: Map<string, string[]>) {
-		const theme = $app.theme
-
-		if (theme?.type === 'path') {
+		if ($app.theme?.type === 'path') {
 			sendUserToast(
 				'Cannot migrate to CSS editor when using a theme by path. Fork a global theme to edit CSS.',
 				true
 			)
 			return
-		} else if (theme?.type === 'inlined') {
-			let cssString = theme.css
-
-			if (!cssString) {
-				cssString = ''
-			}
+		} else {
+			// An app saved without a theme gets an inlined one to hold the migrated rules.
+			const theme = $app.theme ?? { type: 'inlined' as const, css: '' }
+			let cssString = theme.css ?? ''
 
 			for (const [key, value] of migrations) {
 				if (cssString.includes(`${key} {`) || cssString.includes(`${key}{`)) {
