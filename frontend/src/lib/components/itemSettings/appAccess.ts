@@ -58,7 +58,7 @@ export function modeChangeRefusal(
 	const runsAsSomeoneElse = !!policy.on_behalf_of && policy.on_behalf_of !== `u/${opts.username}`
 	if (runsAsSomeoneElse && opts.composeOnly && opts.canPreserveRunAs) return 'builder_run_as'
 	if (runsAsSomeoneElse && (opts.composeOnly || !opts.canPreserveRunAs)) return 'run_as'
-	if (opts.composeOnly && policy.sandbox !== true) return 'unsandboxed'
+	if (opts.composeOnly && policy.sandbox === false) return 'unsandboxed'
 	return undefined
 }
 
