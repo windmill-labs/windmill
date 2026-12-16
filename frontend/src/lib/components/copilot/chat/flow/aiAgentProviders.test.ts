@@ -162,6 +162,37 @@ describe('validateAiAgentProviders', () => {
 			/Step "agent".*use an "aidecision" step/
 		)
 	})
+
+	// Mirrors `a_decision_on_a_chat_kind_takes_any_of_its_decision_models` in ai_providers.rs.
+	it('checks a decision on a Google AI resource against every Gemini decision model, not its chat listing', () => {
+		const catalog: AiAgentProviderCatalog = {
+			options: [
+				{
+					kind: 'googleai',
+					resourcePath: 'u/admin/gemini',
+					resourceRef: '$res:u/admin/gemini',
+					models: { ids: ['gemini-3'], complete: true },
+					modelsAreLive: true,
+					customEndpoint: false
+				}
+			],
+			resourcesAreComplete: true
+		}
+		const decision = (model: string) =>
+			decisionStep({
+				type: 'static',
+				value: { kind: 'googleai', resource: '$res:u/admin/gemini', model }
+			})
+		const warnings: string[] = []
+		validateAiAgentProviders(decision('gemini-decision-2'), catalog, warnings)
+		validateAiAgentProviders(decision('gemini-decision-1'), catalog, warnings)
+		expect(warnings).toEqual([])
+		validateAiAgentProviders(decision('gemini-3'), catalog, warnings)
+		expect(warnings).toHaveLength(1)
+		expect(warnings[0]).toContain(
+			`model "gemini-3" is not a model Gemini's Decisions API is known to serve ("gemini-decision-2", "gemini-decision-1")`
+		)
+	})
 })
 
 describe('formatAiAgentProvidersPrompt', () => {

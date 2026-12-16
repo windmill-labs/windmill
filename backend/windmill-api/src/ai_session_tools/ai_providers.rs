@@ -69,9 +69,15 @@ const CHAT_KIND_DECISION_MODELS: &[(&str, &[&str], &str)] = &[
         "Gemini's Decisions API",
     ),
 ];
+const DECISION_PROVIDER_KINDS: &[&str] = &["typesafe", "cloudflare", "openai", "googleai"];
+const MAX_PROMPTED_MODELS: usize = 25;
+const PROVIDER_SHAPE: &str = r#"{ "type": "static", "value": { "kind": "<provider kind>", "resource": "$res:<resource path>" or "$ai_settings", "model": "<model id>" } }"#;
+/// Kinds the workspace models path refuses: their requests need the provider's own client.
+const RESOURCE_ONLY_KINDS: &[&str] = &["googleai", "aws_bedrock"];
 
 /// For a decision step on a kind that serves chat models too, whether `model` is one its
-/// Decisions API is known to serve: `None` for a kind with no Decisions API.
+/// Decisions API is known to serve: `None` for a kind with no Decisions API. The message
+/// matches `unknownDecisionModel` in the chat's `aiAgentProviders.ts`.
 fn check_decision_model(kind: &str, model: &str) -> Option<Option<Issue>> {
     let (_, models, api) = CHAT_KIND_DECISION_MODELS
         .iter()
@@ -89,11 +95,6 @@ fn check_decision_model(kind: &str, model: &str) -> Option<Option<Issue>> {
         settled: false,
     }))
 }
-const DECISION_PROVIDER_KINDS: &[&str] = &["typesafe", "cloudflare", "openai", "googleai"];
-const MAX_PROMPTED_MODELS: usize = 25;
-const PROVIDER_SHAPE: &str = r#"{ "type": "static", "value": { "kind": "<provider kind>", "resource": "$res:<resource path>" or "$ai_settings", "model": "<model id>" } }"#;
-/// Kinds the workspace models path refuses: their requests need the provider's own client.
-const RESOURCE_ONLY_KINDS: &[&str] = &["googleai", "aws_bedrock"];
 
 /// Every AI agent and AI decision module of a module tree, agent tools included, in the
 /// order the editor's `forEachAiAgentModule` visits them.
@@ -674,6 +675,9 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(validate(&decision("gemini-3"), Some(&catalog), &mut warnings).is_ok());
         assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(
+            r#"model "gemini-3" is not a model Gemini's Decisions API is known to serve ("gemini-decision-2", "gemini-decision-1")"#
+        ), "{warnings:?}");
     }
 
     #[test]
