@@ -9542,7 +9542,7 @@ async fn clone_apps(
     // Get all apps from source workspace
     let apps = sqlx::query!(
         "SELECT id, workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels,
-                icon, icon_image
+                icon, icon_image, sandbox_optional
          FROM app
          WHERE workspace_id = $1",
         source_workspace_id
@@ -9579,8 +9579,8 @@ async fn clone_apps(
             None
         };
         let new_app_id = sqlx::query_scalar!(
-            "INSERT INTO app (workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels, icon, icon_image)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            "INSERT INTO app (workspace_id, path, summary, policy, versions, extra_perms, custom_path, labels, icon, icon_image, sandbox_optional)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
              RETURNING id",
             target_workspace_id,
             app.path,
@@ -9592,6 +9592,7 @@ async fn clone_apps(
             app.labels.as_deref(),
             app.icon,
             app.icon_image,
+            app.sandbox_optional,
         )
         .fetch_one(&mut **tx)
         .await?;
