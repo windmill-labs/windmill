@@ -2340,7 +2340,7 @@
 						<ContentSearchInner bind:this={contentSearchEl} search={filterValues.val.content} />
 					{/key}
 				</div>
-			{:else if filteredItems == undefined || treeCountsPending}
+			{:else if true || filteredItems == undefined || treeCountsPending}
 				<div class="px-4 pb-3">
 					<div class="mt-4"></div>
 					<Skeleton layout={[[2], 1]} />
