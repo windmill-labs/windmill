@@ -41,6 +41,21 @@ export function usesAnthropicMessagesApi(provider: AIProvider, model: string): b
 	)
 }
 
+/**
+ * Whether the chat hands this model a PDF as a document part: the providers whose API takes
+ * one on the chat's path (an Anthropic `document` block, an OpenAI `input_file`, an
+ * OpenRouter `file` part), for a model that reads images, as page images are what a PDF
+ * adds to its text. Any other provider refuses the whole request over such a part.
+ */
+export function modelReadsPdfs(provider: AIProvider, model: string): boolean {
+	const takesDocuments =
+		usesAnthropicMessagesApi(provider, model) ||
+		provider === 'openai' ||
+		provider === 'azure_openai' ||
+		provider === 'openrouter'
+	return takesDocuments && modelSupportsVision(provider, model)
+}
+
 // Anthropic bills a cached prefix at a tenth of the input rate, but only creates one
 // where an explicit `cache_control` breakpoint sits. With no breakpoint the whole
 // prompt is charged in full on every iteration of a chat. The native Anthropic path

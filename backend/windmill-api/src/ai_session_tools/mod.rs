@@ -70,6 +70,7 @@ mod images;
 mod instructions;
 mod items;
 mod misc;
+mod pdf;
 mod runs;
 mod secrets;
 mod settings;
@@ -279,6 +280,20 @@ pub(crate) struct ToolImage {
     pub mime_type: &'static str,
 }
 
+/// A document the model reads beside a tool's text: an MCP embedded resource, or for the
+/// chat, a document part it attaches to the conversation.
+#[derive(Serialize)]
+pub(crate) struct ToolDocument {
+    /// Standard base64.
+    pub data: String,
+    pub mime_type: &'static str,
+    /// The file name the provider is given.
+    pub name: String,
+    /// Where the file can be downloaded: the resource's URI over MCP.
+    #[serde(skip)]
+    pub uri: String,
+}
+
 /// The caller, and the API reached as them.
 pub(crate) struct Ctx<'a> {
     pub auth: &'a ApiAuthed,
@@ -301,6 +316,8 @@ pub(crate) struct Ctx<'a> {
     pub view: std::sync::Mutex<Option<(&'static str, Value)>>,
     /// The images the model reads beside the text.
     pub images: std::sync::Mutex<Vec<ToolImage>>,
+    /// The documents the model reads beside the text, as `images`.
+    pub documents: std::sync::Mutex<Vec<ToolDocument>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -324,6 +341,7 @@ impl<'a> Ctx<'a> {
             jwt: Default::default(),
             view: Default::default(),
             images: Default::default(),
+            documents: Default::default(),
         }
     }
 
@@ -342,6 +360,15 @@ impl<'a> Ctx<'a> {
         match self.surface {
             Surface::Mcp => "mcp_workspace",
             Surface::Chat => "ai_chat",
+        }
+    }
+
+    /// Whether the model reads PDFs beside the text: over MCP as an embedded resource, and in
+    /// the chat when its provider takes a document part, which the chat says with each call.
+    pub(super) fn reads_documents(&self) -> bool {
+        match self.surface {
+            Surface::Mcp => true,
+            Surface::Chat => self.chat.is_some_and(|chat| chat.pdf_documents),
         }
     }
 

@@ -39,15 +39,17 @@ describe('toResponsesContent', () => {
 		expect(toResponsesContent('hello')).toBe('hello')
 	})
 
-	it('maps text parts to input_text and image_url parts to input_image (string url)', () => {
+	it('maps text, image_url and file parts to input_text, input_image and input_file', () => {
 		const out = toResponsesContent([
 			{ type: 'text', text: 'describe this' },
-			{ type: 'image_url', image_url: { url: 'data:image/png;base64,ZZZZ' } }
+			{ type: 'image_url', image_url: { url: 'data:image/png;base64,ZZZZ' } },
+			{ type: 'file', file: { filename: 'a.pdf', file_data: 'data:application/pdf;base64,PPPP' } }
 		]) as any[]
 
 		expect(out).toEqual([
 			{ type: 'input_text', text: 'describe this' },
-			{ type: 'input_image', image_url: 'data:image/png;base64,ZZZZ' }
+			{ type: 'input_image', image_url: 'data:image/png;base64,ZZZZ' },
+			{ type: 'input_file', filename: 'a.pdf', file_data: 'data:application/pdf;base64,PPPP' }
 		])
 	})
 })

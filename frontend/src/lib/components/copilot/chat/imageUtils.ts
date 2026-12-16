@@ -11,6 +11,7 @@
  * providers accept.
  */
 import type {
+	ChatCompletionContentPart,
 	ChatCompletionContentPartImage,
 	ChatCompletionMessageParam
 } from 'openai/resources/index.mjs'
@@ -46,6 +47,8 @@ export type AttachedImage = {
 
 /** Stands in for a stripped or evicted image part in message content. */
 export const IMAGE_OMITTED_PLACEHOLDER = '[image omitted]'
+/** Stands in for a stripped or evicted PDF part in message content. */
+export const DOCUMENT_OMITTED_PLACEHOLDER = '[PDF omitted]'
 
 /**
  * Recover the model's own images from an API message's content parts. Anything
@@ -181,6 +184,20 @@ export function dataUrlToImagePart(dataUrl: string): ChatCompletionContentPartIm
 	return { type: 'image_url', image_url: { url: dataUrl } }
 }
 
+/** A PDF as the Chat Completions `file` part the provider converters translate, and which
+ *  OpenRouter takes as it is. */
+export function pdfFilePart(filename: string, base64: string): ChatCompletionContentPart.File {
+	return { type: 'file', file: { filename, file_data: `data:application/pdf;base64,${base64}` } }
+}
+
+/** The base64 data URL an image or PDF part carries. */
+function partDataUrl(part: any): string | undefined {
+	if (part?.type === 'image_url' && typeof part.image_url?.url === 'string')
+		return part.image_url.url
+	if (part?.type === 'file' && typeof part.file?.file_data === 'string') return part.file.file_data
+	return undefined
+}
+
 /** Whether any message still carries an image_url content part. */
 export function messagesHaveImageParts(messages: ChatCompletionMessageParam[]): boolean {
 	return messages.some(
@@ -221,9 +238,10 @@ export function boundImagePartBytes(
 		// Parts walk in reverse too: within a message they are in attachment order,
 		// and for screenshot follow-ups the last one is the app's current state.
 		for (let j = (content as any[]).length - 1; j >= 0; j--) {
-			const part = (content as any[])[j]
-			if (part?.type !== 'image_url' || typeof part?.image_url?.url !== 'string') continue
-			total += base64Bytes(part.image_url.url)
+			// A PDF a tool read counts against the same request limit.
+			const url = partDataUrl((content as any[])[j])
+			if (url === undefined) continue
+			total += base64Bytes(url)
 			if (total > cap) {
 				if (!drops.has(i)) drops.set(i, new Set())
 				drops.get(i)!.add(j)
@@ -237,7 +255,33 @@ export function boundImagePartBytes(
 		return {
 			...message,
 			content: (message.content as any[]).map((part, j) =>
-				drop.has(j) ? { type: 'text', text: IMAGE_OMITTED_PLACEHOLDER } : part
+				drop.has(j)
+					? {
+							type: 'text',
+							text: part?.type === 'file' ? DOCUMENT_OMITTED_PLACEHOLDER : IMAGE_OMITTED_PLACEHOLDER
+						}
+					: part
+			)
+		} as ChatCompletionMessageParam
+	})
+}
+
+/**
+ * Replace PDF `file` parts with a short text placeholder: for a model that reads no PDFs,
+ * whose provider would refuse the whole request, and for the summarizer, which the summary
+ * text stands in for.
+ */
+export function stripFilePartsFromMessages(
+	messages: ChatCompletionMessageParam[]
+): ChatCompletionMessageParam[] {
+	return messages.map((message) => {
+		const content = message.content
+		if (!Array.isArray(content) || !(content as any[]).some((part) => part?.type === 'file'))
+			return message
+		return {
+			...message,
+			content: (content as any[]).map((part) =>
+				part?.type === 'file' ? { type: 'text', text: DOCUMENT_OMITTED_PLACEHOLDER } : part
 			)
 		} as ChatCompletionMessageParam
 	})

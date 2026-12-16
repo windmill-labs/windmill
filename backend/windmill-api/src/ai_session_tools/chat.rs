@@ -38,6 +38,8 @@ struct ToolResponse {
     effects: Vec<Effect>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     images: Vec<super::ToolImage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    documents: Vec<super::ToolDocument>,
 }
 
 async fn call_tool(
@@ -66,11 +68,14 @@ async fn call_tool(
                 | CallRefused::NotAvailable(message) => Error::BadRequest(message),
             })?;
     let effects = ctx.effects.into_inner().unwrap();
-    let images = match outcome.is_error {
-        true => Vec::new(),
-        false => ctx.images.into_inner().unwrap(),
+    let (images, documents) = match outcome.is_error {
+        true => (Vec::new(), Vec::new()),
+        false => (
+            ctx.images.into_inner().unwrap(),
+            ctx.documents.into_inner().unwrap(),
+        ),
     };
-    Ok(Json(ToolResponse { outcome, effects, images }))
+    Ok(Json(ToolResponse { outcome, effects, images, documents }))
 }
 
 /// Browser-held state a tool needs and the server cannot see.
@@ -90,6 +95,9 @@ pub(crate) struct ChatContext {
     /// Whether the chat's user left the skill a call reads switched on.
     #[serde(default)]
     pub skill_enabled: Option<bool>,
+    /// Whether the chat's model reads a PDF handed to it as a document part.
+    #[serde(default)]
+    pub pdf_documents: bool,
     /// The folders the session works in, which a listing defaults to.
     #[serde(default)]
     pub scope_roots: Option<Vec<String>>,

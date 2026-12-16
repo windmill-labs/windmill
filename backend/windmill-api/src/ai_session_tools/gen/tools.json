@@ -2791,7 +2791,7 @@
 	},
 	{
 		"name": "read_s3_file",
-		"description": "Read a file in the workspace's object storage: its size and last modified time, and a preview of its content: the start of a text or JSON file, the columns, their types and the first 50 rows of a CSV, TSV, NDJSON or Parquet file, or the image itself for a png, jpeg, gif or webp of up to 30 MB, which you then see (one past 3.75 MB or 8000 px comes as a smaller JPEG copy). Other files return their metadata only.",
+		"description": "Read a file in the workspace's object storage: its size and last modified time, and a preview of its content: the start of a text or JSON file, the columns, their types and the first 50 rows of a CSV, TSV, NDJSON or Parquet file, or the image itself for a png, jpeg, gif or webp of up to 30 MB, which you then see (one past 3.75 MB or 8000 px comes as a smaller JPEG copy). A PDF of up to 30 MB returns its page count and the text of up to 20 pages, cut at a page within the result's size; the `note` gives the `pages` that read the next ones. When you read PDFs, those pages also come as a document, which shows a scan or a chart the text leaves out. Other files return their metadata only.",
 		"parameters": {
 			"type": "object",
 			"properties": {
@@ -2802,6 +2802,19 @@
 				"storage": {
 					"description": "Name of a secondary storage, as list_s3_files returns them in `storages`. Omit for the workspace's primary storage.",
 					"type": "string"
+				},
+				"pages": {
+					"description": "PDF only: the pages to read, such as `\"3\"`, `\"3-7\"` or `\"8-\"`; at most 20 per call. Defaults to the first pages.",
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 9007199254740991
+						}
+					]
 				},
 				"open_in_preview": {
 					"description": "Also open the file in the side panel next to the chat. Only when the user asks to open or display the file itself: reading it to answer a question about it does not. Only Windmill's own chat has that panel; elsewhere the result's `link` opens the file.",

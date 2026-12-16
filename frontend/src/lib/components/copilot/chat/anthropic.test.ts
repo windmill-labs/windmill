@@ -171,6 +171,26 @@ describe('convertOpenAIToAnthropicMessages', () => {
 		expect(content[1].cache_control).toEqual({ type: 'ephemeral' })
 	})
 
+	it('converts a PDF file part to an Anthropic document block', () => {
+		const { messages: out } = convertOpenAIToAnthropicMessages([
+			{
+				role: 'user',
+				content: [
+					{ type: 'text', text: 'report.pdf:' },
+					{
+						type: 'file',
+						file: { filename: 'report.pdf', file_data: 'data:application/pdf;base64,PPPP' }
+					}
+				]
+			} as any,
+			{ role: 'assistant', content: 'ok' }
+		])
+		expect((out[0].content as any[])[1]).toEqual({
+			type: 'document',
+			source: { type: 'base64', media_type: 'application/pdf', data: 'PPPP' }
+		})
+	})
+
 	it('keeps a plain string user message unchanged (no array wrapping)', () => {
 		// Non-trailing so the last-block cache_control wrapping doesn't obscure it.
 		const messages: ChatCompletionMessageParam[] = [

@@ -3,7 +3,7 @@ import { createToolDef } from './shared'
 import { NONE, type SessionTool } from './sessionCapabilities'
 import { runOnServer } from './global/backendSessionTools'
 import { sessionModel } from './global/sessionModel'
-import { modelSupportsVision } from '../modelConfig'
+import { modelReadsPdfs, modelSupportsVision } from '../modelConfig'
 import { normalizeImageDataUrl } from './imageUtils'
 import type { GlobalToolHelpers } from './global/core'
 
@@ -46,6 +46,12 @@ const s3KeyArg = z
 const readS3FileSchema = z.object({
 	s3: s3KeyArg,
 	storage: storageArg,
+	pages: z
+		.union([z.string(), z.number().int().min(1)])
+		.optional()
+		.describe(
+			'PDF only: the pages to read, such as `"3"`, `"3-7"` or `"8-"`; at most 20 per call. Defaults to the first pages.'
+		),
 	open_in_preview: z
 		.boolean()
 		.optional()
@@ -119,7 +125,7 @@ const listS3FilesToolDef = createToolDef(
 const readS3FileToolDef = createToolDef(
 	readS3FileSchema,
 	'read_s3_file',
-	"Read a file in the workspace's object storage: its size and last modified time, and a preview of its content: the start of a text or JSON file, the columns, their types and the first 50 rows of a CSV, TSV, NDJSON or Parquet file, or the image itself for a png, jpeg, gif or webp of up to 30 MB, which you then see (one past 3.75 MB or 8000 px comes as a smaller JPEG copy). Other files return their metadata only."
+	"Read a file in the workspace's object storage: its size and last modified time, and a preview of its content: the start of a text or JSON file, the columns, their types and the first 50 rows of a CSV, TSV, NDJSON or Parquet file, or the image itself for a png, jpeg, gif or webp of up to 30 MB, which you then see (one past 3.75 MB or 8000 px comes as a smaller JPEG copy). A PDF of up to 30 MB returns its page count and the text of up to 20 pages, cut at a page within the result's size; the `note` gives the `pages` that read the next ones. When you read PDFs, those pages also come as a document, which shows a scan or a chart the text leaves out. Other files return their metadata only."
 )
 const queryS3TableToolDef = createToolDef(
 	queryS3TableSchema,
@@ -176,7 +182,8 @@ export function getStorageTools(): SessionTool<{}>[] {
 				})
 				const model = sessionModel(helpers)
 				const response = await runOnServer('read_s3_file', workspace, args, {
-					reads_images: !model || modelSupportsVision(model.provider, model.model)
+					reads_images: !model || modelSupportsVision(model.provider, model.model),
+					pdf_documents: !!model && modelReadsPdfs(model.provider, model.model)
 				})
 				const result = JSON.parse(response.text)
 				// The server's S3 object: the primary storage has no `storage`, however the call named it.
@@ -188,11 +195,18 @@ export function getStorageTools(): SessionTool<{}>[] {
 					(await normalizeImageDataUrl(`data:${sent.mime_type};base64,${sent.data}`).catch(
 						() => undefined
 					))
+				const caption = `${label}, as read_s3_file returned it:`
 				if (image) {
-					const caption = `${label}, as read_s3_file returned it:`
 					toolCallbacks.attachToolImage?.(toolId, { image, caption })
 				} else if (sent) {
 					result.image = 'not attached: it could not be decoded'
+				}
+				for (const document of response.documents ?? []) {
+					toolCallbacks.attachToolImage?.(toolId, {
+						document: { name: document.name, data: document.data },
+						caption
+					})
+					result.document = 'attached in the following message'
 				}
 				const openS3File = (helpers as GlobalToolHelpers | undefined)?.openS3File
 				if (parsed.open_in_preview) {
