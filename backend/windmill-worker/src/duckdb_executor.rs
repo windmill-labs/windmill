@@ -1024,7 +1024,11 @@ async fn inject_workspace_macros(
         let names: std::collections::HashSet<String> = not_loaded
             .iter()
             .map(|(r, _)| r.name.clone())
-            .filter(|n| !local.contains(n))
+            // `<name>(` with a refused name is ordinary SQL (`OVER (`, `coalesce(`), not a call.
+            .filter(|n| {
+                !local.contains(n)
+                    && windmill_parser::duckdb_macros::refused_macro_name(n).is_none()
+            })
             .collect();
         let mut called: Vec<String> =
             windmill_parser::duckdb_macros::detect_macro_calls(&blocks.join("\n"), &names)
