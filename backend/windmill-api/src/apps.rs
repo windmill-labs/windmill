@@ -5596,7 +5596,7 @@ async fn execute_component(
     // Run mode only: the language and cache TTL of the deployed inline script the run resolves
     // to, which the job takes in place of the request's.
     let mut deployed_inline: Option<(ScriptLang, Option<i32>)> = None;
-    // Preview with `use_drafts`: the draft a script runnable runs instead, and the temp refs of
+    // Preview with `use_drafts`: the inline code a script runnable runs, and the temp refs of
     // the drafts its code imports.
     let mut draft_code: Option<RawCode> = None;
     let mut draft_refs = HashMap::new();
@@ -6237,7 +6237,7 @@ async fn execute_component(
                     None,
                 )
             }
-            // A script runnable the caller has a draft of, in preview with `use_drafts`.
+            // A script runnable `draft_overlay::script_code` inlines, in preview with `use_drafts`.
             (Some(_), None, None) if draft_code.is_some() => {
                 let code = draft_code.take().expect("checked by the guard");
                 let tag = resolved_inline_tag(code.tag.clone());

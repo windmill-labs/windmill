@@ -41,6 +41,19 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
     .await;
     let dep = "u/test-user-2/dep";
     save_draft(&db, "test2@windmill.dev", dep, "export const x = 1").await;
+    // Deployed, with no draft, but importing one: only an inline job resolves imports by draft.
+    let lib = "u/test-user-2/lib";
+    sqlx::query(
+        "INSERT INTO script (workspace_id, hash, path, content, language, kind, created_by,
+           schema, summary, description, lock)
+         VALUES ('test-workspace', 4242, $1, $2, 'bun', 'script', 'test-user-2', '{}', '', '', '')",
+    )
+    .bind(lib)
+    .bind(format!(
+        "import {{ x }} from '/{dep}'\nexport function main() {{ return x }}"
+    ))
+    .execute(&db)
+    .await?;
 
     let flow = json!({ "modules": [
         { "id": "a", "value": { "type": "script", "path": step, "input_transforms": {} } },
@@ -49,6 +62,7 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
         // Imports the script step `a` runs as a draft, which must be imported as that draft too.
         { "id": "c", "value": { "type": "rawscript", "language": "bun", "input_transforms": {},
             "content": format!("import {{ main as m }} from '/{step}'\nexport function main() {{ return m() }}") } },
+        { "id": "d", "value": { "type": "script", "path": lib, "input_transforms": {} } },
     ]});
     let (flow, db) = (&flow, &db);
     let preview = |use_drafts: bool| async move {
@@ -80,6 +94,12 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
     assert!(a["content"].as_str().unwrap().contains("mine"), "{a}");
     assert!(args["_TEMP_SCRIPT_REFS"][dep].is_string(), "{args}");
     assert!(args["_TEMP_SCRIPT_REFS"][step].is_string(), "{args}");
+    let d = &raw_flow["modules"][3]["value"];
+    assert_eq!(
+        (&d["type"], &d["path"]),
+        (&json!("rawscript"), &json!(lib)),
+        "{d}"
+    );
 
     let (raw_flow, args) = preview(false).await;
     assert_eq!(raw_flow["modules"][0]["value"]["type"], "script");

@@ -127,29 +127,52 @@ impl<'a> DraftOverlay<'a> {
         Ok(draft)
     }
 
-    /// The code an app runnable naming the script at `path` runs instead, under the script's path.
+    /// The inline code a step or runnable naming the script at `path` runs instead, under the
+    /// script's path: its draft, or the deployed script when its imports reach a draft, since
+    /// only an inline (preview) job resolves imports through the drafts.
     pub async fn script_code(&mut self, path: &str) -> Result<Option<RawCode>> {
-        let Some(d) = self.draft(path).await? else {
+        if let Some(d) = self.draft(path).await? {
+            self.used.insert(path.to_string());
+            return Ok(Some(inline_code(path, d)));
+        }
+        // Read through the caller's own access: the job carries the code it runs inline.
+        let mut tx = self.user_db.clone().begin(self.authed).await?;
+        let deployed = sqlx::query!(
+            r#"SELECT content, language as "language: ScriptLang", tag, concurrent_limit,
+                      concurrency_time_window_s, concurrency_key, codebase
+               FROM script
+               WHERE workspace_id = $1 AND path = $2 AND archived = false AND deleted = false
+               ORDER BY created_at DESC LIMIT 1"#,
+            self.w_id,
+            path,
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let Some(d) = deployed.filter(|d| d.codebase.is_none()) else {
             return Ok(None);
         };
-        self.used.insert(path.to_string());
-        Ok(Some(RawCode {
-            content: d.content,
-            path: Some(path.to_string()),
-            language: d.language,
-            tag: d.tag.filter(|t| !t.is_empty()),
-            concurrency_settings: ConcurrencySettingsWithCustom {
-                custom_concurrency_key: d.concurrency_key,
+        let seed =
+            Seed { path: path.to_string(), content: d.content.clone(), language: d.language };
+        if self.import_refs(vec![seed]).await?.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(inline_code(
+            path,
+            ScriptDraft {
+                content: d.content,
+                language: d.language,
+                tag: d.tag,
                 concurrent_limit: d.concurrent_limit,
                 concurrency_time_window_s: d.concurrency_time_window_s,
-                ..Default::default()
+                concurrency_key: d.concurrency_key,
+                codebase: None,
             },
-            ..Default::default()
-        }))
+        )))
     }
 
-    /// Rewrites every unpinned workspace-script step with a draft into an inline step of the
-    /// draft, and returns the code the flow runs inline, for `import_refs`.
+    /// Rewrites every unpinned workspace-script step `script_code` resolves into an inline step,
+    /// and returns the code the flow runs inline, for `import_refs`.
     pub async fn overlay_flow(
         &mut self,
         flow: &mut FlowValue,
@@ -162,6 +185,7 @@ impl<'a> DraftOverlay<'a> {
             collect_steps(&value[key], format!("/{key}"), anchor, &mut steps);
         }
         let mut seeds = Vec::new();
+        let mut inlined = false;
         for (step, run_path) in steps {
             let Some(step) = value.pointer_mut(&step) else {
                 continue;
@@ -191,34 +215,38 @@ impl<'a> DraftOverlay<'a> {
                     {
                         continue;
                     }
-                    let Some(d) = self.draft(&path).await? else {
+                    let Some(code) = self.script_code(&path).await? else {
                         continue;
                     };
                     let obj = step.as_object_mut().expect("a step is an object");
                     let tag = obj
                         .remove("tag_override")
                         .filter(|t| t.as_str().is_some_and(|t| !t.is_empty()))
-                        .or_else(|| d.tag.clone().map(Value::from));
+                        .or_else(|| code.tag.clone().map(Value::from));
+                    let c = code.concurrency_settings;
                     obj.remove("hash");
                     obj.remove("pass_flow_input_directly");
                     obj.insert("type".into(), json!("rawscript"));
-                    obj.insert("content".into(), json!(d.content));
-                    obj.insert("language".into(), json!(d.language));
+                    obj.insert("content".into(), json!(code.content));
+                    obj.insert("language".into(), json!(code.language));
                     obj.insert("path".into(), json!(path));
                     obj.insert("tag".into(), tag.unwrap_or(Value::Null));
-                    obj.insert("custom_concurrency_key".into(), json!(d.concurrency_key));
-                    obj.insert("concurrent_limit".into(), json!(d.concurrent_limit));
+                    obj.insert(
+                        "custom_concurrency_key".into(),
+                        json!(c.custom_concurrency_key),
+                    );
+                    obj.insert("concurrent_limit".into(), json!(c.concurrent_limit));
                     obj.insert(
                         "concurrency_time_window_s".into(),
-                        json!(d.concurrency_time_window_s),
+                        json!(c.concurrency_time_window_s),
                     );
-                    self.used.insert(path.clone());
-                    seeds.push(Seed { path, content: d.content, language: d.language });
+                    inlined = true;
+                    seeds.push(Seed { path, content: code.content, language: code.language });
                 }
                 _ => {}
             }
         }
-        if !self.used.is_empty() {
+        if inlined {
             *flow = serde_json::from_value(value)?;
         }
         Ok(seeds)
@@ -232,6 +260,10 @@ impl<'a> DraftOverlay<'a> {
         // another step's import.
         let mut seen: HashSet<String> = queue.iter().map(|s| s.path.clone()).collect();
         while let Some(seed) = queue.pop() {
+            // Deno resolves imports through its import map, which reads no temp refs.
+            if seed.language == ScriptLang::Deno {
+                continue;
+            }
             let imports = tokio::task::spawn_blocking(move || {
                 windmill_dep_map::extract_relative_imports(
                     &seed.content,
@@ -280,6 +312,22 @@ impl<'a> DraftOverlay<'a> {
             }
         }
         Ok(refs)
+    }
+}
+
+fn inline_code(path: &str, d: ScriptDraft) -> RawCode {
+    RawCode {
+        content: d.content,
+        path: Some(path.to_string()),
+        language: d.language,
+        tag: d.tag.filter(|t| !t.is_empty()),
+        concurrency_settings: ConcurrencySettingsWithCustom {
+            custom_concurrency_key: d.concurrency_key,
+            concurrent_limit: d.concurrent_limit,
+            concurrency_time_window_s: d.concurrency_time_window_s,
+            ..Default::default()
+        },
+        ..Default::default()
     }
 }
 
