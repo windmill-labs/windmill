@@ -1437,22 +1437,41 @@ async fn create_resource(
     let raw_json = sqlx::types::Json(res_value.as_ref());
 
     if update_if_exists {
-        sqlx::query!(
+        // The check above locks nothing when the path is free, so a row created meanwhile is
+        // held to the same rule here.
+        let written = sqlx::query!(
             "INSERT INTO resource
                 (workspace_id, path, value, description, resource_type, created_by, edited_at, labels)
                 VALUES ($1, $2, $3, $4, $5, $6, now(), $7) ON CONFLICT (workspace_id, path)
-                DO UPDATE SET value = EXCLUDED.value, description = EXCLUDED.description, resource_type = EXCLUDED.resource_type, edited_at = now(), labels = EXCLUDED.labels",
+                DO UPDATE SET value = EXCLUDED.value, description = EXCLUDED.description, resource_type = EXCLUDED.resource_type, edited_at = now(), labels = EXCLUDED.labels
+                WHERE resource.resource_type = EXCLUDED.resource_type
+                    OR NOT (resource.resource_type = ANY($8) OR EXCLUDED.resource_type = ANY($8))",
             w_id,
             resource.path,
             raw_json as sqlx::types::Json<&RawValue>,
             resource.description,
             resource.resource_type,
             authed.username,
-            resource.labels.as_deref() as Option<&[String]>
+            resource.labels.as_deref() as Option<&[String]>,
+            &PRODUCT_RESOURCE_TYPES as &[&str]
         )
         .execute(&mut *tx)
         .await
         .map_err(sanitize_db_error)?;
+        if written.rows_affected() == 0 {
+            let stored = sqlx::query_scalar!(
+                "SELECT resource_type FROM resource WHERE workspace_id = $1 AND path = $2 FOR UPDATE",
+                &w_id,
+                &resource.path
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            refuse_product_type_change(stored.as_deref(), &resource.resource_type)?;
+            return Err(Error::BadRequest(format!(
+                "Resource {} changed while it was written, try again",
+                resource.path
+            )));
+        }
     } else {
         // Create-only (the default): DO NOTHING + a row-count guard, so a path that appears between
         // check_path_conflict above and this insert is rejected rather than overwritten. A plain
