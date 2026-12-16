@@ -28,6 +28,7 @@ fn config(resource_path: &str) -> Vec<McpResourceConfig> {
         resource_path: resource_path.to_string(),
         include_tools: None,
         exclude_tools: None,
+        passed: None,
     }]
 }
 

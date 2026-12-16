@@ -664,16 +664,18 @@ export namespace DynamicInput {
 		| { source: 'deployed'; path: string; runnable_kind: RunnableKind }
 		| { source: 'inline'; code: string; lang: ScriptLang }
 
-	/** A flow's dropdown options for its editor. An operator may not run request-supplied code, and
-	 * a builder cannot change the stored code, so an operator reads it from the deployed flow. */
+	/** A flow's dropdown options. An operator may not run request-supplied code, and a builder
+	 * cannot change the stored code, so an operator reads it from the deployed flow. A deployed
+	 * flow's page must too: only a deployed helper is confined to the flow's folder, and its code
+	 * is the author's, not the viewer's. */
 	export function flowHelperScript(
 		code: string | undefined,
 		lang: ScriptLang | undefined,
 		deployedPath: string | undefined,
-		operator: boolean | undefined
+		useDeployed: boolean | undefined
 	): HelperScript | undefined {
 		if (!code || !lang) return undefined
-		return operator && deployedPath
+		return useDeployed && deployedPath
 			? { source: 'deployed', path: deployedPath, runnable_kind: 'flow' }
 			: { source: 'inline', code, lang }
 	}
@@ -1956,7 +1958,7 @@ export function s3ImagePreviewUrl(
 	s3object: { s3: string; storage?: string }
 ): string {
 	let url = apiPath`/api/w/${workspace}/job_helpers/load_image_preview?file_key=${encodeURIComponent(s3object.s3)}`
-	if (s3object.storage) url += `&storage=${s3object.storage}`
+	if (s3object.storage) url += `&storage=${encodeURIComponent(s3object.storage)}`
 	return url
 }
 

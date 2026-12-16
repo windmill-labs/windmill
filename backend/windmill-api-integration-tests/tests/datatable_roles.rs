@@ -358,6 +358,73 @@ async fn a_caller_with_no_identity_reaches_a_permissioned_data_table_not_at_all(
 
 #[cfg(all(feature = "private", feature = "enterprise"))]
 #[sqlx::test(migrations = "../migrations", fixtures("base", "datatable_roles"))]
+async fn a_confined_job_reaches_a_permissioned_data_table_not_at_all(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    use windmill_common::workspaces::{
+        get_datatable_resource_from_db, DatatableAccess, DatatableConnectAs,
+    };
+
+    initialize_tracing().await;
+    // A dynamic select helper runs its author's code as the viewer: on a data table under roles,
+    // the viewer's roles would hand the author the viewer's rows.
+    let job_id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO job_perms (job_id, email, username, is_admin, is_operator, folders, groups,
+                                workspace_id, extra_scopes)
+         VALUES ($1, 'test2@windmill.dev', 'test-user-2', false, false, '{}', '{}',
+                 'test-workspace', ARRAY['confined', 'variables:none', 'resources:none'])",
+    )
+    .bind(job_id)
+    .execute(&db)
+    .await?;
+    let access = |job_id, confined| DatatableAccess::PermissionedAs {
+        permissioned_as: "u/test-user-2",
+        email: "test2@windmill.dev",
+        connect_as: DatatableConnectAs::Job,
+        job_id,
+        confined,
+    };
+    let refused =
+        get_datatable_resource_from_db(&db, "test-workspace", "main", None, access(job_id, false))
+            .await
+            .expect_err("a confined job connected with its caller's roles");
+    assert!(
+        refused.to_string().contains("another user's code"),
+        "{refused}"
+    );
+    // An inline run (`wmill.datatable()` goes through `run_inline/preview`) has no `job_perms`
+    // row of its own: it is confined by what its caller's token carries.
+    let inline = get_datatable_resource_from_db(
+        &db,
+        "test-workspace",
+        "main",
+        None,
+        access(uuid::Uuid::new_v4(), true),
+    )
+    .await
+    .expect_err("a confined inline run connected with its caller's roles");
+    assert!(
+        inline.to_string().contains("another user's code"),
+        "{inline}"
+    );
+
+    sqlx::query(
+        "UPDATE workspace_settings
+         SET datatable = datatable #- '{datatables,main,permissions}'
+         WHERE workspace_id = 'test-workspace'",
+    )
+    .execute(&db)
+    .await?;
+    let resolved =
+        get_datatable_resource_from_db(&db, "test-workspace", "main", None, access(job_id, false))
+            .await?;
+    assert_eq!(resolved["dbname"], "dt_main", "{resolved}");
+    Ok(())
+}
+
+#[cfg(all(feature = "private", feature = "enterprise"))]
+#[sqlx::test(migrations = "../migrations", fixtures("base", "datatable_roles"))]
 async fn concurrent_role_creations_both_survive(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
@@ -825,6 +892,66 @@ async fn a_data_table_under_roles_is_cloned_only_with_its_grants(
     assert!(body.contains("Enterprise Edition"), "{body}");
     assert!(!database_exists(&db, target).await?);
     assert!(!workspace_exists(&db, "wm-fork-copy").await?);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../migrations", fixtures("base", "datatable_roles"))]
+async fn rows_are_copied_by_a_role_holding_fork_data_except_under_roles(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    sqlx::query(
+        "UPDATE workspace_settings SET datatable = jsonb_set(datatable, '{datatables,plain}',
+             '{\"database\": {\"resource_type\": \"instance\", \"resource_path\": \"dt_plain\"}}')
+         WHERE workspace_id = 'test-workspace'",
+    )
+    .execute(&db)
+    .await?;
+    let fork = |name: &str| {
+        authed(
+            client().post(format!(
+                "http://localhost:{port}/api/w/test-workspace/workspaces/create_fork"
+            )),
+            "SECRET_TOKEN_2",
+        )
+        .json(
+            &json!({"id": "wm-fork-rows", "name": "rows", "forked_datatables": [
+                {"name": name, "new_dbname": format!("wm_fork_rows__{name}"),
+                 "fork_behavior": "schema_and_data"}
+            ]}),
+        )
+    };
+
+    // A developer does not hold it unless a layer sets it.
+    let resp = fork("plain").send().await?;
+    assert_eq!(resp.status(), 403);
+    assert!(resp.text().await?.contains("fork with data"));
+
+    let resp = authed(
+        client().post(format!(
+            "http://localhost:{port}/api/w/test-workspace/workspaces/role_overrides"
+        )),
+        "SECRET_TOKEN",
+    )
+    .json(&json!({"developer": {"capabilities": {"fork_data": true}}}))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+
+    // Past the gate: the fixture's database does not exist, so the copy fails further on.
+    let resp = fork("plain").send().await?;
+    let status = resp.status();
+    let body = resp.text().await?;
+    assert_ne!(status, 403, "{body}");
+    assert!(!body.contains("fork with data"), "{body}");
+
+    // A copy made with Windmill's own login would hand over every row the grants withhold.
+    let resp = fork("main").send().await?;
+    assert_eq!(resp.status(), 403);
+    assert!(resp.text().await?.contains("under roles"));
+    assert!(!database_exists(&db, "wm_fork_rows__main").await?);
     Ok(())
 }
 
@@ -1980,7 +2107,13 @@ async fn a_connection_naming_no_role_holds_the_default_one_and_its_identitys(
             "test-workspace",
             "main",
             role,
-            DatatableAccess::PermissionedAs { permissioned_as, email, connect_as },
+            DatatableAccess::PermissionedAs {
+                permissioned_as,
+                email,
+                connect_as,
+                job_id: uuid::Uuid::nil(),
+                confined: false,
+            },
         )
     };
     // An app published by the workspace admin `test-user`, run by `viewer`, whose runnable

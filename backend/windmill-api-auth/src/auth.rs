@@ -152,7 +152,7 @@ pub fn invalidate_token_from_cache(token_prefix: &str) {
     });
     tracing::info!(
         "Invalidated token(s) from auth cache with prefix: {}...",
-        &token_prefix[..token_prefix.len().min(8)]
+        windmill_common::utils::truncate_bytes(token_prefix, 8)
     );
 }
 
@@ -514,6 +514,7 @@ impl AuthCache {
                     allowed_ips: None,
                     admin_withheld: false,
                     super_admin_withheld: false,
+                    extra_scopes: None,
                 };
                 AUTH_CACHE.insert(
                     key,
@@ -564,6 +565,7 @@ impl AuthCache {
                             allowed_ips: None,
                             admin_withheld: claims.admin_withheld,
                             super_admin_withheld: claims.super_admin_withheld,
+                            extra_scopes: claims.extra_scopes,
                         };
                         // Fail closed: a `job_id` claim that does not parse must reject
                         // the token rather than resolve to `None`, which would clear the
@@ -738,6 +740,7 @@ impl AuthCache {
                                                 allowed_ips: None,
                                                 admin_withheld: false,
                                                 super_admin_withheld: false,
+                                                extra_scopes: None,
                                             })
                                         } else {
                                             tracing::warn!(
@@ -799,6 +802,7 @@ impl AuthCache {
                                                 allowed_ips: None,
                                                 admin_withheld: false,
                                                 super_admin_withheld: false,
+                                                extra_scopes: None,
                                             })
                                         } else {
                                             tracing::warn!(
@@ -925,6 +929,7 @@ impl AuthCache {
                                                 allowed_ips: None,
                                                 admin_withheld: false,
                                                 super_admin_withheld: false,
+                                                extra_scopes: None,
                                             })
                                         }
                                         None if super_admin => {
@@ -955,6 +960,7 @@ impl AuthCache {
                                                     allowed_ips: None,
                                                     admin_withheld: false,
                                                     super_admin_withheld: false,
+                                                    extra_scopes: None,
                                                 }),
                                                 Err(e) => {
                                                     tracing::error!(
@@ -998,6 +1004,7 @@ impl AuthCache {
                                                 allowed_ips: None,
                                                 admin_withheld: false,
                                                 super_admin_withheld: false,
+                                                extra_scopes: None,
                                             })
                                         }
                                         None => None,
@@ -1023,6 +1030,7 @@ impl AuthCache {
                                         allowed_ips: None,
                                         admin_withheld: false,
                                         super_admin_withheld: false,
+                                        extra_scopes: None,
                                     })
                                 }
                             }
@@ -1069,6 +1077,7 @@ impl AuthCache {
                         allowed_ips: None,
                         admin_withheld: false,
                         super_admin_withheld: false,
+                        extra_scopes: None,
                     };
                     Some(OptJobAuthed { authed, job_id: None })
                 } else {
@@ -1355,7 +1364,19 @@ pub(crate) async fn extract_token<S: Send + Sync>(parts: &mut Parts, state: &S) 
                             .map(|c| c.value_trimmed().to_owned())
                     })
             };
-            cookie.filter(|_| !refuse_foreign_cookie(parts))
+            // A nested router sees its own suffix in `parts.uri`; the rule reads the full path.
+            let uri = parts
+                .extensions
+                .get::<OriginalUri>()
+                .map_or_else(|| parts.uri.clone(), |o| o.0.clone());
+            cookie.filter(|_| {
+                !refuse_foreign_cookie(parts)
+                    && !crate::request_site::query_token_outranks_cookie(
+                        &parts.method,
+                        &parts.headers,
+                        &uri,
+                    )
+            })
         }
     };
 
@@ -1600,6 +1621,7 @@ fn no_auth_admin_authed() -> ApiAuthed {
         allowed_ips: None,
         admin_withheld: false,
         super_admin_withheld: false,
+        extra_scopes: None,
     }
 }
 
@@ -1770,6 +1792,7 @@ pub async fn check_route_layer(
         }
         crate::scopes::check_scopes_for_route(authed.scopes.as_deref(), path, method)?;
     }
+    crate::scopes::check_extra_scopes_for_route(authed.extra_scopes.as_deref(), path, method)?;
     if authed.read_only {
         // MCP transport runs over POST (streamable HTTP / SSE handshake),
         // so the middleware can't safely reject mutating methods on it —

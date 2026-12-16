@@ -1600,6 +1600,18 @@ pub async fn add_completed_job<T: Serialize + Send + Sync + ValidableJson>(
             tracing::error!("Error auto-resolving native retry chain {root}: {e:#}");
         }
     }
+    if success
+        && !skipped
+        && !completed_job.is_flow_step()
+        && matches!(completed_job.kind, JobKind::Flow | JobKind::FlowPreview)
+    {
+        if let Err(e) = resolve_restarted_flows_if_succeeded(db, completed_job.id).await {
+            tracing::error!(
+                "Error auto-resolving the flows restarted as {}: {e:#}",
+                completed_job.id
+            );
+        }
+    }
 
     #[cfg(feature = "cloud")]
     apply_completed_job_cloud_usage(db, completed_job, span.last_run_ms);
@@ -2461,6 +2473,72 @@ async fn restart_job_if_perpetual_inner(
         )
         .await?;
         tx.commit().await?;
+    }
+    Ok(())
+}
+
+const MAX_RESTART_CHAIN: usize = 20;
+
+/// Resolves the failed flow a successful "restart from step" was made from, and the failed
+/// restarts before it: a failed restart can itself be restarted, so the walk follows
+/// `flow_status.restarted_from` back until a run that did not fail. One primary-key lookup per
+/// hop rather than a recursive CTE, whose plan could scan every failure of the instance.
+/// `DO NOTHING` keeps a resolution someone already explained.
+///
+/// It writes through a privileged pool, so it takes only the id of a completed job and reads
+/// everything that decides what to resolve (status, workspace, kind, path) from the database:
+/// any caller may pass any id, and a job that is not a successful top-level flow resolves nothing.
+pub async fn resolve_restarted_flows_if_succeeded(
+    db: &Pool<Postgres>,
+    job_id: Uuid,
+) -> Result<(), Error> {
+    let Some(restart) = sqlx::query!(
+        "SELECT (c.flow_status->'restarted_from'->>'flow_job_id')::uuid AS restarted_from,
+                c.workspace_id, j.kind AS \"kind: JobKind\", j.runnable_path
+            FROM v2_job_completed c
+            JOIN v2_job j ON j.id = c.id
+            WHERE c.id = $1 AND c.status = 'success' AND j.flow_step_id IS NULL
+                AND j.kind IN ('flow', 'flowpreview')",
+        job_id,
+    )
+    .fetch_optional(db)
+    .await?
+    else {
+        return Ok(());
+    };
+    let mut restarted_as = job_id;
+    let mut source = restart.restarted_from;
+    for _ in 0..MAX_RESTART_CHAIN {
+        let Some(id) = source else { break };
+        // Resolution is a top-level triage state, as in `resolve_completed_jobs`. The same kind
+        // and path are what make the success evidence: a flow preview runs whatever definition
+        // its request carried, so it may only resolve other previews of that path.
+        source = sqlx::query_scalar!(
+            "WITH failed AS (
+                SELECT c.id, c.workspace_id,
+                        (c.flow_status->'restarted_from'->>'flow_job_id')::uuid AS restarted_from
+                    FROM v2_job_completed c
+                    JOIN v2_job j ON j.id = c.id
+                    WHERE c.id = $1 AND c.workspace_id = $2 AND c.status = 'failure'
+                        AND j.flow_step_id IS NULL
+                        AND j.kind = $4
+                        AND j.runnable_path IS NOT DISTINCT FROM $5
+            ), resolved AS (
+                INSERT INTO job_resolution (job_id, workspace_id, resolved_by, note, automatic)
+                    SELECT id, workspace_id, NULL, $3, true FROM failed
+                ON CONFLICT (job_id) DO NOTHING
+            )
+            SELECT restarted_from FROM failed",
+            id,
+            &restart.workspace_id,
+            format!("Restarted as {restarted_as}"),
+            restart.kind.clone() as JobKind,
+            restart.runnable_path.as_deref(),
+        )
+        .fetch_optional(db)
+        .await?
+        .flatten();
+        restarted_as = id;
     }
     Ok(())
 }
@@ -3994,6 +4072,12 @@ pub struct MiniPulledJob {
     /// `job_perms.viewer_data_access`: `None` where the job was read without it.
     #[serde(default)]
     pub viewer_data_access: Option<bool>,
+    /// An inline run (`run_inline`) started by a job token carrying
+    /// [`CONFINED_SCOPE`](windmill_common::scopes::CONFINED_SCOPE): it has no `job_perms` row
+    /// of its own to read that from. Other jobs leave it false and are read by id.
+    #[sqlx(default)]
+    #[serde(default)]
+    pub confined: bool,
     pub runnable_settings_handle: Option<i64>,
     /// The job's effective token scopes (`job_perms.job_token_scopes`), minted into its token.
     /// No `sqlx(default)`: a query that forgets the column must fail rather than mint an
@@ -4071,6 +4155,7 @@ impl MiniPulledJob {
             visible_to_owner: false,
             permissioned_as_end_user_email: None,
             viewer_data_access: None,
+            confined: false,
             runnable_settings_handle: None,
             concurrent_limit: None,
             concurrency_time_window_s: None,
@@ -4301,9 +4386,8 @@ impl MiniPulledJob {
 
     pub async fn mark_as_started_if_step(&self, db: &DB) -> Result<(), Error> {
         if self.is_flow_step() {
-            let _ = update_flow_status_in_progress(
+            update_flow_status_in_progress(
                 db,
-                &self.workspace_id,
                 self.parent_job
                     .ok_or_else(|| Error::internal_err(format!("expected parent job")))?,
                 self.id,
@@ -4331,6 +4415,9 @@ pub struct PulledJob {
     pub permissioned_as_is_operator: Option<bool>,
     pub permissioned_as_groups: Option<Vec<String>>,
     pub permissioned_as_folders: Option<Vec<serde_json::Value>>,
+    /// `job_perms.extra_scopes`. No `sqlx(default)`, like `job_token_scopes`: a pull query that
+    /// forgets it must fail rather than mint a token without it.
+    pub permissioned_as_extra_scopes: Option<Vec<String>>,
 }
 
 // NOTE:
@@ -4391,6 +4478,7 @@ impl PulledJob {
                 job_token_scopes: self.job.job_token_scopes.clone(),
                 viewer_data_access: self.job.viewer_data_access.unwrap_or(false),
                 mcp_client: self.job.mcp_client.clone(),
+                extra_scopes: self.permissioned_as_extra_scopes,
             }),
             _ => None,
         };
@@ -4499,6 +4587,7 @@ pub async fn get_mini_pulled_job<'c>(
         visible_to_owner,
         NULL as permissioned_as_end_user_email,
         NULL::boolean as viewer_data_access,
+        false as \"confined!\",
         job_perms.job_token_scopes,
         job_perms.mcp_client
         FROM v2_job_queue INNER JOIN v2_job ON v2_job.id = v2_job_queue.id LEFT JOIN v2_job_status ON v2_job_status.id = v2_job_queue.id
@@ -8513,9 +8602,9 @@ async fn push_inner<'c, 'd>(
             INSERT INTO v2_job_runtime (id, ping) VALUES ($1, null)
         ),
         inserted_job_perms AS (
-            INSERT INTO job_perms (job_id, email, username, is_admin, is_operator, folders, groups, workspace_id, end_user_email, job_token_scopes, mcp_client)
-            values ($1, $32, $33, $34, $35, $36, $37, $2, $41, $47, $48)
-            ON CONFLICT (job_id) DO UPDATE SET email = EXCLUDED.email, username = EXCLUDED.username, is_admin = EXCLUDED.is_admin, is_operator = EXCLUDED.is_operator, folders = EXCLUDED.folders, groups = EXCLUDED.groups, workspace_id = EXCLUDED.workspace_id, end_user_email = EXCLUDED.end_user_email, job_token_scopes = EXCLUDED.job_token_scopes, mcp_client = EXCLUDED.mcp_client
+            INSERT INTO job_perms (job_id, email, username, is_admin, is_operator, folders, groups, workspace_id, end_user_email, job_token_scopes, mcp_client, extra_scopes)
+            values ($1, $32, $33, $34, $35, $36, $37, $2, $41, $47, $48, $50)
+            ON CONFLICT (job_id) DO UPDATE SET email = EXCLUDED.email, username = EXCLUDED.username, is_admin = EXCLUDED.is_admin, is_operator = EXCLUDED.is_operator, folders = EXCLUDED.folders, groups = EXCLUDED.groups, workspace_id = EXCLUDED.workspace_id, end_user_email = EXCLUDED.end_user_email, job_token_scopes = EXCLUDED.job_token_scopes, mcp_client = EXCLUDED.mcp_client, extra_scopes = EXCLUDED.extra_scopes
         ),
         inserted_job_token AS (
             INSERT INTO job_token (job_id, workspace_id, token_prefix)
@@ -8585,6 +8674,9 @@ async fn push_inner<'c, 'd>(
         // carries the JWT's own first characters, the same for every guest. The length check
         // spares that lookup to the `job-span-<id>` of the steps workers push.
         token_prefix.filter(|p| p.len() == windmill_common::auth::TOKEN_PREFIX_LEN),
+        // The identity's own: a job started by a job token with extra scopes, or a flow step
+        // pushed with its root's permissions, keeps the same reach.
+        job_authed.extra_scopes.as_deref() as Option<&[String]>,
     )
     .execute(&mut *tx)
     .warn_after_seconds(1)
@@ -9684,7 +9776,7 @@ pub async fn get_same_worker_job(
                     v2_job.raw_flow,
                     COALESCE(pj.runnable_path, CASE WHEN v2_job.kind = 'preview' THEN v2_job.args->>'_FLOW_PATH' END) as parent_runnable_path,
                     p.email as permissioned_as_email, p.username as permissioned_as_username, p.is_admin as permissioned_as_is_admin,
-                    p.is_operator as permissioned_as_is_operator, p.groups as permissioned_as_groups, p.folders as permissioned_as_folders, p.end_user_email as permissioned_as_end_user_email,
+                    p.is_operator as permissioned_as_is_operator, p.groups as permissioned_as_groups, p.folders as permissioned_as_folders, p.end_user_email as permissioned_as_end_user_email, p.extra_scopes as permissioned_as_extra_scopes,
                     p.viewer_data_access, p.mcp_client
                     FROM v2_job_queue
                     INNER JOIN v2_job ON v2_job.id = v2_job_queue.id

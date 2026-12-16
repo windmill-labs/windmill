@@ -25,8 +25,8 @@ use windmill_common::materialization::{
 };
 use windmill_common::worker::{to_raw_value, write_file, Connection};
 use windmill_parser_yaml::{
-    parse_dbt_descriptor, DbtDescriptor, DbtEngine, DbtTestBehavior, DBT_COMMANDS, DBT_COMMAND_ARG,
-    DBT_COMMAND_LABEL, DBT_DEFAULT_WAREHOUSE,
+    DbtDescriptor, DbtEngine, DbtTestBehavior, DBT_COMMANDS, DBT_COMMAND_ARG, DBT_COMMAND_LABEL,
+    DBT_DEFAULT_WAREHOUSE,
 };
 use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 
@@ -179,7 +179,10 @@ pub(crate) async fn handle_dbt_job(
     occupancy_metrics: &mut OccupancyMetrics,
     modules: Option<&HashMap<String, windmill_common::scripts::ScriptModule>>,
 ) -> error::Result<Box<RawValue>> {
-    let descriptor = parse_dbt_descriptor(inner_content)?;
+    let descriptor = windmill_parse_helper::dbt_descriptor_blocking(
+        &crate::common::parse_ctx(job),
+        inner_content,
+    )?;
     let locks: Option<DbtDependencyLocks> = requirements_o
         .map(|s| {
             serde_json::from_str(s)
@@ -748,7 +751,10 @@ pub(crate) async fn dbt_dep(
     token: &str,
     base_internal_url: &str,
 ) -> error::Result<String> {
-    let descriptor = parse_dbt_descriptor(content)?;
+    let descriptor = windmill_parse_helper::dbt_descriptor_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        content,
+    )?;
     // A DEPLOY writes a whole node set of its own, `raw_code` included, so it
     // has to reclaim as well: hung off runs alone, a project redeployed on every
     // push by CI and run nightly kept one full graph per push until the next

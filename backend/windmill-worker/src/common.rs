@@ -360,6 +360,7 @@ pub async fn transform_json<'a>(
     if !has_match {
         return Ok(None);
     }
+    let budget = InterpolationBudget::new();
     let mut r = HashMap::new();
     for (k, v) in vs {
         let inner_vs = v.get();
@@ -368,7 +369,7 @@ pub async fn transform_json<'a>(
                 error::Error::internal_err(format!("Error while parsing inner arg: {e:#}"))
             })?;
             let transformed =
-                transform_json_value(&k, &client, workspace, value, job, db, 0).await?;
+                transform_json_value(&k, &client, workspace, value, job, db, 0, &budget).await?;
             let as_raw = serde_json::from_value(transformed).map_err(|e| {
                 error::Error::internal_err(format!("Error while parsing inner arg: {e:#}"))
             })?;
@@ -388,6 +389,7 @@ pub async fn transform_json_as_values<'a>(
     db: &Connection,
 ) -> error::Result<HashMap<String, serde_json::Value>> {
     let mut r: HashMap<String, serde_json::Value> = HashMap::new();
+    let budget = InterpolationBudget::new();
     for (k, v) in vs {
         let inner_vs = v.get();
         if arg_needs_interpolation(inner_vs) {
@@ -395,7 +397,7 @@ pub async fn transform_json_as_values<'a>(
                 error::Error::internal_err(format!("Error while parsing inner arg: {e:#}"))
             })?;
             let transformed =
-                transform_json_value(&k, &client, workspace, value, job, db, 0).await?;
+                transform_json_value(&k, &client, workspace, value, job, db, 0, &budget).await?;
             let as_raw = serde_json::from_value(transformed).map_err(|e| {
                 error::Error::internal_err(format!("Error while parsing inner arg: {e:#}"))
             })?;
@@ -428,12 +430,11 @@ pub fn parse_npm_config(s: &str) -> (String, Option<String>) {
     return (url, token_opt);
 }
 
-// Defense-in-depth bound on worker-side interpolation recursion. `$res:`
-// resolution is delegated to the API (which enforces its own
-// MAX_RESOURCE_INTERPOLATION_DEPTH), so this only bounds nested
-// object/array structure here, but a finite cap guards against pathological
-// inputs regardless of the API-side guard.
-const MAX_INTERPOLATION_DEPTH: u8 = 50;
+// `$res:` resolution is delegated to the API, which counts against the same
+// limits within each resource; here they bound nested structure and the job's arguments.
+use windmill_common::workspaces::{
+    InterpolationBudget, MAX_RESOURCE_INTERPOLATION_DEPTH as MAX_INTERPOLATION_DEPTH,
+};
 
 #[async_recursion]
 pub async fn transform_json_value(
@@ -444,6 +445,7 @@ pub async fn transform_json_value(
     job: &MiniPulledJob,
     conn: &Connection,
     depth: u8,
+    budget: &InterpolationBudget,
 ) -> error::Result<Value> {
     if depth >= MAX_INTERPOLATION_DEPTH {
         return Err(Error::internal_err(format!(
@@ -453,19 +455,20 @@ pub async fn transform_json_value(
     match v {
         Value::String(y) if y.starts_with("$var:") => {
             let path = y.strip_prefix("$var:").unwrap();
-            client
-                .get_variable_value(path)
-                .await
-                .map(|x| json!(x))
-                .map_err(|e| {
-                    Error::NotFound(format!("Variable {path} not found for `{name}`: {e:#}"))
-                })
-        }
-        Value::String(y) if y.starts_with("$jsonvar:") => {
-            let path = y.strip_prefix("$jsonvar:").unwrap();
+            budget.lookup()?;
             let v = client.get_variable_value(path).await.map_err(|e| {
                 Error::NotFound(format!("Variable {path} not found for `{name}`: {e:#}"))
             })?;
+            budget.charge_variable(path, v.len())?;
+            Ok(json!(v))
+        }
+        Value::String(y) if y.starts_with("$jsonvar:") => {
+            let path = y.strip_prefix("$jsonvar:").unwrap();
+            budget.lookup()?;
+            let v = client.get_variable_value(path).await.map_err(|e| {
+                Error::NotFound(format!("Variable {path} not found for `{name}`: {e:#}"))
+            })?;
+            budget.charge_variable(path, v.len())?;
             serde_json::from_str::<serde_json::Value>(&v).map_err(|e| {
                 Error::internal_err(format!("Failed to parse $jsonvar value as JSON: {e}"))
             })
@@ -478,7 +481,11 @@ pub async fn transform_json_value(
                     "Argument `{name}` is an invalid resource path: {path}",
                 )));
             }
-            client
+            budget.lookup()?;
+            if let Some(v) = budget.cached(path)? {
+                return Ok(v);
+            }
+            let v = client
                 .get_resource_value_interpolated::<serde_json::Value>(
                     path,
                     Some(job.id.to_string()),
@@ -486,7 +493,9 @@ pub async fn transform_json_value(
                 .await
                 .map_err(|e| {
                     Error::NotFound(format!("Resource {path} not found for `{name}`: {e:#}"))
-                })
+                })?;
+            budget.remember(path, &v);
+            Ok(v)
         }
         Value::String(y) if y.starts_with("$encrypted:") => {
             match conn {
@@ -547,8 +556,17 @@ pub async fn transform_json_value(
         Value::Array(mut arr) if depth <= 2 && arr.len() <= 1000 => {
             for i in 0..arr.len() {
                 let val = std::mem::take(&mut arr[i]);
-                arr[i] = transform_json_value(name, client, workspace, val, job, conn, depth + 1)
-                    .await?;
+                arr[i] = transform_json_value(
+                    name,
+                    client,
+                    workspace,
+                    val,
+                    job,
+                    conn,
+                    depth + 1,
+                    budget,
+                )
+                .await?;
             }
             Ok(Value::Array(arr))
         }
@@ -565,7 +583,8 @@ pub async fn transform_json_value(
             for (a, b) in m.clone().into_iter() {
                 m.insert(
                     a.clone(),
-                    transform_json_value(&a, client, workspace, b, job, conn, depth + 1).await?,
+                    transform_json_value(&a, client, workspace, b, job, conn, depth + 1, budget)
+                        .await?,
                 );
             }
             Ok(Value::Object(m))
@@ -843,7 +862,15 @@ async fn get_job_variables(
         });
     }
 
-    Ok(build_envs_map(variables).await)
+    let mut envs = build_envs_map(variables).await;
+    if windmill_common::git_sync_oss::is_git_sync_job(&job.kind, job.runnable_path.as_deref()) {
+        // `run_language_executor` sets the job's own user-level file.
+        envs.remove("GIT_CONFIG_GLOBAL");
+        envs.extend(windmill_common::git_sync_oss::git_sync_job_git_env(
+            job.runnable_path.as_deref(),
+        ));
+    }
+    Ok(envs)
 }
 
 #[cfg(feature = "private")]
@@ -2468,7 +2495,11 @@ pub async fn cached_result_path(
         job.cache_ignore_s3_path.unwrap_or(false),
     )
     .await;
-    Ok(format!("g/results/{:064x}", hasher.finalize()))
+    Ok(format!(
+        "g/{}/{:064x}",
+        windmill_common::RESULT_CACHE_GROUP,
+        hasher.finalize()
+    ))
 }
 
 /// The checkpoint step key a workflow-as-code parent seeded for this child at push
@@ -2620,42 +2651,55 @@ impl CachedResource {
 }
 
 lazy_static! {
-    /// In-memory cache for resources.
+    /// In-memory cache of results, keyed by `memory_key`.
     static ref CACHED_RESULTS: Cache<String, Arc<CachedResource>> = Cache::new(1000);
 }
 
+/// The digest in a cached result's path does not cover the workspace, and one worker serves
+/// several workspaces.
+fn memory_key(workspace_id: &str, cached_res_path: &str) -> String {
+    format!("{workspace_id}/{cached_res_path}")
+}
+
+/// Read on the root pool, and only from a row of type `cache`: the row policies give no group
+/// access to cached results, so what a job is served never depends on who holds the group.
 pub async fn get_cached_resource_value_if_valid(
-    _db: &DB,
-    client: &AuthedClient,
-    _workspace_id: &str,
+    db: &DB,
+    workspace_id: &str,
     cached_res_path: &str,
 ) -> Option<Arc<Box<RawValue>>> {
-    let resource = match CACHED_RESULTS
-        .get_value_or_guard_async(cached_res_path)
-        .await
-    {
+    let key = memory_key(workspace_id, cached_res_path);
+    let resource = match CACHED_RESULTS.get_value_or_guard_async(&key).await {
         // check for cache expiration.
         Ok(resource) if resource.expired() => {
-            let _ = CACHED_RESULTS.remove(cached_res_path);
+            let _ = CACHED_RESULTS.remove(&key);
             return None;
         }
         // resource is in cache and not expired, return it.
         Ok(resource) => resource,
         // resource is not in cache, fetch it from the database.
-        Err(entry) => match client
-            .get_resource_value::<CachedResource>(cached_res_path)
-            .await
-            .ok()
-        {
-            None => return None,
-            // check for cache expiration.
-            Some(resource) if resource.expired() => return None,
-            Some(resource) => {
-                let resource = Arc::new(resource);
-                let _ = entry.insert(resource.clone());
-                resource
+        Err(entry) => {
+            let row = sqlx::query_scalar::<_, Json<CachedResource>>(
+                "SELECT value FROM resource
+                 WHERE workspace_id = $1 AND path = $2 AND resource_type = 'cache'",
+            )
+            .bind(workspace_id)
+            .bind(cached_res_path)
+            .fetch_optional(db)
+            .await;
+            match row {
+                Ok(Some(Json(resource))) if !resource.expired() => {
+                    let resource = Arc::new(resource);
+                    let _ = entry.insert(resource.clone());
+                    resource
+                }
+                Ok(_) => return None,
+                Err(e) => {
+                    tracing::warn!("Error reading cached result {cached_res_path}: {e:#}");
+                    return None;
+                }
             }
-        },
+        }
     };
 
     Some(resource.value.clone())
@@ -2673,11 +2717,13 @@ pub async fn save_in_cache(
     let store_cache_resource = CachedResource { expire, value: r };
     let raw_json = Json(&store_cache_resource);
 
+    // A row already at the path is made a plain cache entry again: only those are read back.
     if let Err(e) = sqlx::query!(
         "INSERT INTO resource
         (workspace_id, path, value, resource_type, created_by, edited_at)
         VALUES ($1, $2, $3, $4, $5, now()) ON CONFLICT (workspace_id, path)
-        DO UPDATE SET value = EXCLUDED.value, edited_at = now()",
+        DO UPDATE SET value = EXCLUDED.value, resource_type = EXCLUDED.resource_type,
+            extra_perms = '{}'::jsonb, edited_at = now()",
         job.workspace_id,
         &cached_path,
         raw_json as Json<&CachedResource>,
@@ -2691,7 +2737,10 @@ pub async fn save_in_cache(
     }
 
     // Cache result in-memory.
-    CACHED_RESULTS.insert(cached_path, Arc::new(store_cache_resource));
+    CACHED_RESULTS.insert(
+        memory_key(&job.workspace_id, &cached_path),
+        Arc::new(store_cache_resource),
+    );
 }
 
 pub(crate) fn deno_not_installed_error() -> Error {
@@ -3279,10 +3328,39 @@ mod tests {
             visible_to_owner: false,
             permissioned_as_end_user_email: None,
             viewer_data_access: None,
+            confined: false,
             runnable_settings_handle: None,
             job_token_scopes: None,
             mcp_client: None,
         }
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn a_cached_result_is_served_only_in_its_workspace(pool: sqlx::PgPool) {
+        sqlx::raw_sql(
+            "INSERT INTO workspace (id, name, owner) VALUES ('other', 'other', 'admin');
+             INSERT INTO resource (workspace_id, path, value, resource_type, created_by) VALUES
+               ('admins', 'g/results/a', '{\"expire\": 2000000000, \"value\": 1}', 'cache', 'admin'),
+               ('admins', 'g/results/b', '{\"expire\": 2000000000, \"value\": 2}', 'any', 'admin')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let hit = get_cached_resource_value_if_valid(&pool, "admins", "g/results/a").await;
+        assert_eq!(hit.map(|v| v.get().to_string()).as_deref(), Some("1"));
+        assert!(
+            get_cached_resource_value_if_valid(&pool, "other", "g/results/a")
+                .await
+                .is_none(),
+            "served from another workspace's entry"
+        );
+        assert!(
+            get_cached_resource_value_if_valid(&pool, "admins", "g/results/b")
+                .await
+                .is_none(),
+            "served from a resource that is not a cache entry"
+        );
     }
 
     // A cache hit returns before the job runs, so the key is all that keeps a result computed
@@ -3366,9 +3444,18 @@ mod tests {
         let arr: Vec<Value> = (0..1001).map(|i| json!(format!("$var:x/{i}"))).collect();
         let input = Value::Array(arr.clone());
 
-        let result = transform_json_value("test", &client, "test", input, &job, &conn, 0)
-            .await
-            .unwrap();
+        let result = transform_json_value(
+            "test",
+            &client,
+            "test",
+            input,
+            &job,
+            &conn,
+            0,
+            &InterpolationBudget::new(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(result, Value::Array(arr));
     }
@@ -3384,9 +3471,18 @@ mod tests {
 
         let input = json!(["hello", "world", 42, true, null, {"key": "val"}]);
 
-        let result = transform_json_value("test", &client, "test", input.clone(), &job, &conn, 0)
-            .await
-            .unwrap();
+        let result = transform_json_value(
+            "test",
+            &client,
+            "test",
+            input.clone(),
+            &job,
+            &conn,
+            0,
+            &InterpolationBudget::new(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(result, input);
     }
@@ -3402,7 +3498,17 @@ mod tests {
 
         let input = json!({"urls": ["$var:u/test/nonexistent", "plain"]});
 
-        let result = transform_json_value("test", &client, "test", input, &job, &conn, 0).await;
+        let result = transform_json_value(
+            "test",
+            &client,
+            "test",
+            input,
+            &job,
+            &conn,
+            0,
+            &InterpolationBudget::new(),
+        )
+        .await;
 
         assert!(result.is_err());
     }
@@ -3418,7 +3524,17 @@ mod tests {
 
         let input = json!(["$var:u/test/nonexistent", "plain"]);
 
-        let result = transform_json_value("test", &client, "test", input, &job, &conn, 0).await;
+        let result = transform_json_value(
+            "test",
+            &client,
+            "test",
+            input,
+            &job,
+            &conn,
+            0,
+            &InterpolationBudget::new(),
+        )
+        .await;
 
         assert!(result.is_err());
     }
@@ -3433,9 +3549,18 @@ mod tests {
         let job = test_job();
 
         let input = json!(["$WM_TOKEN", "$WM_JOB_ID"]);
-        let result = transform_json_value("test", &client, "test", input, &job, &conn, 0)
-            .await
-            .unwrap();
+        let result = transform_json_value(
+            "test",
+            &client,
+            "test",
+            input,
+            &job,
+            &conn,
+            0,
+            &InterpolationBudget::new(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(result, json!(["$WM_TOKEN", job.id.to_string()]));
     }
@@ -3692,5 +3817,13 @@ mod job_file_tests {
             .unwrap();
         assert!(read_result(job_dir, None).await.is_err());
         assert!(read_and_check_file(result.to_str().unwrap()).await.is_err());
+    }
+}
+
+/// The job a parse is for, named in the log line of a parse stopped over a limit.
+pub(crate) fn parse_ctx(job: &MiniPulledJob) -> windmill_parse_helper::ParseCtx<'_> {
+    windmill_parse_helper::ParseCtx {
+        workspace: Some(&job.workspace_id),
+        path: job.runnable_path.as_deref(),
     }
 }

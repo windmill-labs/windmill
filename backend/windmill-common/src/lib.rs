@@ -23,6 +23,7 @@ use tokio::{spawn, sync::broadcast};
 
 use ee_oss::CriticalErrorChannel;
 use error::Error;
+use pg_params::typed;
 use scripts::ScriptLang;
 use sqlx::{Acquire, Postgres};
 
@@ -80,6 +81,7 @@ pub mod folders;
 pub mod global_settings;
 pub mod guest_jwt;
 pub mod hub_resource_types;
+pub mod inbound_email;
 pub mod indexer;
 pub mod instance_config;
 pub mod instance_ip_allowlist_oss;
@@ -119,6 +121,7 @@ pub mod otel_oss;
 pub mod partition_ee;
 pub mod partition_oss;
 pub mod per_minute_counter;
+pub mod pg_params;
 #[cfg(feature = "private")]
 pub use partition_ee as partition;
 #[cfg(not(feature = "private"))]
@@ -141,6 +144,7 @@ pub mod runnable_settings;
 pub mod runnables;
 pub mod schedule;
 pub mod schema;
+pub mod slack_binding;
 pub mod scopes;
 pub mod scripts;
 pub mod secret_backend;
@@ -184,10 +188,14 @@ pub const DEFAULT_SERVICE_LOG_RETENTION_SECS: i64 = 60 * 60 * 24 * 14; // 2 week
 pub const DEFAULT_OTEL_TRACES_RETENTION_SECS: i64 = 60 * 60 * 24 * 7; // 1 week retention period for HTTP request spans
 pub const DEFAULT_AI_SHARED_ARTIFACT_RETENTION_SECS: i64 = 60 * 60 * 24 * 30;
 pub const WM_DEPLOYERS_GROUP: &str = "wm_deployers";
+/// Cached results are stored as `cache` resources under `g/<RESULT_CACHE_GROUP>/`.
+pub const RESULT_CACHE_GROUP: &str = "results";
 /// Groups Windmill defines and grants permissions to, some created lazily (`ON CONFLICT DO
-/// NOTHING`); a member who created one first would inherit those grants.
+/// NOTHING`), or whose `g/<name>/` namespace it writes into; a member who created one first would
+/// inherit those grants.
 pub const RESERVED_GROUP_NAMES: &[&str] = &[
     WM_DEPLOYERS_GROUP,
+    RESULT_CACHE_GROUP,
     "error_handler",
     "success_handler",
     "variable_expiration_handler",
@@ -197,14 +205,15 @@ pub const RESERVED_GROUP_NAMES: &[&str] = &[
 ];
 
 /// Folders Windmill creates or writes into by name (`f/slack_bot/bot_token`, the global Teams
-/// tokens, app themes, groups and custom components). Their owners can write everything Windmill
-/// keeps there, so only an admin may create one.
+/// tokens, app themes, groups and custom components, the managed ducklake maintenance schedules).
+/// Their owners can write everything Windmill keeps there, so only an admin may create one.
 pub const RESERVED_FOLDER_NAMES: &[&str] = &[
     "slack_bot",
     "teams_bot",
     "app_themes",
     "app_groups",
     "app_custom",
+    "ducklake_maintenance",
 ];
 
 /// A century. Every consumer has to survive `now - retention`, and the ceilings are much lower
@@ -563,7 +572,8 @@ lazy_static::lazy_static! {
     // the two must not share entries. See get_latest_script_hash_for_import_cached.
     pub static ref IMPORTED_SCRIPT_HASH_CACHE: Cache<(String, String), ExpiringLatestVersionId> = Cache::new(1000);
     pub static ref FLOW_VERSION_CACHE: Cache<(String, String), ExpiringLatestVersionId> = Cache::new(1000);
-    pub static ref DYNAMIC_INPUT_CACHE: Cache<String, Arc<jobs::DynamicInput>> = Cache::new(1000);
+    /// A deployed flow's dynamic-select code with the functions its schema declares.
+    pub static ref DYNAMIC_INPUT_CACHE: Cache<String, Arc<(jobs::DynamicInput, std::collections::HashSet<String>)>> = Cache::new(1000);
     pub static ref DEPLOYED_SCRIPT_INFO_CACHE: Cache<(String, i64), ScriptHashInfo<ScriptRunnableSettingsHandle>> = Cache::new(1000);
     pub static ref FLOW_INFO_CACHE: Cache<(String, i64), FlowVersionInfo> = Cache::new(1000);
 
@@ -2228,7 +2238,7 @@ pub(crate) async fn provision_extensions(
         .await
         .map_err(|e| err("Preparing", e))?;
     let foreign: Vec<String> = client
-        .query(
+        .query_typed(
             "SELECT DISTINCT pg_get_userbyid(o.owner)::text FROM (
                  SELECT relowner AS owner FROM pg_class UNION ALL
                  SELECT proowner FROM pg_proc UNION ALL
@@ -2264,7 +2274,7 @@ pub(crate) async fn provision_extensions(
     // Only a schema made here is handed over: one the database already has, `public` and
     // `pg_catalog` among them, keeps its owner.
     let existing: std::collections::BTreeSet<String> = client
-        .query("SELECT nspname::text FROM pg_namespace", &[])
+        .query_typed("SELECT nspname::text FROM pg_namespace", &[])
         .await
         .map_err(|e| err("Checking", e))?
         .iter()
@@ -2297,11 +2307,11 @@ pub(crate) async fn provision_extensions(
     let wrappers: Vec<&String> = extensions.iter().flat_map(|e| &e.wrappers).collect();
     if !wrappers.is_empty() {
         let lacking: Vec<String> = client
-            .query(
+            .query_typed(
                 "SELECT fdwname::text FROM pg_foreign_data_wrapper
                  WHERE fdwname = ANY($1)
                    AND NOT has_foreign_data_wrapper_privilege('custom_instance_user', oid, 'USAGE')",
-                &[&wrappers],
+                &[typed(&wrappers)],
             )
             .await
             .map_err(|e| err("Checking", e))?
@@ -2327,12 +2337,12 @@ pub(crate) async fn provision_extensions(
             continue;
         };
         let statement: Option<String> = client
-            .query_opt(
+            .query_typed_opt(
                 "SELECT format('COMMENT ON SCHEMA %I IS %L', $1::text, $2::text)
                  FROM pg_namespace
                  WHERE nspname = $1::text
                    AND obj_description(oid, 'pg_namespace') IS DISTINCT FROM $2::text",
-                &[&extension.schema, comment],
+                &[typed(&extension.schema), typed(comment)],
             )
             .await
             .map_err(|e| err("Checking", e))?
@@ -2971,7 +2981,11 @@ pub fn get_latest_deployed_hash_for_path<'e>(
                     let mut conn = db2.acquire().await?;
                     get_latest_deployed_script_hash(&mut *conn, script_path, w_id).await?
                 };
-                let hash = utils::not_found_if_none(latest.hash, "script", script_path)?;
+                let Some(hash) = latest.hash else {
+                    return Err(
+                        no_runnable_version_error(db.as_ref(), &db2, w_id, script_path).await,
+                    );
+                };
                 if use_cache {
                     let ttl = if latest.pending_lock {
                         LATEST_VERSION_ID_PENDING_LOCK_CACHE_TTL
@@ -3013,6 +3027,74 @@ pub fn get_latest_deployed_hash_for_path<'e>(
 
         get_script_info_for_hash(None, &db2, w_id, hash).await
     }
+}
+
+/// Why `script_path` has no version to run. A path whose newest version failed to lock, or is
+/// still waiting on its dependency job, says so: a bare not found hides the lock error, the only
+/// place a dependency job's failure (a worker that cannot install, or cannot jail the install)
+/// is recorded. The lock error is the script's own content, given only to a caller whose RLS
+/// view, `db`, shows the script. That the path exists is not hidden: a caller who cannot see a
+/// runnable version is told so too, by `get_latest_deployed_hash_for_path`.
+async fn no_runnable_version_error(
+    db: Option<&UserDbWithAuthed<'_, AuthedRef<'_>>>,
+    db2: &DB,
+    w_id: &str,
+    script_path: &str,
+) -> Error {
+    let newest = newest_lock_error(db2, w_id, script_path).await;
+    let visible_logs = match (&newest, db) {
+        (Ok(Some(Some(_))), Some(db)) => match db.acquire().await {
+            Ok(mut conn) => newest_lock_error(&mut *conn, w_id, script_path)
+                .await
+                .ok()
+                .flatten()
+                .flatten(),
+            Err(_) => None,
+        },
+        _ => None,
+    };
+    match (newest, visible_logs) {
+        (Ok(Some(Some(_))), Some(logs)) => {
+            const MAX: usize = 2000;
+            let logs = logs.trim();
+            let mut start = logs.len().saturating_sub(MAX);
+            while !logs.is_char_boundary(start) {
+                start += 1;
+            }
+            let ellipsis = if start > 0 { "...\n" } else { "" };
+            Error::NotFound(format!(
+                "script {script_path} has no deployed version: the dependency job of its latest \
+                 version failed:\n{ellipsis}{}",
+                &logs[start..]
+            ))
+        }
+        (Ok(Some(Some(_))), None) => Error::NotFound(format!(
+            "script {script_path} has no deployed version: the dependency job of its latest \
+             version failed, see the lock error on the script's page"
+        )),
+        (Ok(Some(None)), _) => Error::NotFound(format!(
+            "script {script_path} has no deployed version yet: the dependency job of its latest \
+             version has not completed"
+        )),
+        _ => Error::NotFound(format!("script not found at name {script_path}")),
+    }
+}
+
+/// The lock error of the newest version of `script_path`, `None` inside when it has none.
+async fn newest_lock_error<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
+    w_id: &str,
+    script_path: &str,
+) -> std::result::Result<Option<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT lock_error_logs FROM script
+            WHERE path = $1 AND workspace_id = $2 AND deleted = false
+            ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(script_path)
+    .bind(w_id)
+    .fetch_optional(db)
+    .await
 }
 
 pub async fn get_latest_script_hash<'e, E: sqlx::PgExecutor<'e>>(
@@ -3356,6 +3438,7 @@ mod perms_cache_item_tests {
             scopes: &scopes,
             token_prefix: &prefix,
             capabilities: None,
+            confined: false,
         };
         let cache = PermsCache::new();
         let in_cache = |w_id, path| {

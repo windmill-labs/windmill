@@ -991,7 +991,7 @@ fn format_pull_query(peek: String) -> String {
             j.timeout, j.flow_step_id, j.cache_ttl, q.cache_ignore_s3_path, q.runnable_settings_handle, j.priority, j.raw_code, j.raw_lock, j.raw_flow,
             j.script_entrypoint_override, j.preprocessed, p.job_token_scopes, COALESCE(pj.runnable_path, CASE WHEN j.kind = 'preview' THEN j.args->>'_FLOW_PATH' END) as parent_runnable_path,
             COALESCE(p.email, j.permissioned_as_email) as permissioned_as_email, p.username as permissioned_as_username, p.is_admin as permissioned_as_is_admin,
-            p.is_operator as permissioned_as_is_operator, p.groups as permissioned_as_groups, p.folders as permissioned_as_folders, p.end_user_email as permissioned_as_end_user_email,
+            p.is_operator as permissioned_as_is_operator, p.groups as permissioned_as_groups, p.folders as permissioned_as_folders, p.end_user_email as permissioned_as_end_user_email, p.extra_scopes as permissioned_as_extra_scopes,
             p.viewer_data_access, p.mcp_client
         FROM q, j
             LEFT JOIN v2_job_status f USING (id)
@@ -3025,9 +3025,16 @@ pub fn dedicated_worker_tag(workspace_id: &str, path: &str) -> String {
     let hash = <sha2::Sha256 as sha2::Digest>::digest(full_tag.as_bytes());
     let hex_hash = hex::encode(hash);
     let prefix_len = MAX_TAG_LEN - 1 - HASH_SUFFIX_LEN;
+    // Cut on a char boundary, then pad, so a hashed tag keeps the length and `#`
+    // position `is_hashed_dedicated_worker_tag` reads.
+    let cut = (0..=prefix_len)
+        .rev()
+        .find(|&i| full_tag.is_char_boundary(i))
+        .unwrap_or(0);
     format!(
-        "{}#{}",
-        &full_tag[..prefix_len],
+        "{}{}#{}",
+        &full_tag[..cut],
+        "_".repeat(prefix_len - cut),
         &hex_hash[..HASH_SUFFIX_LEN]
     )
 }
@@ -4546,6 +4553,16 @@ mod tests {
         );
         assert_eq!(tag.len(), MAX_TAG_LEN);
         assert_eq!(tag, "my_workspace:u/engineering/team/a#5bc26db79926d4f0");
+    }
+
+    #[test]
+    fn test_dedicated_worker_tag_cut_inside_a_multibyte_char() {
+        // "ws:" + 29 ASCII bytes puts byte 33 inside the two-byte 'é'.
+        let path = format!("{}é{}", "a".repeat(29), "b".repeat(30));
+        let tag = dedicated_worker_tag("ws", &path);
+        assert_eq!(tag.len(), MAX_TAG_LEN);
+        assert!(tag.starts_with(&format!("ws:{}_#", "a".repeat(29))));
+        assert!(is_hashed_dedicated_worker_tag(&tag));
     }
 
     #[test]

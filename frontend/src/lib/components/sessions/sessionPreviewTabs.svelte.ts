@@ -24,6 +24,7 @@ import {
 	s3FileUrl,
 	parseS3FileRoute,
 	barePath,
+	isOwnTabUrl,
 	type ArtifactVersionTarget,
 	type PreviewItemMode,
 	type PreviewTarget
@@ -251,7 +252,8 @@ export function hydratePreviewTabs(session: {
 	const seen = new Set<string>()
 	const tabs: SessionPreviewTab[] = []
 	for (const t of session.previewTabs ?? []) {
-		if (!t?.id || !t?.url || seen.has(t.id)) continue
+		if (!t?.id || typeof t.id !== 'string' || seen.has(t.id)) continue
+		if (!isOwnTabUrl(t.url) || (t.loc && !isOwnTabUrl(t.loc))) continue
 		seen.add(t.id)
 		// Rebuilt field-by-field so stray properties on old saved records (e.g. the
 		// retired `pinned` flag) don't survive hydration and get persisted back.

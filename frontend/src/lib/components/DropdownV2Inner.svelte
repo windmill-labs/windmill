@@ -10,14 +10,13 @@
 	import { untrack } from 'svelte'
 
 	interface Props {
-		aiId?: string
 		items?: Item[] | (() => Item[] | Promise<Item[]>)
 		meltItem: MenubarMenuElements['item']
 		builders?: ReturnType<typeof createDropdownMenu>['builders']
 		close?: (afterClose?: () => void) => void
 	}
 
-	let { aiId, items = [], meltItem, builders, close }: Props = $props()
+	let { items = [], meltItem, builders, close }: Props = $props()
 
 	function visible(result: Item[] | undefined): Item[] {
 		return (result ?? []).filter((item) => !item.hide)
@@ -51,8 +50,6 @@
 			item?.type === 'ai' && !item?.disabled && 'text-ai'
 		)}
 		item={meltItem}
-		aiId={`${aiId ? `${aiId}-${item.displayName}` : undefined}`}
-		aiDescription={item.displayName}
 	>
 		{#if item.icon}
 			<item.icon size={14} color={item.iconColor} class="shrink-0" {...item.iconProps ?? {}} />

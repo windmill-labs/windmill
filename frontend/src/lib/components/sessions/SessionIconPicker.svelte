@@ -31,7 +31,6 @@ to none.
 			<MenuItem
 				item={meltItem}
 				onClick={() => onPick(key)}
-				aiDescription={label}
 				class={twMerge(
 					'flex items-center justify-center w-7 h-7 rounded text-secondary cursor-pointer',
 					'hover:bg-surface-hover data-[highlighted]:bg-surface-hover hover:text-primary',

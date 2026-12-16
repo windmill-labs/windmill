@@ -21,6 +21,7 @@ code is `windmill_common::roles`.
 | `manage_schedules`, `manage_triggers` | bool | yes, see `docs/operator-write-rights.md` |
 | `run` | bool | yes, see [Runs](#runs) |
 | `fork` | bool | yes, at both fork routes; unset by every layer, it is granted exactly to an unrestricted role |
+| `fork_data` | bool | yes, at the fork routes' data table copy (`authorize_copies`); see [Forks](#forks) |
 | `visibility.*` | bool per page | no, UI only |
 
 `compose` is the former operator builder right: the composition-only checks of
@@ -114,7 +115,9 @@ runs, logs and results included, and start nothing. `gate_role_runs` sits on the
 refuses every path under `run/`, `run_wait_result/`, `run_and_stream/`, `run_inline/`, `restart/`
 and `add_batch_jobs/` (GET included, which starts runs there), so a run route added under those
 prefixes is gated for free. It lets through the dependency-lock and dynamic-select routes, which
-`code` gates, and `run/workflow_as_code`, a step of a run already started. The three script
+`code` gates, and `run/workflow_as_code`, a step of a run already started. A dynamic select of a
+deployed script or flow runs that runnable's code as the caller, so its handler checks `run`.
+The three script
 preview routes (`run/preview`, `run_inline/preview`, `run_wait_result/preview`) check `run` in
 their handlers instead, after the exemption that lets a running job's SDK send a data table query
 there, since jobs a view-only member owns still run as them. Callers that push
@@ -176,6 +179,15 @@ re-adding cannot undo a mapping that restricts.
 `fork`, like `visibility`, does not make a role restricted: withdrawing it from `developer` must not
 turn every developer into an operator for the raw `is_operator` checks. So the fork routes read it
 from the member's role (`caller_can_fork`), never through `caller_capabilities`' fast path.
+
+`fork_data` lets a fork copy a data table's rows, not only its schema. The copy is a dump made with
+Windmill's own login, so a role holding it gets every row of the data table in a workspace it may
+then write code in, whatever it could read in the parent: it is withheld from every role,
+`developer` included, until a layer sets it, and an admin always holds it (`RoleCapabilities::ADMIN`
+in the role listings). It never covers a data table under roles, whose rows stay an admin's to copy,
+since the copy would bypass the grants. It is read like `fork` (`caller_can_fork_data`) and does
+not make a role restricted. The DB manager's import (`import_pg_database`) is not a fork and keeps
+rows to admins.
 
 ## Who is restricted
 

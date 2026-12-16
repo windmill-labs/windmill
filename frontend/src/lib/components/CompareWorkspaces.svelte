@@ -7,6 +7,7 @@
 		Building,
 		CircleCheck,
 		CircleX,
+		CircleSlash,
 		DiffIcon,
 		FileJson,
 		FlaskConical,
@@ -1318,12 +1319,15 @@
 		}
 	})
 
-	function getCiTestStatus(diff: WorkspaceItemDiff): 'pass' | 'fail' | 'running' | null {
+	function getCiTestStatus(
+		diff: WorkspaceItemDiff
+	): 'pass' | 'fail' | 'running' | 'skipped' | null {
 		const key = `${diff.kind}:${diff.path}`
 		const results = ciTestResults[key]
 		if (!results || results.length === 0) return null
 		if (results.some((r) => r.status === 'failure' || r.status === 'canceled')) return 'fail'
 		if (results.some((r) => r.status === 'running' || (r.job_id && !r.status))) return 'running'
+		if (results.some((r) => r.skipped_reason)) return 'skipped'
 		if (results.every((r) => r.status === 'success')) return 'pass'
 		return null
 	}
@@ -1334,9 +1338,13 @@
 		for (const results of Object.values(ciTestResults)) {
 			for (const r of results) {
 				const existing = seen.get(r.test_script_path)
+				// A test skipped for one of the items is shown with its reason.
 				if (
 					!existing ||
-					(r.started_at && (!existing.started_at || r.started_at > existing.started_at))
+					(r.skipped_reason && !existing.skipped_reason) ||
+					(!existing.skipped_reason &&
+						r.started_at &&
+						(!existing.started_at || r.started_at > existing.started_at))
 				) {
 					seen.set(r.test_script_path, r)
 				}
@@ -1599,7 +1607,9 @@
 						<div class="flex flex-col gap-1">
 							{#each allCiTests as test (test.test_script_path)}
 								<div class="flex items-center gap-2">
-									{#if test.status === 'success'}
+									{#if test.skipped_reason}
+										<CircleSlash size={14} class="text-tertiary shrink-0" />
+									{:else if test.status === 'success'}
 										<CircleCheck size={14} class="text-green-600" />
 									{:else if test.status === 'failure' || test.status === 'canceled'}
 										<CircleX size={14} class="text-red-600" />
@@ -1618,6 +1628,9 @@
 										</a>
 									{/if}
 								</div>
+								{#if test.skipped_reason}
+									<div class="text-2xs text-tertiary pl-5">Not run: {test.skipped_reason}.</div>
+								{/if}
 							{/each}
 						</div>
 					</div>
@@ -1874,6 +1887,8 @@
 						<Badge color="yellow" size="xs"
 							><Loader2 size={10} class="mr-0.5 animate-spin" />CI</Badge
 						>
+					{:else if ciStatus === 'skipped'}
+						<Badge color="gray" size="xs"><CircleSlash size={10} class="mr-0.5" />CI not run</Badge>
 					{/if}
 					{#if !deploymentStatus[key] || deploymentStatus[key].status != 'deployed'}
 						<div class="flex items-center gap-2">

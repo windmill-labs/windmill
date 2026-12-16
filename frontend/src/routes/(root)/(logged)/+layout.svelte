@@ -9,6 +9,7 @@
 
 <script lang="ts">
 	import { BROWSER } from 'esm-env'
+	import '$lib/deployWarnings'
 	import { isWorkspaceId } from '$lib/utils/workspaceId'
 	import { isMac, type Item } from '$lib/utils'
 	import { pageManifest } from '$lib/components/apps/installAsApp.svelte'
@@ -1363,8 +1364,6 @@ links its own, which installs that app alone. -->
 		icon={Play}
 		disabled={!$roleCapabilities.visibility.runs}
 		isCollapsed={collapsed}
-		aiId="sidebar-menu-link-runs"
-		aiDescription="Button to navigate to runs"
 		onclick={(e) => {
 			if (isNewTabClick(e)) return
 			setTimeout(() => {
@@ -1470,8 +1469,6 @@ links its own, which installs that app alone. -->
 					hoverIcon={House}
 					hoverLabel="Home"
 					isCollapsed={collapsed}
-					aiId="sidebar-menu-link-home"
-					aiDescription="Button to navigate to home which contains all the user's scripts, flows and apps"
 				/>
 			</div>
 		</div>

@@ -86,37 +86,6 @@ import { mcpUnavailableMessage } from './global/mcpUnavailable'
 import { isAgentStream } from '../../aiAgentResult'
 import { hubPicksIn, sentAllowed, type HubPicks } from '$lib/hubPicks'
 
-// Prettify function for code arguments - extracts and formats code from JSON
-function prettifyCodeArguments(content: string): string {
-	let codeContent = content
-
-	// If it's a JSON string, try to extract the code property
-	if (typeof content === 'string' && content.trim().startsWith('{')) {
-		try {
-			const parsed = JSON.parse(content)
-			if (parsed.code) {
-				codeContent = parsed.code
-			}
-		} catch {
-			// If JSON is incomplete during streaming, try to extract manually
-			// Remove leading { "code": " or {"code":"
-			codeContent = content.replace(/^\{\s*"code"\s*:\s*"/, '')
-			// Remove trailing } if it exists
-			codeContent = codeContent.replace(/"\s*}\s*$/, '')
-		}
-	}
-
-	// Convert escaped newlines to actual newlines
-	codeContent = codeContent.replace(/\\n/g, '\n')
-
-	// Convert other common escape sequences
-	codeContent = codeContent.replace(/\\t/g, '\t')
-	codeContent = codeContent.replace(/\\"/g, '"')
-	codeContent = codeContent.replace(/\\\\/g, '\\')
-
-	return codeContent
-}
-
 function decodeEscapedToolString(content: string): string {
 	return content
 		.replace(/\\n/g, '\n')
@@ -271,7 +240,6 @@ function prettifyModuleValue(content: string): string {
 
 // Map of tool names to their prettify functions
 export const TOOL_PRETTIFY_MAP: Record<string, (content: string) => string> = {
-	edit_code: prettifyCodeArguments,
 	set_module_code: prettifySetModuleCode,
 	patch_flow_json: prettifyPatchFlowJson,
 	patch_file: prettifyPatchFile,
@@ -474,6 +442,8 @@ type BaseDisplayMessage = {
 export type UserDisplayMessage = BaseDisplayMessage & {
 	role: 'user'
 	index: number // Used to match index with actual chat messages
+	/** The operating workspace the message was sent from, whose AI provider received it. */
+	workspace?: string
 	error?: boolean
 	/** What the provider answered when this turn failed, shown under the message. */
 	errorDetail?: ProviderErrorSummary
@@ -490,6 +460,8 @@ export type UserDisplayMessage = BaseDisplayMessage & {
 	// The client authored this turn itself (background-job auto-resume), not the
 	// user — ArrowUp recall must skip it.
 	synthetic?: boolean
+	// Restored from a session backup: naming a host here does not allow reaching it.
+	fromBackup?: boolean
 	// The scope the turn was sent in, `null` for the whole workspace; absent outside sessions.
 	workingIn?: string[] | null
 }
@@ -810,7 +782,18 @@ export type ToolDisplayMessage = {
 	/** The user declined: the reject button, a Stop, or a posture switch. Set only there, so
 	 * a decision is distinguishable from every other way a call errors. */
 	declinedByUser?: boolean
+	/** The `OutboundTarget` key this call was allowed to reach after asking. */
+	allowedTarget?: string
+	/** Every key the answer covered: the card also names what the turn's later calls reach. */
+	allowedTargets?: string[]
+	/** The `OutboundTarget` keys this call's card asks about, so the card can offer to allow
+	 * them for the whole workspace. */
+	askedTargets?: string[]
 }
+
+/** An outside party a call reaches at the model's choice. `key` identifies it across calls;
+ * `mention` is how the user would write it, so one they named themselves is not asked for. */
+export type OutboundTarget = { key: string; label: string; mention: string }
 
 export type AssistantDisplayMessage = BaseDisplayMessage & {
 	role: 'assistant'
@@ -990,21 +973,21 @@ async function callTool<T>({
 }): Promise<string> {
 	const tool = tools.find((t) => t.def.function.name === functionName)
 	if (!tool) {
-		// The pipeline tools exist only while a pipeline editor is mounted, and change_mode
-		// cannot mount one, so the generic hint would send the model probing.
+		// The pipeline tools exist only while a pipeline editor is mounted, so the generic
+		// hint would send the model probing.
 		if (/_pipeline_node$|^get_pipeline_graph$/.test(functionName)) {
 			throw new Error(
 				`${functionName} is not available yet: no pipeline editor is open for this chat. Call open_preview(kind="pipeline", path="<folder>") first and wait for its result; once it reports the editor open, the pipeline tools are callable. Do not fall back to write_script.`
 			)
 		}
 		// The MCP tools exist only in global mode and only while the user has a server
-		// turned on, a per-browser setting change_mode cannot reach.
+		// turned on, a per-browser setting the model cannot reach.
 		if (/^(search_mcp_tools|call_mcp_(read|write)_tool)$/.test(functionName)) {
 			const server = typeof args?.server === 'string' ? args.server : undefined
 			throw new Error(await mcpUnavailableMessage(workspace, server))
 		}
 		throw new Error(
-			`Unknown tool call: ${functionName}. Probably not in the correct mode, use the change_mode tool to switch to the correct mode.`
+			`Unknown tool call: ${functionName}. It is not available in this chat.`
 		)
 	}
 	const result = await tool.fn({ args, workspace, helpers, toolCallbacks, toolId })
@@ -1095,10 +1078,44 @@ type ToolCallStatus =
 	| 'held_for_instructions'
 
 /** Re-reads the chat loop's current tools and helpers. A call earlier in the same
- * response can register tools (open_preview mounting the pipeline editor, change_mode),
+ * response can register tools (open_preview mounting the pipeline editor),
  * so a later call in that batch must resolve against the live set, not the snapshot the
  * response was requested with. */
 export type LiveToolSet = () => { tools: Tool<any>[]; helpers: any }
+
+/** `first`, then the distinct outside parties the turn's later calls reach that are not
+ * allowed yet. A later call whose arguments do not parse names nothing. */
+function turnTargets<T>(
+	first: OutboundTarget,
+	current: ChatCompletionMessageFunctionToolCall,
+	turnCalls: readonly ChatCompletionMessageFunctionToolCall[],
+	tools: Tool<T>[],
+	toolCallbacks: ToolCallbacks
+): OutboundTarget[] {
+	const found = new Map([[first.key, first]])
+	const start = turnCalls.findIndex((c) => c.id === current.id)
+	for (const call of start < 0 ? [] : turnCalls.slice(start + 1)) {
+		const later = tools.find((t) => t.def.function.name === call.function.name)
+		if (!later?.outboundTarget) continue
+		let laterArgs: unknown
+		try {
+			laterArgs = JSON.parse(call.function.arguments || '{}')
+		} catch {
+			continue
+		}
+		const t = later.outboundTarget(laterArgs)
+		if (t && !found.has(t.key) && toolCallbacks.outboundTargetAllowed?.(t) !== true) {
+			found.set(t.key, t)
+		}
+	}
+	return [...found.values()]
+}
+
+function joinLabels(labels: string[]): string {
+	return labels.length <= 1
+		? (labels[0] ?? '')
+		: `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`
+}
 
 export async function processToolCall<T>({
 	tools: snapshotTools,
@@ -1107,10 +1124,14 @@ export async function processToolCall<T>({
 	toolCallbacks,
 	workspace,
 	messages = [],
-	live
+	live,
+	turnCalls = []
 }: {
 	tools: Tool<T>[]
 	toolCall: ChatCompletionMessageFunctionToolCall
+	/** Every call of this model turn, run in order: the first card to ask for an outside party
+	 * also names those the later calls reach, so one answer covers the turn. */
+	turnCalls?: readonly ChatCompletionMessageFunctionToolCall[]
 	helpers: T
 	live?: LiveToolSet
 	toolCallbacks: ToolCallbacks
@@ -1310,20 +1331,39 @@ export async function processToolCall<T>({
 			if (postDecisionBlock) return postDecisionBlock
 		}
 
-		const requiresConfirmation = tool?.requiresConfirmation === true
+		// Fails closed: a host that cannot say what the user allowed asks every time.
+		const target = tool?.outboundTarget?.(args)
+		const asksForTarget = !!target && toolCallbacks.outboundTargetAllowed?.(target) !== true
+		const askedTargets =
+			asksForTarget && target ? turnTargets(target, toolCall, turnCalls, tools, toolCallbacks) : []
+		const requiresConfirmation =
+			asksForTarget ||
+			(typeof tool?.requiresConfirmation === 'function'
+				? tool.requiresConfirmation({ args, toolCallbacks })
+				: tool?.requiresConfirmation === true)
+		const everyPosture =
+			typeof tool?.confirmsInEveryPosture === 'function'
+				? tool.confirmsInEveryPosture(args)
+				: tool?.confirmsInEveryPosture === true
 		// By name: skipping the wait is itself an answer on the user's behalf, and one tool
 		// must not be answered for.
 		const autoAcceptConfirmation =
 			requiresConfirmation &&
+			!everyPosture &&
 			toolCallbacks.shouldAutoAcceptToolConfirmations?.(toolCall.function.name) === true
 		const needsConfirmation = requiresConfirmation && !autoAcceptConfirmation
 
 		const confirmationContent =
-			typeof tool?.confirmationMessage === 'function'
-				? tool.confirmationMessage(args)
-				: tool?.confirmationMessage
-		const confirmAction =
-			typeof tool?.confirmAction === 'function' ? tool.confirmAction(args) : tool?.confirmAction
+			asksForTarget && target
+				? `Allow reaching ${joinLabels(askedTargets.map((t) => t.label))} in this chat`
+				: typeof tool?.confirmationMessage === 'function'
+					? tool.confirmationMessage(args)
+					: tool?.confirmationMessage
+		const confirmAction = asksForTarget
+			? 'confirm'
+			: typeof tool?.confirmAction === 'function'
+				? tool.confirmAction(args)
+				: tool?.confirmAction
 
 		// preAction fires at promotion, not stream time, so its "-ing" label covers
 		// only the execution window — queued cards keep their imperative header.
@@ -1334,6 +1374,7 @@ export async function processToolCall<T>({
 			...(requiresConfirmation
 				? { content: confirmationContent ?? 'Waiting for confirmation...', confirmAction }
 				: {}),
+			...(askedTargets.length > 0 ? { askedTargets: askedTargets.map((t) => t.key) } : {}),
 			parameters: args,
 			isLoading: true,
 			isQueued: false,
@@ -1344,8 +1385,14 @@ export async function processToolCall<T>({
 
 		// If confirmation is needed and we have the callback, wait for it
 		if (needsConfirmation && toolCallbacks.requestConfirmation) {
-			tool?.onConfirmationRequested?.({ args, toolCallbacks, toolId: toolCall.id })
-			const confirmed = await toolCallbacks.requestConfirmation(toolCall.id, toolCall.function.name)
+			if (!asksForTarget) {
+				tool?.onConfirmationRequested?.({ args, toolCallbacks, toolId: toolCall.id, helpers })
+			}
+			const confirmed = await toolCallbacks.requestConfirmation(
+				toolCall.id,
+				toolCall.function.name,
+				{ everyPosture }
+			)
 
 			if (!confirmed) {
 				logToolOutcome('declined')
@@ -1373,6 +1420,13 @@ export async function processToolCall<T>({
 			toolCallbacks.setToolStatus(toolCall.id, {
 				isLoading: true,
 				needsConfirmation: false
+			})
+		}
+		if (asksForTarget && target) {
+			// The answer, kept on the row: the chat reads its allowed targets back from them.
+			toolCallbacks.setToolStatus(toolCall.id, {
+				allowedTarget: target.key,
+				allowedTargets: askedTargets.map((t) => t.key)
 			})
 		}
 
@@ -1524,7 +1578,15 @@ export interface Tool<T> {
 	 * that is admissible in general but not on every target. Consulted only once `planModeSafe`
 	 * is true. */
 	refuseInPlanMode?: (p: { args: any; helpers: T }) => ToolRejection | undefined
-	requiresConfirmation?: boolean
+	/** A function decides per call, e.g. from what the chat itself started. */
+	requiresConfirmation?: boolean | ((p: { args: any; toolCallbacks: ToolCallbacks }) => boolean)
+	/** The card waits for the user in every posture, auto-accept included: what the call
+	 * changes outlasts the chat. A function decides per call. */
+	confirmsInEveryPosture?: boolean | ((args: any) => boolean)
+	/** The outside party the call reaches, when the model chose it (a web host, an MCP server).
+	 * One the user neither named nor allowed in this chat is asked for once, in a card the
+	 * auto-accept posture answers as it answers the others. */
+	outboundTarget?: (args: any) => OutboundTarget | undefined
 	/** The tool's own argument form is its confirmation, and the bypass posture answers that
 	 * form — so no card is waited on, yet a decision is still being made for the user. The
 	 * list of what the posture bypasses is built from both this and `requiresConfirmation`. */
@@ -1536,7 +1598,12 @@ export interface Tool<T> {
 	confirmAction?: ToolConfirmAction | ((args: any) => ToolConfirmAction)
 	/** Only when a card gates the call, so `fn` must not rely on it. Not awaited, so it may
 	 * not throw, and must be safe for a call the user then declines. */
-	onConfirmationRequested?: (p: { args: any; toolCallbacks: ToolCallbacks; toolId: string }) => void
+	onConfirmationRequested?: (p: {
+		args: any
+		toolCallbacks: ToolCallbacks
+		toolId: string
+		helpers: T
+	}) => void
 	/** Model-facing result returned when the user rejects the confirmation; defaults
 	 * to a generic cancellation. */
 	cancellationMessage?: string
@@ -1683,8 +1750,17 @@ export interface ToolCallbacks {
 	/** Fired when the model starts reasoning — drives a "Thinking" indicator even when
 	 * no summary text is returned (e.g. OpenAI reasoning models). */
 	onReasoningStart?: () => void
-	requestConfirmation?: (toolId: string, toolName?: string) => Promise<boolean>
+	/** `everyPosture`: wait for the user even while confirmations are auto-accepted. */
+	requestConfirmation?: (
+		toolId: string,
+		toolName?: string,
+		opts?: { everyPosture?: boolean }
+	) => Promise<boolean>
 	shouldAutoAcceptToolConfirmations?: (toolName?: string) => boolean
+	/** Whether the user named or allowed this target earlier in the chat. */
+	outboundTargetAllowed?: (target: OutboundTarget) => boolean
+	/** Whether this chat started the job. */
+	startedJob?: (jobId: string) => boolean
 	/** The session's scope. Wired by session chats only. */
 	workingScope?: {
 		scope: () => WorkingScope | undefined

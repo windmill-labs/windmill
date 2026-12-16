@@ -386,7 +386,6 @@ async function generateAndApplySessionSummary(sessionId: string, manager: AIChat
 
 function createRuntime(session: Session): SessionRuntime {
 	const manager = new AIChatManager()
-	manager.disabledModes = { navigator: true }
 	// Sessions always operate in GLOBAL mode (workspace-item tools across
 	// the session's workspace). The page-level gate already requires the
 	// global-AI flag, so this is always available here. Mode is locked
@@ -867,6 +866,11 @@ function createRuntime(session: Session): SessionRuntime {
 	let activeDomOwner: unknown = undefined
 	let appRunsProvider: RawAppRunsProvider | undefined = undefined
 	let screenshotRequester: RawAppScreenshotRequester | undefined = undefined
+
+	// Before the first send: until it resolves the session offers only read-only tools.
+	void manager
+		.refreshSessionAccess()
+		.catch((e) => console.error('Failed to resolve session access', e))
 
 	return {
 		sessionId: session.id,
@@ -1484,7 +1488,7 @@ setOpenPreviewHandler(async ({ sessionId: callerSessionId, kind, path, mode }) =
 		const view = mode === 'view'
 		const result = getOrCreateRuntime(session).previewTabs.open(
 			view
-				? { type: 'page', href: `/agents/get/${path}`, label: path }
+				? { type: 'page', href: itemRoute('/agents/get', path), label: path }
 				: { type: 'pageitem', ref: { kind: 'resource', path } }
 		)
 		const side = view ? 'deployed page' : 'editor'

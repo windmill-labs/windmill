@@ -18,10 +18,12 @@ reports the following, separately for the idle, push and worker phases:
 - with `PERF_SQL=1`, instead of allocations: every SQL statement, how many times it runs per job,
   and its database time per job
 
-Workloads: a deployed bash script, a deployed Bun script, a deployed 3-step identity flow and a
-deployed 3-step bash flow. To profile another path, add a workload with the same shape: create
-the script or flow with SQL, then call `profile_workload`. Typical additions are a Python
-script, a script with many args, a flow with a branch or a loop, or a job with a large result.
+Workloads: a deployed bash script, a deployed Bun script, a deployed 3-step identity flow, a
+deployed 3-step bash flow and a deployed flow with a 20-iteration parallel loop. Flows are
+inserted with their lite version row, as a deployed flow's dependency job writes it. To profile
+another path, add a workload with the same shape: create the script or flow with SQL, then call
+`profile_workload`. Typical additions are a Python script, a script with many args, a flow with a
+branch, or a job with a large result.
 
 ```bash
 cd backend && source ../.env.local          # DATABASE_URL: sqlx::test creates its DBs from it

@@ -839,7 +839,10 @@ JsonNode ${windmillPathToCamelCaseName(path)} = JsonNode.Parse(await client.GetS
 		documentationLink="https://www.windmill.dev/docs/core_concepts/resources_and_types"
 		itemName="Resource Type"
 		extraField="name"
-		loadItems={async () => await ResourceService.listResourceType({ workspace: ws ?? 'NO_W' })}
+		loadItems={async () =>
+			(await ResourceService.listResourceType({ workspace: ws ?? 'NO_W' })).sort(
+				(a, b) => Number(!!a.deprecated) - Number(!!b.deprecated)
+			)}
 	/>
 {/if}
 <ResourceEditorDrawer
@@ -1040,8 +1043,6 @@ JsonNode ${windmillPathToCamelCaseName(path)} = JsonNode.Parse(await client.GetS
 			{:else}
 				{#if showContextVarPicker && customUi?.contextVar != false}
 					<Button
-						aiId="editor-bar-add-context-variable"
-						aiDescription="Add context variable"
 						title="Add context variable"
 						variant="subtle"
 						on:click={contextualVariablePicker.openDrawer}
@@ -1053,8 +1054,6 @@ JsonNode ${windmillPathToCamelCaseName(path)} = JsonNode.Parse(await client.GetS
 				{/if}
 				{#if showVarPicker && customUi?.variable != false}
 					<Button
-						aiId="editor-bar-add-variable"
-						aiDescription="Add variable"
 						title="Add variable"
 						variant="subtle"
 						on:click={() => variablePicker?.openDrawer()}
@@ -1068,8 +1067,6 @@ JsonNode ${windmillPathToCamelCaseName(path)} = JsonNode.Parse(await client.GetS
 
 				{#if showS3Picker && customUi?.s3object != false}
 					<Button
-						aiId="editor-bar-add-s3-object"
-						aiDescription="Add S3 Object"
 						title="Add S3 object"
 						variant="subtle"
 						on:click={() => s3FilePicker?.open()}
@@ -1082,8 +1079,6 @@ JsonNode ${windmillPathToCamelCaseName(path)} = JsonNode.Parse(await client.GetS
 
 				{#if showResourcePicker && customUi?.resource != false}
 					<Button
-						aiId="editor-bar-add-resource"
-						aiDescription="Add resource"
 						title="Add resource"
 						unifiedSize="sm"
 						variant="subtle"
@@ -1101,8 +1096,6 @@ JsonNode ${windmillPathToCamelCaseName(path)} = JsonNode.Parse(await client.GetS
 						on:selected={(e) => insertDelegateToGitRepo(e.detail.resourcePath)}
 					>
 						<Button
-							aiId="editor-bar-add-git-repo"
-							aiDescription="Delegate to Git repository"
 							title="Delegate to Git repository"
 							unifiedSize="sm"
 							variant="subtle"
@@ -1117,8 +1110,6 @@ JsonNode ${windmillPathToCamelCaseName(path)} = JsonNode.Parse(await client.GetS
 
 				{#if showResourceTypePicker && customUi?.type != false}
 					<Button
-						aiId="editor-bar-add-resource-type"
-						aiDescription="Add resource type"
 						title="Add resource type"
 						variant="subtle"
 						unifiedSize="sm"
@@ -1132,8 +1123,6 @@ JsonNode ${windmillPathToCamelCaseName(path)} = JsonNode.Parse(await client.GetS
 
 				{#if showDatabasePicker && customUi?.database != false}
 					<Button
-						aiId="editor-bar-add-database"
-						aiDescription="Add database"
 						title="Add database"
 						variant="subtle"
 						on:click={() => databasePicker?.openDrawer()}
@@ -1146,8 +1135,6 @@ JsonNode ${windmillPathToCamelCaseName(path)} = JsonNode.Parse(await client.GetS
 
 				{#if showDucklakePicker && customUi?.ducklake != false}
 					<Button
-						aiId="editor-bar-use-ducklake"
-						aiDescription="Use Ducklake"
 						title="Use Ducklake"
 						variant="subtle"
 						on:click={() => ducklakePicker?.openDrawer()}
@@ -1160,8 +1147,6 @@ JsonNode ${windmillPathToCamelCaseName(path)} = JsonNode.Parse(await client.GetS
 
 				{#if showMetricsDrawer && customUi?.metrics != false}
 					<Button
-						aiId="editor-bar-metrics"
-						aiDescription="Open the measures and dimensions declared on DuckLake tables"
 						title="Metrics"
 						variant="subtle"
 						on:click={() => metricsDrawer?.open()}
@@ -1174,8 +1159,6 @@ JsonNode ${windmillPathToCamelCaseName(path)} = JsonNode.Parse(await client.GetS
 
 				{#if showDataTablePicker && customUi?.dataTable != false}
 					<Button
-						aiId="editor-bar-use-datatable"
-						aiDescription="Use DataTable"
 						title="Use DataTable"
 						variant="subtle"
 						on:click={() => dataTablePicker?.openDrawer()}
@@ -1188,8 +1171,6 @@ JsonNode ${windmillPathToCamelCaseName(path)} = JsonNode.Parse(await client.GetS
 
 				{#if customUi?.reset != false}
 					<Button
-						aiId="editor-bar-reset-content"
-						aiDescription="Reset content"
 						title="Reset Content"
 						unifiedSize="sm"
 						variant="subtle"
@@ -1205,8 +1186,6 @@ JsonNode ${windmillPathToCamelCaseName(path)} = JsonNode.Parse(await client.GetS
 			{#if customUi?.assistants != false}
 				{#if lang == 'deno' || lang == 'python3' || lang == 'go' || lang == 'bash'}
 					<Button
-						aiId="editor-bar-reload-assistants"
-						aiDescription="Reload assistants"
 						unifiedSize="sm"
 						variant="subtle"
 						on:click={() => editor?.reloadWebsocket()}

@@ -1,11 +1,8 @@
 <script lang="ts">
 	import { type AnyMeltElement } from '@melt-ui/svelte'
 	import { conditionalMelt } from '$lib/utils'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 
 	interface Props {
-		aiId?: string | undefined
-		aiDescription?: string | undefined
 		meltElement?: AnyMeltElement | undefined
 		type?: 'button' | 'submit' | 'reset' | null | undefined
 		title?: string
@@ -16,8 +13,6 @@
 	}
 
 	let {
-		aiId = undefined,
-		aiDescription = undefined,
 		meltElement = undefined,
 		type = undefined,
 		title = '',
@@ -26,20 +21,10 @@
 		children,
 		onClick
 	}: Props = $props()
-
-	let buttonRef: HTMLButtonElement | undefined = $state(undefined)
 </script>
 
 <button
-	bind:this={buttonRef}
 	use:conditionalMelt={meltElement}
-	use:triggerableByAI={{
-		id: aiId,
-		description: aiDescription,
-		callback: () => {
-			buttonRef?.click()
-		}
-	}}
 	class={className}
 	{type}
 	{title}

@@ -53,6 +53,7 @@ async fn wm_token(db: &Pool<Postgres>, email: &str, is_admin: bool) -> String {
         token_prefix: None,
         mcp_client: None,
         capabilities: Some(windmill_common::roles::RoleCapabilities::FULL),
+        extra_scopes: None,
     };
     create_jwt_token(
         authed,
@@ -1057,7 +1058,7 @@ async fn test_wm_token_cannot_destroy_its_on_behalf_account(
     Ok(())
 }
 
-/// `load_workspace_authed` grants an admin claim in a workspace the caller may have
+/// `workspace_authed_if_member` grants an admin claim in a workspace the caller may have
 /// no relationship with, and carries `job_id` into the result — so deriving it from
 /// the on-behalf email would hand a WM_TOKEN admin over every workspace on the
 /// instance, and with it the cross-workspace diff (GHSA-hfh4-cx4h-3fcr).
@@ -1232,6 +1233,7 @@ async fn test_privilege_gates_reject_a_job_token_directly(
             allowed_ips: None,
             admin_withheld: false,
             super_admin_withheld: false,
+            extra_scopes: None,
         }
     }
 

@@ -3006,6 +3006,23 @@ fn worker_shared_dir(worker_dir: &str, target: &str) -> Option<String> {
     (canonical == id).then(|| format!("{worker_dir}/{canonical}/shared"))
 }
 
+/// The empty user-level git configuration file of a git sync job, created in its job
+/// directory. A device such as `/dev/null` would be replaced by the file an older script's
+/// `git config --global` writes when the job runs as root.
+async fn git_sync_job_global_config(job_dir: &str) -> error::Result<String> {
+    let path = windmill_common::git_sync_oss::git_sync_job_global_config(job_dir);
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(&path).await.map_err(|e| {
+        Error::internal_err(format!(
+            "Could not create the git configuration file {path}: {e}"
+        ))
+    })?;
+    Ok(path)
+}
+
 pub async fn create_job_dir(worker_directory: &str, job_id: impl Display) -> String {
     let job_dir_path = format!("{}/{}", worker_directory, job_id);
 
@@ -5222,7 +5239,99 @@ impl Drop for RunningJobMasks {
     }
 }
 
+/// Message of a caught panic payload.
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_string())
+}
+
+/// Runs one job. A panic while handling it is returned as the job's error, so the caller
+/// fails that job and the worker task keeps pulling: a panic escaping a worker task ends the
+/// whole process, and the job would then be restarted as a zombie and panic again.
 pub async fn handle_queued_job(
+    job: Arc<MiniPulledJob>,
+    raw_code: Option<String>,
+    raw_lock: Option<String>,
+    raw_flow: Option<Json<Box<RawValue>>>,
+    parent_runnable_path: Option<String>,
+    conn: &Connection,
+    client: &AuthedClient,
+    hostname: &str,
+    worker_name: &str,
+    worker_dir: &str,
+    job_dir: &str,
+    same_worker_tx: Option<SameWorkerSender>,
+    base_internal_url: &str,
+    job_completed_tx: JobCompletedSender,
+    occupancy_metrics: &mut OccupancyMetrics,
+    killpill_rx: &mut tokio::sync::broadcast::Receiver<()>,
+    precomputed_agent_info: Option<PrecomputedAgentInfo>,
+    flow_runners: Option<Arc<FlowRunners>>,
+    #[cfg(feature = "benchmark")] bench: &mut BenchmarkIter,
+) -> windmill_common::error::Result<JobOutcome> {
+    let job_id = job.id;
+    let fut = Box::pin(handle_queued_job_inner(
+        job,
+        raw_code,
+        raw_lock,
+        raw_flow,
+        parent_runnable_path,
+        conn,
+        client,
+        hostname,
+        worker_name,
+        worker_dir,
+        job_dir,
+        same_worker_tx,
+        base_internal_url,
+        job_completed_tx,
+        occupancy_metrics,
+        killpill_rx,
+        precomputed_agent_info,
+        flow_runners,
+        #[cfg(feature = "benchmark")]
+        bench,
+    ));
+    catch_job_panic(job_id, fut).await
+}
+
+async fn catch_job_panic<T>(
+    job_id: Uuid,
+    fut: impl std::future::Future<Output = windmill_common::error::Result<T>>,
+) -> windmill_common::error::Result<T> {
+    use futures::FutureExt;
+    match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+        Ok(result) => result,
+        Err(payload) => {
+            let msg = panic_message(payload.as_ref());
+            tracing::error!(job_id = %job_id, "worker panicked while handling job {job_id}: {msg}");
+            Err(Error::InternalErr(format!(
+                "The worker hit an internal error while handling this job: {msg}"
+            )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod job_panic_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panicking_job_is_its_own_error() {
+        let id = Uuid::new_v4();
+        let failed = catch_job_panic::<()>(id, async { panic!("index out of range") }).await;
+        match failed {
+            Err(Error::InternalErr(msg)) => assert!(msg.contains("index out of range"), "{msg}"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(catch_job_panic(id, async { Ok(7) }).await.unwrap(), 7);
+    }
+}
+
+async fn handle_queued_job_inner(
     job: Arc<MiniPulledJob>,
     raw_code: Option<String>,
     raw_lock: Option<String>,
@@ -5378,14 +5487,10 @@ pub async fn handle_queued_job(
 
     if let Some(db) = conn.as_sql() {
         if let Some(cached_res_path) = cached_res_path.as_ref() {
-            let cached_result_maybe = get_cached_resource_value_if_valid(
-                db,
-                &client,
-                &job.workspace_id,
-                &cached_res_path,
-            )
-            .warn_after_seconds(5)
-            .await;
+            let cached_result_maybe =
+                get_cached_resource_value_if_valid(db, &job.workspace_id, &cached_res_path)
+                    .warn_after_seconds(5)
+                    .await;
             if let Some(result) = cached_result_maybe {
                 {
                     let logs = "Job skipped because args & path found in cache and not expired"
@@ -5453,6 +5558,7 @@ pub async fn handle_queued_job(
                 // A freshly pulled flow job is being executed by a live worker; the prior
                 // step (if any) completed normally.
                 StepFailureKind::Normal,
+                None,
             ))
             .warn_after_seconds(10)
             .await?;
@@ -5976,6 +6082,58 @@ async fn try_validate_schema(
     Ok(())
 }
 
+const MAX_PARTITION_VALUE_LEN_ENV: &str = "PARTITION_MAX_VALUE_BYTES";
+
+lazy_static::lazy_static! {
+    /// The default fits an object key (1024 bytes), the longest value a dynamic key
+    /// commonly carries.
+    static ref MAX_PARTITION_VALUE_LEN: usize = std::env::var(MAX_PARTITION_VALUE_LEN_ENV)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1024);
+}
+
+/// A partition value names a slice in SQL, storage paths and run records: bounded,
+/// and a single line. Dynamic keys are free-form payload values (ids, timestamps),
+/// so nothing narrower is required.
+fn check_partition_value(value: &str) -> error::Result<()> {
+    let limit = *MAX_PARTITION_VALUE_LEN;
+    if value.len() > limit {
+        return Err(Error::ExecutionErr(format!(
+            "partition: the value is {} bytes, more than the {limit} allowed. The limit is set \
+             by the environment variable {MAX_PARTITION_VALUE_LEN_ENV} on workers.",
+            value.len()
+        )));
+    }
+    if let Some(c) = value.chars().find(|c| c.is_control()) {
+        return Err(Error::ExecutionErr(format!(
+            "partition: the value contains the control character {c:?}; a partition value \
+             must be a single line of text"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod partition_value_tests {
+    use super::check_partition_value;
+
+    #[test]
+    fn single_line_values_up_to_the_limit_are_accepted() {
+        for v in [
+            "2026-12-01",
+            "2026-12-01T10:00:00Z",
+            "o'brien \"x\" $$ -- /* ; é 日本 🙂",
+            "bucket/some dir/file name.parquet",
+            &"k".repeat(1024),
+        ] {
+            assert!(check_partition_value(v).is_ok(), "{v}");
+        }
+        assert!(check_partition_value(&"k".repeat(1025)).is_err());
+        assert!(check_partition_value("a\nb").is_err());
+    }
+}
+
 /// Pipeline partition resolution at execution time. The script content is
 /// already loaded for this job, so parsing the `// partitioned` annotation
 /// here is free (no extra fetch / no DB column). The concrete partition
@@ -6006,26 +6164,31 @@ async fn resolve_partition_for_job(
     // for both `in_pipeline` (→ WM_PIPELINE env, read by the wmll.ducklake SDK to
     // record state) and `partition` resolution — no second parse downstream. The
     // bool is whether the script is a `// pipeline` member.
-    if !matches!(job.kind, JobKind::Script)
-        || !(code.contains("pipeline") || code.contains("partitioned"))
-    {
+    // Other kinds only have a `partition` arg to check.
+    let is_script = matches!(job.kind, JobKind::Script);
+    if !(code.contains("partitioned") || (is_script && code.contains("pipeline"))) {
         return Ok((None, false));
     }
     let ann = windmill_parser::asset_parser::parse_pipeline_annotations(code);
-    let in_pipeline = ann.in_pipeline;
+    let in_pipeline = ann.in_pipeline && is_script;
     let Some(spec) = ann.partition else {
         return Ok((None, in_pipeline));
     };
 
     // Already resolved upstream — explicit run arg, backfill, or
     // cascade-propagated (push_subscriber injects a top-level `partition`).
-    // Run identity is immutable: use it as-is, do not re-resolve.
-    let already_set = job.args.as_ref().is_some_and(|a| {
-        a.0.get(PARTITION_ARG)
-            .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
-            .is_some_and(|s| !s.is_empty())
-    });
-    if already_set {
+    // Run identity is immutable: use it as-is, do not re-resolve. Checked for
+    // every job kind, since a preview of a partitioned script takes it as an arg.
+    let existing = job
+        .args
+        .as_ref()
+        .and_then(|a| a.0.get(PARTITION_ARG))
+        .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
+        .filter(|s| !s.is_empty());
+    if let Some(value) = &existing {
+        check_partition_value(value)?;
+    }
+    if existing.is_some() || !is_script {
         return Ok((None, in_pipeline));
     }
 
@@ -6061,6 +6224,7 @@ async fn resolve_partition_for_job(
         );
         return Ok((None, in_pipeline));
     };
+    check_partition_value(&value)?;
 
     // Persist back so dispatch_asset_triggers (which reads the producer's
     // completed v2_job.args) propagates the same value down the cascade.
@@ -6197,6 +6361,24 @@ async fn handle_code_execution_job(
         }
         JobKind::DeploymentCallback => match conn {
             Connection::Sql(db) => {
+                // Checked when queued too, but the script reads the resource itself,
+                // and it can change while the job waits.
+                if let Some(repo) = job
+                    .args
+                    .as_ref()
+                    .and_then(|a| a.get("repo_url_resource_path"))
+                    .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
+                {
+                    windmill_common::git_sync_oss::check_git_sync_repo_resource(
+                        db,
+                        &job.workspace_id,
+                        &repo,
+                        !job.runnable_path.as_deref().is_some_and(
+                            windmill_common::workspaces::git_sync_script_takes_argument_lists,
+                        ),
+                    )
+                    .await?;
+                }
                 let script_path = job
                     .runnable_path
                     .as_ref()
@@ -7245,6 +7427,12 @@ mount {{
             windmill_common::variables::get_cached_workspace_envs(conn, &job.workspace_id).await,
         );
     }
+    if windmill_common::git_sync_oss::is_git_sync_job(&job.kind, job.runnable_path.as_deref()) {
+        envs.insert(
+            "GIT_CONFIG_GLOBAL".to_string(),
+            git_sync_job_global_config(job_dir).await?,
+        );
+    }
     // Signal pipeline context to the script so the wmll.ducklake SDK helpers
     // record materialization state (the grid/backfill) and skip it otherwise.
     if in_pipeline {
@@ -7972,25 +8160,22 @@ pub async fn parse_sig_of_lang(
     language: Option<&ScriptLang>,
     main_override: Option<String>,
 ) -> Result<Option<MainArgSignature>> {
+    let ctx = windmill_parse_helper::ParseCtx::NONE;
     Ok(if let Some(lang) = language {
         match lang {
             ScriptLang::Nativets | ScriptLang::Deno | ScriptLang::Bun | ScriptLang::Bunnative => {
-                Some(windmill_parser_ts::parse_deno_signature(
-                    code,
-                    true,
-                    false,
-                    main_override,
-                )?)
+                Some(
+                    windmill_parse_helper::ts_signature(&ctx, code, true, false, main_override)
+                        .await?,
+                )
             }
             #[cfg(feature = "python")]
-            ScriptLang::Python3 => Some(windmill_parser_py::parse_python_signature(
-                code,
-                main_override,
-                false,
-            )?),
+            ScriptLang::Python3 => {
+                Some(windmill_parse_helper::py_signature(&ctx, code, main_override, false).await?)
+            }
             #[cfg(not(feature = "python"))]
             ScriptLang::Python3 => None,
-            ScriptLang::Go => Some(windmill_parser_go::parse_go_sig(code)?),
+            ScriptLang::Go => Some(windmill_parse_helper::go_signature(&ctx, code).await?),
             ScriptLang::Bash => Some(windmill_parser_bash::parse_bash_sig(code)?),
             ScriptLang::Powershell => Some(windmill_parser_bash::parse_powershell_sig(code)?),
             ScriptLang::Postgresql => Some(windmill_parser_sql::parse_pgsql_sig(code)?),
@@ -8003,36 +8188,46 @@ pub async fn parse_sig_of_lang(
             ScriptLang::OracleDB => Some(windmill_parser_sql::parse_oracledb_sig(code)?),
             #[cfg(feature = "php")]
             ScriptLang::Php => {
-                Some(crate::php_executor::parse_php_signature(code, main_override).await?)
+                Some(crate::php_executor::php_main_signature(code, main_override).await?)
             }
             #[cfg(not(feature = "php"))]
             ScriptLang::Php => None,
             #[cfg(feature = "rust")]
-            ScriptLang::Rust => Some(windmill_parser_rust::parse_rust_signature(code)?),
+            ScriptLang::Rust => Some(windmill_parse_helper::rust_signature(&ctx, code).await?),
             #[cfg(not(feature = "rust"))]
             ScriptLang::Rust => None,
-            ScriptLang::Ansible => Some(windmill_parser_yaml::parse_ansible_sig(code)?),
+            ScriptLang::Ansible => {
+                Some(windmill_parse_helper::ansible_signature(&ctx, code).await?)
+            }
             #[cfg(feature = "csharp")]
-            ScriptLang::CSharp => Some(windmill_parser_csharp::parse_csharp_signature(code)?),
+            ScriptLang::CSharp => Some(
+                windmill_parse_helper::csharp_signature(&ctx, code)
+                    .await?
+                    .main_sig,
+            ),
             #[cfg(not(feature = "csharp"))]
             ScriptLang::CSharp => None,
             #[cfg(feature = "nu")]
-            ScriptLang::Nu => Some(windmill_parser_nu::parse_nu_signature(code)?),
+            ScriptLang::Nu => Some(windmill_parse_helper::nu_signature(&ctx, code).await?),
             #[cfg(not(feature = "nu"))]
             ScriptLang::Nu => None,
             #[cfg(feature = "java")]
-            ScriptLang::Java => Some(windmill_parser_java::parse_java_signature(code)?),
+            ScriptLang::Java => Some(
+                windmill_parse_helper::java_signature(&ctx, code)
+                    .await?
+                    .main_sig,
+            ),
             #[cfg(not(feature = "java"))]
             ScriptLang::Java => None,
             #[cfg(feature = "ruby")]
-            ScriptLang::Ruby => Some(windmill_parser_ruby::parse_ruby_signature(code)?),
+            ScriptLang::Ruby => Some(windmill_parse_helper::ruby_signature(&ctx, code).await?),
             #[cfg(not(feature = "ruby"))]
             ScriptLang::Ruby => None,
             #[cfg(feature = "rlang")]
-            ScriptLang::Rlang => Some(windmill_parser_r::parse_r_signature(code)?),
+            ScriptLang::Rlang => Some(windmill_parse_helper::r_signature(&ctx, code).await?),
             #[cfg(not(feature = "rlang"))]
             ScriptLang::Rlang => None,
-            ScriptLang::Dbt => Some(windmill_parser_yaml::parse_dbt_sig(code)?),
+            ScriptLang::Dbt => Some(windmill_parse_helper::dbt_signature(&ctx, code).await?),
             // for related places search: ADD_NEW_LANG
         }
     } else {
@@ -8089,6 +8284,7 @@ pub fn init_worker_internal_server_inline_utils(
             );
             job.permissioned_as_end_user_email = params.end_user_email;
             job.viewer_data_access = Some(params.viewer_data_access);
+            job.confined = params.confined;
             Box::pin(async move {
                 let mut mem_peak: i32 = -1;
                 let mut canceled_by: Option<CanceledBy> = None;
@@ -8152,6 +8348,7 @@ pub fn init_worker_internal_server_inline_utils(
                     content_info.language,
                 );
                 job.permissioned_as_end_user_email = params.end_user_email;
+                job.confined = params.confined;
                 let mut mem_peak: i32 = -1;
                 let mut canceled_by: Option<CanceledBy> = None;
                 let mut column_order: Option<Vec<String>> = None;

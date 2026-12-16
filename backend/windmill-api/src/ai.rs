@@ -362,6 +362,7 @@ async fn resolve_provider_credentials(
                 resource.base_url =
                     Some(resolve_var(base_url, db, w_id, user_db.as_ref(), authed).await?);
             }
+            let instance_headers = resource.base_url.is_none();
             // Skip get_base_url for Bedrock - it uses SDK directly, not HTTP
             let base_url = if matches!(provider, AIProvider::AWSBedrock) {
                 String::new()
@@ -473,6 +474,7 @@ async fn resolve_provider_credentials(
                     Default::default()
                 },
                 windmill_ai_proxy: false,
+                instance_headers,
             })
         }
         AIResource::AnthropicFederated(resource) => {
@@ -515,6 +517,7 @@ async fn resolve_provider_credentials(
                 custom_headers: HashMap::new(),
                 request_overrides: Default::default(),
                 windmill_ai_proxy: false,
+                instance_headers: true,
             })
         }
         AIResource::OAuth(resource) => {
@@ -544,6 +547,7 @@ async fn resolve_provider_credentials(
                 custom_headers: HashMap::new(),
                 request_overrides: Default::default(),
                 windmill_ai_proxy: false,
+                instance_headers: true,
             })
         }
     }
@@ -581,12 +585,8 @@ async fn get_token_using_oauth(
                 err
             ))
         })?;
-    let response = response.json::<OAuthTokens>().await.map_err(|err| {
-        Error::internal_err(format!(
-            "Failed to parse access token from credentials flow: {}",
-            err
-        ))
-    })?;
+    let response: OAuthTokens =
+        windmill_ai::retry::read_json_capped(response, "credentials flow access token").await?;
     Ok(response.access_token)
 }
 
@@ -1265,6 +1265,25 @@ async fn effective_ai_config(
         }))
 }
 
+/// Whether the AI settings in effect for `w_id` use the resource at `path` for `provider`: the
+/// settings pages list models and test the connection by naming that resource.
+async fn names_configured_resource(
+    db: &DB,
+    w_id: &str,
+    provider: &AIProvider,
+    path: &str,
+) -> Result<bool> {
+    let Some((config, resource_workspace, _)) = effective_ai_config(db, w_id).await? else {
+        return Ok(false);
+    };
+    Ok(resource_workspace == w_id
+        && config
+            .providers
+            .as_ref()
+            .and_then(|providers| providers.get(provider))
+            .is_some_and(|configured| configured.resource_path == path))
+}
+
 /// Credentials for `provider` from the effective AI config, or `None` when no provider is
 /// configured at all.
 async fn configured_credentials(
@@ -1303,8 +1322,10 @@ async fn configured_credentials(
     .fetch_optional(db)
     .await?;
     let resource = parse_ai_resource(res, &resource_path)?;
-    let credentials =
-        resolve_provider_credentials(provider, db, &resource_workspace, resource, None).await?;
+    let credentials = ProviderCredentials {
+        instance_headers: true,
+        ..resolve_provider_credentials(provider, db, &resource_workspace, resource, None).await?
+    };
     AI_REQUEST_CACHE.insert(
         cache_key,
         ExpiringProviderCredentials::new(
@@ -2020,6 +2041,7 @@ async fn global_proxy(
         custom_headers: HashMap::new(),
         request_overrides: Default::default(),
         windmill_ai_proxy: false,
+        instance_headers: true,
     };
 
     let client = pinned_ai_client_for(&credentials.base_url).await?;
@@ -2076,7 +2098,7 @@ async fn global_proxy(
 
     let response = response?;
     let status_code = response.status();
-    let headers = response.headers().clone();
+    let headers = forwarded_response_headers(response.headers());
     let stream = response.bytes_stream();
     let body = if is_sse_response(&headers) {
         axum::body::Body::from_stream(inject_keepalives(
@@ -2087,6 +2109,31 @@ async fn global_proxy(
         axum::body::Body::from_stream(stream)
     };
     Ok((status_code, headers, body))
+}
+
+/// The provider response headers passed on to the caller. The response is served from the
+/// instance's origin, and the provider sits at whatever base URL the AI resource names, so
+/// only headers that describe the body or the provider's limits are passed on.
+fn forwarded_response_headers(upstream: &http::HeaderMap) -> http::HeaderMap {
+    const NAMES: &[&str] = &[
+        "content-type",
+        "content-encoding",
+        "cache-control",
+        "retry-after",
+        "retry-after-ms",
+        "x-should-retry",
+        "request-id",
+        "x-request-id",
+    ];
+    const PREFIXES: &[&str] = &["x-ratelimit-", "ratelimit-", "anthropic-ratelimit-"];
+    upstream
+        .iter()
+        .filter(|(name, _)| {
+            let name = name.as_str();
+            NAMES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
 }
 
 /// A call made with a job's token names that job, so the audit logs' job filter lists the AI
@@ -2217,14 +2264,12 @@ async fn proxy(
             let resource = parse_ai_resource(res, &resource_path)?;
             // RLS also applies to the resource's $var: references, so users can only
             // read variables they have permission to access.
-            break 'cred resolve_provider_credentials(
-                &provider,
-                &db,
-                &w_id,
-                resource,
-                Some(&authed),
-            )
-            .await?;
+            let credentials =
+                resolve_provider_credentials(&provider, &db, &w_id, resource, Some(&authed))
+                    .await?;
+            let instance_headers = credentials.instance_headers
+                || names_configured_resource(&db, &w_id, &provider, &resource_path).await?;
+            break 'cred ProviderCredentials { instance_headers, ..credentials };
         }
         if let Some((credentials, configured)) =
             configured_credentials(&db, &w_id, &provider).await?
@@ -2408,7 +2453,7 @@ async fn proxy(
 
     let response = response?;
     let status_code = response.status();
-    let headers = response.headers().clone();
+    let headers = forwarded_response_headers(response.headers());
     let is_sse = is_sse_response(&headers);
 
     // Free tier: reconcile the cost reserved up-front against what the response actually
@@ -2426,7 +2471,14 @@ async fn proxy(
                 Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
             ))
         } else {
-            let bytes = response.bytes().await.map_err(to_anyhow)?;
+            let bytes = windmill_ai::retry::read_body_capped(
+                response,
+                windmill_ai::retry::MAX_RESPONSE_BODY_BYTES,
+            )
+            .await
+            .map_err(|e| {
+                Error::internal_err(format!("Failed to read the AI provider's response: {e}"))
+            })?;
             crate::ai_free_tier_oss::record_json_usage(db.clone(), lease, &bytes);
             axum::body::Body::from(bytes)
         };
@@ -2473,7 +2525,43 @@ mod tests {
             custom_headers: HashMap::new(),
             request_overrides: Default::default(),
             windmill_ai_proxy: false,
+            instance_headers: false,
         }
+    }
+
+    #[test]
+    fn provider_response_headers_that_describe_the_body_or_limits_are_kept() {
+        let mut upstream = http::HeaderMap::new();
+        for (name, value) in [
+            ("content-type", "text/event-stream"),
+            ("content-encoding", "br"),
+            ("retry-after", "3"),
+            ("x-ratelimit-remaining-requests", "9"),
+            ("anthropic-ratelimit-tokens-remaining", "100"),
+            ("request-id", "req_1"),
+            ("set-cookie", "token=x"),
+            ("location", "https://elsewhere"),
+            ("clear-site-data", "\"*\""),
+        ] {
+            upstream.insert(
+                http::HeaderName::from_static(name),
+                http::HeaderValue::from_static(value),
+            );
+        }
+        let kept = super::forwarded_response_headers(&upstream);
+        let mut names: Vec<_> = kept.keys().map(|n| n.as_str()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "anthropic-ratelimit-tokens-remaining",
+                "content-encoding",
+                "content-type",
+                "request-id",
+                "retry-after",
+                "x-ratelimit-remaining-requests",
+            ]
+        );
     }
 
     #[test]

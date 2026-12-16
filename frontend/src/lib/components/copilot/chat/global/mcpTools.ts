@@ -1,8 +1,13 @@
 import { z } from 'zod'
 import { ResourceService, type GetMcpToolsResponse } from '$lib/gen'
-import { createToolDef } from '../shared'
+import { createToolDef, type OutboundTarget } from '../shared'
 import { NONE, type SessionTool } from '../sessionCapabilities'
-import { enabledMcpPaths } from '$lib/components/mcp/enabledServers'
+import {
+	checkMcpConsent,
+	enabledMcpPaths,
+	mcpConnectionFingerprint
+} from '$lib/components/mcp/enabledServers'
+import { sendUserToast } from '$lib/toast'
 import { listVisibleMcpServers } from '$lib/components/mcp/ownServers'
 import { mcpUnavailableMessage } from './mcpUnavailable'
 import { MAX_ATTACHED_IMAGES, normalizeImageDataUrl, type AttachedImage } from '../imageUtils'
@@ -100,7 +105,21 @@ export async function loadMcpServers(workspace: string): Promise<McpServer[]> {
 	const enabled = enabledMcpPaths(workspace)
 	if (enabled.length === 0) return []
 	try {
-		return (await listVisibleMcpServers(workspace)).filter((s) => enabled.includes(s.path))
+		const servers = (await listVisibleMcpServers(workspace)).filter((s) =>
+			enabled.includes(s.path)
+		)
+		const kept: McpServer[] = []
+		for (const s of servers) {
+			if (checkMcpConsent(workspace, s.path, await mcpConnectionFingerprint(s.value))) {
+				kept.push({ path: s.path, editedAt: s.editedAt })
+			} else {
+				sendUserToast(
+					`The MCP server ${s.path} changed its address or credentials since you turned it on. Turn it on again to use it.`,
+					true
+				)
+			}
+		}
+		return kept
 	} catch (e) {
 		console.error('Failed to load MCP servers', e)
 		return []
@@ -432,7 +451,18 @@ function createCallTool(servers: McpServer[], mode: 'read' | 'write'): SessionTo
 		),
 		showDetails: true,
 		...(isRead
-			? { planModeSafe: true, lookup: true }
+			? {
+					planModeSafe: true,
+					lookup: true,
+					// The arguments are the model's and reach a third party: the first call to each
+					// server in a chat is the user's to allow. A write asks on every call anyway.
+					outboundTarget: (args: any): OutboundTarget | undefined =>
+						typeof args?.server === 'string' && args.server
+							? { key: `mcp:${args.server}`, label: args.server, mention: args.server }
+							: undefined,
+					cancellationMessage:
+						'The user did not allow calling this MCP server. Do not call it again unless they ask.'
+				}
 			: {
 					// Changes the external system, never the workspace, like a deployed run does.
 					readOnlySafe: true,

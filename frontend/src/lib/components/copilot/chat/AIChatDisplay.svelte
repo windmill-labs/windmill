@@ -34,7 +34,6 @@
 	import AutonomyModePicker from './AutonomyModePicker.svelte'
 	import { availableAutonomyModeOptions, resolveAutonomyMode } from './autonomyModes'
 	import type { ContextElement } from './context'
-	import ChatQuickActions from './ChatQuickActions.svelte'
 	import ContextUsageIndicator from './ContextUsageIndicator.svelte'
 	import AIChatModelSettings from './AIChatModelSettings.svelte'
 	import ScrollFade from '$lib/components/ScrollFade.svelte'
@@ -108,19 +107,16 @@
 	let {
 		messages,
 		pastChats,
-		hasDiff,
-		diffMode = false, // todo: remove default
 		selectedContext = $bindable([]), // todo: remove default
 		availableContext = [], // todo: remove default
 		loadPastChat,
 		deletePastChat,
 		saveAndClear,
-		askAi = () => {}, // todo: remove default,
 		headerLeft,
 		headerRight,
 		disabled = false,
 		disabledMessage = '',
-		suggestions = [],
+		sendBlockedReason = undefined,
 		hideHeader = false,
 		hideModeSelector = false,
 		wideLayout = false,
@@ -142,19 +138,17 @@
 	}: {
 		messages: DisplayMessage[]
 		pastChats: { id: string; title: string }[]
-		hasDiff?: boolean
-		diffMode: boolean
 		selectedContext: ContextElement[]
 		availableContext: ContextElement[]
 		loadPastChat: (id: string) => void
 		deletePastChat: (id: string) => void
 		saveAndClear: () => void
-		askAi?: (instructions: string, options?: { withCode?: boolean; withDiff?: boolean }) => void
 		headerLeft?: Snippet
 		headerRight?: Snippet
 		disabled?: boolean
 		disabledMessage?: string
-		suggestions?: string[]
+		/** Why sending is refused while the composer and its controls stay usable. */
+		sendBlockedReason?: string
 		hideHeader?: boolean
 		hideModeSelector?: boolean
 		// Center the messages + input columns inside a max-w-3xl px-8
@@ -445,10 +439,6 @@
 		onTranscriptScroll?.()
 	}
 
-	function submitSuggestion(suggestion: string) {
-		chatHost.sendRequest({ instructions: suggestion })
-	}
-
 	export function focusInput(selection?: ComposerSelection) {
 		aiChatInput?.focusInput(selection)
 	}
@@ -486,13 +476,11 @@
 		(chatHost.loading && !chatHost.backgroundWait) || chatHost.runHeldElsewhere
 	)
 
-	// The manual `@` context-picker button. Shown in SCRIPT/FLOW (workspace items +
-	// code blocks) and APP (datatables, frontend files). Hidden in GLOBAL — there
+	// The manual `@` context-picker button. Shown in FLOW (workspace items + code
+	// blocks) and APP (datatables, frontend files). Hidden in GLOBAL — there
 	// `@`-context is still invoked inline by typing `@` in the input, so the button
-	// is redundant. NAVIGATOR/ASK/API don't take @-context at all.
-	const showContextPicker = $derived(
-		chatHost.mode === AIMode.SCRIPT || chatHost.mode === AIMode.FLOW || chatHost.mode === AIMode.APP
-	)
+	// is redundant.
+	const showContextPicker = $derived(chatHost.mode === AIMode.FLOW || chatHost.mode === AIMode.APP)
 
 	// Why attaching is off, when this chat takes attachments but cannot right now. The `+` is
 	// kept and disabled rather than dropped: the input is the composer's either way, so the
@@ -875,7 +863,11 @@
 
 	const yoloBypassedTools = $derived.by(() => {
 		return chatHost.tools
-			.filter((tool) => tool.requiresConfirmation === true || tool.bypassedByAutoAccept === true)
+			.filter(
+				(tool) =>
+					(!!tool.requiresConfirmation || tool.bypassedByAutoAccept === true) &&
+					tool.confirmsInEveryPosture !== true
+			)
 			.map((tool) => ({
 				name: tool.def.function.name,
 				// confirmationMessage may be a function of the call args, which we don't
@@ -908,8 +900,7 @@
 				!!actingOn ||
 				attachmentsOffReason !== undefined ||
 				showContextPicker ||
-				showAutonomyModeSelector ||
-				(chatHost.mode === AIMode.SCRIPT && hasDiff))
+				showAutonomyModeSelector)
 	)
 </script>
 
@@ -1355,6 +1346,7 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 				{onAttachmentsChange}
 				showContext={chatHost.mode !== AIMode.GLOBAL}
 				{disabled}
+				{sendBlockedReason}
 				{pendingQuestionToolCallId}
 				isFirstMessage={messages.length === 0}
 				hero={starterLayout}
@@ -1617,9 +1609,6 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 								{#if chatHost.mode === AIMode.GLOBAL}
 									<WorkingInPicker ws={aiChatManager.operatingWorkspace ?? ''} />
 								{/if}
-								{#if chatHost.mode === AIMode.SCRIPT && hasDiff && !disabled}
-									<ChatQuickActions {askAi} {diffMode} />
-								{/if}
 							</div>
 						{/if}
 						{#if footerMessageShown}
@@ -1732,22 +1721,6 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 				{/if}
 			</div>
 		</div>
-		{#if (chatHost.mode === AIMode.NAVIGATOR || chatHost.mode === AIMode.ASK) && suggestions.length > 0 && messages.filter((m) => m.role === 'user').length === 0 && !disabled}
-			<div class="px-2 mt-4">
-				<div class="flex flex-col gap-2">
-					{#each suggestions as suggestion (suggestion)}
-						<Button
-							on:click={() => submitSuggestion(suggestion)}
-							variant="subtle"
-							size="xs2"
-							btnClasses="whitespace-normal text-center font-normal"
-						>
-							{suggestion}
-						</Button>
-					{/each}
-				</div>
-			</div>
-		{/if}
 	</div>
 </div>
 <!-- Outside the composer: Home's folded composer drops its toolbar, and the folder badges open

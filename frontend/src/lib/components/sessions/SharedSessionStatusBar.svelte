@@ -19,7 +19,7 @@
 	import { sendUserToast } from '$lib/toast'
 	import SessionStatusPopover from './SessionStatusPopover.svelte'
 	import { editsToken } from './sessionDeployModel'
-	import type { SharedSessionEdit } from './sessionSharing'
+	import { isLinkableEdit, type SharedSessionEdit } from './sessionSharing'
 	import { TOKEN_TRIGGER_CLASS } from './SessionStatusToken.svelte'
 
 	interface Props {
@@ -58,6 +58,7 @@
 	function deployedHref(edit: SharedSessionEdit): string | undefined {
 		// Without it, `itemHref` would link the reader's own workspace's item at that path.
 		if (edit.draft || !editsWorkspace) return undefined
+		if (!isLinkableEdit(edit, editsWorkspace)) return undefined
 		const kind = (edit.kind === 'raw_app' ? 'app' : edit.kind) as WindmillItemKind
 		const href = itemHref(
 			{ kind, path: edit.path, rawApp: edit.kind === 'raw_app' },

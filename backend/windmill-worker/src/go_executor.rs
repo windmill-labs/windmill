@@ -12,7 +12,7 @@ use windmill_common::{
     utils::calculate_hash,
     worker::{write_file, Connection, GoAnnotations},
 };
-use windmill_parser_go::{parse_go_imports, REQUIRE_PARSE};
+use windmill_parser_go::REQUIRE_PARSE;
 use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 
 use crate::{
@@ -438,7 +438,10 @@ async fn build_go_binary(
     // Everything the worker writes into the module goes in before the first jailed step,
     // which can write there.
     {
-        let sig = windmill_parser_go::parse_go_sig(&inner_content)?;
+        let sig = windmill_parse_helper::go_signature_blocking(
+            &crate::common::parse_ctx(job),
+            &inner_content,
+        )?;
 
         const WRAPPER_CONTENT: &str = r#"package main
 
@@ -988,7 +991,15 @@ pub async fn install_go_dependencies(
                     }
                 }
                 if !has_sum {
-                    calculate_hash(parse_go_imports(&code)?.iter().join("\n").as_str())
+                    calculate_hash(
+                        windmill_parse_helper::go_imports_blocking(
+                            &windmill_parse_helper::ParseCtx::NONE,
+                            &code,
+                        )?
+                        .iter()
+                        .join("\n")
+                        .as_str(),
+                    )
                 } else {
                     "".to_owned()
                 }
