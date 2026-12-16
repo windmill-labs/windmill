@@ -157,133 +157,122 @@ A fold is a layout the reader keeps, so reaching a folded section's items never 
 {/snippet}
 
 <!-- Padding, not a margin, widens the gap above the section: a margin would collapse into the
-     wrapper's own. The card has no side padding, so its rows keep the places they have outside it;
-     it darkens whatever the sidebar's color is, accent tint included. -->
+     wrapper's own. -->
 <div class="pt-1.5">
-	<div
-		class={twMerge(
-			'rounded-lg bg-black/[0.02] dark:bg-white/[0.025]',
-			// Folded, the card is the row alone, so the row's hover fills it exactly.
-			!isFolded && 'pb-0.5'
-		)}
-	>
-		<!-- A fixed height and flex wrappers: Firefox gives inline wrappers line space, so a row sized by
+	<!-- A fixed height and flex wrappers: Firefox gives inline wrappers line space, so a row sized by
 	     its content comes out taller than the 30px every other row has, more so while it is squeezed. -->
-		<div class="relative flex flex-row items-center gap-0.5 h-[30px]">
-			<div class="relative flex-1 min-w-0 flex items-center">
-				{#if isFolded}
-					<!-- The click folds rather than pinning the menu: caught before melt's own handler. Only
+	<div class="relative flex flex-row items-center gap-0.5 h-[30px]">
+		<div class="relative flex-1 min-w-0 flex items-center">
+			{#if isFolded}
+				<!-- The click folds rather than pinning the menu: caught before melt's own handler. Only
 					     the user's: the menu opens on hover by clicking its own trigger from script. -->
-					<!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
-					<div
-						class={twMerge(
-							rowClass,
-							'px-0',
-							open ? sidebarClasses.selectedBg : sidebarClasses.hoverBg
-						)}
-						onclickcapture={(e) => {
-							if (!e.isTrusted) return
-							e.stopPropagation()
-							toggle()
-						}}
-					>
-						<Menubar class="w-full h-full">
-							{#snippet children({ createMenu })}
-								<Menu
-									{createMenu}
-									bind:open={() => open, setOpen}
-									openOnHover
-									pinOnClick
-									submenuSafe
-									placement="right-start"
-									closeFocus={null}
-									class="h-full"
-									menuClass="w-56"
-									maxHeight={600}
-								>
-									{#snippet triggr({ trigger })}
-										<MeltButton
-											meltElement={trigger}
-											title={toggleLabel}
-											class="w-full h-full min-w-0 flex items-center gap-2 px-2 text-left"
-										>
-											{@render rowContent()}
-										</MeltButton>
-									{/snippet}
-									{#snippet children({ item, builders })}
-										{@const menu = { item, builders } as SectionMenu}
-										<!-- A session or link picked here leaves the menu with the page it opened:
+				<!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
+				<div
+					class={twMerge(
+						rowClass,
+						'px-0',
+						open ? sidebarClasses.selectedBg : sidebarClasses.hoverBg
+					)}
+					onclickcapture={(e) => {
+						if (!e.isTrusted) return
+						e.stopPropagation()
+						toggle()
+					}}
+				>
+					<Menubar class="w-full h-full">
+						{#snippet children({ createMenu })}
+							<Menu
+								{createMenu}
+								bind:open={() => open, setOpen}
+								openOnHover
+								pinOnClick
+								submenuSafe
+								placement="right-start"
+								closeFocus={null}
+								class="h-full"
+								menuClass="w-56"
+								maxHeight={600}
+							>
+								{#snippet triggr({ trigger })}
+									<MeltButton
+										meltElement={trigger}
+										title={toggleLabel}
+										class="w-full h-full min-w-0 flex items-center gap-2 px-2 text-left"
+									>
+										{@render rowContent()}
+									</MeltButton>
+								{/snippet}
+								{#snippet children({ item, builders })}
+									{@const menu = { item, builders } as SectionMenu}
+									<!-- A session or link picked here leaves the menu with the page it opened:
 										     only the rows given `menu.item` are melt items that close it themselves. -->
-										<!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
-										<div
-											class="flex flex-col gap-0.5 px-1"
-											onclick={(e) => {
-												if ((e.target as Element).closest('a, [role="option"]')) setOpen(false)
-											}}
-										>
-											<!-- The collapsed rail shows no title on the row, so its menu does. -->
-											{#if isCollapsed}
-												<div class="flex flex-row items-center h-7 pl-2">
-													<span
-														class="flex-1 truncate text-secondary text-[0.5rem] font-normal uppercase"
-														>{title}</span
-													>
-												</div>
-											{/if}
-											{@render actions?.({ inPopover: true, menu })}
-											{@render items(true, menu)}
-										</div>
-									{/snippet}
-								</Menu>
-							{/snippet}
-						</Menubar>
-					</div>
-				{:else if disabled}
-					<div class={rowClass}>
-						{@render rowContent()}
-					</div>
-				{:else}
-					<Button
-						variant="subtle"
-						title={toggleLabel}
-						aria-label={toggleLabel}
-						aria-expanded={true}
-						wrapperClasses="w-full"
-						btnClasses={twMerge(rowClass, sidebarClasses.hoverBg)}
-						onClick={toggle}
-					>
-						{@render rowContent()}
-					</Button>
-				{/if}
-				{#if !isCollapsed}
-					<!-- Outside the row's control, which is a different element folded and unfolded (melt's
+									<!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
+									<div
+										class="flex flex-col gap-0.5 px-1"
+										onclick={(e) => {
+											if ((e.target as Element).closest('a, [role="option"]')) setOpen(false)
+										}}
+									>
+										<!-- The collapsed rail shows no title on the row, so its menu does. -->
+										{#if isCollapsed}
+											<div class="flex flex-row items-center h-7 pl-2">
+												<span
+													class="flex-1 truncate text-secondary text-[0.5rem] font-normal uppercase"
+													>{title}</span
+												>
+											</div>
+										{/if}
+										{@render actions?.({ inPopover: true, menu })}
+										{@render items(true, menu)}
+									</div>
+								{/snippet}
+							</Menu>
+						{/snippet}
+					</Menubar>
+				</div>
+			{:else if disabled}
+				<div class={rowClass}>
+					{@render rowContent()}
+				</div>
+			{:else}
+				<Button
+					variant="subtle"
+					title={toggleLabel}
+					aria-label={toggleLabel}
+					aria-expanded={true}
+					wrapperClasses="w-full"
+					btnClasses={twMerge(rowClass, sidebarClasses.hoverBg)}
+					onClick={toggle}
+				>
+					{@render rowContent()}
+				</Button>
+			{/if}
+			{#if !isCollapsed}
+				<!-- Outside the row's control, which is a different element folded and unfolded (melt's
 					     inline-block trigger, or a Button): the title stays one element, placed the same. -->
-					<span
-						class="pointer-events-none absolute inset-y-0 left-2 right-7 flex items-center gap-2"
+				<span class="pointer-events-none absolute inset-y-0 left-2 right-7 flex items-center gap-2">
+					<span class="truncate uppercase text-[0.5rem] leading-3 font-normal text-secondary"
+						>{title}</span
 					>
-						<span class="truncate uppercase text-[0.5rem] leading-3 font-normal text-secondary"
-							>{title}</span
-						>
-						{#if showStatus && status}
-							<SessionStatusDot {status} isFork={false} />
-						{:else if notify && (isFolded || disabled)}
-							{#if unreadCount > 0}
-								<UnreadCountBadge count={unreadCount} class="flex-shrink-0" />
-							{:else}
-								{@render notifyDot('flex-shrink-0')}
-							{/if}
+					{#if showStatus && status}
+						<SessionStatusDot {status} isFork={false} />
+					{:else if notify && (isFolded || disabled)}
+						{#if unreadCount > 0}
+							<UnreadCountBadge count={unreadCount} class="flex-shrink-0" />
+						{:else}
+							{@render notifyDot('flex-shrink-0')}
 						{/if}
-					</span>
-				{/if}
-			</div>
-			{#if !isCollapsed && !isFolded}
-				{@render actions?.({ inPopover: false })}
+					{/if}
+				</span>
 			{/if}
 		</div>
-		{#if !isFolded}
-			<div transition:slide={{ duration: 180 }}>
-				{@render items(false, undefined)}
-			</div>
+		{#if !isCollapsed && !isFolded}
+			{@render actions?.({ inPopover: false })}
 		{/if}
 	</div>
+	{#if !isFolded}
+		<div transition:slide={{ duration: 180 }}>
+			{@render items(false, undefined)}
+		</div>
+	{/if}
 </div>
