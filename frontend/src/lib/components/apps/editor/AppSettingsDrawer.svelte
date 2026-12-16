@@ -117,7 +117,7 @@
 	{#if composeOnlyApps}
 		Required for apps composed by your role, and cannot be turned off.
 	{:else if sandboxLocked}
-		New apps run isolated. {rawApp
+		New apps always run isolated; this cannot be turned off. {rawApp
 			? 'The app reaches Windmill through the frontend API access below.'
 			: 'The app reaches Windmill through its components.'}
 	{:else}
@@ -262,7 +262,9 @@
 							tooltip="Controls what the app's browser-side code can reach in each viewer's browser, separately from who its runnables run as. A sandboxed app gets a narrowly scoped token on every surface, public URL and in-workspace. New apps always run isolated. An app created before that may turn it off if it needs IndexedDB, third-party sign-in or OAuth redirects. Viewers who are not members of this workspace (public link, guests, other workspaces) always get the isolated render, whatever this setting says."
 							checked={sandboxLocked || policy.sandbox == true}
 							disabled={sandboxLocked || sandboxLoading}
-							hint={sandboxLocked || policy.sandbox != true ? sandboxHint : undefined}
+							hint={sandboxLocked || (!sandboxLoading && policy.sandbox != true)
+								? sandboxHint
+								: undefined}
 							onchange={(on) => {
 								policy.sandbox = on || undefined
 								// Counted where the toggle is flipped rather than where the policy is
