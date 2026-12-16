@@ -120,8 +120,7 @@
 		loading = true
 		try {
 			const resourceTypesToQuery = [
-				...resourceTypesToList(resourceType),
-				...additionalResourceTypes
+				...new Set([...resourceTypesToList(resourceType), ...additionalResourceTypes])
 			]
 
 			const resources = await Promise.all(
