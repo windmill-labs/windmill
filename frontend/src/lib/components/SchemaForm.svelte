@@ -298,15 +298,21 @@
 		isValid = keys.every((k) => !(k in inputCheck) || !!inputCheck[k])
 	})
 
-	let hasDynamicSelect = $derived(
-		Object.values(schema?.properties ?? {}).some((p: any) =>
+	let dynamicSelects = $derived(
+		Object.values(schema?.properties ?? {}).map((p: any) =>
 			/^dyn(multi)?select-/.test(p?.format ?? '')
 		)
 	)
+	let hasDynamicSelect = $derived(dynamicSelects.some(Boolean))
 </script>
 
 {#if helperScript && hasDynamicSelect && !nestedParent}
-	<DynamicSelectApprovalPrompt {helperScript} {workspace} banner />
+	<DynamicSelectApprovalPrompt
+		{helperScript}
+		{workspace}
+		banner
+		allOptions={dynamicSelects.every(Boolean)}
+	/>
 {/if}
 {#if showReset}
 	<div class="flex flex-row-reverse w-full">

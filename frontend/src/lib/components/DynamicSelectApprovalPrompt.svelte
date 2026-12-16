@@ -20,9 +20,11 @@
 		workspace?: string
 		/** Shown above a whole form: it takes the prompt from the inputs, which then point to it. */
 		banner?: boolean
+		/** Every input of the form is a dynamic select. */
+		allOptions?: boolean
 	}
 
-	let { helperScript, workspace = undefined, banner = false }: Props = $props()
+	let { helperScript, workspace = undefined, banner = false, allOptions = false }: Props = $props()
 
 	let deployed = $derived(helperScript?.source === 'deployed' ? helperScript : undefined)
 	let helperWorkspace = $derived(workspace ?? $workspaceStore!)
@@ -85,8 +87,9 @@
 			: 'flex flex-col gap-1.5 mt-1'}
 	>
 		<span class={banner ? 'text-xs text-primary' : 'text-2xs text-secondary'}>
-			The options of this form come from code by {approval.current.author}, which runs as you.
-			Approve this version to load them.
+			{allOptions ? 'The' : 'Some'} options of this form come from code by {approval.current.author},
+			which runs as you. Approve this version to load them; you won't be asked again until it
+			changes.
 		</span>
 		<div class="flex items-center gap-2">
 			<Button
