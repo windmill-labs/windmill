@@ -4610,7 +4610,12 @@ pub(crate) async fn get_input_or_job_args(
     Path((w_id, id)): Path<(String, Uuid)>,
 ) -> JsonResult<Value> {
     let allow_large = q.allow_large.unwrap_or(true);
-    if q.input != Some(true) {
+    // A token whose scopes name no jobs reaches no run, as `inputs/history` lists none for it;
+    // `job_read_confinement` alone would let it read any run its owner sees.
+    let reaches_jobs =
+        windmill_api_jobs::query::job_list_read_scope_clause(authed.scopes.as_deref()).is_none()
+            || windmill_api_auth::scopes::job_read_confinement(authed.scopes.as_deref()).is_some();
+    if q.input != Some(true) && reaches_jobs {
         let tags = get_scope_tags(&authed);
         let record = sqlx::query!(
             "SELECT created_by AS \"created_by!\",
@@ -4631,9 +4636,9 @@ pub(crate) async fn get_input_or_job_args(
             log_job_view(&db, Some(&authed), Some(&tokened.token), &w_id, &id).await?;
             return Ok(Json(record.args.unwrap_or_default()));
         }
-        if q.input == Some(false) {
-            return Err(Error::NotFound(format!("Input args {id} not found")));
-        }
+    }
+    if q.input == Some(false) {
+        return Err(Error::NotFound(format!("Input args {id} not found")));
     }
     let args =
         windmill_api_inputs::get_saved_input_args(&authed, user_db, &w_id, id, allow_large).await?;
@@ -11878,8 +11883,7 @@ async fn run_dynamic_select(
 
     // An unknown fleet counts as old: the form then loads the options when the input is opened.
     if request.load_on_mount
-        && !windmill_common::min_version::MIN_VERSION_SUPPORTS_CONFINED_HELPERS
-            .met_conservatively()
+        && !windmill_common::min_version::MIN_VERSION_SUPPORTS_CONFINED_HELPERS.met_conservatively()
     {
         return Err(Error::Generic(
             StatusCode::PRECONDITION_FAILED,
