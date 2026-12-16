@@ -67,8 +67,10 @@ async fn create_app(
 ) -> anyhow::Result<()> {
     let resp = client(token)
         .post(format!("{api}/apps/create"))
-        .json(&json!({"path": path, "summary": "", "value": app_value(script),
-            "policy": app_policy(script, mode)}))
+        .json(
+            &json!({"path": path, "summary": "", "value": app_value(script),
+            "policy": app_policy(script, mode)}),
+        )
         .send()
         .await?;
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);
@@ -155,15 +157,27 @@ async fn viewer_mode_app_runs_once_approved(db: Pool<Postgres>) -> anyhow::Resul
 
     let app = "u/test-user-2/app";
     create_app(&api, MEMBER, app, script, "viewer").await?;
-    assert_eq!(run(&api, MEMBER, app, script).await?, 200, "its deployer is not asked");
+    assert_eq!(
+        run(&api, MEMBER, app, script).await?,
+        200,
+        "its deployer is not asked"
+    );
     assert_eq!(run(&api, VIEWER, app, script).await?, 428);
-    assert_eq!(run(&api, ADMIN, app, script).await?, 428, "an admin viewer is asked too");
+    assert_eq!(
+        run(&api, ADMIN, app, script).await?,
+        428,
+        "an admin viewer is asked too"
+    );
 
     let info = get_json(session, format!("{api}/apps/run_approval/p/{app}")).await?;
     assert_eq!(info["approved"], false);
     assert_eq!(info["deployed_by"], "test-user-2");
     assert_eq!(info["runnables"][0]["path"], script);
-    assert_eq!(approve(&api, VIEWER, app, &info).await?, 403, "an API token cannot approve");
+    assert_eq!(
+        approve(&api, VIEWER, app, &info).await?,
+        403,
+        "an API token cannot approve"
+    );
     assert_eq!(approve(&api, session, app, &info).await?, 204);
     assert_eq!(run(&api, VIEWER, app, script).await?, 200);
 
@@ -174,7 +188,11 @@ async fn viewer_mode_app_runs_once_approved(db: Pool<Postgres>) -> anyhow::Resul
     add_script(&db, 7002, script, "test-user-2").await?;
     assert_eq!(run(&api, VIEWER, app, script).await?, 428);
     let info2 = get_json(session, format!("{api}/apps/run_approval/p/{app}")).await?;
-    assert_eq!(approve(&api, session, app, &info).await?, 409, "what was read is stale");
+    assert_eq!(
+        approve(&api, session, app, &info).await?,
+        409,
+        "what was read is stale"
+    );
     assert_eq!(approve(&api, session, app, &info2).await?, 204);
     assert_eq!(run(&api, VIEWER, app, script).await?, 200);
 
@@ -248,5 +266,73 @@ async fn dynamic_select_approval_exempts_current_admin_deployers(
     assert!(!approved("u/test-user-2/helper").await?);
     set_admin(&db, "test-user", false).await?;
     assert!(!approved("u/test-user/helper").await?);
+    Ok(())
+}
+
+/// A runnable named under another spelling of its path, and an agent, are pinned as a run
+/// resolves them; an agent asks again once its value changes.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn viewer_mode_app_pins_agents_and_canonical_paths(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let api = format!("http://localhost:{}/api/w/{WS}", server.addr.port());
+    join_all(&db).await?;
+    let script = "u/test-user-2/s";
+    add_script(&db, 7201, script, "test-user-2").await?;
+    let agent = "u/test-user-2/bot";
+    sqlx::query(
+        "INSERT INTO resource (workspace_id, path, value, resource_type, created_by, extra_perms)
+         VALUES ($1, $2, '{\"a\": 1}', 'ai_agent', 'test-user-2', '{\"g/all\": false}')",
+    )
+    .bind(WS)
+    .bind(agent)
+    .execute(&db)
+    .await?;
+    let session = "SESSION_TOKEN_3";
+    session_of(&db, session, "test3@windmill.dev").await?;
+
+    let app = "u/test-user-2/agents";
+    let declared = json!({"static_inputs": {}, "one_of_inputs": {}, "allow_user_resources": []});
+    let resp = client(MEMBER)
+        .post(format!("{api}/apps/create"))
+        .json(
+            &json!({"path": app, "summary": "", "value": app_value(script),
+            "policy": {"execution_mode": "viewer", "triggerables_v2": {
+                format!("a:script//{script}"): declared,
+                format!("b:c:agent/{agent}"): declared,
+            }}}),
+        )
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    let resp = client(MEMBER)
+        .post(format!("{api}/acls/add/app/{app}"))
+        .json(&json!({"owner": "g/all", "write": false}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+
+    let run = |component: &'static str, path: String, args: Value| {
+        let api = api.clone();
+        async move {
+            let resp = client(VIEWER)
+                .post(format!("{api}/apps_u/execute_component/{app}"))
+                .json(&json!({"component": component, "path": path, "args": args}))
+                .send()
+                .await?;
+            anyhow::Ok(resp.status().as_u16())
+        }
+    };
+    let info = get_json(session, format!("{api}/apps/run_approval/p/{app}")).await?;
+    assert_eq!(approve(&api, session, app, &info).await?, 204);
+    assert_eq!(run("a", format!("script//{script}"), json!({})).await?, 200);
+    let message = || json!({"user_message": "hi"});
+    assert_eq!(run("b:c", format!("agent/{agent}"), message()).await?, 200);
+
+    sqlx::query("UPDATE resource SET value = '{\"a\": 2}' WHERE path = $1")
+        .bind(agent)
+        .execute(&db)
+        .await?;
+    assert_eq!(run("b:c", format!("agent/{agent}"), message()).await?, 428);
     Ok(())
 }

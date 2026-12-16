@@ -2044,6 +2044,19 @@ async fn guest_derived_token_constraints(
 /// viewer's answer, not a boundary; the boundary is the scope set.
 ///
 /// The CALLER MUST verify that `opt_authed` may view `app_path`.
+async fn can_read_app(db: &DB, authed: &ApiAuthed, w_id: &str, path: &str) -> Result<bool> {
+    let mut tx = UserDB::new(db.clone()).begin(authed).await?;
+    let readable: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM app WHERE workspace_id = $1 AND path = $2)",
+    )
+    .bind(w_id)
+    .bind(path)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(readable)
+}
+
 pub async fn build_embed_token_response(
     db: &DB,
     w_id: &str,
@@ -2095,25 +2108,31 @@ pub async fn build_embed_token_response(
     } else {
         None
     };
-    let run_approval = match opt_authed {
+    let (run_approval, reviewed_version) = match opt_authed {
+        // Approving means reviewing the app's code, so only a viewer who can read it is asked.
+        // The public routes hand an anonymous app to signed-in members who cannot: their SDK
+        // token waits for the scope consent alone.
         Some(authed)
-            if policy.viewer_execution || sdk_scopes.is_some() =>
+            if (policy.viewer_execution || sdk_scopes.is_some())
+                && can_read_app(db, authed, w_id, app_path).await? =>
         {
             match live_app_version(db, w_id, app_path).await? {
                 Some((policy_text, Some(d))) => {
                     let full_policy: Policy = serde_json::from_str(&policy_text)?;
                     let review =
                         review_app(db, w_id, app_path, authed, &full_policy, &d).await?;
-                    (!review.approved).then(|| RunApprovalPrompt {
-                        version: d.id,
+                    let version = d.id;
+                    let prompt = (!review.approved).then(|| RunApprovalPrompt {
+                        version,
                         settings_digest: review.review_digest.to_string(),
                         deployed_by: d.deployed_by,
-                    })
+                    });
+                    (prompt, Some(version))
                 }
-                _ => None,
+                _ => (None, None),
             }
         }
-        _ => None,
+        _ => (None, None),
     };
     let (token, expiration) = if raw_app {
         match (&sdk_scopes, opt_authed) {
@@ -2155,6 +2174,9 @@ pub async fn build_embed_token_response(
     .fetch_optional(db)
     .await?
     .flatten();
+    // The SDK token acts as the viewer for the version reviewed here: the page renders that one
+    // only, and asks again for any other it loads.
+    let trust_version = trust_version.or(reviewed_version.filter(|_| token.is_some() && raw_app));
     Ok(EmbedTokenResponse {
         token,
         expiration,
@@ -2552,7 +2574,7 @@ async fn get_app_run_approval(
             path: Some(runnable_path.to_string()),
             language: None,
             content: None,
-            deployed_by: Some(pin.deployed_by.clone()),
+            deployed_by: pin.deployer.as_ref().map(|(by, _)| by.clone()),
         }
     }));
     let changes = match review.previous.as_ref().filter(|_| !approved) {
@@ -2583,11 +2605,12 @@ async fn get_app_run_approval(
             for (key, pin) in &review.pins {
                 match previous.runnable_versions.get(key) {
                     None => changes.added.push(runnable_label(key)),
-                    Some(v) if *v != pin.version => changes.changed.push(format!(
-                        "{} (deployed again by {})",
-                        runnable_label(key),
-                        pin.deployed_by
-                    )),
+                    Some(v) if *v != pin.version => changes.changed.push(match &pin.deployer {
+                        Some((by, _)) => {
+                            format!("{} (deployed again by {by})", runnable_label(key))
+                        }
+                        None => format!("{} (edited)", runnable_label(key)),
+                    }),
                     _ => {}
                 }
             }
@@ -5963,35 +5986,48 @@ struct DeployedVersion {
     policy_edited: Option<(String, chrono::DateTime<chrono::Utc>)>,
 }
 
-/// The version of a script or flow an app's policy names by path, as a viewer approves it.
+/// The version of a runnable an app's policy names by path, as a viewer approves it.
 #[derive(Clone)]
 struct RunnablePin {
     version: i64,
-    deployed_by: String,
-    deployed_at: chrono::DateTime<chrono::Utc>,
+    /// Who deployed that version and when; `None` for an agent, whose resource does not record
+    /// who last edited it, so it is always approved.
+    deployer: Option<(String, chrono::DateTime<chrono::Utc>)>,
 }
 
-/// `script/<path>` and `flow/<path>` of every deployed runnable the policy names: what the app
-/// runs by path, at whatever version is deployed there when it runs. Hub scripts are pinned by
-/// their path already.
+/// `script/<path>`, `flow/<path>` and `agent/<path>` of every runnable the policy names: what the
+/// app runs by path, at whatever is deployed there when it runs. Keyed as a run resolves them
+/// (`execute_component` looks `{component}:{path}` up with an unrestricted component, so each
+/// suffix after a colon is a candidate). Hub scripts are pinned by their path already.
 fn declared_runnables(policy: &Policy) -> BTreeSet<String> {
     policy
         .triggerables_v2
         .iter()
         .flat_map(|t| t.keys())
         .chain(policy.triggerables.iter().flat_map(|t| t.keys()))
-        .filter_map(|key| {
-            let key = match key.split_once(':') {
-                Some((component, rest)) if !component.contains('/') => rest,
-                _ => key.as_str(),
-            };
-            ["script/", "flow/"].iter().find_map(|kind| {
-                key.strip_prefix(kind)
-                    .filter(|p| !p.is_empty() && !p.starts_with("hub/"))
-                    .map(|p| format!("{kind}{p}"))
-            })
+        .flat_map(|key| {
+            std::iter::once(key.as_str()).chain(key.match_indices(':').map(|(i, _)| &key[i + 1..]))
+        })
+        .filter_map(|candidate| match candidate.strip_prefix("agent/") {
+            Some(agent) => {
+                let agent = agent.strip_prefix('/').unwrap_or(agent);
+                (!agent.is_empty()).then(|| format!("agent/{agent}"))
+            }
+            None => RunnableRef::from_prefixed(candidate)
+                .ok()
+                .filter(|r| r.hub_id().is_none())
+                .map(|r| pin_key(r.is_flow(), r.path())),
         })
         .collect()
+}
+
+fn pin_key(is_flow: bool, path: &str) -> String {
+    format!("{}/{path}", if is_flow { "flow" } else { "script" })
+}
+
+/// What an agent's pin covers: its resource value, which says what it runs.
+fn agent_pin(value: &str) -> i64 {
+    settings_digest(value)
 }
 
 /// The version deployed now of each runnable in `keys`, as a run resolves it.
@@ -6019,7 +6055,7 @@ async fn current_pins(
         for (path, version, deployed_by, deployed_at) in rows {
             pins.insert(
                 format!("script/{path}"),
-                RunnablePin { version, deployed_by, deployed_at },
+                RunnablePin { version, deployer: Some((deployed_by, deployed_at)) },
             );
         }
     }
@@ -6036,7 +6072,23 @@ async fn current_pins(
         for (path, version, deployed_by, deployed_at) in rows {
             pins.insert(
                 format!("flow/{path}"),
-                RunnablePin { version, deployed_by, deployed_at },
+                RunnablePin { version, deployer: Some((deployed_by, deployed_at)) },
+            );
+        }
+    }
+    let agents = paths("agent/");
+    if !agents.is_empty() {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT path, value::text FROM resource WHERE workspace_id = $1 AND path = ANY($2)",
+        )
+        .bind(w_id)
+        .bind(&agents)
+        .fetch_all(db)
+        .await?;
+        for (path, value) in rows {
+            pins.insert(
+                format!("agent/{path}"),
+                RunnablePin { version: agent_pin(&value), deployer: None },
             );
         }
     }
@@ -6107,14 +6159,13 @@ async fn review_app(
             approved = previous
                 .as_ref()
                 .is_some_and(|a| a.runnable_versions.get(key) == Some(&pin.version))
-                || !crate::run_approval::needs_approval(
-                    db,
-                    w_id,
-                    &authed.email,
-                    &pin.deployed_by,
-                    pin.deployed_at,
-                )
-                .await?;
+                || match &pin.deployer {
+                    Some((by, at)) => {
+                        !crate::run_approval::needs_approval(db, w_id, &authed.email, by, *at)
+                            .await?
+                    }
+                    None => false,
+                };
         }
         approved
     };
@@ -6122,7 +6173,7 @@ async fn review_app(
 }
 
 /// A Viewer-mode run of a runnable the app names by path: what it pushes must be the version the
-/// viewer approved, unless its deployer is exempt.
+/// viewer approved (for an agent, its value), unless its deployer is exempt.
 async fn named_runnable_run_approved(
     db: &DB,
     w_id: &str,
@@ -6134,7 +6185,9 @@ async fn named_runnable_run_approved(
     if windmill_api_auth::scopes::has_guest_sentinel(authed.scopes.as_deref()) {
         return Ok(true);
     }
-    let deployer: Option<(String, chrono::DateTime<chrono::Utc>)> = if key.starts_with("flow/") {
+    let deployer: Option<(String, chrono::DateTime<chrono::Utc>)> = if key.starts_with("agent/") {
+        None
+    } else if key.starts_with("flow/") {
         sqlx::query_as("SELECT created_by, created_at FROM flow_version WHERE id = $1")
             .bind(version)
             .fetch_optional(db)
@@ -7080,6 +7133,39 @@ async fn execute_component(
                         }
                     }
                 }
+                // An agent the app names runs as the viewer as it was when they approved it.
+                if let (false, false, ExecutionMode::Viewer, Some(authed)) = (
+                    is_preview,
+                    caller_named_path,
+                    policy.execution_mode(),
+                    opt_authed.as_ref(),
+                ) {
+                    let value: Option<String> = sqlx::query_scalar(
+                        "SELECT value::text FROM resource WHERE workspace_id = $1 AND path = $2",
+                    )
+                    .bind(&w_id)
+                    .bind(agent)
+                    .fetch_optional(&db)
+                    .await?;
+                    let approved = match value {
+                        Some(value) => {
+                            named_runnable_run_approved(
+                                &db,
+                                &w_id,
+                                path,
+                                authed,
+                                &format!("agent/{}", agent.strip_prefix('/').unwrap_or(agent)),
+                                agent_pin(&value),
+                            )
+                            .await?
+                        }
+                        // Not there: `agent_turn` answers that.
+                        None => true,
+                    };
+                    if !approved {
+                        return Err(run_approval_required(path));
+                    }
+                }
                 // Read as the identity the app runs as: reading the agent is what allows running
                 // it. The app's identity is also the run's, never the agent's own on-behalf-of.
                 let run_as = windmill_api_auth::fetch_api_authed_from_permissioned_as(
@@ -7161,10 +7247,10 @@ async fn execute_component(
                 ) {
                     let pinned = match &resolved.0 {
                         JobPayload::ScriptHash { hash, path: p, .. } => {
-                            Some((format!("script/{p}"), hash.0))
+                            Some((pin_key(false, p), hash.0))
                         }
                         JobPayload::Flow { path: p, version, .. } => {
-                            Some((format!("flow/{p}"), *version))
+                            Some((pin_key(true, p), *version))
                         }
                         _ => None,
                     };

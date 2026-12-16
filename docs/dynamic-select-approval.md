@@ -25,6 +25,9 @@ One function decides it for dynamic selects and for Viewer-mode apps
 - a workspace admin deployed it, or
 - for a dynamic select, its helper is a Hub script (an app is approved as a whole, so this does
   not arise for one).
+- the viewer has no account in the workspace: they hold an external JWT, whose issuer chose what
+  to embed (the render prompts skip them for the same reason), or are a superadmin. Neither has a
+  sign-in session there to approve with.
 
 Both deployer tests are made on the account, not on the username stamped on the version: the
 deployer is the enabled user of the workspace who held that username when the version was created

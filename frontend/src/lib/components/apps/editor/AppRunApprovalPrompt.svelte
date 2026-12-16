@@ -70,6 +70,9 @@
 		}
 	}
 
+	// The deployer of the version this approves, read with it: the embed response may name an
+	// older one.
+	let shownDeployer = $derived(info?.deployed_by ?? deployedBy)
 	let changes = $derived(info?.changes)
 	let changeLines = $derived(
 		changes
@@ -91,10 +94,10 @@
 		</div>
 		<div class="flex flex-col gap-2 text-sm text-secondary">
 			<p>
-				This version was deployed by <span class="font-medium text-primary">{deployedBy}</span>. Its
-				backend scripts run as you, with your access to this workspace, as the app opens and as you
-				use it.
-				{#if info?.settings_edited_by && info.settings_edited_by !== deployedBy}
+				This version was deployed by <span class="font-medium text-primary">{shownDeployer}</span>.
+				Its backend scripts run as you, with your access to this workspace, as the app opens and as
+				you use it.
+				{#if info?.settings_edited_by && info.settings_edited_by !== shownDeployer}
 					Its settings were changed since by
 					<span class="font-medium text-primary">{info.settings_edited_by}</span>.
 				{/if}

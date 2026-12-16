@@ -24,6 +24,10 @@ pub(crate) const APP_KIND: &str = "app";
 /// covers code run as a job in the workspace only: code rendered in the viewer's page acts with
 /// their browser session, which reaches every workspace they belong to, so the render trust
 /// prompt (`version_trust` in `apps.rs`) asks about an admin's versions too.
+///
+/// A viewer with no account in the workspace is not asked either: they hold an external JWT whose
+/// issuer chose what to embed (as `viewer_gets_unsandboxed_render` takes it), or are a superadmin.
+/// Neither has a sign-in session there to approve with.
 pub(crate) async fn needs_approval(
     db: &DB,
     w_id: &str,
@@ -33,7 +37,8 @@ pub(crate) async fn needs_approval(
 ) -> Result<bool> {
     let exempt: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM usr WHERE workspace_id = $1 AND username = $2
-            AND NOT disabled AND created_at <= $3 AND (email = $4 OR is_admin))",
+                AND NOT disabled AND created_at <= $3 AND (email = $4 OR is_admin))
+            OR NOT EXISTS(SELECT 1 FROM usr WHERE workspace_id = $1 AND email = $4)",
     )
     .bind(w_id)
     .bind(deployed_by)
@@ -85,23 +90,28 @@ pub(crate) async fn approved_version(
     kind: &str,
     path: &str,
 ) -> Result<Option<Approval>> {
-    let row: Option<(i64, Option<i64>, Option<sqlx::types::Json<std::collections::BTreeMap<String, i64>>>)> =
-        sqlx::query_as(
-            "SELECT version, settings_digest, runnable_versions FROM dynamic_select_approval
+    let row: Option<(
+        i64,
+        Option<i64>,
+        Option<sqlx::types::Json<std::collections::BTreeMap<String, i64>>>,
+    )> = sqlx::query_as(
+        "SELECT version, settings_digest, runnable_versions FROM dynamic_select_approval
                 WHERE workspace_id = $1 AND email = $2 AND runnable_kind = $3
                 AND runnable_path = $4",
-        )
+    )
     .bind(w_id)
     .bind(email)
     .bind(kind)
     .bind(path)
     .fetch_optional(db)
     .await?;
-    Ok(row.map(|(version, settings_digest, runnable_versions)| Approval {
-        version,
-        settings_digest,
-        runnable_versions: runnable_versions.map(|j| j.0).unwrap_or_default(),
-    }))
+    Ok(
+        row.map(|(version, settings_digest, runnable_versions)| Approval {
+            version,
+            settings_digest,
+            runnable_versions: runnable_versions.map(|j| j.0).unwrap_or_default(),
+        }),
+    )
 }
 
 /// Only a sign-in session records an approval. Code running as the viewer holds a job token, an
