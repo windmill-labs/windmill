@@ -96,6 +96,7 @@
 	interface Page {
 		name: PageName
 		tab?: StepSource
+		inlineTemplate?: 'trigger'
 		hubView?: HubView
 		workspaceFilter?: 'all' | 'script' | 'flow' | 'trigger'
 	}
@@ -114,7 +115,7 @@
 			page.name === 'failure' ||
 			page.name === 'approval'
 			? page.name
-			: 'script'
+			: (page.inlineTemplate ?? 'script')
 	)
 	const hubView = $derived(page.hubView ?? 'home')
 	const hubEnabled = $derived($hubPicks.hub && customUi?.hub !== false)
@@ -140,7 +141,10 @@
 	let workspacePicker = $state<WorkspaceScriptPickerQuick>()
 	const folder = $derived(workspacePicker?.getBreadcrumb())
 	const showSourceTabs = $derived(
-		selectedKind !== 'script' && hubView === 'home' && (hasHub || !composeOnlyFlows)
+		page.name !== 'inline' &&
+			selectedKind !== 'script' &&
+			hubView === 'home' &&
+			(hasHub || !composeOnlyFlows)
 	)
 	const atRoot = $derived(page.name === 'home')
 	const funcDesc = $derived(searchText ?? '')
@@ -507,7 +511,7 @@
 			case 'hub':
 				return 'Integrations'
 			case 'inline':
-				return 'Inline script'
+				return page.inlineTemplate === 'trigger' ? 'Create a trigger' : 'Inline script'
 			case 'workspace':
 				return 'Workspace'
 			case 'control':
@@ -677,7 +681,7 @@
 					variant="subtle"
 					unifiedSize="sm"
 					startIcon={{ icon: Zap }}
-					onClick={() => open({ name: 'trigger', tab: 'inline' })}
+					onClick={() => open({ name: 'inline', inlineTemplate: 'trigger' })}
 				>
 					Create a trigger
 				</Button>
@@ -837,7 +841,7 @@
 					<FlowInputsQuick
 						{selectedKind}
 						{source}
-						{disableAi}
+						disableAi={disableAi || page.inlineTemplate === 'trigger'}
 						navigation={entries.length ? navigation : undefined}
 						onHighlight={(row) => {
 							inspect(row)

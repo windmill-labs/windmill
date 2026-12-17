@@ -38,16 +38,27 @@
 
 <script lang="ts">
 	import { createEventDispatcher } from 'svelte'
-	import { Zap } from 'lucide-svelte'
+	import { Building, Code2, Zap } from 'lucide-svelte'
 	import DrillPicker from '../../DrillPicker.svelte'
 	import { scopeChain, type DrillNode } from '$lib/components/drillPicker'
 	import { buildWorkspaceTree, relativizeWorkspacePath } from '$lib/components/workspaceTree'
 	import SearchItems from '$lib/components/SearchItems.svelte'
-	import { Button, Skeleton } from '$lib/components/common'
+	import { Button, EmptyState, Skeleton } from '$lib/components/common'
 	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
+	import BarsStaggered from '$lib/components/icons/BarsStaggered.svelte'
 	import { usePromise } from '$lib/svelte5Utils.svelte'
 	import { useOperatingUser } from '$lib/components/operatingWorkspace.svelte'
 	import StepPickerRow from './StepPickerRow.svelte'
+
+	const emptyStates = {
+		all: { icon: Building, title: 'No deployed steps' },
+		script: { icon: Code2, title: 'No deployed scripts' },
+		flow: { icon: BarsStaggered, title: 'No deployed flows' },
+		trigger: { icon: Zap, title: 'No deployed trigger scripts' },
+		approval: { icon: Code2, title: 'No deployed approval scripts' },
+		failure: { icon: Code2, title: 'No deployed error handler scripts' },
+		preprocessor: { icon: Code2, title: 'No deployed preprocessor scripts' }
+	}
 
 	interface Props {
 		workspace: string
@@ -208,7 +219,7 @@
 {/snippet}
 
 {#if items.status === 'error'}
-	<div class="text-xs text-secondary text-center py-2 px-3" role="status">
+	<div class="text-xs text-secondary text-center py-2 px-3" class:grow={!showAll} role="status">
 		Couldn’t load workspace items. Refresh to try again.
 	</div>
 {:else if showAll}
@@ -243,17 +254,12 @@
 		<div class="text-xs text-secondary text-center py-2 px-3" role="status">No matching steps.</div>
 	{/if}
 {:else if items.status !== 'ok'}
-	<Skeleton layout={[0.5, [1.5]]} />
+	<div class="flex-1 min-h-0 overflow-hidden">
+		<Skeleton layout={[0.5, [1.5]]} />
+	</div>
 {:else if !tree.length}
-	<div class="text-xs text-secondary text-center py-2 px-3" role="status">
-		{#if kind === 'all'}
-			No steps have been deployed in this workspace.
-		{:else if kind === 'flow'}
-			No flows have been deployed in this workspace.
-		{:else}
-			No deployed {kind === 'script' ? '' : kind === 'failure' ? 'error handler' : kind} scripts found
-			in this workspace.
-		{/if}
+	<div class="grid min-h-0 flex-1 overflow-y-auto px-0.5 py-1" role="status">
+		<EmptyState compact {...emptyStates[kind]} />
 	</div>
 {:else}
 	<div class="flex-1 min-h-0">
