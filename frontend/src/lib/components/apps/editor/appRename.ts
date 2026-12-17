@@ -27,7 +27,9 @@ const ID_HELPERS = [
 	'invalidate',
 	'validateAll',
 	'clearFiles',
-	'sendMessage'
+	'sendMessage',
+	'openModal',
+	'closeModal'
 ]
 
 /** Component fields that list component IDs to recompute. */
@@ -262,7 +264,6 @@ function rewriteReferences(app: App, renames: [string, string][], apply: boolean
 		for (const [k, v] of Object.entries(node)) {
 			// A static or user value is data, not something that reads other components.
 			if (k === 'value' && (type === 'static' || type === 'user')) continue
-			if (k === 'schema' || k === 'lock' || ID_LIST_KEYS.includes(k)) continue
 			if (v && typeof v === 'object') walk(v, [...path, k], owner, false)
 		}
 	}

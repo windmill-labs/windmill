@@ -34,7 +34,10 @@ function makeApp(): App {
 				},
 				componentInput: {
 					type: 'runnable',
-					fields: { x: { type: 'connected', connection: { componentId: 'a', path: 'result' } } },
+					// Runnable argument names are arbitrary, even ones like `schema`.
+					fields: {
+						schema: { type: 'connected', connection: { componentId: 'a', path: 'result' } }
+					},
 					runnable: {
 						type: 'runnableByName',
 						name: 'r',
@@ -127,7 +130,7 @@ describe('app component rename', () => {
 			'b Data source: Mail a.b@x.com: ${n.result}',
 			'c onChange: n',
 			'c label: { k: data.a.x, "m": n?.result }',
-			'c x: n.result',
+			'c schema: n.result',
 			"c Frontend script: setValue('n', n.result)",
 			'c refreshOn: n.result'
 		])
