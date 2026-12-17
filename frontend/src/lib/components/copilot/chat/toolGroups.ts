@@ -14,16 +14,12 @@ import { webSearchResultOf } from './webSearchResult'
 type EditedItemKind = 'flow' | 'app'
 
 // Tools that fold into an edit group, by the kind of item they edit; the item is the call's
-// `path` ('' for flow mode's tools, which edit the open flow). Scripts are left out on purpose: each script edit
-// renders its own diff card, and the diff is what the user reads.
+// `path`. Scripts are left out on purpose: each script edit renders its own diff card, and
+// the diff is what the user reads.
 const EDIT_TOOLS: Record<string, EditedItemKind> = {
 	patch_flow_json: 'flow',
 	set_flow_module_code: 'flow',
 	write_flow: 'flow',
-	set_flow_json: 'flow',
-	set_module_code: 'flow',
-	set_preprocessor_module: 'flow',
-	set_failure_module: 'flow',
 	init_app: 'app',
 	write_app_file: 'app',
 	patch_app_file: 'app',
@@ -35,22 +31,9 @@ const EDIT_TOOLS: Record<string, EditedItemKind> = {
 // splitting the group on every read would leave one group per edit.
 const ITEM_READ_TOOLS: Record<string, EditedItemKind> = {
 	read_flow_module_code: 'flow',
-	inspect_inline_script: 'flow',
-	get_lint_errors: 'flow',
 	read_app_file: 'app',
 	search_app: 'app'
 }
-// The grouped tools flow mode (flow/core.ts) offers without a `path`: they act on the flow open
-// in the editor. patch_flow_json shares its name with the global tool, which takes a path.
-const PATHLESS_FLOW_MODE_TOOLS = new Set([
-	'set_flow_json',
-	'patch_flow_json',
-	'set_module_code',
-	'set_preprocessor_module',
-	'set_failure_module',
-	'inspect_inline_script',
-	'get_lint_errors'
-])
 // The edits a test group takes between two runs of a script, besides the flow and app tools
 // above.
 const SCRIPT_EDIT_TOOLS = new Set(['write_script', 'edit_script'])
@@ -88,7 +71,7 @@ export type ToolGroup = {
 	groupKind: 'edit' | 'draft' | 'explore' | 'waiting' | 'test'
 	/** First call's id, so the group keeps its identity (and expand state) as it grows. */
 	key: string
-	/** Edit and test groups: the item's path, or '' for the item open in the editor. */
+	/** Edit and test groups: the item's path, or '' for test_run_code's runs, which name none. */
 	target: string
 	/** Draft groups: the noun each draft write tool's calls are counted as. */
 	draftNouns?: ReadonlyMap<string, string>
@@ -159,16 +142,14 @@ function streamedPath(text: string): string | undefined {
 }
 
 // No `parameters` at all: a call queued before its arguments reached the row (tools that do
-// not stream them), so its item is not known yet. Arguments without a path mean the open item
-// only for a tool that can be offered without one; any other tool requires a path, so its
-// item is unknown.
-function callPath(call: ToolDisplayMessage, pathless: boolean): string | undefined {
+// not stream them), so its item is not known yet. Every grouped tool requires a path, so
+// arguments without one leave the item unknown too.
+function callPath(call: ToolDisplayMessage): string | undefined {
 	if (typeof call.parameters === 'string') return streamedPath(call.parameters)
 	if (call.parameters === undefined) return undefined
 	// Arguments of JSON `null` reach the row too; they name no path.
 	const path = callParams(call).path
-	if (typeof path === 'string') return path
-	return pathless ? '' : undefined
+	return typeof path === 'string' ? path : undefined
 }
 
 function callParams(call: ToolDisplayMessage): Record<string, unknown> {
@@ -180,7 +161,7 @@ function itemMembership(message: DisplayMessage): Membership | undefined {
 	if (!call) return undefined
 	const params = callParams(call)
 	const tool = call.toolName!
-	const path = callPath(call, PATHLESS_FLOW_MODE_TOOLS.has(tool))
+	const path = callPath(call)
 	if (Object.hasOwn(EDIT_TOOLS, tool)) return { kind: EDIT_TOOLS[tool], path, edit: true }
 	if (Object.hasOwn(ITEM_READ_TOOLS, tool)) {
 		return { kind: ITEM_READ_TOOLS[tool], path, edit: false }
@@ -328,14 +309,11 @@ function testRunOf(message: DisplayMessage, tools: GroupingTools): TestedItem | 
 	}
 	// test_run_app_runnable runs without a form and nests its inputs under `args`, so its
 	// `path` is the app's.
-	if (kind === 'app') return { kind, path: callPath(message, false) }
-	// The global chat's runs open their form once prepared, so a loading row without one has
-	// not got there yet. The editors' runs never have a form, so they join once settled.
+	if (kind === 'app') return { kind, path: callPath(message) }
+	// A run opens its form once prepared, so a loading row without one has not got there yet.
 	if (!message.runForm && message.isLoading) return undefined
 	// A run form replaces the row's `parameters` with the run's arguments, so its item is read
 	// off the form. test_run_code runs the code it is sent, so its runs are all of one item.
-	// The editors' runs act on the open item: their parameters are the run's own inputs, where
-	// a `path` is an argument, not an item.
 	if (message.runForm && kind !== 'code') return { kind, path: message.runForm.path }
 	return { kind, path: '' }
 }
@@ -366,11 +344,11 @@ function touchesTestedItem(message: DisplayMessage, item: TestedItem): boolean {
 				? 'agent'
 				: undefined)
 	if (!kind) return false
-	const path = callPath(message, PATHLESS_FLOW_MODE_TOOLS.has(tool))
+	const path = callPath(message)
 	return sameTestedItem(item, { kind, path })
 }
 
-// An editor holds one item, so two pathless calls act on the same one whatever their kind.
+// test_run_code's runs name no item ('' path), so they take any call whose path is unknown.
 // A call whose path has not arrived yet stays with the group, as in an edit group.
 function sameTestedItem(item: TestedItem, other: TestedItem): boolean {
 	if (item.path === '' && (other.path === '' || other.path === undefined)) return true
@@ -545,8 +523,8 @@ export type GroupState = 'queued' | 'running' | 'settled'
 // keeps its first kinds legible instead of being cut off by the row's ellipsis.
 const LISTED_KINDS = 3
 
-// What a test group's header names when its runs took no path: the item open in the editor,
-// or for test_run_code the code it was sent.
+// What a test group's header names when its runs took no path: for test_run_code the code it
+// was sent, otherwise the item by its kind.
 const OPEN_ITEM: Record<TestedItemKind, string> = {
 	flow: 'the flow',
 	app: 'the app',

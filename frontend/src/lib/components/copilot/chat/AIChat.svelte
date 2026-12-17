@@ -1,7 +1,7 @@
 <script lang="ts">
 	import AIChatDisplay from './AIChatDisplay.svelte'
 	import { untrack } from 'svelte'
-	import { aiUserDisabled, dbSchemas, userStore, workspaceStore } from '$lib/stores'
+	import { aiUserDisabled, userStore, workspaceStore } from '$lib/stores'
 	import { AIMode } from './AIChatManager.svelte'
 	import { getAiChatManager } from './aiChatManagerContext'
 
@@ -128,11 +128,7 @@
 	let aiChatDisplay: AIChatDisplay | undefined = $state(undefined)
 
 	$effect(() => {
-		aiChatManager.listenForDbSchemasChanges($dbSchemas)
-	})
-
-	$effect(() => {
-		aiChatManager.listenForContextChange($dbSchemas, $workspaceStore)
+		aiChatManager.listenForContextChange($workspaceStore)
 	})
 
 	$effect(() => {
@@ -157,11 +153,11 @@
 <AIChatDisplay
 	bind:this={aiChatDisplay}
 	pastChats={historyManager.getPastChats()}
+	availableContext={[]}
 	bind:selectedContext={
 		() => aiChatManager.contextManager.getSelectedContext(),
 		(sc) => aiChatManager.contextManager.setSelectedContext(sc)
 	}
-	availableContext={aiChatManager.contextManager.getAvailableContext()}
 	messages={aiChatManager.currentReply || aiChatManager.currentReasoning
 		? [
 				...aiChatManager.displayMessages,

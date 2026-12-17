@@ -51,12 +51,10 @@
 	}: Props = $props()
 
 	const placeholders: Record<AIMode, string> = {
-		[AIMode.FLOW]: 'Enter custom instructions for workflow creation and automation',
 		[AIMode.GLOBAL]: 'Enter custom instructions for workspace-wide draft assistance'
 	}
 
 	const modeLabels: Record<AIMode, string> = {
-		[AIMode.FLOW]: 'Flow Mode',
 		[AIMode.GLOBAL]: 'Global Mode'
 	}
 
