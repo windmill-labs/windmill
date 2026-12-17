@@ -7,9 +7,10 @@
 //!   verifies, and only from the app Slack named for its own token.
 //! - `own`: made while the workspace had its own Slack app. Reached only by requests its own
 //!   signing secret verifies; removed with that app's settings.
-//! - `unconfirmed`: connected before kinds were recorded. Reached as it was then, on its team (and
-//!   on its app when one was recorded), until Slack shows which app its bot token belongs to: it
-//!   is then a connection of that app, checked with the secret it was checked with before.
+//! - `unconfirmed`: connected before kinds were recorded. Reached as it was then, on its team, until
+//!   Slack shows which app its bot token belongs to (it is then a connection of that app, checked
+//!   with the secret it was checked with before) or until `slack_confirm_by`, when it is removed
+//!   and the workspace's admins are told to reconnect.
 //!
 //! The app of a connection is never taken from a request. A bot user belongs to one app in one
 //! team, so a token whose bot user (from `auth.test`, which needs no scope) is that of a known app
@@ -32,6 +33,7 @@ use crate::{
 
 pub const KIND_INSTANCE: &str = "instance";
 pub const KIND_OWN: &str = "own";
+pub const KIND_UNCONFIRMED: &str = "unconfirmed";
 
 /// A Slack Web API method's URL. Debug builds read `SLACK_API_BASE_URL`, to run against a local
 /// stand-in for Slack.
@@ -209,12 +211,11 @@ pub async fn connection_for(
 }
 
 /// Whether another workspace already holds the command script of the Slack app `w_id` is
-/// connected through: one per app in a team, as each app has its own command. The same app may be
-/// both the instance's and a workspace's own, so apps Slack named compare across kinds; an `own`
-/// connection without one may be any app, so it shares a slot with every `instance` connection of
-/// the team, and with an `own` one of the same client id. Between a connection not confirmed yet
-/// and another, the slot is judged by their recorded apps alone, as before kinds were recorded:
-/// holding the whole team would keep it from the others for as long as it stays unconfirmed.
+/// connected through: one per app in a team, as each app has its own command. A slot is held only
+/// against connections proven for the same app: an `instance` one against those Slack named the
+/// same app for; an `own` one against those of the same client id, or of the same app when Slack
+/// named one. A connection not confirmed yet, within its time to be, holds one against the others
+/// not confirmed yet and is held off by an `instance` one, as its app is not known.
 pub async fn command_script_taken(conn: &mut sqlx::PgConnection, w_id: &str) -> Result<bool> {
     Ok(sqlx::query_scalar!(
         "SELECT EXISTS (SELECT 1
@@ -223,16 +224,15 @@ pub async fn command_script_taken(conn: &mut sqlx::PgConnection, w_id: &str) -> 
              AND o.workspace_id <> $1
              AND o.slack_command_script IS NOT NULL
              AND o.slack_team_id = me.slack_team_id
-             AND CASE WHEN COALESCE(o.slack_connection_kind, 'unconfirmed') = 'unconfirmed'
-                     OR COALESCE(me.slack_connection_kind, 'unconfirmed') = 'unconfirmed'
-                 THEN o.slack_app_id = me.slack_app_id
-                     OR (o.slack_app_id IS NOT NULL AND me.slack_app_id IS NULL)
-                     OR (o.slack_app_id IS NULL AND me.slack_app_id IS NULL)
-                 ELSE o.slack_app_id = me.slack_app_id
-                     OR (o.slack_connection_kind = 'own' AND me.slack_connection_kind = 'own'
+             AND CASE o.slack_connection_kind
+                 WHEN 'unconfirmed' THEN o.slack_confirm_by > now()
+                     AND COALESCE(me.slack_connection_kind, 'unconfirmed') = 'unconfirmed'
+                 WHEN 'own' THEN (me.slack_connection_kind = 'own'
                          AND o.slack_oauth_client_id = me.slack_oauth_client_id)
-                     OR (o.slack_connection_kind <> me.slack_connection_kind
-                         AND (o.slack_app_id IS NULL OR me.slack_app_id IS NULL)) END)",
+                     OR o.slack_app_id = me.slack_app_id
+                 WHEN 'instance' THEN o.slack_app_id = me.slack_app_id
+                     OR COALESCE(me.slack_connection_kind, 'unconfirmed') = 'unconfirmed'
+                 ELSE false END)",
         w_id
     )
     .fetch_one(&mut *conn)
@@ -307,14 +307,14 @@ pub struct AppBot {
 /// to: it then becomes a connection of that app, of the kind whose secret already verifies it
 /// (see [`set_confirmed`]). Slack shows it through `bots.info` to a token with `users:read`, or
 /// through the token's bot user being `seen`'s, or that of the token of a connection in the team
-/// whose app is known. One a server predating kinds wrote is recorded as the migration records
-/// it. Until then the connection stays as it is, reached as before; it is removed only when Slack
-/// reports its token as issued in another team.
+/// whose app is known. The connection is removed, and the workspace's admins told to reconnect,
+/// when its bot token is missing, refused or of another team, or once `slack_confirm_by` has
+/// passed without confirmation. A connection a server predating kinds wrote is classified first
+/// (see [`classify_unkinded`]).
 pub async fn confirm_connection(db: &DB, w_id: &str, seen: Option<&AppBot>) -> Result<()> {
     let Some(row) = sqlx::query!(
-        "SELECT slack_team_id AS \"team_id!\", slack_name,
-                slack_connection_kind IS NULL AND slack_oauth_client_id IS NOT NULL
-                    AND slack_signing_secret IS NOT NULL AS \"own_app!\"
+        "SELECT slack_team_id AS \"team_id!\", slack_name, slack_connection_kind AS kind,
+                COALESCE(slack_confirm_by <= now(), false) AS \"expired!\"
          FROM workspace_settings
          WHERE workspace_id = $1 AND slack_team_id IS NOT NULL
              AND (slack_connection_kind IS NULL OR slack_connection_kind = 'unconfirmed')",
@@ -327,14 +327,13 @@ pub async fn confirm_connection(db: &DB, w_id: &str, seen: Option<&AppBot>) -> R
     };
     let team_id = row.team_id;
     let name = row.slack_name.unwrap_or_else(|| team_id.clone());
-    if row.own_app {
-        set_confirmed(db, w_id, &team_id, None).await?;
+    if row.kind.is_none() && classify_unkinded(db, w_id, &team_id).await? {
         return Ok(());
     }
     let Some(token) = bot_token_of(db, w_id).await? else {
-        return Ok(());
+        return drop_unconfirmed(db, w_id, &team_id, &name, "it has no bot token").await;
     };
-    match check_bot_token(&token).await {
+    let reason = match check_bot_token(&token).await {
         TokenCheck::Owner { team_id: owner, bot_id, bot_user_id, .. } if owner == team_id => {
             let app_id = match token_app(&token, bot_id.as_deref()).await {
                 AppCheck::Named(app_id) => Some(app_id),
@@ -345,15 +344,46 @@ pub async fn confirm_connection(db: &DB, w_id: &str, seen: Option<&AppBot>) -> R
                 },
             };
             if let Some(app_id) = app_id {
-                set_confirmed(db, w_id, &team_id, Some(&app_id)).await?;
+                return set_confirmed(db, w_id, &team_id, &app_id).await;
             }
-            Ok(())
+            None
         }
         TokenCheck::Owner { team_id: owner, .. } => {
-            drop_unconfirmed(db, w_id, &team_id, &name, &owner).await
+            Some(format!("its bot token belongs to Slack team {owner}"))
         }
-        TokenCheck::Refused(_) | TokenCheck::Unconfirmed(_) => Ok(()),
+        TokenCheck::Refused(e) => Some(format!("Slack no longer accepts its bot token ({e})")),
+        TokenCheck::Unconfirmed(_) => None,
+    };
+    match reason {
+        Some(reason) => drop_unconfirmed(db, w_id, &team_id, &name, &reason).await,
+        None if row.expired => {
+            let reason = "Windmill could not confirm in time which Slack app it was made with";
+            drop_unconfirmed(db, w_id, &team_id, &name, reason).await
+        }
+        None => Ok(()),
     }
+}
+
+/// Records the kind of a connection a server predating kinds wrote after the migration, from
+/// what that server recorded: `own` in a workspace with its own Slack app, `instance` when it
+/// recorded the app Slack named at connect, which it always did for one made through the
+/// instance's app. Returns whether it was recorded; otherwise it is left `unconfirmed`, with the
+/// usual time to be confirmed.
+async fn classify_unkinded(db: &DB, w_id: &str, team_id: &str) -> Result<bool> {
+    let kind = sqlx::query_scalar!(
+        "UPDATE workspace_settings
+         SET slack_connection_kind = CASE WHEN slack_oauth_client_id IS NOT NULL THEN 'own'
+                 WHEN slack_app_id IS NOT NULL THEN 'instance' ELSE 'unconfirmed' END,
+             slack_confirm_by = CASE WHEN slack_oauth_client_id IS NULL AND slack_app_id IS NULL
+                 THEN now() + interval '30 days' END
+         WHERE workspace_id = $1 AND slack_team_id = $2 AND slack_connection_kind IS NULL
+         RETURNING slack_connection_kind AS \"kind!\"",
+        w_id,
+        team_id
+    )
+    .fetch_optional(db)
+    .await?;
+    Ok(kind.is_some_and(|k| k != "unconfirmed"))
 }
 
 async fn bot_token_of(db: &DB, w_id: &str) -> Result<Option<String>> {
@@ -405,15 +435,15 @@ async fn app_of_bot_user(
 
 /// Records the app of an unconfirmed connection, keeping the secret that verifies its requests:
 /// in a workspace with its own Slack app, that app's secret (or `SLACK_SIGNING_SECRET`), so it is
-/// an `own` connection; otherwise the instance's, so an `instance` one.
-async fn set_confirmed(db: &DB, w_id: &str, team_id: &str, app_id: Option<&str>) -> Result<()> {
+/// an `own` connection; otherwise the instance's, so an `instance` one. The notice asking to
+/// reconnect before the deadline goes with it.
+async fn set_confirmed(db: &DB, w_id: &str, team_id: &str, app_id: &str) -> Result<()> {
     sqlx::query!(
         "UPDATE workspace_settings
          SET slack_connection_kind = CASE WHEN slack_oauth_client_id IS NOT NULL THEN 'own'
                  ELSE 'instance' END,
-             slack_app_id = $3
-         WHERE workspace_id = $1 AND slack_team_id = $2
-             AND (slack_connection_kind IS NULL OR slack_connection_kind = 'unconfirmed')",
+             slack_app_id = $3, slack_confirm_by = NULL, slack_connection_notice = NULL
+         WHERE workspace_id = $1 AND slack_team_id = $2 AND slack_connection_kind = 'unconfirmed'",
         w_id,
         team_id,
         app_id
@@ -428,21 +458,19 @@ async fn drop_unconfirmed(
     w_id: &str,
     team_id: &str,
     name: &str,
-    owner: &str,
+    reason: &str,
 ) -> Result<()> {
     let notice = format!(
-        "The connection to the Slack workspace '{name}' was removed: its bot token belongs to \
-         Slack team {owner}. Reconnect Slack to receive commands and messages from it again, \
-         then choose the command script again."
+        "The connection to the Slack workspace '{name}' was removed: {reason}. Reconnect Slack \
+         to receive commands and messages from it again, then choose the command script again."
     );
     let mut tx = db.begin().await?;
     let dropped = sqlx::query!(
         "UPDATE workspace_settings
          SET slack_team_id = NULL, slack_name = NULL, slack_app_id = NULL,
-             slack_connection_kind = NULL, slack_command_script = NULL,
+             slack_connection_kind = NULL, slack_confirm_by = NULL, slack_command_script = NULL,
              slack_connection_notice = $3
-         WHERE workspace_id = $1 AND slack_team_id = $2
-             AND (slack_connection_kind IS NULL OR slack_connection_kind = 'unconfirmed')",
+         WHERE workspace_id = $1 AND slack_team_id = $2 AND slack_connection_kind = 'unconfirmed'",
         w_id,
         team_id,
         notice
@@ -641,7 +669,8 @@ mod tests {
                  ('w-own', 'w-own', 'o'), ('w-known', 'w-known', 'o'), ('w-old', 'w-old', 'o'),
                  ('w-old-unknown', 'w-old-unknown', 'o'), ('w-old-seen', 'w-old-seen', 'o'),
                  ('w-old-own', 'w-old-own', 'o'), ('w-old-team', 'w-old-team', 'o'),
-                 ('w-old-no-token', 'w-old-no-token', 'o'), ('w-old-own-app', 'w-old-own-app', 'o');
+                 ('w-old-no-token', 'w-old-no-token', 'o'), ('w-old-own-app', 'w-old-own-app', 'o'),
+                 ('w-old-late', 'w-old-late', 'o'), ('w-unkinded', 'w-unkinded', 'o');
              INSERT INTO workspace_settings (workspace_id, slack_oauth_client_id,
                  slack_signing_secret, slack_team_id, slack_app_id, slack_connection_kind)
              VALUES ('w-plain', NULL, NULL, NULL, NULL, NULL),
@@ -653,9 +682,15 @@ mod tests {
                  ('w-old-own', 'client', 'secret', 'T1', NULL, NULL),
                  ('w-old-team', NULL, NULL, 'T1', NULL, 'unconfirmed'),
                  ('w-old-no-token', NULL, NULL, 'T1', NULL, 'unconfirmed'),
-                 ('w-old-own-app', 'client', NULL, 'T1', NULL, 'unconfirmed');
+                 ('w-old-own-app', 'client', NULL, 'T1', NULL, 'unconfirmed'),
+                 ('w-old-late', NULL, NULL, 'T1', NULL, 'unconfirmed'),
+                 ('w-unkinded', NULL, NULL, 'T1', 'A2', NULL);
+             UPDATE workspace_settings SET slack_confirm_by = now() + interval '1 day'
+             WHERE slack_connection_kind = 'unconfirmed';
+             UPDATE workspace_settings SET slack_confirm_by = now() - interval '1 day'
+             WHERE workspace_id = 'w-old-late';
              UPDATE workspace_settings SET slack_command_script = 'f/cmd'
-             WHERE workspace_id = 'w-old';
+             WHERE workspace_id IN ('w-old', 'w-own');
              INSERT INTO variable (workspace_id, path, value, is_secret, description)
              VALUES ('w-known', 'f/slack_bot/bot_token', 'xoxb-users-read', false, ''),
                  ('w-old', 'f/slack_bot/bot_token', 'xoxb-plain', false, ''),
@@ -663,6 +698,7 @@ mod tests {
                  ('w-old-seen', 'f/slack_bot/bot_token', 'xoxb-seen', false, ''),
                  ('w-old-team', 'f/slack_bot/bot_token', 'xoxb-other', false, ''),
                  ('w-old-own-app', 'f/slack_bot/bot_token', 'xoxb-plain', false, ''),
+                 ('w-old-late', 'f/slack_bot/bot_token', 'xoxb-unknown', false, ''),
                  ('w-own', 'f/slack_bot/bot_token', 'xoxb-plain', false, '')",
         )
         .execute(&db)
@@ -679,8 +715,8 @@ mod tests {
         );
 
         let mut conn = db.acquire().await?;
-        // Before confirmation, w-old's command script, of no recorded app, holds the slot of the
-        // team's connections of no recorded app, and not that of w-known's app.
+        // Before confirmation, w-old's command script holds the slot of the other unconfirmed
+        // connections only, and w-own's, of an app Slack has not named, none of another app.
         assert!(!super::command_script_taken(&mut conn, "w-known").await?);
         assert!(super::command_script_taken(&mut conn, "w-old-no-token").await?);
         super::check_unconfirmed_bindings(&db).await;
@@ -693,17 +729,27 @@ mod tests {
                 row("w-known", Some("T1"), Some("A1"), Some("instance")),
                 // The bot user of w-known's token, without users:read.
                 row("w-old", Some("T1"), Some("A1"), Some("instance")),
-                row("w-old-no-token", Some("T1"), None, Some("unconfirmed")),
+                row("w-old-late", None, None, None),
+                row("w-old-no-token", None, None, None),
                 row("w-old-own", Some("T1"), None, Some("own")),
                 // Its own app's secret, or SLACK_SIGNING_SECRET, still verifies it.
                 row("w-old-own-app", Some("T1"), Some("A1"), Some("own")),
                 row("w-old-seen", Some("T1"), Some("A3"), Some("instance")),
                 row("w-old-team", None, None, None),
+                // Not confirmed yet, within its time to be.
                 row("w-old-unknown", Some("T1"), None, Some("unconfirmed")),
                 row("w-own", Some("T1"), None, Some("own")),
                 row("w-plain", None, None, None),
+                row("w-unkinded", Some("T1"), Some("A2"), Some("instance")),
             ]
         );
+        let told: Vec<String> = sqlx::query_scalar(
+            "SELECT workspace_id FROM workspace_settings
+             WHERE slack_connection_notice LIKE '%Reconnect Slack%' ORDER BY workspace_id",
+        )
+        .fetch_all(&db)
+        .await?;
+        assert_eq!(told, vec!["w-old-late", "w-old-no-token", "w-old-team"]);
         // One app's command: w-old's app is w-known's.
         assert!(super::command_script_taken(&mut conn, "w-known").await?);
         assert!(!super::command_script_taken(&mut conn, "w-old-seen").await?);

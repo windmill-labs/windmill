@@ -177,9 +177,9 @@ fn signature_rejected<T>() -> Result<T> {
 /// A secret shared by several apps' workspaces (the instance's, or `SLACK_SIGNING_SECRET` behind a
 /// workspace app with no secret of its own) does not tell which app sent the request: such a
 /// workspace is reachable only by requests from `api_app_id` when that is the app Slack named for
-/// its own bot token. A connection made before kinds were recorded is reached as it was then: on
-/// its team alone when no app was recorded for it, unless one known to belong to the sending app
-/// can take the request. It is sent to be confirmed (see `slack_binding`).
+/// its own bot token. A connection made before kinds were recorded is reached as it was then, on
+/// its team alone unless one known to belong to the sending app can take the request, for a
+/// bounded time; it is sent to be confirmed (see `slack_binding`).
 #[cfg(feature = "oauth2")]
 pub async fn verify_slack_request(
     db: &DB,
@@ -189,13 +189,14 @@ pub async fn verify_slack_request(
     ts: &str,
     body: &str,
 ) -> Result<SlackRequest> {
-    use windmill_common::slack_binding::{KIND_INSTANCE, KIND_OWN};
+    use windmill_common::slack_binding::{KIND_INSTANCE, KIND_OWN, KIND_UNCONFIRMED};
     let matches = slack_signature_matcher(sig, ts, body);
     let instance_verified = instance_verified(&matches);
 
     let workspaces = sqlx::query!(
         "SELECT workspace_id, slack_connection_kind, slack_signing_secret, slack_app_id,
-                slack_oauth_client_id IS NOT NULL AS \"own_app!\"
+                slack_oauth_client_id IS NOT NULL AS \"own_app!\",
+                COALESCE(slack_confirm_by > now(), false) AS \"in_time!\"
          FROM workspace_settings WHERE slack_team_id = $1",
         team_id
     )
@@ -218,13 +219,16 @@ pub async fn verify_slack_request(
                 }
                 (own, true)
             }
-            _ => {
+            // Connected before kinds were recorded: reached on its team, through the secret it
+            // was checked with then, until confirmed or until its time to be runs out.
+            Some(KIND_UNCONFIRMED) if w.in_time => {
                 unconfirmed.push(w.workspace_id.clone());
-                if w.slack_app_id.is_some() && !app_matches {
-                    other_app.push(w.workspace_id);
-                    continue;
-                }
-                (w.own_app, app_matches)
+                (w.own_app, false)
+            }
+            // Written by a server predating kinds, or past its time: reached by nothing.
+            _ => {
+                unconfirmed.push(w.workspace_id);
+                continue;
             }
         };
         let verified = workspace_verified(own, w.slack_signing_secret, instance_verified, &matches);
@@ -796,15 +800,19 @@ pub async fn try_answer(db: &DB, msg: SlackMessage) -> Result<bool> {
     .await?;
     let thread = sqlx::query!(
         "SELECT workspace_id, agent_path FROM slack_thread_agent
-         WHERE slack_team_id = $1 AND channel_id = $2 AND thread_ts = $3",
+         WHERE slack_team_id = $1 AND channel_id = $2 AND thread_ts = $3
+             AND workspace_id = ANY($4)
+         ORDER BY created_at",
         msg.team_id,
         msg.channel_id,
-        thread_root
+        thread_root,
+        &msg.verified
     )
-    .fetch_optional(db)
+    .fetch_all(db)
     .await?
+    .into_iter()
     // A thread's agent answers only while it is still shared here.
-    .and_then(|t| {
+    .find_map(|t| {
         shared
             .iter()
             .find(|s| s.workspace_id == t.workspace_id && s.agent_path == t.agent_path)
@@ -882,11 +890,12 @@ async fn start_answer(
     msg: SlackMessage,
 ) -> Result<bool> {
     let first = sqlx::query_scalar!(
-        "INSERT INTO slack_answered_message (slack_team_id, channel_id, ts)
-         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING true",
+        "INSERT INTO slack_answered_message (slack_team_id, channel_id, ts, workspace_id)
+         VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING true",
         msg.team_id,
         msg.channel_id,
-        msg.ts
+        msg.ts,
+        w_id
     )
     .fetch_optional(db)
     .await?
@@ -1426,13 +1435,20 @@ mod tests {
     ) -> anyhow::Result<()> {
         sqlx::raw_sql(
             "INSERT INTO workspace (id, name, owner) VALUES ('w-one', 'w-one', 'o'), ('w-two', 'w-two', 'o'),
-                 ('w-old', 'w-old', 'o'), ('w-own', 'w-own', 'o');
+                 ('w-old', 'w-old', 'o'), ('w-own', 'w-own', 'o'), ('w-late', 'w-late', 'o'),
+                 ('w-unkinded', 'w-unkinded', 'o');
              INSERT INTO workspace_settings (workspace_id, slack_team_id, slack_app_id,
                  slack_connection_kind, slack_oauth_client_id, slack_signing_secret)
              VALUES ('w-one', 'T1', 'AONE', 'instance', NULL, NULL),
                  ('w-two', 'T1', 'ATWO', 'instance', NULL, NULL),
                  ('w-old', 'T1', NULL, 'unconfirmed', NULL, NULL),
-                 ('w-own', 'T1', NULL, 'own', 'client', 'own-secret')",
+                 ('w-own', 'T1', NULL, 'own', 'client', 'own-secret'),
+                 ('w-late', 'T1', NULL, 'unconfirmed', NULL, NULL),
+                 ('w-unkinded', 'T1', NULL, NULL, NULL, NULL);
+             UPDATE workspace_settings SET slack_confirm_by = now() + interval '1 day'
+             WHERE workspace_id = 'w-old';
+             UPDATE workspace_settings SET slack_confirm_by = now() - interval '1 day'
+             WHERE workspace_id = 'w-late'",
         )
         .execute(&db)
         .await?;
@@ -1447,7 +1463,8 @@ mod tests {
         };
         // No instance secret is set here, so requests go unverified: an instance connection is
         // still reached only from its own app, an own one only through its own secret, which this
-        // request fails, and an unconfirmed one on its team when no other connection takes it.
+        // request fails, and an unconfirmed one on its team when no other connection takes it, until
+        // its time to be confirmed has passed. One with no kind is reached by nothing.
         assert_eq!(reach(Some("AONE")).await?, vec!["w-one".to_string()]);
         assert_eq!(reach(Some("ATWO")).await?, vec!["w-two".to_string()]);
         assert_eq!(reach(Some("ATHREE")).await?, vec!["w-old".to_string()]);
