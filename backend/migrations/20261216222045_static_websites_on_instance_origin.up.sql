@@ -1,11 +1,13 @@
 -- Static websites are served on the instance's own origin only when this setting is on.
 -- Instances that already serve one keep doing so, and their superadmins are told where to
--- change it.
+-- change it. A fork's websites are sandboxed whatever the setting, so they do not count.
 INSERT INTO global_settings (name, value)
 SELECT 'static_websites_on_instance_origin', 'true'::jsonb
 WHERE EXISTS (
-    SELECT 1 FROM http_trigger
-    WHERE is_static_website AND static_asset_config IS NOT NULL
+    SELECT 1 FROM http_trigger t
+    JOIN workspace w ON w.id = t.workspace_id
+    WHERE t.is_static_website AND t.static_asset_config IS NOT NULL
+        AND w.parent_workspace_id IS NULL
 )
 ON CONFLICT (name) DO NOTHING;
 
@@ -20,6 +22,8 @@ SELECT
     false,
     false
 WHERE EXISTS (
-    SELECT 1 FROM http_trigger
-    WHERE is_static_website AND static_asset_config IS NOT NULL
+    SELECT 1 FROM http_trigger t
+    JOIN workspace w ON w.id = t.workspace_id
+    WHERE t.is_static_website AND t.static_asset_config IS NOT NULL
+        AND w.parent_workspace_id IS NULL
 );
