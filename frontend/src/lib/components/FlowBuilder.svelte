@@ -88,7 +88,6 @@
 		applyFirstDeployMembers,
 		type FirstDeployChoice
 	} from './itemSettings/FirstDeployDialog.svelte'
-	import ShareButton from './itemSettings/ShareButton.svelte'
 	import Awareness from './Awareness.svelte'
 	import { getAllModules } from './flows/flowExplorer'
 	import { type FlowCopilotContext } from './copilot/flow'
@@ -1455,15 +1454,8 @@
 	function getMoreItems(): Item[] {
 		const leadingItems = [
 			...diffMenuItems,
-			...(ownsPageHeader
-				? [
-						{
-							displayName: 'Share',
-							icon: UserPlus,
-							disabled: neverDeployed,
-							action: openShare
-						}
-					]
+			...(offersSharing && deployedRowPath
+				? [{ displayName: 'Manage access', icon: UserPlus, action: openShare }]
 				: []),
 			...baseMenuItems
 		]
@@ -1861,14 +1853,6 @@
 							{@render previewButtons()}
 						{/if}
 
-						{#if offersSharing}
-							<ShareButton
-								deployed={!neverDeployed}
-								iconOnly={compactTopbar}
-								unifiedSize={headerBtnSize}
-								onclick={openShare}
-							/>
-						{/if}
 						<DeployButton
 							bind:this={deployButton}
 							on:save={async ({ detail }) => await handleSaveFlow(detail)}
@@ -1968,14 +1952,6 @@
 				{/if}
 
 				<OpenInSessionButton source={headerSessionOpen} />
-				{#if !phoneTopbar}
-					<ShareButton
-						deployed={!neverDeployed}
-						iconOnly={compactTopbar}
-						unifiedSize={headerBtnSize}
-						onclick={openShare}
-					/>
-				{/if}
 				<DeployButton
 					bind:this={deployButton}
 					on:save={async ({ detail }) => await handleSaveFlow(detail)}
