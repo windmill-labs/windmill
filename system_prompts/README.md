@@ -4,7 +4,7 @@ The single source of the AI guidance Windmill ships: what an agent needs to know
 itself to write flows, scripts, apps, pipelines, resources, triggers and schedules. Two consumers
 are built from it:
 
-- **the chat** (the frontend AI chat: flow, script, app and global modes), through the
+- **the chat** (the frontend AI chat), through the
   `$system_prompts` alias to `auto-generated/`;
 - **the CLI** (`wmill init` / `wmill refresh prompts`), as the skills embedded in
   `cli/src/guidance/skills.gen.ts`, next to the `AGENTS.wmill.md` template in
@@ -87,11 +87,9 @@ file used as `cli_intro` reads better than a file that is mostly fences.
 - **In `cli/src/guidance/core.ts`** (`AGENTS.wmill.md`): project-level CLI workflow — which skill
   to use, deploying, debugging jobs.
 
-A file in `TOPICS` names no chat tool, not even inside a `chat-only` fence: it reaches every chat
-mode (flow mode's system prompt, global mode's `get_instructions`), each with its own tool names,
-and `global/sessionToolset.test.ts` fails a prompt that names a tool its session lacks. Describe the
-action instead ("the flow write tools refuse such a name") and name the tool in TypeScript. The one
-exception is `flow-chat-special-modules.md`, which only flow mode reads.
+A file in `TOPICS` names no chat tool, not even inside a `chat-only` fence: it reaches the chat
+through `get_instructions`, and `global/sessionToolset.test.ts` fails a prompt that names a tool
+its session lacks. Describe the action instead ("the flow write tools refuse such a name") and name the tool in TypeScript.
 
 ## Regenerating
 

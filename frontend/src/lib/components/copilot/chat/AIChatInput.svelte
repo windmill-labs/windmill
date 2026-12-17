@@ -185,8 +185,6 @@
 		}
 
 		switch (chatHost.mode) {
-			case AIMode.FLOW:
-				return 'Modify this flow...'
 			case AIMode.GLOBAL:
 				return globalSuggestion
 			default:
@@ -601,9 +599,7 @@
 
 	// Modes that show the rich textarea with @-context support (workspace
 	// scripts, workspace flows, code blocks, DBs, etc.).
-	const isContextEnabledMode = $derived(
-		chatHost.mode === AIMode.FLOW || chatHost.mode === AIMode.GLOBAL
-	)
+	const isContextEnabledMode = $derived(chatHost.mode === AIMode.GLOBAL)
 
 	const pickChips = $derived((selectedContext ?? []).filter(isPickContext))
 
@@ -777,13 +773,6 @@
 	 * second click does not repeat a question the draft already opens with. */
 	export function prefill(text: string) {
 		if (!draft.text.startsWith(text)) draft.text = `${text}${draft.text}`
-		focusInput()
-	}
-
-	/** Insert a plain @filename mention for an attached file (used by the @ menu Files category). */
-	export function insertFileMention(name: string) {
-		const sep = draft.text.length === 0 || draft.text.endsWith(' ') ? '' : ' '
-		draft.text = `${draft.text}${sep}${formatMention(name)} `
 		focusInput()
 	}
 

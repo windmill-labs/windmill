@@ -1,7 +1,6 @@
 import type { Tool } from './shared'
 import { groupingToolsOf, type GroupingTools } from './toolGroups'
 import { assembleGlobalTools } from './global/globalAssembly'
-import { flowTools } from './flow/core'
 import { fetchWebPageTool, searchWebTool } from './web/core'
 
 /** Every tool any copilot mode can offer, each mode assembled with every option on. A
@@ -15,7 +14,6 @@ export function everyChatTool(): Tool<any>[] {
 			pipelineFolders: [''],
 			mcpServers: [{ path: '' }]
 		}),
-		...flowTools,
 		// Added per request by withWebSearchFallback, so no assembly above carries them.
 		searchWebTool,
 		fetchWebPageTool
