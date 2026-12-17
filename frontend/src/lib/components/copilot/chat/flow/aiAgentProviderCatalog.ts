@@ -6,7 +6,6 @@ import {
 	fetchAvailableModels
 } from '../../lib'
 import {
-	collectAiAgentProviderRefs,
 	isModelId,
 	sanitizeModelListing,
 	selectAiAgentProviderCandidates,
@@ -104,27 +103,11 @@ export function getAiAgentProviderCatalog(
 	return promise
 }
 
-/**
- * The catalog a set of flow modules should be validated against, or undefined when no AI agent
- * step states its own provider — in which case nothing is fetched at all.
- *
- * A resource the cached catalog does not know is re-read once with the cache bypassed before it
- * can be rejected, so a resource created since the catalog was built (by this chat, or in another
- * tab) is not turned away for the rest of the TTL.
- */
-export async function getAiAgentProviderCatalogFor(
-	workspace: string | undefined,
-	modules: unknown
-): Promise<AiAgentProviderCatalog | undefined> {
-	const { needsCatalog, resourceRefs } = collectAiAgentProviderRefs(modules)
-	if (!needsCatalog) {
-		return undefined
-	}
-	return getAiAgentProviderCatalogForRefs(workspace, resourceRefs)
-}
-
-/** `getAiAgentProviderCatalogFor` for modules whose steps state a provider and reference
- * `resourceRefs`, as the server reports them when a flow write needs the catalog. */
+/** The catalog for modules whose steps state a provider and reference `resourceRefs`, as the
+ * server reports them when a flow write needs the catalog. A resource the cached catalog does
+ * not know is re-read once with the cache bypassed before it can be rejected, so a resource
+ * created since the catalog was built (by this chat, or in another tab) is not turned away for
+ * the rest of the TTL. */
 export async function getAiAgentProviderCatalogForRefs(
 	workspace: string | undefined,
 	resourceRefs: string[]

@@ -7062,7 +7062,7 @@ async fn test_flow_substep_tag_availability_check(db: Pool<Postgres>) -> anyhow:
     let error_result = result.json_result().unwrap();
     let error_message = error_result["error"]["message"].as_str().unwrap_or("");
     assert!(
-        error_message.contains("an instance superadmin"),
+        error_message.contains("Only a superadmin running a job directly"),
         "the refusal should say why: {error_message}"
     );
 

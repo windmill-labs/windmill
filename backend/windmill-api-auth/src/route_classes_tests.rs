@@ -526,3 +526,297 @@ fn every_run_route_checks_the_role() {
         starts && !crate::starts_run(path)
     });
 }
+
+/// Where each module mounted without a workspace in `windmill-api/src/lib.rs` defines its
+/// services and handlers. A file that is absent (an enterprise file in a build without them) is
+/// skipped.
+const GLOBAL_MODULES: &[(&str, &[&str])] = &[
+    ("ai", &["windmill-api/src/ai.rs"]),
+    ("apps", &["windmill-api/src/apps.rs"]),
+    (
+        "apps_oss",
+        &[
+            "windmill-api/src/apps_oss.rs",
+            "windmill-api/src/apps_ee.rs",
+        ],
+    ),
+    (
+        "concurrency_groups",
+        &[
+            "windmill-api/src/concurrency_groups.rs",
+            "windmill-api-jobs/src/concurrency_groups.rs",
+        ],
+    ),
+    ("db_health", &["windmill-api/src/db_health.rs"]),
+    ("docs", &["windmill-api/src/docs/mod.rs"]),
+    ("embeddings", &["windmill-api-embeddings/src/lib.rs"]),
+    ("flows", &["windmill-api-flows/src/flows.rs"]),
+    (
+        "git_sync_oss",
+        &[
+            "windmill-api/src/git_sync_oss.rs",
+            "windmill-api/src/git_sync_ee.rs",
+        ],
+    ),
+    ("groups", &["windmill-api-groups/src/groups.rs"]),
+    ("health", &["windmill-api/src/health.rs"]),
+    (
+        "indexer_oss",
+        &[
+            "windmill-api/src/indexer_oss.rs",
+            "windmill-api/src/indexer_ee.rs",
+        ],
+    ),
+    ("integration", &["windmill-api/src/integration.rs"]),
+    ("jobs", &["windmill-api/src/jobs.rs"]),
+    (
+        "mcp_oauth_oss",
+        &[
+            "windmill-api/src/mcp_oauth_oss.rs",
+            "windmill-api/src/mcp_oauth_ee.rs",
+        ],
+    ),
+    (
+        "oauth2_oss",
+        &[
+            "windmill-api/src/oauth2_oss.rs",
+            "windmill-api/src/oauth2_ee.rs",
+        ],
+    ),
+    (
+        "oauth_server",
+        &[
+            "windmill-api/src/mcp/oauth_server.rs",
+            "windmill-api/src/mcp/role_access.rs",
+        ],
+    ),
+    (
+        "oidc_oss",
+        &[
+            "windmill-api/src/oidc_oss.rs",
+            "windmill-api/src/oidc_ee.rs",
+        ],
+    ),
+    (
+        "saml_oss",
+        &[
+            "windmill-api/src/saml_oss.rs",
+            "windmill-api/src/saml_ee.rs",
+        ],
+    ),
+    (
+        "scim_oss",
+        &[
+            "windmill-api/src/scim_oss.rs",
+            "windmill-api/src/scim_ee.rs",
+        ],
+    ),
+    ("scripts", &["windmill-api-scripts/src/scripts.rs"]),
+    ("service_logs", &["windmill-api/src/service_logs.rs"]),
+    (
+        "teams_oss",
+        &[
+            "windmill-api/src/teams_oss.rs",
+            "windmill-api/src/teams_ee.rs",
+        ],
+    ),
+    (
+        "token",
+        &[
+            "windmill-api/src/token.rs",
+            "windmill-api/src/admin_reliance.rs",
+        ],
+    ),
+    (
+        "users",
+        &[
+            "windmill-api/src/users.rs",
+            "windmill-api-users/src/users.rs",
+            "windmill-api/src/offboarding.rs",
+            "windmill-api/src/users_oss.rs",
+            "windmill-api/src/users_ee.rs",
+        ],
+    ),
+    (
+        "windmill_api_agent_workers",
+        &[
+            "windmill-api-agent-workers/src/lib.rs",
+            "windmill-api-agent-workers/src/ee.rs",
+        ],
+    ),
+    ("windmill_api_configs", &["windmill-api-configs/src/lib.rs"]),
+    ("windmill_api_debug", &["windmill-api-debug/src/lib.rs"]),
+    (
+        "windmill_api_schedule",
+        &["windmill-api-schedule/src/lib.rs"],
+    ),
+    (
+        "windmill_api_settings",
+        &["windmill-api-settings/src/lib.rs"],
+    ),
+    ("windmill_api_workers", &["windmill-api-workers/src/lib.rs"]),
+    (
+        "workspaces",
+        &[
+            "windmill-api-workspaces/src/workspaces.rs",
+            "windmill-api-workspaces/src/workspaces_extra.rs",
+        ],
+    ),
+    // The routers `lib.rs` builds into locals before mounting them.
+    ("mcp_list_tools_service", &["windmill-api/src/mcp/core.rs"]),
+    ("mcp_toolset_service", &["windmill-api/src/mcp/core.rs"]),
+];
+
+/// Reads of the caller's admin claim. On a route with no workspace the claim speaks for no
+/// workspace, and instance rights come from the account (`is_instance_admin`).
+const ADMIN_CLAIM_READS: &[&str] = &["authed.is_admin", "auth.is_admin"];
+
+/// Handlers that read the claim without deciding anything on it.
+const ADMIN_CLAIM_REPORTS: &[(&str, &str)] = &[(
+    "introspect_token",
+    "describes the presented token, resolving it in the workspace the query names",
+)];
+
+fn source_if_present(file: &str) -> Option<String> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    std::fs::read_to_string(root.join(file)).ok()
+}
+
+/// `(prefix, service)` of every router mounted outside `/w/{workspace}` in the API router.
+fn global_mounts() -> Vec<(String, String)> {
+    let src = source("windmill-api/src/lib.rs");
+    let start = src
+        .find(".nest(\"/workspaces\", workspaces::global_service())")
+        .expect("the first global mount");
+    let end = start
+        + src[start..]
+            .find("\"/openapi.json\"")
+            .expect("the last global route");
+    let section = &src[start..end];
+    let bytes = section.as_bytes();
+    let mut out = Vec::new();
+    let mut workspaced_until = 0;
+    for (at, _) in section.match_indices(".nest(") {
+        if at < workspaced_until {
+            continue;
+        }
+        let (mut depth, mut close) = (1, at + ".nest(".len());
+        while depth > 0 && close < bytes.len() {
+            match bytes[close] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            close += 1;
+        }
+        let inner = section[at + ".nest(".len()..close - 1].trim_start();
+        let Some(prefix) = inner.strip_prefix('"').and_then(|r| r.split('"').next()) else {
+            continue;
+        };
+        if prefix.contains("/w/") {
+            workspaced_until = close;
+            continue;
+        }
+        let mut seen = BTreeSet::new();
+        for (i, _) in inner.match_indices("service") {
+            let tail = &inner[i + "service".len()..];
+            let ident_end = tail
+                .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .unwrap_or(tail.len());
+            let path_start = inner[..i]
+                .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+                .map_or(0, |p| p + 1);
+            let path = &inner[path_start..i + "service".len() + ident_end];
+            if seen.insert(path.to_string()) {
+                out.push((prefix.to_string(), path.to_string()));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn no_route_without_a_workspace_reads_the_admin_claim() {
+    let modules: BTreeMap<_, _> = GLOBAL_MODULES.iter().copied().collect();
+    let mut failures = Vec::new();
+    let mut handlers_checked = 0;
+    for (prefix, service) in global_mounts() {
+        let mut parts: Vec<&str> = service.split("::").collect();
+        let service_fn = parts.pop().unwrap_or_default();
+        let module = parts.last().copied().unwrap_or(service_fn);
+        let Some(files) = modules.get(module) else {
+            failures.push(format!(
+                "{prefix}: `{service}` is mounted without a workspace; list the files of \
+                 `{module}` in GLOBAL_MODULES"
+            ));
+            continue;
+        };
+        let all = files
+            .iter()
+            .filter_map(|f| source_if_present(f))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if all.is_empty() {
+            continue;
+        }
+        let service_fn = match service_fn {
+            "mcp_list_tools_service" => "list_tools_service",
+            "mcp_toolset_service" => "toolset_service",
+            other => other,
+        };
+        // A service may assemble others (`.merge(inner_service())`, `.nest(..)`) by name.
+        let mut pending = vec![service_fn.to_string()];
+        let mut services = BTreeSet::new();
+        while let Some(name) = pending.pop() {
+            if !services.insert(name.clone()) {
+                continue;
+            }
+            for body in bodies(&all, &name) {
+                for (i, _) in body.match_indices("service(") {
+                    let ident_start = body[..i]
+                        .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .map_or(0, |p| p + 1);
+                    pending.push(format!("{}service", &body[ident_start..i]));
+                }
+            }
+        }
+        for name in &services {
+            for body in bodies(&all, name) {
+                for (path, method, handler) in routes(body) {
+                    if ADMIN_CLAIM_REPORTS.iter().any(|(h, _)| *h == handler) {
+                        continue;
+                    }
+                    for handler_body in bodies(&all, &handler) {
+                        handlers_checked += 1;
+                        if let Some(read) =
+                            ADMIN_CLAIM_READS.iter().find(|r| handler_body.contains(*r))
+                        {
+                            failures.push(format!(
+                                "{method} {prefix}{path} -> {handler} reads `{read}`"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        handlers_checked > 100,
+        "found only {handlers_checked} handlers"
+    );
+    let lib = source("windmill-api-auth/src/lib.rs");
+    for gate in ["is_instance_admin", "require_instance_admin"] {
+        for body in bodies(&lib, gate) {
+            if body.contains(".is_admin") {
+                failures.push(format!("`{gate}` reads the admin claim"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "Routes mounted without a workspace must decide instance rights from the account \
+         (`is_instance_admin`, `require_super_admin`, `require_devops_role`), not from the \
+         token's admin claim, which applies only in the workspaces the token names:\n{}",
+        failures.join("\n")
+    );
+}

@@ -123,6 +123,21 @@ Symbols, not line numbers, are cited: they drift less.
   route verdict is `check_route_layer` (`windmill-api-auth/src/auth.rs`), the function the auth
   extractor runs, plus the runnable scope of the run-by-path endpoints (`run_by_path_scope`); a
   handler that checks a scope of its own and is missing there gets an over-reported "allowed".
+- **Instance rights come from the account, never from `is_admin`.** `is_instance_admin` and
+  `require_instance_admin` (`windmill-api-auth/src/lib.rs`) are superadmin checks by email, as
+  `require_super_admin` is; `ApiAuthed::is_admin` is a claim about a workspace. Both JWT arms
+  (`jwt_` in `auth.rs`, `jwt_ext_` in `ee.rs`) therefore clear `is_admin` on a route that names no
+  workspace, and a JWT whose claims name workspaces (every one the server signs, and an external
+  one with `workspace_id`/`workspace_ids`) is held there to
+  `check_workspace_bound_token_for_global_route` (`scopes.rs`): the job-token list plus
+  `workspaces/users` and `workers/list`, which the session and MCP tools read, and `DELETE
+  workspaces/delete/{id}` for a workspace the token names (`delete_fork`). `jwt_workspace_binding`
+  (`auth.rs`) reads the binding by stripping prefixes exactly as the auth arms do, repeats
+  included, and holds a payload it cannot read as bound: a mismatch would let a token past the
+  list. A workspace-bound
+  `token` row resolves on no global route at all. `route_classes_tests.rs`
+  (`no_route_without_a_workspace_reads_the_admin_claim`) reads every router mounted outside
+  `/w/{workspace}` and fails when a handler reads the claim.
 - **`max_token_expiration_days`** caps `POST /users/tokens/create` and `tokens/impersonate`, by
   shortening the stored expiration (`cap_token_expiration`), never by refusing: `wmill user
   create-token` and the editor's language-server token pick a lifetime without reading the
@@ -170,12 +185,19 @@ Symbols, not line numbers, are cited: they drift less.
   account holds, since a session carries them all. A job started by such a token runs with its
   capped `is_admin` (and a `$WM_TOKEN` cannot reach `tokens/create`); but what the token deploys
   or schedules runs later as its owner (`fetch_authed_from_permissioned_as`), with every right of
-  the account, as with scoped tokens. Losing superadmin follows the owner without
-  help from the caller: the deferred trigger `password_superadmin_demote_tokens` clears the column
-  on every token of an address that, at commit, no longer has a superadmin `password` row
-  (demotion, deletion, an import's delete-and-reinsert), and evicts each through
-  `notify_token_invalidation`. An email change does not fire it, since SCIM's rename leaves the
-  tokens under the old address. A promotion grants it to no existing token. The MCP OAuth approve
+  the account but superadmin, as with scoped tokens. **A stored run identity is never a superadmin
+  acting**, whoever it names: triggers, apps and captures rebuild it with
+  `fetch_api_authed_from_permissioned_as`, which sets `super_admin_withheld`, and schedules, flow
+  steps and tasks lift custom tag restrictions only for the reserved internal identities
+  (`run_identity_lifts_tag_restrictions`). So where the custom tags are checked, only a superadmin
+  starting a job directly, from their session or a token minted with superadmin, may use a tag
+  reserved for other workspaces. A deployed app's component runs are not checked against them (only
+  a preview's are, in `execute_component`). Losing superadmin follows the owner without help from
+  the caller: the deferred trigger `password_superadmin_demote_tokens` clears the column on every
+  token of an address that, at commit, no longer has a superadmin `password` row (demotion,
+  deletion, an import's delete-and-reinsert), and evicts each through `notify_token_invalidation`.
+  An email change does not fire it, since SCIM's rename leaves the tokens under the old address.
+  A promotion grants it to no existing token. The MCP OAuth approve
   stores the `super_admin` and `admin` requests on its code and refresh rows, and each exchange
   re-checks `password`; `admin` is off unless the consent page's "Workspace admin rights" is on
   (rows approved before the column existed keep it on). A new path minting a token must ask the same questions, or it reaches a different

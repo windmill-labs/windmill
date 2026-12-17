@@ -44,9 +44,7 @@ async fn list_concurrency_groups(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
 ) -> JsonResult<Vec<ConcurrencyGroups>> {
-    // Instance-global: the listing spans every workspace's concurrency keys, so a job
-    // token's workspace-admin claim must not reach it (mirrors the prune route below).
-    require_instance_admin(&authed)?;
+    require_instance_admin(&db, &authed).await?;
 
     let concurrency_counts = sqlx::query_as::<_, (String, i64)>(
         "SELECT concurrency_id, (select COUNT(*) from jsonb_object_keys(job_uuids)) as n_job_uuids FROM concurrency_counter",
@@ -69,11 +67,9 @@ async fn prune_concurrency_group(
     Extension(db): Extension<DB>,
     Path(concurrency_key): Path<String>,
 ) -> JsonResult<()> {
-    // Global concurrency-group pruning gated on the caller's own is_admin claim,
-    // so a job token (capped at workspace admin) must not pass.
-    if !is_instance_admin(&authed) {
+    if !is_instance_admin(&db, &authed).await? {
         return Err(PermissionDenied(
-            "Only administrators can delete concurrency groups".to_string(),
+            "Only superadmins can delete concurrency groups".to_string(),
         ));
     }
     let mut tx = db.begin().await?;

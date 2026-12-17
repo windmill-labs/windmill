@@ -8104,6 +8104,7 @@ enum BatchRerunEvalError {
 }
 
 async fn batch_rerun_compute_js_expression(
+    workspace: &str,
     expr: String,
     job: BatchReRunQueryReturnType,
 ) -> Result<Box<RawValue>, BatchRerunEvalError> {
@@ -8112,7 +8113,7 @@ async fn batch_rerun_compute_js_expression(
         .map_err(|e| BatchRerunEvalError::Other(Error::ExecutionErr(e.to_string())))?;
     let mut globals = std::collections::HashMap::new();
     globals.insert("job".to_string(), job_value);
-    windmill_jseval::eval_simple_js(expr, globals)
+    windmill_jseval::eval_simple_js(workspace, expr, globals)
         .await
         .map_err(|e| {
             let err = Error::ExecutionErr(e.to_string());
@@ -8333,7 +8334,7 @@ async fn batch_rerun_handle_job(
                         windmill_jseval::EVAL_TIMEOUT_MS
                     )));
                 }
-                let value = match batch_rerun_compute_js_expression(expr.clone(), job.clone()).await
+                let value = match batch_rerun_compute_js_expression(&w_id, expr.clone(), job.clone()).await
                 {
                     Err(BatchRerunEvalError::TimeLimit(e)) => {
                         timed_out.insert(expr.clone());

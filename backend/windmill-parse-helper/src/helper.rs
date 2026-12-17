@@ -1,12 +1,40 @@
 //! The helper process: answers parse requests read from stdin, one at a time, until stdin closes.
 
-use std::io::{BufReader, BufWriter};
+use std::cell::RefCell;
+use std::io::{BufReader, BufWriter, StdinLock, StdoutLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::config::config;
-use crate::ops::{execute, ParseOutput};
-use crate::protocol::{read_frame, write_frame, Request, Response};
+use crate::ops::{execute, ParseOp, ParseOutput};
+use crate::protocol::{read_frame, write_frame, FromHelper, Request, Response};
+
+thread_local! {
+    /// The helper's pipes to its parent, there while it serves requests.
+    static IO: RefCell<Option<(BufReader<StdinLock<'static>>, BufWriter<StdoutLock<'static>>)>> =
+        const { RefCell::new(None) };
+}
+
+/// Asks the parent for a value while an operation runs, and waits for its answer. Outside a
+/// helper process, or once the parent is gone, the answer is empty.
+pub(crate) fn host_call(kind: &str, arg: &str) -> String {
+    IO.with_borrow_mut(|io| {
+        let Some((input, output)) = io.as_mut() else {
+            return String::new();
+        };
+        let ask = FromHelper::Host { kind: kind.to_string(), arg: arg.to_string() };
+        let Ok(bytes) = serde_json::to_vec(&ask) else {
+            return String::new();
+        };
+        if write_frame(output, &bytes).is_err() {
+            std::process::exit(0);
+        }
+        match read_frame(input, config().max_expression_bytes) {
+            Ok(Some(frame)) => serde_json::from_slice::<String>(&frame).unwrap_or_default(),
+            _ => std::process::exit(0),
+        }
+    })
+}
 
 /// Exit code of a helper that stopped itself because a parse outlived twice its timeout.
 pub(crate) const SELF_TIMEOUT_EXIT: i32 = 86;
@@ -46,12 +74,18 @@ pub fn run() -> ! {
         })
         .expect("cannot start the parse helper watchdog");
 
-    let max_request = config().max_request_bytes;
-    let max_response = config().max_response_bytes;
-    let mut input = BufReader::new(std::io::stdin().lock());
-    let mut output = BufWriter::new(std::io::stdout().lock());
+    // A request is checked against its own limit by the parent, before it is sent.
+    let max_request = config().max_request_bytes.max(config().max_expression_bytes);
+    IO.set(Some((
+        BufReader::new(std::io::stdin().lock()),
+        BufWriter::new(std::io::stdout().lock()),
+    )));
     loop {
-        let frame = match read_frame(&mut input, max_request) {
+        let frame = IO.with_borrow_mut(|io| {
+            let (input, _) = io.as_mut().expect("set above");
+            read_frame(input, max_request)
+        });
+        let frame = match frame {
             Ok(Some(frame)) => frame,
             Ok(None) => std::process::exit(0),
             Err(e) => {
@@ -59,6 +93,7 @@ pub fn run() -> ! {
                 std::process::exit(1);
             }
         };
+        let mut is_expression = false;
         let response: Response = match serde_json::from_slice::<Request>(&frame) {
             Ok(req) => {
                 drop(frame);
@@ -68,6 +103,7 @@ pub fn run() -> ! {
                     Ordering::Relaxed,
                 );
                 let op = req.op;
+                is_expression = matches!(op, ParseOp::Extension { .. });
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(op)))
                     .unwrap_or_else(|payload| {
                         let msg = payload
@@ -88,15 +124,25 @@ pub fn run() -> ! {
             )]))
             .unwrap_or_default()
         });
+        let max_response = if is_expression {
+            config().max_expression_bytes
+        } else {
+            config().max_response_bytes
+        };
         if bytes.len() > max_response {
             bytes = serde_json::to_vec(&Err::<ParseOutput, _>(vec![format!(
-                "the parse result is {} bytes, over the limit of {} bytes",
+                "{} is {} bytes, over the limit of {} bytes",
+                if is_expression { "the result" } else { "the parse result" },
                 bytes.len(),
                 max_response,
             )]))
             .unwrap_or_default();
         }
-        if write_frame(&mut output, &bytes).is_err() {
+        let written = IO.with_borrow_mut(|io| {
+            let (_, output) = io.as_mut().expect("set above");
+            write_frame(output, &bytes)
+        });
+        if written.is_err() {
             std::process::exit(0);
         }
     }

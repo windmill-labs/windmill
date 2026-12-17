@@ -15892,6 +15892,7 @@ dependencies = [
  "windmill-dep-map",
  "windmill-git-sync",
  "windmill-indexer",
+ "windmill-jseval",
  "windmill-object-store",
  "windmill-operator",
  "windmill-parse-helper",
@@ -16865,11 +16866,13 @@ dependencies = [
  "mappable-rc",
  "regex",
  "rquickjs",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
  "uuid",
  "windmill-common",
+ "windmill-parse-helper",
 ]
 
 [[package]]

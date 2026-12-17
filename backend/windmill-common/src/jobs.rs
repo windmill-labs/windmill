@@ -777,7 +777,9 @@ pub async fn check_tag_available_for_workspace_internal(
             };
             return Err(Error::BadRequest(format!(
                 "Tag {tag} is not available in workspace {w_id}: the custom tag {} restricts it \
-                 to other workspaces{overridden}",
+                 to other workspaces{overridden}. Only a superadmin running a job directly can \
+                 use it from {w_id}, not a trigger, a schedule or a flow, whoever it runs as. To \
+                 use it here, a superadmin can add {w_id} to the custom tag",
                 confining.authored(name)
             )));
         } else {

@@ -41,7 +41,6 @@
 	import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 	import { Drawer } from '$lib/components/common'
 	import DeployOverrideConfirmationModal from '$lib/components/common/confirmationModal/DeployOverrideConfirmationModal.svelte'
-	import AIChangesWarningModal from '$lib/components/copilot/chat/flow/AIChangesWarningModal.svelte'
 
 	import { getContext, onDestroy, setContext, untrack, type Snippet } from 'svelte'
 	import PageHeaderContent from '$lib/components/PageHeaderContent.svelte'
@@ -125,7 +124,6 @@
 	import { getUserExt } from '$lib/user'
 	import { Triggers } from './triggers/triggers.svelte'
 	import { StepsInputArgs } from './flows/stepsInputArgs.svelte'
-	import { aiChatManager } from './copilot/chat/AIChatManager.svelte'
 	import type { GraphModuleState } from './graph'
 	import { validateRetryConfig } from '$lib/utils'
 	import {
@@ -302,10 +300,6 @@
 	)
 	let confirmDeploymentCallback: (toDeploy: DraftChangesToDeploy) => void = () => {}
 
-	// AI changes warning modal
-	let aiChangesWarningOpen = $state(false)
-	let aiChangesConfirmCallback = $state<() => void>(() => {})
-
 	// Flow preview
 	let flowPreviewButtons: FlowPreviewButtons | undefined = $state()
 	const flowPreviewContent = $derived(flowPreviewButtons?.getFlowPreviewContent())
@@ -375,22 +369,6 @@
 	const offersSharing = $derived(ownsPageHeader || inSessionPane)
 
 	setFlowPanelPlacementTelemetry(!inSessionPane)
-
-	function hasAIChanges(): boolean {
-		return aiChatManager.flowAiChatHelpers?.hasPendingChanges() ?? false
-	}
-
-	function withAIChangesWarning(callback: () => void) {
-		if (hasAIChanges()) {
-			aiChangesConfirmCallback = () => {
-				aiChatManager.flowAiChatHelpers?.rejectAllModuleActions()
-				callback()
-			}
-			aiChangesWarningOpen = true
-		} else {
-			callback()
-		}
-	}
 
 	export function getInitialAndModifiedValues(): SavedAndModifiedValue {
 		return {
@@ -573,9 +551,7 @@
 	}
 
 	async function deployFlow(deploymentMsg?: string) {
-		withAIChangesWarning(async () => {
-			await handleSaveFlowInternal(deploymentMsg)
-		})
+		void handleSaveFlowInternal(deploymentMsg)
 	}
 
 	let shareDialog: ShareDialog | undefined = $state()
@@ -665,8 +641,8 @@
 					).values()
 				]
 			} catch (err: any) {
-				// This runs before the try below, and `withAIChangesWarning` invokes its callback without
-				// awaiting, so a rejection here would be unhandled: the button would do nothing at all,
+				// This runs before the try below, and `deployFlow` does not await the save, so a
+				// rejection here would be unhandled: the button would do nothing at all,
 				// with no toast and no `onDeployError`. Report it the way the rest of the save does.
 				// Deploying anyway is not the fallback — this throws only when an agent's unsaved changes
 				// cannot be read, which is exactly when the dialog must not claim there are none.
@@ -962,7 +938,7 @@
 	}
 
 	// Re-resolve linked agents whenever the set of links changes. Wholesale replacements — undo/redo,
-	// YAML or AI apply, session restore — swap `agent` without re-running initFlowState, and the step
+	// a YAML edit, an AI session's draft write, session restore — swap `agent` without re-running initFlowState, and the step
 	// editor only watches the step it is mounted on, so an unselected step would keep showing (and
 	// binding against) the previous agent's tools.
 	let linkedAgentRefs = $derived(
@@ -1546,10 +1522,7 @@
 		() => deployedRowPath
 	)
 
-	function onCustomUiChange(
-		customUi: FlowBuilderWhitelabelCustomUi | undefined,
-		hasAiDiff: boolean
-	) {
+	function onCustomUiChange(customUi: FlowBuilderWhitelabelCustomUi | undefined) {
 		baseMenuItems = [
 			...(customUi?.topBar?.history != false
 				? [
@@ -1573,8 +1546,7 @@
 						{
 							displayName: 'Edit in YAML',
 							icon: FileJson,
-							action: () => yamlEditorDrawer?.openDrawer(),
-							disabled: hasAiDiff
+							action: () => yamlEditorDrawer?.openDrawer()
 						}
 					]
 				: []),
@@ -1651,8 +1623,7 @@
 		initialPath && initialPath != '' && opWorkspace && untrack(() => loadTriggers())
 	})
 	$effect.pre(() => {
-		const hasAiDiff = aiChatManager.flowAiChatHelpers?.hasPendingChanges() ?? false
-		customUi && untrack(() => onCustomUiChange(customUi, hasAiDiff))
+		customUi && untrack(() => onCustomUiChange(customUi))
 	})
 
 	export async function loadFlowState() {
@@ -1772,8 +1743,6 @@
 	}}
 	on:confirmed={handleDraftChangesConfirmed}
 />
-
-<AIChangesWarningModal bind:open={aiChangesWarningOpen} onConfirm={aiChangesConfirmCallback} />
 
 {#key renderCount}
 	{#if editRights.roleCanAuthor('flow')}
