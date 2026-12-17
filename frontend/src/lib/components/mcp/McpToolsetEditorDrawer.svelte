@@ -8,11 +8,12 @@
 	import { MCP_ROLE_INSTRUCTIONS_MAX_CHARS } from '$lib/workspaceRoles'
 	import { sendUserToast } from '$lib/toast'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
-	import { Eye, Save, Share2 } from 'lucide-svelte'
+	import { Eye, Save } from 'lucide-svelte'
 	import {
 		createMcpToolset,
 		parseToolsetScopeString,
 		previewMcpToolsetTools,
+		setMcpToolsetEnabled,
 		toolsetMcpUrl,
 		toolsetScopesToStrings,
 		updateMcpToolset,
@@ -23,19 +24,20 @@
 	interface Props {
 		workspace: string
 		onSaved?: (path: string) => void
-		onShare?: (path: string) => void
 	}
 
-	let { workspace, onSaved, onShare }: Props = $props()
+	let { workspace, onSaved }: Props = $props()
 
 	let drawer: Drawer | undefined = $state()
 	let isEdit = $state(false)
+	let canEdit = $state(true)
 	let originalPath = $state('')
 	let path = $state('')
 	let pathError = $state('')
 	let description = $state('')
 	let instructions = $state('')
 	let enabled = $state(true)
+	let togglingEnabled = $state(false)
 	let scopeString = $state('')
 	let initialScope = $state('')
 	let saving = $state(false)
@@ -53,6 +55,7 @@
 
 	export function openNew() {
 		isEdit = false
+		canEdit = true
 		originalPath = ''
 		path = ''
 		pathError = ''
@@ -66,8 +69,9 @@
 		drawer?.openDrawer()
 	}
 
-	export function openEdit(toolset: McpToolset) {
+	export function openEdit(toolset: McpToolset, editable = true) {
 		isEdit = true
+		canEdit = editable
 		originalPath = toolset.path
 		path = toolset.path
 		pathError = ''
@@ -80,6 +84,22 @@
 		saveError = ''
 		formKey += 1
 		drawer?.openDrawer()
+	}
+
+	async function handleToggleEnabled(next: boolean) {
+		if (!isEdit || !canEdit || !originalPath) return
+		togglingEnabled = true
+		try {
+			await setMcpToolsetEnabled(workspace, originalPath, next)
+			enabled = next
+			logFeatureUsage('mcp_toolset', 'crud', { key: 'update' })
+			sendUserToast(`${originalPath} ${next ? 'enabled' : 'disabled'}`)
+			onSaved?.(originalPath)
+		} catch (e: any) {
+			sendUserToast(`Failed to update ${originalPath}: ${e?.message ?? String(e)}`, true)
+		} finally {
+			togglingEnabled = false
+		}
 	}
 
 	async function handlePreviewTools() {
@@ -147,20 +167,15 @@
 
 <Drawer bind:this={drawer} size="800px">
 	<DrawerContent
-		title={isEdit ? `Edit MCP server` : `New MCP server`}
+		fullScreen
+		title={isEdit
+			? canEdit
+				? `Edit MCP server ${originalPath}`
+				: `View MCP server ${originalPath}`
+			: 'New MCP server'}
 		on:close={() => drawer?.closeDrawer()}
 	>
 		{#snippet actions()}
-			{#if isEdit && onShare}
-				<Button
-					variant="default"
-					unifiedSize="sm"
-					startIcon={{ icon: Share2 }}
-					onclick={() => onShare?.(originalPath)}
-				>
-					Share
-				</Button>
-			{/if}
 			<Button
 				variant="default"
 				unifiedSize="sm"
@@ -171,16 +186,26 @@
 			>
 				Preview tools
 			</Button>
-			<Button
-				variant="accent"
-				unifiedSize="sm"
-				startIcon={{ icon: Save }}
-				loading={saving}
-				disabled={!path || Boolean(pathError) || !hasSelection || instructionsTooLong}
-				onclick={handleSave}
-			>
-				{isEdit ? 'Save' : 'Create'}
-			</Button>
+			{#if isEdit}
+				<Toggle
+					checked={enabled}
+					disabled={!canEdit || togglingEnabled}
+					options={{ right: 'enable', left: 'disable' }}
+					on:change={(e) => handleToggleEnabled(e.detail)}
+				/>
+			{/if}
+			{#if !isEdit || canEdit}
+				<Button
+					variant="accent"
+					unifiedSize="sm"
+					startIcon={{ icon: Save }}
+					loading={saving}
+					disabled={!path || Boolean(pathError) || !hasSelection || instructionsTooLong}
+					onclick={handleSave}
+				>
+					{isEdit ? 'Save' : 'Create'}
+				</Button>
+			{/if}
 		{/snippet}
 
 		<div class="flex flex-col gap-5 py-1">
@@ -201,6 +226,7 @@
 						kind="mcp_toolset"
 						namePlaceholder="crm_tools"
 						workspaceOverride={workspace}
+						disabled={isEdit && !canEdit}
 					/>
 					<p class="text-2xs text-secondary">
 						Folder and extra permissions on this path control who can connect to this MCP server.
@@ -223,16 +249,6 @@
 					</div>
 				{/if}
 
-				<div class="flex items-center justify-between rounded-md border border-light px-3 py-2">
-					<div class="flex flex-col">
-						<span class="text-xs font-semibold text-emphasis">Enabled</span>
-						<span class="text-2xs text-secondary">
-							Disabled MCP servers reject incoming requests without deleting the configuration.
-						</span>
-					</div>
-					<Toggle bind:checked={enabled} size="sm" />
-				</div>
-
 				<div class="flex flex-col gap-1">
 					<label for="mcp-toolset-description" class="text-xs font-semibold text-emphasis">
 						Description <span class="font-normal text-secondary">(optional)</span>
@@ -240,14 +256,19 @@
 					<TextInput
 						inputProps={{
 							id: 'mcp-toolset-description',
-							placeholder: 'Short summary shown in the MCP servers list'
+							placeholder: 'Short summary shown in the MCP servers list',
+							disabled: isEdit && !canEdit
 						}}
 						bind:value={description}
 						size="sm"
 					/>
 				</div>
 
-				<div class="flex flex-col gap-1.5">
+				<div
+					class="flex flex-col gap-1.5 {isEdit && !canEdit
+						? 'pointer-events-none opacity-70'
+						: ''}"
+				>
 					<span class="text-xs font-semibold text-emphasis">Exposed scripts and flows</span>
 					<McpScopeSelector
 						workspaceId={workspace}
@@ -277,6 +298,7 @@
 							id: 'mcp-toolset-instructions',
 							rows: 4,
 							maxlength: MCP_ROLE_INSTRUCTIONS_MAX_CHARS,
+							disabled: isEdit && !canEdit,
 							placeholder:
 								'Guidance sent to the MCP client on connect (e.g. when to call which tool, conventions, caveats)'
 						}}
