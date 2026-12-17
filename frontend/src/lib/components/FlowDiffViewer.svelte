@@ -1,11 +1,17 @@
 <script lang="ts">
 	import { Loader2 } from 'lucide-svelte'
+	import type { OpenFlow } from '$lib/gen'
+	import { untrack } from 'svelte'
+	import YAML from 'yaml'
+	import { Alert } from './common'
+	import { computeFlowGraphDiff } from './flows/flowDiff'
 	import Tabs from './common/tabs/Tabs.svelte'
 	import Tab from './common/tabs/Tab.svelte'
 
 	interface Props {
 		beforeYaml: string
 		afterYaml: string
+		preferChangedView?: boolean
 		/** Side-by-side vs unified. Leave undefined to let
 		 * FlowGraphDiffViewer show its own user-facing toggle (matches the
 		 * pre-fork-diff-drawer behavior). */
@@ -22,12 +28,36 @@
 	let {
 		beforeYaml,
 		afterYaml,
+		preferChangedView = false,
 		inlineDiff = undefined,
 		disableAutoInline = false,
 		beforeMissing = false,
 		afterMissing = false
 	}: Props = $props()
-	let diffMode: 'yaml' | 'graph' = $state('graph')
+
+	const emptyFlow: OpenFlow = { summary: '', value: { modules: [] } }
+
+	function parseFlow(yaml: string, side: 'before' | 'after', missing: boolean) {
+		if (missing) return { flow: emptyFlow }
+		try {
+			const flow = YAML.parse(yaml) as OpenFlow | null
+			if (Array.isArray(flow?.value?.modules)) return { flow }
+			return { error: `Missing steps in the ${side} flow` }
+		} catch (error) {
+			return {
+				error: `Error parsing ${side} flow: ${error instanceof Error ? error.message : error}`
+			}
+		}
+	}
+
+	const before = $derived(parseFlow(beforeYaml, 'before', beforeMissing))
+	const after = $derived(parseFlow(afterYaml, 'after', afterMissing))
+	const graphDiff = $derived(
+		before.flow && after.flow ? computeFlowGraphDiff(before.flow, after.flow) : undefined
+	)
+	let diffMode = $state(
+		untrack(() => (preferChangedView && !graphDiff?.hasChanges ? 'yaml' : 'graph'))
+	)
 </script>
 
 <div class="flex flex-col h-full min-h-[500px]">
@@ -53,12 +83,21 @@
 					readOnly
 				/>
 			{/await}
-		{:else}
+		{:else if before.flow && after.flow && graphDiff}
 			{#await import('$lib/components/FlowGraphDiffViewer.svelte')}
 				<Loader2 class="animate-spin" />
 			{:then Module}
-				<Module.default {beforeYaml} {afterYaml} {beforeMissing} {afterMissing} {inlineDiff} />
+				<Module.default
+					beforeFlow={before.flow}
+					afterFlow={after.flow}
+					beforeActions={graphDiff.beforeActions}
+					{beforeMissing}
+					{afterMissing}
+					{inlineDiff}
+				/>
 			{/await}
+		{:else}
+			<Alert type="error" title="Parse Error">{before.error ?? after.error}</Alert>
 		{/if}
 	</div>
 </div>
