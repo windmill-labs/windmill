@@ -1116,9 +1116,22 @@ async fn webhook_payload(
     let preprocessor_args = args.clone().to_args_from_format(RunnableFormat {
         has_preprocessor: true,
         version: RunnableFormatVersion::V2,
+        takes_wm_event: false,
     })?;
 
-    let main_args = args.to_main_args()?;
+    let takes_wm_event = crate::triggers::trigger_helpers::runnable_takes_wm_event(
+        &db,
+        &w_id,
+        &path.to_path(),
+        matches!(runnable_kind, RunnableKind::Flow),
+        &TriggerKind::Webhook,
+    )
+    .await;
+    let main_args = args.to_args_from_format(RunnableFormat {
+        has_preprocessor: false,
+        version: RunnableFormatVersion::V2,
+        takes_wm_event,
+    })?;
 
     insert_capture_payload(
         &db,
@@ -1168,7 +1181,9 @@ async fn gcp_payload(
 
     let (payload, trigger_info) = process_google_push_request(headers, request).await?;
 
-    let (main_args, preprocessor_args) = GcpTrigger::build_capture_payloads(&payload, trigger_info);
+    let (main_args, preprocessor_args) =
+        GcpTrigger::build_capture_payloads_for(&db, &w_id, &path, is_flow, &payload, trigger_info)
+            .await;
 
     let _ = insert_capture_payload(
         &db,
@@ -1231,8 +1246,15 @@ async fn azure_payload(
 
     for event in cloud_events {
         let (payload, trigger_info) = cloud_event_to_args(&event, &headers_map);
-        let (main_args, preprocessor_args) =
-            AzureTrigger::build_capture_payloads(&payload, trigger_info);
+        let (main_args, preprocessor_args) = AzureTrigger::build_capture_payloads_for(
+            &db,
+            &w_id,
+            &path,
+            is_flow,
+            &payload,
+            trigger_info,
+        )
+        .await;
         let _ = insert_capture_payload(
             &db,
             &w_id,
@@ -1296,22 +1318,14 @@ async fn http_payload(
     let headers = build_headers(&args.0.metadata.headers, None, true, false);
     let query = build_query(args.0.metadata.query.as_deref(), None, true, false);
 
-    // A deployed runnable that declares `wm_trigger` gets it on the live route, so its
-    // capture carries it too; an undeployed one (being edited) falls back to the body.
-    let takes_wm_trigger =
-        match windmill_common::runnable_ref::RunnableRef::from_path(&path, is_flow) {
-            Ok(runnable) => matches!(
-                crate::triggers::trigger_helpers::get_runnable_format(
-                    crate::triggers::trigger_helpers::RunnableId::from_ref(&runnable),
-                    &w_id,
-                    &db,
-                    &TriggerKind::Http,
-                )
-                .await,
-                Ok(RunnableFormat { version: RunnableFormatVersion::V1, has_preprocessor: false })
-            ),
-            Err(_) => false,
-        };
+    let takes_wm_event = crate::triggers::trigger_helpers::runnable_takes_wm_event(
+        &db,
+        &w_id,
+        &path,
+        is_flow,
+        &TriggerKind::Http,
+    )
+    .await;
     let wrap_body = http_trigger_config.wrap_body.unwrap_or(false);
 
     let preprocessor_args = args
@@ -1326,10 +1340,11 @@ async fn http_payload(
         )
         .map_err(|e| e.into_response())?;
 
-    let main_args = if takes_wm_trigger {
-        args.to_args_with_wm_trigger(
+    let main_args = if takes_wm_event {
+        args.to_args_with_wm_event(
             &http_trigger_config.route_path,
             &route_path,
+            "",
             &params,
             wrap_body,
             headers,

@@ -6805,6 +6805,14 @@ impl PushArgsOwned {
         };
         PushArgsOwned { args: omit(self.args), extra: self.extra.map(omit) }
     }
+
+    /// Sets the `wm_event` argument a trigger fills. In `extra`, which wins over `args`, so
+    /// the caller's payload cannot supply it.
+    pub fn insert_wm_event(&mut self, wm_event: Box<RawValue>) {
+        self.extra
+            .get_or_insert_default()
+            .insert("wm_event".to_string(), wm_event);
+    }
 }
 
 pub fn empty_result() -> Box<RawValue> {

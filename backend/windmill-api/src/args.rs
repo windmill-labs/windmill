@@ -423,11 +423,21 @@ struct WebhookPreprocessorEvent {
     query: HashMap<String, Box<RawValue>>,
 }
 
+/// The `wm_event` argument: the v2 preprocessor's `event` without the body, which the
+/// runnable already receives as its own arguments.
+#[derive(Serialize)]
+struct WebhookWmEvent {
+    kind: &'static str,
+    headers: HashMap<String, Box<RawValue>>,
+    query: HashMap<String, Box<RawValue>>,
+}
+
 impl WebhookArgs {
     pub fn to_main_args(self) -> Result<PushArgsOwned, Error> {
         self.to_args_from_format(RunnableFormat {
             has_preprocessor: false,
             version: RunnableFormatVersion::V2,
+            takes_wm_event: false,
         })
     }
 
@@ -461,6 +471,14 @@ impl WebhookArgs {
         // don't get a stray `_wm_traceparent` arg key.
         let trace_context = inbound_traceparent(&self.metadata.headers);
 
+        let wm_event = runnable_format.takes_wm_event.then(|| {
+            to_raw_value(&WebhookWmEvent {
+                kind: "webhook",
+                headers: build_headers(&self.metadata.headers, None, true, true),
+                query: build_query(self.metadata.query.as_deref(), None, true, true),
+            })
+        });
+
         // Webhooks are authenticated by Windmill (a webhook capture stands in for one).
         let headers = build_headers(
             &self.metadata.headers,
@@ -477,7 +495,9 @@ impl WebhookArgs {
         );
 
         let mut push_args = match runnable_format {
-            RunnableFormat { has_preprocessor: true, version: RunnableFormatVersion::V2 } => {
+            RunnableFormat {
+                has_preprocessor: true, version: RunnableFormatVersion::V2, ..
+            } => {
                 let mut args = HashMap::new();
 
                 args.insert(
@@ -544,6 +564,10 @@ impl WebhookArgs {
         // the captured value as a reserved arg key — it rides the `args` jsonb
         // like `_ENTRYPOINT_OVERRIDE`; normal scripts never see it (args are
         // bound by declared parameter name).
+        if let Some(wm_event) = wm_event {
+            push_args.insert_wm_event(wm_event);
+        }
+
         push_args.args.remove(WM_TRACEPARENT);
         if let Some(ref mut extra) = push_args.extra {
             extra.remove(WM_TRACEPARENT);

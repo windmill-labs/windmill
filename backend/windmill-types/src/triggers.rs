@@ -83,6 +83,9 @@ pub enum HubOrWorkspaceId {
 pub struct RunnableFormat {
     pub version: RunnableFormatVersion,
     pub has_preprocessor: bool,
+    /// The runnable has no preprocessor and declares a `wm_event` argument, which the
+    /// trigger fills with its metadata.
+    pub takes_wm_event: bool,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, Copy)]
