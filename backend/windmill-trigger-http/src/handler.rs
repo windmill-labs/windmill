@@ -181,7 +181,7 @@ fn static_website_folder(
         .storage
         .as_deref()
         .filter(|s| !s.is_empty() && *s != windmill_types::s3::DEFAULT_STORAGE);
-    Some((storage, config.s3.trim_end_matches('/')))
+    Some((storage, config.s3.trim_matches('/')))
 }
 
 /// A static website runs in the browser of whoever opens it, under the instance's own address,

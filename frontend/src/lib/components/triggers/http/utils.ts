@@ -329,7 +329,9 @@ export function nonAdminFolderWriteAccess(
 	if (!item.advanced_permissions) {
 		return { writable: true, reason: 'this storage has no permission rules' }
 	}
-	const prefix = folder.replace(/\/+$/, '') + '/'
+	// Object keys carry no leading slash, and the bucket root is the empty prefix.
+	const trimmed = folder.replace(/^\/+|\/+$/g, '')
+	const prefix = trimmed === '' ? '' : trimmed + '/'
 	for (const rule of item.advanced_permissions) {
 		const pattern = rule.pattern.replace(/\{[a-z_]+\}/g, '*')
 		const wildcard = pattern.search(/[*?[{]/)

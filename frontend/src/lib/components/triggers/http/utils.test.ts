@@ -15,6 +15,7 @@ describe('nonAdminFolderWriteAccess', () => {
 		const lfs = { advanced_permissions: [rule('u/{username}/**', 'read,write')] }
 		expect(nonAdminFolderWriteAccess(lfs, undefined, 'u/alice/site')?.writable).toBe(true)
 		expect(nonAdminFolderWriteAccess(lfs, undefined, 'site')?.writable).toBe(false)
+		expect(nonAdminFolderWriteAccess(lfs, undefined, '/u/alice/site/')?.writable).toBe(true)
 	})
 
 	it('lets the first rule covering the folder decide', () => {
@@ -27,6 +28,9 @@ describe('nonAdminFolderWriteAccess', () => {
 			advanced_permissions: [rule('site/private/**', 'read'), rule('**', 'read,write')]
 		}
 		expect(nonAdminFolderWriteAccess(partialDeny, undefined, 'site')?.writable).toBe(true)
+		// The bucket root holds every member's own prefix.
+		const own = { advanced_permissions: [rule('u/{username}/**', 'write'), rule('**', 'read')] }
+		expect(nonAdminFolderWriteAccess(own, undefined, '/')?.writable).toBe(true)
 	})
 
 	it('reads the named secondary storage', () => {
