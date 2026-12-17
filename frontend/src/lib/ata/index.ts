@@ -13,6 +13,7 @@ import { mapModuleNameToModule } from './edgeCases'
 
 export interface ATABootstrapConfig {
 	root: string
+	signal?: AbortSignal
 	scriptPath?: string
 	/** A object you pass in to get callbacks */
 	delegate: {
@@ -78,7 +79,8 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 	let estimatedToDownload = 0
 	let estimatedDownloaded = 0
 
-	let resLimit = { usage: 0 }
+	const { signal } = config
+	const resLimit = { usage: 0, signal }
 
 	return async (initialSourceFile: string | DepsToGet) => {
 		estimatedToDownload = 0
@@ -90,6 +92,7 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 		let nb = 0
 		let time = new Date().getTime()
 		while (todo.length && nb < 200 && new Date().getTime() - time < 1000 * 15) {
+			if (signal?.aborted) return
 			const current = todo.shift()!
 			nb += 1
 			const deps = await resolveDeps(current, i, resLimit)
@@ -102,7 +105,7 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 				next = []
 			}
 		}
-		if (estimatedDownloaded > 0) {
+		if (!signal?.aborted && estimatedDownloaded > 0) {
 			config.delegate.finished?.(fsMap)
 		}
 	}
@@ -161,6 +164,7 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 		const trees = await Promise.all(
 			depsToGet.map((f) => getFileTreeForModuleWithTag(f.module, f.version, f.raw, resLimit))
 		)
+		if (signal?.aborted) return []
 		const reportOverBudget = (results: object[], names: string[]) => {
 			if (!isOverlimit(resLimit)) return
 			results.forEach((t, i) => {
@@ -196,6 +200,7 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 			)
 		)
 
+		if (signal?.aborted) return []
 		reportOverBudget(
 			dtTrees,
 			mightBeOnDT.map((f) => `@types/${getDTName(f.raw)}`)
@@ -218,8 +223,10 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 			const pkgJSON = await getDTSFileForModuleWithVersion(
 				tree.moduleName,
 				tree.version,
-				'/package.json'
+				'/package.json',
+				signal
 			)
+			if (signal?.aborted) return []
 			let prefix = `/node_modules/${tree.raw}`
 			if (dtTreesOnly.includes(tree))
 				prefix = `/node_modules/@types/${getDTName(tree.raw).replace('types__', '')}`
@@ -247,8 +254,10 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 					const dtsCode = await getDTSFileForModuleWithVersion(
 						dts.moduleName,
 						dts.moduleVersion,
-						dts.path
+						dts.path,
+						signal
 					)
+					if (signal?.aborted) return
 					estimatedDownloaded++
 					if (dtsCode instanceof Error) {
 						// TODO?

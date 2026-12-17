@@ -6,7 +6,9 @@ const holders = new Map<string, { count: number; lib: { dispose(): void } }>()
 // disposable on replacement. Keep the current one until the last editor closes.
 export function extraLibSession() {
 	const paths = new Set<string>()
+	const controller = new AbortController()
 	return {
+		signal: controller.signal,
 		add(content: string, path: string) {
 			const held = holders.get(path)
 			if (!held) {
@@ -20,6 +22,7 @@ export function extraLibSession() {
 			paths.add(path)
 		},
 		release() {
+			controller.abort()
 			for (const path of paths) {
 				const held = holders.get(path)!
 				if (--held.count === 0) {

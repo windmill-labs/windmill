@@ -1849,7 +1849,7 @@
 			const project = projectRoot(scriptLang)
 
 			const addLibraryToRuntime = async (code: string, _path: string) => {
-				if (destroyed || ataLibs !== libs) return
+				if (libs.signal.aborted) return
 				const path = project + _path
 				let uri = mUri.parse(path)
 				console.log('adding library to runtime', path)
@@ -1862,7 +1862,7 @@
 			}
 
 			const addLocalFile = async (code: string, _path: string) => {
-				if (destroyed || ataLibs !== libs) return
+				if (libs.signal.aborted) return
 				let p = new URL(_path, uri).href
 				let nuri = mUri.parse(p)
 				console.log('adding local file', _path, nuri.toString())
@@ -1891,10 +1891,11 @@
 			}
 			await initWasmTs()
 			const root = await genRoot(hostname)
-			if (destroyed || ataLibs !== libs) return
+			if (destroyed || libs.signal.aborted) return
 			console.log('SETUP TYPE ACQUISITION', { root, path })
 			ata = setupTypeAcquisition({
 				projectName: 'Windmill',
+				signal: libs.signal,
 				depsParser: (c) => {
 					return parseTypescriptDeps(c)
 				},

@@ -49,8 +49,13 @@ export async function lintTypescriptCode(
 	await initWasmTs()
 	const libs: Record<string, string> = {}
 	const imports = parseTypescriptDeps(code)
-	const acquired = await withDeadline(acquireTypes(code, language, libs), TYPES_DEADLINE_MS)
+	const controller = new AbortController()
+	const acquired = await withDeadline(
+		acquireTypes(code, language, libs, controller.signal),
+		TYPES_DEADLINE_MS
+	)
 	if (!acquired) {
+		controller.abort()
 		return { status: 'incomplete', reason: "the imported packages' types did not load in time" }
 	}
 	if (acquired.overBudget) {
@@ -101,13 +106,15 @@ export async function lintTypescriptCode(
 async function acquireTypes(
 	code: string,
 	language: TsLintLanguage,
-	libs: Record<string, string>
+	libs: Record<string, string>,
+	signal: AbortSignal
 ): Promise<{ failedModules: Set<string>; overBudget: boolean }> {
 	const failedModules = new Set<string>()
 	let overBudget = false
 	if (language === 'nativets') return { failedModules, overBudget }
 	const ata = setupTypeAcquisition({
 		projectName: 'Windmill',
+		signal,
 		root: '',
 		depsParser: (c) => parseTypescriptDeps(c).filter((d) => !isTypescriptRelativePath(d)),
 		logger: {
