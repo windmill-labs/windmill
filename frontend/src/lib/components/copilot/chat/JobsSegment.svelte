@@ -7,7 +7,18 @@
 	import { zIndexes } from '$lib/zIndexes'
 	import JobStatusIcon from '$lib/components/runs/JobStatusIcon.svelte'
 	import TimeAgo from '$lib/components/TimeAgo.svelte'
-	import { ChevronUp, Hourglass, ThumbsUp, TimerOff } from 'lucide-svelte'
+	import type { BadgeColor } from '$lib/components/common/badge/model'
+	import {
+		Ban,
+		Calendar,
+		Check,
+		ChevronUp,
+		CirclePlay,
+		Hourglass,
+		ThumbsUp,
+		TimerOff,
+		X
+	} from 'lucide-svelte'
 	import { slide } from 'svelte/transition'
 	import { untrack } from 'svelte'
 	import { JobService, type Job } from '$lib/gen'
@@ -41,13 +52,23 @@
 	const queuedCount = $derived(
 		jobs.filter((j) => j.status === 'queued' || j.status === 'scheduled').length
 	)
-	// A finished job counts as reviewed once its row has shown its terminal status in an open
-	// list, so it is marked from the row: a folded panel section renders no rows. The flag
-	// lives on the job (persisted with it), so review state survives a reload.
+	// A finished job counts as reviewed once its row has shown its terminal status on screen,
+	// so it is marked from the row: a folded panel section renders no rows, and a row
+	// scrolled out of the list waits until it is scrolled into view. The flag lives on the
+	// job (persisted with it), so review state survives a reload.
 	function markSeenWhenShown(job: ChatJob) {
-		return () => {
-			if (listShown && isTerminal(job.status) && !job.reviewed)
-				aiChatManager.markJobsReviewed([job.jobId])
+		return (row: HTMLElement) => {
+			if (!listShown || !isTerminal(job.status) || job.reviewed) return
+			const observer = new IntersectionObserver(
+				(entries) => {
+					if (!entries.some((e) => e.intersectionRatio >= 0.5)) return
+					observer.disconnect()
+					aiChatManager.markJobsReviewed([job.jobId])
+				},
+				{ threshold: 0.5 }
+			)
+			observer.observe(row)
+			return () => observer.disconnect()
 		}
 	}
 	// Only unreviewed jobs feed the terminal readout: an outcome the user already
@@ -206,6 +227,34 @@
 	)
 	const chipElapsed = $derived(runningJob ? formatElapsed(now - runningJob.createdAt) : '')
 
+	// A folded Jobs section counts its jobs by status, with the icons and colours of the rows'
+	// own status badges (JobStatusIcon), live ones first.
+	const STATUS_BADGES: {
+		status: ChatJobStatus
+		color: BadgeColor
+		icon: typeof Hourglass
+		title: (n: number) => string
+	}[] = [
+		{
+			status: 'suspended',
+			color: 'violet',
+			icon: Hourglass,
+			title: (n) => `${n} waiting for approval`
+		},
+		{ status: 'running', color: 'yellow', icon: CirclePlay, title: (n) => `${n} running` },
+		{ status: 'queued', color: 'gray', icon: Hourglass, title: (n) => `${n} queued` },
+		{ status: 'scheduled', color: 'blue', icon: Calendar, title: (n) => `${n} scheduled` },
+		{ status: 'failure', color: 'red', icon: X, title: (n) => `${n} failed` },
+		{ status: 'success', color: 'green', icon: Check, title: (n) => `${n} succeeded` },
+		{ status: 'canceled', color: 'gray', icon: Ban, title: (n) => `${n} canceled` }
+	]
+	const statusCounts = $derived(
+		jobs.reduce<Partial<Record<ChatJobStatus, number>>>((counts, j) => {
+			counts[j.status] = (counts[j.status] ?? 0) + 1
+			return counts
+		}, {})
+	)
+
 	// Popover rows: live jobs pinned to the top, then newest first.
 	const sortedJobs = $derived(
 		[...jobs].sort((a, b) => {
@@ -330,14 +379,15 @@
 	     implies aria-live="polite". -->
 	<div class="sr-only" role="status">{announcement}</div>
 	{#snippet inlineSummary()}
-		<span class="flex shrink-0 items-center gap-1.5">
-			<span
-				class={`size-[7px] shrink-0 rounded-full ${segment.dot} ${segment.pulse ? 'motion-safe:animate-pulse' : ''}`}
-			></span>
-			<span class={segment.danger ? 'text-red-500' : 'text-hint'}>
-				{runningJob ? `running ${chipElapsed}` : segment.text}
-			</span>
-		</span>
+		{#each STATUS_BADGES as s (s.status)}
+			{@const n = statusCounts[s.status] ?? 0}
+			{#if n > 0}
+				<Badge small color={s.color} baseClass="tabular-nums !px-1.5" title={s.title(n)}>
+					<s.icon size={12} />
+					{n}
+				</Badge>
+			{/if}
+		{/each}
 	{/snippet}
 	<SessionStatusPopover
 		bind:open

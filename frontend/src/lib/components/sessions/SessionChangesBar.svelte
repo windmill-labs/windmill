@@ -333,14 +333,6 @@
 		return cut < 0 ? [label, ''] : [label.slice(cut + 1), label.slice(0, cut)]
 	}
 
-	// Only draft-vs-deployed drives the color: stale/failed live in the drawer's
-	// deploy model, not here.
-	const editsTextClass = $derived(
-		dockCounts.draft > 0
-			? 'text-indigo-600 dark:text-indigo-300'
-			: 'text-green-600 dark:text-green-400'
-	)
-
 	const pinCount = $derived(runtime?.manager.pinnedMessages.length ?? 0)
 	const contextLines = $derived(runtime ? sessionContextLines(runtime.manager) : [])
 	/** Edits, artifacts and jobs belong to the session's workspace, so a session whose
@@ -454,7 +446,15 @@
 </script>
 
 {#snippet editsSummary()}
-	<span class={editsTextClass}>{editsLabel}</span>
+	{#if dockCounts.draft > 0}
+		<Badge small color="indigo" baseClass="tabular-nums">
+			{dockCounts.draft}
+			{dockCounts.draft === 1 ? 'draft' : 'drafts'}
+		</Badge>
+	{/if}
+	{#if dockCounts.deployed > 0}
+		<Badge small color="green" baseClass="tabular-nums">{dockCounts.deployed} deployed</Badge>
+	{/if}
 {/snippet}
 
 {#snippet reviewAndDeploy()}

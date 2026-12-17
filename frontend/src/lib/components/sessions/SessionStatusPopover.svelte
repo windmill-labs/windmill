@@ -203,8 +203,8 @@
 					{/if}
 				{/each}
 			</div>
-			{#if footer}
-				<div class={inline ? 'pt-2' : 'shrink-0 border-t py-1'}>
+			{#if footer && !inline}
+				<div class="shrink-0 border-t py-1">
 					{@render footer()}
 				</div>
 			{/if}
@@ -213,7 +213,12 @@
 {/snippet}
 
 {#if inline}
-	<SessionPanelSection heading={inline.heading} count={items.length} summary={inline.summary}>
+	<SessionPanelSection
+		heading={inline.heading}
+		count={items.length}
+		summary={inline.summary}
+		{footer}
+	>
 		{@render list()}
 	</SessionPanelSection>
 {:else}

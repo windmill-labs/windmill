@@ -330,6 +330,27 @@
 	let panelButtonTarget = $state<HTMLElement | undefined>(undefined)
 	let chatColumnWidth = $state(0)
 	const panelDocked = $derived(chatColumnWidth >= SESSION_PANEL_DOCK_MIN_PX)
+	// The height the composer takes at the bottom of the chat row. The panel ends above it,
+	// so drawn over the transcript it never covers the message being written.
+	let composerSpace = $state(0)
+	function measureComposer(row: HTMLElement) {
+		let composer: Element | null = null
+		const observer = new ResizeObserver(measure)
+		function measure() {
+			const found = row.querySelector('[data-session-composer]')
+			if (found !== composer) {
+				if (composer) observer.unobserve(composer)
+				composer = found
+				if (found) observer.observe(found)
+			}
+			composerSpace = found
+				? Math.max(0, row.getBoundingClientRect().bottom - found.getBoundingClientRect().top)
+				: 0
+		}
+		observer.observe(row)
+		measure()
+		return () => observer.disconnect()
+	}
 	$effect(() => {
 		if (!onScreen) {
 			// The user left for another session or page: coming back is an activation, which
@@ -876,6 +897,7 @@
 				<div
 					class="relative flex-1 min-h-0 w-full flex flex-row"
 					bind:clientWidth={chatColumnWidth}
+					{@attach aiChat ? measureComposer : undefined}
 				>
 					<div class="flex-1 min-w-0 min-h-0 flex flex-col">
 						{#if showChat && aiChatComponent.current}
@@ -932,9 +954,8 @@
 					     shows it only while the panel is open and has something to list. -->
 					<div
 						bind:this={panelTarget}
-						class="flex min-h-0 flex-col {panelDocked
-							? 'shrink-0'
-							: 'absolute right-2 top-0 z-20 max-h-full'}"
+						class="flex min-h-0 flex-col {panelDocked ? 'shrink-0' : 'absolute right-2 top-0 z-20'}"
+						style:max-height="calc(100% - {composerSpace + 12}px)"
 					></div>
 				</div>
 			</Pane>

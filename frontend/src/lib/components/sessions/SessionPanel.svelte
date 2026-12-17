@@ -51,13 +51,14 @@
 </script>
 
 <!-- Closed, the sections stay mounted: the jobs list announces finished jobs and asks for
-     approvals from there. -->
+     approvals from there. `relative` keeps the rows' absolute children inside this scroll
+     box; without it they make the session pane scrollable and the panel scrolls away. -->
 <aside
 	bind:this={aside}
 	aria-label="This session"
 	tabindex="-1"
 	{@attach floating && open ? dismissable : undefined}
-	class="min-h-0 w-[18.5rem] flex-col gap-5 overflow-y-auto rounded-lg border border-light bg-surface-tertiary p-4 scrollbar-subtle focus:outline-none {open
+	class="relative min-h-0 w-[18.5rem] flex-col gap-5 overflow-y-auto rounded-lg border border-light bg-surface-tertiary p-4 scrollbar-subtle focus:outline-none {open
 		? 'flex'
 		: 'hidden'} {floating ? 'shadow-lg' : ''}"
 >
