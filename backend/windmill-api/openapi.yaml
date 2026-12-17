@@ -4965,6 +4965,10 @@ paths:
                   slack_connection_notice:
                     type: string
                     description: Why Slack needs to be reconnected, until it is.
+                  slack_connection_kind:
+                    type: string
+                    enum: [instance, own, unconfirmed]
+                    description: Which Slack app's signing secret verifies the connection's requests.
                   teams_team_id:
                     type: string
                   teams_command_script:

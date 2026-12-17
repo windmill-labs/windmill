@@ -276,14 +276,16 @@ async fn delete_agent_routes(conn: &mut sqlx::PgConnection, w_id: &str) -> Resul
 }
 
 /// Confirms an `unconfirmed` connection of `w_id` (or one a server predating kinds wrote) by asking
-/// Slack which app its bot token belongs to. Named, the connection becomes an `instance` one with
-/// that app; when the workspace has its own Slack app and signing secret, an `own` one. When Slack
+/// Slack which app its bot token belongs to, then recording it as `connection_for` records a new
+/// one: `own` when the workspace has its own Slack app (without asking Slack when it also has that
+/// app's signing secret), otherwise `instance` with the app Slack named. When Slack
 /// cannot name it (no token, a refused token, a token of another team or without `users:read`),
 /// the connection is removed and the workspace's admins are told to reconnect. When Slack cannot
 /// be reached, it stays as it is, for a later try.
 pub async fn confirm_connection(db: &DB, w_id: &str) -> Result<()> {
     let Some(row) = sqlx::query!(
         "SELECT slack_team_id AS \"team_id!\", slack_name,
+                slack_oauth_client_id IS NOT NULL AS \"own_app!\",
                 slack_oauth_client_id IS NOT NULL AND slack_signing_secret IS NOT NULL
                     AS \"own_secret!\"
          FROM workspace_settings
@@ -313,7 +315,8 @@ pub async fn confirm_connection(db: &DB, w_id: &str) -> Result<()> {
         TokenCheck::Owner { team_id: owner, bot_id, .. } if owner == team_id => {
             match token_app(&token, bot_id.as_deref()).await {
                 AppCheck::Named(app_id) => {
-                    set_confirmed(db, w_id, &team_id, KIND_INSTANCE, Some(&app_id)).await?;
+                    let kind = if row.own_app { KIND_OWN } else { KIND_INSTANCE };
+                    set_confirmed(db, w_id, &team_id, kind, Some(&app_id)).await?;
                     return Ok(());
                 }
                 AppCheck::NotNamed(_) => {
@@ -564,16 +567,19 @@ mod tests {
             "DELETE FROM workspace_settings;
              INSERT INTO workspace (id, name, owner) VALUES ('w-plain', 'w-plain', 'o'),
                  ('w-own', 'w-own', 'o'), ('w-old', 'w-old', 'o'),
-                 ('w-old-plain', 'w-old-plain', 'o'), ('w-old-own', 'w-old-own', 'o');
+                 ('w-old-plain', 'w-old-plain', 'o'), ('w-old-own', 'w-old-own', 'o'),
+                 ('w-old-own-app', 'w-old-own-app', 'o');
              INSERT INTO workspace_settings (workspace_id, slack_oauth_client_id,
                  slack_signing_secret, slack_team_id, slack_app_id, slack_connection_kind)
              VALUES ('w-plain', NULL, NULL, NULL, NULL, NULL),
                  ('w-own', 'client', 'secret', 'T1', NULL, 'own'),
                  ('w-old', NULL, NULL, 'T1', NULL, 'unconfirmed'),
                  ('w-old-plain', NULL, NULL, 'T1', 'A1', 'unconfirmed'),
-                 ('w-old-own', 'client', 'secret', 'T1', NULL, NULL);
+                 ('w-old-own', 'client', 'secret', 'T1', NULL, NULL),
+                 ('w-old-own-app', 'client', NULL, 'T1', NULL, 'unconfirmed');
              INSERT INTO variable (workspace_id, path, value, is_secret, description)
              VALUES ('w-old', 'f/slack_bot/bot_token', 'xoxb-users-read', false, ''),
+                 ('w-old-own-app', 'f/slack_bot/bot_token', 'xoxb-users-read', false, ''),
                  ('w-old-plain', 'f/slack_bot/bot_token', 'xoxb-plain', false, ''),
                  ('w-own', 'f/slack_bot/bot_token', 'xoxb-plain', false, '')",
         )
@@ -596,6 +602,7 @@ mod tests {
             vec![
                 row("w-old", Some("T1"), Some("A1"), Some("instance")),
                 row("w-old-own", Some("T1"), None, Some("own")),
+                row("w-old-own-app", Some("T1"), Some("A1"), Some("own")),
                 row("w-old-plain", None, None, None),
                 row("w-own", Some("T1"), None, Some("own")),
                 row("w-plain", None, None, None),

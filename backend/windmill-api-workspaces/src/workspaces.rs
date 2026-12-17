@@ -314,6 +314,10 @@ pub struct WorkspaceSettings {
     /// Why Slack needs to be reconnected, until it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slack_connection_notice: Option<String>,
+    /// Which Slack app's signing secret the connection is verified with: `instance`, `own`, or
+    /// `unconfirmed` while Slack has not named its app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slack_connection_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub customer_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1221,6 +1225,7 @@ async fn get_settings(
             slack_oauth_client_id,
             slack_oauth_client_secret,
             slack_connection_notice,
+            slack_connection_kind,
             customer_id,
             plan,
             webhook,
@@ -4682,9 +4687,7 @@ async fn import_pg_database(
         &schema_only_tables,
     )
     .await?;
-    let dump = extensions
-        .dump(&db, &source_pg, schema_only, no_acl)
-        .await?;
+    let dump = extensions.dump(&db, &source_pg, schema_only, no_acl).await?;
     let applied = match migrations_lock {
         Some(client) => Some(crate::datatable_migrations::read_applied_migrations(&client).await?),
         None => None,
@@ -6559,9 +6562,7 @@ fn check_default_app_path(path: &str) -> Result<()> {
     let segments: Vec<&str> = path.split('/').collect();
     let valid = segments.len() >= 3
         && matches!(segments[0], "u" | "f" | "g")
-        && segments
-            .iter()
-            .all(|s| !s.is_empty() && *s != "." && *s != "..")
+        && segments.iter().all(|s| !s.is_empty() && *s != "." && *s != "..")
         && !path
             .chars()
             .any(|c| matches!(c, '?' | '#' | '%' | '\\') || c.is_control());
@@ -10537,7 +10538,10 @@ async fn apply_forked_datatable(
     )
     .bind(forked_w_id)
     .bind(&fdt.name)
-    .bind((!copy.schema_only_tables.is_empty()).then(|| serde_json::json!(copy.schema_only_tables)))
+    .bind(
+        (!copy.schema_only_tables.is_empty())
+            .then(|| serde_json::json!(copy.schema_only_tables)),
+    )
     .execute(&mut **tx)
     .await?;
 
@@ -11886,11 +11890,7 @@ async fn write_workspace_fork(
         let started = start_post_fork_script(&db, &authed, &forked_id, &runnable).await;
         windmill_common::feature_usage::log_feature_usage(
             "post_fork_script",
-            if started.is_ok() {
-                "started"
-            } else {
-                "skipped"
-            },
+            if started.is_ok() { "started" } else { "skipped" },
             match (&started, runnable.is_flow()) {
                 (Err(_), _) => "start_failed",
                 (Ok(_), true) => "flow",

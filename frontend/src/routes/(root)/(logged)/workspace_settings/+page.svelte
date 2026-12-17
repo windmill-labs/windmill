@@ -145,6 +145,7 @@
 	let teamsScriptPath: string = $state('')
 	let slack_team_name: string | undefined = $state()
 	let slack_connection_notice: string | undefined = $state()
+	let slack_connection_kind: string | undefined = $state()
 	let teams_team_id: string | undefined = $state()
 	let teams_team_name: string | undefined = $state()
 
@@ -881,6 +882,7 @@
 			])
 		slack_team_name = settings.slack_name
 		slack_connection_notice = settings.slack_connection_notice
+		slack_connection_kind = settings.slack_connection_kind
 		teams_team_id = settings.teams_team_id
 		teams_team_name = settings.teams_team_name
 		const commandScript = settings.teams_command_script || settings.slack_command_script
@@ -1087,7 +1089,7 @@
 	async function saveSlackSigningSecret(confirmed = false): Promise<void> {
 		if (!$workspaceStore) return
 		const secret = slackSigningSecret.trim() || null
-		if (!secret && slack_team_name && !confirmed) {
+		if (!secret && slack_connection_kind === 'own' && !confirmed) {
 			confirmSigningSecretRemoval = true
 			return
 		}
@@ -1099,7 +1101,7 @@
 			})
 			slackSigningSecret = ''
 			slackSigningSecretSet = !!secret
-			if (!secret && slack_team_name) {
+			if (!secret && slack_connection_kind === 'own') {
 				await loadSettings()
 			}
 			sendUserToast(secret ? 'Signing secret saved' : 'Signing secret removed')
@@ -1679,11 +1681,9 @@
 		}))
 	)
 	const visibleSections = $derived(sectionGroups.flatMap((g) => g.items))
-	const searchableItems = $derived(
-		buildWorkspaceSearchableItems(sectionGroups, {
+	const searchableItems = $derived(buildWorkspaceSearchableItems(sectionGroups, {
 			eeFork: showDeployToTab && !!$enterpriseLicense
-		})
-	)
+		}))
 	let scrollTimeout: ReturnType<typeof setTimeout> | undefined
 	let highlightTimeout: ReturnType<typeof setTimeout> | undefined
 	let highlighted: Element | undefined
@@ -2172,10 +2172,7 @@
 										{/snippet}
 									</ConnectionSection>
 									{#if slack_team_name && slackBotTokenReaders.current?.length}
-										<Alert
-											type="warning"
-											title="The Slack bot token is shared beyond Windmill's own groups"
-										>
+										<Alert type="warning" title="The Slack bot token is shared beyond Windmill's own groups">
 											The <a href="/folders#f/slack_bot">slack_bot</a> folder, which holds this
 											workspace's Slack bot token, is also shared with
 											{slackBotTokenReaders.current.join(', ')}. Remove them from the folder unless
