@@ -598,7 +598,16 @@
 				<ArtifactsSegment inline />
 			{/if}
 			{#if hasJobs}
-				<JobsSegment inline={{ open: panelShown, requestOpen: panel.requestOpen }} />
+				<!-- Background sessions stay mounted with the panel's shared state: only the one on
+				     screen may mark its jobs seen or open the panel. -->
+				<JobsSegment
+					inline={{
+						open: onScreen && panelShown,
+						requestOpen: () => {
+							if (onScreen) panel.requestOpen()
+						}
+					}}
+				/>
 			{/if}
 		{/if}
 		{#if contextLines.length > 0}

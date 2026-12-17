@@ -41,14 +41,15 @@
 	const queuedCount = $derived(
 		jobs.filter((j) => j.status === 'queued' || j.status === 'scheduled').length
 	)
-	// A finished job counts as reviewed once its terminal status has been shown in
-	// the open popover; a job that finishes while the popover is closed starts
-	// unreviewed. The flag lives on the job (persisted with it), so review state
-	// survives a reload.
-	$effect(() => {
-		if (!listShown) return
-		aiChatManager.markJobsReviewed(jobs.filter((j) => isTerminal(j.status)).map((j) => j.jobId))
-	})
+	// A finished job counts as reviewed once its row has shown its terminal status in an open
+	// list, so it is marked from the row: a folded panel section renders no rows. The flag
+	// lives on the job (persisted with it), so review state survives a reload.
+	function markSeenWhenShown(job: ChatJob) {
+		return () => {
+			if (listShown && isTerminal(job.status) && !job.reviewed)
+				aiChatManager.markJobsReviewed([job.jobId])
+		}
+	}
 	// Only unreviewed jobs feed the terminal readout: an outcome the user already
 	// saw must not resurface on the chip when a later job finishes.
 	const unreviewed = $derived(jobs.filter((j) => !j.reviewed))
@@ -396,7 +397,9 @@
 			{:else}
 				<JobStatusIcon job={job.job} />
 			{/if}
-			<span class="min-w-0 grow truncate text-primary">{job.label}</span>
+			<span class="min-w-0 grow truncate text-primary" {@attach markSeenWhenShown(job)}
+				>{job.label}</span
+			>
 			<!-- Live rows are pinned on top with a ticking elapsed time and their Cancel/Approve
 			     buttons; a launch time there would leave the label no room in the popover. -->
 			{#if isTerminal(job.status) && !inline}
