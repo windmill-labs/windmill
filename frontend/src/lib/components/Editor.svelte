@@ -85,7 +85,7 @@
 	} from '$lib/consts'
 	import { setupTypeAcquisition, type DepsToGet } from '$lib/ata/index'
 	import { extraLibSession } from '$lib/ata/extraLibs'
-	import { projectRoot } from '$lib/monaco_workers/typescriptProjects'
+	import { projectRoot, workspaceSdkPath } from '$lib/monaco_workers/typescriptProjects'
 	import { initWasmTs, type InferAssetsSqlQueryDetails } from '$lib/infer'
 	import { initVim } from './monaco_keybindings'
 	import { updateSqlQueriesInWorker, waitForWorkerInitialization } from './sqlTypeService'
@@ -1788,18 +1788,17 @@
 		const isDucklakeOptional = ducklakeNames.includes('main')
 		const isDataTableOptional = datatableNames.includes('main')
 
-		let disposeTs = typescriptDefaults.addExtraLib(
+		const libs = extraLibSession()
+		libs.add(
 			`export {};
 			declare module 'windmill-client' {
 				import { type DatatableSqlTemplateFunction, type SqlTemplateFunction } from 'windmill-client';
 				export function ducklake(name${isDucklakeOptional ? '?' : ''}: ${ducklakeNameType}): SqlTemplateFunction;
 				export function datatable(name${isDataTableOptional ? '?' : ''}: ${datatableNameType}): DatatableSqlTemplateFunction;
 			}`,
-			'file:///custom_wmill_types.d.ts'
+			workspaceSdkPath(scriptLang)
 		)
-		return () => {
-			disposeTs.dispose()
-		}
+		return libs.release
 	}
 
 	async function setTypescriptRTNamespace() {

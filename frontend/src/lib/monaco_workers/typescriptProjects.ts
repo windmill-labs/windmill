@@ -6,6 +6,11 @@ export function projectRoot(language: string | undefined) {
 		: 'file://'
 }
 
+export function workspaceSdkPath(language: string | undefined) {
+	// The augmentation must resolve windmill-client in the same project as the script.
+	return `${projectRoot(language)}/node_modules/windmill-client/__wm_workspace.d.ts`
+}
+
 const nativeRoots = [projectRoot('bunnative'), projectRoot('nativets')]
 
 export function projectForFile(file: string) {
