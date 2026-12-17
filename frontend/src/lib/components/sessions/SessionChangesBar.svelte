@@ -8,6 +8,7 @@
 		Trash2
 	} from 'lucide-svelte'
 	import { SessionPanelState, drawnIn } from './sessionPanelState.svelte'
+	import { logFeatureUsage } from '$lib/utils/featureUsage'
 	import SessionPanel from './SessionPanel.svelte'
 	import SessionPanelButton, { type SessionPanelToken } from './SessionPanelButton.svelte'
 	import SessionPanelSection from './SessionPanelSection.svelte'
@@ -373,6 +374,7 @@
 
 	function jumpToPin(pin: PinnedMessage): boolean {
 		const found = panel.scrollToPin(pin)
+		if (found) logFeatureUsage('ai_session', 'panel', { key: 'jump', workspace: committedId })
 		// Drawn over the transcript, the panel would cover the message it jumped to.
 		if (found && panelState.floating) panelState.setOpen(false)
 		return found
@@ -381,8 +383,15 @@
 	let panelToggle = $state<HTMLElement | undefined>(undefined)
 	let sessionPanel = $state<SessionPanel | undefined>(undefined)
 	async function togglePanel() {
-		const opensPopover = panelState.floating && !panelState.drawn
+		const opens = !panelState.drawn
+		const opensPopover = panelState.floating && opens
 		panelState.toggle()
+		if (opens) {
+			logFeatureUsage('ai_session', 'panel', {
+				key: panelState.floating ? 'open_floating' : 'open_docked',
+				workspace: committedId
+			})
+		}
 		if (!opensPopover) return
 		await tick()
 		sessionPanel?.focus()

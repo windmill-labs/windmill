@@ -588,6 +588,7 @@ export class AIChatManager implements ChatViewHost {
 		} else {
 			const pin = pinFor(message, randomUUID())
 			this.#changePins((pins) => (pins.some((p) => pinKey(p) === key) ? pins : [...pins, pin]))
+			logFeatureUsage('ai_session', 'pin', { key: pin.role, workspace: this.operatingWorkspace })
 		}
 	}
 	unpinMessage(id: string) {
