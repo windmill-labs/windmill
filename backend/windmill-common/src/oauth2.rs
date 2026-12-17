@@ -64,6 +64,8 @@ pub const MICROSOFT_LOGIN_KEY: &str = "microsoft";
 /// is a Microsoft login whatever its key.
 const ENTRA_LOGIN_HOSTS: &[&str] = &[
     "login.microsoftonline.com",
+    "login.microsoft.com",
+    "login.windows.net",
     "login.microsoftonline.us",
     "login.chinacloudapi.cn",
     "login.partner.microsoftonline.cn",
@@ -311,6 +313,18 @@ mod tests {
             assert!(problem("microsoft", microsoft(shared), None).is_some());
             // Under any key, on an Entra host.
             assert!(problem("azure", microsoft(shared), None).is_some());
+        }
+        // The public cloud's alias hosts are Entra hosts too, so their tenant list is enforced.
+        let admitted = [T1.to_string()];
+        for host in ["login.microsoft.com", "login.windows.net"] {
+            let auth_url = format!("https://{host}/organizations/oauth2/v2.0/authorize");
+            let tenancy = entra_login_tenancy("azure_ad", &auth_url, Some(&admitted));
+            assert_eq!(
+                tenancy.map(|t| t.expected_tenants()),
+                Some(EntraExpectedTenants::Ids(vec![T1.to_string()]))
+            );
+            assert!(entra_login_tenancy("azure_ad", &auth_url, None)
+                .is_some_and(|t| t.names_no_tenant()));
         }
         // A stored entry that named no tenant keeps that shape when edited.
         assert_eq!(
