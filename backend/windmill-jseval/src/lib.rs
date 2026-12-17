@@ -314,10 +314,10 @@ impl Host {
         match self {
             // `batch` asks for several values at once, a JSON list of `[kind, arg]`, so that a
             // helper process, where each call is a round trip to the parent, has them fetched
-            // together. Each answer is `{"v": json}`, `{"s": string}` (a variable), `{"e": error}`,
-            // or `{"r": 1}`: past half the frame limit or past the first lookups, to be asked for
-            // alone, so that each value keeps the room it has alone and what the caller holds
-            // stays bounded whatever list it is given.
+            // together. It answers the list's first entries, each `{"v": json}`, `{"s": string}`
+            // (a variable) or `{"e": error}`, within half the frame limit, which the frame's own
+            // escaping at most doubles; the others are asked for alone, so that each value keeps
+            // the room it has alone and what the caller holds stays bounded whatever the list.
             Host::Client { client, by_id } if kind == "batch" => {
                 use futures::StreamExt;
                 let calls: Vec<(String, String)> = serde_json::from_str(&arg).unwrap_or_default();
@@ -327,7 +327,8 @@ impl Host {
                     .filter(|c| seen.insert(*c))
                     .take(MAX_LOOKUPS_PER_BATCH)
                     .collect();
-                let budget = windmill_parse_helper::limits().max_expression_bytes / 2;
+                let budget = (windmill_parse_helper::limits().max_expression_bytes / 2)
+                    .saturating_sub(BATCH_ENVELOPE_BYTES);
                 let mut used = 0;
                 let mut items: HashMap<&(String, String), String> = HashMap::new();
                 let mut fetches = futures::stream::iter(unique.into_iter().map(|c| async move {
@@ -342,23 +343,21 @@ impl Host {
                     } else {
                         format!(r#"{{"v":{answer}}}"#)
                     };
-                    // Counted as encoded: the frame escapes the batch once more, at most doubling it.
-                    if used > 0 && used + item.len() > budget {
+                    // Counted as encoded, with its separator.
+                    if used + item.len() + 1 > budget {
                         break;
                     }
-                    used += item.len();
+                    used += item.len() + 1;
                     items.insert(c, item);
                 }
                 drop(fetches);
                 let mut out = String::from("[");
                 for (i, c) in calls.iter().enumerate() {
+                    let Some(item) = items.remove(c) else { break };
                     if i > 0 {
                         out.push(',');
                     }
-                    match items.remove(c) {
-                        Some(item) => out.push_str(&item),
-                        None => out.push_str(r#"{"r":1}"#),
-                    }
+                    out.push_str(&item);
                 }
                 out.push(']');
                 out
@@ -372,6 +371,10 @@ impl Host {
 /// Values one `batch` host call fetches; the others are answered to be asked for alone.
 #[cfg(feature = "quickjs")]
 const MAX_LOOKUPS_PER_BATCH: usize = 1000;
+
+/// What a `batch` answer adds around its entries: brackets, and the quotes of the frame.
+#[cfg(feature = "quickjs")]
+const BATCH_ENVELOPE_BYTES: usize = 16;
 
 /// Values of one `batch` host call fetched concurrently.
 #[cfg(feature = "quickjs")]
@@ -1108,13 +1111,11 @@ fn setup_async_ops<'js>(
             }
             entries.forEach((entry, i) => {
                 const a = answers[i];
-                if (!a) {
-                    entry.rej(new Error(`Failed to fetch ${entry.kind} '${entry.arg}'`));
-                } else if ('e' in a) {
+                if (a && 'e' in a) {
                     entry.rej(new Error(a.e));
-                } else if ('v' in a) {
+                } else if (a && 'v' in a) {
                     entry.res(a.v);
-                } else if ('s' in a) {
+                } else if (a && 's' in a) {
                     entry.res(a.s);
                 } else {
                     __fetchOne(entry.kind, entry.arg).then(
