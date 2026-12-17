@@ -49,11 +49,13 @@
 				<li
 					class="group/pin relative -mx-2 flex rounded-md px-2 py-1.5 hover:bg-surface-hover has-[:focus-visible]:bg-surface-hover"
 				>
-					<button
-						type="button"
-						class="flex min-w-0 flex-1 items-start gap-2 text-left font-normal focus:outline-none"
+					<Button
+						variant="subtle"
+						unifiedSize="xs"
 						title="Go to this message"
-						onclick={() => pick(pin)}
+						onClick={() => pick(pin)}
+						wrapperClasses="min-w-0 flex-1"
+						btnClasses="h-auto min-w-0 items-start justify-start gap-2 p-0 text-left text-xs font-normal bg-transparent hover:bg-transparent focus-visible:ring-0"
 					>
 						<MessageSquare size={12} class="mt-0.5 shrink-0 text-tertiary" />
 						<span
@@ -64,7 +66,7 @@
 							{#if pin.role === 'user'}<span class="font-semibold text-emphasis">You:</span
 								>&nbsp;{/if}{expandedId === pin.id ? pinText(pin) : preview(pin)}
 						</span>
-					</button>
+					</Button>
 					<!-- Two layers: the card's own colour hides the text under the buttons, and the
 					     hover tint over it keeps that patch the colour of the row. -->
 					<div

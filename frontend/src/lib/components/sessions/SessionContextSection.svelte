@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { AssistantSettingsSection } from '$lib/components/copilot/chat/AssistantSettingsModal.svelte'
 	import SessionPanelSection from './SessionPanelSection.svelte'
+	import { Button } from '$lib/components/common'
 	import type { SessionContextLine } from './sessionContextLines'
 
 	// What the assistant works with in this session. The lines only say what is on: one opens
@@ -46,15 +47,17 @@
 		{#each lines as line (line.label)}
 			{@const section = line.section}
 			{#if section && onOpenSettings}
-				<button
-					type="button"
-					class="{LINE_CLASS} hover:bg-surface-hover focus:outline-none focus-visible:bg-surface-hover"
+				<Button
+					variant="subtle"
+					unifiedSize="xs"
 					title={tooltip(line)}
 					aria-label="{tooltip(line)}. See in the assistant settings"
-					onclick={() => onOpenSettings(section)}
+					onClick={() => onOpenSettings(section)}
+					wrapperClasses="-mx-2"
+					btnClasses="{LINE_CLASS} mx-0 h-auto justify-start text-primary hover:bg-surface-hover focus-visible:ring-0 focus-visible:bg-surface-hover"
 				>
 					{@render content(line)}
-				</button>
+				</Button>
 			{:else}
 				<div class={LINE_CLASS} title={tooltip(line)}>{@render content(line)}</div>
 			{/if}
