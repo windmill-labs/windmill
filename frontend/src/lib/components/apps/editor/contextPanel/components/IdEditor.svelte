@@ -3,6 +3,7 @@
 	import { Pencil } from 'lucide-svelte'
 	import { getContext } from 'svelte'
 	import IdEditorInput from '$lib/components/IdEditorInput.svelte'
+	import { Alert } from '$lib/components/common'
 	import Popover from '$lib/components/meltComponents/Popover.svelte'
 	import { allItems } from '../../appUtilsCore'
 
@@ -37,6 +38,9 @@
 		</button>
 	{/snippet}
 	{#snippet content({ close })}
+		<Alert type="warning" size="xs" title="Update references after renaming" class="mb-2 w-64">
+			Templates and JavaScript expressions that reference this ID are not updated automatically.
+		</Alert>
 		<IdEditorInput
 			initialId={id}
 			{onClose}
