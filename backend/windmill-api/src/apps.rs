@@ -3548,13 +3548,15 @@ pub(crate) async fn validate_operator_composed_app(
             ));
         }
     }
-    // A pinned runnable runs its hash alone, whatever path its key names.
-    let pinned: Vec<ScriptHash> = policy
+    // Each version carries its own grants. A deployed app runs the policy's pins; the editor's
+    // preview runs the value's, so a draft is checked on both.
+    let mut pinned: Vec<ScriptHash> = policy
         .as_deref()
         .and_then(|p| p.triggerables_v2.as_ref())
         .into_iter()
         .flat_map(|t| t.values().filter_map(|t| t.hash))
         .collect();
+    pinned.extend(app_value_pinned_scripts(value)?);
     let referenced = check_operator_composed_app(write, raw_app, value, policy)?;
     // A Hub path has no workspace row to be readable in: it is held to the rule for naming one.
     let mut in_workspace = Vec::with_capacity(referenced.len());
@@ -3573,6 +3575,28 @@ pub(crate) async fn validate_operator_composed_app(
         .await?;
     require_runnables_readable(authed, db, user_db, w_id, in_workspace).await?;
     require_pinned_versions_readable(authed, user_db, w_id, pinned).await
+}
+
+/// The version each script runnable of a raw app's value is locked to.
+fn app_value_pinned_scripts(value: Option<&RawValue>) -> Result<Vec<ScriptHash>> {
+    let Some(value) = value else {
+        return Ok(vec![]);
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(&strip_json_nul(value.get())).map_err(to_anyhow)?;
+    value
+        .get("runnables")
+        .and_then(|r| r.as_object())
+        .into_iter()
+        .flat_map(|r| r.values())
+        .filter(|r| r.get("runType").and_then(|t| t.as_str()) == Some("script"))
+        .filter_map(|r| r.get("hash")?.as_str())
+        .map(|h| {
+            windmill_common::scripts::to_i64(h)
+                .map(ScriptHash)
+                .map_err(|e| Error::BadRequest(format!("Invalid script version {h}: {e}")))
+        })
+        .collect()
 }
 
 async fn require_pinned_versions_readable(
