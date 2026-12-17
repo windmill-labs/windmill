@@ -181,7 +181,8 @@ Symbols, not line numbers, are cited: they drift less.
   the caller: the deferred trigger `password_superadmin_demote_tokens` clears the column on every
   token of an address that, at commit, no longer has a superadmin `password` row (demotion,
   deletion, an import's delete-and-reinsert), and evicts each through `notify_token_invalidation`.
-  An email change does not fire it, since SCIM's rename leaves the tokens under the old address. A promotion grants it to no existing token. The MCP OAuth approve
+  An email change does not fire it, since SCIM's rename leaves the tokens under the old address.
+  A promotion grants it to no existing token. The MCP OAuth approve
   stores the `super_admin` and `admin` requests on its code and refresh rows, and each exchange
   re-checks `password`; `admin` is off unless the consent page's "Workspace admin rights" is on
   (rows approved before the column existed keep it on). A new path minting a token must ask the same questions, or it reaches a different
