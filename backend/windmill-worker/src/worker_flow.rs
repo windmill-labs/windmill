@@ -5618,7 +5618,7 @@ async fn push_next_flow_job(
             // A step with its own on-behalf-of carries a cached dispatch address, up to one
             // notify poll stale; accepted, see `get_email_from_permissioned_as`.
             let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(email);
-            let checked = check_tag_written_as_available_for_push(
+            check_tag_written_as_available_for_push(
                 db,
                 &flow_job.workspace_id,
                 written_tag.as_deref().unwrap_or(tag_str),
@@ -5628,9 +5628,7 @@ async fn push_next_flow_job(
                 None, // no token for flow substeps so no scopes so no scope_tags
             )
             .warn_after_seconds_with_sql(1, "check_tag_available_for_push".to_string())
-            .await;
-            windmill_common::auth::explain_tag_refusal(db, email, &flow_job.workspace_id, checked)
-                .await?;
+            .await?;
         }
 
         let evaluated_timeout = if let Some(timeout_transform) = &module.timeout {

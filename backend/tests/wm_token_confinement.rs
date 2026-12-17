@@ -1369,3 +1369,26 @@ async fn test_pg_source_is_held_to_resource_scopes(db: Pool<Postgres>) -> anyhow
 
     Ok(())
 }
+
+/// A stored run identity (a trigger's, an app's) is rebuilt without a token, so nothing else
+/// tells it from the account's own session: naming a superadmin there must not make the run
+/// one, while it keeps the workspace admin rights the account holds there.
+#[sqlx::test(fixtures("preserve_on_behalf_of"))]
+async fn test_stored_run_identity_holds_no_superadmin_rights(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    let rebuilt = windmill_api_auth::fetch_api_authed_from_permissioned_as(
+        "u/test-user".to_string(),
+        "test@windmill.dev".to_string(),
+        "test-workspace",
+        &db,
+        None,
+    )
+    .await?;
+    assert!(rebuilt.is_admin, "the workspace admin rights stay");
+    assert!(!windmill_api_auth::is_super_admin_authed(&db, &rebuilt).await?);
+    assert!(windmill_api_auth::require_super_admin(&db, &rebuilt)
+        .await
+        .is_err());
+    Ok(())
+}

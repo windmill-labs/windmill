@@ -4367,14 +4367,7 @@ pub async fn handle_wac_v2_output(
                     )
                     .warn_after_seconds_with_sql(1, "check_tag_available_for_push".to_string())
                     .await;
-                    windmill_common::auth::explain_tag_refusal(
-                        db,
-                        &job.permissioned_as_email,
-                        &job.workspace_id,
-                        checked,
-                    )
-                    .await
-                    .map_err(|e| match e {
+                    checked.map_err(|e| match e {
                         error::Error::BadRequest(msg) => error::Error::BadRequest(format!(
                             "task '{}' cannot run on tag '{tag}': {msg}",
                             step.name
