@@ -586,6 +586,9 @@ pub trait TriggerJobArgs {
 
 /// Whether the deployed runnable at `runnable_path` declares `wm_event` and has no
 /// preprocessor. A runnable that is not deployed (being edited) does not.
+///
+/// Reads the schema without the caller's permissions: call it only once the request is
+/// authorized for that runnable, as a capture is by its active capture config.
 pub async fn runnable_takes_wm_event(
     db: &DB,
     w_id: &str,
