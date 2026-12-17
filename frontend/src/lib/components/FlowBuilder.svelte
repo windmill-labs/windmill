@@ -1511,7 +1511,8 @@
 			...flowStore.val,
 			path: $pathStore,
 			draft_path: undefined,
-			draft_triggers: triggersState.getDraftTriggersSnapshot()
+			draft_triggers: triggersState.getDraftTriggersSnapshot(),
+			ws_error_handler_muted: deployedItem.current?.ws_error_handler_muted
 		}
 	}
 
