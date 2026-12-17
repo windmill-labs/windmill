@@ -3851,6 +3851,15 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
     .await?;
 
     let result = sanitize_result(result);
+    let args = PushArgs { extra: Some(extra), args: &result };
+    check_tag_reserved_for_push(
+        db,
+        handler_w_id,
+        routed_tag(&payload, tag.as_deref(), None),
+        &args,
+        windmill_common::auth::run_identity_lifts_tag_restrictions(&email),
+    )
+    .await?;
 
     let tx = PushIsolationLevel::IsolatedRoot(db.clone());
     let (uuid, tx) = push(
@@ -3858,7 +3867,7 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
         tx,
         handler_w_id,
         payload,
-        PushArgs { extra: Some(extra), args: &result },
+        args,
         if is_global_error_handler {
             GLOBAL_ERROR_HANDLER_USERNAME
         } else if schedule_permissioned_as.is_some() {
@@ -3953,6 +3962,14 @@ pub(crate) async fn push_variable_expiration_handler<'c>(
 
     let empty: HashMap<String, Box<RawValue>> = HashMap::new();
     let args = PushArgs { extra: Some(extra), args: &empty };
+    check_tag_reserved_for_push(
+        db,
+        w_id,
+        routed_tag(&payload, tag.as_deref(), None),
+        &args,
+        windmill_common::auth::run_identity_lifts_tag_restrictions(email),
+    )
+    .await?;
     push(
         db,
         PushIsolationLevel::Transaction(tx),
@@ -4036,13 +4053,23 @@ pub async fn push_success_handler<'a, 'c, T: Serialize + Send + Sync>(
         )
     };
 
+    let args = PushArgs { extra: Some(extra), args: &result };
+    check_tag_reserved_for_push(
+        db,
+        w_id,
+        routed_tag(&payload, tag.as_deref(), None),
+        &args,
+        windmill_common::auth::run_identity_lifts_tag_restrictions(email),
+    )
+    .await?;
+
     let tx = PushIsolationLevel::IsolatedRoot(db.clone());
     let (uuid, tx) = push(
         &db,
         tx,
         w_id,
         payload,
-        PushArgs { extra: Some(extra), args: &result },
+        args,
         SUCCESS_HANDLER_USERNAME,
         email,
         permissioned_as,
@@ -6221,6 +6248,60 @@ pub async fn check_tag_available_for_push(
 ) -> Result<(), Error> {
     check_tag_written_as_available_for_push(db, w_id, tag, tag, args, is_super_admin, scope_tags)
         .await
+}
+
+/// The tag `push` routes `payload` by when handed `tag`: none when a dedicated worker takes the
+/// job, as `push` then replaces the tag with the worker's own. A job with a restricted token
+/// runs on the regular workers instead, so its tag stays.
+///
+/// A `SingleStepFlow` carries no dedicated worker flag: `push` reads it from the script row, so a
+/// caller pushing one decides from that row instead.
+pub fn routed_tag<'a>(
+    payload: &JobPayload,
+    tag: Option<&'a str>,
+    scope_ceiling: Option<&[String]>,
+) -> Option<&'a str> {
+    let own_scopes = match payload {
+        JobPayload::ScriptHash { job_token_scopes, .. }
+        | JobPayload::Flow { job_token_scopes, .. } => job_token_scopes.as_deref(),
+        _ => None,
+    };
+    let on_dedicated_worker = payload.is_dedicated_worker()
+        && windmill_common::scopes::intersect_job_token_scopes(scope_ceiling, own_scopes).is_none();
+    tag.filter(|_| !on_dedicated_worker)
+}
+
+/// Refuses a `tag` stored with a runnable (an app policy, a script, a handler) that a custom tag
+/// restricted to named workspaces keeps from `w_id`, judging the queue it resolves to with
+/// `args`. Tags no such custom tag covers pass, so an instance that restricts none pays nothing.
+/// `is_super_admin` is the caller's [`check_tag_available_for_push`] would take: from the
+/// session when a superadmin acts directly, else
+/// [`windmill_common::auth::run_identity_lifts_tag_restrictions`] of the run identity.
+pub async fn check_tag_reserved_for_push(
+    db: &DB,
+    w_id: &str,
+    tag: Option<&str>,
+    args: &PushArgs<'_>,
+    is_super_admin: bool,
+) -> Result<(), Error> {
+    if !windmill_common::jobs::tags_restricted_per_workspace() {
+        return Ok(());
+    }
+    let Some(tag) = tag.filter(|t| !t.is_empty()) else {
+        return Ok(());
+    };
+    let Some(resolved_tag) = resolve_push_tag(tag, args, w_id, db).await else {
+        return Ok(());
+    };
+    windmill_common::jobs::check_tag_reserved_for_workspace_internal(
+        db,
+        w_id,
+        tag,
+        Some(&resolved_tag),
+        crate::tags::tag_workspace_id(w_id, db),
+        is_super_admin,
+    )
+    .await
 }
 
 /// [`check_tag_available_for_push`] for a `tag` the flow runtime already partly resolved from

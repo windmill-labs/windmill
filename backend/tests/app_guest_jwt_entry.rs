@@ -99,14 +99,14 @@ async fn set_guest_jwt_pem(port: u16, ws: &str, pem: &str) -> anyhow::Result<()>
     Ok(())
 }
 
-fn app(path: &str, execution_mode: &str, sandbox: bool) -> serde_json::Value {
+fn app(path: &str, execution_mode: &str) -> serde_json::Value {
     json!({
         "path": path,
         "summary": "App",
         "value": {},
         "policy": {
             "execution_mode": execution_mode,
-            "sandbox": sandbox,
+            "sandbox": true,
             "triggerables_v2": {
                 "script/u/test-user/noop": { "static_inputs": {}, "one_of_inputs": {} }
             }
@@ -158,7 +158,7 @@ async fn a_valid_guest_jwt_opens_its_app(db: Pool<Postgres>) -> anyhow::Result<(
     .send()
     .await?;
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);
-    create_app(port, ws, app(APP_PATH, "guest", false)).await?;
+    create_app(port, ws, app(APP_PATH, "guest")).await?;
 
     // A distinct email: the activity write is deduplicated by a process-global cache
     // keyed on email, workspace and day, and other tests in this binary share the
@@ -225,8 +225,8 @@ async fn guest_jwt_refusals(db: Pool<Postgres>) -> anyhow::Result<()> {
     let ws = "test-workspace";
 
     set_guest_jwt_pem(port, ws, PUB1).await?;
-    create_app(port, ws, app(APP_PATH, "guest", false)).await?;
-    create_app(port, ws, app("u/test-user/members_app", "publisher", false)).await?;
+    create_app(port, ws, app(APP_PATH, "guest")).await?;
+    create_app(port, ws, app("u/test-user/members_app", "publisher")).await?;
 
     // Positive control: a token valid against this exact fixture is admitted. Without it a
     // broken setup would 401 every bearer below and the whole suite would pass vacuously.
@@ -340,7 +340,7 @@ async fn guest_jwt_rejected_on_workspaceless_route(db: Pool<Postgres>) -> anyhow
     let ws = "test-workspace";
 
     set_guest_jwt_pem(port, ws, PUB1).await?;
-    create_app(port, ws, app(APP_PATH, "guest", false)).await?;
+    create_app(port, ws, app(APP_PATH, "guest")).await?;
     let token = bearer(&Claims::valid(), PRIV1, Algorithm::ES256);
 
     let resp = authed(
@@ -369,7 +369,7 @@ async fn a_guest_jwt_derived_embed_token_is_capped(db: Pool<Postgres>) -> anyhow
     let ws = "test-workspace";
 
     set_guest_jwt_pem(port, ws, PUB1).await?;
-    create_app(port, ws, app(APP_PATH, "guest", true)).await?;
+    create_app(port, ws, app(APP_PATH, "guest")).await?;
     let secret: String = authed(
         client().get(format!(
             "http://localhost:{port}/api/w/{ws}/apps/secret_of/{APP_PATH}"
