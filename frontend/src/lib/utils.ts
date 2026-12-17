@@ -765,6 +765,8 @@ export function setInputCat(
 
 export function formatCron(inp: string): string {
 	// Allow for cron expressions inputted by the user to omit month and year
+	// A shortcut such as @daily is a whole expression in both cron versions.
+	if (inp.trim().startsWith('@')) return inp
 	let splitted = inp.split(' ')
 	splitted = splitted.filter(String) //remove empty string elements
 	if (6 - splitted.length > 0) {
@@ -778,18 +780,31 @@ export function scriptLangArrayToCommaList(languages: ScriptLang[]): string {
 	return languages.join(',')
 }
 
-export function cronV1toV2(inp: string): string {
-	let splitted = inp.split(' ')
-	splitted = splitted.filter(String)
-	// subtract 1 from day of week (last element of array if element is a number >= 1 )
-	let dowStr = splitted[splitted.length - 1]
-	if (dowStr && !isNaN(parseInt(dowStr))) {
-		let dow = parseInt(dowStr)
-		if (dow > 0) {
-			splitted[splitted.length - 1] = (dow - 1).toString()
-		}
-	}
-	return splitted.concat(Array(6 - splitted.length).fill('*')).join(' ')
+/** Returns undefined when this conversion cannot keep the same days. */
+export function cronV1toV2(inp: string): string | undefined {
+	if (inp.trim().startsWith('@')) return inp
+	// v1 also takes full and partial names (Monday, Tues, January), v2 only three letters.
+	const fields = inp
+		.replace(/[a-z]{4,}/gi, (name) => name.slice(0, 3))
+		.split(' ')
+		.filter(String)
+	while (fields.length < 6) fields.push('*')
+	// v1 takes an optional year field, which v2 rejects.
+	if (fields.length > 7 || (fields.length === 7 && fields.pop() !== '*')) return undefined
+	const unrestricted = (f: string) => f === '*' || f === '?'
+	// v1 fires on days matching both day-of-month and day-of-week, v2 on days matching either.
+	if (!unrestricted(fields[3]) && !unrestricted(fields[5])) return undefined
+	// v1 numbers weekdays from Sunday=1, v2 from Sunday=0. Only the part before a step is a day.
+	// A step from a lone start runs to v1's Saturday=7, which v2 would read as Sunday: bound it.
+	// Names become v1 numbers first: v2 reads Sun closing a range as 7, so Sun-Sun is every day.
+	const days = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat']
+	fields[5] = fields[5].replace(/[a-z]+/gi, (d) => String(days.indexOf(d.toLowerCase()) + 1))
+	fields[5] = fields[5].replace(/[^,]+/g, (part) =>
+		part
+			.replace(/^(\d+)\//, '$1-7/')
+			.replace(/^[^/]*/, (range) => range.replace(/\d+/g, (n) => String(Number(n) - 1)))
+	)
+	return fields.join(' ')
 }
 
 export function classNames(...classes: Array<string | undefined>): string {
