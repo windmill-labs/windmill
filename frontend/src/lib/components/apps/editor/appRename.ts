@@ -99,6 +99,23 @@ function referenceEdits(code: string, from: string): [number, number][] {
 }
 
 /**
+ * An input expression runs with `return ` prepended unless a line already starts with it
+ * (`create_context_function_template`), so `{ k: a.x }` is an object, not a block. It is parsed
+ * the same way.
+ */
+export function renameIdInExpression(expr: string, from: string, to: string): string {
+	if (expr.split('\n').some((line) => line.startsWith('return '))) {
+		return renameIdInCode(expr, from, to)
+	}
+	const prefix = 'return '
+	const edits = referenceEdits(prefix + expr, from).map(([start, end]): [number, number] => [
+		start - prefix.length,
+		end - prefix.length
+	])
+	return applyEdits(expr, edits, to)
+}
+
+/**
  * Template text is stored raw and escaped by `escapeTemplateBackticks` before it runs, so it is
  * read the same way; the spans found in the escaped text are mapped back onto the raw text.
  */
@@ -151,22 +168,21 @@ function rewriteReferences(app: App, renames: [string, string][], apply: boolean
 	const map = new Map(renames)
 	const changes: RenameChange[] = []
 
-	const renameCode = (code: string, template: boolean) =>
-		renames.reduce(
-			(acc, [from, to]) =>
-				template ? renameIdInTemplate(acc, from, to) : renameIdInCode(acc, from, to),
-			code
-		)
+	const renamers = {
+		template: renameIdInTemplate,
+		expression: renameIdInExpression,
+		script: renameIdInCode
+	}
 
 	function rewriteText(
 		node: any,
 		key: string,
-		template: boolean,
+		kind: keyof typeof renamers,
 		owner: string,
 		where: string
 	): void {
 		const before: string = node[key]
-		const after = renameCode(before, template)
+		const after = renames.reduce((acc, [from, to]) => renamers[kind](acc, from, to), before)
 		if (after === before) return
 		for (const [b, a] of changedLines(before, after)) {
 			changes.push({ componentId: owner, where, before: b, after: a })
@@ -188,13 +204,13 @@ function rewriteReferences(app: App, renames: [string, string][], apply: boolean
 
 		const type = node.type
 		if ((type === 'template' || type === 'templatev2') && typeof node.eval === 'string') {
-			rewriteText(node, 'eval', true, owner, label(path, 'Data source'))
+			rewriteText(node, 'eval', 'template', owner, label(path, 'Data source'))
 		}
 		if ((type === 'eval' || type === 'evalv2') && typeof node.expr === 'string') {
-			rewriteText(node, 'expr', false, owner, label(path, 'Data source'))
+			rewriteText(node, 'expr', 'expression', owner, label(path, 'Data source'))
 		}
 		if (node.language === 'frontend' && typeof node.content === 'string') {
-			rewriteText(node, 'content', false, owner, label(path, 'Frontend script'))
+			rewriteText(node, 'content', 'script', owner, label(path, 'Frontend script'))
 		}
 		if (type === 'connected' && node.connection) {
 			const to = map.get(node.connection.componentId)

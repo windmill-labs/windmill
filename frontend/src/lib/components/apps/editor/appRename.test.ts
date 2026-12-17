@@ -29,7 +29,7 @@ function makeApp(): App {
 				type: 'buttoncomponent',
 				onChange: ['a', 'b'],
 				configuration: {
-					label: { type: 'evalv2', expr: 'data.a.x + a?.result', connections: [] },
+					label: { type: 'evalv2', expr: '{ k: data.a.x, "m": a?.result }', connections: [] },
 					placeholder: { type: 'static', value: 'a.result' }
 				},
 				componentInput: {
@@ -126,7 +126,7 @@ describe('app component rename', () => {
 		expect(changes.map((c) => `${c.componentId} ${c.where}: ${c.after}`)).toEqual([
 			'b Data source: Mail a.b@x.com: ${n.result}',
 			'c onChange: n',
-			'c label: data.a.x + n?.result',
+			'c label: { k: data.a.x, "m": n?.result }',
 			'c x: n.result',
 			"c Frontend script: setValue('n', n.result)",
 			'c refreshOn: n.result'
