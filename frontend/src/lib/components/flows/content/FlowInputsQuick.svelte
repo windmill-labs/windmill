@@ -242,7 +242,7 @@
 {#snippet integrationIcons()}
 	{@const total = catalog.defaultNames.length}
 	{#if total}
-		<span class="sr-only">{total} available</span>
+		<span class="sr-only">{total} integrations available</span>
 		<span aria-hidden="true" class="flex shrink-0 items-center gap-1.5 text-secondary">
 			{#each integrationLogos as { name, Logo } (name)}
 				<Logo width={16} height={16} />

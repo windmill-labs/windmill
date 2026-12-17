@@ -338,7 +338,7 @@
 	{/if}
 {:else if !browsing && !app && query}
 	<div class="h-6 shrink-0 px-3 flex items-center text-xs font-medium text-secondary">
-		Prebuilt {resultKind}
+		Hub {resultKind}
 	</div>
 {/if}
 

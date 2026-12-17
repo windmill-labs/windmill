@@ -86,7 +86,8 @@
 		| 'hub'
 		| 'inline'
 		| 'workspace'
-		| 'control'
+		| 'loops'
+		| 'branches'
 		| 'ai'
 		| 'trigger'
 		| 'preprocessor'
@@ -121,7 +122,7 @@
 	const hubEnabled = $derived($hubPicks.hub && customUi?.hub !== false)
 	const hasHub = $derived(hubEnabled && selectedKind !== 'preprocessor')
 	const source = $derived.by((): StepSource => {
-		if (['home', 'control', 'ai', 'aiagent', 'aisandbox'].includes(page.name)) return 'quick'
+		if (groupEntries || ['home', 'aiagent', 'aisandbox'].includes(page.name)) return 'quick'
 		if (page.name === 'workspace' || page.tab === 'workspace') return 'workspace'
 		if ((page.name === 'inline' || page.tab === 'inline') && !composeOnlyFlows) return 'inline'
 		if (hasHub) return 'hub'
@@ -438,12 +439,13 @@
 					| 'pickAiDecisionTool'
 		  }
 	)
-	const controls: Entry[] = [
+	const loopEntries: Entry[] = [
 		{ label: 'For loop', insert: 'forloop' },
-		{ label: 'While loop', insert: 'whileloop' },
+		{ label: 'While loop', insert: 'whileloop' }
+	]
+	const branchEntries: Entry[] = [
 		{ label: 'Branch to one', insert: 'branchone' },
-		{ label: 'Branch to all', insert: 'branchall' },
-		{ label: 'Approval / prompt', page: 'approval' }
+		{ label: 'Branch to all', insert: 'branchall' }
 	]
 	const sandboxEntry = $derived<Entry | undefined>(
 		customUi?.aiSandbox !== false && !composeOnlyFlows
@@ -461,9 +463,14 @@
 		if (sandboxEntry) entries.push(sandboxEntry)
 		return entries
 	})
+	const groupEntries = $derived.by(() => {
+		if (page.name === 'loops') return loopEntries
+		if (page.name === 'branches') return branchEntries
+		if (page.name === 'ai') return aiEntries
+	})
 	const homeEntries = $derived.by(() => {
 		const entries: Entry[] = []
-		if (hubEnabled) entries.push({ label: 'Integrations', page: 'hub' })
+		if (hubEnabled) entries.push({ label: 'Hub', page: 'hub' })
 		if (!composeOnlyFlows) entries.push({ label: 'Inline script', page: 'inline' })
 		entries.push({
 			label: 'Workspace',
@@ -480,7 +487,11 @@
 			if (!nestedAgent) entries.push({ label: 'AI Decision', tool: 'pickAiDecisionTool' })
 			if (!query && sandboxEntry) entries.push(sandboxEntry)
 		} else {
-			entries.push({ label: 'Flow control', hint: 'Loops, branches, approvals', page: 'control' })
+			entries.push(
+				{ label: 'Loops', hint: 'For each or while', page: 'loops' },
+				{ label: 'Branches', hint: 'Run one or all', page: 'branches' },
+				{ label: 'Ask for approval', hint: 'Or collect input', page: 'approval' }
+			)
 			if (aiEntries.length)
 				entries.push({
 					label: 'AI',
@@ -497,24 +508,36 @@
 		return entries
 	})
 	const entries = $derived.by(() => {
-		const items: Entry[] =
-			page.name === 'control' ? controls : page.name === 'ai' ? aiEntries : [...homeEntries]
+		const items = groupEntries ?? [...homeEntries]
 		if (!query) return items
 		if (atRoot && !toolMode) {
 			if (includeTriggers)
 				items.push({ label: 'Triggers', hint: 'Poll for new items', page: 'trigger' })
-			items.push(...controls, ...aiEntries)
+			items.push(...loopEntries, ...branchEntries, ...aiEntries)
 		}
-		return items.filter(
-			(item) =>
+		return items.filter((item) => {
+			if ('page' in item && item.page === 'approval') {
+				return [
+					item.label.toLowerCase(),
+					'approvals',
+					'approve',
+					'prompt',
+					'input',
+					'request approval'
+				].some((term) => term.startsWith(query))
+			}
+			return (
 				item.label.toLowerCase().includes(query) ||
 				('page' in item &&
 					item.page === 'workspace' &&
 					('scripts'.startsWith(query) || (showFlows && 'flows'.startsWith(query)))) ||
 				('page' in item &&
 					item.page === 'hub' &&
-					['hub', 'prebuilt steps', 'steps', 'actions'].some((word) => word.startsWith(query)))
-		)
+					['integrations', 'prebuilt steps', 'steps', 'actions'].some((word) =>
+						word.startsWith(query)
+					))
+			)
+		})
 	})
 
 	function choose(entry: Entry) {
@@ -533,13 +556,15 @@
 		if (typeof hubView === 'object') return integrationDisplayName(hubView.app)
 		switch (page.name) {
 			case 'hub':
-				return 'Integrations'
+				return 'Hub'
 			case 'inline':
 				return 'Inline script'
 			case 'workspace':
 				return 'Workspace'
-			case 'control':
-				return 'Flow control'
+			case 'loops':
+				return 'Loops'
+			case 'branches':
+				return 'Branches'
 			case 'ai':
 				return 'AI'
 			case 'aiagent':
@@ -547,7 +572,7 @@
 			case 'aisandbox':
 				return 'AI Sandbox'
 			case 'approval':
-				return 'Approval / prompt'
+				return 'Ask for approval'
 			case 'trigger':
 				return 'Triggers'
 			case 'failure':
@@ -568,17 +593,19 @@
 		if (hubView === 'integrations') return 'Search integrations'
 		if (typeof hubView === 'object')
 			return `Search ${title} ${selectedKind === 'trigger' ? 'triggers' : 'steps'}`
-		if (page.name === 'control') return 'Search flow control'
+		if (page.name === 'loops' || page.name === 'branches') return `Search ${page.name}`
 		if (page.name === 'ai') return 'Search AI steps'
 		if (page.name === 'aiagent') return 'Search saved agents'
 		if (page.name === 'aisandbox') return 'Search AI sandboxes'
 		if (source === 'workspace') {
 			if (workspaceFilter === 'trigger') return 'Search workspace triggers'
+			if (workspaceFilter === 'approval') return 'Search workspace approval scripts'
 			if (workspaceFilter === 'agent') return 'Search saved agents'
 			if (workspaceFilter === 'all') return 'Search workspace steps by name or path'
 			return workspaceFilter === 'flow' ? 'Search workspace flows' : 'Search workspace scripts'
 		}
 		if (source === 'inline') return 'Search languages'
+		if (page.name === 'approval') return 'Search approval steps'
 		if (page.name === 'trigger') return 'Search triggers and integrations'
 		return 'Search integrations and steps'
 	})
@@ -729,10 +756,10 @@
 				>
 					{#snippet children({ item })}
 						{#if hasHub}
-							<ToggleButton size="xs" value="hub" label="Prebuilt" {item} />
+							<ToggleButton size="xs" value="hub" label="Hub" {item} />
 						{/if}
 						{#if !composeOnlyFlows}
-							<ToggleButton size="xs" value="inline" label="New script" {item} />
+							<ToggleButton size="xs" value="inline" label="Inline script" {item} />
 						{/if}
 						<ToggleButton size="xs" value="workspace" label="Workspace" {item} />
 					{/snippet}
@@ -789,7 +816,7 @@
 					on:pickFlow
 				/>
 			{/key}
-		{:else if page.name === 'control' || page.name === 'ai'}
+		{:else if groupEntries}
 			<div
 				data-step-list
 				class="min-h-0 overflow-auto grow min-w-0 py-1 px-0.5 gap-1 flex flex-col"

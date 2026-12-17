@@ -15,7 +15,6 @@
 		Scale,
 		Sparkles,
 		Square,
-		Workflow,
 		Zap
 	} from 'lucide-svelte'
 	import type { ComponentType, Snippet } from 'svelte'
@@ -37,9 +36,9 @@
 	}
 
 	const iconMap: Record<string, IconConfig> = {
-		Integrations: {
+		Hub: {
 			icon: Puzzle,
-			description: 'Choose a prebuilt step to send a message, upload a file or call an API.'
+			description: 'Browse integrations to send a message, upload a file or call an API.'
 		},
 		'Inline script': {
 			icon: Code,
@@ -53,16 +52,20 @@
 			icon: Code,
 			description: 'Reuse a script from this workspace and pass it inputs from earlier steps.'
 		},
-		'Flow control': {
-			icon: Workflow,
-			description: 'Repeat steps in a loop, split the flow into branches or pause for approval.'
+		Loops: {
+			icon: Repeat,
+			description: 'Repeat steps for each item in a list or until a stop condition is met.'
+		},
+		Branches: {
+			icon: GitBranch,
+			description: 'Choose one branch based on a condition or run all branches.'
 		},
 		Triggers: {
 			icon: Zap,
 			description:
 				'Runs first, right after Input. Checks for new items on a schedule and skips the flow if there are none.'
 		},
-		'Approval / prompt': {
+		'Ask for approval': {
 			icon: CheckCircle2,
 			description: 'Pause the flow until someone approves, rejects or submits a response.'
 		},
