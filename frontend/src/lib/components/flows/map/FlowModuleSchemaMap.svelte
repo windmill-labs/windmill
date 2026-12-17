@@ -681,7 +681,6 @@
 					detail.inlineScript,
 					detail.agentPath
 				)
-				const index = detail.index ?? 0
 				const extraModules: FlowModule[] = [module]
 
 				// For trigger inserts, also create the forloop module
@@ -694,13 +693,15 @@
 
 				proxy.applyTreeMutation(
 					(tree) => {
+						// Polling must precede every branch, regardless of which + opened the picker.
+						if (loopModule) {
+							tree.unshift(moduleToStructureNode(module), moduleToStructureNode(loopModule))
+							return
+						}
+
 						// Find target array in the snapshot
 						let targetArray: FlowStructureNode[] | undefined
-						if (
-							detail.sourceId == 'Input' ||
-							detail.targetId == 'Result' ||
-							detail.kind == 'trigger'
-						) {
+						if (detail.sourceId == 'Input' || detail.targetId == 'Result') {
 							targetArray = tree
 						}
 						dfsStructure(tree, (node, parentArray) => {
@@ -716,12 +717,7 @@
 						if (!targetArray) targetArray = tree
 
 						// Insert the structure node (correct kind for containers like branchone/branchall)
-						targetArray.splice(index, 0, moduleToStructureNode(module))
-
-						// For trigger: also insert the forloop node after it
-						if (loopModule) {
-							targetArray.splice(index + 1, 0, moduleToStructureNode(loopModule))
-						}
+						targetArray.splice(detail.index ?? 0, 0, moduleToStructureNode(module))
 					},
 					{ extraModules, displayState: groupDisplayState }
 				)

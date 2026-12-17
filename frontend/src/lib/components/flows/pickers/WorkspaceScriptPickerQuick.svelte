@@ -1,244 +1,254 @@
 <script module lang="ts">
-	import { workspaceStore } from '$lib/stores'
-	let initialWorkspace = get(workspaceStore)
-	let loadItemsCached = createCache(
-		({
+	import { FlowService, ScriptService, type HubScriptKind } from '$lib/gen'
+	import { createCache } from '$lib/utils'
+	import type { WorkspaceItem } from '$lib/components/workspacePicker'
+
+	type ScriptKind = HubScriptKind | 'preprocessor'
+	type Kind = ScriptKind | 'flow' | 'all'
+
+	// The general workspace picker includes draft-only items. Flow steps need deployed versions
+	// and specialized steps (e.g. triggers) must also match the script kind.
+	const loadItems = createCache(
+		async ({
 			workspace,
-			kind,
-			isTemplate
+			kind
 		}: {
-			workspace?: string
-			kind?: string
-			isTemplate?: boolean
-			refreshCount?: number
-		}) =>
-			workspace && get(userStore)
-				? kind == 'flow'
-					? FlowService.listFlows({ workspace, withoutDescription: true })
-					: ScriptService.listScripts({
-							workspace,
-							kinds: kind,
-							isTemplate,
-							withoutDescription: true
-						})
-				: undefined,
-		initialWorkspace
-			? {
-					initial: {
-						workspace: initialWorkspace,
-						kind: 'script',
-						isTemplate: undefined,
-						refreshCount: 0
-					},
-					invalidateMs: 1000 * 60
-				}
-			: {}
+			workspace: string
+			kind: Exclude<Kind, 'all'>
+			refreshCount: number
+			username: string
+		}): Promise<WorkspaceItem[]> => {
+			const rows =
+				kind === 'flow'
+					? await FlowService.listFlows({ workspace, withoutDescription: true })
+					: await ScriptService.listScripts({ workspace, kinds: kind, withoutDescription: true })
+			return rows.map(
+				({ path, summary }): WorkspaceItem => ({
+					path,
+					summary: summary ?? '',
+					kind: kind === 'flow' ? 'flow' : 'script'
+				})
+			)
+		},
+		{ invalidateMs: 60_000 }
 	)
 </script>
 
 <script lang="ts">
-	import HostWindow from '$lib/components/common/HostWindow.svelte'
-	import { createEventDispatcher, getContext, untrack } from 'svelte'
-	import type { FlowEditorContext } from '../types'
-	import { FlowService, ScriptService } from '$lib/gen'
+	import { createEventDispatcher } from 'svelte'
+	import DrillPicker from '../../DrillPicker.svelte'
+	import { leafHaystack, scopeChain, type DrillNode } from '$lib/components/drillPicker'
+	import { buildWorkspaceTree, relativizeWorkspacePath } from '$lib/components/workspaceTree'
 	import SearchItems from '$lib/components/SearchItems.svelte'
-	import { Skeleton } from '$lib/components/common'
-	import { createCache, emptyString } from '$lib/utils'
-	import { Code2 } from 'lucide-svelte'
-	import BarsStaggered from '$lib/components/icons/BarsStaggered.svelte'
-	import Popover from '$lib/components/Popover.svelte'
+	import { Button, Skeleton } from '$lib/components/common'
+	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
 	import { usePromise } from '$lib/svelte5Utils.svelte'
-	import { get } from 'svelte/store'
-	import { userStore } from '$lib/stores'
-	import Button from '$lib/components/common/button/Button.svelte'
-	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
-
-	const operatingWorkspace = useOperatingWorkspace()
-
-	type Item = {
-		path: string
-		summary?: string
-		description?: string
-		hash?: string
-	}
-
-	const flowEditorContext = getContext<FlowEditorContext>('FlowEditorContext')
-	let opWs = $derived(flowEditorContext?.opWorkspace?.() ?? $operatingWorkspace)
-
-	let items = usePromise(
-		async () => await loadItemsCached({ workspace: opWs!, kind, isTemplate, refreshCount }),
-		{ loadInit: false, clearValueOnRefresh: false }
-	)
-
-	let filteredItems: (Item & { marked?: string })[] | undefined = $state(undefined)
+	import { useOperatingUser } from '$lib/components/operatingWorkspace.svelte'
+	import StepPickerRow from './StepPickerRow.svelte'
 
 	interface Props {
-		kind?: 'script' | 'trigger' | 'approval' | 'failure' | 'flow' | 'preprocessor'
-		isTemplate?: boolean | undefined
-		selected?: number | undefined
-		displayPath?: boolean
-		filteredWithOwner?: (Item & { marked?: string })[] | undefined
-		filter?: string
-		owners?: string[]
-		ownerFilter?:
-			| { kind: 'inline' | 'owner' | 'integrations'; name: string | undefined }
-			| undefined
-		refreshCount?: number
-		onHover?: (index: number) => void
+		workspace: string
+		kind: Kind
+		filter: string
+		refreshCount: number
+		selected?: string
+		showAll?: () => void
+		hideEmpty?: boolean
+		loading?: boolean
 	}
 
 	let {
-		kind = 'script',
-		isTemplate = undefined,
-		selected = undefined,
-		displayPath = false,
-		filteredWithOwner = $bindable(undefined),
-		filter = '',
-		owners = $bindable([]),
-		ownerFilter = $bindable(undefined),
-		refreshCount = 0,
-		onHover = undefined
+		workspace,
+		kind,
+		filter,
+		refreshCount,
+		selected,
+		showAll,
+		hideEmpty,
+		loading = $bindable()
 	}: Props = $props()
-
 	const dispatch = createEventDispatcher()
-	let lockHash = false
+	const user = useOperatingUser()
+	const username = $derived(user.current?.username)
+	const items = usePromise(
+		async () => {
+			if (!workspace || !username) return { script: [], flow: [] }
+			const options = { workspace, username, refreshCount }
+			const [script, flow] = await Promise.all([
+				kind === 'flow' ? [] : loadItems({ ...options, kind: kind === 'all' ? 'script' : kind }),
+				kind === 'flow' || kind === 'all' ? loadItems({ ...options, kind: 'flow' }) : []
+			])
+			return { script, flow }
+		},
+		{ loadInit: false }
+	)
+	$effect(() => {
+		;[workspace, username, kind, refreshCount]
+		current = undefined
+		items.refresh()
+	})
+	$effect(() => {
+		loading = items.status === 'loading'
+	})
 
-	function onKeyDown(e: KeyboardEvent) {
-		if (
-			selected != undefined &&
-			filteredWithOwner &&
-			selected >= 0 &&
-			selected < filteredWithOwner.length &&
-			e.key === 'Enter'
-		) {
-			e.preventDefault()
-			let item = filteredWithOwner[selected]
-			if (kind == 'flow') {
-				dispatch('pickFlow', { path: item.path, summary: item.summary })
+	function prepareRows(nodes: DrillNode<WorkspaceItem>[]) {
+		let scripts = 0
+		let flows = 0
+		for (const node of nodes) {
+			if (node.type === 'branch') {
+				const count = prepareRows(node.children)
+				scripts += count.scripts
+				flows += count.flows
+				node.badge = [
+					count.scripts && `${count.scripts} script${count.scripts === 1 ? '' : 's'}`,
+					count.flows && `${count.flows} flow${count.flows === 1 ? '' : 's'}`
+				]
+					.filter(Boolean)
+					.join(' · ')
 			} else {
-				dispatch('pickScript', {
-					path: item.path,
-					hash: lockHash ? item.hash : undefined,
-					summary: item.summary,
-					kind
-				})
+				node.searchableText = leafHaystack(node)
+				node.secondary = undefined
+				if (node.data.kind === 'flow') flows++
+				else scripts++
 			}
 		}
+		return { scripts, flows }
 	}
-	$effect(() => {
-		refreshCount
-		$operatingWorkspace && kind && untrack(() => items.refresh())
-	})
-	$effect(() => {
-		if ($operatingWorkspace) {
-			ownerFilter = undefined
-		}
-	})
-	$effect(() => {
-		if (filteredItems) {
-			owners = Array.from(
-				new Set(filteredItems?.map((x) => x.path.split('/').slice(0, 2).join('/')) ?? [])
-			).sort((a, b) => {
-				if (a.startsWith('u/') && !b.startsWith('u/')) return -1
-				if (b.startsWith('u/') && !a.startsWith('u/')) return 1
 
-				if (a.startsWith('f/') && !b.startsWith('f/')) return -1
-				if (b.startsWith('f/') && !a.startsWith('f/')) return 1
+	const tree = $derived.by(() => {
+		const folders = buildWorkspaceTree({
+			loaded: items.value ?? {},
+			kinds: ['script', 'flow'],
+			layout: 'flat'
+		})
+		prepareRows(folders)
+		return folders
+	})
+	let scope = $state<string[]>([])
+	const allItems = $derived(items.value && [...items.value.script, ...items.value.flow])
+	const limit = 2
+	let matches = $state<WorkspaceItem[]>()
+	type DrillPickerHandle = {
+		handleKeydown: (event: KeyboardEvent) => void
+		highlight: (key: string) => void
+		getBreadcrumb: () => { label: string; goUp: () => void } | undefined
+	}
+	let picker = $state<DrillPickerHandle>()
+	let current = $state.raw<DrillNode<WorkspaceItem>>()
 
-				return a.localeCompare(b)
-			})
+	export function handleKeydown(event: KeyboardEvent) {
+		picker?.handleKeydown(event)
+	}
+
+	export function getBreadcrumb() {
+		return picker?.getBreadcrumb()
+	}
+
+	export function highlight(key: string) {
+		picker?.highlight(key)
+	}
+
+	function pick({ path, summary, kind: type }: WorkspaceItem) {
+		if (type === 'flow') dispatch('pickFlow', { path, summary })
+		else dispatch('pickScript', { path, summary, kind: kind === 'all' ? 'script' : kind })
+	}
+
+	export function getPreview() {
+		if (!current) return undefined
+		if (current.type === 'branch')
+			return {
+				stepResult: current.key,
+				stepTitle: current.label,
+				stepDescription: 'Press → or Enter to open this folder. Press ← to go back.'
+			}
+		const { path, summary, kind } = current.data
+		return {
+			stepResult: current.key,
+			stepTitle: `${summary || path} · ${kind === 'flow' ? 'Flow' : 'Script'}`,
+			stepPath: path,
+			stepKind: kind
 		}
-	})
-	$effect(() => {
-		filteredWithOwner =
-			ownerFilter != undefined
-				? filteredItems?.filter((x) => x.path.startsWith(ownerFilter?.name!))
-				: filteredItems
-	})
+	}
 </script>
 
-<SearchItems
-	{filter}
-	items={items.value}
-	bind:filteredItems
-	f={(x) => (emptyString(x.summary) ? x.path : x.summary + ' (' + x.path + ')')}
-/>
+{#snippet itemIcon(item: WorkspaceItem)}
+	<span aria-hidden="true"><RowIcon kind={item.kind} size={16} /></span>
+	<span class="sr-only">{item.kind === 'flow' ? 'Flow' : 'Script'}</span>
+{/snippet}
 
-<HostWindow onkeydown={onKeyDown} />
-{#if filteredItems}
-	{#if filteredItems.length == 0}
-		<div class="text-2xs text-primary font-light text-center py-2 px-3 items-center">
-			{kind == 'flow' ? 'No flows found.' : 'No scripts found.'}
-			{#if kind == 'preprocessor'}
-				<div class="text-hint">
-					Only workspace scripts whose kind is set to Preprocessor are listed here.
-				</div>
+{#if items.status === 'error'}
+	<div class="text-xs text-secondary text-center py-2 px-3" role="status">
+		Couldn’t load workspace items. Refresh to try again.
+	</div>
+{:else if showAll}
+	<SearchItems
+		{filter}
+		items={allItems}
+		bind:filteredItems={matches}
+		f={(item) => (item.summary ? `${item.summary} (${item.path})` : item.path)}
+	/>
+	{#if matches?.length}
+		<div
+			class="h-6 shrink-0 px-3 flex items-center justify-between text-xs font-medium text-secondary"
+		>
+			Workspace
+			{#if matches.length > limit}
+				<Button unifiedSize="xs" variant="subtle" onClick={showAll}
+					>View all {matches.length}</Button
+				>
 			{/if}
 		</div>
-	{/if}
-	<ul class="gap-1 flex flex-col">
-		{#each filteredWithOwner ?? [] as { path, hash, summary, marked }, index}
-			<li class="w-full">
-				<!-- Only the selected row may show a tooltip: the Popover opens on its own hover too, and a
-				     row scrolled under a stationary cursor would otherwise open a second one. -->
-				<Popover
-					class="w-full "
-					placement="right"
-					forceOpen={index === selected}
-					disablePopup={index !== selected}
-				>
-					{#snippet text()}
-						<div class="flex flex-col">
-							<div class="text-left text-xs font-normal leading-tight py-0">{summary ?? ''}</div>
-							<div class="text-left text-2xs font-normal">
-								{path ?? ''}
-							</div>
-						</div>
-					{/snippet}
-					<Button
-						variant="subtle"
-						unifiedSize="sm"
-						btnClasses="justify-start transition-all h-auto min-h-7 py-1 {selected === index
-							? 'bg-surface-hover'
-							: onHover
-								? 'hover:bg-transparent'
-								: ''}"
-						onmousemove={() => onHover?.(index)}
-						onClick={() => {
-							if (kind == 'flow') {
-								dispatch('pickFlow', { path, summary })
-							} else {
-								dispatch('pickScript', { path, hash: lockHash ? hash : undefined, summary, kind })
-							}
-						}}
-						startIcon={{
-							icon: kind == 'flow' ? BarsStaggered : Code2
-						}}
-					>
-						<div class="flex flex-col grow min-w-0">
-							<div class="min-w-0 truncate text-left leading-tight">
-								{#if marked}
-									{@html marked}
-								{:else}
-									{!summary || summary.length == 0 ? path : summary}
-								{/if}
-							</div>
-							{#if displayPath && path}
-								<div class="min-w-0 truncate text-left text-2xs font-thin leading-tight">
-									{path}
-								</div>
-							{/if}
-						</div>
-						{#if index === selected}
-							<kbd class="!text-xs">&crarr;</kbd>
-						{/if}
-					</Button>
-				</Popover>
-			</li>
+		{#each matches.slice(0, limit) as item (item.kind + item.path)}
+			{@const key = `${item.kind}/${item.path}`}
+			{@const type = item.kind === 'flow' ? 'Flow' : 'Script'}
+			<StepPickerRow
+				value={key}
+				label={item.summary || item.path}
+				title={`${item.summary || item.path} · ${type}`}
+				selected={selected === key}
+				kind={item.kind}
+				path={item.path}
+				onSelect={() => pick(item)}
+			>
+				{#snippet leading()}{@render itemIcon(item)}{/snippet}
+			</StepPickerRow>
 		{/each}
-	</ul>
+	{:else if !hideEmpty && items.status === 'ok'}
+		<div class="text-xs text-secondary text-center py-2 px-3" role="status">No matching steps.</div>
+	{/if}
+{:else if items.status !== 'ok'}
+	<Skeleton layout={[0.5, [1.5]]} />
+{:else if !tree.length}
+	<div class="text-xs text-secondary text-center py-2 px-3" role="status">
+		{#if kind === 'all'}
+			No scripts or flows have been deployed in this workspace.
+		{:else if kind === 'flow'}
+			No flows have been deployed in this workspace.
+		{:else}
+			No deployed {kind === 'script' ? '' : kind === 'failure' ? 'error handler' : kind} scripts found
+			in this workspace.
+		{/if}
+	</div>
 {:else}
-	{#each Array(10).fill(0) as _}
-		<Skeleton layout={[0.5, [1.5]]} />
-	{/each}
+	<div class="flex-1 min-h-0">
+		<DrillPicker
+			bind:this={picker}
+			{tree}
+			flush
+			uniformRows
+			autoFocus={false}
+			externalFilter={filter}
+			externalBreadcrumb
+			initialScope={scopeChain(tree, scope).map((branch) => branch.key)}
+			onScopeChange={(path) => (scope = path)}
+			onPick={(leaf) => pick(leaf.data)}
+			onHighlight={(node) => (current = node)}
+			leafSecondary={(leaf, scope) =>
+				leaf.data.summary ? undefined : relativizeWorkspacePath(leaf.data.path, scope)}
+		>
+			{#snippet leafIcon(leaf)}
+				{@render itemIcon(leaf.data)}
+			{/snippet}
+		</DrillPicker>
+	</div>
 {/if}

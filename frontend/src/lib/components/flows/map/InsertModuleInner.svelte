@@ -3,24 +3,53 @@
 </script>
 
 <script lang="ts">
-	import HostWindow from '$lib/components/common/HostWindow.svelte'
-	import { createEventDispatcher, getContext, onDestroy, onMount, untrack } from 'svelte'
-	import StepGenQuick from '$lib/components/copilot/StepGenQuick.svelte'
+	import {
+		createEventDispatcher,
+		getContext,
+		onDestroy,
+		onMount,
+		tick,
+		untrack,
+		type Snippet
+	} from 'svelte'
+	import { integrationDisplayName } from '$lib/components/resourceTypeDisplay'
+	import type { HubView, StepSource } from '../pickers/model'
+	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
+	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
+	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import FlowInputsQuick from '../content/FlowInputsQuick.svelte'
 	import type { FlowBuilderWhitelabelCustomUi } from '$lib/components/custom_ui'
-	import ToggleHubWorkspaceQuick from '$lib/components/ToggleHubWorkspaceQuick.svelte'
+	import WorkspaceScriptPickerQuick from '../pickers/WorkspaceScriptPickerQuick.svelte'
+	import StepPickerRow from '../pickers/StepPickerRow.svelte'
+	import StepPreview from '../pickers/StepPreview.svelte'
 	import TopLevelNode from '../pickers/TopLevelNode.svelte'
 	import RefreshButton from '$lib/components/common/button/RefreshButton.svelte'
-	import Button from '$lib/components/common/button/Button.svelte'
+	import { Button } from '$lib/components/common'
 	import { ResourceService } from '$lib/gen'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import { useHubPicks } from '$lib/hubPicks'
+	import { useLocalStorageValue } from '$lib/svelte5Utils.svelte'
 	import type { FlowEditorContext } from '../types'
 	import { logReusableAgentUsage } from '../agentTelemetry'
-	import { BotIcon, Loader2, Plus } from 'lucide-svelte'
-	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import {
+		BotIcon,
+		ChevronDown,
+		ChevronLeft,
+		ChevronRight,
+		ChevronUp,
+		Loader2,
+		Plus,
+		Search,
+		Settings,
+		X
+	} from 'lucide-svelte'
+	import {
+		useOperatingUser,
+		useOperatingWorkspace
+	} from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
+	const operatingUser = useOperatingUser()
 	const roleCaps = useRoleCapabilities()
 	const composeOnlyFlows = $derived($roleCaps.flows === 'compose')
 	const hubPicks = useHubPicks()
@@ -31,41 +60,264 @@
 		funcDesc?: string
 		disableAi?: boolean
 		kind?: 'script' | 'trigger' | 'preprocessor' | 'failure'
-		allowTrigger?: boolean
 		toolMode?: boolean
 		/** Picking a tool for an agent that is itself a tool, which cannot run agent or decision
 		 *  tools: the server drops them from its roster. */
 		nestedAgent?: boolean
-		/** Narrow layout (450px instead of 650px). Defaults on for the preprocessor
-		 *  and failure pickers; set it when the container cannot fit the wide one. */
+		/** Use the narrower width for embedded pickers. */
 		small?: boolean
 	}
 
 	let {
 		stop = false,
-		funcDesc = $bindable(''),
+		funcDesc: searchText = $bindable(),
 		disableAi = false,
 		kind = 'script',
-		allowTrigger = true,
 		toolMode = false,
 		nestedAgent = false,
 		small: smallProp = undefined
 	}: Props = $props()
 
 	let customUi: undefined | FlowBuilderWhitelabelCustomUi = getContext('customUi')
-	let selectedKind:
-		| 'script'
+	type PageName =
+		| 'home'
+		| 'hub'
+		| 'inline'
+		| 'workspace'
+		| 'control'
+		| 'ai'
 		| 'trigger'
 		| 'preprocessor'
 		| 'approval'
-		| 'flow'
 		| 'failure'
 		| 'aisandbox'
-		| 'aiagent' = $state(untrack(() => kind))
-	let preFilter: 'all' | 'workspace' | 'hub' = $state(
-		untrack(() => $hubPicks.hub) ? 'all' : 'workspace'
+		| 'aiagent'
+	interface Page {
+		name: PageName
+		tab?: StepSource
+		hubView?: HubView
+		workspaceFilter?: 'all' | 'script' | 'flow'
+	}
+	type Previous = {
+		page: Page
+		query: string
+		selected?: string
+		scroll: number
+		shortcutScroll?: number
+	}
+	let page = $state<Page>(untrack(() => ({ name: kind === 'script' ? 'home' : kind })))
+	let previous = $state<Previous[]>([])
+	const selectedKind = $derived(
+		page.name === 'trigger' ||
+			page.name === 'preprocessor' ||
+			page.name === 'failure' ||
+			page.name === 'approval'
+			? page.name
+			: 'script'
 	)
+	const hubView = $derived(page.hubView ?? 'home')
+	const hubEnabled = $derived($hubPicks.hub && customUi?.hub !== false)
+	const hasHub = $derived(hubEnabled && selectedKind !== 'preprocessor')
+	const source = $derived.by((): StepSource => {
+		if (['home', 'control', 'ai', 'aiagent', 'aisandbox'].includes(page.name)) return 'quick'
+		if (page.name === 'workspace' || page.tab === 'workspace') return 'workspace'
+		if ((page.name === 'inline' || page.tab === 'inline') && !composeOnlyFlows) return 'inline'
+		if (hasHub) return 'hub'
+		return composeOnlyFlows ? 'workspace' : 'inline'
+	})
+	const includeTriggers = $derived(
+		!toolMode && customUi?.triggers !== false && selectedKind === 'script'
+	)
+	const showFlows = $derived(!toolMode && customUi?.flowNode !== false)
+	const workspaceFilter = $derived(
+		showFlows && selectedKind === 'script' ? (page.workspaceFilter ?? 'all') : selectedKind
+	)
+	let workspacePicker = $state<WorkspaceScriptPickerQuick>()
+	const folder = $derived(workspacePicker?.getBreadcrumb())
+	const showSourceTabs = $derived(
+		selectedKind !== 'script' && hubView === 'home' && (hasHub || !composeOnlyFlows)
+	)
+	const atRoot = $derived(page.name === 'home')
+	const funcDesc = $derived(searchText ?? '')
+	const query = $derived(funcDesc.trim().toLowerCase())
+	let restore: Previous | undefined
+	let input: TextInput | undefined = $state()
+	let picker: HTMLElement | undefined = $state()
+	let first = $state<HTMLElement>()
+	let highlighted = $state<HTMLElement>()
+	const active = $derived(highlighted ?? first)
 	let loading = $state(false)
+	const canEditDefaults = $derived(
+		source === 'inline' &&
+			(operatingUser.current?.is_admin || operatingUser.current?.is_super_admin)
+	)
+	let openScriptSettings = $state(false)
+	const showDetails = useLocalStorageValue('flowStep:showDetails', true, 'boolean')
+	const detailsLabel = $derived(showDetails.val ? 'Hide step details' : 'Show step details')
+	let keyboardExpanded = $state(false)
+	const selected = $derived(active?.dataset.stepResult)
+
+	async function toggleDetails() {
+		keyboardExpanded = false
+		showDetails.val = !showDetails.val
+		input?.focus()
+		if (showDetails.val) {
+			await tick()
+			const row =
+				source === 'workspace'
+					? picker?.querySelector('[data-nav-key][aria-selected="true"]')
+					: active
+			row?.scrollIntoView({ block: 'nearest' })
+		}
+	}
+
+	function inspect(target: EventTarget | null) {
+		const row = target instanceof Element ? target.closest<HTMLElement>('[data-step-result]') : null
+		if (!row || row === highlighted) return
+		keyboardExpanded = false
+		restore = undefined
+		highlighted = row
+	}
+
+	// Async sections can load above the highlighted step. Keep Enter on the
+	// same button, and fall back to the first result if it disappears.
+	function syncSelection() {
+		if (!picker) return
+		if (highlighted && !picker.contains(highlighted)) highlighted = undefined
+		const candidate =
+			(atRoot &&
+				query &&
+				picker.querySelector<HTMLElement>('[data-step-result]:not([data-step-result^="app/"])')) ||
+			picker.querySelector<HTMLElement>('[data-step-result]') ||
+			undefined
+		// A trigger also inserts a loop and a schedule. Keep the ordinary step as the Enter
+		// target when an integration's triggers arrive above it.
+		first = candidate?.closest('[data-step-triggers]')
+			? (picker.querySelector<HTMLElement>('[data-step-kind="hub"]:not([data-step-triggers] *)') ??
+				candidate)
+			: candidate
+		if (restore?.selected) {
+			const row = picker.querySelector<HTMLElement>(
+				`[data-step-result="${CSS.escape(restore.selected)}"]`
+			)
+			if (row) {
+				highlighted = row
+				const list = row.closest('[data-step-list]')
+				if (list) list.scrollTop = restore.scroll
+				if (restore.shortcutScroll) {
+					picker.querySelector('[data-step-shortcuts]')?.scrollTo({
+						left: restore.shortcutScroll,
+						behavior: 'instant'
+					})
+				}
+				restore = undefined
+				row.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+			}
+		}
+	}
+
+	function search(value: string) {
+		restore = undefined
+		keyboardExpanded = false
+		searchText = value
+		highlighted = undefined
+		picker?.querySelector('[data-step-list]')?.scrollTo(0, 0)
+		input?.focus()
+	}
+
+	function open(next: Page, filter = '', push = true) {
+		if (push)
+			previous.push({
+				page,
+				query: funcDesc,
+				selected,
+				scroll: picker?.querySelector('[data-step-list]')?.scrollTop ?? 0,
+				shortcutScroll: picker?.querySelector('[data-step-shortcuts]')?.scrollLeft
+			})
+		page = next
+		openScriptSettings = false
+		loading = false
+		search(filter)
+		if (next.name === 'aiagent') loadSavedAgents()
+		tick().then(syncSelection)
+	}
+
+	function back() {
+		const last = previous.pop()
+		if (!last) return
+		open(last.page, last.query, false)
+		restore = last
+	}
+
+	function openHub(view: HubView) {
+		open({ name: atRoot ? 'hub' : page.name, tab: 'hub', hubView: view })
+	}
+
+	// Only the search field forwards keys. Focused buttons keep their native activation.
+	async function onKeyDown(event: KeyboardEvent) {
+		if (event.isComposing || !picker) return
+		if (showDetails.val && (event.key === 'PageDown' || event.key === 'PageUp')) {
+			event.preventDefault()
+			event.stopPropagation()
+			keyboardExpanded = event.key === 'PageDown'
+			return
+		}
+		keyboardExpanded = false
+		if (source === 'workspace' && event.key !== 'Tab') {
+			workspacePicker?.handleKeydown(event)
+			if (event.defaultPrevented) return
+		}
+		if (event.key === 'Escape') {
+			dispatch('close')
+			return
+		}
+		if (!funcDesc && previous.length && (event.key === 'ArrowLeft' || event.key === 'Backspace')) {
+			event.preventDefault()
+			event.stopPropagation()
+			back()
+			return
+		}
+		const shortcuts = active?.closest('[data-step-shortcuts]')
+		if (active && shortcuts && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+			event.preventDefault()
+			event.stopPropagation()
+			const cards = Array.from(shortcuts.querySelectorAll<HTMLElement>('[data-step-result]'))
+			const card = cards[cards.indexOf(active) + (event.key === 'ArrowRight' ? 1 : -1)]
+			if (card) {
+				inspect(card)
+				card.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+			}
+			return
+		}
+		if (!funcDesc && event.key === 'ArrowRight' && active?.hasAttribute('data-step-page')) {
+			event.preventDefault()
+			event.stopPropagation()
+			active.click()
+			return
+		}
+		if (!['ArrowDown', 'ArrowUp', 'Enter'].includes(event.key)) return
+
+		event.preventDefault()
+		event.stopPropagation()
+		if (event.key === 'Enter') {
+			active?.click()
+			return
+		}
+		const rows = Array.from(picker.querySelectorAll<HTMLElement>('[data-step-result]'))
+		const strip = picker.querySelector<HTMLElement>('[data-step-shortcuts]')
+		if (strip) {
+			const cards = strip.querySelectorAll<HTMLElement>('[data-step-result]')
+			const entry = shortcuts && active ? active : cards[Number(strip.dataset.stepShortcuts)]
+			rows.splice(0, cards.length, entry)
+		}
+		if (!rows.length) return
+		const index = active ? rows.indexOf(active) : 0
+		const row = rows[(index + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length]
+		inspect(row)
+		await tick()
+		row.scrollIntoView({ block: 'nearest' })
+	}
+
 	let small = $derived(smallProp ?? (kind === 'preprocessor' || kind === 'failure'))
 
 	// Optional: this picker also renders outside the flow editor's context (the triggers wrapper).
@@ -75,7 +327,12 @@
 	// Flagged for the whole menu, whichever pane is showing: the flow builder walks node
 	// selection on ArrowUp/ArrowDown while it is unset, which tears the popover down.
 	onMount(() => {
+		input?.focus()
 		flowEditorContext?.insertButtonOpen.set(true)
+		syncSelection()
+		const observer = new MutationObserver(syncSelection)
+		if (picker) observer.observe(picker, { childList: true, subtree: true })
+		return () => observer.disconnect()
 	})
 	onDestroy(() => {
 		flowEditorContext?.insertButtonOpen.set(false)
@@ -136,292 +393,397 @@
 		{ label: 'Pi', subkind: 'pisandbox' }
 	] as const
 
-	// Rows of the AI panes in render order. FlowInputsQuick owns the keyboard index for the other
-	// panes and is unmounted while these render, so the two never fight over Enter or the arrows.
-	let aiRows = $derived.by((): (() => void)[] => {
-		if (selectedKind === 'aiagent') {
-			const saved = savedAgentsLoading ? [] : filteredAgents
-			return [newBlankAgent, ...saved.map((a) => () => newLinkedAgent(a.path))]
+	const filteredSandboxes = $derived(
+		aiSandboxes.filter(({ label }) => label.toLowerCase().includes(funcDesc.toLowerCase()))
+	)
+
+	type Entry = { label: string; hint?: string } & (
+		| { page: PageName }
+		| { insert: 'forloop' | 'whileloop' | 'branchone' | 'branchall' | 'aidecision' }
+		| {
+				tool:
+					| 'pickMcpTool'
+					| 'pickWebsearchTool'
+					| 'pickQuestionTool'
+					| 'pickAiAgentTool'
+					| 'pickAiDecisionTool'
+		  }
+	)
+	const controls: Entry[] = [
+		{ label: 'For loop', insert: 'forloop' },
+		{ label: 'While loop', insert: 'whileloop' },
+		{ label: 'Branch to one', insert: 'branchone' },
+		{ label: 'Branch to all', insert: 'branchall' },
+		{ label: 'Approval / prompt', page: 'approval' }
+	]
+	const aiEntries = $derived.by(() => {
+		const entries: Entry[] = []
+		if (customUi?.aiAgent !== false) {
+			entries.push(
+				{ label: 'AI Agent', page: 'aiagent' },
+				{ label: 'AI Decision', insert: 'aidecision' }
+			)
 		}
-		if (selectedKind === 'aisandbox') {
-			return aiSandboxes.map((s) => () => newAiSandbox(s.subkind))
-		}
-		return []
+		if (customUi?.aiSandbox !== false && !composeOnlyFlows)
+			entries.push({ label: 'AI Sandbox', page: 'aisandbox' })
+		return entries
 	})
-	let selectedByKeyboard = $state(0)
-	// Clamped rather than reset when the search filter shrinks the list, so the index never
-	// points past the last rendered row.
-	let aiSelected = $derived(Math.min(selectedByKeyboard, Math.max(aiRows.length - 1, 0)))
-	let aiScrollable: HTMLElement | undefined = $state()
-	let stepGen: StepGenQuick | undefined = $state()
-	function onAiKeyDown(e: KeyboardEvent) {
-		if (aiRows.length === 0) {
-			return
+	const homeEntries = $derived.by(() => {
+		const entries: Entry[] = []
+		if (hubEnabled) entries.push({ label: 'Integrations', page: 'hub' })
+		if (includeTriggers)
+			entries.push({ label: 'Triggers', hint: 'Poll for new items', page: 'trigger' })
+		if (!composeOnlyFlows) entries.push({ label: 'Inline script', page: 'inline' })
+		entries.push({
+			label: 'Workspace',
+			hint: showFlows ? 'Scripts and flows' : 'Scripts',
+			page: 'workspace'
+		})
+		if (toolMode) {
+			entries.push(
+				{ label: 'MCP', tool: 'pickMcpTool' },
+				{ label: 'Web search', tool: 'pickWebsearchTool' }
+			)
+			if (!nestedAgent) entries.push({ label: 'Ask a question', tool: 'pickQuestionTool' })
+			entries.push({ label: 'AI Agent', tool: 'pickAiAgentTool' })
+			if (!nestedAgent) entries.push({ label: 'AI Decision', tool: 'pickAiDecisionTool' })
+		} else {
+			entries.push({ label: 'Flow control', hint: 'Loops, branches, approvals', page: 'control' })
+			if (aiEntries.length)
+				entries.push({
+					label: 'AI',
+					hint:
+						customUi?.aiAgent === false
+							? 'Sandboxes'
+							: aiEntries.length === 2
+								? 'Agents and decisions'
+								: 'Agents, decisions, sandboxes',
+					page: 'ai'
+				})
+			if (stop) entries.push({ label: 'End flow', page: 'home' })
 		}
-		// Enter activates the highlighted row only from the search box (or nothing focused); a
-		// focused button, link or field keeps its own native activation.
-		if (
-			e.key === 'Enter' &&
-			e.target instanceof HTMLElement &&
-			e.target.closest('button, a, select, textarea')
-		) {
-			return
+		return entries
+	})
+	const entries = $derived.by(() => {
+		const items: Entry[] =
+			page.name === 'control' ? controls : page.name === 'ai' ? aiEntries : [...homeEntries]
+		if (!query) return items
+		if (atRoot && !toolMode) {
+			items.push(...controls, ...aiEntries)
 		}
-		if (e.key === 'ArrowDown') {
-			selectedByKeyboard = (aiSelected + 1) % aiRows.length
-			aiScrollable?.scrollTo({ top: selectedByKeyboard * 32, behavior: 'smooth' })
-			e.preventDefault()
-		} else if (e.key === 'ArrowUp') {
-			selectedByKeyboard = (aiSelected - 1 + aiRows.length) % aiRows.length
-			aiScrollable?.scrollTo({ top: selectedByKeyboard * 32, behavior: 'smooth' })
-			e.preventDefault()
-		} else if (e.key === 'Enter') {
-			e.preventDefault()
-			aiRows[aiSelected]()
+		return items.filter(
+			(item) =>
+				item.label.toLowerCase().includes(query) ||
+				('page' in item &&
+					item.page === 'workspace' &&
+					('scripts'.startsWith(query) || (showFlows && 'flows'.startsWith(query)))) ||
+				('page' in item &&
+					item.page === 'hub' &&
+					['hub', 'prebuilt steps', 'steps', 'actions'].some((word) => word.startsWith(query)))
+		)
+	})
+
+	function choose(entry: Entry) {
+		if ('page' in entry) open({ name: entry.page })
+		else if ('tool' in entry) {
+			dispatch(entry.tool)
+			dispatch('close')
+		} else {
+			dispatch('close')
+			dispatch('new', { kind: entry.insert })
 		}
 	}
 
-	let height = $state(0)
-	let owners = $state([])
-	// Only the content-sized host (TriggersWrapper) grows past this. The fixed-height hosts top out
-	// at 464px and must stay under the threshold, or every workspace row goes two-line in the step
-	// picker.
-	let displayPath = $derived(height > 480)
+	const title = $derived.by(() => {
+		if (hubView === 'integrations') return 'Integrations'
+		if (typeof hubView === 'object') return integrationDisplayName(hubView.app)
+		switch (page.name) {
+			case 'hub':
+				return 'Integrations'
+			case 'inline':
+				return 'Inline script'
+			case 'workspace':
+				return 'Workspace'
+			case 'control':
+				return 'Flow control'
+			case 'ai':
+				return 'AI'
+			case 'aiagent':
+				return 'AI Agent'
+			case 'aisandbox':
+				return 'AI Sandbox'
+			case 'approval':
+				return 'Approval / prompt'
+			case 'trigger':
+				return 'Triggers'
+			case 'failure':
+				return 'Error handler'
+			case 'preprocessor':
+				return 'Preprocessor'
+			default:
+				return ''
+		}
+	})
+
+	const placeholder = $derived.by(() => {
+		if (atRoot) {
+			if (toolMode) return 'Search tools and scripts'
+			return hubEnabled ? 'Search steps, scripts and integrations' : 'Search steps and scripts'
+		}
+		if (hubView === 'integrations') return 'Search integrations'
+		if (typeof hubView === 'object')
+			return `Search ${title} ${selectedKind === 'trigger' ? 'triggers' : 'steps'}`
+		if (page.name === 'control') return 'Search flow control'
+		if (page.name === 'ai') return 'Search AI steps'
+		if (page.name === 'aiagent') return 'Search saved agents'
+		if (page.name === 'aisandbox') return 'Search AI sandboxes'
+		if (source === 'workspace') {
+			if (workspaceFilter === 'all') return 'Search scripts and flows by name or path'
+			return workspaceFilter === 'flow' ? 'Search workspace flows' : 'Search workspace scripts'
+		}
+		if (source === 'inline') return 'Search languages'
+		if (page.name === 'trigger') return 'Search triggers and integrations'
+		return 'Search integrations and steps'
+	})
 </script>
 
-<HostWindow onkeydown={onAiKeyDown} />
+{#snippet navigation(hints: Partial<Record<PageName, Snippet | string>> = {})}
+	{#each entries as entry (entry.label)}
+		<TopLevelNode
+			label={entry.label}
+			hint={('page' in entry && hints[entry.page]) || entry.hint}
+			chevron={'page' in entry}
+			selected={selected === entry.label}
+			onSelect={() => choose(entry)}
+		/>
+	{:else}
+		{#if !atRoot}
+			<div class="text-xs text-secondary py-3 px-2" role="status">No matching steps.</div>
+		{/if}
+	{/each}
+{/snippet}
+
 <div
+	bind:this={picker}
 	id="flow-editor-insert-module"
-	class="flex flex-col h-full gap-2 max-w-full {small ? 'w-[450px]' : 'w-[650px]'}"
+	class="flex flex-col h-full gap-1 max-w-full [&_[role=option]]:duration-0 [&_[role=presentation]]:duration-0 {small
+		? 'w-[420px]'
+		: 'w-[460px]'}"
 	onwheel={(e) => {
 		e.stopPropagation()
 	}}
+	onmousemove={(event) => inspect(event.target)}
+	onfocusin={(event) => inspect(event.target)}
 	role="none"
-	bind:clientHeight={height}
 >
-	<div class="flex flex-row items-center gap-2">
-		<StepGenQuick
-			bind:this={stepGen}
-			on:escape={() => dispatch('close')}
-			disableAi={disableAi || composeOnlyFlows}
-			on:insert
-			bind:funcDesc
-			{preFilter}
-			{loading}
-		/>
-		{#if selectedKind != 'preprocessor' && selectedKind != 'flow' && $hubPicks.hub}
-			<ToggleHubWorkspaceQuick bind:selected={preFilter} />
-		{/if}
-		<RefreshButton
-			size="sm"
-			{loading}
-			onClick={() => {
-				refreshCount.val += 1
-				if (selectedKind === 'aiagent') {
-					savedAgentsWs = undefined
-					loadSavedAgents()
-				}
+	<div class="relative flex items-center shrink-0">
+		<Search size={16} class="absolute left-2 text-secondary pointer-events-none" />
+		<TextInput
+			bind:this={input}
+			value={funcDesc}
+			class="pl-8 {funcDesc ? 'pr-16' : 'pr-9'}"
+			size="md"
+			inputProps={{
+				placeholder,
+				'aria-label': placeholder,
+				type: 'text',
+				oninput: (e) => search(e.currentTarget.value),
+				onkeydown: onKeyDown
 			}}
 		/>
-	</div>
-
-	<div class="flex flex-row grow min-h-0 gap-2">
-		{#if kind === 'script'}
-			<div class="flex-none w-40 flex flex-col text-xs text-primary overflow-auto gap-1">
-				<TopLevelNode
-					label="Action"
-					selected={selectedKind === 'script'}
-					onSelect={() => {
-						selectedKind = 'script'
-					}}
-				/>
-				{#if toolMode}
-					<TopLevelNode
-						label="MCP"
-						onSelect={() => {
-							dispatch('pickMcpTool')
-							dispatch('close')
-						}}
-					/>
-					<TopLevelNode
-						label="Web search"
-						onSelect={() => {
-							dispatch('pickWebsearchTool')
-							dispatch('close')
-						}}
-					/>
-					<!-- A nested agent cannot park, so the worker drops it from its roster. -->
-					{#if !nestedAgent}
-						<TopLevelNode
-							label="Ask a question"
-							onSelect={() => {
-								dispatch('pickQuestionTool')
-								dispatch('close')
-							}}
-						/>
-					{/if}
-					<TopLevelNode
-						label="AI Agent"
-						chevron={false}
-						onSelect={() => {
-							dispatch('pickAiAgentTool')
-							dispatch('close')
-						}}
-					/>
-					{#if !nestedAgent}
-						<TopLevelNode
-							label="AI Decision"
-							chevron={false}
-							onSelect={() => {
-								dispatch('pickAiDecisionTool')
-								dispatch('close')
-							}}
-						/>
-					{/if}
-				{:else}
-					{#if customUi?.triggers != false && allowTrigger}
-						<TopLevelNode
-							label="Trigger"
-							selected={selectedKind === 'trigger'}
-							onSelect={() => {
-								selectedKind = 'trigger'
-							}}
-						/>
-					{/if}
-					<TopLevelNode
-						label="Approval/Prompt"
-						selected={selectedKind === 'approval'}
-						onSelect={() => {
-							selectedKind = 'approval'
-						}}
-					/>
-					{#if customUi?.flowNode != false}
-						<TopLevelNode
-							label="Flow"
-							selected={selectedKind === 'flow'}
-							onSelect={() => {
-								selectedKind = 'flow'
-							}}
-						/>
-					{/if}
-					{#if stop}
-						<TopLevelNode
-							label="End flow"
-							selected={selectedKind === 'script'}
-							onSelect={() => {
-								selectedKind = 'script'
-							}}
-						/>
-					{/if}
-
-					<TopLevelNode
-						label="For loop"
-						onSelect={() => {
-							dispatch('close')
-							dispatch('new', { kind: 'forloop' })
-						}}
-					/>
-					<TopLevelNode
-						label="While loop"
-						onSelect={() => {
-							dispatch('close')
-							dispatch('new', { kind: 'whileloop' })
-						}}
-					/>
-					<TopLevelNode
-						label="Branch to one"
-						onSelect={() => {
-							dispatch('close')
-							dispatch('new', { kind: 'branchone' })
-						}}
-					/>
-					<TopLevelNode
-						label="Branch to all"
-						onSelect={() => {
-							dispatch('close')
-							dispatch('new', { kind: 'branchall' })
-						}}
-					/>
-					{#if customUi?.aiAgent != false}
-						<TopLevelNode
-							label="AI Agent"
-							selected={selectedKind === 'aiagent'}
-							onSelect={() => {
-								selectedKind = 'aiagent'
-								selectedByKeyboard = 0
-								loadSavedAgents()
-								// Clicking leaves focus on this button, where Enter would only re-select it.
-								stepGen?.focus()
-							}}
-						/>
-						<TopLevelNode
-							label="AI Decision"
-							onSelect={() => {
-								dispatch('close')
-								dispatch('new', { kind: 'aidecision' })
-							}}
-						/>
-					{/if}
-					{#if customUi?.aiSandbox != false && !composeOnlyFlows}
-						<TopLevelNode
-							label="AI Sandbox"
-							selected={selectedKind === 'aisandbox'}
-							onSelect={() => {
-								selectedKind = 'aisandbox'
-								selectedByKeyboard = 0
-								stepGen?.focus()
-							}}
-						/>
-					{/if}
-				{/if}
-			</div>
-		{/if}
-
-		{#if selectedKind === 'aiagent'}
-			<div
-				bind:this={aiScrollable}
-				class="h-full overflow-auto grow min-w-0 p-2 gap-1 flex flex-col"
-			>
+		<div class="absolute right-0.5 flex items-center">
+			{#if funcDesc}
 				<Button
-					onClick={newBlankAgent}
-					onmousemove={() => (selectedByKeyboard = 0)}
-					role="menuitem"
 					variant="subtle"
 					unifiedSize="sm"
-					btnClasses="justify-start {aiSelected === 0
-						? 'bg-surface-hover'
-						: 'hover:bg-transparent'}"
+					iconOnly
+					startIcon={{ icon: X }}
+					title="Clear search"
+					aria-label="Clear search"
+					onClick={() => search('')}
+				/>
+			{/if}
+			{#if canEditDefaults}
+				{@const label = openScriptSettings
+					? 'Close script settings'
+					: 'Edit global default scripts'}
+				<Button
+					variant="subtle"
+					unifiedSize="sm"
+					iconOnly
+					startIcon={{ icon: openScriptSettings ? X : Settings }}
+					title={label}
+					aria-label={label}
+					aria-expanded={openScriptSettings}
+					onClick={() => {
+						openScriptSettings = !openScriptSettings
+						if (openScriptSettings) picker?.querySelector('[data-step-list]')?.scrollTo(0, 0)
+					}}
+				/>
+			{:else if source === 'hub' || source === 'workspace' || page.name === 'aiagent' || (atRoot && query)}
+				<RefreshButton
+					size="sm"
+					{loading}
+					onClick={() => {
+						restore = undefined
+						highlighted = undefined
+						refreshCount.val += 1
+						if (page.name === 'aiagent') {
+							savedAgentsWs = undefined
+							loadSavedAgents()
+						}
+					}}
+				/>
+			{/if}
+		</div>
+	</div>
+	{#if previous.length || folder || showSourceTabs}
+		<div class="flex h-6 shrink-0 items-center justify-between gap-1">
+			{#if previous.length || folder}
+				<Button
+					data-step-back
+					variant="subtle"
+					unifiedSize="sm"
+					wrapperClasses="min-w-0 flex-1"
+					btnClasses="h-6 justify-start min-w-0 gap-1 px-1"
+					startIcon={{ icon: ChevronLeft }}
+					onClick={() => {
+						if (folder) {
+							folder.goUp()
+							input?.focus()
+						} else back()
+					}}
+					title={folder?.label ?? title}
+					aria-label={`Back from ${folder?.label ?? title}`}
 				>
-					<Plus size={13} class="shrink-0" />
-					<span class="grow truncate text-left">Blank AI agent</span>
-					{#if aiSelected === 0}
-						<kbd class="!text-xs">&crarr;</kbd>
+					<span class={folder ? 'shrink-0' : 'truncate'}>{title}</span>
+					{#if folder}
+						<ChevronRight size={12} class="shrink-0 text-secondary" />
+						<span class="truncate truncate-start font-normal">{folder.label}</span>
 					{/if}
 				</Button>
+			{:else}
+				<span class="truncate px-1 text-xs font-medium">{title}</span>
+			{/if}
+			{#if page.name === 'workspace' && showFlows}
+				<ToggleButtonGroup
+					class="shrink-0"
+					noWFull
+					selected={workspaceFilter}
+					onSelected={(value) => {
+						page.workspaceFilter = value
+						input?.focus()
+					}}
+				>
+					{#snippet children({ item })}
+						<ToggleButton size="xs" value="all" label="All" {item} />
+						<ToggleButton size="xs" value="script" label="Scripts" {item} />
+						<ToggleButton size="xs" value="flow" label="Flows" {item} />
+					{/snippet}
+				</ToggleButtonGroup>
+			{:else if showSourceTabs}
+				<ToggleButtonGroup
+					class="shrink-0"
+					noWFull
+					selected={source}
+					onSelected={(tab) => open({ name: page.name, tab }, '', false)}
+				>
+					{#snippet children({ item })}
+						{#if hasHub}
+							<ToggleButton size="xs" value="hub" label="Prebuilt" {item} />
+						{/if}
+						{#if !composeOnlyFlows}
+							<ToggleButton size="xs" value="inline" label="New script" {item} />
+						{/if}
+						<ToggleButton size="xs" value="workspace" label="Workspace" {item} />
+					{/snippet}
+				</ToggleButtonGroup>
+			{/if}
+		</div>
+	{/if}
+
+	<div class="flex flex-col grow min-h-0">
+		<!-- Keep the toggle reachable by Tab before the potentially long list of results. -->
+		<div class="relative order-last mx-0.5 shrink-0 flex justify-end">
+			{#if showDetails.val}
+				{#key refreshCount.val}
+					<StepPreview
+						{keyboardExpanded}
+						data={source === 'workspace' ? workspacePicker?.getPreview() : active?.dataset}
+						onRestore={(key) => {
+							if (source === 'workspace') workspacePicker?.highlight(key)
+							else inspect(picker?.querySelector(`[data-step-result="${CSS.escape(key)}"]`) ?? null)
+						}}
+						workspace={ws ?? ''}
+						hubCode={customUi?.hubCode !== false && $roleCaps.code}
+					/>
+				{/key}
+			{/if}
+			<Button
+				variant="subtle"
+				unifiedSize="sm"
+				iconOnly={showDetails.val}
+				endIcon={{ icon: showDetails.val ? ChevronDown : ChevronUp, props: { size: 14 } }}
+				wrapperClasses={showDetails.val ? 'absolute bottom-0 right-0 z-20' : ''}
+				btnClasses="gap-1 pr-2 font-normal text-tertiary"
+				title={showDetails.val ? detailsLabel : undefined}
+				aria-label={detailsLabel}
+				aria-expanded={showDetails.val}
+				onClick={toggleDetails}
+			>
+				{detailsLabel}
+			</Button>
+		</div>
+		{#if source === 'workspace'}
+			{#key ws}
+				<WorkspaceScriptPickerQuick
+					bind:this={workspacePicker}
+					workspace={ws ?? ''}
+					kind={workspaceFilter}
+					filter={funcDesc}
+					refreshCount={refreshCount.val}
+					bind:loading
+					on:pickScript
+					on:pickFlow
+				/>
+			{/key}
+		{:else if page.name === 'control' || page.name === 'ai'}
+			<div
+				data-step-list
+				class="min-h-0 overflow-auto grow min-w-0 py-1 px-0.5 gap-1 flex flex-col"
+			>
+				{@render navigation()}
+			</div>
+		{:else if page.name === 'aiagent'}
+			<div
+				data-step-list
+				class="min-h-0 overflow-auto grow min-w-0 py-1 px-0.5 gap-1 flex flex-col"
+			>
+				<StepPickerRow
+					value="blank"
+					label="Blank AI agent"
+					description="Choose a model, write instructions and give the agent tools it can use to complete a task."
+					selected={selected === 'blank'}
+					icon={{ icon: Plus }}
+					onSelect={newBlankAgent}
+				/>
 				{#if savedAgentsLoading}
 					<div class="flex items-center gap-2 p-2 text-xs text-tertiary">
 						<Loader2 size={13} class="animate-spin" /> Loading saved agents
 					</div>
 				{:else if filteredAgents.length > 0}
-					<div class="pt-2 pb-0 text-2xs font-normal text-secondary ml-2">Saved agents</div>
-					{#each filteredAgents as agent, i (agent.path)}
-						<Button
-							onClick={() => newLinkedAgent(agent.path)}
-							onmousemove={() => (selectedByKeyboard = i + 1)}
-							role="menuitem"
-							variant="subtle"
-							unifiedSize="sm"
-							btnClasses="justify-start {aiSelected === i + 1
-								? 'bg-surface-hover'
-								: 'hover:bg-transparent'}"
-							title={agent.description || agent.path}
-						>
-							<BotIcon size={13} class="shrink-0 text-ai" />
-							<span class="grow truncate text-left">{agent.path}</span>
-							{#if aiSelected === i + 1}
-								<kbd class="!text-xs">&crarr;</kbd>
-							{/if}
-						</Button>
+					<div class="h-6 shrink-0 px-3 flex items-center text-xs font-medium text-secondary"
+						>Saved agents</div
+					>
+					{#each filteredAgents as agent (agent.path)}
+						<StepPickerRow
+							label={agent.path}
+							selected={selected === agent.path}
+							onSelect={() => newLinkedAgent(agent.path)}
+							icon={{ icon: BotIcon, classes: 'text-ai' }}
+							description={agent.description ||
+								'Use this saved agent’s model, instructions and tools in the flow.'}
+						/>
 					{/each}
 				{:else}
 					<div class="p-2 text-xs text-tertiary">
@@ -431,38 +793,51 @@
 					</div>
 				{/if}
 			</div>
-		{:else if selectedKind === 'aisandbox'}
-			<div class="h-full overflow-auto grow min-w-0 p-2 gap-1 flex flex-col">
-				{#each aiSandboxes as sandbox, i (sandbox.subkind)}
+		{:else if page.name === 'aisandbox'}
+			<div
+				data-step-list
+				class="min-h-0 overflow-auto grow min-w-0 py-1 px-0.5 gap-1 flex flex-col"
+			>
+				{#each filteredSandboxes as sandbox (sandbox.subkind)}
 					<TopLevelNode
 						label={sandbox.label}
-						neutral
-						returnIcon
-						selected={aiSelected === i}
+						selected={selected === sandbox.label}
 						onSelect={() => newAiSandbox(sandbox.subkind)}
-						onHover={() => (selectedByKeyboard = i)}
 					/>
+				{:else}
+					<div class="p-2 text-xs text-secondary">No matching AI sandboxes.</div>
 				{/each}
 			</div>
 		{:else}
-			<FlowInputsQuick
-				{selectedKind}
-				bind:loading
-				filter={funcDesc}
-				{disableAi}
-				{funcDesc}
-				{kind}
-				bind:owners
-				on:close={() => {
-					dispatch('close')
-				}}
-				on:new
-				on:pickScript
-				on:pickFlow
-				{preFilter}
-				{displayPath}
-				refreshCount={refreshCount.val}
-			/>
+			<div class="flex flex-col grow min-h-0 min-w-0">
+				{#key `${selectedKind}-${source}`}
+					<FlowInputsQuick
+						{selectedKind}
+						{source}
+						{disableAi}
+						navigation={entries.length ? navigation : undefined}
+						onHighlight={(row) => {
+							inspect(row)
+							input?.focus()
+						}}
+						{hasHub}
+						{includeTriggers}
+						{openHub}
+						showWorkspace={() => open({ name: 'workspace' }, funcDesc)}
+						{funcDesc}
+						workspace={ws ?? ''}
+						{showFlows}
+						{hubView}
+						{selected}
+						bind:loading
+						on:new
+						on:pickScript
+						on:pickFlow
+						openScriptSettings={canEditDefaults && openScriptSettings}
+						refreshCount={refreshCount.val}
+					/>
+				{/key}
+			</div>
 		{/if}
 	</div>
 </div>

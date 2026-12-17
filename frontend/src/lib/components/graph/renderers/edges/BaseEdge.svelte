@@ -38,7 +38,6 @@
 			targetId: string
 			eventHandlers: GraphEventHandlers
 			index: number
-			enableTrigger: boolean
 			disableAi: boolean
 			disableMoveIds: string[]
 			isOwner: boolean
@@ -188,7 +187,6 @@
 			<!-- {data.targetId} B -->
 			<InsertModulePopover
 				disableAi={data.disableAi}
-				allowTrigger={data.index == 0}
 				on:new={(e) => {
 					data?.eventHandlers.insert({
 						sourceId: data.sourceId,

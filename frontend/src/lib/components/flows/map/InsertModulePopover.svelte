@@ -6,8 +6,6 @@
 	import type { Placement } from '@floating-ui/core'
 
 	interface Props {
-		allowTrigger?: boolean
-		funcDesc?: string
 		kind?: 'script' | 'trigger' | 'preprocessor' | 'failure'
 		placement?: Placement
 		disableAi?: boolean
@@ -15,26 +13,12 @@
 		gutter?: number
 	}
 
-	let {
-		funcDesc = $bindable(''),
-		kind = 'script',
-		disableAi = false,
-		trigger: triggerSnippet,
-		allowTrigger = false,
-		gutter = 0
-	}: Props = $props()
+	let { kind = 'script', disableAi = false, trigger: triggerSnippet, gutter = 0 }: Props = $props()
 
 	const portalTarget = overlayPortalTarget('#flow-editor')
-
-	let popover: Popover
-
-	$effect(() => {
-		!popover?.isOpened() && (funcDesc = '')
-	})
 </script>
 
 <Popover
-	bind:this={popover}
 	portal={portalTarget()}
 	contentClasses="p-2 max-w-lg h-[480px] bg-surface"
 	class="inline-block"
@@ -44,9 +28,9 @@
 		strategy: 'absolute',
 		gutter,
 		overflowPadding: 16,
-		flip: true,
+		flip: false,
 		fitViewport: true,
-		overlap: false
+		overlap: true
 	}}
 >
 	{#snippet trigger()}
@@ -59,7 +43,6 @@
 			on:new
 			on:pickFlow
 			on:pickScript
-			{allowTrigger}
 			{kind}
 			{disableAi}
 		/>
