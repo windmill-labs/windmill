@@ -114,7 +114,8 @@ pub struct ApiAuthed {
     /// must not regain them.
     pub admin_withheld: bool,
     /// The token row this identity came from does not carry its owner's superadmin rights
-    /// (`token.super_admin`, sessions excepted). Superadmin gates key off the account's email,
+    /// (`token.super_admin`, sessions excepted), or it was rebuilt from a stored run identity
+    /// ([`fetch_api_authed_from_permissioned_as`]). Superadmin gates key off the account's email,
     /// so they must read this: [`require_super_admin`], [`is_super_admin_authed`].
     pub super_admin_withheld: bool,
 }
@@ -1513,7 +1514,10 @@ pub async fn fetch_api_authed_from_permissioned_as(
                 capabilities: None,
                 allowed_ips: None,
                 admin_withheld: false,
-                super_admin_withheld: false,
+                // A stored identity (a trigger's, an app's, a capture's) is named by whoever
+                // edited the definition, not by the person it names acting: it must not pass a
+                // superadmin gate or lift the tag restrictions as their own session would.
+                super_admin_withheld: true,
             };
 
             API_AUTHED_CACHE.insert(

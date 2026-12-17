@@ -185,12 +185,19 @@ Symbols, not line numbers, are cited: they drift less.
   account holds, since a session carries them all. A job started by such a token runs with its
   capped `is_admin` (and a `$WM_TOKEN` cannot reach `tokens/create`); but what the token deploys
   or schedules runs later as its owner (`fetch_authed_from_permissioned_as`), with every right of
-  the account, as with scoped tokens. Losing superadmin follows the owner without
-  help from the caller: the deferred trigger `password_superadmin_demote_tokens` clears the column
-  on every token of an address that, at commit, no longer has a superadmin `password` row
-  (demotion, deletion, an import's delete-and-reinsert), and evicts each through
-  `notify_token_invalidation`. An email change does not fire it, since SCIM's rename leaves the
-  tokens under the old address. A promotion grants it to no existing token. The MCP OAuth approve
+  the account but superadmin, as with scoped tokens. **A stored run identity is never a superadmin
+  acting**, whoever it names: triggers, apps and captures rebuild it with
+  `fetch_api_authed_from_permissioned_as`, which sets `super_admin_withheld`, and schedules, flow
+  steps and tasks lift custom tag restrictions only for the reserved internal identities
+  (`run_identity_lifts_tag_restrictions`). So where the custom tags are checked, only a superadmin
+  starting a job directly, from their session or a token minted with superadmin, may use a tag
+  reserved for other workspaces. A deployed app's component runs are not checked against them (only
+  a preview's are, in `execute_component`). Losing superadmin follows the owner without help from
+  the caller: the deferred trigger `password_superadmin_demote_tokens` clears the column on every
+  token of an address that, at commit, no longer has a superadmin `password` row (demotion,
+  deletion, an import's delete-and-reinsert), and evicts each through `notify_token_invalidation`.
+  An email change does not fire it, since SCIM's rename leaves the tokens under the old address.
+  A promotion grants it to no existing token. The MCP OAuth approve
   stores the `super_admin` and `admin` requests on its code and refresh rows, and each exchange
   re-checks `password`; `admin` is off unless the consent page's "Workspace admin rights" is on
   (rows approved before the column existed keep it on). A new path minting a token must ask the same questions, or it reaches a different

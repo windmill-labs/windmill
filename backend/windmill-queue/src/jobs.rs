@@ -998,9 +998,7 @@ async fn restart_perpetual_run(
                 None,
             )
             .await;
-            if let Err(e) =
-                windmill_common::auth::explain_tag_refusal(db, &email, w_id, checked).await
-            {
+            if let Err(e) = checked {
                 tracing::warn!(
                     "Perpetual run {} stays on its version: the deployed version of \
                      {script_path} has tag {tag}: {e}",
