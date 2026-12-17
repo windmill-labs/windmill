@@ -9,7 +9,7 @@
 //!   signing secret verifies; removed with that app's settings.
 //! - `unconfirmed`: connected before kinds were recorded. Reached as it was then, on its team (and
 //!   on its app when one was recorded), until Slack shows which app its bot token belongs to: it
-//!   is then an `instance` connection of that app.
+//!   is then a connection of that app, checked with the secret it was checked with before.
 //!
 //! The app of a connection is never taken from a request. A bot user belongs to one app in one
 //! team, so a token whose bot user (from `auth.test`, which needs no scope) is that of a known app
@@ -304,8 +304,8 @@ pub struct AppBot {
 }
 
 /// Confirms an `unconfirmed` connection of `w_id` once Slack shows which app its bot token belongs
-/// to: it then becomes an `instance` connection of that app, whatever the workspace's own app
-/// settings have become since. Slack shows it through `bots.info` to a token with `users:read`, or
+/// to: it then becomes a connection of that app, of the kind whose secret already verifies it
+/// (see [`set_confirmed`]). Slack shows it through `bots.info` to a token with `users:read`, or
 /// through the token's bot user being `seen`'s, or that of the token of a connection in the team
 /// whose app is known. One a server predating kinds wrote is recorded as the migration records
 /// it. Until then the connection stays as it is, reached as before; it is removed only when Slack
@@ -328,7 +328,7 @@ pub async fn confirm_connection(db: &DB, w_id: &str, seen: Option<&AppBot>) -> R
     let team_id = row.team_id;
     let name = row.slack_name.unwrap_or_else(|| team_id.clone());
     if row.own_app {
-        set_confirmed(db, w_id, &team_id, KIND_OWN, None).await?;
+        set_confirmed(db, w_id, &team_id, None).await?;
         return Ok(());
     }
     let Some(token) = bot_token_of(db, w_id).await? else {
@@ -345,7 +345,7 @@ pub async fn confirm_connection(db: &DB, w_id: &str, seen: Option<&AppBot>) -> R
                 },
             };
             if let Some(app_id) = app_id {
-                set_confirmed(db, w_id, &team_id, KIND_INSTANCE, Some(&app_id)).await?;
+                set_confirmed(db, w_id, &team_id, Some(&app_id)).await?;
             }
             Ok(())
         }
@@ -403,21 +403,19 @@ async fn app_of_bot_user(
     Ok(None)
 }
 
-async fn set_confirmed(
-    db: &DB,
-    w_id: &str,
-    team_id: &str,
-    kind: &str,
-    app_id: Option<&str>,
-) -> Result<()> {
+/// Records the app of an unconfirmed connection, keeping the secret that verifies its requests:
+/// in a workspace with its own Slack app, that app's secret (or `SLACK_SIGNING_SECRET`), so it is
+/// an `own` connection; otherwise the instance's, so an `instance` one.
+async fn set_confirmed(db: &DB, w_id: &str, team_id: &str, app_id: Option<&str>) -> Result<()> {
     sqlx::query!(
         "UPDATE workspace_settings
-         SET slack_connection_kind = $3, slack_app_id = $4
+         SET slack_connection_kind = CASE WHEN slack_oauth_client_id IS NOT NULL THEN 'own'
+                 ELSE 'instance' END,
+             slack_app_id = $3
          WHERE workspace_id = $1 AND slack_team_id = $2
              AND (slack_connection_kind IS NULL OR slack_connection_kind = 'unconfirmed')",
         w_id,
         team_id,
-        kind,
         app_id
     )
     .execute(db)
@@ -643,7 +641,7 @@ mod tests {
                  ('w-own', 'w-own', 'o'), ('w-known', 'w-known', 'o'), ('w-old', 'w-old', 'o'),
                  ('w-old-unknown', 'w-old-unknown', 'o'), ('w-old-seen', 'w-old-seen', 'o'),
                  ('w-old-own', 'w-old-own', 'o'), ('w-old-team', 'w-old-team', 'o'),
-                 ('w-old-no-token', 'w-old-no-token', 'o');
+                 ('w-old-no-token', 'w-old-no-token', 'o'), ('w-old-own-app', 'w-old-own-app', 'o');
              INSERT INTO workspace_settings (workspace_id, slack_oauth_client_id,
                  slack_signing_secret, slack_team_id, slack_app_id, slack_connection_kind)
              VALUES ('w-plain', NULL, NULL, NULL, NULL, NULL),
@@ -654,7 +652,8 @@ mod tests {
                  ('w-old-seen', NULL, NULL, 'T1', NULL, 'unconfirmed'),
                  ('w-old-own', 'client', 'secret', 'T1', NULL, NULL),
                  ('w-old-team', NULL, NULL, 'T1', NULL, 'unconfirmed'),
-                 ('w-old-no-token', NULL, NULL, 'T1', NULL, 'unconfirmed');
+                 ('w-old-no-token', NULL, NULL, 'T1', NULL, 'unconfirmed'),
+                 ('w-old-own-app', 'client', NULL, 'T1', NULL, 'unconfirmed');
              UPDATE workspace_settings SET slack_command_script = 'f/cmd'
              WHERE workspace_id = 'w-old';
              INSERT INTO variable (workspace_id, path, value, is_secret, description)
@@ -663,6 +662,7 @@ mod tests {
                  ('w-old-unknown', 'f/slack_bot/bot_token', 'xoxb-unknown', false, ''),
                  ('w-old-seen', 'f/slack_bot/bot_token', 'xoxb-seen', false, ''),
                  ('w-old-team', 'f/slack_bot/bot_token', 'xoxb-other', false, ''),
+                 ('w-old-own-app', 'f/slack_bot/bot_token', 'xoxb-plain', false, ''),
                  ('w-own', 'f/slack_bot/bot_token', 'xoxb-plain', false, '')",
         )
         .execute(&db)
@@ -695,6 +695,8 @@ mod tests {
                 row("w-old", Some("T1"), Some("A1"), Some("instance")),
                 row("w-old-no-token", Some("T1"), None, Some("unconfirmed")),
                 row("w-old-own", Some("T1"), None, Some("own")),
+                // Its own app's secret, or SLACK_SIGNING_SECRET, still verifies it.
+                row("w-old-own-app", Some("T1"), Some("A1"), Some("own")),
                 row("w-old-seen", Some("T1"), Some("A3"), Some("instance")),
                 row("w-old-team", None, None, None),
                 row("w-old-unknown", Some("T1"), None, Some("unconfirmed")),

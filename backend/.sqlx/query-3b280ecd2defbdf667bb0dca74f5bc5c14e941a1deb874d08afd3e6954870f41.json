@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE workspace_settings\n         SET slack_connection_kind = CASE WHEN slack_oauth_client_id IS NOT NULL THEN 'own'\n                 ELSE 'instance' END,\n             slack_app_id = $3\n         WHERE workspace_id = $1 AND slack_team_id = $2\n             AND (slack_connection_kind IS NULL OR slack_connection_kind = 'unconfirmed')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3b280ecd2defbdf667bb0dca74f5bc5c14e941a1deb874d08afd3e6954870f41"
+}
