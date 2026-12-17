@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT COALESCE(slack_connection_kind = 'own',\n                    slack_oauth_client_id IS NOT NULL) AS \"own_app!\",\n                slack_signing_secret\n         FROM workspace_settings WHERE workspace_id = $1",
+  "query": "SELECT CASE WHEN slack_connection_kind IN ('own', 'instance')\n                    THEN slack_connection_kind = 'own'\n                    ELSE slack_oauth_client_id IS NOT NULL END AS \"own_app!\",\n                slack_signing_secret\n         FROM workspace_settings WHERE workspace_id = $1",
   "describe": {
     "columns": [
       {
@@ -24,5 +24,5 @@
       true
     ]
   },
-  "hash": "3e22cb9b4edf2f6ef52761854e149261137714d59c724a5c3dba7c7f87ffad63"
+  "hash": "7b7c3a61308c67e874c3c65f729945482043f238fc93b1446656ffc480afbed1"
 }

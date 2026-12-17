@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT workspace_id, slack_connection_kind, slack_signing_secret, slack_app_id\n         FROM workspace_settings WHERE slack_team_id = $1",
+  "query": "SELECT workspace_id, slack_connection_kind, slack_signing_secret, slack_app_id,\n                slack_oauth_client_id IS NOT NULL AS \"own_app!\"\n         FROM workspace_settings WHERE slack_team_id = $1",
   "describe": {
     "columns": [
       {
@@ -22,6 +22,11 @@
         "ordinal": 3,
         "name": "slack_app_id",
         "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "own_app!",
+        "type_info": "Bool"
       }
     ],
     "parameters": {
@@ -33,8 +38,9 @@
       false,
       true,
       true,
-      true
+      true,
+      null
     ]
   },
-  "hash": "99d90d5111923c847fa7109564c6ebde5b206d466821252a895e26525bdc303f"
+  "hash": "51731585146a23d4476de6d9f1304c33007d55952320836da33808fcbfcec5d6"
 }

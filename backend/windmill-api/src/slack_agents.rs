@@ -177,8 +177,9 @@ fn signature_rejected<T>() -> Result<T> {
 /// A secret shared by several apps' workspaces (the instance's, or `SLACK_SIGNING_SECRET` behind a
 /// workspace app with no secret of its own) does not tell which app sent the request: such a
 /// workspace is reachable only by requests from `api_app_id` when that is the app Slack named for
-/// its own bot token. A connection whose app Slack has not named yet is reachable by none, and is
-/// sent to be confirmed (see `slack_binding`).
+/// its own bot token. A connection made before kinds were recorded is reached as it was then: on
+/// its team alone when no app was recorded for it, unless one known to belong to the sending app
+/// can take the request. It is sent to be confirmed (see `slack_binding`).
 #[cfg(feature = "oauth2")]
 pub async fn verify_slack_request(
     db: &DB,
@@ -188,11 +189,13 @@ pub async fn verify_slack_request(
     ts: &str,
     body: &str,
 ) -> Result<SlackRequest> {
+    use windmill_common::slack_binding::{KIND_INSTANCE, KIND_OWN};
     let matches = slack_signature_matcher(sig, ts, body);
     let instance_verified = instance_verified(&matches);
 
     let workspaces = sqlx::query!(
-        "SELECT workspace_id, slack_connection_kind, slack_signing_secret, slack_app_id
+        "SELECT workspace_id, slack_connection_kind, slack_signing_secret, slack_app_id,
+                slack_oauth_client_id IS NOT NULL AS \"own_app!\"
          FROM workspace_settings WHERE slack_team_id = $1",
         team_id
     )
@@ -202,26 +205,36 @@ pub async fn verify_slack_request(
     let mut other_app = vec![];
     let mut unconfirmed = vec![];
     for w in workspaces {
-        let own = match w.slack_connection_kind.as_deref() {
-            Some(windmill_common::slack_binding::KIND_OWN) => true,
-            Some(windmill_common::slack_binding::KIND_INSTANCE) => false,
+        let kind = w.slack_connection_kind.as_deref();
+        let app_matches = w.slack_app_id.is_some() && w.slack_app_id.as_deref() == api_app_id;
+        let (own, confirmed) = match kind {
+            // Its own secret proves the request came from the workspace's own app. Any secret
+            // another app may share proves only that the request came from `api_app_id`.
+            Some(KIND_OWN | KIND_INSTANCE) => {
+                let own = kind == Some(KIND_OWN);
+                if !app_matches && !(own && w.slack_signing_secret.is_some()) {
+                    other_app.push(w.workspace_id);
+                    continue;
+                }
+                (own, true)
+            }
             _ => {
-                unconfirmed.push(w.workspace_id);
-                continue;
+                unconfirmed.push(w.workspace_id.clone());
+                if w.slack_app_id.is_some() && !app_matches {
+                    other_app.push(w.workspace_id);
+                    continue;
+                }
+                (w.own_app, app_matches)
             }
         };
-        // Its own secret proves the request came from the workspace's own app. Any secret
-        // another app may share proves only that the request came from `api_app_id`.
-        let app_matches = w.slack_app_id.is_some() && w.slack_app_id.as_deref() == api_app_id;
-        if !app_matches && !(own && w.slack_signing_secret.is_some()) {
-            other_app.push(w.workspace_id);
-            continue;
-        }
         let verified = workspace_verified(own, w.slack_signing_secret, instance_verified, &matches);
-        candidates.push((w.workspace_id, verified));
+        candidates.push((w.workspace_id, confirmed, verified));
     }
     if !unconfirmed.is_empty() {
-        windmill_common::slack_binding::confirm_soon(db, unconfirmed);
+        let seen = (instance_verified == Some(true))
+            .then(|| seen_app_bot(team_id, api_app_id, body))
+            .flatten();
+        windmill_common::slack_binding::confirm_soon(db, unconfirmed, seen);
     }
     if candidates.is_empty() {
         // Signed by a shared secret and taken by no workspace of the team: those connected through
@@ -234,8 +247,14 @@ pub async fn verify_slack_request(
             _ => Ok(SlackRequest::default()),
         };
     }
+    if candidates
+        .iter()
+        .any(|(_, confirmed, verified)| *confirmed && *verified != Some(false))
+    {
+        candidates.retain(|(_, confirmed, _)| *confirmed);
+    }
     let mut req = SlackRequest::default();
-    for (w_id, verified) in candidates {
+    for (w_id, _, verified) in candidates {
         if verified != Some(false) {
             req.reachable.push(w_id.clone());
         }
@@ -254,6 +273,28 @@ pub async fn verify_slack_request(
     Ok(req)
 }
 
+/// The sending app's bot user in `team_id`, from the `authorizations` Slack lists in the events it
+/// signs. Slash commands carry none.
+#[cfg(feature = "oauth2")]
+fn seen_app_bot(
+    team_id: &str,
+    api_app_id: Option<&str>,
+    body: &str,
+) -> Option<windmill_common::slack_binding::AppBot> {
+    let app_id = api_app_id.filter(|a| !a.is_empty())?;
+    let event = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let bot_user_id =
+        event["authorizations"].as_array()?.iter().find(|a| {
+            a["team_id"].as_str() == Some(team_id) && a["is_bot"].as_bool() == Some(true)
+        })?["user_id"]
+            .as_str()
+            .filter(|u| !u.is_empty())?;
+    Some(windmill_common::slack_binding::AppBot {
+        app_id: app_id.to_string(),
+        bot_user_id: bot_user_id.to_string(),
+    })
+}
+
 /// Checks a Slack approval callback sent through `w_id`'s Slack connection against the secret of
 /// the app it is connected through (see [`workspace_verified`]).
 #[cfg(feature = "oauth2")]
@@ -266,8 +307,9 @@ pub async fn verify_approval_slack_request(
 ) -> Result<()> {
     let matches = slack_signature_matcher(sig, ts, body);
     let (own_app, own_secret) = sqlx::query!(
-        "SELECT COALESCE(slack_connection_kind = 'own',
-                    slack_oauth_client_id IS NOT NULL) AS \"own_app!\",
+        "SELECT CASE WHEN slack_connection_kind IN ('own', 'instance')
+                    THEN slack_connection_kind = 'own'
+                    ELSE slack_oauth_client_id IS NOT NULL END AS \"own_app!\",
                 slack_signing_secret
          FROM workspace_settings WHERE workspace_id = $1",
         w_id
@@ -1379,7 +1421,7 @@ mod tests {
 
     #[cfg(feature = "oauth2")]
     #[sqlx::test(migrations = "../migrations")]
-    async fn slack_request_reaches_only_connections_of_its_app(
+    async fn slack_request_reaches_connections_of_its_app(
         db: crate::db::DB,
     ) -> anyhow::Result<()> {
         sqlx::raw_sql(
@@ -1404,12 +1446,23 @@ mod tests {
             }
         };
         // No instance secret is set here, so requests go unverified: an instance connection is
-        // still reached only from its own app, an unconfirmed one never, and an own one only
-        // through its own secret, which this request fails.
+        // still reached only from its own app, an own one only through its own secret, which this
+        // request fails, and an unconfirmed one on its team when no other connection takes it.
         assert_eq!(reach(Some("AONE")).await?, vec!["w-one".to_string()]);
         assert_eq!(reach(Some("ATWO")).await?, vec!["w-two".to_string()]);
-        assert!(reach(Some("ATHREE")).await.is_err());
-        assert!(reach(None).await.is_err());
+        assert_eq!(reach(Some("ATHREE")).await?, vec!["w-old".to_string()]);
+        assert_eq!(reach(None).await?, vec!["w-old".to_string()]);
+
+        let event = r#"{"authorizations": [{"team_id": "T1", "user_id": "U1", "is_bot": true}]}"#;
+        assert_eq!(
+            super::seen_app_bot("T1", Some("AONE"), event),
+            Some(windmill_common::slack_binding::AppBot {
+                app_id: "AONE".into(),
+                bot_user_id: "U1".into()
+            })
+        );
+        assert_eq!(super::seen_app_bot("T2", Some("AONE"), event), None);
+        assert_eq!(super::seen_app_bot("T1", Some("AONE"), "command=%2Fwindmill"), None);
         Ok(())
     }
 }

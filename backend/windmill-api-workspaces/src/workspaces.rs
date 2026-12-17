@@ -2026,10 +2026,7 @@ async fn set_slack_signing_secret(
     let connection_removed = secret.is_none()
         && windmill_common::slack_binding::remove_own_app_connection(&mut *tx, &w_id).await?;
     sqlx::query!(
-        "UPDATE workspace_settings SET slack_signing_secret = $1,
-             slack_connection_notice = CASE WHEN $1::text IS NOT NULL
-                 AND slack_connection_kind = 'own' THEN NULL ELSE slack_connection_notice END
-         WHERE workspace_id = $2",
+        "UPDATE workspace_settings SET slack_signing_secret = $1 WHERE workspace_id = $2",
         secret,
         &w_id
     )
