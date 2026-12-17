@@ -7,7 +7,13 @@
 // absent ⇒ skip, `_wm_partition` whitelisted, `{partition}` token stripped,
 // annotation-declared lineage only, asset without captured schema ⇒ silent.
 
-import { AssetService, ScriptService, type ContractWarning, type ScriptLang } from '$lib/gen'
+import {
+	ApiError,
+	AssetService,
+	ScriptService,
+	type ContractWarning,
+	type ScriptLang
+} from '$lib/gen'
 import { sendUserToast } from '$lib/toast'
 import type { AssetWithAltAccessType } from '../lib'
 import {
@@ -329,6 +335,11 @@ export async function notifyContractWarnings(
 			10000
 		)
 	} catch (e) {
+		// The server refuses a check it could not finish, saying where it stopped.
+		if (e instanceof ApiError && e.status === 400) {
+			sendUserToast('Schema contract checks did not finish', 'warning', [], String(e.body), 10000)
+			return
+		}
 		console.error('schema-contract check failed', e)
 	}
 }

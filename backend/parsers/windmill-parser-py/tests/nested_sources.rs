@@ -53,7 +53,7 @@ fn deeply_nested_sources_fail_or_parse_without_aborting() {
         "1+".repeat(1_000_000)
     ))
     .unwrap_err();
-    assert!(err.contains("PARSER_MAX_STACK_BYTES"), "{err}");
+    assert!(err.contains("MiB of stack"), "{err}");
 
     let err = signature_json(format!(
         "def main(x = {}{}):\n  pass\n",
@@ -95,4 +95,15 @@ fn models_referencing_each_other_expand_within_a_budget() {
         json.matches("\"f0\"").count(),
         json.matches("\"f7\"").count()
     );
+}
+
+#[test]
+fn a_model_keeps_every_field() {
+    let mut code = String::from("from pydantic import BaseModel\nclass M(BaseModel):\n");
+    for f in 0..450 {
+        code += &format!("  f{f}: int\n");
+    }
+    code += "def main(x: M):\n  pass\n";
+    let json = signature_json(code).unwrap();
+    assert!(json.contains("\"f449\""), "{json}");
 }

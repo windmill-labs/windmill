@@ -14,14 +14,12 @@
 
 	import TimeAgo from './TimeAgo.svelte'
 	import Popover from './meltComponents/Popover.svelte'
-	import { Calendar, Check, CornerDownLeft } from 'lucide-svelte'
+	import { Calendar, CornerDownLeft } from 'lucide-svelte'
 	import RunFormAdvancedPopup from './RunFormAdvancedPopup.svelte'
 	import { page } from '$app/state'
 	import { replaceState } from '$app/navigation'
 	import JsonInputs from '$lib/components/JsonInputs.svelte'
 	import { argsToJsonPayload } from '$lib/schema'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
-	import InputSelectedBadge from './schema/InputSelectedBadge.svelte'
 	import { tick, untrack } from 'svelte'
 	import { processSecretArgs } from './secretArgUtils'
 	import { enforceDisabledDefaults, resetKeysToast } from './job_args'
@@ -39,8 +37,6 @@
 	let reloadArgs = $state(0)
 	let jsonEditor: JsonInputs | undefined = $state(undefined)
 	let schemaHeight = $state(0)
-	let showInputSelectedBadge = $state(false)
-	let savedPreviousArgs: Record<string, any> | undefined = $state(undefined)
 	let psCommonParams: Record<string, any> = $state({})
 	// Reset on a view switch, where the editor that refused the run is gone, and on a form
 	// validity change, where the field's own error and the disabled button take over.
@@ -255,55 +251,6 @@
 	})
 </script>
 
-<!-- Standalone triggerable registration for the run form -->
-<div
-	style="display: none"
-	use:triggerableByAI={{
-		id: `run-form-${runnable?.path ?? ''}`,
-		// Fills the form for the user to review; running it stays their click.
-		navigation: true,
-		description: `Form to fill the inputs to run ${runnable?.summary && runnable?.summary.length > 0 ? runnable?.summary : runnable?.path}.
-	## Script description: ${runnable?.description ?? ''}.
-	## Schema used: ${JSON.stringify(runnable?.schema)}.
-	## Current args: ${JSON.stringify(args)}}`,
-		callback: (value) => {
-			savedPreviousArgs = args
-			setArgs(JSON.parse(value ?? '{}'))
-			showInputSelectedBadge = true
-		},
-		showAnimation: false
-	}}
-></div>
-
-{#snippet acceptButton()}
-	<Button
-		startIcon={{
-			icon: Check
-		}}
-		size="xs2"
-		btnClasses="border border-gray-200 dark:border-gray-600 !bg-surface text-primary"
-		on:click={() => {
-			showInputSelectedBadge = false
-			savedPreviousArgs = undefined
-		}}
-	>
-		Accept
-	</Button>
-{/snippet}
-
-{#if showInputSelectedBadge}
-	<InputSelectedBadge
-		inputSelected="ai"
-		labelColor="text-violet-800 dark:text-primary"
-		className="dark:!bg-violet-800 !bg-violet-200 !border-violet-200 dark:!border-violet-800"
-		{acceptButton}
-		onReject={() => {
-			setArgs(savedPreviousArgs ?? {})
-			savedPreviousArgs = undefined
-			showInputSelectedBadge = false
-		}}
-	/>
-{/if}
 <div bind:this={formEl} class="max-w-3xl">
 	{#if detailed}
 		{#if runnable}
@@ -344,12 +291,7 @@
 				</div>
 			</div>
 		{:else}
-			<h1
-				use:triggerableByAI={{
-					id: 'run-form-loading',
-					description: 'Run form is loading, should scan the page until this is gone'
-				}}>Loading...</h1
-			>
+			<h1>Loading...</h1>
 		{/if}
 	{/if}
 	{#if runnable?.schema}

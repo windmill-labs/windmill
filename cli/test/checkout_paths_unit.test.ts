@@ -83,7 +83,7 @@ describe("local walk", () => {
     const visit = async (el: any) => {
       for await (const c of el.getChildren()) {
         if (c.isDirectory) await visit(c);
-        else paths.push(c.path);
+        else paths.push(c.path.replaceAll("\\", "/"));
       }
     };
     await visit(await FSFSElement(root, [], true));

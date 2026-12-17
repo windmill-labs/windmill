@@ -532,7 +532,10 @@ impl AuthCache {
 
                 match jwt_result {
                     Ok(claims) => {
-                        if w_id.is_some_and(|w_id| !claims.allowed_in_workspace(&w_id)) {
+                        if w_id
+                            .as_deref()
+                            .is_some_and(|w_id| !claims.allowed_in_workspace(w_id))
+                        {
                             tracing::error!("JWT auth error: workspace_id mismatch");
                             return Ok(None);
                         }
@@ -543,7 +546,9 @@ impl AuthCache {
                         let authed = ApiAuthed {
                             email: claims.email,
                             username: claims.username,
-                            is_admin: claims.is_admin,
+                            // The claim is admin of the workspaces the token names; a route with
+                            // no workspace names none of them.
+                            is_admin: claims.is_admin && w_id.is_some(),
                             is_operator: claims.is_operator,
                             groups: claims.groups,
                             folders: claims.folders,
@@ -1355,12 +1360,17 @@ pub(crate) async fn extract_token<S: Send + Sync>(parts: &mut Parts, state: &S) 
                             .map(|c| c.value_trimmed().to_owned())
                     })
             };
+            // A nested router sees its own suffix in `parts.uri`; the rule reads the full path.
+            let uri = parts
+                .extensions
+                .get::<OriginalUri>()
+                .map_or_else(|| parts.uri.clone(), |o| o.0.clone());
             cookie.filter(|_| {
                 !refuse_foreign_cookie(parts)
                     && !crate::request_site::query_token_outranks_cookie(
                         &parts.method,
                         &parts.headers,
-                        &parts.uri,
+                        &uri,
                     )
             })
         }
@@ -1696,6 +1706,7 @@ pub async fn resolve_opt_job_authed(
                 let method = parts.method.as_str();
                 if let Err(err) = check_route_layer(
                     &cache.db,
+                    &token,
                     &mut opt_job_authed,
                     workspace_id.as_deref(),
                     path,
@@ -1744,6 +1755,37 @@ pub async fn resolve_opt_job_authed(
     Err((Error::NotAuthorized("Unauthorized".to_string()), parts))
 }
 
+/// The workspaces a `jwt_` or `jwt_ext_` token's claims bind it to, or `None` for any other
+/// token and for one naming no workspace. Prefixes are stripped as the auth arms strip them, and
+/// the payload is read without verifying it, so this is asked only of a token its arm accepted;
+/// one whose payload cannot be read here is held bound, to no workspace.
+pub(crate) fn jwt_workspace_binding(token: &str) -> Option<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Binding {
+        workspace_id: Option<String>,
+        workspace_ids: Option<Vec<String>>,
+    }
+    let jwt = if token.starts_with("jwt_ext_") {
+        token.trim_start_matches("jwt_ext_")
+    } else if token.starts_with("jwt_")
+        && !token.starts_with(windmill_common::guest_jwt::BEARER_PREFIX)
+    {
+        token.trim_start_matches("jwt_")
+    } else {
+        return None;
+    };
+    match jwt::decode_without_verify::<Binding>(jwt) {
+        Ok(Binding { workspace_id: None, workspace_ids: None }) => None,
+        Ok(b) => Some(
+            b.workspace_id
+                .into_iter()
+                .chain(b.workspace_ids.into_iter().flatten())
+                .collect(),
+        ),
+        Err(_) => Some(vec![]),
+    }
+}
+
 /// The route checks every request passes before its handler runs: job-token confinement,
 /// scopes and `read_only`. `workspace_id` is the request's workspace, `None` on a global route.
 /// Normalizes `opt_job_authed`'s scopes in place, as handlers then read them. Token
@@ -1751,13 +1793,18 @@ pub async fn resolve_opt_job_authed(
 /// here rather than beside the call in `resolve_opt_job_authed`.
 pub async fn check_route_layer(
     db: &DB,
+    token: &str,
     opt_job_authed: &mut OptJobAuthed,
     workspace_id: Option<&str>,
     path: &str,
     method: &str,
 ) -> windmill_common::error::Result<()> {
-    if workspace_id.is_none() && opt_job_authed.job_id.is_some() {
-        crate::scopes::check_job_token_for_global_route(path, method)?;
+    if workspace_id.is_none() {
+        if opt_job_authed.job_id.is_some() {
+            crate::scopes::check_job_token_for_global_route(path, method)?;
+        } else if let Some(bound_to) = jwt_workspace_binding(token) {
+            crate::scopes::check_workspace_bound_token_for_global_route(path, method, &bound_to)?;
+        }
     }
     let own_job_runtime_route = match opt_job_authed.job_id {
         Some(job_id) if opt_job_authed.authed.scopes.is_some() => {

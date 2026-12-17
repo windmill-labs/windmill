@@ -286,9 +286,9 @@ export const WORKSPACE_SETTINGS = {
 	ai_usage: {
 		section: 'ai',
 		label: 'AI usage',
-		description: "Token spend across this workspace's AI sessions and agents.",
+		description: "Token spend across this workspace's AI sessions, agents and scripts.",
 		tooltip:
-			"Grouped by day, user, model or agent. Agents counts AI agent and decision steps on these workspace models, including saved agents, their evaluations and conversations with flows and agents, under the user they run as. Steps on an AI resource of their own and AI Sandbox steps are not counted. Costs are estimated from the workspace's effective model rates unless the provider reported one."
+			"Grouped by day, user, model or origin. Agents counts AI agent and decision steps on these workspace models, including saved agents, their evaluations and conversations with flows and agents, under the user they run as. Steps on an AI resource of their own and AI Sandbox steps are not counted. Scripts counts the calls scripts, flow steps and app runnables make on these models through the SDK's AI settings connection, under the user they run as. A script run locally is not counted. Costs are estimated from the workspace's effective model rates unless the provider reported one."
 	},
 
 	deploy_target: {

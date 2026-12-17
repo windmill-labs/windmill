@@ -3,11 +3,8 @@ import {
 	Database,
 	TriangleAlert,
 	Diff,
-	FileCode,
 	FileText,
 	Code2,
-	TextSelect,
-	Table2,
 	LayoutDashboard,
 	MousePointer2,
 	Folder,
@@ -19,7 +16,6 @@ import type { ScriptLang } from '$lib/gen/types.gen'
 import type { AppIcon } from '$lib/components/apps/appIcon'
 import { type DBSchema } from '$lib/stores'
 import { type Change } from 'diff'
-import type { AppDatatableMetadata, BackendRunnable, SelectedContext } from './app/core'
 import type { DrillLeaf, DrillNode } from '$lib/components/drillPicker'
 import { dirKey } from '$lib/components/workspacePicker'
 
@@ -29,10 +25,6 @@ export const ContextIconMap = {
 	db: Database,
 	diff: Diff,
 	code_piece: Code,
-	app_frontend_file: FileCode,
-	app_backend_runnable: Code2,
-	app_code_selection: TextSelect,
-	app_datatable: Table2,
 	app_dom_selector: MousePointer2,
 	workspace_script: Code2,
 	workspace_flow: BarsStaggered,
@@ -156,62 +148,6 @@ export function isSameCodeRange(a: CodeSelection, b: CodeSelection): boolean {
 	)
 }
 
-/** App frontend file context element */
-export interface AppFrontendFileElement {
-	type: 'app_frontend_file'
-	/** The file path (e.g., /index.tsx, /styles.css) */
-	path: string
-	/** Title for display (the path) */
-	title: string
-	/** The file content */
-	content: string
-}
-
-/** App backend runnable context element */
-export interface AppBackendRunnableElement {
-	type: 'app_backend_runnable'
-	/** The runnable key */
-	key: string
-	/** Title for display (the key) */
-	title: string
-	/** The runnable configuration */
-	runnable: BackendRunnable
-}
-
-/** App code selection context element (from frontend or backend editor) */
-export interface AppCodeSelectionElement {
-	type: 'app_code_selection'
-	/** Source: frontend file path or backend runnable key */
-	source: string
-	/** Whether this is from frontend or backend */
-	sourceType: 'frontend' | 'backend'
-	/** Title for display */
-	title: string
-	/** The selected code content */
-	content: string
-	/** Line range (1-indexed) */
-	startLine: number
-	endLine: number
-	/** Column range (1-indexed) */
-	startColumn: number
-	endColumn: number
-}
-
-/** App datatable table context element (represents a single table within a datatable) */
-export interface AppDatatableElement {
-	type: 'app_datatable'
-	/** The datatable name (e.g., "main") */
-	datatableName: string
-	/** The schema name (e.g., "public") */
-	schemaName: string
-	/** The table name (e.g., "users") */
-	tableName: string
-	/** Title for display (e.g., "main/public:users" or "main/users") */
-	title: string
-	/** The table columns: column_name -> compact_type. Loaded only when a table is explicitly selected. */
-	columns?: Record<string, string>
-}
-
 /**
  * A DOM element the user picked in the raw-app preview inspector, attached to the
  * chat as a lightweight selector reference. The element's HTML is NOT stored — the
@@ -251,78 +187,6 @@ export function createAppDomSelectorElement(info: {
 		id: info.id,
 		className: info.className
 	}
-}
-
-export function createAppSelectedContext(options: SelectedContext = {}): SelectedContext {
-	return {
-		...options
-	}
-}
-
-export function createAppFrontendFileContextElement(
-	path: string,
-	content: string
-): AppFrontendFileElement {
-	return {
-		type: 'app_frontend_file',
-		path,
-		title: path,
-		content
-	}
-}
-
-export function createAppBackendRunnableContextElement(
-	key: string,
-	runnable: BackendRunnable
-): AppBackendRunnableElement {
-	return {
-		type: 'app_backend_runnable',
-		key,
-		title: key,
-		runnable
-	}
-}
-
-export function formatAppDatatableContextTitle(
-	datatableName: string,
-	schemaName: string,
-	tableName: string
-): string {
-	return schemaName === 'public'
-		? `${datatableName}/${tableName}`
-		: `${datatableName}/${schemaName}:${tableName}`
-}
-
-export function createAppDatatableContextElement(
-	datatableName: string,
-	schemaName: string,
-	tableName: string,
-	columns?: Record<string, string>
-): AppDatatableElement {
-	return {
-		type: 'app_datatable',
-		datatableName,
-		schemaName,
-		tableName,
-		title: formatAppDatatableContextTitle(datatableName, schemaName, tableName),
-		columns
-	}
-}
-
-export function flattenDatatablesToAppContextElements(
-	datatables: AppDatatableMetadata[]
-): AppDatatableElement[] {
-	return datatables.flatMap((datatable) => {
-		if (datatable.error) {
-			return []
-		}
-
-		return Object.entries(datatable.schemas).flatMap(([schemaName, tables]) =>
-			tables.map((tableName) =>
-				createAppDatatableContextElement(datatable.datatable_name, schemaName, tableName)
-			)
-		)
-	})
 }
 
 /** Workspace script context element — reference to a script in the workspace */
@@ -454,10 +318,6 @@ export type ContextElement = (
 	| CodePieceElement
 	| FlowModuleElement
 	| FlowModuleCodePieceElement
-	| AppFrontendFileElement
-	| AppBackendRunnableElement
-	| AppCodeSelectionElement
-	| AppDatatableElement
 	| AppDomSelectorElement
 	| WorkspaceScriptElement
 	| WorkspaceFlowElement

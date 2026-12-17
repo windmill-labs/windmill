@@ -14,7 +14,7 @@ doctest = false
 default = []
 enterprise = ["windmill-common/enterprise", "windmill-api-jobs/enterprise"]
 cloud = ["windmill-common/cloud"]
-python = ["dep:windmill-parser-py"]
+python = ["windmill-parse-helper/python"]
 
 [dependencies]
 windmill-api-auth.workspace = true
@@ -42,5 +42,4 @@ hyper.workspace = true
 rand.workspace = true
 itertools.workspace = true
 windmill-parser.workspace = true
-windmill-parser-ts.workspace = true
-windmill-parser-py = { workspace = true, optional = true }
+windmill-parse-helper.workspace = true

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAppRunHold, waitForAppRun } from '../../appRunHold'
 	import type { Schema } from '$lib/common'
 	import Alert from '$lib/components/common/alert/Alert.svelte'
 	import Popover from '$lib/components/Popover.svelte'
@@ -358,6 +359,7 @@
 		callbacks?: RunnableCallback
 	): Promise<string | undefined> {
 		let jobId: string | undefined
+		await waitForAppRun(runHold)
 		console.debug(`Executing ${id}`)
 		if (iterContext && $iterContext.disabled) {
 			callbacks?.onDone?.({})
@@ -836,6 +838,8 @@
 	let refreshOn = $derived(
 		runnable && isRunnableByName(runnable) ? (runnable.inlineScript?.refreshOn ?? []) : []
 	)
+
+	const runHold = getAppRunHold()
 </script>
 
 {#each Object.entries(fields ?? {}) as [key, v] (key)}

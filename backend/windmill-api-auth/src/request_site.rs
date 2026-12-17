@@ -13,7 +13,7 @@
 //! `*.windmill.dev` host for a `<name>.windmill.dev` instance, every `*.corp.com` host for
 //! `windmill.corp.com`), forms and top-level GETs alike. The cookie is therefore only treated
 //! as the caller's intent on requests from the instance's own origin, a bookmark or a typed
-//! URL, or a non-browser client.
+//! URL, or a non-browser client (which sends no Fetch Metadata, or `Sec-Fetch-Mode` alone).
 
 use http::{header, HeaderMap, Uri};
 use url::Url;
@@ -129,8 +129,7 @@ pub struct FetchMetadata {
 }
 
 /// `None` when the request's Fetch Metadata shows a request the user or the application chose:
-/// - a script's `fetch`, XHR or `EventSource`: destination `empty`, mode `cors` or
-///   `same-origin` (a `no-cors` fetch is what a page uses to fire a request it cannot read);
+/// - a script's `fetch`, XHR or `EventSource` ([`is_script_request`]);
 /// - a top-level navigation (destination `document`, mode `navigate`) the user made: a link
 ///   clicked or a URL typed (`Sec-Fetch-User: ?1`), or one the browser itself started
 ///   (`Sec-Fetch-Site: none`: a bookmark, the address bar, a link from another application).
@@ -138,7 +137,7 @@ pub struct FetchMetadata {
 /// Everything else is refused: images, frames, embeds, stylesheets, scripts, and navigations a
 /// page made without the user. A request with neither `Sec-Fetch-Dest` nor `Sec-Fetch-Mode` is
 /// not refused: browsers send them only to potentially trustworthy URLs (so never on plain
-/// http) and non-browser clients never do.
+/// http), and most non-browser clients send neither.
 pub fn intent_refusal(headers: &HeaderMap) -> Option<FetchMetadata> {
     let value = |name: &str| {
         headers
@@ -149,29 +148,137 @@ pub fn intent_refusal(headers: &HeaderMap) -> Option<FetchMetadata> {
     if dest.is_none() && mode.is_none() {
         return None;
     }
+    let script = is_script_request(dest.as_deref(), mode.as_deref());
     let (dest, mode) = (dest.unwrap_or_default(), mode.unwrap_or_default());
     let user = value("sec-fetch-user").unwrap_or_default();
-    let deliberate = match (dest.as_str(), mode.as_str()) {
-        ("empty", "cors" | "same-origin") => true,
-        ("document", "navigate") => {
-            user == "?1" || value("sec-fetch-site").as_deref() == Some("none")
-        }
-        _ => false,
-    };
+    let deliberate = script
+        || match (dest.as_str(), mode.as_str()) {
+            ("document", "navigate") => {
+                user == "?1" || value("sec-fetch-site").as_deref() == Some("none")
+            }
+            _ => false,
+        };
     (!deliberate).then_some(FetchMetadata { dest, mode, user })
 }
 
-/// Whether a GET the session cookie may not act on, because it comes from another site or
-/// was sent without the user or a script choosing it, authenticates on its own `token` query
-/// parameter instead. The viewer's session is then never used, and a junk `token` fails to
-/// authenticate rather than falling back to the cookie, so an embedded `?token=` URL keeps
-/// working for a signed-in viewer.
+/// Whether Fetch Metadata shows a script's `fetch`, XHR or `EventSource`: mode `cors` or
+/// `same-origin` (a `no-cors` fetch is what a page uses to fire a request it cannot read), with
+/// destination `empty` or no `Sec-Fetch-Dest` at all. A browser sends the two headers together,
+/// so a mode alone comes from a non-browser client: Node's `fetch` sends `Sec-Fetch-Mode: cors`
+/// and no destination, and installed CLIs run on Node.
+fn is_script_request(dest: Option<&str>, mode: Option<&str>) -> bool {
+    matches!(dest, None | Some("empty")) && matches!(mode, Some("cors" | "same-origin"))
+}
+
+/// `None` when the request's Fetch Metadata shows a request made by a script of the page
+/// ([`is_script_request`]). This is the only kind of browser request that may start a run on
+/// the session cookie: a navigation (a link followed, a form submitted, a URL typed) is content
+/// or the user asking, and is answered with a page that names the run instead. A request with
+/// neither `Sec-Fetch-Dest` nor `Sec-Fetch-Mode` is not refused, as in [`intent_refusal`].
+pub fn script_request_refusal(headers: &HeaderMap) -> Option<FetchMetadata> {
+    let value = |name: &str| {
+        headers
+            .get(name)
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).to_ascii_lowercase())
+    };
+    let (dest, mode) = (value("sec-fetch-dest"), value("sec-fetch-mode"));
+    if dest.is_none() && mode.is_none() {
+        return None;
+    }
+    let script = is_script_request(dest.as_deref(), mode.as_deref());
+    let (dest, mode) = (dest.unwrap_or_default(), mode.unwrap_or_default());
+    (!script).then(|| FetchMetadata {
+        dest,
+        mode,
+        user: value("sec-fetch-user").unwrap_or_default(),
+    })
+}
+
+/// Whether a request path starts a job: under `/w/<workspace>/jobs/`, a `run`,
+/// `run_wait_result`, `run_and_stream`, `run_inline`, `restart` or `add_batch_jobs` route. The
+/// path may or may not carry the `/api` prefix.
+pub fn is_job_start_path(path: &str) -> bool {
+    let path = path.strip_prefix("/api").unwrap_or(path);
+    let w: Vec<&str> = path.split('/').skip(1).take(4).collect();
+    w.len() == 4
+        && w[0] == "w"
+        && w[2] == "jobs"
+        && matches!(
+            w[3],
+            "run"
+                | "run_wait_result"
+                | "run_and_stream"
+                | "run_inline"
+                | "restart"
+                | "add_batch_jobs"
+        )
+}
+
+/// Why the session cookie may not start a job on this request.
+#[derive(Debug)]
+pub enum JobCookieRefusal {
+    /// From a page of another site.
+    Foreign(Foreign),
+    /// Not sent by a script of the page ([`script_request_refusal`]).
+    NotScript(FetchMetadata),
+    /// Without Fetch Metadata, a body that is not JSON: a form sends `text/plain`, url-encoded
+    /// and multipart bodies without any script, and only the body type tells it apart there.
+    BodyType(String),
+}
+
+/// Whether a request that would start a job may not use the session cookie. The caller
+/// decides that the request is one that starts a job and carries the cookie.
+pub fn job_cookie_refusal(
+    method: &http::Method,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Option<JobCookieRefusal> {
+    if let Some(foreign) = foreign_request(headers, uri) {
+        return Some(JobCookieRefusal::Foreign(foreign));
+    }
+    if let Some(metadata) = script_request_refusal(headers) {
+        return Some(JobCookieRefusal::NotScript(metadata));
+    }
+    // With Fetch Metadata, `script_request_refusal` has already told a form from a script.
+    let has_fetch_metadata =
+        headers.contains_key("sec-fetch-dest") || headers.contains_key("sec-fetch-mode");
+    if method != http::Method::GET && !has_fetch_metadata {
+        if let Some(content_type) = headers.get(header::CONTENT_TYPE) {
+            let content_type = String::from_utf8_lossy(content_type.as_bytes()).into_owned();
+            let media = content_type
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if media != "application/json" && !media.ends_with("+json") {
+                return Some(JobCookieRefusal::BodyType(content_type));
+            }
+        }
+    }
+    None
+}
+
+/// Whether a request the session cookie may not act on authenticates on its own `token` query
+/// parameter instead: a GET from another site or sent without the user or a script choosing
+/// it, and any request starting a job that [`job_cookie_refusal`] refuses. The viewer's
+/// session is then never used, and a junk `token` fails to authenticate rather than falling
+/// back to the cookie, so an embedded or shared `?token=` URL keeps working for a signed-in
+/// viewer.
 pub fn query_token_outranks_cookie(method: &http::Method, headers: &HeaderMap, uri: &Uri) -> bool {
-    method == http::Method::GET
-        && uri.query().is_some_and(|q| {
-            url::form_urlencoded::parse(q.as_bytes()).any(|(k, v)| k == "token" && !v.is_empty())
-        })
-        && (intent_refusal(headers).is_some() || foreign_request(headers, uri).is_some())
+    has_query_token(uri)
+        && ((method == http::Method::GET
+            && (intent_refusal(headers).is_some() || foreign_request(headers, uri).is_some()))
+            || (is_job_start_path(uri.path())
+                && method != http::Method::OPTIONS
+                && job_cookie_refusal(method, headers, uri).is_some()))
+}
+
+/// Whether the request carries a non-empty `token` query parameter.
+pub fn has_query_token(uri: &Uri) -> bool {
+    uri.query().is_some_and(|q| {
+        url::form_urlencoded::parse(q.as_bytes()).any(|(k, v)| k == "token" && !v.is_empty())
+    })
 }
 
 /// How to let pages of another site use the session cookie.
@@ -476,6 +583,94 @@ mod fetch_metadata_tests {
     }
 
     #[test]
+    fn job_start_paths_are_recognised() {
+        for path in [
+            "/api/w/ws/jobs/run/p/u/a/b",
+            "/w/ws/jobs/run/preview",
+            "/api/w/ws/jobs/run/dynamic_select",
+            "/api/w/ws/jobs/run_wait_result/f/f/x/y",
+            "/api/w/ws/jobs/run_and_stream/h/abc",
+            "/api/w/ws/jobs/run_inline/preview",
+            "/api/w/ws/jobs/restart/f/1",
+            "/api/w/ws/jobs/add_batch_jobs/3",
+        ] {
+            assert!(is_job_start_path(path), "{path}");
+        }
+        for path in [
+            "/api/w/ws/jobs/list",
+            "/api/w/ws/jobs/completed/get/1",
+            "/api/w/ws/jobs_u/resume/1/0/s",
+            "/api/w/ws/scripts/get/p/w/x/jobs/run",
+        ] {
+            assert!(!is_job_start_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn jobs_take_script_bodies_and_json_without_fetch_metadata() {
+        let uri: Uri = "/api/w/ws/jobs/run/p/u/a/b".parse().unwrap();
+        let post = http::Method::POST;
+        let script = [("sec-fetch-dest", "empty"), ("sec-fetch-mode", "cors")];
+        for ct in [
+            "application/json",
+            "application/json; charset=utf-8",
+            "application/cloudevents+json",
+            "text/plain",
+            "application/x-www-form-urlencoded",
+        ] {
+            let h = headers(&[script[0], script[1], ("content-type", ct)]);
+            assert!(job_cookie_refusal(&post, &h, &uri).is_none(), "{ct}");
+            let h = headers(&[("content-type", "application/json")]);
+            assert!(job_cookie_refusal(&post, &h, &uri).is_none());
+        }
+        assert!(job_cookie_refusal(&post, &headers(&script), &uri).is_none());
+        assert!(job_cookie_refusal(&post, &headers(&[]), &uri).is_none());
+        // Node's `fetch` sends a mode and no destination.
+        let node = headers(&[("sec-fetch-mode", "cors")]);
+        assert!(job_cookie_refusal(&post, &node, &uri).is_none());
+        assert!(matches!(
+            job_cookie_refusal(&post, &headers(&[("sec-fetch-mode", "no-cors")]), &uri),
+            Some(JobCookieRefusal::NotScript(_))
+        ));
+        for ct in [
+            "text/plain",
+            "application/x-www-form-urlencoded",
+            "multipart/form-data; boundary=x",
+        ] {
+            assert!(
+                matches!(
+                    job_cookie_refusal(&post, &headers(&[("content-type", ct)]), &uri),
+                    Some(JobCookieRefusal::BodyType(_))
+                ),
+                "{ct}"
+            );
+        }
+        // A page load is the user or the page's content asking, not the application.
+        for pairs in [
+            &[
+                ("sec-fetch-dest", "document"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-user", "?1"),
+            ][..],
+            &[
+                ("sec-fetch-dest", "document"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-site", "none"),
+            ][..],
+            &[("sec-fetch-dest", "iframe"), ("sec-fetch-mode", "navigate")][..],
+            &[("sec-fetch-dest", "empty"), ("sec-fetch-mode", "no-cors")][..],
+        ] {
+            assert!(
+                matches!(
+                    job_cookie_refusal(&http::Method::GET, &headers(pairs), &uri),
+                    Some(JobCookieRefusal::NotScript(_))
+                ),
+                "{pairs:?}"
+            );
+        }
+    }
+
+    #[test]
     fn query_token_outranks_the_cookie_only_where_the_cookie_may_not_act() {
         let image = &[
             ("sec-fetch-site", "same-origin"),
@@ -523,10 +718,17 @@ mod fetch_metadata_tests {
             &headers(&[]),
             &with("?token=t")
         ));
-        assert!(!query_token_outranks_cookie(
+        // A POST starting a job that the cookie may not start uses its own token; any other
+        // POST keeps the cookie.
+        assert!(query_token_outranks_cookie(
             &http::Method::POST,
             &headers(image),
             &with("?token=t")
+        ));
+        assert!(!query_token_outranks_cookie(
+            &http::Method::POST,
+            &headers(image),
+            &"/api/w/x/scripts/create?token=t".parse::<Uri>().unwrap()
         ));
     }
 }

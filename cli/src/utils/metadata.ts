@@ -619,7 +619,7 @@ async function fetchScriptLock(
     {
       method: "POST",
       headers: {
-        Cookie: `token=${workspace.token}`,
+        Authorization: `Bearer ${workspace.token}`,
         "Content-Type": "application/json",
         ...extraHeaders,
       },
