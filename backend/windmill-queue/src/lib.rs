@@ -38,6 +38,8 @@ pub mod schedule;
 pub mod variable_expiration;
 pub use jobs::*;
 pub mod flow_status;
+#[cfg(test)]
+mod push_tag_sites_tests;
 pub mod tags;
 pub mod workspace_fairness;
 #[cfg(feature = "private")]

@@ -1838,6 +1838,37 @@ fn validate_frontend_sdk_scopes_list(scopes: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Refuses, at deploy, an inline runnable's tag its workspace may not use, with the message a
+/// run gets. Runs check it again: the custom tags can change after the deploy.
+async fn check_policy_tags(db: &DB, w_id: &str, policy: &Policy, authed: &ApiAuthed) -> Result<()> {
+    if !windmill_common::jobs::tags_restricted_per_workspace() {
+        return Ok(());
+    }
+    let tags = policy
+        .triggerables_v2
+        .iter()
+        .flat_map(|t| t.values())
+        .filter_map(|t| t.tag.as_deref())
+        .filter(|t| !t.is_empty())
+        .collect::<std::collections::BTreeSet<_>>();
+    if tags.is_empty() {
+        return Ok(());
+    }
+    let is_super_admin = windmill_api_auth::is_super_admin_authed(db, authed).await?;
+    for tag in tags {
+        windmill_common::jobs::check_tag_reserved_for_workspace_internal(
+            db,
+            w_id,
+            tag,
+            None,
+            std::future::ready(w_id.to_string()),
+            is_super_admin,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 fn validate_frontend_sdk_scopes(policy: &Policy) -> Result<()> {
     if let Some(scopes) = &policy.frontend_sdk_scopes {
         validate_frontend_sdk_scopes_list(scopes)?;
@@ -4052,6 +4083,7 @@ async fn create_app_internal<'a>(
     check_scopes(&authed, || format!("apps:write:{}", &app.path))?;
     check_proper_path(&app.path)?;
     validate_frontend_sdk_scopes(&app.policy)?;
+    check_policy_tags(&db, w_id, &app.policy, &authed).await?;
     require_isolation_unless_optional(&app.path, &mut app.policy, false)?;
     let (icon, icon_image) = match icon_columns(app.icon.as_ref())? {
         (icon, IconImage::Set(src)) => (icon, Some(src)),
@@ -5552,6 +5584,7 @@ async fn update_app_internal<'a>(
                 }
             }
             validate_frontend_sdk_scopes(&npolicy)?;
+            check_policy_tags(&db, w_id, &npolicy, &authed).await?;
             // The policy is written wholesale, so one that states no mode would
             // otherwise re-permission the app to the create-time default: a
             // `viewer` app would start running on the publisher's identity. Keep
@@ -7426,6 +7459,18 @@ async fn execute_component(
         Some(authed) => windmill_api_auth::caller_scope_ceiling(&db, authed).await?,
         None => None,
     };
+    if !is_preview {
+        // The tag was stored with the app or the runnable it names, so it is judged for the
+        // workspace whoever opens the app, an anonymous visitor included.
+        windmill_queue::check_tag_reserved_for_push(
+            &db,
+            &w_id,
+            windmill_queue::routed_tag(&job_payload, tag.as_deref(), scope_ceiling.as_deref()),
+            &push_args,
+            windmill_common::auth::run_identity_lifts_tag_restrictions(email),
+        )
+        .await?;
+    }
     let preview_obo_author = preview_obo.as_ref().and(opt_authed.clone());
     let (uuid, mut tx) = push(
         &db,

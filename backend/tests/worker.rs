@@ -7280,6 +7280,62 @@ async fn test_fork_marker_tag_admission_through_lineage(db: Pool<Postgres>) -> a
     Ok(())
 }
 
+/// A tag stored with a runnable is refused only where a custom tag restricted to other workspaces
+/// covers it: any other tag passes, listed or not, as it does on an instance restricting none.
+#[sqlx::test(fixtures("base"))]
+#[serial]
+async fn test_stored_tag_judged_only_against_workspace_restrictions(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    use windmill_common::worker::{CustomTags, CUSTOM_TAGS_PER_WORKSPACE};
+
+    initialize_tracing().await;
+
+    async fn check(
+        db: &Pool<Postgres>,
+        w_id: &str,
+        tag: &str,
+        super_admin: bool,
+    ) -> Result<(), String> {
+        let no_args = std::collections::HashMap::new();
+        let args = windmill_queue::PushArgs::from(&no_args);
+        windmill_queue::check_tag_reserved_for_push(db, w_id, Some(tag), &args, super_admin)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(CustomTags::from(vec![
+        "shared".to_string()
+    ])));
+    assert!(check(&db, "test-workspace", "not-listed", false)
+        .await
+        .is_ok());
+
+    CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(CustomTags::from(vec![
+        "shared".to_string(),
+        "gpu(other-workspace)".to_string(),
+    ])));
+    let refused = check(&db, "test-workspace", "gpu", false)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("restricts it to other workspaces"),
+        "unexpected refusal: {refused}"
+    );
+    assert!(check(&db, "other-workspace", "gpu", false).await.is_ok());
+    assert!(check(&db, "test-workspace", "gpu", true).await.is_ok());
+    for tag in ["shared", "not-listed", "deno"] {
+        assert!(
+            check(&db, "test-workspace", tag, false).await.is_ok(),
+            "{tag} is covered by no workspace restriction"
+        );
+    }
+
+    CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(CustomTags::default()));
+
+    Ok(())
+}
+
 /// A workspace-scoped pattern admits the tags in its range only from the workspaces its scope
 /// allows, and a tag listed by its own name with a scope stays inside that scope whatever pattern
 /// it fits. The fork lineage and `$workspace` are resolved for a matching pattern.

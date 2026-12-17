@@ -145,6 +145,7 @@
 	let teamsScriptPath: string = $state('')
 	let slack_team_name: string | undefined = $state()
 	let slack_connection_notice: string | undefined = $state()
+	let slack_connection_kind: string | undefined = $state()
 	let teams_team_id: string | undefined = $state()
 	let teams_team_name: string | undefined = $state()
 
@@ -881,6 +882,7 @@
 			])
 		slack_team_name = settings.slack_name
 		slack_connection_notice = settings.slack_connection_notice
+		slack_connection_kind = settings.slack_connection_kind
 		teams_team_id = settings.teams_team_id
 		teams_team_name = settings.teams_team_name
 		const commandScript = settings.teams_command_script || settings.slack_command_script
@@ -1046,6 +1048,8 @@
 		}
 	}
 
+	let confirmSlackAppDelete = $state(false)
+
 	async function saveAndConnectSlack(): Promise<void> {
 		if (!$workspaceStore) return
 
@@ -1082,9 +1086,17 @@
 		}
 	}
 
-	async function saveSlackSigningSecret(): Promise<void> {
+	let confirmSigningSecretRemoval = $state(false)
+	const secretRemovalDisconnects = $derived(slack_connection_kind === 'own')
+
+	async function saveSlackSigningSecret(confirmed = false): Promise<void> {
 		if (!$workspaceStore) return
 		const secret = slackSigningSecret.trim() || null
+		if (!secret && secretRemovalDisconnects && !confirmed) {
+			confirmSigningSecretRemoval = true
+			return
+		}
+		confirmSigningSecretRemoval = false
 		try {
 			await WorkspaceService.setWorkspaceSlackSigningSecret({
 				workspace: $workspaceStore,
@@ -1092,6 +1104,9 @@
 			})
 			slackSigningSecret = ''
 			slackSigningSecretSet = !!secret
+			if (!secret && secretRemovalDisconnects) {
+				await loadSettings()
+			}
 			sendUserToast(secret ? 'Signing secret saved' : 'Signing secret removed')
 		} catch (e) {
 			sendUserToast('Failed to save the signing secret', true)
@@ -1099,8 +1114,13 @@
 		}
 	}
 
-	async function deleteSlackOAuthConfig(): Promise<void> {
+	async function deleteSlackOAuthConfig(confirmed = false): Promise<void> {
 		if (!$workspaceStore) return
+		if (!confirmed) {
+			confirmSlackAppDelete = true
+			return
+		}
+		confirmSlackAppDelete = false
 
 		try {
 			// Delete workspace OAuth config
@@ -1968,7 +1988,7 @@
 									{#if slack_connection_notice}
 										<Alert
 											type="warning"
-											title="Slack needs to be reconnected"
+											title="Slack needs attention"
 											class="mb-4"
 											actions={[
 												{
@@ -2079,7 +2099,7 @@
 														<Button
 															unifiedSize="md"
 															variant="default"
-															onclick={saveSlackSigningSecret}
+															onclick={() => saveSlackSigningSecret()}
 															disabled={!slackSigningSecret.trim() && !slackSigningSecretSet}
 														>
 															{slackSigningSecret.trim() || !slackSigningSecretSet
@@ -3021,6 +3041,38 @@ export async function main(
 	triggerOnSearchParamsChange={true}
 	tabMode={true}
 />
+
+<ConfirmationModal
+	open={confirmSigningSecretRemoval}
+	title="Remove the signing secret"
+	confirmationText="Remove and disconnect"
+	onConfirmed={() => saveSlackSigningSecret(true)}
+	onCanceled={() => {
+		confirmSigningSecretRemoval = false
+	}}
+>
+	<span>
+		Slack is connected to {slack_team_name} through this workspace's Slack app, and that connection needs
+		the app's signing secret. Removing it disconnects Slack. You can connect again afterwards.
+	</span>
+</ConfirmationModal>
+
+<ConfirmationModal
+	open={confirmSlackAppDelete}
+	title="Delete the workspace's Slack app"
+	confirmationText="Delete and disconnect"
+	onConfirmed={() => deleteSlackOAuthConfig(true)}
+	onCanceled={() => {
+		confirmSlackAppDelete = false
+	}}
+>
+	<span>
+		This deletes this workspace's Slack app settings and disconnects Slack{slack_team_name
+			? ` from ${slack_team_name}`
+			: ''}: its command script, Slack bot token and agent channels are removed. You can connect
+		again afterwards.
+	</span>
+</ConfirmationModal>
 
 <ConfirmationModal
 	open={yamlConfirm !== undefined}
