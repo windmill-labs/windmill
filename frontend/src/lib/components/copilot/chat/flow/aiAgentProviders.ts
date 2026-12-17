@@ -299,33 +299,6 @@ export function selectAiAgentProviderCandidates(
 	)
 }
 
-/** What a set of modules needs from the catalog: `needsCatalog` is false when no AI agent step
- * states a provider of its own, and `resourceRefs` are the `$res:` references those steps use. */
-export function collectAiAgentProviderRefs(modules: unknown): {
-	needsCatalog: boolean
-	resourceRefs: string[]
-} {
-	let needsCatalog = false
-	const resourceRefs = new Set<string>()
-	forEachAiAgentModule(modules, (_mod, value) => {
-		if (value.agent) return
-		const transform = value.input_transforms?.provider
-		if (!transform || transform.type !== 'static') return
-		needsCatalog = true
-		const resource = (transform.value as Record<string, unknown> | undefined)?.resource
-		if (typeof resource === 'string' && resource !== WORKSPACE_MODELS_RESOURCE) {
-			resourceRefs.add(resource)
-		}
-	})
-	return { needsCatalog, resourceRefs: [...resourceRefs] }
-}
-
-/** Tool-result suffix for provider findings that did not block the write. Empty when there are none. */
-export function formatAiAgentProviderWarnings(warnings: string[]): string {
-	if (warnings.length === 0) return ''
-	return `\n\nAI agent provider warnings:\n${warnings.join('\n')}`
-}
-
 function knownOptionsHint(catalog: AiAgentProviderCatalog): string {
 	const workspace = catalog.workspaceModels ? describeWorkspaceModels(catalog.workspaceModels) : ''
 	const resources = catalog.options.map(describeOption).join('\n')

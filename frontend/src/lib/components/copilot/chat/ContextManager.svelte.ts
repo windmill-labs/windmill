@@ -1,6 +1,3 @@
-import { ResourceService, type Flow, type ListResourceResponse } from '$lib/gen'
-import { SQLSchemaLanguages, type DBSchemas } from '$lib/stores'
-import { diffLines } from 'diff'
 import {
 	createAppDomSelectorElement,
 	isCodeSelection,
@@ -12,37 +9,13 @@ import {
 	type ContextElement,
 	type PickContext
 } from './context'
-import type { FlowModule } from '$lib/gen'
-
-import type { DisplayMessage } from './shared'
-import type { ExtendedOpenFlow } from '$lib/components/flows/types'
-
-export interface FlowOptions {
-	currentFlow: ExtendedOpenFlow
-	lastDeployedFlow?: Flow
-	path: string | undefined
-	modules: FlowModule[]
-	lastSavedFlow?: Flow
-}
 
 export default class ContextManager {
 	private selectedContext: ContextElement[] = $state([])
-	private availableContext: ContextElement[] = $state([])
 
 	private workspace: string | undefined = undefined
-	private dbResourcesWorkspace: string | undefined = undefined
-	private dbResources: ListResourceResponse = []
-
-	private async refreshDbResources(workspace: string) {
-		this.dbResources = await ResourceService.listResource({
-			workspace: workspace,
-			resourceType: SQLSchemaLanguages.join(',')
-		})
-		this.dbResourcesWorkspace = workspace
-	}
 
 	updateAvailableContextForGlobal(workspace: string, currentlySelectedContext: ContextElement[]) {
-		this.availableContext = []
 		if (!workspace || (this.workspace !== undefined && this.workspace !== workspace)) {
 			this.workspace = workspace
 			// Code selections are of the session's own items, not of the workspace browsed.
@@ -53,100 +26,6 @@ export default class ContextManager {
 		this.selectedContext = currentlySelectedContext.filter(
 			(context) => isMentionContext(context) || isCodeSelection(context)
 		)
-	}
-
-	async updateAvailableContextForFlow(
-		flowOptions: FlowOptions,
-		dbSchemas: DBSchemas,
-		workspace: string,
-		toolSupport: boolean,
-		currentlySelectedContext: ContextElement[]
-	) {
-		try {
-			if (this.dbResourcesWorkspace !== workspace) {
-				await this.refreshDbResources(workspace)
-			}
-			this.workspace = workspace
-
-			let newAvailableContext: ContextElement[] = []
-
-			// Add diff context if we have a deployed flow version
-			const deployedFlowString = JSON.stringify(flowOptions.lastDeployedFlow, null, 2)
-			const savedFlowString = JSON.stringify(flowOptions.lastSavedFlow, null, 2)
-			const currentFlowString = JSON.stringify(flowOptions.currentFlow, null, 2)
-
-			if (currentFlowString && deployedFlowString && deployedFlowString !== currentFlowString) {
-				newAvailableContext.push({
-					type: 'diff',
-					title: 'diff_with_last_deployed_version',
-					content: deployedFlowString,
-					diff: diffLines(deployedFlowString, currentFlowString),
-					lang: 'graphql' // irrelevant, but needed for the diff component
-				})
-			}
-
-			if (currentFlowString && savedFlowString && savedFlowString !== currentFlowString) {
-				newAvailableContext.push({
-					type: 'diff',
-					title: 'diff_with_last_saved_draft',
-					content: savedFlowString,
-					diff: diffLines(savedFlowString, currentFlowString),
-					lang: 'graphql' // irrelevant, but needed for the diff component
-				})
-			}
-
-			for (const module of flowOptions.modules) {
-				newAvailableContext.push({
-					type: 'flow_module',
-					id: module.id,
-					title: `${module.id}`,
-					value: {
-						language: 'language' in module.value ? module.value.language : 'bunnative',
-						path: 'path' in module.value ? module.value.path : '',
-						content: 'content' in module.value ? module.value.content : '',
-						type: module.value.type
-					}
-				})
-			}
-
-			if (toolSupport) {
-				for (const d of this.dbResources) {
-					const loadedSchema = dbSchemas[d.path]
-					newAvailableContext.push({
-						type: 'db',
-						title: d.path,
-						// If the db is already fetched, add the schema to the context
-						...(loadedSchema ? { schema: loadedSchema } : {})
-					})
-				}
-			}
-
-			let newSelectedContext: ContextElement[] = [...currentlySelectedContext]
-
-			// Filter selected context to only include available items. Workspace
-			// references (workspace_script / workspace_flow) are user-picked via
-			// the @-mention picker and intentionally aren't in availableContext —
-			// preserve them unconditionally so the badge survives editor refreshes.
-			newSelectedContext = newSelectedContext
-				.filter(
-					(c) =>
-						isMentionContext(c) ||
-						newAvailableContext.some((ac) => ac.type === c.type && ac.title === c.title)
-				)
-				.map((c) =>
-					c.type === 'db' && dbSchemas[c.title]
-						? {
-								...c,
-								schema: dbSchemas[c.title]
-							}
-						: c
-				)
-
-			this.availableContext = newAvailableContext
-			this.selectedContext = newSelectedContext
-		} catch (err) {
-			console.error('Could not update available context for flow', err)
-		}
 	}
 
 	getSelectedContext() {
@@ -180,10 +59,6 @@ export default class ContextManager {
 			...picks,
 			...existing.filter((c) => !picks.some((p) => isSameContextElement(p, c)))
 		]
-	}
-
-	getAvailableContext() {
-		return this.availableContext
 	}
 
 	/** Attach selected code. Lines already attached are replaced, as their code may have changed. */
@@ -253,49 +128,6 @@ export default class ContextManager {
 		this.selectedContext = this.selectedContext.filter(
 			(c) => c.type !== 'app_dom_selector' || (appPath !== undefined && c.appPath !== appPath)
 		)
-	}
-
-	static updateDisplayMessages(
-		displayMessages: DisplayMessage[],
-		dbSchemas: DBSchemas
-	): DisplayMessage[] {
-		return displayMessages.map((m) => {
-			// Only user/assistant messages carry contextElements; tool and summary
-			// messages pass through untouched.
-			if ((m.role === 'user' || m.role === 'assistant') && m.contextElements) {
-				return {
-					...m,
-					contextElements: m.contextElements.map((c) =>
-						c.type === 'db'
-							? {
-									type: 'db' as const,
-									title: c.title,
-									schema: dbSchemas[c.title]
-								}
-							: c
-					)
-				}
-			}
-			return m
-		})
-	}
-
-	setSelectedModuleContext(
-		moduleId: string | undefined,
-		availableContext: ContextElement[] | undefined
-	) {
-		if (availableContext && moduleId) {
-			const module = availableContext.find((c) => c.type === 'flow_module' && c.id === moduleId)
-			if (
-				module &&
-				!this.selectedContext.find((c) => c.type === 'flow_module' && c.id === moduleId)
-			) {
-				this.selectedContext = this.selectedContext.filter((c) => c.type !== 'flow_module')
-				this.selectedContext = [module, ...this.selectedContext]
-			}
-		} else if (!moduleId) {
-			this.selectedContext = this.selectedContext.filter((c) => c.type !== 'flow_module')
-		}
 	}
 
 	clearContext() {

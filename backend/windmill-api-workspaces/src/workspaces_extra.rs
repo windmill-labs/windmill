@@ -144,10 +144,10 @@ pub(crate) async fn change_workspace_id(
         .await?;
     }
     sqlx::query!(
-        "INSERT INTO workspace (id, name, owner, deleted, premium, parent_workspace_id, is_dev_workspace, dev_workspace_label)
+        "INSERT INTO workspace (id, name, owner, deleted, premium, parent_workspace_id, is_dev_workspace, dev_workspace_label, created_by)
          SELECT $1, $2, owner, false, premium,
                 CASE WHEN $4 THEN parent_workspace_id ELSE NULL END, $5,
-                CASE WHEN $5 THEN dev_workspace_label ELSE NULL END
+                CASE WHEN $5 THEN dev_workspace_label ELSE NULL END, created_by
          FROM workspace WHERE id = $3",
         &rw.new_id,
         &rw.new_name,

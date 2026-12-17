@@ -171,32 +171,6 @@ export function getLangContext(
 	return context
 }
 
-export async function getFormattedResourceTypes(
-	lang: ScriptLang | 'bunnative',
-	prompt: string,
-	workspace: string
-) {
-	switch (lang) {
-		case 'deno':
-		case 'bun':
-		case 'nativets':
-		case 'bunnative':
-		case 'python3':
-		case 'php': {
-			const { resourceTypes, note } = await searchResourceTypes(prompt, workspace, 5)
-
-			const found =
-				resourceTypes.length > 0
-					? `RESOURCE_TYPES:\n${formatResourceTypes(resourceTypes, lang)}`
-					: `No resource type found for "${prompt}".`
-
-			return note ? `${found}\n\n${note}` : found
-		}
-		default:
-			return ''
-	}
-}
-
 const DB_SCHEMA_FUNCTION_DEF: ChatCompletionFunctionTool = {
 	type: 'function',
 	function: {

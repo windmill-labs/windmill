@@ -100,6 +100,38 @@ enum CorsDecision {
     Unavailable,
 }
 
+/// Whether static websites of this workspace are served as pages of the instance's own origin,
+/// where their scripts act with the session of whoever opens them, rather than in the
+/// opaque-origin sandbox a single-file asset always gets. A fork never serves one unsandboxed:
+/// whoever creates a fork need not be an admin of the workspace it was forked from.
+async fn static_website_on_instance_origin(db: &DB, w_id: &str) -> bool {
+    if !windmill_common::global_settings::STATIC_WEBSITES_ON_INSTANCE_ORIGIN
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return false;
+    }
+    match windmill_common::workspaces::fork_ancestor_chain(db, w_id).await {
+        Ok(chain) => chain.is_empty(),
+        Err(e) => {
+            tracing::warn!("serving static website of {w_id} sandboxed: {e:#}");
+            false
+        }
+    }
+}
+
+/// A browser revalidating a page keeps the headers it stored with it, so the ETag differs
+/// between a sandboxed and an unsandboxed copy of the same object: turning the sandbox on
+/// must not be answered with a 304 that keeps an unsandboxed page alive.
+fn served_etag(e_tag: &str, sandboxed_website: bool) -> String {
+    if !sandboxed_website {
+        return e_tag.to_string();
+    }
+    match e_tag.strip_suffix('"') {
+        Some(head) => format!("{head}-sandboxed\""),
+        None => format!("{e_tag}-sandboxed"),
+    }
+}
+
 /// Whether a route actually serves a static website, rather than merely saying
 /// it does.
 ///
@@ -110,6 +142,140 @@ enum CorsDecision {
 /// the `wm_headers` escape hatch, so the assets have to be there too.
 fn serves_a_static_website(trigger: &TriggerRoute) -> bool {
     trigger.is_static_website && trigger.static_asset_config.is_some()
+}
+
+/// A sandboxed page has an opaque origin, so the browser sends no session cookie with the
+/// requests it makes for its own files. A website behind Windmill login therefore loads them
+/// through this path segment instead: `~<token>`, placed right after the route by a redirect
+/// once the visitor's session has been checked, and inherited by every relative URL. The
+/// token only opens this route's own files; it never carries the visitor's session.
+const STATIC_WEBSITE_ACCESS_PREFIX: char = '~';
+const STATIC_WEBSITE_ACCESS_TTL_SECS: i64 = 8 * 60 * 60;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StaticWebsiteAccessClaims {
+    /// Required, so that no other token signed with the internal secret reads as one.
+    wm_static_website: String,
+    workspace_id: String,
+    exp: i64,
+}
+
+async fn static_website_access_token(trigger: &TriggerRoute) -> Result<String> {
+    windmill_common::jwt::encode_with_internal_secret(StaticWebsiteAccessClaims {
+        wm_static_website: trigger.path.clone(),
+        workspace_id: trigger.workspace_id.clone(),
+        exp: chrono::Utc::now().timestamp() + STATIC_WEBSITE_ACCESS_TTL_SECS,
+    })
+    .await
+}
+
+/// How a request reached a static website behind Windmill login.
+enum StaticWebsiteAccess {
+    /// Not such a website: authentication is the route's own.
+    NotApplicable,
+    /// Through a valid `~<token>` segment, already removed from `wm_subpath`.
+    Token,
+    /// Without a valid token: the visitor's session decides. `subpath` is `wm_subpath` as
+    /// requested, a stale token segment included, to redirect from.
+    Session { subpath: Option<String> },
+}
+
+async fn take_static_website_access(
+    trigger: &TriggerRoute,
+    params: &mut HashMap<String, String>,
+) -> StaticWebsiteAccess {
+    if !serves_a_static_website(trigger)
+        || !matches!(
+            trigger.authentication_method,
+            AuthenticationMethod::Windmill
+        )
+    {
+        return StaticWebsiteAccess::NotApplicable;
+    }
+    let subpath = params.get("wm_subpath").cloned();
+    let Some(token) = subpath
+        .as_deref()
+        .and_then(|s| s.split('/').next())
+        .and_then(|segment| segment.strip_prefix(STATIC_WEBSITE_ACCESS_PREFIX))
+    else {
+        return StaticWebsiteAccess::Session { subpath };
+    };
+    let valid =
+        windmill_common::jwt::decode_with_internal_secret::<StaticWebsiteAccessClaims>(token)
+            .await
+            .is_ok_and(|c| {
+                c.wm_static_website == trigger.path && c.workspace_id == trigger.workspace_id
+            });
+    let rest = subpath
+        .as_deref()
+        .and_then(|s| s.split_once('/'))
+        .map(|(_, rest)| rest.to_string())
+        .filter(|rest| !rest.is_empty());
+    match rest {
+        Some(rest) => params.insert("wm_subpath".to_string(), rest),
+        None => params.remove("wm_subpath"),
+    };
+    if valid {
+        StaticWebsiteAccess::Token
+    } else {
+        StaticWebsiteAccess::Session { subpath }
+    }
+}
+
+/// Request path segments arrive decoded: written back unescaped, a `\\host` or `scheme:`
+/// segment would turn the relative redirect into one to another origin, token included.
+fn encode_path_segments(path: &str) -> String {
+    path.split('/')
+        .map(|segment| urlencoding::encode(segment).into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// A browser resolves a relative redirect against the path it sent, still encoded, while the
+/// redirect is built from the decoded one. An encoded `/`, `\\` or `.` would make them count
+/// segments differently, and the token could land outside the route: such a request gets none.
+fn path_segments_survive_decoding(encoded_path: &str) -> bool {
+    let lower = encoded_path.to_ascii_lowercase();
+    !["%2f", "%5c", "%2e"].iter().any(|e| lower.contains(e))
+}
+
+/// The relative URL that puts `~<token>` right after the route, keeping the requested file
+/// and query. Relative, so it holds behind a proxy serving the API under another prefix.
+fn static_website_access_location(
+    raw_route_path: &str,
+    subpath: Option<&str>,
+    token: &str,
+    query: Option<&str>,
+) -> String {
+    let trailing = raw_route_path.ends_with('/');
+    let target = subpath
+        .map(|s| match s.split_once('/') {
+            Some((first, rest)) if first.starts_with(STATIC_WEBSITE_ACCESS_PREFIX) => rest,
+            None if s.starts_with(STATIC_WEBSITE_ACCESS_PREFIX) => "",
+            _ => s,
+        })
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{}{}", encode_path_segments(s), if trailing { "/" } else { "" }))
+        .unwrap_or_default();
+    let location = match subpath {
+        // `.../site` resolves relative URLs from the parent directory.
+        None if !trailing => {
+            let route = raw_route_path.rsplit('/').next().unwrap_or_default();
+            format!(
+                "./{}/{STATIC_WEBSITE_ACCESS_PREFIX}{token}/{target}",
+                urlencoding::encode(route)
+            )
+        }
+        None => format!("{STATIC_WEBSITE_ACCESS_PREFIX}{token}/{target}"),
+        Some(s) => format!(
+            "{}{STATIC_WEBSITE_ACCESS_PREFIX}{token}/{target}",
+            "../".repeat(s.matches('/').count() + usize::from(trailing))
+        ),
+    };
+    match query.filter(|q| !q.is_empty()) {
+        Some(q) => format!("{location}?{q}"),
+        None => location,
+    }
 }
 
 /// A static website is never subject to an allowlist, its own included. It has
@@ -372,7 +538,13 @@ async fn get_http_route_trigger(
     db: &DB,
     user_db: UserDB,
     method: &http::Method,
-) -> Result<(TriggerRoute, String, HashMap<String, String>, ApiAuthed)> {
+) -> Result<(
+    TriggerRoute,
+    String,
+    HashMap<String, String>,
+    ApiAuthed,
+    StaticWebsiteAccess,
+)> {
     let http_method: HttpMethod = method.try_into()?;
 
     let requested_path = format!("/{}", route_path);
@@ -401,12 +573,15 @@ async fn get_http_route_trigger(
     let matchit::Match { value: trigger, params } =
         not_found_if_none(trigger_match, "Trigger", requested_path.as_str())?;
 
-    let params: HashMap<String, String> = params
+    let mut params: HashMap<String, String> = params
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
+    let static_website_access = take_static_website_access(trigger, &mut params).await;
 
-    let username_override = if let AuthenticationMethod::Windmill = trigger.authentication_method {
+    let username_override = if matches!(static_website_access, StaticWebsiteAccess::Token) {
+        None
+    } else if let AuthenticationMethod::Windmill = trigger.authentication_method {
         let opt_authed = if let Some(token) = token {
             auth_cache
                 .get_authed(Some(trigger.workspace_id.clone()), token, client_ip)
@@ -515,7 +690,13 @@ async fn get_http_route_trigger(
     // The run executes as the route's owner, but the caller's token is what started it.
     authed.token_prefix = caller_token_prefix.flatten();
 
-    Ok((trigger.clone(), route_path.to_string(), params, authed))
+    Ok((
+        trigger.clone(),
+        route_path.to_string(),
+        params,
+        authed,
+        static_website_access,
+    ))
 }
 
 async fn route_job(
@@ -525,13 +706,15 @@ async fn route_job(
     Extension(cors_policy): Extension<ResolvedCorsPolicy>,
     OptTokened { token }: OptTokened,
     windmill_common::client_ip::ClientIp(client_ip): windmill_common::client_ip::ClientIp,
+    axum::extract::OriginalUri(original_uri): axum::extract::OriginalUri,
     Path(route_path): Path<StripPath>,
     headers: HeaderMap,
     args: RawHttpTriggerArgs,
 ) -> std::result::Result<impl IntoResponse, Response> {
-    let route_path = route_path.to_path().trim_end_matches("/");
+    let raw_route_path = route_path.to_path();
+    let route_path = raw_route_path.trim_end_matches("/");
 
-    let (trigger, called_path, params, authed) = get_http_route_trigger(
+    let (trigger, called_path, params, authed, static_website_access) = get_http_route_trigger(
         route_path,
         &auth_cache,
         token.as_ref(),
@@ -546,6 +729,35 @@ async fn route_job(
     // Publish before anything else can fail: the CORS middleware stamps this
     // response either way, and it must reflect the trigger actually served.
     cors_policy.publish(&trigger, routable_method(&args.0.metadata.method), &headers);
+
+    if let StaticWebsiteAccess::Session { subpath } = &static_website_access {
+        let navigation = headers
+            .get("sec-fetch-mode")
+            .is_some_and(|mode| mode == "navigate");
+        if navigation
+            && args.0.metadata.method == http::Method::GET
+            && path_segments_survive_decoding(original_uri.path())
+            && !static_website_on_instance_origin(&db, &trigger.workspace_id).await
+        {
+            let token = static_website_access_token(&trigger)
+                .await
+                .map_err(|e| e.into_response())?;
+            let location = static_website_access_location(
+                raw_route_path,
+                subpath.as_deref(),
+                &token,
+                args.0.metadata.query.as_deref(),
+            );
+            return Ok((
+                StatusCode::FOUND,
+                [
+                    (http::header::LOCATION, location),
+                    (http::header::CACHE_CONTROL, "no-store".to_string()),
+                ],
+            )
+                .into_response());
+        }
+    }
 
     if trigger.script_path.is_empty() && trigger.static_asset_config.is_none() {
         return Err(Error::NotFound(format!(
@@ -612,6 +824,17 @@ async fn route_job(
             Some(authentication_method)
         }
     };
+
+    // A route serving files has no runnable to hand an upload to, and a request holding only
+    // a website's access link must not write to storage as the route's owner.
+    if trigger.static_asset_config.is_some()
+        && matches!(args.0.body, crate::args::RawBody::Multipart(_))
+    {
+        return Err(Error::BadRequest(
+            "This route serves files and does not accept uploads".to_string(),
+        )
+        .into_response());
+    }
 
     // Processing a multipart body writes its files to workspace storage, so the route's
     // credentials are checked first. Only a signature needs the body, and a multipart body
@@ -718,10 +941,28 @@ async fn route_job(
                 Error::internal_err(msg)
             })?;
 
+            let sandboxed = !trigger.is_static_website
+                || !static_website_on_instance_origin(&db, &trigger.workspace_id).await;
             let mut response_headers = http::HeaderMap::new();
+            if sandboxed {
+                response_headers.insert(
+                    "content-security-policy",
+                    "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads"
+                        .parse()
+                        .unwrap(),
+                );
+            }
+            if !matches!(trigger.authentication_method, AuthenticationMethod::None) {
+                response_headers.insert("cache-control", "private, no-cache".parse().unwrap());
+            }
+            if !matches!(static_website_access, StaticWebsiteAccess::NotApplicable) {
+                // The page's address carries its access token.
+                response_headers.insert("referrer-policy", "no-referrer".parse().unwrap());
+            }
             if let Some(ref e_tag) = s3_object.meta.e_tag {
+                let e_tag = served_etag(e_tag, trigger.is_static_website && sandboxed);
                 if let Some(if_none_match) = headers.get(http::header::IF_NONE_MATCH) {
-                    if if_none_match == e_tag {
+                    if if_none_match == e_tag.as_str() {
                         return Ok::<_, Error>((
                             StatusCode::NOT_MODIFIED,
                             response_headers,
@@ -761,19 +1002,6 @@ async fn route_job(
                                 .unwrap_or("inline".parse().unwrap())
                         },
                     ),
-                );
-                // For single-file triggers, sandbox any HTML/SVG so it can't
-                // reach the viewer's session cookie. Allow-scripts/forms/etc.
-                // keep the opaque origin (cookies still blocked) while
-                // preserving JS for legitimate HTML payloads. Static-website
-                // triggers intentionally serve a live web app and cannot be
-                // sandboxed; restrict write access to those buckets at the
-                // workspace level.
-                response_headers.insert(
-                    "content-security-policy",
-                    "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads"
-                        .parse()
-                        .unwrap(),
                 );
             }
 
@@ -948,5 +1176,52 @@ async fn route_job(
         )
         .await
         .map_err(|e| e.into_response()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::static_website_access_location as location;
+
+    /// Each case resolves, against the requested URL, to `<route>/~T/<file>`.
+    #[test]
+    fn access_redirect_keeps_the_requested_file() {
+        assert_eq!(location("ws/site", None, "T", None), "./site/~T/");
+        // Decoded segments are written back escaped, so the target stays under the route.
+        assert_eq!(location("ws/site/\\\\evil.test", None, "T", None), "./%5C%5Cevil.test/~T/");
+        assert_eq!(
+            location("ws/site/a", Some("\\\\evil.test/x?y#z"), "T", None),
+            "../~T/%5C%5Cevil.test/x%3Fy%23z"
+        );
+        assert_eq!(location("ws/site/", None, "T", None), "~T/");
+        assert_eq!(location("ws/site/app", Some("app"), "T", None), "~T/app");
+        assert_eq!(
+            location("ws/site/a/b.html", Some("a/b.html"), "T", Some("x=1")),
+            "../~T/a/b.html?x=1"
+        );
+        assert_eq!(location("ws/site/a/", Some("a"), "T", None), "../~T/a/");
+        assert!(super::path_segments_survive_decoding("/api/r/ws/site/a/b%20c.html"));
+        for encoded in ["/api/r/ws/site/a%2Fb", "/api/r/ws/site/%5Cx", "/api/r/ws/site/%2E%2E/x"] {
+            assert!(!super::path_segments_survive_decoding(encoded), "{encoded}");
+        }
+        // Resolved by a browser against the URL it sent, the redirect stays under the route.
+        for (sent, raw, subpath) in [
+            ("site", "ws/site", None),
+            ("site/", "ws/site/", None),
+            ("site/a/b%20c.html", "ws/site/a/b c.html", Some("a/b c.html")),
+            ("site/%3F/x", "ws/site/?/x", Some("?/x")),
+            ("site/~old/a/", "ws/site/~old/a/", Some("~old/a")),
+        ] {
+            let base = url::Url::parse(&format!("https://h/api/r/ws/{sent}")).unwrap();
+            assert!(super::path_segments_survive_decoding(base.path()));
+            let target = base.join(&location(raw, subpath, "T", None)).unwrap();
+            assert!(target.path().starts_with("/api/r/ws/site/~T/"), "{sent} -> {target}");
+        }
+        // A stale token is replaced, not nested.
+        assert_eq!(location("ws/site/~old", Some("~old"), "T", None), "~T/");
+        assert_eq!(
+            location("ws/site/~old/a/b.html", Some("~old/a/b.html"), "T", None),
+            "../../~T/a/b.html"
+        );
     }
 }

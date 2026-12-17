@@ -19,7 +19,6 @@ import type {
 	ImageSource,
 	S3FileRef
 } from '$lib/components/sessions/previewRouter'
-import type { FlowAIChatHelpers } from './flow/core'
 import type AIChatInput from './AIChatInput.svelte'
 
 export type ChatSendRequestOptions = {
@@ -217,7 +216,6 @@ export interface ChatViewHost {
 	/** Opens an image in a preview panel beside the chat. Undefined where there is none, and
 	 * a message image then expands in place. */
 	openImage?: (source: ImageSource, label: string) => void
-	flowAiChatHelpers?: FlowAIChatHelpers
 }
 
 const CHAT_VIEW_HOST_CONTEXT_KEY = 'chatViewHost'

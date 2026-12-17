@@ -1751,7 +1751,6 @@ CHAT_CONSTANTS = {
     'datatable.md': 'DATATABLE_BASE',
     'workspace-settings.md': 'WORKSPACE_SETTINGS_BASE',
     'workflow-as-code.md': 'WORKFLOW_AS_CODE_BASE',
-    'flow-chat-special-modules.md': 'FLOW_CHAT_SPECIAL_MODULES',
     'display-results.md': 'DISPLAY_RESULTS_BASE',
     'display-catalog.gen.md': 'DISPLAY_CATALOG',
     'code-mode.md': 'CODE_MODE_BASE',

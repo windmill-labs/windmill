@@ -149,6 +149,11 @@ pub(crate) enum ParseOp {
     TsTranspile {
         code: String,
     },
+    /// An operation registered by another crate with [`crate::register_extension`].
+    Extension {
+        name: String,
+        input: String,
+    },
 }
 
 impl ParseOp {
@@ -193,6 +198,7 @@ impl ParseOp {
             ParseOp::RubyRequirements { .. } => "ruby_requirements",
             ParseOp::YamlToJson { .. } => "yaml_to_json",
             ParseOp::TsTranspile { .. } => "ts_transpile",
+            ParseOp::Extension { .. } => "extension",
         }
     }
 
@@ -232,6 +238,7 @@ impl ParseOp {
             | ParseOp::RubyRequirements { code }
             | ParseOp::YamlToJson { code, .. }
             | ParseOp::TsTranspile { code } => code.len(),
+            ParseOp::Extension { input, .. } => input.len(),
             ParseOp::SqlSdkAssets { sql, .. } => sql.len(),
             ParseOp::SqlIsSingleExpression { expr }
             | ParseOp::SqlIsSingleFunctionCall { expr }
@@ -479,6 +486,12 @@ pub(crate) fn execute(op: ParseOp) -> Result<ParseOutput, ErrorChain> {
             "TypeScript transpiling is not supported by this build (missing the `deno_core` \
              feature)"
         )),
+        Extension { name, input } => match crate::extension(&name) {
+            Some(run) => run(&input)
+                .map(ParseOutput::Text)
+                .map_err(anyhow::Error::msg),
+            None => Err(anyhow::anyhow!("no operation named {name:?} in this process")),
+        },
     };
     r.map_err(|e| error_chain(&e))
 }
