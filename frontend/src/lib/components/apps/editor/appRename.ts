@@ -38,28 +38,154 @@ const ID_LIST_KEYS = [
 	'onCloseRecomputeIds'
 ]
 
+const REGEX_AFTER_WORD = new Set([
+	'return',
+	'typeof',
+	'case',
+	'in',
+	'of',
+	'new',
+	'delete',
+	'void',
+	'throw',
+	'yield',
+	'await'
+])
+
+/** Index just past the quoted string starting at `i`. */
+function skipQuoted(code: string, i: number): number {
+	const q = code[i]
+	for (i++; i < code.length; i++) {
+		if (code[i] === '\\') i++
+		else if (code[i] === q || code[i] === '\n') return i + 1
+	}
+	return code.length
+}
+
+/** Index just past the `}` closing a brace opened before `i`, stepping over literals. */
+function closeBrace(code: string, i: number): number {
+	let depth = 1
+	while (i < code.length) {
+		const c = code[i]
+		if (c === "'" || c === '"') i = skipQuoted(code, i)
+		else if (c === '`') i = skipTemplateLiteral(code, i)
+		else {
+			if (c === '{') depth++
+			else if (c === '}' && --depth === 0) return i + 1
+			i++
+		}
+	}
+	return code.length
+}
+
+/** Index just past the template literal starting at `i`. */
+function skipTemplateLiteral(code: string, i: number): number {
+	for (i++; i < code.length; ) {
+		if (code[i] === '\\') i += 2
+		else if (code[i] === '`') return i + 1
+		else if (code[i] === '$' && code[i + 1] === '{') i = closeBrace(code, i + 2)
+		else i++
+	}
+	return code.length
+}
+
+/** Whether a `/` at `i` starts a regex literal rather than a division. */
+function startsRegex(code: string, i: number): boolean {
+	let j = i - 1
+	while (j >= 0 && /\s/.test(code[j])) j--
+	if (j < 0 || '(,=:[!&|?{};+-*%<>~^'.includes(code[j])) return true
+	const word = /[\w$]+$/.exec(code.slice(0, j + 1))?.[0]
+	return !!word && REGEX_AFTER_WORD.has(word)
+}
+
+/** Index just past the regex literal starting at `i`, flags included. */
+function skipRegex(code: string, i: number): number {
+	let inClass = false
+	for (i++; i < code.length && code[i] !== '\n'; i++) {
+		if (code[i] === '\\') i++
+		else if (code[i] === '[') inClass = true
+		else if (code[i] === ']') inClass = false
+		else if (code[i] === '/' && !inClass) {
+			i++
+			while (i < code.length && /[a-z]/.test(code[i])) i++
+			return i
+		}
+	}
+	return i
+}
+
 /**
- * Renames component `from` to `to` where JavaScript reads it: `from.x`, `from?.x`,
- * `from[...]`, and the ID argument of helpers like `setValue('from', ...)`. The lookbehind
- * keeps `data.from.x` and `xfrom.y` untouched; a local variable named like the component is
- * still renamed, which is why the user confirms every change before it applies.
+ * Renames component `from` to `to` where JavaScript reads it: `from.x`, `from?.x`, `from[...]`,
+ * a spread `...from.x`, and the ID argument of helpers like `setValue('from', ...)`. Strings,
+ * comments and regex literals are kept as written, since their text is data. A local variable
+ * named like the component is still renamed, which is why the user confirms every change.
  */
 export function renameIdInCode(code: string, from: string, to: string): string {
 	const id = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-	return code
-		.replace(new RegExp(`(?<![\\w$.])${id}(?=\\??\\.|\\[)`, 'g'), () => to)
-		.replace(
-			new RegExp(`(?<![\\w$.])(${ID_HELPERS.join('|')})(\\(\\s*)(['"\`])${id}\\3`, 'g'),
-			(_m, fn, open, q) => `${fn}${open}${q}${to}${q}`
-		)
+	const reference = new RegExp(`(?<![\\w$])(?<![^.]\\.|^\\.)${id}(?=\\??\\.|\\[)`, 'g')
+	const helperCall = new RegExp(`(?<![\\w$.])(?:${ID_HELPERS.join('|')})\\(\\s*$`)
+
+	let out = ''
+	let pending = ''
+	const flush = () => {
+		out += pending.replace(reference, () => to)
+		pending = ''
+	}
+	let i = 0
+	while (i < code.length) {
+		const c = code[i]
+		const next = code[i + 1]
+		let end: number | undefined
+		if (c === "'" || c === '"' || c === '`') {
+			end = c === '`' ? skipTemplateLiteral(code, i) : skipQuoted(code, i)
+			const literal = code.slice(i, end)
+			const helperArg = helperCall.test(pending)
+			flush()
+			if (helperArg && literal === c + from + c) out += c + to + c
+			else if (c === '`' && literal.endsWith('`') && literal.length > 1)
+				out += '`' + renameIdInTemplate(literal.slice(1, -1), from, to) + '`'
+			else out += literal
+			i = end
+			continue
+		}
+		if (c === '/' && next === '/') end = code.indexOf('\n', i)
+		else if (c === '/' && next === '*') {
+			const close = code.indexOf('*/', i + 2)
+			end = close < 0 ? code.length : close + 2
+		} else if (c === '/' && startsRegex(code, i)) end = skipRegex(code, i)
+		if (end !== undefined) {
+			if (end <= i) end = code.length
+			flush()
+			out += code.slice(i, end)
+			i = end
+			continue
+		}
+		pending += c
+		i++
+	}
+	flush()
+	return out
 }
 
 /** Template text is literal outside `${...}`, so only the placeholders are rewritten. */
 export function renameIdInTemplate(template: string, from: string, to: string): string {
-	return template.replace(
-		/\$\{([^}]*)\}/g,
-		(_m, inner) => '${' + renameIdInCode(inner, from, to) + '}'
-	)
+	let out = ''
+	let i = 0
+	while (i < template.length) {
+		if (template[i] === '\\') {
+			out += template.slice(i, i + 2)
+			i += 2
+		} else if (template[i] === '$' && template[i + 1] === '{') {
+			const end = closeBrace(template, i + 2)
+			if (template[end - 1] !== '}') return out + template.slice(i)
+			out += '${' + renameIdInCode(template.slice(i + 2, end - 1), from, to) + '}'
+			i = end
+		} else {
+			out += template[i]
+			i++
+		}
+	}
+	return out
 }
 
 function subcomponentRenames(app: App, oldId: string, newId: string): [string, string][] {

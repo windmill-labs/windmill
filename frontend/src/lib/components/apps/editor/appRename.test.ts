@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { planAppComponentRename, renameAppComponent, renameIdInCode } from './appRename'
+import {
+	planAppComponentRename,
+	renameAppComponent,
+	renameIdInCode,
+	renameIdInTemplate
+} from './appRename'
 import type { App } from '../types'
 
 function item(id: string, data: Record<string, any>) {
@@ -51,9 +56,58 @@ function makeApp(): App {
 
 describe('app component rename', () => {
 	it('rewrites identifier references only', () => {
-		expect(renameIdInCode("a.x + a?.y + a['z'] + ba.x + o.a.x + setValue('a', 1)", 'a', 'n')).toBe(
-			"n.x + n?.y + n['z'] + ba.x + o.a.x + setValue('n', 1)"
+		expect(
+			renameIdInCode(
+				"a.x + a?.y + a['z'] + ba.x + o.a.x + o?.a.x + [...a.x] + setValue('a', 1)",
+				'a',
+				'n'
+			)
+		).toBe("n.x + n?.y + n['z'] + ba.x + o.a.x + o?.a.x + [...n.x] + setValue('n', 1)")
+	})
+
+	it('keeps strings, comments and regex literals as written', () => {
+		const code =
+			"a.x.replaceAll('a.', '') + fetch(\"https://a.b.com\") // a.x\n" +
+			'/* a.x */ a.x.match(/a.b/) + `a.x ${a.y + `${a.z}`}` + setValue(`a`) + 6 / a.x / 2'
+		expect(renameIdInCode(code, 'a', 'n')).toBe(
+			"n.x.replaceAll('a.', '') + fetch(\"https://a.b.com\") // a.x\n" +
+				'/* a.x */ n.x.match(/a.b/) + `a.x ${n.y + `${n.z}`}` + setValue(`n`) + 6 / n.x / 2'
 		)
+	})
+
+	it('rewrites template placeholders only, including ones holding braces', () => {
+		expect(renameIdInTemplate('a.b@x.com ${ {k: 1}.k + a.x } ${a.y', 'a', 'n')).toBe(
+			'a.b@x.com ${ {k: 1}.k + n.x } ${a.y'
+		)
+	})
+
+	it('renames subcomponents, their subgrids and the references to them', () => {
+		const app = {
+			grid: [
+				item('t', {
+					type: 'tablecomponent',
+					configuration: {},
+					actionButtons: [{ id: 't_0', type: 'buttoncomponent', configuration: {} }]
+				}),
+				item('x', {
+					type: 'textcomponent',
+					configuration: {},
+					componentInput: {
+						type: 'evalv2',
+						expr: 't_0.loading',
+						connections: [{ componentId: 't_0', id: 'loading' }]
+					}
+				})
+			],
+			subgrids: { 't-0': [] },
+			hiddenInlineScripts: []
+		} as unknown as App
+		renameAppComponent(app, 't', 'u')
+		const [t, x] = app.grid.map((g) => g.data as any)
+		expect(t.actionButtons[0].id).toBe('u_0')
+		expect(x.componentInput.expr).toBe('u_0.loading')
+		expect(x.componentInput.connections).toEqual([{ componentId: 'u_0', id: 'loading' }])
+		expect(Object.keys(app.subgrids ?? {})).toEqual(['u-0'])
 	})
 
 	it('plans without mutating, then applies the same changes', () => {
