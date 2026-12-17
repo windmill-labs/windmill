@@ -34,6 +34,12 @@ describe('computeFlowGraphDiff', () => {
 			computeFlowGraphDiff(before, { ...before, schema: { properties: { input: {} } } }).hasChanges
 		).toBe(true)
 	})
+
+	it('detects a change in the order of the same top-level steps', () => {
+		const original = { ...before, value: createFlow([a, b]) }
+		const reordered = { ...before, value: createFlow([b, a]) }
+		expect(computeFlowGraphDiff(original, reordered).hasChanges).toBe(true)
+	})
 })
 
 describe('buildFlowTimeline', () => {

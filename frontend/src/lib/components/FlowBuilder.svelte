@@ -1507,12 +1507,14 @@
 	)
 
 	function currentFlowDiff(): Value {
+		const deployed = deployedItem.current
 		return {
 			...flowStore.val,
 			path: $pathStore,
 			draft_path: undefined,
 			draft_triggers: triggersState.getDraftTriggersSnapshot(),
-			ws_error_handler_muted: deployedItem.current?.ws_error_handler_muted
+			extra_perms: deployed?.extra_perms,
+			ws_error_handler_muted: deployed?.ws_error_handler_muted
 		}
 	}
 
