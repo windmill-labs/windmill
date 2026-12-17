@@ -572,6 +572,7 @@ async fn introspect_token(
             Some(mut opt_job_authed) => async {
                 check_route_layer(
                     &db,
+                    &token,
                     &mut opt_job_authed,
                     route_workspace.as_deref(),
                     &path,

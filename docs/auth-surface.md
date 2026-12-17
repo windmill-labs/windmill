@@ -123,6 +123,21 @@ Symbols, not line numbers, are cited: they drift less.
   route verdict is `check_route_layer` (`windmill-api-auth/src/auth.rs`), the function the auth
   extractor runs, plus the runnable scope of the run-by-path endpoints (`run_by_path_scope`); a
   handler that checks a scope of its own and is missing there gets an over-reported "allowed".
+- **Instance rights come from the account, never from `is_admin`.** `is_instance_admin` and
+  `require_instance_admin` (`windmill-api-auth/src/lib.rs`) are superadmin checks by email, as
+  `require_super_admin` is; `ApiAuthed::is_admin` is a claim about a workspace. Both JWT arms
+  (`jwt_` in `auth.rs`, `jwt_ext_` in `ee.rs`) therefore clear `is_admin` on a route that names no
+  workspace, and a JWT whose claims name workspaces (every one the server signs, and an external
+  one with `workspace_id`/`workspace_ids`) is held there to
+  `check_workspace_bound_token_for_global_route` (`scopes.rs`): the job-token list plus
+  `workspaces/users` and `workers/list`, which the session and MCP tools read, and `DELETE
+  workspaces/delete/{id}` for a workspace the token names (`delete_fork`). `jwt_workspace_binding`
+  (`auth.rs`) reads the binding by stripping prefixes exactly as the auth arms do, repeats
+  included, and holds a payload it cannot read as bound: a mismatch would let a token past the
+  list. A workspace-bound
+  `token` row resolves on no global route at all. `route_classes_tests.rs`
+  (`no_route_without_a_workspace_reads_the_admin_claim`) reads every router mounted outside
+  `/w/{workspace}` and fails when a handler reads the claim.
 - **`max_token_expiration_days`** caps `POST /users/tokens/create` and `tokens/impersonate`, by
   shortening the stored expiration (`cap_token_expiration`), never by refusing: `wmill user
   create-token` and the editor's language-server token pick a lifetime without reading the

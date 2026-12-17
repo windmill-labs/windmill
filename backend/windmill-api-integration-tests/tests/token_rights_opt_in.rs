@@ -54,7 +54,8 @@ async fn test_token_rights_are_opt_in(db: Pool<Postgres>) -> anyhow::Result<()> 
     assert_eq!(status(admin_route, &regained).await?.status(), 403);
     assert_eq!(status(superadmin_route, &regained).await?.status(), 401);
 
-    // A JWT minted from such a token (the AI session tools mint one per call) keeps the caps.
+    // A JWT minted from such a token (the AI session tools mint one per call) is bound to its
+    // workspace, so it reaches neither a superadmin route nor `tokens/create`.
     let caller_jwt = create_jwt_token_withholding(
         Authed {
             email: "test@windmill.dev".to_string(),
@@ -77,13 +78,9 @@ async fn test_token_rights_are_opt_in(db: Pool<Postgres>) -> anyhow::Result<()> 
         (true, true),
     )
     .await?;
-    assert_eq!(status(superadmin_route, &caller_jwt).await?.status(), 401);
-    let from_jwt = mint(&caller_jwt, json!({ "admin": true, "super_admin": true }))
-        .await?
-        .text()
-        .await?;
-    assert_eq!(status(admin_route, &from_jwt).await?.status(), 403);
-    assert_eq!(status(superadmin_route, &from_jwt).await?.status(), 401);
+    assert_eq!(status(superadmin_route, &caller_jwt).await?.status(), 403);
+    let from_jwt = mint(&caller_jwt, json!({ "admin": true, "super_admin": true })).await?;
+    assert_eq!(from_jwt.status(), 403);
 
     assert_eq!(
         status("/users/refresh_token", &plain).await?.status(),
