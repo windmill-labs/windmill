@@ -287,8 +287,8 @@ pub struct AppWithLastVersion {
     #[sqlx(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<serde_json::Value>,
-    /// The app existed when new apps started running isolated, so its deployer may turn
-    /// isolation on and off.
+    /// The app was not isolated when new apps started running isolated, so its deployer may
+    /// turn isolation on and off.
     /// Read by `get_app` and `get_app_lite` only; elsewhere it reads as `false`.
     #[sqlx(default)]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3370,8 +3370,8 @@ pub(crate) enum BuilderAppWrite {
 }
 
 /// Holds an app to sandbox isolation unless it is marked `app.sandbox_optional`: set by the
-/// migrations on every app that existed when new apps started running isolated, kept by fork,
-/// restore and rename, and dropped when an update converts the app to a kind it never had.
+/// migration on every app that was not sandboxed then, kept by fork, restore and rename, and
+/// dropped when an update converts the app to a kind it never had.
 /// `sandbox_optional` is read from the stored row, never from the request.
 fn require_isolation_unless_optional(
     path: &str,

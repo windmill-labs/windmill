@@ -326,17 +326,22 @@ async fn restore_app(tx: &mut sqlx::PgConnection, item: &TrashItemWithData) -> R
         .ok_or_else(|| Error::internal_err("Invalid trash data for app"))?;
 
     // A row trashed before `app.sandbox_optional` existed carries no such key: it is restored
-    // as the migrations left live rows, rather than failing NOT NULL. The app predates the
-    // rule, so it is marked optional, and one that was not sandboxed states `sandbox: false`.
+    // as the migration left live rows, rather than failing NOT NULL. An app that was not
+    // sandboxed is marked optional and states `sandbox: false`; a sandboxed one stays held.
     let mut row = row.clone();
     if let Some(obj) = row.as_object_mut() {
         if !obj.contains_key("sandbox_optional") {
-            if let Some(policy) = obj.get_mut("policy").and_then(|p| p.as_object_mut()) {
-                if policy.get("sandbox") != Some(&serde_json::Value::Bool(true)) {
-                    policy.insert("sandbox".into(), serde_json::Value::Bool(false));
-                }
+            let policy = obj.get_mut("policy").and_then(|p| p.as_object_mut());
+            let sandboxed = policy
+                .as_ref()
+                .is_some_and(|p| p.get("sandbox") == Some(&serde_json::Value::Bool(true)));
+            if let (false, Some(policy)) = (sandboxed, policy) {
+                policy.insert("sandbox".into(), serde_json::Value::Bool(false));
             }
-            obj.insert("sandbox_optional".into(), serde_json::Value::Bool(true));
+            obj.insert(
+                "sandbox_optional".into(),
+                serde_json::Value::Bool(!sandboxed),
+            );
         }
     }
 

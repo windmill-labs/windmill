@@ -534,7 +534,7 @@ export async function deployItem(
           on_behalf_of_email: onBehalfOf,
         },
       };
-      // Only an app that existed when new apps started running isolated may run without it
+      // Only an app that was not isolated when new apps started running isolated may run without it
       // (`sandbox_optional`). A new app in the target, or one the target holds isolated, is
       // deployed isolated, which the server would otherwise refuse, and the deploy says so.
       if (app.policy.sandbox === false) {

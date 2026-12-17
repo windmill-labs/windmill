@@ -105,7 +105,7 @@
 		}
 	})
 
-	// Only an app that existed when new apps started running isolated may turn it off; the server
+	// Only an app that was not isolated when new apps started running isolated may turn it off; the server
 	// holds every other one to it.
 	const sandboxLoading = $derived(!!deployedPath && !deployedApp)
 	const sandboxLocked = $derived(
@@ -259,7 +259,7 @@
 						<SettingToggle
 							setting="sandbox"
 							label="Sandbox isolation"
-							tooltip="Controls what the app's browser-side code can reach in each viewer's browser, separately from who its runnables run as. A sandboxed app gets a narrowly scoped token on every surface, public URL and in-workspace. New apps always run isolated. An app that existed before that may turn it off if it needs IndexedDB, third-party sign-in or OAuth redirects. Viewers who are not members of this workspace (public link, guests, other workspaces) always get the isolated render, whatever this setting says."
+							tooltip="Controls what the app's browser-side code can reach in each viewer's browser, separately from who its runnables run as. A sandboxed app gets a narrowly scoped token on every surface, public URL and in-workspace. New apps always run isolated. An app that was not isolated before that may turn it off if it needs IndexedDB, third-party sign-in or OAuth redirects. Viewers who are not members of this workspace (public link, guests, other workspaces) always get the isolated render, whatever this setting says."
 							checked={sandboxLocked || policy.sandbox !== false}
 							disabled={sandboxLocked || sandboxLoading}
 							hint={sandboxLocked || (!sandboxLoading && policy.sandbox === false)
