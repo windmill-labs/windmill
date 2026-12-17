@@ -317,28 +317,45 @@ impl Host {
             // together. Each answer is `{"v": value}`, `{"e": error}`, or `{"r": 1}` past half
             // the frame limit, which the expression then asks for alone, so that every result
             // keeps the room it has when read alone.
+            // Fetched a few at a time and no further than the budget, so that what the caller
+            // holds is bounded by the budget whatever list it is given; an id asked for twice
+            // is answered once.
             Host::Client { client, by_id } if kind == "results" => {
+                use futures::StreamExt;
                 let ids: Vec<String> = serde_json::from_str(&arg).unwrap_or_default();
-                let answers = futures::future::join_all(
-                    ids.iter().map(|id| host_answer(client, by_id.as_ref(), "result", id)),
-                )
-                .await;
+                let mut unique: Vec<&str> = Vec::new();
+                for id in &ids {
+                    if !unique.contains(&id.as_str()) {
+                        unique.push(id);
+                    }
+                }
                 let budget = windmill_parse_helper::limits().max_expression_bytes / 2;
                 let mut used = 0;
+                let mut items: HashMap<&str, String> = HashMap::new();
+                let mut fetches = futures::stream::iter(unique.into_iter().map(|id| async move {
+                    (id, host_answer(client, by_id.as_ref(), "result", id).await)
+                }))
+                .buffered(RESULTS_FETCHED_AT_ONCE);
+                while let Some((id, answer)) = fetches.next().await {
+                    let item = if let Some(e) = answer.strip_prefix(HOST_ERR_PREFIX) {
+                        serde_json::json!({ "e": e }).to_string()
+                    } else if used > 0 && used + answer.len() > budget {
+                        break;
+                    } else {
+                        used += answer.len();
+                        format!(r#"{{"v":{answer}}}"#)
+                    };
+                    items.insert(id, item);
+                }
+                drop(fetches);
                 let mut out = String::from("[");
-                for (i, answer) in answers.iter().enumerate() {
+                for (i, id) in ids.iter().enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
-                    if let Some(e) = answer.strip_prefix(HOST_ERR_PREFIX) {
-                        out.push_str(&serde_json::json!({ "e": e }).to_string());
-                    } else if used > 0 && used + answer.len() > budget {
-                        out.push_str(r#"{"r":1}"#);
-                    } else {
-                        used += answer.len();
-                        out.push_str(r#"{"v":"#);
-                        out.push_str(answer);
-                        out.push('}');
+                    match items.remove(id.as_str()) {
+                        Some(item) => out.push_str(&item),
+                        None => out.push_str(r#"{"r":1}"#),
                     }
                 }
                 out.push(']');
@@ -349,6 +366,10 @@ impl Host {
         }
     }
 }
+
+/// Step results of one `results` host call fetched concurrently.
+#[cfg(feature = "quickjs")]
+const RESULTS_FETCHED_AT_ONCE: usize = 8;
 
 #[cfg(feature = "quickjs")]
 const HOST_ERR_PREFIX: &str = "\x00__WINDMILL_ERR__\x00";

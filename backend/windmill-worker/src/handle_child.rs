@@ -814,6 +814,8 @@ async fn record_wac_steps(conn: &Connection, job_id: &Uuid, steps: &[String]) {
     if steps.is_empty() {
         return;
     }
+    // Written at the next log flush, after which a step may already be recorded as completed:
+    // an entry already there is kept, the marker only adding steps not yet recorded.
     let mut timeline = serde_json::Map::new();
     for step in steps {
         match serde_json::from_str::<StepMarker>(step) {
@@ -840,7 +842,7 @@ async fn record_wac_steps(conn: &Connection, job_id: &Uuid, steps: &[String]) {
                  VALUES ($1, $2::jsonb)
                  ON CONFLICT (id) DO UPDATE SET
                  workflow_as_code_status =
-                     COALESCE(v2_job_status.workflow_as_code_status, '{}'::jsonb) || $2::jsonb",
+                     $2::jsonb || COALESCE(v2_job_status.workflow_as_code_status, '{}'::jsonb)",
             )
             .bind(job_id)
             .bind(serde_json::Value::Object(timeline))
