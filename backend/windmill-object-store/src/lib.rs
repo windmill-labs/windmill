@@ -503,25 +503,13 @@ pub fn render_endpoint(
     path_style: Option<bool>,
     bucket: String,
 ) -> String {
-    let url_with_prefix =
-        if raw_endpoint.starts_with("http://") || raw_endpoint.starts_with("https://") {
-            raw_endpoint.clone()
-        } else {
-            let scheme = if use_ssl { "https" } else { "http" };
-            format!(
-                "{}://{}",
-                scheme,
-                if path_style.unwrap_or(true) {
-                    raw_endpoint
-                } else {
-                    format!("{}.{}", bucket, raw_endpoint)
-                }
-            )
-        };
-    if port.is_some() {
-        format!("{}:{}", url_with_prefix, port.unwrap())
+    let parsed = windmill_types::s3::parse_endpoint(&raw_endpoint, use_ssl, port);
+    let scheme = if parsed.use_ssl { "https" } else { "http" };
+    // An endpoint written with a scheme is taken as the full base URL, bucket host included.
+    if parsed.had_scheme || path_style.unwrap_or(true) {
+        format!("{}://{}", scheme, parsed.authority)
     } else {
-        url_with_prefix
+        format!("{}://{}.{}", scheme, bucket, parsed.authority)
     }
 }
 
@@ -681,7 +669,7 @@ async fn build_s3_client_with(
         }));
     }
 
-    if !s3_resource.use_ssl {
+    if !s3_resource_ref.endpoint_authority().1 {
         store_builder = store_builder.with_allow_http(true)
     }
     if let Some(connector) = connector {
@@ -1552,14 +1540,9 @@ pub fn duckdb_connection_settings_internal(
         duckdb_settings.push_str("SET s3_url_style='path';\n");
     }
     duckdb_settings.push_str(format!("SET s3_region='{}';\n", s3_resource.region).as_str());
-    duckdb_settings.push_str(
-        format!(
-            "SET s3_endpoint='{}';\n",
-            s3_resource.endpoint_with_region_fallback(None)
-        )
-        .as_str(),
-    );
-    if !s3_resource.use_ssl {
+    let (endpoint, use_ssl) = s3_resource.endpoint_authority();
+    duckdb_settings.push_str(format!("SET s3_endpoint='{}';\n", endpoint).as_str());
+    if !use_ssl {
         duckdb_settings.push_str("SET s3_use_ssl=0;\n");
     }
     if let Some(access_key_id) = s3_resource.access_key {
@@ -2128,6 +2111,19 @@ mod tests {
         assert_eq!(result, "https://custom.endpoint.com");
     }
 
+    #[test]
+    fn test_render_endpoint_scheme_with_port_and_trailing_slash() {
+        let r = |ep: &str, port| render_endpoint(ep.to_string(), true, port, None, "b".into());
+        assert_eq!(r("http://minio:9000", Some(9000)), "http://minio:9000");
+        assert_eq!(r("http://minio/", Some(9000)), "http://minio:9000");
+        assert_eq!(r("HTTP://minio:9000/", None), "http://minio:9000");
+        assert_eq!(r("minio:9000", Some(9000)), "https://minio:9000");
+        assert_eq!(
+            r("http://azurite/devstoreaccount1/", Some(10000)),
+            "http://azurite:10000/devstoreaccount1"
+        );
+    }
+
     // --- lfs_to_object_store_resource tests ---
 
     #[test]
@@ -2268,6 +2264,27 @@ mod tests {
         assert!(!result
             .connection_settings_str
             .contains("SET s3_url_style='path'"));
+    }
+
+    #[test]
+    fn test_duckdb_connection_settings_s3_endpoint_with_scheme() {
+        let s3 = S3Resource {
+            bucket: "bucket".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint: "http://minio:9000/".to_string(),
+            use_ssl: true,
+            access_key: None,
+            secret_key: None,
+            path_style: Some(true),
+            token: None,
+            expiration: None,
+            port: None,
+        };
+        let result = duckdb_connection_settings_internal(s3).unwrap();
+        assert!(result
+            .connection_settings_str
+            .contains("SET s3_endpoint='minio:9000';"));
+        assert!(result.connection_settings_str.contains("SET s3_use_ssl=0"));
     }
 
     #[test]
