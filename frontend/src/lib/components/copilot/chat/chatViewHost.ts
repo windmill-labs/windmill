@@ -1,5 +1,5 @@
 import { getContext, setContext } from 'svelte'
-import type { AIMode, AIAutonomyMode } from './AIChatManager.svelte'
+import type { AIAutonomyMode } from './AIChatManager.svelte'
 import type { AIWorkMode } from './workMode'
 import type { ReasoningProviderModel } from '../reasoningRegistry'
 import type { CopilotInfo } from '$lib/aiStore'
@@ -43,7 +43,7 @@ export type ChatSendRequestOptions = {
  * Each affordance is gated by the field that answers for it — attachments by
  * `supportsMessageAttachments`, the model button by `supportsModelSettings`, and so on —
  * so a host turns on exactly what it can serve, and a new one is a matter of answering
- * these fields rather than of being a copilot. `mode` is the exception, still read
+ * these fields rather than of being a copilot. `isCopilot` is the exception, still read
  * directly for chrome that only the copilot has.
  */
 export interface ChatViewHost {
@@ -145,7 +145,7 @@ export interface ChatViewHost {
 
 	// Copilot-only surfaces. Left undefined/false by hosts that have no LLM loop
 	// of their own; the chrome they drive hides itself.
-	mode?: AIMode
+	isCopilot?: boolean
 	isSessionChat: boolean
 	/** Someone else's transcript, replayed for a reader who did not write it: markup that
 	 * would execute or render beyond plain text (mermaid diagrams) stays off. */
@@ -203,8 +203,6 @@ export interface ChatViewHost {
 	readonly workModesAvailable: boolean
 	workMode: AIWorkMode
 	setWorkMode: (mode: AIWorkMode) => void
-	readonly autoAcceptEditsActive: boolean
-	readonly autoAcceptEditsAvailable: boolean
 	readonly autoAcceptToolConfirmationsAvailable: boolean
 	readonly planModeAvailable: boolean
 	attachedFiles: AttachedFilesStore

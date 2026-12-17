@@ -1,8 +1,6 @@
 <script lang="ts">
 	import AIChatDisplay from './AIChatDisplay.svelte'
-	import { untrack } from 'svelte'
 	import { aiUserDisabled, userStore, workspaceStore } from '$lib/stores'
-	import { AIMode } from './AIChatManager.svelte'
 	import { getAiChatManager } from './aiChatManagerContext'
 
 	const aiChatManager = getAiChatManager()
@@ -11,7 +9,6 @@
 
 	let {
 		hideHeader = false,
-		hideModeSelector = false,
 		forceDisabled = false,
 		forceDisabledMessage = '',
 		wideLayout = false,
@@ -29,7 +26,6 @@
 		placeholder = undefined
 	}: {
 		hideHeader?: boolean
-		hideModeSelector?: boolean
 		// External "you can't type here" override. Used by sessions when
 		// the session's committed workspace was deleted/archived so the
 		// chat is effectively read-only until the user moves or discards
@@ -52,7 +48,7 @@
 		onDraftChange?: (text: string) => void
 		initialAttachments?: import('./messageDraft.svelte').DraftAttachments
 		onAttachmentsChange?: (attachments: import('./messageDraft.svelte').DraftAttachments) => void
-		/** Composer placeholder for the first message. Falls back to the per-AI-mode wording. */
+		/** Composer placeholder for the first message. */
 		placeholder?: string
 	} = $props()
 
@@ -91,15 +87,6 @@
 						: ''
 	)
 
-	export async function sendRequest(
-		options: {
-			instructions?: string
-			mode?: AIMode
-		} = {}
-	) {
-		aiChatManager.sendRequest(options)
-	}
-
 	export function focusInput(selection?: ComposerSelection) {
 		aiChatDisplay?.focusInput(selection)
 	}
@@ -131,10 +118,6 @@
 		aiChatManager.listenForContextChange($workspaceStore)
 	})
 
-	$effect(() => {
-		aiChatManager.updateMode(untrack(() => aiChatManager.mode))
-	})
-
 	// A chat kept mounted while hidden (the sessions page's, on every other page) must leave
 	// the browser its Cmd+L.
 	const hostActive = overlayHostActive()
@@ -153,7 +136,6 @@
 <AIChatDisplay
 	bind:this={aiChatDisplay}
 	pastChats={historyManager.getPastChats()}
-	availableContext={[]}
 	bind:selectedContext={
 		() => aiChatManager.contextManager.getSelectedContext(),
 		(sc) => aiChatManager.contextManager.setSelectedContext(sc)
@@ -170,10 +152,7 @@
 								reasoningDurationMs: aiChatManager.currentReasoningDurationMs
 							}
 						: {}),
-					streaming: true,
-					contextElements: aiChatManager.contextManager
-						.getSelectedContext()
-						.filter((c) => c.type === 'code')
+					streaming: true
 				}
 			]
 		: aiChatManager.displayMessages}
@@ -187,7 +166,6 @@
 	{disabled}
 	{disabledMessage}
 	{hideHeader}
-	{hideModeSelector}
 	{wideLayout}
 	{stickyUserMessage}
 	{emptyHint}

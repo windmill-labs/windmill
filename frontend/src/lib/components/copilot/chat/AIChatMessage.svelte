@@ -41,7 +41,6 @@
 	}
 
 	interface Props {
-		availableContext: ContextElement[]
 		message: DisplayMessage
 		messageIndex: number
 		editingMessageIndex: number | null
@@ -54,7 +53,6 @@
 	let {
 		message,
 		messageIndex,
-		availableContext,
 		editingMessageIndex = $bindable(null),
 		isLast = false,
 		showAnswerActions = true,
@@ -128,7 +126,6 @@
 		{#if message.role === 'user' && editingMessageIndex === messageIndex}
 			<div class="px-2 max-w-lg">
 				<AIChatInput
-					{availableContext}
 					bind:selectedContext={editContext}
 					initialInstructions={message.content}
 					initialPastes={message.pastes}

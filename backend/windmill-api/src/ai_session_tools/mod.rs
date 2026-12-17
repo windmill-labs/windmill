@@ -1,4 +1,4 @@
-//! The AI session's GLOBAL toolset, run on the server for both of its callers: the
+//! The AI session's toolset, run on the server for both of its callers: the
 //! in-app chat (`POST /w/{workspace}/ai_session_tools/{name}`) and the Windmill MCP
 //! server (`/api/mcp`, tokens with `mcp:all`).
 //!
