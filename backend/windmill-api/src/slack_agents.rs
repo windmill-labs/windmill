@@ -217,7 +217,9 @@ pub async fn verify_slack_request(
                     other_app.push(w.workspace_id);
                     continue;
                 }
-                (own, true)
+                // An own app whose secret is also the instance's may be the instance's app: it
+                // yields to the connections Slack named the sending app for.
+                (own, app_matches || instance_verified != Some(true))
             }
             // Connected before kinds were recorded: reached on its team, through the secret it
             // was checked with then, until confirmed or until its time to be runs out.
@@ -1480,6 +1482,33 @@ mod tests {
         );
         assert_eq!(super::seen_app_bot("T2", Some("AONE"), event), None);
         assert_eq!(super::seen_app_bot("T1", Some("AONE"), "command=%2Fwindmill"), None);
+
+        // A workspace app whose secret is also the instance's may be the instance's app: a
+        // request that secret signs goes to the connection Slack named the sending app for.
+        sqlx::raw_sql(
+            "INSERT INTO workspace (id, name, owner) VALUES ('w-shared', 'w-shared', 'o');
+             INSERT INTO workspace_settings (workspace_id, slack_team_id, slack_connection_kind,
+                 slack_oauth_client_id, slack_signing_secret)
+             VALUES ('w-shared', 'T1', 'own', 'client', 'shared')",
+        )
+        .execute(&db)
+        .await?;
+        let previous = crate::OAUTH_CLIENTS.load_full();
+        crate::OAUTH_CLIENTS.store(std::sync::Arc::new(windmill_oauth::AllClients {
+            logins: Default::default(),
+            connects: Default::default(),
+            slack: None,
+            slack_signing_secret: Some("shared".into()),
+        }));
+        let sig = {
+            use hmac::Mac;
+            let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(b"shared").unwrap();
+            mac.update(format!("v0:{ts}:body").as_bytes());
+            format!("v0={}", hex::encode(mac.finalize().into_bytes()))
+        };
+        let shared = super::verify_slack_request(&db, "T1", Some("AONE"), &sig, &ts, "body").await;
+        crate::OAUTH_CLIENTS.store(previous);
+        assert_eq!(shared?.reachable, vec!["w-one".to_string()]);
         Ok(())
     }
 }
