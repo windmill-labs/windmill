@@ -707,12 +707,16 @@ async fn eval_in_helper(
 ) -> anyhow::Result<Box<RawValue>> {
     let input = serde_json::to_string(&(request, limit.as_millis() as u64))?;
     let handle = tokio::runtime::Handle::current();
-    // A lookup is not interrupted when the helper is stopped, so it ends at the deadline itself.
-    let deadline = tokio::time::Instant::now() + limit;
+    // A lookup is not interrupted when the helper is stopped, so it ends at a deadline itself:
+    // counted from the first one, when the expression is running, not waiting for a helper.
+    let mut deadline = None;
     let answer = tokio::task::spawn_blocking(move || {
         let mut answer_host = |kind: &str, arg: &str| match &host {
             Some(h) => handle
-                .block_on(tokio::time::timeout_at(deadline, h.call(kind, arg.to_string())))
+                .block_on(tokio::time::timeout_at(
+                    *deadline.get_or_insert_with(|| tokio::time::Instant::now() + limit),
+                    h.call(kind, arg.to_string()),
+                ))
                 .unwrap_or_else(|_| {
                     format!("{HOST_ERR_PREFIX}{kind} took longer than the expression's time limit")
                 }),
@@ -1185,7 +1189,7 @@ fn setup_results_proxy<'js>(
                 const ids = [...batch.keys()];
                 let answers;
                 try {
-                    answers = JSON.parse(await __fetchResults(JSON.stringify(ids.map(String))));
+                    answers = __throwOrParse(await __fetchResults(JSON.stringify(ids.map(String))));
                 } catch (e) {
                     for (const entry of batch.values()) entry.rej(e);
                     return;
