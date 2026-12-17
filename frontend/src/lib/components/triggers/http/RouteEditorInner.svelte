@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button } from '$lib/components/common'
+	import { Alert, Button } from '$lib/components/common'
 	import {
 		clearPageDrawerAnchor,
 		setPageDrawerAnchor
@@ -13,13 +13,15 @@
 	import {
 		HttpTriggerService,
 		SettingService,
+		WorkspaceService,
 		type AuthenticationMethod,
+		type LargeFileStorage,
 		type HttpTrigger,
 		type NewHttpTrigger,
 		type Retry,
 		type TriggerMode
 	} from '$lib/gen'
-	import { usedTriggerKinds } from '$lib/stores'
+	import { usedTriggerKinds, userWorkspaces } from '$lib/stores'
 	import { capitalize, emptyString, generateRandomString, sendUserToast } from '$lib/utils'
 	import { useEditRights } from '$lib/operatorWriteRights'
 	import Section from '$lib/components/Section.svelte'
@@ -42,6 +44,8 @@
 	import {
 		HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING,
 		HUB_SCRIPT_ID,
+		nonAdminFolderWriteAccess,
+		STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING,
 		allowedOriginsError,
 		isOriginRestricted,
 		parseAllowedOriginsSetting,
@@ -147,6 +151,37 @@
 		}
 	}
 	loadInstanceDefaultOrigins()
+	// Workspace storage settings, and so who may write to a folder, are readable by admins only.
+	const isWorkspaceAdmin = $derived(!!actingUser?.is_admin || !!actingUser?.is_super_admin)
+	let instanceServesWebsitesOnOrigin = $state<boolean | undefined>(undefined)
+	SettingService.getGlobal({ key: STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING })
+		.then((v) => (instanceServesWebsitesOnOrigin = v === true))
+		.catch(() => (instanceServesWebsitesOnOrigin = undefined))
+	// The server keeps a fork's static websites sandboxed whatever the instance setting says.
+	const inFork = $derived(!!$userWorkspaces.find((w) => w.id === wsId)?.parent_workspace_id)
+	const websitesOnInstanceOrigin = $derived(
+		inFork ? false : instanceServesWebsitesOnOrigin
+	)
+	let workspaceStorage = $state<LargeFileStorage | undefined>(undefined)
+	let workspaceStorageLoadedFor: string | undefined = undefined
+	$effect(() => {
+		if (!is_static_website || !isWorkspaceAdmin || !wsId) return
+		if (workspaceStorageLoadedFor === wsId) return
+		const ws = wsId
+		workspaceStorageLoadedFor = ws
+		WorkspaceService.getSettings({ workspace: ws })
+			.then((settings) => (workspaceStorage = settings.large_file_storage ?? undefined))
+			.catch(() => (workspaceStorage = undefined))
+	})
+	const folderWriteAccess = $derived(
+		is_static_website && isWorkspaceAdmin && workspaceStorage && static_asset_config?.s3
+			? nonAdminFolderWriteAccess(
+					workspaceStorage,
+					static_asset_config.storage,
+					static_asset_config.s3
+				)
+			: undefined
+	)
 	let drawerLoading = $state(true)
 	let showLoader = $state(false)
 	let authentication_resource_path = $state('')
@@ -695,6 +730,35 @@
 										its files will be served under the path above. Use this full path as the base URL
 										of your website to ensure relative imports work correctly.
 									</p>
+									{#if websitesOnInstanceOrigin === false}
+										<Alert type="info" size="xs" title="Served in a sandbox">
+											This website is served in a sandbox: its pages load and run their
+											scripts, but cannot use cookies, local storage or the visitor's Windmill
+											session.
+											{#if inFork}
+												Static websites in a fork are always served this way.
+											{:else}
+												A superadmin can change this in the instance settings.
+											{/if}
+											{#if authentication_method === 'windmill'}
+												Behind Windmill login, its pages load the site's own files through a
+												short-lived link added to their address, so link them with relative URLs
+												(for example <code>./app.js</code>), not with the full route path.
+											{/if}
+										</Alert>
+									{:else if websitesOnInstanceOrigin}
+										<Alert type="warning" size="xs" title="Who can change this site">
+											Anyone who can write to this folder can run scripts as the visitors who are
+											signed in to Windmill.
+											{#if folderWriteAccess?.writable}
+												Members who are not admins can write to it now: {folderWriteAccess.reason}.
+												Restrict it in the workspace object storage settings.
+											{:else if folderWriteAccess}
+												Only admins can write to it through Windmill ({folderWriteAccess.reason}),
+												but anyone holding the storage's credentials still can.
+											{/if}
+										</Alert>
+									{/if}
 								{/if}
 								<div class="flex flex-col gap-4">
 									<div class="flex flex-col w-full gap-1">
