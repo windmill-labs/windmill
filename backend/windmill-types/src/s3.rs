@@ -233,22 +233,47 @@ impl S3Resource {
     /// their own `scheme://authority/...` URL must use this rather than the raw endpoint, or
     /// the scheme ends up as the host. A scheme in the endpoint decides TLS over `useSSL`.
     pub fn endpoint_authority(&self) -> (String, bool) {
-        let raw = self.endpoint_with_region_fallback(None);
-        let raw = raw.trim();
-        let (use_ssl, rest) = match raw.split_once("://") {
-            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => (true, rest),
-            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => (false, rest),
-            _ => (self.use_ssl, raw),
-        };
-        let authority = rest.trim_end_matches('/');
-        // An authority that already names a port must not get `port` appended again
-        // (`host:9000:9000`); the part after `]` skips the colons of an IPv6 literal.
-        let has_port = authority.rsplit(']').next().unwrap_or("").contains(':');
-        let authority = match self.port {
-            Some(port) if !has_port => format!("{authority}:{port}"),
-            _ => authority.to_string(),
-        };
-        (authority, use_ssl)
+        let parsed = parse_endpoint(
+            &self.endpoint_with_region_fallback(None),
+            self.use_ssl,
+            self.port,
+        );
+        (parsed.authority, parsed.use_ssl)
+    }
+}
+
+/// A storage endpoint split into what a URL is built from.
+pub struct ParsedEndpoint {
+    /// `host[:port][/path]`, with no scheme and no trailing slash.
+    pub authority: String,
+    /// TLS as the endpoint's own scheme says, else the resource's `useSSL`.
+    pub use_ssl: bool,
+    /// Whether the endpoint was written with an `http://` or `https://` scheme.
+    pub had_scheme: bool,
+}
+
+/// The single parser for a storage resource's endpoint string, which users may save with
+/// or without a scheme and with a trailing slash.
+pub fn parse_endpoint(raw: &str, use_ssl: bool, port: Option<u16>) -> ParsedEndpoint {
+    let raw = raw.trim();
+    let (scheme_ssl, rest) = match raw.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => (Some(true), rest),
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => (Some(false), rest),
+        _ => (None, raw),
+    };
+    let rest = rest.trim_end_matches('/');
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    // A host that already names a port must not get `port` appended again
+    // (`host:9000:9000`); the part after `]` skips the colons of an IPv6 literal.
+    let has_port = host.rsplit(']').next().unwrap_or("").contains(':');
+    let authority = match port {
+        Some(port) if !has_port => format!("{host}:{port}{path}"),
+        _ => rest.to_string(),
+    };
+    ParsedEndpoint {
+        authority,
+        use_ssl: scheme_ssl.unwrap_or(use_ssl),
+        had_scheme: scheme_ssl.is_some(),
     }
 }
 

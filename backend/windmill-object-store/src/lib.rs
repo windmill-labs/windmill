@@ -503,29 +503,13 @@ pub fn render_endpoint(
     path_style: Option<bool>,
     bucket: String,
 ) -> String {
-    let raw_endpoint = raw_endpoint.trim().trim_end_matches('/');
-    let scheme_prefixed = raw_endpoint
-        .split_once("://")
-        .filter(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"));
-    let (url_with_prefix, authority) = match scheme_prefixed {
-        Some((scheme, rest)) => (format!("{}://{}", scheme.to_ascii_lowercase(), rest), rest),
-        None => {
-            let scheme = if use_ssl { "https" } else { "http" };
-            let host = if path_style.unwrap_or(true) {
-                raw_endpoint.to_string()
-            } else {
-                format!("{}.{}", bucket, raw_endpoint)
-            };
-            (format!("{}://{}", scheme, host), raw_endpoint)
-        }
-    };
-    // An endpoint that already names a port must not get it appended again
-    // (`host:9000:9000`); the part after `]` skips the colons of an IPv6 literal.
-    let host = authority.split('/').next().unwrap_or("");
-    let has_port = host.rsplit(']').next().unwrap_or("").contains(':');
-    match port {
-        Some(port) if !has_port => format!("{}:{}", url_with_prefix, port),
-        _ => url_with_prefix,
+    let parsed = windmill_types::s3::parse_endpoint(&raw_endpoint, use_ssl, port);
+    let scheme = if parsed.use_ssl { "https" } else { "http" };
+    // An endpoint written with a scheme is taken as the full base URL, bucket host included.
+    if parsed.had_scheme || path_style.unwrap_or(true) {
+        format!("{}://{}", scheme, parsed.authority)
+    } else {
+        format!("{}://{}.{}", scheme, bucket, parsed.authority)
     }
 }
 
@@ -2134,6 +2118,10 @@ mod tests {
         assert_eq!(r("http://minio/", Some(9000)), "http://minio:9000");
         assert_eq!(r("HTTP://minio:9000/", None), "http://minio:9000");
         assert_eq!(r("minio:9000", Some(9000)), "https://minio:9000");
+        assert_eq!(
+            r("http://azurite/devstoreaccount1/", Some(10000)),
+            "http://azurite:10000/devstoreaccount1"
+        );
     }
 
     // --- lfs_to_object_store_resource tests ---
