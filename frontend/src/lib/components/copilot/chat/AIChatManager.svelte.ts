@@ -119,6 +119,7 @@ import {
 import { FREE_TIER_OUTPUT_TOKEN_LIMIT_MESSAGE, OutputTokenLimitError } from './outputTokenLimit'
 import { sanitizeToolCallArguments } from './toolCallArguments'
 import { billedTokens, normalizeContextUsage, type ChatTokenUsage } from './tokenUsage'
+import { formatElapsed } from './liveElapsed'
 import { logAiUsage } from '$lib/utils/aiUsageReporter'
 import {
 	getCurrentModel,
@@ -1912,11 +1913,26 @@ export class AIChatManager implements ChatViewHost {
 		// compaction only removes prefixes).
 		// A summary row also carries its API index (for orphan detection) — re-base it
 		// too so it reads "counterpart gone" once drop-oldest removes the summary.
-		this.displayMessages = this.displayMessages.map((m) =>
-			m.role === 'user' || (m.role === 'summary' && m.index !== undefined)
-				? { ...m, index: m.index! - drop }
-				: m
+		const rebased = this.displayMessages
+			.filter((m) => !(m.role === 'event' && m.kind === 'dropped'))
+			.map((m) =>
+				m.role === 'user' || (m.role === 'summary' && m.index !== undefined)
+					? { ...m, index: m.index! - drop }
+					: m
+			)
+		// The transcript keeps showing what the model no longer reads, so one line marks
+		// where its history now starts.
+		const firstKept = rebased.findIndex(
+			(m) => (m.role === 'user' || m.role === 'summary') && m.index !== undefined && m.index >= 0
 		)
+		if (firstKept > 0) {
+			rebased.splice(firstKept, 0, {
+				role: 'event',
+				kind: 'dropped',
+				content: 'Earlier messages were dropped from the context to make room'
+			})
+		}
+		this.displayMessages = rebased
 		return freed
 	}
 
@@ -4592,6 +4608,7 @@ export class AIChatManager implements ChatViewHost {
 			// tool-paired output, which keeps the turn off the restore path.
 			const modelLenAfterUser = this.messages.length
 			const displayLenAfterUser = this.displayMessages.length
+			const turnStartedAt = Date.now()
 			// Set when a mid-turn compaction makes the latest provider report stale.
 			let usageBeforeCompaction: ChatTokenUsage | null = null
 
@@ -4781,6 +4798,17 @@ export class AIChatManager implements ChatViewHost {
 				// Interrupted after some output: keep it so a follow-up like
 				// "continue" picks up from there.
 				this.commitInterruptedTurn(collectedMessages, partialReply)
+				// Only a Stop the user pressed: a teardown's cancel is not something they did.
+				if (this.wasCancelledByUser()) {
+					this.displayMessages = [
+						...this.displayMessages,
+						{
+							role: 'event',
+							kind: 'stopped',
+							content: `You stopped this turn after ${formatElapsed(Date.now() - turnStartedAt)}`
+						}
+					]
+				}
 				if (this.autoAcceptEditsActive) {
 					this.acceptPendingFlowEdits()
 				}

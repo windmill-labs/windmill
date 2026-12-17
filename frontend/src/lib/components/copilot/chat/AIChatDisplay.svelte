@@ -27,6 +27,7 @@
 	import { fade } from 'svelte/transition'
 	import Popover from '$lib/components/meltComponents/Popover.svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
+	import LabeledDivider from '$lib/components/LabeledDivider.svelte'
 	import { pendingUserAction, pendingUserActionDetail, type DisplayMessage } from './shared'
 	import AutonomyModePicker from './AutonomyModePicker.svelte'
 	import { availableAutonomyModeOptions, resolveAutonomyMode } from './autonomyModes'
@@ -51,6 +52,7 @@
 	import { getAiChatManager } from './aiChatManagerContext'
 	import ChatTypingIndicator from './ChatTypingIndicator.svelte'
 	import ToolGroupDisplay from './ToolGroupDisplay.svelte'
+	import FailedMessageNotice from './FailedMessageNotice.svelte'
 	import { chatItemKey, createChatItemGrouper } from './toolGroups'
 	import AIChatInput from './AIChatInput.svelte'
 	import {
@@ -822,6 +824,26 @@
 	})
 
 	// The turns sent in another scope than the turn before, with the scope they took.
+	// A failed turn that kept some output shows its failure after its last row, where the
+	// request failed, rather than under the user message above that output. Keyed by that
+	// last row's index, valued by the user message a retry restarts from.
+	const turnFailures = $derived.by(() => {
+		const failures = new Map<number, number>()
+		let failedUser = -1
+		const close = (end: number) => {
+			if (failedUser >= 0 && end > failedUser) failures.set(end, failedUser)
+			failedUser = -1
+		}
+		messages.forEach((m, i) => {
+			if (m.role !== 'user' && m.role !== 'summary') return
+			close(i - 1)
+			if (m.role === 'user' && m.error) failedUser = i
+		})
+		close(messages.length - 1)
+		return failures
+	})
+	const failuresShownBelow = $derived(new Set(turnFailures.values()))
+
 	const scopeChanges = $derived.by(() => {
 		// The whole workspace (`null`) and no folders (`[]`) both have an empty scopeLabel.
 		const changes = new Map<number, string[] | null>()
@@ -1079,18 +1101,23 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 					)}
 						{#if scopeChanges.has(messageIndex)}
 							{@const roots = scopeChanges.get(messageIndex)}
-							<p class="mt-4 text-center text-2xs text-tertiary">
-								{#if !roots}
-									Now working in the whole workspace
-								{:else if roots.length === 0}
-									Now working in no folders: every change asks first
-								{:else}
-									Now working in <span class="font-mono">{scopeLabel(roots)}</span>
-								{/if}
-							</p>
+							<LabeledDivider class="mt-4 px-2">
+								<p class="min-w-0 max-w-[80%] text-center text-2xs text-hint">
+									{#if !roots}
+										Writes allowed anywhere
+									{:else if roots.length === 0}
+										Every write now asks first
+									{:else}
+										Writes allowed in <span class="font-mono">{scopeLabel(roots)}</span>
+									{/if}
+								</p>
+							</LabeledDivider>
 						{/if}
 						{@const hasStickyCopy =
-							stickyUserMessage && message.role === 'user' && message.content.trim() !== ''}
+							stickyUserMessage &&
+							message.role === 'user' &&
+							!message.synthetic &&
+							message.content.trim() !== ''}
 						{#if hasStickyCopy}
 							{@const pinned = pinnedUserIndex === messageIndex}
 							<!-- Keeps its full height (the bubble's one line) inside the turn, so the turn's
@@ -1130,6 +1157,7 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 								{isLast}
 								{inGroup}
 								showAnswerActions={showsAnswerActions[messageIndex]}
+								errorShownBelow={failuresShownBelow.has(messageIndex)}
 							/>
 						</div>
 					{/snippet}
@@ -1157,6 +1185,23 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 										item.index === messages.length - 1,
 										false
 									)}
+								{/if}
+								{@const lastIndex = item.kind === 'group' ? item.entries.at(-1)?.index : item.index}
+								{@const failedUserIndex =
+									lastIndex === undefined ? undefined : turnFailures.get(lastIndex)}
+								{@const failedUser =
+									failedUserIndex === undefined ? undefined : messages[failedUserIndex]}
+								{#if failedUserIndex !== undefined && failedUser?.role === 'user'}
+									<div
+										class={twMerge('mb-4', lastIndex === messages.length - 1 && '-mt-10 mb-12')}
+										data-chat-event="failed"
+									>
+										<FailedMessageNotice
+											errorDetail={failedUser.errorDetail}
+											workspace={chatHost.operatingWorkspace}
+											onRetry={() => chatHost.retryRequest(failedUserIndex)}
+										/>
+									</div>
 								{/if}
 							{/each}
 						</div>

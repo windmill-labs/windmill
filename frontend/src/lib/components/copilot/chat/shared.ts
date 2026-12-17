@@ -839,11 +839,25 @@ export type SummaryDisplayMessage = {
 	files?: AttachedTextFile[]
 }
 
+export type ChatEventKind = 'stopped' | 'dropped'
+
+/**
+ * Something that happened to the conversation, shown as one line where it happened.
+ * Display only: it has no API message, so the model never reads it.
+ */
+export type EventDisplayMessage = {
+	role: 'event'
+	kind: ChatEventKind
+	/** The line's text. */
+	content: string
+}
+
 export type DisplayMessage =
 	| UserDisplayMessage
 	| ToolDisplayMessage
 	| AssistantDisplayMessage
 	| SummaryDisplayMessage
+	| EventDisplayMessage
 
 // A tool message whose askUserQuestion is still awaiting an answer: the AI loop
 // is paused on the user. Drives the question card's interactivity, the
