@@ -22,7 +22,6 @@ use windmill_trigger::{
     handler::{authorize_trigger_runnables, trigger_save_runnables},
     Trigger, TriggerCrud, TriggerData,
 };
-use windmill_types::s3::S3Object;
 
 pub async fn increase_trigger_version(tx: &mut PgConnection) -> Result<()> {
     sqlx::query!("SELECT nextval('http_trigger_version_seq')")
@@ -167,58 +166,6 @@ async fn require_admin_for_instance_wide_route(
     Ok(effective_workspaced)
 }
 
-/// The storage and folder a static website serves, normalized so that spellings of the same
-/// location compare equal.
-fn static_website_folder(
-    is_static_website: bool,
-    config: Option<&S3Object>,
-) -> Option<(Option<&str>, &str)> {
-    if !is_static_website {
-        return None;
-    }
-    let config = config?;
-    // Only `_default_` names the primary storage when serving; an empty name is looked up as
-    // a secondary storage of that name, so it must not compare equal to the primary.
-    let storage = config
-        .storage
-        .as_deref()
-        .filter(|s| *s != windmill_types::s3::DEFAULT_STORAGE);
-    Some((storage, config.s3.trim_matches('/')))
-}
-
-/// A static website runs in the browser of whoever opens it, under the instance's own address,
-/// so choosing to serve one, and which folder it serves, is a workspace admin's decision.
-/// Everything else on such a route, and turning the website off, stays open to its editors.
-pub fn require_admin_to_publish_static_website(
-    is_admin: bool,
-    w_id: &str,
-    current: Option<(bool, Option<&S3Object>)>,
-    new: &HttpConfigRequest,
-) -> Result<()> {
-    if is_admin {
-        return Ok(());
-    }
-    let Some(new_folder) =
-        static_website_folder(new.is_static_website, new.static_asset_config.as_deref())
-    else {
-        return Ok(());
-    };
-    let current_folder =
-        current.and_then(|(is_website, config)| static_website_folder(is_website, config));
-    if current_folder == Some(new_folder) {
-        return Ok(());
-    }
-    let what = if current_folder.is_some() {
-        "change the folder a static website serves"
-    } else {
-        "publish a static website"
-    };
-    Err(Error::PermissionDenied(format!(
-        "Only an admin of workspace {w_id} can {what}. Ask an admin to save this route; \
-         you can still edit its other settings."
-    )))
-}
-
 pub async fn insert_new_trigger_into_db(
     authed: &ApiAuthed,
     _db: &DB,
@@ -227,7 +174,6 @@ pub async fn insert_new_trigger_into_db(
     trigger: &TriggerData<HttpConfigRequest>,
     route_path_key: &str,
 ) -> Result<()> {
-    require_admin_to_publish_static_website(authed.is_admin, w_id, None, &trigger.config)?;
     let effective_workspaced =
         require_admin_for_instance_wide_route(authed.is_admin, trigger.config.workspaced_route)
             .await?;
@@ -334,19 +280,6 @@ pub async fn create_many_http_triggers(
         // endpoint must not let a path-scoped token create triggers outside it.
         check_scopes(&authed, || {
             format!("http_triggers:write:{}", &new_http_trigger.base.path)
-        })?;
-        require_admin_to_publish_static_website(
-            authed.is_admin,
-            &w_id,
-            None,
-            &new_http_trigger.config,
-        )
-        .map_err(|e| match e {
-            Error::PermissionDenied(msg) => Error::PermissionDenied(format!(
-                "HTTP route at route path {}: {msg}",
-                new_http_trigger.config.route_path
-            )),
-            e => e,
         })?;
         check_proper_path(&new_http_trigger.base.path)?;
 
@@ -642,25 +575,6 @@ impl TriggerCrud for HttpTrigger {
         path: &str,
         trigger: TriggerData<Self::TriggerConfigRequest>,
     ) -> Result<()> {
-        if !authed.is_admin {
-            let current = sqlx::query_as::<_, (bool, Option<sqlx::types::Json<S3Object>>)>(
-                "SELECT is_static_website, static_asset_config FROM http_trigger \
-                 WHERE workspace_id = $1 AND path = $2",
-            )
-            .bind(workspace_id)
-            .bind(path)
-            .fetch_optional(&mut *tx)
-            .await?;
-            require_admin_to_publish_static_website(
-                false,
-                workspace_id,
-                current
-                    .as_ref()
-                    .map(|(is_website, config)| (*is_website, config.as_deref())),
-                &trigger.config,
-            )?;
-        }
-
         let resolved_edited_by = trigger.base.resolve_edited_by(authed);
         let resolved_permissioned_as = trigger.base.resolve_permissioned_as(authed);
 

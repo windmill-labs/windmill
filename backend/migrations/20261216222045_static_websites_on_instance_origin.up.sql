@@ -15,8 +15,8 @@ SELECT
     'HTTP routes serving a static website keep running as pages of this instance''s own address, '
     || 'where their scripts act with the session of whoever opens them. New instances serve them '
     || 'in a sandbox instead. To do the same here, turn off "Static websites on the instance '
-    || 'address" in the instance settings (Core). Only workspace admins can now publish a static '
-    || 'website or change the folder it serves.',
+    || 'address" in the instance settings (Core). While it is on, anyone who can write to the '
+    || 'folder a website serves can run scripts as its signed-in visitors.',
     false,
     false
 WHERE EXISTS (

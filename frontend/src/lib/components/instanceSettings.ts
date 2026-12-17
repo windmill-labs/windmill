@@ -331,7 +331,7 @@ export const settings: Record<string, Setting[]> = {
 		{
 			label: 'Static websites on the instance address',
 			description:
-				'When enabled, HTTP routes that serve a static website run as pages of this instance, so their scripts act with the Windmill session of whoever opens them. When disabled, they are served in a sandbox: they still load, but cannot use cookies, local storage or the visitor’s session. Static websites in forks are always sandboxed.',
+				'When enabled, HTTP routes that serve a static website run as pages of this instance, so their scripts act with the Windmill session of whoever opens them: anyone who can edit such a route or write to the folder it serves can then act as its signed-in visitors. When disabled, they are served in a sandbox: they still load, but cannot use cookies, local storage or the visitor’s session. Static websites in forks are always sandboxed.',
 			key: 'static_websites_on_instance_origin',
 			fieldType: 'boolean',
 			storage: 'setting',

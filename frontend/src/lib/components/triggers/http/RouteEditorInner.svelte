@@ -151,8 +151,7 @@
 		}
 	}
 	loadInstanceDefaultOrigins()
-	// Publishing a static website, or changing the folder it serves, is a workspace admin's
-	// decision; the server refuses it from anyone else.
+	// Workspace storage settings, and so who may write to a folder, are readable by admins only.
 	const isWorkspaceAdmin = $derived(!!actingUser?.is_admin || !!actingUser?.is_super_admin)
 	let instanceServesWebsitesOnOrigin = $state<boolean | undefined>(undefined)
 	SettingService.getGlobal({ key: STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING })
@@ -197,7 +196,6 @@
 			? editRights.roleCanAuthor('trigger')
 			: editRights.canEditItem('trigger', permsPath, permsForWrite)
 	)
-	const canEditFolder = $derived(can_write && (isWorkspaceAdmin || !is_static_website))
 	let extraPerms = $state<Record<string, boolean> | undefined>(undefined)
 	let summary: string | undefined = $state()
 	let routeDescription: string | undefined = $state()
@@ -718,12 +716,7 @@
 										label="Static website"
 										value="static_website"
 										{item}
-										disabled={disabled ||
-											mode === 'suspended' ||
-											(!isWorkspaceAdmin && !is_static_website)}
-										tooltip={!isWorkspaceAdmin && !is_static_website
-											? 'Only workspace admins can publish a static website'
-											: undefined}
+										disabled={disabled || mode === 'suspended'}
 									/>
 								{/snippet}
 							</ToggleButtonGroup>
@@ -761,25 +754,20 @@
 											{/if}
 										</Alert>
 									{/if}
-									{#if !isWorkspaceAdmin}
-										<p class="text-xs text-secondary">
-											Only a workspace admin can change the folder this website serves.
-										</p>
-									{/if}
 								{/if}
 								<div class="flex flex-col gap-4">
 									<div class="flex flex-col w-full gap-1">
-										{#if canEditFolder}
+										{#if can_write}
 											<Toggle
 												class="flex justify-end"
 												bind:checked={s3FileUploadRawMode}
 												size="xs"
 												options={{ left: 'Raw S3 object input' }}
-												disabled={!canEditFolder}
+												disabled={!can_write}
 											/>
 										{/if}
 										{#if s3FileUploadRawMode}
-											{#if canEditFolder}
+											{#if can_write}
 												<JsonEditor
 													bind:editor={s3Editor}
 													code={JSON.stringify(static_asset_config ?? { s3: '' }, null, 2)}
@@ -795,7 +783,7 @@
 											{#key is_static_website}
 												<FileUpload
 													folderOnly={is_static_website}
-													disabled={!canEditFolder}
+													disabled={!can_write}
 													allowMultiple={false}
 													randomFileKey={true}
 													on:addition={(evt) => {
@@ -812,7 +800,7 @@
 												/>
 											{/key}
 										{/if}
-										{#if canEditFolder}
+										{#if can_write}
 											<Button
 												variant="default"
 												size="xs"

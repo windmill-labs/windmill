@@ -100,10 +100,10 @@ enum CorsDecision {
     Unavailable,
 }
 
-/// Whether a static website is served as a page of the instance's own origin, where its
-/// scripts act with the session of whoever opens it. Otherwise it gets the opaque-origin
-/// sandbox a single-file asset always gets. A fork's admin is whoever created it, so a fork
-/// never serves one unsandboxed.
+/// Whether static websites of this workspace are served as pages of the instance's own origin,
+/// where their scripts act with the session of whoever opens them, rather than in the
+/// opaque-origin sandbox a single-file asset always gets. A fork never serves one unsandboxed:
+/// whoever creates a fork need not be an admin of the workspace it was forked from.
 async fn static_website_on_instance_origin(db: &DB, w_id: &str) -> bool {
     if !windmill_common::global_settings::STATIC_WEBSITES_ON_INSTANCE_ORIGIN
         .load(std::sync::atomic::Ordering::Relaxed)
@@ -751,7 +751,11 @@ async fn route_job(
             })?;
 
             let sandboxed = !trigger.is_static_website
-                || !static_website_on_instance_origin(&db, &trigger.workspace_id).await;
+                || !static_website_on_instance_origin(
+                    &db,
+                    &trigger.workspace_id,
+                )
+                .await;
             let mut response_headers = http::HeaderMap::new();
             if sandboxed {
                 response_headers.insert(
