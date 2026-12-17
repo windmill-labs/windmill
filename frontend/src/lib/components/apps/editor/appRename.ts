@@ -29,7 +29,8 @@ const ID_HELPERS = [
 	'clearFiles',
 	'sendMessage',
 	'openModal',
-	'closeModal'
+	'closeModal',
+	'askNewResource'
 ]
 
 /** Component fields that list component IDs to recompute. */

@@ -61,11 +61,13 @@ describe('app component rename', () => {
 	it('rewrites identifier references only', () => {
 		expect(
 			renameIdInCode(
-				"a.x + a?.y + a['z'] + ba.x + o.a.x + o?.a.x + [...a.x] + setValue('a', 1)",
+				"a.x + a?.y + a['z'] + ba.x + o.a.x + o?.a.x + [...a.x] + setValue('a', 1) + askNewResource('a')",
 				'a',
 				'n'
 			)
-		).toBe("n.x + n?.y + n['z'] + ba.x + o.a.x + o?.a.x + [...n.x] + setValue('n', 1)")
+		).toBe(
+			"n.x + n?.y + n['z'] + ba.x + o.a.x + o?.a.x + [...n.x] + setValue('n', 1) + askNewResource('n')"
+		)
 	})
 
 	it('keeps strings, comments and regex literals as written', () => {
