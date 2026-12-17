@@ -86,7 +86,6 @@ import {
 	getAiAgentProviderCatalogForRefs
 } from '../flow/aiAgentProviderCatalog'
 import { formatAiAgentProvidersPrompt } from '../flow/aiAgentProviders'
-import {} from '../flow/inlineScriptsUtils'
 import { resourceTypeSyncBlock, searchNpmPackagesTool, type ResourceTypeSync } from '../script/core'
 import type { McpServer } from './mcpTools'
 import { logFeatureUsage } from '$lib/utils/featureUsage'
@@ -682,8 +681,7 @@ const setFlowModuleCodeSchema = z.object({
 // Flow structure fields are taken as JSON strings rather than typed objects
 // because the underlying flow module schema is recursive (modules can contain
 // modules), which makes z.toJSONSchema emit $defs/$ref. Gemini's tools API
-// rejects those keywords ("Unknown name $ref/$defs"). Same trick as
-// set_flow_json in chat/flow/core.ts.
+// rejects those keywords ("Unknown name $ref/$defs").
 const writeFlowSchema = z.object({
 	path: z.string().describe('Workspace path of the flow, e.g. f/folder/name or u/user/name.'),
 	summary: z.string().optional().describe('Short human-readable summary.'),

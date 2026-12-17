@@ -93,7 +93,13 @@ pub async fn eval_timeout(
 
         match result {
             Ok(v) => return Ok(v),
-            Err(e) if attempts < 2 && e.to_string().contains("took too long") => {
+            // A transient stop (no helper free, or reading results took the time) is tried
+            // again; an expression stopped at its own limit fails its step at once.
+            Err(e)
+                if attempts < 2
+                    && !windmill_jseval::is_time_limit(&e)
+                    && e.to_string().contains("took too long") =>
+            {
                 attempts += 1;
                 tracing::warn!(
                     "js eval timed out (attempt {}/3), retrying in 5s: {}",

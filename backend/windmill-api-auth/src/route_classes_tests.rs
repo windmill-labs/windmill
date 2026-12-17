@@ -53,6 +53,10 @@ const DEPLOY_RULES: Class = Class {
     ],
     exempt: &[
         (
+            "approve_app_run",
+            "records the caller's own approval of a deployed version, deploys nothing",
+        ),
+        (
             "toggle_workspace_error_handler",
             "mutes the error handler for one item, like turning a schedule off",
         ),

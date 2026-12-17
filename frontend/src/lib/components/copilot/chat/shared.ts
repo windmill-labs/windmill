@@ -19,7 +19,7 @@ import {
 	type PreviewCardKind
 } from './itemPreview'
 
-// The tool modules that import this one (workspaceTools, flow/core, global/core, ...)
+// The tool modules that import this one (global/core, ...)
 // call createToolDef and read SPECIAL_MODULE_IDS at *module scope*, so if a chunk cycle
 // ever reaches this file they evaluate against uninitialized bindings and the app dies
 // on load. Keep the import list here shallow. See docs/frontend-import-cycles.md.
@@ -41,32 +41,22 @@ import { dataUrlToImagePart, type AttachedImage } from './imageUtils'
 import type { AttachedTextFile } from './textFileUtils'
 import type { ContextElement } from './context'
 import type { ProviderErrorSummary } from '../providerError'
-import { isUserContextPath } from './context'
 import { workspaceStore } from '$lib/stores'
-import type { ExtendedOpenFlow } from '$lib/components/flows/types'
 import { findModuleInFlow } from '$lib/components/flows/flowTree'
 import { agentTestInputTransforms } from '$lib/components/flows/agentFormFields'
-import type { FunctionParameters } from 'openai/resources/shared.mjs'
 import { z } from 'zod'
 import {
 	ScriptService,
-	FlowService,
 	IntegrationService,
 	JobService,
 	type Job,
 	type CompletedJob,
 	type FlowValue,
 	type FlowModule,
-	type ScriptLang,
-	type ListableScript,
-	type Flow
+	type ScriptLang
 } from '$lib/gen'
-import uFuzzy from '@leeoniya/ufuzzy'
-import { emptyString } from '$lib/utils'
 import { logFeatureUsage, logHubScriptPick } from '$lib/utils/featureUsage'
 import { forLater } from '$lib/forLater'
-import { scriptLangToEditorLang } from '$lib/scripts'
-import { getCurrentModel } from '$lib/aiStore'
 import {
 	isRunTool,
 	ownerRoot,
@@ -326,117 +316,9 @@ export const extractAllModules = (modules: FlowModule[]): FlowModule[] => {
 		return [m]
 	})
 }
-
-export function buildContextString(selectedContext: ContextElement[]): string {
-	const dbTemplate = `- {title}: SCHEMA: \n{schema}\n`
-	const codeTemplate = `
-	- {title}:
-	\`\`\`{language}
-	{code}
-	\`\`\`
-	`
-
-	let dbContext = 'DATABASES:\n'
-	let diffContext = 'DIFF:\n'
-	let flowModuleContext = 'FOCUSED FLOW MODULES IDS:\n'
-	let codeContext = 'CODE:\n'
-	let errorContext = `
-	ERROR:
-	{error}
-	`
-	let hasCode = false
-	let hasDb = false
-	let hasDiff = false
-	let hasFlowModule = false
-	let hasError = false
-	let workspaceItemsContext = ''
-
-	let result = '\n\n'
-	for (const context of selectedContext) {
-		if (context.type === 'code') {
-			hasCode = true
-			codeContext += codeTemplate
-				.replace('{title}', context.title)
-				.replace('{language}', scriptLangToEditorLang(context.lang))
-				.replace('{code}', context.content)
-		} else if (context.type === 'error') {
-			if (hasError) {
-				throw new Error('Multiple error contexts provided')
-			}
-			hasError = true
-			errorContext = errorContext.replace('{error}', context.content)
-		} else if (context.type === 'db') {
-			hasDb = true
-			dbContext += dbTemplate
-				.replace('{title}', context.title)
-				.replace('{schema}', context.schema?.stringified ?? 'to fetch with get_db_schema')
-			dbContext += '\n'
-		} else if (context.type === 'diff') {
-			hasDiff = true
-			const diff = JSON.stringify(context.diff)
-			diffContext += (diff.length > 3000 ? diff.slice(0, 3000) + '...' : diff) + '\n'
-		} else if (context.type === 'flow_module') {
-			hasFlowModule = true
-			flowModuleContext += `${context.id}\n`
-		} else if (context.type === 'workspace_script') {
-			if (!workspaceItemsContext) {
-				workspaceItemsContext = 'SELECTED WORKSPACE ITEMS:\n'
-			}
-			workspaceItemsContext += `- type: script, path: ${context.path}\n`
-		} else if (context.type === 'workspace_flow') {
-			if (!workspaceItemsContext) {
-				workspaceItemsContext = 'SELECTED WORKSPACE ITEMS:\n'
-			}
-			workspaceItemsContext += `- type: flow, path: ${context.path}\n`
-		} else if (context.type === 'workspace_app') {
-			if (!workspaceItemsContext) {
-				workspaceItemsContext = 'SELECTED WORKSPACE ITEMS:\n'
-			}
-			workspaceItemsContext += `- type: raw_app, path: ${context.path}\n`
-		} else if (context.type === 'workspace_agent') {
-			if (!workspaceItemsContext) {
-				workspaceItemsContext = 'SELECTED WORKSPACE ITEMS:\n'
-			}
-			workspaceItemsContext += `- type: agent, path: ${context.path}\n`
-		} else if (context.type === 'workspace_folder') {
-			if (!workspaceItemsContext) {
-				workspaceItemsContext = 'SELECTED WORKSPACE ITEMS:\n'
-			}
-			workspaceItemsContext += `- type: ${isUserContextPath(context.path) ? 'user' : 'folder'}, path: ${context.path}\n`
-		} else if (context.type === 'workspace_run') {
-			if (!workspaceItemsContext) {
-				workspaceItemsContext = 'SELECTED WORKSPACE ITEMS:\n'
-			}
-			workspaceItemsContext += `- type: run, id: ${context.id}, of: ${context.path}\n`
-		}
-	}
-
-	if (hasCode) {
-		result += '\n' + codeContext
-	}
-	if (hasError) {
-		result += '\n' + errorContext
-	}
-	if (hasDb) {
-		result += '\n' + dbContext
-	}
-	if (hasDiff) {
-		result += '\n' + diffContext
-	}
-	if (hasFlowModule) {
-		result += '\n' + flowModuleContext
-	}
-	if (workspaceItemsContext) {
-		result += '\n' + workspaceItemsContext
-	}
-
-	return result
-}
-
 type BaseDisplayMessage = {
 	content: string
 	contextElements?: ContextElement[]
-	snapshot?: { type: 'flow'; value: ExtendedOpenFlow }
 }
 
 export type UserDisplayMessage = BaseDisplayMessage & {
@@ -986,9 +868,7 @@ async function callTool<T>({
 			const server = typeof args?.server === 'string' ? args.server : undefined
 			throw new Error(await mcpUnavailableMessage(workspace, server))
 		}
-		throw new Error(
-			`Unknown tool call: ${functionName}. It is not available in this chat.`
-		)
+		throw new Error(`Unknown tool call: ${functionName}. It is not available in this chat.`)
 	}
 	const result = await tool.fn({ args, workspace, helpers, toolCallbacks, toolId })
 	toolCompletionListener?.(functionName, args, workspace)
@@ -2235,55 +2115,6 @@ function normalizeToolParameterSchema(schema: Record<string, any> | undefined): 
 	}
 }
 
-export async function buildSchemaForTool(
-	toolDef: ChatCompletionFunctionTool,
-	schemaBuilder: () => Promise<FunctionParameters>
-): Promise<boolean> {
-	try {
-		const schema = await schemaBuilder()
-
-		// if schema properties contains values different from '^[a-zA-Z0-9_.-]{1,64}$'
-		const invalidProperties = Object.keys(schema.properties ?? {}).filter(
-			(key) => !/^[a-zA-Z0-9_.-]{1,64}$/.test(key)
-		)
-		if (invalidProperties.length > 0) {
-			console.warn(`Invalid flow inputs schema: ${invalidProperties.join(', ')}`)
-			throw new Error(`Invalid flow inputs schema: ${invalidProperties.join(', ')}`)
-		}
-
-		// Anthropic requires input_schema.type to be present; flows with no inputs
-		// can produce a sparse schema (e.g. { order: [] }) lacking it.
-		toolDef.function.parameters = { type: 'object', ...schema, additionalProperties: false }
-
-		// recursively normalize provider-incompatible schema fragments
-		normalizeToolParameterSchema(toolDef.function.parameters)
-
-		// OPEN AI models don't support strict mode well with schema with complex properties, so we disable it
-		const model = getCurrentModel()
-		if (
-			model.provider === 'openai' ||
-			model.provider === 'azure_openai' ||
-			model.provider === 'azure_foundry'
-		) {
-			toolDef.function.strict = false
-		}
-		return true
-	} catch (error) {
-		console.error('Error building schema for tool', error)
-		// fallback to schema with args as a JSON string
-		toolDef.function.parameters = {
-			type: 'object',
-			properties: {
-				args: { type: 'string', description: 'JSON string containing the arguments for the tool' }
-			},
-			additionalProperties: false,
-			strict: false,
-			required: ['args']
-		}
-		return false
-	}
-}
-
 // Constants for result formatting
 const MAX_RESULT_LENGTH = 12000
 export const MAX_LOG_LENGTH = 4000
@@ -2545,26 +2376,6 @@ function getErrorMessage(result: unknown): string {
 	return 'Unknown error'
 }
 
-// Build test run args based on the tool definition, if it contains a fallback schema
-export async function buildTestRunArgs(
-	args: any,
-	toolDef: ChatCompletionFunctionTool
-): Promise<any> {
-	let parsedArgs = args
-	// if the schema is the fallback schema, parse the args as a JSON string
-	if (
-		(toolDef.function.parameters as any).properties?.args?.description ===
-		'JSON string containing the arguments for the tool'
-	) {
-		try {
-			parsedArgs = JSON.parse(args.args)
-		} catch (error) {
-			console.error('Error parsing arguments for tool', error)
-		}
-	}
-	return parsedArgs
-}
-
 // Said with the result rather than in the system prompt: there, models still copied a
 // result's table or JSON into the reply, under a card that already renders it. Only for
 // a successful run in the generic card completedJobToolStatus fills: a failed run's card
@@ -2804,10 +2615,6 @@ export type ResolvedFlowStepRun = {
 	startJob: (args: Record<string, any>, formKeys?: readonly string[]) => Promise<string>
 }
 
-function normalizeFlowStepArgs(args: Record<string, any> | null | undefined): Record<string, any> {
-	return args ?? {}
-}
-
 function flowStepArgsForModule(moduleId: string, args: Record<string, any>): Record<string, any> {
 	return moduleId === SPECIAL_MODULE_IDS.PREPROCESSOR
 		? { _ENTRYPOINT_OVERRIDE: 'preprocessor', ...args }
@@ -3032,26 +2839,6 @@ export async function resolveFlowStepRun({
 	)
 }
 
-export async function executeFlowStepTestRun({
-	args,
-	background,
-	detachAfterMs,
-	...config
-}: FlowStepTestRunConfig): Promise<string> {
-	const resolved = await resolveFlowStepRun(config)
-	return executeTestRun({
-		jobStarter: () => resolved.startJob(normalizeFlowStepArgs(args)),
-		workspace: config.workspace,
-		toolCallbacks: config.toolCallbacks,
-		toolId: config.toolId,
-		startMessage: resolved.startMessage,
-		contextName: resolved.runnableKind,
-		label: `step ${config.stepId}`,
-		background,
-		detachAfterMs
-	})
-}
-
 function formatLogs(logs: string | undefined): undefined | string {
 	if (logs && logs.trim()) {
 		if (logs.length <= MAX_LOG_LENGTH) {
@@ -3088,297 +2875,3 @@ export interface ScriptLintResult {
 	errors: meditor.IMarker[]
 	warnings: meditor.IMarker[]
 }
-
-/** Format script lint result for display */
-export function formatScriptLintResult(lintResult: ScriptLintResult): string {
-	let response = ''
-	const hasIssues = lintResult.errorCount > 0 || lintResult.warningCount > 0
-
-	if (hasIssues) {
-		if (lintResult.errorCount > 0) {
-			response += `❌ **${lintResult.errorCount} error(s)** found that must be fixed:\n`
-			for (const error of lintResult.errors) {
-				response += `- Line ${error.startLineNumber}: ${error.message}\n`
-			}
-		}
-
-		if (lintResult.warningCount > 0) {
-			response += `\n⚠️ **${lintResult.warningCount} warning(s)** found:\n`
-			for (const warning of lintResult.warnings) {
-				response += `- Line ${warning.startLineNumber}: ${warning.message}\n`
-			}
-		}
-	} else {
-		response = '✅ No lint issues found.'
-	}
-
-	return response
-}
-
-export class WorkspaceRunnablesSearch {
-	private uf: uFuzzy
-	private scriptsWorkspace: string | undefined = undefined
-	private flowsWorkspace: string | undefined = undefined
-	private scripts: ListableScript[] | undefined = undefined
-	private flows: Flow[] | undefined = undefined
-	private scriptCache: Map<string, Awaited<ReturnType<typeof ScriptService.getScriptByPath>>> =
-		new Map()
-	private flowCache: Map<string, Awaited<ReturnType<typeof FlowService.getFlowByPath>>> = new Map()
-
-	constructor() {
-		this.uf = new uFuzzy()
-	}
-
-	private async initScripts(workspace: string) {
-		if (this.scripts === undefined || this.scriptsWorkspace !== workspace) {
-			this.scripts = await ScriptService.listScripts({ workspace })
-			this.scriptsWorkspace = workspace
-		}
-	}
-
-	private async initFlows(workspace: string) {
-		if (this.flows === undefined || this.flowsWorkspace !== workspace) {
-			this.flows = await FlowService.listFlows({ workspace })
-			this.flowsWorkspace = workspace
-		}
-	}
-
-	async searchScripts(query: string, workspace: string) {
-		await this.initScripts(workspace)
-		const scripts = this.scripts
-		if (!scripts) return []
-
-		const trimmed = query.trim()
-		if (!trimmed) {
-			return scripts.map((s) => ({
-				type: 'script' as const,
-				path: s.path,
-				summary: s.summary
-			}))
-		}
-
-		const haystack = scripts.map((s) =>
-			emptyString(s.summary) ? s.path : s.summary + ' (' + s.path + ')'
-		)
-		const [idxs, , order] = this.uf.search(haystack, trimmed)
-		if (!idxs || !order) return []
-		return order.map((orderIdx) => {
-			const haystackIdx = idxs[orderIdx]
-			return {
-				type: 'script' as const,
-				path: scripts[haystackIdx].path,
-				summary: scripts[haystackIdx].summary
-			}
-		})
-	}
-
-	async searchFlows(query: string, workspace: string) {
-		await this.initFlows(workspace)
-		const flows = this.flows
-		if (!flows) return []
-
-		const trimmed = query.trim()
-		if (!trimmed) {
-			return flows.map((f) => ({
-				type: 'flow' as const,
-				path: f.path,
-				summary: f.summary
-			}))
-		}
-
-		const haystack = flows.map((f) =>
-			emptyString(f.summary) ? f.path : f.summary + ' (' + f.path + ')'
-		)
-		const [idxs, , order] = this.uf.search(haystack, trimmed)
-		if (!idxs || !order) return []
-		return order.map((orderIdx) => {
-			const haystackIdx = idxs[orderIdx]
-			return {
-				type: 'flow' as const,
-				path: flows[haystackIdx].path,
-				summary: flows[haystackIdx].summary
-			}
-		})
-	}
-
-	async search(query: string, workspace: string, type: 'all' | 'scripts' | 'flows' = 'all') {
-		const results: { type: 'script' | 'flow'; path: string; summary: string }[] = []
-
-		if (type === 'all' || type === 'scripts') {
-			results.push(...(await this.searchScripts(query, workspace)))
-		}
-		if (type === 'all' || type === 'flows') {
-			results.push(...(await this.searchFlows(query, workspace)))
-		}
-
-		return results
-	}
-
-	async getScript(path: string, workspace: string) {
-		const key = `${workspace}:${path}`
-		let cached = this.scriptCache.get(key)
-		if (!cached) {
-			cached = await ScriptService.getScriptByPath({ workspace, path })
-			this.scriptCache.set(key, cached)
-		}
-		return cached
-	}
-
-	async getFlow(path: string, workspace: string) {
-		const key = `${workspace}:${path}`
-		let cached = this.flowCache.get(key)
-		if (!cached) {
-			cached = await FlowService.getFlowByPath({ workspace, path })
-			this.flowCache.set(key, cached)
-		}
-		return cached
-	}
-}
-
-const searchWorkspaceSchema = z.object({
-	query: z
-		.string()
-		.describe('Comma separated list of keywords to search for (e.g. "stripe, send email, ETL")'),
-	type: z
-		.enum(['all', 'scripts', 'flows'])
-		.describe(
-			'Filter by type: "all" for both scripts and flows, "scripts" for scripts only, "flows" for flows only.'
-		)
-})
-
-const searchWorkspaceToolDef = createToolDef(
-	searchWorkspaceSchema,
-	'search_workspace',
-	'Search for scripts and flows in the workspace. Use this when a user asks about existing building blocks, wants to find a script/flow, or asks "what do I have for X". ALWAYS search really broadly.'
-)
-
-export const workspaceRunnablesSearch = new WorkspaceRunnablesSearch()
-
-export const createSearchWorkspaceTool = () => ({
-	def: searchWorkspaceToolDef,
-	planModeSafe: true,
-	lookup: true,
-	fn: async ({
-		args,
-		workspace,
-		toolId,
-		toolCallbacks
-	}: {
-		args: any
-		workspace: string
-		toolId: string
-		toolCallbacks: ToolCallbacks
-	}) => {
-		const parsedArgs = searchWorkspaceSchema.parse(args)
-		const type = parsedArgs.type
-		toolCallbacks.setToolStatus(toolId, {
-			content: `Searching workspace...`
-		})
-
-		const results: { type: 'script' | 'flow'; path: string; summary: string }[] = []
-		const keywords = parsedArgs.query.split(',').map((keyword) => keyword.trim())
-		const seenPaths = new Set<string>()
-		for (const keyword of keywords) {
-			const keywordResults = await workspaceRunnablesSearch.search(keyword, workspace, type)
-			for (const result of keywordResults) {
-				if (!seenPaths.has(result.path)) {
-					results.push(result)
-					seenPaths.add(result.path)
-				}
-			}
-		}
-
-		toolCallbacks.setToolStatus(toolId, {
-			content: `Found ${results.length} result(s)`
-		})
-		return JSON.stringify(results, null, 2)
-	}
-})
-
-const getRunnableDetailsSchema = z.object({
-	path: z.string().describe('The path of the script or flow (e.g. "f/marketing/send_email")'),
-	type: z.enum(['script', 'flow']).describe('Whether this is a script or a flow')
-})
-
-const getRunnableDetailsToolDef = createToolDef(
-	getRunnableDetailsSchema,
-	'get_runnable_details',
-	'Get details (summary, description, inputs schema, content) of a specific script or flow by path'
-)
-
-export const createGetRunnableDetailsTool = () => ({
-	def: getRunnableDetailsToolDef,
-	planModeSafe: true,
-	lookup: true,
-	fn: async ({
-		args,
-		workspace,
-		toolId,
-		toolCallbacks
-	}: {
-		args: any
-		workspace: string
-		toolId: string
-		toolCallbacks: ToolCallbacks
-	}) => {
-		const parsedArgs = getRunnableDetailsSchema.parse(args)
-		const { path, type } = parsedArgs
-		toolCallbacks.setToolStatus(toolId, {
-			content: `Getting ${type} details for "${path}"...`
-		})
-
-		try {
-			if (type === 'script') {
-				const script = await workspaceRunnablesSearch.getScript(path, workspace)
-				toolCallbacks.setToolStatus(toolId, {
-					content: `Retrieved script details for "${path}"`
-				})
-				const content = script.content ?? ''
-				const truncatedContent =
-					content.length > MAX_RUNNABLE_CONTENT_LENGTH
-						? content.slice(0, MAX_RUNNABLE_CONTENT_LENGTH) + '\n... (truncated)'
-						: content
-				return JSON.stringify(
-					{
-						path: script.path,
-						summary: script.summary,
-						description: script.description,
-						language: script.language,
-						schema: script.schema,
-						content: truncatedContent
-					},
-					null,
-					2
-				)
-			} else {
-				const flow = await workspaceRunnablesSearch.getFlow(path, workspace)
-				toolCallbacks.setToolStatus(toolId, {
-					content: `Retrieved flow details for "${path}"`
-				})
-				const flowValue = JSON.stringify(flow.value, null, 2)
-				const truncatedValue =
-					flowValue.length > MAX_RUNNABLE_CONTENT_LENGTH
-						? flowValue.slice(0, MAX_RUNNABLE_CONTENT_LENGTH) + '\n... (truncated)'
-						: flowValue
-				return JSON.stringify(
-					{
-						path: flow.path,
-						summary: flow.summary,
-						description: flow.description,
-						schema: flow.schema,
-						value: truncatedValue
-					},
-					null,
-					2
-				)
-			}
-		} catch (error) {
-			const errorMessage = error instanceof Error ? error.message : String(error)
-			toolCallbacks.setToolStatus(toolId, {
-				content: `Error getting ${type} details`,
-				error: errorMessage
-			})
-			return `Error getting ${type} details for "${path}": ${errorMessage}`
-		}
-	}
-})

@@ -19,6 +19,7 @@ export const AUDIT_OPERATIONS: string[] = [
 	'apps.grant_acl',
 	'apps.on_behalf_of',
 	'apps.revoke_acl',
+	'apps.run_approve',
 	'apps.update',
 	'azure_triggers.create',
 	'azure_triggers.delete',
