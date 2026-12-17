@@ -30,6 +30,8 @@ const MAX_IMAGES_PER_CHAT = 30
 /** Marks a persisted image whose bytes live in the `images` store. */
 const IMAGE_REF_PREFIX = 'wm-image:'
 
+type ChatRecord = ChatSchema['chats']['value']
+
 interface ChatSchema extends IDBSchema {
 	chats: {
 		key: string
@@ -468,7 +470,7 @@ export default class HistoryManager {
 		const updated = { ...snapshot, sessionId }
 		this.savedChats = { ...this.savedChats, [chatId]: updated }
 		await this.enqueueDbWrite(async (db) => {
-			await db.put('chats', updated)
+			await this.#putChat(db, updated)
 			markSessionDirty(sessionId, chatId, emailOfScopedKey(DB_NAME, db.name))
 		})
 	}
@@ -479,7 +481,7 @@ export default class HistoryManager {
 		const updated = { ...$state.snapshot(existing), modelNotes: notes }
 		this.savedChats = { ...this.savedChats, [chatId]: updated }
 		await this.enqueueDbWrite(async (db) => {
-			await db.put('chats', updated)
+			await this.#putChat(db, updated)
 			if (updated.sessionId) {
 				markSessionDirty(updated.sessionId, chatId, emailOfScopedKey(DB_NAME, db.name))
 			}
@@ -509,15 +511,34 @@ export default class HistoryManager {
 		// The backup pushes a chat, and a restore overwrites one, only when lastModified moves.
 		const lastModified = Date.now()
 		await this.enqueueDbWrite(async (db) => {
-			const record = (await db.get('chats', chatId)) ?? $state.snapshot(existing)
+			// One transaction: another tab's write can't land between the read and the write.
+			const tx = db.transaction('chats', 'readwrite')
+			const record = (await tx.store.get(chatId)) ?? $state.snapshot(existing)
 			pins = change(record.pinnedMessages ?? [])
-			await db.put('chats', { ...record, pinnedMessages: pins, lastModified })
+			await tx.store.put({ ...record, pinnedMessages: pins, lastModified })
+			await tx.done
 			if (record.sessionId) {
 				markSessionDirty(record.sessionId, chatId, emailOfScopedKey(DB_NAME, db.name))
 			}
 		})
 		this.#setCachedPins(chatId, pins, lastModified)
 		return pins
+	}
+
+	/**
+	 * Writes a chat record with the pins stored under it rather than this tab's copy: only
+	 * updatePinnedMessages changes pins, possibly from another tab of the session. The read and
+	 * the write share one transaction, so no other tab's write lands between them.
+	 */
+	async #putChat(db: IDBPDatabase<ChatSchema>, record: ChatRecord, keepStoredPins = true) {
+		const tx = db.transaction('chats', 'readwrite')
+		const stored = keepStoredPins ? await tx.store.get(record.id) : undefined
+		const pins = stored ? stored.pinnedMessages : record.pinnedMessages
+		await tx.store.put({ ...record, pinnedMessages: pins })
+		await tx.done
+		if (JSON.stringify(pins) !== JSON.stringify(record.pinnedMessages)) {
+			this.#setCachedPins(record.id, pins)
+		}
 	}
 
 	#setCachedPins(chatId: string, pins: PinnedMessage[] | undefined, lastModified?: number) {
@@ -818,17 +839,7 @@ export default class HistoryManager {
 				// until the next successful save's delete pass reclaims them.
 				const keep = this.keptImageIds(refs)
 				await this.writeKeptImageBlobs(db, updatedChat.id, blobs, keep)
-				// Pins are written straight to the stored record, possibly by another tab of this
-				// session, so the stored ones win over this tab's copy.
-				const stored = pinsUnsaved ? undefined : await db.get('chats', updatedChat.id)
-				if (
-					stored &&
-					JSON.stringify(stored.pinnedMessages) !== JSON.stringify(updatedChat.pinnedMessages)
-				) {
-					updatedChat.pinnedMessages = stored.pinnedMessages
-					this.#setCachedPins(updatedChat.id, stored.pinnedMessages)
-				}
-				await db.put('chats', updatedChat)
+				await this.#putChat(db, updatedChat, !pinsUnsaved)
 				if (updatedChat.sessionId) {
 					markSessionDirty(
 						updatedChat.sessionId,
