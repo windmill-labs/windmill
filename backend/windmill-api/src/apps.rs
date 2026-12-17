@@ -542,7 +542,7 @@ pub struct PolicyTriggerableInputs {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     viewer_data_access: bool,
     /// The script version a `script/<path>` runnable runs, as a flow step's `hash` pins it.
-    /// Dispatched by the hash alone: the path in the key is not consulted.
+    /// A run refuses a hash that is not a version of that path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hash: Option<ScriptHash>,
 }
@@ -2123,7 +2123,8 @@ pub async fn build_embed_token_response(
             match live_app_version(db, w_id, app_path).await? {
                 Some((policy_text, Some(d))) => {
                     let full_policy: Policy = serde_json::from_str(&policy_text)?;
-                    let review = review_app(db, w_id, app_path, authed, &full_policy, &d).await?;
+                    let review =
+                        review_app(db, w_id, app_path, authed, &full_policy, &d).await?;
                     let version = d.id;
                     let prompt = (!review.approved).then(|| RunApprovalPrompt {
                         version,
@@ -2407,8 +2408,7 @@ fn app_inline_runnables(value: &serde_json::Value) -> Vec<AppRunnableView> {
                         if language.as_deref() != Some("frontend") {
                             out.push(AppRunnableView {
                                 kind: "inline".to_string(),
-                                name: text(m, "name")
-                                    .unwrap_or_else(|| "Inline script".to_string()),
+                                name: text(m, "name").unwrap_or_else(|| "Inline script".to_string()),
                                 path: None,
                                 language,
                                 content: Some(content),
@@ -2534,11 +2534,7 @@ async fn readable_app_version(
     let (app_id, policy_text, id, deployed_by, deployed_at, value, raw_app, edited_by, edited_at) =
         not_found_if_none(row, "App", path)?;
     let view = parse_embed_policy(&policy_text)?;
-    let sdk_scopes = if raw_app && view.sandbox {
-        view.frontend_sdk_scopes
-    } else {
-        vec![]
-    };
+    let sdk_scopes = if raw_app && view.sandbox { view.frontend_sdk_scopes } else { vec![] };
     Ok(ReadableAppVersion {
         app_id,
         runs_as_viewer: view.viewer_execution || !sdk_scopes.is_empty(),
@@ -2642,11 +2638,7 @@ async fn get_app_run_approval(
         settings_digest: review.review_digest.to_string(),
         deployed_by: app.deployed.deployed_by,
         deployed_at: app.deployed.deployed_at,
-        settings_edited_by: app
-            .deployed
-            .policy_edited
-            .as_ref()
-            .map(|(by, _)| by.clone()),
+        settings_edited_by: app.deployed.policy_edited.as_ref().map(|(by, _)| by.clone()),
         runnables,
         sdk_scopes: app.sdk_scopes,
         changes,
@@ -2685,11 +2677,8 @@ async fn approve_app_run(
             ),
         ));
     }
-    let runnable_versions: BTreeMap<String, i64> = review
-        .pins
-        .iter()
-        .map(|(k, pin)| (k.clone(), pin.version))
-        .collect();
+    let runnable_versions: BTreeMap<String, i64> =
+        review.pins.iter().map(|(k, pin)| (k.clone(), pin.version)).collect();
     let mut tx = db.begin().await?;
     crate::run_approval::record(
         &mut tx,
@@ -6218,15 +6207,7 @@ async fn app_deployers_exempt(
     deployed: &DeployedVersion,
 ) -> Result<bool> {
     use crate::run_approval::needs_approval;
-    if needs_approval(
-        db,
-        w_id,
-        &authed.email,
-        &deployed.deployed_by,
-        deployed.deployed_at,
-    )
-    .await?
-    {
+    if needs_approval(db, w_id, &authed.email, &deployed.deployed_by, deployed.deployed_at).await? {
         return Ok(false);
     }
     Ok(match &deployed.policy_edited {
@@ -6368,26 +6349,23 @@ async fn live_app_version(
     .bind(w_id)
     .fetch_optional(db)
     .await?;
-    Ok(row.map(
-        |(policy, id, deployed_by, deployed_at, edited_by, edited_at)| {
-            let deployed = match (id, deployed_by, deployed_at) {
-                (Some(id), Some(deployed_by), Some(deployed_at)) => Some(DeployedVersion {
-                    id,
-                    deployed_by,
-                    deployed_at,
-                    settings_digest: settings_digest(&policy),
-                    policy_edited: edited_by.zip(edited_at),
-                }),
-                _ => None,
-            };
-            (policy, deployed)
-        },
-    ))
+    Ok(row.map(|(policy, id, deployed_by, deployed_at, edited_by, edited_at)| {
+        let deployed = match (id, deployed_by, deployed_at) {
+            (Some(id), Some(deployed_by), Some(deployed_at)) => Some(DeployedVersion {
+                id,
+                deployed_by,
+                deployed_at,
+                settings_digest: settings_digest(&policy),
+                policy_edited: edited_by.zip(edited_at),
+            }),
+            _ => None,
+        };
+        (policy, deployed)
+    }))
 }
 
 async fn load_deployed_policy(db: &DB, w_id: &str, path: &str) -> Result<DeployedPolicy> {
-    let (policy, deployed) =
-        not_found_if_none(live_app_version(db, w_id, path).await?, "App", path)?;
+    let (policy, deployed) = not_found_if_none(live_app_version(db, w_id, path).await?, "App", path)?;
     let policy: Policy = empty_triggerables(serde_json::from_str(&policy)?);
     let ctx_inputs = deployed_ctx_inputs(db, w_id, path, deployed.as_ref().map(|d| d.id)).await?;
     Ok(DeployedPolicy { policy, ctx_inputs, deployed })
@@ -6777,15 +6755,8 @@ async fn execute_component(
             if let Some(authed) = opt_authed.as_ref() {
                 let p = &deployed_policy;
                 if from_cache
-                    && !viewer_runs_approved(
-                        &db,
-                        &w_id,
-                        path,
-                        authed,
-                        &p.policy,
-                        p.deployed.as_ref(),
-                    )
-                    .await?
+                    && !viewer_runs_approved(&db, &w_id, path, authed, &p.policy, p.deployed.as_ref())
+                        .await?
                 {
                     deployed_policy = Arc::new(load_deployed_policy(&db, &w_id, path).await?);
                 }
@@ -7303,15 +7274,8 @@ async fn execute_component(
                     opt_authed.as_ref(),
                 ) {
                     let key = format!("agent/{}", agent.strip_prefix('/').unwrap_or(agent));
-                    if !named_runnable_run_approved(
-                        &db,
-                        &w_id,
-                        path,
-                        authed,
-                        &key,
-                        turn.value_digest,
-                    )
-                    .await?
+                    if !named_runnable_run_approved(&db, &w_id, path, authed, &key, turn.value_digest)
+                        .await?
                     {
                         return Err(run_approval_required(path));
                     }
@@ -7378,9 +7342,9 @@ async fn execute_component(
                             db_authed, &db, &w_id, hash.0,
                         )
                         .await?;
-                        // The caller's scope was checked against the path, so the version must
-                        // be one of it.
-                        if is_preview && info.path != runnable.path() {
+                        // Scopes, the job's path and a viewer's approval prompt all read the path,
+                        // so the version must be one of it.
+                        if info.path != runnable.path() {
                             return Err(Error::BadRequest(format!(
                                 "Version {hash} is not a version of {}",
                                 runnable.path()
@@ -8610,17 +8574,18 @@ async fn get_on_behalf_authed_from_app(
             None => None,
         };
         app_found = policy_o.is_some();
-        policy_o.unwrap_or_else(|| Policy {
-            stated_execution_mode: Some(ExecutionMode::Viewer),
-            triggerables: None,
-            triggerables_v2: None,
-            on_behalf_of: None,
-            on_behalf_of_email: None,
-            s3_inputs: None,
-            allowed_s3_keys: None,
-            sandbox: None,
-            frontend_sdk_scopes: None,
-        })
+        policy_o
+            .unwrap_or_else(|| Policy {
+                stated_execution_mode: Some(ExecutionMode::Viewer),
+                triggerables: None,
+                triggerables_v2: None,
+                on_behalf_of: None,
+                on_behalf_of_email: None,
+                s3_inputs: None,
+                allowed_s3_keys: None,
+                sandbox: None,
+                frontend_sdk_scopes: None,
+            })
     };
 
     let opt_authed = guest_caller_for_mode(opt_authed.clone(), policy.execution_mode(), path)?;
@@ -9829,8 +9794,8 @@ mod embed_token_tests {
 #[cfg(test)]
 mod operator_app_tests {
     use super::{
-        check_operator_composed_app, require_isolation_unless_optional, AppRunnableKind,
-        BuilderAppWrite, Policy,
+        check_operator_composed_app, declared_runnables, require_isolation_unless_optional,
+        split_pinned_script, AppRunnableKind, BuilderAppWrite, Policy, ScriptHash,
     };
     use windmill_common::error::Result;
     use windmill_common::worker::to_raw_value;
@@ -9841,6 +9806,22 @@ mod operator_app_tests {
             "triggerables_v2": triggerables_v2,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_locked_script_is_approved_at_its_version_apart_from_its_path() {
+        let policy = builder_policy(serde_json::json!({
+            "a:script/f/x/s": {"static_inputs": {}, "one_of_inputs": {}, "hash": "00000000000000ab"},
+            "b:script/f/x/s": {"static_inputs": {}, "one_of_inputs": {}},
+        }));
+        let declared = declared_runnables(&policy);
+        assert!(declared.contains("script/f/x/s@00000000000000ab"));
+        assert!(declared.contains("script/f/x/s"));
+        assert_eq!(
+            split_pinned_script("f/x/s@00000000000000ab"),
+            Some(("f/x/s", ScriptHash(0xab)))
+        );
+        assert_eq!(split_pinned_script("f/x/s"), None);
     }
 
     fn path_runnable(path: &str, run_type: &str) -> serde_json::Value {
