@@ -1,0 +1,59 @@
+import { SvelteSet } from 'svelte/reactivity'
+import { AiService } from '$lib/gen'
+import { serviceFaviconHost } from './linkServices/index'
+
+export type LinkPreview = { title?: string; description?: string; site_name?: string }
+
+const previews = new Map<string, Promise<LinkPreview>>()
+
+/** One request per URL per page load; a failed request reads as an empty preview. */
+export function loadLinkPreview(workspace: string, url: string): Promise<LinkPreview> {
+	let preview = previews.get(url)
+	if (!preview) {
+		preview = AiService.getLinkPreview({ workspace, url }).catch(() => ({}))
+		previews.set(url, preview)
+	}
+	return preview
+}
+
+/** Hosts whose favicon failed to load; shared so every link to one host gives up together. */
+export const failedFaviconHosts = new SvelteSet<string>()
+
+// Favicons come from Google's public favicon service, which learns each hostname from the
+// user's browser. Hit gstatic directly rather than www.google.com/s2/favicons: the s2 redirect
+// hop carries no Cross-Origin-Resource-Policy header, so a cross-origin isolated page would
+// block the image. The gstatic endpoint responds with CORP: cross-origin.
+export function faviconUrl(hostname: string): string {
+	return `https://t3.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://${encodeURIComponent(hostname)}&size=64`
+}
+
+const PRIVATE_SUFFIXES = [
+	'.local',
+	'.internal',
+	'.lan',
+	'.home',
+	'.corp',
+	'.intranet',
+	'.localhost'
+]
+
+/**
+ * The hostname of an http(s) link that may be sent to the favicon service, or undefined.
+ * Excludes the Windmill server itself, IP literals and single-label or private-suffix names:
+ * those name internal services, which must not reach a third party.
+ */
+export function faviconHostname(href: string | undefined): string | undefined {
+	if (!href) return undefined
+	let url: URL
+	try {
+		url = new URL(href, window.location.href)
+	} catch {
+		return undefined
+	}
+	if (url.protocol !== 'https:' && url.protocol !== 'http:') return undefined
+	if (url.origin === window.location.origin) return undefined
+	const host = url.hostname.toLowerCase()
+	if (!host.includes('.') || host.startsWith('[') || /^[\d.]+$/.test(host)) return undefined
+	if (host === 'localhost' || PRIVATE_SUFFIXES.some((s) => host.endsWith(s))) return undefined
+	return serviceFaviconHost(host) ?? host.replace(/^www\./, '')
+}
