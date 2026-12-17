@@ -17,8 +17,10 @@ SET slack_connection_kind = CASE
         WHEN slack_oauth_client_id IS NOT NULL AND slack_signing_secret IS NOT NULL
             THEN slack_connection_notice
         ELSE 'Windmill has not yet confirmed which Slack app this workspace''s Slack connection '
-            || 'was made with. Unless it can, the connection stops receiving commands and messages '
-            || 'on ' || to_char(now() + interval '30 days', 'YYYY-MM-DD')
+            || 'was made with. Running /windmill once in a channel the bot can post in, such as a '
+            || 'public channel it is a member of, or mentioning the bot, confirms it. Unless it is '
+            || 'confirmed, the connection stops receiving commands and messages on '
+            || to_char(now() + interval '30 days', 'YYYY-MM-DD')
             || '. Reconnect Slack before then to keep it.' END
 WHERE slack_team_id IS NOT NULL AND slack_connection_kind IS NULL;
 

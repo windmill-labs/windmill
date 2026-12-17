@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE workspace_settings\n         SET slack_connection_notice = 'Windmill has not yet confirmed which Slack app this '\n             || 'workspace''s Slack connection was made with. Its last check, from a /windmill '\n             || 'command, was refused by Slack (' || $2 || '), usually because the bot cannot post '\n             || 'in the channel the command was run in. Running /windmill once in a channel the bot '\n             || 'can post in, '\n             || 'such as a public channel it is a member of, confirms it. Unless it is confirmed, '\n             || 'the connection stops receiving commands and messages on '\n             || to_char(slack_confirm_by, 'YYYY-MM-DD') || '. Reconnect Slack before then to keep it.'\n         WHERE workspace_id = $1 AND slack_connection_kind = 'unconfirmed'\n             AND slack_confirm_by IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0ab71077505afff11ee400c21b5da0ebca38d099b12e42fa4482e058d68f3bdc"
+}

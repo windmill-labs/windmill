@@ -247,7 +247,11 @@ pub async fn verify_slack_request(
         let seen = (instance_verified == Some(true))
             .then(|| seen_app_bot(team_id, api_app_id, body))
             .flatten();
-        windmill_common::slack_binding::confirm_soon(db, unconfirmed, seen);
+        // Only a request a secret verified starts calls to Slack with a workspace's token.
+        let signed = instance_verified == Some(true)
+            || candidates.iter().any(|c| c.3 == Some(true));
+        let channel = signed.then(|| request_channel(body)).flatten();
+        windmill_common::slack_binding::confirm_soon(db, unconfirmed, seen, channel);
     }
     if candidates.is_empty() {
         // Signed by a shared secret and taken by no workspace of the team: those connected through
@@ -288,6 +292,20 @@ pub async fn verify_slack_request(
         req.app_named.retain(|w| req.verified.contains(w));
     }
     Ok(req)
+}
+
+/// The channel a slash command was run in, or an event happened in.
+#[cfg(feature = "oauth2")]
+fn request_channel(body: &str) -> Option<String> {
+    let from_form = url::form_urlencoded::parse(body.as_bytes())
+        .find(|(k, _)| k == "channel_id")
+        .map(|(_, v)| v.into_owned());
+    from_form
+        .or_else(|| {
+            let event = serde_json::from_str::<serde_json::Value>(body).ok()?;
+            event["event"]["channel"].as_str().map(str::to_string)
+        })
+        .filter(|c| !c.is_empty())
 }
 
 /// The sending app's bot user in `team_id`, from the `authorizations` Slack lists in the events it
@@ -1493,6 +1511,14 @@ mod tests {
         assert_eq!(
             super::seen_app_bot("T1", Some("AONE"), "command=%2Fwindmill"),
             None
+        );
+        assert_eq!(
+            super::request_channel("command=%2Fwindmill&channel_id=C123&text=hi"),
+            Some("C123".to_string())
+        );
+        assert_eq!(
+            super::request_channel(r#"{"event": {"type": "app_mention", "channel": "C9"}}"#),
+            Some("C9".to_string())
         );
 
         // A workspace app whose secret is also the instance's may be the instance's app: a

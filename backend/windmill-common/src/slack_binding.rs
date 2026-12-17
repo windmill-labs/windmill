@@ -150,6 +150,76 @@ pub async fn token_app(token: &str, bot_id: Option<&str>) -> AppCheck {
     }
 }
 
+/// The app of a bot token, from the message Slack returns when the token schedules one in
+/// `channel` of `team_id`. It needs only `chat:write`, which every connection has, and nothing is
+/// posted: the message is deleted at once, and set far enough ahead that a failed deletion leaves
+/// time to delete it by hand. Slack refuses it where the bot cannot post (a private channel it is
+/// not in, a direct message).
+pub async fn scheduled_message_app(token: &str, team_id: &str, channel: &str) -> AppCheck {
+    let post_at = chrono::Utc::now().timestamp() + 100 * 24 * 3600;
+    let call = |method: &'static str, body: serde_json::Value| async move {
+        let call = async {
+            HTTP_CLIENT
+                .post(slack_api_url(method))
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+                .await?
+                .json::<serde_json::Value>()
+                .await
+        };
+        match tokio::time::timeout(Duration::from_secs(5), call).await {
+            Ok(Ok(body)) => Ok(body),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("Slack did not answer in time".to_string()),
+        }
+    };
+    let text = "Windmill checked which Slack app this workspace is connected with. This scheduled \
+                message should have been deleted right away: you can delete it.";
+    let body = match call(
+        "chat.scheduleMessage",
+        serde_json::json!({ "channel": channel, "text": text, "post_at": post_at }),
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(e) => return AppCheck::Unreachable(e),
+    };
+    if body["ok"].as_bool() != Some(true) {
+        return match body["error"].as_str().unwrap_or("unknown_error") {
+            e @ ("ratelimited" | "internal_error" | "fatal_error" | "service_unavailable"
+            | "request_timeout") => AppCheck::Unreachable(e.to_string()),
+            e => AppCheck::NotNamed(e.to_string()),
+        };
+    }
+    if let (Some(id), Some(channel)) = (
+        body["scheduled_message_id"].as_str(),
+        body["channel"].as_str(),
+    ) {
+        let deleted = call(
+            "chat.deleteScheduledMessage",
+            serde_json::json!({ "channel": channel, "scheduled_message_id": id }),
+        )
+        .await;
+        if !deleted.is_ok_and(|d| d["ok"].as_bool() == Some(true)) {
+            tracing::warn!(
+                channel,
+                scheduled_message_id = id,
+                "could not delete the Slack message scheduled to confirm a connection's app"
+            );
+        }
+    }
+    let message = &body["message"];
+    let app = message["app_id"]
+        .as_str()
+        .or(message["bot_profile"]["app_id"].as_str())
+        .filter(|a| !a.is_empty());
+    match (app, message["team"].as_str()) {
+        (Some(app), Some(team)) if team == team_id => AppCheck::Named(app.to_string()),
+        _ => AppCheck::NotNamed("the scheduled message named no app of the team".to_string()),
+    }
+}
+
 /// The token's team and, when Slack names it, its app, refusing a token Slack does not report as
 /// issued in `team_id`.
 pub async fn token_owner_for_team(token: &str, team_id: &str) -> Result<(String, Option<String>)> {
@@ -305,13 +375,19 @@ pub struct AppBot {
 
 /// Confirms an `unconfirmed` connection of `w_id` once Slack shows which app its bot token belongs
 /// to: it then becomes a connection of that app, of the kind whose secret already verifies it
-/// (see [`set_confirmed`]). Slack shows it through `bots.info` to a token with `users:read`, or
+/// (see [`set_confirmed`]). Slack shows it through `bots.info` to a token with `users:read`,
 /// through the token's bot user being `seen`'s, or that of the token of a connection in the team
-/// whose app is known. The connection is removed, and the workspace's admins told to reconnect,
+/// whose app is known, or in a message the token schedules in `channel`, where a request of the
+/// team came from (see [`scheduled_message_app`]). The connection is removed, and the workspace's admins told to reconnect,
 /// when its bot token is missing, refused or of another team, or once `slack_confirm_by` has
 /// passed without confirmation. A connection a server predating kinds wrote is classified first
 /// (see [`classify_unkinded`]).
-pub async fn confirm_connection(db: &DB, w_id: &str, seen: Option<&AppBot>) -> Result<()> {
+pub async fn confirm_connection(
+    db: &DB,
+    w_id: &str,
+    seen: Option<&AppBot>,
+    channel: Option<&str>,
+) -> Result<()> {
     let Some(row) = sqlx::query!(
         "SELECT slack_team_id AS \"team_id!\", slack_name, slack_connection_kind AS kind,
                 COALESCE(slack_confirm_by <= now(), false) AS \"expired!\"
@@ -338,10 +414,26 @@ pub async fn confirm_connection(db: &DB, w_id: &str, seen: Option<&AppBot>) -> R
             let app_id = match token_app(&token, bot_id.as_deref()).await {
                 AppCheck::Named(app_id) => Some(app_id),
                 AppCheck::Unreachable(_) => None,
-                AppCheck::NotNamed(_) => match bot_user_id {
-                    Some(user) => app_of_bot_user(db, w_id, &team_id, &user, seen).await?,
-                    None => None,
-                },
+                AppCheck::NotNamed(_) => {
+                    let by_user = match bot_user_id {
+                        Some(user) => app_of_bot_user(db, w_id, &team_id, &user, seen).await?,
+                        None => None,
+                    };
+                    match (by_user, channel) {
+                        (Some(app_id), _) => Some(app_id),
+                        (None, Some(channel)) => {
+                            match scheduled_message_app(&token, &team_id, channel).await {
+                                AppCheck::Named(app_id) => Some(app_id),
+                                AppCheck::NotNamed(e) => {
+                                    note_check_refused(db, w_id, &e).await?;
+                                    None
+                                }
+                                AppCheck::Unreachable(_) => None,
+                            }
+                        }
+                        (None, None) => None,
+                    }
+                }
             };
             if let Some(app_id) = app_id {
                 return set_confirmed(db, w_id, &team_id, &app_id).await;
@@ -362,6 +454,29 @@ pub async fn confirm_connection(db: &DB, w_id: &str, seen: Option<&AppBot>) -> R
         }
         None => Ok(()),
     }
+}
+
+/// Tells the workspace's admins why the check a `/windmill` command started did not confirm its
+/// connection, with Slack's answer, and what confirms it.
+async fn note_check_refused(db: &DB, w_id: &str, slack_error: &str) -> Result<()> {
+    sqlx::query!(
+        "UPDATE workspace_settings
+         SET slack_connection_notice = 'Windmill has not yet confirmed which Slack app this '
+             || 'workspace''s Slack connection was made with. Its last check, from a /windmill '
+             || 'command, was refused by Slack (' || $2 || '), usually because the bot cannot post '
+             || 'in the channel the command was run in. Running /windmill once in a channel the bot '
+             || 'can post in, '
+             || 'such as a public channel it is a member of, confirms it. Unless it is confirmed, '
+             || 'the connection stops receiving commands and messages on '
+             || to_char(slack_confirm_by, 'YYYY-MM-DD') || '. Reconnect Slack before then to keep it.'
+         WHERE workspace_id = $1 AND slack_connection_kind = 'unconfirmed'
+             AND slack_confirm_by IS NOT NULL",
+        w_id,
+        slack_error
+    )
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 /// Records the kind of a connection a server predating kinds wrote after the migration, from
@@ -522,9 +637,13 @@ const CONFIRM_RETRY: Duration = Duration::from_secs(5 * 60);
 /// Confirms these connections in the background, at most once per [`CONFIRM_RETRY`] each, and
 /// once more for each app bot `seen` in that time: a request from their team reached them while
 /// unconfirmed.
-pub fn confirm_soon(db: &DB, w_ids: Vec<String>, seen: Option<AppBot>) {
+pub fn confirm_soon(db: &DB, w_ids: Vec<String>, seen: Option<AppBot>, channel: Option<String>) {
     let now = Instant::now();
-    let seen_key = seen.as_ref().map_or("", |s| s.bot_user_id.as_str()).to_string();
+    let seen_key = format!(
+        "{}/{}",
+        seen.as_ref().map_or("", |s| s.bot_user_id.as_str()),
+        channel.as_deref().unwrap_or("")
+    );
     let due: Vec<String> = {
         let mut confirming = CONFIRMING.lock().unwrap();
         let confirming = confirming.get_or_insert_with(HashMap::new);
@@ -543,9 +662,11 @@ pub fn confirm_soon(db: &DB, w_ids: Vec<String>, seen: Option<AppBot>) {
     };
     for w_id in due {
         let db = db.clone();
-        let seen = seen.clone();
+        let (seen, channel) = (seen.clone(), channel.clone());
         tokio::spawn(async move {
-            if let Err(e) = confirm_connection(&db, &w_id, seen.as_ref()).await {
+            if let Err(e) =
+                confirm_connection(&db, &w_id, seen.as_ref(), channel.as_deref()).await
+            {
                 tracing::warn!(workspace_id = %w_id, "could not confirm the Slack connection: {e}");
             }
         });
@@ -581,7 +702,7 @@ pub async fn check_unconfirmed_bindings(db: &DB) {
     };
     let next = batch.last().cloned();
     for w_id in batch {
-        if let Err(e) = confirm_connection(db, &w_id, None).await {
+        if let Err(e) = confirm_connection(db, &w_id, None, None).await {
             tracing::warn!(workspace_id = %w_id, "could not check the Slack connection: {e}");
         }
     }
@@ -614,8 +735,11 @@ mod tests {
     use axum::{http::HeaderMap, routing::post, Json, Router};
     use serde_json::json;
 
-    /// Answers as Slack does: `auth.test` names the team and bot user but never an app, and
-    /// `bots.info` names the bot's app only to a token with `users:read`. `xoxb-plain` has the bot
+    static DELETED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Answers as Slack does: `auth.test` names the team and bot user but never an app,
+    /// `bots.info` names the bot's app only to a token with `users:read`, and a scheduled message
+    /// names it where the bot can post. `xoxb-plain` has the bot
     /// user of `xoxb-users-read`, of app A1; `xoxb-unknown` and `xoxb-seen` are other apps' bots.
     async fn start_slack_stand_in() {
         fn token(headers: &HeaderMap) -> String {
@@ -645,6 +769,30 @@ mod tests {
                     } else {
                         json!({"ok": false, "error": "missing_scope", "needed": "users:read"})
                     })
+                }),
+            )
+            .route(
+                "/chat.scheduleMessage",
+                post(
+                    |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                        Json(match (token(&headers).as_str(), body["channel"].as_str()) {
+                            ("xoxb-unknown", Some("CPUBLIC")) => json!({
+                                "ok": true, "channel": "CPUBLIC", "scheduled_message_id": "Q1",
+                                "message": {"bot_id": "B2", "app_id": "A4", "team": "T1",
+                                    "bot_profile": {"app_id": "A4"}},
+                            }),
+                            _ => json!({"ok": false, "error": "not_in_channel"}),
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/chat.deleteScheduledMessage",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    if body["scheduled_message_id"] == "Q1" {
+                        DELETED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Json(json!({"ok": true}))
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -696,7 +844,8 @@ mod tests {
                  ('w-old-unknown', 'w-old-unknown', 'o'), ('w-old-seen', 'w-old-seen', 'o'),
                  ('w-old-own', 'w-old-own', 'o'), ('w-old-team', 'w-old-team', 'o'),
                  ('w-old-no-token', 'w-old-no-token', 'o'), ('w-old-own-app', 'w-old-own-app', 'o'),
-                 ('w-old-late', 'w-old-late', 'o'), ('w-unkinded', 'w-unkinded', 'o');
+                 ('w-old-late', 'w-old-late', 'o'), ('w-unkinded', 'w-unkinded', 'o'),
+                 ('w-old-cmd', 'w-old-cmd', 'o');
              INSERT INTO workspace_settings (workspace_id, slack_oauth_client_id,
                  slack_signing_secret, slack_team_id, slack_app_id, slack_connection_kind)
              VALUES ('w-plain', NULL, NULL, NULL, NULL, NULL),
@@ -710,7 +859,8 @@ mod tests {
                  ('w-old-no-token', NULL, NULL, 'T1', NULL, 'unconfirmed'),
                  ('w-old-own-app', 'client', NULL, 'T1', NULL, 'unconfirmed'),
                  ('w-old-late', NULL, NULL, 'T1', NULL, 'unconfirmed'),
-                 ('w-unkinded', NULL, NULL, 'T1', 'A2', NULL);
+                 ('w-unkinded', NULL, NULL, 'T1', 'A2', NULL),
+                 ('w-old-cmd', NULL, NULL, 'T1', NULL, 'unconfirmed');
              UPDATE workspace_settings SET slack_confirm_by = now() + interval '1 day'
              WHERE slack_connection_kind = 'unconfirmed';
              UPDATE workspace_settings SET slack_confirm_by = now() - interval '1 day'
@@ -725,6 +875,7 @@ mod tests {
                  ('w-old-team', 'f/slack_bot/bot_token', 'xoxb-other', false, ''),
                  ('w-old-own-app', 'f/slack_bot/bot_token', 'xoxb-plain', false, ''),
                  ('w-old-late', 'f/slack_bot/bot_token', 'xoxb-unknown', false, ''),
+                 ('w-old-cmd', 'f/slack_bot/bot_token', 'xoxb-unknown', false, ''),
                  ('w-own', 'f/slack_bot/bot_token', 'xoxb-plain', false, '')",
         )
         .execute(&db)
@@ -747,14 +898,26 @@ mod tests {
         assert!(super::command_script_taken(&mut conn, "w-old-no-token").await?);
         super::check_unconfirmed_bindings(&db).await;
         let seen = super::AppBot { app_id: "A3".into(), bot_user_id: "U3".into() };
-        super::confirm_connection(&db, "w-old-seen", Some(&seen)).await?;
-        super::confirm_connection(&db, "w-old-unknown", Some(&seen)).await?;
+        super::confirm_connection(&db, "w-old-seen", Some(&seen), None).await?;
+        super::confirm_connection(&db, "w-old-unknown", Some(&seen), None).await?;
+        // A message its token schedules where its bot can post names its app; a channel where it
+        // cannot leaves it as it is, telling why.
+        super::confirm_connection(&db, "w-old-cmd", None, Some("CPRIVATE")).await?;
+        let notice: Option<String> = sqlx::query_scalar(
+            "SELECT slack_connection_notice FROM workspace_settings WHERE workspace_id = 'w-old-cmd'",
+        )
+        .fetch_one(&db)
+        .await?;
+        assert!(notice.is_some_and(|n| n.contains("(not_in_channel)")));
+        super::confirm_connection(&db, "w-old-cmd", None, Some("CPUBLIC")).await?;
+        assert_eq!(DELETED.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(
             rows(&db).await?,
             vec![
                 row("w-known", Some("T1"), Some("A1"), Some("instance")),
                 // The bot user of w-known's token, without users:read.
                 row("w-old", Some("T1"), Some("A1"), Some("instance")),
+                row("w-old-cmd", Some("T1"), Some("A4"), Some("instance")),
                 row("w-old-late", None, None, None),
                 row("w-old-no-token", None, None, None),
                 row("w-old-own", Some("T1"), None, Some("own")),
