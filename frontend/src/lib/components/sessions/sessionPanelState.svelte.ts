@@ -6,16 +6,57 @@ const OPEN_KEY = 'session-panel-open'
  * it is then drawn over the transcript, and starts closed. */
 export const SESSION_PANEL_DOCK_MIN_PX = 1100
 
+// One choice for every session, kept across reloads.
 let dockedOpen = $state(getLocalSetting(OPEN_KEY) !== 'false')
 
-/** Whether the docked panel is open: one choice for every session, kept across reloads. */
-export const sessionPanelPreference = {
-	get dockedOpen() {
-		return dockedOpen
-	},
-	set dockedOpen(open: boolean) {
-		dockedOpen = open
-		storeLocalSetting(OPEN_KEY, String(open))
+/**
+ * One session's panel. Several sessions stay mounted at once, the ones not on screen drawn
+ * invisibly, and they share the docked panel's open state: only the session on screen may
+ * change it, and only it counts as `visible`, which is what anything treating the panel as
+ * seen by the user must read.
+ */
+export class SessionPanelState {
+	#floatingOpen = $state(false)
+	#docked: () => boolean
+	#onScreen: () => boolean
+	#hasContent: () => boolean
+
+	constructor(input: {
+		/** Whether the chat column has room for the panel beside it. */
+		docked: () => boolean
+		onScreen: () => boolean
+		/** Whether the panel has anything to list; it isn't drawn otherwise. */
+		hasContent: () => boolean
+	}) {
+		this.#docked = input.docked
+		this.#onScreen = input.onScreen
+		this.#hasContent = input.hasContent
+	}
+
+	get floating(): boolean {
+		return !this.#docked()
+	}
+
+	/** Drawn in its place, on screen or not: what the layout follows. */
+	get drawn(): boolean {
+		return (this.#docked() ? dockedOpen : this.#floatingOpen) && this.#hasContent()
+	}
+
+	/** Drawn, in the session on screen. */
+	get visible(): boolean {
+		return this.drawn && this.#onScreen()
+	}
+
+	setOpen(open: boolean) {
+		if (!this.#onScreen()) return
+		if (this.#docked()) {
+			dockedOpen = open
+			storeLocalSetting(OPEN_KEY, String(open))
+		} else this.#floatingOpen = open
+	}
+
+	toggle() {
+		this.setOpen(!this.drawn)
 	}
 }
 

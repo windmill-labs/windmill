@@ -7,7 +7,7 @@
 		MoveRight,
 		Trash2
 	} from 'lucide-svelte'
-	import { drawnIn } from './sessionPanelState.svelte'
+	import { SessionPanelState, drawnIn } from './sessionPanelState.svelte'
 	import SessionPanel from './SessionPanel.svelte'
 	import SessionPanelButton, { type SessionPanelToken } from './SessionPanelButton.svelte'
 	import SessionPanelSection from './SessionPanelSection.svelte'
@@ -69,16 +69,15 @@
 		onDelete,
 		panel
 	}: {
-		/** Where the session panel is drawn, and its state. */
+		/** Where the session panel is drawn, and what it needs from the chat around it. */
 		panel: {
 			target: HTMLElement | undefined
 			/** Where the panel's toggle is drawn, in the page header. */
 			buttonTarget: HTMLElement | undefined
-			open: boolean
-			floating: boolean
-			toggle: () => void
-			requestOpen: () => void
-			jumpToPin: (pin: PinnedMessage) => boolean
+			/** Whether the chat column has room for the panel beside it. */
+			docked: boolean
+			/** Scrolls the transcript to the pin's message; false when it has no row there. */
+			scrollToPin: (pin: PinnedMessage) => boolean
 			openSettings?: (section: AssistantSettingsSection) => void
 		}
 		session: Session
@@ -351,12 +350,16 @@
 	// The Context section has a line in every session whose chat exists, so the panel and its
 	// button are there for all of them.
 	const panelHasContent = $derived(listsItems || contextLines.length > 0)
-	const panelShown = $derived(panel.open && panelHasContent)
+	const panelState = new SessionPanelState({
+		docked: () => panel.docked,
+		onScreen: () => onScreen,
+		hasContent: () => panelHasContent
+	})
 	// The send path loads the skills and MCP servers the Context section lists, so the panel
 	// of a session opened and not sent in yet loads them as it comes into view. Not mid-turn:
 	// a refresh would invalidate the send's own, as AssistantSettingsModal's refresh explains.
 	watch(
-		[() => (onScreen && panelShown ? runtime?.manager : undefined), () => committedId],
+		[() => (panelState.visible ? runtime?.manager : undefined), () => committedId],
 		([manager]) => {
 			if (!manager || manager.loading || manager.sendInFlight) return
 			void manager.refreshGlobalSkills()
@@ -368,11 +371,18 @@
 	const panelTarget = $derived(panel.target)
 	const panelButtonTarget = $derived(panel.buttonTarget)
 
+	function jumpToPin(pin: PinnedMessage): boolean {
+		const found = panel.scrollToPin(pin)
+		// Drawn over the transcript, the panel would cover the message it jumped to.
+		if (found && panelState.floating) panelState.setOpen(false)
+		return found
+	}
+
 	let panelToggle = $state<HTMLElement | undefined>(undefined)
 	let sessionPanel = $state<SessionPanel | undefined>(undefined)
 	async function togglePanel() {
-		const opensPopover = panel.floating && !panelShown
-		panel.toggle()
+		const opensPopover = panelState.floating && !panelState.drawn
+		panelState.toggle()
 		if (!opensPopover) return
 		await tick()
 		sessionPanel?.focus()
@@ -553,7 +563,7 @@
 {#if panelHasContent}
 	<div bind:this={panelToggle} class="inline-flex" {@attach drawnIn(() => panelButtonTarget)}>
 		<SessionPanelButton
-			open={panelShown}
+			open={panelState.drawn}
 			tokens={panelTokens}
 			summary={panelSummary}
 			onToggle={togglePanel}
@@ -563,17 +573,19 @@
 <!-- Beside the chat the card keeps the chat column's own margins; over it, the place it is
      drawn in positions it. -->
 <div
-	class="flex min-h-0 flex-col items-end {panelShown && !panel.floating ? 'pr-4 pt-2' : ''}"
+	class="flex min-h-0 flex-col items-end {panelState.drawn && !panelState.floating
+		? 'pr-4 pt-2'
+		: ''}"
 	{@attach drawnIn(() => panelTarget)}
 >
 	<SessionPanel
 		bind:this={sessionPanel}
-		open={panelShown}
-		floating={panel.floating}
+		open={panelState.drawn}
+		floating={panelState.floating}
 		toggle={panelToggle}
-		onToggle={panel.toggle}
+		onToggle={() => panelState.toggle()}
 	>
-		<SessionPinnedSection onJump={panel.jumpToPin} />
+		<SessionPinnedSection onJump={jumpToPin} />
 		{#if committedId && !isUnavailable}
 			{#if showBar}
 				{#if deletionOnly && compareHref}
@@ -598,15 +610,8 @@
 				<ArtifactsSegment inline />
 			{/if}
 			{#if hasJobs}
-				<!-- Background sessions stay mounted with the panel's shared state: only the one on
-				     screen may mark its jobs seen or open the panel. -->
 				<JobsSegment
-					inline={{
-						open: onScreen && panelShown,
-						requestOpen: () => {
-							if (onScreen) panel.requestOpen()
-						}
-					}}
+					inline={{ open: panelState.visible, requestOpen: () => panelState.setOpen(true) }}
 				/>
 			{/if}
 		{/if}

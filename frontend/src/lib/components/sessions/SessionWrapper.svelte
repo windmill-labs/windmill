@@ -50,7 +50,7 @@
 		Trash2
 	} from 'lucide-svelte'
 	import SessionChangesBar from './SessionChangesBar.svelte'
-	import { SESSION_PANEL_DOCK_MIN_PX, sessionPanelPreference } from './sessionPanelState.svelte'
+	import { SESSION_PANEL_DOCK_MIN_PX } from './sessionPanelState.svelte'
 	import { pinKey } from '$lib/components/copilot/chat/pinnedMessages'
 	import { sessionHandEdits } from './sessionHandEdits.svelte'
 	import SessionShareButton from './SessionShareButton.svelte'
@@ -329,13 +329,7 @@
 	let panelTarget = $state<HTMLElement | undefined>(undefined)
 	let panelButtonTarget = $state<HTMLElement | undefined>(undefined)
 	let chatColumnWidth = $state(0)
-	let panelFloatingOpen = $state(false)
 	const panelDocked = $derived(chatColumnWidth >= SESSION_PANEL_DOCK_MIN_PX)
-	const panelOpen = $derived(panelDocked ? sessionPanelPreference.dockedOpen : panelFloatingOpen)
-	function setPanelOpen(open: boolean) {
-		if (panelDocked) sessionPanelPreference.dockedOpen = open
-		else panelFloatingOpen = open
-	}
 	$effect(() => {
 		if (!onScreen) {
 			// The user left for another session or page: coming back is an activation, which
@@ -744,18 +738,8 @@
 					// With the preview in full screen the chat column has no width, and so no
 					// place for the panel its button would open.
 					buttonTarget: chatColumnWidth > 0 ? panelButtonTarget : undefined,
-					open: panelOpen,
-					floating: !panelDocked,
-					toggle: () => setPanelOpen(!panelOpen),
-					requestOpen: () => setPanelOpen(true),
-					jumpToPin: (pin) => {
-						const found =
-							aiChat?.scrollToMessage((m) => m.role === pin.role && pinKey(m) === pinKey(pin)) ??
-							false
-						// Drawn over the transcript, the panel would cover the message it jumped to.
-						if (found && !panelDocked) panelFloatingOpen = false
-						return found
-					},
+					docked: panelDocked,
+					scrollToPin: (pin) => aiChat?.scrollToMessage((m) => pinKey(m) === pinKey(pin)) ?? false,
 					openSettings: aiChat ? (section) => aiChat?.openAssistantSettings(section) : undefined
 				}}
 			/>
