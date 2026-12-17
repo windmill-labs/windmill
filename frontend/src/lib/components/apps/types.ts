@@ -192,6 +192,8 @@ export interface AppEditorProps {
 	// with its author and time. `version` and `head` differ when another deploy landed
 	// beside this one, which is when the out-of-date prompt has something to say.
 	onDeploy?: (e: { version?: number; head?: number; headBy?: string; headAt?: string }) => void
+	/** The app's details page. Given, a deploy opens it, unless the user chose to stay. */
+	detailsHref?: (path: string) => string
 	/** True for the route's own editor: its top bar becomes the page header. */
 	ownsPageHeader?: boolean
 }
