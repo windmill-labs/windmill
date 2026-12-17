@@ -352,19 +352,37 @@ Symbols, not line numbers, are cited: they drift less.
 - **OAuth login** (`oauth2_ee.rs` `login_externally`, decision in `existing_login_decision`)
   matches an existing account by lowercased email only. Same provider → login; a
   `pending_oauth` account (see `PENDING_OAUTH_LOGIN_TYPE`) is **claimed** by the first login
-  whose address the provider itself asserted (an unverified mark refuses it on cloud only, as it
-  does every login there: `email_proven`; so on self-hosted, an IdP that lets users register an
-  address they do not own can claim an invite to it) — `login_type` becomes
+  whose address the provider itself asserted (an unverified mark refuses it on cloud, and for
+  GitHub and Google everywhere, as it does every login there: `email_proven`; so on
+  self-hosted, an IdP that lets users register an address they do not own can claim an invite
+  to it) — `login_type` becomes
   the client key and the hash is nulled; otherwise `require_preexisting_user_for_oauth` decides:
   on, *every* existing account is loggable-into by any provider; off, "exists but with a
   different login type". A new account gets `login_type = <client key>`.
 - **OAuth email trust**: `LoginUserInfo.email_verified` is read leniently (bool or
-  "true"/"false" strings) and refuses a login it marks unverified on cloud only; only GitHub is
-  filtered to `primary && verified`; a missing email is derived from the profile name only with
+  "true"/"false" strings, Google's `verified_email` too) and refuses a login it marks unverified
+  on cloud, and on self-hosted too for GitHub and Google (`unverified_email_allowed`), whose
+  accounts anyone can open; only GitHub is filtered to `primary && verified`. A missing flag is
+  accepted: Microsoft's Graph userinfo never sends one, which is why its login is bound to
+  tenants instead (below). A missing email is derived from the profile name only with
   `OAUTH_ALLOW_NAME_DERIVED_EMAIL` on self-hosted, as `<name>@windmill.dev` (spaces and `@`
   become `_`), and reaches `login_externally` with `email_asserted = false`. Never the verbatim
   name, even where an account holds that address: nothing tells an account created from a name
   apart from one created from an address the provider returned.
+- **Microsoft login tenants** (`windmill-common/src/oauth2.rs`, `EntraTenancy`): a login entry
+  whose authorize URL (the built-in one for `microsoft` without `login_config`) is on an Entra
+  sign-in host, whatever its key, must name its tenants (one keyed `microsoft` on another host,
+  such as Azure AD B2C, is not an Entra login):
+  the URLs' authority is a tenant id or verified domain, or `allowed_tenants` lists tenant ids
+  (the settings page writes `organizations` with the list for several). `/common`,
+  `/organizations` and `/consumers` without a list are refused when saved, through the settings
+  API and the declarative sync alike, except for an entry already stored that way, which keeps
+  working, raises one critical alert while it stays open, and shows a warning on the settings
+  page. At the callback the ID token's `tid` must be an admitted tenant and its `iss` that
+  tenant's; a verified-domain authority is resolved to its id through the authority's OpenID
+  discovery document (cached). The ID token is read unverified: it is the token endpoint's own
+  TLS response to the client's authenticated code redemption (OIDC Core 3.1.3.7). Without an
+  ID token a single named tenant is still enforced by Entra's tenant endpoint; a list needs one.
 - **SSO claim names** (`sso_email_claim`, `sso_username_claim`, instance-wide, OIDC and SAML
   alike): a configured claim absent from a login falls back to the protocol default (OIDC
   `email` and the chain above, SAML NameID; `preferred_username` / the SAML username list),
