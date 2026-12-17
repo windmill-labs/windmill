@@ -317,6 +317,14 @@ pub fn set_workspace_payers(map: HashMap<String, String>) {
     *payers().write().unwrap_or_else(|e| e.into_inner()) = Arc::new(map);
 }
 
+/// The tenant of workspaces not yet attributed to an account: shared by workspaces of many
+/// accounts, so never refused for its stops.
+const NEW_WORKSPACES: &str = "new-workspaces";
+
+/// Starts the error of an operation that stopped itself at its time limit, followed by the
+/// limit in milliseconds.
+pub const EXTENSION_TIME_LIMIT: &str = "\u{0}time-limit:";
+
 fn groups_by_account() -> bool {
     !payers().read().unwrap_or_else(|e| e.into_inner()).is_empty()
 }
@@ -330,7 +338,7 @@ pub(crate) fn tenant_of(workspace: Option<&str>) -> Tenant {
                 Some(p) => Tenant::Payer(p.clone()),
                 // Created since the map was read: one tenant for all of them, so that creating
                 // workspaces does not make new tenants.
-                None if !map.is_empty() => Tenant::Payer(Arc::from("new-workspaces")),
+                None if !map.is_empty() => Tenant::Payer(Arc::from(NEW_WORKSPACES)),
                 None => Tenant::Payer(Arc::from(format!("workspace:{w}"))),
             }
         }
@@ -639,7 +647,7 @@ fn acquire(c: &Config, tenant: &Tenant, deadline: Instant) -> Result<(Slot, Inst
     // Only where workspaces are grouped by account, which is where they belong to many
     // organizations; refused before it enters the pool, so that it does not lower the others'
     // share.
-    if matches!(tenant, Tenant::Payer(_))
+    if matches!(tenant, Tenant::Payer(p) if &**p != NEW_WORKSPACES)
         && groups_by_account()
         && st.recent_hits(tenant, now) >= MAX_LIMIT_HITS
     {
@@ -1027,9 +1035,11 @@ fn call_as(
     };
     // Each run to the limit is of a different source, the same one being refused for a while;
     // not one that read values from its caller, which may differ the next time.
+    let stopped_itself = matches!(&outcome, Ok(Err(chain))
+        if chain.first().is_some_and(|m| m.starts_with(EXTENSION_TIME_LIMIT)));
     let ended = match &outcome {
-        Ok(_) => Ended::Finished,
-        Err(Failure::Timeout(_)) => {
+        Ok(_) if !stopped_itself => Ended::Finished,
+        Ok(_) | Err(Failure::Timeout(_)) => {
             if !asked_host {
                 remember_stopped(hash);
             }

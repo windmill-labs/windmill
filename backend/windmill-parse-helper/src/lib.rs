@@ -26,10 +26,12 @@ use std::path::PathBuf;
 pub use api::*;
 pub use config::{config as limits, Config, POOL_SIZE_ENV};
 pub use metrics::{stats, Stats};
-pub use pool::{set_workspace_payers, HELPER_ARG};
+pub use pool::{set_workspace_payers, EXTENSION_TIME_LIMIT, HELPER_ARG};
 
 /// An operation another crate runs in helper processes: it reads its input, may ask the
-/// caller for values with [`host_call`], and returns its output or an error message.
+/// caller for values with [`host_call`], and returns its output or an error message. An error
+/// that starts with [`EXTENSION_TIME_LIMIT`] is counted against the caller's account as a stop
+/// at the time limit.
 pub type ExtensionFn = fn(input: &str) -> Result<String, String>;
 
 /// In a helper process running an [`ExtensionFn`], asks the caller for a value and waits for

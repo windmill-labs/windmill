@@ -312,6 +312,17 @@ enum Host {
 impl Host {
     async fn call(&self, kind: &str, arg: String) -> String {
         match self {
+            // `results` asks for several steps at once, a JSON list of their ids, answered with
+            // the list of their answers: from a helper process, where each call is a round trip
+            // to the parent, so that the parent fetches them together.
+            Host::Client { client, by_id } if kind == "results" => {
+                let ids: Vec<String> = serde_json::from_str(&arg).unwrap_or_default();
+                let answers = futures::future::join_all(
+                    ids.iter().map(|id| host_answer(client, by_id.as_ref(), "result", id)),
+                )
+                .await;
+                serde_json::to_string(&answers).unwrap_or_else(|_| "[]".to_string())
+            }
             Host::Client { client, by_id } => host_answer(client, by_id.as_ref(), kind, &arg).await,
             Host::Parent => windmill_parse_helper::host_call(kind, &arg),
         }
@@ -577,7 +588,7 @@ pub fn register_helper_ops() {
 
 /// The time limit of an evaluation, carried through the helper's answer as text.
 #[cfg(feature = "quickjs")]
-const TIME_LIMIT_TAG: &str = "\u{0}time-limit:";
+const TIME_LIMIT_TAG: &str = windmill_parse_helper::EXTENSION_TIME_LIMIT;
 
 #[cfg(feature = "quickjs")]
 fn eval_in_this_helper(input: &str) -> Result<String, String> {
@@ -1066,6 +1077,14 @@ fn setup_results_proxy<'js>(
 
     if let Some(host) = host {
         let host_for_state = host.clone();
+        let host_for_many = host.clone();
+        globals.set(
+            "__fetchResults",
+            Func::from(Async(MutFn::new(move |step_ids: String| {
+                let host = host_for_many.clone();
+                async move { host.call("results", step_ids).await }
+            }))),
+        )?;
         globals.set(
             "__fetchResult",
             Func::from(Async(MutFn::new(move |step_id: String| {
@@ -1093,6 +1112,13 @@ fn setup_results_proxy<'js>(
 
             async function __getResult(stepId) {
                 return __throwOrParse(await __fetchResult(stepId));
+            }
+
+            async function __getResults(stepIds) {
+                const answers = JSON.parse(await __fetchResults(JSON.stringify(stepIds.map(String))));
+                return stepIds.map((_, i) => {
+                    try { return { v: __throwOrParse(answers[i]) }; } catch (e) { return { e }; }
+                });
             }
 
             async function flow_user_state(key) {
@@ -1132,10 +1158,18 @@ fn setup_results_proxy<'js>(
             for (const lit of literals) {
                 try { ids.add((0, eval)(lit)); } catch {}
             }
-            await Promise.all([...ids].map((id) => __resolveResult(id).then(
-                (v) => __loaded.set(id, { v }),
-                (e) => __loaded.set(id, { e }),
-            )));
+            const fetched = typeof __getResults === 'function'
+                ? [...ids].filter((id) => id !== __previous_id || typeof previous_result === 'undefined')
+                : [];
+            await Promise.all([...ids].filter((id) => !fetched.includes(id)).map((id) =>
+                __resolveResult(id).then(
+                    (v) => __loaded.set(id, { v }),
+                    (e) => __loaded.set(id, { e }),
+                )));
+            if (fetched.length > 0) {
+                const got = await __getResults(fetched);
+                fetched.forEach((id, i) => __loaded.set(id, got[i]));
+            }
         }
         const results = new Proxy({}, {
             get: function(target, name, receiver) {
@@ -3389,7 +3423,8 @@ mod tests {
             .unwrap()
             .expect_err("a loop that never ends fails");
         assert!(is_time_limit(&err), "{err}");
-        assert!(err.to_string().contains("20000 ms"), "{err}");
+        let named = err.downcast_ref::<EvalTimeLimit>().unwrap().ms;
+        assert!(named <= 300, "the limit named is the deadline's: {err}");
     }
 
     // =====================================================================
