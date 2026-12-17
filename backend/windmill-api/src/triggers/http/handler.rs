@@ -185,7 +185,10 @@ async fn take_static_website_access(
     params: &mut HashMap<String, String>,
 ) -> StaticWebsiteAccess {
     if !serves_a_static_website(trigger)
-        || !matches!(trigger.authentication_method, AuthenticationMethod::Windmill)
+        || !matches!(
+            trigger.authentication_method,
+            AuthenticationMethod::Windmill
+        )
     {
         return StaticWebsiteAccess::NotApplicable;
     }
@@ -197,11 +200,12 @@ async fn take_static_website_access(
     else {
         return StaticWebsiteAccess::Session { subpath };
     };
-    let valid = windmill_common::jwt::decode_with_internal_secret::<StaticWebsiteAccessClaims>(
-        token,
-    )
-    .await
-    .is_ok_and(|c| c.wm_static_website == trigger.path && c.workspace_id == trigger.workspace_id);
+    let valid =
+        windmill_common::jwt::decode_with_internal_secret::<StaticWebsiteAccessClaims>(token)
+            .await
+            .is_ok_and(|c| {
+                c.wm_static_website == trigger.path && c.workspace_id == trigger.workspace_id
+            });
     let rest = subpath
         .as_deref()
         .and_then(|s| s.split_once('/'))
@@ -216,6 +220,15 @@ async fn take_static_website_access(
     } else {
         StaticWebsiteAccess::Session { subpath }
     }
+}
+
+/// Request path segments arrive decoded: written back unescaped, a `\\host` or `scheme:`
+/// segment would turn the relative redirect into one to another origin, token included.
+fn encode_path_segments(path: &str) -> String {
+    path.split('/')
+        .map(|segment| urlencoding::encode(segment).into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// The relative URL that puts `~<token>` right after the route, keeping the requested file
@@ -234,13 +247,16 @@ fn static_website_access_location(
             _ => s,
         })
         .filter(|s| !s.is_empty())
-        .map(|s| format!("{s}{}", if trailing { "/" } else { "" }))
+        .map(|s| format!("{}{}", encode_path_segments(s), if trailing { "/" } else { "" }))
         .unwrap_or_default();
     let location = match subpath {
         // `.../site` resolves relative URLs from the parent directory.
         None if !trailing => {
             let route = raw_route_path.rsplit('/').next().unwrap_or_default();
-            format!("{route}/{STATIC_WEBSITE_ACCESS_PREFIX}{token}/{target}")
+            format!(
+                "./{}/{STATIC_WEBSITE_ACCESS_PREFIX}{token}/{target}",
+                urlencoding::encode(route)
+            )
         }
         None => format!("{STATIC_WEBSITE_ACCESS_PREFIX}{token}/{target}"),
         Some(s) => format!(
@@ -799,6 +815,17 @@ async fn route_job(
         }
     };
 
+    // A route serving files has no runnable to hand an upload to, and a request holding only
+    // a website's access link must not write to storage as the route's owner.
+    if trigger.static_asset_config.is_some()
+        && matches!(args.0.body, crate::args::RawBody::Multipart(_))
+    {
+        return Err(Error::BadRequest(
+            "This route serves files and does not accept uploads".to_string(),
+        )
+        .into_response());
+    }
+
     // Processing a multipart body writes its files to workspace storage, so the route's
     // credentials are checked first. Only a signature needs the body, and a multipart body
     // has no raw form to verify one against.
@@ -905,11 +932,7 @@ async fn route_job(
             })?;
 
             let sandboxed = !trigger.is_static_website
-                || !static_website_on_instance_origin(
-                    &db,
-                    &trigger.workspace_id,
-                )
-                .await;
+                || !static_website_on_instance_origin(&db, &trigger.workspace_id).await;
             let mut response_headers = http::HeaderMap::new();
             if sandboxed {
                 response_headers.insert(
@@ -1153,7 +1176,13 @@ mod tests {
     /// Each case resolves, against the requested URL, to `<route>/~T/<file>`.
     #[test]
     fn access_redirect_keeps_the_requested_file() {
-        assert_eq!(location("ws/site", None, "T", None), "site/~T/");
+        assert_eq!(location("ws/site", None, "T", None), "./site/~T/");
+        // Decoded segments are written back escaped, so the target stays under the route.
+        assert_eq!(location("ws/site/\\\\evil.test", None, "T", None), "./%5C%5Cevil.test/~T/");
+        assert_eq!(
+            location("ws/site/a", Some("\\\\evil.test/x?y#z"), "T", None),
+            "../~T/%5C%5Cevil.test/x%3Fy%23z"
+        );
         assert_eq!(location("ws/site/", None, "T", None), "~T/");
         assert_eq!(location("ws/site/app", Some("app"), "T", None), "~T/app");
         assert_eq!(
