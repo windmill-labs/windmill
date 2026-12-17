@@ -226,6 +226,30 @@ impl S3Resource {
             self.endpoint.clone()
         }
     }
+
+    /// The endpoint as a bare `host[:port]`, and whether to reach it over TLS.
+    ///
+    /// `endPoint` may be saved with a scheme (`http://minio:9000/`); callers that format
+    /// their own `scheme://authority/...` URL must use this rather than the raw endpoint, or
+    /// the scheme ends up as the host. A scheme in the endpoint decides TLS over `useSSL`.
+    pub fn endpoint_authority(&self) -> (String, bool) {
+        let raw = self.endpoint_with_region_fallback(None);
+        let raw = raw.trim();
+        let (use_ssl, rest) = match raw.split_once("://") {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => (true, rest),
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => (false, rest),
+            _ => (self.use_ssl, raw),
+        };
+        let authority = rest.trim_end_matches('/');
+        // An authority that already names a port must not get `port` appended again
+        // (`host:9000:9000`); the part after `]` skips the colons of an IPv6 literal.
+        let has_port = authority.rsplit(']').next().unwrap_or("").contains(':');
+        let authority = match self.port {
+            Some(port) if !has_port => format!("{authority}:{port}"),
+            _ => authority.to_string(),
+        };
+        (authority, use_ssl)
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -431,6 +455,84 @@ mod tests {
         assert_eq!(
             with_endpoint.endpoint_with_region_fallback(Some("ignored".to_string())),
             "custom.s3.endpoint.com"
+        );
+    }
+
+    #[test]
+    fn test_s3_resource_endpoint_authority() {
+        let base = S3Resource {
+            bucket: "b".to_string(),
+            region: "".to_string(),
+            endpoint: "".to_string(),
+            use_ssl: true,
+            access_key: None,
+            secret_key: None,
+            path_style: None,
+            token: None,
+            expiration: None,
+            port: None,
+        };
+        let r = |endpoint: &str, use_ssl: bool, port: Option<u16>| {
+            S3Resource { endpoint: endpoint.to_string(), use_ssl, port, ..base.clone() }
+                .endpoint_authority()
+        };
+
+        // No scheme: unchanged, TLS from useSSL
+        assert_eq!(
+            r("minio:9000", false, None),
+            ("minio:9000".to_string(), false)
+        );
+        assert_eq!(
+            r("s3.example.com", true, None),
+            ("s3.example.com".to_string(), true)
+        );
+        // Scheme is stripped and decides TLS over useSSL
+        assert_eq!(
+            r("http://minio:9000", true, None),
+            ("minio:9000".to_string(), false)
+        );
+        assert_eq!(
+            r("https://s3.example.com", false, None),
+            ("s3.example.com".to_string(), true)
+        );
+        assert_eq!(
+            r("HTTP://minio:9000", true, None),
+            ("minio:9000".to_string(), false)
+        );
+        // Trailing slash is stripped
+        assert_eq!(
+            r("http://minio:9000/", true, None),
+            ("minio:9000".to_string(), false)
+        );
+        assert_eq!(
+            r("s3.example.com/", true, None),
+            ("s3.example.com".to_string(), true)
+        );
+        // Port is appended only when the endpoint does not already carry one
+        assert_eq!(
+            r("minio", false, Some(9000)),
+            ("minio:9000".to_string(), false)
+        );
+        assert_eq!(
+            r("http://minio/", true, Some(9000)),
+            ("minio:9000".to_string(), false)
+        );
+        assert_eq!(
+            r("minio:9000", false, Some(9000)),
+            ("minio:9000".to_string(), false)
+        );
+        assert_eq!(
+            r("[::1]", false, Some(9000)),
+            ("[::1]:9000".to_string(), false)
+        );
+        assert_eq!(
+            r("[::1]:9000", false, Some(9000)),
+            ("[::1]:9000".to_string(), false)
+        );
+        // Empty endpoint falls back to AWS
+        assert_eq!(
+            r("", true, None),
+            ("s3.us-east-1.amazonaws.com".to_string(), true)
         );
     }
 

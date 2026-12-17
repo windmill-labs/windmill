@@ -1313,17 +1313,24 @@ class Windmill:
         return os.environ.get("WM_BASE_URL", "http://localhost:3000")
 
     def __boto3_connection_settings(self, s3_resource) -> Boto3ConnectionSettings:
-        endpoint_url_prefix = "https://" if s3_resource["useSSL"] else "http://"
-        endpoint = s3_resource["endPoint"]
+        use_ssl = s3_resource["useSSL"]
+        endpoint = s3_resource["endPoint"].strip()
+        # A scheme saved in endPoint decides TLS and must not be prefixed a second time.
+        scheme, sep, rest = endpoint.partition("://")
+        if sep and scheme.lower() in ("http", "https"):
+            use_ssl = scheme.lower() == "https"
+            endpoint = rest
+        endpoint = endpoint.rstrip("/")
+        endpoint_url_prefix = "https://" if use_ssl else "http://"
         port = s3_resource.get("port")
-        if port:
+        if port and ":" not in endpoint.rsplit("]", 1)[-1]:
             endpoint_url = "{}{}:{}".format(endpoint_url_prefix, endpoint, port)
         else:
             endpoint_url = "{}{}".format(endpoint_url_prefix, endpoint)
         settings = {
             "endpoint_url": endpoint_url,
             "region_name": s3_resource["region"],
-            "use_ssl": s3_resource["useSSL"],
+            "use_ssl": use_ssl,
             "aws_access_key_id": s3_resource["accessKey"],
             "aws_secret_access_key": s3_resource["secretKey"],
             # no need for path_style here as boto3 is clever enough to determine which one to use

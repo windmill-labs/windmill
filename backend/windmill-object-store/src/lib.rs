@@ -55,12 +55,12 @@ use windmill_common::error::to_anyhow;
 use windmill_common::jobs::is_safe_log_file_path;
 #[cfg(feature = "parquet")]
 use windmill_common::utils::rd_string;
+#[cfg(feature = "parquet")]
+pub mod fork_store;
 #[cfg(all(feature = "parquet", feature = "private"))]
 pub mod job_s3_helpers_ee;
 #[cfg(feature = "parquet")]
 pub mod job_s3_helpers_oss;
-#[cfg(feature = "parquet")]
-pub mod fork_store;
 
 // Re-export object_store types so consumers don't need a direct object_store dep
 #[cfg(feature = "parquet")]
@@ -789,7 +789,7 @@ async fn build_s3_client_with(
         }));
     }
 
-    if !s3_resource.use_ssl {
+    if !s3_resource_ref.endpoint_authority().1 {
         store_builder = store_builder.with_allow_http(true)
     }
     if let Some(connector) = connector {
@@ -1669,14 +1669,9 @@ pub fn duckdb_connection_settings_internal(
         duckdb_settings.push_str("SET s3_url_style='path';\n");
     }
     duckdb_settings.push_str(format!("SET s3_region='{}';\n", s3_resource.region).as_str());
-    duckdb_settings.push_str(
-        format!(
-            "SET s3_endpoint='{}';\n",
-            s3_resource.endpoint_with_region_fallback(None)
-        )
-        .as_str(),
-    );
-    if !s3_resource.use_ssl {
+    let (endpoint, use_ssl) = s3_resource.endpoint_authority();
+    duckdb_settings.push_str(format!("SET s3_endpoint='{}';\n", endpoint).as_str());
+    if !use_ssl {
         duckdb_settings.push_str("SET s3_use_ssl=0;\n");
     }
     if let Some(access_key_id) = s3_resource.access_key {
@@ -2387,6 +2382,27 @@ mod tests {
         assert!(!result
             .connection_settings_str
             .contains("SET s3_url_style='path'"));
+    }
+
+    #[test]
+    fn test_duckdb_connection_settings_s3_endpoint_with_scheme() {
+        let s3 = S3Resource {
+            bucket: "bucket".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint: "http://minio:9000/".to_string(),
+            use_ssl: true,
+            access_key: None,
+            secret_key: None,
+            path_style: Some(true),
+            token: None,
+            expiration: None,
+            port: None,
+        };
+        let result = duckdb_connection_settings_internal(s3).unwrap();
+        assert!(result
+            .connection_settings_str
+            .contains("SET s3_endpoint='minio:9000';"));
+        assert!(result.connection_settings_str.contains("SET s3_use_ssl=0"));
     }
 
     #[test]

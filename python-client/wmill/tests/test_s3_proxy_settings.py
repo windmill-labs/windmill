@@ -66,3 +66,29 @@ def test_explicit_resource_path_never_asks_for_the_proxy():
     client, calls = _client(JOB_TOKEN)
     client.get_boto3_connection_settings("u/admin/s3")
     assert calls == ["/w/ws/job_helpers/v2/s3_resource_info"]
+
+
+@pytest.mark.parametrize(
+    "endpoint,use_ssl,port,expected_url,expected_ssl",
+    [
+        ("minio:9000", False, None, "http://minio:9000", False),
+        ("http://minio:9000/", True, None, "http://minio:9000", False),
+        ("https://s3.example/", False, None, "https://s3.example", True),
+        ("minio", False, 9000, "http://minio:9000", False),
+        ("http://minio:9000", False, 9000, "http://minio:9000", False),
+    ],
+)
+def test_storage_endpoint_scheme_is_not_doubled(endpoint, use_ssl, port, expected_url, expected_ssl):
+    client = Windmill(base_url="https://wm.example", token="t", workspace="ws")
+    resource = {
+        "endPoint": endpoint,
+        "useSSL": use_ssl,
+        "port": port,
+        "region": "us-east-1",
+        "accessKey": "k",
+        "secretKey": "s",
+    }
+    client.post = lambda endpoint, raise_for_status=True, **kwargs: _Response(200, resource)
+    settings = client.get_boto3_connection_settings("u/admin/storage")
+    assert settings["endpoint_url"] == expected_url
+    assert settings["use_ssl"] == expected_ssl
