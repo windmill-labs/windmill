@@ -1048,6 +1048,8 @@
 		}
 	}
 
+	let confirmSlackAppDelete = $state(false)
+
 	async function saveAndConnectSlack(): Promise<void> {
 		if (!$workspaceStore) return
 
@@ -1112,8 +1114,13 @@
 		}
 	}
 
-	async function deleteSlackOAuthConfig(): Promise<void> {
+	async function deleteSlackOAuthConfig(confirmed = false): Promise<void> {
 		if (!$workspaceStore) return
+		if (!confirmed) {
+			confirmSlackAppDelete = true
+			return
+		}
+		confirmSlackAppDelete = false
 
 		try {
 			// Delete workspace OAuth config
@@ -3047,6 +3054,23 @@ export async function main(
 	<span>
 		Slack is connected to {slack_team_name} through this workspace's Slack app, and that connection needs
 		the app's signing secret. Removing it disconnects Slack. You can connect again afterwards.
+	</span>
+</ConfirmationModal>
+
+<ConfirmationModal
+	open={confirmSlackAppDelete}
+	title="Delete the workspace's Slack app"
+	confirmationText="Delete and disconnect"
+	onConfirmed={() => deleteSlackOAuthConfig(true)}
+	onCanceled={() => {
+		confirmSlackAppDelete = false
+	}}
+>
+	<span>
+		This deletes this workspace's Slack app settings and disconnects Slack{slack_team_name
+			? ` from ${slack_team_name}`
+			: ''}: its command script, Slack bot token and agent channels are removed. You can connect
+		again afterwards.
 	</span>
 </ConfirmationModal>
 

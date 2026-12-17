@@ -1898,14 +1898,20 @@ async fn set_slack_oauth_config(
 
     // Another client id is another Slack app: the connection made with the previous one goes.
     // The same client id with a new client secret is the same app.
-    let previous_client_id = sqlx::query_scalar!(
-        "SELECT slack_oauth_client_id FROM workspace_settings WHERE workspace_id = $1 FOR UPDATE",
+    let previous = sqlx::query!(
+        "SELECT slack_oauth_client_id, slack_name,
+                slack_team_id IS NOT NULL AND slack_connection_kind IS DISTINCT FROM 'own'
+                    AS \"other_app_connection!\"
+         FROM workspace_settings WHERE workspace_id = $1 FOR UPDATE",
         &w_id
     )
     .fetch_optional(&mut *tx)
-    .await?
-    .flatten();
-    let connection_removed = match previous_client_id {
+    .await?;
+    let other_app_connection = previous
+        .as_ref()
+        .filter(|p| p.other_app_connection)
+        .map(|p| p.slack_name.clone().unwrap_or_else(|| "Slack".to_string()));
+    let connection_removed = match previous.and_then(|p| p.slack_oauth_client_id) {
         Some(previous) if previous != req.slack_oauth_client_id => {
             windmill_common::slack_binding::remove_own_app_connection(&mut *tx, &w_id).await?
         }
@@ -1954,6 +1960,13 @@ async fn set_slack_oauth_config(
         own_app_connection_removed(&authed, &db, &w_id).await?;
         return Ok(format!(
             "Slack OAuth config set for workspace {w_id}. {OWN_APP_CONNECTION_REMOVED}"
+        ));
+    }
+    if let Some(name) = other_app_connection {
+        return Ok(format!(
+            "Slack OAuth config set for workspace {w_id}. The workspace stays connected to {name} \
+             through the Slack app it was connected with: connect Slack again to connect through \
+             this workspace's app."
         ));
     }
 
