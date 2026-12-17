@@ -9,7 +9,7 @@
 use std::mem::discriminant;
 
 use convert_case::{Boundary, Case, Casing};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod asset_parser;
@@ -35,7 +35,7 @@ pub fn s3_mode_extension(format: S3ModeFormat) -> &'static str {
     }
 }
 
-#[derive(Serialize, Debug, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Default)]
 pub struct MainArgSignature {
     pub star_args: bool,
     pub star_kwargs: bool,
@@ -48,8 +48,8 @@ pub struct MainArgSignature {
     pub supports_should_process: Option<bool>,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
-#[serde(rename_all(serialize = "lowercase"))]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
 pub struct ObjectProperty {
     pub key: String,
     pub typ: Box<Typ>,
@@ -61,7 +61,7 @@ impl ObjectProperty {
     }
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ObjectType {
     pub name: Option<String>,
     pub props: Option<Vec<ObjectProperty>>,
@@ -73,15 +73,15 @@ impl ObjectType {
     }
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
-#[serde(rename_all(serialize = "lowercase"))]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
 pub struct OneOfVariant {
     pub label: String,
     pub properties: Vec<ObjectProperty>,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Default)]
-#[serde(rename_all(serialize = "lowercase"))]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum Typ {
     Str(Option<Vec<String>>),
     Int,
@@ -102,7 +102,7 @@ pub enum Typ {
     Unknown,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Arg {
     pub name: String,
     pub otyp: Option<String>,
@@ -343,8 +343,9 @@ fn check_parser_stack(source: &str, max_stack: usize) -> Result<usize, String> {
     let estimate = parser_stack_estimate(source);
     if estimate > max_stack {
         return Err(format!(
-            "parsing the script could take up to {} MiB of stack, over the limit of \
-             {} MiB (raise it with the PARSER_MAX_STACK_BYTES environment variable)",
+            "parsing the script could take up to {} MiB of stack, over the limit of {} MiB: \
+             split long expressions or deeply nested code into smaller functions (an instance \
+             administrator can raise this limit)",
             estimate.div_ceil(1024 * 1024),
             max_stack / (1024 * 1024)
         ));
@@ -372,20 +373,21 @@ fn check_parsed_source_with(
     if source.len() > max_bytes {
         return Err(format!(
             "the script is {} bytes, over the limit of {max_bytes} bytes its signature is parsed \
-             from (raise it with the PARSER_MAX_SOURCE_BYTES environment variable)",
+             from: move large data out of the code, into a resource, a variable or a file (an \
+             instance administrator can raise this limit)",
             source.len()
         ));
     }
     if bracket_nesting_exceeds(source, max_nesting) {
         return Err(format!(
-            "the script nests brackets more than {max_nesting} levels deep (raise the limit with \
-             the PARSER_MAX_BRACKET_NESTING environment variable)"
+            "the script nests brackets more than {max_nesting} levels deep: move inner parts into \
+             variables or functions of their own (an instance administrator can raise this limit)"
         ));
     }
     if prefix_operator_run_exceeds(source, max_prefix_run) {
         return Err(format!(
-            "the script chains more than {max_prefix_run} prefix operators in a row (raise the \
-             limit with the PARSER_MAX_PREFIX_OPERATOR_RUN environment variable)"
+            "the script chains more than {max_prefix_run} prefix operators in a row: shorten the \
+             chain (an instance administrator can raise this limit)"
         ));
     }
     Ok(())
@@ -602,18 +604,28 @@ pub mod repeated_tokens {
     pub fn survive_in_child_process(
         test_name: &str,
         sources: impl FnOnce() -> Vec<String>,
-        parse: impl Fn(&str),
+        parse: impl Fn(&str) + Sync,
     ) {
         const CHILD: &str = "WM_REPEATED_TOKENS_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            for source in sources() {
-                eprintln!(
-                    "parsing …{:?} ({} bytes)",
-                    &source[source.len().saturating_sub(24)..],
-                    source.len()
-                );
-                parse(&source);
-            }
+            let sources = sources();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            // Few threads: each parse of an 8 MB source can hold a large tree.
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(source) = sources.get(i) else { break };
+                        eprintln!(
+                            "parsing …{:?} ({} bytes)",
+                            &source[source.len().saturating_sub(24)..],
+                            source.len()
+                        );
+                        parse(source);
+                    });
+                }
+            });
             return;
         }
         let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -740,7 +752,7 @@ mod test {
         let limit = parser_stack_estimate(&sums);
         assert_eq!(check_parser_stack(&sums, limit), Ok(limit));
         let err = check_parser_stack(&arrows, limit).unwrap_err();
-        assert!(err.contains("PARSER_MAX_STACK_BYTES"), "{err}");
+        assert!(err.contains("MiB of stack"), "{err}");
         assert!(parser_stack_estimate(&arrows) > 4 * limit);
     }
 

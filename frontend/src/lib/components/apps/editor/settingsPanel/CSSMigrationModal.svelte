@@ -29,14 +29,67 @@
 	}
 	let migrationModalOpen: boolean = $state(false)
 
+	type PendingMigration = {
+		scope: 'component' | 'global'
+		cssKey: string
+		selector: string
+		style: string
+	}
+
+	// A queued rule stays in its source until Apply has written it to the theme, so
+	// closing the dialog or a theme that cannot take it loses nothing.
+	let pending: PendingMigration[] = $state([])
+
 	export function open() {
+		pending = []
 		migrationModalOpen = true
+	}
+
+	function isPending(scope: PendingMigration['scope'], cssKey: string) {
+		return pending.some((m) => m.scope === scope && m.cssKey === cssKey)
+	}
+
+	function queueMigration(scope: PendingMigration['scope'], cssKey: string, style: string) {
+		const selector = getSelector(cssKey)
+		if (!selector || isPending(scope, cssKey)) {
+			return
+		}
+		// Rules that share a selector are written one after the other, so each must end with `;`.
+		const declarations = style.trim()
+		pending = [
+			...pending,
+			{
+				scope,
+				cssKey,
+				selector,
+				style: declarations.endsWith(';') ? declarations : `${declarations};`
+			}
+		]
+	}
+
+	function groupBySelector(pending: PendingMigration[]) {
+		const migrations = new Map<string, string[]>()
+		for (const { selector, style } of pending) {
+			migrations.set(selector, [...(migrations.get(selector) ?? []), style])
+		}
+		return migrations
+	}
+
+	function clearMigratedSources() {
+		for (const { scope, cssKey } of pending) {
+			const source =
+				scope === 'component' ? component?.customCss?.[cssKey] : type && $app.css?.[type]?.[cssKey]
+			if (source) {
+				source.style = ''
+			}
+		}
+		pending = []
 	}
 
 	function generateCodeFromMigrations(migrations: Map<string, string[]>) {
 		let code = ''
 		for (const [key, value] of migrations) {
-			code += `${key} {\n\t${value.join(';\n\t')}\n}\n\n`
+			code += `${key} {\n\t${value.join('\n\t')}\n}\n\n`
 		}
 
 		return code
@@ -50,42 +103,17 @@
 			})?.selector
 	}
 
-	function setOrUpdateMigration(key: string, value: string) {
-		const selector = getSelector(key)
-		if (!selector) {
-			return
-		}
-
-		if (migrations.has(selector)) {
-			const arr = migrations.get(selector)
-
-			if (arr) {
-				arr.push(value)
-
-				migrations.set(selector, arr)
-			}
-		} else {
-			migrations.set(selector, [value])
-		}
-
-		migrations = migrations
-	}
-
 	function appendMigrationsToCss(migrations: Map<string, string[]>) {
-		const theme = $app.theme
-
-		if (theme?.type === 'path') {
+		if ($app.theme?.type === 'path') {
 			sendUserToast(
 				'Cannot migrate to CSS editor when using a theme by path. Fork a global theme to edit CSS.',
 				true
 			)
 			return
-		} else if (theme?.type === 'inlined') {
-			let cssString = theme.css
-
-			if (!cssString) {
-				cssString = ''
-			}
+		} else {
+			// An app saved without a theme gets an inlined one to hold the migrated rules.
+			const theme = $app.theme ?? { type: 'inlined' as const, css: '' }
+			let cssString = theme.css ?? ''
 
 			for (const [key, value] of migrations) {
 				if (cssString.includes(`${key} {`) || cssString.includes(`${key}{`)) {
@@ -113,22 +141,26 @@
 
 			theme.css = cssString
 
+			clearMigratedSources()
 			$app.theme = theme
 		}
 	}
 
-	function hasStyles(customCss: Record<string, ComponentCssProperty> | undefined) {
+	function hasStyles(
+		scope: PendingMigration['scope'],
+		customCss: Record<string, ComponentCssProperty> | undefined
+	) {
 		if (!customCss) {
 			return false
 		}
 
-		return Object.keys(customCss ?? {})
-			.map((key) => customCss[key])
-			.some((c) => c.style !== '')
+		return Object.keys(customCss).some(
+			(key) => customCss[key].style !== '' && !isPending(scope, key)
+		)
 	}
 
 	let type: string | undefined = component?.type
-	let migrations = $derived(new Map<string, string[]>())
+	let migrations = $derived(groupBySelector(pending))
 	let generatedCode = $derived(generateCodeFromMigrations(migrations))
 </script>
 
@@ -164,7 +196,7 @@
 
 						<div class="">
 							<div class="">
-								{#if hasStyles(component?.customCss)}
+								{#if hasStyles('component', component?.customCss)}
 									<div class="leading-6 text-xs font-semibold">
 										ID <Badge color="indigo" size="xs">
 											{component?.id}
@@ -173,7 +205,7 @@
 								{/if}
 								{#if component?.type && $app.css}
 									{#each Object.keys(component.customCss ?? {}) as cssKey}
-										{#if component.customCss?.[cssKey].style != undefined && component.customCss[cssKey].style !== ''}
+										{#if component.customCss?.[cssKey].style != undefined && component.customCss[cssKey].style !== '' && !isPending('component', cssKey)}
 											<div class="grid grid-cols-2 gap-2">
 												<div>
 													<div class="flex flex-row justify-between items-center py-0.5">
@@ -187,11 +219,11 @@
 															size="xs"
 															on:click={() => {
 																if (component?.customCss?.[cssKey]?.style != undefined) {
-																	setOrUpdateMigration(
+																	queueMigration(
+																		'component',
 																		cssKey,
 																		component.customCss[cssKey].style ?? ''
 																	)
-																	component.customCss[cssKey].style = ''
 																}
 															}}
 															endIcon={{ icon: MoveRight }}
@@ -219,7 +251,7 @@
 									{/each}
 								{/if}
 
-								{#if hasStyles(component?.type ? $app.css?.[component?.type] : undefined)}
+								{#if hasStyles('global', component?.type ? $app.css?.[component?.type] : undefined)}
 									<div class="leading-6 text-xs font-semibold">
 										Global: {component?.type ? ccomponents[component.type]?.name : ''}
 									</div>
@@ -227,7 +259,7 @@
 
 								{#if component?.type && $app.css}
 									{#each Object.keys($app.css[component?.type] ?? {}) as cssKey}
-										{#if type && $app.css?.[type]?.[cssKey].style != undefined && $app.css[type]?.[cssKey].style !== ''}
+										{#if type && $app.css?.[type]?.[cssKey].style != undefined && $app.css[type]?.[cssKey].style !== '' && !isPending('global', cssKey)}
 											<div class="grid grid-cols-2 gap-2">
 												<div>
 													<div class="flex flex-row justify-between items-center py-0.5">
@@ -241,8 +273,7 @@
 															size="xs"
 															on:click={() => {
 																if (type && $app.css?.[type]) {
-																	setOrUpdateMigration(cssKey, $app.css[type][cssKey].style)
-																	$app.css[type][cssKey].style = ''
+																	queueMigration('global', cssKey, $app.css[type][cssKey].style)
 																}
 															}}
 															endIcon={{ icon: MoveRight }}

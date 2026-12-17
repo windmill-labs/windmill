@@ -34,6 +34,7 @@
 	import GhesAppSettings from './instanceSettings/GhesAppSettings.svelte'
 	import WebhookBaseUrlSetting from './instanceSettings/WebhookBaseUrlSetting.svelte'
 	import ApiBaseUrlSetting from './instanceSettings/ApiBaseUrlSetting.svelte'
+	import EmailDomainSetting from './instanceSettings/EmailDomainSetting.svelte'
 	import WsConnectivityTest from './instanceSettings/WsConnectivityTest.svelte'
 	import InstanceBannerSetting from './instanceSettings/InstanceBannerSetting.svelte'
 	import AccentColorSetting from './instanceSettings/AccentColorSetting.svelte'
@@ -915,6 +916,13 @@
 					/>
 				{:else if setting.fieldType == 'webhook_base_url'}
 					<WebhookBaseUrlSetting {values} disabled={loading || !$enterpriseLicense} />
+				{:else if setting.fieldType == 'email_domain'}
+					<EmailDomainSetting
+						{values}
+						{savedValue}
+						valid={!hasError}
+						placeholder={setting.placeholder}
+					/>
 				{:else if setting.fieldType == 'ws_connectivity'}
 					<WsConnectivityTest {values} />
 				{:else if setting.fieldType == 'instance_banner'}

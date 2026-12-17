@@ -20,6 +20,7 @@ windmill-common = { workspace = true, default-features = false }
 windmill-queue.workspace = true
 windmill-parser.workspace = true
 windmill-parser-ts.workspace = true
+windmill-parse-helper = { workspace = true, features = ["nativets"] }
 deno_fetch.workspace = true
 deno_webidl.workspace = true
 deno_web.workspace = true
@@ -46,6 +47,8 @@ uuid.workspace = true
 reqwest.workspace = true
 regex.workspace = true
 lazy_static.workspace = true
+quick_cache.workspace = true
+sha2.workspace = true
 const_format.workspace = true
 futures.workspace = true
 sqlx.workspace = true

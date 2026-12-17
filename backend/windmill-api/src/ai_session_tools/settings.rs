@@ -58,11 +58,12 @@ async fn get_workspace_settings(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
     })
 }
 
-fn parse_settings_yaml(text: &str) -> Result<Value, String> {
-    match serde_yml::from_str::<Value>(text) {
+async fn parse_settings_yaml(w_id: &str, text: &str) -> Result<Value, String> {
+    let ctx = windmill_parse_helper::ParseCtx::workspace(w_id);
+    match windmill_parse_helper::yaml_to_json(&ctx, text).await {
         Ok(doc @ Value::Object(_)) => Ok(doc),
         Ok(_) => Err("The yaml must be a mapping of setting keys to values.".to_string()),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(format!("{e:#}")),
     }
 }
 
@@ -75,7 +76,7 @@ async fn set_workspace_settings(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
         ctx.facts(json!({ "refused": label }));
         Ok(text)
     };
-    let document = match parse_settings_yaml(str_arg(args, "yaml")?) {
+    let document = match parse_settings_yaml(ctx.w_id, str_arg(args, "yaml")?).await {
         Ok(document) => document,
         Err(e) if ctx.surface == Surface::Chat && !ctx.check_only() => return Err(e),
         Err(e) => {
@@ -163,19 +164,21 @@ async fn set_workspace_settings(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
 mod tests {
     use super::*;
 
-    #[test]
-    fn settings_yaml_must_be_a_mapping() {
+    #[tokio::test]
+    async fn settings_yaml_must_be_a_mapping() {
         assert_eq!(
-            parse_settings_yaml("webhook: null\ncolor: red").unwrap(),
+            parse_settings_yaml("w", "webhook: null\ncolor: red")
+                .await
+                .unwrap(),
             json!({ "webhook": null, "color": "red" })
         );
         for text in ["- a\n- b", "just text", "42"] {
             assert_eq!(
-                parse_settings_yaml(text).unwrap_err(),
+                parse_settings_yaml("w", text).await.unwrap_err(),
                 "The yaml must be a mapping of setting keys to values.",
                 "{text}"
             );
         }
-        assert!(parse_settings_yaml("a: [").is_err());
+        assert!(parse_settings_yaml("w", "a: [").await.is_err());
     }
 }

@@ -478,6 +478,7 @@ pub async fn push_scheduled_job<'c>(
         } else {
             None
         };
+    let is_maintenance = maintenance_payload.is_some();
 
     // If schedule handler is defined, wrap the scheduled job in a synthetic flow
     // with the handler as the first step (with stop_after_if to skip if handler returns false)
@@ -824,9 +825,15 @@ pub async fn push_scheduled_job<'c>(
         }
     };
 
-    if let Some(tag) = tag.as_deref().filter(|t| !t.is_empty()) {
-        let is_super_admin = windmill_common::auth::is_super_admin_email(&mut *tx, &email).await?;
-        crate::check_tag_available_for_push(
+    // A managed maintenance occurrence pins `duckdb` itself (the schedule API refuses its reserved
+    // path), so no caller chose that tag: checking it against the custom tags would refuse every
+    // occurrence on an instance that does not list `duckdb` there.
+    if let Some(tag) = tag
+        .as_deref()
+        .filter(|t| !t.is_empty() && !(is_maintenance && *t == "duckdb"))
+    {
+        let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(&email);
+        let checked = crate::check_tag_available_for_push(
             db,
             &schedule.workspace_id,
             &tag,
@@ -835,7 +842,9 @@ pub async fn push_scheduled_job<'c>(
             None, // no token for schedules so no scopes so no scope_tags
         )
         .warn_after_seconds_with_sql(1, "check_tag_available_for_push".to_string())
-        .await?;
+        .await;
+        windmill_common::auth::explain_tag_refusal(db, &email, &schedule.workspace_id, checked)
+            .await?;
     }
 
     tracing::info!(

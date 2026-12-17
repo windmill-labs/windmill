@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import {
-	collectAiAgentProviderRefs,
 	sanitizeModelListing,
 	selectAiAgentProviderCandidates,
 	formatAiAgentProvidersPrompt,
@@ -240,24 +239,6 @@ describe('workspace models', () => {
 		expect(warnings).toEqual([])
 		validateAiAgentProviders(decision('openai', 'gpt-6'), settings, warnings)
 		expect(warnings).toHaveLength(1)
-	})
-})
-
-describe('collectAiAgentProviderRefs', () => {
-	it('needs the catalog only for a step that states its own static provider', () => {
-		expect(collectAiAgentProviderRefs(anthropicProvider('claude-sonnet-5'))).toEqual({
-			needsCatalog: true,
-			resourceRefs: ['$res:u/admin/anthropic']
-		})
-		expect(
-			collectAiAgentProviderRefs([{ id: 'a', value: { type: 'aiagent', agent: 'u/admin/saved' } }])
-		).toEqual({ needsCatalog: false, resourceRefs: [] })
-		expect(
-			collectAiAgentProviderRefs(agentStep({ type: 'javascript', expr: 'flow_input.provider' }))
-		).toEqual({ needsCatalog: false, resourceRefs: [] })
-		expect(
-			collectAiAgentProviderRefs([{ id: 'a', value: { type: 'rawscript', content: '' } }])
-		).toEqual({ needsCatalog: false, resourceRefs: [] })
 	})
 })
 

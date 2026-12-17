@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use anyhow::anyhow;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use windmill_parser::{Arg, MainArgSignature, ObjectProperty, ObjectType, Typ};
 use yaml_rust::{Yaml, YamlEmitter, YamlLoader};
@@ -101,8 +101,9 @@ fn check_alias_expansion(source: &str, budget: usize, max_nesting: usize) -> any
                         "YAML aliases expand to more than {limit} nodes, the larger of \
                          {budget} and {MAX_ALIAS_EXPANSION_RATIO} times the {written_nodes} \
                          nodes written so far: anchors that reference other anchors grow \
-                         exponentially. The fixed part is set by the environment variable \
-                         {MAX_ALIAS_EXPANDED_NODES_ENV} on servers and workers."
+                         exponentially. Write the repeated content out, or use anchors that do \
+                         not reference other anchors (an instance administrator can raise this \
+                         limit)."
                     ));
                 }
                 Some((size, 0, height))
@@ -131,8 +132,7 @@ fn check_alias_expansion(source: &str, budget: usize, max_nesting: usize) -> any
 fn nesting_error(max_nesting: usize) -> anyhow::Error {
     anyhow!(
         "YAML nests sequences and mappings more than {max_nesting} levels deep, aliases \
-         included. The limit is set by the environment variable {MAX_NESTING_ENV} on servers \
-         and workers."
+         included. Flatten the document (an instance administrator can raise this limit)."
     )
 }
 
@@ -335,7 +335,20 @@ fn parse_ansible_typ(arg: &Yaml) -> Typ {
     }
 }
 
-#[derive(Debug, Clone)]
+/// `Option<()>` as a boolean: serde writes `Some(())` and `None` both as `null`.
+mod opt_unit {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &Option<()>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bool(v.is_some())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<()>, D::Error> {
+        Ok(bool::deserialize(d)?.then_some(()))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnsiblePlaybookOptions {
     // There are a lot more options
     // TODO: Add the options as customers require them
@@ -343,25 +356,27 @@ pub struct AnsiblePlaybookOptions {
     pub verbosity: Option<String>,
     pub forks: Option<i64>,
     pub timeout: Option<i64>,
+    #[serde(with = "opt_unit")]
     pub flush_cache: Option<()>,
+    #[serde(with = "opt_unit")]
     pub force_handlers: Option<()>,
     pub limit: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ResourceOrVariablePath {
     Resource(String),
     Variable(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileResource {
     pub resource_path: ResourceOrVariablePath,
     pub target_path: String,
     pub mode: Option<u32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnsibleInventory {
     pub default: Option<String>,
     pub name: String,
@@ -369,19 +384,19 @@ pub struct AnsibleInventory {
     pub pinned_resource: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PreexistingAnsibleInventory {
     Static(String),
     PassedInArgs(InventoryFilenameListDefinition),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InventoryFilenameListDefinition {
     pub options: Option<Vec<String>>,
     pub name: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitRepo {
     pub url: String,
     pub commit: Option<String>,
@@ -389,7 +404,7 @@ pub struct GitRepo {
     pub target_path: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DelegateToGitRepoDetails {
     pub resource: String,
     pub playbook: Option<String>,
@@ -406,7 +421,7 @@ pub struct DelegateToGitRepoDetails {
     pub install_requirements: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnsibleRequirements {
     pub python_reqs: Vec<String>,
     pub roles_and_collections: Option<String>,

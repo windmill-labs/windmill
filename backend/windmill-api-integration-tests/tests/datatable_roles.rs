@@ -2244,3 +2244,283 @@ async fn a_connection_naming_no_role_holds_the_default_one_and_its_identitys(
     }
     outcome
 }
+
+#[cfg(all(feature = "private", feature = "enterprise"))]
+#[sqlx::test(migrations = "../migrations", fixtures("base", "datatable_roles"))]
+async fn a_role_connects_only_to_the_databases_whose_data_tables_list_it(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    use windmill_common::datatable_roles::{
+        converge_connect_grants, reconverge_connect_for_login, restore_changed_login_passwords,
+        restore_datatable_login_password, DatatableRoleCluster,
+    };
+
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let suffix: String = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+    let dbs = [
+        format!("wmtest_conn_a_{suffix}"),
+        format!("wmtest_conn_b_{suffix}"),
+        format!("wmtest_conn_c_{suffix}"),
+    ];
+    let names = [
+        format!("wmtest_shared_{suffix}"),
+        format!("wmtest_aonly_{suffix}"),
+    ];
+    let base = format!("http://localhost:{port}/api/w/test-workspace/workspaces");
+
+    let can_connect = |role: &str, dbname: &str| {
+        sqlx::query_scalar::<_, bool>("SELECT has_database_privilege($1, $2, 'CONNECT')")
+            .bind(role.to_string())
+            .bind(dbname.to_string())
+            .fetch_one(&db)
+    };
+    let save_roles = |datatable: &str, roles: Value| {
+        authed(
+            client().post(format!("{base}/datatable_permissions/{datatable}")),
+            "SECRET_TOKEN",
+        )
+        .json(&json!({"permissioned": true, "default_role": "admin", "roles": roles}))
+        .send()
+    };
+
+    let outcome = async {
+        for dbname in &dbs {
+            sqlx::query(&format!("CREATE DATABASE \"{dbname}\""))
+                .execute(&db)
+                .await?;
+        }
+        sqlx::query(
+            "UPDATE global_settings SET value = jsonb_set(value, '{databases}', $1)
+             WHERE name = 'custom_instance_pg_databases'",
+        )
+        .bind(json!({ (dbs[0].as_str()): {}, (dbs[1].as_str()): {}, (dbs[2].as_str()): {} }))
+        .execute(&db)
+        .await?;
+        let mut ids = vec![];
+        for name in &names {
+            let created: Value = authed(
+                client().post(format!(
+                    "http://localhost:{port}/api/settings/datatable_roles"
+                )),
+                "SECRET_TOKEN",
+            )
+            .json(&json!({ "name": name }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+            ids.push(created["id"].as_str().unwrap().to_string());
+        }
+        let entry = |dbname: &str, roles: Value| {
+            json!({
+                "database": {"resource_type": "instance", "resource_path": dbname},
+                "permissions": {"default_role": "admin", "roles": roles}
+            })
+        };
+        sqlx::query(
+            "UPDATE workspace_settings SET datatable = $1 WHERE workspace_id = 'test-workspace'",
+        )
+        .bind(json!({"datatables": {
+            "a": entry(&dbs[0], json!({
+                "admin": {"tenants": []},
+                (ids[0].as_str()): {"tenants": ["u/test-user-2"]},
+                (ids[1].as_str()): {"tenants": ["*"]},
+            })),
+            "b": entry(&dbs[1], json!({
+                "admin": {"tenants": []},
+                (ids[0].as_str()): {"tenants": ["u/test-user-3"]},
+            })),
+            // A clone names no roles of its own and connects the roles of the entry governing it.
+            "a_copy": {
+                "database": {"resource_type": "instance", "resource_path": dbs[2]},
+                "governed_by": {"workspace_id": "test-workspace", "datatable": "a"}
+            },
+        }}))
+        .execute(&db)
+        .await?;
+        for dbname in &dbs {
+            converge_connect_grants(&db, DatatableRoleCluster::Instance, dbname).await?;
+        }
+
+        assert!(can_connect(&names[0], &dbs[0]).await?);
+        assert!(can_connect(&names[0], &dbs[1]).await?);
+        assert!(can_connect(&names[1], &dbs[0]).await?);
+        assert!(
+            !can_connect(&names[1], &dbs[1]).await?,
+            "a role connects to a database no data table on it lists it for"
+        );
+        assert!(can_connect(&names[0], &dbs[2]).await?);
+        assert!(can_connect(&names[1], &dbs[2]).await?);
+
+        // Dropping a role from a data table's list takes `CONNECT` back; listing it grants it.
+        save_roles("b", json!([{"id": "admin", "tenants": []}]))
+            .await?
+            .error_for_status()?;
+        assert!(!can_connect(&names[0], &dbs[1]).await?);
+        assert!(can_connect(&names[0], &dbs[0]).await?);
+        save_roles(
+            "b",
+            json!([{"id": "admin", "tenants": []}, {"id": ids[1], "tenants": ["*"]}]),
+        )
+        .await?
+        .error_for_status()?;
+        assert!(can_connect(&names[1], &dbs[1]).await?);
+        assert!(!can_connect(&names[0], &dbs[1]).await?);
+
+        // A grant no list accounts for, as an older version left on every database, is taken back
+        // by the periodic pass.
+        sqlx::query(&format!(
+            "GRANT CONNECT ON DATABASE \"{}\" TO \"{}\"",
+            dbs[1], names[0]
+        ))
+        .execute(&db)
+        .await?;
+        windmill_common::datatable_roles::converge_connect_grants_everywhere(&db).await?;
+        assert!(!can_connect(&names[0], &dbs[1]).await?);
+        assert!(can_connect(&names[0], &dbs[0]).await?);
+
+        // A read that fails, here for want of a second connection, leaves the grants as they were.
+        let starved = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_millis(500))
+            .connect_with((*db.connect_options()).clone())
+            .await?;
+        assert!(
+            converge_connect_grants(&starved, DatatableRoleCluster::Instance, &dbs[0])
+                .await
+                .is_err()
+        );
+        starved.close().await;
+        assert!(can_connect(&names[0], &dbs[0]).await?);
+
+        // Two entries under roles trading databases, or names, take their roles with them, shortly
+        // after the save answers.
+        let settles = async |open: &str, closed: &str| -> anyhow::Result<()> {
+            for _ in 0..100 {
+                if can_connect(&names[0], open).await? && !can_connect(&names[0], closed).await? {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            anyhow::bail!("{} should connect to {open} and not {closed}", names[0])
+        };
+        let save = |a: &str, b: &str, renames: Value| {
+            authed(
+                client().post(format!("{base}/edit_datatable_config")),
+                "SECRET_TOKEN",
+            )
+            .json(&json!({"settings": {"datatables": {
+                "a": {"database": {"resource_type": "instance", "resource_path": a}},
+                "b": {"database": {"resource_type": "instance", "resource_path": b}},
+                "a_copy": {
+                    "database": {"resource_type": "instance", "resource_path": dbs[2]},
+                    "governed_by": {"workspace_id": "test-workspace", "datatable": "a"}
+                },
+            }}, "renames": renames}))
+            .send()
+        };
+        save(&dbs[1], &dbs[0], json!([]))
+            .await?
+            .error_for_status()?;
+        settles(&dbs[1], &dbs[0]).await?;
+        let traded = json!([{"from": "a", "to": "b"}, {"from": "b", "to": "a"}]);
+        save(&dbs[1], &dbs[0], traded).await?.error_for_status()?;
+        settles(&dbs[0], &dbs[1]).await?;
+
+        // A login whose password no longer matches the stored one gets the stored one back, and
+        // only a caller holding the stored one can make that happen.
+        let stored: String = sqlx::query_scalar("SELECT pwd FROM datatable_role WHERE id = $1")
+            .bind(&ids[0])
+            .fetch_one(&db)
+            .await?;
+        let verifier = || {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT rolpassword FROM pg_authid WHERE rolname = $1",
+            )
+            .bind(names[0].clone())
+            .fetch_one(&db)
+        };
+        sqlx::query(&format!(
+            "ALTER ROLE \"{}\" PASSWORD 'changed-in-session'",
+            names[0]
+        ))
+        .execute(&db)
+        .await?;
+        let changed = verifier().await?;
+        assert!(!restore_datatable_login_password(&db, &names[0], "changed-in-session").await?);
+        assert_eq!(verifier().await?, changed);
+        let open = |password: &str| {
+            let options = (*db.connect_options())
+                .clone()
+                .username(&names[0])
+                .password(password)
+                .database(&dbs[0]);
+            async move { sqlx::ConnectOptions::connect(&options).await }
+        };
+        let url = windmill_common::get_database_url().await?.as_str().await;
+        let resolved = windmill_common::PgDatabase {
+            user: Some(names[0].clone()),
+            password: Some(stored.clone()),
+            dbname: dbs[0].clone(),
+            ..windmill_common::PgDatabase::parse_uri(&url)?
+        };
+        let mut before = open("changed-in-session").await?;
+        assert!(resolved.connect(None).await.is_err());
+        resolved.connect(Some(&db)).await?;
+        assert_ne!(verifier().await?, changed);
+        assert!(sqlx::query("SELECT 1").execute(&mut before).await.is_err());
+
+        // With the stored password in place, nothing is rewritten and no session ends.
+        let restored = verifier().await?;
+        let mut after = open(&stored).await?;
+        assert!(restore_datatable_login_password(&db, &names[0], &stored).await?);
+        restore_changed_login_passwords(&db).await?;
+        assert_eq!(verifier().await?, restored);
+        sqlx::query("SELECT 1").execute(&mut after).await?;
+
+        // The periodic pass restores a login no connection is made with, an expiry included.
+        sqlx::query(&format!(
+            "ALTER ROLE \"{}\" PASSWORD 'changed-in-session' VALID UNTIL '2020-01-01'",
+            names[0]
+        ))
+        .execute(&db)
+        .await?;
+        restore_changed_login_passwords(&db).await?;
+        assert!(sqlx::query("SELECT 1").execute(&mut after).await.is_err());
+        open(&stored).await?;
+
+        // A listed role refused `CONNECT`, as when its convergence failed, gets it on its next
+        // login; a role the database's data tables do not list stays refused.
+        for (name, dbname) in [(&names[0], &dbs[0]), (&names[1], &dbs[0])] {
+            sqlx::query(&format!("REVOKE CONNECT ON DATABASE \"{dbname}\" FROM \"{name}\""))
+                .execute(&db)
+                .await?;
+        }
+        assert!(!reconverge_connect_for_login(&db, &names[0], "not-stored", &dbs[0]).await?);
+        assert!(!can_connect(&names[0], &dbs[0]).await?);
+        resolved.connect(Some(&db)).await?;
+        assert!(can_connect(&names[0], &dbs[0]).await?);
+        assert!(can_connect(&names[1], &dbs[0]).await?);
+        assert!(reconverge_connect_for_login(&db, &names[0], &stored, &dbs[1]).await?);
+        assert!(!can_connect(&names[0], &dbs[1]).await?);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    for dbname in &dbs {
+        let _ = sqlx::query(&format!(
+            "DROP DATABASE IF EXISTS \"{dbname}\" WITH (FORCE)"
+        ))
+        .execute(&db)
+        .await;
+    }
+    for name in &names {
+        let _ = sqlx::query(&format!("DROP ROLE IF EXISTS \"{name}\""))
+            .execute(&db)
+            .await;
+    }
+    outcome
+}

@@ -104,11 +104,22 @@
 			loadDeployedApp().catch(() => {})
 		}
 	})
+
+	// Only an app that was not isolated when new apps started running isolated may turn it off; the server
+	// holds every other one to it.
+	const sandboxLoading = $derived(!!deployedPath && !deployedApp)
+	const sandboxLocked = $derived(
+		composeOnlyApps || (!sandboxLoading && deployedApp?.sandbox_optional !== true)
+	)
 </script>
 
 {#snippet sandboxHint()}
 	{#if composeOnlyApps}
 		Required for apps composed by your role, and cannot be turned off.
+	{:else if sandboxLocked}
+		New apps always run isolated; this cannot be turned off. {rawApp
+			? 'The app reaches Windmill through the frontend API access below.'
+			: 'The app reaches Windmill through its components.'}
 	{:else}
 		<Alert type="warning" title="Not isolated" size="xs">
 			The app's frontend code runs with each viewer's full Windmill permissions, so viewers other
@@ -229,7 +240,7 @@
 				<Section label="Permissions">
 					{#snippet labelExtra()}
 						<SettingIcons
-							badges={getAppPermissionBadges(policy, composeOnlyApps || policy.sandbox == true)}
+							badges={getAppPermissionBadges(policy, sandboxLocked || policy.sandbox !== false)}
 						/>
 					{/snippet}
 					<div class="flex flex-col gap-6">
@@ -248,12 +259,14 @@
 						<SettingToggle
 							setting="sandbox"
 							label="Sandbox isolation"
-							tooltip="Controls what the app's browser-side code can reach in each viewer's browser, separately from who its runnables run as. A sandboxed app gets a narrowly scoped token on every surface, public URL and in-workspace. On by default for new apps. Turn it off only if the app needs IndexedDB, third-party sign-in or OAuth redirects. Viewers who are not members of this workspace (public link, guests, other workspaces) always get the isolated render, whatever this setting says."
-							checked={composeOnlyApps || policy.sandbox == true}
-							disabled={composeOnlyApps}
-							hint={composeOnlyApps || policy.sandbox != true ? sandboxHint : undefined}
+							tooltip="Controls what the app's browser-side code can reach in each viewer's browser, separately from who its runnables run as. A sandboxed app gets a narrowly scoped token on every surface, public URL and in-workspace. New apps always run isolated. An app that was not isolated before that may turn it off if it needs IndexedDB, third-party sign-in or OAuth redirects. Viewers who are not members of this workspace (public link, guests, other workspaces) always get the isolated render, whatever this setting says."
+							checked={sandboxLocked || policy.sandbox !== false}
+							disabled={sandboxLocked || sandboxLoading}
+							hint={sandboxLocked || (!sandboxLoading && policy.sandbox === false)
+								? sandboxHint
+								: undefined}
 							onchange={(on) => {
-								policy.sandbox = on || undefined
+								policy.sandbox = on
 								// Counted where the toggle is flipped rather than where the policy is
 								// persisted, so a choice made before the first deploy counts too.
 								logFeatureUsage('app_sandbox', 'toggled', {

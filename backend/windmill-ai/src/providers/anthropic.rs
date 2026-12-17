@@ -11,7 +11,7 @@ use crate::{
         add_user_to_body, common_outbound_headers, credential_header, ProxyBuildArgs, ProxyRequest,
     },
     query_builder::{BuildRequestArgs, ParsedResponse, QueryBuilder, StreamEventSink},
-    sse::{AnthropicSSEParser, SSEParser},
+    sse::{AnthropicSSEParser, AnthropicUsage, SSEParser},
     types::*,
     utils::{collect_system_prompt, extract_text_content, should_use_structured_output_tool},
 };
@@ -786,10 +786,7 @@ impl QueryBuilder for AnthropicQueryBuilder {
         // when content_block_stop is received
 
         // Convert Anthropic usage to TokenUsage
-        let usage = anthropic_usage.map(|u| {
-            TokenUsage::from_input_output(u.input_tokens, u.output_tokens)
-                .with_cache_beside_input(u.cache_read_input_tokens, u.cache_creation_input_tokens)
-        });
+        let usage = anthropic_usage.map(AnthropicUsage::to_token_usage);
 
         Ok(ParsedResponse::Text {
             content: if accumulated_content.is_empty() {

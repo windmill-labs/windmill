@@ -19,7 +19,7 @@ use windmill_common::{
     scripts::{get_full_hub_script_by_id, ScriptHash, ScriptLang},
     triggers::{
         HubOrWorkspaceId, RunnableFormat, RunnableFormatVersion, TriggerKind, TriggerMetadata,
-        RUNNABLE_FORMAT_VERSION_CACHE,
+        RUNNABLE_FORMAT_FAILURE_CACHE, RUNNABLE_FORMAT_VERSION_CACHE,
     },
     users::username_to_permissioned_as,
     utils::HTTP_CLIENT,
@@ -208,27 +208,33 @@ struct FlowInfo {
     schema: Option<sqlx::types::Json<PartialSchema>>,
 }
 
-fn get_preprocessor_args_from_content_and_language(
+async fn get_preprocessor_args_from_content_and_language(
+    workspace_id: &str,
     content: &str,
     language: &ScriptLang,
-) -> Result<Option<Vec<windmill_parser::Arg>>> {
+) -> anyhow::Result<Option<Vec<windmill_parser::Arg>>> {
+    let ctx = windmill_parse_helper::ParseCtx::workspace(workspace_id);
     let args = match language {
         ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => {
-            let args = windmill_parser_ts::parse_deno_signature(
+            let args = windmill_parse_helper::ts_signature(
+                &ctx,
                 &content,
                 true,
                 false,
                 Some("preprocessor".to_string()),
-            )?;
+            )
+            .await?;
             Some(args.args)
         }
         #[cfg(feature = "python")]
         ScriptLang::Python3 => {
-            let args = windmill_parser_py::parse_python_signature(
+            let args = windmill_parse_helper::py_signature(
+                &ctx,
                 &content,
                 Some("preprocessor".to_string()),
                 false,
-            )?;
+            )
+            .await?;
             Some(args.args)
         }
         _ => None,
@@ -260,9 +266,11 @@ pub async fn get_runnable_format(
             let hub_script = get_full_hub_script_by_id(version, &HTTP_CLIENT, Some(db)).await?;
 
             let has_preprocessor = get_has_preprocessor_from_content_and_lang(
+                workspace_id,
                 &hub_script.content,
                 &hub_script.language,
-            )?;
+            )
+            .await?;
 
             let partial_schema = serde_json::from_str(hub_script.schema.get())?;
 
@@ -386,7 +394,28 @@ pub async fn get_runnable_format(
 
     let runnable_format = match preprocessor_info {
         PreprocessorInfo::Preprocessor { content, language } => {
-            let args = get_preprocessor_args_from_content_and_language(&content, &language)?;
+            if let Some(failure) = RUNNABLE_FORMAT_FAILURE_CACHE.get(&key) {
+                return Err(windmill_common::error::Error::ExecutionErr(failure));
+            }
+            let args = match get_preprocessor_args_from_content_and_language(
+                workspace_id,
+                &content,
+                &language,
+            )
+            .await
+            {
+                Ok(args) => args,
+                Err(e) => {
+                    let transient = e
+                        .downcast_ref::<windmill_parse_helper::ParseStopped>()
+                        .is_some_and(|s| s.is_transient());
+                    let failure = format!("cannot read the preprocessor's arguments: {e:#}");
+                    if !transient {
+                        RUNNABLE_FORMAT_FAILURE_CACHE.insert(key, failure.clone());
+                    }
+                    return Err(windmill_common::error::Error::ExecutionErr(failure));
+                }
+            };
             runnable_format_from_preprocessor_args(args)
         }
         PreprocessorInfo::NoPreprocessor { schema } => {

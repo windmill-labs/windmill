@@ -298,7 +298,7 @@ fn collect_strings(node: Node, code: &str, out: &mut Vec<String>) {
 }
 
 /// A `source()` of another Windmill script.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RSourceImport {
     /// The byte range of the path's string literal, quotes included.
     pub range: std::ops::Range<usize>,

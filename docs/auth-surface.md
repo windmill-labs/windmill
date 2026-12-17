@@ -22,15 +22,17 @@ Symbols, not line numbers, are cited: they drift less.
 - **A job starts on the cookie only from a script of the instance's own page**
   (`run_request_guard` in `windmill-api/src/csrf.rs`, on the routes `is_job_start_path` names:
   `run*`, `restart`, `add_batch_jobs`, every method but OPTIONS). With Fetch Metadata present the
-  request must be `Sec-Fetch-Dest: empty` with mode `cors` or `same-origin`. A GET opened as a
+  request must have mode `cors` or `same-origin` and `Sec-Fetch-Dest: empty` or no destination
+  at all (browsers send both headers; Node's `fetch`, which installed CLIs run on, sends
+  `Sec-Fetch-Mode: cors` alone). A GET opened as a
   page instead gets a "Run from link" page whose Run button reloads the URL with `wm_confirm`, a
   60 s HMAC bound to the session and the URL, which the guard accepts on a page load and strips
   before the handler. A form POST gets a refusal page, a frame a framable one naming `?token=`,
   and anything else a JSON 403. Without Fetch Metadata the request passes, but a non-GET body must
   be JSON. Bearer and `?token=` requests are not judged here.
 - **Other GETs that act** go through `CrossSiteGetGuard`, which refuses a cookie GET the browser
-  sent without the user or a script choosing it (`intent_refusal`): only `Sec-Fetch-Dest: empty`
-  with mode `cors`/`same-origin`, or a `document` navigation with `Sec-Fetch-User: ?1` or
+  sent without the user or a script choosing it (`intent_refusal`): only mode `cors`/`same-origin`
+  with `Sec-Fetch-Dest: empty` or no destination, or a `document` navigation with `Sec-Fetch-User: ?1` or
   `Sec-Fetch-Site: none`, passes. The signed approval links (`jobs_u/resume|cancel` GET) take
   only this check: their signature authorizes them, the cookie only names a default approver.
 - **`AUTH_CACHE`** caches a token's identity for 120 s. Deleting a token row purges it only for
@@ -262,7 +264,9 @@ Symbols, not line numbers, are cited: they drift less.
   restricted caller still caps it). Write scopes on scripts, flows, schedules or triggers let a
   job escape its restriction.
 - **A dedicated worker's process runs code outside `main` with a workspace admin token** (a JWT
-  for the `dedicated_worker` identity, never super admin); each job then gets its own job token.
+  for the `dedicated_worker` identity, never super admin, scoped to `scripts:read`,
+  `resources:read` and `variables:read`: the imports it fetches and what its start-up code
+  reads); each job then gets its own job token.
   So only admins deploy a script or flow with `dedicated_worker`. The scripts it imports and a
   flow's steps run there too, but anyone who can write them may still deploy them, as for any
   script an admin runs: the editor warns that they should live where only admins write. A flow
@@ -348,19 +352,37 @@ Symbols, not line numbers, are cited: they drift less.
 - **OAuth login** (`oauth2_ee.rs` `login_externally`, decision in `existing_login_decision`)
   matches an existing account by lowercased email only. Same provider → login; a
   `pending_oauth` account (see `PENDING_OAUTH_LOGIN_TYPE`) is **claimed** by the first login
-  whose address the provider itself asserted (an unverified mark refuses it on cloud only, as it
-  does every login there: `email_proven`; so on self-hosted, an IdP that lets users register an
-  address they do not own can claim an invite to it) — `login_type` becomes
+  whose address the provider itself asserted (an unverified mark refuses it on cloud, and for
+  GitHub and Google everywhere, as it does every login there: `email_proven`; so on
+  self-hosted, an IdP that lets users register an address they do not own can claim an invite
+  to it) — `login_type` becomes
   the client key and the hash is nulled; otherwise `require_preexisting_user_for_oauth` decides:
   on, *every* existing account is loggable-into by any provider; off, "exists but with a
   different login type". A new account gets `login_type = <client key>`.
 - **OAuth email trust**: `LoginUserInfo.email_verified` is read leniently (bool or
-  "true"/"false" strings) and refuses a login it marks unverified on cloud only; only GitHub is
-  filtered to `primary && verified`; a missing email is derived from the profile name only with
+  "true"/"false" strings, Google's `verified_email` too) and refuses a login it marks unverified
+  on cloud, and on self-hosted too for GitHub and Google (`unverified_email_allowed`), whose
+  accounts anyone can open; only GitHub is filtered to `primary && verified`. A missing flag is
+  accepted: Microsoft's Graph userinfo never sends one, which is why its login is bound to
+  tenants instead (below). A missing email is derived from the profile name only with
   `OAUTH_ALLOW_NAME_DERIVED_EMAIL` on self-hosted, as `<name>@windmill.dev` (spaces and `@`
   become `_`), and reaches `login_externally` with `email_asserted = false`. Never the verbatim
   name, even where an account holds that address: nothing tells an account created from a name
   apart from one created from an address the provider returned.
+- **Microsoft login tenants** (`windmill-common/src/oauth2.rs`, `EntraTenancy`): a login entry
+  whose authorize URL (the built-in one for `microsoft` without `login_config`) is on an Entra
+  sign-in host, whatever its key, must name its tenants (one keyed `microsoft` on another host,
+  such as Azure AD B2C, is not an Entra login):
+  the URLs' authority is a tenant id or verified domain, or `allowed_tenants` lists tenant ids
+  (the settings page writes `organizations` with the list for several). `/common`,
+  `/organizations` and `/consumers` without a list are refused when saved, through the settings
+  API and the declarative sync alike, except for an entry already stored that way, which keeps
+  working, raises one critical alert while it stays open, and shows a warning on the settings
+  page. At the callback the ID token's `tid` must be an admitted tenant and its `iss` that
+  tenant's; a verified-domain authority is resolved to its id through the authority's OpenID
+  discovery document (cached). The ID token is read unverified: it is the token endpoint's own
+  TLS response to the client's authenticated code redemption (OIDC Core 3.1.3.7). Without an
+  ID token a single named tenant is still enforced by Entra's tenant endpoint; a list needs one.
 - **SSO claim names** (`sso_email_claim`, `sso_username_claim`, instance-wide, OIDC and SAML
   alike): a configured claim absent from a login falls back to the protocol default (OIDC
   `email` and the chain above, SAML NameID; `preferred_username` / the SAML username list),

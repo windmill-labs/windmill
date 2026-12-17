@@ -13,6 +13,7 @@ doctest = false
 
 [dependencies]
 windmill-api-auth.workspace = true
+windmill-api-jobs.workspace = true
 windmill-common = { workspace = true, default-features = false }
 axum.workspace = true
 chrono.workspace = true

@@ -62,48 +62,6 @@ describe('toolCodeDiff', () => {
 		).toEqual({ before: 'before\nline', after: 'after', lang: 'plaintext' })
 	})
 
-	it('uses each replacement from an in-editor edit while its arguments stream', () => {
-		expect(
-			toolCodeDiff(
-				message({
-					toolName: 'edit_code',
-					parameters: {
-						diffs: [
-							{ old_string: 'first old', new_string: 'first new' },
-							{ old_string: 'second old', new_string: 'second new' }
-						]
-					}
-				})
-			)
-		).toEqual({
-			before: 'first old\nsecond old',
-			after: 'first new\nsecond new',
-			lang: 'plaintext'
-		})
-	})
-
-	it('uses each replacement while in-editor edit arguments are incomplete', () => {
-		expect(
-			toolCodeDiff(
-				message({
-					toolName: 'edit_code',
-					parameters:
-						'{"diffs":[{"old_string":"first old","new_string":"first new"},{"old_string":"second old","new_string":"second new'
-				})
-			)
-		).toEqual({
-			before: 'first old\nsecond old',
-			after: 'first new\nsecond new',
-			lang: 'plaintext'
-		})
-	})
-
-	it('shows a streamed full-code editor update without replacements', () => {
-		expect(
-			toolCodeDiff(message({ toolName: 'edit_code', parameters: '{"code":"console.log(1)' }))
-		).toEqual({ before: '', after: 'console.log(1)', lang: 'plaintext' })
-	})
-
 	it('shows streamed full-script updates before the saved diff is available', () => {
 		expect(
 			toolCodeDiff(
@@ -117,7 +75,6 @@ describe('toolCodeDiff', () => {
 			hasToolCodeDiff(message({ toolName, parameters }))
 
 		expect(call('edit_script')).toBe(true)
-		expect(call('edit_code')).toBe(true)
 		expect(call('write_script')).toBe(true)
 		expect(call('__proto__')).toBe(false)
 		expect(call('toString')).toBe(false)
@@ -310,17 +267,6 @@ describe('toolCodeDiff', () => {
 		})
 	})
 
-	it('keeps an empty streamed replacement paired with its own edit', () => {
-		const parameters =
-			'{"diffs":[{"old_string":"a","new_string":""},{"old_string":"b","new_string":"c"}]}'
-
-		expect(toolCodeDiff(message({ toolName: 'edit_code', parameters }))).toEqual({
-			before: 'a\nb',
-			after: '\nc',
-			lang: 'plaintext'
-		})
-	})
-
 	it('highlights streamed raw app edits by file', () => {
 		expect(
 			toolCodeDiff(
@@ -353,11 +299,6 @@ describe('toolCodeDiff', () => {
 		expect(call('patch_app_file', { file_path: '/a.css', old_string: 'a', new_string: 'b' })).toBe(
 			false
 		)
-		expect(call('edit_code', '{"code":"x')).toBe(true)
-		expect(
-			call('edit_code', { code: 'x' }, { before: 'old', after: 'x', lang: 'typescript' })
-		).toBe(true)
-		expect(call('edit_code', { diffs: [{ old_string: 'a', new_string: 'b' }] })).toBe(false)
 		expect(call('edit_script', { old_string: 'a', new_string: 'b' })).toBe(false)
 	})
 

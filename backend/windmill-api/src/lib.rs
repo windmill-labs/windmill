@@ -45,6 +45,7 @@ use db::DB;
 use tokio::task::JoinHandle;
 use windmill_common::global_settings::load_value_from_global_settings;
 use windmill_common::global_settings::EMAIL_DOMAIN_SETTING;
+use windmill_common::inbound_email::{set_listener_status, ListenerStatus};
 use windmill_common::worker::HUB_CACHE_DIR;
 
 use std::fs::DirBuilder;
@@ -118,6 +119,7 @@ mod indexer_oss;
 mod integration;
 mod internal_db;
 mod live_migrations;
+mod run_approval;
 mod runnables;
 #[cfg(all(feature = "private", feature = "parquet"))]
 pub mod s3_proxy_ee;
@@ -582,13 +584,20 @@ pub async fn run_server(
                 let addr = listener
                     .local_addr()
                     .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
-                if let Err(err) = smtp_server.start_listener_thread(addr).await {
-                    tracing::error!("Error starting SMTP server: {err:#}");
-                }
+                set_listener_status(match smtp_server.start_listener_thread(addr).await {
+                    Ok(()) => ListenerStatus::Listening,
+                    Err(err) => {
+                        tracing::error!("Error starting SMTP server: {err:#}");
+                        ListenerStatus::Failed(format!("{err:#}"))
+                    }
+                });
             }
             #[cfg(not(feature = "smtp"))]
             {
                 tracing::info!("SMTP server not started because SMTP feature is not enabled");
+                set_listener_status(ListenerStatus::Failed(
+                    "this Windmill build does not support email triggers".to_string(),
+                ));
             }
         }
     }
@@ -798,7 +807,11 @@ pub async fn run_server(
                         .nest("/groups", groups::workspaced_service())
                         .nest("/groups_history", group_history::workspaced_service())
                         .nest("/triggers_history", trigger_history::workspaced_service())
-                        .nest("/inputs", windmill_api_inputs::workspaced_service())
+                        .nest(
+                            "/inputs",
+                            windmill_api_inputs::workspaced_service()
+                                .route("/{job_or_input_id}/args", get(jobs::get_input_or_job_args)),
+                        )
                         .nest("/internal_db", internal_db::workspaced_service())
                         .route("/labels/list", get(list_workspace_labels))
                         .nest("/job_metrics", job_metrics::workspaced_service())

@@ -386,7 +386,6 @@ async function generateAndApplySessionSummary(sessionId: string, manager: AIChat
 
 function createRuntime(session: Session): SessionRuntime {
 	const manager = new AIChatManager()
-	manager.disabledModes = { navigator: true }
 	// Sessions always operate in GLOBAL mode (workspace-item tools across
 	// the session's workspace). The page-level gate already requires the
 	// global-AI flag, so this is always available here. Mode is locked

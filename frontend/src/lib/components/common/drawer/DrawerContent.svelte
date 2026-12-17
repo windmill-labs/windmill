@@ -3,15 +3,12 @@
 	import { classNames } from '$lib/utils'
 	import { twMerge } from 'tailwind-merge'
 	import CloseButton from '../CloseButton.svelte'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
-	import { createEventDispatcher, getContext } from 'svelte'
+	import { getContext } from 'svelte'
 	import EEOnly from '$lib/components/EEOnly.svelte'
 	import { enterpriseLicense } from '$lib/stores'
 	import { DRAWER_ANCHORED } from './Drawer.svelte'
 
 	interface Props {
-		aiId?: string | undefined
-		aiDescription?: string | undefined
 		title?: string | undefined
 		overflow_y?: boolean
 		noPadding?: boolean
@@ -39,8 +36,6 @@
 	}
 
 	let {
-		aiId,
-		aiDescription,
 		title = undefined,
 		overflow_y = true,
 		noPadding = false,
@@ -59,8 +54,6 @@
 		titleClass = undefined,
 		children
 	}: Props = $props()
-
-	const dispatch = createEventDispatcher()
 
 	// A drawer anchored to a pane (see overlayHost) is as tall as that pane, so sizing
 	// against the viewport would overflow it. Asking the drawer rather than the host keeps
@@ -84,18 +77,7 @@
 	>
 		<div class="flex items-center gap-2 w-full truncate">
 			{#if !hideClose}
-				<div
-					use:triggerableByAI={{
-						id: `close-${aiId}`,
-						description: `Close ${aiDescription}`,
-						navigation: true,
-						callback: () => {
-							dispatch('close')
-						}
-					}}
-				>
-					<CloseButton on:close Icon={CloseIcon} id="{id}-close-btn" />
-				</div>
+				<CloseButton on:close Icon={CloseIcon} id="{id}-close-btn" />
 			{/if}
 			<span class={twMerge('font-semibold text-emphasis truncate text-lg max-w-sm', titleClass)}
 				>{title ?? ''}

@@ -3245,8 +3245,6 @@ async fn ansible_dep(
     token: &str,
     base_internal_url: &str,
 ) -> std::result::Result<String, Error> {
-    use windmill_parser_yaml::add_versions_to_requirements_yaml;
-
     use crate::ansible_executor::{
         create_ansible_cfg, get_collection_locks, get_git_ssh_cmd, get_role_locks,
         install_galaxy_collections,
@@ -3343,8 +3341,12 @@ async fn ansible_dep(
             (HashMap::new(), String::new())
         };
 
-        let (reqs_yaml, logs3) =
-            add_versions_to_requirements_yaml(&collections, &role_versions, &collection_versions)?;
+        let (reqs_yaml, logs3) = windmill_parse_helper::add_versions_to_requirements_yaml_blocking(
+            &windmill_parse_helper::ParseCtx::NONE,
+            &collections,
+            &role_versions,
+            &collection_versions,
+        )?;
 
         let logs = format!("\n{logs1}\n{logs2}\n{logs3}\n");
 
@@ -3626,7 +3628,10 @@ async fn capture_dependency_job(
 
             #[cfg(feature = "python")]
             {
-                let (_logs, reqs, _) = windmill_parser_yaml::parse_ansible_reqs(job_raw_code)?;
+                let (_logs, reqs, _) = windmill_parse_helper::ansible_requirements_blocking(
+                    &windmill_parse_helper::ParseCtx::NONE,
+                    job_raw_code,
+                )?;
 
                 ansible_dep(
                     reqs.unwrap_or_default(),

@@ -69,7 +69,7 @@ pub(crate) async fn run_agent_as(
 
     // Read through the caller's own permissions: reading the agent is what allows running it.
     let chat = run_query.memory_id.is_some();
-    let AgentTurn { flow_value, run_path, agent_obo } =
+    let AgentTurn { flow_value, run_path, agent_obo, .. } =
         agent_turn(authed, user_db, w_id, path, chat).await?;
 
     take_over_memory_turn(db, authed, w_id, &run_path, run_query).await?;
@@ -188,6 +188,8 @@ pub(crate) struct AgentTurn {
     /// The identity the agent runs as when it opts in (`run_on_behalf_of`). A caller that runs it
     /// as some other identity, such as an app's, ignores it.
     pub agent_obo: Option<String>,
+    /// `apps::agent_pin` of the configuration the turn was built from.
+    pub value_digest: i64,
 }
 
 /// Reads the agent through `authed`'s own permissions and builds the flow of one of its turns.
@@ -214,6 +216,7 @@ pub(crate) async fn agent_turn(
             "Agent {path} has no configuration"
         )));
     };
+    let value_digest = crate::apps::agent_pin(&value);
     let obj = value.as_object_mut();
     let (agent_obo, run_obo) = obj
         .map(|o| {
@@ -238,7 +241,7 @@ pub(crate) async fn agent_turn(
         chat,
         &["memory_id", "previous_messages"],
     )?;
-    Ok(AgentTurn { flow_value, run_path, agent_obo })
+    Ok(AgentTurn { flow_value, run_path, agent_obo, value_digest })
 }
 
 /// The step fetches the message's files with its job's token, so a run as the agent's identity

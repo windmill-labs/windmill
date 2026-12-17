@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 // has to guess which `{...}` placeholders are partition variables.
 pub const PARTITION_TOKEN: &str = "{partition}";
 
-#[derive(Serialize, PartialEq, Clone, Copy, Debug)]
-#[serde(rename_all(serialize = "lowercase"))]
+#[derive(Serialize, Deserialize, PartialEq, Clone, Copy, Debug)]
+#[serde(rename_all = "lowercase")]
 pub enum AssetUsageAccessType {
     R,
     W,
@@ -21,8 +21,8 @@ pub enum AssetUsageAccessType {
 
 use AssetUsageAccessType::*;
 
-#[derive(Serialize, PartialEq, Eq, Hash, Clone, Copy, Debug)]
-#[serde(rename_all(serialize = "lowercase"))]
+#[derive(Serialize, Deserialize, PartialEq, Eq, Hash, Clone, Copy, Debug)]
+#[serde(rename_all = "lowercase")]
 pub enum AssetKind {
     S3Object,
     Resource,
@@ -36,7 +36,7 @@ pub enum AssetKind {
     Dbt,
 }
 
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct ParseAssetsResult {
     pub kind: AssetKind,
     pub path: String,
@@ -46,7 +46,7 @@ pub struct ParseAssetsResult {
     pub columns: Option<BTreeMap<String, AssetUsageAccessType>>, // Map column name to access type, "*" represents wildcard
 }
 
-#[derive(Serialize, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct SqlQueryDetails {
     pub query_string: String, // SQL query with $1 placeholders for interpolations
     pub span: (u32, u32),     // (start, end) byte positions in source code
@@ -54,11 +54,11 @@ pub struct SqlQueryDetails {
     pub source_name: String,  // e.g., "main", "dt"
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_schema: Option<String>, // e.g., Some("public"), None
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub has_raw_interpolation: bool, // true if any ${sql.raw(...)} was used
 }
 
-#[derive(Serialize, Debug, Default)]
+#[derive(Serialize, Deserialize, Debug, Default)]
 pub struct ParseAssetsOutput {
     pub assets: Vec<ParseAssetsResult>,
     pub sql_queries: Vec<SqlQueryDetails>,
@@ -152,7 +152,7 @@ pub struct ParseAssetsOutput {
     pub use_libs: Vec<String>,
 }
 
-#[derive(Serialize, Debug, PartialEq, Eq, Hash, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Hash, Clone)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum TriggerSpec {
     // Refresh when `<asset>` changes. Kind comes from parse_asset_syntax so
@@ -210,7 +210,7 @@ impl TriggerSpec {
 // freshness window, manual run arg). `dynamic` extracts the value from the
 // triggering payload via JSONPath — used for per-tenant / per-shard /
 // per-event-id pipelines where the partition key isn't a wall-clock value.
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum PartitionKind {
     Daily,
@@ -220,7 +220,7 @@ pub enum PartitionKind {
     Dynamic { key: String },
 }
 
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct PartitionSpec {
     #[serde(flatten)]
     pub kind: PartitionKind,
@@ -285,7 +285,7 @@ impl PartitionSpec {
 // Freshness SLA. The duration is kept as a raw string ("1h", "30m", "2d")
 // and validated downstream — the parser deliberately doesn't bind to a
 // specific duration crate so the annotation grammar stays parser-light.
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct FreshnessSpec {
     pub duration: String,
 }
@@ -294,7 +294,7 @@ pub struct FreshnessSpec {
 // as a raw duration string (mirrors freshness/debounce_default) and resolved
 // to seconds at deploy via `parse_duration_secs`; absent = back-to-back
 // re-runs with no inter-attempt wait.
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct RetrySpec {
     pub count: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -320,7 +320,7 @@ pub struct RetrySpec {
 // that disappears from the snapshot; default leaves absent keys current.
 // `on_schema_change=ignore` suppresses downstream schema-contract warnings for
 // the produced asset (save-time metadata only; default `warn`).
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct MaterializeSpec {
     pub target_kind: AssetKind,
     pub target_path: String,
@@ -461,7 +461,7 @@ impl PipelineAnnotations {
 // replace already rebuilds each run, and scd2 has no positional write — for an
 // scd2 target `sync` degrades to `warn` (no write-time effect; deploy-time
 // rejection is out of scope here).
-#[derive(Serialize, Debug, PartialEq, Eq, Clone, Copy, Default)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum OnSchemaChange {
     #[default]
@@ -528,7 +528,7 @@ impl MaterializeSpec {
 // of the unrelated `// test:` CI-test annotation (see
 // `windmill_common::schema::parse_ci_test_annotation`), matching dbt 1.8's
 // own `tests:` → `data_tests:` rename.
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DataTest {
     // `// data_test unique <col>` — no two non-NULL rows share `column`.
@@ -560,7 +560,7 @@ pub enum DataTest {
 // "annotations are real comments parsed strictly" stance as the rest of the
 // pipeline grammar. Body-inferred per-asset column *sets* (`columns` on
 // `ParseAssetsResult`) complement it but cannot express column→column edges.
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct ColumnLineage {
     // The produced asset's output column this line describes.
     pub column: String,
@@ -572,7 +572,7 @@ pub struct ColumnLineage {
 // asset URI accepts the default-syntax shorthands (like `// materialize` /
 // `// data_test relationships`); the column is the segment after the final
 // `.` (so a schema-qualified `warehouse/main.orders.amount` keeps `amount`).
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct ColumnRef {
     pub from_kind: AssetKind,
     pub from_path: String,
@@ -586,7 +586,7 @@ pub struct ColumnRef {
 // dimension. Metadata only: these are catalogued at deploy and read back by
 // editors and agents, which write their own SQL. Names are validated at deploy
 // against the producer's captured schema, the same machinery as `// column`.
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct Measure {
     pub name: String,
     // Aggregate SQL over the table's columns (`sum(amount)`). Trusted author text.
@@ -599,7 +599,7 @@ pub struct Measure {
     pub filter: Option<String>,
 }
 
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct Dimension {
     pub name: String,
     // Slicing expression over the table's columns (`region`,
@@ -611,7 +611,7 @@ pub struct Dimension {
 // firing runs the script (current behaviour). `All` = AND: the script
 // runs only once every partition-bearing input has materialized at the
 // same partition (plus every reference input exists) — the join barrier.
-#[derive(Serialize, Debug, PartialEq, Eq, Clone, Copy, Default)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum JoinMode {
     #[default]
@@ -710,7 +710,7 @@ pub fn merge_column_lineage(
     out
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DelegateToGitRepoDetails {
     pub resource: String,
     pub playbook: Option<String>,

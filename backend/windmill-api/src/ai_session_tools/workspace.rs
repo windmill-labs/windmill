@@ -1392,6 +1392,7 @@ pub(super) fn empty_schema() -> Value {
 }
 
 pub(super) fn infer_script_schema(
+    w_id: &str,
     language: &str,
     content: &str,
     previous: Option<&Value>,
@@ -1401,6 +1402,7 @@ pub(super) fn infer_script_schema(
     let language: ScriptLang = serde_json::from_value(Value::String(language.to_string())).ok()?;
     let kind = (entrypoint == Some("preprocessor")).then_some(ScriptKind::Preprocessor);
     let schema = windmill_api_scripts::scripts::infer_main_schema(
+        w_id,
         &language,
         kind.as_ref(),
         content,
@@ -2211,7 +2213,8 @@ async fn write_script_draft(ctx: &Ctx<'_>, write: ScriptWrite<'_>) -> ToolResult
         let code = if content.is_empty() { " " } else { content };
         // A language this build cannot parse, or code that does not parse yet, keeps
         // the schema the draft had.
-        let schema = infer_script_schema(language, code, Some(&previous), None).unwrap_or(previous);
+        let schema = infer_script_schema(ctx.w_id, language, code, Some(&previous), None)
+            .unwrap_or(previous);
         draft.insert("schema".into(), schema);
     }
     if write.content.is_some() {

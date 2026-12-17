@@ -17,3 +17,12 @@ ruff_python_ast.workspace = true
 itertools.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+phf.workspace = true
+serde.workspace = true
+lazy_static.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+regex-lite.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+regex.workspace = true

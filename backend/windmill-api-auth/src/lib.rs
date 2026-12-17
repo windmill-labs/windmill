@@ -1992,6 +1992,9 @@ pub fn require_path_read_access_for_preview(
 }
 
 #[cfg(test)]
+mod route_classes_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
