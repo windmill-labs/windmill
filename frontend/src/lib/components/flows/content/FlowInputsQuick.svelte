@@ -17,7 +17,9 @@
 	import FlowScriptPickerQuick from '../pickers/FlowScriptPickerQuick.svelte'
 	import StepPickerRow from '../pickers/StepPickerRow.svelte'
 	import QuickAccessRow from '../pickers/QuickAccessRow.svelte'
-	import WorkspaceScriptPickerQuick from '../pickers/WorkspaceScriptPickerQuick.svelte'
+	import WorkspaceScriptPickerQuick, {
+		type WorkspaceAgents
+	} from '../pickers/WorkspaceScriptPickerQuick.svelte'
 	import PickHubScriptQuick from '../pickers/PickHubScriptQuick.svelte'
 	import { useHubIntegrations } from '../pickers/hubIntegrations.svelte'
 	import { appIconComponent } from '$lib/components/icons/appIcon.svelte'
@@ -45,6 +47,7 @@
 		funcDesc: string
 		workspace: string
 		showFlows: boolean
+		workspaceAgents?: WorkspaceAgents
 		selected?: string
 		loading: boolean
 		refreshCount: number
@@ -65,6 +68,7 @@
 		funcDesc,
 		workspace,
 		showFlows,
+		workspaceAgents,
 		selected,
 		loading = $bindable(),
 		refreshCount
@@ -332,6 +336,7 @@
 			{workspace}
 			{includeTriggers}
 			{showFlows}
+			{workspaceAgents}
 			filter={funcDesc}
 			kind="all"
 			showAll={showWorkspace}

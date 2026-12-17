@@ -47,7 +47,7 @@
 		},
 		Workspace: {
 			icon: Building,
-			description: 'Reuse a script or flow from this workspace.'
+			description: 'Reuse a deployed step from this workspace.'
 		},
 		'Workspace scripts': {
 			icon: Code,

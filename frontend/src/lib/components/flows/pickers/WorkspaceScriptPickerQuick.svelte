@@ -4,8 +4,14 @@
 	import type { WorkspaceItem } from '$lib/components/workspacePicker'
 
 	type ScriptKind = HubScriptKind | 'preprocessor'
-	type Kind = ScriptKind | 'flow' | 'all'
-	type StepItem = WorkspaceItem & { scriptKind?: ScriptKind }
+	type Kind = ScriptKind | 'flow' | 'agent' | 'all'
+	type StepItem = WorkspaceItem & { scriptKind?: ScriptKind; description?: string }
+	export interface WorkspaceAgents {
+		items: StepItem[]
+		loading: boolean
+		failed: boolean
+		pick: (path: string) => void
+	}
 
 	// The general workspace picker includes draft-only items. Flow steps need deployed versions
 	// and specialized steps (e.g. triggers) must also match the script kind.
@@ -15,7 +21,7 @@
 			kind
 		}: {
 			workspace: string
-			kind: Exclude<Kind, 'all'> | 'script,trigger'
+			kind: Exclude<Kind, 'all' | 'agent'> | 'script,trigger'
 			refreshCount: number
 			username: string
 		}): Promise<StepItem[]> => {
@@ -38,7 +44,7 @@
 
 <script lang="ts">
 	import { createEventDispatcher } from 'svelte'
-	import { Building, Code2, Zap } from 'lucide-svelte'
+	import { Bot, Building, Code2, Zap } from 'lucide-svelte'
 	import DrillPicker from '../../DrillPicker.svelte'
 	import { scopeChain, type DrillNode } from '$lib/components/drillPicker'
 	import { buildWorkspaceTree, relativizeWorkspacePath } from '$lib/components/workspaceTree'
@@ -54,6 +60,7 @@
 		all: { icon: Building, title: 'No deployed steps' },
 		script: { icon: Code2, title: 'No deployed scripts' },
 		flow: { icon: BarsStaggered, title: 'No deployed flows' },
+		agent: { icon: Bot, title: 'No saved agents' },
 		trigger: { icon: Zap, title: 'No deployed trigger scripts' },
 		approval: { icon: Code2, title: 'No deployed approval scripts' },
 		failure: { icon: Code2, title: 'No deployed error handler scripts' },
@@ -65,6 +72,7 @@
 		kind: Kind
 		includeTriggers: boolean
 		showFlows: boolean
+		workspaceAgents?: WorkspaceAgents
 		filter: string
 		refreshCount: number
 		selected?: string
@@ -78,6 +86,7 @@
 		kind,
 		includeTriggers,
 		showFlows,
+		workspaceAgents,
 		filter,
 		refreshCount,
 		selected,
@@ -92,12 +101,16 @@
 		kind === 'all' ? (includeTriggers ? 'script,trigger' : 'script') : kind
 	)
 	const withFlows = $derived(kind === 'flow' || (kind === 'all' && showFlows))
+	const agents = $derived(kind === 'all' || kind === 'agent' ? workspaceAgents : undefined)
+	const agentItems = $derived(agents?.items ?? [])
 	const items = usePromise(
 		async () => {
 			if (!workspace || !username) return { script: [], flow: [] }
 			const options = { workspace, username, refreshCount }
 			const [script, flow] = await Promise.all([
-				scriptKinds === 'flow' ? [] : loadItems({ ...options, kind: scriptKinds }),
+				scriptKinds === 'flow' || scriptKinds === 'agent'
+					? []
+					: loadItems({ ...options, kind: scriptKinds }),
 				withFlows ? loadItems({ ...options, kind: 'flow' }) : []
 			])
 			return { script, flow }
@@ -110,10 +123,11 @@
 		items.refresh()
 	})
 	$effect(() => {
-		loading = items.status === 'loading'
+		loading = items.status === 'loading' || !!agents?.loading
 	})
 
 	function searchText(item: StepItem) {
+		if (item.kind === 'agent') return `${item.path} AI agents`
 		const text = item.summary ? `${item.summary} (${item.path})` : item.path
 		return item.scriptKind === 'trigger' ? `${text} trigger` : text
 	}
@@ -121,16 +135,19 @@
 	function prepareRows(nodes: DrillNode<StepItem>[]) {
 		let scripts = 0
 		let flows = 0
+		let agents = 0
 		let triggers = 0
 		for (const node of nodes) {
 			if (node.type === 'branch') {
 				const count = prepareRows(node.children)
 				scripts += count.scripts
 				flows += count.flows
+				agents += count.agents
 				triggers += count.triggers
 				node.badge = [
 					count.scripts && `${count.scripts} script${count.scripts === 1 ? '' : 's'}`,
 					count.flows && `${count.flows} flow${count.flows === 1 ? '' : 's'}`,
+					count.agents && `${count.agents} agent${count.agents === 1 ? '' : 's'}`,
 					count.triggers && `${count.triggers} trigger${count.triggers === 1 ? '' : 's'}`
 				]
 					.filter(Boolean)
@@ -139,24 +156,27 @@
 				node.searchableText = searchText(node.data)
 				node.secondary = undefined
 				if (node.data.kind === 'flow') flows++
+				else if (node.data.kind === 'agent') agents++
 				else if (node.data.scriptKind === 'trigger') triggers++
 				else scripts++
 			}
 		}
-		return { scripts, flows, triggers }
+		return { scripts, flows, agents, triggers }
 	}
 
 	const tree = $derived.by(() => {
 		const folders = buildWorkspaceTree({
-			loaded: items.value ?? {},
-			kinds: ['script', 'flow'],
+			loaded: { ...items.value, agent: agentItems },
+			kinds: ['script', 'flow', 'agent'],
 			layout: 'flat'
 		})
 		prepareRows(folders)
 		return folders
 	})
 	let scope = $state<string[]>([])
-	const allItems = $derived(items.value && [...items.value.script, ...items.value.flow])
+	const allItems = $derived(
+		items.value && [...items.value.script, ...items.value.flow, ...agentItems]
+	)
 	const limit = 2
 	let matches = $state<StepItem[]>()
 	type DrillPickerHandle = {
@@ -180,15 +200,20 @@
 	}
 
 	function pick({ path, summary, kind, scriptKind }: StepItem) {
-		if (kind === 'flow') dispatch('pickFlow', { path, summary })
+		if (kind === 'agent') agents?.pick(path)
+		else if (kind === 'flow') dispatch('pickFlow', { path, summary })
 		else dispatch('pickScript', { path, summary, kind: scriptKind })
 	}
 
+	function kindLabel(item: StepItem) {
+		return item.kind === 'agent' ? 'AI agent' : item.kind === 'flow' ? 'Flow' : 'Script'
+	}
+
 	function previewTitle(item: StepItem) {
-		const label = item.summary || item.path
+		const label = item.kind === 'agent' ? item.path.split('/').pop() : item.summary || item.path
 		return item.scriptKind === 'trigger'
 			? `Trigger (runs first) · ${label}`
-			: `${label} · ${item.kind === 'flow' ? 'Flow' : 'Script'}`
+			: `${label} · ${kindLabel(item)}`
 	}
 
 	export function getPreview() {
@@ -202,6 +227,7 @@
 		return {
 			stepResult: current.key,
 			stepTitle: previewTitle(current.data),
+			stepDescription: current.data.description,
 			stepPath: current.data.path,
 			stepKind: current.data.kind
 		}
@@ -214,11 +240,11 @@
 		<span class="sr-only">Trigger (runs first)</span>
 	{:else}
 		<span aria-hidden="true"><RowIcon kind={item.kind} size={16} /></span>
-		<span class="sr-only">{item.kind === 'flow' ? 'Flow' : 'Script'}</span>
+		<span class="sr-only">{kindLabel(item)}</span>
 	{/if}
 {/snippet}
 
-{#if items.status === 'error'}
+{#if items.status === 'error' || (kind === 'agent' && agents?.failed)}
 	<div class="text-xs text-secondary text-center py-2 px-3" class:grow={!showAll} role="status">
 		Couldn’t load workspace items. Refresh to try again.
 	</div>
@@ -241,6 +267,7 @@
 				value={key}
 				label={item.summary || item.path}
 				title={previewTitle(item)}
+				description={item.description}
 				selected={selected === key}
 				kind={item.kind}
 				trigger={item.scriptKind === 'trigger'}
@@ -250,10 +277,10 @@
 				{#snippet leading()}{@render itemIcon(item)}{/snippet}
 			</StepPickerRow>
 		{/each}
-	{:else if !hideEmpty && items.status === 'ok'}
+	{:else if !hideEmpty && items.status === 'ok' && !agents?.loading}
 		<div class="text-xs text-secondary text-center py-2 px-3" role="status">No matching steps.</div>
 	{/if}
-{:else if items.status !== 'ok'}
+{:else if items.status !== 'ok' || (!tree.length && agents?.loading)}
 	<div class="flex-1 min-h-0 overflow-hidden">
 		<Skeleton layout={[0.5, [1.5]]} />
 	</div>

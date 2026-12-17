@@ -28,7 +28,7 @@
 	import { ResourceService } from '$lib/gen'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import { useHubPicks } from '$lib/hubPicks'
-	import { useLocalStorageValue } from '$lib/svelte5Utils.svelte'
+	import { useLocalStorageValue, usePromise } from '$lib/svelte5Utils.svelte'
 	import type { FlowEditorContext } from '../types'
 	import { logReusableAgentUsage } from '../agentTelemetry'
 	import {
@@ -50,6 +50,9 @@
 
 	const operatingWorkspace = useOperatingWorkspace()
 	const operatingUser = useOperatingUser()
+	// Optional: this picker also renders outside the flow editor's context (the triggers wrapper).
+	const flowEditorContext = getContext<FlowEditorContext | undefined>('FlowEditorContext')
+	let ws = $derived(flowEditorContext?.opWorkspace?.() ?? $operatingWorkspace)
 	const roleCaps = useRoleCapabilities()
 	const composeOnlyFlows = $derived($roleCaps.flows === 'compose')
 	const hubPicks = useHubPicks()
@@ -96,7 +99,7 @@
 		name: PageName
 		tab?: StepSource
 		hubView?: HubView
-		workspaceFilter?: 'all' | 'script' | 'flow' | 'trigger'
+		workspaceFilter?: 'all' | 'script' | 'flow' | 'agent' | 'trigger'
 	}
 	type Previous = {
 		page: Page
@@ -129,11 +132,13 @@
 		!toolMode && customUi?.triggers !== false && selectedKind === 'script'
 	)
 	const showFlows = $derived(!toolMode && customUi?.flowNode !== false)
+	const showAgents = $derived(!toolMode && customUi?.aiAgent !== false && selectedKind === 'script')
 	const workspaceFilter = $derived.by(() => {
 		if (selectedKind !== 'script') return selectedKind
-		if (!includeTriggers && !showFlows) return 'script'
+		if (!includeTriggers && !showFlows && !showAgents) return 'script'
 		if (page.workspaceFilter === 'trigger' && !includeTriggers) return 'all'
 		if (page.workspaceFilter === 'flow' && !showFlows) return 'all'
+		if (page.workspaceFilter === 'agent' && !showAgents) return 'all'
 		return page.workspaceFilter ?? 'all'
 	})
 	let workspacePicker = $state<WorkspaceScriptPickerQuick>()
@@ -149,9 +154,58 @@
 	let picker: HTMLElement | undefined = $state()
 	let first = $state<HTMLElement>()
 	let highlighted = $state<HTMLElement>()
+
+	const agentList = usePromise(
+		async () => {
+			if (!ws || !operatingUser.current?.username) return []
+			const rows = await ResourceService.listResource({
+				workspace: ws,
+				resourceType: 'ai_agent',
+				perPage: 1000
+			})
+			return rows.map(({ path, description }) => ({
+				kind: 'agent' as const,
+				path,
+				summary: '',
+				description:
+					description || 'Use this saved agent’s model, instructions and tools in the flow.'
+			}))
+		},
+		{ loadInit: false }
+	)
+	$effect(() => {
+		;[ws, operatingUser.current?.username, refreshCount.val]
+		agentList.clear()
+	})
+	$effect(() => {
+		if (
+			showAgents &&
+			agentList.status === 'idle' &&
+			(page.name === 'aiagent' ||
+				(atRoot && query) ||
+				(source === 'workspace' && (workspaceFilter === 'all' || workspaceFilter === 'agent')))
+		) {
+			agentList.refresh()
+		}
+	})
+	const savedAgents = $derived(agentList.value ?? [])
+	const workspaceAgents = $derived(
+		showAgents
+			? {
+					items: savedAgents,
+					loading: agentList.status === 'loading',
+					failed: agentList.status === 'error',
+					pick: newLinkedAgent
+				}
+			: undefined
+	)
+
 	let loading = $state(false)
+	const loadingResults = $derived(
+		loading || ((atRoot || page.name === 'aiagent') && agentList.status === 'loading')
+	)
 	const active = $derived(
-		highlighted ?? (loading && first?.hasAttribute('data-step-trigger') ? undefined : first)
+		highlighted ?? (loadingResults && first?.hasAttribute('data-step-trigger') ? undefined : first)
 	)
 	const canEditDefaults = $derived(
 		source === 'inline' &&
@@ -243,7 +297,6 @@
 		openScriptSettings = false
 		loading = false
 		search(filter)
-		if (next.name === 'aiagent') loadSavedAgents()
 		tick().then(syncSelection)
 	}
 
@@ -325,10 +378,6 @@
 
 	let small = $derived(smallProp ?? (kind === 'preprocessor' || kind === 'failure'))
 
-	// Optional: this picker also renders outside the flow editor's context (the triggers wrapper).
-	const flowEditorContext = getContext<FlowEditorContext | undefined>('FlowEditorContext')
-	let ws = $derived(flowEditorContext?.opWorkspace?.() ?? $operatingWorkspace)
-
 	// Flagged for the whole menu, whichever pane is showing: the flow builder walks node
 	// selection on ArrowUp/ArrowDown while it is unset, which tears the popover down.
 	onMount(() => {
@@ -343,30 +392,6 @@
 		flowEditorContext?.insertButtonOpen.set(false)
 	})
 
-	let savedAgents = $state<{ path: string; description?: string }[]>([])
-	let savedAgentsLoading = $state(false)
-	let savedAgentsWs: string | undefined = undefined
-	async function loadSavedAgents() {
-		const requested = ws
-		if (!requested || savedAgentsWs === requested) {
-			return
-		}
-		savedAgentsLoading = true
-		try {
-			const rs = await ResourceService.listResource({
-				workspace: requested,
-				resourceType: 'ai_agent',
-				perPage: 1000
-			})
-			if (requested !== ws) return
-			savedAgents = rs.map((r) => ({ path: r.path, description: r.description }))
-			savedAgentsWs = requested
-		} catch {
-			savedAgents = []
-		} finally {
-			savedAgentsLoading = false
-		}
-	}
 	let filteredAgents = $derived(
 		funcDesc
 			? savedAgents.filter((a) => a.path.toLowerCase().includes(funcDesc.toLowerCase()))
@@ -443,7 +468,7 @@
 		if (!composeOnlyFlows) entries.push({ label: 'Inline script', page: 'inline' })
 		entries.push({
 			label: 'Workspace',
-			hint: showFlows ? 'Scripts and flows' : 'Scripts',
+			hint: ['Scripts', showFlows && 'flows', showAgents && 'AI agents'].filter(Boolean).join(', '),
 			page: 'workspace'
 		})
 		if (toolMode) {
@@ -549,7 +574,8 @@
 		if (page.name === 'aisandbox') return 'Search AI sandboxes'
 		if (source === 'workspace') {
 			if (workspaceFilter === 'trigger') return 'Search workspace triggers'
-			if (workspaceFilter === 'all') return 'Search scripts and flows by name or path'
+			if (workspaceFilter === 'agent') return 'Search saved agents'
+			if (workspaceFilter === 'all') return 'Search workspace steps by name or path'
 			return workspaceFilter === 'flow' ? 'Search workspace flows' : 'Search workspace scripts'
 		}
 		if (source === 'inline') return 'Search languages'
@@ -634,15 +660,11 @@
 			{:else if source === 'hub' || source === 'workspace' || page.name === 'aiagent' || (atRoot && query)}
 				<RefreshButton
 					size="sm"
-					{loading}
+					loading={loadingResults}
 					onClick={() => {
 						restore = undefined
 						highlighted = undefined
 						refreshCount.val += 1
-						if (page.name === 'aiagent') {
-							savedAgentsWs = undefined
-							loadSavedAgents()
-						}
 					}}
 				/>
 			{/if}
@@ -670,13 +692,13 @@
 					<span class={folder ? 'shrink-0' : 'truncate'}>{title}</span>
 					{#if folder}
 						<ChevronRight size={12} class="shrink-0 text-secondary" />
-						<span class="truncate truncate-start font-normal">{folder.label}</span>
+						<span class="truncate text-left font-normal" dir="rtl">{folder.label}</span>
 					{/if}
 				</Button>
 			{:else}
 				<span class="truncate px-1 text-xs font-medium">{title}</span>
 			{/if}
-			{#if page.name === 'workspace' && (showFlows || includeTriggers)}
+			{#if page.name === 'workspace' && (showFlows || showAgents || includeTriggers)}
 				<ToggleButtonGroup
 					class="shrink-0"
 					noWFull
@@ -691,6 +713,9 @@
 						<ToggleButton size="xs" value="script" label="Scripts" {item} />
 						{#if showFlows}
 							<ToggleButton size="xs" value="flow" label="Flows" {item} />
+						{/if}
+						{#if showAgents}
+							<ToggleButton size="xs" value="agent" label="Agents" {item} />
 						{/if}
 						{#if includeTriggers}
 							<ToggleButton size="xs" value="trigger" label="Triggers" {item} />
@@ -758,6 +783,7 @@
 					kind={workspaceFilter}
 					{includeTriggers}
 					{showFlows}
+					{workspaceAgents}
 					filter={funcDesc}
 					refreshCount={refreshCount.val}
 					bind:loading
@@ -785,9 +811,13 @@
 					icon={{ icon: Plus }}
 					onSelect={newBlankAgent}
 				/>
-				{#if savedAgentsLoading}
+				{#if agentList.status === 'loading'}
 					<div class="flex items-center gap-2 p-2 text-xs text-tertiary">
 						<Loader2 size={13} class="animate-spin" /> Loading saved agents
+					</div>
+				{:else if agentList.status === 'error'}
+					<div class="p-2 text-xs text-tertiary" role="status">
+						Couldn’t load saved agents. Refresh to try again.
 					</div>
 				{:else if filteredAgents.length > 0}
 					<div class="h-6 shrink-0 px-3 flex items-center text-xs font-medium text-secondary"
@@ -799,8 +829,7 @@
 							selected={selected === agent.path}
 							onSelect={() => newLinkedAgent(agent.path)}
 							icon={{ icon: BotIcon, classes: 'text-ai' }}
-							description={agent.description ||
-								'Use this saved agent’s model, instructions and tools in the flow.'}
+							description={agent.description}
 						/>
 					{/each}
 				{:else}
@@ -845,6 +874,7 @@
 						{funcDesc}
 						workspace={ws ?? ''}
 						{showFlows}
+						{workspaceAgents}
 						{hubView}
 						{selected}
 						bind:loading
