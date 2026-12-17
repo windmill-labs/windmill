@@ -17395,6 +17395,137 @@ paths:
                   - viewer_isolates
                   - viewer_email
 
+  /w/{workspace}/apps/run_approval/p/{path}:
+    get:
+      summary: what a viewer approves before an app's runnables run as them
+      description: >
+        An app in Viewer mode runs its runnables as whoever opens it, and a raw
+        app's frontend SDK token acts as them. Each viewer approves each
+        deployed version once, with its settings and the version of each script
+        or flow its settings name, unless they or a current workspace admin
+        deployed each of those.
+      operationId: getAppRunApproval
+      tags:
+        - app
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/ScriptPath"
+      responses:
+        "200":
+          description: the live version and what it runs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  runs_as_viewer:
+                    type: boolean
+                  approved:
+                    type: boolean
+                    description: Nothing to approve for the caller.
+                  version:
+                    type: integer
+                  settings_digest:
+                    type: string
+                    description: Covers the version, its settings and the versions of the runnables it names; a POST names it back.
+                  deployed_by:
+                    type: string
+                  deployed_at:
+                    type: string
+                    format: date-time
+                  settings_edited_by:
+                    type: string
+                    description: Who changed the app's settings since this version was deployed, without deploying one.
+                  runnables:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        kind:
+                          type: string
+                          description: "`inline`, or `script` or `flow` for a runnable the app's settings name by path"
+                        name:
+                          type: string
+                        path:
+                          type: string
+                        language:
+                          type: string
+                        content:
+                          type: string
+                        deployed_by:
+                          type: string
+                          description: Who deployed the version of a runnable named by path that would run.
+                      required:
+                        - kind
+                        - name
+                  sdk_scopes:
+                    type: array
+                    items:
+                      type: string
+                  changes:
+                    type: object
+                    description: What changed since the version the caller approved last.
+                    properties:
+                      since_version:
+                        type: integer
+                      added:
+                        type: array
+                        items:
+                          type: string
+                      removed:
+                        type: array
+                        items:
+                          type: string
+                      changed:
+                        type: array
+                        items:
+                          type: string
+                      settings_changed:
+                        type: boolean
+                    required:
+                      - since_version
+                      - added
+                      - removed
+                      - changed
+                      - settings_changed
+                required:
+                  - runs_as_viewer
+                  - approved
+                  - version
+                  - settings_digest
+                  - deployed_by
+                  - deployed_at
+                  - runnables
+    post:
+      summary: approve an app's live version to run as the caller
+      description: >
+        Refused with 409 when another version, other settings or another
+        version of a runnable it names is live than the ones read, and to
+        anything but a sign-in session or an external JWT.
+      operationId: approveAppRun
+      tags:
+        - app
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/ScriptPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                version:
+                  type: integer
+                settings_digest:
+                  type: string
+              required:
+                - version
+                - settings_digest
+      responses:
+        "204":
+          description: approved
+
   /w/{workspace}/apps/get/lite/{path}:
     get:
       summary: get app lite by path
@@ -41806,6 +41937,25 @@ components:
           description: >
             On Windmill Cloud, asked for an anonymous app off the public app
             domain: the domain the app is served from, and nothing else is set.
+        run_approval:
+          type: object
+          nullable: true
+          description: >
+            Set when the app's runnables run as this viewer (Viewer mode, or a
+            raw app's frontend SDK token) and the viewer has yet to approve its
+            live version. Read the details and approve through
+            `apps/run_approval`; runs are refused until then.
+          properties:
+            version:
+              type: integer
+            settings_digest:
+              type: string
+            deployed_by:
+              type: string
+          required:
+            - version
+            - settings_digest
+            - deployed_by
       required:
         - raw_app
         - sandbox

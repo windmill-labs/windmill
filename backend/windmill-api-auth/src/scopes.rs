@@ -296,6 +296,10 @@ fn map_http_method_to_action(method: &str, route_path: &str) -> ScopeAction {
     if WRITE_ON_ANY_METHOD.contains(&suffix) {
         return ScopeAction::Write;
     }
+    // A viewer's own approval of an app to run as them: whoever may run the app may give it.
+    if method.eq_ignore_ascii_case("POST") && suffix.starts_with("apps/run_approval/") {
+        return ScopeAction::Run;
+    }
 
     // Lists a resource's tools; a POST only so that a navigation cannot reach it.
     if method.eq_ignore_ascii_case("POST") && suffix.starts_with("resources/mcp_tools/") {
@@ -1239,6 +1243,8 @@ mod tests {
             ("POST", "/api/w/ws/jobs/run/p/u/a/s", Run),
             ("GET", "/api/w/ws/jobs/run/p/u/a/s", Run),
             ("POST", "/api/w/ws/apps_u/execute_component/u/a/app", Run),
+            ("POST", "/api/w/ws/apps/run_approval/p/u/a/app", Run),
+            ("GET", "/api/w/ws/apps/run_approval/p/u/a/app", Read),
             (
                 "POST",
                 "/api/w/ws/jobs_u/queue/cancel/00000000-0000-0000-0000-000000000000",

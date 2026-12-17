@@ -62,6 +62,7 @@
 				Login: typeof import('$lib/components/Login.svelte').default
 				RawAppSdkConsent: typeof import('$lib/components/raw_apps/RawAppSdkConsent.svelte').default
 				AppTrustPrompt: typeof import('./AppTrustPrompt.svelte').default
+				AppRunApprovalPrompt: typeof import('./AppRunApprovalPrompt.svelte').default
 		  }>
 		| undefined
 	function loadFrameUi() {
@@ -70,12 +71,14 @@
 			import('$lib/components/common/alert/Alert.svelte'),
 			import('$lib/components/Login.svelte'),
 			import('$lib/components/raw_apps/RawAppSdkConsent.svelte'),
-			import('./AppTrustPrompt.svelte')
-		]).then(([, alert, login, consent, trust]) => ({
+			import('./AppTrustPrompt.svelte'),
+			import('./AppRunApprovalPrompt.svelte')
+		]).then(([, alert, login, consent, trust, runApproval]) => ({
 			Alert: alert.default,
 			Login: login.default,
 			RawAppSdkConsent: consent.default,
-			AppTrustPrompt: trust.default
+			AppTrustPrompt: trust.default,
+			AppRunApprovalPrompt: runApproval.default
 		})))
 	}
 
@@ -96,6 +99,11 @@
 			works_isolated?: boolean
 		} | null
 		trust_version?: number | null
+		run_approval?: {
+			version: number
+			settings_digest: string
+			deployed_by: string
+		} | null
 	}
 
 	let {
@@ -289,6 +297,8 @@
 		| 'notExists'
 		| 'sdkPrompt'
 		| 'trustPrompt'
+		| 'runApproval'
+		| 'leftUnrun'
 		| 'moved'
 	let status = $state<FrameStatus>('loading')
 	/** The same page on the domain the app moved to: query and hash included, so `wm_coep` and
@@ -404,6 +414,13 @@
 		}
 	})
 
+	// Run approval: the app's runnables run as the viewer (Viewer mode, or a raw app's SDK token),
+	// and the viewer has yet to approve its live version. The server refuses those runs until
+	// then; this asks once per version, before anything renders, and covers the trust prompt too
+	// when both apply.
+	let runApproval: NonNullable<EmbedToken['run_approval']> | undefined = $state(undefined)
+	let runApprovalCoversTrust = $state(false)
+
 	// Whether the server says this viewer gets the isolated render (the publisher
 	// opted in, or the viewer is not a member of the app's workspace). Read only from
 	// the embed-token response, and a response without it counts as isolated: the
@@ -481,6 +498,16 @@
 			trustPrompt = resp.trust_prompt ?? undefined
 			trustVersion = resp.trust_version ?? undefined
 			const answer = trustPrompt ? `${viewerEmail}:${trustPrompt.version}` : undefined
+			runApproval = resp.run_approval ?? undefined
+			if (runApproval) {
+				runApprovalCoversTrust =
+					!!trustPrompt &&
+					!trustPrompt.works_isolated &&
+					trusted !== answer &&
+					!hasStoredTrust(trustPrompt)
+				status = 'runApproval'
+				return
+			}
 			if (trustPrompt && trusted !== answer && !hasStoredTrust(trustPrompt)) {
 				trusted = undefined
 				if (trustPrompt.works_isolated && !isolated && !askInsteadOfIsolating) {
@@ -553,7 +580,17 @@
 				status = 'sdkPrompt'
 				return false
 			}
+			if (resp.run_approval) {
+				// Deployed again since the prompt: the new version is approved first.
+				runApproval = resp.run_approval
+				runApprovalCoversTrust = false
+				sdkToken = undefined
+				status = 'runApproval'
+				return false
+			}
 			sdkToken = resp.token ?? undefined
+			// The version the token was minted for: the page renders that one only.
+			trustVersion = resp.trust_version ?? trustVersion
 		} catch (e: any) {
 			if (e?.status === 401) {
 				status = 'noPermission'
@@ -618,6 +655,23 @@
 		isolated = false
 		autoIsolated = undefined
 		initEmbedder()
+	}
+
+	/** The one answer covers the trust prompt and the SDK consent it showed, when they apply. */
+	function onRunApproved(approvedSdkScopes: string[]) {
+		if (runApprovalCoversTrust && trustPrompt) {
+			trusted = `${viewerEmail}:${trustPrompt.version}`
+			storeAppTrust(viewerEmail, workspaceId ?? '', appPath ?? '', trustPrompt)
+		}
+		if (approvedSdkScopes.length > 0) {
+			storeSdkConsent(viewerEmail, workspaceId ?? '', appPath ?? '', approvedSdkScopes)
+		}
+		runApproval = undefined
+		initEmbedder()
+	}
+
+	function onRunApprovalLeave() {
+		status = 'leftUnrun'
 	}
 
 	function onTrustIsolate() {
@@ -835,7 +889,7 @@
 		{/await}
 	{/if}
 {:else}
-	{#await loadFrameUi() then { Alert, Login, RawAppSdkConsent, AppTrustPrompt }}
+	{#await loadFrameUi() then { Alert, Login, RawAppSdkConsent, AppTrustPrompt, AppRunApprovalPrompt }}
 		{#if status === 'moved'}
 			<div class="px-4 mt-20 max-w-xl mx-auto">
 				<Alert type="info" title="This app has moved">
@@ -847,6 +901,25 @@
 				<Alert type="error" title="Not found">
 					There was an error loading the app, is the url correct?
 					<a href="/">Go to Windmill</a>
+				</Alert>
+			</div>
+		{:else if status === 'runApproval' && runApproval}
+			<AppRunApprovalPrompt
+				workspace={workspaceId ?? ''}
+				path={appPath ?? ''}
+				deployedBy={runApproval.deployed_by}
+				alsoRendersWithSession={runApprovalCoversTrust}
+				onApproved={onRunApproved}
+				onLeave={onRunApprovalLeave}
+			/>
+		{:else if status === 'leftUnrun'}
+			<div class="px-4 mt-20 max-w-xl mx-auto">
+				<Alert
+					type="info"
+					title="This app was not run"
+					actions={[{ label: 'Review it again', onClick: () => initEmbedder() }]}
+				>
+					Nothing in it ran as you.
 				</Alert>
 			</div>
 		{:else if status === 'trustPrompt' && trustPrompt}
