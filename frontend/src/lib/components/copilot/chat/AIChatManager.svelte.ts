@@ -915,7 +915,6 @@ export class AIChatManager implements ChatViewHost {
 
 	/** Every mounted flow editor, so a session's test run reaches the one its draft is open in. */
 	#flowEditors = new Set<FlowEditorHandle>()
-	pendingNewCode = $state<string | undefined>(undefined)
 	aiChatInput = $state<AIChatInput | null>(null)
 
 	private confirmationCallbacks = new Map<

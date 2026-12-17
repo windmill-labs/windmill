@@ -65,7 +65,7 @@ describe('buildFlowTimeline', () => {
 
 			expect(result.beforeActions).toEqual({})
 			expect(result.afterActions).toEqual({
-				b: { action: 'added', pending: false }
+				b: { action: 'added' }
 			})
 		})
 
@@ -78,11 +78,11 @@ describe('buildFlowTimeline', () => {
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
 			expect(result.beforeActions).toEqual({
-				b: { action: 'removed', pending: false }
+				b: { action: 'removed' }
 			})
 			// By default markRemovedAsShadowed is false, so removed modules show as 'removed' in afterActions
 			expect(result.afterActions).toEqual({
-				b: { action: 'removed', pending: false }
+				b: { action: 'removed' }
 			})
 		})
 
@@ -95,10 +95,10 @@ describe('buildFlowTimeline', () => {
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
 			expect(result.beforeActions).toEqual({
-				a: { action: 'modified', pending: false }
+				a: { action: 'modified' }
 			})
 			expect(result.afterActions).toEqual({
-				a: { action: 'modified', pending: false }
+				a: { action: 'modified' }
 			})
 		})
 
@@ -111,36 +111,16 @@ describe('buildFlowTimeline', () => {
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
 			expect(result.beforeActions).toEqual({
-				a: { action: 'removed', pending: false }
+				a: { action: 'removed' }
 			})
 			// The new module is 'added', and the old module is kept in mergedFlow
 			// with a prefixed ID 'old__a' and marked as 'removed'
-			expect(result.afterActions['a']).toEqual({ action: 'added', pending: false })
-			expect(result.afterActions['old__a']).toEqual({ action: 'removed', pending: false })
+			expect(result.afterActions['a']).toEqual({ action: 'added' })
+			expect(result.afterActions['old__a']).toEqual({ action: 'removed' })
 		})
 	})
 
 	describe('options', () => {
-		it('markAsPending sets pending: true on all actions', () => {
-			const moduleA = createRawScriptModule('a', 'console.log("a")')
-			const moduleB = createRawScriptModule('b', 'console.log("b")')
-			const beforeFlow = createFlow([moduleA])
-			const afterFlow = createFlow([moduleB])
-
-			const result = buildFlowTimeline(beforeFlow, afterFlow, {
-				markAsPending: true,
-				markRemovedAsShadowed: false
-			})
-
-			expect(result.beforeActions).toEqual({
-				a: { action: 'removed', pending: true }
-			})
-			expect(result.afterActions).toEqual({
-				a: { action: 'removed', pending: true },
-				b: { action: 'added', pending: true }
-			})
-		})
-
 		it('markRemovedAsShadowed: true shows removed as shadowed in afterActions', () => {
 			const moduleA = createRawScriptModule('a', 'console.log("a")')
 			const moduleB = createRawScriptModule('b', 'console.log("b")')
@@ -148,15 +128,14 @@ describe('buildFlowTimeline', () => {
 			const afterFlow = createFlow([moduleA])
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow, {
-				markAsPending: false,
 				markRemovedAsShadowed: true
 			})
 
 			expect(result.beforeActions).toEqual({
-				b: { action: 'removed', pending: false }
+				b: { action: 'removed' }
 			})
 			expect(result.afterActions).toEqual({
-				b: { action: 'shadowed', pending: false }
+				b: { action: 'shadowed' }
 			})
 		})
 
@@ -167,15 +146,14 @@ describe('buildFlowTimeline', () => {
 			const afterFlow = createFlow([moduleA])
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow, {
-				markAsPending: false,
 				markRemovedAsShadowed: false
 			})
 
 			expect(result.beforeActions).toEqual({
-				b: { action: 'removed', pending: false }
+				b: { action: 'removed' }
 			})
 			expect(result.afterActions).toEqual({
-				b: { action: 'removed', pending: false }
+				b: { action: 'removed' }
 			})
 		})
 	})
@@ -238,15 +216,15 @@ describe('buildFlowTimeline', () => {
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
 			// Module 'a' was modified
-			expect(result.beforeActions['a']).toEqual({ action: 'modified', pending: false })
-			expect(result.afterActions['a']).toEqual({ action: 'modified', pending: false })
+			expect(result.beforeActions['a']).toEqual({ action: 'modified' })
+			expect(result.afterActions['a']).toEqual({ action: 'modified' })
 
 			// Module 'b' was removed
-			expect(result.beforeActions['b']).toEqual({ action: 'removed', pending: false })
-			expect(result.afterActions['b']).toEqual({ action: 'removed', pending: false })
+			expect(result.beforeActions['b']).toEqual({ action: 'removed' })
+			expect(result.afterActions['b']).toEqual({ action: 'removed' })
 
 			// Module 'c' was added
-			expect(result.afterActions['c']).toEqual({ action: 'added', pending: false })
+			expect(result.afterActions['c']).toEqual({ action: 'added' })
 		})
 	})
 
@@ -263,7 +241,7 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.afterActions['inner_b']).toEqual({ action: 'added', pending: false })
+			expect(result.afterActions['inner_b']).toEqual({ action: 'added' })
 			expect(result.beforeActions['inner_b']).toBeUndefined()
 
 			// Verify mergedFlow contains the loop with both modules in correct order
@@ -286,8 +264,8 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.beforeActions['inner_b']).toEqual({ action: 'removed', pending: false })
-			expect(result.afterActions['inner_b']).toEqual({ action: 'removed', pending: false })
+			expect(result.beforeActions['inner_b']).toEqual({ action: 'removed' })
+			expect(result.afterActions['inner_b']).toEqual({ action: 'removed' })
 			// Verify removed module is in mergedFlow inside the loop at correct position
 			const mergedLoop = result.mergedFlow.modules?.find((m) => m.id === 'loop1')
 			expect(mergedLoop?.value.type).toBe('forloopflow')
@@ -307,8 +285,8 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.beforeActions['inner_a']).toEqual({ action: 'modified', pending: false })
-			expect(result.afterActions['inner_a']).toEqual({ action: 'modified', pending: false })
+			expect(result.beforeActions['inner_a']).toEqual({ action: 'modified' })
+			expect(result.afterActions['inner_a']).toEqual({ action: 'modified' })
 
 			// Verify mergedFlow contains the loop with the modified module
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['loop1'])
@@ -332,9 +310,9 @@ describe('buildFlowTimeline', () => {
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
 			// The loop itself and all nested modules should be marked as removed
-			expect(result.beforeActions['loop1']).toEqual({ action: 'removed', pending: false })
-			expect(result.beforeActions['inner_a']).toEqual({ action: 'removed', pending: false })
-			expect(result.beforeActions['inner_b']).toEqual({ action: 'removed', pending: false })
+			expect(result.beforeActions['loop1']).toEqual({ action: 'removed' })
+			expect(result.beforeActions['inner_a']).toEqual({ action: 'removed' })
+			expect(result.beforeActions['inner_b']).toEqual({ action: 'removed' })
 
 			// Verify mergedFlow contains the removed loop with all nested children at correct positions
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['loop1', 'c'])
@@ -360,11 +338,11 @@ describe('buildFlowTimeline', () => {
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
 			// The new nested module is detected as added
-			expect(result.afterActions['deep_b']).toEqual({ action: 'added', pending: false })
+			expect(result.afterActions['deep_b']).toEqual({ action: 'added' })
 			// Note: Container modules are marked as 'modified' because their nested content changed
 			// (deepEqual comparison includes nested modules array)
-			expect(result.beforeActions['outer_loop']).toEqual({ action: 'modified', pending: false })
-			expect(result.beforeActions['inner_loop']).toEqual({ action: 'modified', pending: false })
+			expect(result.beforeActions['outer_loop']).toEqual({ action: 'modified' })
+			expect(result.beforeActions['inner_loop']).toEqual({ action: 'modified' })
 
 			// Verify mergedFlow preserves the outer_loop → inner_loop → [deep_a, deep_b] structure
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['outer_loop'])
@@ -394,7 +372,7 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.afterActions['while_inner_b']).toEqual({ action: 'added', pending: false })
+			expect(result.afterActions['while_inner_b']).toEqual({ action: 'added' })
 
 			// Verify mergedFlow contains the whileloop with both modules in correct order
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['while1'])
@@ -416,7 +394,7 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.beforeActions['while_b']).toEqual({ action: 'removed', pending: false })
+			expect(result.beforeActions['while_b']).toEqual({ action: 'removed' })
 			// Verify mergedFlow contains the removed module at correct position
 			const mergedLoop = result.mergedFlow.modules?.find((m) => m.id === 'while1')
 			const loopModules = (mergedLoop?.value as WhileloopFlow).modules
@@ -437,7 +415,7 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.afterActions['default_b']).toEqual({ action: 'added', pending: false })
+			expect(result.afterActions['default_b']).toEqual({ action: 'added' })
 
 			// Verify mergedFlow.branch1.default contains both modules in correct order
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['branch1'])
@@ -463,8 +441,8 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.beforeActions['branch_b']).toEqual({ action: 'removed', pending: false })
-			expect(result.afterActions['branch_b']).toEqual({ action: 'removed', pending: false })
+			expect(result.beforeActions['branch_b']).toEqual({ action: 'removed' })
+			expect(result.afterActions['branch_b']).toEqual({ action: 'removed' })
 
 			// Verify mergedFlow.branch1.branches[0].modules contains the removed branch_b at correct position
 			const mergedBranch = result.mergedFlow.modules?.find((m) => m.id === 'branch1')
@@ -493,10 +471,10 @@ describe('buildFlowTimeline', () => {
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
 			// All modules from removed branch should be marked as removed
-			expect(result.beforeActions['b2_a']).toEqual({ action: 'removed', pending: false })
-			expect(result.beforeActions['b2_b']).toEqual({ action: 'removed', pending: false })
-			expect(result.afterActions['b2_a']).toEqual({ action: 'removed', pending: false })
-			expect(result.afterActions['b2_b']).toEqual({ action: 'removed', pending: false })
+			expect(result.beforeActions['b2_a']).toEqual({ action: 'removed' })
+			expect(result.beforeActions['b2_b']).toEqual({ action: 'removed' })
+			expect(result.afterActions['b2_a']).toEqual({ action: 'removed' })
+			expect(result.afterActions['b2_b']).toEqual({ action: 'removed' })
 
 			// Verify mergedFlow structure - should have 2 branches with removed modules restored
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['branch1'])
@@ -536,10 +514,10 @@ describe('buildFlowTimeline', () => {
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
 			// branch1ModuleB was added
-			expect(result.afterActions['b1_b']).toEqual({ action: 'added', pending: false })
+			expect(result.afterActions['b1_b']).toEqual({ action: 'added' })
 			// branch2ModuleA was modified
-			expect(result.beforeActions['b2_a']).toEqual({ action: 'modified', pending: false })
-			expect(result.afterActions['b2_a']).toEqual({ action: 'modified', pending: false })
+			expect(result.beforeActions['b2_a']).toEqual({ action: 'modified' })
+			expect(result.afterActions['b2_a']).toEqual({ action: 'modified' })
 
 			// Verify mergedFlow preserves structure with correct ordering
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['branch1'])
@@ -573,7 +551,7 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.afterActions['nested_branch_b']).toEqual({ action: 'added', pending: false })
+			expect(result.afterActions['nested_branch_b']).toEqual({ action: 'added' })
 
 			// Verify mergedFlow.outer_loop.inner_branch.default contains added nested_branch_b at correct position
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['outer_loop'])
@@ -606,7 +584,7 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.afterActions['p2_b']).toEqual({ action: 'added', pending: false })
+			expect(result.afterActions['p2_b']).toEqual({ action: 'added' })
 
 			// Verify mergedFlow.branchall1.branches have correct module order
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['branchall1'])
@@ -634,9 +612,9 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.beforeActions['branchall1']).toEqual({ action: 'removed', pending: false })
-			expect(result.beforeActions['p1_a']).toEqual({ action: 'removed', pending: false })
-			expect(result.beforeActions['p2_a']).toEqual({ action: 'removed', pending: false })
+			expect(result.beforeActions['branchall1']).toEqual({ action: 'removed' })
+			expect(result.beforeActions['p1_a']).toEqual({ action: 'removed' })
+			expect(result.beforeActions['p2_a']).toEqual({ action: 'removed' })
 
 			// Verify mergedFlow contains the removed branchall with correct structure
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['branchall1', 'c'])
@@ -668,8 +646,8 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.beforeActions['p1_b']).toEqual({ action: 'removed', pending: false })
-			expect(result.afterActions['p2_b']).toEqual({ action: 'added', pending: false })
+			expect(result.beforeActions['p1_b']).toEqual({ action: 'removed' })
+			expect(result.afterActions['p2_b']).toEqual({ action: 'added' })
 
 			// Verify mergedFlow.branchall1 has correct structure with all modules in order
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['branchall1'])
@@ -707,14 +685,14 @@ describe('buildFlowTimeline', () => {
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
 			// deep2 was removed
-			expect(result.beforeActions['deep2']).toEqual({ action: 'removed', pending: false })
+			expect(result.beforeActions['deep2']).toEqual({ action: 'removed' })
 			// deep3 was added
-			expect(result.afterActions['deep3']).toEqual({ action: 'added', pending: false })
+			expect(result.afterActions['deep3']).toEqual({ action: 'added' })
 			// Note: Container modules are marked as 'modified' because their nested content changed
 			// (deepEqual comparison includes nested modules array)
-			expect(result.beforeActions['outer_loop']).toEqual({ action: 'modified', pending: false })
-			expect(result.beforeActions['mid_branch']).toEqual({ action: 'modified', pending: false })
-			expect(result.beforeActions['inner_loop']).toEqual({ action: 'modified', pending: false })
+			expect(result.beforeActions['outer_loop']).toEqual({ action: 'modified' })
+			expect(result.beforeActions['mid_branch']).toEqual({ action: 'modified' })
+			expect(result.beforeActions['inner_loop']).toEqual({ action: 'modified' })
 
 			// Verify full structure with correct ordering at each level
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['outer_loop'])
@@ -757,12 +735,12 @@ describe('buildFlowTimeline', () => {
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
 			// scriptA was modified
-			expect(result.beforeActions['a']).toEqual({ action: 'modified', pending: false })
-			expect(result.afterActions['a']).toEqual({ action: 'modified', pending: false })
+			expect(result.beforeActions['a']).toEqual({ action: 'modified' })
+			expect(result.afterActions['a']).toEqual({ action: 'modified' })
 			// scriptC was removed
-			expect(result.beforeActions['c']).toEqual({ action: 'removed', pending: false })
+			expect(result.beforeActions['c']).toEqual({ action: 'removed' })
 			// scriptD was added
-			expect(result.afterActions['d']).toEqual({ action: 'added', pending: false })
+			expect(result.afterActions['d']).toEqual({ action: 'added' })
 			// scriptB unchanged
 			expect(result.beforeActions['b']).toBeUndefined()
 			expect(result.afterActions['b']).toBeUndefined()
@@ -838,7 +816,7 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.afterActions['par3']).toEqual({ action: 'added', pending: false })
+			expect(result.afterActions['par3']).toEqual({ action: 'added' })
 			// Other modules unchanged
 			expect(result.beforeActions['par1']).toBeUndefined()
 			expect(result.beforeActions['par2']).toBeUndefined()
@@ -875,7 +853,7 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.afterActions['failure']).toEqual({ action: 'added', pending: false })
+			expect(result.afterActions['failure']).toEqual({ action: 'added' })
 			expect(result.beforeActions['failure']).toBeUndefined()
 
 			// Verify mergedFlow contains the failure_module
@@ -894,8 +872,8 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.beforeActions['failure']).toEqual({ action: 'removed', pending: false })
-			expect(result.afterActions['failure']).toEqual({ action: 'removed', pending: false })
+			expect(result.beforeActions['failure']).toEqual({ action: 'removed' })
+			expect(result.afterActions['failure']).toEqual({ action: 'removed' })
 
 			// Verify mergedFlow contains the removed failure_module
 			expect(result.mergedFlow.failure_module?.id).toBe('failure')
@@ -917,8 +895,8 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.beforeActions['failure']).toEqual({ action: 'modified', pending: false })
-			expect(result.afterActions['failure']).toEqual({ action: 'modified', pending: false })
+			expect(result.beforeActions['failure']).toEqual({ action: 'modified' })
+			expect(result.afterActions['failure']).toEqual({ action: 'modified' })
 
 			// Verify mergedFlow contains the modified failure_module with new content
 			expect(result.mergedFlow.failure_module?.id).toBe('failure')
@@ -939,7 +917,7 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.afterActions['preprocessor']).toEqual({ action: 'added', pending: false })
+			expect(result.afterActions['preprocessor']).toEqual({ action: 'added' })
 			expect(result.beforeActions['preprocessor']).toBeUndefined()
 
 			// Verify mergedFlow contains the preprocessor_module
@@ -958,8 +936,8 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.beforeActions['preprocessor']).toEqual({ action: 'removed', pending: false })
-			expect(result.afterActions['preprocessor']).toEqual({ action: 'removed', pending: false })
+			expect(result.beforeActions['preprocessor']).toEqual({ action: 'removed' })
+			expect(result.afterActions['preprocessor']).toEqual({ action: 'removed' })
 
 			// Verify mergedFlow contains the removed preprocessor_module
 			expect(result.mergedFlow.preprocessor_module?.id).toBe('preprocessor')
@@ -985,12 +963,12 @@ describe('buildFlowTimeline', () => {
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
 			// failure_module was modified
-			expect(result.beforeActions['failure']).toEqual({ action: 'modified', pending: false })
-			expect(result.afterActions['failure']).toEqual({ action: 'modified', pending: false })
+			expect(result.beforeActions['failure']).toEqual({ action: 'modified' })
+			expect(result.afterActions['failure']).toEqual({ action: 'modified' })
 
 			// preprocessor_module was removed
-			expect(result.beforeActions['preprocessor']).toEqual({ action: 'removed', pending: false })
-			expect(result.afterActions['preprocessor']).toEqual({ action: 'removed', pending: false })
+			expect(result.beforeActions['preprocessor']).toEqual({ action: 'removed' })
+			expect(result.afterActions['preprocessor']).toEqual({ action: 'removed' })
 
 			// Verify mergedFlow structure
 			expect(result.mergedFlow.failure_module?.id).toBe('failure')
@@ -1018,8 +996,8 @@ describe('buildFlowTimeline', () => {
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
 			// Module from removed branch should be marked as removed
-			expect(result.beforeActions['p2_a']).toEqual({ action: 'removed', pending: false })
-			expect(result.afterActions['p2_a']).toEqual({ action: 'removed', pending: false })
+			expect(result.beforeActions['p2_a']).toEqual({ action: 'removed' })
+			expect(result.afterActions['p2_a']).toEqual({ action: 'removed' })
 
 			// Modules from preserved branch should be unchanged
 			expect(result.beforeActions['p1_a']).toBeUndefined()
@@ -1056,8 +1034,8 @@ describe('buildFlowTimeline', () => {
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
 			// Modules from removed branches should be marked as removed
-			expect(result.beforeActions['p2_a']).toEqual({ action: 'removed', pending: false })
-			expect(result.beforeActions['p3_a']).toEqual({ action: 'removed', pending: false })
+			expect(result.beforeActions['p2_a']).toEqual({ action: 'removed' })
+			expect(result.beforeActions['p3_a']).toEqual({ action: 'removed' })
 
 			// Verify mergedFlow structure - should have 3 branches restored
 			const mergedBranchAll = result.mergedFlow.modules?.find((m) => m.id === 'branchall1')
@@ -1150,9 +1128,9 @@ describe('buildFlowTimeline', () => {
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
 			// All removed modules should be marked as removed
-			expect(result.beforeActions['a']).toEqual({ action: 'removed', pending: false })
-			expect(result.beforeActions['c']).toEqual({ action: 'removed', pending: false })
-			expect(result.beforeActions['e']).toEqual({ action: 'removed', pending: false })
+			expect(result.beforeActions['a']).toEqual({ action: 'removed' })
+			expect(result.beforeActions['c']).toEqual({ action: 'removed' })
+			expect(result.beforeActions['e']).toEqual({ action: 'removed' })
 
 			// Verify mergedFlow restores all modules in the original order
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['a', 'b', 'c', 'd', 'e'])
@@ -1173,9 +1151,9 @@ describe('buildFlowTimeline', () => {
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
 			// All removed modules should be marked as removed
-			expect(result.beforeActions['inner_a']).toEqual({ action: 'removed', pending: false })
-			expect(result.beforeActions['inner_c']).toEqual({ action: 'removed', pending: false })
-			expect(result.beforeActions['inner_d']).toEqual({ action: 'removed', pending: false })
+			expect(result.beforeActions['inner_a']).toEqual({ action: 'removed' })
+			expect(result.beforeActions['inner_c']).toEqual({ action: 'removed' })
+			expect(result.beforeActions['inner_d']).toEqual({ action: 'removed' })
 
 			// Verify mergedFlow restores all modules in the original order inside the loop
 			const mergedLoop = result.mergedFlow.modules?.find((m) => m.id === 'loop1')
@@ -1195,7 +1173,7 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.afterActions['new']).toEqual({ action: 'added', pending: false })
+			expect(result.afterActions['new']).toEqual({ action: 'added' })
 
 			// Verify mergedFlow maintains correct order with new module at beginning
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['new', 'a', 'b'])
@@ -1212,7 +1190,7 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.afterActions['new']).toEqual({ action: 'added', pending: false })
+			expect(result.afterActions['new']).toEqual({ action: 'added' })
 
 			// Verify mergedFlow maintains correct order with new module in middle
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['a', 'new', 'b', 'c'])
@@ -1231,7 +1209,7 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.afterActions['inner_new']).toEqual({ action: 'added', pending: false })
+			expect(result.afterActions['inner_new']).toEqual({ action: 'added' })
 
 			// Verify correct order inside the loop
 			const mergedLoop = result.mergedFlow.modules?.find((m) => m.id === 'loop1')
@@ -1251,9 +1229,9 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.afterActions['new1']).toEqual({ action: 'added', pending: false })
-			expect(result.afterActions['new2']).toEqual({ action: 'added', pending: false })
-			expect(result.afterActions['new3']).toEqual({ action: 'added', pending: false })
+			expect(result.afterActions['new1']).toEqual({ action: 'added' })
+			expect(result.afterActions['new2']).toEqual({ action: 'added' })
+			expect(result.afterActions['new3']).toEqual({ action: 'added' })
 
 			// Verify mergedFlow maintains correct order
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['new1', 'a', 'new2', 'b', 'new3'])
@@ -1270,7 +1248,7 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.afterActions['empty_loop']).toEqual({ action: 'added', pending: false })
+			expect(result.afterActions['empty_loop']).toEqual({ action: 'added' })
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['a', 'empty_loop'])
 
 			// Verify the empty loop has no modules
@@ -1287,8 +1265,8 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.beforeActions['empty_loop']).toEqual({ action: 'removed', pending: false })
-			expect(result.afterActions['empty_loop']).toEqual({ action: 'removed', pending: false })
+			expect(result.beforeActions['empty_loop']).toEqual({ action: 'removed' })
+			expect(result.afterActions['empty_loop']).toEqual({ action: 'removed' })
 
 			// Verify the removed empty loop is in mergedFlow
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['a', 'empty_loop'])
@@ -1303,7 +1281,7 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.afterActions['empty_branch']).toEqual({ action: 'added', pending: false })
+			expect(result.afterActions['empty_branch']).toEqual({ action: 'added' })
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['a', 'empty_branch'])
 
 			// Verify the empty branch has no modules in default or branches
@@ -1321,8 +1299,8 @@ describe('buildFlowTimeline', () => {
 
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
-			expect(result.beforeActions['empty_branch']).toEqual({ action: 'removed', pending: false })
-			expect(result.afterActions['empty_branch']).toEqual({ action: 'removed', pending: false })
+			expect(result.beforeActions['empty_branch']).toEqual({ action: 'removed' })
+			expect(result.afterActions['empty_branch']).toEqual({ action: 'removed' })
 
 			// Verify the removed empty branch is in mergedFlow with its structure
 			expectModuleOrder(result.mergedFlow.modules ?? [], ['a', 'empty_branch'])
@@ -1345,12 +1323,12 @@ describe('buildFlowTimeline', () => {
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
 			// The container itself should be treated as removed + added (type changed)
-			expect(result.beforeActions['loop1']).toEqual({ action: 'removed', pending: false })
-			expect(result.afterActions['loop1']).toEqual({ action: 'added', pending: false })
+			expect(result.beforeActions['loop1']).toEqual({ action: 'removed' })
+			expect(result.afterActions['loop1']).toEqual({ action: 'added' })
 
 			// Inner module's location type changes (forloop -> whileloop), so it's also treated as moved
-			expect(result.beforeActions['inner']).toEqual({ action: 'removed', pending: false })
-			expect(result.afterActions['inner']).toEqual({ action: 'added', pending: false })
+			expect(result.beforeActions['inner']).toEqual({ action: 'removed' })
+			expect(result.afterActions['inner']).toEqual({ action: 'added' })
 
 			// The old inner module should appear with prefix in the merged flow
 			const mergedLoop = result.mergedFlow.modules?.find((m) => m.id === 'loop1')
@@ -1372,12 +1350,12 @@ describe('buildFlowTimeline', () => {
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
 			// The container itself should be treated as removed + added (type changed)
-			expect(result.beforeActions['branch1']).toEqual({ action: 'removed', pending: false })
-			expect(result.afterActions['branch1']).toEqual({ action: 'added', pending: false })
+			expect(result.beforeActions['branch1']).toEqual({ action: 'removed' })
+			expect(result.afterActions['branch1']).toEqual({ action: 'added' })
 
 			// Inner module's location type changes (branchone-default -> branchall-branch), so it's also treated as moved
-			expect(result.beforeActions['inner']).toEqual({ action: 'removed', pending: false })
-			expect(result.afterActions['inner']).toEqual({ action: 'added', pending: false })
+			expect(result.beforeActions['inner']).toEqual({ action: 'removed' })
+			expect(result.afterActions['inner']).toEqual({ action: 'added' })
 
 			// The new inner module should appear in the branchall
 			const mergedBranch = result.mergedFlow.modules?.find((m) => m.id === 'branch1')
@@ -1404,8 +1382,8 @@ describe('buildFlowTimeline', () => {
 			// Module b is in both flows but at different locations
 			// The implementation doesn't track "movement" - it sees b in both places
 			// The loop itself is modified because its modules changed
-			expect(result.beforeActions['loop1']).toEqual({ action: 'modified', pending: false })
-			expect(result.afterActions['loop1']).toEqual({ action: 'modified', pending: false })
+			expect(result.beforeActions['loop1']).toEqual({ action: 'modified' })
+			expect(result.afterActions['loop1']).toEqual({ action: 'modified' })
 
 			// b is removed from root and added inside loop - implementation sees it as existing in both
 			// but since it's the same module ID, no action is recorded
@@ -1438,12 +1416,12 @@ describe('buildFlowTimeline', () => {
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
 			// The branch container is modified
-			expect(result.beforeActions['branch1']).toEqual({ action: 'modified', pending: false })
-			expect(result.afterActions['branch1']).toEqual({ action: 'modified', pending: false })
+			expect(result.beforeActions['branch1']).toEqual({ action: 'modified' })
+			expect(result.afterActions['branch1']).toEqual({ action: 'modified' })
 
 			// Module 'a' moved from branchIndex 0 to branchIndex 1, so it's treated as removed + added
-			expect(result.beforeActions['a']).toEqual({ action: 'removed', pending: false })
-			expect(result.afterActions['a']).toEqual({ action: 'added', pending: false })
+			expect(result.beforeActions['a']).toEqual({ action: 'removed' })
+			expect(result.afterActions['a']).toEqual({ action: 'added' })
 
 			// The old 'a' should appear with prefix in the first branch of mergedFlow
 			const mergedBranch = result.mergedFlow.modules?.find((m) => m.id === 'branch1')
@@ -1471,8 +1449,8 @@ describe('buildFlowTimeline', () => {
 			const result = buildFlowTimeline(beforeFlow, afterFlow)
 
 			// The loop is modified because its modules changed
-			expect(result.beforeActions['loop1']).toEqual({ action: 'modified', pending: false })
-			expect(result.afterActions['loop1']).toEqual({ action: 'modified', pending: false })
+			expect(result.beforeActions['loop1']).toEqual({ action: 'modified' })
+			expect(result.afterActions['loop1']).toEqual({ action: 'modified' })
 
 			// Module 'a' exists in both flows, so no action recorded for it
 			// The mergedFlow should contain the old 'a' inside the loop (prefixed) and new 'a' at root
@@ -1531,8 +1509,8 @@ describe('buildFlowTimeline', () => {
 
 			// The loop is modified because its internal structure changed
 			// (deepEqual compares the modules array which includes order)
-			expect(result.beforeActions['loop1']).toEqual({ action: 'modified', pending: false })
-			expect(result.afterActions['loop1']).toEqual({ action: 'modified', pending: false })
+			expect(result.beforeActions['loop1']).toEqual({ action: 'modified' })
+			expect(result.afterActions['loop1']).toEqual({ action: 'modified' })
 
 			// Individual modules are not marked as changed
 			expect(result.beforeActions['inner_a']).toBeUndefined()
