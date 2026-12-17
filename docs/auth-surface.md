@@ -191,9 +191,12 @@ Symbols, not line numbers, are cited: they drift less.
   steps and tasks lift custom tag restrictions only for the reserved internal identities
   (`run_identity_lifts_tag_restrictions`). So where the custom tags are checked, only a superadmin
   starting a job directly, from their session or a token minted with superadmin, may use a tag
-  reserved for other workspaces. A deployed app's component runs are not checked against them (only
-  a preview's are, in `execute_component`). Losing superadmin follows the owner without help from
-  the caller: the deferred trigger `password_superadmin_demote_tokens` clears the column on every
+  reserved for other workspaces. A job whose tag was stored with a runnable (a deployed app's
+  components, a relock, a restart, handlers, asset subscribers, CI tests) goes through
+  `check_tag_reserved_for_push`, which judges only tags a workspace-restricted custom tag
+  covers; script and app deploys refuse such a tag up front. Every call of `push` either checks
+  or is listed, with its reason, in `windmill-queue/src/push_tag_sites_tests.rs`. Losing
+  superadmin follows the owner without help from the caller: the deferred trigger `password_superadmin_demote_tokens` clears the column on every
   token of an address that, at commit, no longer has a superadmin `password` row (demotion,
   deletion, an import's delete-and-reinsert), and evicts each through `notify_token_invalidation`.
   An email change does not fire it, since SCIM's rename leaves the tokens under the old address.

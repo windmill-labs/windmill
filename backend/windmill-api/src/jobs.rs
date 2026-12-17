@@ -8963,6 +8963,18 @@ pub async fn restart_flow(
         innermost = level.nested.as_deref_mut();
     }
 
+    // The restart runs on the tag of the run it restarts, which someone else may have started.
+    if windmill_common::jobs::tags_restricted_per_workspace() {
+        windmill_queue::check_tag_reserved_for_push(
+            &db,
+            &w_id,
+            Some(&completed_job.tag),
+            &push_args,
+            windmill_api_auth::is_super_admin_authed(&db, &authed).await?,
+        )
+        .await?;
+    }
+
     let tx = PushIsolationLevel::Isolated(user_db, authed.clone().into());
 
     let scope_ceiling = windmill_api_auth::caller_scope_ceiling(&db, &authed).await?;

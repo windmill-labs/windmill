@@ -11940,6 +11940,14 @@ async fn start_post_fork_script(
     };
     let scope_ceiling = windmill_api_auth::caller_scope_ceiling(db, authed).await?;
     let args = HashMap::new();
+    windmill_queue::check_tag_reserved_for_push(
+        db,
+        w_id,
+        windmill_queue::routed_tag(&payload, tag.as_deref(), scope_ceiling.as_deref()),
+        &windmill_queue::PushArgs { extra: None, args: &args },
+        windmill_common::auth::run_identity_lifts_tag_restrictions(&email),
+    )
+    .await?;
     let (uuid, mut tx) = windmill_queue::push(
         db,
         windmill_queue::PushIsolationLevel::IsolatedRoot(db.clone()),
