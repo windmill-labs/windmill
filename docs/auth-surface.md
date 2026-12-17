@@ -370,7 +370,9 @@ Symbols, not line numbers, are cited: they drift less.
   name, even where an account holds that address: nothing tells an account created from a name
   apart from one created from an address the provider returned.
 - **Microsoft login tenants** (`windmill-common/src/oauth2.rs`, `EntraTenancy`): a login entry
-  keyed `microsoft`, or whose authorize URL is on an Entra sign-in host, must name its tenants:
+  whose authorize URL (the built-in one for `microsoft` without `login_config`) is on an Entra
+  sign-in host, whatever its key, must name its tenants (one keyed `microsoft` on another host,
+  such as Azure AD B2C, is not an Entra login):
   the URLs' authority is a tenant id or verified domain, or `allowed_tenants` lists tenant ids
   (the settings page writes `organizations` with the list for several). `/common`,
   `/organizations` and `/consumers` without a list are refused when saved, through the settings

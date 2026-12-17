@@ -57,11 +57,9 @@ pub fn normalize_external_email(email: &str) -> String {
     }
 }
 
-/// Key of the built-in Microsoft (Entra ID) login.
-pub const MICROSOFT_LOGIN_KEY: &str = "microsoft";
-
 /// Sign-in hosts of the Entra ID clouds. A login entry whose authorize URL is on one of them
-/// is a Microsoft login whatever its key.
+/// is a Microsoft login whatever its key; one elsewhere (Azure AD B2C, a proxy) is not, even
+/// keyed `microsoft`, since its authority need not be an Entra tenant.
 const ENTRA_LOGIN_HOSTS: &[&str] = &[
     "login.microsoftonline.com",
     "login.microsoft.com",
@@ -137,10 +135,9 @@ fn first_path_segment(url: &url::Url) -> Option<String> {
         .map(|s| s.to_lowercase())
 }
 
-/// The tenancy of a login entry, `None` when it is not a Microsoft login: neither the
-/// `microsoft` key nor an authorize URL on an Entra sign-in host.
+/// The tenancy of a login entry, `None` when it is not a Microsoft login: its authorize URL is
+/// not on an Entra sign-in host.
 pub fn entra_login_tenancy(
-    name: &str,
     auth_url: &str,
     allowed_tenants: Option<&[String]>,
 ) -> Option<EntraTenancy> {
@@ -149,7 +146,7 @@ pub fn entra_login_tenancy(
         .as_ref()
         .and_then(|u| u.host_str())
         .is_some_and(|h| ENTRA_LOGIN_HOSTS.contains(&h.to_lowercase().as_str()));
-    if name != MICROSOFT_LOGIN_KEY && !entra_host {
+    if !entra_host {
         return None;
     }
     Some(EntraTenancy {
@@ -187,7 +184,7 @@ fn entry_entra_tenancy(name: &str, entry: &serde_json::Value) -> Option<EntraTen
     let allowed: Option<Vec<String>> = entry
         .get("allowed_tenants")
         .and_then(|v| serde_json::from_value(v.clone()).ok());
-    entra_login_tenancy(name, &auth_url, allowed.as_deref())
+    entra_login_tenancy(&auth_url, allowed.as_deref())
 }
 
 /// Why an `oauths` entry may not be saved as a Microsoft login, `None` when it may (or is not
@@ -318,13 +315,12 @@ mod tests {
         let admitted = [T1.to_string()];
         for host in ["login.microsoft.com", "login.windows.net"] {
             let auth_url = format!("https://{host}/organizations/oauth2/v2.0/authorize");
-            let tenancy = entra_login_tenancy("azure_ad", &auth_url, Some(&admitted));
+            let tenancy = entra_login_tenancy(&auth_url, Some(&admitted));
             assert_eq!(
                 tenancy.map(|t| t.expected_tenants()),
                 Some(EntraExpectedTenants::Ids(vec![T1.to_string()]))
             );
-            assert!(entra_login_tenancy("azure_ad", &auth_url, None)
-                .is_some_and(|t| t.names_no_tenant()));
+            assert!(entra_login_tenancy(&auth_url, None).is_some_and(|t| t.names_no_tenant()));
         }
         // A stored entry that named no tenant keeps that shape when edited.
         assert_eq!(
@@ -340,6 +336,13 @@ mod tests {
         split["login_config"]["token_url"] =
             json!("https://login.microsoftonline.com/common/oauth2/v2.0/token");
         assert!(problem("microsoft", split, None).is_some());
+        // Keyed `microsoft` but off the Entra hosts (Azure AD B2C): not checked as Entra.
+        let b2c = json!({ "id": "x", "secret": "y", "login_config": {
+            "auth_url": "https://contoso.b2clogin.com/contoso.onmicrosoft.com/B2C_1_signin/oauth2/v2.0/authorize",
+            "token_url": "https://contoso.b2clogin.com/contoso.onmicrosoft.com/B2C_1_signin/oauth2/v2.0/token",
+        }});
+        assert_eq!(problem("microsoft", b2c.clone(), None), None);
+        assert_eq!(entry_entra_tenancy("microsoft", &b2c), None);
         // Other providers are not concerned.
         let keycloak = json!({ "id": "x", "secret": "y", "login_config": {
             "auth_url": "https://kc.example.com/realms/common/protocol/openid-connect/auth",
