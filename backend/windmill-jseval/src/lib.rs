@@ -312,49 +312,49 @@ enum Host {
 impl Host {
     async fn call(&self, kind: &str, arg: String) -> String {
         match self {
-            // `results` asks for several steps at once, a JSON list of their ids, so that a
+            // `batch` asks for several values at once, a JSON list of `[kind, arg]`, so that a
             // helper process, where each call is a round trip to the parent, has them fetched
-            // together. Each answer is `{"v": value}`, `{"e": error}`, or `{"r": 1}` past half
-            // the frame limit, which the expression then asks for alone, so that every result
-            // keeps the room it has when read alone.
-            // Fetched a few at a time and no further than the budget, so that what the caller
-            // holds is bounded by the budget whatever list it is given; an id asked for twice
-            // is answered once.
-            Host::Client { client, by_id } if kind == "results" => {
+            // together. Each answer is `{"v": json}`, `{"s": string}` (a variable), `{"e": error}`,
+            // or `{"r": 1}`: past half the frame limit or past the first lookups, to be asked for
+            // alone, so that each value keeps the room it has alone and what the caller holds
+            // stays bounded whatever list it is given.
+            Host::Client { client, by_id } if kind == "batch" => {
                 use futures::StreamExt;
-                let ids: Vec<String> = serde_json::from_str(&arg).unwrap_or_default();
+                let calls: Vec<(String, String)> = serde_json::from_str(&arg).unwrap_or_default();
                 let mut seen = std::collections::HashSet::new();
-                let unique: Vec<&str> = ids
+                let unique: Vec<&(String, String)> = calls
                     .iter()
-                    .map(String::as_str)
-                    .filter(|id| seen.insert(*id))
-                    .take(MAX_RESULTS_PER_CALL)
+                    .filter(|c| seen.insert(*c))
+                    .take(MAX_LOOKUPS_PER_BATCH)
                     .collect();
                 let budget = windmill_parse_helper::limits().max_expression_bytes / 2;
                 let mut used = 0;
-                let mut items: HashMap<&str, String> = HashMap::new();
-                let mut fetches = futures::stream::iter(unique.into_iter().map(|id| async move {
-                    (id, host_answer(client, by_id.as_ref(), "result", id).await)
+                let mut items: HashMap<&(String, String), String> = HashMap::new();
+                let mut fetches = futures::stream::iter(unique.into_iter().map(|c| async move {
+                    (c, host_answer(client, by_id.as_ref(), &c.0, &c.1).await)
                 }))
-                .buffered(RESULTS_FETCHED_AT_ONCE);
-                while let Some((id, answer)) = fetches.next().await {
+                .buffered(LOOKUPS_AT_ONCE);
+                while let Some((c, answer)) = fetches.next().await {
                     let item = if let Some(e) = answer.strip_prefix(HOST_ERR_PREFIX) {
                         serde_json::json!({ "e": e }).to_string()
                     } else if used > 0 && used + answer.len() > budget {
                         break;
+                    } else if c.0 == "variable" {
+                        used += answer.len();
+                        serde_json::json!({ "s": answer }).to_string()
                     } else {
                         used += answer.len();
                         format!(r#"{{"v":{answer}}}"#)
                     };
-                    items.insert(id, item);
+                    items.insert(c, item);
                 }
                 drop(fetches);
                 let mut out = String::from("[");
-                for (i, id) in ids.iter().enumerate() {
+                for (i, c) in calls.iter().enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
-                    match items.remove(id.as_str()) {
+                    match items.remove(c) {
                         Some(item) => out.push_str(&item),
                         None => out.push_str(r#"{"r":1}"#),
                     }
@@ -368,13 +368,13 @@ impl Host {
     }
 }
 
-/// Step results one `results` host call fetches; the others are answered to be asked for alone.
+/// Values one `batch` host call fetches; the others are answered to be asked for alone.
 #[cfg(feature = "quickjs")]
-const MAX_RESULTS_PER_CALL: usize = 1000;
+const MAX_LOOKUPS_PER_BATCH: usize = 1000;
 
-/// Step results of one `results` host call fetched concurrently.
+/// Values of one `batch` host call fetched concurrently.
 #[cfg(feature = "quickjs")]
-const RESULTS_FETCHED_AT_ONCE: usize = 8;
+const LOOKUPS_AT_ONCE: usize = 8;
 
 #[cfg(feature = "quickjs")]
 const HOST_ERR_PREFIX: &str = "\x00__WINDMILL_ERR__\x00";
@@ -1053,40 +1053,83 @@ fn setup_async_ops<'js>(
     globals: &Object<'js>,
     host: Host,
 ) -> anyhow::Result<()> {
-    let host_for_var = host.clone();
+    let host_for_one = host.clone();
     globals.set(
-        "__fetchVariable",
-        Func::from(Async(MutFn::new(move |path: String| {
-            let host = host_for_var.clone();
-            async move { host.call("variable", path).await }
-        }))),
-    )?;
-
-    globals.set(
-        "__fetchResource",
-        Func::from(Async(MutFn::new(move |path: String| {
+        "__fetchBatch",
+        Func::from(Async(MutFn::new(move |calls: String| {
             let host = host.clone();
-            async move { host.call("resource", path).await }
+            async move { host.call("batch", calls).await }
+        }))),
+    )?;
+    globals.set(
+        "__fetchOne",
+        Func::from(Async(MutFn::new(move |kind: String, arg: String| {
+            let host = host_for_one.clone();
+            async move { host.call(&kind, arg).await }
         }))),
     )?;
 
+    // Lookups made in the same turn, of any kind, are asked for in one call.
     let wrapper_code = r#"
         const __ERR_PREFIX = '\x00__WINDMILL_ERR__\x00';
-
-        async function variable(path) {
-            const result = await __fetchVariable(path);
-            if (typeof result === 'string' && result.startsWith(__ERR_PREFIX)) {
-                throw new Error(result.substring(__ERR_PREFIX.length));
+        function __decode(kind, answer) {
+            if (typeof answer === 'string' && answer.startsWith(__ERR_PREFIX)) {
+                throw new Error(answer.substring(__ERR_PREFIX.length));
             }
-            return result;
+            return kind === 'variable' ? answer : JSON.parse(answer);
         }
 
-        async function resource(path) {
-            const result = await __fetchResource(path);
-            if (typeof result === 'string' && result.startsWith(__ERR_PREFIX)) {
-                throw new Error(result.substring(__ERR_PREFIX.length));
+        let __batch = null;
+        function __hostCall(kind, arg) {
+            if (!__batch) {
+                __batch = new Map();
+                Promise.resolve().then(__flushBatch);
             }
-            return JSON.parse(result);
+            const key = JSON.stringify([kind, String(arg)]);
+            let entry = __batch.get(key);
+            if (!entry) {
+                entry = { kind, arg: String(arg) };
+                entry.p = new Promise((res, rej) => { entry.res = res; entry.rej = rej; });
+                __batch.set(key, entry);
+            }
+            return entry.p;
+        }
+
+        async function __flushBatch() {
+            const entries = [...__batch.values()];
+            __batch = null;
+            let answers;
+            try {
+                answers = __decode('batch', await __fetchBatch(JSON.stringify(entries.map((e) => [e.kind, e.arg]))));
+            } catch (e) {
+                for (const entry of entries) entry.rej(e);
+                return;
+            }
+            entries.forEach((entry, i) => {
+                const a = answers[i];
+                if (!a) {
+                    entry.rej(new Error(`Failed to fetch ${entry.kind} '${entry.arg}'`));
+                } else if ('e' in a) {
+                    entry.rej(new Error(a.e));
+                } else if ('v' in a) {
+                    entry.res(a.v);
+                } else if ('s' in a) {
+                    entry.res(a.s);
+                } else {
+                    __fetchOne(entry.kind, entry.arg).then(
+                        (r) => { try { entry.res(__decode(entry.kind, r)); } catch (e) { entry.rej(e); } },
+                        entry.rej,
+                    );
+                }
+            });
+        }
+
+        function variable(path) {
+            return __hostCall('variable', path);
+        }
+
+        function resource(path) {
+            return __hostCall('resource', path);
         }
     "#;
 
@@ -1132,88 +1175,14 @@ fn setup_results_proxy<'js>(
 ) -> anyhow::Result<()> {
     globals.set("__previous_id", previous_id.to_string())?;
 
-    if let Some(host) = host {
-        let host_for_state = host.clone();
-        let host_for_many = host.clone();
-        globals.set(
-            "__fetchResults",
-            Func::from(Async(MutFn::new(move |step_ids: String| {
-                let host = host_for_many.clone();
-                async move { host.call("results", step_ids).await }
-            }))),
-        )?;
-        globals.set(
-            "__fetchResult",
-            Func::from(Async(MutFn::new(move |step_id: String| {
-                let host = host.clone();
-                async move { host.call("result", step_id).await }
-            }))),
-        )?;
-
-        globals.set(
-            "__fetchFlowUserState",
-            Func::from(Async(MutFn::new(move |key: String| {
-                let host = host_for_state.clone();
-                async move { host.call("flow_user_state", key).await }
-            }))),
-        )?;
-
+    if host.is_some() {
         let wrapper_code = r#"
-            const __RESULT_ERR_PREFIX = '\x00__WINDMILL_ERR__\x00';
-            function __throwOrParse(result) {
-                if (typeof result === 'string' && result.startsWith(__RESULT_ERR_PREFIX)) {
-                    throw new Error(result.substring(__RESULT_ERR_PREFIX.length));
-                }
-                return JSON.parse(result);
-            }
-
-            // Results read in the same turn are asked for in one call.
-            let __batch = null;
             function __getResult(stepId) {
-                if (!__batch) {
-                    __batch = new Map();
-                    Promise.resolve().then(__flushResults);
-                }
-                let entry = __batch.get(stepId);
-                if (!entry) {
-                    entry = {};
-                    entry.p = new Promise((res, rej) => { entry.res = res; entry.rej = rej; });
-                    __batch.set(stepId, entry);
-                }
-                return entry.p;
+                return __hostCall('result', stepId);
             }
 
-            async function __flushResults() {
-                const batch = __batch;
-                __batch = null;
-                const ids = [...batch.keys()];
-                let answers;
-                try {
-                    answers = __throwOrParse(await __fetchResults(JSON.stringify(ids.map(String))));
-                } catch (e) {
-                    for (const entry of batch.values()) entry.rej(e);
-                    return;
-                }
-                ids.forEach((id, i) => {
-                    const a = answers[i];
-                    const entry = batch.get(id);
-                    if (!a) {
-                        entry.rej(new Error(`Failed to fetch result for step '${id}'`));
-                    } else if ('e' in a) {
-                        entry.rej(new Error(a.e));
-                    } else if ('v' in a) {
-                        entry.res(a.v);
-                    } else {
-                        __fetchResult(String(id)).then(
-                            (r) => { try { entry.res(__throwOrParse(r)); } catch (e) { entry.rej(e); } },
-                            entry.rej,
-                        );
-                    }
-                });
-            }
-
-            async function flow_user_state(key) {
-                return __throwOrParse(await __fetchFlowUserState(key));
+            function flow_user_state(key) {
+                return __hostCall('flow_user_state', key);
             }
         "#;
         ctx.eval::<(), _>(wrapper_code)
