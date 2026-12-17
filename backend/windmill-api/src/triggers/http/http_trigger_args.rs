@@ -156,7 +156,7 @@ impl HttpTriggerArgs {
         }
     }
 
-    fn to_args_with_wm_trigger(
+    pub(crate) fn to_args_with_wm_trigger(
         self,
         route_path: &str,
         called_path: &str,
