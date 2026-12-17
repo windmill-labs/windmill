@@ -9,11 +9,12 @@ use super::images::{
     MAX_SOURCE_BYTES, MODEL_FIT,
 };
 use super::workspace::{api_message, path_enc};
-use super::{array, js_head, opt_str_arg, pretty, str_arg, with_query, Ctx, ToolResult};
+use super::{array, bool_arg, js_head, opt_str_arg, pretty, str_arg, with_query, Ctx, ToolResult};
 
 pub(super) const TOOLS: &[&str] = &[
     "list_s3_files",
     "read_s3_file",
+    "query_s3_table",
     "delete_s3_file",
     "move_s3_file",
 ];
@@ -25,6 +26,7 @@ pub(super) async fn call(ctx: &Ctx<'_>, name: &str, args: &Value) -> ToolResult 
     match name {
         "list_s3_files" => list_s3_files(ctx, args).await,
         "read_s3_file" => read_s3_file(ctx, args).await,
+        "query_s3_table" => query_s3_table(ctx, args).await,
         "delete_s3_file" => delete_s3_file(ctx, args).await,
         "move_s3_file" => move_s3_file(ctx, args).await,
         _ => unreachable!("{name} is not a storage tool"),
@@ -45,6 +47,9 @@ const RESULT_BUDGET: usize = 48 * 1024;
 const NOTE_ROOM: usize = 2048;
 const TABLE_PREVIEW_ROWS: usize = 50;
 const MAX_CELL_CHARS: usize = 1000;
+const DEFAULT_QUERY_ROWS: u64 = 50;
+const MAX_QUERY_ROWS: u64 = 500;
+const QUERY_HINT: &str = "Filter, sort or page it with query_s3_table.";
 /// The object storage files the frontend draws as an image (its `isS3ImageKey`).
 const IMAGE_EXTENSIONS: [&str; 5] = [".png", ".jpg", ".jpeg", ".gif", ".webp"];
 
@@ -214,12 +219,16 @@ async fn read_table(
             if let Some(separator) = preview.get("csv_separator").filter(|s| s.is_string()) {
                 out.insert("csv_separator".into(), separator.clone());
             }
+            let rows = array(preview.get("rows"));
             fit_table(
                 out,
                 array(preview.get("columns")),
                 array(preview.get("column_types")),
-                array(preview.get("rows")),
+                rows,
+                0,
+                rows.len() == TABLE_PREVIEW_ROWS,
             );
+            add_note(out, QUERY_HINT);
             Ok(())
         }
         // A CSV the table reader refuses, with ragged rows or a stray quote, still has text
@@ -342,17 +351,177 @@ async fn text_preview(
     }
 }
 
-/// The endpoint that reads a table file, by its extension, as the frontend's
-/// `serverTableFormat` picks it: the parquet reader requires the lower-case extension, the CSV
-/// one takes any case, sniffs the delimiter and reads newline-delimited JSON by extension.
+/// The endpoint that reads a table file, by its extension in any case, as the frontend's
+/// `serverTableFormat` picks it. The CSV one sniffs the delimiter and reads newline-delimited
+/// JSON by extension.
 fn table_endpoint(key: &str) -> Option<&'static str> {
-    match key.rsplit_once('.')?.1 {
+    match key.rsplit_once('.')?.1.to_lowercase().as_str() {
         "parquet" => Some("load_parquet_preview"),
-        ext if ["csv", "tsv", "jsonl", "ndjson"].contains(&ext.to_lowercase().as_str()) => {
-            Some("load_csv_preview")
-        }
+        "csv" | "tsv" | "jsonl" | "ndjson" => Some("load_csv_preview"),
         _ => None,
     }
+}
+
+async fn query_s3_table(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
+    let key = str_arg(args, "s3")?;
+    let storage = storage_arg(args);
+    let endpoint = table_endpoint(key).ok_or_else(|| {
+        format!("{key} is not a table: query_s3_table reads .csv, .tsv, .parquet, .jsonl and .ndjson files. Read it with read_s3_file.")
+    })?;
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_QUERY_ROWS)
+        .clamp(1, MAX_QUERY_ROWS);
+    let selection = selection_params(args, storage)?;
+    let mut params = selection.clone();
+    if let Some(sort) = args.get("sort").filter(|s| !s.is_null()) {
+        params.push(("sort_col", Some(str_arg(sort, "column")?.to_string())));
+        params.push(("sort_desc", Some(bool_arg(sort, "desc").to_string())));
+    }
+    params.push(("offset", Some(offset.to_string())));
+    // One row past the page says whether more rows match.
+    params.push(("limit", Some((limit + 1).to_string())));
+    let file = path_enc(key);
+    let mut chunk = ctx
+        .get(&query_path(
+            ctx.ws(&format!("job_helpers/{endpoint}/{file}")),
+            &params,
+        ))
+        .await?;
+    let mut take = |field: &str| match chunk.get_mut(field).map(Value::take) {
+        Some(Value::Array(values)) => values,
+        _ => vec![],
+    };
+    let mut columns = take("columns");
+    let mut column_types = take("column_types");
+    let mut rows = take("rows");
+    let more_rows = rows.len() as u64 > limit;
+    rows.truncate(limit as usize);
+    if let Some(wanted) = args
+        .get("columns")
+        .and_then(Value::as_array)
+        .filter(|c| !c.is_empty())
+    {
+        project(&mut columns, &mut column_types, &mut rows, wanted)?;
+    }
+
+    let mut out = s3_object(&key.into(), storage);
+    if bool_arg(args, "count") {
+        let count = ctx
+            .get(&query_path(
+                ctx.ws(&format!("job_helpers/load_table_count/{file}")),
+                &selection,
+            ))
+            .await?;
+        out.insert("matching_rows".into(), count["count"].clone());
+    }
+    let shown = fit_table(&mut out, &columns, &column_types, &rows, offset, more_rows);
+    if rows.is_empty() {
+        add_note(
+            &mut out,
+            if offset > 0 {
+                format!("No matching rows past offset {offset}.")
+            } else {
+                "No rows match.".to_string()
+            },
+        );
+    }
+    if shown < rows.len() || more_rows {
+        out.insert("more".into(), json!({ "offset": offset + shown as u64 }));
+    }
+    Ok(pretty(&Value::Object(out)))
+}
+
+/// What selects the rows, sent alike to the rows and to their count.
+fn selection_params(
+    args: &Value,
+    storage: Option<&str>,
+) -> Result<Vec<(&'static str, Option<String>)>, String> {
+    let filters = match args.get("filters") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(f)) if f.is_empty() => None,
+        Some(f @ Value::Object(_)) => Some(f.to_string()),
+        Some(_) => return Err("`filters` must be an object from column name to value.".into()),
+    };
+    Ok(vec![
+        (
+            "search_term",
+            opt_str_arg(args, "search")
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        ),
+        ("filters", filters),
+        (
+            "csv_separator",
+            opt_str_arg(args, "csv_separator").map(str::to_string),
+        ),
+        (
+            "csv_has_header",
+            args.get("csv_has_header")
+                .and_then(Value::as_bool)
+                .map(|b| b.to_string()),
+        ),
+        ("storage", storage.map(str::to_string)),
+    ])
+}
+
+fn query_path(path: String, params: &[(&str, Option<String>)]) -> String {
+    let params: Vec<(&str, Option<&str>)> =
+        params.iter().map(|(k, v)| (*k, v.as_deref())).collect();
+    with_query(path, &params)
+}
+
+/// Keep the requested columns, in the order asked.
+fn project(
+    columns: &mut Vec<Value>,
+    column_types: &mut Vec<Value>,
+    rows: &mut [Value],
+    wanted: &[Value],
+) -> Result<(), String> {
+    let mut indices = vec![];
+    for name in wanted {
+        let Some(i) = columns.iter().position(|c| c == name) else {
+            let known: Vec<&str> = columns.iter().take(50).filter_map(Value::as_str).collect();
+            let rest = columns.len().saturating_sub(known.len());
+            return Err(format!(
+                "Unknown column {name}. The columns are: {}{}.",
+                known.join(", "),
+                if rest > 0 {
+                    format!(", and {rest} more")
+                } else {
+                    String::new()
+                }
+            ));
+        };
+        indices.push(i);
+    }
+    *column_types = indices
+        .iter()
+        .map(|&i| column_types.get(i).cloned().unwrap_or(Value::Null))
+        .collect();
+    *columns = indices.iter().map(|&i| columns[i].clone()).collect();
+    let names: Vec<&str> = columns.iter().filter_map(Value::as_str).collect();
+    for row in rows.iter_mut() {
+        if let Value::Object(cells) = row {
+            let kept: Map<String, Value> = names
+                .iter()
+                .filter_map(|&c| cells.get(c).map(|v| (c.to_string(), v.clone())))
+                .collect();
+            *cells = kept;
+        }
+    }
+    Ok(())
+}
+
+fn add_note(out: &mut Map<String, Value>, note: impl Into<String>) {
+    let note = note.into();
+    let note = match out.get("note").and_then(Value::as_str) {
+        Some(before) => format!("{before} {note}"),
+        None => note,
+    };
+    out.insert("note".into(), note.into());
 }
 
 pub(super) fn has_image_extension(key: &str) -> bool {
@@ -396,15 +565,18 @@ fn fit_text(out: &mut Map<String, Value>, content: &str, file_cut: bool) {
     }
 }
 
-/// The schema and rows of a table preview that fit the result. The schema takes at most
-/// half the room, long strings are cut at any depth, and a first row too wide on its own
-/// keeps its leading columns.
+/// The schema and rows of a table that fit the result; how many rows were kept. The schema
+/// takes at most half the room, long strings are cut at any depth, and a first row too wide
+/// on its own keeps its leading columns. `first_row` is the offset of `returned`, and
+/// `more_rows` whether rows past it were left unread.
 fn fit_table(
     out: &mut Map<String, Value>,
     columns: &[Value],
     column_types: &[Value],
     returned: &[Value],
-) {
+    first_row: u64,
+    more_rows: bool,
+) -> usize {
     let schema_room = room(out) / 2;
     let mut used = 0;
     let mut listed = 0;
@@ -433,7 +605,7 @@ fn fit_table(
             columns.len()
         ));
     }
-    fit_rows(out, returned, columns.len(), notes);
+    fit_rows(out, returned, columns.len(), notes, first_row, more_rows)
 }
 
 fn fit_rows(
@@ -441,7 +613,9 @@ fn fit_rows(
     returned: &[Value],
     column_count: usize,
     mut notes: Vec<String>,
-) {
+    first_row: u64,
+    more_rows: bool,
+) -> usize {
     let mut room = room(out);
     let mut cut_cells = false;
     let mut rows = vec![];
@@ -475,10 +649,13 @@ fn fit_rows(
         }
         break;
     }
-    if rows.len() < returned.len() || returned.len() == TABLE_PREVIEW_ROWS {
-        notes.push(match rows.len() {
-            1 => "The first row only.".to_string(),
-            n => format!("The first {n} rows only."),
+    let shown = rows.len();
+    if shown < returned.len() || more_rows {
+        notes.push(match (first_row, shown) {
+            (0, 1) => "The first row only.".to_string(),
+            (0, n) => format!("The first {n} rows only."),
+            (o, 1) => format!("Row {} only.", o + 1),
+            (o, n) => format!("Rows {}-{} only.", o + 1, o + n as u64),
         });
     }
     if cut_cells {
@@ -495,6 +672,7 @@ fn fit_rows(
     if !notes.is_empty() {
         out.insert("note".into(), notes.join(" ").into());
     }
+    shown
 }
 
 /// Cut every string in `value` to `MAX_CELL_CHARS`; whether one was.
@@ -609,15 +787,20 @@ mod tests {
         let names: Vec<Value> = wide.keys().map(|k| json!(k)).collect();
         let types = vec![json!("Utf8"); 100];
         let mut out = file();
-        fit_table(
+        let kept = fit_table(
             &mut out,
             &names,
             &types,
             &[Value::Object(wide.clone()), Value::Object(wide)],
+            100,
+            false,
         );
         let shown = fits(out);
+        assert_eq!(kept, 1);
         assert_eq!(shown["rows"].as_array().unwrap().len(), 1);
-        assert!(shown["note"].as_str().unwrap().contains("of 100 columns."));
+        let note = shown["note"].as_str().unwrap();
+        assert!(note.starts_with("Row 101 only."), "{note}");
+        assert!(note.contains("of 100 columns."), "{note}");
 
         // The endpoint's schema arrays name every column, however many there are.
         let names: Vec<Value> = (0..2000).map(|i| json!(format!("{i:0>36}"))).collect();
@@ -627,7 +810,7 @@ mod tests {
             .map(|n| (n.as_str().unwrap().to_string(), json!("v")))
             .collect();
         let mut out = file();
-        fit_table(&mut out, &names, &types, &[Value::Object(row)]);
+        fit_table(&mut out, &names, &types, &[Value::Object(row)], 0, false);
         let shown = fits(out);
         assert!(shown["note"]
             .as_str()
@@ -636,11 +819,46 @@ mod tests {
 
         let nested = json!({ "id": 1, "tags": ["y".repeat(1_000_000)] });
         let mut out = file();
-        fit_table(&mut out, &[json!("id"), json!("tags")], &[], &[nested]);
+        fit_table(
+            &mut out,
+            &[json!("id"), json!("tags")],
+            &[],
+            &[nested],
+            0,
+            false,
+        );
         let shown = fits(out);
         assert_eq!(
             shown["rows"][0]["tags"][0].as_str().unwrap().len(),
             MAX_CELL_CHARS
         );
+    }
+
+    /// The endpoints return every column, so `columns` is applied to what they return.
+    #[test]
+    fn table_columns_are_projected_in_the_order_asked() {
+        let mut columns = vec![json!("id"), json!("name"), json!("amount")];
+        let mut types = vec![json!("Int64"), json!("Utf8"), json!("Float64")];
+        let mut rows = vec![
+            json!({ "id": 1, "name": "a", "amount": 2.5 }),
+            json!({ "id": 2 }),
+        ];
+        project(
+            &mut columns,
+            &mut types,
+            &mut rows,
+            &[json!("amount"), json!("id")],
+        )
+        .unwrap();
+        assert_eq!(columns, vec![json!("amount"), json!("id")]);
+        assert_eq!(types, vec![json!("Float64"), json!("Int64")]);
+        assert_eq!(
+            rows,
+            vec![json!({ "amount": 2.5, "id": 1 }), json!({ "id": 2 })]
+        );
+        let err = project(&mut columns, &mut types, &mut rows, &[json!("nope")]).unwrap_err();
+        assert_eq!(err, "Unknown column \"nope\". The columns are: amount, id.");
+        assert_eq!(table_endpoint("a/b.NDJSON"), Some("load_csv_preview"));
+        assert_eq!(table_endpoint("a/b.json"), None);
     }
 }

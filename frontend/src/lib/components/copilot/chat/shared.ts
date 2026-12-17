@@ -67,7 +67,6 @@ import {
 	type ScopeDecision,
 	type WorkingScope
 } from './workingScope'
-import type { editor as meditor } from 'monaco-editor'
 import { pendingFolderInstructions, type FolderInstructionsContext } from './folderInstructions'
 import type { WebSearchSource } from './webSearchResult'
 import type { S3FileRef } from '$lib/components/sessions/previewRouter'
@@ -2864,14 +2863,4 @@ function formatResultSummary(result: unknown, logs: string | undefined, success:
 	resultSummary += '\n\nLogs:\n\n'
 	resultSummary += formatLogs(logs) ?? 'No logs available'
 	return resultSummary
-}
-
-// ============= Script/Flow Lint Types =============
-
-/** Result of linting a script */
-export interface ScriptLintResult {
-	errorCount: number
-	warningCount: number
-	errors: meditor.IMarker[]
-	warnings: meditor.IMarker[]
 }

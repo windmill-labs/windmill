@@ -129,7 +129,7 @@
 		menuItems = undefined
 	}: Props = $props()
 
-	// AI action colors take priority over execution state
+	// Diff action colors take priority over execution state
 	let effectiveState = $derived(aiActionToNodeState(moduleAction?.action) ?? nodeState)
 	let colorClasses = $derived(getNodeColorClasses(effectiveState, selected))
 
@@ -304,7 +304,7 @@
 		onpointerdown={stopPropagation(preventDefault((e) => dispatch('pointerdown', e)))}
 	>
 		{#if id}
-			<DiffActionBar moduleId={id} {moduleAction} {diffManager} {flowStore} />
+			<DiffActionBar moduleId={id} {moduleAction} {diffManager} />
 		{/if}
 		<div
 			class={classNames('absolute z-0 rounded-md outline-offset-0', colorClasses.outline)}
