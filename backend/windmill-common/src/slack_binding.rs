@@ -436,9 +436,19 @@ async fn app_of_bot_user(
 /// Records the app of an unconfirmed connection, keeping the secret that verifies its requests:
 /// in a workspace with its own Slack app, that app's secret (or `SLACK_SIGNING_SECRET`), so it is
 /// an `own` connection; otherwise the instance's, so an `instance` one. The notice asking to
-/// reconnect before the deadline goes with it.
+/// reconnect before the deadline goes with it. Its command script goes too when another workspace
+/// already holds that app's, as each app has one command.
 async fn set_confirmed(db: &DB, w_id: &str, team_id: &str, app_id: &str) -> Result<()> {
+    let mut tx = db.begin().await?;
+    // One confirmation of the team at a time, so two cannot each keep their command script.
     sqlx::query!(
+        "SELECT workspace_id FROM workspace_settings WHERE slack_team_id = $1
+         ORDER BY workspace_id FOR UPDATE",
+        team_id
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let confirmed = sqlx::query!(
         "UPDATE workspace_settings
          SET slack_connection_kind = CASE WHEN slack_oauth_client_id IS NOT NULL THEN 'own'
                  ELSE 'instance' END,
@@ -448,8 +458,24 @@ async fn set_confirmed(db: &DB, w_id: &str, team_id: &str, app_id: &str) -> Resu
         team_id,
         app_id
     )
-    .execute(db)
-    .await?;
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    if confirmed && command_script_taken(&mut tx, w_id).await? {
+        sqlx::query!(
+            "UPDATE workspace_settings
+             SET slack_command_script = NULL, slack_connection_notice = $2
+             WHERE workspace_id = $1 AND slack_command_script IS NOT NULL",
+            w_id,
+            "The /windmill command script of this workspace was cleared: another workspace \
+             connected through the same Slack app already has one, and each Slack app has a \
+             single /windmill command."
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -690,7 +716,7 @@ mod tests {
              UPDATE workspace_settings SET slack_confirm_by = now() - interval '1 day'
              WHERE workspace_id = 'w-old-late';
              UPDATE workspace_settings SET slack_command_script = 'f/cmd'
-             WHERE workspace_id IN ('w-old', 'w-own');
+             WHERE workspace_id IN ('w-old', 'w-own', 'w-known');
              INSERT INTO variable (workspace_id, path, value, is_secret, description)
              VALUES ('w-known', 'f/slack_bot/bot_token', 'xoxb-users-read', false, ''),
                  ('w-old', 'f/slack_bot/bot_token', 'xoxb-plain', false, ''),
@@ -750,8 +776,17 @@ mod tests {
         .fetch_all(&db)
         .await?;
         assert_eq!(told, vec!["w-old-late", "w-old-no-token", "w-old-team"]);
-        // One app's command: w-old's app is w-known's.
-        assert!(super::command_script_taken(&mut conn, "w-known").await?);
+        // One app's command: w-old's app is w-known's, which keeps the command script it held.
+        let w_old: (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT slack_command_script, slack_connection_notice FROM workspace_settings
+             WHERE workspace_id = 'w-old'",
+        )
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(w_old.0, None);
+        assert!(w_old.1.is_some_and(|n| n.contains("command script")));
+        assert!(super::command_script_taken(&mut conn, "w-old").await?);
+        assert!(!super::command_script_taken(&mut conn, "w-known").await?);
         assert!(!super::command_script_taken(&mut conn, "w-old-seen").await?);
 
         assert!(super::remove_own_app_connection(&mut conn, "w-own").await?);
