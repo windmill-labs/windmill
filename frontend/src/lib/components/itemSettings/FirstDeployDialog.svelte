@@ -211,7 +211,9 @@
 			]
 		: undefined}
 	description={step === 'details'
-		? 'First deploy: choose its name and who can reach it. Share changes both later.'
+		? kind === 'flow'
+			? 'Choose who can use this flow. To change this later, select ⋮ → Manage access.'
+			: 'First deploy: choose its name and who can reach it. Share changes both later.'
 		: undefined}
 	kind="X"
 	enterConfirms={false}

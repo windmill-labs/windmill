@@ -293,20 +293,20 @@ async fn a_self_declared_guest_scope_grants_nothing(db: Pool<Postgres>) -> anyho
 }
 
 /// A guest-mode policy that names one runnable, so an `execute_component` request
-/// gets past the triggerables lookup and reaches the guest gate. `sandbox` is what
-/// makes the embed-token endpoint actually mint a token.
-fn guest_app_with_runnable(path: &str, sandbox: bool) -> serde_json::Value {
-    app_with_runnable(path, "guest", sandbox)
+/// gets past the triggerables lookup and reaches the guest gate. New apps run sandboxed,
+/// which is also what makes the embed-token endpoint mint a token.
+fn guest_app_with_runnable(path: &str) -> serde_json::Value {
+    app_with_runnable(path, "guest")
 }
 
-fn app_with_runnable(path: &str, execution_mode: &str, sandbox: bool) -> serde_json::Value {
+fn app_with_runnable(path: &str, execution_mode: &str) -> serde_json::Value {
     json!({
         "path": path,
         "summary": "App",
         "value": {},
         "policy": {
             "execution_mode": execution_mode,
-            "sandbox": sandbox,
+            "sandbox": true,
             "triggerables_v2": {
                 "script/u/test-user/noop": { "static_inputs": {}, "one_of_inputs": {} }
             }
@@ -339,7 +339,7 @@ async fn leaving_guest_mode_closes_issued_sessions(db: Pool<Postgres>) -> anyhow
     let ws = format!("http://localhost:{port}/api/w/test-workspace");
 
     let resp = authed(client().post(format!("{ws}/apps/create")), ADMIN_TOKEN)
-        .json(&guest_app_with_runnable(APP_PATH, false))
+        .json(&guest_app_with_runnable(APP_PATH))
         .send()
         .await?;
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);
@@ -360,7 +360,7 @@ async fn leaving_guest_mode_closes_issued_sessions(db: Pool<Postgres>) -> anyhow
         client().post(format!("{ws}/apps/update/{APP_PATH}")),
         ADMIN_TOKEN,
     )
-    .json(&app_with_runnable(APP_PATH, "publisher", false))
+    .json(&app_with_runnable(APP_PATH, "publisher"))
     .send()
     .await?;
     assert_eq!(resp.status(), 200, "{}", resp.text().await?);
@@ -396,7 +396,7 @@ async fn guest_cannot_run_another_guest_app(db: Pool<Postgres>) -> anyhow::Resul
 
     let other = "u/test-user/other_guest_app";
     let resp = authed(client().post(format!("{ws}/apps/create")), ADMIN_TOKEN)
-        .json(&guest_app_with_runnable(other, false))
+        .json(&guest_app_with_runnable(other))
         .send()
         .await?;
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);
@@ -517,13 +517,13 @@ async fn guests_mode_needs_a_scopable_path(db: Pool<Postgres>) -> anyhow::Result
     let ws = format!("http://localhost:{port}/api/w/test-workspace");
 
     let resp = authed(client().post(format!("{ws}/apps/create")), ADMIN_TOKEN)
-        .json(&guest_app_with_runnable("u/test-user/a:b", false))
+        .json(&guest_app_with_runnable("u/test-user/a:b"))
         .send()
         .await?;
     assert_eq!(resp.status(), 400, "created into Guests on a `:` path");
 
     let resp = authed(client().post(format!("{ws}/apps/create")), ADMIN_TOKEN)
-        .json(&guest_app_with_runnable(APP_PATH, false))
+        .json(&guest_app_with_runnable(APP_PATH))
         .send()
         .await?;
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);
@@ -665,7 +665,7 @@ async fn a_guest_cannot_upload_outside_a_policy(db: Pool<Postgres>) -> anyhow::R
     let ws = format!("http://localhost:{port}/api/w/test-workspace");
 
     let resp = authed(client().post(format!("{ws}/apps/create")), ADMIN_TOKEN)
-        .json(&guest_app_with_runnable(APP_PATH, false)) // no `s3_inputs`
+        .json(&guest_app_with_runnable(APP_PATH)) // no `s3_inputs`
         .send()
         .await?;
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);
@@ -723,7 +723,7 @@ async fn a_guest_uses_an_anonymous_app_as_itself(db: Pool<Postgres>) -> anyhow::
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);
     let anon = "u/test-user/anon_app";
     let resp = authed(client().post(format!("{ws}/apps/create")), ADMIN_TOKEN)
-        .json(&app_with_runnable(anon, "anonymous", false))
+        .json(&app_with_runnable(anon, "anonymous"))
         .send()
         .await?;
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);
@@ -763,7 +763,7 @@ async fn a_guest_minted_embed_token_stays_a_guest(db: Pool<Postgres>) -> anyhow:
     let ws = format!("http://localhost:{port}/api/w/test-workspace");
 
     let resp = authed(client().post(format!("{ws}/apps/create")), ADMIN_TOKEN)
-        .json(&guest_app_with_runnable(APP_PATH, true))
+        .json(&guest_app_with_runnable(APP_PATH))
         .send()
         .await?;
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);
@@ -933,7 +933,7 @@ async fn a_disabled_account_cannot_become_a_guest(db: Pool<Postgres>) -> anyhow:
     let ws = format!("http://localhost:{port}/api/w/test-workspace");
 
     let resp = authed(client().post(format!("{ws}/apps/create")), ADMIN_TOKEN)
-        .json(&guest_app_with_runnable(APP_PATH, false))
+        .json(&guest_app_with_runnable(APP_PATH))
         .send()
         .await?;
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);

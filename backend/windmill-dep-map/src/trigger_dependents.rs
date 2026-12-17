@@ -369,6 +369,32 @@ pub async fn trigger_dependents_to_recompute_dependencies(
                 }
             };
 
+        // A script's tag may have been stored before its workspace lost the use of it: the relock
+        // then fails where a failed relock shows, on the default dependency tag.
+        let tag = match tag {
+            Some(t) if windmill_common::worker::DEPENDENCY_JOB_TAG.load().is_none() => {
+                let checked = windmill_queue::check_tag_reserved_for_push(
+                    db,
+                    w_id,
+                    windmill_queue::routed_tag(&job_payload, Some(&t), None),
+                    &windmill_queue::PushArgs { args: &args, extra: None },
+                    windmill_common::auth::run_identity_lifts_tag_restrictions(&relock_email),
+                )
+                .await;
+                match checked {
+                    Ok(()) => Some(t),
+                    Err(e) => {
+                        args.entry(RELOCK_REFUSED_ARG.to_string())
+                            .or_insert_with(|| {
+                                to_raw_value(&format!("{importer_path} was not relocked: {e}"))
+                            });
+                        None
+                    }
+                }
+            }
+            t => t,
+        };
+
         tracing::debug!("Pushing dependency job for: {}", importer_path);
         let (job_uuid, new_tx) = windmill_queue::push(
             db,

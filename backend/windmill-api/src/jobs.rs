@@ -2212,11 +2212,10 @@ async fn require_job_within_read_scope(
     };
     // A job whose token is restricted by `job_token_scopes` still reads its own flow run
     // (step results, user state), which the route check lets through whatever the
-    // scopes. A read path names what else it may read, not a fence around its own run.
+    // scopes. A run or read path names what else it may start or read, not a fence around
+    // its own run.
     if let Some(own_job) = authed.job_id {
-        if confinement.has_read_paths()
-            && windmill_api_auth::auth::job_in_same_flow_run(db, own_job, *job_id).await
-        {
+        if windmill_api_auth::auth::job_in_same_flow_run(db, own_job, *job_id).await {
             return Ok(());
         }
     }
@@ -8962,6 +8961,18 @@ pub async fn restart_flow(
             break;
         }
         innermost = level.nested.as_deref_mut();
+    }
+
+    // The restart runs on the tag of the run it restarts, which someone else may have started.
+    if windmill_common::jobs::tags_restricted_per_workspace() {
+        windmill_queue::check_tag_reserved_for_push(
+            &db,
+            &w_id,
+            Some(&completed_job.tag),
+            &push_args,
+            windmill_api_auth::is_super_admin_authed(&db, &authed).await?,
+        )
+        .await?;
     }
 
     let tx = PushIsolationLevel::Isolated(user_db, authed.clone().into());

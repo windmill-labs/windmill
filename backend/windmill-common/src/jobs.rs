@@ -680,6 +680,63 @@ pub async fn check_tag_available_for_workspace_internal(
     is_super_admin: bool,
     scope_tags: Option<Vec<&str>>,
 ) -> error::Result<()> {
+    check_tag_rule(
+        db,
+        w_id,
+        tag,
+        resolved_tag,
+        tag_workspace,
+        is_super_admin,
+        scope_tags,
+        false,
+    )
+    .await
+}
+
+/// Whether some custom tag is restricted to named workspaces. Without one, no workspace is
+/// refused a tag another may use.
+pub fn tags_restricted_per_workspace() -> bool {
+    !CUSTOM_TAGS_PER_WORKSPACE.load().specific.is_empty()
+}
+
+/// [`check_tag_available_for_workspace_internal`] for a job whose tag was stored with a
+/// runnable (an app policy, a script) rather than chosen for this run: only a tag that a custom
+/// tag restricted to named workspaces covers is judged, by the same rule and with the same
+/// messages. Any other tag passes, as it always has for these jobs.
+pub async fn check_tag_reserved_for_workspace_internal(
+    db: &DB,
+    w_id: &str,
+    tag: &str,
+    resolved_tag: Option<&str>,
+    tag_workspace: impl Future<Output = String>,
+    is_super_admin: bool,
+) -> error::Result<()> {
+    if !tags_restricted_per_workspace() {
+        return Ok(());
+    }
+    check_tag_rule(
+        db,
+        w_id,
+        tag,
+        resolved_tag,
+        tag_workspace,
+        is_super_admin,
+        None,
+        true,
+    )
+    .await
+}
+
+async fn check_tag_rule(
+    db: &DB,
+    w_id: &str,
+    tag: &str,
+    resolved_tag: Option<&str>,
+    tag_workspace: impl Future<Output = String>,
+    is_super_admin: bool,
+    scope_tags: Option<Vec<&str>>,
+    restricted_tags_only: bool,
+) -> error::Result<()> {
     let is_tag_in_scope_tags = scope_tags.as_ref().map(|scope_tags| {
         scope_tags.contains(&tag) || resolved_tag.is_some_and(|r| scope_tags.contains(&r))
     });
@@ -726,6 +783,9 @@ pub async fn check_tag_available_for_workspace_internal(
                 && !t.applies_to_workspace(&chain)
                 && !custom_tags_per_w.global.iter().any(|e| e == lands_on)
         });
+    if restricted_tags_only && scoped.is_empty() && confined_by.is_none() {
+        return Ok(());
+    }
     let is_tag_in_workspace_custom_tags = confined_by.is_none()
         && (custom_tags_per_w.global.iter().any(|entry| admits(entry))
             || scoped.iter().any(|(_, t)| t.applies_to_workspace(&chain)));
@@ -778,8 +838,8 @@ pub async fn check_tag_available_for_workspace_internal(
             return Err(Error::BadRequest(format!(
                 "Tag {tag} is not available in workspace {w_id}: the custom tag {} restricts it \
                  to other workspaces{overridden}. Only a superadmin running a job directly can \
-                 use it from {w_id}, not a trigger, a schedule or a flow, whoever it runs as. To \
-                 use it here, a superadmin can add {w_id} to the custom tag",
+                 use it from {w_id}, not an app, a trigger, a schedule or a flow, whoever it \
+                 runs as. To use it here, a superadmin can add {w_id} to the custom tag",
                 confining.authored(name)
             )));
         } else {

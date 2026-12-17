@@ -1905,6 +1905,11 @@ pub(super) async fn show_item(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
     if let Some(runs_url) = &runs_url {
         text.push_str(&format!("\nWhat it runs: {runs_url}"));
     }
+    for (key, label) in [("secret_url", "Secret URL"), ("custom_url", "Custom URL")] {
+        if let Some(url) = item["publicUrls"][key].as_str() {
+            text.push_str(&format!("\n{label}: {url}"));
+        }
+    }
     text.push_str(&format!("\n{}", super::views::CARD_NOTE));
     ctx.set_view(
         "windmill/item",
@@ -1953,9 +1958,14 @@ async fn read_workspace_item(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
             }
             // The mode reported is the one deploying the draft leaves: a deployed app keeps
             // its own, which the Share dialog sets, and a never-deployed one takes the draft's.
+            let mut urls = None;
             let mode = if item_type == "app" {
                 let deployed = if item_exists(ctx, "app", None, path).await? {
-                    deployed_execution_mode(ctx, path).await?
+                    let app = ctx
+                        .get(&ctx.ws(&format!("apps/get/lite/{}", path_enc(path))))
+                        .await?;
+                    urls = super::apps::app_public_urls(ctx, path, &app).await;
+                    app.pointer("/policy/execution_mode").cloned()
                 } else {
                     None
                 };
@@ -1968,7 +1978,11 @@ async fn read_workspace_item(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
             } else {
                 None
             };
-            return Ok(pretty(&serialize_for_read(&item, mode)));
+            let mut out = serialize_for_read(&item, mode);
+            if let (Some(out), Some(urls)) = (out.as_object_mut(), urls) {
+                out.insert("publicUrls".into(), urls);
+            }
+            return Ok(pretty(&out));
         }
     }
 
@@ -2048,6 +2062,11 @@ async fn read_workspace_item(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
             );
             put(&mut item, "rawApp", app.get("raw_app").cloned());
             put(&mut item, "executionMode", mode);
+            put(
+                &mut item,
+                "publicUrls",
+                super::apps::app_public_urls(ctx, path, &app).await,
+            );
             put(&mut item, "extraPerms", app.get("extra_perms").cloned());
             item.insert("isDraft".into(), json!(false));
             Value::Object(item)

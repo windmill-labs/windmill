@@ -110,6 +110,8 @@
 	/** The deployed version this page's last load read, which the trust gate asks about. Only a
 	 * load sets it, not this editor's own deploys, which must not remount it. */
 	let loadedVersion = $state<number | undefined>(undefined)
+	/** The deployed app may turn isolation off; a draft alone never decides it. */
+	let sandboxOptional = $state(false)
 	/** Whose draft the last load put in the editor, when it is another member's. */
 	let draftOwner = $state<string | undefined>(undefined)
 	function seededFrom(source: string) {
@@ -371,6 +373,7 @@
 		}
 		draftSync.recordRemoteSync(backendApp.draft_saved_at as string | undefined)
 		isNewApp = !!backendApp.no_deployed
+		sandboxOptional = !backendApp.no_deployed && backendApp.sandbox_optional === true
 		// Per-response, NOT sticky: a later no-own-draft load in the same editor
 		// must reset this so it can't wrongly force overlay mode.
 		const hasOwnDraft = !!backendApp.is_draft
@@ -739,6 +742,7 @@
 						<div class="h-full">
 							<RawAppEditor
 								forceSandbox={gate.isolated}
+								{sandboxOptional}
 								waitToRun={gate.waitToRun}
 								bind:this={rawAppEditor}
 								ownsPageHeader
