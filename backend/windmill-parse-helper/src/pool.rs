@@ -46,6 +46,21 @@ const REMEMBER_STOPPED: Duration = Duration::from_secs(300);
 /// Most sources remembered as stopped, per process.
 const MAX_REMEMBERED: usize = 4096;
 
+/// How fast the time of a parse stopped at the time limit stops counting against its tenant:
+/// much slower than ordinary use, and kept after the tenant leaves the pool, so that a tenant
+/// coming back after an idle spell does not come back with a clean record.
+const LIMIT_HIT_HALF_LIFE: Duration = Duration::from_secs(300);
+
+/// Parses of one account stopped at the time limit within [`REMEMBER_STOPPED`] past which its
+/// next parses are refused until the oldest of them is that old.
+const MAX_LIMIT_HITS: usize = 3;
+
+/// Most tenants whose record is kept after they leave the pool.
+const MAX_RECORDS: usize = 100_000;
+
+/// How long a tenant with a parse that finished within the limit counts as known.
+const KNOWN_FOR: Duration = Duration::from_secs(3600);
+
 static EXE: OnceLock<PathBuf> = OnceLock::new();
 
 pub(crate) fn enable(exe: PathBuf) {
@@ -63,6 +78,8 @@ pub(crate) enum Failure {
     Timeout(Duration),
     /// The same source ran past its wall-clock limit a short while ago and was not tried again.
     Remembered(Duration),
+    /// The account's parses ran past the limit too often lately.
+    Refused(Duration),
     Memory,
     Exited(Exit),
     /// No helper became free within the queue timeout.
@@ -73,8 +90,8 @@ pub(crate) enum Failure {
     Budget,
     /// The operation's time ran out while it waited for values from its caller.
     HostTimeout(Duration),
-    RequestTooLarge(usize),
-    ResponseTooLarge(usize),
+    RequestTooLarge(TooLarge),
+    ResponseTooLarge(TooLarge),
     Io(String),
 }
 
@@ -102,6 +119,12 @@ impl Failure {
                 limit.as_secs_f64(),
                 REMEMBER_STOPPED.as_secs() / 60
             ),
+            Failure::Refused(limit) => format!(
+                "{MAX_LIMIT_HITS} parses of this workspace's account took longer than {} s in the \
+                 last {} min, so its parses are not run for a few minutes",
+                limit.as_secs_f64(),
+                REMEMBER_STOPPED.as_secs() / 60
+            ),
             Failure::Memory => format!(
                 "parsing used more than {} MiB of memory and was stopped",
                 c.max_memory_bytes / (1024 * 1024)
@@ -126,13 +149,17 @@ impl Failure {
                 "reading the values it uses took longer than the limit of {} s",
                 limit.as_secs_f64()
             ),
-            Failure::RequestTooLarge(n) => format!(
-                "the source to parse is {n} bytes, over the limit of {} bytes",
-                c.max_request_bytes
+            Failure::RequestTooLarge(t) => format!(
+                "{} is {} bytes, over the limit of {} bytes",
+                if t.extension { "the input with its values" } else { "the source to parse" },
+                t.len,
+                t.max
             ),
-            Failure::ResponseTooLarge(n) => format!(
-                "the parse result is {n} bytes, over the limit of {} bytes",
-                c.max_response_bytes
+            Failure::ResponseTooLarge(t) => format!(
+                "{} is {} bytes, over the limit of {} bytes",
+                if t.extension { "the result" } else { "the parse result" },
+                t.len,
+                t.max
             ),
             Failure::Io(e) => format!("cannot reach the parser process: {e}"),
         }
@@ -142,9 +169,12 @@ impl Failure {
     pub(crate) fn detail(&self, c: &Config) -> String {
         use crate::config::*;
         let setting = match self {
-            Failure::Timeout(_) | Failure::Remembered(_) => TIMEOUT_ENV,
+            Failure::Timeout(_) | Failure::Remembered(_) | Failure::Refused(_) => TIMEOUT_ENV,
             Failure::Memory => MAX_MEMORY_ENV,
             Failure::Busy | Failure::QueueFull => POOL_SIZE_ENV,
+            Failure::RequestTooLarge(t) | Failure::ResponseTooLarge(t) if t.extension => {
+                MAX_EXPRESSION_ENV
+            }
             Failure::RequestTooLarge(_) => MAX_REQUEST_ENV,
             Failure::ResponseTooLarge(_) => MAX_RESPONSE_ENV,
             Failure::Exited(_) | Failure::Budget | Failure::HostTimeout(_) | Failure::Io(_) => {
@@ -167,7 +197,8 @@ impl Failure {
             | Failure::HostTimeout(_)
             | Failure::Io(_)
             | Failure::Timeout(_)
-            | Failure::Remembered(_) => true,
+            | Failure::Remembered(_)
+            | Failure::Refused(_) => true,
             Failure::Exited(e) => e.by_system,
             Failure::Memory | Failure::RequestTooLarge(_) | Failure::ResponseTooLarge(_) => false,
         }
@@ -177,6 +208,7 @@ impl Failure {
         match self {
             Failure::Timeout(_) => "timeout",
             Failure::Remembered(_) => "remembered",
+            Failure::Refused(_) => "refused",
             Failure::Memory => "memory",
             Failure::Exited(_) => "exited",
             Failure::Busy => "busy",
@@ -186,6 +218,22 @@ impl Failure {
             Failure::RequestTooLarge(_) | Failure::ResponseTooLarge(_) => "too_large",
             Failure::Io(_) => "io",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TooLarge {
+    pub(crate) len: usize,
+    pub(crate) max: usize,
+    /// For an operation registered by the binary, which has its own limit.
+    pub(crate) extension: bool,
+}
+
+/// Most bytes of a request for `op`, and of its answer.
+fn size_limits(c: &Config, op: &ParseOp) -> (usize, usize, bool) {
+    match op {
+        ParseOp::Extension { .. } => (c.max_expression_bytes, c.max_expression_bytes, true),
+        _ => (c.max_request_bytes, c.max_response_bytes, false),
     }
 }
 
@@ -264,27 +312,74 @@ struct TenantState {
     /// `used_at`.
     used: f64,
     used_at: Instant,
+    record: Record,
+}
+
+/// What the pool keeps of a tenant after it leaves.
+#[derive(Clone, Default)]
+struct Record {
+    /// Time of parses stopped at the limit, in seconds, halved every [`LIMIT_HIT_HALF_LIFE`]
+    /// since `penalty_at`.
+    penalty: f64,
+    penalty_at: Option<Instant>,
+    /// When its parses were stopped at the time limit, within [`REMEMBER_STOPPED`].
+    hits: VecDeque<Instant>,
+    /// Until when it counts as known, having had a parse finish within the limit.
+    known_until: Option<Instant>,
+}
+
+fn halved(value: f64, since: Option<Instant>, half_life: Duration, now: Instant) -> f64 {
+    let Some(since) = since else {
+        return value;
+    };
+    let age = now.saturating_duration_since(since).as_secs_f64();
+    value * 0.5f64.powf(age / half_life.as_secs_f64())
+}
+
+impl Record {
+    fn penalty(&self, now: Instant) -> f64 {
+        halved(self.penalty, self.penalty_at, LIMIT_HIT_HALF_LIFE, now)
+    }
+
+    fn is_known(&self, now: Instant) -> bool {
+        self.known_until.is_some_and(|u| u > now)
+    }
+
+    fn recent_hits(&mut self, now: Instant) -> usize {
+        while self.hits.front().is_some_and(|h| now.duration_since(*h) >= REMEMBER_STOPPED) {
+            self.hits.pop_front();
+        }
+        self.hits.len()
+    }
+
+    fn worth_keeping(&mut self, now: Instant) -> bool {
+        self.penalty(now) > 0.01 || self.recent_hits(now) > 0 || self.is_known(now)
+    }
 }
 
 impl TenantState {
-    fn new(now: Instant) -> Self {
+    /// A tenant entering the pool starts at `start` usage, so that it is not served ahead of
+    /// those already there for having no history.
+    fn new(now: Instant, start: f64, record: Record) -> Self {
         TenantState {
             running: Vec::new(),
             queue: VecDeque::new(),
             last_seen: now,
-            used: 0.0,
+            used: start,
             used_at: now,
+            record,
         }
     }
 
     fn decayed(&self, now: Instant) -> f64 {
-        let age = now.saturating_duration_since(self.used_at).as_secs_f64();
-        self.used * 0.5f64.powf(age / USAGE_HALF_LIFE.as_secs_f64())
+        halved(self.used, Some(self.used_at), USAGE_HALF_LIFE, now)
     }
 
-    /// Helper time used recently, the parses still running included.
+    /// Helper time used recently, the parses still running and those stopped at the limit
+    /// included.
     fn usage(&self, now: Instant) -> f64 {
         self.decayed(now)
+            + self.record.penalty(now)
             + self
                 .running
                 .iter()
@@ -292,8 +387,11 @@ impl TenantState {
                 .sum::<f64>()
     }
 
+    /// Heavy tenants together leave the reserve to the others. A tenant without a parse that
+    /// finished within the limit lately counts as one, so tenants new to the pool cannot hold
+    /// every helper between them.
     fn is_heavy(&self, now: Instant) -> bool {
-        self.usage(now) > HEAVY_USAGE_SECS
+        self.usage(now) > HEAVY_USAGE_SECS || !self.record.is_known(now)
     }
 }
 
@@ -302,6 +400,8 @@ struct State {
     idle: Vec<(Helper, Instant)>,
     live: usize,
     tenants: HashMap<Tenant, TenantState>,
+    /// What is kept of tenants that left the pool.
+    records: HashMap<Tenant, Record>,
     /// Helpers handed to a waiter that has not woken up yet, by waiter id.
     grants: HashMap<u64, (Slot, Instant)>,
     wakers: HashMap<u64, Arc<Condvar>>,
@@ -341,11 +441,43 @@ impl State {
     }
 
     fn forget_inactive(&mut self, now: Instant) {
-        self.tenants.retain(|_, t| {
-            !t.running.is_empty()
+        let mut left = Vec::new();
+        self.tenants.retain(|k, t| {
+            let active = !t.running.is_empty()
                 || !t.queue.is_empty()
-                || now.duration_since(t.last_seen) < ACTIVE_WINDOW
+                || now.duration_since(t.last_seen) < ACTIVE_WINDOW;
+            if !active {
+                left.push((k.clone(), std::mem::take(&mut t.record)));
+            }
+            active
         });
+        for (k, mut r) in left {
+            if r.worth_keeping(now) {
+                self.records.insert(k, r);
+            }
+        }
+        if self.records.len() > MAX_RECORDS {
+            self.records.retain(|_, r| r.worth_keeping(now));
+        }
+    }
+
+    fn recent_hits(&mut self, tenant: &Tenant, now: Instant) -> usize {
+        match self.tenants.get_mut(tenant) {
+            Some(t) => t.record.recent_hits(now),
+            None => self.records.get_mut(tenant).map_or(0, |r| r.recent_hits(now)),
+        }
+    }
+
+    /// Adds `tenant` to the pool if it is not in it, at the median usage of those in it.
+    fn enter(&mut self, tenant: &Tenant, now: Instant) {
+        if !self.tenants.contains_key(tenant) {
+            let mut usages: Vec<f64> = self.tenants.values().map(|t| t.decayed(now)).collect();
+            usages.sort_by(f64::total_cmp);
+            let start = usages.get(usages.len() / 2).copied().unwrap_or(0.0);
+            let record = self.records.remove(tenant).unwrap_or_default();
+            self.tenants.insert(tenant.clone(), TenantState::new(now, start, record));
+        }
+        self.tenants.get_mut(tenant).expect("inserted above").last_seen = now;
     }
 
     fn shares(&self, c: &Config) -> Shares {
@@ -451,6 +583,7 @@ fn pool() -> &'static Pool {
             idle: Vec::new(),
             live: 0,
             tenants: HashMap::new(),
+            records: HashMap::new(),
             grants: HashMap::new(),
             wakers: HashMap::new(),
             next_waiter: 0,
@@ -468,10 +601,11 @@ fn acquire(c: &Config, tenant: &Tenant, deadline: Instant) -> Result<(Slot, Inst
     let mut st = lock_state();
     let now = Instant::now();
     st.forget_inactive(now);
-    st.tenants
-        .entry(tenant.clone())
-        .or_insert_with(|| TenantState::new(now))
-        .last_seen = now;
+    // Refused before it enters the pool, so that it does not lower the others' share.
+    if matches!(tenant, Tenant::Payer(_)) && st.recent_hits(tenant, now) >= MAX_LIMIT_HITS {
+        return Err(Failure::Refused(c.timeout));
+    }
+    st.enter(tenant, now);
     let shares = st.shares(c);
     let t = st.tenants.get(tenant).expect("inserted above");
     // Only a tenant past its own share of the queue is refused, so others filling the queue
@@ -511,8 +645,18 @@ fn acquire(c: &Config, tenant: &Tenant, deadline: Instant) -> Result<(Slot, Inst
     }
 }
 
+/// How a parse that held a helper ended, for its tenant's record.
+#[derive(Clone, Copy, PartialEq)]
+enum Ended {
+    /// Within the limit.
+    Finished,
+    /// At the time limit.
+    LimitHit,
+    Other,
+}
+
 /// Gives the helper back and charges the tenant for the time it held it since `started`.
-fn release(tenant: &Tenant, started: Instant, helper: Option<Helper>) {
+fn release(tenant: &Tenant, started: Instant, helper: Option<Helper>, ended: Ended) {
     let c = config();
     let mut st = lock_state();
     let now = Instant::now();
@@ -522,8 +666,18 @@ fn release(tenant: &Tenant, started: Instant, helper: Option<Helper>) {
         } else {
             t.running.pop();
         }
-        t.used = t.decayed(now) + now.saturating_duration_since(started).as_secs_f64();
-        t.used_at = now;
+        let held = now.saturating_duration_since(started).as_secs_f64();
+        if ended == Ended::LimitHit {
+            t.record.penalty = t.record.penalty(now) + held;
+            t.record.penalty_at = Some(now);
+            t.record.hits.push_back(now);
+        } else {
+            t.used = t.decayed(now) + held;
+            t.used_at = now;
+        }
+        if ended == Ended::Finished {
+            t.record.known_until = Some(now + KNOWN_FOR);
+        }
         t.last_seen = now;
     }
     match helper {
@@ -692,8 +846,13 @@ fn call_as(
             .map_err(|e| Failure::Io(e.to_string()))
     };
     let mut request = encode(limit, &op)?;
-    if request.len() > c.max_request_bytes {
-        return Err(Failure::RequestTooLarge(request.len()));
+    let (max_request, max_response, extension) = size_limits(c, &op);
+    if request.len() > max_request {
+        return Err(Failure::RequestTooLarge(TooLarge {
+            len: request.len(),
+            max: max_request,
+            extension,
+        }));
     }
     let hash = request_hash(&request);
     if was_stopped(hash) {
@@ -734,6 +893,7 @@ fn call_as(
                         Slot::Warm(h) => Some(h),
                         Slot::New => None,
                     },
+                    Ended::Other,
                 );
                 return Err(e);
             }
@@ -753,7 +913,7 @@ fn call_as(
         helper = spawn_or_release(tenant, started)?;
         if let Err(e) = write_frame(&mut helper.stdin, &request) {
             helper.discard();
-            release(tenant, started, None);
+            release(tenant, started, None, Ended::Other);
             return Err(Failure::Io(e.to_string()));
         }
     }
@@ -770,7 +930,7 @@ fn call_as(
         in_host: in_host.clone(),
     });
     let read = loop {
-        let frame = read_frame(&mut helper.stdout, c.max_response_bytes);
+        let frame = read_frame(&mut helper.stdout, max_response);
         let Ok(Some(bytes)) = &frame else {
             break frame;
         };
@@ -816,33 +976,39 @@ fn call_as(
                 .and_then(|i| i.downcast_ref::<FrameTooLarge>())
                 .map(|f| f.len)
                 .unwrap_or_default();
-            Err(Failure::ResponseTooLarge(len))
+            Err(Failure::ResponseTooLarge(TooLarge { len, max: max_response, extension }))
         }
         Ok(_) | Err(_) => match exit_of(&helper) {
             ExitOf::SelfTimeout => Err(Failure::Timeout(limit)),
             ExitOf::Exit(e) => Err(Failure::Exited(e)),
         },
     };
-    if matches!(outcome, Err(Failure::Timeout(_))) {
-        remember_stopped(hash);
-    }
+    // Each run to the limit is of a different source, the same one being refused for a while.
+    let ended = match &outcome {
+        Ok(_) => Ended::Finished,
+        Err(Failure::Timeout(_)) => {
+            remember_stopped(hash);
+            Ended::LimitHit
+        }
+        Err(_) => Ended::Other,
+    };
 
     let reusable = outcome.is_ok()
         && kill == KILL_NONE
         && helper.served < MAX_REQUESTS_PER_HELPER
         && !rss_over(helper.pid, c.max_memory_bytes / 2);
     if reusable {
-        release(tenant, started, Some(helper));
+        release(tenant, started, Some(helper), ended);
     } else {
         helper.discard();
-        release(tenant, started, None);
+        release(tenant, started, None, ended);
     }
     outcome
 }
 
 fn spawn_or_release(tenant: &Tenant, started: Instant) -> Result<Helper, Failure> {
     spawn().map_err(|e| {
-        release(tenant, started, None);
+        release(tenant, started, None, Ended::Other);
         Failure::Io(format!("cannot start a parser process: {e}"))
     })
 }

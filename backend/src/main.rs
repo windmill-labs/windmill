@@ -268,12 +268,14 @@ lazy_static::lazy_static! {
 }
 
 /// Keeps the parse helper pool's map of workspace to paying account current, so that the
-/// workspaces one account owns share one part of the pool. A workspace with a billing customer
-/// is charged to it, any other to its owner.
+/// workspaces of one account share one part of the pool. A workspace with a billing customer is
+/// charged to it, any other to the user who created it (a fork to its parent's), never to the
+/// `owner` its admins may edit. A workspace whose owner changes stays with its creator until it
+/// has a billing customer of its own.
 async fn refresh_parse_payers(db: windmill_common::DB) {
     loop {
         let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT w.id, COALESCE('customer:' || ws.customer_id, 'owner:' || w.owner)
+            "SELECT w.id, COALESCE('customer:' || ws.customer_id, 'creator:' || w.created_by, 'workspace:' || w.id)
              FROM workspace w LEFT JOIN workspace_settings ws ON ws.workspace_id = w.id
              WHERE NOT w.deleted",
         )
@@ -864,6 +866,16 @@ async fn windmill_main() -> anyhow::Result<()> {
     match windmill_parse_helper::enable_current_exe() {
         Ok(()) => windmill_parse_helper::warm(1),
         Err(e) => tracing::warn!("parsing in this process, cannot locate its binary: {e}"),
+    }
+    // Without helpers, parses and expressions run in this process, where one workspace's slow
+    // expression holds a thread no limit can take back: acceptable where the instance's
+    // workspaces belong to one organization, not where they belong to many.
+    if *windmill_common::worker::CLOUD_HOSTED && !windmill_parse_helper::is_isolated() {
+        anyhow::bail!(
+            "parser processes are required on a multi-tenant instance: set {} above 0, and \
+             check that this process can locate its own binary",
+            windmill_parse_helper::POOL_SIZE_ENV
+        );
     }
     if *windmill_common::worker::CLOUD_HOSTED {
         if let Some(db) = conn.as_sql() {

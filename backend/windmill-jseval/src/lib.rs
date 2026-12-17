@@ -670,6 +670,9 @@ async fn eval_in_helper(
             if stopped.is_some_and(|s| s.is_time_limit()) {
                 return Err(time_limit(limit));
             }
+            if let Some(s) = stopped.filter(|s| s.is_size_limit()) {
+                return Err(anyhow::anyhow!("The expression could not be evaluated: {s}"));
+            }
             if let Some(s) = stopped {
                 // Waiting for a helper, or for the values the expression reads, is not the
                 // expression's doing: callers may try it again.

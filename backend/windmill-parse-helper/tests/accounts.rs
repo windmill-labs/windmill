@@ -1,6 +1,6 @@
 //! Helpers are shared by account, and by the time parses take: one account's workspaces
 //! together hold no more than one workspace would, and a source that took the full time limit
-//! is not parsed again for a while.
+//! is not parsed again for a while, nor any source of an account whose parses keep taking it.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -98,6 +98,33 @@ fn a_source_that_took_the_time_limit_is_not_parsed_again_at_once() {
 
     assert_eq!(
         signature("repeat", "export function main(a: number) {}").unwrap(),
+        1
+    );
+}
+
+#[test]
+fn an_account_whose_parses_keep_taking_the_time_limit_is_refused_for_a_while() {
+    setup();
+    for n in 0..3 {
+        let started = Instant::now();
+        let err = signature("keeps-stopping", &slow_source(1_000_000 + n)).unwrap_err();
+        assert!(started.elapsed() >= Duration::from_secs(2), "{err:#}");
+    }
+
+    let started = Instant::now();
+    let refused = signature("keeps-stopping", "export function main(a: number) {}").unwrap_err();
+    assert!(started.elapsed() < Duration::from_millis(500), "{refused:#}");
+    assert!(
+        format!("{refused:#}").contains("its parses are not run"),
+        "{refused:#}"
+    );
+    let stopped = refused
+        .downcast_ref::<windmill_parse_helper::ParseStopped>()
+        .expect("a stopped parse");
+    assert!(stopped.is_transient() && !stopped.is_time_limit());
+
+    assert_eq!(
+        signature("another", "export function main(a: number) {}").unwrap(),
         1
     );
 }

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::config::config;
-use crate::ops::{execute, ParseOutput};
+use crate::ops::{execute, ParseOp, ParseOutput};
 use crate::protocol::{read_frame, write_frame, FromHelper, Request, Response};
 
 thread_local! {
@@ -29,7 +29,7 @@ pub(crate) fn host_call(kind: &str, arg: &str) -> String {
         if write_frame(output, &bytes).is_err() {
             std::process::exit(0);
         }
-        match read_frame(input, config().max_request_bytes) {
+        match read_frame(input, config().max_expression_bytes) {
             Ok(Some(frame)) => serde_json::from_slice::<String>(&frame).unwrap_or_default(),
             _ => std::process::exit(0),
         }
@@ -74,8 +74,8 @@ pub fn run() -> ! {
         })
         .expect("cannot start the parse helper watchdog");
 
-    let max_request = config().max_request_bytes;
-    let max_response = config().max_response_bytes;
+    // A request is checked against its own limit by the parent, before it is sent.
+    let max_request = config().max_request_bytes.max(config().max_expression_bytes);
     IO.set(Some((
         BufReader::new(std::io::stdin().lock()),
         BufWriter::new(std::io::stdout().lock()),
@@ -93,6 +93,7 @@ pub fn run() -> ! {
                 std::process::exit(1);
             }
         };
+        let mut is_expression = false;
         let response: Response = match serde_json::from_slice::<Request>(&frame) {
             Ok(req) => {
                 drop(frame);
@@ -102,6 +103,7 @@ pub fn run() -> ! {
                     Ordering::Relaxed,
                 );
                 let op = req.op;
+                is_expression = matches!(op, ParseOp::Extension { .. });
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(op)))
                     .unwrap_or_else(|payload| {
                         let msg = payload
@@ -122,9 +124,15 @@ pub fn run() -> ! {
             )]))
             .unwrap_or_default()
         });
+        let max_response = if is_expression {
+            config().max_expression_bytes
+        } else {
+            config().max_response_bytes
+        };
         if bytes.len() > max_response {
             bytes = serde_json::to_vec(&Err::<ParseOutput, _>(vec![format!(
-                "the parse result is {} bytes, over the limit of {} bytes",
+                "{} is {} bytes, over the limit of {} bytes",
+                if is_expression { "the result" } else { "the parse result" },
                 bytes.len(),
                 max_response,
             )]))

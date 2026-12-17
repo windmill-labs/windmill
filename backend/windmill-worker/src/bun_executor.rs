@@ -3847,6 +3847,7 @@ try {{
 
     let stream_notifier = StreamNotifier::new(conn, job);
 
+    let _workflow = is_wac_v2.then(|| crate::handle_child::mark_workflow_job(job.id));
     let handle_result = handle_child(
         &job.id,
         conn,

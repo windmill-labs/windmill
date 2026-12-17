@@ -24,7 +24,7 @@ mod wire;
 use std::path::PathBuf;
 
 pub use api::*;
-pub use config::{config as limits, Config};
+pub use config::{config as limits, Config, POOL_SIZE_ENV};
 pub use metrics::{stats, Stats};
 pub use pool::{set_workspace_payers, HELPER_ARG};
 

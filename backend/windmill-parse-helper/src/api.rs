@@ -59,6 +59,10 @@ fn answer_of(answer: Result<crate::protocol::Response, pool::Failure>) -> anyhow
                 failure,
                 pool::Failure::Timeout(_) | pool::Failure::Remembered(_)
             ),
+            size_limit: matches!(
+                failure,
+                pool::Failure::RequestTooLarge(_) | pool::Failure::ResponseTooLarge(_)
+            ),
         })),
     }
 }
@@ -89,6 +93,7 @@ pub struct ParseStopped {
     message: String,
     transient: bool,
     time_limit: bool,
+    size_limit: bool,
 }
 
 impl ParseStopped {
@@ -102,6 +107,12 @@ impl ParseStopped {
     /// for the same input), as opposed to waiting, a crash or its caller's budget.
     pub fn is_time_limit(&self) -> bool {
         self.time_limit
+    }
+
+    /// Whether the input or the answer was refused for its size: the same input is refused
+    /// every time.
+    pub fn is_size_limit(&self) -> bool {
+        self.size_limit
     }
 }
 
