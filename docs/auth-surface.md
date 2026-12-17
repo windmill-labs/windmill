@@ -130,7 +130,11 @@ Symbols, not line numbers, are cited: they drift less.
   workspace, and a JWT whose claims name workspaces (every one the server signs, and an external
   one with `workspace_id`/`workspace_ids`) is held there to
   `check_workspace_bound_token_for_global_route` (`scopes.rs`): the job-token list plus
-  `workspaces/users` and `workers/list`, which the session and MCP tools read. A workspace-bound
+  `workspaces/users` and `workers/list`, which the session and MCP tools read, and `DELETE
+  workspaces/delete/{id}` for a workspace the token names (`delete_fork`). `jwt_workspace_binding`
+  (`auth.rs`) reads the binding by stripping prefixes exactly as the auth arms do, repeats
+  included, and holds a payload it cannot read as bound: a mismatch would let a token past the
+  list. A workspace-bound
   `token` row resolves on no global route at all. `route_classes_tests.rs`
   (`no_route_without_a_workspace_reads_the_admin_claim`) reads every router mounted outside
   `/w/{workspace}` and fails when a handler reads the claim.

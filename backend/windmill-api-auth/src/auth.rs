@@ -1755,23 +1755,35 @@ pub async fn resolve_opt_job_authed(
     Err((Error::NotAuthorized("Unauthorized".to_string()), parts))
 }
 
-/// Whether `token` is a JWT (`jwt_` or `jwt_ext_`) whose claims name the workspaces it acts in.
-/// Every JWT the server signs names one. The payload is read without verifying it, so this is
-/// asked only of a token its auth arm has already accepted.
-pub fn is_workspace_bound_jwt(token: &str) -> bool {
+/// The workspaces a `jwt_` or `jwt_ext_` token's claims bind it to, or `None` for any other
+/// token and for one naming no workspace. Prefixes are stripped as the auth arms strip them, and
+/// the payload is read without verifying it, so this is asked only of a token its arm accepted;
+/// one whose payload cannot be read here is held bound, to no workspace.
+pub(crate) fn jwt_workspace_binding(token: &str) -> Option<Vec<String>> {
     #[derive(Deserialize)]
     struct Binding {
         workspace_id: Option<String>,
         workspace_ids: Option<Vec<String>>,
     }
-    if token.starts_with(windmill_common::guest_jwt::BEARER_PREFIX) {
-        return false;
+    let jwt = if token.starts_with("jwt_ext_") {
+        token.trim_start_matches("jwt_ext_")
+    } else if token.starts_with("jwt_")
+        && !token.starts_with(windmill_common::guest_jwt::BEARER_PREFIX)
+    {
+        token.trim_start_matches("jwt_")
+    } else {
+        return None;
+    };
+    match jwt::decode_without_verify::<Binding>(jwt) {
+        Ok(Binding { workspace_id: None, workspace_ids: None }) => None,
+        Ok(b) => Some(
+            b.workspace_id
+                .into_iter()
+                .chain(b.workspace_ids.into_iter().flatten())
+                .collect(),
+        ),
+        Err(_) => Some(vec![]),
     }
-    token
-        .strip_prefix("jwt_ext_")
-        .or_else(|| token.strip_prefix("jwt_"))
-        .and_then(|jwt| jwt::decode_without_verify::<Binding>(jwt).ok())
-        .is_some_and(|b| b.workspace_id.is_some() || b.workspace_ids.is_some())
 }
 
 /// The route checks every request passes before its handler runs: job-token confinement,
@@ -1790,8 +1802,8 @@ pub async fn check_route_layer(
     if workspace_id.is_none() {
         if opt_job_authed.job_id.is_some() {
             crate::scopes::check_job_token_for_global_route(path, method)?;
-        } else if is_workspace_bound_jwt(token) {
-            crate::scopes::check_workspace_bound_token_for_global_route(path, method)?;
+        } else if let Some(bound_to) = jwt_workspace_binding(token) {
+            crate::scopes::check_workspace_bound_token_for_global_route(path, method, &bound_to)?;
         }
     }
     let own_job_runtime_route = match opt_job_authed.job_id {

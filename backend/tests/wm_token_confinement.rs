@@ -813,13 +813,23 @@ async fn test_workspace_bound_jwt_holds_no_instance_rights(
     for (method, path) in [
         (reqwest::Method::GET, "/configs/list_worker_groups"),
         (reqwest::Method::GET, "/concurrency_groups/list"),
-        (reqwest::Method::POST, "/workspaces/unarchive/test-workspace"),
+        (
+            reqwest::Method::POST,
+            "/workspaces/unarchive/test-workspace",
+        ),
         (reqwest::Method::POST, "/users/tokens/create"),
     ] {
-        let (code, body) = status(bound.clone(), method.clone(), path).await?;
-        assert_eq!(code, 403, "{method} {path}: {body}");
+        // A repeated prefix authenticates the same claims, so it is held to the same rule.
+        for token in [bound.clone(), format!("jwt_{bound}")] {
+            let (code, body) = status(token, method.clone(), path).await?;
+            assert_eq!(code, 403, "{method} {path}: {body}");
+        }
     }
-    for path in ["/users/whoami", "/workspaces/users", "/w/test-workspace/users/whoami"] {
+    for path in [
+        "/users/whoami",
+        "/workspaces/users",
+        "/w/test-workspace/users/whoami",
+    ] {
         let (code, body) = status(bound.clone(), reqwest::Method::GET, path).await?;
         assert_eq!(code, 200, "GET {path}: {body}");
     }
