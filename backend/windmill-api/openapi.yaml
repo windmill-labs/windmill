@@ -43971,6 +43971,7 @@ components:
             - missing_dimension_column
             - non_aggregate_measure
             - suppressed
+            - incomplete
         asset_path:
           type: string
         column:

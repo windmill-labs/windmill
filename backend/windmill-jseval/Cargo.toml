@@ -18,6 +18,8 @@ quickjs = ["dep:rquickjs"]
 windmill-common = { workspace = true, default-features = false }
 rquickjs = { workspace = true, optional = true }
 serde_json.workspace = true
+serde.workspace = true
+windmill-parse-helper.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 anyhow.workspace = true

@@ -2212,11 +2212,10 @@ async fn require_job_within_read_scope(
     };
     // A job whose token is restricted by `job_token_scopes` still reads its own flow run
     // (step results, user state), which the route check lets through whatever the
-    // scopes. A read path names what else it may read, not a fence around its own run.
+    // scopes. A run or read path names what else it may start or read, not a fence around
+    // its own run.
     if let Some(own_job) = authed.job_id {
-        if confinement.has_read_paths()
-            && windmill_api_auth::auth::job_in_same_flow_run(db, own_job, *job_id).await
-        {
+        if windmill_api_auth::auth::job_in_same_flow_run(db, own_job, *job_id).await {
             return Ok(());
         }
     }
@@ -8104,6 +8103,7 @@ enum BatchRerunEvalError {
 }
 
 async fn batch_rerun_compute_js_expression(
+    workspace: &str,
     expr: String,
     job: BatchReRunQueryReturnType,
 ) -> Result<Box<RawValue>, BatchRerunEvalError> {
@@ -8112,7 +8112,7 @@ async fn batch_rerun_compute_js_expression(
         .map_err(|e| BatchRerunEvalError::Other(Error::ExecutionErr(e.to_string())))?;
     let mut globals = std::collections::HashMap::new();
     globals.insert("job".to_string(), job_value);
-    windmill_jseval::eval_simple_js(expr, globals)
+    windmill_jseval::eval_simple_js(workspace, expr, globals)
         .await
         .map_err(|e| {
             let err = Error::ExecutionErr(e.to_string());
@@ -8333,7 +8333,7 @@ async fn batch_rerun_handle_job(
                         windmill_jseval::EVAL_TIMEOUT_MS
                     )));
                 }
-                let value = match batch_rerun_compute_js_expression(expr.clone(), job.clone()).await
+                let value = match batch_rerun_compute_js_expression(&w_id, expr.clone(), job.clone()).await
                 {
                     Err(BatchRerunEvalError::TimeLimit(e)) => {
                         timed_out.insert(expr.clone());
@@ -8961,6 +8961,18 @@ pub async fn restart_flow(
             break;
         }
         innermost = level.nested.as_deref_mut();
+    }
+
+    // The restart runs on the tag of the run it restarts, which someone else may have started.
+    if windmill_common::jobs::tags_restricted_per_workspace() {
+        windmill_queue::check_tag_reserved_for_push(
+            &db,
+            &w_id,
+            Some(&completed_job.tag),
+            &push_args,
+            windmill_api_auth::is_super_admin_authed(&db, &authed).await?,
+        )
+        .await?;
     }
 
     let tx = PushIsolationLevel::Isolated(user_db, authed.clone().into());

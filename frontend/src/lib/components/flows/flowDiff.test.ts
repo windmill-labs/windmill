@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { buildFlowTimeline, hasInputSchemaChanged } from './flowDiff'
+import { buildFlowTimeline, computeFlowGraphDiff, hasInputSchemaChanged } from './flowDiff'
 import type { FlowValue, RawScript, ForloopFlow, WhileloopFlow, BranchOne, BranchAll } from '$lib/gen'
 import {
 	createRawScriptModule,
@@ -12,6 +12,35 @@ import {
 	createFlowWithSpecialModules,
 	expectModuleOrder
 } from './flowDiff.testUtils'
+
+describe('computeFlowGraphDiff', () => {
+	const a = createIdentityModule('a')
+	const b = createIdentityModule('b')
+	const before = {
+		summary: 'Before',
+		schema: { properties: {} },
+		value: createFlow([a])
+	}
+
+	it('ignores edits to the flow summary', () => {
+		expect(computeFlowGraphDiff(before, { ...before, summary: 'After' }).hasChanges).toBe(false)
+	})
+
+	it('detects an added step and changed input schema', () => {
+		expect(computeFlowGraphDiff(before, { ...before, value: createFlow([a, b]) }).hasChanges).toBe(
+			true
+		)
+		expect(
+			computeFlowGraphDiff(before, { ...before, schema: { properties: { input: {} } } }).hasChanges
+		).toBe(true)
+	})
+
+	it('detects a change in the order of the same top-level steps', () => {
+		const original = { ...before, value: createFlow([a, b]) }
+		const reordered = { ...before, value: createFlow([b, a]) }
+		expect(computeFlowGraphDiff(original, reordered).hasChanges).toBe(true)
+	})
+})
 
 describe('buildFlowTimeline', () => {
 	describe('basic detection', () => {

@@ -8033,8 +8033,8 @@ async fn create_workspace(
     claim_w_id(&mut tx, &db, &authed, &nw.id, None).await?;
     sqlx::query!(
         "INSERT INTO workspace
-            (id, name, owner)
-            VALUES ($1, $2, $3)",
+            (id, name, owner, created_by)
+            VALUES ($1, $2, $3, $3)",
         nw.id,
         nw.name,
         authed.email,
@@ -11474,14 +11474,16 @@ async fn write_workspace_fork(
     .await?;
     sqlx::query!(
         "INSERT INTO workspace
-            (id, name, owner, parent_workspace_id, is_dev_workspace, dev_workspace_label)
-            VALUES ($1, $2, $3, $4, $5, $6)",
+            (id, name, owner, parent_workspace_id, is_dev_workspace, dev_workspace_label, created_by)
+            VALUES ($1, $2, $3, $4, $5, $6,
+                COALESCE((SELECT created_by FROM workspace WHERE id = $7), $3))",
         forked_id,
         nw.name,
         authed.email,
         parent_workspace_id,
         nw.is_dev_workspace,
         dev_workspace_label,
+        parent_workspace_id,
     )
     .execute(&mut *tx)
     .await?;
@@ -11938,6 +11940,14 @@ async fn start_post_fork_script(
     };
     let scope_ceiling = windmill_api_auth::caller_scope_ceiling(db, authed).await?;
     let args = HashMap::new();
+    windmill_queue::check_tag_reserved_for_push(
+        db,
+        w_id,
+        windmill_queue::routed_tag(&payload, tag.as_deref(), scope_ceiling.as_deref()),
+        &windmill_queue::PushArgs { extra: None, args: &args },
+        windmill_common::auth::run_identity_lifts_tag_restrictions(&email),
+    )
+    .await?;
     let (uuid, mut tx) = windmill_queue::push(
         db,
         windmill_queue::PushIsolationLevel::IsolatedRoot(db.clone()),
@@ -12749,9 +12759,7 @@ async fn unarchive_workspace(
     Path(w_id): Path<String>,
     authed: ApiAuthed,
 ) -> Result<String> {
-    // Global route (unarchives any workspace by id) gated on the caller's own
-    // is_admin claim, so it must reject a job token — see require_instance_admin.
-    require_instance_admin(&authed)?;
+    require_instance_admin(&db, &authed).await?;
 
     // Unarchiving re-activates a soft-deleted workspace, so it must respect the
     // same CE workspace-count cap as creating one. The archived workspace is

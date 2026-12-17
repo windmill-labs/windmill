@@ -16,6 +16,7 @@
 	import { nextMock } from '../flowMock'
 
 	import { dfs } from '../dfs'
+	import { getAllModules, getModuleExprSlots } from '../flowExplorer'
 	import { nextId, copyId } from '../flowModuleNextId'
 	import { push } from '$lib/history.svelte'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
@@ -764,35 +765,17 @@
 			onChangeId={(detail) => {
 				let { id, newId, deps } = detail
 
-				dfs(flowStore.val.value.modules, (mod) => {
-					if (deps[mod.id]) {
-						deps[mod.id].forEach((dep) => {
-							if (
-								mod.value.type == 'rawscript' ||
-								mod.value.type == 'script' ||
-								mod.value.type == 'flow' ||
-								mod.value.type == 'aidecision'
-							) {
-								mod.value.input_transforms = Object.fromEntries(
-									Object.entries(mod.value.input_transforms).map(([k, v]) => {
-										if (v.type == 'javascript') {
-											return [k, { ...v, expr: replaceId(v.expr, id, newId) }]
-										} else {
-											return [k, v]
-										}
-									})
-								)
-							} else if (mod?.value?.type === 'forloopflow') {
-								if (mod.value.iterator.type === 'javascript') {
-									mod.value.iterator.expr = replaceId(mod.value.iterator.expr, id, newId)
-								}
-							} else if (mod?.value?.type === 'branchone') {
-								mod.value.branches.forEach((branch) => {
-									branch.expr = replaceId(branch.expr, id, newId)
-								})
-							}
-						})
+				for (const mod of getAllModules(
+					flowStore.val.value.modules,
+					flowStore.val.value.failure_module
+				)) {
+					if (!deps[mod.id]) continue
+					for (const slot of getModuleExprSlots(mod)) {
+						const expr = replaceId(slot.expr, id, newId)
+						if (expr !== slot.expr) slot.set(expr)
 					}
+				}
+				dfs(flowStore.val.value.modules, (mod) => {
 					if (mod.id == id) {
 						mod.id = newId
 					}

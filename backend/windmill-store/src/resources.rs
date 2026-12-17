@@ -1406,7 +1406,16 @@ async fn create_resource(
     // An upsert over an existing resource rewrites its type and description, which is
     // configuration: a job past the rules only as deployed code may create, not overwrite.
     let update_if_exists = q.update_if_exists.unwrap_or(false) && !only_as_deployed_job;
-    if !update_if_exists {
+    if update_if_exists {
+        let stored = sqlx::query_scalar!(
+            "SELECT resource_type FROM resource WHERE workspace_id = $1 AND path = $2 FOR UPDATE",
+            &w_id,
+            &resource.path
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        refuse_product_type_change(stored.as_deref(), &resource.resource_type)?;
+    } else {
         check_path_conflict(&mut tx, &w_id, &resource.path).await?;
     }
 
@@ -1428,22 +1437,41 @@ async fn create_resource(
     let raw_json = sqlx::types::Json(res_value.as_ref());
 
     if update_if_exists {
-        sqlx::query!(
+        // The check above locks nothing when the path is free, so a row created meanwhile is
+        // held to the same rule here.
+        let written = sqlx::query!(
             "INSERT INTO resource
                 (workspace_id, path, value, description, resource_type, created_by, edited_at, labels)
                 VALUES ($1, $2, $3, $4, $5, $6, now(), $7) ON CONFLICT (workspace_id, path)
-                DO UPDATE SET value = EXCLUDED.value, description = EXCLUDED.description, resource_type = EXCLUDED.resource_type, edited_at = now(), labels = EXCLUDED.labels",
+                DO UPDATE SET value = EXCLUDED.value, description = EXCLUDED.description, resource_type = EXCLUDED.resource_type, edited_at = now(), labels = EXCLUDED.labels
+                WHERE resource.resource_type = EXCLUDED.resource_type
+                    OR NOT (resource.resource_type = ANY($8) OR EXCLUDED.resource_type = ANY($8))",
             w_id,
             resource.path,
             raw_json as sqlx::types::Json<&RawValue>,
             resource.description,
             resource.resource_type,
             authed.username,
-            resource.labels.as_deref() as Option<&[String]>
+            resource.labels.as_deref() as Option<&[String]>,
+            &PRODUCT_RESOURCE_TYPES as &[&str]
         )
         .execute(&mut *tx)
         .await
         .map_err(sanitize_db_error)?;
+        if written.rows_affected() == 0 {
+            let stored = sqlx::query_scalar!(
+                "SELECT resource_type FROM resource WHERE workspace_id = $1 AND path = $2 FOR UPDATE",
+                &w_id,
+                &resource.path
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            refuse_product_type_change(stored.as_deref(), &resource.resource_type)?;
+            return Err(Error::BadRequest(format!(
+                "Resource {} changed while it was written, try again",
+                resource.path
+            )));
+        }
     } else {
         // Create-only (the default): DO NOTHING + a row-count guard, so a path that appears between
         // check_path_conflict above and this insert is rejected rather than overwritten. A plain
@@ -2434,6 +2462,16 @@ async fn update_resource(
     };
 
     let mut tx = user_db.begin(&authed).await?;
+    if let Some(nrt) = ns.resource_type.as_deref() {
+        let stored = sqlx::query_scalar!(
+            "SELECT resource_type FROM resource WHERE workspace_id = $1 AND path = $2 FOR UPDATE",
+            &w_id,
+            path
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        refuse_product_type_change(stored.as_deref(), nrt)?;
+    }
     let mut moved_vars: Vec<(String, String)> = vec![];
     let mut renamed_stored_value: Option<serde_json::Value> = None;
 
@@ -2814,8 +2852,10 @@ async fn resolve_agent_on_behalf_of(
     let old = if created {
         None
     } else {
+        // Only a value that was itself written as an agent's had its tools checked.
         sqlx::query_scalar::<_, Option<sqlx::types::Json<serde_json::Value>>>(
-            "SELECT value FROM resource WHERE workspace_id = $1 AND path = $2",
+            "SELECT value FROM resource WHERE workspace_id = $1 AND path = $2
+             AND resource_type = 'ai_agent'",
         )
         .bind(w_id)
         .bind(path)
@@ -2887,6 +2927,30 @@ async fn resolve_agent_on_behalf_of(
             Some([("on_behalf_of", kept.as_str())].into()),
         )
         .await?;
+    }
+    Ok(())
+}
+
+/// Types whose values the product itself reads as configuration, each validated on write as that
+/// type: a resource is created as one, never converted into or out of one.
+const PRODUCT_RESOURCE_TYPES: [&str; 3] = ["ai_agent", "ai_skill", "ai_instruction"];
+
+fn refuse_product_type_change(stored: Option<&str>, requested: &str) -> Result<()> {
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    if stored == requested {
+        return Ok(());
+    }
+    if let Some(product) = [stored, requested]
+        .into_iter()
+        .find(|t| PRODUCT_RESOURCE_TYPES.contains(t))
+    {
+        return Err(Error::BadRequest(format!(
+            "The type of a resource cannot be changed from {stored} to {requested}: \
+             {product} resources keep the type they are created with. Create a new resource at \
+             another path instead"
+        )));
     }
     Ok(())
 }

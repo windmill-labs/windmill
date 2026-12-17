@@ -786,6 +786,10 @@ async fn push_subscriber(
     // carrying the policy + `language`; `push` materializes it into a native
     // retryable `Script` (not a flow), so a failed/recovered subscriber stays
     // eligible to trigger its own downstream. No retry = plain `ScriptHash`.
+    // `push` reads a one-step flow's dedicated worker from the script row, so the queue the
+    // subscriber runs on is decided from the row here too, whichever payload carries it.
+    let on_dedicated_worker =
+        script.dedicated_worker == Some(true) && script.job_token_scopes.is_none();
     let payload = if let Some(retry) = crate::cascade::cascade_retry(retry_count, retry_delay_s) {
         JobPayload::SingleStepFlow {
             path: subscriber_path.to_string(),
@@ -873,6 +877,15 @@ async fn push_subscriber(
     // Attribute the dispatched run to a synthetic user so audit logs reflect
     // it came from the asset cascade, not the original human runner.
     let pseudo_user = format!("asset-{producer_path}");
+
+    crate::check_tag_reserved_for_push(
+        db,
+        &producer.workspace_id,
+        tag.as_deref().filter(|_| !on_dedicated_worker),
+        &PushArgs { args: &args, extra: None },
+        windmill_common::auth::run_identity_lifts_tag_restrictions(&email),
+    )
+    .await?;
 
     let tx = PushIsolationLevel::IsolatedRoot(db.clone());
     let (id, tx) = push(

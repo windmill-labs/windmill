@@ -1476,7 +1476,9 @@ const CLEANED_VALUE_KEYS = new Set([
 	'workspace_id',
 	'parent_hashes',
 	'lock_error_logs',
-	'starred'
+	'starred',
+	'version_id',
+	'archived'
 ])
 
 export function cleanValueProperties(obj: Value) {

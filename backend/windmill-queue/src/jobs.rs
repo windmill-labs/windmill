@@ -998,9 +998,7 @@ async fn restart_perpetual_run(
                 None,
             )
             .await;
-            if let Err(e) =
-                windmill_common::auth::explain_tag_refusal(db, &email, w_id, checked).await
-            {
+            if let Err(e) = checked {
                 tracing::warn!(
                     "Perpetual run {} stays on its version: the deployed version of \
                      {script_path} has tag {tag}: {e}",
@@ -2620,14 +2618,17 @@ pub async fn resolve_retry_chain_if_succeeded(
 
 /// Evaluate a `retry_if` JS expression. `result`/`previous_result` are the
 /// failure output and `flow_input` the job args. Defaults to retrying on eval
-/// error (an unevaluable gate shouldn't silently swallow retries), except for an
-/// expression stopped at its time limit, which does not retry.
+/// error (an unevaluable gate shouldn't silently swallow retries). An expression
+/// stopped at its time limit does not retry: evaluating it again for each attempt
+/// would only hit the same limit. That outcome is returned as a line for the job's
+/// logs, so it is not silent.
 #[cfg(feature = "quickjs")]
 async fn eval_retry_if(
+    workspace: &str,
     expr: &str,
     result: Option<&serde_json::value::RawValue>,
     args: &HashMap<String, Box<serde_json::value::RawValue>>,
-) -> bool {
+) -> Result<bool, String> {
     let result_val = result
         .and_then(|r| serde_json::from_str::<serde_json::Value>(r.get()).ok())
         .unwrap_or(serde_json::Value::Null);
@@ -2638,16 +2639,14 @@ async fn eval_retry_if(
         "flow_input".to_string(),
         serde_json::to_value(args).unwrap_or(serde_json::Value::Null),
     );
-    match windmill_jseval::eval_simple_js(format!("Boolean({expr})"), globals).await {
-        Ok(v) => v.get() == "true",
-        // An expression that never returns would hold every attempt for the full limit.
-        Err(e) if windmill_jseval::is_time_limit(&e) => {
-            tracing::warn!("retry_if expression stopped, not retrying: {e:#}");
-            false
-        }
+    match windmill_jseval::eval_simple_js(workspace, format!("Boolean({expr})"), globals).await {
+        Ok(v) => Ok(v.get() == "true"),
+        Err(e) if windmill_jseval::is_time_limit(&e) => Err(format!(
+            "\nNot retried: the retry_if expression was stopped. {e}\n"
+        )),
         Err(e) => {
             tracing::warn!("Failed to evaluate retry_if expression, retrying anyway: {e:#}");
-            true
+            Ok(true)
         }
     }
 }
@@ -2657,12 +2656,13 @@ async fn eval_retry_if(
 /// so this is not reached in practice; we fail closed and do not retry.
 #[cfg(not(feature = "quickjs"))]
 async fn eval_retry_if(
+    _workspace: &str,
     _expr: &str,
     _result: Option<&serde_json::value::RawValue>,
     _args: &HashMap<String, Box<serde_json::value::RawValue>>,
-) -> bool {
+) -> Result<bool, String> {
     tracing::warn!("retry_if is unsupported without the quickjs feature; not retrying");
-    false
+    Ok(false)
 }
 
 /// The first attempt of `job`'s native retry chain, which every later attempt is pushed
@@ -2777,8 +2777,13 @@ pub async fn maybe_enqueue_native_script_retry(
     // expression and fails closed (no retry).
     if let Some(retry_if) = policy.retry_if.as_ref() {
         let result = result_fn();
-        if !eval_retry_if(&retry_if.expr, result.as_deref(), &args.0).await {
-            return Ok(false);
+        match eval_retry_if(&job.workspace_id, &retry_if.expr, result.as_deref(), &args.0).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(line) => {
+                append_logs(&job.id, &job.workspace_id, line, &db.clone().into()).await;
+                return Ok(false);
+            }
         }
     }
 
@@ -3846,6 +3851,15 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
     .await?;
 
     let result = sanitize_result(result);
+    let args = PushArgs { extra: Some(extra), args: &result };
+    check_tag_reserved_for_push(
+        db,
+        handler_w_id,
+        routed_tag(&payload, tag.as_deref(), None),
+        &args,
+        windmill_common::auth::run_identity_lifts_tag_restrictions(&email),
+    )
+    .await?;
 
     let tx = PushIsolationLevel::IsolatedRoot(db.clone());
     let (uuid, tx) = push(
@@ -3853,7 +3867,7 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
         tx,
         handler_w_id,
         payload,
-        PushArgs { extra: Some(extra), args: &result },
+        args,
         if is_global_error_handler {
             GLOBAL_ERROR_HANDLER_USERNAME
         } else if schedule_permissioned_as.is_some() {
@@ -3948,6 +3962,14 @@ pub(crate) async fn push_variable_expiration_handler<'c>(
 
     let empty: HashMap<String, Box<RawValue>> = HashMap::new();
     let args = PushArgs { extra: Some(extra), args: &empty };
+    check_tag_reserved_for_push(
+        db,
+        w_id,
+        routed_tag(&payload, tag.as_deref(), None),
+        &args,
+        windmill_common::auth::run_identity_lifts_tag_restrictions(email),
+    )
+    .await?;
     push(
         db,
         PushIsolationLevel::Transaction(tx),
@@ -4031,13 +4053,23 @@ pub async fn push_success_handler<'a, 'c, T: Serialize + Send + Sync>(
         )
     };
 
+    let args = PushArgs { extra: Some(extra), args: &result };
+    check_tag_reserved_for_push(
+        db,
+        w_id,
+        routed_tag(&payload, tag.as_deref(), None),
+        &args,
+        windmill_common::auth::run_identity_lifts_tag_restrictions(email),
+    )
+    .await?;
+
     let tx = PushIsolationLevel::IsolatedRoot(db.clone());
     let (uuid, tx) = push(
         &db,
         tx,
         w_id,
         payload,
-        PushArgs { extra: Some(extra), args: &result },
+        args,
         SUCCESS_HANDLER_USERNAME,
         email,
         permissioned_as,
@@ -6216,6 +6248,60 @@ pub async fn check_tag_available_for_push(
 ) -> Result<(), Error> {
     check_tag_written_as_available_for_push(db, w_id, tag, tag, args, is_super_admin, scope_tags)
         .await
+}
+
+/// The tag `push` routes `payload` by when handed `tag`: none when a dedicated worker takes the
+/// job, as `push` then replaces the tag with the worker's own. A job with a restricted token
+/// runs on the regular workers instead, so its tag stays.
+///
+/// A `SingleStepFlow` carries no dedicated worker flag: `push` reads it from the script row, so a
+/// caller pushing one decides from that row instead.
+pub fn routed_tag<'a>(
+    payload: &JobPayload,
+    tag: Option<&'a str>,
+    scope_ceiling: Option<&[String]>,
+) -> Option<&'a str> {
+    let own_scopes = match payload {
+        JobPayload::ScriptHash { job_token_scopes, .. }
+        | JobPayload::Flow { job_token_scopes, .. } => job_token_scopes.as_deref(),
+        _ => None,
+    };
+    let on_dedicated_worker = payload.is_dedicated_worker()
+        && windmill_common::scopes::intersect_job_token_scopes(scope_ceiling, own_scopes).is_none();
+    tag.filter(|_| !on_dedicated_worker)
+}
+
+/// Refuses a `tag` stored with a runnable (an app policy, a script, a handler) that a custom tag
+/// restricted to named workspaces keeps from `w_id`, judging the queue it resolves to with
+/// `args`. Tags no such custom tag covers pass, so an instance that restricts none pays nothing.
+/// `is_super_admin` is the caller's [`check_tag_available_for_push`] would take: from the
+/// session when a superadmin acts directly, else
+/// [`windmill_common::auth::run_identity_lifts_tag_restrictions`] of the run identity.
+pub async fn check_tag_reserved_for_push(
+    db: &DB,
+    w_id: &str,
+    tag: Option<&str>,
+    args: &PushArgs<'_>,
+    is_super_admin: bool,
+) -> Result<(), Error> {
+    if !windmill_common::jobs::tags_restricted_per_workspace() {
+        return Ok(());
+    }
+    let Some(tag) = tag.filter(|t| !t.is_empty()) else {
+        return Ok(());
+    };
+    let Some(resolved_tag) = resolve_push_tag(tag, args, w_id, db).await else {
+        return Ok(());
+    };
+    windmill_common::jobs::check_tag_reserved_for_workspace_internal(
+        db,
+        w_id,
+        tag,
+        Some(&resolved_tag),
+        crate::tags::tag_workspace_id(w_id, db),
+        is_super_admin,
+    )
+    .await
 }
 
 /// [`check_tag_available_for_push`] for a `tag` the flow runtime already partly resolved from

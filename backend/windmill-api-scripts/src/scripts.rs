@@ -2491,6 +2491,21 @@ async fn create_script_internal<'c>(
     if let Some(t) = pipeline_annotations.tag.clone() {
         ns.tag = Some(t);
     }
+    // Refused here with the message a run would get, so the author learns it on deploy. The
+    // dependency job below runs on this tag too. A dedicated worker runs on its own tag instead.
+    if ns.dedicated_worker != Some(true) && windmill_common::jobs::tags_restricted_per_workspace() {
+        if let Some(tag) = ns.tag.as_deref().filter(|t| !t.is_empty()) {
+            windmill_common::jobs::check_tag_reserved_for_workspace_internal(
+                &db,
+                &w_id,
+                tag,
+                None,
+                std::future::ready(w_id.clone()),
+                windmill_api_auth::is_super_admin_authed(&db, &authed).await?,
+            )
+            .await?;
+        }
+    }
     // `// retry <count> [<delay>]` is persisted to `script_trigger` below (asset
     // edges only) and drives native subscriber retry in the cascade: a failed
     // subscriber re-runs as a `Script` job (not a flow step), so it stays
@@ -2770,14 +2785,18 @@ async fn create_script_internal<'c>(
     // so the catalog always describes the deployed state. Runs for every language,
     // not just DuckDB: a script that drops its declarations (or changes language,
     // or is replaced at the same path) must clear its old rows.
-    windmill_common::data_metrics::sync_metric_catalog(
+    for w in windmill_common::data_metrics::sync_metric_catalog(
         &mut *tx,
         &w_id,
         &ns.path,
         old_path,
         &ns.content,
     )
-    .await?;
+    .await?
+    {
+        tracing::warn!(workspace_id = %w_id, script_path = %ns.path, "{w}");
+        ci_test_warnings.push(w);
+    }
 
     if ns.language == ScriptLang::DuckDb {
         // Record this script's macro-call edges for the asset graph (the
