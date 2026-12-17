@@ -374,9 +374,14 @@ async function fetchBackendDraftValue(
 		kind: itemKind,
 		path: storagePath
 	})
-	if (!resp) return undefined
+	// Only JSON null means no draft. The generated client also resolves an unreadable
+	// 2xx body as undefined, which must not fall through to the deployed version.
+	if (resp === null) return undefined
+	if (resp?.value == null || typeof resp.created_at !== 'string') {
+		throw new Error(`Could not read the draft at "${storagePath}".`)
+	}
 	UserDraftDbSyncer.recordRemoteSync({ workspace, itemKind, path: storagePath }, resp.created_at)
-	return resp.value ?? undefined
+	return resp.value
 }
 
 // `itemKind` + `storagePath` are the canonical identity of the persisted draft
