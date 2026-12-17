@@ -1,8 +1,24 @@
+import { getContext, setContext } from 'svelte'
 import { SvelteSet } from 'svelte/reactivity'
 import { AiService } from '$lib/gen'
 import { serviceFaviconHost } from './linkServices/index'
 
 export type LinkPreview = { title?: string; description?: string; site_name?: string }
+
+const LINK_CARDS = Symbol('link-cards')
+
+/**
+ * Turns on favicons and hover cards for the links rendered below. Favicons send each hostname
+ * to Google, so only text the model writes to its own user opts in: runnable output shown to an
+ * app's viewers can name internal services, and disclosing them is the app author's call.
+ */
+export function setLinkCards() {
+	setContext(LINK_CARDS, true)
+}
+
+export function hasLinkCards(): boolean {
+	return getContext<boolean | undefined>(LINK_CARDS) === true
+}
 
 const previews = new Map<string, Promise<LinkPreview>>()
 
