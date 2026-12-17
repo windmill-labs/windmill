@@ -849,3 +849,23 @@ describe('HistoryManager.init for a session', () => {
 		).toEqual(['mine', 'untagged-current'])
 	})
 })
+
+describe('HistoryManager pinned messages', () => {
+	it('advances the chat lastModified so the session backup pushes the pin', async () => {
+		const hm = new HistoryManager()
+		await hm.init()
+		const chatId = hm.getCurrentChatId()
+		await hm.saveChat([{ role: 'user', content: 'hi' }] as DisplayMessage[], [])
+		const db = await openDB('copilot-chat-history::admin@test')
+		const before = ((await db.get('chats' as never, chatId)) as any).lastModified
+		await new Promise((r) => setTimeout(r, 5))
+
+		const pin = { id: 'p1', role: 'user' as const, content: 'hi', pinnedAt: Date.now() }
+		await hm.setPinnedMessages(chatId, [pin])
+
+		const record = (await db.get('chats' as never, chatId)) as any
+		expect(record.pinnedMessages).toEqual([pin])
+		expect(record.lastModified).toBeGreaterThan(before)
+		db.close()
+	})
+})

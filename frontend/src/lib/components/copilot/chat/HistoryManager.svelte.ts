@@ -495,7 +495,8 @@ export default class HistoryManager {
 			this.#unsavedPins.set(chatId, pins)
 			return
 		}
-		const updated = { ...$state.snapshot(existing), pinnedMessages: pins }
+		// The backup pushes a chat, and a restore overwrites one, only when lastModified moves.
+		const updated = { ...$state.snapshot(existing), pinnedMessages: pins, lastModified: Date.now() }
 		this.savedChats = { ...this.savedChats, [chatId]: updated }
 		await this.enqueueDbWrite(async (db) => {
 			await db.put('chats', updated)
