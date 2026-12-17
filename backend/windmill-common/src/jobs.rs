@@ -103,8 +103,7 @@ pub async fn get_has_preprocessor_from_content_and_lang(
     let ctx = windmill_parse_helper::ParseCtx::workspace(w_id);
     let has_preprocessor = match language {
         ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => {
-            let args =
-                windmill_parse_helper::ts_signature(&ctx, &content, true, true, None).await?;
+            let args = windmill_parse_helper::ts_signature(&ctx, &content, true, true, None).await?;
             args.has_preprocessor.unwrap_or(false)
         }
         #[cfg(feature = "python")]

@@ -193,10 +193,10 @@ Symbols, not line numbers, are cited: they drift less.
   starting a job directly, from their session or a token minted with superadmin, may use a tag
   reserved for other workspaces. A job whose tag was stored with a runnable (a deployed app's
   components, a relock, a restart, handlers, asset subscribers, CI tests) goes through
-  `check_tag_reserved_for_push`, which judges only tags a workspace-restricted custom tag covers;
-  script and app deploys refuse such a tag up front. Every call of `push` either checks or is listed,
-  with its reason, in `windmill-queue/src/push_tag_sites_tests.rs`. Losing superadmin follows the owner without help from
-  the caller: the deferred trigger `password_superadmin_demote_tokens` clears the column on every
+  `check_tag_reserved_for_push`, which judges only tags a workspace-restricted custom tag
+  covers; script and app deploys refuse such a tag up front. Every call of `push` either checks
+  or is listed, with its reason, in `windmill-queue/src/push_tag_sites_tests.rs`. Losing
+  superadmin follows the owner without help from the caller: the deferred trigger `password_superadmin_demote_tokens` clears the column on every
   token of an address that, at commit, no longer has a superadmin `password` row (demotion,
   deletion, an import's delete-and-reinsert), and evicts each through `notify_token_invalidation`.
   An email change does not fire it, since SCIM's rename leaves the tokens under the old address.

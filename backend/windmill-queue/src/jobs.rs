@@ -2777,14 +2777,7 @@ pub async fn maybe_enqueue_native_script_retry(
     // expression and fails closed (no retry).
     if let Some(retry_if) = policy.retry_if.as_ref() {
         let result = result_fn();
-        match eval_retry_if(
-            &job.workspace_id,
-            &retry_if.expr,
-            result.as_deref(),
-            &args.0,
-        )
-        .await
-        {
+        match eval_retry_if(&job.workspace_id, &retry_if.expr, result.as_deref(), &args.0).await {
             Ok(true) => {}
             Ok(false) => return Ok(false),
             Err(line) => {
@@ -6373,8 +6366,7 @@ pub async fn get_node_result_by_id(
     let running = async {
         let (holder, job_result) = running_flow_node(db, w_id, &flow_id, node_id).await?;
         let jobs = job_result_ids(&job_result);
-        let result =
-            extract_result_from_job_result(db, w_id, job_result, json_path.clone()).await?;
+        let result = extract_result_from_job_result(db, w_id, job_result, json_path.clone()).await?;
         Ok::<_, Error>(NodeResult { holder, jobs, result })
     }
     .await;

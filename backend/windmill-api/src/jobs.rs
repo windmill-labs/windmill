@@ -8333,16 +8333,15 @@ async fn batch_rerun_handle_job(
                         windmill_jseval::EVAL_TIMEOUT_MS
                     )));
                 }
-                let value =
-                    match batch_rerun_compute_js_expression(&w_id, expr.clone(), job.clone()).await
-                    {
-                        Err(BatchRerunEvalError::TimeLimit(e)) => {
-                            timed_out.insert(expr.clone());
-                            return Err(e);
-                        }
-                        Err(BatchRerunEvalError::Other(e)) => return Err(e),
-                        Ok(v) => v,
-                    };
+                let value = match batch_rerun_compute_js_expression(&w_id, expr.clone(), job.clone()).await
+                {
+                    Err(BatchRerunEvalError::TimeLimit(e)) => {
+                        timed_out.insert(expr.clone());
+                        return Err(e);
+                    }
+                    Err(BatchRerunEvalError::Other(e)) => return Err(e),
+                    Ok(v) => v,
+                };
                 args.insert(property_name.clone(), value);
                 replaced.insert(property_name);
             }
@@ -12212,11 +12211,8 @@ async fn deployed_helper(
             let Some(row) = row else {
                 return Err(Error::NotFound(format!("Flow not found at path {path}")));
             };
-            let declared = row
-                .schema
-                .as_ref()
-                .map(declared_dynamic_select_functions)
-                .unwrap_or_default();
+            let declared =
+                row.schema.as_ref().map(declared_dynamic_select_functions).unwrap_or_default();
             let helper = row
                 .schema
                 .map(serde_json::from_value::<DynamicInput>)
@@ -12312,16 +12308,8 @@ async fn get_dynamic_select_approval(
             code: String::new(),
         }));
     }
-    let helper = deployed_helper(
-        &authed,
-        &db,
-        &user_db,
-        &w_id,
-        &q.path,
-        &q.runnable_kind,
-        true,
-    )
-    .await?;
+    let helper =
+        deployed_helper(&authed, &db, &user_db, &w_id, &q.path, &q.runnable_kind, true).await?;
     let approved = helper_approved(&db, &authed, &w_id, &q.path, &q.runnable_kind, &helper).await?;
     Ok(Json(DynamicSelectApproval {
         approved,
@@ -12351,16 +12339,9 @@ async fn approve_dynamic_select(
     check_role_can_run(&db, &w_id, &authed).await?;
     check_runnable_scope(&authed, &req.path, &req.runnable_kind)?;
     crate::run_approval::require_interactive(&authed, token.as_deref())?;
-    let helper = deployed_helper(
-        &authed,
-        &db,
-        &user_db,
-        &w_id,
-        &req.path,
-        &req.runnable_kind,
-        false,
-    )
-    .await?;
+    let helper =
+        deployed_helper(&authed, &db, &user_db, &w_id, &req.path, &req.runnable_kind, false)
+            .await?;
     if req.version.parse::<i64>().ok() != Some(helper.version) {
         return Err(Error::Generic(
             StatusCode::CONFLICT,
@@ -12388,10 +12369,7 @@ async fn approve_dynamic_select(
         "jobs.dynamic_select_approve",
         ActionKind::Create,
         &w_id,
-        Some(&format!(
-            "{} {} version {}",
-            req.runnable_kind, req.path, req.version
-        )),
+        Some(&format!("{} {} version {}", req.runnable_kind, req.path, req.version)),
         None,
     )
     .await?;
@@ -12540,9 +12518,7 @@ async fn run_dynamic_select(
 
                 // The code approved above, not a cached schema: that could be an older version.
                 let Some(helper) = approved_helper else {
-                    return Err(Error::internal_err(
-                        "deployed flow helper not read".to_string(),
-                    ));
+                    return Err(Error::internal_err("deployed flow helper not read".to_string()));
                 };
                 conn.commit().await?;
 
