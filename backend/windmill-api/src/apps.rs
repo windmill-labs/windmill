@@ -6356,6 +6356,7 @@ async fn require_viewer_runs_approved(
     app_path: &str,
     opt_authed: &Option<ApiAuthed>,
     policy: &Policy,
+    policy_text: &str,
 ) -> Result<()> {
     let Some(authed) = opt_authed.as_ref() else {
         return Ok(());
@@ -6364,7 +6365,12 @@ async fn require_viewer_runs_approved(
         return Ok(());
     }
     check_role_can_run(db, w_id, authed).await?;
-    let deployed = live_app_version(db, w_id, app_path).await?.and_then(|(_, d)| d);
+    // The approval must cover the policy this operation applies (`policy_text`, read by the
+    // caller), whatever the app row holds by now.
+    let deployed = live_app_version(db, w_id, app_path)
+        .await?
+        .and_then(|(_, d)| d)
+        .map(|d| DeployedVersion { settings_digest: settings_digest(policy_text), ..d });
     if !viewer_runs_approved(db, w_id, app_path, authed, policy, deployed.as_ref()).await? {
         return Err(run_approval_required(app_path));
     }
@@ -7812,6 +7818,7 @@ async fn upload_s3_file_from_app(
         check_scopes(authed, || format!("apps:run:{}", path.to_path()))?;
     }
     let is_preview_policy = query.force_viewer_file_key_regex.is_some();
+    let mut policy_text = String::new();
     let policy = if let Some(file_key_regex) = query.force_viewer_file_key_regex {
         // `force_viewer_*` lets the caller supply a synthetic upload policy that
         // bypasses the deployed app's file_key_regex / resource restrictions.
@@ -7846,16 +7853,15 @@ async fn upload_s3_file_from_app(
             frontend_sdk_scopes: None,
         })
     } else {
-        let policy_o = sqlx::query_scalar!(
-            "SELECT policy from app WHERE path = $1 AND workspace_id = $2",
-            &path.0,
-            &w_id
-        )
-        .fetch_optional(&db)
-        .await?;
-
+        let policy_o: Option<String> =
+            sqlx::query_scalar("SELECT policy::text FROM app WHERE path = $1 AND workspace_id = $2")
+                .bind(&path.0)
+                .bind(&w_id)
+                .fetch_optional(&db)
+                .await?;
+        policy_text = policy_o.clone().unwrap_or_default();
         policy_o
-            .map(|p| serde_json::from_value::<Policy>(p).map_err(to_anyhow))
+            .map(|p| serde_json::from_str::<Policy>(&p).map_err(to_anyhow))
             .transpose()?
     };
     let opt_authed = guest_caller_for_mode(
@@ -7868,7 +7874,8 @@ async fn upload_s3_file_from_app(
     )?;
     if let Some(policy) = policy.as_ref().filter(|_| !is_preview_policy) {
         require_member_app_read_for_files(&db, policy, &opt_authed, path.to_path(), &w_id).await?;
-        require_viewer_runs_approved(&db, &w_id, path.to_path(), &opt_authed, policy).await?;
+        require_viewer_runs_approved(&db, &w_id, path.to_path(), &opt_authed, policy, &policy_text)
+            .await?;
     }
     let non_member = is_non_member_caller(&opt_authed);
     if non_member {
@@ -8396,6 +8403,7 @@ async fn get_on_behalf_authed_from_app(
     // A signed key is readable by whoever holds the link: its signature is validated by the
     // gate that follows, and app access adds nothing to it. Unsigned keys need the app.
     let is_signed = cfg!(feature = "private") && file_query.sig.is_some();
+    let mut policy_text = String::new();
     let policy = if let Some(force_allowed_s3_keys) = force_allowed_s3_keys {
         Policy {
             stated_execution_mode: Some(ExecutionMode::Viewer),
@@ -8409,17 +8417,15 @@ async fn get_on_behalf_authed_from_app(
             frontend_sdk_scopes: None,
         }
     } else {
-        // TODO: improve db query to not return uneeded fields
-        let policy_o = sqlx::query_scalar!(
-            "SELECT policy from app WHERE path = $1 AND workspace_id = $2",
-            path,
-            w_id
-        )
-        .fetch_optional(db)
-        .await?;
-
+        let policy_o: Option<String> =
+            sqlx::query_scalar("SELECT policy::text FROM app WHERE path = $1 AND workspace_id = $2")
+                .bind(path)
+                .bind(w_id)
+                .fetch_optional(db)
+                .await?;
+        policy_text = policy_o.clone().unwrap_or_default();
         policy_o
-            .map(|p| serde_json::from_value::<Policy>(p).map_err(to_anyhow))
+            .map(|p| serde_json::from_str::<Policy>(&p).map_err(to_anyhow))
             .transpose()?
             .unwrap_or_else(|| Policy {
                 stated_execution_mode: Some(ExecutionMode::Viewer),
@@ -8437,7 +8443,7 @@ async fn get_on_behalf_authed_from_app(
     let opt_authed = guest_caller_for_mode(opt_authed.clone(), policy.execution_mode(), path)?;
     if !is_preview_policy && !is_signed {
         require_member_app_read_for_files(db, &policy, &opt_authed, path, w_id).await?;
-        require_viewer_runs_approved(db, w_id, path, &opt_authed, &policy).await?;
+        require_viewer_runs_approved(db, w_id, path, &opt_authed, &policy, &policy_text).await?;
     }
     let (username, permissioned_as, email) =
         get_on_behalf_details_from_policy_and_authed(&policy, &opt_authed, &w_id, &db).await?;

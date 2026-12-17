@@ -27,7 +27,7 @@ pub(crate) const APP_KIND: &str = "app";
 ///
 /// A viewer with no account in the workspace is not asked either: they hold an external JWT whose
 /// issuer chose what to embed (as `viewer_gets_unsandboxed_render` takes it), or are a superadmin.
-/// Neither has a sign-in session there to approve with.
+/// An external JWT carrying a member's email is that member, and is asked.
 pub(crate) async fn needs_approval(
     db: &DB,
     w_id: &str,
