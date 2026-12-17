@@ -53,6 +53,7 @@ use windmill_common::{
         EXPOSE_DEBUG_METRICS_SETTING, EXPOSE_METRICS_SETTING, EXTRA_PIP_INDEX_URL_SETTING,
         FORK_WORKSPACE_TAG_APPEND_FORK_SUFFIX_SETTING, HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING,
         HTTP_ROUTE_WORKSPACED_ROUTE_SETTING, HUB_API_SECRET_SETTING, HUB_BASE_URL_SETTING,
+        STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING,
         INDEXER_SETTING, INSTANCE_EVENTS_WEBHOOK_SETTING, INSTANCE_PYTHON_VERSION_SETTING,
         JOB_DEFAULT_TIMEOUT_SECS_SETTING, JOB_ISOLATION_SETTING, JWT_SECRET_SETTING,
         KEEP_JOB_DIR_SETTING, LICENSE_KEY_SETTING, MAVEN_REPOS_SETTING, MAVEN_SETTINGS_XML_SETTING,
@@ -150,6 +151,7 @@ use crate::monitor::{
     reload_critical_alerts_on_token_expiry_setting, reload_critical_error_channels_setting,
     reload_extra_pip_index_url_setting, reload_http_route_default_allowed_origins_setting,
     reload_http_route_workspaced_route_setting, reload_hub_api_secret_setting,
+    reload_static_websites_on_instance_origin_setting,
     reload_hub_base_url_setting, reload_instance_events_webhook_setting,
     reload_job_default_timeout_setting, reload_job_isolation_setting, reload_jwt_secret_setting,
     reload_license_key, reload_npm_config_registry_setting, reload_npmrc_setting,
@@ -2163,6 +2165,11 @@ async fn process_notify_event(
                 APP_WORKSPACED_ROUTE_SETTING => {
                     if let Err(e) = reload_app_workspaced_route_setting(db).await {
                         tracing::error!(error = %e, "Could not reload app workspaced route setting");
+                    }
+                }
+                STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING => {
+                    if let Err(e) = reload_static_websites_on_instance_origin_setting(db).await {
+                        tracing::error!(error = %e, "Could not reload static websites on instance origin setting");
                     }
                 }
                 HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING => {
