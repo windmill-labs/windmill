@@ -413,6 +413,11 @@ fn recompute_policy(value: &mut Value) {
         if is_inline(&runnable) && runnable.get("viewer_data_access") == Some(&Value::Bool(true)) {
             entry.insert("viewer_data_access".into(), json!(true));
         }
+        if is_by_path(&runnable) && text_of(&runnable, "runType") == Some("script") {
+            if let Some(hash) = runnable.get("hash").filter(|h| h.is_string()) {
+                entry.insert("hash".into(), hash.clone());
+            }
+        }
         triggerables.insert(format!("{id}:{target}"), Value::Object(entry));
     }
     let policy = object_mut(value, "policy");
@@ -921,7 +926,7 @@ fn build_persisted_runnable(input: &Value, existing: Option<&Value>) -> Result<V
     };
     let mut out = existing.cloned().unwrap_or_default();
     let carried_as_viewer = out.shift_remove("viewer_data_access") == Some(Value::Bool(true));
-    for key in ["runType", "path", "inlineScript"] {
+    for key in ["runType", "path", "inlineScript", "hash"] {
         out.shift_remove(key);
     }
     out.insert("name".into(), json!(name));
@@ -975,6 +980,14 @@ fn build_persisted_runnable(input: &Value, existing: Option<&Value>) -> Result<V
     out.insert("path".into(), json!(path));
     out.insert("fields".into(), fields);
     out.insert("schema".into(), schema);
+    // A pinned version belongs to the script pointed at.
+    if let Some(hash) = existing
+        .filter(|_| same_target && kind == "script")
+        .and_then(|e| e.get("hash"))
+        .filter(|h| h.is_string())
+    {
+        out.insert("hash".into(), hash.clone());
+    }
     Ok(Value::Object(out))
 }
 
@@ -1323,7 +1336,7 @@ mod tests {
     #[test]
     fn runnable_kind_changes_drop_the_other_kinds_fields() {
         let existing = json!({
-            "name": "old", "type": "path", "runType": "script", "path": "u/a/s",
+            "name": "old", "type": "path", "runType": "script", "path": "u/a/s", "hash": "abc",
             "fields": { "x": { "type": "static", "value": 1 } }, "schema": { "k": 1 }
         });
         let same = build_persisted_runnable(
@@ -1333,6 +1346,13 @@ mod tests {
         .unwrap();
         assert_eq!(same["schema"], json!({ "k": 1 }));
         assert_eq!(same["fields"], existing["fields"]);
+        assert_eq!(same["hash"], "abc");
+        let mut app = json!({ "runnables": { "r": same } });
+        recompute_policy(&mut app);
+        assert_eq!(
+            app["policy"]["triggerables_v2"]["r:script/u/a/s"]["hash"],
+            "abc"
+        );
 
         let retargeted = build_persisted_runnable(
             &json!({ "name": "n", "type": "flow", "path": "u/a/s" }),
@@ -1340,6 +1360,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(retargeted["schema"], json!({}));
+        assert!(retargeted.get("hash").is_none());
 
         let agent = build_persisted_runnable(
             &json!({ "name": "n", "type": "agent", "path": "u/a/agent" }),

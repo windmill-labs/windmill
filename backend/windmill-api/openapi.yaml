@@ -18146,6 +18146,9 @@ paths:
                 #flow: flow/<path>
                 path:
                   type: string
+                hash:
+                  type: string
+                  description: "The version of a `script/<path>` runnable to run. Honored in preview only: a deployed app runs the version its policy pins."
                 version:
                   type: integer
                 args: {}

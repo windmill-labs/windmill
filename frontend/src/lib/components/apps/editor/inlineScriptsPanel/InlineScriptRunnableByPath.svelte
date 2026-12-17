@@ -26,7 +26,17 @@
 	import AppRunButton from './AppRunButton.svelte'
 	import { getScriptByPath } from '$lib/scripts'
 	import { autoPlacement } from '@floating-ui/core'
-	import { ExternalLink, Eye, GitFork, Pen, RefreshCw, Trash } from 'lucide-svelte'
+	import {
+		ArrowUpCircle,
+		ExternalLink,
+		Eye,
+		GitFork,
+		Lock,
+		Pen,
+		RefreshCw,
+		Trash,
+		Unlock
+	} from 'lucide-svelte'
 	import { get } from 'svelte/store'
 	import RunButton from '$lib/components/RunButton.svelte'
 	import Popover from '$lib/components/meltComponents/Popover.svelte'
@@ -86,10 +96,34 @@
 
 	const dispatch = createEventDispatcher()
 
+	// Raw apps only: a low-code app's policy has no place for the pin.
+	let pinnable = $derived(
+		rawApps && runnable.runType == 'script' && !runnable.path.startsWith('hub/')
+	)
+	let latestHash: string | undefined = $state(undefined)
+
+	function setHash(hash: string | undefined) {
+		if (hash) {
+			runnable.hash = hash
+		} else {
+			delete runnable.hash
+		}
+		refreshKey++
+		lastRunnable = undefined
+		refresh(runnable)
+	}
+
 	async function refreshScript(runnable: RunnableByPath) {
 		hubFlowPreview = undefined
 		try {
-			const loaded = await getScriptByPath(runnable.path)
+			const latest = await getScriptByPath(runnable.path)
+			latestHash = latest.hash
+			const loaded = runnable.hash
+				? await ScriptService.getScriptByHash({
+						workspace: $operatingWorkspace!,
+						hash: runnable.hash
+					})
+				: latest
 			const schema = loaded.schema ?? emptySchema()
 			if (!deepEqual(runnable.schema, schema)) {
 				runnable.schema = schema
@@ -195,7 +229,12 @@
 	}
 
 	async function fork(path: string) {
-		let { content, language, schema } = await getScriptByPath(path)
+		let { content, language, schema } = runnable.hash
+			? await ScriptService.getScriptByHash({
+					workspace: $operatingWorkspace!,
+					hash: runnable.hash
+				})
+			: await getScriptByPath(path)
 		if (!schema || typeof schema == 'string' || Object.keys(schema).length == 0) {
 			schema = emptySchema()
 			await inferArgs(language, content, schema)
@@ -259,6 +298,7 @@
 	}
 	$effect(() => {
 		runnable.path
+		runnable.hash
 		untrack(() => {
 			refresh(runnable)
 		})
@@ -418,6 +458,8 @@
 				size="xs"
 				variant="default"
 				startIcon={{ icon: Pen }}
+				disabled={runnable.hash != undefined}
+				title={runnable.hash != undefined ? 'Unlock the version to edit' : undefined}
 				on:click={() => {
 					openScriptEditor(runnable.path)
 				}}
@@ -497,8 +539,48 @@
 					{/if}
 				</div>
 			{:else if runnable.runType == 'script' || runnable.runType == 'hubscript'}
+				{#if pinnable}
+					<div class="flex flex-wrap items-center gap-x-2 gap-y-1 mb-2 text-xs text-secondary">
+						{#if runnable.hash}
+							<Lock size={12} />
+							<span>Locked to version {runnable.hash}</span>
+							<Button
+								unifiedSize="xs"
+								variant="subtle"
+								startIcon={{ icon: Unlock }}
+								title="Always run the latest version deployed at that path"
+								onClick={() => setHash(undefined)}
+							>
+								Unlock
+							</Button>
+							{#if latestHash && latestHash !== runnable.hash}
+								<Button
+									unifiedSize="xs"
+									variant="subtle"
+									startIcon={{ icon: ArrowUpCircle }}
+									title="Lock to the latest version deployed at that path"
+									onClick={() => setHash(latestHash)}
+								>
+									Update to latest
+								</Button>
+							{/if}
+						{:else}
+							<span>Runs the latest version deployed at that path</span>
+							<Button
+								unifiedSize="xs"
+								variant="subtle"
+								startIcon={{ icon: Lock }}
+								disabled={!latestHash}
+								title="Always run this version, even after the script is redeployed"
+								onClick={() => setHash(latestHash)}
+							>
+								Lock this version
+							</Button>
+						{/if}
+					</div>
+				{/if}
 				<div class="border">
-					<FlowModuleScript path={runnable.path} />
+					<FlowModuleScript path={runnable.path} hash={runnable.hash} />
 				</div>
 			{:else if runnable.runType == 'flow'}
 				{#if isHubFlowPath(runnable.path)}
