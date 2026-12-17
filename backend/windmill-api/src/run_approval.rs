@@ -114,11 +114,14 @@ pub(crate) async fn approved_version(
     )
 }
 
-/// Only a sign-in session records an approval. Code running as the viewer holds a job token, an
-/// app's embed or SDK token, or any token one of those mints through `users/tokens/create`, none
-/// of which is a session; a session comes only from signing in, and renews only from one.
-pub(crate) fn require_interactive(authed: &ApiAuthed) -> Result<()> {
-    if !authed.is_session_token || authed.job_id.is_some() {
+/// Only a sign-in session, or the external JWT a page was opened with (`token`, the request's own
+/// credential), records an approval. Code running as the viewer holds a job token, an app's embed
+/// or SDK token, or any token one of those mints through `users/tokens/create`: none is a session,
+/// a session comes only from signing in and renews only from one, and an external JWT only from
+/// its issuer.
+pub(crate) fn require_interactive(authed: &ApiAuthed, token: Option<&str>) -> Result<()> {
+    let ext_jwt = token.is_some_and(|t| t.starts_with("jwt_ext_"));
+    if !(authed.is_session_token || ext_jwt) || authed.job_id.is_some() {
         return Err(Error::PermissionDenied(
             "Approve this from Windmill while signed in: an API token cannot approve code to run \
              as you"

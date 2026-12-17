@@ -41,9 +41,10 @@ app, are not asked. A Viewer-mode run also needs a role that can run (`check_rol
   version, who deployed it, the runnables (paths, or inline code), the SDK scopes, and what changed
   since the version they approved last.
 - `POST` the same route with the `version` and `settings_digest` read records it. A version, a
-  policy or a named runnable changed since is refused with 409. Only a sign-in session records
-  one: code running as the viewer holds a job, embed or SDK token, or a token one of those minted,
-  and none of those is a session.
+  policy or a named runnable changed since is refused with 409. Only a sign-in session, or the
+  external JWT the page was opened with, records one (`require_interactive`): code running as the
+  viewer holds a job, embed or SDK token, or a token one of those minted, and none of those is
+  either.
 
 ## Pinning
 

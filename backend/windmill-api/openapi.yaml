@@ -17501,7 +17501,7 @@ paths:
       description: >
         Refused with 409 when another version, other settings or another
         version of a runnable it names is live than the ones read, and to
-        anything but a sign-in session.
+        anything but a sign-in session or an external JWT.
       operationId: approveAppRun
       tags:
         - app

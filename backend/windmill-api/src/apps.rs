@@ -2038,12 +2038,6 @@ async fn guest_derived_token_constraints(
     )))
 }
 
-/// Shared tail of the three embed-token endpoints: which credential the viewer
-/// gets. Sandboxed low-code gets the embed token; a sandboxed raw app declaring
-/// `frontend_sdk_scopes` gets the SDK token once `sdk_consent` is set — the
-/// viewer's answer, not a boundary; the boundary is the scope set.
-///
-/// The CALLER MUST verify that `opt_authed` may view `app_path`.
 async fn can_read_app(db: &DB, authed: &ApiAuthed, w_id: &str, path: &str) -> Result<bool> {
     let mut tx = UserDB::new(db.clone()).begin(authed).await?;
     let readable: bool = sqlx::query_scalar(
@@ -2057,6 +2051,12 @@ async fn can_read_app(db: &DB, authed: &ApiAuthed, w_id: &str, path: &str) -> Re
     Ok(readable)
 }
 
+/// Shared tail of the three embed-token endpoints: which credential the viewer
+/// gets. Sandboxed low-code gets the embed token; a sandboxed raw app declaring
+/// `frontend_sdk_scopes` gets the SDK token once `sdk_consent` is set — the
+/// viewer's answer, not a boundary; the boundary is the scope set.
+///
+/// The CALLER MUST verify that `opt_authed` may view `app_path`.
 pub async fn build_embed_token_response(
     db: &DB,
     w_id: &str,
@@ -2647,6 +2647,7 @@ struct ApproveAppRun {
 
 async fn approve_app_run(
     authed: ApiAuthed,
+    OptTokened { token }: OptTokened,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
     Path((w_id, path)): Path<(String, StripPath)>,
@@ -2654,7 +2655,7 @@ async fn approve_app_run(
 ) -> Result<StatusCode> {
     let path = path.to_path();
     check_scopes(&authed, || format!("apps:read:{}", path))?;
-    crate::run_approval::require_interactive(&authed)?;
+    crate::run_approval::require_interactive(&authed, token.as_deref())?;
     let app = readable_app_version(&authed, &user_db, &w_id, path).await?;
     let review = review_app(&db, &w_id, path, &authed, &app.policy, &app.deployed).await?;
     if req.version != app.deployed.id
@@ -6026,8 +6027,8 @@ fn pin_key(is_flow: bool, path: &str) -> String {
 }
 
 /// What an agent's pin covers: its resource value, which says what it runs.
-fn agent_pin(value: &str) -> i64 {
-    settings_digest(value)
+pub(crate) fn agent_pin(value: &serde_json::Value) -> i64 {
+    settings_digest(&value.to_string())
 }
 
 /// The version deployed now of each runnable in `keys`, as a run resolves it.
@@ -6078,14 +6079,15 @@ async fn current_pins(
     }
     let agents = paths("agent/");
     if !agents.is_empty() {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT path, value::text FROM resource WHERE workspace_id = $1 AND path = ANY($2)",
+        let rows: Vec<(String, sqlx::types::Json<serde_json::Value>)> = sqlx::query_as(
+            "SELECT path, value FROM resource
+                WHERE workspace_id = $1 AND path = ANY($2) AND resource_type = 'ai_agent'",
         )
         .bind(w_id)
         .bind(&agents)
         .fetch_all(db)
         .await?;
-        for (path, value) in rows {
+        for (path, sqlx::types::Json(value)) in rows {
             pins.insert(
                 format!("agent/{path}"),
                 RunnablePin { version: agent_pin(&value), deployer: None },
@@ -7133,39 +7135,6 @@ async fn execute_component(
                         }
                     }
                 }
-                // An agent the app names runs as the viewer as it was when they approved it.
-                if let (false, false, ExecutionMode::Viewer, Some(authed)) = (
-                    is_preview,
-                    caller_named_path,
-                    policy.execution_mode(),
-                    opt_authed.as_ref(),
-                ) {
-                    let value: Option<String> = sqlx::query_scalar(
-                        "SELECT value::text FROM resource WHERE workspace_id = $1 AND path = $2",
-                    )
-                    .bind(&w_id)
-                    .bind(agent)
-                    .fetch_optional(&db)
-                    .await?;
-                    let approved = match value {
-                        Some(value) => {
-                            named_runnable_run_approved(
-                                &db,
-                                &w_id,
-                                path,
-                                authed,
-                                &format!("agent/{}", agent.strip_prefix('/').unwrap_or(agent)),
-                                agent_pin(&value),
-                            )
-                            .await?
-                        }
-                        // Not there: `agent_turn` answers that.
-                        None => true,
-                    };
-                    if !approved {
-                        return Err(run_approval_required(path));
-                    }
-                }
                 // Read as the identity the app runs as: reading the agent is what allows running
                 // it. The app's identity is also the run's, never the agent's own on-behalf-of.
                 let run_as = windmill_api_auth::fetch_api_authed_from_permissioned_as(
@@ -7184,6 +7153,21 @@ async fn execute_component(
                     memory_id.is_some(),
                 )
                 .await?;
+                // An agent the app names runs as the viewer as it was when they approved it:
+                // checked on the configuration this turn was built from.
+                if let (false, false, ExecutionMode::Viewer, Some(authed)) = (
+                    is_preview,
+                    caller_named_path,
+                    policy.execution_mode(),
+                    opt_authed.as_ref(),
+                ) {
+                    let key = format!("agent/{}", agent.strip_prefix('/').unwrap_or(agent));
+                    if !named_runnable_run_approved(&db, &w_id, path, authed, &key, turn.value_digest)
+                        .await?
+                    {
+                        return Err(run_approval_required(path));
+                    }
+                }
                 agent_run_path = Some(turn.run_path.clone());
                 (
                     JobPayload::RawFlow {

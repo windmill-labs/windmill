@@ -12,8 +12,9 @@ So a viewer approves each deployed version before its dynamic select functions r
   version, its author, and the code that would run. Anyone who may run the runnable reads it,
   operators included: approving runs that code as them.
 - `POST` the same route with the version read records the approval. A version deployed since is
-  refused with 409, so what was approved is what was read. Only a sign-in session records one:
-  code running as the viewer holds a job token, or a token it minted, and neither is a session.
+  refused with 409, so what was approved is what was read. Only a sign-in session, or the
+  external JWT a page was opened with, records one: code running as the viewer holds a job token,
+  or a token it minted, and neither is either.
 - `run/dynamic_select` on a deployed runnable answers 428 until then.
 
 ## Who is exempt
@@ -26,8 +27,8 @@ One function decides it for dynamic selects and for Viewer-mode apps
 - for a dynamic select, its helper is a Hub script (an app is approved as a whole, so this does
   not arise for one).
 - the viewer has no account in the workspace: they hold an external JWT, whose issuer chose what
-  to embed (the render prompts skip them for the same reason), or are a superadmin. Neither has a
-  sign-in session there to approve with.
+  to embed (the render prompts skip them for the same reason), or are a superadmin. An external
+  JWT carrying a member's email is that member, asked as they are and approving with that JWT.
 
 Both deployer tests are made on the account, not on the username stamped on the version: the
 deployer is the enabled user of the workspace who held that username when the version was created

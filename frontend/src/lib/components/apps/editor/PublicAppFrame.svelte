@@ -580,7 +580,17 @@
 				status = 'sdkPrompt'
 				return false
 			}
+			if (resp.run_approval) {
+				// Deployed again since the prompt: the new version is approved first.
+				runApproval = resp.run_approval
+				runApprovalCoversTrust = false
+				sdkToken = undefined
+				status = 'runApproval'
+				return false
+			}
 			sdkToken = resp.token ?? undefined
+			// The version the token was minted for: the page renders that one only.
+			trustVersion = resp.trust_version ?? trustVersion
 		} catch (e: any) {
 			if (e?.status === 401) {
 				status = 'noPermission'

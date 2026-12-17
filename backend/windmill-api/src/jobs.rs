@@ -12163,6 +12163,7 @@ struct ApproveDynamicSelect {
 
 async fn approve_dynamic_select(
     authed: ApiAuthed,
+    OptTokened { token }: OptTokened,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
     Path(w_id): Path<String>,
@@ -12170,7 +12171,7 @@ async fn approve_dynamic_select(
 ) -> error::Result<StatusCode> {
     check_role_can_run(&db, &w_id, &authed).await?;
     check_runnable_scope(&authed, &req.path, &req.runnable_kind)?;
-    crate::run_approval::require_interactive(&authed)?;
+    crate::run_approval::require_interactive(&authed, token.as_deref())?;
     let helper =
         deployed_helper(&authed, &db, &user_db, &w_id, &req.path, &req.runnable_kind, false)
             .await?;
