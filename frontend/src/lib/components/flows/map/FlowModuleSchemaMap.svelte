@@ -266,13 +266,8 @@
 
 	let graph: FlowGraphV2 | undefined = $state(undefined)
 	let noteMode = $state(false)
-	let diffManager = $derived(getDiffManager())
 	export function isNodeVisible(nodeId: string): boolean {
 		return graph?.isNodeVisible(nodeId) ?? false
-	}
-
-	export function getDiffManager() {
-		return graph?.getDiffManager()
 	}
 
 	export function enableNotes(): void {
@@ -508,7 +503,6 @@
 			{sessionOpen}
 			{noteMode}
 			{toggleNoteMode}
-			{diffManager}
 		/>
 	</div>
 
@@ -535,7 +529,6 @@
 			groups={flowStore.val.value.groups}
 			preprocessorModule={flowStore.val.value?.preprocessor_module}
 			failureModule={flowStore.val.value?.failure_module}
-			currentInputSchema={flowStore.val.schema}
 			{selectionManager}
 			workspace={opWs}
 			editMode

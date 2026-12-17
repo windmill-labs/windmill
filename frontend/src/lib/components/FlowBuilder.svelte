@@ -1083,7 +1083,6 @@
 
 	setContext<FlowEditorContext>('FlowEditorContext', {
 		selectionManager,
-		currentEditor: writable(undefined),
 		previewArgs: previewArgsStore,
 		scriptEditorDrawer,
 		workspaceScriptSettingsDrawer,
