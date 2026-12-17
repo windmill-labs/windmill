@@ -45,6 +45,8 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
         { "id": "a", "value": script_step },
         { "id": "l", "value": { "type": "forloopflow", "iterator": { "type": "javascript", "expr": "[1]" },
             "skip_failures": false, "modules": [{ "id": "b", "value": script_step }] } },
+        // Its preprocessor runs only as a script step, so the deployed script stays.
+        { "id": "p", "value": script_step, "apply_preprocessor": true },
     ]});
     let preview = |use_drafts: bool| {
         let (flow, db) = (&flow, &db);
@@ -83,6 +85,7 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
         );
         assert!(s["content"].as_str().unwrap().contains("mine"), "{s}");
     }
+    assert_eq!(raw_flow["modules"][2]["value"]["type"], "script");
 
     let raw_flow = preview(false).await;
     assert_eq!(raw_flow["modules"][0]["value"]["type"], "script");

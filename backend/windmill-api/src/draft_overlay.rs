@@ -10,7 +10,7 @@
 //! steps or app runnables name. Only a preview that asks (`use_drafts`) gets it, and only drafts
 //! the caller could read through `/drafts/get_own` ever stand in.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -46,35 +46,27 @@ pub(crate) struct DraftOverlay<'a> {
     db: &'a DB,
     user_db: &'a UserDB,
     w_id: &'a str,
-    own: HashMap<String, Value>,
     /// Script paths whose draft the run uses.
     pub used: BTreeSet<String>,
 }
 
 impl<'a> DraftOverlay<'a> {
-    pub async fn load(
-        authed: &'a ApiAuthed,
-        db: &'a DB,
-        user_db: &'a UserDB,
-        w_id: &'a str,
-    ) -> Result<Self> {
-        let own = sqlx::query!(
-            r#"SELECT path, value as "value!: sqlx::types::Json<Value>"
-               FROM draft WHERE workspace_id = $1 AND email = $2 AND typ = 'script'"#,
-            w_id,
-            &authed.email,
-        )
-        .fetch_all(db)
-        .await?
-        .into_iter()
-        .map(|r| (r.path, r.value.0))
-        .collect();
-        Ok(Self { authed, db, user_db, w_id, own, used: BTreeSet::new() })
+    pub fn new(authed: &'a ApiAuthed, db: &'a DB, user_db: &'a UserDB, w_id: &'a str) -> Self {
+        Self { authed, db, user_db, w_id, used: BTreeSet::new() }
     }
 
     /// The caller's draft of the script at `path` as the inline code to run in its place.
     pub async fn script_code(&mut self, path: &str) -> Result<Option<RawCode>> {
-        let Some(value) = self.own.get(path) else {
+        let Some(value) = sqlx::query_scalar!(
+            r#"SELECT value as "value!: sqlx::types::Json<Value>" FROM draft
+               WHERE workspace_id = $1 AND email = $2 AND typ = 'script' AND path = $3"#,
+            self.w_id,
+            &self.authed.email,
+            path,
+        )
+        .fetch_optional(self.db)
+        .await?
+        else {
             return Ok(None);
         };
         if check_scopes(self.authed, || format!("drafts:read:{path}")).is_err()
@@ -91,7 +83,7 @@ impl<'a> DraftOverlay<'a> {
         {
             return Ok(None);
         }
-        let Ok(d) = serde_json::from_value::<ScriptDraft>(value.clone()) else {
+        let Ok(d) = serde_json::from_value::<ScriptDraft>(value.0) else {
             return Ok(None);
         };
         // An inline step carries neither a codebase bundle nor a multi-file script's extra files.
@@ -189,7 +181,10 @@ fn collect_steps(node: &Value, ptr: String, out: &mut Vec<String>) {
                 return;
             };
             let vptr = format!("{ptr}/value");
-            out.push(vptr.clone());
+            // Only a script step runs the script's preprocessor; an inline one would skip it.
+            if module.get("apply_preprocessor") != Some(&Value::Bool(true)) {
+                out.push(vptr.clone());
+            }
             for key in ["modules", "default", "tools"] {
                 collect_steps(&value[key], format!("{vptr}/{key}"), out);
             }

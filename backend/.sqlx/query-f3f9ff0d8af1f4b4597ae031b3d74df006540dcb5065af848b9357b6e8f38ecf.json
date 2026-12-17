@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT value as \"value!: sqlx::types::Json<Value>\" FROM draft\n               WHERE workspace_id = $1 AND email = $2 AND typ = 'script' AND path = $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "value!: sqlx::types::Json<Value>",
+        "type_info": "Json"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f3f9ff0d8af1f4b4597ae031b3d74df006540dcb5065af848b9357b6e8f38ecf"
+}

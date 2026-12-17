@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use windmill_api_flows::flows::validate_operator_flow;
 use windmill_audit::{audit_oss::audit_log, ActionKind};
 use windmill_common::roles::AuthorLevel;
+use windmill_common::workspaces::BuilderKind;
 use windmill_common::{
     db::UserDB,
     error::{Error, Result},
@@ -66,13 +67,18 @@ async fn linked_drafts(
     Path(w_id): Path<String>,
     Json(req): Json<LinkedDraftsRequest>,
 ) -> Result<Json<Vec<String>>> {
-    let mut overlay =
-        crate::draft_overlay::DraftOverlay::load(&authed, &db, &user_db, &w_id).await?;
-    if let Some(mut flow) = req.flow {
+    let mut overlay = crate::draft_overlay::DraftOverlay::new(&authed, &db, &user_db, &w_id);
+    // The same role gates as the previews that run them: a flow preview overlays only for a
+    // full flow builder, an app preview only for a role that may code.
+    let caps = windmill_common::roles::caller_capabilities(&db, &w_id, &authed).await?;
+    if let Some(mut flow) = req
+        .flow
+        .filter(|_| caps.level(BuilderKind::Flows) == AuthorLevel::Full)
+    {
         overlay.overlay_flow(&mut flow.value).await?;
     }
-    for path in req.scripts {
-        overlay.script_code(&path).await?;
+    for path in req.scripts.iter().filter(|_| caps.code) {
+        overlay.script_code(path).await?;
     }
     Ok(Json(overlay.used.into_iter().collect()))
 }

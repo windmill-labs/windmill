@@ -11704,8 +11704,7 @@ pub(crate) async fn push_preview_flow_job(
     // Before the checks below, which must see the inline steps drafts become. A builder who
     // composes without code has no script drafts to run, and its check refuses inline code.
     if raw_flow.use_drafts && flows_level != AuthorLevel::Compose {
-        crate::draft_overlay::DraftOverlay::load(&authed, &db, &user_db, &w_id)
-            .await?
+        crate::draft_overlay::DraftOverlay::new(&authed, &db, &user_db, &w_id)
             .overlay_flow(&mut raw_flow.value)
             .await?;
     }

@@ -5656,8 +5656,7 @@ async fn execute_component(
                 .as_ref()
                 .filter(|r| !r.is_flow() && r.hub_id().is_none() && !r.path().starts_with("hub/"))
             {
-                draft_code = crate::draft_overlay::DraftOverlay::load(authed, &db, &user_db, &w_id)
-                    .await?
+                draft_code = crate::draft_overlay::DraftOverlay::new(authed, &db, &user_db, &w_id)
                     .script_code(r.path())
                     .await?;
             }
