@@ -33,6 +33,10 @@ const ID_LIST_KEYS = [
 	'onChange',
 	'onSelect',
 	'onToggle',
+	'onFileChange',
+	'onTabChange',
+	'onNext',
+	'onPrevious',
 	'recomputeIds',
 	'onOpenRecomputeIds',
 	'onCloseRecomputeIds'
@@ -94,6 +98,14 @@ function startsRegex(code: string, i: number): boolean {
 	let j = i - 1
 	while (j >= 0 && /\s/.test(code[j])) j--
 	if (j < 0 || '(,=:[!&|?{};+-*%<>~^'.includes(code[j])) return true
+	if (code[j] === ')') {
+		// `if (x) /re/` starts a regex; any other `(...) / y` divides.
+		for (let depth = 0; j >= 0; j--) {
+			if (code[j] === ')') depth++
+			else if (code[j] === '(' && --depth === 0) break
+		}
+		return /\b(if|while|for|with)\s*$/.test(code.slice(0, Math.max(j, 0)))
+	}
 	const word = /[\w$]+$/.exec(code.slice(0, j + 1))?.[0]
 	return !!word && REGEX_AFTER_WORD.has(word)
 }
@@ -122,7 +134,7 @@ function skipRegex(code: string, i: number): number {
  */
 export function renameIdInCode(code: string, from: string, to: string): string {
 	const id = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-	const reference = new RegExp(`(?<![\\w$])(?<![^.]\\.|^\\.)${id}(?=\\??\\.|\\[)`, 'g')
+	const reference = new RegExp(`(?<![\\w$])(?<!(?:^|[^.])\\.\\s*)${id}(?=\\s*(?:\\??\\.|\\[))`, 'g')
 	const helperCall = new RegExp(`(?<![\\w$.])(?:${ID_HELPERS.join('|')})\\(\\s*$`)
 
 	let out = ''
@@ -286,11 +298,22 @@ function rewriteReferences(app: App, renames: [string, string][], apply: boolean
 				if (to) c.componentId = to
 			}
 		}
-		if (apply) {
-			for (const key of ['refreshOn', 'suggestedRefreshOn']) {
-				if (Array.isArray(node[key])) {
-					node[key] = node[key].map((x: any) => (map.has(x?.id) ? { ...x, id: map.get(x.id) } : x))
+		for (const key of ['refreshOn', 'suggestedRefreshOn']) {
+			if (!Array.isArray(node[key])) continue
+			for (const x of node[key]) {
+				const to = map.get(x?.id)
+				// Suggestions only feed the editor's hint list, so they follow without being listed.
+				if (to && key === 'refreshOn') {
+					changes.push({
+						componentId: owner,
+						where: 'refreshOn',
+						before: `${x.id}.${x.key}`,
+						after: `${to}.${x.key}`
+					})
 				}
+			}
+			if (apply) {
+				node[key] = node[key].map((x: any) => (map.has(x?.id) ? { ...x, id: map.get(x.id) } : x))
 			}
 		}
 		for (const key of ID_LIST_KEYS) {

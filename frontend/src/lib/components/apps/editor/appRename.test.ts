@@ -68,10 +68,12 @@ describe('app component rename', () => {
 	it('keeps strings, comments and regex literals as written', () => {
 		const code =
 			"a.x.replaceAll('a.', '') + fetch(\"https://a.b.com\") // a.x\n" +
-			'/* a.x */ a.x.match(/a.b/) + `a.x ${a.y + `${a.z}`}` + setValue(`a`) + 6 / a.x / 2'
+			'/* a.x */ a.x.match(/a.b/) + `a.x ${a.y + `${a.z}`}` + setValue(`a`) + 6 / a.x / 2\n' +
+			'data. a.x; if (f) /a.b/.test(t); (b) / a\n  .x'
 		expect(renameIdInCode(code, 'a', 'n')).toBe(
 			"n.x.replaceAll('a.', '') + fetch(\"https://a.b.com\") // a.x\n" +
-				'/* a.x */ n.x.match(/a.b/) + `a.x ${n.y + `${n.z}`}` + setValue(`n`) + 6 / n.x / 2'
+				'/* a.x */ n.x.match(/a.b/) + `a.x ${n.y + `${n.z}`}` + setValue(`n`) + 6 / n.x / 2\n' +
+				'data. a.x; if (f) /a.b/.test(t); (b) / n\n  .x'
 		)
 	})
 
@@ -120,7 +122,8 @@ describe('app component rename', () => {
 			'c onChange: n',
 			'c label: data.a.x + n?.result',
 			'c x: n.result',
-			"c Frontend script: setValue('n', n.result)"
+			"c Frontend script: setValue('n', n.result)",
+			'c refreshOn: n.result'
 		])
 
 		renameAppComponent(app, 'a', 'n')
