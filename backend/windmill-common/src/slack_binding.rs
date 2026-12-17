@@ -200,9 +200,10 @@ pub async fn connection_for(
 
 /// Whether another workspace already holds the command script of the Slack app `w_id` is
 /// connected through: one per app in a team, as each app has its own command. The same app may be
-/// both the instance's and a workspace's own, so apps Slack named compare across kinds, and two
-/// `own` connections without one compare by client id. An `unconfirmed` connection neither holds
-/// nor is refused a slot.
+/// both the instance's and a workspace's own, so apps Slack named compare across kinds; an `own`
+/// connection without one may be any app, so it shares a slot with every `instance` connection of
+/// the team, and with an `own` one of the same client id. An `unconfirmed` connection neither
+/// holds nor is refused a slot.
 pub async fn command_script_taken(conn: &mut sqlx::PgConnection, w_id: &str) -> Result<bool> {
     Ok(sqlx::query_scalar!(
         "SELECT EXISTS (SELECT 1
@@ -215,7 +216,9 @@ pub async fn command_script_taken(conn: &mut sqlx::PgConnection, w_id: &str) -> 
              AND me.slack_connection_kind IN ('instance', 'own')
              AND (o.slack_app_id = me.slack_app_id
                  OR (o.slack_connection_kind = 'own' AND me.slack_connection_kind = 'own'
-                     AND o.slack_oauth_client_id = me.slack_oauth_client_id)))",
+                     AND o.slack_oauth_client_id = me.slack_oauth_client_id)
+                 OR (o.slack_connection_kind <> me.slack_connection_kind
+                     AND (o.slack_app_id IS NULL OR me.slack_app_id IS NULL))))",
         w_id
     )
     .fetch_one(&mut *conn)
@@ -632,6 +635,7 @@ mod tests {
         // The same app, once the instance's and once w-old-own-app's own: one command between them.
         assert!(super::command_script_taken(&mut conn, "w-old-own-app").await?);
         assert!(!super::command_script_taken(&mut conn, "w-old").await?);
+        assert!(super::command_script_taken(&mut conn, "w-old-own").await?);
 
         assert!(super::remove_own_app_connection(&mut conn, "w-own").await?);
         assert!(!super::remove_own_app_connection(&mut conn, "w-old").await?);

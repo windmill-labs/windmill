@@ -1894,6 +1894,10 @@ async fn set_slack_oauth_config(
         }
     }
 
+    // Confirmed once the workspace has its own app, a connection still waiting for Slack to name
+    // its app would count as made with that app: confirm it first, as made with the instance's.
+    windmill_common::slack_binding::confirm_connection(&db, &w_id).await?;
+
     let mut tx = db.begin().await?;
 
     // Another client id is another Slack app: the connection made with the previous one goes.
