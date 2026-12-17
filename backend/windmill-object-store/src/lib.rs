@@ -475,25 +475,29 @@ pub fn render_endpoint(
     path_style: Option<bool>,
     bucket: String,
 ) -> String {
-    let url_with_prefix =
-        if raw_endpoint.starts_with("http://") || raw_endpoint.starts_with("https://") {
-            raw_endpoint.clone()
-        } else {
+    let raw_endpoint = raw_endpoint.trim().trim_end_matches('/');
+    let scheme_prefixed = raw_endpoint
+        .split_once("://")
+        .filter(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"));
+    let (url_with_prefix, authority) = match scheme_prefixed {
+        Some((scheme, rest)) => (format!("{}://{}", scheme.to_ascii_lowercase(), rest), rest),
+        None => {
             let scheme = if use_ssl { "https" } else { "http" };
-            format!(
-                "{}://{}",
-                scheme,
-                if path_style.unwrap_or(true) {
-                    raw_endpoint
-                } else {
-                    format!("{}.{}", bucket, raw_endpoint)
-                }
-            )
-        };
-    if port.is_some() {
-        format!("{}:{}", url_with_prefix, port.unwrap())
-    } else {
-        url_with_prefix
+            let host = if path_style.unwrap_or(true) {
+                raw_endpoint.to_string()
+            } else {
+                format!("{}.{}", bucket, raw_endpoint)
+            };
+            (format!("{}://{}", scheme, host), raw_endpoint)
+        }
+    };
+    // An endpoint that already names a port must not get it appended again
+    // (`host:9000:9000`); the part after `]` skips the colons of an IPv6 literal.
+    let host = authority.split('/').next().unwrap_or("");
+    let has_port = host.rsplit(']').next().unwrap_or("").contains(':');
+    match port {
+        Some(port) if !has_port => format!("{}:{}", url_with_prefix, port),
+        _ => url_with_prefix,
     }
 }
 
@@ -2240,6 +2244,15 @@ mod tests {
             "mybucket".to_string(),
         );
         assert_eq!(result, "https://custom.endpoint.com");
+    }
+
+    #[test]
+    fn test_render_endpoint_scheme_with_port_and_trailing_slash() {
+        let r = |ep: &str, port| render_endpoint(ep.to_string(), true, port, None, "b".into());
+        assert_eq!(r("http://minio:9000", Some(9000)), "http://minio:9000");
+        assert_eq!(r("http://minio/", Some(9000)), "http://minio:9000");
+        assert_eq!(r("HTTP://minio:9000/", None), "http://minio:9000");
+        assert_eq!(r("minio:9000", Some(9000)), "https://minio:9000");
     }
 
     // --- lfs_to_object_store_resource tests ---
