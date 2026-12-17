@@ -35,7 +35,6 @@
 		BotIcon,
 		ChevronDown,
 		ChevronLeft,
-		ChevronRight,
 		ChevronUp,
 		Loader2,
 		Plus,
@@ -559,6 +558,7 @@
 				return ''
 		}
 	})
+	const breadcrumb = $derived(folder ? `${title} › ${folder.label}` : title)
 
 	const placeholder = $derived.by(() => {
 		if (atRoot) {
@@ -686,21 +686,19 @@
 							input?.focus()
 						} else back()
 					}}
-					title={folder?.label ?? title}
+					title={breadcrumb}
 					aria-label={`Back from ${folder?.label ?? title}`}
 				>
-					<span class={folder ? 'shrink-0' : 'truncate'}>{title}</span>
-					{#if folder}
-						<ChevronRight size={12} class="shrink-0 text-secondary" />
-						<span class="truncate text-left font-normal" dir="rtl">{folder.label}</span>
-					{/if}
+					<span class="truncate text-left" dir={folder ? 'rtl' : 'ltr'}>
+						<span dir="ltr">{breadcrumb}</span>
+					</span>
 				</Button>
 			{:else}
 				<span class="truncate px-1 text-xs font-medium">{title}</span>
 			{/if}
 			{#if page.name === 'workspace' && (showFlows || showAgents || includeTriggers)}
 				<ToggleButtonGroup
-					class="shrink-0"
+					class="h-full shrink-0 [&_button]:h-full"
 					noWFull
 					selected={workspaceFilter}
 					onSelected={(value) => {
@@ -724,7 +722,7 @@
 				</ToggleButtonGroup>
 			{:else if showSourceTabs}
 				<ToggleButtonGroup
-					class="shrink-0"
+					class="h-full shrink-0 [&_button]:h-full"
 					noWFull
 					selected={source}
 					onSelected={(tab) => open({ name: page.name, tab }, '', false)}
