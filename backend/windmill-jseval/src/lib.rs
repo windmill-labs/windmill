@@ -312,16 +312,37 @@ enum Host {
 impl Host {
     async fn call(&self, kind: &str, arg: String) -> String {
         match self {
-            // `results` asks for several steps at once, a JSON list of their ids, answered with
-            // the list of their answers: from a helper process, where each call is a round trip
-            // to the parent, so that the parent fetches them together.
+            // `results` asks for several steps at once, a JSON list of their ids, so that a
+            // helper process, where each call is a round trip to the parent, has them fetched
+            // together. Each answer is `{"v": value}`, `{"e": error}`, or `{"r": 1}` past half
+            // the frame limit, which the expression then asks for alone, so that every result
+            // keeps the room it has when read alone.
             Host::Client { client, by_id } if kind == "results" => {
                 let ids: Vec<String> = serde_json::from_str(&arg).unwrap_or_default();
                 let answers = futures::future::join_all(
                     ids.iter().map(|id| host_answer(client, by_id.as_ref(), "result", id)),
                 )
                 .await;
-                serde_json::to_string(&answers).unwrap_or_else(|_| "[]".to_string())
+                let budget = windmill_parse_helper::limits().max_expression_bytes / 2;
+                let mut used = 0;
+                let mut out = String::from("[");
+                for (i, answer) in answers.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if let Some(e) = answer.strip_prefix(HOST_ERR_PREFIX) {
+                        out.push_str(&serde_json::json!({ "e": e }).to_string());
+                    } else if used > 0 && used + answer.len() > budget {
+                        out.push_str(r#"{"r":1}"#);
+                    } else {
+                        used += answer.len();
+                        out.push_str(r#"{"v":"#);
+                        out.push_str(answer);
+                        out.push('}');
+                    }
+                }
+                out.push(']');
+                out
             }
             Host::Client { client, by_id } => host_answer(client, by_id.as_ref(), kind, &arg).await,
             Host::Parent => windmill_parse_helper::host_call(kind, &arg),
@@ -1110,14 +1131,48 @@ fn setup_results_proxy<'js>(
                 return JSON.parse(result);
             }
 
-            async function __getResult(stepId) {
-                return __throwOrParse(await __fetchResult(stepId));
+            // Results read in the same turn are asked for in one call.
+            let __batch = null;
+            function __getResult(stepId) {
+                if (!__batch) {
+                    __batch = new Map();
+                    Promise.resolve().then(__flushResults);
+                }
+                let entry = __batch.get(stepId);
+                if (!entry) {
+                    entry = {};
+                    entry.p = new Promise((res, rej) => { entry.res = res; entry.rej = rej; });
+                    __batch.set(stepId, entry);
+                }
+                return entry.p;
             }
 
-            async function __getResults(stepIds) {
-                const answers = JSON.parse(await __fetchResults(JSON.stringify(stepIds.map(String))));
-                return stepIds.map((_, i) => {
-                    try { return { v: __throwOrParse(answers[i]) }; } catch (e) { return { e }; }
+            async function __flushResults() {
+                const batch = __batch;
+                __batch = null;
+                const ids = [...batch.keys()];
+                let answers;
+                try {
+                    answers = JSON.parse(await __fetchResults(JSON.stringify(ids.map(String))));
+                } catch (e) {
+                    for (const entry of batch.values()) entry.rej(e);
+                    return;
+                }
+                ids.forEach((id, i) => {
+                    const a = answers[i];
+                    const entry = batch.get(id);
+                    if (!a) {
+                        entry.rej(new Error(`Failed to fetch result for step '${id}'`));
+                    } else if ('e' in a) {
+                        entry.rej(new Error(a.e));
+                    } else if ('v' in a) {
+                        entry.res(a.v);
+                    } else {
+                        __fetchResult(String(id)).then(
+                            (r) => { try { entry.res(__throwOrParse(r)); } catch (e) { entry.rej(e); } },
+                            entry.rej,
+                        );
+                    }
                 });
             }
 
@@ -1158,18 +1213,10 @@ fn setup_results_proxy<'js>(
             for (const lit of literals) {
                 try { ids.add((0, eval)(lit)); } catch {}
             }
-            const fetched = typeof __getResults === 'function'
-                ? [...ids].filter((id) => id !== __previous_id || typeof previous_result === 'undefined')
-                : [];
-            await Promise.all([...ids].filter((id) => !fetched.includes(id)).map((id) =>
-                __resolveResult(id).then(
-                    (v) => __loaded.set(id, { v }),
-                    (e) => __loaded.set(id, { e }),
-                )));
-            if (fetched.length > 0) {
-                const got = await __getResults(fetched);
-                fetched.forEach((id, i) => __loaded.set(id, got[i]));
-            }
+            await Promise.all([...ids].map((id) => __resolveResult(id).then(
+                (v) => __loaded.set(id, { v }),
+                (e) => __loaded.set(id, { e }),
+            )));
         }
         const results = new Proxy({}, {
             get: function(target, name, receiver) {
