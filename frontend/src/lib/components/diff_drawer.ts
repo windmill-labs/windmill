@@ -1,4 +1,32 @@
-import type { Value } from '$lib/utils'
+import { diffLines } from 'diff'
+import type { Script } from '$lib/gen'
+import { scriptLangToEditorLang } from '$lib/scripts'
+import { cleanValueProperties, replaceFalseWithUndefined, type Value } from '$lib/utils'
+import { orderedYamlStringify } from '$lib/utils/orderedYaml'
+
+export function prepareDiff(data: Value, isFlow = false) {
+	const metadata = cleanValueProperties(replaceFalseWithUndefined(data))
+	if (isFlow) delete metadata.version_id
+	const content = metadata['content']
+	if (content !== undefined) metadata['content'] = 'check content diff'
+	return {
+		lang: data.language ? scriptLangToEditorLang(data.language as Script['language']) : undefined,
+		content,
+		metadata: orderedYamlStringify(metadata)
+	}
+}
+
+export function countDiffLines(before: string, after: string) {
+	const changes = diffLines(before, after, { timeout: 50 })
+	if (!changes) return undefined
+	let added = 0
+	let removed = 0
+	for (const change of changes) {
+		if (change.added) added += change.count
+		if (change.removed) removed += change.count
+	}
+	return { added, removed }
+}
 
 export type DiffVersionOption = {
 	/** Opaque to the drawer — a script hash, a flow version id, an app version id. */

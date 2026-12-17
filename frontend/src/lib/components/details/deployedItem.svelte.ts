@@ -3,12 +3,6 @@ import { sendUserToast } from '$lib/toast'
 import { resource } from 'runed'
 import { toggleWorkspaceErrorHandler } from './errorHandlerToggle'
 
-type DeployedItem = {
-	ws_error_handler_muted?: boolean
-	on_behalf_of?: string
-	on_behalf_of_email?: string
-}
-
 /** The deployed script or flow at `path`, read from its row: an editor's loaded item is the
  *  deployed one with its draft laid over it, so its mute flag and run-as user are the draft's,
  *  which can differ from what is deployed. `path` is undefined while nothing is deployed, and
@@ -16,19 +10,20 @@ type DeployedItem = {
 export function useDeployedItem(
 	kind: 'script' | 'flow',
 	workspaceGetter: () => string | undefined,
-	pathGetter: () => string | undefined
+	pathGetter: () => string | undefined,
+	versionGetter?: () => number | undefined
 ) {
 	const item = resource(
-		() => ({ workspace: workspaceGetter(), path: pathGetter() }),
-		async ({ workspace, path }): Promise<DeployedItem | undefined> => {
+		() => ({ workspace: workspaceGetter(), path: pathGetter(), version: versionGetter?.() }),
+		async ({ workspace, path }, _, { signal }) => {
 			if (!workspace || !path) return undefined
-			try {
-				return kind === 'flow'
-					? await FlowService.getFlowByPath({ workspace, path })
-					: await ScriptService.getScriptByPath({ workspace, path })
-			} catch {
-				return undefined
-			}
+			const request =
+				kind === 'flow'
+					? FlowService.getFlowByPath({ workspace, path })
+					: ScriptService.getScriptByPath({ workspace, path })
+			const deployed = await request.catch(() => undefined)
+			signal.throwIfAborted()
+			return deployed
 		}
 	)
 
