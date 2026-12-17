@@ -337,15 +337,16 @@ impl Host {
                 while let Some((c, answer)) = fetches.next().await {
                     let item = if let Some(e) = answer.strip_prefix(HOST_ERR_PREFIX) {
                         serde_json::json!({ "e": e }).to_string()
-                    } else if used > 0 && used + answer.len() > budget {
-                        break;
                     } else if c.0 == "variable" {
-                        used += answer.len();
                         serde_json::json!({ "s": answer }).to_string()
                     } else {
-                        used += answer.len();
                         format!(r#"{{"v":{answer}}}"#)
                     };
+                    // Counted as encoded: the frame escapes the batch once more, at most doubling it.
+                    if used > 0 && used + item.len() > budget {
+                        break;
+                    }
+                    used += item.len();
                     items.insert(c, item);
                 }
                 drop(fetches);
