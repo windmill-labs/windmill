@@ -959,9 +959,6 @@
 							$pathStore,
 							opWs
 						)
-						if (flowModule.value.type == 'rawscript') {
-							module.value.input_transforms = flowModule.value.input_transforms
-						}
 						flowModule = module
 						flowStateStore.val[module.id] = state
 					}}

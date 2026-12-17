@@ -284,32 +284,24 @@ export async function fork(
 	if (flowModule.value.type !== 'script') {
 		throw new Error('Can only fork a script module')
 	}
-	const forkedFlowModule = await createInlineScriptModuleFromPath(
-		flowModule.value.path ?? '',
-		flowModule.id,
-		workspace
-	)
-	const flowModuleState = await loadFlowModuleState(forkedFlowModule)
-	return [forkedFlowModule, flowModuleState]
-}
-
-async function createInlineScriptModuleFromPath(
-	path: string,
-	id: string,
-	workspace?: string
-): Promise<FlowModule & { value: RawScript }> {
-	const { content, language } = await getScriptByPath(path, workspace)
-
-	return {
-		id,
+	const { path, hash, input_transforms, is_trigger, tag_override } = flowModule.value
+	const { content, language } =
+		hash && !path.startsWith('hub/')
+			? await ScriptService.getScriptByHash({ workspace: workspace ?? get(workspaceStore)!, hash })
+			: await getScriptByPath(path, workspace)
+	const forked: FlowModule & { value: RawScript } = {
+		...flowModule,
 		value: {
 			type: 'rawscript',
 			language: language as RawScript['language'],
-			content: content,
+			content,
 			path,
-			input_transforms: {}
+			input_transforms,
+			is_trigger,
+			tag: tag_override
 		}
 	}
+	return [forked, await loadFlowModuleState(forked, workspace)]
 }
 
 export function emptyModule(flowState: FlowState, fullFlow: OpenFlow, flow?: boolean): FlowModule {
@@ -366,14 +358,12 @@ export async function createScriptFromInlineScript(
 	// Not pinned to the new version's hash: the hash covers the version history and the deployer,
 	// so the same script deployed to another workspace gets another hash, and a flow carrying the
 	// pin there (git sync, `wmill sync push`) fails with "script not found".
-	return pickScript(
-		availablePath,
-		flowModule.summary ?? '',
-		flowModule.id,
-		undefined,
-		undefined,
-		workspace
-	)
+	const { input_transforms, is_trigger, tag } = flowModule.value
+	const saved: FlowModule & { value: PathScript } = {
+		...flowModule,
+		value: { type: 'script', path: availablePath, input_transforms, is_trigger, tag_override: tag }
+	}
+	return [saved, await loadFlowModuleState(saved, workspace)]
 }
 
 export function deleteFlowStateById(id: string, flowStateStore: StateStore<FlowState>) {
