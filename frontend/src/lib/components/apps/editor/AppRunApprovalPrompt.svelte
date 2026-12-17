@@ -135,7 +135,11 @@
 								<div class="flex items-center gap-2">
 									<span class="text-tertiary w-16 shrink-0">{runnable.kind}</span>
 									{#if runnable.path}
-										{@const href = runnableHref(runnable.kind, runnable.path)}
+										<!-- A script locked to a version is named `<path>@<hash>`: link that version. -->
+										{@const href = runnableHref(
+											runnable.kind,
+											runnable.name.split('@')[1] ?? runnable.path
+										)}
 										{#if href}
 											<a
 												{href}
@@ -143,11 +147,11 @@
 												rel="noopener noreferrer"
 												class="inline-flex items-center gap-1 text-primary underline"
 											>
-												{runnable.path}
+												{runnable.name}
 												<ExternalLink size={12} />
 											</a>
 										{:else}
-											<span class="text-primary">{runnable.path}</span>
+											<span class="text-primary">{runnable.name}</span>
 										{/if}
 										{#if runnable.deployed_by}
 											<span class="text-tertiary">deployed by {runnable.deployed_by}</span>

@@ -3548,10 +3548,11 @@ pub(crate) async fn validate_operator_composed_app(
             ));
         }
     }
-    // Each version carries its own grants. A deployed app runs the policy's pins; the editor's
-    // preview runs the value's, so a draft is checked on both.
+    // Each version carries its own grants. A deployed app runs the policy's pins and the editor's
+    // preview the value's. A draft's policy is stale and rebuilt on deploy, so only its value counts.
     let mut pinned: Vec<ScriptHash> = policy
         .as_deref()
+        .filter(|_| write != BuilderAppWrite::Draft)
         .and_then(|p| p.triggerables_v2.as_ref())
         .into_iter()
         .flat_map(|t| t.values().filter_map(|t| t.hash))

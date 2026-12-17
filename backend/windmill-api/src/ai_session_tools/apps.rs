@@ -1184,6 +1184,12 @@ pub(super) fn execute_component_body(
                 text_of(runnable, "path").unwrap_or_default()
             )),
         );
+        // The version a deployed app runs: a test of the runnable must run the same one.
+        if run_type == "script" {
+            if let Some(hash) = runnable.get("hash").filter(|h| h.is_string()) {
+                body.insert("hash".into(), hash.clone());
+            }
+        }
     }
     Value::Object(body)
 }
@@ -1497,6 +1503,11 @@ mod tests {
                 "component": "k", "args": {}, "force_viewer_static_fields": {},
                 "path": "flow/u/a/f"
             })
+        );
+        let locked = json!({ "type": "path", "runType": "script", "path": "u/a/s", "hash": "ab" });
+        assert_eq!(
+            execute_component_body("u/a/app", "k", &locked, &Value::Null)["hash"],
+            "ab"
         );
     }
 

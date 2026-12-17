@@ -116,7 +116,7 @@
 	async function refreshScript(runnable: RunnableByPath) {
 		hubFlowPreview = undefined
 		try {
-			const latest = await getScriptByPath(runnable.path)
+			const latest = await getScriptByPath(runnable.path, $operatingWorkspace)
 			latestHash = latest.hash
 			const loaded = runnable.hash
 				? await ScriptService.getScriptByHash({
