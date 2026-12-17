@@ -212,8 +212,9 @@ pub async fn connection_for(
 /// connected through: one per app in a team, as each app has its own command. The same app may be
 /// both the instance's and a workspace's own, so apps Slack named compare across kinds; an `own`
 /// connection without one may be any app, so it shares a slot with every `instance` connection of
-/// the team, and with an `own` one of the same client id. A connection whose app Slack has not
-/// confirmed yet shares a slot with the whole team.
+/// the team, and with an `own` one of the same client id. Between a connection not confirmed yet
+/// and another, the slot is judged by their recorded apps alone, as before kinds were recorded:
+/// holding the whole team would keep it from the others for as long as it stays unconfirmed.
 pub async fn command_script_taken(conn: &mut sqlx::PgConnection, w_id: &str) -> Result<bool> {
     Ok(sqlx::query_scalar!(
         "SELECT EXISTS (SELECT 1
@@ -222,13 +223,16 @@ pub async fn command_script_taken(conn: &mut sqlx::PgConnection, w_id: &str) -> 
              AND o.workspace_id <> $1
              AND o.slack_command_script IS NOT NULL
              AND o.slack_team_id = me.slack_team_id
-             AND (COALESCE(o.slack_connection_kind, 'unconfirmed') = 'unconfirmed'
-                 OR COALESCE(me.slack_connection_kind, 'unconfirmed') = 'unconfirmed'
-                 OR o.slack_app_id = me.slack_app_id
-                 OR (o.slack_connection_kind = 'own' AND me.slack_connection_kind = 'own'
-                     AND o.slack_oauth_client_id = me.slack_oauth_client_id)
-                 OR (o.slack_connection_kind <> me.slack_connection_kind
-                     AND (o.slack_app_id IS NULL OR me.slack_app_id IS NULL))))",
+             AND CASE WHEN COALESCE(o.slack_connection_kind, 'unconfirmed') = 'unconfirmed'
+                     OR COALESCE(me.slack_connection_kind, 'unconfirmed') = 'unconfirmed'
+                 THEN o.slack_app_id = me.slack_app_id
+                     OR (o.slack_app_id IS NOT NULL AND me.slack_app_id IS NULL)
+                     OR (o.slack_app_id IS NULL AND me.slack_app_id IS NULL)
+                 ELSE o.slack_app_id = me.slack_app_id
+                     OR (o.slack_connection_kind = 'own' AND me.slack_connection_kind = 'own'
+                         AND o.slack_oauth_client_id = me.slack_oauth_client_id)
+                     OR (o.slack_connection_kind <> me.slack_connection_kind
+                         AND (o.slack_app_id IS NULL OR me.slack_app_id IS NULL)) END)",
         w_id
     )
     .fetch_one(&mut *conn)
@@ -675,8 +679,10 @@ mod tests {
         );
 
         let mut conn = db.acquire().await?;
-        // Pending confirmation, w-old's command script holds the slot of its whole team.
-        assert!(super::command_script_taken(&mut conn, "w-known").await?);
+        // Before confirmation, w-old's command script, of no recorded app, holds the slot of the
+        // team's connections of no recorded app, and not that of w-known's app.
+        assert!(!super::command_script_taken(&mut conn, "w-known").await?);
+        assert!(super::command_script_taken(&mut conn, "w-old-no-token").await?);
         super::check_unconfirmed_bindings(&db).await;
         let seen = super::AppBot { app_id: "A3".into(), bot_user_id: "U3".into() };
         super::confirm_connection(&db, "w-old-seen", Some(&seen)).await?;
