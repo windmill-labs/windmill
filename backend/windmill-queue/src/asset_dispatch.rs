@@ -874,6 +874,15 @@ async fn push_subscriber(
     // it came from the asset cascade, not the original human runner.
     let pseudo_user = format!("asset-{producer_path}");
 
+    crate::check_tag_reserved_for_push(
+        db,
+        &producer.workspace_id,
+        tag.as_deref(),
+        &PushArgs { args: &args, extra: None },
+        windmill_common::auth::run_identity_lifts_tag_restrictions(&email),
+    )
+    .await?;
+
     let tx = PushIsolationLevel::IsolatedRoot(db.clone());
     let (id, tx) = push(
         db,
