@@ -530,6 +530,47 @@
 	</div>
 	<div class="w-full grow min-h-0 overflow-y-auto">
 		{#key `${viewerContext?.stateId ? get(viewerContext.stateId) : 0}-${refreshKey}`}
+			<!-- Above the not-found state too: a pin missing from this workspace is fixed from here. -->
+			{#if pinnable}
+				<div class="flex flex-wrap items-center gap-x-2 gap-y-1 mb-2 text-xs text-secondary">
+					{#if runnable.hash}
+						<Lock size={12} />
+						<span>Locked to version {runnable.hash}</span>
+						<Button
+							unifiedSize="xs"
+							variant="subtle"
+							startIcon={{ icon: Unlock }}
+							title="Always run the latest version deployed at that path"
+							onClick={() => setHash(undefined)}
+						>
+							Unlock
+						</Button>
+						{#if latestHash && latestHash !== runnable.hash}
+							<Button
+								unifiedSize="xs"
+								variant="subtle"
+								startIcon={{ icon: ArrowUpCircle }}
+								title="Lock to the latest version deployed at that path"
+								onClick={() => setHash(latestHash)}
+							>
+								Update to latest
+							</Button>
+						{/if}
+					{:else}
+						<span>Runs the latest version deployed at that path</span>
+						<Button
+							unifiedSize="xs"
+							variant="subtle"
+							startIcon={{ icon: Lock }}
+							disabled={!latestHash}
+							title="Always run this version, even after the script is redeployed"
+							onClick={() => setHash(latestHash)}
+						>
+							Lock this version
+						</Button>
+					{/if}
+				</div>
+			{/if}
 			{#if notFound}
 				<div class="text-red-400">
 					{#if runnable.runType == 'flow' && isHubFlowPath(runnable.path)}
@@ -539,46 +580,6 @@
 					{/if}
 				</div>
 			{:else if runnable.runType == 'script' || runnable.runType == 'hubscript'}
-				{#if pinnable}
-					<div class="flex flex-wrap items-center gap-x-2 gap-y-1 mb-2 text-xs text-secondary">
-						{#if runnable.hash}
-							<Lock size={12} />
-							<span>Locked to version {runnable.hash}</span>
-							<Button
-								unifiedSize="xs"
-								variant="subtle"
-								startIcon={{ icon: Unlock }}
-								title="Always run the latest version deployed at that path"
-								onClick={() => setHash(undefined)}
-							>
-								Unlock
-							</Button>
-							{#if latestHash && latestHash !== runnable.hash}
-								<Button
-									unifiedSize="xs"
-									variant="subtle"
-									startIcon={{ icon: ArrowUpCircle }}
-									title="Lock to the latest version deployed at that path"
-									onClick={() => setHash(latestHash)}
-								>
-									Update to latest
-								</Button>
-							{/if}
-						{:else}
-							<span>Runs the latest version deployed at that path</span>
-							<Button
-								unifiedSize="xs"
-								variant="subtle"
-								startIcon={{ icon: Lock }}
-								disabled={!latestHash}
-								title="Always run this version, even after the script is redeployed"
-								onClick={() => setHash(latestHash)}
-							>
-								Lock this version
-							</Button>
-						{/if}
-					</div>
-				{/if}
 				<div class="border">
 					<FlowModuleScript path={runnable.path} hash={runnable.hash} />
 				</div>
