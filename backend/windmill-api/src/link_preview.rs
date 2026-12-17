@@ -16,10 +16,13 @@ const MAX_REDIRECTS: usize = 3;
 /// `<head>` is all that is read; a page whose head runs past this has no preview.
 const MAX_BODY_BYTES: usize = 512 * 1024;
 const CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+/// A failed fetch (timeout, DNS, 5xx) may be transient, and the cache is shared instance-wide.
+const FAILURE_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_DESCRIPTION_CHARS: usize = 400;
 
 lazy_static::lazy_static! {
+    /// The preview and when it expires.
     static ref PREVIEWS: Cache<String, (LinkPreview, Instant)> = Cache::new(2000);
     static ref META_TAG: Regex = Regex::new(r"(?is)<meta\s[^>]*>").unwrap();
     static ref ATTR: Regex =
@@ -65,20 +68,20 @@ async fn link_preview(
         .filter(|u| matches!(u.scheme(), "http" | "https"))
         .ok_or_else(|| Error::BadRequest("The URL must be an http(s) URL".to_string()))?;
     let key = parsed.to_string();
-    if let Some((preview, at)) = PREVIEWS.get(&key) {
-        if at.elapsed() < CACHE_TTL {
+    if let Some((preview, expires)) = PREVIEWS.get(&key) {
+        if Instant::now() < expires {
             return Ok(Json(preview));
         }
     }
-    let preview = match fetch_head(parsed).await {
-        Ok(Some(head)) => parse_preview(&head),
-        Ok(None) => LinkPreview::default(),
+    let (preview, ttl) = match fetch_head(parsed).await {
+        Ok(Some(head)) => (parse_preview(&head), CACHE_TTL),
+        Ok(None) => (LinkPreview::default(), CACHE_TTL),
         Err(e) => {
             tracing::debug!("link preview of {key} failed: {e}");
-            LinkPreview::default()
+            (LinkPreview::default(), FAILURE_CACHE_TTL)
         }
     };
-    PREVIEWS.insert(key, (preview.clone(), Instant::now()));
+    PREVIEWS.insert(key, (preview.clone(), Instant::now() + ttl));
     Ok(Json(preview))
 }
 
@@ -115,7 +118,11 @@ async fn fetch_head(mut url: reqwest::Url) -> Result<Option<String>, Error> {
             url = next;
             continue;
         }
-        if !resp.status().is_success() {
+        let status = resp.status();
+        if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(Error::BadRequest(format!("the page answered {status}")));
+        }
+        if !status.is_success() {
             return Ok(None);
         }
         let is_html = resp
@@ -131,8 +138,10 @@ async fn fetch_head(mut url: reqwest::Url) -> Result<Option<String>, Error> {
         let mut body: Vec<u8> = Vec::new();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| Error::BadRequest(format!("reading the page: {e}")))?;
+            // Rescanning the whole buffer per chunk is quadratic under 1-byte chunks.
+            let scan_from = body.len().saturating_sub(b"</head>".len() - 1);
             body.extend_from_slice(&chunk);
-            if body.len() >= MAX_BODY_BYTES || contains_head_end(&body) {
+            if body.len() >= MAX_BODY_BYTES || contains_head_end(&body[scan_from..]) {
                 break;
             }
         }

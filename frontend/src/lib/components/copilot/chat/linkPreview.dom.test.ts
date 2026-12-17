@@ -12,6 +12,9 @@ describe('faviconHostname', () => {
 		['http://grafana/d/x', undefined],
 		['https://grafana.internal/d/x', undefined],
 		['https://nas.local/', undefined],
+		['https://nas.local./', undefined],
+		['https://grafana./', undefined],
+		['https://github.com./a/b', 'github.com'],
 		['ftp://files.example.com/a', undefined],
 		[`${window.location.origin}/run/abc`, undefined]
 	])('%s → %s', (href, expected) => {
