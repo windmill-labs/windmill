@@ -231,6 +231,14 @@ fn encode_path_segments(path: &str) -> String {
         .join("/")
 }
 
+/// A browser resolves a relative redirect against the path it sent, still encoded, while the
+/// redirect is built from the decoded one. An encoded `/`, `\\` or `.` would make them count
+/// segments differently, and the token could land outside the route: such a request gets none.
+fn path_segments_survive_decoding(encoded_path: &str) -> bool {
+    let lower = encoded_path.to_ascii_lowercase();
+    !["%2f", "%5c", "%2e"].iter().any(|e| lower.contains(e))
+}
+
 /// The relative URL that puts `~<token>` right after the route, keeping the requested file
 /// and query. Relative, so it holds behind a proxy serving the API under another prefix.
 fn static_website_access_location(
@@ -698,6 +706,7 @@ async fn route_job(
     Extension(cors_policy): Extension<ResolvedCorsPolicy>,
     OptTokened { token }: OptTokened,
     windmill_common::client_ip::ClientIp(client_ip): windmill_common::client_ip::ClientIp,
+    axum::extract::OriginalUri(original_uri): axum::extract::OriginalUri,
     Path(route_path): Path<StripPath>,
     headers: HeaderMap,
     args: RawHttpTriggerArgs,
@@ -727,6 +736,7 @@ async fn route_job(
             .is_some_and(|mode| mode == "navigate");
         if navigation
             && args.0.metadata.method == http::Method::GET
+            && path_segments_survive_decoding(original_uri.path())
             && !static_website_on_instance_origin(&db, &trigger.workspace_id).await
         {
             let token = static_website_access_token(&trigger)
@@ -1190,6 +1200,23 @@ mod tests {
             "../~T/a/b.html?x=1"
         );
         assert_eq!(location("ws/site/a/", Some("a"), "T", None), "../~T/a/");
+        assert!(super::path_segments_survive_decoding("/api/r/ws/site/a/b%20c.html"));
+        for encoded in ["/api/r/ws/site/a%2Fb", "/api/r/ws/site/%5Cx", "/api/r/ws/site/%2E%2E/x"] {
+            assert!(!super::path_segments_survive_decoding(encoded), "{encoded}");
+        }
+        // Resolved by a browser against the URL it sent, the redirect stays under the route.
+        for (sent, raw, subpath) in [
+            ("site", "ws/site", None),
+            ("site/", "ws/site/", None),
+            ("site/a/b%20c.html", "ws/site/a/b c.html", Some("a/b c.html")),
+            ("site/%3F/x", "ws/site/?/x", Some("?/x")),
+            ("site/~old/a/", "ws/site/~old/a/", Some("~old/a")),
+        ] {
+            let base = url::Url::parse(&format!("https://h/api/r/ws/{sent}")).unwrap();
+            assert!(super::path_segments_survive_decoding(base.path()));
+            let target = base.join(&location(raw, subpath, "T", None)).unwrap();
+            assert!(target.path().starts_with("/api/r/ws/site/~T/"), "{sent} -> {target}");
+        }
         // A stale token is replaced, not nested.
         assert_eq!(location("ws/site/~old", Some("~old"), "T", None), "~T/");
         assert_eq!(
