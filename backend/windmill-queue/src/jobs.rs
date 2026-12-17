@@ -6273,15 +6273,46 @@ pub async fn get_result_by_id(
     node_id: String,
     json_path: Option<String>,
 ) -> error::Result<Box<RawValue>> {
-    match get_result_by_id_from_running_flow(
-        &db,
-        w_id.as_str(),
-        &flow_id,
-        node_id.as_str(),
-        json_path.clone(),
-    )
-    .await
-    {
+    get_node_result_by_id(&db, &w_id, flow_id, &node_id, json_path)
+        .await
+        .map(|node| node.result)
+}
+
+/// A node's result, with the flow job whose status maps the node (`holder`) and the jobs
+/// that produced it. The node is looked up in `flow_id`'s innermost root first, then in
+/// the roots of its parents, so `holder` can be a run above `flow_id`: a caller that was
+/// only checked against `flow_id` has not been checked against `holder`.
+pub struct NodeResult {
+    pub holder: Uuid,
+    pub jobs: Vec<Uuid>,
+    pub result: Box<RawValue>,
+}
+
+fn job_result_ids(job_result: &JobResult) -> Vec<Uuid> {
+    match job_result {
+        JobResult::SingleJob(id) => vec![*id],
+        JobResult::ListJob(ids) => ids.clone(),
+    }
+}
+
+/// Reads through `db` with no access check of its own: a caller serving the result to a
+/// user MUST first check that user against `holder`, or against every job of `jobs`,
+/// with the token restrictions a job read applies (tags, path scopes).
+pub async fn get_node_result_by_id(
+    db: &Pool<Postgres>,
+    w_id: &str,
+    flow_id: Uuid,
+    node_id: &str,
+    json_path: Option<String>,
+) -> error::Result<NodeResult> {
+    let running = async {
+        let (holder, job_result) = running_flow_node(db, w_id, &flow_id, node_id).await?;
+        let jobs = job_result_ids(&job_result);
+        let result = extract_result_from_job_result(db, w_id, job_result, json_path.clone()).await?;
+        Ok::<_, Error>(NodeResult { holder, jobs, result })
+    }
+    .await;
+    match running {
         Ok(res) => Ok(res),
         Err(e) => {
             let root = sqlx::query!(
@@ -6292,36 +6323,26 @@ pub async fn get_result_by_id(
                 WHERE COALESCE((SELECT flow_innermost_root_job FROM v2_job WHERE id = $1), $1) = id",
                 flow_id
             )
-            .fetch_optional(&db)
+            .fetch_optional(db)
             .await?;
-            match root {
+            // A restarted run reuses the results its source run produced before the restart
+            // step: they are read as the restarted run's own, so its root is the holder.
+            let (holder, from) = match root {
                 Some(root) => {
                     let restarted_from_id = not_found_if_none(
                         root.restarted_from,
                         "Id not found in the result's mapping of the root job and root job had no restarted from information",
                         format!("parent: {}, root: {}, id: {}, error: {e:#}", flow_id, root.id, node_id),
                     )?;
-
-                    get_result_by_id_from_original_flow(
-                        &db,
-                        w_id.as_str(),
-                        &restarted_from_id,
-                        node_id.as_str(),
-                        json_path.clone(),
-                    )
-                    .await
+                    (root.id, restarted_from_id.0)
                 }
-                None => {
-                    get_result_by_id_from_original_flow(
-                        &db,
-                        w_id.as_str(),
-                        &flow_id,
-                        node_id.as_str(),
-                        json_path.clone(),
-                    )
-                    .await
-                }
-            }
+                None => (flow_id, flow_id),
+            };
+            let job_result =
+                get_result_by_id_from_original_flow_inner(db, w_id, &from, node_id).await?;
+            let jobs = job_result_ids(&job_result);
+            let result = extract_result_from_job_result(db, w_id, job_result, json_path).await?;
+            Ok(NodeResult { holder, jobs, result })
         }
     }
 }
@@ -6410,28 +6431,26 @@ pub async fn get_result_and_success_by_id_from_flow(
     Ok((result, success))
 }
 
-#[async_recursion]
-pub async fn get_result_by_id_from_running_flow(
-    db: &Pool<Postgres>,
-    w_id: &str,
-    flow_id: &Uuid,
-    node_id: &str,
-    json_path: Option<String>,
-) -> error::Result<Box<RawValue>> {
-    let result_id = get_result_by_id_from_running_flow_inner(db, w_id, flow_id, node_id).await?;
-
-    extract_result_from_job_result(db, w_id, result_id, json_path).await
-}
-
-#[async_recursion]
 pub async fn get_result_by_id_from_running_flow_inner(
     db: &Pool<Postgres>,
     w_id: &str,
     flow_id: &Uuid,
     node_id: &str,
 ) -> error::Result<JobResult> {
+    running_flow_node(db, w_id, flow_id, node_id)
+        .await
+        .map(|(_, job_result)| job_result)
+}
+
+#[async_recursion]
+async fn running_flow_node(
+    db: &Pool<Postgres>,
+    w_id: &str,
+    flow_id: &Uuid,
+    node_id: &str,
+) -> error::Result<(Uuid, JobResult)> {
     let flow_job_result = sqlx::query!(
-        "SELECT flow_leaf_jobs->$1::text AS \"leaf_jobs: Json<Box<RawValue>>\", v2_job.parent_job
+        "SELECT v2_job_status.id AS \"holder!\", flow_leaf_jobs->$1::text AS \"leaf_jobs: Json<Box<RawValue>>\", v2_job.parent_job
         FROM v2_job_status
         LEFT JOIN v2_job ON v2_job.id = v2_job_status.id AND v2_job.workspace_id = $3
         WHERE COALESCE((SELECT flow_innermost_root_job FROM v2_job WHERE id = $2), $2) = v2_job_status.id",
@@ -6442,13 +6461,11 @@ pub async fn get_result_by_id_from_running_flow_inner(
     .fetch_optional(db)
     .await?;
 
-    // tracing::error!("flow_job_result: {:?} {:?}", flow_job_result, flow_id);
     let flow_job_result = windmill_common::utils::not_found_if_none(
         flow_job_result,
         "Root job of parent runnnig flow",
         format!("parent: {}, id: {}", flow_id, node_id),
     )?;
-    // tracing::error!("flow_job_result: {:?}, {:?}", flow_job_result.leaf_jobs, flow_job_result.parent_job);
 
     let job_result = flow_job_result
         .leaf_jobs
@@ -6465,7 +6482,7 @@ pub async fn get_result_by_id_from_running_flow_inner(
         .await?
         .flatten()
         .unwrap_or(parent_job);
-        return get_result_by_id_from_running_flow_inner(db, w_id, &root_job, node_id).await;
+        return running_flow_node(db, w_id, &root_job, node_id).await;
     }
 
     let result_id = windmill_common::utils::not_found_if_none(
@@ -6474,7 +6491,7 @@ pub async fn get_result_by_id_from_running_flow_inner(
         format!("parent: {}, id: {}", flow_id, node_id),
     )?;
 
-    Ok(result_id)
+    Ok((flow_job_result.holder, result_id))
 }
 
 async fn get_completed_flow_node_result_rec(
@@ -6559,18 +6576,6 @@ async fn get_result_by_id_from_original_flow_inner(
             completed_flow_id, node_id
         ))),
     }
-}
-
-async fn get_result_by_id_from_original_flow(
-    db: &Pool<Postgres>,
-    w_id: &str,
-    completed_flow_id: &Uuid,
-    node_id: &str,
-    json_path: Option<String>,
-) -> error::Result<Box<RawValue>> {
-    let job_result =
-        get_result_by_id_from_original_flow_inner(db, w_id, completed_flow_id, node_id).await?;
-    extract_result_from_job_result(db, w_id, job_result, json_path).await
 }
 
 async fn extract_result_from_job_result(
