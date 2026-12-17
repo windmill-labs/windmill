@@ -41,7 +41,8 @@
 	import StepPickerRow from './StepPickerRow.svelte'
 	import { Circle, ExternalLink, Puzzle } from 'lucide-svelte'
 	import { usePromise } from '$lib/svelte5Utils.svelte'
-	import { hubBaseUrlStore, userStore } from '$lib/stores'
+	import { hubBaseUrlStore, superadmin, userStore } from '$lib/stores'
+	import { superadminSettingsHref } from '$lib/components/sidebar/settings'
 	import { get } from 'svelte/store'
 	import type { FlowBuilderWhitelabelCustomUi } from '$lib/components/custom_ui'
 	import { logHubScriptPick } from '$lib/utils/featureUsage'
@@ -368,5 +369,24 @@
 	{/if}
 {/if}
 {#if catalog.picks.hub && failed}
-	<Alert type="warning" title="Couldn’t load {failed}" size="xs">Refresh to try again.</Alert>
+	<Alert
+		type="warning"
+		title="Couldn’t load {failed}"
+		size="xs"
+		descriptionClass="flex flex-wrap items-center gap-1"
+	>
+		Refresh to try again.
+		{#if $superadmin}
+			<Button
+				variant="subtle"
+				unifiedSize="xs"
+				tone="warning"
+				href="/{superadminSettingsHref('private_hub')}"
+				target="_blank"
+				endIcon={{ icon: ExternalLink }}
+			>
+				Instance settings
+			</Button>
+		{/if}
+	</Alert>
 {/if}

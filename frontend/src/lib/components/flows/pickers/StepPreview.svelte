@@ -69,8 +69,8 @@
 	})
 
 	const description = $derived(data?.stepDescription?.trim() || details?.description)
-	const showPath = $derived(!!path && kind !== 'hub' && path !== data?.stepTitle)
 	const expanded = $derived(!!hovered || !!keyboardExpanded)
+	const showPath = $derived(!!path && path !== data?.stepTitle && (kind !== 'hub' || expanded))
 </script>
 
 <div

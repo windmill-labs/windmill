@@ -270,6 +270,7 @@
 			uniformRows
 			autoFocus={false}
 			externalFilter={filter}
+			searchWithinScope
 			externalBreadcrumb
 			initialScope={scopeChain(tree, scope).map((branch) => branch.key)}
 			onScopeChange={(path) => (scope = path)}

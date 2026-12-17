@@ -41,8 +41,7 @@
 		Plus,
 		Search,
 		Settings,
-		X,
-		Zap
+		X
 	} from 'lucide-svelte'
 	import {
 		useOperatingUser,
@@ -96,7 +95,6 @@
 	interface Page {
 		name: PageName
 		tab?: StepSource
-		inlineTemplate?: 'trigger'
 		hubView?: HubView
 		workspaceFilter?: 'all' | 'script' | 'flow' | 'trigger'
 	}
@@ -115,7 +113,7 @@
 			page.name === 'failure' ||
 			page.name === 'approval'
 			? page.name
-			: (page.inlineTemplate ?? 'script')
+			: 'script'
 	)
 	const hubView = $derived(page.hubView ?? 'home')
 	const hubEnabled = $derived($hubPicks.hub && customUi?.hub !== false)
@@ -141,10 +139,7 @@
 	let workspacePicker = $state<WorkspaceScriptPickerQuick>()
 	const folder = $derived(workspacePicker?.getBreadcrumb())
 	const showSourceTabs = $derived(
-		page.name !== 'inline' &&
-			selectedKind !== 'script' &&
-			hubView === 'home' &&
-			(hasHub || !composeOnlyFlows)
+		selectedKind !== 'script' && hubView === 'home' && (hasHub || !composeOnlyFlows)
 	)
 	const atRoot = $derived(page.name === 'home')
 	const funcDesc = $derived(searchText ?? '')
@@ -426,6 +421,11 @@
 		{ label: 'Branch to all', insert: 'branchall' },
 		{ label: 'Approval / prompt', page: 'approval' }
 	]
+	const sandboxEntry = $derived<Entry | undefined>(
+		customUi?.aiSandbox !== false && !composeOnlyFlows
+			? { label: 'AI Sandbox', page: 'aisandbox' }
+			: undefined
+	)
 	const aiEntries = $derived.by(() => {
 		const entries: Entry[] = []
 		if (customUi?.aiAgent !== false) {
@@ -434,8 +434,7 @@
 				{ label: 'AI Decision', insert: 'aidecision' }
 			)
 		}
-		if (customUi?.aiSandbox !== false && !composeOnlyFlows)
-			entries.push({ label: 'AI Sandbox', page: 'aisandbox' })
+		if (sandboxEntry) entries.push(sandboxEntry)
 		return entries
 	})
 	const homeEntries = $derived.by(() => {
@@ -455,6 +454,7 @@
 			if (!nestedAgent) entries.push({ label: 'Ask a question', tool: 'pickQuestionTool' })
 			entries.push({ label: 'AI Agent', tool: 'pickAiAgentTool' })
 			if (!nestedAgent) entries.push({ label: 'AI Decision', tool: 'pickAiDecisionTool' })
+			if (!query && sandboxEntry) entries.push(sandboxEntry)
 		} else {
 			entries.push({ label: 'Flow control', hint: 'Loops, branches, approvals', page: 'control' })
 			if (aiEntries.length)
@@ -511,7 +511,7 @@
 			case 'hub':
 				return 'Integrations'
 			case 'inline':
-				return page.inlineTemplate === 'trigger' ? 'Create a trigger' : 'Inline script'
+				return 'Inline script'
 			case 'workspace':
 				return 'Workspace'
 			case 'control':
@@ -676,16 +676,7 @@
 			{:else}
 				<span class="truncate px-1 text-xs font-medium">{title}</span>
 			{/if}
-			{#if page.name === 'inline' && includeTriggers}
-				<Button
-					variant="subtle"
-					unifiedSize="sm"
-					startIcon={{ icon: Zap }}
-					onClick={() => open({ name: 'inline', inlineTemplate: 'trigger' })}
-				>
-					Create a trigger
-				</Button>
-			{:else if page.name === 'workspace' && (showFlows || includeTriggers)}
+			{#if page.name === 'workspace' && (showFlows || includeTriggers)}
 				<ToggleButtonGroup
 					class="shrink-0"
 					noWFull
@@ -841,7 +832,7 @@
 					<FlowInputsQuick
 						{selectedKind}
 						{source}
-						disableAi={disableAi || page.inlineTemplate === 'trigger'}
+						{disableAi}
 						navigation={entries.length ? navigation : undefined}
 						onHighlight={(row) => {
 							inspect(row)

@@ -9,8 +9,8 @@ items, chat context elements, etc. all map to the same component.
     by walking the tree along the scope chain.
 
 Clicking a row drills *down*; the chevron-left in the header walks one
-level *up*. Filter (internal or `externalFilter`) is global across all
-leaves and ignores the current scope.
+level *up*. Search covers all leaves by default. With `searchWithinScope`,
+it covers the current branch and its descendants.
 -->
 <script lang="ts" generics="L">
 	import { CheckCircle2, ChevronLeft, ChevronRight, Loader2 } from 'lucide-svelte'
@@ -55,6 +55,8 @@ leaves and ignores the current scope.
 		 * The internal search field is hidden and the host is expected to
 		 * forward keydown events via `handleKeydown`. */
 		externalFilter?: string
+		/** Limit search to the open branch and keep its breadcrumb available while filtering. */
+		searchWithinScope?: boolean
 		/** The host renders the breadcrumb using getBreadcrumb(). */
 		externalBreadcrumb?: boolean
 		autoFocus?: boolean
@@ -123,6 +125,7 @@ leaves and ignores the current scope.
 		initialScope,
 		initialHighlight,
 		externalFilter,
+		searchWithinScope = false,
 		externalBreadcrumb = false,
 		autoFocus = true,
 		flush = false,
@@ -197,14 +200,20 @@ leaves and ignores the current scope.
 		scope.length === 0 ? tree : (currentBranch?.children ?? [])
 	)
 
-	// Flat leaf pool for global search. Skips branches flagged
-	// `omitFromSearch` (e.g. workspace cross-kind 'all' branch).
-	const searchPool = $derived(collectLeavesGrouped(tree))
+	const searchPool = $derived(collectLeavesGrouped(searchWithinScope ? entries : tree))
 	type SearchEntry = { leaf: DrillLeaf<L>; group: DrillBranch<L> | null; _key: string }
 	const searchItems = $derived<SearchEntry[]>(
 		searchPool.map(({ leaf, group }) => ({ leaf, group, _key: leaf.key }))
 	)
 	let searchedItems: (SearchEntry & { marked: string })[] | undefined = $state(undefined)
+
+	// SearchItems defers filtering. Enter must not pick a result from the previous folder or query.
+	$effect.pre(() => {
+		if (!searchWithinScope || !isSearching) return
+		void filter
+		void searchItems
+		searchedItems = undefined
+	})
 
 	// Group filtered results for display: nearest `searchGroup` branch ancestor
 	// first, the leaf's own `section` otherwise.
@@ -535,7 +544,7 @@ leaves and ignores the current scope.
 	const headerChain = $derived(scopeChain(tree, scope))
 	const headerSegments = $derived(headerChain.map((b) => b.label))
 	const headerLabel = $derived(headerSegments.join(' › '))
-	const hasBreadcrumb = $derived(scope.length > 0 && !isSearching)
+	const hasBreadcrumb = $derived(scope.length > 0 && (searchWithinScope || !isSearching))
 
 	export function getBreadcrumb() {
 		return hasBreadcrumb ? { label: headerLabel, goUp } : undefined
