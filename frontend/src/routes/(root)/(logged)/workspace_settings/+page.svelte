@@ -1981,7 +1981,7 @@
 									{#if slack_connection_notice}
 										<Alert
 											type="warning"
-											title="Slack needs to be reconnected"
+											title="Slack needs attention"
 											class="mb-4"
 											actions={[
 												{

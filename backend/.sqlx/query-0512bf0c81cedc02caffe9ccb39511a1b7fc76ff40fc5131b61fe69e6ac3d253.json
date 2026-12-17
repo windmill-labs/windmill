@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE workspace_settings SET slack_signing_secret = $1,\n             slack_connection_notice = CASE WHEN $1::text IS NOT NULL\n                 AND slack_connection_kind = 'own' THEN NULL ELSE slack_connection_notice END\n         WHERE workspace_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0512bf0c81cedc02caffe9ccb39511a1b7fc76ff40fc5131b61fe69e6ac3d253"
+}
