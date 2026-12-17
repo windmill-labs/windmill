@@ -323,12 +323,13 @@ impl Host {
             Host::Client { client, by_id } if kind == "results" => {
                 use futures::StreamExt;
                 let ids: Vec<String> = serde_json::from_str(&arg).unwrap_or_default();
-                let mut unique: Vec<&str> = Vec::new();
-                for id in &ids {
-                    if !unique.contains(&id.as_str()) {
-                        unique.push(id);
-                    }
-                }
+                let mut seen = std::collections::HashSet::new();
+                let unique: Vec<&str> = ids
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|id| seen.insert(*id))
+                    .take(MAX_RESULTS_PER_CALL)
+                    .collect();
                 let budget = windmill_parse_helper::limits().max_expression_bytes / 2;
                 let mut used = 0;
                 let mut items: HashMap<&str, String> = HashMap::new();
@@ -366,6 +367,10 @@ impl Host {
         }
     }
 }
+
+/// Step results one `results` host call fetches; the others are answered to be asked for alone.
+#[cfg(feature = "quickjs")]
+const MAX_RESULTS_PER_CALL: usize = 1000;
 
 /// Step results of one `results` host call fetched concurrently.
 #[cfg(feature = "quickjs")]
@@ -702,9 +707,15 @@ async fn eval_in_helper(
 ) -> anyhow::Result<Box<RawValue>> {
     let input = serde_json::to_string(&(request, limit.as_millis() as u64))?;
     let handle = tokio::runtime::Handle::current();
+    // A lookup is not interrupted when the helper is stopped, so it ends at the deadline itself.
+    let deadline = tokio::time::Instant::now() + limit;
     let answer = tokio::task::spawn_blocking(move || {
         let mut answer_host = |kind: &str, arg: &str| match &host {
-            Some(h) => handle.block_on(h.call(kind, arg.to_string())),
+            Some(h) => handle
+                .block_on(tokio::time::timeout_at(deadline, h.call(kind, arg.to_string())))
+                .unwrap_or_else(|_| {
+                    format!("{HOST_ERR_PREFIX}{kind} took longer than the expression's time limit")
+                }),
             None => format!("{HOST_ERR_PREFIX}{kind} is not available here"),
         };
         windmill_parse_helper::call_extension_blocking(
