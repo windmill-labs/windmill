@@ -232,12 +232,12 @@ pub async fn require_is_owner(
 
 async fn _check_nb_of_groups(db: &DB) -> Result<()> {
     // Groups that back workspace settings do not count toward the limit.
-    let nb_groups = sqlx::query_scalar!("SELECT COUNT(*) FROM group_ WHERE name != 'all' AND name != 'error_handler' AND name != 'slack' AND name != 'wm_deployers' AND name != 'variable_expiration_handler'",)
+    let nb_groups = sqlx::query_scalar!("SELECT COUNT(*) FROM group_ WHERE name != 'all' AND name != 'error_handler' AND name != 'slack' AND name != 'wm_deployers' AND name != 'wm_macros' AND name != 'variable_expiration_handler'",)
         .fetch_one(db)
         .await?;
     if nb_groups.unwrap_or(0) >= 3 {
         return Err(Error::BadRequest(
-            "You have reached the maximum number of groups (3 outside of native groups 'all', 'slack', 'error_handler', 'wm_deployers' and 'variable_expiration_handler') without an enterprise license"
+            "You have reached the maximum number of groups (3 outside of native groups 'all', 'slack', 'error_handler', 'wm_deployers', 'wm_macros' and 'variable_expiration_handler') without an enterprise license"
                 .to_string(),
         ));
     }
@@ -871,9 +871,9 @@ async fn delete_group(
         ));
     }
     // Answered as a success that deletes nothing: a `wmill sync push` from a CLI that predates
-    // the reserved group deletes it when the repo has no file for it, and a refusal would fail
+    // a reserved group deletes it when the repo has no file for it, and a refusal would fail
     // the whole push.
-    if name == windmill_common::WM_DEPLOYERS_GROUP {
+    if name == windmill_common::WM_DEPLOYERS_GROUP || name == windmill_common::WM_MACROS_GROUP {
         return Ok(format!(
             "The group '{name}' is defined by Windmill and was kept; remove its members instead"
         ));

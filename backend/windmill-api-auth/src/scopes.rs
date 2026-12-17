@@ -296,6 +296,10 @@ fn map_http_method_to_action(method: &str, route_path: &str) -> ScopeAction {
     if WRITE_ON_ANY_METHOD.contains(&suffix) {
         return ScopeAction::Write;
     }
+    // A viewer's own approval of an app to run as them: whoever may run the app may give it.
+    if method.eq_ignore_ascii_case("POST") && suffix.starts_with("apps/run_approval/") {
+        return ScopeAction::Run;
+    }
 
     // Lists a resource's tools; a POST only so that a navigation cannot reach it.
     if method.eq_ignore_ascii_case("POST") && suffix.starts_with("resources/mcp_tools/") {
@@ -393,9 +397,7 @@ fn extract_domain_from_route(
 /// Every entry is keyed by a job id and confines an authenticated caller to its own
 /// runnable — through `require_job_read_access`, through its own `jobs:run:flows:<path>`
 /// check, or, where an approval token or resume secret bypasses that gate, through a
-/// direct `require_job_within_read_scope`. The one exception is
-/// `jobs_u/get_root_job_id/`, which has no check at all but discloses only flow lineage,
-/// to anyone, authenticated or not. Workspace-wide enumeration (`jobs/list`, counts,
+/// direct `require_job_within_read_scope`. Workspace-wide enumeration (`jobs/list`, counts,
 /// exports) and credential minting (`job_view_token`) are deliberately absent — those are
 /// `jobs:read`. Keep by-id read routes here in sync as they are added, or a run token
 /// loses the ability to follow its own run through them.
@@ -647,9 +649,8 @@ fn guest_route_denied(domain: ScopeDomain, suffix: &str) -> bool {
 /// denied. By-id reads are further confined to the app's own runs by
 /// `require_job_read_access` (the `app_embed` cutoff).
 fn app_embed_job_route_allowed(suffix: &str) -> bool {
-    // `get_root_job_id` is intentionally absent: its handler has no access check at
-    // all (returns any job's root id by id) and the app never calls it, so denying
-    // it costs nothing and avoids leaking a foreign job's flow lineage.
+    // `get_root_job_id` is intentionally absent: the app never calls it, so denying it
+    // costs nothing.
     const ALLOWED: [&str; 16] = [
         "jobs_u/get/",
         "jobs_u/getupdate/",
@@ -1242,6 +1243,8 @@ mod tests {
             ("POST", "/api/w/ws/jobs/run/p/u/a/s", Run),
             ("GET", "/api/w/ws/jobs/run/p/u/a/s", Run),
             ("POST", "/api/w/ws/apps_u/execute_component/u/a/app", Run),
+            ("POST", "/api/w/ws/apps/run_approval/p/u/a/app", Run),
+            ("GET", "/api/w/ws/apps/run_approval/p/u/a/app", Read),
             (
                 "POST",
                 "/api/w/ws/jobs_u/queue/cancel/00000000-0000-0000-0000-000000000000",
