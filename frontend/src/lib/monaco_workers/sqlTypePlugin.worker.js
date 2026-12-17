@@ -14,6 +14,7 @@ import {
 	ts,
 	initialize
 } from '@codingame/monaco-vscode-standalone-typescript-language-features/worker'
+import { projectForFile } from './typescriptProjects'
 
 export function injectSqlTypes(code, queries) {
 	let transformed = code
@@ -804,8 +805,48 @@ class SqlAwareTypeScriptWorker extends TypeScriptWorker {
 }
 
 // Create function that Monaco expects
-export function create(ctx, createData) {
-	return new SqlAwareTypeScriptWorker(ctx, createData)
+export function create(ctx, createData = {}) {
+	const projects = new Map()
+	let libs = createData.extraLibs ?? {}
+	function projectLibs(root) {
+		return Object.fromEntries(
+			Object.entries(libs).filter(
+				([path]) => !path.includes('/node_modules/') || projectForFile(path) === root
+			)
+		)
+	}
+	function project(root) {
+		if (!projects.has(root)) {
+			const getMirrorModels = () =>
+				ctx.getMirrorModels().filter((model) => projectForFile(model.uri.toString()) === root)
+			projects.set(
+				root,
+				new SqlAwareTypeScriptWorker(
+					{ getMirrorModels },
+					{ ...createData, extraLibs: projectLibs(root) }
+				)
+			)
+		}
+		return projects.get(root)
+	}
+
+	// Monaco sends the file URI first for all file operations. Route the whole
+	// request so diagnostics, completions and SQL transforms use the same service.
+	return new Proxy(project('file://'), {
+		get(target, method) {
+			if (method === 'updateExtraLibs') {
+				return (next) => {
+					libs = next
+					for (const [root, worker] of projects) worker.updateExtraLibs(projectLibs(root))
+				}
+			}
+			if (typeof target[method] !== 'function') return target[method]
+			return (...args) => {
+				const worker = typeof args[0] === 'string' ? project(projectForFile(args[0])) : target
+				return worker[method](...args)
+			}
+		}
+	})
 }
 
 if (typeof self !== 'undefined' && self) {

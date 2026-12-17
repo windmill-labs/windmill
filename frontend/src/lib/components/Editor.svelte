@@ -84,6 +84,8 @@
 		SNOWFLAKE_TYPES
 	} from '$lib/consts'
 	import { setupTypeAcquisition, type DepsToGet } from '$lib/ata/index'
+	import { extraLibSession } from '$lib/ata/extraLibs'
+	import { projectRoot } from '$lib/monaco_workers/typescriptProjects'
 	import { initWasmTs, type InferAssetsSqlQueryDetails } from '$lib/infer'
 	import { initVim } from './monaco_keybindings'
 	import { updateSqlQueriesInWorker, waitForWorkerInitialization } from './sqlTypeService'
@@ -330,7 +332,7 @@
 			file = file.slice(1)
 		}
 		return !['deno', 'go', 'python3'].includes(scriptLang ?? '')
-			? `file:///${file}`
+			? `${projectRoot(scriptLang)}/${file}`
 			: `file:///tmp/monaco/${file}`
 	}
 
@@ -1428,6 +1430,7 @@
 
 	let initialized = $state(false)
 	let ata: ((s: string | DepsToGet) => void) | undefined = undefined
+	let ataLibs = extraLibSession()
 
 	let statusDiv: Element | null = $state(null)
 
@@ -1840,12 +1843,17 @@
 			absolutePathExtraLibs.forEach((d) => d.dispose())
 			absolutePathExtraLibs.clear()
 			const hostname = getHostname()
+			ataLibs.release()
+			const libs = extraLibSession()
+			ataLibs = libs
+			const project = projectRoot(scriptLang)
 
 			const addLibraryToRuntime = async (code: string, _path: string) => {
-				const path = 'file://' + _path
+				if (destroyed || ataLibs !== libs) return
+				const path = project + _path
 				let uri = mUri.parse(path)
 				console.log('adding library to runtime', path)
-				typescriptDefaults.addExtraLib(code, path)
+				libs.add(code, path)
 				try {
 					await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(code))
 				} catch (e) {
@@ -1854,7 +1862,7 @@
 			}
 
 			const addLocalFile = async (code: string, _path: string) => {
-				if (destroyed) return
+				if (destroyed || ataLibs !== libs) return
 				let p = new URL(_path, uri).href
 				let nuri = mUri.parse(p)
 				console.log('adding local file', _path, nuri.toString())
@@ -1883,6 +1891,7 @@
 			}
 			await initWasmTs()
 			const root = await genRoot(hostname)
+			if (destroyed || ataLibs !== libs) return
 			console.log('SETUP TYPE ACQUISITION', { root, path })
 			ata = setupTypeAcquisition({
 				projectName: 'Windmill',
@@ -1907,10 +1916,10 @@
 				}
 			})
 			if (scriptLang == 'bun') {
-				ata?.('import "bun-types"')
+				ata('import "bun-types"')
 			}
 			if (scriptLang == 'bunnative' || scriptLang == 'bun') {
-				ata?.(code ?? '')
+				ata(code ?? '')
 			}
 			dispatch('ataReady')
 		}
@@ -1982,6 +1991,7 @@
 		aiChatEditorHandler?.clear()
 		absolutePathExtraLibs.forEach((d) => d.dispose())
 		absolutePathExtraLibs.clear()
+		ataLibs.release()
 	})
 
 	async function genRoot(hostname: string) {

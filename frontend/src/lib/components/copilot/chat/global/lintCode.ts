@@ -10,28 +10,20 @@ export function isTsLintLanguage(language: string | undefined): language is TsLi
 	return (TS_LINT_LANGUAGES as readonly (string | undefined)[]).includes(language)
 }
 
-/** What the worker checks: the code, then the workspace's resource types. `export {}` makes the
- * file a module, so its `RT` namespace is local to it: it shadows the global `RT` an open editor
- * registered for its own workspace, and nothing this lint declares reaches other models. The
- * namespace is ambient, as in the editor's `rt.d.ts`, or its types would not be exported. The
- * code comes first so its diagnostics keep their line numbers. */
-export function buildLintSource(code: string, rtNamespace: string): string {
-	return `${code}\nexport {}\ndeclare ${rtNamespace}\n`
-}
-
 /** Of the packages imported, named as type acquisition names them, those whose exports are
- * `any`, which hides errors in their use: `untyped` has no declarations registered (a misspelled
- * or private package, one that ships no types, a lookup that failed), and `incomplete` had a
- * declaration file fail to download, `failedModules` naming the module of each failure.
+ * `any`, which hides errors in their use: `untyped` got no declarations (a misspelled or private
+ * package, one that ships no types, a lookup that failed), and `incomplete` had a declaration
+ * file fail to download, `failedModules` naming the module of each failure. `downloaded` holds
+ * the paths type acquisition gave the files it fetched (`/node_modules/<package>/...`).
  * Specifiers with a scheme (`bun:sqlite`) are runtime modules, typed by the runtime's package. */
 export function packageTypeGaps(
 	packages: readonly string[],
-	libPaths: readonly string[],
+	downloaded: readonly string[],
 	failedModules: ReadonlySet<string>
 ): { untyped: string[]; incomplete: string[] } {
-	// A package's `package.json` is registered whether or not it has types.
+	// A package's `package.json` is fetched whether or not it has types.
 	const has = (dir: string) =>
-		libPaths.some((p) => p.startsWith(`file:///node_modules/${dir}/`) && /\.d\.[cm]?ts$/.test(p))
+		downloaded.some((p) => p.startsWith(`/node_modules/${dir}/`) && /\.d\.[cm]?ts$/.test(p))
 	const untyped: string[] = []
 	const incomplete: string[] = []
 	for (const name of new Set(packages)) {
@@ -76,8 +68,7 @@ export function diagnosticsToLintResult(
 	const result: CodeLintResult = { errorCount: 0, warningCount: 0, errors: [], warnings: [] }
 	for (const d of diagnostics) {
 		const start = d.start ?? 0
-		// Past the code and its end of file is the resource-type namespace this lint appended.
-		if (start > code.length || ignoredCodes.includes(d.code)) continue
+		if (ignoredCodes.includes(d.code)) continue
 		const message = flatten(d.messageText)
 		if (CANNOT_FIND_MODULE.has(d.code) && skippedImports.some((i) => message.includes(`'${i}'`))) {
 			continue

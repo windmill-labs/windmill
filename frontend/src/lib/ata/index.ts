@@ -6,7 +6,6 @@ import {
 	getNPMVersionForModuleReference,
 	getNPMVersionsForModule,
 	isOverlimit,
-	limit,
 	type NPMTreeMeta,
 	type ResLimit
 } from './apis'
@@ -35,9 +34,6 @@ export interface ATABootstrapConfig {
 	depsParser: (code: string) => string[]
 	/** If you need a custom logger instead of the console global */
 	logger?: Logger
-	/** Leave queued downloads alone: by default a new instance cancels those of the previous one,
-	 * which are an open editor's when the instance is not the editor's. */
-	keepQueue?: boolean
 }
 
 type ModuleMeta = { state: 'loading' }
@@ -79,7 +75,6 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 	const moduleMap = new Map<string, ModuleMeta>()
 	const fsMap = new Map<string, string>()
 
-	if (!config.keepQueue) limit.clearQueue()
 	let estimatedToDownload = 0
 	let estimatedDownloaded = 0
 
@@ -289,6 +284,9 @@ function treeToDTSFiles(tree: NPMTreeMeta, vfsPrefix: string) {
 	const dtsRefs: ATADownload[] = []
 
 	for (const file of tree.files) {
+		// ATA loads every declaration as a root, bypassing typesVersions. Bun's TS 7.1
+		// import attributes declare module "*" and mask unresolved imports in Monaco's TS 5.9.
+		if (tree.moduleName === 'bun-types' && file.name.startsWith('/ts7.1/')) continue
 		if (file.name.endsWith('.d.ts')) {
 			dtsRefs.push({
 				moduleName: tree.moduleName,

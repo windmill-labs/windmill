@@ -4558,19 +4558,26 @@ export const globalTools: SessionTool<{}>[] = [
 			const parsed = getLintErrorsSchema.parse(ctx.args)
 			const { toolId, toolCallbacks } = ctx
 			toolCallbacks.setToolStatus(toolId, { content: `Checking "${parsed.path}"...` })
-			const target = await readLintTarget(ctx.workspace, parsed)
+			const incomplete = (reason: string) => {
+				toolCallbacks.setToolStatus(toolId, { content: 'Lint incomplete', error: reason })
+				return `The check did not complete: ${reason}. This is not a clean result.`
+			}
+			const read = () =>
+				readLintTarget(ctx.workspace, parsed).catch((e) => {
+					incomplete(e instanceof Error ? e.message : String(e))
+					throw e
+				})
+			const target = await read()
 			if (!isTsLintLanguage(target.language)) {
 				toolCallbacks.setToolStatus(toolId, { content: `No lint for ${target.language}` })
 				return `Linting is not available for ${target.language}: only bun, bunnative and nativets code can be checked. Test-run it instead.`
 			}
 			const { lintTypescriptCode } = await import('./headlessTsLint')
 			const outcome = await lintTypescriptCode(ctx.workspace, target.code, target.language)
-			if (outcome.status === 'incomplete') {
-				toolCallbacks.setToolStatus(toolId, {
-					content: 'Lint incomplete',
-					error: outcome.reason
-				})
-				return `The check did not complete: ${outcome.reason}. This is not a clean result.`
+			if (outcome.status === 'incomplete') return incomplete(outcome.reason)
+			const current = await read()
+			if (current.code !== target.code || current.language !== target.language) {
+				return incomplete('the code changed during the check. Lint again')
 			}
 			const { result, uncheckedImports, untypedPackages, incompletePackages } = outcome
 			const note =
@@ -4578,7 +4585,9 @@ export const globalTools: SessionTool<{}>[] = [
 					? `\n\nNot type-checked: what is imported from other workspace scripts (${uncheckedImports.join(', ')}).`
 					: '') +
 				(untypedPackages.length
-					? `\n\nNo types found for ${untypedPackages.join(', ')}: what it exports is not type-checked. Check the package name.`
+					? target.language === 'nativets'
+						? `\n\nnativets code is checked without package types, so what ${untypedPackages.join(', ')} exports is not type-checked.`
+						: `\n\nNo types found for ${untypedPackages.join(', ')}: what it exports is not type-checked. Check the package name.`
 					: '') +
 				(incompletePackages.length
 					? `\n\nSome type declarations of ${incompletePackages.join(', ')} did not download, so what it exports may not be type-checked. Lint again to retry the download.`
@@ -5111,10 +5120,16 @@ async function readLintTarget(
 		read.catch(() => {
 			throw new Error(`No draft or deployed ${type} at "${path}".`)
 		})
+	const source = (code: unknown, language: string | undefined) => {
+		if (typeof code !== 'string' || !language) {
+			throw new Error(`Could not read the ${type} code at "${path}".`)
+		}
+		return { code, language }
+	}
 	if (type === 'script') {
-		if (draft) return { code: (draft.value as string) ?? '', language: draft.language ?? '' }
+		if (draft) return source(draft.value, draft.language)
 		const script = await deployed(ScriptService.getScriptByPath({ workspace, path }))
-		return { code: script.content, language: script.language }
+		return source(script.content, script.language)
 	}
 	if (!module_id) throw new Error('module_id is required to lint a flow step.')
 	const flow = draft
@@ -5128,7 +5143,7 @@ async function readLintTarget(
 	if (step.value.type !== 'rawscript') {
 		throw new Error(`Step "${module_id}" is a ${step.value.type}, not inline script code.`)
 	}
-	return { code: step.value.content, language: step.value.language }
+	return source(step.value.content, step.value.language)
 }
 
 function operatingWorkspaceFromHelpers(helpers: unknown): string | undefined {

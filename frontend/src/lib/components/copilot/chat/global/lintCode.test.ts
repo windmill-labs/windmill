@@ -1,10 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import {
-	buildLintSource,
-	diagnosticsToLintResult,
-	packageTypeGaps,
-	type WorkerDiagnostic
-} from './lintCode'
+import { diagnosticsToLintResult, packageTypeGaps, type WorkerDiagnostic } from './lintCode'
 
 const code = [
 	"import { foo } from './sibling'",
@@ -17,18 +12,6 @@ const code = [
 function at(text: string, rest: Omit<WorkerDiagnostic, 'start'>): WorkerDiagnostic {
 	return { start: code.indexOf(text), ...rest }
 }
-
-describe('buildLintSource', () => {
-	it('keeps the code first and the resource types local to the module', () => {
-		const source = buildLintSource(code, 'namespace RT {\n  type Postgresql = {}\n}')
-		expect(source.startsWith(code + '\n')).toBe(true)
-		// Without `export {}` a file with no import or export is a script, and its RT is global;
-		// without `declare` the namespace's types are not exported.
-		expect(source.slice(code.length)).toBe(
-			'\nexport {}\ndeclare namespace RT {\n  type Postgresql = {}\n}\n'
-		)
-	})
-})
 
 describe('diagnosticsToLintResult', () => {
 	it('reports errors and warnings at their line and column, and drops the rest', () => {
@@ -52,15 +35,6 @@ describe('diagnosticsToLintResult', () => {
 		])
 		expect(result.warnings).toEqual([{ startLineNumber: 2, startColumn: 13, message: 'unused' }])
 		expect([result.errorCount, result.warningCount]).toEqual([1, 1])
-	})
-
-	it('drops what lies in the appended declarations', () => {
-		const result = diagnosticsToLintResult(
-			[{ start: code.length + 1, category: 1, code: 2304, messageText: 'x' }],
-			code,
-			[]
-		)
-		expect(result.errorCount).toBe(0)
 	})
 
 	it('keeps an error at the end of the code, where an unterminated string or block is reported', () => {
@@ -108,11 +82,11 @@ describe('diagnosticsToLintResult', () => {
 
 describe('packageTypeGaps', () => {
 	const libs = [
-		'file:///node_modules/lodash/index.d.ts',
-		'file:///node_modules/@types/node/fs.d.ts',
-		'file:///node_modules/@types/scope__pkg/index.d.ts',
-		'file:///node_modules/lodahs/package.json',
-		'file:///node_modules/zod@3/index.d.ts'
+		'/node_modules/lodash/index.d.ts',
+		'/node_modules/@types/node/fs.d.ts',
+		'/node_modules/@types/scope__pkg/index.d.ts',
+		'/node_modules/lodahs/package.json',
+		'/node_modules/zod@3/index.d.ts'
 	]
 
 	it('names the packages with no declarations of their own or from DefinitelyTyped', () => {
