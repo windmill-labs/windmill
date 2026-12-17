@@ -48,22 +48,12 @@ pub fn workspaced_service() -> Router {
 #[derive(Deserialize)]
 struct LinkedFlow {
     value: FlowValue,
-    path: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct LinkedCode {
-    path: String,
-    content: String,
-    language: windmill_common::scripts::ScriptLang,
-}
-
-/// What a test run would execute: a flow, inline code, and workspace scripts named by path.
+/// What a test run would execute: a flow, and workspace scripts named by path.
 #[derive(Deserialize)]
 struct LinkedDraftsRequest {
     flow: Option<LinkedFlow>,
-    #[serde(default)]
-    code: Vec<LinkedCode>,
     #[serde(default)]
     scripts: Vec<String>,
 }
@@ -76,27 +66,14 @@ async fn linked_drafts(
     Path(w_id): Path<String>,
     Json(req): Json<LinkedDraftsRequest>,
 ) -> Result<Json<Vec<String>>> {
-    use crate::draft_overlay::{DraftOverlay, Seed};
-    let mut overlay = DraftOverlay::load(&authed, &db, &user_db, &w_id, false).await?;
-    let mut seeds = Vec::new();
+    let mut overlay =
+        crate::draft_overlay::DraftOverlay::load(&authed, &db, &user_db, &w_id).await?;
     if let Some(mut flow) = req.flow {
-        seeds.extend(
-            overlay
-                .overlay_flow(&mut flow.value, flow.path.as_deref())
-                .await?,
-        );
+        overlay.overlay_flow(&mut flow.value).await?;
     }
     for path in req.scripts {
-        if let Some(code) = overlay.script_code(&path).await? {
-            seeds.push(Seed { path, content: code.content, language: code.language });
-        }
+        overlay.script_code(&path).await?;
     }
-    seeds.extend(req.code.into_iter().map(|c| Seed {
-        path: c.path,
-        content: c.content,
-        language: c.language,
-    }));
-    overlay.import_refs(seeds).await?;
     Ok(Json(overlay.used.into_iter().collect()))
 }
 

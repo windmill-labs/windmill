@@ -5114,9 +5114,27 @@ async fn store_raw_script_temp(
     Json(content): Json<String>,
 ) -> Result<Json<String>> {
     check_scopes(&authed, || "scripts:write".to_string())?;
-    Ok(Json(
-        windmill_common::cache::raw_script_temp::store(&db, &w_id, &content).await?,
-    ))
+
+    let hash = windmill_common::cache::raw_script_temp::compute_hash(&w_id, &content);
+
+    // Store to DB
+    sqlx::query!(
+        "INSERT INTO raw_script_temp (workspace_id, hash, content, created_at)
+         VALUES ($1, $2, $3, NOW())
+         ON CONFLICT (workspace_id, hash) DO UPDATE SET created_at = NOW()",
+        &w_id,
+        &hash,
+        &content
+    )
+    .execute(&db)
+    .await?;
+
+    // Clean up old entries (1 week TTL)
+    sqlx::query!("DELETE FROM raw_script_temp WHERE created_at < NOW() - INTERVAL '1 week'")
+        .execute(&db)
+        .await?;
+
+    Ok(Json(hash))
 }
 
 /// Compare local script content hashes with deployed versions.
