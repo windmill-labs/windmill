@@ -69,17 +69,23 @@ describe('app component rename', () => {
 		const code =
 			"a.x.replaceAll('a.', '') + fetch(\"https://a.b.com\") // a.x\n" +
 			'/* a.x */ a.x.match(/a.b/) + `a.x ${a.y + `${a.z}`}` + setValue(`a`) + 6 / a.x / 2\n' +
-			'data. a.x; if (f) /a.b/.test(t); (b) / a\n  .x; if (s.endsWith(")")) /a.b/.exec(s)'
+			'data. a.x; if (f) /a.b/.test(t); (b) / a\n  .x; if (s.endsWith(")")) /a.b/.exec(s)\n' +
+			'await /a.b/.test(t)'
 		expect(renameIdInCode(code, 'a', 'n')).toBe(
 			"n.x.replaceAll('a.', '') + fetch(\"https://a.b.com\") // a.x\n" +
 				'/* a.x */ n.x.match(/a.b/) + `a.x ${n.y + `${n.z}`}` + setValue(`n`) + 6 / n.x / 2\n' +
-				'data. a.x; if (f) /a.b/.test(t); (b) / n\n  .x; if (s.endsWith(")")) /a.b/.exec(s)'
+				'data. a.x; if (f) /a.b/.test(t); (b) / n\n  .x; if (s.endsWith(")")) /a.b/.exec(s)\n' +
+				'await /a.b/.test(t)'
 		)
 	})
 
 	it('rewrites template placeholders only, including ones holding braces', () => {
 		expect(renameIdInTemplate('a.b@x.com ${ {k: 1}.k + a.x } \\${a.y}', 'a', 'n')).toBe(
 			'a.b@x.com ${ {k: 1}.k + n.x } \\${a.y}'
+		)
+		// Raw backticks are literal text, as the runtime escapes them before evaluating.
+		expect(renameIdInTemplate("Use `a.x` if you're ready: ${a.y}", 'a', 'n')).toBe(
+			"Use `a.x` if you're ready: ${n.y}"
 		)
 	})
 

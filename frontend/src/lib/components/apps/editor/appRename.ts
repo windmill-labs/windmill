@@ -1,4 +1,5 @@
-import { tokenizer, tokTypes as tt, type Token } from 'acorn'
+import { parse, tokTypes as tt, type Token } from 'acorn'
+import { escapeTemplateBackticks } from '$lib/utils/templateLiteral'
 import type { App } from '../types'
 import { processSubcomponents } from '../utils'
 import { allItems, findGridItem } from './appUtilsCore'
@@ -51,16 +52,25 @@ const ID_LIST_KEYS = [
  * the user confirms every change.
  */
 export function renameIdInCode(code: string, from: string, to: string): string {
+	return applyEdits(code, referenceEdits(code, from), to)
+}
+
+function applyEdits(text: string, edits: [number, number][], to: string): string {
+	return edits.reduceRight((s, [start, end]) => s.slice(0, start) + to + s.slice(end), text)
+}
+
+/** The `[start, end)` spans of `code` that name component `from`. */
+function referenceEdits(code: string, from: string): [number, number][] {
 	// acorn's typings omit `value`, which every token carries (a name's text, a string's content).
 	const tokens: (Token & { value?: any })[] = []
 	try {
-		for (const t of tokenizer(code, {
+		// The parser, not the bare tokenizer: only it knows `await /re/` starts a regex.
+		parse(code, {
 			ecmaVersion: 'latest',
 			allowReturnOutsideFunction: true,
-			allowAwaitOutsideFunction: true
-		})) {
-			tokens.push(t)
-		}
+			allowAwaitOutsideFunction: true,
+			onToken: tokens
+		})
 	} catch {
 		// Code being edited can be invalid: rename what was read before the error.
 	}
@@ -85,12 +95,26 @@ export function renameIdInCode(code: string, from: string, to: string): string {
 				edits.push([b.start, b.end])
 		}
 	})
-	return edits.reduceRight((s, [start, end]) => s.slice(0, start) + to + s.slice(end), code)
+	return edits
 }
 
-/** Template text is literal outside `${...}`, so it is read as the body of a template literal. */
+/**
+ * Template text is stored raw and escaped by `escapeTemplateBackticks` before it runs, so it is
+ * read the same way; the spans found in the escaped text are mapped back onto the raw text.
+ */
 export function renameIdInTemplate(template: string, from: string, to: string): string {
-	return renameIdInCode('`' + template + '`', from, to).slice(1, -1)
+	const escaped = escapeTemplateBackticks(template)
+	// rawIndex[i] is the raw position of escaped[i]; escaping only inserts `\` before backticks.
+	const rawIndex: number[] = []
+	for (let i = 0; i < template.length; i++) {
+		if (escaped !== template && template[i] === '`') rawIndex.push(i)
+		rawIndex.push(i)
+	}
+	const edits = referenceEdits('`' + escaped + '`', from).map(([start, end]): [number, number] => [
+		rawIndex[start - 1],
+		rawIndex[end - 2] + 1
+	])
+	return applyEdits(template, edits, to)
 }
 
 function subcomponentRenames(app: App, oldId: string, newId: string): [string, string][] {
