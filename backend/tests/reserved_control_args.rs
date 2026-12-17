@@ -1005,6 +1005,18 @@ async fn dynamic_select_needs_the_callers_approval_of_the_version(
         },
     )
     .await?;
+    // An admin's versions run without asking, so the author is an ordinary member here.
+    sqlx::query("UPDATE usr SET is_admin = false, role = 'User' WHERE username = 'test-user'")
+        .execute(&db)
+        .await?;
+    // Only a sign-in session approves.
+    sqlx::query(
+        "INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin)
+         VALUES (encode(sha256('SESSION_TOKEN_2'::bytea), 'hex'), 'SESSION_TO', 'SESSION_TOKEN_2',
+                 'test2@windmill.dev', 'session', false)",
+    )
+    .execute(&db)
+    .await?;
     let select = json!({ "entrypoint_function": "zone", "args": {},
         "runnable_ref": { "source": "deployed", "path": path, "runnable_kind": "script" } });
 
@@ -1034,7 +1046,7 @@ async fn dynamic_select_needs_the_callers_approval_of_the_version(
     let approve = |version: &'static str| {
         post(
             &ws,
-            "SECRET_TOKEN_2",
+            "SESSION_TOKEN_2",
             "dynamic_select_approval",
             json!({ "path": path, "runnable_kind": "script", "version": version }),
         )
