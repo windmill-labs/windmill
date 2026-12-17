@@ -6,6 +6,12 @@ export type Changelog = {
 
 const changelogs: Changelog[] = [
 	{
+		label: 'Run AI steps and scripts on the workspace AI settings',
+		href: 'https://www.windmill.dev/changelog/workspace-models-in-flows-agents-and-scripts',
+		date: '2026-12-11'
+	},
+
+	{
 		label: 'AWS Bedrock support for Windmill AI',
 		href: 'https://www.windmill.dev/changelog/aws-bedrock',
 		date: '2025-11-19'
