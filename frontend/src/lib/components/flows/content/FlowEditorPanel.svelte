@@ -132,7 +132,6 @@
 		on:applyArgs
 		{onTestFlow}
 		{previewOpen}
-		{flowModuleSchemaMap}
 	/>
 {:else if selectedId === 'Result'}
 	<FlowResult {noEditor} {job} {isOwner} {suspendStatus} {onOpenDetails} />

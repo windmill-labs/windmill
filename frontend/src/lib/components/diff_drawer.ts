@@ -1,4 +1,60 @@
-import type { Value } from '$lib/utils'
+import { diffLines } from 'diff'
+import type { Script } from '$lib/gen'
+import { scriptLangToEditorLang } from '$lib/scripts'
+import { cleanValueProperties, replaceFalseWithUndefined, type Value } from '$lib/utils'
+import { orderedYamlStringify } from '$lib/utils/orderedYaml'
+
+export function prepareDiff(data: Value, isFlow = false) {
+	const metadata = cleanValueProperties(replaceFalseWithUndefined(data))
+	if (isFlow) delete metadata.version_id
+	const content = metadata['content']
+	if (content !== undefined) metadata['content'] = 'check content diff'
+	return {
+		lang: data.language ? scriptLangToEditorLang(data.language as Script['language']) : undefined,
+		content,
+		metadata: orderedYamlStringify(metadata)
+	}
+}
+
+export function countDiffLines(before: string, after: string) {
+	const changes = diffLines(before, after, { timeout: 50 })
+	if (!changes) return undefined
+	let added = 0
+	let removed = 0
+	for (const change of changes) {
+		if (change.added) added += change.count
+		if (change.removed) removed += change.count
+	}
+	return { added, removed }
+}
+
+export type DiffSummary = { counts: ReturnType<typeof countDiffLines> }
+
+export function diffMenuLabel({ counts }: DiffSummary) {
+	return counts ? `Diff +${counts.added} −${counts.removed}` : 'Diff'
+}
+
+export function summarizeDiff(
+	before: { metadata: string; content?: string },
+	after: { metadata: string; content?: string }
+): DiffSummary | undefined {
+	const contentChanged = before.content !== after.content
+	const metadataChanged = before.metadata !== after.metadata
+	if (!contentChanged && !metadataChanged) return undefined
+
+	const content = contentChanged
+		? countDiffLines(before.content ?? '', after.content ?? '')
+		: { added: 0, removed: 0 }
+	const metadata = metadataChanged
+		? countDiffLines(before.metadata, after.metadata)
+		: { added: 0, removed: 0 }
+	return {
+		counts:
+			content && metadata
+				? { added: content.added + metadata.added, removed: content.removed + metadata.removed }
+				: undefined
+	}
+}
 
 export type DiffVersionOption = {
 	/** Opaque to the drawer — a script hash, a flow version id, an app version id. */

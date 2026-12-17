@@ -154,7 +154,8 @@
 				if ('value' in importRaw) {
 					seedSummary = importRaw.summary ?? ''
 					seedValue = importRaw.value
-					seedPolicy = importRaw.policy ?? emptyPolicy
+					// The import becomes a new app, which runs isolated whatever the file says.
+					seedPolicy = importRaw.policy ? { ...importRaw.policy, sandbox: true } : emptyPolicy
 				} else {
 					seedValue = importRaw
 				}
@@ -243,6 +244,11 @@
 			getDraft
 		})
 		if (tok !== loadAppToken) return
+		// This editor renders the value in the page, which only a low-code app is made for.
+		if (!backendApp.no_deployed && backendApp.raw_app) {
+			goto(`/apps_raw/edit/${page.params.path ?? ''}${page.url.search}`, { replaceState: true })
+			return
+		}
 		// A draft-only app has no page for Home's card to open.
 		if (!backendApp.no_deployed) {
 			recentItems.record($workspaceStore!, {
@@ -547,6 +553,7 @@
 							<AppEditor
 								ownsPageHeader
 								{fromHub}
+								detailsHref={(path) => `/apps/get/${path}?workspace=${$workspaceStore}`}
 								onSavedNewAppPath={(url) => {
 									goto(`/apps/edit/${url}`)
 									if (app) {

@@ -24,8 +24,6 @@ pub struct Authed {
     pub mcp_client: Option<String>,
     /// See `ApiAuthed::capabilities`.
     pub capabilities: Option<RoleCapabilities>,
-    /// See `ApiAuthed::extra_scopes`.
-    pub extra_scopes: Option<Vec<String>>,
 }
 
 impl Authed {
@@ -40,7 +38,6 @@ impl Authed {
             scopes: &self.scopes,
             token_prefix: &self.token_prefix,
             capabilities: self.capabilities,
-            confined: crate::scopes::is_confined(self.extra_scopes.as_deref()),
         }
     }
 }
@@ -57,8 +54,6 @@ pub struct AuthedRef<'a> {
     pub scopes: &'a Option<Vec<String>>,
     pub token_prefix: &'a Option<String>,
     pub capabilities: Option<RoleCapabilities>,
-    /// Its `extra_scopes` hold [`CONFINED_SCOPE`](crate::scopes::CONFINED_SCOPE).
-    pub confined: bool,
 }
 
 impl Authable for AuthedRef<'_> {

@@ -4,8 +4,6 @@
 	import ContextElementBadge from './ContextElementBadge.svelte'
 	import AssistantMessage from './AssistantMessage.svelte'
 	import { getChatViewHost } from './chatViewHost'
-	import { Button } from '$lib/components/common'
-	import { Undo2Icon } from 'lucide-svelte'
 	import AIChatInput from './AIChatInput.svelte'
 	import { createAttachedFileContextElement, type ContextElement } from './context'
 	import ToolExecutionDisplay from './ToolExecutionDisplay.svelte'
@@ -216,30 +214,6 @@
 						</div>
 					{/if}
 				{/if}
-			</div>
-		{/if}
-		{#if message.role === 'user' && message.snapshot}
-			<div
-				class="mx-2 text-2xs text-tertiary flex flex-row items-center justify-between gap-2 mt-2"
-			>
-				Saved {message.snapshot.type === 'flow' ? 'a flow' : 'an app'} snapshot
-				<Button
-					unifiedSize="xs"
-					variant="subtle"
-					on:click={() => {
-						if (message.snapshot) {
-							if (message.snapshot.type === 'flow') {
-								chatHost.flowAiChatHelpers?.revertToSnapshot(message.snapshot.value)
-							} else if (message.snapshot.type === 'app') {
-								chatHost.appAiChatHelpers?.revertToSnapshot(message.snapshot.value)
-							}
-						}
-					}}
-					title="Revert to snapshot"
-					startIcon={{ icon: Undo2Icon }}
-				>
-					Revert
-				</Button>
 			</div>
 		{/if}
 	</div>

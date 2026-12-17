@@ -1,6 +1,6 @@
 [package]
 name = "windmill"
-version = "1.910.0"
+version = "1.912.0"
 authors.workspace = true
 edition.workspace = true
 
@@ -89,7 +89,7 @@ members = [
 exclude = ["./windmill-duckdb-ffi-internal", "./parsers/windmill-parser-wasm"]
 
 [workspace.package]
-version = "1.910.0"
+version = "1.912.0"
 authors = ["Ruben Fiszel <ruben@windmill.dev>"]
 edition = "2021"
 
@@ -137,7 +137,7 @@ parquet = ["windmill-api/parquet", "windmill-common/parquet", "windmill-object-s
 prometheus = ["windmill-common/prometheus", "windmill-api/prometheus", "windmill-worker/prometheus", "windmill-queue/prometheus", "dep:prometheus"]
 flow_testing = ["windmill-worker/flow_testing"]
 failpoints = ["windmill-worker/failpoints", "windmill-queue/failpoints"]
-quickjs = ["windmill-worker/quickjs", "windmill-api/quickjs"]
+quickjs = ["windmill-worker/quickjs", "windmill-api/quickjs", "windmill-jseval/quickjs"]
 openidconnect = ["windmill-api/openidconnect", "windmill-common/openidconnect", "windmill-object-store/openidconnect"]
 cloud = ["windmill-queue/cloud", "windmill-worker/cloud", "windmill-common/cloud", "windmill-api/cloud"]
 jemalloc = ["windmill-common/jemalloc", "dep:tikv-jemallocator", "dep:tikv-jemalloc-sys", "dep:tikv-jemalloc-ctl"]
@@ -290,6 +290,7 @@ postgres-protocol = { git = "https://github.com/windmill-labs/rust-postgres", re
 [dependencies]
 anyhow.workspace = true
 windmill-parse-helper.workspace = true
+windmill-jseval.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 dotenv.workspace = true

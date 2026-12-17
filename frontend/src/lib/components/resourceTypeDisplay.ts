@@ -290,5 +290,8 @@ export function resourceTypesToList(resourceType: string | undefined): (string |
 	if (resourceType === 'snowflake') return ['snowflake', 'snowflake_oauth']
 	// gcloud scripts also take a google_service_account key
 	if (resourceType === 'gcloud') return ['gcloud', 'google_service_account']
+	// gcp_service_account is the deprecated type for the same key JSON
+	if (resourceType === 'google_service_account')
+		return ['google_service_account', 'gcp_service_account']
 	return [resourceType]
 }
