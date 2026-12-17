@@ -6,6 +6,7 @@
 		collectTransformRefs
 	} from './deployDependencies'
 	import { enterpriseLicense, superadmin } from '$lib/stores'
+	import { sendUserToast } from '$lib/toast'
 	import {
 		AppService,
 		FlowService,
@@ -401,6 +402,7 @@
 		if (result.success) {
 			allAlreadyExists[statusPath] = true
 			deploymentStatus[statusPath] = { status: 'deployed' }
+			if (result.notice) sendUserToast(result.notice, 'warning')
 		} else {
 			deploymentStatus[statusPath] = { status: 'failed', error: result.error }
 		}

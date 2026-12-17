@@ -33,11 +33,21 @@ async fn create_app(
             "path": path,
             "summary": "Embedded with an external JWT",
             "value": {},
-            "policy": { "execution_mode": "publisher", "triggerables": {}, "sandbox": sandbox }
+            "policy": { "execution_mode": "publisher", "triggerables": {} }
         }))
         .send()
         .await?;
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    if !sandbox {
+        // Only an app that predates new apps running isolated may run unsandboxed.
+        sqlx::query(
+            "UPDATE app SET sandbox_optional = true,
+                 policy = jsonb_set(policy, '{sandbox}', 'false') WHERE path = $1",
+        )
+        .bind(path)
+        .execute(db)
+        .await?;
+    }
     // Read access through the group the JWT claims, as a publisher-mode app requires.
     sqlx::query("UPDATE app SET extra_perms = '{\"g/all\": false}' WHERE path = $1")
         .bind(path)

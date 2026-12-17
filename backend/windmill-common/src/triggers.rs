@@ -6,6 +6,11 @@ pub use windmill_types::triggers::*;
 lazy_static! {
     pub static ref RUNNABLE_FORMAT_VERSION_CACHE: Cache<RunnableFormatCacheKey, RunnableFormat> =
         Cache::new(1000);
+    /// Why the preprocessor of a runnable version cannot be read, for one whose parse fails the
+    /// same way every time: each trigger call then fails at once instead of parsing it again.
+    /// Removed wherever [`RUNNABLE_FORMAT_VERSION_CACHE`] is.
+    pub static ref RUNNABLE_FORMAT_FAILURE_CACHE: Cache<RunnableFormatCacheKey, String> =
+        Cache::new(1000);
 }
 
 /// Marks a moved trigger as not yet re-pointed at its new path.

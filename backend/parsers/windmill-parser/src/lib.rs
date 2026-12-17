@@ -343,8 +343,9 @@ fn check_parser_stack(source: &str, max_stack: usize) -> Result<usize, String> {
     let estimate = parser_stack_estimate(source);
     if estimate > max_stack {
         return Err(format!(
-            "parsing the script could take up to {} MiB of stack, over the limit of \
-             {} MiB (raise it with the PARSER_MAX_STACK_BYTES environment variable)",
+            "parsing the script could take up to {} MiB of stack, over the limit of {} MiB: \
+             split long expressions or deeply nested code into smaller functions (an instance \
+             administrator can raise this limit)",
             estimate.div_ceil(1024 * 1024),
             max_stack / (1024 * 1024)
         ));
@@ -372,20 +373,21 @@ fn check_parsed_source_with(
     if source.len() > max_bytes {
         return Err(format!(
             "the script is {} bytes, over the limit of {max_bytes} bytes its signature is parsed \
-             from (raise it with the PARSER_MAX_SOURCE_BYTES environment variable)",
+             from: move large data out of the code, into a resource, a variable or a file (an \
+             instance administrator can raise this limit)",
             source.len()
         ));
     }
     if bracket_nesting_exceeds(source, max_nesting) {
         return Err(format!(
-            "the script nests brackets more than {max_nesting} levels deep (raise the limit with \
-             the PARSER_MAX_BRACKET_NESTING environment variable)"
+            "the script nests brackets more than {max_nesting} levels deep: move inner parts into \
+             variables or functions of their own (an instance administrator can raise this limit)"
         ));
     }
     if prefix_operator_run_exceeds(source, max_prefix_run) {
         return Err(format!(
-            "the script chains more than {max_prefix_run} prefix operators in a row (raise the \
-             limit with the PARSER_MAX_PREFIX_OPERATOR_RUN environment variable)"
+            "the script chains more than {max_prefix_run} prefix operators in a row: shorten the \
+             chain (an instance administrator can raise this limit)"
         ));
     }
     Ok(())
@@ -750,7 +752,7 @@ mod test {
         let limit = parser_stack_estimate(&sums);
         assert_eq!(check_parser_stack(&sums, limit), Ok(limit));
         let err = check_parser_stack(&arrows, limit).unwrap_err();
-        assert!(err.contains("PARSER_MAX_STACK_BYTES"), "{err}");
+        assert!(err.contains("MiB of stack"), "{err}");
         assert!(parser_stack_estimate(&arrows) > 4 * limit);
     }
 

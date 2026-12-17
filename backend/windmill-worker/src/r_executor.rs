@@ -56,8 +56,9 @@ const DEFAULT_CRAN_REPO_URL: &str = "https://cloud.r-project.org";
 const R_LIBS_SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
 
 /// Bumped whenever the shape of an installed-package directory or its instance-cache tarball
-/// changes, so entries written under an earlier layout are never found or reused.
-const CACHE_LAYOUT_VERSION: &str = "v2";
+/// changes, or what a build is keyed by, so entries written under an earlier rule are never
+/// found or reused.
+const CACHE_LAYOUT_VERSION: &str = "v3";
 
 /// A repository URL without its credentials or trailing slash, so a rotated mirror password or
 /// a stray slash does not change the key it feeds.
@@ -73,20 +74,74 @@ fn normalize_repo_url(url: &str) -> String {
     url.trim_end_matches('/').to_string()
 }
 
-/// A short key for the whole set of repositories a package is built against: not only its own,
-/// but every repository named anywhere in the same lock. Every package build runs with all the
-/// lock's other package directories on its library path, so building one package can load code
-/// from any package of the lock; keying each shared directory by the whole set means a directory
-/// is only ever reused by a lock built against the identical set of repositories, and a package
-/// a lock installs from an unusual repository can never land in a directory another lock reuses.
-fn lock_repo_digest(repo_urls: impl IntoIterator<Item = String>) -> String {
-    let mut normalized = repo_urls
+/// The key of one package build in the directories and archives every workspace shares. It
+/// names the package and, for it and each package it is built against, the version and the
+/// repository it comes from: a build compiles against and loads those packages, so two locks
+/// share a build only when all of them match. Builds made inside the install sandbox and builds
+/// made without it never share a key.
+fn package_build_key<'a>(
+    built_from: impl IntoIterator<Item = (&'a str, &'a str, String)>,
+    sandboxed: bool,
+) -> String {
+    let mut entries = built_from
         .into_iter()
-        .map(|url| normalize_repo_url(&url))
+        .map(|(name, version, repo)| format!("{name}@{version} {}", normalize_repo_url(&repo)))
         .collect_vec();
-    normalized.sort();
-    normalized.dedup();
-    calculate_hash(&normalized.join("\n"))[..12].to_string()
+    entries.sort();
+    entries.dedup();
+    let isolation = if sandboxed {
+        "sandboxed"
+    } else {
+        "unsandboxed"
+    };
+    format!("{isolation}-{}", calculate_hash(&entries.join("\n")))
+}
+
+/// Every package `root` is built against, through the lock's own dependency fields, as indexes
+/// into `packages`. Dependencies the lock does not hold (base packages) are left out.
+fn build_closure(packages: &[RenvPackage], root: usize) -> Vec<usize> {
+    let index: HashMap<&str, usize> = packages
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.name.as_str(), i))
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut queue = vec![root];
+    while let Some(i) = queue.pop() {
+        for dep in &packages[i].dependencies {
+            if let Some(&j) = index.get(dep.as_str()) {
+                if j != root && seen.insert(j) {
+                    queue.push(j);
+                }
+            }
+        }
+    }
+    seen.into_iter().collect()
+}
+
+/// The packages a lock record names as dependencies: Depends, Imports, LinkingTo and renv's
+/// Requirements, as names.
+fn record_dependencies(pkg: &serde_json::Value) -> Vec<String> {
+    let mut deps = vec![];
+    for f in ["Depends", "Imports", "LinkingTo", "Requirements"] {
+        let entries = match pkg.get(f) {
+            Some(serde_json::Value::Array(a)) => a
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect_vec(),
+            Some(serde_json::Value::String(s)) => s.split(',').map(str::to_string).collect(),
+            _ => vec![],
+        };
+        deps.extend(entries.iter().filter_map(|e| {
+            e.split(|c: char| c.is_whitespace() || c == '(')
+                .find(|s| !s.is_empty())
+                .map(str::to_string)
+        }));
+    }
+    deps.retain(|d| d != "R");
+    deps.sort();
+    deps.dedup();
+    deps
 }
 
 /// The CRAN mirror configured for this workspace (or instance), if any.
@@ -1087,7 +1142,7 @@ struct RenvPackage {
     name: String,
     version: String,
     repo_url: String,
-    /// Package names from Imports + Depends fields
+    /// Package names from the record's dependency fields (see `record_dependencies`)
     dependencies: Vec<String>,
 }
 
@@ -1171,18 +1226,7 @@ fn parse_renv_lock(lockfile: &str) -> Result<Vec<RenvPackage>, Error> {
             .cloned()
             .unwrap_or_else(|| DEFAULT_CRAN_REPO_URL.to_string());
 
-        let mut dependencies = vec![];
-        if let Some(imports) = pkg.get("Imports").and_then(|v| v.as_array()) {
-            for entry in imports {
-                if let Some(s) = entry.as_str() {
-                    // Entries look like "cli (>= 3.6.2)" — take just the name
-                    let name = s.split_whitespace().next().unwrap_or("");
-                    if !name.is_empty() && name != "R" {
-                        dependencies.push(name.to_string());
-                    }
-                }
-            }
-        }
+        let dependencies = record_dependencies(pkg);
 
         // Skip renv itself — it's already loaded and reinstalling it while
         // loaded triggers a noisy "Restart your R session" message.
@@ -1281,23 +1325,7 @@ fn check_resolved_lock<'a>(
         if !repo_ok {
             return Err(format!("{name} is not from the configured repository"));
         }
-        let mut deps = vec![];
-        for f in ["Depends", "Imports", "LinkingTo", "Requirements"] {
-            let entries = match pkg.get(f) {
-                Some(serde_json::Value::Array(a)) => a
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect_vec(),
-                Some(serde_json::Value::String(s)) => s.split(',').map(str::to_string).collect(),
-                _ => vec![],
-            };
-            deps.extend(entries.iter().filter_map(|e| {
-                e.split(|c: char| c.is_whitespace() || c == '(')
-                    .find(|s| !s.is_empty())
-                    .map(str::to_string)
-            }));
-        }
-        requires.insert(name.to_string(), deps);
+        requires.insert(name.to_string(), record_dependencies(pkg));
     }
 
     let mut reached = std::collections::HashSet::new();
@@ -1318,8 +1346,8 @@ fn check_resolved_lock<'a>(
 }
 
 /// Installs the lock's packages and returns the directories to put on the library path: one per
-/// package, keyed by its version and the R `major.minor`, so that versions and R installs
-/// sharing a worker cache never see each other's builds.
+/// package, keyed by the R `major.minor` and `package_build_key`, so that builds sharing a
+/// worker cache or the instance cache never see each other unless they would be identical.
 async fn install<'a>(
     args: &mut JobHandlerInput<'a>,
     lockfile: &str,
@@ -1343,14 +1371,25 @@ async fn install<'a>(
     let custom_repo =
         configured_cran_repo_url(&args.job.id, &args.job.workspace_id, args.conn).await;
     let repo_of = |p: &RenvPackage| custom_repo.clone().unwrap_or_else(|| p.repo_url.clone());
-    // Every workspace shares these directories. A package build loads code from the lock's other
-    // packages, so the directory is keyed by the whole lock's repositories, not just the one the
-    // package itself came from: a lock mixing repositories can never reuse, or write into, a
-    // directory a single-repository lock reuses.
-    let repo_digest = lock_repo_digest(packages.iter().map(|p| repo_of(p)));
-    let outer_dir =
-        |p: &RenvPackage| format!("{lib_root}/{repo_digest}/{}_{}_outer", p.name, p.version);
-    let lib_dirs = packages.iter().map(|p| outer_dir(p)).collect_vec();
+    let closures = (0..packages.len())
+        .map(|i| build_closure(&packages, i))
+        .collect_vec();
+    let keys = packages
+        .iter()
+        .zip(&closures)
+        .map(|(p, closure)| {
+            let built_from = std::iter::once(p).chain(closure.iter().map(|&j| &packages[j]));
+            package_build_key(
+                built_from.map(|q| (q.name.as_str(), q.version.as_str(), repo_of(q))),
+                jailed,
+            )
+        })
+        .collect_vec();
+    let lib_dirs = packages
+        .iter()
+        .zip(&keys)
+        .map(|(p, key)| format!("{lib_root}/{key}/{}_{}_outer", p.name, p.version))
+        .collect_vec();
     if packages.is_empty() {
         return Ok(lib_dirs);
     }
@@ -1360,31 +1399,30 @@ async fn install<'a>(
         pkg: String,
         version: String,
         repo_url: String,
-        /// The lock's other packages, which a source build loads while installing.
+        /// The packages this one is built against, which a source build loads while installing.
         other_libs: Vec<String>,
     }
 
     // Build dependency graph for topological layering
     let mut graph = DependencyGraph::new();
-    for renv_pkg in &packages {
+    for (i, renv_pkg) in packages.iter().enumerate() {
         let handle = format!(
             "{}-{}-r{}-{}-{}",
             renv_pkg.name,
             renv_pkg.version,
             runtime.minor(),
             CACHE_LAYOUT_VERSION,
-            repo_digest
+            keys[i]
         );
         // renv uses staged installation: it builds to a temp dir then rename()s onto
         // the target. If the target is a bind mount point, rename fails with
         // "target file already exists". We work around this by mounting the parent
         // (wrapper) dir at /install so renv can freely create /install/{pkg}/ via rename.
-        let pkg_outer = outer_dir(renv_pkg);
+        let pkg_outer = lib_dirs[i].clone();
         let path = format!("{}/{}", pkg_outer, renv_pkg.name);
-        let other_libs = lib_dirs
+        let other_libs = closures[i]
             .iter()
-            .filter(|d| **d != pkg_outer)
-            .cloned()
+            .map(|&j| lib_dirs[j].clone())
             .collect_vec();
         graph.insert(
             renv_pkg.name.clone(),
@@ -1404,8 +1442,9 @@ async fn install<'a>(
     }
 
     let job_dir = args.job_dir.to_owned();
-    // A package build runs package code: its /tmp is a directory of its own, discarded
-    // afterwards, rather than the job dir.
+    // A package build runs package code, which can leave files where the next R process reads
+    // them at start-up. Each package gets a directory of its own under this one as its home,
+    // /tmp and working directory, discarded with it after the install.
     let install_tmp = JobStagingDir::new(&job_dir, "r-install").await?;
     let install_tmp_path = install_tmp.path.clone();
     let rscript = runtime.rscript.clone();
@@ -1419,7 +1458,8 @@ async fn install<'a>(
         *R_CONCURRENT_DOWNLOADS,
         move |dependency| {
             let job_dir = job_dir.clone();
-            let install_tmp = install_tmp_path.clone();
+            let install_home = format!("{install_tmp_path}/{}", dependency.custom_payload.pkg);
+            std::fs::create_dir_all(&install_home)?;
             // pkg_outer is the wrapper dir mounted rw at /install inside nsjail.
             // renv creates /install/{pkg}/ inside it via staged rename.
             let pkg_outer = dependency
@@ -1432,7 +1472,7 @@ async fn install<'a>(
             let mut cmd = if jailed {
                 let nsjail_proto = format!("{}.install.config.proto", Uuid::new_v4());
                 let config_content = NSJAIL_CONFIG_INSTALL_R_CONTENT
-                    .replace("{STAGING_DIR}", &install_tmp)
+                    .replace("{STAGING_DIR}", &install_home)
                     .replace("{PKG_DIR}", &pkg_outer)
                     .replace("{LIB_ROOT}", &lib_root_c)
                     .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
@@ -1458,15 +1498,36 @@ async fn install<'a>(
             let verbose_r = if verbose { "TRUE" } else { "FALSE" };
             let install_verbose_r = if install_verbose { "TRUE" } else { "FALSE" };
             let install_lib = if jailed { "/install".to_string() } else { pkg_outer.clone() };
+            // The build reads no start-up file, user library or user Makevars: `--vanilla`
+            // covers the Rscript process, and these variables the R processes it starts
+            // (R CMD INSTALL and the processes that one starts), which do not get the flag.
+            // Each names a file in this package's own home that does not exist, so R reads none.
+            let home = if jailed { "/tmp".to_string() } else { install_home.clone() };
+            let none = format!("{home}/.none");
             cmd.env_clear()
-                .current_dir(&install_tmp)
+                .current_dir(&install_home)
                 .env("PATH", PATH_ENV.as_str())
                 // On Windows, renv needs SystemRoot (winsock init — without it DNS
-                // and sockets fail) and LOCALAPPDATA (its cache root) to install.
+                // and sockets fail) and LOCALAPPDATA to install.
                 .envs(WIN_ENVS.to_vec())
-                .envs(R_PROXY_ENVS.clone());
+                .envs(R_PROXY_ENVS.clone())
+                .env("HOME", &home)
+                .env("TMPDIR", &home)
+                .env("RENV_PATHS_ROOT", format!("{home}/renv"))
+                .envs(
+                    [
+                        "R_PROFILE_USER",
+                        "R_ENVIRON_USER",
+                        "R_PROFILE",
+                        "R_ENVIRON",
+                        "R_MAKEVARS_USER",
+                        "R_LIBS_USER",
+                    ]
+                    .map(|var| (var, none.as_str())),
+                );
             cmd
                 .args(&[
+                    "--vanilla",
                     "-e",
                     &format!(
                         r#"options(repos = c(CRAN = "{repo}"), renv.verbose = {verbose_r}, renv.config.install.verbose = {install_verbose_r}, renv.config.restart.enabled = FALSE); renv::install("{pkg}@{version}", library = c("{lib}"{other_libs}), dependencies = FALSE)"#,
@@ -1724,10 +1785,10 @@ tryCatch({{
 #[cfg(test)]
 mod tests {
     use super::{
-        check_resolved_lock, escape_r_double_quoted, lock_repo_digest, parse_renv_lock,
-        requested_r_version, restore_dir_write_permissions, rewrite_source_imports,
-        strip_repo_credentials, validate_renv_package, version_matches, RDeps,
-        DEFAULT_CRAN_REPO_URL,
+        build_closure, check_resolved_lock, escape_r_double_quoted, package_build_key,
+        parse_renv_lock, requested_r_version, restore_dir_write_permissions,
+        rewrite_source_imports, strip_repo_credentials, validate_renv_package, version_matches,
+        RDeps, DEFAULT_CRAN_REPO_URL,
     };
 
     #[test]
@@ -1941,28 +2002,61 @@ mod tests {
     }
 
     #[test]
-    fn test_lock_repo_digest_isolates_mixed_repositories() {
-        let cran = || "https://cloud.r-project.org".to_string();
-        let other = || "https://packages.example.com/cran".to_string();
+    fn test_package_build_key_covers_what_the_build_is_built_against() {
+        let lock = |c_version: &str, c_repo: &str, d_version: &str| {
+            format!(
+                r#"{{"R": {{"Version": "4.4.1", "Repositories": [
+                    {{"Name": "CRAN", "URL": "https://cloud.r-project.org"}},
+                    {{"Name": "OTHER", "URL": "{c_repo}"}}]}},
+                "Packages": {{
+                "a": {{"Package": "a", "Version": "1.0", "Repository": "CRAN", "Depends": ["R (>= 4.0)"], "Imports": ["b (>= 1.0)", "utils"]}},
+                "b": {{"Package": "b", "Version": "1.0", "Repository": "CRAN", "LinkingTo": "c"}},
+                "c": {{"Package": "c", "Version": "{c_version}", "Repository": "OTHER"}},
+                "d": {{"Package": "d", "Version": "{d_version}", "Repository": "CRAN"}}}}}}"#
+            )
+        };
+        let key_of_a = |lock: &str, sandboxed: bool| {
+            let packages = parse_renv_lock(lock).unwrap();
+            let a = packages.iter().position(|p| p.name == "a").unwrap();
+            let closure = build_closure(&packages, a);
+            let built_from = std::iter::once(a).chain(closure).map(|i| &packages[i]);
+            package_build_key(
+                built_from.map(|p| (p.name.as_str(), p.version.as_str(), p.repo_url.clone())),
+                sandboxed,
+            )
+        };
+        let base = key_of_a(&lock("2.0", "https://other.example.com/cran", "1.0"), true);
 
-        // A lock whose packages all come from one repository keys the same whichever package
-        // list it is, and regardless of order or duplicates, so ordinary locks keep sharing a
-        // worker's installed-package directories.
-        let single = lock_repo_digest([cran(), cran()]);
-        assert_eq!(single, lock_repo_digest([cran()]));
-
-        // Adding a second repository to the lock changes the key for every package, so a lock
-        // that mixes repositories never reuses, nor writes into, the directory of a lock that
-        // does not name that repository.
-        let mixed = lock_repo_digest([cran(), other()]);
-        assert_ne!(mixed, single);
-        assert_eq!(mixed, lock_repo_digest([other(), cran()]));
-
-        // Credentials and a trailing slash do not change the key: a rotated mirror password
-        // keeps the cache.
+        // A package the build does not use leaves the key, and so the shared build, unchanged.
         assert_eq!(
-            lock_repo_digest(["https://user:secret@packages.example.com/cran/".to_string()]),
-            lock_repo_digest([other()]),
+            base,
+            key_of_a(&lock("2.0", "https://other.example.com/cran", "9.9"), true)
+        );
+        // Credentials and a trailing slash in a repository URL do not change it either.
+        assert_eq!(
+            base,
+            key_of_a(
+                &lock("2.0", "https://u:secret@other.example.com/cran/", "1.0"),
+                true
+            )
+        );
+        // A dependency reached through Imports then LinkingTo is part of it: its version and
+        // its repository.
+        assert_ne!(
+            base,
+            key_of_a(&lock("2.1", "https://other.example.com/cran", "1.0"), true)
+        );
+        assert_ne!(
+            base,
+            key_of_a(
+                &lock("2.0", "https://elsewhere.example.com/cran", "1.0"),
+                true
+            )
+        );
+        // A build made outside the install sandbox never shares a key with one made inside it.
+        assert_ne!(
+            base,
+            key_of_a(&lock("2.0", "https://other.example.com/cran", "1.0"), false)
         );
     }
 

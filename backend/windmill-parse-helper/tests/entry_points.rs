@@ -52,16 +52,37 @@ const ENTRY_POINTS: &[&str] = &[
     "parse_delegate_to_git_repo",
     "parse_ruby_signature",
     "parse_ruby_requirements",
+    "deno_ast::parse_module",
+    "serde_yml::from_str",
+    "serde_yml::from_slice",
 ];
 
 /// Directories (relative to `backend/`) whose code may call the parsers directly.
 const ALLOWED_DIRS: &[&str] = &["parsers/", "windmill-parse-helper/", "target/"];
 
 /// Single files that may, each with its reason.
-const ALLOWED_FILES: &[(&str, &str)] = &[(
-    "tests/nativets_dedicated.rs",
-    "a test comparing the native runtime's argument order with the parser's",
-)];
+const ALLOWED_FILES: &[(&str, &str)] = &[
+    (
+        "tests/nativets_dedicated.rs",
+        "a test comparing the native runtime's argument order with the parser's",
+    ),
+    (
+        "windmill-runtime-nativets/build.rs",
+        "transpiles the runtime's own bundled sources at build time",
+    ),
+    (
+        "src/main.rs",
+        "reads the instance configuration file the operator writes",
+    ),
+    (
+        "windmill-operator/src/configmap_ee.rs",
+        "reads the Kubernetes ConfigMap the operator writes",
+    ),
+    (
+        "windmill-types/tests/listable_script_openapi.rs",
+        "a test reading the repository's OpenAPI spec",
+    ),
+];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {

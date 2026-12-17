@@ -74,6 +74,7 @@ use windmill_common::{
         DISABLE_HUB_SETTING, EMAIL_DOMAIN_SETTING, ENV_SETTINGS, EXTERNAL_INSTANCE_PG_SETTING,
         GITHUB_APP_WEBHOOK_BASE_URL_SETTING, HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING,
         HTTP_ROUTE_WORKSPACED_ROUTE_SETTING, HUB_ACCESSIBLE_URL_SETTING, HUB_BASE_URL_SETTING,
+        STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING,
         INSTANCE_BANNER_SETTING, INSTANCE_PYTHON_VERSION_SETTING,
         MAX_RETENTION_OVERRIDE_WORKSPACES, MAX_TOKEN_EXPIRATION_DAYS_SETTING,
         MCP_DISABLE_TOKEN_QUERY_PARAM_SETTING, RETENTION_PERIOD_SECS_OVERRIDES_SETTING,
@@ -1243,6 +1244,13 @@ async fn run_setting_pre_write_hook(
                 }
             }
         }
+        STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING => {
+            if !value.is_boolean() && !value.is_null() {
+                return Err(error::Error::BadRequest(format!(
+                    "{STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING} setting expected to be boolean"
+                )));
+            }
+        }
         HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING => {
             // Rejected at write time rather than at boot: a mistyped origin
             // matches no request, so it would silently block the very app it
@@ -1631,6 +1639,8 @@ pub async fn get_global_setting(
         // browser discovers the list by reading Access-Control-Allow-Origin off
         // a response.
         && key != HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING
+        // The route editor tells whoever picks a static website how it will be served.
+        && key != STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING
         && key != WS_BASE_URL_SETTING
         && key != INSTANCE_BANNER_SETTING
         // The token form reads it to stop offering expirations the server would shorten.

@@ -99,6 +99,8 @@ deployment_metadata: workspace_id(char), path(char), script_hash(bigint), app_ve
   FK: (workspace_id) -> workspace(id)
 draft: workspace_id(char), path(char), typ(draft_type), value(json), created_at(ts)
   FK: (workspace_id) -> workspace(id)
+dynamic_select_approval: workspace_id(char), email(char), runnable_kind(char), runnable_path(char), version(bigint), approved_at(ts)
+  FK: (workspace_id) -> workspace(id)
 email_to_igroup: email(char), igroup(char)
 email_trigger: path(char), local_part(char), workspaced_local_part(bool), script_path(char), is_flow(bool), workspace_id(char), edited_by(char), email(char), edited_at(ts), extra_perms(jsonb), error_handler_path(char), error_handler_args(jsonb), retry(jsonb), mode(trigger_mode), labels(text[])
 favorite: usr(char), workspace_id(char), path(char), favorite_kind(favorite_kind)

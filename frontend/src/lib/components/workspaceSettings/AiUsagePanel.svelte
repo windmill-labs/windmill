@@ -17,7 +17,18 @@
 	import Cell from '../table/Cell.svelte'
 	import RowIcon from '../common/table/RowIcon.svelte'
 	import { ChevronDown, ChevronRight, MessageSquare } from 'lucide-svelte'
-	import { describeAgent, describeStep, useKey, type LineInfo, type LineKind } from './aiUsageLines'
+	import {
+		NO_PATH,
+		describeAgent,
+		describeInline,
+		describeUse,
+		describeRunnable,
+		describeRunnableUse,
+		describeStep,
+		useKey,
+		type LineInfo,
+		type LineKind
+	} from './aiUsageLines'
 
 	// Workspace and rates are both passed in rather than read from a store: the
 	// settings component that mounts this one also serves the instance scope, and
@@ -34,7 +45,7 @@
 	} = $props()
 
 	type GroupBy = 'day' | 'user' | 'model' | 'agent'
-	type Source = 'all' | 'chat' | 'agent'
+	type Source = 'all' | 'chat' | 'agent' | 'script'
 
 	/** Lines the card lists before "Show all" hands the rest to the drawer. */
 	const CARD_LINES = 6
@@ -73,7 +84,13 @@
 
 	// The API groups by (dimension, provider, model) so every bucket resolves to a
 	// single rate; the table folds those back into one line per dimension value.
-	type Bucket = ModelSpend & { key: string; agent: string; chat: boolean; requests: number }
+	type Bucket = ModelSpend & {
+		key: string
+		agent: string
+		chat: boolean
+		script: boolean
+		requests: number
+	}
 
 	function toSpend(bucket: AITokenUsageBucket): Bucket {
 		return {
@@ -81,6 +98,7 @@
 			key: shownGroupBy === 'model' ? `${bucket.provider}/${bucket.model}` : bucket.key || '—',
 			agent: bucket.agent,
 			chat: bucket.source === 'chat',
+			script: bucket.source === 'script',
 			requests: bucket.requests,
 			provider: bucket.provider,
 			model: bucket.model,
@@ -143,12 +161,20 @@
 		return [...byKey.values()].sort((a, b) => (b.cost ?? 0) - (a.cost ?? 0))
 	}
 
-	// A saved agent is one line, whatever ran as it; any other step is a line of its own.
-	const agentLineKey = (row: PricedBucket) => (row.agent ? `agent:${row.agent}` : useKey(row.key))
+	const INLINE_AGENTS = 'inline:agent'
+	const INLINE_SCRIPTS = 'inline:script'
 
 	let lines = $derived.by((): Line[] => {
 		if (shownGroupBy !== 'agent') return fold(priced.rows, (row) => row.key)
 		const steps = priced.rows.filter((row) => !row.chat)
+		// A saved agent, script or app is one line, whatever ran as it, and so are inline AI steps
+		// and inline script steps. A script row's `agent` is already prefixed (`script:<path>` or
+		// `app:<path>`).
+		const agentLineKey = (row: PricedBucket) => {
+			if (row.agent) return row.script ? row.agent : `agent:${row.agent}`
+			if (row.key === NO_PATH) return row.key
+			return row.script ? INLINE_SCRIPTS : INLINE_AGENTS
+		}
 		// A session has no step to break its spend down by, so all of them are one line.
 		const sessions = fold(
 			priced.rows.filter((row) => row.chat),
@@ -161,21 +187,32 @@
 		}))
 		const agents = fold(steps, agentLineKey).map((line) => {
 			const members = steps.filter((row) => agentLineKey(row) === line.key)
-			const agent = members[0]?.agent
-			if (!agent) return { ...line, ...describeStep(line.key) }
+			if (line.key === INLINE_AGENTS || line.key === INLINE_SCRIPTS) {
+				const uses = fold(members, (row) => row.key).map((use) => ({
+					...use,
+					...describeUse(use.key)
+				}))
+				return { ...line, ...describeInline(line.key === INLINE_AGENTS ? 'agent' : 'script'), uses }
+			}
+			if (line.key === NO_PATH) return { ...line, ...describeStep(line.key) }
+			const agent = line.key.startsWith('agent:') ? line.key.slice('agent:'.length) : undefined
 			const uses = fold(members, (row) => useKey(row.key)).map((use) => ({
 				...use,
-				...describeStep(use.key)
+				...(agent ? describeStep(use.key) : describeRunnableUse(line.key, use.key))
 			}))
-			return { ...line, ...describeAgent(agent), uses }
+			return { ...line, ...(agent ? describeAgent(agent) : describeRunnable(line.key)), uses }
 		})
 		return [...sessions, ...agents].sort((a, b) => (b.cost ?? 0) - (a.cost ?? 0))
 	})
 
+	// `agent` is the API's name for this grouping, whose lines are sessions, agents, scripts and apps.
+	let groupLabel = $derived(shownGroupBy === 'agent' ? 'origin' : shownGroupBy)
 	let cardLines = $derived(lines.slice(0, CARD_LINES))
 	let needle = $derived(search.trim().toLowerCase())
 	const hit = (line: Line) =>
-		[line.title, line.subtitle, line.name].some((text) => text?.toLowerCase().includes(needle))
+		[line.crumb, line.title, line.subtitle, line.name].some((text) =>
+			text?.toLowerCase().includes(needle)
+		)
 	// A line the search matched only through its uses opens, so the match is visible.
 	const isOpen = (line: Line) => expanded[line.key] ?? (needle !== '' && !hit(line))
 	let drawerLines = $derived.by(() => {
@@ -209,7 +246,7 @@
 	)
 
 	const agentsNote =
-		'Agents counts AI agent and decision steps on these workspace models, including saved agents, their evaluations and conversations with flows and agents, under the user they run as. Steps on an AI resource of their own and AI Sandbox steps are not counted.'
+		"Agents counts AI agent and decision steps on these workspace models, including saved agents, their evaluations and conversations with flows and agents, under the user they run as. Steps on an AI resource of their own and AI Sandbox steps are not counted. Scripts counts the calls scripts, flow steps and app runnables make on these models through the SDK's AI settings connection, under the user they run as. A script run locally is not counted."
 </script>
 
 {#snippet usageTable(shown: Line[], inDrawer: boolean)}
@@ -217,7 +254,7 @@
 	<DataTable size="sm" noBorder={false} rounded={true} tableFixed>
 		<Head>
 			<tr>
-				<Cell head first>{shownGroupBy}</Cell>
+				<Cell head first>{groupLabel}</Cell>
 				<Cell head numeric class="w-16">In</Cell>
 				<Cell head numeric class="w-16">Out</Cell>
 				<Cell head numeric class="w-24">Requests</Cell>
@@ -276,6 +313,10 @@
 						{/if}
 					{/snippet}
 					{#snippet title()}
+						{#if line.crumb}
+							<span class="shrink-0 font-semibold text-emphasis">{line.crumb}</span>
+							<span class="text-hint">›</span>
+						{/if}
 						{#if line.href}
 							<a href={line.href} class="truncate font-semibold text-emphasis hover:underline"
 								>{lineTitle}</a
@@ -299,7 +340,7 @@
 	{...scope === 'self'
 		? {
 				label: `Your AI usage in ${workspace}`,
-				description: 'Token spend from your own AI sessions and agents in this workspace.',
+				description: 'Token spend from your own AI sessions, agents and scripts in this workspace.',
 				tooltip: `${agentsNote} Costs are estimated from the workspace's model rates unless the provider reported one.`
 			}
 		: settingCardProps('ai_usage')}
@@ -337,7 +378,7 @@
 						<ToggleButton value="user" label="By user" {item} />
 					{/if}
 					<ToggleButton value="model" label="By model" {item} />
-					<ToggleButton value="agent" label="By agent" {item} />
+					<ToggleButton value="agent" label="By origin" {item} />
 				{/snippet}
 			</ToggleButtonGroup>
 			<ToggleButtonGroup noWFull bind:selected={source}>
@@ -345,6 +386,7 @@
 					<ToggleButton value="all" label="All" {item} />
 					<ToggleButton value="chat" label="Sessions" {item} />
 					<ToggleButton value="agent" label="Agents" {item} />
+					<ToggleButton value="script" label="Scripts" {item} />
 				{/snippet}
 			</ToggleButtonGroup>
 		</div>
@@ -386,7 +428,7 @@
 
 <Drawer bind:open={drawerOpen} size="900px">
 	<DrawerContent
-		title={`AI usage by ${shownGroupBy}, last ${days} days`}
+		title={`AI usage by ${groupLabel}, last ${days} days`}
 		on:close={() => (drawerOpen = false)}
 	>
 		<div class="flex flex-col gap-3">

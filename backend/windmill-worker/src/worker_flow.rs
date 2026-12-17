@@ -2768,7 +2768,6 @@ async fn advance_flow_status(
             v2_job.visible_to_owner,
             NULL as permissioned_as_end_user_email,
             NULL::boolean as viewer_data_access,
-            false as \"confined!\",
             job_perms.job_token_scopes,
             NULL::varchar as mcp_client",
         flow,
@@ -5618,8 +5617,7 @@ async fn push_next_flow_job(
         {
             // A step with its own on-behalf-of carries a cached dispatch address, up to one
             // notify poll stale; accepted, see `get_email_from_permissioned_as`.
-            let is_super_admin =
-                windmill_common::auth::is_super_admin_email(&mut *tx, email).await?;
+            let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(email);
             check_tag_written_as_available_for_push(
                 db,
                 &flow_job.workspace_id,

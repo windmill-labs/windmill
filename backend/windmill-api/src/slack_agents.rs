@@ -200,8 +200,12 @@ pub async fn verify_slack_request(
     .await?;
     let mut candidates = vec![];
     let mut other_app = vec![];
+    let mut unrecorded_own_app = vec![];
     for w in workspaces {
         let own_secret = w.own_app && w.slack_signing_secret.is_some();
+        if own_secret && w.slack_app_id.is_none() {
+            unrecorded_own_app.push(w.workspace_id.clone());
+        }
         let confirmed = match w.slack_app_id {
             _ if own_secret => true,
             None => false,
@@ -232,7 +236,10 @@ pub async fn verify_slack_request(
     }
     // A connection made before apps were recorded is matched on its team alone, unless one known
     // to belong to the sending app can take the request.
-    if candidates.iter().any(|(_, confirmed, verified)| *confirmed && *verified != Some(false)) {
+    if candidates
+        .iter()
+        .any(|(_, confirmed, verified)| *confirmed && *verified != Some(false))
+    {
         candidates.retain(|(_, confirmed, _)| *confirmed);
     }
     let mut req = SlackRequest::default();
@@ -251,6 +258,26 @@ pub async fn verify_slack_request(
     // to rule it out must not take it.
     if !req.verified.is_empty() {
         req.reachable = req.verified.clone();
+    }
+    // Its own secret proves the request came from the workspace's own app, which Slack names in
+    // `api_app_id`: recorded, it keeps the connection off its team alone if that secret goes.
+    let learned: Vec<String> = unrecorded_own_app
+        .into_iter()
+        .filter(|w| req.verified.contains(w))
+        .collect();
+    if let (Some(app_id), false) = (api_app_id, learned.is_empty()) {
+        if let Err(e) = sqlx::query!(
+            "UPDATE workspace_settings SET slack_app_id = $2
+             WHERE workspace_id = ANY($1) AND slack_team_id = $3 AND slack_app_id IS NULL",
+            &learned,
+            app_id,
+            team_id
+        )
+        .execute(db)
+        .await
+        {
+            tracing::warn!(workspaces = ?learned, "could not record the Slack app {app_id}: {e}");
+        }
     }
     Ok(req)
 }

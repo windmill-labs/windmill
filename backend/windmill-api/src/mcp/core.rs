@@ -475,7 +475,10 @@ impl McpBackend for WindmillBackend {
         // membership row (matching resolve_workspace_auth, which authorizes any
         // workspace for a superadmin), so list them all. Everyone else is limited
         // to the workspaces they are a member of.
-        let workspaces = if auth.is_admin {
+        let is_super_admin = windmill_api_auth::is_super_admin_authed(&self.db, auth)
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        let workspaces = if is_super_admin {
             sqlx::query_as!(
                 WorkspaceInfo,
                 "SELECT id, name FROM workspace WHERE deleted = false ORDER BY name",

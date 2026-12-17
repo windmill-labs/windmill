@@ -679,13 +679,8 @@ async fn fill(
         let catalog = read_role_catalog_tx(&mut tx, cluster).await?;
         // The replay leaves `CONNECT` to the catalog, and creating the database only tried to set
         // it: a copy `PUBLIC` could still connect to would admit logins the source turns away.
-        windmill_common::datatable_roles::converge_connect_grants_with(
-            db,
-            cluster,
-            &target.dbname,
-            &catalog,
-        )
-        .await?;
+        windmill_common::datatable_roles::converge_connect_grants(db, cluster, &target.dbname)
+            .await?;
         let catalog_roles: BTreeSet<String> = catalog.values().map(|r| r.name.clone()).collect();
         let (source, _source_notices) = connect_with_notices(db, source).await?;
         let (mut target, mut notices) = connect_with_notices(db, target).await?;
