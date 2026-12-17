@@ -48,7 +48,10 @@ async fn static_website_folder_is_chosen_by_an_admin(db: Pool<Postgres>) -> anyh
     let status = resp.status();
     let body = resp.text().await?;
     assert_eq!(status, 403, "{body}");
-    assert!(body.contains("Only an admin of workspace test-workspace"), "{body}");
+    assert!(
+        body.contains("Only an admin of workspace test-workspace"),
+        "{body}"
+    );
 
     let many = vec![route(site, "site", "site", true)];
     let resp = post(format!("{base}/create_many"), MEMBER, json!(many)).await?;
@@ -74,6 +77,17 @@ async fn static_website_folder_is_chosen_by_an_admin(db: Pool<Postgres>) -> anyh
     assert!(resp.status().is_success(), "{}", resp.text().await?);
 
     let resp = post(update.clone(), MEMBER, route(site, "site", "other", true)).await?;
+    assert_eq!(resp.status(), 403, "{}", resp.text().await?);
+
+    // `_default_` is the primary storage the route already serves from; an empty name is a
+    // secondary storage of that name, so it is another storage.
+    let mut default_storage = route(site, "site", "site", true);
+    default_storage["static_asset_config"]["storage"] = json!("_default_");
+    let resp = post(update.clone(), MEMBER, default_storage).await?;
+    assert!(resp.status().is_success(), "{}", resp.text().await?);
+    let mut empty_storage = route(site, "site", "site", true);
+    empty_storage["static_asset_config"]["storage"] = json!("");
+    let resp = post(update.clone(), MEMBER, empty_storage).await?;
     assert_eq!(resp.status(), 403, "{}", resp.text().await?);
 
     let resp = post(update.clone(), MEMBER, route(site, "site", "site", false)).await?;

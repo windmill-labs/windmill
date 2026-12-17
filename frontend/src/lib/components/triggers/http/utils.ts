@@ -319,7 +319,7 @@ export function nonAdminFolderWriteAccess(
 	folder: string
 ): { writable: boolean; reason: string } | undefined {
 	const item: { public_resource?: boolean; advanced_permissions?: S3PermissionRule[] } | undefined =
-		!storage || storage === '_default_' ? lfs : lfs?.secondary_storage?.[storage]
+		storage == undefined || storage === '_default_' ? lfs : lfs?.secondary_storage?.[storage]
 	if (!item) {
 		return undefined
 	}

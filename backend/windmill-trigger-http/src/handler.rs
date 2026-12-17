@@ -177,10 +177,12 @@ fn static_website_folder(
         return None;
     }
     let config = config?;
+    // Only `_default_` names the primary storage when serving; an empty name is looked up as
+    // a secondary storage of that name, so it must not compare equal to the primary.
     let storage = config
         .storage
         .as_deref()
-        .filter(|s| !s.is_empty() && *s != windmill_types::s3::DEFAULT_STORAGE);
+        .filter(|s| *s != windmill_types::s3::DEFAULT_STORAGE);
     Some((storage, config.s3.trim_matches('/')))
 }
 
