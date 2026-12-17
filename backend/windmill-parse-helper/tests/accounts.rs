@@ -13,6 +13,15 @@ fn setup() {
     std::env::set_var("PARSE_HELPER_TIMEOUT_SECS", "2");
     std::env::set_var("PARSE_HELPER_POOL_SIZE", "2");
     windmill_parse_helper::enable(env!("CARGO_BIN_EXE_windmill-parse-helper").into());
+    // One map for every test of this process, which share the pool.
+    let mut payers: HashMap<String, String> =
+        team().map(|w| (w, "one-account".to_string())).collect();
+    payers.insert("keeps-stopping".to_string(), "an-account".to_string());
+    windmill_parse_helper::set_workspace_payers(payers);
+}
+
+fn team() -> impl Iterator<Item = String> {
+    (0..10).map(|i| format!("team-{i}"))
 }
 
 fn slow_source(n: usize) -> String {
@@ -33,13 +42,7 @@ fn signature(workspace: &str, source: &str) -> anyhow::Result<usize> {
 #[test]
 fn workspaces_of_one_account_share_its_part_of_the_pool() {
     setup();
-    let workspaces: Vec<String> = (0..10).map(|i| format!("team-{i}")).collect();
-    windmill_parse_helper::set_workspace_payers(
-        workspaces
-            .iter()
-            .map(|w| (w.clone(), "one-account".to_string()))
-            .collect::<HashMap<_, _>>(),
-    );
+    let workspaces: Vec<String> = team().collect();
     let ordinary = "export function main(a: string, b = 2) {}";
     assert_eq!(signature("elsewhere", ordinary).unwrap(), 2);
 

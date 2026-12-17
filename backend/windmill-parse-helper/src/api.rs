@@ -45,23 +45,22 @@ fn dispatch_blocking(
         }
         _ => call(),
     };
-    answer_of(answer)
+    answer_of(answer, false)
 }
 
-fn answer_of(answer: Result<crate::protocol::Response, pool::Failure>) -> anyhow::Result<ParseOutput> {
+fn answer_of(
+    answer: Result<crate::protocol::Response, pool::Failure>,
+    extension: bool,
+) -> anyhow::Result<ParseOutput> {
     match answer {
         Ok(Ok(out)) => Ok(out),
         Ok(Err(chain)) => Err(rebuild_error(chain)),
         Err(failure) => Err(anyhow::Error::new(ParseStopped {
-            message: failure.message(config()),
+            message: failure.message_for(config(), extension),
             transient: failure.is_transient(),
             time_limit: matches!(
                 failure,
                 pool::Failure::Timeout(_) | pool::Failure::Remembered(_)
-            ),
-            size_limit: matches!(
-                failure,
-                pool::Failure::RequestTooLarge(_) | pool::Failure::ResponseTooLarge(_)
             ),
         })),
     }
@@ -82,7 +81,7 @@ pub fn call_extension_blocking(
     }
     let op = ParseOp::Extension { name: name.to_string(), input };
     let opts = pool::CallOpts { limit: Some(limit), host: Some(host) };
-    text(answer_of(pool::call(op, ctx, None, opts))?)
+    text(answer_of(pool::call(op, ctx, None, opts), true)?)
 }
 
 /// The parse was stopped before the parser answered: it ran over a limit, its process died, or
@@ -93,7 +92,6 @@ pub struct ParseStopped {
     message: String,
     transient: bool,
     time_limit: bool,
-    size_limit: bool,
 }
 
 impl ParseStopped {
@@ -107,12 +105,6 @@ impl ParseStopped {
     /// for the same input), as opposed to waiting, a crash or its caller's budget.
     pub fn is_time_limit(&self) -> bool {
         self.time_limit
-    }
-
-    /// Whether the input or the answer was refused for its size: the same input is refused
-    /// every time.
-    pub fn is_size_limit(&self) -> bool {
-        self.size_limit
     }
 }
 

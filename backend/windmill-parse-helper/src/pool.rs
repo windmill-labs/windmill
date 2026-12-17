@@ -165,6 +165,34 @@ impl Failure {
         }
     }
 
+    /// [`Failure::message`] for an operation registered by the binary (an expression), where
+    /// the parse-worded messages would mislead.
+    pub(crate) fn message_for(&self, c: &Config, extension: bool) -> String {
+        if !extension {
+            return self.message(c);
+        }
+        match self {
+            Failure::Memory => format!(
+                "it used more than {} MiB of memory and was stopped",
+                c.max_memory_bytes / (1024 * 1024)
+            ),
+            Failure::Exited(e) => format!("the process evaluating it {}", e.how),
+            Failure::Busy => format!(
+                "no process became free to evaluate it within {} s; try again in a moment",
+                c.queue_timeout.as_secs()
+            ),
+            Failure::QueueFull => "too many evaluations and parses from this workspace's \
+                                   account are already waiting; try again in a moment"
+                .to_string(),
+            Failure::Refused(_) => format!(
+                "{MAX_LIMIT_HITS} evaluations or parses of this workspace's account were stopped \
+                 at their time limit in the last {} min, so they are not run for a few minutes",
+                REMEMBER_STOPPED.as_secs() / 60
+            ),
+            _ => self.message(c),
+        }
+    }
+
     /// [`Failure::message`] with the setting that raises the limit, for the server log.
     pub(crate) fn detail(&self, c: &Config) -> String {
         use crate::config::*;
@@ -289,6 +317,10 @@ pub fn set_workspace_payers(map: HashMap<String, String>) {
     *payers().write().unwrap_or_else(|e| e.into_inner()) = Arc::new(map);
 }
 
+fn groups_by_account() -> bool {
+    !payers().read().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
 pub(crate) fn tenant_of(workspace: Option<&str>) -> Tenant {
     match workspace {
         None => Tenant::Unattributed,
@@ -296,6 +328,9 @@ pub(crate) fn tenant_of(workspace: Option<&str>) -> Tenant {
             let map = payers().read().unwrap_or_else(|e| e.into_inner()).clone();
             match map.get(w) {
                 Some(p) => Tenant::Payer(p.clone()),
+                // Created since the map was read: one tenant for all of them, so that creating
+                // workspaces does not make new tenants.
+                None if !map.is_empty() => Tenant::Payer(Arc::from("new-workspaces")),
                 None => Tenant::Payer(Arc::from(format!("workspace:{w}"))),
             }
         }
@@ -601,8 +636,13 @@ fn acquire(c: &Config, tenant: &Tenant, deadline: Instant) -> Result<(Slot, Inst
     let mut st = lock_state();
     let now = Instant::now();
     st.forget_inactive(now);
-    // Refused before it enters the pool, so that it does not lower the others' share.
-    if matches!(tenant, Tenant::Payer(_)) && st.recent_hits(tenant, now) >= MAX_LIMIT_HITS {
+    // Only where workspaces are grouped by account, which is where they belong to many
+    // organizations; refused before it enters the pool, so that it does not lower the others'
+    // share.
+    if matches!(tenant, Tenant::Payer(_))
+        && groups_by_account()
+        && st.recent_hits(tenant, now) >= MAX_LIMIT_HITS
+    {
         return Err(Failure::Refused(c.timeout));
     }
     st.enter(tenant, now);
@@ -929,6 +969,7 @@ fn call_as(
         killed: killed.clone(),
         in_host: in_host.clone(),
     });
+    let mut asked_host = false;
     let read = loop {
         let frame = read_frame(&mut helper.stdout, max_response);
         let Ok(Some(bytes)) = &frame else {
@@ -943,6 +984,7 @@ fn call_as(
         };
         // While the helper waits for a value it uses no time of its own: a deadline passing
         // now is the host's, not the operation's.
+        asked_host = true;
         in_host.store(true, Ordering::SeqCst);
         let answer = match opts.host.as_mut() {
             Some(host) => host(&call.0, &call.1),
@@ -983,11 +1025,14 @@ fn call_as(
             ExitOf::Exit(e) => Err(Failure::Exited(e)),
         },
     };
-    // Each run to the limit is of a different source, the same one being refused for a while.
+    // Each run to the limit is of a different source, the same one being refused for a while;
+    // not one that read values from its caller, which may differ the next time.
     let ended = match &outcome {
         Ok(_) => Ended::Finished,
         Err(Failure::Timeout(_)) => {
-            remember_stopped(hash);
+            if !asked_host {
+                remember_stopped(hash);
+            }
             Ended::LimitHit
         }
         Err(_) => Ended::Other,

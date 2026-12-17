@@ -1316,8 +1316,8 @@ pub fn lines_to_stream<R: tokio::io::AsyncBufRead + Unpin>(
 }
 
 /// Longest line kept from a child's output, by default. Job logs are capped at 2 MB a job on
-/// the hosted service and results travel in files, so no line a job needs is near it; a
-/// printed line of tens of megabytes still fits.
+/// the hosted service and results travel in files, except on a dedicated worker, whose results
+/// travel as one line each and so are bounded by it.
 const DEFAULT_MAX_OUTPUT_LINE_BYTES: usize = 32 * 1024 * 1024;
 
 lazy_static::lazy_static! {
