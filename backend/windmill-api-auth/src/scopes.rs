@@ -1131,6 +1131,38 @@ pub fn check_job_token_for_global_route(route_path: &str, http_method: &str) -> 
     }
 }
 
+/// The workspace-less reads a workspace-bound JWT that is not a job token keeps beyond a job
+/// token's: the caller's own memberships and the worker list, which the AI session tools and the
+/// MCP endpoint tools read for their caller. A job token borrows its identity, so neither is
+/// open to it.
+fn is_global_read_open_to_workspace_bound_token(route_path: &str) -> bool {
+    is_global_read_open_to_job_token(route_path)
+        || matches!(route_path, "/api/workspaces/users" | "/api/workers/list")
+}
+
+/// Confines a JWT bound to workspaces (a session-tools or MCP caller token, an app embed or SDK
+/// token, a dedicated worker's start-up token, an external JWT naming a workspace) on a route
+/// that names no workspace, as [`check_job_token_for_global_route`] does a job token. Such a
+/// token acts for its holder in the workspaces it names, not as their account: a workspace-bound
+/// token row does not resolve on these routes at all.
+pub fn check_workspace_bound_token_for_global_route(
+    route_path: &str,
+    http_method: &str,
+) -> Result<()> {
+    let is_read = map_http_method_to_action(http_method, route_path) == ScopeAction::Read;
+    if (is_read && is_global_read_open_to_workspace_bound_token(route_path))
+        || (http_method.eq_ignore_ascii_case("POST")
+            && GLOBAL_WRITES_OPEN_TO_JOB_TOKEN.contains(&route_path))
+    {
+        Ok(())
+    } else {
+        Err(Error::PermissionDenied(format!(
+            "This token is bound to a workspace and cannot be used on {route_path}, which is not \
+             workspace-scoped. Use an API token created for the user instead."
+        )))
+    }
+}
+
 /// Enforces a token's `read_only` flag: only methods classified as `Read`
 /// (GET/HEAD/OPTIONS) are allowed. Run actions and mutating methods are
 /// rejected. Independent of `scopes`.

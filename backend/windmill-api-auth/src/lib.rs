@@ -423,20 +423,16 @@ pub async fn is_own_admin_of_other_workspace(
         || is_super_admin_authed(db, authed).await?)
 }
 
-/// Instance-global admin predicate, job-token-aware. `ApiAuthed::is_admin` is a
-/// *workspace*-admin claim (also true for superadmins), and a `WM_TOKEN` is capped
-/// at workspace admin (GHSA-hfh4-cx4h-3fcr). Routes with no workspace binding that
-/// treat `is_admin` as instance authorization (worker-group config, arbitrary
-/// workspace unarchive, global concurrency pruning) must use this instead of the
-/// raw `authed.is_admin`, so a job token can't wield a workspace-admin claim as an
-/// instance action. Interactive admins are unaffected.
-pub fn is_instance_admin(authed: &ApiAuthed) -> bool {
-    authed.is_admin && authed.job_id.is_none()
+/// Whether the caller may act at instance level: a superadmin account, under a credential that
+/// carries its superadmin rights. Decided from the account, as every other global gate is, and
+/// never from `ApiAuthed::is_admin`, which is a workspace claim: a token bound to workspaces may
+/// carry it, and a job token is capped at workspace admin.
+pub async fn is_instance_admin(db: &DB, authed: &ApiAuthed) -> error::Result<bool> {
+    is_super_admin_authed(db, authed).await
 }
 
-/// Hard-gate variant of [`is_instance_admin`] for instance-global routes: rejects
-/// a job token (`WM_TOKEN`) explicitly, then requires admin.
-pub fn require_instance_admin(authed: &ApiAuthed) -> error::Result<()> {
+/// Hard-gate variant of [`is_instance_admin`] for instance-global routes.
+pub async fn require_instance_admin(db: &DB, authed: &ApiAuthed) -> error::Result<()> {
     if authed.job_id.is_some() {
         return Err(Error::NotAuthorized(
             "This endpoint cannot be called with a job token ($WM_TOKEN): it is an \
@@ -446,8 +442,10 @@ pub fn require_instance_admin(authed: &ApiAuthed) -> error::Result<()> {
                 .to_owned(),
         ));
     }
-    if !authed.is_admin {
-        return Err(Error::RequireAdmin(authed.username.clone()));
+    if !is_super_admin_authed(db, authed).await? {
+        return Err(Error::PermissionDenied(
+            "This endpoint is an instance-level action and requires superadmin rights".to_owned(),
+        ));
     }
     Ok(())
 }
