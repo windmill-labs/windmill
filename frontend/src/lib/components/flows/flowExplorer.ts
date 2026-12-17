@@ -110,6 +110,12 @@ export function getModuleExprSlots(mod: FlowModule): ModuleExpr[] {
 		}
 	} else if (value.type === 'branchall') {
 		slots.push(...jsTransformExpr(value.parallelism))
+	} else if (value.type === 'aiagent') {
+		for (const inputs of Object.values(value.tool_inputs ?? {})) {
+			for (const t of Object.values(inputs)) {
+				slots.push(...jsTransformExpr(t))
+			}
+		}
 	}
 	return slots
 }
