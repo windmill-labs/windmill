@@ -5785,12 +5785,23 @@ async fn test_flow_lock_all(db: Pool<Postgres>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A step or subflow tag must be a custom tag of the workspace, whoever the flow runs as. The
+/// custom tags are process-wide, so a test calling this must be `#[serial]`.
+fn set_custom_tags(tags: &[&str]) {
+    use windmill_common::worker::{CustomTags, CUSTOM_TAGS_PER_WORKSPACE};
+    CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(CustomTags::from(
+        tags.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+    )));
+}
+
 /// A deployed flow runs a multi-step loop body as the flow node its deploy stored, which
 /// carries its own copy of the flow's `preserve_step_tags`. A preview never loads that node.
 #[sqlx::test(fixtures("base"))]
+#[serial]
 async fn test_saved_flow_preserves_nested_step_tags(db: Pool<Postgres>) -> anyhow::Result<()> {
     use futures::StreamExt;
 
+    set_custom_tags(&["bun", "python3"]);
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
     let port = server.addr.port();
@@ -5828,6 +5839,15 @@ async fn test_saved_flow_preserves_nested_step_tags(db: Pool<Postgres>) -> anyho
             }]
         }
     });
+    // The flow cache is process-wide and keyed by version and node ids, which every test database
+    // numbers from the same start: move ours out of the way of flows deployed by concurrent tests.
+    for table in ["flow_version", "flow_node"] {
+        sqlx::query(&format!(
+            "SELECT setval(pg_get_serial_sequence('{table}', 'id'), 7315000)"
+        ))
+        .execute(&db)
+        .await?;
+    }
     let mut completed = listen_for_completed_jobs(&db).await;
     client
         .post(format!(
@@ -5884,11 +5904,13 @@ async fn test_saved_flow_preserves_nested_step_tags(db: Pool<Postgres>) -> anyho
 /// `preserve_step_tags` even though the subflow's own setting is off. A subflow that declares
 /// the same tag itself keeps its own setting.
 #[sqlx::test(fixtures("base"))]
+#[serial]
 async fn test_subflow_steps_follow_caller_preserve_step_tags(
     db: Pool<Postgres>,
 ) -> anyhow::Result<()> {
     use futures::StreamExt;
 
+    set_custom_tags(&["bun", "python3"]);
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
     let port = server.addr.port();
@@ -6007,9 +6029,11 @@ async fn test_subflow_steps_follow_caller_preserve_step_tags(
 /// A subflow step's `tag_override` is the subflow's tag, which its untagged steps inherit; a
 /// dynamic one left `null` falls back to the subflow's default.
 #[sqlx::test(fixtures("base"))]
+#[serial]
 async fn test_subflow_step_tag_override(db: Pool<Postgres>) -> anyhow::Result<()> {
     use futures::StreamExt;
 
+    set_custom_tags(&["bun", "python3"]);
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
     let port = server.addr.port();
@@ -7022,7 +7046,10 @@ async fn test_flow_substep_tag_availability_check(db: Pool<Postgres>) -> anyhow:
             .as_user("test-user", "test@windmill.dev")
             .run_until_complete(&db, false, server.addr.port())
             .await;
-    assert!(!result.success, "a superadmin run identity must not lift the step's tag");
+    assert!(
+        !result.success,
+        "a superadmin run identity must not lift the step's tag"
+    );
     let error_result = result.json_result().unwrap();
     let error_message = error_result["error"]["message"].as_str().unwrap_or("");
     assert!(
