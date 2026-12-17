@@ -583,22 +583,23 @@ export class AIChatManager implements ChatViewHost {
 	togglePin = (message: DisplayMessage) => {
 		if (!isPinnable(message)) return
 		const key = pinKey(message)
-		const pinned = this.#pinnedKeys.has(key)
-		this.#setPinnedMessages(
-			pinned
-				? this.pinnedMessages.filter((p) => pinKey(p) !== key)
-				: [...this.pinnedMessages, pinFor(message, randomUUID())]
-		)
+		if (this.#pinnedKeys.has(key)) {
+			this.#changePins((pins) => pins.filter((p) => pinKey(p) !== key))
+		} else {
+			const pin = pinFor(message, randomUUID())
+			this.#changePins((pins) => (pins.some((p) => pinKey(p) === key) ? pins : [...pins, pin]))
+		}
 	}
 	unpinMessage(id: string) {
-		this.#setPinnedMessages(this.pinnedMessages.filter((p) => p.id !== id))
+		this.#changePins((pins) => pins.filter((p) => p.id !== id))
 	}
-	#setPinnedMessages(pins: PinnedMessage[]) {
-		this.pinnedMessages = pins
-		void this.historyManager.setPinnedMessages(
-			this.historyManager.getCurrentChatId(),
-			$state.snapshot(pins)
-		)
+	// Shown at once, then replaced by the stored pins, which may include another tab's.
+	#changePins(change: (pins: PinnedMessage[]) => PinnedMessage[]) {
+		this.pinnedMessages = change(this.pinnedMessages)
+		const chatId = this.historyManager.getCurrentChatId()
+		void this.historyManager.updatePinnedMessages(chatId, change).then((pins) => {
+			if (this.historyManager.getCurrentChatId() === chatId) this.pinnedMessages = pins
+		})
 	}
 	// Guards #maybeAutoResumeFromJobs against re-entering while its own turn spins up.
 	#autoResuming = false

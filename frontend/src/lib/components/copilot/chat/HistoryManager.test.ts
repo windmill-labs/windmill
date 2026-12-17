@@ -861,11 +861,33 @@ describe('HistoryManager pinned messages', () => {
 		await new Promise((r) => setTimeout(r, 5))
 
 		const pin = { id: 'p1', role: 'user' as const, content: 'hi', pinnedAt: Date.now() }
-		await hm.setPinnedMessages(chatId, [pin])
+		await hm.updatePinnedMessages(chatId, (pins) => [...pins, pin])
 
 		const record = (await db.get('chats' as never, chatId)) as any
 		expect(record.pinnedMessages).toEqual([pin])
 		expect(record.lastModified).toBeGreaterThan(before)
+		db.close()
+	})
+
+	it('keeps both tabs\' transcript and pins when they write the same chat', async () => {
+		const user = (content: string) => ({ role: 'user', content }) as DisplayMessage
+		const tabA = new HistoryManager()
+		await tabA.init()
+		const chatId = tabA.getCurrentChatId()
+		await tabA.saveChat([user('one')], [])
+		const tabB = new HistoryManager()
+		await tabB.init()
+
+		// A runs a turn; B, holding the older transcript, pins; A's next save holds no pin.
+		await tabA.saveChat([user('one'), user('two')], [])
+		const pin = { id: 'p1', role: 'user' as const, content: 'one', pinnedAt: 1 }
+		await tabB.updatePinnedMessages(chatId, (pins) => [...pins, pin])
+		await tabA.saveChat([user('one'), user('two'), user('three')], [])
+
+		const db = await openDB('copilot-chat-history::admin@test')
+		const record = (await db.get('chats' as never, chatId)) as any
+		expect(record.displayMessages.map((m: any) => m.content)).toEqual(['one', 'two', 'three'])
+		expect(record.pinnedMessages).toEqual([pin])
 		db.close()
 	})
 })
