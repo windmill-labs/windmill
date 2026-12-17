@@ -6897,7 +6897,7 @@ export async function push(
                     ".group.json",
                   );
                   // Defined by Windmill in every workspace: the server refuses to delete it.
-                  if (name === "wm_deployers") {
+                  if (name === "wm_deployers" || name === "wm_macros") {
                     log.info(
                       `Keeping group ${name}: it cannot be deleted, only emptied`,
                     );
