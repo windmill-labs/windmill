@@ -76,8 +76,6 @@ struct HttpTriggerPreprocessorEvent<'a> {
     method: HttpMethod,
 }
 
-/// The `wm_event` argument: the v2 preprocessor's `event` without the body, which the
-/// runnable already receives as its own arguments.
 #[derive(Serialize)]
 struct HttpTriggerWmEvent<'a> {
     kind: &'static str,

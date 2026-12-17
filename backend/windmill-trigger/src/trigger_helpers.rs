@@ -175,8 +175,8 @@ fn runnable_format_from_schema_without_preprocessor(
         }
         _ => RunnableFormatVersion::V2,
     };
-    // A runnable that cannot declare a preprocessor (SQL, Bash, ...) reads the trigger's
-    // metadata (headers, topic, ...) by declaring a `wm_event` argument.
+    // A runnable without a preprocessor (the only option in SQL, Bash, ...) reads the
+    // trigger's metadata (headers, topic, ...) by declaring a `wm_event` argument.
     let takes_wm_event =
         properties.is_some_and(|properties| properties.keys().any(|key| key == "wm_event"));
     RunnableFormat { version, has_preprocessor: false, takes_wm_event }
@@ -541,8 +541,7 @@ pub trait TriggerJobArgs {
         }
     }
 
-    /// The `wm_event` argument: the v2 preprocessor's `event` without the payload, which the
-    /// runnable already receives as its own arguments.
+    /// See [`RunnableFormat::takes_wm_event`].
     fn wm_event(info: &HashMap<String, Box<RawValue>>) -> Box<RawValue> {
         let mut event = info.clone();
         event.insert(
@@ -1244,7 +1243,7 @@ mod tests {
     }
 
     #[test]
-    fn wm_event_argument_is_detected_for_every_trigger_kind() {
+    fn wm_event_argument_is_detected_from_the_schema() {
         let with_arg = r#"{"properties":{"msg":{"type":"string"},"wm_event":{"type":"object"}}}"#;
         let without = r#"{"properties":{"msg":{"type":"string"}}}"#;
 

@@ -358,7 +358,8 @@ impl RawWebhookArgs {
 
 /// A token that may run only named runnables is the credential a webhook caller holds, and a
 /// preprocessor may be what authenticates that caller (a signature check, for instance), so
-/// such a token cannot skip one. Skipping is a no-op on a runnable without a preprocessor.
+/// such a token cannot skip one. On a runnable without a preprocessor, skipping only leaves its
+/// `wm_event` argument to the caller instead of the server.
 ///
 /// Reads the runnable without the caller's permissions, so it first refuses a token whose run
 /// scopes do not name that runnable: some routes build their args before their own scope check.
@@ -423,8 +424,6 @@ struct WebhookPreprocessorEvent {
     query: HashMap<String, Box<RawValue>>,
 }
 
-/// The `wm_event` argument: the v2 preprocessor's `event` without the body, which the
-/// runnable already receives as its own arguments.
 #[derive(Serialize)]
 struct WebhookWmEvent {
     kind: &'static str,
@@ -558,16 +557,16 @@ impl WebhookArgs {
             }
         };
 
+        if let Some(wm_event) = wm_event {
+            push_args.insert_wm_event(wm_event);
+        }
+
         // `_wm_traceparent` is Windmill-controlled: strip any caller-supplied
         // value (e.g. smuggled through the request body) so only the header we
         // captured above can become the job's inbound trace context. Then stash
         // the captured value as a reserved arg key — it rides the `args` jsonb
         // like `_ENTRYPOINT_OVERRIDE`; normal scripts never see it (args are
         // bound by declared parameter name).
-        if let Some(wm_event) = wm_event {
-            push_args.insert_wm_event(wm_event);
-        }
-
         push_args.args.remove(WM_TRACEPARENT);
         if let Some(ref mut extra) = push_args.extra {
             extra.remove(WM_TRACEPARENT);
@@ -920,6 +919,47 @@ impl WebhookArgs {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn test_webhook_wm_event_is_the_servers_and_withholds_credentials() {
+        let args = WebhookArgs {
+            body: Body::HashMap(HashMap::from([
+                ("msg".to_string(), to_raw_value(&"hi")),
+                ("wm_event".to_string(), to_raw_value(&"forged")),
+            ])),
+            metadata: WebhookArgsMetadata {
+                raw_string: None,
+                headers: HeaderMap::from_iter([
+                    (AUTHORIZATION, "Bearer s".parse().unwrap()),
+                    ("x-custom".parse().unwrap(), "abc".parse().unwrap()),
+                ]),
+                query: Some("a=1".to_string()),
+                method: http::Method::POST,
+                query_wrap_body: false,
+                query_use_raw: false,
+                query_include_header: None,
+                query_include_query: None,
+            },
+        };
+        let args = args
+            .to_args_from_format(RunnableFormat {
+                has_preprocessor: false,
+                version: RunnableFormatVersion::V2,
+                takes_wm_event: true,
+            })
+            .unwrap();
+        let job_args: serde_json::Value = serde_json::to_value(&windmill_queue::PushArgs {
+            args: &args.args,
+            extra: args.extra.clone(),
+        })
+        .unwrap();
+
+        assert_eq!(job_args["msg"], "hi");
+        assert_eq!(
+            job_args["wm_event"],
+            serde_json::json!({"kind": "webhook", "headers": {"x-custom": "abc"}, "query": {"a": "1"}})
+        );
+    }
 
     #[test]
     fn test_build_headers_withholds_windmill_credentials() {
