@@ -58,7 +58,6 @@ export function useHubIntegrations(
 			.sort(byPopularity(counts, local))
 	})
 	const defaultNames = $derived(names.filter((name) => name.toLowerCase() !== 'windmill'))
-	const defaultTriggerNames = $derived(defaultNames.filter((name) => triggerApps.has(name)))
 	return {
 		hasTriggers(app: string) {
 			return includeTriggers() && (triggers.status === 'error' || triggerApps.has(app))
@@ -71,9 +70,6 @@ export function useHubIntegrations(
 		},
 		get defaultNames() {
 			return defaultNames
-		},
-		get defaultTriggerNames() {
-			return defaultTriggerNames
 		},
 		get status() {
 			return catalog.status

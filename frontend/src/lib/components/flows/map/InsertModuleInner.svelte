@@ -41,7 +41,8 @@
 		Plus,
 		Search,
 		Settings,
-		X
+		X,
+		Zap
 	} from 'lucide-svelte'
 	import {
 		useOperatingUser,
@@ -96,7 +97,7 @@
 		name: PageName
 		tab?: StepSource
 		hubView?: HubView
-		workspaceFilter?: 'all' | 'script' | 'flow'
+		workspaceFilter?: 'all' | 'script' | 'flow' | 'trigger'
 	}
 	type Previous = {
 		page: Page
@@ -129,9 +130,13 @@
 		!toolMode && customUi?.triggers !== false && selectedKind === 'script'
 	)
 	const showFlows = $derived(!toolMode && customUi?.flowNode !== false)
-	const workspaceFilter = $derived(
-		showFlows && selectedKind === 'script' ? (page.workspaceFilter ?? 'all') : selectedKind
-	)
+	const workspaceFilter = $derived.by(() => {
+		if (selectedKind !== 'script') return selectedKind
+		if (!includeTriggers && !showFlows) return 'script'
+		if (page.workspaceFilter === 'trigger' && !includeTriggers) return 'all'
+		if (page.workspaceFilter === 'flow' && !showFlows) return 'all'
+		return page.workspaceFilter ?? 'all'
+	})
 	let workspacePicker = $state<WorkspaceScriptPickerQuick>()
 	const folder = $derived(workspacePicker?.getBreadcrumb())
 	const showSourceTabs = $derived(
@@ -145,8 +150,10 @@
 	let picker: HTMLElement | undefined = $state()
 	let first = $state<HTMLElement>()
 	let highlighted = $state<HTMLElement>()
-	const active = $derived(highlighted ?? first)
 	let loading = $state(false)
+	const active = $derived(
+		highlighted ?? (loading && first?.hasAttribute('data-step-trigger') ? undefined : first)
+	)
 	const canEditDefaults = $derived(
 		source === 'inline' &&
 			(operatingUser.current?.is_admin || operatingUser.current?.is_super_admin)
@@ -184,18 +191,17 @@
 	function syncSelection() {
 		if (!picker) return
 		if (highlighted && !picker.contains(highlighted)) highlighted = undefined
-		const candidate =
+		// Triggers also create a loop and schedule. A late trigger result must never
+		// take Enter away from an ordinary step in either Workspace or the Hub.
+		first =
 			(atRoot &&
 				query &&
-				picker.querySelector<HTMLElement>('[data-step-result]:not([data-step-result^="app/"])')) ||
+				picker.querySelector<HTMLElement>(
+					'[data-step-result]:not([data-step-trigger], [data-step-result^="app/"])'
+				)) ||
+			picker.querySelector<HTMLElement>('[data-step-result]:not([data-step-trigger])') ||
 			picker.querySelector<HTMLElement>('[data-step-result]') ||
 			undefined
-		// A trigger also inserts a loop and a schedule. Keep the ordinary step as the Enter
-		// target when an integration's triggers arrive above it.
-		first = candidate?.closest('[data-step-triggers]')
-			? (picker.querySelector<HTMLElement>('[data-step-kind="hub"]:not([data-step-triggers] *)') ??
-				candidate)
-			: candidate
 		if (restore?.selected) {
 			const row = picker.querySelector<HTMLElement>(
 				`[data-step-result="${CSS.escape(restore.selected)}"]`
@@ -311,7 +317,7 @@
 			rows.splice(0, cards.length, entry)
 		}
 		if (!rows.length) return
-		const index = active ? rows.indexOf(active) : 0
+		const index = active ? rows.indexOf(active) : event.key === 'ArrowDown' ? -1 : 0
 		const row = rows[(index + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length]
 		inspect(row)
 		await tick()
@@ -431,8 +437,6 @@
 	const homeEntries = $derived.by(() => {
 		const entries: Entry[] = []
 		if (hubEnabled) entries.push({ label: 'Integrations', page: 'hub' })
-		if (includeTriggers)
-			entries.push({ label: 'Triggers', hint: 'Poll for new items', page: 'trigger' })
 		if (!composeOnlyFlows) entries.push({ label: 'Inline script', page: 'inline' })
 		entries.push({
 			label: 'Workspace',
@@ -469,6 +473,8 @@
 			page.name === 'control' ? controls : page.name === 'ai' ? aiEntries : [...homeEntries]
 		if (!query) return items
 		if (atRoot && !toolMode) {
+			if (includeTriggers)
+				items.push({ label: 'Triggers', hint: 'Poll for new items', page: 'trigger' })
 			items.push(...controls, ...aiEntries)
 		}
 		return items.filter(
@@ -538,6 +544,7 @@
 		if (page.name === 'aiagent') return 'Search saved agents'
 		if (page.name === 'aisandbox') return 'Search AI sandboxes'
 		if (source === 'workspace') {
+			if (workspaceFilter === 'trigger') return 'Search workspace triggers'
 			if (workspaceFilter === 'all') return 'Search scripts and flows by name or path'
 			return workspaceFilter === 'flow' ? 'Search workspace flows' : 'Search workspace scripts'
 		}
@@ -665,7 +672,16 @@
 			{:else}
 				<span class="truncate px-1 text-xs font-medium">{title}</span>
 			{/if}
-			{#if page.name === 'workspace' && showFlows}
+			{#if page.name === 'inline' && includeTriggers}
+				<Button
+					variant="subtle"
+					unifiedSize="sm"
+					startIcon={{ icon: Zap }}
+					onClick={() => open({ name: 'trigger', tab: 'inline' })}
+				>
+					Create a trigger
+				</Button>
+			{:else if page.name === 'workspace' && (showFlows || includeTriggers)}
 				<ToggleButtonGroup
 					class="shrink-0"
 					noWFull
@@ -678,7 +694,12 @@
 					{#snippet children({ item })}
 						<ToggleButton size="xs" value="all" label="All" {item} />
 						<ToggleButton size="xs" value="script" label="Scripts" {item} />
-						<ToggleButton size="xs" value="flow" label="Flows" {item} />
+						{#if showFlows}
+							<ToggleButton size="xs" value="flow" label="Flows" {item} />
+						{/if}
+						{#if includeTriggers}
+							<ToggleButton size="xs" value="trigger" label="Triggers" {item} />
+						{/if}
 					{/snippet}
 				</ToggleButtonGroup>
 			{:else if showSourceTabs}
@@ -740,6 +761,8 @@
 					bind:this={workspacePicker}
 					workspace={ws ?? ''}
 					kind={workspaceFilter}
+					{includeTriggers}
+					{showFlows}
 					filter={funcDesc}
 					refreshCount={refreshCount.val}
 					bind:loading

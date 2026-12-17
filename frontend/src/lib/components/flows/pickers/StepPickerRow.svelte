@@ -11,6 +11,7 @@
 		title?: string
 		description?: string
 		kind?: string
+		trigger?: boolean
 		path?: string
 		hint?: string | Snippet
 		selected?: boolean
@@ -29,6 +30,7 @@
 		title = label,
 		description,
 		kind,
+		trigger,
 		path,
 		hint,
 		selected,
@@ -47,6 +49,7 @@
 	data-step-title={title}
 	data-step-description={description}
 	data-step-kind={kind}
+	data-step-trigger={trigger ? '' : undefined}
 	data-step-path={path}
 	data-step-page={page ? '' : undefined}
 	data-highlighted={selected ? '' : undefined}

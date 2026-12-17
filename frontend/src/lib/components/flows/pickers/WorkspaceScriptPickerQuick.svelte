@@ -5,6 +5,7 @@
 
 	type ScriptKind = HubScriptKind | 'preprocessor'
 	type Kind = ScriptKind | 'flow' | 'all'
+	type StepItem = WorkspaceItem & { scriptKind?: ScriptKind }
 
 	// The general workspace picker includes draft-only items. Flow steps need deployed versions
 	// and specialized steps (e.g. triggers) must also match the script kind.
@@ -14,19 +15,20 @@
 			kind
 		}: {
 			workspace: string
-			kind: Exclude<Kind, 'all'>
+			kind: Exclude<Kind, 'all'> | 'script,trigger'
 			refreshCount: number
 			username: string
-		}): Promise<WorkspaceItem[]> => {
+		}): Promise<StepItem[]> => {
 			const rows =
 				kind === 'flow'
 					? await FlowService.listFlows({ workspace, withoutDescription: true })
 					: await ScriptService.listScripts({ workspace, kinds: kind, withoutDescription: true })
 			return rows.map(
-				({ path, summary }): WorkspaceItem => ({
-					path,
-					summary: summary ?? '',
-					kind: kind === 'flow' ? 'flow' : 'script'
+				(row): StepItem => ({
+					path: row.path,
+					summary: row.summary ?? '',
+					kind: kind === 'flow' ? 'flow' : 'script',
+					scriptKind: 'kind' in row ? row.kind : undefined
 				})
 			)
 		},
@@ -36,8 +38,9 @@
 
 <script lang="ts">
 	import { createEventDispatcher } from 'svelte'
+	import { Zap } from 'lucide-svelte'
 	import DrillPicker from '../../DrillPicker.svelte'
-	import { leafHaystack, scopeChain, type DrillNode } from '$lib/components/drillPicker'
+	import { scopeChain, type DrillNode } from '$lib/components/drillPicker'
 	import { buildWorkspaceTree, relativizeWorkspacePath } from '$lib/components/workspaceTree'
 	import SearchItems from '$lib/components/SearchItems.svelte'
 	import { Button, Skeleton } from '$lib/components/common'
@@ -49,6 +52,8 @@
 	interface Props {
 		workspace: string
 		kind: Kind
+		includeTriggers: boolean
+		showFlows: boolean
 		filter: string
 		refreshCount: number
 		selected?: string
@@ -60,6 +65,8 @@
 	let {
 		workspace,
 		kind,
+		includeTriggers,
+		showFlows,
 		filter,
 		refreshCount,
 		selected,
@@ -70,20 +77,24 @@
 	const dispatch = createEventDispatcher()
 	const user = useOperatingUser()
 	const username = $derived(user.current?.username)
+	const scriptKinds = $derived(
+		kind === 'all' ? (includeTriggers ? 'script,trigger' : 'script') : kind
+	)
+	const withFlows = $derived(kind === 'flow' || (kind === 'all' && showFlows))
 	const items = usePromise(
 		async () => {
 			if (!workspace || !username) return { script: [], flow: [] }
 			const options = { workspace, username, refreshCount }
 			const [script, flow] = await Promise.all([
-				kind === 'flow' ? [] : loadItems({ ...options, kind: kind === 'all' ? 'script' : kind }),
-				kind === 'flow' || kind === 'all' ? loadItems({ ...options, kind: 'flow' }) : []
+				scriptKinds === 'flow' ? [] : loadItems({ ...options, kind: scriptKinds }),
+				withFlows ? loadItems({ ...options, kind: 'flow' }) : []
 			])
 			return { script, flow }
 		},
 		{ loadInit: false }
 	)
 	$effect(() => {
-		;[workspace, username, kind, refreshCount]
+		;[workspace, username, scriptKinds, withFlows, refreshCount]
 		current = undefined
 		items.refresh()
 	})
@@ -91,28 +102,37 @@
 		loading = items.status === 'loading'
 	})
 
-	function prepareRows(nodes: DrillNode<WorkspaceItem>[]) {
+	function searchText(item: StepItem) {
+		const text = item.summary ? `${item.summary} (${item.path})` : item.path
+		return item.scriptKind === 'trigger' ? `${text} trigger` : text
+	}
+
+	function prepareRows(nodes: DrillNode<StepItem>[]) {
 		let scripts = 0
 		let flows = 0
+		let triggers = 0
 		for (const node of nodes) {
 			if (node.type === 'branch') {
 				const count = prepareRows(node.children)
 				scripts += count.scripts
 				flows += count.flows
+				triggers += count.triggers
 				node.badge = [
 					count.scripts && `${count.scripts} script${count.scripts === 1 ? '' : 's'}`,
-					count.flows && `${count.flows} flow${count.flows === 1 ? '' : 's'}`
+					count.flows && `${count.flows} flow${count.flows === 1 ? '' : 's'}`,
+					count.triggers && `${count.triggers} trigger${count.triggers === 1 ? '' : 's'}`
 				]
 					.filter(Boolean)
 					.join(' · ')
 			} else {
-				node.searchableText = leafHaystack(node)
+				node.searchableText = searchText(node.data)
 				node.secondary = undefined
 				if (node.data.kind === 'flow') flows++
+				else if (node.data.scriptKind === 'trigger') triggers++
 				else scripts++
 			}
 		}
-		return { scripts, flows }
+		return { scripts, flows, triggers }
 	}
 
 	const tree = $derived.by(() => {
@@ -127,14 +147,14 @@
 	let scope = $state<string[]>([])
 	const allItems = $derived(items.value && [...items.value.script, ...items.value.flow])
 	const limit = 2
-	let matches = $state<WorkspaceItem[]>()
+	let matches = $state<StepItem[]>()
 	type DrillPickerHandle = {
 		handleKeydown: (event: KeyboardEvent) => void
 		highlight: (key: string) => void
 		getBreadcrumb: () => { label: string; goUp: () => void } | undefined
 	}
 	let picker = $state<DrillPickerHandle>()
-	let current = $state.raw<DrillNode<WorkspaceItem>>()
+	let current = $state.raw<DrillNode<StepItem>>()
 
 	export function handleKeydown(event: KeyboardEvent) {
 		picker?.handleKeydown(event)
@@ -148,9 +168,16 @@
 		picker?.highlight(key)
 	}
 
-	function pick({ path, summary, kind: type }: WorkspaceItem) {
-		if (type === 'flow') dispatch('pickFlow', { path, summary })
-		else dispatch('pickScript', { path, summary, kind: kind === 'all' ? 'script' : kind })
+	function pick({ path, summary, kind, scriptKind }: StepItem) {
+		if (kind === 'flow') dispatch('pickFlow', { path, summary })
+		else dispatch('pickScript', { path, summary, kind: scriptKind })
+	}
+
+	function previewTitle(item: StepItem) {
+		const label = item.summary || item.path
+		return item.scriptKind === 'trigger'
+			? `Trigger (runs first) · ${label}`
+			: `${label} · ${item.kind === 'flow' ? 'Flow' : 'Script'}`
 	}
 
 	export function getPreview() {
@@ -161,19 +188,23 @@
 				stepTitle: current.label,
 				stepDescription: 'Press → or Enter to open this folder. Press ← to go back.'
 			}
-		const { path, summary, kind } = current.data
 		return {
 			stepResult: current.key,
-			stepTitle: `${summary || path} · ${kind === 'flow' ? 'Flow' : 'Script'}`,
-			stepPath: path,
-			stepKind: kind
+			stepTitle: previewTitle(current.data),
+			stepPath: current.data.path,
+			stepKind: current.data.kind
 		}
 	}
 </script>
 
-{#snippet itemIcon(item: WorkspaceItem)}
-	<span aria-hidden="true"><RowIcon kind={item.kind} size={16} /></span>
-	<span class="sr-only">{item.kind === 'flow' ? 'Flow' : 'Script'}</span>
+{#snippet itemIcon(item: StepItem)}
+	{#if item.scriptKind === 'trigger'}
+		<Zap size={16} class="shrink-0" aria-hidden="true" />
+		<span class="sr-only">Trigger (runs first)</span>
+	{:else}
+		<span aria-hidden="true"><RowIcon kind={item.kind} size={16} /></span>
+		<span class="sr-only">{item.kind === 'flow' ? 'Flow' : 'Script'}</span>
+	{/if}
 {/snippet}
 
 {#if items.status === 'error'}
@@ -181,12 +212,7 @@
 		Couldn’t load workspace items. Refresh to try again.
 	</div>
 {:else if showAll}
-	<SearchItems
-		{filter}
-		items={allItems}
-		bind:filteredItems={matches}
-		f={(item) => (item.summary ? `${item.summary} (${item.path})` : item.path)}
-	/>
+	<SearchItems {filter} items={allItems} bind:filteredItems={matches} f={searchText} />
 	{#if matches?.length}
 		<div
 			class="h-6 shrink-0 px-3 flex items-center justify-between text-xs font-medium text-secondary"
@@ -200,13 +226,13 @@
 		</div>
 		{#each matches.slice(0, limit) as item (item.kind + item.path)}
 			{@const key = `${item.kind}/${item.path}`}
-			{@const type = item.kind === 'flow' ? 'Flow' : 'Script'}
 			<StepPickerRow
 				value={key}
 				label={item.summary || item.path}
-				title={`${item.summary || item.path} · ${type}`}
+				title={previewTitle(item)}
 				selected={selected === key}
 				kind={item.kind}
+				trigger={item.scriptKind === 'trigger'}
 				path={item.path}
 				onSelect={() => pick(item)}
 			>
@@ -221,7 +247,7 @@
 {:else if !tree.length}
 	<div class="text-xs text-secondary text-center py-2 px-3" role="status">
 		{#if kind === 'all'}
-			No scripts or flows have been deployed in this workspace.
+			No steps have been deployed in this workspace.
 		{:else if kind === 'flow'}
 			No flows have been deployed in this workspace.
 		{:else}

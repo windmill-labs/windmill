@@ -32,7 +32,7 @@
 			return `Run ${label} in a sandbox with the files and instructions you provide.`
 		switch (kind) {
 			case 'trigger':
-				return `Write a ${label} script that checks for new items on each scheduled run.`
+				return `Run this ${label} script first to check for new items on a schedule.`
 			case 'approval':
 				return `Write a ${label} script to request approval or input before the flow continues.`
 			case 'preprocessor':
@@ -59,7 +59,7 @@
 	id={`flow-editor-new-${lang}`}
 	value={lang}
 	label={card && lang === 'bun' ? 'TypeScript' : label}
-	title={`${label} · ${lang === 'claudesandbox' || lang === 'pisandbox' ? 'AI Sandbox' : 'Inline script'}`}
+	title={`${label} · ${kind === 'trigger' ? 'Inline trigger' : lang === 'claudesandbox' || lang === 'pisandbox' ? 'AI Sandbox' : 'Inline script'}`}
 	{description}
 	{card}
 	{selected}

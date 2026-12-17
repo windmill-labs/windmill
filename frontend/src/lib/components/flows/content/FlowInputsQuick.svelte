@@ -40,7 +40,7 @@
 		openScriptSettings?: boolean
 		showWorkspace: () => void
 		openHub: (view: HubView) => void
-		navigation?: Snippet<[{ hub: Snippet; trigger?: Snippet; inline: string }]>
+		navigation?: Snippet<[{ hub: Snippet; inline: string }]>
 		onHighlight: (row: HTMLElement) => void
 		funcDesc: string
 		workspace: string
@@ -91,17 +91,15 @@
 		() => hasHub && (source === 'quick' || source === 'hub'),
 		() => includeTriggers
 	)
-	function previewLogos(names: string[]) {
+	const integrationLogos = $derived.by(() => {
 		const logos: { name: string; Logo: Component }[] = []
-		for (const name of names) {
+		for (const name of catalog.defaultNames) {
 			const Logo = appIconComponent(name)
 			if (Logo) logos.push({ name, Logo })
 			if (logos.length === 5) break
 		}
 		return logos
-	}
-	const integrationLogos = $derived(previewLogos(catalog.defaultNames))
-	const triggerLogos = $derived(previewLogos(catalog.defaultTriggerNames))
+	})
 
 	function displayLang(
 		lang: SupportedLanguage | 'docker',
@@ -237,26 +235,19 @@
 	/>
 {/snippet}
 
-{#snippet iconHint(logos: typeof integrationLogos, total: number)}
+{#snippet integrationIcons()}
+	{@const total = catalog.defaultNames.length}
 	{#if total}
 		<span class="sr-only">{total} available</span>
 		<span aria-hidden="true" class="flex shrink-0 items-center gap-1.5 text-secondary">
-			{#each logos as { name, Logo } (name)}
+			{#each integrationLogos as { name, Logo } (name)}
 				<Logo width={16} height={16} />
 			{/each}
-			{#if total > logos.length}
-				<span>{logos.length ? '+' : ''}{total - logos.length}</span>
+			{#if total > integrationLogos.length}
+				<span>{integrationLogos.length ? '+' : ''}{total - integrationLogos.length}</span>
 			{/if}
 		</span>
 	{/if}
-{/snippet}
-
-{#snippet integrationIcons()}
-	{@render iconHint(integrationLogos, catalog.defaultNames.length)}
-{/snippet}
-
-{#snippet triggerIcons()}
-	{@render iconHint(triggerLogos, catalog.defaultTriggerNames.length)}
 {/snippet}
 
 <div
@@ -291,11 +282,7 @@
 		</QuickAccessRow>
 	{/if}
 	{#if source === 'quick'}
-		{@render navigation?.({
-			hub: integrationIcons,
-			trigger: hasHub && triggerLogos.length ? triggerIcons : undefined,
-			inline: languageHint
-		})}
+		{@render navigation?.({ hub: integrationIcons, inline: languageHint })}
 	{/if}
 	{#if !quick && (availableScripts.length || source === 'inline')}
 		{#if mixed}
@@ -343,8 +330,10 @@
 	{#if mixed}
 		<WorkspaceScriptPickerQuick
 			{workspace}
+			{includeTriggers}
+			{showFlows}
 			filter={funcDesc}
-			kind={showFlows ? 'all' : 'script'}
+			kind="all"
 			showAll={showWorkspace}
 			{selected}
 			on:pickScript

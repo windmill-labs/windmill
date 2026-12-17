@@ -242,15 +242,16 @@
 </script>
 
 {#snippet rows(results: typeof scripts, isTrigger = false)}
-	<ul class="gap-1 flex flex-col" data-step-triggers={isTrigger ? '' : undefined}>
+	<ul class="gap-1 flex flex-col">
 		{#each results.items as item (item.path)}
 			{@const app = integrationDisplayName(item.app)}
 			<li class="w-full">
 				<StepPickerRow
 					value={item.path}
 					label={item.hubSummary}
-					title={`${item.hubSummary} · ${app}`}
+					title={`${item.hubSummary} · ${app}${item.kind === 'trigger' ? ' · Runs first' : ''}`}
 					kind="hub"
+					trigger={isTrigger}
 					path={item.path}
 					description={item.description ?? undefined}
 					hint={appFilter ? undefined : app}
