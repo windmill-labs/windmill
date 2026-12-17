@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1\n         FROM workspace_settings o, workspace_settings me\n         WHERE me.workspace_id = $1\n             AND o.workspace_id <> $1\n             AND o.slack_command_script IS NOT NULL\n             AND o.slack_team_id = me.slack_team_id\n             AND (COALESCE(o.slack_connection_kind, 'unconfirmed') = 'unconfirmed'\n                 OR COALESCE(me.slack_connection_kind, 'unconfirmed') = 'unconfirmed'\n                 OR o.slack_app_id = me.slack_app_id\n                 OR (o.slack_connection_kind = 'own' AND me.slack_connection_kind = 'own'\n                     AND o.slack_oauth_client_id = me.slack_oauth_client_id)\n                 OR (o.slack_connection_kind <> me.slack_connection_kind\n                     AND (o.slack_app_id IS NULL OR me.slack_app_id IS NULL))))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c2d136c87c0a9649ecb505572445781e299bc00ae2f14176408b9fbd3acd4a9a"
+}

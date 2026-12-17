@@ -620,10 +620,18 @@ async fn channel_of_team(token: &str, team_id: &str, channel_id: &str) -> Result
     let info = slack_call(token, "conversations.info", &form)
         .await
         .map_err(|e| {
-            Error::BadRequest(format!(
-                "Slack could not find this channel in the connected Slack workspace ({})",
-                e.to_string().trim()
-            ))
+            let e = e.to_string();
+            Error::BadRequest(if e.contains("missing_scope") {
+                "Slack shows a private channel to the Windmill bot only with the groups:read \
+                 scope. Add the groups:read bot token scope to the Slack app, reinstall it and \
+                 connect Slack again."
+                    .to_string()
+            } else {
+                format!(
+                    "Slack could not find this channel in the connected Slack workspace ({})",
+                    e.trim()
+                )
+            })
         })?;
     let channel = &info["channel"];
     let context_team = channel["context_team_id"].as_str();

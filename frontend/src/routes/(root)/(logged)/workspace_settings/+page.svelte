@@ -1085,11 +1085,7 @@
 	}
 
 	let confirmSigningSecretRemoval = $state(false)
-	// Mirrors the connections the server removes with the workspace app's signing secret.
-	const secretRemovalDisconnects = $derived(
-		slack_connection_kind === 'own' ||
-			(slack_connection_kind === 'unconfirmed' && slackOAuthConfigLoaded)
-	)
+	const secretRemovalDisconnects = $derived(slack_connection_kind === 'own')
 
 	async function saveSlackSigningSecret(confirmed = false): Promise<void> {
 		if (!$workspaceStore) return

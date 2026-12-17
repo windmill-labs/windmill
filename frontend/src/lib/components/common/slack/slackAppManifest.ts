@@ -39,6 +39,7 @@ oauth_config:
       - im:history
       - im:read
 ${SLACK_AGENT_SCOPES.map((s) => `      - ${s}`).join('\n')}
+      - groups:read
 settings:
   event_subscriptions:
     request_url: ${baseUrl}/api/oauth/slack_events
