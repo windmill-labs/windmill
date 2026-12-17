@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE workspace_settings\n         SET slack_team_id = NULL, slack_name = NULL, slack_app_id = NULL,\n             slack_connection_kind = NULL, slack_confirm_by = NULL, slack_command_script = NULL,\n             slack_connection_notice = $3\n         WHERE workspace_id = $1 AND slack_team_id = $2 AND slack_connection_kind = 'unconfirmed'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c2d686d6e76865388f954193f09a3ee738e320b2b0e67551782f7d6b2909fe5f"
+}
