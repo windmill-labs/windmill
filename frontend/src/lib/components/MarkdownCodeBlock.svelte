@@ -15,17 +15,13 @@
 		typescript,
 		yaml
 	} from 'svelte-highlight/languages'
-	import type { ClipboardCopy } from 'lucide-svelte'
 	import MermaidDisplay from './copilot/chat/script/MermaidDisplay.svelte'
 
 	// Shared `pre` renderer for fenced code blocks in svelte-exmarkdown markdown.
 	// Chat-agnostic: gives every markdown surface the highlighted panel + subtle
 	// hover copy button + custom horizontal scrollbar. The AI chat wraps this to
-	// add its Apply button (via the apply props) and mermaid diagrams.
+	// turn on mermaid diagrams.
 	let {
-		showApplyButton = false,
-		onApplyCode = undefined,
-		applyButtonIcon = undefined,
 		// Render ```mermaid blocks as diagrams. Off by default so untrusted
 		// markdown surfaces don't execute mermaid — the chat opts in.
 		renderMermaid = false,
@@ -37,9 +33,6 @@
 		// Draw display blocks for paper: plain tables rather than the paginated grid.
 		staticDisplay = false
 	}: {
-		showApplyButton?: boolean
-		onApplyCode?: () => void
-		applyButtonIcon?: typeof ClipboardCopy
 		renderMermaid?: boolean
 		lightMermaid?: boolean
 		renderDisplay?: boolean
@@ -159,9 +152,6 @@
 				code={code ?? ''}
 				{highlightLanguage}
 				language={undefined}
-				{onApplyCode}
-				{showApplyButton}
-				{applyButtonIcon}
 				buttonsOnHover
 				customScrollbarX
 			/>

@@ -63,7 +63,7 @@
 		const keep = carriedReasoning(
 			providerModel.reasoning,
 			REASONING_OFF,
-			getReasoningCapability(m.provider, m.model)
+			getReasoningCapability(m.provider, m.model, chatHost.aiInfo?.customAiReasoningLevels)
 		)
 		aiChatManager.pickModel({ ...m, ...(keep !== undefined ? { reasoning: keep } : {}) })
 	}
@@ -239,11 +239,13 @@
 			value: providerModel.reasoning,
 			offToken: REASONING_OFF,
 			// The copilot fills an unset effort in before it calls the provider, so unset
-			// really does run at the default level and the button may name it.
-			sendsDefaultWhenUnset: true,
+			// really does run at the default level and the button may name it. Not for Custom
+			// AI, which it sends nothing for (`supportsReasoning`).
+			sendsDefaultWhenUnset: providerModel.provider !== 'customai',
 			// The session chat's model is always its own to change.
 			writable: true,
 			typedWhenUnknown: false,
+			customAi: chatHost.aiInfo?.customAiReasoningLevels,
 			onSelect: selectReasoning
 		},
 		// A reading preference rather than a model parameter: it applies to every chat in

@@ -29,7 +29,6 @@
 		AIMode
 	} from '../copilot/chat/AIChatManager.svelte'
 	import type { GraphModuleState } from '../graph'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import type { ModulesTestStates } from '../modulesTest.svelte'
 	import type { StateStore } from '$lib/utils'
 	import type { FlowOptions } from '../copilot/chat/ContextManager.svelte'
@@ -322,7 +321,6 @@
 		}
 		if (!sessionScopedManager) {
 			aiChatManager.saveAndClear()
-			aiChatManager.changeMode(AIMode.NAVIGATOR)
 		}
 	})
 
@@ -359,10 +357,6 @@
 	bind:clientWidth={null, (w) => panelController.measure(w)}
 	id="flow-editor"
 	class={'relative h-full overflow-hidden transition-colors duration-[400ms] ease-linear border-t'}
-	use:triggerableByAI={{
-		id: 'flow-editor',
-		description: 'Component to edit a flow'
-	}}
 >
 	<Splitpanes>
 		<Pane size={panelMode === 'docked' ? 50 : 100} minSize={15} class="h-full relative z-0">

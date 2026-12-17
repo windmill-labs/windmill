@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM v2_job_debounce_batch b WHERE b.debounce_batch = (\n                        SELECT debounce_batch FROM v2_job_debounce_batch WHERE id = $1\n                    ) AND EXISTS (SELECT 1 FROM v2_job j WHERE j.id = b.id AND j.workspace_id = $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fff7ff16266c9ec5bb69ce000c584365893704e0d0df4dd90186de95f51b0bfe"
+}

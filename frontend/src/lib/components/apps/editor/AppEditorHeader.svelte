@@ -17,6 +17,7 @@
 	import { discardDraftAfterDeploy } from '$lib/userDraftToast'
 	import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 	import { enterpriseLicense, userStore, userWorkspaces, workspaceStore } from '$lib/stores'
+	import { rememberOwnCreate, rememberOwnDeploy } from '$lib/components/apps/appTrust'
 	import { isMac, type Item, userPathPrefix, emptyString } from '$lib/utils'
 	import { random_adj } from '$lib/components/random_positive_adjetive'
 	import {
@@ -87,12 +88,12 @@
 		applyFirstDeployMembers
 	} from '$lib/components/itemSettings/FirstDeployDialog.svelte'
 	import ShareButton from '$lib/components/itemSettings/ShareButton.svelte'
-	import { accessModeOf } from '$lib/components/itemSettings/appAccess'
+	import { accessModeOf, appLinkOrigin, secretUrlOf } from '$lib/components/itemSettings/appAccess'
 	import { movesToAnotherOwner } from '$lib/components/itemSettings/inheritedAccess'
-	import { computeSecretUrl } from './appDeploy.svelte'
 	import { classicAppDraftParts } from '$lib/appDiffSides'
 	import { editInForkAllowed, editInForkLabel, openEditInFork } from '$lib/utils/editInFork'
 	import { isCloudHosted } from '$lib/cloud'
+	import { consentToSeed, seedKey } from '$lib/components/apps/seedConsent'
 
 	interface Props {
 		policy: Policy
@@ -138,7 +139,7 @@
 		// Restoring an older deployment from the history drawer. A callback prop
 		// (not `on:restore` forwarding): forwarding a `createEventDispatcher`
 		// event up through these runes-mode components silently drops it.
-		onRestore?: (restoredApp: any) => void
+		onRestore?: (restoredApp: any, version?: number) => void
 		// Fired after a successful deploy, which keeps this editor open: `version` is what
 		// the deploy wrote, for the next draft's fork base, and `head` what is deployed
 		// now, with its author and time.
@@ -380,6 +381,7 @@
 					path: userDraftPath
 				})
 			}
+			void rememberOwnCreate($userStore?.email, $workspaceStore!, path)
 			onSavedNewAppPath?.(path)
 			return true
 		} catch (e) {
@@ -506,6 +508,7 @@
 		// superseded base and falsely warn. parent_version is in
 		// DRAFT_COMPARE_IGNORED_FIELDS, so this write can't spawn a spurious draft.
 		if ($app) $app.parent_version = deployed.version
+		rememberOwnDeploy($userStore?.email, $workspaceStore!, deployed.path, deployed.version)
 		// The route owns the pair the out-of-date prompt reads, and this editor stays open
 		// across the deploy, so hand both over rather than leaving it on the old ones.
 		onDeploy?.({
@@ -891,7 +894,14 @@
 					workspace: $workspaceStore!,
 					path: $appPath!
 				})
-				window.open(computeSecretUrl(secretUrl, $workspaceStore), '_blank')
+				window.open(
+					secretUrlOf(
+						$workspaceStore!,
+						secretUrl,
+						appLinkOrigin(policy.execution_mode === 'anonymous')
+					),
+					'_blank'
+				)
 			}
 		},
 		{
@@ -1122,7 +1132,7 @@
 
 <Drawer bind:open={historyBrowserDrawerOpen} size="1200px">
 	<DrawerContent title="Deployment History" on:close={() => (historyBrowserDrawerOpen = false)}>
-		<DeploymentHistory on:restore={(e) => onRestore?.(e.detail)} appPath={$appPath} />
+		<DeploymentHistory {onRestore} appPath={$appPath} />
 	</DrawerContent>
 </Drawer>
 
@@ -1512,7 +1522,8 @@
 						{
 							label: 'Fork',
 							href: `/apps/add?template=${encodeURIComponent($appPath)}`,
-							hrefTarget: '_blank'
+							hrefTarget: '_blank',
+							onClick: () => consentToSeed(seedKey('template', $appPath, $workspaceStore))
 						},
 						...(!isCloudHosted() && editInForkAllowed($workspaceStore, $userWorkspaces)
 							? [

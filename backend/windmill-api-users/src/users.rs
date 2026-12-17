@@ -223,6 +223,9 @@ pub struct User {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub added_via: Option<serde_json::Value>,
     pub is_service_account: bool,
+    /// Whether `email` has an instance account (a `password` row). A member without one cannot
+    /// log in until a superadmin creates it, or until they first sign in through SSO.
+    pub has_instance_account: bool,
 }
 
 #[derive(Serialize)]
@@ -450,7 +453,8 @@ async fn list_users(
         "
         SELECT workspace_id, username, email, is_admin, created_at, operator, disabled,
                COALESCE(workspace_role, CASE WHEN operator THEN 'operator' ELSE 'developer' END) AS role,
-               added_via, is_service_account
+               added_via, is_service_account,
+               EXISTS(SELECT 1 FROM password WHERE password.email = usr.email) AS \"has_instance_account!\"
           FROM usr
          WHERE workspace_id = $1
          ORDER BY email
@@ -695,11 +699,31 @@ struct LogoutQuery {
     rd: Option<String>,
 }
 async fn logout(
+    method: http::Method,
+    headers: http::HeaderMap,
     Tokened { token }: Tokened,
     cookies: Cookies,
     Extension(db): Extension<DB>,
     Query(LogoutQuery { rd }): Query<LogoutQuery>,
 ) -> Result<Response> {
+    // A GET logout ends the session it rides on, so an image or a frame pointing at it must not:
+    // only a page load (a link, a typed URL, a sign-out redirect) or a script may.
+    if method == http::Method::GET {
+        let is = |name: &str, values: &[&str]| {
+            headers.get(name).map_or(true, |v| {
+                values
+                    .iter()
+                    .any(|x| v.as_bytes().eq_ignore_ascii_case(x.as_bytes()))
+            })
+        };
+        if !(is("sec-fetch-dest", &["document", "empty"])
+            && is("sec-fetch-mode", &["navigate", "cors", "same-origin"]))
+        {
+            return Err(Error::PermissionDenied(
+                "logout must be opened as a page or sent by a script, not loaded as an image or a frame".to_string(),
+            ));
+        }
+    }
     let mut cookie = Cookie::new(COOKIE_NAME, "");
     cookie.set_path(COOKIE_PATH);
     if COOKIE_DOMAIN.is_some() {
@@ -1425,7 +1449,8 @@ async fn get_workspace_user(
         User,
         "SELECT workspace_id, username, email, is_admin, created_at, operator, disabled,
                 COALESCE(workspace_role, CASE WHEN operator THEN 'operator' ELSE 'developer' END) AS role,
-                added_via, is_service_account
+                added_via, is_service_account,
+                EXISTS(SELECT 1 FROM password WHERE password.email = usr.email) AS \"has_instance_account!\"
          FROM usr WHERE username = $1 AND workspace_id = $2",
         &username_to_update,
         &w_id
@@ -3076,14 +3101,15 @@ async fn verify_password_login<'c>(
                 None,
             )
             .await?;
+            tx.commit().await?;
             windmill_common::login_rate_limit::record_login_failure(email);
             Err(Error::BadRequest("Invalid login".to_string()))
         }
     }
 }
 
-/// Audits a wrong two-factor code and commits, unlike a wrong password: the transaction holds
-/// the wrong-code count, and a guessed code must leave a trace.
+/// Audits a wrong two-factor code and commits: the transaction holds the wrong-code count, and
+/// a guessed code must leave a trace.
 async fn reject_totp_code(mut tx: Transaction<'_, Postgres>, email: &str) -> Error {
     let committed = async {
         audit_log(
@@ -3295,6 +3321,14 @@ async fn refresh_token(
                     .to_string(),
             ));
         }
+    }
+    // Only a session renews into a session: any other token keeps the expiry it was given.
+    if !authed.is_session_token {
+        return Err(Error::BadRequest(
+            "This token is not a session and cannot be refreshed: create a token with the \
+             expiry you need instead"
+                .to_string(),
+        ));
     }
     let t_hash = windmill_common::auth::hash_token(&token);
     // Only a live, non-impersonation row may be exchanged for a session: an impersonation must
@@ -3654,6 +3688,7 @@ async fn create_token(
     Extension(db): Extension<DB>,
     authed: ApiAuthed,
     OptJobAuthed { job_id, .. }: OptJobAuthed,
+    Tokened { token }: Tokened,
     Json(mut token_config): Json<NewToken>,
 ) -> Result<(StatusCode, String)> {
     forbid_elevated_job_token(&db, &authed.email, job_id).await?;
@@ -3693,13 +3728,23 @@ async fn create_token(
         ));
     }
 
-    token_config.expiration = cap_token_expiration(
-        &db,
-        &authed.email,
-        token_config.workspace_id.as_deref(),
-        token_config.expiration,
-    )
-    .await?;
+    // A session acts as its user, who may create tokens outliving it; any other token's
+    // tokens expire no later than it does.
+    let caller_expiry = if authed.is_session_token {
+        None
+    } else {
+        windmill_api_auth::caller_credential_expiry(&db, &authed, &token).await?
+    };
+    token_config.expiration = windmill_api_auth::expiry_within(
+        cap_token_expiration(
+            &db,
+            &authed.email,
+            token_config.workspace_id.as_deref(),
+            token_config.expiration,
+        )
+        .await?,
+        caller_expiry,
+    );
 
     let mut tx = db.begin().await?;
 

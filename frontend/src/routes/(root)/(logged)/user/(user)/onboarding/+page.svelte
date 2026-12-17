@@ -52,26 +52,23 @@
 	// The survey was skipped, so the last step has nothing to go back to.
 	let skippedSurvey = $state(false)
 
-	// An invited account arrives with the survey already answered: the invite that brought
-	// them here is how they heard about us, and their use case was researched before it was
-	// sent. Neither question is asked; the known source is recorded and they go straight to
-	// naming their workspace. Resolved before first paint: rendering a survey step and
-	// yanking it away a frame later reads as a glitch.
+	// The survey is skipped for two kinds of account. One arriving through an outbound invite
+	// has it answered already: the invite is how they heard about us, and their use case was
+	// researched before it was sent, so the known source is recorded and they go straight to
+	// naming their workspace. One a teammate added or invited to a workspace was brought by
+	// that teammate, not by anything the survey asks about, and leaves for that workspace.
+	// Resolved before first paint: a survey step yanked away a frame later reads as a glitch.
 	let invitedTouchPoint = $state<string | null>(null)
 	let profileReady = $state(false)
 	async function loadInviteProfile() {
-		const profile = await onboardingProfile()
-		if (profile?.touch_point) {
-			invitedTouchPoint = profile.touch_point
-			// An account that already has somewhere to go leaves from here; painting the
-			// survey behind that navigation would show a step this account never takes.
-			if (await skip()) return
-		}
+		const [profile, placed] = await Promise.all([onboardingProfile(), workspaceStepReady])
+		invitedTouchPoint = profile?.touch_point ?? null
+		if ((invitedTouchPoint || placed) && (await skip())) return
 		profileReady = true
 	}
-	loadInviteProfile()
 
-	async function loadWorkspaceStep() {
+	/** Loads `alreadyPlaced`; true only when the account is known to have somewhere to go. */
+	async function loadWorkspaceStep(): Promise<boolean> {
 		try {
 			const [workspaces, invites] = await Promise.all([
 				WorkspaceService.listUserWorkspaces(),
@@ -79,15 +76,19 @@
 			])
 			usersWorkspaceStore.set(workspaces)
 			alreadyPlaced = workspaces.workspaces.some((w) => w.id !== 'admins') || invites.length > 0
+			return alreadyPlaced
 		} catch (error) {
 			console.error('Could not prepare the workspace step:', error)
+			// Still asks the survey: a failed load says nothing about why they came.
 			alreadyPlaced = true
+			return false
 		}
 	}
 	// Held, not dropped: Skip awaits one POST that can finish before these GETs do, and
 	// branching on `alreadyPlaced` before they land would skip the step this flow exists for.
 	// Both exits await it; `isSubmitting` already covers the wait.
 	const workspaceStepReady = loadWorkspaceStep()
+	loadInviteProfile()
 
 	const sources = [
 		{ id: 'ai_search', label: 'AI search', icon: Bot },
@@ -218,8 +219,8 @@
 </script>
 
 {#if !profileReady}
-	<!-- While the invite profile, and for an invited account its placement, resolve which
-	     step comes first, or whether there is one at all. -->
+	<!-- While the invite profile and the account's placement resolve which step comes first,
+	     or whether there is one at all. -->
 	<CenteredModal title="Setting things up" loading={true}></CenteredModal>
 {:else if currentStep === STEP_SOURCE}
 	<CenteredModal title="How did you hear about Windmill?">

@@ -19,7 +19,7 @@ use windmill_common::{
     scripts::{get_full_hub_script_by_id, ScriptHash, ScriptLang},
     triggers::{
         HubOrWorkspaceId, RunnableFormat, RunnableFormatVersion, TriggerKind, TriggerMetadata,
-        RUNNABLE_FORMAT_VERSION_CACHE,
+        RUNNABLE_FORMAT_FAILURE_CACHE, RUNNABLE_FORMAT_VERSION_CACHE,
     },
     users::username_to_permissioned_as,
     utils::HTTP_CLIENT,
@@ -208,27 +208,33 @@ struct FlowInfo {
     schema: Option<sqlx::types::Json<PartialSchema>>,
 }
 
-fn get_preprocessor_args_from_content_and_language(
+async fn get_preprocessor_args_from_content_and_language(
+    workspace_id: &str,
     content: &str,
     language: &ScriptLang,
-) -> Result<Option<Vec<windmill_parser::Arg>>> {
+) -> anyhow::Result<Option<Vec<windmill_parser::Arg>>> {
+    let ctx = windmill_parse_helper::ParseCtx::workspace(workspace_id);
     let args = match language {
         ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => {
-            let args = windmill_parser_ts::parse_deno_signature(
+            let args = windmill_parse_helper::ts_signature(
+                &ctx,
                 &content,
                 true,
                 false,
                 Some("preprocessor".to_string()),
-            )?;
+            )
+            .await?;
             Some(args.args)
         }
         #[cfg(feature = "python")]
         ScriptLang::Python3 => {
-            let args = windmill_parser_py::parse_python_signature(
+            let args = windmill_parse_helper::py_signature(
+                &ctx,
                 &content,
                 Some("preprocessor".to_string()),
                 false,
-            )?;
+            )
+            .await?;
             Some(args.args)
         }
         _ => None,
@@ -260,9 +266,11 @@ pub async fn get_runnable_format(
             let hub_script = get_full_hub_script_by_id(version, &HTTP_CLIENT, Some(db)).await?;
 
             let has_preprocessor = get_has_preprocessor_from_content_and_lang(
+                workspace_id,
                 &hub_script.content,
                 &hub_script.language,
-            )?;
+            )
+            .await?;
 
             let partial_schema = serde_json::from_str(hub_script.schema.get())?;
 
@@ -386,7 +394,28 @@ pub async fn get_runnable_format(
 
     let runnable_format = match preprocessor_info {
         PreprocessorInfo::Preprocessor { content, language } => {
-            let args = get_preprocessor_args_from_content_and_language(&content, &language)?;
+            if let Some(failure) = RUNNABLE_FORMAT_FAILURE_CACHE.get(&key) {
+                return Err(windmill_common::error::Error::ExecutionErr(failure));
+            }
+            let args = match get_preprocessor_args_from_content_and_language(
+                workspace_id,
+                &content,
+                &language,
+            )
+            .await
+            {
+                Ok(args) => args,
+                Err(e) => {
+                    let transient = e
+                        .downcast_ref::<windmill_parse_helper::ParseStopped>()
+                        .is_some_and(|s| s.is_transient());
+                    let failure = format!("cannot read the preprocessor's arguments: {e:#}");
+                    if !transient {
+                        RUNNABLE_FORMAT_FAILURE_CACHE.insert(key, failure.clone());
+                    }
+                    return Err(windmill_common::error::Error::ExecutionErr(failure));
+                }
+            };
             runnable_format_from_preprocessor_args(args)
         }
         PreprocessorInfo::NoPreprocessor { schema } => {
@@ -1056,4 +1085,81 @@ async fn trigger_script_with_retry_and_error_handler<'c>(
         tx.commit().await?;
         Ok((uuid, resolved_delete_secs, None))
     }
+}
+
+/// Private hosts the database or broker of a trigger may be on: `true`, `false`, or a
+/// comma-separated list of hosts, `host:port`, IP addresses and CIDR ranges.
+/// Unset, it admits [`windmill_common::ssrf::DEFAULT_PRIVATE_NETWORKS`] on a self-hosted
+/// instance.
+pub const ALLOW_PRIVATE_TRIGGER_HOSTS_ENV: &str = "ALLOW_PRIVATE_TRIGGER_HOSTS";
+
+lazy_static::lazy_static! {
+    static ref TRIGGER_HOST_ALLOWANCE: windmill_common::ssrf::PrivateHostAllowance =
+        windmill_common::ssrf::workspace_endpoint_allowance(
+            ALLOW_PRIVATE_TRIGGER_HOSTS_ENV,
+            std::env::var(ALLOW_PRIVATE_TRIGGER_HOSTS_ENV).ok().as_deref(),
+            *windmill_common::worker::CLOUD_HOSTED,
+        );
+}
+
+/// [`check_trigger_host`] for an address given as a URL (`https://host/path`, `nats://host:port`)
+/// or as `host:port`, with `default_port` when it names none.
+pub async fn check_trigger_address(address: &str, default_port: u16) -> Result<()> {
+    let url = if address.contains("://") {
+        address.to_string()
+    } else {
+        format!("tcp://{address}")
+    };
+    let parsed = reqwest::Url::parse(&url).map_err(|e| {
+        windmill_common::error::Error::BadRequest(format!("Invalid address {address}: {e}"))
+    })?;
+    let host = parsed.host_str().unwrap_or_default();
+    let port = parsed.port_or_known_default().unwrap_or(default_port);
+    check_trigger_host(host, port).await
+}
+
+/// Checks the database or broker host a trigger connects to.
+pub async fn check_trigger_host(host: &str, port: u16) -> Result<()> {
+    use windmill_common::ssrf::{PrivateHostAllowance, SsrfValidationError};
+    // A Unix socket has no address to judge.
+    if host.starts_with('/') {
+        return if *TRIGGER_HOST_ALLOWANCE == PrivateHostAllowance::All {
+            Ok(())
+        } else {
+            Err(windmill_common::error::Error::BadRequest(format!(
+                "The host {host} cannot be used: a Unix socket is only reachable when \
+                 {ALLOW_PRIVATE_TRIGGER_HOSTS_ENV}=true"
+            )))
+        };
+    }
+    windmill_common::ssrf::validate_host_allowing(host, port, &TRIGGER_HOST_ALLOWANCE)
+        .await
+        .map_err(|e| {
+            // A name that does not resolve for now is retried by a listener, not given up on.
+            if matches!(
+                e,
+                SsrfValidationError::ResolutionFailed { .. } | SsrfValidationError::NoAddresses(_)
+            ) {
+                return crate::listener::transient_error(e.to_string());
+            }
+            let reason = match e {
+                SsrfValidationError::Private { .. } => {
+                    let hint = if *windmill_common::worker::CLOUD_HOSTED {
+                        String::new()
+                    } else {
+                        format!(
+                            ". To use one on a private network, add its host (host, host:port \
+                             or CIDR range) to the comma-separated \
+                             {ALLOW_PRIVATE_TRIGGER_HOSTS_ENV} environment variable of the \
+                             Windmill servers"
+                        )
+                    };
+                    format!("it is a private address{hint}")
+                }
+                e => e.to_string(),
+            };
+            windmill_common::error::Error::BadRequest(format!(
+                "The host {host} cannot be used: {reason}"
+            ))
+        })
 }

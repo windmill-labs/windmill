@@ -1,3 +1,4 @@
+import { isWorkspaceItemPath } from '$lib/itemPath'
 import type { WorkspaceItemKind } from '$lib/components/workspacePicker'
 import { normalizePipelineFolder } from '$lib/utils/pipelineFolder'
 
@@ -172,7 +173,8 @@ export function agentPagePath(loc: string): string | undefined {
 	const m = barePath(loc).match(/^\/agents\/get\/(.+)$/)
 	if (!m) return undefined
 	try {
-		return decodeURIComponent(m[1])
+		const path = decodeURIComponent(m[1])
+		return isWorkspaceItemPath(path) ? path : undefined
 	} catch {
 		return undefined
 	}
@@ -196,7 +198,14 @@ export function parsePreviewItemRoute(fullPath: string): PreviewItemRoute | null
 	const p = barePath(fullPath)
 	const m = p.match(/^\/(scripts|flows|apps|apps_raw)\/(edit|get)\/(.+)$/)
 	if (!m) return null
-	const itemPath = decodeURIComponent(m[3])
+	let itemPath: string
+	try {
+		itemPath = decodeURIComponent(m[3])
+	} catch {
+		return null
+	}
+	// Anything else is not an item: the route itself answers, with its not-found page.
+	if (!isWorkspaceItemPath(itemPath)) return null
 	const mode: PreviewItemMode = m[2] === 'get' ? 'view' : 'edit'
 	if (m[1] === 'scripts') return { kind: 'script', raw_app: false, itemPath, mode }
 	if (m[1] === 'flows') return { kind: 'flow', raw_app: false, itemPath, mode }

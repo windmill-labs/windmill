@@ -954,6 +954,24 @@ async fn enqueue_windmill_tool(
         )
     };
 
+    // A tool running as another identity than the agent takes from it only what the agent's
+    // identity may choose, as a flow step does.
+    if permissioned_as != ctx.job.permissioned_as {
+        let log;
+        (tool_call_args, log) = windmill_queue::schedule::args_chosen_by(
+            &mut *ctx.db.acquire().await?,
+            &ctx.job.workspace_id,
+            &ctx.job.permissioned_as,
+            &permissioned_as,
+            &format!("Tool `{}`", tool_call.function.name),
+            tool_call_args,
+        )
+        .await?;
+        if let Some(log) = log {
+            append_logs(&ctx.job.id, &ctx.job.workspace_id, log, ctx.conn).await;
+        }
+    }
+
     let push_args = PushArgs { args: &tool_call_args, extra: None };
 
     // The agent's tag stands in for the flow's, as a sub-flow's does for its own steps.
@@ -987,14 +1005,21 @@ async fn enqueue_windmill_tool(
             .await
             .is_some_and(|resolved| resolved != ctx.job.tag)
         {
-            let is_super_admin = windmill_common::auth::is_super_admin_email(ctx.db, email).await?;
-            check_tag_available_for_push(
+            let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(email);
+            let checked = check_tag_available_for_push(
                 ctx.db,
                 &ctx.job.workspace_id,
                 tag,
                 &push_args,
                 is_super_admin,
                 None,
+            )
+            .await;
+            windmill_common::auth::explain_tag_refusal(
+                ctx.db,
+                email,
+                &ctx.job.workspace_id,
+                checked,
             )
             .await
             .map_err(|e| match e {

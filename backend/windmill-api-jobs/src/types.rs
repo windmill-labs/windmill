@@ -60,6 +60,10 @@ pub struct RunJobQuery {
     /// `_ENTRYPOINT_OVERRIDE` that cannot be kept refuses it rather than calling `main`.
     #[serde(skip)]
     pub dynamic_select: bool,
+    /// Set by the dynamic-select route only: the script hash the caller approved, which the run
+    /// must be, not whatever is deployed by the time it is pushed.
+    #[serde(skip)]
+    pub approved_script_hash: Option<i64>,
 }
 
 impl RunJobQuery {

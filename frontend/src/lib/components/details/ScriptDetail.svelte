@@ -54,6 +54,7 @@
 	import { sendUserToast } from '$lib/toast'
 	import { latestRequest } from '$lib/utils/latestRequest'
 	import NoDirectDeployAlert from '$lib/components/NoDirectDeployAlert.svelte'
+	import MacrosNotLoadedAlert from '$lib/components/assets/MacrosNotLoadedAlert.svelte'
 	import DeployWorkspaceDrawer from '$lib/components/DeployWorkspaceDrawer.svelte'
 
 	import SavedInputsV2 from '$lib/components/SavedInputsV2.svelte'
@@ -998,6 +999,9 @@
 						{/if}
 
 						<div class="flex flex-col gap-0.5 mb-1">
+							{#if workspace && script.language === 'duckdb' && script.path && !script.archived}
+								<MacrosNotLoadedAlert {workspace} path={script.path} content={script.content} />
+							{/if}
 							{#if script.lock_error_logs || topHash || script.archived || script.deleted}
 								<div class="flex flex-col gap-2 my-2">
 									{#if script.lock_error_logs}

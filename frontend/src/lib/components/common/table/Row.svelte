@@ -4,11 +4,10 @@
 	import ItemIcon from './ItemIcon.svelte'
 	import { BellOff } from 'lucide-svelte'
 	import { twMerge } from 'tailwind-merge'
-	import { goto } from '$lib/navigation'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import Tooltip from '../../meltComponents/Tooltip.svelte'
 	import Checkbox from '../checkbox/Checkbox.svelte'
-	import type { RowSelection } from './rowSelection'
+	import { fromInteractiveChild, type RowSelection } from './rowSelection'
+	import SelectableIcon from './SelectableIcon.svelte'
 	import { HOVER_ACTIONS_CLASS, inUnruledList } from './unruledList'
 
 	const unruled = inUnruledList()
@@ -35,8 +34,6 @@
 		rowSelection?: RowSelection
 		alignWithSelectable?: boolean
 		errorHandlerMuted?: boolean
-		aiId?: string | undefined
-		aiDescription?: string | undefined
 		kind?:
 			| 'script'
 			| 'flow'
@@ -99,8 +96,6 @@
 		rowSelection = undefined,
 		alignWithSelectable = false,
 		errorHandlerMuted = false,
-		aiId = undefined,
-		aiDescription = undefined,
 		kind = 'script',
 		triggerKind = undefined,
 		icon,
@@ -136,12 +131,6 @@
 	// a link so a stray click can't navigate out of the selection.
 	const inSelectionMode = $derived(!!rowSelection?.active)
 
-	// Interactive children that handle their own activation — selecting the row on
-	// top of them would double-fire (mouse) or hijack their keyboard activation.
-	function fromInteractiveChild(e: Event): boolean {
-		return !!(e.target as HTMLElement | null)?.closest('a, button, input, [data-row-actions]')
-	}
-
 	function handleRowClick(e: MouseEvent) {
 		if (inSelectionMode) {
 			if (fromInteractiveChild(e)) return
@@ -166,18 +155,6 @@
 	}
 </script>
 
-{#if href}
-	<div
-		style="display: none"
-		use:triggerableByAI={{
-			id: aiId,
-			description: aiDescription,
-			callback: () => {
-				goto(href)
-			}
-		}}
-	></div>
-{/if}
 <!-- Tree-view alignment: a folder header's icon sits at px-4 (16px) + its inner
      padding-left of depth*16, i.e. (depth+1)*16. This row's inline padding-left
      overrides px-4, so it must carry the full (depth+1)*16 for a file to line up
@@ -220,35 +197,9 @@
 	{/if}
 
 	{#if rowSelection}
-		<!-- The icon slot itself: the kind icon until the row is hovered (or
-		     selection mode is on), the checkbox from then on. Both are stacked in a
-		     fixed 16px box and swapped with visibility so nothing shifts. -->
-		<div class="shrink-0 relative w-4 h-4">
-			<div
-				class={twMerge(
-					'absolute inset-0',
-					rowSelection.active ? 'invisible' : 'group-hover/row:invisible'
-				)}
-			>
-				{@render kindIcon()}
-			</div>
-			<Checkbox
-				class={twMerge(
-					'absolute inset-0 w-4 h-4',
-					rowSelection.active ? '' : 'invisible group-hover/row:visible'
-				)}
-				checked={rowSelection.selected}
-				title={rowSelection.selected ? 'Deselect' : 'Select (shift-click to select a range)'}
-				onClick={(e) => {
-					// Left unprevented on purpose: the browser's own toggle already lands
-					// on the value we are about to compute, except on a range re-select,
-					// which Checkbox re-asserts. Preventing it would revert the box AFTER
-					// the update and leave every clicked row visually unticked.
-					e.stopPropagation()
-					rowSelection?.onToggle(e)
-				}}
-			/>
-		</div>
+		<SelectableIcon {rowSelection}>
+			{@render kindIcon()}
+		</SelectableIcon>
 	{/if}
 
 	{#if href && !inSelectionMode}

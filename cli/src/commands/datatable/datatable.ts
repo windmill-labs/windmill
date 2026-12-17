@@ -108,6 +108,7 @@ async function migrateStatus(
     name: string;
     status: string;
     schemas?: string[];
+    modified_since_run?: boolean;
   }[] = [
     ...status.migrations,
     ...listLocalMigrations(dt)
@@ -142,7 +143,9 @@ async function migrateStatus(
       migrations.map((m) => [
         String(m.timestamp),
         m.name,
-        label[m.status] ?? m.status,
+        m.modified_since_run
+          ? "ran, modified since"
+          : (label[m.status] ?? m.status),
         m.status === "local"
           ? ""
           : (m.schemas?.join(", ") ?? "whole database"),

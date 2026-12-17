@@ -328,7 +328,7 @@ callers that already know which section they mean, such as the "+" menu's Manage
 			<div
 				class="{section === 'permissions' ? 'block' : 'hidden'} grow min-h-0 overflow-y-auto pr-2"
 			>
-				<AssistantPermissionsSection {ws} />
+				<AssistantPermissionsSection {ws} active={isOpen && section === 'permissions'} />
 			</div>
 			{#if isWsAdmin}
 				<div class="{section === 'danger' ? 'block' : 'hidden'} grow min-h-0 overflow-y-auto pr-2">

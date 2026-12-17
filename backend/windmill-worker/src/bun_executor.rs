@@ -14,7 +14,6 @@ use itertools::Itertools;
 use serde_json::value::RawValue;
 
 use uuid::Uuid;
-use windmill_parser_ts::{remove_pinned_import_specifiers, remove_pinned_imports};
 
 use windmill_queue::{append_logs, CanceledBy, MiniPulledJob, PrecomputedAgentInfo};
 
@@ -148,8 +147,14 @@ pub struct TsScriptCodegen {
 /// This is the same logic that was used on main in `start_worker`.
 #[cfg(any(feature = "private", test))]
 pub fn compute_ts_codegen(content: &str) -> TsScriptCodegen {
-    let sig =
-        windmill_parser_ts::parse_deno_signature(content, true, false, None).unwrap_or_default();
+    let sig = windmill_parse_helper::ts_signature_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        content,
+        true,
+        false,
+        None,
+    )
+    .unwrap_or_default();
     let arg_names: Vec<&str> = sig.args.iter().map(|a| a.name.as_str()).collect();
     let spread = arg_names.join(", ");
 
@@ -165,7 +170,8 @@ pub fn compute_ts_codegen(content: &str) -> TsScriptCodegen {
         })
         .join("\n    ");
 
-    let pre_sig = windmill_parser_ts::parse_deno_signature(
+    let pre_sig = windmill_parse_helper::ts_signature_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
         content,
         true,
         false,
@@ -1344,18 +1350,20 @@ fn parse_npm_refused_fetch(
 /// env, including files redirected by `npm_config_userconfig` / `globalconfig`): `npm config
 /// ls` lists only those. A check that fails counts as set, so it never relaxes the policy.
 async fn npm_config_sets(key: &str, job_dir: &str, envs: &HashMap<String, String>) -> bool {
-    let output = Command::new(&*NPM_PATH)
-        .current_dir(job_dir)
+    let mut cmd = Command::new(&*NPM_PATH);
+    cmd.current_dir(job_dir)
         .env_clear()
         .envs(envs)
         // The config can set `json` or `long`: JSON output hides an explicit value from
         // `npm_config_ls_sets`, and `long` also lists npm's defaults.
-        .args(["config", "ls", "--json=false", "--long=false"])
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(std::time::Duration::from_secs(30), output).await {
-        Ok(Ok(o)) if o.status.success() => {
+        .args(["config", "ls", "--json=false", "--long=false"]);
+    let output = windmill_common::child_process::output_with_timeout(
+        cmd,
+        std::time::Duration::from_secs(30),
+    )
+    .await;
+    match output {
+        Ok(Some(o)) if o.status.success() => {
             npm_config_ls_sets(&String::from_utf8_lossy(&o.stdout), key)
         }
         _ => true,
@@ -2198,9 +2206,12 @@ async fn generate_bun_bundle_unpinning_imports(
         .await
         .ok()
         .and_then(|main| {
-            remove_pinned_import_specifiers(&main)
-                .ok()
-                .filter(|u| *u != main)
+            windmill_parse_helper::ts_remove_pinned_import_specifiers_blocking(
+                &windmill_parse_helper::ParseCtx::NONE,
+                &main,
+            )
+            .ok()
+            .filter(|u| *u != main)
         })
     else {
         return built;
@@ -2395,7 +2406,10 @@ pub async fn prebundle_bun_script(
     }
     let origin = format!("{job_dir}/main.js");
 
-    let mut content = remove_pinned_imports(inner_content)?;
+    let mut content = windmill_parse_helper::ts_remove_pinned_imports_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        inner_content,
+    )?;
     if crate::wac_executor::is_wac_v2_ts(inner_content) {
         content = crate::wac_executor::inject_wac_task_names(&content);
         content = format!("export {{ WorkflowCtx, StepSuspend, setWorkflowCtx }} from \"windmill-client\";\n{content}");
@@ -2727,7 +2741,12 @@ pub async fn handle_bun_job(
                 (format!("{script_dir}/{stem}"), module.content.as_str())
             }))
             .flat_map(|(path, code)| {
-                windmill_parser_ts::parse_runtime_relative_imports(code, &path).unwrap_or_default()
+                windmill_parse_helper::ts_runtime_relative_imports_blocking(
+                    &crate::common::parse_ctx(job),
+                    code,
+                    &path,
+                )
+                .unwrap_or_default()
             });
         crate::check_no_network_imports(
             imports,
@@ -2942,7 +2961,14 @@ pub async fn handle_bun_job(
     let mut init_logs = if let Some(ref replay_header) = wac_replay_info {
         // WAC v2 replay: use concise header, but still write main.ts if needed
         if !annotation.native && !has_bundle_cache && codebase.is_none() {
-            write_file(job_dir, "main.ts", &remove_pinned_imports(inner_content)?)?;
+            write_file(
+                job_dir,
+                "main.ts",
+                &windmill_parse_helper::ts_remove_pinned_imports_blocking(
+                    &crate::common::parse_ctx(job),
+                    inner_content,
+                )?,
+            )?;
         }
         replay_header.clone()
     } else if annotation.native {
@@ -2962,10 +2988,24 @@ pub async fn handle_bun_job(
     } else if annotation.native {
         "\n\n--- NATIVE CODE EXECUTION ---\n".to_string()
     } else if annotation.nodejs {
-        write_file(job_dir, "main.ts", &remove_pinned_imports(inner_content)?)?;
+        write_file(
+            job_dir,
+            "main.ts",
+            &windmill_parse_helper::ts_remove_pinned_imports_blocking(
+                &crate::common::parse_ctx(job),
+                inner_content,
+            )?,
+        )?;
         "\n\n--- NODE CODE EXECUTION ---\n".to_string()
     } else {
-        write_file(job_dir, "main.ts", &remove_pinned_imports(inner_content)?)?;
+        write_file(
+            job_dir,
+            "main.ts",
+            &windmill_parse_helper::ts_remove_pinned_imports_blocking(
+                &crate::common::parse_ctx(job),
+                inner_content,
+            )?,
+        )?;
         // Module inlining has two phases:
         // 1. BUILD phase: loader.bun.js checks for local module files on disk (written by
         //    write_module_files) and resolves them directly, so they get inlined into the bundle.
@@ -2979,7 +3019,11 @@ pub async fn handle_bun_job(
                 // The bundle holds the user's code too, so only the specifiers are rewritten, and
                 // a bundle the parser rejects still runs as built, pins and all.
                 let bundled = std::fs::read_to_string(&bundle_path)?;
-                let unpinned = remove_pinned_import_specifiers(&bundled).unwrap_or_else(|e| {
+                let unpinned = windmill_parse_helper::ts_remove_pinned_import_specifiers_blocking(
+                    &crate::common::parse_ctx(job),
+                    &bundled,
+                )
+                .unwrap_or_else(|e| {
                     tracing::warn!(
                         job_id = %job.id,
                         "could not unpin the modules bundle, running it as built: {e:#}"
@@ -3010,11 +3054,18 @@ pub async fn handle_bun_job(
         // let mut start = Instant::now();
         let args = if is_wac_v2 {
             // For WAC v2, try to parse "main" args; if that fails, try the default export
-            windmill_parser_ts::parse_deno_signature(inner_content, true, false, None)
-                .unwrap_or_default()
-                .args
+            windmill_parse_helper::ts_signature_blocking(
+                &crate::common::parse_ctx(job),
+                inner_content,
+                true,
+                false,
+                None,
+            )
+            .unwrap_or_default()
+            .args
         } else {
-            windmill_parser_ts::parse_deno_signature(
+            windmill_parse_helper::ts_signature_blocking(
+                &crate::common::parse_ctx(job),
                 inner_content,
                 true,
                 false,
@@ -3025,7 +3076,8 @@ pub async fn handle_bun_job(
 
         let pre_args = if apply_preprocessor {
             Some(
-                windmill_parser_ts::parse_deno_signature(
+                windmill_parse_helper::ts_signature_blocking(
+                    &crate::common::parse_ctx(job),
                     inner_content,
                     true,
                     false,
@@ -4148,7 +4200,31 @@ pub async fn handle_wac_v2_output(
                 windmill_common::jobs::sanitize_untrusted_args(&mut args);
                 args
             };
-            let mut children: Vec<ResolvedChild> = Vec::with_capacity(num_steps);
+            // The workflow's own identity: a task's runnable is chosen by the workflow's code, so
+            // starting it is held to what this identity may start.
+            let starter: windmill_common::db::Authed =
+                match windmill_common::auth::get_job_perms(db, &job.id, &job.workspace_id).await? {
+                    Some(perms) => perms.into(),
+                    None => {
+                        windmill_common::auth::fetch_authed_from_permissioned_as(
+                            &job.permissioned_as,
+                            &job.permissioned_as_email,
+                            &job.workspace_id,
+                            db,
+                        )
+                        .await?
+                    }
+                };
+            let not_readable = |runnable: &RunnableRef, e: error::Error| match e {
+                error::Error::NotFound(_) => windmill_common::runnable_access::not_readable(
+                    runnable,
+                    &job.permissioned_as_email,
+                ),
+                e => e,
+            };
+            let mut resolved = Vec::with_capacity(num_steps);
+            let mut targets = vec![];
+            let mut target_steps = vec![];
             for step in &steps {
                 let (runnable, on_behalf_of) = match step.dispatch_type.as_str() {
                     "script" if step.script.starts_with("./") => {
@@ -4165,12 +4241,22 @@ pub async fn handle_wac_v2_output(
                         let (payload, _, _, _, _, on_behalf_of) = script_path_to_payload(
                             &script,
                             RunOrigin::Deployed,
-                            None, // no authed db for background workers
+                            None, // checked below, as the workflow's identity
                             db.clone(),
                             &job.workspace_id,
                             Some(true), // skip preprocessor
                         )
-                        .await?;
+                        .await
+                        .map_err(|e| not_readable(&script, e))?;
+                        let hash = match &payload {
+                            JobPayload::ScriptHash { hash, .. } => Some(hash.0),
+                            _ => None,
+                        };
+                        targets.push(windmill_common::runnable_access::StartTarget {
+                            runnable: script,
+                            hash,
+                        });
+                        target_steps.push(step);
                         (ChildRunnable::Deployed(payload), on_behalf_of)
                     }
                     "flow" => {
@@ -4182,7 +4268,8 @@ pub async fn handle_wac_v2_output(
                             flow.path(),
                             true,
                         )
-                        .await?;
+                        .await
+                        .map_err(|e| not_readable(&flow, e))?;
                         let payload = JobPayload::Flow {
                             path: flow.path().to_string(),
                             dedicated_worker: flow_info.dedicated_worker,
@@ -4192,12 +4279,35 @@ pub async fn handle_wac_v2_output(
                             job_token_scopes: flow_info.job_token_scopes.clone(),
                         };
                         let on_behalf_of = flow_info.on_behalf_of(&job.workspace_id, db).await?;
+                        targets.push(windmill_common::runnable_access::StartTarget {
+                            runnable: flow,
+                            hash: None,
+                        });
+                        target_steps.push(step);
                         (ChildRunnable::Deployed(payload), on_behalf_of)
                     }
                     // "inline" — re-run parent with _executing_key
                     _ => (ChildRunnable::Parent, None),
                 };
+                resolved.push((runnable, on_behalf_of));
+            }
+            windmill_common::runnable_access::check_can_start(
+                db,
+                &job.workspace_id,
+                &starter,
+                job.job_token_scopes.as_deref(),
+                &targets,
+            )
+            .await
+            .map_err(|(i, e)| match (i.and_then(|i| target_steps.get(i)), e) {
+                (Some(step), error::Error::PermissionDenied(msg)) => {
+                    error::Error::PermissionDenied(format!("Task `{}`: {msg}", step.name))
+                }
+                (_, e) => e,
+            })?;
 
+            let mut children: Vec<ResolvedChild> = Vec::with_capacity(num_steps);
+            for (step, (runnable, on_behalf_of)) in steps.iter().zip(resolved) {
                 // The workflow received its own args resolved, so a reference in a task's
                 // args was produced by its code, and the task would resolve it as the
                 // workflow's identity.
@@ -4239,13 +4349,15 @@ pub async fn handle_wac_v2_output(
                     .as_deref()
                     .filter(|t| !t.is_empty() && *t != job.tag.as_str())
                 {
-                    let is_super_admin =
-                        windmill_common::auth::is_super_admin_email(db, &email).await?;
+                    // The workflow's identity picks the tag, whichever identity the task runs as.
+                    let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(
+                        &job.permissioned_as_email,
+                    );
                     let step_args =
                         (!matches!(runnable, ChildRunnable::Parent)).then(|| own_args(step));
                     let args =
                         PushArgs { args: step_args.as_ref().unwrap_or(&parent_args), extra: None };
-                    check_tag_available_for_push(
+                    let checked = check_tag_available_for_push(
                         db,
                         &job.workspace_id,
                         tag,
@@ -4254,6 +4366,13 @@ pub async fn handle_wac_v2_output(
                         None,
                     )
                     .warn_after_seconds_with_sql(1, "check_tag_available_for_push".to_string())
+                    .await;
+                    windmill_common::auth::explain_tag_refusal(
+                        db,
+                        &job.permissioned_as_email,
+                        &job.workspace_id,
+                        checked,
+                    )
                     .await
                     .map_err(|e| match e {
                         error::Error::BadRequest(msg) => error::Error::BadRequest(format!(
@@ -4395,10 +4514,30 @@ pub async fn handle_wac_v2_output(
                             _ => {}
                         }
                     }
-                    if step.concurrent_limit.is_some()
+                    let sets_concurrency = step.concurrent_limit.is_some()
                         || step.concurrency_key.is_some()
-                        || step.concurrency_time_window_s.is_some()
-                    {
+                        || step.concurrency_time_window_s.is_some();
+                    // A deployed script's own concurrency limit is its author's: a task may set
+                    // one only on a script that has none, so it never moves a job out of the limit.
+                    let target_limited = matches!(
+                        &job_payload,
+                        JobPayload::ScriptHash { concurrency_settings, .. }
+                            if concurrency_settings.concurrent_limit.is_some()
+                    );
+                    if sets_concurrency && target_limited {
+                        append_logs(
+                            &job.id,
+                            &job.workspace_id,
+                            format!(
+                                "\nTask `{}`: {} has a concurrency limit of its own, so the \
+                                 task's concurrency options are not applied.\n",
+                                step.name, step.script
+                            ),
+                            conn,
+                        )
+                        .await;
+                    }
+                    if sets_concurrency && !target_limited {
                         match &mut job_payload {
                             JobPayload::ScriptHash { concurrency_settings: ref mut cs, .. }
                             | JobPayload::FlowScript { concurrency_settings: ref mut cs, .. } => {
@@ -5078,14 +5217,21 @@ async fn handle_dedicated_bunnative(
         use windmill_runtime_nativets::PrewarmedIsolate;
 
         let ann = windmill_runtime_nativets::get_annotation(inner_content);
-        let parsed_args =
-            windmill_parser_ts::parse_deno_signature(inner_content, true, false, None)?.args;
+        let parsed_args = windmill_parse_helper::ts_signature_blocking(
+            &windmill_parse_helper::ParseCtx::NONE,
+            inner_content,
+            true,
+            false,
+            None,
+        )?
+        .args;
         let arg_names: Vec<String> = parsed_args.into_iter().map(|x| x.name).collect();
 
         let env_code = format!("{env_code}{}", crate::common::JOB_ENV_NATIVE_JS);
         let js_code = js_code.to_string();
 
-        let pre_arg_names: Option<Vec<String>> = windmill_parser_ts::parse_deno_signature(
+        let pre_arg_names: Option<Vec<String>> = windmill_parse_helper::ts_signature_blocking(
+            &windmill_parse_helper::ParseCtx::NONE,
             inner_content,
             true,
             false,
@@ -5385,7 +5531,10 @@ pub async fn start_worker(
 
     if annotation.native {
         // Native (V8) dedicated worker: bundle the code and dispatch to V8 instead of a subprocess.
-        let main_code = remove_pinned_imports(inner_content)?;
+        let main_code = windmill_parse_helper::ts_remove_pinned_imports_blocking(
+            &windmill_parse_helper::ParseCtx::NONE,
+            inner_content,
+        )?;
         write_file(job_dir, "main.ts", &main_code)?;
 
         if let Some(reqs) = requirements_o.as_ref() {
@@ -5541,7 +5690,10 @@ pub async fn start_worker(
         .await?;
     }
 
-    let main_code = remove_pinned_imports(inner_content)?;
+    let main_code = windmill_parse_helper::ts_remove_pinned_imports_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        inner_content,
+    )?;
     let _ = write_file(job_dir, "main.ts", &main_code)?;
 
     let codegen = compute_ts_codegen(inner_content);

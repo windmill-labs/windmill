@@ -782,7 +782,12 @@ pub async fn handle_python_job(
                     .map(|(path, code)| (path.as_str(), code.as_str())),
             )
             .flat_map(|(path, code)| {
-                windmill_parser_py_imports::parse_relative_imports(code, path).unwrap_or_default()
+                windmill_parse_helper::py_relative_imports_blocking(
+                    &crate::common::parse_ctx(job),
+                    code,
+                    path,
+                )
+                .unwrap_or_default()
             });
         crate::check_no_network_imports(imports, &script_path, modules.as_ref(), "Python")?;
     }
@@ -1423,8 +1428,15 @@ pub fn compute_py_codegen(content: &str, script_path: &str) -> PyScriptCodegen {
         last
     };
 
-    let sig = windmill_parser_py::parse_python_signature(content, None, false).unwrap_or_default();
-    let pre_sig = windmill_parser_py::parse_python_signature(
+    let sig = windmill_parse_helper::py_signature_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        content,
+        None,
+        false,
+    )
+    .unwrap_or_default();
+    let pre_sig = windmill_parse_helper::py_signature_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
         content,
         Some("preprocessor".to_string()),
         false,
@@ -1864,14 +1876,16 @@ async fn prepare_wrapper(
         )?;
     }
 
-    let sig = windmill_parser_py::parse_python_signature(
+    let sig = windmill_parse_helper::py_signature_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
         inner_content,
         main_override.map(ToString::to_string),
         false,
     )?;
 
     let pre_sig = if apply_preprocessor {
-        Some(windmill_parser_py::parse_python_signature(
+        Some(windmill_parse_helper::py_signature_blocking(
+            &windmill_parse_helper::ParseCtx::NONE,
             inner_content,
             Some("preprocessor".to_string()),
             false,
@@ -2746,7 +2760,8 @@ fn find_non_regular_entry(root: &Path) -> std::io::Result<Option<std::path::Path
 /// `uv pip install`, so a truncated tar or a dropped wheel entry can never
 /// become an authoritative cache entry. Returns Err with a short description
 /// on the first integrity issue (no .dist-info, no RECORD, or any listed
-/// path missing on disk or not of the size RECORD gives).
+/// path missing on disk or not of the size RECORD gives; `__pycache__/`
+/// entries are only checked for existence).
 async fn verify_wheel_record(venv_p: &str) -> Result<(), String> {
     // The install jail writes this directory, while the worker reads it outside
     // the jail (RECORD, postinstall merge, piptar upload, the marker). A wheel
@@ -2814,6 +2829,10 @@ async fn verify_wheel_record(venv_p: &str) -> Result<(), String> {
         if rel_path.starts_with('/') || rel_path.contains("..") {
             continue;
         }
+        // `uv pip install --compile-bytecode` rewrites a wheel's shipped .pyc
+        // files, and a .pyc embeds its source path, so its size follows the
+        // install path length rather than the build path RECORD was written at.
+        let size = size.filter(|_| !rel_path.split('/').any(|c| c == "__pycache__"));
         let full = format!("{venv_p}/{rel_path}");
         let intact = match tokio::fs::metadata(&full).await {
             Ok(m) => size.is_none_or(|size| m.len() == size),
@@ -4471,6 +4490,27 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("pkg/mod.py"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn test_verify_wheel_record_ignores_pycache_size_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let pyc = "pkg/__pycache__/__init__.cpython-311.pyc";
+        write_fake_wheel(
+            dir.path(),
+            &["pkg/__init__.py", pyc],
+            &[
+                "pkg/__init__.py,sha256=aaa,1",
+                &format!("{pyc},sha256=bbb,250"),
+                "pkg-1.0.0.dist-info/RECORD,,",
+            ],
+        );
+        let p = dir.path().to_str().unwrap();
+        assert!(verify_wheel_record(p).await.is_ok());
+
+        std::fs::remove_file(dir.path().join(pyc)).unwrap();
+        let err = verify_wheel_record(p).await.unwrap_err();
+        assert!(err.contains(pyc), "{err}");
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-import { type FlowModule, type InputTransform, type RawScript } from '$lib/gen'
+import { type FlowModule, type FlowValue, type InputTransform, type RawScript } from '$lib/gen'
 import type {
 	ChatCompletionSystemMessageParam,
 	ChatCompletionUserMessageParam
@@ -474,6 +474,11 @@ export const flowTools: Tool<FlowAIChatHelpers>[] = [
 		requiresConfirmation: true,
 		confirmAction: 'run',
 		confirmationMessage: (args) => `Run a test of step "${args?.stepId ?? ''}"`,
+		onConfirmationRequested: ({ args, helpers, toolCallbacks, toolId }) => {
+			const { flow } = helpers.getFlowAndSelectedId()
+			const label = flow?.value && stepRunConfirmation(flow.value, args?.stepId)
+			if (label) toolCallbacks.setToolStatus(toolId, { content: label })
+		},
 		showDetails: true,
 		autoCollapseDetails: false
 	},
@@ -844,6 +849,21 @@ export const flowTools: Tool<FlowAIChatHelpers>[] = [
 	}
 ]
 
+/** The card's header for testing a step that runs another item by path: what runs is that
+ * item, not something in this flow, so the card names it. */
+export function stepRunConfirmation(flowValue: FlowValue, stepId: unknown): string | undefined {
+	if (typeof stepId !== 'string') return undefined
+	const value = findModuleInFlow(flowValue, stepId)?.value
+	if (value?.type === 'script') {
+		const what = value.path.startsWith('hub/') ? 'hub script' : 'deployed script'
+		return `Run the ${what} ${value.path} (step "${stepId}")`
+	}
+	if (value?.type === 'flow') {
+		return `Run the flow ${value.path}, deployed or your draft of it (step "${stepId}")`
+	}
+	return undefined
+}
+
 export function prepareFlowSystemMessage(customPrompt?: string): ChatCompletionSystemMessageParam {
 	// Flow domain guidance (module shapes, loops, groups, AI agent tools…) is FLOW_BASE, shared with
 	// global mode and the CLI's write-flow skill: it belongs in system_prompts/base/flow-base.md.
@@ -1175,7 +1195,7 @@ You have access to the following contexts:
 
 	// If there's a custom prompt, append it to the system prompt
 	if (customPrompt?.trim()) {
-		content = `${content}\n\nUSER GIVEN INSTRUCTIONS:\n${customPrompt.trim()}`
+		content = `${content}\n\n${customPrompt.trim()}`
 	}
 
 	return {

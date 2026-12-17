@@ -47,7 +47,7 @@ use crate::{
     TZ_ENV,
 };
 use windmill_common::client::AuthedClient;
-use yaml_rust::{Yaml, YamlLoader};
+use yaml_rust::Yaml;
 
 lazy_static::lazy_static! {
     static ref ANSIBLE_PLAYBOOK_PATH: String =
@@ -966,15 +966,15 @@ async fn read_ansible_python_version(playbook_path: &str) -> anyhow::Result<PyV>
     let script = tokio::fs::read(playbook_path).await?;
     let interpreter = parse_shebang_interpreter(&script)
         .ok_or_else(|| anyhow!("{playbook_path} has no python shebang"))?;
-    let output = tokio::time::timeout(
+    let mut cmd = Command::new(&interpreter[0]);
+    cmd.args(&interpreter[1..])
+        .args(["-c", "import sys; print('%d.%d' % sys.version_info[:2])"]);
+    let output = windmill_common::child_process::output_with_timeout(
+        cmd,
         std::time::Duration::from_secs(20),
-        Command::new(&interpreter[0])
-            .args(&interpreter[1..])
-            .args(["-c", "import sys; print('%d.%d' % sys.version_info[:2])"])
-            .stdin(Stdio::null())
-            .output(),
     )
-    .await??;
+    .await?
+    .ok_or_else(|| anyhow!("{} timed out", interpreter.join(" ")))?;
     if !output.status.success() {
         return Err(anyhow!(
             "{} exited with {}: {}",
@@ -1665,8 +1665,11 @@ fn check_galaxy_collection(entry: &Yaml) -> error::Result<()> {
 /// Galaxy server, an http(s) archive or a git repository, and are named so that galaxy
 /// installs them inside the install dirs.
 fn validate_galaxy_requirements(requirements: &str) -> error::Result<()> {
-    let docs = YamlLoader::load_from_str(requirements)
-        .map_err(|e| galaxy_requirement_error(format!("not valid YAML: {e}")))?;
+    let docs = windmill_parse_helper::yaml_documents_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        requirements,
+    )
+    .map_err(|e| galaxy_requirement_error(format!("not valid YAML: {e}")))?;
     let each = |v: &Yaml, check: fn(&Yaml) -> error::Result<()>| match v {
         Yaml::Null => Ok(()),
         Yaml::Array(entries) => entries.iter().try_for_each(check),
@@ -2298,7 +2301,10 @@ pub async fn handle_ansible_job(
         None
     };
 
-    let (logs, reqs, playbook) = windmill_parser_yaml::parse_ansible_reqs(inner_content)?;
+    let (logs, reqs, playbook) = windmill_parse_helper::ansible_requirements_blocking(
+        &crate::common::parse_ctx(job),
+        inner_content,
+    )?;
     append_logs(&job.id, &job.workspace_id, logs, conn).await;
     write_file(job_dir, "main.yml", &playbook)?;
 

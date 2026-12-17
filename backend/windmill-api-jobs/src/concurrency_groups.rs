@@ -232,7 +232,7 @@ async fn get_concurrent_intervals(
             allow_wildcards: None,
             trigger_kind: _,
             include_args: _,
-            broad_filter: _,
+            broad_filter: None,
             excludes_entrypoint_override: _,
         } => true,
         _ => false,

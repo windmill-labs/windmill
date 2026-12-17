@@ -1,3 +1,4 @@
+use futures::FutureExt as _;
 #[cfg(feature = "otel")]
 use opentelemetry::trace::FutureExt;
 
@@ -423,7 +424,8 @@ pub fn start_background_processor(
                     // process_jc returns the post-override success value so a
                     // job that flipped to failure via `wm_failure` still
                     // triggers the init-script killpill.
-                    let final_success = process_jc(
+                    let fallback = (jc.job.clone(), jc.token.clone(), jc.flow_runners.clone());
+                    let processed = std::panic::AssertUnwindSafe(process_jc(
                         jc,
                         &worker_name,
                         &base_internal_url,
@@ -437,9 +439,65 @@ pub fn start_background_processor(
                         &mut bench,
                         #[cfg(feature = "benchmark")]
                         &mut infos,
-                    )
+                    ))
+                    .catch_unwind()
                     .warn_after_seconds(10)
                     .await;
+                    // This task records every completion of the worker, so a panic must not end
+                    // it: the job it panicked on is recorded as failed instead, once.
+                    let final_success = match processed {
+                        Ok(success) => success,
+                        Err(payload) => {
+                            let msg = crate::worker::panic_message(payload.as_ref());
+                            tracing::error!(job_id = %jc_id, "worker panicked while recording the completion of job {jc_id}: {msg}");
+                            let (job, token, flow_runners) = fallback;
+                            let failed = JobCompleted {
+                                job,
+                                preprocessed_args: None,
+                                result: Arc::new(
+                                    serde_json::value::to_raw_value(&json!({ "error": {
+                                        "name": "InternalErr",
+                                        "message": format!("The worker hit an internal error while recording this job's result: {msg}"),
+                                    }}))
+                                    .unwrap_or_else(|_| RawValue::NULL.to_owned()),
+                                ),
+                                result_columns: None,
+                                mem_peak: 0,
+                                success: false,
+                                cached_res_path: None,
+                                token,
+                                canceled_by: None,
+                                duration: None,
+                                has_stream: None,
+                                from_cache: None,
+                                resource_usage: None,
+                                flow_runners,
+                                done_tx: None,
+                            };
+                            if let Err(payload) = std::panic::AssertUnwindSafe(process_jc(
+                                failed,
+                                &worker_name,
+                                &base_internal_url,
+                                &db,
+                                &worker_dir,
+                                Some(&same_worker_tx),
+                                &job_completed_sender,
+                                &stats_map,
+                                &killpill_rx,
+                                #[cfg(feature = "benchmark")]
+                                &mut bench,
+                                #[cfg(feature = "benchmark")]
+                                &mut infos,
+                            ))
+                            .catch_unwind()
+                            .await
+                            {
+                                let msg = crate::worker::panic_message(payload.as_ref());
+                                tracing::error!(job_id = %jc_id, "worker panicked again while recording job {jc_id} as failed, leaving it to the zombie job monitor: {msg}");
+                            }
+                            false
+                        }
+                    };
 
                     // An agent server processes the jobs of remote agent workers, which count
                     // their own outcomes. A canceled job is not held against the worker.
@@ -475,13 +533,15 @@ pub fn start_background_processor(
                         // Re-saving the config unchanged notifies every worker of the group,
                         // this one included, to reload its dedicated subprocesses.
                         tracing::info!("Dedicated worker executed a dependency job, a new version has been deployed. Notifying the worker group to reload.");
-                        sqlx::query!(
-                                "UPDATE config SET config = config WHERE name = $1",
-                                format!("worker__{}", *WORKER_GROUP)
-                            )
-                            .execute(&db)
-                            .await
-                            .expect("update config to trigger a reload of all dedicated workers at that config");
+                        if let Err(e) = sqlx::query!(
+                            "UPDATE config SET config = config WHERE name = $1",
+                            format!("worker__{}", *WORKER_GROUP)
+                        )
+                        .execute(&db)
+                        .await
+                        {
+                            tracing::error!("could not notify worker group {} to reload its dedicated workers: {e:#}", *WORKER_GROUP);
+                        }
                     }
                     add_time!(bench, "job completed processed");
 
@@ -510,35 +570,42 @@ pub fn start_background_processor(
                 }) => {
                     // let r;
                     tracing::info!(parent_flow = %flow, "updating flow status after job completion");
-                    if let Err(e) = update_flow_status_after_job_completion(
-                        &db,
-                        &AuthedClient::new(
-                            base_internal_url.to_string(),
-                            w_id.clone(),
-                            token.clone(),
+                    let updated =
+                        std::panic::AssertUnwindSafe(update_flow_status_after_job_completion(
+                            &db,
+                            &AuthedClient::new(
+                                base_internal_url.to_string(),
+                                w_id.clone(),
+                                token.clone(),
+                                None,
+                            ),
+                            flow,
+                            &Uuid::nil(),
+                            &w_id,
+                            success,
                             None,
-                        ),
-                        flow,
-                        &Uuid::nil(),
-                        &w_id,
-                        success,
-                        None,
-                        Arc::new(result),
-                        None,
-                        step_failure,
-                        &same_worker_tx,
-                        &worker_dir,
-                        stop_early_override,
-                        &worker_name,
-                        job_completed_sender.clone(),
-                        None,
-                        &killpill_rx,
-                        #[cfg(feature = "benchmark")]
-                        &mut bench,
-                    )
-                    .await
-                    {
-                        tracing::error!("Error updating flow status after job completion for {flow} on {worker_name}: {e:#}");
+                            Arc::new(result),
+                            None,
+                            step_failure,
+                            &same_worker_tx,
+                            &worker_dir,
+                            stop_early_override,
+                            &worker_name,
+                            job_completed_sender.clone(),
+                            None,
+                            &killpill_rx,
+                            #[cfg(feature = "benchmark")]
+                            &mut bench,
+                        ))
+                        .catch_unwind()
+                        .await;
+                    match updated {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => tracing::error!("Error updating flow status after job completion for {flow} on {worker_name}: {e:#}"),
+                        Err(payload) => {
+                            let msg = crate::worker::panic_message(payload.as_ref());
+                            tracing::error!("worker panicked updating flow status after job completion for {flow} on {worker_name}: {msg}");
+                        }
                     }
                     #[cfg(feature = "benchmark")]
                     {
@@ -750,68 +817,12 @@ pub async fn handle_receive_completed_job(
     #[cfg(feature = "benchmark")] bench: &mut BenchmarkIter,
 ) -> Option<Arc<MiniPulledJob>> {
     let workspace = jc.job.workspace_id.clone();
-    // This client drives post-completion orchestration (the next step's input transforms fetch
-    // prior results) and outlives the finished step, so the step's own token can already be near
-    // expiry, or absent for a step failed before it ran (e.g. on a full concurrency key). Refresh
-    // it — but only from the server-written job_perms row, never from the completion payload's
-    // owner fields, which are untrusted on the agent-worker path.
-    let token = if jc.job.is_flow_step()
-        && (jc.token.is_empty()
-            || windmill_common::auth::job_token_remaining_lifetime_secs(&jc.token)
-                .is_some_and(|r| r < windmill_common::auth::JOB_TOKEN_REFRESH_MARGIN_SECS))
-    {
-        let label = windmill_common::auth::ephemeral_script_token_label(
-            &jc.job.permissioned_as,
-            &jc.job.created_by,
-        );
-        match windmill_common::auth::get_job_perms(db, &jc.job.id, &jc.job.workspace_id).await {
-            Ok(Some(perms)) => windmill_common::auth::create_token_for_owner(
-                db,
-                &jc.job.workspace_id,
-                &jc.job.permissioned_as,
-                &label,
-                windmill_common::auth::job_token_expiry_secs(db, &jc.job.workspace_id).await,
-                &jc.job.permissioned_as_email,
-                &jc.job.id,
-                Some(perms),
-                Some(format!(
-                    "job-span-{}",
-                    jc.job.flow_innermost_root_job.unwrap_or(jc.job.id)
-                )),
-            )
-            .warn_after_seconds(5)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(
-                    "could not mint fresh flow-orchestration token for job {}, reusing step token: {e:#}",
-                    jc.job.id
-                );
-                jc.token.clone()
-            }),
-            // No perms row (e.g. a zombie replay after the queue row was reaped): keep the step
-            // token rather than minting an identity from untrusted payload fields. The token is
-            // near expiry or absent, so trace it — the downstream fetch may hit the original failure.
-            Ok(None) => {
-                tracing::warn!(
-                    "no job_perms row to refresh flow-orchestration token for job {}, reusing step token",
-                    jc.job.id
-                );
-                jc.token.clone()
-            }
-            // A transient DB error must not silently reuse the near-expired token without a trace,
-            // or the very failure this guards against recurs invisibly.
-            Err(e) => {
-                tracing::warn!(
-                    "could not load job_perms to refresh flow-orchestration token for job {}, reusing step token: {e:#}",
-                    jc.job.id
-                );
-                jc.token.clone()
-            }
-        }
-    } else {
-        jc.token.clone()
-    };
-    let client = AuthedClient::new(base_internal_url.to_string(), workspace, token, None);
+    let client = AuthedClient::new(
+        base_internal_url.to_string(),
+        workspace,
+        jc.token.clone(),
+        None,
+    );
     let job = jc.job.clone();
     let mem_peak = jc.mem_peak.clone();
     let canceled_by = jc.canceled_by.clone();

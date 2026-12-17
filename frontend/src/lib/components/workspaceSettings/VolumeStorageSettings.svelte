@@ -4,6 +4,7 @@
 	import { workspaceStore } from '$lib/stores'
 	import { emptyString, sendUserToast } from '$lib/utils'
 	import SettingsPageHeader from '../settings/SettingsPageHeader.svelte'
+	import { sectionHeaderProps } from './workspaceSettings'
 	import SettingsFooter from './SettingsFooter.svelte'
 	import Select from '../select/Select.svelte'
 	import { Button } from '../common'
@@ -61,11 +62,7 @@
 	}
 </script>
 
-<SettingsPageHeader
-	title="Volume storage"
-	description="Select which storage volumes should use. If disabled, scripts with volumes will fail with an error."
-	link="https://www.windmill.dev/docs/core_concepts/volumes"
-/>
+<SettingsPageHeader {...sectionHeaderProps('volume_storage')} />
 {#if s3ResourceSettings}
 	{#if hasAvailableStorage}
 		<div class="max-w-sm mt-2">

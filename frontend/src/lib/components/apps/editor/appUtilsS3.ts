@@ -1,6 +1,7 @@
 import type { AppInput, EvalInputV2 } from '../inputType'
 import type { App, RichConfigurations } from '../types'
 import { collectOneOfFields } from './appUtilsCore'
+import { apiPath } from '$lib/apiPathParams'
 function filenameExprToRegex(template: string) {
 	const filenameEscaped = template.replaceAll('${file.name}', '<file_name>') // replace filename with placeholder
 	const escapedTemplate = filenameEscaped
@@ -64,7 +65,9 @@ export function computeS3FileInputPolicy(s3Config: any, app: App) {
 
 	const allow_user_resources =
 		(resourceInput?.type === 'evalv2' && resourceInput?.allowUserResources) ?? false
-	let file_key_regex = '^.*$'
+	// Without a template the component names the file by its own name, at the storage root. A
+	// template whose result cannot be told in advance admits any key.
+	let file_key_regex = '^[^/]+$'
 	if (pathTemplateInput) {
 		if (pathTemplateInput.type === 'static') {
 			file_key_regex = staticToRegex(pathTemplateInput.value)
@@ -73,6 +76,8 @@ export function computeS3FileInputPolicy(s3Config: any, app: App) {
 			checkIfEvalIsStringWithFilename(pathTemplateInput)
 		) {
 			file_key_regex = filenameExprToRegex(pathTemplateInput.expr)
+		} else {
+			file_key_regex = '^.*$'
 		}
 	}
 
@@ -129,7 +134,7 @@ export async function getS3File({
 		if (token && token != '') {
 			params.append('token', token)
 		}
-		return `/api/w/${workspace}/job_helpers/download_s3_file?${params.toString()}${presigned ? `&${presigned}` : ''}`
+		return apiPath`/api/w/${workspace}/job_helpers/download_s3_file?${params.toString()}${presigned ? `&${presigned}` : ''}`
 	}
 
 	const appPathOrUser = defaultIfEmptyString(appPath, `u/${username ?? 'unknown'}/newapp`)
@@ -142,7 +147,7 @@ export async function getS3File({
 		params.append('token', token)
 	}
 
-	return `/api/w/${workspace}/apps_u/download_s3_file/${appPathOrUser}?${params.toString()}${presigned ? `&${presigned}` : ''}`
+	return apiPath`/api/w/${workspace}/apps_u/download_s3_file/${appPathOrUser}?${params.toString()}${presigned ? `&${presigned}` : ''}`
 }
 
 export function computeS3FileViewerPolicy(config: RichConfigurations) {

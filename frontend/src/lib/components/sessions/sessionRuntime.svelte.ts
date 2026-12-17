@@ -1,3 +1,4 @@
+import { itemRoute, runPageHref } from '$lib/itemPath'
 import type { PendingRun } from '$lib/components/details/pendingRun'
 import { draftIcon, type AppIcon } from '$lib/components/apps/appIcon'
 import { get } from 'svelte/store'
@@ -385,7 +386,6 @@ async function generateAndApplySessionSummary(sessionId: string, manager: AIChat
 
 function createRuntime(session: Session): SessionRuntime {
 	const manager = new AIChatManager()
-	manager.disabledModes = { navigator: true }
 	// Sessions always operate in GLOBAL mode (workspace-item tools across
 	// the session's workspace). The page-level gate already requires the
 	// global-AI flag, so this is always available here. Mode is locked
@@ -646,11 +646,8 @@ function createRuntime(session: Session): SessionRuntime {
 	// the run's page). The global side-panel chat leaves this unset and
 	// falls back to a new browser tab.
 	manager.openRunInPreview = ({ jobId, workspace, label }) => {
-		previewTabs.open({
-			type: 'page',
-			href: `/run/${jobId}?workspace=${workspace}`,
-			label
-		})
+		const href = runPageHref(jobId, workspace)
+		if (href) previewTabs.open({ type: 'page', href, label })
 	}
 
 	// Not a page: the tab mounts the chat's own form on the same tool call, so Run in the
@@ -675,7 +672,9 @@ function createRuntime(session: Session): SessionRuntime {
 			kind === 'agent'
 				? {
 						type: 'page',
-						href: `/agents/get/${path}${carries ? `?pending_run=${encodeURIComponent(toolCallId)}` : ''}`,
+						href:
+							itemRoute('/agents/get', path) +
+							(carries ? `?pending_run=${encodeURIComponent(toolCallId)}` : ''),
 						label: summary
 					}
 				: (() => {
@@ -732,7 +731,8 @@ function createRuntime(session: Session): SessionRuntime {
 		previewTabs.closeRunForm(toolCallId)
 	}
 	manager.showRunInPlaceOfForm = ({ toolCallId, jobId, workspace }) => {
-		const runHref = `/run/${jobId}?workspace=${workspace}`
+		const runHref = runPageHref(jobId, workspace)
+		if (!runHref) return
 		// Either surface the call was waiting on becomes the run it started, in place.
 		const carrying = previewTabs.tabs.find((t) => pendingRunIdOf(t.url) === toolCallId)
 		if (carrying) previewTabs.retargetById(carrying.id, runHref)
@@ -866,6 +866,11 @@ function createRuntime(session: Session): SessionRuntime {
 	let activeDomOwner: unknown = undefined
 	let appRunsProvider: RawAppRunsProvider | undefined = undefined
 	let screenshotRequester: RawAppScreenshotRequester | undefined = undefined
+
+	// Before the first send: until it resolves the session offers only read-only tools.
+	void manager
+		.refreshSessionAccess()
+		.catch((e) => console.error('Failed to resolve session access', e))
 
 	return {
 		sessionId: session.id,
@@ -1483,7 +1488,7 @@ setOpenPreviewHandler(async ({ sessionId: callerSessionId, kind, path, mode }) =
 		const view = mode === 'view'
 		const result = getOrCreateRuntime(session).previewTabs.open(
 			view
-				? { type: 'page', href: `/agents/get/${path}`, label: path }
+				? { type: 'page', href: itemRoute('/agents/get', path), label: path }
 				: { type: 'pageitem', ref: { kind: 'resource', path } }
 		)
 		const side = view ? 'deployed page' : 'editor'

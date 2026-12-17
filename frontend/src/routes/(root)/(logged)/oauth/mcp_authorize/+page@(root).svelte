@@ -34,6 +34,7 @@
 		type GetMcpOauthServerClientResponse,
 		type McpWorkspaceAccess
 	} from '$lib/gen'
+	import { apiPath } from '$lib/apiPathParams'
 	import { parseScopeParam } from '$lib/mcpAuth'
 	import { sendUserToast } from '$lib/toast'
 	import { copyToClipboard } from '$lib/utils'
@@ -345,7 +346,7 @@
 			// Workspace mode uses the workspace-scoped approve endpoint
 			const approveUrl = isGateway
 				? `/api/mcp/gateway/oauth/server/approve`
-				: `/api/w/${workspaceId}/mcp/oauth/server/approve`
+				: apiPath`/api/w/${workspaceId}/mcp/oauth/server/approve`
 
 			const body: Record<string, unknown> = {
 				client_id: clientId,

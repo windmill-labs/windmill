@@ -5,6 +5,7 @@
 	import Alert from '../common/alert/Alert.svelte'
 	import Button from '../common/button/Button.svelte'
 	import SettingsPageHeader from '../settings/SettingsPageHeader.svelte'
+	import { sectionHeaderProps } from './workspaceSettings'
 	import SettingsFooter from './SettingsFooter.svelte'
 	import ResourcePicker from '../ResourcePicker.svelte'
 	import Toggle from '../Toggle.svelte'
@@ -189,11 +190,7 @@
 	<S3FilePicker bind:this={s3FileViewer} readOnlyMode={false} fromWorkspaceSettings={true} />
 </Portal>
 
-<SettingsPageHeader
-	title="Workspace object storage (S3/Azure Blob/GCS)"
-	description="Connect your Windmill workspace to your S3 bucket, Azure Blob storage, or Google Cloud Storage to enable users to read and write from object storage without having to have access to the credentials."
-	link="https://www.windmill.dev/docs/core_concepts/object_storage_in_windmill#workspace-object-storage"
-/>
+<SettingsPageHeader {...sectionHeaderProps('windmill_lfs')} />
 {#if !$enterpriseLicense}
 	<Alert type="info" title="Workspace storage is limited to {quotaDisplay} in Windmill CE">
 		Total workspace storage is capped at {quotaDisplay} in the Community Edition: writes that would exceed

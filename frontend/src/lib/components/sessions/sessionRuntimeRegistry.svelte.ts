@@ -211,12 +211,13 @@ if (BROWSER) {
 // A runtime costs a chat manager and its loaded transcript, and lives until its
 // session is deleted, so the sidebar does not create one per listed session. It
 // reads the session's one stored chat instead, once. Without a runtime nothing
-// runs in this tab, so only two facts of that chat can matter: its length (for
-// the unread count) and whether its last message failed. Every other status is
-// a live one.
+// runs in this tab, so only three facts of that chat can matter: its length (for
+// the unread count), whether its last message failed, and the items it changed
+// (for the draft count). Every other status is a live one.
 export interface SessionChatPeek {
 	status: 'error' | 'idle'
 	messageCount: number
+	modifiedItems?: string[]
 }
 
 const peeks = new SvelteMap<string, SessionChatPeek>()
@@ -263,7 +264,8 @@ export async function ensureSessionChatPeek(session: Session): Promise<void> {
 		const last = chat.displayMessages[chat.displayMessages.length - 1]
 		peeks.set(id, {
 			status: last?.role === 'user' && last.error ? 'error' : 'idle',
-			messageCount: chat.displayMessages.length
+			messageCount: chat.displayMessages.length,
+			modifiedItems: chat.modifiedItems
 		})
 	} catch (e) {
 		console.error('Failed to read session chat', e)

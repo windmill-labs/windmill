@@ -73,13 +73,14 @@
 		ExternalLink,
 		GitFork,
 		Plus,
-		SettingsIcon,
+		SettingsIcon
 	} from 'lucide-svelte'
 
 	import Button from '../common/button/Button.svelte'
 	import SettingsFooter from './SettingsFooter.svelte'
 
-	import Description from '../Description.svelte'
+	import SettingsPageHeader from '../settings/SettingsPageHeader.svelte'
+	import { sectionHeaderProps } from './workspaceSettings'
 	import { random_adj } from '../random_positive_adjetive'
 	import { DataTable, Cell, Row } from '../table'
 	import Head from '../table/Head.svelte'
@@ -198,9 +199,7 @@
 	)
 	// Both substrates answer only to a superadmin, so nobody else can be told whether one is on
 	// offer: they see a managed kind only where an entry already sits on it.
-	let instancePossible = $derived(
-		!!$superadmin && !isCloudHosted() && !instancePgDisabled.current
-	)
+	let instancePossible = $derived(!!$superadmin && !isCloudHosted() && !instancePgDisabled.current)
 	let instanceAvailable = $derived(instancePossible)
 
 	// A kind already saved stays listed whatever the instance offers now.
@@ -347,15 +346,7 @@
 	)
 </script>
 
-<div class="flex flex-col gap-4 mb-8">
-	<div class="flex flex-col gap-1">
-		<div class="text-primary text-lg font-semibold">Ducklake</div>
-		<Description link="https://www.windmill.dev/docs/core_concepts/persistent_storage/ducklake">
-			Windmill has first class support for Ducklake. You can use and explore ducklakes like a normal
-			SQL database, even though the data is actually stored in parquet files in S3 !
-		</Description>
-	</div>
-</div>
+<SettingsPageHeader {...sectionHeaderProps('ducklake')} class="mb-8" />
 
 {#if isFork && ducklakeSettings.ducklakes.length > 0}
 	<div class="mb-4">
@@ -470,7 +461,7 @@
 									}
 								}
 								transformInputSelectedText={shortManagedInstanceLabel}
-									id="ducklake-catalog-type-select"
+								id="ducklake-catalog-type-select"
 								class="w-36"
 							/>
 						</div>
@@ -557,7 +548,7 @@
 									>
 										<TextInput
 											bind:value={ducklake.extra_args}
-												underlyingInputEl="textarea"
+											underlyingInputEl="textarea"
 											inputProps={{ placeholder: "METADATA_SCHEMA 'schema', ENCRYPTED true" }}
 										/>
 									</Label>
@@ -609,7 +600,8 @@
 													inputProps={{ placeholder: 'daily at 03h (default)' }}
 													bind:value={
 														() => ducklake.maintenance?.schedule ?? '',
-														(v) => (editableMaintenance(ducklake).schedule = v ? String(v) : undefined)
+														(v) =>
+															(editableMaintenance(ducklake).schedule = v ? String(v) : undefined)
 													}
 												/>
 											</Label>
@@ -644,7 +636,11 @@
 												non-queryable. Freed files are physically deleted with a ~1 day lag.
 											</p>
 											{#if maintenanceHealth.current?.[ducklake.name]?.error || maintenanceHealth.current?.[ducklake.name]?.enabled === false}
-												<Alert title="Maintenance schedule needs attention" type="warning" size="xs">
+												<Alert
+													title="Maintenance schedule needs attention"
+													type="warning"
+													size="xs"
+												>
 													{maintenanceHealth.current?.[ducklake.name]?.error ??
 														'The managed schedule is disabled.'}
 													Re-save the ducklake settings to retry.
@@ -663,7 +659,6 @@
 											{/if}
 										{/if}
 									</div>
-						
 								</div>
 							{/snippet}
 						</Popover>

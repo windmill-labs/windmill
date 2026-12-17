@@ -16,17 +16,13 @@ const FRONTEND_BENCHMARK_TEST =
 const FRONTEND_BENCHMARK_CONFIG =
   "../ai_evals/adapters/frontend/vitest.config.ts";
 
-export type FrontendMode = "flow" | "app" | "script" | "global";
-
 export async function runFrontendBenchmarkAdapter(input: {
-  mode: FrontendMode;
   caseIds: string[];
   runs: number;
   model?: string;
   verbose?: boolean;
   skipJudge?: boolean;
   executionOnly?: boolean;
-  backendValidation?: string;
 }): Promise<BenchmarkRunResult> {
   const tempDir = await mkdtemp(
     path.join(tmpdir(), "wmill-frontend-benchmark-"),
@@ -36,7 +32,6 @@ export async function runFrontendBenchmarkAdapter(input: {
     ...process.env,
     BROWSERSLIST_IGNORE_OLD_DATA: "1",
     WMILL_FRONTEND_AI_EVAL_OUTPUT_PATH: outputPath,
-    WMILL_FRONTEND_AI_EVAL_MODE: input.mode,
     WMILL_FRONTEND_AI_EVAL_CASE_IDS: JSON.stringify(input.caseIds),
     WMILL_FRONTEND_AI_EVAL_RUNS: String(input.runs),
     WMILL_FRONTEND_AI_EVAL_MODEL: input.model ?? "",
@@ -45,7 +40,6 @@ export async function runFrontendBenchmarkAdapter(input: {
     WMILL_FRONTEND_AI_EVAL_SKIP_JUDGE:
       input.skipJudge || input.executionOnly ? "1" : "0",
     WMILL_FRONTEND_AI_EVAL_EXECUTION_ONLY: input.executionOnly ? "1" : "0",
-    WMILL_FRONTEND_AI_EVAL_BACKEND_VALIDATION: input.backendValidation ?? "",
   };
 
   try {

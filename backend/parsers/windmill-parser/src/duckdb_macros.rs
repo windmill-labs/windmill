@@ -37,6 +37,23 @@ pub enum LibStatement {
     Setup(String),
 }
 
+/// Why a workspace macro may not take `name`, if it may not: a consumer is selected by any
+/// `<name>(` in its text and a temp macro shadows what it is named after.
+pub fn refused_macro_name(name: &str) -> Option<&'static str> {
+    use crate::duckdb_builtins::{
+        is_duckdb_builtin, is_duckdb_extension_function, is_duckdb_keyword,
+    };
+    if is_duckdb_builtin(name) {
+        Some("shadows a DuckDB built-in function")
+    } else if is_duckdb_keyword(name) {
+        Some("is a DuckDB keyword")
+    } else if is_duckdb_extension_function(name) {
+        Some("shadows a function of a DuckDB extension Windmill loads")
+    } else {
+        None
+    }
+}
+
 /// Statement text for injecting one macro into a consumer job. Always
 /// TEMP (session-scoped — no catalog writes) and OR REPLACE (idempotent).
 pub fn macro_create_statement(name: &str, params: &str, is_table: bool, body: &str) -> String {
@@ -587,5 +604,28 @@ mod tests {
         assert!(is_duckdb_builtin("CONCAT"));
         assert!(is_duckdb_builtin("read_csv"));
         assert!(!is_duckdb_builtin("surrogate_key"));
+    }
+
+    #[test]
+    fn keywords_and_extension_functions_are_refused_names() {
+        for name in [
+            "in",
+            "AS",
+            "values",
+            "cast",
+            "coalesce",
+            "over",
+            "postgres_query",
+        ] {
+            assert!(refused_macro_name(name).is_some(), "{name}");
+        }
+        for name in [
+            "surrogate_key",
+            "clean_email",
+            "in_range_pct",
+            "postgres_query_v2",
+        ] {
+            assert!(refused_macro_name(name).is_none(), "{name}");
+        }
     }
 }

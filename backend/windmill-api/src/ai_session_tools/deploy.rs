@@ -482,27 +482,32 @@ async fn deploy_app(
     } else {
         created_mode
     };
-    match mode.as_ref().and_then(Value::as_str) {
-        Some("anonymous") => notes.push(
+    notes.extend(exposure_note(ctx, mode.as_ref()).await);
+    Ok((!notes.is_empty()).then(|| notes.join(" ")))
+}
+
+/// What the model must tell the user about who can now reach a deployed app in `mode`, read
+/// back from the stored row. Nothing for a members-only mode.
+pub(super) async fn exposure_note(ctx: &Ctx<'_>, mode: Option<&Value>) -> Option<String> {
+    match mode.and_then(Value::as_str) {
+        Some("anonymous") => Some(
             "This app is deployed as anonymous: its backend runnables are now reachable by anyone \
              with the URL, without logging in. Tell the user plainly what is now reachable and by whom."
                 .to_string(),
         ),
         // `guest` is stored whether or not a guest is admitted: silent unless it is live.
-        Some("guest") if guest_access_is_live(ctx).await => notes.push(
+        Some("guest") if guest_access_is_live(ctx).await => Some(
             "This app is deployed as guest: anyone the instance's identity provider authenticates \
              can now open it and run its backend runnables, member of this workspace or not. Tell \
              the user plainly what is now reachable and by whom."
                 .to_string(),
         ),
-        None => notes.push(
-            "Its access mode could not be read back after the deploy, so tell the user to check \
-             who can open the app."
+        None => Some(
+            "Its access mode could not be read back, so tell the user to check who can open the app."
                 .to_string(),
         ),
-        _ => {}
+        _ => None,
     }
-    Ok((!notes.is_empty()).then(|| notes.join(" ")))
 }
 
 fn mutation_result(

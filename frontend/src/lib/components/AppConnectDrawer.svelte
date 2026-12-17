@@ -6,6 +6,8 @@
 	import DrawerContent from './common/drawer/DrawerContent.svelte'
 
 	import AppConnectInner from './AppConnectInner.svelte'
+	import McpConnect from './mcp/McpConnect.svelte'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import GoogleSigninButton from './GoogleSigninButton.svelte'
 	import IconedResourceType from './IconedResourceType.svelte'
 	import { addResourceTitle } from './resourceTypeDisplay'
@@ -16,6 +18,8 @@
 	}
 
 	let { expressOAuthSetup = false, workspace = undefined }: Props = $props()
+
+	const operatingWorkspace = useOperatingWorkspace()
 
 	/** Set by `open(rt, fillPath, requiredScopes)`, not by the parent: which resource this run
 	 *  fills is a property of the click, and a prop would go stale between two different rows. */
@@ -33,6 +37,11 @@
 	let canGoBack: boolean | undefined = $state(undefined)
 
 	let appConnectInner: AppConnectInner | undefined = $state(undefined)
+
+	// A new MCP server is connected through its own wizard, which discovers the server's auth
+	// and signs in; the generic form would only take a raw URL and headers. Filling an existing
+	// one keeps the form.
+	const mcpWizard = $derived(step > 1 && resourceType === 'mcp' && !fillPath)
 
 	let rtToLoad: string | undefined = $state('')
 	/** `fill` connects into a resource that already exists, instead of creating one; filling an
@@ -100,23 +109,36 @@
 				<IconedResourceType name={resourceType} silent width="20px" height="20px" />
 			{/if}
 		{/snippet}
-		<AppConnectInner
-			bind:this={appConnectInner}
-			bind:step
-			bind:resourceType
-			bind:isGoogleSignin
-			bind:disabled
-			bind:manual
-			bind:actionLabel
-			bind:canGoBack
-			on:close={drawer?.closeDrawer}
-			on:refresh
-			express={expressOAuthSetup}
-			{workspace}
-			{fillPath}
-			{requiredScopes}
-			{viaWorkspaceApp}
-		/>
+		{#if mcpWizard}
+			<McpConnect
+				bordered={false}
+				workspace={workspace ?? $operatingWorkspace!}
+				onConnected={(_ws, path) => {
+					dispatch('refresh', path)
+					drawer?.closeDrawer()
+				}}
+			/>
+		{/if}
+		<!-- Kept mounted under the wizard: Back returns to its type list. -->
+		<div class={mcpWizard ? 'hidden' : 'contents'}>
+			<AppConnectInner
+				bind:this={appConnectInner}
+				bind:step
+				bind:resourceType
+				bind:isGoogleSignin
+				bind:disabled
+				bind:manual
+				bind:actionLabel
+				bind:canGoBack
+				on:close={drawer?.closeDrawer}
+				on:refresh
+				express={expressOAuthSetup}
+				{workspace}
+				{fillPath}
+				{requiredScopes}
+				{viaWorkspaceApp}
+			/>
+		</div>
 		{#snippet actions()}
 			<div class="flex gap-1">
 				{#if canGoBack}
@@ -124,7 +146,9 @@
 						Back
 					</Button>
 				{/if}
-				{#if isGoogleSignin}
+				{#if mcpWizard}
+					<!-- The wizard carries its own connect button. -->
+				{:else if isGoogleSignin}
 					<GoogleSigninButton {disabled} onClick={() => appConnectInner?.next()} />
 				{:else}
 					<Button

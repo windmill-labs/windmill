@@ -113,6 +113,59 @@ pub async fn args_readable_by(
     Ok(kept)
 }
 
+/// What a job running as `runs_as` takes from `args` that `chooser` chose: no reserved control
+/// args, and only the references `chooser` can read ([`args_readable_by`]). Also returns a line
+/// naming what was left out, for the log of the job that chose them.
+pub async fn args_chosen_by(
+    conn: &mut sqlx::PgConnection,
+    w_id: &str,
+    chooser: &str,
+    runs_as: &str,
+    target: &str,
+    mut args: HashMap<String, Box<serde_json::value::RawValue>>,
+) -> Result<(
+    HashMap<String, Box<serde_json::value::RawValue>>,
+    Option<String>,
+)> {
+    let mut reserved = windmill_common::jobs::RESERVED_CONTROL_ARGS
+        .iter()
+        .filter(|k| args.contains_key(**k))
+        .map(|k| format!("`{k}`"))
+        .collect::<Vec<_>>();
+    windmill_common::jobs::sanitize_untrusted_args(&mut args);
+    let referencing = args
+        .iter()
+        .filter(|(_, v)| untrusted_arg_interpolates(v.get()))
+        .map(|(k, v)| (k.clone(), v.get().to_string()))
+        .collect::<Vec<_>>();
+    let args = args_readable_by(conn, w_id, chooser, args).await?;
+    let mut unresolved = referencing
+        .into_iter()
+        .filter(|(k, v)| args.get(k).is_some_and(|now| now.get() != v))
+        .map(|(k, _)| format!("`{k}`"))
+        .collect::<Vec<_>>();
+    if reserved.is_empty() && unresolved.is_empty() {
+        return Ok((args, None));
+    }
+    reserved.sort();
+    unresolved.sort();
+    let mut log =
+        format!("{target} runs as {runs_as}, so it takes only the arguments {chooser} may set:");
+    if !reserved.is_empty() {
+        log += &format!(" {} not passed;", reserved.join(", "));
+    }
+    if !unresolved.is_empty() {
+        log += &format!(
+            " {} passed unresolved, as they reference variables or resources {chooser} cannot \
+             read (give {chooser} read access to them to pass them);",
+            unresolved.join(", ")
+        );
+    }
+    log.pop();
+    log.push_str(".\n");
+    Ok((args, Some(log)))
+}
+
 /// Whether the session can read every reference in `refs`, and every one the resources among them
 /// hold in turn, which the worker resolves too.
 async fn all_readable(
@@ -425,6 +478,7 @@ pub async fn push_scheduled_job<'c>(
         } else {
             None
         };
+    let is_maintenance = maintenance_payload.is_some();
 
     // If schedule handler is defined, wrap the scheduled job in a synthetic flow
     // with the handler as the first step (with stop_after_if to skip if handler returns false)
@@ -679,14 +733,17 @@ pub async fn push_scheduled_job<'c>(
         }
     };
 
-    if run_as
+    let mut args_log = None;
+    if let Some(runs_as) = run_as
         .as_ref()
-        .is_some_and(|o| o.permissioned_as != schedule.permissioned_as)
+        .filter(|o| o.permissioned_as != schedule.permissioned_as)
     {
-        args = args_readable_by(
+        (args, args_log) = args_chosen_by(
             &mut tx,
             &schedule.workspace_id,
             &schedule.permissioned_as,
+            &runs_as.permissioned_as,
+            &format!("The runnable of schedule {}", schedule.path),
             args,
         )
         .await?;
@@ -768,9 +825,15 @@ pub async fn push_scheduled_job<'c>(
         }
     };
 
-    if let Some(tag) = tag.as_deref().filter(|t| !t.is_empty()) {
-        let is_super_admin = windmill_common::auth::is_super_admin_email(&mut *tx, &email).await?;
-        crate::check_tag_available_for_push(
+    // A managed maintenance occurrence pins `duckdb` itself (the schedule API refuses its reserved
+    // path), so no caller chose that tag: checking it against the custom tags would refuse every
+    // occurrence on an instance that does not list `duckdb` there.
+    if let Some(tag) = tag
+        .as_deref()
+        .filter(|t| !t.is_empty() && !(is_maintenance && *t == "duckdb"))
+    {
+        let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(&email);
+        let checked = crate::check_tag_available_for_push(
             db,
             &schedule.workspace_id,
             &tag,
@@ -779,7 +842,9 @@ pub async fn push_scheduled_job<'c>(
             None, // no token for schedules so no scopes so no scope_tags
         )
         .warn_after_seconds_with_sql(1, "check_tag_available_for_push".to_string())
-        .await?;
+        .await;
+        windmill_common::auth::explain_tag_refusal(db, &email, &schedule.workspace_id, checked)
+            .await?;
     }
 
     tracing::info!(
@@ -789,7 +854,7 @@ pub async fn push_scheduled_job<'c>(
         &schedule.schedule
     );
     let tx = PushIsolationLevel::Transaction(tx);
-    let (_, mut tx) = push(
+    let (job_id, mut tx) = push(
         &db,
         tx,
         &schedule.workspace_id,
@@ -826,6 +891,18 @@ pub async fn push_scheduled_job<'c>(
     )
     .warn_after_seconds_with_sql(1, "push in push_scheduled_job".to_string())
     .await?;
+
+    if let Some(log) = args_log {
+        sqlx::query(
+            "INSERT INTO job_logs (logs, job_id, workspace_id) VALUES ($1, $2, $3)
+             ON CONFLICT (job_id) DO UPDATE SET logs = concat(job_logs.logs, EXCLUDED.logs)",
+        )
+        .bind(log)
+        .bind(job_id)
+        .bind(&schedule.workspace_id)
+        .execute(&mut *tx)
+        .await?;
+    }
 
     if revert_to_windmill_user {
         sqlx::query!("SET LOCAL ROLE windmill_user")

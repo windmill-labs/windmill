@@ -133,6 +133,17 @@ struct ListVariableQuery {
     pub include_draft_only: Option<bool>,
 }
 
+/// The resource that owns the variable, as `resources::is_owned_linked_var` defines it: at the
+/// variable's path, or at a prefix of it ending before a `_`, and referencing `$var:<path>`.
+/// Candidates are matched by equality so the lookup stays on the primary key.
+const LINKED_RESOURCE_JOIN: &str = "LATERAL (SELECT r.path FROM resource r \
+     WHERE r.workspace_id = variable.workspace_id \
+       AND (r.path = variable.path OR r.path = ANY(ARRAY( \
+         SELECT left(variable.path, i - 1) FROM generate_series(2, length(variable.path)) i \
+         WHERE substr(variable.path, i, 1) = '_'))) \
+       AND strpos(r.value::text, to_jsonb('$var:' || variable.path)::text) > 0 \
+     ORDER BY r.path = variable.path DESC, length(r.path) DESC LIMIT 1) linked";
+
 async fn list_variables(
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
@@ -158,7 +169,8 @@ async fn list_variables(
             "is_oauth",
             "(now() > account.expires_at) as is_expired",
             "account.refresh_error",
-            "COALESCE(strpos(resource.value::text, to_jsonb('$var:' || variable.path)::text) > 0, false) as is_linked",
+            "linked.path IS NOT NULL as is_linked",
+            "linked.path as linked_resource",
             "account.refresh_token != '' as is_refreshed",
             "variable.expires_at",
             "variable.value_valid_until",
@@ -179,8 +191,8 @@ async fn list_variables(
         .join("account")
         .on("variable.account = account.id AND account.workspace_id = ?".bind(&w_id))
         .left()
-        .join("resource")
-        .on("resource.path = variable.path AND resource.workspace_id = ?".bind(&w_id))
+        .join(LINKED_RESOURCE_JOIN)
+        .on("true")
         .left()
         .join("ws_specific")
         .on("ws_specific.path = variable.path AND ws_specific.workspace_id = variable.workspace_id AND ws_specific.item_kind = 'variable'")
@@ -317,6 +329,7 @@ async fn list_variables(
                 is_refreshed: None,
                 refresh_error: None,
                 is_linked: None,
+                linked_resource: None,
                 expires_at: None,
                 value_valid_until,
                 labels,
@@ -356,23 +369,23 @@ async fn get_variable(
 
     let mut tx = user_db.begin(&authed).await?;
 
-    let variable_o = sqlx::query_as::<_, ListableVariable>(
+    let variable_o = sqlx::query_as::<_, ListableVariable>(&format!(
         "SELECT variable.workspace_id, variable.path, variable.value::text AS value, variable.is_secret,
         variable.description, variable.extra_perms, variable.account, variable.is_oauth,
         variable.expires_at, variable.value_valid_until, variable.labels,
         folder_labels(variable.workspace_id, variable.path) as inherited_labels,
         variable.edited_at, variable.edited_by,
         (now() > account.expires_at) as is_expired, account.refresh_error,
-        COALESCE(strpos(resource.value::text, to_jsonb('$var:' || variable.path)::text) > 0, false) as is_linked,
+        linked.path IS NOT NULL as is_linked, linked.path as linked_resource,
         account.refresh_token != '' as is_refreshed,
         ws_specific.path IS NOT NULL as ws_specific
         FROM variable
         LEFT JOIN account ON variable.account = account.id
-        LEFT JOIN resource ON resource.path = variable.path AND resource.workspace_id = $2
+        LEFT JOIN {LINKED_RESOURCE_JOIN} ON true
         LEFT JOIN ws_specific ON ws_specific.path = variable.path AND ws_specific.workspace_id = $2 AND ws_specific.item_kind = 'variable'
         WHERE variable.path = $1 AND variable.workspace_id = $2
         LIMIT 1",
-    )
+    ))
     .bind(&path)
     .bind(&w_id)
     .fetch_optional(&mut *tx)
@@ -1169,8 +1182,10 @@ async fn delete_variable(
         w_id
     )
     .fetch_optional(&mut *tx)
-    .await?
-    .unwrap_or(false);
+    .await?;
+    // Before anything else is written: the linked resource, ws_specific rows and drafts go only
+    // with a variable row this statement actually removed.
+    let is_secret = not_found_if_none(is_secret, "Variable", path)?;
     let deleted_linked_resource = sqlx::query_scalar!(
         "DELETE FROM resource WHERE path = $1 AND workspace_id = $2
            AND strpos(value::text, to_jsonb('$var:' || path)::text) > 0
@@ -1327,7 +1342,8 @@ async fn delete_variables_bulk(
 
     let mut tx = user_db.begin(&authed).await?;
 
-    // Capture variables for trashbin per path before bulk delete
+    // Captured before the delete, trashed after it: only for the paths it actually removed.
+    let mut trash_rows = Vec::new();
     for path in &request.paths {
         let trash_var: Option<serde_json::Value> = sqlx::query_scalar(
             "SELECT to_jsonb(t) FROM variable t WHERE path = $1 AND workspace_id = $2",
@@ -1351,6 +1367,19 @@ async fn delete_variables_bulk(
             if let Some(linked) = trash_linked {
                 trash_data["linked_resource"] = linked;
             }
+            trash_rows.push((path, trash_data));
+        }
+    }
+
+    let deleted_paths = sqlx::query_scalar!(
+        "DELETE FROM variable WHERE path = ANY($1) AND workspace_id = $2 RETURNING path",
+        &request.paths,
+        w_id
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for (path, trash_data) in trash_rows {
+        if deleted_paths.contains(path) {
             windmill_common::trashbin::move_to_trash(
                 &mut *tx,
                 &w_id,
@@ -1362,14 +1391,6 @@ async fn delete_variables_bulk(
             .await?;
         }
     }
-
-    let deleted_paths = sqlx::query_scalar!(
-        "DELETE FROM variable WHERE path = ANY($1) AND workspace_id = $2 RETURNING path",
-        &request.paths,
-        w_id
-    )
-    .fetch_all(&mut *tx)
-    .await?;
     let deleted_resource_paths = sqlx::query_scalar!(
         "DELETE FROM resource WHERE path = ANY($1) AND workspace_id = $2
            AND strpos(value::text, to_jsonb('$var:' || path)::text) > 0

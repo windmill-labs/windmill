@@ -17,8 +17,10 @@
 		localCountsByIntegration
 	} from '$lib/components/pickerPopularity'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { sentAllowed, useHubPicks } from '$lib/hubPicks'
 
 	const operatingWorkspace = useOperatingWorkspace()
+	const hubPicks = useHubPicks()
 
 	interface Props {
 		kind?: HubScriptKind & string
@@ -59,7 +61,7 @@
 	let apps: string[] = $derived.by(() =>
 		filter.length > 0
 			? Array.from(new Set(items?.map((x) => x.app) ?? [])).sort(popularity)
-			: allApps
+			: allApps.filter((app) => $hubPicks.allows(app, true))
 	)
 
 	async function getAllApps(filterKind: typeof kind) {
@@ -71,8 +73,8 @@
 				listHubIntegrationsShared(filterKind),
 				$operatingWorkspace ? localCountsByIntegration($operatingWorkspace) : {}
 			])
-			const hubPicks = Object.fromEntries(integrations.map((x) => [x.name, x.picks ?? 0]))
-			popularity = byPopularity(hubPicks, local)
+			const pickCounts = Object.fromEntries(integrations.map((x) => [x.name, x.picks ?? 0]))
+			popularity = byPopularity(pickCounts, local)
 			allApps = integrations.map((x) => x.name).sort(popularity)
 		} catch (err) {
 			console.error('Hub is not available')
@@ -95,41 +97,46 @@
 			startTs = ts
 			await new Promise((r) => setTimeout(r, 100))
 			if (ts < startTs) return
+			const picks = $hubPicks
+			const allowed = await sentAllowed(picks.allowed)
 			const scripts =
 				filter.length > 0
 					? await ScriptService.queryHubScripts({
 							text: `${filter}`,
 							limit: 20,
 							kind: filterKind,
-							app: appFilter
+							app: appFilter,
+							allowed
 						})
 					: ((
 							await ScriptService.getTopHubScripts({
 								limit: 20,
 								app: appFilter,
-								kind: filterKind
+								kind: filterKind,
+								allowed
 							})
 						).asks ?? [])
-			if (ts === startTs) {
-				loading = false
-			}
-			items = scripts.map(
-				(x: {
-					summary: string
-					version_id: number
-					id: number
-					ask_id: number
-					app: string
-					kind: HubScriptKind
-				}) => ({
-					...x,
-					path: `hub/${x.version_id}/${x.app}/${x.summary.toLowerCase().replaceAll(/\s+/g, '_')}`,
-					// `summary` below becomes the display label; keep the hub's own wording,
-					// which is what telemetry keys off.
-					hubSummary: x.summary,
-					summary: `${x.summary} (${x.app})`
-				})
-			)
+			if (ts !== startTs) return
+			loading = false
+			items = scripts
+				.filter((x: { app: string; read_only?: boolean }) => picks.allows(x.app, x.read_only))
+				.map(
+					(x: {
+						summary: string
+						version_id: number
+						id: number
+						ask_id: number
+						app: string
+						kind: HubScriptKind
+					}) => ({
+						...x,
+						path: `hub/${x.version_id}/${x.app}/${x.summary.toLowerCase().replaceAll(/\s+/g, '_')}`,
+						// `summary` below becomes the display label; keep the hub's own wording,
+						// which is what telemetry keys off.
+						hubSummary: x.summary,
+						summary: `${x.summary} (${x.app})`
+					})
+				)
 			hubNotAvailable = false
 		} catch (err) {
 			hubNotAvailable = true
@@ -155,7 +162,7 @@
 	}
 
 	$effect(() => {
-		;[filter, kind, appFilter]
+		;[filter, kind, appFilter, $hubPicks.allowed]
 		untrack(() => applyFilter(filter, kind, appFilter))
 	})
 	$effect(() => {
@@ -191,7 +198,11 @@
 		</Alert>
 	{:else if (items.length > 0 && apps.length > 0) || !loading}
 		<ListFilters {syncQuery} filters={apps} bind:selectedFilter={appFilter} resourceType />
-		{#if items.length == 0}
+		{#if items.length == 0 && $hubPicks.allowed && allApps.length > 0}
+			<div class="text-xs text-primary font-normal text-center py-4">
+				No scripts found in the integrations your role is allowed to use.
+			</div>
+		{:else if items.length == 0}
 			<NoItemFound />
 		{:else}
 			<ul class="divide-y border rounded-md bg-surface-tertiary">

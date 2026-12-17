@@ -257,10 +257,9 @@ const CANCEL_PATH_ACTIONS: [&'static str; 4] = [
     "jobs/queue/cancel_selection",
 ];
 
-fn is_cancel_route(method: &str, route_path: &str) -> bool {
-    if !method.eq_ignore_ascii_case("POST") {
-        return false;
-    }
+/// The part of a workspaced route after `/api/w/<workspace>/`. Route classification matches on
+/// this prefix only: object paths are free text and may contain any route's segments.
+fn workspaced_route_suffix(route_path: &str) -> Option<&str> {
     let mut parts = route_path.splitn(5, '/');
     let (Some(""), Some("api"), Some("w"), Some(_), Some(suffix)) = (
         parts.next(),
@@ -269,24 +268,41 @@ fn is_cancel_route(method: &str, route_path: &str) -> bool {
         parts.next(),
         parts.next(),
     ) else {
-        return false;
+        return None;
     };
-    CANCEL_PATH_ACTIONS.iter().any(|p| suffix.starts_with(p))
+    Some(suffix)
 }
+
+fn is_cancel_route(method: &str, route_path: &str) -> bool {
+    method.eq_ignore_ascii_case("POST")
+        && workspaced_route_suffix(route_path)
+            .is_some_and(|suffix| CANCEL_PATH_ACTIONS.iter().any(|p| suffix.starts_with(p)))
+}
+
+/// Routes that change state whatever their method: older clients still send a GET.
+const WRITE_ON_ANY_METHOD: [&'static str; 1] = ["job_helpers/move_s3_file"];
 
 fn map_http_method_to_action(method: &str, route_path: &str) -> ScopeAction {
     if is_cancel_route(method, route_path) {
         return ScopeAction::Cancel;
     }
+    let suffix = workspaced_route_suffix(route_path).unwrap_or_default();
     if RUN_PATH_ACTIONS
         .iter()
-        .any(|run_path| route_path.contains(run_path))
+        .any(|run_path| suffix.starts_with(run_path))
     {
+        return ScopeAction::Run;
+    }
+    if WRITE_ON_ANY_METHOD.contains(&suffix) {
+        return ScopeAction::Write;
+    }
+    // A viewer's own approval of an app to run as them: whoever may run the app may give it.
+    if method.eq_ignore_ascii_case("POST") && suffix.starts_with("apps/run_approval/") {
         return ScopeAction::Run;
     }
 
     // Lists a resource's tools; a POST only so that a navigation cannot reach it.
-    if method.eq_ignore_ascii_case("POST") && route_path.contains("/resources/mcp_tools/") {
+    if method.eq_ignore_ascii_case("POST") && suffix.starts_with("resources/mcp_tools/") {
         return ScopeAction::Read;
     }
 
@@ -381,9 +397,7 @@ fn extract_domain_from_route(
 /// Every entry is keyed by a job id and confines an authenticated caller to its own
 /// runnable — through `require_job_read_access`, through its own `jobs:run:flows:<path>`
 /// check, or, where an approval token or resume secret bypasses that gate, through a
-/// direct `require_job_within_read_scope`. The one exception is
-/// `jobs_u/get_root_job_id/`, which has no check at all but discloses only flow lineage,
-/// to anyone, authenticated or not. Workspace-wide enumeration (`jobs/list`, counts,
+/// direct `require_job_within_read_scope`. Workspace-wide enumeration (`jobs/list`, counts,
 /// exports) and credential minting (`job_view_token`) are deliberately absent — those are
 /// `jobs:read`. Keep by-id read routes here in sync as they are added, or a run token
 /// loses the ability to follow its own run through them.
@@ -635,9 +649,8 @@ fn guest_route_denied(domain: ScopeDomain, suffix: &str) -> bool {
 /// denied. By-id reads are further confined to the app's own runs by
 /// `require_job_read_access` (the `app_embed` cutoff).
 fn app_embed_job_route_allowed(suffix: &str) -> bool {
-    // `get_root_job_id` is intentionally absent: its handler has no access check at
-    // all (returns any job's root id by id) and the app never calls it, so denying
-    // it costs nothing and avoids leaking a foreign job's flow lineage.
+    // `get_root_job_id` is intentionally absent: the app never calls it, so denying it
+    // costs nothing.
     const ALLOWED: [&str; 16] = [
         "jobs_u/get/",
         "jobs_u/getupdate/",
@@ -914,11 +927,15 @@ pub fn has_job_cancel_grant(scopes: Option<&[String]>) -> bool {
 
 /// Whether a job of `runnable_path` is inside a [`job_cancel_path_confinement`] set.
 pub fn cancel_confinement_admits(confinement: &[ScopeDefinition], runnable_path: &str) -> bool {
+    // As in `JobReadConfinement::admits`: a path that is not a scope literal needs a grant
+    // covering every path.
+    let resource = windmill_common::auth::is_scope_literal_path(runnable_path)
+        .then(|| vec![runnable_path.to_string()]);
     let required = ScopeDefinition::new(
         ScopeDomain::Jobs.as_str(),
         ScopeAction::Cancel.as_str(),
         None,
-        Some(vec![runnable_path.to_string()]),
+        resource,
     );
     confinement.iter().any(|scope| scope.includes(&required))
 }
@@ -1218,6 +1235,70 @@ pub fn check_scopes_for_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_action_is_read_from_the_route_not_the_object_path() {
+        use ScopeAction::*;
+        for (method, path, action) in [
+            ("POST", "/api/w/ws/jobs/run/p/u/a/s", Run),
+            ("GET", "/api/w/ws/jobs/run/p/u/a/s", Run),
+            ("POST", "/api/w/ws/apps_u/execute_component/u/a/app", Run),
+            ("POST", "/api/w/ws/apps/run_approval/p/u/a/app", Run),
+            ("GET", "/api/w/ws/apps/run_approval/p/u/a/app", Read),
+            (
+                "POST",
+                "/api/w/ws/jobs_u/queue/cancel/00000000-0000-0000-0000-000000000000",
+                Cancel,
+            ),
+            ("POST", "/api/w/ws/resources/mcp_tools/u/a/mcp", Read),
+            ("GET", "/api/w/ws/job_helpers/move_s3_file", Write),
+            ("POST", "/api/w/ws/job_helpers/move_s3_file", Write),
+            (
+                "POST",
+                "/api/w/ws/resources/update_value/u/a/resources/mcp_tools/x",
+                Write,
+            ),
+            ("POST", "/api/w/ws/variables/update/u/a/jobs/run/p/v", Write),
+            (
+                "DELETE",
+                "/api/w/ws/variables/delete/u/a/jobs/run/f/v",
+                Write,
+            ),
+            (
+                "POST",
+                "/api/w/ws/apps/update/u/a/apps_u/execute_component/x",
+                Write,
+            ),
+            (
+                "POST",
+                "/api/w/ws/resources/update/u/a/jobs/resume/x",
+                Write,
+            ),
+            (
+                "POST",
+                "/api/w/ws/flows/update/u/a/jobs_u/queue/cancel/x",
+                Write,
+            ),
+            (
+                "POST",
+                "/api/w/ws/scripts/create/u/a/jobs/run/dependencies",
+                Write,
+            ),
+            ("GET", "/api/w/ws/variables/get/u/a/jobs/run/p/v", Read),
+        ] {
+            assert_eq!(
+                map_http_method_to_action(method, path),
+                action,
+                "{method} {path}"
+            );
+        }
+        assert!(check_read_only_for_route(
+            "/api/w/ws/resources/update_value/u/a/resources/mcp_tools/x",
+            "POST"
+        )
+        .is_err());
+        assert!(check_read_only_for_route("/api/w/ws/job_helpers/move_s3_file", "GET").is_err());
+    }
 
     #[test]
     fn provision_routes_match_exactly() {
@@ -2084,6 +2165,15 @@ mod tests {
         assert!(cancel_confinement_admits(&conf, "u/svc/kill_me"));
         assert!(!cancel_confinement_admits(&conf, "f/other/etl"));
         assert!(!cancel_confinement_admits(&conf, "f/served_not/etl"));
+        // A stored path with `*` is a literal, not a pattern over the grant.
+        assert!(!cancel_confinement_admits(&conf, "f/served/*"));
+        assert!(!cancel_confinement_admits(&conf, "*"));
+        let all = job_cancel_path_confinement(Some(&scopes(&["jobs:cancel:*"]))).unwrap();
+        assert!(cancel_confinement_admits(&all, "f/served/*"));
+
+        let conf = job_cancel_path_confinement(Some(&scopes(&["jobs:cancel:f/café/*"]))).unwrap();
+        assert!(cancel_confinement_admits(&conf, "f/café/etl"));
+        assert!(!cancel_confinement_admits(&conf, "f/caféx/etl"));
 
         // A cancel grant that is not path-scoped leaves cancels unconfined.
         for s in [

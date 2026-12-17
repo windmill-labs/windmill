@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 
 use serde::Deserialize;
 use windmill_common::{
-    roles::{caller_capabilities, AuthorLevel, RoleCapabilities},
+    roles::{caller_capabilities, caller_hub_allowance, AuthorLevel, RoleCapabilities},
     workspaces::{check_deploy_rules, RuleCheckResult},
     DB,
 };
@@ -123,7 +123,7 @@ fn render_template(
 
 /// The key of a full-access caller holding every capability: what a connection spanning
 /// several workspaces is told before it learns its role in each.
-const UNRESTRICTED: &str = "full:11:1:full:full:11";
+const UNRESTRICTED: &str = "full:11:1:full:full:11:0";
 
 fn level(level: AuthorLevel) -> &'static str {
     match level {
@@ -161,12 +161,17 @@ pub(crate) async fn prompt_profile(
         check_deploy_rules(w_id, &auth.username, &auth.groups, auth.is_admin, db).await,
         Ok(RuleCheckResult::Blocked(_))
     );
-    full_profile(auth.is_admin, deploy, &caps)
+    let hub = !caps.code
+        && !caller_hub_allowance(db, w_id, auth)
+            .await
+            .is_ok_and(|a| a.is_empty());
+    full_profile(auth.is_admin, deploy, &caps, hub)
 }
 
-fn full_profile(is_admin: bool, deploy: bool, caps: &RoleCapabilities) -> String {
+/// `hub`: a role without `code` that is allowed some Hub integration.
+fn full_profile(is_admin: bool, deploy: bool, caps: &RoleCapabilities, hub: bool) -> String {
     format!(
-        "full:{}{}:{}:{}:{}:{}{}",
+        "full:{}{}:{}:{}:{}:{}{}:{}",
         bit(is_admin),
         bit(deploy),
         bit(caps.code),
@@ -174,6 +179,7 @@ fn full_profile(is_admin: bool, deploy: bool, caps: &RoleCapabilities) -> String
         level(caps.apps),
         bit(caps.manage_schedules),
         bit(caps.manage_triggers),
+        bit(hub),
     )
 }
 
@@ -417,7 +423,8 @@ mod tests {
             assert!(PARTS.profiles.contains_key(&full_profile(
                 true,
                 deploy,
-                &RoleCapabilities::FULL
+                &RoleCapabilities::FULL,
+                false
             )));
             for code in [true, false] {
                 for flows in levels {
@@ -436,8 +443,10 @@ mod tests {
                                 manage_triggers,
                                 ..RoleCapabilities::FULL
                             };
-                            let key = full_profile(false, deploy, &caps);
-                            assert!(PARTS.profiles.contains_key(&key), "{key}");
+                            for hub in [false, !code && caps.picks_scripts()] {
+                                let key = full_profile(false, deploy, &caps, hub);
+                                assert!(PARTS.profiles.contains_key(&key), "{key}");
+                            }
                         }
                     }
                 }

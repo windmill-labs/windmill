@@ -5,7 +5,7 @@
 	import AssistantMessage from './AssistantMessage.svelte'
 	import { getChatViewHost } from './chatViewHost'
 	import { Button } from '$lib/components/common'
-	import { RefreshCwIcon, Undo2Icon } from 'lucide-svelte'
+	import { Undo2Icon } from 'lucide-svelte'
 	import AIChatInput from './AIChatInput.svelte'
 	import { createAttachedFileContextElement, type ContextElement } from './context'
 	import ToolExecutionDisplay from './ToolExecutionDisplay.svelte'
@@ -15,6 +15,7 @@
 	import ExpandableImage from '$lib/components/common/image/ExpandableImage.svelte'
 	import { imageContentKey } from './files/imageFiles'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import FailedMessageNotice from './FailedMessageNotice.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -221,17 +222,13 @@
 			<div
 				class="mx-2 text-2xs text-tertiary flex flex-row items-center justify-between gap-2 mt-2"
 			>
-				Saved {message.snapshot.type === 'flow' ? 'a flow' : 'an app'} snapshot
+				Saved a flow snapshot
 				<Button
 					unifiedSize="xs"
 					variant="subtle"
 					on:click={() => {
 						if (message.snapshot) {
-							if (message.snapshot.type === 'flow') {
-								chatHost.flowAiChatHelpers?.revertToSnapshot(message.snapshot.value)
-							} else if (message.snapshot.type === 'app') {
-								chatHost.appAiChatHelpers?.revertToSnapshot(message.snapshot.value)
-							}
+							chatHost.flowAiChatHelpers?.revertToSnapshot(message.snapshot.value)
 						}
 					}}
 					title="Revert to snapshot"
@@ -243,16 +240,10 @@
 		{/if}
 	</div>
 	{#if message.role === 'user' && message.error}
-		<div class="flex justify-end px-2 -mt-1">
-			<Button
-				size="xs2"
-				variant="default"
-				title="Retry generation"
-				startIcon={{ icon: RefreshCwIcon }}
-				onclick={() => chatHost.retryRequest(messageIndex)}
-			>
-				Retry
-			</Button>
-		</div>
+		<FailedMessageNotice
+			errorDetail={message.errorDetail}
+			workspace={messageWorkspace}
+			onRetry={() => chatHost.retryRequest(messageIndex)}
+		/>
 	{/if}
 {/if}

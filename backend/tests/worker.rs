@@ -1943,6 +1943,59 @@ SELECT 'hello ' || $1::text AS result;
     Ok(())
 }
 
+/// The typechecker runs a `-- prepare` block's `SET search_path` for real. Quoting that Windmill's
+/// statement splitters read differently from Postgres can hide a second command in it, which
+/// only the simple-query protocol would run.
+#[sqlx::test(fixtures("base"))]
+#[serial(pg_cache)]
+async fn test_postgresql_prepare_search_path_runs_one_command(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    windmill_worker::pg_executor::clear_pg_cache().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    sqlx::query("CREATE TABLE public.prepare_victim (x int)")
+        .execute(&db)
+        .await?;
+    let dbname = db.connect_options().get_database().unwrap().to_string();
+
+    let content = r#"-- prepare
+SET search_path TO E'\'', "a\"; DROP TABLE public.prepare_victim; --"'
+SELECT 1 AS one
+"#
+    .to_owned();
+
+    RunJob::from(JobPayload::Code(RawCode {
+        hash: None,
+        content,
+        path: None,
+        lock: None,
+        language: ScriptLang::Postgresql,
+        cache_ttl: None,
+        cache_ignore_s3_path: None,
+        dedicated_worker: None,
+        concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default()
+            .into(),
+        debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+        modules: None,
+        tag: None,
+    }))
+    .arg(
+        "database",
+        json!({"host": "localhost", "port": 5432, "dbname": dbname, "user": "postgres", "password": "changeme"}),
+    )
+    .run_until_complete(&db, false, port)
+    .await;
+
+    let survived: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.prepare_victim') IS NOT NULL")
+            .fetch_one(&db)
+            .await?;
+    assert!(survived, "a command hidden in SET search_path ran");
+    Ok(())
+}
+
 #[sqlx::test(fixtures("base"))]
 #[serial(pg_cache)]
 async fn test_postgresql_cached_connection_resets_session(
@@ -6960,6 +7013,21 @@ async fn test_flow_substep_tag_availability_check(db: Pool<Postgres>) -> anyhow:
         error_message.contains("restricted-tag") || error_message.contains("tag"),
         "Error message should mention the tag issue: {}",
         error_message
+    );
+
+    // A superadmin run identity, even one that is a member, does not lift a step's tag: a
+    // workspace admin can set it, and add the superadmin as a member.
+    let result =
+        RunJob::from(JobPayload::RawFlow { value: flow.clone(), path: None, restarted_from: None })
+            .as_user("test-user", "test@windmill.dev")
+            .run_until_complete(&db, false, server.addr.port())
+            .await;
+    assert!(!result.success, "a superadmin run identity must not lift the step's tag");
+    let error_result = result.json_result().unwrap();
+    let error_message = error_result["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        error_message.contains("an instance superadmin"),
+        "the refusal should say why: {error_message}"
     );
 
     // Clean up: reset custom tags

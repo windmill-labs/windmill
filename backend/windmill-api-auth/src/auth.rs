@@ -152,7 +152,7 @@ pub fn invalidate_token_from_cache(token_prefix: &str) {
     });
     tracing::info!(
         "Invalidated token(s) from auth cache with prefix: {}...",
-        &token_prefix[..token_prefix.len().min(8)]
+        windmill_common::utils::truncate_bytes(token_prefix, 8)
     );
 }
 
@@ -169,7 +169,12 @@ pub fn invalidate_workspace_from_cache(w_id: &str) {
 /// A read the caller's identity is built from (membership, role, groups, folders) failed. The
 /// request is refused with a server error rather than a 401, so clients retry instead of
 /// signing out, and nothing is cached: no identity may be built from a partial read.
-pub(crate) struct AuthLookupFailed;
+pub(crate) enum AuthLookupFailed {
+    Read,
+    /// The path names a workspace that does not exist. Checked only where no `usr` row was
+    /// found: a member row or a token's claims already name an existing workspace.
+    NoSuchWorkspace,
+}
 
 fn lookup_failed(
     what: &str,
@@ -182,7 +187,7 @@ fn lookup_failed(
         token_prefix = %safe_token_prefix(token),
         "could not read the caller's {what}, refusing the request: {e:#}"
     );
-    AuthLookupFailed
+    AuthLookupFailed::Read
 }
 
 #[derive(Clone)]
@@ -860,6 +865,23 @@ impl AuthCache {
                                         None => None,
                                     };
 
+                                    // No membership: the workspace may not exist at all, which
+                                    // is answered as such rather than as a refused caller.
+                                    if row_o.is_none() {
+                                        let exists = sqlx::query_scalar!(
+                                            "SELECT EXISTS(SELECT 1 FROM workspace WHERE id = $1)",
+                                            w_id.as_ref().unwrap()
+                                        )
+                                        .fetch_one(&self.db)
+                                        .await
+                                        .map_err(|e| {
+                                            lookup_failed("workspace", w_id.as_deref(), token, e)
+                                        })?;
+                                        if exists != Some(true) {
+                                            return Err(AuthLookupFailed::NoSuchWorkspace);
+                                        }
+                                    }
+
                                     match row_o {
                                         Some((username, is_admin, is_operator)) => {
                                             let groups = get_groups_for_user(
@@ -1333,7 +1355,19 @@ pub(crate) async fn extract_token<S: Send + Sync>(parts: &mut Parts, state: &S) 
                             .map(|c| c.value_trimmed().to_owned())
                     })
             };
-            cookie.filter(|_| !refuse_foreign_cookie(parts))
+            // A nested router sees its own suffix in `parts.uri`; the rule reads the full path.
+            let uri = parts
+                .extensions
+                .get::<OriginalUri>()
+                .map_or_else(|| parts.uri.clone(), |o| o.0.clone());
+            cookie.filter(|_| {
+                !refuse_foreign_cookie(parts)
+                    && !crate::request_site::query_token_outranks_cookie(
+                        &parts.method,
+                        &parts.headers,
+                        &uri,
+                    )
+            })
         }
     };
 
@@ -1638,11 +1672,23 @@ pub async fn resolve_opt_job_authed(
                     |prefix, ip| ip_refused = Some((prefix.to_string(), ip)),
                 )
                 .await;
-            let Ok(resolved) = resolved else {
-                return Err((
-                    Error::InternalErr("Could not resolve the caller, retry later".to_string()),
-                    parts,
-                ));
+            let resolved = match resolved {
+                Ok(resolved) => resolved,
+                Err(AuthLookupFailed::NoSuchWorkspace) => {
+                    return Err((
+                        Error::NotFound(format!(
+                            "workspace {} not found",
+                            workspace_id.as_deref().unwrap_or_default()
+                        )),
+                        parts,
+                    ));
+                }
+                Err(AuthLookupFailed::Read) => {
+                    return Err((
+                        Error::InternalErr("Could not resolve the caller, retry later".to_string()),
+                        parts,
+                    ));
+                }
             };
             if let Some((prefix, ip)) = ip_refused {
                 if parts.extensions.get::<IpRefusalLogged>().is_none() {

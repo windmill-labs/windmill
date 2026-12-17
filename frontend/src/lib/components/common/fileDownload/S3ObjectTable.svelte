@@ -11,6 +11,7 @@
 	} from '$lib/components/operatingWorkspace.svelte'
 	import { downloadViaClient, shouldDownloadViaClient } from '$lib/utils/downloadFile'
 	import { S3TableView } from './s3TableView.svelte'
+	import { apiPath } from '$lib/apiPathParams'
 
 	interface Props {
 		s3object: { s3: string; storage?: string; presigned?: string; disable_download?: boolean }
@@ -71,8 +72,8 @@
 	// The server converts the whole file; the table's own export only has the rows it loaded.
 	let parquetCsvPath = $derived(
 		appPath
-			? `/w/${workspace}/apps_u/download_s3_parquet_file_as_csv/${appPath}?file_key=${encodeURIComponent(s3object.s3)}${s3object.storage ? `&storage=${s3object.storage}` : ''}${s3object.presigned ? `&${s3object.presigned}` : ''}`
-			: `/w/${workspace}/job_helpers/download_s3_parquet_file_as_csv?file_key=${encodeURIComponent(s3object.s3)}${s3object.storage ? `&storage=${s3object.storage}` : ''}`
+			? apiPath`/w/${workspace}/apps_u/download_s3_parquet_file_as_csv/${appPath}?file_key=${encodeURIComponent(s3object.s3)}${s3object.storage ? `&storage=${s3object.storage}` : ''}${s3object.presigned ? `&${s3object.presigned}` : ''}`
+			: apiPath`/w/${workspace}/job_helpers/download_s3_parquet_file_as_csv?file_key=${encodeURIComponent(s3object.s3)}${s3object.storage ? `&storage=${s3object.storage}` : ''}`
 	)
 	let parquetCsvName = $derived((s3object.s3.split('/').pop() ?? 'download') + '.csv')
 	let width = $state(0)

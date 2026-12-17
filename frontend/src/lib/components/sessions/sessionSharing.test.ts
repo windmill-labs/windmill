@@ -1,6 +1,30 @@
 import { describe, expect, it } from 'vitest'
 
-import { readSessionSnapshot } from './sessionSharing'
+import { isLinkableEdit, readSessionSnapshot } from './sessionSharing'
+
+describe('isLinkableEdit', () => {
+	it('links every path and workspace id the backend accepts, and no other page', () => {
+		for (const [path, workspace] of [
+			['u/admin/my_script', 'demo'],
+			['f/équipe/rapport_mensuel', 'ws-1'],
+			['g/all/flow', 'données'],
+			['f/team/app.v2', 'old_ws'],
+			['u/ユーザー/スクリプト', 'demo']
+		]) {
+			expect(isLinkableEdit({ kind: 'script', path }, workspace), path).toBe(true)
+		}
+		for (const [kind, path, workspace] of [
+			['script', 'u/admin/../../settings', 'demo'],
+			['script', 'u/admin/./x', 'demo'],
+			['script', 'u/admin', 'demo'],
+			['script', 'u/admin/x?tab=1', 'demo'],
+			['script', 'u/admin/x', 'demo/../other'],
+			['http_trigger', 'u/admin/x', 'demo']
+		]) {
+			expect(isLinkableEdit({ kind, path }, workspace), `${kind} ${path} ${workspace}`).toBe(false)
+		}
+	})
+})
 
 describe('readSessionSnapshot', () => {
 	it('keeps only inline images and the rows and artifacts the viewer can render', () => {

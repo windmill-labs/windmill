@@ -62,6 +62,7 @@ async fn test_mcp_header_var_ref_is_resolved(db: Pool<Postgres>) -> anyhow::Resu
         resource_path: "$res:u/test-user/mcp".to_string(),
         include_tools: None,
         exclude_tools: None,
+        passed: None,
     }];
     let _ = load_mcp_tools(&db, "test-workspace", config, &client).await;
 

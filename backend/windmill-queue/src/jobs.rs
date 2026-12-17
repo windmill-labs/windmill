@@ -988,8 +988,8 @@ async fn restart_perpetual_run(
     // tag is the script's own and names no worker group to gain access to.
     if dedicated_worker != Some(true) {
         if let Some(tag) = tag.filter(|tag| !tag.is_empty()) {
-            let is_super_admin = windmill_common::auth::is_super_admin_email(db, &email).await?;
-            if let Err(e) = check_tag_available_for_push(
+            let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(&email);
+            let checked = check_tag_available_for_push(
                 db,
                 w_id,
                 tag,
@@ -997,7 +997,9 @@ async fn restart_perpetual_run(
                 is_super_admin,
                 None,
             )
-            .await
+            .await;
+            if let Err(e) =
+                windmill_common::auth::explain_tag_refusal(db, &email, w_id, checked).await
             {
                 tracing::warn!(
                     "Perpetual run {} stays on its version: the deployed version of \
@@ -1598,6 +1600,18 @@ pub async fn add_completed_job<T: Serialize + Send + Sync + ValidableJson>(
         .await
         {
             tracing::error!("Error auto-resolving native retry chain {root}: {e:#}");
+        }
+    }
+    if success
+        && !skipped
+        && !completed_job.is_flow_step()
+        && matches!(completed_job.kind, JobKind::Flow | JobKind::FlowPreview)
+    {
+        if let Err(e) = resolve_restarted_flows_if_succeeded(db, completed_job.id).await {
+            tracing::error!(
+                "Error auto-resolving the flows restarted as {}: {e:#}",
+                completed_job.id
+            );
         }
     }
 
@@ -2465,6 +2479,72 @@ async fn restart_job_if_perpetual_inner(
     Ok(())
 }
 
+const MAX_RESTART_CHAIN: usize = 20;
+
+/// Resolves the failed flow a successful "restart from step" was made from, and the failed
+/// restarts before it: a failed restart can itself be restarted, so the walk follows
+/// `flow_status.restarted_from` back until a run that did not fail. One primary-key lookup per
+/// hop rather than a recursive CTE, whose plan could scan every failure of the instance.
+/// `DO NOTHING` keeps a resolution someone already explained.
+///
+/// It writes through a privileged pool, so it takes only the id of a completed job and reads
+/// everything that decides what to resolve (status, workspace, kind, path) from the database:
+/// any caller may pass any id, and a job that is not a successful top-level flow resolves nothing.
+pub async fn resolve_restarted_flows_if_succeeded(
+    db: &Pool<Postgres>,
+    job_id: Uuid,
+) -> Result<(), Error> {
+    let Some(restart) = sqlx::query!(
+        "SELECT (c.flow_status->'restarted_from'->>'flow_job_id')::uuid AS restarted_from,
+                c.workspace_id, j.kind AS \"kind: JobKind\", j.runnable_path
+            FROM v2_job_completed c
+            JOIN v2_job j ON j.id = c.id
+            WHERE c.id = $1 AND c.status = 'success' AND j.flow_step_id IS NULL
+                AND j.kind IN ('flow', 'flowpreview')",
+        job_id,
+    )
+    .fetch_optional(db)
+    .await?
+    else {
+        return Ok(());
+    };
+    let mut restarted_as = job_id;
+    let mut source = restart.restarted_from;
+    for _ in 0..MAX_RESTART_CHAIN {
+        let Some(id) = source else { break };
+        // Resolution is a top-level triage state, as in `resolve_completed_jobs`. The same kind
+        // and path are what make the success evidence: a flow preview runs whatever definition
+        // its request carried, so it may only resolve other previews of that path.
+        source = sqlx::query_scalar!(
+            "WITH failed AS (
+                SELECT c.id, c.workspace_id,
+                        (c.flow_status->'restarted_from'->>'flow_job_id')::uuid AS restarted_from
+                    FROM v2_job_completed c
+                    JOIN v2_job j ON j.id = c.id
+                    WHERE c.id = $1 AND c.workspace_id = $2 AND c.status = 'failure'
+                        AND j.flow_step_id IS NULL
+                        AND j.kind = $4
+                        AND j.runnable_path IS NOT DISTINCT FROM $5
+            ), resolved AS (
+                INSERT INTO job_resolution (job_id, workspace_id, resolved_by, note, automatic)
+                    SELECT id, workspace_id, NULL, $3, true FROM failed
+                ON CONFLICT (job_id) DO NOTHING
+            )
+            SELECT restarted_from FROM failed",
+            id,
+            &restart.workspace_id,
+            format!("Restarted as {restarted_as}"),
+            restart.kind.clone() as JobKind,
+            restart.runnable_path.as_deref(),
+        )
+        .fetch_optional(db)
+        .await?
+        .flatten();
+        restarted_as = id;
+    }
+    Ok(())
+}
+
 /// Marks the failures a succeeding native retry attempt superseded as resolved, so
 /// triage surfaces stop showing red for a chain that ultimately worked. `automatic` is set
 /// so the UI can say so without reading `resolved_by`, which is NULL for every manual CE
@@ -2540,7 +2620,8 @@ pub async fn resolve_retry_chain_if_succeeded(
 
 /// Evaluate a `retry_if` JS expression. `result`/`previous_result` are the
 /// failure output and `flow_input` the job args. Defaults to retrying on eval
-/// error (an unevaluable gate shouldn't silently swallow retries).
+/// error (an unevaluable gate shouldn't silently swallow retries), except for an
+/// expression stopped at its time limit, which does not retry.
 #[cfg(feature = "quickjs")]
 async fn eval_retry_if(
     expr: &str,
@@ -2559,6 +2640,11 @@ async fn eval_retry_if(
     );
     match windmill_jseval::eval_simple_js(format!("Boolean({expr})"), globals).await {
         Ok(v) => v.get() == "true",
+        // An expression that never returns would hold every attempt for the full limit.
+        Err(e) if windmill_jseval::is_time_limit(&e) => {
+            tracing::warn!("retry_if expression stopped, not retrying: {e:#}");
+            false
+        }
         Err(e) => {
             tracing::warn!("Failed to evaluate retry_if expression, retrying anyway: {e:#}");
             true
@@ -3615,26 +3701,82 @@ async fn error_handler_identity(
     Ok((email.to_string(), ERROR_HANDLER_USER_GROUP.to_string()))
 }
 
-/// The `extra_args` a schedule's author wrote for one of its handlers, which runs as `run_as` when
-/// deployed on behalf of someone: see [`crate::schedule::args_readable_by`].
-pub async fn schedule_handler_args(
+/// Adds the `extra_args` configured for `handler` to `extra`, the args the server sets for it.
+/// Those and `server_keys` (args the server passes in the job's own args) keep the server's value.
+/// With `author_run_as` = `(author, run_as)`, args a schedule's author wrote for a handler running
+/// as another identity go through [`crate::schedule::args_chosen_by`]: the built-in handler
+/// identities can read what members cannot. A preset Slack handler keeps the workspace bot token in
+/// `slack`, which is what its identity reads. Returns a line for the handler job's log.
+pub async fn add_handler_extra_args(
     db: &Pool<Postgres>,
     w_id: &str,
-    schedule_permissioned_as: &str,
-    run_as: Option<&windmill_common::jobs::OnBehalfOf>,
-    args: HashMap<String, Box<RawValue>>,
-) -> windmill_common::error::Result<HashMap<String, Box<RawValue>>> {
-    match run_as {
-        Some(o) if o.permissioned_as != schedule_permissioned_as => {
-            crate::schedule::args_readable_by(
-                &mut *db.acquire().await?,
-                w_id,
-                schedule_permissioned_as,
-                args,
-            )
-            .await
-        }
-        _ => Ok(args),
+    handler: &RunnableRef,
+    extra: &mut HashMap<String, Box<RawValue>>,
+    server_keys: &[&str],
+    extra_args: Option<Json<Box<RawValue>>>,
+    author_run_as: Option<(&str, &str)>,
+) -> error::Result<Option<String>> {
+    let Some(extra_args) = extra_args else {
+        return Ok(None);
+    };
+    let Ok(mut args) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(extra_args.get())
+    else {
+        return Err(error::Error::ExecutionErr(
+            "args of scripts needs to be dict".to_string(),
+        ));
+    };
+    let mut set_by_server = args
+        .keys()
+        .filter(|k| extra.contains_key(*k) || server_keys.contains(&k.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    set_by_server.sort();
+    for k in &set_by_server {
+        args.remove(k);
+    }
+    let mut log = (!set_by_server.is_empty()).then(|| {
+        format!(
+            "Windmill sets {} for this handler, so the configured value was not passed.\n",
+            set_by_server.iter().map(|k| format!("`{k}`")).join(", ")
+        )
+    });
+    if let Some((author, run_as)) = author_run_as.filter(|(a, r)| a != r) {
+        let bot_token = format!(
+            "$res:{}",
+            windmill_common::oauth2::WORKSPACE_SLACK_BOT_TOKEN_PATH
+        );
+        let keeps_bot_token = handler
+            .preset_handler()
+            .is_some_and(|p| p.ends_with("-slack"))
+            && args.get("slack").is_some_and(|v| {
+                serde_json::from_str::<String>(v.get()).is_ok_and(|s| s == bot_token)
+            });
+        let slack_bot = keeps_bot_token
+            .then(|| args.remove_entry("slack"))
+            .flatten();
+        let chosen;
+        (args, chosen) = crate::schedule::args_chosen_by(
+            &mut *db.acquire().await?,
+            w_id,
+            author,
+            run_as,
+            &format!("Handler {}", handler.prefixed()),
+            args,
+        )
+        .await?;
+        args.extend(slack_bot);
+        log = match (log, chosen) {
+            (Some(a), Some(b)) => Some(a + b.as_str()),
+            (a, b) => a.or(b),
+        };
+    }
+    extra.extend(args);
+    Ok(log)
+}
+
+async fn append_handler_log(db: &Pool<Postgres>, job_id: &Uuid, w_id: &str, log: Option<String>) {
+    if let Some(log) = log {
+        append_logs(job_id, w_id, log, &db.into()).await;
     }
 }
 
@@ -3679,23 +3821,6 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
         extra.insert("failed_times".to_string(), to_raw_value(&failed_times));
     }
 
-    if let Some(args_v) = extra_args {
-        if let Ok(mut args_m) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(args_v.get())
-        {
-            if let Some(author) = schedule_permissioned_as {
-                args_m =
-                    schedule_handler_args(db, w_id, author, on_behalf_of.as_ref(), args_m).await?;
-            }
-            extra.extend(args_m);
-        } else {
-            return Err(error::Error::ExecutionErr(
-                "args of scripts needs to be dict".to_string(),
-            ));
-        }
-    }
-
-    let result = sanitize_result(result);
-
     let (email, permissioned_as) = if let Some(on_behalf_of) = on_behalf_of {
         (on_behalf_of.email, on_behalf_of.permissioned_as)
     } else {
@@ -3708,6 +3833,19 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
         )
         .await?
     };
+
+    let log = add_handler_extra_args(
+        db,
+        w_id,
+        on_failure,
+        &mut extra,
+        &["error"],
+        extra_args,
+        schedule_permissioned_as.map(|a| (a, permissioned_as.as_str())),
+    )
+    .await?;
+
+    let result = sanitize_result(result);
 
     let tx = PushIsolationLevel::IsolatedRoot(db.clone());
     let (uuid, tx) = push(
@@ -3750,6 +3888,7 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
     )
     .await?;
     tx.commit().await?;
+    append_handler_log(db, &uuid, handler_w_id, log).await;
     return Ok(uuid);
 }
 
@@ -3875,15 +4014,8 @@ pub async fn push_success_handler<'a, 'c, T: Serialize + Send + Sync>(
     extra.insert("started_at".to_string(), to_raw_value(&started_at));
     extra.insert("email".to_string(), to_raw_value(&email));
 
-    if let Some(args_v) = extra_args {
-        if let Ok(args_m) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(args_v.get()) {
-            extra.extend(args_m);
-        } else {
-            return Err(error::Error::ExecutionErr(
-                "args of scripts needs to be dict".to_string(),
-            ));
-        }
-    }
+    let log =
+        add_handler_extra_args(db, w_id, on_success, &mut extra, &[], extra_args, None).await?;
 
     let result = sanitize_result(result);
 
@@ -3934,6 +4066,7 @@ pub async fn push_success_handler<'a, 'c, T: Serialize + Send + Sync>(
     )
     .await?;
     tx.commit().await?;
+    append_handler_log(db, &uuid, w_id, log).await;
     return Ok(uuid);
 }
 
@@ -3941,8 +4074,9 @@ pub async fn push_success_handler<'a, 'c, T: Serialize + Send + Sync>(
 /// runs as its own identity.
 fn sanitize_result<T: Serialize + Send + Sync>(result: Json<&T>) -> HashMap<String, Box<RawValue>> {
     let as_str = serde_json::to_string(result.0).unwrap_or_else(|_| "{}".to_string());
-    let args = serde_json::from_str::<HashMap<String, Box<RawValue>>>(&as_str)
+    let mut args = serde_json::from_str::<HashMap<String, Box<RawValue>>>(&as_str)
         .unwrap_or_else(|_| [("error".to_string(), RawValue::from_string(as_str).unwrap())].into());
+    windmill_common::jobs::sanitize_untrusted_args(&mut args);
     omit_untrusted_interpolation(args, windmill_common::variables::UNRESOLVED_RESOURCE)
 }
 
@@ -4301,9 +4435,8 @@ impl MiniPulledJob {
 
     pub async fn mark_as_started_if_step(&self, db: &DB) -> Result<(), Error> {
         if self.is_flow_step() {
-            let _ = update_flow_status_in_progress(
+            update_flow_status_in_progress(
                 db,
-                &self.workspace_id,
                 self.parent_job
                     .ok_or_else(|| Error::internal_err(format!("expected parent job")))?,
                 self.id,
@@ -4747,10 +4880,11 @@ impl PulledJobResult {
 
                 // No accumulation on this path: just clean up the batch rows.
                 sqlx::query!(
-                    "DELETE FROM v2_job_debounce_batch WHERE debounce_batch = (
+                    "DELETE FROM v2_job_debounce_batch b WHERE b.debounce_batch = (
                         SELECT debounce_batch FROM v2_job_debounce_batch WHERE id = $1
-                    )",
+                    ) AND EXISTS (SELECT 1 FROM v2_job j WHERE j.id = b.id AND j.workspace_id = $2)",
                     j_id,
+                    &j.workspace_id,
                 )
                 .execute(db)
                 .await?;
@@ -4789,6 +4923,8 @@ impl PulledJobResult {
                         UPDATE v2_job_debounce_batch SET consumed_at = now(), consumed_by = $1
                         WHERE debounce_batch = (SELECT debounce_batch FROM mine)
                           AND consumed_at IS NULL
+                          AND EXISTS (SELECT 1 FROM v2_job j
+                                      WHERE j.id = v2_job_debounce_batch.id AND j.workspace_id = $2)
                         RETURNING id
                     )
                     SELECT
@@ -4798,6 +4934,7 @@ impl PulledJobResult {
                         EXISTS (SELECT 1 FROM claimed WHERE id = $1) AS \"claimed_self!\"
                     ",
                     j_id,
+                    &j.workspace_id,
                 )
                 .fetch_one(&mut *tx)
                 .await?;
@@ -4823,9 +4960,10 @@ impl PulledJobResult {
 
                     let mut accumulated_arg: Vec<Box<RawValue>> = vec![];
                     for str_o in sqlx::query_scalar!(
-                        "SELECT args->>$2 FROM v2_job WHERE id = ANY($1)",
+                        "SELECT args->>$2 FROM v2_job WHERE id = ANY($1) AND workspace_id = $3",
                         &ids,
                         arg_name_to_accumulate,
+                        &j.workspace_id,
                     )
                     .fetch_all(&mut *tx)
                     .await?
@@ -4919,10 +5057,11 @@ impl PulledJobResult {
                 // Debounced but no args to accumulate (plain debounce / dependency job):
                 // consume the batch by removing this job's rows.
                 sqlx::query!(
-                    "DELETE FROM v2_job_debounce_batch WHERE debounce_batch = (
+                    "DELETE FROM v2_job_debounce_batch b WHERE b.debounce_batch = (
                         SELECT debounce_batch FROM v2_job_debounce_batch WHERE id = $1
-                    )",
+                    ) AND EXISTS (SELECT 1 FROM v2_job j WHERE j.id = b.id AND j.workspace_id = $2)",
                     j_id,
+                    &j.workspace_id,
                 )
                 .execute(db)
                 .await?;
@@ -5818,25 +5957,25 @@ pub fn resolve_debounce_key<'b>(
         original_debounce_key
     );
 
-    // If debounce_key is not too long (< 255 chars), keep it as is, otherwise hash it.
-    // On cloud, we prepend "{workspace_id}:" so we must reserve space for that prefix
-    // to avoid exceeding the VARCHAR(255) column limit.
+    scope_debounce_key(workspace_id, original_debounce_key)
+}
+
+/// `debounce_key` holds every workspace's keys in one VARCHAR(255) primary key, so a key
+/// always carries its workspace, whatever the template or its arguments render to. The prefix
+/// is reserved before hashing an over-long key, so the stored key still fits the column.
+pub fn scope_debounce_key(workspace_id: &str, key: String) -> String {
     const MAX_DEBOUNCE_KEY_LENGTH: usize = 255;
 
-    #[cfg(feature = "cloud")]
     let prefix = format!("{workspace_id}:");
-    #[cfg(not(feature = "cloud"))]
-    let prefix = String::new();
+    let max_key_length = MAX_DEBOUNCE_KEY_LENGTH.saturating_sub(prefix.len());
 
-    let max_key_length = MAX_DEBOUNCE_KEY_LENGTH - prefix.len();
-
-    let resolved = if original_debounce_key.len() <= max_key_length {
-        original_debounce_key
+    let key = if key.len() <= max_key_length {
+        key
     } else {
-        let hash = calculate_hash(&original_debounce_key);
+        let hash = calculate_hash(&key);
         tracing::debug!(
             "Debounce key too long ({}), using hash: {}",
-            original_debounce_key.len(),
+            key.len(),
             hash
         );
         if hash.len() > max_key_length {
@@ -5846,8 +5985,7 @@ pub fn resolve_debounce_key<'b>(
         }
     };
 
-    let resolved = format!("{prefix}{resolved}");
-
+    let resolved = format!("{prefix}{key}");
     tracing::debug!("Final debounce key (len={}): {}", resolved.len(), resolved);
     resolved
 }
@@ -6128,15 +6266,46 @@ pub async fn get_result_by_id(
     node_id: String,
     json_path: Option<String>,
 ) -> error::Result<Box<RawValue>> {
-    match get_result_by_id_from_running_flow(
-        &db,
-        w_id.as_str(),
-        &flow_id,
-        node_id.as_str(),
-        json_path.clone(),
-    )
-    .await
-    {
+    get_node_result_by_id(&db, &w_id, flow_id, &node_id, json_path)
+        .await
+        .map(|node| node.result)
+}
+
+/// A node's result, with the flow job whose status maps the node (`holder`) and the jobs
+/// that produced it. The node is looked up in `flow_id`'s innermost root first, then in
+/// the roots of its parents, so `holder` can be a run above `flow_id`: a caller that was
+/// only checked against `flow_id` has not been checked against `holder`.
+pub struct NodeResult {
+    pub holder: Uuid,
+    pub jobs: Vec<Uuid>,
+    pub result: Box<RawValue>,
+}
+
+fn job_result_ids(job_result: &JobResult) -> Vec<Uuid> {
+    match job_result {
+        JobResult::SingleJob(id) => vec![*id],
+        JobResult::ListJob(ids) => ids.clone(),
+    }
+}
+
+/// Reads through `db` with no access check of its own: a caller serving the result to a
+/// user MUST first check that user against `holder`, or against every job of `jobs`,
+/// with the token restrictions a job read applies (tags, path scopes).
+pub async fn get_node_result_by_id(
+    db: &Pool<Postgres>,
+    w_id: &str,
+    flow_id: Uuid,
+    node_id: &str,
+    json_path: Option<String>,
+) -> error::Result<NodeResult> {
+    let running = async {
+        let (holder, job_result) = running_flow_node(db, w_id, &flow_id, node_id).await?;
+        let jobs = job_result_ids(&job_result);
+        let result = extract_result_from_job_result(db, w_id, job_result, json_path.clone()).await?;
+        Ok::<_, Error>(NodeResult { holder, jobs, result })
+    }
+    .await;
+    match running {
         Ok(res) => Ok(res),
         Err(e) => {
             let root = sqlx::query!(
@@ -6147,36 +6316,26 @@ pub async fn get_result_by_id(
                 WHERE COALESCE((SELECT flow_innermost_root_job FROM v2_job WHERE id = $1), $1) = id",
                 flow_id
             )
-            .fetch_optional(&db)
+            .fetch_optional(db)
             .await?;
-            match root {
+            // A restarted run reuses the results its source run produced before the restart
+            // step: they are read as the restarted run's own, so its root is the holder.
+            let (holder, from) = match root {
                 Some(root) => {
                     let restarted_from_id = not_found_if_none(
                         root.restarted_from,
                         "Id not found in the result's mapping of the root job and root job had no restarted from information",
                         format!("parent: {}, root: {}, id: {}, error: {e:#}", flow_id, root.id, node_id),
                     )?;
-
-                    get_result_by_id_from_original_flow(
-                        &db,
-                        w_id.as_str(),
-                        &restarted_from_id,
-                        node_id.as_str(),
-                        json_path.clone(),
-                    )
-                    .await
+                    (root.id, restarted_from_id.0)
                 }
-                None => {
-                    get_result_by_id_from_original_flow(
-                        &db,
-                        w_id.as_str(),
-                        &flow_id,
-                        node_id.as_str(),
-                        json_path.clone(),
-                    )
-                    .await
-                }
-            }
+                None => (flow_id, flow_id),
+            };
+            let job_result =
+                get_result_by_id_from_original_flow_inner(db, w_id, &from, node_id).await?;
+            let jobs = job_result_ids(&job_result);
+            let result = extract_result_from_job_result(db, w_id, job_result, json_path).await?;
+            Ok(NodeResult { holder, jobs, result })
         }
     }
 }
@@ -6265,28 +6424,26 @@ pub async fn get_result_and_success_by_id_from_flow(
     Ok((result, success))
 }
 
-#[async_recursion]
-pub async fn get_result_by_id_from_running_flow(
-    db: &Pool<Postgres>,
-    w_id: &str,
-    flow_id: &Uuid,
-    node_id: &str,
-    json_path: Option<String>,
-) -> error::Result<Box<RawValue>> {
-    let result_id = get_result_by_id_from_running_flow_inner(db, w_id, flow_id, node_id).await?;
-
-    extract_result_from_job_result(db, w_id, result_id, json_path).await
-}
-
-#[async_recursion]
 pub async fn get_result_by_id_from_running_flow_inner(
     db: &Pool<Postgres>,
     w_id: &str,
     flow_id: &Uuid,
     node_id: &str,
 ) -> error::Result<JobResult> {
+    running_flow_node(db, w_id, flow_id, node_id)
+        .await
+        .map(|(_, job_result)| job_result)
+}
+
+#[async_recursion]
+async fn running_flow_node(
+    db: &Pool<Postgres>,
+    w_id: &str,
+    flow_id: &Uuid,
+    node_id: &str,
+) -> error::Result<(Uuid, JobResult)> {
     let flow_job_result = sqlx::query!(
-        "SELECT flow_leaf_jobs->$1::text AS \"leaf_jobs: Json<Box<RawValue>>\", v2_job.parent_job
+        "SELECT v2_job_status.id AS \"holder!\", flow_leaf_jobs->$1::text AS \"leaf_jobs: Json<Box<RawValue>>\", v2_job.parent_job
         FROM v2_job_status
         LEFT JOIN v2_job ON v2_job.id = v2_job_status.id AND v2_job.workspace_id = $3
         WHERE COALESCE((SELECT flow_innermost_root_job FROM v2_job WHERE id = $2), $2) = v2_job_status.id",
@@ -6297,13 +6454,11 @@ pub async fn get_result_by_id_from_running_flow_inner(
     .fetch_optional(db)
     .await?;
 
-    // tracing::error!("flow_job_result: {:?} {:?}", flow_job_result, flow_id);
     let flow_job_result = windmill_common::utils::not_found_if_none(
         flow_job_result,
         "Root job of parent runnnig flow",
         format!("parent: {}, id: {}", flow_id, node_id),
     )?;
-    // tracing::error!("flow_job_result: {:?}, {:?}", flow_job_result.leaf_jobs, flow_job_result.parent_job);
 
     let job_result = flow_job_result
         .leaf_jobs
@@ -6320,7 +6475,7 @@ pub async fn get_result_by_id_from_running_flow_inner(
         .await?
         .flatten()
         .unwrap_or(parent_job);
-        return get_result_by_id_from_running_flow_inner(db, w_id, &root_job, node_id).await;
+        return running_flow_node(db, w_id, &root_job, node_id).await;
     }
 
     let result_id = windmill_common::utils::not_found_if_none(
@@ -6329,7 +6484,7 @@ pub async fn get_result_by_id_from_running_flow_inner(
         format!("parent: {}, id: {}", flow_id, node_id),
     )?;
 
-    Ok(result_id)
+    Ok((flow_job_result.holder, result_id))
 }
 
 async fn get_completed_flow_node_result_rec(
@@ -6414,18 +6569,6 @@ async fn get_result_by_id_from_original_flow_inner(
             completed_flow_id, node_id
         ))),
     }
-}
-
-async fn get_result_by_id_from_original_flow(
-    db: &Pool<Postgres>,
-    w_id: &str,
-    completed_flow_id: &Uuid,
-    node_id: &str,
-    json_path: Option<String>,
-) -> error::Result<Box<RawValue>> {
-    let job_result =
-        get_result_by_id_from_original_flow_inner(db, w_id, completed_flow_id, node_id).await?;
-    extract_result_from_job_result(db, w_id, job_result, json_path).await
 }
 
 async fn extract_result_from_job_result(
@@ -7060,7 +7203,10 @@ async fn push_inner<'c, 'd>(
         };
 
         if !team_plan_status.premium || team_plan_status.is_past_due {
-            let is_super_admin = is_superadmin_cached(db, email).await?;
+            // A superadmin's identity can be any job's run identity, set by a workspace admin, so
+            // it lifts the quota only in the superadmins' own workspace.
+            let is_super_admin =
+                workspace_id == "admins" && is_superadmin_cached(db, email).await?;
 
             #[cfg(feature = "private")]
             let recovery_email = crate::jobs_ee::SCHEDULE_RECOVERY_HANDLER_USER_EMAIL;
@@ -7100,7 +7246,7 @@ async fn push_inner<'c, 'd>(
                         && !matches!(job_payload, JobPayload::AppDependencies { .. })
                     {
                         return Err(error::Error::QuotaExceeded(format!(
-                            "User {email} has exceeded the free usage limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
+                            "The user this job runs as has exceeded the free usage limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
                         )));
                     }
 
@@ -7114,7 +7260,7 @@ async fn push_inner<'c, 'd>(
 
                     if in_queue > MAX_FREE_EXECS as i64 {
                         return Err(error::Error::QuotaExceeded(format!(
-                            "User {email} has exceeded the jobs in queue limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
+                            "The user this job runs as has exceeded the jobs in queue limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
                         )));
                     }
 
@@ -7128,7 +7274,7 @@ async fn push_inner<'c, 'd>(
 
                     if concurrent_runs > MAX_FREE_CONCURRENT_RUNS as i64 {
                         return Err(error::Error::QuotaExceeded(format!(
-                            "User {email} has exceeded the concurrent runs limit of {MAX_FREE_CONCURRENT_RUNS} that applies outside of premium workspaces."
+                            "The user this job runs as has exceeded the concurrent runs limit of {MAX_FREE_CONCURRENT_RUNS} that applies outside of premium workspaces."
                         )));
                     }
                 }

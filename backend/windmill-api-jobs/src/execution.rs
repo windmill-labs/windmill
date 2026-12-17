@@ -41,8 +41,10 @@ use windmill_common::{
         PS_DEBUG_ARG, PS_VERBOSE_ARG, RESERVED_CONTROL_ARGS,
     },
     runnable_ref::RunnableRef,
+    scripts::get_full_hub_script_by_path,
     triggers::TriggerMetadata,
     users::username_to_permissioned_as,
+    utils::{StripPath, HTTP_CLIENT},
     variables::{
         build_crypt_with_key_suffix, encrypt, omit_untrusted_interpolation,
         untrusted_arg_interpolates, UNRESOLVED_RESOURCE,
@@ -256,12 +258,15 @@ pub async fn unclaimable_run_lineage(
 pub enum RunSchema {
     Script(i64),
     Flow(i64),
+    /// A Hub script, by its `hub/<id>/...` path. It has no deployment, so no deployed settings.
+    Hub(String),
 }
 
 impl RunSchema {
     pub fn of(payload: &JobPayload) -> Option<Self> {
         match payload {
             JobPayload::ScriptHash { hash, .. } => Some(Self::Script(hash.0)),
+            JobPayload::ScriptHub { path, .. } => Some(Self::Hub(path.clone())),
             _ => None,
         }
     }
@@ -284,6 +289,9 @@ pub async fn caller_run_args(
     run_query: &mut RunJobQuery,
     args: PushArgsOwned,
 ) -> error::Result<PushArgsOwned> {
+    if run_query.dynamic_select {
+        require_declared_dynamic_select(db, w_id, schema.as_ref(), &args).await?;
+    }
     let restricted = restricted_caller(authed);
     if restricted {
         refuse_restricted_run_query(run_query)?;
@@ -454,13 +462,62 @@ async fn drop_reserved_run_args(
     Ok(())
 }
 
-/// The dynamic-select functions `schema` declares (`format: dynselect-<name>` or
-/// `dynmultiselect-<name>`), at any depth: a property of an object input can be one.
+/// The identity a run is pushed with, which its job token is minted from. A dynamic select runs
+/// the runnable's code as the caller to list an input's options, often as a form loads, so it
+/// gets the caller's identity without admin rights.
+pub fn job_authed(authed: &ApiAuthed, dynamic_select: bool) -> windmill_common::db::Authed {
+    let mut job_authed: windmill_common::db::Authed = authed.clone().into();
+    if dynamic_select {
+        job_authed.is_admin = false;
+    }
+    job_authed
+}
+
+/// The dynamic-select functions the runnable's schema declares; see
+/// [`declared_dynamic_select_functions`].
 async fn dynamic_select_functions(
     db: &DB,
     w_id: &str,
     schema: &RunSchema,
 ) -> error::Result<HashSet<String>> {
+    Ok(match runnable_schema(db, w_id, schema).await? {
+        Some(schema) => declared_dynamic_select_functions(&schema),
+        None => HashSet::new(),
+    })
+}
+
+/// Refuses a dynamic-select run whose `_ENTRYPOINT_OVERRIDE` is missing or names a function the
+/// version being run does not declare: the route lists an input's options, nothing else.
+async fn require_declared_dynamic_select(
+    db: &DB,
+    w_id: &str,
+    schema: Option<&RunSchema>,
+    args: &PushArgsOwned,
+) -> error::Result<()> {
+    let name = args
+        .args
+        .get(ENTRYPOINT_OVERRIDE)
+        .and_then(|v| serde_json::from_str::<String>(v.get()).ok());
+    let declared = match (name.as_deref(), schema) {
+        (Some(name), Some(schema)) => dynamic_select_functions(db, w_id, schema)
+            .await?
+            .contains(name),
+        _ => false,
+    };
+    if !declared {
+        return Err(Error::BadRequest(format!(
+            "`{}` is not a dynamic-select function of this script: the function must be named by \
+             an input of its deployed schema (`format: dynselect-<name>` or \
+             `dynmultiselect-<name>`)",
+            name.unwrap_or_default()
+        )));
+    }
+    Ok(())
+}
+
+/// The dynamic-select functions `schema` declares (`format: dynselect-<name>` or
+/// `dynmultiselect-<name>`), at any depth: a property of an object input can be one.
+pub fn declared_dynamic_select_functions(schema: &serde_json::Value) -> HashSet<String> {
     // Only schema nodes are walked: a `format` inside a `default` or `examples` value is data
     // the deployer wrote, not a declared input, and must not name an entrypoint.
     fn walk(node: &serde_json::Value, out: &mut HashSet<String>) {
@@ -486,10 +543,8 @@ async fn dynamic_select_functions(
         }
     }
     let mut out = HashSet::new();
-    if let Some(schema) = runnable_schema(db, w_id, schema).await? {
-        walk(&schema, &mut out);
-    }
-    Ok(out)
+    walk(schema, &mut out);
+    out
 }
 
 /// A path-scoped token runs the runnable on the worker group and cache policy it was deployed
@@ -513,9 +568,11 @@ fn refuse_restricted_run_query(run_query: &RunJobQuery) -> error::Result<()> {
 }
 
 /// Whether runs of the deployed runnable are visible to their runner only (its
-/// `visible_to_runner_only`). Read from the flow, not its version, for a flow.
-async fn runner_only(db: &DB, w_id: &str, schema: &RunSchema) -> error::Result<bool> {
+/// `visible_to_runner_only`). Read from the flow, not its version, for a flow. `None` for a
+/// Hub script, which has no deployment.
+async fn runner_only(db: &DB, w_id: &str, schema: &RunSchema) -> error::Result<Option<bool>> {
     let runner_only = match schema {
+        RunSchema::Hub(_) => return Ok(None),
         RunSchema::Script(hash) => sqlx::query_scalar!(
             "SELECT visible_to_runner_only FROM script WHERE hash = $1 AND workspace_id = $2",
             hash,
@@ -536,7 +593,7 @@ async fn runner_only(db: &DB, w_id: &str, schema: &RunSchema) -> error::Result<b
         .await?
         .flatten(),
     };
-    Ok(runner_only.unwrap_or(false))
+    Ok(Some(runner_only.unwrap_or(false)))
 }
 
 /// [`runner_only`] of the flow at `path`, read without the caller's permissions: the caller
@@ -588,7 +645,9 @@ async fn deployed_visibility(
     run_as: Option<&OnBehalfOf>,
     run_query: &mut RunJobQuery,
 ) -> error::Result<()> {
-    let runner_only = runner_only(db, w_id, schema).await?;
+    let Some(runner_only) = runner_only(db, w_id, schema).await? else {
+        return Ok(());
+    };
     apply_deployed_visibility(
         authed,
         runner_only,
@@ -626,7 +685,7 @@ async fn input_formats(
         .collect())
 }
 
-/// The deployed JSON schema of the runnable's inputs.
+/// The JSON schema of the runnable's inputs: the deployed one, or a Hub script's own.
 async fn runnable_schema(
     db: &DB,
     w_id: &str,
@@ -649,6 +708,12 @@ async fn runnable_schema(
         .fetch_optional(db)
         .await?
         .flatten(),
+        RunSchema::Hub(path) => {
+            let script =
+                get_full_hub_script_by_path(StripPath(path.clone()), &HTTP_CLIENT, Some(db))
+                    .await?;
+            Some(serde_json::from_str(script.schema.get())?)
+        }
     })
 }
 
@@ -2230,6 +2295,14 @@ pub async fn push_script_job_by_path_into_queue<'c>(
             run_query.skip_preprocessor,
         )
         .await?;
+    if let Some(approved) = run_query.approved_script_hash {
+        if !matches!(&job_payload, JobPayload::ScriptHash { hash, .. } if hash.0 == approved) {
+            return Err(Error::Generic(
+                StatusCode::CONFLICT,
+                format!("{script_path} was deployed again since you approved it: review it again"),
+            ));
+        }
+    }
     let resolved_delete_secs = resolve_delete_after_secs(delete_after_use, delete_after_secs);
     let scheduled_for = run_query.get_scheduled_for(&db).await?;
 
@@ -2255,7 +2328,7 @@ pub async fn push_script_job_by_path_into_queue<'c>(
         (
             authed.email.as_str(),
             username_to_permissioned_as(&authed.username),
-            Some(authed.clone().into()),
+            Some(job_authed(&authed, run_query.dynamic_select)),
             PushIsolationLevel::Transaction(tx),
         )
     } else if let Some(on_behalf_of) = on_behalf_of.as_ref() {
@@ -2269,7 +2342,7 @@ pub async fn push_script_job_by_path_into_queue<'c>(
         (
             authed.email.as_str(),
             username_to_permissioned_as(&authed.username),
-            Some(authed.clone().into()),
+            Some(job_authed(&authed, run_query.dynamic_select)),
             PushIsolationLevel::Isolated(user_db, authed.clone().into()),
         )
     };

@@ -34,7 +34,7 @@
 				throw new Error(text || `HTTP ${response.status}`)
 			}
 			// refetch with current sort
-			const refetch = await fetch(`/api/db_health/slow_queries?sort=${slowSort}`, {
+			const refetch = await fetch(`/api/db_health/slow_queries?sort=${encodeURIComponent(slowSort)}`, {
 				credentials: 'include'
 			})
 			if (refetch.ok && data) {
@@ -52,7 +52,7 @@
 		slowSort = sort
 		slowSortLoading = true
 		try {
-			const response = await fetch(`/api/db_health/slow_queries?sort=${sort}`, {
+			const response = await fetch(`/api/db_health/slow_queries?sort=${encodeURIComponent(sort)}`, {
 				credentials: 'include'
 			})
 			if (!response.ok) {
@@ -117,7 +117,7 @@
 		jobsLoading = true
 		jobsError = null
 		try {
-			const response = await fetch(`/api/db_health/jobs?scan_limit=${scanLimit}`, {
+			const response = await fetch(`/api/db_health/jobs?scan_limit=${encodeURIComponent(scanLimit)}`, {
 				credentials: 'include'
 			})
 			if (!response.ok) {

@@ -321,13 +321,19 @@ describe('resolvePreviewTab', () => {
 	})
 
 	it('mounts a run in process, in the workspace its URL names', () => {
-		expect(resolvePreviewTab('/run/01a0?workspace=fork')).toEqual({
+		expect(resolvePreviewTab('/run/019af3c2-1b2a-7c3d-8e4f-5a6b7c8d9e0f?workspace=fork')).toEqual({
 			kind: 'run',
-			jobId: '01a0',
+			jobId: '019af3c2-1b2a-7c3d-8e4f-5a6b7c8d9e0f',
 			workspace: 'fork'
 		})
-		expect(resolvePreviewTab('/run/01a0')).toEqual({ kind: 'run', jobId: '01a0' })
-		expect(resolvePreviewTab('/run/01a0?workspace=fork&view_token=t')).toEqual({ kind: 'iframe' })
+		expect(resolvePreviewTab('/run/019af3c2-1b2a-7c3d-8e4f-5a6b7c8d9e0f')).toEqual({
+			kind: 'run',
+			jobId: '019af3c2-1b2a-7c3d-8e4f-5a6b7c8d9e0f'
+		})
+		expect(
+			resolvePreviewTab('/run/019af3c2-1b2a-7c3d-8e4f-5a6b7c8d9e0f?workspace=fork&view_token=t')
+		).toEqual({ kind: 'iframe' })
+		expect(resolvePreviewTab('/run/..%2F..%2Fsettings')).toEqual({ kind: 'iframe' })
 	})
 
 	it('mounts the runs list in process, for every run or for one item', () => {

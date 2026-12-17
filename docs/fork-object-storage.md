@@ -35,6 +35,11 @@ the fork does not own costs one HEAD per chain level before the GET.
   paths arrive already prefixed, and its defer attaches read ancestors' raw keys through the
   read chain. Every workspace gets the rule, isolating or not, so pre-existing forks' lakes keep
   working.
+- **`volumes/` is written only by the volume code**, which builds its own client. A workspace
+  storage key under it is refused for writes everywhere, and for reads and listings unless the
+  request's store was granted that one volume (`ForkStore::with_volume_reads`, given by the
+  `job_helpers` read routes after the volume's own permission check); listings hide it. The S3
+  proxy never grants one.
 - **No `.` or `..` key segments**, in any workspace: the proxy forwards mapped keys in a URL,
   where they collapse and would climb out of the fork's prefix.
 - **The prefix derives from the workspace id**, so an isolating fork's id cannot be changed

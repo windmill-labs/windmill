@@ -16,17 +16,21 @@
 		ChevronRight,
 		Clock,
 		EllipsisVertical,
+		FilePen,
 		SlidersHorizontal,
 		GitFork,
 		ListChecks,
 		MessageSquare,
 		Pencil,
 		PencilLine,
+		Pin,
+		PinOff,
 		Plus,
 		Rows3,
 		Link2,
 		Link2Off,
 		Share2,
+		SmilePlus,
 		Trash2,
 		X
 	} from 'lucide-svelte'
@@ -57,6 +61,8 @@
 		sessionLastStateChangeAt,
 		sessionState,
 		setSessionArchived,
+		setSessionIcon,
+		setSessionPinned,
 		syncWorkspaceTo,
 		withOpenSessionTeardown,
 		type Session
@@ -72,6 +78,9 @@
 		type SessionChatStatus
 	} from './sessionRuntimeRegistry.svelte'
 	import SessionStatusDot from './SessionStatusDot.svelte'
+	import SessionIconPicker from './SessionIconPicker.svelte'
+	import { sessionIconOf } from './sessionIcons'
+	import { useSessionDraftCounts } from './sessionDraftCounts.svelte'
 	import UnreadCountBadge from '$lib/components/common/badge/UnreadCountBadge.svelte'
 	import { buildWorkspaceHierarchy } from '$lib/utils/workspaceHierarchy'
 	import MenuButton, { sidebarClasses } from '$lib/components/sidebar/MenuButton.svelte'
@@ -279,7 +288,8 @@
 			if (s.id === activeRowId) return true
 			if (s.archived && !showArchived.val) return false
 			if (sharedFilter.val === 'only' && !mySharedSessionIds.has(s.id)) return false
-			if (lastActivityDays.val > 0) {
+			// Pinning is for long-running sessions, which an activity cutoff would otherwise hide.
+			if (lastActivityDays.val > 0 && !s.pinned) {
 				const cutoff = clock - lastActivityDays.val * 24 * 60 * 60 * 1000
 				if (sessionLastActivityAt(s) < cutoff) return false
 			}
@@ -298,7 +308,7 @@
 		const cutoff = clock - SIDEBAR_RECENT_MS
 		return new Set(
 			filteredSessions
-				.filter((s) => s.id !== activeRowId && sessionLastActivityAt(s) < cutoff)
+				.filter((s) => s.id !== activeRowId && !s.pinned && sessionLastActivityAt(s) < cutoff)
 				.map((s) => s.id)
 		)
 	})
@@ -309,13 +319,28 @@
 		showOlder.val ? filteredSessions : filteredSessions.filter((s) => !olderIds.has(s.id))
 	)
 
+	// Pinned rows leave their group for the Pinned section above every group, except in the
+	// workspace tree, where a row's place says which workspace it is in.
+	const pinnedSessions = $derived(
+		workspaceTree
+			? []
+			: visibleSessions
+					.filter((s) => s.pinned)
+					.sort((a, b) => sessionLastStateChangeAt(b) - sessionLastStateChangeAt(a))
+	)
+	const groupedSessions = $derived(
+		pinnedSessions.length > 0 ? visibleSessions.filter((s) => !s.pinned) : visibleSessions
+	)
+
+	const draftCounts = useSessionDraftCounts(() => visibleSessions)
+
 	// Sessions grouped by workspace family for display, each group by its last turn
 	// start or end, latest first. Family order follows its latest session and is NOT tied
 	// to the current workspace: pinning the active family first reshuffled the
 	// whole list on every workspace switch, which is disorienting.
 	const sessionGroups = $derived.by(() => {
 		const byRoot = new Map<string, Session[]>()
-		for (const s of visibleSessions) {
+		for (const s of groupedSessions) {
 			const root = sessionRootOf(s) ?? s.workspace_id ?? s.pending_workspace_id ?? ''
 			const arr = byRoot.get(root)
 			if (arr) arr.push(s)
@@ -403,9 +428,11 @@
 		workspaceId?: string
 		sessions: Session[]
 		showHeader: boolean
+		/** A quiet label rather than a section title: Pinned, and Recents below it. */
+		discrete?: boolean
 	}
 
-	const displayGroups: DisplayGroup[] = $derived.by(() => {
+	const unpinnedGroups: DisplayGroup[] = $derived.by(() => {
 		if (groupBy.val === 'none') {
 			return sessionGroups.map((g) => ({
 				key: g.rootId,
@@ -420,7 +447,7 @@
 		if (groupBy.val === 'date') {
 			const now = clock
 			const buckets = new Map<string, { label: string; rank: number; sessions: Session[] }>()
-			for (const s of visibleSessions) {
+			for (const s of groupedSessions) {
 				const b = dateBucket(sessionLastActivityAt(s), now)
 				const entry = buckets.get(b.key)
 				if (entry) entry.sessions.push(s)
@@ -438,7 +465,7 @@
 		// Fork: one group per actual workspace — the root and each fork stand alone,
 		// unlike the family grouping that folds a whole fork tree into its root.
 		const byWorkspace = new Map<string, Session[]>()
-		for (const s of visibleSessions) {
+		for (const s of groupedSessions) {
 			const wsId = s.workspace_id ?? s.pending_workspace_id ?? ''
 			const arr = byWorkspace.get(wsId)
 			if (arr) arr.push(s)
@@ -464,6 +491,26 @@
 			.sort((a, b) => sessionLastActivityAt(b.sessions[0]) - sessionLastActivityAt(a.sessions[0]))
 	})
 
+	const displayGroups: DisplayGroup[] = $derived(
+		pinnedSessions.length > 0
+			? [
+					{
+						key: '__pinned',
+						label: 'Pinned',
+						sessions: pinnedSessions,
+						showHeader: true,
+						discrete: true
+					},
+					// A list that draws no header of its own would read as part of Pinned.
+					...unpinnedGroups.map((g) =>
+						g.showHeader
+							? g
+							: { ...g, label: 'Recents', workspaceId: undefined, showHeader: true, discrete: true }
+					)
+				]
+			: unpinnedGroups
+	)
+
 	// What "Show archived" would actually reveal: every filter the list applies
 	// except the archive one, so the count never promises rows the activity
 	// cutoff would then hide.
@@ -471,7 +518,7 @@
 		sessionState.sessions.filter((s) => {
 			if (!s.archived || s.transient) return false
 			if (s.id === activeRowId) return true
-			if (lastActivityDays.val > 0) {
+			if (lastActivityDays.val > 0 && !s.pinned) {
 				const cutoff = clock - lastActivityDays.val * 24 * 60 * 60 * 1000
 				if (sessionLastActivityAt(s) < cutoff) return false
 			}
@@ -1017,6 +1064,14 @@
 				{@const isEditing = editingId === session.id}
 				{@const unread = unreadFor(session)}
 				{@const draft = hasDraft(session)}
+				{@const itemDrafts = rail ? 0 : draftCounts.countFor(session)}
+				{@const customIcon = sessionIconOf(session.icon)}
+				<!-- The picked icon stands in for the workspace mark, but not for a fork that is gone. -->
+				{@const restingIcon =
+					customIcon && !forkDetachedFor(session) ? customRestingIcon : undefined}
+				{#snippet customRestingIcon()}
+					{#if customIcon}<customIcon.icon class="w-3 h-3 text-secondary" />{/if}
+				{/snippet}
 				{@const isChecked = selectedIds.includes(session.id)}
 				<div
 					class={twMerge(
@@ -1055,6 +1110,8 @@
 									{status}
 									isFork={isForkFor(session)}
 									forkDetached={forkDetachedFor(session)}
+									resting={restingIcon}
+									restingTitle={restingIcon ? customIcon?.label : undefined}
 								/>
 							{/if}
 							<TextInput
@@ -1098,13 +1155,26 @@
 									{status}
 									isFork={isForkFor(session)}
 									forkDetached={forkDetachedFor(session)}
+									resting={restingIcon}
+									restingTitle={restingIcon ? customIcon?.label : undefined}
 								/>
 							{/if}
 							<span class={rail ? 'sr-only' : 'truncate flex-1'}
 								>{session.summary ?? 'Untitled session'}</span
 							>
-							{#if !rail && (draft || unread > 0 || mySharedSessionIds.has(session.id))}
+							{#if !rail && (draft || itemDrafts > 0 || unread > 0 || mySharedSessionIds.has(session.id))}
 								<span class="shrink-0 inline-flex items-center gap-1">
+									{#if itemDrafts > 0}
+										{@const label = `${itemDrafts} draft${itemDrafts === 1 ? '' : 's'} not deployed`}
+										<span
+											class="inline-flex items-center gap-0.5 rounded px-1 h-4 text-[10px] font-medium bg-indigo-100 text-indigo-800 dark:bg-indigo-700/40 dark:text-indigo-100"
+											title={label}
+											aria-label={label}
+										>
+											<FilePen class="w-2.5 h-2.5" aria-hidden="true" />
+											{itemDrafts}
+										</span>
+									{/if}
 									{#if mySharedSessionIds.has(session.id)}
 										<Link2 class="w-3 h-3 text-tertiary" aria-label="Shared by link" />
 									{/if}
@@ -1136,6 +1206,26 @@
 										displayName: 'Rename',
 										icon: Pencil,
 										action: () => startRename(session)
+									},
+									session.pinned
+										? {
+												displayName: 'Unpin',
+												icon: PinOff,
+												action: () => setSessionPinned(session.id, false)
+											}
+										: {
+												displayName: 'Pin',
+												icon: Pin,
+												action: () => setSessionPinned(session.id, true)
+											},
+									{
+										displayName: 'Icon',
+										icon: customIcon?.icon ?? SmilePlus,
+										customSubmenu: SessionIconPicker,
+										customSubmenuProps: {
+											selected: session.icon,
+											onPick: (icon: string | undefined) => setSessionIcon(session.id, icon)
+										}
 									},
 									...(session.archived
 										? // No Unarchive when the workspace is gone — it can't persist
@@ -1255,13 +1345,19 @@
 							class={twMerge(
 								'group flex flex-row items-center gap-1 pl-2 pr-0.5 pt-2 pb-1 min-w-0',
 								// Space groups apart so their boundaries read clearly.
-								groupIdx > 0 ? 'mt-4' : '',
+								groupIdx > 0 ? (group.discrete ? 'mt-2' : 'mt-4') : '',
+								group.discrete ? 'pt-1 pb-0.5' : '',
 								// The rail keeps the header's height, not its words.
 								rail ? 'invisible' : ''
 							)}
 							title={group.label}
 						>
-							<span class="text-secondary text-3xs truncate min-w-0">
+							<span
+								class={twMerge(
+									'text-secondary text-3xs truncate min-w-0',
+									group.discrete ? 'text-tertiary' : ''
+								)}
+							>
 								{group.label}
 							</span>
 							{#if groupWs?.is_dev_workspace}
@@ -1289,7 +1385,7 @@
 						</div>
 					{/if}
 					{#each group.sessions as session (session.id)}
-						{@render sessionRow(session, group.showHeader, undefined)}
+						{@render sessionRow(session, group.showHeader && !group.discrete, undefined)}
 					{/each}
 				{/each}
 			{/if}

@@ -14,6 +14,11 @@ lazy_static::lazy_static! {
 }
 
 pub fn parse_go_sig(code: &str) -> anyhow::Result<MainArgSignature> {
+    windmill_parser::with_parser_stack(code, || parse_go_sig_inner(code))
+        .map_err(anyhow::Error::msg)?
+}
+
+fn parse_go_sig_inner(code: &str) -> anyhow::Result<MainArgSignature> {
     let filtered_code = filter_non_main(code);
     let file = parse_source(&filtered_code).map_err(|x| anyhow::anyhow!(x.to_string()))?;
     if let Some(func) = file.decl.iter().find_map(|x| match x {
@@ -65,6 +70,11 @@ pub fn parse_go_sig(code: &str) -> anyhow::Result<MainArgSignature> {
 }
 
 pub fn parse_go_imports(code: &str) -> anyhow::Result<Vec<String>> {
+    windmill_parser::with_parser_stack(code, || parse_go_imports_inner(code))
+        .map_err(anyhow::Error::msg)?
+}
+
+fn parse_go_imports_inner(code: &str) -> anyhow::Result<Vec<String>> {
     let file =
         parse_source(filter_non_imports(code)).map_err(|x| anyhow::anyhow!(x.to_string()))?;
     let mut imports: Vec<String> = file
