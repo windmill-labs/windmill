@@ -28409,6 +28409,11 @@ paths:
                       - aws_endpoint_url
                       - aws_region
                       - aws_allow_http
+                  s3_bucket:
+                    type: string
+                    description:
+                      Bucket of the storage when it is S3, to address objects as
+                      s3://<s3_bucket>/<key>. Absent for Azure Blob and GCS storage.
                 required:
                   - s3fs_args
                   - storage_options
