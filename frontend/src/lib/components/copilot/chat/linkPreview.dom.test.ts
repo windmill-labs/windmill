@@ -1,3 +1,4 @@
+// @vitest-environment-options { "url": "https://windmill.example.com/" }
 import { describe, expect, it } from 'vitest'
 import { faviconHostname } from './linkPreview'
 
@@ -16,7 +17,9 @@ describe('faviconHostname', () => {
 		['https://grafana./', undefined],
 		['https://github.com./a/b', 'github.com'],
 		['ftp://files.example.com/a', undefined],
-		[`${window.location.origin}/run/abc`, undefined]
+		[`${window.location.origin}/run/abc`, undefined],
+		[`http://${window.location.hostname}:8443/run/abc`, undefined],
+		[`https://${window.location.hostname}./run/abc`, undefined]
 	])('%s → %s', (href, expected) => {
 		expect(faviconHostname(href)).toBe(expected)
 	})

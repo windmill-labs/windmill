@@ -67,9 +67,9 @@ export function faviconHostname(href: string | undefined): string | undefined {
 		return undefined
 	}
 	if (url.protocol !== 'https:' && url.protocol !== 'http:') return undefined
-	if (url.origin === window.location.origin) return undefined
 	// A fully qualified name (`nas.local.`) is the same host as without its root dot.
 	const host = url.hostname.toLowerCase().replace(/\.+$/, '')
+	if (host === window.location.hostname.toLowerCase().replace(/\.+$/, '')) return undefined
 	if (!host.includes('.') || host.startsWith('[') || /^[\d.]+$/.test(host)) return undefined
 	if (host === 'localhost' || PRIVATE_SUFFIXES.some((s) => host.endsWith(s))) return undefined
 	return serviceFaviconHost(host) ?? host.replace(/^www\./, '')
