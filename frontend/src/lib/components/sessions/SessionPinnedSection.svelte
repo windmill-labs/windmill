@@ -27,12 +27,18 @@
 
 	// Markdown read as a line of text: the row is a reminder of the message, not a rendering.
 	function preview(pin: PinnedMessage): string {
-		return pinText(pin)
-			.replace(/```[\s\S]*?```/g, ' [code] ')
-			.replace(/^\s*(#+|>)\s*/gm, '')
-			.replace(/[*`]/g, '')
-			.replace(/\s+/g, ' ')
-			.trim()
+		return (
+			pinText(pin)
+				.replace(/```[\s\S]*?```/g, ' [code] ')
+				// Horizontal rules and table separator rows carry no words.
+				.replace(/^\s*([-*_]\s*){3,}$/gm, '')
+				.replace(/^\s*\|?(\s*:?-+:?\s*\|)+\s*:?-*:?\s*$/gm, '')
+				.replace(/^\s*((#+|>)\s*|([-+]|\d+\.)\s+)/gm, '')
+				.replace(/\s*\|\s*/g, ' ')
+				.replace(/[*`]/g, '')
+				.replace(/\s+/g, ' ')
+				.trim()
+		)
 	}
 </script>
 

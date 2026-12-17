@@ -182,15 +182,13 @@
 			<Button
 				variant="subtle"
 				unifiedSize="xs"
-				selected
+				iconOnly
 				title="Unpin"
-				startIcon={{ icon: Pin, classes: 'fill-current' }}
+				startIcon={{ icon: Pin, classes: 'text-blue-600 dark:text-blue-400' }}
 				onClick={onTogglePin}
 				wrapperClasses="-ml-1"
-				btnClasses="h-4 !text-2xs"
-			>
-				Pinned
-			</Button>
+				btnClasses="h-4"
+			/>
 		{/if}
 		<div
 			class="flex items-center gap-2 opacity-0 transition-opacity duration-150 group-hover/answer:opacity-100 focus-within:opacity-100"

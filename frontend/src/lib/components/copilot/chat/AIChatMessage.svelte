@@ -202,9 +202,10 @@
 					     chips — no empty bubble (empty sends require chips, images, or
 					     files to go out). -->
 					{#if message.content.trim() !== ''}
-						<!-- The pin sits beside the bubble, outside it: the bubble's own click edits the
-						     message. Shown on hover, and kept on show once pinned. -->
-						<div class="group/user flex items-center gap-1">
+						<!-- The pin sits under the bubble, outside it: the bubble's own click edits the
+						     message. Shown on hover, and kept on show once pinned. Its row takes no
+						     height, as under an answer. -->
+						<div class="group/user">
 							<div
 								data-user-bubble={messageIndex}
 								class="text-xs px-3 py-2 w-fit max-w-[min(32rem,100%)] bg-surface-accent-selected text-accent rounded-lg relative group break-words"
@@ -228,7 +229,7 @@
 								<!-- svelte-ignore a11y_no_static_element_interactions -->
 								<div
 									class={twMerge(
-										'shrink-0 transition-opacity duration-150',
+										'flex items-center h-4 mt-1 -mb-5 transition-opacity duration-150',
 										pinned
 											? 'opacity-100'
 											: 'opacity-0 group-hover/user:opacity-100 focus-within:opacity-100'
@@ -240,10 +241,14 @@
 										variant="subtle"
 										unifiedSize="xs"
 										iconOnly
-										selected={pinned}
 										title={pinned ? 'Unpin' : 'Pin to this session'}
-										startIcon={{ icon: Pin, classes: pinned ? 'fill-current' : '' }}
+										startIcon={{
+											icon: Pin,
+											classes: pinned ? 'text-blue-600 dark:text-blue-400' : ''
+										}}
 										onClick={() => chatHost.togglePin?.(message)}
+										wrapperClasses="-ml-1"
+										btnClasses="h-4"
 									/>
 								</div>
 							{/if}

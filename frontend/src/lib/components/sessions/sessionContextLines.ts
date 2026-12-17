@@ -98,13 +98,14 @@ export function sessionContextLines(manager: AIChatManager): SessionContextLine[
 				.map((s) => word(s.name)),
 			2
 		),
-		// The workspace's and the user's own, named as the settings name them, then the folders.
+		// The workspace's and the user's own, named as the settings name them, then the folders
+		// by name: the settings list their paths.
 		line(
 			INSTRUCTIONS,
 			[
 				...(custom.workspace ? [word('Workspace')] : []),
 				...(custom.user ? [word('You')] : []),
-				...[...instructionFolders].map(path)
+				...[...instructionFolders].map((f) => word(lastSegment(f)))
 			],
 			2
 		),

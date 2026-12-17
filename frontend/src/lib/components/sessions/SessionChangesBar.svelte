@@ -9,7 +9,7 @@
 	} from 'lucide-svelte'
 	import { drawnIn } from './sessionPanelState.svelte'
 	import SessionPanel from './SessionPanel.svelte'
-	import SessionPanelButton, { type SessionPanelStatus } from './SessionPanelButton.svelte'
+	import SessionPanelButton, { type SessionPanelToken } from './SessionPanelButton.svelte'
 	import SessionPanelSection from './SessionPanelSection.svelte'
 	import SessionPinnedSection from './SessionPinnedSection.svelte'
 	import SessionContextSection from './SessionContextSection.svelte'
@@ -380,15 +380,6 @@
 
 	const jobsAttention = $derived(listsItems ? chatJobsAttention(jobs) : undefined)
 
-	// On the panel's button while the panel is closed: only what waits on the user or is still
-	// under way. Pins, artifacts and deployed edits are at rest, so they add nothing to it.
-	const panelStatuses = $derived.by((): SessionPanelStatus[] => {
-		const statuses: SessionPanelStatus[] = []
-		if (listsItems && showBar && dockCounts.draft > 0) statuses.push('drafts')
-		if (jobsAttention) statuses.push(jobsAttention)
-		return statuses
-	})
-
 	const JOBS_IN_WORDS: Record<ChatJobsAttention, string> = {
 		suspended: 'waiting for approval',
 		running: 'running',
@@ -398,19 +389,39 @@
 	}
 	const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 
+	// The jobs the attention status speaks of: the live ones, or the finished ones not yet seen.
+	const concernedJobs = $derived(
+		jobsAttention === undefined
+			? 0
+			: jobs.filter((j) =>
+					jobsAttention === 'queued'
+						? j.status === 'queued' || j.status === 'scheduled'
+						: j.status === jobsAttention && !j.reviewed
+				).length
+	)
+
 	function jobsInWords(): string {
 		const total = plural(jobs.length, 'job')
 		if (!jobsAttention) return total
-		const concerned = jobs.filter((j) =>
-			jobsAttention === 'queued'
-				? j.status === 'queued' || j.status === 'scheduled'
-				: j.status === jobsAttention && !j.reviewed
-		).length
 		const words = JOBS_IN_WORDS[jobsAttention]
-		return concerned === jobs.length ? `${total} ${words}` : `${total} (${concerned} ${words})`
+		return concernedJobs === jobs.length
+			? `${total} ${words}`
+			: `${total} (${concernedJobs} ${words})`
 	}
 
-	// The button carries no count, so its tooltip gives them all.
+	// On the panel's button, open or closed, so toggling the panel doesn't change its width.
+	// Pins, deployed edits and seen jobs are at rest and add nothing; drafts and artifacts are
+	// what the session made for the user.
+	const panelTokens = $derived.by((): SessionPanelToken[] => {
+		if (!listsItems) return []
+		const tokens: SessionPanelToken[] = []
+		if (showBar && dockCounts.draft > 0) tokens.push({ kind: 'drafts', count: dockCounts.draft })
+		if (hasArtifacts) tokens.push({ kind: 'artifacts', count: artifactCount })
+		if (jobsAttention) tokens.push({ kind: 'jobs', attention: jobsAttention, count: concernedJobs })
+		return tokens
+	})
+
+	// The button names only what needs a look; its tooltip gives everything.
 	const panelSummary = $derived.by(() => {
 		const parts: string[] = []
 		if (pinCount > 0) parts.push(plural(pinCount, 'pinned message'))
@@ -483,10 +494,11 @@
 				unifiedSize="xs"
 				variant="subtle"
 				title="Review & deploy"
-				iconOnly
 				startIcon={{ icon: Diff }}
 				onClick={() => openDrawer(item.key)}
-			/>
+			>
+				Diff
+			</Button>
 		{/snippet}
 	</SessionStatusPopover>
 {/snippet}
@@ -542,7 +554,7 @@
 	<div bind:this={panelToggle} class="inline-flex" {@attach drawnIn(() => panelButtonTarget)}>
 		<SessionPanelButton
 			open={panelShown}
-			statuses={panelStatuses}
+			tokens={panelTokens}
 			summary={panelSummary}
 			onToggle={togglePanel}
 		/>
