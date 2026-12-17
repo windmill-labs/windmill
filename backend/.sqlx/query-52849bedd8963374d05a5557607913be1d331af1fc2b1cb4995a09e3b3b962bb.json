@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT jt.token_prefix, t.label, u.username AS \"owner?\"\n             FROM job_token jt\n             LEFT JOIN token t ON t.token_prefix = jt.token_prefix\n             LEFT JOIN usr u ON u.workspace_id = jt.workspace_id AND u.email = t.email\n             WHERE jt.job_id = $1\n             LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "token_prefix",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "label",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "owner?",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "52849bedd8963374d05a5557607913be1d331af1fc2b1cb4995a09e3b3b962bb"
+}

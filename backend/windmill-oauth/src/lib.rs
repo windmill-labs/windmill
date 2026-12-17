@@ -26,6 +26,8 @@ use windmill_common::more_serde::maybe_number_opt;
 use windmill_common::oauth2::*;
 use windmill_common::BASE_URL;
 
+pub mod endpoints;
+
 pub type DB = sqlx::Pool<sqlx::Postgres>;
 
 // Re-export oauth2 types that consumers need (also used internally)
@@ -74,11 +76,24 @@ pub struct ClientWithScopes {
     /// persist it on client-credentials accounts.
     pub token_url: String,
     /// Whether the instance entry carries shared credentials (non-empty id +
-    /// secret). Providers without them are bring-your-own only — the connect
-    /// dialog lists them under "Others", not "Instance-configured".
+    /// secret). Providers without them are bring-your-own only.
     pub has_shared_credentials: bool,
+    /// [`OAuthClient::shares_client_credentials`] resolved.
+    pub shares_client_credentials: bool,
     /// [`OAuthClient::pkce`] resolved; only the login flow reads it.
     pub pkce: bool,
+    /// Set on a login client whose entry has a [`OAuthClient::logout_url`].
+    pub sso_logout: Option<SsoLogout>,
+    /// Set on a Microsoft login client: the tenants its callback admits.
+    pub entra_tenancy: Option<windmill_common::oauth2::EntraTenancy>,
+}
+
+/// Where Windmill's sign-out sends a user who signed in through this provider
+/// (OIDC RP-initiated logout).
+#[derive(Debug, Clone)]
+pub struct SsoLogout {
+    pub url: String,
+    pub client_id: String,
 }
 
 /// Map of OAuth client names to their configurations
@@ -251,6 +266,115 @@ pub fn resolve_registry_config(
     None
 }
 
+/// Check the instance `oauths` setting before it is written. Each problem names its
+/// entry. Without this, a bad entry is dropped when clients are built, or fails the
+/// parse of the whole map so that every provider disappears, and only a log line says so.
+/// Entries identical to the stored `previous` value are skipped: one saved before this
+/// check existed must not block a save that does not touch it.
+pub fn validate_oauths_setting(
+    value: &serde_json::Value,
+    previous: Option<&serde_json::Value>,
+    connect_configs_json: &str,
+) -> Result<(), String> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let serde_json::Value::Object(entries) = value else {
+        return Err("the OAuth setting must be an object keyed by client name".to_string());
+    };
+    let registry = serde_json::from_str::<HashMap<String, OAuthConfig>>(connect_configs_json)
+        .map_err(|e| format!("parsing oauth_connect.json: {e}"))?;
+    let mut errors = vec![];
+    for (name, raw) in entries {
+        if previous.and_then(|p| p.get(name)) == Some(raw) {
+            continue;
+        }
+        if let Err(e) = validate_oauth_entry(name, raw, &registry) {
+            errors.push(format!("{name}: {e}"));
+        } else if let Some(e) = windmill_common::oauth2::entra_login_entry_problem(
+            name,
+            raw,
+            previous.and_then(|p| p.get(name)),
+        ) {
+            errors.push(format!("{name}: {e}"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+fn validate_oauth_entry(
+    name: &str,
+    raw: &serde_json::Value,
+    registry: &HashMap<String, OAuthConfig>,
+) -> Result<(), String> {
+    let entry: OAuthClient = serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+    for gt in &entry.grant_types {
+        if gt != "authorization_code" && gt != "client_credentials" {
+            return Err(format!("unknown grant type '{gt}'"));
+        }
+    }
+    for cfg in [&entry.connect_config, &entry.login_config]
+        .into_iter()
+        .flatten()
+    {
+        for url in [&cfg.auth_url, &cfg.token_url] {
+            if !url.is_empty() {
+                Url::parse(url).map_err(|e| format!("invalid URL '{url}': {e}"))?;
+            }
+        }
+    }
+    let registry_entry = resolve_registry_config(registry, name);
+    // The settings page builds a per-instance provider's URLs from the instance name it
+    // stores in extra_params, even an empty one, which leaves them on no host. An entry
+    // without that key had its URLs written out by hand.
+    if let Some(tmpl) = registry_entry
+        .as_ref()
+        .and_then(|r| r.connect_config_template.as_ref())
+    {
+        let key = tmpl.extra_params_key.as_deref().unwrap_or("instance");
+        let instance = entry
+            .connect_config
+            .as_ref()
+            .and_then(|c| c.extra_params.as_ref())
+            .and_then(|p| p.get(key));
+        let explicit_urls = entry
+            .connect_config
+            .as_ref()
+            .is_some_and(|c| !c.token_url.is_empty() && !c.token_url.contains('{'));
+        // Teams keeps its tenant at the top level and the backend builds its URLs from it.
+        let has_tenant = entry.tenant.as_deref().is_some_and(|t| !t.is_empty());
+        let missing = !has_tenant
+            && match instance {
+                Some(v) => v.is_empty(),
+                None => !explicit_urls,
+            };
+        if !entry.id.is_empty() && missing {
+            return Err(format!("{} is required", tmpl.label));
+        }
+    }
+    if !entry.grant_types.iter().any(|g| g == "client_credentials") {
+        return Ok(());
+    }
+    match registry_entry {
+        Some(reg) if !reg.grant_types.iter().any(|g| g == "client_credentials") => {
+            Err("this provider does not support the client credentials grant".to_string())
+        }
+        Some(_) => Ok(()),
+        None if entry
+            .connect_config
+            .as_ref()
+            .is_none_or(|c| c.token_url.is_empty()) =>
+        {
+            Err("client credentials needs a token URL".to_string())
+        }
+        None => Ok(()),
+    }
+}
+
 /// OAuth client credentials
 #[derive(Clone, Serialize, Deserialize)]
 pub struct OAuthClient {
@@ -264,8 +388,15 @@ pub struct OAuthClient {
     pub connect_config: Option<OAuthConfig>,
     pub login_config: Option<OAuthConfig>,
     pub tenant: Option<String>,
+    /// Entra tenant ids a Microsoft login admits; checked against the ID token's `tid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_tenants: Option<Vec<String>>,
     #[serde(default = "default_grant_types")]
     pub grant_types: Vec<String>,
+    /// `Some(false)` keeps the id/secret out of client-credentials connections, so a
+    /// client-credentials grant only lets users bring their own. Absent means shared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_client_credentials: Option<bool>,
     /// The Slack app's signing secret, which authenticates the requests Slack sends Windmill.
     #[serde(
         default,
@@ -278,6 +409,24 @@ pub struct OAuthClient {
     /// `true` when a provider is first set up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pkce: Option<bool>,
+    /// The provider's `end_session_endpoint`. When set, signing out of Windmill also
+    /// signs a user who logged in through this provider out of it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "windmill_common::utils::empty_as_none"
+    )]
+    pub logout_url: Option<String>,
+}
+
+impl OAuthClient {
+    /// Every user with write access may connect as this entry's service account.
+    pub fn shares_client_credentials(&self) -> bool {
+        self.grant_types.iter().any(|g| g == "client_credentials")
+            && self.share_client_credentials != Some(false)
+            && !self.id.is_empty()
+            && !self.secret.is_empty()
+    }
 }
 
 impl std::fmt::Debug for OAuthClient {
@@ -290,7 +439,9 @@ impl std::fmt::Debug for OAuthClient {
             .field("connect_config", &self.connect_config)
             .field("login_config", &self.login_config)
             .field("tenant", &self.tenant)
+            .field("allowed_tenants", &self.allowed_tenants)
             .field("grant_types", &self.grant_types)
+            .field("share_client_credentials", &self.share_client_credentials)
             .field(
                 "signing_secret",
                 &self.signing_secret.as_ref().map(|_| "***"),
@@ -330,7 +481,10 @@ impl std::fmt::Debug for AllClients {
             .field("logins", &self.logins)
             .field("connects", &self.connects)
             .field("slack", &self.slack)
-            .field("slack_signing_secret", &self.slack_signing_secret.as_ref().map(|_| "***"))
+            .field(
+                "slack_signing_secret",
+                &self.slack_signing_secret.as_ref().map(|_| "***"),
+            )
             .finish()
     }
 }
@@ -343,6 +497,9 @@ pub struct SlackTokenResponse {
     // a clear error if this is None rather than unwrapping.
     #[serde(default)]
     pub team: Option<SlackTeam>,
+    /// The app the token was issued for.
+    #[serde(default)]
+    pub app_id: Option<String>,
 }
 
 /// Standard OAuth token response
@@ -357,6 +514,10 @@ pub struct TokenResponse {
     #[serde(serialize_with = "helpers::serialize_space_delimited_vec")]
     #[serde(default)]
     pub scope: Option<Vec<Scope>>,
+    /// Returned by OIDC providers when the `openid` scope was requested. Read by the SSO
+    /// login only; never serialized, so connect responses don't hand it on.
+    #[serde(default, skip_serializing)]
+    pub id_token: Option<String>,
 }
 
 /// Slack team info from OAuth v2 response
@@ -531,11 +692,9 @@ pub async fn build_client_credentials_oauth_client(
     // leaves the server. Only entries that explicitly enable the
     // client_credentials grant qualify, so an authorization-code-only client's
     // secret is never reused for this flow.
-    let instance_cc_creds = instance_entry.as_ref().filter(|e| {
-        e.grant_types.iter().any(|g| g == "client_credentials")
-            && !e.id.is_empty()
-            && !e.secret.is_empty()
-    });
+    let instance_cc_creds = instance_entry
+        .as_ref()
+        .filter(|e| e.shares_client_credentials());
     // All-or-nothing: use the caller's credentials only when both id and secret
     // are present, otherwise fall back entirely to the instance entry. Never mix
     // a caller-supplied id with the admin secret (or vice versa).
@@ -561,8 +720,11 @@ pub async fn build_client_credentials_oauth_client(
             .map(|e| e.grant_types.clone())
             .unwrap_or_else(default_grant_types),
         tenant: instance_entry.as_ref().and_then(|e| e.tenant.clone()),
+        allowed_tenants: None,
+        share_client_credentials: None,
         signing_secret: None,
         pkce: None,
+        logout_url: None,
     };
 
     let base_url = (**BASE_URL.load()).clone();
@@ -602,8 +764,7 @@ pub async fn resolve_instance_cc_credentials(
         .and_then(|v| serde_json::from_value(v.clone()).ok());
 
     Ok(entry.and_then(|e| {
-        let cc_grant = e.grant_types.iter().any(|g| g == "client_credentials");
-        if cc_grant && !e.id.is_empty() && !e.secret.is_empty() {
+        if e.shares_client_credentials() {
             // Token URL from the entry's connect_config (built by instance settings
             // from the connect_config_template), so the account row is
             // self-contained for refresh.
@@ -698,17 +859,65 @@ pub fn resolve_cc_token_url_input(
         .and_then(|sfx| raw.strip_suffix(sfx))
         .unwrap_or(raw)
         .trim_end_matches('.');
-    let valid = !value.is_empty()
-        && !value.starts_with(['-', '.'])
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
-    if !valid {
+    if !valid_instance_name(value) {
         return Err(error::Error::BadRequest(format!(
             "invalid instance name '{raw}' for {client_name}"
         )));
     }
     Ok(template.replace("{instance}", value))
+}
+
+fn valid_instance_name(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with(['-', '.'])
+        && !value.ends_with('.')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
+/// Whether a stored client-credentials token URL is one the instance fixes rather than a
+/// caller's override: the built-in registry's (with a valid instance name in an `{instance}`
+/// template), or the token URL of the provider's instance entry.
+pub async fn is_configured_cc_token_url(
+    db: &DB,
+    client_name: &str,
+    url: &str,
+    connect_configs_json: &str,
+) -> error::Result<bool> {
+    let registry_template =
+        serde_json::from_str::<HashMap<String, OAuthConfig>>(connect_configs_json)
+            .ok()
+            .and_then(|m| resolve_registry_config(&m, client_name))
+            .map(|cfg| {
+                cfg.connect_config_template
+                    .as_ref()
+                    .map(|t| t.token_url.clone())
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or(cfg.token_url)
+            })
+            .filter(|u| !u.is_empty());
+    if let Some(template) = registry_template {
+        let matches = match template.split_once("{instance}") {
+            Some((before, after)) => url
+                .strip_prefix(before)
+                .and_then(|rest| rest.strip_suffix(after))
+                .is_some_and(valid_instance_name),
+            None => template == url,
+        };
+        if matches {
+            return Ok(true);
+        }
+    }
+
+    use windmill_common::global_settings::{load_value_from_global_settings, OAUTH_SETTING};
+    Ok(load_value_from_global_settings(db, OAUTH_SETTING)
+        .await?
+        .as_ref()
+        .and_then(|o| o.get(client_name))
+        .and_then(|v| serde_json::from_value::<OAuthClient>(v.clone()).ok())
+        .and_then(|e| e.connect_config)
+        .is_some_and(|c| !c.token_url.is_empty() && c.token_url == url))
 }
 
 /// Whether a built-in provider's client-credentials token URL is host-pinned via
@@ -803,6 +1012,115 @@ pub async fn resolve_cc_token_url(
     }
 }
 
+/// Remembers which provider a browser signed in through, and its ID token, for
+/// [`take_sso_login`]. Scoped to the logout route so it rides on no other request, which
+/// also keeps it off session renewal: it outlives the session instead of following it.
+/// Every other login clears it ([`clear_sso_logout_cookie`]), and the logout checks it
+/// against the account (see [`SsoLogin::email`]).
+const SSO_LOGOUT_COOKIE: &str = "wm_sso_logout";
+const SSO_LOGOUT_COOKIE_PATH: &str = "/api/auth/logout";
+const SSO_LOGOUT_COOKIE_DAYS: i64 = 400;
+/// Leaves room for the client name under the 4096-byte cookie limit; a longer ID token
+/// is dropped and the logout goes out without `id_token_hint`.
+const MAX_ID_TOKEN_LEN: usize = 3500;
+
+fn sso_logout_cookie(value: String) -> Cookie<'static> {
+    let mut cookie = Cookie::new(SSO_LOGOUT_COOKIE, value);
+    cookie.set_path(SSO_LOGOUT_COOKIE_PATH);
+    cookie.set_http_only(true);
+    cookie.set_secure(IS_SECURE.load(std::sync::atomic::Ordering::Relaxed));
+    cookie.set_same_site(Some(tower_cookies::cookie::SameSite::Lax));
+    cookie
+}
+
+pub fn set_sso_logout_cookie(
+    cookies: &Cookies,
+    client_name: &str,
+    email: &str,
+    id_token: Option<&str>,
+) {
+    let id_token = id_token.filter(|t| {
+        t.len() <= MAX_ID_TOKEN_LEN
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    });
+    let value = format!(
+        "{}:{}:{}",
+        hex::encode(client_name),
+        hex::encode(email),
+        id_token.unwrap_or_default()
+    );
+    let mut cookie = sso_logout_cookie(value);
+    cookie.set_max_age(tower_cookies::cookie::time::Duration::days(
+        SSO_LOGOUT_COOKIE_DAYS,
+    ));
+    cookies.add(cookie);
+}
+
+/// Every new login but the SSO one that sets the cookie again: the cookie must describe
+/// how the browser is signed in now, and only session renewal may keep it.
+/// A login request never carries the cookie (its path is the logout route), so this sends
+/// an expired one rather than `remove`, which only expires cookies the request carried.
+pub fn clear_sso_logout_cookie(cookies: &Cookies) {
+    let mut cookie = sso_logout_cookie(String::new());
+    cookie.make_removal();
+    cookies.add(cookie);
+}
+
+/// What [`set_sso_logout_cookie`] remembered.
+pub struct SsoLogin {
+    client_name: String,
+    /// The cookie may be left from an earlier login in the same browser: only follow it
+    /// when the account signing out is the one that signed in through the provider.
+    pub email: String,
+    id_token: Option<String>,
+}
+
+/// Clears the cookie [`set_sso_logout_cookie`] set and returns what it held.
+pub fn take_sso_login(cookies: &Cookies) -> Option<SsoLogin> {
+    let value = cookies.get(SSO_LOGOUT_COOKIE)?.value().to_string();
+    cookies.remove(sso_logout_cookie(String::new()));
+    let mut parts = value.splitn(3, ':');
+    let mut unhex = || String::from_utf8(hex::decode(parts.next()?).ok()?).ok();
+    let client_name = unhex()?;
+    let email = unhex()?;
+    let id_token = parts.next().filter(|t| !t.is_empty()).map(str::to_string);
+    Some(SsoLogin { client_name, email, id_token })
+}
+
+impl SsoLogin {
+    /// The provider's logout URL (OIDC RP-initiated logout), when its entry still has a
+    /// `logout_url`.
+    pub fn logout_url(&self, base_url: &str) -> Option<String> {
+        let logout = OAUTH_CLIENTS
+            .load()
+            .logins
+            .get(&self.client_name)?
+            .sso_logout
+            .clone()?;
+        Some(sso_logout_url(&logout, base_url, self.id_token.as_deref())?.to_string())
+    }
+}
+
+fn sso_logout_url(logout: &SsoLogout, base_url: &str, id_token: Option<&str>) -> Option<Url> {
+    let mut url = Url::parse(&logout.url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("client_id", &logout.client_id);
+        q.append_pair(
+            "post_logout_redirect_uri",
+            &format!("{}/user/login", base_url.trim_end_matches('/')),
+        );
+        if let Some(t) = id_token {
+            q.append_pair("id_token_hint", t);
+        }
+    }
+    Some(url)
+}
+
 /// Exchange authorization code for tokens
 pub async fn exchange_code<T: DeserializeOwned>(
     callback: OAuthCallback,
@@ -839,22 +1157,54 @@ pub async fn exchange_code<T: DeserializeOwned>(
         .map_err(|e| error::Error::InternalErr(token_error_message(&e)))
 }
 
-/// Message for a failed token request. Some providers (Zoho) answer an OAuth error with
-/// HTTP 200, which the client reports as an unparseable token response, not an error one.
+/// Message for a failed token request: the status, or the `error` and `error_description` of an
+/// OAuth error response, never the rest of the body. Some providers (Zoho) answer an OAuth error
+/// with HTTP 200, which the client reports as an unparseable token response, not an error one.
 pub fn token_error_message(e: &ExecuteError) -> String {
     match e {
-        ExecuteError::ErrorResponse { error, .. } => error.to_string(),
+        ExecuteError::ErrorResponse { error, .. } => oauth_error_text(error),
         ExecuteError::BadResponse { status, body, .. } => {
             serde_json::from_slice::<oauth2::ErrorResponse>(body)
-                .map(|r| r.to_string())
-                .unwrap_or_else(|_| {
-                    format!(
-                        "unexpected response ({status}): {}",
-                        String::from_utf8_lossy(body)
-                    )
-                })
+                .map(|r| oauth_error_text(&r))
+                .unwrap_or_else(|_| format!("unexpected response ({status})"))
         }
-        e => format!("{e:?}"),
+        ExecuteError::EmptyResponse { status } => format!("empty response ({status})"),
+        ExecuteError::RequestError { error } => {
+            let mut msg = error.to_string();
+            let mut source = std::error::Error::source(error);
+            while let Some(s) = source {
+                msg.push_str(": ");
+                msg.push_str(&s.to_string());
+                source = s.source();
+            }
+            msg
+        }
+        e => e.to_string(),
+    }
+}
+
+/// An OAuth error object's `error` and `error_description`, cut to a readable length.
+pub fn oauth_error_text(error: &oauth2::ErrorResponse) -> String {
+    let text = match error.error_description.as_deref().map(str::trim) {
+        Some(d) if !d.is_empty() => format!("{}: {d}", error.error),
+        _ => error.error.to_string(),
+    };
+    truncate_chars(&text, 300)
+}
+
+/// [`oauth_error_text`] for an error object read from a JSON value (a token endpoint answering an
+/// error with HTTP 200), or `None` when it carries no `error`.
+pub fn oauth_error_in_json(value: &serde_json::Value) -> Option<String> {
+    value.get("error")?;
+    serde_json::from_value::<oauth2::ErrorResponse>(value.clone())
+        .ok()
+        .map(|e| oauth_error_text(&e))
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((idx, _)) => format!("{}…", &s[..idx]),
+        None => s.to_string(),
     }
 }
 
@@ -880,7 +1230,7 @@ pub async fn exchange_token(
                 .with_client(http_client)
                 .execute::<serde_json::Value>()
                 .await
-                .map_err(to_anyhow)?
+                .map_err(|e| Error::from(anyhow!(token_error_message(&e))))?
         }
         "client_credentials" => {
             let mut token_request = client.exchange_client_credentials();
@@ -895,7 +1245,7 @@ pub async fn exchange_token(
                 .with_client(http_client)
                 .execute::<serde_json::Value>()
                 .await
-                .map_err(to_anyhow)?
+                .map_err(|e| Error::from(anyhow!(token_error_message(&e))))?
         }
         _ => {
             return Err(Error::BadRequest(format!(
@@ -918,9 +1268,25 @@ pub fn parse_token_response(
         Some(nested) if token_json.get("access_token").is_none() => nested.clone(),
         _ => token_json,
     };
-    serde_json::from_value::<TokenResponse>(token_json.clone()).map_err(|e| {
+    // Some providers add an `error` field (often empty or informational) to a successful
+    // response, so only a response without a token is read as an error.
+    if let Some(error) = token_json
+        .get("access_token")
+        .is_none()
+        .then(|| oauth_error_in_json(&token_json))
+        .flatten()
+    {
+        return Err(Error::BadConfig(format!(
+            "The token endpoint answered {error}"
+        )));
+    }
+    serde_json::from_value::<TokenResponse>(token_json.clone()).map_err(|_| {
+        let fields = token_json
+            .as_object()
+            .map(|o| o.keys().map(String::as_str).collect::<Vec<_>>().join(", "))
+            .unwrap_or_default();
         Error::BadConfig(format!(
-            "Error deserializing response as a new token: {e}\nresponse:{token_json}"
+            "The token endpoint's response is not a token (its fields: {fields})"
         ))
     })
 }
@@ -1091,12 +1457,30 @@ pub async fn exchange_account_token(
         "Refreshing OAuth token"
     );
 
+    // A token URL stored with the account's own credentials may be the caller's override.
+    let override_client = match account.cc_token_url.as_deref() {
+        Some(url)
+            if is_client_credentials
+                && account.cc_client_id.is_some()
+                && !is_configured_cc_token_url(db, &account.client, url, connect_configs_json)
+                    .await? =>
+        {
+            Some(
+                endpoints::WorkspaceEndpoint::TokenUrl
+                    .client(url)
+                    .await
+                    .map_err(|e| RefreshError::Provider(e.alt()))?,
+            )
+        }
+        _ => None,
+    };
+
     let token = exchange_token(
         client,
         &account.refresh_token,
         &account.grant_type,
         extra_params_callback.as_ref(),
-        http_client,
+        override_client.as_ref().unwrap_or(http_client),
         Some(effective_scopes),
         oauth_client_info
             .as_ref()
@@ -1277,6 +1661,29 @@ mod tests {
         assert_eq!(token_error_message(&e), "invalid_client");
     }
 
+    #[test]
+    fn token_error_message_keeps_only_the_status_and_oauth_error() {
+        let body: &[u8] = b"<html>stack trace</html>";
+        let e = ExecuteError::BadResponse {
+            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            body: body.into(),
+            error: serde_json::from_slice::<TokenResponse>(body).unwrap_err(),
+        };
+        assert_eq!(
+            token_error_message(&e),
+            "unexpected response (500 Internal Server Error)"
+        );
+
+        let body: &[u8] =
+            br#"{"error":"invalid_client","error_description":"bad secret","detail":"x"}"#;
+        let e = ExecuteError::BadResponse {
+            status: reqwest::StatusCode::UNAUTHORIZED,
+            body: body.into(),
+            error: serde_json::from_slice::<TokenResponse>(body).unwrap_err(),
+        };
+        assert_eq!(token_error_message(&e), "invalid_client: bad secret");
+    }
+
     // Sage Intacct's token endpoint rejects HTTP Basic client authentication on the
     // refresh_token grant (`invalid_client`), so its credentials must go in the form body.
     #[test]
@@ -1326,6 +1733,19 @@ mod tests {
     }
 
     #[test]
+    fn token_response_with_error_field_is_read_by_its_token() {
+        let ok = serde_json::json!({"access_token": "tok", "error": "none", "expires_in": 60});
+        assert_eq!(
+            &*parse_token_response(ok, None).unwrap().access_token,
+            "tok"
+        );
+
+        let err = serde_json::json!({"error": "invalid_grant", "error_description": "expired"});
+        let msg = parse_token_response(err, None).unwrap_err().to_string();
+        assert!(msg.contains("invalid_grant: expired"), "{msg}");
+    }
+
+    #[test]
     fn connect_fields_pick_from_each_source() {
         let registry: HashMap<String, OAuthConfig> =
             serde_json::from_str(include_str!("../../oauth_connect.json")).unwrap();
@@ -1353,7 +1773,10 @@ mod tests {
             want
         );
         let sandbox = registry["salesforce"].as_sandbox().unwrap();
-        assert_eq!(sandbox.connect_fields, registry["salesforce"].connect_fields);
+        assert_eq!(
+            sandbox.connect_fields,
+            registry["salesforce"].connect_fields
+        );
 
         let quickbooks = serde_json::json!({"callback": {"realmId": "9130"}});
         let got = connect_resource_fields(&quickbooks, &fields("quickbooks"));
@@ -1562,5 +1985,108 @@ mod tests {
         // an override, so neither is reported as instance-templated.
         assert!(!is_instance_templated_cc(CC_REGISTRY, "visma"));
         assert!(!is_instance_templated_cc(CC_REGISTRY, "my_custom_thing"));
+    }
+
+    #[test]
+    fn sso_logout_url_keeps_provider_params_and_refuses_non_web_schemes() {
+        let logout = |url: &str| SsoLogout { url: url.to_string(), client_id: "wm".to_string() };
+        let url = sso_logout_url(
+            &logout("https://idp.example.com/logout?ui_locales=fr"),
+            "https://wm.example.com/",
+            Some("a.b.c"),
+        )
+        .unwrap();
+        let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(q["ui_locales"], "fr");
+        assert_eq!(q["client_id"], "wm");
+        assert_eq!(
+            q["post_logout_redirect_uri"],
+            "https://wm.example.com/user/login"
+        );
+        assert_eq!(q["id_token_hint"], "a.b.c");
+        assert!(sso_logout_url(&logout("javascript:alert(1)"), "https://wm", None).is_none());
+    }
+
+    #[test]
+    fn share_client_credentials_absent_means_shared() {
+        let entry = |extra: serde_json::Value| -> OAuthClient {
+            let mut v = serde_json::json!({ "id": "a", "secret": "b",
+                "grant_types": ["authorization_code", "client_credentials"] });
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(v).unwrap()
+        };
+        assert!(entry(serde_json::json!({})).shares_client_credentials());
+        assert!(
+            !entry(serde_json::json!({ "share_client_credentials": false }))
+                .shares_client_credentials()
+        );
+        assert!(
+            !entry(serde_json::json!({ "grant_types": ["authorization_code"] }))
+                .shares_client_credentials()
+        );
+    }
+
+    #[test]
+    fn validate_oauths_setting_names_each_bad_entry() {
+        let registry = r#"{
+            "github": { "auth_url": "https://github.com/login/oauth/authorize",
+                        "token_url": "https://github.com/login/oauth/access_token" },
+            "coupa": { "grant_types": ["client_credentials"],
+                       "connect_config_template": { "label": "Coupa instance", "placeholder": "x",
+                           "token_url": "https://{instance}.coupahost.com/oauth2/token" } },
+            "ms_teams": { "connect_config_template": { "label": "Microsoft Entra tenant",
+                "placeholder": "x", "extra_params_key": "tenant",
+                "token_url": "https://login.microsoftonline.com/{instance}/oauth2/v2.0/token" } }
+        }"#;
+        let ok = |v: serde_json::Value| validate_oauths_setting(&v, None, registry);
+        assert!(ok(serde_json::Value::Null).is_ok());
+        assert!(ok(serde_json::json!({
+            "github": { "id": "a", "secret": "b" },
+            "coupa": { "id": "a", "secret": "b", "grant_types": ["client_credentials"],
+                       "connect_config": { "token_url": "https://acme.coupahost.com/oauth2/token",
+                                           "extra_params": { "instance": "acme" } } },
+            "custom": { "id": "a", "secret": "b", "grant_types": ["client_credentials"],
+                        "connect_config": { "token_url": "https://idp.example.com/token" } },
+            "ms_teams": { "id": "a", "secret": "b", "tenant": "contoso" }
+        }))
+        .is_ok());
+        assert!(ok(serde_json::json!({
+            "coupa": { "id": "a", "secret": "b", "grant_types": ["client_credentials"],
+                       "connect_config": { "token_url": "https://acme.coupahost.com/oauth2/token" } }
+        }))
+        .is_ok());
+        assert!(ok(serde_json::json!({
+            "coupa": { "id": "a", "secret": "b", "grant_types": ["client_credentials"],
+                       "connect_config": { "token_url": "https://.coupahost.com/oauth2/token",
+                                           "extra_params": { "instance": "" } } }
+        }))
+        .unwrap_err()
+        .contains("Coupa instance is required"));
+
+        let err = ok(serde_json::json!({
+            "github": { "id": "a", "secret": "b", "grant_types": ["client_credentials"] },
+            "coupa": { "id": "a", "secret": "b", "grant_types": ["client_credentials"] },
+            "custom": { "id": "a", "secret": "b", "grant_types": ["client_credentials"] },
+            "broken": { "id": 1 }
+        }))
+        .unwrap_err();
+        for name in [
+            "github:",
+            "coupa: Coupa instance is required",
+            "custom:",
+            "broken:",
+        ] {
+            assert!(err.contains(name), "{name} missing from: {err}");
+        }
+
+        // An unchanged bad entry, saved before the check existed, does not block the save.
+        let stored = serde_json::json!({ "broken": { "id": 1 } });
+        let next =
+            serde_json::json!({ "broken": { "id": 1 }, "github": { "id": "a", "secret": "b" } });
+        assert!(validate_oauths_setting(&next, Some(&stored), registry).is_ok());
+        let edited = serde_json::json!({ "broken": { "id": 2 } });
+        assert!(validate_oauths_setting(&edited, Some(&stored), registry).is_err());
     }
 }

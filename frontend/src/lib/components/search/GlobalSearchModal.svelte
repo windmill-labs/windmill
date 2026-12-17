@@ -9,7 +9,7 @@
 		type ListableApp,
 		type ListableRawApp,
 		type ListableResource,
-		type Script,
+		type ListableScript,
 		type SearchJobsIndexResponse
 	} from '$lib/gen'
 	import { clickOutside, isMac, scroll_into_view_if_needed_polyfill } from '$lib/utils'
@@ -41,6 +41,7 @@
 	import ContentSearchInner from '../ContentSearchInner.svelte'
 	import { goto } from '$app/navigation'
 	import QuickMenuItem from '../search/QuickMenuItem.svelte'
+	import ItemIcon from '../common/table/ItemIcon.svelte'
 	import { devopsRole, enterpriseLicense, roleCapabilities, workspaceStore } from '$lib/stores'
 	import uFuzzy from '@leeoniya/ufuzzy'
 	import BarsStaggered from '../icons/BarsStaggered.svelte'
@@ -90,7 +91,7 @@
 	let switchModeItems: quickMenuItem[] = [
 		{
 			search_id: 'switchto:run-search',
-			label: 'Search across completed runs' + (!$enterpriseLicense ? '' : ' (EE)'),
+			label: 'Search across completed runs' + ($enterpriseLicense ? '' : ' (EE)'),
 			action: () => switchMode('runs'),
 			shortcutKey: RUNS_PREFIX,
 			icon: Search,
@@ -131,35 +132,35 @@
 		},
 		{
 			search_id: 'nav:kafka_triggers',
-			label: 'Go to Kafka triggers' + (!$enterpriseLicense ? '' : ' (EE)'),
+			label: 'Go to Kafka triggers' + ($enterpriseLicense ? '' : ' (EE)'),
 			...navTo('/kafka_triggers'),
 			icon: KafkaIcon,
 			disabled: !$roleCapabilities.visibility.triggers
 		},
 		{
 			search_id: 'nav:nats_triggers',
-			label: 'Go to NATS triggers' + (!$enterpriseLicense ? '' : ' (EE)'),
+			label: 'Go to NATS triggers' + ($enterpriseLicense ? '' : ' (EE)'),
 			...navTo('/nats_triggers'),
 			icon: NatsIcon,
 			disabled: !$roleCapabilities.visibility.triggers
 		},
 		{
 			search_id: 'nav:sqs_triggers',
-			label: 'Go to SQS triggers' + (!$enterpriseLicense ? '' : ' (EE)'),
+			label: 'Go to SQS triggers' + ($enterpriseLicense ? '' : ' (EE)'),
 			...navTo('/sqs_triggers'),
 			icon: AwsIcon,
 			disabled: !$roleCapabilities.visibility.triggers
 		},
 		{
 			search_id: 'nav:gcp_pub_sub',
-			label: 'Go to GCP Pub/Sub' + (!$enterpriseLicense ? '' : ' (EE)'),
+			label: 'Go to GCP Pub/Sub' + ($enterpriseLicense ? '' : ' (EE)'),
 			...navTo('/gcp_triggers'),
 			icon: GoogleCloudIcon,
 			disabled: !$roleCapabilities.visibility.triggers
 		},
 		{
 			search_id: 'nav:azure_event_grid',
-			label: 'Go to Azure Event Grid' + (!$enterpriseLicense ? '' : ' (EE)'),
+			label: 'Go to Azure Event Grid' + ($enterpriseLicense ? '' : ' (EE)'),
 			...navTo('/azure_triggers'),
 			icon: AzureIcon,
 			disabled: !$roleCapabilities.visibility.triggers
@@ -509,13 +510,13 @@
 	function placeholderFromPrefix(text: string): string {
 		switch (text) {
 			case '':
-				return '   Search or type `?` for search options'
+				return 'Search or type `?` for search options'
 			case RUNS_PREFIX:
-				return '   Search across completed runs'
+				return 'Search across completed runs'
 			case LOGS_PREFIX:
-				return '   Search across completed runs'
+				return 'Search Windmill service logs'
 			case CONTENT_SEARCH_PREFIX:
-				return '   Search flows/scripts/apps by content'
+				return 'Search flows/scripts/apps by content'
 			default:
 				return ''
 		}
@@ -533,7 +534,7 @@
 	// 	search_id: string
 	// }
 
-	type TableScript = TableItem<Script, 'script'>
+	type TableScript = TableItem<ListableScript, 'script'>
 	type TableFlow = TableItem<Flow, 'flow'>
 	type TableApp = TableItem<ListableApp, 'app'>
 	type TableRawApp = TableItem<ListableRawApp, 'raw_app'>
@@ -711,12 +712,17 @@
 							bind:value={searchTerm}
 							autocomplete="off"
 						/>
-						<label
-							for="quickSearchInput"
-							class="absolute top-1/2 left-2 transform -translate-y-1/2 pointer-events-none text-gray-400 transition-all duration-200 whitespace-pre text-xs"
-						>
-							{placeholderFromPrefix(searchTerm)}
-						</label>
+						<!-- The typed prefix is repeated invisibly, in the input's font, so the hint starts
+						     right after it whatever its width. -->
+						{#if placeholderFromPrefix(searchTerm)}
+							<label
+								for="quickSearchInput"
+								class="absolute top-1/2 left-3 -translate-y-1/2 pointer-events-none whitespace-pre flex items-baseline gap-1"
+							>
+								{#if searchTerm}<span class="invisible text-sm">{searchTerm}</span>{/if}
+								<span class="text-xs text-hint">{placeholderFromPrefix(searchTerm)}</span>
+							</label>
+						{/if}
 					</div>
 					{#if (itemMap[tab] ?? []).length === 0 && searchTerm.length > 0 && !$copilotInfo.workspaceDisabled}
 						<AskAiButton
@@ -789,9 +795,21 @@
 										label={(el.summary ? `${el.summary} - ` : '') +
 											el.path +
 											(el.starred ? ' ★' : '')}
-										icon={iconForWindmillItem(el.type)}
 										bind:mouseMoved
-									/>
+									>
+										{#snippet iconSnippet()}
+											{@const Glyph = iconForWindmillItem(el.type)}
+											<ItemIcon
+												kind={el.type}
+												path={el.path}
+												icon={'icon' in el ? el.icon : undefined}
+												workspace={$workspaceStore}
+												size={16}
+											>
+												{#snippet fallback()}<Glyph size={16} />{/snippet}
+											</ItemIcon>
+										{/snippet}
+									</QuickMenuItem>
 								{/each}
 							</div>
 						{/if}

@@ -3,6 +3,7 @@ import {
 	type GetGlobalConnectedRepositoriesResponse,
 	type GetGhesConfigResponse
 } from '$lib/gen'
+import { encodePathParam } from '$lib/apiPathParams'
 import { sendUserToast } from '$lib/toast'
 
 export interface GitHubAppState {
@@ -145,6 +146,23 @@ export async function loadGithubInstallations(
 			const ghesConfig: GetGhesConfigResponse = await GitSyncService.getGhesConfig()
 			if (ghesConfig?.base_url && ghesConfig?.app_slug) {
 				state.isGhesSelfManaged = true
+				// The GHES self-serve install is finished by a POST to ghes_installation_callback.
+				// That callback requires a server-signed state, minted here and carried through the
+				// GitHub redirect, so it can bind the installation only to the workspace that started
+				// the flow. The token holds the workspace id and an expiry, no personal data.
+				const stateResp = await fetch(
+					`/api/w/${encodePathParam('workspace', currentWorkspace)}/github_app/ghes_install_state`
+				)
+				if (!stateResp.ok) {
+					throw new Error('Failed to initialize GitHub Enterprise installation')
+				}
+				const ghesStateParam = encodeURIComponent(
+					JSON.stringify({
+						workspace_id: currentWorkspace,
+						base_url: window.location.origin,
+						token: await stateResp.json()
+					})
+				)
 				const ghesBaseUrl = ghesConfig.base_url.replace(/\/$/, '')
 				// GHES (self-hosted) uses /github-apps/, github.com and GHE Cloud (*.ghe.com) use /apps/
 				const hostname = new URL(ghesBaseUrl).hostname
@@ -155,7 +173,7 @@ export async function loadGithubInstallations(
 					hostname.endsWith('.ghe.com') && ghesConfig.app_owner
 						? `${ghesConfig.app_owner}/${ghesConfig.app_slug}`
 						: ghesConfig.app_slug
-				state.githubInstallationUrl = `${ghesBaseUrl}/${appsPath}/${appPath}/installations/new?state=${stateParam}`
+				state.githubInstallationUrl = `${ghesBaseUrl}/${appsPath}/${appPath}/installations/new?state=${ghesStateParam}`
 			} else {
 				state.isGhesSelfManaged = false
 				state.githubInstallationUrl = `https://github.com/apps/windmill-sync-helper/installations/new?state=${stateParam}`

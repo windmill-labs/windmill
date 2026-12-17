@@ -1,19 +1,24 @@
 import { getContext, setContext } from 'svelte'
 import type { AIMode, AIAutonomyMode } from './AIChatManager.svelte'
 import type { AIWorkMode } from './workMode'
+import type { ReasoningProviderModel } from '../reasoningRegistry'
+import type { CopilotInfo } from '$lib/aiStore'
 import { getAiChatManager } from './aiChatManagerContext'
-import type { DisplayMessage, Tool } from './shared'
+import type { ApprovalAnswer, DisplayMessage, SecretSubmission, Tool } from './shared'
 import type { ContextElement } from './context'
 import type { AttachedBlob } from './blobUtils'
 import type { AttachedImage } from './imageUtils'
 import type { AttachedTextFile } from './textFileUtils'
 import type { PasteAttachment } from './pasteTokens'
 import type { ScopeDecision } from './workingScope'
+import type { GroupingTools } from './toolGroups'
 import type { AttachedFilesStore } from './files/attachedFiles.svelte'
 import type { SessionArtifactsStore } from './artifacts/artifactsState.svelte'
-import type { ArtifactVersionTarget } from '$lib/components/sessions/previewRouter'
-import type { FlowAIChatHelpers } from './flow/core'
-import type { AppAIChatHelpers } from './app/core'
+import type {
+	ArtifactVersionTarget,
+	ImageSource,
+	S3FileRef
+} from '$lib/components/sessions/previewRouter'
 import type AIChatInput from './AIChatInput.svelte'
 
 export type ChatSendRequestOptions = {
@@ -23,13 +28,10 @@ export type ChatSendRequestOptions = {
 	files?: AttachedTextFile[]
 	blobs?: AttachedBlob[]
 	/** Selected-context snapshot for this turn, in place of the live selection. Set
-	 * whenever a send settles its context ahead of the turn. A host with no context
+	 * whenever a send settles its context ahead of the turn, and the sender's to take out
+	 * of the live selection, which the send leaves alone. A host with no context
 	 * of its own ignores it. */
 	contextOverride?: ContextElement[]
-	/** Where `contextOverride` came from. 'pinned': chips picked for THIS message, so
-	 * they are consumed from the live selection on send. 'replay': an edit or retry
-	 * resending an older message's context, already consumed long ago. */
-	contextOverrideOrigin?: 'pinned' | 'replay'
 }
 
 /**
@@ -54,6 +56,9 @@ export interface ChatViewHost {
 	 * pins away from the navigated one. */
 	readonly operatingWorkspace: string | undefined
 	loading: boolean
+	/** The turn has answered and waits on work running in the background: still `loading`, so
+	 * Stop stays, but nothing is being written. */
+	readonly backgroundWait?: boolean
 	/** A send waiting for the chat's transcript to be restored; queue behind it. */
 	sendPending: boolean
 	/** A turn this tab can neither follow nor stop, held by another tab on the same chat. */
@@ -92,6 +97,17 @@ export interface ChatViewHost {
 		blobs?: AttachedBlob[]
 	) => void
 	dequeueMessage: () => void
+	/** Whether a user stop (Esc, Stop) sends the queued message right away. Where it is
+	 * false the stop hands the queue back to the composer, and the queued chip must not
+	 * advertise Esc as "send now". */
+	readonly stopSendsQueuedMessage: boolean
+	/** Whether the queued message can go into the running turn once its running tool calls
+	 * finish, instead of after the turn (Ctrl+Enter). Off where the turn runs as one job on
+	 * the server, which leaves no point to add a message at. */
+	readonly supportsMidTurnMessages: boolean
+	/** The queued message is marked to go into the running turn. */
+	readonly queuedSendsMidTurn: boolean
+	sendQueuedMidTurn: () => void
 	setComposerStaged: (key: string, editingIndex: number | null, bytes: number) => void
 	/** Whether this composer holds anything unsent (text, pastes, attachments, reads in flight). */
 	setComposerHasDraft: (key: string, hasDraft: boolean) => void
@@ -110,7 +126,17 @@ export interface ChatViewHost {
 		files?: AttachedTextFile[]
 	) => void | Promise<void>
 	handleUserQuestionAnswer: (toolId: string, choices: string[]) => boolean
+	/** Only a host whose loop can call `request_secret` serves these; the card is inert
+	 * elsewhere. `saveSecret` rejects with the server's refusal, leaving the request open. */
+	saveSecret?: (toolId: string, submission: SecretSubmission) => Promise<void>
+	dismissSecret?: (toolId: string) => void
+	/** Only a host whose loop can call `approve_run` serves this; the card is inert elsewhere.
+	 * Undefined dismisses the card. */
+	answerApproval?: (toolId: string, answer: ApprovalAnswer | undefined) => void
 	handleToolConfirmation: (toolId: string, confirmed: boolean) => void
+	/** Confirms a card asking to reach an outside party, and allows that party for every chat
+	 * in the workspace. Hosts without per-workspace allowances leave it undefined. */
+	allowTargetInWorkspace?: (toolId: string, targetKeys: string[]) => void
 	handleScopeDecision: (toolId: string, decision: ScopeDecision) => void
 	/** A tool is waiting on a run form the user is filling in. Escape belongs to that form
 	 * then, not to the turn — see AIChatDisplay's window handler. */
@@ -126,6 +152,12 @@ export interface ChatViewHost {
 	untrustedTranscript?: boolean
 	/** Model + reasoning picker. Off where the model is configured elsewhere. */
 	supportsModelSettings: boolean
+	/** The model the host's next turn sends, where `supportsModelSettings` is on. */
+	readonly currentModel?: ReasoningProviderModel
+	/** The AI config `currentModel` is resolved for: a session's own workspace's, never the tab's.
+	 * Undefined while a session's is loading. */
+	readonly aiInfo?: CopilotInfo
+
 	/** Click a user message to edit and resend it. Needs a host that can rewind
 	 * its own transcript, which a host replaying a server-side run cannot. */
 	supportsMessageEditing: boolean
@@ -161,6 +193,10 @@ export interface ChatViewHost {
 	 * included. A consumer narrows it by tool metadata; assembling its own list from the
 	 * sources behind it is how the advertised set and the sent set drift apart. */
 	readonly tools: readonly Tool<any>[]
+	/** Tools whose rows may fold into a run of lookups, of test runs or of draft writes. Every
+	 * tool the transcript's chat could have called, not only `tools`: a row outlives the request
+	 * that carried its tool. */
+	readonly groupingTools: GroupingTools
 	autonomyMode: AIAutonomyMode
 	setAutonomyMode: (mode: AIAutonomyMode) => void
 	/** Use, Plan or Build: offered by a session chat only. */
@@ -174,8 +210,12 @@ export interface ChatViewHost {
 	attachedFiles: AttachedFilesStore
 	artifacts: SessionArtifactsStore
 	openArtifact?: (artifactId: string, name: string, version?: ArtifactVersionTarget) => void
-	flowAiChatHelpers?: FlowAIChatHelpers
-	appAiChatHelpers?: AppAIChatHelpers
+	/** Opens a file of the workspace's object storage in the session's side panel; only a
+	 * session has one. */
+	openS3File?: (file: S3FileRef) => void
+	/** Opens an image in a preview panel beside the chat. Undefined where there is none, and
+	 * a message image then expands in place. */
+	openImage?: (source: ImageSource, label: string) => void
 }
 
 const CHAT_VIEW_HOST_CONTEXT_KEY = 'chatViewHost'

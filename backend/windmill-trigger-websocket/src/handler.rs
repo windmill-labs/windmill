@@ -4,11 +4,12 @@ use async_trait::async_trait;
 use itertools::Itertools;
 use serde_json::value::RawValue;
 use sqlx::{types::Json as SqlxJson, PgConnection};
-use windmill_api_auth::{check_scopes, ApiAuthed};
+use windmill_api_auth::ApiAuthed;
 use windmill_common::DB;
 use windmill_common::{
     db::UserDB,
     error::{Error, Result},
+    jobs::ChosenBy,
     runnable_ref::RunnableRef,
     worker::to_raw_value,
 };
@@ -21,38 +22,29 @@ use super::{
     WebsocketTrigger,
 };
 
-/// A websocket_triggers:write token can configure secondary runnables that the
-/// listener later executes under the trigger owner's identity: a `$flow:`/
-/// `$script:` URL resolver and `initial_messages` of kind `runnable_result`.
-/// That execution happens in a background task where the reconstructed authed is
-/// scopeless (so its check_scopes is a no-op), so enforce run scope here, at
-/// create/update time, against the API caller's token. Reading the paths here also
-/// refuses, for any caller, one that does not parse.
-fn check_secondary_runnable_scopes(
-    authed: &ApiAuthed,
-    config: &WebsocketConfigRequest,
-) -> Result<()> {
-    let check = |runnable: RunnableRef| {
-        let kind = if runnable.is_flow() {
-            "flows"
-        } else {
-            "scripts"
-        };
-        check_scopes(authed, || format!("jobs:run:{kind}:{}", runnable.path()))
-    };
-    if let Some(runnable) = RunnableRef::from_ws_url(&config.url) {
-        check(runnable?)?;
-    }
-    if let Some(messages) = config.initial_messages.as_ref() {
-        for msg in messages {
-            if let Ok(InitialMessage::RunnableResult { path, is_flow, .. }) =
-                serde_json::from_value::<InitialMessage>(msg.clone())
-            {
-                check(RunnableRef::from_path(&path, is_flow)?)?;
-            }
-        }
+/// Refuses a `$flow:`/`$script:` URL resolver or `runnable_result` initial message whose path
+/// does not parse: `config_runnables` leaves those out, so the save's run-scope check never sees
+/// them.
+fn check_secondary_runnables_parse(config: &WebsocketConfigRequest) -> Result<()> {
+    for runnable in secondary_runnables(&config.url, config.initial_messages.as_deref()) {
+        runnable?;
     }
     Ok(())
+}
+
+fn secondary_runnables(
+    url: &str,
+    initial_messages: Option<&[serde_json::Value]>,
+) -> Vec<Result<RunnableRef>> {
+    let mut runnables: Vec<_> = RunnableRef::from_ws_url(url).into_iter().collect();
+    for msg in initial_messages.unwrap_or_default() {
+        if let Ok(InitialMessage::RunnableResult { path, is_flow, .. }) =
+            serde_json::from_value::<InitialMessage>(msg.clone())
+        {
+            runnables.push(RunnableRef::from_path(&path, is_flow));
+        }
+    }
+    runnables
 }
 
 #[async_trait]
@@ -82,6 +74,18 @@ impl TriggerCrud for WebsocketTrigger {
         "heartbeat",
     ];
     const IS_ALLOWED_ON_CLOUD: bool = false;
+
+    fn config_runnables(config: &serde_json::Value) -> Vec<RunnableRef> {
+        let url = config
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let messages = config.get("initial_messages").and_then(|v| v.as_array());
+        secondary_runnables(url, messages.map(Vec::as_slice))
+            .into_iter()
+            .flatten()
+            .collect()
+    }
 
     fn get_deployed_object(path: String, parent_path: Option<String>) -> DeployedObject {
         DeployedObject::WebsocketTrigger { path, parent_path }
@@ -140,7 +144,7 @@ impl TriggerCrud for WebsocketTrigger {
         w_id: &str,
         trigger: TriggerData<Self::TriggerConfigRequest>,
     ) -> Result<()> {
-        check_secondary_runnable_scopes(authed, &trigger.config)?;
+        check_secondary_runnables_parse(&trigger.config)?;
         let resolved_edited_by = trigger.base.resolve_edited_by(authed);
         let resolved_permissioned_as = trigger.base.resolve_permissioned_as(authed);
         let filters = trigger
@@ -220,7 +224,7 @@ impl TriggerCrud for WebsocketTrigger {
         path: &str,
         trigger: TriggerData<Self::TriggerConfigRequest>,
     ) -> Result<()> {
-        check_secondary_runnable_scopes(authed, &trigger.config)?;
+        check_secondary_runnables_parse(&trigger.config)?;
         let resolved_edited_by = trigger.base.resolve_edited_by(authed);
         let resolved_permissioned_as = trigger.base.resolve_permissioned_as(authed);
         let filters = trigger
@@ -307,6 +311,8 @@ impl TriggerCrud for WebsocketTrigger {
         let url = &config.url;
 
         let connect_url: Cow<str> = if url.starts_with("$") {
+            // The URL runnable runs as the caller, not as the trigger's owner.
+            windmill_common::workspaces::check_role_can_run(db, workspace_id, authed).await?;
             let Some(runnable) = RunnableRef::from_ws_url(url) else {
                 return Err(Error::BadConfig(format!(
                     "Invalid WebSocket runnable path: {}",
@@ -318,6 +324,7 @@ impl TriggerCrud for WebsocketTrigger {
                     &runnable?,
                     &db,
                     authed.clone(),
+                    ChosenBy::Caller,
                     config.url_runnable_args.as_ref().map(to_raw_value).as_ref(),
                     &workspace_id,
                 )

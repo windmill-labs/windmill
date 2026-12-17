@@ -488,7 +488,11 @@ pub struct TagAndConcurrencyKey {
     pub version: Option<i64>,
 }
 
-pub async fn get_tag_and_concurrency(job_id: &Uuid, db: &DB) -> Option<TagAndConcurrencyKey> {
+pub async fn get_tag_and_concurrency(
+    job_id: &Uuid,
+    w_id: &str,
+    db: &DB,
+) -> Option<TagAndConcurrencyKey> {
     let r = sqlx::query_as!(
         TagAndConcurrencyKey,
         "
@@ -498,12 +502,13 @@ pub async fn get_tag_and_concurrency(job_id: &Uuid, db: &DB) -> Option<TagAndCon
                 raw_flow->>'concurrency_time_window_s' as concurrency_time_window_s,
                 raw_flow->>'concurrency_limit' as concurrent_limit,
                 runnable_path, 
+                workspace_id,
                 runnable_id as version FROM v2_job
             WHERE id = $1
         )
         SELECT tag, j.concurrency_key, j.concurrency_time_window_s::int, j.concurrent_limit::int, j.version
             FROM flow, j
-            WHERE path = j.runnable_path
+            WHERE path = j.runnable_path AND flow.workspace_id = j.workspace_id
         ",
         job_id
     )
@@ -519,10 +524,10 @@ pub async fn get_tag_and_concurrency(job_id: &Uuid, db: &DB) -> Option<TagAndCon
         } else {
             let version = tag_and_concurrency_key.version.unwrap();
 
-            let r = cache::flow::fetch_version_lite(db, version).await;
+            let r = cache::flow::fetch_version_lite(db, w_id, version).await;
             let flow = match r {
                 Ok(data) => Ok(data),
-                Err(_) => cache::flow::fetch_version(db, version).await,
+                Err(_) => cache::flow::fetch_version(db, w_id, version).await,
             };
             let flow_value = flow.map(|f| f.value().clone()).ok();
 

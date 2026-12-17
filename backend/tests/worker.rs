@@ -166,6 +166,69 @@ async fn test_iteration_parallel(db: Pool<Postgres>) -> anyhow::Result<()> {
 
 #[cfg(feature = "deno_core")]
 #[sqlx::test(fixtures("base"))]
+async fn test_iteration_labels(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+
+    let server = ApiServer::start(db.clone()).await?;
+
+    let label_loop = |id: &str, parallel: bool, label: &str| {
+        json!({
+            "id": id,
+            "value": {
+                "type": "forloopflow",
+                "iterator": { "type": "javascript", "expr": "flow_input.items" },
+                "skip_failures": false,
+                "parallel": parallel,
+                "iteration_label": { "type": "javascript", "expr": label },
+                "modules": [
+                    { "id": format!("{id}_a"), "value": { "type": "identity" } },
+                    { "id": format!("{id}_b"), "value": { "type": "identity" } },
+                ],
+            },
+        })
+    };
+    let flow: FlowValue = serde_json::from_value(json!({
+        "modules": [
+            label_loop("seq", false, "flow_input.iter.value.name"),
+            label_loop("par", true, "`${flow_input.iter.index}:${flow_input.iter.value.name}`"),
+            label_loop("bad", false, "flow_input.iter.value.missing.name"),
+        ],
+    }))
+    .unwrap();
+
+    let job = RunJob::from(JobPayload::RawFlow { value: flow, path: None, restarted_from: None })
+        .arg(
+            "items",
+            json!([{ "name": "acme" }, { "name": null }, { "name": "globex" }]),
+        )
+        .run_until_complete(&db, false, server.addr.port())
+        .await;
+    assert!(job.success, "{:?}", job.json_result());
+
+    let labels = |id: &str| get_module(&job, id).and_then(|m| m.flow_jobs_labels());
+    assert_eq!(
+        labels("seq"),
+        Some(vec![
+            Some("acme".to_string()),
+            None,
+            Some("globex".to_string())
+        ])
+    );
+    assert_eq!(
+        labels("par"),
+        Some(vec![
+            Some("0:acme".to_string()),
+            Some("1:null".to_string()),
+            Some("2:globex".to_string())
+        ])
+    );
+    // A label that fails to evaluate leaves the iteration unlabelled and the loop running.
+    assert_eq!(labels("bad"), Some(vec![None, None, None]));
+    Ok(())
+}
+
+#[cfg(feature = "deno_core")]
+#[sqlx::test(fixtures("base"))]
 async fn test_bun_flow(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
 
@@ -221,6 +284,8 @@ async fn test_bun_flow(db: Pool<Postgres>) -> anyhow::Result<()> {
                         skip_failures: false,
                         parallel: false,
                         squash: None,
+                        iteration_label: None,
+                        failure_threshold: None,
                         parallelism: None,
                         modules: vec![FlowModule {
                             id: "c".to_string(),
@@ -356,6 +421,7 @@ async fn test_subflow_timeout_fails_the_calling_step(db: Pool<Postgres>) -> anyh
     // A subflow's own 1s holds when it runs as a step. Its expiry is a failed step to the caller,
     // which goes on, not a cancel of the caller, and the caller sees the timeout error whether or
     // not the subflow has a failure module.
+    // Version ids no other test uses: the flow cache is per process and keyed by version id.
     let deploy = |path: &'static str, version: i64, value: serde_json::Value| {
         let db = db.clone();
         async move {
@@ -387,12 +453,17 @@ async fn test_subflow_timeout_fails_the_calling_step(db: Pool<Postgres>) -> anyh
     ]);
     deploy(
         "f/system/handled",
-        1,
+        417001,
         json!({"timeout": 1, "modules": parked,
                "failure_module": {"id": "failure", "value": {"type": "identity"}}}),
     )
     .await?;
-    deploy("f/system/bare", 2, json!({"timeout": 1, "modules": parked})).await?;
+    deploy(
+        "f/system/bare",
+        417002,
+        json!({"timeout": 1, "modules": parked}),
+    )
+    .await?;
     let call = |id: &str, path: &str| {
         json!({"id": id, "continue_on_error": true,
                "value": {"type": "flow", "path": path, "input_transforms": {}}})
@@ -577,6 +648,8 @@ async fn test_bun_flow_same_worker(db: Pool<Postgres>) -> anyhow::Result<()> {
                         skip_failures: false,
                         parallel: false,
                         squash: None,
+                        iteration_label: None,
+                        failure_threshold: None,
                         parallelism: None,
                         modules: vec![
                             FlowModule {
@@ -1175,9 +1248,16 @@ fn main(world: String) -> Result<String, String> {
     Ok(())
 }
 
+/// The C# tests share the worker's C# cache as `DOTNET_CLI_HOME`, and .NET's first-run setup
+/// there is not safe to run twice at once: on a fresh machine one of two concurrent first
+/// builds can crash in it.
+#[cfg(feature = "csharp")]
+static CSHARP_FIRST_RUN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(feature = "csharp")]
 #[sqlx::test(fixtures("base"))]
 async fn test_csharp_job(db: Pool<Postgres>) -> anyhow::Result<()> {
+    let _first_run = CSHARP_FIRST_RUN.lock().await;
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
     let port = server.addr.port();
@@ -1219,6 +1299,65 @@ class Script
     .unwrap();
 
     assert_eq!(result, serde_json::json!("Hello Arakis - 3"));
+    Ok(())
+}
+
+#[cfg(feature = "csharp")]
+#[sqlx::test(fixtures("base"))]
+async fn test_csharp_job_omitted_args_take_declared_defaults(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    let _first_run = CSHARP_FIRST_RUN.lock().await;
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    let job = || {
+        RunJob::from(JobPayload::Code(RawCode {
+            hash: None,
+            content: r#"
+class Script
+{
+    const int Answer = 42;
+    // `params` is not in the parsed signature, so the wrapper never passes it.
+    public static string Main(string s = "World", int n = Answer, string @class = "c", params string[] rest)
+    {
+        return $"{s ?? "<null>"} {n} {@class} {rest.Length}";
+    }
+}
+"#
+            .to_owned(),
+            path: None,
+            lock: None,
+            language: ScriptLang::CSharp,
+            cache_ttl: None,
+            cache_ignore_s3_path: None,
+            dedicated_worker: None,
+            concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
+            )
+            .into(),
+            debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            modules: None,
+            tag: None,
+        }))
+    };
+
+    let omitted = job()
+        .run_until_complete(&db, false, port)
+        .await
+        .json_result()
+        .unwrap();
+    assert_eq!(omitted, json!("World 42 c 0"));
+
+    let explicit = job()
+        .arg("s", json!(null))
+        .arg("n", json!(1))
+        .arg("@class", json!("k"))
+        .run_until_complete(&db, false, port)
+        .await
+        .json_result()
+        .unwrap();
+    assert_eq!(explicit, json!("<null> 1 k 0"));
     Ok(())
 }
 
@@ -1807,6 +1946,59 @@ SELECT 'hello ' || $1::text AS result;
     .unwrap();
 
     assert_eq!(result, json!([{"result": "hello world"}]));
+    Ok(())
+}
+
+/// The typechecker runs a `-- prepare` block's `SET search_path` for real. Quoting that Windmill's
+/// statement splitters read differently from Postgres can hide a second command in it, which
+/// only the simple-query protocol would run.
+#[sqlx::test(fixtures("base"))]
+#[serial(pg_cache)]
+async fn test_postgresql_prepare_search_path_runs_one_command(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    windmill_worker::pg_executor::clear_pg_cache().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    sqlx::query("CREATE TABLE public.prepare_victim (x int)")
+        .execute(&db)
+        .await?;
+    let dbname = db.connect_options().get_database().unwrap().to_string();
+
+    let content = r#"-- prepare
+SET search_path TO E'\'', "a\"; DROP TABLE public.prepare_victim; --"'
+SELECT 1 AS one
+"#
+    .to_owned();
+
+    RunJob::from(JobPayload::Code(RawCode {
+        hash: None,
+        content,
+        path: None,
+        lock: None,
+        language: ScriptLang::Postgresql,
+        cache_ttl: None,
+        cache_ignore_s3_path: None,
+        dedicated_worker: None,
+        concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default()
+            .into(),
+        debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+        modules: None,
+        tag: None,
+    }))
+    .arg(
+        "database",
+        json!({"host": "localhost", "port": 5432, "dbname": dbname, "user": "postgres", "password": "changeme"}),
+    )
+    .run_until_complete(&db, false, port)
+    .await;
+
+    let survived: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.prepare_victim') IS NOT NULL")
+            .fetch_one(&db)
+            .await?;
+    assert!(survived, "a command hidden in SET search_path ran");
     Ok(())
 }
 
@@ -4592,7 +4784,7 @@ async fn run_flow_until_step_running_then_fail_unrecoverably(
                 "",
                 100,
                 "",
-                &Uuid::nil(),
+                &windmill_test_utils::queued_job_id(&db).await,
                 None,
                 None,
             )
@@ -4783,6 +4975,61 @@ async fn test_unrecoverable_failure_on_continue_on_error_runs_failure_module(
     assert!(
         result.get("ran_b").is_none(),
         "the step after a continue_on_error step must NOT run on an unrecoverable failure, got: {result}"
+    );
+    Ok(())
+}
+
+/// A failure the flow goes past because of `continue_on_error` is recorded on the root flow's
+/// status, including one inside a loop iteration's subflow.
+#[cfg(feature = "deno_core")]
+#[sqlx::test(fixtures("base"))]
+async fn test_continue_on_error_recorded_on_root(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    let failing = |id: &str| {
+        json!({"id": id, "continue_on_error": true, "value": {
+            "type": "rawscript", "language": "bun", "input_transforms": {},
+            "content": "export function main() { throw new Error('boom'); }",
+        }})
+    };
+    let flow: FlowValue = serde_json::from_value(json!({
+        "modules": [
+            failing("a"),
+            {"id": "loop", "value": {
+                "type": "forloopflow", "parallel": true, "skip_failures": false,
+                "iterator": {"type": "static", "value": [1, 2]},
+                "modules": [failing("b"), {"id": "c", "value": {"type": "identity"}}],
+            }},
+        ],
+    }))
+    .unwrap();
+
+    let job = RunJob::from(JobPayload::RawFlow { value: flow, path: None, restarted_from: None })
+        .run_until_complete(&db, false, port)
+        .await;
+    server.close().await.unwrap();
+
+    assert!(job.success, "{:?}", job.json_result());
+    let mut recorded: Vec<(String, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT e->>'id', (e->>'job')::uuid, j.parent_job
+         FROM v2_job_completed c, JSONB_ARRAY_ELEMENTS(c.flow_status->'continued_on_error') e
+         JOIN v2_job j ON j.id = (e->>'job')::uuid
+         WHERE c.id = $1",
+    )
+    .bind(job.id)
+    .fetch_all(&db)
+    .await?;
+    recorded.sort();
+    let ids: Vec<&str> = recorded.iter().map(|(id, ..)| id.as_str()).collect();
+    assert_eq!(ids, vec!["a", "b", "b"]);
+    assert_eq!(recorded[0].2, Some(job.id));
+    assert_ne!(recorded[1].1, recorded[2].1);
+    assert_ne!(
+        recorded[1].2,
+        Some(job.id),
+        "b runs in an iteration's subflow"
     );
     Ok(())
 }
@@ -5229,6 +5476,155 @@ async fn test_failure_module_recover_inside_loop(db: Pool<Postgres>) -> anyhow::
     Ok(())
 }
 
+/// A loop skipping failures fails once `failure_threshold` iterations have failed: a sequential
+/// loop runs no further iteration, a parallel one cancels the iterations not started yet. An error
+/// handler recovering the failed iterations does not lift the threshold.
+#[cfg(feature = "deno_core")]
+#[sqlx::test(fixtures("base"))]
+async fn test_loop_failure_threshold(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    let run = |parallel: bool, recovering_handler: bool| {
+        // Recovered, every iteration ends as a success job, so the loop fails on the threshold
+        // alone only if it is reached on the last iteration.
+        let items = if recovering_handler {
+            json!([1, 2])
+        } else {
+            json!([1, 2, 3, 4, 5])
+        };
+        let mut flow = json!({
+            "modules": [{
+                "id": "loop",
+                "value": {
+                    "type": "forloopflow",
+                    "iterator": { "type": "static", "value": items },
+                    "skip_failures": true,
+                    "failure_threshold": 2,
+                    "parallel": parallel,
+                    "parallelism": { "type": "static", "value": 1 },
+                    "modules": [{
+                        "id": "a",
+                        "value": {
+                            "input_transforms": {},
+                            "type": "rawscript",
+                            "language": "bun",
+                            "content": "export function main() { throw new Error('boom'); }",
+                        },
+                    }],
+                },
+            }, {
+                "id": "b",
+                "value": {
+                    "input_transforms": {},
+                    "type": "rawscript",
+                    "language": "bun",
+                    "content": "export function main() { return { ran_b: true } }",
+                },
+            }],
+        });
+        if recovering_handler {
+            flow["failure_module"] = json!({
+                "value": {
+                    "input_transforms": { "error": { "type": "javascript", "expr": "error" } },
+                    "type": "rawscript",
+                    "language": "bun",
+                    "content": "export function main(error: any) { \
+                        return { handled: error.name, recover: error.name !== 'FailureThresholdReached' } }",
+                },
+            });
+        }
+        let flow: FlowValue = serde_json::from_value(flow).unwrap();
+        RunJob::from(JobPayload::RawFlow { value: flow, path: None, restarted_from: None })
+            .run_until_complete(&db, false, port)
+    };
+    let iteration_statuses = |flow: Uuid| {
+        sqlx::query_scalar::<_, String>(
+            "SELECT c.status::text FROM v2_job_completed c JOIN v2_job j USING (id)
+             WHERE j.parent_job = $1 ORDER BY c.status::text",
+        )
+        .bind(flow)
+        .fetch_all(&db)
+    };
+
+    let sequential = run(false, false).await;
+    let sequential_iterations = iteration_statuses(sequential.id).await?;
+    let parallel = run(true, false).await;
+    let parallel_iterations = iteration_statuses(parallel.id).await?;
+    let recovered = run(true, true).await;
+    let recovered_iterations = iteration_statuses(recovered.id).await?;
+    // A while loop with no stop condition ends only on its threshold, here an expression.
+    let while_flow: FlowValue = serde_json::from_value(json!({
+        "modules": [{
+            "id": "loop",
+            "value": {
+                "type": "whileloopflow",
+                "skip_failures": true,
+                "failure_threshold": { "type": "javascript", "expr": "1 + 2" },
+                "modules": [{
+                    "id": "a",
+                    "value": {
+                        "input_transforms": {},
+                        "type": "rawscript",
+                        "language": "bun",
+                        "content": "export function main() { throw new Error('boom'); }",
+                    },
+                }],
+            },
+        }],
+    }))
+    .unwrap();
+    let while_loop =
+        RunJob::from(JobPayload::RawFlow { value: while_flow, path: None, restarted_from: None })
+            .run_until_complete(&db, false, port)
+            .await;
+    let while_iterations = iteration_statuses(while_loop.id).await?;
+    // A percentage of an empty list is 0, which an empty loop never evaluates.
+    let empty_flow: FlowValue = serde_json::from_value(json!({
+        "modules": [{
+            "id": "loop",
+            "value": {
+                "type": "forloopflow",
+                "iterator": { "type": "static", "value": [] },
+                "skip_failures": true,
+                "failure_threshold": { "type": "javascript", "expr": "Math.ceil([].length * 0.1)" },
+                "modules": [],
+            },
+        }],
+    }))
+    .unwrap();
+    let empty_loop =
+        RunJob::from(JobPayload::RawFlow { value: empty_flow, path: None, restarted_from: None })
+            .run_until_complete(&db, false, port)
+            .await;
+    server.close().await.unwrap();
+    assert!(empty_loop.success, "{:?}", empty_loop.json_result());
+
+    for job in [&sequential, &parallel, &while_loop] {
+        assert!(!job.success, "reaching the threshold must fail the flow");
+        assert_eq!(
+            job.json_result().unwrap()["error"]["name"],
+            "FailureThresholdReached"
+        );
+    }
+    assert_eq!(sequential_iterations, ["failure", "failure"]);
+    assert_eq!(while_iterations, ["failure", "failure", "failure"]);
+    assert_eq!(
+        parallel_iterations,
+        ["canceled", "canceled", "canceled", "failure", "failure"]
+    );
+    // Both iterations and the handler of the threshold error.
+    assert_eq!(recovered_iterations, ["success", "success", "success"]);
+    assert!(!recovered.success, "recovered iterations still count");
+    assert_eq!(
+        recovered.json_result().unwrap()["handled"],
+        "FailureThresholdReached",
+        "the handler must see the threshold error and the step after the loop must not run"
+    );
+    Ok(())
+}
+
 #[cfg(feature = "python")]
 #[sqlx::test(fixtures("base"))]
 async fn test_flow_lock_all(db: Pool<Postgres>) -> anyhow::Result<()> {
@@ -5395,11 +5791,34 @@ async fn test_flow_lock_all(db: Pool<Postgres>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Lets flow steps use `tags` while it lives: a step follows the workspace's custom tags, even in
+/// a superadmin's flow. Its tests are `#[serial]` with the others that set custom tags.
+struct AllowedStepTags;
+
+impl AllowedStepTags {
+    fn new(tags: &[&str]) -> Self {
+        windmill_common::worker::CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(
+            windmill_common::worker::CustomTags::from(tags.iter().map(|t| t.to_string()).collect()),
+        ));
+        Self
+    }
+}
+
+impl Drop for AllowedStepTags {
+    fn drop(&mut self) {
+        windmill_common::worker::CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(
+            windmill_common::worker::CustomTags::default(),
+        ));
+    }
+}
+
 /// A deployed flow runs a multi-step loop body as the flow node its deploy stored, which
 /// carries its own copy of the flow's `preserve_step_tags`. A preview never loads that node.
 #[sqlx::test(fixtures("base"))]
+#[serial]
 async fn test_saved_flow_preserves_nested_step_tags(db: Pool<Postgres>) -> anyhow::Result<()> {
     use futures::StreamExt;
+    let _tags = AllowedStepTags::new(&["bun", "python3"]);
 
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
@@ -5494,10 +5913,12 @@ async fn test_saved_flow_preserves_nested_step_tags(db: Pool<Postgres>) -> anyho
 /// `preserve_step_tags` even though the subflow's own setting is off. A subflow that declares
 /// the same tag itself keeps its own setting.
 #[sqlx::test(fixtures("base"))]
+#[serial]
 async fn test_subflow_steps_follow_caller_preserve_step_tags(
     db: Pool<Postgres>,
 ) -> anyhow::Result<()> {
     use futures::StreamExt;
+    let _tags = AllowedStepTags::new(&["bun", "python3"]);
 
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
@@ -5611,6 +6032,113 @@ async fn test_subflow_steps_follow_caller_preserve_step_tags(
         .map(|(step, tag)| (step.to_owned(), tag.to_owned()))
         .to_vec()
     );
+    Ok(())
+}
+
+/// A subflow step's `tag_override` is the subflow's tag, which its untagged steps inherit; a
+/// dynamic one left `null` falls back to the subflow's default.
+#[sqlx::test(fixtures("base"))]
+#[serial]
+async fn test_subflow_step_tag_override(db: Pool<Postgres>) -> anyhow::Result<()> {
+    use futures::StreamExt;
+    let _tags = AllowedStepTags::new(&["bun", "python3"]);
+
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let client = reqwest::Client::new();
+    let subflow = json!({
+        "path": "g/all/overridden_subflow", "summary": "", "description": "",
+        "schema": { "type": "object", "properties": {}, "required": [] },
+        "value": {
+            "modules": [{
+                "id": "inner",
+                "value": {
+                    "type": "rawscript", "language": "bun", "lock": "",
+                    "content": "export function main() { return 1; }",
+                    "input_transforms": {}
+                }
+            }]
+        }
+    });
+    let caller = json!({
+        "path": "g/all/overriding_caller", "summary": "", "description": "",
+        "schema": { "type": "object", "properties": {}, "required": [] },
+        "value": {
+            "modules": [{
+                "id": "sub",
+                "value": {
+                    "type": "flow", "path": "g/all/overridden_subflow", "input_transforms": {},
+                    "tag_override": "$flow_expr[flow_input.wt]"
+                }
+            }]
+        }
+    });
+    // The flow cache is process-wide and keyed by version and node ids, which every test database
+    // numbers from the same start: move ours out of the way of flows deployed by concurrent tests.
+    for table in ["flow_version", "flow_node"] {
+        sqlx::query(&format!(
+            "SELECT setval(pg_get_serial_sequence('{table}', 'id'), 7317000)"
+        ))
+        .execute(&db)
+        .await?;
+    }
+    let mut completed = listen_for_completed_jobs(&db).await;
+    for flow in [subflow, caller] {
+        client
+            .post(format!(
+                "http://localhost:{port}/api/w/test-workspace/flows/create"
+            ))
+            .bearer_auth("SECRET_TOKEN")
+            .json(&flow)
+            .send()
+            .await?
+            .error_for_status()?;
+        let deployment = in_test_worker(&db, completed.next(), port).await.unwrap();
+        let deployed = completed_job(deployment, &db).await;
+        assert!(deployed.success, "{:?}", deployed.result);
+    }
+
+    for (wt, sub_tag, inner_tag) in [
+        (json!("python3"), "python3", "python3"),
+        (json!(null), "flow", "bun"),
+    ] {
+        let job_id = client
+            .post(format!(
+                "http://localhost:{port}/api/w/test-workspace/jobs/run/f/g/all/overriding_caller"
+            ))
+            .bearer_auth("SECRET_TOKEN")
+            .json(&json!({ "wt": wt }))
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?
+            .parse::<Uuid>()?;
+        in_test_worker(&db, completed.by_ref().find(&job_id), port).await;
+        let job = completed_job(job_id, &db).await;
+        assert!(job.success, "{:?}", job.result);
+        let tags = sqlx::query_as::<_, (String, String)>(
+            "WITH RECURSIVE descendants AS (
+                SELECT id FROM v2_job WHERE id = $1
+                UNION ALL
+                SELECT child.id FROM v2_job child JOIN descendants ON child.parent_job = descendants.id
+            )
+            SELECT flow_step_id, tag FROM v2_job
+            WHERE id IN (SELECT id FROM descendants) AND flow_step_id <> ''
+            ORDER BY flow_step_id",
+        )
+        .bind(job_id)
+        .fetch_all(&db)
+        .await?;
+        assert_eq!(
+            tags,
+            [("inner", inner_tag), ("sub", sub_tag)]
+                .map(|(step, tag)| (step.to_owned(), tag.to_owned()))
+                .to_vec(),
+            "wt = {wt}"
+        );
+    }
     Ok(())
 }
 
@@ -6205,7 +6733,7 @@ async fn test_result_format(db: Pool<Postgres>) -> anyhow::Result<()> {
         "",
         100,
         "",
-        &Uuid::nil(),
+        &windmill_test_utils::queued_job_id(&db).await,
         None,
         None,
     )
@@ -6520,6 +7048,24 @@ async fn test_flow_substep_tag_availability_check(db: Pool<Postgres>) -> anyhow:
         error_message
     );
 
+    // A superadmin run identity, even one that is a member, does not lift a step's tag: a
+    // workspace admin can set it, and add the superadmin as a member.
+    let result =
+        RunJob::from(JobPayload::RawFlow { value: flow.clone(), path: None, restarted_from: None })
+            .as_user("test-user", "test@windmill.dev")
+            .run_until_complete(&db, false, server.addr.port())
+            .await;
+    assert!(
+        !result.success,
+        "a superadmin run identity must not lift the step's tag"
+    );
+    let error_result = result.json_result().unwrap();
+    let error_message = error_result["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        error_message.contains("Only a superadmin running a job directly"),
+        "the refusal should say why: {error_message}"
+    );
+
     // Clean up: reset custom tags
     CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(CustomTags::default()));
 
@@ -6728,6 +7274,62 @@ async fn test_fork_marker_tag_admission_through_lineage(db: Pool<Postgres>) -> a
         !allowed(&db, fork, "bare").await,
         "an unmarked tag must not reach a fork of the workspace it names"
     );
+
+    CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(CustomTags::default()));
+
+    Ok(())
+}
+
+/// A tag stored with a runnable is refused only where a custom tag restricted to other workspaces
+/// covers it: any other tag passes, listed or not, as it does on an instance restricting none.
+#[sqlx::test(fixtures("base"))]
+#[serial]
+async fn test_stored_tag_judged_only_against_workspace_restrictions(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    use windmill_common::worker::{CustomTags, CUSTOM_TAGS_PER_WORKSPACE};
+
+    initialize_tracing().await;
+
+    async fn check(
+        db: &Pool<Postgres>,
+        w_id: &str,
+        tag: &str,
+        super_admin: bool,
+    ) -> Result<(), String> {
+        let no_args = std::collections::HashMap::new();
+        let args = windmill_queue::PushArgs::from(&no_args);
+        windmill_queue::check_tag_reserved_for_push(db, w_id, Some(tag), &args, super_admin)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(CustomTags::from(vec![
+        "shared".to_string()
+    ])));
+    assert!(check(&db, "test-workspace", "not-listed", false)
+        .await
+        .is_ok());
+
+    CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(CustomTags::from(vec![
+        "shared".to_string(),
+        "gpu(other-workspace)".to_string(),
+    ])));
+    let refused = check(&db, "test-workspace", "gpu", false)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("restricts it to other workspaces"),
+        "unexpected refusal: {refused}"
+    );
+    assert!(check(&db, "other-workspace", "gpu", false).await.is_ok());
+    assert!(check(&db, "test-workspace", "gpu", true).await.is_ok());
+    for tag in ["shared", "not-listed", "deno"] {
+        assert!(
+            check(&db, "test-workspace", tag, false).await.is_ok(),
+            "{tag} is covered by no workspace restriction"
+        );
+    }
 
     CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(CustomTags::default()));
 

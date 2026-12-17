@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH RECURSIVE up AS (\n            SELECT $1::uuid AS id, (SELECT parent_job FROM v2_job WHERE id = $1) AS parent_job\n            UNION\n            SELECT j.id, j.parent_job FROM v2_job j JOIN up ON j.id = up.parent_job\n        )\n        SELECT EXISTS(SELECT 1 FROM v2_job_queue q JOIN up ON q.id = up.id)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "14dbd8ec774b77682dd4e872a28b64065b4c5a942618acf755be3a7bf121342a"
+}

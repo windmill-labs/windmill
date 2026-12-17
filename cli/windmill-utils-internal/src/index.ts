@@ -1,5 +1,5 @@
 /**
- * @fileoverview Main entry point for windmill-utils-internal package
+ * @fileoverview Main entry point for the @windmill-labs/utils-internal package
  * 
  * This module provides utilities for handling Windmill flows, scripts, and schemas:
  * - Inline script extraction and replacement

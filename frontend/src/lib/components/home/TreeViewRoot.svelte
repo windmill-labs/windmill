@@ -34,7 +34,7 @@
 		// when it doesn't apply, in which case every owner is injected as before.
 		ownerCounts?: Record<string, number>
 		// The viewer's own username: their personal space is a fixture of the tree and
-		// stays even when empty, so they have somewhere to create into.
+		// stays even when empty, so they have somewhere to create into, unless `hideEmptySelf`.
 		selfUsername?: string
 		ownerLoad?: Record<
 			string,
@@ -55,6 +55,10 @@
 		openMemory?: Pick<TreeOpenMemory, 'isOpen' | 'setOpen'>
 		// See TreeView's `onManageFolder`.
 		onManageFolder?: (folderName: string) => void
+		// See TreeView's `onPublishFolder`.
+		onPublishFolder?: (folderName: string) => void
+		// See TreeView's `onDeleteFolder`.
+		onDeleteFolder?: (folderName: string) => void
 		// See TreeView's `ownerLead`.
 		ownerLead?: Snippet<[string]>
 		// See TreeView's `ownerDetail`.
@@ -64,6 +68,8 @@
 		keepEmptyFolders?: boolean
 		// Folders injected even when empty and `keepEmptyFolders` is off.
 		keptFolders?: string[]
+		// Drop `selfUsername`'s space too when it holds nothing, instead of keeping it as "0 items".
+		hideEmptySelf?: boolean
 	}
 
 	let {
@@ -89,10 +95,13 @@
 		leaf,
 		openMemory,
 		onManageFolder,
+		onPublishFolder,
+		onDeleteFolder,
 		ownerLead,
 		ownerDetail,
 		keepEmptyFolders = false,
-		keptFolders
+		keptFolders,
+		hideEmptySelf = false
 	}: Props = $props()
 
 	const unruled = inUnruledList()
@@ -121,6 +130,7 @@
 		selfUsername
 		keepEmptyFolders
 		keptFolders
+		hideEmptySelf
 		untrack(() => {
 			// While searching, `items` is already relevance-ranked and the sort
 			// selector is disabled, so keep that order: a no-op leaf comparator
@@ -170,8 +180,9 @@
 				for (const username of allUsers) {
 					if (presentUsers.has(username)) continue
 					// Your own space is exempt from the drop: it's where you create, so it
-					// stays visible (as "0 items") when empty rather than disappearing.
-					if (username !== selfUsername && isEmptyOwner(`u/${username}`)) continue
+					// stays visible (as "0 items") when empty rather than disappearing, unless `hideEmptySelf`.
+					if ((hideEmptySelf || username !== selfUsername) && isEmptyOwner(`u/${username}`))
+						continue
 					presentUsers.add(username)
 					missingUsers.push({ username, items: [] })
 				}
@@ -301,16 +312,16 @@
 		{leaf}
 		{openMemory}
 		{onManageFolder}
+		{onPublishFolder}
+		{onDeleteFolder}
 		{ownerLead}
 		{ownerDetail}
 	/>
 {/snippet}
 
 {#if groupedItems === 'loading'}
-	<div class="flex flex-row items-center justify-center">
-		<div class="animate-spin rounded-full h-8 w-8 border-b-2 border-gray-900 dark:border-gray-100"
-		></div>
-	</div>
+	<!-- Empty on purpose: callers mount the tree once their items are loaded, so this lasts
+	     only until the first grouping, and a spinner here would flash for one frame. -->
 {:else if groupedItems.length === 0}
 	<div class="flex flex-row items-center justify-center">
 		<div class="text-xs font-normal text-hint">No items</div>

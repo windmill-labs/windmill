@@ -4,6 +4,7 @@
 	import { Button, Alert } from '$lib/components/common'
 	import Skeleton from '$lib/components/common/skeleton/Skeleton.svelte'
 	import SettingsPageHeader from '$lib/components/settings/SettingsPageHeader.svelte'
+	import { sectionHeaderProps } from './workspaceSettings'
 	import { Check, ExternalLink, KeyRound, Pencil, Trash2 } from 'lucide-svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import type { Item } from '$lib/utils'
@@ -19,7 +20,7 @@
 	import ConfirmationModal from '../common/confirmationModal/ConfirmationModal.svelte'
 	import { createAsyncConfirmationModal } from '../common/confirmationModal/asyncConfirmationModal.svelte'
 	import NativeConnectionPicker from '$lib/components/triggers/native/NativeConnectionPicker.svelte'
-	import { nativeOAuthRedirectUri } from '$lib/components/triggers/native/utils'
+	import { workspaceAppRedirectUri } from '$lib/components/triggers/native/utils'
 
 	interface WorkspaceIntegration {
 		service_name: string
@@ -28,6 +29,7 @@
 			client_secret: string
 			base_url: string
 			instance_shared?: boolean
+			redirect_uri?: string
 		} | null
 	}
 
@@ -141,7 +143,7 @@
 		const confirmed = await confirmationModal.ask({
 			title: `Remove the ${displayName} configuration?`,
 			confirmationText: 'Remove',
-			children: `This deletes the workspace's ${displayName} OAuth app, every ${displayName} account connected through it and all ${displayName} triggers, which stop receiving events. This action cannot be undone.`
+			children: `This deletes the workspace's ${displayName} OAuth app and all ${displayName} triggers, which stop receiving events. Resources connected through the app stay, but their tokens stop refreshing until they are reconnected. This action cannot be undone.`
 		})
 		if (!confirmed) return
 
@@ -303,11 +305,7 @@
 </script>
 
 <div class="flex flex-col">
-	<SettingsPageHeader
-		title="Native triggers"
-		description="Configure the OAuth app of each service. Members connect their own account when creating a trigger, or use the shared account, and each trigger acts as the account it was created with."
-		link="https://www.windmill.dev/docs/core_concepts/native_triggers"
-	/>
+	<SettingsPageHeader {...sectionHeaderProps('native_triggers')} />
 
 	{#if loading}
 		<div class="space-y-4">
@@ -416,7 +414,10 @@
 					<OAuthClientConfig
 						bind:open={configOpen[serviceName]}
 						{serviceName}
-						redirectUri={nativeOAuthRedirectUri(serviceName as NativeServiceName)}
+						redirectUri={workspaceAppRedirectUri(
+							serviceName as NativeServiceName,
+							workspaceApp ? integration?.oauth_data : null
+						)}
 						serviceDisplayName={config.displayName}
 						existingConfig={workspaceApp ? integration?.oauth_data : null}
 						requiresBaseUrl={config.requiresBaseUrl !== false}

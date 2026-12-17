@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { isMac } from '$lib/utils'
 	import { isNewTabClick } from '$lib/navigation'
 	import { onDestroy, onMount, untrack } from 'svelte'
 	import { twMerge } from 'tailwind-merge'
@@ -32,6 +31,8 @@
 		/** Renders the item as a link, so ctrl/cmd-, middle- and right-click open it in a new tab. */
 		href?: string
 		icon?: any
+		/** Drawn in place of `icon`, for an icon that needs more than a size. */
+		iconSnippet?: import('svelte').Snippet
 		shortcutKey?: string | undefined
 		containerClass?: string | undefined
 		mouseMoved?: boolean
@@ -49,6 +50,7 @@
 		label = '',
 		href = undefined,
 		icon = undefined,
+		iconSnippet,
 		shortcutKey = undefined,
 		containerClass = undefined,
 		mouseMoved = $bindable(false),
@@ -61,12 +63,7 @@
 	}: Props = $props()
 
 	if (untrack(() => small)) {
-		kbdClass = twMerge(
-			kbdClass,
-			'!text-[10px]  px-1',
-			false && isMac() ? '!text-lg ' : 'text-xs',
-			'leading-none'
-		)
+		kbdClass = twMerge(kbdClass, '!text-[10px]  px-1', 'text-xs', 'leading-none')
 	} else {
 		kbdClass += ' !text-xs px-1.5'
 	}
@@ -107,7 +104,9 @@
 	{:else}
 		<div class="flex flex-row gap-2 items-center px-2 py-1.5 rounded-md pr-6 text-sm">
 			<div class="w-4">
-				{#if icon}
+				{#if iconSnippet}
+					{@render iconSnippet()}
+				{:else if icon}
 					{@const SvelteComponent = icon}
 					<SvelteComponent size={16} />
 				{:else if shortcutKey != undefined}

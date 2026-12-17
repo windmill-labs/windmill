@@ -39,12 +39,12 @@ export interface RunEvalParams<THelpers, TOutput> {
   /** API key for the provider */
   apiKey: string;
   /** Function to get the current output state. May be async — global mode reads
-   * DB-backed drafts back through the (mocked) backend to build its output. */
+   * DB-backed drafts back through the backend to build its output. */
   getOutput: () => TOutput | Promise<TOutput>;
   /** Model and Windmill backend configuration */
   options: EvalRunnerOptions;
   /** Drives the production plan-mode gate in processToolCall. Absent leaves it inert,
-   * which is what every mode but an opted-in global case wants. */
+   * which every case but a plan-mode one wants. */
   isPlanModeActive?: () => boolean;
   /** Which of `tools` the model is offered on this request. Absent offers all of them. */
   isToolAvailable?: (name: string) => boolean;
@@ -52,6 +52,8 @@ export interface RunEvalParams<THelpers, TOutput> {
    * tool changes what the prompt should say — plan mode's instructions have to come back
    * out once the plan is approved. Falls back to the fixed `systemMessage`. */
   getSystemMessage?: () => ChatCompletionSystemMessageParam;
+  /** Stands in for the secret card. Absent, `request_secret` reports that it cannot show one. */
+  requestSecret?: ToolCallbacks["requestSecret"];
   onAssistantMessageStart?: () => void;
   onAssistantToken?: (token: string) => void;
   onAssistantMessageEnd?: () => void;
@@ -80,13 +82,14 @@ export async function runEval<THelpers, TOutput>(
     isPlanModeActive,
     isToolAvailable,
     getSystemMessage,
+    requestSecret,
   } = params;
   let shouldEmitMessageStart = true;
 
   const model = options.model ?? "gpt-4o";
   const maxIterations = options.maxIterations ?? 20;
   const pendingAnswers = options.userAnswers && [...options.userAnswers];
-  const workspace = options.workspace ?? "test-workspace";
+  const workspace = options.workspace;
   const provider = toFrontendEvalProvider(options.provider);
 
   const modelProvider = resolveEvalModelProvider(model, provider);
@@ -145,6 +148,7 @@ export async function runEval<THelpers, TOutput>(
         return answer === undefined ? undefined : [answer];
       },
     }),
+    ...(requestSecret && { requestSecret }),
     onNewToken: (token: string) => {
       if (shouldEmitMessageStart) {
         onAssistantMessageStart?.();
@@ -244,29 +248,23 @@ export async function runEval<THelpers, TOutput>(
 
   const backendSettings = options.backend;
   const backendClient = new WindmillBackendClient(backendSettings);
-  return await backendClient.withWorkspace(
-    options.caseId ?? "eval",
-    options.attempt ?? 1,
-    async (proxyWorkspaceId) => {
-      const resourcePath = buildProxyResourcePath(modelProvider.provider);
-      await backendClient.upsertResource({
-        workspaceId: proxyWorkspaceId,
-        path: resourcePath,
-        resourceType: modelProvider.provider,
-        value: { api_key: apiKey },
-      });
-      const token = await backendClient.getToken();
-      const clients = createEvalClients({
-        provider: modelProvider.provider,
-        proxy: {
-          baseURL: `${backendSettings.baseUrl}/api/w/${encodeURIComponent(proxyWorkspaceId)}/ai/proxy`,
-          bearerToken: token,
-          resourcePath,
-        },
-      }) as unknown as ChatClients;
-      return await executeChatLoop(clients);
+  const resourcePath = buildProxyResourcePath(modelProvider.provider);
+  await backendClient.upsertResource({
+    workspaceId: workspace,
+    path: resourcePath,
+    resourceType: modelProvider.provider,
+    value: { api_key: apiKey },
+  });
+  const token = await backendClient.getToken();
+  const clients = createEvalClients({
+    provider: modelProvider.provider,
+    proxy: {
+      baseURL: `${backendSettings.baseUrl}/api/w/${encodeURIComponent(workspace)}/ai/proxy`,
+      bearerToken: token,
+      resourcePath,
     },
-  );
+  }) as unknown as ChatClients;
+  return await executeChatLoop(clients);
 }
 
 function toFrontendEvalProvider(

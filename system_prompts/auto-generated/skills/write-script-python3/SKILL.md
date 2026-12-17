@@ -56,6 +56,7 @@ Use `wmill resource-type list --schema` to discover available resource types.
 - When no resource type exists for a service, still take its connection as one resource-typed parameter, of a custom type holding the connection fields (base URL, account identifiers, credentials), its secret in a variable the resource references. A custom type is named `c_<name>`, which keeps it apart from a hub type synced later: the parameter takes `RT.C<Name>` in TypeScript, a `c_<name>` TypedDict in Python. A plain string parameter or a variable read inside the code only when the user asks for it: the resource keeps a connection's fields together, lets whoever runs the script pick an existing connection, and keeps the secret out of the arguments a run records. If the instance is reported as not having synced the Windmill Hub's resource types, mention that a superadmin can sync them, since the hub has types for most services. Otherwise, or when the user prefers it to syncing, propose the resource type and ask before creating it
 - A Windmill Hub script takes a resource type the hub publishes, so on an instance that has not synced the hub's types that type is missing: say so, and that a superadmin can sync them, before asking for a resource of it. Hub scripts often declare the type inline (`type Stripe = { token: string }`), which is still the `stripe` resource type; in code you write, name it the way the language section shows (`RT.Stripe` in TypeScript) rather than copying the inline declaration
 - Before relying on a resource type, a hub script's included, run `wmill resource-type list`: it shows whether the workspace has the type, and warns when the instance has not synced the hub's types
+- A TypeScript or Python script that calls a language model can reach it through the workspace AI settings instead of an AI resource parameter: the Windmill client's AI settings connection, given to the provider's own library (`openai`, or `anthropic` for Anthropic). It needs no resource and no key, and the workspace's output limits apply. The model must be one enabled there for that provider, Google AI (Gemini) and AWS Bedrock are not served, a script whose `job_token_scopes` restrict its token must include `ai:write`, and it is refused while the AI settings turn workspace models off for flows, agents and scripts. The language section shows the call
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it `main` (`Main` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no `main`: their language section shows how they take arguments
 - Where the language has a Windmill client (`wmill`), use it to interact with the platform
@@ -171,6 +172,21 @@ def preprocessor(event: Event):
     }
 ```
 
+## Language models
+
+To call a model through the workspace AI settings (see the general principles above), give the provider's own library the AI settings connection:
+
+```python
+import wmill
+from openai import OpenAI
+from anthropic import Anthropic
+
+openai_client = OpenAI(**wmill.get_ai_settings_connection("openai"))
+anthropic_client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
+```
+
+`anthropic` gives arguments for `anthropic.Anthropic`; every other provider (`azure_openai`, `mistral`, `groq`, `openrouter`, `customai`, …) gives arguments for `openai.OpenAI`. For a Claude model on `azure_foundry`, pass `"anthropic"` as the second argument and use `anthropic.Anthropic`. The model is one the workspace enables.
+
 ## S3 Object Operations
 
 Windmill provides built-in support for S3-compatible storage operations.
@@ -244,11 +260,14 @@ def get_client() -> httpx.Client
 # Args:
 #     endpoint: API endpoint path
 #     raise_for_status: Whether to raise an exception on HTTP errors
+#     retry_transient: Retry on 429 and 502-504 with exponential backoff, honoring
+#         Retry-After. Pass False for an endpoint with a side effect.
+#     retry_budget: Most seconds to spend sleeping between retries (at most 15)
 #     **kwargs: Additional arguments passed to httpx.get
 # 
 # Returns:
 #     HTTP response object
-def get(endpoint, raise_for_status = True, **kwargs) -> httpx.Response
+def get(endpoint, raise_for_status = True, *, retry_transient: bool = True, retry_budget: float | None = None, **kwargs) -> httpx.Response
 
 # Make an HTTP POST request to the Windmill API.
 # 
@@ -282,6 +301,16 @@ def run_script_by_hash_async(hash_: str, args: dict = None, scheduled_in_secs: i
 
 # Create a flow job and return its job id.
 def run_flow_async(path: str, args: dict = None, scheduled_in_secs: int = None, do_not_track_in_parent: bool = True, tag: str = None) -> str
+
+# Start the deployed flow at ``path`` with some steps overridden and return its job id.
+# 
+# See ``test_flow`` for ``steps``.
+def test_flow_async(path: str, args: dict = None, steps: dict = None) -> str
+
+# Run the deployed flow at ``path`` with some steps overridden and return its result.
+# 
+# See the module-level ``test_flow``.
+def test_flow(path: str, args: dict = None, steps: dict = None, timeout: dt.timedelta | int | float | None = None, verbose: bool = False, assert_result_is_not_none: bool = False) -> Any
 
 # Run script by path synchronously and return its result.
 def run_script_by_path(path: str, args: dict = None, timeout: dt.timedelta | int | float | None = None, verbose: bool = False, cleanup: bool = True, assert_result_is_not_none: bool = False, tag: str = None) -> Any
@@ -352,6 +381,18 @@ def get_root_job_id(job_id: str | None = None) -> dict
 # Returns:
 #     JWT token string
 def get_id_token(audience: str, expires_in: int | None = None) -> str
+
+# Keyword arguments for a provider's own client library that send its calls through
+# the models enabled in the workspace AI settings, with their limits, instead of an AI
+# resource. ``anthropic`` gives arguments for ``anthropic.Anthropic``, every other
+# provider for ``openai.OpenAI``; ``library`` overrides that, for Claude models on
+# ``azure_foundry``. Google AI and AWS Bedrock are not served.
+# 
+# Example:
+#     >>> client = OpenAI(**wmill.get_ai_settings_connection("openai"))
+#     >>> client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
+#     >>> client = Anthropic(**wmill.get_ai_settings_connection("azure_foundry", "anthropic"))
+def get_ai_settings_connection(provider: AiSettingsProvider, library: Optional[Literal['openai', 'anthropic']] = None) -> dict
 
 # Get the status of a job.
 # 
@@ -646,6 +687,12 @@ def get_shared_state(path: str = 'state.json') -> None
 
 # Get URLs needed for resuming a flow after suspension.
 # 
+# Send ``approvalPage`` to people who approve: the approval page enforces the
+# step's approval conditions (sign-in required, required groups, self-approval
+# disabled). ``resume`` and ``cancel`` are standalone capability URLs for
+# programmatic use: whoever holds one can resume or cancel the step, and the
+# approval conditions are not checked.
+# 
 # Args:
 #     approver: Optional approver name
 #     flow_level: If True, generate resume URLs for the parent flow instead of the
@@ -657,6 +704,11 @@ def get_shared_state(path: str = 'state.json') -> None
 def get_resume_urls(approver: str = None, flow_level: bool = None) -> dict
 
 # Get the resume URLs bound to one ``wait_for_approval`` step of this workflow.
+# 
+# Only ``approvalPage`` enforces the step's approval conditions (e.g.
+# ``self_approval=False``). ``resume`` and ``cancel`` are standalone capability
+# URLs: whoever holds one can resume or cancel the step. When the step sets
+# approval conditions, send ``approvalPage`` to approvers instead.
 # 
 # Args:
 #     step_key: Checkpoint key of the approval step, as passed to

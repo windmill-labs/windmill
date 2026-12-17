@@ -1,5 +1,6 @@
 //! Listing and reading workspace items, and the draft store the write tools share.
 
+use crate::app_icon::{draft_icon, icon_for_model};
 use std::collections::HashMap;
 
 use serde_json::{json, Map, Value};
@@ -27,11 +28,14 @@ pub(super) async fn call(ctx: &Ctx<'_>, name: &str, args: &Value) -> ToolResult 
         "write_script" => {
             write_script_draft(
                 ctx,
-                str_arg(args, "path")?,
-                opt_str_arg(args, "summary"),
-                str_arg(args, "language")?,
-                str_arg(args, "content")?,
-                bool_arg(args, "override"),
+                ScriptWrite {
+                    path: str_arg(args, "path")?,
+                    summary: opt_str_arg(args, "summary"),
+                    language: opt_str_arg(args, "language"),
+                    content: opt_str_arg(args, "content"),
+                    settings: script_settings_arg(args)?,
+                    force: bool_arg(args, "override"),
+                },
             )
             .await
         }
@@ -60,7 +64,7 @@ pub(super) async fn call(ctx: &Ctx<'_>, name: &str, args: &Value) -> ToolResult 
 //   flow              the `Flow` object (`path, summary, description, value, schema`, +
 //                     `version_id` when forked from a deploy)
 //   raw_app           `{summary, files, runnables, data, policy?, custom_path?, labels?,
-//                     parent_version?, draft_path?}` (`normalize_app_draft`)
+//                     icon?, parent_version?, draft_path?}` (`normalize_app_draft`)
 //   trigger_schedule  the schedule request body; `trigger_<kind>` that trigger's body
 //   resource          `{path, description, args, labels, wsSpecific, resource_type}`
 //   variable          `{path, variable: {value, is_secret, description}, labels,
@@ -106,11 +110,158 @@ pub(super) const FLOW_VALUE_SETTINGS_KEYS: &[&str] = &[
     "cache_ttl",
     "cache_ignore_s3_path",
     "delete_after_secs",
+    "timeout",
     "flow_env",
     "priority",
     "early_return",
     "chat_input_enabled",
 ];
+
+/// Settings stored on the flow itself rather than in its value, shown and patched beside the
+/// value's settings in the compact flow view.
+pub(super) const FLOW_WRAPPER_SETTINGS_KEYS: &[&str] = &["tag", "labels"];
+
+/// The `NewScript` fields `write_script` sets through `settings`. What the deploy derives or
+/// claims for the deployer (`lock`, `schema`, `has_preprocessor`, `on_behalf_of*`,
+/// `job_token_scopes`) is left out: a draft carrying them would deploy them as written. So is
+/// `ws_error_handler_muted`, which applies to the deployed script at once and which the chat's
+/// deploy therefore takes from the deployed row, not the draft.
+pub(super) const SCRIPT_SETTINGS_KEYS: &[&str] = &[
+    "description",
+    "kind",
+    "tag",
+    "labels",
+    "envs",
+    "timeout",
+    "priority",
+    "concurrent_limit",
+    "concurrency_time_window_s",
+    "concurrency_key",
+    "on_concurrency_limit",
+    "debounce_delay_s",
+    "debounce_key",
+    "debounce_args_to_accumulate",
+    "max_total_debouncing_time",
+    "max_total_debounces_amount",
+    "cache_ttl",
+    "cache_ignore_s3_path",
+    "delete_after_secs",
+    "dedicated_worker",
+    "restart_unless_cancelled",
+    "visible_to_runner_only",
+];
+
+/// What a `NewScript` field must hold.
+fn script_setting_type(key: &str) -> (&'static str, fn(&Value) -> bool) {
+    fn string_array(value: &Value) -> bool {
+        value
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string))
+    }
+    match key {
+        "description" | "tag" | "concurrency_key" | "debounce_key" => ("string", Value::is_string),
+        "kind" => (
+            "\"script\" | \"failure\" | \"trigger\" | \"command\" | \"approval\" | \"preprocessor\"",
+            |v| {
+                matches!(
+                    v.as_str(),
+                    Some("script" | "failure" | "trigger" | "command" | "approval" | "preprocessor")
+                )
+            },
+        ),
+        "on_concurrency_limit" => (
+            "\"queue\" | \"fail\"",
+            |v| matches!(v.as_str(), Some("queue" | "fail")),
+        ),
+        "labels" | "envs" | "debounce_args_to_accumulate" => ("array of strings", string_array),
+        "cache_ignore_s3_path"
+        | "dedicated_worker"
+        | "restart_unless_cancelled"
+        | "visible_to_runner_only" => ("boolean", Value::is_boolean),
+        // The deploy reads these into integer columns: a fraction or an overflow saves to the
+        // draft and only fails there.
+        "priority" => ("integer from 0 to 32767", |v| {
+            v.as_u64().is_some_and(|n| n <= i16::MAX as u64)
+        }),
+        _ => ("integer from 0 to 2147483647", |v| {
+            v.as_u64().is_some_and(|n| n <= i32::MAX as u64)
+        }),
+    }
+}
+
+/// `write_script`'s `settings`: each key set to its value, or cleared by `null`. An unknown
+/// key is refused rather than dropped, so a misspelled setting does not report success.
+fn script_settings_arg(args: &Value) -> Result<Option<Map<String, Value>>, String> {
+    let settings = match args.get("settings") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(settings)) => settings.clone(),
+        Some(_) => return Err("`settings` must be an object of script settings.".into()),
+    };
+    let unknown: Vec<&str> = settings
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !SCRIPT_SETTINGS_KEYS.contains(key))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(format!(
+            "Unknown script setting(s): {}. Allowed: {}",
+            unknown.join(", "),
+            SCRIPT_SETTINGS_KEYS.join(", ")
+        ));
+    }
+    for (key, value) in &settings {
+        if value.is_null() {
+            continue;
+        }
+        let (expected, check) = script_setting_type(key);
+        if !check(value) {
+            return Err(format!(
+                "Invalid script setting {key}: expected {expected}, got {value}"
+            ));
+        }
+    }
+    Ok(Some(settings))
+}
+
+/// Applies `settings` onto a script draft. `null` clears a setting; the two fields every
+/// script carries go back to their defaults instead.
+fn apply_script_settings(script: &mut Map<String, Value>, settings: &Map<String, Value>) {
+    for (key, value) in settings {
+        match (key.as_str(), value) {
+            ("description", Value::Null) => {
+                script.insert(key.clone(), json!(""));
+            }
+            ("kind", Value::Null) => {
+                script.insert(key.clone(), json!("script"));
+            }
+            (_, Value::Null) => {
+                script.shift_remove(key);
+            }
+            _ => {
+                script.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// The settings a script has, as `write_script` takes them: those left at their default
+/// are omitted.
+fn script_settings_of(script: &Value) -> Option<Value> {
+    let settings: Map<String, Value> = SCRIPT_SETTINGS_KEYS
+        .iter()
+        .filter_map(|key| {
+            let value = script.get(*key)?;
+            let unset = match value {
+                Value::Null | Value::Bool(false) => true,
+                Value::String(s) => s.is_empty() || (*key == "kind" && s == "script"),
+                Value::Array(items) => items.is_empty(),
+                _ => false,
+            };
+            (!unset).then(|| ((*key).to_string(), value.clone()))
+        })
+        .collect();
+    (!settings.is_empty()).then_some(Value::Object(settings))
+}
 
 const MAX_LIST_LIMIT: u64 = 100;
 
@@ -466,6 +617,7 @@ pub(super) fn normalize_app_draft(value: &Value) -> Value {
         "policy",
         "custom_path",
         "labels",
+        "icon",
         "parent_version",
         "draft_path",
     ] {
@@ -511,6 +663,11 @@ pub(super) fn draft_item(kind: &str, path: &str, draft: &Value) -> Option<Value>
                     "description": or_null(draft.get("description")),
                 }),
             );
+            if let Some(value) = item.get_mut("value").and_then(Value::as_object_mut) {
+                for key in FLOW_WRAPPER_SETTINGS_KEYS {
+                    put(value, key, non_null(draft.get(*key)).cloned());
+                }
+            }
         }
         "app" => {
             let value = normalize_app_draft(draft);
@@ -745,6 +902,15 @@ pub(super) fn compact_flow(
     (Value::Object(out), scripts)
 }
 
+/// Adds the settings `flow` (a `LoadedFlow::flow`) holds beside its value to its compact view.
+pub(super) fn with_flow_wrapper_settings(compact: &mut Value, flow: &Value) {
+    if let Some(compact) = compact.as_object_mut() {
+        for key in FLOW_WRAPPER_SETTINGS_KEYS {
+            put(compact, key, non_null(flow.get(*key)).cloned());
+        }
+    }
+}
+
 pub(super) fn app_source_to_draft_value(app: &Value, fallback: Option<&Value>) -> Value {
     // A deployed app nests its source under `value`; a draft carries it at the top.
     let source = app.get("value").filter(|v| !v.is_null()).unwrap_or(app);
@@ -797,6 +963,10 @@ pub(super) fn app_source_to_draft_value(app: &Value, fallback: Option<&Value>) -
     put(&mut out, "policy", or_fallback("policy"));
     put(&mut out, "custom_path", or_fallback("custom_path"));
     put(&mut out, "labels", or_fallback("labels"));
+    out.insert(
+        "icon".into(),
+        draft_icon(app.get("icon"), fallback.and_then(|f| f.get("icon"))),
+    );
     // The fork base: the head of a deployed app's versions, or what a draft already pinned.
     let head = app
         .get("versions")
@@ -938,6 +1108,11 @@ pub(super) fn serialize_for_read(item: &Value, execution_mode: Option<Value>) ->
         ),
         Some("app") if item.get("value").is_some_and(|v| v.get("files").is_some()) => {
             copy(&mut out, &["type", "path", "summary"]);
+            put(
+                &mut out,
+                "icon",
+                non_null(item["value"].get("icon")).map(icon_for_model),
+            );
             out.insert("value".into(), summarize_app_value(&item["value"]));
             copy(&mut out, &["rawApp"]);
             put(
@@ -959,10 +1134,9 @@ pub(super) fn serialize_for_read(item: &Value, execution_mode: Option<Value>) ->
                 }
             }
             copy(&mut out, &["type", "path", "summary"]);
-            out.insert(
-                "value".into(),
-                compact_flow(&value, non_null(flow.get("schema"))).0,
-            );
+            let mut compact = compact_flow(&value, non_null(flow.get("schema"))).0;
+            with_flow_wrapper_settings(&mut compact, flow);
+            out.insert("value".into(), compact);
             copy(&mut out, &["extraPerms", "isDraft"]);
         }
         _ => {
@@ -1035,7 +1209,7 @@ pub(super) async fn load_script(ctx: &Ctx<'_>, path: &str) -> Result<LoadedScrip
 }
 
 pub(super) struct LoadedFlow {
-    /// `{value, schema, groups}`, plus `description` when read from a draft.
+    /// `{value, schema, groups, tag?, labels?}`, plus `description` when read from a draft.
     pub flow: Value,
     pub summary: Option<String>,
     pub is_draft: bool,
@@ -1062,6 +1236,9 @@ fn deployed_flow_value(flow: &Value) -> Value {
     let mut out = Map::new();
     put(&mut out, "value", flow.get("value").cloned());
     put(&mut out, "schema", flow.get("schema").cloned());
+    for key in FLOW_WRAPPER_SETTINGS_KEYS {
+        put(&mut out, key, non_null(flow.get(*key)).cloned());
+    }
     out.insert(
         "groups".into(),
         flow.get("value")
@@ -1215,6 +1392,7 @@ pub(super) fn empty_schema() -> Value {
 }
 
 pub(super) fn infer_script_schema(
+    w_id: &str,
     language: &str,
     content: &str,
     previous: Option<&Value>,
@@ -1224,11 +1402,14 @@ pub(super) fn infer_script_schema(
     let language: ScriptLang = serde_json::from_value(Value::String(language.to_string())).ok()?;
     let kind = (entrypoint == Some("preprocessor")).then_some(ScriptKind::Preprocessor);
     let schema = windmill_api_scripts::scripts::infer_main_schema(
+        w_id,
         &language,
         kind.as_ref(),
         content,
         previous,
-    )?;
+    )
+    .ok()
+    .flatten()?;
     serde_json::to_value(schema).ok()
 }
 
@@ -1440,14 +1621,21 @@ async fn list_workspace_items(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
     let prefixes: Vec<Option<String>> = if scope_roots.is_empty() {
         vec![prefix.filter(|p| !p.is_empty()).map(str::to_string)]
     } else {
-        scope_roots.iter().map(|root| Some(format!("{root}/"))).collect()
+        scope_roots
+            .iter()
+            .map(|root| Some(format!("{root}/")))
+            .collect()
     };
     let per_page = limit.min(MAX_LIST_LIMIT);
     let page_number = page.unwrap_or(1).max(1);
+    let search = opt_str_arg(args, "query")
+        .map(|q| q.trim().to_lowercase())
+        .filter(|q| !q.is_empty());
     // Several folders read as one listing, folder after folder, so `limit` stays one cap per
     // type (per trigger kind for triggers): page N is rows (N-1)*limit..N*limit of each
-    // concatenation, which takes every folder's first N*limit rows.
-    let window = (prefixes.len() > 1)
+    // concatenation, which takes every folder's first N*limit rows. A search pages the same
+    // way, since the runnables search it goes through pages by cursor, not by page number.
+    let window = (prefixes.len() > 1 || search.is_some())
         .then(|| (page_number - 1) * per_page..page_number * per_page);
 
     let mut query = format!("per_page={per_page}");
@@ -1474,6 +1662,10 @@ async fn list_workspace_items(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
         }
     }
 
+    // Scripts and flows are searched by the server, across the whole workspace rather than
+    // one fetched page, each word matched in any order; it has already chosen them, so the
+    // substring filter below leaves them be.
+    let mut searched = std::collections::HashSet::new();
     let mut by_key = Map::new();
     // Each type's index into its concatenation across folders, per trigger kind for triggers.
     let mut index_by_kind: HashMap<String, u64> = HashMap::new();
@@ -1496,6 +1688,40 @@ async fn list_workspace_items(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
                 };
                 if let Some(prefix) = prefix {
                     query.push_str(&format!("&path_start={}", enc(prefix)));
+                }
+                let server_search = search
+                    .as_deref()
+                    .filter(|_| matches!(*item_type, "script" | "flow"));
+                if let Some(text) = server_search {
+                    let wanted = window.as_ref().map_or(per_page, |w| w.end);
+                    let rows =
+                        search_runnables(ctx, item_type, text, prefix.as_deref(), wanted).await?;
+                    for row in rows {
+                        let index = index_by_kind.entry(format!("{item_type}:")).or_default();
+                        *index += 1;
+                        if window.as_ref().is_some_and(|w| !w.contains(&(*index - 1))) {
+                            continue;
+                        }
+                        let stored = row.get("path").and_then(Value::as_str).unwrap_or_default();
+                        let mut item = deployed_item(item_type, None, &row);
+                        // A draft-only row is stored under a generated path: show it the
+                        // way `list_drafts` does, so the draft overlay keys it the same.
+                        let (path, _) = ctx.display_path(item_type, stored);
+                        if let Value::Object(map) = &mut item {
+                            map.insert("path".into(), json!(path));
+                            put(
+                                map,
+                                "draftPath",
+                                row.get("draft_path")
+                                    .filter(|p| p.as_str() != Some(path))
+                                    .cloned(),
+                            );
+                        }
+                        let key = item_key(item_type, path, None);
+                        searched.insert(key.clone());
+                        by_key.insert(key, item);
+                    }
+                    continue;
                 }
                 let route = ctx.ws(&format!(
                     "{}/list?{query}{extra}",
@@ -1562,21 +1788,21 @@ async fn list_workspace_items(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
         }
     }
 
-    let query = opt_str_arg(args, "query")
-        .map(|q| q.trim().to_lowercase())
-        .filter(|q| !q.is_empty());
     let results: Vec<Value> = by_key
         .into_iter()
-        .map(|(_, item)| item)
-        .chain(access_rows)
-        .filter(|item| {
-            let Some(query) = &query else { return true };
+        .map(|(key, item)| (searched.contains(&key), item))
+        .chain(access_rows.into_iter().map(|item| (false, item)))
+        .filter(|(searched, item)| {
+            let Some(query) = search.as_ref().filter(|_| !searched) else {
+                return true;
+            };
             ["path", "summary"].iter().any(|key| {
                 item.get(*key)
                     .and_then(Value::as_str)
                     .is_some_and(|text| text.to_lowercase().contains(query))
             })
         })
+        .map(|(_, item)| item)
         .collect();
     let listed = pretty(&Value::Array(results));
     if scope_roots.is_empty() {
@@ -1587,6 +1813,41 @@ async fn list_workspace_items(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
         "Items under {}, where this session works. Pass path_prefix \"\" for the whole workspace.\n{listed}",
         folders.join(", ")
     ))
+}
+
+/// The first `wanted` scripts or flows matching `text`, every word in any order, through the
+/// runnables search: it pages by cursor and caps a page, so this follows the cursor until it
+/// has `wanted` rows or the matches run out.
+async fn search_runnables(
+    ctx: &Ctx<'_>,
+    item_type: &str,
+    text: &str,
+    prefix: Option<&str>,
+    wanted: u64,
+) -> Result<Vec<Value>, String> {
+    const MAX_RUNNABLES_PAGE: u64 = 1000;
+    let mut rows = Vec::new();
+    let mut cursor: Option<String> = None;
+    while (rows.len() as u64) < wanted {
+        let mut route = format!(
+            "runnables/list?kinds={item_type}&search={}&search_any_order=true&include_draft_only=true&per_page={}",
+            enc(text),
+            (wanted - rows.len() as u64).min(MAX_RUNNABLES_PAGE)
+        );
+        if let Some(prefix) = prefix {
+            route.push_str(&format!("&path_start={}", enc(prefix)));
+        }
+        if let Some(cursor) = &cursor {
+            route.push_str(&format!("&cursor={}", enc(cursor)));
+        }
+        let page = ctx.get(&ctx.ws(&route)).await?;
+        rows.extend(array(page.get("items")).iter().cloned());
+        match page["next_cursor"].as_str() {
+            Some(next) => cursor = Some(next.to_string()),
+            None => break,
+        }
+    }
+    Ok(rows)
 }
 
 /// The card of one workspace item: what `read_workspace_item` returns, under a one-line
@@ -1622,19 +1883,45 @@ pub(super) async fn show_item(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
         };
         super::deploy::deployed_page(kind, target, &Value::Null)
     }));
+    let page_url = url(page);
+    let kind = match (item_type, opt_str_arg(args, "trigger_kind")) {
+        ("trigger", Some(kind)) => format!("{kind} trigger"),
+        _ => item_type.to_string(),
+    };
+    let mut text = format!("{kind} \"{path}\"");
+    let summary = item["summary"]
+        .as_str()
+        .or(item["value"]["summary"].as_str());
+    if let Some(summary) = summary.filter(|s| !s.is_empty()) {
+        text.push_str(&format!(": {summary}"));
+    }
+    text.push('.');
+    if let Some(page_url) = &page_url {
+        text.push_str(&format!("\nOpen: {page_url}"));
+    }
+    if let Some(edit_url) = edit_url.as_ref().filter(|e| Some(*e) != page_url.as_ref()) {
+        text.push_str(&format!("\nEdit: {edit_url}"));
+    }
+    if let Some(runs_url) = &runs_url {
+        text.push_str(&format!("\nWhat it runs: {runs_url}"));
+    }
+    for (key, label) in [("secret_url", "Secret URL"), ("custom_url", "Custom URL")] {
+        if let Some(url) = item["publicUrls"][key].as_str() {
+            text.push_str(&format!("\n{label}: {url}"));
+        }
+    }
+    text.push_str(&format!("\n{}", super::views::CARD_NOTE));
     ctx.set_view(
         "windmill/item",
         json!({
             "workspace": ctx.w_id,
             "item": item,
-            "url": url(page),
+            "url": page_url,
             "edit_url": edit_url,
             "runs_url": runs_url,
         }),
     );
-    Ok(format!(
-        "Showing {item_type} \"{path}\" to the user as a card."
-    ))
+    Ok(text)
 }
 
 /// The editor an item's draft opens in. An app's is its own editor: its page shows only the
@@ -1665,12 +1952,20 @@ async fn read_workspace_item(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
     let hub = path.starts_with("hub/");
 
     if !deployed_only && !hub {
-        if let Some((item, _)) = get_draft_item(ctx, item_type, path, trigger_kind).await? {
+        if let Some((mut item, draft)) = get_draft_item(ctx, item_type, path, trigger_kind).await? {
+            if item_type == "script" {
+                with_script_settings(&mut item, &draft.value);
+            }
             // The mode reported is the one deploying the draft leaves: a deployed app keeps
             // its own, which the Share dialog sets, and a never-deployed one takes the draft's.
+            let mut urls = None;
             let mode = if item_type == "app" {
                 let deployed = if item_exists(ctx, "app", None, path).await? {
-                    deployed_execution_mode(ctx, path).await?
+                    let app = ctx
+                        .get(&ctx.ws(&format!("apps/get/lite/{}", path_enc(path))))
+                        .await?;
+                    urls = super::apps::app_public_urls(ctx, path, &app).await;
+                    app.pointer("/policy/execution_mode").cloned()
                 } else {
                     None
                 };
@@ -1683,7 +1978,11 @@ async fn read_workspace_item(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
             } else {
                 None
             };
-            return Ok(pretty(&serialize_for_read(&item, mode)));
+            let mut out = serialize_for_read(&item, mode);
+            if let (Some(out), Some(urls)) = (out.as_object_mut(), urls) {
+                out.insert("publicUrls".into(), urls);
+            }
+            return Ok(pretty(&out));
         }
     }
 
@@ -1712,14 +2011,16 @@ async fn read_workspace_item(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
                 .filter(|_| !deployed_only)
                 .unwrap_or(deployed);
             if item_type == "script" {
-                with_extra_perms(
+                let mut item = with_extra_perms(
                     with_value(
                         deployed_item("script", None, &row),
                         row.get("content").cloned(),
                         row.get("schema").cloned(),
                     ),
                     extra_perms,
-                )
+                );
+                with_script_settings(&mut item, &row);
+                item
             } else {
                 let item = with_value(
                     deployed_item("flow", None, &row),
@@ -1754,8 +2055,18 @@ async fn read_workspace_item(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
                 put(&mut item, "summary", value.get("summary").cloned());
                 item.insert("value".into(), summarize_app_value(&value));
             }
+            put(
+                &mut item,
+                "icon",
+                non_null(app.get("icon")).map(icon_for_model),
+            );
             put(&mut item, "rawApp", app.get("raw_app").cloned());
             put(&mut item, "executionMode", mode);
+            put(
+                &mut item,
+                "publicUrls",
+                super::apps::app_public_urls(ctx, path, &app).await,
+            );
             put(&mut item, "extraPerms", app.get("extra_perms").cloned());
             item.insert("isDraft".into(), json!(false));
             Value::Object(item)
@@ -1771,6 +2082,13 @@ async fn read_workspace_item(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
         }
     };
     Ok(pretty(&item))
+}
+
+/// A read script's settings, which `write_script` takes back under the same name.
+fn with_script_settings(item: &mut Value, script: &Value) {
+    if let Some(item) = item.as_object_mut() {
+        put(item, "settings", script_settings_of(script));
+    }
 }
 
 /// Who a deployed item is shared with. A draft has no permissions of its own, so a draft
@@ -1814,16 +2132,49 @@ async fn read_access_entity(ctx: &Ctx<'_>, access_type: &str, path: &str) -> Too
     Ok(pretty(&Value::Object(entity)))
 }
 
-async fn write_script_draft(
-    ctx: &Ctx<'_>,
-    path: &str,
-    summary: Option<&str>,
-    language: &str,
-    content: &str,
+struct ScriptWrite<'a> {
+    path: &'a str,
+    summary: Option<&'a str>,
+    /// Both omitted for a settings-only edit, which keeps the code the script has.
+    language: Option<&'a str>,
+    content: Option<&'a str>,
+    settings: Option<Map<String, Value>>,
     force: bool,
-) -> ToolResult {
+}
+
+async fn write_script_draft(ctx: &Ctx<'_>, write: ScriptWrite<'_>) -> ToolResult {
+    let ScriptWrite { path, summary, force, .. } = write;
+    ctx.saving_draft("script", path);
+    let base = write_base(ctx, "script", path, None).await?;
+    let existed = base.base.is_some();
+    let base_text = |key: &str| {
+        base.base
+            .as_ref()
+            .and_then(|b| b.get(key))
+            .and_then(Value::as_str)
+            .map(String::from)
+    };
+    let before = base_text("content").unwrap_or_default();
+    let (content, language) = match (write.content, write.language) {
+        (Some(content), Some(language)) => (content.to_string(), language.to_string()),
+        (None, None) if existed => (before.clone(), base_text("language").unwrap_or_default()),
+        (Some(_), None) | (None, Some(_)) if existed => {
+            return Err(
+                "Pass `language` with `content`, or omit both to change only the settings."
+                    .into(),
+            )
+        }
+        _ => {
+            return Err(format!(
+                "Script \"{path}\" does not exist yet: `content` and `language` are required to create it."
+            ))
+        }
+    };
+    let content = content.as_str();
+    let language = language.as_str();
     // A session builds pipeline nodes into the folder's pipeline draft; a script draft
     // written here never reaches the pipeline graph, and saving the pipeline drops it.
+    // Checked on the code the draft ends up with, which a settings-only write keeps.
     if ctx.in_session() && windmill_common::assets::parse_pipeline_annotations(content).in_pipeline
     {
         let folder = path
@@ -1834,16 +2185,7 @@ async fn write_script_draft(
             "\"{path}\" is a data pipeline node (its source starts with the pipeline annotation). In a session, pipeline nodes are not script drafts: call open_preview(kind=\"pipeline\", path=\"{folder}\") if that folder's pipeline editor is not open yet, then use build_pipeline_node (new node) or edit_pipeline_node (existing node). Nothing was written."
         ));
     }
-    ctx.saving_draft("script", path);
-    let base = write_base(ctx, "script", path, None).await?;
-    let existed = base.base.is_some();
-    let before = base
-        .base
-        .as_ref()
-        .and_then(|b| b.get("content"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let settings_before = base.base.as_ref().and_then(script_settings_of);
     let mut draft = match base.base {
         Some(Value::Object(mut script)) => {
             if !base.from_draft {
@@ -1874,6 +2216,9 @@ async fn write_script_draft(
         .cloned()
         .unwrap_or_default(),
     };
+    if let Some(settings) = &write.settings {
+        apply_script_settings(&mut draft, settings);
+    }
     // Inferred into the schema the base carries: its properties are the only copy of
     // what no parser emits (`password`, enums, formats, titles). Code that does not
     // parse keeps the schema as it was. The chat infers with the editor's own parsers
@@ -1887,10 +2232,21 @@ async fn write_script_draft(
         let code = if content.is_empty() { " " } else { content };
         // A language this build cannot parse, or code that does not parse yet, keeps
         // the schema the draft had.
-        let schema = infer_script_schema(language, code, Some(&previous), None).unwrap_or(previous);
+        let schema = infer_script_schema(ctx.w_id, language, code, Some(&previous), None)
+            .unwrap_or(previous);
         draft.insert("schema".into(), schema);
     }
-    ctx.code_diff(&before, content, Some(language));
+    if write.content.is_some() {
+        ctx.code_diff(&before, content, Some(language));
+    } else {
+        let yaml = |settings: Option<Value>| {
+            settings
+                .and_then(|s| serde_yml::to_string(&s).ok())
+                .unwrap_or_default()
+        };
+        let after = script_settings_of(&Value::Object(draft.clone()));
+        ctx.code_diff(&yaml(settings_before), &yaml(after), Some("yaml"));
+    }
     let persisted = persist_draft(
         ctx,
         "script",
@@ -1919,11 +2275,14 @@ async fn edit_script(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
     )?;
     write_script_draft(
         ctx,
-        path,
-        script.summary.as_deref(),
-        &script.language,
-        &updated,
-        false,
+        ScriptWrite {
+            path,
+            summary: script.summary.as_deref(),
+            language: Some(&script.language),
+            content: Some(&updated),
+            settings: None,
+            force: false,
+        },
     )
     .await
 }
@@ -2137,6 +2496,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn script_settings_merge_onto_the_script_and_read_back() {
+        let args = |settings: Value| json!({ "path": "u/a/s", "settings": settings });
+        let settings = script_settings_arg(&args(json!({
+            "tag": "gpu",
+            "timeout": 30,
+            "labels": ["billing"],
+            "description": null,
+            "cache_ttl": null,
+        })))
+        .unwrap()
+        .unwrap();
+        let mut script = json!({
+            "content": "export async function main() {}",
+            "description": "old",
+            "kind": "script",
+            "cache_ttl": 60,
+            "priority": 5,
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        apply_script_settings(&mut script, &settings);
+        assert_eq!(script["content"], "export async function main() {}");
+        assert_eq!(script["description"], "");
+        assert!(script.get("cache_ttl").is_none());
+        assert_eq!(
+            script_settings_of(&Value::Object(script)),
+            Some(json!({ "tag": "gpu", "labels": ["billing"], "timeout": 30, "priority": 5 }))
+        );
+
+        assert!(script_settings_arg(&args(json!({ "tags": "gpu" })))
+            .unwrap_err()
+            .starts_with("Unknown script setting(s): tags."));
+        for (key, value) in [
+            ("timeout", json!("30")),
+            ("timeout", json!(0.5)),
+            ("timeout", json!(-1)),
+            ("priority", json!(32768)),
+            ("ws_error_handler_muted", json!(true)),
+        ] {
+            assert!(
+                script_settings_arg(&args(json!({ key: value }))).is_err(),
+                "{key}: {value}"
+            );
+        }
+        assert_eq!(
+            script_settings_arg(&args(json!({ "kind": "flow" }))).unwrap_err(),
+            "Invalid script setting kind: expected \"script\" | \"failure\" | \"trigger\" | \"command\" | \"approval\" | \"preprocessor\", got \"flow\""
+        );
+    }
+
+    #[test]
     fn access_entities_are_named_with_or_without_their_prefix() {
         assert_eq!(access_entity_name("folder", "f/ops/"), "ops");
         assert_eq!(access_entity_name("folder", "ops"), "ops");
@@ -2249,6 +2660,23 @@ mod tests {
         assert_eq!(
             normalize_app_draft(&draft).get("labels"),
             Some(&json!(["a"]))
+        );
+    }
+
+    #[test]
+    fn app_drafts_keep_a_removed_icon() {
+        // `null` removes the deployed icon; dropping it would bring the deployed one back.
+        let draft = json!({ "files": {}, "icon": null });
+        assert_eq!(normalize_app_draft(&draft).get("icon"), Some(&Value::Null));
+        let deployed =
+            json!({ "icon": { "kind": "lucide", "name": "rocket", "color": "#e11d48" } });
+        assert_eq!(
+            app_source_to_draft_value(&draft, Some(&deployed))["icon"],
+            Value::Null
+        );
+        assert_eq!(
+            app_source_to_draft_value(&json!({ "files": {} }), Some(&deployed))["icon"],
+            deployed["icon"]
         );
     }
 

@@ -12,6 +12,7 @@
 		unsandboxedRawAppHtml
 	} from './utils'
 	import { randomSecret } from '$lib/utils/uuid'
+	import { apiPath } from '$lib/apiPathParams'
 
 	// Per-mount secret proving a `windmill:ready` came from the document we loaded.
 	// It is the only thing authenticating that document — a port proves nothing,
@@ -156,7 +157,7 @@
 				: ''
 		// wm_hs: the handshake nonce, readable only by the document we load here —
 		// see `respondCtx` for what it gates.
-		return `/api/w/${workspace}/apps_u/get_data/v/${secret}.html?${coep}wm_hs=${handshakeNonce}`
+		return apiPath`/api/w/${workspace}/apps_u/get_data/v/${secret}.html?${coep}wm_hs=${handshakeNonce}`
 	})
 
 	// Revoke blob: URLs (unsandboxed path) when they change or on unmount.
@@ -219,6 +220,28 @@
 			...(sdkToken ? { sdk: { token: sdkToken, baseUrl: window.location.origin, workspace } } : {})
 		}
 		port.postMessage(payload)
+	}
+
+	/** Fetches a bundle file for a sandboxed wrapper whose own request failed: from its
+	 * opaque origin it cannot send a proxy's cookie, this page can. Nonce-gated and sent
+	 * on the asker's port, as in `respondCtx`. The text enters the sandbox, so it must be
+	 * the bundle and not, say, the proxy's login page: no redirect, exact content type. */
+	async function respondAsset(ext: unknown, nonceEcho: unknown, port?: MessagePort) {
+		if (!port || nonceEcho !== handshakeNonce || (ext !== 'js' && ext !== 'css')) return
+		let text: string | undefined = undefined
+		try {
+			const res = await fetch(apiPath`/api/w/${workspace}/apps_u/get_data/v/${secret}.${ext}`, {
+				redirect: 'error'
+			})
+			const contentType = res.headers.get('content-type')?.split(';')[0].trim()
+			if (!res.ok || contentType !== (ext === 'js' ? 'text/javascript' : 'text/css')) {
+				throw new Error(`unexpected response: ${res.status} ${contentType}`)
+			}
+			text = await res.text()
+		} catch (e) {
+			console.error(`Could not load the raw app's ${ext} bundle`, e)
+		}
+		port.postMessage(text)
 	}
 
 	onMount(() => {
@@ -286,6 +309,8 @@
 					pendingNonce = nonceEcho
 					pendingPort = port
 				}
+			} else if (data?.type === 'windmill:asset') {
+				respondAsset(data.ext, data.nonce, event.ports?.[0])
 			} else if (data?.type === 'wm_ls_op') {
 				// The bundle mutated localStorage — apply it to the shared store.
 				if (!framed) {
@@ -300,9 +325,16 @@
 				}
 			} else if (data?.type === 'windmill:hashchange') {
 				// Keep the parent URL hash in sync for shareable URLs.
-				const newHash = data.hash || ''
+				// Only a fragment of the current route: anything else would resolve against
+				// this page's URL to another path or origin.
+				const newHash = typeof data.hash === 'string' ? data.hash : ''
+				if (newHash !== '' && !newHash.startsWith('#')) return
 				if (ownsPageUrl && window.location.hash !== newHash) {
-					history.replaceState(null, '', newHash || window.location.pathname + window.location.search)
+					history.replaceState(
+						null,
+						'',
+						newHash || window.location.pathname + window.location.search
+					)
 				}
 			} else if (data?.type === 'windmill:title') {
 				if (ownsPageUrl) setAppTitle(typeof data.title === 'string' ? data.title : '')

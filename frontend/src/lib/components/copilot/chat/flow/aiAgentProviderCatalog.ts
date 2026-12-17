@@ -6,13 +6,14 @@ import {
 	fetchAvailableModels
 } from '../../lib'
 import {
-	collectAiAgentProviderRefs,
 	isModelId,
 	sanitizeModelListing,
 	selectAiAgentProviderCandidates,
 	type AiAgentProviderCatalog,
 	type AiAgentProviderOption
 } from './aiAgentProviders'
+import { RESOURCE_ONLY_KINDS } from '../../workspaceModels'
+import { stripLegacyThinkingSuffix } from '../../reasoningRegistry'
 
 // Read lazily: evaluating this at module scope makes `AI_PROVIDERS` a load-time requirement
 // for everything that reaches this module, the whole global chat included. Decision kinds are
@@ -102,27 +103,11 @@ export function getAiAgentProviderCatalog(
 	return promise
 }
 
-/**
- * The catalog a set of flow modules should be validated against, or undefined when no AI agent
- * step states its own provider — in which case nothing is fetched at all.
- *
- * A resource the cached catalog does not know is re-read once with the cache bypassed before it
- * can be rejected, so a resource created since the catalog was built (by this chat, or in another
- * tab) is not turned away for the rest of the TTL.
- */
-export async function getAiAgentProviderCatalogFor(
-	workspace: string | undefined,
-	modules: unknown
-): Promise<AiAgentProviderCatalog | undefined> {
-	const { needsCatalog, resourceRefs } = collectAiAgentProviderRefs(modules)
-	if (!needsCatalog) {
-		return undefined
-	}
-	return getAiAgentProviderCatalogForRefs(workspace, resourceRefs)
-}
-
-/** `getAiAgentProviderCatalogFor` for modules whose steps state a provider and reference
- * `resourceRefs`, as the server reports them when a flow write needs the catalog. */
+/** The catalog for modules whose steps state a provider and reference `resourceRefs`, as the
+ * server reports them when a flow write needs the catalog. A resource the cached catalog does
+ * not know is re-read once with the cache bypassed before it can be rejected, so a resource
+ * created since the catalog was built (by this chat, or in another tab) is not turned away for
+ * the rest of the TTL. */
 export async function getAiAgentProviderCatalogForRefs(
 	workspace: string | undefined,
 	resourceRefs: string[]
@@ -145,6 +130,7 @@ export async function getAiAgentProviderCatalogForRefs(
 
 async function loadCatalog(workspace: string): Promise<AiAgentProviderCatalog> {
 	let listedAllResources = true
+	let configRead = true
 	const [resources, aiConfig] = await Promise.all([
 		ResourceService.listResource({
 			workspace,
@@ -160,7 +146,10 @@ async function loadCatalog(workspace: string): Promise<AiAgentProviderCatalog> {
 		}),
 		// Read the config for this workspace rather than the copilotInfo store, which
 		// tracks the navigated workspace and can lag behind a session's own.
-		WorkspaceService.getCopilotInfo({ workspace }).catch(() => ({}) as AIConfig)
+		WorkspaceService.getCopilotInfo({ workspace }).catch(() => {
+			configRead = false
+			return {} as AIConfig
+		})
 	])
 
 	const configuredByPath = new Map<string, { kind: AIProvider; models: string[] }>()
@@ -207,12 +196,34 @@ async function loadCatalog(workspace: string): Promise<AiAgentProviderCatalog> {
 				option.modelsAreLive &&
 				option.models.ids.includes(defaultModel.model)
 		)
+	// The workspace models path never serves the free tier, so its config offers none. The proxy
+	// serves a legacy `x/thinking` entry as `x`.
+	const workspaceModelsDisabled = aiConfig.workspace_models_in_flows_disabled === true
+	const workspaceModels =
+		aiConfig.free_tier || workspaceModelsDisabled
+			? []
+			: Object.entries(aiConfig.providers ?? {}).flatMap(([kind, providerConfig]) =>
+					[
+						...new Set(
+							(providerConfig.models ?? []).filter(isModelId).map(stripLegacyThinkingSuffix)
+						)
+					].map((model) => ({ kind: kind as AIProvider, model }))
+				)
+	const workspaceDefault = workspaceModels.find(
+		(m) =>
+			m.kind === defaultModel?.provider &&
+			m.model === stripLegacyThinkingSuffix(defaultModel.model) &&
+			!RESOURCE_ONLY_KINDS.includes(m.kind)
+	)
 	return {
 		options,
 		resourcesAreComplete: listedAllResources && kept.length === candidates.length,
 		defaultModel: servesDefault
 			? { kind: defaultModel!.provider, model: defaultModel!.model }
-			: undefined
+			: undefined,
+		workspaceModels: configRead ? workspaceModels : undefined,
+		workspaceDefault: configRead ? workspaceDefault : undefined,
+		workspaceModelsDisabled
 	}
 }
 

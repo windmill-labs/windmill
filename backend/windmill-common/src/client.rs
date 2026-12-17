@@ -122,7 +122,9 @@ impl AuthedClient {
     pub async fn get_resource_value<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
         let url = format!(
             "{}/api/w/{}/resources/get_value/{}",
-            self.base_internal_url, self.workspace, path
+            self.base_internal_url,
+            self.workspace,
+            item_path_segments(path)?
         );
         make_basic_get_request(self, &url, None, Some("decoding resource value as json")).await
     }
@@ -138,7 +140,9 @@ impl AuthedClient {
         }
         let url = format!(
             "{}/api/w/{}/resources/get/{}",
-            self.base_internal_url, self.workspace, path
+            self.base_internal_url,
+            self.workspace,
+            item_path_segments(path)?
         );
         let resource: Resource =
             make_basic_get_request(self, &url, None, Some("decoding the agent resource")).await?;
@@ -154,7 +158,9 @@ impl AuthedClient {
     pub async fn get_variable_value(&self, path: &str) -> anyhow::Result<String> {
         let url = format!(
             "{}/api/w/{}/variables/get_value/{}",
-            self.base_internal_url, self.workspace, path
+            self.base_internal_url,
+            self.workspace,
+            item_path_segments(path)?
         );
         make_basic_get_request(self, &url, None, Some("decoding variable value as json")).await
     }
@@ -166,7 +172,9 @@ impl AuthedClient {
     ) -> anyhow::Result<T> {
         let url = format!(
             "{}/api/w/{}/resources/get_value_interpolated/{}",
-            self.base_internal_url, self.workspace, path
+            self.base_internal_url,
+            self.workspace,
+            item_path_segments(path)?
         );
         let mut query = Vec::with_capacity(1usize);
         if let Some(v) = &job_id {
@@ -422,6 +430,27 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+    #[test]
+    fn item_path_stays_under_its_route() {
+        let route = "http://localhost/api/w/ws/variables/get_value/";
+        for path in [
+            "u/alice/../../jobs/run/p/u/a/b",
+            "u/alice/%2e%2e/x?a=1#b",
+            "u/a\\..\\b",
+        ] {
+            let url = item_path_segments(path)
+                .map(|p| reqwest::Url::parse(&format!("{route}{p}")).unwrap());
+            assert!(url.map_or(true, |u| u.as_str().starts_with(route)
+                && u.query().is_none()
+                && u.fragment().is_none()));
+        }
+        assert!(item_path_segments("u/alice/../x").is_err());
+        assert_eq!(
+            item_path_segments("f/my folder/x").unwrap(),
+            "f/my%20folder/x"
+        );
+    }
+
     async fn download_response(
         response: &'static str,
         max_bytes: Option<usize>,
@@ -486,6 +515,19 @@ mod tests {
             );
         }
     }
+}
+
+/// `path` as the trailing segments of an item route. Each segment is percent-encoded so it stays
+/// one segment of that route, and a `.` or `..` segment is refused: the URL parser resolves it,
+/// encoded or not, which would point the request at another route.
+fn item_path_segments(path: &str) -> anyhow::Result<String> {
+    path.split('/')
+        .map(|segment| match segment {
+            "." | ".." => Err(anyhow::anyhow!("Invalid item path: {path}")),
+            _ => Ok(urlencoding::encode(segment)),
+        })
+        .collect::<anyhow::Result<Vec<_>>>()
+        .map(|segments| segments.join("/"))
 }
 
 #[inline]

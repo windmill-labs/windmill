@@ -10,14 +10,13 @@
 	import { untrack } from 'svelte'
 
 	interface Props {
-		aiId?: string
 		items?: Item[] | (() => Item[] | Promise<Item[]>)
 		meltItem: MenubarMenuElements['item']
 		builders?: ReturnType<typeof createDropdownMenu>['builders']
 		close?: (afterClose?: () => void) => void
 	}
 
-	let { aiId, items = [], meltItem, builders, close }: Props = $props()
+	let { items = [], meltItem, builders, close }: Props = $props()
 
 	function visible(result: Item[] | undefined): Item[] {
 		return (result ?? []).filter((item) => !item.hide)
@@ -51,8 +50,6 @@
 			item?.type === 'ai' && !item?.disabled && 'text-ai'
 		)}
 		item={meltItem}
-		aiId={`${aiId ? `${aiId}-${item.displayName}` : undefined}`}
-		aiDescription={item.displayName}
 	>
 		{#if item.icon}
 			<item.icon size={14} color={item.iconColor} class="shrink-0" {...item.iconProps ?? {}} />
@@ -69,10 +66,13 @@
 			{/if}
 		</div>
 		{@render item.extra?.()}
-		{#if item.shortcut || item.selected || item.toggle !== undefined}
+		{#if item.detail || item.shortcut || item.selected || item.toggle !== undefined}
 			<!-- Single trailing group so `shortcut` and `selected` can coexist:
 			     two `ml-auto` siblings would collapse to one right-aligned item. -->
 			<div class="ml-auto flex shrink-0 items-center gap-2">
+				{#if item.detail}
+					<span class="pl-4 text-2xs text-secondary">{item.detail}</span>
+				{/if}
 				{#if item.shortcut}
 					<span class="pl-4 text-2xs text-secondary">{item.shortcut}</span>
 				{/if}

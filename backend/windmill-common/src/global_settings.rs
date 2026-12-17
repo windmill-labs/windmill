@@ -47,6 +47,7 @@ pub const MAVEN_REPOS_SETTING: &str = "maven_repos";
 pub const MAVEN_SETTINGS_XML_SETTING: &str = "maven_settings_xml";
 pub const NO_DEFAULT_MAVEN_SETTING: &str = "no_default_maven";
 pub const RUBY_REPOS_SETTING: &str = "ruby_repos";
+pub const CRAN_REPO_URL_SETTING: &str = "cran_repo_url";
 pub const CARGO_REGISTRIES_SETTING: &str = "cargo_registries";
 
 pub const EXTRA_PIP_INDEX_URL_SETTING: &str = "pip_extra_index_url";
@@ -109,6 +110,7 @@ pub const HUB_API_SECRET_SETTING: &str = "hub_api_secret";
 pub const AUTOMATE_USERNAME_CREATION_SETTING: &str = "automate_username_creation";
 pub const DISABLE_WORKSPACE_INVITE_EMAILS_SETTING: &str = "disable_workspace_invite_emails";
 pub const DISABLE_PASSWORD_LOGIN_SETTING: &str = "disable_password_login";
+pub const REQUIRE_TOTP_SETTING: &str = "require_totp";
 /// Refuse `?token=` on the MCP endpoints, leaving the `Authorization` header as the only way
 /// in. A URL-borne credential ends up in browser history, proxy logs and referrers, so an
 /// instance that cares sends MCP clients through the OAuth flow instead.
@@ -116,6 +118,7 @@ pub const MCP_DISABLE_TOKEN_QUERY_PARAM_SETTING: &str = "mcp_disable_token_query
 /// An external OIDC issuer whose access tokens the MCP endpoints accept, and the OAuth clients
 /// of that issuer they serve. Read and validated by [`parse_mcp_external_idp`].
 pub const MCP_EXTERNAL_IDP_SETTING: &str = "mcp_external_idp";
+pub const INSTANCE_IP_ALLOWLIST_SETTING: &str = "instance_ip_allowlist";
 /// Ceiling, in days, on how far ahead a token minted through `POST /users/tokens/create` or
 /// `POST /users/tokens/impersonate` may expire; a request asking for more, or for no
 /// expiration at all, is shortened to it rather than refused. On those routes only: server-side
@@ -139,7 +142,32 @@ pub const MAX_TOKEN_EXPIRATION_DAYS_BOUND: i64 = 1_000_000;
 pub fn parse_max_token_expiration_days(
     value: Option<&serde_json::Value>,
 ) -> Result<Option<i64>, String> {
-    let days = match value {
+    parse_optional_count(value, MAX_TOKEN_EXPIRATION_DAYS_BOUND).map_err(|()| {
+        format!(
+            "must be a whole number of days from 1 to {MAX_TOKEN_EXPIRATION_DAYS_BOUND}, or empty for no limit"
+        )
+    })
+}
+/// How many versions of each raw app to keep. Unset keeps them all.
+pub const RAW_APP_VERSIONS_TO_KEEP_SETTING: &str = "raw_app_versions_to_keep";
+pub const RAW_APP_VERSIONS_TO_KEEP_BOUND: i64 = 1_000_000;
+
+/// Reads a stored `raw_app_versions_to_keep`, `Ok(None)` when unset or cleared. Zero is an
+/// error rather than "keep all" or "keep none": the deployed version always has to stay.
+pub fn parse_raw_app_versions_to_keep(
+    value: Option<&serde_json::Value>,
+) -> Result<Option<i64>, String> {
+    parse_optional_count(value, RAW_APP_VERSIONS_TO_KEEP_BOUND).map_err(|()| {
+        format!(
+            "must be a whole number of versions from 1 to {RAW_APP_VERSIONS_TO_KEEP_BOUND}, or empty to keep them all"
+        )
+    })
+}
+
+/// A whole number within `1..=max` stored as an integer, an integral float or a string of
+/// digits, or `None` when null or empty.
+fn parse_optional_count(value: Option<&serde_json::Value>, max: i64) -> Result<Option<i64>, ()> {
+    let count = match value {
         None | Some(serde_json::Value::Null) => return Ok(None),
         Some(serde_json::Value::String(s)) if s.trim().is_empty() => return Ok(None),
         Some(serde_json::Value::Number(n)) => n
@@ -148,13 +176,12 @@ pub fn parse_max_token_expiration_days(
         Some(serde_json::Value::String(s)) => s.trim().parse::<i64>().ok(),
         Some(_) => None,
     };
-    match days {
-        Some(days) if (1..=MAX_TOKEN_EXPIRATION_DAYS_BOUND).contains(&days) => Ok(Some(days)),
-        _ => Err(format!(
-            "must be a whole number of days from 1 to {MAX_TOKEN_EXPIRATION_DAYS_BOUND}, or empty for no limit"
-        )),
+    match count {
+        Some(count) if (1..=max).contains(&count) => Ok(Some(count)),
+        _ => Err(()),
     }
 }
+
 pub const AUTO_LOGIN_PROVIDER_SETTING: &str = "auto_login_provider";
 /// Name of the SAML attribute or OIDC userinfo claim carrying the user's IdP groups. Unset or
 /// empty leaves instance-group membership entirely to SCIM.
@@ -185,6 +212,10 @@ pub const OTEL_TRACES_RETENTION_SECS_SETTING: &str = "otel_traces_retention_secs
 pub const APP_WORKSPACED_ROUTE_SETTING: &str = "app_workspaced_route";
 pub const HTTP_ROUTE_WORKSPACED_ROUTE_SETTING: &str = "http_route_workspaced_route";
 pub const HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING: &str = "http_route_default_allowed_origins";
+/// Whether a route flagged as a static website is served as a page of the instance's own
+/// origin. Unset means no: the site is then served under the same sandbox policy as a
+/// single-file static asset.
+pub const STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING: &str = "static_websites_on_instance_origin";
 pub const SECRET_BACKEND_SETTING: &str = "secret_backend";
 pub const EXTERNAL_SECRETS_SETTING: &str = "external_secrets";
 pub const MIN_KEEP_ALIVE_VERSION_SETTING: &str = "min_keep_alive_version";
@@ -354,6 +385,8 @@ pub struct InstanceUi {
     pub accent_color: Option<serde_json::Value>,
     pub api_base_url: Option<serde_json::Value>,
     pub api_base_url_applies_to: Option<serde_json::Value>,
+    /// Where share links of anonymous apps point (`anonymous_app_domain`).
+    pub public_app_domain: Option<String>,
 }
 
 pub async fn get_instance_ui(db: &Pool<Postgres>) -> error::Result<InstanceUi> {
@@ -368,7 +401,10 @@ pub async fn get_instance_ui(db: &Pool<Postgres>) -> error::Result<InstanceUi> {
     )
     .fetch_all(db)
     .await?;
-    let mut ui = InstanceUi::default();
+    let mut ui = InstanceUi {
+        public_app_domain: crate::apps::anonymous_app_domain().map(str::to_string),
+        ..Default::default()
+    };
     for row in rows {
         match row.name.as_str() {
             INSTANCE_BANNER_SETTING => ui.instance_banner = Some(row.value),
@@ -471,7 +507,7 @@ pub const ALERT_CONFIG_SETTING: &str = "alert_job_queue_waiting";
 /// The instance's workspace roles (EE), a list of `crate::roles::RoleDefinition`.
 pub const WORKSPACE_ROLES_SETTING: &str = "workspace_roles";
 
-// Workspace fairness: cloud-only mechanism that caps any single workspace at
+// Workspace fairness (Enterprise): caps any single workspace at
 // `workspace_fairness_max_percent`% of the shared worker pool once it has been
 // occupying it for more than `workspace_fairness_duration_secs` seconds. See
 // `windmill-queue/src/workspace_fairness.rs`.
@@ -559,7 +595,9 @@ use std::sync::atomic::AtomicBool;
 
 lazy_static::lazy_static! {
     pub static ref HTTP_ROUTE_WORKSPACED_ROUTE: AtomicBool = AtomicBool::new(false);
+    pub static ref STATIC_WEBSITES_ON_INSTANCE_ORIGIN: AtomicBool = AtomicBool::new(false);
     pub static ref DISABLE_PASSWORD_LOGIN: AtomicBool = AtomicBool::new(false);
+    pub static ref REQUIRE_TOTP: AtomicBool = AtomicBool::new(false);
     pub static ref MCP_DISABLE_TOKEN_QUERY_PARAM: AtomicBool = AtomicBool::new(false);
     /// `None` when [`MCP_EXTERNAL_IDP_SETTING`] is unset or has no issuer.
     pub static ref MCP_EXTERNAL_IDP: arc_swap::ArcSwapOption<McpExternalIdp> =
@@ -900,6 +938,9 @@ pub const ENV_SETTINGS: &[&str] = &[
     "WORKER_GROUP",
     "SAML_METADATA",
     "INSTANCE_IS_DEV",
+    "TRUSTED_PROXIES",
+    "TRUST_CLOUDFLARE",
+    "CLIENT_IP_HEADER",
     "OTEL_METRICS",
     "OTEL_TRACING",
     "OTEL_LOGS",
@@ -908,6 +949,12 @@ pub const ENV_SETTINGS: &[&str] = &[
     "OTEL_METRICS_ENABLED",
     "OTEL_TRACING_ENABLED",
     "OTEL_LOGS_ENABLED",
+    "OTEL_LOGS_EXCLUDE_AUDIT",
+    // OTEL_AUDIT_LOGS_HEADERS is left out for the same reason as the exporter headers above.
+    "OTEL_AUDIT_LOGS_ENABLED",
+    "OTEL_AUDIT_LOGS_ENDPOINT",
+    "OTEL_AUDIT_LOGS_PROTOCOL",
+    "OTEL_AUDIT_LOGS_WORKSPACES",
     "OTEL_EXPORTER_OTLP_ENDPOINT",
     "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
     "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",

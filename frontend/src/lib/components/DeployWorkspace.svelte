@@ -6,6 +6,7 @@
 		collectTransformRefs
 	} from './deployDependencies'
 	import { enterpriseLicense, superadmin } from '$lib/stores'
+	import { sendUserToast } from '$lib/toast'
 	import {
 		AppService,
 		FlowService,
@@ -89,6 +90,8 @@
 
 	type Dependency = { kind: Kind; path: string; include: boolean }
 	let dependencies: Dependency[] | undefined = $state<Dependency[] | undefined>(undefined)
+	/** The icons of the apps the dependency walk read, by path. */
+	let appIcons: Record<string, unknown> = $state({})
 
 	let allAlreadyExists: { [key: string]: boolean } = $state({})
 
@@ -274,6 +277,7 @@
 				})
 			} else if (kind == 'app') {
 				const app = await AppService.getAppByPath({ workspace: $operatingWorkspace!, path })
+				appIcons[path] = app.icon
 				let result: { kind: Kind; path: string }[] = []
 				if (app.raw_app) {
 					const rawAppValue = app.value as { runnables?: Record<string, Runnable> }
@@ -398,6 +402,7 @@
 		if (result.success) {
 			allAlreadyExists[statusPath] = true
 			deploymentStatus[statusPath] = { status: 'deployed' }
+			if (result.notice) sendUserToast(result.notice, 'warning')
 		} else {
 			deploymentStatus[statusPath] = { status: 'failed', error: result.error }
 		}
@@ -482,7 +487,8 @@
 			path: dep.path,
 			kind: dep.kind,
 			include: dep.include,
-			triggerKind: dep.kind === 'trigger' ? additionalInformation?.triggers?.kind : undefined
+			triggerKind: dep.kind === 'trigger' ? additionalInformation?.triggers?.kind : undefined,
+			icon: dep.kind === 'app' || dep.kind === 'raw_app' ? appIcons[dep.path] : undefined
 		}))
 	)
 
@@ -617,6 +623,7 @@
 			items={deployableItems}
 			{selectedItems}
 			{deploymentStatus}
+			iconWorkspace={$operatingWorkspace}
 			selectablePredicate={() => true}
 			{allSelected}
 			onToggleItem={toggleItem}

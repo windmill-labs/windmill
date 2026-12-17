@@ -1,4 +1,11 @@
 {
+	# Caddy replaces X-Forwarded-For with its own peer unless that peer is trusted. With a load
+	# balancer or Cloudflare in front of Caddy, list its ranges so the client address reaches
+	# Windmill. On windmill_server, add a balancer to TRUSTED_PROXIES, but for Cloudflare set
+	# TRUST_CLOUDFLARE=true rather than listing its ranges, which any Cloudflare Worker sends from:
+	# servers {
+	# 	trusted_proxies static private_ranges
+	# }
 	layer4 {
 		:25 {
 			route {

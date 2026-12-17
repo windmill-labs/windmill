@@ -107,7 +107,7 @@ static MEMORY_LIMIT: Mutex<Option<Option<i64>>> = Mutex::new(None);
 
 /// Replaces the exported memory limit, for the ping that re-reads the cgroup limits.
 pub(crate) fn set_memory_limit(limit: Option<i64>) {
-    *MEMORY_LIMIT.lock().unwrap() = Some(limit);
+    *MEMORY_LIMIT.lock().unwrap_or_else(|e| e.into_inner()) = Some(limit);
 }
 static LAST_CPU_STAT: Mutex<CpuStat> =
     Mutex::new(CpuStat { usage_usec: 0, nr_periods: 0, nr_throttled: 0, throttled_usec: 0 });
@@ -150,7 +150,7 @@ pub(crate) fn record_worker_resources(
         return;
     }
 
-    let memory_limit = *MEMORY_LIMIT.lock().unwrap().get_or_insert_with(get_memory);
+    let memory_limit = *MEMORY_LIMIT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(get_memory);
     #[cfg(feature = "prometheus")]
     if let Some(m) = PROM_METRICS.as_ref() {
         let labels = &[worker_name, worker_group];
@@ -176,7 +176,7 @@ pub(crate) fn record_worker_resources(
         return;
     };
     let delta = {
-        let mut last = LAST_CPU_STAT.lock().unwrap();
+        let mut last = LAST_CPU_STAT.lock().unwrap_or_else(|e| e.into_inner());
         // A reading below the previous one means the cgroup changed under the process:
         // restart from it rather than exporting a negative increase.
         let delta = if stat.usage_usec < last.usage_usec {

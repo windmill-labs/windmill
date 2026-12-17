@@ -7,6 +7,7 @@
 	import DebugPanel from './DebugPanel.svelte'
 	import { getDebugServerUrl, getDebugFileExtension, type DebugLanguage } from './index'
 	import { VariableService } from '$lib/gen'
+	import { apiPath } from '$lib/apiPathParams'
 
 	interface Props {
 		editor: meditor.IStandaloneCodeEditor | null
@@ -344,7 +345,7 @@
 			throw new Error('No workspace selected')
 		}
 
-		const response = await fetch(`/api/w/${workspace}/debug/sign`, {
+		const response = await fetch(apiPath`/api/w/${workspace}/debug/sign`, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ code: codeToSign, language: lang })

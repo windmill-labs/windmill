@@ -5,7 +5,7 @@
 	import FlowModuleSchemaItem from './FlowModuleSchemaItem.svelte'
 	import FlowModuleIcon from '../FlowModuleIcon.svelte'
 	import { prettyLanguage } from '$lib/common'
-	import { msToSec, type Item } from '$lib/utils'
+	import { msToCompactDuration, type Item } from '$lib/utils'
 	import FlowJobsMenu from './FlowJobsMenu.svelte'
 	import { type OnSelectedIteration } from '$lib/components/graph/graphBuilder.svelte'
 	import { describeStepSettings } from '$lib/components/flows/flowStepSettings'
@@ -16,6 +16,9 @@
 	import type { ModuleActionInfo } from '$lib/components/flows/flowDiff'
 	import { getGraphContext } from '$lib/components/graph/graphContext'
 	import { nextMock } from '../flowMock'
+	import { Bug } from 'lucide-svelte'
+	import { flowPathToHref, scriptPathToHref } from '$lib/scripts'
+	import { hubBaseUrlStore } from '$lib/stores'
 
 	interface Props {
 		moduleId: string
@@ -29,12 +32,23 @@
 		nodeState?: FlowNodeState
 		duration_ms?: number | undefined
 		retries?: number | undefined
+		/** In a run, while its concurrency limit holds the step back. */
+		held?: { since?: string; nextCheck?: Date | string }
 		flowJobs:
 			| {
 					flowJobs: string[]
 					selected: number
 					flowJobsSuccess: (boolean | undefined)[]
+					flowJobsLabels?: (string | null)[]
 					selectedManually: boolean | undefined
+			  }
+			| undefined
+		/** The attempts of a retried step, picked like a loop's iterations. */
+		attempts?:
+			| {
+					flowJobs: string[]
+					selected: number
+					flowJobsSuccess: (boolean | undefined)[]
 			  }
 			| undefined
 		editMode?: boolean
@@ -54,6 +68,8 @@
 		isOwner?: boolean
 		maximizeSubflow?: () => void
 		menuItems?: Item[]
+		/** The step is the flow's error handler, drawn in a run with the bug icon its header button uses. */
+		errorHandler?: boolean
 	}
 
 	let {
@@ -69,7 +85,9 @@
 		nodeState,
 		duration_ms = undefined,
 		retries = undefined,
+		held = undefined,
 		flowJobs,
+		attempts = undefined,
 		editMode = false,
 		mockApplied = undefined,
 		onSelect,
@@ -79,7 +97,8 @@
 		flowJob,
 		isOwner = false,
 		maximizeSubflow,
-		menuItems = undefined
+		menuItems = undefined,
+		errorHandler = false
 	}: Props = $props()
 
 	const { selectionManager, moveManager } = getGraphContext()
@@ -150,7 +169,7 @@
 					editMode ? 'text-gray-400 dark:text-gray-500 text-2xs font-normal mr-2 right-16' : ''
 				)}
 			>
-				{msToSec(duration_ms)}s
+				{msToCompactDuration(duration_ms)}
 			</div>
 		{/if}
 		{#if sideAnnotation && sideAnnotation != ''}
@@ -165,7 +184,7 @@
 			<div
 				title={annotationTitle}
 				class={twMerge(
-					'absolute z-10 left-0 -top-5 center-center text-primary',
+					'absolute z-10 left-0 -top-4 center-center text-2xs font-normal text-secondary',
 					editMode ? '-top-4 text-gray-400 dark:text-gray-500 text-xs font-normal' : ''
 				)}
 			>
@@ -179,6 +198,7 @@
 					id={mod.id}
 					{onSelectedIteration}
 					flowJobsSuccess={flowJobs.flowJobsSuccess}
+					flowJobsLabels={flowJobs.flowJobsLabels}
 					flowJobs={flowJobs.flowJobs}
 					selected={flowJobs.selected}
 					selectedManually={flowJobs.selectedManually}
@@ -196,7 +216,13 @@
 					label={`${
 						mod.summary || (mod.value.type == 'forloopflow' ? 'For loop' : 'While loop')
 					}  ${mod.value.parallel ? '(parallel)' : ''} ${
-						mod.value.skip_failures ? '(skip failures)' : ''
+						mod.value.skip_failures
+							? mod.value.failure_threshold?.type === 'static'
+								? `(skip failures, stop at ${mod.value.failure_threshold.value})`
+								: mod.value.failure_threshold
+									? '(skip failures, failure threshold)'
+									: '(skip failures)'
+							: ''
 					} ${mod.value.squash ? '(squash)' : ''}`}
 					id={mod.id}
 					on:changeId
@@ -266,6 +292,16 @@
 			{:else}
 				<FlowModuleSchemaItem
 					{retries}
+					{held}
+					attempts={attempts && !insertable
+						? {
+								jobs: attempts.flowJobs,
+								success: attempts.flowJobsSuccess,
+								selected: attempts.selected,
+								moduleId,
+								onSelectedIteration
+							}
+						: undefined}
 					{editMode}
 					{moduleAction}
 					{menuItems}
@@ -291,6 +327,11 @@
 							? `Inline ${prettyLanguage(mod.value.language)}`
 							: 'To be defined')}
 					path={`path` in mod.value ? mod.value.path : ''}
+					pathHref={mod.value.type === 'script' && mod.value.path
+						? scriptPathToHref(mod.value.path, $hubBaseUrlStore)
+						: mod.value.type === 'flow' && mod.value.path
+							? flowPathToHref(mod.value.path)
+							: undefined}
 					alwaysShowOutputPicker={!mod.id.startsWith('subflow:') && mod.id !== 'preprocessor'}
 					loopStatus={parentLoop ? { type: 'inside', flow: parentLoop.type } : undefined}
 					inputTransform={mod.value.type !== 'identity' ? mod.value.input_transforms : undefined}
@@ -308,7 +349,11 @@
 								: mod.value.type === 'script'
 									? 14
 									: 16}
-						<FlowModuleIcon module={mod} {size} />
+						{#if errorHandler}
+							<Bug size={16} class="text-red-400 dark:text-red-500" />
+						{:else}
+							<FlowModuleIcon module={mod} {size} />
+						{/if}
 					{/snippet}
 				</FlowModuleSchemaItem>
 			{/if}

@@ -10,8 +10,10 @@
 		PanelRight,
 		Lock,
 		ExternalLink,
-		BookOpen
+		BookOpen,
+		Eye
 	} from 'lucide-svelte'
+	import { imageContentKey } from './files/imageFiles'
 	import { truncateRev } from '$lib/utils'
 	import {
 		EXIT_PLAN_MODE_TOOL,
@@ -32,7 +34,22 @@
 	import { getChatViewHost } from './chatViewHost'
 
 	const chatHost = getChatViewHost()
-	import { isActiveUserQuestion, webSearchResultOf, type ToolDisplayMessage } from './shared'
+	import {
+		isActiveApprovalRequest,
+		isActiveSecretRequest,
+		isActiveUserQuestion,
+		webSearchResultOf,
+		type ToolDisplayMessage
+	} from './shared'
+	import SecretRequestCard from './SecretRequestCard.svelte'
+	import ApprovalRequestCard from './ApprovalRequestCard.svelte'
+
+	// Only a loaded image: a reloaded chat holds a reference until its bytes come back.
+	function toolImageOpener(url: string): (() => void) | undefined {
+		const open = chatHost.openImage
+		if (!open || !url.startsWith('data:')) return undefined
+		return () => open({ kind: 'message', hash: imageContentKey(url) }, 'Screenshot')
+	}
 	import ChatCollapsibleCard from './ChatCollapsibleCard.svelte'
 	import { twMerge } from 'tailwind-merge'
 	import { slide } from 'svelte/transition'
@@ -40,6 +57,7 @@
 	import { gfmPlugin } from 'svelte-exmarkdown/gfm'
 	import CodeDisplay from './script/CodeDisplay.svelte'
 	import LinkRenderer from './LinkRenderer.svelte'
+	import MarkdownImage from './MarkdownImage.svelte'
 	import ToolContentDisplay from './ToolContentDisplay.svelte'
 	import ToolConfirmationFooter from './ToolConfirmationFooter.svelte'
 	import ToolMessageActions from './ToolMessageActions.svelte'
@@ -47,6 +65,7 @@
 	import AskUserQuestionDisplay from './AskUserQuestionDisplay.svelte'
 	import RunScriptCard from './RunScriptCard.svelte'
 	import ToolDiffCard from './ToolDiffCard.svelte'
+	import DeployCard from './DeployCard.svelte'
 	import { hasToolCodeDiff } from './toolCodeDiff'
 	import { TOOL_CONFIRM_ACTIONS } from './toolConfirmAction'
 	import WebSearchSourcesDisplay from './WebSearchSourcesDisplay.svelte'
@@ -105,9 +124,13 @@
 	)
 
 	// The preview pane's renderers, so a model-written link opens in a new tab either way.
-	const planPlugins = [gfmPlugin(), { renderer: { pre: CodeDisplay, a: LinkRenderer } }]
+	const planPlugins = [
+		gfmPlugin(),
+		{ renderer: { pre: CodeDisplay, a: LinkRenderer, img: MarkdownImage } }
+	]
 
 	const confirmAction = $derived(TOOL_CONFIRM_ACTIONS[message.confirmAction ?? 'confirm'])
+	const askedTargets = $derived(message.askedTargets ?? [])
 
 	const hasParameters = $derived(
 		message.parameters !== undefined && Object.keys(message.parameters).length > 0
@@ -172,6 +195,11 @@
 	// the job it named — what happened in a run reads the same either way.
 	const isRunCard = $derived(Boolean(message.runForm || message.inspectedRun))
 	const isDiffCard = $derived(hasToolCodeDiff(message))
+	// Only while it waits on the user: once answered, a deploy reads as any other settled call.
+	const isDeployCard = $derived(
+		message.toolName === 'deploy_workspace_item' &&
+			Boolean(message.isLoading && message.needsConfirmation)
+	)
 
 	// The preview chip sits on the header row (to the right of the tool-call text);
 	// shown once the tool settled, never while loading/erroring/awaiting confirmation.
@@ -183,6 +211,10 @@
 				!message.error &&
 				!message.needsConfirmation
 		)
+	)
+	// Shown inside a group too, unlike the preview chip: each grouped read is of its own file.
+	const showS3FileChip = $derived(
+		Boolean(message.s3File && chatHost.openS3File && !message.isLoading && !message.error)
 	)
 
 	// A provider-side search sets `webSearchSources` and words its own header; any other tool
@@ -198,7 +230,36 @@
 	)
 </script>
 
-{#if activeUserQuestion}
+{#snippet allowInWorkspace()}
+	<Button
+		variant="subtle"
+		unifiedSize="sm"
+		title="Don't ask again for this in any chat in this workspace. Remove it under Permissions in the assistant settings."
+		on:click={() => {
+			if (message.tool_call_id && askedTargets.length > 0) {
+				chatHost.allowTargetInWorkspace?.(message.tool_call_id, askedTargets)
+			}
+		}}
+	>
+		Always allow in this workspace
+	</Button>
+{/snippet}
+
+{#if message.secretRequest && (!message.error || message.secretRequest.canceled)}
+	{@const { saveSecret, dismissSecret } = chatHost}
+	<SecretRequestCard
+		request={message.secretRequest}
+		interactive={isActiveSecretRequest(message) && saveSecret !== undefined}
+		save={saveSecret ? (submission) => saveSecret(message.tool_call_id, submission) : undefined}
+		onDismiss={() => dismissSecret?.(message.tool_call_id)}
+	/>
+{:else if message.approvalRequest && isActiveApprovalRequest(message)}
+	{@const { answerApproval } = chatHost}
+	<ApprovalRequestCard
+		request={message.approvalRequest}
+		answer={answerApproval ? (a) => answerApproval(message.tool_call_id, a) : undefined}
+	/>
+{:else if activeUserQuestion}
 	<AskUserQuestionDisplay toolCallId={message.tool_call_id} userQuestion={activeUserQuestion} />
 {:else if message.blockedByPlanMode}
 	<!-- Not an error card: the call did what plan mode says it should. One flat row
@@ -224,6 +285,8 @@
 			<span class="text-2xs text-tertiary truncate">{message.toolName} held until read</span>
 		{/if}
 	</div>
+{:else if isDeployCard}
+	<DeployCard {message} />
 {:else if isRunCard}
 	<RunScriptCard {message} />
 {:else if isDiffCard}
@@ -287,6 +350,7 @@
 			{/if}
 		</div>
 
+
 		{#snippet confirmFooter(extraClass: string)}
 			<ToolConfirmationFooter
 				toolCallId={message.tool_call_id}
@@ -325,6 +389,22 @@
 	{#snippet previewChip()}
 		{#if message.previewCard}
 			<ToolPreviewCard card={message.previewCard} />
+		{/if}
+	{/snippet}
+
+	{#snippet s3FileChip()}
+		{#if message.s3File}
+			{@const file = message.s3File}
+			<Button
+				variant="default"
+				unifiedSize="2xs"
+				title="Open {file.s3} in the side panel"
+				onClick={() => chatHost.openS3File?.(file)}
+				endIcon={{ icon: Eye }}
+				wrapperClasses="shrink-0"
+			>
+				{file.s3.split('/').pop()}
+			</Button>
 		{/if}
 	{/snippet}
 
@@ -368,7 +448,13 @@
 		headerClass={message.needsConfirmation || pendingOutOfScope ? 'opacity-80' : ''}
 		labelClass="truncate"
 		contentClass="space-y-3"
-		headerRight={showPreviewChip ? previewChip : message.jobId ? jobLink : undefined}
+		headerRight={showPreviewChip
+			? previewChip
+			: showS3FileChip
+				? s3FileChip
+				: message.jobId
+					? jobLink
+					: undefined}
 		headerLeft={mcpServer?.workspace ? serverMark : undefined}
 	>
 		<!-- Image a tool produced (e.g. take_screenshot) — shown inline, not gated on expand. -->
@@ -377,8 +463,9 @@
 				<div class="my-1">
 					<ExpandableImage
 						src={message.imageUrl}
-						alt="App preview screenshot"
+						alt="Image returned by the tool"
 						class="max-h-48 max-w-full rounded border border-border-light"
+						onOpen={toolImageOpener(message.imageUrl)}
 					/>
 				</div>
 			{/if}
@@ -405,6 +492,10 @@
 				rejectDestructive
 				confirmLabel={confirmAction.label}
 				confirmIcon={confirmAction.icon}
+				confirmDestructive={confirmAction.destructive}
+				leading={askedTargets.length > 0 && chatHost.allowTargetInWorkspace
+					? allowInWorkspace
+					: undefined}
 			/>
 		{:else if pendingOutOfScope}
 			<OutOfScopeFooter

@@ -4,7 +4,16 @@
 	import Popover from '$lib/components/Popover.svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import { classNames, type Item, type StateStore } from '$lib/utils'
-	import { EllipsisVertical, Pin, X, Play, Loader2, TriangleAlert, Maximize2 } from 'lucide-svelte'
+	import {
+		ArrowRight,
+		EllipsisVertical,
+		Pin,
+		X,
+		Play,
+		Loader2,
+		TriangleAlert,
+		Maximize2
+	} from 'lucide-svelte'
 	import type { StepSettingView } from '../flowStepSettings'
 	import { createEventDispatcher, getContext, untrack } from 'svelte'
 	import { fade } from 'svelte/transition'
@@ -13,11 +22,17 @@
 	import IdEditorInput from '$lib/components/IdEditorInput.svelte'
 	import { dfs } from '../dfs'
 	import { dfs as dfsPreviousResults } from '../previousResults'
-	import { Drawer } from '$lib/components/common'
+	import { Drawer, Section } from '$lib/components/common'
 	import DrawerContent from '$lib/components/common/drawer/DrawerContent.svelte'
 	import { getDependeeAndDependentComponents } from '../flowExplorer'
 	import { replaceId } from '../flowStore.svelte'
 	import FlowModuleSchemaItemViewer from './FlowModuleSchemaItemViewer.svelte'
+	import StepSettingsBar, { type RetryAttempts } from './StepSettingsBar.svelte'
+	import {
+		emitUiIntent,
+		moduleIntentComponentId
+	} from '$lib/components/copilot/chat/flow/uiIntents'
+	import { findModuleInFlow } from '../flowTree'
 	import type { PropPickerContext } from '$lib/components/prop_picker'
 	import OutputPicker from '$lib/components/flows/propPicker/OutputPicker.svelte'
 	import OutputPickerInner from '$lib/components/flows/propPicker/OutputPickerInner.svelte'
@@ -56,8 +71,14 @@
 		id?: string | undefined
 		label: string
 		path?: string
+		/** Page of the script or flow `path` names, linked from the label's tooltip. */
+		pathHref?: string
 		nodeState?: FlowNodeState
 		retries?: number | undefined
+		/** In a run, while its concurrency limit holds the step back. */
+		held?: { since?: string; nextCheck?: Date | string }
+		/** In a run, the attempts the retry badge picks from. */
+		attempts?: RetryAttempts | undefined
 		warningMessage?: string | undefined
 		editMode?: boolean
 		alwaysShowOutputPicker?: boolean
@@ -65,7 +86,11 @@
 		icon?: import('svelte').Snippet
 		onTestUpTo?: ((id: string) => void) | undefined
 		inputTransform?: Record<string, any> | undefined
-		onUpdateMock?: (mock: { enabled: boolean; return_value?: unknown; preview_only?: boolean }) => void
+		onUpdateMock?: (mock: {
+			enabled: boolean
+			return_value?: unknown
+			preview_only?: boolean
+		}) => void
 		onEditInput?: (moduleId: string, key: string) => void
 		flowJob?: Job | undefined
 		isOwner?: boolean
@@ -84,8 +109,11 @@
 		id = undefined,
 		label,
 		path = '',
+		pathHref = undefined,
 		nodeState,
 		retries = undefined,
+		held = undefined,
+		attempts = undefined,
 		warningMessage = undefined,
 		editMode = false,
 		alwaysShowOutputPicker = false,
@@ -101,7 +129,7 @@
 		menuItems = undefined
 	}: Props = $props()
 
-	// AI action colors take priority over execution state
+	// Diff action colors take priority over execution state
 	let effectiveState = $derived(aiActionToNodeState(moduleAction?.action) ?? nodeState)
 	let colorClasses = $derived(getNodeColorClasses(effectiveState, selected))
 
@@ -135,10 +163,11 @@
 	let mod = $derived(
 		id && flowStore?.val?.value ? dfsPreviousResults(id, flowStore.val, false)[0] : undefined
 	)
-	// A script step is tested as a script preview, which operators are refused: running the
-	// deployed runnable is left to "Test flow".
+	// Script and inline steps are tested as a script preview, which the server allows only to a
+	// role with code and run, whatever its flows level.
 	let builderCannotTestStep = $derived(
-		$roleCaps.flows === 'compose' && mod?.value.type === 'script'
+		(mod?.value.type === 'script' || mod?.value.type === 'rawscript') &&
+			!($roleCaps.code && $roleCaps.run)
 	)
 	let moduleTest: ModuleTest | undefined = $state(undefined)
 	let testIsLoading = $state(false)
@@ -147,6 +176,9 @@
 	let outputPicker: OutputPicker | undefined = $state(undefined)
 	let testJob: any | undefined = $state(undefined)
 	let outputPickerBarOpen = $state(false)
+	// Holds the In/Out bar open while the settings menu is, so the bar it sits above doesn't
+	// jump back up, menu and all, when the pointer leaves the step for the menu.
+	let settingsMenuOpen = $state(false)
 	let dropdownOpen = $state(false)
 
 	let flowStateStore = $derived(flowEditorContext?.flowStateStore)
@@ -195,12 +227,11 @@
 		flowStore?.val?.value.failure_module
 	)}
 	<Drawer bind:open={editId}>
-		<DrawerContent title="Edit step id {id}" on:close={() => (editId = false)}>
-			<div>
+		<DrawerContent title="Rename step {id}" on:close={() => (editId = false)}>
+			<div class="flex flex-col gap-8">
 				<IdEditorInput
-					buttonText="Edit Id "
-					btnClasses="!ml-1"
-					label=""
+					buttonText="Rename"
+					label="New step ID"
 					initialId={id}
 					acceptUnderScores
 					reservedIds={dfs(flowStore?.val?.value.modules ?? [], (x) => x.id)}
@@ -213,33 +244,33 @@
 						editId = false
 					}}
 				/>
-				<div class="mt-8">
-					<h3>Step Inputs Replacements</h3>
-					<div class="text-2xs text-primary pt-0.5">
-						Replace all occurrences of `results.<span class="font-bold">{id}</span>` with{' '}
-						results.<span class="font-bold">{newId}</span> in the step inputs of all steps that depend
-						on it.
-					</div>
-					<div class="pt-8 flex flex-col gap-y-4">
-						{#if Object.keys(getDeps?.dependents ?? {})?.length > 0}
-							{#each Object.entries(getDeps?.dependents ?? {}) as dependents}
-								<div>
-									<h4>{dependents[0]}</h4>
-									<div>
-										{#each dependents?.[1] as d}
-											<div>
-												<span class="font-mono text-sm">{d}</span> &rightarrow;
-												<span class="font-mono text-sm">{replaceId(d, id, newId)}</span>
-											</div>
-										{/each}
+				<Section
+					label="Expressions to rewrite"
+					description="Every expression that reads this step's result is updated to the new ID: step inputs, skip and stop conditions, and loop and branch settings."
+				>
+					{#if Object.keys(getDeps?.dependents ?? {}).length > 0}
+						<div class="flex flex-col gap-4">
+							{#each Object.entries(getDeps?.dependents ?? {}) as [stepId, exprs] (stepId)}
+								<div class="flex flex-col gap-1">
+									<div class="text-xs font-semibold text-emphasis">
+										Step <span class="font-mono">{stepId}</span>
 									</div>
+									{#each exprs as expr}
+										<div
+											class="flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-md bg-surface-secondary px-2 py-1.5 text-2xs font-mono"
+										>
+											<span class="text-secondary line-through break-all">{expr}</span>
+											<ArrowRight size={12} class="shrink-0 text-secondary" />
+											<span class="text-emphasis break-all">{replaceId(expr, id, newId)}</span>
+										</div>
+									{/each}
 								</div>
 							{/each}
-						{:else}
-							<div class="text-2xs text-primary"> No dependents </div>
-						{/if}
-					</div>
-				</div>
+						</div>
+					{:else}
+						<div class="text-2xs text-hint">No other step reads this step's result.</div>
+					{/if}
+				</Section>
 			</div>
 		</DrawerContent>
 	</Drawer>
@@ -273,38 +304,46 @@
 		onpointerdown={stopPropagation(preventDefault((e) => dispatch('pointerdown', e)))}
 	>
 		{#if id}
-			<DiffActionBar moduleId={id} {moduleAction} {diffManager} {flowStore} />
+			<DiffActionBar moduleId={id} {moduleAction} {diffManager} />
 		{/if}
 		<div
 			class={classNames('absolute z-0 rounded-md outline-offset-0', colorClasses.outline)}
 			style={`width: 275px; height: 34px;`}
 		></div>
 		<div
-			class="absolute text-sm right-2 flex flex-row gap-1 z-10 transition-all duration-100"
-			style={`bottom: ${outputPickerBarOpen ? '-38px' : '-12px'}`}
+			class="absolute text-sm {editMode
+				? 'right-2'
+				: 'right-0'} flex flex-row items-start gap-1 z-10 transition-all duration-100"
+			style={editMode
+				? `bottom: ${outputPickerBarOpen ? '-44px' : '-12px'}`
+				: `top: calc(100% + ${outputPickerBarOpen ? '25px' : '3px'})`}
 		>
-			{#each settings as s (s.key)}
-				{@const Icon = s.icon}
-				<Popover notClickable>
-					<div
-						transition:fade|local={{ duration: 200 }}
-						class="center-center rounded border bg-surface border-gray-400 text-secondary px-1 py-0.5"
-					>
-						{#if s.key === 'retries' && retries}<span class="text-red-400 mr-2">{retries}</span
-							>{/if}
-						<Icon size={12} />
-					</div>
-					{#snippet text()}
-						{s.tooltip}
-						<span class={s.summary.mono ? 'font-mono' : ''}>· {s.summary.text}</span>
-					{/snippet}
-				</Popover>
-			{/each}
+			{#if settings.length > 0}
+				<StepSettingsBar
+					{settings}
+					{retries}
+					{held}
+					{attempts}
+					onOpenChange={(o) => (settingsMenuOpen = o)}
+					onOpenSetting={editMode && id
+						? (key) => {
+								flowGraphContext?.selectionManager?.selectId(id, { openPanel: true })
+								// Kept by the store until the step's panel mounts and reads it.
+								const mod = flowStore?.val ? findModuleInFlow(flowStore.val.value, id) : null
+								emitUiIntent({
+									kind: 'open_module_tab',
+									componentId: moduleIntentComponentId(mod?.value.type, id),
+									tab: key
+								})
+							}
+						: undefined}
+				/>
+			{/if}
 			{#if mock?.enabled}
 				<Popover notClickable>
 					<button
 						transition:fade|local={{ duration: 200 }}
-						class="center-center bg-surface rounded border border-gray-400 text-secondary px-1 py-0.5"
+						class="center-center h-5 px-1 rounded-md border bg-surface text-secondary"
 						onclick={() => {
 							outputPicker?.toggleOpen()
 						}}
@@ -323,6 +362,7 @@
 			<FlowModuleSchemaItemViewer
 				{label}
 				{path}
+				{pathHref}
 				{id}
 				{bold}
 				bind:editId
@@ -338,7 +378,7 @@
 				<OutputPicker
 					bind:this={outputPicker}
 					{selected}
-					{hover}
+					hover={hover || settingsMenuOpen}
 					{isConnectingCandidate}
 					{historyOpen}
 					{inputTransform}

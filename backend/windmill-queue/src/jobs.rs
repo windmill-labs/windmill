@@ -13,7 +13,6 @@ use std::{collections::HashMap, sync::Arc, vec};
 use anyhow::Context;
 use async_recursion::async_recursion;
 use chrono::{DateTime, Utc};
-use futures::future::TryFutureExt;
 use itertools::Itertools;
 #[cfg(feature = "prometheus")]
 use prometheus::IntCounter;
@@ -44,7 +43,7 @@ use windmill_common::bench::BenchmarkIter;
 use windmill_common::jobs::{
     args_contain_nul, normalize_nul_in_args, sanitize_untrusted_args, script_path_to_payload,
     JobTriggerKind, TriggerKindLabel, EMAIL_ERROR_HANDLER_USER_EMAIL, FLOW_TIMEOUT_CANCELER,
-    MODULES_ARG,
+    MODULES_ARG, TEMP_SCRIPT_REFS_ARG,
 };
 use windmill_common::min_version::{
     MIN_VERSION_SUPPORTS_DEBOUNCING, MIN_VERSION_SUPPORTS_DEBOUNCING_V2,
@@ -55,7 +54,7 @@ use windmill_common::runnable_settings::{
 };
 use windmill_common::triggers::TriggerMetadata;
 use windmill_common::utils::{calculate_hash, configure_client, now_from_db, strip_json_nul};
-use windmill_common::variables::omit_untrusted_interpolation;
+use windmill_common::variables::{omit_untrusted_interpolation, omit_untrusted_text};
 use windmill_common::worker::Connection;
 
 use windmill_common::otel_oss::{
@@ -76,7 +75,7 @@ use windmill_common::{
         add_virtual_items_if_necessary, FlowModule, FlowModuleValue, FlowValue, InputTransform,
         Retry, StopAfterIf,
     },
-    jobs::{get_payload_tag_from_prefixed_path, JobKind, JobPayload, RawCode},
+    jobs::{runnable_ref_to_payload, JobKind, JobPayload, RawCode, RunOrigin},
     min_version::{MIN_VERSION_IS_AT_LEAST_1_432, MIN_VERSION_IS_AT_LEAST_1_440},
     runnable_ref::RunnableRef,
     schedule::Schedule,
@@ -85,8 +84,9 @@ use windmill_common::{
     utils::{not_found_if_none, report_critical_error, StripPath, WarnAfterExt},
     worker::{
         to_raw_value, CLOUD_HOSTED, DEPENDENCY_JOB_TAG, DISABLE_FLOW_SCRIPT, NO_LOGS,
-        PREVIEW_TAGS_OVERRIDE, WORKER_PULL_QUERIES, WORKER_PULL_QUERIES_FAIRNESS,
-        WORKER_SUSPENDED_PULL_QUERY, WORKSPACE_FAIRNESS_OVERLOADED,
+        PREVIEW_TAGS_OVERRIDE, WORKER_CONFIG, WORKER_PULL_QUERIES, WORKER_PULL_QUERIES_FAIRNESS,
+        WORKER_SUSPENDED_PULL_QUERY, WORKER_SUSPENDED_PULL_QUERY_FAIRNESS,
+        WORKSPACE_FAIRNESS_OVERLOADED,
     },
     DB, METRICS_ENABLED,
 };
@@ -94,6 +94,9 @@ use windmill_common::{
 use backon::ConstantBuilder;
 use backon::{BackoffBuilder, Retryable};
 
+use crate::failed_only_restart::{
+    create_failed_only_module, refuse_failed_only_on_outdated_workers,
+};
 use crate::flow_status::{update_flow_status_in_progress, update_workflow_as_code_status};
 use crate::schedule::{get_schedule_opt, push_scheduled_job};
 use crate::tags::per_workspace_tag;
@@ -238,7 +241,7 @@ pub async fn cancel_single_job<'c>(
             let reason: String = reason
                 .clone()
                 .unwrap_or_else(|| "unexplicited reasons".to_string());
-            let e = serde_json::json!({"message": format!("Job canceled: {reason} by {username}"), "name": "Canceled", "reason": reason, "canceler": username});
+            let e = canceled_result(Some(&reason), Some(&username));
 
             append_logs(
                 &job_running.id,
@@ -670,40 +673,63 @@ pub async fn push_periodic_bash_job<'c>(
     Ok(uuid)
 }
 
-pub async fn cancel_persistent_script_jobs<'c>(
+/// `admit` is called with the runs each batch found, before any of them is touched, and returns
+/// the ones to cancel; an error from it cancels none of that batch. The cancel itself runs on the
+/// root pool, so `admit` is where the caller's access to those runs must be checked.
+pub async fn cancel_persistent_script_jobs<F, Fut>(
     username: &str,
     reason: Option<String>,
     script_path: &str,
     w_id: &str,
     db: &Pool<Postgres>,
-) -> error::Result<Vec<Uuid>> {
+    mut admit: F,
+) -> error::Result<Vec<Uuid>>
+where
+    F: FnMut(Vec<Uuid>) -> Fut,
+    Fut: Future<Output = error::Result<Vec<Uuid>>>,
+{
     // There can be only one perpetual script run per 10 seconds window. We execute the cancel twice with 5s interval
     // to avoid the case of a job _about to be restarted_ when the first cancel is run.
-    let cancelled_job_ids_first_batch =
-        cancel_persistent_script_jobs_internal(username, reason.clone(), script_path, w_id, db)
-            .await?;
+    let cancelled_job_ids_first_batch = cancel_persistent_script_jobs_internal(
+        username,
+        reason.clone(),
+        script_path,
+        w_id,
+        db,
+        &mut admit,
+    )
+    .await?;
     sleep(std::time::Duration::from_secs(5)).await;
-    let cancelled_job_ids_second_batch =
-        cancel_persistent_script_jobs_internal(username, reason.clone(), script_path, w_id, db)
-            .await?;
+    let cancelled_job_ids_second_batch = cancel_persistent_script_jobs_internal(
+        username,
+        reason.clone(),
+        script_path,
+        w_id,
+        db,
+        &mut admit,
+    )
+    .await?;
     return Ok(cancelled_job_ids_first_batch
         .into_iter()
         .chain(cancelled_job_ids_second_batch)
         .collect_vec());
 }
 
-async fn cancel_persistent_script_jobs_internal<'c>(
+async fn cancel_persistent_script_jobs_internal<F, Fut>(
     username: &str,
     reason: Option<String>,
     script_path: &str,
     w_id: &str,
     db: &Pool<Postgres>,
-) -> error::Result<Vec<Uuid>> {
-    let mut tx = db.begin().await?;
-
-    // we could have retrieved the job IDs in the first query where we retrieve the hashes, but just in case a job was inserted in the queue right in-between the two above query, we re-do the fetch here
+    admit: &mut F,
+) -> error::Result<Vec<Uuid>>
+where
+    F: FnMut(Vec<Uuid>) -> Fut,
+    Fut: Future<Output = error::Result<Vec<Uuid>>>,
+{
     // Only the loops: a dependency job of this script shares its path, and a run of a version that
-    // does not restart itself ends on its own.
+    // does not restart itself ends on its own. A run that ends before the cancel below reaches it
+    // is skipped by `cancel_job`; its restart is caught by the next batch.
     let jobs_to_cancel = sqlx::query_scalar::<_, Uuid>(
         "SELECT j.id FROM v2_job_queue q JOIN v2_job j USING (id) \
          JOIN script s ON s.workspace_id = j.workspace_id AND s.hash = j.runnable_id \
@@ -712,10 +738,12 @@ async fn cancel_persistent_script_jobs_internal<'c>(
     )
     .bind(w_id)
     .bind(script_path)
-    .fetch_all(&mut *tx)
+    .fetch_all(db)
     .await?;
 
-    // Then we cancel all the jobs currently in the queue, one by one
+    let jobs_to_cancel = admit(jobs_to_cancel).await?;
+
+    let mut tx = db.begin().await?;
     for queued_job_id in jobs_to_cancel.clone() {
         let (new_tx, _) = cancel_job(
             username,
@@ -743,7 +771,8 @@ async fn cancel_persistent_script_jobs_internal<'c>(
 /// Carries the authority of the deploy, which every caller has authorized: it cancels and pushes
 /// runs at `script_path` without an `Authed` of its own. A replacement runs as the deployed
 /// version's identity when it names one and otherwise as the identity of the run it replaces, and
-/// a run only moves to a tag that identity may use.
+/// a run only moves to a tag that identity may use. A run that has its identity from its own
+/// version's `on_behalf_of` only moves when the deploy names one too or comes from that identity.
 ///
 /// Errors are logged, never returned: a deploy stands whatever happens to the runs of its earlier
 /// versions.
@@ -797,8 +826,9 @@ async fn restart_perpetual_runs_at_path(
     // Built the way a run of this path is built anywhere else, so the next run takes the deployed
     // version's tag, timeout, language and identity. Whether its preprocessor runs is decided per
     // run, below.
+    let script = RunnableRef::from_path(script_path, false)?;
     let (mut payload, tag, _, _, timeout, on_behalf_of) =
-        script_path_to_payload(script_path, None, db.clone(), w_id, None).await?;
+        script_path_to_payload(&script, RunOrigin::Deployed, None, db.clone(), w_id, None).await?;
     // A replacement continues a loop rather than answering a trigger, and every perpetual restart
     // is pushed without debouncing for that reason. Deployed settings here would debounce the
     // loops at this path against each other and collapse those that share arguments into one.
@@ -827,7 +857,7 @@ async fn restart_perpetual_runs_at_path(
         "SELECT q.id AS \"id!\", j.created_by, j.permissioned_as, j.permissioned_as_email, \
          j.trigger, j.trigger_kind AS \"trigger_kind: TriggerKindLabel\", j.preprocessed, \
          j.args AS \"args: sqlx::types::Json<HashMap<String, Box<RawValue>>>\", \
-         p.job_token_scopes AS \"job_token_scopes?\" \
+         p.job_token_scopes AS \"job_token_scopes?\", s.on_behalf_of AS version_on_behalf_of \
          FROM v2_job_queue q JOIN v2_job j USING (id) \
          JOIN script s ON s.workspace_id = j.workspace_id AND s.hash = j.runnable_id \
          LEFT JOIN job_perms p ON p.job_id = q.id \
@@ -896,6 +926,8 @@ struct PerpetualRunToRestart {
     args: Option<sqlx::types::Json<HashMap<String, Box<RawValue>>>>,
     /// Its effective token scopes: the replacement never holds a wider token.
     job_token_scopes: Option<Vec<String>>,
+    /// The identity its own version runs as, if that version names one.
+    version_on_behalf_of: Option<String>,
 }
 
 /// What every run at the path moves to.
@@ -918,10 +950,36 @@ async fn restart_perpetual_run(
     let RestartOnVersion { payload, tag, timeout, dedicated_worker, on_behalf_of } = version;
     let (email, permissioned_as) = match on_behalf_of {
         Some(obo) => (obo.email.clone(), obo.permissioned_as.clone()),
-        None => (
-            run.permissioned_as_email.clone(),
-            run.permissioned_as.clone(),
-        ),
+        None => {
+            // That identity belongs to the code of the run's own version: another deployer's
+            // code must not inherit it.
+            if let Some(obo) = run.version_on_behalf_of.as_deref().filter(|obo| {
+                *obo != windmill_common::users::username_to_permissioned_as(deployed_by)
+            }) {
+                tracing::warn!(
+                    "Perpetual run {} stays on its version: it runs as its version's \
+                     on_behalf_of and the deployed version of {script_path} names none",
+                    run.id
+                );
+                append_logs(
+                    &run.id,
+                    w_id,
+                    format!(
+                        "\nThis perpetual run keeps its current version: that version runs as \
+                         {obo}, and the version deployed by {deployed_by} sets no run on behalf \
+                         of. Redeploy with run on behalf of {obo}, have {obo} deploy it, or \
+                         cancel and restart the run.\n"
+                    ),
+                    &Connection::from(db.clone()),
+                )
+                .await;
+                return Ok(());
+            }
+            (
+                run.permissioned_as_email.clone(),
+                run.permissioned_as.clone(),
+            )
+        }
     };
     let args = run.args.clone().map(|args| args.0).unwrap_or_default();
     // The run's own tag was checked when the loop started; the deployed version's has not
@@ -930,8 +988,8 @@ async fn restart_perpetual_run(
     // tag is the script's own and names no worker group to gain access to.
     if dedicated_worker != Some(true) {
         if let Some(tag) = tag.filter(|tag| !tag.is_empty()) {
-            let is_super_admin = windmill_common::auth::is_super_admin_email(db, &email).await?;
-            if let Err(e) = check_tag_available_for_push(
+            let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(&email);
+            let checked = check_tag_available_for_push(
                 db,
                 w_id,
                 tag,
@@ -939,8 +997,8 @@ async fn restart_perpetual_run(
                 is_super_admin,
                 None,
             )
-            .await
-            {
+            .await;
+            if let Err(e) = checked {
                 tracing::warn!(
                     "Perpetual run {} stays on its version: the deployed version of \
                      {script_path} has tag {tag}: {e}",
@@ -1400,8 +1458,8 @@ lazy_static::lazy_static! {
     static ref RESTART_UNLESS_CANCELLED_CACHE: Cache<(i64, String), (bool, Option<i32>, Option<Vec<String>>)> = Cache::new(10000);
 
     // Cache for workspace error handler settings with 60s TTL
-    // Key: workspace_id, Value: (error_handler, error_handler_extra_args, error_handler_muted_on_cancel, error_handler_muted_on_user_path, report_to_instance_alerts, expiry_timestamp)
-    static ref WORKSPACE_ERROR_HANDLER_CACHE: Cache<String, (Option<String>, Option<Json<Box<RawValue>>>, bool, bool, bool, i64)> = Cache::new(1000);
+    // Key: workspace_id, Value: (settings, expiry_timestamp)
+    static ref WORKSPACE_ERROR_HANDLER_CACHE: Cache<String, (WorkspaceErrorHandler, i64)> = Cache::new(1000);
 
     // Best-effort per-worker throttle for the instance-channel fallback: a flapping runnable
     // would otherwise turn every failure into outbound Slack/SMTP traffic on channels shared by
@@ -1540,6 +1598,18 @@ pub async fn add_completed_job<T: Serialize + Send + Sync + ValidableJson>(
         .await
         {
             tracing::error!("Error auto-resolving native retry chain {root}: {e:#}");
+        }
+    }
+    if success
+        && !skipped
+        && !completed_job.is_flow_step()
+        && matches!(completed_job.kind, JobKind::Flow | JobKind::FlowPreview)
+    {
+        if let Err(e) = resolve_restarted_flows_if_succeeded(db, completed_job.id).await {
+            tracing::error!(
+                "Error auto-resolving the flows restarted as {}: {e:#}",
+                completed_job.id
+            );
         }
     }
 
@@ -1926,7 +1996,12 @@ async fn commit_completed_job<T: Serialize + Send + Sync + ValidableJson>(
                         .await;
                 }
             } else {
-                tracing::error!("Could not apply schedule recovery handler: {}", err);
+                tracing::error!(
+                    "Could not apply the success or recovery handler of schedule {} in {} after job {}: {err}",
+                    schedule.path,
+                    completed_job.workspace_id,
+                    completed_job.id
+                );
             }
         };
     }
@@ -2402,6 +2477,72 @@ async fn restart_job_if_perpetual_inner(
     Ok(())
 }
 
+const MAX_RESTART_CHAIN: usize = 20;
+
+/// Resolves the failed flow a successful "restart from step" was made from, and the failed
+/// restarts before it: a failed restart can itself be restarted, so the walk follows
+/// `flow_status.restarted_from` back until a run that did not fail. One primary-key lookup per
+/// hop rather than a recursive CTE, whose plan could scan every failure of the instance.
+/// `DO NOTHING` keeps a resolution someone already explained.
+///
+/// It writes through a privileged pool, so it takes only the id of a completed job and reads
+/// everything that decides what to resolve (status, workspace, kind, path) from the database:
+/// any caller may pass any id, and a job that is not a successful top-level flow resolves nothing.
+pub async fn resolve_restarted_flows_if_succeeded(
+    db: &Pool<Postgres>,
+    job_id: Uuid,
+) -> Result<(), Error> {
+    let Some(restart) = sqlx::query!(
+        "SELECT (c.flow_status->'restarted_from'->>'flow_job_id')::uuid AS restarted_from,
+                c.workspace_id, j.kind AS \"kind: JobKind\", j.runnable_path
+            FROM v2_job_completed c
+            JOIN v2_job j ON j.id = c.id
+            WHERE c.id = $1 AND c.status = 'success' AND j.flow_step_id IS NULL
+                AND j.kind IN ('flow', 'flowpreview')",
+        job_id,
+    )
+    .fetch_optional(db)
+    .await?
+    else {
+        return Ok(());
+    };
+    let mut restarted_as = job_id;
+    let mut source = restart.restarted_from;
+    for _ in 0..MAX_RESTART_CHAIN {
+        let Some(id) = source else { break };
+        // Resolution is a top-level triage state, as in `resolve_completed_jobs`. The same kind
+        // and path are what make the success evidence: a flow preview runs whatever definition
+        // its request carried, so it may only resolve other previews of that path.
+        source = sqlx::query_scalar!(
+            "WITH failed AS (
+                SELECT c.id, c.workspace_id,
+                        (c.flow_status->'restarted_from'->>'flow_job_id')::uuid AS restarted_from
+                    FROM v2_job_completed c
+                    JOIN v2_job j ON j.id = c.id
+                    WHERE c.id = $1 AND c.workspace_id = $2 AND c.status = 'failure'
+                        AND j.flow_step_id IS NULL
+                        AND j.kind = $4
+                        AND j.runnable_path IS NOT DISTINCT FROM $5
+            ), resolved AS (
+                INSERT INTO job_resolution (job_id, workspace_id, resolved_by, note, automatic)
+                    SELECT id, workspace_id, NULL, $3, true FROM failed
+                ON CONFLICT (job_id) DO NOTHING
+            )
+            SELECT restarted_from FROM failed",
+            id,
+            &restart.workspace_id,
+            format!("Restarted as {restarted_as}"),
+            restart.kind.clone() as JobKind,
+            restart.runnable_path.as_deref(),
+        )
+        .fetch_optional(db)
+        .await?
+        .flatten();
+        restarted_as = id;
+    }
+    Ok(())
+}
+
 /// Marks the failures a succeeding native retry attempt superseded as resolved, so
 /// triage surfaces stop showing red for a chain that ultimately worked. `automatic` is set
 /// so the UI can say so without reading `resolved_by`, which is NULL for every manual CE
@@ -2477,13 +2618,17 @@ pub async fn resolve_retry_chain_if_succeeded(
 
 /// Evaluate a `retry_if` JS expression. `result`/`previous_result` are the
 /// failure output and `flow_input` the job args. Defaults to retrying on eval
-/// error (an unevaluable gate shouldn't silently swallow retries).
+/// error (an unevaluable gate shouldn't silently swallow retries). An expression
+/// stopped at its time limit does not retry: evaluating it again for each attempt
+/// would only hit the same limit. That outcome is returned as a line for the job's
+/// logs, so it is not silent.
 #[cfg(feature = "quickjs")]
 async fn eval_retry_if(
+    workspace: &str,
     expr: &str,
     result: Option<&serde_json::value::RawValue>,
     args: &HashMap<String, Box<serde_json::value::RawValue>>,
-) -> bool {
+) -> Result<bool, String> {
     let result_val = result
         .and_then(|r| serde_json::from_str::<serde_json::Value>(r.get()).ok())
         .unwrap_or(serde_json::Value::Null);
@@ -2494,11 +2639,14 @@ async fn eval_retry_if(
         "flow_input".to_string(),
         serde_json::to_value(args).unwrap_or(serde_json::Value::Null),
     );
-    match windmill_jseval::eval_simple_js(format!("Boolean({expr})"), globals).await {
-        Ok(v) => v.get() == "true",
+    match windmill_jseval::eval_simple_js(workspace, format!("Boolean({expr})"), globals).await {
+        Ok(v) => Ok(v.get() == "true"),
+        Err(e) if windmill_jseval::is_time_limit(&e) => Err(format!(
+            "\nNot retried: the retry_if expression was stopped. {e}\n"
+        )),
         Err(e) => {
             tracing::warn!("Failed to evaluate retry_if expression, retrying anyway: {e:#}");
-            true
+            Ok(true)
         }
     }
 }
@@ -2508,12 +2656,13 @@ async fn eval_retry_if(
 /// so this is not reached in practice; we fail closed and do not retry.
 #[cfg(not(feature = "quickjs"))]
 async fn eval_retry_if(
+    _workspace: &str,
     _expr: &str,
     _result: Option<&serde_json::value::RawValue>,
     _args: &HashMap<String, Box<serde_json::value::RawValue>>,
-) -> bool {
+) -> Result<bool, String> {
     tracing::warn!("retry_if is unsupported without the quickjs feature; not retrying");
-    false
+    Ok(false)
 }
 
 /// The first attempt of `job`'s native retry chain, which every later attempt is pushed
@@ -2628,8 +2777,13 @@ pub async fn maybe_enqueue_native_script_retry(
     // expression and fails closed (no retry).
     if let Some(retry_if) = policy.retry_if.as_ref() {
         let result = result_fn();
-        if !eval_retry_if(&retry_if.expr, result.as_deref(), &args.0).await {
-            return Ok(false);
+        match eval_retry_if(&job.workspace_id, &retry_if.expr, result.as_deref(), &args.0).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(line) => {
+                append_logs(&job.id, &job.workspace_id, line, &db.clone().into()).await;
+                return Ok(false);
+            }
         }
     }
 
@@ -2963,24 +3117,26 @@ pub async fn report_error_to_workspace_handler_or_critical_side_channel(
     }
 }
 
+#[derive(Clone)]
+struct WorkspaceErrorHandler {
+    path: Option<String>,
+    extra_args: Option<Json<Box<RawValue>>>,
+    muted_on_cancel: bool,
+    muted_on_user_path: bool,
+    muted_on_ui_runs: bool,
+    report_to_instance_alerts: bool,
+}
+
 async fn fetch_error_handler_from_db(
     db: &Pool<Postgres>,
     w_id: &str,
-) -> Result<
-    (
-        Option<String>,
-        Option<Json<Box<RawValue>>>,
-        bool,
-        bool,
-        bool,
-    ),
-    Error,
-> {
+) -> Result<WorkspaceErrorHandler, Error> {
     sqlx::query_as::<
         _,
         (
             Option<String>,
             Option<Json<Box<RawValue>>>,
+            Option<bool>,
             Option<bool>,
             Option<bool>,
             bool,
@@ -2992,6 +3148,7 @@ async fn fetch_error_handler_from_db(
             (error_handler->'extra_args')::text::json,
             (error_handler->>'muted_on_cancel')::boolean,
             (error_handler->>'muted_on_user_path')::boolean,
+            (error_handler->>'muted_on_ui_runs')::boolean,
             ws.error_handler_fallback_to_instance_alerts AND w.parent_workspace_id IS NULL
         FROM workspace_settings ws
         JOIN workspace w ON w.id = ws.workspace_id
@@ -3003,14 +3160,20 @@ async fn fetch_error_handler_from_db(
     .await
     .context("fetching error handler info from workspace_settings")?
     .map(
-        |(path, extra_args, muted_on_cancel, muted_on_user_path, report_to_instance_alerts)| {
-            (
-                path,
-                extra_args,
-                muted_on_cancel.unwrap_or(false),
-                muted_on_user_path.unwrap_or(false),
-                report_to_instance_alerts,
-            )
+        |(
+            path,
+            extra_args,
+            muted_on_cancel,
+            muted_on_user_path,
+            muted_on_ui_runs,
+            report_to_instance_alerts,
+        )| WorkspaceErrorHandler {
+            path,
+            extra_args,
+            muted_on_cancel: muted_on_cancel.unwrap_or(false),
+            muted_on_user_path: muted_on_user_path.unwrap_or(false),
+            muted_on_ui_runs: muted_on_ui_runs.unwrap_or(false),
+            report_to_instance_alerts,
         },
     )
     .ok_or_else(|| Error::internal_err(format!("no workspace settings for id {w_id}")))
@@ -3025,39 +3188,25 @@ pub async fn send_error_to_workspace_handler<'a, 'c, T: Serialize + Send + Sync>
     let w_id = &queued_job.workspace_id;
 
     let now = chrono::Utc::now().timestamp();
-    let (
-        error_handler,
-        error_handler_extra_args,
-        error_handler_muted_on_cancel,
-        error_handler_muted_on_user_path,
-        report_to_instance_alerts,
-    ) = if let Some(cached) = WORKSPACE_ERROR_HANDLER_CACHE.get(w_id) {
-        if cached.5 > now {
-            (
-                cached.0.clone(),
-                cached.1.clone(),
-                cached.2,
-                cached.3,
-                cached.4,
-            )
-        } else {
-            let row = fetch_error_handler_from_db(db, w_id).await?;
-            let expiry = now + WORKSPACE_HANDLER_CACHE_TTL_SECONDS;
+    let handler = match WORKSPACE_ERROR_HANDLER_CACHE.get(w_id) {
+        Some((handler, expiry)) if expiry > now => handler,
+        _ => {
+            let handler = fetch_error_handler_from_db(db, w_id).await?;
             WORKSPACE_ERROR_HANDLER_CACHE.insert(
                 w_id.clone(),
-                (row.0.clone(), row.1.clone(), row.2, row.3, row.4, expiry),
+                (handler.clone(), now + WORKSPACE_HANDLER_CACHE_TTL_SECONDS),
             );
-            row
+            handler
         }
-    } else {
-        let row = fetch_error_handler_from_db(db, w_id).await?;
-        let expiry = now + WORKSPACE_HANDLER_CACHE_TTL_SECONDS;
-        WORKSPACE_ERROR_HANDLER_CACHE.insert(
-            w_id.clone(),
-            (row.0.clone(), row.1.clone(), row.2, row.3, row.4, expiry),
-        );
-        row
     };
+    let WorkspaceErrorHandler {
+        path: error_handler,
+        extra_args: error_handler_extra_args,
+        muted_on_cancel,
+        muted_on_user_path,
+        muted_on_ui_runs,
+        report_to_instance_alerts,
+    } = handler;
 
     // Nothing to do for the vast majority of workspaces, and returning here keeps the
     // per-runnable mute lookup below off the path of every failed job.
@@ -3065,17 +3214,26 @@ pub async fn send_error_to_workspace_handler<'a, 'c, T: Serialize + Send + Sync>
         return Ok(());
     }
 
-    if is_canceled && error_handler_muted_on_cancel {
+    if is_canceled && muted_on_cancel {
         return Ok(());
     }
 
     // Skip error handler for scripts/flows starting with u/
-    if error_handler_muted_on_user_path {
+    if muted_on_user_path {
         if let Some(ref path) = queued_job.runnable_path {
             if path.starts_with("u/") {
                 return Ok(());
             }
         }
+    }
+
+    if muted_on_ui_runs
+        && queued_job
+            .trigger_kind
+            .as_ref()
+            .is_some_and(|k| k.is(JobTriggerKind::Ui))
+    {
+        return Ok(());
     }
 
     let ws_error_handler_muted: Option<bool> = match queued_job.kind {
@@ -3548,6 +3706,85 @@ async fn error_handler_identity(
     Ok((email.to_string(), ERROR_HANDLER_USER_GROUP.to_string()))
 }
 
+/// Adds the `extra_args` configured for `handler` to `extra`, the args the server sets for it.
+/// Those and `server_keys` (args the server passes in the job's own args) keep the server's value.
+/// With `author_run_as` = `(author, run_as)`, args a schedule's author wrote for a handler running
+/// as another identity go through [`crate::schedule::args_chosen_by`]: the built-in handler
+/// identities can read what members cannot. A preset Slack handler keeps the workspace bot token in
+/// `slack`, which is what its identity reads. Returns a line for the handler job's log.
+pub async fn add_handler_extra_args(
+    db: &Pool<Postgres>,
+    w_id: &str,
+    handler: &RunnableRef,
+    extra: &mut HashMap<String, Box<RawValue>>,
+    server_keys: &[&str],
+    extra_args: Option<Json<Box<RawValue>>>,
+    author_run_as: Option<(&str, &str)>,
+) -> error::Result<Option<String>> {
+    let Some(extra_args) = extra_args else {
+        return Ok(None);
+    };
+    let Ok(mut args) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(extra_args.get())
+    else {
+        return Err(error::Error::ExecutionErr(
+            "args of scripts needs to be dict".to_string(),
+        ));
+    };
+    let mut set_by_server = args
+        .keys()
+        .filter(|k| extra.contains_key(*k) || server_keys.contains(&k.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    set_by_server.sort();
+    for k in &set_by_server {
+        args.remove(k);
+    }
+    let mut log = (!set_by_server.is_empty()).then(|| {
+        format!(
+            "Windmill sets {} for this handler, so the configured value was not passed.\n",
+            set_by_server.iter().map(|k| format!("`{k}`")).join(", ")
+        )
+    });
+    if let Some((author, run_as)) = author_run_as.filter(|(a, r)| a != r) {
+        let bot_token = format!(
+            "$res:{}",
+            windmill_common::oauth2::WORKSPACE_SLACK_BOT_TOKEN_PATH
+        );
+        let keeps_bot_token = handler
+            .preset_handler()
+            .is_some_and(|p| p.ends_with("-slack"))
+            && args.get("slack").is_some_and(|v| {
+                serde_json::from_str::<String>(v.get()).is_ok_and(|s| s == bot_token)
+            });
+        let slack_bot = keeps_bot_token
+            .then(|| args.remove_entry("slack"))
+            .flatten();
+        let chosen;
+        (args, chosen) = crate::schedule::args_chosen_by(
+            &mut *db.acquire().await?,
+            w_id,
+            author,
+            run_as,
+            &format!("Handler {}", handler.prefixed()),
+            args,
+        )
+        .await?;
+        args.extend(slack_bot);
+        log = match (log, chosen) {
+            (Some(a), Some(b)) => Some(a + b.as_str()),
+            (a, b) => a.or(b),
+        };
+    }
+    extra.extend(args);
+    Ok(log)
+}
+
+async fn append_handler_log(db: &Pool<Postgres>, job_id: &Uuid, w_id: &str, log: Option<String>) {
+    if let Some(log) = log {
+        append_logs(job_id, w_id, log, &db.into()).await;
+    }
+}
+
 pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
     db: &Pool<Postgres>,
     job_id: Uuid,
@@ -3572,7 +3809,7 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
         w_id
     };
     let (payload, tag, on_behalf_of) =
-        get_payload_tag_from_prefixed_path(&on_failure.prefixed(), db, handler_w_id).await?;
+        runnable_ref_to_payload(on_failure, RunOrigin::Deployed, db, handler_w_id).await?;
 
     let mut extra = HashMap::new();
     if let Some(schedule_path) = schedule_path {
@@ -3589,18 +3826,6 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
         extra.insert("failed_times".to_string(), to_raw_value(&failed_times));
     }
 
-    if let Some(args_v) = extra_args {
-        if let Ok(args_m) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(args_v.get()) {
-            extra.extend(args_m);
-        } else {
-            return Err(error::Error::ExecutionErr(
-                "args of scripts needs to be dict".to_string(),
-            ));
-        }
-    }
-
-    let result = sanitize_result(result);
-
     let (email, permissioned_as) = if let Some(on_behalf_of) = on_behalf_of {
         (on_behalf_of.email, on_behalf_of.permissioned_as)
     } else {
@@ -3614,13 +3839,35 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
         .await?
     };
 
+    let log = add_handler_extra_args(
+        db,
+        w_id,
+        on_failure,
+        &mut extra,
+        &["error"],
+        extra_args,
+        schedule_permissioned_as.map(|a| (a, permissioned_as.as_str())),
+    )
+    .await?;
+
+    let result = sanitize_result(result);
+    let args = PushArgs { extra: Some(extra), args: &result };
+    check_tag_reserved_for_push(
+        db,
+        handler_w_id,
+        routed_tag(&payload, tag.as_deref(), None),
+        &args,
+        windmill_common::auth::run_identity_lifts_tag_restrictions(&email),
+    )
+    .await?;
+
     let tx = PushIsolationLevel::IsolatedRoot(db.clone());
     let (uuid, tx) = push(
         &db,
         tx,
         handler_w_id,
         payload,
-        PushArgs { extra: Some(extra), args: &result },
+        args,
         if is_global_error_handler {
             GLOBAL_ERROR_HANDLER_USERNAME
         } else if schedule_permissioned_as.is_some() {
@@ -3655,6 +3902,7 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
     )
     .await?;
     tx.commit().await?;
+    append_handler_log(db, &uuid, handler_w_id, log).await;
     return Ok(uuid);
 }
 
@@ -3687,7 +3935,7 @@ pub(crate) async fn push_variable_expiration_handler<'c>(
     // `$res:` references, which is how the handler gets its token.
     let mut extra = omit_untrusted_interpolation(
         serde_json::from_value(serde_json::to_value(expiring)?)?,
-        "The following resource has been omitted for security reasons: ",
+        windmill_common::variables::UNRESOLVED_RESOURCE,
     );
 
     if let Some(args_v) = extra_args {
@@ -3714,6 +3962,14 @@ pub(crate) async fn push_variable_expiration_handler<'c>(
 
     let empty: HashMap<String, Box<RawValue>> = HashMap::new();
     let args = PushArgs { extra: Some(extra), args: &empty };
+    check_tag_reserved_for_push(
+        db,
+        w_id,
+        routed_tag(&payload, tag.as_deref(), None),
+        &args,
+        windmill_common::auth::run_identity_lifts_tag_restrictions(email),
+    )
+    .await?;
     push(
         db,
         PushIsolationLevel::Transaction(tx),
@@ -3767,7 +4023,7 @@ pub async fn push_success_handler<'a, 'c, T: Serialize + Send + Sync>(
     priority: Option<i16>,
 ) -> windmill_common::error::Result<Uuid> {
     let (payload, tag, on_behalf_of) =
-        get_payload_tag_from_prefixed_path(&on_success.prefixed(), db, w_id).await?;
+        runnable_ref_to_payload(on_success, RunOrigin::Deployed, db, w_id).await?;
 
     let mut extra = HashMap::new();
     if let Some(schedule_path) = schedule_path {
@@ -3780,15 +4036,8 @@ pub async fn push_success_handler<'a, 'c, T: Serialize + Send + Sync>(
     extra.insert("started_at".to_string(), to_raw_value(&started_at));
     extra.insert("email".to_string(), to_raw_value(&email));
 
-    if let Some(args_v) = extra_args {
-        if let Ok(args_m) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(args_v.get()) {
-            extra.extend(args_m);
-        } else {
-            return Err(error::Error::ExecutionErr(
-                "args of scripts needs to be dict".to_string(),
-            ));
-        }
-    }
+    let log =
+        add_handler_extra_args(db, w_id, on_success, &mut extra, &[], extra_args, None).await?;
 
     let result = sanitize_result(result);
 
@@ -3804,13 +4053,23 @@ pub async fn push_success_handler<'a, 'c, T: Serialize + Send + Sync>(
         )
     };
 
+    let args = PushArgs { extra: Some(extra), args: &result };
+    check_tag_reserved_for_push(
+        db,
+        w_id,
+        routed_tag(&payload, tag.as_deref(), None),
+        &args,
+        windmill_common::auth::run_identity_lifts_tag_restrictions(email),
+    )
+    .await?;
+
     let tx = PushIsolationLevel::IsolatedRoot(db.clone());
     let (uuid, tx) = push(
         &db,
         tx,
         w_id,
         payload,
-        PushArgs { extra: Some(extra), args: &result },
+        args,
         SUCCESS_HANDLER_USERNAME,
         email,
         permissioned_as,
@@ -3839,6 +4098,7 @@ pub async fn push_success_handler<'a, 'c, T: Serialize + Send + Sync>(
     )
     .await?;
     tx.commit().await?;
+    append_handler_log(db, &uuid, w_id, log).await;
     return Ok(uuid);
 }
 
@@ -3846,12 +4106,10 @@ pub async fn push_success_handler<'a, 'c, T: Serialize + Send + Sync>(
 /// runs as its own identity.
 fn sanitize_result<T: Serialize + Send + Sync>(result: Json<&T>) -> HashMap<String, Box<RawValue>> {
     let as_str = serde_json::to_string(result.0).unwrap_or_else(|_| "{}".to_string());
-    let args = serde_json::from_str::<HashMap<String, Box<RawValue>>>(&as_str)
+    let mut args = serde_json::from_str::<HashMap<String, Box<RawValue>>>(&as_str)
         .unwrap_or_else(|_| [("error".to_string(), RawValue::from_string(as_str).unwrap())].into());
-    omit_untrusted_interpolation(
-        args,
-        "The following resource has been omitted for security reasons: ",
-    )
+    windmill_common::jobs::sanitize_untrusted_args(&mut args);
+    omit_untrusted_interpolation(args, windmill_common::variables::UNRESOLVED_RESOURCE)
 }
 
 // #[derive(Serialize)]
@@ -4209,9 +4467,8 @@ impl MiniPulledJob {
 
     pub async fn mark_as_started_if_step(&self, db: &DB) -> Result<(), Error> {
         if self.is_flow_step() {
-            let _ = update_flow_status_in_progress(
+            update_flow_status_in_progress(
                 db,
-                &self.workspace_id,
                 self.parent_job
                     .ok_or_else(|| Error::internal_err(format!("expected parent job")))?,
                 self.id,
@@ -4655,10 +4912,11 @@ impl PulledJobResult {
 
                 // No accumulation on this path: just clean up the batch rows.
                 sqlx::query!(
-                    "DELETE FROM v2_job_debounce_batch WHERE debounce_batch = (
+                    "DELETE FROM v2_job_debounce_batch b WHERE b.debounce_batch = (
                         SELECT debounce_batch FROM v2_job_debounce_batch WHERE id = $1
-                    )",
+                    ) AND EXISTS (SELECT 1 FROM v2_job j WHERE j.id = b.id AND j.workspace_id = $2)",
                     j_id,
+                    &j.workspace_id,
                 )
                 .execute(db)
                 .await?;
@@ -4697,6 +4955,8 @@ impl PulledJobResult {
                         UPDATE v2_job_debounce_batch SET consumed_at = now(), consumed_by = $1
                         WHERE debounce_batch = (SELECT debounce_batch FROM mine)
                           AND consumed_at IS NULL
+                          AND EXISTS (SELECT 1 FROM v2_job j
+                                      WHERE j.id = v2_job_debounce_batch.id AND j.workspace_id = $2)
                         RETURNING id
                     )
                     SELECT
@@ -4706,6 +4966,7 @@ impl PulledJobResult {
                         EXISTS (SELECT 1 FROM claimed WHERE id = $1) AS \"claimed_self!\"
                     ",
                     j_id,
+                    &j.workspace_id,
                 )
                 .fetch_one(&mut *tx)
                 .await?;
@@ -4731,9 +4992,10 @@ impl PulledJobResult {
 
                     let mut accumulated_arg: Vec<Box<RawValue>> = vec![];
                     for str_o in sqlx::query_scalar!(
-                        "SELECT args->>$2 FROM v2_job WHERE id = ANY($1)",
+                        "SELECT args->>$2 FROM v2_job WHERE id = ANY($1) AND workspace_id = $3",
                         &ids,
                         arg_name_to_accumulate,
+                        &j.workspace_id,
                     )
                     .fetch_all(&mut *tx)
                     .await?
@@ -4827,10 +5089,11 @@ impl PulledJobResult {
                 // Debounced but no args to accumulate (plain debounce / dependency job):
                 // consume the batch by removing this job's rows.
                 sqlx::query!(
-                    "DELETE FROM v2_job_debounce_batch WHERE debounce_batch = (
+                    "DELETE FROM v2_job_debounce_batch b WHERE b.debounce_batch = (
                         SELECT debounce_batch FROM v2_job_debounce_batch WHERE id = $1
-                    )",
+                    ) AND EXISTS (SELECT 1 FROM v2_job j WHERE j.id = b.id AND j.workspace_id = $2)",
                     j_id,
+                    &j.workspace_id,
                 )
                 .execute(db)
                 .await?;
@@ -4869,23 +5132,34 @@ async fn clone_runnable(j: &mut PulledJob, db: &DB) -> error::Result<()> {
             // An app is relocked in place: a raw app's bundle is stored under its version id,
             // so a copy minted here could never be published.
             JobKind::Dependencies | JobKind::AppDependencies => *base_hash,
-            JobKind::FlowDependencies => {
-                sqlx::query_scalar!(
-                    "INSERT INTO flow_version
-                    (workspace_id, path, value, schema, created_by)
+            // The flow row is locked so that a concurrent delete or rename either waits for the
+            // copy and moves it with the flow's other versions, or wins and no copy is made: one
+            // committed after it would sit at the path of a flow recreated there. A rename first
+            // updates the row without changing its key, which `FOR KEY SHARE` would not wait for.
+            JobKind::FlowDependencies => sqlx::query_scalar!(
+                "INSERT INTO flow_version
+                (workspace_id, path, value, schema, created_by)
 
-                    SELECT workspace_id, path, value, schema, created_by
-                    FROM flow_version WHERE path = $1 AND workspace_id = $2 AND id = $3
+                SELECT v.workspace_id, v.path, v.value, v.schema, v.created_by
+                FROM flow_version v
+                JOIN flow f ON f.workspace_id = v.workspace_id AND f.path = v.path
+                WHERE v.path = $1 AND v.workspace_id = $2 AND v.id = $3
+                FOR SHARE OF f
 
-                    RETURNING id
-                    ",
-                    j.runnable_path(),
-                    j.workspace_id,
-                    *base_hash,
-                )
-                .fetch_one(db)
-                .await?
-            }
+                RETURNING id
+                ",
+                j.runnable_path(),
+                j.workspace_id,
+                *base_hash,
+            )
+            .fetch_optional(db)
+            .await?
+            .ok_or_else(|| {
+                Error::NotFound(format!(
+                    "Flow {} was deleted before its relock",
+                    j.runnable_path()
+                ))
+            })?,
             _ => *base_hash,
         };
 
@@ -4955,10 +5229,10 @@ pub async fn pull(
                 };
 
                 if let Some(job) = job.as_ref() {
-                    if (job.is_flow() || job.is_dependency())
-                        && !(job.kind.is_preview()
-                            && PREVIEW_TAGS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed))
-                    {
+                    // An agent worker cannot drive a flow, so a flow preview on an agent's tag is
+                    // requeued too, preview tags override or not: the job keeps its tag in v2_job
+                    // for its steps.
+                    if job.is_flow() || job.is_dependency() {
                         let tag = match configured_dependency_job_tag(
                             &job.kind,
                             job.script_lang.as_ref(),
@@ -5156,14 +5430,30 @@ async fn pull_single_job_and_mark_as_running_no_concurrency_limit<'c>(
             tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
             return Ok((None, false));
         }
-        let r = if suspend_first {
+        let r = if !suspend_first {
+            None
+        } else if WORKER_CONFIG.load().fairness_reserve {
+            // Parked WAC parents and parallelism-capped flow branches resume only through this
+            // pull, so a reserve must resume the ones it started, but never the overloaded
+            // workspace's. Refreshed here too: after a successful resume the worker keeps
+            // resuming first, and would never reach the refresh below.
+            crate::workspace_fairness::maybe_refresh_overloaded(db);
+            let overloaded = WORKSPACE_FAIRNESS_OVERLOADED.load_full();
+            if overloaded.is_empty() {
+                None
+            } else {
+                sqlx::query_as::<_, PulledJob>(&WORKER_SUSPENDED_PULL_QUERY_FAIRNESS.load())
+                    .bind(worker_name)
+                    .bind(overloaded.as_slice())
+                    .fetch_optional(db)
+                    .await?
+            }
+        } else {
             // tracing::info!("Pulling job with query: {}", query);
             sqlx::query_as::<_, PulledJob>(&query)
                 .bind(worker_name)
                 .fetch_optional(db)
                 .await?
-        } else {
-            None
         };
 
         if r.is_none() {
@@ -5195,8 +5485,13 @@ async fn pull_single_job_and_mark_as_running_no_concurrency_limit<'c>(
             crate::workspace_fairness::maybe_refresh_overloaded(db);
             let overloaded = WORKSPACE_FAIRNESS_OVERLOADED.load_full();
             let fairness_active = !overloaded.is_empty();
+            let reserve = WORKER_CONFIG.load().fairness_reserve;
 
-            if fairness_active && !crate::workspace_fairness::should_admit_capped() {
+            if reserve && !fairness_active {
+                return Ok((None, false));
+            }
+
+            if fairness_active && (reserve || !crate::workspace_fairness::should_admit_capped()) {
                 let fairness_queries = WORKER_PULL_QUERIES_FAIRNESS.load();
                 let overloaded_slice: &[String] = overloaded.as_slice();
                 for query in fairness_queries.iter() {
@@ -5219,7 +5514,9 @@ async fn pull_single_job_and_mark_as_running_no_concurrency_limit<'c>(
                 }
             }
 
-            if highest_priority_job.is_none() {
+            // A reserve worker never falls back: that fallback is how a capped workspace gets
+            // back onto a worker.
+            if highest_priority_job.is_none() && !reserve {
                 // Standard pull path. Also acts as the fallback when fairness
                 // filtered out every candidate: prefer running a capped
                 // workspace's job over leaving a worker idle. (The cap is
@@ -5552,6 +5849,40 @@ pub async fn custom_concurrency_key(
     .await
 }
 
+/// A job's concurrency key, and whether its limit has held it back without letting it in yet.
+pub async fn concurrency_key_and_hold(
+    db: &Pool<Postgres>,
+    job_id: &Uuid,
+) -> windmill_common::error::Result<Option<(String, bool)>> {
+    let fut = async || {
+        sqlx::query!(
+            "SELECT key, original_scheduled_for IS NOT NULL AND released_at IS NULL AS \"held!\"
+            FROM concurrency_key WHERE job_id = $1",
+            job_id
+        )
+        .fetch_optional(db)
+        .await
+    };
+    fut.retry(
+        ConstantBuilder::default()
+            .with_delay(std::time::Duration::from_secs(3))
+            .with_max_times(5)
+            .build(),
+    )
+    .notify(|err, dur| {
+        tracing::error!(
+            "Could not get concurrency key for job {job_id}, retrying in {dur:#?}, err: {err:#?}"
+        );
+    })
+    .await
+    .map(|r| r.map(|r| (r.key, r.held)))
+    .map_err(|e| {
+        Error::internal_err(format!(
+            "Could not get concurrency key for job {job_id}: {e:#}"
+        ))
+    })
+}
+
 pub async fn concurrency_key(
     db: &Pool<Postgres>,
     id: &Uuid,
@@ -5658,25 +5989,25 @@ pub fn resolve_debounce_key<'b>(
         original_debounce_key
     );
 
-    // If debounce_key is not too long (< 255 chars), keep it as is, otherwise hash it.
-    // On cloud, we prepend "{workspace_id}:" so we must reserve space for that prefix
-    // to avoid exceeding the VARCHAR(255) column limit.
+    scope_debounce_key(workspace_id, original_debounce_key)
+}
+
+/// `debounce_key` holds every workspace's keys in one VARCHAR(255) primary key, so a key
+/// always carries its workspace, whatever the template or its arguments render to. The prefix
+/// is reserved before hashing an over-long key, so the stored key still fits the column.
+pub fn scope_debounce_key(workspace_id: &str, key: String) -> String {
     const MAX_DEBOUNCE_KEY_LENGTH: usize = 255;
 
-    #[cfg(feature = "cloud")]
     let prefix = format!("{workspace_id}:");
-    #[cfg(not(feature = "cloud"))]
-    let prefix = String::new();
+    let max_key_length = MAX_DEBOUNCE_KEY_LENGTH.saturating_sub(prefix.len());
 
-    let max_key_length = MAX_DEBOUNCE_KEY_LENGTH - prefix.len();
-
-    let resolved = if original_debounce_key.len() <= max_key_length {
-        original_debounce_key
+    let key = if key.len() <= max_key_length {
+        key
     } else {
-        let hash = calculate_hash(&original_debounce_key);
+        let hash = calculate_hash(&key);
         tracing::debug!(
             "Debounce key too long ({}), using hash: {}",
-            original_debounce_key.len(),
+            key.len(),
             hash
         );
         if hash.len() > max_key_length {
@@ -5686,8 +6017,7 @@ pub fn resolve_debounce_key<'b>(
         }
     };
 
-    let resolved = format!("{prefix}{resolved}");
-
+    let resolved = format!("{prefix}{key}");
     tracing::debug!("Final debounce key (len={}): {}", resolved.len(), resolved);
     resolved
 }
@@ -5787,10 +6117,9 @@ pub fn tag_reads_flow_expr(tag: &str) -> bool {
     tag.contains("$flow_expr[")
 }
 
-/// Renders the value at the dotted `path` below `root` as a dynamic tag component, shared by
-/// `$args[...]` and `$flow_expr[...]`: its JSON text with surrounding quotes trimmed, and empty
-/// once a segment is missing. Only object keys are followed, never array indexes.
-pub fn render_tag_path(root: Option<&RawValue>, path: &str) -> String {
+/// The JSON text of the value at the dotted `path` below `root`, empty once a segment is missing.
+/// Only object keys are followed, never array indexes.
+fn json_at_path(root: Option<&RawValue>, path: &str) -> String {
     let mut value = root.map(|x| x.get()).unwrap_or_default().to_string();
     for part in path.split('.').filter(|p| !p.is_empty()) {
         match serde_json::from_str::<serde_json::Value>(&value) {
@@ -5801,16 +6130,42 @@ pub fn render_tag_path(root: Option<&RawValue>, path: &str) -> String {
             }
         }
     }
+    value
+}
+
+/// Renders the value at the dotted `path` below `root` as a dynamic tag component, shared by
+/// `$args[...]` and `$flow_expr[...]`: its JSON text with surrounding quotes trimmed, and empty
+/// once a segment is missing or holds `null`. An optional input left unset is `null`, and must
+/// fall back like a missing one rather than name a queue `null` that no worker serves.
+pub fn render_tag_path(root: Option<&RawValue>, path: &str) -> String {
+    let value = json_at_path(root, path);
+    if value.trim() == "null" {
+        return String::new();
+    }
     value.trim_matches('"').to_string()
 }
 
+/// Fills in the `$workspace` and `$args[...]` of a concurrency or debounce key. A `null` argument
+/// renders as `null`, which the keys of already queued jobs were built with.
 pub fn interpolate_args(x: String, args: &PushArgs, workspace_id: &str) -> String {
-    // Save this value to avoid parsing twice
-    let workspaced = x.as_str().replace("$workspace", workspace_id).to_string();
-    if RE_ARG_TAG.is_match(&workspaced) {
-        let mut interpolated = workspaced.clone();
-        for cap in RE_ARG_TAG.captures_iter(&workspaced) {
-            let arg_name = cap.get(1).unwrap().as_str();
+    interpolate_args_with(x, args, workspace_id, |root, path| {
+        json_at_path(root, path).trim_matches('"').to_string()
+    })
+}
+
+fn interpolate_args_with(
+    x: String,
+    args: &PushArgs,
+    workspace_id: &str,
+    render: impl Fn(Option<&RawValue>, &str) -> String,
+) -> String {
+    // One pass over the template: a rendered value is never scanned again, so a placeholder
+    // inside an argument value, or one formed by the workspace id, stays literal text.
+    RE_KEY_PLACEHOLDER
+        .replace_all(&x, |cap: &regex::Captures| {
+            let Some(arg_name) = cap.get(1).map(|m| m.as_str()) else {
+                return workspace_id.to_string();
+            };
             let (root, rest) = arg_name.split_once('.').unwrap_or((arg_name, ""));
             // `push` strips a caller's `_MODULES` only after a run handler has authorized the
             // tag, so reading it here would let the authorized tag and the queued one differ.
@@ -5821,14 +6176,9 @@ pub fn interpolate_args(x: String, args: &PushArgs, workspace_id: &str) -> Strin
                         .or(args.extra.as_ref().and_then(|x| x.get(root)))
                 })
                 .flatten();
-            let arg_value = render_tag_path(root_value.map(|x| &**x), rest);
-            interpolated =
-                interpolated.replace(format!("$args[{}]", arg_name).as_str(), &arg_value);
-        }
-        interpolated
-    } else {
-        workspaced
-    }
+            render(root_value.map(|x| &**x), rest)
+        })
+        .into_owned()
 }
 
 /// The queue an explicit `tag` sends a job pushed with `args` to, or `None` when `push` drops the
@@ -5853,7 +6203,13 @@ pub async fn resolve_push_tag(
     } else {
         workspace_id.to_string()
     };
-    Some(interpolate_args(tag.to_string(), args, &tag_ws))
+    Some(interpolate_args_with(
+        tag.to_string(),
+        args,
+        &tag_ws,
+        render_tag_path,
+    ))
+    .filter(|t| !t.is_empty())
 }
 
 /// The tag a dependency job is routed to when the instance's `dependency_job_tag` setting is
@@ -5892,6 +6248,60 @@ pub async fn check_tag_available_for_push(
 ) -> Result<(), Error> {
     check_tag_written_as_available_for_push(db, w_id, tag, tag, args, is_super_admin, scope_tags)
         .await
+}
+
+/// The tag `push` routes `payload` by when handed `tag`: none when a dedicated worker takes the
+/// job, as `push` then replaces the tag with the worker's own. A job with a restricted token
+/// runs on the regular workers instead, so its tag stays.
+///
+/// A `SingleStepFlow` carries no dedicated worker flag: `push` reads it from the script row, so a
+/// caller pushing one decides from that row instead.
+pub fn routed_tag<'a>(
+    payload: &JobPayload,
+    tag: Option<&'a str>,
+    scope_ceiling: Option<&[String]>,
+) -> Option<&'a str> {
+    let own_scopes = match payload {
+        JobPayload::ScriptHash { job_token_scopes, .. }
+        | JobPayload::Flow { job_token_scopes, .. } => job_token_scopes.as_deref(),
+        _ => None,
+    };
+    let on_dedicated_worker = payload.is_dedicated_worker()
+        && windmill_common::scopes::intersect_job_token_scopes(scope_ceiling, own_scopes).is_none();
+    tag.filter(|_| !on_dedicated_worker)
+}
+
+/// Refuses a `tag` stored with a runnable (an app policy, a script, a handler) that a custom tag
+/// restricted to named workspaces keeps from `w_id`, judging the queue it resolves to with
+/// `args`. Tags no such custom tag covers pass, so an instance that restricts none pays nothing.
+/// `is_super_admin` is the caller's [`check_tag_available_for_push`] would take: from the
+/// session when a superadmin acts directly, else
+/// [`windmill_common::auth::run_identity_lifts_tag_restrictions`] of the run identity.
+pub async fn check_tag_reserved_for_push(
+    db: &DB,
+    w_id: &str,
+    tag: Option<&str>,
+    args: &PushArgs<'_>,
+    is_super_admin: bool,
+) -> Result<(), Error> {
+    if !windmill_common::jobs::tags_restricted_per_workspace() {
+        return Ok(());
+    }
+    let Some(tag) = tag.filter(|t| !t.is_empty()) else {
+        return Ok(());
+    };
+    let Some(resolved_tag) = resolve_push_tag(tag, args, w_id, db).await else {
+        return Ok(());
+    };
+    windmill_common::jobs::check_tag_reserved_for_workspace_internal(
+        db,
+        w_id,
+        tag,
+        Some(&resolved_tag),
+        crate::tags::tag_workspace_id(w_id, db),
+        is_super_admin,
+    )
+    .await
 }
 
 /// [`check_tag_available_for_push`] for a `tag` the flow runtime already partly resolved from
@@ -5942,15 +6352,46 @@ pub async fn get_result_by_id(
     node_id: String,
     json_path: Option<String>,
 ) -> error::Result<Box<RawValue>> {
-    match get_result_by_id_from_running_flow(
-        &db,
-        w_id.as_str(),
-        &flow_id,
-        node_id.as_str(),
-        json_path.clone(),
-    )
-    .await
-    {
+    get_node_result_by_id(&db, &w_id, flow_id, &node_id, json_path)
+        .await
+        .map(|node| node.result)
+}
+
+/// A node's result, with the flow job whose status maps the node (`holder`) and the jobs
+/// that produced it. The node is looked up in `flow_id`'s innermost root first, then in
+/// the roots of its parents, so `holder` can be a run above `flow_id`: a caller that was
+/// only checked against `flow_id` has not been checked against `holder`.
+pub struct NodeResult {
+    pub holder: Uuid,
+    pub jobs: Vec<Uuid>,
+    pub result: Box<RawValue>,
+}
+
+fn job_result_ids(job_result: &JobResult) -> Vec<Uuid> {
+    match job_result {
+        JobResult::SingleJob(id) => vec![*id],
+        JobResult::ListJob(ids) => ids.clone(),
+    }
+}
+
+/// Reads through `db` with no access check of its own: a caller serving the result to a
+/// user MUST first check that user against `holder`, or against every job of `jobs`,
+/// with the token restrictions a job read applies (tags, path scopes).
+pub async fn get_node_result_by_id(
+    db: &Pool<Postgres>,
+    w_id: &str,
+    flow_id: Uuid,
+    node_id: &str,
+    json_path: Option<String>,
+) -> error::Result<NodeResult> {
+    let running = async {
+        let (holder, job_result) = running_flow_node(db, w_id, &flow_id, node_id).await?;
+        let jobs = job_result_ids(&job_result);
+        let result = extract_result_from_job_result(db, w_id, job_result, json_path.clone()).await?;
+        Ok::<_, Error>(NodeResult { holder, jobs, result })
+    }
+    .await;
+    match running {
         Ok(res) => Ok(res),
         Err(e) => {
             let root = sqlx::query!(
@@ -5961,36 +6402,26 @@ pub async fn get_result_by_id(
                 WHERE COALESCE((SELECT flow_innermost_root_job FROM v2_job WHERE id = $1), $1) = id",
                 flow_id
             )
-            .fetch_optional(&db)
+            .fetch_optional(db)
             .await?;
-            match root {
+            // A restarted run reuses the results its source run produced before the restart
+            // step: they are read as the restarted run's own, so its root is the holder.
+            let (holder, from) = match root {
                 Some(root) => {
                     let restarted_from_id = not_found_if_none(
                         root.restarted_from,
                         "Id not found in the result's mapping of the root job and root job had no restarted from information",
                         format!("parent: {}, root: {}, id: {}, error: {e:#}", flow_id, root.id, node_id),
                     )?;
-
-                    get_result_by_id_from_original_flow(
-                        &db,
-                        w_id.as_str(),
-                        &restarted_from_id,
-                        node_id.as_str(),
-                        json_path.clone(),
-                    )
-                    .await
+                    (root.id, restarted_from_id.0)
                 }
-                None => {
-                    get_result_by_id_from_original_flow(
-                        &db,
-                        w_id.as_str(),
-                        &flow_id,
-                        node_id.as_str(),
-                        json_path.clone(),
-                    )
-                    .await
-                }
-            }
+                None => (flow_id, flow_id),
+            };
+            let job_result =
+                get_result_by_id_from_original_flow_inner(db, w_id, &from, node_id).await?;
+            let jobs = job_result_ids(&job_result);
+            let result = extract_result_from_job_result(db, w_id, job_result, json_path).await?;
+            Ok(NodeResult { holder, jobs, result })
         }
     }
 }
@@ -6079,28 +6510,26 @@ pub async fn get_result_and_success_by_id_from_flow(
     Ok((result, success))
 }
 
-#[async_recursion]
-pub async fn get_result_by_id_from_running_flow(
-    db: &Pool<Postgres>,
-    w_id: &str,
-    flow_id: &Uuid,
-    node_id: &str,
-    json_path: Option<String>,
-) -> error::Result<Box<RawValue>> {
-    let result_id = get_result_by_id_from_running_flow_inner(db, w_id, flow_id, node_id).await?;
-
-    extract_result_from_job_result(db, w_id, result_id, json_path).await
-}
-
-#[async_recursion]
 pub async fn get_result_by_id_from_running_flow_inner(
     db: &Pool<Postgres>,
     w_id: &str,
     flow_id: &Uuid,
     node_id: &str,
 ) -> error::Result<JobResult> {
+    running_flow_node(db, w_id, flow_id, node_id)
+        .await
+        .map(|(_, job_result)| job_result)
+}
+
+#[async_recursion]
+async fn running_flow_node(
+    db: &Pool<Postgres>,
+    w_id: &str,
+    flow_id: &Uuid,
+    node_id: &str,
+) -> error::Result<(Uuid, JobResult)> {
     let flow_job_result = sqlx::query!(
-        "SELECT flow_leaf_jobs->$1::text AS \"leaf_jobs: Json<Box<RawValue>>\", v2_job.parent_job
+        "SELECT v2_job_status.id AS \"holder!\", flow_leaf_jobs->$1::text AS \"leaf_jobs: Json<Box<RawValue>>\", v2_job.parent_job
         FROM v2_job_status
         LEFT JOIN v2_job ON v2_job.id = v2_job_status.id AND v2_job.workspace_id = $3
         WHERE COALESCE((SELECT flow_innermost_root_job FROM v2_job WHERE id = $2), $2) = v2_job_status.id",
@@ -6111,13 +6540,11 @@ pub async fn get_result_by_id_from_running_flow_inner(
     .fetch_optional(db)
     .await?;
 
-    // tracing::error!("flow_job_result: {:?} {:?}", flow_job_result, flow_id);
     let flow_job_result = windmill_common::utils::not_found_if_none(
         flow_job_result,
         "Root job of parent runnnig flow",
         format!("parent: {}, id: {}", flow_id, node_id),
     )?;
-    // tracing::error!("flow_job_result: {:?}, {:?}", flow_job_result.leaf_jobs, flow_job_result.parent_job);
 
     let job_result = flow_job_result
         .leaf_jobs
@@ -6134,7 +6561,7 @@ pub async fn get_result_by_id_from_running_flow_inner(
         .await?
         .flatten()
         .unwrap_or(parent_job);
-        return get_result_by_id_from_running_flow_inner(db, w_id, &root_job, node_id).await;
+        return running_flow_node(db, w_id, &root_job, node_id).await;
     }
 
     let result_id = windmill_common::utils::not_found_if_none(
@@ -6143,7 +6570,7 @@ pub async fn get_result_by_id_from_running_flow_inner(
         format!("parent: {}, id: {}", flow_id, node_id),
     )?;
 
-    Ok(result_id)
+    Ok((flow_job_result.holder, result_id))
 }
 
 async fn get_completed_flow_node_result_rec(
@@ -6228,18 +6655,6 @@ async fn get_result_by_id_from_original_flow_inner(
             completed_flow_id, node_id
         ))),
     }
-}
-
-async fn get_result_by_id_from_original_flow(
-    db: &Pool<Postgres>,
-    w_id: &str,
-    completed_flow_id: &Uuid,
-    node_id: &str,
-    json_path: Option<String>,
-) -> error::Result<Box<RawValue>> {
-    let job_result =
-        get_result_by_id_from_original_flow_inner(db, w_id, completed_flow_id, node_id).await?;
-    extract_result_from_job_result(db, w_id, job_result, json_path).await
 }
 
 async fn extract_result_from_job_result(
@@ -6467,10 +6882,7 @@ impl PushArgsOwned {
     /// some trigger pushes carry args their author wrote, whose references must resolve.
     pub fn omit_untrusted_interpolation(self) -> Self {
         let omit = |args| {
-            omit_untrusted_interpolation(
-                args,
-                "The following resource has been omitted for security reasons: ",
-            )
+            omit_untrusted_interpolation(args, windmill_common::variables::UNRESOLVED_RESOURCE)
         };
         PushArgsOwned { args: omit(self.args), extra: self.extra.map(omit) }
     }
@@ -6488,6 +6900,8 @@ pub fn empty_result() -> Box<RawValue> {
 
 lazy_static::lazy_static! {
     pub static ref RE_ARG_TAG: Regex = Regex::new(r#"\$args\[((?:\w+\.)*\w+)\]"#).unwrap();
+    static ref RE_KEY_PLACEHOLDER: Regex =
+        Regex::new(r#"\$workspace|\$args\[((?:\w+\.)*\w+)\]"#).unwrap();
     pub static ref RE_FLOW_EXPR_TAG: Regex =
         Regex::new(r#"\$flow_expr\[((?:\w+\.)*\w+)\]"#).unwrap();
 }
@@ -6660,6 +7074,7 @@ pub async fn push<'c, 'd>(
 async fn fetch_pushed_flow_version(
     tx: &mut PushIsolationLevel<'_>,
     db: &Pool<Postgres>,
+    workspace_id: &str,
     version: i64,
 ) -> error::Result<Arc<FlowData>> {
     // Do not use the lite version unless all workers are updated.
@@ -6671,12 +7086,16 @@ async fn fetch_pushed_flow_version(
     macro_rules! fetch {
         ($e:expr) => {
             if lite {
-                match cache::flow::fetch_version_lite($e, version).await {
+                match cache::flow::fetch_version_lite($e, workspace_id, version).await {
                     Ok(data) => Ok(data),
-                    Err(_) => cache::flow::fetch_version($e, version).await,
+                    Err(_) => cache::flow::fetch_version($e, workspace_id, version)
+                        .await
+                        .and_then(cache::flow::as_run_version),
                 }
             } else {
-                cache::flow::fetch_version($e, version).await
+                cache::flow::fetch_version($e, workspace_id, version)
+                    .await
+                    .and_then(cache::flow::as_run_version)
             }
         };
     }
@@ -6714,6 +7133,23 @@ async fn inherited_low_priority(
         }
     };
     Ok(priority.flatten())
+}
+
+/// Whether the topmost ancestor of `job_id` (or the job itself) is a flow preview pushed
+/// by its author.
+async fn is_in_flow_preview(db: &Pool<Postgres>, job_id: Uuid) -> Result<bool, Error> {
+    let root_kind = sqlx::query_scalar::<_, JobKind>(
+        "WITH RECURSIVE a(id, parent_job, kind, depth) AS (
+            SELECT id, parent_job, kind, 0 FROM v2_job WHERE id = $1
+            UNION ALL
+            SELECT j.id, j.parent_job, j.kind, a.depth + 1
+            FROM v2_job j JOIN a ON j.id = a.parent_job WHERE a.depth < 100
+        ) SELECT kind FROM a WHERE parent_job IS NULL LIMIT 1",
+    )
+    .bind(job_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(matches!(root_kind, Some(JobKind::FlowPreview)))
 }
 
 // #[instrument(level = "trace", skip_all)]
@@ -6783,6 +7219,30 @@ async fn push_inner<'c, 'd>(
         PushArgs { extra, args }
     };
 
+    // `_TEMP_SCRIPT_REFS` points a preview's workspace imports at the temporary script store,
+    // for its author to test undeployed code. A worker pushes a child with args the running
+    // job computed or forwarded (a workflow task, a flow's preprocessor or failure module, an
+    // agent's tool): only the jobs of a flow preview, given its author's refs, keep them.
+    let refs_stripped_args;
+    if let Some(parent_job) = parent_job {
+        let in_args = args.args.contains_key(TEMP_SCRIPT_REFS_ARG);
+        let in_extra = args
+            .extra
+            .as_ref()
+            .is_some_and(|e| e.contains_key(TEMP_SCRIPT_REFS_ARG));
+        if (in_args || in_extra) && !is_in_flow_preview(db, parent_job).await? {
+            if let Some(extra) = args.extra.as_mut() {
+                extra.remove(TEMP_SCRIPT_REFS_ARG);
+            }
+            if in_args {
+                let mut stripped = args.args.clone();
+                stripped.remove(TEMP_SCRIPT_REFS_ARG);
+                refs_stripped_args = stripped;
+                args.args = &refs_stripped_args;
+            }
+        }
+    }
+
     #[cfg(feature = "cloud")]
     if *CLOUD_HOSTED {
         // A fork/dev workspace draws its plan and usage from the root (billing) workspace, so its
@@ -6829,7 +7289,10 @@ async fn push_inner<'c, 'd>(
         };
 
         if !team_plan_status.premium || team_plan_status.is_past_due {
-            let is_super_admin = is_superadmin_cached(db, email).await?;
+            // A superadmin's identity can be any job's run identity, set by a workspace admin, so
+            // it lifts the quota only in the superadmins' own workspace.
+            let is_super_admin =
+                workspace_id == "admins" && is_superadmin_cached(db, email).await?;
 
             #[cfg(feature = "private")]
             let recovery_email = crate::jobs_ee::SCHEDULE_RECOVERY_HANDLER_USER_EMAIL;
@@ -6869,7 +7332,7 @@ async fn push_inner<'c, 'd>(
                         && !matches!(job_payload, JobPayload::AppDependencies { .. })
                     {
                         return Err(error::Error::QuotaExceeded(format!(
-                            "User {email} has exceeded the free usage limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
+                            "The user this job runs as has exceeded the free usage limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
                         )));
                     }
 
@@ -6883,7 +7346,7 @@ async fn push_inner<'c, 'd>(
 
                     if in_queue > MAX_FREE_EXECS as i64 {
                         return Err(error::Error::QuotaExceeded(format!(
-                            "User {email} has exceeded the jobs in queue limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
+                            "The user this job runs as has exceeded the jobs in queue limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
                         )));
                     }
 
@@ -6897,7 +7360,7 @@ async fn push_inner<'c, 'd>(
 
                     if concurrent_runs > MAX_FREE_CONCURRENT_RUNS as i64 {
                         return Err(error::Error::QuotaExceeded(format!(
-                            "User {email} has exceeded the concurrent runs limit of {MAX_FREE_CONCURRENT_RUNS} that applies outside of premium workspaces."
+                            "The user this job runs as has exceeded the concurrent runs limit of {MAX_FREE_CONCURRENT_RUNS} that applies outside of premium workspaces."
                         )));
                     }
                 }
@@ -7094,7 +7557,7 @@ async fn push_inner<'c, 'd>(
             ..Default::default()
         },
         JobPayload::FlowNode { id, path, no_inherited_flow_env } => {
-            let data = cache::flow::fetch_flow(db, id).await?;
+            let data = cache::flow::fetch_flow(db, workspace_id, id).await?;
             let value = data.value();
             let status = Some(FlowStatus { no_inherited_flow_env, ..FlowStatus::new(value) });
             // Keep inserting `value` if not all workers are updated.
@@ -7261,7 +7724,7 @@ async fn push_inner<'c, 'd>(
             let value_o = if !MIN_VERSION_IS_AT_LEAST_1_440.met().await && !skip_compat {
                 let mut ntx = tx.into_tx().await?;
                 // The version has been inserted only within the transaction.
-                let data = cache::flow::fetch_version(&mut *ntx, version).await?;
+                let data = cache::flow::fetch_version(&mut *ntx, workspace_id, version).await?;
                 tx = PushIsolationLevel::Transaction(ntx);
                 Some(data.value().clone())
             } else {
@@ -7291,6 +7754,11 @@ async fn push_inner<'c, 'd>(
 
             let flow_status: FlowStatus = match restarted_from {
                 Some(restarted_from_val) => {
+                    refuse_failed_only_on_outdated_workers(
+                        restarted_from_val.failed_only,
+                        restarted_from_val.nested.as_deref(),
+                    )
+                    .await?;
                     let (_, _, _, step_n, truncated_modules, user_states, cleanup_module, _) =
                         restarted_flows_resolution(
                             db,
@@ -7300,6 +7768,7 @@ async fn push_inner<'c, 'd>(
                             restarted_from_val.branch_or_iteration_n,
                             restarted_from_val.flow_version,
                             restarted_from_val.nested.is_some(),
+                            restarted_from_val.failed_only,
                             Some(&value),
                         )
                         .await?;
@@ -7325,6 +7794,8 @@ async fn push_inner<'c, 'd>(
                             flow_version: restarted_from_val.flow_version,
                             branch_chosen: restarted_from_val.branch_chosen,
                             nested: restarted_from_val.nested,
+                            failed_only: restarted_from_val.failed_only,
+                            from_failed_step: restarted_from_val.from_failed_step,
                         }),
                         user_states,
                         preprocessor_module: None,
@@ -7332,6 +7803,8 @@ async fn push_inner<'c, 'd>(
                         chat_input_enabled: None,
                         memory_id: None,
                         no_inherited_flow_env: false,
+                        continued_on_error: vec![],
+                        test_subflows: None,
                     }
                 }
                 _ => {
@@ -7489,6 +7962,7 @@ async fn push_inner<'c, 'd>(
                     value: to_raw_value(&FlowModuleValue::Flow {
                         path: path.clone(),
                         input_transforms: main_input_transforms,
+                        tag_override: None,
                         pass_flow_input_directly: None,
                     }),
                     retry,
@@ -7615,7 +8089,7 @@ async fn push_inner<'c, 'd>(
             labels,
             job_token_scopes,
         } => {
-            let data = fetch_pushed_flow_version(&mut tx, db, version).await?;
+            let data = fetch_pushed_flow_version(&mut tx, db, workspace_id, version).await?;
 
             let mut value = data.value().clone();
             refuse_step_scopes_on_outdated_workers(&value).await?;
@@ -7679,7 +8153,10 @@ async fn push_inner<'c, 'd>(
             flow_version,
             branch_chosen,
             nested,
+            failed_only,
+            from_failed_step,
         } => {
+            refuse_failed_only_on_outdated_workers(failed_only, nested.as_deref()).await?;
             let (
                 version,
                 flow_path,
@@ -7697,6 +8174,7 @@ async fn push_inner<'c, 'd>(
                 branch_or_iteration_n,
                 flow_version,
                 nested.is_some(),
+                failed_only,
                 // RestartedFlow resolves and queues the completed job's stored definition, so the
                 // step validated for reuse is the one that will run.
                 None,
@@ -7725,6 +8203,8 @@ async fn push_inner<'c, 'd>(
                     flow_version,
                     branch_chosen,
                     nested,
+                    failed_only,
+                    from_failed_step,
                 }),
                 user_states,
                 preprocessor_module: None,
@@ -7732,6 +8212,8 @@ async fn push_inner<'c, 'd>(
                 chat_input_enabled: None,
                 memory_id: None,
                 no_inherited_flow_env: false,
+                continued_on_error: vec![],
+                test_subflows: None,
             };
             // The completed job's own scopes are gone with its `job_perms` row, so the restart
             // takes the flow's current setting (and the restarting caller's ceiling).
@@ -7809,6 +8291,13 @@ async fn push_inner<'c, 'd>(
             ..Default::default()
         },
     };
+
+    if language == Some(ScriptLang::Deno) {
+        windmill_common::worker::check_deno_enabled(workspace_id)?;
+    }
+    if language == Some(ScriptLang::Ansible) {
+        windmill_common::worker::check_ansible_enabled()?;
+    }
 
     // Guard against an already-stored `concurrent_limit <= 0` reaching the queue: it would
     // register a zero-slot concurrency key and permanently block the job. Coerce it to
@@ -8254,6 +8743,11 @@ async fn push_inner<'c, 'd>(
             INSERT INTO job_perms (job_id, email, username, is_admin, is_operator, folders, groups, workspace_id, end_user_email, job_token_scopes, mcp_client)
             values ($1, $32, $33, $34, $35, $36, $37, $2, $41, $47, $48)
             ON CONFLICT (job_id) DO UPDATE SET email = EXCLUDED.email, username = EXCLUDED.username, is_admin = EXCLUDED.is_admin, is_operator = EXCLUDED.is_operator, folders = EXCLUDED.folders, groups = EXCLUDED.groups, workspace_id = EXCLUDED.workspace_id, end_user_email = EXCLUDED.end_user_email, job_token_scopes = EXCLUDED.job_token_scopes, mcp_client = EXCLUDED.mcp_client
+        ),
+        inserted_job_token AS (
+            INSERT INTO job_token (job_id, workspace_id, token_prefix)
+            SELECT $1, $2, $49::varchar WHERE EXISTS (SELECT 1 FROM token WHERE token_prefix = $49::varchar)
+            ON CONFLICT (job_id) DO NOTHING
         )
         INSERT INTO v2_job_queue
             (workspace_id, id, running, scheduled_for, started_at, tag, priority, cache_ignore_s3_path, runnable_settings_handle)
@@ -8314,6 +8808,10 @@ async fn push_inner<'c, 'd>(
         // From the pusher's identity, not `job_authed`: a run on behalf of another identity
         // re-fetches its permissions, but was still started through the same client.
         authed.and_then(|a| a.mcp_client.as_deref()),
+        // Recorded only when a token row has this prefix (the statement checks): a guest JWT
+        // carries the JWT's own first characters, the same for every guest. The length check
+        // spares that lookup to the `job-span-<id>` of the steps workers push.
+        token_prefix.filter(|p| p.len() == windmill_common::auth::TOKEN_PREFIX_LEN),
     )
     .execute(&mut *tx)
     .warn_after_seconds(1)
@@ -8456,6 +8954,29 @@ async fn push_inner<'c, 'd>(
     Ok((job_id, tx))
 }
 
+/// Keys are shared across workspaces by string. On the managed cloud, workspaces belong to
+/// different owners, so the resolved key, not the template, must carry the workspace: a template
+/// can name `$workspace` and still resolve to another workspace's key through its arguments.
+/// Self-hosted, a template naming `$workspace` keeps the key it resolves to.
+#[cfg(feature = "cloud")]
+fn scope_custom_concurrency_key(
+    interpolated: String,
+    template: &str,
+    workspace_id: &str,
+    cloud_hosted: bool,
+) -> String {
+    let scoped = if cloud_hosted {
+        interpolated.starts_with(&format!("{workspace_id}/"))
+    } else {
+        template.contains("$workspace")
+    };
+    if scoped {
+        interpolated
+    } else {
+        format!("{workspace_id}/{interpolated}")
+    }
+}
+
 fn resolve_concurrency_key<'d>(
     workspace_id: &str,
     args: &PushArgs<'d>,
@@ -8466,15 +8987,9 @@ fn resolve_concurrency_key<'d>(
     custom_concurrency_key
         .map(|x| {
             let interpolated = interpolate_args(x.clone(), args, workspace_id);
-            // In cloud mode, enforce workspace isolation by prefixing with workspace
-            // if the custom key doesn't already specify $workspace
             #[cfg(feature = "cloud")]
             {
-                if !x.contains("$workspace") {
-                    format!("{}/{}", workspace_id, interpolated)
-                } else {
-                    interpolated
-                }
+                scope_custom_concurrency_key(interpolated, &x, workspace_id, *CLOUD_HOSTED)
             }
             #[cfg(not(feature = "cloud"))]
             {
@@ -8722,7 +9237,9 @@ async fn check_workspace_queue_cap<'c>(
 /// outside a `MiniPulledJob` — a row read after the pull, say — go through this rather
 /// than rebuilding the shape.
 pub fn canceled_result(reason: Option<&str>, canceler: Option<&str>) -> serde_json::Value {
-    let reason = reason.unwrap_or("no reason given");
+    // The reason is the canceler's free text, and the steps after a canceled step receive this
+    // error as an argument, which the worker interpolates.
+    let reason = omit_untrusted_text(reason.unwrap_or("no reason given"));
     let canceler = canceler.unwrap_or("unknown");
     serde_json::json!({"message": format!("Job canceled: {reason} by {canceler}"), "name": "Canceled", "reason": reason, "canceler": canceler})
 }
@@ -8770,6 +9287,7 @@ fn create_restarted_module(
                 flow_jobs: Some(new_flow_jobs),
                 flow_jobs_success: new_flow_jobs_success,
                 flow_jobs_duration: new_flow_jobs_timeline,
+                flow_jobs_labels: None,
                 branch_chosen: None,
                 branchall: Some(BranchAllStatus {
                     branch: branch_or_iteration_n - 1,
@@ -8808,6 +9326,10 @@ fn create_restarted_module(
             if let Some(new_flow_jobs_timeline) = new_flow_jobs_timeline.as_mut() {
                 new_flow_jobs_timeline.truncate(branch_or_iteration_n);
             }
+            let mut new_flow_jobs_labels = module.flow_jobs_labels();
+            if let Some(new_flow_jobs_labels) = new_flow_jobs_labels.as_mut() {
+                new_flow_jobs_labels.truncate(branch_or_iteration_n);
+            }
             Ok(FlowStatusModule::InProgress {
                 id: module.id(),
                 job: new_flow_jobs[new_flow_jobs.len() - 1],
@@ -8815,10 +9337,12 @@ fn create_restarted_module(
                     index: branch_or_iteration_n - 1,
                     itered: None,
                     itered_len: None,
+                    failure_threshold: None,
                 }),
                 flow_jobs: Some(new_flow_jobs),
                 flow_jobs_success: new_flow_jobs_success,
                 flow_jobs_duration: new_flow_jobs_timeline,
+                flow_jobs_labels: new_flow_jobs_labels,
                 branch_chosen: None,
                 branchall: None,
                 parallel,
@@ -8883,6 +9407,7 @@ fn reuse_completed_zombie_module(module: FlowStatusModule) -> FlowStatusModule {
             flow_jobs,
             flow_jobs_success,
             flow_jobs_duration,
+            flow_jobs_labels,
             branch_chosen,
             agent_actions,
             agent_actions_success,
@@ -8896,6 +9421,7 @@ fn reuse_completed_zombie_module(module: FlowStatusModule) -> FlowStatusModule {
                 .map(|v| v.into_iter().map(|_| Some(true)).collect()),
             flow_jobs,
             flow_jobs_duration,
+            flow_jobs_labels,
             branch_chosen,
             approvers: vec![],
             failed_retries: vec![],
@@ -8932,7 +9458,9 @@ pub async fn fetch_restart_flow_version(
             "flow version {version} is not a version of flow {flow_path} in workspace {workspace_id}"
         )));
     }
-    cache::flow::fetch_version(db, version).await
+    cache::flow::fetch_version(db, workspace_id, version)
+        .await
+        .and_then(cache::flow::as_run_version)
 }
 
 // A restart copies the steps before the restart step as completed, and the worker only gates the
@@ -8968,6 +9496,8 @@ async fn restarted_flows_resolution(
     // A nested restart chain (RestartedFrom.nested) descends into the restart step's child to
     // re-run an inner step; zombie reuse would skip the whole container and ignore it.
     nested_restart: bool,
+    // Keep a parallel restart step's successful iterations/branches and rerun only the rest.
+    failed_only: bool,
     // The definition the restart queues when it is not the completed job's stored one
     // (JobPayload::RawFlow queues the editor's, possibly EDITED, definition). Approval gates are
     // read from it. Zombie reuse validates the restart step against the STORED definition and
@@ -9026,11 +9556,15 @@ async fn restarted_flows_resolution(
         })?;
         fetch_restart_flow_version(db, workspace_id, flow_path, flow_version.unwrap()).await?
     } else {
-        cache::job::fetch_flow(db, &row.job_kind, row.script_hash)
-            .or_else(|_| {
-                cache::job::fetch_preview_flow(db.into(), &completed_flow_id, row.raw_flow)
-            })
-            .await?
+        cache::job::fetch_flow_or_preview(
+            db,
+            workspace_id,
+            &row.job_kind,
+            row.script_hash,
+            &completed_flow_id,
+            row.raw_flow,
+        )
+        .await?
     };
 
     let flow_value = flow_data.value();
@@ -9057,8 +9591,28 @@ async fn restarted_flows_resolution(
 
             if module_id == restart_step_id {
                 refuse_restart_past_unopened_suspend_gate(gate_flow, &truncated_modules)?;
+                if failed_only {
+                    let old_module = flow_status
+                        .modules
+                        .iter()
+                        .find(|m| &m.id() == module_id)
+                        .ok_or_else(|| {
+                            Error::BadRequest(format!(
+                                "Step {restart_step_id} did not run in the original flow, it has no failed iterations to rerun"
+                            ))
+                        })?;
+                    truncated_modules.push(
+                        create_failed_only_module(
+                            db,
+                            workspace_id,
+                            old_module,
+                            module_definition,
+                            restart_step_id,
+                        )
+                        .await?,
+                    );
                 // Mark this and all following modules as WaitingForPriorSteps
-                if branch_or_iteration_n.is_none() || branch_or_iteration_n.unwrap() == 0 {
+                } else if branch_or_iteration_n.is_none() || branch_or_iteration_n.unwrap() == 0 {
                     truncated_modules
                         .push(FlowStatusModule::WaitingForPriorSteps { id: module_id.clone() });
                 } else {
@@ -9121,7 +9675,18 @@ async fn restarted_flows_resolution(
                 // (the run page's "Re-start from" button always sends 0); both mean "redo this step",
                 // which for a monitor-reaped zombie means reuse it. `Some(n>=1)` is an explicit
                 // partial container restart and keeps its existing reuse-0..n-1 / rerun-from-n path.
-                if allow_zombie_reuse
+                if failed_only {
+                    truncated_modules.push(
+                        create_failed_only_module(
+                            db,
+                            workspace_id,
+                            &module,
+                            module_definition,
+                            restart_step_id,
+                        )
+                        .await?,
+                    );
+                } else if allow_zombie_reuse
                     && reaped_by_monitor
                     && branch_or_iteration_n.unwrap_or(0) == 0
                     && !nested_restart
@@ -9202,6 +9767,8 @@ async fn restarted_flows_resolution(
 // Wrapper struct to send both job and optional flow_runners to dedicated workers
 pub struct DedicatedWorkerJob {
     pub job: Arc<MiniPulledJob>,
+    /// The job's own token.
+    pub token: String,
     pub flow_runners: Option<Arc<FlowRunners>>,
     pub done_tx: Option<oneshot::Sender<()>>,
 }
@@ -9211,6 +9778,22 @@ pub struct FlowRunners {
     pub runners: HashMap<String, Sender<DedicatedWorkerJob>>,
     pub handles: Vec<JoinHandle<()>>,
     pub job_id: Uuid,
+    /// What the jobs of the flow's own steps have as `flow_innermost_root_job`.
+    pub root_job: Uuid,
+    pub permissioned_as: String,
+}
+
+impl FlowRunners {
+    /// The runner of a job's step. Step ids are unique within a flow only, and the jobs of a
+    /// flow the loop calls also come with the loop's runners.
+    pub fn for_job(&self, job: &MiniPulledJob) -> Option<&Sender<DedicatedWorkerJob>> {
+        if job.flow_innermost_root_job != Some(self.root_job)
+            || job.permissioned_as != self.permissioned_as
+        {
+            return None;
+        }
+        self.runners.get(job.flow_step_id.as_ref()?)
+    }
 }
 
 impl Drop for FlowRunners {
@@ -9326,7 +9909,7 @@ pub async fn get_same_worker_job(
                     v2_job.raw_code,
                     v2_job.raw_lock,
                     v2_job.raw_flow,
-                    COALESCE(pj.runnable_path, v2_job.args->>'_FLOW_PATH') as parent_runnable_path,
+                    COALESCE(pj.runnable_path, CASE WHEN v2_job.kind = 'preview' THEN v2_job.args->>'_FLOW_PATH' END) as parent_runnable_path,
                     p.email as permissioned_as_email, p.username as permissioned_as_username, p.is_admin as permissioned_as_is_admin,
                     p.is_operator as permissioned_as_is_operator, p.groups as permissioned_as_groups, p.folders as permissioned_as_folders, p.end_user_email as permissioned_as_end_user_email,
                     p.viewer_data_access, p.mcp_client
@@ -9347,6 +9930,20 @@ pub async fn get_same_worker_job(
             same_worker_job.job_id, e
         ))
     })
+}
+
+#[cfg(test)]
+mod canceled_result_tests {
+    #[test]
+    fn reason_is_kept_as_plain_text() {
+        for reason in ["$var:u/a/s", "$WM_TOKEN", "see $res:u/a/r"] {
+            let e = super::canceled_result(Some(reason), Some("anonymous")).to_string();
+            assert!(
+                !windmill_common::variables::untrusted_arg_interpolates(&e),
+                "{reason}: {e}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -9533,13 +10130,16 @@ mod render_tag_path_tests {
         )
     }
 
-    // Existing `$args[...]` tags route on exactly these renderings.
+    // Existing `$args[...]` tags route on exactly these renderings, except that `null` now falls
+    // back like a missing value.
     #[test]
     fn renders_like_args_tags() {
         assert_eq!(render(r#""eu""#, ""), "eu");
         assert_eq!(render(r#"{"a": {"b": "eu"}}"#, "a.b"), "eu");
         assert_eq!(render(r#"{"n": 4}"#, "n"), "4");
-        assert_eq!(render("null", ""), "null");
+        assert_eq!(render("null", ""), "");
+        assert_eq!(render(r#"{"a": null}"#, "a"), "");
+        assert_eq!(render(r#""null""#, ""), "null");
         assert_eq!(render(r#"{"a": 1}"#, "b.c"), "");
         assert_eq!(render(r#"{"a": ["eu"]}"#, "a.0"), "");
         assert_eq!(render_tag_path(None, "a"), "");
@@ -9560,6 +10160,57 @@ mod render_tag_path_tests {
             interpolate_args("$args[_MODULES]private".to_string(), &push_args, "ws"),
             "private"
         );
+
+        // Concurrency and debounce keys keep rendering `null`, as queued jobs' keys were built.
+        let args = HashMap::from([("r".to_string(), raw("null"))]);
+        let push_args = PushArgs { args: &args, extra: None };
+        assert_eq!(
+            interpolate_args("k-$args[r]".to_string(), &push_args, "ws"),
+            "k-null"
+        );
+    }
+
+    #[test]
+    fn rendered_values_are_not_interpolated_again() {
+        let args = HashMap::from([
+            ("a".to_string(), raw(r#""$args[b]/$workspace""#)),
+            ("b".to_string(), raw(r#""x""#)),
+            ("ws".to_string(), raw(r#""y""#)),
+        ]);
+        let push_args = PushArgs { args: &args, extra: None };
+        assert_eq!(
+            interpolate_args("$args[a]-$args[b]".to_string(), &push_args, "ws"),
+            "$args[b]/$workspace-x"
+        );
+        assert_eq!(
+            interpolate_args("$args[$workspace]".to_string(), &push_args, "ws"),
+            "$args[ws]"
+        );
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn custom_concurrency_key_resolves_inside_its_workspace() {
+        use super::scope_custom_concurrency_key;
+        let args = HashMap::from([
+            ("ws".to_string(), raw(r#""other/script/f/x""#)),
+            ("k".to_string(), raw(r#""$workspace/$args[ws]""#)),
+        ]);
+        let push_args = PushArgs { args: &args, extra: None };
+        let resolve = |key: &str, cloud_hosted: bool| {
+            let interpolated = interpolate_args(key.to_string(), &push_args, "ws");
+            scope_custom_concurrency_key(interpolated, key, "ws", cloud_hosted)
+        };
+        for cloud_hosted in [true, false] {
+            assert_eq!(resolve("foo", cloud_hosted), "ws/foo");
+            assert_eq!(resolve("$workspace/foo", cloud_hosted), "ws/foo");
+            assert_eq!(resolve("$args[ws]", cloud_hosted), "ws/other/script/f/x");
+        }
+        assert_eq!(resolve("$workspace-foo", true), "ws/ws-foo");
+        assert_eq!(resolve("$args[$workspace]", true), "ws/$args[ws]");
+        assert_eq!(resolve("$args[k]", true), "ws/$workspace/$args[ws]");
+        assert_eq!(resolve("$workspace-foo", false), "ws-foo");
+        assert_eq!(resolve("$args[$workspace]", false), "$args[ws]");
     }
 
     fn raw(json: &str) -> Box<RawValue> {

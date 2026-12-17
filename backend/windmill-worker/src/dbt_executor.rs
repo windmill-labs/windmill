@@ -25,13 +25,14 @@ use windmill_common::materialization::{
 };
 use windmill_common::worker::{to_raw_value, write_file, Connection};
 use windmill_parser_yaml::{
-    parse_dbt_descriptor, DbtDescriptor, DbtEngine, DbtTestBehavior, DBT_COMMANDS, DBT_COMMAND_ARG,
-    DBT_COMMAND_LABEL, DBT_DEFAULT_WAREHOUSE,
+    DbtDescriptor, DbtEngine, DbtTestBehavior, DBT_COMMANDS, DBT_COMMAND_ARG, DBT_COMMAND_LABEL,
+    DBT_DEFAULT_WAREHOUSE,
 };
 use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 
 use crate::common::{
-    render_envars, render_nsjail_rlimit_as, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block,
+    render_envars, render_nsjail_rlimit_as, render_nsjail_rlimit_fsize, resolve_nsjail_timeout,
+    resolve_nsjail_tmp_mount_block,
 };
 use crate::common::{start_child_process, OccupancyMetrics};
 use crate::dbt_engine::{provision_engine, ProvisionedEngine, DBT_CACHE_DIR};
@@ -46,8 +47,8 @@ use crate::handle_child::{
 };
 use crate::worker::write_module_files;
 use crate::{
-    is_sandboxing_enabled, GIT_PATH, NSJAIL_DBT_RLIMIT_AS_MB, NSJAIL_PATH, PATH_ENV, PROXY_ENVS,
-    TZ_ENV,
+    is_sandboxing_enabled, GIT_PATH, NSJAIL_DBT_RLIMIT_AS_MB, NSJAIL_PATH, NSJAIL_RLIMIT_FSIZE_MB,
+    PATH_ENV, PROXY_ENVS, TZ_ENV,
 };
 
 /// The profile name Windmill renders into `profiles.yml`. dbt takes the profile
@@ -178,7 +179,10 @@ pub(crate) async fn handle_dbt_job(
     occupancy_metrics: &mut OccupancyMetrics,
     modules: Option<&HashMap<String, windmill_common::scripts::ScriptModule>>,
 ) -> error::Result<Box<RawValue>> {
-    let descriptor = parse_dbt_descriptor(inner_content)?;
+    let descriptor = windmill_parse_helper::dbt_descriptor_blocking(
+        &crate::common::parse_ctx(job),
+        inner_content,
+    )?;
     let locks: Option<DbtDependencyLocks> = requirements_o
         .map(|s| {
             serde_json::from_str(s)
@@ -747,7 +751,10 @@ pub(crate) async fn dbt_dep(
     token: &str,
     base_internal_url: &str,
 ) -> error::Result<String> {
-    let descriptor = parse_dbt_descriptor(content)?;
+    let descriptor = windmill_parse_helper::dbt_descriptor_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        content,
+    )?;
     // A DEPLOY writes a whole node set of its own, `raw_code` included, so it
     // has to reclaim as well: hung off runs alone, a project redeployed on every
     // push by CI and run nightly kept one full graph per push until the next
@@ -809,11 +816,9 @@ pub(crate) async fn dbt_dep(
         resolve_selection(&prepared, &descriptor, &inv, &mut ctx, job_id, w_id, &conn).await?;
     let manifest = read_manifest(&prepared.project_dir).await?;
     let manifest_digest = digest(
-        &tokio::fs::read_to_string(
-            prepared
-                .project_dir
-                .join(ARTIFACTS_DIR)
-                .join("manifest.json"),
+        &read_job_file(
+            &prepared.project_dir,
+            Path::new(ARTIFACTS_DIR).join("manifest.json"),
         )
         .await
         .unwrap_or_default(),
@@ -1286,7 +1291,13 @@ pub(crate) async fn prepare_project(
     // the writing here; a run rewrites the same bytes, which costs nothing next
     // to the dbt invocations that follow.
     if let Some(modules) = modules {
-        write_module_files(job_dir, modules, None).await?;
+        write_module_files(
+            job_dir,
+            modules,
+            None,
+            Some(windmill_common::scripts::ScriptLang::Dbt),
+        )
+        .await?;
     }
     let project_dir = PathBuf::from(job_dir);
     if !project_dir.join("dbt_project.yml").exists() {
@@ -1339,6 +1350,7 @@ pub(crate) async fn prepare_project(
             .filter(|l| l.engine == descriptor.engine().as_str())
             .and_then(|l| l.adapter_version.as_deref())
             .filter(|v| !v.is_empty()),
+        job_dir,
         job_id,
         w_id,
         conn,
@@ -1371,6 +1383,10 @@ pub(crate) async fn prepare_project(
                 .replace(
                     "{RLIMIT_AS}",
                     &render_nsjail_rlimit_as(NSJAIL_DBT_RLIMIT_AS_MB.as_deref(), 4096),
+                )
+                .replace(
+                    "{RLIMIT_FSIZE}",
+                    &render_nsjail_rlimit_fsize(NSJAIL_RLIMIT_FSIZE_MB.as_deref(), 1000),
                 )
                 .replace("{JOB_DIR}", &escape_textproto(job_dir))
                 .replace(
@@ -1540,7 +1556,7 @@ async fn resolve_env(
 }
 
 async fn package_lock_digest(project_dir: &Path) -> error::Result<Option<String>> {
-    match tokio::fs::read_to_string(project_dir.join("package-lock.yml")).await {
+    match read_job_file(project_dir, "package-lock.yml").await {
         Ok(lock) => Ok(Some(digest(&lock))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(Error::internal_err(format!(
@@ -1581,14 +1597,15 @@ async fn install_packages(
     );
     let mut declares_packages = false;
     for f in ["packages.yml", "dependencies.yml", "package-lock.yml"] {
-        let path = p.project_dir.join(f);
-        if !path.exists() {
-            continue;
-        }
+        let content = match read_job_file(&p.project_dir, f).await {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => String::new(),
+        };
         declares_packages |= f != "package-lock.yml";
         key.push_str(f);
         key.push('\n');
-        key.push_str(&tokio::fs::read_to_string(&path).await.unwrap_or_default());
+        key.push_str(&content);
     }
     if !declares_packages {
         return Ok(None);
@@ -1612,9 +1629,8 @@ async fn install_packages(
     // setting, and assuming the default means a project that moved it gets no
     // cache at all: the publish finds nothing to copy and every job resolves
     // its dependencies over the network again.
-    let target = p
-        .project_dir
-        .join(packages_install_path(&p.project_dir, &p.template_env()).await?);
+    let install_path = packages_install_path(w_id, &p.project_dir, &p.template_env()).await?;
+    let target = p.project_dir.join(&install_path);
     let cached = expected_lock_digest.map(|lock| {
         PathBuf::from(&*DBT_CACHE_DIR)
             .join("packages")
@@ -1681,7 +1697,9 @@ async fn install_packages(
             ));
         }
     }
-    if target.exists() {
+    // `dbt deps` ran in the jail, so the tree is cached only when it is a real
+    // directory of the job, not a link to one elsewhere.
+    if is_real_job_dir(&p.project_dir, Path::new(&install_path)).await {
         let cached = PathBuf::from(&*DBT_CACHE_DIR)
             .join("packages")
             .join(package_cache_key(&key, &resolved_lock_digest));
@@ -1728,6 +1746,7 @@ async fn publish_to_cache(
     )
     .await
     .is_err()
+        || !links_stay_inside_blocking(&staging).await
         || strip_git_remotes(&staging).await.is_err()
         || tokio::fs::rename(&staging, cached).await.is_err()
     {
@@ -1751,10 +1770,38 @@ async fn strip_git_remotes(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Copy a job-directory file read as `open_job_file` reads it into `to`, a path
+/// the worker owns.
+async fn copy_job_file(root: &Path, rel: &Path, to: &Path) -> std::io::Result<u64> {
+    let mut from = open_job_file(root, rel).await?;
+    let mut to = tokio::fs::File::create(to).await?;
+    tokio::io::copy(&mut from, &mut to).await
+}
+
+async fn links_stay_inside_blocking(dir: &Path) -> bool {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || links_stay_inside(&dir).unwrap_or(false))
+        .await
+        .unwrap_or(false)
+}
+
+/// Rewrites `.git/config` only as a regular file under a real `.git` directory;
+/// a link at either refuses the tree rather than being followed.
 async fn strip_git_remote(dir: &Path) -> std::io::Result<()> {
-    let config = dir.join(".git").join("config");
-    if !config.exists() {
-        return Ok(());
+    let git = dir.join(".git");
+    match tokio::fs::symlink_metadata(&git).await {
+        Ok(m) if m.is_dir() => {}
+        Ok(m) if m.is_file() => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(_) => return Err(not_a_regular_file()),
+        Err(e) => return Err(e),
+    }
+    let config = git.join("config");
+    match tokio::fs::symlink_metadata(&config).await {
+        Ok(m) if m.is_file() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(_) => return Err(not_a_regular_file()),
+        Err(e) => return Err(e),
     }
     let content = tokio::fs::read_to_string(&config).await?;
     let mut out = String::with_capacity(content.len());
@@ -1833,8 +1880,9 @@ async fn write_profiles(
         // descriptor, for the same reason: the claim cannot be checked against
         // what dbt will render.
         let target = adapter_from_profiles_yml(
+            &client.workspace,
             &path,
-            &project_profile_name(project_dir, template_env).await,
+            &project_profile_name(&client.workspace, project_dir, template_env).await,
             descriptor.profile.target.as_deref(),
         )
         .await?;
@@ -1930,7 +1978,7 @@ async fn write_profiles(
             ))
         })?;
     ensure_adapter_licensed(&adapter)?;
-    let profile_name = project_profile_name(project_dir, template_env).await;
+    let profile_name = project_profile_name(&client.workspace, project_dir, template_env).await;
     // The workspace's warehouse may name the target too, so a project that carries
     // no connection still gets `{{ target }}` right.
     let target = descriptor
@@ -2019,6 +2067,139 @@ async fn fresh_dir(dir: &Path) -> std::io::Result<()> {
     tokio::fs::create_dir_all(dir).await
 }
 
+fn not_a_regular_file() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "not a regular file of the job directory",
+    )
+}
+
+/// Open `root/rel` for reading without following a link at any component below
+/// `root`. The jailed dbt phases can write the whole job directory, so what they
+/// leave there is read as a regular file or not at all: anything else, a link
+/// included, reads as `NotFound`, which every caller already handles as a
+/// missing artifact.
+pub(crate) async fn open_job_file(root: &Path, rel: &Path) -> std::io::Result<tokio::fs::File> {
+    let mut at = root.to_path_buf();
+    let mut components = rel.components().peekable();
+    while let Some(c) = components.next() {
+        let std::path::Component::Normal(c) = c else {
+            return Err(not_a_regular_file());
+        };
+        at.push(c);
+        if components.peek().is_some() && !tokio::fs::symlink_metadata(&at).await?.is_dir() {
+            return Err(not_a_regular_file());
+        }
+    }
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(true);
+    // NONBLOCK so a FIFO cannot hold the open; it is then refused below.
+    #[cfg(unix)]
+    opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    let f = opts.open(&at).await.map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => e,
+        // ELOOP: the last component is a link.
+        _ => not_a_regular_file(),
+    })?;
+    if !f.metadata().await?.is_file() {
+        return Err(not_a_regular_file());
+    }
+    Ok(f)
+}
+
+pub(crate) async fn read_job_file(root: &Path, rel: impl AsRef<Path>) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt;
+    let mut s = String::new();
+    open_job_file(root, rel.as_ref())
+        .await?
+        .read_to_string(&mut s)
+        .await?;
+    Ok(s)
+}
+
+/// `root/rel` as a directory the worker may write into. A component that is not
+/// a real directory is unlinked and recreated, never followed.
+pub(crate) async fn real_job_dir(root: &Path, rel: &Path) -> std::io::Result<PathBuf> {
+    let mut at = root.to_path_buf();
+    for c in rel.components() {
+        let std::path::Component::Normal(c) = c else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not a plain relative path", rel.display()),
+            ));
+        };
+        at.push(c);
+        match tokio::fs::symlink_metadata(&at).await {
+            Ok(m) if m.is_dir() => continue,
+            Ok(_) => tokio::fs::remove_file(&at).await?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        tokio::fs::create_dir(&at).await?;
+    }
+    Ok(at)
+}
+
+/// Create `dir/name` afresh for writing. Whatever entry was there is removed
+/// first, and `create_new` refuses rather than follows one that reappears.
+pub(crate) async fn create_job_file(dir: &Path, name: &str) -> std::io::Result<tokio::fs::File> {
+    let path = dir.join(name);
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(m) if m.is_dir() => tokio::fs::remove_dir_all(&path).await?,
+        Ok(_) => tokio::fs::remove_file(&path).await?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .await
+}
+
+/// Whether `root/rel` is a directory reached through real directories only.
+async fn is_real_job_dir(root: &Path, rel: &Path) -> bool {
+    let mut at = root.to_path_buf();
+    for c in rel.components() {
+        let std::path::Component::Normal(c) = c else {
+            return false;
+        };
+        at.push(c);
+        match tokio::fs::symlink_metadata(&at).await {
+            Ok(m) if m.is_dir() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether every link in the tree at `root` stays inside it: its target is
+/// relative and descends only (no `..`, no root). Each step then lands on a real
+/// directory of the tree or on another such link, so no chain of them leaves it.
+fn links_stay_inside(root: &Path) -> std::io::Result<bool> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir)? {
+            let e = e?;
+            let ty = e.file_type()?;
+            if ty.is_symlink() {
+                let target = std::fs::read_link(e.path())?;
+                if !target.components().all(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                }) {
+                    return Ok(false);
+                }
+            } else if ty.is_dir() {
+                stack.push(e.path());
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Where a workspace warehouse name points: its resource path and, if the
 /// workspace names one, its target.
 async fn resolve_warehouse(
@@ -2071,7 +2252,18 @@ fn profile_identity_digest(
     ))
 }
 
+/// A dbt YAML file as JSON, loaded in a parse helper: a file whose aliases expand past the
+/// helper's limits stops there rather than in the worker.
+async fn load_yaml(w_id: &str, content: &str) -> anyhow::Result<serde_json::Value> {
+    windmill_parse_helper::yaml_to_json_lenient(
+        &windmill_parse_helper::ParseCtx::workspace(w_id),
+        content,
+    )
+    .await
+}
+
 async fn adapter_from_profiles_yml(
+    w_id: &str,
     path: &Path,
     profile_name: &str,
     target: Option<&str>,
@@ -2079,8 +2271,9 @@ async fn adapter_from_profiles_yml(
     let content = tokio::fs::read_to_string(path)
         .await
         .map_err(|e| Error::BadRequest(format!("could not read {}: {e}", path.display())))?;
-    let v: serde_yml::Value = serde_yml::from_str(&content)
-        .map_err(|e| Error::BadRequest(format!("could not parse {}: {e}", path.display())))?;
+    let v = load_yaml(w_id, &content)
+        .await
+        .map_err(|e| Error::BadRequest(format!("could not parse {}: {e:#}", path.display())))?;
     // The profile the project names and the target actually in use, not the
     // first `type:` in the file: a `profiles.yml` may define several profiles
     // and several targets, and provisioning the wrong adapter installs the
@@ -2114,7 +2307,7 @@ async fn adapter_from_profiles_yml(
     let templated_target = target.contains("{{");
     let out = if templated_target {
         let only = outputs
-            .as_mapping()
+            .as_object()
             .filter(|m| m.len() == 1)
             .and_then(|m| m.values().next());
         only.ok_or_else(|| {
@@ -2182,9 +2375,9 @@ async fn adapter_from_profiles_yml(
         // one rather than the template text no output answers to.
         name: match (
             templated_target,
-            outputs.as_mapping().and_then(|m| m.keys().next()),
+            outputs.as_object().and_then(|m| m.keys().next()),
         ) {
-            (true, Some(only)) => only.as_str().unwrap_or(target).to_string(),
+            (true, Some(only)) => only.clone(),
             _ => target.to_string(),
         },
     })
@@ -2246,11 +2439,16 @@ fn render_env_vars(value: &str, env: &HashMap<String, String>) -> String {
 
 /// dbt takes the profile to use from `dbt_project.yml`, so a rendered
 /// `profiles.yml` has to answer to that name rather than one of our choosing.
-async fn project_profile_name(project_dir: &Path, env: &HashMap<String, String>) -> String {
-    let Ok(content) = tokio::fs::read_to_string(project_dir.join("dbt_project.yml")).await else {
+async fn project_profile_name(
+    w_id: &str,
+    project_dir: &Path,
+    env: &HashMap<String, String>,
+) -> String {
+    let Ok(content) = read_job_file(project_dir, "dbt_project.yml").await else {
         return FALLBACK_PROFILE_NAME.to_string();
     };
-    serde_yml::from_str::<serde_yml::Value>(&content)
+    load_yaml(w_id, &content)
+        .await
         .ok()
         .and_then(|v| {
             v.get("profile")
@@ -2269,14 +2467,16 @@ async fn project_profile_name(project_dir: &Path, env: &HashMap<String, String>)
 /// outside the job directory and leaving the cache watching a directory nothing
 /// fills.
 async fn packages_install_path(
+    w_id: &str,
     project_dir: &Path,
     env: &HashMap<String, String>,
 ) -> error::Result<String> {
     const DEFAULT: &str = "dbt_packages";
-    let Ok(content) = tokio::fs::read_to_string(project_dir.join("dbt_project.yml")).await else {
+    let Ok(content) = read_job_file(project_dir, "dbt_project.yml").await else {
         return Ok(DEFAULT.to_string());
     };
-    let declared = serde_yml::from_str::<serde_yml::Value>(&content)
+    let declared = load_yaml(w_id, &content)
+        .await
         .ok()
         .and_then(|v| {
             v.get("packages-install-path")
@@ -2611,7 +2811,7 @@ async fn run_dbt(
     // arrive, so the job hangs instead of running.
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let child = start_child_process(cmd, p.engine.bin.to_string_lossy().as_ref(), false).await?;
-    let progress = spawn_progress_reporter(p, job, conn, log_dir.join("dbt.log"));
+    let progress = spawn_progress_reporter(p, job, conn);
     let res = handle_child(
         &job.id,
         conn,
@@ -2648,7 +2848,6 @@ fn spawn_progress_reporter(
     p: &PreparedProject,
     job: &MiniPulledJob,
     conn: &Connection,
-    log_file: PathBuf,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let Connection::Sql(db) = conn else {
         // Agent workers reach the DB only through the API, and tailing a log to
@@ -2665,13 +2864,14 @@ fn spawn_progress_reporter(
     let (db, w_id, job_id) = (db.clone(), job.workspace_id.clone(), job.id);
     let warehouse = p.warehouse.clone()?;
     let default_database = p.default_database.clone();
+    let project_dir = p.project_dir.clone();
     Some(tokio::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
         let mut offset = 0u64;
         let mut tail = LogTail::default();
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            let Ok(mut f) = tokio::fs::File::open(&log_file).await else {
+            let Ok(mut f) = open_job_file(&project_dir, Path::new("logs/dbt.log")).await else {
                 continue;
             };
             // dbt truncates/rotates its log; a shrunk file means the offsets
@@ -3278,8 +3478,11 @@ async fn run_show(
 }
 
 async fn read_run_results(project_dir: &Path) -> Vec<DbtNodeResult> {
-    let Ok(content) =
-        tokio::fs::read_to_string(project_dir.join(ARTIFACTS_DIR).join("run_results.json")).await
+    let Ok(content) = read_job_file(
+        project_dir,
+        Path::new(ARTIFACTS_DIR).join("run_results.json"),
+    )
+    .await
     else {
         return vec![];
     };
@@ -4217,6 +4420,18 @@ async fn run_prep_command(
     )
     .await
     .map(|_| ())
+    .map_err(|e| phase_error(name, e))
+}
+
+/// A dbt job writes no `result.json`: a phase that exits non-zero fails the job with its own
+/// error, as the build does, so nothing reads a file of the job directory for it.
+fn phase_error(name: &str, e: Error) -> Error {
+    match e {
+        Error::ExitStatus(_, code) => Error::ExecutionErr(format!(
+            "{name} exited with code {code}; its output is in the job logs"
+        )),
+        e => e,
+    }
 }
 
 /// `dbt parse`, which writes the manifest without touching the
@@ -4239,8 +4454,7 @@ async fn run_dbt_parse(
 pub(crate) async fn read_manifest(
     project_dir: &Path,
 ) -> error::Result<windmill_common::dbt_manifest::Manifest> {
-    let path = project_dir.join(ARTIFACTS_DIR).join("manifest.json");
-    let content = tokio::fs::read_to_string(&path)
+    let content = read_job_file(project_dir, Path::new(ARTIFACTS_DIR).join("manifest.json"))
         .await
         .map_err(|e| Error::internal_err(format!("dbt produced no manifest.json: {e}")))?;
     serde_json::from_str(&content)
@@ -4352,10 +4566,12 @@ async fn save_run_state(
     // The durable copy, so a retry works from any worker of the group. Only
     // `run_results.json`: the manifest is a pure function of what `identity`
     // already pins, so the resuming worker re-derives it with a `dbt parse`.
-    let results =
-        tokio::fs::read_to_string(p.project_dir.join(ARTIFACTS_DIR).join("run_results.json"))
-            .await
-            .ok();
+    let results = read_job_file(
+        &p.project_dir,
+        Path::new(ARTIFACTS_DIR).join("run_results.json"),
+    )
+    .await
+    .ok();
     // No `run_results.json` means nothing resumable happened — cancelled, timed
     // out, dead before dbt wrote one. The previous run's state must not stay
     // authoritative, or `dbt retry` resumes ITS failed nodes, which are not what
@@ -4436,9 +4652,13 @@ async fn save_run_state(
         return abandon_local().await;
     }
     for f in ["run_results.json", "manifest.json"] {
-        if tokio::fs::copy(p.project_dir.join(ARTIFACTS_DIR).join(f), staging.join(f))
-            .await
-            .is_err()
+        if copy_job_file(
+            &p.project_dir,
+            &Path::new(ARTIFACTS_DIR).join(f),
+            &staging.join(f),
+        )
+        .await
+        .is_err()
         {
             tokio::fs::remove_dir_all(&staging).await.ok();
             return abandon_local().await;
@@ -4697,7 +4917,8 @@ async fn restore_from_db(
         return Err(nothing_to_retry());
     }
     write_state_dir(
-        &p.project_dir.join(ARTIFACTS_DIR),
+        &p.project_dir,
+        ARTIFACTS_DIR,
         Some(&row.run_results),
         StateManifest::None,
     )
@@ -4938,7 +5159,8 @@ async fn restore_run_state(
     // `run_results.json` went missing rebuilds nothing and reports success. The
     // manifest has no such copy, so a failure there falls back to a `dbt parse`.
     let needs_parse = !write_state_dir(
-        &p.project_dir.join(ARTIFACTS_DIR),
+        &p.project_dir,
+        ARTIFACTS_DIR,
         Some(&saved_results),
         StateManifest::CopyOf(snapshot.join("manifest.json")),
     )
@@ -5030,8 +5252,11 @@ async fn job_is_canceled(job_id: &Uuid, conn: &Connection) -> bool {
 
 /// Whether the artifacts in the job directory still name something to retry.
 async fn current_results_are_retryable(p: &PreparedProject) -> bool {
-    match tokio::fs::read_to_string(p.project_dir.join(ARTIFACTS_DIR).join("run_results.json"))
-        .await
+    match read_job_file(
+        &p.project_dir,
+        Path::new(ARTIFACTS_DIR).join("run_results.json"),
+    )
+    .await
     {
         Ok(s) => has_retryable_node(&s),
         Err(_) => false,
@@ -5626,6 +5851,7 @@ async fn copy_dir_watched(
     )
     .await
     .map(|_| ())
+    .map_err(|e| phase_error(label, e))
 }
 
 #[cfg(test)]
@@ -5830,6 +6056,78 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_state_is_read_and_written_as_regular_files_only() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let host = root.path().join("host");
+        std::fs::create_dir(&host).unwrap();
+        std::fs::write(host.join("manifest.json"), "host file").unwrap();
+        let job = root.path().join("job");
+        let target = job.join(ARTIFACTS_DIR);
+        std::fs::create_dir_all(&target).unwrap();
+        let manifest = Path::new(ARTIFACTS_DIR).join("manifest.json");
+
+        std::fs::write(target.join("manifest.json"), "{}").unwrap();
+        assert_eq!(read_job_file(&job, &manifest).await.unwrap(), "{}");
+
+        // A linked file, and a linked directory above a regular one.
+        std::fs::remove_file(target.join("manifest.json")).unwrap();
+        symlink(host.join("manifest.json"), target.join("manifest.json")).unwrap();
+        let e = read_job_file(&job, &manifest).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        std::fs::remove_dir_all(&target).unwrap();
+        symlink(&host, &target).unwrap();
+        let e = read_job_file(&job, &manifest).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+
+        // Writing replaces the linked directory, then the linked file, in place.
+        crate::dbt_state::write_state_dir(
+            &job,
+            ARTIFACTS_DIR,
+            Some("results"),
+            crate::dbt_state::StateManifest::Bytes("manifest".to_string()),
+        )
+        .await
+        .unwrap();
+        assert!(std::fs::symlink_metadata(&target).unwrap().is_dir());
+        std::fs::remove_file(target.join("run_results.json")).unwrap();
+        symlink(host.join("manifest.json"), target.join("run_results.json")).unwrap();
+        crate::dbt_state::write_state_dir(
+            &job,
+            ARTIFACTS_DIR,
+            Some("results"),
+            crate::dbt_state::StateManifest::None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target.join("run_results.json")).unwrap(),
+            "results"
+        );
+        assert_eq!(
+            std::fs::read_to_string(host.join("manifest.json")).unwrap(),
+            "host file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_package_trees_keep_their_links_inside() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let pkgs = root.path().join("dbt_packages");
+        std::fs::create_dir_all(pkgs.join("a/macros")).unwrap();
+        symlink("macros", pkgs.join("a/m")).unwrap();
+        assert!(links_stay_inside(&pkgs).unwrap());
+        symlink("../../..", pkgs.join("a/macros/up")).unwrap();
+        assert!(!links_stay_inside(&pkgs).unwrap());
+        std::fs::remove_file(pkgs.join("a/macros/up")).unwrap();
+        symlink("/etc", pkgs.join("a/abs")).unwrap();
+        assert!(!links_stay_inside(&pkgs).unwrap());
+    }
+
     // The jail profile is protobuf text format, and the project path and the
     // descriptor's environment land inside string literals. An unescaped quote or
     // newline closes the literal and lets the rest be read as further directives —
@@ -5995,7 +6293,7 @@ mod tests {
              \x20     database: prod\n      schema: analytics\n",
         )
         .unwrap();
-        let t = adapter_from_profiles_yml(&path, "jaffle", None)
+        let t = adapter_from_profiles_yml("test", &path, "jaffle", None)
             .await
             .unwrap();
         assert_eq!(t.adapter, DbtAdapter::from(KnownAdapter::Snowflake));
@@ -6028,7 +6326,7 @@ mod tests {
              \x20   prod:\n      type: snowflake\n      database: prod\n      schema: analytics\n",
         )
         .unwrap();
-        let t = adapter_from_profiles_yml(&path, "jaffle", None)
+        let t = adapter_from_profiles_yml("test", &path, "jaffle", None)
             .await
             .unwrap();
         assert_eq!(t.adapter, DbtAdapter::from(KnownAdapter::Snowflake));
@@ -6047,7 +6345,7 @@ mod tests {
              \x20   prod:\n      type: snowflake\n    dev:\n      type: snowflake\n",
         )
         .unwrap();
-        let e = adapter_from_profiles_yml(&path, "jaffle", None)
+        let e = adapter_from_profiles_yml("test", &path, "jaffle", None)
             .await
             .unwrap_err()
             .to_string();
@@ -6066,7 +6364,7 @@ mod tests {
              \x20     dbname: \"{{ env_var('DB') }}\"\n",
         )
         .unwrap();
-        let t = adapter_from_profiles_yml(&path, "jaffle", None)
+        let t = adapter_from_profiles_yml("test", &path, "jaffle", None)
             .await
             .unwrap();
         assert_eq!(t.database, None);
@@ -6106,22 +6404,25 @@ mod tests {
 
         write("name: p\n");
         assert_eq!(
-            packages_install_path(root, &none).await.unwrap(),
+            packages_install_path("test", root, &none).await.unwrap(),
             "dbt_packages"
         );
         write("name: p\npackages-install-path: ./vendor\n");
-        assert_eq!(packages_install_path(root, &none).await.unwrap(), "vendor");
+        assert_eq!(
+            packages_install_path("test", root, &none).await.unwrap(),
+            "vendor"
+        );
         // Unset and empty are the default; an escaping one is refused rather
         // than replaced, since dbt reads the file itself and would honour it.
         write("name: p\npackages-install-path: \"\"\n");
         assert_eq!(
-            packages_install_path(root, &none).await.unwrap(),
+            packages_install_path("test", root, &none).await.unwrap(),
             "dbt_packages"
         );
         for escape in ["/etc", "../../etc", "a/../../b"] {
             write(&format!("name: p\npackages-install-path: \"{escape}\"\n"));
             assert!(
-                packages_install_path(root, &none).await.is_err(),
+                packages_install_path("test", root, &none).await.is_err(),
                 "{escape} must not be honoured"
             );
         }
@@ -6129,7 +6430,9 @@ mod tests {
         // rendering happens before the check, not after it.
         write("name: p\npackages-install-path: \"{{ env_var('D') }}\"\n");
         let escaping = HashMap::from([("D".to_string(), "../out".to_string())]);
-        assert!(packages_install_path(root, &escaping).await.is_err());
+        assert!(packages_install_path("test", root, &escaping)
+            .await
+            .is_err());
     }
 
     // dbt renders `env_var()` in `dbt_project.yml`, so the profile it looks up
@@ -6148,15 +6451,21 @@ mod tests {
         .unwrap();
 
         let none = HashMap::new();
-        assert_eq!(project_profile_name(root, &none).await, "analytics");
-        assert_eq!(packages_install_path(root, &none).await.unwrap(), "vendor");
+        assert_eq!(project_profile_name("test", root, &none).await, "analytics");
+        assert_eq!(
+            packages_install_path("test", root, &none).await.unwrap(),
+            "vendor"
+        );
 
         let set = HashMap::from([
             ("DBT_PROFILE".to_string(), "prod".to_string()),
             ("PKGS".to_string(), "deps".to_string()),
         ]);
-        assert_eq!(project_profile_name(root, &set).await, "prod");
-        assert_eq!(packages_install_path(root, &set).await.unwrap(), "deps");
+        assert_eq!(project_profile_name("test", root, &set).await, "prod");
+        assert_eq!(
+            packages_install_path("test", root, &set).await.unwrap(),
+            "deps"
+        );
 
         // Neither set nor defaulted: left verbatim, so dbt reports it rather
         // than Windmill inventing a name.
@@ -6166,7 +6475,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            project_profile_name(root, &none).await,
+            project_profile_name("test", root, &none).await,
             "{{ env_var('DBT_PROFILE') }}"
         );
     }

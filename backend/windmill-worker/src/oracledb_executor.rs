@@ -31,12 +31,134 @@ use crate::{
     sanitized_sql_params::sanitize_and_interpolate_unsafe_sql_args,
 };
 use windmill_common::client::AuthedClient;
+use windmill_common::worker::CLOUD_HOSTED;
 
 #[derive(Deserialize)]
 struct OracleDatabase {
     user: String,
     password: String,
     database: String,
+}
+
+/// Parses the resource's `database` field as `[tcp://|tcps://]host[:port]/service_name` and
+/// returns the connect string rebuilt from those parts. The client library would also accept
+/// connect descriptors, TNS aliases and `?` parameters, which resolve against the worker's own
+/// files and local sockets: on a cloud-hosted instance, whose workers are shared between
+/// workspaces, only a plain network address is passed to it.
+fn connect_target(target: &str) -> windmill_common::error::Result<String> {
+    let invalid = || {
+        Error::BadRequest(format!(
+            "Invalid Oracle connection string `{target}`: expected host[:port]/service_name, \
+             optionally prefixed with tcp:// or tcps://"
+        ))
+    };
+    let target = target.trim();
+    let (scheme, rest) = if let Some(rest) = target.strip_prefix("tcps://") {
+        ("tcps://", rest)
+    } else if let Some(rest) = target.strip_prefix("tcp://") {
+        ("", rest)
+    } else {
+        ("", target.strip_prefix("//").unwrap_or(target))
+    };
+    let (address, service) = rest.split_once('/').ok_or_else(invalid)?;
+    if service.is_empty()
+        || !service
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$' | '#' | '-'))
+    {
+        return Err(invalid());
+    }
+    let (host, port) = if let Some(v6) = address.strip_prefix('[') {
+        let (ip, after) = v6.split_once(']').ok_or_else(invalid)?;
+        ip.parse::<std::net::Ipv6Addr>().map_err(|_| invalid())?;
+        let port = match after {
+            "" => None,
+            p => Some(p.strip_prefix(':').ok_or_else(invalid)?),
+        };
+        (format!("[{ip}]"), port)
+    } else {
+        let (host, port) = match address.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (address, None),
+        };
+        if host.is_empty()
+            || host.starts_with(['-', '.'])
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            return Err(invalid());
+        }
+        (host.to_string(), port)
+    };
+    let port = match port {
+        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            match p.parse::<u16>() {
+                Ok(p) if p != 0 => format!(":{p}"),
+                _ => return Err(invalid()),
+            }
+        }
+        Some(_) => return Err(invalid()),
+        None => String::new(),
+    };
+    Ok(format!("{scheme}{host}{port}/{service}"))
+}
+
+/// Parameters of the `BEQ` protocol, which starts a local program instead of connecting.
+const LOCAL_PROGRAM_PARAMETERS: &[&str] = &["PROGRAM", "ARGV0", "ARGS", "ENVS"];
+/// Protocols that start a local program (`BEQ`) or reach a local socket (`IPC`).
+const LOCAL_PROTOCOLS: &[&str] = &["BEQ", "IPC"];
+
+/// `target` upper-cased without quotes, escapes or whitespace, so a keyword is found whether or
+/// not it is quoted (Oracle Net accepts both quote characters).
+fn without_quoting(target: &str) -> String {
+    target
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\'' | '\\') && !c.is_whitespace())
+        .collect::<String>()
+        .to_uppercase()
+}
+
+/// The `KEY=value` pairs of a connect descriptor or of an Easy Connect string's `?` parameters,
+/// at any nesting depth, from [`without_quoting`]: a quoted value containing a delimiter is split
+/// too, which only adds pairs.
+fn connect_string_parameters(target: &str) -> Vec<(String, String)> {
+    without_quoting(target)
+        .split(['(', ')', '?', '&'])
+        .filter_map(|part| part.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// The connect strings a self-hosted instance passes to the client: TNS descriptors, aliases and
+/// Easy Connect strings, wallets and client configuration included, but nothing that starts a
+/// local program or reaches a local socket.
+fn check_connect_string(target: &str) -> windmill_common::error::Result<()> {
+    let refuse = |what: String| {
+        Err(Error::BadRequest(format!(
+            "Invalid Oracle connection string: {what}. Connections that start a local program \
+             (BEQ) or use a local socket (IPC) are not supported"
+        )))
+    };
+    let trimmed = target.trim();
+    if let Some((scheme, _)) = trimmed.split_once("://") {
+        let scheme = without_quoting(scheme);
+        if LOCAL_PROTOCOLS.contains(&scheme.as_str()) {
+            return refuse(format!(
+                "the `{}://` prefix is not supported",
+                scheme.to_lowercase()
+            ));
+        }
+    }
+    for (key, value) in connect_string_parameters(trimmed) {
+        if key == "PROTOCOL" && LOCAL_PROTOCOLS.contains(&value.as_str()) {
+            return refuse(format!("the {value} protocol is not supported"));
+        }
+        if LOCAL_PROGRAM_PARAMETERS.contains(&key.as_str()) {
+            return refuse(format!("the {key} parameter is not supported"));
+        }
+    }
+    Ok(())
 }
 
 lazy_static::lazy_static! {
@@ -421,8 +543,14 @@ pub async fn do_oracledb(
             .init();
     }
 
-    let oracle_conn = tokio::task::spawn_blocking(|| {
-        oracle::Connection::connect(database.user, database.password, database.database)
+    let connect_string = if *CLOUD_HOSTED {
+        connect_target(&database.database)?
+    } else {
+        check_connect_string(&database.database)?;
+        database.database.clone()
+    };
+    let oracle_conn = tokio::task::spawn_blocking(move || {
+        oracle::Connection::connect(database.user, database.password, connect_string)
             .map_err(|e| Error::ExecutionErr(e.to_string()))
     })
     .await
@@ -483,4 +611,117 @@ pub async fn do_oracledb(
     *mem_peak = (raw_result.get().len() / 1000) as i32;
 
     return Ok(raw_result);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connect_target;
+
+    #[test]
+    fn plain_address_is_accepted_and_rebuilt() {
+        for (input, expected) in [
+            (
+                "db.example.com:1521/ORCLPDB1",
+                "db.example.com:1521/ORCLPDB1",
+            ),
+            ("  10.0.0.5:1521/FREEPDB1 ", "10.0.0.5:1521/FREEPDB1"),
+            ("db_host/svc.example$1#a-b", "db_host/svc.example$1#a-b"),
+            ("//db:1521/svc", "db:1521/svc"),
+            ("tcp://db:1521/svc", "db:1521/svc"),
+            ("tcps://db:2484/svc", "tcps://db:2484/svc"),
+            ("[::1]:1521/svc", "[::1]:1521/svc"),
+            ("db:01521/svc", "db:1521/svc"),
+        ] {
+            assert_eq!(connect_target(input).unwrap(), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn target_other_than_host_port_service_is_rejected() {
+        for input in [
+            "",
+            "db:1521",
+            "db:1521/",
+            "MYALIAS",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=svc)))",
+            "db:1521/svc?wallet_location=/tmp/w",
+            "db:1521/svc?ssl_server_dn_match=true",
+            "user@db:1521/svc",
+            "db :1521/svc",
+            "db:1521/svc name",
+            "db:15x1/svc",
+            "db:+1521/svc",
+            "db:99999/svc",
+            "db:0/svc",
+            "db:/svc",
+            "-db:1521/svc",
+            "db:1521/svc:dedicated",
+            "db:1521/svc/inst",
+            "ipc://key/svc",
+            "config-file:///tmp/cfg.json",
+            "[not-ipv6]:1521/svc",
+            "[::1]x/svc",
+        ] {
+            assert!(connect_target(input).is_err(), "{input} should be rejected");
+        }
+    }
+
+    #[test]
+    fn network_connect_strings_are_accepted() {
+        for input in [
+            "db.example.com:1521/ORCLPDB1",
+            "tcps://db:2484/svc?ssl_server_dn_match=on&ssl_server_cert_dn=\"CN=db,O=Acme\"",
+            "db1,db2:1521/svc?connect_timeout=5",
+            "PRODDB",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=svc)))",
+            "(DESCRIPTION_LIST=(DESCRIPTION=(ADDRESS_LIST=(LOAD_BALANCE=on)\
+             (ADDRESS=(PROTOCOL=tcps)(HOST=a)(PORT=2484))(ADDRESS=(PROTOCOL=TCP)(HOST=b)(PORT=1521)))\
+             (CONNECT_DATA=(SERVICE_NAME=svc))(SECURITY=(SSL_SERVER_CERT_DN=\"CN=a\"))))",
+            // Wallets, client configuration and token files, as mTLS setups use them.
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=db)(PORT=1522))(CONNECT_DATA=(SERVICE_NAME=svc))\
+             (SECURITY=(MY_WALLET_DIRECTORY=/opt/wallet)))",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=db)(PORT=2484))(CONNECT_DATA=(SID=x))\
+             (SECURITY=(wallet_location=(SOURCE=(METHOD=FILE)(METHOD_DATA=(DIRECTORY=/opt/w))))))",
+            "tcps://adb.eu-frankfurt-1.oraclecloud.com:1522/svc_high?wallet_location=/opt/wallet",
+            "db:1521/svc?ssl_server_dn_match=on&tns_admin=/opt/tns",
+            "db:1521/svc?token_auth=oci_token",
+            "ldaps://ldap.example.com:636/sales,cn=OracleContext,dc=example,dc=com",
+            "config-file:///opt/oracle/cfg.json",
+            "config-ociobject://objectstorage.example.com/n/ns/b/cfg/o/payload.json",
+            // A value naming a keyword is not a parameter named by it.
+            "db:1521/svc?application_name=PROGRAM",
+        ] {
+            assert!(super::check_connect_string(input).is_ok(), "{input}");
+        }
+    }
+
+    #[test]
+    fn connect_strings_starting_local_programs_or_using_local_ipc_are_rejected() {
+        for input in [
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=BEQ)(PROGRAM=/bin/true))(CONNECT_DATA=(SID=x)))",
+            "( description = ( address = ( protocol = beq ) ) ( connect_data = ( sid = x ) ) )",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=\"ipc\")(KEY=k))(CONNECT_DATA=(SID=x)))",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL='ipc')(KEY=k))(CONNECT_DATA=(SID=x)))",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=i\\pc)(KEY=k))(CONNECT_DATA=(SID=x)))",
+            "(DESCRIPTION_LIST=(DESCRIPTION=(ADDRESS_LIST=(ADDRESS=(PROTOCOL=TCP)(HOST=a)(PORT=1))\
+             (ADDRESS=(PROTOCOL=IpC)(KEY=k)))(CONNECT_DATA=(SID=x))))",
+            // Quoting does not hide a parameter name, with either quote character.
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST='db)(PROGRAM=/bin/sh')(PORT=1))(CONNECT_DATA=(SID=x)))",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=\"db)(ARGV0=x\")(PORT=1))(CONNECT_DATA=(SID=x)))",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db)('ARGS'=x)(PORT=1)))",
+            "(DESCRIPTION=(ADDRESS=(\"ENVS\"=X=1)(PROTOCOL=TCP)(HOST=db)(PORT=1)))",
+            "db:1521/svc?program=/bin/sh",
+            "db:1521/svc?x=1&'Args'=y",
+            "ipc://key/svc",
+            "beq://x",
+            "BEQ://x",
+            "\"beq\"://x",
+            "b\\eq://x",
+        ] {
+            assert!(
+                super::check_connect_string(input).is_err(),
+                "{input} should be rejected"
+            );
+        }
+    }
 }

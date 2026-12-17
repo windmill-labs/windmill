@@ -43,19 +43,15 @@ use serde_json::value::RawValue;
 use sqlx::{FromRow, PgConnection, Postgres};
 use std::{collections::HashMap, fmt::Debug};
 use strum::{EnumIter, IntoEnumIterator};
-use tokio::task;
 use windmill_common::{
     db::UserDB,
     error::{to_anyhow, Error, Result},
     triggers::TriggerKind,
-    utils::HTTP_CLIENT,
-    variables::{build_crypt, decrypt, encrypt},
+    utils::{paginate, Pagination, HTTP_CLIENT},
+    variables::{build_crypt, decrypt},
     DB,
 };
 use windmill_queue::PushArgsOwned;
-
-#[cfg(feature = "native_trigger")]
-use windmill_oauth::{ErrorField, ExecuteError, OClient, RefreshToken, Url, OAUTH_HTTP_CLIENT};
 
 use windmill_api_auth::{ApiAuthed, ScopePathFilter};
 pub mod handler;
@@ -159,8 +155,13 @@ impl ServiceName {
             // `repo` is required to list private repositories via /user/repos and
             // /search/repositories. It also covers webhook management, so it
             // supersedes `admin:repo_hook`.
-            ServiceName::Github => "repo read:user",
+            ServiceName::Github => "repo",
         }
+    }
+
+    /// The scopes this service's triggers need, one per entry.
+    pub fn required_scopes(&self) -> Vec<String> {
+        self.oauth_scopes().split(' ').map(str::to_string).collect()
     }
 
     /// Returns the resource type used for storing OAuth tokens.
@@ -175,7 +176,12 @@ impl ServiceName {
     /// Returns extra OAuth authorization parameters required by this service.
     pub fn extra_auth_params(&self) -> &[(&'static str, &'static str)] {
         match self {
-            ServiceName::Google => &[("access_type", "offline"), ("prompt", "consent")],
+            // Keeps every scope granted earlier, which a reconnect asks for again but may not list.
+            ServiceName::Google => &[
+                ("access_type", "offline"),
+                ("prompt", "consent"),
+                ("include_granted_scopes", "true"),
+            ],
             ServiceName::Nextcloud => &[],
             ServiceName::Github => &[],
         }
@@ -419,8 +425,10 @@ pub trait External: Send + Sync + 'static {
             Some(connection_path),
         )
         .await?;
+        let client = client_for(&oauth_config, url).await?;
 
         let result = make_http_request(
+            &client,
             url,
             method.clone(),
             headers.clone(),
@@ -441,49 +449,21 @@ pub trait External: Send + Sync + 'static {
                     Self::DISPLAY_NAME
                 );
 
-                let refreshed_oauth_config = refresh_oauth_tokens(
-                    &oauth_config,
-                    Self::REFRESH_ENDPOINT,
-                    Self::AUTH_ENDPOINT,
-                )
-                .await
-                .map_err(|f| {
-                    self.external_error(
-                        f.rejected.then_some(StatusCode::UNAUTHORIZED),
-                        format!(
-                            "the stored credentials could not be refreshed: {}",
-                            f.message
-                        ),
-                    )
-                })?;
-
-                task::spawn({
-                    let db_clone = db.clone();
-                    let workspace_id_clone = workspace_id.to_string();
-                    let account_id = refreshed_oauth_config.account_id;
-                    let new_access_token = refreshed_oauth_config.access_token.clone();
-                    let new_refresh_token = refreshed_oauth_config.refresh_token.clone();
-                    async move {
-                        update_oauth_token_resource(
-                            &db_clone,
-                            &workspace_id_clone,
-                            account_id,
-                            &new_access_token,
-                            new_refresh_token.as_deref(),
+                let access_token = refresh_connection(db, workspace_id, &oauth_config)
+                    .await
+                    .map_err(|f| {
+                        self.external_error(
+                            f.rejected.then_some(StatusCode::UNAUTHORIZED),
+                            format!(
+                                "the stored credentials could not be refreshed: {}",
+                                f.message
+                            ),
                         )
-                        .await;
-                    }
-                });
+                    })?;
 
-                make_http_request(
-                    url,
-                    method,
-                    headers,
-                    body.as_ref(),
-                    &refreshed_oauth_config.access_token,
-                )
-                .await
-                .map_err(|e| self.external_api_error(e))
+                make_http_request(&client, url, method, headers, body.as_ref(), &access_token)
+                    .await
+                    .map_err(|e| self.external_api_error(e))
             }
             Err(e) => Err(self.external_api_error(e)),
         }
@@ -498,6 +478,14 @@ pub trait External: Send + Sync + 'static {
                 self.describe_error_body(body)
                     .unwrap_or_else(|| body.to_string()),
                 self.is_transient_response(*status, body),
+            ),
+            HttpRequestError::Redirect { location, .. } => (
+                format!(
+                    "{} answered with a redirect to {location}; redirects are not followed, so \
+                     set the resource's baseUrl to the final address.",
+                    Self::DISPLAY_NAME
+                ),
+                false,
             ),
             // A reqwest error names the request it was making, never why it failed: the reason
             // (refused, DNS, TLS) lives one link down the source chain.
@@ -606,20 +594,56 @@ pub struct OAuthConfig {
     pub base_url: String,
     pub access_token: String,
     pub refresh_token: Option<String>,
-    pub client_id: String,
-    pub client_secret: String,
     pub connection_path: String,
-    pub account_id: i32,
+    pub account_id: Option<i32>,
+    /// Issued by the workspace's OAuth app, whose server a Nextcloud resource saved without its
+    /// own `baseUrl` belongs to.
+    #[serde(default)]
+    pub managed: bool,
+    /// `base_url` is the server the instance configured for its client.
+    #[serde(default)]
+    pub base_url_configured: bool,
+}
+
+/// The client for a call to `url`, on the server `base_url`. A server a workspace names (its own
+/// app's, or a connection's resource's) must be public or allowed by
+/// `ALLOW_PRIVATE_NEXTCLOUD_URLS`, is connected to at the address that was checked, and may not
+/// redirect elsewhere. The server the instance configured for its client needs neither.
+async fn client_for(
+    oauth_config: &OAuthConfig,
+    url: &str,
+) -> Result<std::borrow::Cow<'static, reqwest::Client>> {
+    if oauth_config.base_url.is_empty() || oauth_config.base_url_configured {
+        return Ok(std::borrow::Cow::Borrowed(&*HTTP_CLIENT));
+    }
+    Ok(std::borrow::Cow::Owned(nextcloud_client(url).await?))
+}
+
+/// A client for `url` on a Nextcloud server a workspace named: see [`client_for`].
+pub(crate) async fn nextcloud_client(url: &str) -> Result<reqwest::Client> {
+    let target = windmill_oauth::endpoints::WorkspaceEndpoint::Nextcloud
+        .check(url)
+        .await?;
+    target
+        .apply_dns_pinning(windmill_common::utils::configure_client(
+            reqwest::ClientBuilder::new(),
+        ))
+        .user_agent("windmill/beta")
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(20))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| Error::internal_err(format!("building the Nextcloud client: {e}")))
 }
 
 pub async fn make_http_request<T: DeserializeOwned + Send, B: Serialize>(
+    client: &reqwest::Client,
     url: &str,
     method: Method,
     headers: Option<HashMap<String, String>>,
     body: Option<&B>,
     access_token: &str,
 ) -> std::result::Result<T, HttpRequestError> {
-    let client = &*HTTP_CLIENT;
     let mut request = client.request(method, url);
 
     request = request
@@ -642,6 +666,14 @@ pub async fn make_http_request<T: DeserializeOwned + Send, B: Serialize>(
 
     let response = request.send().await?;
     let status = response.status();
+    if status.is_redirection() {
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .map(|l| String::from_utf8_lossy(l.as_bytes()).into_owned())
+            .unwrap_or_else(|| "an unnamed address".to_string());
+        return Err(HttpRequestError::Redirect { status, location });
+    }
     let bytes = response.bytes().await?;
 
     if !status.is_success() {
@@ -662,6 +694,8 @@ pub enum HttpRequestError {
     Reqwest(reqwest::Error),
     Json(serde_json::Error),
     ApiError { status: StatusCode, body: String },
+    /// Only reached on a client that does not follow redirects.
+    Redirect { status: StatusCode, location: String },
 }
 
 impl std::fmt::Display for HttpRequestError {
@@ -672,6 +706,9 @@ impl std::fmt::Display for HttpRequestError {
             HttpRequestError::ApiError { status, body } => {
                 write!(f, "HTTP {} error: {}", status.as_u16(), body)
             }
+            HttpRequestError::Redirect { status, location } => {
+                write!(f, "HTTP {} redirect to {}", status.as_u16(), location)
+            }
         }
     }
 }
@@ -681,7 +718,7 @@ impl std::error::Error for HttpRequestError {
         match self {
             HttpRequestError::Reqwest(e) => Some(e),
             HttpRequestError::Json(e) => Some(e),
-            HttpRequestError::ApiError { .. } => None,
+            HttpRequestError::ApiError { .. } | HttpRequestError::Redirect { .. } => None,
         }
     }
 }
@@ -697,7 +734,8 @@ impl HttpRequestError {
         match self {
             HttpRequestError::Reqwest(e) => e.status(),
             HttpRequestError::Json(_) => None,
-            HttpRequestError::ApiError { status, .. } => Some(*status),
+            HttpRequestError::ApiError { status, .. }
+            | HttpRequestError::Redirect { status, .. } => Some(*status),
         }
     }
 }
@@ -779,24 +817,47 @@ fn is_transient_status(status: StatusCode) -> bool {
         )
 }
 
-/// Read OAuth client_id and client_secret from instance-level global settings.
-/// Used when a workspace integration has `instance_shared: true`.
-async fn get_instance_oauth_credentials(
+/// The instance's OAuth settings entry for a service, if any.
+pub(crate) async fn instance_oauth_entry(
     db: &DB,
     service_name: ServiceName,
-) -> Result<(String, String)> {
-    windmill_common::global_settings::get_instance_oauth_credentials(
-        db,
-        service_name.resource_type(),
-    )
-    .await
+) -> Result<Option<serde_json::Value>> {
+    use windmill_common::global_settings::{load_value_from_global_settings, OAUTH_SETTING};
+    Ok(load_value_from_global_settings(db, OAUTH_SETTING)
+        .await?
+        .and_then(|mut v| v.get_mut(service_name.resource_type()).map(|e| e.take())))
 }
 
-/// Assemble the credentials of one connection: its token from the variable and account at
-/// `connection_path`, and the OAuth client from the workspace (or instance) configuration.
+/// The server of an instance Nextcloud client, stored as the domain the instance settings ask for.
+pub(crate) fn instance_base_url(entry: &serde_json::Value) -> String {
+    let domain = entry.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+    let domain = domain.trim().trim_end_matches('/');
+    if domain.is_empty() || domain.contains("://") {
+        domain.to_string()
+    } else {
+        format!("https://{domain}")
+    }
+}
+
+/// Whether `base_url` is the server of the instance's client, rather than one a workspace names.
+async fn is_instance_configured_base_url(
+    db: &DB,
+    service_name: ServiceName,
+    base_url: &str,
+) -> Result<bool> {
+    let base_url = base_url.trim_end_matches('/');
+    Ok(instance_oauth_entry(db, service_name)
+        .await?
+        .is_some_and(|entry| instance_base_url(&entry).trim_end_matches('/') == base_url))
+}
+
+/// Assemble the credentials of one connection: the resource of the service's type at
+/// `connection_path` and the token variable at the same path.
 ///
-/// Only an account made by the connect flow is accepted, since token refresh goes through this
-/// service's OAuth client and any other account would be refreshed against the wrong one.
+/// An account made by the connect flow (`is_workspace_integration`) is refreshed through the
+/// workspace's (or shared instance's) client, read here. Any other account, made by connecting a
+/// resource, belongs to the instance connect client and is refreshed through the variable store, so
+/// no client is read for it.
 pub async fn decrypt_oauth_data<T: DeserializeOwned>(
     db: &DB,
     workspace_id: &str,
@@ -809,20 +870,16 @@ pub async fn decrypt_oauth_data<T: DeserializeOwned>(
         ))
     })?;
 
-    let integration = get_workspace_integration(db, workspace_id, service_name).await?;
-    let oauth_data = integration.oauth_data;
-
-    let mc = build_crypt(db, workspace_id).await?;
-
     let row = sqlx::query!(
-        "SELECT v.value::text AS \"value!\", a.id AS account_id, a.refresh_token
+        r#"SELECT v.value::text AS "value!", r.value AS "resource_value", a.id AS "account_id?",
+             a.refresh_token AS "refresh_token?", a.is_workspace_integration AS "managed?"
          FROM variable v
-         JOIN account a ON a.workspace_id = v.workspace_id AND a.id = v.account
-         WHERE v.workspace_id = $1 AND v.path = $2
-           AND a.client = $3 AND a.is_workspace_integration = true",
+         JOIN resource r ON r.workspace_id = v.workspace_id AND r.path = v.path
+         LEFT JOIN account a ON a.workspace_id = v.workspace_id AND a.id = v.account
+         WHERE v.workspace_id = $1 AND v.path = $2 AND r.resource_type = $3"#,
         workspace_id,
         connection_path,
-        service_name.as_str(),
+        service_name.resource_type(),
     )
     .fetch_optional(db)
     .await?
@@ -832,56 +889,59 @@ pub async fn decrypt_oauth_data<T: DeserializeOwned>(
         ))
     })?;
 
-    let access_token = decrypt(&mc, row.value)
-        .map_err(|e| Error::InternalErr(format!("Failed to decrypt access token: {}", e)))?;
-
-    let refresh_token = Some(row.refresh_token);
-
-    let (client_id, client_secret) = if oauth_data
-        .get("instance_shared")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        // Read credentials from instance-level global settings instead of workspace_integrations
-        let (id, secret) = get_instance_oauth_credentials(db, service_name)
-            .await
-            .map_err(|e| {
-                Error::InternalErr(format!(
-                    "Failed to read instance OAuth credentials for {}: {}",
-                    service_name, e
-                ))
-            })?;
-        (id, secret)
-    } else {
-        (
-            oauth_data["client_id"].as_str().unwrap_or("").to_string(),
-            oauth_data["client_secret"]
-                .as_str()
-                .unwrap_or("")
-                .to_string(),
+    // Connect-flow tokens are always encrypted in the database; a connected resource's may live in
+    // the external secret backend.
+    let access_token = if windmill_common::secret_backend::is_external_stored_value(&row.value) {
+        windmill_common::secret_backend::get_secret_value(
+            db,
+            workspace_id,
+            connection_path,
+            &row.value,
         )
+        .await?
+    } else {
+        let mc = build_crypt(db, workspace_id).await?;
+        decrypt(&mc, row.value)
+            .map_err(|e| Error::InternalErr(format!("Failed to decrypt access token: {}", e)))?
     };
 
+    let managed = row.managed.unwrap_or(false);
+    // Only Nextcloud has a base URL: the resource's own, else the server of the client that issued
+    // the account.
+    let base_url = match row
+        .resource_value
+        .as_ref()
+        .and_then(|v| v.get("baseUrl"))
+        .and_then(|v| v.as_str())
+    {
+        Some(url) if !url.is_empty() => url.trim_end_matches('/').to_string(),
+        _ if managed => get_workspace_integration(db, workspace_id, service_name)
+            .await?
+            .oauth_data["base_url"]
+            .as_str()
+            .unwrap_or("")
+            .to_string(),
+        _ if service_name == ServiceName::Nextcloud => instance_oauth_entry(db, service_name)
+            .await?
+            .map(|e| instance_base_url(&e))
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    let base_url_configured = !base_url.is_empty()
+        && is_instance_configured_base_url(db, service_name, &base_url).await?;
+
     let assembled = json!({
-        "base_url": oauth_data["base_url"].as_str().unwrap_or(""),
+        "base_url": base_url,
+        "base_url_configured": base_url_configured,
         "access_token": access_token,
-        "refresh_token": refresh_token,
-        "client_id": client_id,
-        "client_secret": client_secret,
+        "refresh_token": row.refresh_token,
         "connection_path": connection_path,
         "account_id": row.account_id,
+        "managed": managed,
     });
 
     serde_json::from_value(assembled)
         .map_err(|e| Error::InternalErr(format!("Failed to deserialize OAuth data: {}", e)))
-}
-
-/// Token refresh response
-#[cfg(feature = "native_trigger")]
-#[derive(Debug, Deserialize)]
-struct RefreshTokenResponse {
-    access_token: String,
-    refresh_token: Option<String>,
 }
 
 /// Why an OAuth token refresh did not produce a new token.
@@ -897,7 +957,6 @@ pub struct RefreshFailure {
     pub message: String,
 }
 
-#[cfg(feature = "native_trigger")]
 impl RefreshFailure {
     fn rejected(message: String) -> Self {
         RefreshFailure { rejected: true, message }
@@ -908,166 +967,53 @@ impl RefreshFailure {
     }
 }
 
-/// Whether a token endpoint's answer means reconnecting the integration is the fix, rather
-/// than the endpoint failing to serve a grant that may well be valid.
-///
-/// Used when the answer carried no OAuth error code to read. The body is checked because no
-/// status reliably reports a refusal: GitHub answers `bad_refresh_token` with HTTP 200. The
-/// status is the last resort — on a token endpoint these three most often mean the stored
-/// grant is spent, and there is nothing better to go on.
-pub fn grant_refused(status: Option<StatusCode>, body: &str) -> bool {
-    body.contains("invalid_grant")
-        || body.contains("bad_refresh_token")
-        || matches!(
-            status,
-            Some(StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-        )
-}
-
-/// Whether an OAuth error code (RFC 6749 §5.2) means the credentials Windmill stored are what
-/// needs replacing. The rest — a malformed request, an unsupported grant type, a scope the
-/// server will not grant — are faults in how the integration asks, which reconnecting as the
-/// same user will reproduce exactly.
-#[cfg(feature = "native_trigger")]
-fn code_means_reconnect(code: &ErrorField) -> bool {
-    matches!(code, ErrorField::InvalidGrant | ErrorField::InvalidClient)
-}
-
-#[cfg(feature = "native_trigger")]
-fn refresh_failure_from(e: ExecuteError) -> RefreshFailure {
-    let rejected = match &e {
-        // A code says exactly what was refused, so nothing else needs guessing at.
-        ExecuteError::ErrorResponse { error, .. } => code_means_reconnect(&error.error),
-        // A body that would not deserialize is where a refusal hides when the status says
-        // nothing, and it is the only place the reason is written down.
-        ExecuteError::BadResponse { status, body, .. } => {
-            grant_refused(Some(*status), &String::from_utf8_lossy(body))
-        }
-        _ => grant_refused(e.status(), ""),
-    };
-    let message = match &e {
-        ExecuteError::BadResponse { body, .. } => {
-            format!("{e}: {}", String::from_utf8_lossy(body))
-        }
-        _ => error_source_chain(&e),
-    };
-    if rejected {
-        RefreshFailure::rejected(message)
-    } else {
-        RefreshFailure::outage(message)
-    }
-}
-
-/// Refresh OAuth tokens using windmill-oauth.
-#[cfg(feature = "native_trigger")]
-pub async fn refresh_oauth_tokens(
-    oauth_config: &OAuthConfig,
-    refresh_endpoint: &str,
-    auth_endpoint: &str,
-) -> std::result::Result<OAuthConfig, RefreshFailure> {
-    let refresh_token_str = oauth_config
-        .refresh_token
-        .as_ref()
-        .ok_or_else(|| RefreshFailure::rejected("no refresh token is stored".to_string()))?;
-
-    // Build OAuth client for token refresh
-    // Auth URL is not used for refresh, but required by the client constructor
-    let auth_url = Url::parse(&resolve_endpoint(&oauth_config.base_url, auth_endpoint))
-        .map_err(|e| RefreshFailure::outage(format!("invalid auth URL: {e}")))?;
-    let token_url = Url::parse(&resolve_endpoint(&oauth_config.base_url, refresh_endpoint))
-        .map_err(|e| RefreshFailure::outage(format!("invalid token URL: {e}")))?;
-
-    let mut client = OClient::new(oauth_config.client_id.clone(), auth_url, token_url);
-    client.set_client_secret(oauth_config.client_secret.clone());
-
-    let token_response: RefreshTokenResponse = client
-        .exchange_refresh_token(&RefreshToken::from(refresh_token_str.as_str()))
-        .with_client(&*OAUTH_HTTP_CLIENT)
-        .execute()
-        .await
-        .map_err(refresh_failure_from)?;
-
-    Ok(OAuthConfig {
-        base_url: oauth_config.base_url.clone(),
-        access_token: token_response.access_token,
-        refresh_token: token_response
-            .refresh_token
-            .or_else(|| oauth_config.refresh_token.clone()),
-        client_id: oauth_config.client_id.clone(),
-        client_secret: oauth_config.client_secret.clone(),
-        connection_path: oauth_config.connection_path.clone(),
-        account_id: oauth_config.account_id,
-    })
-}
-
-/// Fallback refresh without native_triggers feature
-#[cfg(not(feature = "native_trigger"))]
-pub async fn refresh_oauth_tokens(
-    _oauth_config: &OAuthConfig,
-    _refresh_endpoint: &str,
-    _auth_endpoint: &str,
-) -> std::result::Result<OAuthConfig, RefreshFailure> {
-    Err(RefreshFailure {
-        rejected: false,
-        message: "the native_trigger feature is not enabled".to_string(),
-    })
-}
-
-/// Write a refreshed token back to the account it was refreshed from, by that account's id, never
-/// by service or path: several connections share a service, and a connection's path can be
-/// reconnected or renamed while the refresh is in flight. A provider that rotates refresh tokens
-/// invalidates the old one, so writing it onto another account would break that account's next
-/// refresh.
-///
-/// No authorization happens here: it overwrites the account's secrets as the server. Call it only
-/// with tokens just refreshed from that account's own refresh token.
-pub async fn update_oauth_token_resource(
+/// Mint a new access token for a connection the service refused, through the variable store: it
+/// knows the client that issued the account (a workspace app included) and writes the token where
+/// the variable keeps it, an external secret backend included.
+async fn refresh_connection(
     db: &DB,
     workspace_id: &str,
+    oauth_config: &OAuthConfig,
+) -> std::result::Result<String, RefreshFailure> {
+    let Some(account_id) = oauth_config.account_id else {
+        return Err(RefreshFailure::rejected(
+            "the connection has no refresh token; reconnect it".to_string(),
+        ));
+    };
+    refresh_resource_account(db, workspace_id, oauth_config, account_id).await
+}
+
+#[cfg(feature = "native_trigger")]
+async fn refresh_resource_account(
+    db: &DB,
+    workspace_id: &str,
+    oauth_config: &OAuthConfig,
     account_id: i32,
-    new_access_token: &str,
-    new_refresh_token: Option<&str>,
-) {
-    let result = async {
-        let mc = build_crypt(db, workspace_id).await?;
-        let encrypted_token = encrypt(&mc, new_access_token);
+) -> std::result::Result<String, RefreshFailure> {
+    windmill_store::oauth_refresh_oss::_refresh_token(
+        &oauth_config.connection_path,
+        workspace_id,
+        account_id,
+        db,
+        true,
+    )
+    .await
+    .map_err(|e| match e {
+        Error::BadRequest(msg) => RefreshFailure::rejected(msg),
+        e => RefreshFailure::outage(e.to_string()),
+    })
+}
 
-        sqlx::query!(
-            "UPDATE variable SET value = $1 WHERE workspace_id = $2 AND account = $3",
-            encrypted_token,
-            workspace_id,
-            account_id,
-        )
-        .execute(db)
-        .await?;
-
-        // Even without a new refresh token, expires_at moves so the background refresh does not
-        // re-refresh immediately.
-        sqlx::query!(
-            "UPDATE account SET
-               refresh_token = COALESCE($1, refresh_token),
-               expires_at = now() + interval '1 hour',
-               refresh_error = NULL
-             WHERE workspace_id = $2 AND id = $3",
-            new_refresh_token,
-            workspace_id,
-            account_id,
-        )
-        .execute(db)
-        .await?;
-
-        Ok::<(), Error>(())
-    }
-    .await;
-
-    if let Err(e) = result {
-        tracing::error!(
-            "Failed to update OAuth tokens of account {} in workspace {}: {}",
-            account_id,
-            workspace_id,
-            e
-        );
-    }
+#[cfg(not(feature = "native_trigger"))]
+async fn refresh_resource_account(
+    _db: &DB,
+    _workspace_id: &str,
+    _oauth_config: &OAuthConfig,
+    _account_id: i32,
+) -> std::result::Result<String, RefreshFailure> {
+    Err(RefreshFailure::outage(
+        "the native_trigger feature is not enabled".to_string(),
+    ))
 }
 
 /// The scopes a webhook token must carry to run one runnable, and nothing else.
@@ -1100,7 +1046,8 @@ pub async fn rotate_webhook_token(
     use windmill_common::utils::rd_string;
 
     let old = match sqlx::query!(
-        "SELECT email, workspace_id, super_admin, owner FROM token WHERE token_hash = $1",
+        "SELECT email, workspace_id, super_admin, owner, allowed_ips::text[] AS allowed_ips, admin
+         FROM token WHERE token_hash = $1",
         old_token_hash
     )
     .fetch_optional(db)
@@ -1131,8 +1078,8 @@ pub async fn rotate_webhook_token(
         .map(|d| Utc::now() + d);
 
     sqlx::query!(
-        "INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin, scopes, workspace_id, owner, expiration)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        "INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin, scopes, workspace_id, owner, expiration, allowed_ips, admin)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text[]::cidr[], $12)",
         new_hash,
         new_prefix,
         plaintext as Option<&str>,
@@ -1143,6 +1090,8 @@ pub async fn rotate_webhook_token(
         old.workspace_id,
         old.owner,
         new_expiration,
+        old.allowed_ips.as_deref(),
+        old.admin,
     )
     .execute(db)
     .await?;
@@ -1508,8 +1457,8 @@ pub async fn list_native_triggers<'c, E: sqlx::Executor<'c, Database = Postgres>
     is_flow: Option<bool>,
     scope: ScopePathFilter,
 ) -> Result<Vec<NativeTrigger>> {
-    let offset = (page.unwrap_or(0) * per_page.unwrap_or(100)) as i64;
-    let limit = per_page.unwrap_or(100) as i64;
+    let (limit, offset) = paginate(Pagination { page, per_page });
+    let (limit, offset) = (limit as i64, offset as i64);
     // In the WHERE, not a retain after the fetch: the result is paginated, and a
     // post-fetch filter would let a page's size report how many rows the token
     // may not read.
@@ -1765,6 +1714,10 @@ pub struct Connection {
     pub owner: Option<String>,
     /// The workspace connection, which every member may use.
     pub workspace: bool,
+    /// The scopes requested when the account was connected; unknown when absent.
+    pub scopes: Option<Vec<String>>,
+    /// The scopes this service's triggers need that `scopes` lacks; unknown when absent.
+    pub missing_scopes: Option<Vec<String>>,
 }
 
 /// The connections of a service the caller may use. `tx` must be a user transaction: using a
@@ -1779,14 +1732,15 @@ pub async fn list_usable_connections(
 ) -> Result<Vec<Connection>> {
     let mut connections = sqlx::query_as!(
         Connection,
-        r#"SELECT v.path, r.created_by AS "owner?", false AS "workspace!"
+        r#"SELECT v.path, r.created_by AS "owner?", false AS "workspace!", a.scopes AS "scopes?",
+           NULL::text[] AS "missing_scopes?"
          FROM variable v
-         JOIN account a ON a.workspace_id = v.workspace_id AND a.id = v.account
-         LEFT JOIN resource r ON r.workspace_id = v.workspace_id AND r.path = v.path
-         WHERE v.workspace_id = $1 AND a.client = $2 AND a.is_workspace_integration = true
+         JOIN resource r ON r.workspace_id = v.workspace_id AND r.path = v.path
+         LEFT JOIN account a ON a.workspace_id = v.workspace_id AND a.id = v.account
+         WHERE v.workspace_id = $1 AND r.resource_type = $2
          ORDER BY v.path"#,
         workspace_id,
-        service_name.as_str(),
+        service_name.resource_type(),
     )
     .fetch_all(&mut *tx)
     .await?;
@@ -1795,7 +1749,29 @@ pub async fn list_usable_connections(
         connections.retain(|c| c.path != shared.path);
         connections.insert(0, shared);
     }
+    // Nextcloud tokens are not scoped, whatever was asked for.
+    if service_name != ServiceName::Nextcloud {
+        let required = service_name.required_scopes();
+        for c in connections.iter_mut() {
+            c.missing_scopes = c.scopes.as_ref().map(|have| {
+                required
+                    .iter()
+                    .filter(|need| !have.iter().any(|h| scope_covers(h, need)))
+                    .cloned()
+                    .collect()
+            });
+        }
+    }
     Ok(connections)
+}
+
+/// Whether a granted scope includes a required one: Google's `.../auth/drive` includes
+/// `.../auth/drive.readonly`.
+fn scope_covers(have: &str, need: &str) -> bool {
+    have == need
+        || need
+            .strip_prefix(have)
+            .is_some_and(|rest| rest.starts_with('.'))
 }
 
 /// The connection an admin shared with the whole workspace, if it still exists.
@@ -1806,16 +1782,16 @@ pub async fn workspace_connection(
 ) -> Result<Option<Connection>> {
     let connection = sqlx::query_as!(
         Connection,
-        r#"SELECT v.path, r.created_by AS "owner?", true AS "workspace!"
+        r#"SELECT v.path, r.created_by AS "owner?", true AS "workspace!", a.scopes AS "scopes?",
+           NULL::text[] AS "missing_scopes?"
          FROM workspace_integrations wi
          JOIN variable v ON v.workspace_id = wi.workspace_id AND v.path = wi.resource_path
-         JOIN account a ON a.workspace_id = v.workspace_id AND a.id = v.account
-         LEFT JOIN resource r ON r.workspace_id = v.workspace_id AND r.path = v.path
-         WHERE wi.workspace_id = $1 AND wi.service_name = $2
-           AND a.client = $3 AND a.is_workspace_integration = true"#,
+         JOIN resource r ON r.workspace_id = v.workspace_id AND r.path = v.path
+         LEFT JOIN account a ON a.workspace_id = v.workspace_id AND a.id = v.account
+         WHERE wi.workspace_id = $1 AND wi.service_name = $2 AND r.resource_type = $3"#,
         workspace_id,
         service_name as ServiceName,
-        service_name.as_str(),
+        service_name.resource_type(),
     )
     .fetch_optional(db)
     .await?;

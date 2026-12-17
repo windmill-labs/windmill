@@ -17,7 +17,7 @@
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::flows::{Branch, FlowModule, FlowModuleValue, FlowValue, ToolValue};
+use crate::flows::{AgentTool, Branch, FlowModule, FlowModuleValue, FlowValue, ToolValue};
 
 pub fn digest(value: &Value) -> String {
     let mut out = String::new();
@@ -75,9 +75,11 @@ fn write_canonical(value: &Value, out: &mut String) {
 /// carries the references. A value or step that does not parse runs nothing, so it counts as
 /// none.
 pub fn references_flow_nodes(value: &Value) -> bool {
-    let Ok(flow) = serde_json::from_value::<FlowValue>(value.clone()) else {
-        return false;
-    };
+    serde_json::from_value::<FlowValue>(value.clone())
+        .is_ok_and(|flow| flow_value_references_flow_nodes(&flow))
+}
+
+pub fn flow_value_references_flow_nodes(flow: &FlowValue) -> bool {
     flow.modules
         .iter()
         .chain(flow.preprocessor_module.as_deref())
@@ -108,12 +110,16 @@ fn module_value_references_flow_nodes(value: &FlowModuleValue) -> bool {
             default_node.is_some() || any(default) || branches(b)
         }
         FlowModuleValue::BranchAll { branches: b, .. } => branches(b),
-        FlowModuleValue::AIAgent { tools, .. } => tools.iter().any(|tool| match &tool.value {
-            ToolValue::FlowModule(v) => module_value_references_flow_nodes(v),
-            _ => false,
-        }),
+        FlowModuleValue::AIAgent { tools, .. } => agent_tools_reference_flow_nodes(tools),
         _ => false,
     }
+}
+
+pub fn agent_tools_reference_flow_nodes(tools: &[AgentTool]) -> bool {
+    tools.iter().any(|tool| match &tool.value {
+        ToolValue::FlowModule(v) => module_value_references_flow_nodes(v),
+        _ => false,
+    })
 }
 
 #[cfg(test)]

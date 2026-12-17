@@ -36,6 +36,7 @@
 	} from '$lib/gen'
 	import { emptyString, formatCron, sendUserToast, cronV1toV2 } from '$lib/utils'
 	import { useEditRights } from '$lib/operatorWriteRights'
+	import { useHubPicks } from '$lib/hubPicks'
 	import Section from '$lib/components/Section.svelte'
 	import { List, Loader2, AlertTriangle } from 'lucide-svelte'
 	import autosize from '$lib/autosize'
@@ -132,6 +133,7 @@
 
 	const operatingWorkspace = useOperatingWorkspace()
 	const wsId = $derived($operatingWorkspace)
+	const hubPicks = useHubPicks()
 	// `undefined` while the lookup is in flight or after it failed; the checks below then
 	// refuse rather than fall back to rights that belong to another workspace.
 	const acting = useActingUser(() => wsId)
@@ -444,8 +446,17 @@
 	function onVersionChange() {
 		cronVersion = isLatestCron ? 'v2' : 'v1'
 		if (cronVersion === 'v2' && initialCronVersion === 'v1') {
-			// switches day-of-week from v1 -> v2
-			schedule = cronV1toV2(schedule)
+			const converted = cronV1toV2(schedule)
+			if (converted === undefined) {
+				isLatestCron = false
+				cronVersion = 'v1'
+				sendUserToast(
+					'This schedule cannot be converted to the latest syntax without changing when it runs. Rewrite it by hand to switch.',
+					true
+				)
+			} else {
+				schedule = converted
+			}
 		} else if (
 			cronVersion === 'v1' &&
 			initialCronVersion === 'v1' &&
@@ -755,7 +766,7 @@
 							initialPath={initialScriptPath}
 							kinds={['script']}
 							allowFlow={true}
-							allowHub={true}
+							allowHub={$hubPicks.hub}
 							allowRefresh={can_write}
 							bind:itemKind
 							bind:scriptPath={script_path}
@@ -810,6 +821,13 @@
 										showReset
 										onlyMaskPassword
 										disabled={!can_write}
+										helperScript={runnable && script_path && !script_path.startsWith('hub/')
+											? {
+													source: 'deployed',
+													path: script_path,
+													runnable_kind: is_flow ? 'flow' : 'script'
+												}
+											: undefined}
 										schema={$state.snapshot(schema)}
 										bind:isValid
 										bind:args

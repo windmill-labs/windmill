@@ -2,68 +2,79 @@
 	import { onMount } from 'svelte'
 	import { page } from '$app/state'
 	import { WorkspaceIntegrationService } from '$lib/gen'
-	import type { NativeServiceName } from '$lib/gen/types.gen'
 	import Alert from '$lib/components/common/alert/Alert.svelte'
 	import { Loader2 } from 'lucide-svelte'
-	import { postNativeOAuthResult } from './utils'
+	import { decodeNativeOAuthState, NATIVE_TRIGGER_SERVICES } from './utils'
+	import { NATIVE_OAUTH_CHANNEL, postToOpener, sendOAuthChannel } from '$lib/oauthChannel'
 
-	interface Props {
-		/** The exact redirect URI the authorization request was made with. */
-		redirectUri: string
-	}
+	/** Finishes a connect made with a workspace OAuth app: exchanges the code, then hands the
+	 * token to the resource connect drawer that opened this window, which saves it. */
+	let error = $state<string | undefined>()
+	let done = $state(false)
+	let undelivered = $state(false)
 
-	let { redirectUri }: Props = $props()
-
-	let outcome = $state<{ ok: true; path: string } | { ok: false; error: string } | undefined>()
-
-	// The signed state carries the workspace and service it was issued for, so this page works
-	// whatever workspace is selected and wherever the provider sends the user back.
-	function decodeState(state: string): { workspace: string; service: NativeServiceName } {
-		const payload = atob(state.split(':')[0].replace(/-/g, '+').replace(/_/g, '/'))
-		const [workspace, service] = payload.split(':')
-		return { workspace, service: service as NativeServiceName }
-	}
-
-	async function finish(): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
-		const error = page.url.searchParams.get('error')
+	async function finish() {
+		const providerError = page.url.searchParams.get('error')
 		const code = page.url.searchParams.get('code')
 		const state = page.url.searchParams.get('state')
-		if (error || !code || !state) {
-			return { ok: false, error: error ?? 'The provider returned no authorization code' }
+		if (providerError || !code || !state) {
+			return {
+				type: 'error',
+				error: providerError ?? 'The provider returned no authorization code'
+			}
+		}
+		// The signed state carries the workspace and service it was issued for, so this page works
+		// whatever workspace is selected and wherever the provider sends the user back.
+		const decoded = decodeNativeOAuthState(state)
+		if (!decoded) {
+			return { type: 'error', error: 'The provider returned an unrecognized state' }
 		}
 		try {
-			const { workspace, service } = decodeState(state)
-			const path = await WorkspaceIntegrationService.nativeTriggerServiceCallback({
-				workspace,
-				serviceName: service,
-				requestBody: { code, state, redirect_uri: redirectUri }
+			const res = await WorkspaceIntegrationService.nativeTriggerServiceCallback({
+				workspace: decoded.workspace,
+				serviceName: decoded.service,
+				requestBody: { code, state }
 			})
-			return { ok: true, path }
+			return {
+				type: 'success',
+				res,
+				resource_type: NATIVE_TRIGGER_SERVICES[decoded.service].resourceType
+			}
 		} catch (err: any) {
-			return { ok: false, error: err.body ?? err.message ?? String(err) }
+			return { type: 'error', error: err.body ?? err.message ?? String(err) }
 		}
 	}
 
 	onMount(async () => {
-		outcome = await finish()
-		postNativeOAuthResult(outcome)
-		if (window.opener) {
+		const message = await finish()
+		if (message.type === 'error') error = message.error
+		else done = true
+		if (postToOpener(message)) {
 			window.close()
+		} else if (await sendOAuthChannel(NATIVE_OAUTH_CHANNEL, message)) {
+			window.close()
+		} else if (message.type === 'success') {
+			undelivered = true
 		}
 	})
 </script>
 
 <div class="max-w-lg mx-auto mt-16 px-4">
-	{#if outcome === undefined}
+	{#if error}
+		<Alert type="error" title="Could not connect the account">{error}</Alert>
+	{:else if undelivered}
+		<Alert type="warning" title="Connection not saved">
+			The window this connection was started from is no longer waiting for it. Start the
+			connection again from there.
+		</Alert>
+	{:else if done}
+		<Alert type="success" title="Account connected">
+			Return to the window you connected from to save it.
+		</Alert>
+	{:else}
 		<div class="flex items-center gap-2 text-sm text-secondary">
 			<Loader2 class="animate-spin" size={16} />
 			Finishing the connection...
 		</div>
-	{:else if outcome.ok}
-		<Alert type="success" title="Account connected">
-			Saved as {outcome.path}. You can close this window.
-		</Alert>
-	{:else}
-		<Alert type="error" title="Could not connect the account">{outcome.error}</Alert>
 	{/if}
 </div>

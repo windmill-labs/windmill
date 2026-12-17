@@ -1,6 +1,12 @@
 import { AGENT_HISTORY_KEYS } from './agentFormFields'
-import type { AiAgent, AiDecision, FlowModule, FlowModuleValue, InputTransform } from '$lib/gen'
-import { loadStoredConfig } from '../aiProviderStorage'
+import type {
+	AiAgent,
+	AiDecision,
+	FlowModule,
+	FlowModuleValue,
+	InputTransform,
+	ProviderConfig
+} from '$lib/gen'
 import { AI_AGENT_SCHEMA } from './flowInfers'
 import { forbiddenIds } from './idUtils'
 
@@ -92,6 +98,7 @@ export type McpTool = AgentTool & {
 		resource_path: string
 		include_tools?: string[]
 		exclude_tools?: string[]
+		input?: string
 	}
 }
 export type WebsearchTool = AgentTool & {
@@ -193,12 +200,9 @@ export function enabledToolNames(tools: AgentTool[]): string[] {
 /**
  * Create an AI Agent tool (nested agent)
  */
-export function createAiAgentTool(id: string): AiAgentTool {
+export function createAiAgentTool(id: string, provider: ProviderConfig): AiAgentTool {
 	const input_transforms: AiAgent['input_transforms'] = {
-		provider: {
-			type: 'static',
-			value: loadStoredConfig() ?? { kind: 'openai', resource: '', model: '' }
-		},
+		provider: { type: 'static', value: provider },
 		output_type: { type: 'static', value: 'text' },
 		user_message: { type: 'ai' }
 	}

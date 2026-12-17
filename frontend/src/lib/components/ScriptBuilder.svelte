@@ -1,4 +1,6 @@
 <script lang="ts">
+	import HostWindow from '$lib/components/common/HostWindow.svelte'
+	import { overlayHostActive } from '$lib/components/common/overlayHost.svelte'
 	import DeployOnBehalfOfDialog from '$lib/components/itemSettings/DeployOnBehalfOfDialog.svelte'
 	import { deployAsksOnBehalfOf } from '$lib/components/itemSettings/onBehalfOf'
 	import { movesToAnotherOwner } from '$lib/components/itemSettings/inheritedAccess'
@@ -15,7 +17,16 @@
 		WorkerService
 	} from '$lib/gen'
 	import { inferArgs } from '$lib/infer'
-	import { VERSION_PAGE_SIZE } from '$lib/components/diff_drawer'
+	import { schemaAsEditorMounts } from '$lib/scriptEditorSchema'
+	import { resource } from 'runed'
+	import {
+		diffMenuLabel,
+		prepareDiff,
+		summarizeDiff,
+		VERSION_PAGE_SIZE,
+		type DiffSummary
+	} from '$lib/components/diff_drawer'
+	import EditorDiffButton from './EditorDiffButton.svelte'
 	import {
 		initialCode,
 		canHavePreprocessor,
@@ -28,6 +39,7 @@
 	import OpenInSessionButton, {
 		type OpenInSessionSource
 	} from './sessions/OpenInSessionButton.svelte'
+	import { assertDraftSaved } from './sessions/pageDrawerSession'
 	import {
 		defaultScripts,
 		enterpriseLicense,
@@ -73,7 +85,6 @@
 		Bug,
 		CheckCircle,
 		Code,
-		DiffIcon,
 		EllipsisVertical,
 		Network,
 		Rocket,
@@ -135,6 +146,7 @@
 	import { editInForkAllowed, editInForkLabel, openEditInFork } from '$lib/utils/editInFork'
 	import RunOnBehalfOfSetting from './itemSettings/RunOnBehalfOfSetting.svelte'
 	import ScriptRuntimeSettings from './itemSettings/ScriptRuntimeSettings.svelte'
+	import { importsWorkspaceScripts, warnAfterDedicatedDeploy } from '$lib/workspaceImports'
 	import InvisibleRunsSetting from './itemSettings/InvisibleRunsSetting.svelte'
 	import SettingIcons from './itemSettings/SettingIcons.svelte'
 	import ActiveSettingChips, { revealSetting } from './itemSettings/ActiveSettingChips.svelte'
@@ -163,6 +175,7 @@
 		neverShowMeta = false,
 		diffDrawer = undefined,
 		savedScript = $bindable(undefined),
+		deployedBaseline = undefined,
 		searchParams = new URLSearchParams(),
 		disableHistoryChange = false,
 		customUi = {},
@@ -283,8 +296,71 @@
 	const deployedItem = useDeployedItem(
 		'script',
 		() => opWorkspace,
-		() => deployedRowPath
+		() => deployedRowPath,
+		() => deployedScriptHash
 	)
+	const diffEnabled = $derived(!!diffDrawer && customUi?.topBar?.diff !== false)
+	const diffInMenu = $derived((compactTopbar && !ownsPageHeader) || phoneTopbar)
+	let diffSummary = $state<DiffSummary>()
+
+	const deployedForDiff = $derived.by(() => {
+		const fallback =
+			deployedBaseline ??
+			(inSessionPane && savedScript && 'hash' in savedScript ? savedScript : undefined)
+		const deployed =
+			deployedItem.current ??
+			(deployedItem.lookupFailed &&
+			!deployedPath &&
+			fallback?.workspace_id === opWorkspace &&
+			fallback?.path === deployedRowPath
+				? fallback
+				: undefined)
+		return diffEnabled && deployed && 'content' in deployed && !deployed.draft_only
+			? deployed
+			: undefined
+	})
+
+	const deployedDiff = resource(
+		() => deployedForDiff,
+		async (deployed, _, { signal }) => {
+			if (!deployed) return undefined
+			const prepared = prepareDiff(await deployedScriptDiff(deployed))
+			signal.throwIfAborted()
+			return { deployed, prepared }
+		}
+	)
+
+	$effect(() => {
+		const baseline = deployedDiff.current
+		const deployed = deployedForDiff
+		if (!deployed || !fullyLoaded) {
+			diffSummary = undefined
+			return
+		}
+		if (baseline?.deployed !== deployed) {
+			// A refresh of the same version can keep its count until the comparison is ready.
+			if (
+				baseline?.deployed.hash !== deployed.hash ||
+				baseline?.deployed.path !== deployed.path ||
+				baseline?.deployed.workspace_id !== deployed.workspace_id
+			) {
+				diffSummary = undefined
+			}
+			return
+		}
+		readFieldsRecursively(script)
+		readFieldsRecursively(triggersState.triggers)
+		const preprocessor = selectedInputTab === 'preprocessor'
+		let cancelled = false
+		const timer = setTimeout(async () => {
+			const current = await currentScriptDiff(deployed.ws_error_handler_muted, preprocessor)
+			if (!cancelled) diffSummary = summarizeDiff(baseline.prepared, prepareDiff(current))
+		}, 250)
+		return () => {
+			cancelled = true
+			clearTimeout(timer)
+		}
+	})
 	// Who the deployed script runs as: `savedScript` carries its draft's user.
 	const savedRunAs = $derived(deployedRowPath ? (deployedItem.current ?? savedScript) : savedScript)
 	const offersMute = $derived(customUi?.settingsPanel?.metadata?.disableMute !== true)
@@ -312,14 +388,11 @@
 
 	function getCompactMenuItems(): Item[] {
 		const hasTags = (scriptWorkerTags?.length ?? 0) > 0
-		const isDraftOnly = savedScript?.no_deployed === true
 		return [
-			...(phoneTopbar && customUi?.topBar?.diff != false
+			...(diffEnabled && diffInMenu && diffSummary
 				? [
 						{
-							displayName: 'Diff',
-							icon: DiffIcon,
-							disabled: !savedScript || !diffDrawer || isDraftOnly,
+							displayName: diffMenuLabel(diffSummary),
 							action: () => openDiffDrawer()
 						}
 					]
@@ -347,6 +420,12 @@
 	let open: boolean = $state(false) // Is confirmation modal open
 	let args: Record<string, any> = $state(untrack(() => initialArgs)) // Test args input
 	let selectedInputTab: 'main' | 'preprocessor' | 'diagram' = $state('main')
+	let mainSchemaBeforePreprocessor: NewScript['schema']
+	$effect.pre(() => {
+		if (selectedInputTab === 'preprocessor') {
+			mainSchemaBeforePreprocessor = untrack(() => $state.snapshot(script.schema))
+		}
+	})
 	let hasPreprocessor = $state(false)
 	// Only the script's first deploy takes the folder's default user.
 	// A rename is a create at the new path, so the backend applies that path's folder default too.
@@ -483,8 +562,7 @@
 			opWorkspace,
 			initialPath,
 			false,
-			$primaryScheduleStore,
-			$userStore
+			$primaryScheduleStore
 		)
 	}
 
@@ -818,7 +896,7 @@
 		}
 	}
 
-	async function syncWithDeployed(opening?: number) {
+	async function syncWithDeployed() {
 		const latestScript = await ScriptService.getScriptByPath({
 			workspace: opWorkspace!,
 			// The draft row's own path, not `initialPath` — that one tracks the path
@@ -828,9 +906,6 @@
 			path: userDraftPath || initialPath
 		})
 
-		// A superseded opening must not write these: the current one would then render
-		// and offer Take latest against the older head.
-		if (opening != null && !diffDrawer?.ownsOpening(opening)) return
 		deployedValue = replaceFalseWithUndefined({
 			...latestScript,
 			workspace_id: undefined,
@@ -1037,6 +1112,13 @@
 			// included: read the version just written.
 			void deployedItem.refetch()
 			deployButton?.clearMessage()
+			if (script.dedicated_worker) {
+				warnAfterDedicatedDeploy(
+					'script',
+					script.path,
+					importsWorkspaceScripts(script.language, script.content)
+				)
+			}
 			// Always notify on a successful deploy; the consumer decides whether to
 			// navigate (route) or stay + sync the preview (session). Previously the
 			// stay/lib branch skipped onDeploy, so session previews didn't sync after
@@ -1070,17 +1152,19 @@
 	// discardIf baseline, safe only when there is none.
 	async function persistDraftForSession(): Promise<void> {
 		await saveDraft()
-		if (opWorkspace && userDraftPath && savedScript?.no_deployed === true) {
+		if (!opWorkspace || !userDraftPath) return
+		if (savedScript?.no_deployed === true) {
 			await UserDraft.forcePersist('script', userDraftPath, { workspace: opWorkspace })
 		}
+		assertDraftSaved({ workspace: opWorkspace, itemKind: 'script', path: userDraftPath })
 	}
 
 	const sessionOpen: OpenInSessionSource | undefined = $derived(
-		userDraftPath
+		indicatorPath
 			? {
-					// URL draft path the editor loads/saves by, not the friendly
+					// Draft path the editor loads/saves by, not the friendly
 					// `script.path` (a new script's has no row → "not found").
-					target: { kind: 'script', path: userDraftPath },
+					target: { kind: 'script', path: indicatorPath },
 					workspaceId: opWorkspace ?? undefined,
 					beforeOpen: persistDraftForSession
 				}
@@ -1104,27 +1188,16 @@
 	// SDK) can lock the path, which the dialog would let the user change.
 	const offersSharing = $derived(ownsPageHeader || inSessionPane)
 
-	/** Names the version on the deployed side of the diff. Without it the reader is
-	 *  shown two panes and told nothing about what the left one is — which matters
-	 *  most in the stale-draft case, where the whole question is "whose version am I
-	 *  about to overwrite". */
-	function deployedVersionLabel(deployed: any): string | undefined {
-		if (!deployed?.hash) return undefined
-		// `deployedBy` is captured in `syncWithDeployed` before it strips `created_by`.
-		// Only used when the version list is unavailable; otherwise the picker labels it.
-		return `Deployed${deployedBy ? ` by ${deployedBy}` : ''} · latest`
-	}
-
 	/** Deployed versions to offer in the diff picker, newest first. Best-effort: a
 	 *  failure here costs the picker, not the diff, so the drawer still opens on the
 	 *  head. `deployment_msg` is all the history endpoint carries besides the hash. */
 	/** Throws: the drawer says so and lets the reader ask for the same page again. */
 	async function fetchVersionPage(headHash: string | undefined, page: number) {
-		if (!opWorkspace || !userDraftPath) return undefined
+		if (!opWorkspace || !deployedRowPath) return undefined
 		{
 			const history = await ScriptService.getScriptHistoryByPath({
 				workspace: opWorkspace,
-				path: userDraftPath,
+				path: deployedRowPath,
 				page,
 				perPage: VERSION_PAGE_SIZE
 			})
@@ -1177,63 +1250,135 @@
 		if (lastOpening != null) diffDrawer?.abandonOpening(lastOpening)
 	})
 
-	export async function openDiffDrawer() {
-		if (!savedScript) {
-			return
+	function scriptDiffValue(value: Value): Value {
+		return {
+			...value,
+			description: value.description ?? '',
+			tag: value.tag ?? undefined,
+			concurrency_key: value.concurrency_key || undefined,
+			debounce_key: value.debounce_key || undefined,
+			debounce_args_to_accumulate: value.debounce_args_to_accumulate?.length
+				? value.debounce_args_to_accumulate
+				: undefined,
+			lock: undefined,
+			extra_perms: undefined,
+			draft_path: undefined,
+			no_deployed: undefined,
+			has_draft: undefined,
+			deleted: undefined,
+			archived: undefined,
+			marked: undefined,
+			auto_kind: undefined,
+			has_preprocessor: undefined
 		}
+	}
+
+	let normalizedSchema:
+		| {
+				hash: string
+				workspace: string | undefined
+				schema: ReturnType<typeof schemaAsEditorMounts>
+		  }
+		| undefined
+
+	async function deployedScriptDiff(deployed: Script): Promise<Value> {
+		const workspace = opWorkspace
+		if (
+			deployedBaseline?.hash === deployed.hash &&
+			deployedBaseline.path === deployed.path &&
+			deployedBaseline.workspace_id === workspace
+		) {
+			return scriptDiffValue({ ...deployed, schema: deployedBaseline.schema })
+		}
+		// The editor re-infers older schemas on mount. Compare against what it would load.
+		if (
+			!normalizedSchema ||
+			normalizedSchema.hash !== deployed.hash ||
+			normalizedSchema.workspace !== workspace
+		) {
+			normalizedSchema = {
+				hash: deployed.hash,
+				workspace,
+				schema: schemaAsEditorMounts(
+					deployed.language,
+					deployed.content,
+					$state.snapshot(deployed.schema),
+					deployed.kind,
+					true
+				)
+			}
+		}
+		return scriptDiffValue({ ...deployed, schema: await normalizedSchema.schema })
+	}
+
+	async function currentScriptDiff(
+		muted: boolean | undefined,
+		preprocessor: boolean
+	): Promise<Value> {
+		const current = scriptDiffValue({
+			...script,
+			ws_error_handler_muted: muted,
+			draft_triggers: triggersState.getDraftTriggersSnapshot()
+		})
+		if (preprocessor) {
+			// Switching test tabs must not look like a signature edit.
+			// Use the main signature and the input metadata captured before the switch.
+			current.schema = await schemaAsEditorMounts(
+				script.language,
+				script.content,
+				$state.snapshot({
+					...script.schema,
+					properties: mainSchemaBeforePreprocessor?.properties ?? {}
+				}),
+				script.kind,
+				true
+			)
+		}
+		return current
+	}
+
+	export async function openDiffDrawer() {
+		const path = deployedRowPath
+		if (!path) return
 		// The fetches below are awaited, so a reopen (or a path change, which remounts
 		// this editor but not the drawer) while they run must not have the older one
 		// land last. The drawer counts the openings for that reason.
 		const opening = diffDrawer?.beginOpening()
 		lastOpening = opening
 		if (opening == null) return
-		await syncWithDeployed(opening)
-
-		const currentDraftTriggers = structuredClone(triggersState.getDraftTriggersSnapshot())
-
-		const deployed = deployedValue ?? savedScript
-		// `script` comes from the full DB row (since #9351), so it carries `lock`/`extra_perms`
-		// while the deployed side is trimmed in `syncWithDeployed` — null them here to match
-		// that strip. They stay in the shared `cleanValueProperties` so version-to-version and
-		// folder workspace/fork diffs still surface lockfile / sharing-permission changes.
-		const current = {
-			...script,
-			lock: undefined,
-			extra_perms: undefined,
-			draft_triggers: currentDraftTriggers
+		const latest = await deployedItem.refetch()
+		if (!diffDrawer?.ownsOpening(opening) || path !== deployedRowPath) return
+		if (!latest || !('content' in latest)) {
+			sendUserToast('Could not read the deployed script', true)
+			return
 		}
-		if (current.assets && !current.assets.length) delete current.assets
-
+		const deployed = await deployedScriptDiff(latest)
+		const current = await currentScriptDiff(
+			latest.ws_error_handler_muted,
+			selectedInputTab === 'preprocessor'
+		)
 		// Blanking the drawer belongs to the opening that will fill it.
 		if (!diffDrawer?.ownsOpening(opening)) return
 		diffDrawer.openDrawer(opening)
-		const headHash = (deployed as { hash?: string } | undefined)?.hash
+		const headHash = latest.hash
 		const versions = await deployedVersionOptions(headHash)
 		if (!diffDrawer?.ownsOpening(opening)) return
 		diffDrawer.setDiff(
 			{
 				mode: 'normal',
 				deployed,
-				deployedLabel: deployedVersionLabel(deployed),
+				deployedLabel: `Deployed${latest.created_by ? ` by ${latest.created_by}` : ''} · latest`,
 				versions,
 				loadMoreVersions: moreVersionsLoader(headHash),
 				onTakeLatest,
 				draftBase: draftBaseHash,
 				deployedHead: headHash,
 				loadVersion: async (hash) => {
+					if (hash === headHash) return deployed
 					const v = await ScriptService.getScriptByHash({ workspace: opWorkspace!, hash })
-					return replaceFalseWithUndefined({
-						...v,
-						workspace_id: undefined,
-						created_at: undefined,
-						created_by: undefined,
-						extra_perms: undefined,
-						lock: undefined,
-						lock_error_logs: undefined,
-						parent_hashes: undefined
-					})
+					return scriptDiffValue(v)
 				},
-				draft: savedScript['draft'],
+				draft: savedScript?.['draft'],
 				current,
 				aiReview: opWorkspace
 					? { workspaceId: opWorkspace, kind: 'script', path: script.path }
@@ -1321,6 +1466,7 @@
 		return dropdownItems.length > 0 ? dropdownItems : undefined
 	}
 
+	const hostActive = overlayHostActive()
 	function onKeyDown(event: KeyboardEvent) {
 		// Lowercased so Caps Lock (which yields `S`) still saves. Shift excluded:
 		// Ctrl+Shift+S must reach the browser/OS.
@@ -1338,8 +1484,9 @@
 	// window handler above; Editor/SimpleEditor/TemplateEditor re-broadcast it
 	// (untyped event, hence the manual listener).
 	$effect(() => {
-		window.addEventListener('wm-monaco-save-shortcut', saveDraft)
-		return () => window.removeEventListener('wm-monaco-save-shortcut', saveDraft)
+		const onSaveShortcut = () => hostActive() && saveDraft()
+		window.addEventListener('wm-monaco-save-shortcut', onSaveShortcut)
+		return () => window.removeEventListener('wm-monaco-save-shortcut', onSaveShortcut)
 	})
 
 	let path: Path | undefined = $state(undefined)
@@ -1549,7 +1696,7 @@
 	}
 </script>
 
-<svelte:window onkeydown={onKeyDown} />
+<HostWindow onkeydown={onKeyDown} />
 {@render children?.()}
 
 <DeployOnBehalfOfDialog
@@ -1604,13 +1751,7 @@
 		bind:open={metadataOpen}
 		size={selectedTab === 'ui' || selectedTab === 'triggers' ? '1200px' : '800px'}
 	>
-		<DrawerContent
-			noPadding
-			title="Settings"
-			on:close={() => (metadataOpen = false)}
-			aiId="script-builder-settings"
-			aiDescription="Script builder settings"
-		>
+		<DrawerContent noPadding title="Settings" on:close={() => (metadataOpen = false)}>
 			{#snippet titleExtra()}
 				{#if customUi?.settingsPanel?.disableRuntime !== true}
 					<ActiveSettingChips
@@ -1626,30 +1767,15 @@
 			<div class="flex flex-col h-full">
 				<Tabs bind:selected={selectedTab} wrapperClass="flex-none w-full">
 					{#if customUi?.settingsPanel?.disableMetadata !== true}
-						<Tab
-							value="metadata"
-							aiId="script-builder-metadata"
-							aiDescription="Metadata settings"
-							label="Metadata"
-						/>
+						<Tab value="metadata" label="Metadata" />
 					{/if}
 					{#if customUi?.settingsPanel?.disableRuntime !== true}
-						<Tab
-							value="runtime"
-							aiId="script-builder-runtime"
-							aiDescription="Runtime settings"
-							label="Runtime"
-						>
+						<Tab value="runtime" label="Runtime">
 							{#snippet extra()}
 								<SettingIcons badges={runtimeBadges} />
 							{/snippet}
 						</Tab>
-						<Tab
-							value="permissions"
-							aiId="script-builder-permissions"
-							aiDescription="Permissions settings: run on behalf of, runs visibility, job token"
-							label="Permissions"
-						>
+						<Tab value="permissions" label="Permissions">
 							{#snippet extra()}
 								<SettingIcons badges={permissionBadges} />
 							{/snippet}
@@ -1659,12 +1785,7 @@
 					     (`dbt_arg_schema`), so anything refined here is overwritten by the
 					     next deploy. -->
 					{#if customUi?.settingsPanel?.disableGeneratedUi !== true && !isDbt}
-						<Tab
-							value="ui"
-							aiId="script-builder-ui"
-							aiDescription="Generated UI settings"
-							label="Generated UI"
-						>
+						<Tab value="ui" label="Generated UI">
 							{#snippet extra()}
 								<Tooltip
 									documentationLink="https://www.windmill.dev/docs/core_concepts/json_schema_and_parsing"
@@ -1676,12 +1797,7 @@
 						</Tab>
 					{/if}
 					{#if customUi?.settingsPanel?.disableTriggers !== true}
-						<Tab
-							value="triggers"
-							aiId="script-builder-triggers"
-							aiDescription="Triggers settings"
-							label="Triggers"
-						>
+						<Tab value="triggers" label="Triggers">
 							{#snippet extra()}
 								<Tooltip documentationLink="https://www.windmill.dev/docs/getting_started/triggers">
 									Configure how this script will be triggered.
@@ -1697,8 +1813,6 @@
 									<div class="flex flex-col gap-6">
 										<Label label="Summary">
 											<MetadataGen
-												aiId="create-script-summary-input"
-												aiDescription="Summary / Title of the new script"
 												bind:content={script.summary}
 												code={script.content}
 												promptConfigName="summary"
@@ -1781,8 +1895,6 @@
 														disablePopup={!enterpriseLangs.includes(lang) || !!$enterpriseLicense}
 													>
 														<Button
-															aiId={`create-script-language-button-${lang}`}
-															aiDescription={`Choose ${lang} as the language of the script`}
 															unifiedSize="lg"
 															variant="default"
 															selected={isPicked}
@@ -1979,6 +2091,9 @@
 								<div class="p-4 pb-8">
 									<ScriptRuntimeSettings
 										bind:script
+										usesWorkspaceScripts={script.dedicated_worker
+											? importsWorkspaceScripts(script.language, script.content)
+											: undefined}
 										tagPlaceholder={customUi?.tagSelectPlaceholder}
 										defaultTimeout={customUi?.defaultTimeout}
 									/>
@@ -2251,8 +2366,6 @@
 			{#snippet settingsButton()}
 				{#if customUi?.topBar?.settings != false}
 					<Button
-						aiId="script-builder-settings"
-						aiDescription="Script builder settings to configure metadata, runtime, triggers, and generated UI."
 						variant="default"
 						unifiedSize={headerBtnSize}
 						on:click={() => (metadataOpen = true)}
@@ -2265,29 +2378,12 @@
 				{/if}
 			{/snippet}
 			{#snippet diffButton()}
-				{#if customUi?.topBar?.diff != false}
-					{@const isDraftOnly = savedScript?.no_deployed === true}
-					{@const diffDisabled = !savedScript || !diffDrawer || isDraftOnly}
-					{@const diffTitle = isDraftOnly
-						? 'Deploy this script once to compare against the deployed version'
-						: 'Diff'}
-					<!-- A disabled <button> fires no pointer events, so a title/tooltip on it
-						     never shows on hover. pointer-events-none on the button lets the hover
-						     reach this titled wrapper instead. -->
-					<div title={diffTitle} class={diffDisabled ? 'flex cursor-not-allowed' : 'flex'}>
-						<Button
-							variant="default"
-							unifiedSize={headerBtnSize}
-							on:click={() => openDiffDrawer()}
-							disabled={diffDisabled}
-							btnClasses={diffDisabled ? 'pointer-events-none' : undefined}
-							iconOnly={compactTopbar && !ownsPageHeader}
-							title={diffTitle}
-							startIcon={{ icon: DiffIcon }}
-						>
-							Diff
-						</Button>
-					</div>
+				{#if diffEnabled && !diffInMenu && diffSummary}
+					<EditorDiffButton
+						summary={diffSummary}
+						unifiedSize={headerBtnSize}
+						onclick={openDiffDrawer}
+					/>
 				{/if}
 			{/snippet}
 			{#snippet moreMenu()}
@@ -2401,6 +2497,7 @@
 				bind:this={scriptEditor}
 				bind:schema={script.schema}
 				path={script.path}
+				storagePath={indicatorPath}
 				bind:code={script.content}
 				timeout={script.timeout}
 				tag={script.tag}
@@ -2444,7 +2541,6 @@
 				autoKind={script.auto_kind}
 				{template}
 				tag={script.tag}
-				lastSavedCode={savedScript?.content}
 				lastDeployedCode={savedScript?.content}
 				bind:args
 				bind:hasPreprocessor

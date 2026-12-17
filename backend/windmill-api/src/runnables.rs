@@ -60,6 +60,8 @@ struct ListRunnablesQuery {
     include_without_main: Option<bool>,
     /// Restrict to paths under this prefix (owner/folder filter).
     path_start: Option<String>,
+    /// Comma-separated exact paths: list only the rows at one of them.
+    paths: Option<String>,
     /// Comma-separated labels; a row matches if it (or its folder) carries all.
     label: Option<String>,
     /// Case-insensitive fuzzy match on `summary (path)`, mirroring how the homepage
@@ -69,6 +71,9 @@ struct ListRunnablesQuery {
     /// that holds no ASCII-alphanumeric character at all — `" "`, `"_"`, `"привет"` —
     /// yields no terms and matches nothing, as it does on the homepage.
     search: Option<String>,
+    /// Match each `search` term anywhere, in any order, rather than in the order given:
+    /// what a caller guessing at words wants, where the homepage ranks a typed prefix.
+    search_any_order: Option<bool>,
     per_page: Option<usize>,
     /// Opaque keyset cursor from a previous page's `next_cursor`.
     cursor: Option<String>,
@@ -137,6 +142,9 @@ struct RunnableItem {
     agent_memory: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ws_specific: Option<bool>,
+    // app-only: an image icon comes as its hash only, as in the app list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    icon: Option<serde_json::Value>,
     // sort keys, echoed into the cursor (not serialized to the client)
     #[serde(skip)]
     sort_time: chrono::DateTime<chrono::Utc>,
@@ -199,6 +207,17 @@ fn search_terms(search: &str) -> Vec<&str> {
         .collect()
 }
 
+/// The terms of a `search_any_order` query: words in any script, since a caller guessing at
+/// words may write them in the language the summaries are in. The ordered search keeps the
+/// homepage's ASCII rule, which drops what its matcher drops.
+fn any_order_terms(search: &str) -> Vec<&str> {
+    search
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .filter(|t| !t.is_empty())
+        .take(MAX_SEARCH_TERMS)
+        .collect()
+}
+
 /// The string a search matches against: `summary (path)`, or the bare path when
 /// there is no summary — what the homepage concatenates before ranking, so both
 /// halves are searchable as one and a query may span them.
@@ -208,7 +227,7 @@ fn searchable_name(path_expr: &str) -> String {
 
 /// Escape LIKE/ILIKE wildcards so a caller value (search term, path/scope
 /// prefix) matches literally. Relies on the default `\` escape character.
-fn escape_like(s: &str) -> String {
+pub(crate) fn escape_like(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_")
@@ -289,7 +308,7 @@ fn branch_sqls() -> Branches {
                 o.codebase IS NOT NULL as use_codebase, \
                 (o.lock_error_logs IS NOT NULL) as has_deploy_errors, NULL::bool as chat_input_enabled, \
                 NULL::bool as raw_app, NULL::text as execution_mode, NULL::bigint as id, NULL::bigint as version, \
-                NULL::jsonb as agent_memory, NULL::bool as ws_specific, \
+                NULL::jsonb as agent_memory, NULL::bool as ws_specific, NULL::jsonb as icon, \
                 o.created_at as sort_time, lower(COALESCE(NULLIF(o.summary, ''), o.path)) as sort_name, o.hash as tiebreak \
          FROM script o \
          LEFT JOIN favorite ON favorite.favorite_kind = 'script' AND favorite.workspace_id = o.workspace_id AND favorite.path = o.path AND favorite.usr = $2 \
@@ -307,7 +326,7 @@ fn branch_sqls() -> Branches {
                 NULL::bool as use_codebase, NULL::bool as has_deploy_errors, \
                 (o.value->>'chat_input_enabled')::bool as chat_input_enabled, \
                 NULL::bool as raw_app, NULL::text as execution_mode, NULL::bigint as id, NULL::bigint as version, \
-                NULL::jsonb as agent_memory, NULL::bool as ws_specific, \
+                NULL::jsonb as agent_memory, NULL::bool as ws_specific, NULL::jsonb as icon, \
                 o.edited_at as sort_time, lower(COALESCE(NULLIF(o.summary, ''), o.path)) as sort_name, 0::bigint as tiebreak \
          FROM flow o \
          LEFT JOIN favorite ON favorite.favorite_kind = 'flow' AND favorite.workspace_id = o.workspace_id AND favorite.path = o.path AND favorite.usr = $2 \
@@ -325,7 +344,7 @@ fn branch_sqls() -> Branches {
                 NULL::bool as use_codebase, NULL::bool as has_deploy_errors, NULL::bool as chat_input_enabled, \
                 av.raw_app, o.policy->>'execution_mode' as execution_mode, o.id, \
                 o.versions[array_upper(o.versions, 1)] as version, \
-                NULL::jsonb as agent_memory, NULL::bool as ws_specific, \
+                NULL::jsonb as agent_memory, NULL::bool as ws_specific, o.icon, \
                 COALESCE(av.created_at, 'epoch'::timestamptz) as sort_time, lower(COALESCE(NULLIF(o.summary, ''), o.path)) as sort_name, 0::bigint as tiebreak \
          FROM app o \
          LEFT JOIN favorite ON favorite.favorite_kind = 'app' AND favorite.workspace_id = o.workspace_id AND favorite.path = o.path AND favorite.usr = $2 \
@@ -345,7 +364,7 @@ fn branch_sqls() -> Branches {
                 NULL::bigint as hash, NULL::text as language, NULL::text as script_kind, NULL::text as auto_kind, \
                 NULL::bool as use_codebase, NULL::bool as has_deploy_errors, NULL::bool as chat_input_enabled, \
                 NULL::bool as raw_app, NULL::text as execution_mode, NULL::bigint as id, NULL::bigint as version, \
-                o.agent_memory, ws_specific.path IS NOT NULL as ws_specific, \
+                o.agent_memory, ws_specific.path IS NOT NULL as ws_specific, NULL::jsonb as icon, \
                 COALESCE(o.edited_at, 'epoch'::timestamptz) as sort_time, lower(COALESCE(NULLIF(o.summary, ''), o.path)) as sort_name, 0::bigint as tiebreak \
          FROM (SELECT workspace_id, path, description as summary, extra_perms, labels, edited_at, \
                       value->'memory' as agent_memory \
@@ -442,7 +461,7 @@ fn draft_branch_sql(kind: &str) -> String {
                 NULL::bigint as hash, o.language, o.script_kind, o.auto_kind, \
                 NULL::bool as use_codebase, NULL::bool as has_deploy_errors, o.chat_input_enabled, \
                 o.raw_app, NULL::text as execution_mode, NULL::bigint as id, NULL::bigint as version, \
-                o.agent_memory, o.ws_specific, \
+                o.agent_memory, o.ws_specific, NULL::jsonb as icon, \
                 o.created_at as sort_time, lower(COALESCE(NULLIF(o.summary, ''), o.draft_path, o.path)) as sort_name, 0::bigint as tiebreak \
          FROM ( \
              SELECT DISTINCT ON (d.path) d.workspace_id, d.path, d.created_at, \
@@ -519,13 +538,33 @@ async fn list_runnables(
         // `u/<caller>/draft_<uuid>` it is parked at.
         draft_common.push(format!("COALESCE(o.draft_path, o.path) LIKE {}", p));
     }
+    if let Some(ps) = q.paths.as_ref().filter(|s| !s.is_empty()) {
+        let p = add_bind(&mut binds, ps.clone());
+        common.push(format!("o.path = ANY(string_to_array({p}, ','))"));
+        draft_common.push(format!(
+            "COALESCE(o.draft_path, o.path) = ANY(string_to_array({p}, ','))"
+        ));
+    }
     if let Some(search) = q.search.as_ref().filter(|s| !s.is_empty()) {
-        let terms = search_terms(search);
+        let terms = if q.search_any_order == Some(true) {
+            any_order_terms(search)
+        } else {
+            search_terms(search)
+        };
         if terms.is_empty() {
             // A search of nothing but separators is still a search: it must match nothing,
             // where no predicate at all would answer it with the whole workspace.
             common.push("false".to_string());
             draft_common.push("false".to_string());
+        } else if q.search_any_order == Some(true) {
+            for term in terms {
+                let p = add_bind(&mut binds, format!("%{}%", escape_like(term)));
+                common.push(format!("{} ILIKE {p}", searchable_name("o.path")));
+                draft_common.push(format!(
+                    "{} ILIKE {p}",
+                    searchable_name("COALESCE(o.draft_path, o.path)")
+                ));
+            }
         } else {
             // `%` between the terms is what makes them a fuzzy match rather than a literal
             // one: each must appear whole, in this order, with anything in between. The

@@ -23,6 +23,7 @@ use tokio::{spawn, sync::broadcast};
 
 use ee_oss::CriticalErrorChannel;
 use error::Error;
+use pg_params::typed;
 use scripts::ScriptLang;
 use sqlx::{Acquire, Postgres};
 
@@ -37,6 +38,7 @@ pub mod azure_workload_identity;
 pub mod bench;
 pub mod cache;
 pub mod client;
+pub mod client_ip;
 pub mod data_metrics;
 pub mod datatable_roles;
 #[cfg(all(feature = "private", feature = "enterprise"))]
@@ -79,8 +81,13 @@ pub mod folders;
 pub mod global_settings;
 pub mod guest_jwt;
 pub mod hub_resource_types;
+pub mod inbound_email;
 pub mod indexer;
 pub mod instance_config;
+pub mod instance_ip_allowlist_oss;
+pub use instance_ip_allowlist_oss as instance_ip_allowlist;
+#[cfg(all(feature = "private", feature = "enterprise"))]
+mod instance_ip_allowlist_ee;
 pub mod job_metrics;
 pub mod log_context;
 pub mod materialization;
@@ -98,6 +105,7 @@ pub mod job_provenance;
 pub mod jobs;
 pub mod jwt;
 pub mod login_rate_limit;
+pub mod request_origin;
 pub mod more_serde;
 pub mod oauth2;
 #[cfg(all(feature = "enterprise", feature = "openidconnect", feature = "private"))]
@@ -113,6 +121,7 @@ pub mod otel_oss;
 pub mod partition_ee;
 pub mod partition_oss;
 pub mod per_minute_counter;
+pub mod pg_params;
 #[cfg(feature = "private")]
 pub use partition_ee as partition;
 #[cfg(not(feature = "private"))]
@@ -130,11 +139,13 @@ pub mod queue_metrics;
 pub mod result_stream;
 pub mod roles;
 pub mod runnable_job_stats;
+pub mod runnable_access;
 pub mod runnable_ref;
 pub mod runnable_settings;
 pub mod runnables;
 pub mod schedule;
 pub mod schema;
+pub mod slack_binding;
 pub mod scopes;
 pub mod scripts;
 pub mod secret_backend;
@@ -145,6 +156,7 @@ pub mod ssrf;
 pub mod stats_ee;
 pub mod stats_oss;
 pub mod stream;
+pub mod tag_deadlock;
 #[cfg(feature = "private")]
 pub mod teams_ee;
 pub mod teams_oss;
@@ -156,6 +168,7 @@ pub mod tz;
 pub mod user_drafts;
 pub mod usernames;
 pub mod users;
+pub mod child_process;
 pub mod utils;
 pub mod variables;
 pub mod wac;
@@ -176,14 +189,36 @@ pub const DEFAULT_SERVICE_LOG_RETENTION_SECS: i64 = 60 * 60 * 24 * 14; // 2 week
 pub const DEFAULT_OTEL_TRACES_RETENTION_SECS: i64 = 60 * 60 * 24 * 7; // 1 week retention period for HTTP request spans
 pub const DEFAULT_AI_SHARED_ARTIFACT_RETENTION_SECS: i64 = 60 * 60 * 24 * 30;
 pub const WM_DEPLOYERS_GROUP: &str = "wm_deployers";
-/// Groups Windmill creates lazily (`ON CONFLICT DO NOTHING`) and grants permissions to before
-/// they exist; a member who created one first would inherit those grants.
+/// Its members, besides workspace admins, publish the DuckDB macro libraries every DuckDB job of
+/// the workspace loads.
+pub const WM_MACROS_GROUP: &str = "wm_macros";
+/// Cached results are stored as `cache` resources under `g/<RESULT_CACHE_GROUP>/`.
+pub const RESULT_CACHE_GROUP: &str = "results";
+/// Groups Windmill defines and grants permissions to, some created lazily (`ON CONFLICT DO
+/// NOTHING`), or whose `g/<name>/` namespace it writes into; a member who created one first would
+/// inherit those grants.
 pub const RESERVED_GROUP_NAMES: &[&str] = &[
+    WM_DEPLOYERS_GROUP,
+    WM_MACROS_GROUP,
+    RESULT_CACHE_GROUP,
     "error_handler",
     "success_handler",
     "variable_expiration_handler",
+    "post_fork_script",
     "slack",
     "teams",
+];
+
+/// Folders Windmill creates or writes into by name (`f/slack_bot/bot_token`, the global Teams
+/// tokens, app themes, groups and custom components, the managed ducklake maintenance schedules).
+/// Their owners can write everything Windmill keeps there, so only an admin may create one.
+pub const RESERVED_FOLDER_NAMES: &[&str] = &[
+    "slack_bot",
+    "teams_bot",
+    "app_themes",
+    "app_groups",
+    "app_custom",
+    "ducklake_maintenance",
 ];
 
 /// A century. Every consumer has to survive `now - retention`, and the ceilings are much lower
@@ -302,6 +337,21 @@ pub fn canonical_base_url(input: &str) -> String {
 /// Checks if the user is allowed to preserve on_behalf_of values (admin or deployer).
 pub fn can_preserve_on_behalf_of(authed: &impl db::Authable) -> bool {
     authed.is_admin() || authed.groups().iter().any(|g| g == &WM_DEPLOYERS_GROUP)
+}
+
+/// Whether `authed` may publish, change or remove a DuckDB macro library: its macros and setup run
+/// in every DuckDB job of the workspace that calls one, as that job's identity.
+pub fn can_publish_macros(authed: &impl db::Authable) -> bool {
+    authed.is_admin() || authed.groups().iter().any(|g| g == WM_MACROS_GROUP)
+}
+
+/// The refusal for a caller who fails [`can_publish_macros`].
+pub fn macro_publish_refused(path: &str) -> error::Error {
+    error::Error::PermissionDenied(format!(
+        "{path} publishes DuckDB macros, which only workspace admins and members of the \
+         {WM_MACROS_GROUP} group can deploy, change or remove. A workspace admin can add you to \
+         {WM_MACROS_GROUP}."
+    ))
 }
 
 /// Checks if on-behalf-of preservation actually happened (the target user differs from the acting user).
@@ -481,6 +531,10 @@ lazy_static::lazy_static! {
     pub static ref OTEL_METRICS_ENABLED: AtomicBool = AtomicBool::new(std::env::var("OTEL_METRICS").is_ok());
     pub static ref OTEL_TRACING_ENABLED: AtomicBool = AtomicBool::new(std::env::var("OTEL_TRACING").is_ok());
     pub static ref OTEL_LOGS_ENABLED: AtomicBool = AtomicBool::new(std::env::var("OTEL_LOGS").is_ok());
+    /// Leave audit events out of the logs export, for when the audit export carries them.
+    pub static ref OTEL_LOGS_EXCLUDE_AUDIT: AtomicBool = AtomicBool::new(env_bool("OTEL_LOGS_EXCLUDE_AUDIT"));
+    pub static ref OTEL_AUDIT_LOGS_EXPORT: std::sync::RwLock<Option<OtelAuditLogsExport>> =
+        std::sync::RwLock::new(OtelAuditLogsExport::from_env());
 
     pub static ref METRICS_DEBUG_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -538,7 +592,7 @@ lazy_static::lazy_static! {
     // the two must not share entries. See get_latest_script_hash_for_import_cached.
     pub static ref IMPORTED_SCRIPT_HASH_CACHE: Cache<(String, String), ExpiringLatestVersionId> = Cache::new(1000);
     pub static ref FLOW_VERSION_CACHE: Cache<(String, String), ExpiringLatestVersionId> = Cache::new(1000);
-    pub static ref DYNAMIC_INPUT_CACHE: Cache<String, Arc<jobs::DynamicInput>> = Cache::new(1000);
+    /// A deployed flow's dynamic-select code with the functions its schema declares.
     pub static ref DEPLOYED_SCRIPT_INFO_CACHE: Cache<(String, i64), ScriptHashInfo<ScriptRunnableSettingsHandle>> = Cache::new(1000);
     pub static ref FLOW_INFO_CACHE: Cache<(String, i64), FlowVersionInfo> = Cache::new(1000);
 
@@ -1357,6 +1411,46 @@ impl PgDatabase {
                         retried.password = Some(new_pwd);
                         return retried.connect_inner().await;
                     }
+                } else if err_str.contains("password authentication failed for user") {
+                    if let (Some(db), Some(user), Some(password)) =
+                        (main_db, self.user.as_deref(), self.password.as_deref())
+                    {
+                        // Boxed: restoring connects to the cluster's admin through this same path.
+                        match Box::pin(crate::datatable_roles::restore_datatable_login_password(
+                            db, user, password,
+                        ))
+                        .await
+                        {
+                            Ok(true) => return self.connect_inner().await,
+                            Ok(false) => {}
+                            Err(restore_err) => tracing::warn!(
+                                "Could not restore the password of data table login '{user}': \
+                                 {restore_err}"
+                            ),
+                        }
+                    }
+                } else if err_str.contains("does not have CONNECT privilege") {
+                    if let (Some(db), Some(user), Some(password)) =
+                        (main_db, self.user.as_deref(), self.password.as_deref())
+                    {
+                        // Boxed for the same reason: converging connects to the cluster's admin.
+                        match Box::pin(crate::datatable_roles::reconverge_connect_for_login(
+                            db,
+                            user,
+                            password,
+                            &self.dbname,
+                        ))
+                        .await
+                        {
+                            Ok(true) => return self.connect_inner().await,
+                            Ok(false) => {}
+                            Err(converge_err) => tracing::warn!(
+                                "Could not refresh CONNECT grants on '{}' for data table login \
+                                 '{user}': {converge_err}",
+                                self.dbname
+                            ),
+                        }
+                    }
                 }
                 Err(e)
             }
@@ -1535,6 +1629,17 @@ impl PgDatabase {
     async fn connect_with_iam(
         &self,
     ) -> Result<(tokio_postgres::Client, TokioPgConnection), error::Error> {
+        let token = self.iam_auth_token().await?;
+        // An IAM token is signed for this one host, so it is worthless anywhere else.
+        self.connect_with_token("IAM RDS", self.login_name(), &token, false)
+            .await
+    }
+
+    /// An RDS IAM token for this resource's host, port and login, used as the password.
+    /// It is signed with the worker's own AWS credentials and checks nothing itself: call it
+    /// only on a resource the caller was already authorized to read, never on caller-built values.
+    #[cfg(all(feature = "enterprise", feature = "private"))]
+    pub async fn iam_auth_token(&self) -> Result<String, error::Error> {
         // Resolve region: resource field takes priority, then env var
         let region = match self.region.as_deref() {
             Some(r) => r.to_string(),
@@ -1548,15 +1653,9 @@ impl PgDatabase {
         let port = self.port.unwrap_or(5432);
         let user = self.login_name();
 
-        let token = db_iam_ee::generate_auth_token(&region, &self.host, port as u64, user)
+        db_iam_ee::generate_auth_token(&region, &self.host, port as u64, user)
             .await
-            .map_err(|e| {
-                error::Error::InternalErr(format!("IAM token generation failed: {e:#}"))
-            })?;
-
-        // An IAM token is signed for this one host, so it is worthless anywhere else.
-        self.connect_with_token("IAM RDS", user, &token, false)
-            .await
+            .map_err(|e| error::Error::InternalErr(format!("IAM token generation failed: {e:#}")))
     }
 
     /// The role an Entra-authenticated connection logs in as. Azure maps each Entra
@@ -2156,6 +2255,192 @@ pub(crate) fn instance_db_grants(dbname: &str) -> String {
     )
 }
 
+/// An extension a managed database is created with, in `schema`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DatabaseExtension {
+    pub name: String,
+    pub schema: String,
+    /// The schema's comment, which the copy's own replay may not be allowed to set.
+    pub schema_comment: Option<String>,
+    /// The extension's foreign-data wrappers that the source's foreign servers use and its role may
+    /// use. Replaying those servers takes `USAGE` on them, which a copy's role may not grant itself.
+    pub wrappers: Vec<String>,
+}
+
+/// Create `extensions` in database `dbname`, just created, on `client`, the cluster
+/// administrator's connection to it, before `custom_instance_user` holds anything there.
+///
+/// An extension's script runs as the administrator and resolves names through the schemas it is
+/// created in, so an object another role planted there first would run with the administrator's
+/// rights. So `PUBLIC` loses `CREATE` on `public` (which Postgres before 15 grants), the database
+/// must hold nothing that a role other than a superuser or the administrator owns, and a schema
+/// made for an extension is the administrator's until the extension is in it, then
+/// `custom_instance_user`'s, or failing that open to it, as in the database it was copied from.
+/// `custom_instance_user` is also let use each extension's `wrappers`, as it could in the source.
+pub(crate) async fn provision_extensions(
+    client: &tokio_postgres::Client,
+    dbname: &str,
+    extensions: &[DatabaseExtension],
+) -> error::Result<()> {
+    if extensions.is_empty() {
+        return Ok(());
+    }
+    let err = |context: &str, e: tokio_postgres::Error| {
+        error::Error::BadRequest(format!(
+            "{context} database '{dbname}': {}",
+            crate::error::pg_error_message(&e)
+        ))
+    };
+    // Committed before the check, so nothing can be added to `public` behind it.
+    client
+        .batch_execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+        .await
+        .map_err(|e| err("Preparing", e))?;
+    let foreign: Vec<String> = client
+        .query_typed(
+            "SELECT DISTINCT pg_get_userbyid(o.owner)::text FROM (
+                 SELECT relowner AS owner FROM pg_class UNION ALL
+                 SELECT proowner FROM pg_proc UNION ALL
+                 SELECT typowner FROM pg_type UNION ALL
+                 SELECT oprowner FROM pg_operator UNION ALL
+                 SELECT opcowner FROM pg_opclass UNION ALL
+                 SELECT opfowner FROM pg_opfamily UNION ALL
+                 SELECT collowner FROM pg_collation UNION ALL
+                 SELECT conowner FROM pg_conversion UNION ALL
+                 SELECT cfgowner FROM pg_ts_config UNION ALL
+                 SELECT dictowner FROM pg_ts_dict UNION ALL
+                 SELECT nspowner FROM pg_namespace UNION ALL
+                 SELECT stxowner FROM pg_statistic_ext UNION ALL
+                 SELECT extowner FROM pg_extension
+             ) o JOIN pg_roles r ON r.oid = o.owner
+             WHERE NOT r.rolsuper AND o.owner <> current_user::regrole
+               AND r.rolname <> 'pg_database_owner'",
+            &[],
+        )
+        .await
+        .map_err(|e| err("Checking", e))?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    if !foreign.is_empty() {
+        return Err(error::Error::BadRequest(format!(
+            "Database '{dbname}' already holds objects of {}, so its extensions cannot be created \
+             in it safely",
+            foreign.join(", ")
+        )));
+    }
+    let mut setup = String::new();
+    // Only a schema made here is handed over: one the database already has, `public` and
+    // `pg_catalog` among them, keeps its owner.
+    let existing: std::collections::BTreeSet<String> = client
+        .query_typed("SELECT nspname::text FROM pg_namespace", &[])
+        .await
+        .map_err(|e| err("Checking", e))?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let schemas: std::collections::BTreeSet<&str> = extensions
+        .iter()
+        .map(|e| e.schema.as_str())
+        .filter(|s| !existing.contains(*s))
+        .collect();
+    for schema in &schemas {
+        setup.push_str(&format!(
+            "CREATE SCHEMA IF NOT EXISTS {};\n",
+            datatable_roles::quote_ident(schema)
+        ));
+    }
+    for extension in extensions {
+        setup.push_str(&format!(
+            "CREATE EXTENSION IF NOT EXISTS {} WITH SCHEMA {} CASCADE;\n",
+            datatable_roles::quote_ident(&extension.name),
+            datatable_roles::quote_ident(&extension.schema)
+        ));
+    }
+    client
+        .batch_execute(&format!("BEGIN;\n{setup}COMMIT;"))
+        .await
+        .map_err(|e| err("Creating the extensions of", e))?;
+    // Only where the role lacks it: a wrapper `template1` already grants it on may be one the
+    // administrator holds no rights on, so its grant would fail.
+    let wrappers: Vec<&String> = extensions.iter().flat_map(|e| &e.wrappers).collect();
+    if !wrappers.is_empty() {
+        let lacking: Vec<String> = client
+            .query_typed(
+                "SELECT fdwname::text FROM pg_foreign_data_wrapper
+                 WHERE fdwname = ANY($1)
+                   AND NOT has_foreign_data_wrapper_privilege('custom_instance_user', oid, 'USAGE')",
+                &[typed(&wrappers)],
+            )
+            .await
+            .map_err(|e| err("Checking", e))?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        for wrapper in lacking {
+            client
+                .batch_execute(&format!(
+                    "GRANT USAGE ON FOREIGN DATA WRAPPER {} TO custom_instance_user",
+                    datatable_roles::quote_ident(&wrapper)
+                ))
+                .await
+                .map_err(|e| err("Granting the foreign-data wrappers of", e))?;
+        }
+    }
+    // While the administrator still owns the schemas it made: the copy's role may own neither one
+    // the database already had nor one the handover below falls back from, and only an owner may
+    // comment on a schema. The server quotes the comment, the source's text, so no setting of
+    // `standard_conforming_strings` lets it end the literal.
+    for extension in extensions {
+        let Some(comment) = &extension.schema_comment else {
+            continue;
+        };
+        let statement: Option<String> = client
+            .query_typed_opt(
+                "SELECT format('COMMENT ON SCHEMA %I IS %L', $1::text, $2::text)
+                 FROM pg_namespace
+                 WHERE nspname = $1::text
+                   AND obj_description(oid, 'pg_namespace') IS DISTINCT FROM $2::text",
+                &[typed(&extension.schema), typed(comment)],
+            )
+            .await
+            .map_err(|e| err("Checking", e))?
+            .map(|row| row.get(0));
+        let Some(statement) = statement else {
+            continue;
+        };
+        match client.batch_execute(&statement).await {
+            Ok(()) => {}
+            // A schema the database already had can be another superuser's: the copy goes without
+            // the comment rather than not at all.
+            Err(e) if !schemas.contains(extension.schema.as_str()) => tracing::warn!(
+                "Not copying the comment on schema '{}' to '{dbname}': {}",
+                extension.schema,
+                crate::error::pg_error_message(&e)
+            ),
+            Err(e) => return Err(err("Commenting the extension schemas of", e)),
+        }
+    }
+    for schema in schemas {
+        let schema = datatable_roles::quote_ident(schema);
+        let handed = client
+            .batch_execute(&format!(
+                "ALTER SCHEMA {schema} OWNER TO custom_instance_user"
+            ))
+            .await;
+        if handed.is_err() {
+            client
+                .batch_execute(&format!(
+                    "GRANT USAGE, CREATE ON SCHEMA {schema} TO custom_instance_user \
+                     WITH GRANT OPTION"
+                ))
+                .await
+                .map_err(|e| err("Granting access to the extension schemas of", e))?;
+        }
+    }
+    Ok(())
+}
+
 /// Re-apply [`instance_db_grants`] to a managed database provisioned before data table roles
 /// existed, whose grants carry no grant option. Connects as the cluster's administrator — the
 /// database and `public` schema owner — since only it can hand out an option it holds.
@@ -2175,11 +2460,13 @@ pub async fn ensure_instance_db_grant_options_unchecked(
 /// Create a custom instance database: CREATE DATABASE, grant permissions, register in global_settings.
 /// The `tag` is stored in global_settings metadata (e.g. "datatable" or "ducklake"). `for_workspace`
 /// is the workspace a member creates a fork copy for; see [`ensure_fork_database_available_to`].
+/// `extensions` are created first, as [`provision_extensions`] does.
 pub async fn create_custom_instance_database(
     db: &DB,
     dbname: &str,
     tag: &str,
     for_workspace: Option<&str>,
+    extensions: &[DatabaseExtension],
 ) -> error::Result<()> {
     let dbname = dbname.trim();
     validate_dbname(dbname)?;
@@ -2209,7 +2496,9 @@ pub async fn create_custom_instance_database(
 
     // Nothing names a database that failed past this point, and its name blocks the retry: drop it
     // rather than leave it behind.
-    if let Err(e) = finish_custom_instance_database(db, dbname, tag, for_workspace).await {
+    if let Err(e) =
+        finish_custom_instance_database(db, dbname, tag, for_workspace, extensions).await
+    {
         match drop_unused_instance_database(db, dbname).await {
             Ok(Cleanup::InUse(users)) => tracing::warn!(
                 "Kept '{dbname}' after failing to set it up: workspaces {} use it",
@@ -2250,12 +2539,20 @@ async fn finish_custom_instance_database(
     dbname: &str,
     tag: &str,
     for_workspace: Option<&str>,
+    extensions: &[DatabaseExtension],
 ) -> error::Result<()> {
     // Grant permissions to custom_instance_user
     let wmill_pg_creds = PgDatabase::parse_uri(&get_database_url().await?.as_str().await)?;
     let new_pg_creds = PgDatabase { dbname: dbname.to_string(), ..wmill_pg_creds };
     let (client, connection) = new_pg_creds.connect(Some(db)).await?;
     let join_handle = tokio::spawn(async move { connection.await });
+
+    // Before the grants, as `provision_extensions` requires.
+    if let Err(e) = provision_extensions(&client, dbname, extensions).await {
+        drop(client);
+        let _ = shutdown_pg_connection(join_handle).await;
+        return Err(e);
+    }
 
     if let Err(e) = client.batch_execute(&instance_db_grants(dbname)).await {
         tracing::warn!(
@@ -2724,58 +3021,30 @@ pub fn get_latest_deployed_hash_for_path<'e>(
     async move {
         let cache_key = (w_id.to_string(), script_path.to_string());
         let use_cache = !DEPLOYED_SCRIPT_CACHE_DISABLED.load(std::sync::atomic::Ordering::Relaxed);
-        let mut computed_hash = None;
+        // Resolved without the caller's RLS: the cache serves every caller, with an identity or
+        // none, so it must hold the path's deployed version, not the newest one a caller sees.
         let hash = match DEPLOYED_SCRIPT_HASH_CACHE
             .get(&cache_key)
-            .filter(|_| use_cache)
+            .filter(|cached| use_cache && cached.expires_at > std::time::Instant::now())
         {
-            Some(cached_hash)
-                if cached_hash.expires_at > std::time::Instant::now()
-                    && db.as_ref().is_none_or(|x| {
-                        let r = HASH_PERMS_CACHE
-                            .check_perms_in_cache(x.authed, ScriptHash(cached_hash.id));
-                        computed_hash = Some(r.1);
-                        return r.0;
-                    }) =>
-            {
+            Some(cached_hash) => {
                 tracing::debug!(
                     "Using cached script hash {} for {script_path}",
                     cached_hash.id
                 );
                 cached_hash.id
             }
-            _ => {
+            None => {
                 tracing::debug!("Fetching script hash for {script_path}");
-                let latest = if let Some(db) = db {
-                    let authed = db.authed;
-                    let mut conn = db.acquire().await?;
-                    let latest =
-                        get_latest_deployed_script_hash(&mut *conn, script_path, w_id).await?;
-                    if let Some(hash) = latest.hash {
-                        HASH_PERMS_CACHE.insert(
-                            computed_hash.unwrap_or_else(|| PermsCache::compute_hash(authed)),
-                            ScriptHash(hash),
-                        );
-                    } else {
-                        // Release the user-db connection first: holding it while taking a
-                        // second one from the same pool starves the pool under a burst of
-                        // requests for paths the caller cannot see.
-                        drop(conn);
-                        let mut conn = db2.acquire().await?;
-                        let exists = get_latest_script_hash(&mut *conn, script_path, w_id)
-                            .await?
-                            .is_some();
-                        if exists {
-                            return Err(Error::NotAuthorized(format!("You are not authorized to access this script: {script_path} (but it exists). Your permissions are: {:?}", authed)));
-                        }
-                    }
-                    latest
-                } else {
+                let latest = {
                     let mut conn = db2.acquire().await?;
                     get_latest_deployed_script_hash(&mut *conn, script_path, w_id).await?
                 };
-
-                let hash = utils::not_found_if_none(latest.hash, "script", script_path)?;
+                let Some(hash) = latest.hash else {
+                    return Err(
+                        no_runnable_version_error(db.as_ref(), &db2, w_id, script_path).await,
+                    );
+                };
                 if use_cache {
                     let ttl = if latest.pending_lock {
                         LATEST_VERSION_ID_PENDING_LOCK_CACHE_TTL
@@ -2790,13 +3059,101 @@ pub fn get_latest_deployed_hash_for_path<'e>(
                         },
                     );
                 }
-
                 hash
             }
         };
 
+        if let Some(db) = db {
+            let authed = db.authed;
+            let (cached, authed_hash) =
+                HASH_PERMS_CACHE.check_perms_in_cache(authed, CachedPermsItem(w_id, hash));
+            if !cached {
+                let mut conn = db.acquire().await?;
+                let visible = sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM script WHERE hash = $1 AND workspace_id = $2)",
+                    hash,
+                    w_id
+                )
+                .fetch_one(&mut *conn)
+                .await?
+                .unwrap_or(false);
+                if !visible {
+                    return Err(Error::NotAuthorized(format!("You are not authorized to access this script: {script_path} (but it exists). Your permissions are: {:?}", authed)));
+                }
+                HASH_PERMS_CACHE.insert(authed_hash, CachedPermsItem(w_id, hash));
+            }
+        }
+
         get_script_info_for_hash(None, &db2, w_id, hash).await
     }
+}
+
+/// Why `script_path` has no version to run. A path whose newest version failed to lock, or is
+/// still waiting on its dependency job, says so: a bare not found hides the lock error, the only
+/// place a dependency job's failure (a worker that cannot install, or cannot jail the install)
+/// is recorded. The lock error is the script's own content, given only to a caller whose RLS
+/// view, `db`, shows the script. That the path exists is not hidden: a caller who cannot see a
+/// runnable version is told so too, by `get_latest_deployed_hash_for_path`.
+async fn no_runnable_version_error(
+    db: Option<&UserDbWithAuthed<'_, AuthedRef<'_>>>,
+    db2: &DB,
+    w_id: &str,
+    script_path: &str,
+) -> Error {
+    let newest = newest_lock_error(db2, w_id, script_path).await;
+    let visible_logs = match (&newest, db) {
+        (Ok(Some(Some(_))), Some(db)) => match db.acquire().await {
+            Ok(mut conn) => newest_lock_error(&mut *conn, w_id, script_path)
+                .await
+                .ok()
+                .flatten()
+                .flatten(),
+            Err(_) => None,
+        },
+        _ => None,
+    };
+    match (newest, visible_logs) {
+        (Ok(Some(Some(_))), Some(logs)) => {
+            const MAX: usize = 2000;
+            let logs = logs.trim();
+            let mut start = logs.len().saturating_sub(MAX);
+            while !logs.is_char_boundary(start) {
+                start += 1;
+            }
+            let ellipsis = if start > 0 { "...\n" } else { "" };
+            Error::NotFound(format!(
+                "script {script_path} has no deployed version: the dependency job of its latest \
+                 version failed:\n{ellipsis}{}",
+                &logs[start..]
+            ))
+        }
+        (Ok(Some(Some(_))), None) => Error::NotFound(format!(
+            "script {script_path} has no deployed version: the dependency job of its latest \
+             version failed, see the lock error on the script's page"
+        )),
+        (Ok(Some(None)), _) => Error::NotFound(format!(
+            "script {script_path} has no deployed version yet: the dependency job of its latest \
+             version has not completed"
+        )),
+        _ => Error::NotFound(format!("script not found at name {script_path}")),
+    }
+}
+
+/// The lock error of the newest version of `script_path`, `None` inside when it has none.
+async fn newest_lock_error<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
+    w_id: &str,
+    script_path: &str,
+) -> std::result::Result<Option<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT lock_error_logs FROM script
+            WHERE path = $1 AND workspace_id = $2 AND deleted = false
+            ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(script_path)
+    .bind(w_id)
+    .fetch_optional(db)
+    .await
 }
 
 pub async fn get_latest_script_hash<'e, E: sqlx::PgExecutor<'e>>(
@@ -3006,7 +3363,8 @@ pub async fn get_script_info_for_hash<'e, E: sqlx::PgExecutor<'e>>(
     match DEPLOYED_SCRIPT_INFO_CACHE.get(&key).filter(|_| use_cache) {
         Some(info)
             if db_authed.as_ref().is_none_or(|x| {
-                let r = HASH_PERMS_CACHE.check_perms_in_cache(x.authed, scripts::ScriptHash(hash));
+                let r =
+                    HASH_PERMS_CACHE.check_perms_in_cache(x.authed, CachedPermsItem(w_id, hash));
                 computed_hash = Some(r.1);
                 return r.0;
             }) =>
@@ -3022,7 +3380,7 @@ pub async fn get_script_info_for_hash<'e, E: sqlx::PgExecutor<'e>>(
                 if hash_info.is_some() {
                     HASH_PERMS_CACHE.insert(
                         computed_hash.unwrap_or_else(|| PermsCache::compute_hash(db_authed.authed)),
-                        ScriptHash(hash),
+                        CachedPermsItem(w_id, hash),
                     );
                 }
                 hash_info
@@ -3107,13 +3465,50 @@ impl FlowVersionInfo {
     }
 }
 
-struct CachedFlowPath(String);
+/// Item key of a [`PermsCache`] entry: the checked item and the workspace it was read in. The
+/// caller half of the key carries no workspace, and the same path or script hash exists in
+/// several workspaces (forks copy scripts with their hash), so the item half must.
+pub struct CachedPermsItem<'a, T: Hash>(pub &'a str, pub T);
 
-impl Into<u64> for CachedFlowPath {
+impl<'a, T: Hash> Into<u64> for CachedPermsItem<'a, T> {
     fn into(self) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.0.hash(&mut hasher);
+        self.1.hash(&mut hasher);
         hasher.finish()
+    }
+}
+
+#[cfg(test)]
+mod perms_cache_item_tests {
+    use super::CachedPermsItem;
+    use crate::{auth::PermsCache, db::AuthedRef};
+
+    #[test]
+    fn perms_cache_entry_answers_only_in_its_workspace() {
+        let (groups, folders, scopes, prefix) = (vec![], vec![], None, None);
+        let authed = AuthedRef {
+            email: "a@b.c",
+            username: "u",
+            is_admin: &false,
+            is_operator: &false,
+            groups: &groups,
+            folders: &folders,
+            scopes: &scopes,
+            token_prefix: &prefix,
+            capabilities: None,
+        };
+        let cache = PermsCache::new();
+        let in_cache = |w_id, path| {
+            cache
+                .check_perms_in_cache(&authed, CachedPermsItem(w_id, path))
+                .0
+        };
+        let (_, caller) = cache.check_perms_in_cache(&authed, CachedPermsItem("w1", "f/a/x"));
+        cache.insert(caller, CachedPermsItem("w1", "f/a/x"));
+
+        assert!(in_cache("w1", "f/a/x"));
+        assert!(!in_cache("w2", "f/a/x"));
     }
 }
 pub fn get_latest_flow_version_id_for_path<
@@ -3145,7 +3540,7 @@ where
                 if cached_version.expires_at > std::time::Instant::now()
                     && db_authed.as_ref().is_none_or(|x| {
                         let r = FLOW_PERMS_CACHE
-                            .check_perms_in_cache(x.authed, CachedFlowPath(path.to_string()));
+                            .check_perms_in_cache(x.authed, CachedPermsItem(w_id, path));
                         computed_hash = Some(r.1);
                         return r.0;
                     }) =>
@@ -3162,7 +3557,7 @@ where
                         FLOW_PERMS_CACHE.insert(
                             computed_hash
                                 .unwrap_or_else(|| PermsCache::compute_hash(db_authed.authed)),
-                            CachedFlowPath(path.to_string()),
+                            CachedPermsItem(w_id, path),
                         );
                     } else {
                         drop(conn);
@@ -3317,6 +3712,25 @@ pub async fn get_flow_path_for_version_authed(
     )))
 }
 
+/// [`get_flow_version_info_from_version`] for running `version` itself. The flow's `on_behalf_of`
+/// was set by whoever deployed its latest version, so only that version runs as it.
+/// Reads with `db` unrestricted: callers must first check the caller can run `path`
+/// (as [`get_flow_path_for_version_authed`] and the token's scopes do).
+pub async fn get_flow_version_info_for_run_by_version(
+    db: &DB,
+    version: i64,
+    w_id: &str,
+    path: &str,
+) -> error::Result<FlowVersionInfo> {
+    let mut info = get_flow_version_info_from_version(db, version, w_id, path).await?;
+    if info.on_behalf_of.is_some()
+        && get_latest_flow_version_for_path(db, w_id, path).await? != Some(version)
+    {
+        info.on_behalf_of = None;
+    }
+    Ok(info)
+}
+
 pub async fn get_latest_flow_version_info_for_path<'e>(
     db_authed: Option<UserDbWithAuthed<'e, AuthedRef<'e>>>,
     db: &DB,
@@ -3460,4 +3874,59 @@ impl KillpillSender {
     // fn is_sent(&self) -> bool {
     //     self.already_sent.load(Ordering::SeqCst)
     // }
+}
+
+fn env_bool(var: &str) -> bool {
+    std::env::var(var).is_ok_and(|x| x.parse::<bool>().unwrap_or(false))
+}
+
+/// An OTLP logs exporter of its own for audit events, beside the logs export: audit events can
+/// go to long-term storage while the service logs go elsewhere, or nowhere.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtelAuditLogsExport {
+    pub endpoint: String,
+    /// `key=value` pairs separated by commas, as in `OTEL_EXPORTER_OTLP_HEADERS`.
+    pub headers: Option<String>,
+    /// `grpc` (the default) or `http/protobuf`.
+    pub protocol: Option<String>,
+    /// Only the audit events of these workspaces, and of the instance itself, are exported.
+    /// `None` exports every workspace.
+    pub workspaces: Option<Vec<String>>,
+}
+
+impl OtelAuditLogsExport {
+    pub fn new(
+        enabled: bool,
+        endpoint: Option<String>,
+        headers: Option<String>,
+        protocol: Option<String>,
+        workspaces: Option<Vec<String>>,
+    ) -> Option<Self> {
+        let endpoint = endpoint.filter(|e| !e.trim().is_empty())?;
+        enabled.then(|| Self {
+            endpoint: endpoint.trim().to_string(),
+            headers: headers.filter(|h| !h.trim().is_empty()),
+            protocol: protocol.filter(|p| !p.trim().is_empty()),
+            workspaces: workspaces
+                .map(|w| {
+                    w.iter()
+                        .map(|w| w.trim().to_string())
+                        .filter(|w| !w.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .filter(|w| !w.is_empty()),
+        })
+    }
+
+    fn from_env() -> Option<Self> {
+        Self::new(
+            env_bool("OTEL_AUDIT_LOGS_ENABLED"),
+            std::env::var("OTEL_AUDIT_LOGS_ENDPOINT").ok(),
+            std::env::var("OTEL_AUDIT_LOGS_HEADERS").ok(),
+            std::env::var("OTEL_AUDIT_LOGS_PROTOCOL").ok(),
+            std::env::var("OTEL_AUDIT_LOGS_WORKSPACES")
+                .ok()
+                .map(|v| v.split(',').map(str::to_string).collect()),
+        )
+    }
 }

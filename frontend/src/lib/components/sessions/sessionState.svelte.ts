@@ -15,16 +15,22 @@ import { getLocalSetting, storeLocalSetting } from '$lib/utils'
 import { logFeatureUsage } from '$lib/utils/featureUsage'
 import { isReadOnlySessionWorkspace } from '../copilot/chat/global/sessionAccess'
 import { AIWorkMode } from '../copilot/chat/workMode'
+import type { ReasoningProviderModel } from '../copilot/reasoningRegistry'
 import { workspaceRootId } from './sessionScope.svelte'
 import { type DBSchema, type IDBPDatabase } from 'idb'
 import { userScopedDb } from '$lib/userScopedDb'
+import { isOpaqueOrigin } from '$lib/opaqueOrigin'
 import { emailOfScopedKey, scopedKeyFor } from '$lib/userScopedStorage'
 import { deleteItemsForSession } from '../copilot/chat/files/attachedFilesDB'
-import { deleteArtifactsForSession } from '../copilot/chat/artifacts/artifactsDB'
+import {
+	deleteArtifactsForSession,
+	isQuotaError,
+	makeRoom
+} from '../copilot/chat/artifacts/artifactsDB'
 import { deleteSessionHandEdits } from './sessionHandEdits.svelte'
 import { deleteSessionChats } from '../copilot/chat/HistoryManager.svelte'
 import type { DraftAttachments } from '../copilot/chat/messageDraft.svelte'
-import type { AppDomSelectorElement } from '../copilot/chat/context'
+import type { PickContext } from '../copilot/chat/context'
 import {
 	markSessionDirty,
 	markSessionRemoved,
@@ -41,8 +47,15 @@ export function syncWorkspaceTo(workspaceId: string | undefined): void {
 	if (workspaceId === get(workspaceStore)) return
 	switchWorkspace(workspaceId)
 }
-import { WorkspaceService } from '$lib/gen'
+import { SettingService, WorkspaceService } from '$lib/gen'
 import { createWorkspaceForkAndWait, waitForForkCreation } from '$lib/utils/forkCreation'
+import { stagedForkRequest, type StagedFork } from './sessionForkDefaults'
+import {
+	canUserBypassRuleKindInRulesets,
+	isRuleActiveInRulesets,
+	readProtectionRulesForWorkspace
+} from '$lib/workspaceProtectionRules.svelte'
+import { getUserExt } from '$lib/user'
 import { sendUserToast } from '$lib/toast'
 import { onUserChange } from '$lib/userScopedStorage'
 
@@ -59,21 +72,21 @@ export type SessionTarget = { kind: 'flow' | 'script' | 'raw_app' | 'pipeline'; 
 // Sessions whose committed workspace is no longer in the user's list are
 // still treated as forks (the "unavailable" terminal state) so we don't
 // flip them back to Building once access is lost.
-export function isForkSession(session: Session, allWorkspaces: UserWorkspace[]): boolean {
+// `allWorkspaces` is undefined until the workspace list has loaded: a workspace absent
+// from it then says nothing, so only the stored root can tell a fork from a root.
+export function isForkSession(
+	session: Session,
+	allWorkspaces: UserWorkspace[] | undefined
+): boolean {
 	const wsId = session.workspace_id ?? session.pending_workspace_id
 	if (!wsId) return false
+	if (!allWorkspaces) return !!session.workspace_root_id && wsId !== session.workspace_root_id
 	const ws = allWorkspaces.find((w) => w.id === wsId)
 	if (!ws) return !!session.workspace_id
 	return !!ws.parent_workspace_id
 }
 
-export type PendingFork = {
-	// Existing workspace to fork from (drives routing/scope pre-send).
-	parent_workspace_id: string
-	// Slug the new fork will use, e.g. `wm-fork-foo`.
-	id: string
-	// Display name shown in the workspace bar.
-	name: string
+export type PendingFork = StagedFork & {
 	// The background creation this fork started, so a reload mid-copy waits for it rather than
 	// requesting the fork again, which the server refuses while that creation runs.
 	creation_id?: string
@@ -96,9 +109,13 @@ export type Session = {
 	// into workspace_id at first send and then becomes irrelevant.
 	pending_workspace_id?: string
 	// Intent to create a new fork at first send (via commitSessionWorkspace), so
-	// cancelling the draft doesn't leave an orphan fork behind. Found only on records
-	// older clients wrote: no control stages one.
+	// cancelling the draft doesn't leave an orphan fork behind. Staged by Home's "Work in
+	// fork"; `pending_workspace_id` stays the header's workspace it was staged from.
 	pending_fork?: PendingFork
+	// The protected workspace its user chose to work in directly rather than in a fork, which
+	// `resolveSessionAccess` honours for the rule's bypassers only. Keyed by workspace, so it
+	// lapses when the session acts on another one.
+	direct_in?: string
 	// Stable root workspace id used only for sidebar grouping. Lifecycle follows
 	// workspace_id, not this field. Root sessions store the same id in both fields.
 	workspace_root_id?: string
@@ -114,6 +131,10 @@ export type Session = {
 	// archived (not by the user). Lets reconciliation auto-unarchive the session
 	// when the workspace is unarchived, while leaving user-archived sessions be.
 	archivedByWorkspace?: boolean
+	// Listed in the sidebar's Pinned section, above every other group, whatever its age.
+	pinned?: boolean
+	// The sidebar row's icon, a key of SESSION_ICONS. An unknown key draws none.
+	icon?: string
 	// How many times the session moved to another workspace. The backup keeps it
 	// with the session's marker, so a restore that finds a copy in two workspaces
 	// (moved, the old copy not yet removed) takes the later one without a clock.
@@ -169,6 +190,12 @@ export type Session = {
 	workingIn?: string[]
 	// How the scope was set, for its usage counter. Absent: the default.
 	workingInSource?: 'preset' | 'manual'
+	// Absent until a pick or the next send, and the session then follows the last pick: unsent,
+	// stored before this field, or restored from the backup. Per browser, like workMode.
+	model?: ReasoningProviderModel
+	// The pick `model` stands in for because the workspace does not offer it, until the user
+	// dismisses the notice or picks a model.
+	replacedModel?: ReasoningProviderModel
 	// Unsent composer text for a pending (uncommitted) session, persisted with
 	// the record so each parallel draft restores its own typed-but-unsent prompt.
 	// Only tracked while unsent; cleared once the workspace commits at first send.
@@ -181,10 +208,10 @@ export type Session = {
 	// would otherwise leave a session armed forever and fire on some later visit.
 	// Consumed exactly once, by takeSessionAutoSend.
 	autoSendDraftAt?: number
-	// The element a preview pick hands over with the auto-sent prompt, sent as its
-	// chip. Lives and dies with `autoSendDraftAt`: a prompt like "make this bigger"
-	// must never go out without the element it names.
-	autoSendDomElement?: AppDomSelectorElement
+	// The preview element or code selection handed over with the auto-sent prompt, sent as
+	// its chip. Lives and dies with `autoSendDraftAt`: a prompt like "make this bigger"
+	// must never go out without what it names.
+	autoSendPick?: PickContext
 }
 
 // One preview tab: `url` is the URL we command the iframe to load, `loc` the
@@ -315,7 +342,9 @@ export function sessionInCurrentFamily(s: Session): boolean {
 function ensureSessionRootId(s: Session): boolean {
 	if (s.workspace_root_id || s.transient) return false
 	const workspaceId = s.workspace_id ?? s.pending_workspace_id
-	if (workspaceId && get(userWorkspaces).length === 0) return false
+	// `userWorkspaces` holds `admins` for a superadmin before the list loads, so its
+	// length alone would stamp a fork's own id as its root.
+	if (workspaceId && (!get(usersWorkspaceStore) || get(userWorkspaces).length === 0)) return false
 	const root = sessionRootId(s)
 	if (!root) return false
 	s.workspace_root_id = root
@@ -376,9 +405,23 @@ export const sessionState = $state<{
 // Keyed per session: a single shared timer would let a keystroke in one draft
 // cancel a sibling draft's pending flush, dropping that draft's first-touch write.
 const draftPromptFlushHandles = new Map<string, ReturnType<typeof setTimeout>>()
+
+// The composer's unsent input in a session already sent, which a chat column mounted again
+// reads back: the composer's draft is component-local, and the sessions view unmounts on the
+// pages outside the logged layout (`/user/*`). Kept apart from `draftPrompt` and
+// `draftAttachments`, which hold the first message until the commit consumes it. In memory
+// only: a reload drops it.
+const sentSessionDraftText = new Map<string, string>()
+const sentSessionDraftAttachments = new Map<string, DraftAttachments>()
+
 export function setSessionDraftPrompt(sessionId: string, text: string): void {
 	const s = sessionState.sessions.find((x) => x.id === sessionId)
-	if (!s || s.workspace_id) return
+	if (!s) return
+	if (s.workspace_id) {
+		if (text === '') sentSessionDraftText.delete(sessionId)
+		else sentSessionDraftText.set(sessionId, text)
+		return
+	}
 	// No-op on an unchanged prompt, so opening an untouched draft never persists
 	// it. Writes of '' are real edits (a draft typed then erased is still a
 	// session), which is why the composer reports edits only — see AIChatInput.
@@ -398,12 +441,10 @@ export function setSessionDraftPrompt(sessionId: string, text: string): void {
 	)
 }
 
-// Read back the persisted composer text when a pending session's chat mounts.
-// Returns nothing once the session is committed (its draft prompt was consumed).
 export function getSessionDraftPrompt(sessionId: string): string | undefined {
 	const s = sessionState.sessions.find((x) => x.id === sessionId)
-	if (!s || s.workspace_id) return undefined
-	return s.draftPrompt
+	if (!s) return undefined
+	return s.workspace_id ? sentSessionDraftText.get(sessionId) : s.draftPrompt
 }
 
 // The rest of an unsent draft (collapsed pastes, images, files), so a composer mounted again
@@ -416,10 +457,15 @@ export function setSessionDraftAttachments(sessionId: string, attachments: Draft
 	const empty = Object.values(attachments).every((lane) => lane.length === 0)
 	if (empty) {
 		draftAttachments.delete(sessionId)
+		sentSessionDraftAttachments.delete(sessionId)
 		return
 	}
 	const s = sessionState.sessions.find((x) => x.id === sessionId)
-	if (!s || s.workspace_id) return
+	if (!s) return
+	if (s.workspace_id) {
+		sentSessionDraftAttachments.set(sessionId, attachments)
+		return
+	}
 	draftAttachments.set(sessionId, attachments)
 	// Attaching is a touch, as typing is: a draft holding only an image would otherwise still
 	// read as a blank, be reused by the next hand-off with the image in it, or be dropped.
@@ -428,8 +474,10 @@ export function setSessionDraftAttachments(sessionId: string, attachments: Draft
 
 export function getSessionDraftAttachments(sessionId: string): DraftAttachments | undefined {
 	const s = sessionState.sessions.find((x) => x.id === sessionId)
-	if (!s || s.workspace_id) return undefined
-	return draftAttachments.get(sessionId)
+	if (!s) return undefined
+	return s.workspace_id
+		? sentSessionDraftAttachments.get(sessionId)
+		: draftAttachments.get(sessionId)
 }
 
 // A hand-off arrives within a navigation; anything older than this is the debris
@@ -439,17 +487,17 @@ const AUTO_SEND_TTL_MS = 5 * 60_000
 // Mark this session's draft prompt for sending on arrival. Written straight to
 // the record (not via setSessionDraftPrompt's debounce) because the navigation
 // that follows must not outrun it.
-export function setSessionAutoSend(sessionId: string, domElement?: AppDomSelectorElement): void {
+export function setSessionAutoSend(sessionId: string, pick?: PickContext): void {
 	const s = sessionState.sessions.find((x) => x.id === sessionId)
 	if (!s) return
 	s.autoSendDraftAt = Date.now()
-	s.autoSendDomElement = domElement
+	s.autoSendPick = pick
 	persistTouched(s)
 }
 
-// The element armed with the auto-send intent; read before takeSessionAutoSend clears both.
-export function getSessionAutoSendDomElement(sessionId: string): AppDomSelectorElement | undefined {
-	return sessionState.sessions.find((x) => x.id === sessionId)?.autoSendDomElement
+// The pick armed with the auto-send intent; read before takeSessionAutoSend clears both.
+export function getSessionAutoSendPick(sessionId: string): PickContext | undefined {
+	return sessionState.sessions.find((x) => x.id === sessionId)?.autoSendPick
 }
 
 function autoSendIsFresh(s: Session | undefined): boolean {
@@ -472,7 +520,7 @@ export function takeSessionAutoSend(sessionId: string): boolean {
 	if (!s?.autoSendDraftAt) return false
 	const fresh = autoSendIsFresh(s)
 	delete s.autoSendDraftAt
-	delete s.autoSendDomElement
+	delete s.autoSendPick
 	persistTouched(s)
 	return fresh
 }
@@ -584,7 +632,15 @@ export async function putSession(s: Session): Promise<void> {
 	try {
 		await putSessionRow(db, $state.snapshot(s))
 	} catch (e) {
-		console.error('Failed to persist session', e)
+		if (isQuotaError(e) && (await makeRoom())) {
+			// Snapshot again: a newer save of `s` may have landed while room was made, and the
+			// first snapshot would overwrite it.
+			await putSessionRow(db, $state.snapshot(s)).catch((err) =>
+				console.error('Failed to persist session', err)
+			)
+		} else {
+			console.error('Failed to persist session', e)
+		}
 	}
 }
 
@@ -835,7 +891,10 @@ function retentionPending(email: string): string[] {
 }
 
 function webLocks(): LockManager | undefined {
-	return typeof navigator === 'undefined' ? undefined : (navigator as { locks?: LockManager }).locks
+	// The Locks API throws in a sandboxed app's frame, which keeps no sessions anyway.
+	return typeof navigator === 'undefined' || isOpaqueOrigin()
+		? undefined
+		: (navigator as { locks?: LockManager }).locks
 }
 
 // Held, shared, by every tab from before it reads the user's sessions until it stops using
@@ -1117,7 +1176,8 @@ function followHomeDraft(): void {
 	const s = homeDraft.id ? sessionState.sessions.find((x) => x.id === homeDraft.id) : undefined
 	const ws = get(workspaceStore)
 	if (!s || !ws || s.workspace_id || sendUnderWay(s.id)) return
-	if (s.pending_workspace_id === ws && !s.pending_fork) return
+	// A fork staged from the header's workspace stays; picking another workspace drops it.
+	if (s.pending_workspace_id === ws) return
 	if (s.pending_workspace_id && workspaceRootId(ws, get(userWorkspaces)) !== sessionRootId(s)) {
 		return
 	}
@@ -1285,6 +1345,24 @@ export function setSessionPendingWorkspace(id: string, workspace_id: string) {
 	if (changed) persistTouched(s)
 }
 
+/** Stage `fork` for a session's first send, or drop the staged one (`undefined`). */
+export function setSessionPendingFork(id: string, fork: StagedFork | undefined) {
+	const s = sessionState.sessions.find((x) => x.id === id)
+	if (!s || s.workspace_id) return
+	s.pending_fork = fork && { ...fork }
+	if (fork) s.direct_in = undefined
+	persistTouched(s)
+}
+
+/** Opt a session into working directly in protected `workspace`, or out (`undefined`). */
+export function setSessionDirectIn(id: string, workspace: string | undefined) {
+	const s = sessionState.sessions.find((x) => x.id === id)
+	if (!s) return
+	s.direct_in = workspace
+	if (workspace) s.pending_fork = undefined
+	persistTouched(s)
+}
+
 // Keep a just-created session in memory until the user starts it (see `untilStarted`).
 export function holdSessionUntilStarted(id: string) {
 	const s = sessionState.sessions.find((x) => x.id === id)
@@ -1428,6 +1506,35 @@ export function setSessionWorkMode(id: string, mode: AIWorkMode): void {
 	persistTouched(s)
 }
 
+/** Not a touch: picking a model on Home's untouched draft must not keep it in the sidebar. */
+export function setSessionModel(
+	id: string,
+	model: ReasoningProviderModel,
+	replaced?: ReasoningProviderModel
+): void {
+	const s = sessionState.sessions.find((x) => x.id === id)
+	if (!s) return
+	s.model = { ...model }
+	s.replacedModel = replaced
+	if (!s.transient) void putSession(s)
+}
+
+export function dismissReplacedModel(id: string): void {
+	const s = sessionState.sessions.find((x) => x.id === id)
+	if (!s) return
+	delete s.replacedModel
+	void putSession(s)
+}
+
+/** A pick by the user, which is also the last pick: an untouched draft follows that one, so it
+ * drops a pick of its own. */
+export function pickSessionModel(id: string, model: ReasoningProviderModel): void {
+	for (const s of sessionState.sessions) {
+		if (s.id !== id && isDiscardableDraft(s)) delete s.model
+	}
+	setSessionModel(id, model)
+}
+
 /** Not a touch: picking a scope on Home's untouched draft must not keep it in the sidebar. */
 export function setSessionWorkingIn(
 	id: string,
@@ -1497,7 +1604,18 @@ export async function materializeFork(
 	fork: PendingFork,
 	onCreationStarted?: (creationId: string) => void
 ): Promise<string | undefined> {
-	if (get(userWorkspaces).some((w) => w.id === fork.id)) return fork.id
+	return (await materializeForkOutcome(fork, onCreationStarted))?.id
+}
+
+/**
+ * `materializeFork`, also telling whether this call created the fork. `created: false` is a
+ * fork that already existed under that id, whose drafts the clone never wrote.
+ */
+export async function materializeForkOutcome(
+	fork: PendingFork,
+	onCreationStarted?: (creationId: string) => void
+): Promise<{ id: string; created: boolean } | undefined> {
+	if (get(userWorkspaces).some((w) => w.id === fork.id)) return { id: fork.id, created: false }
 	try {
 		let resumed = false
 		if (fork.creation_id) {
@@ -1513,20 +1631,34 @@ export async function materializeFork(
 			)
 		}
 		if (!resumed) {
+			const base = fork.parent_workspace_id
+			const [datatables, ducklakes, storages, readRules, user] = await Promise.all([
+				WorkspaceService.listDataTables({ workspace: base }).catch(() => undefined),
+				WorkspaceService.listDucklakes({ workspace: base }).catch(() => undefined),
+				SettingService.getSecondaryStorageNames({ workspace: base, includeDefault: true }).catch(
+					() => undefined
+				),
+				readProtectionRulesForWorkspace(base),
+				getUserExt(base)
+			])
+			const rules = readRules ?? []
+			const requireIsolation =
+				isRuleActiveInRulesets(rules, 'RequireIsolatedForks') &&
+				!canUserBypassRuleKindInRulesets(rules, 'RequireIsolatedForks', user)
 			await createWorkspaceForkAndWait(
-				fork.parent_workspace_id,
-				{ id: fork.id, name: fork.name },
+				base,
+				stagedForkRequest(fork, { datatables, ducklakes, storages, requireIsolation }),
 				{ onCreationStarted }
 			)
 		}
 		usersWorkspaceStore.set(await WorkspaceService.listUserWorkspaces())
 		sendUserToast(`Created fork ${fork.name}`)
-		return fork.id
+		return { id: fork.id, created: true }
 	} catch (e: any) {
 		const msg = String(e?.body ?? e?.message ?? e)
 		if (msg.includes('is already being created') && (await forkJoinedWorkspaces(fork.id))) {
 			sendUserToast(`Created fork ${fork.name}`)
-			return fork.id
+			return { id: fork.id, created: false }
 		}
 		if (/workspace_pkey|duplicate key|already exists/i.test(msg)) {
 			// Self-heal: the create likely already succeeded. Refresh + adopt the
@@ -1536,7 +1668,8 @@ export async function materializeFork(
 			// it and propagate up through commitSessionWorkspace/beforeSend).
 			try {
 				usersWorkspaceStore.set(await WorkspaceService.listUserWorkspaces())
-				if (get(userWorkspaces).some((w) => w.id === fork.id)) return fork.id
+				if (get(userWorkspaces).some((w) => w.id === fork.id))
+					return { id: fork.id, created: false }
 			} catch (refreshErr) {
 				console.error('Failed to refresh workspaces during fork self-heal', refreshErr)
 			}
@@ -1577,6 +1710,30 @@ export async function moveSessionToWorkspace(id: string, newWorkspaceId: string)
 	await putSession(s)
 }
 
+/**
+ * Adopt the workspace another tab moved this session to. A tab acting on the session's
+ * previous workspace would otherwise keep writing drafts and running jobs there.
+ */
+export async function adoptStoredSessionWorkspace(id: string): Promise<boolean> {
+	const s = sessionState.sessions.find((x) => x.id === id)
+	if (!BROWSER || !s || s.transient) return false
+	const db = await sessionsDb.whenReady()
+	const stored = await db?.get('sessions', id).catch(() => undefined)
+	if (!stored?.workspace_id || stored.workspace_id === s.workspace_id) return false
+	// A fork created by that tab is missing from this tab's list, which would read the
+	// session's workspace as gone.
+	if (!get(userWorkspaces).some((w) => w.id === stored.workspace_id)) {
+		const listed = await WorkspaceService.listUserWorkspaces().catch(() => undefined)
+		if (listed) usersWorkspaceStore.set(listed)
+	}
+	s.workspace_id = stored.workspace_id
+	s.workspace_root_id = stored.workspace_root_id
+	s.moves = stored.moves
+	delete s.pending_workspace_id
+	delete s.pending_fork
+	return true
+}
+
 // Create a brand-new fork and re-assign a committed session to it. Used
 // by the unavailable-session banner's "Create new fork" path in the
 // move dropdown. On success the global workspace is switched to the
@@ -1611,6 +1768,24 @@ export function setSessionArchived(id: string, archived: boolean) {
 	persistTouched(s)
 }
 
+// Pinning and picking an icon arrange the list rather than use the session, so neither is a
+// touch: a touch would move the session's activity date and with it its date group.
+export function setSessionPinned(id: string, pinned: boolean) {
+	const s = sessionState.sessions.find((x) => x.id === id)
+	if (!s || !!s.pinned === pinned) return
+	if (pinned) s.pinned = true
+	else delete s.pinned
+	void putSession(s)
+}
+
+export function setSessionIcon(id: string, icon: string | undefined) {
+	const s = sessionState.sessions.find((x) => x.id === id)
+	if (!s || s.icon === icon) return
+	if (icon) s.icon = icon
+	else delete s.icon
+	void putSession(s)
+}
+
 // A counter rather than a flag: an inner teardown finishing must not reopen the
 // gate while an outer one is still running. Released in a finally, so a delete
 // that throws can't wedge it shut.
@@ -1638,6 +1813,8 @@ export function deleteSession(id: string) {
 	clearTimeout(draftPromptFlushHandles.get(id))
 	draftPromptFlushHandles.delete(id)
 	draftAttachments.delete(id)
+	sentSessionDraftText.delete(id)
+	sentSessionDraftAttachments.delete(id)
 	sessionState.sessions = sessionState.sessions.filter((x) => x.id !== id)
 	if (sessionState.currentSessionId === id) {
 		sessionState.currentSessionId = sessionState.sessions[0]?.id

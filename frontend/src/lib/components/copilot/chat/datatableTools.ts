@@ -17,8 +17,7 @@ import { callSessionTool, runOnServer } from './global/backendSessionTools'
  * endpoints used here (`list_datatable_tables`, `get_datatable_table_schema`)
  * and SQL execution (`datatable://<name>`) need no app context: the server
  * decides what the caller reaches, as the datatable role they name or its
- * default. This is the unrestricted counterpart to the app-mode datatable
- * tools in `app/core.ts`, which additionally filter by the app's whitelist.
+ * default.
  */
 
 // ============= Utility =============
@@ -207,7 +206,7 @@ export function formatChatJobCompletion(
 }
 
 /**
- * The unrestricted workspace datatable tools, for registration in global mode.
+ * The unrestricted workspace datatable tools.
  * Helper-free: each tool reads `workspace` directly from the tool call params.
  */
 export function getDatatableTools(): SessionTool<{}>[] {
@@ -216,6 +215,7 @@ export function getDatatableTools(): SessionTool<{}>[] {
 			requires: NONE,
 			def: getListDatatablesToolDef(),
 			planModeSafe: true,
+			lookup: true,
 			fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 				toolCallbacks.setToolStatus(toolId, { content: 'Listing datatables...' })
 				getListDatatablesSchema().parse(args ?? {})
@@ -245,6 +245,7 @@ export function getDatatableTools(): SessionTool<{}>[] {
 			requires: NONE,
 			def: getGetDatatableTableSchemaToolDef(),
 			planModeSafe: true,
+			lookup: true,
 			fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 				const parsedArgs = getGetDatatableTableSchemaSchema().parse(args)
 				toolCallbacks.setToolStatus(toolId, {

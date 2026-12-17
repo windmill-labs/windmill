@@ -3,18 +3,21 @@ use crate::ai::compaction::{
     Compactor,
 };
 use crate::ai::pause::{
-    answer_pause, load_checkpoint, park, question_timeout, question_tool, AgentCheckpoint, Answer,
-    ParkOutcome, PendingRequest, Resumed, QUESTION_ENABLED_NAME,
+    answer_pause, dropped_answer, dropped_messages, load_checkpoint, park, question_timeout,
+    question_tool, resume_without_approval, AgentCheckpoint, Answer, ParkOutcome, PendingRequest,
+    Resumed, QUESTION_ENABLED_NAME,
 };
 use crate::ai::tools::{
-    execute_tool_calls, ApprovalGate, ToolAbortHandles, ToolCallsOutcome, ToolExecutionContext,
+    execute_tool_calls, take_finished_background_jobs, ApprovalGate, BackgroundJob,
+    ToolAbortHandles, ToolCallsOutcome, ToolExecutionContext,
 };
 use crate::ai::utils::{
     add_message_to_conversation, any_tool_needs_previous_result, cleanup_mcp_clients,
-    filter_schema_by_input_transforms, find_unique_tool_name, get_flow_context,
-    get_flow_job_runnable_and_raw_flow, get_step_name_from_flow, load_mcp_tools,
-    parse_raw_script_schema, set_flow_status_module_last_action_success,
-    update_flow_status_module_with_actions, update_flow_status_module_with_actions_success,
+    fail_unfinished_action_successes, filter_schema_by_input_transforms, find_unique_tool_name,
+    get_flow_context, get_flow_job_runnable_and_raw_flow, get_step_name_from_flow, load_mcp_tools,
+    parse_raw_script_schema, reset_flow_status_module_action_successes,
+    set_flow_status_module_action_success_at, update_flow_status_module_with_actions,
+    update_flow_status_module_with_actions_success,
 };
 use crate::memory_common::MAX_MEMORY_SIZE_BYTES;
 use crate::memory_oss::{memory_storage_capacity_bytes, read_from_memory, write_to_memory};
@@ -37,7 +40,7 @@ use windmill_mcp::McpClient;
 use crate::ai::tools::McpClientStub as McpClient;
 use windmill_ai::{
     ai_providers::AIProvider,
-    decision::{decision_inputs, run_decision, AIDecisionArgs},
+    decision::{decision_inputs, decision_model, run_decision, AIDecisionArgs},
     image_handler::upload_image_to_s3,
     model_context::model_context_window,
     providers::{
@@ -54,7 +57,8 @@ use windmill_ai::{
     query_builder::{BuildRequestArgs, ParsedResponse, StreamEventSink},
     retry::{as_transient, into_final_error, response_error, send_error, Backoff, MAX_RETRIES},
     types::*,
-    utils::{pinned_ai_client_for, should_use_structured_output_tool},
+    usage::{usage_step, USAGE_EVAL_AGENT, USAGE_EVAL_JUDGE},
+    utils::{ai_client_for, should_use_structured_output_tool},
 };
 use windmill_common::{
     cache,
@@ -63,12 +67,14 @@ use windmill_common::{
     error::{self, Error},
     flow_conversations::{memory_key, MessageExtras, MessageType},
     flow_status::AgentAction,
-    flows::{AgentTool, FlowModule, FlowModuleValue, InputTransform, ToolValue},
+    flows::{
+        normalize_agent_ref, AgentTool, FlowModule, FlowModuleValue, InputTransform, ToolValue,
+    },
     get_latest_hash_for_path,
     jobs::JobKind,
     runnable_ref::RunnableRef,
-    scripts::get_full_hub_script_by_path,
-    utils::{StripPath, HTTP_CLIENT},
+    scripts::get_full_hub_script_by_id,
+    utils::HTTP_CLIENT,
     worker::{to_raw_value, Connection},
 };
 use windmill_queue::{append_logs, cancel_single_job, CanceledBy, MiniPulledJob};
@@ -172,7 +178,7 @@ async fn compact_if_needed(
     include_usage: bool,
     messages: &mut AgentHistory,
     trigger: CompactionTrigger,
-    final_usage: &mut Option<TokenUsage>,
+    spend: &mut AgentSpend,
 ) -> bool {
     let (Some(compactor), Some(timeout)) = (ctx.compactor, ctx.timeout) else {
         return false;
@@ -194,10 +200,7 @@ async fn compact_if_needed(
         )
         .await;
     if let Some(usage) = pass.usage {
-        match final_usage {
-            Some(existing) => existing.accumulate(&usage),
-            None => *final_usage = Some(usage),
-        }
+        spend.add(usage);
     }
     if pass.changed {
         append_logs(
@@ -428,7 +431,7 @@ fn note_unread_step_inputs(notes: &mut Vec<&'static str>, args: &AIAgentArgs) {
 /// an image prompt comes from the user message alone. An empty list is no conversation, except
 /// under a legacy `manual` memory, which ran on whatever list it held.
 fn has_prompt(
-    history: &HistorySource,
+    history: &HistorySource<'_>,
     has_user_message: bool,
     is_text_output: bool,
     legacy_list: bool,
@@ -453,29 +456,28 @@ fn find_module_by_id(
     Ok(found)
 }
 
+/// The tool's module, and the saved agent its parent agent step links to.
 async fn find_ai_agent_tool_module_in_parent_agent(
     modules: &Vec<FlowModule>,
     parent_agent_step_id: &str,
     tool_module_id: &str,
     client: &AuthedClient,
-) -> Result<Option<FlowModule>, Error> {
+) -> Result<(Option<FlowModule>, Option<String>), Error> {
     let Some(parent_agent_module) = find_module_by_id(modules, parent_agent_step_id)? else {
-        return Ok(None);
+        return Ok((None, None));
     };
 
     let FlowModuleValue::AIAgent { tools, agent, tool_inputs, .. } =
         parent_agent_module.get_value()?
     else {
-        return Ok(None);
+        return Ok((None, None));
     };
 
     // A linked parent carries no tools on the module (they live in the resource, resolved only in
     // the main execution branch). Resolve them from the resource here too, so a nested agent tool
     // of a saved+linked agent can still be located when it runs as its own job.
     let mut tools = if let Some(agent_ref) = agent.as_deref() {
-        let agent_path = agent_ref
-            .trim_start_matches("$res:")
-            .trim_start_matches("res://");
+        let agent_path = normalize_agent_ref(agent_ref);
         // Definitions only: resolving their defaults here would hit the same inaccessible resources.
         let resource_value = client.get_agent_value(agent_path).await.map_err(|e| {
             Error::internal_err(format!(
@@ -484,11 +486,7 @@ async fn find_ai_agent_tool_module_in_parent_agent(
         })?;
         match resource_value {
             serde_json::Value::Object(mut map) => match map.remove("tools") {
-                Some(t) => serde_json::from_value::<Vec<AgentTool>>(t).map_err(|e| {
-                    Error::internal_err(format!(
-                        "invalid tools in ai_agent resource {agent_path}: {e}"
-                    ))
-                })?,
+                Some(t) => resource_tools(t, agent_path)?,
                 None => Vec::new(),
             },
             _ => Vec::new(),
@@ -502,11 +500,11 @@ async fn find_ai_agent_tool_module_in_parent_agent(
 
     for tool in tools {
         if tool.id == tool_module_id {
-            return Ok(Option::<FlowModule>::from(&tool));
+            return Ok((Option::<FlowModule>::from(&tool), agent));
         }
     }
 
-    Ok(None)
+    Ok((None, agent))
 }
 
 /// Resolve the `description` sent to the model for an AI agent tool, in priority order:
@@ -706,10 +704,11 @@ pub async fn handle_ai_agent_job(
     // For nested AI agent tools, it's not set (to avoid triggering flow step
     // machinery on a parent that has no v2_job_status row), so we extract the
     // tool module ID from the runnable_path which has the form ".../tools/{id}".
+    let tool_of = job.runnable_path().rsplit_once("/tools/");
     let flow_step_id = job
         .flow_step_id
         .as_deref()
-        .or_else(|| job.runnable_path().rsplit_once("/tools/").map(|(_, id)| id))
+        .or_else(|| tool_of.map(|(_, id)| id))
         .ok_or_else(|| Error::internal_err("AI agent job has no flow step id".to_string()))?
         .to_string();
     let flow_step_id = &flow_step_id;
@@ -749,7 +748,8 @@ pub async fn handle_ai_agent_job(
 
     let flow_data = match flow_job.kind {
         JobKind::Flow | JobKind::FlowNode => {
-            cache::job::fetch_flow(db, &flow_job.kind, flow_job.runnable_id).await?
+            cache::job::fetch_flow(db, &job.workspace_id, &flow_job.kind, flow_job.runnable_id)
+                .await?
         }
         JobKind::FlowPreview => {
             cache::job::fetch_preview_flow(db, &flow_job_id, flow_job.raw_flow).await?
@@ -779,7 +779,7 @@ pub async fn handle_ai_agent_job(
             )
             .await?);
 
-    let module = if direct_parent_job_kind == JobKind::AIAgent {
+    let (module, parent_link) = if direct_parent_job_kind == JobKind::AIAgent {
         let parent_agent_step_id = direct_parent_job_flow_step_id.as_deref().ok_or_else(|| {
             Error::internal_err("Parent AI agent job has no flow_step_id".to_string())
         })?;
@@ -791,7 +791,7 @@ pub async fn handle_ai_agent_job(
         )
         .await?
     } else {
-        find_module_by_id(&value.modules, flow_step_id)?
+        (find_module_by_id(&value.modules, flow_step_id)?, None)
     };
 
     let Some(module) = module else {
@@ -803,6 +803,20 @@ pub async fn handle_ai_agent_job(
     let summary = module.summary.clone();
 
     let module_value = module.get_value()?;
+    let own_link = match &module_value {
+        FlowModuleValue::AIAgent { agent, .. } => agent.clone(),
+        _ => None,
+    };
+    // A nested tool's spend is filed under the step that called it.
+    let caller_path = match tool_of {
+        Some((caller, _)) if direct_parent_job_kind == JobKind::AIAgent => caller,
+        _ => job.runnable_path(),
+    };
+    let spend_line = SpendLine {
+        caller_path: caller_path.to_string(),
+        flow_job_id,
+        link: own_link.or(parent_link),
+    };
     if let FlowModuleValue::AIDecision { .. } = module_value {
         return handle_ai_decision(
             conn,
@@ -810,10 +824,12 @@ pub async fn handle_ai_agent_job(
             job,
             &local_args,
             direct_parent_job_kind == JobKind::AIAgent,
+            &spend_line,
             canceled_by,
             mem_peak,
             occupancy_metrics,
             worker_name,
+            client,
         )
         .await;
     }
@@ -839,9 +855,7 @@ pub async fn handle_ai_agent_job(
     // below.
     let (mut args, tools): (AIAgentArgs, Vec<AgentTool>) = if let Some(agent_ref) = agent.as_deref()
     {
-        let agent_path = agent_ref
-            .trim_start_matches("$res:")
-            .trim_start_matches("res://");
+        let agent_path = normalize_agent_ref(agent_ref);
         // Read raw and interpolate only the brain below. Interpolating the whole resource would also
         // resolve each tool's default `$res:`/`$var:`, which a host flow may be overriding and which
         // may be unreadable to whoever runs this flow — an unused tool could then fail the agent.
@@ -859,11 +873,7 @@ pub async fn handle_ai_agent_job(
             }
         };
         let mut tools = match config.remove("tools") {
-            Some(t) => serde_json::from_value::<Vec<AgentTool>>(t).map_err(|e| {
-                Error::internal_err(format!(
-                    "invalid tools in ai_agent resource {agent_path}: {e}"
-                ))
-            })?,
+            Some(t) => resource_tools(t, agent_path)?,
             None => Vec::new(),
         };
         overlay_tool_inputs(&mut tools, &tool_inputs);
@@ -881,6 +891,7 @@ pub async fn handle_ai_agent_job(
             job,
             conn,
             0,
+            &windmill_common::workspaces::InterpolationBudget::new(),
         )
         .await?;
         let mut brain = match brain {
@@ -978,6 +989,8 @@ pub async fn handle_ai_agent_job(
     // Explicit per-tool descriptions keyed by tool id. When set, these override the
     // description auto-derived from the underlying runnable when building tool definitions.
     let mut tool_descriptions: HashMap<String, String> = HashMap::new();
+    // A nested agent cannot park to wait for one, so its background tools run like any other.
+    let mut background_tools: HashMap<String, u32> = HashMap::new();
     #[allow(unused_mut)]
     let mut mcp_configs: Vec<crate::ai::utils::McpResourceConfig> = Vec::new();
     let mut has_websearch = false;
@@ -1008,6 +1021,16 @@ pub async fn handle_ai_agent_job(
                         resource_path: mcp_config.resource_path.clone(),
                         include_tools: Some(mcp_config.include_tools.clone()),
                         exclude_tools: Some(mcp_config.exclude_tools.clone()),
+                        // Read from the step's own args even for a linked agent, whose brain is
+                        // the agent's: the run passes the resource, the agent never holds it.
+                        passed: mcp_config.input.as_ref().map(|input| {
+                            (
+                                input.clone(),
+                                local_args
+                                    .get(input)
+                                    .and_then(|v| serde_json::from_str(v.get()).ok()),
+                            )
+                        }),
                     });
                 }
 
@@ -1026,6 +1049,16 @@ pub async fn handle_ai_agent_job(
                     .filter(|d| !d.is_empty())
                 {
                     tool_descriptions.insert(tool.id.clone(), description.to_string());
+                }
+                let background_after_secs = if tool.background {
+                    Some(0)
+                } else {
+                    tool.background_after_secs
+                };
+                if let Some(secs) = background_after_secs {
+                    if direct_parent_job_kind != JobKind::AIAgent {
+                        background_tools.insert(tool.id.clone(), secs);
+                    }
                 }
                 if let Some(flow_module) = Option::<FlowModule>::from(&tool) {
                     windmill_modules.push(flow_module);
@@ -1049,6 +1082,7 @@ pub async fn handle_ai_agent_job(
         let job = job;
         let user_description = tool_descriptions.get(&t.id).cloned();
         let requires_approval = approval_required.contains(&t.id);
+        let background_after_secs = background_tools.get(&t.id).copied();
         async move {
             let summary = flow_module_tool_name(t.summary.as_deref())?;
 
@@ -1079,13 +1113,9 @@ pub async fn handle_ai_agent_job(
                         }
                         None => {
                             let tool = RunnableRef::from_path(path, false)?;
-                            if tool.path().starts_with("hub/") {
-                                let hub_script = get_full_hub_script_by_path(
-                                    StripPath(tool.path().to_string()),
-                                    &HTTP_CLIENT,
-                                    None,
-                                )
-                                .await?;
+                            if let Some(hub_id) = tool.hub_id() {
+                                let hub_script =
+                                    get_full_hub_script_by_id(hub_id, &HTTP_CLIENT, None).await?;
                                 // Hub scripts carry their free-text description in `summary`.
                                 derived_description = hub_script
                                     .summary
@@ -1188,6 +1218,7 @@ pub async fn handle_ai_agent_job(
                 module: Some(t),
                 mcp_source: None,
                 question_timeout_secs: None,
+                background_after_secs,
             })
         }
     }))
@@ -1252,11 +1283,13 @@ pub async fn handle_ai_agent_job(
     /// Grace period for in-flight tool calls to complete after cancellation.
     const CANCEL_GRACE_PERIOD: std::time::Duration = std::time::Duration::from_secs(30);
 
+    let mut spend = AgentSpend::default();
     let outcome = {
         let agent_fut = run_agent(
             db,
             conn,
             job,
+            &flow_job_id,
             flow_status_job.as_ref(),
             Some(flow_step_id.as_str()),
             &args,
@@ -1272,11 +1305,14 @@ pub async fn handle_ai_agent_job(
             killpill_rx,
             has_stream,
             has_websearch,
-            omit_output_from_conversation,
+            // A nested agent answers its caller, whose tool message carries that answer into the
+            // chat; its own rows would also be tied to the calling agent's job, not the turn.
+            omit_output_from_conversation || direct_parent_job_kind == JobKind::AIAgent,
             preserve_step_tags,
             cancel_rx,
             tool_abort_handles.clone(),
             job_completed_tx,
+            &mut spend,
         );
 
         let mut occupancy_opt = Some(occupancy_metrics);
@@ -1298,6 +1334,21 @@ pub async fn handle_ai_agent_job(
         .await
     };
     // agent_fut and update_job are now dropped — borrows on mcp_clients and canceled_by released
+
+    // Every exit, a park included: each segment records only what it spent.
+    if let Some(usage) = spend.segment.take() {
+        let model = args.provider.get_model();
+        record_ai_spend(
+            db,
+            job,
+            &spend_line,
+            &args.provider,
+            model,
+            usage,
+            spend.requests,
+        )
+        .await;
+    }
 
     let format_cancel_info = |cb: &Option<CanceledBy>| {
         cb.as_ref()
@@ -1345,24 +1396,243 @@ pub async fn handle_ai_agent_job(
             handle.abort();
         }
         cleanup_orphaned_tool_jobs(db, &job.id, &job.workspace_id, canceled_by.clone()).await;
+        if let Some(parent_job) = flow_status_job.as_ref() {
+            if let Err(e) = fail_unfinished_action_successes(db, parent_job).await {
+                tracing::error!("Failed to close the background calls of {}: {e}", job.id);
+            }
+        }
     }
     cleanup_mcp_clients(mcp_clients).await;
     result
 }
 
-/// Park the agent on its pending approval, as the error `run_agent` returns.
+/// Say in the job's logs when storage capacity cut what memory keeps.
+async fn log_memory_fit(
+    conn: &Connection,
+    job: &MiniPulledJob,
+    memory_to_save: Option<&[OpenAIMessage]>,
+    held: usize,
+) {
+    if memory_to_save.is_some_and(|tail| tail.len() < held) {
+        append_logs(&job.id, &job.workspace_id,
+            "AI agent memory exceeds storage capacity; saving only the newest complete exchanges. Older memory was dropped; the answer and run action results are preserved.\n".to_string(), conn).await;
+    } else if memory_to_save.is_none() {
+        append_logs(&job.id, &job.workspace_id,
+            "AI agent memory has no complete user-starting conversation that fits storage capacity and memory was not saved. The answer is preserved; the next run will load the previous saved memory.\n".to_string(), conn).await;
+    }
+}
+
+/// Write `memory_to_save` to the step's managed memory, if it keeps one.
+async fn persist_memory(
+    db: &DB,
+    conn: &Connection,
+    job: &MiniPulledJob,
+    history: &HistorySource<'_>,
+    effective_flow_step_id: Option<&str>,
+    memory_to_save: &[OpenAIMessage],
+) {
+    if let HistorySource::Managed { memory_id, bound } = history {
+        if let Some(step_id) = effective_flow_step_id {
+            if !memory_to_save.is_empty() {
+                let messages_to_persist = prepare_auto_memory_messages_for_persistence(
+                    memory_to_save,
+                    bound.messages_to_keep(),
+                );
+
+                match write_to_memory(
+                    db,
+                    &job.workspace_id,
+                    *memory_id,
+                    step_id,
+                    &messages_to_persist,
+                    matches!(bound, MemoryBound::LastMessages(_)),
+                )
+                .await
+                {
+                    // The conversation outgrew what the database holds and was cut
+                    // from its oldest message. Only the worker's own log says so
+                    // otherwise, so from the flow's side the agent simply starts the
+                    // next run having forgotten how this one began.
+                    Ok(dropped) if dropped > 0 => {
+                        append_logs(
+                            &job.id,
+                            &job.workspace_id,
+                            format!(
+                                "Memory does not fit the {}KB the database holds, so its \
+                                 {dropped} oldest messages were dropped. Configure instance \
+                                 object storage to keep the whole conversation.\n",
+                                MAX_MEMORY_SIZE_BYTES / 1000
+                            ),
+                            conn,
+                        )
+                        .await;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::error!(
+                            "Failed to persist {} messages to memory for step {}: {}",
+                            messages_to_persist.len(),
+                            step_id,
+                            e
+                        );
+                        append_logs(&job.id, &job.workspace_id,
+                            "Agent memory could not be saved. The answer is preserved; the next run may load older memory.\n".to_string(), conn).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A stopped turn keeps what it reached instead of losing the whole exchange: every place it
+/// stops at has each tool call answered. No compaction runs here, since it would call the model
+/// while the cancel waits.
+async fn persist_memory_on_stop(
+    db: &DB,
+    conn: &Connection,
+    job: &MiniPulledJob,
+    history: &HistorySource<'_>,
+    effective_flow_step_id: Option<&str>,
+    output_type: &OutputType,
+    persist_capacity: Option<usize>,
+    handed_over: bool,
+    messages: &AgentHistory,
+) -> Error {
+    // A turn taken over leaves the memory to the run that took it.
+    if handed_over {
+        return Error::ExecutionErr("Job cancelled".to_string());
+    }
+    persist_memory_uncompacted(
+        db,
+        conn,
+        job,
+        history,
+        effective_flow_step_id,
+        output_type,
+        persist_capacity,
+        messages.context(),
+    )
+    .await;
+    Error::ExecutionErr("Job cancelled".to_string())
+}
+
+/// A parked turn saves its conversation, so that a new run of the same memory id taking it over
+/// reads it. An open request's calls read as dropped, which is what they become then. A turn that
+/// resumes instead saves again when it ends.
+async fn persist_memory_at_park(
+    db: &DB,
+    conn: &Connection,
+    job: &MiniPulledJob,
+    history: &HistorySource<'_>,
+    effective_flow_step_id: Option<&str>,
+    output_type: &OutputType,
+    persist_capacity: Option<usize>,
+    checkpoint: &AgentCheckpoint,
+    messages: &AgentHistory,
+) {
+    let mut context = messages.context().to_vec();
+    if let Some(pending) = &checkpoint.pending {
+        context.extend(dropped_messages(pending, &checkpoint.actions));
+    }
+    persist_memory_uncompacted(
+        db,
+        conn,
+        job,
+        history,
+        effective_flow_step_id,
+        output_type,
+        persist_capacity,
+        &context,
+    )
+    .await;
+}
+
+async fn persist_memory_uncompacted(
+    db: &DB,
+    conn: &Connection,
+    job: &MiniPulledJob,
+    history: &HistorySource<'_>,
+    effective_flow_step_id: Option<&str>,
+    output_type: &OutputType,
+    persist_capacity: Option<usize>,
+    context: &[OpenAIMessage],
+) {
+    if matches!(output_type, OutputType::Text) {
+        let memory_to_save = match persist_capacity {
+            Some(limit) => memory_within_capacity(context, limit),
+            None => Some(context),
+        };
+        log_memory_fit(conn, job, memory_to_save, context.len()).await;
+        if let Some(memory_to_save) = memory_to_save {
+            persist_memory(
+                db,
+                conn,
+                job,
+                history,
+                effective_flow_step_id,
+                memory_to_save,
+            )
+            .await;
+        }
+    }
+}
+
+/// The background jobs of a parked turn this run took over, for this step's agent to wait on.
+async fn adopt_handed_jobs(
+    db: &DB,
+    job: &MiniPulledJob,
+    memory_id: Uuid,
+    step_id: &str,
+) -> error::Result<Vec<BackgroundJob>> {
+    let jobs = sqlx::query_scalar!(
+        r#"UPDATE ai_memory_turn t SET handed_jobs = t.handed_jobs - $4::text
+         FROM (SELECT handed_jobs -> $4::text AS jobs FROM ai_memory_turn
+               WHERE workspace_id = $1 AND memory_id = $2 AND job_id = $3) old
+         WHERE t.workspace_id = $1 AND t.memory_id = $2 AND t.job_id = $3
+           AND t.handed_jobs ? $4::text
+         RETURNING old.jobs AS "jobs: sqlx::types::Json<Vec<BackgroundJob>>""#,
+        &job.workspace_id,
+        memory_id,
+        get_root_job_id(job),
+        step_id
+    )
+    .fetch_optional(db)
+    .await?
+    .flatten();
+    let mut jobs = jobs.map(|j| j.0).unwrap_or_default();
+    for adopted in &mut jobs {
+        adopted.adopted = true;
+    }
+    // Under this agent, as the jobs it starts are: its cancel and its cleanup walk its children.
+    let ids: Vec<Uuid> = jobs.iter().map(|j| j.job_id).collect();
+    if !ids.is_empty() {
+        sqlx::query!(
+            "UPDATE v2_job SET parent_job = $2, root_job = $3, flow_innermost_root_job = $4
+             WHERE id = ANY($1) AND workspace_id = $5",
+            &ids,
+            job.id,
+            get_root_job_id(job),
+            job.flow_innermost_root_job.unwrap_or(job.id),
+            &job.workspace_id
+        )
+        .execute(db)
+        .await?;
+    }
+    Ok(jobs)
+}
+
+/// Park the agent, as the error `run_agent` returns. `None` when a background job finished
+/// before the park was written, so the agent goes on instead; never for a park on an approval.
 async fn park_agent(
     db: &DB,
     conn: &Connection,
     job: &MiniPulledJob,
     checkpoint: &AgentCheckpoint,
     cancel_rx: &tokio::sync::watch::Receiver<bool>,
-) -> Error {
-    match park(db, conn, job, checkpoint).await {
-        Ok(ParkOutcome::Parked) => Error::WacSuspended(format!(
-            "AI agent {} parked on {}",
-            job.id, checkpoint.pending.call_id
-        )),
+) -> Option<Error> {
+    Some(match park(db, conn, job, checkpoint).await {
+        Ok(ParkOutcome::JobFinished) => return None,
+        Ok(ParkOutcome::Parked) => Error::WacSuspended(format!("AI agent {} parked", job.id)),
         Ok(ParkOutcome::Cancelled) => {
             // The cancel is on the queue row but not yet seen by the poller, which is what
             // completes the job as cancelled rather than failed. Wait for it to notice.
@@ -1375,6 +1645,105 @@ async fn park_agent(
             Error::ExecutionErr("Job cancelled".to_string())
         }
         Err(e) => e,
+    })
+}
+
+/// A park on an approval is never stood down by a background job.
+fn approval_park(parked: Option<Error>) -> Error {
+    parked.unwrap_or_else(|| Error::internal_err("AI agent approval park was skipped".to_string()))
+}
+
+/// An agent run's token spend, owned by the caller of `run_agent` so it survives a run that
+/// fails, parks or is dropped on cancel or timeout. `usage` is the running total the result
+/// and checkpoints carry; `segment` is this segment's share, the part not yet recorded.
+#[derive(Default)]
+pub(crate) struct AgentSpend {
+    usage: Option<TokenUsage>,
+    segment: Option<TokenUsage>,
+    requests: i64,
+}
+
+impl AgentSpend {
+    fn add(&mut self, usage: TokenUsage) {
+        self.requests += 1;
+        for total in [&mut self.usage, &mut self.segment] {
+            total
+                .get_or_insert_with(TokenUsage::default)
+                .accumulate(&usage);
+        }
+    }
+}
+
+/// The line of the AI usage a step's spend is filed under. Its step is resolved only when there
+/// is spend to record, since that takes a walk up the job's parents.
+struct SpendLine {
+    caller_path: String,
+    flow_job_id: Uuid,
+    /// The saved agent the step links to, or its calling agent's for a nested tool.
+    link: Option<String>,
+}
+
+/// The saved agent a step's spend is filed under: its link, else the agent whose own run,
+/// conversation turn or evaluation the step is, named by the flow's path.
+fn saved_agent_of(link: Option<&str>, step: &str) -> String {
+    if let Some(link) = link {
+        return normalize_agent_ref(link).to_string();
+    }
+    match step.rsplit_once('/') {
+        Some((flow, windmill_common::flows::AGENT_STEP_ID)) => {
+            flow.trim_end_matches(".chat").to_string()
+        }
+        Some((flow, id)) if id == USAGE_EVAL_AGENT || id.starts_with(USAGE_EVAL_JUDGE) => {
+            flow.to_string()
+        }
+        _ => String::new(),
+    }
+}
+
+/// Adds tokens to the workspace's AI usage, attributed to the user the job runs as. Only a step
+/// on the workspace models counts: a step's own resource is a key and a model the AI settings
+/// neither manage nor price, so its spend does not belong in their usage.
+async fn record_ai_spend(
+    db: &DB,
+    job: &MiniPulledJob,
+    line: &SpendLine,
+    provider: &ProviderWithResource,
+    model: &str,
+    usage: TokenUsage,
+    requests: i64,
+) {
+    if !provider.resource.ai_settings {
+        return;
+    }
+    let totals = usage.billed(requests);
+    if totals.input + totals.cache_read + totals.cache_write + totals.output == 0 {
+        return;
+    }
+    let Some(kind) = serde_json::to_value(&provider.kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+    else {
+        return;
+    };
+    let step = usage_step(db, &line.caller_path, line.flow_job_id).await;
+    let key = windmill_ai::usage::UsageKey {
+        provider: kind,
+        model: model.to_string(),
+        session_id: String::new(),
+        agent: saved_agent_of(line.link.as_deref(), &step),
+        step,
+    };
+    let rows = HashMap::from([(key, totals)]);
+    if let Err(e) = windmill_ai::usage::record_token_usage(
+        db,
+        &job.workspace_id,
+        &job.permissioned_as_email,
+        "agent",
+        rows,
+    )
+    .await
+    {
+        tracing::error!("Failed to record the AI usage of {}: {e}", job.id);
     }
 }
 
@@ -1404,6 +1773,8 @@ pub async fn run_agent(
 
     // agent job and flow data
     job: &MiniPulledJob,
+    // the flow the agent is a step of, past the calling agent for a nested agent tool
+    flow_job_id: &Uuid,
     parent_job: Option<&Uuid>,
     flow_step_id_override: Option<&str>,
     args: &AIAgentArgs,
@@ -1430,6 +1801,7 @@ pub async fn run_agent(
     // abort handles for spawned tool tasks
     tool_abort_handles: ToolAbortHandles,
     job_completed_tx: crate::JobCompletedSender,
+    spend: &mut AgentSpend,
 ) -> error::Result<Box<RawValue>> {
     let output_type = args.output_type.as_ref().unwrap_or(&OutputType::Text);
     if args.provider.kind.is_decision_provider() {
@@ -1438,14 +1810,14 @@ pub async fn run_agent(
             args.provider.kind
         )));
     }
-    let credentials = args.provider.to_provider_credentials(db).await?;
+    let credentials = args.provider.to_provider_credentials(db, client).await?;
     let base_url = &credentials.base_url;
     let api_key = credentials.api_key.as_deref().unwrap_or("");
 
     // Create the query builder for the provider
     let mut query_builder = create_query_builder(&credentials, args.provider.get_model());
     if query_builder.supports_chat_completions_fallback(base_url)
-        && is_chat_completions_only(base_url, args.provider.get_model())
+        && is_chat_completions_only(&credentials.provider, base_url, args.provider.get_model())
     {
         query_builder = create_chat_completions_query_builder(&credentials);
     }
@@ -1482,35 +1854,54 @@ pub async fn run_agent(
     ));
 
     // Fetch flow context for input transforms context, chat and memory
-    let mut flow_context = get_flow_context(db, job).await;
-    // Set when the job parked on an approval or a question and has been pulled again. Read
+    let mut flow_context = get_flow_context(db, job, flow_job_id).await;
+    // Set when the job parked on a request or on background jobs and has been pulled again. Read
     // whatever the roster says now: a linked agent can lose a tool while one of its runs is parked.
     let resumed = match load_checkpoint(db, &job.id).await? {
+        Some(mut checkpoint) if checkpoint.handed_over => {
+            resume_without_approval(db, &job.id, &mut checkpoint.consumed_resume_rows).await?;
+            // Nothing is left to ask the model: the new run carries the conversation on.
+            checkpoint.background.clear();
+            checkpoint.answered = true;
+            let answer = checkpoint.pending.clone().map(|pending| {
+                let answer = dropped_answer(&pending, &checkpoint.actions);
+                (pending, answer, false)
+            });
+            Some((checkpoint, answer))
+        }
         Some(mut checkpoint) => {
-            let answer = answer_pause(
-                db,
-                &job.id,
-                &checkpoint.pending,
-                &checkpoint.actions,
-                &mut checkpoint.consumed_resume_rows,
-            )
-            .await?;
-            match answer {
-                Resumed::StillPending => {
-                    return Err(park_agent(db, conn, job, &checkpoint, &cancel_rx).await)
+            let answer = match checkpoint.pending.clone() {
+                Some(pending) => {
+                    let answer = answer_pause(
+                        db,
+                        &job.id,
+                        &pending,
+                        &checkpoint.actions,
+                        &mut checkpoint.consumed_resume_rows,
+                    )
+                    .await?;
+                    match answer {
+                        Resumed::StillPending => {
+                            let parked = park_agent(db, conn, job, &checkpoint, &cancel_rx).await;
+                            return Err(approval_park(parked));
+                        }
+                        Resumed::Answered(message, success) => Some((pending, message, success)),
+                    }
                 }
-                Resumed::Answered(message, success) => Some((checkpoint, message, success)),
-            }
+                None => {
+                    resume_without_approval(db, &job.id, &mut checkpoint.consumed_resume_rows)
+                        .await?;
+                    None
+                }
+            };
+            Some((checkpoint, answer))
         }
         None => None,
     };
 
     // The run's memory id is also the chat conversation id, which a step's own memory id never
     // replaces.
-    let conversation_id = flow_context
-        .flow_status
-        .as_ref()
-        .and_then(|fs| fs.memory_id);
+    let conversation_id = flow_context.run_status.as_ref().and_then(|fs| fs.memory_id);
     let (history, history_notes) = resolve_history_source(
         args,
         conversation_id,
@@ -1588,11 +1979,20 @@ pub async fn run_agent(
     // Extract previous step result only if any tool needs it
     let previous_result = {
         if any_tool_needs_previous_result(&tools) {
-            if let Some(ref flow_status) = flow_context.flow_status {
-                get_previous_job_result(db, &job.workspace_id, flow_status)
-                    .await
-                    .ok()
-                    .flatten()
+            if let Some(ref flow_status) = flow_context.step_flow_status {
+                // As for a regular step, the first step of a flow (a subflow, a loop iteration)
+                // gets that flow's args: no step precedes it.
+                if flow_status.step == 0 {
+                    flow_context
+                        .flow_inputs
+                        .as_ref()
+                        .and_then(|args| serde_json::value::to_raw_value(args).ok())
+                } else {
+                    get_previous_job_result(db, &job.workspace_id, flow_status)
+                        .await
+                        .ok()
+                        .flatten()
+                }
             } else {
                 None
             }
@@ -1603,13 +2003,18 @@ pub async fn run_agent(
 
     // Build IdContext for results.stepId syntax
     let id_context = {
-        if let Some(ref flow_status) = flow_context.flow_status {
+        if let Some(ref flow_status) = flow_context.step_flow_status {
             // Get the step ID from the AI agent's flow step
             let previous_id = effective_flow_step_id
                 .map(str::to_string)
                 .unwrap_or_else(|| "unknown".to_string());
 
-            Some(get_transform_context(job, &previous_id, flow_status))
+            let mut id_context = get_transform_context(job, &previous_id, flow_status);
+            // The agent's own root names the calling agent for a nested agent.
+            if let Some(root) = flow_context.root_job_id {
+                id_context.root_flow_job = root;
+            }
+            Some(id_context)
         } else {
             None
         }
@@ -1667,21 +2072,34 @@ pub async fn run_agent(
     let mut first_iteration = 0;
     let mut consumed_resume_rows = vec![];
     let mut resumed_answer = None;
-    let (mut messages, mut actions, mut content, mut final_usage) = match resumed {
-        Some((checkpoint, message, success)) => {
+    let mut background = vec![];
+    let mut answered = false;
+    let mut keep_structured_answer = false;
+    let was_resumed = resumed.is_some();
+    let handed_over = resumed.as_ref().is_some_and(|(c, _)| c.handed_over);
+    if let (None, Some(memory_id), Some(step_id)) =
+        (resumed.as_ref(), conversation_id, effective_flow_step_id)
+    {
+        background = adopt_handed_jobs(db, job, memory_id, step_id).await?;
+    }
+    let (mut messages, mut actions, mut content) = match resumed {
+        Some((checkpoint, answer)) => {
             final_events_str = checkpoint.events;
             final_reasoning = checkpoint.reasoning;
             first_iteration = checkpoint.next_iteration;
             consumed_resume_rows = checkpoint.consumed_resume_rows;
-            resumed_answer = Some((checkpoint.pending, message, success));
+            background = checkpoint.background;
+            answered = checkpoint.answered;
+            keep_structured_answer = checkpoint.structured_answer;
+            resumed_answer = answer;
+            spend.usage = checkpoint.usage;
             (
                 AgentHistory::from_checkpoint(checkpoint.history),
                 checkpoint.actions,
                 checkpoint.content,
-                checkpoint.usage,
             )
         }
-        None => (AgentHistory::new(messages), vec![], None, None),
+        None => (AgentHistory::new(messages), vec![], None),
     };
 
     // Check if this provider supports tools with the current output type
@@ -1719,7 +2137,7 @@ pub async fn run_agent(
                 function: ToolDefFunction {
                     name: unique_tool_name,
                     description: Some(
-                        "This tool MUST be used last to return a structured JSON object as the final output."
+                        "Return the final answer. Always finish by calling this tool exactly once with the answer as its input, instead of replying in plain text."
                             .to_string(),
                     ),
                     parameters: to_raw_value(&schema),
@@ -1738,20 +2156,25 @@ pub async fn run_agent(
     *has_stream = user_wants_streaming && is_text_output;
 
     // Always create a StreamEventProcessor for text output (use silent mode if user doesn't want streaming)
-    let mut stream_event_processor = if is_text_output {
-        if user_wants_streaming {
-            // Each streamed event is one line of the accumulated string.
-            let streamed = final_events_str.lines().count() as i32;
-            Some(StreamEventProcessor::new(conn, job, streamed))
+    // Each streamed event is one line of the accumulated string, so a segment streams on from
+    // where the last one stopped.
+    let new_stream_event_processor = |events: &str| {
+        if !is_text_output {
+            None
+        } else if user_wants_streaming {
+            Some(StreamEventProcessor::new(
+                conn,
+                job,
+                events.lines().count() as i32,
+            ))
         } else {
             Some(StreamEventProcessor::new_silent())
         }
-    } else {
-        None
     };
+    let mut stream_event_processor = new_stream_event_processor(&final_events_str);
 
     let chat_enabled = flow_context
-        .flow_status
+        .run_status
         .as_ref()
         .and_then(|fs| fs.chat_input_enabled)
         .unwrap_or(false);
@@ -1809,15 +2232,18 @@ pub async fn run_agent(
     let mut anthropic_federated_token: Option<
         windmill_ai::providers::anthropic::FederatedAccessToken,
     > = None;
+    let mut vertex_access_token: Option<windmill_ai::vertex_workload_identity::GcpAccessToken> =
+        None;
 
+    if let (true, Some(parent_job)) = (was_resumed, parent_job) {
+        // Rewritten whole rather than appended: a job restarted after its worker died resumes
+        // from the same checkpoint and must not record anything twice.
+        update_flow_status_module_with_actions(db, parent_job, &actions).await?;
+        let answer = resumed_answer.as_ref().map(|(_, _, success)| *success);
+        let keep = actions.len() - usize::from(answer.is_some());
+        reset_flow_status_module_action_successes(db, parent_job, keep, answer).await?;
+    }
     if let Some((pending, answer, success)) = resumed_answer {
-        if let Some(parent_job) = parent_job {
-            // Rewritten whole rather than appended: a job restarted after its worker died
-            // resumes from the same checkpoint and must not record the answer twice.
-            update_flow_status_module_with_actions(db, parent_job, &actions).await?;
-            set_flow_status_module_last_action_success(db, parent_job, actions.len(), success)
-                .await?;
-        }
         match (pending.request, answer) {
             (PendingRequest::Question { function_name }, Answer::Question(message)) => {
                 if let (Some(processor), Some(OpenAIContent::Text(result))) =
@@ -1854,7 +2280,9 @@ pub async fn run_agent(
                     killpill_rx,
                     stream_event_processor: stream_event_processor.as_ref(),
                     flow_context: &mut flow_context,
-                    omit_output_from_conversation,
+                    // Dropped for a turn that took over: in its chat, the row would land after
+                    // that turn's message. The run's own trace keeps the refusal.
+                    omit_output_from_conversation: omit_output_from_conversation || handed_over,
                     preserve_step_tags,
                     reasoning: None,
                     previous_result: &previous_result,
@@ -1874,6 +2302,7 @@ pub async fn run_agent(
                 )
                 .await?;
                 messages.extend(outcome.messages);
+                background.extend(outcome.started);
             }
             (PendingRequest::Question { .. }, _) => {
                 return Err(Error::internal_err(
@@ -1884,14 +2313,133 @@ pub async fn run_agent(
     }
 
     // Main agent loop
-    for i in first_iteration..max_iterations {
+    // Advanced by each model call that answers the run's own work; the call that follows a
+    // background result reuses the iteration of the answer it revisits.
+    let mut i = first_iteration;
+    while i < max_iterations {
         // Check if parent was canceled — stop iterating but let current tool calls finish
-        if *cancel_rx.borrow() {
-            return Err(Error::ExecutionErr("Job cancelled".to_string()));
+        let cancelled = *cancel_rx.borrow();
+        if cancelled {
+            return Err(persist_memory_on_stop(
+                db,
+                conn,
+                job,
+                &history,
+                effective_flow_step_id,
+                output_type,
+                persist_capacity,
+                handed_over,
+                &messages,
+            )
+            .await);
         }
 
-        if used_structured_output_tool {
-            break;
+        if !background.is_empty() {
+            let finished =
+                take_finished_background_jobs(db, &job.workspace_id, &mut background).await?;
+            if !finished.is_empty() {
+                answered = false;
+                // The model is asked again, but its structured answer stands unless it gives
+                // another one.
+                keep_structured_answer |= used_structured_output_tool;
+                used_structured_output_tool = false;
+            }
+            for finished in finished {
+                messages.push(finished.message());
+                if let (false, Some(parent_job)) = (finished.job.adopted, parent_job) {
+                    set_flow_status_module_action_success_at(
+                        db,
+                        parent_job,
+                        finished.job.action_index,
+                        Some(finished.success),
+                    )
+                    .await?;
+                }
+                if let Some(processor) = stream_event_processor.as_ref() {
+                    let event = StreamingEvent::ToolResult {
+                        call_id: finished.job.call_id.clone(),
+                        function_name: finished.job.function_name.clone(),
+                        result: finished.content.clone(),
+                        success: finished.success,
+                    };
+                    processor.send(event, &mut final_events_str).await?;
+                }
+                if let (true, Some(conversation_id)) =
+                    (persist_output_to_conversation, conversation_id)
+                {
+                    let (row, extras) = finished.chat_row();
+                    if let Err(e) = add_message_to_conversation(
+                        db,
+                        &conversation_id,
+                        Some(finished.job.job_id),
+                        get_root_job_id(job),
+                        &row,
+                        MessageType::Tool,
+                        &step_name,
+                        finished.success,
+                        Some(&extras),
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            "Failed to add tool message to conversation {conversation_id}: {e}"
+                        );
+                    }
+                }
+            }
+        }
+
+        if answered || used_structured_output_tool {
+            if background.is_empty() {
+                break;
+            }
+            // The model has answered but background jobs still run: wait for one, without a
+            // worker. This iteration runs again, starting with what finished.
+            let mut checkpoint = AgentCheckpoint {
+                history: messages.checkpoint(),
+                actions: actions.clone(),
+                content: content.clone(),
+                usage: spend.usage.clone(),
+                events: final_events_str.clone(),
+                reasoning: final_reasoning.clone(),
+                next_iteration: i,
+                pending: None,
+                background: background.clone(),
+                answered: true,
+                structured_answer: keep_structured_answer || used_structured_output_tool,
+                consumed_resume_rows: consumed_resume_rows.clone(),
+                handed_over: false,
+            };
+            persist_memory_at_park(
+                db,
+                conn,
+                job,
+                &history,
+                effective_flow_step_id,
+                output_type,
+                persist_capacity,
+                &checkpoint,
+                &messages,
+            )
+            .await;
+            // Told once the memory is saved, which can take a while: a client sends its next
+            // message over the turn on it, and the claim refuses one until the park is written.
+            if let Some(processor) = stream_event_processor.as_ref() {
+                processor
+                    .send(StreamingEvent::BackgroundWait, &mut final_events_str)
+                    .await?;
+            }
+            if let Some(handle) = stream_event_processor.take().and_then(|p| p.to_handle()) {
+                let _ = handle.await;
+            }
+            checkpoint.events = final_events_str.clone();
+            match park_agent(db, conn, job, &checkpoint, &cancel_rx).await {
+                Some(parked) => return Err(parked),
+                None => {
+                    stream_event_processor = new_stream_event_processor(&final_events_str);
+                    continue;
+                }
+            }
         }
 
         compact_if_needed(
@@ -1908,7 +2456,7 @@ pub async fn run_agent(
             include_usage,
             &mut messages,
             CompactionTrigger::Threshold,
-            &mut final_usage,
+            spend,
         )
         .await;
 
@@ -2004,6 +2552,22 @@ pub async fn run_agent(
                         ),
                     };
 
+                    // The exchanged token stands in for the resource's api key, which
+                    // `retain_effective_credentials` checks before keeping a credential header.
+                    let vertex_credentials =
+                        windmill_ai::vertex_workload_identity::refresh_vertex_access_token(
+                            &credentials,
+                            &mut vertex_access_token,
+                            client,
+                        )
+                        .await?
+                        .map(|token| windmill_ai::credentials::ProviderCredentials {
+                            api_key: Some(token.to_string()),
+                            ..credentials.clone()
+                        });
+                    let credentials = vertex_credentials.as_ref().unwrap_or(&credentials);
+                    let api_key = credentials.api_key.as_deref().unwrap_or(api_key);
+
                     // A worker cannot run the client credentials exchange, so an OAuth resource
                     // has no token here: the request would carry an empty credential and come
                     // back 401.
@@ -2035,15 +2599,12 @@ pub async fn run_agent(
 
                     let trailing_headers = common_outbound_headers(&credentials).collect::<Vec<_>>();
 
-                    // `endpoint` derives from the user-controlled provider base_url, so pin
-                    // DNS to the SSRF-validated address: the connect must not rebind to an
-                    // internal IP between the check and the request (TOCTOU).
-                    let pinned_ai_client = pinned_ai_client_for(base_url).await?;
+                    let ai_client = ai_client_for(credentials).await?;
 
                     // Helper to build HTTP request with headers
                     let build_http_request =
                         |endpoint: &str, auth_headers: &[(&'static str, String)], body: String| {
-                            let mut req = pinned_ai_client
+                            let mut req = ai_client
                                 .post(endpoint)
                                 .timeout(timeout)
                                 .header("Content-Type", "application/json");
@@ -2098,25 +2659,23 @@ pub async fn run_agent(
                         match resp.error_for_status_ref() {
                             Ok(_) => {
                                 if rerouted_by_a_route_rejection {
-                                    remember_chat_completions_only(base_url, args.provider.get_model());
+                                    remember_chat_completions_only(
+                                        &credentials.provider,
+                                        base_url,
+                                        args.provider.get_model(),
+                                    );
                                 }
                                 break resp;
                             }
                             Err(e) => {
                                 let status = resp.status();
                                 let headers = resp.headers().clone();
-                                let text = resp
-                                    .text()
-                                    .await
-                                    .unwrap_or_else(|_| "<failed to read body>".to_string());
+                                let text = windmill_ai::retry::read_error_body(resp).await;
 
-                                // Common error patterns: 400 Bad Request with mentions of stream_options or include_usage
                                 let rejects_usage_tracking = include_usage
                                     && query_builder.supports_retry_without_usage()
                                     && status.as_u16() == 400
-                                    && (text.contains("stream_options")
-                                        || text.contains("include_usage")
-                                        || text.contains("Additional properties are not allowed"));
+                                    && windmill_ai::usage::rejects_stream_usage(&text);
 
                                 // An OpenAI-compatible gateway that validates the body strictly
                                 // names the offending field, whether it calls it an unrecognized
@@ -2223,7 +2782,7 @@ pub async fn run_agent(
                         include_usage,
                         &mut messages,
                         CompactionTrigger::ContextRejected,
-                        &mut final_usage,
+                        spend,
                     )
                     .await;
                     if !changed {
@@ -2268,11 +2827,23 @@ pub async fn run_agent(
                     )
                     .await;
                     let mut cancelled = cancel_rx.clone();
-                    tokio::select! {
-                        _ = tokio::time::sleep(delay) => {}
-                        Ok(_) = cancelled.wait_for(|cancelled| *cancelled) => {
-                            return Err(Error::ExecutionErr("Job cancelled".to_string()));
-                        }
+                    let stopped = tokio::select! {
+                        _ = tokio::time::sleep(delay) => false,
+                        Ok(_) = cancelled.wait_for(|cancelled| *cancelled) => true,
+                    };
+                    if stopped {
+                        return Err(persist_memory_on_stop(
+                            db,
+                            conn,
+                            job,
+                            &history,
+                            effective_flow_step_id,
+                            output_type,
+                            persist_capacity,
+                            handed_over,
+                            &messages,
+                        )
+                        .await);
                     }
                 }
             }
@@ -2295,10 +2866,7 @@ pub async fn run_agent(
 
                 // Accumulate usage from this iteration
                 if let Some(u) = usage {
-                    match &mut final_usage {
-                        Some(existing) => existing.accumulate(&u),
-                        None => final_usage = Some(u),
-                    }
+                    spend.add(u);
                 }
                 if let Some(events_str) = events_str {
                     final_events_str.push_str(&events_str);
@@ -2376,7 +2944,9 @@ pub async fn run_agent(
                             .await?;
                     }
 
-                    content = Some(OpenAIContent::Text(response_content.clone()));
+                    if !keep_structured_answer {
+                        content = Some(OpenAIContent::Text(response_content.clone()));
+                    }
 
                     // Add assistant message to conversation if chat_input_enabled
                     if persist_output_to_conversation && !response_content.is_empty() {
@@ -2410,7 +2980,8 @@ pub async fn run_agent(
                 }
 
                 if tool_calls.is_empty() {
-                    break;
+                    answered = true;
+                    continue;
                 } else if i == max_iterations - 1 {
                     #[derive(serde::Serialize)]
                     struct MaxIterError<'a> {
@@ -2495,6 +3066,7 @@ pub async fn run_agent(
                     final_content: tool_content,
                     used_structured_output_tool: tool_used_structured_output,
                     pause,
+                    started,
                 } = execute_tool_calls(
                     tool_execution_ctx,
                     &tool_calls,
@@ -2548,6 +3120,12 @@ pub async fn run_agent(
                     content = Some(tc);
                 }
                 used_structured_output_tool = tool_used_structured_output;
+                background.extend(started);
+                if used_structured_output_tool {
+                    // An answer, like a text one: it keeps its iteration for the call that
+                    // revisits it once a background result arrives.
+                    continue;
+                }
 
                 if let Some(mut pending) = pause {
                     actions.extend(pending.action.take());
@@ -2561,14 +3139,31 @@ pub async fn run_agent(
                         history: messages.checkpoint(),
                         actions: actions.clone(),
                         content: content.clone(),
-                        usage: final_usage.clone(),
+                        usage: spend.usage.clone(),
                         events: final_events_str,
                         reasoning: final_reasoning,
                         next_iteration: i + 1,
-                        pending,
+                        pending: Some(pending),
+                        background,
+                        answered: false,
+                        structured_answer: keep_structured_answer,
                         consumed_resume_rows,
+                        handed_over: false,
                     };
-                    let parked = park_agent(db, conn, job, &checkpoint, &cancel_rx).await;
+                    persist_memory_at_park(
+                        db,
+                        conn,
+                        job,
+                        &history,
+                        effective_flow_step_id,
+                        output_type,
+                        persist_capacity,
+                        &checkpoint,
+                        &messages,
+                    )
+                    .await;
+                    let parked =
+                        approval_park(park_agent(db, conn, job, &checkpoint, &cancel_rx).await);
                     // Written once parked: the run page offers an answer only for a request that
                     // `resume_suspended` can take. The park is committed, so a failure here only
                     // costs the page its banner.
@@ -2586,8 +3181,20 @@ pub async fn run_agent(
                 }
 
                 // Check cancellation after tool calls complete to avoid a wasted LLM call
-                if *cancel_rx.borrow() {
-                    return Err(Error::ExecutionErr("Job cancelled".to_string()));
+                let cancelled = *cancel_rx.borrow();
+                if cancelled {
+                    return Err(persist_memory_on_stop(
+                        db,
+                        conn,
+                        job,
+                        &history,
+                        effective_flow_step_id,
+                        output_type,
+                        persist_capacity,
+                        handed_over,
+                        &messages,
+                    )
+                    .await);
                 }
             }
             ParsedResponse::Image { base64_data } => {
@@ -2636,8 +3243,20 @@ pub async fn run_agent(
                 return Ok(content);
             }
         }
+        i += 1;
     }
 
+    if !background.is_empty() {
+        // Resumed past its iteration limit, which a linked agent edited while parked can lower:
+        // nothing would read the background jobs' results.
+        cleanup_orphaned_tool_jobs(db, &job.id, &job.workspace_id, None).await;
+        if let Some(parent_job) = parent_job {
+            fail_unfinished_action_successes(db, parent_job).await?;
+        }
+    }
+
+    // A turn taken over leaves the memory to the run that took it, which saved it at park.
+    let persist_capacity = persist_capacity.filter(|_| !handed_over);
     if let Some(capacity_bytes) =
         persist_capacity.filter(|limit| persisted_bytes(messages.context()) > *limit)
     {
@@ -2655,7 +3274,7 @@ pub async fn run_agent(
             include_usage,
             &mut messages,
             CompactionTrigger::Storage { capacity_bytes },
-            &mut final_usage,
+            spend,
         )
         .await;
     }
@@ -2663,13 +3282,7 @@ pub async fn run_agent(
         Some(limit) => memory_within_capacity(messages.context(), limit),
         None => Some(messages.context()),
     };
-    if memory_to_save.is_some_and(|tail| tail.len() < messages.context().len()) {
-        append_logs(&job.id, &job.workspace_id,
-            "AI agent memory exceeds storage capacity after compaction; saving only the newest complete exchanges. Older memory was dropped; the answer and run action results are preserved.\n".to_string(), conn).await;
-    } else if memory_to_save.is_none() {
-        append_logs(&job.id, &job.workspace_id,
-            "AI agent memory has no complete user-starting conversation that fits storage capacity and memory was not saved. The answer is preserved; the next run will load the previous saved memory.\n".to_string(), conn).await;
-    }
+    log_memory_fit(conn, job, memory_to_save, messages.context().len()).await;
 
     // Return the final result
     let final_messages: Vec<Message> = messages
@@ -2716,59 +3329,18 @@ pub async fn run_agent(
     }
 
     // Storage limits affect only the saved suffix, never the returned execution history.
-    if let Some(memory_to_save) = memory_to_save.filter(|_| matches!(output_type, OutputType::Text))
+    if let Some(memory_to_save) =
+        memory_to_save.filter(|_| matches!(output_type, OutputType::Text) && !handed_over)
     {
-        if let HistorySource::Managed { memory_id, bound } = &history {
-            if let Some(step_id) = effective_flow_step_id {
-                if !memory_to_save.is_empty() {
-                    let messages_to_persist = prepare_auto_memory_messages_for_persistence(
-                        memory_to_save,
-                        bound.messages_to_keep(),
-                    );
-
-                    match write_to_memory(
-                        db,
-                        &job.workspace_id,
-                        *memory_id,
-                        step_id,
-                        &messages_to_persist,
-                        matches!(bound, MemoryBound::LastMessages(_)),
-                    )
-                    .await
-                    {
-                        // The conversation outgrew what the database holds and was cut
-                        // from its oldest message. Only the worker's own log says so
-                        // otherwise, so from the flow's side the agent simply starts the
-                        // next run having forgotten how this one began.
-                        Ok(dropped) if dropped > 0 => {
-                            append_logs(
-                                &job.id,
-                                &job.workspace_id,
-                                format!(
-                                    "Memory does not fit the {}KB the database holds, so its \
-                                     {dropped} oldest messages were dropped. Configure instance \
-                                     object storage to keep the whole conversation.\n",
-                                    MAX_MEMORY_SIZE_BYTES / 1000
-                                ),
-                                conn,
-                            )
-                            .await;
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            tracing::error!(
-                                "Failed to persist {} messages to memory for step {}: {}",
-                                messages_to_persist.len(),
-                                step_id,
-                                e
-                            );
-                            append_logs(&job.id, &job.workspace_id,
-                                "Agent memory could not be saved. The answer is preserved; the next run may load older memory.\n".to_string(), conn).await;
-                        }
-                    }
-                }
-            }
-        }
+        persist_memory(
+            db,
+            conn,
+            job,
+            &history,
+            effective_flow_step_id,
+            memory_to_save,
+        )
+        .await;
     }
 
     Ok(to_raw_value(&AIAgentResult {
@@ -2780,11 +3352,7 @@ pub async fn run_agent(
             None
         },
         reasoning: (!final_reasoning.is_empty()).then_some(final_reasoning),
-        usage: if final_usage.as_ref().map(|u| u.is_empty()).unwrap_or(true) {
-            None
-        } else {
-            final_usage
-        },
+        usage: spend.usage.clone().filter(|u| !u.is_empty()),
     }))
 }
 
@@ -2797,20 +3365,22 @@ async fn handle_ai_decision(
     job: &MiniPulledJob,
     local_args: &HashMap<String, Box<RawValue>>,
     as_tool: bool,
+    spend_line: &SpendLine,
     canceled_by: &mut Option<CanceledBy>,
     mem_peak: &mut i32,
     occupancy_metrics: &mut OccupancyMetrics,
     worker_name: &str,
+    client: &AuthedClient,
 ) -> error::Result<Box<RawValue>> {
     let args = serde_json::from_str::<AIDecisionArgs>(&serde_json::to_string(local_args)?)?;
     if !args.provider.kind.runs_decisions() {
         return Err(Error::BadRequest(format!(
-            "An AI decision runs on a TypeSafe, Cloudflare or OpenAI resource, not {:?}",
+            "An AI decision runs on a TypeSafe, Cloudflare, OpenAI or Google AI resource, not {:?}",
             args.provider.kind
         )));
     }
     let (state, questions) = decision_inputs(args.state.as_ref(), args.questions.as_ref())?;
-    let credentials = args.provider.to_provider_credentials(db).await?;
+    let credentials = args.provider.to_provider_credentials(db, client).await?;
     let timeout = resolve_job_timeout(conn, &job.workspace_id, job.id, job.timeout)
         .await
         .0;
@@ -2834,6 +3404,10 @@ async fn handle_ai_decision(
         Box::pin(futures::stream::once(async { 0 })),
     )
     .await?;
+    if let Some(usage) = result.usage.clone() {
+        let model = decision_model(&args.provider.kind, args.provider.get_model());
+        record_ai_spend(db, job, spend_line, &args.provider, model, usage, 1).await;
+    }
     windmill_common::feature_usage::log_feature_usage(
         "ai_decision",
         "run",
@@ -3213,6 +3787,33 @@ mod tests {
         assert_eq!(action["function_name"], "list_payouts");
     }
 
+    #[test]
+    fn saved_agent_of_names_the_agent_a_step_ran_as() {
+        assert_eq!(
+            saved_agent_of(Some("$res:u/a/triage"), "f/flow/step"),
+            "u/a/triage"
+        );
+        assert_eq!(
+            saved_agent_of(None, "u/a/triage/__wm_agent_root"),
+            "u/a/triage"
+        );
+        assert_eq!(
+            saved_agent_of(None, "u/a/triage.chat/__wm_agent_root"),
+            "u/a/triage"
+        );
+        assert_eq!(
+            saved_agent_of(None, "u/a/triage/__wm_eval_agent"),
+            "u/a/triage"
+        );
+        assert_eq!(
+            saved_agent_of(None, "u/a/triage/__wm_eval_judge_tone"),
+            "u/a/triage"
+        );
+        assert_eq!(saved_agent_of(None, "f/flow/step"), "");
+        assert_eq!(saved_agent_of(None, "f/flow/__wm_agent_root_x"), "");
+        assert_eq!(saved_agent_of(None, "f/flow/__wm_eval_agent_x"), "");
+    }
+
     /// Over 64 characters OpenAI rejects the key outright, which costs a wasted round
     /// trip per run and silently leaves that step with no prompt caching at all.
     #[test]
@@ -3323,6 +3924,8 @@ mod tests {
             AgentTool {
                 job_token_scopes: None,
                 requires_approval: false,
+                background: false,
+                background_after_secs: None,
                 id: id.to_string(),
                 summary: None,
                 description: None,
@@ -3352,6 +3955,8 @@ mod tests {
             AgentTool {
                 job_token_scopes: None,
                 requires_approval: false,
+                background: false,
+                background_after_secs: None,
                 id: "m".to_string(),
                 summary: None,
                 description: None,
@@ -3359,6 +3964,8 @@ mod tests {
                     resource_path: "u/test/mcp".to_string(),
                     include_tools: vec![],
                     exclude_tools: vec![],
+                    input: None,
+                    provider: None,
                 }),
             },
         ];
@@ -3401,6 +4008,8 @@ mod tests {
             AgentTool {
                 job_token_scopes: None,
                 requires_approval: false,
+                background: false,
+                background_after_secs: None,
                 id: id.to_string(),
                 summary: Some(summary.to_string()),
                 description: None,
@@ -3418,6 +4027,8 @@ mod tests {
             AgentTool {
                 job_token_scopes: None,
                 requires_approval: false,
+                background: false,
+                background_after_secs: None,
                 id: id.to_string(),
                 summary: Some(summary.to_string()),
                 description: None,
@@ -3425,6 +4036,8 @@ mod tests {
                     resource_path: path.to_string(),
                     include_tools: vec![],
                     exclude_tools: vec![],
+                    input: None,
+                    provider: None,
                 }),
             }
         }
@@ -3432,6 +4045,8 @@ mod tests {
             AgentTool {
                 job_token_scopes: None,
                 requires_approval: false,
+                background: false,
+                background_after_secs: None,
                 id: id.to_string(),
                 summary: summary.map(str::to_string),
                 description: None,
@@ -3765,4 +4380,20 @@ async fn cleanup_orphaned_tool_jobs(
             }
         }
     }
+}
+
+/// A resource's tools are written by users, never by the dependency job, so they carry each
+/// step's code inline.
+fn resource_tools(tools: serde_json::Value, agent_path: &str) -> Result<Vec<AgentTool>, Error> {
+    let tools = serde_json::from_value::<Vec<AgentTool>>(tools).map_err(|e| {
+        Error::internal_err(format!(
+            "invalid tools in ai_agent resource {agent_path}: {e}"
+        ))
+    })?;
+    if windmill_common::item_digest::agent_tools_reference_flow_nodes(&tools) {
+        return Err(Error::BadRequest(format!(
+            "ai_agent resource {agent_path} references stored step code by id: send each tool's code inline"
+        )));
+    }
+    Ok(tools)
 }

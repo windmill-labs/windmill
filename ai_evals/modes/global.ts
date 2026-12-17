@@ -1,6 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import { basename } from "node:path";
-import { loadAppFixtureForEval } from "../adapters/frontend/core/app/appFixtureLoader";
+import { loadAppFixture } from "../adapters/frontend/core/global/appFixtureLoader";
 import {
   runGlobalEval,
   type GlobalLiveEditorDraftFixture,
@@ -55,12 +55,14 @@ export function createGlobalModeRunner(
           previewTabs: initial?.previewTabs,
           sessionChat: context.evalCase?.runtime?.sessionChat,
           planMode: context.evalCase?.runtime?.planMode,
+          codeSelections: context.evalCase?.runtime?.codeSelections,
           profile: context.evalCase?.runtime?.profile,
           pipelineRun: context.executionOnly
             ? undefined
             : (context.evalCase?.validate as GlobalValidationSpec | undefined)?.pipelineRun,
           maxIterations: context.evalCase?.runtime?.maxTurns,
           userAnswers: context.evalCase?.runtime?.userAnswers,
+          secretRequests: context.evalCase?.runtime?.secretRequests,
           provider: modelConfig.provider,
           model: modelConfig.model,
           backend: backendSettings,
@@ -104,8 +106,7 @@ async function loadGlobalInitialFixture(
   path: string,
 ): Promise<GlobalInitialFixture> {
   if ((await stat(path)).isDirectory()) {
-    const { initialFrontend, initialBackend, initialDatatables } =
-      await loadAppFixtureForEval(path);
+    const { frontend, backend, datatables } = await loadAppFixture(path);
     const name = basename(path);
     return {
       workspace: {
@@ -114,9 +115,9 @@ async function loadGlobalInitialFixture(
             path: `f/evals/global/${name}`,
             summary: name,
             value: {
-              files: initialFrontend,
-              runnables: initialBackend,
-              data: initialDatatables,
+              files: frontend,
+              runnables: backend,
+              data: datatables,
             },
           },
         ],

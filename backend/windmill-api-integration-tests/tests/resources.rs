@@ -554,15 +554,86 @@ async fn test_resource_value_cache_is_identity_scoped(db: Pool<Postgres>) -> any
     };
 
     // test-user-2 has folder access and WARMS the cache.
-    let resp = get("SECRET_TOKEN_2").send().await?;
+    let resp = get("RLS_CACHE_TOKEN_2").send().await?;
     assert_eq!(resp.status(), 200);
     assert!(resp.text().await?.contains("LEAKED_FOLDER_SECRET"));
 
     // test-user-3 has no folder access: must miss the cache and be denied (401), not leak.
-    let resp = get("SECRET_TOKEN_3").send().await?;
+    let resp = get("RLS_CACHE_TOKEN_3").send().await?;
     assert_eq!(resp.status(), 401);
     assert!(!resp.text().await?.contains("LEAKED_FOLDER_SECRET"));
 
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_interpolation_work_is_bounded(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let base = format!("http://localhost:{port}/api/w/test-workspace/resources");
+    let create = |path: &str, value: serde_json::Value| {
+        authed(client().post(format!("{base}/create")))
+            .json(&json!({"path": path, "value": value, "resource_type": "object", "description": ""}))
+            .send()
+    };
+
+    let resp = create(
+        "u/test-user/itself",
+        json!({"a": "$res:u/test-user/itself"}),
+    )
+    .await?;
+    assert_eq!(resp.status(), 400);
+
+    for (path, other) in [
+        ("u/test-user/one", "u/test-user/two"),
+        ("u/test-user/two", "u/test-user/one"),
+    ] {
+        let resp = create(path, json!({"other": format!("$res:{other}")})).await?;
+        assert_eq!(resp.status(), 201);
+    }
+    let resp = authed_get(port, "get_value_interpolated", "u/test-user/one").await;
+    assert_eq!(resp.status(), 400);
+    assert!(resp.text().await?.contains("references itself"));
+
+    // 300 references to a value holding 300 references to a 1 KB value.
+    let refs = |path: &str| {
+        serde_json::Value::Object(
+            (0..300)
+                .map(|i| (format!("k{i}"), json!(format!("$res:{path}"))))
+                .collect(),
+        )
+    };
+    assert_eq!(
+        create("u/test-user/leaf", json!("x".repeat(1024)))
+            .await?
+            .status(),
+        201
+    );
+    assert_eq!(
+        create("u/test-user/mid", refs("u/test-user/leaf"))
+            .await?
+            .status(),
+        201
+    );
+    assert_eq!(
+        create("u/test-user/top", refs("u/test-user/mid"))
+            .await?
+            .status(),
+        201
+    );
+
+    let started = std::time::Instant::now();
+    let resp = authed_get(port, "get_value_interpolated", "u/test-user/top").await;
+    assert_eq!(resp.status(), 400);
+    assert!(resp.text().await?.contains("copies more than"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+
+    let resp = authed_get(port, "get_value_interpolated", "u/test-user/mid").await;
+    assert_eq!(resp.status(), 200);
+    let mid = resp.json::<serde_json::Value>().await?;
+    assert_eq!(mid.as_object().unwrap().len(), 300);
+    assert_eq!(mid["k299"], json!("x".repeat(1024)));
     Ok(())
 }
 
@@ -609,11 +680,8 @@ async fn test_interpolated_references_need_the_token_scopes(
 
     let read_probe = |value: serde_json::Value, token: String| {
         let base = base.clone();
-        let probe_only = probe_only.clone();
         async move {
-            let resp = client()
-                .post(format!("{base}/resources/create?update_if_exists=true"))
-                .bearer_auth(&probe_only)
+            let resp = authed(client().post(format!("{base}/resources/create?update_if_exists=true")))
                 .json(&json!({"path": "u/test-user/probe", "value": value, "resource_type": "object", "description": ""}))
                 .send()
                 .await
@@ -760,6 +828,186 @@ async fn test_resource_cache_handles_job_context(db: Pool<Postgres>) -> anyhow::
     Ok(())
 }
 
+/// The installation serves a non-admin only the URL an admin last saved on an
+/// app-backed resource, so a write by anyone else must never set it, and a new
+/// resource where an approved one used to be must not inherit it.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_github_app_repo_approval_follows_admin_writes(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace/resources",
+        server.addr.port()
+    );
+    let (path, renamed) = ("u/test-user-2/repo", "u/test-user-2/repo2");
+    let (approved, other) = (
+        "https://github.com/o/r.git",
+        "https://github.com/o/other.git",
+    );
+    let value = |url: &str| json!({"value": {"url": url, "is_github_app": true}});
+    let create = |url: &str| {
+        let mut body = value(url);
+        body["path"] = json!(path);
+        body["resource_type"] = json!("git_repository");
+        body
+    };
+    let post = |token: &'static str, url: String, body: serde_json::Value| async move {
+        let resp = client()
+            .post(url)
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    };
+    let approved_url = |path: &'static str| {
+        let db = db.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT url FROM github_app_repo_approval
+                 WHERE workspace_id = 'test-workspace' AND path = $1",
+            )
+            .bind(path)
+            .fetch_optional(&db)
+            .await
+            .unwrap()
+        }
+    };
+
+    post("SECRET_TOKEN_2", format!("{base}/create"), create(approved)).await;
+    assert_eq!(
+        approved_url(path).await,
+        None,
+        "a non-admin's write approves nothing"
+    );
+
+    // Only a save of the value approves: an admin renaming or describing a
+    // resource has not looked at its URL.
+    post(
+        "SECRET_TOKEN",
+        format!("{base}/update/{path}"),
+        json!({"description": "ok"}),
+    )
+    .await;
+    assert_eq!(approved_url(path).await, None);
+    let mut save = value(approved);
+    save["description"] = json!("ok");
+    post("SECRET_TOKEN", format!("{base}/update/{path}"), save).await;
+    assert_eq!(approved_url(path).await.as_deref(), Some(approved));
+
+    post(
+        "SECRET_TOKEN_2",
+        format!("{base}/update_value/{path}"),
+        value(other),
+    )
+    .await;
+    assert_eq!(approved_url(path).await.as_deref(), Some(approved));
+
+    post(
+        "SECRET_TOKEN",
+        format!("{base}/update_value/{path}"),
+        value(other),
+    )
+    .await;
+    assert_eq!(approved_url(path).await.as_deref(), Some(other));
+
+    post(
+        "SECRET_TOKEN_2",
+        format!("{base}/update/{path}"),
+        json!({"path": renamed}),
+    )
+    .await;
+    assert_eq!(approved_url(renamed).await.as_deref(), Some(other));
+    post("SECRET_TOKEN_2", format!("{base}/create"), create(other)).await;
+    assert_eq!(
+        approved_url(path).await,
+        None,
+        "nothing is inherited from the old path"
+    );
+
+    // An admin save that names no app-backed repository revokes the old one, so a
+    // non-admin cannot put the earlier URL back and be served it.
+    post(
+        "SECRET_TOKEN",
+        format!("{base}/update_value/{renamed}"),
+        json!({"value": {"url": other, "is_github_app": false}}),
+    )
+    .await;
+    assert_eq!(approved_url(renamed).await, None);
+
+    // A `$var:` resolves to whatever its owner sets, so it is never approved.
+    post(
+        "SECRET_TOKEN",
+        format!("{base}/update_value/{path}"),
+        value("$var:u/test-user-2/repo_url"),
+    )
+    .await;
+    assert_eq!(approved_url(path).await, None);
+    Ok(())
+}
+
+/// Deleting a variable takes the resource at its path only while that resource still
+/// references it: once the resource's value was edited to a literal, the leftover variable
+/// can be deleted on its own.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_variable_delete_spares_unreferencing_resource(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let api = format!(
+        "http://localhost:{}/api/w/test-workspace",
+        server.addr.port()
+    );
+    let send = |req: reqwest::RequestBuilder| async move {
+        let resp = authed(req).send().await.unwrap();
+        assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    };
+    let pairs = [
+        ("u/test-user/linked", true),
+        ("u/test-user/unlinked", false),
+        ("u/test-user/bulk_linked", true),
+        ("u/test-user/bulk_unlinked", false),
+    ];
+    for (path, references) in pairs {
+        send(client().post(format!("{api}/variables/create")).json(&json!({
+            "path": path, "value": "https://github.com/o/r.git", "is_secret": true, "description": ""
+        })))
+        .await;
+        let url = if references {
+            format!("$var:{path}")
+        } else {
+            "https://github.com/o/r.git".into()
+        };
+        send(
+            client()
+                .post(format!("{api}/resources/create"))
+                .json(&json!({
+                    "path": path, "resource_type": "object", "value": {"url": url}
+                })),
+        )
+        .await;
+    }
+
+    send(client().delete(format!("{api}/variables/delete/u/test-user/linked"))).await;
+    send(client().delete(format!("{api}/variables/delete/u/test-user/unlinked"))).await;
+    send(
+        client()
+            .delete(format!("{api}/variables/delete_bulk"))
+            .json(&json!({"paths": ["u/test-user/bulk_linked", "u/test-user/bulk_unlinked"]})),
+    )
+    .await;
+
+    for (path, references) in pairs {
+        let resp = authed_get(server.addr.port(), "exists", path).await;
+        assert_eq!(resp.json::<bool>().await?, !references, "resource {path}");
+    }
+    Ok(())
+}
+
 /// Without an embeddings index the resource type search reads the table, so it has to apply the
 /// same scope as the index: the workspace's own types and the global ones in `admins`, never
 /// another workspace's.
@@ -825,25 +1073,35 @@ async fn test_mcp_tools(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
     let port = server.addr.port();
+    let list_tools = |path: &'static str| async move {
+        authed(client().post(resource_url(port, "mcp_tools", path)))
+            .send()
+            .await
+            .unwrap()
+    };
 
     // unauthenticated -> 401
     let resp = client()
-        .get(resource_url(port, "mcp_tools", "u/test-user/mcp_valid"))
+        .post(resource_url(port, "mcp_tools", "u/test-user/mcp_valid"))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 401);
 
+    // A link or redirect to the route must not connect to the resource's server.
+    let resp = authed_get(port, "mcp_tools", "u/test-user/mcp_valid").await;
+    assert_eq!(resp.status(), 405);
+
     // not found -> 404
-    let resp = authed_get(port, "mcp_tools", "u/test-user/nonexistent").await;
+    let resp = list_tools("u/test-user/nonexistent").await;
     assert_eq!(resp.status(), 404);
 
     // null value -> 400
-    let resp = authed_get(port, "mcp_tools", "u/test-user/mcp_null").await;
+    let resp = list_tools("u/test-user/mcp_null").await;
     assert_eq!(resp.status(), 400);
 
     // invalid format -> 400 with parse error message
-    let resp = authed_get(port, "mcp_tools", "u/test-user/mcp_invalid_format").await;
+    let resp = list_tools("u/test-user/mcp_invalid_format").await;
     assert_eq!(resp.status(), 400);
     let body = resp.text().await?;
     assert!(
@@ -852,7 +1110,7 @@ async fn test_mcp_tools(db: Pool<Postgres>) -> anyhow::Result<()> {
     );
 
     // valid MCP resource but unreachable server -> 500
-    let resp = authed_get(port, "mcp_tools", "u/test-user/mcp_valid").await;
+    let resp = list_tools("u/test-user/mcp_valid").await;
     assert_eq!(resp.status(), 500);
     let body = resp.text().await?;
     assert!(
@@ -1026,5 +1284,99 @@ async fn test_mcp_client_get_job_and_logs(db: Pool<Postgres>) -> anyhow::Result<
     );
 
     client.cancel().await?;
+    Ok(())
+}
+
+/// A non-admin can only save a resource value whose references they can resolve, including the
+/// references an edit keeps.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_resource_value_references_follow_writer_reads(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace",
+        server.addr.port()
+    );
+    let post = |token: &str, path: &str, body: serde_json::Value| {
+        client()
+            .post(format!("{base}/{path}"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&body)
+            .send()
+    };
+    let with_ref = json!({ "host": "a", "password": "$var:u/test-user/pw" });
+
+    let resp = post(
+        "SECRET_TOKEN",
+        "variables/create",
+        json!({ "path": "u/test-user/pw", "value": "x", "is_secret": true, "description": "" }),
+    )
+    .await?;
+    assert_eq!(resp.status(), 201, "variable: {}", resp.text().await?);
+
+    let create =
+        json!({ "path": "u/test-user-2/db", "resource_type": "postgresql", "value": with_ref });
+    let resp = post("SECRET_TOKEN_2", "resources/create", create.clone()).await?;
+    assert_eq!(
+        resp.status(),
+        403,
+        "non-admin create: {}",
+        resp.text().await?
+    );
+    let resp = post("SECRET_TOKEN", "resources/create", create).await?;
+    assert_eq!(resp.status(), 201, "admin create: {}", resp.text().await?);
+
+    let kept = json!({ "value": { "host": "b", "password": "$var:u/test-user/pw" } });
+    let resp = post(
+        "SECRET_TOKEN_2",
+        "resources/update_value/u/test-user-2/db",
+        kept,
+    )
+    .await?;
+    assert_eq!(resp.status(), 403, "kept reference: {}", resp.text().await?);
+
+    // A reference to a path that does not exist yet is allowed only where the writer could
+    // create it.
+    let ahead = json!({ "value": { "conn": "$res:u/test-user-2/later" } });
+    let resp = post(
+        "SECRET_TOKEN_2",
+        "resources/update_value/u/test-user-2/db",
+        ahead,
+    )
+    .await?;
+    assert_eq!(
+        resp.status(),
+        200,
+        "own missing path: {}",
+        resp.text().await?
+    );
+    let chained = json!({ "path": "u/test-user-2/chained", "resource_type": "object",
+        "value": { "conn": "$res:u/test-user-2/db" } });
+    let resp = post("SECRET_TOKEN_2", "resources/create", chained).await?;
+    assert_eq!(resp.status(), 201, "chained: {}", resp.text().await?);
+    let squat = json!({ "value": { "password": "$var:u/test-user/later" } });
+    let resp = post(
+        "SECRET_TOKEN_2",
+        "resources/update_value/u/test-user-2/db",
+        squat,
+    )
+    .await?;
+    assert_eq!(
+        resp.status(),
+        403,
+        "other's missing path: {}",
+        resp.text().await?
+    );
+
+    let plain = json!({ "value": { "host": "b", "password": "y" } });
+    let resp = post(
+        "SECRET_TOKEN_2",
+        "resources/update_value/u/test-user-2/db",
+        plain,
+    )
+    .await?;
+    assert_eq!(resp.status(), 200, "plain value: {}", resp.text().await?);
     Ok(())
 }

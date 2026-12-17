@@ -8,6 +8,7 @@
 	import type { Runnable } from './rawAppPolicy'
 	import { RAW_APP_PREVIEW_RELAY, rawAppPreviewModules } from './utils'
 	import { undefinedIfEmpty } from '$lib/utils'
+	import { apiPath } from '$lib/apiPathParams'
 
 	interface Props {
 		iframe: HTMLIFrameElement | undefined
@@ -38,6 +39,8 @@
 		 * same bundle, sandboxed or not, as the inline preview.
 		 */
 		extraSourceWindow?: () => Window | null | undefined
+		/** Editor only: awaited before a run that runs as the editor's user starts. */
+		waitToRun?: () => Promise<void>
 	}
 
 	let {
@@ -50,7 +53,8 @@
 		workspace,
 		previewOnBehalfOf,
 		gateJobIds = true,
-		extraSourceWindow
+		extraSourceWindow,
+		waitToRun
 	}: Props = $props()
 
 	// Job ids launched by this app instance — see `gateJobIds`.
@@ -130,6 +134,7 @@
 				}
 				let uuid: string
 				try {
+					if (editor && !previewOnBehalfOf) await waitToRun?.()
 					uuid = await executeRunnable(
 						runnable,
 						workspace,
@@ -236,7 +241,7 @@
 				params.set('only_result', 'true')
 				if (streamOffset !== undefined) params.set('stream_offset', String(streamOffset))
 
-				const sseUrl = `/api/w/${workspace}/jobs_u/getupdate_sse/${jobId}?${params.toString()}`
+				const sseUrl = apiPath`/api/w/${workspace}/jobs_u/getupdate_sse/${jobId}?${params.toString()}`
 				const eventSource = new EventSource(sseUrl)
 
 				eventSource.onmessage = (sseEvent) => {

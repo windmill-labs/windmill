@@ -880,7 +880,7 @@ async fn test_compare_workspaces_trigger_and_schedule(db: Pool<Postgres>) -> any
 /// `authed.is_admin` lands as `false` and source-scoped RLS gets applied to
 /// fork-side visibility queries — same bug as the regular non-admin case.
 ///
-/// With the fix, `load_workspace_authed` re-checks `is_super_admin_email`
+/// With the fix, `workspace_authed_if_member` re-checks `is_super_admin_email`
 /// against `password.super_admin` at request time, so the fork-scoped authed
 /// gets `is_admin = true` and RLS bypass kicks back in for the fork queries.
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
@@ -1692,6 +1692,12 @@ async fn test_compare_workspaces_phantom_trigger_shortfuse(
     )
     .execute(&db)
     .await?;
+    sqlx::query!(
+        "INSERT INTO usr (workspace_id, email, username, is_admin, role)
+         VALUES ('wm-fork-test-workspace', 'test2@windmill.dev', 'test-user-2', false, 'User')"
+    )
+    .execute(&db)
+    .await?;
 
     // Phantom rows: cached diffs for http_triggers with no backing row (the exact
     // state a trigger delete used to leave behind before it reset the tally). One
@@ -1791,6 +1797,12 @@ async fn test_compare_workspaces_hidden_source_only_no_behind(
     sqlx::query!(
         "INSERT INTO workspace_key(workspace_id, kind, key)
          VALUES ('wm-fork-test-workspace', 'cloud', 'test-key')"
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query!(
+        "INSERT INTO usr (workspace_id, email, username, is_admin, role)
+         VALUES ('wm-fork-test-workspace', 'test2@windmill.dev', 'test-user-2', false, 'User')"
     )
     .execute(&db)
     .await?;
@@ -2592,9 +2604,12 @@ async fn test_rename_records_the_vacated_path(db: Pool<Postgres>) -> anyhow::Res
 }
 
 /// Regression: a resource or resource type can be stored with a NULL description while deploy
-/// writes "", so the comparison must read the two as equal or the item never settles.
+/// writes "", and labels as NULL or `{}`, so the comparison must read each pair as equal or the
+/// item never settles. A difference in labels alone is still a change.
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
-async fn test_compare_null_description_equals_empty(db: Pool<Postgres>) -> anyhow::Result<()> {
+async fn test_compare_null_description_and_labels_equal_empty(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
     initialize_tracing().await;
 
     let server = ApiServer::start(db.clone()).await?;
@@ -2616,6 +2631,11 @@ async fn test_compare_null_description_equals_empty(db: Pool<Postgres>) -> anyho
          ('wm-fork-test-workspace', 'u/test-user/null_desc', '{}', 'generic', '', 'test-user'),
          ('test-workspace', 'u/test-user/other_desc', '{}', 'generic', NULL, 'test-user'),
          ('wm-fork-test-workspace', 'u/test-user/other_desc', '{}', 'generic', 'x', 'test-user')",
+        "INSERT INTO resource (workspace_id, path, value, resource_type, labels, created_by) VALUES
+         ('test-workspace', 'u/test-user/null_labels', '{}', 'generic', NULL, 'test-user'),
+         ('wm-fork-test-workspace', 'u/test-user/null_labels', '{}', 'generic', '{}', 'test-user'),
+         ('test-workspace', 'u/test-user/other_labels', '{}', 'generic', NULL, 'test-user'),
+         ('wm-fork-test-workspace', 'u/test-user/other_labels', '{}', 'generic', '{x}', 'test-user')",
         "INSERT INTO resource_type (workspace_id, name, schema, description, created_by) VALUES
          ('test-workspace', 'null_desc_rt', '{}', NULL, 'test-user'),
          ('wm-fork-test-workspace', 'null_desc_rt', '{}', '', 'test-user'),
@@ -2626,7 +2646,9 @@ async fn test_compare_null_description_equals_empty(db: Pool<Postgres>) -> anyho
          ('test-workspace', 'wm-fork-test-workspace', 'u/test-user/null_desc', 'resource', 1, 1, NULL),
          ('test-workspace', 'wm-fork-test-workspace', 'u/test-user/other_desc', 'resource', 1, 1, NULL),
          ('test-workspace', 'wm-fork-test-workspace', 'null_desc_rt', 'resource_type', 1, 1, NULL),
-         ('test-workspace', 'wm-fork-test-workspace', 'other_desc_rt', 'resource_type', 1, 1, NULL)",
+         ('test-workspace', 'wm-fork-test-workspace', 'other_desc_rt', 'resource_type', 1, 1, NULL),
+         ('test-workspace', 'wm-fork-test-workspace', 'u/test-user/null_labels', 'resource', 1, 1, NULL),
+         ('test-workspace', 'wm-fork-test-workspace', 'u/test-user/other_labels', 'resource', 1, 1, NULL)",
     ] {
         sqlx::query(q).execute(&db).await?;
     }
@@ -2649,7 +2671,11 @@ async fn test_compare_null_description_equals_empty(db: Pool<Postgres>) -> anyho
     paths.sort();
     assert_eq!(
         paths,
-        ["other_desc_rt", "u/test-user/other_desc"],
+        [
+            "other_desc_rt",
+            "u/test-user/other_desc",
+            "u/test-user/other_labels"
+        ],
         "{comparison}"
     );
 
@@ -2847,6 +2873,93 @@ async fn test_compare_variables_detects_value_valid_until(db: Pool<Postgres>) ->
         Some(1),
         "an expiry-only change must show as deployable: {comparison}"
     );
+
+    Ok(())
+}
+
+/// The lineage comparison reads the fork as the caller's own identity there, so a member of the
+/// parent must also be a member of the fork, for the comparison and for the reset that runs it.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_lineage_comparison_requires_fork_membership(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let base_url = format!("http://localhost:{port}/api");
+
+    sqlx::query!(
+        "INSERT INTO workspace (id, name, owner, parent_workspace_id)
+         VALUES ('wm-fork-members', 'Fork', 'test-user', 'test-workspace')"
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query!(
+        "INSERT INTO usr (workspace_id, email, username, is_admin, role)
+         VALUES ('wm-fork-members', 'test@windmill.dev', 'test-user', true, 'Admin')"
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query!(
+        "INSERT INTO resource_type (workspace_id, name, schema, description, created_by)
+         VALUES ('wm-fork-members', 'fork_only_type', '{}', '', 'test-user')"
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query!(
+        "INSERT INTO workspace_diff
+         (source_workspace_id, fork_workspace_id, path, kind, ahead, behind, has_changes)
+         VALUES ('test-workspace', 'wm-fork-members', 'fork_only_type', 'resource_type', 1, 0, NULL)"
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query!("DELETE FROM skip_workspace_diff_tally")
+        .execute(&db)
+        .await?;
+
+    let parent_member = windmill_api_client::create_client(
+        &format!("http://localhost:{port}"),
+        "SECRET_TOKEN_2".to_string(),
+    );
+    let compare_url = format!("{base_url}/w/test-workspace/workspaces/compare/wm-fork-members");
+    let reset_url =
+        format!("{base_url}/w/test-workspace/workspaces/reset_diff_tally/wm-fork-members");
+
+    let resp = parent_member.client().get(&compare_url).send().await?;
+    assert_eq!(resp.status(), 403, "{}", resp.text().await?);
+    let resp = parent_member.client().post(&reset_url).send().await?;
+    assert_eq!(resp.status(), 403, "{}", resp.text().await?);
+
+    sqlx::query!(
+        "INSERT INTO usr (workspace_id, email, username, is_admin, role)
+         VALUES ('wm-fork-members', 'test2@windmill.dev', 'test-user-2', false, 'User')"
+    )
+    .execute(&db)
+    .await?;
+
+    let comparison: serde_json::Value = parent_member
+        .client()
+        .get(&compare_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(
+        comparison["diffs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["path"] == "fork_only_type"),
+        "a member of the fork sees its items: {comparison}"
+    );
+    parent_member
+        .client()
+        .post(&reset_url)
+        .send()
+        .await?
+        .error_for_status()?;
 
     Ok(())
 }

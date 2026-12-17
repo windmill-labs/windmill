@@ -7,7 +7,7 @@
 	import TestConnection from './TestConnection.svelte'
 	import TestAiKey from './copilot/TestAIKey.svelte'
 	import { aiResourceProvider } from './copilot/aiResourceProvider'
-	import { copilotInfo } from '$lib/aiStore'
+	import { getAiChatManager } from './copilot/chat/aiChatManagerContext'
 	import Popover from './meltComponents/Popover.svelte'
 	import Button from './common/button/Button.svelte'
 	import { Loader2 } from 'lucide-svelte'
@@ -60,7 +60,9 @@
 		onSynced = undefined
 	}: Props = $props()
 
-	let aiProvider = $derived(aiResourceProvider(resourceType))
+	const aiChat = getAiChatManager()
+
+	let aiProvider = $derived(aiResourceProvider(resourceType, args))
 
 	let schema = $state(emptySchema())
 	let notFound = $state(false)
@@ -225,7 +227,7 @@
 					{aiProvider}
 					workspace={workspace ?? $operatingWorkspace}
 					resourceValue={args}
-					model={$copilotInfo.aiModels.find((m) => m.provider === aiProvider)?.model}
+					model={aiChat.aiInfo?.aiModels.find((m) => m.provider === aiProvider)?.model}
 				/>
 			{/if}
 			{#if resourceType == 'postgresql'}
@@ -287,6 +289,7 @@
 					rawCodeEditor?.setCode(rawCode)
 				}}
 				onDescriptionUpdate={(newDescription) => (description = newDescription)}
+				{onCredentialStored}
 			/>
 			<!-- Last in a `flex-row-reverse` row, so it lands beside the GitHub App
 		button without splitting it from its own refresh control. -->
@@ -361,6 +364,7 @@
 	<SchemaForm
 		onlyMaskPassword
 		noDelete
+		deprecatedLast
 		{linkedSecretCandidates}
 		bind:linkedSecrets
 		isValid

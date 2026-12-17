@@ -3,8 +3,9 @@ try {
   buildResult = await Bun.build({
     entrypoints: ["./main.ts"],
     outdir: "./out",
-    plugins: [p],
+    plugins: [wmBuildSourceGuard, p],
     external: ["*"],
+    macros: false,
   });
 } catch (err) {
   const msgs = (err?.errors ?? []).map((e) => e?.message ?? String(e));

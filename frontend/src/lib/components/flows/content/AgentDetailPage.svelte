@@ -3,7 +3,7 @@
 	import { FlaskConical, FormInput, LayoutDashboard, MessageSquare, Pen } from 'lucide-svelte'
 	import { resource } from 'runed'
 	import { goto } from '$lib/navigation'
-	import { copilotInfo } from '$lib/aiStore'
+	import { getAiChatManager } from '$lib/components/copilot/chat/aiChatManagerContext'
 	import AgentEvalsModal from '$lib/components/flows/content/AgentEvalsModal.svelte'
 	import AgentUsePanel from '$lib/components/flows/content/AgentUsePanel.svelte'
 	import { SlackAgentsService } from '$lib/gen'
@@ -63,6 +63,8 @@
 		onSummary?: (summary: string | undefined) => void
 		/** A chat conversation to show once the chat is up, as a link to it names one. */
 		openConversation?: string
+		/** Open the evaluations once the agent is known to be evaluable here, as a link to them asks. */
+		openEvals?: boolean
 	}
 
 	let {
@@ -74,8 +76,12 @@
 		pendingRun = undefined,
 		onLoadState = undefined,
 		onSummary = undefined,
-		openConversation = undefined
+		openConversation = undefined,
+		openEvals = false
 	}: Props = $props()
+
+	const aiChat = getAiChatManager()
+	const aiInfo = $derived(aiChat.aiInfo)
 
 	// Every workspace-scoped call below and in the drawers this page opens (the summary's save,
 	// permissions, history) targets `workspace`, not the nav store: a session shows the agent of its
@@ -152,6 +158,14 @@
 	let history: AgentHistory | undefined = $state(undefined)
 	let deleteOpen = $state(false)
 	let evalsModal: AgentEvalsModal | undefined = $state(undefined)
+	// Once: closing the window must not reopen it while the link's flag is still set.
+	let evalsOpened = false
+	$effect(() => {
+		if (openEvals && !evalsOpened && canEdit && canCode && evalsModal) {
+			evalsOpened = true
+			evalsModal.openModal()
+		}
+	})
 	let pickedTab = $state<'agent' | 'api' | 'slack'>('agent')
 	// The page is reused across agents, and an agent without managed memory has no Slack tab.
 	let tab = $derived(
@@ -230,6 +244,7 @@
 						path,
 						canWrite: canEdit,
 						noCode: !canCode,
+						canAuthor,
 						wsSpecific: agent?.state?.wsSpecific,
 						deployUiSettings: deployUiSettings.current,
 						onShare: () => shareModal?.openDrawer?.(path, 'resource'),
@@ -393,7 +408,7 @@
 			bind:this={host}
 			{path}
 			workspace={ws}
-			enableAi={$copilotInfo.enabled}
+			enableAi={!!aiInfo?.enabled}
 			view
 			onOpenConfig={() => configModal?.open()}
 			onRunStarted={embedded || pendingRun ? runStarted : undefined}

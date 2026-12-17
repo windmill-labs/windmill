@@ -119,6 +119,12 @@ export function buildRunsFilterSearchbarSchema({
 			icon: Clock,
 			description: 'Filter by schedule that triggered the job'
 		},
+		trigger_path: {
+			type: 'string' as const,
+			label: 'Trigger path',
+			icon: Zap,
+			description: 'Filter by the trigger that started the job'
+		},
 		concurrency_key: {
 			type: 'string' as const,
 			label: 'Concurrency key',

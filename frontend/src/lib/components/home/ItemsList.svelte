@@ -2,6 +2,10 @@
 	import { lazyModule } from '$lib/lazyModule.svelte'
 
 	const folderEditorModule = lazyModule(() => import('../FolderEditorDrawer.svelte'))
+	const publishToHubModule = lazyModule(
+		() => import('../workspaceSettings/PublishFolderToHubDrawer.svelte')
+	)
+	const deleteFolderModule = lazyModule(() => import('../DeleteFolderModal.svelte'))
 </script>
 
 <script lang="ts">
@@ -65,16 +69,20 @@
 	import DrawerContent from '../common/drawer/DrawerContent.svelte'
 	import TreeViewRoot from './TreeViewRoot.svelte'
 	import type FolderEditorDrawer from '../FolderEditorDrawer.svelte'
+	import type PublishFolderToHubDrawer from '../workspaceSettings/PublishFolderToHubDrawer.svelte'
+	import type DeleteFolderModal from '../DeleteFolderModal.svelte'
 	import { isDemoWorkspaceRestricted } from '$lib/cloud'
 	import Item from './Item.svelte'
 	import PipelineRow from '../common/table/PipelineRow.svelte'
 	import { TreeOpenMemory } from './treeViewState.svelte'
 	import { effectivePath, OWNER_PAGE_SIZE, type ItemType } from './treeViewUtils'
 	import { tick, untrack } from 'svelte'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import BulkActionsBar from './BulkActionsBar.svelte'
 	import { bulkKey, HomeSelection, setHomeSelection } from './homeSelection.svelte'
 	import HomeQuickAccess from './HomeQuickAccess.svelte'
+	import { recentItems } from './recentItems.svelte'
+	import { favoriteManager } from '$lib/components/sidebar/FavoriteMenu.svelte'
+	import { cacheIdentity } from '$lib/persistedCache.svelte'
 
 	const editRights = shareEditRights(useEditRights())
 
@@ -846,7 +854,19 @@
 		await reloadItems()
 		await tick()
 		homeSelection.dropVanished(renderedBefore)
+		void recentItems.prune($workspaceStore ?? '')
 	}
+
+	// Once per visit and workspace, here rather than in the Recent section, which unmounts
+	// while searching. `cacheIdentity` makes it wait for a user whose session is confirmed.
+	$effect(() => {
+		const workspace = $workspaceStore
+		if (workspace && cacheIdentity())
+			untrack(() => {
+				void recentItems.prune(workspace)
+				favoriteManager.reload?.().catch(() => {})
+			})
+	})
 
 	function filterItemsPathsBaseOnUserFilters(
 		item: TableScript | TableFlow | TableApp | TableRawApp | TableAgent,
@@ -953,6 +973,9 @@
 		!flatList && !searching && ownerFilter == undefined && labelFilter == undefined
 	)
 
+	// Only the unfiltered tree lists folders it holds no rows of.
+	let hideEmptyFoldersOffered = $derived(treeLazyMode && !archived && keepEmptyFolders)
+
 	let listSettingsItems: MenuItem[] = $derived([
 		{
 			displayName: 'Flat list',
@@ -963,10 +986,9 @@
 		{
 			displayName: 'Hide empty folders',
 			description:
-				'Folders with no scripts, flows, apps, agents or data pipelines. They may still hold resources, variables or schedules.',
+				'Folders and your user space with no scripts, flows, apps, agents or data pipelines. They may still hold resources, variables or schedules.',
 			toggle: hideEmptyFolders,
-			// Only the unfiltered tree lists folders it holds no rows of.
-			hide: !treeLazyMode || archived || !keepEmptyFolders,
+			hide: !hideEmptyFoldersOffered,
 			action: () => setHideEmptyFolders(!hideEmptyFolders)
 		},
 		{
@@ -1082,6 +1104,24 @@
 		await folderEditorModule.load()
 		await tick()
 		if (folderEditorDrawer) fn(folderEditorDrawer)
+	}
+	let publishToHubDrawer: PublishFolderToHubDrawer | undefined = $state()
+	async function publishFolderToHub(name: string) {
+		await publishToHubModule.load()
+		await tick()
+		publishToHubDrawer?.open(name)
+	}
+	let deleteFolderModal: DeleteFolderModal | undefined = $state()
+	async function deleteFolder(name: string) {
+		await deleteFolderModule.load()
+		await tick()
+		deleteFolderModal?.open(name)
+	}
+	async function onFolderDeleted(name: string) {
+		const workspace = $workspaceStore
+		createdFolders = createdFolders.filter((f) => !(f.workspace === workspace && f.name === name))
+		await folderNamesRes.refetch()
+		await reloadItemsAndCounts()
 	}
 	let viewCodeTitle: string | undefined = $state()
 	let script: Script | undefined = $state()
@@ -2108,6 +2148,18 @@
 	{opts}
 />
 
+{#if publishToHubModule.current}
+	{@const LoadedPublishToHubDrawer = publishToHubModule.current.default}
+	<LoadedPublishToHubDrawer bind:this={publishToHubDrawer} />
+{/if}
+{#if deleteFolderModule.current}
+	{@const LoadedDeleteFolderModal = deleteFolderModule.current.default}
+	<LoadedDeleteFolderModal
+		bind:this={deleteFolderModal}
+		onDeleted={(name) => void onFolderDeleted(name)}
+	/>
+{/if}
+
 <!-- Permission changes can hide or reveal rows for this user, so a save reloads them. -->
 {#if folderEditorModule.current}
 	{@const LoadedFolderEditorDrawer = folderEditorModule.current.default}
@@ -2172,10 +2224,6 @@
 		<div
 			bind:clientHeight={toolbarHeight}
 			class="sticky top-0 group-has-[[data-composer-open]]/home:top-[var(--home-pinned)] z-10 bg-surface-tertiary transition-colors duration-300 group-has-[[data-composer-open]]/home:bg-surface rounded-t-lg flex flex-wrap gap-2 items-center justify-between px-5 py-3 shrink-0"
-			use:triggerableByAI={{
-				id: 'home-items-list',
-				description: 'Lists of scripts, flows, and apps'
-			}}
 		>
 			<!-- The search takes the row; on a phone it takes a row of its own above the kind
 			     filter and New. -->
@@ -2450,8 +2498,16 @@
 						onManageFolder={$roleCapabilities.visibility.folders
 							? (name) => void withFolderEditor((d) => d.initEdit(name))
 							: undefined}
+						onPublishFolder={$roleCapabilities.visibility.folders &&
+						($userStore?.is_admin || $userStore?.is_super_admin)
+							? (name) => void publishFolderToHub(name)
+							: undefined}
+						onDeleteFolder={$roleCapabilities.visibility.folders
+							? (name) => void deleteFolder(name)
+							: undefined}
 						keepEmptyFolders={keepEmptyFolders && !hideEmptyFolders}
 						{keptFolders}
+						hideEmptySelf={hideEmptyFoldersOffered && hideEmptyFolders}
 					/>
 				{/key}
 			{/if}

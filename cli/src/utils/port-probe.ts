@@ -143,8 +143,11 @@ export async function resolveBindPort(
 }
 
 /**
- * The host string we bind to. Explicit IPv4 — `localhost` resolves to
- * 127.0.0.1 first on every platform we care about, and binding both stacks
- * relies on platform-specific IPV6_V6ONLY behaviour we don't want to debug.
+ * The host string `wmill dev` binds to unless `--host` says otherwise.
+ * Loopback only: the server reads and writes the checkout's files (and, in
+ * proxy mode, hands out the workspace token), so it must not be reachable from
+ * the network. Explicit IPv4 — `localhost` resolves to 127.0.0.1 first on
+ * every platform we care about, and binding both stacks relies on
+ * platform-specific IPV6_V6ONLY behaviour we don't want to debug.
  */
-export const BIND_HOST = "0.0.0.0" as const;
+export const BIND_HOST = "127.0.0.1" as const;

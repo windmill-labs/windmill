@@ -1,8 +1,9 @@
 <script lang="ts">
-	import { tick, untrack } from 'svelte'
+	import { untrack } from 'svelte'
 	import { goto } from '$lib/navigation'
 	import { sendUserToast } from '$lib/toast'
 	import { UserDraft } from '$lib/userDraft.svelte'
+	import { sameAppIcon, type AppIcon } from '$lib/components/apps/appIcon'
 	import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 	import RawAppTemplatePicker, {
 		type RawAppBuildMode,
@@ -143,16 +144,17 @@
 			await runtime.loadRawApp(workspaceId, path, true)
 			return
 		}
-		cell.store.val = setUp
-		// Saved now rather than on the autosave debounce: the editor page reads it back by path.
+		// Saved directly: the editor page reads it back by path. Through this tab's store it would
+		// reach the editor mounted under the picker, which resets `data` to its own data table policy.
 		const key = { workspace: workspaceId, itemKind: 'raw_app' as const, path }
-		UserDraft.save('raw_app', path, runtimeRawAppToDraft(setUp), { workspace: workspaceId })
-		await tick()
-		await UserDraftDbSyncer.flush(key)
-		await UserDraft.forcePersist('raw_app', path, { workspace: workspaceId })
+		await UserDraftDbSyncer.save({ ...key, value: runtimeRawAppToDraft(setUp), immediate: true })
 		const saved = UserDraftDbSyncer.getState(key)
 		if (saved.state === 'failed') {
 			sendUserToast(`Could not save the app: ${saved.failureMessage ?? 'unknown error'}`, true)
+			// Left parked, the syncer would retry this setup on unmount or page close, after the
+			// user may have dismissed the reopened picker or chosen to build with AI instead.
+			UserDraftDbSyncer.dropPending(key)
+			setupSettled = false
 			return
 		}
 		// The session was opened for this app alone; with nothing said in it, it goes.
@@ -316,32 +318,17 @@
 		runtime.manager.contextManager.clearSelectedDomElements(path)
 	}
 
-	// The inline mini-composer over a selected element sends a chat turn; the
-	// element is already an app_dom_selector chip, so it rides along as context.
-	// Mirror the composer: while another send holds the chat — streaming, in
-	// preflight, or waiting for the transcript to be restored — queue it (a second
-	// concurrent sendRequest would race the shared abortController / streaming
-	// buffers) — it auto-sends when the current turn completes.
+	// The inline mini-composer sits over ONE element: with several selected, the model could not
+	// tell which one the prompt is about. Match appPath too, as selectors are generated per app
+	// and collide across them.
 	function onInlinePrompt(selector: string, prompt: string) {
-		// Snapshot the selection synchronously at submit time so a re-selection
-		// during the async send preflight (immediate path) or before the queue
-		// flushes (loading path) can't swap the context. Scope the DOM chips to the
-		// anchored element: the inline prompt sits over ONE element, so with several
-		// selected, drop the others (a multi-select would otherwise send every
-		// selector and the model couldn't tell which one the prompt is about).
-		// Match appPath too — selectors are generated per app and collide across
-		// them, and a restored draft can legitimately hold chips from several apps.
-		// Non-DOM context is kept.
-		const snapshot = runtime.manager.contextManager
+		const { contextManager } = runtime.manager
+		const picks = contextManager
 			.getSelectedContext()
-			.filter(
-				(c) => c.type !== 'app_dom_selector' || (c.selector === selector && c.appPath === path)
-			)
-		if (runtime.manager.loading || runtime.manager.sendInFlight || runtime.manager.sendPending) {
-			runtime.manager.queueMessage(prompt, [], snapshot)
-		} else {
-			void runtime.manager.sendRequest({ instructions: prompt, contextOverride: snapshot })
-		}
+			.filter((c) => c.type === 'app_dom_selector')
+			.filter((c) => c.selector === selector && c.appPath === path)
+		contextManager.removeSelectedDomElement(selector, path)
+		runtime.manager.sendOrQueue(prompt, picks)
 	}
 
 	// The preview host keeps every opened tab mounted, so registering on mount would
@@ -361,7 +348,7 @@
 </script>
 
 {#if cell.saved.val}
-	<DiffDrawer bind:this={diffDrawer} {restoreDeployed} />
+	<DiffDrawer bind:this={diffDrawer} {restoreDeployed} aiChat={runtime.manager} />
 {/if}
 <SessionEditorTarget
 	{runtime}
@@ -408,14 +395,16 @@
 				bind:pendingDraftPath
 				bind:pendingDraftSettings={
 					() => undefined,
-					(s: { labels: string[] } | undefined) => {
-						// The header reports its labels on mount too: only a change reaches the draft.
+					(s: { labels: string[]; icon: AppIcon | null } | undefined) => {
+						// The header reports its settings on mount too: only a change reaches the draft.
 						const v = cell.store.val
 						if (!s || !v) return
 						if ((v.labels ?? []).join('\n') !== s.labels.join('\n')) v.labels = s.labels
+						if (!sameAppIcon(v.icon ?? undefined, s.icon ?? undefined)) v.icon = s.icon
 					}
 				}
 				labels={cell.store.val.labels}
+				icon={cell.store.val.icon ?? undefined}
 				newPath={cell.store.val.draft_path ?? cell.store.val.path}
 				{path}
 				autosaveWorkspace={workspaceId}
@@ -435,6 +424,7 @@
 				onDeploy={(e) => runtime.itemDeployed(workspaceId, 'raw_app', path, e.path)}
 				sidebarCollapsedState={fullscreen ? fullscreenSidebarCollapsed : panelSidebarCollapsed}
 				splitWithPreviewState={fullscreen ? fullscreenSplitWithPreview : panelSplitWithPreview}
+				forceSandbox
 				defaultSplitWithPreview={false}
 				onRuntimeLogRequester={registerRuntimeLogRequester}
 				onRunsProvider={registerRunsProvider}

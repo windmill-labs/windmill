@@ -154,6 +154,46 @@ async runScriptByHashAsync(hash_: string, args: Record<string, any> | null = nul
 async runFlowAsync(path: string | null, args: Record<string, any> | null, scheduledInSeconds: number | null = null, // can only be set to false if this the job will be fully await and not concurrent with any other job // as otherwise the child flow and its own child will store their state in the parent job which will // lead to incorrectness and failures doNotTrackInParent: boolean = true, tag: string | null = null): Promise<string>
 
 /**
+ * Run the deployed flow at `path` with some of its steps overridden, wait for it and return
+ * its result. Meant for test scripts.
+ * 
+ * Each entry of `steps` maps a step id to either:
+ * - a value: the step is skipped and returns that value, or
+ * - a function exported from the calling script's own file: the step runs that function
+ *   instead of its own code, with the step's inputs as arguments (matched by name).
+ * 
+ * A step inside a subflow is named by the path of step ids to it, `"sub:inner"` for step `inner`
+ * of the subflow that step `sub` calls. It applies to every call of that subflow made by the
+ * tested flow and by the subflows it overrides; a subflow left as is still calls the deployed
+ * one. Those subflows, and each one on the way to an override, run as you rather than as their
+ * on-behalf-of identity. Result caching is off for the whole test run.
+ * 
+ * The flow's preprocessor does not run: `args` are what the flow receives after it. A subflow
+ * never runs its own preprocessor, in a test or not. AI agent
+ * tools cannot be overridden; override the agent step instead.
+ * 
+ * @example
+ * export function fakeFetch(url: string) { return { status: 200 } }
+ * export async function main() {
+ *   const result = await wmill.testFlow("f/flows/sync", { user: "a" }, {
+ *     fetch_users: fakeFetch,   // replaced logic
+ *     send_email: "sent",       // mocked result
+ *   });
+ * }
+ * @param path - Flow path in Windmill
+ * @param args - Arguments to pass to the flow
+ * @param steps - Step id to mocked result, or to the function replacing the step
+ * @param verbose - Enable verbose logging
+ * @returns Flow execution result
+ */
+async testFlow(path: string, args: Record<string, any> | null = null, steps: Record<string, any> = {}, verbose: boolean = false): Promise<any>
+
+/**
+ * Like {@link testFlow}, but returns the job id without waiting for the flow to complete.
+ */
+async testFlowAsync(path: string, args: Record<string, any> | null = null, steps: Record<string, any> = {}): Promise<string>
+
+/**
  * Resolve a resource value in case the default value was picked because the input payload was undefined
  * @param obj resource value or path of the resource under the format `$res:path`
  * @returns resource value
@@ -345,10 +385,17 @@ async getPresignedS3PublicUrl(s3Objects: S3Object, { baseUrl, expirySecs }: { ba
 
 /**
  * Get URLs needed for resuming a flow after this step
+ * 
+ * Send `approvalPage` to people who approve: the approval page enforces the step's
+ * approval conditions (sign-in required, required groups, self-approval disabled).
+ * `resume` and `cancel` are standalone capability URLs for programmatic use: whoever
+ * holds one can resume or cancel the step, and the approval conditions are not checked.
+ * 
  * @param approver approver name
  * @param flowLevel if true, generate resume URLs for the parent flow instead of the specific step.
  *                  This allows pre-approvals that can be consumed by any later suspend step in the same flow.
- * @returns approval page UI URL, resume and cancel API URLs for resuming the flow
+ * @returns approval page UI URL (enforces approval conditions), resume and cancel API URLs
+ *          (bypass approval conditions)
  */
 async getResumeUrls(approver?: string, flowLevel?: boolean): Promise<{
   approvalPage: string;
@@ -363,6 +410,47 @@ async getResumeUrls(approver?: string, flowLevel?: boolean): Promise<{
  * @returns jwt token
  */
 async getIdToken(audience: string, expiresIn?: number): Promise<string>
+
+/**
+ * Options for a provider's own client library that send its calls through the models
+ * enabled in the workspace AI settings, with their limits, instead of an AI resource.
+ * `anthropic` gives options for `@anthropic-ai/sdk`, every other provider for `openai`;
+ * `library` overrides that, for Claude models on `azure_foundry`.
+ * Google AI and AWS Bedrock are not served.
+ * @example
+ * const openai = new OpenAI(wmill.getAiSettingsConnection("openai"));
+ * const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
+ * const foundryClaude = new Anthropic(wmill.getAiSettingsConnection("azure_foundry", "anthropic"));
+ */
+getAiSettingsConnection<
+  P extends AiSettingsProvider,
+  L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
+>(provider: P, library?: L): L extends "anthropic" ? AnthropicConnection : OpenAiConnection
+
+/**
+ * `getAiSettingsConnection` laid out for the Vercel AI SDK: `@ai-sdk/anthropic` for
+ * `anthropic`, `@ai-sdk/openai` for every other provider; `library` overrides that.
+ * @example
+ * const openai = createOpenAI(wmill.getVercelAiSettingsConnection("openai"));
+ * const anthropic = createAnthropic(wmill.getVercelAiSettingsConnection("anthropic"));
+ */
+getVercelAiSettingsConnection<
+  P extends AiSettingsProvider,
+  L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
+>(provider: P, library?: L): L extends "anthropic" ? VercelAnthropicConnection : VercelOpenAiConnection
+
+/**
+ * `getAiSettingsConnection` laid out for LangChain: fields for `ChatAnthropic` from
+ * `@langchain/anthropic` for `anthropic`, `ChatOpenAI` from `@langchain/openai` for every
+ * other provider; `library` overrides that.
+ * @example
+ * const gpt = new ChatOpenAI({ model: "gpt-5", ...wmill.getLangchainAiSettingsConnection("openai") });
+ * const claude = new ChatAnthropic({ model: "claude-sonnet-4-5", ...wmill.getLangchainAiSettingsConnection("anthropic") });
+ */
+getLangchainAiSettingsConnection<
+  P extends AiSettingsProvider,
+  L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
+>(provider: P, library?: L): L extends "anthropic" ? LangchainAnthropicConnection : LangchainOpenAiConnection
 
 /**
  * Convert a base64-encoded string to Uint8Array
@@ -531,6 +619,11 @@ waitForApproval(options?: { timeout?: number; form?: object; selfApproval?: bool
  * 
  * `resume` and `cancel` are step-bound; `approvalPage` is not — it opens the job's
  * approval page, which acts on whichever approval is pending when it is used.
+ * 
+ * Only `approvalPage` enforces the step's approval conditions (e.g. `selfApproval:
+ * false`). `resume` and `cancel` are standalone capability URLs: whoever holds one
+ * can resume or cancel the step. When the step sets approval conditions, send
+ * `approvalPage` to approvers instead (the example below assumes none).
  * 
  * @example
  * const urls = await step("urls", () => getApprovalUrls("manager"));

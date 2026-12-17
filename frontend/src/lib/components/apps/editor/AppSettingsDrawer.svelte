@@ -14,7 +14,7 @@
 	import { appOnBehalfOfTooltip } from '$lib/components/itemSettings/onBehalfOf'
 	import SettingToggle from '$lib/components/itemSettings/SettingToggle.svelte'
 	import SettingIcons from '$lib/components/itemSettings/SettingIcons.svelte'
-	import { getAppMetadataBadges, getAppPermissionBadges } from './appSettingsBadges'
+	import { getAppPermissionBadges } from './appSettingsBadges'
 	import PathMoveNote from '$lib/components/itemSettings/PathMoveNote.svelte'
 	import { FRONTEND_SDK_SCOPES, sdkScopesToConfirm } from '$lib/components/raw_apps/sdkScopes'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
@@ -23,6 +23,8 @@
 	import DeployedAppAccess from '$lib/components/itemSettings/DeployedAppAccess.svelte'
 	import { accessModeOf } from '$lib/components/itemSettings/appAccess'
 	import { AppService, type AppWithLastVersion } from '$lib/gen'
+	import AppIconEditButton from './AppIconEditButton.svelte'
+	import type { AppIcon } from '$lib/components/apps/appIcon'
 
 	const operatingWorkspaceStore = useOperatingWorkspace()
 	const roleCaps = useRoleCapabilities()
@@ -39,6 +41,7 @@
 		newEditedPath = $bindable(),
 		newPath,
 		labels = $bindable(),
+		icon = $bindable(),
 		rawApp = false,
 		newApp = false,
 		operatingWorkspace = undefined,
@@ -55,6 +58,7 @@
 		newEditedPath: string
 		newPath: string
 		labels?: string[] | undefined
+		icon?: AppIcon | undefined
 		// Only raw apps are offered frontend API access, which exists for sandboxed raw apps.
 		rawApp?: boolean
 		/** True while the editor is on a draft-only URL (`/edit/u/{user}/draft_{uuid}`
@@ -100,15 +104,29 @@
 			loadDeployedApp().catch(() => {})
 		}
 	})
+
+	// Only an app that was not isolated when new apps started running isolated may turn it off; the server
+	// holds every other one to it.
+	const sandboxLoading = $derived(!!deployedPath && !deployedApp)
+	const sandboxLocked = $derived(
+		composeOnlyApps || (!sandboxLoading && deployedApp?.sandbox_optional !== true)
+	)
 </script>
 
 {#snippet sandboxHint()}
 	{#if composeOnlyApps}
 		Required for apps composed by your role, and cannot be turned off.
+	{:else if sandboxLocked}
+		New apps always run isolated; this cannot be turned off. {rawApp
+			? 'The app reaches Windmill through the frontend API access below.'
+			: 'The app reaches Windmill through its components.'}
 	{:else}
 		<Alert type="warning" title="Not isolated" size="xs">
-			The app's frontend code runs with each viewer's full Windmill permissions. A future version
-			will ask viewers to approve this. Keep isolation off only if the app needs it.
+			The app's frontend code runs with each viewer's full Windmill permissions, so viewers other
+			than its deployer are asked to trust each new version or open it isolated. Keep isolation off
+			only if the app needs it. Viewers who are not members of this workspace (public link, guests,
+			other workspaces) always get the isolated render, whatever this setting says. Test a public
+			app from a private window.
 		</Alert>
 	{/if}
 {/snippet}
@@ -117,64 +135,73 @@
 	<DrawerContent noPadding title="Settings" on:close={() => (open = false)}>
 		<div bind:this={body} class="h-full overflow-y-auto">
 			<div class="flex flex-col gap-10 p-4 pb-8">
-				<Section label="Metadata">
-					{#snippet labelExtra()}
-						<SettingIcons badges={getAppMetadataBadges(labels)} />
-					{/snippet}
-					<div class="flex flex-col gap-6">
-						<Label label="Summary" for="app-summary">
-							<!-- svelte-ignore a11y_autofocus -->
-							<TextInput
-								inputProps={{
-									id: 'app-summary',
-									autofocus: true,
-									placeholder: 'Short summary to be displayed when listed',
-									onkeydown: (e) => {
-										e.stopPropagation()
-									},
-									onkeyup: () => {
-										if (appPath == '' && summary?.length > 0 && !dirtyPath) {
-											path?.setName(
-												summary
-													.toLowerCase()
-													.replace(/[^a-z0-9_]/g, '_')
-													.replace(/-+/g, '_')
-													.replace(/^-|-$/g, '')
-											)
+				<div class="flex flex-col gap-6">
+					<Label label="Summary" for="app-summary">
+						<!-- The icon sits inside the field, before the text it names. -->
+						<div class="relative">
+							<div class="absolute left-1.5 top-1/2 z-[1] flex -translate-y-1/2">
+								<AppIconEditButton
+									bind:icon
+									workspace={opWs ?? ''}
+									path={newEditedPath}
+									size={20}
+								/>
+							</div>
+							<div>
+								<!-- svelte-ignore a11y_autofocus -->
+								<TextInput
+									class="!pl-9"
+									inputProps={{
+										id: 'app-summary',
+										autofocus: true,
+										placeholder: 'Short summary to be displayed when listed',
+										onkeydown: (e) => {
+											e.stopPropagation()
+										},
+										onkeyup: () => {
+											if (appPath == '' && summary?.length > 0 && !dirtyPath) {
+												path?.setName(
+													summary
+														.toLowerCase()
+														.replace(/[^a-z0-9_]/g, '_')
+														.replace(/-+/g, '_')
+														.replace(/^-|-$/g, '')
+												)
+											}
 										}
-									}
-								}}
-								bind:value={summary}
-							/>
-						</Label>
-						<div data-setting="labels" class="-mt-4"><LabelsInput bind:labels /></div>
-						<Label label="Path">
-							{#snippet header()}
-								<Tooltip
-									documentationLink="https://www.windmill.dev/docs/core_concepts/roles_and_permissions#path"
-								>
-									The unique identifier of the app in the workspace that defines permissions
-								</Tooltip>
-							{/snippet}
-							<Path
-								bind:this={path}
-								bind:dirty={dirtyPath}
-								bind:error={pathError}
-								bind:path={newEditedPath}
-								initialPath={newPath}
-								namePlaceholder="app"
-								kind="app"
-								autofocus={false}
-								workspaceOverride={operatingWorkspace}
-							/>
-							<PathMoveNote
-								kind="app"
-								deployedPath={newApp ? undefined : savedApp?.path}
-								path={newEditedPath}
-							/>
-						</Label>
-					</div>
-				</Section>
+									}}
+									bind:value={summary}
+								/>
+							</div>
+						</div>
+					</Label>
+					<div data-setting="labels" class="-mt-4"><LabelsInput bind:labels /></div>
+					<Label label="Path">
+						{#snippet header()}
+							<Tooltip
+								documentationLink="https://www.windmill.dev/docs/core_concepts/roles_and_permissions#path"
+							>
+								The unique identifier of the app in the workspace that defines permissions
+							</Tooltip>
+						{/snippet}
+						<Path
+							bind:this={path}
+							bind:dirty={dirtyPath}
+							bind:error={pathError}
+							bind:path={newEditedPath}
+							initialPath={newPath}
+							namePlaceholder="app"
+							kind="app"
+							autofocus={false}
+							workspaceOverride={operatingWorkspace}
+						/>
+						<PathMoveNote
+							kind="app"
+							deployedPath={newApp ? undefined : savedApp?.path}
+							path={newEditedPath}
+						/>
+					</Label>
+				</div>
 
 				<Section label="Who can open the app">
 					<div class="flex flex-col gap-2">
@@ -213,7 +240,7 @@
 				<Section label="Permissions">
 					{#snippet labelExtra()}
 						<SettingIcons
-							badges={getAppPermissionBadges(policy, composeOnlyApps || policy.sandbox == true)}
+							badges={getAppPermissionBadges(policy, sandboxLocked || policy.sandbox !== false)}
 						/>
 					{/snippet}
 					<div class="flex flex-col gap-6">
@@ -232,12 +259,14 @@
 						<SettingToggle
 							setting="sandbox"
 							label="Sandbox isolation"
-							tooltip="Controls what the app's browser-side code can reach in each viewer's browser, separately from who its runnables run as. A sandboxed app gets a narrowly scoped token on every surface, public URL and in-workspace. On by default for new apps. Turn it off only if the app needs IndexedDB, third-party sign-in or OAuth redirects."
-							checked={composeOnlyApps || policy.sandbox == true}
-							disabled={composeOnlyApps}
-							hint={composeOnlyApps || policy.sandbox != true ? sandboxHint : undefined}
+							tooltip="Controls what the app's browser-side code can reach in each viewer's browser, separately from who its runnables run as. A sandboxed app gets a narrowly scoped token on every surface, public URL and in-workspace. New apps always run isolated. An app that was not isolated before that may turn it off if it needs IndexedDB, third-party sign-in or OAuth redirects. Viewers who are not members of this workspace (public link, guests, other workspaces) always get the isolated render, whatever this setting says."
+							checked={sandboxLocked || policy.sandbox !== false}
+							disabled={sandboxLocked || sandboxLoading}
+							hint={sandboxLocked || (!sandboxLoading && policy.sandbox === false)
+								? sandboxHint
+								: undefined}
 							onchange={(on) => {
-								policy.sandbox = on || undefined
+								policy.sandbox = on
 								// Counted where the toggle is flipped rather than where the policy is
 								// persisted, so a choice made before the first deploy counts too.
 								logFeatureUsage('app_sandbox', 'toggled', {

@@ -14,7 +14,7 @@
 
 <script lang="ts">
 	import { twMerge } from 'tailwind-merge'
-	import Modal2 from '../modal/Modal2.svelte'
+	import ImageViewer from './ImageViewer.svelte'
 
 	interface Props {
 		/** Source of both the inline thumbnail and the expanded view. */
@@ -25,9 +25,12 @@
 		title?: string
 		/** Classes for the inline thumbnail — sizing, border, radius. */
 		class?: string
+		/** Opens the image in a viewer elsewhere (a session's preview panel), offered as a
+		 * button in the expanded view. */
+		onOpen?: () => void
 	}
 
-	let { src, alt = '', title, class: className = '' }: Props = $props()
+	let { src, alt = '', title, class: className = '', onOpen }: Props = $props()
 
 	let isOpen = $state(false)
 
@@ -69,13 +72,4 @@
 	}}
 />
 
-<Modal2
-	bind:isOpen
-	title={title || alt || 'Image'}
-	fixedHeight="adaptive"
-	css={{ popup: { style: 'width: auto;' } }}
->
-	<!-- Capped, never stretched: the image keeps its natural size up to the
-	     viewport bound, so a small source gains room without turning blurry. -->
-	<img {src} {alt} class="max-h-[75vh] max-w-[80vw] object-contain mx-auto" />
-</Modal2>
+<ImageViewer bind:isOpen {src} {alt} {title} onOpenInPreview={onOpen} />

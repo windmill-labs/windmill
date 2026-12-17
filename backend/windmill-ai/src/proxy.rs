@@ -10,6 +10,12 @@ use crate::utils::AI_HTTP_HEADERS;
 
 pub mod fim;
 
+/// Sent by a worker calling the proxy for a step that uses the workspace AI settings. Such a
+/// call is served from the AI settings only, never from a named resource or the free tier, and
+/// is sent upstream once. The agent step retries it itself, so each retry shows in the job
+/// log; decisions and compaction send once, as they do with a named resource.
+pub const AI_SETTINGS_ONLY_HEADER: &str = "x-windmill-ai-settings";
+
 /// Inputs needed to transform an OpenAI-compatible proxy request for a provider.
 pub struct ProxyBuildArgs<'a> {
     pub method: &'a Method,
@@ -205,7 +211,22 @@ pub fn retain_effective_credentials(
 pub fn common_outbound_headers(
     credentials: &ProviderCredentials,
 ) -> impl Iterator<Item = (String, String)> + '_ {
-    AI_HTTP_HEADERS
+    outbound_headers(&AI_HTTP_HEADERS, credentials)
+}
+
+/// `AI_HTTP_HEADERS` are for the provider, so a call to the instance's own AI proxy leaves them
+/// out too: the proxy adds the API's when it calls the provider, and an `Authorization` among
+/// them would reach the API ahead of the job token it authenticates with.
+pub(crate) fn outbound_headers<'a>(
+    global: &'a [(String, String)],
+    credentials: &'a ProviderCredentials,
+) -> impl Iterator<Item = (String, String)> + 'a {
+    let global = if credentials.instance_headers && !credentials.windmill_ai_proxy {
+        global
+    } else {
+        &[]
+    };
+    global
         .iter()
         .map(|(name, value)| (name.clone(), value.clone()))
         .chain(
@@ -286,9 +307,30 @@ mod tests {
             aws_session_token: None,
             oidc_role_arn: None,
             anthropic_federation: None,
+            vertex_workload_identity: None,
             platform: AIPlatform::Standard,
             custom_headers: HashMap::new(),
+            request_overrides: Default::default(),
+            windmill_ai_proxy: false,
+            instance_headers: true,
         }
+    }
+
+    #[test]
+    fn instance_headers_follow_the_credentials() {
+        let global = [("X-Gateway".to_string(), "secret".to_string())];
+        let mut credentials = credentials(AIProvider::OpenAI, "https://example.com");
+        credentials
+            .custom_headers
+            .insert("X-Own".to_string(), "own".to_string());
+        let names = |c: &ProviderCredentials| {
+            outbound_headers(&global, c)
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&credentials), ["X-Gateway", "X-Own"]);
+        credentials.instance_headers = false;
+        assert_eq!(names(&credentials), ["X-Own"]);
     }
 
     #[test]

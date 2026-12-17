@@ -9,6 +9,7 @@ import {
 import type { PermissionedAsContext } from "../../core/permissioned_as.ts";
 import { buildPermissionedAsContext } from "../../core/permissioned_as.ts";
 import { applyExtraPermsDiff } from "../../core/extra_perms.ts";
+import { ciTestBatchDeployed, ciTestBatchSkip } from "../../core/ci_test_batch.ts";
 import { writeFile, stat, mkdir } from "node:fs/promises";
 import { Buffer } from "node:buffer";
 import { colors } from "@cliffy/ansi/colors";
@@ -73,7 +74,11 @@ import { createTarBlob, type TarEntry } from "../../utils/tar.ts";
 import { withEsbuild } from "../../utils/esbuild_loader.ts";
 
 import { execSync } from "node:child_process";
-import { NewScript, Script, ScriptModule } from "../../../gen/types.gen.ts";
+import {
+  ListableScript,
+  NewScript,
+  ScriptModule,
+} from "../../../gen/types.gen.ts";
 import {
   isRawAppBackendPath as isRawAppBackendPathInternal,
   isAppInlineScriptPath as isAppInlineScriptPathInternal,
@@ -840,6 +845,19 @@ export async function readModulesFromDisk(
       const relPath = relPrefix ? relPrefix + "/" + entry.name : entry.name;
       const isTopLevel = relPrefix === "";
 
+      // A resource whose path lies under the project's folder is written there by a
+      // pull, but it is its own item, possibly someone else's: not a project file.
+      if (
+        verbatim &&
+        (entry.isDirectory()
+          ? entry.name.endsWith(".fileset")
+          : isFileResource(entry.name) || /\.resource\.(json|ya?ml)$/.test(entry.name))
+      ) {
+        log.warn(
+          `Skipping ${relPath}: a resource stored under the dbt project's folder is not part of the project`,
+        );
+        continue;
+      }
       if (entry.isDirectory()) {
         // A configured `target-path` may be nested (`build/target`), so the
         // comparison is on the project-relative path, not the entry name.
@@ -1002,7 +1020,9 @@ async function createScript(
   // skip_if_noop asks the backend to treat deploys identical to the parent
   // (same content, lockfile, and metadata) as a no-op, so the CLI does not
   // produce phantom git-sync / promotion commits on re-pushes.
-  const skipIfNoop = "skip_if_noop=true";
+  const skipIfNoop =
+    "skip_if_noop=true" +
+    (ciTestBatchSkip().skipCiTests ? "&skip_ci_tests=true" : "");
   const extraHeaders = getHeaders();
   if (!bundleContent) {
     try {
@@ -1027,6 +1047,7 @@ async function createScript(
           `${req.status} - ${req.statusText} - ${await req.text()}`
         );
       }
+      logDeployWarnings(body.path, req);
     } catch (e: any) {
       throw Error(
         `Script creation for ${body.path} with parent ${
@@ -1066,8 +1087,24 @@ async function createScript(
         } - ${await req.text()} `
       );
     }
+    logDeployWarnings(body.path, req);
   }
+  ciTestBatchDeployed("script", body.path);
   return performance.now() - start;
+}
+
+/** What the server saved the script without, such as a CI test reference it dropped. */
+function logDeployWarnings(path: string, res: Response) {
+  // Repeated headers arrive joined by ", "; the server percent-encodes each value's commas.
+  const raw = res.headers.get("x-windmill-warning");
+  if (!raw) return;
+  for (const part of raw.split(", ")) {
+    let msg = part;
+    try {
+      msg = decodeURIComponent(part);
+    } catch {}
+    log.warn(`${path}: ${msg}`);
+  }
 }
 
 /**
@@ -1379,7 +1416,7 @@ async function list(
 
   let page = 0;
   const perPage = 10;
-  const total: Script[] = [];
+  const total: ListableScript[] = [];
   while (true) {
     const res = await wmill.listScripts({
       workspace: workspace.workspaceId,
@@ -1400,10 +1437,10 @@ async function list(
     console.log(JSON.stringify(total));
   } else {
     new Table()
-      .header(["path", "summary", "language", "created by"])
+      .header(["path", "summary", "language", "created at"])
       .padding(2)
       .border(true)
-      .body(total.map((x) => [x.path, x.summary, x.language, x.created_by]))
+      .body(total.map((x) => [x.path, x.summary, x.language, x.created_at]))
       .render();
   }
 }

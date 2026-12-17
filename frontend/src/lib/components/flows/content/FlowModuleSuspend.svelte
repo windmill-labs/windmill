@@ -67,6 +67,23 @@
 		}
 	})
 
+	// A step saved with `user_auth_required` but no group list (written by hand, the CLI or the
+	// AI) leaves the group picker with no value to edit, so it renders nothing. An empty static
+	// list is what the login toggle seeds and means the same as no list.
+	$effect(() => {
+		if (
+			suspendTabSelected === 'permissions' &&
+			flowModule.suspend?.user_auth_required &&
+			flowModule.suspend.user_groups_required === undefined
+		) {
+			untrack(() => {
+				if (flowModule.suspend) {
+					flowModule.suspend.user_groups_required = { type: 'static', value: [] }
+				}
+			})
+		}
+	})
+
 	$effect(() => {
 		// If the schema is empty, remove the form
 		if (Object.keys(flowModule?.suspend?.resume_form?.schema?.properties ?? {}).length === 0) {
@@ -181,6 +198,22 @@
 					<Toggle
 						size="xs"
 						textClass="text-xs font-normal text-primary"
+						disabled={!flowModule.suspend}
+						checked={Boolean(flowModule.suspend?.show_on_home)}
+						options={{
+							right: "List on approvers' home",
+							rightTooltip:
+								'A run waiting on this step shows on the home page of everyone who can approve it. Leave off when the request is sent through Slack, Discord or email.'
+						}}
+						on:change={(e) => {
+							if (flowModule.suspend) {
+								flowModule.suspend.show_on_home = e.detail
+							}
+						}}
+					/>
+					<Toggle
+						size="xs"
+						textClass="text-xs font-normal text-primary"
 						options={{
 							right: 'Continue on disapproval/timeout',
 							rightTooltip: `Instead of failing the flow and bubbling up the error, continue to the next step which would allow to put a branchone right after to handle both cases separately. 
@@ -260,7 +293,7 @@
 							<div class="flex items-center justify-between gap-2">
 								<span class="text-xs font-bold"
 									>Require approvers to be members of one of the following user groups (leave empty
-									for any)
+									for anyone signed in who has the approval link or can see the run)
 								</span>
 								<ManageGroupsLink onReturn={loadGroups} />
 							</div>

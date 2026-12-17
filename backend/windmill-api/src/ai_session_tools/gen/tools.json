@@ -79,7 +79,7 @@
 					"type": "string"
 				},
 				"job_trigger_kind": {
-					"description": "Runs: filter by how the job was triggered — one of webhook, default_email, http, websocket, kafka, email, nats, mqtt, amqp, sqs, postgres, schedule, gcp, azure, google, github, asset, freshness, app. comma-separate to match several values, or prefix each with ! to exclude them instead (never mix included and excluded values in one filter). (e.g. '!schedule' to hide scheduled runs)",
+					"description": "Runs: filter by how the job was triggered — one of webhook, http, websocket, kafka, email, nats, mqtt, amqp, sqs, postgres, schedule, gcp, azure, google, github, asset, freshness, app, ui, job. comma-separate to match several values, or prefix each with ! to exclude them instead (never mix included and excluded values in one filter). (e.g. '!schedule' to hide scheduled runs)",
 					"type": "string"
 				},
 				"label": {
@@ -216,7 +216,7 @@
 			"type": "object",
 			"properties": {
 				"subject": {
-					"description": "What to get authoring instructions for: a workspace item type (script, flow, resource, app), \"agent\" for a saved AI agent (an `ai_agent` resource, as the Agents page lists it), \"pipeline\" for building a data pipeline (a DAG of annotated scripts wired by storage assets — NOT a flow), or \"datatable\" for how data tables work (schema changes and migrations, roles and permissions) plus the wmill.datatable() SQL SDK used inside runnables, or \"workspace_settings\" for the keys and rules of the workspace settings (admins only). Schedules, triggers, and variables don't need instructions — their tool schemas describe everything.",
+					"description": "What to get authoring instructions for: a workspace item type (script, flow, resource, app), \"agent\" for a saved AI agent (an `ai_agent` resource, as the Agents page lists it), \"pipeline\" for building a data pipeline (a DAG of annotated scripts wired by storage assets — NOT a flow), or \"datatable\" for how data tables work (schema changes and migrations, roles and permissions) plus the wmill.datatable() SQL SDK used inside runnables, \"workspace_settings\" for the keys and rules of the workspace settings (admins only), \"display\" for the tables and charts a return value renders as, or \"code_mode\" for doing a task the user asks for against the systems the workspace connects to by running code, then saving it to reuse. Schedules, triggers, and variables don't need instructions — their tool schemas describe everything.",
 					"type": "string",
 					"enum": [
 						"script",
@@ -226,7 +226,9 @@
 						"agent",
 						"datatable",
 						"pipeline",
-						"workspace_settings"
+						"workspace_settings",
+						"display",
+						"code_mode"
 					]
 				},
 				"language": {
@@ -397,8 +399,84 @@
 		"read_only": true
 	},
 	{
+		"name": "request_secret",
+		"description": "Ask the user for secrets (API key, token, password) through a secure input card in Windmill (in an external client, a link to it). The values are saved as drafts of secret variables, encrypted, and never reach you. With resource_type it connects a service: the card shows the fields you prepared and asks for all its secrets, one confirmation saves them and a draft of the resource, and you get back \"$res:<path>\", with a connection test result for the types tested without a deploy. Runs read only deployed items, so the drafts must be deployed before anything uses them. Without resource_type it asks for one secret and you get back \"$var:<path>\". Never ask in the conversation for a value the card takes, secret or not: leave a field you do not know as an empty string in resource_value. Use it for every secret the user has not given you, rather than a placeholder variable for them to fill. A secret the user gave you goes in a secret variable with write_variable, referenced as \"$var:<path>\", never inline in a resource.",
+		"parameters": {
+			"type": "object",
+			"properties": {
+				"path": {
+					"description": "With resource_type, the resource's path; otherwise the secret variable's. Refused if taken, unless replace is set.",
+					"type": "string",
+					"minLength": 1
+				},
+				"replace": {
+					"description": "Set only when the user asked to replace what is at path.",
+					"type": "boolean"
+				},
+				"label": {
+					"description": "What the user is giving or connecting, as they would name it: \"OpenAI API key\" for a bare secret, \"OpenAI\" for a resource.",
+					"type": "string",
+					"minLength": 1
+				},
+				"description": {
+					"description": "One short sentence on what it is used for. Becomes the description of what is saved.",
+					"type": "string"
+				},
+				"help_text": {
+					"description": "Markdown shown on the card: two or three numbered steps to get the values at the user's provider, linking its page when you know it. Include what Windmill needs that the provider's default does not give, e.g. for Supabase the Session pooler string, since the direct host is IPv6-only.",
+					"type": "string"
+				},
+				"resource_type": {
+					"description": "To connect a service: its resource type.",
+					"type": "string"
+				},
+				"resource_value": {
+					"description": "With resource_type: the resource's non-secret fields, matching the type's schema, as literal values (no \"$var:\" or \"$res:\" references). The user can correct them on the card.",
+					"type": "object",
+					"propertyNames": {
+						"type": "string"
+					},
+					"additionalProperties": {}
+				},
+				"secret_fields": {
+					"description": "With resource_type: every secret field of the resource (passwords, keys, tokens; not usernames or hosts).",
+					"minItems": 1,
+					"type": "array",
+					"items": {
+						"type": "object",
+						"properties": {
+							"field": {
+								"description": "The secret field, e.g. \"api_key\".",
+								"type": "string",
+								"minLength": 1
+							},
+							"label": {
+								"description": "Its label on the card; defaults to the key in words.",
+								"type": "string"
+							}
+						},
+						"required": [
+							"field"
+						],
+						"additionalProperties": false
+					}
+				},
+				"connection_string": {
+					"description": "With resource_type \"postgresql\": open the card on a connection string rather than the fields, as for Supabase or Neon. The user can switch.",
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"path",
+				"label"
+			],
+			"additionalProperties": false
+		},
+		"read_only": false
+	},
+	{
 		"name": "update_user_instructions",
-		"description": "Modify your own persistent personal instructions for the Global assistant. Use when the user asks you to remember a preference, always/never do something, or change/stop a behavior. Edits only the user-level instructions (the USER INSTRUCTIONS block, not workspace-level); changes persist in this browser and take effect on your next message.",
+		"description": "Modify your own persistent personal instructions for the Global assistant. Use when the user asks you to remember a preference, always/never do something, or change/stop a behavior. Edits only the user-level instructions (the USER INSTRUCTIONS block, not workspace-level); changes persist in this browser and take effect on your next message once the user accepts them.",
 		"parameters": {
 			"type": "object",
 			"properties": {
@@ -463,7 +541,7 @@
 					}
 				},
 				"query": {
-					"description": "Optional case-insensitive path or summary search string.",
+					"description": "Optional search words matched against path and summary. Scripts and flows are searched across the whole workspace, every word in any order; other types are filtered by the whole string.",
 					"type": "string"
 				},
 				"path_prefix": {
@@ -593,7 +671,7 @@
 					"type": "string"
 				},
 				"language": {
-					"description": "Script language.",
+					"description": "Script language. Required with `content`.",
 					"type": "string",
 					"enum": [
 						"python3",
@@ -624,8 +702,16 @@
 					]
 				},
 				"content": {
-					"description": "Full script source code.",
+					"description": "Full script source code. Required to create a script; omit with `language` to change only `settings` and keep the current code.",
 					"type": "string"
+				},
+				"settings": {
+					"description": "Script settings to change, as `read_workspace_item` shows them under `settings`; keys left out keep their value, `null` clears one. Keys: description, kind, tag, labels, envs, timeout, priority, concurrent_limit, concurrency_time_window_s, concurrency_key, on_concurrency_limit, debounce_delay_s, debounce_key, debounce_args_to_accumulate, max_total_debouncing_time, max_total_debounces_amount, cache_ttl, cache_ignore_s3_path, delete_after_secs, dedicated_worker, restart_unless_cancelled, visible_to_runner_only.",
+					"type": "object",
+					"propertyNames": {
+						"type": "string"
+					},
+					"additionalProperties": {}
 				},
 				"override": {
 					"description": "Overwrite the server draft even if it changed externally since you last read it (resolve a save conflict, your version wins).",
@@ -633,9 +719,7 @@
 				}
 			},
 			"required": [
-				"path",
-				"language",
-				"content"
+				"path"
 			],
 			"additionalProperties": false
 		},
@@ -1054,6 +1138,51 @@
 		"read_only": false
 	},
 	{
+		"name": "test_run_code",
+		"description": "Run code as a preview job in the workspace, without writing a draft first. To keep code that worked, write it as a script with write_script. It runs with exactly the `args` you send. When the user asked for this run, show it to them with show_run, if you have it.",
+		"parameters": {
+			"type": "object",
+			"properties": {
+				"code": {
+					"description": "The whole script: a `main` function whose parameters are its inputs, in the language given.",
+					"type": "string"
+				},
+				"language": {
+					"description": "A Windmill script language such as bun, python3 or deno. Defaults to bun.",
+					"type": "string"
+				},
+				"args": {
+					"description": "Arguments to pass to the runnable. Omit or pass null when no arguments are needed. An argument typed as a resource (format \"resource-<type>\" in the input schema) takes the bare string \"$res:<path>\" as its whole value — never an object wrapper like {\"$res\": \"<path>\"}, and never a plain path, both of which reach the runnable unresolved. Same for a variable, with \"$var:<path>\". The prefixed string can also sit in a nested field, e.g. {\"gh_auth\": {\"token\": \"$var:g/all/gh_token\"}}. When the input schema carries a top-level \"prompt_for_ai\", it is the author's own instructions for choosing these arguments: follow it.",
+					"anyOf": [
+						{
+							"type": "object",
+							"propertyNames": {
+								"type": "string"
+							},
+							"additionalProperties": {}
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"background": {
+					"description": "Run in the background without waiting. Set true for jobs you expect to be long (deploys, backfills, big queries): the result gives its job id, to follow with get_run. Leave unset for normal runs, which wait briefly and only background automatically if slow.",
+					"type": "boolean"
+				},
+				"wait_seconds": {
+					"description": "How many seconds to wait for the job in-turn before it keeps running in the background. Defaults to 15. Raise it (capped at 120) for a job you expect to finish in, say, 30–60s and want the result in this same turn. Ignored when background is true. Do not use this to poll — larger values just hold the turn longer.",
+					"type": "number"
+				}
+			},
+			"required": [
+				"code"
+			],
+			"additionalProperties": false
+		},
+		"read_only": false
+	},
+	{
 		"name": "run_script",
 		"description": "Run a DEPLOYED script for real, under the user's own permissions. It runs with exactly the `args` you send. For a secret argument prefer `$var:<path>` naming an existing workspace variable; a literal also works, but stays in this conversation. A required file is the user's to attach, so call this even when you cannot supply one rather than asking in chat. Use only when the user names the deployed version (\"the deployed X\", \"in production\", \"for real\"). Then show the run to the user with show_run, if you have it.",
 		"parameters": {
@@ -1406,6 +1535,56 @@
 		"read_only": false
 	},
 	{
+		"name": "list_pending_approvals",
+		"description": "List the flow runs suspended on an approval step that the user can approve or deny, newest first, leaving out those the user already approved. Each entry gives the run's job_id, the flow, the approval step, who started it and how many approvals it has of those it needs. Answer one with approve_run.",
+		"parameters": {
+			"type": "object",
+			"properties": {
+				"path": {
+					"description": "Only runs of the flow at this exact path.",
+					"type": "string"
+				}
+			},
+			"additionalProperties": false,
+			"required": []
+		},
+		"read_only": true
+	},
+	{
+		"name": "approve_run",
+		"description": "Approve or deny a flow run suspended on an approval step, as the user. Approving resumes the run (once it has all the approvals it needs); denying stops it. Only answer an approval the user asked you to answer, naming the run: never approve on your own judgment. If the step has a form, put the user's values in payload; fields left out keep their defaults. Where the user is shown an approval card, they review the form and decide there, and the result says what they chose. Otherwise an approval without payload on a step with a form approves nothing and returns the form (its fields, defaults, options and the step's description): fill it with the user, then call again with its values in payload.",
+		"parameters": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"description": "The suspended run to answer: a job_id from list_pending_approvals.",
+					"type": "string"
+				},
+				"approved": {
+					"description": "false denies the approval, which stops the flow. Defaults to true.",
+					"type": "boolean"
+				},
+				"payload": {
+					"description": "The approval form's values, when the approval step has a form: the flow's later steps read them as `resume`. `{}` approves with the form's defaults.",
+					"type": "object",
+					"propertyNames": {
+						"type": "string"
+					},
+					"additionalProperties": {}
+				},
+				"reason": {
+					"description": "Why the run is denied, recorded in the audit log.",
+					"type": "string"
+				}
+			},
+			"required": [
+				"id"
+			],
+			"additionalProperties": false
+		},
+		"read_only": false
+	},
+	{
 		"name": "deploy_workspace_item",
 		"description": "Deploy a draft to the workspace. Mutates the workspace.",
 		"parameters": {
@@ -1740,7 +1919,7 @@
 	},
 	{
 		"name": "write_variable",
-		"description": "Create or edit a draft variable. Editing is a partial update: pass only the fields you are changing. You can never read the value of a variable, so to edit a secret variable you MUST omit value — any value you pass replaces the stored secret. FAILS if you pass a \"$var:\" self-reference as the value, or un-secret a variable without giving its new value.",
+		"description": "Create or edit a draft variable. Editing is a partial update: pass only the fields you are changing. You can never read the value of a variable, so to edit a secret variable you MUST omit value — any value you pass replaces the stored secret. FAILS if you pass a \"$var:\" self-reference as the value, or un-secret a variable without giving its new value. For a secret the user has not given you, call request_secret instead.",
 		"parameters": {
 			"type": "object",
 			"properties": {
@@ -2263,6 +2442,34 @@
 		"read_only": false
 	},
 	{
+		"name": "set_app_access",
+		"description": "Change who can open a DEPLOYED app and run its backend runnables, as its Share dialog does. Applies immediately, without a deploy. A new app takes the access the user picks on the deploy card instead.",
+		"parameters": {
+			"type": "object",
+			"properties": {
+				"path": {
+					"description": "Workspace path of the deployed app.",
+					"type": "string"
+				},
+				"access": {
+					"description": "\"publisher\": workspace members only. \"guest\": anyone the instance's identity provider authenticates, member or not. \"anonymous\": anyone with the URL, without logging in.",
+					"type": "string",
+					"enum": [
+						"publisher",
+						"guest",
+						"anonymous"
+					]
+				}
+			},
+			"required": [
+				"path",
+				"access"
+			],
+			"additionalProperties": false
+		},
+		"read_only": false
+	},
+	{
 		"name": "test_run_app_runnable",
 		"description": "Run one of an app's backend runnables with test arguments, the way the editor preview runs it. An inline runnable executes the draft code; a path runnable executes the deployed script/flow it points at. A deployed app runs under its stored policy instead, so this does not prove the runnable is reachable once deployed.",
 		"parameters": {
@@ -2551,6 +2758,204 @@
 			"required": []
 		},
 		"read_only": true
+	},
+	{
+		"name": "list_s3_files",
+		"description": "List one folder of the workspace's object storage (S3, Azure Blob or GCS): its subfolders, and its files with size and last modified time. Call again with a subfolder as `prefix` to go deeper, and with `next_page_token` for the rest of a long folder. A call at the root also returns `storages`, the names of the workspace's secondary storages. Each file is an S3 object `{ s3, storage? }`, the shape a script or flow takes as an S3 file input. Only what the user may list is returned, as in the workspace's S3 file browser.",
+		"parameters": {
+			"type": "object",
+			"properties": {
+				"storage": {
+					"description": "Name of a secondary storage, as list_s3_files returns them in `storages`. Omit for the workspace's primary storage.",
+					"type": "string"
+				},
+				"prefix": {
+					"description": "Folder to list, e.g. `charts/` or `charts/2026/`. Omit for the root.",
+					"type": "string"
+				},
+				"page_token": {
+					"description": "The `next_page_token` of a previous call, for the rest of the same folder.",
+					"type": "string"
+				},
+				"max_keys": {
+					"description": "Max number of folders and files to return. Defaults to 100.",
+					"type": "integer",
+					"minimum": 1,
+					"maximum": 500
+				}
+			},
+			"additionalProperties": false,
+			"required": []
+		},
+		"read_only": true
+	},
+	{
+		"name": "read_s3_file",
+		"description": "Read a file in the workspace's object storage: its size and last modified time, and a preview of its content: the start of a text or JSON file, the columns, their types and the first 50 rows of a CSV, TSV, NDJSON or Parquet file, or the image itself for a png, jpeg, gif or webp of up to 30 MB, which you then see (one past 3.75 MB or 8000 px comes as a smaller JPEG copy). Other files return their metadata only.",
+		"parameters": {
+			"type": "object",
+			"properties": {
+				"s3": {
+					"description": "Key of the file, as list_s3_files returns it in `s3`, e.g. `charts/sales.csv`.",
+					"type": "string"
+				},
+				"storage": {
+					"description": "Name of a secondary storage, as list_s3_files returns them in `storages`. Omit for the workspace's primary storage.",
+					"type": "string"
+				},
+				"open_in_preview": {
+					"description": "Also open the file in the side panel next to the chat. Only when the user asks to open or display the file itself: reading it to answer a question about it does not. Only Windmill's own chat has that panel; elsewhere the result's `link` opens the file.",
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"s3"
+			],
+			"additionalProperties": false
+		},
+		"read_only": true
+	},
+	{
+		"name": "query_s3_table",
+		"description": "Rows of a table file in the workspace's object storage: CSV, TSV, Parquet, or newline-delimited JSON (.jsonl, .ndjson). The server filters, searches, sorts and pages, so filter here rather than reading rows to find a value. Returns the columns and their types, the rows as objects, and `more` with the offset of the next page when more rows match.",
+		"parameters": {
+			"type": "object",
+			"properties": {
+				"s3": {
+					"description": "Key of the file, as list_s3_files returns it in `s3`, e.g. `charts/sales.csv`.",
+					"type": "string"
+				},
+				"storage": {
+					"description": "Name of a secondary storage, as list_s3_files returns them in `storages`. Omit for the workspace's primary storage.",
+					"type": "string"
+				},
+				"columns": {
+					"description": "Columns to return, in this order. Omit for every column.",
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
+				"search": {
+					"description": "Keep the rows where any column contains this text, ignoring case.",
+					"type": "string"
+				},
+				"filters": {
+					"description": "Keep the rows that match every filter, by column name. A number column takes a number or a comparison such as `\">=10\"` or `\"!=0\"`; a date or timestamp column takes a comparison such as `\">=2024-07-01\"`; a boolean column takes true or false; any other column, and a date without a comparison, takes a substring, matched ignoring case, or `\"=value\"` for an exact match.",
+					"type": "object",
+					"propertyNames": {
+						"type": "string"
+					},
+					"additionalProperties": {
+						"anyOf": [
+							{
+								"type": "string"
+							},
+							{
+								"type": "number"
+							},
+							{
+								"type": "boolean"
+							}
+						]
+					}
+				},
+				"sort": {
+					"description": "Sort the matching rows by one column, ascending unless `desc` is true. Without it, they come in file order, or sorted by the first column when you filter or search.",
+					"type": "object",
+					"properties": {
+						"column": {
+							"type": "string"
+						},
+						"desc": {
+							"type": "boolean"
+						}
+					},
+					"required": [
+						"column"
+					],
+					"additionalProperties": false
+				},
+				"offset": {
+					"description": "Matching rows to skip: pass `more.offset` from the previous call for the next page.",
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 9007199254740991
+				},
+				"limit": {
+					"description": "Max number of rows to return. Defaults to 50.",
+					"type": "integer",
+					"minimum": 1,
+					"maximum": 500
+				},
+				"count": {
+					"description": "Also return `matching_rows`, the number of rows that match.",
+					"type": "boolean"
+				},
+				"csv_separator": {
+					"description": "Column separator of a CSV or TSV file. Detected when omitted.",
+					"type": "string"
+				},
+				"csv_has_header": {
+					"description": "Whether the first line of a CSV or TSV file names the columns. Defaults to true.",
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"s3"
+			],
+			"additionalProperties": false
+		},
+		"read_only": true
+	},
+	{
+		"name": "delete_s3_file",
+		"description": "Delete one file from the workspace's object storage. It cannot be undone: call it only when the user asked for that file to be deleted.",
+		"parameters": {
+			"type": "object",
+			"properties": {
+				"s3": {
+					"description": "Key of the file, as list_s3_files returns it in `s3`, e.g. `charts/sales.csv`.",
+					"type": "string"
+				},
+				"storage": {
+					"description": "Name of a secondary storage, as list_s3_files returns them in `storages`. Omit for the workspace's primary storage.",
+					"type": "string"
+				}
+			},
+			"required": [
+				"s3"
+			],
+			"additionalProperties": false
+		},
+		"read_only": false
+	},
+	{
+		"name": "move_s3_file",
+		"description": "Move or rename one file within one storage of the workspace's object storage: it is copied to `dest_s3`, then the original is deleted. A file already at `dest_s3` is replaced.",
+		"parameters": {
+			"type": "object",
+			"properties": {
+				"s3": {
+					"description": "Key of the file, as list_s3_files returns it in `s3`, e.g. `charts/sales.csv`.",
+					"type": "string"
+				},
+				"dest_s3": {
+					"description": "New key of the file, in the same storage.",
+					"type": "string"
+				},
+				"storage": {
+					"description": "Name of a secondary storage, as list_s3_files returns them in `storages`. Omit for the workspace's primary storage.",
+					"type": "string"
+				}
+			},
+			"required": [
+				"s3",
+				"dest_s3"
+			],
+			"additionalProperties": false
+		},
+		"read_only": false
 	},
 	{
 		"name": "search_files",

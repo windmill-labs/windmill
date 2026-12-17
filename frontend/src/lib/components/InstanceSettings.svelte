@@ -4,6 +4,12 @@
 		settings,
 		settingsKeys,
 		instanceSettingsSaved,
+		SENSITIVE_UNCHANGED,
+		sensitiveKeys,
+		nestedSensitiveFields,
+		getField,
+		setField,
+		maskSensitive,
 		type Setting
 	} from './instanceSettings'
 	import { Alert, Button, Tab, TabContent, Tabs } from '$lib/components/common'
@@ -21,6 +27,7 @@
 	import { setLicense } from '$lib/enterpriseUtils'
 	import AuthSettings from './AuthSettings.svelte'
 	import oauthConnectRegistry from '$oauth_connect_registry'
+	import { hasExplicitUrls, normalizeInstanceInput, templatedConnectConfig } from './oauthRegistry'
 	import InstanceSetting from './InstanceSetting.svelte'
 	import { writable, type Writable } from 'svelte/store'
 	import { ExternalLink, Loader2 } from 'lucide-svelte'
@@ -31,6 +38,7 @@
 	import WorkspaceRegistries from './instanceSettings/WorkspaceRegistries.svelte'
 	import DbHealth from './instanceSettings/DbHealth.svelte'
 	import OidcSigningStatus from './instanceSettings/OidcSigningStatus.svelte'
+	import ClientIpStatus from './instanceSettings/ClientIpStatus.svelte'
 
 	interface Props {
 		tab?: string
@@ -128,7 +136,7 @@
 		loading = true
 
 		// Bulk-load all settings in a single API call
-		const config = await SettingService.getInstanceConfig()
+		const config = await SettingService.getInstanceConfig({ dangerouslyRevealSecrets: true })
 		const gs = (config.global_settings ?? {}) as Record<string, any>
 
 		initialOauths = gs['oauths'] ?? {}
@@ -313,22 +321,19 @@
 			.map(([name, cfg]) => [name, (cfg as any).connect_config_template])
 	)
 
-	function normalizeInstanceInput(tmpl: any, raw: string): string {
-		let v = (raw ?? '').replace(/\s/g, '')
-		if (tmpl.strip_suffix) {
-			// accept a full host/URL or a bare name -> reduce to the bare instance
-			v = v.replace(/^https?:\/\//, '').replace(/\/.*$/, '')
-			if (v.endsWith(tmpl.strip_suffix)) {
-				v = v.slice(0, -tmpl.strip_suffix.length)
-			}
-		}
-		return v
-	}
-
 	// Build each per-instance provider's connect_config from the admin-entered
 	// instance name + its registry template (substituting {instance} into the
 	// URLs). Replaces the old per-provider setup functions.
 	function setupTemplatedOauthUrls() {
+		// An entry with every way turned off (an empty grant list, unlike an absent one,
+		// which means authorization code) does nothing, so it is not saved. One stored that
+		// way is kept: authorization code resources still refresh through it.
+		const isEmpty = (e: any) => Array.isArray(e?.grant_types) && e.grant_types.length === 0
+		for (const [name, entry] of Object.entries(oauths ?? {})) {
+			if (isEmpty(entry) && !isEmpty(initialOauths?.[name])) {
+				delete oauths[name]
+			}
+		}
 		// The backend falls back to the pre-rename `teams` key when `ms_teams` is absent, so
 		// turning the Teams tile off (ms_teams saved before, gone now) has to drop both.
 		// TODO: remove with the backend fallback.
@@ -340,19 +345,10 @@
 			const key = tmpl.extra_params_key ?? 'instance'
 			const v = normalizeInstanceInput(tmpl, instanceInputs[name] ?? '')
 			instanceInputs[name] = v
-			if (oauths[name].connect_config?.extra_params?.[key] === v) continue
-			oauths[name].connect_config = {
-				scopes: tmpl.scopes ?? [],
-				// CC-only templated providers have no auth_url; store an empty string
-				// (not omitted) so the instance-config parser still types the entry.
-				// The backend treats an empty auth_url as the unused placeholder for
-				// the client-credentials grant.
-				auth_url: tmpl.auth_url ? tmpl.auth_url.replaceAll('{instance}', v) : '',
-				token_url: tmpl.token_url.replaceAll('{instance}', v),
-				req_body_auth: tmpl.req_body_auth ?? false,
-				extra_params: { [key]: v },
-				extra_params_callback: {}
-			}
+			const cc = oauths[name].connect_config
+			if (cc?.extra_params?.[key] === v) continue
+			if (hasExplicitUrls(tmpl, v, cc)) continue
+			oauths[name].connect_config = templatedConnectConfig(tmpl, v)
 		}
 	}
 
@@ -370,8 +366,6 @@
 			sendingStats = true
 			await SettingService.sendStats()
 			sendUserToast('Usage sent')
-		} catch (err) {
-			throw err
 		} finally {
 			sendingStats = false
 		}
@@ -393,8 +387,6 @@
 			document.body.removeChild(a)
 			URL.revokeObjectURL(url)
 			sendUserToast('Telemetry data downloaded')
-		} catch (err) {
-			throw err
 		} finally {
 			downloadingStats = false
 		}
@@ -736,18 +728,6 @@
 	let yamlError = $state('')
 	let showSensitive = $state(false)
 
-	const SENSITIVE_UNCHANGED = '__SENSITIVE_AND_UNCHANGED__'
-
-	const sensitiveKeys: Set<string> = new Set([
-		...[...Object.values(settings), scimSamlSetting]
-			.flatMap((s) => Object.values(s))
-			.filter((s) => s.fieldType === 'password' || s.fieldType === 'license_key')
-			.map((s) => s.key),
-		'ducklake_user_pg_pwd',
-		'jwt_secret',
-		'workspace_registries'
-	])
-
 	// Settings that should never appear in YAML export/import.
 	// `worker_configs` is a legacy ghost key: worker configs live in the `config`
 	// table (managed from /workers), not in `global_settings`. Older DBs may
@@ -755,81 +735,17 @@
 	// so it never round-trips through this editor.
 	const excludedKeys: Set<string> = new Set(['worker_configs'])
 
-	// Nested fields inside object-valued settings that contain secrets.
-	// Each entry maps a top-level key to its sensitive sub-field names.
-	const nestedSensitiveFields: Record<string, string[]> = {
-		smtp_settings: ['smtp_password'],
-		secret_backend: ['token', 'client_secret', 'secret_access_key'],
-		object_store_cache_config: ['secret_key', 'serviceAccountKey', 'accessKey'],
-		custom_instance_pg_databases: ['user_pwd'],
-		external_instance_pg: ['password'],
-		rsa_keys: ['private_key'],
-		github_enterprise_app: ['private_key'],
-		external_secrets: ['vault.token']
-	}
-
-	// A field may name one nested level, `parent.child`.
-	function getField(obj: any, field: string): any {
-		const [a, b] = field.split('.')
-		return b === undefined ? obj?.[a] : obj?.[a]?.[b]
-	}
-
-	function setField(obj: any, field: string, value: any) {
-		const [a, b] = field.split('.')
-		if (b === undefined) obj[a] = value
-		else if (obj[a] && typeof obj[a] === 'object') obj[a] = { ...obj[a], [b]: value }
-	}
-
-	/** Returns SENSITIVE_UNCHANGED if the value is non-empty and matches the initial */
-	function maskField(current: any, initial: any): string | undefined {
-		if (current != null && current !== '' && current === initial) return SENSITIVE_UNCHANGED
-		return undefined
-	}
-
-	function maskSensitive(obj: Record<string, any>): Record<string, any> {
-		const masked: Record<string, any> = {}
-		for (const [key, value] of Object.entries(obj)) {
-			if (key === 'oauths' && typeof value === 'object' && value !== null) {
-				const maskedOauths: Record<string, any> = {}
-				for (const [provider, config] of Object.entries(value as Record<string, any>)) {
-					if (typeof config === 'object' && config !== null && 'secret' in config) {
-						const m = maskField(config.secret, initialOauths?.[provider]?.secret)
-						maskedOauths[provider] = m ? { ...config, secret: m } : config
-					} else {
-						maskedOauths[provider] = config
-					}
-				}
-				masked[key] = maskedOauths
-			} else if (key in nestedSensitiveFields && typeof value === 'object' && value !== null) {
-				const cp = { ...value }
-				const init = initialValues?.[key]
-				for (const field of nestedSensitiveFields[key]) {
-					const m = maskField(
-						field === 'serviceAccountKey' ? JSON.stringify(cp[field]) : getField(cp, field),
-						field === 'serviceAccountKey' ? JSON.stringify(init?.[field]) : getField(init, field)
-					)
-					if (m) setField(cp, field, m)
-				}
-				masked[key] = cp
-			} else if (sensitiveKeys.has(key) && value != null && value !== '') {
-				masked[key] = value === initialValues?.[key] ? SENSITIVE_UNCHANGED : value
-			} else {
-				masked[key] = value
-			}
-		}
-		return masked
-	}
-
 	/**
 	 * Builds a sorted YAML string of all instance settings.
 	 * - normalize: strip keys whose values match the default (empty/falsy or key-specific defaults)
 	 * - mask: replace sensitive values with placeholder (for display)
+	 * - markChanged: with mask, also hide changed secrets (read-only views)
 	 */
 	function buildSettingsYaml(
 		vals: Record<string, any>,
 		oauthsObj: Record<string, any>,
 		reqPreexisting: boolean,
-		opts: { normalize?: boolean; mask?: boolean } = {}
+		opts: { normalize?: boolean; mask?: boolean; markChanged?: boolean } = {}
 	): string {
 		// Merge all settings (including oauths) into one object so they sort together
 		const merged: Record<string, any> = { ...vals }
@@ -850,7 +766,11 @@
 			obj['custom_instance_pg_databases'] = { ...obj['custom_instance_pg_databases'] }
 			delete obj['custom_instance_pg_databases'].databases
 		}
-		return YAML.stringify(opts.mask ? maskSensitive(obj) : obj)
+		return YAML.stringify(
+			opts.mask
+				? maskSensitive(obj, initialValues, initialOauths, { markChanged: opts.markChanged })
+				: obj
+		)
 	}
 
 	function syncFormToYaml() {
@@ -982,10 +902,12 @@
 				initialValues,
 				initialOauths,
 				initialRequirePreexistingUserForOauth,
-				{ normalize: true }
+				{ normalize: true, mask: true, markChanged: true }
 			),
 			modified: buildSettingsYaml($values, oauths, requirePreexistingUserForOauth, {
-				normalize: true
+				normalize: true,
+				mask: true,
+				markChanged: true
 			})
 		}
 	}
@@ -1244,6 +1166,13 @@
 			{#if $enterpriseLicense}
 				<OidcSigningStatus />
 			{/if}
+		{:else if category == 'Client IP'}
+			<SettingsPageHeader
+				title="Client IP"
+				description="The address Windmill records as a request's client: in audit logs, for login rate limits and for token IP allowlists. Forwarding headers are believed only from the proxies trusted here. The TRUSTED_PROXIES, TRUST_CLOUDFLARE and CLIENT_IP_HEADER environment variables, when set, take precedence."
+				link="https://www.windmill.dev/docs/advanced/self_host#client-ip-behind-a-reverse-proxy"
+			/>
+			<ClientIpStatus {values} {loading} />
 		{:else if category == 'Agent workers'}
 			<SettingsPageHeader
 				title="Agent workers"
@@ -1253,6 +1182,7 @@
 		{:else if category == 'Auth/OAuth/SAML'}
 			<AuthSettings
 				bind:oauths
+				savedOauths={initialOauths}
 				bind:instanceInputs
 				bind:requirePreexistingUserForOauth
 				baseUrl={$values?.base_url}
@@ -1280,7 +1210,7 @@
 		<div class="flex-col flex gap-6 pb-6">
 			{#each settings[category] as setting}
 				<!-- slack connect is handled with the alert channels settings, smtp_connect is handled in InstanceSetting -->
-				{#if setting.fieldType != 'slack_connect' && !(quickSetup && setting.hideInQuickSetup) && !(quickSetup && category === 'Core' && setting.key === 'license_key') && !(setting.key === 'mcp_external_idp' && authSubTab !== 'sso')}
+				{#if setting.fieldType != 'slack_connect' && setting.fieldType != 'client_ip' && !(quickSetup && setting.hideInQuickSetup) && !(quickSetup && category === 'Core' && setting.key === 'license_key') && !(setting.key === 'mcp_external_idp' && authSubTab !== 'sso')}
 					<InstanceSetting
 						{openSmtpSettings}
 						on:closeDrawer={() => closeDrawer?.()}
@@ -1290,6 +1220,7 @@
 						{markSettingSaved}
 						{version}
 						{oauths}
+						savedValue={initialValues[setting.key]}
 						warning={setting.key === 'base_url' && baseUrlIsFallback
 							? 'Auto-detected from browser — not yet saved'
 							: setting.key === 'nuget_config' &&

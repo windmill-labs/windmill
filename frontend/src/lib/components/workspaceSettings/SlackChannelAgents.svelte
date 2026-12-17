@@ -2,6 +2,7 @@
 	import { resource } from 'runed'
 	import { Badge } from '$lib/components/common'
 	import SettingCard from '$lib/components/instanceSettings/SettingCard.svelte'
+	import { settingCardProps } from './workspaceSettings'
 	import Cell from '$lib/components/table/Cell.svelte'
 	import DataTable from '$lib/components/table/DataTable.svelte'
 	import Head from '$lib/components/table/Head.svelte'
@@ -18,10 +19,7 @@
 </script>
 
 {#if channels.current?.length}
-	<SettingCard
-		label="Agents shared in Slack"
-		description="Bot mentions that name no agent go to the channel's default agent. Share an agent or change its channels from its settings."
-	>
+	<SettingCard {...settingCardProps('slack_channel_agents')}>
 		<DataTable>
 			<Head>
 				<tr>

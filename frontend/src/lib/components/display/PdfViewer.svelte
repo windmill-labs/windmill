@@ -322,7 +322,7 @@
 				'w-full h-full overflow-auto',
 				classNames,
 				// css?.container?.class ?? '',
-				'bg-gray-100',
+				'bg-surface-secondary',
 				'wm-pdf'
 			)}
 			style={style ?? ''}
@@ -344,7 +344,7 @@
 	{#if error}
 		<div
 			class="absolute inset-0 z-20 center-center
-		bg-gray-100 text-center text-secondary text-sm"
+		bg-surface-secondary text-center text-secondary text-sm"
 		>
 			{error}
 		</div>

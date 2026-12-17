@@ -6,6 +6,7 @@
 	import Label from '$lib/components/Label.svelte'
 	import Description from '$lib/components/Description.svelte'
 	import Tooltip from '$lib/components/Tooltip.svelte'
+	import CollapseLink from '$lib/components/CollapseLink.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
 	import { Loader2, Pen, Plus, Trash } from 'lucide-svelte'
@@ -15,7 +16,16 @@
 	import { isCloudHosted } from '$lib/cloud'
 	import { canUserBypassRuleKind, protectionRulesState } from '$lib/workspaceProtectionRules.svelte'
 	import { useOperatingUser } from '$lib/components/operatingWorkspace.svelte'
-	import { customPathError, customUrlBaseOf, secretUrlOf, type AppAccessMode } from './appAccess'
+	import { instanceUi } from '$lib/instanceUi'
+	import {
+		appLinkOrigin,
+		CUSTOM_PATH_RE,
+		CUSTOM_PATH_RULE,
+		customPathError,
+		customUrlBaseOf,
+		secretUrlOf,
+		type AppAccessMode
+	} from './appAccess'
 
 	interface Props {
 		workspace: string
@@ -75,6 +85,12 @@
 				canUserBypassRuleKind('RestrictGuestAppDeployment', $userStore ?? undefined))
 	)
 
+	// The server refuses every deploy that leaves an app public on a free cloud workspace, so an
+	// already-public app can only be switched away from it. Read for `workspace`, which a session
+	// editor can set to another workspace than the one navigated to.
+	let premium = $state<boolean | undefined>(undefined)
+	let publicNeedsPlan = $derived(isCloudHosted() && premium === false)
+
 	let guestUsage = $state<GuestUsage | undefined>(undefined)
 	// The backend decides; the hostname stands in until it answers, the shared cloud being the
 	// only deployment where guests are unavailable.
@@ -84,6 +100,11 @@
 	let secretUrl: string | undefined = $state(undefined)
 
 	function load() {
+		if (isCloudHosted()) {
+			WorkspaceService.getIsPremium({ workspace })
+				.then((p) => (premium = p))
+				.catch(() => (premium = undefined))
+		}
 		WorkspaceService.getGuestUsage({ workspace })
 			.then((u) => (guestUsage = u))
 			.catch(() => (guestUsage = undefined))
@@ -100,7 +121,10 @@
 	load()
 
 	let embedMode = $state(false)
-	let secretUrlHref = $derived(secretUrl ? secretUrlOf(workspace, secretUrl) : undefined)
+	let linkOrigin = $derived(appLinkOrigin(mode === 'anonymous', $instanceUi))
+	let secretUrlHref = $derived(
+		secretUrl ? secretUrlOf(workspace, secretUrl, linkOrigin) : undefined
+	)
 	let appUrl = $derived(
 		`${window.location.origin}/${rawApp ? 'apps_raw' : 'apps'}/get/${appPath}?workspace=${workspace}`
 	)
@@ -112,12 +136,23 @@
 	let savingCustomPath = $state(false)
 	// Shown to admins on EE; the dialog's own writes disable the controls rather than hide them.
 	let mayEditCustomPath = $derived(!!$enterpriseLicense && isAdmin)
-	let canSaveCustomPath = $derived(
-		!disabled && !savingCustomPath && customPathInput !== '' && customPathInput !== customPath
+	// Checked as the user types; whether the path is free is asked only on save.
+	let customPathFormatErr = $derived(
+		customPathInput !== '' && !CUSTOM_PATH_RE.test(customPathInput) ? CUSTOM_PATH_RULE : undefined
 	)
-	// The Embed toggle only shows outside Members, so it must not linger on from another mode.
-	let customUrlEmbed = $derived(embedMode && mode != 'publisher')
-	let customUrlBase = $derived(customUrlBaseOf(workspace, globalWorkspacedRoute))
+	// A save's error stays only while the field still holds the value it was raised for.
+	let customPathErrFor: string | undefined = $state(undefined)
+	let shownCustomPathErr = $derived(
+		customPathFormatErr ?? (customPathErrFor === customPathInput ? customPathErr : undefined)
+	)
+	let canSaveCustomPath = $derived(
+		!disabled &&
+			!savingCustomPath &&
+			customPathInput !== '' &&
+			customPathInput !== customPath &&
+			!customPathFormatErr
+	)
+	let customUrlBase = $derived(customUrlBaseOf(workspace, globalWorkspacedRoute, linkOrigin))
 	let fullCustomUrl = $derived(customUrlBase + (customPath ?? ''))
 	// The guest JWT rides on the custom URL when set, else on the secret URL.
 	let guestJwtBase = $derived(customPath ? fullCustomUrl : secretUrlHref)
@@ -131,6 +166,7 @@
 	async function saveCustomPath(next: string | null) {
 		if (!onCustomPathChange || savingCustomPath) return
 		savingCustomPath = true
+		customPathErrFor = next ?? customPathInput
 		try {
 			customPathErr = next === null ? undefined : await customPathError(workspace, next, customPath)
 			if (customPathErr) return
@@ -147,10 +183,27 @@
 	function toEmbedSnippet(url: string): string {
 		return `<iframe src="${url}" title="Windmill app" width="100%" height="600"></iframe>`
 	}
+
+	// The URL/Embed toggle only picks the format. Every link on the tab follows it, the JWT ones
+	// included: a JWT link also works as a plain redirect target.
+	function formatLink(url: string): string {
+		return embedMode ? toEmbedSnippet(url) : url
+	}
 </script>
 
 <div class="flex flex-col gap-4">
-	{#if rulesetsLoaded && !canSetAnonymous && mode != 'anonymous'}
+	{#if publicNeedsPlan}
+		<Alert type="info" title="Public apps require a paid plan" size="xs">
+			On Windmill Cloud, publishing or updating an app that anyone can open without signing in
+			requires a paid plan.
+			{#if mode == 'anonymous'}
+				Switch this app to Members to deploy it.
+			{/if}
+			<a href="/workspace_settings?tab=premium" target="_blank" class="underline"
+				>Upgrade this workspace</a
+			>
+		</Alert>
+	{:else if rulesetsLoaded && !canSetAnonymous && mode != 'anonymous'}
 		<Alert type="warning" title="Restricted by a workspace protection rule" size="xs">
 			Opening this app to anyone with the link is restricted to workspace admins and bypass users by
 			a workspace protection rule
@@ -191,8 +244,10 @@
 						<ToggleButton
 							label="Public"
 							value="anonymous"
-							disabled={!canSetAnonymous && mode != 'anonymous'}
-							tooltip="Anyone with the secret URL. No login."
+							disabled={mode != 'anonymous' && (publicNeedsPlan || !canSetAnonymous)}
+							tooltip={publicNeedsPlan
+								? 'Requires a paid plan on Windmill Cloud.'
+								: 'Anyone with the secret URL. No login.'}
 							{item}
 						/>
 					{/snippet}
@@ -226,7 +281,7 @@
 	{#if deployed}
 		<Label label={mode == 'publisher' ? 'Link' : 'Secret URL'}>
 			{#snippet action()}
-				{#if secretUrlHref && mode != 'publisher'}
+				{#if mode == 'publisher' || secretUrlHref}
 					<Toggle
 						size="xs"
 						checked={embedMode}
@@ -236,12 +291,50 @@
 				{/if}
 			{/snippet}
 			{#if mode == 'publisher'}
-				<ClipboardPanel content={appUrl} size="md" />
+				<ClipboardPanel content={formatLink(appUrl)} size="md" />
+				{#if embedMode}
+					<div class="text-2xs text-secondary">
+						Viewers sign in to Windmill inside the iframe, so the embedding page must share
+						Windmill's top-level domain. To skip that login, open it with a JWT from your own
+						product.
+					</div>
+				{/if}
+				<!-- The link above only takes a Windmill login. Embedders that sign their own users in
+				     append an external JWT to the secret URL instead (`/public/<ws>/<secret>/<jwt>`),
+				     which only self-hosted enterprise instances verify, against their own issuer. CE gets
+				     the section with an EE notice in place of the snippet; cloud cannot set an issuer. -->
+				{#if !isCloudHosted()}
+					<CollapseLink text="Open with a JWT from your own product">
+						<div class="flex flex-col gap-2">
+							{#if !$enterpriseLicense}
+								<Description
+									link="https://www.windmill.dev/docs/advanced/external_auth_with_jwt"
+									class="text-2xs text-hint"
+								>
+									Opening the app with a JWT your backend signs, without a Windmill login, is an
+									Enterprise Edition feature.
+								</Description>
+							{:else}
+								{#if secretUrlHref}
+									<ClipboardPanel content={formatLink(`${secretUrlHref}/YOUR_JWT`)} size="md" />
+								{:else}
+									<Loader2 size={16} class="animate-spin" />
+								{/if}
+								<Description
+									link="https://www.windmill.dev/docs/advanced/external_auth_with_jwt"
+									class="text-2xs text-hint"
+								>
+									Open the app without a Windmill login: replace <code>YOUR_JWT</code> with a JWT
+									your backend signs with the instance's external JWT key (<code
+										>JWT_EXT_JWKS_URL</code
+									>). Its user needs read access to this app.
+								</Description>
+							{/if}
+						</div>
+					</CollapseLink>
+				{/if}
 			{:else if secretUrlHref}
-				<ClipboardPanel
-					content={embedMode ? toEmbedSnippet(secretUrlHref) : secretUrlHref}
-					size="md"
-				/>
+				<ClipboardPanel content={formatLink(secretUrlHref)} size="md" />
 				<div class="text-2xs text-secondary">
 					{#if embedMode}
 						Paste this iframe snippet into another app.
@@ -306,10 +399,10 @@
 							}}
 							size="sm"
 							bind:value={customPathInput}
-							error={customPathErr}
+							error={shownCustomPathErr}
 						/>
-						{#if customPathErr}
-							<span class="text-2xs text-red-600 dark:text-red-400">{customPathErr}</span>
+						{#if shownCustomPathErr}
+							<span class="text-2xs text-red-600 dark:text-red-400">{shownCustomPathErr}</span>
 						{:else}
 							<span class="text-2xs text-secondary truncate">
 								{customUrlBase}{customPathInput || 'invoices'}
@@ -338,10 +431,7 @@
 				<div class="flex flex-row gap-1 items-center">
 					<div class="grow min-w-0">
 						{#if deployed}
-							<ClipboardPanel
-								content={customUrlEmbed ? toEmbedSnippet(fullCustomUrl) : fullCustomUrl}
-								size="md"
-							/>
+							<ClipboardPanel content={formatLink(fullCustomUrl)} size="md" />
 						{:else}
 							<div class="flex flex-col gap-0.5">
 								<span class="text-xs text-primary truncate">{fullCustomUrl}</span>
@@ -380,34 +470,35 @@
 	{/if}
 
 	{#if deployed}
-		{#if embedMode && mode == 'guest' && guestJwtBase && guestsAvailable}
-			<Label label="Embed for your own authenticated users (guest JWT)">
-				<div class="text-xs text-secondary">
-					To open this app for a user your own product already authenticates, mint a short-lived JWT
-					in your backend and append it to the app URL as <code>guest.&lt;jwt&gt;</code>. Each token
-					is its own seatless guest, confined to this app. Unlike the plain secret URL above, there
-					is no shared secret and no Windmill account.
+		{#if mode == 'guest' && guestJwtBase && guestsAvailable}
+			<CollapseLink text="Open with a guest JWT from your own product">
+				<div class="flex flex-col gap-2">
+					<div class="text-xs text-secondary">
+						To open this app for a user your own product already authenticates, mint a short-lived
+						JWT in your backend and append it to the app URL as <code>guest.&lt;jwt&gt;</code>. Each
+						token is its own seatless guest, confined to this app. Without a JWT, viewers of the
+						secret URL above sign in through your identity provider; with one, your backend vouches
+						for them and they see no login. Available on every edition, no enterprise license
+						needed.
+					</div>
+					<div class="text-xs text-secondary">
+						Windmill verifies the token against the workspace's guest JWT key (Workspace settings →
+						Guests): a PEM public key or a JWKS URL{#if !isCloudHosted()}, or the instance's
+							configured issuer (<code>JWT_EXT_JWKS_URL</code>) when no workspace key is set{/if}.
+						Set the <b>public</b> half there; in your backend, sign each token with the matching
+						<b>private</b> key using RS256/384/512, PS256/384/512 or ES256/384 (symmetric HS* is
+						refused), carrying <code>email</code>, <code>workspace_id</code> =
+						<code>{workspace}</code>,
+						<code>app_path</code> = <code>{appPath}</code> and <code>exp</code> (at most 24h ahead).
+					</div>
+					<ClipboardPanel content={formatLink(`${guestJwtBase}/guest.YOUR_GUEST_JWT`)} size="md" />
+					<div class="text-2xs text-secondary">
+						Replace <code>YOUR_GUEST_JWT</code> with the token your backend signs per user. Past the
+						instance's free guest allowance a new guest email is refused (see the count above); guests
+						already seen in the window keep working.
+					</div>
 				</div>
-				<div class="text-xs text-secondary">
-					Windmill verifies the token against the workspace's guest JWT key (Workspace settings →
-					Guests): a PEM public key or a JWKS URL{#if !isCloudHosted()}, or the instance's
-						configured issuer (<code>JWT_EXT_JWKS_URL</code>) when no workspace key is set{/if}. Set
-					the <b>public</b> half there; in your backend, sign each token with the matching
-					<b>private</b> key using RS256/384/512, PS256/384/512 or ES256/384 (symmetric HS* is
-					refused), carrying <code>email</code>, <code>workspace_id</code> =
-					<code>{workspace}</code>,
-					<code>app_path</code> = <code>{appPath}</code> and <code>exp</code> (at most 24h ahead).
-				</div>
-				<ClipboardPanel
-					content={toEmbedSnippet(`${guestJwtBase}/guest.YOUR_GUEST_JWT`)}
-					size="md"
-				/>
-				<div class="text-2xs text-secondary">
-					Replace <code>YOUR_GUEST_JWT</code> with the token your backend signs per user. Past the instance's
-					free guest allowance a new guest email is refused (see the count above); guests already seen
-					in the window keep working.
-				</div>
-			</Label>
+			</CollapseLink>
 		{/if}
 
 		<Description

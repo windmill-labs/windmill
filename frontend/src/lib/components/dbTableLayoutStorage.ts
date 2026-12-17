@@ -14,6 +14,8 @@ export type DbTableLayout = {
 	/** Columns left out of the grid. */
 	hidden?: string[]
 	formats?: Record<string, ColumnFormat>
+	/** `widths` leave room for the header's filter button. */
+	widthsFitFilterButton?: boolean
 	lastUsed?: number
 }
 

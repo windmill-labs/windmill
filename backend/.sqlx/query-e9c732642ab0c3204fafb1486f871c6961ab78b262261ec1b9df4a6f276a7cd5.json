@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT usage_kind::text AS \"usage_kind!\", usage_path, kind::text AS \"kind!\", path\n               FROM asset\n               WHERE workspace_id = $1 AND usage_kind IN ('script', 'flow')\n                 AND kind = 'resource'\n               ORDER BY usage_path, path",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "usage_kind!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "usage_path",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "kind!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "path",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      null,
+      false
+    ]
+  },
+  "hash": "e9c732642ab0c3204fafb1486f871c6961ab78b262261ec1b9df4a6f276a7cd5"
+}

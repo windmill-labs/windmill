@@ -45,6 +45,7 @@ use db::DB;
 use tokio::task::JoinHandle;
 use windmill_common::global_settings::load_value_from_global_settings;
 use windmill_common::global_settings::EMAIL_DOMAIN_SETTING;
+use windmill_common::inbound_email::{set_listener_status, ListenerStatus};
 use windmill_common::worker::HUB_CACHE_DIR;
 
 use std::fs::DirBuilder;
@@ -66,6 +67,7 @@ use windmill_common::{utils::GIT_VERSION, INSTANCE_NAME};
 use crate::scim_oss::has_scim_token;
 use windmill_common::error::AppError;
 
+mod admin_reliance;
 mod ai;
 #[cfg(feature = "private")]
 mod ai_free_tier_ee;
@@ -76,6 +78,9 @@ mod ai_sessions;
 pub use ai_sessions::sweep_expired_ai_session_backups;
 mod ai_shared_artifacts;
 mod ai_shared_sessions;
+mod app_versions_retention;
+pub use app_versions_retention::prune_raw_app_versions;
+mod app_icon;
 mod apps;
 mod apps_raw_bundle;
 pub use apps::invalidate_app_policy_cache;
@@ -88,6 +93,7 @@ mod azure_proxy_oss;
 mod capture;
 mod concurrency_groups;
 mod csrf;
+mod explicit_credential;
 mod db;
 mod db_health;
 mod dbt;
@@ -113,6 +119,7 @@ mod indexer_oss;
 mod integration;
 mod internal_db;
 mod live_migrations;
+mod run_approval;
 mod runnables;
 #[cfg(all(feature = "private", feature = "parquet"))]
 pub mod s3_proxy_ee;
@@ -124,6 +131,7 @@ mod storage_list_oss;
 mod workspace_dependencies;
 
 mod agent_runs;
+mod flow_test;
 mod ai_evals;
 mod approvals;
 #[cfg(all(feature = "enterprise", feature = "private"))]
@@ -320,6 +328,49 @@ async fn set_request_client(
     windmill_common::trigger_history::scope_client(client, next.run(req)).await
 }
 
+/// Refuses, before routing and authentication, a request from an address the instance IP
+/// allowlist does not admit.
+async fn enforce_instance_ip_allowlist(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if let Some(ip) = windmill_common::instance_ip_allowlist::refused(
+        req.uri().path(),
+        req.extensions(),
+        req.headers(),
+    )
+    .await
+    {
+        return axum::response::IntoResponse::into_response((
+            http::StatusCode::FORBIDDEN,
+            format!(
+                "This Windmill instance does not accept requests from {ip}: it is not in the \
+                 instance IP allowlist."
+            ),
+        ));
+    }
+    next.run(req).await
+}
+
+/// Scope the request in its origin (client address and user agent), recorded on the audit
+/// entries it writes. A request routed in-process has no connect info and keeps the origin
+/// of the request that routed it.
+async fn set_request_origin(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use windmill_common::request_origin::{current, scope, RequestOrigin};
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let origin = match (peer, current()) {
+        (None, Some(outer)) => (*outer).clone(),
+        (peer, _) => RequestOrigin::from_request(peer, req.headers()),
+    };
+    scope(origin, next.run(req)).await
+}
+
 #[cfg(not(feature = "tantivy"))]
 type IndexReader = ();
 
@@ -337,49 +388,53 @@ type ServiceLogIndexReader = windmill_indexer::service_logs_oss::ServiceLogIndex
 #[derive(Clone)]
 pub struct AgentWorkerName(pub String);
 
-/// Middleware that injects a synthetic `ApiAuthed` and JWT-derived worker name
-/// into request extensions.
+/// Refuses any request under `/w/{workspace_id}/agent_workers` without a valid agent token
+/// and records the token's worker name.
 ///
-/// Used for volume proxy endpoints under the agent_workers path, where the
-/// agent JWT auth layer has already validated the request. The volume handlers
-/// need `ApiAuthed` to resolve the workspace S3 client, but the agent JWT
-/// format is incompatible with the standard auth extractor.
-///
-/// The worker name is extracted from the JWT claims rather than trusting
-/// self-reported values in request bodies/query params.
+/// That router is nested after the API's auth layers, so this is the only check its routes
+/// are guaranteed: a handler there that forgets its own `AgentAuth` extractor stays closed.
 #[cfg(feature = "agent_worker_server")]
-async fn inject_agent_authed(
-    request: axum::extract::Request,
+async fn require_agent_token(
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let mut request = request;
+    let token = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").map(|t| t.to_string()));
+    let cache = request.extensions().get::<Arc<AgentCache>>().cloned();
+    let db = request.extensions().get::<DB>().cloned();
+    let worker_name = match (token, cache, db) {
+        (Some(token), Some(cache), Some(db)) => cache.extract_worker_name(&token, &db).await,
+        _ => None,
+    };
+    let Some(worker_name) = worker_name else {
+        return axum::response::IntoResponse::into_response((
+            http::StatusCode::UNAUTHORIZED,
+            "Unauthorized",
+        ));
+    };
+    request
+        .extensions_mut()
+        .insert(AgentWorkerName(worker_name));
+    next.run(request).await
+}
 
-    // Extract worker name from agent JWT via AgentCache
-    // (OSS returns None; EE decodes the JWT and returns the worker name)
-    {
-        let extracted = {
-            let token = request
-                .headers()
-                .get(axum::http::header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.strip_prefix("Bearer ").map(|t| t.to_string()));
-            let cache = request.extensions().get::<Arc<AgentCache>>().cloned();
-            let db = request.extensions().get::<DB>().cloned();
-            match (token, cache, db) {
-                (Some(token), Some(cache), Some(db)) => Some((token, cache, db)),
-                _ => None,
-            }
-        };
-
-        if let Some((token, cache, db)) = extracted {
-            if let Some(worker_name) = cache.extract_worker_name(&token, &db).await {
-                request
-                    .extensions_mut()
-                    .insert(AgentWorkerName(worker_name));
-            }
-        }
+/// Injects a synthetic `ApiAuthed` for the agent volume endpoints, which need one to resolve
+/// the workspace S3 client although the agent JWT format is incompatible with the standard
+/// auth extractor. Only valid behind `require_agent_token`.
+#[cfg(feature = "agent_worker_server")]
+async fn inject_agent_authed(
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if request.extensions().get::<AgentWorkerName>().is_none() {
+        return axum::response::IntoResponse::into_response((
+            http::StatusCode::UNAUTHORIZED,
+            "Unauthorized",
+        ));
     }
-
     request
         .extensions_mut()
         .insert(windmill_api_auth::OptJobAuthed {
@@ -399,6 +454,10 @@ async fn inject_agent_authed(
                 job_id: None,
                 credential_expiry: None,
                 mcp_client: None,
+                capabilities: None,
+                allowed_ips: None,
+                admin_withheld: false,
+                super_admin_withheld: false,
             },
             job_id: None,
         });
@@ -419,6 +478,8 @@ pub async fn run_server(
 ) -> anyhow::Result<()> {
     let user_db = UserDB::new(db.clone());
 
+    windmill_common::client_ip::init(killpill_rx.resubscribe()).await;
+
     for x in [&*HUB_CACHE_DIR] {
         DirBuilder::new()
             .recursive(true)
@@ -430,7 +491,7 @@ pub async fn run_server(
     let ext_jwks = ExternalJwks::load().await;
     let auth_cache = Arc::new(crate::auth::AuthCache::new(
         db.clone(),
-        std::env::var("SUPERADMIN_SECRET").ok(),
+        windmill_api_auth::SUPERADMIN_SECRET.clone(),
         #[cfg(feature = "enterprise")]
         ext_jwks,
     ));
@@ -450,6 +511,7 @@ pub async fn run_server(
         .layer(Extension(auth_cache.clone()))
         .layer(Extension(job_index_reader))
         .layer(Extension(log_index_reader))
+        .layer(axum::middleware::from_fn(admin_reliance::hint_withheld_admin))
         // .layer(Extension(index_writer))
         .layer(axum::middleware::from_fn(session_hint::mirror_session_cookie))
         .layer(CookieManagerLayer::new())
@@ -489,7 +551,7 @@ pub async fn run_server(
         .expose_headers([http::header::WWW_AUTHENTICATE])
         .allow_origin(Any);
 
-    let sp_extension = Arc::new(saml_oss::build_sp_extension().await?);
+    let sp_extension = Arc::new(saml_oss::build_sp_extension(&db).await?);
 
     if server_mode {
         #[cfg(feature = "embedding")]
@@ -522,13 +584,20 @@ pub async fn run_server(
                 let addr = listener
                     .local_addr()
                     .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
-                if let Err(err) = smtp_server.start_listener_thread(addr).await {
-                    tracing::error!("Error starting SMTP server: {err:#}");
-                }
+                set_listener_status(match smtp_server.start_listener_thread(addr).await {
+                    Ok(()) => ListenerStatus::Listening,
+                    Err(err) => {
+                        tracing::error!("Error starting SMTP server: {err:#}");
+                        ListenerStatus::Failed(format!("{err:#}"))
+                    }
+                });
             }
             #[cfg(not(feature = "smtp"))]
             {
                 tracing::info!("SMTP server not started because SMTP feature is not enabled");
+                set_listener_status(ListenerStatus::Failed(
+                    "this Windmill build does not support email triggers".to_string(),
+                ));
             }
         }
     }
@@ -579,7 +648,7 @@ pub async fn run_server(
         #[cfg(feature = "mcp")]
         if server_mode || mcp_mode {
             use mcp::{
-                add_www_authenticate_header, add_www_authenticate_header_gateway,
+                add_www_authenticate_header, add_www_authenticate_header_gateway, count_mcp_url,
                 extract_workspace_from_token, reject_token_query_param,
             };
             let (mcp_router, session_router, mcp_cancellation_token) = setup_mcp_server(
@@ -594,6 +663,7 @@ pub async fn run_server(
                 || axum::middleware::from_fn(mcp::external_idp::external_idp_auth);
             let workspaced_mcp_router = mcp_router
                 .clone()
+                .route_layer(from_fn_with_state("workspace", count_mcp_url))
                 .route_layer(from_extractor::<ApiAuthed>())
                 .layer(external_idp_auth())
                 .layer(axum::middleware::from_fn(reject_token_query_param))
@@ -601,6 +671,7 @@ pub async fn run_server(
                 .layer(axum::middleware::from_fn(extract_and_store_workspace_id));
             // Gateway MCP router — resolves workspace from token
             let gateway_mcp_router = mcp_router
+                .route_layer(from_fn_with_state("gateway", count_mcp_url))
                 .route_layer(from_extractor::<ApiAuthed>())
                 .layer(external_idp_auth())
                 .layer(axum::middleware::from_fn(extract_workspace_from_token))
@@ -610,6 +681,7 @@ pub async fn run_server(
                 ));
             // The workspace server. Its tools name their workspace; the token bounds which.
             let gateway_session_router = session_router
+                .route_layer(from_fn_with_state("global", count_mcp_url))
                 .route_layer(from_extractor::<ApiAuthed>())
                 .layer(external_idp_auth())
                 .layer(axum::middleware::from_fn(extract_workspace_from_token))
@@ -735,7 +807,11 @@ pub async fn run_server(
                         .nest("/groups", groups::workspaced_service())
                         .nest("/groups_history", group_history::workspaced_service())
                         .nest("/triggers_history", trigger_history::workspaced_service())
-                        .nest("/inputs", windmill_api_inputs::workspaced_service())
+                        .nest(
+                            "/inputs",
+                            windmill_api_inputs::workspaced_service()
+                                .route("/{job_or_input_id}/args", get(jobs::get_input_or_job_args)),
+                        )
                         .nest("/internal_db", internal_db::workspaced_service())
                         .route("/labels/list", get(list_workspace_labels))
                         .nest("/job_metrics", job_metrics::workspaced_service())
@@ -744,7 +820,10 @@ pub async fn run_server(
                         .nest(
                             "/jobs",
                             jobs::workspaced_service()
-                                .layer(axum::middleware::from_fn(gate_role_runs)),
+                                .layer(axum::middleware::from_fn(gate_role_runs))
+                                // Outside the role gate, which authenticates the caller: the
+                                // guard decides whether the session cookie may be used at all.
+                                .layer(axum::middleware::from_fn(csrf::run_request_guard)),
                         )
                         .nest("/debug", windmill_api_debug::workspaced_service())
                         .nest("/native_triggers", {
@@ -782,6 +861,15 @@ pub async fn run_server(
                             {
                                 // Only /approve requires authentication (called by frontend)
                                 mcp::oauth_server::workspaced_authed_service()
+                            }
+
+                            #[cfg(not(feature = "mcp"))]
+                            Router::new()
+                        })
+                        .nest("/mcp/runnable_tools", {
+                            #[cfg(feature = "mcp")]
+                            {
+                                mcp::runnable_tools_service()
                             }
 
                             #[cfg(not(feature = "mcp"))]
@@ -1007,6 +1095,7 @@ pub async fn run_server(
                                 volumes_oss::agent_workspaced_service()
                                     .layer(axum::middleware::from_fn(inject_agent_authed)),
                             )
+                            .layer(axum::middleware::from_fn(require_agent_token))
                             .layer(Extension(agent_cache.clone()))
                     }
                     #[cfg(not(feature = "agent_worker_server"))]
@@ -1032,11 +1121,13 @@ pub async fn run_server(
                 })
                 .route(
                     "/w/{workspace_id}/jobs/slack_approval/{job_id}",
-                    get(slack_approvals::request_slack_approval),
+                    get(slack_approvals::request_slack_approval)
+                        .route_layer(axum::middleware::from_fn(explicit_credential::require_explicit_credential)),
                 )
                 .route(
                     "/w/{workspace_id}/jobs/teams_approval/{job_id}",
-                    get(teams_approvals_oss::request_teams_approval),
+                    get(teams_approvals_oss::request_teams_approval)
+                        .route_layer(axum::middleware::from_fn(explicit_credential::require_explicit_credential)),
                 )
                 .nest("/w/{workspace_id}/github_app", {
                     #[cfg(feature = "enterprise")]
@@ -1155,10 +1246,11 @@ pub async fn run_server(
                     }
                 })
                 .route("/version", get(git_v))
+                .route("/client_ip", get(client_ip))
                 .nest("/health/status", health::status_service())
                 .route("/min_keep_alive_version", get(min_keep_alive_version))
                 .route("/uptodate", get(is_up_to_date))
-                .route("/ee_license", get(ee_license))
+                .route("/ee_license", get(ee_license).layer(cors.clone()))
                 .route("/openapi.yaml", get(openapi))
                 .route("/openapi.json", get(openapi_json)),
         )
@@ -1242,7 +1334,8 @@ pub async fn run_server(
             }
         })
         .fallback(static_assets::static_handler)
-        .layer(middleware_stack);
+        .layer(middleware_stack)
+        .layer(axum::middleware::from_fn(enforce_instance_ip_allowlist));
 
     let app = if disable_response_logs {
         app
@@ -1268,7 +1361,10 @@ pub async fn run_server(
     };
 
     let app = if let Some(domain) = public_app_layer::PUBLIC_APP_DOMAIN.as_ref() {
-        tracing::info!("Public app domain filter enabled for domain: {}", domain);
+        tracing::info!(
+            "Public app domain filter enabled for domain: {domain}, anonymous apps confined to it: {}",
+            windmill_common::apps::anonymous_app_domain().is_some()
+        );
         app.layer(axum::middleware::from_fn(
             public_app_layer::public_app_domain_filter,
         ))
@@ -1288,6 +1384,8 @@ pub async fn run_server(
 
     let app = app.layer(axum::middleware::from_fn(set_request_client));
 
+    let app = app.layer(axum::middleware::from_fn(set_request_origin));
+
     let app = app.layer(CatchPanicLayer::custom(|err| {
         tracing::error!("panic in handler, returning 500: {:?}", err);
         Response::builder()
@@ -1304,7 +1402,10 @@ pub async fn run_server(
     let listener = listener.tap_io(move |tcp_stream| {
         let _ = tcp_stream.set_nodelay(!server_mode);
     });
-    let server = axum::serve(listener, app.into_make_service());
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    );
 
     tracing::info!(
         instance = %*INSTANCE_NAME,
@@ -1359,7 +1460,7 @@ pub async fn run_server(
     Ok(())
 }
 
-async fn is_up_to_date() -> Result<String, AppError> {
+async fn is_up_to_date(_authed: ApiAuthed) -> Result<String, AppError> {
     let error_reading_version = || anyhow::anyhow!("Error reading latest released version");
     let version = HTTP_CLIENT
         .get("https://api.github.com/repos/windmill-labs/windmill/releases/latest")
@@ -1387,13 +1488,27 @@ async fn is_up_to_date() -> Result<String, AppError> {
 }
 
 #[cfg(feature = "enterprise")]
-async fn git_v() -> String {
-    format!("EE {GIT_VERSION}")
+const EDITION: &str = "EE";
+#[cfg(not(feature = "enterprise"))]
+const EDITION: &str = "CE";
+
+/// Load balancers and k8s probes call this without credentials, so it must keep answering 200
+/// to them; the exact version is kept for authenticated callers.
+async fn git_v(authed: Option<ApiAuthed>) -> String {
+    if authed.is_some() {
+        format!("{EDITION} {GIT_VERSION}")
+    } else {
+        EDITION.to_string()
+    }
 }
 
-#[cfg(not(feature = "enterprise"))]
-async fn git_v() -> String {
-    format!("CE {GIT_VERSION}")
+/// The caller's address as token IP allowlists see it, so a device can learn what to put in a
+/// token's allowed IPs, and an admin can tell a proxy missing from `TRUSTED_PROXIES` (its own
+/// address comes back). Unauthenticated: it tells the caller only where it is calling from.
+async fn client_ip(
+    windmill_common::client_ip::ClientIp(ip): windmill_common::client_ip::ClientIp,
+) -> String {
+    ip.map(|ip| ip.to_string()).unwrap_or_default()
 }
 
 async fn min_keep_alive_version() -> Json<serde_json::Value> {
@@ -1442,17 +1557,49 @@ async fn ee_license() -> String {
     }
 }
 
-async fn openapi() -> Response {
+const OPENAPI_YAML: &str = include_str!("../openapi-deref.yaml");
+const OPENAPI_JSON: &str = include_str!("../openapi-deref.json");
+
+// The spec stays public (the API docs page, SDK generation), but release builds stamp the exact
+// version into `info.version`, which a logged-out caller must not read: it gets the edition.
+static OPENAPI_YAML_ANON: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| hide_spec_version(OPENAPI_YAML, "\n  version: ", "\n"));
+static OPENAPI_JSON_ANON: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| hide_spec_version(OPENAPI_JSON, "\"version\": \"", "\""));
+
+/// Replaces the value after the first `key` with the edition: `info` is the first block carrying
+/// a `version` key in both generated files.
+fn hide_spec_version(spec: &str, key: &str, end: &str) -> String {
+    let Some(start) = spec.find(key).map(|i| i + key.len()) else {
+        return spec.to_string();
+    };
+    let Some(len) = spec[start..].find(end) else {
+        return spec.to_string();
+    };
+    format!("{}{EDITION}{}", &spec[..start], &spec[start + len..])
+}
+
+async fn openapi(authed: Option<ApiAuthed>) -> Response {
+    let spec = if authed.is_some() {
+        OPENAPI_YAML
+    } else {
+        OPENAPI_YAML_ANON.as_str()
+    };
     Response::builder()
         .header("content-type", "application/yaml")
-        .body(Body::from(include_str!("../openapi-deref.yaml")))
+        .body(Body::from(spec))
         .unwrap()
 }
 
-async fn openapi_json() -> Response {
+async fn openapi_json(authed: Option<ApiAuthed>) -> Response {
+    let spec = if authed.is_some() {
+        OPENAPI_JSON
+    } else {
+        OPENAPI_JSON_ANON.as_str()
+    };
     Response::builder()
         .header("content-type", "application/json")
-        .body(Body::from(include_str!("../openapi-deref.json")))
+        .body(Body::from(spec))
         .unwrap()
 }
 
@@ -1554,4 +1701,35 @@ pub async fn cleanup_stale_server_heartbeats(db: &DB) -> anyhow::Result<u64> {
     .execute(db)
     .await?;
     Ok(res.rows_affected())
+}
+
+#[cfg(test)]
+mod openapi_version_tests {
+    use super::*;
+
+    #[test]
+    fn anonymous_spec_carries_the_edition_only() {
+        for (anon, full, expected) in [
+            (
+                OPENAPI_YAML_ANON.as_str(),
+                OPENAPI_YAML,
+                format!("  version: {EDITION}"),
+            ),
+            (
+                OPENAPI_JSON_ANON.as_str(),
+                OPENAPI_JSON,
+                format!("    \"version\": \"{EDITION}\","),
+            ),
+        ] {
+            let changed: Vec<&str> = anon
+                .lines()
+                .zip(full.lines())
+                .filter(|(a, f)| a != f)
+                .map(|(a, _)| a)
+                .collect();
+            assert_eq!(anon.lines().count(), full.lines().count());
+            assert_eq!(changed.len(), 1, "only info.version may differ");
+            assert_eq!(changed[0], expected);
+        }
+    }
 }

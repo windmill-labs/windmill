@@ -17,6 +17,7 @@
 	import { discardDraftAfterDeploy } from '$lib/userDraftToast'
 	import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 	import { enterpriseLicense, userStore, userWorkspaces, workspaceStore } from '$lib/stores'
+	import { rememberOwnCreate, rememberOwnDeploy } from '$lib/components/apps/appTrust'
 	import { isMac, type Item, userPathPrefix, emptyString } from '$lib/utils'
 	import { random_adj } from '$lib/components/random_positive_adjetive'
 	import {
@@ -75,9 +76,11 @@
 	import LazyModePanel from './contextPanel/LazyModePanel.svelte'
 	import type { DiffDrawerI } from '$lib/components/diff_drawer'
 	import AppSettingsDrawer from './AppSettingsDrawer.svelte'
+	import AppIconEditButton from './AppIconEditButton.svelte'
 	import DeployButton from '$lib/components/DeployButton.svelte'
 	import { updatePolicy } from './appPolicy'
 	import { appDraftSettings, withoutSharedPolicySettings } from './appDraftSettings'
+	import { iconField, type AppIcon } from '$lib/components/apps/appIcon'
 	import ShareDialog from '$lib/components/itemSettings/ShareDialog.svelte'
 	import { showAppLinks } from '$lib/components/itemSettings/AppLinksModal.svelte'
 	import { isSessionPreviewFrame } from '$lib/components/sessions/sessionMode.svelte'
@@ -85,12 +88,12 @@
 		applyFirstDeployMembers
 	} from '$lib/components/itemSettings/FirstDeployDialog.svelte'
 	import ShareButton from '$lib/components/itemSettings/ShareButton.svelte'
-	import { accessModeOf } from '$lib/components/itemSettings/appAccess'
+	import { accessModeOf, appLinkOrigin, secretUrlOf } from '$lib/components/itemSettings/appAccess'
 	import { movesToAnotherOwner } from '$lib/components/itemSettings/inheritedAccess'
-	import { computeSecretUrl } from './appDeploy.svelte'
 	import { classicAppDraftParts } from '$lib/appDiffSides'
 	import { editInForkAllowed, editInForkLabel, openEditInFork } from '$lib/utils/editInFork'
 	import { isCloudHosted } from '$lib/cloud'
+	import { consentToSeed, seedKey } from '$lib/components/apps/seedConsent'
 
 	interface Props {
 		policy: Policy
@@ -104,6 +107,7 @@
 					policy: any
 					custom_path?: string
 					labels?: string[]
+					icon?: AppIcon
 			  }
 			| undefined
 		version?: number | undefined
@@ -114,6 +118,8 @@
 		newPath?: string
 		/** Initial labels for the app, threaded from the loaded app data via AppEditor. */
 		labels?: string[]
+		/** Initial icon, threaded like `labels`. */
+		icon?: AppIcon
 		/** URL path the draft is keyed under; empty on `/apps/add` (no draft yet). */
 		userDraftPath?: string
 		onSavedNewAppPath?: (path: string) => void
@@ -133,11 +139,13 @@
 		// Restoring an older deployment from the history drawer. A callback prop
 		// (not `on:restore` forwarding): forwarding a `createEventDispatcher`
 		// event up through these runes-mode components silently drops it.
-		onRestore?: (restoredApp: any) => void
+		onRestore?: (restoredApp: any, version?: number) => void
 		// Fired after a successful deploy, which keeps this editor open: `version` is what
 		// the deploy wrote, for the next draft's fork base, and `head` what is deployed
 		// now, with its author and time.
 		onDeploy?: (e: { version?: number; head?: number; headBy?: string; headAt?: string }) => void
+		/** The app's details page. Given, a deploy opens it, unless the user chose to stay. */
+		detailsHref?: (path: string) => string
 		/** True for the route's own editor: its top bar becomes the page header. */
 		ownsPageHeader?: boolean
 	}
@@ -154,6 +162,7 @@
 		newApp,
 		newPath = '',
 		labels: initialLabels = undefined,
+		icon: initialIcon = undefined,
 		userDraftPath = '',
 		onSavedNewAppPath,
 		onShowLeftPanel,
@@ -169,6 +178,7 @@
 		onOpenOthersDrafts,
 		onRestore,
 		onDeploy,
+		detailsHref,
 		ownsPageHeader = false
 	}: Props = $props()
 
@@ -233,7 +243,8 @@
 		const s = $summary
 		const settings = appDraftSettings({
 			policy: $state.snapshot(policy),
-			labels: $state.snapshot(labels)
+			labels: $state.snapshot(labels),
+			icon
 		})
 		const a = $app
 		if (!a) return
@@ -243,6 +254,7 @@
 			const same = (x: unknown, y: unknown) => orderedJsonStringify(x) === orderedJsonStringify(y)
 			if (!same(a.policy, settings.policy)) a.policy = settings.policy
 			if (!same(a.labels, settings.labels)) a.labels = settings.labels
+			if (!same(a.icon, settings.icon)) a.icon = settings.icon
 		})
 	})
 
@@ -341,7 +353,8 @@
 					// The user the deploy dialog confirmed, which the backend keeps only for a deployer
 					// who may preserve one.
 					preserve_on_behalf_of: true,
-					labels
+					labels,
+					icon
 				}
 			})
 			// New path now exists server-side — drop the autocomplete cache so
@@ -353,7 +366,8 @@
 				path: path,
 				policy: $state.snapshot(policy),
 				custom_path: customPath,
-				labels: $state.snapshot(labels)
+				labels: $state.snapshot(labels),
+				icon
 			}
 			sendUserToast('App deployed successfully')
 			deployButton?.clearMessage()
@@ -367,6 +381,7 @@
 					path: userDraftPath
 				})
 			}
+			void rememberOwnCreate($userStore?.email, $workspaceStore!, path)
 			onSavedNewAppPath?.(path)
 			return true
 		} catch (e) {
@@ -399,7 +414,8 @@
 							path: newEditedPath || savedApp.path,
 							policy,
 							custom_path: customPath,
-							labels
+							labels,
+							icon
 						})
 					)
 			) {
@@ -464,7 +480,8 @@
 				// Absent keeps the custom URL, which the Share dialog sets.
 				custom_path: undefined,
 				preserve_on_behalf_of: true,
-				labels
+				labels,
+				...iconField(icon, true)
 			}
 		})
 		invalidateWorkspacePaths($workspaceStore!)
@@ -476,7 +493,8 @@
 			path: npath,
 			policy: $state.snapshot(policy),
 			custom_path: customPath,
-			labels: $state.snapshot(labels)
+			labels: $state.snapshot(labels),
+			icon
 		}
 		const head = await AppService.getAppLatestVersion({
 			workspace: $workspaceStore!,
@@ -490,6 +508,7 @@
 		// superseded base and falsely warn. parent_version is in
 		// DRAFT_COMPARE_IGNORED_FIELDS, so this write can't spawn a spurious draft.
 		if ($app) $app.parent_version = deployed.version
+		rememberOwnDeploy($userStore?.email, $workspaceStore!, deployed.path, deployed.version)
 		// The route owns the pair the out-of-date prompt reads, and this editor stays open
 		// across the deploy, so hand both over rather than leaving it on the old ones.
 		onDeploy?.({
@@ -511,9 +530,25 @@
 				path: userDraftPath
 			})
 		}
-		if ($appPath !== npath) {
+		// Moving the editor to the renamed path would race the details page, and win.
+		if ($appPath !== npath && !leavesForDetails()) {
 			onSavedNewAppPath?.(npath)
 		}
+		openDetailsAfterDeploy(npath)
+	}
+
+	// Chosen per deploy, and read once it lands: the run-as dialog and the override
+	// confirmation both finish the deploy after `deploy` has returned.
+	let stayAfterDeploy = false
+
+	// A session shows a low-code app as an iframe of the full editor page, which
+	// has no `aiChatManager` context: only `isSessionPreviewFrame` tells it apart.
+	function leavesForDetails(): boolean {
+		return !stayAfterDeploy && !!detailsHref && !inSessionPane && !isSessionPreviewFrame()
+	}
+
+	function openDetailsAfterDeploy(path: string) {
+		if (leavesForDetails()) goto(detailsHref!(path))
 	}
 
 	function openSettings(setting?: string) {
@@ -534,11 +569,12 @@
 	// Chosen in the first-deploy dialog, added once the run-as confirmation has created the app.
 	let firstDeployMembers: Record<string, boolean> = {}
 
-	async function deploy(message?: string) {
+	async function deploy(message?: string, stay = false) {
 		if (pathError != '') {
 			openSettings()
 			return
 		}
+		stayAfterDeploy = stay
 		deploymentMsg = message ?? ''
 		firstDeployMembers = {}
 		if (newApp && firstDeployDialog) {
@@ -615,6 +651,7 @@
 			if (await createApp(path)) {
 				await applyFirstDeployMembers(workspace, 'app', path, members)
 				if (offersSharing) showAppLinks(links)
+				openDetailsAfterDeploy(path)
 			}
 		} else {
 			await handleUpdateApp(newEditedPath)
@@ -857,7 +894,14 @@
 					workspace: $workspaceStore!,
 					path: $appPath!
 				})
-				window.open(computeSecretUrl(secretUrl, $workspaceStore), '_blank')
+				window.open(
+					secretUrlOf(
+						$workspaceStore!,
+						secretUrl,
+						appLinkOrigin(policy.execution_mode === 'anonymous')
+					),
+					'_blank'
+				)
 			}
 		},
 		{
@@ -904,7 +948,8 @@
 							path: newEditedPath || savedApp.path,
 							policy,
 							custom_path: customPath,
-							labels
+							labels,
+							icon
 						},
 						aiReview: $workspaceStore
 							? { workspaceId: $workspaceStore, kind: 'app', path: savedApp.path }
@@ -950,6 +995,13 @@
 	}
 
 	function setTheme(newDarkMode: boolean | undefined) {
+		applyTheme(newDarkMode)
+		$app.darkMode = newDarkMode
+	}
+
+	/** Shows a theme without recording it on the app: `$app` is the autosaved draft, so a write
+	 *  here that is not the user's choice would save a draft of its own. */
+	function applyTheme(newDarkMode: boolean | undefined) {
 		let globalDarkMode = window.localStorage.getItem('dark-mode')
 			? window.localStorage.getItem('dark-mode') === 'dark'
 			: window.matchMedia('(prefers-color-scheme: dark)').matches
@@ -959,16 +1011,15 @@
 			document.documentElement.classList.remove('dark')
 		}
 		$darkMode = newDarkMode ?? globalDarkMode
-		$app.darkMode = newDarkMode
 	}
 
 	let priorDarkMode = document.documentElement.classList.contains('dark')
-	setTheme($app?.darkMode)
+	applyTheme($app?.darkMode)
 
 	// Restore the user's prior theme on navigation away from the editor; the
 	// app's darkMode override would otherwise leak into the next page.
 	beforeNavigate(() => {
-		setTheme(priorDarkMode)
+		applyTheme(priorDarkMode)
 	})
 
 	let customPath = $state(savedApp?.custom_path)
@@ -983,6 +1034,7 @@
 		}
 	}
 	let labels = $state(untrack(() => initialLabels))
+	let icon = $state.raw(untrack(() => initialIcon))
 
 	$effect(() => {
 		if ($openDebugRun == undefined) {
@@ -1029,7 +1081,8 @@
 		path: newEditedPath || savedApp?.path,
 		policy,
 		custom_path: customPath,
-		labels
+		labels,
+		icon
 	}}
 />
 
@@ -1061,6 +1114,7 @@
 	bind:pathError
 	bind:newEditedPath
 	bind:labels
+	bind:icon
 	bind:customPath
 	onAppChanged={applyAppAccess}
 />
@@ -1078,7 +1132,7 @@
 
 <Drawer bind:open={historyBrowserDrawerOpen} size="1200px">
 	<DrawerContent title="Deployment History" on:close={() => (historyBrowserDrawerOpen = false)}>
-		<DeploymentHistory on:restore={(e) => onRestore?.(e.detail)} appPath={$appPath} />
+		<DeploymentHistory {onRestore} appPath={$appPath} />
 	</DrawerContent>
 </Drawer>
 
@@ -1109,6 +1163,7 @@
 			path: pathSnapshot ?? (newEditedPath || $appPath || newPath || undefined),
 			summary: $summary,
 			summaryContent: appSummary,
+			icon: appIconTrigger,
 			pathTrigger: appPathTrigger
 		}}
 		actions={appHeaderActions}
@@ -1127,6 +1182,7 @@
 	     min-w-0 (not flex-1) so justify-between still positions the panel-hide
 	     buttons between the identity and the actions. -->
 		<div class="flex flex-row gap-2 items-center min-w-0">
+			{@render appIconTrigger(18)}
 			<div class="min-w-0 overflow-hidden">
 				<EditorHeader
 					bind:summary={$summary}
@@ -1160,6 +1216,10 @@
 		savedPath={$appPath || newPath || undefined}
 		kind="app"
 	/>
+{/snippet}
+
+{#snippet appIconTrigger(size: number)}
+	<AppIconEditButton bind:icon path={$appPath || newEditedPath} {size} />
 {/snippet}
 
 {#snippet appSummary()}
@@ -1318,6 +1378,7 @@
 				{loadedFromDraft}
 				{othersDraftsCount}
 				{onOpenOthersDrafts}
+				reserveLabel
 			/>
 		</div>
 	{/if}
@@ -1448,10 +1509,21 @@
 			on:save={({ detail }) => deploy(detail)}
 			dropdownItems={$appPath != '' && !isSessionPreviewFrame()
 				? () => [
+						...(detailsHref && !inSessionPane
+							? [
+									{
+										label: 'Deploy & stay here',
+										onClick: (message: string) => deploy(message, true)
+									},
+									// `$appPath`, not the edited path: an undeployed rename has no details page.
+									...(newApp ? [] : [{ label: 'Exit & see details', href: detailsHref($appPath) }])
+								]
+							: []),
 						{
 							label: 'Fork',
 							href: `/apps/add?template=${encodeURIComponent($appPath)}`,
-							hrefTarget: '_blank'
+							hrefTarget: '_blank',
+							onClick: () => consentToSeed(seedKey('template', $appPath, $workspaceStore))
 						},
 						...(!isCloudHosted() && editInForkAllowed($workspaceStore, $userWorkspaces)
 							? [

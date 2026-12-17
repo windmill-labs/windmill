@@ -14,6 +14,7 @@ use windmill_parser::{
     Typ,
 };
 
+use swc_common::comments::{Comment, CommentKind, Comments, SingleThreadedComments};
 use swc_common::{sync::Lrc, FileName, SourceMap, SourceMapper, Span, Spanned};
 use swc_ecma_ast::{
     ArrayLit, AssignPat, BigInt, BindingIdent, Bool, Decl, ExportDecl, Expr, ExprOrSpread, Ident,
@@ -130,6 +131,11 @@ impl Visit for ImportsFinder {
 ///
 /// See also: [`parse_relative_imports`] for resolved absolute paths.
 pub fn parse_expr_for_imports(code: &str, skip_type_only: bool) -> anyhow::Result<Vec<String>> {
+    windmill_parser::with_parser_stack(code, || parse_expr_for_imports_inner(code, skip_type_only))
+        .map_err(anyhow::Error::msg)?
+}
+
+fn parse_expr_for_imports_inner(code: &str, skip_type_only: bool) -> anyhow::Result<Vec<String>> {
     let cm: Lrc<SourceMap> = Default::default();
     let fm = cm.new_source_file(
         FileName::Custom("main.d.ts".into()).into(),
@@ -280,6 +286,11 @@ impl Visit for OutputFinder {
 }
 
 pub fn parse_expr_for_ids(code: &str) -> anyhow::Result<Vec<(String, String)>> {
+    windmill_parser::with_parser_stack(code, || parse_expr_for_ids_inner(code))
+        .map_err(anyhow::Error::msg)?
+}
+
+fn parse_expr_for_ids_inner(code: &str) -> anyhow::Result<Vec<(String, String)>> {
     let cm: Lrc<SourceMap> = Default::default();
     let fm = cm.new_source_file(FileName::Custom("main.ts".into()).into(), code.to_string());
     let lexer = Lexer::new(
@@ -322,15 +333,36 @@ pub fn parse_deno_signature(
     skip_params: bool,
     entrypoint_override: Option<String>,
 ) -> anyhow::Result<MainArgSignature> {
+    windmill_parser::with_parser_stack(code, || {
+        let mut sig =
+            parse_deno_signature_inner(code, skip_dflt, skip_params, entrypoint_override)?;
+        for arg in &mut sig.args {
+            windmill_parser::truncate_typ_depth(&mut arg.typ, windmill_parser::MAX_TYP_DEPTH);
+        }
+        Ok(sig)
+    })
+    .map_err(anyhow::Error::msg)?
+}
+
+fn parse_deno_signature_inner(
+    code: &str,
+    skip_dflt: bool,
+    skip_params: bool,
+    entrypoint_override: Option<String>,
+) -> anyhow::Result<MainArgSignature> {
+    type_budget::reset();
     let cm: Lrc<SourceMap> = Default::default();
     let fm = cm.new_source_file(FileName::Custom("main.ts".into()).into(), code.to_string());
+    let comments = SingleThreadedComments::default();
     let lexer = Lexer::new(
         // We want to parse ecmascript
         Syntax::Typescript(TsSyntax::default()),
         // EsVersion defaults to es5
         Default::default(),
         StringInput::from(&*fm),
-        None,
+        // Comments only feed the JSDoc descriptions of a schema. Callers that skip
+        // defaults run on every job and never build one, so they skip collecting them.
+        (!skip_dflt).then_some(&comments),
     );
 
     let mut parser = Parser::new_from(lexer);
@@ -341,6 +373,7 @@ pub fn parse_deno_signature(
     }
 
     let mut has_preprocessor = false;
+    let mut param_docs = HashMap::new();
     let mut entrypoint_params = None;
     let mut is_wac = false;
 
@@ -356,6 +389,7 @@ pub fn parse_deno_signature(
     let mut symbol_table: HashMap<String, TypeDecl> = HashMap::new();
 
     for item in ast {
+        let item_lo = item.span_lo();
         // Check for named exports (e.g., export { preprocessor } from "./other")
         if let ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(named_export)) = &item {
             if !has_preprocessor {
@@ -419,6 +453,7 @@ pub fn parse_deno_signature(
                     }
                     if name == entrypoint_function {
                         entrypoint_params = Some(fn_decl.function.params.clone());
+                        param_docs = jsdoc_params(comments.get_leading(item_lo));
                     }
                 }
                 Decl::Var(var_decl) if entrypoint_params.is_none() => {
@@ -466,14 +501,17 @@ pub fn parse_deno_signature(
                     param
                         .into_iter()
                         .map(|param| {
-                            parse_param(
+                            let mut arg = parse_param(
                                 &symbol_table,
                                 &mut type_resolver,
                                 param,
                                 &cm,
                                 skip_dflt,
                                 &mut c,
-                            )
+                            )?;
+                            // Like Python's docstring `Args:`, the description travels as `otyp`.
+                            arg.otyp = arg.otyp.or_else(|| param_docs.remove(&arg.name));
+                            Ok(arg)
                         })
                         .collect::<anyhow::Result<Vec<Arg>>>()
                 })
@@ -485,6 +523,30 @@ pub fn parse_deno_signature(
         ..Default::default()
     };
     Ok(r)
+}
+
+/// `@param {type} name - text` lines of the entrypoint's JSDoc block, by parameter name.
+/// A description continues on the next lines until a blank line or another tag. One with
+/// both `[` and `|` is left out: as `otyp` it would read as a `T | T[]` union marker.
+fn jsdoc_params(comments: Option<Vec<Comment>>) -> HashMap<String, String> {
+    let jsdoc = comments.and_then(|c| {
+        c.into_iter()
+            .rfind(|c| c.kind == CommentKind::Block && c.text.starts_with('*'))
+    });
+    let (mut docs, mut last) = (HashMap::new(), None);
+    for line in jsdoc.iter().flat_map(|c| c.text.lines()) {
+        let line = line.trim().trim_start_matches('*').trim();
+        if let Some(cap) = JSDOC_PARAM.captures(line) {
+            docs.insert(cap[1].to_string(), cap[2].to_string());
+            last = Some(cap[1].to_string());
+        } else if line.is_empty() || line.starts_with('@') {
+            last = None;
+        } else if let Some(doc) = last.as_ref().and_then(|n| docs.get_mut(n)) {
+            *doc = format!("{doc} {line}").trim_start().to_string();
+        }
+    }
+    docs.retain(|_, d| !d.is_empty() && !(d.contains('[') && d.contains('|')));
+    docs
 }
 
 /// Extract params from `workflow(async (...) => { ... })` or `workflow(async function(...) { ... })`
@@ -668,6 +730,11 @@ fn parse_param(
 /// A default written as a plain literal, read off the AST: `['a']` and `{ a: 1 }` are
 /// not JSON, and outside wasm nothing can evaluate them (see `eval_sync`).
 fn literal_json(expr: &Expr) -> Option<Value> {
+    literal_json_at(expr, windmill_parser::MAX_TYP_DEPTH)
+}
+
+fn literal_json_at(expr: &Expr, depth_left: usize) -> Option<Value> {
+    let depth_left = depth_left.checked_sub(1)?;
     let num = |v: f64| {
         if v.fract() == 0.0 && v.abs() < 9007199254740992.0 {
             Some(serde_json::json!(v as i64))
@@ -684,12 +751,12 @@ fn literal_json(expr: &Expr) -> Option<Value> {
             Expr::Lit(Lit::Num(n)) => num(-n.value),
             _ => None,
         },
-        Expr::Paren(p) => literal_json(&p.expr),
+        Expr::Paren(p) => literal_json_at(&p.expr, depth_left),
         Expr::Array(a) => a
             .elems
             .iter()
             .map(|e| match e {
-                Some(ExprOrSpread { spread: None, expr }) => literal_json(expr),
+                Some(ExprOrSpread { spread: None, expr }) => literal_json_at(expr, depth_left),
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()
@@ -706,7 +773,7 @@ fn literal_json(expr: &Expr) -> Option<Value> {
                             PropName::Num(n) => n.value.to_string(),
                             _ => return None,
                         };
-                        Some((key, literal_json(value)?))
+                        Some((key, literal_json_at(value, depth_left)?))
                     }
                     _ => None,
                 },
@@ -751,6 +818,7 @@ fn binding_ident_to_arg(
 }
 
 lazy_static::lazy_static! {
+     static ref JSDOC_PARAM: Regex = Regex::new(r"^@param\s+(?:\{.*?\}\s*)?\[?([\w$]+)(?:=[^\]]*)?\]?(?:\s+|$)(?:-\s+)?(.*)").unwrap();
      static ref IMPORTS_VERSION: Regex = Regex::new(r"^((?:\@[^\/\@]+\/[^\/\@]+)|(?:[^\/\@]+))(?:\@(?:[^\/]+))?(.*)$").unwrap();
 
 }
@@ -812,6 +880,11 @@ impl Visit for ImportSpecifierSpans {
 /// rewriting only the specifier literals. Unlike [`remove_pinned_imports`], the same text
 /// elsewhere, such as a string the script returns, stays as written.
 pub fn remove_pinned_import_specifiers(code: &str) -> anyhow::Result<String> {
+    windmill_parser::with_parser_stack(code, || remove_pinned_import_specifiers_inner(code))
+        .map_err(anyhow::Error::msg)?
+}
+
+fn remove_pinned_import_specifiers_inner(code: &str) -> anyhow::Result<String> {
     let cm: Lrc<SourceMap> = Default::default();
     let fm = cm.new_source_file(
         FileName::Custom("main.d.ts".into()).into(),
@@ -877,6 +950,87 @@ pub fn remove_pinned_import_specifiers(code: &str) -> anyhow::Result<String> {
     Ok(content)
 }
 
+/// Bounds on turning a signature's types into a schema. Each reference to a declared type is
+/// expanded in place, so types that each reference the next one several times grow
+/// exponentially with the source, and a chain of distinct types nests as deep as it is long.
+mod type_budget {
+    use std::cell::Cell;
+    use windmill_parser::{ObjectType, Typ};
+
+    const MAX_NODES: usize = 100_000;
+    pub const MAX_DEPTH: usize = 64;
+
+    thread_local! {
+        static NODES_LEFT: Cell<usize> = const { Cell::new(MAX_NODES) };
+        static DEPTH: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn reset() {
+        NODES_LEFT.with(|n| n.set(MAX_NODES));
+        DEPTH.with(|d| d.set(0));
+    }
+
+    /// Takes `n` nodes from the budget; false, taking nothing, once fewer are left.
+    pub fn take(n: usize) -> bool {
+        NODES_LEFT.with(|left| match left.get().checked_sub(n) {
+            Some(rest) => {
+                left.set(rest);
+                true
+            }
+            None => false,
+        })
+    }
+
+    /// Takes the nodes of a copy of `typ` from the budget.
+    pub fn take_copy_of(typ: &Typ) -> bool {
+        let left = NODES_LEFT.with(Cell::get);
+        let size = size_up_to(typ, left.saturating_add(1));
+        size <= left && take(size)
+    }
+
+    fn size_up_to(typ: &Typ, limit: usize) -> usize {
+        let mut size = 0;
+        let mut stack = vec![typ];
+        while let Some(typ) = stack.pop() {
+            size += 1;
+            if size >= limit {
+                return limit;
+            }
+            match typ {
+                Typ::List(inner) => stack.push(inner),
+                Typ::Object(ObjectType { props: Some(props), .. }) => {
+                    stack.extend(props.iter().map(|p| p.typ.as_ref()))
+                }
+                Typ::OneOf(variants) => stack.extend(
+                    variants
+                        .iter()
+                        .flat_map(|v| v.properties.iter().map(|p| p.typ.as_ref())),
+                ),
+                _ => {}
+            }
+        }
+        size
+    }
+
+    /// One level of nesting, held until dropped.
+    pub struct Level(());
+
+    pub fn enter() -> Option<Level> {
+        DEPTH.with(|depth| {
+            (depth.get() < MAX_DEPTH).then(|| {
+                depth.set(depth.get() + 1);
+                Level(())
+            })
+        })
+    }
+
+    impl Drop for Level {
+        fn drop(&mut self) {
+            DEPTH.with(|depth| depth.set(depth.get() - 1));
+        }
+    }
+}
+
 fn resolve_type_ref(type_resolver: &HashMap<String, (Typ, bool)>, typ: &mut Typ) {
     let mut visited = std::collections::HashSet::new();
     resolve_type_ref_with_visited(type_resolver, typ, &mut visited);
@@ -887,6 +1041,9 @@ fn resolve_type_ref_with_visited(
     typ: &mut Typ,
     visited: &mut std::collections::HashSet<String>,
 ) {
+    if visited.len() >= type_budget::MAX_DEPTH {
+        return;
+    }
     match typ {
         Typ::Object(ObjectType { props: Some(obj), .. }) => {
             for property in obj.iter_mut() {
@@ -900,6 +1057,7 @@ fn resolve_type_ref_with_visited(
             }
             let maybe_resolved_type = type_resolver
                 .get(name)
+                .filter(|rs_typ| type_budget::take_copy_of(&rs_typ.0))
                 .map(|rs_typ| {
                     let mut typ = rs_typ.0.clone();
                     visited.insert(name.clone());
@@ -921,6 +1079,9 @@ fn resolve_interface(
     type_resolver: &mut HashMap<String, (Typ, bool)>,
 ) -> Vec<ObjectProperty> {
     let mut properties = vec![];
+    let Some(_level) = type_budget::enter().filter(|_| type_budget::take(1)) else {
+        return properties;
+    };
 
     for ext in &iface.extends {
         // If the current interface extends other interfaces,
@@ -972,8 +1133,14 @@ fn resolve_ts_interface_and_type_alias(
         return None;
     };
 
-    if let Some(resolved_type) = type_resolver.get_mut(type_name) {
-        return Some(resolved_type.to_owned());
+    if let Some(resolved_type) = type_resolver.get(type_name) {
+        if type_budget::take_copy_of(&resolved_type.0) {
+            return Some(resolved_type.to_owned());
+        }
+        return Some((
+            Typ::Object(ObjectType::new(Some(type_name.to_owned()), None)),
+            false,
+        ));
     }
 
     type_resolver.insert(
@@ -1058,6 +1225,9 @@ fn tstype_to_typ(
     ts_type: &TsType,
     top_level_call: bool,
 ) -> (Typ, bool) {
+    let Some(_level) = type_budget::enter().filter(|_| type_budget::take(1)) else {
+        return (Typ::Unknown, false);
+    };
     match ts_type {
         TsType::TsKeywordType(t) => (
             match t.kind {

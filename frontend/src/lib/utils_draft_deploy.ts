@@ -42,6 +42,7 @@ import { TRIGGER_RUNTIME_IGNORE } from '$lib/utils_deployable'
 import { deployRawAppDraft } from '$lib/rawAppDeploy'
 import { canonicalRawAppDiffValue } from '$lib/components/raw_apps/utils'
 import { classicAppDraftParts } from '$lib/appDiffSides'
+import { asAppIcon, draftIcon, iconField } from '$lib/components/apps/appIcon'
 import {
 	appDraftSettings,
 	draftOrDeployedSettings,
@@ -201,7 +202,8 @@ export function canonicalDraftSideValue(kind: DraftKind, value: unknown): unknow
 			summary: parts.summary ?? '',
 			value: parts.value,
 			...(parts.policy ? { policy: policySettings(parts.policy) } : {}),
-			...(parts.labels ? { labels: parts.labels } : {})
+			...(parts.labels ? { labels: parts.labels } : {}),
+			...(parts.icon !== undefined ? { icon: asAppIcon(parts.icon) ?? null } : {})
 		}
 	}
 	if (kind === 'flow' && value !== null && typeof value === 'object') {
@@ -353,11 +355,13 @@ export async function getDraftDiffValues(
 			// Who can open a deployed app is set from the Share dialog, never drafted.
 			const shared = (v: Record<string, any>) =>
 				draftOnly ? v : { ...v, policy: withoutSharedPolicySettings(v.policy) }
+			const draftSide = canonicalRawAppDiffValue(r.draft ?? r)
+			if (r.draft) draftSide.icon = draftIcon(r.draft, r.icon) ?? null
 			return {
 				deployed: draftOnly
 					? canonicalRawAppDiffValue({})
 					: shared({ ...canonicalRawAppDiffValue(r), path: r.path }),
-				draft: shared({ ...canonicalRawAppDiffValue(r.draft ?? r), path: rawDraftPath }),
+				draft: shared({ ...draftSide, path: rawDraftPath }),
 				hasDraft: r.draft != null,
 				noDeployed: r.no_deployed === true
 			}
@@ -497,9 +501,22 @@ export async function deployDraft(
 	kind: DraftKind,
 	path: string,
 	workspace: string,
-	opts: { draftOnly?: boolean; rawApp?: boolean; deploymentMessage?: string } = {}
+	opts: {
+		draftOnly?: boolean
+		rawApp?: boolean
+		deploymentMessage?: string
+		/** Scripts and flows: deploy with this user instead of the draft's; both unset runs the
+		 *  item as whoever starts each run. */
+		onBehalfOf?: { email: string | undefined; permissionedAs: string | undefined }
+		/** Scripts and flows never deployed: create at this path instead of the draft's. */
+		deployPath?: string
+	} = {}
 ): Promise<DeployResult & { noop?: boolean }> {
-	const { draftOnly = false, rawApp = false, deploymentMessage } = opts
+	const { draftOnly = false, rawApp = false, deploymentMessage, onBehalfOf, deployPath } = opts
+	const identityOf = (d: { on_behalf_of_email?: string; on_behalf_of?: string }) =>
+		onBehalfOf
+			? { on_behalf_of_email: onBehalfOf.email, on_behalf_of: onBehalfOf.permissionedAs }
+			: { on_behalf_of_email: d.on_behalf_of_email, on_behalf_of: d.on_behalf_of }
 	// Set when the branch found nothing to promote and wrote nothing. Success, because the item is
 	// already at the value a deploy would have left it at and its stale draft state still wants
 	// clearing — but a caller deploying one specific draft it showed the user has to be able to tell
@@ -526,13 +543,14 @@ export async function deployDraft(
 				lock_error_logs: _lockErrorLogs,
 				...rest
 			} = d
-			const scriptPath = d.path ?? path
+			const scriptPath = deployPath ?? d.path ?? path
 			// Deploy at the draft's path so a rename in the draft is honored (same as
 			// the editor: createScript at the new path with parent_hash links lineage).
 			await ScriptService.createScript({
 				workspace,
 				requestBody: {
 					...rest,
+					...identityOf(rest),
 					path: scriptPath,
 					parent_hash: r.hash,
 					// The deployed script's: muting applies to it at once, so a draft's copy is stale.
@@ -542,7 +560,7 @@ export async function deployDraft(
 					deployment_message: deploymentMessage,
 					// Deploy the draft's on-behalf-of as-is; the backend resets it to the
 					// deploying user without this flag, gated by can_preserve_on_behalf_of.
-					preserve_on_behalf_of: rest.on_behalf_of_email ? true : undefined
+					preserve_on_behalf_of: identityOf(rest).on_behalf_of_email ? true : undefined
 				}
 			})
 			// Then deploy any draft trigger edits, so they aren't dropped with the draft.
@@ -558,7 +576,7 @@ export async function deployDraft(
 				// user-typed path in `draft_path` (a never-deployed item is parked at a
 				// synthetic `u/{user}/draft_{uuid}` storage key). The URL `path` stays
 				// that storage key.
-				path: d.draft_path ?? d.path ?? path,
+				path: deployPath ?? d.draft_path ?? d.path ?? path,
 				summary: d.summary ?? '',
 				description: d.description ?? '',
 				value,
@@ -570,11 +588,10 @@ export async function deployDraft(
 				ws_error_handler_muted:
 					draftOnly || r.no_deployed ? d.ws_error_handler_muted : r.ws_error_handler_muted,
 				visible_to_runner_only: d.visible_to_runner_only,
-				on_behalf_of_email: d.on_behalf_of_email,
-				on_behalf_of: d.on_behalf_of,
+				...identityOf(d),
 				// Same as scripts and apps: the backend resets on_behalf_of_email to the
 				// deploying user without this flag, gated by can_preserve_on_behalf_of.
-				preserve_on_behalf_of: d.on_behalf_of_email ? true : undefined,
+				preserve_on_behalf_of: identityOf(d).on_behalf_of_email ? true : undefined,
 				labels: d.labels,
 				job_token_scopes: d.job_token_scopes,
 				deployment_message: deploymentMessage
@@ -591,7 +608,7 @@ export async function deployDraft(
 			await deployDraftTriggers(
 				d.draft_triggers,
 				workspace,
-				d.draft_path ?? d.path ?? path,
+				deployPath ?? d.draft_path ?? d.path ?? path,
 				draftOnly
 			)
 		} else if (kind === 'app') {
@@ -637,9 +654,16 @@ export async function deployDraft(
 			// Same as flows: draft-only apps have no app row → create;
 			// drafts on a deployed app update it.
 			if (draftOnly) {
-				await AppService.createApp({ workspace, requestBody })
+				await AppService.createApp({
+					workspace,
+					requestBody: { ...requestBody, ...iconField(settings.icon, false) }
+				})
 			} else {
-				await AppService.updateApp({ workspace, path, requestBody })
+				await AppService.updateApp({
+					workspace,
+					path,
+					requestBody: { ...requestBody, ...iconField(settings.icon, true) }
+				})
 			}
 		} else if (kind === 'variable') {
 			const { deployed, draft: d } = splitOverlay(await OVERLAY_GETTERS.variable!(workspace, path))

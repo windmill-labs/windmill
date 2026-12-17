@@ -7,6 +7,7 @@
 		Building,
 		CircleCheck,
 		CircleX,
+		CircleSlash,
 		DiffIcon,
 		FileJson,
 		FlaskConical,
@@ -24,6 +25,7 @@
 		AppService,
 		FlowService,
 		FolderService,
+		GitSyncService,
 		ResourceService,
 		ScriptService,
 		UserService,
@@ -51,11 +53,12 @@
 		diffRemovesInTarget,
 		getItemValue,
 		getOnBehalfOf,
+		triggerCiTestsForBatch,
 		type DeployPermission,
 		type DeployResult
 	} from '$lib/utils_workspace_deploy'
 	import { asSyncDeploy } from '$lib/deployOrigin'
-	import { isTriggerOrScheduleKind } from 'windmill-utils-internal'
+	import { isTriggerOrScheduleKind } from 'windmill-utils-internal/deploy'
 	import Tooltip from './Tooltip.svelte'
 	import OnBehalfOfSelector, {
 		needsOnBehalfOfSelection,
@@ -496,7 +499,16 @@
 	let hasAheadChanges = $derived(mergeIntoParent && itemsWithAheadChanges.length > 0)
 
 	// Summary cache: stores summaries from both workspaces
-	type SummaryCache = Record<string, { current?: string; parent?: string; loading?: boolean }>
+	type SummaryCache = Record<
+		string,
+		{
+			current?: string
+			parent?: string
+			currentIcon?: unknown
+			parentIcon?: unknown
+			loading?: boolean
+		}
+	>
 	let summaryCache = $state<SummaryCache>({})
 	// Resource rows that are AI agents: titled by their summary and drawn as agents, as a script is.
 	// Per side, since a path can be an agent on one side and another resource type on the other.
@@ -520,12 +532,15 @@
 		return `${diff.kind}:${diff.path}`
 	}
 
-	// Drawn as an agent by the side being deployed, or by the target's when the source deletes it.
+	// A row is drawn from the side being deployed, or from the target's when the source deletes it.
+	function drawnFromCurrent(diff: WorkspaceItemDiff): boolean {
+		return mergeIntoParent ? diff.exists_in_fork : !diff.exists_in_source
+	}
+
 	function isAgentRow(diff: WorkspaceItemDiff): boolean {
 		const sides = agentKeys[getItemKey(diff)]
 		if (!sides) return false
-		const fromCurrent = mergeIntoParent ? diff.exists_in_fork : !diff.exists_in_source
-		return fromCurrent ? sides.current : sides.parent
+		return drawnFromCurrent(diff) ? sides.current : sides.parent
 	}
 
 	/** The two things a row needs from an item — the name it shows and who it runs as — are fields
@@ -535,7 +550,7 @@
 	 *  schedule or a trigger has an identity read from its own endpoint, which `getOnBehalfOf`
 	 *  dispatches. */
 	const SHARED_READ_KINDS = ['script', 'flow', 'app', 'raw_app']
-	type ItemRead = { summary?: string; onBehalfOf?: string }
+	type ItemRead = { summary?: string; onBehalfOf?: string; icon?: unknown }
 	const itemReads = new Map<string, Promise<ItemRead>>()
 
 	function readItem(kind: string, path: string, workspace: string): Promise<ItemRead> {
@@ -564,7 +579,7 @@
 			return { summary: flow.summary, onBehalfOf: flow.on_behalf_of_email }
 		} else if (kind === 'app' || kind === 'raw_app') {
 			const app = await AppService.getAppByPath({ workspace, path })
-			return { summary: app.summary, onBehalfOf: app.policy?.on_behalf_of_email }
+			return { summary: app.summary, onBehalfOf: app.policy?.on_behalf_of_email, icon: app.icon }
 		} else if (kind === 'folder') {
 			const folder = await FolderService.getFolder({ workspace, name: path.replace(/^f\//, '') })
 			return { summary: folder.summary }
@@ -572,13 +587,13 @@
 		return {}
 	}
 
-	async function fetchSummary(
+	async function fetchRead(
 		kind: string,
 		path: string,
 		workspace: string
-	): Promise<string | undefined> {
+	): Promise<ItemRead | undefined> {
 		try {
-			return (await readItem(kind, path, workspace)).summary
+			return await readItem(kind, path, workspace)
 		} catch (error) {
 			console.error(`Failed to fetch summary for ${kind}:${path}`, error)
 			return undefined
@@ -645,15 +660,17 @@
 			// Only the sides that have the item. An item that is only ahead does not exist in the
 			// other workspace, so asking it there is a 404 by construction — a guaranteed-failing
 			// request per one-sided row, and a console error for each.
-			const [currentSummary, parentSummary] = await Promise.all([
-				diff.exists_in_fork ? fetchSummary(diff.kind, diff.path, forkWs) : undefined,
-				diff.exists_in_source ? fetchSummary(diff.kind, diff.path, sourceWs) : undefined
+			const [currentRead, parentRead] = await Promise.all([
+				diff.exists_in_fork ? fetchRead(diff.kind, diff.path, forkWs) : undefined,
+				diff.exists_in_source ? fetchRead(diff.kind, diff.path, sourceWs) : undefined
 			])
 			if (!alive) return
 
 			summaryCache[key] = {
-				current: currentSummary,
-				parent: parentSummary,
+				current: currentRead?.summary,
+				parent: parentRead?.summary,
+				currentIcon: currentRead?.icon,
+				parentIcon: parentRead?.icon,
 				loading: false
 			}
 		}
@@ -848,15 +865,46 @@
 				workspaceFrom,
 				workspaceTo: workspaceToDeployTo,
 				onBehalfOf: getOnBehalfOfForDeploy(statusKey, kind),
-				onBehalfOfPrincipal: getOnBehalfOfPermissionedAsForDeploy(statusKey, kind)
+				onBehalfOfPrincipal: getOnBehalfOfPermissionedAsForDeploy(statusKey, kind),
+				skipCiTests: true
 			})
 		}
 
 		if (result.success) {
 			deploymentStatus[statusKey] = { status: 'deployed' }
+			if (result.notice) sendUserToast(result.notice, 'warning')
+			if (kind === 'folder' && !removes) {
+				warnOnAddedFolderOwners(path, workspaceFrom, workspaceToDeployTo)
+			}
 		} else {
 			deploymentStatus[statusKey] = { status: 'failed', error: result.error }
 			sendUserToast(`Failed to deploy ${statusKey}: ${result.error}`, 'error')
+		}
+	}
+
+	// A non-admin can't drop their own ownership of a folder (the folder UPDATE policy
+	// rejects a row they don't own), so updateFolder keeps them as an owner. The folder then
+	// never matches its source, and the conflict comes back on every compare unless we say why.
+	async function warnOnAddedFolderOwners(path: string, workspaceFrom: string, workspaceTo: string) {
+		const name = path.replace(/^f\//, '')
+		try {
+			const [source, target, me] = await Promise.all([
+				FolderService.getFolder({ workspace: workspaceFrom, name }),
+				FolderService.getFolder({ workspace: workspaceTo, name }),
+				UserService.whoami({ workspace: workspaceTo })
+			])
+			const owner = `u/${me.username}`
+			if (!me.is_admin && target.owners.includes(owner) && !source.owners.includes(owner)) {
+				sendUserToast(
+					`${path} still differs in ${workspaceTo}: it kept ${owner} as owner, because a non-admin can't remove their own ownership of a folder. To clear it, make ${owner} owner of ${path} in ${workspaceFrom} too, or deploy as an admin of ${workspaceTo}.`,
+					'warning',
+					[],
+					undefined,
+					15000
+				)
+			}
+		} catch {
+			// The deploy itself succeeded; the next compare still shows the difference.
 		}
 	}
 
@@ -922,6 +970,7 @@
 		let anyFailed = false
 		// Datatables whose migrations deployed cleanly — candidates for a run prompt.
 		const deployedMigrationDatatables = new Set<string>()
+		const ciTested: { kind: 'script' | 'flow' | 'resource'; path: string }[] = []
 		const applyAll = async () => {
 			for (const itemKey of sortedItems) {
 				const deployable = deployableItems.find((d) => d.key === itemKey)
@@ -937,6 +986,13 @@
 					anyFailed = true
 				} else if (deployable.kind === 'datatable_migration') {
 					deployedMigrationDatatables.add(deployable.path.split('/')[0])
+				} else if (
+					(deployable.kind === 'script' ||
+						deployable.kind === 'flow' ||
+						deployable.kind === 'resource') &&
+					!comparison?.diffs.some((d) => getItemKey(d) === itemKey && removesInTarget(d))
+				) {
+					ciTested.push({ kind: deployable.kind, path: deployable.path })
 				}
 			}
 		}
@@ -947,6 +1003,10 @@
 		await (mergeIntoParent ? applyAll() : asSyncDeploy(applyAll))
 		deploying = false
 		deselectAll()
+		// The tests are held back while the batch deploys, so each one runs against all of it.
+		triggerCiTestsForBatch(to, ciTested).catch((e) =>
+			sendUserToast(`Failed to queue CI tests: ${e?.body ?? e?.message ?? e}`, true)
+		)
 
 		await maybePromptRunMigrations(deployedMigrationDatatables, to)
 
@@ -980,11 +1040,33 @@
 			} catch (e) {
 				console.error('Failed to resolve open deployment request after merge', e)
 			}
+			// The parent's own git sync now carries these changes, so the pull request from the
+			// fork's branch has nothing left to merge. The server closes it only once nothing is
+			// left to deploy, so a partial deploy leaves it open.
+			closeForkPullRequests(currentWorkspaceId)
 		}
 
 		// Deployed items are now in sync and should drop off the comparison; ask
 		// the page to re-fetch so the list and toggle badges reflect the new state.
 		onChanged?.()
+	}
+
+	async function closeForkPullRequests(fork: string) {
+		try {
+			const closed = await GitSyncService.closeForkPullRequests({ workspace: fork })
+			const done = closed.filter((c) => !c.error)
+			if (done.length > 0) {
+				sendUserToast(
+					`Closed ${done.map((c) => `#${c.number}`).join(', ')} on the git host: deployed from Windmill`
+				)
+			}
+			if (closed.some((c) => c.error)) {
+				sendUserToast('Could not close the fork pull request on the git host', true)
+			}
+		} catch (e) {
+			// Absent outside EE, and a fork without git sync has nothing to close.
+			console.debug('Closing the fork pull requests failed', e)
+		}
 	}
 
 	/**
@@ -1206,12 +1288,12 @@
 	// unexplained disabled line. The other direction stays visible through the
 	// toggle badge counts and the behind/hidden alerts.
 	let deployableItems = $derived(
-		selectableDiffs.map((diff) => ({
-			key: getItemKey(diff),
-			path: diff.path,
-			kind: diff.kind as Kind,
-			diff
-		}))
+		selectableDiffs.map((diff) => {
+			const key = getItemKey(diff)
+			const read = summaryCache[key]
+			const icon = drawnFromCurrent(diff) ? read?.currentIcon : read?.parentIcon
+			return { key, path: diff.path, kind: diff.kind as Kind, icon, diff }
+		})
 	)
 
 	let ciTestResults = $state<Record<string, CiTestResult[]>>({})
@@ -1238,12 +1320,15 @@
 		}
 	})
 
-	function getCiTestStatus(diff: WorkspaceItemDiff): 'pass' | 'fail' | 'running' | null {
+	function getCiTestStatus(
+		diff: WorkspaceItemDiff
+	): 'pass' | 'fail' | 'running' | 'skipped' | null {
 		const key = `${diff.kind}:${diff.path}`
 		const results = ciTestResults[key]
 		if (!results || results.length === 0) return null
 		if (results.some((r) => r.status === 'failure' || r.status === 'canceled')) return 'fail'
 		if (results.some((r) => r.status === 'running' || (r.job_id && !r.status))) return 'running'
+		if (results.some((r) => r.skipped_reason)) return 'skipped'
 		if (results.every((r) => r.status === 'success')) return 'pass'
 		return null
 	}
@@ -1254,9 +1339,13 @@
 		for (const results of Object.values(ciTestResults)) {
 			for (const r of results) {
 				const existing = seen.get(r.test_script_path)
+				// A test skipped for one of the items is shown with its reason.
 				if (
 					!existing ||
-					(r.started_at && (!existing.started_at || r.started_at > existing.started_at))
+					(r.skipped_reason && !existing.skipped_reason) ||
+					(!existing.skipped_reason &&
+						r.started_at &&
+						(!existing.started_at || r.started_at > existing.started_at))
 				) {
 					seen.set(r.test_script_path, r)
 				}
@@ -1519,7 +1608,9 @@
 						<div class="flex flex-col gap-1">
 							{#each allCiTests as test (test.test_script_path)}
 								<div class="flex items-center gap-2">
-									{#if test.status === 'success'}
+									{#if test.skipped_reason}
+										<CircleSlash size={14} class="text-tertiary shrink-0" />
+									{:else if test.status === 'success'}
 										<CircleCheck size={14} class="text-green-600" />
 									{:else if test.status === 'failure' || test.status === 'canceled'}
 										<CircleX size={14} class="text-red-600" />
@@ -1538,6 +1629,9 @@
 										</a>
 									{/if}
 								</div>
+								{#if test.skipped_reason}
+									<div class="text-2xs text-tertiary pl-5">Not run: {test.skipped_reason}.</div>
+								{/if}
 							{/each}
 						</div>
 					</div>
@@ -1794,6 +1888,8 @@
 						<Badge color="yellow" size="xs"
 							><Loader2 size={10} class="mr-0.5 animate-spin" />CI</Badge
 						>
+					{:else if ciStatus === 'skipped'}
+						<Badge color="gray" size="xs"><CircleSlash size={10} class="mr-0.5" />CI not run</Badge>
 					{/if}
 					{#if !deploymentStatus[key] || deploymentStatus[key].status != 'deployed'}
 						<div class="flex items-center gap-2">

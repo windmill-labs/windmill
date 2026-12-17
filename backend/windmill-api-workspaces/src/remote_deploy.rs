@@ -64,24 +64,6 @@ pub fn workspaced_service(proxy_body_limit: usize) -> Router {
         )
 }
 
-/// A request URI as logs should record it: with the proxy key masked, since that key is what keeps
-/// a link from spending a stored remote token.
-pub struct RedactedUri<'a>(pub &'a axum::http::Uri);
-
-impl std::fmt::Display for RedactedUri<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Some((head, keyed)) = self.0.path().split_once(PROXY_PREFIX) else {
-            return self.0.fmt(f);
-        };
-        let rest = keyed.find('/').map_or("", |i| &keyed[i..]);
-        write!(f, "{head}{PROXY_PREFIX}***{rest}")?;
-        match self.0.query() {
-            Some(query) => write!(f, "?{query}"),
-            None => Ok(()),
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct RemoteDeployTarget {
     /// Root URL of the remote instance, without `/api`.
@@ -462,9 +444,9 @@ async fn connect(
     // No lock against removals, target changes or key rotations: `load_connection` voids a row
     // that lands after one of them. A disconnect or a newer connect stamps the row itself, which
     // this one then leaves alone. Without a membership to bind to, the row is bound to the account
-    // through the credential making this request, which deleting the account removes (except
-    // through `leave_instance`, which leaves its tokens): the address could otherwise be deleted
-    // and taken by a new account while the remote call runs, and the foreign key would accept it.
+    // through the credential making this request, which deleting or leaving the account removes:
+    // the address could otherwise be deleted and taken by a new account while the remote call
+    // runs, and the foreign key would accept it.
     let mut tx = db.begin().await?;
     let connected_at = sqlx::query_scalar!(
         "INSERT INTO remote_deploy_token
@@ -745,19 +727,6 @@ mod tests {
                 "{path} should be refused"
             );
         }
-    }
-
-    #[test]
-    fn redacted_uri_masks_the_proxy_key() {
-        let proxied: axum::http::Uri = "/api/w/dev/remote_deploy/proxy/secretKey/flows/get/f/a?x=1"
-            .parse()
-            .unwrap();
-        assert_eq!(
-            RedactedUri(&proxied).to_string(),
-            "/api/w/dev/remote_deploy/proxy/***/flows/get/f/a?x=1"
-        );
-        let other: axum::http::Uri = "/api/w/dev/flows/list?x=1".parse().unwrap();
-        assert_eq!(RedactedUri(&other).to_string(), "/api/w/dev/flows/list?x=1");
     }
 
     #[test]

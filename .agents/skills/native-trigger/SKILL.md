@@ -123,10 +123,22 @@ accounts) are many per service. Each trigger acts through one connection, named 
 
 | Table | What's Stored |
 |-------|---------------|
-| `workspace_integrations` | `oauth_data` JSON with `base_url`, `client_id`, `client_secret`, `instance_shared` flag. One row per (workspace, service); it must exist for every connection, since token refresh reads the client from it |
+| `workspace_integrations` | `oauth_data` JSON with the workspace's own app: `base_url`, `client_id`, `client_secret` and its registered `redirect_uri`. NULL when the workspace has none and the row only holds the shared `resource_path`. Rows with `instance_shared` are legacy, kept for accounts made before connections went through the resource connect |
 | `variable` | Encrypted `access_token` at the connection path, linked to `account` via its `account` column |
-| `account` | `refresh_token`, with `client` = service name and `is_workspace_integration = true` |
-| `resource` | The connection's resource at the same path, `{ "token": "$var:<path>" }` |
+| `account` | `refresh_token` and the requested `scopes`. A token issued by the workspace app has `client` = service name and `is_workspace_integration = true`; one issued by the instance connect client has `client` = resource type |
+| `resource` | The connection's resource at the same path, of the service's resource type, `{ "token": "$var:<path>" }` |
+
+A connection is any resource of the service's resource type with a variable at the same path, and
+there is one way to make one: the resource connect drawer (`AppConnectInner.svelte`), opened from
+Resources or the trigger picker with the service's `required_scopes` added. It connects through the
+workspace's app when there is one (`generate_connect_url` and `callback` here, which only build the
+authorize URL with a signed state and exchange the code), otherwise through the instance connect
+client (`/oauth/connect/{client}`). Either way the drawer saves the token with `createAccount`.
+`http_client_request` refreshes a workspace-app account with the workspace's client and any other
+through the variable store (`windmill_store`'s `_refresh_token`). A connection whose account lacks
+some of `ServiceName::oauth_scopes` reports them as `missing_scopes`. Reconnecting opens the drawer
+on the existing path with those plus the account's own scopes, and `createAccount` with `replace`
+swaps the token and account in place.
 
 A user may use a connection when they can read its variable (checked with a user transaction,
 so the variable's row-level security decides): `resolve_usable_connection` /
@@ -152,10 +164,6 @@ pub struct OAuthConfig {
 
 A refreshed token is written back by connection path and account id, never by service: providers
 like Nextcloud rotate refresh tokens, so writing one onto another account breaks its next refresh.
-
-Instance-level sharing: when the workspace has no OAuth app of its own and the instance admin
-shares one (`share_with_workspaces` in the `oauths` setting; not available for Nextcloud), the
-connect flow uses it and records `{"instance_shared": true}` in `workspace_integrations`.
 
 ### URL Resolution
 
@@ -764,11 +772,21 @@ pub async fn prepare_native_trigger_args(service_name, db, w_id, headers, body) 
 }
 ```
 
-### Instance-Level OAuth Credentials
+### Instance and Workspace OAuth Clients
 
-When `workspace_integrations.oauth_data.instance_shared == true`, `decrypt_oauth_data()` reads `client_id` and `client_secret` from instance-level global settings instead of workspace-level. This allows admins to share OAuth app credentials across workspaces.
+Every workspace can connect through the instance's connect client for a service; there is no
+per-workspace sharing switch. A workspace app, when configured, takes precedence in the resource
+connect drawer. `workspace_integrations.oauth_data.instance_shared == true` only appears on rows
+written before connections went through the resource connect: `decrypt_oauth_data()` then reads
+`client_id` and `client_secret` from the instance settings to refresh those legacy accounts.
 
-`generate_connect_url` picks the client (`resolve_oauth_client`): the workspace's own app when configured, the instance's otherwise. A GitHub OAuth app only redirects below its single registered callback, so connections made with the instance GitHub app land on `/oauth/callback/github/native_trigger` instead of the workspace settings page.
+For a workspace app the server picks the redirect URI (`redirect_uri_for`), identically when
+exchanging the code: the `redirect_uri` it was saved with, or
+`/workspace_settings?tab=native_triggers&service=<s>` for one saved before that was stored. Every
+page a provider can send the user back to (`/oauth/callback/{client}`,
+`/user/login_callback/{client}`, the workspace settings page, the legacy
+`/oauth/callback/github/native_trigger`) recognises the signed state and hands it to
+`NativeOAuthCallback`, which exchanges the code and posts the token to the drawer that opened it.
 
 ---
 

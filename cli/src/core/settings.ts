@@ -27,6 +27,7 @@ export interface ErrorHandlerConfig {
   extra_args?: any;
   muted_on_cancel?: boolean;
   muted_on_user_path?: boolean;
+  muted_on_ui_runs?: boolean;
 }
 
 export interface SuccessHandlerConfig {
@@ -77,6 +78,7 @@ export interface SimplifiedSettings {
   guest_jwt_jwks_url?: string | null;
   error_handler_fallback_to_instance_alerts?: boolean;
   add_admins_and_developers_to_forks?: boolean;
+  post_fork_script?: string | null;
   datatable_permissions?: Record<string, unknown> | null;
 }
 
@@ -93,6 +95,7 @@ export const SETTINGS_MANAGED_ONLY_WHEN_PRESENT = [
   "guest_jwt_jwks_url",
   "error_handler_fallback_to_instance_alerts",
   "add_admins_and_developers_to_forks",
+  "post_fork_script",
   "variable_expiration_handler",
   "role_overrides",
   "webhook_events",
@@ -101,6 +104,60 @@ export const SETTINGS_MANAGED_ONLY_WHEN_PRESENT = [
 /** Keys earlier versions wrote that no longer configure anything; the server ignores them,
  * so a file that still carries one must not show as differing from the workspace. */
 export const RETIRED_SETTINGS = ["guest_access_enabled"] as const;
+
+/** How the server's settings reads begin a secret they withheld (without `dangerouslyRevealSecrets`). */
+export const REDACTED_SECRET_PREFIX = "__REDACTED__";
+
+function keepUnchangedLocalSecrets(redacted: any, revealed: any, local: any): any {
+  if (typeof redacted === "string" && redacted.startsWith(REDACTED_SECRET_PREFIX)) {
+    return local !== undefined && deepEqual(local, revealed) ? local : redacted;
+  }
+  if (Array.isArray(redacted)) {
+    return redacted.map((v, i) =>
+      keepUnchangedLocalSecrets(v, revealed?.[i], local?.[i])
+    );
+  }
+  if (redacted && typeof redacted === "object") {
+    return Object.fromEntries(
+      Object.entries(redacted).map(([k, v]) => [
+        k,
+        keepUnchangedLocalSecrets(v, revealed?.[k], local?.[k]),
+      ])
+    );
+  }
+  return redacted;
+}
+
+/**
+ * The remote settings as pull and push compare them with the local file. Unless
+ * `showSecrets`, a remote secret stays redacted, except where the local file already holds
+ * that same value: comparing against the redacted value alone would flag every secret as
+ * changed on each sync, while the revealed one must not reach the printed diff or the file.
+ */
+async function remoteSettingsAgainstLocal(
+  opts: InstanceSyncOptions,
+  readLocal: () => Promise<GlobalSetting[]>
+): Promise<GlobalSetting[]> {
+  if (opts.showSecrets) {
+    return await wmill.listGlobalSettings({ dangerouslyRevealSecrets: true });
+  }
+  const redacted = await wmill.listGlobalSettings();
+  if (!JSON.stringify(redacted).includes(REDACTED_SECRET_PREFIX)) {
+    return redacted;
+  }
+  const revealed = await wmill.listGlobalSettings({
+    dangerouslyRevealSecrets: true,
+  });
+  const local = await readLocal();
+  return redacted.map((s) => ({
+    ...s,
+    value: keepUnchangedLocalSecrets(
+      s.value,
+      revealed.find((r) => r.name === s.name)?.value,
+      local.find((l) => l.name === s.name)?.value
+    ),
+  }));
+}
 
 // Legacy settings interface for reading old settings.yaml files
 interface LegacySimplifiedSettings {
@@ -232,6 +289,20 @@ export async function pushWorkspaceSettings(
     delete localSettings.datatable_permissions;
   }
 
+  if (
+    unreadableSecret(localSettings.webhook) &&
+    !(await documentKeepsRedactedWebhook(workspace))
+  ) {
+    log.warn(
+      "Leaving the webhook unchanged: this server stores the webhook URL in plain text and cannot read an encrypted or redacted one. Upgrade it, or write the URL in plain text."
+    );
+    const remote = await wmill.getWorkspaceSettingsDocument({ workspace });
+    if (typeof remote.webhook === "string") {
+      localSettings.webhook = remote.webhook;
+    } else {
+      delete localSettings.webhook;
+    }
+  }
   if (await applySettingsDocument(workspace, localSettings)) {
     return;
   }
@@ -240,10 +311,16 @@ export async function pushWorkspaceSettings(
   for (const key of SETTINGS_MANAGED_ONLY_WHEN_PRESENT) {
     delete (localSettings as any)[key];
   }
-  const secret = localSettings.slack_oauth_client_secret;
-  const slackSecretUnreadable =
-    typeof secret === "string" &&
-    (secret.startsWith("$encrypted:") || secret === "__SENSITIVE_AND_UNCHANGED__");
+  // Such a server reads an error handler body carrying this key as the legacy format, which
+  // clears the handler.
+  delete localSettings.error_handler?.muted_on_ui_runs;
+  const webhookUnreadable = unreadableSecret(localSettings.webhook);
+  if (webhookUnreadable) {
+    log.warn(
+      "Leaving the webhook unchanged: this server cannot read an encrypted or redacted webhook URL. Upgrade it, or write the URL in plain text."
+    );
+  }
+  const slackSecretUnreadable = unreadableSecret(localSettings.slack_oauth_client_secret);
   if (slackSecretUnreadable) {
     log.warn(
       "Leaving the Slack OAuth client and secret unchanged: this server cannot read an encrypted or redacted secret. Upgrade it, or write the secret in plain text."
@@ -301,7 +378,7 @@ export async function pushWorkspaceSettings(
   }
   log.debug(`Workspace settings are not up-to-date, updating...`);
 
-  if (localSettings.webhook !== settings.webhook) {
+  if (!webhookUnreadable && localSettings.webhook !== settings.webhook) {
     log.debug(`Updating webhook...`);
     await wmill.editWebhook({
       workspace,
@@ -550,6 +627,36 @@ export async function pushWorkspaceSettings(
   }
 }
 
+function unreadableSecret(secret: unknown): boolean {
+  return (
+    typeof secret === "string" &&
+    (secret.startsWith("$encrypted:") || secret === "__SENSITIVE_AND_UNCHANGED__")
+  );
+}
+
+/**
+ * Whether the settings document treats the webhook URL as a secret: a server whose document
+ * predates that plans the placeholder as a new URL, which its webhook endpoint then refuses.
+ * True for a server without the document, whose fallback path handles the secret itself.
+ */
+async function documentKeepsRedactedWebhook(workspace: string): Promise<boolean> {
+  try {
+    const result = await wmill.applyWorkspaceSettingsDocument({
+      workspace,
+      requestBody: {
+        document: { webhook: "__SENSITIVE_AND_UNCHANGED__" },
+        dry_run: true,
+      },
+    });
+    return !result.changes.some((c) => c.key === "webhook");
+  } catch (err: any) {
+    if (err?.status === 404 && !err?.body) {
+      return true;
+    }
+    throw new Error(`Failed to read workspace settings: ${err?.body ?? err}`);
+  }
+}
+
 /** Applies settings.yaml server-side, which owns the rules for what an omitted or null setting
  * means. Returns false on a server that predates the settings document. */
 async function applySettingsDocument(
@@ -657,7 +764,10 @@ export async function pushWorkspaceKey(
   }
 }
 
-export async function readInstanceSettings(opts: InstanceSyncOptions) {
+export async function readInstanceSettings(
+  opts: InstanceSyncOptions,
+  silent = false
+) {
   let localSettings: GlobalSetting[] = [];
 
   await checkInstanceSettingsPath(opts);
@@ -667,7 +777,7 @@ export async function readInstanceSettings(opts: InstanceSyncOptions) {
       instanceSettingsPath
     )) as GlobalSetting[];
   } catch {
-    log.warn(`No ${instanceSettingsPath} found`);
+    if (!silent) log.warn(`No ${instanceSettingsPath} found`);
   }
   return localSettings;
 }
@@ -730,7 +840,22 @@ export async function pullInstanceSettings(
   opts: InstanceSyncOptions,
   preview = false
 ) {
-  const remoteSettings = await wmill.listGlobalSettings();
+  const remoteSettings = await remoteSettingsAgainstLocal(
+    opts,
+    async () =>
+      await processInstanceSettings(
+        await readInstanceSettings(opts, true),
+        "decode"
+      )
+  );
+  if (
+    !preview &&
+    JSON.stringify(remoteSettings).includes(REDACTED_SECRET_PREFIX)
+  ) {
+    log.info(
+      "Secrets are redacted in the pulled settings: pass --show-secrets to include them. Pushing them back keeps the stored secrets."
+    );
+  }
 
   await checkInstanceSettingsPath(opts);
 
@@ -767,9 +892,12 @@ export async function pushInstanceSettings(
   opts: InstanceSyncOptions,
   preview: boolean = false
 ) {
-  const remoteSettings = await wmill.listGlobalSettings();
   let localSettings: GlobalSetting[] = await readInstanceSettings(opts);
   localSettings = await processInstanceSettings(localSettings, "decode");
+  const remoteSettings = await remoteSettingsAgainstLocal(
+    opts,
+    async () => localSettings
+  );
 
   if (opts.baseUrl) {
     localSettings = localSettings.filter((s) => s.name !== "base_url");

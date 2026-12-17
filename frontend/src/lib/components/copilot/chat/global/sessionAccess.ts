@@ -1,15 +1,22 @@
 import { get } from 'svelte/store'
 import { userWorkspaces } from '$lib/stores'
-import type { ProtectionRuleset, RoleCapabilities } from '$lib/gen'
-import { getWorkspaceRole } from '$lib/user'
+import type { ProtectionRuleset, RoleCapabilities, RoleHub } from '$lib/gen'
+import { getWorkspaceRole, type RoleLookup } from '$lib/user'
 import { roleCanAuthor, roleCanDraft } from '$lib/editRights'
 import { capabilitiesIn, FULL_CAPABILITIES } from '$lib/roleCapabilities'
+import { hubAllowance } from '$lib/workspaceRoles'
 import { checkDeployRules } from '$lib/utils_workspace_deploy'
 import {
+	canUserBypassRuleKindInRulesets,
 	isRuleActiveInRulesets,
 	readProtectionRulesForWorkspace
 } from '$lib/workspaceProtectionRules.svelte'
-import { USE_MODE_ACCESS, type SessionAccess, type SessionCapability } from '../sessionCapabilities'
+import {
+	NO_RUN_ACCESS,
+	USE_MODE_ACCESS,
+	type SessionAccess,
+	type SessionCapability
+} from '../sessionCapabilities'
 
 const ALL_CAPABILITIES: SessionCapability[] = [
 	'write_draft',
@@ -29,6 +36,7 @@ const ALL_CAPABILITIES: SessionCapability[] = [
 	'manage_apps',
 	'manage_schedules',
 	'manage_triggers',
+	'run',
 	'admin',
 	'modify_workspace'
 ]
@@ -50,9 +58,11 @@ export function capabilitiesForRole(role: {
 	isAdmin: boolean
 	deployRulesPass: boolean
 	capabilities: RoleCapabilities
+	hub?: RoleHub
 }): SessionAccess {
-	const capabilities = new Set<SessionCapability>(['modify_workspace'])
 	const caps = role.isAdmin ? FULL_CAPABILITIES : role.capabilities
+	if (!caps.run) return NO_RUN_ACCESS
+	const capabilities = new Set<SessionCapability>(['modify_workspace', 'run'])
 	if (roleCanDraft('script', caps)) {
 		capabilities.add('write_draft')
 	}
@@ -102,6 +112,9 @@ export function capabilitiesForRole(role: {
 	if (role.deployRulesPass) {
 		capabilities.add('deploy')
 	}
+	if (!caps.code && Object.values(hubAllowance(caps, role.hub)).some((l) => l !== 'none')) {
+		capabilities.add('add_allowed_hub_scripts')
+	}
 	if (role.isAdmin) {
 		capabilities.add('admin')
 	}
@@ -112,9 +125,30 @@ export function capabilitiesForRole(role: {
  * and bypassers included, since production changes go through its dev workspace or a fork;
  * `RestrictDeployToDeployers` alone leaves its users their drafts. Unreadable rules protect too:
  * the server holds deploys to the rule but not drafts. The MCP server applies the same rule
- * (`workspace_access` in `backend/windmill-api/src/mcp/core.rs`): change both. */
+ * (`workspace_access` in `backend/windmill-api/src/mcp/core.rs`), and in `session_ctx_with` holds a
+ * role without `run` to reading only, as `capabilitiesForRole` does: change both. The one
+ * difference is `worksDirectly`, an opt-in only the in-app chat offers. */
 function protects(rulesets: ProtectionRuleset[] | undefined): boolean {
 	return !rulesets || isRuleActiveInRulesets(rulesets, 'DisableDirectDeployment')
+}
+
+/** Whether this user may opt a session out of `protects`: the rule's bypassers, admins included,
+ * whom the server lets deploy there anyway. A session is held unless they explicitly opt it in. */
+function worksDirectly(rulesets: ProtectionRuleset[] | undefined, lookup: RoleLookup): boolean {
+	return (
+		!!rulesets &&
+		lookup.kind === 'resolved' &&
+		canUserBypassRuleKindInRulesets(rulesets, 'DisableDirectDeployment', lookup.user)
+	)
+}
+
+/** Whether this user may work directly in protected `workspace`, for the UI that offers it. */
+export async function canWorkDirectly(workspace: string): Promise<boolean> {
+	const [rulesets, lookup] = await Promise.all([
+		readProtectionRulesForWorkspace(workspace),
+		getWorkspaceRole(workspace)
+	])
+	return worksDirectly(rulesets, lookup)
 }
 
 // The session UI asks this from every preview tab, the composer and the picker, and the rules
@@ -122,6 +156,9 @@ function protects(rulesets: ProtectionRuleset[] | undefined): boolean {
 const READ_ONLY_TTL_MS = 60_000
 const readOnlyVerdicts = new Map<string, { at: number; verdict: Promise<boolean> }>()
 const settledVerdicts = new Map<string, { at: number; readOnly: boolean }>()
+// A read started before `forgetReadOnlyVerdicts` must not write its older answer back over
+// the reads started after it.
+let verdictGeneration = 0
 
 /** The read-only verdict alone, for the UI around a session. Fails closed as the chat does; a
  * failed read is not kept, so the next ask reads the rules again. */
@@ -129,13 +166,23 @@ export function isReadOnlySessionWorkspace(workspace: string): Promise<boolean> 
 	const cached = readOnlyVerdicts.get(workspace)
 	if (cached && Date.now() - cached.at < READ_ONLY_TTL_MS) return cached.verdict
 	const at = Date.now()
+	const generation = verdictGeneration
 	const verdict = readProtectionRulesForWorkspace(workspace).then((rulesets) => {
-		if (!rulesets) readOnlyVerdicts.delete(workspace)
-		else settledVerdicts.set(workspace, { at, readOnly: protects(rulesets) })
+		if (generation === verdictGeneration) {
+			if (!rulesets) readOnlyVerdicts.delete(workspace)
+			else settledVerdicts.set(workspace, { at, readOnly: protects(rulesets) })
+		}
 		return protects(rulesets)
 	})
 	readOnlyVerdicts.set(workspace, { at, verdict })
 	return verdict
+}
+
+/** Drops the memoized verdicts, so the next ask reads the rules. */
+export function forgetReadOnlyVerdicts(): void {
+	verdictGeneration++
+	readOnlyVerdicts.clear()
+	settledVerdicts.clear()
 }
 
 /** The verdict read for `workspace` within the minute, without asking: what the UI stands on
@@ -145,7 +192,12 @@ export function settledReadOnlyVerdict(workspace: string): boolean | undefined {
 	return settled && Date.now() - settled.at < READ_ONLY_TTL_MS ? settled.readOnly : undefined
 }
 
-export async function resolveSessionAccess(workspace: string): Promise<SessionAccess> {
+/** `direct`: the session was opted into working directly in a protected workspace, which
+ * `worksDirectly` honours for its bypassers only. */
+export async function resolveSessionAccess(
+	workspace: string,
+	{ direct = false }: { direct?: boolean } = {}
+): Promise<SessionAccess> {
 	const [rulesets, lookup] = await Promise.all([
 		// Not the memoized verdict above: the chat's toolset follows a rule change on the next send.
 		readProtectionRulesForWorkspace(workspace),
@@ -155,18 +207,22 @@ export async function resolveSessionAccess(workspace: string): Promise<SessionAc
 		// `lookup_failed` covers a rejected request AND a body too malformed to map.
 		getWorkspaceRole(workspace)
 	])
-	if (protects(rulesets)) return USE_MODE_ACCESS
+	const held = protects(rulesets) && !(direct && worksDirectly(rulesets, lookup))
 	if (lookup.kind !== 'resolved') {
-		return fullSessionAccess()
+		return held ? USE_MODE_ACCESS : fullSessionAccess()
 	}
 	const me = lookup.user
+	// An instance superadmin visiting a workspace they are not a member of answers to a model
+	// that workspace's admin configured: the session only reads and runs there.
+	if (me.non_member) return USE_MODE_ACCESS
+	const membership = get(userWorkspaces).find((w) => w.id === workspace)
+	const capabilities = capabilitiesIn(me, membership)
+	if (held) return capabilities.run ? USE_MODE_ACCESS : NO_RUN_ACCESS
 
 	return capabilitiesForRole({
 		isAdmin: !!me.is_admin || !!me.is_super_admin,
 		deployRulesPass: (await checkDeployRules(workspace, me, rulesets)).ok,
-		capabilities: capabilitiesIn(
-			me,
-			get(userWorkspaces).find((w) => w.id === workspace)
-		)
+		capabilities,
+		hub: membership?.hub
 	})
 }

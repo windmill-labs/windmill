@@ -4,8 +4,6 @@
 	import ContextElementBadge from './ContextElementBadge.svelte'
 	import AssistantMessage from './AssistantMessage.svelte'
 	import { getChatViewHost } from './chatViewHost'
-	import { Button } from '$lib/components/common'
-	import { RefreshCwIcon, Undo2Icon } from 'lucide-svelte'
 	import AIChatInput from './AIChatInput.svelte'
 	import { createAttachedFileContextElement, type ContextElement } from './context'
 	import ToolExecutionDisplay from './ToolExecutionDisplay.svelte'
@@ -13,7 +11,9 @@
 	import { messageDraft, segments } from './chatDraft'
 	import { lineCountLabel } from './pasteTokens'
 	import ExpandableImage from '$lib/components/common/image/ExpandableImage.svelte'
+	import { imageContentKey } from './files/imageFiles'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import FailedMessageNotice from './FailedMessageNotice.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -87,9 +87,11 @@
 {:else}
 	<div
 		class={twMerge(
-			'mb-1 min-w-0',
-			message.role === 'user' && 'mb-2',
-			message.role === 'user' && messageIndex > 0 && 'mt-4 mb-6',
+			'mb-2 min-w-0',
+			inGroup && 'mb-1',
+			message.role === 'user' && 'mb-6',
+			// mt-4, not mt-6: the message above already brings its own mb-2.
+			message.role === 'user' && messageIndex > 0 && 'mt-4',
 			isLast && '!mb-12',
 			message.role !== 'user' || !chatHost.supportsMessageEditing
 				? 'cursor-default'
@@ -176,6 +178,13 @@
 									src={image.dataUrl}
 									alt={image.name ?? 'attached image'}
 									class="max-h-40 max-w-[min(20rem,100%)] rounded-lg border border-border-light"
+									onOpen={chatHost.openImage
+										? () =>
+												chatHost.openImage?.(
+													{ kind: 'message', hash: imageContentKey(image.dataUrl) },
+													image.name ?? 'Image'
+												)
+										: undefined}
 								/>
 							{/each}
 						</div>
@@ -185,6 +194,7 @@
 					     files to go out). -->
 					{#if message.content.trim() !== ''}
 						<div
+							data-user-bubble={messageIndex}
 							class="text-xs px-3 py-2 w-fit max-w-[min(32rem,100%)] bg-surface-accent-selected text-accent rounded-lg relative group break-words"
 						>
 							{#each segments(messageDraft(message)) as seg}{#if seg.type === 'text'}<span
@@ -206,42 +216,12 @@
 				{/if}
 			</div>
 		{/if}
-		{#if message.role === 'user' && message.snapshot}
-			<div
-				class="mx-2 text-2xs text-tertiary flex flex-row items-center justify-between gap-2 mt-2"
-			>
-				Saved {message.snapshot.type === 'flow' ? 'a flow' : 'an app'} snapshot
-				<Button
-					unifiedSize="xs"
-					variant="subtle"
-					on:click={() => {
-						if (message.snapshot) {
-							if (message.snapshot.type === 'flow') {
-								chatHost.flowAiChatHelpers?.revertToSnapshot(message.snapshot.value)
-							} else if (message.snapshot.type === 'app') {
-								chatHost.appAiChatHelpers?.revertToSnapshot(message.snapshot.value)
-							}
-						}
-					}}
-					title="Revert to snapshot"
-					startIcon={{ icon: Undo2Icon }}
-				>
-					Revert
-				</Button>
-			</div>
-		{/if}
 	</div>
 	{#if message.role === 'user' && message.error}
-		<div class="flex justify-end px-2 -mt-1">
-			<Button
-				size="xs2"
-				variant="default"
-				title="Retry generation"
-				startIcon={{ icon: RefreshCwIcon }}
-				onclick={() => chatHost.retryRequest(messageIndex)}
-			>
-				Retry
-			</Button>
-		</div>
+		<FailedMessageNotice
+			errorDetail={message.errorDetail}
+			workspace={messageWorkspace}
+			onRetry={() => chatHost.retryRequest(messageIndex)}
+		/>
 	{/if}
 {/if}

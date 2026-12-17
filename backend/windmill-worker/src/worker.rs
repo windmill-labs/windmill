@@ -137,8 +137,8 @@ use crate::{
     bun_executor::handle_bun_job,
     common::{
         build_args_map, cached_result_path, get_cached_resource_value_if_valid,
-        get_reserved_variables, get_root_job_id, update_worker_ping_for_failed_init_script,
-        OccupancyMetrics,
+        get_reserved_and_workspace_variables, get_root_job_id,
+        update_worker_ping_for_failed_init_script, OccupancyMetrics,
     },
     csharp_executor::handle_csharp_job,
     deno_executor::handle_deno_job,
@@ -280,6 +280,16 @@ const VACUUM_PERIOD: u32 = 10000;
 
 pub const MAX_BUFFERED_DEDICATED_JOBS: usize = 3;
 
+/// Dedicated subprocess tasks still running. A killed worker's result processor keeps receiving
+/// until this reaches zero: the main loop waits for the processor before it waits for those
+/// tasks, which send the results of the jobs they drain.
+pub static LIVE_DEDICATED_TASKS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Dedicated subprocesses that have reported they are up, counted over the life of the process.
+pub static STARTED_DEDICATED_PROCESSES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Per-language OTEL tracing proxy configuration.
 /// Default languages are configured in frontend instanceSettings.ts
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -386,6 +396,12 @@ lazy_static::lazy_static! {
         std::env::var("NSJAIL_ANSIBLE_RLIMIT_AS_MB").ok();
     pub static ref NSJAIL_DBT_RLIMIT_AS_MB: Option<String> =
         std::env::var("NSJAIL_DBT_RLIMIT_AS_MB").ok();
+
+    /// Override for the nsjail `rlimit_fsize` cap (largest single file a jailed
+    /// python3/ansible/dbt job may write). MiB, or `unlimited`/`none`/`inf`/`0` to
+    /// uncap. Unset keeps the historical 1000 MiB. See `render_nsjail_rlimit_fsize`.
+    pub static ref NSJAIL_RLIMIT_FSIZE_MB: Option<String> =
+        std::env::var("NSJAIL_RLIMIT_FSIZE_MB").ok();
 
     // pub static ref DISABLE_NSJAIL: bool = false;
     pub static ref DISABLE_NSJAIL: bool = std::env::var("DISABLE_NSJAIL")
@@ -510,15 +526,18 @@ lazy_static::lazy_static! {
                     );
                 }
 
-                tracing::error!(
-                    "unshare test command failed (exit code: {}). stderr: '{}'. flags: '{}'. \
-                    Unshare isolation will NOT be available. \
-                    If job_isolation is set to 'unshare' in Instance Settings, jobs will run without isolation. \
-                    Common causes: user namespaces disabled (sysctl kernel.unprivileged_userns_clone=0), \
-                    max_user_namespaces=0, or missing privileges (--mount-proc requires privileged mode).",
-                    output.status,
-                    stderr.trim(),
-                    flags
+                log_isolation_probe_failure(
+                    unshare_requested(),
+                    &format!(
+                        "unshare test command failed (exit code: {}). stderr: '{}'. flags: '{}'. \
+                        Unshare isolation will NOT be available. \
+                        If job_isolation is set to 'unshare' in Instance Settings, jobs will run without isolation. \
+                        Common causes: user namespaces disabled (sysctl kernel.unprivileged_userns_clone=0), \
+                        max_user_namespaces=0, or missing privileges (--mount-proc requires privileged mode).",
+                        output.status,
+                        stderr.trim(),
+                        flags
+                    ),
                 );
                 None
             },
@@ -537,17 +556,17 @@ lazy_static::lazy_static! {
                     }
                 }
 
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    tracing::error!(
-                        "unshare binary not found in PATH. Unshare isolation will NOT be available. \
-                        Install the util-linux package to enable unshare isolation."
-                    );
+                let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                    "unshare binary not found in PATH. Unshare isolation will NOT be available. \
+                    Install the util-linux package to enable unshare isolation."
+                        .to_string()
                 } else {
-                    tracing::error!(
+                    format!(
                         "Failed to execute unshare test command: {}. Unshare isolation will NOT be available.",
                         e
-                    );
-                }
+                    )
+                };
+                log_isolation_probe_failure(unshare_requested(), &msg);
                 None
             }
         }
@@ -576,34 +595,38 @@ lazy_static::lazy_static! {
                     nsjail_path
                 );
                 // Most workers never jail anything, and most containers cannot.
-                if *DISABLE_NSJAIL {
-                    tracing::info!("{msg}");
-                } else {
+                if is_sandboxing_enabled() {
                     tracing::error!("{msg}");
+                } else {
+                    tracing::info!("{msg}");
                 }
                 None
             },
             Err(NsjailProbeError::Setup(e)) => {
-                tracing::error!(
-                    "Could not prepare the nsjail test jail: {}. Nsjail sandboxing will NOT be available.",
-                    e
+                log_isolation_probe_failure(
+                    is_sandboxing_enabled(),
+                    &format!(
+                        "Could not prepare the nsjail test jail: {}. Nsjail sandboxing will NOT be available.",
+                        e
+                    ),
                 );
                 None
             },
             Err(NsjailProbeError::Start(e)) => {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    tracing::error!(
+                let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                    format!(
                         "nsjail not found at '{}'. Nsjail sandboxing will NOT be available. \
                         If using a custom image, ensure nsjail is installed.",
                         nsjail_path
-                    );
+                    )
                 } else {
-                    tracing::error!(
+                    format!(
                         "Failed to execute nsjail test at '{}': {}. Nsjail sandboxing will NOT be available.",
                         nsjail_path,
                         e
-                    );
-                }
+                    )
+                };
+                log_isolation_probe_failure(is_sandboxing_enabled(), &msg);
                 None
             }
         }
@@ -688,6 +711,7 @@ lazy_static::lazy_static! {
         .and_then(|x| x.parse::<bool>().ok())
         .unwrap_or(false));
     pub static ref RUBY_REPOS: Arc<RwLock<Option<Vec<url::Url>>>> = Arc::new(RwLock::new(None));
+    pub static ref CRAN_REPO_URL: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
     pub static ref CARGO_REGISTRIES: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
 
     pub static ref WORKSPACE_REGISTRIES: Arc<RwLock<Option<WorkspaceRegistryMap>>> = Arc::new(RwLock::new(None));
@@ -748,6 +772,21 @@ lazy_static::lazy_static! {
     /// Only forwarded when set; otherwise uv keeps its own default. Lets operators
     /// raise it for slow/contended private registries ("operation timed out").
     pub static ref UV_HTTP_TIMEOUT: Option<String> = non_empty_env("UV_HTTP_TIMEOUT");
+    /// How many times uv retries a failed registry request, with backoff (uv defaults to 3).
+    /// Forwarded like UV_HTTP_TIMEOUT, for registries that fail transiently.
+    pub static ref UV_HTTP_RETRIES: Option<String> = non_empty_env("UV_HTTP_RETRIES");
+    /// bun's counterpart of UV_HTTP_RETRIES (bun defaults to 5). Forwarded to installs only.
+    pub static ref BUN_CONFIG_HTTP_RETRY_COUNT: Option<String> = non_empty_env("BUN_CONFIG_HTTP_RETRY_COUNT");
+}
+
+/// The worker's uv HTTP settings, for uv invocations that run with a cleared environment.
+pub(crate) fn uv_http_envs<'a>() -> impl Iterator<Item = (&'a str, &'a str)> {
+    [
+        ("UV_HTTP_TIMEOUT", UV_HTTP_TIMEOUT.as_deref()),
+        ("UV_HTTP_RETRIES", UV_HTTP_RETRIES.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| v.map(|v| (k, v)))
 }
 
 /// A variable declared but left empty (a common shape in compose/k8s manifests) must not
@@ -801,6 +840,43 @@ pub fn sleep_queue() -> u64 {
     } else {
         *SLEEP_QUEUE_BASE
     }
+}
+
+/// Pings the jobs the worker handed to its dedicated subprocesses every `NUM_SECS_PING`, until
+/// the worker drops `state`. Runs apart from the main loop, which can spend longer than the
+/// zombie timeout on a job it runs itself.
+fn spawn_dedicated_in_flight_pinger(
+    db: DB,
+    worker_name: String,
+    state: &Arc<crate::common::DedicatedWorkerState>,
+) {
+    let state = Arc::downgrade(state);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(NUM_SECS_PING)).await;
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            let sent = state.in_flight();
+            if sent.is_empty() {
+                continue;
+            }
+            match sqlx::query_scalar::<_, Uuid>(
+                "UPDATE v2_job_runtime r SET ping = now()
+                FROM v2_job_queue q
+                WHERE r.id = ANY($1) AND q.id = r.id AND q.running AND q.worker = $2
+                RETURNING r.id",
+            )
+            .bind(&sent[..])
+            .bind(&worker_name)
+            .fetch_all(&db)
+            .await
+            {
+                Ok(still_running) => state.prune_in_flight(&sent, &still_running),
+                Err(e) => tracing::warn!("failed to ping the jobs of the dedicated workers: {e:#}"),
+            }
+        }
+    });
 }
 
 pub type WorkspaceRegistryMap =
@@ -1082,13 +1158,7 @@ fn probe_nsjail(nsjail_path: &str) -> Result<std::process::Output, NsjailProbeEr
 }
 
 pub fn is_sandboxing_enabled() -> bool {
-    if !*DISABLE_NSJAIL {
-        return true;
-    }
-    match get_job_isolation() {
-        JobIsolationLevel::NsjailSandboxing => true,
-        _ => false,
-    }
+    sandboxing_enabled_by(*DISABLE_NSJAIL, get_job_isolation())
 }
 
 /// A `no_network` job loses its network only through the fresh network namespace its
@@ -1134,6 +1204,16 @@ pub fn runs_no_network_in_jail(language: Option<ScriptLang>, content: &str) -> b
             annotation.no_network && !annotation.native
         }
         _ => false,
+    }
+}
+
+/// Whether a script asks to be jailed wherever it runs.
+pub fn asks_for_sandbox(language: Option<ScriptLang>, content: &str) -> bool {
+    match language {
+        Some(ScriptLang::Python3) => {
+            windmill_common::worker::PythonAnnotations::parse(content).sandbox
+        }
+        _ => windmill_common::worker::TypeScriptAnnotations::parse(content).sandbox,
     }
 }
 
@@ -1293,13 +1373,87 @@ mod no_network_tests {
 /// ENABLE_UNSHARE_PID forces unshare regardless of the global setting.
 /// FAVOR_UNSHARE_PID uses unshare only when the global setting is not set.
 pub fn is_unshare_enabled() -> bool {
-    if *ENABLE_UNSHARE_PID {
-        return true;
+    unshare_enabled_by(*ENABLE_UNSHARE_PID, *FAVOR_UNSHARE_PID, get_job_isolation())
+}
+
+fn unshare_enabled_by(enable: bool, favor: bool, job_isolation: JobIsolationLevel) -> bool {
+    enable
+        || match job_isolation {
+            JobIsolationLevel::Unshare => true,
+            JobIsolationLevel::Undefined => favor,
+            _ => false,
+        }
+}
+
+fn sandboxing_enabled_by(disable_nsjail: bool, job_isolation: JobIsolationLevel) -> bool {
+    !disable_nsjail || job_isolation == JobIsolationLevel::NsjailSandboxing
+}
+
+/// FAVOR_UNSHARE_PID counts as asking for unshare even when the job_isolation setting
+/// overrides it, as the startup check in `run_worker` does.
+fn unshare_requested() -> bool {
+    unshare_requested_by(*ENABLE_UNSHARE_PID, *FAVOR_UNSHARE_PID, get_job_isolation())
+}
+
+fn unshare_requested_by(enable: bool, favor: bool, job_isolation: JobIsolationLevel) -> bool {
+    unshare_enabled_by(enable, favor, job_isolation) || favor
+}
+
+/// A failed isolation probe is an error only on a worker that asked for that isolation: most
+/// workers (a default docker-compose native worker among them) never do, and cannot get it.
+/// The job_isolation setting is applied before the probes run, and a later change to it logs
+/// its own error when the isolation it names is unavailable.
+fn isolation_probe_failure_level(requested: bool) -> tracing::Level {
+    if requested {
+        tracing::Level::ERROR
+    } else {
+        tracing::Level::WARN
     }
-    match get_job_isolation() {
-        JobIsolationLevel::Unshare => true,
-        JobIsolationLevel::Undefined => *FAVOR_UNSHARE_PID,
-        _ => false,
+}
+
+fn log_isolation_probe_failure(requested: bool, msg: &str) {
+    if isolation_probe_failure_level(requested) == tracing::Level::ERROR {
+        tracing::error!("{msg}");
+    } else {
+        tracing::warn!(
+            "{msg} Isolation was not requested for this worker, so this is not an error."
+        );
+    }
+}
+
+#[cfg(test)]
+mod isolation_probe_level_tests {
+    use super::*;
+    use tracing::Level;
+    use JobIsolationLevel::*;
+
+    fn unshare_level(enable: bool, favor: bool, iso: JobIsolationLevel) -> Level {
+        isolation_probe_failure_level(unshare_requested_by(enable, favor, iso))
+    }
+
+    fn nsjail_level(disable_nsjail: bool, iso: JobIsolationLevel) -> Level {
+        isolation_probe_failure_level(sandboxing_enabled_by(disable_nsjail, iso))
+    }
+
+    #[test]
+    fn unrequested_isolation_warns() {
+        // Stock worker: no isolation env vars, job_isolation unset or none.
+        for iso in [Undefined, None] {
+            assert_eq!(unshare_level(false, false, iso), Level::WARN);
+            assert_eq!(nsjail_level(true, iso), Level::WARN);
+        }
+        assert_eq!(unshare_level(false, false, NsjailSandboxing), Level::WARN);
+        assert_eq!(nsjail_level(true, Unshare), Level::WARN);
+    }
+
+    #[test]
+    fn requested_isolation_errors() {
+        assert_eq!(unshare_level(true, false, None), Level::ERROR);
+        assert_eq!(unshare_level(false, true, Undefined), Level::ERROR);
+        assert_eq!(unshare_level(false, true, None), Level::ERROR);
+        assert_eq!(unshare_level(false, false, Unshare), Level::ERROR);
+        assert_eq!(nsjail_level(false, None), Level::ERROR);
+        assert_eq!(nsjail_level(true, NsjailSandboxing), Level::ERROR);
     }
 }
 
@@ -2785,6 +2939,90 @@ fn start_interactive_worker_shell(
     })
 }
 
+/// The host directory a `same_worker` step's jail binds as its shared directory. nsjail
+/// resolves a linked mount source on the host, so the source is taken only as one of the
+/// shapes the worker creates: a real `{job_dir}{folder}/shared` directory, or a link from it
+/// to the parent flow's `{worker_dir}/{parent}/shared`. A step nested in a branch, loop or
+/// subflow has a flow as parent whose own `shared` is in turn such a link, so the chain is
+/// followed through links whose target is exactly `{worker_dir}/<uuid>/shared`, up to
+/// [`MAX_SHARED_DIR_LINK_HOPS`], and the real directory it ends on is the source.
+fn shared_dir_mount_source(
+    job_dir: &str,
+    folder: &str,
+    worker_dir: &str,
+    parent_job: Option<Uuid>,
+) -> error::Result<String> {
+    let path = format!("{job_dir}{folder}/shared");
+    let is_real_dir = |p: &str| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let parents_real = |p: &str| {
+        std::path::Path::new(p)
+            .ancestors()
+            .skip(1)
+            .take_while(|a| a.starts_with(worker_dir) && *a != std::path::Path::new(worker_dir))
+            .all(|a| a.to_str().is_some_and(is_real_dir))
+    };
+    if is_real_dir(&path) && parents_real(&path) {
+        return Ok(path);
+    }
+    if let Some(parent) = parent_job {
+        let parent_shared = format!("{worker_dir}/{parent}/shared");
+        if std::fs::read_link(&path).is_ok_and(|t| t == std::path::Path::new(&parent_shared))
+            && parents_real(&path)
+        {
+            let mut current = parent_shared;
+            for _ in 0..MAX_SHARED_DIR_LINK_HOPS {
+                if !parents_real(&current) {
+                    break;
+                }
+                if is_real_dir(&current) {
+                    return Ok(current);
+                }
+                match std::fs::read_link(&current)
+                    .ok()
+                    .and_then(|t| worker_shared_dir(worker_dir, t.to_str()?))
+                {
+                    Some(next) => current = next,
+                    None => break,
+                }
+            }
+        }
+    }
+    Err(Error::ExecutionErr(format!(
+        "{path} is not a shared directory created by the worker"
+    )))
+}
+
+/// Flows nest a few levels deep at most; the bound also ends a cycle of links.
+const MAX_SHARED_DIR_LINK_HOPS: usize = 16;
+
+/// `target` when it is exactly `{worker_dir}/<uuid>/shared`, the path the worker links a
+/// `same_worker` job's shared directory to.
+fn worker_shared_dir(worker_dir: &str, target: &str) -> Option<String> {
+    let id = target
+        .strip_prefix(worker_dir)?
+        .strip_prefix('/')?
+        .strip_suffix("/shared")?;
+    let canonical = Uuid::parse_str(id).ok()?.to_string();
+    (canonical == id).then(|| format!("{worker_dir}/{canonical}/shared"))
+}
+
+/// The empty user-level git configuration file of a git sync job, created in its job
+/// directory. A device such as `/dev/null` would be replaced by the file an older script's
+/// `git config --global` writes when the job runs as root.
+async fn git_sync_job_global_config(job_dir: &str) -> error::Result<String> {
+    let path = windmill_common::git_sync_oss::git_sync_job_global_config(job_dir);
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(&path).await.map_err(|e| {
+        Error::internal_err(format!(
+            "Could not create the git configuration file {path}: {e}"
+        ))
+    })?;
+    Ok(path)
+}
+
 pub async fn create_job_dir(worker_directory: &str, job_id: impl Display) -> String {
     let job_dir_path = format!("{}/{}", worker_directory, job_id);
 
@@ -2923,7 +3161,7 @@ pub async fn run_worker(
     let _ = &*UNSHARE_PATH;
     let _ = &*NSJAIL_AVAILABLE;
 
-    if (is_unshare_enabled() || *FAVOR_UNSHARE_PID) && UNSHARE_PATH.is_none() {
+    if unshare_requested() && UNSHARE_PATH.is_none() {
         tracing::error!(
             worker = %worker_name, hostname = %hostname,
             "Worker is configured to use unshare isolation (FAVOR_UNSHARE_PID={}, job_isolation={:?}) \
@@ -3377,6 +3615,17 @@ pub async fn run_worker(
             WORKER_CONFIG.load()
         );
     }
+    if WORKER_CONFIG.load().fairness_reserve {
+        tracing::info!(
+            worker = %worker_name, hostname = %hostname,
+            "fairness reserve worker: pulls only while a workspace is overloaded, and only other workspaces' jobs"
+        );
+        if !windmill_common::worker::WORKSPACE_FAIRNESS_ENABLED
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::warn!("fairness reserve worker stays idle: workspace fairness is off");
+        }
+    }
 
     // Dedicated workers wait for the init script before installing their dependencies, so it has to
     // be queued before they are spawned.
@@ -3428,6 +3677,13 @@ pub async fn run_worker(
         HashMap<String, Sender<DedicatedWorkerJob>>,
         Vec<JoinHandle<()>>,
     ) = (HashMap::new(), vec![]);
+
+    let dedicated_state = (!dedicated_workers.is_empty())
+        .then(|| crate::common::DedicatedWorkerState::for_worker(&worker_name));
+    if let (Some(state), Some(db)) = (dedicated_state.as_ref(), conn.as_sql()) {
+        spawn_dedicated_in_flight_pinger(db.clone(), worker_name.clone(), state);
+    }
+    occupancy_metrics.dedicated = dedicated_state.clone();
 
     #[cfg(feature = "prometheus")]
     let _worker_dedicated_channel_queue_send_duration = {
@@ -3748,6 +4004,12 @@ pub async fn run_worker(
                 // Checked after the same-worker channel: a flow this worker already runs
                 // still needs it for its remaining same-worker steps.
                 Ok(None)
+            } else if dedicated_workers.values().any(|tx| tx.capacity() == 0) {
+                // Handing a job to a full channel would park this loop until a slot frees, a job
+                // duration away: the worker would stop pinging, read as gone to the autoscaler, and
+                // hold the job out of the queue counts it scales on. Leave it queued instead.
+                tokio::time::sleep(Duration::from_millis(sleep_queue())).await;
+                continue;
             } else {
                 match &conn {
                     Connection::Sql(db) => {
@@ -3912,6 +4174,7 @@ pub async fn run_worker(
                 otel_set_worker_busy(&worker_name, 1);
 
                 occupancy_metrics.running_job_started_at = Some(Instant::now());
+                let _busy = dedicated_state.as_ref().map(|s| s.start_busy(None));
 
                 last_executed_job = None;
                 jobs_executed += 1;
@@ -3936,35 +4199,65 @@ pub async fn run_worker(
                     // dispatch by path and return before that check, so a job sent down them
                     // would run with whatever arguments survived the failure.
                     let fails_before_running = job.pre_run_error.is_some();
-                    // A dedicated worker or flow runner runs every job it gets with its own
-                    // unscoped worker token, so a job with a restricted token runs here, with the
-                    // token minted for it, whichever tag brought it.
+                    // A dedicated worker or flow runner shares its process between jobs, so a job
+                    // with a restricted token runs here, in its own, whichever tag brought it.
                     let restricted = job.job_token_scopes.is_some();
+                    // A dedicated Deno subprocess does not start where Deno is refused, so such a
+                    // job runs here and fails with the reason instead of waiting on it.
+                    let deno_refused = job.script_lang == Some(ScriptLang::Deno)
+                        && windmill_common::worker::check_deno_enabled(&job.workspace_id).is_err();
 
-                    if !dedicated_workers.is_empty() && !fails_before_running && !restricted {
-                        let dedicated_worker_tx = job.runnable_path.as_ref().and_then(|path| {
-                            // For flow steps inside branches/loops, runnable_path includes
-                            // nesting segments (e.g. f/flow/branchone-0/a) but the dedicated
-                            // worker map is keyed by flow_root/step_id (e.g. f/flow/a).
-                            // When nesting segments are present, use flow_root + flow_step_id
-                            // to construct the correct key.
-                            let key =
-                                if let Some(flow_root) = crate::common::extract_flow_root(path) {
+                    if !dedicated_workers.is_empty()
+                        && !fails_before_running
+                        && !restricted
+                        && !deno_refused
+                    {
+                        let dedicated_worker_tx = job
+                            .runnable_path
+                            .as_ref()
+                            .and_then(|path| {
+                                // For flow steps inside branches/loops, runnable_path includes
+                                // nesting segments (e.g. f/flow/branchone-0/a) but the dedicated
+                                // worker map is keyed by flow_root/step_id (e.g. f/flow/a).
+                                // When nesting segments are present, use flow_root + flow_step_id
+                                // to construct the correct key.
+                                let key = if let Some(flow_root) =
+                                    crate::common::extract_flow_root(path)
+                                {
                                     let step_id = job.flow_step_id.as_deref().unwrap_or("");
                                     format!("{}:{}/{}", job.workspace_id, flow_root, step_id)
                                 } else {
                                     format!("{}:{}", job.workspace_id, path)
                                 };
-                            dedicated_workers.get(&key)
-                        });
+                                dedicated_workers.get(&key)
+                            })
+                            .or_else(|| {
+                                dedicated_workers.get(&crate::common::flow_script_step_runner_key(
+                                    &job.tag,
+                                    job.flow_step_id.as_deref()?,
+                                    job.runnable_id?,
+                                ))
+                            });
                         if let Some(dedicated_worker_tx) = dedicated_worker_tx {
+                            let job_id = job.id;
+                            let JobAndPerms { job, token, .. } =
+                                extract_job_and_perms(job, &conn).await;
                             let dedicated_job = DedicatedWorkerJob {
-                                job: Arc::new(job.job()),
+                                job: Arc::new(job),
+                                token,
                                 flow_runners: None,
                                 done_tx: None,
                             };
+                            // Before the send: the subprocess can finish the job and take it
+                            // back before the send returns.
+                            if let Some(state) = dedicated_state.as_ref() {
+                                state.hand_over(job_id);
+                            }
                             if let Err(e) = dedicated_worker_tx.send(dedicated_job).await {
                                 tracing::info!("failed to send jobs to dedicated workers. Likely dedicated worker has been shut down. This is normal: {e:?}");
+                                if let Some(state) = dedicated_state.as_ref() {
+                                    state.take_back(&job_id);
+                                }
                             }
 
                             #[cfg(feature = "benchmark")]
@@ -3986,74 +4279,95 @@ pub async fn run_worker(
                         NextJob::Http(_) => None,
                     };
 
-                    if let Some(flow_runners) =
-                        flow_runners.filter(|_| !fails_before_running && !restricted)
+                    if let Some(flow_runners) = flow_runners
+                        .filter(|_| !fails_before_running && !restricted && !deno_refused)
                     {
-                        let key_o = job.flow_step_id.as_ref().map(|x| x.to_string());
-                        if let Some(key) = key_o {
-                            if let Some(flow_runner_tx) = flow_runners.runners.get(&key) {
-                                tracing::info!(
-                                    "sending job {} to flow runner step {}",
-                                    job.id,
-                                    key
-                                );
-                                let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-                                let flow_runners = flow_runners.clone();
+                        if let Some(flow_runner_tx) = flow_runners.for_job(&job) {
+                            tracing::info!(
+                                "sending job {} to flow runner step {}",
+                                job.id,
+                                job.flow_step_id.as_deref().unwrap_or_default()
+                            );
+                            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+                            let flow_runners = flow_runners.clone();
 
-                                let job = job.job();
+                            let JobAndPerms { job, token, .. } =
+                                extract_job_and_perms(job, &conn).await;
 
-                                let dedicated_job = DedicatedWorkerJob {
-                                    job: Arc::new(job.clone()),
-                                    flow_runners: Some(flow_runners),
-                                    done_tx: Some(done_tx),
-                                };
+                            let dedicated_job = DedicatedWorkerJob {
+                                job: Arc::new(job.clone()),
+                                token: token.clone(),
+                                flow_runners: Some(flow_runners),
+                                done_tx: Some(done_tx),
+                            };
 
-                                if let Err(e) = flow_runner_tx.send(dedicated_job).await {
-                                    let token = match &conn {
-                                        Connection::Sql(db) => {
-                                            windmill_queue::jobs::create_token(db, &job, None).await
-                                        }
-                                        _ => "".to_string(),
-                                    };
-                                    handle_all_job_kind_error(
-                                        &conn,
-                                        &AuthedClient::new(
-                                            base_internal_url.to_owned(),
-                                            job.workspace_id.clone(),
-                                            token,
-                                            None,
-                                        ),
-                                        MiniCompletedJob::from(job),
-                                        error::Error::InternalErr(format!(
-                                            "failed to send jobs to flow runners: {e:?}"
-                                        )),
-                                        false,
-                                        Some(&same_worker_tx),
-                                        &worker_dir,
-                                        &worker_name,
-                                        job_completed_tx.clone(),
-                                        &killpill_rx,
-                                        #[cfg(feature = "benchmark")]
-                                        &mut bench,
-                                    )
-                                    .await;
-                                } else {
-                                    if let Err(err) = done_rx.await {
-                                        tracing::error!("Flow runner done channel has been dropped without being received: {err:?}");
+                            if let Err(e) = flow_runner_tx.send(dedicated_job).await {
+                                handle_all_job_kind_error(
+                                    &conn,
+                                    &AuthedClient::new(
+                                        base_internal_url.to_owned(),
+                                        job.workspace_id.clone(),
+                                        token,
+                                        None,
+                                    ),
+                                    MiniCompletedJob::from(job),
+                                    error::Error::InternalErr(format!(
+                                        "failed to send jobs to flow runners: {e:?}"
+                                    )),
+                                    false,
+                                    Some(&same_worker_tx),
+                                    &worker_dir,
+                                    &worker_name,
+                                    job_completed_tx.clone(),
+                                    &killpill_rx,
+                                    #[cfg(feature = "benchmark")]
+                                    &mut bench,
+                                )
+                                .await;
+                            } else {
+                                if let Err(err) = done_rx.await {
+                                    tracing::error!("Flow runner done channel has been dropped without being received: {err:?}");
+                                    // Nothing restarts a flow runner. On shutdown the job is
+                                    // left for another worker to recover.
+                                    let stopping = killed_but_draining_same_worker_jobs
+                                        || !killpill_rx.is_empty();
+                                    if !stopping && is_running(&conn, &job.id).await {
+                                        handle_all_job_kind_error(
+                                            &conn,
+                                            &AuthedClient::new(
+                                                base_internal_url.to_owned(),
+                                                job.workspace_id.clone(),
+                                                token,
+                                                None,
+                                            ),
+                                            MiniCompletedJob::from(job),
+                                            error::Error::ExecutionErr(
+                                                "the process of this step exited before completing the job".to_string(),
+                                            ),
+                                            false,
+                                            Some(&same_worker_tx),
+                                            &worker_dir,
+                                            &worker_name,
+                                            job_completed_tx.clone(),
+                                            &killpill_rx,
+                                            #[cfg(feature = "benchmark")]
+                                            &mut bench,
+                                        )
+                                        .await;
                                     }
                                 }
-
-                                #[cfg(feature = "benchmark")]
-                                {
-                                    add_time!(bench, "sent to flow runner");
-                                    if let Some(db) = conn.as_sql() {
-                                        infos.sample_pool(db.size(), db.num_idle() as u32);
-                                    }
-                                    infos.add_iter(bench, bench_job_id, is_top_level_job);
-                                }
-
-                                continue;
                             }
+
+                            #[cfg(feature = "benchmark")]
+                            {
+                                add_time!(bench, "sent to flow runner");
+                                if let Some(db) = conn.as_sql() {
+                                    infos.sample_pool(db.size(), db.num_idle() as u32);
+                                }
+                                infos.add_iter(bench, bench_job_id, is_top_level_job);
+                            }
+
+                            continue;
                         }
                     }
                 }
@@ -4820,11 +5134,12 @@ async fn do_nativets(
     };
 
     let stream_notifier = StreamNotifier::new(conn, job);
+    let transpiled = transpile_ts(&job.workspace_id, &code).await?;
 
     Ok(eval_fetch_timeout(
         env_code,
-        code.clone(),
-        transpile_ts(code)?,
+        code,
+        transpiled,
         job_args,
         None,
         job.id,
@@ -4850,6 +5165,20 @@ lazy_static::lazy_static! {
 pub struct PreviousResult<'a> {
     #[serde(borrow)]
     pub previous_result: Option<&'a RawValue>,
+}
+
+async fn is_running(conn: &Connection, job_id: &Uuid) -> bool {
+    let Connection::Sql(db) = conn else {
+        return false;
+    };
+    sqlx::query_scalar!("SELECT running FROM v2_job_queue WHERE id = $1", job_id)
+        .fetch_optional(db)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!("Error reading whether job {job_id} is running: {e:#}");
+            None
+        })
+        .unwrap_or(false)
 }
 
 /// Detects and stores runtime assets from job arguments.
@@ -4895,10 +5224,10 @@ async fn detect_and_store_runtime_assets_from_job_args(
 /// Lives here rather than at the call sites so that every way of running a job —
 /// the poller, the interactive worker shell, an inline AI agent tool — is covered
 /// by construction.
-struct RunningJobMasks(Uuid);
+pub(crate) struct RunningJobMasks(Uuid);
 
 impl RunningJobMasks {
-    fn register(job_id: Uuid, token: &str) -> Self {
+    pub(crate) fn register(job_id: Uuid, token: &str) -> Self {
         windmill_common::sensitive_log_masks::register_running_job(job_id);
         windmill_common::sensitive_log_masks::register_secret_for_job(job_id, token);
         RunningJobMasks(job_id)
@@ -4911,7 +5240,99 @@ impl Drop for RunningJobMasks {
     }
 }
 
+/// Message of a caught panic payload.
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_string())
+}
+
+/// Runs one job. A panic while handling it is returned as the job's error, so the caller
+/// fails that job and the worker task keeps pulling: a panic escaping a worker task ends the
+/// whole process, and the job would then be restarted as a zombie and panic again.
 pub async fn handle_queued_job(
+    job: Arc<MiniPulledJob>,
+    raw_code: Option<String>,
+    raw_lock: Option<String>,
+    raw_flow: Option<Json<Box<RawValue>>>,
+    parent_runnable_path: Option<String>,
+    conn: &Connection,
+    client: &AuthedClient,
+    hostname: &str,
+    worker_name: &str,
+    worker_dir: &str,
+    job_dir: &str,
+    same_worker_tx: Option<SameWorkerSender>,
+    base_internal_url: &str,
+    job_completed_tx: JobCompletedSender,
+    occupancy_metrics: &mut OccupancyMetrics,
+    killpill_rx: &mut tokio::sync::broadcast::Receiver<()>,
+    precomputed_agent_info: Option<PrecomputedAgentInfo>,
+    flow_runners: Option<Arc<FlowRunners>>,
+    #[cfg(feature = "benchmark")] bench: &mut BenchmarkIter,
+) -> windmill_common::error::Result<JobOutcome> {
+    let job_id = job.id;
+    let fut = Box::pin(handle_queued_job_inner(
+        job,
+        raw_code,
+        raw_lock,
+        raw_flow,
+        parent_runnable_path,
+        conn,
+        client,
+        hostname,
+        worker_name,
+        worker_dir,
+        job_dir,
+        same_worker_tx,
+        base_internal_url,
+        job_completed_tx,
+        occupancy_metrics,
+        killpill_rx,
+        precomputed_agent_info,
+        flow_runners,
+        #[cfg(feature = "benchmark")]
+        bench,
+    ));
+    catch_job_panic(job_id, fut).await
+}
+
+async fn catch_job_panic<T>(
+    job_id: Uuid,
+    fut: impl std::future::Future<Output = windmill_common::error::Result<T>>,
+) -> windmill_common::error::Result<T> {
+    use futures::FutureExt;
+    match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+        Ok(result) => result,
+        Err(payload) => {
+            let msg = panic_message(payload.as_ref());
+            tracing::error!(job_id = %job_id, "worker panicked while handling job {job_id}: {msg}");
+            Err(Error::InternalErr(format!(
+                "The worker hit an internal error while handling this job: {msg}"
+            )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod job_panic_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panicking_job_is_its_own_error() {
+        let id = Uuid::new_v4();
+        let failed = catch_job_panic::<()>(id, async { panic!("index out of range") }).await;
+        match failed {
+            Err(Error::InternalErr(msg)) => assert!(msg.contains("index out of range"), "{msg}"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(catch_job_panic(id, async { Ok(7) }).await.unwrap(), 7);
+    }
+}
+
+async fn handle_queued_job_inner(
     job: Arc<MiniPulledJob>,
     raw_code: Option<String>,
     raw_lock: Option<String>,
@@ -4935,6 +5356,17 @@ pub async fn handle_queued_job(
     let _masks = RunningJobMasks::register(job.id, &client.token);
 
     if job.canceled_by.is_some() {
+        // An AI agent cancelled while parked ends here, never reaching the handler that marks its
+        // background calls still running as failed.
+        if job.kind == JobKind::AIAgent {
+            if let (Some(parent_job), Some(db)) = (job.parent_job.as_ref(), conn.as_sql()) {
+                if let Err(e) =
+                    crate::ai::utils::fail_unfinished_action_successes(&db, parent_job).await
+                {
+                    tracing::error!("Failed to close the background calls of {}: {e}", job.id);
+                }
+            }
+        }
         return Err(Error::JsonErr(canceled_job_to_result(&job)));
     }
     if let Some(e) = &job.pre_run_error {
@@ -5056,14 +5488,10 @@ pub async fn handle_queued_job(
 
     if let Some(db) = conn.as_sql() {
         if let Some(cached_res_path) = cached_res_path.as_ref() {
-            let cached_result_maybe = get_cached_resource_value_if_valid(
-                db,
-                &client,
-                &job.workspace_id,
-                &cached_res_path,
-            )
-            .warn_after_seconds(5)
-            .await;
+            let cached_result_maybe =
+                get_cached_resource_value_if_valid(db, &job.workspace_id, &cached_res_path)
+                    .warn_after_seconds(5)
+                    .await;
             if let Some(result) = cached_result_maybe {
                 {
                     let logs = "Job skipped because args & path found in cache and not expired"
@@ -5111,7 +5539,10 @@ pub async fn handle_queued_job(
             let flow_data = match preview_data {
                 Some(RawData::Flow(data)) => data,
                 // Not a preview: fetch from the cache or the database.
-                _ => cache::job::fetch_flow(db, &job.kind, job.runnable_id).await?,
+                _ => {
+                    cache::job::fetch_flow(db, &job.workspace_id, &job.kind, job.runnable_id)
+                        .await?
+                }
             };
             Box::pin(handle_flow(
                 job,
@@ -5128,13 +5559,14 @@ pub async fn handle_queued_job(
                 // A freshly pulled flow job is being executed by a live worker; the prior
                 // step (if any) completed normally.
                 StepFailureKind::Normal,
+                None,
             ))
             .warn_after_seconds(10)
             .await?;
             Ok(JobOutcome::Completed)
         } else {
             return Err(Error::internal_err(
-                "Could not handle flow job with agent worker".to_string(),
+                "Agent workers do not run flow jobs: the server hands a flow on an agent's tag to a regular worker serving the flow tag".to_string(),
             ));
         }
     } else {
@@ -5651,6 +6083,58 @@ async fn try_validate_schema(
     Ok(())
 }
 
+const MAX_PARTITION_VALUE_LEN_ENV: &str = "PARTITION_MAX_VALUE_BYTES";
+
+lazy_static::lazy_static! {
+    /// The default fits an object key (1024 bytes), the longest value a dynamic key
+    /// commonly carries.
+    static ref MAX_PARTITION_VALUE_LEN: usize = std::env::var(MAX_PARTITION_VALUE_LEN_ENV)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1024);
+}
+
+/// A partition value names a slice in SQL, storage paths and run records: bounded,
+/// and a single line. Dynamic keys are free-form payload values (ids, timestamps),
+/// so nothing narrower is required.
+fn check_partition_value(value: &str) -> error::Result<()> {
+    let limit = *MAX_PARTITION_VALUE_LEN;
+    if value.len() > limit {
+        return Err(Error::ExecutionErr(format!(
+            "partition: the value is {} bytes, more than the {limit} allowed. The limit is set \
+             by the environment variable {MAX_PARTITION_VALUE_LEN_ENV} on workers.",
+            value.len()
+        )));
+    }
+    if let Some(c) = value.chars().find(|c| c.is_control()) {
+        return Err(Error::ExecutionErr(format!(
+            "partition: the value contains the control character {c:?}; a partition value \
+             must be a single line of text"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod partition_value_tests {
+    use super::check_partition_value;
+
+    #[test]
+    fn single_line_values_up_to_the_limit_are_accepted() {
+        for v in [
+            "2026-12-01",
+            "2026-12-01T10:00:00Z",
+            "o'brien \"x\" $$ -- /* ; é 日本 🙂",
+            "bucket/some dir/file name.parquet",
+            &"k".repeat(1024),
+        ] {
+            assert!(check_partition_value(v).is_ok(), "{v}");
+        }
+        assert!(check_partition_value(&"k".repeat(1025)).is_err());
+        assert!(check_partition_value("a\nb").is_err());
+    }
+}
+
 /// Pipeline partition resolution at execution time. The script content is
 /// already loaded for this job, so parsing the `// partitioned` annotation
 /// here is free (no extra fetch / no DB column). The concrete partition
@@ -5681,26 +6165,31 @@ async fn resolve_partition_for_job(
     // for both `in_pipeline` (→ WM_PIPELINE env, read by the wmll.ducklake SDK to
     // record state) and `partition` resolution — no second parse downstream. The
     // bool is whether the script is a `// pipeline` member.
-    if !matches!(job.kind, JobKind::Script)
-        || !(code.contains("pipeline") || code.contains("partitioned"))
-    {
+    // Other kinds only have a `partition` arg to check.
+    let is_script = matches!(job.kind, JobKind::Script);
+    if !(code.contains("partitioned") || (is_script && code.contains("pipeline"))) {
         return Ok((None, false));
     }
     let ann = windmill_parser::asset_parser::parse_pipeline_annotations(code);
-    let in_pipeline = ann.in_pipeline;
+    let in_pipeline = ann.in_pipeline && is_script;
     let Some(spec) = ann.partition else {
         return Ok((None, in_pipeline));
     };
 
     // Already resolved upstream — explicit run arg, backfill, or
     // cascade-propagated (push_subscriber injects a top-level `partition`).
-    // Run identity is immutable: use it as-is, do not re-resolve.
-    let already_set = job.args.as_ref().is_some_and(|a| {
-        a.0.get(PARTITION_ARG)
-            .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
-            .is_some_and(|s| !s.is_empty())
-    });
-    if already_set {
+    // Run identity is immutable: use it as-is, do not re-resolve. Checked for
+    // every job kind, since a preview of a partitioned script takes it as an arg.
+    let existing = job
+        .args
+        .as_ref()
+        .and_then(|a| a.0.get(PARTITION_ARG))
+        .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
+        .filter(|s| !s.is_empty());
+    if let Some(value) = &existing {
+        check_partition_value(value)?;
+    }
+    if existing.is_some() || !is_script {
         return Ok((None, in_pipeline));
     }
 
@@ -5736,6 +6225,7 @@ async fn resolve_partition_for_job(
         );
         return Ok((None, in_pipeline));
     };
+    check_partition_value(&value)?;
 
     // Persist back so dispatch_asset_triggers (which reads the producer's
     // completed v2_job.args) propagates the same value down the cascade.
@@ -5779,6 +6269,10 @@ async fn handle_code_execution_job(
     precomputed_agent_info: Option<PrecomputedAgentInfo>,
     has_stream: &mut bool,
 ) -> error::Result<Box<RawValue>> {
+    // Before the code is fetched or any file of the script is written.
+    if job.script_lang == Some(ScriptLang::Ansible) {
+        windmill_common::worker::check_ansible_enabled()?;
+    }
     let _custom_timeout = crate::common::RunningJobCustomTimeout::register(job.id, job.timeout);
     let script_hash = || {
         job.runnable_id
@@ -5837,6 +6331,7 @@ async fn handle_code_execution_job(
         JobKind::FlowScript => {
             arc_data = Box::pin(cache::flow::fetch_script(
                 conn,
+                &job.workspace_id,
                 FlowNodeId(script_hash()?.0),
             ))
             .await?;
@@ -5852,6 +6347,7 @@ async fn handle_code_execution_job(
         JobKind::AppScript => {
             arc_data = Box::pin(cache::app::fetch_script(
                 conn,
+                &job.workspace_id,
                 AppScriptId(script_hash()?.0),
             ))
             .await?;
@@ -5866,6 +6362,24 @@ async fn handle_code_execution_job(
         }
         JobKind::DeploymentCallback => match conn {
             Connection::Sql(db) => {
+                // Checked when queued too, but the script reads the resource itself,
+                // and it can change while the job waits.
+                if let Some(repo) = job
+                    .args
+                    .as_ref()
+                    .and_then(|a| a.get("repo_url_resource_path"))
+                    .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
+                {
+                    windmill_common::git_sync_oss::check_git_sync_repo_resource(
+                        db,
+                        &job.workspace_id,
+                        &repo,
+                        !job.runnable_path.as_deref().is_some_and(
+                            windmill_common::workspaces::git_sync_script_takes_argument_lists,
+                        ),
+                    )
+                    .await?;
+                }
                 let script_path = job
                     .runnable_path
                     .as_ref()
@@ -6104,7 +6618,11 @@ pub async fn write_module_files(
     job_dir: &str,
     modules: &std::collections::HashMap<String, ScriptModule>,
     base_dir: Option<&str>,
+    main_lang: Option<ScriptLang>,
 ) -> error::Result<()> {
+    // Checked again here, not only on save: modules saved before the rule existed, and
+    // preview modules, reach the worker too.
+    windmill_common::scripts::check_module_paths(main_lang, modules)?;
     // base_dir is derived from the runnable path, which on a preview run can
     // carry `..` traversal (it is not the validated module-map key). Reject it
     // before it is used to build any write target, otherwise a module could
@@ -6225,6 +6743,76 @@ mod byte_size_tests {
                 "format_byte_size({bytes}) = {rendered:?}, which names a different limit"
             );
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shared_dir_mount_source_tests {
+    use super::shared_dir_mount_source;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn shared_dir_resolves_only_to_a_worker_created_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worker_dir = tmp.path().to_str().unwrap();
+        let parent = uuid::Uuid::new_v4();
+        let parent_shared = format!("{worker_dir}/{parent}/shared");
+        std::fs::create_dir_all(&parent_shared).unwrap();
+        let elsewhere = format!("{worker_dir}/elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+
+        let own = format!("{worker_dir}/own");
+        std::fs::create_dir_all(format!("{own}/shared")).unwrap();
+        assert_eq!(
+            shared_dir_mount_source(&own, "", worker_dir, None).unwrap(),
+            format!("{own}/shared")
+        );
+
+        let child = format!("{worker_dir}/child");
+        std::fs::create_dir_all(&child).unwrap();
+        symlink(&parent_shared, format!("{child}/shared")).unwrap();
+        assert_eq!(
+            shared_dir_mount_source(&child, "", worker_dir, Some(parent)).unwrap(),
+            parent_shared
+        );
+        assert!(shared_dir_mount_source(&child, "", worker_dir, None).is_err());
+
+        let other = format!("{worker_dir}/other");
+        std::fs::create_dir_all(&other).unwrap();
+        symlink(&elsewhere, format!("{other}/shared")).unwrap();
+        assert!(shared_dir_mount_source(&other, "", worker_dir, Some(parent)).is_err());
+
+        let linked_folder = format!("{worker_dir}/linked");
+        std::fs::create_dir_all(&linked_folder).unwrap();
+        std::fs::create_dir_all(format!("{elsewhere}/shared")).unwrap();
+        symlink(&elsewhere, format!("{linked_folder}/go")).unwrap();
+        assert!(shared_dir_mount_source(&linked_folder, "/go", worker_dir, None).is_err());
+    }
+
+    #[test]
+    fn shared_dir_follows_nested_flow_links_to_the_root_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = tmp.path().to_str().unwrap();
+        let [root, branch, step, a, b] = [(); 5].map(|_| uuid::Uuid::new_v4());
+        let link = |from: uuid::Uuid, to: &str| {
+            std::fs::create_dir_all(format!("{w}/{from}")).unwrap();
+            symlink(to, format!("{w}/{from}/shared")).unwrap();
+        };
+        std::fs::create_dir_all(format!("{w}/{root}/shared")).unwrap();
+        link(branch, &format!("{w}/{root}/shared"));
+        link(step, &format!("{w}/{branch}/shared"));
+        let source = |parent| shared_dir_mount_source(&format!("{w}/{step}"), "", w, Some(parent));
+        assert_eq!(source(branch).unwrap(), format!("{w}/{root}/shared"));
+
+        // a hop outside the worker dir, and a cycle, are refused
+        std::fs::remove_file(format!("{w}/{branch}/shared")).unwrap();
+        link(branch, tmp.path().parent().unwrap().to_str().unwrap());
+        assert!(source(branch).is_err());
+        std::fs::remove_file(format!("{w}/{branch}/shared")).unwrap();
+        link(branch, &format!("{w}/{a}/shared"));
+        link(a, &format!("{w}/{b}/shared"));
+        link(b, &format!("{w}/{a}/shared"));
+        assert!(source(branch).is_err());
     }
 }
 
@@ -6350,22 +6938,46 @@ mod write_module_files_tests {
         let job = tempfile::tempdir().unwrap();
         let job_dir = job.path().to_str().unwrap();
         // Sentinel just outside job_dir that a successful traversal would create.
-        let outside = job.path().parent().unwrap().join("wm_escaped_marker");
+        let outside = job.path().parent().unwrap().join("wm_escaped_marker.py");
 
         let mut modules = HashMap::new();
-        modules.insert(
-            "wm_escaped_marker".to_string(),
-            module("* * * * * root id\n"),
-        );
+        modules.insert("wm_escaped_marker.py".to_string(), module("x = 1\n"));
 
         // base_dir derived from a preview path carrying `..` traversal.
-        let res = write_module_files(job_dir, &modules, Some("u/x/../../../../../..")).await;
+        let res = write_module_files(
+            job_dir,
+            &modules,
+            Some("u/x/../../../../../.."),
+            Some(ScriptLang::Python3),
+        )
+        .await;
         assert!(res.is_err(), "traversal base_dir must be rejected");
         assert!(!outside.exists(), "no file may be written outside job_dir");
     }
 
     #[tokio::test]
-    async fn relpath_traversal_is_skipped() {
+    async fn module_named_like_tool_config_is_refused_and_writes_nothing() {
+        let job = tempfile::tempdir().unwrap();
+        let job_dir = job.path().to_str().unwrap();
+
+        let ts = |c: &str| ScriptModule {
+            content: c.to_string(),
+            language: ScriptLang::Bun,
+            lock: None,
+        };
+        let modules = HashMap::from([
+            ("helper.ts".to_string(), ts("export const a = 1")),
+            ("bunfig.toml".to_string(), ts("preload = [\"./helper.ts\"]")),
+        ]);
+
+        let res = write_module_files(job_dir, &modules, None, Some(ScriptLang::Bun)).await;
+        assert!(res.is_err());
+        assert!(!job.path().join("bunfig.toml").exists());
+        assert!(!job.path().join("helper.ts").exists());
+    }
+
+    #[tokio::test]
+    async fn relpath_traversal_writes_nothing() {
         let job = tempfile::tempdir().unwrap();
         let job_dir = job.path().to_str().unwrap();
         let outside = job.path().parent().unwrap().join("wm_relpath_escape.py");
@@ -6373,7 +6985,8 @@ mod write_module_files_tests {
         let mut modules = HashMap::new();
         modules.insert("../wm_relpath_escape.py".to_string(), module("x = 1"));
 
-        write_module_files(job_dir, &modules, None).await.unwrap();
+        let res = write_module_files(job_dir, &modules, None, Some(ScriptLang::Python3)).await;
+        assert!(res.is_err());
         assert!(!outside.exists());
     }
 
@@ -6385,9 +6998,14 @@ mod write_module_files_tests {
         let mut modules = HashMap::new();
         modules.insert("pkg/sub/mod.py".to_string(), module("VALUE = 42"));
 
-        write_module_files(job_dir, &modules, Some("u/admin"))
-            .await
-            .unwrap();
+        write_module_files(
+            job_dir,
+            &modules,
+            Some("u/admin"),
+            Some(ScriptLang::Python3),
+        )
+        .await
+        .unwrap();
 
         let base = job.path().join("u/admin");
         assert_eq!(
@@ -6477,7 +7095,7 @@ pub async fn run_language_executor(
         };
         #[cfg(not(feature = "python"))]
         let base_dir: Option<String> = None;
-        write_module_files(job_dir, modules, base_dir.as_deref()).await?;
+        write_module_files(job_dir, modules, base_dir.as_deref(), language).await?;
     }
 
     if language == Some(ScriptLang::Postgresql) {
@@ -6713,7 +7331,8 @@ pub async fn run_language_executor(
         .await;
 
         let mut reserved_variables =
-            get_reserved_variables(job, &client.token, conn, parent_runnable_path).await?;
+            get_reserved_and_workspace_variables(job, &client.token, conn, parent_runnable_path)
+                .await?;
         // Same reason as in `build_nativets_env_code`.
         if windmill_common::worker::TypeScriptAnnotations::parse(&code).no_network {
             reserved_variables.remove("WM_TOKEN");
@@ -6769,17 +7388,25 @@ pub async fn run_language_executor(
         job.id
     );
 
+    // Deno is jailed on unix only; elsewhere it reads `./shared` itself.
+    let mounts_shared =
+        job.same_worker && (cfg!(unix) || job.script_lang != Some(ScriptLang::Deno));
     #[allow(unused_mut)]
-    let mut shared_mount = if job.same_worker && job.script_lang != Some(ScriptLang::Deno) {
+    let mut shared_mount = if mounts_shared {
         let folder = if job.script_lang == Some(ScriptLang::Go) {
             "/go"
         } else {
             ""
         };
+        let src = if crate::is_sandboxing_enabled() {
+            shared_dir_mount_source(job_dir, folder, worker_dir, job.parent_job)?
+        } else {
+            format!("{job_dir}{folder}/shared")
+        };
         format!(
             r#"
 mount {{
-    src: "{job_dir}{folder}/shared"
+    src: "{src}"
     dst: "/tmp{folder}/shared"
     is_bind: true
     rw: true
@@ -6794,6 +7421,19 @@ mount {{
 
     #[allow(unused_mut)]
     let mut envs = build_envs(envs.as_ref())?;
+    // `get_reserved_variables` keeps the workspace's env vars off the process that execs
+    // nsjail: they go, overriding the script's own, to the jailed child only.
+    if is_sandboxing_enabled() {
+        envs.extend(
+            windmill_common::variables::get_cached_workspace_envs(conn, &job.workspace_id).await,
+        );
+    }
+    if windmill_common::git_sync_oss::is_git_sync_job(&job.kind, job.runnable_path.as_deref()) {
+        envs.insert(
+            "GIT_CONFIG_GLOBAL".to_string(),
+            git_sync_job_global_config(job_dir).await?,
+        );
+    }
     // Signal pipeline context to the script so the wmll.ducklake SDK helpers
     // record materialization state (the grid/backfill) and skip it otherwise.
     if in_pipeline {
@@ -6869,9 +7509,20 @@ mount {{
             }
             interpolated.push(v);
         }
-        if let Err(e) = windmill_worker_volumes::validate_volume_mounts(&interpolated) {
+        if let Err(e) =
+            windmill_worker_volumes::validate_volume_mounts(&interpolated).and_then(|()| {
+                // Without the sandbox a relative target is a link in the job directory, which
+                // always holds a `shared` folder.
+                windmill_worker_volumes::check_shared_folder_targets(
+                    &interpolated,
+                    language,
+                    job.same_worker || !is_sandboxing_enabled(),
+                )
+            })
+        {
             return Err(Error::ExecutionErr(e));
         }
+        windmill_worker_volumes::order_volume_mounts(&mut interpolated, language);
         interpolated
     };
 
@@ -6880,14 +7531,17 @@ mount {{
         states: Vec::new(),
         writable: Vec::new(),
         client: None,
-        lease_renewal: crate::volume_oss::LeaseRenewalGuard(None),
+        lease_renewal: Default::default(),
     };
 
     #[cfg(feature = "parquet")]
     if !volume_mounts.is_empty() {
         let vol_summary: Vec<String> = volume_mounts
             .iter()
-            .map(|v| format!("'{}' -> {}", v.name, v.target))
+            .map(|v| {
+                let mode = if v.read_only { " (read-only)" } else { "" };
+                format!("'{}' -> {}{mode}", v.name, v.target)
+            })
             .collect();
         append_logs(
             &job.id,
@@ -6994,6 +7648,7 @@ mount {{
                 base_internal_url,
                 worker_name,
                 envs,
+                &shared_mount,
                 new_args,
                 occupancy_metrics,
                 has_stream,
@@ -7373,7 +8028,21 @@ mount {{
                         "Inline execution is not yet supported for this language".to_string(),
                     ));
                 }
+                let workspace_lock = match lock {
+                    Some(_) => None,
+                    None => WorkspaceDependenciesPrefetched::extract(
+                        &code,
+                        language,
+                        &job.workspace_id,
+                        &None,
+                        job.runnable_path(),
+                        conn.clone(),
+                    )
+                    .await?
+                    .get_r()?,
+                };
                 Box::pin(handle_r_job(JobHandlerInputRlang {
+                    workspace_lock,
                     mem_peak,
                     canceled_by,
                     job,
@@ -7422,11 +8091,9 @@ mount {{
     // Volume sync-back and lease release
     #[cfg(feature = "parquet")]
     if !volume_setup.states.is_empty() {
-        // Stop lease renewal before sync-back
-        volume_setup.lease_renewal.0.take().map(|h| h.abort());
-
-        if let Some(ref vol_client) = volume_setup.client {
-            if let Connection::Sql(db) = conn {
+        let lease_renewal = std::mem::take(&mut volume_setup.lease_renewal);
+        match (conn, volume_setup.client.as_ref()) {
+            (Connection::Sql(db), Some(vol_client)) => {
                 Box::pin(crate::volume_oss::sync_volumes_sql_worker(
                     &volume_setup.states,
                     &volume_setup.writable,
@@ -7437,23 +8104,25 @@ mount {{
                     worker_name,
                     conn,
                     result.is_ok(),
+                    lease_renewal,
                 ))
                 .await;
             }
-        }
-
-        if let Connection::Http(http) = conn {
-            Box::pin(crate::volume_oss::sync_volumes_http_worker(
-                &volume_setup.states,
-                &volume_setup.writable,
-                http,
-                &job.workspace_id,
-                job.id,
-                worker_name,
-                conn,
-                result.is_ok(),
-            ))
-            .await;
+            (Connection::Http(http), _) => {
+                Box::pin(crate::volume_oss::sync_volumes_http_worker(
+                    &volume_setup.states,
+                    &volume_setup.writable,
+                    http,
+                    &job.workspace_id,
+                    job.id,
+                    worker_name,
+                    conn,
+                    result.is_ok(),
+                    lease_renewal,
+                ))
+                .await;
+            }
+            (Connection::Sql(_), None) => {}
         }
 
         // Clean up absolute-path symlinks created by setup_volume_mount_paths
@@ -7492,25 +8161,22 @@ pub async fn parse_sig_of_lang(
     language: Option<&ScriptLang>,
     main_override: Option<String>,
 ) -> Result<Option<MainArgSignature>> {
+    let ctx = windmill_parse_helper::ParseCtx::NONE;
     Ok(if let Some(lang) = language {
         match lang {
             ScriptLang::Nativets | ScriptLang::Deno | ScriptLang::Bun | ScriptLang::Bunnative => {
-                Some(windmill_parser_ts::parse_deno_signature(
-                    code,
-                    true,
-                    false,
-                    main_override,
-                )?)
+                Some(
+                    windmill_parse_helper::ts_signature(&ctx, code, true, false, main_override)
+                        .await?,
+                )
             }
             #[cfg(feature = "python")]
-            ScriptLang::Python3 => Some(windmill_parser_py::parse_python_signature(
-                code,
-                main_override,
-                false,
-            )?),
+            ScriptLang::Python3 => {
+                Some(windmill_parse_helper::py_signature(&ctx, code, main_override, false).await?)
+            }
             #[cfg(not(feature = "python"))]
             ScriptLang::Python3 => None,
-            ScriptLang::Go => Some(windmill_parser_go::parse_go_sig(code)?),
+            ScriptLang::Go => Some(windmill_parse_helper::go_signature(&ctx, code).await?),
             ScriptLang::Bash => Some(windmill_parser_bash::parse_bash_sig(code)?),
             ScriptLang::Powershell => Some(windmill_parser_bash::parse_powershell_sig(code)?),
             ScriptLang::Postgresql => Some(windmill_parser_sql::parse_pgsql_sig(code)?),
@@ -7523,36 +8189,46 @@ pub async fn parse_sig_of_lang(
             ScriptLang::OracleDB => Some(windmill_parser_sql::parse_oracledb_sig(code)?),
             #[cfg(feature = "php")]
             ScriptLang::Php => {
-                Some(crate::php_executor::parse_php_signature(code, main_override).await?)
+                Some(crate::php_executor::php_main_signature(code, main_override).await?)
             }
             #[cfg(not(feature = "php"))]
             ScriptLang::Php => None,
             #[cfg(feature = "rust")]
-            ScriptLang::Rust => Some(windmill_parser_rust::parse_rust_signature(code)?),
+            ScriptLang::Rust => Some(windmill_parse_helper::rust_signature(&ctx, code).await?),
             #[cfg(not(feature = "rust"))]
             ScriptLang::Rust => None,
-            ScriptLang::Ansible => Some(windmill_parser_yaml::parse_ansible_sig(code)?),
+            ScriptLang::Ansible => {
+                Some(windmill_parse_helper::ansible_signature(&ctx, code).await?)
+            }
             #[cfg(feature = "csharp")]
-            ScriptLang::CSharp => Some(windmill_parser_csharp::parse_csharp_signature(code)?),
+            ScriptLang::CSharp => Some(
+                windmill_parse_helper::csharp_signature(&ctx, code)
+                    .await?
+                    .main_sig,
+            ),
             #[cfg(not(feature = "csharp"))]
             ScriptLang::CSharp => None,
             #[cfg(feature = "nu")]
-            ScriptLang::Nu => Some(windmill_parser_nu::parse_nu_signature(code)?),
+            ScriptLang::Nu => Some(windmill_parse_helper::nu_signature(&ctx, code).await?),
             #[cfg(not(feature = "nu"))]
             ScriptLang::Nu => None,
             #[cfg(feature = "java")]
-            ScriptLang::Java => Some(windmill_parser_java::parse_java_signature(code)?),
+            ScriptLang::Java => Some(
+                windmill_parse_helper::java_signature(&ctx, code)
+                    .await?
+                    .main_sig,
+            ),
             #[cfg(not(feature = "java"))]
             ScriptLang::Java => None,
             #[cfg(feature = "ruby")]
-            ScriptLang::Ruby => Some(windmill_parser_ruby::parse_ruby_signature(code)?),
+            ScriptLang::Ruby => Some(windmill_parse_helper::ruby_signature(&ctx, code).await?),
             #[cfg(not(feature = "ruby"))]
             ScriptLang::Ruby => None,
             #[cfg(feature = "rlang")]
-            ScriptLang::Rlang => Some(windmill_parser_r::parse_r_signature(code)?),
+            ScriptLang::Rlang => Some(windmill_parse_helper::r_signature(&ctx, code).await?),
             #[cfg(not(feature = "rlang"))]
             ScriptLang::Rlang => None,
-            ScriptLang::Dbt => Some(windmill_parser_yaml::parse_dbt_sig(code)?),
+            ScriptLang::Dbt => Some(windmill_parse_helper::dbt_signature(&ctx, code).await?),
             // for related places search: ADD_NEW_LANG
         }
     } else {
@@ -7565,7 +8241,7 @@ pub async fn parse_sig_of_lang(
 /// resolves to `/`, shared by every concurrent run and unwritable to a non-root server.
 /// Removed on drop: no job loop owns it, and the run's future is dropped mid-await when the
 /// HTTP client disconnects.
-struct InlineJobDir(String);
+pub(crate) struct InlineJobDir(pub(crate) String);
 
 impl Drop for InlineJobDir {
     fn drop(&mut self) {

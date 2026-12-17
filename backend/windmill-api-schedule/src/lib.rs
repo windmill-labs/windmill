@@ -17,7 +17,12 @@ use sql_builder::{prelude::Bind, SqlBuilder};
 use sqlx::{Postgres, Transaction};
 use std::str::FromStr;
 use windmill_api_auth::{
-    build_scope_path_predicate, check_scopes, maybe_refresh_folders, require_super_admin, ApiAuthed,
+    build_scope_path_predicate, check_run_scopes, check_scopes,
+    composed::{
+        authorize_new_runnables, check_builder_can_name_hub, check_new_hub_paths,
+        resolve_hub_naming,
+    },
+    maybe_refresh_folders, require_super_admin, ApiAuthed,
 };
 use windmill_audit::audit_oss::audit_log;
 use windmill_audit::ActionKind;
@@ -39,6 +44,7 @@ use windmill_common::{
         escape_ilike_pattern, not_found_if_none, paginate, Pagination, ScheduleType, StripPath,
     },
     worker::to_raw_value,
+    workspaces::require_deploy_allowed,
 };
 use windmill_git_sync::{handle_deployment_metadata, DeployedObject};
 use windmill_queue::schedule::push_scheduled_job;
@@ -235,6 +241,15 @@ fn reject_reserved_schedule_path(path: &str) -> Result<()> {
     Ok(())
 }
 
+/// A retry the runs cannot parse would otherwise be saved and then fail every tick.
+fn validate_retry(retry: &Option<serde_json::Value>) -> Result<()> {
+    if let Some(retry) = retry {
+        serde_json::from_value::<windmill_common::flows::Retry>(retry.clone())
+            .map_err(|e| Error::BadRequest(format!("Invalid retry: {e}")))?;
+    }
+    Ok(())
+}
+
 /// Validate that a dynamic skip handler (script or flow) exists
 async fn validate_dynamic_skip<'c>(
     tx: &mut Transaction<'c, Postgres>,
@@ -264,6 +279,31 @@ async fn validate_dynamic_skip<'c>(
     }
 }
 
+fn dynamic_skip_runnable(path: Option<&str>) -> Option<RunnableRef> {
+    RunnableRef::from_path(path?, false).ok()
+}
+
+/// A handler that does not parse is left out: it never runs, as a fire parses it the same way.
+fn handler_runnables(handlers: [Option<&str>; 3]) -> Vec<RunnableRef> {
+    handlers
+        .into_iter()
+        .flatten()
+        .filter_map(|h| RunnableRef::from_prefixed(h).ok())
+        .collect()
+}
+
+/// A handler kept from `old` is not checked again.
+async fn authorize_new_handlers(
+    db: &DB,
+    tx: &mut Transaction<'_, Postgres>,
+    authed: &ApiAuthed,
+    w_id: &str,
+    new: &[RunnableRef],
+    old: &[RunnableRef],
+) -> Result<()> {
+    authorize_new_runnables(db, tx, authed, w_id, new, old, "Schedule handler: ").await
+}
+
 async fn create_schedule(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
@@ -273,12 +313,21 @@ async fn create_schedule(
 ) -> Result<String> {
     check_scopes(&authed, || format!("schedules:write:{}", ns.path))?;
     reject_reserved_schedule_path(&ns.path)?;
+    require_deploy_allowed(
+        &w_id,
+        &authed.username,
+        &authed.groups,
+        authed.is_admin,
+        &db,
+    )
+    .await?;
     // Stored as parsed: the next-run check, the monitor's re-arm, the run history and renames
     // all match the stored target exactly against job paths, which never start with `/`.
-    if !ns.script_path.is_empty() {
-        ns.script_path = RunnableRef::from_path(&ns.script_path, ns.is_flow)?
-            .path()
-            .to_string();
+    let target = (!ns.script_path.is_empty())
+        .then(|| RunnableRef::from_path(&ns.script_path, ns.is_flow))
+        .transpose()?;
+    if let Some(target) = &target {
+        ns.script_path = target.path().to_string();
     }
 
     let authed = maybe_refresh_folders(&ns.path, &w_id, authed, &db).await;
@@ -354,10 +403,39 @@ async fn create_schedule(
         Some(&resolved_email),
     )?;
 
+    let mut new_runnables = handler_runnables([
+        ns.on_failure.as_deref(),
+        ns.on_recovery.as_deref(),
+        ns.on_success.as_deref(),
+    ]);
+    new_runnables.extend(target);
+    check_builder_can_name_hub(&new_runnables, &authed, &db, &w_id).await?;
+    check_run_scopes(
+        &authed,
+        new_runnables
+            .iter()
+            .chain(&dynamic_skip_runnable(ns.dynamic_skip.as_deref())),
+    )?;
+
     let mut tx: Transaction<'_, Postgres> = user_db.begin(&authed).await?;
 
+    authorize_new_handlers(
+        &db,
+        &mut tx,
+        &authed,
+        &w_id,
+        &handler_runnables([
+            ns.on_failure.as_deref(),
+            ns.on_recovery.as_deref(),
+            ns.on_success.as_deref(),
+        ]),
+        &[],
+    )
+    .await?;
     check_path_conflict(&mut tx, &w_id, &ns.path).await?;
     check_flow_conflict(&mut tx, &w_id, &ns.path, ns.is_flow, &ns.script_path).await?;
+
+    validate_retry(&ns.retry)?;
 
     // Validate dynamic_skip if provided
     if let Some(handler_path) = &ns.dynamic_skip {
@@ -552,6 +630,14 @@ async fn edit_schedule(
     let path = path.to_path();
     check_scopes(&authed, || format!("schedules:write:{}", path))?;
     reject_reserved_schedule_path(path)?;
+    require_deploy_allowed(
+        &w_id,
+        &authed.username,
+        &authed.groups,
+        authed.is_admin,
+        &db,
+    )
+    .await?;
 
     let authed = maybe_refresh_folders(&path, &w_id, authed, &db).await;
 
@@ -590,7 +676,15 @@ async fn edit_schedule(
         Some(&resolved_email),
     )?;
 
+    let new_handlers = handler_runnables([
+        es.on_failure.as_deref(),
+        es.on_recovery.as_deref(),
+        es.on_success.as_deref(),
+    ]);
+    let hub = resolve_hub_naming(&new_handlers, &authed, &db, &w_id).await?;
     let mut tx = user_db.begin(&authed).await?;
+
+    validate_retry(&es.retry)?;
 
     // Validate dynamic_skip if provided
     if let Some(handler_path) = &es.dynamic_skip {
@@ -598,6 +692,27 @@ async fn edit_schedule(
     }
 
     let before = trigger_history::snapshot_row(&mut *tx, "schedule", &w_id, path).await?;
+    let old_handlers = handler_runnables(
+        ["on_failure", "on_recovery", "on_success"]
+            .map(|f| before.as_ref().and_then(|b| b.get(f)?.as_str())),
+    );
+    check_new_hub_paths(&hub, &new_handlers, &old_handlers)?;
+    authorize_new_handlers(&db, &mut tx, &authed, &w_id, &new_handlers, &old_handlers).await?;
+    // The edit sets the stored target's args, so its run scope is checked as on create.
+    let target = before.as_ref().and_then(|b| {
+        RunnableRef::from_path(
+            b.get("script_path")?.as_str()?,
+            b.get("is_flow")?.as_bool()?,
+        )
+        .ok()
+    });
+    check_run_scopes(
+        &authed,
+        new_handlers
+            .iter()
+            .chain(&target)
+            .chain(&dynamic_skip_runnable(es.dynamic_skip.as_deref())),
+    )?;
 
     let schedule = sqlx::query_as!(
         Schedule,
@@ -1111,9 +1226,11 @@ async fn get_schedule(
 }
 
 async fn exists_schedule(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<bool> {
+    check_scopes(&authed, || format!("schedules:read:{}", path.to_path()))?;
     let mut tx = db.begin().await?;
     let res = windmill_queue::schedule::exists_schedule(&mut tx, w_id, path).await?;
     tx.commit().await?;
@@ -1147,10 +1264,21 @@ pub async fn set_enabled(
     Path((w_id, path)): Path<(String, StripPath)>,
     Json(payload): Json<SetEnabled>,
 ) -> Result<String> {
-    let mut tx = user_db.begin(&authed).await?;
     let path = path.to_path();
     check_scopes(&authed, || format!("schedules:write:{}", path))?;
     reject_reserved_schedule_path(path)?;
+    // Disabling stays open to every writer: it only stops runs, and it is what an incident needs.
+    if payload.enabled {
+        require_deploy_allowed(
+            &w_id,
+            &authed.username,
+            &authed.groups,
+            authed.is_admin,
+            &db,
+        )
+        .await?;
+    }
+    let mut tx = user_db.begin(&authed).await?;
 
     // Block enabling a schedule in a fork when an ancestor has the same path
     // (regardless of its enabled flag), unless force=true. Two enabled crons
@@ -1336,6 +1464,14 @@ async fn delete_schedule(
     let path = path.to_path();
     check_scopes(&authed, || format!("schedules:write:{}", path))?;
     reject_reserved_schedule_path(path)?;
+    require_deploy_allowed(
+        &w_id,
+        &authed.username,
+        &authed.groups,
+        authed.is_admin,
+        &db,
+    )
+    .await?;
     let mut tx = user_db.begin(&authed).await?;
 
     clear_schedule(&mut tx, path, &w_id).await?;

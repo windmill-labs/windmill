@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { encodePathParam } from '$lib/apiPathParams'
 	import Section from '$lib/components/Section.svelte'
 	import Required from '$lib/components/Required.svelte'
 	import ResourcePicker from '$lib/components/ResourcePicker.svelte'
@@ -32,7 +33,7 @@
 	const operatingUser = useOperatingUser()
 	const actingUser = $derived(operatingUser.current)
 	const wsId = $derived($operatingWorkspace)
-	const base_endpoint = $derived(`${apiBaseUrl('push_triggers')}/api/gcp/w/${wsId!}`)
+	const base_endpoint = $derived(`${apiBaseUrl('push_triggers')}/api/gcp/w/${encodePathParam('workspace', wsId! ?? '')}`)
 
 	let topic_items: string[] = $state([])
 	let subscription_items: string[] = $state([])
@@ -101,7 +102,7 @@
 		headless?: boolean
 		isValid?: boolean
 		gcp_resource_path?: string | undefined
-		/** Authenticate as the server itself instead of with a `gcloud` resource. */
+		/** Authenticate as the server itself instead of with a service account resource. */
 		use_default_credentials?: boolean
 		/** Whether the config was *loaded* in that mode, as opposed to switched into it here. */
 		loaded_uses_default_credentials?: boolean
@@ -241,7 +242,8 @@
 					{#if !usesDefaultCredentials}
 						<ResourcePicker
 							workspace={wsId}
-							resourceType="gcloud"
+							resourceType="google_service_account"
+							additionalResourceTypes={['gcloud', 'gcp_service_account']}
 							disabled={!can_write}
 							bind:value={
 								() => gcp_resource_path,

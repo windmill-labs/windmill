@@ -54,6 +54,15 @@ services:
     environment:
       - DATABASE_URL=${DATABASE_URL}
       - MODE=server
+      # The proxies whose X-Forwarded-For is believed, so audit logs, login rate limits and token
+      # IP allowlists see the real client address. `caddy` is the service below, resolved by name.
+      # With a load balancer in front of Caddy, let Caddy keep its forwarding header
+      # (`trusted_proxies` in the Caddyfile) and add the balancer's addresses here. Behind
+      # Cloudflare, set TRUST_CLOUDFLARE=true and never list Cloudflare's ranges here: any
+      # Cloudflare customer's Worker sends from them, so they reach audit logs and rate limits only,
+      # and token IP allowlists see the Cloudflare edge.
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-caddy}
+      # - TRUST_CLOUDFLARE=true
     depends_on:
       db:
         condition: service_healthy

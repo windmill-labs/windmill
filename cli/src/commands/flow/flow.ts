@@ -4,10 +4,15 @@ import { Command } from "@cliffy/command";
 import { Confirm } from "@cliffy/prompt/confirm";
 import { Table } from "@cliffy/table";
 import * as log from "../../core/log.ts";
+import { ciTestBatchDeployed, ciTestBatchSkip } from "../../core/ci_test_batch.ts";
 import { dirname, sep as SEP, resolve as pathResolve } from "node:path";
 import { stringify as yamlStringify } from "yaml";
 import { yamlParseFile } from "../../utils/yaml.ts";
-import { readTextFile, validateRequiredArgs } from "../../utils/utils.ts";
+import {
+  inlinePathWithin,
+  readTextFile,
+  validateRequiredArgs,
+} from "../../utils/utils.ts";
 import * as wmill from "../../../gen/services.gen.ts";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { buildFolderPath, getMetadataFileName, loadNonDottedPathsSetting } from "../../utils/resource_folders.ts";
@@ -150,13 +155,17 @@ const alreadySynced: string[] = [];
 // branches, and the failure/preprocessor modules — for workspace-path validation. Unlike
 // `collectPathScriptPaths` this also includes `type: "flow"` sub-flow steps.
 function collectStepPaths(flowValue: any): string[] {
-  const paths: string[] = [];
+  return collectPathSteps(flowValue).map((v) => v.path);
+}
+
+function collectPathSteps(flowValue: any): { type: string; path: string; hash?: unknown }[] {
+  const steps: { type: string; path: string; hash?: unknown }[] = [];
   const walk = (modules: any[] | undefined) => {
     for (const m of modules ?? []) {
       const v = m?.value;
       if (!v) continue;
       if ((v.type === "script" || v.type === "flow") && typeof v.path === "string") {
-        paths.push(v.path);
+        steps.push(v);
       }
       walk(v.modules);
       walk(v.default);
@@ -168,7 +177,45 @@ function collectStepPaths(flowValue: any): string[] {
   walk(flowValue?.modules);
   if (flowValue?.failure_module) walk([flowValue.failure_module]);
   if (flowValue?.preprocessor_module) walk([flowValue.preprocessor_module]);
-  return paths;
+  return steps;
+}
+
+// A script hash covers the version history and the deployer, so the same script pushed to
+// another workspace gets another hash: a step pinned to one in a flow.yaml pulled elsewhere
+// names a version the target never had, and fails there with "script not found".
+async function warnAboutPinnedHashesMissingFromWorkspace(
+  workspace: string,
+  remotePath: string,
+  flowValue: any
+): Promise<void> {
+  const pinned = new Map<string, string>();
+  for (const step of collectPathSteps(flowValue)) {
+    if (
+      step.type === "script" &&
+      typeof step.hash === "string" &&
+      step.hash !== "" &&
+      !step.path.startsWith("hub/")
+    ) {
+      pinned.set(step.hash, step.path);
+    }
+  }
+  const missing: string[] = [];
+  for (const [hash, path] of pinned) {
+    try {
+      await wmill.getScriptByHash({ workspace, hash });
+    } catch (e: any) {
+      if (e?.status === 404) missing.push(`- ${path} (hash ${hash})`);
+    }
+  }
+  if (missing.length > 0) {
+    log.warn(
+      `Flow ${remotePath} has step(s) locked to a script version that does not exist in workspace ${workspace}:\n` +
+        `${missing.join("\n")}\n` +
+        `A script's hash depends on its version history and on who deployed it, so it usually differs between workspaces, ` +
+        `and these steps will fail with "script not found". ` +
+        `Remove the \`hash:\` line from these steps in flow.yaml so they run the latest version deployed at their path.`
+    );
+  }
 }
 
 /** The flow in the folder `localPath`, with its inline scripts read back in. */
@@ -180,7 +227,8 @@ export async function readLocalFlow(
   }
   const localFlow = (await yamlParseFile(localPath + "flow.yaml")) as FlowFile;
 
-  const fileReader = async (path: string) => await readTextFile(localPath + path);
+  const fileReader = async (path: string) =>
+    await readTextFile(inlinePathWithin(path, localPath));
   const missingFiles: string[] = [];
   await replaceInlineScripts(
     localFlow.value.modules,
@@ -249,6 +297,8 @@ export async function pushFlow(
     );
   }
 
+  await warnAboutPinnedHashesMissingFromWorkspace(workspace, remotePath, localFlow.value);
+
   const hasOnBehalfOf = (localFlow as any).has_on_behalf_of ?? !!localFlow.on_behalf_of_email;
   delete (localFlow as any).has_on_behalf_of;
   // The authorization half of the identity is never exported to the repo (the
@@ -296,6 +346,7 @@ export async function pushFlow(
       await wmill.updateFlow({
         workspace: workspace,
         path: remotePath.replaceAll(SEP, "/"),
+        ...ciTestBatchSkip(),
         requestBody: {
           path: remotePath.replaceAll(SEP, "/"),
           deployment_message: message,
@@ -306,12 +357,14 @@ export async function pushFlow(
           skip_draft_deletion: true,
         },
       });
+      ciTestBatchDeployed("flow", remotePath.replaceAll(SEP, "/"));
     }
   } else {
     log.info(colors.bold.yellow("Creating new flow..."));
     try {
       await wmill.createFlow({
         workspace: workspace,
+        ...ciTestBatchSkip(),
         requestBody: {
           path: remotePath.replaceAll(SEP, "/"),
           deployment_message: message,
@@ -328,6 +381,7 @@ export async function pushFlow(
         `Failed to create flow ${remotePath}: ${e.body ?? e.message}`
       );
     }
+    ciTestBatchDeployed("flow", remotePath.replaceAll(SEP, "/"));
   }
 
   // Independent of whether the flow body changed, sync extra_perms via /acls/*.
@@ -678,7 +732,8 @@ async function preview(
   const localFlow = (await yamlParseFile(flowPath + "flow.yaml")) as FlowFile;
 
   // Replace inline scripts with their actual content
-  const fileReader = async (path: string) => await readTextFile(flowPath + path);
+  const fileReader = async (path: string) =>
+    await readTextFile(inlinePathWithin(path, flowPath));
   await replaceInlineScripts(
     localFlow.value.modules,
     fileReader,

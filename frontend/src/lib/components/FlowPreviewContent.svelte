@@ -1,4 +1,5 @@
 <script lang="ts">
+	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	import {
 		ApiError,
 		type Job,
@@ -28,7 +29,7 @@
 		RefreshCw,
 		X
 	} from 'lucide-svelte'
-	import { DynamicInput, sendUserToast, type StateStore } from '$lib/utils'
+	import { apiErrorMessage, DynamicInput, sendUserToast, type StateStore } from '$lib/utils'
 	import { dfs } from './flows/dfs'
 	import { sliceModules } from './flows/flowStateUtils.svelte'
 	import InputSelectedBadge from './schema/InputSelectedBadge.svelte'
@@ -64,7 +65,7 @@
 		initial?: boolean
 		selectedJobStep?: string | undefined
 		selectedJobStepIsTopLevel?: boolean | undefined
-		selectedJobStepType?: 'single' | 'forloop' | 'branchall'
+		selectedJobStepType?: 'single' | 'forloop' | 'branchall' | 'parallel'
 		rightColumnSelect?: 'timeline' | 'node_status' | 'node_definition' | 'user_states'
 		branchOrIterationN?: number
 		scrollTop?: number
@@ -234,7 +235,7 @@
 			// The chat follows the turn its conversation is still answering rather than
 			// reporting a failed run, so the refusal goes back to it.
 			if (conversationId && e instanceof ApiError && e.status === 409) throw e
-			sendUserToast('Could not run preview', true, undefined, e.toString())
+			sendUserToast('Could not run preview', true, undefined, apiErrorMessage(e))
 		}
 		schemaFormWithArgPicker?.refreshHistory()
 		return newJobId
@@ -369,7 +370,7 @@
 	}
 </script>
 
-<svelte:window onkeydown={onKeyDown} />
+<HostWindow onkeydown={onKeyDown} />
 
 <div class="flex flex-col space-y-2 h-screen bg-surface py-2 w-full" id="flow-preview-content">
 	{#if render}
@@ -418,16 +419,20 @@
 						-->
 						<FlowRestartButton
 							{jobId}
-							{selectedJobStep}
+							selectedJobStep={restart.restartStepId ?? selectedJobStep}
 							selectedJobStepType={restart.selectedJobStepType}
+							parallelFailedCount={restart.parallelFailedCount}
+							parallelUnit={restart.parallelUnit}
 							restartBranchNames={restart.restartBranchNames}
 							presetIterationN={restart.topLevelLoopIteration}
 							iterationCounts={restart.iterationCounts}
-							onRestart={(stepId, branchOrIterationN) => {
+							onRestart={(stepId, branchOrIterationN, _flowVersion, failedOnly, fromFailedStep) => {
 								runPreview(previewArgs.val, {
 									flow_job_id: jobId,
 									step_id: stepId,
-									branch_or_iteration_n: branchOrIterationN
+									branch_or_iteration_n: branchOrIterationN,
+									failed_only: failedOnly || undefined,
+									from_failed_step: fromFailedStep || undefined
 								})
 							}}
 						/>
@@ -627,7 +632,15 @@
 			</div>
 
 			{#if jobId}
-				<FlowProgressBar {job} bind:this={flowProgressBar} slim textPosition="bottom" showStepId />
+				<FlowProgressBar
+					{job}
+					bind:this={flowProgressBar}
+					slim
+					textPosition="bottom"
+					showStepId
+					stepStates={localModuleStates}
+					waitingNested={Object.keys(suspendStatus?.val ?? {}).length > 0}
+				/>
 			{/if}
 
 			{#if job}

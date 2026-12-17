@@ -3,21 +3,19 @@ import {
 	Database,
 	TriangleAlert,
 	Diff,
-	FileCode,
 	FileText,
 	Code2,
-	TextSelect,
-	Table2,
 	LayoutDashboard,
 	MousePointer2,
 	Folder,
-	Play
+	Play,
+	Bot
 } from 'lucide-svelte'
 import BarsStaggered from '$lib/components/icons/BarsStaggered.svelte'
 import type { ScriptLang } from '$lib/gen/types.gen'
+import type { AppIcon } from '$lib/components/apps/appIcon'
 import { type DBSchema } from '$lib/stores'
 import { type Change } from 'diff'
-import type { AppDatatableMetadata, BackendRunnable, SelectedContext } from './app/core'
 import type { DrillLeaf, DrillNode } from '$lib/components/drillPicker'
 import { dirKey } from '$lib/components/workspacePicker'
 
@@ -27,14 +25,11 @@ export const ContextIconMap = {
 	db: Database,
 	diff: Diff,
 	code_piece: Code,
-	app_frontend_file: FileCode,
-	app_backend_runnable: Code2,
-	app_code_selection: TextSelect,
-	app_datatable: Table2,
 	app_dom_selector: MousePointer2,
 	workspace_script: Code2,
 	workspace_flow: BarsStaggered,
 	workspace_app: LayoutDashboard,
+	workspace_agent: Bot,
 	workspace_folder: Folder,
 	workspace_run: Play,
 	// Fallback — the badge renders attached_file with the per-extension file icon.
@@ -69,6 +64,15 @@ interface DiffElement {
 	lang: ScriptLang | 'bunnative'
 }
 
+/** The workspace item whose code an editor edits. */
+export type CodeSource = {
+	kind: 'script' | 'flow' | 'raw_app' | 'agent'
+	path: string
+	/** The part of the item the code is: a flow step's id, an app's runnable key, an agent's tool
+	 * id, or a script's module file. Unset for a script's main file. */
+	part?: string
+}
+
 export interface CodePieceElement {
 	type: 'code_piece'
 	content: string
@@ -76,6 +80,8 @@ export interface CodePieceElement {
 	endLine: number
 	title: string
 	lang: ScriptLang | 'bunnative'
+	/** Set on a selection attached to a session, whose chat edits items by path. */
+	source?: CodeSource
 }
 
 export interface FlowModuleElement {
@@ -97,60 +103,49 @@ export interface FlowModuleCodePieceElement extends Omit<CodePieceElement, 'type
 	value: FlowModuleElement['value']
 }
 
-/** App frontend file context element */
-export interface AppFrontendFileElement {
-	type: 'app_frontend_file'
-	/** The file path (e.g., /index.tsx, /styles.css) */
-	path: string
-	/** Title for display (the path) */
-	title: string
-	/** The file content */
-	content: string
+/** Code selected in an editor and attached to a session's message. */
+export type CodeSelection = (CodePieceElement | FlowModuleCodePieceElement) & {
+	source: CodeSource
 }
 
-/** App backend runnable context element */
-export interface AppBackendRunnableElement {
-	type: 'app_backend_runnable'
-	/** The runnable key */
-	key: string
-	/** Title for display (the key) */
-	title: string
-	/** The runnable configuration */
-	runnable: BackendRunnable
+export function isCodeSelection(c: ContextElement): c is CodeSelection {
+	return (c.type === 'code_piece' || c.type === 'flow_module_code_piece') && c.source !== undefined
 }
 
-/** App code selection context element (from frontend or backend editor) */
-export interface AppCodeSelectionElement {
-	type: 'app_code_selection'
-	/** Source: frontend file path or backend runnable key */
-	source: string
-	/** Whether this is from frontend or backend */
-	sourceType: 'frontend' | 'backend'
-	/** Title for display */
-	title: string
-	/** The selected code content */
-	content: string
-	/** Line range (1-indexed) */
-	startLine: number
-	endLine: number
-	/** Column range (1-indexed) */
-	startColumn: number
-	endColumn: number
+export function createCodeSelection(
+	source: CodeSource,
+	selection: Pick<CodePieceElement, 'content' | 'startLine' | 'endLine' | 'lang'>
+): CodeSelection {
+	const lines = `L${selection.startLine}-L${selection.endLine}`
+	if (source.kind === 'flow' && source.part) {
+		return {
+			...selection,
+			type: 'flow_module_code_piece',
+			id: source.part,
+			title: `${source.part} ${lines}`,
+			value: { type: 'rawscript', language: selection.lang },
+			source
+		}
+	}
+	const name = source.part ?? source.path.split('/').pop()
+	return {
+		...selection,
+		type: 'code_piece',
+		// A new item is stored under a generated name, which says nothing on a chip.
+		title: !name || name.startsWith('draft_') ? lines : `${name} ${lines}`,
+		source
+	}
 }
 
-/** App datatable table context element (represents a single table within a datatable) */
-export interface AppDatatableElement {
-	type: 'app_datatable'
-	/** The datatable name (e.g., "main") */
-	datatableName: string
-	/** The schema name (e.g., "public") */
-	schemaName: string
-	/** The table name (e.g., "users") */
-	tableName: string
-	/** Title for display (e.g., "main/public:users" or "main/users") */
-	title: string
-	/** The table columns: column_name -> compact_type. Loaded only when a table is explicitly selected. */
-	columns?: Record<string, string>
+/** Whether two selections are of the same lines, whatever code is on them. */
+export function isSameCodeRange(a: CodeSelection, b: CodeSelection): boolean {
+	return (
+		a.source.kind === b.source.kind &&
+		a.source.path === b.source.path &&
+		a.source.part === b.source.part &&
+		a.startLine === b.startLine &&
+		a.endLine === b.endLine
+	)
 }
 
 /**
@@ -194,78 +189,6 @@ export function createAppDomSelectorElement(info: {
 	}
 }
 
-export function createAppSelectedContext(options: SelectedContext = {}): SelectedContext {
-	return {
-		...options
-	}
-}
-
-export function createAppFrontendFileContextElement(
-	path: string,
-	content: string
-): AppFrontendFileElement {
-	return {
-		type: 'app_frontend_file',
-		path,
-		title: path,
-		content
-	}
-}
-
-export function createAppBackendRunnableContextElement(
-	key: string,
-	runnable: BackendRunnable
-): AppBackendRunnableElement {
-	return {
-		type: 'app_backend_runnable',
-		key,
-		title: key,
-		runnable
-	}
-}
-
-export function formatAppDatatableContextTitle(
-	datatableName: string,
-	schemaName: string,
-	tableName: string
-): string {
-	return schemaName === 'public'
-		? `${datatableName}/${tableName}`
-		: `${datatableName}/${schemaName}:${tableName}`
-}
-
-export function createAppDatatableContextElement(
-	datatableName: string,
-	schemaName: string,
-	tableName: string,
-	columns?: Record<string, string>
-): AppDatatableElement {
-	return {
-		type: 'app_datatable',
-		datatableName,
-		schemaName,
-		tableName,
-		title: formatAppDatatableContextTitle(datatableName, schemaName, tableName),
-		columns
-	}
-}
-
-export function flattenDatatablesToAppContextElements(
-	datatables: AppDatatableMetadata[]
-): AppDatatableElement[] {
-	return datatables.flatMap((datatable) => {
-		if (datatable.error) {
-			return []
-		}
-
-		return Object.entries(datatable.schemas).flatMap(([schemaName, tables]) =>
-			tables.map((tableName) =>
-				createAppDatatableContextElement(datatable.datatable_name, schemaName, tableName)
-			)
-		)
-	})
-}
-
 /** Workspace script context element — reference to a script in the workspace */
 export interface WorkspaceScriptElement {
 	type: 'workspace_script'
@@ -287,6 +210,16 @@ export interface WorkspaceFlowElement {
  * frontend, not a code unit the chat can act on. */
 export interface WorkspaceAppElement {
 	type: 'workspace_app'
+	path: string
+	title: string
+	summary?: string
+	/** The app's icon when it was picked, for its badge. */
+	icon?: AppIcon
+}
+
+/** Workspace agent context element — reference to a saved AI agent (an `ai_agent` resource). */
+export interface WorkspaceAgentElement {
+	type: 'workspace_agent'
 	path: string
 	title: string
 	summary?: string
@@ -385,14 +318,11 @@ export type ContextElement = (
 	| CodePieceElement
 	| FlowModuleElement
 	| FlowModuleCodePieceElement
-	| AppFrontendFileElement
-	| AppBackendRunnableElement
-	| AppCodeSelectionElement
-	| AppDatatableElement
 	| AppDomSelectorElement
 	| WorkspaceScriptElement
 	| WorkspaceFlowElement
 	| WorkspaceAppElement
+	| WorkspaceAgentElement
 	| WorkspaceFolderElement
 	| WorkspaceRunElement
 	| AttachedFileElement
@@ -404,7 +334,13 @@ export type ContextElement = (
 // elements), so identify them by (appPath, selector) — keying or removing by
 // title would collide, giving repeated chips one Svelte key and deleting them
 // together. Other context types stay identified by (type, title).
+// Code selections neither: the same lines of two scripts read alike, and one queued
+// before an edit must not stand in for one taken after it.
 export function contextElementKey(c: ContextElement): string {
+	if (isCodeSelection(c)) {
+		const { kind, path, part } = c.source
+		return `code:${kind}:${path}:${part ?? ''}:${c.startLine}-${c.endLine}:${c.content}`
+	}
 	return c.type === 'app_dom_selector' ? `dom:${c.appPath}:${c.selector}` : `${c.type}:${c.title}`
 }
 
@@ -418,6 +354,7 @@ export type MentionContext = Extract<
 			| 'workspace_script'
 			| 'workspace_flow'
 			| 'workspace_app'
+			| 'workspace_agent'
 			| 'workspace_folder'
 			| 'workspace_run'
 	}
@@ -428,15 +365,27 @@ export function isMentionContext(c: ContextElement): c is MentionContext {
 		c.type === 'workspace_script' ||
 		c.type === 'workspace_flow' ||
 		c.type === 'workspace_app' ||
+		c.type === 'workspace_agent' ||
 		c.type === 'workspace_folder' ||
 		c.type === 'workspace_run'
 	)
+}
+
+/** What the user pointed at for one message, a preview element or selected code. It leaves
+ * the composer with that message. */
+export type PickContext = AppDomSelectorElement | CodeSelection
+
+export function isPickContext(c: ContextElement): c is PickContext & { deletable?: boolean } {
+	return c.type === 'app_dom_selector' || isCodeSelection(c)
 }
 
 export function isSameContextElement(a: ContextElement, b: ContextElement): boolean {
 	if (a.type !== b.type) return false
 	if (a.type === 'app_dom_selector' && b.type === 'app_dom_selector') {
 		return a.selector === b.selector && a.appPath === b.appPath
+	}
+	if (isCodeSelection(a) && isCodeSelection(b)) {
+		return isSameCodeRange(a, b) && a.content === b.content
 	}
 	return a.title === b.title
 }

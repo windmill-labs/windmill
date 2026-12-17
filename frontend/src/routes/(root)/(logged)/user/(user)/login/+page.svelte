@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { goto } from '$lib/navigation'
+	import { defaultAppRoute } from '$lib/defaultAppRoute'
+	import { isWorkspaceId } from '$lib/utils/workspaceId'
 	import { page } from '$app/state'
 
 	import { UserService, WorkspaceService } from '$lib/gen'
@@ -11,7 +13,7 @@
 		whitelabelNameStore,
 		roleCapabilities
 	} from '$lib/stores'
-	import { emptyString, parseQueryParams } from '$lib/utils'
+	import { parseQueryParams } from '$lib/utils'
 	import { getUserExt } from '$lib/user'
 	import LoginPageHeader from '$lib/components/LoginPageHeader.svelte'
 	import WindmillIcon from '$lib/components/icons/WindmillIcon.svelte'
@@ -21,23 +23,24 @@
 	import LoginHeading from '$lib/components/LoginHeading.svelte'
 	import { onMount } from 'svelte'
 	import { refreshSuperadmin } from '$lib/refreshUser'
-	import { isValidLogoutRedirect, toSameOriginRelativePath } from '$lib/logoutRedirect'
+	import { isValidLogoutRedirect, toRedirectTarget } from '$lib/logoutRedirect'
 	import { confirmPendingLoginMethod } from '$lib/lastLoginMethod'
+	import { parseAccountSettingsHash } from '$lib/components/sidebar/settings'
 
 	const email = page.url.searchParams.get('email') ?? ''
 	const password = page.url.searchParams.get('password') ?? ''
 	const error = page.url.searchParams.get('error') ?? undefined
+	const offerTotpSetup = page.url.searchParams.get('setup_2fa') === '1'
 	const rdFromStorage = localStorage.getItem('rd') || undefined
 	if (rdFromStorage) {
 		localStorage.removeItem('rd')
 	}
 	const rawRd = page.url.searchParams.get('rd') ?? rdFromStorage
-	// Reduce same-origin full URLs (e.g. the page URL persisted from
+	// Reduces same-origin full URLs (e.g. the page URL persisted from
 	// PublicApp.svelte's /a/[...path]) to relative paths so the post-login
-	// redirect can honor them. Without this, rd falls into the
-	// `startsWith('http')` branch and gets bounced to '/' (or worse, hung).
-	const sameOriginRd = toSameOriginRelativePath(rawRd)
-	const rd = sameOriginRd ?? rawRd
+	// redirect can honor them, and drops anything that is not a valid target:
+	// a signed-in visitor is redirected without seeing the form.
+	const rd = toRedirectTarget(rawRd) ?? undefined
 
 	let firstTime = $state(false)
 	// A third-party login creates the account on first use, so the page only offers sign-up
@@ -85,7 +88,7 @@
 			goto(rd ?? '/')
 		} else {
 			let workspaceTarget = parseQueryParams(rd ?? undefined)['workspace']
-			if (rd && workspaceTarget) {
+			if (rd && isWorkspaceId(workspaceTarget)) {
 				$workspaceStore = workspaceTarget
 				goto(rd)
 				return
@@ -101,9 +104,9 @@
 					let defaultApp = await WorkspaceService.getWorkspaceDefaultApp({
 						workspace: $workspaceStore!
 					})
-					if (!emptyString(defaultApp.default_app_path)) {
-						const prefix = defaultApp.default_app_raw ? '/apps_raw/get' : '/apps/get'
-						goto(`${prefix}/${defaultApp.default_app_path}`)
+					const defaultAppPage = defaultAppRoute(defaultApp)
+					if (defaultAppPage) {
+						goto(defaultAppPage)
 					} else {
 						goto(rd ?? '/')
 					}
@@ -113,8 +116,8 @@
 				// See (root)/+layout.svelte for why /projects/import skips the picker.
 			} else if (rd?.startsWith('/user/workspaces') || rd?.startsWith('/projects/import')) {
 				goto(rd)
-			} else if (rd == '/#user-settings') {
-				goto(`/user/workspaces#user-settings`)
+			} else if (rd && rd.startsWith('/#') && parseAccountSettingsHash(rd.slice(1))) {
+				goto(`/user/workspaces${rd.slice(1)}`)
 			} else {
 				goto(`/user/workspaces${rd ? `?rd=${encodeURIComponent(rd)}` : ''}`)
 			}
@@ -171,6 +174,7 @@
 			{error}
 			{password}
 			{email}
+			{offerTotpSetup}
 			autoRedirect={false}
 			onOptionsLoaded={(options) => (hasThirdParty = options.hasThirdParty)}
 		/>

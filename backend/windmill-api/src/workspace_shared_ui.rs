@@ -64,6 +64,9 @@ async fn get_shared_ui(
     Extension(user_db): Extension<UserDB>,
     Path(w_id): Path<String>,
 ) -> JsonResult<SharedUi> {
+    // The route layer matches `apps:<action>:<paths>` too; this returns every file of the
+    // workspace-wide store, so a grant limited to some app paths does not cover it.
+    check_scopes(&authed, || "apps:read".to_string())?;
     let mut tx = user_db.begin(&authed).await?;
     let row = sqlx::query!(
         "SELECT files, version, edited_at, edited_by FROM workspace_shared_ui WHERE workspace_id = $1",
@@ -95,6 +98,7 @@ async fn list_shared_ui(
     Extension(user_db): Extension<UserDB>,
     Path(w_id): Path<String>,
 ) -> JsonResult<SharedUiListing> {
+    check_scopes(&authed, || "apps:read".to_string())?;
     let mut tx = user_db.begin(&authed).await?;
     let row = sqlx::query!(
         "SELECT files, version, edited_at, edited_by FROM workspace_shared_ui WHERE workspace_id = $1",

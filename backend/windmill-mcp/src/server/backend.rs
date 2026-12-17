@@ -9,17 +9,31 @@ use rmcp::ErrorData;
 use serde_json::Value;
 use std::collections::HashMap;
 
+use crate::common::scope::McpLimit;
 use crate::common::types::{
-    FlowInfo, HubScriptInfo, ResourceInfo, ResourceType, SchemaType, ScriptInfo, WorkspaceInfo,
+    FlowInfo, HubScriptInfo, McpToken, ResourceInfo, ResourceType, SchemaType, ScriptInfo,
+    WorkspaceInfo,
 };
 use crate::server::endpoints::EndpointTool;
 
 /// Result type for backend operations using rmcp's ErrorData directly
 pub type BackendResult<T> = Result<T, ErrorData>;
 
+/// How a script or flow run by a tool ended.
+pub enum RunOutcome {
+    Success(Value),
+    /// The job ran and failed. `result` is the job's result, its error object included.
+    Failed {
+        job_id: String,
+        run_url: String,
+        result: Value,
+    },
+}
+
 /// What a v2 token may do: read, read and run deployed scripts, flows and agents
 /// (`mcp:read_run`), or everything its owner can.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Ordered, narrowest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SessionAccess {
     ReadOnly,
     ReadAndRun,
@@ -107,6 +121,10 @@ pub trait McpBackend: Send + Sync + Clone + 'static {
         _refusal: Option<&str>,
     ) {
     }
+
+    /// Whether the caller's role may start runs in the workspace: the same check
+    /// `run_script` and `run_flow` refuse on, so the listing offers no tool that always fails.
+    async fn can_run(&self, auth: &Self::Auth, workspace_id: &str) -> BackendResult<bool>;
 
     // ─────────────────────────────────────────────────────────────────
     // Listing Operations
@@ -202,7 +220,7 @@ pub trait McpBackend: Send + Sync + Clone + 'static {
         path: &str,
         args: Value,
         request: &McpRequest<'_>,
-    ) -> BackendResult<Value>;
+    ) -> BackendResult<RunOutcome>;
 
     /// Run a flow and wait for result
     async fn run_flow(
@@ -212,7 +230,7 @@ pub trait McpBackend: Send + Sync + Clone + 'static {
         path: &str,
         args: Value,
         request: &McpRequest<'_>,
-    ) -> BackendResult<Value>;
+    ) -> BackendResult<RunOutcome>;
 
     /// Call an endpoint tool (generated API endpoint)
     async fn call_endpoint(
@@ -240,7 +258,7 @@ pub trait McpBackend: Send + Sync + Clone + 'static {
     /// calls (the base auth carries no workspace-specific permissions).
     async fn resolve_workspace_auth(
         &self,
-        token: &str,
+        token: &McpToken,
         workspace_id: &str,
     ) -> BackendResult<Self::Auth>;
 
@@ -260,28 +278,48 @@ pub trait McpBackend: Send + Sync + Clone + 'static {
     // Workspace server (`SessionRunner`): the AI-session toolset
     // ─────────────────────────────────────────────────────────────────
 
-    /// The instructions a client reaching one workspace receives on connecting, built for
-    /// this user and what the token lets them do.
+    /// The limit the caller's role sets on MCP in `workspace_id`, `None` when it sets none. `auth`
+    /// is the caller's in that workspace. An error must refuse: the limit is unknown.
+    async fn mcp_limit(
+        &self,
+        auth: &Self::Auth,
+        workspace_id: &str,
+    ) -> BackendResult<Option<McpLimit>>;
+
+    /// What a connection with this access gets in each workspace, by id, for `list_workspaces`.
+    /// A workspace left out says nothing.
+    async fn workspace_accesses(
+        &self,
+        auth: &Self::Auth,
+        workspaces: &[WorkspaceInfo],
+        access: SessionAccess,
+    ) -> BackendResult<HashMap<String, String>>;
+
+    /// What a session granted `access` gets in `workspace_id`, by `session_in`, or why it gets
+    /// none. `auth` is the caller's there. Every call and the tool listing go through it.
+    async fn session_access(
+        &self,
+        auth: &Self::Auth,
+        workspace_id: &str,
+        access: SessionAccess,
+    ) -> BackendResult<SessionAccess>;
+
+    /// A workspace's instructions, built for this user and what the token lets them do: `cut`
+    /// for a single-workspace `initialize`, whole for `get_workspace_context`.
     async fn session_instructions(
         &self,
         auth: &Self::Auth,
         workspace_id: &str,
         access: SessionAccess,
+        cut: bool,
     ) -> BackendResult<String>;
 
     /// The instructions for a client reaching several workspaces: what holds in all of them.
     fn generic_session_instructions(&self, access: SessionAccess) -> String;
 
-    /// What `generic_session_instructions` leaves out, for one workspace.
-    async fn workspace_context(
-        &self,
-        auth: &Self::Auth,
-        workspace_id: &str,
-        access: SessionAccess,
-    ) -> String;
-
-    /// The tools a token with this access is offered.
-    fn session_tools(&self, access: SessionAccess) -> Vec<Tool>;
+    /// The tools a token with this access is offered. `granted` is the token's own access,
+    /// before any workspace lowers it.
+    fn session_tools(&self, access: SessionAccess, granted: SessionAccess) -> Vec<Tool>;
 
     /// The MCP Apps views (`ui://` HTML) session tools render their results in, as
     /// `(uri, html)`.

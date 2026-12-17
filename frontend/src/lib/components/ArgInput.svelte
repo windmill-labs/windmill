@@ -3,6 +3,7 @@
 
 	const bubble = createBubbler()
 	import type { EnumType, SchemaProperty } from '$lib/common'
+	import Urlize from './Urlize.svelte'
 	import {
 		setInputCat as computeInputCat,
 		debounce,
@@ -12,7 +13,7 @@
 		getSchemaFromProperties,
 		type DynamicInput as DynamicInputTypes
 	} from '$lib/utils'
-	import { DollarSign, Plus, X, Check, Loader2, ExternalLink } from 'lucide-svelte'
+	import { DollarSign, Plus, X, Check, Loader2, ExternalLink, AlertTriangle } from 'lucide-svelte'
 	import { createEventDispatcher, onDestroy, onMount, tick, untrack } from 'svelte'
 	import { fade } from 'svelte/transition'
 	import { Alert, Button, SecondsInput } from './common'
@@ -93,9 +94,17 @@
 		disablePortal?: boolean
 		showSchemaExplorer?: boolean
 		simpleTooltip?: string | undefined
+		/** Show `simpleTooltip` behind a warning icon rather than an info icon. */
+		simpleTooltipWarning?: boolean
 		customErrorMessage?: string | undefined
 		onlyMaskPassword?: boolean
 		nullable?: boolean
+		/**
+		 * Write null into an untouched nullable string/list field. Only for forms whose value is
+		 * submitted as run args: elsewhere an undefined value has its own meaning (an unset schema
+		 * default, a step input still following its expression) that a written null would override.
+		 */
+		fillNullableDefault?: boolean
 		title?: string | undefined
 		placeholder?: string | undefined
 		order?: string[] | undefined
@@ -165,9 +174,11 @@
 		disablePortal = false,
 		showSchemaExplorer = false,
 		simpleTooltip = undefined,
+		simpleTooltipWarning = false,
 		customErrorMessage = undefined,
 		onlyMaskPassword = false,
 		nullable = false,
+		fillNullableDefault = false,
 		title = $bindable(undefined),
 		placeholder = $bindable(undefined),
 		order = $bindable(undefined),
@@ -298,8 +309,19 @@
 			}
 		}
 
+		// A nullable field's default is a real null: left undefined, the key is dropped
+		// from the submitted args and the runnable never receives it.
+		const unsetNullable =
+			fillNullableDefault &&
+			nnullable &&
+			value === undefined &&
+			!ignoreValueUndefined &&
+			(inputCat === 'string' || inputCat === 'list')
 		if (nnullable && type === 'string' && value === '' && nvalue == null) {
 			value = null
+		} else if (unsetNullable && nvalue == null) {
+			value = null
+			lastValue = value
 		} else if (nvalue != null && !deepEqual(nvalue, value)) {
 			value = nvalue
 			lastValue = value
@@ -671,8 +693,11 @@
 				{contentEncoding}
 				{format}
 				{simpleTooltip}
+				SimpleTooltipIcon={simpleTooltipWarning ? AlertTriangle : undefined}
+				simpleTooltipIconClass={simpleTooltipWarning ? 'text-yellow-500' : undefined}
 				{lightHeader}
 				{displayType}
+				deprecated={extra?.deprecated === true}
 				labelClass={twMerge(lightHeaderFont ? '!font-normal text-primary' : '', css?.label?.class)}
 			/>
 			<div class="ml-auto flex gap-2">
@@ -701,7 +726,7 @@
 	{#if description}
 		<div class={twMerge('text-xs text-secondary', css?.description?.class)}>
 			<pre class="font-main whitespace-normal"
-				>{description}{#if inputCat == 'ai-decision-questions' && questionsInJson}{': { <name>: { type: choice | score | noul, instructions, criteria } }'}{/if}</pre
+				><Urlize text={description} />{#if inputCat == 'ai-decision-questions' && questionsInJson}{': { <name>: { type: choice | score | noul, instructions, criteria } }'}{/if}</pre
 			>
 		</div>
 	{/if}
@@ -862,6 +887,7 @@
 					<div class="px-4 pt-4 border rounded-md w-full">
 						<SchemaForm
 							lightHeaderFont
+							{fillNullableDefault}
 							{onlyMaskPassword}
 							{disablePortal}
 							{disabled}
@@ -1005,6 +1031,7 @@
 													<div class="p-8 border rounded-md w-full">
 														<SchemaForm
 															lightHeaderFont
+															{fillNullableDefault}
 															{onlyMaskPassword}
 															{disablePortal}
 															{disabled}
@@ -1185,6 +1212,7 @@
 									{#if orderEditable}
 										<SchemaFormDnd
 											lightHeaderFont
+											{fillNullableDefault}
 											{nestedClasses}
 											{onlyMaskPassword}
 											{disablePortal}
@@ -1221,6 +1249,7 @@
 									{:else}
 										<SchemaForm
 											lightHeaderFont
+											{fillNullableDefault}
 											{nestedClasses}
 											{onlyMaskPassword}
 											{disablePortal}
@@ -1309,6 +1338,7 @@
 					{#if orderEditable}
 						<SchemaFormDnd
 							lightHeaderFont
+							{fillNullableDefault}
 							{nestedClasses}
 							{onlyMaskPassword}
 							{disablePortal}
@@ -1341,6 +1371,7 @@
 					{:else}
 						<SchemaForm
 							lightHeaderFont
+							{fillNullableDefault}
 							{nestedClasses}
 							{onlyMaskPassword}
 							{disablePortal}

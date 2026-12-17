@@ -8,7 +8,7 @@ vi.mock('$lib/gen', () => ({
 }))
 
 import { AppService } from '$lib/gen'
-import { modeChangeRefusal, updateDeployedAppAccess } from './appAccess'
+import { appLinkOrigin, modeChangeRefusal, updateDeployedAppAccess } from './appAccess'
 
 describe('updateDeployedAppAccess', () => {
 	// A policy is written whole, so sending one would put back whatever a deploy wrote since it
@@ -49,5 +49,19 @@ describe('modeChangeRefusal', () => {
 			'unsandboxed'
 		)
 		expect(modeChangeRefusal(mine, as({ composeOnly: true }))).toBeUndefined()
+	})
+})
+
+// Anonymous apps are served from the public app domain only; any other link is a main-host page.
+describe('appLinkOrigin', () => {
+	it('points only anonymous apps to the public app domain, keeping the port', () => {
+		vi.stubGlobal('window', {
+			location: { origin: 'http://localhost:3000', protocol: 'http:', port: '3000' }
+		})
+		const ui = { public_app_domain: 'apps.example.net' }
+		expect(appLinkOrigin(true, ui)).toBe('http://apps.example.net:3000')
+		expect(appLinkOrigin(false, ui)).toBe('http://localhost:3000')
+		expect(appLinkOrigin(true, {})).toBe('http://localhost:3000')
+		vi.unstubAllGlobals()
 	})
 })

@@ -3,6 +3,7 @@ use windmill_common::{
     db::{UserDB, DB},
     error::Error::PermissionDenied,
     error::{self, JsonResult},
+    worker::CLOUD_HOSTED,
 };
 
 use crate::query::{filter_list_completed_query, filter_list_queue_query};
@@ -43,9 +44,7 @@ async fn list_concurrency_groups(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
 ) -> JsonResult<Vec<ConcurrencyGroups>> {
-    // Instance-global: the listing spans every workspace's concurrency keys, so a job
-    // token's workspace-admin claim must not reach it (mirrors the prune route below).
-    require_instance_admin(&authed)?;
+    require_instance_admin(&db, &authed).await?;
 
     let concurrency_counts = sqlx::query_as::<_, (String, i64)>(
         "SELECT concurrency_id, (select COUNT(*) from jsonb_object_keys(job_uuids)) as n_job_uuids FROM concurrency_counter",
@@ -68,11 +67,9 @@ async fn prune_concurrency_group(
     Extension(db): Extension<DB>,
     Path(concurrency_key): Path<String>,
 ) -> JsonResult<()> {
-    // Global concurrency-group pruning gated on the caller's own is_admin claim,
-    // so a job token (capped at workspace admin) must not pass.
-    if !is_instance_admin(&authed) {
+    if !is_instance_admin(&db, &authed).await? {
         return Err(PermissionDenied(
-            "Only administrators can delete concurrency groups".to_string(),
+            "Only superadmins can delete concurrency groups".to_string(),
         ));
     }
     let mut tx = db.begin().await?;
@@ -231,31 +228,36 @@ async fn get_concurrent_intervals(
             allow_wildcards: None,
             trigger_kind: _,
             include_args: _,
-            broad_filter: _,
+            broad_filter: None,
             excludes_entrypoint_override: _,
         } => true,
         _ => false,
     };
 
-    // When we have a concurrency key defined, fetch jobs from other workspaces
-    // as obscured unless we're in the admins workspace. This is to show the
-    // potential concurrency races without showing jobs that don't belong to
-    // the workspace.
+    // When we have a concurrency key defined, also fetch, obscured, the jobs under
+    // that key the caller cannot see, unless we're in the admins workspace. This is
+    // to show the potential concurrency races without showing their details.
     // To avoid infering information through filtering, don't return obscured
     // jobs if the filters are too specific
     if should_fetch_obscured_jobs && w_id != "admins" {
-        // Get the obscured jobs from all workspaces (concurrency key could be global)
+        // Self-hosted, a key can be shared by several workspaces, so they are read from all of
+        // them. On cloud a key always resolves inside one workspace, so only its jobs are read.
+        let obscured_w_id = if *CLOUD_HOSTED {
+            w_id.as_str()
+        } else {
+            "admins"
+        };
         let (sqlb_q, sqlb_c) = (
             filter_list_queue_query(
                 sqlb_q,
                 &ListQueueQuery { all_workspaces: Some(true), ..lqq.clone() },
-                "admins",
+                obscured_w_id,
                 true,
             ),
             filter_list_completed_query(
                 sqlb_c,
                 &ListCompletedQuery { all_workspaces: Some(true), ..lq.clone() },
-                "admins",
+                obscured_w_id,
                 true,
             ),
         );

@@ -1,9 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
-
-// `agentToolUtils` reaches the copilot bundle, and Monaco's CSS with it, through this one import.
-// Only `createAiAgentTool` reads it, and nothing below does.
-vi.mock('../aiProviderStorage', () => ({ loadStoredConfig: () => undefined }))
-
+import { describe, expect, it } from 'vitest'
 import { getToolNameError, toolEnabledName, WEBSEARCH_ENABLED_NAME } from './agentToolUtils'
 
 /**

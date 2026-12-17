@@ -4,7 +4,7 @@
 //! and delegates to a McpBackend for actual functionality.
 
 use crate::common::schema::extract_resource_types_from_schema;
-use crate::common::scope::parse_mcp_scopes;
+use crate::common::scope::{parse_mcp_scopes, McpLimit};
 use crate::common::transform::{
     assign_tool_names, extract_hub_version_id_from_hashed, extract_path_prefix_from_hashed,
     is_encoded_tool_name, parse_tool_prefix, reverse_transform, reverse_transform_key,
@@ -14,16 +14,17 @@ use crate::common::types::{
     McpToken, MultiWorkspaceMcp, NoEndpointTools, ResourceInfo, SchemaType, ToolableItem,
     WorkspaceId,
 };
-use crate::server::backend::{McpAuth, McpBackend, McpRequest, PathFilter};
+use crate::server::backend::{McpAuth, McpBackend, McpRequest, PathFilter, RunOutcome};
 use crate::server::endpoints::{
     endpoint_tool_to_mcp_tool, endpoint_tool_to_mcp_tool_multi, list_workspaces_tool, EndpointTool,
 };
 use crate::server::list_changes::ListChanges;
+use crate::server::session::limit_refusal;
 use crate::server::tools::create_tool_from_item;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
-    Implementation, InitializeRequestParams, InitializeResult, ListPromptsResult,
+    DiscoverResult, Implementation, InitializeRequestParams, InitializeResult, ListPromptsResult,
     ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
     ProtocolVersion, ServerCapabilities, ServerInfo, SubscriptionFilter,
 };
@@ -87,6 +88,55 @@ pub(super) fn truncate_tool_result(text: String) -> String {
     truncated
 }
 
+const MAX_PARTIAL_RESULT_BYTES: usize = 2_000;
+
+/// A failed run as a tool execution error: the error's name and message, the run to open, and a
+/// short excerpt of whatever else the result holds. The stack trace is left to the run's page.
+fn failed_run_result(
+    tool_type: &str,
+    job_id: &str,
+    run_url: &str,
+    mut result: Value,
+) -> CallToolResult {
+    let mut headline = None;
+    if let Some(obj) = result.as_object_mut() {
+        if let Some(Value::Object(error)) = obj.get_mut("error") {
+            let name = error.remove("name");
+            let message = error.remove("message");
+            error.remove("stack");
+            if error.get("job_id").and_then(Value::as_str) == Some(job_id) {
+                error.remove("job_id");
+            }
+            let [name, message] = [&name, &message].map(|v| v.as_ref().and_then(Value::as_str));
+            headline = match (name, message) {
+                (Some(n), Some(m)) => Some(format!("{n}: {m}")),
+                (n, m) => n.or(m).map(str::to_string),
+            };
+            if error.is_empty() {
+                obj.remove("error");
+            }
+        }
+    }
+    // The run id comes first so that truncating a huge message never cuts it off.
+    let mut text = format!("The {tool_type} failed. Run id: {job_id} ({run_url})");
+    if let Some(h) = headline {
+        text.push_str(&format!("\n{h}"));
+    }
+    if !matches!(&result, Value::Object(o) if o.is_empty()) && !result.is_null() {
+        let mut rest = result.to_string();
+        if rest.len() > MAX_PARTIAL_RESULT_BYTES {
+            let mut end = MAX_PARTIAL_RESULT_BYTES;
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            rest.truncate(end);
+            rest.push_str("… [truncated, the full result is on the run]");
+        }
+        text.push_str(&format!("\nPartial result: {rest}"));
+    }
+    CallToolResult::error(vec![ContentBlock::text(truncate_tool_result(text))])
+}
+
 /// MCP Server Runner - generic over the backend implementation
 ///
 /// This struct implements the MCP ServerHandler trait and uses a McpBackend
@@ -111,7 +161,7 @@ pub(super) enum McpMode {
     /// The token has no bound workspace (`workspace_id IS NULL`). Tools take an
     /// explicit `workspace_id` argument; the wrapped value is the raw bearer
     /// token, used to re-resolve auth per requested workspace.
-    Multi(String),
+    Multi(McpToken),
 }
 
 /// Everything a request carries besides its MCP payload.
@@ -158,7 +208,7 @@ impl<B: McpBackend> Runner<B> {
                 tracing::error!("MultiWorkspaceMcp set but McpToken missing");
                 ErrorData::internal_error("MCP token not found for multi-workspace session", None)
             })?;
-            McpMode::Multi(token.0.clone())
+            McpMode::Multi(token.clone())
         } else {
             let workspace_id = http_parts
                 .extensions
@@ -194,9 +244,7 @@ pub(super) fn workspace_not_granted(workspace_id: &str) -> ErrorData {
 }
 
 /// How an endpoint tool interacts with the token's `mcp:scripts:` / `mcp:flows:`
-/// path scopes. Mirrored in
-/// `frontend/src/lib/components/mcp/endpointScopePolicy.ts` so the scope picker
-/// only advertises tools this policy will actually list — keep the two in sync.
+/// path scopes.
 enum EndpointPathPolicy {
     /// Executes the script/flow named by the `path` argument. Gated by the
     /// script/flow scope alone (an endpoint scope is not enough to run things):
@@ -479,6 +527,30 @@ fn find_matching_path<T: ToolableItem>(candidates: Vec<T>, request_name: &str) -
         .map(|item| item.get_full_path().to_string())
 }
 
+impl<B: McpBackend> Runner<B> {
+    /// The server info, with the instructions of a role limited to chosen scripts and flows
+    /// appended: those connections are the only ones it serves under a role's limit.
+    async fn info_for(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<ServerInfo, ErrorData> {
+        let mut info = self.get_info();
+        let McpContext { auth, mode, .. } = Self::extract_context(context)?;
+        if let McpMode::Single(workspace_id) = &mode {
+            if let Some(McpLimit::Runnables { instructions: Some(text), .. }) =
+                self.backend.mcp_limit(&auth, workspace_id).await?
+            {
+                let text = text.trim();
+                if !text.is_empty() {
+                    let own = info.instructions.take().unwrap_or_default();
+                    info.instructions = Some(format!("{own}\n\n{text}"));
+                }
+            }
+        }
+        Ok(info)
+    }
+}
+
 impl<B: McpBackend> ServerHandler for Runner<B> {
     fn get_info(&self) -> ServerInfo {
         // Not `Implementation::from_build_env()`: its `env!` expands inside rmcp, so it
@@ -519,7 +591,7 @@ impl<B: McpBackend> ServerHandler for Runner<B> {
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, ErrorData> {
         context.peer.set_peer_info(request.clone());
-        let mut info = self.get_info();
+        let mut info = self.info_for(&context).await?;
         if let Some(tools) = info.capabilities.tools.as_mut() {
             tools.list_changed = None;
         }
@@ -527,6 +599,16 @@ impl<B: McpBackend> ServerHandler for Runner<B> {
             info.protocol_version = request.protocol_version;
         }
         Ok(info)
+    }
+
+    async fn discover(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, ErrorData> {
+        Ok(DiscoverResult::from_server_info(
+            SUPPORTED_PROTOCOL_VERSIONS.to_vec(),
+            self.info_for(&context).await?,
+        ))
     }
 
     /// `None` for a request that asks for nothing this server sends, so the client is
@@ -600,6 +682,13 @@ impl<B: McpBackend> ServerHandler for Runner<B> {
         scope_config.no_endpoints |= no_endpoints;
 
         // v1 has no read-and-run access: such a token reads only.
+        // Multi-workspace mode lists before any workspace is named: a role's limit refuses there
+        // at call time.
+        if let McpMode::Single(workspace_id) = &mode {
+            if let Some(limit) = self.backend.mcp_limit(&auth, workspace_id).await? {
+                scope_config = scope_config.limited_by(&limit);
+            }
+        }
         let read_only = auth.read_only() || scope_config.read_run || scope_config.read_only;
 
         match mode {
@@ -628,6 +717,20 @@ impl<B: McpBackend> ServerHandler for Runner<B> {
         let mut scope_config =
             parse_mcp_scopes(scopes).map_err(|e| ErrorData::internal_error(e, None))?;
         scope_config.no_endpoints |= no_endpoints;
+        // Refused in the single-workspace arm, so the refusal is audited as any other.
+        let mut refused = None;
+        if let McpMode::Single(workspace_id) = &mode {
+            match self.backend.mcp_limit(&auth, workspace_id).await {
+                Ok(Some(limit)) => {
+                    if matches!(limit, McpLimit::Off | McpLimit::ReadOnly) {
+                        refused = Some(limit_refusal(workspace_id, &limit));
+                    }
+                    scope_config = scope_config.limited_by(&limit);
+                }
+                Ok(None) => {}
+                Err(e) => refused = Some(e),
+            }
+        }
         let read_only = auth.read_only() || scope_config.read_run || scope_config.read_only;
 
         let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
@@ -637,17 +740,21 @@ impl<B: McpBackend> ServerHandler for Runner<B> {
         // client for input, so the MRTR variants of `CallToolResponse` are never built.
         let result = match mode {
             McpMode::Single(workspace_id) => {
-                let result = self
-                    .call_tool_single(
-                        &auth,
-                        &workspace_id,
-                        &scope_config,
-                        read_only,
-                        request.name.clone(),
-                        args,
-                        &mcp_request,
-                    )
-                    .await;
+                let result = match refused {
+                    Some(e) => Err(e),
+                    None => {
+                        self.call_tool_single(
+                            &auth,
+                            &workspace_id,
+                            &scope_config,
+                            read_only,
+                            request.name.clone(),
+                            args,
+                            &mcp_request,
+                        )
+                        .await
+                    }
+                };
                 let refusal = result.as_ref().err().map(|e| e.message.as_ref());
                 self.backend
                     .after_tool_call(&auth, &workspace_id, &request.name, refusal)
@@ -746,6 +853,27 @@ impl<B: McpBackend> Runner<B> {
             .collect())
     }
 
+    /// What a sign-in bound to `workspace_id` lists where the caller's role offers scripts and
+    /// flows as tools, for the consent page to show; empty under any other role. `auth` is the
+    /// caller as a member of that workspace.
+    pub async fn role_runnable_tools(
+        &self,
+        auth: &B::Auth,
+        workspace_id: &str,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let Some(limit @ McpLimit::Runnables { .. }) =
+            self.backend.mcp_limit(auth, workspace_id).await?
+        else {
+            return Ok(ListToolsResult::default());
+        };
+        let scope_config = parse_mcp_scopes(&["mcp:all".to_string()])
+            .map_err(|e| ErrorData::internal_error(e, None))?
+            .limited_by(&limit);
+        let read_only = auth.read_only() || scope_config.read_run || scope_config.read_only;
+        self.list_tools_single(auth, workspace_id, &scope_config, read_only)
+            .await
+    }
+
     /// List tools for a single, bound workspace (URL-path or token-bound).
     async fn list_tools_single(
         &self,
@@ -758,10 +886,10 @@ impl<B: McpBackend> Runner<B> {
 
         let mut tools = Vec::new();
 
-        // Read-only tokens cannot run scripts/flows/hub-scripts (running is a
-        // mutating action), so skip the script/flow/hub/resource fetches
-        // entirely — they would only be discarded below.
-        if !read_only {
+        // Read-only tokens and roles without the run capability cannot run
+        // scripts/flows/hub-scripts, so skip the script/flow/hub/resource fetches.
+        let can_run = !read_only && self.backend.can_run(auth, workspace_id).await?;
+        if can_run {
             // For granular tokens, push the scope patterns into the SQL query so
             // in-scope items survive the fetch cap (see `PathFilter`). The Rust
             // filter below still runs as a defense-in-depth check. Non-granular
@@ -878,16 +1006,23 @@ impl<B: McpBackend> Runner<B> {
             }
         }
 
-        // Add endpoint tools from the generated MCP tools, filtered by scope.
-        // Uses the same run-by-path-aware gate as multi-workspace mode so a
-        // granular token only sees runScriptByPath / runFlowByPath when it can
-        // actually run scripts / flows.
+        // Add endpoint tools from the generated MCP tools, filtered by scope with
+        // the same run-by-path-aware gate as multi-workspace mode. The run endpoints
+        // are also left out for a role the jobs router's run gate would refuse.
         let endpoint_tools = self.backend.all_endpoint_tools();
         for endpoint_tool in endpoint_tools {
             if !endpoint_tool_in_scope(scope_config, &endpoint_tool) {
                 continue;
             }
             if read_only && !crate::server::is_endpoint_read_only(&endpoint_tool) {
+                continue;
+            }
+            if !can_run
+                && matches!(
+                    endpoint_tool.name.as_ref(),
+                    "runScriptByPath" | "runFlowByPath" | "runScriptPreviewAndWaitResult"
+                )
+            {
                 continue;
             }
 
@@ -1038,6 +1173,29 @@ impl<B: McpBackend> Runner<B> {
             }
         };
 
+        // A token narrower than `mcp:all` reaches the Hub scripts its `mcp:hub:` apps list.
+        if is_hub && !scope_config.all {
+            let listed = match scope_config.hub_apps.as_deref() {
+                Some(apps) => self
+                    .backend
+                    .list_hub_scripts(Some(apps))
+                    .await
+                    .map_err(|e| ErrorData::internal_error(e.message, None))?
+                    .iter()
+                    .any(|s| s.version_id.to_string() == path),
+                None => false,
+            };
+            if !listed {
+                return Err(ErrorData::invalid_params(
+                    format!(
+                        "Hub tool '{name}' is not in this token's selection. Add mcp:hub:<app> \
+                         (e.g. mcp:hub:slack) or use mcp:all."
+                    ),
+                    None,
+                ));
+            }
+        }
+
         // Validate script/flow scope
         if !is_hub && scope_config.granular {
             if tool_type == "script" && !scope_config.is_allowed("script", &path) {
@@ -1098,11 +1256,16 @@ impl<B: McpBackend> Runner<B> {
         };
 
         match result {
-            Ok(value) => Ok(CallToolResult::success(vec![ContentBlock::text(
-                truncate_tool_result(
-                    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string()),
-                ),
-            )])),
+            Ok(RunOutcome::Success(value)) => {
+                Ok(CallToolResult::success(vec![ContentBlock::text(
+                    truncate_tool_result(
+                        serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string()),
+                    ),
+                )]))
+            }
+            Ok(RunOutcome::Failed { job_id, run_url, result }) => {
+                Ok(failed_run_result(tool_type, &job_id, &run_url, result))
+            }
             Err(e) => Err(ErrorData::internal_error(
                 format!("Failed to run {}: {}", tool_type, e.message),
                 None,
@@ -1143,7 +1306,7 @@ impl<B: McpBackend> Runner<B> {
     async fn call_tool_multi(
         &self,
         base_auth: &B::Auth,
-        token: &str,
+        token: &McpToken,
         scope_config: &crate::common::scope::McpScopeConfig,
         read_only: bool,
         name: std::borrow::Cow<'static, str>,
@@ -1212,6 +1375,10 @@ impl<B: McpBackend> Runner<B> {
                 .resolve_workspace_auth(token, &workspace_id)
                 .await
                 .map_err(|e| ErrorData::internal_error(e.message, None))?;
+            // Endpoint tools, the only ones here, are never served under a role's limit.
+            if let Some(limit) = self.backend.mcp_limit(&resolved, &workspace_id).await? {
+                return Err(limit_refusal(&workspace_id, &limit));
+            }
             (workspace_id, resolved)
         } else {
             (String::new(), base_auth.clone())
@@ -1605,5 +1772,29 @@ mod tests {
             false
         )
         .is_ok());
+    }
+
+    #[test]
+    fn failed_run_is_a_tool_error_without_the_stack() {
+        let result = json!({ "error": {
+            "name": "Error",
+            "message": "boom",
+            "stack": "Error: boom\n    at main (/tmp/main.ts:2:9)",
+            "step_id": "a",
+            "job_id": "0192-id",
+        }});
+        let res = failed_run_result("script", "0192-id", "http://wm/run/0192-id", result);
+        assert_eq!(res.is_error, Some(true));
+        let text = res.content[0].as_text().unwrap().text.clone();
+        assert!(text.contains("Error: boom"), "{text}");
+        assert!(text.contains("0192-id"), "{text}");
+        assert!(text.contains(r#"{"error":{"step_id":"a"}}"#), "{text}");
+        assert!(!text.contains("main.ts"), "{text}");
+
+        let huge = json!({ "error": { "name": "Error", "message": "x".repeat(200_000) } });
+        let res = failed_run_result("script", "0192-id", "http://wm/run/0192-id", huge);
+        let text = &res.content[0].as_text().unwrap().text;
+        assert!(text.len() < MAX_TOOL_RESULT_BYTES + 100, "{}", text.len());
+        assert!(text.contains("0192-id"));
     }
 }

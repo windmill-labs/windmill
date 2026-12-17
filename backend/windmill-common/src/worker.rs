@@ -33,6 +33,7 @@ use crate::{
     external_ip::UNKNOWN_IP,
     global_settings::CUSTOM_TAGS_SETTING,
     indexer::TantivyIndexerSettings,
+    runnable_ref::RunnableRef,
     server::Smtp,
     utils::{merge_nested_raw_values_to_array, merge_raw_values_to_array},
     KillpillSender, DB,
@@ -212,8 +213,7 @@ impl std::fmt::Display for WorkspaceMatcher {
     }
 }
 
-/// Renders the authored `prod` / `prod*` form rather than the struct fields: `CustomTags` is
-/// `{:?}`-dumped into the "tag is not in the allowed CUSTOM_TAGS" error operators see.
+/// Renders the authored `prod` / `prod*` form rather than the struct fields.
 impl std::fmt::Debug for WorkspaceMatcher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Debug::fmt(&self.to_string(), f)
@@ -307,6 +307,25 @@ pub fn max_job_duration_secs(cloud_premium_workspace: bool) -> u64 {
     }
 }
 pub const MIN_PERIODIC_SCRIPT_INTERVAL_SECONDS: u64 = 60;
+
+/// `background_task_state` row the workspace fairness refresh writes [`WorkspaceFairnessState`]
+/// to. Only pulls drive the refresh, so a row whose `updated_at` is old means no worker has
+/// pulled lately, not that nothing is overloaded.
+pub const WORKSPACE_FAIRNESS_STATE_NAME: &str = "workspace_fairness";
+
+#[derive(Serialize, Deserialize, Default, Debug)]
+pub struct WorkspaceFairnessState {
+    #[serde(default)]
+    pub overloaded: Vec<String>,
+    /// Admission probability for capped pulls in parts per 10_000. Absent in rows written
+    /// before it existed, which leaves the admission atomic at its default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_ppm: Option<u32>,
+    /// When each workspace in `overloaded` entered the list in its current episode of being
+    /// capped, carried across refreshes until it leaves.
+    #[serde(default)]
+    pub capped_since: HashMap<String, chrono::DateTime<chrono::Utc>>,
+}
 /// Default for [`CONCURRENCY_KEY_MAX_QUEUED`]; also the value the setting loader restores when
 /// the setting is cleared or malformed.
 pub const CONCURRENCY_KEY_MAX_QUEUED_DEFAULT: u32 = 10_000;
@@ -488,13 +507,15 @@ lazy_static::lazy_static! {
         native_mode: false,
         object_store_cache_config: Default::default(),
         paused: false,
+        fairness_reserve: false,
     });
 
     pub static ref WORKER_PULL_QUERIES: arc_swap::ArcSwap<Vec<String>> = arc_swap::ArcSwap::from_pointee(vec![]);
     pub static ref WORKER_PULL_QUERIES_FAIRNESS: arc_swap::ArcSwap<Vec<String>> = arc_swap::ArcSwap::from_pointee(vec![]);
     pub static ref WORKER_SUSPENDED_PULL_QUERY: arc_swap::ArcSwap<String> = arc_swap::ArcSwap::from_pointee("".to_string());
+    pub static ref WORKER_SUSPENDED_PULL_QUERY_FAIRNESS: arc_swap::ArcSwap<String> = arc_swap::ArcSwap::from_pointee("".to_string());
 
-    // Workspace fairness (cloud-only). When enabled, a workspace whose footprint over the rolling
+    // Workspace fairness (Enterprise). When enabled, a workspace whose footprint over the rolling
     // `WORKSPACE_FAIRNESS_DURATION_SECS` window represents >= `WORKSPACE_FAIRNESS_MAX_PERCENT`% of
     // all worker activity gets excluded from the pull query, freeing slots for other workspaces.
     // The list of overloaded workspaces is computed cluster-wide via a single coordinated UPDATE
@@ -589,7 +610,129 @@ lazy_static::lazy_static! {
     // Features flags:
     pub static ref DISABLE_FLOW_SCRIPT: bool = std::env::var("DISABLE_FLOW_SCRIPT").ok().is_some_and(|x| x == "1" || x == "true");
 
+    pub static ref DISABLE_DENO: bool = std::env::var("DISABLE_DENO").ok().is_some_and(|x| x == "1" || x == "true");
+    static ref DISABLE_DENO_EXCEPT_WORKSPACES: Vec<String> = std::env::var("DISABLE_DENO_EXCEPT_WORKSPACES")
+        .map(|x| x.split(',').map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect())
+        .unwrap_or_default();
+
+    pub static ref DISABLE_ANSIBLE: bool = std::env::var("DISABLE_ANSIBLE").ok().is_some_and(|x| x == "1" || x == "true");
+
     pub static ref ROOT_STANDALONE_BUNDLE_DIR: String = format!("{}/.windmill/standalone_bundle", std::env::var("HOME").unwrap_or_else(|_| "/root".to_string()));
+}
+
+/// Refuses Deno in `w_id` when `DISABLE_DENO` turns the runtime off, unless the workspace is
+/// listed in `DISABLE_DENO_EXCEPT_WORKSPACES` (exact ids: a fork is not covered by its parent).
+pub fn check_deno_enabled(w_id: &str) -> error::Result<()> {
+    if *DISABLE_DENO && !DISABLE_DENO_EXCEPT_WORKSPACES.iter().any(|w| w == w_id) {
+        let msg = if *CLOUD_HOSTED {
+            "Deno is no longer supported on this instance. Convert this script to Bun (TypeScript), \
+             or contact support@windmill.dev for help migrating."
+        } else {
+            "Deno is disabled on this instance (DISABLE_DENO). Convert this script to Bun \
+             (TypeScript) or ask your instance administrator."
+        };
+        return Err(error::Error::BadRequest(msg.to_string()));
+    }
+    Ok(())
+}
+
+/// Refuses Ansible when `DISABLE_ANSIBLE` turns the runtime off.
+pub fn check_ansible_enabled() -> error::Result<()> {
+    if *DISABLE_ANSIBLE {
+        let msg = if *CLOUD_HOSTED {
+            "Ansible is not available on this instance. Contact support@windmill.dev if you need it."
+        } else {
+            "Ansible is disabled on this instance (DISABLE_ANSIBLE). Ask your instance administrator."
+        };
+        return Err(error::Error::BadRequest(msg.to_string()));
+    }
+    Ok(())
+}
+
+/// Whether a step, agent tool, failure or preprocessor module of a flow is an inline script
+/// in `lang`. Walked by type, so a step's argument data is never read as a script.
+fn flow_has_inline_script(
+    value: &crate::flows::FlowValue,
+    lang: crate::scripts::ScriptLang,
+) -> error::Result<bool> {
+    use crate::flows::{FlowModule, FlowModuleValue};
+    let mut found = false;
+    let mut check = |module: &FlowModule| -> anyhow::Result<()> {
+        if let Ok(FlowModuleValue::RawScript { language, .. }) = module.get_value() {
+            found |= language == lang;
+        }
+        Ok(())
+    };
+    let extra: Vec<FlowModule> = value
+        .failure_module
+        .iter()
+        .chain(value.preprocessor_module.iter())
+        .map(|m| (**m).clone())
+        .collect();
+    FlowModule::traverse_modules(&value.modules, &mut check)
+        .and_then(|()| FlowModule::traverse_modules(&extra, &mut check))
+        .map_err(|e| error::Error::BadRequest(e.to_string()))?;
+    Ok(found)
+}
+
+/// `check_deno_enabled` for a flow: refuses it when it holds a Deno inline script.
+pub fn check_deno_enabled_in_flow(
+    w_id: &str,
+    value: &crate::flows::FlowValue,
+) -> error::Result<()> {
+    if check_deno_enabled(w_id).is_err()
+        && flow_has_inline_script(value, crate::scripts::ScriptLang::Deno)?
+    {
+        return check_deno_enabled(w_id);
+    }
+    Ok(())
+}
+
+/// `check_ansible_enabled` for a flow: refuses it when it holds an Ansible inline script.
+pub fn check_ansible_enabled_in_flow(value: &crate::flows::FlowValue) -> error::Result<()> {
+    if check_ansible_enabled().is_err()
+        && flow_has_inline_script(value, crate::scripts::ScriptLang::Ansible)?
+    {
+        return check_ansible_enabled();
+    }
+    Ok(())
+}
+
+/// Whether an app value holds an inline script in `lang`: an object stored under an
+/// `inlineScript` key, which is where low-code and raw apps keep their runnables' code.
+fn app_has_inline_script(v: &serde_json::Value, lang: &str) -> bool {
+    match v {
+        serde_json::Value::Object(o) => o.iter().any(|(k, v)| {
+            (k == "inlineScript" && v.get("language").and_then(|l| l.as_str()) == Some(lang))
+                || app_has_inline_script(v, lang)
+        }),
+        serde_json::Value::Array(a) => a.iter().any(|v| app_has_inline_script(v, lang)),
+        _ => false,
+    }
+}
+
+fn parse_app_value(value: &RawValue) -> error::Result<serde_json::Value> {
+    serde_json::from_str(value.get())
+        .map_err(|e| error::Error::BadRequest(format!("invalid app value: {e}")))
+}
+
+/// `check_deno_enabled` for an app value: refuses it when it holds a Deno inline script.
+pub fn check_deno_enabled_in_app(w_id: &str, value: &RawValue) -> error::Result<()> {
+    if check_deno_enabled(w_id).is_err() && app_has_inline_script(&parse_app_value(value)?, "deno")
+    {
+        return check_deno_enabled(w_id);
+    }
+    Ok(())
+}
+
+/// `check_ansible_enabled` for an app value: refuses it when it holds an Ansible inline script.
+pub fn check_ansible_enabled_in_app(value: &RawValue) -> error::Result<()> {
+    if check_ansible_enabled().is_err()
+        && app_has_inline_script(&parse_app_value(value)?, "ansible")
+    {
+        return check_ansible_enabled();
+    }
+    Ok(())
 }
 
 lazy_static::lazy_static! {
@@ -647,7 +790,25 @@ pub fn is_cloud_production_host() -> bool {
 /// Use this for hot-path checks (e.g. per-job dispatch) to avoid read-locking WORKER_CONFIG.
 pub static NATIVE_MODE_RESOLVED: AtomicBool = AtomicBool::new(false);
 
+/// Notified when a dedicated worker group's config is re-saved unchanged, which is how a deploy
+/// of one of its scripts reaches every worker of the group: they reload their dedicated
+/// subprocesses in place rather than restart.
+pub static DEDICATED_WORKER_RELOAD: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
 pub static MIN_VERSION_IS_LATEST: AtomicBool = AtomicBool::new(false);
+/// The server's error message, which callers match on to tell a retryable refusal (a volume
+/// leased or being written by another worker) from a failure.
+async fn agent_error_body(response: reqwest::Response) -> String {
+    response
+        .text()
+        .await
+        .unwrap_or_default()
+        .chars()
+        .take(1000)
+        .collect()
+}
+
 #[derive(Clone)]
 pub struct HttpClient {
     pub client: ClientWithMiddleware,
@@ -686,11 +847,12 @@ impl HttpClient {
         if status.is_success() {
             Ok(response.json().await?)
         } else {
-            Err(anyhow::anyhow!(format!(
-                "HTTP agent request POST {} failed {}",
+            Err(anyhow::anyhow!(
+                "HTTP agent request POST {} failed {}: {}",
                 url,
-                response.status()
-            )))
+                status,
+                agent_error_body(response).await
+            ))
         }
     }
 
@@ -706,11 +868,12 @@ impl HttpClient {
         if status.is_success() {
             Ok(response.json().await?)
         } else {
-            Err(anyhow::anyhow!(format!(
-                "HTTP agent request GET {} failed {}",
+            Err(anyhow::anyhow!(
+                "HTTP agent request GET {} failed {}: {}",
                 url,
-                response.status()
-            )))
+                status,
+                agent_error_body(response).await
+            ))
         }
     }
 
@@ -826,7 +989,7 @@ fn format_pull_query(peek: String) -> String {
             j.same_worker, j.pre_run_error, j.visible_to_owner,
             j.tag, j.concurrent_limit, j.concurrency_time_window_s, j.flow_innermost_root_job, j.root_job,
             j.timeout, j.flow_step_id, j.cache_ttl, q.cache_ignore_s3_path, q.runnable_settings_handle, j.priority, j.raw_code, j.raw_lock, j.raw_flow,
-            j.script_entrypoint_override, j.preprocessed, p.job_token_scopes, COALESCE(pj.runnable_path, j.args->>'_FLOW_PATH') as parent_runnable_path,
+            j.script_entrypoint_override, j.preprocessed, p.job_token_scopes, COALESCE(pj.runnable_path, CASE WHEN j.kind = 'preview' THEN j.args->>'_FLOW_PATH' END) as parent_runnable_path,
             COALESCE(p.email, j.permissioned_as_email) as permissioned_as_email, p.username as permissioned_as_username, p.is_admin as permissioned_as_is_admin,
             p.is_operator as permissioned_as_is_operator, p.groups as permissioned_as_groups, p.folders as permissioned_as_folders, p.end_user_email as permissioned_as_end_user_email,
             p.viewer_data_access, p.mcp_client
@@ -846,29 +1009,43 @@ fn format_pull_query(peek: String) -> String {
 // sync with `queue_suspended_v2` (migration 20260826202939): if it no longer matches, the
 // test silently reverts to a heap filter over every suspended row on every worker poll.
 pub fn make_suspended_pull_query(tags: &[String]) -> String {
+    suspended_pull_query(tags, "")
+}
+
+/// [`make_suspended_pull_query`] leaving out the workspaces bound as `$2::text[]`.
+pub fn make_suspended_pull_query_fairness(tags: &[String]) -> String {
+    suspended_pull_query(tags, "AND workspace_id <> ALL($2::text[])")
+}
+
+fn suspended_pull_query(tags: &[String], extra_filter: &str) -> String {
     format_pull_query(format!(
         "SELECT id
         FROM v2_job_queue
         WHERE suspend_until IS NOT NULL
           AND (CASE WHEN suspend <= 0 THEN '-infinity'::timestamptz ELSE suspend_until END) <= now()
           AND tag IN ({})
+          {extra_filter}
         ORDER BY priority DESC NULLS LAST, created_at
         FOR UPDATE SKIP LOCKED
         LIMIT 1",
         tags.iter().map(|x| format!("'{x}'")).join(", ")
     ))
 }
-// pub async fn make_suspended
+
 pub async fn store_suspended_pull_query(wc: &WorkerConfig) {
     // An empty tag list must clear the query: keeping the previous one would leave a reloaded
     // worker pulling suspended jobs for tags it no longer listens to.
-    let query = if wc.worker_tags.is_empty() {
+    let (query, fairness_query) = if wc.worker_tags.is_empty() {
         tracing::error!("Empty tags in worker tags, pulling no suspended jobs");
-        String::new()
+        (String::new(), String::new())
     } else {
-        make_suspended_pull_query(&wc.worker_tags)
+        (
+            make_suspended_pull_query(&wc.worker_tags),
+            make_suspended_pull_query_fairness(&wc.worker_tags),
+        )
     };
     WORKER_SUSPENDED_PULL_QUERY.store(std::sync::Arc::new(query));
+    WORKER_SUSPENDED_PULL_QUERY_FAIRNESS.store(std::sync::Arc::new(fairness_query));
 }
 
 pub fn make_pull_query(tags: &[String]) -> String {
@@ -1180,18 +1357,8 @@ pub fn apply_custom_tags_setting(q: Option<serde_json::Value>) {
 
 #[cfg(not(windows))]
 fn parse_file<T: FromStr>(path: &str) -> Option<T> {
-    std::process::Command::new("cat")
-        .args([path])
-        .output()
-        .ok()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .to_string()
-                .trim()
-                .parse::<T>()
-                .ok()
-        })
-        .flatten()
+    let bytes = fs::read(path).ok()?;
+    String::from_utf8_lossy(&bytes).trim().parse::<T>().ok()
 }
 
 #[annotations("#")]
@@ -1248,6 +1415,10 @@ pub struct SqlAnnotations {
     // `wmill datatable serve` to map Postgres results onto the wire protocol
     // without re-stringifying every JSON value.
     pub raw_output: bool,
+    // The job's args are values bound to the query's parameters, passed on as they are:
+    // `$var:`/`$res:` strings and `$`-prefixed reserved variable names in them stay text.
+    // Emitted by the SDKs' `datatable()`/`ducklake()` helpers, whose args are run-time data.
+    pub literal_args: bool,
 }
 
 impl SqlAnnotations {
@@ -1579,7 +1750,18 @@ pub fn pad_string(value: &str, total_length: usize) -> String {
         format!("{value}{}", " ".repeat(padding_needed)) // Pad with spaces
     }
 }
+/// Copies only directories and regular files, never following a symlink: the
+/// trees copied here are written by jailed steps (dependency installs, a job's
+/// `vendor/`) and this runs outside the jail, so a link must not resolve
+/// against the worker's filesystem. Links are skipped, not recreated, since
+/// several trees may be merged into one `dst` and `fs::copy` would write the
+/// next tree's files through a recreated link.
 pub fn copy_dir_recursively(src: &Path, dst: &Path) -> error::Result<()> {
+    if fs::symlink_metadata(src)?.file_type().is_symlink() {
+        return Err(error::Error::InternalErr(format!(
+            "refusing to copy {src:?}: it is a symlink"
+        )));
+    }
     if !dst.exists() {
         fs::create_dir_all(dst)?;
     }
@@ -1591,15 +1773,188 @@ pub fn copy_dir_recursively(src: &Path, dst: &Path) -> error::Result<()> {
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
 
-        if src_path.is_dir() && !src_path.is_symlink() {
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
             copy_dir_recursively(&src_path, &dst_path)?;
-        } else {
+        } else if file_type.is_file() {
             fs::copy(&src_path, &dst_path)?;
+        } else {
+            tracing::warn!("not copying {src_path:?}: neither a directory nor a regular file");
         }
     }
 
     tracing::debug!("Finished copying recursively from {:?} to {:?}", src, dst);
 
+    Ok(())
+}
+
+/// Whether a symlink at `link` (relative to the root of its tree) resolves inside that tree.
+/// Only relative targets made of `..` components followed by plain names qualify: the leading
+/// `..` climb through the link's own ancestors, which must be real directories, and a plain
+/// name is a real entry or another link held to this rule. A `..` after a name could climb out
+/// of a directory reached through another link, so it is refused.
+pub fn symlink_stays_inside(link: &Path, target: &Path) -> bool {
+    let mut depth = 0usize;
+    for c in link.parent().map(|p| p.components()).into_iter().flatten() {
+        match c {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    let mut seen_name = false;
+    for c in target.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir if !seen_name => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return false,
+            },
+            Component::Normal(_) => seen_name = true,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Appends the contents of `root` to `builder` without following links: the trees archived
+/// here are written by dependency installs and this runs outside any jail. Directories and
+/// regular files are stored as they are, a symlink only as a link and only when
+/// [`symlink_stays_inside`] holds, and anything else is left out.
+pub fn append_dir_to_tar<W: std::io::Write>(
+    builder: &mut tar::Builder<W>,
+    root: &Path,
+) -> error::Result<()> {
+    if !fs::symlink_metadata(root)?.is_dir() {
+        return Err(error::Error::InternalErr(format!(
+            "refusing to archive {root:?}: not a directory"
+        )));
+    }
+    builder.follow_symlinks(false);
+    append_tree_to_tar(builder, root, Path::new(""))
+}
+
+fn append_tree_to_tar<W: std::io::Write>(
+    builder: &mut tar::Builder<W>,
+    root: &Path,
+    rel: &Path,
+) -> error::Result<()> {
+    for entry in fs::read_dir(root.join(rel))? {
+        let entry = entry?;
+        let path = entry.path();
+        let rel_path = rel.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            builder.append_dir(&rel_path, &path)?;
+            append_tree_to_tar(builder, root, &rel_path)?;
+        } else if file_type.is_file() {
+            let mut file = fs::File::open(&path)?;
+            // The entry must still be the file read_dir listed, not a link put in its place.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let (listed, opened) = (entry.metadata()?, file.metadata()?);
+                if !opened.is_file() || listed.ino() != opened.ino() || listed.dev() != opened.dev()
+                {
+                    tracing::warn!("not archiving {path:?}: it changed while being archived");
+                    continue;
+                }
+            }
+            builder.append_file(&rel_path, &mut file)?;
+        } else if file_type.is_symlink() {
+            let target = fs::read_link(&path)?;
+            if symlink_stays_inside(&rel_path, &target) {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                header.set_mode(0o777);
+                builder.append_link(&mut header, &rel_path, &target)?;
+            } else {
+                tracing::warn!(
+                    "not archiving link {path:?} -> {target:?}: it resolves outside {root:?}"
+                );
+            }
+        } else {
+            tracing::warn!("not archiving {path:?}: neither a directory, a file nor a link");
+        }
+    }
+    Ok(())
+}
+
+/// Unpacks a dependency cache archive into `dst`. Only directories, regular files and links
+/// that [`symlink_stays_inside`] accepts are unpacked, and no entry may sit beneath a link, so
+/// every entry is written inside `dst` and every link it leaves resolves inside it.
+/// `tar::Archive::unpack` already keeps entry names inside `dst`, but creates links with
+/// whatever target they carry.
+pub fn unpack_dependency_tar<R: std::io::Read>(
+    archive: &mut tar::Archive<R>,
+    dst: &Path,
+) -> error::Result<()> {
+    let reject = |path: &Path, why: &str| {
+        error::Error::ExecutionErr(format!(
+            "dependency archive entry {}: {why}",
+            path.display()
+        ))
+    };
+    let check_ancestors = |rel: &Path| -> error::Result<()> {
+        let mut ancestor = dst.to_path_buf();
+        for c in rel.parent().into_iter().flat_map(|p| p.components()) {
+            ancestor.push(c);
+            if fs::symlink_metadata(&ancestor).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(reject(rel, "it is beneath a link"));
+            }
+        }
+        Ok(())
+    };
+    // Directories are created last, deepest first, as `tar::Archive::unpack` does, so a
+    // read-only directory does not block writing its own contents.
+    let mut directories = vec![];
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        let path = entry.path()?.into_owned();
+        let mut rel = PathBuf::new();
+        for c in path.components() {
+            match c {
+                Component::CurDir => {}
+                Component::Normal(name) => rel.push(name),
+                _ => {
+                    return Err(reject(
+                        &path,
+                        "only relative paths without `..` are allowed",
+                    ))
+                }
+            }
+        }
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        if kind.is_dir() {
+            directories.push((rel, entry));
+            continue;
+        }
+        if kind.is_symlink() {
+            let target = entry
+                .link_name()?
+                .map(|t| t.into_owned())
+                .unwrap_or_default();
+            if target.as_os_str().is_empty() || !symlink_stays_inside(&rel, &target) {
+                return Err(reject(
+                    &rel,
+                    &format!("link to {target:?} resolves outside the archive"),
+                ));
+            }
+        } else if !kind.is_file() {
+            return Err(reject(&rel, &format!("{kind:?} entries are not allowed")));
+        }
+        check_ancestors(&rel)?;
+        entry.unpack_in(dst)?;
+    }
+    directories.sort_by(|a, b| b.0.cmp(&a.0));
+    for (rel, mut entry) in directories {
+        check_ancestors(&rel)?;
+        entry.unpack_in(dst)?;
+    }
     Ok(())
 }
 
@@ -1715,7 +2070,7 @@ pub async fn extract_tar(tar: bytes::Bytes, folder: &str) -> error::Result<()> {
 
     let mut ar = tar::Archive::new(tar.reader());
 
-    if let Err(e) = ar.unpack(folder) {
+    if let Err(e) = unpack_dependency_tar(&mut ar, Path::new(folder)) {
         tracing::info!("Failed to untar to {folder}. Error: {:?}", e);
         fs::remove_dir_all(&folder).await?;
         return Err(error::Error::ExecutionErr(format!(
@@ -1933,27 +2288,43 @@ fn get_memory_from_meminfo() -> Option<i64> {
 }
 
 #[cfg(not(windows))]
+fn cgroup_v2_memory_limit(cgroup_root: &Path, cgroup_path: &Path) -> Option<i64> {
+    let mut min_limit: Option<i64> = None;
+    for dir in cgroup_path.ancestors() {
+        if !dir.starts_with(cgroup_root) {
+            break;
+        }
+        if let Ok(contents) = fs::read_to_string(dir.join("memory.max")) {
+            if let Ok(limit) = contents.trim().parse::<i64>() {
+                if limit >= 0 {
+                    min_limit = Some(min_limit.map_or(limit, |m| m.min(limit)));
+                }
+            }
+        }
+        if dir == cgroup_root {
+            break;
+        }
+    }
+    min_limit
+}
+
+#[cfg(not(windows))]
 pub fn get_memory() -> Option<i64> {
     let memory_limit: Option<i64> =
         if Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes").exists() {
             // cgroup v1
             parse_file("/sys/fs/cgroup/memory/memory.limit_in_bytes")
         } else {
-            // cgroup v2
-            let cgroup_path = get_cgroupv2_path()?;
-            let memory_max_path = format!("{cgroup_path}/memory.max");
-
-            parse_file(&memory_max_path)
+            // cgroup v2: walk up to the cgroup root for the tightest numeric limit;
+            // "max" means uncapped at that level
+            get_cgroupv2_path()
+                .and_then(|p| cgroup_v2_memory_limit(Path::new("/sys/fs/cgroup"), Path::new(&p)))
         };
 
-    // if memory_max is super high, read machine total memory (meminfo)
-    if memory_limit
-        .as_ref()
-        .is_some_and(|x| x > &(1024 * 1024 * 1024 * 1024 * 1024))
-    {
-        get_memory_from_meminfo()
-    } else {
-        memory_limit
+    // if uncapped ("max" on cgroup v2) or super high (cgroup v1), fall back to host RAM
+    match memory_limit {
+        Some(limit) if limit >= 0 && limit <= 1024 * 1024 * 1024 * 1024 * 1024 => Some(limit),
+        _ => get_memory_from_meminfo(),
     }
 }
 
@@ -2169,6 +2540,82 @@ pub async fn set_worker_draining_query(worker_name: &str, db: &DB) -> anyhow::Re
     Ok(())
 }
 
+/// How long a dedicated worker's restart holds its group's turn at most: a successor that never
+/// reports ready must not block the group's other workers for longer.
+const DEDICATED_RESTART_TURN_SECS: f64 = 300.0;
+
+/// Restarts this worker once no other worker of its group is restarting, so that a change that
+/// reaches a whole dedicated worker group never takes all of its warm workers down at once.
+/// The turn is keyed on the host, which a supervisor's restart keeps, and is released by the
+/// next worker of this host once its dedicated subprocesses are up (`dedicated_worker_ready`).
+pub fn restart_dedicated_worker_in_turn(db: DB, killpill_tx: KillpillSender) {
+    tokio::spawn(async move {
+        let mut waiting = false;
+        loop {
+            match claim_dedicated_restart_turn(&db).await {
+                Ok(true) => break,
+                Ok(false) if !waiting => {
+                    tracing::info!("waiting for another worker of group {} to finish restarting before restarting", *WORKER_GROUP);
+                    waiting = true;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::error!(
+                        "could not take the dedicated worker restart turn, restarting now: {e:#}"
+                    );
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        tracing::info!("Dedicated worker restarting, expecting to be restarted by supervisor.");
+        killpill_tx.send();
+    });
+}
+
+async fn claim_dedicated_restart_turn(db: &DB) -> sqlx::Result<bool> {
+    let mut tx = db.begin().await?;
+    sqlx::query!(
+        "SELECT pg_advisory_xact_lock(hashtext('dedicated_restart_turn:' || $1))",
+        &*WORKER_GROUP
+    )
+    .execute(&mut *tx)
+    .await?;
+    let busy = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM worker_ping WHERE worker_group = $1 AND worker_instance <> $2
+            AND dedicated_restart_at > now() - make_interval(secs => $3)) AS "busy!""#,
+        &*WORKER_GROUP,
+        &*crate::utils::HOSTNAME,
+        DEDICATED_RESTART_TURN_SECS
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !busy {
+        sqlx::query!(
+            "UPDATE worker_ping SET dedicated_restart_at = now() WHERE worker_group = $1 AND worker_instance = $2",
+            &*WORKER_GROUP,
+            &*crate::utils::HOSTNAME
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(!busy)
+}
+
+/// Releases the restart turn held by this host's previous worker of the group, if any.
+pub async fn dedicated_worker_ready(db: &DB) -> sqlx::Result<()> {
+    sqlx::query!(
+        "UPDATE worker_ping SET dedicated_restart_at = NULL
+            WHERE worker_group = $1 AND worker_instance = $2 AND dedicated_restart_at IS NOT NULL",
+        &*WORKER_GROUP,
+        &*crate::utils::HOSTNAME
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct JobCancelled {
     pub canceled_by: String,
@@ -2217,6 +2664,7 @@ WHERE worker = $2",
 
 pub async fn fetch_flow_node_query(
     db: &DB,
+    w_id: &str,
     id: i64,
     loc: &'static Location<'_>,
 ) -> error::Result<RawNode> {
@@ -2225,8 +2673,9 @@ pub async fn fetch_flow_node_query(
             code AS \"raw_code: String\", \
             lock AS \"raw_lock: String\", \
             flow AS \"raw_flow: Json<Box<RawValue>>\" \
-        FROM flow_node WHERE id = $1 LIMIT 1",
+        FROM flow_node WHERE id = $1 AND workspace_id = $2 LIMIT 1",
         id,
+        w_id,
     )
     .fetch_optional(db)
     .await
@@ -2242,13 +2691,16 @@ pub async fn fetch_flow_node_query(
 
 pub async fn fetch_raw_script_from_app_query(
     db: &DB,
+    w_id: &str,
     id: i64,
     loc: &'static Location<'_>,
 ) -> error::Result<RawScript> {
     sqlx::query!(
-        "SELECT lock, code, modules AS \"modules: serde_json::Value\"
-         FROM app_script WHERE id = $1 LIMIT 1",
+        "SELECT s.lock, s.code, s.modules AS \"modules: serde_json::Value\"
+         FROM app_script s JOIN app a ON a.id = s.app
+         WHERE s.id = $1 AND a.workspace_id = $2 LIMIT 1",
         id,
+        w_id,
     )
     .fetch_optional(db)
     .await
@@ -2522,6 +2974,49 @@ pub fn is_hashed_dedicated_worker_tag(tag: &str) -> bool {
     tag.len() == MAX_TAG_LEN && tag.as_bytes().get(MAX_TAG_LEN - 1 - HASH_SUFFIX_LEN) == Some(&b'#')
 }
 
+/// The path prefix a `dedicated_workers` entry ending in `/*` (`f/dw/*`) stands for: every
+/// script under it, nested folders included. Flows are listed one by one.
+pub fn dedicated_worker_pattern_prefix(path: &str) -> Option<&str> {
+    path.strip_suffix('*')
+        .filter(|p| p.ends_with('/') && p.len() > 1 && !p.starts_with("flow/"))
+}
+
+/// `entries` with each pattern replaced by the scripts under it that a dedicated worker serves:
+/// those enabling `dedicated_worker` with an unrestricted job token, the only ones whose jobs
+/// get the dedicated tag on push. Reads every workspace's scripts unchecked: `entries` must come
+/// from a worker group config, which only an instance admin or devops user can write, never from a
+/// request.
+pub async fn expand_dedicated_workers(
+    db: &DB,
+    entries: &[WorkspacedPath],
+) -> error::Result<Vec<WorkspacedPath>> {
+    let mut out: Vec<WorkspacedPath> = vec![];
+    for wp in entries {
+        let Some(prefix) = dedicated_worker_pattern_prefix(&wp.path) else {
+            out.push(wp.clone());
+            continue;
+        };
+        let paths = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT path FROM script
+             WHERE workspace_id = $1 AND starts_with(path, $2) AND archived = false
+               AND dedicated_worker = true AND job_token_scopes IS NULL
+             ORDER BY path",
+        )
+        .bind(&wp.workspace_id)
+        .bind(prefix)
+        .fetch_all(db)
+        .await?;
+        out.extend(
+            paths
+                .into_iter()
+                .map(|path| WorkspacedPath { workspace_id: wp.workspace_id.clone(), path }),
+        );
+    }
+    let mut seen = HashSet::new();
+    out.retain(|wp| seen.insert((wp.workspace_id.clone(), wp.path.clone())));
+    Ok(out)
+}
+
 pub fn dedicated_worker_tag(workspace_id: &str, path: &str) -> String {
     let full_tag = format!("{}:{}", workspace_id, path);
     if full_tag.len() <= MAX_TAG_LEN {
@@ -2530,9 +3025,16 @@ pub fn dedicated_worker_tag(workspace_id: &str, path: &str) -> String {
     let hash = <sha2::Sha256 as sha2::Digest>::digest(full_tag.as_bytes());
     let hex_hash = hex::encode(hash);
     let prefix_len = MAX_TAG_LEN - 1 - HASH_SUFFIX_LEN;
+    // Cut on a char boundary, then pad, so a hashed tag keeps the length and `#`
+    // position `is_hashed_dedicated_worker_tag` reads.
+    let cut = (0..=prefix_len)
+        .rev()
+        .find(|&i| full_tag.is_char_boundary(i))
+        .unwrap_or(0);
     format!(
-        "{}#{}",
-        &full_tag[..prefix_len],
+        "{}{}#{}",
+        &full_tag[..cut],
+        "_".repeat(prefix_len - cut),
         &hex_hash[..HASH_SUFFIX_LEN]
     )
 }
@@ -2588,12 +3090,7 @@ pub async fn load_worker_config(
                     "Invalid dedicated_worker format. Got {x}, expects <workspace_id>:<path>"
                 ));
             } else {
-                let workspace = splitted[0];
-                let script_path = splitted[1];
-                Ok(WorkspacedPath {
-                    workspace_id: workspace.to_string(),
-                    path: script_path.to_string(),
-                })
+                Ok(WorkspacedPath::dedicated(splitted[0], splitted[1]))
             }
         })
         .transpose()?;
@@ -2611,16 +3108,15 @@ pub async fn load_worker_config(
                             "Invalid dedicated_workers format. Got {x}, expects <workspace_id>:<path>"
                         ));
                     }
-                    let workspace = splitted[0];
-                    let script_path = splitted[1];
-                    Ok(WorkspacedPath {
-                        workspace_id: workspace.to_string(),
-                        path: script_path.to_string(),
-                    })
+                    Ok(WorkspacedPath::dedicated(splitted[0], splitted[1]))
                 })
                 .collect::<Result<Vec<_>, _>>()
         })
         .transpose()?;
+    let dedicated_scripts = match dedicated_workers.as_deref() {
+        Some(dws) => Some(expand_dedicated_workers(db, dws).await?),
+        None => None,
+    };
     if *WORKER_GROUP == "default" && dedicated_worker.is_none() {
         let mut all_tags = config
             .worker_tags
@@ -2655,7 +3151,7 @@ pub async fn load_worker_config(
         .worker_tags
         .or_else(|| {
             // Check for multiple dedicated workers
-            if let Some(ref dws) = dedicated_workers.as_ref() {
+            if let Some(ref dws) = dedicated_scripts.as_ref() {
                 let mut dedi_tags: Vec<String> = dws
                     .iter()
                     .map(|dw| dedicated_worker_tag(&dw.workspace_id, &dw.path))
@@ -2790,6 +3286,17 @@ pub async fn load_worker_config(
     let native_mode = is_native_mode_from_env() || config.native_mode.unwrap_or(false);
     NATIVE_MODE_RESOLVED.store(native_mode, std::sync::atomic::Ordering::Relaxed);
 
+    // Fairness needs an Enterprise license, which a CE build (`private` included) never has, so
+    // no workspace would ever be overloaded and a reserve worker would idle forever.
+    let fairness_reserve = config.fairness_reserve.unwrap_or(false);
+    if fairness_reserve && !cfg!(feature = "enterprise") {
+        tracing::warn!(
+            "fairness_reserve is set on worker group {} but requires an Enterprise build, ignoring it",
+            *WORKER_GROUP
+        );
+    }
+    let fairness_reserve = fairness_reserve && cfg!(feature = "enterprise");
+
     Ok(WorkerConfig {
         worker_tags,
         priority_tags_sorted,
@@ -2813,6 +3320,7 @@ pub async fn load_worker_config(
         native_mode,
         object_store_cache_config: config.object_store_cache_config,
         paused: config.paused.unwrap_or(false),
+        fairness_reserve,
     })
 }
 
@@ -2974,6 +3482,26 @@ pub struct WorkspacedPath {
     pub path: String,
 }
 
+impl WorkspacedPath {
+    /// A dedicated worker setting's `<path>`, a flow written `flow/<path>`, read the way job
+    /// resolution reads it: the result is the path its jobs' dedicated tag is built from. A path
+    /// that does not parse is kept as written: its tag matches no job, and refusing it would stop
+    /// the worker serving the other entries of its group.
+    pub fn dedicated(workspace_id: &str, path: &str) -> Self {
+        let runnable = if path.starts_with("flow/") {
+            RunnableRef::from_prefixed(path)
+        } else {
+            RunnableRef::from_path(path, false)
+        };
+        let path = match runnable {
+            Ok(r) if r.is_flow() => format!("flow/{}", r.path()),
+            Ok(r) => r.path().to_string(),
+            Err(_) => path.to_string(),
+        };
+        Self { workspace_id: workspace_id.to_string(), path }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct WorkerConfigOpt {
     pub worker_tags: Option<Vec<String>>,
@@ -2993,6 +3521,7 @@ pub struct WorkerConfigOpt {
     pub object_store_cache_config: Option<serde_json::Value>,
     pub paused: Option<bool>,
     pub serves_dev_workspaces: Option<bool>,
+    pub fairness_reserve: Option<bool>,
 }
 
 impl Default for WorkerConfigOpt {
@@ -3015,6 +3544,7 @@ impl Default for WorkerConfigOpt {
             object_store_cache_config: Default::default(),
             paused: Default::default(),
             serves_dev_workspaces: Default::default(),
+            fairness_reserve: Default::default(),
         }
     }
 }
@@ -3042,12 +3572,15 @@ pub struct WorkerConfig {
     /// The group pulls no job from the queue: its workers finish what they hold, keep pinging
     /// and leave queued jobs for when it is resumed.
     pub paused: bool,
+    /// Pulls nothing while no workspace is overloaded, and otherwise only jobs of the workspaces
+    /// that are not. See "Reserve workers" in `windmill_queue::workspace_fairness`.
+    pub fairness_reserve: bool,
 }
 
 impl std::fmt::Debug for WorkerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "WorkerConfig {{ worker_tags: {:?}, priority_tags_sorted: {:?}, dedicated_worker: {:?}, dedicated_workers: {:?}, init_bash: {:?}, periodic_script_bash: {:?}, periodic_script_interval_seconds: {:?}, cache_clear: {:?}, additional_python_paths: {:?}, pip_local_dependencies: {:?}, env_vars: {:?}, disable_job_proxy: {:?}, native_mode: {:?}, paused: {:?}, object_store_cache_config: {} }}",
-        self.worker_tags, self.priority_tags_sorted, self.dedicated_worker, self.dedicated_workers, self.init_bash, self.periodic_script_bash, self.periodic_script_interval_seconds, self.cache_clear, self.additional_python_paths, self.pip_local_dependencies, self.env_vars.iter().map(|(k, v)| format!("{}: {}{} ({} chars)", k, &v[..3.min(v.len())], "***", v.len())).collect::<Vec<String>>().join(", "), self.disable_job_proxy, self.native_mode, self.paused,
+        write!(f, "WorkerConfig {{ worker_tags: {:?}, priority_tags_sorted: {:?}, dedicated_worker: {:?}, dedicated_workers: {:?}, init_bash: {:?}, periodic_script_bash: {:?}, periodic_script_interval_seconds: {:?}, cache_clear: {:?}, additional_python_paths: {:?}, pip_local_dependencies: {:?}, env_vars: {:?}, disable_job_proxy: {:?}, native_mode: {:?}, paused: {:?}, fairness_reserve: {:?}, object_store_cache_config: {} }}",
+        self.worker_tags, self.priority_tags_sorted, self.dedicated_worker, self.dedicated_workers, self.init_bash, self.periodic_script_bash, self.periodic_script_interval_seconds, self.cache_clear, self.additional_python_paths, self.pip_local_dependencies, self.env_vars.iter().map(|(k, v)| format!("{}: {}{} ({} chars)", k, &v[..3.min(v.len())], "***", v.len())).collect::<Vec<String>>().join(", "), self.disable_job_proxy, self.native_mode, self.paused, self.fairness_reserve,
         // holds bucket credentials
         self.object_store_cache_config.as_ref().map(|_| "***").unwrap_or("None"))
     }
@@ -3242,6 +3775,179 @@ pub fn try_parse_locked_python_version_from_requirements<S: AsRef<str>>(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn inline_script_is_found_only_where_code_runs() {
+        let flow_has = |v: serde_json::Value, lang| {
+            flow_has_inline_script(&serde_json::from_value(v).unwrap(), lang).unwrap()
+        };
+        let flow = |v| flow_has(v, crate::scripts::ScriptLang::Deno);
+        let ansible_step = json!({"type": "rawscript", "language": "ansible", "content": "x",
+            "input_transforms": {}});
+        let ansible_flow = json!({"modules": [{"id": "a", "value": ansible_step}]});
+        assert!(flow_has(
+            ansible_flow.clone(),
+            crate::scripts::ScriptLang::Ansible
+        ));
+        assert!(!flow(ansible_flow));
+        let deno_step = json!({"type": "rawscript", "language": "deno", "content": "x",
+            "input_transforms": {}});
+        assert!(flow(
+            json!({"modules": [{"id": "a", "value": {"type": "forloopflow",
+            "iterator": {"type": "javascript", "expr": "[]"}, "skip_failures": false,
+            "modules": [{"id": "b", "value": deno_step}]}}]})
+        ));
+        assert!(flow(
+            json!({"modules": [], "failure_module": {"id": "failure", "value": deno_step}})
+        ));
+        // Argument data shaped like a script runs nothing.
+        assert!(!flow(
+            json!({"modules": [{"id": "a", "value": {"type": "rawscript",
+            "language": "bun", "content": "x", "input_transforms": {"arg": {"type": "static",
+            "value": {"language": "deno", "content": "example"}}}}}]})
+        ));
+
+        assert!(app_has_inline_script(
+            &json!({"grid": [], "hiddenInlineScripts": [
+                {"inlineScript": {"language": "deno", "content": "x"}}
+            ]}),
+            "deno"
+        ));
+        assert!(!app_has_inline_script(
+            &json!({"grid": [{"data": {"componentInput":
+            {"type": "static", "value": {"language": "deno", "content": "example"}}}}]}),
+            "deno"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_recursively_does_not_follow_symlinks() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("other"), "s").unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::create_dir(src.path().join("pkg")).unwrap();
+        std::fs::write(src.path().join("pkg/a.py"), "a").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("other"), src.path().join("pkg/link"))
+            .unwrap();
+        let dst = tempfile::tempdir().unwrap();
+
+        copy_dir_recursively(src.path(), dst.path()).unwrap();
+        assert!(dst.path().join("pkg/a.py").is_file());
+        assert!(std::fs::symlink_metadata(dst.path().join("pkg/link")).is_err());
+
+        let link = src.path().join("link");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        assert!(copy_dir_recursively(&link, dst.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dependency_tar_keeps_only_links_inside_the_dir() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("other"), "o").unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(src.path().join("pkg/bin")).unwrap();
+        std::fs::write(src.path().join("pkg/main.py"), "m").unwrap();
+        symlink("../main.py", src.path().join("pkg/bin/main")).unwrap();
+        symlink(outside.path().join("other"), src.path().join("pkg/abs")).unwrap();
+        symlink("../../other", src.path().join("pkg/up")).unwrap();
+        symlink(outside.path(), src.path().join("dir")).unwrap();
+
+        let mut builder = tar::Builder::new(Vec::new());
+        append_dir_to_tar(&mut builder, src.path()).unwrap();
+        let bytes = builder.into_inner().unwrap();
+
+        let mut entries: Vec<(String, tar::EntryType)> = tar::Archive::new(bytes.as_slice())
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.path().unwrap().display().to_string(),
+                    e.header().entry_type(),
+                )
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            entries,
+            vec![
+                ("pkg".to_string(), tar::EntryType::Directory),
+                ("pkg/bin".to_string(), tar::EntryType::Directory),
+                ("pkg/bin/main".to_string(), tar::EntryType::Symlink),
+                ("pkg/main.py".to_string(), tar::EntryType::Regular),
+            ]
+        );
+
+        let dst = tempfile::tempdir().unwrap();
+        unpack_dependency_tar(&mut tar::Archive::new(bytes.as_slice()), dst.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dst.path().join("pkg/bin/main")).unwrap(),
+            "m"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dependency_tar_unpack_rejects_links_leaving_the_dir() {
+        fn archive(entries: &[(&str, tar::EntryType, &str)]) -> Vec<u8> {
+            let mut builder = tar::Builder::new(Vec::new());
+            for (path, kind, target) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(*kind);
+                header.set_size(0);
+                header.set_mode(0o755);
+                if kind.is_symlink() || kind.is_hard_link() {
+                    builder.append_link(&mut header, path, target).unwrap();
+                } else {
+                    builder
+                        .append_data(&mut header, path, std::io::empty())
+                        .unwrap();
+                }
+            }
+            builder.into_inner().unwrap()
+        }
+        use tar::EntryType::{Directory, Link, Regular, Symlink};
+        let rejected = [
+            vec![("a", Symlink, "/etc/hostname")],
+            vec![("a", Symlink, "..")],
+            vec![("d/a", Symlink, "../../x")],
+            vec![("d/a", Symlink, "b/../../x")],
+            vec![
+                ("d", Directory, ""),
+                ("d/e", Directory, ""),
+                ("d/l", Symlink, "e"),
+                ("d/l/f", Regular, ""),
+            ],
+            vec![("a", Link, "/etc/hostname")],
+        ];
+        for entries in rejected {
+            let dst = tempfile::tempdir().unwrap();
+            let bytes = archive(&entries);
+            assert!(
+                unpack_dependency_tar(&mut tar::Archive::new(bytes.as_slice()), dst.path())
+                    .is_err(),
+                "{entries:?} should be rejected"
+            );
+        }
+
+        let dst = tempfile::tempdir().unwrap();
+        let bytes = archive(&[("d/e/f", Regular, ""), ("d/e/l", Symlink, "../../d/./e/f")]);
+        unpack_dependency_tar(&mut tar::Archive::new(bytes.as_slice()), dst.path()).unwrap();
+        assert!(dst.path().join("d/e/l").is_file());
+    }
+
+    #[test]
+    fn dedicated_path_is_read_like_a_job_path() {
+        let path = |p: &str| WorkspacedPath::dedicated("ws", p).path;
+        assert_eq!(path("/u/me/x"), "u/me/x");
+        assert_eq!(path("flow//f/a/b"), "flow/f/a/b");
+        assert_eq!(path("u/me/x"), "u/me/x");
+        assert_eq!(path("//u/me/x"), "//u/me/x");
+        assert_eq!(path("/f/dw/*"), "f/dw/*");
+    }
 
     #[test]
     fn whitelist_env_secret_heuristic() {
@@ -3810,6 +4516,19 @@ mod tests {
     }
 
     #[test]
+    fn dedicated_worker_patterns_are_script_folders() {
+        assert_eq!(dedicated_worker_pattern_prefix("f/dw/*"), Some("f/dw/"));
+        assert_eq!(
+            dedicated_worker_pattern_prefix("u/alice/*"),
+            Some("u/alice/")
+        );
+        assert_eq!(dedicated_worker_pattern_prefix("f/dw/script"), None);
+        assert_eq!(dedicated_worker_pattern_prefix("f/dw*"), None);
+        assert_eq!(dedicated_worker_pattern_prefix("/*"), None);
+        assert_eq!(dedicated_worker_pattern_prefix("flow/f/dw/*"), None);
+    }
+
+    #[test]
     fn test_dedicated_worker_tag_short() {
         let tag = dedicated_worker_tag("demo", "u/alice/script");
         assert_eq!(tag, "demo:u/alice/script");
@@ -3834,6 +4553,16 @@ mod tests {
         );
         assert_eq!(tag.len(), MAX_TAG_LEN);
         assert_eq!(tag, "my_workspace:u/engineering/team/a#5bc26db79926d4f0");
+    }
+
+    #[test]
+    fn test_dedicated_worker_tag_cut_inside_a_multibyte_char() {
+        // "ws:" + 29 ASCII bytes puts byte 33 inside the two-byte 'é'.
+        let path = format!("{}é{}", "a".repeat(29), "b".repeat(30));
+        let tag = dedicated_worker_tag("ws", &path);
+        assert_eq!(tag.len(), MAX_TAG_LEN);
+        assert!(tag.starts_with(&format!("ws:{}_#", "a".repeat(29))));
+        assert!(is_hashed_dedicated_worker_tag(&tag));
     }
 
     #[test]
@@ -3882,6 +4611,19 @@ mod tests {
         let combined = SqlAnnotations::parse("-- prepare\n-- raw_output\nSELECT 1");
         assert!(combined.raw_output);
         assert!(combined.prepare);
+    }
+
+    #[test]
+    fn test_sql_literal_args_annotation() {
+        // As the SDK helpers emit it, among the other leading annotations.
+        let sdk = SqlAnnotations::parse(
+            "-- result_collection=last_statement_first_row\n-- literal_args\n-- role analytics\n-- $1 arg1\nSELECT $1::TEXT",
+        );
+        assert!(sdk.literal_args);
+
+        assert!(!SqlAnnotations::parse("-- $1 arg1\nSELECT $1::TEXT").literal_args);
+        // Only the leading comment block is read: a value cannot switch it on or off.
+        assert!(!SqlAnnotations::parse("SELECT 1;\n-- literal_args").literal_args);
     }
 
     #[test]
@@ -4212,5 +4954,46 @@ mod tests {
         assert!(is_allowed_file_location(job_dir_str, "dangling/payload").is_err());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Tests for cgroup v2 memory limit
+    #[cfg(not(windows))]
+    #[test]
+    fn test_cgroup_v2_memory_limit_walks_ancestors_and_handles_max() {
+        let root = std::env::temp_dir().join(format!("wm_cgv2_mem_{}", uuid::Uuid::new_v4()));
+        let slice = root.join("kubepods.slice/pod1");
+        let leaf = slice.join("container1");
+        std::fs::create_dir_all(&leaf).unwrap();
+
+        // All "max" -> None (caller falls back to /proc/meminfo)
+        std::fs::write(slice.join("memory.max"), "max\n").unwrap();
+        std::fs::write(leaf.join("memory.max"), "max\n").unwrap();
+        assert_eq!(cgroup_v2_memory_limit(&root, &leaf), None);
+
+        // Leaf is "max" but parent slice has a 4 GiB limit -> inherits 4 GiB
+        std::fs::write(slice.join("memory.max"), "4294967296\n").unwrap();
+        assert_eq!(cgroup_v2_memory_limit(&root, &leaf), Some(4_294_967_296));
+
+        // Leaf has 8 GiB, parent has 4 GiB -> minimum effective limit (4 GiB)
+        std::fs::write(leaf.join("memory.max"), "8589934592\n").unwrap();
+        assert_eq!(cgroup_v2_memory_limit(&root, &leaf), Some(4_294_967_296));
+
+        // Leaf has 2 GiB, parent has 4 GiB -> leaf's tighter limit (2 GiB)
+        std::fs::write(leaf.join("memory.max"), "2147483648\n").unwrap();
+        assert_eq!(cgroup_v2_memory_limit(&root, &leaf), Some(2_147_483_648));
+
+        // Container cgroup namespace (`0::/` -> "/sys/fs/cgroup/") reads root/memory.max
+        std::fs::write(root.join("memory.max"), "1073741824\n").unwrap();
+        let root_with_slash = PathBuf::from(format!("{}/", root.display()));
+        assert_eq!(
+            cgroup_v2_memory_limit(&root, &root_with_slash),
+            Some(1_073_741_824)
+        );
+
+        // An explicit limit of 0 is preserved (not treated as uncapped); downstream consumers currently treat 0 as no cap.
+        std::fs::write(leaf.join("memory.max"), "0\n").unwrap();
+        assert_eq!(cgroup_v2_memory_limit(&root, &leaf), Some(0));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

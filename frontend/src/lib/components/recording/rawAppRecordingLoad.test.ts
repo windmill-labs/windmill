@@ -4,7 +4,7 @@
  * payload and renders it. Each rejection below is a way a caller-supplied recording
  * could otherwise reach the DOM or the render loop unbounded.
  */
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
 	MAX_COMPONENT_FANOUT,
 	MAX_FLOW_MODULES,
@@ -18,6 +18,7 @@ import {
 	MAX_VALUE_NODES,
 	MAX_RECORDING_NODES,
 	MAX_VALUE_STRING_CHARS,
+	fetchRecording,
 	isAppRecording,
 	parseRecording
 } from './rawAppRecordingLoad'
@@ -544,5 +545,16 @@ describe('parseRecording', () => {
 		const overBudget = MAX_SAMPLE_CELLS / MAX_SAMPLE_COLUMNS + 1
 		expect(rejected(pipeline(sample(overBudget, MAX_SAMPLE_COLUMNS)))).toBe(true)
 		expect(kindOf(pipeline(sample(10, 20)))).toBe('pipeline')
+	})
+})
+
+describe('fetchRecording', () => {
+	afterEach(() => vi.unstubAllGlobals())
+
+	it("never sends the visitor's cookies to the URL the link names", async () => {
+		const fetchMock = vi.fn(async () => new Response(JSON.stringify(valid())))
+		vi.stubGlobal('fetch', fetchMock)
+		await expect(fetchRecording('/api/w/demo/some/path')).resolves.toEqual(valid())
+		expect(fetchMock).toHaveBeenCalledWith('/api/w/demo/some/path', { credentials: 'omit' })
 	})
 })

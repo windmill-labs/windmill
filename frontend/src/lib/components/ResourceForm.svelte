@@ -5,18 +5,19 @@
 	import { onDestroy, untrack } from 'svelte'
 	import { setEditorUnparseable } from './pendingEditorFlush'
 	import { emptyString, isOwner, urlize } from '$lib/utils'
-	import { Alert, Skeleton } from './common'
+	import { Alert, Button, Skeleton } from './common'
+	import { Trash2 } from 'lucide-svelte'
 	import Path from './Path.svelte'
 	import LabelsInput from './LabelsInput.svelte'
-	import { type UserExt } from '$lib/stores'
+	import { enterpriseLicense, type UserExt } from '$lib/stores'
 	import SchemaForm from './SchemaForm.svelte'
 	import SimpleEditor from './SimpleEditor.svelte'
 	import FilesetEditor from './FilesetEditor.svelte'
 	import Toggle from './Toggle.svelte'
 	import TestConnection from './TestConnection.svelte'
 	import TestAiKey from './copilot/TestAIKey.svelte'
-	import { aiResourceProvider } from './copilot/aiResourceProvider'
-	import { copilotInfo } from '$lib/aiStore'
+	import { aiResourceProvider, isTokenVertexResource } from './copilot/aiResourceProvider'
+	import { getAiChatManager } from './copilot/chat/aiChatManagerContext'
 	import GfmMarkdown from './GfmMarkdown.svelte'
 	import TestTriggerConnection from './triggers/TestTriggerConnection.svelte'
 	import GitHubAppIntegration from './GitHubAppIntegration.svelte'
@@ -93,8 +94,10 @@
 		onCredentialStored
 	}: Props = $props()
 
+	const aiChat = getAiChatManager()
+
 	let ws = $derived(workspace ?? $operatingWorkspace)
-	let aiProvider = $derived(aiResourceProvider(resource_type))
+	let aiProvider = $derived(aiResourceProvider(resource_type, args))
 
 	let rawCode: string | undefined = $state(undefined)
 	let textFileContent: string = $state('')
@@ -122,6 +125,53 @@
 	$effect(() => {
 		if (showReference) isValid = true
 	})
+
+	// Keys the schema form cannot render (e.g. a property later removed from the resource type)
+	// still ship with the value, and a `$var:` among them fails the job once the variable is gone.
+	let orphanKeys = $derived.by(() => {
+		const props = resourceSchema?.properties
+		if (
+			!props ||
+			showReference ||
+			rawMode ||
+			loadingSchema ||
+			resourceTypeInfo?.is_fileset ||
+			resourceTypeInfo?.format_extension ||
+			!args ||
+			typeof args !== 'object' ||
+			Array.isArray(args)
+		) {
+			return []
+		}
+		return Object.keys(args).filter((k) => !(k in props))
+	})
+
+	// Rendered untyped, which the form shows as a JSON input, so any stored value fits.
+	let formSchema = $derived(
+		orphanKeys.length > 0 && resourceSchema
+			? {
+					...resourceSchema,
+					properties: {
+						...resourceSchema.properties,
+						...Object.fromEntries(orphanKeys.map((k) => [k, {}]))
+					}
+				}
+			: resourceSchema
+	)
+
+	let orphanWarnings = $derived(
+		Object.fromEntries(
+			orphanKeys.map((k) => [
+				k,
+				'Not in the resource type schema, but still passed to scripts using this resource. Remove it if it is no longer used.'
+			])
+		)
+	)
+
+	function removeOrphanKey(key: string) {
+		const { [key]: _, ...rest } = args
+		args = rest
+	}
 
 	// This field is a bare SimpleEditor parsed here, so it never passes through JsonEditor —
 	// it has to register itself, or a caller persisting what is on screen would save the
@@ -277,7 +327,7 @@
 					{aiProvider}
 					workspace={ws}
 					resourceValue={args}
-					model={$copilotInfo.aiModels.find((m) => m.provider === aiProvider)?.model}
+					model={aiChat.aiInfo?.aiModels.find((m) => m.provider === aiProvider)?.model}
 				/>
 			{/if}
 			{#if resource_type === 'git_repository' && ws && (actingUser?.is_admin || actingUser?.is_super_admin)}
@@ -314,6 +364,13 @@
 			{/if}
 		{/if}
 	</div>
+	{#if $enterpriseLicense && !showReference && isTokenVertexResource(resource_type, args)}
+		<p class="text-xs text-secondary">
+			To stop storing and refreshing an access token, use a
+			<span class="font-mono">vertex_ai_federated</span> resource instead: Windmill authenticates to
+			Vertex AI through Workload Identity Federation and refreshes the token itself.
+		</p>
+	{/if}
 
 	<div>
 		<ResourceValueReference
@@ -355,13 +412,28 @@
 				<SchemaForm
 					onlyMaskPassword
 					noDelete
+					deprecatedLast
 					disabled={!can_write}
 					compact
-					schema={resourceSchema}
+					schema={formSchema}
 					bind:args
 					bind:isValid
+					schemaFieldWarnings={orphanWarnings}
 					{workspace}
-				/>
+				>
+					{#snippet actions({ item })}
+						{#if can_write && orphanKeys.includes(item.value)}
+							<Button
+								variant="subtle"
+								unifiedSize="sm"
+								iconOnly
+								startIcon={{ icon: Trash2 }}
+								title="Remove from this resource"
+								onclick={() => removeOrphanKey(item.value)}
+							/>
+						{/if}
+					{/snippet}
+				</SchemaForm>
 			{/if}
 		{:else if !can_write}
 			<input type="text" disabled value={rawCode} />

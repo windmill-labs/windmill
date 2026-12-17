@@ -54,7 +54,11 @@ afterEach(() => {
 })
 
 describe('shouldSeedNewDraft', () => {
-	const q = { workspace: 'w', itemKind: 'script' as const, path: 'u/me/draft_a' }
+	const q = {
+		workspace: 'w',
+		itemKind: 'script' as const,
+		path: 'u/me/draft_0f1e2d3c_4b5a_4978_8695_a4b3c2d1e0f9'
+	}
 
 	it('is false without the flag', () => {
 		expect(shouldSeedNewDraft(new URLSearchParams(''), q.workspace, q.itemKind, q.path)).toBe(false)
@@ -65,6 +69,13 @@ describe('shouldSeedNewDraft', () => {
 		expect(
 			shouldSeedNewDraft(new URLSearchParams('new_draft=true'), q.workspace, q.itemKind, q.path)
 		).toBe(true)
+	})
+
+	it('is false on a path /add does not mint', () => {
+		hints.value = undefined
+		expect(
+			shouldSeedNewDraft(new URLSearchParams('new_draft=true'), q.workspace, q.itemKind, 'u/me/a')
+		).toBe(false)
 	})
 
 	it('is false once the draft is persisted this session (stale flag → load, not re-seed)', () => {

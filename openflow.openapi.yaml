@@ -1,7 +1,7 @@
 openapi: '3.0.3'
 
 info:
-  version: 1.864.1
+  version: 1.913.0
   title: OpenFlow Spec
   contact:
     name: Ruben Fiszel
@@ -389,6 +389,12 @@ components:
                 approval messages. 'detailed' (used when unset) shows the flow details
                 (arguments, graph, approvers); 'minimal' shows only the request: the step
                 description, form and approve/reject actions
+            show_on_home:
+              type: boolean
+              description: >-
+                If true, a run waiting on this step is listed on the Home page of each user who
+                can approve it. Leave unset when the approval request is sent through another
+                channel (Slack, Discord, email), so it does not sit there unanswered
         priority:
           type: number
           description: Execution priority for this step (higher numbers run first)
@@ -509,7 +515,7 @@ components:
           $ref: '#/components/schemas/AIProviderKind'
         resource:
           type: string
-          description: Resource reference in format '$res:{resource_path}' pointing to provider credentials
+          description: Resource reference in format '$res:{resource_path}' pointing to provider credentials, or '$ai_settings' to run on the models enabled in the workspace AI settings through the AI proxy
         model:
           type: string
           description: Model identifier (e.g., 'gpt-4', 'claude-3-opus-20240229', 'gemini-pro')
@@ -876,6 +882,9 @@ components:
         path:
           type: string
           description: Path to the flow in the workspace (e.g., 'f/flows/process_user')
+        tag_override:
+          type: string
+          description: Override the subflow's worker group tag. Its steps run on this tag unless the subflow sets preserve_step_tags
         type:
           type: string
           enum:
@@ -900,6 +909,9 @@ components:
         skip_failures:
           type: boolean
           description: If true, iteration failures don't stop the loop. Failed iterations return null
+        failure_threshold:
+          description: With skip_failures, the loop fails with an error named 'FailureThresholdReached' as soon as this many iterations have failed. Static number or expression (e.g. 'Math.ceil(flow_input.targets.length * 0.1)' for a percentage), evaluated once when the loop starts. A sequential loop stops at the iteration that reaches it. A parallel loop cancels the iterations no worker has picked up yet, including those held back by parallelism, while iterations already picked up finish; set parallelism to bound how many are in flight when the threshold is reached
+          $ref: '#/components/schemas/InputTransform'
         type:
           type: string
           enum:
@@ -912,6 +924,9 @@ components:
           $ref: '#/components/schemas/InputTransform'
         squash:
           type: boolean
+        iteration_label:
+          description: Optional expression evaluated once per iteration into the label the run viewers show for it, e.g. 'flow_input.iter.value.name'. It can reference 'flow_input.iter' and 'results'. Purely informational, a failing expression leaves the iteration unlabelled and never fails it. Labels are capped at 100 characters
+          $ref: '#/components/schemas/InputTransform'
       required:
         - modules
         - iterator
@@ -950,6 +965,9 @@ components:
           type: integer
           minimum: 1
           description: Maximum wall-clock seconds since the first iteration started, checked after each iteration. A running iteration is not interrupted, so the loop can exceed the limit by up to one iteration; the timeout of the body's steps caps an iteration. When reached and stop_after_if did not stop the loop, the loop fails with an error named 'LoopExhausted'
+        failure_threshold:
+          description: With skip_failures, the loop fails with an error named 'FailureThresholdReached' at the iteration that brings the failed iterations to this count. Static number or expression, evaluated once when the loop starts
+          $ref: '#/components/schemas/InputTransform'
       required:
         - modules
         - skip_failures
@@ -1052,6 +1070,13 @@ components:
         requires_approval:
           type: boolean
           description: "Flowmodule and mcp tools only. Each call waits for a person to approve or reject it from the flow's run page or chat, without the agent holding a worker. Calls in the same turn that do not require approval run right away. A rejected call, or one nobody answers within 30 minutes, is reported to the AI as not run."
+        background:
+          type: boolean
+          description: "Flowmodule tools only. The agent is answered as soon as the tool's job starts and keeps working; the job's result reaches it in a later message. If the agent finishes its answer first, it stops without holding a worker until the job is done, then continues with the result."
+        background_after_secs:
+          type: integer
+          minimum: 1
+          description: "Flowmodule tools only, with background unset. The agent waits up to this many seconds for the tool's job and gets its result as usual; a job still running then continues as a background one, its result reaching the agent in a later message."
         value:
           $ref: '#/components/schemas/ToolValue'
       required:
@@ -1132,6 +1157,12 @@ components:
           description: Blacklist of tools to exclude from this MCP server
           items:
             type: string
+        input:
+          type: string
+          description: Name of the agent step input each run passes its own MCP resource in, so every caller uses their own credentials. resource_path then only names the tool and lists its tools in the editor.
+        provider:
+          type: string
+          description: Who serves the MCP server at resource_path (a known server's id such as github, else the first meaningful label of its host), recorded with input so the chat can offer each caller their own servers of the same provider. Never the URL, which can carry a secret.
       required:
         - tool_type
         - resource_path
@@ -1303,7 +1334,7 @@ components:
       type: object
       description: |
         AI decision step: one call to a decision model (TypeSafe's Jev, Cloudflare's
-        Jev-compatible Clef, or OpenAI's Decisions API) that answers typed questions about a
+        Jev-compatible Clef, or OpenAI's or Gemini's Decisions API) that answers typed questions about a
         state with calibrated probabilities, instead of generating text.
         Prefer it over an AI agent to classify, route, score or check something: it is fast,
         cheap and its answers are structured. Its result is { output: { <question name>: answer },
@@ -1317,7 +1348,8 @@ components:
           description: Input parameters for the decision mapped to their values
           properties:
             # A provider config whose kind is 'typesafe' (model 'jev-latest' unless pinned),
-            # 'cloudflare' (model 'clef' or 'clef-flash') or 'openai' (model 'gpt-6-luna').
+            # 'cloudflare' (model 'clef' or 'clef-flash'), 'openai' (model 'gpt-6-luna') or
+            # 'googleai' (model 'gemini-decision-2' or 'gemini-decision-1').
             provider:
               $ref: '#/components/schemas/ProviderTransform'
             state:
@@ -1401,6 +1433,28 @@ components:
               items:
                 type: string
                 format: uuid
+        continued_on_error:
+          type: array
+          description: On a root flow, the steps at any depth that failed and that the flow went past because of continue_on_error (at most 100).
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+              job:
+                type: string
+                format: uuid
+            required:
+              - id
+              - job
+        test_subflows:
+          type: object
+          description: In a flow test run, deployed subflow path -> the flow value with the test's step overrides applied, run in place of the deployed subflow.
+          # A FlowValue, left untyped: FlowStatus is inlined into every job schema, and the
+          # python client generator (which dereferences the whole spec) runs out of memory
+          # when each copy also carries a full FlowValue.
+          additionalProperties:
+            type: object
       required:
         - step
         - modules
@@ -1446,6 +1500,12 @@ components:
           type: array
           items:
             type: boolean
+        flow_jobs_labels:
+          type: array
+          description: For a for-loop step whose iteration_label is set, each iteration's label, aligned with flow_jobs. An entry is null when its label evaluated to nothing
+          items:
+            type: string
+            nullable: true
         flow_jobs_duration:
           type: object
           properties:
@@ -1486,6 +1546,15 @@ components:
                 type: integer
               approver:
                 type: string
+              approved_at:
+                type: string
+                format: date-time
+                description: absent for approvals recorded before it was kept
+              approved:
+                type: boolean
+                description: >
+                  false for a rejection the flow continued past; absent for approvals recorded
+                  before it was kept
             required:
               - resume_id
               - approver
@@ -1605,6 +1674,8 @@ components:
                   - type
         agent_actions_success:
           type: array
+          description: The outcome of each agent action, by position. null while a background tool call is still running.
           items:
             type: boolean
+            nullable: true
       required: [type]

@@ -19,10 +19,28 @@ use crate::{
     error::{to_anyhow, Error},
     runnable_ref::RunnableRef,
     scripts::ScriptHash,
-    utils::{http_get_from_hub, parse_hub_id, StripPath},
+    utils::http_get_from_hub,
     worker::{to_raw_value, Connection},
     DEFAULT_HUB_BASE_URL, HUB_BASE_URL, PRIVATE_HUB_MIN_VERSION,
 };
+
+/// The id of the single step a saved agent runs as when it runs on its own, as a one-step flow
+/// named after the agent (`<agent path>/__wm_agent_root`, or `<agent path>.chat/...` for a
+/// conversation turn).
+pub const AGENT_STEP_ID: &str = "__wm_agent_root";
+
+/// The ids an evaluation of a saved agent gives its agent step and each judge (`s_<scorer id>`),
+/// in a flow run under the agent's path with an `_eval` argument. Stored runs are read back by
+/// them, and API servers of different versions read each other's runs, so they never change.
+pub const EVAL_AGENT_STEP_ID: &str = "a";
+pub const EVAL_JUDGE_STEP_PREFIX: &str = "s_";
+pub const EVAL_RUN_ARG: &str = "_eval";
+
+/// The path of the saved agent a step links to, from the link as the step stores it.
+pub fn normalize_agent_ref(agent: &str) -> &str {
+    let agent = agent.strip_prefix("$res:").unwrap_or(agent);
+    agent.strip_prefix("res://").unwrap_or(agent)
+}
 
 #[derive(Deserialize)]
 pub struct HubFlow {
@@ -34,13 +52,13 @@ struct HubFlowResponse {
     flow: HubFlow,
 }
 
-pub async fn get_full_hub_flow_by_path(
-    path: StripPath,
+/// Performs no authorization and uses the instance's Hub credentials: the caller must already have
+/// decided this user may run or read this flow.
+pub async fn get_full_hub_flow_by_id(
+    flow_id: i32,
     http_client: &reqwest::Client,
     db: Option<&DB>,
 ) -> crate::error::Result<HubFlow> {
-    let path = path.to_path();
-    let flow_id = parse_hub_id(&path, "hub/flows/")?;
     let hub_base_url = (**HUB_BASE_URL.load()).clone();
     let hub_url = format!("{hub_base_url}/flows/{flow_id}/json");
 
@@ -51,7 +69,9 @@ pub async fn get_full_hub_flow_by_path(
     {
         Ok(response) => response,
         Err(_) if hub_base_url != DEFAULT_HUB_BASE_URL && flow_id < PRIVATE_HUB_MIN_VERSION => {
-            tracing::info!("Not found on private hub, fallback to default hub for hub flow {path}");
+            tracing::info!(
+                "Not found on private hub, fallback to default hub for hub flow {flow_id}"
+            );
             let fallback_url = format!("{DEFAULT_HUB_BASE_URL}/flows/{flow_id}/json");
             http_get_from_hub(http_client, &fallback_url, false, None, db)
                 .await?
@@ -64,7 +84,7 @@ pub async fn get_full_hub_flow_by_path(
     Ok(response
         .json::<HubFlowResponse>()
         .await
-        .context(format!("Decoding hub response for flow at path {path}"))?
+        .context(format!("Decoding hub response for flow {flow_id}"))?
         .flow)
 }
 
@@ -141,7 +161,7 @@ pub async fn resolve_module(
             let (lock, content) = if !with_code {
                 (Some("...".to_string()), "...".to_string())
             } else {
-                cache::flow::fetch_script(&Connection::Sql(db.clone()), id)
+                cache::flow::fetch_script(&Connection::Sql(db.clone()), workspace_id, id)
                     .await
                     .map(|data| (data.lock.clone(), data.code.clone()))?
             };
@@ -200,7 +220,7 @@ pub async fn resolve_modules(
 ) -> Result<(), Error> {
     // Replace the `modules_node` with the actual modules.
     if let Some(id) = modules_node {
-        *modules = cache::flow::fetch_flow(e, id)
+        *modules = cache::flow::fetch_flow(e, workspace_id, id)
             .await
             .map(|data| data.value().modules.clone())?;
     }
@@ -212,6 +232,18 @@ pub async fn resolve_modules(
             with_code,
         ))
         .await?;
+    }
+    Ok(())
+}
+
+/// Only the dependency job writes `flow_node` references, when it stores a deployed flow; the API
+/// expands them before a flow value leaves the server, so a value a request submits carries its
+/// steps' code inline and one with a reference is refused.
+pub fn check_no_flow_node_refs(value: &FlowValue) -> Result<(), Error> {
+    if crate::item_digest::flow_value_references_flow_nodes(value) {
+        return Err(Error::BadRequest(
+            "The flow references stored step code by id: send each step's code inline".to_string(),
+        ));
     }
     Ok(())
 }
@@ -237,12 +269,86 @@ pub fn check_flow_is_composition_only(value: &FlowValue) -> Result<ComposedFlowR
     Ok(refs)
 }
 
+/// Every runnable `value` names by path or by hash, at any depth: steps, subflows, loop and branch
+/// bodies, the preprocessor and failure modules, and AI agent tools. Unlike
+/// [`check_flow_is_composition_only`] it accepts any step, and collects only `runnables`,
+/// `hub_runnables` and `pinned_scripts`. A linked agent's tools are its resource's, checked when
+/// that is written.
+pub fn flow_named_runnables(value: &FlowValue) -> Result<ComposedFlowRefs, Error> {
+    let mut refs = ComposedFlowRefs::default();
+    for module in value
+        .modules
+        .iter()
+        .chain(value.preprocessor_module.as_deref())
+        .chain(value.failure_module.as_deref())
+    {
+        let value = module
+            .get_value()
+            .map_err(|e| Error::BadRequest(format!("Step {} could not be read: {e}", module.id)))?;
+        collect_named_runnables(&value, &mut refs)?;
+    }
+    refs.runnables.retain(|(_, path)| !path.is_empty());
+    Ok(refs)
+}
+
+fn collect_named_runnables(
+    value: &FlowModuleValue,
+    refs: &mut ComposedFlowRefs,
+) -> Result<(), Error> {
+    let modules = |modules: &[FlowModule], refs: &mut ComposedFlowRefs| -> Result<(), Error> {
+        for module in modules {
+            let value = module.get_value().map_err(|e| {
+                Error::BadRequest(format!("Step {} could not be read: {e}", module.id))
+            })?;
+            collect_named_runnables(&value, refs)?;
+        }
+        Ok(())
+    };
+    match value {
+        FlowModuleValue::Script { path, hash, .. } => {
+            push_runnable(refs, path, false)?;
+            if let Some(hash) = hash {
+                refs.pinned_scripts.push((path.clone(), *hash));
+            }
+        }
+        FlowModuleValue::Flow { path, .. } => push_runnable(refs, path, true)?,
+        FlowModuleValue::ForloopFlow { modules: m, .. }
+        | FlowModuleValue::WhileloopFlow { modules: m, .. } => modules(m, refs)?,
+        FlowModuleValue::BranchOne { branches, default, .. } => {
+            modules(default, refs)?;
+            for branch in branches {
+                modules(&branch.modules, refs)?;
+            }
+        }
+        FlowModuleValue::BranchAll { branches, .. } => {
+            for branch in branches {
+                modules(&branch.modules, refs)?;
+            }
+        }
+        FlowModuleValue::AIAgent { tools, .. } => {
+            for tool in tools {
+                if let ToolValue::FlowModule(value) = &tool.value {
+                    collect_named_runnables(value, refs)?;
+                }
+            }
+        }
+        FlowModuleValue::RawScript { .. }
+        | FlowModuleValue::FlowScript { .. }
+        | FlowModuleValue::Identity
+        | FlowModuleValue::AIDecision { .. } => {}
+    }
+    Ok(())
+}
+
 /// What [`check_flow_is_composition_only`] collects for the caller to authorize.
 #[derive(Default)]
 pub struct ComposedFlowRefs {
     pub tags: Vec<String>,
     /// Every workspace runnable a step references, as `(is_flow, path)`.
     pub runnables: Vec<(bool, String)>,
+    /// Every Hub script or flow a step references, for the caller to check it may name: a Hub
+    /// path has no workspace row the readability check of `runnables` could find.
+    pub hub_runnables: Vec<RunnableRef>,
     /// Version-pinned script steps, as `(path, hash)`.
     pub pinned_scripts: Vec<(String, ScriptHash)>,
     /// The `ai_agent` resources that agent steps link.
@@ -343,16 +449,15 @@ fn check_module_value_is_composition_only(
         }
         FlowModuleValue::Identity => {}
         FlowModuleValue::Script { path, hash, tag_override, .. } => {
-            check_composable_path(path, false, id)?;
             push_tag(tag_override);
-            refs.runnables.push((false, path.clone()));
+            push_runnable(refs, path, false)?;
             if let Some(hash) = hash {
                 refs.pinned_scripts.push((path.clone(), *hash));
             }
         }
-        FlowModuleValue::Flow { path, .. } => {
-            check_composable_path(path, true, id)?;
-            refs.runnables.push((true, path.clone()));
+        FlowModuleValue::Flow { path, tag_override, .. } => {
+            push_tag(tag_override);
+            push_runnable(refs, path, true)?;
         }
         FlowModuleValue::ForloopFlow { modules, modules_node, .. }
         | FlowModuleValue::WhileloopFlow { modules, modules_node, .. } => {
@@ -376,9 +481,7 @@ fn check_module_value_is_composition_only(
             // walk. That is safe only because an operator's every write of an agent passes this
             // same check (`validate_operator_agent`), as a developer's agent is code they wrote.
             if let Some(agent) = agent {
-                let path = agent
-                    .trim_start_matches("$res:")
-                    .trim_start_matches("res://");
+                let path = normalize_agent_ref(agent);
                 let bound_inputs = tool_inputs
                     .iter()
                     .map(|(tool, inputs)| (tool.clone(), inputs.keys().cloned().collect()))
@@ -425,23 +528,70 @@ fn refused(id: &str, what: &str) -> Error {
     ))
 }
 
-fn check_composable_path(path: &str, is_flow: bool, id: &str) -> Result<(), Error> {
-    if !path.is_empty()
-        && RunnableRef::from_path(path, is_flow)?
-            .path()
-            .starts_with("hub/")
-    {
-        return Err(Error::PermissionDenied(format!(
-            "Step {id}: hub runnables are not available to operators with builder rights. Deploy \
-             it to the workspace first."
-        )));
+/// The id of the first step, or agent tool, of `value` that names the script or flow at `path`.
+pub fn step_naming(value: &FlowValue, is_flow: bool, path: &str) -> Option<String> {
+    fn in_modules<'a>(
+        modules: impl IntoIterator<Item = &'a FlowModule>,
+        is_flow: bool,
+        path: &str,
+    ) -> Option<String> {
+        modules.into_iter().find_map(|m| {
+            let value = m.get_value().ok()?;
+            in_value(&value, &m.id, is_flow, path)
+        })
     }
+    fn in_value(value: &FlowModuleValue, id: &str, is_flow: bool, path: &str) -> Option<String> {
+        match value {
+            FlowModuleValue::Script { path: p, .. } if !is_flow && p == path => Some(id.into()),
+            FlowModuleValue::Flow { path: p, .. } if is_flow && p == path => Some(id.into()),
+            FlowModuleValue::ForloopFlow { modules, .. }
+            | FlowModuleValue::WhileloopFlow { modules, .. } => in_modules(modules, is_flow, path),
+            FlowModuleValue::BranchOne { branches, default, .. } => {
+                in_modules(default, is_flow, path).or_else(|| {
+                    branches
+                        .iter()
+                        .find_map(|b| in_modules(&b.modules, is_flow, path))
+                })
+            }
+            FlowModuleValue::BranchAll { branches, .. } => branches
+                .iter()
+                .find_map(|b| in_modules(&b.modules, is_flow, path)),
+            FlowModuleValue::AIAgent { tools, .. } => {
+                tools.iter().find_map(|tool| match &tool.value {
+                    ToolValue::FlowModule(v) => in_value(v, &tool.id, is_flow, path),
+                    _ => None,
+                })
+            }
+            _ => None,
+        }
+    }
+    in_modules(
+        value
+            .modules
+            .iter()
+            .chain(value.preprocessor_module.as_deref())
+            .chain(value.failure_module.as_deref()),
+        is_flow,
+        path,
+    )
+}
+
+fn push_runnable(refs: &mut ComposedFlowRefs, path: &str, is_flow: bool) -> Result<(), Error> {
+    if !path.is_empty() {
+        let runnable = RunnableRef::from_path(path, is_flow)?;
+        if runnable.path().starts_with("hub/") {
+            refs.hub_runnables.push(runnable);
+            return Ok(());
+        }
+    }
+    refs.runnables.push((is_flow, path.to_string()));
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::parse_hub_id;
 
     #[test]
     fn extract_hub_flow_id_accepts_id_only_paths() {
@@ -539,6 +689,33 @@ mod tests {
     }
 
     #[test]
+    fn stored_step_references_are_refused_at_any_depth() {
+        let step = |value: serde_json::Value| {
+            check_no_flow_node_refs(&flow(
+                serde_json::json!({"modules": [{"id": "a", "value": value}]}),
+            ))
+        };
+        let inline = serde_json::json!({"type": "rawscript", "content": "x", "language": "bun",
+            "input_transforms": {}});
+        let stored = serde_json::json!({"type": "flowscript", "id": 1, "language": "bun",
+            "input_transforms": {}});
+        let iterator = serde_json::json!({"type": "javascript", "expr": "[1]"});
+        assert!(step(inline).is_ok());
+        for value in [
+            stored.clone(),
+            serde_json::json!({"type": "forloopflow", "iterator": iterator, "skip_failures": false,
+                "modules": [], "modules_node": 1}),
+            serde_json::json!({"type": "forloopflow", "iterator": iterator, "skip_failures": false,
+                "modules": [{"id": "b", "value": stored}]}),
+            serde_json::json!({"type": "aiagent", "input_transforms": {}, "tools": [{"id": "t",
+                "value": {"tool_type": "flowmodule", "type": "flowscript", "id": 1,
+                    "language": "bun", "input_transforms": {}}}]}),
+        ] {
+            assert!(step(value).is_err());
+        }
+    }
+
+    #[test]
     fn bound_agent_inputs_must_be_left_to_the_model() {
         // Two tools share the id: the overlay binds both, so the second's `query` counts.
         let tools: Vec<AgentTool> = serde_json::from_value(serde_json::json!([
@@ -592,22 +769,22 @@ mod tests {
     }
 
     #[test]
-    fn composition_check_rejects_hub_runnables() {
+    fn composition_check_collects_hub_runnables() {
         for (kind, path) in [
             ("script", "hub/1234/thing"),
             ("script", "/hub/1234/thing"),
             ("flow", "hub/flows/1234/thing"),
             ("flow", "/hub/flows/1234/thing"),
-            // Parses as a workspace flow path, so only the Hub check refuses it.
+            // Parses as a workspace flow path, so only the path prefix marks it as Hub.
             ("flow", "hub/1234/thing"),
         ] {
             let value = serde_json::json!({"modules": [{"id": "a",
                 "value": {"type": kind, "path": path}}]});
-            assert!(
-                matches!(
-                    check_flow_is_composition_only(&flow(value)),
-                    Err(Error::PermissionDenied(_))
-                ),
+            let refs = check_flow_is_composition_only(&flow(value)).unwrap();
+            assert!(refs.runnables.is_empty(), "{kind} {path}");
+            assert_eq!(
+                refs.hub_runnables,
+                vec![RunnableRef::from_path(path, kind == "flow").unwrap()],
                 "{kind} {path}"
             );
         }

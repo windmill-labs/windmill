@@ -16,6 +16,7 @@ export { sendUserToast }
 import type { AnyMeltElement } from '@melt-ui/svelte'
 import type { TriggerKind } from './components/triggers'
 import { stateSnapshot } from './svelte5Utils.svelte'
+import { apiPath } from './apiPathParams'
 
 export namespace OpenApi {
 	export enum OpenApiVersion {
@@ -250,6 +251,29 @@ export function msToReadableTime(ms: number | undefined, maximumFractionDigits?:
 	} else {
 		return `${msToSec(ms, maximumFractionDigits)}s`
 	}
+}
+
+/** A duration in its two largest units (`12.3s`, `4m 5s`, `3h 12m`, `2d 3h`), short enough for a
+ * label beside a bar; use msToReadableTime where the exact value is wanted. */
+export function msToCompactDuration(
+	ms: number | undefined,
+	maximumFractionDigits?: number
+): string {
+	if (ms === undefined) return '?'
+	if (ms < 60_000) return `${msToSec(ms, maximumFractionDigits)}s`
+
+	const seconds = Math.floor(ms / 1000)
+	const minutes = Math.floor(seconds / 60)
+	const hours = Math.floor(minutes / 60)
+	const days = Math.floor(hours / 24)
+
+	const [major, minor] =
+		days > 0
+			? [`${days}d`, hours % 24 ? `${hours % 24}h` : '']
+			: hours > 0
+				? [`${hours}h`, minutes % 60 ? `${minutes % 60}m` : '']
+				: [`${minutes}m`, seconds % 60 ? `${seconds % 60}s` : '']
+	return minor ? `${major} ${minor}` : major
 }
 
 export function msToReadableTimeShort(
@@ -582,7 +606,9 @@ export function groupBy<K, V>(
 }
 
 export function removeMarkdown(text: string): string {
-	return text.replace(/[[\*|\-|#\_]/g, '')
+	// `_` and `-` only where they are markup, not inside a word: `ai_instruction` and
+	// `read-only` in a description must stay as written.
+	return text.replace(/[[*|#]|(?<![\p{L}\p{N}])[-_]+|[-_]+(?![\p{L}\p{N}])/gu, '')
 }
 export function truncate(s: string, n: number, suffix: string = '...'): string {
 	if (!s) {
@@ -739,6 +765,8 @@ export function setInputCat(
 
 export function formatCron(inp: string): string {
 	// Allow for cron expressions inputted by the user to omit month and year
+	// A shortcut such as @daily is a whole expression in both cron versions.
+	if (inp.trim().startsWith('@')) return inp
 	let splitted = inp.split(' ')
 	splitted = splitted.filter(String) //remove empty string elements
 	if (6 - splitted.length > 0) {
@@ -752,18 +780,31 @@ export function scriptLangArrayToCommaList(languages: ScriptLang[]): string {
 	return languages.join(',')
 }
 
-export function cronV1toV2(inp: string): string {
-	let splitted = inp.split(' ')
-	splitted = splitted.filter(String)
-	// subtract 1 from day of week (last element of array if element is a number >= 1 )
-	let dowStr = splitted[splitted.length - 1]
-	if (dowStr && !isNaN(parseInt(dowStr))) {
-		let dow = parseInt(dowStr)
-		if (dow > 0) {
-			splitted[splitted.length - 1] = (dow - 1).toString()
-		}
-	}
-	return splitted.concat(Array(6 - splitted.length).fill('*')).join(' ')
+/** Returns undefined when this conversion cannot keep the same days. */
+export function cronV1toV2(inp: string): string | undefined {
+	if (inp.trim().startsWith('@')) return inp
+	// v1 also takes full and partial names (Monday, Tues, January), v2 only three letters.
+	const fields = inp
+		.replace(/[a-z]{4,}/gi, (name) => name.slice(0, 3))
+		.split(' ')
+		.filter(String)
+	while (fields.length < 6) fields.push('*')
+	// v1 takes an optional year field, which v2 rejects.
+	if (fields.length > 7 || (fields.length === 7 && fields.pop() !== '*')) return undefined
+	const unrestricted = (f: string) => f === '*' || f === '?'
+	// v1 fires on days matching both day-of-month and day-of-week, v2 on days matching either.
+	if (!unrestricted(fields[3]) && !unrestricted(fields[5])) return undefined
+	// v1 numbers weekdays from Sunday=1, v2 from Sunday=0. Only the part before a step is a day.
+	// A step from a lone start runs to v1's Saturday=7, which v2 would read as Sunday: bound it.
+	// Names become v1 numbers first: v2 reads Sun closing a range as 7, so Sun-Sun is every day.
+	const days = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat']
+	fields[5] = fields[5].replace(/[a-z]+/gi, (d) => String(days.indexOf(d.toLowerCase()) + 1))
+	fields[5] = fields[5].replace(/[^,]+/g, (part) =>
+		part
+			.replace(/^(\d+)\//, '$1-7/')
+			.replace(/^[^/]*/, (range) => range.replace(/\d+/g, (n) => String(Number(n) - 1)))
+	)
+	return fields.join(' ')
 }
 
 export function classNames(...classes: Array<string | undefined>): string {
@@ -803,8 +844,7 @@ export async function copyToClipboard(value?: string, sendToast = true): Promise
 		textArea.select()
 
 		try {
-			document.execCommand('copy')
-			success = true
+			success = document.execCommand('copy')
 		} catch (error) {
 			// ignore (success = false)
 		} finally {
@@ -1162,14 +1202,16 @@ export function isObviousOwner(path: string, user?: UserExt): boolean {
 	if (user.is_admin || user.is_super_admin) {
 		return true
 	}
-	let userOwner = `u/${user.username}`
+	// The trailing slash keeps folder `fin` from matching `f/finance/...`, and user
+	// `dev` from matching `u/devops/...`.
+	let userOwner = `u/${user.username}/`
 	if (path.startsWith(userOwner)) {
 		return true
 	}
-	if (user.pgroups.findIndex((x) => path.startsWith(x)) != -1) {
+	if (user.pgroups.findIndex((x) => path.startsWith(x + '/')) != -1) {
 		return true
 	}
-	if (user.folders.findIndex((x) => path.startsWith('f/' + x)) != -1) {
+	if (user.folders.findIndex((x) => path.startsWith('f/' + x + '/')) != -1) {
 		return true
 	}
 	return false
@@ -1449,7 +1491,9 @@ const CLEANED_VALUE_KEYS = new Set([
 	'workspace_id',
 	'parent_hashes',
 	'lock_error_logs',
-	'starred'
+	'starred',
+	'version_id',
+	'archived'
 ])
 
 export function cleanValueProperties(obj: Value) {
@@ -1676,7 +1720,11 @@ export type Item = {
 	 * Rows of a `DropdownSubmenuItem` only. */
 	keepOpen?: boolean
 	submenuItems?: Item[]
+	/** Classes for the chevron of a row that opens `submenuItems`, e.g. to color it like `extra`. */
+	chevronClass?: string
 	shortcut?: string
+	/** A short value shown at the right of the row, e.g. a setting's current value. */
+	detail?: string
 	// Renders a trailing check on the right of the label to mark the
 	// currently-selected item (for dropdowns used as a single-choice picker).
 	selected?: boolean
@@ -1911,6 +1959,22 @@ export function parseS3Object(s3Object: S3Object): { s3: string; storage?: strin
 	if (typeof s3Object === 'object') return s3Object
 	const match = s3Object.match(/^s3:\/\/([^/]*)\/(.*)$/)
 	return { storage: match?.[1] || undefined, s3: match?.[2] ?? '' }
+}
+
+/** Whether an S3 file renders as an image: the extensions `load_image_preview` serves with an
+ * image type, in any case. */
+export function isS3ImageKey(key: string): boolean {
+	return /\.(png|jpe?g|gif|webp)$/i.test(key)
+}
+
+/** The workspace's preview URL for an S3 image a job returned. */
+export function s3ImagePreviewUrl(
+	workspace: string,
+	s3object: { s3: string; storage?: string }
+): string {
+	let url = apiPath`/api/w/${workspace}/job_helpers/load_image_preview?file_key=${encodeURIComponent(s3object.s3)}`
+	if (s3object.storage) url += `&storage=${encodeURIComponent(s3object.storage)}`
+	return url
 }
 
 export function formatS3Object(s3Object: S3Object): S3Uri {

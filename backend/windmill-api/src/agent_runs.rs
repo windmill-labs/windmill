@@ -21,20 +21,20 @@ use windmill_common::{
     jobs::JobPayload,
     users::username_to_permissioned_as,
     utils::{not_found_if_none, StripPath},
-    variables::untrusted_arg_interpolates,
 };
-use windmill_queue::{push, PushArgs, PushIsolationLevel};
+use windmill_queue::{push, PushArgs, PushArgsOwned, PushIsolationLevel};
 
 use crate::ai_evals::run::config_to_draft;
 use crate::ai_evals::subject::AgentDraft;
 use crate::db::{ApiAuthed, DB};
 use crate::jobs::{
-    handle_chat_conversation_messages, run_end_user_email, set_flow_memory_id, RunJobQuery,
+    handle_chat_conversation_messages, run_end_user_email, set_flow_memory_id,
+    take_over_memory_turn, RunJobQuery,
 };
 
 /// The id the agent's step carries in the run, as the editor's chat names it. A token scoped to
 /// `jobs:run:agents:<path>` reads its runs back by it (`require_job_within_read_scope`).
-pub(crate) const AGENT_NODE_ID: &str = "__wm_agent_root";
+pub(crate) const AGENT_NODE_ID: &str = windmill_common::flows::AGENT_STEP_ID;
 
 /// A turn of the agent's chat when `memory_id` names a conversation, a single run otherwise.
 /// Returns the job id.
@@ -69,9 +69,10 @@ pub(crate) async fn run_agent_as(
 
     // Read through the caller's own permissions: reading the agent is what allows running it.
     let chat = run_query.memory_id.is_some();
-    let AgentTurn { flow_value, run_path, agent_obo } =
+    let AgentTurn { flow_value, run_path, agent_obo, .. } =
         agent_turn(authed, user_db, w_id, path, chat).await?;
 
+    take_over_memory_turn(db, authed, w_id, &run_path, run_query).await?;
     let on_behalf_of =
         windmill_common::on_behalf_of_from_permissioned_as(agent_obo.as_deref(), w_id, db).await?;
     // As `run_flow` picks the identity of a deployed flow: the agent's own when it has one, the
@@ -92,15 +93,24 @@ pub(crate) async fn run_agent_as(
             PushIsolationLevel::Isolated(user_db.clone(), authed.clone().into()),
         )
     };
-    if let Some(obo) = on_behalf_of.as_ref() {
-        // The worker would interpolate such an input with the job's token, which is the
-        // identity's.
-        if args.values().any(|v| untrusted_arg_interpolates(v.get())) {
-            return Err(Error::BadRequest(format!(
-                "Agent {path} runs on behalf of {}, so its inputs cannot reference variables or resources",
-                obo.permissioned_as
-            )));
-        }
+    // As a flow run resolves them: a reference the caller can read, such as the MCP resource an
+    // agent takes from each caller, is resolved as the caller and passed encrypted.
+    let mut run_query = run_query.clone();
+    let args = crate::jobs::caller_run_args(
+        db,
+        user_db,
+        authed,
+        w_id,
+        on_behalf_of.as_ref(),
+        None,
+        &mut run_query,
+        PushArgsOwned { args: args.clone(), extra: None },
+    )
+    .await?
+    .args;
+    let run_query = &run_query;
+    let args = &args;
+    if on_behalf_of.is_some() {
         #[cfg(all(feature = "parquet", feature = "private"))]
         check_attachments_readable(db, authed, w_id, args).await?;
     }
@@ -126,7 +136,8 @@ pub(crate) async fn run_agent_as(
         None,
         None,
         None,
-        None,
+        // The id the resolved references were encrypted for.
+        run_query.job_id,
         false,
         false,
         None,
@@ -144,9 +155,6 @@ pub(crate) async fn run_agent_as(
     )
     .await?;
 
-    if let Some(memory_id) = run_query.memory_key(w_id, &run_path) {
-        set_flow_memory_id(&mut tx, uuid, memory_id).await?;
-    }
     if chat {
         // The caller's conversation, whoever the agent runs as, and a real one: this is the
         // agent as deployed, not a draft under test.
@@ -163,6 +171,9 @@ pub(crate) async fn run_agent_as(
         )
         .await?;
     }
+    if let Some(memory_id) = run_query.memory_key(w_id, &run_path) {
+        set_flow_memory_id(&mut tx, w_id, uuid, memory_id).await?;
+    }
     tx.commit().await?;
 
     Ok(uuid)
@@ -177,6 +188,8 @@ pub(crate) struct AgentTurn {
     /// The identity the agent runs as when it opts in (`run_on_behalf_of`). A caller that runs it
     /// as some other identity, such as an app's, ignores it.
     pub agent_obo: Option<String>,
+    /// `apps::agent_pin` of the configuration the turn was built from.
+    pub value_digest: i64,
 }
 
 /// Reads the agent through `authed`'s own permissions and builds the flow of one of its turns.
@@ -203,6 +216,7 @@ pub(crate) async fn agent_turn(
             "Agent {path} has no configuration"
         )));
     };
+    let value_digest = crate::apps::agent_pin(&value);
     let obj = value.as_object_mut();
     let (agent_obo, run_obo) = obj
         .map(|o| {
@@ -227,7 +241,7 @@ pub(crate) async fn agent_turn(
         chat,
         &["memory_id", "previous_messages"],
     )?;
-    Ok(AgentTurn { flow_value, run_path, agent_obo })
+    Ok(AgentTurn { flow_value, run_path, agent_obo, value_digest })
 }
 
 /// The step fetches the message's files with its job's token, so a run as the agent's identity
@@ -321,6 +335,20 @@ pub(crate) fn agent_step_flow(
             serde_json::json!({ "type": "javascript", "expr": format!("flow_input.{}", key) }),
         );
     }
+    // The MCP servers each caller passes their own of are run inputs too.
+    for input in config
+        .tools
+        .iter()
+        .filter(|t| t.pointer("/value/tool_type").and_then(|v| v.as_str()) == Some("mcp"))
+        .filter_map(|t| t.pointer("/value/input")?.as_str())
+    {
+        // Bracket access, so a name set through the API that is no identifier still resolves.
+        let expr = format!("flow_input[{}]", serde_json::Value::from(input));
+        input_transforms.insert(
+            input.to_string(),
+            serde_json::json!({ "type": "javascript", "expr": expr }),
+        );
+    }
     let mut flow = serde_json::json!({
         "modules": [{
             "id": id,
@@ -334,7 +362,9 @@ pub(crate) fn agent_step_flow(
     if chat {
         flow["chat_input_enabled"] = serde_json::json!(true);
     }
-    Ok(serde_json::from_value(flow)?)
+    let flow = serde_json::from_value(flow)?;
+    windmill_common::flows::check_no_flow_node_refs(&flow)?;
+    Ok(flow)
 }
 
 #[cfg(test)]
@@ -354,7 +384,11 @@ mod tests {
             ]
         }))
         .unwrap();
-        let keys: Vec<_> = run_attachments(&args).unwrap().into_iter().map(|f| f.s3).collect();
+        let keys: Vec<_> = run_attachments(&args)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.s3)
+            .collect();
         assert_eq!(keys, ["u/a/attached.png", "u/b/quoted.png"]);
     }
 }

@@ -10,7 +10,8 @@
 	import Button from '$lib/components/common/button/Button.svelte'
 	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
 	import Dropdown from '$lib/components/DropdownV2.svelte'
-	import { Eye, Pen, RefreshCw, Trash } from 'lucide-svelte'
+	import { Eye, List, Pen, RefreshCw, Trash } from 'lucide-svelte'
+	import { MediaQuery } from 'svelte/reactivity'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
 	import { isNewTabClick } from '$lib/navigation'
 	import Alert from '$lib/components/common/alert/Alert.svelte'
@@ -37,6 +38,13 @@
 	let { service, triggers = [], loading = false, onEdit, onRecreate, onUpdate }: Props = $props()
 
 	const serviceConfig = $derived(getServiceConfig(service))
+	// The row's buttons show from md up; their menu entries are there for narrower screens.
+	const wide = new MediaQuery('min-width: 768px')
+	// A native trigger's runs record its external id as their trigger. The runnable's path is
+	// what lets the runs query use an index: `trigger` has none. The cost: runs made before the
+	// trigger was pointed at its current script or flow are not listed.
+	const runsHref = (externalId: string, runnablePath: string) =>
+		`/runs?trigger_path=${encodeURIComponent(externalId)}&job_trigger_kind=${service}&path=${encodeURIComponent(runnablePath)}`
 	let deleteConfirmationOpen = $state(false)
 	let triggerToDelete = $state<ExtendedNativeTrigger | null>(null)
 	let isDeleting = $state(false)
@@ -115,7 +123,7 @@
 				<div
 					class="hover:bg-surface-hover w-full items-center px-4 py-2 gap-4 first-of-type:!border-t-0 first-of-type:rounded-t-md last-of-type:rounded-b-md flex flex-col"
 				>
-					<div class="w-full flex gap-5 items-center">
+					<div class="w-full flex gap-3 md:gap-5 items-center">
 						<RowIcon kind={isFlow ? 'flow' : 'script'} />
 
 						<a
@@ -124,7 +132,7 @@
 								if (isNewTabClick(e)) return
 								onEdit?.(trigger)
 							}}
-							class="min-w-0 grow hover:underline decoration-gray-400"
+							class="min-w-0 md:min-w-[8rem] grow hover:underline decoration-gray-400"
 						>
 							<div class="text-emphasis flex-wrap text-left text-xs font-semibold mb-1 truncate">
 								{#if trigger.marked}
@@ -165,7 +173,7 @@
 							</div>
 						</a>
 
-						<div class="flex gap-2 items-center justify-end">
+						<div class="flex gap-2 items-center justify-end shrink-0">
 							<TriggerModeToggle
 								canWrite={canEdit}
 								title={$triggerLock}
@@ -175,10 +183,20 @@
 								hideDropdown
 							/>
 							<Button
+								href={runsHref(trigger.external_id, trigger.script_path)}
+								unifiedSize="md"
+								startIcon={{ icon: List }}
+								variant="subtle"
+								wrapperClasses="max-md:hidden"
+							>
+								Runs
+							</Button>
+							<Button
 								on:click={() => onEdit?.(trigger)}
 								unifiedSize="md"
 								startIcon={{ icon: canEdit ? Pen : Eye }}
 								variant="subtle"
+								wrapperClasses="max-md:hidden"
 							>
 								{canEdit ? 'Edit' : 'View'}
 							</Button>
@@ -189,6 +207,18 @@
 										displayName: `View ${isFlow ? 'Flow' : 'Script'}`,
 										icon: Eye,
 										href
+									},
+									{
+										displayName: canEdit ? 'Edit' : 'View',
+										icon: canEdit ? Pen : Eye,
+										hide: wide.current,
+										action: () => onEdit?.(trigger)
+									},
+									{
+										displayName: 'View runs',
+										icon: List,
+										hide: wide.current,
+										href: runsHref(trigger.external_id, trigger.script_path)
 									},
 									{
 										displayName: 'Delete',

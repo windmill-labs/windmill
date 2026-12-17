@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { overlayHostActive } from '$lib/components/common/overlayHost.svelte'
+	const hostActive = overlayHostActive()
 	import type { FlowEditorContext } from '../types'
 	import { refreshStateStore } from '$lib/svelte5Utils.svelte'
 	import type { OpenInSessionSource } from '$lib/components/sessions/OpenInSessionButton.svelte'
@@ -14,6 +16,7 @@
 	import { nextMock } from '../flowMock'
 
 	import { dfs } from '../dfs'
+	import { getAllModules, getModuleExprSlots } from '../flowExplorer'
 	import { nextId, copyId } from '../flowModuleNextId'
 	import { push } from '$lib/history.svelte'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
@@ -51,6 +54,7 @@
 		moduleToStructureNode
 	} from '$lib/components/graph/flowStructure'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { getAiChatManager } from '$lib/components/copilot/chat/aiChatManagerContext'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -110,6 +114,14 @@
 		flowHasChanged
 	}: Props = $props()
 
+	const aiChat = getAiChatManager()
+	// The session workspace's config in a session pane, so new loops match the IteratorGen shown.
+	const aiOff = $derived(disableAi || !aiChat.aiInfo?.enabled)
+	// A step's description goes to the session's chat or to a new session: with neither, it
+	// would be dropped.
+	const inSession = !!getContext('aiChatManager')
+	const stepGenOff = $derived(disableAi || (!inSession && !sessionOpen))
+
 	const { customUi, selectionManager, history, flowStateStore, flowStore, pathStore, opWorkspace } =
 		getContext<FlowEditorContext>('FlowEditorContext')
 
@@ -129,7 +141,7 @@
 		if (!moveManager.movingModuleId) return
 
 		function onKeyDown(e: KeyboardEvent) {
-			if (e.key === 'Escape') {
+			if (hostActive() && e.key === 'Escape') {
 				moveManager.clearMoving()
 			}
 		}
@@ -155,7 +167,7 @@
 			inlineScript,
 			agentPath,
 			opWs,
-			disableAi
+			aiOff
 		)
 	}
 
@@ -172,14 +184,7 @@
 		const agentMod = findModuleInFlow(flowStore.val.value, agentId)
 		const agentValue = agentMod?.value as { tools?: AgentTool[] } | undefined
 		if (agentValue) {
-			const id = await insertAgentTool(
-				flowStore,
-				flowStateStore,
-				agentValue,
-				detail,
-				opWs,
-				disableAi
-			)
+			const id = await insertAgentTool(flowStore, flowStateStore, agentValue, detail, opWs, aiOff)
 			// Reveal the new tool's config right away — in modal (unanchored) panel mode its editor
 			// is otherwise hidden behind the graph.
 			if (id) selectionManager.selectId(id, { openPanel: true })
@@ -209,7 +214,7 @@
 			inlineScript,
 			toolKind,
 			opWs,
-			disableAi
+			aiOff
 		)
 	}
 
@@ -261,13 +266,8 @@
 
 	let graph: FlowGraphV2 | undefined = $state(undefined)
 	let noteMode = $state(false)
-	let diffManager = $derived(getDiffManager())
 	export function isNodeVisible(nodeId: string): boolean {
 		return graph?.isNodeVisible(nodeId) ?? false
-	}
-
-	export function getDiffManager() {
-		return graph?.getDiffManager()
 	}
 
 	export function enableNotes(): void {
@@ -494,7 +494,7 @@
 	>
 		<FlowStickyNode
 			compact={compactTopbar}
-			{disableAi}
+			disableAi={stepGenOff}
 			{showFlowAiButton}
 			{disableSettings}
 			{disableStaticInputs}
@@ -503,7 +503,6 @@
 			{sessionOpen}
 			{noteMode}
 			{toggleNoteMode}
-			{diffManager}
 		/>
 	</div>
 
@@ -515,7 +514,7 @@
 			triggerNode={customUi?.triggers != false}
 			path={$pathStore}
 			{newFlow}
-			{disableAi}
+			disableAi={stepGenOff}
 			insertable
 			scroll
 			{minHeight}
@@ -530,7 +529,6 @@
 			groups={flowStore.val.value.groups}
 			preprocessorModule={flowStore.val.value?.preprocessor_module}
 			failureModule={flowStore.val.value?.failure_module}
-			currentInputSchema={flowStore.val.schema}
 			{selectionManager}
 			workspace={opWs}
 			editMode
@@ -760,35 +758,17 @@
 			onChangeId={(detail) => {
 				let { id, newId, deps } = detail
 
-				dfs(flowStore.val.value.modules, (mod) => {
-					if (deps[mod.id]) {
-						deps[mod.id].forEach((dep) => {
-							if (
-								mod.value.type == 'rawscript' ||
-								mod.value.type == 'script' ||
-								mod.value.type == 'flow' ||
-								mod.value.type == 'aidecision'
-							) {
-								mod.value.input_transforms = Object.fromEntries(
-									Object.entries(mod.value.input_transforms).map(([k, v]) => {
-										if (v.type == 'javascript') {
-											return [k, { ...v, expr: replaceId(v.expr, id, newId) }]
-										} else {
-											return [k, v]
-										}
-									})
-								)
-							} else if (mod?.value?.type === 'forloopflow') {
-								if (mod.value.iterator.type === 'javascript') {
-									mod.value.iterator.expr = replaceId(mod.value.iterator.expr, id, newId)
-								}
-							} else if (mod?.value?.type === 'branchone') {
-								mod.value.branches.forEach((branch) => {
-									branch.expr = replaceId(branch.expr, id, newId)
-								})
-							}
-						})
+				for (const mod of getAllModules(
+					flowStore.val.value.modules,
+					flowStore.val.value.failure_module
+				)) {
+					if (!deps[mod.id]) continue
+					for (const slot of getModuleExprSlots(mod)) {
+						const expr = replaceId(slot.expr, id, newId)
+						if (expr !== slot.expr) slot.set(expr)
 					}
+				}
+				dfs(flowStore.val.value.modules, (mod) => {
 					if (mod.id == id) {
 						mod.id = newId
 					}

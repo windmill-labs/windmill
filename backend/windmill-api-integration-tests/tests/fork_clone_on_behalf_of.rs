@@ -467,3 +467,47 @@ async fn test_fork_repoints_unresolvable_identities(db: Pool<Postgres>) -> anyho
 
     Ok(())
 }
+
+/// Labels are compared on the compare page, so a fork that drops them shows every labelled item
+/// as changed.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_fork_copies_labels(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let base_url = format!("http://localhost:{}/api", server.addr.port());
+
+    for q in [
+        "INSERT INTO resource (workspace_id, path, value, resource_type, labels, created_by)
+         VALUES ('test-workspace', 'u/test-user/lr', '{}', 'generic', '{a,b}', 'test-user')",
+        "INSERT INTO variable (workspace_id, path, value, is_secret, description, labels)
+         VALUES ('test-workspace', 'u/test-user/lv', 'x', false, '', '{a,b}')",
+    ] {
+        sqlx::query(q).execute(&db).await?;
+    }
+
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "{base_url}/w/test-workspace/workspaces/create_fork"
+        ))
+        .header("Authorization", "Bearer SECRET_TOKEN")
+        .json(&json!({ "id": "wm-fork-labels", "name": "Fork" }))
+        .send()
+        .await?;
+    assert!(
+        resp.status().is_success(),
+        "creating the fork: {}",
+        resp.text().await?
+    );
+
+    let labels: Vec<Option<Vec<String>>> = sqlx::query_scalar(
+        "SELECT labels FROM resource WHERE workspace_id = 'wm-fork-labels' AND path = 'u/test-user/lr'
+         UNION ALL
+         SELECT labels FROM variable WHERE workspace_id = 'wm-fork-labels' AND path = 'u/test-user/lv'",
+    )
+    .fetch_all(&db)
+    .await?;
+    let ab = Some(vec!["a".to_string(), "b".to_string()]);
+    assert_eq!(labels, [ab.clone(), ab]);
+
+    Ok(())
+}

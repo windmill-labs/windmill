@@ -5,6 +5,7 @@ import { emptySchema } from '$lib/utils'
 import type { FlowModule, InputTransform } from '$lib/gen'
 import { AGENT_LINKED_STEP_KEYS } from './agentResourceUtils'
 import { AGENT_UNSEEDED_KEYS } from './agentFormFields'
+import { mcpPassedInputs, withMcpInputs } from './mcpPassedInputs'
 
 /** Display names for the memory field's options, so anything else naming the setting an author
  *  picked cannot drift from the button they see. */
@@ -213,7 +214,7 @@ export const AI_AGENT_SCHEMA: Schema = {
 }
 
 /** The inputs of an AI decision step: one call to a decision model (TypeSafe's Jev, Cloudflare's
- *  Clef, or OpenAI's Decisions API). */
+ *  Clef, or OpenAI's or Gemini's Decisions API). */
 export const AI_DECISION_SCHEMA: Schema = {
 	$schema: 'https://json-schema.org/draft/2020-12/schema',
 	properties: {
@@ -221,7 +222,7 @@ export const AI_DECISION_SCHEMA: Schema = {
 			type: 'object',
 			format: 'ai-decision-provider',
 			description:
-				'The decision model to ask: TypeSafe (Jev), Cloudflare (Clef) or OpenAI (Decisions API).'
+				'The decision model to ask: TypeSafe (Jev), Cloudflare (Clef), OpenAI or Google AI (Decisions API).'
 		},
 		// Untyped, so the static editor takes any JSON: TypeSafe reads a string, an object or an
 		// array of strings.
@@ -393,21 +394,31 @@ export async function loadSchemaFromModule(
 		// A linked step's brain lives in the resource, so only the inputs it holds itself are kept:
 		// filling the brain keys back in would re-add the very fields linking strips, and they would
 		// be persisted on the next save.
-		const keys = mod.agent ? AGENT_LINKED_STEP_KEYS : Object.keys(AI_AGENT_SCHEMA.properties ?? {})
+		const brainKeys = Object.keys(AI_AGENT_SCHEMA.properties ?? {})
+		// The inputs MCP tools take their server from are the step's too. A linked step's tools are
+		// the agent's and not known here, so any key that is no agent field is taken to be one.
+		const mcpInputs = mod.agent
+			? Object.keys(input_transforms).filter(
+					(k) => !brainKeys.includes(k) && !AGENT_LINKED_STEP_KEYS.includes(k)
+				)
+			: mcpPassedInputs(mod.tools)
+		const keys = [...(mod.agent ? AGENT_LINKED_STEP_KEYS : brainKeys), ...mcpInputs]
 		return {
 			input_transforms: keys.reduce((accu, key) => {
 				const transform =
 					input_transforms[key] ??
 					// A present history input or override is the step's choice at runtime, so it gets no
 					// placeholder.
-					(AGENT_UNSEEDED_KEYS.includes(key) ? undefined : { type: 'static', value: undefined })
+					(AGENT_UNSEEDED_KEYS.includes(key) || mcpInputs.includes(key)
+						? undefined
+						: { type: 'static', value: undefined })
 				if (transform) accu[key] = transform
 				return accu
 			}, {}),
 			// A copy per step, never the shared constant: the form writes back into the property it
 			// renders (`InputTransformForm` binds `schema.properties[argName]`), and the tool names
 			// one step offers would otherwise become every step's.
-			schema: structuredClone(AI_AGENT_SCHEMA)
+			schema: withMcpInputs(structuredClone(AI_AGENT_SCHEMA), mcpInputs)
 		}
 	} else if (mod.type === 'aidecision') {
 		const input_transforms = mod.input_transforms ?? {}

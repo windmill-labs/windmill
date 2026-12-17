@@ -4,9 +4,12 @@ import { z } from 'zod'
 import { instanceBannerFormError } from './instanceBanner'
 import { ACCENT_COLOR_SETTING, parseAccentColor } from '$lib/accentColor'
 import { parseMaxTokenExpirationDays } from '$lib/tokenExpiration'
+import { parseCount } from '$lib/parseCount'
 import { writable } from 'svelte/store'
 import { OidcService } from '$lib/gen'
 import { workspaceRolesErrors } from '$lib/workspaceRoles'
+import { clientIpHeaderError, trustedProxiesErrors } from '$lib/clientIpTrust'
+import { deepEqual } from 'fast-equals'
 
 /**
  * Bumped after instance settings are successfully saved. Settings whose display
@@ -75,6 +78,7 @@ export interface Setting {
 		| 'instance_pg'
 		| 'github_enterprise_app'
 		| 'webhook_base_url'
+		| 'email_domain'
 		| 'api_base_url'
 		| 'ws_connectivity'
 		| 'retention_overrides'
@@ -82,7 +86,10 @@ export interface Setting {
 		| 'accent_color'
 		| 'agent_workload_identity_issuers'
 		| 'mcp_external_idp'
+		| 'instance_ip_allowlist'
 		| 'workspace_roles'
+		/** Drawn by the Client IP page itself, beside what the server reports it trusts. */
+		| 'client_ip'
 	storage: SettingStorage
 	advancedToggle?: {
 		label: string
@@ -113,6 +120,9 @@ export interface Setting {
 }
 
 export type SettingStorage = 'setting'
+
+// Mirrors `RAW_APP_VERSIONS_TO_KEEP_BOUND` in windmill-common.
+const RAW_APP_VERSIONS_TO_KEEP_BOUND = 1_000_000
 
 const positiveNumber = z.number().positive('Must be a positive number')
 const nonNegativeNumber = z.number().nonnegative('Must be zero or a positive number')
@@ -254,9 +264,10 @@ export const settings: Record<string, Setting[]> = {
 		},
 		{
 			label: 'Email domain',
-			description: 'Domain to display in webhooks for email triggers (should match the MX record)',
+			description:
+				'Domain that receives the emails of <a href="https://www.windmill.dev/docs/triggers/email_triggers">email triggers</a>. It needs an MX record pointing to a host that forwards port 25 to port 2525 of the Windmill server. <a href="https://www.windmill.dev/docs/triggers/email_triggers#self-hosted">Setup guide</a>',
 			key: 'email_domain',
-			fieldType: 'text',
+			fieldType: 'email_domain',
 			placeholder: 'mail.windmill.com',
 			storage: 'setting',
 			triggersRestart: true,
@@ -318,6 +329,16 @@ export const settings: Record<string, Setting[]> = {
 			hideInQuickSetup: true
 		},
 		{
+			label: 'Static websites on the instance address',
+			description:
+				'When enabled, HTTP routes that serve a static website run as pages of this instance, so their scripts act with the Windmill session of whoever opens them: anyone who can edit such a route or write to the folder it serves can then act as its signed-in visitors. When disabled, they are served in a sandbox: they still load, but cannot use cookies, local storage or the visitor’s session. Static websites in forks are always sandboxed.',
+			key: 'static_websites_on_instance_origin',
+			fieldType: 'boolean',
+			storage: 'setting',
+			ee_only: '',
+			hideInQuickSetup: true
+		},
+		{
 			label: 'HTTP route default allowed origins',
 			description:
 				'Origins that HTTP routes allow to call them from a browser when the route sets none of its own. A route overrides this with its own list, and opts out entirely by setting its allowed origins to *. Leave unset for no instance-wide default, so every route is callable from any origin unless it restricts itself.',
@@ -342,6 +363,22 @@ export const settings: Record<string, Setting[]> = {
 			storage: 'setting',
 			ee_only: '',
 			hideInQuickSetup: true
+		},
+		{
+			label: 'Full-code app versions to keep',
+			key: 'raw_app_versions_to_keep',
+			description:
+				'Number of versions to keep for each full-code app, counting the deployed one. Older versions and their bundles are permanently deleted within about 20 minutes, except versions replaced less than an hour ago and versions a draft is based on. Leave empty to keep every version.',
+			fieldType: 'number',
+			placeholder: 'all versions',
+			storage: 'setting',
+			hideInQuickSetup: true,
+			error: 'Must be a whole number of versions, from 1 to 1,000,000',
+			isValid: (value: unknown) =>
+				value === undefined ||
+				value === null ||
+				value === '' ||
+				parseCount(value, RAW_APP_VERSIONS_TO_KEEP_BOUND) !== undefined
 		},
 		{
 			label: 'Maximum token expiration (days)',
@@ -459,7 +496,7 @@ export const settings: Record<string, Setting[]> = {
 			key: 'nsjail_tmp_backing',
 			fieldType: 'select',
 			description:
-				'How <code>/tmp</code> is backed inside the nsjail sandbox. <strong>RAM (tmpfs)</strong> is the default — fast, with a hard size cap from <em>Nsjail tmpfs size</em>, but consumes worker memory. <strong>Disk (bind mount)</strong> uses a per-job directory on the worker disk — no RAM cost, but the only remaining per-file ceiling is <code>rlimit_fsize</code> (~1GB for python/ansible, unbounded for most other languages because they set <code>disable_rl: true</code>); pair with host disk monitoring or quotas.',
+				'How <code>/tmp</code> is backed inside the nsjail sandbox. <strong>RAM (tmpfs)</strong> is the default — fast, with a hard size cap from <em>Nsjail tmpfs size</em>, but consumes worker memory. <strong>Disk (bind mount)</strong> uses a per-job directory on the worker disk — no RAM cost, but the only remaining per-file ceiling is <code>rlimit_fsize</code> (1000 MiB for python/ansible/dbt, raise it per worker group with the <code>NSJAIL_RLIMIT_FSIZE_MB</code> env var; unbounded for most other languages because they set <code>disable_rl: true</code>); pair with host disk monitoring or quotas.',
 			storage: 'setting',
 			placeholder: 'tmpfs',
 			defaultValue: () => 'tmpfs',
@@ -750,7 +787,7 @@ export const settings: Record<string, Setting[]> = {
 		{
 			label: 'Auto-build worker tag',
 			description:
-				'Worker tag the auto-build jobs run on. Leave empty to use the script language tag, where its dependency job already runs. Set it to pin builds to a pool that has the toolchain and matches the platform of your runtime workers — the cache key includes the OS and architecture, so a binary built elsewhere is never reused. Note that compiling runs script-author-controlled build steps (Cargo build scripts, MSBuild targets, cgo) with exactly the isolation the cold build of a first run has — nsjail for Rust when job isolation is on, none for the Go and C# compilers — so this pool now executes them at deploy time rather than at first run.',
+				'Worker tag the auto-build jobs run on. Leave empty to use the script language tag, where its dependency job already runs. Set it to pin builds to a pool that has the toolchain and matches the platform of your runtime workers — the cache key includes the OS and architecture, so a binary built elsewhere is never reused. Note that compiling runs script-author-controlled build steps (Cargo build scripts, MSBuild targets, cgo) with exactly the isolation the cold build of a first run has — nsjail when job isolation is on, none otherwise — so this pool now executes them at deploy time rather than at first run.',
 			key: 'auto_build_binary_tag',
 			fieldType: 'text',
 			placeholder: 'e.g. build',
@@ -851,6 +888,17 @@ export const settings: Record<string, Setting[]> = {
 			storage: 'setting'
 		},
 		{
+			label: 'Require two-factor authentication',
+			description:
+				'Password logins ask for a code from an authenticator app. Users without two-factor authentication set it up at their next login.',
+			tooltip:
+				'Users cannot turn it off while this is on. OAuth and SAML logins are not affected: enforce two-factor authentication at the identity provider. Sessions that already exist are no longer renewed for users without it, so they end within 3 days by default.',
+			key: 'require_totp',
+			fieldType: 'boolean',
+			storage: 'setting',
+			ee_only: ''
+		},
+		{
 			label: 'Auto-login SSO provider',
 			description: 'Send the login page straight to this provider.',
 			tooltip:
@@ -923,6 +971,38 @@ export const settings: Record<string, Setting[]> = {
 	],
 	'DB Health': [],
 	'OIDC signing': [],
+	'Client IP': [
+		{
+			label: 'Trusted proxies',
+			key: 'trusted_proxies',
+			fieldType: 'client_ip',
+			storage: 'setting',
+			isValid: (v: unknown) => trustedProxiesErrors(v).length === 0
+		},
+		{
+			label: 'Trust Cloudflare',
+			key: 'trust_cloudflare',
+			fieldType: 'client_ip',
+			storage: 'setting'
+		},
+		{
+			label: 'Client IP header',
+			key: 'client_ip_header',
+			fieldType: 'client_ip',
+			storage: 'setting',
+			isValid: (v: unknown) => clientIpHeaderError(v) === undefined
+		},
+		{
+			label: 'IP allowlist',
+			description:
+				'Refuse every API request whose client address is not listed, before it is authenticated.',
+			key: 'instance_ip_allowlist',
+			fieldType: 'instance_ip_allowlist',
+			storage: 'setting',
+			ee_only: '',
+			hideInQuickSetup: true
+		}
+	],
 	Registries: [
 		{
 			label: 'Instance Python Version',
@@ -1099,6 +1179,16 @@ export const settings: Record<string, Setting[]> = {
 			key: 'ruby_repos',
 			fieldType: 'password',
 			placeholder: 'https://user:password@gems.foo.com/',
+			storage: 'setting',
+			ee_only: ''
+		},
+		{
+			label: 'CRAN repository URL',
+			description:
+				'CRAN mirror R scripts resolve and install packages from, instead of https://cloud.r-project.org (e.g. a Nexus or Posit Package Manager proxy). Also settable with the <code>CRAN_REPO_URL</code> environment variable',
+			key: 'cran_repo_url',
+			fieldType: 'password',
+			placeholder: 'https://user:password@nexus.foo.com/repository/cran/',
 			storage: 'setting',
 			ee_only: ''
 		},
@@ -1397,27 +1487,19 @@ export const instanceSettingsNavigationGroups = [
 		items: [
 			{
 				id: 'users',
-				label: 'Users',
-				aiId: 'instance-settings-users',
-				aiDescription: 'Instance users settings'
+				label: 'Users'
 			},
 			{
 				id: 'general',
-				label: 'General',
-				aiId: 'instance-settings-general',
-				aiDescription: 'Instance general settings'
+				label: 'General'
 			},
 			{
 				id: 'jobs',
-				label: 'Jobs',
-				aiId: 'instance-settings-jobs',
-				aiDescription: 'Instance jobs settings'
+				label: 'Jobs'
 			},
 			{
 				id: 'workspace_roles',
 				label: 'Workspace roles',
-				aiId: 'instance-settings-workspace-roles',
-				aiDescription: 'Roles workspace members can hold and their capabilities',
 				isEE: true
 			}
 		]
@@ -1427,35 +1509,29 @@ export const instanceSettingsNavigationGroups = [
 		items: [
 			{
 				id: 'sso',
-				label: 'SSO',
-				aiId: 'instance-settings-sso',
-				aiDescription: 'Instance SSO settings'
+				label: 'SSO'
 			},
 			{
 				id: 'oauth',
-				label: 'OAuth',
-				aiId: 'instance-settings-oauth',
-				aiDescription: 'Instance OAuth settings'
+				label: 'OAuth'
 			},
 			{
 				id: 'scim_saml',
 				label: 'SCIM/SAML',
-				aiId: 'instance-settings-scim-saml',
-				aiDescription: 'Instance SCIM/SAML settings',
 				isEE: true
+			},
+			{
+				id: 'client_ip',
+				label: 'Client IP'
 			},
 			{
 				id: 'agent_workers',
 				label: 'Agent workers',
-				aiId: 'instance-settings-agent-workers',
-				aiDescription: 'Workload identity issuers agent workers can authenticate with',
 				isEE: true
 			},
 			{
 				id: 'oidc_signing',
 				label: 'OIDC signing',
-				aiId: 'instance-settings-oidc-signing',
-				aiDescription: 'Keys that sign and verify the OIDC tokens Windmill issues',
 				isEE: true
 			}
 		]
@@ -1465,29 +1541,20 @@ export const instanceSettingsNavigationGroups = [
 		items: [
 			{
 				id: 'smtp',
-				label: 'SMTP',
-				aiId: 'instance-settings-smtp',
-				aiDescription: 'Instance SMTP settings'
+				label: 'SMTP'
 			},
 			{
 				id: 'registries',
-				label: 'Registries',
-				aiId: 'instance-settings-registries',
-				aiDescription: 'Instance registries settings'
+				label: 'Registries'
 			},
 			{
 				id: 'object_storage',
 				label: 'Object Storage',
-				aiId: 'instance-settings-object-storage',
-				aiDescription: 'Instance object storage settings',
 				isEE: true
 			},
 			{
 				id: 'managed_postgres',
 				label: 'Managed Postgres',
-				aiId: 'instance-settings-managed-postgres',
-				aiDescription:
-					'Postgres substrates Windmill administers for data tables and Ducklake catalogs: its own database and an external cluster',
 				isEE: true
 			}
 		]
@@ -1498,41 +1565,29 @@ export const instanceSettingsNavigationGroups = [
 			{
 				id: 'alerts',
 				label: 'Alerts',
-				aiId: 'instance-settings-alerts',
-				aiDescription: 'Instance alerts settings',
 				isEE: true
 			},
 			{
 				id: 'webhooks',
-				label: 'Webhooks',
-				aiId: 'instance-settings-webhooks',
-				aiDescription: 'Instance events webhook settings'
+				label: 'Webhooks'
 			},
 			{
 				id: 'otel_prom',
 				label: 'OTEL/Prometheus',
-				aiId: 'instance-settings-otel-prom',
-				aiDescription: 'Instance OTEL/Prometheus settings',
 				isEE: true
 			},
 			{
 				id: 'service_logs',
-				label: 'Service logs',
-				aiId: 'instance-settings-service-logs',
-				aiDescription: 'Service log retention settings'
+				label: 'Service logs'
 			},
 			{
 				id: 'indexer',
 				label: 'Indexer',
-				aiId: 'instance-settings-indexer',
-				aiDescription: 'Instance indexer settings',
 				isEE: true
 			},
 			{
 				id: 'db_health',
-				label: 'DB Health',
-				aiId: 'instance-settings-db-health',
-				aiDescription: 'Database health diagnostics and performance insights'
+				label: 'DB Health'
 			}
 		]
 	},
@@ -1541,9 +1596,7 @@ export const instanceSettingsNavigationGroups = [
 		items: [
 			{
 				id: 'ai',
-				label: 'AI',
-				aiId: 'instance-settings-ai',
-				aiDescription: 'Instance AI settings (providers, models, prompts)'
+				label: 'AI'
 			}
 		]
 	},
@@ -1553,40 +1606,28 @@ export const instanceSettingsNavigationGroups = [
 			{
 				id: 'github_enterprise_app',
 				label: 'GitHub App',
-				aiId: 'instance-settings-github-enterprise-app',
-				aiDescription: 'Self-managed GitHub App for git sync',
 				isEE: true
 			},
 			{
 				id: 'private_hub',
 				label: 'Private Hub',
-				aiId: 'instance-settings-private-hub',
-				aiDescription: 'Instance private hub settings',
 				isEE: true
 			},
 			{
 				id: 'telemetry',
-				label: 'Telemetry',
-				aiId: 'instance-settings-telemetry',
-				aiDescription: 'Instance telemetry settings'
+				label: 'Telemetry'
 			},
 			{
 				id: 'secret_storage',
-				label: 'Secret Storage',
-				aiId: 'instance-settings-secret-storage',
-				aiDescription: 'Instance secret storage settings'
+				label: 'Secret Storage'
 			},
 			{
 				id: 'websocket',
-				label: 'WebSocket',
-				aiId: 'instance-settings-websocket',
-				aiDescription: 'WebSocket connectivity test and URL override'
+				label: 'WebSocket'
 			},
 			{
 				id: 'lsp',
-				label: 'LSP',
-				aiId: 'instance-settings-lsp',
-				aiDescription: 'Language server protocol settings (ruff config, editor linting)'
+				label: 'LSP'
 			}
 		]
 	}
@@ -1616,6 +1657,7 @@ export const tabToCategoryMap: Record<string, string> = {
 	websocket: 'WebSocket',
 	db_health: 'DB Health',
 	oidc_signing: 'OIDC signing',
+	client_ip: 'Client IP',
 	agent_workers: 'Agent workers',
 	lsp: 'LSP'
 }
@@ -1680,6 +1722,7 @@ export const categoryToTabMap: Record<string, string> = {
 	WebSocket: 'websocket',
 	'DB Health': 'db_health',
 	'OIDC signing': 'oidc_signing',
+	'Client IP': 'client_ip',
 	'Agent workers': 'agent_workers',
 	LSP: 'lsp'
 }
@@ -1779,3 +1822,96 @@ export const WORKSPACE_REGISTRY_SETTINGS: Setting[] = settings['Registries'].fil
 		s.key !== 'uv_index_strategy' &&
 		s.key !== 'uv_python_install_mirror'
 )
+
+export const SENSITIVE_UNCHANGED = '__SENSITIVE_AND_UNCHANGED__'
+/** Display-only marker for the Review changes diff; never parsed back into a value. */
+export const SENSITIVE_CHANGED = '__SENSITIVE_AND_CHANGED__'
+
+export const sensitiveKeys: Set<string> = new Set([
+	...[...Object.values(settings), scimSamlSetting]
+		.flatMap((s) => Object.values(s))
+		.filter((s) => s.fieldType === 'password' || s.fieldType === 'license_key')
+		.map((s) => s.key),
+	'ducklake_user_pg_pwd',
+	'jwt_secret',
+	'workspace_registries'
+])
+
+// Nested fields inside object-valued settings that contain secrets.
+// Each entry maps a top-level key to its sensitive sub-field names.
+export const nestedSensitiveFields: Record<string, string[]> = {
+	smtp_settings: ['smtp_password'],
+	secret_backend: ['token', 'approle_secret_id', 'client_secret', 'secret_access_key'],
+	object_store_cache_config: ['secret_key', 'serviceAccountKey', 'accessKey'],
+	custom_instance_pg_databases: ['user_pwd'],
+	external_instance_pg: ['password'],
+	rsa_keys: ['private_key'],
+	github_enterprise_app: ['private_key'],
+	external_secrets: ['vault.token', 'vault.approle_secret_id']
+}
+
+// A field may name one nested level, `parent.child`.
+export function getField(obj: any, field: string): any {
+	const [a, b] = field.split('.')
+	return b === undefined ? obj?.[a] : obj?.[a]?.[b]
+}
+
+export function setField(obj: any, field: string, value: any) {
+	const [a, b] = field.split('.')
+	if (b === undefined) obj[a] = value
+	else if (obj[a] && typeof obj[a] === 'object') obj[a] = { ...obj[a], [b]: value }
+}
+
+/**
+ * Replaces sensitive values with placeholders. An unchanged non-empty value becomes
+ * SENSITIVE_UNCHANGED, which the YAML editor restores on parse. A changed value is kept
+ * in clear so the YAML editor can edit it, unless `markChanged` is set: then it becomes
+ * SENSITIVE_CHANGED, for read-only views such as the Review changes diff.
+ */
+export function maskSensitive(
+	obj: Record<string, any>,
+	initialValues: Record<string, any> | undefined,
+	initialOauths: Record<string, any> | undefined,
+	opts: { markChanged?: boolean } = {}
+): Record<string, any> {
+	// Values are deep clones of the initial ones, so a read-only view compares
+	// structurally; the editor keeps `===`, which its restore step relies on.
+	const same = opts.markChanged ? deepEqual : (a: any, b: any) => a === b
+	const mask = (current: any, initial: any): string | undefined => {
+		if (current == null || current === '') return undefined
+		if (same(current, initial)) return SENSITIVE_UNCHANGED
+		return opts.markChanged ? SENSITIVE_CHANGED : undefined
+	}
+
+	const masked: Record<string, any> = {}
+	for (const [key, value] of Object.entries(obj)) {
+		if (key === 'oauths' && typeof value === 'object' && value !== null) {
+			const maskedOauths: Record<string, any> = {}
+			for (const [provider, config] of Object.entries(value as Record<string, any>)) {
+				if (typeof config === 'object' && config !== null && 'secret' in config) {
+					const m = mask(config.secret, initialOauths?.[provider]?.secret)
+					maskedOauths[provider] = m ? { ...config, secret: m } : config
+				} else {
+					maskedOauths[provider] = config
+				}
+			}
+			masked[key] = maskedOauths
+		} else if (key in nestedSensitiveFields && typeof value === 'object' && value !== null) {
+			const cp = { ...value }
+			const init = initialValues?.[key]
+			for (const field of nestedSensitiveFields[key]) {
+				const m = mask(
+					field === 'serviceAccountKey' ? JSON.stringify(cp[field]) : getField(cp, field),
+					field === 'serviceAccountKey' ? JSON.stringify(init?.[field]) : getField(init, field)
+				)
+				if (m) setField(cp, field, m)
+			}
+			masked[key] = cp
+		} else if (sensitiveKeys.has(key)) {
+			masked[key] = mask(value, initialValues?.[key]) ?? value
+		} else {
+			masked[key] = value
+		}
+	}
+	return masked
+}

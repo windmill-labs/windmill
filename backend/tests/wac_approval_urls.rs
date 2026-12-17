@@ -289,7 +289,6 @@ async fn wac_concurrent_colliding_mints_admit_exactly_one(
 async fn resume_signatures_are_bound_to_the_run_and_its_workspace(
     db: Pool<Postgres>,
 ) -> anyhow::Result<()> {
-    use hmac::Mac;
     initialize_tracing().await;
 
     let server = ApiServer::start(db.clone()).await?;
@@ -330,10 +329,12 @@ async fn resume_signatures_are_bound_to_the_run_and_its_workspace(
         }
     }
 
-    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(b"test-key-2")?;
-    mac.update(uuid::Uuid::parse_str(WAC_JOB)?.as_bytes());
-    mac.update(&5u32.to_be_bytes());
-    let foreign = hex::encode(mac.finalize().into_bytes());
+    let foreign = windmill_common::variables::resume_signature(
+        "test-key-2",
+        uuid::Uuid::parse_str(WAC_JOB)?,
+        5,
+        None,
+    )?;
     for op in ["resume", "cancel"] {
         let status = client
             .post(format!(

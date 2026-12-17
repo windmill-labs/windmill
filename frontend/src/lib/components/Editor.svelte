@@ -5,10 +5,16 @@
 </script>
 
 <script lang="ts">
+	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	import { BROWSER } from 'esm-env'
 
 	import { buildWsUrl } from '$lib/wsUrl'
 	import { signLspRequest } from '$lib/components/debug/debugUtils'
+	import {
+		lastInstancePythonVersion,
+		loadInstancePythonVersion,
+		resolveScriptPythonVersion
+	} from '$lib/pythonVersion'
 	import { sendUserToast } from '$lib/toast'
 
 	import { createEventDispatcher, getContext, onDestroy, onMount, tick, untrack } from 'svelte'
@@ -35,6 +41,7 @@
 		type DBSchema,
 		codeCompletionSessionEnabled,
 		lspTokenStore,
+		needsSuperAdminFor,
 		formatOnSave,
 		vimMode,
 		relativeLineNumbers
@@ -101,25 +108,24 @@
 	import { conf, language } from '$lib/vueMonarch'
 
 	import { Autocompletor } from './copilot/autocomplete/Autocompletor'
-	import { AIChatEditorHandler, type ReviewChangesOpts } from './copilot/chat/monaco-adapter'
-	import GlobalReviewButtons from './copilot/chat/GlobalReviewButtons.svelte'
 	import AIChatInlineWidget from './copilot/chat/AIChatInlineWidget.svelte'
-	import { writable } from 'svelte/store'
 	import { formatResourceTypes } from './copilot/chat/script/core'
-	import type { ScriptLintResult } from './copilot/chat/shared'
 	import FakeMonacoPlaceHolder from './FakeMonacoPlaceHolder.svelte'
 	import { editorPositionMap } from '$lib/utils'
 	import { extToLang, langToExt } from '$lib/editorLangUtils'
-	import { aiChatManager, type AIChatManager } from './copilot/chat/AIChatManager.svelte'
-	import type { Selection } from 'monaco-editor'
+	import type { AIChatManager } from './copilot/chat/AIChatManager.svelte'
 	import { canHavePreprocessor, getPreprocessorModuleCode } from '$lib/script_helpers'
 	import { setMonacoTypescriptOptions } from './monacoLanguagesOptions'
 	import { copilotInfo } from '$lib/aiStore'
+	import { createCodeSelection, type CodeSelection, type CodeSource } from './copilot/chat/context'
+	import { getOpenInSessionHandoff, withEditorFlush } from './sessions/openInSessionContext'
+	import { openSourceInSession } from './sessions/sessionSwitch.svelte'
 	import { getDbSchemas } from './apps/components/display/dbtable/metadata'
 	import { rawAppLintStore, type MonacoLintError } from './raw_apps/lintStore'
 	import { MarkerSeverity } from 'monaco-editor'
 	import { resource, useDebounce, watch } from 'runed'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { registerPendingEditor } from './pendingEditorFlush'
 
 	const operatingWorkspace = useOperatingWorkspace()
 	// import EditorTheme from './EditorTheme.svelte'
@@ -166,7 +172,10 @@
 		loadAsync?: boolean
 		key?: string | undefined
 		class?: string | undefined
-		moduleId?: string
+		/** The item an AI session is told the selected code belongs to. Unset for code of no item. */
+		codeSource?: CodeSource
+		/** The language an AI session is told the code is in, when `scriptLang` only colours it. */
+		codeSourceLang?: CodeSelection['lang']
 		enablePreprocessorSnippet?: boolean
 		/** When set, enables raw app lint collection mode and reports Monaco markers to the lint store under this key */
 		rawAppRunnableKey?: string | undefined
@@ -179,6 +188,9 @@
 		// mirror) from the buffer's asset refs vs captured producer schemas.
 		// Warning severity only — contracts never block; empty clears.
 		schemaContractMarkers?: ContractMarker[]
+		// The code whose annotations set the Python version, when the editor shows another file:
+		// a module of a multi-file script runs at its main script's version.
+		pythonVersionCode?: string
 	}
 
 	let {
@@ -208,12 +220,14 @@
 		loadAsync = false,
 		key = undefined,
 		class: clazz = undefined,
-		moduleId = undefined,
+		codeSource = undefined,
+		codeSourceLang = undefined,
 		enablePreprocessorSnippet = false,
 		rawAppRunnableKey = undefined,
 		preparedAssetsSqlQueries,
 		customTag,
-		schemaContractMarkers = []
+		schemaContractMarkers = [],
+		pythonVersionCode = undefined
 	}: Props = $props()
 
 	$effect.pre(() => {
@@ -276,6 +290,26 @@
 	// rather than via getAiChatManager(), which collapses "no session" into the
 	// singleton — the distinction is what tells ⌘L whether a pane exists to open.
 	const sessionScopedChatManager = getContext<AIChatManager | undefined>('aiChatManager')
+	// Autocomplete in a session's editor follows the session's workspace, not the tab's.
+	const completionInfo = $derived(
+		sessionScopedChatManager ? sessionScopedChatManager.aiInfo : $copilotInfo
+	)
+	const sessionHandoff = getOpenInSessionHandoff()
+	const inIframe = BROWSER && window.self !== window.top
+	// The item's own hand-off: one of another kind is an outer editor's.
+	const handoffSource = $derived.by(() => {
+		if (!codeSource) return undefined
+		const source = sessionHandoff?.source(
+			codeSource.kind === 'flow' ? { moduleId: codeSource.part } : undefined
+		)
+		return source?.target?.kind === codeSource.kind ? source : undefined
+	})
+	// The path the item's draft is stored under, which the session's tools read it by.
+	const codePath = $derived(handoffSource?.target?.path || codeSource?.path)
+	// In a session, ⌘K goes to its chat instead.
+	const newSessionSource = $derived(
+		sessionScopedChatManager || inIframe || !$copilotInfo.enabled ? undefined : handoffSource
+	)
 	// let graphqlService: MonacoGraphQLAPI | undefined = undefined
 
 	let fetchedDbSchema: DBSchema | undefined = $state(undefined)
@@ -392,18 +426,56 @@
 		}
 	}
 
-	export function getSelectedLines(): string | undefined {
-		if (editor) {
-			const selection = editor.getSelection()
-			if (selection) {
-				const range: IRange = {
-					startLineNumber: selection.startLineNumber,
+	/** The selected lines, whole, or the cursor's line. */
+	function getCodeSelection(): CodeSelection | undefined {
+		const selection = editor?.getSelection()
+		const model = editor?.getModel()
+		if (!selection || !model || !codeSource || !codePath || !scriptLang) return undefined
+		const { startLineNumber: startLine, endLineNumber, endColumn } = selection
+		// A selection dragged to the start of a line holds none of it.
+		const endLine =
+			endColumn === 1 && endLineNumber > startLine ? endLineNumber - 1 : endLineNumber
+		return createCodeSelection(
+			{ ...codeSource, path: codePath },
+			{
+				startLine,
+				endLine,
+				content: model.getValueInRange({
+					startLineNumber: startLine,
 					startColumn: 1,
-					endLineNumber: selection.endLineNumber + 1,
-					endColumn: 1
-				}
-				return editor.getModel()?.getValueInRange(range)
+					endLineNumber: endLine,
+					endColumn: model.getLineMaxColumn(endLine)
+				}),
+				lang: codeSourceLang ?? (scriptLang as CodeSelection['lang'])
 			}
+		)
+	}
+
+	async function sendInlinePrompt(prompt: string): Promise<boolean> {
+		const selection = getCodeSelection()
+		if (!selection || !newSessionSource) return false
+		try {
+			await openSourceInSession(withEditorFlush(newSessionSource, flushPendingChanges), {
+				seedPrompt: prompt,
+				autoSend: true,
+				seedPick: selection
+			})
+		} catch (e) {
+			sendUserToast(e instanceof Error ? e.message : String(e), true)
+			return false
+		}
+		closeAIInlineWidget()
+		return true
+	}
+
+	/** Go to the session's chat, with the selected lines. Outside a session no chat is on screen. */
+	function attachSelectionToChat() {
+		if (!sessionScopedChatManager) return
+		const selection = editor?.getSelection()?.isEmpty() ? undefined : getCodeSelection()
+		if (selection) {
+			sessionScopedChatManager.attachCodeSelection(selection)
+		} else {
+			sessionScopedChatManager.focusInput()
 		}
 	}
 
@@ -494,6 +566,14 @@
 		changeChainStart = undefined
 	}
 
+	// Same guards as the unmount flush below: only when a keystroke is actually pending.
+	const unregisterPending = registerPendingEditor({
+		flushPendingChanges: () => {
+			if (editor && timeoutModel !== undefined) flushPendingChanges()
+		}
+	})
+	onDestroy(unregisterPending)
+
 	export function append(code: string): void {
 		if (editor) {
 			const lineCount = editor.getModel()?.getLineCount() || 0
@@ -568,24 +648,6 @@
 
 	export function getEditor(): meditor.IStandaloneCodeEditor | null {
 		return editor
-	}
-
-	/** Get lint errors and warnings from the Monaco editor */
-	export function getLintErrors(): ScriptLintResult {
-		if (!model) {
-			return { errorCount: 0, warningCount: 0, errors: [], warnings: [] }
-		}
-
-		const markers = meditor.getModelMarkers({ resource: model.uri })
-		const errors = markers.filter((m) => m.severity === MarkerSeverity.Error)
-		const warnings = markers.filter((m) => m.severity === MarkerSeverity.Warning)
-
-		return {
-			errorCount: errors.length,
-			warningCount: warnings.length,
-			errors,
-			warnings
-		}
 	}
 
 	let sqlTypeCompletor: IDisposable | undefined = $state(undefined)
@@ -963,40 +1025,8 @@
 		})
 	}
 
-	let reviewingChanges = $state(writable(false))
-	let aiChatEditorHandler: AIChatEditorHandler | undefined = $state(undefined)
-
 	// Inline ai chat widget
 	let showInlineAIChat = $state(false)
-	let inlineAIChatSelection: Selection | null = $state(null)
-	let selectedCode = $state('')
-
-	export async function reviewAndApplyCode(code: string, opts?: ReviewChangesOpts) {
-		await aiChatEditorHandler?.reviewChanges(code, opts)
-	}
-
-	export async function reviewAppliedCode(
-		originalCode: string,
-		opts?: { onFinishedReview?: () => void }
-	) {
-		await aiChatEditorHandler?.reviewChanges(originalCode, {
-			mode: 'revert',
-			onFinishedReview: opts?.onFinishedReview
-		})
-	}
-
-	export function getAiChatEditorHandler() {
-		return aiChatEditorHandler
-	}
-
-	function addChatHandler(editor: meditor.IStandaloneCodeEditor) {
-		try {
-			aiChatEditorHandler = new AIChatEditorHandler(editor)
-			reviewingChanges = aiChatEditorHandler.reviewingChanges
-		} catch (err) {
-			console.error('Could not add chat handler', err)
-		}
-	}
 
 	let autocompletor: Autocompletor | undefined = $state(undefined)
 
@@ -1008,7 +1038,11 @@
 		if (autocompletor) {
 			autocompletor.dispose()
 		}
-		autocompletor = new Autocompletor(editor, scriptLang, { workflowAsCode })
+		const session = sessionScopedChatManager
+		autocompletor = new Autocompletor(editor, scriptLang, {
+			workflowAsCode,
+			sessionTarget: session ? () => session.loadedSessionAiTarget : undefined
+		})
 	}
 
 	const outputChannel = {
@@ -1049,7 +1083,12 @@
 				messageTransports: transports,
 				clientOptions: {
 					outputChannel,
-					documentSelector: [lang],
+					// A Python session lints at this script's version, so it must not also sync
+					// the other Python models on the page (hidden session tabs keep theirs).
+					documentSelector:
+						lang === 'python'
+							? [{ language: lang, pattern: vscode.Uri.parse(uri).fsPath }]
+							: [lang],
 					errorHandler: {
 						error: () => ({ action: ErrorAction.Continue }),
 
@@ -1167,6 +1206,7 @@
 		}
 
 		if (useWebsockets) {
+			const pythonVersion = lang === 'python' ? await scriptPythonVersion() : undefined
 			// Signed afresh on every (re)connection: the windmill_extra gateway checks it at
 			// connect time and it expires within a minute. A connection without one is still
 			// attempted, for an extra image that does not require it.
@@ -1179,6 +1219,7 @@
 			// After the signing round-trip, bail if the editor was destroyed (onDestroy tore the
 			// sockets and interval down) or a newer reload superseded this one.
 			if (destroyed || thisReload !== reloadSeq) return
+			lspPythonVersion = pythonVersion
 			const lspUrl = (path: string) =>
 				lspToken ? `${buildWsUrl(path)}?token=${encodeURIComponent(lspToken)}` : buildWsUrl(path)
 
@@ -1186,7 +1227,7 @@
 				await connectToLanguageServer(
 					lspUrl('/ws/pyright'),
 					'pyright',
-					{},
+					{ pythonVersion },
 					(params, token, next) => {
 						if (params.items.find((x) => x.section === 'python')) {
 							return [
@@ -1220,7 +1261,7 @@
 				connectToLanguageServer(
 					lspUrl('/ws/ruff'),
 					'ruff',
-					{ settings: { configuration: '/tmp/monaco/ruff.toml' } },
+					{ settings: { configuration: '/tmp/monaco/ruff.toml' }, pythonVersion },
 					undefined
 				)
 			} else if (lang === 'go') {
@@ -1305,6 +1346,27 @@
 	}
 
 	let pathTimeout: number | undefined = undefined
+
+	// The version the Python language servers were started with: neither applies a new one
+	// mid-session, so a change of it reconnects them.
+	let lspPythonVersion: string | undefined = undefined
+	let pythonVersionTimeout: number | undefined = undefined
+
+	async function scriptPythonVersion() {
+		return resolveScriptPythonVersion(pythonVersionCode ?? getCode(), await loadInstancePythonVersion())
+	}
+
+	// Edits re-resolve against the setting value already read: it changes rarely, and connecting
+	// and the page becoming visible again read it afresh.
+	async function reloadIfPythonVersionChanged(readSetting: boolean) {
+		if (!useWebsockets || lang !== 'python' || destroyed) return
+		const version = readSetting
+			? await scriptPythonVersion()
+			: resolveScriptPythonVersion(pythonVersionCode ?? getCode(), lastInstancePythonVersion())
+		if (version !== lspPythonVersion) {
+			reloadWebsocket()
+		}
+	}
 
 	let yPadding = MONACO_Y_PADDING
 
@@ -1568,6 +1630,11 @@
 				Math.max(0, fireAt - now)
 			)
 
+			if (lang === 'python') {
+				pythonVersionTimeout && clearTimeout(pythonVersionTimeout)
+				pythonVersionTimeout = setTimeout(() => reloadIfPythonVersionChanged(false), 1000)
+			}
+
 			ataModel && clearTimeout(ataModel)
 			ataModel = setTimeout(() => {
 				if (scriptLang == 'bun' || scriptLang == 'bunnative') {
@@ -1590,16 +1657,6 @@
 			// for escape we use onkeydown instead of addCommand because addCommand on escape specifically prevents default behavior (like autocomplete cancellation)
 			editor?.onKeyDown((e) => {
 				if (e.keyCode === KeyCode.Escape) {
-					if (showInlineAIChat) {
-						closeAIInlineWidget()
-					}
-					aiChatEditorHandler?.rejectAll()
-				}
-			})
-
-			editor?.addCommand(KeyMod.CtrlCmd | KeyCode.DownArrow, function () {
-				if (aiChatManager.pendingNewCode) {
-					aiChatManager.scriptEditorApplyCode?.(aiChatManager.pendingNewCode)
 					if (showInlineAIChat) {
 						closeAIInlineWidget()
 					}
@@ -1631,35 +1688,16 @@
 			})
 
 			editor?.addCommand(KeyMod.CtrlCmd | KeyCode.KeyL, function () {
-				const selectedLines = getSelectedLines()
-				const selection = editor?.getSelection()
-				const hasSelection =
-					selection &&
-					(selection.startLineNumber !== selection.endLineNumber ||
-						selection.startColumn !== selection.endColumn)
-				// Only a session pane has a chat on screen to send the lines to.
-				const chat = sessionScopedChatManager
-				if (!chat) return
-				if (hasSelection && selectedLines) {
-					chat.addSelectedLinesToContext(
-						selectedLines,
-						selection.startLineNumber,
-						selection.endLineNumber,
-						moduleId
-					)
-				} else {
-					chat.focusInput()
-				}
+				// Monaco runs a command for whichever editor has focus, this one or not.
+				if (editor?.hasWidgetFocus()) attachSelectionToChat()
 			})
 
 			editor?.addCommand(KeyMod.CtrlCmd | KeyCode.KeyK, function () {
-				if ($copilotInfo.enabled) {
-					aiChatEditorHandler?.rejectAll()
-					if (showInlineAIChat) {
-						closeAIInlineWidget()
-					} else {
-						showAIInlineWidget()
-					}
+				if (!editor?.hasWidgetFocus()) return
+				if (newSessionSource) {
+					showInlineAIChat = !showInlineAIChat
+				} else {
+					attachSelectionToChat()
 				}
 			})
 
@@ -1878,29 +1916,9 @@
 		})
 	}
 
-	function showAIInlineWidget() {
-		if (!editor) return
-
-		inlineAIChatSelection = editor.getSelection()
-		if (!inlineAIChatSelection) {
-			return
-		}
-		const model = editor.getModel()
-		selectedCode = ''
-		if (model) {
-			selectedCode = model.getValueInRange(inlineAIChatSelection)
-		}
-		showInlineAIChat = true
-		aiChatInlineWidget?.focusInput()
-	}
-
 	function closeAIInlineWidget() {
 		showInlineAIChat = false
-		inlineAIChatSelection = null
-		selectedCode = ''
 	}
-
-	let aiChatInlineWidget: AIChatInlineWidget | null = $state(null)
 
 	$effect(() => {
 		const fontSize = small ? editorFontSize.small : editorFontSize.regular
@@ -1944,55 +1962,38 @@
 		timeoutModel && clearTimeout(timeoutModel)
 		changeChainStart = undefined
 		loadTimeout && clearTimeout(loadTimeout)
-		aiChatEditorHandler?.clear()
+		pythonVersionTimeout && clearTimeout(pythonVersionTimeout)
 		absolutePathExtraLibs.forEach((d) => d.dispose())
 		absolutePathExtraLibs.clear()
 	})
 
 	async function genRoot(hostname: string) {
-		let token = $lspTokenStore
+		const workspace = $operatingWorkspace ?? ''
+		const cached = $lspTokenStore
+		let token = cached?.workspace === workspace ? cached.token : undefined
 		if (!token) {
 			let expiration = new Date()
 			expiration.setHours(expiration.getHours() + 72)
 			const newToken = await UserService.createToken({
-				requestBody: { label: 'Ephemeral lsp token', expiration: expiration.toISOString() }
+				requestBody: {
+					label: 'Ephemeral lsp token',
+					expiration: expiration.toISOString(),
+					workspace_id: workspace || undefined,
+					// It reads the scripts an import names as the editing user would, admin included.
+					admin: true,
+					super_admin: needsSuperAdminFor(workspace)
+				}
 			})
-			$lspTokenStore = newToken
+			$lspTokenStore = { workspace, token: newToken }
 			token = newToken
 		}
 		let root = hostname + '/api/scripts_u/tokened_raw/' + $operatingWorkspace + '/' + token
 		return root
 	}
 
-	function acceptCodeChanges() {
-		const mode = aiChatEditorHandler?.getReviewMode?.()
-		if (mode === 'revert') {
-			aiChatEditorHandler?.keepAll()
-		} else {
-			aiChatEditorHandler?.acceptAll()
-		}
-	}
-
-	function rejectCodeChanges() {
-		const mode = aiChatEditorHandler?.getReviewMode?.()
-		if (mode === 'revert') {
-			aiChatEditorHandler?.revertAll()
-		} else {
-			aiChatEditorHandler?.rejectAll()
-		}
-	}
-
 	function onKeyDown(e: KeyboardEvent) {
-		if (e.key === 'Escape') {
-			if (showInlineAIChat) {
-				closeAIInlineWidget()
-			}
-			rejectCodeChanges()
-		} else if ((e.ctrlKey || e.metaKey) && e.key === 'ArrowDown' && aiChatManager.pendingNewCode) {
-			acceptCodeChanges()
-			if (showInlineAIChat) {
-				closeAIInlineWidget()
-			}
+		if (e.key === 'Escape' && showInlineAIChat) {
+			closeAIInlineWidget()
 		}
 	}
 	$effect(() => {
@@ -2082,19 +2083,16 @@
 	})
 	$effect(() => {
 		const currentWorkflowAsCode = workflowAsCode
-		$copilotInfo.enabled &&
+		completionInfo?.enabled &&
 			$codeCompletionSessionEnabled &&
-			Autocompletor.isProviderModelSupported($copilotInfo.codeCompletionModel) &&
+			Autocompletor.isProviderModelSupported(completionInfo.codeCompletionModel) &&
 			initialized &&
 			editor &&
 			scriptLang &&
 			untrack(() => editor && addAutoCompletor(editor, scriptLang, currentWorkflowAsCode))
 	})
 	$effect(() => {
-		$copilotInfo.enabled && initialized && editor && untrack(() => editor && addChatHandler(editor))
-	})
-	$effect(() => {
-		;(!$codeCompletionSessionEnabled || !$copilotInfo.enabled) && autocompletor?.dispose()
+		;(!$codeCompletionSessionEnabled || !completionInfo?.enabled) && autocompletor?.dispose()
 	})
 	$effect(() => {
 		if (yContent && awareness && model && editor) {
@@ -2209,7 +2207,12 @@
 	watch([() => customTsTypesData.current], setTypescriptCustomTypes)
 </script>
 
-<svelte:window onkeydown={onKeyDown} />
+<HostWindow onkeydown={onKeyDown} />
+<!-- The instance Python version may have changed in another tab meanwhile. -->
+<svelte:document
+	onvisibilitychange={() =>
+		document.visibilityState === 'visible' && reloadIfPythonVersionChanged(true)}
+/>
 <EditorTheme />
 {#if datatableForMigrations && $operatingWorkspace}
 	<DdlMigrationGuard
@@ -2228,18 +2231,15 @@
 	<div class="fixed bottom-0 z-30" bind:this={statusDiv}></div>
 {/if}
 
-{#if $reviewingChanges}
-	<GlobalReviewButtons onAcceptAll={acceptCodeChanges} onRejectAll={rejectCodeChanges} />
-{/if}
-
-{#if editor && $copilotInfo.enabled && aiChatEditorHandler}
+{#if editor && showInlineAIChat && newSessionSource}
 	<AIChatInlineWidget
-		bind:this={aiChatInlineWidget}
-		bind:show={showInlineAIChat}
 		{editor}
-		editorHandler={aiChatEditorHandler}
-		selection={inlineAIChatSelection}
-		{selectedCode}
+		line={editor.getSelection()?.startLineNumber ?? 1}
+		onSend={sendInlinePrompt}
+		onClose={(refocus) => {
+			closeAIInlineWidget()
+			if (refocus) editor?.focus()
+		}}
 	/>
 {/if}
 

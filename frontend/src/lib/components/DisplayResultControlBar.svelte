@@ -5,6 +5,7 @@
 	import { copyToClipboard } from '$lib/utils'
 	import { downloadViaClient, shouldDownloadViaClient } from '$lib/utils/downloadFile'
 	import { appendViewToken } from '$lib/viewToken'
+	import { apiPath } from '$lib/apiPathParams'
 	import type { DisplayResultUi } from './custom_ui'
 	import { createEventDispatcher } from 'svelte'
 
@@ -16,6 +17,7 @@
 		nodeId?: string | undefined
 		result: any
 		disableTooltips?: boolean
+		disableExpand?: boolean
 	}
 
 	let {
@@ -25,7 +27,8 @@
 		jobId = undefined,
 		nodeId = undefined,
 		result,
-		disableTooltips = false
+		disableTooltips = false,
+		disableExpand = false
 	}: Props = $props()
 
 	const dispatch = createEventDispatcher()
@@ -42,8 +45,8 @@
 		workspaceId && jobId
 			? appendViewToken(
 					nodeId
-						? `/w/${workspaceId}/jobs/result_by_id/${jobId}/${nodeId}`
-						: `/w/${workspaceId}/jobs_u/completed/get_result/${jobId}`
+						? apiPath`/w/${workspaceId}/jobs/result_by_id/${jobId}/${nodeId}`
+						: apiPath`/w/${workspaceId}/jobs_u/completed/get_result/${jobId}`
 				)
 			: undefined
 	)
@@ -86,7 +89,9 @@
 	<button onclick={() => copyToClipboard(toJsonStr(result))}>
 		<ClipboardCopy size={14} />
 	</button>
-	<button onclick={() => dispatch('open-drawer')}>
-		<Expand size={14} />
-	</button>
+	{#if !disableExpand}
+		<button onclick={() => dispatch('open-drawer')}>
+			<Expand size={14} />
+		</button>
+	{/if}
 </div>

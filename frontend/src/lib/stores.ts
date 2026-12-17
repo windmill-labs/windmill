@@ -6,6 +6,7 @@ import {
 	CancelablePromise,
 	type OperatorSettings,
 	type RoleCapabilities,
+	type RoleHub,
 	type TokenResponse,
 	type UserWorkspaceList,
 	type Workspace,
@@ -16,6 +17,7 @@ import { getLocalSetting, type StateStore } from './utils'
 import { capabilitiesIn } from './roleCapabilities'
 import { createState } from './svelte5Utils.svelte'
 import { DEFAULT_HUB_BASE_URL } from './hub'
+import { isWorkspaceId } from './utils/workspaceId'
 import type { DbManagerUriState } from './components/dbManagerDrawerModel.svelte'
 
 export interface UserExt {
@@ -51,6 +53,8 @@ export interface UserWorkspace {
 	/** Absent from a server that predates roles; read it through `capabilitiesIn`. */
 	role?: string
 	capabilities?: RoleCapabilities
+	/** The role's own Hub setting; read it through `useHubPicks`. */
+	hub?: RoleHub
 	parent_workspace_id?: string | null
 	is_dev_workspace?: boolean
 	dev_workspace_label?: string | null
@@ -62,7 +66,8 @@ const persistedWorkspace = BROWSER && getWorkspaceFromStorage()
 
 export function getWorkspaceFromStorage(): string | undefined {
 	try {
-		return sessionStorage.getItem('workspace') ?? localStorage.getItem('workspace') ?? undefined
+		const stored = sessionStorage.getItem('workspace') ?? localStorage.getItem('workspace')
+		return isWorkspaceId(stored) ? stored : undefined
 	} catch (e) {
 		console.error('error interacting with local storage', e)
 	}
@@ -90,9 +95,23 @@ export const workspaceUsageStore = writable<number | undefined>(undefined)
 export const initialArgsStore = writable<any>(undefined)
 export const oauthStore = writable<TokenResponse | undefined>(undefined)
 export const userStore = writable<UserExt | undefined>(undefined)
-export const workspaceStore = writable<string | undefined>(
-	persistedWorkspace ? String(persistedWorkspace) : undefined
-)
+export const workspaceStore = workspaceIdStore(persistedWorkspace || undefined)
+
+/** A store that only ever holds `undefined` or a well-formed workspace id: a malformed value set
+ * from a URL, storage or a message is ignored and the current workspace is kept. */
+function workspaceIdStore(initial: string | undefined) {
+	const store = writable<string | undefined>(initial)
+	const set = (value: string | undefined) => {
+		if (value === undefined || value === null || value === '') store.set(undefined)
+		else if (isWorkspaceId(value)) store.set(value)
+		else console.warn('Ignoring a value that is not a workspace id')
+	}
+	return {
+		subscribe: store.subscribe,
+		set,
+		update: (fn: (value: string | undefined) => string | undefined) => set(fn(get(store)))
+	}
+}
 export const defaultScripts = writable<WorkspaceDefaultScripts | undefined>(undefined)
 export const dbClockDrift = writable<number | undefined>(undefined)
 // `undefined` until the active workspace's tier is known — a tier belongs to a
@@ -115,13 +134,21 @@ export const maybePremium: Readable<boolean> = derived(
 // polling or owning its own invalidation.
 export const workspaceMembershipVersion = writable<number>(0)
 export const usersWorkspaceStore = writable<UserWorkspaceList | undefined>(undefined)
+/**
+ * A token the app mints for a workspace reaches it through a membership, or, for a superadmin
+ * who has none there, only by carrying superadmin rights (`super_admin: true`, which the server
+ * ignores for anyone else).
+ */
+export function needsSuperAdminFor(workspace: string): boolean {
+	return !(get(usersWorkspaceStore)?.workspaces ?? []).some((w) => w.id === workspace)
+}
 // Stands in for `UserWorkspace.username` on entries with no `usr` row behind them. It
 // names nobody, so anything that would address a user by it (a `u/<username>/...` path)
 // must treat it as "no username here" rather than render it.
 export const NON_MEMBER_USERNAME = 'superadmin'
 export const superadmin = writable<string | false | undefined>(undefined)
 export const devopsRole = writable<string | false | undefined>(undefined)
-export const lspTokenStore = writable<string | undefined>(undefined)
+export const lspTokenStore = writable<{ workspace: string; token: string } | undefined>(undefined)
 export const hubBaseUrlStore = writable<string>(DEFAULT_HUB_BASE_URL)
 // Whether the store above is the instance's answer or still the default it was seeded with.
 // It reads as the public hub either way, which is fine for a link and wrong for anything
@@ -218,6 +245,12 @@ export const CODE_COMPLETION_SETTING_NAME = 'codeCompletionSessionEnabled'
 export const COPILOT_SESSION_MODEL_SETTING_NAME = 'copilotSessionModel'
 export const COPILOT_SESSION_PROVIDER_SETTING_NAME = 'copilotSessionProvider'
 export const COPILOT_SESSION_REASONING_SETTING_NAME = 'copilotSessionReasoning'
+export const SCRIPT_GEN_MODEL_SETTING_NAME = 'scriptGenModel'
+export const SCRIPT_GEN_PROVIDER_SETTING_NAME = 'scriptGenProvider'
+export const SCRIPT_GEN_REASONING_SETTING_NAME = 'scriptGenReasoning'
+export const AI_REVIEW_MODEL_SETTING_NAME = 'aiReviewModel'
+export const AI_REVIEW_PROVIDER_SETTING_NAME = 'aiReviewProvider'
+export const AI_REVIEW_REASONING_SETTING_NAME = 'aiReviewReasoning'
 export const formatOnSave = writable<boolean>(
 	getLocalSetting(FORMAT_ON_SAVE_SETTING_NAME) != 'false'
 )

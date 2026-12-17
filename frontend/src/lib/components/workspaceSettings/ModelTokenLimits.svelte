@@ -11,8 +11,10 @@
 	let {
 		aiProviders,
 		limits = $bindable(),
+		settingKey,
 		label,
 		description,
+		tooltip,
 		min,
 		max,
 		getDefault
@@ -20,8 +22,10 @@
 		aiProviders: Exclude<AIConfig['providers'], undefined>
 		/** Overrides keyed `provider:model`; a model on its default has no entry. */
 		limits: Record<string, number>
+		settingKey?: string
 		label: string
-		description: string
+		description?: string
+		tooltip?: string
 		min: number
 		max: number
 		/**
@@ -70,7 +74,7 @@
 </script>
 
 {#if Object.keys(aiProviders).length > 0}
-	<SettingCard {label} {description}>
+	<SettingCard {settingKey} {label} {description} {tooltip}>
 		<div class="flex flex-col gap-3">
 			{#each Object.entries(modelsByProvider).filter(([_, models]) => models.length > 0) as [provider, models] (provider)}
 				{@const isExpanded = !collapsedProviders[provider]}

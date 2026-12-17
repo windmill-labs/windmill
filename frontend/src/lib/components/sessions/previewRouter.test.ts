@@ -4,10 +4,14 @@ import {
 	describeLocation,
 	draftFriendlyLeaf,
 	drawerAnchorFor,
+	imageUrl,
+	parseImageRoute,
 	showsView,
 	itemDisplayName,
 	matchReusablePage,
 	parseArtifactRoute,
+	parseS3FileRoute,
+	s3FileUrl,
 	parsePreviewItemRoute,
 	parsePreviewSelectedId,
 	parseRunFormRoute,
@@ -317,13 +321,19 @@ describe('resolvePreviewTab', () => {
 	})
 
 	it('mounts a run in process, in the workspace its URL names', () => {
-		expect(resolvePreviewTab('/run/01a0?workspace=fork')).toEqual({
+		expect(resolvePreviewTab('/run/019af3c2-1b2a-7c3d-8e4f-5a6b7c8d9e0f?workspace=fork')).toEqual({
 			kind: 'run',
-			jobId: '01a0',
+			jobId: '019af3c2-1b2a-7c3d-8e4f-5a6b7c8d9e0f',
 			workspace: 'fork'
 		})
-		expect(resolvePreviewTab('/run/01a0')).toEqual({ kind: 'run', jobId: '01a0' })
-		expect(resolvePreviewTab('/run/01a0?workspace=fork&view_token=t')).toEqual({ kind: 'iframe' })
+		expect(resolvePreviewTab('/run/019af3c2-1b2a-7c3d-8e4f-5a6b7c8d9e0f')).toEqual({
+			kind: 'run',
+			jobId: '019af3c2-1b2a-7c3d-8e4f-5a6b7c8d9e0f'
+		})
+		expect(
+			resolvePreviewTab('/run/019af3c2-1b2a-7c3d-8e4f-5a6b7c8d9e0f?workspace=fork&view_token=t')
+		).toEqual({ kind: 'iframe' })
+		expect(resolvePreviewTab('/run/..%2F..%2Fsettings')).toEqual({ kind: 'iframe' })
 	})
 
 	it('mounts the runs list in process, for every run or for one item', () => {
@@ -455,6 +465,20 @@ describe('parsePreviewSelectedId', () => {
 	})
 })
 
+describe('s3 file route', () => {
+	it('round-trips a key and its storage, and the primary storage as no storage', () => {
+		for (const file of [
+			{ s3: 'charts/q1 report#2.csv', storage: 'archive' },
+			{ s3: 'a/b/c.png' }
+		]) {
+			const url = s3FileUrl(file)
+			expect(parseS3FileRoute(url)).toEqual(file)
+			expect(resolvePreviewTab(url)).toEqual({ kind: 's3file', file })
+			expect(workspacePageHref(url)).toBeUndefined()
+		}
+	})
+})
+
 describe('artifact route', () => {
 	it('round-trips id and name through artifactUrl → parseArtifactRoute, including special chars', () => {
 		for (const [id, name] of [
@@ -530,5 +554,28 @@ describe('run form route', () => {
 		})
 		expect(parseRunFormRoute('/run/01a0')).toBeNull()
 		expect(parseRunFormRoute('artifact:abc#Plan')).toBeNull()
+	})
+})
+
+describe('image routes', () => {
+	it('round-trips every image source, slashes in a name or URL included', () => {
+		const sources = [
+			{ kind: 'file', name: 'screens/icons/logo.png' },
+			{ kind: 'message', hash: '36976501-1qvb' },
+			{ kind: 'result', workspace: 'admins', jobId: '01a2', format: 'png' },
+			{ kind: 'result', workspace: 'admins', jobId: '01a2', format: 'jpeg', nodeId: 'a' },
+			{
+				kind: 'result',
+				workspace: 'admins',
+				jobId: '01a2',
+				format: 'png',
+				path: ['render_all', 1]
+			},
+			{ kind: 'url', url: '/api/w/admins/job_helpers/load_image_preview?file_key=out/x.png' }
+		] as const
+		for (const source of sources) {
+			expect(parseImageRoute(imageUrl(source, 'My image'))).toEqual({ source, label: 'My image' })
+		}
+		expect(parseImageRoute('image:result/admins/01a2/bmp')).toBeNull()
 	})
 })

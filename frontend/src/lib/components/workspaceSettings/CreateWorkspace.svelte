@@ -5,13 +5,14 @@
 	import { workspaceStore } from '$lib/stores'
 	import { goto } from '$app/navigation'
 	import { page } from '$app/state'
+	import { toSameOriginRelativePath } from '$lib/logoutRedirect'
 
 	interface Props {
 		isFork?: boolean
 	}
 
 	let { isFork = false }: Props = $props()
-	const rd = page.url.searchParams.get('rd')
+	const rd = toSameOriginRelativePath(page.url.searchParams.get('rd'))
 </script>
 
 <CenteredModal title="{isFork ? 'Forking' : 'New'} Workspace" centerVertically={false}>

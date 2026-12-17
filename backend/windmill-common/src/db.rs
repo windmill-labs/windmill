@@ -1,6 +1,6 @@
 use sqlx::{Acquire, PgConnection, PgExecutor, Pool, Postgres, Transaction};
 
-use crate::audit::AuditAuthor;
+use crate::{audit::AuditAuthor, roles::RoleCapabilities};
 
 pub type DB = Pool<Postgres>;
 
@@ -22,6 +22,8 @@ pub struct Authed {
     pub token_prefix: Option<String>,
     /// See `ApiAuthed::mcp_client`.
     pub mcp_client: Option<String>,
+    /// See `ApiAuthed::capabilities`.
+    pub capabilities: Option<RoleCapabilities>,
 }
 
 impl Authed {
@@ -35,6 +37,7 @@ impl Authed {
             folders: &self.folders,
             scopes: &self.scopes,
             token_prefix: &self.token_prefix,
+            capabilities: self.capabilities,
         }
     }
 }
@@ -50,6 +53,7 @@ pub struct AuthedRef<'a> {
     pub folders: &'a Vec<(String, bool, bool)>,
     pub scopes: &'a Option<Vec<String>>,
     pub token_prefix: &'a Option<String>,
+    pub capabilities: Option<RoleCapabilities>,
 }
 
 impl Authable for AuthedRef<'_> {
@@ -64,6 +68,9 @@ impl Authable for AuthedRef<'_> {
     }
     fn is_operator(&self) -> bool {
         *self.is_operator
+    }
+    fn capabilities(&self) -> Option<RoleCapabilities> {
+        self.capabilities
     }
     fn groups(&self) -> &[String] {
         self.groups
@@ -86,6 +93,9 @@ pub trait Authable {
     fn username(&self) -> &str;
     fn is_admin(&self) -> bool;
     fn is_operator(&self) -> bool;
+    /// The role's capabilities as read for the request, `None` if they were not read. Read them
+    /// through `roles::caller_capabilities`, never directly.
+    fn capabilities(&self) -> Option<RoleCapabilities>;
     fn groups(&self) -> &[String];
     fn folders(&self) -> &[(String, bool, bool)];
     fn scopes(&self) -> Option<&[String]>;
@@ -98,6 +108,10 @@ impl Authable for Authed {
 
     fn is_operator(&self) -> bool {
         self.is_operator
+    }
+
+    fn capabilities(&self) -> Option<RoleCapabilities> {
+        self.capabilities
     }
 
     fn groups(&self) -> &[String] {
@@ -217,21 +231,6 @@ impl UserDB {
     where
         T: Authable,
     {
-        let (folders_write, folders_read): &(Vec<_>, Vec<_>) =
-            &authed.folders().into_iter().partition(|x| x.1);
-
-        let mut folders_read = folders_read.clone();
-        folders_read.extend(folders_write.clone());
-
-        // tracing::debug!(
-        //     "Setting role to {} {:?} {:?} {:?} {:?}",
-        //     user,
-        //     authed.username(),
-        //     authed.groups(),
-        //     folders_read,
-        //     folders_write
-        // );
-
         let mut tx = self.db.begin().await?;
 
         if let Some(schema) = PG_SCHEMA.as_ref() {
@@ -241,33 +240,47 @@ impl UserDB {
                 .await?;
         }
 
-        sqlx::query!(
-            "SELECT set_session_context($1, $2, $3, $4, $5, $6)",
-            authed.is_admin(),
-            authed.username(),
-            authed.groups().join(","),
-            authed
-                .groups()
-                .iter()
-                .map(|x| format!("g/{}", x))
-                .collect::<Vec<_>>()
-                .join(","),
-            folders_read
-                .iter()
-                .map(|x| x.0.clone())
-                .collect::<Vec<_>>()
-                .join(","),
-            folders_write
-                .iter()
-                .map(|x| x.0.clone())
-                .collect::<Vec<_>>()
-                .join(",")
-        )
-        .execute(&mut *tx)
-        .await?;
-
+        set_session_context(&mut tx, authed).await?;
         Ok(tx)
     }
+}
+
+/// Makes the rest of the transaction `conn` is in run under `authed`'s row-level security.
+pub async fn set_session_context<T: Authable>(
+    conn: &mut PgConnection,
+    authed: &T,
+) -> Result<(), sqlx::Error> {
+    let (folders_write, folders_read): &(Vec<_>, Vec<_>) =
+        &authed.folders().into_iter().partition(|x| x.1);
+
+    let mut folders_read = folders_read.clone();
+    folders_read.extend(folders_write.clone());
+
+    sqlx::query!(
+        "SELECT set_session_context($1, $2, $3, $4, $5, $6)",
+        authed.is_admin(),
+        authed.username(),
+        authed.groups().join(","),
+        authed
+            .groups()
+            .iter()
+            .map(|x| format!("g/{}", x))
+            .collect::<Vec<_>>()
+            .join(","),
+        folders_read
+            .iter()
+            .map(|x| x.0.clone())
+            .collect::<Vec<_>>()
+            .join(","),
+        folders_write
+            .iter()
+            .map(|x| x.0.clone())
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 pub trait DbExecutor<'b>: Send + Sized + PgExecutor<'b> {

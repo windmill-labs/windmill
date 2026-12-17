@@ -1,6 +1,6 @@
 use sqlx::postgres::Postgres;
 use sqlx::Pool;
-use windmill_test_utils::{initialize_tracing, set_jwt_secret, ApiServer};
+use windmill_test_utils::{initialize_tracing, queued_job_id, set_jwt_secret, ApiServer};
 
 /// Integration test: exercises every explicit-column query in `tarball_workspace`.
 ///
@@ -373,9 +373,11 @@ async fn test_tarball_export_settings_are_admin_only(db: Pool<Postgres>) -> anyh
 
     let (status, body) = export("SECRET_TOKEN").await?;
     assert_eq!(status, 200, "admin denied settings: {body}");
+    assert!(body.contains("AI_CONFIG_SECRET"), "admin got no settings");
+    // The webhook URL carries the receiver's token, so it leaves encrypted.
     assert!(
-        body.contains("WEBHOOK_SECRET") && body.contains("AI_CONFIG_SECRET"),
-        "admin got no settings"
+        body.contains(r#""webhook": "$encrypted:"#) && !body.contains("WEBHOOK_SECRET"),
+        "webhook not exported encrypted: {body}"
     );
 
     // Git sync pushes the workspace to the repo by exporting it under
@@ -389,7 +391,7 @@ async fn test_tarball_export_settings_are_admin_only(db: Pool<Postgres>) -> anyh
         "git-sync",
         300,
         sync_email,
-        &uuid::Uuid::new_v4(),
+        &queued_job_id(&db).await,
         None,
         None,
     )
@@ -397,7 +399,7 @@ async fn test_tarball_export_settings_are_admin_only(db: Pool<Postgres>) -> anyh
     let (status, body) = export(&sync_token).await?;
     assert_eq!(status, 200, "git-sync identity denied settings: {body}");
     assert!(
-        body.contains("WEBHOOK_SECRET"),
+        body.contains("AI_CONFIG_SECRET"),
         "git-sync identity got no settings"
     );
 

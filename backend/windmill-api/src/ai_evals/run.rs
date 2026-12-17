@@ -2,7 +2,7 @@ use super::*;
 
 /// Node id of the agent step. The answer is read back by this id, so it is part of the stored
 /// shape rather than an implementation detail.
-pub const AGENT_NODE_ID: &str = "a";
+pub const AGENT_NODE_ID: &str = windmill_common::flows::EVAL_AGENT_STEP_ID;
 
 /// Node id of the step that assembles what the scorers are handed.
 const PAYLOAD_NODE_ID: &str = "p";
@@ -226,7 +226,7 @@ fn build_run_flow(
         }));
     }
 
-    Ok(serde_json::from_value(serde_json::json!({
+    let flow: windmill_common::flows::FlowValue = serde_json::from_value(serde_json::json!({
         "modules": [
             {
                 "id": CASES_NODE_ID,
@@ -243,7 +243,9 @@ fn build_run_flow(
             // After the loop, so every case has both answered and been scored by the time it runs.
             collect_module(experiment_id),
         ]
-    }))?)
+    }))?;
+    windmill_common::flows::check_no_flow_node_refs(&flow)?;
+    Ok(flow)
 }
 
 /// The agent step, reading its case from the iteration rather than from the flow's arguments.
@@ -429,6 +431,51 @@ async fn resolve_subject(
     })
 }
 
+/// Unsaved edits and past versions run tools no save has checked, so they are held to what the
+/// caller could save at the agent's path: as on an agent write, the deployed tools count only when
+/// the caller may write the agent.
+async fn authorize_subject_tools(
+    authed: &ApiAuthed,
+    db: &DB,
+    user_db: &UserDB,
+    w_id: &str,
+    subject: &EvalSubject,
+    config: &AgentDraft,
+) -> Result<()> {
+    if authed.is_admin || matches!(subject.kind, EvalSubjectKind::Agent) {
+        return Ok(());
+    }
+    let old = if crate::drafts::require_can_write_path(
+        authed,
+        db,
+        user_db,
+        w_id,
+        windmill_common::user_drafts::UserDraftItemKind::Resource,
+        &subject.path,
+    )
+    .await
+    .is_ok()
+    {
+        readable_agent_state(authed, user_db, w_id, &subject.path)
+            .await?
+            .map(|(deployed, _)| serde_json::json!({ "tools": deployed.tools }))
+    } else {
+        None
+    };
+    let mut tx = user_db.clone().begin(authed).await?;
+    windmill_api_auth::composed::authorize_agent_named_runnables(
+        &serde_json::json!({ "tools": config.tools }),
+        old.as_ref(),
+        authed,
+        db,
+        &mut tx,
+        w_id,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// One version of an agent out of its history, in the shape a step runs.
 ///
 /// Read through `user_db` for the agent itself first: a version is the resource as it was, so
@@ -569,6 +616,7 @@ pub async fn run_experiment(
     let mut subject = payload.subject;
     let draft = validate_subject(&subject)?;
     let config = resolve_subject(&authed, &db, &user_db, &w_id, &mut subject, draft).await?;
+    authorize_subject_tools(&authed, &db, &user_db, &w_id, &subject, &config).await?;
 
     // One snapshot of the dataset: the scorers and the cases a run records must be the same
     // revision, or a Save landing between two reads files a run under cases and columns that never
@@ -580,6 +628,28 @@ pub async fn run_experiment(
             "Eval dataset {} has no case to run",
             payload.dataset
         )));
+    }
+
+    // Cases are written by anyone who can write the dataset, and the run resolves their values
+    // with the launcher's token.
+    for (index, case) in cases.iter().enumerate() {
+        let interpolates =
+            |json: &str| windmill_common::variables::untrusted_arg_interpolates(json);
+        if interpolates(&serde_json::to_string(&case.input)?)
+            || case
+                .expected
+                .as_ref()
+                .is_some_and(|e| interpolates(e.get()))
+        {
+            return Err(Error::BadRequest(format!(
+                "Case {} of eval dataset {} holds $var:, $jsonvar:, $res: or $encrypted: \
+                 references or a $WM_* variable name, which an eval run does not resolve. Put \
+                 the value itself in the case, or read the variable inside the script being \
+                 evaluated.",
+                index + 1,
+                payload.dataset
+            )));
+        }
     }
 
     let case_count = cases.len();
@@ -753,7 +823,7 @@ async fn push_run_flow(
     // So the job says what it was evaluating when opened cold from the runs page. Every iteration
     // inherits these, so they are the stamp and nothing bulkier.
     args.insert(
-        "_eval".to_string(),
+        windmill_common::flows::EVAL_RUN_ARG.to_string(),
         serde_json::value::to_raw_value(&serde_json::json!({
             "subject": subject.stamp(),
             "dataset": dataset,

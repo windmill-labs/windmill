@@ -19,6 +19,7 @@
 	import { userStore, workspaceStore, roleCapabilities, usedTriggerKinds } from '$lib/stores'
 	import CenteredPage from '$lib/components/CenteredPage.svelte'
 	import PageHeader from '$lib/components/PageHeader.svelte'
+	import NoDirectDeployAlert from '$lib/components/NoDirectDeployAlert.svelte'
 	import { Button, Alert, EmptyState, Skeleton } from '$lib/components/common'
 	import { LoaderCircle, Plus, Webhook } from 'lucide-svelte'
 	import GithubIcon from '$lib/components/icons/GithubIcon.svelte'
@@ -43,6 +44,7 @@
 
 	let triggers: TriggerW[] = $state([])
 	let loading = $state(true)
+	let canDirectDeploy = $state(false)
 	let serviceAvailable: boolean | undefined = $state(undefined)
 	let serviceSupported = $state(true)
 	let editor: NativeTriggerEditor | undefined = $state()
@@ -229,7 +231,7 @@
 		<div class="max-w-md mx-auto text-center py-12">
 			<h2 class="text-lg font-semibold text-emphasis mb-2">Service not supported</h2>
 			<p class="text-secondary text-xs mb-4">
-				The service "{serviceName}" is not supported for native triggers.
+				The service "{serviceName}" is not supported for integration triggers.
 			</p>
 			<p class="text-xs text-secondary">Supported services: nextcloud</p>
 		</div>
@@ -238,7 +240,7 @@
 	<CenteredPage>
 		<PageHeader
 			title="{serviceConfig?.serviceDisplayName || serviceName} triggers"
-			tooltip="Native triggers managed externally by {serviceConfig?.serviceDisplayName ||
+			tooltip="Integration triggers managed externally by {serviceConfig?.serviceDisplayName ||
 				serviceName}. These are more efficient than regular triggers as they're handled directly by the service provider."
 		>
 			<Button
@@ -246,12 +248,13 @@
 				variant="accent"
 				startIcon={{ icon: Plus }}
 				on:click={() => editor?.openNew()}
-				disabled={!serviceAvailable || !!$triggerLock}
+				disabled={!serviceAvailable || !!$triggerLock || !canDirectDeploy}
 				title={$triggerLock}
 			>
 				New&nbsp;{serviceConfig?.serviceDisplayName || serviceName} trigger
 			</Button>
 		</PageHeader>
+		<NoDirectDeployAlert kind="trigger" onUpdateCanEditStatus={(v) => (canDirectDeploy = v)} />
 
 		{#if serviceAvailable === false}
 			<Alert
@@ -262,7 +265,7 @@
 					{serviceConfig?.serviceDisplayName || serviceName} isn't configured in this workspace yet.
 					<div class="flex gap-2">
 						<Button variant="accent" href="/workspace_settings?tab=native_triggers">
-							Manage native triggers
+							Manage integration triggers
 						</Button>
 						<Button variant="subtle" onclick={() => checkServiceAvailability()}>Retry check</Button>
 					</div>
@@ -305,10 +308,8 @@
 							label: `Add a ${serviceConfig?.serviceDisplayName || serviceName} trigger`,
 							icon: Plus,
 							onClick: () => editor?.openNew(),
-							disabled: !!$triggerLock,
-							title: $triggerLock,
-							aiId: 'native-triggers-empty-add',
-							aiDescription: 'Add native trigger'
+							disabled: !!$triggerLock || !canDirectDeploy,
+							title: $triggerLock
 						}}
 					/>
 				{:else if items?.length}

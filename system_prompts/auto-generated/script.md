@@ -5,6 +5,7 @@
 - A script's inputs are its parameters. Credentials and configuration come in as resource-typed parameters, never hard-coded or read from the environment; the language section below shows how that language declares parameters
 - When no resource type exists for a service, still take its connection as one resource-typed parameter, of a custom type holding the connection fields (base URL, account identifiers, credentials), its secret in a variable the resource references. A custom type is named `c_<name>`, which keeps it apart from a hub type synced later: the parameter takes `RT.C<Name>` in TypeScript, a `c_<name>` TypedDict in Python. A plain string parameter or a variable read inside the code only when the user asks for it: the resource keeps a connection's fields together, lets whoever runs the script pick an existing connection, and keeps the secret out of the arguments a run records. If the instance is reported as not having synced the Windmill Hub's resource types, mention that a superadmin can sync them, since the hub has types for most services. Otherwise, or when the user prefers it to syncing, propose the resource type and ask before creating it
 - A Windmill Hub script takes a resource type the hub publishes, so on an instance that has not synced the hub's types that type is missing: say so, and that a superadmin can sync them, before asking for a resource of it. Hub scripts often declare the type inline (`type Stripe = { token: string }`), which is still the `stripe` resource type; in code you write, name it the way the language section shows (`RT.Stripe` in TypeScript) rather than copying the inline declaration
+- A TypeScript or Python script that calls a language model can reach it through the workspace AI settings instead of an AI resource parameter: the Windmill client's AI settings connection, given to the provider's own library (`openai`, or `anthropic` for Anthropic). It needs no resource and no key, and the workspace's output limits apply. The model must be one enabled there for that provider, Google AI (Gemini) and AWS Bedrock are not served, a script whose `job_token_scopes` restrict its token must include `ai:write`, and it is refused while the AI settings turn workspace models off for flows, agents and scripts. The language section shows the call
 - Libraries are installed automatically - do not show installation instructions
 - In a language with an entrypoint function (TypeScript, Python, Go, Rust, PHP, R, …), name it `main` (`Main` in C#) and do not call it; in TypeScript it must be async. SQL, GraphQL, Bash, PowerShell and Ansible scripts have no `main`: their language section shows how they take arguments
 - Where the language has a Windmill client (`wmill`), use it to interact with the platform
@@ -297,6 +298,23 @@ export async function preprocessor(event: Event) {
 }
 ```
 
+## Language models
+
+To call a model through the workspace AI settings (see the general principles above), give the provider's own library the AI settings connection:
+
+```typescript
+import * as wmill from "windmill-client";
+import OpenAI from "openai";
+import Anthropic from "@anthropic-ai/sdk";
+
+const openai = new OpenAI(wmill.getAiSettingsConnection("openai"));
+const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
+```
+
+`anthropic` gives options for `@anthropic-ai/sdk`; every other provider (`azure_openai`, `mistral`, `groq`, `openrouter`, `customai`, …) gives options for `openai`. For a Claude model on `azure_foundry`, pass `"anthropic"` as the second argument and use `@anthropic-ai/sdk`. The model is one the workspace enables.
+
+With the Vercel AI SDK, `getVercelAiSettingsConnection` takes the same arguments and gives options for `createOpenAI` / `createAnthropic`. With LangChain, spread `getLangchainAiSettingsConnection` into `ChatOpenAI` / `ChatAnthropic`: `new ChatAnthropic({ model, ...wmill.getLangchainAiSettingsConnection("anthropic") })`.
+
 ## S3 Object Operations
 
 Windmill provides built-in support for S3-compatible storage operations. The `wmill.S3Object` type covers both the `s3://storage/key` URI form (`s3:///key` for the workspace default storage) and the `{ s3, storage? }` record form — always use it instead of redefining your own.
@@ -427,6 +445,24 @@ export async function preprocessor(event: Event) {
   };
 }
 ```
+
+## Language models
+
+To call a model through the workspace AI settings (see the general principles above), give the provider's own library the AI settings connection:
+
+```typescript
+//native
+import * as wmill from "windmill-client";
+import OpenAI from "openai";
+import Anthropic from "@anthropic-ai/sdk";
+
+const openai = new OpenAI(wmill.getAiSettingsConnection("openai"));
+const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
+```
+
+`anthropic` gives options for `@anthropic-ai/sdk`; every other provider (`azure_openai`, `mistral`, `groq`, `openrouter`, `customai`, …) gives options for `openai`. For a Claude model on `azure_foundry`, pass `"anthropic"` as the second argument and use `@anthropic-ai/sdk`. The model is one the workspace enables.
+
+With the Vercel AI SDK, `getVercelAiSettingsConnection` takes the same arguments and gives options for `createOpenAI` / `createAnthropic`. With LangChain, spread `getLangchainAiSettingsConnection` into `ChatOpenAI` / `ChatAnthropic`: `new ChatAnthropic({ model, ...wmill.getLangchainAiSettingsConnection("anthropic") })`.
 
 ## S3 Object Operations
 
@@ -563,6 +599,23 @@ import * as wmill from "windmill-client";
 **Prefer `windmill-client` over raw `fetch` for anything that talks to Windmill** — reading resources/variables/states, running scripts and flows, S3 object operations, etc. It handles auth, the workspace, and the base URL for you. Reserve `fetch` for calling *external* HTTP APIs that aren't Windmill.
 
 The full `windmill-client` API reference (every exported function and its signature) is included below — consult it for the exact method instead of guessing or falling back to `fetch`.
+
+## Language models
+
+To call a model through the workspace AI settings (see the general principles above), give the provider's own library the AI settings connection:
+
+```typescript
+import * as wmill from "windmill-client";
+import OpenAI from "npm:openai";
+import Anthropic from "npm:@anthropic-ai/sdk";
+
+const openai = new OpenAI(wmill.getAiSettingsConnection("openai"));
+const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
+```
+
+`anthropic` gives options for `@anthropic-ai/sdk`; every other provider (`azure_openai`, `mistral`, `groq`, `openrouter`, `customai`, …) gives options for `openai`. For a Claude model on `azure_foundry`, pass `"anthropic"` as the second argument and use `@anthropic-ai/sdk`. The model is one the workspace enables.
+
+With the Vercel AI SDK, `getVercelAiSettingsConnection` takes the same arguments and gives options for `createOpenAI` / `createAnthropic`. With LangChain, spread `getLangchainAiSettingsConnection` into `ChatOpenAI` / `ChatAnthropic`: `new ChatAnthropic({ model, ...wmill.getLangchainAiSettingsConnection("anthropic") })`.
 
 ## Preprocessor Scripts
 
@@ -1196,6 +1249,21 @@ def preprocessor(event: Event):
     }
 ```
 
+## Language models
+
+To call a model through the workspace AI settings (see the general principles above), give the provider's own library the AI settings connection:
+
+```python
+import wmill
+from openai import OpenAI
+from anthropic import Anthropic
+
+openai_client = OpenAI(**wmill.get_ai_settings_connection("openai"))
+anthropic_client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
+```
+
+`anthropic` gives arguments for `anthropic.Anthropic`; every other provider (`azure_openai`, `mistral`, `groq`, `openrouter`, `customai`, …) gives arguments for `openai.OpenAI`. For a Claude model on `azure_foundry`, pass `"anthropic"` as the second argument and use `anthropic.Anthropic`. The model is one the workspace enables.
+
 ## S3 Object Operations
 
 Windmill provides built-in support for S3-compatible storage operations.
@@ -1254,9 +1322,28 @@ main <- function(x, name = "default", flag = TRUE) {
 
 **Important:**
 - The `main` function is required
-- Use `library()` to load packages — they are resolved and installed automatically
+- Use `library()` to load packages — they are resolved and installed automatically, as are packages used through `pkg::fun()`, `require()` and `requireNamespace()`
+- A deployed script runs with the package versions locked when it was deployed
 - `jsonlite` is always available (used internally for argument parsing)
 - Return values must be JSON-serializable
+
+## Package versions
+
+Pin a package to an exact version with a `# pin: package@version` comment, on its `library()` line or on a line of its own. A pin also applies to packages the script only uses through another package, and to `jsonlite`:
+
+```r
+library(xgboost) # pin: xgboost@1.7.8.1
+# pin: Matrix@1.6-5
+# pin: jsonlite@1.8.8
+
+main <- function() {
+    # ...
+}
+```
+
+Packages without a pin resolve to the latest version the repository has for the worker's R version. A pinned version older than the repository's latest is built from source.
+
+A workspace can instead fix every version in a shared `renv.lock` (workspace dependencies, language R). A script uses a named one with `# renv_lock: name`, and the workspace's default one applies to R scripts that name none; `# renv_lock:` with no name opts out of the default. Such a script runs with exactly the lock's versions, never resolved again, so a package it uses must be in that lock.
 
 ## Parameters
 
@@ -1278,6 +1365,21 @@ main <- function(
     # ...
 }
 ```
+
+## Sharing code between scripts
+
+`source()` another R script of the workspace by its path, absolute (`/f/folder/helpers`) or relative to the script (`./helpers`, `../shared/consts`), with or without the `.r` extension:
+
+```r
+source("./helpers")          # f/my_folder/helpers
+source("/f/shared/consts")
+
+main <- function(x) {
+    clean(x)                 # defined in f/my_folder/helpers
+}
+```
+
+The sourced script is the latest deployed version, read with the permissions of the job, and the packages it loads are installed with the script's own. In a flow, an inline step resolves relative paths from the flow's own path, as if it were a folder: in flow `f/team/pipeline`, `./helpers` is `f/team/pipeline/helpers` and `../helpers` is `f/team/helpers`. A string path starting with `/f/` or `/u/` must name a script; one starting with `./` or `../` that names no script, such as a file a previous flow step wrote, is left to R. Keep `main` out of the scripts you source: the last definition of `main` is the one that runs.
 
 ## Resources and Variables
 
@@ -1319,7 +1421,10 @@ Control execution behavior with comment annotations:
 #renv_verbose = true        # Show verbose renv output during resolution
 #renv_install_verbose = true # Show verbose output during package installation
 #sandbox = true              # Run in nsjail sandbox (requires nsjail)
+#r: 3.6                      # Fail unless the worker runs R 3.6.x
 ```
+
+`#r:` takes a version prefix (`3`, `3.6` or `3.6.2`) and only checks: a run on a worker whose R does not match fails at once. Each worker runs one R, the one at `RSCRIPT_PATH`, so a script needing another R is routed with a worker tag to a worker group whose `RSCRIPT_PATH` points to it. Its dependency jobs should run there too (the worker tag, or the instance's dependency job tag): a lock resolved under another R can hold versions the requested R cannot install. On an old R, the repository's latest version of a package may no longer support it: pin the versions the script needs with `# pin:`.
 
 
 # Rust
@@ -1620,6 +1725,46 @@ async runScriptByHashAsync(hash_: string, args: Record<string, any> | null = nul
 async runFlowAsync(path: string | null, args: Record<string, any> | null, scheduledInSeconds: number | null = null, // can only be set to false if this the job will be fully await and not concurrent with any other job // as otherwise the child flow and its own child will store their state in the parent job which will // lead to incorrectness and failures doNotTrackInParent: boolean = true, tag: string | null = null): Promise<string>
 
 /**
+ * Run the deployed flow at `path` with some of its steps overridden, wait for it and return
+ * its result. Meant for test scripts.
+ * 
+ * Each entry of `steps` maps a step id to either:
+ * - a value: the step is skipped and returns that value, or
+ * - a function exported from the calling script's own file: the step runs that function
+ *   instead of its own code, with the step's inputs as arguments (matched by name).
+ * 
+ * A step inside a subflow is named by the path of step ids to it, `"sub:inner"` for step `inner`
+ * of the subflow that step `sub` calls. It applies to every call of that subflow made by the
+ * tested flow and by the subflows it overrides; a subflow left as is still calls the deployed
+ * one. Those subflows, and each one on the way to an override, run as you rather than as their
+ * on-behalf-of identity. Result caching is off for the whole test run.
+ * 
+ * The flow's preprocessor does not run: `args` are what the flow receives after it. A subflow
+ * never runs its own preprocessor, in a test or not. AI agent
+ * tools cannot be overridden; override the agent step instead.
+ * 
+ * @example
+ * export function fakeFetch(url: string) { return { status: 200 } }
+ * export async function main() {
+ *   const result = await wmill.testFlow("f/flows/sync", { user: "a" }, {
+ *     fetch_users: fakeFetch,   // replaced logic
+ *     send_email: "sent",       // mocked result
+ *   });
+ * }
+ * @param path - Flow path in Windmill
+ * @param args - Arguments to pass to the flow
+ * @param steps - Step id to mocked result, or to the function replacing the step
+ * @param verbose - Enable verbose logging
+ * @returns Flow execution result
+ */
+async testFlow(path: string, args: Record<string, any> | null = null, steps: Record<string, any> = {}, verbose: boolean = false): Promise<any>
+
+/**
+ * Like {@link testFlow}, but returns the job id without waiting for the flow to complete.
+ */
+async testFlowAsync(path: string, args: Record<string, any> | null = null, steps: Record<string, any> = {}): Promise<string>
+
+/**
  * Resolve a resource value in case the default value was picked because the input payload was undefined
  * @param obj resource value or path of the resource under the format `$res:path`
  * @returns resource value
@@ -1811,10 +1956,17 @@ async getPresignedS3PublicUrl(s3Objects: S3Object, { baseUrl, expirySecs }: { ba
 
 /**
  * Get URLs needed for resuming a flow after this step
+ * 
+ * Send `approvalPage` to people who approve: the approval page enforces the step's
+ * approval conditions (sign-in required, required groups, self-approval disabled).
+ * `resume` and `cancel` are standalone capability URLs for programmatic use: whoever
+ * holds one can resume or cancel the step, and the approval conditions are not checked.
+ * 
  * @param approver approver name
  * @param flowLevel if true, generate resume URLs for the parent flow instead of the specific step.
  *                  This allows pre-approvals that can be consumed by any later suspend step in the same flow.
- * @returns approval page UI URL, resume and cancel API URLs for resuming the flow
+ * @returns approval page UI URL (enforces approval conditions), resume and cancel API URLs
+ *          (bypass approval conditions)
  */
 async getResumeUrls(approver?: string, flowLevel?: boolean): Promise<{
   approvalPage: string;
@@ -1829,6 +1981,47 @@ async getResumeUrls(approver?: string, flowLevel?: boolean): Promise<{
  * @returns jwt token
  */
 async getIdToken(audience: string, expiresIn?: number): Promise<string>
+
+/**
+ * Options for a provider's own client library that send its calls through the models
+ * enabled in the workspace AI settings, with their limits, instead of an AI resource.
+ * `anthropic` gives options for `@anthropic-ai/sdk`, every other provider for `openai`;
+ * `library` overrides that, for Claude models on `azure_foundry`.
+ * Google AI and AWS Bedrock are not served.
+ * @example
+ * const openai = new OpenAI(wmill.getAiSettingsConnection("openai"));
+ * const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
+ * const foundryClaude = new Anthropic(wmill.getAiSettingsConnection("azure_foundry", "anthropic"));
+ */
+getAiSettingsConnection<
+  P extends AiSettingsProvider,
+  L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
+>(provider: P, library?: L): L extends "anthropic" ? AnthropicConnection : OpenAiConnection
+
+/**
+ * `getAiSettingsConnection` laid out for the Vercel AI SDK: `@ai-sdk/anthropic` for
+ * `anthropic`, `@ai-sdk/openai` for every other provider; `library` overrides that.
+ * @example
+ * const openai = createOpenAI(wmill.getVercelAiSettingsConnection("openai"));
+ * const anthropic = createAnthropic(wmill.getVercelAiSettingsConnection("anthropic"));
+ */
+getVercelAiSettingsConnection<
+  P extends AiSettingsProvider,
+  L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
+>(provider: P, library?: L): L extends "anthropic" ? VercelAnthropicConnection : VercelOpenAiConnection
+
+/**
+ * `getAiSettingsConnection` laid out for LangChain: fields for `ChatAnthropic` from
+ * `@langchain/anthropic` for `anthropic`, `ChatOpenAI` from `@langchain/openai` for every
+ * other provider; `library` overrides that.
+ * @example
+ * const gpt = new ChatOpenAI({ model: "gpt-5", ...wmill.getLangchainAiSettingsConnection("openai") });
+ * const claude = new ChatAnthropic({ model: "claude-sonnet-4-5", ...wmill.getLangchainAiSettingsConnection("anthropic") });
+ */
+getLangchainAiSettingsConnection<
+  P extends AiSettingsProvider,
+  L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
+>(provider: P, library?: L): L extends "anthropic" ? LangchainAnthropicConnection : LangchainOpenAiConnection
 
 /**
  * Convert a base64-encoded string to Uint8Array
@@ -1998,6 +2191,11 @@ waitForApproval(options?: { timeout?: number; form?: object; selfApproval?: bool
  * `resume` and `cancel` are step-bound; `approvalPage` is not — it opens the job's
  * approval page, which acts on whichever approval is pending when it is used.
  * 
+ * Only `approvalPage` enforces the step's approval conditions (e.g. `selfApproval:
+ * false`). `resume` and `cancel` are standalone capability URLs: whoever holds one
+ * can resume or cancel the step. When the step sets approval conditions, send
+ * `approvalPage` to approvers instead (the example below assumes none).
+ * 
  * @example
  * const urls = await step("urls", () => getApprovalUrls("manager"));
  * await step("notify", () => sendEmail(urls.resume, urls.cancel));
@@ -2138,11 +2336,14 @@ def get_client() -> httpx.Client
 # Args:
 #     endpoint: API endpoint path
 #     raise_for_status: Whether to raise an exception on HTTP errors
+#     retry_transient: Retry on 429 and 502-504 with exponential backoff, honoring
+#         Retry-After. Pass False for an endpoint with a side effect.
+#     retry_budget: Most seconds to spend sleeping between retries (at most 15)
 #     **kwargs: Additional arguments passed to httpx.get
 # 
 # Returns:
 #     HTTP response object
-def get(endpoint, raise_for_status = True, **kwargs) -> httpx.Response
+def get(endpoint, raise_for_status = True, *, retry_transient: bool = True, retry_budget: float | None = None, **kwargs) -> httpx.Response
 
 # Make an HTTP POST request to the Windmill API.
 # 
@@ -2176,6 +2377,16 @@ def run_script_by_hash_async(hash_: str, args: dict = None, scheduled_in_secs: i
 
 # Create a flow job and return its job id.
 def run_flow_async(path: str, args: dict = None, scheduled_in_secs: int = None, do_not_track_in_parent: bool = True, tag: str = None) -> str
+
+# Start the deployed flow at ``path`` with some steps overridden and return its job id.
+# 
+# See ``test_flow`` for ``steps``.
+def test_flow_async(path: str, args: dict = None, steps: dict = None) -> str
+
+# Run the deployed flow at ``path`` with some steps overridden and return its result.
+# 
+# See the module-level ``test_flow``.
+def test_flow(path: str, args: dict = None, steps: dict = None, timeout: dt.timedelta | int | float | None = None, verbose: bool = False, assert_result_is_not_none: bool = False) -> Any
 
 # Run script by path synchronously and return its result.
 def run_script_by_path(path: str, args: dict = None, timeout: dt.timedelta | int | float | None = None, verbose: bool = False, cleanup: bool = True, assert_result_is_not_none: bool = False, tag: str = None) -> Any
@@ -2246,6 +2457,18 @@ def get_root_job_id(job_id: str | None = None) -> dict
 # Returns:
 #     JWT token string
 def get_id_token(audience: str, expires_in: int | None = None) -> str
+
+# Keyword arguments for a provider's own client library that send its calls through
+# the models enabled in the workspace AI settings, with their limits, instead of an AI
+# resource. ``anthropic`` gives arguments for ``anthropic.Anthropic``, every other
+# provider for ``openai.OpenAI``; ``library`` overrides that, for Claude models on
+# ``azure_foundry``. Google AI and AWS Bedrock are not served.
+# 
+# Example:
+#     >>> client = OpenAI(**wmill.get_ai_settings_connection("openai"))
+#     >>> client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
+#     >>> client = Anthropic(**wmill.get_ai_settings_connection("azure_foundry", "anthropic"))
+def get_ai_settings_connection(provider: AiSettingsProvider, library: Optional[Literal['openai', 'anthropic']] = None) -> dict
 
 # Get the status of a job.
 # 
@@ -2540,6 +2763,12 @@ def get_shared_state(path: str = 'state.json') -> None
 
 # Get URLs needed for resuming a flow after suspension.
 # 
+# Send ``approvalPage`` to people who approve: the approval page enforces the
+# step's approval conditions (sign-in required, required groups, self-approval
+# disabled). ``resume`` and ``cancel`` are standalone capability URLs for
+# programmatic use: whoever holds one can resume or cancel the step, and the
+# approval conditions are not checked.
+# 
 # Args:
 #     approver: Optional approver name
 #     flow_level: If True, generate resume URLs for the parent flow instead of the
@@ -2551,6 +2780,11 @@ def get_shared_state(path: str = 'state.json') -> None
 def get_resume_urls(approver: str = None, flow_level: bool = None) -> dict
 
 # Get the resume URLs bound to one ``wait_for_approval`` step of this workflow.
+# 
+# Only ``approvalPage`` enforces the step's approval conditions (e.g.
+# ``self_approval=False``). ``resume`` and ``cancel`` are standalone capability
+# URLs: whoever holds one can resume or cancel the step. When the step sets
+# approval conditions, send ``approvalPage`` to approvers instead.
 # 
 # Args:
 #     step_key: Checkpoint key of the approval step, as passed to

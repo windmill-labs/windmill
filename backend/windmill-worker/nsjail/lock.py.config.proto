@@ -17,7 +17,7 @@ rlimit_nofile: 10000
 envar: "HOME=/tmp"
 envar: "LD_LIBRARY_PATH=/usr/local/lib:$LD_LIBRARY_PATH"
 
-cwd: "{JOB_DIR}"
+cwd: "{STAGING_DIR}"
 
 clone_newnet: false
 clone_newuser: {CLONE_NEWUSER}
@@ -98,23 +98,17 @@ mount {
 
 {TMP_MOUNT_BLOCK}
 
-# requirements.in -> requirements.txt, cwd of uv
+# requirements.in -> requirements.txt, cwd of uv. A directory of its own, not the job
+# dir: the worker takes back requirements.txt and discards the rest.
 mount {
-    src: "{JOB_DIR}"
-    dst: "{JOB_DIR}"
+    src: "{STAGING_DIR}"
+    dst: "{STAGING_DIR}"
     is_bind: true
     rw: true
 }
 
-# shared uv cache: resolution metadata + where sdist build backends run
-# (builds-v0/). Writable, as the install jail's target already is; a poisoned
-# shared cache is the known residual, not a new one.
-mount {
-    src: "{UV_CACHE_DIR}"
-    dst: "{UV_CACHE_DIR}"
-    is_bind: true
-    rw: true
-}
+# No uv cache mount: the worker-wide cache stays out of jailed resolutions.
+# uv runs with --no-cache and keeps a throwaway cache in this jail's /tmp.
 
 mount {
     src: "{PY_INSTALL_DIR}"

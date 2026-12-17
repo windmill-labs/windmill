@@ -1,5 +1,6 @@
 import { AI_DECISION_SCHEMA } from '../../flows/flowInfers'
 import type {
+	ChatCompletionContentPart,
 	ChatCompletionFunctionTool,
 	ChatCompletionMessageFunctionToolCall,
 	ChatCompletionMessageParam
@@ -18,7 +19,7 @@ import {
 	type PreviewCardKind
 } from './itemPreview'
 
-// The tool modules that import this one (workspaceTools, flow/core, global/core, ...)
+// The tool modules that import this one (global/core, ...)
 // call createToolDef and read SPECIAL_MODULE_IDS at *module scope*, so if a chunk cycle
 // ever reaches this file they evaluate against uninitialized bindings and the app dies
 // on load. Keep the import list here shallow. See docs/frontend-import-cycles.md.
@@ -38,33 +39,24 @@ import { get } from 'svelte/store'
 import type { PasteAttachment } from './pasteTokens'
 import { dataUrlToImagePart, type AttachedImage } from './imageUtils'
 import type { AttachedTextFile } from './textFileUtils'
-import type { CodePieceElement, ContextElement, FlowModuleCodePieceElement } from './context'
-import { isUserContextPath } from './context'
+import type { ContextElement } from './context'
+import type { ProviderErrorSummary } from '../providerError'
 import { workspaceStore } from '$lib/stores'
-import type { ExtendedOpenFlow } from '$lib/components/flows/types'
-import { findModuleInFlow, findModuleInModules } from '$lib/components/flows/flowTree'
+import { findModuleInFlow } from '$lib/components/flows/flowTree'
 import { agentTestInputTransforms } from '$lib/components/flows/agentFormFields'
-import type { FunctionParameters } from 'openai/resources/shared.mjs'
 import { z } from 'zod'
 import {
 	ScriptService,
-	FlowService,
 	IntegrationService,
 	JobService,
 	type Job,
 	type CompletedJob,
 	type FlowValue,
 	type FlowModule,
-	type ScriptLang,
-	type Script,
-	type Flow
+	type ScriptLang
 } from '$lib/gen'
-import uFuzzy from '@leeoniya/ufuzzy'
-import { emptyString } from '$lib/utils'
 import { logFeatureUsage, logHubScriptPick } from '$lib/utils/featureUsage'
 import { forLater } from '$lib/forLater'
-import { scriptLangToEditorLang } from '$lib/scripts'
-import { getCurrentModel } from '$lib/aiStore'
 import {
 	isRunTool,
 	ownerRoot,
@@ -75,41 +67,13 @@ import {
 	type ScopeDecision,
 	type WorkingScope
 } from './workingScope'
-import type { editor as meditor } from 'monaco-editor'
 import { pendingFolderInstructions, type FolderInstructionsContext } from './folderInstructions'
 import type { WebSearchSource } from './webSearchResult'
+import type { S3FileRef } from '$lib/components/sessions/previewRouter'
 import { runOnServer } from './global/backendSessionTools'
-
-// Prettify function for code arguments - extracts and formats code from JSON
-function prettifyCodeArguments(content: string): string {
-	let codeContent = content
-
-	// If it's a JSON string, try to extract the code property
-	if (typeof content === 'string' && content.trim().startsWith('{')) {
-		try {
-			const parsed = JSON.parse(content)
-			if (parsed.code) {
-				codeContent = parsed.code
-			}
-		} catch {
-			// If JSON is incomplete during streaming, try to extract manually
-			// Remove leading { "code": " or {"code":"
-			codeContent = content.replace(/^\{\s*"code"\s*:\s*"/, '')
-			// Remove trailing } if it exists
-			codeContent = codeContent.replace(/"\s*}\s*$/, '')
-		}
-	}
-
-	// Convert escaped newlines to actual newlines
-	codeContent = codeContent.replace(/\\n/g, '\n')
-
-	// Convert other common escape sequences
-	codeContent = codeContent.replace(/\\t/g, '\t')
-	codeContent = codeContent.replace(/\\"/g, '"')
-	codeContent = codeContent.replace(/\\\\/g, '\\')
-
-	return codeContent
-}
+import { mcpUnavailableMessage } from './global/mcpUnavailable'
+import { isAgentStream } from '../../aiAgentResult'
+import { hubPicksIn, sentAllowed, type HubPicks } from '$lib/hubPicks'
 
 function decodeEscapedToolString(content: string): string {
 	return content
@@ -265,7 +229,6 @@ function prettifyModuleValue(content: string): string {
 
 // Map of tool names to their prettify functions
 export const TOOL_PRETTIFY_MAP: Record<string, (content: string) => string> = {
-	edit_code: prettifyCodeArguments,
 	set_module_code: prettifySetModuleCode,
 	patch_flow_json: prettifyPatchFlowJson,
 	patch_file: prettifyPatchFile,
@@ -352,166 +315,19 @@ export const extractAllModules = (modules: FlowModule[]): FlowModule[] => {
 		return [m]
 	})
 }
-
-const applyCodePieceToCodeContext = (codePieces: CodePieceElement[], codeContext: string) => {
-	let code = codeContext.split('\n')
-	let shiftOffset = 0
-	codePieces.sort((a, b) => a.startLine - b.startLine)
-	for (const codePiece of codePieces) {
-		code.splice(codePiece.endLine + shiftOffset, 0, '[#END]')
-		code.splice(codePiece.startLine + shiftOffset - 1, 0, '[#START]')
-		shiftOffset += 2
-	}
-	return code.join('\n')
-}
-
-export function applyCodePiecesToFlowModules(
-	codePieces: FlowModuleCodePieceElement[],
-	flowModules: FlowModule[]
-): FlowModule[] {
-	const moduleCodePieces = new Map<string, FlowModuleCodePieceElement[]>()
-	for (const codePiece of codePieces) {
-		const moduleId = codePiece.id
-		if (!moduleCodePieces.has(moduleId)) {
-			moduleCodePieces.set(moduleId, [])
-		}
-		moduleCodePieces.get(moduleId)!.push(codePiece)
-	}
-
-	// Clone modules to avoid mutation
-	const modifiedModules = JSON.parse(JSON.stringify(flowModules))
-
-	// Apply code pieces to each module
-	for (const [moduleId, pieces] of moduleCodePieces) {
-		const module = findModuleInModules(modifiedModules, moduleId)
-		if (module && module.value.type === 'rawscript' && module.value.content) {
-			module.value.content = applyCodePieceToCodeContext(
-				pieces as unknown as CodePieceElement[],
-				module.value.content
-			)
-		}
-	}
-
-	return modifiedModules
-}
-
-export function buildContextString(selectedContext: ContextElement[]): string {
-	const dbTemplate = `- {title}: SCHEMA: \n{schema}\n`
-	const codeTemplate = `
-	- {title}:
-	\`\`\`{language}
-	{code}
-	\`\`\`
-	`
-
-	let dbContext = 'DATABASES:\n'
-	let diffContext = 'DIFF:\n'
-	let flowModuleContext = 'FOCUSED FLOW MODULES IDS:\n'
-	let codeContext = 'CODE:\n'
-	let errorContext = `
-	ERROR:
-	{error}
-	`
-	let hasCode = false
-	let hasDb = false
-	let hasDiff = false
-	let hasFlowModule = false
-	let hasError = false
-	let workspaceItemsContext = ''
-
-	let result = '\n\n'
-	for (const context of selectedContext) {
-		if (context.type === 'code') {
-			hasCode = true
-			codeContext += codeTemplate
-				.replace('{title}', context.title)
-				.replace('{language}', scriptLangToEditorLang(context.lang))
-				.replace(
-					'{code}',
-					applyCodePieceToCodeContext(
-						selectedContext.filter((c) => c.type === 'code_piece'),
-						context.content
-					)
-				)
-		} else if (context.type === 'error') {
-			if (hasError) {
-				throw new Error('Multiple error contexts provided')
-			}
-			hasError = true
-			errorContext = errorContext.replace('{error}', context.content)
-		} else if (context.type === 'db') {
-			hasDb = true
-			dbContext += dbTemplate
-				.replace('{title}', context.title)
-				.replace('{schema}', context.schema?.stringified ?? 'to fetch with get_db_schema')
-			dbContext += '\n'
-		} else if (context.type === 'diff') {
-			hasDiff = true
-			const diff = JSON.stringify(context.diff)
-			diffContext += (diff.length > 3000 ? diff.slice(0, 3000) + '...' : diff) + '\n'
-		} else if (context.type === 'flow_module') {
-			hasFlowModule = true
-			flowModuleContext += `${context.id}\n`
-		} else if (context.type === 'workspace_script') {
-			if (!workspaceItemsContext) {
-				workspaceItemsContext = 'SELECTED WORKSPACE ITEMS:\n'
-			}
-			workspaceItemsContext += `- type: script, path: ${context.path}\n`
-		} else if (context.type === 'workspace_flow') {
-			if (!workspaceItemsContext) {
-				workspaceItemsContext = 'SELECTED WORKSPACE ITEMS:\n'
-			}
-			workspaceItemsContext += `- type: flow, path: ${context.path}\n`
-		} else if (context.type === 'workspace_app') {
-			if (!workspaceItemsContext) {
-				workspaceItemsContext = 'SELECTED WORKSPACE ITEMS:\n'
-			}
-			workspaceItemsContext += `- type: raw_app, path: ${context.path}\n`
-		} else if (context.type === 'workspace_folder') {
-			if (!workspaceItemsContext) {
-				workspaceItemsContext = 'SELECTED WORKSPACE ITEMS:\n'
-			}
-			workspaceItemsContext += `- type: ${isUserContextPath(context.path) ? 'user' : 'folder'}, path: ${context.path}\n`
-		} else if (context.type === 'workspace_run') {
-			if (!workspaceItemsContext) {
-				workspaceItemsContext = 'SELECTED WORKSPACE ITEMS:\n'
-			}
-			workspaceItemsContext += `- type: run, id: ${context.id}, of: ${context.path}\n`
-		}
-	}
-
-	if (hasCode) {
-		result += '\n' + codeContext
-	}
-	if (hasError) {
-		result += '\n' + errorContext
-	}
-	if (hasDb) {
-		result += '\n' + dbContext
-	}
-	if (hasDiff) {
-		result += '\n' + diffContext
-	}
-	if (hasFlowModule) {
-		result += '\n' + flowModuleContext
-	}
-	if (workspaceItemsContext) {
-		result += '\n' + workspaceItemsContext
-	}
-
-	return result
-}
-
 type BaseDisplayMessage = {
 	content: string
 	contextElements?: ContextElement[]
-	snapshot?: { type: 'flow'; value: ExtendedOpenFlow } | { type: 'app'; value: number }
 }
 
 export type UserDisplayMessage = BaseDisplayMessage & {
 	role: 'user'
 	index: number // Used to match index with actual chat messages
+	/** The operating workspace the message was sent from, whose AI provider received it. */
+	workspace?: string
 	error?: boolean
+	/** What the provider answered when this turn failed, shown under the message. */
+	errorDetail?: ProviderErrorSummary
 	// Collapsed big-paste blobs referenced by tokens in `content`. Lets the
 	// bubble render/expand chips; the LLM message stores the expanded text.
 	pastes?: PasteAttachment[]
@@ -525,6 +341,8 @@ export type UserDisplayMessage = BaseDisplayMessage & {
 	// The client authored this turn itself (background-job auto-resume), not the
 	// user — ArrowUp recall must skip it.
 	synthetic?: boolean
+	// Restored from a session backup: naming a host here does not allow reaching it.
+	fromBackup?: boolean
 	// The scope the turn was sent in, `null` for the whole workspace; absent outside sessions.
 	workingIn?: string[] | null
 }
@@ -577,6 +395,89 @@ export type UserQuestionDisplay = {
 	selectedChoices?: string[] // canonical answer (new code writes only this)
 	selectedChoice?: string // legacy/read-only: pre-multiselect persisted history
 	canceled?: boolean
+}
+
+/** A flow run's approval step, shown as a card the user approves or denies it on. */
+export type ApprovalRequestDisplay = {
+	workspace: string
+	jobId: string
+	flowPath?: string
+	/** The step's own description, as the approval page shows it. */
+	description?: unknown
+	/** The step's form with its options merged in. Dropped once the card is answered, so the
+	 * transcript keeps only the values sent. */
+	schema?: Record<string, any>
+	/** What the form opens with: the step's defaults under the model's payload. Once answered,
+	 * what was sent. */
+	args: Record<string, any>
+	/** What the model asked for; the user may still choose otherwise. */
+	proposed: 'approve' | 'deny'
+	reason?: string
+	answered?: { approved: boolean }
+	canceled?: boolean
+}
+
+export type ApprovalAnswer = { approved: boolean; payload: Record<string, any>; reason?: string }
+
+/** What the AI asks the user to type into the secret card. The value itself never appears
+ * here or anywhere else in the transcript: the card saves it as a secret variable and the
+ * chat only ever learns the variable's path. */
+export type SecretRequest = {
+	workspace: string
+	/** The resource's path when `resource` is set, else the secret variable's. */
+	path: string
+	/** What the user is giving or connecting, as they would name it ("OpenAI API key",
+	 * "OpenAI"). */
+	label: string
+	description?: string
+	/** The steps to get it at the user's provider, written by the AI as markdown. */
+	helpText?: string
+	/** Set to connect a service: one confirmation saves the secrets and creates the resource. */
+	resource?: SecretRequestResource
+	/** The user asked to replace what is at `path`. Without it, `request_secret` refuses a
+	 * taken path before the card shows. */
+	replace?: boolean
+}
+
+export type SecretRequestResource = {
+	type: string
+	/** The non-secret fields the AI prepared, which the user can correct on the card. */
+	value: Record<string, unknown>
+	/** The fields the user types, each saved as a secret variable the resource references. A
+	 * field without a label is shown by its key (`secretFieldsOf`). */
+	secretFields: { field: string; label?: string }[]
+	/** Set for a type the card can also take as a connection string, which it splits in the
+	 * browser: the user switches between the string and the fields, and `true` opens on the
+	 * string. */
+	connectionString?: boolean
+}
+
+/** `path` is the resource's or the variable's, as in the request; `variables` holds the
+ * secrets. */
+export type SecretRequestOutcome = {
+	path: string
+	replaced: boolean
+	variables: string[]
+	/** The saved resource's connection check, for a type that has one. */
+	check?: { ok: true } | { ok: false; error: string }
+}
+
+/** What the user confirmed on the card. `secrets` is keyed by secret field (`""` for a bare
+ * variable); `fields` is the resource's non-secret value as the user left it. */
+export type SecretSubmission = {
+	path: string
+	replace: boolean
+	/** The user confirmed replacing their own drafts at the paths the card saves to. */
+	replaceDrafts?: boolean
+	secrets: Record<string, string>
+	fields?: Record<string, unknown>
+}
+
+export type SecretRequestDisplay = SecretRequest & {
+	saved?: SecretRequestOutcome
+	canceled?: boolean
+	/** The turn stopped while its save was in flight; the save settles it when it lands. */
+	saving?: boolean
 }
 
 // The single place that understands the legacy answer shape: new code writes
@@ -704,6 +605,8 @@ export type ToolDisplayMessage = {
 	autoCollapseDetails?: boolean
 	isStreamingArguments?: boolean
 	toolName?: string
+	/** A `read_workspace_item` call that found an agent: the tool's `type` only says resource. */
+	readsAgent?: boolean
 	/** What marks this row with its provider. Recorded rather than looked up, because the
 	 * server listing lives only in memory and a reloaded transcript does not have it. The
 	 * workspace rides along: a chat is readable from any workspace, and the same path names
@@ -714,6 +617,8 @@ export type ToolDisplayMessage = {
 	showFade?: boolean
 	actions?: ToolDisplayAction[]
 	userQuestion?: UserQuestionDisplay
+	secretRequest?: SecretRequestDisplay
+	approvalRequest?: ApprovalRequestDisplay
 	runForm?: RunFormDisplay
 	/** A run this call inspected rather than started, rendered by the same card. The card
 	 * reads its panes from this job, so the user sees its own args and result in full, and its
@@ -729,6 +634,9 @@ export type ToolDisplayMessage = {
 	 * always-visible card that opens (or focuses) the item's preview in the
 	 * session side panel. Set only for session chats — the side panel is their surface. */
 	previewCard?: { kind: PreviewCardKind | 'agent'; path: string }
+	/** A file of the workspace's object storage this tool read, which the row offers to open in
+	 * the session side panel. */
+	s3File?: S3FileRef
 	/** Whole text on both sides of an edit this call saved. Kept in full rather than as a
 	 * reference: drafts are overwritten in place, so the sides cannot be fetched back later. */
 	codeDiff?: ToolCodeDiff
@@ -755,7 +663,18 @@ export type ToolDisplayMessage = {
 	/** The user declined: the reject button, a Stop, or a posture switch. Set only there, so
 	 * a decision is distinguishable from every other way a call errors. */
 	declinedByUser?: boolean
+	/** The `OutboundTarget` key this call was allowed to reach after asking. */
+	allowedTarget?: string
+	/** Every key the answer covered: the card also names what the turn's later calls reach. */
+	allowedTargets?: string[]
+	/** The `OutboundTarget` keys this call's card asks about, so the card can offer to allow
+	 * them for the whole workspace. */
+	askedTargets?: string[]
 }
+
+/** An outside party a call reaches at the model's choice. `key` identifies it across calls;
+ * `mention` is how the user would write it, so one they named themselves is not asked for. */
+export type OutboundTarget = { key: string; label: string; mention: string }
 
 export type AssistantDisplayMessage = BaseDisplayMessage & {
 	role: 'assistant'
@@ -823,6 +742,30 @@ export function isActiveUserQuestion(message: DisplayMessage | undefined): boole
 	)
 }
 
+export function isActiveApprovalRequest(message: DisplayMessage | undefined): boolean {
+	return Boolean(
+		message &&
+			message.role === 'tool' &&
+			message.approvalRequest &&
+			message.isLoading &&
+			!message.error &&
+			!message.approvalRequest.answered &&
+			!message.approvalRequest.canceled
+	)
+}
+
+export function isActiveSecretRequest(message: DisplayMessage | undefined): boolean {
+	return Boolean(
+		message &&
+			message.role === 'tool' &&
+			message.secretRequest &&
+			message.isLoading &&
+			!message.error &&
+			!message.secretRequest.saved &&
+			!message.secretRequest.canceled
+	)
+}
+
 export function isActiveRunForm(message: DisplayMessage | undefined): boolean {
 	return Boolean(
 		message &&
@@ -861,7 +804,13 @@ export function pendingUserActionDetail(
 		// A run form is a confirmation carrying arguments, not a question: it parks the
 		// turn the same way, but Run or Cancel resolves it and typing never does — so it
 		// must not claim the answer affordance a pending question offers.
-		if (isActiveRunForm(message)) {
+		// Typing in the composer must never answer a secret card: the composer's text reaches
+		// the model.
+		if (
+			isActiveRunForm(message) ||
+			isActiveSecretRequest(message) ||
+			isActiveApprovalRequest(message)
+		) {
 			return { action: 'confirmation', toolCallId: message.tool_call_id }
 		}
 		if (
@@ -905,16 +854,20 @@ async function callTool<T>({
 }): Promise<string> {
 	const tool = tools.find((t) => t.def.function.name === functionName)
 	if (!tool) {
-		// The pipeline tools exist only while a pipeline editor is mounted, and change_mode
-		// cannot mount one, so the generic hint would send the model probing.
+		// The pipeline tools exist only while a pipeline editor is mounted, so the generic
+		// hint would send the model probing.
 		if (/_pipeline_node$|^get_pipeline_graph$/.test(functionName)) {
 			throw new Error(
 				`${functionName} is not available yet: no pipeline editor is open for this chat. Call open_preview(kind="pipeline", path="<folder>") first and wait for its result; once it reports the editor open, the pipeline tools are callable. Do not fall back to write_script.`
 			)
 		}
-		throw new Error(
-			`Unknown tool call: ${functionName}. Probably not in the correct mode, use the change_mode tool to switch to the correct mode.`
-		)
+		// The MCP tools exist only in global mode and only while the user has a server
+		// turned on, a per-browser setting the model cannot reach.
+		if (/^(search_mcp_tools|call_mcp_(read|write)_tool)$/.test(functionName)) {
+			const server = typeof args?.server === 'string' ? args.server : undefined
+			throw new Error(await mcpUnavailableMessage(workspace, server))
+		}
+		throw new Error(`Unknown tool call: ${functionName}. It is not available in this chat.`)
 	}
 	const result = await tool.fn({ args, workspace, helpers, toolCallbacks, toolId })
 	toolCompletionListener?.(functionName, args, workspace)
@@ -1004,10 +957,44 @@ type ToolCallStatus =
 	| 'held_for_instructions'
 
 /** Re-reads the chat loop's current tools and helpers. A call earlier in the same
- * response can register tools (open_preview mounting the pipeline editor, change_mode),
+ * response can register tools (open_preview mounting the pipeline editor),
  * so a later call in that batch must resolve against the live set, not the snapshot the
  * response was requested with. */
 export type LiveToolSet = () => { tools: Tool<any>[]; helpers: any }
+
+/** `first`, then the distinct outside parties the turn's later calls reach that are not
+ * allowed yet. A later call whose arguments do not parse names nothing. */
+function turnTargets<T>(
+	first: OutboundTarget,
+	current: ChatCompletionMessageFunctionToolCall,
+	turnCalls: readonly ChatCompletionMessageFunctionToolCall[],
+	tools: Tool<T>[],
+	toolCallbacks: ToolCallbacks
+): OutboundTarget[] {
+	const found = new Map([[first.key, first]])
+	const start = turnCalls.findIndex((c) => c.id === current.id)
+	for (const call of start < 0 ? [] : turnCalls.slice(start + 1)) {
+		const later = tools.find((t) => t.def.function.name === call.function.name)
+		if (!later?.outboundTarget) continue
+		let laterArgs: unknown
+		try {
+			laterArgs = JSON.parse(call.function.arguments || '{}')
+		} catch {
+			continue
+		}
+		const t = later.outboundTarget(laterArgs)
+		if (t && !found.has(t.key) && toolCallbacks.outboundTargetAllowed?.(t) !== true) {
+			found.set(t.key, t)
+		}
+	}
+	return [...found.values()]
+}
+
+function joinLabels(labels: string[]): string {
+	return labels.length <= 1
+		? (labels[0] ?? '')
+		: `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`
+}
 
 export async function processToolCall<T>({
 	tools: snapshotTools,
@@ -1016,10 +1003,14 @@ export async function processToolCall<T>({
 	toolCallbacks,
 	workspace,
 	messages = [],
-	live
+	live,
+	turnCalls = []
 }: {
 	tools: Tool<T>[]
 	toolCall: ChatCompletionMessageFunctionToolCall
+	/** Every call of this model turn, run in order: the first card to ask for an outside party
+	 * also names those the later calls reach, so one answer covers the turn. */
+	turnCalls?: readonly ChatCompletionMessageFunctionToolCall[]
 	helpers: T
 	live?: LiveToolSet
 	toolCallbacks: ToolCallbacks
@@ -1219,20 +1210,39 @@ export async function processToolCall<T>({
 			if (postDecisionBlock) return postDecisionBlock
 		}
 
-		const requiresConfirmation = tool?.requiresConfirmation === true
+		// Fails closed: a host that cannot say what the user allowed asks every time.
+		const target = tool?.outboundTarget?.(args)
+		const asksForTarget = !!target && toolCallbacks.outboundTargetAllowed?.(target) !== true
+		const askedTargets =
+			asksForTarget && target ? turnTargets(target, toolCall, turnCalls, tools, toolCallbacks) : []
+		const requiresConfirmation =
+			asksForTarget ||
+			(typeof tool?.requiresConfirmation === 'function'
+				? tool.requiresConfirmation({ args, toolCallbacks })
+				: tool?.requiresConfirmation === true)
+		const everyPosture =
+			typeof tool?.confirmsInEveryPosture === 'function'
+				? tool.confirmsInEveryPosture(args)
+				: tool?.confirmsInEveryPosture === true
 		// By name: skipping the wait is itself an answer on the user's behalf, and one tool
 		// must not be answered for.
 		const autoAcceptConfirmation =
 			requiresConfirmation &&
+			!everyPosture &&
 			toolCallbacks.shouldAutoAcceptToolConfirmations?.(toolCall.function.name) === true
 		const needsConfirmation = requiresConfirmation && !autoAcceptConfirmation
 
 		const confirmationContent =
-			typeof tool?.confirmationMessage === 'function'
-				? tool.confirmationMessage(args)
-				: tool?.confirmationMessage
-		const confirmAction =
-			typeof tool?.confirmAction === 'function' ? tool.confirmAction(args) : tool?.confirmAction
+			asksForTarget && target
+				? `Allow reaching ${joinLabels(askedTargets.map((t) => t.label))} in this chat`
+				: typeof tool?.confirmationMessage === 'function'
+					? tool.confirmationMessage(args)
+					: tool?.confirmationMessage
+		const confirmAction = asksForTarget
+			? 'confirm'
+			: typeof tool?.confirmAction === 'function'
+				? tool.confirmAction(args)
+				: tool?.confirmAction
 
 		// preAction fires at promotion, not stream time, so its "-ing" label covers
 		// only the execution window — queued cards keep their imperative header.
@@ -1243,6 +1253,7 @@ export async function processToolCall<T>({
 			...(requiresConfirmation
 				? { content: confirmationContent ?? 'Waiting for confirmation...', confirmAction }
 				: {}),
+			...(askedTargets.length > 0 ? { askedTargets: askedTargets.map((t) => t.key) } : {}),
 			parameters: args,
 			isLoading: true,
 			isQueued: false,
@@ -1253,8 +1264,14 @@ export async function processToolCall<T>({
 
 		// If confirmation is needed and we have the callback, wait for it
 		if (needsConfirmation && toolCallbacks.requestConfirmation) {
-			tool?.onConfirmationRequested?.({ args, toolCallbacks, toolId: toolCall.id })
-			const confirmed = await toolCallbacks.requestConfirmation(toolCall.id, toolCall.function.name)
+			if (!asksForTarget) {
+				tool?.onConfirmationRequested?.({ args, toolCallbacks, toolId: toolCall.id, helpers })
+			}
+			const confirmed = await toolCallbacks.requestConfirmation(
+				toolCall.id,
+				toolCall.function.name,
+				{ everyPosture }
+			)
 
 			if (!confirmed) {
 				logToolOutcome('declined')
@@ -1282,6 +1299,13 @@ export async function processToolCall<T>({
 			toolCallbacks.setToolStatus(toolCall.id, {
 				isLoading: true,
 				needsConfirmation: false
+			})
+		}
+		if (asksForTarget && target) {
+			// The answer, kept on the row: the chat reads its allowed targets back from them.
+			toolCallbacks.setToolStatus(toolCall.id, {
+				allowedTarget: target.key,
+				allowedTargets: askedTargets.map((t) => t.key)
 			})
 		}
 
@@ -1355,20 +1379,25 @@ export async function processToolCall<T>({
  * id is already answered by its tool result before this non-tool message. The image
  * parts ride the same `image_url` carrier that the provider converters translate.
  */
+/** An image a tool produced, with the line that tells the model what it shows. */
+export type ToolImage = { image: AttachedImage; caption: string }
+
 /** The message that hands tool-produced images to the model, or undefined when
  *  there are none. Split out so a snapshot of a turn still buffering them can
  *  build the same message without draining the buffer the live turn still owns. */
 export function pendingToolImagesMessage(
-	images: AttachedImage[]
+	images: ToolImage[]
 ): ChatCompletionMessageParam | undefined {
 	if (images.length === 0) return undefined
-	return {
-		role: 'user',
-		content: [
-			{ type: 'text', text: 'Screenshot(s) of the app preview:' },
-			...images.map((img) => dataUrlToImagePart(img.dataUrl))
-		]
+	// One batch can mix tools, so each run of images is introduced by its own tool's caption.
+	const content: ChatCompletionContentPart[] = []
+	let caption: string | undefined
+	for (const { image, caption: next } of images) {
+		if (next !== caption) content.push({ type: 'text', text: next })
+		caption = next
+		content.push(dataUrlToImagePart(image.dataUrl))
 	}
+	return { role: 'user', content }
 }
 
 export function appendPendingToolImages(
@@ -1381,6 +1410,9 @@ export function appendPendingToolImages(
 	messages.push(message)
 	addedMessages.push(message)
 }
+
+/** The kind of item a test-run tool runs; `code` is the code sent with the call. */
+export type TestedItemKind = 'script' | 'flow' | 'app' | 'agent' | 'code'
 
 export interface Tool<T> {
 	def: ChatCompletionFunctionTool
@@ -1406,6 +1438,18 @@ export interface Tool<T> {
 	schemaFor?: (helpers: any) => Promise<ChatCompletionFunctionTool>
 	/** Safe to run while plan mode is active. Absence fails closed. */
 	planModeSafe?: boolean
+	/** Only looks something up, so the transcript may fold its row into a run of other
+	 * lookups. Requires `planModeSafe`, which also admits writes (plan documents, artifacts)
+	 * and a test run; absence keeps the row on its own. */
+	lookup?: boolean
+	/** The noun a draft write of an item with no diff card of its own is counted as, e.g.
+	 * `schedule`: consecutive ones fold into one group, `Drafted 2 schedules, 1 trigger`. A write
+	 * with a diff card leaves it unset, as the diff is what the user reads. */
+	draftWrite?: string
+	/** Test-runs an item of this kind (a step test runs its flow), so the transcript may fold
+	 * consecutive runs of one item, and the edits between them, into one row. A run of the
+	 * deployed version never sets it; absence keeps the row on its own. */
+	testRun?: TestedItemKind
 	/** Shows an item without changing or running it, though not `planModeSafe`: working
 	 * folders never hold it, so the AI can show what it reads in any folder. */
 	viewOnly?: boolean
@@ -1413,7 +1457,15 @@ export interface Tool<T> {
 	 * that is admissible in general but not on every target. Consulted only once `planModeSafe`
 	 * is true. */
 	refuseInPlanMode?: (p: { args: any; helpers: T }) => ToolRejection | undefined
-	requiresConfirmation?: boolean
+	/** A function decides per call, e.g. from what the chat itself started. */
+	requiresConfirmation?: boolean | ((p: { args: any; toolCallbacks: ToolCallbacks }) => boolean)
+	/** The card waits for the user in every posture, auto-accept included: what the call
+	 * changes outlasts the chat. A function decides per call. */
+	confirmsInEveryPosture?: boolean | ((args: any) => boolean)
+	/** The outside party the call reaches, when the model chose it (a web host, an MCP server).
+	 * One the user neither named nor allowed in this chat is asked for once, in a card the
+	 * auto-accept posture answers as it answers the others. */
+	outboundTarget?: (args: any) => OutboundTarget | undefined
 	/** The tool's own argument form is its confirmation, and the bypass posture answers that
 	 * form — so no card is waited on, yet a decision is still being made for the user. The
 	 * list of what the posture bypasses is built from both this and `requiresConfirmation`. */
@@ -1425,7 +1477,12 @@ export interface Tool<T> {
 	confirmAction?: ToolConfirmAction | ((args: any) => ToolConfirmAction)
 	/** Only when a card gates the call, so `fn` must not rely on it. Not awaited, so it may
 	 * not throw, and must be safe for a call the user then declines. */
-	onConfirmationRequested?: (p: { args: any; toolCallbacks: ToolCallbacks; toolId: string }) => void
+	onConfirmationRequested?: (p: {
+		args: any
+		toolCallbacks: ToolCallbacks
+		toolId: string
+		helpers: T
+	}) => void
 	/** Model-facing result returned when the user rejects the confirmation; defaults
 	 * to a generic cancellation. */
 	cancellationMessage?: string
@@ -1572,8 +1629,17 @@ export interface ToolCallbacks {
 	/** Fired when the model starts reasoning — drives a "Thinking" indicator even when
 	 * no summary text is returned (e.g. OpenAI reasoning models). */
 	onReasoningStart?: () => void
-	requestConfirmation?: (toolId: string, toolName?: string) => Promise<boolean>
+	/** `everyPosture`: wait for the user even while confirmations are auto-accepted. */
+	requestConfirmation?: (
+		toolId: string,
+		toolName?: string,
+		opts?: { everyPosture?: boolean }
+	) => Promise<boolean>
 	shouldAutoAcceptToolConfirmations?: (toolName?: string) => boolean
+	/** Whether the user named or allowed this target earlier in the chat. */
+	outboundTargetAllowed?: (target: OutboundTarget) => boolean
+	/** Whether this chat started the job. */
+	startedJob?: (jobId: string) => boolean
 	/** The session's scope. Wired by session chats only. */
 	workingScope?: {
 		scope: () => WorkingScope | undefined
@@ -1594,6 +1660,18 @@ export interface ToolCallbacks {
 		toolId: string,
 		question: UserQuestionDisplay
 	) => Promise<string[] | undefined>
+	/** Park the loop on the secret card and resolve with the saved variable's path, or
+	 * undefined if the user dismissed it. Wired only where the card can be rendered. */
+	requestSecret?: (
+		toolId: string,
+		request: SecretRequest
+	) => Promise<SecretRequestOutcome | undefined>
+	/** Park the loop on the approval card and resolve with what the user chose on it, or
+	 * undefined if they dismissed it. Wired only where the card can be rendered. */
+	requestApproval?: (
+		toolId: string,
+		request: ApprovalRequestDisplay
+	) => Promise<ApprovalAnswer | undefined>
 	/** Park the loop on an argument form and resolve with the args the user submitted, or
 	 * undefined if they cancelled. Wired only where the form can be rendered. `autoAccepted`
 	 * says YOLO already answered it with what it opened with, so there is no card to wait on. */
@@ -1625,9 +1703,9 @@ export interface ToolCallbacks {
 	 * appendPendingToolImages) — appending mid-batch would leave sibling tool_call ids
 	 * unanswered before a non-tool message.
 	 */
-	attachToolImage?: (toolId: string, image: AttachedImage) => void
+	attachToolImage?: (toolId: string, image: ToolImage) => void
 	/** Drain every image buffered this batch (insertion order), clearing the buffer. */
-	takePendingToolImages?: () => AttachedImage[]
+	takePendingToolImages?: () => ToolImage[]
 	/** Wired only by the global/sessions chat: delivers the folder instructions
 	 * covering the paths a tool call names, once per conversation. */
 	folderInstructions?: FolderInstructionsContext
@@ -1750,6 +1828,7 @@ type HubScriptHit = {
 	app: string
 	summary: string
 	description?: string | null
+	read_only?: boolean
 }
 
 type HubIntegration = { name: string; displayName?: string | null; documented: boolean }
@@ -1796,8 +1875,12 @@ async function documentedIntegrations(): Promise<Set<string>> {
 	return new Set(available.filter((i) => i.documented).map((i) => i.name.toLowerCase()))
 }
 
-async function suggestHubIntegrations(query: string): Promise<string[]> {
-	const available = await loadHubIntegrations()
+async function suggestHubIntegrations(
+	query: string,
+	allows: HubPicks['allows'] = () => true
+): Promise<string[]> {
+	// An integration allowed at read may still hold read-only scripts.
+	const available = (await loadHubIntegrations()).filter(({ name }) => allows(name, true))
 	const tokens = query
 		.toLowerCase()
 		.split(/[^a-z0-9]+/)
@@ -1870,6 +1953,7 @@ export const getHubIntegrationTool = {
 	def: getHubIntegrationToolDef,
 	// Reads one hub document over a GET and writes nothing, so planning may use it.
 	planModeSafe: true,
+	lookup: true,
 	fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 		const { integration } = getHubIntegrationSchema.parse(args)
 		toolCallbacks.setToolStatus(toolId, { content: `Reading the ${integration} integration...` })
@@ -1887,11 +1971,16 @@ export const getHubIntegrationTool = {
 	}
 } satisfies SessionTool<{}>
 
+/** Mirrors `NO_HUB_ALLOWED` in `ai_session_tools/misc.rs`. */
+const NO_HUB_ALLOWED =
+	"This user's role is allowed no Hub integrations, so it cannot add any Hub script."
+
 export const createSearchHubScriptsTool = (withContent: boolean = false) => ({
 	requires: NONE,
 	def: searchHubScriptsToolDef,
 	planModeSafe: true,
-	fn: async ({ args, toolId, toolCallbacks }) => {
+	lookup: true,
+	fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 		const parsedArgs = searchHubScriptsSchema.parse(args)
 		// The hub's own query param is `app`; the tool exposes it as `integration`,
 		// since `app` already means a Windmill app everywhere else in this surface.
@@ -1899,6 +1988,9 @@ export const createSearchHubScriptsTool = (withContent: boolean = false) => ({
 		if (!query && !app) {
 			return 'Pass query (what the script should do), integration (a slug to list), or both.'
 		}
+		const picks = hubPicksIn(workspace)
+		if (!picks.hub) return JSON.stringify({ results: [], message: NO_HUB_ALLOWED })
+		const allowed = await sentAllowed(picks.allowed)
 		const subject = query ? `"${query}"` : `the ${app} integration`
 		toolCallbacks.setToolStatus(toolId, { content: `Searching hub scripts for ${subject}...` })
 		// Started alongside the search, not after it: this is where the model learns a
@@ -1910,22 +2002,28 @@ export const createSearchHubScriptsTool = (withContent: boolean = false) => ({
 		// than the semantic one: it takes no query, and it applies no similarity
 		// floor, so the near-misses worth reading as examples of how the integration
 		// is used survive instead of being cut.
-		const scripts: HubScriptHit[] = query
-			? await ScriptService.queryHubScripts({ text: query, kind: 'script', app })
-			: ((
-					await ScriptService.getTopHubScripts({
-						app,
-						kind: 'script',
-						limit: MAX_BROWSED_HUB_SCRIPTS
-					})
-				).asks ?? [])
+		const scripts: HubScriptHit[] = (
+			query
+				? await ScriptService.queryHubScripts({ text: query, kind: 'script', app, allowed })
+				: ((
+						await ScriptService.getTopHubScripts({
+							app,
+							kind: 'script',
+							limit: MAX_BROWSED_HUB_SCRIPTS,
+							allowed
+						})
+					).asks ?? [])
+		).filter((s: HubScriptHit) => picks.allows(s.app, s.read_only))
 
 		if (scripts.length === 0) {
 			// A whiffed search still leaves the integration browsable, which is what
 			// turns "no exact match" into a worked example to follow. Suggest against
 			// the slug too, so a browse for a misremembered one lands on the real name
 			// instead of dead-ending on an empty list.
-			const suggested = await suggestHubIntegrations([app, query].filter(Boolean).join(' '))
+			const suggested = await suggestHubIntegrations(
+				[app, query].filter(Boolean).join(' '),
+				picks.allows
+			)
 			toolCallbacks.setToolStatus(toolId, { content: `No hub script found for ${subject}` })
 			return JSON.stringify({ results: [], suggested_integrations: suggested })
 		}
@@ -2016,55 +2114,6 @@ function normalizeToolParameterSchema(schema: Record<string, any> | undefined): 
 	}
 }
 
-export async function buildSchemaForTool(
-	toolDef: ChatCompletionFunctionTool,
-	schemaBuilder: () => Promise<FunctionParameters>
-): Promise<boolean> {
-	try {
-		const schema = await schemaBuilder()
-
-		// if schema properties contains values different from '^[a-zA-Z0-9_.-]{1,64}$'
-		const invalidProperties = Object.keys(schema.properties ?? {}).filter(
-			(key) => !/^[a-zA-Z0-9_.-]{1,64}$/.test(key)
-		)
-		if (invalidProperties.length > 0) {
-			console.warn(`Invalid flow inputs schema: ${invalidProperties.join(', ')}`)
-			throw new Error(`Invalid flow inputs schema: ${invalidProperties.join(', ')}`)
-		}
-
-		// Anthropic requires input_schema.type to be present; flows with no inputs
-		// can produce a sparse schema (e.g. { order: [] }) lacking it.
-		toolDef.function.parameters = { type: 'object', ...schema, additionalProperties: false }
-
-		// recursively normalize provider-incompatible schema fragments
-		normalizeToolParameterSchema(toolDef.function.parameters)
-
-		// OPEN AI models don't support strict mode well with schema with complex properties, so we disable it
-		const model = getCurrentModel()
-		if (
-			model.provider === 'openai' ||
-			model.provider === 'azure_openai' ||
-			model.provider === 'azure_foundry'
-		) {
-			toolDef.function.strict = false
-		}
-		return true
-	} catch (error) {
-		console.error('Error building schema for tool', error)
-		// fallback to schema with args as a JSON string
-		toolDef.function.parameters = {
-			type: 'object',
-			properties: {
-				args: { type: 'string', description: 'JSON string containing the arguments for the tool' }
-			},
-			additionalProperties: false,
-			strict: false,
-			required: ['args']
-		}
-		return false
-	}
-}
-
 // Constants for result formatting
 const MAX_RESULT_LENGTH = 12000
 export const MAX_LOG_LENGTH = 4000
@@ -2137,8 +2186,11 @@ export function createJobUpdateReader(jobId: string, workspace: string) {
 	let logOffset = 0
 	let streamOffset = 0
 	let started = false
+	let agentStream: boolean | undefined
 	return {
-		async poll(): Promise<{ completed: boolean; logs: string; resultStream: string } | undefined> {
+		async poll(): Promise<
+			{ completed: boolean; logs: string; resultStream: string; streamed: boolean } | undefined
+		> {
 			let update: Awaited<ReturnType<typeof JobService.getJobUpdates>>
 			try {
 				update = await JobService.getJobUpdates({
@@ -2152,16 +2204,30 @@ export function createJobUpdateReader(jobId: string, workspace: string) {
 				return undefined
 			}
 			started ||= update.running ?? false
-			// Both kept as a tail: the offsets come from the server, so dropping the head
-			// costs nothing here, and neither is the record of the run — the logs are on the
-			// job, and a streamed partial is replaced by the result the moment it lands.
+			// Logs are kept as a tail: the offsets come from the server, so dropping the head
+			// costs nothing here, and the job holds the full logs.
 			if (update.new_logs) logs = (logs + update.new_logs).slice(-MAX_LOG_LENGTH)
+			// An agent's stream is kept whole: it is one JSON event per line, read from its first
+			// line, so a tail cut mid-line renders as raw events. It lives only while the job
+			// runs — the terminal patch replaces it with the result. Anything else a script
+			// prints is shown as raw text and keeps the tail.
 			if (update.new_result_stream) {
-				resultStream = (resultStream + update.new_result_stream).slice(-MAX_LOG_LENGTH)
+				resultStream += update.new_result_stream
+				if (agentStream === undefined) {
+					if (resultStream.includes('\n')) agentStream = isAgentStream(resultStream)
+					// An agent's first event is a short line; this long without one, it is not one.
+					else if (resultStream.length > MAX_LOG_LENGTH) agentStream = false
+				}
+				if (agentStream !== true) resultStream = resultStream.slice(-MAX_LOG_LENGTH)
 			}
 			if (update.log_offset) logOffset = update.log_offset
 			if (update.stream_offset) streamOffset = update.stream_offset
-			return { completed: update.completed ?? false, logs, resultStream }
+			return {
+				completed: update.completed ?? false,
+				logs,
+				resultStream,
+				streamed: Boolean(update.new_result_stream)
+			}
 		}
 	}
 }
@@ -2307,26 +2373,6 @@ function getErrorMessage(result: unknown): string {
 		return result
 	}
 	return 'Unknown error'
-}
-
-// Build test run args based on the tool definition, if it contains a fallback schema
-export async function buildTestRunArgs(
-	args: any,
-	toolDef: ChatCompletionFunctionTool
-): Promise<any> {
-	let parsedArgs = args
-	// if the schema is the fallback schema, parse the args as a JSON string
-	if (
-		(toolDef.function.parameters as any).properties?.args?.description ===
-		'JSON string containing the arguments for the tool'
-	) {
-		try {
-			parsedArgs = JSON.parse(args.args)
-		} catch (error) {
-			console.error('Error parsing arguments for tool', error)
-		}
-	}
-	return parsedArgs
 }
 
 // Said with the result rather than in the system prompt: there, models still copied a
@@ -2568,10 +2614,6 @@ export type ResolvedFlowStepRun = {
 	startJob: (args: Record<string, any>, formKeys?: readonly string[]) => Promise<string>
 }
 
-function normalizeFlowStepArgs(args: Record<string, any> | null | undefined): Record<string, any> {
-	return args ?? {}
-}
-
 function flowStepArgsForModule(moduleId: string, args: Record<string, any>): Record<string, any> {
 	return moduleId === SPECIAL_MODULE_IDS.PREPROCESSOR
 		? { _ENTRYPOINT_OVERRIDE: 'preprocessor', ...args }
@@ -2796,26 +2838,6 @@ export async function resolveFlowStepRun({
 	)
 }
 
-export async function executeFlowStepTestRun({
-	args,
-	background,
-	detachAfterMs,
-	...config
-}: FlowStepTestRunConfig): Promise<string> {
-	const resolved = await resolveFlowStepRun(config)
-	return executeTestRun({
-		jobStarter: () => resolved.startJob(normalizeFlowStepArgs(args)),
-		workspace: config.workspace,
-		toolCallbacks: config.toolCallbacks,
-		toolId: config.toolId,
-		startMessage: resolved.startMessage,
-		contextName: resolved.runnableKind,
-		label: `step ${config.stepId}`,
-		background,
-		detachAfterMs
-	})
-}
-
 function formatLogs(logs: string | undefined): undefined | string {
 	if (logs && logs.trim()) {
 		if (logs.length <= MAX_LOG_LENGTH) {
@@ -2842,305 +2864,3 @@ function formatResultSummary(result: unknown, logs: string | undefined, success:
 	resultSummary += formatLogs(logs) ?? 'No logs available'
 	return resultSummary
 }
-
-// ============= Script/Flow Lint Types =============
-
-/** Result of linting a script */
-export interface ScriptLintResult {
-	errorCount: number
-	warningCount: number
-	errors: meditor.IMarker[]
-	warnings: meditor.IMarker[]
-}
-
-/** Format script lint result for display */
-export function formatScriptLintResult(lintResult: ScriptLintResult): string {
-	let response = ''
-	const hasIssues = lintResult.errorCount > 0 || lintResult.warningCount > 0
-
-	if (hasIssues) {
-		if (lintResult.errorCount > 0) {
-			response += `❌ **${lintResult.errorCount} error(s)** found that must be fixed:\n`
-			for (const error of lintResult.errors) {
-				response += `- Line ${error.startLineNumber}: ${error.message}\n`
-			}
-		}
-
-		if (lintResult.warningCount > 0) {
-			response += `\n⚠️ **${lintResult.warningCount} warning(s)** found:\n`
-			for (const warning of lintResult.warnings) {
-				response += `- Line ${warning.startLineNumber}: ${warning.message}\n`
-			}
-		}
-	} else {
-		response = '✅ No lint issues found.'
-	}
-
-	return response
-}
-
-export class WorkspaceRunnablesSearch {
-	private uf: uFuzzy
-	private scriptsWorkspace: string | undefined = undefined
-	private flowsWorkspace: string | undefined = undefined
-	private scripts: Script[] | undefined = undefined
-	private flows: Flow[] | undefined = undefined
-	private scriptCache: Map<string, Awaited<ReturnType<typeof ScriptService.getScriptByPath>>> =
-		new Map()
-	private flowCache: Map<string, Awaited<ReturnType<typeof FlowService.getFlowByPath>>> = new Map()
-
-	constructor() {
-		this.uf = new uFuzzy()
-	}
-
-	private async initScripts(workspace: string) {
-		if (this.scripts === undefined || this.scriptsWorkspace !== workspace) {
-			this.scripts = await ScriptService.listScripts({ workspace })
-			this.scriptsWorkspace = workspace
-		}
-	}
-
-	private async initFlows(workspace: string) {
-		if (this.flows === undefined || this.flowsWorkspace !== workspace) {
-			this.flows = await FlowService.listFlows({ workspace })
-			this.flowsWorkspace = workspace
-		}
-	}
-
-	async searchScripts(query: string, workspace: string) {
-		await this.initScripts(workspace)
-		const scripts = this.scripts
-		if (!scripts) return []
-
-		const trimmed = query.trim()
-		if (!trimmed) {
-			return scripts.map((s) => ({
-				type: 'script' as const,
-				path: s.path,
-				summary: s.summary
-			}))
-		}
-
-		const haystack = scripts.map((s) =>
-			emptyString(s.summary) ? s.path : s.summary + ' (' + s.path + ')'
-		)
-		const [idxs, , order] = this.uf.search(haystack, trimmed)
-		if (!idxs || !order) return []
-		return order.map((orderIdx) => {
-			const haystackIdx = idxs[orderIdx]
-			return {
-				type: 'script' as const,
-				path: scripts[haystackIdx].path,
-				summary: scripts[haystackIdx].summary
-			}
-		})
-	}
-
-	async searchFlows(query: string, workspace: string) {
-		await this.initFlows(workspace)
-		const flows = this.flows
-		if (!flows) return []
-
-		const trimmed = query.trim()
-		if (!trimmed) {
-			return flows.map((f) => ({
-				type: 'flow' as const,
-				path: f.path,
-				summary: f.summary
-			}))
-		}
-
-		const haystack = flows.map((f) =>
-			emptyString(f.summary) ? f.path : f.summary + ' (' + f.path + ')'
-		)
-		const [idxs, , order] = this.uf.search(haystack, trimmed)
-		if (!idxs || !order) return []
-		return order.map((orderIdx) => {
-			const haystackIdx = idxs[orderIdx]
-			return {
-				type: 'flow' as const,
-				path: flows[haystackIdx].path,
-				summary: flows[haystackIdx].summary
-			}
-		})
-	}
-
-	async search(query: string, workspace: string, type: 'all' | 'scripts' | 'flows' = 'all') {
-		const results: { type: 'script' | 'flow'; path: string; summary: string }[] = []
-
-		if (type === 'all' || type === 'scripts') {
-			results.push(...(await this.searchScripts(query, workspace)))
-		}
-		if (type === 'all' || type === 'flows') {
-			results.push(...(await this.searchFlows(query, workspace)))
-		}
-
-		return results
-	}
-
-	async getScript(path: string, workspace: string) {
-		const key = `${workspace}:${path}`
-		let cached = this.scriptCache.get(key)
-		if (!cached) {
-			cached = await ScriptService.getScriptByPath({ workspace, path })
-			this.scriptCache.set(key, cached)
-		}
-		return cached
-	}
-
-	async getFlow(path: string, workspace: string) {
-		const key = `${workspace}:${path}`
-		let cached = this.flowCache.get(key)
-		if (!cached) {
-			cached = await FlowService.getFlowByPath({ workspace, path })
-			this.flowCache.set(key, cached)
-		}
-		return cached
-	}
-}
-
-const searchWorkspaceSchema = z.object({
-	query: z
-		.string()
-		.describe('Comma separated list of keywords to search for (e.g. "stripe, send email, ETL")'),
-	type: z
-		.enum(['all', 'scripts', 'flows'])
-		.describe(
-			'Filter by type: "all" for both scripts and flows, "scripts" for scripts only, "flows" for flows only.'
-		)
-})
-
-const searchWorkspaceToolDef = createToolDef(
-	searchWorkspaceSchema,
-	'search_workspace',
-	'Search for scripts and flows in the workspace. Use this when a user asks about existing building blocks, wants to find a script/flow, or asks "what do I have for X". ALWAYS search really broadly.'
-)
-
-export const workspaceRunnablesSearch = new WorkspaceRunnablesSearch()
-
-export const createSearchWorkspaceTool = () => ({
-	def: searchWorkspaceToolDef,
-	planModeSafe: true,
-	fn: async ({
-		args,
-		workspace,
-		toolId,
-		toolCallbacks
-	}: {
-		args: any
-		workspace: string
-		toolId: string
-		toolCallbacks: ToolCallbacks
-	}) => {
-		const parsedArgs = searchWorkspaceSchema.parse(args)
-		const type = parsedArgs.type
-		toolCallbacks.setToolStatus(toolId, {
-			content: `Searching workspace...`
-		})
-
-		const results: { type: 'script' | 'flow'; path: string; summary: string }[] = []
-		const keywords = parsedArgs.query.split(',').map((keyword) => keyword.trim())
-		const seenPaths = new Set<string>()
-		for (const keyword of keywords) {
-			const keywordResults = await workspaceRunnablesSearch.search(keyword, workspace, type)
-			for (const result of keywordResults) {
-				if (!seenPaths.has(result.path)) {
-					results.push(result)
-					seenPaths.add(result.path)
-				}
-			}
-		}
-
-		toolCallbacks.setToolStatus(toolId, {
-			content: `Found ${results.length} result(s)`
-		})
-		return JSON.stringify(results, null, 2)
-	}
-})
-
-const getRunnableDetailsSchema = z.object({
-	path: z.string().describe('The path of the script or flow (e.g. "f/marketing/send_email")'),
-	type: z.enum(['script', 'flow']).describe('Whether this is a script or a flow')
-})
-
-const getRunnableDetailsToolDef = createToolDef(
-	getRunnableDetailsSchema,
-	'get_runnable_details',
-	'Get details (summary, description, inputs schema, content) of a specific script or flow by path'
-)
-
-export const createGetRunnableDetailsTool = () => ({
-	def: getRunnableDetailsToolDef,
-	planModeSafe: true,
-	fn: async ({
-		args,
-		workspace,
-		toolId,
-		toolCallbacks
-	}: {
-		args: any
-		workspace: string
-		toolId: string
-		toolCallbacks: ToolCallbacks
-	}) => {
-		const parsedArgs = getRunnableDetailsSchema.parse(args)
-		const { path, type } = parsedArgs
-		toolCallbacks.setToolStatus(toolId, {
-			content: `Getting ${type} details for "${path}"...`
-		})
-
-		try {
-			if (type === 'script') {
-				const script = await workspaceRunnablesSearch.getScript(path, workspace)
-				toolCallbacks.setToolStatus(toolId, {
-					content: `Retrieved script details for "${path}"`
-				})
-				const content = script.content ?? ''
-				const truncatedContent =
-					content.length > MAX_RUNNABLE_CONTENT_LENGTH
-						? content.slice(0, MAX_RUNNABLE_CONTENT_LENGTH) + '\n... (truncated)'
-						: content
-				return JSON.stringify(
-					{
-						path: script.path,
-						summary: script.summary,
-						description: script.description,
-						language: script.language,
-						schema: script.schema,
-						content: truncatedContent
-					},
-					null,
-					2
-				)
-			} else {
-				const flow = await workspaceRunnablesSearch.getFlow(path, workspace)
-				toolCallbacks.setToolStatus(toolId, {
-					content: `Retrieved flow details for "${path}"`
-				})
-				const flowValue = JSON.stringify(flow.value, null, 2)
-				const truncatedValue =
-					flowValue.length > MAX_RUNNABLE_CONTENT_LENGTH
-						? flowValue.slice(0, MAX_RUNNABLE_CONTENT_LENGTH) + '\n... (truncated)'
-						: flowValue
-				return JSON.stringify(
-					{
-						path: flow.path,
-						summary: flow.summary,
-						description: flow.description,
-						schema: flow.schema,
-						value: truncatedValue
-					},
-					null,
-					2
-				)
-			}
-		} catch (error) {
-			const errorMessage = error instanceof Error ? error.message : String(error)
-			toolCallbacks.setToolStatus(toolId, {
-				content: `Error getting ${type} details`,
-				error: errorMessage
-			})
-			return `Error getting ${type} details for "${path}": ${errorMessage}`
-		}
-	}
-})

@@ -1,7 +1,6 @@
 <script lang="ts">
 	import type { FlowEditorContext } from '../types'
 	import { refreshStateStore } from '$lib/svelte5Utils.svelte'
-	import type { FlowDiffManager } from '../flowDiffManager.svelte'
 	import { createEventDispatcher, getContext } from 'svelte'
 	import { Bug, X } from 'lucide-svelte'
 	import InsertModulePopover from '$lib/components/flows/map/InsertModulePopover.svelte'
@@ -9,18 +8,14 @@
 	import type { RawScript, ScriptLang } from '$lib/gen'
 	import { twMerge } from 'tailwind-merge'
 	import Button from '$lib/components/common/button/Button.svelte'
-	import DiffActionBar from './DiffActionBar.svelte'
-	import { getNodeColorClasses, aiActionToNodeState } from '$lib/components/graph'
 
 	let {
 		disableAi,
 		small,
-		diffManager,
 		compact = false
 	}: {
 		small: boolean
 		disableAi?: boolean
-		diffManager?: FlowDiffManager
 		compact?: boolean
 	} = $props()
 
@@ -30,14 +25,6 @@
 
 	const { selectionManager, flowStateStore, flowStore, opWorkspace } =
 		getContext<FlowEditorContext>('FlowEditorContext')
-
-	const failureModuleId = $derived(flowStore.val?.value?.failure_module?.id)
-	const moduleAction = $derived(
-		failureModuleId ? diffManager?.moduleActions?.[failureModuleId] : undefined
-	)
-	const aiColorClasses = $derived(
-		moduleAction ? getNodeColorClasses(aiActionToNodeState(moduleAction.action), false) : undefined
-	)
 
 	async function insertFailureModule(
 		inlineScript?: {
@@ -67,8 +54,6 @@
 		// consequence of the delete — not a request to see the flow's settings.
 		selectionManager.selectId('settings-metadata', { openPanel: false })
 	}
-
-	const smallFailureModule = $derived(!(failureModuleId && diffManager && moduleAction) && compact)
 </script>
 
 {#if flowStore.val?.value?.failure_module}
@@ -86,19 +71,9 @@
 					selectionManager.selectId('failure')
 				}
 			}}
-			btnClasses={aiColorClasses?.bg ?? ''}
 		>
-			{#if failureModuleId}
-				<DiffActionBar
-					moduleId={failureModuleId}
-					{moduleAction}
-					{diffManager}
-					{flowStore}
-					placement="bottom"
-				/>
-			{/if}
 			<Bug size={14} class="shrink-0" />
-			{#if !smallFailureModule}
+			{#if !compact}
 				<div class="truncate grow min-w-0 text-center text-xs">
 					{flowStore.val.value.failure_module?.summary ||
 						(flowStore.val.value.failure_module?.value.type === 'rawscript'
@@ -116,7 +91,7 @@
 				</button>
 			{/if}
 		</Button>
-		{#if smallFailureModule}
+		{#if compact}
 			<button
 				title="Delete failure script"
 				type="button"

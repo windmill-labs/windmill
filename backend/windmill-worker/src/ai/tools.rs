@@ -2,25 +2,33 @@ use crate::ai::pause::{start_approval, start_question, PendingPause};
 use crate::ai::stream_event_processor::StreamEventProcessor;
 use crate::ai::utils::{
     add_message_to_conversation, execute_mcp_tool, get_step_name_from_flow,
-    update_flow_status_module_with_actions, update_flow_status_module_with_actions_success,
-    FlowContext,
+    set_flow_status_module_action_success_at, update_flow_status_module_with_actions,
+    update_flow_status_module_with_actions_success, FlowContext,
 };
 use crate::common::{get_root_job_id, OccupancyMetrics};
 use crate::result_processor::handle_non_flow_job_error;
+use crate::worker::{create_span_with_name, log_context_for_job, record_job_span_status};
 use crate::worker_flow::{
-    evaluate_input_transform, raw_script_to_payload, resolve_flow_step_tag, script_to_payload,
-    JobPayloadWithTag,
+    check_built_reference, evaluate_input_transform, raw_script_to_payload, resolve_flow_step_tag,
+    script_to_payload, JobPayloadWithTag,
 };
 use crate::{create_job_dir, handle_queued_job, JobCompletedSender};
 use anyhow::Context;
 use mappable_rc::Marc;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sqlx::types::Json;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tracing::Instrument;
 use uuid::Uuid;
 use windmill_ai::{ai_types::OpenAIToolCall, query_builder::StreamEventSink, types::*};
+use windmill_common::flows::InputTransform;
 use windmill_common::jobs::JobPayload;
-use windmill_common::variables::untrusted_arg_interpolates;
+use windmill_common::variables::{untrusted_arg_interpolates, ReferenceSources};
 
 #[cfg(feature = "mcp")]
 use windmill_mcp::McpClient;
@@ -126,6 +134,7 @@ pub async fn execute_tool_calls(
         refuse_tool_call(&mut ctx, call, &refusal, &mut messages, final_events_str).await?;
     }
 
+    let mut started = Vec::new();
     let mut calls = to_run.into_iter().peekable();
     while let Some(tool_call) = calls.next() {
         // Stream tool call progress
@@ -151,6 +160,25 @@ pub async fn execute_tool_calls(
                 tool_call_id: Some(tool_call.id.clone()),
                 ..Default::default()
             });
+            // The answer ends the turn, but the history can be sent again after a background
+            // result, and a provider refuses a call left unanswered.
+            for skipped in calls.by_ref() {
+                messages.push(OpenAIMessage {
+                    role: "tool".to_string(),
+                    content: Some(OpenAIContent::Text(
+                        "Not run: the structured answer ended this turn.".to_string(),
+                    )),
+                    tool_call_id: Some(skipped.id.clone()),
+                    ..Default::default()
+                });
+            }
+            // An action like a text answer's: the run page matches tagged messages to actions by
+            // position, and with background tools a run can go on after this answer.
+            actions.push(AgentAction::Message {});
+            if let Some(parent_job) = ctx.parent_job {
+                update_flow_status_module_with_actions(ctx.db, parent_job, actions).await?;
+                update_flow_status_module_with_actions_success(ctx.db, parent_job, true).await?;
+            }
             messages.push(OpenAIMessage {
                 role: "assistant".to_string(),
                 content: Some(OpenAIContent::Text(tool_call.function.arguments.clone())),
@@ -189,6 +217,11 @@ pub async fn execute_tool_calls(
                     final_events_str,
                 )
                 .await?;
+            } else if tool.module.is_some() && tool.background_after_secs == Some(0) {
+                started.push(
+                    start_background_tool(&mut ctx, tool_call, tool, actions, &mut messages)
+                        .await?,
+                );
             } else if tool.module.is_some() {
                 let mut batch = vec![(tool_call, tool)];
                 while let Some(next_call) = calls.peek() {
@@ -201,6 +234,7 @@ pub async fn execute_tool_calls(
                         t.def.function.name == next_call.function.name
                             && t.mcp_source.is_none()
                             && t.module.is_some()
+                            && t.background_after_secs != Some(0)
                     }) else {
                         break;
                     };
@@ -209,8 +243,15 @@ pub async fn execute_tool_calls(
                     }
                     batch.push((calls.next().unwrap(), next_tool));
                 }
-                execute_windmill_tools(&mut ctx, &batch, actions, &mut messages, final_events_str)
-                    .await?;
+                execute_windmill_tools(
+                    &mut ctx,
+                    &batch,
+                    actions,
+                    &mut messages,
+                    &mut started,
+                    final_events_str,
+                )
+                .await?;
             } else {
                 return Err(Error::internal_err(format!(
                     "Tool type not supported: {}",
@@ -225,7 +266,7 @@ pub async fn execute_tool_calls(
         }
     }
 
-    Ok(ToolCallsOutcome { messages, final_content, used_structured_output_tool, pause })
+    Ok(ToolCallsOutcome { messages, final_content, used_structured_output_tool, pause, started })
 }
 
 /// A turn's calls: run now, refused with a message, or held for a person's answer.
@@ -325,6 +366,187 @@ pub struct ToolCallsOutcome {
     pub used_structured_output_tool: bool,
     /// The turn asked a person something: the agent parks, those calls unanswered.
     pub pause: Option<PendingPause>,
+    /// Background tool calls this turn started.
+    pub started: Vec<BackgroundJob>,
+}
+
+/// A background tool call, answered when its job started and still owed its result.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(crate) struct BackgroundJob {
+    pub call_id: String,
+    pub function_name: String,
+    pub arguments: String,
+    pub module_id: String,
+    pub job_id: Uuid,
+    /// Its position in the run's actions, which is where its outcome is recorded.
+    pub action_index: usize,
+    /// A nested agent's result is an envelope; the model gets its `output`.
+    pub is_agent: bool,
+    /// Started by an earlier turn this run took over: `action_index` is that turn's, so this run
+    /// records no outcome for it.
+    #[serde(default)]
+    pub adopted: bool,
+}
+
+/// A background job that finished: whether it succeeded, and what the model is told it returned.
+pub(crate) struct FinishedBackgroundJob {
+    pub job: BackgroundJob,
+    pub success: bool,
+    pub content: String,
+}
+
+impl FinishedBackgroundJob {
+    /// What the model reads. Its call was answered when the job started, so the result comes as a
+    /// message of its own, tagged with the call's action for the run's trace.
+    pub fn message(&self) -> OpenAIMessage {
+        let job = &self.job;
+        let outcome = if self.success { "finished" } else { "failed" };
+        OpenAIMessage {
+            role: "user".to_string(),
+            content: Some(OpenAIContent::Text(format!(
+                "Background tool `{}` (call {}, job {}) {outcome}. Result:\n{}",
+                job.function_name, job.call_id, job.job_id, self.content
+            ))),
+            agent_action: Some(AgentAction::ToolCall {
+                job_id: job.job_id,
+                function_name: job.function_name.clone(),
+                module_id: job.module_id.clone(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The chat transcript row, shaped like a foreground tool's.
+    pub fn chat_row(&self) -> (String, MessageExtras) {
+        let job = &self.job;
+        let content = if self.success {
+            format!("Used {} tool", job.function_name)
+        } else {
+            format!("Error executing {}", job.function_name)
+        };
+        let extras = MessageExtras {
+            tool_arguments: Some(job.arguments.clone()),
+            tool_result: Some(self.content.clone()),
+            ..Default::default()
+        };
+        (content, extras)
+    }
+}
+
+/// Take the background jobs that have finished out of `running`.
+pub(crate) async fn take_finished_background_jobs(
+    db: &DB,
+    workspace_id: &str,
+    running: &mut Vec<BackgroundJob>,
+) -> Result<Vec<FinishedBackgroundJob>, Error> {
+    let ids: Vec<Uuid> = running.iter().map(|b| b.job_id).collect();
+    let completed = sqlx::query!(
+        "SELECT id, status = 'success' AS \"success!\", result AS \"result: Json<Box<RawValue>>\"
+                FROM v2_job_completed WHERE workspace_id = $1 AND id = ANY($2)",
+        workspace_id,
+        &ids,
+    )
+    .fetch_all(db)
+    .await?;
+    let mut finished = Vec::with_capacity(completed.len());
+    for (id, success, result) in completed.into_iter().map(|c| (c.id, c.success, c.result)) {
+        let Some(index) = running.iter().position(|b| b.job_id == id) else {
+            continue;
+        };
+        let job = running.remove(index);
+        let result = result
+            .map(|r| r.0)
+            .unwrap_or_else(|| to_raw_value(&serde_json::Value::Null));
+        let content = if job.is_agent && success {
+            extract_ai_agent_output(&result).unwrap_or_else(|| result.get().to_string())
+        } else {
+            result.get().to_string()
+        };
+        finished.push(FinishedBackgroundJob { job, success, content });
+    }
+    // Call order, so a run reads the same however the completions raced.
+    finished.sort_by_key(|f| f.job.action_index);
+    Ok(finished)
+}
+
+async fn start_background_tool(
+    ctx: &mut ToolExecutionContext<'_>,
+    tool_call: &OpenAIToolCall,
+    tool: &Tool,
+    actions: &mut Vec<AgentAction>,
+    messages: &mut Vec<OpenAIMessage>,
+) -> Result<BackgroundJob, Error> {
+    let job_id = ulid::Ulid::new().into();
+    // Never reserved for this worker: it is busy with the agent, which may park before the job
+    // is pulled.
+    enqueue_windmill_tool(ctx, tool_call, tool, actions, job_id, false).await?;
+    let action_index = actions.len() - 1;
+    let content = format!(
+        "Started in the background as job {job_id}. Its result arrives in a later message: keep \
+         working meanwhile, or finish your answer and you will continue once it is in."
+    );
+    let row = format!("Started {} in the background", tool_call.function.name);
+    answer_in_background(
+        ctx,
+        tool_call,
+        tool,
+        actions,
+        messages,
+        job_id,
+        action_index,
+        content,
+        row,
+    )
+    .await
+}
+
+/// Answer a call whose job keeps running, and hand the job to the agent's background list.
+async fn answer_in_background(
+    ctx: &mut ToolExecutionContext<'_>,
+    tool_call: &OpenAIToolCall,
+    tool: &Tool,
+    actions: &[AgentAction],
+    messages: &mut Vec<OpenAIMessage>,
+    job_id: Uuid,
+    action_index: usize,
+    content: String,
+    row: String,
+) -> Result<BackgroundJob, Error> {
+    if let Some(parent_job) = ctx.parent_job {
+        set_flow_status_module_action_success_at(ctx.db, parent_job, action_index, None).await?;
+    }
+    messages.push(OpenAIMessage {
+        role: "tool".to_string(),
+        content: Some(OpenAIContent::Text(content.clone())),
+        tool_call_id: Some(tool_call.id.clone()),
+        agent_action: actions.get(action_index).cloned(),
+        ..Default::default()
+    });
+    let extras = MessageExtras {
+        tool_arguments: Some(tool_call.function.arguments.clone()),
+        tool_result: Some(content),
+        ..Default::default()
+    };
+    add_tool_message_to_chat(ctx, Some(job_id), &row, true, Some(extras)).await;
+    Ok(BackgroundJob {
+        call_id: tool_call.id.clone(),
+        function_name: tool_call.function.name.clone(),
+        arguments: tool_call.function.arguments.clone(),
+        module_id: tool
+            .module
+            .as_ref()
+            .map(|m| m.id.clone())
+            .unwrap_or_default(),
+        job_id,
+        action_index,
+        is_agent: tool.module.as_ref().is_some_and(|module| {
+            matches!(
+                module.get_value(),
+                Ok(FlowModuleValue::AIAgent { .. } | FlowModuleValue::AIDecision { .. })
+            )
+        }),
+        adopted: false,
+    })
 }
 
 pub enum ApprovalGate<'a> {
@@ -508,12 +730,43 @@ async fn execute_mcp_tool_call(
     Ok(())
 }
 
+/// The model's arguments, keeping only the inputs the tool was advertised with. Control
+/// arguments (`_ENTRYPOINT_OVERRIDE`, `_TEMP_SCRIPT_REFS`) and a sub-agent's settings
+/// (`memory`) come from the flow definition, never from the model's call.
+fn model_tool_call_args(
+    tool_call: &OpenAIToolCall,
+    tool: &Tool,
+) -> Result<HashMap<String, Box<RawValue>>, Error> {
+    let raw_tool_call_args = if tool_call.function.arguments.is_empty() {
+        "{}"
+    } else {
+        tool_call.function.arguments.as_str()
+    };
+
+    let mut tool_call_args = serde_json::from_str::<HashMap<String, Box<RawValue>>>(
+        raw_tool_call_args,
+    )
+    .with_context(|| {
+        format!(
+            "Failed to parse tool call arguments for tool call {}: {}",
+            tool_call.function.name, tool_call.function.arguments
+        )
+    })?;
+
+    let schema = serde_json::from_str::<serde_json::Value>(tool.def.function.parameters.get())
+        .context("Failed to parse tool schema")?;
+    let offered = schema.get("properties").and_then(|p| p.as_object());
+    tool_call_args.retain(|key, _| offered.is_some_and(|p| p.contains_key(key)));
+    Ok(tool_call_args)
+}
+
 /// Execute a Windmill tool (script or flow)
 async fn enqueue_windmill_tool(
     ctx: &ToolExecutionContext<'_>,
     tool_call: &OpenAIToolCall,
     tool: &Tool,
     actions: &mut Vec<AgentAction>,
+    job_id: Uuid,
     reserved: bool,
 ) -> Result<(Uuid, bool), Error> {
     // Regular Windmill tools must have a module
@@ -521,7 +774,6 @@ async fn enqueue_windmill_tool(
         Error::internal_err(format!("Tool {} has no module", tool_call.function.name))
     })?;
 
-    let job_id = ulid::Ulid::new().into();
     actions.push(AgentAction::ToolCall {
         job_id,
         function_name: tool_call.function.name.clone(),
@@ -532,21 +784,7 @@ async fn enqueue_windmill_tool(
         update_flow_status_module_with_actions(ctx.db, parent_job, actions).await?;
     }
 
-    let raw_tool_call_args = if tool_call.function.arguments.is_empty() {
-        "{}".to_string()
-    } else {
-        tool_call.function.arguments.clone()
-    };
-
-    let mut tool_call_args = serde_json::from_str::<HashMap<String, Box<RawValue>>>(
-        &raw_tool_call_args,
-    )
-    .with_context(|| {
-        format!(
-            "Failed to parse tool call arguments for tool call {}: {}",
-            tool_call.function.name, tool_call.function.arguments
-        )
-    })?;
+    let mut tool_call_args = model_tool_call_args(tool_call, tool)?;
 
     let tool_value = tool_module.get_value()?;
 
@@ -579,6 +817,10 @@ async fn enqueue_windmill_tool(
         .as_ref()
         .map(|args| Marc::new(args.clone()));
 
+    let no_inputs = HashMap::new();
+    let sources =
+        ReferenceSources::new(ctx.flow_context.flow_inputs.as_ref().unwrap_or(&no_inputs));
+
     // Evaluate each input transform and merge with AI-provided args
     for (key, transform) in input_transforms.iter() {
         // We skip static empty / null values, those are the one the AI will fill in
@@ -594,6 +836,11 @@ async fn enqueue_windmill_tool(
             ctx.id_context.as_ref(),
         )
         .await?;
+        if let InputTransform::Javascript { expr } = transform {
+            check_built_reference(&sources, &result, expr, || {
+                format!("Tool `{}`, input `{key}`", tool_call.function.name)
+            })?;
+        }
 
         tool_call_args.insert(key.clone(), result);
     }
@@ -707,6 +954,24 @@ async fn enqueue_windmill_tool(
         )
     };
 
+    // A tool running as another identity than the agent takes from it only what the agent's
+    // identity may choose, as a flow step does.
+    if permissioned_as != ctx.job.permissioned_as {
+        let log;
+        (tool_call_args, log) = windmill_queue::schedule::args_chosen_by(
+            &mut *ctx.db.acquire().await?,
+            &ctx.job.workspace_id,
+            &ctx.job.permissioned_as,
+            &permissioned_as,
+            &format!("Tool `{}`", tool_call.function.name),
+            tool_call_args,
+        )
+        .await?;
+        if let Some(log) = log {
+            append_logs(&ctx.job.id, &ctx.job.workspace_id, log, ctx.conn).await;
+        }
+    }
+
     let push_args = PushArgs { args: &tool_call_args, extra: None };
 
     // The agent's tag stands in for the flow's, as a sub-flow's does for its own steps.
@@ -740,8 +1005,8 @@ async fn enqueue_windmill_tool(
             .await
             .is_some_and(|resolved| resolved != ctx.job.tag)
         {
-            let is_super_admin = windmill_common::auth::is_super_admin_email(ctx.db, email).await?;
-            check_tag_available_for_push(
+            let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(email);
+            let checked = check_tag_available_for_push(
                 ctx.db,
                 &ctx.job.workspace_id,
                 tag,
@@ -749,8 +1014,8 @@ async fn enqueue_windmill_tool(
                 is_super_admin,
                 None,
             )
-            .await
-            .map_err(|e| match e {
+            .await;
+            checked.map_err(|e| match e {
                 Error::BadRequest(msg) => Error::BadRequest(format!(
                     "tool '{}' cannot run on tag '{tag}': {msg}",
                     tool_call.function.name
@@ -912,27 +1177,44 @@ fn spawn_local_tool(
             );
             let job_dir = create_job_dir(&worker_dir_spawn, tool_job.id).await;
 
-            handle_queued_job(
-                tool_job.clone(),
-                None,
-                None,
-                None,
-                None,
-                &conn_spawn,
-                &client_spawn,
-                &hostname_spawn,
+            let span = create_span_with_name(
+                &tool_job,
                 &worker_name_spawn,
-                &worker_dir_spawn,
-                &job_dir,
-                None,
-                &base_internal_url_spawn,
-                job_completed_tx,
-                &mut occupancy_metrics_spawn,
-                &mut killpill_rx_spawn,
-                None,
-                None,
-                #[cfg(feature = "benchmark")]
-                &mut bench_spawn,
+                Some(&hostname_spawn),
+                "job",
+            );
+            let log_ctx =
+                log_context_for_job(&tool_job, &worker_name_spawn, Some(&hostname_spawn));
+            windmill_common::log_context::with_log_context(
+                log_ctx,
+                async {
+                    let result = Box::pin(handle_queued_job(
+                        tool_job.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        &conn_spawn,
+                        &client_spawn,
+                        &hostname_spawn,
+                        &worker_name_spawn,
+                        &worker_dir_spawn,
+                        &job_dir,
+                        None,
+                        &base_internal_url_spawn,
+                        job_completed_tx,
+                        &mut occupancy_metrics_spawn,
+                        &mut killpill_rx_spawn,
+                        None,
+                        None,
+                        #[cfg(feature = "benchmark")]
+                        &mut bench_spawn,
+                    ))
+                    .await;
+                    record_job_span_status(&result);
+                    result
+                }
+                .instrument(span),
             )
             .await
         }
@@ -969,9 +1251,14 @@ async fn execute_windmill_tools(
     batch: &[(&OpenAIToolCall, &Tool)],
     actions: &mut Vec<AgentAction>,
     messages: &mut Vec<OpenAIMessage>,
+    started: &mut Vec<BackgroundJob>,
     final_events_str: &mut String,
 ) -> Result<(), Error> {
     let mut job_ids = Vec::with_capacity(batch.len());
+    let mut action_indexes = Vec::with_capacity(batch.len());
+    // When a call still running is answered as a background one. Such a job never runs in this
+    // worker's process, which could not release the worker while it runs: the agent may park.
+    let mut detach_at = Vec::with_capacity(batch.len());
     let mut local = None;
     for (index, (call, tool)) in batch.iter().enumerate() {
         if index > 0 {
@@ -987,8 +1274,21 @@ async fn execute_windmill_tools(
                     .await?;
             }
         }
-        let (id, reserved) = enqueue_windmill_tool(ctx, call, tool, actions, index == 0).await?;
+        let job_id = ulid::Ulid::new().into();
+        let detach_after = tool.background_after_secs;
+        let (id, reserved) = enqueue_windmill_tool(
+            ctx,
+            call,
+            tool,
+            actions,
+            job_id,
+            index == 0 && detach_after.is_none(),
+        )
+        .await?;
         job_ids.push(id);
+        action_indexes.push(actions.len() - 1);
+        detach_at
+            .push(detach_after.map(|secs| Instant::now() + Duration::from_secs(u64::from(secs))));
         if reserved {
             let job = get_mini_pulled_job(ctx.db, &id)
                 .await?
@@ -1020,7 +1320,7 @@ async fn execute_windmill_tools(
             .collect();
         if !pending.is_empty() {
             let completed = sqlx::query!(
-                "SELECT id, status = 'success' AS \"success!\", result AS \"result: Json<Box<RawValue>>\"
+                "SELECT id, status IN ('success', 'skipped') AS \"success!\", result AS \"result: Json<Box<RawValue>>\"
                 FROM v2_job_completed WHERE workspace_id = $1 AND id = ANY($2)",
                 ctx.job.workspace_id,
                 &pending,
@@ -1067,10 +1367,39 @@ async fn execute_windmill_tools(
         // Transcript rows, model messages, and positional action statuses share call order.
         while next_result < batch.len() {
             let job_id = job_ids[next_result];
-            let Some((success, content)) = results.remove(&job_id) else {
-                break;
-            };
             let (call, tool) = batch[next_result];
+            let Some((success, content)) = results.remove(&job_id) else {
+                if !detach_at[next_result].is_some_and(|at| Instant::now() >= at) {
+                    break;
+                }
+                let secs = tool.background_after_secs.unwrap_or_default();
+                let content = format!(
+                    "Not finished after {secs}s, so it continues in the background as job \
+                     {job_id}. Its result arrives in a later message: keep working meanwhile, or \
+                     finish your answer and you will continue once it is in."
+                );
+                let row = format!(
+                    "Moved {} to the background after {secs}s",
+                    call.function.name
+                );
+                let action_index = action_indexes[next_result];
+                started.push(
+                    answer_in_background(
+                        ctx,
+                        call,
+                        tool,
+                        actions,
+                        messages,
+                        job_id,
+                        action_index,
+                        content,
+                        row,
+                    )
+                    .await?,
+                );
+                next_result += 1;
+                continue;
+            };
             let module = tool
                 .module
                 .as_ref()
@@ -1095,10 +1424,9 @@ async fn execute_windmill_tools(
         }
 
         if local.is_none() && next_result < batch.len() {
-            let pending: Vec<Uuid> = job_ids[next_result..]
-                .iter()
-                .filter(|id| !results.contains_key(id))
-                .copied()
+            let pending: Vec<Uuid> = (next_result..batch.len())
+                .filter(|&i| detach_at[i].is_none() && !results.contains_key(&job_ids[i]))
+                .map(|i| job_ids[i])
                 .collect();
             if !pending.is_empty() {
                 local = claim_local_tool(ctx, &pending).await?;
@@ -1195,14 +1523,14 @@ async fn add_tool_message_to_chat(
 
     let chat_enabled = ctx
         .flow_context
-        .flow_status
+        .run_status
         .as_ref()
         .and_then(|fs| fs.chat_input_enabled)
         .unwrap_or(false);
     if chat_enabled {
         if let Some(memory_id) = ctx
             .flow_context
-            .flow_status
+            .run_status
             .as_ref()
             .and_then(|fs| fs.memory_id)
         {
@@ -1292,6 +1620,7 @@ mod tests {
             mcp_source: None,
             requires_approval,
             question_timeout_secs: question.then_some(60),
+            background_after_secs: None,
         };
         let call = |id: &str, name: &str| OpenAIToolCall {
             id: id.to_string(),
@@ -1363,6 +1692,60 @@ mod tests {
             r#"{"x":{"y":["\u0024res:u/a/r"]}}"#
         )));
         assert!(!interpolating_args(&call(r#"{"x":"$5 and var: 3"}"#)));
+    }
+
+    #[test]
+    fn a_tool_job_gets_only_the_inputs_the_model_was_offered() {
+        use super::model_tool_call_args;
+        use windmill_ai::types::{Tool, ToolDef, ToolDefFunction};
+        let tool = |schema: &str| Tool {
+            module: None,
+            def: ToolDef {
+                r#type: "function".to_string(),
+                function: ToolDefFunction {
+                    name: "t".to_string(),
+                    description: None,
+                    parameters: RawValue::from_string(schema.to_string()).unwrap(),
+                },
+            },
+            mcp_source: None,
+            requires_approval: false,
+            question_timeout_secs: None,
+            background_after_secs: None,
+        };
+        let call = |arguments: &str| OpenAIToolCall {
+            id: "call_1".to_string(),
+            function: OpenAIFunction { name: "t".to_string(), arguments: arguments.to_string() },
+            r#type: "function".to_string(),
+            extra_content: None,
+        };
+        let keys = |schema: &str, arguments: &str| {
+            let mut keys = model_tool_call_args(&call(arguments), &tool(schema))
+                .unwrap()
+                .into_keys()
+                .collect::<Vec<_>>();
+            keys.sort();
+            keys
+        };
+
+        let script = r#"{"type":"object","properties":{"check":{"type":"string"}}}"#;
+        assert_eq!(
+            keys(
+                script,
+                r#"{"check":"disk","_ENTRYPOINT_OVERRIDE":"_run","_ENTRYPOINT_OVERRIDE\u0000":"_run","_TEMP_SCRIPT_REFS":{},"argv":[]}"#
+            ),
+            ["check"]
+        );
+        let agent = r#"{"type":"object","properties":{"user_message":{"type":"string"}}}"#;
+        assert_eq!(
+            keys(
+                agent,
+                r#"{"user_message":"hi","memory":{"kind":"auto","memory_id":"x"}}"#
+            ),
+            ["user_message"]
+        );
+        assert!(keys("{}", r#"{"x":1}"#).is_empty());
+        assert!(keys(script, "").is_empty());
     }
 
     #[test]

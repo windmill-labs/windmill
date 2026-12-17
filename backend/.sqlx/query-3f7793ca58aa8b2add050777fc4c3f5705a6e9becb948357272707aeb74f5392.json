@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS(SELECT 1 FROM v2_job j\n           LEFT JOIN v2_job_queue q ON q.id = j.id\n           LEFT JOIN v2_job_completed c ON c.id = j.id\n          WHERE j.id = $1 AND ($2::text IS NULL OR j.workspace_id = $2)\n            AND (((q.worker = $3 OR c.worker = $3) AND j.tag = ANY($4))\n              OR (j.workspace_id = 'admins' AND j.created_by = $3 AND j.tag = ANY($5))))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3f7793ca58aa8b2add050777fc4c3f5705a6e9becb948357272707aeb74f5392"
+}

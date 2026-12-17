@@ -9,13 +9,16 @@
 
 <script lang="ts">
 	import { WorkspaceService } from '$lib/gen'
-	import { workspaceStore, userStore, enterpriseLicense } from '$lib/stores'
+	import { workspaceStore, userStore, userWorkspaces, enterpriseLicense } from '$lib/stores'
+	import { canForkData, capabilitiesIn } from '$lib/roleCapabilities'
 	import { isCloudHosted } from '$lib/cloud'
 	import { resource } from 'runed'
 	import Select from '../select/Select.svelte'
 	import { TriangleAlert } from 'lucide-svelte'
 	import Alert from '../common/alert/Alert.svelte'
 	import ConfirmationModal from '../common/confirmationModal/ConfirmationModal.svelte'
+	import { forkDatatableDbName } from '$lib/utils/forkCreation'
+	import { untrack } from 'svelte'
 
 	interface Props {
 		// Workspace whose datatables are cloned into the fork (the fork's base). Falls back to the
@@ -24,6 +27,8 @@
 		// A protection rule on the base forbids `keep_original` for the base's own datatables.
 		requireIsolation?: boolean
 		itemCount?: number
+		// The copies a staged fork was saved with, read once.
+		initialBehaviors?: Record<string, 'schema_only' | 'schema_and_data'>
 		onAllDone?: () => void
 		onCanceled?: () => void
 	}
@@ -32,11 +37,24 @@
 		sourceWorkspace,
 		requireIsolation = false,
 		itemCount = $bindable(),
+		initialBehaviors,
 		onAllDone,
 		onCanceled
 	}: Props = $props()
 
 	let effectiveSource = $derived(sourceWorkspace ?? $workspaceStore ?? undefined)
+
+	// The server's rule (`authorize_copies`): rows take an admin of the source or a role holding
+	// `fork_data`, and the rows of a data table under roles stay an admin's.
+	const isAdmin = $derived(!!($userStore?.is_admin || $userStore?.is_super_admin))
+	const roleForksData = $derived.by(() => {
+		const entry = $userWorkspaces.find((w) => w.id === effectiveSource)
+		return entry ? canForkData(capabilitiesIn(undefined, entry)) : false
+	})
+	function canCopyRows(dt: { permissioned?: boolean }): boolean {
+		if (isCloudHosted()) return false
+		return isAdmin || (!dt.permissioned && roleForksData)
+	}
 
 	let allDatatables = resource(
 		() => effectiveSource,
@@ -48,7 +66,9 @@
 	})
 
 	type Behavior = 'schema_only' | 'schema_and_data' | 'keep_original'
-	let datatableBehaviors: Record<string, Behavior> = $state({})
+	let datatableBehaviors: Record<string, Behavior> = $state(
+		untrack(() => ({ ...initialBehaviors }))
+	)
 
 	// An entry whose database another workspace owns is not the base's data: the rule leaves it
 	// alone, as the server does.
@@ -82,8 +102,7 @@
 				name: dt.name,
 				resourceType: dt.resource_type,
 				behavior: behaviorOf(dt) as 'schema_only' | 'schema_and_data',
-				// A dev workspace's id has no `wm-fork-` prefix; its copies are named like a fork's
-				_newDbName: `wm_fork_${targetWorkspaceId.replace(/^wm-fork-/, '').replace(/-/g, '_')}__${dt.name}`
+				_newDbName: forkDatatableDbName(targetWorkspaceId, dt.name)
 			}))
 	}
 
@@ -150,7 +169,7 @@
 								? []
 								: [
 										{ value: 'schema_only', label: 'Clone schema only' },
-										...(!isCloudHosted() && $userStore?.is_admin
+										...(canCopyRows(dt)
 											? [{ value: 'schema_and_data', label: 'Clone schema and data' }]
 											: [])
 									])

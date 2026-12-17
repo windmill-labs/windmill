@@ -142,4 +142,19 @@ describe("buildTracker with a dbt project", () => {
     expect(isDbtGeneratedPath("f/analytics/analytics__dbt/.env")).toBe(true);
     expect(isDbtGeneratedPath("f/analytics/analytics__dbt/models/stg.sql")).toBe(false);
   });
+
+  test("a resource stored under the project folder is not bundled", async () => {
+    const project = path.join(dir, "f/analytics/analytics__dbt");
+    fs.mkdirSync(path.join(project, "models/notes.fileset"), { recursive: true });
+    fs.writeFileSync(path.join(project, "models/notes.fileset/copy.sql"), "select 2");
+    fs.writeFileSync(path.join(project, "models/notes.resource.yaml"), "value: {}\n");
+    fs.writeFileSync(path.join(project, "models/q.resource.file.sql"), "select 3");
+    fs.writeFileSync(path.join(project, "models/stg.sql"), "select 1");
+
+    const modules = await readModulesFromDisk(project, undefined, false, true);
+    expect(Object.keys(modules ?? {}).sort()).toEqual([
+      "dbt_project.yml",
+      "models/stg.sql",
+    ]);
+  });
 });

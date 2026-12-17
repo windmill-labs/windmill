@@ -16,6 +16,10 @@ struct BaseInternalUrl(String);
 pub(crate) fn workspaced_service(base_internal_url: String) -> Router {
     Router::new()
         .route("/{name}", post(call_tool))
+        .route(
+            "/secret_request/open",
+            post(super::secrets::open_secret_request),
+        )
         .layer(Extension(BaseInternalUrl(base_internal_url)))
 }
 
@@ -32,10 +36,13 @@ struct ToolResponse {
     #[serde(flatten)]
     outcome: ToolOutcome,
     effects: Vec<Effect>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    images: Vec<super::ToolImage>,
 }
 
 async fn call_tool(
     authed: ApiAuthed,
+    Extension(db): Extension<windmill_common::DB>,
     Extension(BaseInternalUrl(base_internal_url)): Extension<BaseInternalUrl>,
     Path((w_id, name)): Path<(String, String)>,
     Json(call): Json<ToolCall>,
@@ -47,7 +54,7 @@ async fn call_tool(
             "The AI session tools are only reachable with an unscoped user token".to_string(),
         ));
     }
-    let mut ctx = Ctx::new(&authed, &w_id, &base_internal_url, SessionAccess::Full);
+    let mut ctx = Ctx::new(&authed, &db, &w_id, &base_internal_url, SessionAccess::Full);
     ctx.surface = Surface::Chat;
     ctx.chat = Some(&call.context);
     let outcome =
@@ -59,7 +66,11 @@ async fn call_tool(
                 | CallRefused::NotAvailable(message) => Error::BadRequest(message),
             })?;
     let effects = ctx.effects.into_inner().unwrap();
-    Ok(Json(ToolResponse { outcome, effects }))
+    let images = match outcome.is_error {
+        true => Vec::new(),
+        false => ctx.images.into_inner().unwrap(),
+    };
+    Ok(Json(ToolResponse { outcome, effects, images }))
 }
 
 /// Browser-held state a tool needs and the server cannot see.
@@ -94,6 +105,10 @@ pub(crate) struct ChatContext {
     /// resolves what will run, `start` queues it with the arguments the form settled on.
     #[serde(default)]
     pub run: Option<RunPhase>,
+    /// The session's model reads images, which the chat hands it in a message after the
+    /// tool results. A text-only model would fail the turn on that message.
+    #[serde(default)]
+    pub reads_images: bool,
 }
 
 #[derive(Deserialize)]
@@ -162,6 +177,8 @@ pub(crate) enum Effect {
     /// The call wrote nothing: it needs the AI provider catalog, which the chat builds, and
     /// is to be made again with it. `resource_refs` are the ones the flow references.
     NeedsAiProviderCatalog { resource_refs: Vec<String> },
+    /// `request_secret`'s card, which the chat draws and settles: what it asks for.
+    SecretRequest { request: Value },
     /// The code a write changed, for the card's diff: of a script in `language`, or of an
     /// app file at `file_path` (`before_file_path` when its language changed).
     CodeDiff {

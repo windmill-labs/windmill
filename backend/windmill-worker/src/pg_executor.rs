@@ -38,8 +38,9 @@ use windmill_queue::{CanceledBy, MiniPulledJob};
 
 use crate::agent_workers::get_datatable_resource_from_agent_http;
 use crate::common::{
-    build_args_values, get_reserved_variables, narrow_sql_int, s3_mode_args_to_worker_data,
-    s3_stream_and_upload_with_logs, sizeof_val, OccupancyMetrics, S3ModeWorkerData,
+    build_args_values, build_literal_args_values, get_reserved_variables, narrow_sql_int,
+    s3_mode_args_to_worker_data, s3_stream_and_upload_with_logs, sizeof_val, OccupancyMetrics,
+    S3ModeWorkerData,
 };
 use crate::handle_child::run_future_with_polling_update_job_poller;
 use crate::sanitized_sql_params::sanitize_and_interpolate_unsafe_sql_args;
@@ -846,7 +847,7 @@ fn do_postgresql_inner<'a>(
     // (binding, type) pair that the encoder can actually serialize. If both
     // hold for every arg, we send the query as an unnamed prepared statement
     // (query_typed_raw) — see the dispatch comment below. Otherwise we fall
-    // back to prepare + query_raw and let the server resolve the parameter
+    // back to describe_typed + query_typed_raw and let the server resolve the parameter
     // types from the SQL context.
     let mut all_types_resolved = true;
 
@@ -932,15 +933,14 @@ fn do_postgresql_inner<'a>(
     let result_f = async move {
         let mut res: Vec<Box<serde_json::value::RawValue>> = vec![];
 
-        // Always prefer query_typed_raw (unnamed prepared statement). It and its
+        // Always run query_typed_raw (unnamed prepared statement). It and its
         // describe are each a self-contained round-trip ending in Sync, so they
         // survive transaction-mode connection poolers (PgBouncer/Supabase
         // pooler/RDS Proxy) where named
         // statements ("s0", "s1", ...) can be reported missing because the prepare
-        // and the execute land on different backend connections. Fall back to
-        // prepare + query_raw only when an arg has a type unsupported by
-        // otyp_to_pg_type (e.g. custom enum, geometry, …) — in that case we lose
-        // pooler safety, but the query at least runs against a direct connection.
+        // and the execute land on different backend connections. When an arg has a
+        // type otyp_to_pg_type cannot name (custom enum, geometry, …), the server's
+        // inferred types come from an unnamed describe instead.
         let rows = if all_types_resolved {
             // query_typed_raw looks up result column types this connection has not seen
             // (enums, domains, extension types) while the rows already stream, and on a
@@ -962,13 +962,23 @@ fn do_postgresql_inner<'a>(
                 }
             }
         } else {
-            let query_params = query_params
+            let statement = client
+                .describe_typed(&query, &[])
+                .await
+                .map_err(to_anyhow)?;
+            if statement.params().len() != query_params.len() {
+                return Err(Error::ExecutionErr(format!(
+                    "expected {} parameters but got {}",
+                    statement.params().len(),
+                    query_params.len()
+                )));
+            }
+            let typed_params = query_params
                 .iter()
-                .map(|p| &**p as &(dyn ToSql + Sync))
-                .collect_vec();
-            let statement = client.prepare(&query).await.map_err(to_anyhow)?;
+                .zip(statement.params().iter())
+                .map(|(p, t)| (&**p as &(dyn ToSql + Sync), t.clone()));
             client
-                .query_raw(&statement, query_params)
+                .query_typed_raw(&query, typed_params)
                 .await
                 .map_err(to_anyhow)?
         };
@@ -1100,7 +1110,12 @@ pub async fn do_postgresql(
     parent_runnable_path: Option<String>,
     run_inline: bool,
 ) -> error::Result<Box<RawValue>> {
-    let mut pg_args = build_args_values(job, client, conn).await?;
+    let annotations = windmill_common::worker::SqlAnnotations::parse(query);
+    let mut pg_args = if annotations.literal_args {
+        build_literal_args_values(job)
+    } else {
+        build_args_values(job, client, conn).await?
+    };
 
     let inline_db_res_path = parse_db_resource(&query);
 
@@ -1185,7 +1200,6 @@ pub async fn do_postgresql(
         .await;
     }
 
-    let annotations = windmill_common::worker::SqlAnnotations::parse(query);
     let collection_strategy = if annotations.raw_output || annotations.return_last_result {
         // raw_output emits a single envelope from the last statement, so the
         // multi-statement collection modes don't apply.
@@ -1382,10 +1396,11 @@ pub async fn do_postgresql(
                 let query = remove_comments(query);
                 // Used by the data table typechecker to set default schemas
                 if query.starts_with("SET search_path") || query.starts_with("RESET search_path") {
-                    let _ = client.execute(&query.to_string(), &[]).await;
+                    // Extended protocol: refuses a second command smuggled into the string.
+                    let _ = client.execute_typed(&query, &[]).await;
                     continue;
                 }
-                let prepared = client.prepare(&query).await;
+                let prepared = client.describe_typed(&query, &[]).await;
                 let prepared = match prepared {
                     Ok(prepared) => {
                         let columns: Option<Vec<PrepareQueryColumnInfo>> = Some(
@@ -1936,7 +1951,7 @@ fn convert_val(
             "varchar" | "character varying" => Ok((Box::new(None::<String>), Type::VARCHAR)),
             "text" => Ok((Box::new(None::<String>), Type::TEXT)),
             // Unrecognised arg_t — bind as TEXT NULL. The dispatch will fall
-            // back to prepare + query_raw, where the server resolves the
+            // back to describe_typed + query_typed_raw, where the server resolves the
             // actual column type and `Option<String>`'s ToSql will accept the
             // resolved Type for any text-like base; for enum/domain kinds
             // None is encoded as the literal NULL message body, so the
@@ -2987,7 +3002,7 @@ mod tests {
             ("varchar", Type::VARCHAR),
             ("character varying", Type::VARCHAR),
             // Unknown / custom type: convert_val falls back to TEXT NULL — the
-            // dispatch then takes the prepare + query_raw path so the server
+            // dispatch then takes the describe_typed + query_typed_raw path so the server
             // resolves the actual column type.
             ("my_custom_enum", Type::TEXT),
         ];
@@ -3402,7 +3417,7 @@ mod tests {
         );
         // Unknown arg_t parses to Typ::Str (parser's catch-all), so the
         // text-coercion arm picks it up — Box<String> + TEXT. The dispatch
-        // then takes the prepare + query_raw path because otyp_to_pg_type
+        // then takes the describe_typed + query_typed_raw path because otyp_to_pg_type
         // returns Err for the unknown name, letting the server resolve the
         // actual column type (e.g. a custom enum that accepts JSON via cast).
         assert_convert_val_consistent(

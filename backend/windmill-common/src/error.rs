@@ -328,10 +328,16 @@ impl IntoResponse for Error {
         axum::response::Response::builder()
             .header("Content-Type", "text/plain")
             .status(status)
+            .extension(ServerError)
             .body(body)
             .unwrap()
     }
 }
+
+/// Marks a response rendered from an [`Error`], so a layer can tell Windmill's own refusals
+/// from a body a job chose, such as a sync run's custom status and content type.
+#[derive(Clone, Copy, Debug)]
+pub struct ServerError;
 
 /// Render a `JsonErr` payload as a readable message suitable for direct
 /// display in a toast: surface the `error` field as the headline, append a

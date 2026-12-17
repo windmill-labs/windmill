@@ -364,6 +364,14 @@ async fn set_postgres_trigger_config(
     else {
         return Err(Error::BadRequest("Invalid postgres config".to_string()));
     };
+    // The listener streams the database's changes as the saver, so this takes the scope the
+    // trigger and slot routes take on the same resource.
+    check_scopes(&authed, || {
+        format!(
+            "postgres_triggers:write:{}",
+            postgres_config.postgres_resource_path
+        )
+    })?;
 
     if postgres_config.basic_mode.unwrap_or(false) {
         let mut pg_connection = get_default_pg_connection(
@@ -569,7 +577,34 @@ async fn set_config(
         _ => nc,
     };
 
+    // The listener runs a capture's `$script:`/`$flow:` URL as its saver, as it does a
+    // trigger's, so the URL takes the trigger save's Hub rule. A capture keeps nothing to compare.
+    #[cfg(feature = "websocket")]
+    if matches!(nc.trigger_kind, TriggerKind::Websocket) {
+        use windmill_api_auth::composed::check_builder_can_name_hub;
+        use windmill_trigger::TriggerCrud;
+        let config = serde_json::to_value(&nc.trigger_config)?;
+        let new = windmill_trigger_websocket::WebsocketTrigger::config_runnables(&config);
+        check_builder_can_name_hub(&new, &authed, &db, &w_id).await?;
+        windmill_api_auth::check_run_scopes(&authed, &new)?;
+    }
+
     let mut tx = user_db.begin(&authed).await?;
+    #[cfg(feature = "websocket")]
+    if matches!(nc.trigger_kind, TriggerKind::Websocket) {
+        use windmill_trigger::TriggerCrud;
+        let config = serde_json::to_value(&nc.trigger_config)?;
+        let new = windmill_trigger_websocket::WebsocketTrigger::config_runnables(&config);
+        windmill_trigger::handler::authorize_trigger_runnables(
+            &db,
+            &mut tx,
+            &authed,
+            &w_id,
+            &new,
+            &[],
+        )
+        .await?;
+    }
     if matches!(nc.trigger_kind, TriggerKind::Postgres) {
         windmill_common::datatable_roles::lock_datatable_streams(&mut *tx, false).await?;
     }
@@ -636,11 +671,14 @@ async fn ping_config(
             AND path = $2 
             AND is_flow = $3 
             AND trigger_kind = $4
+            -- the listener runs a config as its owner, so only the owner keeps it active
+            AND owner = $5
         "#,
         &w_id,
         &path.to_path(),
         matches!(runnable_kind, RunnableKind::Flow),
         trigger_kind as TriggerKind,
+        &authed.username,
     )
     .execute(&mut *tx)
     .await?;
@@ -883,7 +921,7 @@ pub async fn get_active_capture_owner_and_email(
         ActiveCaptureOwner,
         r#"
         SELECT 
-            owner, 
+            owner::text AS "owner!",
             email
         FROM 
             capture_config
@@ -933,7 +971,7 @@ async fn get_capture_trigger_config_and_owner<T: DeserializeOwned>(
         r#"
         SELECT 
             trigger_config AS "trigger_config: _", 
-            owner, 
+            owner::text AS "owner!",
             email
         FROM 
             capture_config
@@ -1025,6 +1063,11 @@ pub async fn insert_capture_payload(
     preprocessor_args: PushArgsOwned,
     owner: &str,
 ) -> Result<()> {
+    // A capture is replayed as its tester's job, so it holds what the trigger would deliver.
+    let [main_args, preprocessor_args] = [main_args, preprocessor_args].map(|mut args| {
+        args.sanitize_untrusted();
+        args.omit_untrusted_interpolation()
+    });
     sqlx::query!(
         r#"
     INSERT INTO 
@@ -1250,8 +1293,8 @@ async fn http_payload(
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
 
-    let headers = build_headers(&args.0.metadata.headers, None, true);
-    let query = build_query(args.0.metadata.query.as_deref(), None, true);
+    let headers = build_headers(&args.0.metadata.headers, None, true, false);
+    let query = build_query(args.0.metadata.query.as_deref(), None, true, false);
 
     let preprocessor_args = args
         .clone()

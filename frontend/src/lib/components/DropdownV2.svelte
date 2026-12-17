@@ -13,19 +13,16 @@
 	import DropdownV2Inner from './DropdownV2Inner.svelte'
 	import { pointerDownOutside } from '$lib/utils'
 	import { createDropdownMenu, melt, createSync } from '@melt-ui/svelte'
-	import { overlayPortalTarget } from '$lib/components/common/overlayHost.svelte'
+	import { overlayPortalTarget, overlayShown } from '$lib/components/common/overlayHost.svelte'
 	import type { MenubarMenuElements } from '@melt-ui/svelte'
 	import ResolveOpen from '$lib/components/common/menu/ResolveOpen.svelte'
 	import Button from '$lib/components/common/button/Button.svelte'
 	import { twMerge } from 'tailwind-merge'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import { untrack } from 'svelte'
 	import { placementFly } from '$lib/utils/placementFly'
 	import { ButtonType } from './common/button/model'
 
 	interface Props {
-		aiId?: string | undefined
-		aiDescription?: string | undefined
 		items?: Item[] | (() => Item[]) | (() => Promise<Item[]>)
 		disabled?: boolean
 		placement?: Placement
@@ -46,6 +43,10 @@
 		size?: ButtonType.UnifiedSize
 		btnText?: string
 		buttonReplacement?: import('svelte').Snippet
+		/** The trigger's accessible name and tooltip, for a `buttonReplacement` without text
+		 * that names it. The replacement renders inside the trigger button, so it must not be a
+		 * button itself. */
+		triggerLabel?: string
 		// In customMenu mode the snippet receives the melt-ui `item` action store
 		// (so consumers can wrap rows in <MenuItem> for arrow-key navigation + aria)
 		// and `builders` (so they can compose melt submenus, e.g. via DropdownSubmenuItem).
@@ -62,8 +63,6 @@
 	}
 
 	let {
-		aiId = undefined,
-		aiDescription = undefined,
 		items = [],
 		disabled = false,
 		placement = 'bottom-end',
@@ -81,14 +80,14 @@
 		btnText = '',
 		btnId = undefined,
 		buttonReplacement,
+		triggerLabel = undefined,
 		menu,
 		maxHeight = undefined
 	}: Props = $props()
 
-	let buttonEl: HTMLButtonElement | undefined = $state(undefined)
-
 	// Overlays belong to the enclosing pane when there is one — see overlayHost.
 	const hostPortal = overlayPortalTarget('body')
+	const shown = overlayShown()
 
 	const {
 		elements: { menu: menuEl, item, trigger },
@@ -158,12 +157,6 @@
 <ResolveOpen {open} on:open on:close />
 
 <button
-	bind:this={buttonEl}
-	use:triggerableByAI={{
-		id: aiId,
-		description: aiDescription,
-		callback: () => buttonEl?.click()
-	}}
 	class={twMerge('flex items-center justify-end', fixedHeight && 'h-8', classNames)}
 	use:melt={$trigger}
 	{disabled}
@@ -180,6 +173,8 @@
 		}
 	}}
 	id={btnId}
+	aria-label={triggerLabel}
+	title={triggerLabel}
 	data-menu
 >
 	{#if buttonReplacement}
@@ -198,11 +193,11 @@
 	{/if}
 </button>
 
-{#if open && !hidePopup}
+{#if open && !hidePopup && shown()}
 	<div
 		use:melt={$menuEl}
 		data-menu
-		class="z-[6000] transition-all duration-100 flex flex-col"
+		class="z-[6000] transition-all duration-100 flex flex-col outline-none"
 		transition:placementFly={{ duration: enableFlyTransition ? 100 : 0, placement }}
 	>
 		{#if customMenu}
@@ -212,7 +207,7 @@
 				class="bg-surface-tertiary dark:border w-56 min-h-0 origin-top-right rounded-lg shadow-lg focus:outline-none overflow-y-auto py-1"
 				style={`${customWidth ? `width: ${customWidth}px;` : ''} max-height: ${maxHeight || '80vh'};`}
 			>
-				<DropdownV2Inner {aiId} items={computeItems} meltItem={item} {builders} {close} />
+				<DropdownV2Inner items={computeItems} meltItem={item} {builders} {close} />
 			</div>
 		{/if}
 	</div>

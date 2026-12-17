@@ -88,7 +88,7 @@ fn init_with_ee_otel_config() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "spins V8 + tcp listeners; run with --ignored"]
 async fn fetch_after_init_otel_emits_span_to_collector() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // 1. Stand up two listeners: one that pretends to be the user's
     //    fetch target, one that pretends to be the OTLP collector.

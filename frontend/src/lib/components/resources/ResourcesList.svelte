@@ -1,6 +1,11 @@
 <script lang="ts">
 	import { getLocalDraftHint } from '$lib/localDraftHints.svelte'
 	import { page } from '$app/state'
+	import oauthConnectRegistry from '$oauth_connect_registry'
+	import {
+		NATIVE_TRIGGER_SERVICES,
+		serviceForResourceType
+	} from '$lib/components/triggers/native/utils'
 	import { isNewTabClick } from '$lib/navigation'
 	import AppConnect from '$lib/components/AppConnectDrawer.svelte'
 	import CenteredPage from '$lib/components/CenteredPage.svelte'
@@ -68,6 +73,7 @@
 		Link,
 		Palette,
 		Pen,
+		Plug,
 		Plus,
 		RotateCw,
 		Save,
@@ -111,6 +117,9 @@
 	let themeResources: ResourceW[] | undefined = $state()
 	let resources: ResourceW[] | undefined = $state()
 	let resourceTypes: ResourceType[] | undefined = $state()
+	// undefined while the counts are unknown (not loaded, or the request failed), so a type is
+	// never shown as having 0 resources it was not counted for
+	let resourceCounts: Record<string, number> | undefined = $state(undefined)
 	let tab = $state<'workspace' | 'types' | 'states' | 'cache' | 'theme'>('workspace')
 	let currentResources = $derived(
 		tab == 'cache'
@@ -150,6 +159,10 @@
 		formatExtension: undefined as string | undefined,
 		isFileset: false
 	})
+	let editResourceTypeOriginalKeys: string[] = $state([])
+	let editResourceTypeRemovesKeys = $derived(
+		editResourceTypeOriginalKeys.some((k) => !(k in (editResourceType.schema?.properties ?? {})))
+	)
 	let resourceEditor: ResourceEditorDrawer | undefined = $state(undefined)
 
 	/** An `ai_agent` gets the agent editor rather than the generic resource form, which would
@@ -197,6 +210,7 @@
 	let appConnect: AppConnect | undefined = $state(undefined)
 	let supabaseConnect: SupabaseConnect | undefined = $state(undefined)
 	let deleteConfirmedCallback: (() => void) | undefined = $state(undefined)
+	let reconnectConfirm: { path: string; reconnect: () => void } | undefined = $state(undefined)
 	let deleteIsLinked = $state(false)
 	let deletePath = $state('')
 	let loading = $state({
@@ -321,11 +335,36 @@
 		cache: latestRequest(),
 		states: latestRequest(),
 		theme: latestRequest(),
-		types: latestRequest()
+		types: latestRequest(),
+		counts: latestRequest()
+	}
+
+	// Not part of loadResources, which every filter change re-runs: the counts are of the whole
+	// workspace and only move when the workspace changes or a resource is created or deleted.
+	function loadResourceCounts(): void {
+		const isLatestCount = loads.counts.start()
+		ResourceService.listResourceCountsByType({ workspace: $operatingWorkspace! })
+			.then(
+				(counts) => Object.fromEntries(counts.map((c) => [c.resource_type, c.count])),
+				() => undefined
+			)
+			.then((counts) => {
+				if (isLatestCount()) resourceCounts = counts
+			})
+	}
+
+	async function loadResourcesAndCounts(): Promise<void> {
+		loadResourceCounts()
+		await loadResources()
 	}
 
 	async function loadResources(): Promise<void> {
-		const result = await loadResourceInternal('workspace', undefined, 'cache,state,app_theme')
+		// Agents are listed with the other runnables on the home page.
+		const result = await loadResourceInternal(
+			'workspace',
+			undefined,
+			'cache,state,app_theme,ai_agent'
+		)
 		if (result) resources = result
 	}
 
@@ -378,7 +417,9 @@
 			apiParams.value = currentFilters.value
 		}
 		if (currentFilters.owner) {
-			apiParams.pathStart = currentFilters.owner
+			// pathStart is a LIKE prefix: without the slash f/ops would also match f/ops_eu, and an
+			// unescaped _ (Postgres' default LIKE escape is \) would match any character.
+			apiParams.pathStart = currentFilters.owner.replace(/[\\%_]/g, '\\$&') + '/'
 		}
 		if (currentFilters._default_) {
 			apiParams.broadFilter = currentFilters._default_
@@ -510,6 +551,7 @@
 			formatExtension: rt.format_extension,
 			isFileset: rt.is_fileset ?? false
 		}
+		editResourceTypeOriginalKeys = Object.keys((rt.schema as any)?.properties ?? {})
 		editResourceTypeDrawer?.openDrawer?.()
 	}
 
@@ -558,6 +600,7 @@
 
 	async function reload() {
 		loading.types = true
+		loadResourceCounts()
 		if (tab == 'cache') {
 			loading.cache = true
 			await loadCache()
@@ -707,6 +750,8 @@
 				// The effect above loads the open tab only; no list may keep the previous
 				// workspace's rows behind another tab. The others reload when reopened, so they are
 				// emptied, and a load still in flight for them is superseded so it cannot refill them.
+				resourceCounts = undefined
+				loadResourceCounts()
 				if (tab !== 'workspace') loadResources()
 				if (tab !== 'cache') {
 					loads.cache.start()
@@ -767,7 +812,11 @@
 			const openingFor = handledHash
 			try {
 				resourceType = (
-					await ResourceService.getResource({ workspace: $operatingWorkspace!, path })
+					await ResourceService.getResource({
+						workspace: $operatingWorkspace!,
+						path,
+						getDraft: true
+					})
 				).resource_type
 			} catch (err) {
 				if (handledHash !== openingFor) return
@@ -839,9 +888,9 @@
 			>?</span
 		>
 		{#if deleteIsLinked}
-			<Alert type="warning" title="Linked variable">
-				This resource is linked with a variable of the same path. That variable is deleted with it,
-				unless another resource still references it.
+			<Alert type="warning" title="Linked variables">
+				This resource stores its secrets in linked variables. They are deleted with it, unless
+				another resource still references them.
 			</Alert>
 		{/if}
 		<Alert type="info" title="Bypass confirmation">
@@ -852,6 +901,26 @@
 			</div>
 		</Alert>
 	</div>
+</ConfirmationModal>
+
+<ConfirmationModal
+	open={Boolean(reconnectConfirm)}
+	title="Reconnect resource"
+	confirmationText="Reconnect"
+	type="reload"
+	on:canceled={() => {
+		reconnectConfirm = undefined
+	}}
+	on:confirmed={() => {
+		reconnectConfirm?.reconnect()
+		reconnectConfirm = undefined
+	}}
+>
+	<span>
+		Once reconnected, every script, flow and trigger using
+		<span class="font-semibold break-all">{reconnectConfirm?.path}</span> acts as the account you sign
+		in with.
+	</span>
 </ConfirmationModal>
 
 <DeployWorkspaceDrawer bind:this={deploymentDrawer} />
@@ -965,6 +1034,14 @@
 					</Alert>
 				{:else}
 					<div class="mb-1 font-semibold text-emphasis text-xs">Schema</div>
+					{#if editResourceTypeRemovesKeys}
+						<Alert
+							type="warning"
+							size="xs"
+							class="mb-2"
+							title="Existing resources keep removed properties and still pass them to scripts"
+						/>
+					{/if}
 					<div class="flex flex-col gap-2">
 						<!-- Dynamic, like the one below: the schema editor reaches monaco. -->
 						{#await import('$lib/components/schema/EditableSchemaWrapper.svelte') then EditableSchemaWrapper}
@@ -1090,8 +1167,6 @@
 						unifiedSize="md"
 						startIcon={{ icon: Plus }}
 						on:click={startNewType}
-						aiId="resources-add-resource-type"
-						aiDescription="Add resource type"
 					>
 						Add resource type
 					</Button>
@@ -1100,8 +1175,6 @@
 						variant="accent"
 						startIcon={{ icon: Boxes }}
 						on:click={() => appConnect?.open?.()}
-						aiId="resources-add-resource"
-						aiDescription="Add resource"
 					>
 						Add resource
 					</Button>
@@ -1217,9 +1290,7 @@
 									? {
 											label: 'Add a resource',
 											icon: Boxes,
-											onClick: () => appConnect?.open?.(),
-											aiId: 'resources-empty-add-resource',
-											aiDescription: 'Add resource'
+											onClick: () => appConnect?.open?.()
 										}
 									: undefined}
 							/>
@@ -1238,7 +1309,7 @@
 							</Head>
 							<tbody class="divide-y bg-surface">
 								{#if filteredItems}
-									{#each filteredItems as { path, description, resource_type, extra_perms, workspace_id, is_oauth, is_linked, account, refresh_error, is_expired, marked, is_refreshed, labels, inherited_labels, ws_specific, draft_only, is_draft }}
+									{#each filteredItems as { path, description, resource_type, extra_perms, workspace_id, is_oauth, is_linked, account, refresh_error, is_expired, grant_type, scopes, client, is_workspace_integration, marked, is_refreshed, labels, inherited_labels, ws_specific, draft_only, is_draft }}
 										{@const hasDraft =
 											getLocalDraftHint($operatingWorkspace, 'resource', path) ?? is_draft}
 										{@const canWrite =
@@ -1322,8 +1393,8 @@
 																<Link size={16} />
 																{#snippet text()}
 																	<div>
-																		This resource is linked with a variable of the same path. They
-																		are deleted and renamed together.
+																		This resource stores its secrets in linked variables, which are
+																		deleted and renamed with it.
 																	</div>
 																{/snippet}
 															</Popover>
@@ -1355,6 +1426,12 @@
 																		<div>
 																			Latest exchange of the refresh token did not succeed. Error: {refresh_error}
 																		</div>
+																		{@render oauthIdentity(
+																			resource_type,
+																			grant_type,
+																			is_workspace_integration
+																		)}
+																		{@render oauthScopes(resource_type, scopes)}
 																	{/snippet}
 																</Popover>
 															{:else if is_expired}
@@ -1370,6 +1447,12 @@
 																			this variable is fetched or you can request is to be refreshed
 																			in the dropdown on the right.
 																		</div>
+																		{@render oauthIdentity(
+																			resource_type,
+																			grant_type,
+																			is_workspace_integration
+																		)}
+																		{@render oauthScopes(resource_type, scopes)}
 																	{/snippet}
 																</Popover>
 															{:else}
@@ -1383,6 +1466,12 @@
 																			The resource was connected through OAuth and the token is not
 																			expired.
 																		</div>
+																		{@render oauthIdentity(
+																			resource_type,
+																			grant_type,
+																			is_workspace_integration
+																		)}
+																		{@render oauthScopes(resource_type, scopes)}
 																	{/snippet}
 																</Popover>
 															{/if}
@@ -1417,30 +1506,6 @@
 																	openResourceEditor(path, resource_type)
 																}
 															},
-															// The agent form covers an agent's configuration, not everything a
-															// resource carries: the workspace-specific toggle in particular is
-															// only in the generic editor. JSON rather than that editor's form,
-															// which would render the configuration field by field and write a
-															// default into every one the agent leaves unset. Both write the same
-															// draft row, so this is a second view of the same edits.
-															...(resource_type === 'ai_agent'
-																? [
-																		{
-																			displayName: 'Edit as JSON',
-																			icon: Braces,
-																			disabled: !canWrite || !showCreateButtons,
-																			action: () => {
-																				// The drawer anchors itself in the hash, which the deep-link
-																				// effect would then read and route back to the agent editor.
-																				// Claim it first, as the row's own link does.
-																				handledHash = `#/resource/${path}`
-																				// A host's item tab opens an agent on JSON already.
-																				if (hosted) hosted.openItem(path)
-																				else resourceEditor?.initEdit?.(path, { json: true })
-																			}
-																		}
-																	]
-																: []),
 															...(!ws_specific && isDeployable('resource', path, deployUiSettings)
 																? [
 																		{
@@ -1471,6 +1536,34 @@
 																	}
 																}
 															},
+															...(is_oauth
+																? [
+																		{
+																			displayName: 'Reconnect',
+																			icon: Plug,
+																			disabled: !canWrite || !showCreateButtons,
+																			// A workspace app's account names its service, not a client.
+																			action: () => {
+																				const reconnect = () =>
+																					appConnect?.open?.(
+																						client?.endsWith('_sandbox') ? client : resource_type,
+																						path,
+																						scopes ?? [],
+																						is_workspace_integration ?? false
+																					)
+																				// Everyone using a shared resource acts as whoever reconnects it.
+																				if (
+																					path.startsWith('f/') ||
+																					Object.keys(extra_perms ?? {}).length > 0
+																				) {
+																					reconnectConfirm = { path, reconnect }
+																				} else {
+																					reconnect()
+																				}
+																			}
+																		}
+																	]
+																: []),
 															...(account != undefined
 																? [
 																		{
@@ -1522,6 +1615,7 @@
 								<Row>
 									<Cell head first>Name</Cell>
 									<Cell head>Description</Cell>
+									<Cell head>Resources</Cell>
 									<Cell head last actions>Actions</Cell>
 								</Row>
 							</Head>
@@ -1560,6 +1654,7 @@
 													</span>
 												</div>
 											</Cell>
+											<Cell>{resourceCounts ? (resourceCounts[name] ?? 0) : '-'}</Cell>
 											<Cell last actions>
 												{#if !canWrite}
 													<!-- Badge is inline-flex, so it needs a right-aligning wrapper to sit
@@ -1626,14 +1721,14 @@
 	</CenteredPage>
 {/if}
 
-<SupabaseConnect bind:this={supabaseConnect} on:refresh={loadResources} />
-<AppConnect bind:this={appConnect} on:refresh={loadResources} />
+<SupabaseConnect bind:this={supabaseConnect} on:refresh={loadResourcesAndCounts} />
+<AppConnect bind:this={appConnect} on:refresh={loadResourcesAndCounts} />
 
 <ResourceEditorDrawer
 	bind:this={resourceEditor}
 	workspace={$operatingWorkspace}
-	on:refresh={loadResources}
-	onRestored={loadResources}
+	on:refresh={loadResourcesAndCounts}
+	onRestored={loadResourcesAndCounts}
 />
 
 <ShareModal
@@ -1664,3 +1759,39 @@
 		/>
 	{/await}
 {/if}
+
+<!-- Slack's bot and user tokens both come from the sign-in flow, so its grant does not
+     say whose identity the token carries. -->
+{#snippet oauthIdentity(
+	resourceType: string,
+	grantType: string | undefined,
+	viaWorkspaceApp: boolean | undefined
+)}
+	{#if grantType === 'client_credentials'}
+		<div class="mt-2">Connected as an app, with client credentials.</div>
+	{:else if !(oauthConnectRegistry as Record<string, any>)[resourceType]?.user_scopes}
+		<div class="mt-2">Connected as the user who connected it, with authorization code.</div>
+	{/if}
+	{@const service = viaWorkspaceApp ? serviceForResourceType(resourceType) : undefined}
+	{#if service}
+		<div class="mt-2">
+			Connected through the workspace's own {NATIVE_TRIGGER_SERVICES[service].serviceDisplayName} app
+			(Workspace settings → Integration triggers).
+		</div>
+	{:else if grantType !== 'client_credentials'}
+		<div class="mt-2">Connected through the instance's OAuth client.</div>
+	{/if}
+{/snippet}
+
+{#snippet oauthScopes(resourceType: string, scopes: string[] | undefined)}
+	{#if resourceType === 'nextcloud'}
+		<div class="mt-2">Scopes: full access</div>
+	{:else if scopes?.length}
+		<div class="mt-2 flex flex-col gap-0.5">
+			<span>Scopes:</span>
+			{#each scopes as scope (scope)}
+				<code class="text-2xs break-all">{scope}</code>
+			{/each}
+		</div>
+	{/if}
+{/snippet}

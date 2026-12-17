@@ -30,6 +30,22 @@ export type DrillLeaf<L> = {
 	current?: boolean
 	/** When true, leaf is rendered but disabled (greyed + no-op click). */
 	disabled?: boolean
+	/** A name in words rather than an identifier (a path, a file, a command), so it is set in
+	 *  the UI font instead of monospace. */
+	plainLabel?: boolean
+}
+
+/** Something a leaf row offers (see the picker's `leafActions`). */
+export type DrillLeafAction = {
+	label: string
+	icon?: DrillIcon
+	/** What running it does, shown under its label in the row's dropdown. */
+	hint?: string
+	/** The row's button, with the others in its dropdown; the first one is otherwise. */
+	preferred?: boolean
+	loading?: boolean
+	disabled?: boolean
+	run: () => void
 }
 
 /** Branch node — interior entry the user drills into. */
@@ -41,6 +57,11 @@ export type DrillBranch<L> = {
 	children: DrillNode<L>[]
 	/** Show a spinner alongside the branch (async loading in progress). */
 	loading?: boolean
+	/** Plain text on the right of the branch's row ("Read"), like a leaf's `leafBadge`. */
+	badge?: string
+	/** A line under the branch's entries once drilled in and loaded, for a branch whose entries
+	 * never leave it empty ("f/x has no items yet"), so the picker's "Empty" cannot show. */
+	note?: string
 	/** Hide from search index traversal. Used by the workspace adapter to
 	 * keep the cross-kind 'all' branch out of search (its leaves are
 	 * duplicates of the per-kind branches' leaves). */
@@ -51,6 +72,9 @@ export type DrillBranch<L> = {
 	 * at `Workspace > Flows > f/demo > foo` groups under "Flows" (not
 	 * "f/demo"). */
 	searchGroup?: boolean
+	/** A name in words rather than an identifier (a path, a file, a command), so it is set in
+	 *  the UI font instead of monospace. */
+	plainLabel?: boolean
 }
 
 export type DrillNode<L> = DrillBranch<L> | DrillLeaf<L>

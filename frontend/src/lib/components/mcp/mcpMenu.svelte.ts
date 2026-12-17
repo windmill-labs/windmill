@@ -7,9 +7,8 @@ import { sendUserToast } from '$lib/toast'
 import type { Item } from '$lib/utils'
 import type { AIChatManager } from '../copilot/chat/AIChatManager.svelte'
 import { isMcpEnabled, setMcpEnabled } from './enabledServers'
-import { cachedProviderKey, rememberProviderKey } from './iconCache'
-import { isOwnOrSharedMcpPath, MCP_LIST_PER_PAGE, mcpViewer } from './ownServers'
-import { loadProviderIcon } from './providerIcon'
+import { cachedProviderKey } from './iconCache'
+import { isOwnOrSharedMcpPath, loadServerIcon, MCP_LIST_PER_PAGE, mcpViewer } from './ownServers'
 import McpServerIcon from './McpServerIcon.svelte'
 
 type Row = {
@@ -100,26 +99,11 @@ export class McpMenu {
 		let lookups = 0
 		await Promise.all(
 			this.#rows.map(async (server) => {
-				let key = cachedProviderKey(ws, server.path, server.editedAt)
-				if (key === undefined) {
+				if (cachedProviderKey(ws, server.path, server.editedAt) === undefined) {
 					if (lookups >= MAX_ICON_LOOKUPS) return
 					lookups++
-					try {
-						const resource = await ResourceService.getResource({
-							workspace: ws,
-							path: server.path
-						})
-						key = rememberProviderKey(
-							ws,
-							server.path,
-							(resource.value as { url?: unknown } | undefined)?.url,
-							server.editedAt
-						)
-					} catch {
-						return
-					}
 				}
-				const icon = await loadProviderIcon(key)
+				const icon = await loadServerIcon(ws, server.path, server.editedAt)
 				if (seq !== this.#seq) return
 				server.icon = icon
 			})

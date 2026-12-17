@@ -13,6 +13,7 @@ import type {
 import Anthropic from '@anthropic-ai/sdk'
 import { get, type Writable } from 'svelte/store'
 import { OpenAPI, ResourceService, type Script } from '../../gen'
+import { apiPath } from '$lib/apiPathParams'
 import { EDIT_CONFIG, FIX_CONFIG, GEN_CONFIG } from './prompts'
 import {
 	getKnownModelMaxOutputTokens,
@@ -25,9 +26,11 @@ import {
 	completionsRejectsToolsWithReasoning,
 	explicitOffToken,
 	requestsReasoning,
+	resolveRequestReasoning,
 	stripLegacyThinkingSuffix,
 	usesOpenAIResponsesApi,
-	type ReasoningEffort
+	type ReasoningEffort,
+	type ReasoningProviderModel
 } from './reasoningRegistry'
 import { formatResourceTypes } from './utils'
 import {
@@ -47,7 +50,15 @@ import {
 import { convertOpenAIToAnthropicMessages } from './chat/anthropic'
 import type { Stream } from 'openai/core/streaming.mjs'
 import { generateRandomString } from '$lib/utils'
-import { copilotInfo, getCurrentModel, getMetadataModel } from '$lib/aiStore'
+import {
+	copilotInfo,
+	getCurrentModel,
+	getMetadataModel,
+	resolveMetadataModelFor,
+	resolveModelFor,
+	type AiTarget,
+	type CopilotInfo
+} from '$lib/aiStore'
 import {
 	emptyChatTokenUsage,
 	openAICompletionsUsageToChatTokenUsage,
@@ -118,11 +129,11 @@ export async function fetchAvailableModels(
 
 		// Fetch both foundation models and inference profiles
 		const [foundationModelsResp, inferenceProfilesResp] = await Promise.all([
-			fetch(`${location.origin}${OpenAPI.BASE}/w/${workspace}/ai/proxy/foundation-models`, {
+			fetch(location.origin + OpenAPI.BASE + apiPath`/w/${workspace}/ai/proxy/foundation-models`, {
 				signal,
 				headers
 			}),
-			fetch(`${location.origin}${OpenAPI.BASE}/w/${workspace}/ai/proxy/inference-profiles`, {
+			fetch(location.origin + OpenAPI.BASE + apiPath`/w/${workspace}/ai/proxy/inference-profiles`, {
 				signal,
 				headers
 			})
@@ -190,7 +201,7 @@ export async function fetchAvailableModels(
 	// Standard provider handling
 	const endpoint = 'models'
 	const models = await fetch(
-		`${location.origin}${OpenAPI.BASE}/w/${workspace}/ai/proxy/${endpoint}`,
+		location.origin + OpenAPI.BASE + apiPath`/w/${workspace}/ai/proxy/${endpoint}`,
 		{
 			signal,
 			headers: {
@@ -279,7 +290,8 @@ export function getModelMaxTokens(
 function resolveMaxTokens(
 	modelProvider: AIProviderModel,
 	cap?: number,
-	reasoningEffort?: ReasoningEffort
+	reasoningEffort?: ReasoningEffort,
+	info?: CopilotInfo
 ): number {
 	const defaultMaxTokens = getModelMaxTokens(
 		modelProvider.provider,
@@ -289,7 +301,7 @@ function resolveMaxTokens(
 	const modelKey = `${modelProvider.provider}:${modelProvider.model}`
 	let customMaxTokensStore: Record<string, number> | undefined
 	try {
-		customMaxTokensStore = get(copilotInfo)?.maxTokensPerModel
+		customMaxTokensStore = (info ?? get(copilotInfo))?.maxTokensPerModel
 	} catch {
 		// copilotInfo store may not be initialized in vitest
 	}
@@ -308,9 +320,10 @@ function getModelSpecificConfig(
 	modelProvider: AIProviderModel,
 	tools?: OpenAI.Chat.Completions.ChatCompletionTool[],
 	maxTokensCap?: number,
-	reasoningEffort?: ReasoningEffort
+	reasoningEffort?: ReasoningEffort,
+	info?: CopilotInfo
 ) {
-	const maxTokens = resolveMaxTokens(modelProvider, maxTokensCap, reasoningEffort)
+	const maxTokens = resolveMaxTokens(modelProvider, maxTokensCap, reasoningEffort, info)
 	if (
 		(modelProvider.provider === 'openai' ||
 			modelProvider.provider === 'azure_openai' ||
@@ -439,7 +452,7 @@ export const PROVIDER_COMPLETION_CONFIG_MAP: Record<ChatAIProvider, ChatCompleti
 
 export function getAiProxyBaseURL(workspace?: string): string {
 	return workspace
-		? `${location.origin}${OpenAPI.BASE}/w/${workspace}/ai/proxy`
+		? location.origin + OpenAPI.BASE + apiPath`/w/${workspace}/ai/proxy`
 		: `${location.origin}${OpenAPI.BASE}/ai/proxy`
 }
 
@@ -594,6 +607,8 @@ interface AnthropicCompletionParams {
 	resourcePath?: string
 	resourceValue?: Record<string, any>
 	maxTokensCap?: number
+	reasoningEffort?: ReasoningEffort
+	info?: CopilotInfo
 }
 
 function buildAnthropicProxyRequest({
@@ -603,7 +618,9 @@ function buildAnthropicProxyRequest({
 	workspace,
 	resourcePath,
 	resourceValue,
-	maxTokensCap
+	maxTokensCap,
+	reasoningEffort,
+	info
 }: Omit<AnthropicCompletionParams, 'abortController'>) {
 	const { system, messages: anthropicMessages } = convertOpenAIToAnthropicMessages(messages)
 
@@ -621,12 +638,16 @@ function buildAnthropicProxyRequest({
 			? workspaceAIClients.createAnthropicClient(workspace)
 			: workspaceAIClients.getAnthropicClient()
 
-	const body = {
-		model: modelProvider.model,
-		max_tokens: resolveMaxTokens(modelProvider, maxTokensCap),
-		messages: anthropicMessages,
-		...(system && { system })
-	}
+	const body = applyReasoningToConfig(
+		{
+			model: modelProvider.model,
+			max_tokens: resolveMaxTokens(modelProvider, maxTokensCap, reasoningEffort, info),
+			messages: anthropicMessages,
+			...(system && { system })
+		},
+		'anthropic',
+		reasoningEffort
+	)
 
 	return { client, headers, body }
 }
@@ -887,6 +908,12 @@ export function modelSupportsWebSearch(provider: AIProvider | undefined, model: 
 	return providerSupportsWebSearch(provider)
 }
 
+/** The model a request that names none sends: `info`'s workspace's default when given, else the
+ * last pick. */
+function modelFor(info: CopilotInfo | undefined): AIProviderModel {
+	return info ? resolveModelFor(info, undefined) : getCurrentModel()
+}
+
 export function getProviderAndCompletionConfig<K extends boolean>({
 	messages,
 	stream,
@@ -894,7 +921,8 @@ export function getProviderAndCompletionConfig<K extends boolean>({
 	forceModelProvider,
 	maxTokensCap,
 	promptCaching,
-	reasoningEffort
+	reasoningEffort,
+	info
 }: {
 	messages: ChatCompletionMessageParam[]
 	stream: K
@@ -907,13 +935,15 @@ export function getProviderAndCompletionConfig<K extends boolean>({
 	// The effort the caller will add with `applyReasoningToConfig`. Only sizes the
 	// output budget here: a request that reasons needs room for the thinking.
 	reasoningEffort?: ReasoningEffort
+	// The AI config of the workspace the request is made for, when it is not the tab's.
+	info?: CopilotInfo
 }): {
 	provider: AIProvider
 	config: K extends true
 		? ChatCompletionCreateParamsStreaming
 		: ChatCompletionCreateParamsNonStreaming
 } {
-	const modelProvider = forceModelProvider ?? getCurrentModel()
+	const modelProvider = forceModelProvider ?? modelFor(info)
 	const providerConfig = PROVIDER_COMPLETION_CONFIG_MAP[modelProvider.provider]
 	const processedMessages = prepareMessages(modelProvider.provider, messages, {
 		model: modelProvider.model,
@@ -923,7 +953,7 @@ export function getProviderAndCompletionConfig<K extends boolean>({
 		provider: modelProvider.provider,
 		config: {
 			...providerConfig,
-			...getModelSpecificConfig(modelProvider, tools, maxTokensCap, reasoningEffort),
+			...getModelSpecificConfig(modelProvider, tools, maxTokensCap, reasoningEffort, info),
 			messages: processedMessages,
 			stream
 		} as any
@@ -940,9 +970,10 @@ export async function getNonStreamingCompletion(
 		workspace?: string // use a specific workspace proxy when testing a workspace resource
 		forceModelProvider?: AIProviderModel
 		maxTokensCap?: number // hard ceiling on output tokens (see METADATA_MAX_TOKENS)
+		info?: CopilotInfo // the AI config of `workspace`, when it is not the tab's
 	}
 ) {
-	const modelProvider = options?.forceModelProvider ?? getCurrentModel()
+	const modelProvider = options?.forceModelProvider ?? modelFor(options?.info)
 
 	if (usesAnthropicMessagesApi(modelProvider.provider, modelProvider.model)) {
 		return getAnthropicNonStreamingCompletion({
@@ -953,7 +984,8 @@ export async function getNonStreamingCompletion(
 			workspace: options?.workspace,
 			resourcePath: options?.resourcePath,
 			resourceValue: options?.resourceValue,
-			maxTokensCap: options?.maxTokensCap
+			maxTokensCap: options?.maxTokensCap,
+			info: options?.info
 		})
 	}
 
@@ -961,18 +993,18 @@ export async function getNonStreamingCompletion(
 	const { provider, config } = getProviderAndCompletionConfig({
 		messages,
 		stream: false,
-		forceModelProvider: options?.forceModelProvider,
-		maxTokensCap: options?.maxTokensCap
+		forceModelProvider: modelProvider,
+		maxTokensCap: options?.maxTokensCap,
+		info: options?.info
 	})
 
 	// Use Responses API for OpenAI and Azure OpenAI
 	if (provider === 'openai' || provider === 'azure_openai') {
 		try {
-			const response = await getNonStreamingOpenAIResponsesCompletion(
-				messages,
-				abortController,
-				options
-			)
+			const response = await getNonStreamingOpenAIResponsesCompletion(messages, abortController, {
+				...options,
+				forceModelProvider: modelProvider
+			})
 			return response
 		} catch (error) {
 			console.error('Error using Responses API:', error)
@@ -1003,13 +1035,17 @@ export async function getNonStreamingCompletion(
 	return response
 }
 
+/** `target` sends it for that workspace with its config; without one it uses the tab's. */
 export async function getNonStreamingMetadataCompletion(
 	messages: ChatCompletionMessageParam[],
-	abortController: AbortController
+	abortController: AbortController,
+	target?: AiTarget
 ) {
 	return getNonStreamingCompletion(messages, abortController, {
-		forceModelProvider: getMetadataModel(),
-		maxTokensCap: METADATA_MAX_TOKENS
+		forceModelProvider: target ? resolveMetadataModelFor(target.info) : getMetadataModel(),
+		maxTokensCap: METADATA_MAX_TOKENS,
+		workspace: target?.workspace,
+		info: target?.info
 	})
 }
 
@@ -1019,7 +1055,8 @@ export async function getFimCompletion(
 	prompt: string,
 	suffix: string,
 	providerModel: AIProviderModel,
-	abortController: AbortController
+	abortController: AbortController,
+	workspace: string = get(workspaceStore)!
 ): Promise<string | undefined> {
 	// The Anthropic Messages API has no fill-in-the-middle endpoint, and Foundry
 	// Claude deployments don't expose the OpenAI-compatible completions surface the
@@ -1039,10 +1076,8 @@ export async function getFimCompletion(
 		}
 	}
 
-	const workspace = get(workspaceStore)
-
 	const response = await fetch(
-		`${location.origin}${OpenAPI.BASE}/w/${workspace}/ai/proxy/fim/completions`,
+		location.origin + OpenAPI.BASE + apiPath`/w/${workspace}/ai/proxy/fim/completions`,
 		{
 			method: 'POST',
 			body: JSON.stringify({
@@ -1108,36 +1143,47 @@ export async function getCompletion(
 		reasoningEffort?: string
 		promptCaching?: boolean
 		maxTokensCap?: number
+		// Send for this workspace, with its AI config, rather than the tab's.
+		workspace?: string
+		info?: CopilotInfo
 	}
 ): Promise<Stream<ChatCompletionChunk>> {
-	const modelProvider = options?.forceModelProvider ?? getCurrentModel()
+	const modelProvider = options?.forceModelProvider ?? modelFor(options?.info)
 
 	if (usesAnthropicMessagesApi(modelProvider.provider, modelProvider.model)) {
 		return getAnthropicStreamingCompletion({
 			messages,
 			modelProvider,
 			abortController,
-			maxTokensCap: options?.maxTokensCap
+			maxTokensCap: options?.maxTokensCap,
+			reasoningEffort: options?.reasoningEffort,
+			workspace: options?.workspace,
+			info: options?.info
 		})
 	}
 
+	const openaiClient =
+		options?.openaiClient ??
+		(options?.workspace ? workspaceAIClients.createOpenaiClient(options.workspace) : undefined)
 	const { provider, config } = getProviderAndCompletionConfig({
 		messages,
 		stream: true,
 		tools,
-		forceModelProvider: options?.forceModelProvider,
+		forceModelProvider: modelProvider,
 		maxTokensCap: options?.maxTokensCap,
 		promptCaching: options?.promptCaching,
-		reasoningEffort: options?.reasoningEffort
+		reasoningEffort: options?.reasoningEffort,
+		info: options?.info
 	})
 
 	if (usesOpenAIResponsesApi(provider, modelProvider.model) && !options?.forceCompletions) {
 		try {
 			const stream = getOpenAIResponsesCompletionStream(messages, abortController, tools, {
-				forceModelProvider: options?.forceModelProvider,
-				openaiClient: options?.openaiClient,
+				forceModelProvider: modelProvider,
+				openaiClient,
 				reasoningEffort: options?.reasoningEffort,
-				maxTokensCap: options?.maxTokensCap
+				maxTokensCap: options?.maxTokensCap,
+				info: options?.info
 			}) as any
 			return stream
 		} catch (error) {
@@ -1146,7 +1192,7 @@ export async function getCompletion(
 	}
 
 	// Use Completions API for other providers
-	const client = options?.openaiClient ?? workspaceAIClients.getOpenaiClient()
+	const client = openaiClient ?? workspaceAIClients.getOpenaiClient()
 	// gpt-5.5+ refuse function tools here unless reasoning is off, so the Responses API
 	// fallback turns it off where the model can rather than failing the turn.
 	const reasoningEffort =
@@ -1187,12 +1233,22 @@ export async function getCompletion(
 export async function getStreamedCompletionText(
 	messages: ChatCompletionMessageParam[],
 	abortController: AbortController,
-	options?: { maxTokensCap?: number }
+	// `workspace` and `info` send it for that workspace, with its AI config, rather than the tab's.
+	options?: Partial<AiTarget> & {
+		maxTokensCap?: number
+		forceModelProvider?: AIProviderModel
+		reasoningEffort?: ReasoningEffort
+	}
 ): Promise<string> {
+	const modelProvider = options?.forceModelProvider ?? modelFor(options?.info)
 	const drain = async (forceCompletions: boolean) => {
 		const stream = await getCompletion(messages, abortController, undefined, {
 			forceCompletions,
-			maxTokensCap: options?.maxTokensCap
+			forceModelProvider: modelProvider,
+			maxTokensCap: options?.maxTokensCap,
+			reasoningEffort: options?.reasoningEffort,
+			workspace: options?.workspace,
+			info: options?.info
 		})
 		let text = ''
 		let finished = false
@@ -1215,7 +1271,7 @@ export async function getStreamedCompletionText(
 	} catch (error) {
 		// The Responses API stream only fails once iterated, so the fallback to
 		// chat completions for a deployment that doesn't serve it lives here.
-		const { provider, model } = getCurrentModel()
+		const { provider, model } = modelProvider
 		if (abortController.signal.aborted || !usesOpenAIResponsesApi(provider, model)) {
 			throw error
 		}
@@ -1474,7 +1530,8 @@ export async function parseOpenAICompletion(
 				toolCallbacks: callbacks,
 				workspace: options?.workspace,
 				messages,
-				live: options?.live
+				live: options?.live,
+				turnCalls: toolCalls.filter((c) => !invalidToolCallIds.has(c.id))
 			})
 			messages.push(messageToAdd)
 			addedMessages.push(messageToAdd)
@@ -1526,15 +1583,16 @@ export async function parseOpenAICompletion(
 }
 
 export function getResponseFromEvent(part: OpenAI.Chat.Completions.ChatCompletionChunk): string {
-	return part.choices?.[0]?.delta?.content || ''
+	return splitContentDelta(part.choices?.[0]?.delta?.content).text
 }
 
 export async function copilot(
 	scriptOptions: CopilotOptions,
 	generatedCode: Writable<string>,
 	abortController: AbortController,
-	generatedExplanation?: Writable<string>
+	options?: { forceModelProvider?: ReasoningProviderModel; generatedExplanation?: Writable<string> }
 ) {
+	const { forceModelProvider, generatedExplanation } = options ?? {}
 	const { prompt, systemPrompt } = await getPrompts(scriptOptions)
 
 	const completion = await getCompletion(
@@ -1548,7 +1606,12 @@ export async function copilot(
 				content: prompt
 			}
 		],
-		abortController
+		abortController,
+		undefined,
+		{
+			forceModelProvider,
+			reasoningEffort: forceModelProvider && resolveRequestReasoning(forceModelProvider)
+		}
 	)
 
 	let response = ''
@@ -1602,6 +1665,8 @@ export async function copilot(
 			generatedCode.set(code)
 		}
 	}
+	// See `getStreamedCompletionText`: an aborted stream ends without throwing.
+	abortController.signal.throwIfAborted()
 
 	// make sure we display the latest and complete code
 	generatedCode.set(code)

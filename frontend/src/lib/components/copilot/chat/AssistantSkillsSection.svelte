@@ -19,7 +19,7 @@ and the actions that create, edit, import and delete them.
 	import Path from '$lib/components/Path.svelte'
 	import SimpleEditor from '$lib/components/SimpleEditor.svelte'
 	import Markdown from 'svelte-exmarkdown'
-	import { gfmPlugin } from 'svelte-exmarkdown/gfm'
+	import { markdownPlugins } from '$lib/components/markdownPlugins'
 	import { markdownProse } from '$lib/components/markdownProse'
 	import { userStore } from '$lib/stores'
 	import { sendUserToast } from '$lib/toast'
@@ -1157,7 +1157,7 @@ What the assistant should do when this skill applies.
 						<p class="text-xs text-secondary">{parsed.description}</p>
 					{/if}
 					<div class="border rounded-md p-3 overflow-auto space-y-2 {markdownProse.sm}">
-						<Markdown md={parsed.instructions} plugins={[gfmPlugin()]} />
+						<Markdown md={parsed.instructions} plugins={markdownPlugins} />
 					</div>
 				</div>
 				<div class="{detailMode === 'edit' ? 'flex' : 'hidden'} flex-col gap-3">

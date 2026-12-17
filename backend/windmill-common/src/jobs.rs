@@ -13,10 +13,11 @@ use crate::{
     client::AuthedClient,
     db::{AuthedRef, UserDbWithAuthed, DB},
     error::{self, to_anyhow, Error},
-    flows::get_full_hub_flow_by_path,
+    flows::get_full_hub_flow_by_id,
     get_latest_deployed_hash_for_path, get_latest_flow_version_info_for_path,
-    scripts::{get_full_hub_script_by_path, ScriptHash, ScriptLang},
-    utils::{strip_json_nul, StripPath, HTTP_CLIENT},
+    runnable_ref::RunnableRef,
+    scripts::{get_full_hub_script_by_id, ScriptHash, ScriptLang},
+    utils::{strip_json_nul, HTTP_CLIENT},
     worker::{custom_tag_matches, to_raw_value, CUSTOM_TAGS_PER_WORKSPACE, WINDMILL_DIR},
     workspaces::workspace_with_fork_ancestors,
     FlowVersionInfo, ScriptHashInfo, Tag,
@@ -94,18 +95,20 @@ pub fn sanitize_untrusted_args(args: &mut HashMap<String, Box<RawValue>>) {
     }
 }
 
-pub fn get_has_preprocessor_from_content_and_lang(
+pub async fn get_has_preprocessor_from_content_and_lang(
+    w_id: &str,
     content: &str,
     language: &ScriptLang,
 ) -> error::Result<bool> {
+    let ctx = windmill_parse_helper::ParseCtx::workspace(w_id);
     let has_preprocessor = match language {
         ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => {
-            let args = windmill_parser_ts::parse_deno_signature(&content, true, true, None)?;
+            let args = windmill_parse_helper::ts_signature(&ctx, &content, true, true, None).await?;
             args.has_preprocessor.unwrap_or(false)
         }
         #[cfg(feature = "python")]
         ScriptLang::Python3 => {
-            let args = windmill_parser_py::parse_python_signature(&content, None, true)?;
+            let args = windmill_parse_helper::py_signature(&ctx, &content, None, true).await?;
             args.has_preprocessor.unwrap_or(false)
         }
         _ => false,
@@ -147,8 +150,197 @@ pub fn resolve_delete_after_secs(
     }
 }
 
+/// Who chose the path a job is resolved from. Deliberately has no default: every caller must say
+/// which it is.
+pub enum RunOrigin<'a> {
+    /// The person who chose the path, whose rights it is held to; usually, not always, the
+    /// identity the job runs as (a preview on behalf of another user, a run-as script).
+    NamedBy(AuthedRef<'a>),
+    /// The path is read from a row whose write was checked when it was saved, so it is not
+    /// re-checked here. Choose it only when that save-time check exists.
+    Deployed,
+}
+
+/// [`RunOrigin`] for a function that is handed the identity of the person who would have named
+/// the path: `Caller` resolves to `NamedBy` that identity. Never pass `Caller` with an identity
+/// other than that person's (a trigger's run-as user).
+#[derive(Clone, Copy)]
+pub enum ChosenBy {
+    Caller,
+    Deployed,
+}
+
+impl ChosenBy {
+    pub fn origin<'a>(self, caller: AuthedRef<'a>) -> RunOrigin<'a> {
+        match self {
+            ChosenBy::Caller => RunOrigin::NamedBy(caller),
+            ChosenBy::Deployed => RunOrigin::Deployed,
+        }
+    }
+}
+
+/// [`check_can_name_runnables`] for a single one.
+pub async fn check_can_name_runnable(
+    origin: &RunOrigin<'_>,
+    runnable: &RunnableRef,
+    db: &DB,
+    w_id: &str,
+) -> error::Result<()> {
+    check_can_name_runnables(origin, std::slice::from_ref(runnable), db, w_id)
+        .await
+        .map_err(|(_, e)| e)
+}
+
+/// Refuses a Hub script or flow named by a member whose role cannot write code, preset handlers
+/// excepted. Gated on the path, not `hub_id()`: a flow at `hub/123` has none. A role without code
+/// may still name a Hub script that its role allows ([`crate::roles::EffectiveRole::hub_allowance`]),
+/// as the Hub reports it: approved, in an allowed integration, and read-only unless that integration
+/// is at `write`.
+///
+/// The error comes with the runnable it is about, if it is about one. Pass all that one request
+/// names together: the Hub is asked about them at once. A save that decides inside a transaction
+/// uses [`HubNaming`] instead, so that the Hub is not waited on while the transaction is open.
+pub async fn check_can_name_runnables<'r>(
+    origin: &RunOrigin<'_>,
+    runnables: &'r [RunnableRef],
+    db: &DB,
+    w_id: &str,
+) -> std::result::Result<(), (Option<&'r RunnableRef>, Error)> {
+    HubNaming::resolve(origin, runnables, db, w_id)
+        .await
+        .map_err(|e| (None, e))?
+        .check(runnables)
+}
+
+/// What deciding [`check_can_name_runnables`] needs, read before a save opens its transaction:
+/// the caller's role, what it allows from the Hub and the Hub's answer for the paths the save
+/// may name. [`Self::check`] then decides without waiting on anything.
+pub struct HubNaming(Option<RestrictedNaming>);
+
+struct RestrictedNaming {
+    allowance: crate::roles::HubAllowance,
+    /// Kept rather than returned: a save may turn out to add none of the paths it was resolved for.
+    metas: error::Result<std::collections::HashMap<i32, crate::utils::HubScriptMeta>>,
+}
+
+fn named_hub_paths<'r>(runnables: &'r [RunnableRef]) -> impl Iterator<Item = &'r RunnableRef> {
+    runnables
+        .iter()
+        .filter(|r| r.path().starts_with("hub/") && r.preset_handler().is_none())
+}
+
+impl HubNaming {
+    /// Allows every Hub path, for a caller the rule does not apply to.
+    pub const ANY: Self = Self(None);
+
+    /// Resolves the rule for every Hub path among `runnables`.
+    pub async fn resolve(
+        origin: &RunOrigin<'_>,
+        runnables: &[RunnableRef],
+        db: &DB,
+        w_id: &str,
+    ) -> error::Result<Self> {
+        let RunOrigin::NamedBy(authed) = origin else {
+            return Ok(Self::ANY);
+        };
+        let named: Vec<&RunnableRef> = named_hub_paths(runnables).collect();
+        if named.is_empty()
+            || crate::roles::caller_capabilities(db, w_id, authed)
+                .await?
+                .code
+        {
+            return Ok(Self::ANY);
+        }
+        let allowance = crate::roles::caller_hub_allowance(db, w_id, authed).await?;
+        let mut ids: Vec<i32> = if allowance.is_empty() {
+            vec![]
+        } else {
+            named
+                .iter()
+                .filter(|r| !r.is_flow())
+                .filter_map(|r| r.hub_id())
+                .collect()
+        };
+        ids.sort_unstable();
+        ids.dedup();
+        let metas = if ids.is_empty() {
+            Ok(Default::default())
+        } else {
+            crate::utils::hub_script_meta(db, &ids).await
+        };
+        Ok(Self(Some(RestrictedNaming { allowance, metas })))
+    }
+
+    /// Decides for `runnables`, which must be among those [`Self::resolve`] was given.
+    pub fn check<'r>(
+        &self,
+        runnables: &'r [RunnableRef],
+    ) -> std::result::Result<(), (Option<&'r RunnableRef>, Error)> {
+        use crate::roles::HubAccess;
+        let Some(RestrictedNaming { allowance, metas }) = &self.0 else {
+            return Ok(());
+        };
+        let refuse =
+            |r: &'r RunnableRef, reason: String| Err((Some(r), Error::PermissionDenied(reason)));
+        let mut scripts = vec![];
+        for r in named_hub_paths(runnables) {
+            match r.hub_id() {
+                Some(id) if !r.is_flow() && !allowance.is_empty() => scripts.push((r, id)),
+                _ => {
+                    let reason = if r.is_flow() {
+                        "Hub flows require a role that can write code. Ask a developer to deploy it to the workspace."
+                    } else {
+                        "Your role may not use this Hub script. Ask an admin to allow its integration, or a developer to deploy it to the workspace."
+                    };
+                    return refuse(r, reason.to_string());
+                }
+            }
+        }
+        if scripts.is_empty() {
+            return Ok(());
+        }
+        let metas = match metas {
+            Ok(metas) => metas,
+            Err(Error::BadGateway(e)) => {
+                return Err((
+                    None,
+                    Error::PermissionDenied(format!("Could not check approvals on the Hub: {e}.")),
+                ))
+            }
+            Err(e) => return Err((None, Error::internal_err(e.to_string()))),
+        };
+        for (r, id) in scripts {
+            let Some(meta) = metas.get(&id) else {
+                return refuse(r, format!("Hub script version {id} is not on the Hub."));
+            };
+            let app = &meta.app;
+            if !allowance.allows(app, meta.read_only) {
+                let reason = if allowance.get(&app.to_lowercase()) == Some(HubAccess::Read) {
+                    format!("This Hub script can write to `{app}` and your role may only use its read-only scripts. Ask an admin to allow writing, or a developer to deploy this one to the workspace.")
+                } else {
+                    format!("Your role may not use the Hub scripts of `{app}`. Ask an admin to allow them, or a developer to deploy this one to the workspace.")
+                };
+                return refuse(r, reason);
+            }
+            if !(meta.script_approved && meta.version_ever_approved) {
+                return refuse(
+                    r,
+                    format!("Hub script version {id} is not approved on the Hub, so your role cannot use it."),
+                );
+            }
+        }
+        let source = match allowance {
+            crate::roles::HubAllowance::All => "all",
+            crate::roles::HubAllowance::List(_) => "own_list",
+        };
+        crate::feature_usage::log_feature_usage("hub_script", "granted_use", source);
+        Ok(())
+    }
+}
+
 pub async fn script_path_to_payload<'e>(
-    script_path: &str,
+    script: &RunnableRef,
+    origin: RunOrigin<'_>,
     db_authed: Option<UserDbWithAuthed<'e, AuthedRef<'e>>>,
     db: DB,
     w_id: &str,
@@ -161,16 +353,18 @@ pub async fn script_path_to_payload<'e>(
     Option<i32>,
     Option<OnBehalfOf>,
 )> {
+    check_can_name_runnable(&origin, script, &db, w_id).await?;
+    let script_path = script.path();
     let (job_payload, tag, delete_after_use, delete_after_secs, script_timeout, on_behalf_of) =
-        if script_path.starts_with("hub/") {
-            let hub_script =
-                get_full_hub_script_by_path(StripPath(script_path.to_string()), &HTTP_CLIENT, None)
-                    .await?;
+        if let Some(hub_id) = script.hub_id() {
+            let hub_script = get_full_hub_script_by_id(hub_id, &HTTP_CLIENT, None).await?;
 
             let has_preprocessor = get_has_preprocessor_from_content_and_lang(
+                w_id,
                 &hub_script.content,
                 &hub_script.language,
-            )?;
+            )
+            .await?;
 
             (
                 JobPayload::ScriptHub {
@@ -185,55 +379,8 @@ pub async fn script_path_to_payload<'e>(
             )
         } else {
             let script_info =
-                get_latest_deployed_hash_for_path(db_authed, db.clone(), w_id, script_path)
-                    .await?
-                    .prefetch_cached(&db)
-                    .await?;
-            let on_behalf_of = script_info.on_behalf_of(w_id, &db).await?;
-            let ScriptHashInfo {
-                hash,
-                tag,
-                runnable_settings:
-                    super::scripts::ScriptRunnableSettingsInline {
-                        concurrency_settings,
-                        debouncing_settings,
-                    },
-                cache_ttl,
-                cache_ignore_s3_path,
-                language,
-                dedicated_worker,
-                priority,
-                delete_after_use,
-                delete_after_secs,
-                timeout,
-                has_preprocessor,
-                labels,
-                job_token_scopes,
-                ..
-            } = script_info;
-
-            (
-                JobPayload::ScriptHash {
-                    hash: ScriptHash(hash),
-                    path: script_path.to_owned(),
-                    cache_ttl,
-                    cache_ignore_s3_path,
-                    language,
-                    dedicated_worker,
-                    priority,
-                    apply_preprocessor: !skip_preprocessor.unwrap_or(false)
-                        && has_preprocessor.unwrap_or(false),
-                    debouncing_settings,
-                    concurrency_settings,
-                    labels,
-                    job_token_scopes,
-                },
-                tag,
-                delete_after_use,
-                delete_after_secs,
-                timeout,
-                on_behalf_of,
-            )
+                get_latest_deployed_hash_for_path(db_authed, db.clone(), w_id, script_path).await?;
+            script_info_to_payload(script_info, script_path, &db, w_id, skip_preprocessor).await?
         };
     Ok((
         job_payload,
@@ -245,25 +392,97 @@ pub async fn script_path_to_payload<'e>(
     ))
 }
 
-pub async fn get_payload_tag_from_prefixed_path(
-    path: &str,
+/// The payload, tag, retention, timeout and identity a run of one script version gets.
+///
+/// Reads through `db` and authorizes nothing: callers must already have authorized the caller
+/// for `w_id` and for the version `script_info` was read from, as the run routes do.
+pub async fn script_info_to_payload(
+    script_info: ScriptHashInfo<super::scripts::ScriptRunnableSettingsHandle>,
+    script_path: &str,
+    db: &DB,
+    w_id: &str,
+    skip_preprocessor: Option<bool>,
+) -> error::Result<(
+    JobPayload,
+    Option<Tag>,
+    Option<bool>,
+    Option<i32>,
+    Option<i32>,
+    Option<OnBehalfOf>,
+)> {
+    let script_info = script_info.prefetch_cached(db).await?;
+    let on_behalf_of = script_info.on_behalf_of(w_id, db).await?;
+    let ScriptHashInfo {
+        hash,
+        tag,
+        runnable_settings:
+            super::scripts::ScriptRunnableSettingsInline { concurrency_settings, debouncing_settings },
+        cache_ttl,
+        cache_ignore_s3_path,
+        language,
+        dedicated_worker,
+        priority,
+        delete_after_use,
+        delete_after_secs,
+        timeout,
+        has_preprocessor,
+        labels,
+        job_token_scopes,
+        ..
+    } = script_info;
+
+    Ok((
+        JobPayload::ScriptHash {
+            hash: ScriptHash(hash),
+            path: script_path.to_owned(),
+            cache_ttl,
+            cache_ignore_s3_path,
+            language,
+            dedicated_worker,
+            priority,
+            apply_preprocessor: !skip_preprocessor.unwrap_or(false)
+                && has_preprocessor.unwrap_or(false),
+            debouncing_settings,
+            concurrency_settings,
+            labels,
+            job_token_scopes,
+        },
+        tag,
+        delete_after_use,
+        delete_after_secs,
+        timeout,
+        on_behalf_of,
+    ))
+}
+
+/// Resolves a workspace path through the root database: for a path read from a deployed row
+/// ([`RunOrigin::Deployed`]). A path a caller named goes through
+/// [`runnable_ref_to_payload_with_rls`].
+pub async fn runnable_ref_to_payload(
+    runnable: &RunnableRef,
+    origin: RunOrigin<'_>,
     db: &DB,
     w_id: &str,
 ) -> Result<(JobPayload, Option<String>, Option<OnBehalfOf>), Error> {
-    let (payload, tag, _, _, _, on_behalf_of) = if path.starts_with("script/") {
-        script_path_to_payload(
-            path.strip_prefix("script/").unwrap(),
-            None,
-            db.clone(),
-            w_id,
-            Some(true),
-        )
-        .await?
-    } else if path.starts_with("flow/") {
-        let path = path.strip_prefix("flow/").unwrap().to_string();
-        if path.starts_with("hub/flows/") {
-            let hub_flow =
-                get_full_hub_flow_by_path(StripPath(path.clone()), &HTTP_CLIENT, Some(db)).await?;
+    runnable_ref_to_payload_with_rls(runnable, origin, None, db, w_id).await
+}
+
+/// `db_authed`, when given, resolves a workspace path through the caller's row-level security, so
+/// a path they cannot read is refused as `/jobs/run/p` refuses it.
+pub async fn runnable_ref_to_payload_with_rls<'e>(
+    runnable: &RunnableRef,
+    origin: RunOrigin<'_>,
+    db_authed: Option<UserDbWithAuthed<'e, AuthedRef<'e>>>,
+    db: &DB,
+    w_id: &'e str,
+) -> Result<(JobPayload, Option<String>, Option<OnBehalfOf>), Error> {
+    let (payload, tag, _, _, _, on_behalf_of) = if !runnable.is_flow() {
+        script_path_to_payload(runnable, origin, db_authed, db.clone(), w_id, Some(true)).await?
+    } else {
+        check_can_name_runnable(&origin, runnable, db, w_id).await?;
+        let path = runnable.path().to_string();
+        if let Some(hub_id) = runnable.hub_id() {
+            let hub_flow = get_full_hub_flow_by_id(hub_id, &HTTP_CLIENT, Some(db)).await?;
             (
                 JobPayload::RawFlow {
                     value: hub_flow.value,
@@ -279,7 +498,7 @@ pub async fn get_payload_tag_from_prefixed_path(
         } else {
             let FlowVersionInfo {
                 dedicated_worker, tag, version, labels, job_token_scopes, ..
-            } = get_latest_flow_version_info_for_path(None, &db, w_id, &path, true).await?;
+            } = get_latest_flow_version_info_for_path(db_authed, &db, w_id, &path, true).await?;
             (
                 JobPayload::Flow {
                     path,
@@ -296,11 +515,6 @@ pub async fn get_payload_tag_from_prefixed_path(
                 None,
             )
         }
-    } else {
-        return Err(Error::BadRequest(format!(
-            "path must start with script/ or flow/ (got {})",
-            path
-        )));
     };
     Ok((payload, tag, on_behalf_of))
 }
@@ -350,30 +564,68 @@ pub fn format_completed_job_result(mut cj: CompletedJob) -> CompletedJob {
     cj
 }
 
-/// `log_file_index` is normally written by the worker as job-id-scoped relative
-/// paths under the windmill log directory. Any code path that lets a request
-/// control this value (e.g. job import) must reject entries that could escape
-/// that directory, otherwise the log-reading endpoints become an arbitrary file
-/// read primitive. Rejects path traversal (`..`) and absolute paths; on-disk
-/// readers additionally refuse symlinks (see `get_logs_from_disk`).
-pub fn is_safe_log_file_path(file_p: &str) -> bool {
-    !file_p.is_empty()
-        && !file_p.starts_with('/')
-        && !file_p.starts_with('\\')
-        && !file_p.split(['/', '\\']).any(|c| c == "..")
+/// Whether `file_p` names a log file of job `job_id` in the form the job logger
+/// writes it: `logs/<job id>/<file name>.txt`. `log_file_index` entries are
+/// resolved against the instance object store and `WINDMILL_DIR`, and deleted from
+/// both by retention, so every reader and deleter must check each entry against
+/// the job id of the row it came from.
+pub fn is_job_log_file_path(job_id: &uuid::Uuid, file_p: &str) -> bool {
+    let Some(rest) = file_p.strip_prefix("logs/") else {
+        return false;
+    };
+    let Some((dir, name)) = rest.split_once('/') else {
+        return false;
+    };
+    dir == job_id.hyphenated().to_string()
+        && name.len() > ".txt".len()
+        && name.ends_with(".txt")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// `log_file_index` with its entries checked by [`is_job_log_file_path`]: `None`
+/// when there is no index or any entry is not one of the job's own log files.
+pub fn job_log_file_index<'a>(
+    job_id: &uuid::Uuid,
+    log_file_index: &'a Option<Vec<String>>,
+) -> Option<&'a Vec<String>> {
+    let index = log_file_index.as_ref()?;
+    if index.iter().all(|p| is_job_log_file_path(job_id, p)) {
+        Some(index)
+    } else {
+        tracing::warn!(%job_id, "ignoring log_file_index: entries outside the job's log directory");
+        None
+    }
+}
+
+/// The log files of deleted `job_logs` rows that retention may remove: each row's
+/// entries that are its own job's log files. Other entries are skipped and logged.
+pub fn job_log_file_paths(
+    rows: impl IntoIterator<Item = (uuid::Uuid, Option<Vec<String>>)>,
+) -> Vec<String> {
+    let mut paths = Vec::new();
+    for (job_id, index) in rows {
+        for p in index.into_iter().flatten() {
+            if is_job_log_file_path(&job_id, &p) {
+                paths.push(p);
+            } else {
+                tracing::warn!(%job_id, path = %p, "not deleting log_file_index entry outside the job's log directory");
+            }
+        }
+    }
+    paths
 }
 
 pub async fn get_logs_from_disk(
+    job_id: &uuid::Uuid,
     log_offset: i32,
     logs: &str,
     log_file_index: &Option<Vec<String>>,
 ) -> Option<impl Stream<Item = Result<Bytes, anyhow::Error>>> {
     if log_offset > 0 {
-        if let Some(file_index) = log_file_index.clone() {
+        if let Some(file_index) = job_log_file_index(job_id, log_file_index).cloned() {
             for file_p in &file_index {
-                if !is_safe_log_file_path(file_p) {
-                    return None;
-                }
                 let local_file = format!("{}/{file_p}", *WINDMILL_DIR);
                 // Defense in depth: refuse to read through a symlink so a planted
                 // symlink under the log directory cannot exfiltrate arbitrary files.
@@ -428,6 +680,63 @@ pub async fn check_tag_available_for_workspace_internal(
     is_super_admin: bool,
     scope_tags: Option<Vec<&str>>,
 ) -> error::Result<()> {
+    check_tag_rule(
+        db,
+        w_id,
+        tag,
+        resolved_tag,
+        tag_workspace,
+        is_super_admin,
+        scope_tags,
+        false,
+    )
+    .await
+}
+
+/// Whether some custom tag is restricted to named workspaces. Without one, no workspace is
+/// refused a tag another may use.
+pub fn tags_restricted_per_workspace() -> bool {
+    !CUSTOM_TAGS_PER_WORKSPACE.load().specific.is_empty()
+}
+
+/// [`check_tag_available_for_workspace_internal`] for a job whose tag was stored with a
+/// runnable (an app policy, a script) rather than chosen for this run: only a tag that a custom
+/// tag restricted to named workspaces covers is judged, by the same rule and with the same
+/// messages. Any other tag passes, as it always has for these jobs.
+pub async fn check_tag_reserved_for_workspace_internal(
+    db: &DB,
+    w_id: &str,
+    tag: &str,
+    resolved_tag: Option<&str>,
+    tag_workspace: impl Future<Output = String>,
+    is_super_admin: bool,
+) -> error::Result<()> {
+    if !tags_restricted_per_workspace() {
+        return Ok(());
+    }
+    check_tag_rule(
+        db,
+        w_id,
+        tag,
+        resolved_tag,
+        tag_workspace,
+        is_super_admin,
+        None,
+        true,
+    )
+    .await
+}
+
+async fn check_tag_rule(
+    db: &DB,
+    w_id: &str,
+    tag: &str,
+    resolved_tag: Option<&str>,
+    tag_workspace: impl Future<Output = String>,
+    is_super_admin: bool,
+    scope_tags: Option<Vec<&str>>,
+    restricted_tags_only: bool,
+) -> error::Result<()> {
     let is_tag_in_scope_tags = scope_tags.as_ref().map(|scope_tags| {
         scope_tags.contains(&tag) || resolved_tag.is_some_and(|r| scope_tags.contains(&r))
     });
@@ -474,6 +783,9 @@ pub async fn check_tag_available_for_workspace_internal(
                 && !t.applies_to_workspace(&chain)
                 && !custom_tags_per_w.global.iter().any(|e| e == lands_on)
         });
+    if restricted_tags_only && scoped.is_empty() && confined_by.is_none() {
+        return Ok(());
+    }
     let is_tag_in_workspace_custom_tags = confined_by.is_none()
         && (custom_tags_per_w.global.iter().any(|entry| admits(entry))
             || scoped.iter().any(|(_, t)| t.applies_to_workspace(&chain)));
@@ -525,14 +837,40 @@ pub async fn check_tag_available_for_workspace_internal(
             };
             return Err(Error::BadRequest(format!(
                 "Tag {tag} is not available in workspace {w_id}: the custom tag {} restricts it \
-                 to other workspaces{overridden}",
+                 to other workspaces{overridden}. Only a superadmin running a job directly can \
+                 use it from {w_id}, not an app, a trigger, a schedule or a flow, whoever it \
+                 runs as. To use it here, a superadmin can add {w_id} to the custom tag",
                 confining.authored(name)
             )));
         } else {
+            // Only the tags this workspace can use: the scopes of the others name other workspaces.
+            let chain = if custom_tags_per_w
+                .specific
+                .values()
+                .any(|t| t.is_fork_scoped())
+            {
+                workspace_with_fork_ancestors(db, w_id).await?
+            } else {
+                chain
+            };
+            let mut available = custom_tags_per_w
+                .global
+                .iter()
+                .cloned()
+                .chain(
+                    custom_tags_per_w
+                        .specific
+                        .iter()
+                        .filter(|(_, t)| t.applies_to_workspace(&chain))
+                        .map(|(name, _)| name.clone()),
+                )
+                .collect::<Vec<_>>();
+            available.sort();
             return Err(error::Error::BadRequest(format!(
-            "Tag {tag} is not included in the allowed CUSTOM_TAGS, which only super admins can go beyond: {:?}",
-            custom_tags_per_w
-        )));
+                "Tag {tag} is not included in the allowed CUSTOM_TAGS, which only super admins can go beyond. \
+                 Custom tags available in workspace {w_id}: {}",
+                available.join(", ")
+            )));
         }
     }
 
@@ -703,6 +1041,9 @@ pub async fn delete_jobs(conn: &mut sqlx::PgConnection, ids: &[uuid::Uuid]) -> e
     sqlx::query!("DELETE FROM job_resolution WHERE job_id = ANY($1)", ids)
         .execute(&mut *conn)
         .await?;
+    sqlx::query!("DELETE FROM job_token WHERE job_id = ANY($1)", ids)
+        .execute(&mut *conn)
+        .await?;
     // A job deleted while it waited on a concurrency limit must leave its key's line. Only an
     // open key goes: a finished job's ended key still counts toward its concurrency time window,
     // which retention can be shorter than.
@@ -797,6 +1138,8 @@ mod reserved_args_tests {
             ("_MODULES\u{0}", r#"{"m.py": "evil"}"#),
             ("_TEMP_SCRIPT_REFS", r#"{"f/a/b": "deadbeef"}"#),
             ("_TEMP_SCRIPT_REFS\u{0}", r#"{"f/a/b": "deadbeef"}"#),
+            ("_FLOW_PATH", r#""u/alice/prod_db?""#),
+            ("_FLOW_PATH\u{0}", r#""u/alice/prod_db?""#),
             // Neighbours that must not be caught by a prefix/contains match.
             ("_TEMP_SCRIPT_REFS_", r#"1"#),
             ("entrypoint", r#""main""#),
@@ -811,27 +1154,40 @@ mod reserved_args_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::is_safe_log_file_path;
+    use super::is_job_log_file_path;
+
+    const JOB: &str = "0190d3e2-0000-7000-8000-000000000000";
 
     #[test]
-    fn safe_log_file_paths_are_accepted() {
-        // Legit worker-written entries are job-id-scoped relative paths.
-        assert!(is_safe_log_file_path(
-            "0190d3e2-0000-7000-8000-000000000000/0.txt"
+    fn job_log_file_path_accepts_the_jobs_own_files() {
+        let job = uuid::Uuid::parse_str(JOB).unwrap();
+        assert!(is_job_log_file_path(
+            &job,
+            &format!("logs/{JOB}/1733500000000_5000.txt")
         ));
-        assert!(is_safe_log_file_path("logs/abc/chunk1.log"));
-        assert!(is_safe_log_file_path("file..with..dots.txt"));
     }
 
     #[test]
-    fn traversal_and_absolute_paths_are_rejected() {
-        assert!(!is_safe_log_file_path(""));
-        assert!(!is_safe_log_file_path("../../../../etc/passwd"));
-        assert!(!is_safe_log_file_path("a/../../etc/passwd"));
-        assert!(!is_safe_log_file_path(".."));
-        assert!(!is_safe_log_file_path("/etc/passwd"));
-        assert!(!is_safe_log_file_path("/proc/self/environ"));
-        assert!(!is_safe_log_file_path("\\windows\\path"));
-        assert!(!is_safe_log_file_path("a\\..\\..\\b"));
+    fn job_log_file_path_rejects_anything_else() {
+        let job = uuid::Uuid::parse_str(JOB).unwrap();
+        let other = "0190d3e2-0000-7000-8000-000000000001";
+        for p in [
+            "".to_string(),
+            format!("logs/{other}/1_2.txt"),
+            format!("logs/{}/1_2.txt", JOB.to_uppercase()),
+            format!("logs/{}/1_2.txt", JOB.replace('-', "")),
+            format!("{JOB}/1_2.txt"),
+            format!("logs/{JOB}/"),
+            format!("logs/{JOB}/.txt"),
+            format!("logs/{JOB}/1_2.log"),
+            format!("logs/{JOB}/sub/1_2.txt"),
+            format!("logs/{JOB}/../{other}/1_2.txt"),
+            format!("logs/{JOB}/..\\x.txt"),
+            format!("/logs/{JOB}/1_2.txt"),
+            "exports/data.txt".to_string(),
+            "service_logs/host/x.txt".to_string(),
+        ] {
+            assert!(!is_job_log_file_path(&job, &p), "{p}");
+        }
     }
 }

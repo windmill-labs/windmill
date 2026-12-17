@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE folder SET owners = ARRAY_REPLACE(owners, 'g/' || $1, 'g/' || $2) WHERE ('g/' || $1) = ANY(owners)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9915f0e2db630a9bc2857f10e3c52511eda807162c198e2576294587e058c3e7"
+}

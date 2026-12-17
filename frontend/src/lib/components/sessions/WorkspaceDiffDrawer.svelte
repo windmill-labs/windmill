@@ -14,7 +14,7 @@
 		Save,
 		User
 	} from 'lucide-svelte'
-	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
+	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
 	import WorkspaceItemRow, {
 		type WorkspaceItemRowKind
 	} from '$lib/components/WorkspaceItemRow.svelte'
@@ -42,7 +42,8 @@
 	import { maskKey } from './modifiedItemsMask'
 	import type { SessionDeployModel, DiffValues } from './sessionDeployModel.svelte'
 	import { SIDE_BY_SIDE_MIN_WIDTH } from '$lib/components/diffEditorTypes'
-	import { copilotInfo } from '$lib/aiStore'
+	import { getWorkspaceCopilotInfo } from '$lib/aiStore'
+	import { getAiChatManager } from '$lib/components/copilot/chat/aiChatManagerContext'
 	import AiReview from '$lib/components/deploymentRequest/AiReview.svelte'
 	import type { ReviewItem } from '$lib/components/deploymentRequest/aiReview'
 
@@ -92,7 +93,11 @@
 				load: () => model.loadDiffValues(i)
 			}))
 	)
-	const showReview = $derived(!!reviewWorkspaceId && $copilotInfo.enabled && model.items.length > 0)
+	// The review sends with the reviewed workspace's AI config, not the tab's.
+	const reviewAiInfo = $derived(
+		reviewWorkspaceId ? getWorkspaceCopilotInfo(reviewWorkspaceId) : undefined
+	)
+	const aiChat = getAiChatManager()
 
 	let drawer: Drawer | undefined = $state(undefined)
 	let searchQuery = $state('')
@@ -533,6 +538,13 @@
 		after?: unknown
 	}
 	let loadedDiffs: Record<string, LoadedDiff> = $state({})
+
+	/** An app's icon as its loaded diff leaves it, or the deployed one's for a removal. */
+	function diffIcon(key: string | undefined): unknown {
+		const d = key ? loadedDiffs[key] : undefined
+		const side = d?.after ?? d?.before
+		return side && typeof side === 'object' ? (side as { icon?: unknown }).icon : undefined
+	}
 	let mainScrollEl: HTMLElement | undefined = $state()
 	// Visible height of the scroll area, used to size the trailing spacer so the
 	// last item can always be scrolled until its header reaches the top.
@@ -715,7 +727,13 @@
 						: ''}"
 					style="padding-left: {depth * 12 + 8}px"
 				>
-					<RowIcon kind="raw_app" size={12} />
+					<ItemIcon
+						kind="raw_app"
+						path={appItem?.path}
+						icon={diffIcon(appItem?.key)}
+						workspace={reviewWorkspaceId}
+						size={12}
+					/>
 					<span
 						class="flex-1 min-w-0 truncate text-xs font-normal text-primary {node.app.summary
 							? ''
@@ -809,6 +827,8 @@
 				<WorkspaceItemRow
 					kind={(iconKindFor?.(d) ?? d.deployKind) as any}
 					iconPath={d.path}
+					icon={diffIcon(d.key)}
+					iconWorkspace={reviewWorkspaceId}
 					baseClass="py-2 min-w-0 pr-1 pl-1 rounded-md"
 					singleLine
 					summary={d.summary}
@@ -1051,9 +1071,11 @@
 											bind:clientHeight={cardHeaderH}
 											class="sticky top-0 z-30 bg-surface-tertiary rounded-t-md flex items-center gap-2 px-3 py-2 border-b border-transparent"
 										>
-											<RowIcon
+											<ItemIcon
 												kind={(iconKindFor?.(d) ?? d.deployKind) as any}
 												path={d.path}
+												icon={diffIcon(d.key)}
+												workspace={reviewWorkspaceId}
 												size={14}
 											/>
 											<!-- flex+items-center so the path (a block div, or ExternalEditLink's
@@ -1157,13 +1179,15 @@
 					</div>
 				</main>
 			</div>
-			{#if showReview && reviewWorkspaceId}
+			{#if reviewWorkspaceId && reviewAiInfo?.enabled && model.items.length > 0}
 				<div
 					class="shrink-0 border-t border-light bg-surface px-3 py-2 max-h-[40vh] overflow-y-auto"
 				>
 					<AiReview
 						scope={{ kind: 'drafts', workspaceId: reviewWorkspaceId, items: reviewItems }}
 						source="session_edits"
+						info={reviewAiInfo}
+						defaultModel={aiChat.isSessionChat ? aiChat.currentModel : undefined}
 					/>
 				</div>
 			{/if}

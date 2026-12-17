@@ -28,10 +28,12 @@
 	import { tick } from 'svelte'
 	import { useEditRights } from '$lib/operatorWriteRights'
 	import { roleCapabilities, userStore } from '$lib/stores'
+	import { consentToSeed, seedKey } from '$lib/components/apps/seedConsent'
 	import { AppService } from '$lib/gen'
 	import { SvelteMap } from 'svelte/reactivity'
 	import { copyToClipboard, type Item } from '$lib/utils'
-	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
+	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
+	import { asAppIcon, type AppIcon } from '$lib/components/apps/appIcon'
 	import DraftBadge from '$lib/components/DraftBadge.svelte'
 	import Star from '$lib/components/Star.svelte'
 	import { useWorkspaceDrafts, type DraftItem } from '$lib/workspaceDrafts.svelte'
@@ -41,7 +43,14 @@
 		getFavoriteHref,
 		type FavoriteKind
 	} from '$lib/components/sidebar/FavoriteMenu.svelte'
-	import { MAX_AGE_DAYS, recentItems, type RecentKind, type RecentVia } from './recentItems.svelte'
+	import {
+		MAX_AGE_DAYS,
+		itemKey,
+		itemKind,
+		recentItems,
+		type RecentKind,
+		type RecentVia
+	} from './recentItems.svelte'
 	import { useReducedMotion } from '$lib/svelte5Utils.svelte'
 	import {
 		homeComposerContext,
@@ -71,10 +80,6 @@
 		title: string
 		at?: number
 		via?: RecentVia
-	}
-
-	function asStarKind(kind: RecentKind): FavoriteKind {
-		return kind === 'raw_app' ? 'app' : kind
 	}
 
 	const RECENT_COUNT = 6
@@ -141,11 +146,11 @@
 		return kind
 	}
 
-	// Only scripts, flows and raw apps can be context, so another card keeps its menu while the
-	// composer is open; an `app` card is a visual one until the hover's lookup says otherwise.
+	// A visual app cannot be context, so its card keeps its menu while the composer is open; an
+	// `app` card is a visual one until the hover's lookup says otherwise.
 	function canMention(item: Entry): boolean {
 		if (item.kind === 'app') return appKinds.get(`${workspace}/${item.path}`) === 'raw_app'
-		return item.kind !== 'agent'
+		return true
 	}
 
 	function contextElementFor(item: Entry, kind: RecentKind) {
@@ -153,7 +158,8 @@
 			kind: kind === 'raw_app' ? 'app' : kind,
 			rawApp: kind === 'raw_app',
 			path: item.path,
-			summary: item.title === item.path ? undefined : item.title
+			summary: item.title === item.path ? undefined : item.title,
+			icon: appIcons.get(itemKey(item.kind, item.path))
 		})
 	}
 
@@ -186,13 +192,20 @@
 				displayName: 'Duplicate/Fork',
 				icon: GitFork,
 				href: `/${base}/add?template=${item.path}`,
-				hide: !showEditButtons || !$roleCapabilities.code || kind === 'agent'
+				action: () => {
+					if (kind === 'app') consentToSeed(seedKey('template', item.path, workspace))
+				},
+				// Agents are authored without code, by whoever may build flows.
+				hide:
+					!showEditButtons ||
+					(kind === 'agent' ? !editRights.roleCanAuthor(kind) : !$roleCapabilities.code)
 			},
 			{
 				displayName: 'Share',
 				icon: UserPlus,
-				action: () => kind !== 'agent' && void openShare(item.path, kind),
-				hide: kind === 'agent' || !editRights.roleCanAuthor(kind)
+				// An agent's permissions are its resource's.
+				action: () => void openShare(item.path, kind === 'agent' ? 'resource' : kind),
+				hide: !editRights.roleCanAuthor(kind)
 			},
 			{
 				displayName: 'View runs',
@@ -215,7 +228,13 @@
 				action: () =>
 					favorite
 						? favoriteManager.unstar(item.path, item.starKind, workspace)
-						: favoriteManager.star(item.path, item.starKind, workspace, item.title)
+						: favoriteManager.star(
+								item.path,
+								item.starKind,
+								workspace,
+								item.title,
+								appIcons.get(itemKey(item.kind, item.path))
+							)
 			},
 			{
 				displayName: 'Remove from recent',
@@ -233,18 +252,26 @@
 			f.kind === 'asset' ? [] : [{ kind: f.kind, starKind: f.kind, path: f.path, title: f.label }]
 		)
 	)
+	// Apps' icons from both lists, so a card keeps its icon when its app is starred or unstarred.
+	let appIcons: Map<string, AppIcon> = $derived(
+		new Map(
+			[...recentItems.list(workspace), ...favoriteManager.current].flatMap((x) => {
+				if (x.kind !== 'app' && x.kind !== 'raw_app') return []
+				const icon = asAppIcon(x.icon)
+				return icon ? [[itemKey(x.kind, x.path), icon] as const] : []
+			})
+		)
+	)
 	// Favorites first, then what was opened lately; a starred item is listed once, as a favorite.
 	// With the favorites turned off, a starred item opened lately shows among the recent ones.
 	let recentAll: Entry[] = $derived.by(() => {
 		const { showFavorites, showRecent } = homeQuickAccessSettings
-		const starred = new Set(
-			showFavorites ? favorites.map((f) => `${asStarKind(f.kind)}/${f.path}`) : []
-		)
+		const starred = new Set(showFavorites ? favorites.map((f) => itemKey(f.kind, f.path)) : [])
 		return (showRecent ? recentItems.list(workspace) : [])
-			.filter((r) => !starred.has(`${asStarKind(r.kind)}/${r.path}`))
+			.filter((r) => !starred.has(itemKey(r.kind, r.path)))
 			.map((r) => ({
 				kind: r.kind,
-				starKind: asStarKind(r.kind),
+				starKind: itemKind(r.kind),
 				path: r.path,
 				title: r.summary || r.path,
 				at: r.at,
@@ -259,7 +286,7 @@
 	const drafts = useWorkspaceDrafts(() => workspace)
 	function cardKind(kind: DraftItem['kind']): FavoriteKind | undefined {
 		if (kind === 'script' || kind === 'flow' || kind === 'app' || kind === 'raw_app') {
-			return asStarKind(kind)
+			return itemKind(kind)
 		}
 		return kind === 'resource' ? 'agent' : undefined
 	}
@@ -395,6 +422,7 @@
 {#snippet card(item: Entry, favorite: boolean)}
 	{@const mentionable = canMention(item)}
 	{@const draft = draftByItem.get(`${item.starKind}/${item.path}`)}
+	{@const appIcon = appIcons.get(itemKey(item.kind, item.path))}
 	<div
 		onpointerenter={() => homeComposerContext.available && void editorKind(item)}
 		onfocusin={() => homeComposerContext.available && void editorKind(item)}
@@ -405,7 +433,9 @@
 			class="flex items-center gap-2 min-w-0 pl-2.5 py-2"
 			title={item.title === item.path ? item.path : `${item.title}\n${item.path}`}
 		>
-			<span class="shrink-0"><RowIcon kind={item.kind} size={14} /></span>
+			<span class="shrink-0">
+				<ItemIcon kind={item.kind} path={item.path} icon={appIcon} {workspace} size={14} />
+			</span>
 			<span class="text-2xs font-normal text-primary truncate">{item.title}</span>
 		</a>
 		<!-- The star sits after the title, as on the tree's rows: a set one stays, an unset one
@@ -415,6 +445,7 @@
 			path={item.path}
 			workspaceId={workspace}
 			summary={item.title}
+			icon={appIcon}
 			size={13}
 			class="inline-flex shrink-0 p-px text-yellow-500 opacity-0 data-[starred]:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
 		/>
@@ -426,16 +457,22 @@
 			tabindex="-1"
 			aria-hidden="true"
 		></a>
-		<!-- After the filler, so the badges line up down the column whatever the title's length. -->
+		<!-- After the filler, so the badges line up down the column whatever the title's length.
+		     The listing names no owners for an agent's draft, which is private to the reader. -->
 		{#if draft}
 			<span class="shrink-0 inline-flex">
 				<DraftBadge
 					is_draft={draft.mine && !draft.legacy_draft}
 					draft_only={draft.draft_only}
-					draft_users={draft.draft_users}
+					draft_users={draft.kind === 'resource'
+						? draft.mine
+							? [{ username: $userStore?.username }]
+							: []
+						: draft.draft_users}
 					currentUsername={$userStore?.username}
 					{workspace}
 					itemKind={draft.kind}
+					agent={draft.kind === 'resource'}
 					path={draft.path}
 					onMigrated={drafts.refresh}
 				/>

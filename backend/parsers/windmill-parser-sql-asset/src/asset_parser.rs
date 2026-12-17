@@ -15,7 +15,33 @@ use windmill_parser::asset_parser::{
 };
 use AssetUsageAccessType::*;
 
+use crate::parser_stack::on_sql_parser_stack;
+
 pub fn parse_assets(input: &str) -> anyhow::Result<ParseAssetsOutput> {
+    on_sql_parser_stack(input, || parse_assets_inner(input)).map_err(anyhow::Error::msg)?
+}
+
+/// See [`extract_expr_column_idents_inner`]; empty for an expression over the parser's limits.
+pub fn extract_expr_column_idents(expr_sql: &str) -> Vec<String> {
+    on_sql_parser_stack(expr_sql, || extract_expr_column_idents_inner(expr_sql)).unwrap_or_default()
+}
+
+/// See [`is_single_sql_expression_inner`]; false for an expression over the parser's limits.
+pub fn is_single_sql_expression(expr_sql: &str) -> bool {
+    on_sql_parser_stack(expr_sql, || is_single_sql_expression_inner(expr_sql)).unwrap_or(false)
+}
+
+/// See [`measure_expr_may_aggregate_inner`]; true for an expression over the parser's limits.
+pub fn measure_expr_may_aggregate(expr_sql: &str) -> bool {
+    on_sql_parser_stack(expr_sql, || measure_expr_may_aggregate_inner(expr_sql)).unwrap_or(true)
+}
+
+/// See [`is_single_function_call_inner`]; false for an expression over the parser's limits.
+pub fn is_single_function_call(expr_sql: &str) -> bool {
+    on_sql_parser_stack(expr_sql, || is_single_function_call_inner(expr_sql)).unwrap_or(false)
+}
+
+fn parse_assets_inner(input: &str) -> anyhow::Result<ParseAssetsOutput> {
     let statements = Parser::parse_sql(&DuckDbDialect, input)?;
 
     let mut collector = AssetCollector::new();
@@ -740,7 +766,7 @@ impl Visitor for ColumnIdentCollector {
 /// `["ordered_at"]`, `t.amount` → `["amount"]`, `count(*)` → `[]`. A parse
 /// failure yields an empty vec (fail-safe: nothing to check, not a spurious
 /// error), matching the fail-soft stance of the rest of the contract machinery.
-pub fn extract_expr_column_idents(expr_sql: &str) -> Vec<String> {
+fn extract_expr_column_idents_inner(expr_sql: &str) -> Vec<String> {
     let Ok(mut parser) = Parser::new(&DuckDbDialect).try_with_sql(expr_sql) else {
         return Vec::new();
     };
@@ -763,7 +789,7 @@ pub fn extract_expr_column_idents(expr_sql: &str) -> Vec<String> {
 /// would be stored as a "measure" and execute as whoever opened the drawer, so a
 /// declaration that does not parse as a single trailing-token-free expression is
 /// rejected at deploy rather than filtered at render time.
-pub fn is_single_sql_expression(expr_sql: &str) -> bool {
+fn is_single_sql_expression_inner(expr_sql: &str) -> bool {
     use sqlparser::tokenizer::{Token, Tokenizer};
     // Reject comment tokens outright: the parser skips them, so `sum(x) --rest`
     // would pass the EOF check below, and a comment interpolated into the composed
@@ -815,7 +841,7 @@ impl Visitor for FunctionCallFinder {
 /// doubt — to avoid maintaining a reserved aggregate-name list, which drifts with
 /// DuckDB versions. A parse failure returns `true` (not our error to raise here;
 /// `is_single_sql_expression` already rejects unparseable declarations).
-pub fn measure_expr_may_aggregate(expr_sql: &str) -> bool {
+fn measure_expr_may_aggregate_inner(expr_sql: &str) -> bool {
     let Ok(mut parser) = Parser::new(&DuckDbDialect).try_with_sql(expr_sql) else {
         return true;
     };
@@ -836,7 +862,7 @@ pub fn measure_expr_may_aggregate(expr_sql: &str) -> bool {
 /// only the last one and the canonical number is wrong. Requiring one call makes
 /// the target of `FILTER` unambiguous. (A single *non-aggregate* call still errors
 /// loudly at run time, which is acceptable — the danger is the silent case.)
-pub fn is_single_function_call(expr_sql: &str) -> bool {
+fn is_single_function_call_inner(expr_sql: &str) -> bool {
     let Ok(mut parser) = Parser::new(&DuckDbDialect).try_with_sql(expr_sql) else {
         return false;
     };

@@ -8,13 +8,13 @@ use windmill_common::{client::AuthedClient, error::Error};
 use crate::{
     ai_providers::AIProvider,
     credentials::ProviderCredentials,
-    proxy::{common_outbound_headers, retain_effective_credentials},
     providers::{create_chat_completions_query_builder, remember_chat_completions_only},
+    proxy::{common_outbound_headers, retain_effective_credentials},
     query_builder::{
         is_context_length_error, BuildRequestArgs, ParsedResponse, QueryBuilder, StreamEventSink,
     },
     types::{OpenAIMessage, OutputType, StreamingEvent, TokenUsage},
-    utils::pinned_ai_client_for,
+    utils::ai_client_for,
 };
 
 pub struct OneShotRequest<'a> {
@@ -120,9 +120,7 @@ async fn send_http(
     let credentials = request.credentials;
     let base_url = &credentials.base_url;
     let api_key = credentials.api_key.as_deref().unwrap_or("");
-    // `endpoint` derives from the user-controlled provider base_url, so DNS is pinned to
-    // the SSRF-validated address.
-    let client = pinned_ai_client_for(base_url).await?;
+    let client = ai_client_for(credentials).await?;
 
     // Azure serves the Responses API for only some models and regions, so a deployment
     // that rejects the route is asked again on `/chat/completions`, as the agent step does.
@@ -166,23 +164,19 @@ async fn send_http(
 
         if let Err(e) = resp.error_for_status_ref() {
             let status = resp.status();
-            let text = resp
-                .text()
-                .await
-                .unwrap_or_else(|_| "<failed to read body>".to_string());
-            // Not every OpenAI-compatible gateway accepts `stream_options`.
+            let text = crate::retry::read_error_body(resp).await;
             if include_usage
                 && query_builder.supports_retry_without_usage()
                 && status.as_u16() == 400
-                && (text.contains("stream_options")
-                    || text.contains("include_usage")
-                    || text.contains("Additional properties are not allowed"))
+                && crate::usage::rejects_stream_usage(&text)
             {
                 include_usage = false;
                 continue;
             }
             if fallback.is_none()
-                && request.query_builder.supports_chat_completions_fallback(base_url)
+                && request
+                    .query_builder
+                    .supports_chat_completions_fallback(base_url)
                 && matches!(status.as_u16(), 400 | 404)
                 && !is_context_length_error(&text)
             {
@@ -198,7 +192,7 @@ async fn send_http(
         }
 
         if route_absent {
-            remember_chat_completions_only(base_url, request.model);
+            remember_chat_completions_only(&credentials.provider, base_url, request.model);
         }
         return query_builder
             .parse_streaming_response(resp, Box::new(DiscardEvents))

@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT u.username, u.email,\n                  ARRAY(SELECT g FROM user_groups(u.workspace_id, u.username, u.email) g) AS \"groups!\"\n           FROM usr u\n           JOIN password p ON p.email = u.email AND p.login_type = 'password'\n           WHERE u.workspace_id = $1 AND NOT u.is_service_account\n           ORDER BY u.username",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "username",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "email",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "groups!",
+        "type_info": "VarcharArray"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "23ac80460ddd7dc322891df12e34d97b26a8b2c7fe1287c9f4e0385f333423d1"
+}

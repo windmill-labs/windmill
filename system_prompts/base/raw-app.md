@@ -72,9 +72,13 @@ Svelte (`index.ts`): `mount(App, { target: document.getElementById('root')! })`.
 
 **Set the browser tab title with `document.title = '...'`** (or a `<title>` the framework renders into `<head>`). The app has no `index.html` of its own, so a `<title>` written there is never served; the deployed app's page shows whatever `document.title` holds, and follows it when it changes.
 
-**Read the page's context from `window.ctx`**: `ctx` is the viewer (absent for anonymous visitors), `workspace` and `path` the app's (`path` is not set under `wmill app dev`), and `query` the page URL's query parameters as strings (`…/apps/get/u/me/app?customer=42` gives `window.ctx.query.customer === '42'`, and no query gives `{}`). Read it there, not from `window.location`, which in a sandboxed app is not the page's address. It is read once when the app loads.
+**Read the page's context from `window.ctx`**: `ctx` is the viewer (absent for anonymous visitors), `workspace` and `path` the app's (`path` is not set under `wmill app dev`), and `query` the page URL's query parameters as strings (`…/apps/get/u/me/app?customer=42` gives `window.ctx.query.customer === '42'`, and no query gives `{}`). Read it there, not from `window.location`, which in a sandboxed app is not the page's address. It is read once when the app loads. Keep in-app routes in `location.hash` (hash routing): the page's address follows the app's hash, so a route can be shared and reloaded. Never read or set `top.location` or `window.parent.location`: a sandboxed app cannot reach the page around it, and the read throws.
 
 **Always begin every React file (`.tsx`/`.jsx`) that uses JSX with `import React from 'react'`.** esbuild uses the classic JSX transform, so `React` must be in scope wherever JSX appears — a missing import compiles fine but throws `React is not defined` at runtime, leaving a blank screen.
+
+### Styling
+
+Plain CSS imported from the entrypoint (`import './index.css'`) is bundled as is. For **Tailwind CSS v4**, add `tailwindcss` (`^4`) to `package.json` and start `index.css` with `@import "tailwindcss";`: the bundler then compiles it, generating the utilities used in the app's files and in the workspace's shared `/ui` folder, along with `@theme`, `@utility`, `@apply` and `@custom-variant`. A design system's stylesheet can live in `/ui` and be imported with `@import "/ui/theme.css";`. There is no `tailwind.config.js`: configure Tailwind in CSS. `@plugin` and `@config` are compiled only by the CLI (`wmill app bundle` / `wmill app push`), not by the web editor, and `wmill app dev` must be restarted to pick up an edit to one of them or to a file they import. Without the `tailwindcss` dependency, Tailwind directives are left uncompiled.
 
 ### Generated bindings (`wmill.d.ts` / `wmill.ts`)
 
@@ -82,7 +86,7 @@ The frontend imports a generated module that mirrors the backend runnables. **Ne
 
 ### Calling backend runnables
 
-Import the generated bindings and call the runnable like a function. `./wmill` is the **only** way the frontend reaches anything server-side — datatables, workspace items, external services. Never `fetch` the Windmill API from frontend code: the bundle holds no token and builds no API URL.
+Import the generated bindings and call the runnable like a function. `./wmill` is how the frontend reaches anything server-side — datatables, workspace items, external services. The frontend calls the Windmill API itself only when the app declares frontend API scopes (see "Sandbox isolation and frontend API access"), and then through `windmill-client`, never a hand-built `fetch('/api/...')`.
 
 | Export | Resolves to | Use it for |
 |---|---|---|
@@ -281,11 +285,30 @@ When a deploy widens who may open the app, tell the user in plain words.
 An app's custom URL is not in `raw_app.yaml`: each workspace has its own file next to the app folder, `<app path>.<workspace>.custom_path.yaml` (for example `f/sales/dashboard.prod.custom_path.yaml` holding `custom_path: dashboard`), where `<workspace>` is the workspace's name in `wmill.yaml`, or its id. A push applies only the target workspace's file and leaves the deployed custom URL alone when there is none, so deleting the file does not remove the URL: `custom_path: ''` does. Setting or clearing one takes a workspace admin.
 <!-- /cli-only -->
 
+## App icon
+
+An app can have an icon, a Lucide icon on a color or an image, shown in place of the app glyph wherever the app is listed, in its page header and in its browser tab.
+<!-- chat-only -->
+You cannot set it; the user clicks the icon before the app's summary, in the editor's header or settings, or on the app's own page.
+<!-- /chat-only -->
+<!-- cli-only -->
+In `raw_app.yaml`, a Lucide icon by its kebab-case name and a `#rrggbb` color:
+
+```yaml
+icon:
+  kind: lucide
+  name: bar-chart-3
+  color: '#2563eb'
+```
+
+or an image, inline as a PNG, JPEG or WebP data URL of at most 64 KB (SVG is refused): `icon: { kind: image, src: 'data:image/webp;base64,...' }`. Without an `icon` key a push keeps the deployed icon; the user removes it in the editor or on the app's page.
+<!-- /cli-only -->
+
 ## Sandbox isolation and frontend API access
 
-New apps are sandboxed: the frontend is isolated from the viewer's own Windmill session and reaches Windmill only through its backend runnables, plus whatever frontend API scopes the app declares, which each viewer approves before the app runs. With isolation turned off, the frontend runs with the viewer's full session. The scopes are `jobs:run`, `jobs:read`, `resources:read`, `variables:read`, `flow_conversations:read` and `flow_conversations:write`; grant only the ones the frontend calls. The viewer's identity needs no scope: it is in `window.ctx`, and whoami works with any of them.
+New apps always run isolated, full-code and low-code alike: the frontend is isolated from the viewer's own Windmill session and reaches Windmill only through its backend runnables, plus whatever frontend API scopes the app declares, which each viewer approves before the app runs (a low-code app reaches it through its components). Only an app that was not isolated when this rule came in may turn isolation off; its frontend then runs with the viewer's full session. The scopes are `jobs:run`, `jobs:read`, `resources:read`, `variables:read`, `flow_conversations:read` and `flow_conversations:write`; grant only the ones the frontend calls. The viewer's identity needs no scope: it is in `window.ctx`, and whoami works with any of them.
 
-Inside the sandbox, IndexedDB is unavailable, third-party sign-in and OAuth redirects fail, and requests to other services carry `Origin: null`, which an API that checks the origin rejects. Work around these first: call the service from a backend runnable, keep state in a data table or `localStorage`, or grant the frontend API scope the code needs. Suggest turning isolation off only when none of that works, and say plainly that it is a security risk: the app's code, and any XSS bug in it, then runs with the full Windmill permissions of everyone who opens the app.
+Inside the sandbox, IndexedDB is unavailable, third-party sign-in and OAuth redirects fail, and requests to other services carry `Origin: null`, which an API that checks the origin rejects. Work around these first: call the service from a backend runnable, keep state in a data table or `localStorage`, or grant the frontend API scope the code needs. Web Workers work, including those started from `blob:` URLs (as MapLibre does), but `SharedWorker` throws in Chrome and Firefox, and a module worker started from a `blob:` URL cannot resolve relative imports: use absolute URLs there. A new app cannot turn isolation off. For an older app, suggest turning it off only when none of that works, and say plainly that it is a security risk: the app's code, and any XSS bug in it, then runs with the full Windmill permissions of everyone who opens the app.
 <!-- chat-only -->
 You cannot turn isolation off; the user does it in the app's deploy settings.
 <!-- /chat-only -->
@@ -297,7 +320,7 @@ sandbox: true
 frontend_api: [jobs:run]
 ```
 
-A file with a `sandbox` key states both settings: `sandbox: false` turns isolation off, and a missing `frontend_api` means no scopes. A file without the key leaves the deployed app's isolation and scopes as they are, so removing `sandbox: true` does not unsandbox it. `frontend_api` needs `sandbox: true`; the push fails otherwise.
+A file with a `sandbox` key states both settings: `sandbox: false` turns isolation off, which only an app that was not isolated when new apps started running isolated accepts (the push refuses it for any other app, before uploading), and a missing `frontend_api` means no scopes. A new app pushed without the key runs isolated, and the push says so in one line. A file without the key leaves the deployed app's isolation and scopes as they are, so removing `sandbox: true` does not unsandbox it. `frontend_api` needs `sandbox: true`; the push fails otherwise.
 <!-- /cli-only -->
 
 ## Reading data as the viewer

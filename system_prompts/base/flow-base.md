@@ -72,7 +72,12 @@ agent or AI decision), `mcp` for an MCP server tool, `websearch` for web search,
 built-in `ask_question` tool (the agent stops, without holding a worker, until someone answers from
 the run page or the chat; optional `value.timeout` in seconds, default 1800). Set
 `requires_approval: true` on a `flowmodule` or `mcp` tool to have a person approve or reject each of
-its calls before it runs.
+its calls before it runs. Set `background: true` on a `flowmodule` tool that runs long: the agent is
+answered as soon as its job starts and keeps working, and gets the result in a later message,
+waiting for it without holding a worker if it finishes its answer first. Prefer it to having the
+agent start jobs through a script or `runScriptByPath`, whose results it cannot wait on. For a tool
+that is usually quick but sometimes long, set `background_after_secs: <seconds>` instead: the agent
+waits that long for the result, then the call continues in the background.
 
 ```json
 {
@@ -114,7 +119,13 @@ its calls before it runs.
   what the model must not choose, such as a resource, a table name or a limit
 - `provider` is an object, not a bare resource string: `{ "kind": <provider kind>,
   "resource": "$res:<path>", "model": <model id> }`. Required unless the module links to a saved
-  agent through `value.agent`. Static is right for a flow run from a form; a chat flow wires its
+  agent through `value.agent`. `"resource": "$ai_settings"` instead runs the step on the models
+  enabled in the workspace AI settings, with no resource of its own: the model must be one enabled
+  there for that kind, and the kind cannot be `googleai` or `aws_bedrock`. Such a step needs no AI
+  resource, the workspace's output limits apply to it, and anyone who can run the flow can use it,
+  but a flow whose `job_token_scopes` restrict its token must include `ai:write`. It is refused
+  while the AI settings turn workspace models off for flows and agents.
+  Static is right for a flow run from a form; a chat flow wires its
   fields to flow inputs instead — see below
 
 ### Chat-Mode Flows
@@ -198,7 +209,7 @@ server's own tool names, so none is name-checked at all — leave those summarie
 
 ## AI Decision Modules
 
-An `aidecision` module asks a decision model (TypeSafe's Jev, Cloudflare's Clef or OpenAI's Decisions API) typed questions about a `state` and
+An `aidecision` module asks a decision model (TypeSafe's Jev, Cloudflare's Clef, or OpenAI's or Gemini's Decisions API) typed questions about a `state` and
 answers each with calibrated probabilities instead of text. Prefer it over an `aiagent` when the step
 is a judgment (classify, route, score or a yes/no check) that needs no tools and no free text: it
 is faster, cheaper, and its answers have a fixed shape.
@@ -237,8 +248,11 @@ is faster, cheaper, and its answers have a fixed shape.
 ```
 
 - `provider.kind` is `typesafe` (`model` `jev-latest` unless a version is pinned), `cloudflare`
-  (`model` `clef`, or `clef-flash` for faster answers) or `openai` (`model` `gpt-6-luna`, never a
-  chat model); the resource is of that same type
+  (`model` `clef`, or `clef-flash` for faster answers), `openai` (`model` `gpt-6-luna`, never a
+  chat model) or `googleai` (`model` `gemini-decision-2`, or `gemini-decision-1` for flows tuned
+  against its probabilities, never a chat model); the resource is of
+  that same type. On `"resource": "$ai_settings"`, only `openai` with `gpt-6-luna`, when the
+  workspace AI settings enable it; as for an agent, a restricted job token must include `ai:write`
 - `state` is the content to evaluate: usually a text, such as the message to classify. To combine
   several values, pass an object with descriptive keys holding only what the questions need
   (`({ message: flow_input.message, plan: results.get_account.plan })`); an array of strings also works
@@ -258,6 +272,10 @@ is faster, cheaper, and its answers have a fixed shape.
   refuses to answer fails the step. A `state` that is
   an array of user messages (`[{ role: "user", content: [{ type: "input_text", text }, { type: "input_image", image_url: "data:image/png;base64,..." }] }]`)
   is sent as is, which is how an image is evaluated; any other object or array is sent as JSON text
+- On `googleai` the `questions` and answers are the same as on `typesafe`. If Gemini blocks the
+  input, the step fails. A `state` that is a Gemini content block or an array of them (`[{ type: "text", text }, { type: "image", mime_type: "image/png", data: "<base64>" }]`,
+  where `image`, `audio`, `video` and `document` blocks take `data` or `uri`) is sent as is, which
+  is how an image or a document is evaluated; any other object or array is sent as JSON text
 
 ### Branching on the Answers
 
@@ -310,6 +328,8 @@ can call one, not an agent used as a tool.
 ## Loop Structure Rules
 
 - A `forloopflow` runs its `modules` once per element of `iterator`, a javascript expression returning an array (e.g. `results.get_items`); `parallel: true` runs the iterations concurrently, and `skip_failures: true` carries on past a failed iteration
+- To carry on past failed iterations only up to a budget (e.g. a rollout over many targets), set `skip_failures: true` with `failure_threshold` on the `forloopflow` or `whileloopflow` value: the loop fails with `{ error: { name: "FailureThresholdReached", message } }` once that many iterations have failed. It takes a whole number of at least 1, or an input transform evaluated once when the loop starts that returns one, e.g. `{ type: "javascript", expr: "Math.ceil(flow_input.targets.length * 0.1)" }` for 10%. A parallel loop then cancels the iterations no worker has picked up yet, including those held back by `parallelism`, while iterations already picked up finish, so set `parallelism` to bound how many are in flight when the threshold is reached
+- When iterations are items a user will look for in a run (customers, files, ids), set `iteration_label` on the `forloopflow` value to a javascript expression naming each one, e.g. `flow_input.iter.value.name`; it only labels iterations in the run viewer and never changes what runs
 - For `whileloopflow`, break the loop with a module-level `stop_after_if`: on the loop module itself, or on an inner step (required when that step carries state via its own `results` — see below)
 - `stop_after_if` is always a sibling of `id` and `value` on a flow module — never a direct key of the loop's `value` object
 - `stop_after_all_iters_if` is for checks after the whole loop finishes, not the normal per-iteration break condition
@@ -394,7 +414,11 @@ input_transforms:
 
 ## Approval / Suspend Structure
 
-An approval step is a normal **script** step (`type: rawscript` or `type: script`) that is turned into an approval by adding a module-level `suspend`. Its script calls `wmill.getResumeUrls(approver)` to generate the secret resume/cancel URLs and returns them so they can be sent to the approver(s) (Slack, email, etc.) or approved from the run page.
+An approval step is a normal **script** step (`type: rawscript` or `type: script`) that is turned into an approval by adding a module-level `suspend`. Its script calls `wmill.getResumeUrls(approver)` to generate the URLs and returns them so they can be sent to the approver(s) (Slack, email, etc.) or approved from the run page.
+
+- `approvalPage` is the link to send to people: the approval page enforces the step's permissions (`user_auth_required`, `user_groups_required`, `self_approval_disabled`)
+- `resume` / `cancel` are standalone capability URLs for programmatic use: whoever holds one can resume or cancel the step, and those permissions are not checked. When the step sets any of them, send only `approvalPage` to people, and return only `approvalPage` from the step: the step's result is readable by anyone who can view the run, including the user who triggered it
+- `self_approval_disabled` and `user_groups_required` only take effect with `user_auth_required: true`: always set it alongside them
 
 - `suspend` belongs on the flow module object itself, as a sibling of `id` and `value`
 - Never put `suspend` inside `value`
@@ -425,7 +449,8 @@ Correct shape:
 
       export async function main(approver?: string) {
         const urls = await wmill.getResumeUrls(approver)
-        // send urls.resume / urls.cancel to the approver(s), e.g. via Slack or email
+        // send urls.approvalPage to the approver(s), e.g. via Slack or email
+        // this step sets no permissions; with permissions, return { approvalPage: urls.approvalPage }
         return urls
       }
 ```

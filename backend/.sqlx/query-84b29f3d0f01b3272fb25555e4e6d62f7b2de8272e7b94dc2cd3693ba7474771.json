@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT g AS \"g!\" FROM user_groups($2::varchar, $1::varchar, (SELECT email FROM usr WHERE username = $1::varchar AND workspace_id = $2::varchar)) g",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "g!",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Varchar"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "84b29f3d0f01b3272fb25555e4e6d62f7b2de8272e7b94dc2cd3693ba7474771"
+}

@@ -551,6 +551,7 @@ impl PyV {
             .env("HOME", HOME_ENV.to_string())
             .env("PATH", PATH_ENV.to_string())
             .envs(PROXY_ENVS.clone())
+            .envs(crate::worker::uv_http_envs())
             .args([
                 "python",
                 "install",

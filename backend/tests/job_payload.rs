@@ -136,7 +136,7 @@ mod job_payload {
         .json_result()
         .unwrap();
 
-        let flow_data = cache::flow::fetch_version_lite(&db, 1443253234253454)
+        let flow_data = cache::flow::fetch_version_lite(&db, "test-workspace", 1443253234253454)
             .await
             .unwrap();
         let flow_value = flow_data.value();
@@ -149,7 +149,10 @@ mod job_payload {
                     match value {
                         FlowModuleValue::FlowScript { id, .. } => res.push(id),
                         FlowModuleValue::ForloopFlow { modules_node: Some(flow_node), .. } => {
-                            let flow_data = cache::flow::fetch_flow(db, flow_node).await.unwrap();
+                            let flow_data =
+                                cache::flow::fetch_flow(db, "test-workspace", flow_node)
+                                    .await
+                                    .unwrap();
                             res.extend(Box::pin(load(db, &flow_data.value().modules)).await);
                         }
                         _ => {}
@@ -161,6 +164,24 @@ mod job_payload {
             load(&db, &flow_value.modules).await
         };
         assert_eq!(flow_scripts.len(), 2);
+
+        // A version or node is only found in its own workspace, once cached too.
+        assert!(
+            cache::flow::fetch_version_lite(&db, "other-workspace", 1443253234253454)
+                .await
+                .is_err()
+        );
+        let conn = windmill_common::worker::Connection::Sql(db.clone());
+        assert!(
+            cache::flow::fetch_script(&conn, "test-workspace", flow_scripts[0])
+                .await
+                .is_ok()
+        );
+        assert!(
+            cache::flow::fetch_script(&conn, "other-workspace", flow_scripts[0])
+                .await
+                .is_err()
+        );
 
         let test = || async {
             let result = RunJob::from(JobPayload::FlowScript {
@@ -227,7 +248,7 @@ mod job_payload {
         .json_result()
         .unwrap();
 
-        let flow_data = cache::flow::fetch_version_lite(&db, 1443253234253454)
+        let flow_data = cache::flow::fetch_version_lite(&db, "test-workspace", 1443253234253454)
             .await
             .unwrap();
         let flow_value = flow_data.value();
@@ -576,6 +597,8 @@ mod job_payload {
                 flow_version: None,
                 branch_chosen: None,
                 nested: None,
+                failed_only: false,
+                from_failed_step: false,
             })
             .arg("iter", json!({ "value": "tests", "index": 0 }))
             .run_until_complete(&db, false, port)
@@ -954,7 +977,11 @@ mod job_payload {
                         flow_version: None,
                         branch_chosen: None,
                         nested: None,
+                        failed_only: false,
+                        from_failed_step: false,
                     })),
+                    failed_only: false,
+                    from_failed_step: false,
                 }),
             })
             .arg("world", json!("bar"))
@@ -984,7 +1011,11 @@ mod job_payload {
                         flow_version: None,
                         branch_chosen: None,
                         nested: None,
+                        failed_only: false,
+                        from_failed_step: false,
                     })),
+                    failed_only: false,
+                    from_failed_step: false,
                 }),
             })
             .arg("world", json!("baz"))
@@ -1104,7 +1135,11 @@ mod job_payload {
                         flow_version: None,
                         branch_chosen: None,
                         nested: None,
+                        failed_only: false,
+                        from_failed_step: false,
                     })),
+                    failed_only: false,
+                    from_failed_step: false,
                 }),
             })
             .arg("tag", json!("second"))
@@ -1182,7 +1217,11 @@ mod job_payload {
                     flow_version: None,
                     branch_chosen: None,
                     nested: None,
+                    failed_only: false,
+                    from_failed_step: false,
                 })),
+                failed_only: false,
+                from_failed_step: false,
             })
             .run_until_complete(db, false, port)
             .await;
@@ -1314,8 +1353,14 @@ mod job_payload {
                             flow_version: None,
                             branch_chosen: None,
                             nested: None,
+                            failed_only: false,
+                            from_failed_step: false,
                         })),
+                        failed_only: false,
+                        from_failed_step: false,
                     })),
+                    failed_only: false,
+                    from_failed_step: false,
                 }),
             })
             .arg("tag", json!("second"))
@@ -1452,8 +1497,14 @@ mod job_payload {
                             flow_version: None,
                             branch_chosen: None,
                             nested: None,
+                            failed_only: false,
+                            from_failed_step: false,
                         })),
+                        failed_only: false,
+                        from_failed_step: false,
                     })),
+                    failed_only: false,
+                    from_failed_step: false,
                 }),
             })
             .arg("tag", json!("second"))
@@ -1549,8 +1600,14 @@ mod job_payload {
                             flow_version: None,
                             branch_chosen: None,
                             nested: None,
+                            failed_only: false,
+                            from_failed_step: false,
                         })),
+                        failed_only: false,
+                        from_failed_step: false,
                     })),
+                    failed_only: false,
+                    from_failed_step: false,
                 }),
             })
             .run_until_complete(db, false, port)

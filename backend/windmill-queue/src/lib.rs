@@ -29,6 +29,7 @@ pub mod freshness_watchdog_oss;
 pub use freshness_watchdog_ee as freshness_watchdog;
 #[cfg(not(feature = "private"))]
 pub use freshness_watchdog_oss as freshness_watchdog;
+mod failed_only_restart;
 pub mod jobs;
 #[cfg(feature = "private")]
 pub mod jobs_ee;
@@ -37,6 +38,8 @@ pub mod schedule;
 pub mod variable_expiration;
 pub use jobs::*;
 pub mod flow_status;
+#[cfg(test)]
+mod push_tag_sites_tests;
 pub mod tags;
 pub mod workspace_fairness;
 #[cfg(feature = "private")]

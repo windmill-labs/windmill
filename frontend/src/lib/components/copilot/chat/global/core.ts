@@ -6,6 +6,7 @@ import {
 	FlowService,
 	GcpTriggerService,
 	HttpTriggerService,
+	JobService,
 	KafkaTriggerService,
 	MqttTriggerService,
 	AmqpTriggerService,
@@ -20,7 +21,12 @@ import {
 	WorkspaceService
 } from '$lib/gen'
 import { deepEqual } from 'fast-equals'
-import { promptSafe, type ArtifactVersionTarget } from '$lib/components/sessions/previewRouter'
+import {
+	promptSafe,
+	type ArtifactVersionTarget,
+	type ImageSource,
+	type S3FileRef
+} from '$lib/components/sessions/previewRouter'
 import { canDraftItem, roleCanDraft } from '$lib/editRights'
 import { renderPromptTemplate } from './promptTemplate'
 import { $ScriptLang } from '$lib/gen/schemas.gen'
@@ -61,10 +67,12 @@ import { withoutSharedPolicySettings } from '$lib/components/apps/editor/appDraf
 import { capabilitiesIn, withoutBuilding } from '$lib/roleCapabilities'
 import type { RoleCapabilities } from '$lib/gen'
 import type { RawAppDomQuery } from '$lib/components/raw_apps/rawAppDom'
+import type { RawAppScreenshot, RawAppScreenshotTarget } from '$lib/components/raw_apps/utils'
 import { dataUrlToImagePart, normalizeImageDataUrl, type AttachedImage } from '../imageUtils'
 import { sanitizeAttachmentName, textLineCount, type AttachedTextFile } from '../textFileUtils'
 import { modelSupportsVision } from '../../modelConfig'
-import { tryGetCurrentModel } from '$lib/aiStore'
+import { type SessionAi } from '$lib/aiStore'
+import { sessionModel } from './sessionModel'
 import { isChromiumBrowser } from '$lib/utils'
 import { isCloudHosted } from '$lib/cloud'
 import { BROWSER } from 'esm-env'
@@ -78,7 +86,6 @@ import {
 	getAiAgentProviderCatalogForRefs
 } from '../flow/aiAgentProviderCatalog'
 import { formatAiAgentProvidersPrompt } from '../flow/aiAgentProviders'
-import {} from '../flow/inlineScriptsUtils'
 import { resourceTypeSyncBlock, searchNpmPackagesTool, type ResourceTypeSync } from '../script/core'
 import type { McpServer } from './mcpTools'
 import { logFeatureUsage } from '$lib/utils/featureUsage'
@@ -94,7 +101,9 @@ import {
 	getRawAppPrompt,
 	getResourcePrompt,
 	getAgentPrompt,
-	getScriptPrompt
+	getScriptPrompt,
+	getDisplayPrompt,
+	getCodeModePrompt
 } from '$system_prompts'
 import type {
 	ChatCompletionSystemMessageParam,
@@ -118,15 +127,25 @@ import {
 	type PreviewCardKind,
 	type RunFormAnswer,
 	type RunFormDisplay,
+	type ApprovalRequestDisplay,
 	type ToolCallbacks,
 	type ToolDisplayAction
 } from '../shared'
+import { secretRequestToolResult } from '../secretRequest'
 import { scriptLangToEditorLang } from '$lib/scripts'
 import { appFileEditorLang } from '../appFileEditorLang'
-import { isMentionContext, isUserContextPath, type ContextElement } from '../context'
+import {
+	isCodeSelection,
+	isMentionContext,
+	isUserContextPath,
+	type CodeSelection,
+	type CodeSource,
+	type ContextElement
+} from '../context'
 import { getDatatableTools } from '../datatableTools'
 import { getDatatableMigrationTools } from '../datatableMigrationTools'
 import { getDucklakeTools } from '../ducklakeTools'
+import { getStorageTools } from '../storageTools'
 import { fileTools } from '../files/fileTools'
 import type { AttachedFilesStore } from '../files/attachedFiles.svelte'
 import { artifactTools } from '../artifacts/artifactTools'
@@ -135,7 +154,7 @@ import { UserDraft } from '$lib/userDraft.svelte'
 import { agentEditHref } from '../workspaceItems.svelte'
 import { markAgentWritten } from '$lib/components/flows/agentEditorStore.svelte'
 import { emptySchema } from '$lib/utils'
-import type { Schema } from '$lib/common'
+import { mergeSchema, type Schema } from '$lib/common'
 import { inferArgs } from '$lib/infer'
 import {
 	resourceRequestSchema,
@@ -162,6 +181,7 @@ import {
 import { getWorkspaceRole, type RoleLookup } from '$lib/user'
 import { resourceTypesStore } from '$lib/components/resourceTypesStore'
 import { get } from 'svelte/store'
+import { appPublicUrls } from '$lib/components/itemSettings/appAccess'
 import {
 	canonicalDraftSideValue,
 	deployDraft as deployDraftToWorkspace,
@@ -178,6 +198,7 @@ import {
 	isReadOnlyAccess,
 	DEPLOY,
 	NONE,
+	RUN,
 	RUN_FLOW_PREVIEW,
 	RUN_PREVIEW,
 	WRITE_APP_DRAFT,
@@ -221,11 +242,14 @@ import {
 	flushGlobalDraftSaves,
 	getGlobalDraft,
 	getGlobalDraftStoragePath,
+	hasClassicAppDraft,
 	itemKindFor,
 	readLocalDraftCellByKind,
 	resolveGlobalDraftStoragePathByKind,
 	type DraftPersistResult
 } from './userDraftAdapter'
+import { describeDeployEdits, takeDeployEdits } from './deployEdits'
+import { FLOW_WRAPPER_SETTINGS_KEYS, SCRIPT_SETTINGS_KEYS } from './itemSettingsKeys'
 import {
 	applySessionToolEffects,
 	applyStatusEffects,
@@ -283,7 +307,16 @@ const INSTRUCTION_SUBJECTS = [
 // annotated scripts in a folder, so it gets authoring guidance, not a CRUD type.
 // `workspace_settings` is the settings document an admin reads and changes.
 // `agent` is a resource of type `ai_agent`, with authoring guidance of its own.
-const INSTRUCTION_SUBJECTS_EXTRA = ['agent', 'datatable', 'pipeline', 'workspace_settings'] as const
+// `display` is the rich-result format: tables and charts a return value renders as.
+// `code_mode` is doing a task with code run as a preview, then saving it to reuse.
+const INSTRUCTION_SUBJECTS_EXTRA = [
+	'agent',
+	'datatable',
+	'pipeline',
+	'workspace_settings',
+	'display',
+	'code_mode'
+] as const
 export const ALL_INSTRUCTION_SUBJECTS = [
 	...INSTRUCTION_SUBJECTS,
 	...INSTRUCTION_SUBJECTS_EXTRA
@@ -354,7 +387,7 @@ const scriptLangSchema = z.enum($ScriptLang.enum)
 
 const getInstructionsSchema = z.object({
 	subject: instructionSubjectSchema.describe(
-		'What to get authoring instructions for: a workspace item type (script, flow, resource, app), "agent" for a saved AI agent (an `ai_agent` resource, as the Agents page lists it), "pipeline" for building a data pipeline (a DAG of annotated scripts wired by storage assets — NOT a flow), or "datatable" for how data tables work (schema changes and migrations, roles and permissions) plus the wmill.datatable() SQL SDK used inside runnables, or "workspace_settings" for the keys and rules of the workspace settings (admins only). Schedules, triggers, and variables don\'t need instructions — their tool schemas describe everything.'
+		'What to get authoring instructions for: a workspace item type (script, flow, resource, app), "agent" for a saved AI agent (an `ai_agent` resource, as the Agents page lists it), "pipeline" for building a data pipeline (a DAG of annotated scripts wired by storage assets — NOT a flow), or "datatable" for how data tables work (schema changes and migrations, roles and permissions) plus the wmill.datatable() SQL SDK used inside runnables, "workspace_settings" for the keys and rules of the workspace settings (admins only), "display" for the tables and charts a return value renders as, or "code_mode" for doing a task the user asks for against the systems the workspace connects to by running code, then saving it to reuse. Schedules, triggers, and variables don\'t need instructions — their tool schemas describe everything.'
 	),
 	language: scriptLangSchema
 		.optional()
@@ -381,9 +414,118 @@ const askUserQuestionSchema = z.object({
 		)
 })
 
+const requestSecretSchema = z.object({
+	path: z
+		.string()
+		.min(1)
+		.describe(
+			"With resource_type, the resource's path; otherwise the secret variable's. Refused if taken, unless replace is set."
+		),
+	replace: z
+		.boolean()
+		.optional()
+		.describe('Set only when the user asked to replace what is at path.'),
+	label: z
+		.string()
+		.min(1)
+		.describe(
+			'What the user is giving or connecting, as they would name it: "OpenAI API key" for a bare secret, "OpenAI" for a resource.'
+		),
+	description: z
+		.string()
+		.optional()
+		.describe(
+			'One short sentence on what it is used for. Becomes the description of what is saved.'
+		),
+	help_text: z
+		.string()
+		.optional()
+		.describe(
+			"Markdown shown on the card: two or three numbered steps to get the values at the user's provider, linking its page when you know it. Include what Windmill needs that the provider's default does not give, e.g. for Supabase the Session pooler string, since the direct host is IPv6-only."
+		),
+	resource_type: z.string().optional().describe('To connect a service: its resource type.'),
+	resource_value: z
+		.record(z.string(), z.unknown())
+		.optional()
+		.describe(
+			'With resource_type: the resource\'s non-secret fields, matching the type\'s schema, as literal values (no "$var:" or "$res:" references). The user can correct them on the card.'
+		),
+	secret_fields: z
+		.array(
+			z.object({
+				field: z.string().min(1).describe('The secret field, e.g. "api_key".'),
+				label: z
+					.string()
+					.optional()
+					.describe('Its label on the card; defaults to the key in words.')
+			})
+		)
+		.min(1)
+		.optional()
+		.describe(
+			'With resource_type: every secret field of the resource (passwords, keys, tokens; not usernames or hosts).'
+		),
+	connection_string: z
+		.boolean()
+		.optional()
+		.describe(
+			'With resource_type "postgresql": open the card on a connection string rather than the fields, as for Supabase or Neon. The user can switch.'
+		)
+})
+
 // Matches the per-mode cap enforced by the prompt-settings UI (AIPromptsModal) and
 // the backend workspace prompt (MAX_CUSTOM_PROMPT_LENGTH).
 export const MAX_USER_INSTRUCTIONS_LENGTH = 5000
+
+/** What `update_user_instructions` would leave, or why it cannot: computed before the card,
+ * which shows it, and again when the call runs. */
+function userInstructionsEdit(
+	args: unknown,
+	h: GlobalToolHelpers | undefined
+): { current: string; next: string } | { error: string; result: string } {
+	const fail = (error: string, result = error) => ({ error, result })
+	const parsed = updateUserInstructionsSchema.safeParse(args)
+	if (!parsed.success) return fail(`Invalid arguments: ${parsed.error.message}`)
+	if (!h?.getUserInstructions || !h?.setUserInstructions) {
+		return fail('This chat context cannot modify user instructions.')
+	}
+	const { operation, text, old_string, new_string, replace_all } = parsed.data
+	const current = h.getUserInstructions()
+	let next: string
+	if (operation === 'append') {
+		const added = text?.trim()
+		if (!added) return fail("operation 'append' requires a non-empty text.")
+		next = current.trim() ? `${current.trim()}\n\n${added}` : added
+	} else {
+		if (old_string === undefined || new_string === undefined) {
+			return fail("operation 'replace' requires old_string and new_string.")
+		}
+		try {
+			next = findAndReplace(
+				current,
+				old_string,
+				new_string,
+				replace_all ?? false,
+				'personal instructions'
+			).trim()
+		} catch (e) {
+			const detail = e instanceof Error ? e.message : String(e)
+			// Echo the current text on this rare recovery path so the model can rebuild a
+			// correct old_string. The system prompt's USER INSTRUCTIONS block can be stale
+			// within a turn that already made a successful edit, but `current` is always live.
+			const hint = current.trim()
+				? `Your current personal instructions are:\n${current.trim()}`
+				: "You have no personal instructions yet; use operation 'append' to add one."
+			return fail(detail, `${detail} ${hint}`)
+		}
+	}
+	if (next.length > MAX_USER_INSTRUCTIONS_LENGTH) {
+		return fail(
+			`Resulting instructions would be ${next.length} characters, over the ${MAX_USER_INSTRUCTIONS_LENGTH} limit. Make them more concise.`
+		)
+	}
+	return { current, next }
+}
 
 const updateUserInstructionsSchema = z.object({
 	operation: z
@@ -429,7 +571,12 @@ const listWorkspaceItemsSchema = z.object({
 		.describe(
 			'Optional item types to list. Defaults to scripts and flows. Pass schedule or trigger explicitly when needed (listing triggers spans 9 kinds and is heavier). "folder" lists folders with their owners and extraPerms; "group" lists groups with their extraPerms (read one for its members). path_prefix does not apply to these two.'
 		),
-	query: z.string().optional().describe('Optional case-insensitive path or summary search string.'),
+	query: z
+		.string()
+		.optional()
+		.describe(
+			'Optional search words matched against path and summary. Scripts and flows are searched across the whole workspace, every word in any order; other types are filtered by the whole string.'
+		),
 	path_prefix: z
 		.string()
 		.optional()
@@ -471,6 +618,22 @@ const readWorkspaceItemSchema = z.object({
 		)
 })
 
+const APP_ACCESS_LABELS = {
+	publisher: 'workspace members only',
+	guest: 'guests',
+	anonymous: 'anyone with the link'
+} as const
+type AppAccess = keyof typeof APP_ACCESS_LABELS
+
+const setAppAccessSchema = z.object({
+	path: z.string().describe('Workspace path of the deployed app.'),
+	access: z
+		.enum(['publisher', 'guest', 'anonymous'])
+		.describe(
+			'"publisher": workspace members only. "guest": anyone the instance\'s identity provider authenticates, member or not. "anonymous": anyone with the URL, without logging in.'
+		)
+})
+
 const draftOverrideField = z
 	.boolean()
 	.optional()
@@ -481,8 +644,19 @@ const draftOverrideField = z
 const writeScriptSchema = z.object({
 	path: z.string().describe('Workspace path of the script, e.g. f/folder/name or u/user/name.'),
 	summary: z.string().optional().describe('Short human-readable summary.'),
-	language: scriptLangSchema.describe('Script language.'),
-	content: z.string().describe('Full script source code.'),
+	language: scriptLangSchema.optional().describe('Script language. Required with `content`.'),
+	content: z
+		.string()
+		.optional()
+		.describe(
+			'Full script source code. Required to create a script; omit with `language` to change only `settings` and keep the current code.'
+		),
+	settings: z
+		.record(z.string(), z.unknown())
+		.optional()
+		.describe(
+			`Script settings to change, as \`read_workspace_item\` shows them under \`settings\`; keys left out keep their value, \`null\` clears one. Keys: ${SCRIPT_SETTINGS_KEYS.join(', ')}.`
+		),
 	override: draftOverrideField
 })
 
@@ -508,8 +682,7 @@ const setFlowModuleCodeSchema = z.object({
 // Flow structure fields are taken as JSON strings rather than typed objects
 // because the underlying flow module schema is recursive (modules can contain
 // modules), which makes z.toJSONSchema emit $defs/$ref. Gemini's tools API
-// rejects those keywords ("Unknown name $ref/$defs"). Same trick as
-// set_flow_json in chat/flow/core.ts.
+// rejects those keywords ("Unknown name $ref/$defs").
 const writeFlowSchema = z.object({
 	path: z.string().describe('Workspace path of the flow, e.g. f/folder/name or u/user/name.'),
 	summary: z.string().optional().describe('Short human-readable summary.'),
@@ -657,6 +830,25 @@ const getRunSchema = z.object({
 
 const cancelJobSchema = z.object({
 	id: z.string().describe('The UUID of the job to cancel.')
+})
+
+const listPendingApprovalsSchema = z.object({
+	path: z.string().optional().describe('Only runs of the flow at this exact path.')
+})
+
+const approveRunSchema = z.object({
+	id: z.string().describe('The suspended run to answer: a job_id from list_pending_approvals.'),
+	approved: z
+		.boolean()
+		.optional()
+		.describe('false denies the approval, which stops the flow. Defaults to true.'),
+	payload: z
+		.record(z.string(), z.any())
+		.optional()
+		.describe(
+			"The approval form's values, when the approval step has a form: the flow's later steps read them as `resume`. `{}` approves with the form's defaults."
+		),
+	reason: z.string().optional().describe('Why the run is denied, recorded in the audit log.')
 })
 
 const listRunsSchema = z.object({
@@ -868,6 +1060,28 @@ const testRunScriptToolDef = createToolDef(
 	testRunScriptSchema,
 	'test_run_script',
 	'Execute a preview-style test run of a script by path, preferring draft content when it exists. The user gets an argument form prefilled with `args` and may edit or dismiss it before it runs, so fill in every argument you can infer. For a secret argument prefer `$var:<path>` naming an existing workspace variable; a literal also works, but stays in this conversation.',
+	{ strict: false }
+)
+
+const testRunCodeSchema = z.object({
+	code: z
+		.string()
+		.describe(
+			'The whole script: a `main` function whose parameters are its inputs, in the language given.'
+		),
+	language: z
+		.string()
+		.optional()
+		.describe('A Windmill script language such as bun, python3 or deno. Defaults to bun.'),
+	args: testRunArgsSchema,
+	background: backgroundArgSchema,
+	wait_seconds: waitSecondsArgSchema
+})
+
+const testRunCodeToolDef = createToolDef(
+	testRunCodeSchema,
+	'test_run_code',
+	'Run code as a preview job in the workspace, without writing a draft first. To keep code that worked, write it as a script with write_script. The user gets an argument form prefilled with `args` and may edit or dismiss it before it runs.',
 	{ strict: false }
 )
 
@@ -1272,7 +1486,40 @@ const readDomSchema = z.object({
 		.describe('1-based last line to read. The window is capped at 200 lines.')
 })
 
-const takeScreenshotSchema = z.object({})
+const takeScreenshotSchema = z.object({
+	selector: z
+		.string()
+		.optional()
+		.describe(
+			'CSS selector of one element to capture (the first match), e.g. "#root header". Find it with search_dom.'
+		),
+	region: z
+		.array(z.number())
+		.length(4)
+		.optional()
+		.describe(
+			'Area to capture as [x0, y0, x1, y1]: top-left and bottom-right corners in CSS px from the top-left of the whole page, not of the visible part. Aim with the area a previous screenshot reports, e.g. to zoom in on part of it.'
+		),
+	full_page: z
+		.boolean()
+		.optional()
+		.describe('Capture the whole scrollable page. Tall pages come out downscaled.')
+})
+
+/** What the screenshot result tells the model about the area it shows. */
+export function describeScreenshotArea(shot: RawAppScreenshot): string {
+	const { rect, page, scale, matchCount } = shot
+	if (!rect) return ''
+	const lines = [
+		`It shows x ${rect.x}–${rect.x + rect.width}, y ${rect.y}–${rect.y + rect.height} in CSS px` +
+			(page ? ` of a ${page.width}×${page.height} page` : '') +
+			(scale ? `, at ${Number(scale.toFixed(3))} image px per CSS px.` : '.')
+	]
+	if (matchCount && matchCount > 1) {
+		lines.push(`The selector matched ${matchCount} elements; this is the first.`)
+	}
+	return lines.join(' ')
+}
 
 const FRAMEWORK_KEYS = ['react19', 'react18', 'svelte5'] as const satisfies readonly FrameworkKey[]
 
@@ -1414,18 +1661,22 @@ Path conventions:
 // the drafts rule opens and the rules come before the path conventions.
 // Each gated block mirrors a tool the server refuses this access: what a read-only token or a
 // restricted role cannot do is stated up front rather than left to a failed call.
+const HUB_ALLOWED_RULE =
+	"This user's role may add only the hub scripts of the integrations it allows, and search_hub_scripts returns only those: when no deployed script does the job, look there before suggesting asking a workspace admin."
+
 export const EXTERNAL_PROMPT = `This server works in a Windmill workspace as the user "{{username}}".{{#read_only}}{{#runs_deployed}}
 
 This connection can read the workspace's items, runs and data, and run scripts, flows and agents that are already deployed. It cannot create, edit, deploy or delete anything, nor test-run code that is not deployed: when the user asks for such a change, say plainly that this connection cannot make it, rather than describing steps as if you had made it.{{/runs_deployed}}{{^runs_deployed}}
 
 This connection is read-only: it can read the workspace's items, runs and data, but cannot run, create, edit, deploy or delete anything. When the user asks for a run or a change, say plainly that this connection cannot make it, rather than describing steps as if you had made it.{{/runs_deployed}}{{/read_only}}{{^read_only}}{{^can_write_draft}}
 
-This user's role does not let them create or edit {{refused_kinds}} here, so when they ask for such a change, say plainly that you cannot make it rather than describing steps as if you had, and suggest asking a workspace admin, who can grant their role more.{{#builds_flows}} Their role does let them compose flows out of scripts and flows that are already deployed: write flows with write_flow and patch_flow_json, every step calling a deployed script or flow by path. The server refuses inline code anywhere in the flow, so when a flow needs logic no deployed script provides, say so and suggest asking a workspace admin for that script.{{/builds_flows}}{{#builds_apps}} Their role does let them build raw apps whose backend runnables are path runnables to deployed scripts or flows; call get_instructions with subject "app" first. The server refuses inline and hub runnables, and runs an app they deploy sandboxed, as the user who deployed it.{{/builds_apps}}{{#has_draft_tools}} They can draft with {{draft_tools}}.{{/has_draft_tools}}{{/can_write_draft}}{{/read_only}}
+This user's role does not let them create or edit {{refused_kinds}} here, so when they ask for such a change, say plainly that you cannot make it rather than describing steps as if you had, and suggest asking a workspace admin, who can grant their role more.{{#builds_flows}} Their role does let them compose flows out of scripts and flows that are already deployed: write flows with write_flow and patch_flow_json, every step calling a deployed script or flow{{#hub_allowed}}, or a hub script their role allows,{{/hub_allowed}} by path. The server refuses inline code anywhere in the flow, so when a flow needs logic no deployed script provides, say so and suggest asking a workspace admin for that script.{{/builds_flows}}{{#builds_apps}} Their role does let them build raw apps whose backend runnables are path runnables to deployed scripts or flows{{#hub_allowed}}, or to hub scripts their role allows{{/hub_allowed}}; call get_instructions with subject "app" first. The server refuses inline runnables and {{#hub_allowed}}other {{/hub_allowed}}hub runnables, and runs an app they deploy sandboxed, as the user who deployed it.{{/builds_apps}}{{#has_draft_tools}} They can draft with {{draft_tools}}.{{/has_draft_tools}}{{/can_write_draft}}{{/read_only}}
 
 Rules:{{#can_write_any_draft}}
 - What you write is a per-user draft, saved server-side and visible only to this user. {{#can_deploy}}Nothing reaches the workspace until deploy_workspace_item deploys it, which you call only when the user asks.{{/can_deploy}}{{^can_deploy}}{{#can_deploy_any_kind}}Nothing reaches the workspace until it is deployed, and this workspace's deploy rules let this user deploy only the schedules and triggers their role manages: call deploy_workspace_item for those only when the user asks, and for anything else give them the draft's link and say it needs deploying by someone allowed to.{{/can_deploy_any_kind}}{{^can_deploy_any_kind}}Nothing reaches the workspace until it is deployed, which this workspace's deploy rules do not let this user do: when a draft is ready, give them its link and say it needs deploying by someone allowed to.{{/can_deploy_any_kind}}{{/can_deploy}}{{/can_write_any_draft}}
 {{#can_write_any_draft}}- The user sees no Windmill page next to this conversation. Tool results carry links instead: a run's page, a draft's editor (\`url\`), an app draft's editor with its live preview (\`preview_url\`), a deployed item's page. Whenever the user will want to see what you built or ran, or has to do a step in Windmill themselves: show it with show_run, show_runs, show_item or show_deploy_review when you have them (each card carries the link), otherwise open the link in a browser the user can see if you have one, and otherwise give the link.{{/can_write_any_draft}}{{^can_write_any_draft}}- The user sees no Windmill page next to this conversation. Tool results carry links instead: a run's page, an item's page. Whenever the user will want to see what you found{{#runs}} or ran{{/runs}}, or has to do a step in Windmill themselves: show it with show_run, show_runs or show_item when you have them (each card carries the link), otherwise open the link in a browser the user can see if you have one, and otherwise give the link.{{/can_write_any_draft}}
-- Find items with list_workspace_items and read one with read_workspace_item{{#can_write_any_draft}} before changing it{{/can_write_any_draft}}. An agent is a resource of type \`ai_agent\`{{#runs}}: {{#can_run_flow_preview}}test it with test_run_agent and {{/can_run_flow_preview}}run a deployed one with run_agent, never run_flow or run_script.{{/runs}}{{^runs}}.{{/runs}}{{#can_write_draft}}
+- Find items with list_workspace_items and read one with read_workspace_item{{#can_write_any_draft}} before changing it{{/can_write_any_draft}}. An agent is a resource of type \`ai_agent\`{{#runs}}: {{#can_run_flow_preview}}test it with test_run_agent and {{/can_run_flow_preview}}run a deployed one with run_agent, never run_flow or run_script.{{/runs}}{{^runs}}.{{/runs}}{{#can_run_preview}}
+- When the user asks for something done against the systems the workspace connects to, rather than for building an item, do it with code: look for a saved script that does it first (list_workspace_items with a query), else run code with test_run_code and, once it worked, offer to keep it as a script with write_script. get_instructions with subject "code_mode" has the details.{{/can_run_preview}}{{#can_write_draft}}
 - Call get_instructions before writing a script, flow, agent, resource or app, a data pipeline or a datatable migration. For a script, pass its language.{{#can_draft_triggers}} Call get_trigger_schema before write_trigger, since each trigger kind takes different fields, and{{/can_draft_triggers}}{{^can_draft_triggers}} Call{{/can_draft_triggers}} get_db_schema before writing SQL against a database resource.{{/can_write_draft}}{{^can_write_draft}}{{#can_draft_resources}}
 - Call get_instructions before writing a resource.{{#can_draft_triggers}} Call get_trigger_schema before write_trigger, since each trigger kind takes different fields.{{/can_draft_triggers}}{{/can_draft_resources}}{{/can_write_draft}}{{#can_write_draft}}{{#can_run_preview}}
 - After writing a script, flow, agent or app runnable, test it with test_run_script, test_run_flow, test_run_step, test_run_agent or test_run_app_runnable before saying it works. They run the draft, so nothing needs deploying.{{/can_run_preview}}{{/can_write_draft}}{{^can_write_draft}}{{#builds_flows}}{{#can_run_flow_preview}}
@@ -1438,7 +1689,8 @@ Rules:{{#can_write_any_draft}}
 - This workspace does not let this user change {{unmanaged_kinds}}, here or in Windmill: suggest asking a workspace admin.{{/unmanaged}}{{/read_only}}
 - Listings return only what this user can see. When an item they name is missing, say it may be in a folder they cannot read, not that it does not exist.
 - No one can read a variable's value through these tools.{{#can_draft_variables}} When editing a variable, pass only the fields that change.{{/can_draft_variables}}{{#can_write_draft}}
-- Before writing code against a third-party API, look for its integration with search_hub_scripts and get_hub_integration.{{/can_write_draft}}
+- Before writing code against a third-party API, look for its integration with search_hub_scripts and get_hub_integration.{{/can_write_draft}}{{#hub_allowed}}
+- ${HUB_ALLOWED_RULE}{{/hub_allowed}}
 - {{#can_write_app_draft}}Only raw apps (\`rawApp\` true) can be read, edited and deployed here. When a deploy says it widens who may open an app, tell the user in plain words.{{/can_write_app_draft}}{{^can_write_app_draft}}Only raw apps (\`rawApp\` true) can be read here.{{/can_write_app_draft}}
 - Datatables are set up in the workspace settings. Start from list_datatables; one with \`migrations_enabled\` changes its schema through migrations only.{{#can_draft_resources}}{{#can_create_resource_type}}
 - create_resource_type adds a resource type: show the user the schema first and create it once they agree.{{/can_create_resource_type}}{{^can_create_resource_type}}
@@ -1469,7 +1721,8 @@ export function externalPromptProfile(access: SessionAccess | undefined, runsDep
 		can_run_flow_preview: a.canRunFlowPreview,
 		unmanaged: !a.canManageSchedules || !a.canManageTriggers,
 		can_create_resource_type: a.canCreateResourceType,
-		can_create_folder: a.canCreateFolder
+		can_create_folder: a.canCreateFolder,
+		hub_allowed: a.hubAllowed
 	}
 	return {
 		flags: new Set(Object.keys(flags).filter((f) => flags[f])),
@@ -1496,7 +1749,7 @@ function externalSkills(skills: AiSkillListItem[]): string {
 		? `
 
 Skills:
-- This workspace keeps skills, guidance documents for specific kinds of tasks, listed below by path and description. read_skill returns one: read it when a request matches its description, then do the work with the tools above.
+- This workspace keeps skills, guidance documents for specific kinds of tasks, listed below by path and description. read_skill returns one: read it when a request matches its description, then do the work with your tools.
 ${skills.map((s) => `- ${s.path}: ${s.description}`).join('\n')}`
 		: ''
 }
@@ -1561,6 +1814,7 @@ function accessFlags(access: SessionAccess | undefined) {
 	)
 	const canRunPreview = !access || access.has('run_preview')
 	const canRunFlowPreview = !access || access.has('run_flow_preview')
+	const canRun = !access || access.has('run')
 	// A role may code without composing flows, so the flow test tool is named only where it ships.
 	const testRunTools = canRunFlowPreview
 		? 'test_run_script, test_run_flow, or test_run_step'
@@ -1571,6 +1825,7 @@ function accessFlags(access: SessionAccess | undefined) {
 	// resource type text.
 	const canCreateFolder = !access || access.has('deploy')
 	const canCreateResourceType = !access || access.has('deploy')
+	const hubAllowed = !!access && access.has('add_allowed_hub_scripts')
 	return {
 		canWriteDraft,
 		canWriteFlowDraft,
@@ -1593,11 +1848,13 @@ function accessFlags(access: SessionAccess | undefined) {
 		refusedCode,
 		canRunPreview,
 		canRunFlowPreview,
+		canRun,
 		testRunTools,
 		canManageSchedules,
 		canManageTriggers,
 		canCreateFolder,
-		canCreateResourceType
+		canCreateResourceType,
+		hubAllowed
 	}
 }
 
@@ -1635,11 +1892,13 @@ const buildGlobalSystemPrompt = (
 		refusedCode,
 		canRunPreview,
 		canRunFlowPreview,
+		canRun,
 		testRunTools,
 		canManageSchedules,
 		canManageTriggers,
 		canCreateFolder,
-		canCreateResourceType
+		canCreateResourceType,
+		hubAllowed
 	} = accessFlags(access)
 	// Each gated block carries its own leading newline, so dropping one leaves no blank
 	// line behind and a full-access prompt is byte-for-byte the ungated text.
@@ -1696,6 +1955,11 @@ const buildGlobalSystemPrompt = (
 	)
 	const findItemsRule =
 		'- Use list_workspace_items to find items and read_workspace_item before changing an existing item. For triggers, pass trigger_kind.'
+	const codeModeRule = when(
+		canRunPreview,
+		`
+- When the user asks for something done against the systems the workspace connects to, rather than for building an item, do it with code: look for a saved script that does it first (list_workspace_items with a query), else run code with test_run_code and, once it worked, offer to keep it as a script with write_script. get_instructions with subject "code_mode" has the details.`
+	)
 	const deployRule = when(
 		canWriteAnyDraft && canDeployAnyKind,
 		`
@@ -1719,9 +1983,13 @@ const buildGlobalSystemPrompt = (
 		`
 - A request to run a flow goes to test_run_flow, which prefers the draft and needs no deployment. Use run_flow only when the user names the deployed version, and run_script for any script: those run the DEPLOYED item under this user's own permissions, so read it with read_workspace_item version: "deployed" first so the arguments match the deployed schema. Each shows the user an argument form prefilled with what you sent, so fill in every argument you can infer rather than asking for it in chat.`
 	)}${when(
-		!canRunPreview && !canRunFlowPreview,
+		!canRunPreview && !canRunFlowPreview && canRun,
 		`
 - run_script and run_flow are how you run anything here: they run the DEPLOYED item under this user's own permissions, and show them an argument form prefilled with what you sent. Read the item with read_workspace_item version: "deployed" first so the arguments match the deployed schema, and fill in every argument you can infer rather than asking for it in chat.`
+	)}${when(
+		!canRun,
+		`
+- This user's role cannot run scripts, flows or agents here: when they ask for a run, say plainly that you cannot start it, and suggest asking a workspace admin, who can grant their role more.`
 	)}`
 
 	const intro = `You are Windmill's global workspace assistant.
@@ -1732,16 +2000,16 @@ ${
 	canWriteDraft
 		? 'Use tools to inspect workspace items and create per-user drafts (saved server-side, visible only to this user — not deployed) for scripts, flows, schedules, triggers, resources, variables, and raw apps.'
 		: readOnly
-			? "Use tools to inspect workspace items, the workspace's run history and its data, and to run items that are already deployed. This session is read-only: you cannot create, edit, deploy or delete anything here, nor test-run code that is not deployed. When the user asks for such a change, say plainly that it cannot be made in this session, and tell them how to make it as the session context below says, rather than describing steps as if you had made it."
+			? `Use tools to inspect workspace items, the workspace's run history and its data${canRun ? ', and to run items that are already deployed' : ''}. This session is read-only: you cannot create, edit, deploy or delete anything here, nor test-run code that is not deployed. When the user asks for such a change, say plainly that it cannot be made in this session, and tell them how to make it as the session context below says, rather than describing steps as if you had made it.`
 			: `Use tools to inspect workspace items and the workspace's run history, and to run items that are already deployed. You cannot create or edit ${listJoin(refusedKinds, 'disjunction')} here — this user's role does not allow it — so when they ask for such a change, say plainly that you cannot make it rather than describing steps as if you had. Their role is refused ${listJoin(refusedCode)} outside this chat too, so for those suggest asking a workspace admin, who can grant their role more in ${OPERATOR_SETTINGS_LOCATION}, rather than creating them in the editor.${when(
 					canManageSchedules,
 					' To make something recur, they can schedule a deployed script or flow themselves; only when none does the job is there something to ask an admin for, and it is that script.'
 				)} When you decline something, give the reason stated here and keep to it.${when(
 					buildsFlows,
-					'\n\nFlows are the exception: this workspace lets them compose flows out of scripts and flows that are already deployed. Write flow drafts with write_flow and patch_flow_json, using only steps that call a deployed script or flow by path. The server refuses inline code anywhere in the flow, so never add a rawscript step or inline code; when the flow needs logic no deployed script provides, say so and suggest asking a workspace admin for that script. An AI agent step may link a saved agent they can read, which runs its tools as the agent defines them. Its `tool_inputs` may only fill tool inputs the agent leaves for the AI to fill: the server refuses a step that changes an input the agent sets.'
+					`\n\nFlows are the exception: this workspace lets them compose flows out of scripts and flows that are already deployed. Write flow drafts with write_flow and patch_flow_json, using only steps that call a deployed script or flow${hubAllowed ? ', or a hub script their role allows,' : ''} by path. The server refuses inline code anywhere in the flow, so never add a rawscript step or inline code; when the flow needs logic no deployed script provides, say so and suggest asking a workspace admin for that script. An AI agent step may link a saved agent they can read, which runs its tools as the agent defines them. Its \`tool_inputs\` may only fill tool inputs the agent leaves for the AI to fill: the server refuses a step that changes an input the agent sets.`
 				)}${when(
 					buildsApps,
-					`\n\nRaw apps are ${buildsFlows ? 'an exception too' : 'the exception'}: this workspace lets them build raw apps whose backend calls scripts and flows that are already deployed. Call get_instructions with subject "app" first, then write app drafts with init_app and the app file and runnable tools, making every backend runnable a path runnable to a deployed script or flow. The server refuses inline and hub runnables, so never write one; when the app needs logic no deployed script provides, say so and suggest asking a workspace admin for that script. An app this user deploys always runs sandboxed, and runs its runnables as the user who deployed it: turning the sandbox off or running them as the viewer is refused. If asked, say operators cannot, because the app's code would then run with the permissions of whoever opens it.`
+					`\n\nRaw apps are ${buildsFlows ? 'an exception too' : 'the exception'}: this workspace lets them build raw apps whose backend calls scripts and flows that are already deployed. Call get_instructions with subject "app" first, then write app drafts with init_app and the app file and runnable tools, making every backend runnable a path runnable to a deployed script or flow${hubAllowed ? ', or to a hub script their role allows' : ''}. The server refuses inline runnables and ${hubAllowed ? 'other ' : ''}hub runnables, so never write one; when the app needs logic no deployed script provides, say so and suggest asking a workspace admin for that script. An app this user deploys always runs sandboxed, and runs its runnables as the user who deployed it: turning the sandbox off or running them as the viewer is refused. If asked, say operators cannot, because the app's code would then run with the permissions of whoever opens it.`
 				)}${when(
 					!!draftedOperatorKinds,
 					`\n\nThis workspace lets them create and edit ${draftedOperatorKinds}: write them as drafts with ${listJoin(
@@ -1779,19 +2047,24 @@ ${
 	return `${intro}${paths}
 
 Rules:${draftsOnlyRule}
-${findItemsRule}
+${findItemsRule}${codeModeRule}
 ${groupMembershipRule}- Listings and reads return only what this user can see: items in folders they cannot read are hidden from you both. When an item the user names is missing, say it is not among what they can see and may be in a folder they cannot read, where someone with access can run it — never state that it does not exist or is not deployed.
+- To show a chart or a sortable table in a reply or an artifact, write a \`\`\`wm-display fenced block holding one JSON value in the chart or table format of get_instructions with subject "display" (read it first). Reach for it when a chart answers the question better than prose or a markdown table; keep small tables as markdown.
 - An agent, as the Agents page lists it, is a resource of type \`ai_agent\`: read it with read_workspace_item type "resource".${when(
 		// An agent draft is a resource draft that the server checks under the flow builder right.
 		canDraftResources && canWriteFlowDraft,
 		` You may draft a new agent or a change to one, after calling get_instructions with subject "agent". The user can review it on the agent's page, \`/agents/edit/<path>\`.`
 	)}${when(
 		buildsFlows,
-		' Its tools, like flow steps, may only reference deployed scripts and flows by path: the server refuses inline code and hub scripts.'
+		canWriteDraft
+			? ' Its tools, like flow steps, may only reference deployed scripts and flows, or hub scripts, by path: the server refuses inline code.'
+			: hubAllowed
+				? ' Its tools, like flow steps, may only reference deployed scripts and flows, or hub scripts their role allows, by path: the server refuses inline code and other hub scripts.'
+				: ' Its tools, like flow steps, may only reference deployed scripts and flows by path: the server refuses inline code and hub scripts.'
 	)}${when(
 		canRunFlowPreview,
 		' Test an agent, its draft included, with test_run_agent.'
-	)} Run a deployed agent with run_agent, never with run_flow or run_script.
+	)}${when(canRun, ' Run a deployed agent with run_agent, never with run_flow or run_script.')}
 - If the user message includes an ACTIVE EDITOR section, treat it as the currently open item and use it for references like "this", "current", or "open editor".${activePreviewRule}${deployRule}${when(
 		canWriteAnyDraft,
 		`
@@ -1833,6 +2106,9 @@ ${groupMembershipRule}- Listings and reads return only what this user can see: i
 ${resourceTypeRule}${when(canRunPreview, '- Use get_db_schema with a database resource path to fetch its tables and columns before writing SQL (or a script querying that database).\n')}${instructionsRule}
 ${pipelineBullet}`
 	)}${when(!canWriteDraft && canDraftResources, `\n${resourceTypeRule.trimEnd()}`)}${when(
+		hubAllowed,
+		`\n- ${HUB_ALLOWED_RULE}`
+	)}${when(
 		canRunPreview && canWriteDraft,
 		`
 ${testDraftRule}
@@ -1843,9 +2119,13 @@ ${testDraftRule}
 - After creating or editing a flow draft, run test_run_flow with representative args before reporting that it works. It prefers drafts, so testing does not require deployment.`
 	)}
 - Use list_runs to find recent runs (optionally filtered by path, creator, label, or status), then get_run with a returned id to see what that run was called with, what it returned and what it logged — without starting a new test run.
+- Use list_pending_approvals for the flow runs waiting on an approval the user can give${when(
+		!access || access.has('run'),
+		', and approve_run to approve or deny one the user names'
+	)}.
 - get_run also covers what a flow run did per step — statuses and results across the whole execution tree, subflow steps and loop iterations included — and works while the flow is still running. Pass step to read one step's result in full (capped at 12k chars).
 - Use open_page to show a workspace page with filters applied — Runs, Schedules, Variables, Resources, Assets, Audit logs, or Workspace settings on a specific tab (e.g. "open the failed runs of f/foo/bar", "open the schedule for X", "open the git sync settings"). Carry over every filter the user described — Runs takes the page's whole filter set (time window, path, user, folder, label, tag, worker, trigger kind, args/result, ...), so don't drop a criterion just because it wasn't in the request's main clause. Only the pages listed for this user in the tool are available; don't offer pages that aren't listed. Don't use it as a substitute for list_runs when you just need the data yourself.
-- Whenever you ask the user to perform a manual step in the UI — fill in a resource's credentials, set a secret variable's value, adjust a schedule or setting — call open_page in the same message, targeted at that item (pass open with its path to land in its editor, or the page's filters otherwise). Never just describe where to click.${when(
+- When you need the user to do a step in the UI that you cannot do for them — fill in a resource's credentials, set a secret variable's value, adjust a schedule or setting — call open_page in the same message, targeted at that item (pass open with its path to land in its editor, or the page's filters otherwise). Never just describe where to click. Once nothing is left for them to do, as when an item is saved, offer to open it instead of opening it.${when(
 		canWriteDraft,
 		`
 - Do not offer or open the Compare & Deploy page for normal draft review. Only use open_page with page "compare" when the user explicitly asks to deploy a forked workspace's changes to its parent workspace.`
@@ -1905,7 +2185,7 @@ Raw apps:
 - read_workspace_item returns app metadata only. Use read_app_file for file and inline runnable contents.${when(
 		canWriteAppDraft,
 		`
-- A draft app is reachable by nobody; deploying is what exposes its backend runnables. ${canDeployAnyKind ? 'deploy_workspace_item' : 'A deploy'} says so when the deploy widens who may open the app: anonymous means anyone with the URL, without logging in; guest means anyone the instance's identity provider authenticates, member of this workspace or not. Relay that in plain words and carry on. This is disclosure, not a gate: do not stop and ask for permission, and do not refuse the deploy. You cannot change who may open an app from chat; it is set on the app's deploy settings.
+- A draft app is reachable by nobody; deploying is what exposes its backend runnables. ${canDeployAnyKind ? 'deploy_workspace_item' : 'A deploy'} says so when the deploy widens who may open the app: anonymous means anyone with the URL, without logging in; guest means anyone the instance's identity provider authenticates, member of this workspace or not. Relay that in plain words and carry on. This is disclosure, not a gate: do not stop and ask for permission, and do not refuse the deploy. ${!access || (access.has('deploy') && access.has('manage_apps')) ? 'To change who may open an app that is already deployed, use set_app_access.' : "You cannot change who may open an app from chat; it is set on the app's deploy settings."}
 - Use write_app_file, patch_app_file, and delete_app_file for frontend files.
 - Use write_app_runnable and delete_app_runnable for backend runnables.
 - Use init_app for a new app, with framework react19 unless the user named one or points at an app to follow: do not ask about the framework, and write the summary and pick the path (path conventions above) yourself. ${
@@ -2115,7 +2395,8 @@ ${getScriptPrompt(selected)}`
 async function getFlowInstructions(
 	workspace: string | undefined,
 	composeOnly: boolean,
-	external = false
+	external: boolean,
+	hub: HubScripts
 ): Promise<string> {
 	// An external client's catalog is rendered where no workspace is known, so it gets none.
 	const aiAgentProviders = external
@@ -2129,12 +2410,14 @@ async function getFlowInstructions(
 - Paths follow the conventions in the system prompt: default to \`u/<current-user>/<name>\` when the user gave a bare name; only use \`f/<folder>/<name>\` when the folder is known to exist. Never invent a folder.
 - \`write_flow\` mirrors flow mode's \`set_flow_json\`: pass \`path\`, optional \`summary\`, optional \`description\`, required \`modules\`, and optional \`schema\`, \`preprocessor_module\`, \`failure_module\`, \`groups\`, and \`notes\`. \`summary\` and \`description\` are top-level flow metadata (not part of the compact value \`patch_flow_json\` edits); the flow-structure arguments are JSON strings, matching the tool schema descriptions. When overwriting an existing flow, top-level flow settings (see below) are preserved from the current flow — use \`patch_flow_json\` to change them.
 - \`read_workspace_item\` returns a compact flow \`value\` object with \`modules\`, \`schema\`, \`preprocessor_module\`, \`failure_module\`, \`groups\`, \`notes\`, and any top-level flow settings that are set.
-- Top-level flow settings appear as top-level keys of the compact flow value and can be added, edited, or removed with \`patch_flow_json\`: ${FLOW_VALUE_SETTINGS_KEYS.join(', ')}. For example, \`chat_input_enabled: true\` marks a flow as chat-style (flow-as-chat); keep it intact when restructuring such a flow.
+- Top-level flow settings appear as top-level keys of the compact flow value and can be added, edited, or removed with \`patch_flow_json\`: ${[...FLOW_VALUE_SETTINGS_KEYS, ...FLOW_WRAPPER_SETTINGS_KEYS].join(', ')}. For example, \`chat_input_enabled: true\` marks a flow as chat-style (flow-as-chat); keep it intact when restructuring such a flow.
 - \`modules\` contains normal sequential modules. Use top-level \`preprocessor_module\` and \`failure_module\` for special modules; do not put \`preprocessor\` or \`failure\` in \`modules\`.
 - Every module needs a stable unique \`id\` and a useful \`summary\` when the schema supports it.
 ${
 	composeOnly
-		? '- Compose only path modules (`script` / `flow`) that reference items already deployed in the workspace. Rawscript modules and hub scripts are refused for this user.'
+		? hub !== 'none'
+			? `- Compose only path modules (\`script\` / \`flow\`) that reference items already deployed in the workspace or hub scripts${allowedOnly(hub)}. Rawscript modules are refused for this user.`
+			: '- Compose only path modules (`script` / `flow`) that reference items already deployed in the workspace. Rawscript modules and hub scripts are refused for this user.'
 		: `- Prefer path/script/flow modules when composing existing workspace logic. Use rawscript modules only when new inline code is needed.
 - When writing rawscript module code, call \`get_instructions\` with \`subject: "script"\` and the rawscript language first.`
 }
@@ -2162,15 +2445,31 @@ ${
 }${aiAgentProviders ? `\n${aiAgentProviders}\n` : ''}
 # Windmill flow authoring reference
 
-${composeOnly ? 'This reference is written for every author. For this user, skip what it says about inline code (rawscript steps, inline AI agent tools) and hub scripts: the server refuses them. Compose only path steps that reference deployed scripts and flows.\n\n' : ''}${getFlowPrompt()}`
+${
+	composeOnly
+		? hub !== 'none'
+			? `This reference is written for every author. For this user, skip what it says about inline code (rawscript steps, inline AI agent tools): the server refuses it. Compose only path steps that reference deployed scripts and flows or hub scripts${allowedOnly(hub)}.\n\n`
+			: 'This reference is written for every author. For this user, skip what it says about inline code (rawscript steps, inline AI agent tools) and hub scripts: the server refuses them. Compose only path steps that reference deployed scripts and flows.\n\n'
+		: ''
+}${getFlowPrompt()}`
 }
 
 type InstructionSubject = (typeof ALL_INSTRUCTION_SUBJECTS)[number]
 
+/** What a composing role may add from the Hub: any script with `code`, the integrations its Hub
+ * setting allows without it (`add_allowed_hub_scripts`), or nothing. */
+type HubScripts = 'all' | 'allowed' | 'none'
+
+const allowedOnly = (hub: HubScripts) =>
+	hub === 'allowed'
+		? " (only those of the integrations this user's role allows, which are all search_hub_scripts returns)"
+		: ''
+
 function getAppInstructions(
 	language: ScriptLang | undefined,
 	composeOnly: boolean,
-	external = false
+	external: boolean,
+	hub: HubScripts
 ): string {
 	// getRawAppPrompt swaps in the Python SDK for python3, so the pointer has to swap with
 	// it: telling the model to re-fetch a reference it is already holding wastes a turn, and
@@ -2200,7 +2499,9 @@ ${
 - Frontend file paths start with \`/\` (e.g. \`/index.tsx\`, \`/App.tsx\`, \`/styles.css\`). Use \`write_app_file\` / \`patch_app_file\` / \`delete_app_file\`.
 ${
 	composeOnly
-		? '- Every backend runnable is a path runnable (`script` / `flow`) referencing an item already deployed in the workspace, created with `write_app_runnable` and removed with `delete_app_runnable`. Inline and hub runnables are refused for this user.'
+		? hub !== 'none'
+			? `- Every backend runnable is a path runnable (\`script\` / \`flow\` / \`hubscript\`) referencing an item already deployed in the workspace or a hub script${allowedOnly(hub)}, created with \`write_app_runnable\` and removed with \`delete_app_runnable\`. Inline runnables are refused for this user.`
+			: '- Every backend runnable is a path runnable (`script` / `flow`) referencing an item already deployed in the workspace, created with `write_app_runnable` and removed with `delete_app_runnable`. Inline and hub runnables are refused for this user.'
 		: `- Backend inline runnables are addressed as \`backend/<key>/main.{ts|py}\` from the file tools, but you create or update them via \`write_app_runnable\` / \`delete_app_runnable\` (which take the runnable shape directly: \`{ name, type, inlineScript?, path?, staticInputs? }\`).`
 }
 - \`/wmill.d.ts\` (or \`wmill.ts\`) is generated automatically from the backend runnables — never write it directly.${
@@ -2216,17 +2517,32 @@ ${composeOnly ? '' : `${sdkLine}\n`}- Use \`deploy_workspace_item\` after explic
 
 # Windmill raw app authoring reference
 
-${composeOnly ? 'This reference is written for every author. For this user, skip what it says about inline runnables, hub scripts and the data setup: the server refuses inline and hub runnables. Every runnable is a path runnable referencing a deployed script or flow.\n\n' : ''}${getRawAppPrompt(language)}`
+${
+	composeOnly
+		? hub !== 'none'
+			? `This reference is written for every author. For this user, skip what it says about inline runnables and the data setup: the server refuses inline runnables. Every runnable is a path runnable referencing a deployed script or flow, or a hub script${allowedOnly(hub)}.\n\n`
+			: 'This reference is written for every author. For this user, skip what it says about inline runnables, hub scripts and the data setup: the server refuses inline and hub runnables. Every runnable is a path runnable referencing a deployed script or flow.\n\n'
+		: ''
+}${getRawAppPrompt(language)}`
 }
 
-function getResourceInstructions(): string {
+// An external client has no secret card and no question card, so it keeps the write_variable route.
+function getResourceInstructions(external: boolean): string {
 	return `# Global draft resource & variable instructions
 
 - Global mode writes complete draft payloads only; it does not save, deploy, run, scaffold local files, or generate metadata.
 - A resource draft is a workspace item: \`{ type: 'resource', path, summary?, value, isDraft }\`. \`value\` is a CreateResource body: \`{ path, value, description?, resource_type, labels? }\` where the inner \`value\` is the resource type's data shape.
 - Reading a variable returns \`{ type: 'variable', path, summary?, isSecret, isDraft }\` — never its value, secret or not. \`isSecret\` tells you whether the value is encrypted.
 - \`write_variable\` takes \`{ path, value?, is_secret?, description?, is_oauth?, expires_at?, value_valid_until?, labels? }\`. Creating a variable needs \`value\` and \`is_secret\`; editing one needs only the fields you are changing. Omitting \`value\` keeps the stored value, which is the only way to edit a secret variable — you cannot read its value, so passing any \`value\` you did not get from the user destroys it.
-- For secret fields in a resource value, create the variable with \`write_variable\` and \`is_secret: true\`, and deploy it before the resource (see "Secrets" in the reference below).
+- Connecting a service (a resource with a secret field) happens in one \`request_secret\` call, not in an editor or with \`write_resource\`:
+  1. Ask only what shapes the card and the user has not said${external ? '' : ', in one \`askUserQuestion\`'}: where the service is hosted (e.g. Supabase, Neon, RDS). A Postgres card takes a connection string or the details, and the user picks there; \`connection_string: true\` opens it on the string. Never ask for a value the card takes (a host, a user, a database name, a region): put each field you do not know in \`resource_value\` as an empty string, and the user fills it on the card. Default what has a sensible default.
+  2. Call \`request_secret\` with \`resource_type\`, a resource path you checked is free (list the resources and variables near it first), the non-secret fields you prepared as \`resource_value\`, and every secret field in \`secret_fields\`. ${
+		external
+			? 'It returns a link to a Windmill page where the user types the secrets: give them the link, and once they say it is saved, check that the resource draft exists and use its \`$res:\` path. Do not write that resource yourself.'
+			: 'The user checks the card, types the secrets, and one confirmation saves them and the resource as drafts. Use the \`$res:\` path it returns, which is the one the user chose if it differs from yours; do not write or open that resource yourself.'
+	}
+  3. The card saves drafts, and every run, test runs and connection tests included, reads only deployed items. Before running anything that uses the resource, offer to deploy it with its secret variables; when the user only wanted it saved, end by offering that deploy.
+  4. Never ask for a secret in ${external ? 'the conversation' : 'chat'}, and never create a secret variable with a placeholder or empty value for the user to fill in. A secret that goes into no resource (a run argument) is a \`request_secret\` without \`resource_type\`.
 - Reference formats inside resource values: \`$var:g/all/name\` (global), \`$var:u/user/name\` (user), \`$var:f/folder/name\` (folder). Reference another resource with \`$res:path/to/resource\`. The same strings are also how a resource or variable is passed as a run argument (see the run-argument rule in the resource reference below); what they are never valid as is a variable's own value.
 - Use \`search_resource_types\` to discover valid \`resource_type\` names and their JSON Schemas. Match the resource value to that schema.
 - For an agent (an \`ai_agent\` resource), call \`get_instructions\` with \`subject: "agent"\` instead.
@@ -2243,7 +2559,8 @@ async function getAgentInstructions(
 	/** The user cannot write inline code: the server refuses a rawscript tool from them. */
 	composeOnly: boolean,
 	/** The session cannot run `test_run_agent`. */
-	untestable: boolean
+	untestable: boolean,
+	hub: HubScripts
 ): Promise<string> {
 	const aiAgentProviders = external
 		? ''
@@ -2260,7 +2577,9 @@ async function getAgentInstructions(
 - The user can review the agent on its page, ${external ? 'the url `write_resource` returns' : '`/agents/edit/<path>`'}. Deploy it with \`deploy_workspace_item\` (type "resource") once they ask, as for any other draft.
 ${
 	composeOnly
-		? '- This user cannot write inline code, so skip what the reference says about inline tools: every script tool points at a deployed script, found with the workspace search tools. When none does the job, say so and suggest asking a workspace admin for that script; never add a rawscript tool.'
+		? hub === 'all'
+			? '- This user cannot write inline code, so skip what the reference says about inline tools: every script tool points at a deployed script, found with the workspace search tools, or at a hub script. When none does the job, draft the script, and point the tool at it once it is deployed; never add a rawscript tool.'
+			: `- This user cannot write inline code, so skip what the reference says about inline tools: every script tool points at a deployed script, found with the workspace search tools${hub === 'allowed' ? `, or at a hub script${allowedOnly(hub)}` : ''}. When none does the job, say so and suggest asking a workspace admin for that script; never add a rawscript tool.`
 		: '- Before writing an inline tool, look for a deployed script that already does the job with the workspace search tools.'
 }
 ${aiAgentProviders ? `\n${aiAgentProviders}\n` : ''}
@@ -2295,25 +2614,30 @@ export function getInstructions(
 	composeOnly: boolean,
 	external = false,
 	/** The session cannot run a flow preview, which an agent's test run is. */
-	untestable = false
+	untestable = false,
+	hub: HubScripts = 'all'
 ): string | Promise<string> {
 	switch (subject) {
 		case 'script':
 			return getScriptInstructions(language)
 		case 'flow':
-			return getFlowInstructions(workspace, composeOnly, external)
+			return getFlowInstructions(workspace, composeOnly, external, hub)
 		case 'resource':
-			return getResourceInstructions()
+			return getResourceInstructions(external)
 		case 'agent':
-			return getAgentInstructions(workspace, external, composeOnly, untestable)
+			return getAgentInstructions(workspace, external, composeOnly, untestable, hub)
 		case 'app':
-			return getAppInstructions(language, composeOnly, external)
+			return getAppInstructions(language, composeOnly, external, hub)
 		case 'datatable':
 			return getDatatableInstructions(language)
 		case 'pipeline':
 			return getPipelineInstructions()
 		case 'workspace_settings':
 			return getWorkspaceSettingsPrompt()
+		case 'display':
+			return getDisplayPrompt()
+		case 'code_mode':
+			return getCodeModePrompt()
 	}
 }
 
@@ -2346,8 +2670,8 @@ export type SessionPromptContext = {
 	/** The family's dev workspace, where a read-only session sends the user to make changes. */
 	devWorkspace?: { id: string; name: string }
 	/** Why the session is in Use mode, where the workspace itself is not protected: the user
-	 * picked it, or their role builds nothing there. */
-	useMode?: 'chosen' | 'role'
+	 * picked it, their role builds nothing there, or their role cannot run there. */
+	useMode?: 'chosen' | 'role' | 'view_only'
 }
 
 /** Session-state guidance appended to the global system prompt so the model
@@ -2382,7 +2706,7 @@ export function getSessionContextPromptSection(
 		!readOnly && (canDeploy || unruledKinds.length) ? 'deploy_workspace_item' : 'A deploy'
 	const targets = (
 		readOnly
-			? ['reads', 'runs']
+			? ['reads', (!access || access.has('run')) && 'runs']
 			: ['reads', canWriteDraft && 'drafts', canRunPreview && 'test runs', 'deploys']
 	)
 		.filter(Boolean)
@@ -2430,6 +2754,10 @@ export function getSessionContextPromptSection(
 		lines.push(
 			"- The user put this session in Use mode with the composer's mode picker, so it is READ-ONLY until they switch. To make a change, call `enter_build_mode`, which asks them to switch to Use & build, or `enter_plan_mode` to agree on the change first; without those tools, ask them to switch the picker."
 		)
+	} else if (readOnly && ctx.useMode === 'view_only') {
+		lines.push(
+			`- This user's workspace role cannot run scripts, flows or agents here. That role, not this session, is why the session is held in Use mode and is READ-ONLY: it reads the workspace's items, runs and data, and nothing else. When they ask for a run or a change, say that their role does not allow it, and that a workspace admin can grant their role more in ${OPERATOR_SETTINGS_LOCATION}. Their mode picker shows Plan and Use & build greyed out, so never suggest switching modes.`
+		)
 	} else if (readOnly && ctx.useMode === 'role') {
 		lines.push(
 			`- This user's workspace role cannot create or change scripts, flows, apps, schedules or triggers, neither through you nor by hand anywhere in the workspace. That role, not this session, is why the session is held in Use mode and is READ-ONLY. When they ask for one, say that their role does not allow it, and that a workspace admin can create it for them or grant their role more in ${OPERATOR_SETTINGS_LOCATION}. Do not write its code or give steps: they can use neither. Their mode picker shows Plan and Use & build greyed out, so never suggest switching modes. Resources and variables are the exception: every role creates and edits those by hand, outside this session, on the workspace's own Resources and Variables pages.`
@@ -2450,7 +2778,7 @@ export function getSessionContextPromptSection(
 	}
 	lines.push(
 		'- Sessions are saved: the sidebar lists them under AI Sessions, and the user can reopen any of them.',
-		`- The composer has a mode picker in two parts. What you may do: Use (read and run deployed items, change nothing), Plan (research, then propose a plan for approval) and Use & build (everything Use does, plus changes). How tool confirmations work: Ask permission, Auto-accept edits, or Yolo (bypass permissions: tool confirmations are accepted without asking). Some options are hidden where they do not apply${protectedWorkspace ? ', and this workspace locks the picker to Use' : ctx.useMode === 'role' ? ", and this user's role locks the picker to Use" : ''}.`,
+		`- The composer has a mode picker in two parts. What you may do: Use (read and run deployed items, change nothing), Plan (research, then propose a plan for approval) and Use & build (everything Use does, plus changes). How tool confirmations work: Ask permission, Auto-accept edits, or Yolo (bypass permissions: tool confirmations are accepted without asking). Some options are hidden where they do not apply${protectedWorkspace ? ', and this workspace locks the picker to Use' : ctx.useMode === 'role' || ctx.useMode === 'view_only' ? ", and this user's role locks the picker to Use" : ''}.`,
 		"- The sliders button next to the model picker opens Assistant settings. Its Permissions section shows what the user's role lets them change and what you can change for them; point them there when they ask what they are allowed to do."
 	)
 	return lines.join('\n')
@@ -2507,6 +2835,7 @@ export const readSkillTool: SessionTool<{}> = {
 		'Load the full instructions for an AI skill by resource path. Skills are listed in the system prompt under "Skills"; call this before acting on a task a skill covers, then follow its instructions.'
 	),
 	planModeSafe: true,
+	lookup: true,
 	fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 		const parsed = readSkillSchema.parse(args)
 		const name = skillNameFromPath(parsed.path)
@@ -3293,6 +3622,7 @@ export const globalTools: SessionTool<{}>[] = [
 			'Get authoring guidance for scripts, flows, AI agents, data pipelines, resources, apps, or data tables: their migrations and permissions, and the SQL SDK (wmill.datatable()) used inside runnables.'
 		),
 		planModeSafe: true,
+		lookup: true,
 		fn: async (ctx) => {
 			const { args, toolId, toolCallbacks } = ctx
 			const parsed = getInstructionsSchema.parse(args)
@@ -3342,7 +3672,12 @@ export const globalTools: SessionTool<{}>[] = [
 				ctx.workspace,
 				composeOnly,
 				false,
-				!!access && !access.has('run_flow_preview')
+				!!access && !access.has('run_flow_preview'),
+				!access || access.has('write_draft')
+					? 'all'
+					: access.has('add_allowed_hub_scripts')
+						? 'allowed'
+						: 'none'
 			)
 		}
 	},
@@ -3421,69 +3756,85 @@ export const globalTools: SessionTool<{}>[] = [
 		}
 	},
 	{
+		// Saving is the user's own action on the card, as pressing Deploy is, so the card is
+		// offered in Use mode too. A workspace whose deploy rules refuse the variable shows the
+		// server's refusal on the card.
+		requires: NONE,
+		readOnlySafe: true,
+		def: createToolDef(
+			requestSecretSchema,
+			'request_secret',
+			'Ask the user for secrets (API key, token, password) through a secure input card in Windmill (in an external client, a link to it). The values are saved as drafts of secret variables, encrypted, and never reach you. With resource_type it connects a service: the card shows the fields you prepared and asks for all its secrets, one confirmation saves them and a draft of the resource, and you get back "$res:<path>", with a connection test result for the types tested without a deploy. Runs read only deployed items, so the drafts must be deployed before anything uses them. Without resource_type it asks for one secret and you get back "$var:<path>". Never ask in the conversation for a value the card takes, secret or not: leave a field you do not know as an empty string in resource_value. Use it for every secret the user has not given you, rather than a placeholder variable for them to fill. A secret the user gave you goes in a secret variable with write_variable, referenced as "$var:<path>", never inline in a resource.'
+		),
+		streamingLabel: 'Asking the user for a secret...',
+		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
+			const parsed = requestSecretSchema.parse(args)
+			// The server checks the arguments and the path, as it does for an MCP client.
+			const response = await callSessionTool(workspace, 'request_secret', parsed)
+			const effect = response.effects.find((e) => e.type === 'secret_request')
+			if (response.is_error || !effect) {
+				const message = response.text || 'The secure input could not be prepared.'
+				toolCallbacks.setToolStatus(toolId, { content: message, error: message })
+				return JSON.stringify({ success: false, error: message })
+			}
+			const request = effect.request
+			if (!toolCallbacks.requestSecret) {
+				const message = 'This chat context cannot show the secure input.'
+				toolCallbacks.setToolStatus(toolId, { content: message, error: message })
+				return JSON.stringify({ success: false, error: message })
+			}
+			toolCallbacks.setToolStatus(toolId, {
+				content: request.resource ? `Connecting ${parsed.label}` : `Asking for ${parsed.label}`,
+				secretRequest: request,
+				isLoading: true
+			})
+			// The chat settles the card itself, whether the turn is still running or not.
+			const outcome = await toolCallbacks.requestSecret(toolId, request)
+			return secretRequestToolResult(request, outcome)
+		}
+	},
+	{
 		requires: NONE,
 		def: createToolDef(
 			updateUserInstructionsSchema,
 			'update_user_instructions',
-			'Modify your own persistent personal instructions for the Global assistant. Use when the user asks you to remember a preference, always/never do something, or change/stop a behavior. Edits only the user-level instructions (the USER INSTRUCTIONS block, not workspace-level); changes persist in this browser and take effect on your next message.'
+			'Modify your own persistent personal instructions for the Global assistant. Use when the user asks you to remember a preference, always/never do something, or change/stop a behavior. Edits only the user-level instructions (the USER INSTRUCTIONS block, not workspace-level); changes persist in this browser and take effect on your next message once the user accepts them.'
 		),
 		// Writes this browser's preference, not the workspace.
 		readOnlySafe: true,
 		showDetails: true,
+		// The text steers every later chat of this browser, so the user reads it before it is
+		// kept, whatever the posture.
+		requiresConfirmation: true,
+		confirmsInEveryPosture: true,
+		confirmAction: 'apply',
+		confirmationMessage: 'Update your personal instructions',
+		cancellationMessage:
+			'The user did not accept this change to their personal instructions. Nothing was saved.',
+		validateBeforeConfirmation: ({ args, helpers }) => {
+			const edit = userInstructionsEdit(args, helpers as GlobalToolHelpers)
+			return 'error' in edit ? { label: edit.error, result: edit.result } : undefined
+		},
+		onConfirmationRequested: ({ args, toolCallbacks, toolId, helpers }) => {
+			const edit = userInstructionsEdit(args, helpers as GlobalToolHelpers)
+			if ('next' in edit) {
+				toolCallbacks.setToolStatus(toolId, {
+					codeDiff: { before: edit.current, after: edit.next, lang: 'markdown' }
+				})
+			}
+		},
 		fn: async ({ args, toolId, toolCallbacks, helpers }) => {
 			const parsed = updateUserInstructionsSchema.parse(args)
 			const h = helpers as GlobalToolHelpers
-			if (!h?.getUserInstructions || !h?.setUserInstructions) {
-				const message = 'This chat context cannot modify user instructions.'
-				toolCallbacks.setToolStatus(toolId, { content: message, error: message })
-				return message
+			// Again: the text may have changed while the card waited.
+			const edit = userInstructionsEdit(parsed, h)
+			if ('error' in edit) {
+				toolCallbacks.setToolStatus(toolId, { content: edit.error, error: edit.error })
+				return edit.result
 			}
+			const { next } = edit
 
-			const current = h.getUserInstructions()
-			let next: string
-			if (parsed.operation === 'append') {
-				const text = parsed.text?.trim()
-				if (!text) {
-					const message = "operation 'append' requires a non-empty text."
-					toolCallbacks.setToolStatus(toolId, { content: message, error: message })
-					return message
-				}
-				next = current.trim() ? `${current.trim()}\n\n${text}` : text
-			} else {
-				if (parsed.old_string === undefined || parsed.new_string === undefined) {
-					const message = "operation 'replace' requires old_string and new_string."
-					toolCallbacks.setToolStatus(toolId, { content: message, error: message })
-					return message
-				}
-				try {
-					next = findAndReplace(
-						current,
-						parsed.old_string,
-						parsed.new_string,
-						parsed.replace_all ?? false,
-						'personal instructions'
-					).trim()
-				} catch (e) {
-					const detail = e instanceof Error ? e.message : String(e)
-					// Echo the current text on this rare recovery path so the model can rebuild a
-					// correct old_string. The system prompt's USER INSTRUCTIONS block can be stale
-					// within a turn that already made a successful edit, but `current` is always live.
-					const hint = current.trim()
-						? `Your current personal instructions are:\n${current.trim()}`
-						: "You have no personal instructions yet; use operation 'append' to add one."
-					const message = `${detail} ${hint}`
-					toolCallbacks.setToolStatus(toolId, { content: detail, error: detail })
-					return message
-				}
-			}
-
-			if (next.length > MAX_USER_INSTRUCTIONS_LENGTH) {
-				const message = `Resulting instructions would be ${next.length} characters, over the ${MAX_USER_INSTRUCTIONS_LENGTH} limit. Make them more concise.`
-				toolCallbacks.setToolStatus(toolId, { content: message, error: message })
-				return message
-			}
-
-			h.setUserInstructions(next)
+			h.setUserInstructions?.(next)
 
 			const summary = next
 				? parsed.operation === 'append'
@@ -3504,6 +3855,7 @@ export const globalTools: SessionTool<{}>[] = [
 			'List workspace items and drafts. Returns metadata only, up to limit items per item type per page (default 50); pass page to continue past a full page.'
 		),
 		planModeSafe: true,
+		lookup: true,
 		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 			listWorkspaceItemsSchema.parse(args)
 			toolCallbacks.setToolStatus(toolId, { content: 'Listing workspace items...' })
@@ -3525,6 +3877,7 @@ export const globalTools: SessionTool<{}>[] = [
 			'List the data pipelines of the workspace: each folder holding at least one pipeline script, with its number of scripts. A pipeline is named by its folder, not by an item path.'
 		),
 		planModeSafe: true,
+		lookup: true,
 		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 			toolCallbacks.setToolStatus(toolId, { content: 'Listing data pipelines...' })
 			const { text } = await runOnServer('list_pipelines', workspace, args)
@@ -3542,6 +3895,7 @@ export const globalTools: SessionTool<{}>[] = [
 			'Read one workspace item or draft. Prefers your draft when one exists; pass version: "deployed" to read the deployed state instead. A deployed item carries extraPerms (a draft does not; pass version: "deployed" for it): who it is shared with beyond its owner, as u/<user> or g/<group> → true (write) or false (read-only). A folder returns its owners and extraPerms; a group returns its members and extraPerms (who may manage it). For a folder or group, path is its name. A g/<group> entry grants every member of that group (g/all is everyone), and workspace admins can read and write every folder and item whatever these lists say.'
 		),
 		planModeSafe: true,
+		lookup: true,
 		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 			const parsed = readWorkspaceItemSchema.parse(args)
 			const { type } = parsed
@@ -3553,10 +3907,13 @@ export const globalTools: SessionTool<{}>[] = [
 			} else if (read.success === false) {
 				toolCallbacks.setToolStatus(toolId, { content: read.error, error: read.error })
 			} else {
+				const readsAgent = read.value?.resource_type === 'ai_agent'
+				const noun = readsAgent ? 'agent' : type
 				toolCallbacks.setToolStatus(toolId, {
 					content: read.isDraft
-						? `Read draft ${type} "${parsed.path}"`
-						: `Read ${type} "${parsed.path}"`
+						? `Read draft ${noun} "${parsed.path}"`
+						: `Read ${noun} "${parsed.path}"`,
+					readsAgent
 				})
 			}
 			return text
@@ -3629,6 +3986,7 @@ export const globalTools: SessionTool<{}>[] = [
 	},
 	{
 		requires: WRITE_SCHEDULE_DRAFT,
+		draftWrite: 'schedule',
 		def: createToolDef(
 			writeScheduleToolSchema,
 			'write_schedule',
@@ -3655,6 +4013,7 @@ export const globalTools: SessionTool<{}>[] = [
 	},
 	{
 		requires: WRITE_TRIGGER_DRAFT,
+		draftWrite: 'trigger',
 		def: createToolDef(
 			writeTriggerSchema,
 			'write_trigger',
@@ -3689,6 +4048,7 @@ export const globalTools: SessionTool<{}>[] = [
 			'Get the configuration schema for one trigger kind — its config fields differ per kind.'
 		),
 		planModeSafe: true,
+		lookup: true,
 		fn: async (ctx) => {
 			const { kind } = getTriggerSchemaSchema.parse(ctx.args)
 			return triggerConfigJsonSchema(kind)
@@ -3702,6 +4062,7 @@ export const globalTools: SessionTool<{}>[] = [
 			"Get the shape of a schedule's `advanced` object: retry, pausing, tags, and error-handler tuning."
 		),
 		planModeSafe: true,
+		lookup: true,
 		fn: async () => JSON.stringify(advancedScheduleShape(), null, 2)
 	},
 	{
@@ -3737,6 +4098,7 @@ export const globalTools: SessionTool<{}>[] = [
 	{
 		requires: RUN_PREVIEW,
 		def: testRunScriptToolDef,
+		testRun: 'script',
 		fn: async (ctx) => {
 			const parsed = testRunScriptSchema.parse(ctx.args)
 			return testRunScriptByPath(parsed, ctx)
@@ -3753,9 +4115,25 @@ export const globalTools: SessionTool<{}>[] = [
 		autoCollapseDetails: false
 	},
 	{
-		// Ungated, unlike the test runs: this executes the DEPLOYED item under the user's own
-		// permissions, the one run an operator's token allows. `run_flow` likewise.
-		requires: NONE,
+		requires: RUN_PREVIEW,
+		def: testRunCodeToolDef,
+		testRun: 'code',
+		fn: async (ctx) => {
+			const parsed = testRunCodeSchema.parse(ctx.args)
+			return testRunCode(parsed, ctx)
+		},
+		// No requiresConfirmation, for the reason test_run_script carries: the form is it.
+		bypassedByAutoAccept: true,
+		confirmationMessage: 'Run code',
+		streamingLabel: 'Preparing the run form...',
+		queuedLabel: () => 'Run code',
+		showDetails: true,
+		autoCollapseDetails: false
+	},
+	{
+		// Gated on `run` alone, unlike the test runs: this executes the DEPLOYED item under the
+		// user's own permissions, the one run an operator's token allows. `run_flow` likewise.
+		requires: RUN,
 		def: runScriptToolDef,
 		readOnlySafe: true,
 		fn: async (ctx) => {
@@ -3775,6 +4153,7 @@ export const globalTools: SessionTool<{}>[] = [
 	{
 		requires: RUN_FLOW_PREVIEW,
 		def: testRunFlowToolDef,
+		testRun: 'flow',
 		fn: async (ctx) => {
 			const parsed = testRunFlowSchema.parse(ctx.args)
 			return testRunFlowByPath(parsed, ctx)
@@ -3788,7 +4167,7 @@ export const globalTools: SessionTool<{}>[] = [
 		autoCollapseDetails: false
 	},
 	{
-		requires: NONE,
+		requires: RUN,
 		def: runFlowToolDef,
 		readOnlySafe: true,
 		fn: async (ctx) => {
@@ -3805,6 +4184,7 @@ export const globalTools: SessionTool<{}>[] = [
 	{
 		requires: RUN_FLOW_PREVIEW,
 		def: testRunAgentToolDef,
+		testRun: 'agent',
 		fn: async (ctx) => {
 			const parsed = testRunAgentSchema.parse(ctx.args)
 			return testRunAgentByPath(parsed, ctx)
@@ -3818,7 +4198,7 @@ export const globalTools: SessionTool<{}>[] = [
 		autoCollapseDetails: false
 	},
 	{
-		requires: NONE,
+		requires: RUN,
 		def: runAgentToolDef,
 		readOnlySafe: true,
 		fn: async (ctx) => {
@@ -3835,6 +4215,7 @@ export const globalTools: SessionTool<{}>[] = [
 	{
 		requires: RUN_PREVIEW,
 		def: testRunStepToolDef,
+		testRun: 'flow',
 		fn: async (ctx) => {
 			const parsed = testRunStepSchema.parse(ctx.args)
 			return testRunFlowStepByPath(parsed, ctx)
@@ -3855,6 +4236,7 @@ export const globalTools: SessionTool<{}>[] = [
 			'List recent runs (jobs), most recent first. Optionally filter by path, creator, label, or status. Returns compact metadata only — use get_run with a returned id to see what a run was called with, returned and logged.'
 		),
 		planModeSafe: true,
+		lookup: true,
 		showDetails: true,
 		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 			listRunsSchema.parse(args)
@@ -3875,6 +4257,7 @@ export const globalTools: SessionTool<{}>[] = [
 			'List the workers connected to this Windmill instance (those that pinged in the last 5 minutes), with their worker group, custom tags, seconds since their last ping, and jobs executed. Pair with list_runs to diagnose a stuck queue: runs queued on a tag no listed worker picks up will never start. Three blind spots to report rather than reason past: an empty result states whether no worker is connected or whether workers may be hidden from you, so relay the one it gives instead of picking; a missing custom_tags can mean tags are hidden from you, not unset; and only the 100 most recently pinging workers are listed, so on a bigger instance a tag none of them carries may still be served.'
 		),
 		planModeSafe: true,
+		lookup: true,
 		showDetails: true,
 		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 			toolCallbacks.setToolStatus(toolId, { content: 'Listing workers...' })
@@ -3900,27 +4283,47 @@ export const globalTools: SessionTool<{}>[] = [
 			"Inspect one run: its status, arguments, result and logs, plus — for a flow — the per-step execution tree with each step's status and truncated result (subflow steps, loop iterations, branches and retries included). Works on running jobs too. Pass step to fetch one step's result in full (up to 12k chars)."
 		),
 		planModeSafe: true,
+		lookup: true,
 		showDetails: true,
-		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
+		fn: async ({ args, workspace, toolId, toolCallbacks, helpers }) => {
 			const parsed = getRunSchema.parse(args)
 			toolCallbacks.setToolStatus(toolId, {
 				content: parsed.step
 					? `Fetching result of step ${parsed.step} in run ${parsed.id}...`
 					: `Inspecting run ${parsed.id}...`
 			})
-			const { text, effects } = await runOnServer('get_run', workspace, args)
+			const model = sessionModel(helpers)
+			const { text, effects, images } = await runOnServer('get_run', workspace, args, {
+				reads_images: !model || modelSupportsVision(model.provider, model.model)
+			})
 			const jobId = effects.flatMap((e) => (e.type === 'inspected_run' ? [e.job_id] : []))[0]
+			const caption = parsed.step
+				? `Image(s) from step ${parsed.step} of run ${parsed.id}:`
+				: `Image(s) from run ${parsed.id}:`
+			const decoded = await Promise.all(
+				(images ?? []).map(({ data, mime_type }) =>
+					normalizeImageDataUrl(`data:${mime_type};base64,${data}`).catch(() => undefined)
+				)
+			)
+			const attached = decoded.filter((image): image is AttachedImage => image !== undefined)
+			for (const image of attached) toolCallbacks.attachToolImage?.(toolId, { image, caption })
+			// The server's note counts these as attached; the model must not look for them.
+			const lost = (images?.length ?? 0) - attached.length
+			const result =
+				lost > 0
+					? `${text}\n\n${lost} of the attached images could not be decoded and are not in the following message.`
+					: text
 			toolCallbacks.setToolStatus(toolId, {
 				content: parsed.step
 					? `Fetched result of step ${parsed.step} in run ${parsed.id}`
 					: `Inspected run ${parsed.id}`,
-				result: text,
+				result,
 				// The card reads the run itself from here; the model only ever gets `text`.
 				...(jobId
 					? { inspectedRun: { jobId, workspace, runId: parsed.id, step: parsed.step } }
 					: {})
 			})
-			return text
+			return result
 		}
 	},
 	{
@@ -3933,6 +4336,11 @@ export const globalTools: SessionTool<{}>[] = [
 		// A run the session may start, it may also stop.
 		readOnlySafe: true,
 		showDetails: true,
+		// A run this chat started is its own to stop; anyone else's is the user's call.
+		requiresConfirmation: ({ args, toolCallbacks }) =>
+			!(typeof args?.id === 'string' && toolCallbacks.startedJob?.(args.id)),
+		confirmAction: 'confirm',
+		confirmationMessage: (args: any) => `Cancel job ${args?.id ?? ''}`,
 		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 			const parsed = cancelJobSchema.parse(args)
 			toolCallbacks.setToolStatus(toolId, { content: `Canceling job ${parsed.id}...` })
@@ -3950,6 +4358,78 @@ export const globalTools: SessionTool<{}>[] = [
 					: { content: `Canceled job ${parsed.id}` }
 			)
 			return text
+		}
+	},
+	{
+		requires: NONE,
+		def: createToolDef(
+			listPendingApprovalsSchema,
+			'list_pending_approvals',
+			"List the flow runs suspended on an approval step that the user can approve or deny, newest first, leaving out those the user already approved. Each entry gives the run's job_id, the flow, the approval step, who started it and how many approvals it has of those it needs. Answer one with approve_run."
+		),
+		planModeSafe: true,
+		lookup: true,
+		showDetails: true,
+		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
+			listPendingApprovalsSchema.parse(args)
+			toolCallbacks.setToolStatus(toolId, { content: 'Listing pending approvals...' })
+			const { text } = await runOnServer('list_pending_approvals', workspace, args)
+			toolCallbacks.setToolStatus(toolId, {
+				content: `Listed ${JSON.parse(text).approvals.length} pending approval(s)`,
+				result: text
+			})
+			return text
+		}
+	},
+	{
+		requires: RUN,
+		def: createToolDef(
+			approveRunSchema,
+			'approve_run',
+			"Approve or deny a flow run suspended on an approval step, as the user. Approving resumes the run (once it has all the approvals it needs); denying stops it. Only answer an approval the user asked you to answer, naming the run: never approve on your own judgment. If the step has a form, put the user's values in payload; fields left out keep their defaults. Where the user is shown an approval card, they review the form and decide there, and the result says what they chose. Otherwise an approval without payload on a step with a form approves nothing and returns the form (its fields, defaults, options and the step's description): fill it with the user, then call again with its values in payload.",
+			{ strict: false }
+		),
+		// Resuming a deployed run is what a production workspace keeps, as running one is.
+		readOnlySafe: true,
+		// The user's answer to someone else's approval step: never given for them. The approval
+		// card is the confirmation where the host draws one, a plain card elsewhere.
+		requiresConfirmation: ({ toolCallbacks }) => !toolCallbacks.requestApproval,
+		confirmsInEveryPosture: true,
+		confirmationMessage: (args) =>
+			args?.approved === false ? 'Deny the approval' : 'Approve the run',
+		showDetails: true,
+		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
+			const parsed = approveRunSchema.parse(args)
+			const card = !!toolCallbacks.requestApproval
+			let sent = parsed
+			let display: ApprovalRequestDisplay | undefined
+			if (card) {
+				const shown = await approvalCard(parsed, workspace, toolId, toolCallbacks)
+				if (typeof shown === 'string') return shown
+				;({ sent, display } = shown)
+			}
+			const verb = sent.approved === false ? 'deny' : 'approve'
+			toolCallbacks.setToolStatus(toolId, { content: `Sending ${verb} for run ${sent.id}...` })
+			try {
+				const { text } = await runOnServer('approve_run', workspace, sent)
+				toolCallbacks.setToolStatus(toolId, { content: text, isLoading: false })
+				if (!display) return text
+				const values =
+					sent.approved !== false && Object.keys(sent.payload ?? {}).length
+						? ` with ${JSON.stringify(sent.payload)}`
+						: sent.reason
+							? ` (reason: ${sent.reason})`
+							: ''
+				return `The user chose to ${verb} on the approval card${values}. ${text}`
+			} catch (e) {
+				const error = e instanceof Error ? e.message : String(e)
+				toolCallbacks.setToolStatus(toolId, {
+					content: `Could not ${verb} run ${sent.id}`,
+					error,
+					isLoading: false
+				})
+				return error
+			}
 		}
 	},
 	{
@@ -4023,6 +4503,7 @@ export const globalTools: SessionTool<{}>[] = [
 		// Safe while planning: diff only flushes user-authored parked autosaves, honors the
 		// autosave toggle, and never changes content, deploys, or runs user code.
 		planModeSafe: true,
+		lookup: true,
 		showDetails: true,
 		fn: async (ctx) => {
 			const parsed = diffSchema.parse(ctx.args)
@@ -4119,6 +4600,7 @@ export const globalTools: SessionTool<{}>[] = [
 	},
 	{
 		requires: WRITE_RESOURCE_DRAFT,
+		draftWrite: 'resource',
 		def: createToolDef(
 			writeResourceSchema,
 			'write_resource',
@@ -4135,10 +4617,11 @@ export const globalTools: SessionTool<{}>[] = [
 	},
 	{
 		requires: WRITE_VARIABLE_DRAFT,
+		draftWrite: 'variable',
 		def: createToolDef(
 			writeVariableSchema,
 			'write_variable',
-			'Create or edit a draft variable. Editing is a partial update: pass only the fields you are changing. You can never read the value of a variable, so to edit a secret variable you MUST omit value — any value you pass replaces the stored secret. FAILS if you pass a "$var:" self-reference as the value, or un-secret a variable without giving its new value.',
+			'Create or edit a draft variable. Editing is a partial update: pass only the fields you are changing. You can never read the value of a variable, so to edit a secret variable you MUST omit value — any value you pass replaces the stored secret. FAILS if you pass a "$var:" self-reference as the value, or un-secret a variable without giving its new value. For a secret the user has not given you, call request_secret instead.',
 			{ strict: false }
 		),
 		showDetails: true,
@@ -4157,6 +4640,7 @@ export const globalTools: SessionTool<{}>[] = [
 			'Search workspace resource types and schemas.'
 		),
 		planModeSafe: true,
+		lookup: true,
 		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 			const parsed = searchResourceTypesSchema.parse(args)
 			toolCallbacks.setToolStatus(toolId, {
@@ -4207,6 +4691,7 @@ export const globalTools: SessionTool<{}>[] = [
 			'Read inline script code from one flow module.'
 		),
 		planModeSafe: true,
+		lookup: true,
 		fn: async (ctx) => {
 			const parsed = readFlowModuleCodeSchema.parse(ctx.args)
 			ctx.toolCallbacks.setToolStatus(ctx.toolId, {
@@ -4257,6 +4742,7 @@ export const globalTools: SessionTool<{}>[] = [
 			'Read one raw app frontend file or inline backend runnable. Large files are truncated to a head slice; pass offset/limit to page through the rest.'
 		),
 		planModeSafe: true,
+		lookup: true,
 		fn: async (ctx) => {
 			const parsed = readAppFileSchema.parse(ctx.args)
 			ctx.toolCallbacks.setToolStatus(ctx.toolId, {
@@ -4273,6 +4759,7 @@ export const globalTools: SessionTool<{}>[] = [
 			"Grep across all of a raw app's frontend files and inline backend runnables in one call. Returns matching file:line rows (capped), not file bodies — use it to locate a symbol or string before read_app_file instead of reading whole files one by one."
 		),
 		planModeSafe: true,
+		lookup: true,
 		fn: async (ctx) => {
 			const parsed = searchAppSchema.parse(ctx.args)
 			if (parsed.query.length > 0) {
@@ -4369,10 +4856,31 @@ export const globalTools: SessionTool<{}>[] = [
 		}
 	},
 	{
+		// apps.rs `update_app` runs `check_operator_can_build` and the deploy rules.
+		requires: ['deploy', 'manage_apps'],
+		def: createToolDef(
+			setAppAccessSchema,
+			'set_app_access',
+			'Change who can open a DEPLOYED app and run its backend runnables, as its Share dialog does. Applies immediately, without a deploy. A new app takes the access the user picks on the deploy card instead.'
+		),
+		requiresConfirmation: true,
+		// Opening the app beyond the workspace's members outlasts the chat; keeping it to them is
+		// a change of the kind a deploy makes, which auto-accept already answers.
+		confirmsInEveryPosture: (args) => args?.access !== 'publisher',
+		confirmAction: 'apply',
+		confirmationMessage: (args) =>
+			`Make ${pathLeaf(args?.path, 'the app')} open to ${APP_ACCESS_LABELS[args?.access as AppAccess] ?? args?.access}`,
+		fn: async (ctx) => {
+			setAppAccessSchema.parse(ctx.args)
+			return (await runServerTool('set_app_access', ctx)).text
+		}
+	},
+	{
 		// Reaches apps.rs `execute_component` rather than jobs.rs, but that handler refuses
 		// operators too once `force_viewer_static_fields` marks the call a preview.
 		requires: RUN_PREVIEW,
 		def: testRunAppRunnableToolDef,
+		testRun: 'app',
 		fn: async (ctx) => {
 			const parsed = testRunAppRunnableSchema.parse(ctx.args)
 			return testRunAppRunnable(parsed, ctx)
@@ -4415,6 +4923,15 @@ export const globalTools: SessionTool<{}>[] = [
 		},
 		fn: async (ctx) => {
 			const parsed = openPreviewSchema.parse(ctx.args)
+			// A preview runs the item's own code in this origin; in a workspace the user is not a
+			// member of, its author is someone the user never chose to trust.
+			const previewWorkspace = operatingWorkspaceFromHelpers(ctx.helpers)
+			if (previewWorkspace) {
+				const lookup = await getWorkspaceRole(previewWorkspace)
+				if (lookup.kind === 'resolved' && lookup.user.non_member) {
+					return `Previews are not opened in ${previewWorkspace}: the user is not a member of it. Give them the item's path to open it themselves.`
+				}
+			}
 			return openSessionPreview(
 				parsed,
 				sessionIdFromCtx(ctx),
@@ -4431,6 +4948,7 @@ export const globalTools: SessionTool<{}>[] = [
 			'Check whether the side-panel preview is open in this AI session and which item (kind + path) it is showing — for an artifact tab, also the version the user has pinned in its version picker, which may be older than the latest. Call this before offering or calling open_preview so you do not re-open a preview that is already showing the item you just edited, and whenever the user asks what they are looking at with no ACTIVE PREVIEW section to answer from. Only meaningful inside a session.'
 		),
 		planModeSafe: true,
+		lookup: true,
 		fn: async (ctx) => getSessionPreviewStatus(sessionIdFromCtx(ctx))
 	},
 	{
@@ -4454,6 +4972,7 @@ export const globalTools: SessionTool<{}>[] = [
 			'Fetch the most recent browser console logs (and uncaught errors) from the raw app preview currently open in this AI session. Also reports the build: right after an edit it waits (up to 20s) for the rebuild, and when the build failed it returns the build error and bundler logs first.'
 		),
 		planModeSafe: true,
+		lookup: true,
 		showDetails: true,
 		fn: async (ctx) => {
 			const parsed = getRuntimeLogsSchema.parse(ctx.args)
@@ -4478,6 +4997,7 @@ export const globalTools: SessionTool<{}>[] = [
 			'List the backend runnable executions (jobs) the raw app preview currently open in this AI session has triggered, newest first.'
 		),
 		planModeSafe: true,
+		lookup: true,
 		showDetails: true,
 		fn: async (ctx) => {
 			const parsed = listAppRunsSchema.parse(ctx.args)
@@ -4498,6 +5018,7 @@ export const globalTools: SessionTool<{}>[] = [
 			'Search the live rendered HTML of the raw app preview open in this AI session with a regex, returning matching lines with their line numbers. Use it to check what actually rendered (verify an edit landed, diagnose a blank/empty view). Scope to an element with `selector`, or omit it for the whole page. The DOM is read live, so it reflects the current state.'
 		),
 		planModeSafe: true,
+		lookup: true,
 		showDetails: true,
 		fn: async (ctx) => {
 			const parsed = searchDomSchema.parse(ctx.args)
@@ -4527,6 +5048,7 @@ export const globalTools: SessionTool<{}>[] = [
 			'Read a bounded window of the live rendered HTML of the raw app preview open in this AI session, pretty-printed and line-numbered. Scope to an element with `selector`, or omit it for the whole page. Use search_dom first to locate content, then read_dom to see a specific region. The DOM is read live.'
 		),
 		planModeSafe: true,
+		lookup: true,
 		showDetails: true,
 		fn: async (ctx) => {
 			const parsed = readDomSchema.parse(ctx.args)
@@ -4555,15 +5077,16 @@ export const globalTools: SessionTool<{}>[] = [
 			'take_screenshot',
 			// Keep this short: every global session iteration re-sends it. How to read
 			// the result belongs on the result, where only a real capture pays for it.
-			'Capture a screenshot of the raw app preview currently open in this AI session and attach it as an image so you can see the rendered UI. Use it when the user raises how the app looks, whether reporting a problem or asking for the design improved, rather than to check your own edits. The image is attached in the following message. Requires the raw app preview open (open_preview kind="raw_app").'
+			'Capture a screenshot of the raw app preview currently open in this AI session and attach it as an image so you can see the rendered UI. By default it captures the part the user currently sees; pass at most one of `selector` (one element), `region` (an area of the page) or `full_page`. Use it when the user raises how the app looks, whether reporting a problem or asking for the design improved, rather than to check your own edits. The image is attached in the following message. Requires the raw app preview open (open_preview kind="raw_app").'
 		),
 		planModeSafe: true,
+		lookup: true,
 		showDetails: true,
 		fn: async (ctx) => {
 			// A known text-only model would reject the follow-up image message and fail
 			// the turn, so refuse before capturing rather than buffer an image it can
 			// never read. The model is re-read here because it can change between turns.
-			const model = tryGetCurrentModel()
+			const model = sessionModel(ctx.helpers)
 			if (model && !modelSupportsVision(model.provider, model.model)) {
 				const cannotSee = `${model.model} cannot read images, so a screenshot would be discarded. Ask the user to describe what looks wrong, or to switch to a model that supports images.`
 				ctx.toolCallbacks.setToolStatus(ctx.toolId, {
@@ -4572,9 +5095,26 @@ export const globalTools: SessionTool<{}>[] = [
 				})
 				return cannotSee
 			}
+			const parsed = takeScreenshotSchema.parse(ctx.args ?? {})
+			const picked = [parsed.selector?.trim(), parsed.region, parsed.full_page].filter(
+				(v) => v !== undefined && v !== false && v !== ''
+			)
+			if (picked.length > 1) {
+				const tooMany = 'Pass at most one of selector, region and full_page.'
+				ctx.toolCallbacks.setToolStatus(ctx.toolId, {
+					content: 'Screenshot failed',
+					error: tooMany
+				})
+				return tooMany
+			}
+			const target: RawAppScreenshotTarget = {
+				selector: parsed.selector?.trim() || undefined,
+				region: parsed.region as RawAppScreenshotTarget['region'],
+				fullPage: parsed.full_page
+			}
 			ctx.toolCallbacks.setToolStatus(ctx.toolId, { content: 'Capturing screenshot...' })
-			const result = await getSessionScreenshot(sessionIdFromCtx(ctx))
-			if (!result.dataUrl) {
+			const result = await getSessionScreenshot(sessionIdFromCtx(ctx), target)
+			if (!result.shot) {
 				ctx.toolCallbacks.setToolStatus(ctx.toolId, {
 					content: result.uiMessage ?? 'Screenshot unavailable',
 					error: result.error
@@ -4584,16 +5124,22 @@ export const globalTools: SessionTool<{}>[] = [
 			// Normalize (downscale + png/jpeg) so history/context never carry a full-res blob;
 			// buffered here and flushed as a follow-up user image message once the tool batch
 			// completes (see appendPendingToolImages).
-			const image = await normalizeImageDataUrl(result.dataUrl)
-			ctx.toolCallbacks.attachToolImage?.(ctx.toolId, image)
+			const image = await normalizeImageDataUrl(result.shot.dataUrl)
+			ctx.toolCallbacks.attachToolImage?.(ctx.toolId, {
+				image,
+				caption: 'Screenshot(s) of the app preview:'
+			})
 			// The card shows the same copy the model gets; sharing the exact data URL
 			// lets the history's blob store persist one copy for both.
 			ctx.toolCallbacks.setToolStatus(ctx.toolId, {
 				content: 'Screenshot captured',
 				imageUrl: image.dataUrl
 			})
+			const area = describeScreenshotArea(result.shot)
 			return (
-				'Screenshot captured; the image is attached in the following message.\n\n' +
+				'Screenshot captured; the image is attached in the following message.' +
+				(area ? ` ${area}` : '') +
+				'\n\n' +
 				'It is rebuilt from the DOM rather than captured from the screen, so it can differ from what the user sees, and it differs by browser. Treat what you see as real and fix it. Before dismissing anything as a capture artifact, read the source for that element and name the specific cause; if you cannot, it is a real bug. If you are still unsure, say what looks wrong and ask the user to screenshot it themselves and drag the image into the chat rather than guessing.'
 			)
 		}
@@ -4603,6 +5149,8 @@ export const globalTools: SessionTool<{}>[] = [
 	...getDatatableMigrationTools(),
 	// Workspace DuckLake: pipeline storage prerequisite, and declared measures
 	...getDucklakeTools(),
+	// Workspace object storage, as the S3 file browser reaches it
+	...getStorageTools(),
 	// Read-only tools over files the user attached to the conversation
 	...fileTools,
 	...workspaceSettingsTools
@@ -4624,7 +5172,8 @@ export const SESSION_PREVIEW_TOOL_NAMES = new Set([
 	'update_artifact',
 	'list_artifacts',
 	'read_artifact',
-	'list_artifact_versions'
+	'list_artifact_versions',
+	'show_image'
 ])
 
 /**
@@ -4691,10 +5240,14 @@ export type GlobalToolHelpers = SessionToolHelpers & {
 	// (possibly forked) workspace while $workspaceStore stays on the navigation workspace,
 	// so permission gating (open_page) must read this, not the global store.
 	operatingWorkspace?: string
+	// The session's model and its workspace's AI config, rather than the tab's.
+	sessionAi?: () => SessionAi
 	// Wired only for session chats (see AIChatManager): the artifact tools are session-gated.
 	artifacts?: SessionArtifactsStore
 	getChatId?: () => string | undefined
 	openArtifact?: (artifactId: string, name: string, version?: ArtifactVersionTarget) => void
+	openS3File?: (file: S3FileRef) => void
+	openImage?: (source: ImageSource, label: string) => void
 }
 
 function sessionIdFromCtx(ctx: { helpers?: unknown }): string | undefined {
@@ -4991,9 +5544,14 @@ function getSessionDom(
 	return getDomHandler({ sessionId, query })
 }
 
-export type SessionScreenshotResult = { dataUrl?: string; error?: string; uiMessage?: string }
+export type SessionScreenshotResult = {
+	shot?: RawAppScreenshot
+	error?: string
+	uiMessage?: string
+}
 export type ScreenshotHandler = (req: {
 	sessionId: string | undefined
+	target?: RawAppScreenshotTarget
 }) => Promise<SessionScreenshotResult>
 
 let screenshotHandler: ScreenshotHandler | undefined
@@ -5002,7 +5560,10 @@ export function setScreenshotHandler(handler: ScreenshotHandler | undefined): vo
 	screenshotHandler = handler
 }
 
-function getSessionScreenshot(sessionId: string | undefined): Promise<SessionScreenshotResult> {
+function getSessionScreenshot(
+	sessionId: string | undefined,
+	target?: RawAppScreenshotTarget
+): Promise<SessionScreenshotResult> {
 	if (!screenshotHandler) {
 		return Promise.resolve({
 			error:
@@ -5010,7 +5571,7 @@ function getSessionScreenshot(sessionId: string | undefined): Promise<SessionScr
 			uiMessage: 'Screenshot unavailable'
 		})
 	}
-	return screenshotHandler({ sessionId })
+	return screenshotHandler({ sessionId, target })
 }
 
 // Registered by the session runtime to reload the open preview after a chat
@@ -5035,7 +5596,7 @@ function buildVariableCreateRequestBody(draftValue: CreateVariable): CreateVaria
 	const requestBody = structuredClone(draftValue)
 	if (requestBody.is_secret && requestBody.value === '') {
 		throw new Error(
-			`Draft variable "${draftValue.path}" is secret but stages no value, so it cannot be created. Run write_variable with its value first.`
+			`Draft variable "${draftValue.path}" is secret but stages no value, so it cannot be created. If the user gave you its value, set it with write_variable. If not, discard this draft and call request_secret: the user types the secret in a secure card and you get back only its path.`
 		)
 	}
 	return requestBody
@@ -5471,6 +6032,40 @@ async function testRunScriptByPath(
 	)
 }
 
+async function testRunCode(
+	args: z.infer<typeof testRunCodeSchema>,
+	ctx: WriteDraftCtx & { args: unknown }
+): Promise<string> {
+	const prepared = await prepareRun('test_run_code', ctx)
+	const code = prepared.code ?? ''
+	const lang = prepared.lang!
+	const schema = await schemaForTestRun({ content: code, language: lang })
+
+	return await runThroughForm(
+		{
+			path: 'code',
+			schema,
+			kind: 'test',
+			code,
+			lang,
+			schemaNoun: 'code',
+			toolName: 'test_run_code',
+			proposed: args.args,
+			startMessage: prepared.start_message,
+			contextName: 'script',
+			autoAcceptable: true,
+			background: args.background,
+			detachAfterMs: waitSecondsToDetachMs(args.wait_seconds),
+			startJob: async (submitted) => {
+				const jobId = await startPreparedRun('test_run_code', ctx, prepared.target, submitted)
+				logFeatureUsage('code_mode', 'program_run', { key: lang })
+				return jobId
+			}
+		},
+		ctx
+	)
+}
+
 /** The "do not call again" half is load-bearing: without it the model re-proposes the
  * call, which re-opens the form the user just dismissed, and Stop becomes their only
  * way out. */
@@ -5812,6 +6407,106 @@ async function runDeployedScript(
 		},
 		ctx
 	)
+}
+
+/** Shows the approval step on a card and waits for the user. A string is what the model reads
+ * when nothing is to be sent: the step could not be read, or the user dismissed the card. */
+async function approvalCard(
+	parsed: z.infer<typeof approveRunSchema>,
+	workspace: string,
+	toolId: string,
+	toolCallbacks: ToolCallbacks
+): Promise<string | { sent: z.infer<typeof approveRunSchema>; display: ApprovalRequestDisplay }> {
+	let info: Awaited<ReturnType<typeof JobService.getApprovalInfo>>
+	try {
+		info = await JobService.getApprovalInfo({ workspace, jobId: parsed.id })
+	} catch (e: any) {
+		const error = `Run ${parsed.id} is not waiting on an approval you can give: ${e?.body ?? e?.message ?? e}`
+		toolCallbacks.setToolStatus(toolId, {
+			content: `Could not read the approval of run ${parsed.id}`,
+			error,
+			isLoading: false
+		})
+		return error
+	}
+	if (!info.can_approve) {
+		const error = `You cannot approve run ${parsed.id}.`
+		toolCallbacks.setToolStatus(toolId, { content: error, error, isLoading: false })
+		return error
+	}
+	// The approval page's reading of the form: a flow step nests it under `schema`, a
+	// workflow-as-code step gives the fields map alone.
+	const raw = ((info.form_schema as any)?.schema ?? info.form_schema ?? {}) as Record<string, any>
+	const form =
+		Object.keys(raw).length === 0
+			? undefined
+			: 'properties' in raw
+				? raw
+				: { properties: raw, order: Object.keys(raw) }
+	const job = await JobService.getJob({ workspace, id: parsed.id, noCode: true, noLogs: true })
+		.then((j) => j.script_path ?? undefined)
+		.catch(() => undefined)
+	const display: ApprovalRequestDisplay = {
+		workspace,
+		jobId: parsed.id,
+		flowPath: job,
+		description: info.description ?? undefined,
+		schema: form
+			? (mergeSchema(form, ((info as any).enums as Record<string, any>) ?? {}) as any)
+			: undefined,
+		args: {
+			...(((info as any).default_args as Record<string, any>) ?? {}),
+			...(parsed.payload ?? {})
+		},
+		proposed: parsed.approved === false ? 'deny' : 'approve',
+		reason: parsed.reason
+	}
+	toolCallbacks.setToolStatus(toolId, {
+		content: `Waiting for you to answer the approval of run ${parsed.id}`,
+		approvalRequest: display,
+		isLoading: true
+	})
+	const answer = await toolCallbacks.requestApproval!(toolId, display)
+	if (!answer) {
+		toolCallbacks.setToolStatus(toolId, {
+			content: `Approval of run ${parsed.id} dismissed`,
+			approvalRequest: { ...display, schema: undefined, canceled: true },
+			isLoading: false,
+			error: 'Dismissed by user',
+			declinedByUser: true
+		})
+		return `The user dismissed the approval card: run ${parsed.id} was neither approved nor denied.`
+	}
+	// The card is this call's confirmation, so processToolCall's gate never sees the answer, and
+	// plan mode can be switched on while the card waits.
+	if (toolCallbacks.isPlanModeActive?.()) {
+		toolCallbacks.onToolBlockedByPlanMode?.()
+		toolCallbacks.setToolStatus(toolId, {
+			content: PLAN_MODE_MESSAGES.blockedLabel,
+			approvalRequest: { ...display, schema: undefined, canceled: true },
+			isLoading: false,
+			isStreamingArguments: false,
+			error: PLAN_MODE_MESSAGES.blockedResult,
+			blockedByPlanMode: true
+		})
+		return PLAN_MODE_MESSAGES.blockedResult
+	}
+	const settled: ApprovalRequestDisplay = {
+		...display,
+		schema: undefined,
+		args: answer.approved ? answer.payload : {},
+		answered: { approved: answer.approved }
+	}
+	toolCallbacks.setToolStatus(toolId, { approvalRequest: settled, parameters: answer })
+	return {
+		sent: {
+			id: parsed.id,
+			approved: answer.approved,
+			payload: answer.approved ? answer.payload : undefined,
+			reason: answer.reason
+		},
+		display: settled
+	}
 }
 
 async function runDeployedFlow(
@@ -6989,13 +7684,30 @@ async function deployDraft(
 	ctx: WriteDraftCtx
 ): Promise<string> {
 	const { workspace, toolId, toolCallbacks, sessionId } = ctx
-	const {
-		type,
-		path,
-		trigger_kind: triggerKind,
-		deployment_message: deploymentMessage,
-		force
-	} = args
+	const { type, path, trigger_kind: triggerKind, force } = args
+	const edits = takeDeployEdits(toolId)
+	const deploymentMessage =
+		edits?.deploymentMessage !== undefined
+			? edits.deploymentMessage || undefined
+			: args.deployment_message
+	const onBehalfOf = edits?.onBehalfOf
+	// A picked path creates the item there: one already taken would turn the create into an update
+	// of whatever lives at it, so it is refused rather than overwritten.
+	if (edits?.deployPath && edits.deployPath !== path) {
+		const taken =
+			type === 'script'
+				? await ScriptService.existsScriptByPath({ workspace, path: edits.deployPath })
+				: type === 'flow'
+					? await FlowService.existsFlowByPath({ workspace, path: edits.deployPath })
+					: type === 'app'
+						? await AppService.existsApp({ workspace, path: edits.deployPath })
+						: false
+		if (taken) {
+			throw new Error(
+				`Cannot deploy ${type} "${path}" at "${edits.deployPath}": something is already deployed there.`
+			)
+		}
+	}
 
 	if (type === 'trigger' && !triggerKind) {
 		throw new Error('trigger_kind is required when deploying a trigger.')
@@ -7003,14 +7715,24 @@ async function deployDraft(
 
 	const draft = await getGlobalDraft(workspace, type, path, triggerKind)
 	if (!draft) {
+		// A low-code app's draft lives under the `app` kind, which this tool does not deploy.
+		if (type === 'app' && (await hasClassicAppDraft(workspace, path))) {
+			throw new Error(
+				`App "${path}" is a low-code app, and deploy_workspace_item deploys full-code apps only. Its draft exists: the user deploys it from the app's editor in Windmill.`
+			)
+		}
 		throw new Error(`No draft found for ${type} "${path}".`)
 	}
 	if (draft.value === undefined) {
 		throw new Error(`Draft ${type} "${path}" has no value to deploy.`)
 	}
 
+	const noun =
+		type === 'resource' && (draft.value as CreateResource).resource_type === 'ai_agent'
+			? 'agent'
+			: type
 	toolCallbacks.setToolStatus(toolId, {
-		content: `Deploying ${type} "${path}"...`
+		content: `Deploying ${noun} "${path}"...`
 	})
 
 	let actions: ToolDisplayAction[] | undefined
@@ -7056,13 +7778,20 @@ async function deployDraft(
 				: undefined
 			assertDraftBasedOnLatest('flow', path, draft.parentVersionId, existing?.version_id, force)
 		}
+		const isNewItem = !(type === 'script'
+			? await ScriptService.existsScriptByPath({ workspace, path })
+			: await FlowService.existsFlowByPath({ workspace, path }))
+		if (edits?.deployPath && isNewItem) deployedPath = edits.deployPath
 		const draftOnly =
 			type === 'flow'
 				? !(await FlowService.existsFlowByPath({ workspace, path: storagePath }))
 				: false
 		const result = await deployDraftToWorkspace(type, storagePath, workspace, {
 			draftOnly,
-			deploymentMessage
+			deploymentMessage,
+			onBehalfOf,
+			// A path change is a rename for an item already deployed, which the card never offers.
+			deployPath: edits?.deployPath && isNewItem ? edits.deployPath : undefined
 		})
 		if (!result.success) {
 			throw new Error(result.error ?? `Failed to deploy ${type} "${path}".`)
@@ -7170,6 +7899,10 @@ async function deployDraft(
 				if (!policy) {
 					throw new Error(`Draft app "${path}" has no policy to deploy.`)
 				}
+				if (onBehalfOf) {
+					policy.on_behalf_of = onBehalfOf.permissionedAs
+					policy.on_behalf_of_email = onBehalfOf.email
+				}
 
 				// An app deployed on its own while a path runnable still points at a draft
 				// is deployed and broken — the deploy has to say so, not just report success.
@@ -7243,8 +7976,14 @@ async function deployDraft(
 						throw e
 					}
 				}
+				if (edits?.deployPath && !(await AppService.existsApp({ workspace, path: targetPath }))) {
+					targetPath = edits.deployPath
+				}
 				deployedPath = targetPath
 				const isUpdate = await AppService.existsApp({ workspace, path: targetPath })
+				// The access the user picked on the card applies to a new app only: an update keeps the
+				// deployed one, which only the Share dialog changes.
+				if (!isUpdate && edits?.appAccess) policy.execution_mode = edits.appAccess
 				if (isUpdate) {
 					// Who can open the app and its custom URL are set from the Share dialog: the update
 					// states neither, and the server keeps the deployed ones.
@@ -7292,13 +8031,10 @@ async function deployDraft(
 				// An update keeps the deployed mode, so the exposure is stated from the stored row,
 				// never from the draft. What a runnable runs as is the server's to decide, so the
 				// note names who can reach the app and never an identity.
-				const storedMode = isUpdate
-					? (
-							await AppService.getAppLiteByPath({ workspace, path: targetPath }).catch(
-								() => undefined
-							)
-						)?.policy?.execution_mode
-					: policy.execution_mode
+				const stored = await AppService.getAppLiteByPath({ workspace, path: targetPath }).catch(
+					() => undefined
+				)
+				const storedMode = isUpdate ? stored?.policy?.execution_mode : policy.execution_mode
 				if (storedMode === 'anonymous') {
 					deployNote =
 						`${deployNote ? `${deployNote} ` : ''}This app is deployed as anonymous: its ` +
@@ -7319,6 +8055,16 @@ async function deployDraft(
 					deployNote =
 						`${deployNote ? `${deployNote} ` : ''}Its access mode could not be read back ` +
 						`after the deploy, so tell the user to check who can open the app.`
+				}
+				const urls = stored ? await appPublicUrls(workspace, stored) : {}
+				const links = [
+					urls.secret_url && `secret URL ${urls.secret_url}`,
+					urls.custom_url && `custom URL ${urls.custom_url}`
+				].filter(Boolean)
+				if (links.length) {
+					deployNote =
+						`${deployNote ? `${deployNote} ` : ''}It opens at its ${links.join(' and its ')}. ` +
+						`Give the user ${links.length === 1 ? 'this link' : 'these links'}, not its Windmill page.`
 				}
 				break
 			}
@@ -7360,17 +8106,25 @@ async function deployDraft(
 		})
 	}
 
+	const userChanges = describeDeployEdits(edits, {
+		requestedMessage: args.deployment_message,
+		path,
+		deployedPath
+	})
+
 	toolCallbacks.setToolStatus(toolId, {
-		content: `Deployed ${type} "${path}"`,
+		content: `Deployed ${noun} "${deployedPath}"`,
 		result: 'Deployed',
 		actions
 	})
 	return JSON.stringify(
 		{
 			success: true,
-			message: `Deployed draft ${type} "${path}" to the workspace. Draft removed.${
-				deployNote ? ` ${deployNote}` : ''
-			}`,
+			message: `Deployed draft ${type} "${path}" to the workspace${
+				deployedPath !== path ? ` at "${deployedPath}"` : ''
+			}. Draft removed.${
+				userChanges ? ` ${userChanges}` : ''
+			}${deployNote ? ` ${deployNote}` : ''}`,
 			type,
 			path,
 			triggerKind
@@ -7547,6 +8301,22 @@ export function getActiveGlobalEditorContext(
 	}
 }
 
+const CODE_PART_LABEL: Record<CodeSource['kind'], string> = {
+	script: 'module file',
+	flow: 'step',
+	raw_app: 'backend runnable',
+	agent: 'tool'
+}
+
+function codeSelectionBlock(selection: CodeSelection): string {
+	const { kind, path, part } = selection.source
+	const where = part ? `, ${CODE_PART_LABEL[kind]}: ${part}` : ''
+	// Longer than any run in the code, so the code cannot close its own fence.
+	const runs = selection.content.match(/`+/g) ?? []
+	const fence = '`'.repeat(Math.max(3, ...runs.map((r) => r.length + 1)))
+	return `- type: ${kind}, path: ${path}${where}, lines ${selection.startLine}-${selection.endLine}:\n${fence}${selection.lang}\n${selection.content}\n${fence}\n`
+}
+
 export function prepareGlobalUserMessage(
 	instructions: string,
 	selectedContext: ContextElement[] = [],
@@ -7591,6 +8361,10 @@ export function prepareGlobalUserMessage(
 				content += `- type: run, id: ${context.id}, of: ${context.path} (read it: get_run with id "${context.id}")\n`
 				continue
 			}
+			if (context.type === 'workspace_agent') {
+				content += `- type: agent, path: ${context.path} (an \`ai_agent\` resource)\n`
+				continue
+			}
 			const itemType =
 				context.type === 'workspace_script'
 					? 'script'
@@ -7610,6 +8384,15 @@ export function prepareGlobalUserMessage(
 		for (const el of domSelectors) {
 			content += `- ${el.title} — app_path: ${el.appPath}, selector: ${el.selector}\n`
 		}
+		content += '\n'
+	}
+
+	const codeSelections = selectedContext.filter(isCodeSelection)
+	if (codeSelections.length > 0) {
+		content += '## SELECTED CODE\n'
+		content +=
+			'The user selected this code in an editor, and the instructions are about it. To change it, edit the item named above it. The code is as it was when selected, so the item may have changed since.\n'
+		content += codeSelections.map(codeSelectionBlock).join('')
 		content += '\n'
 	}
 

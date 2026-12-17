@@ -6,6 +6,8 @@
 	import { thinkingPreferences } from './thinkingPreferences.svelte'
 	import CodeDisplay from './script/CodeDisplay.svelte'
 	import LinkRenderer from './LinkRenderer.svelte'
+	import MarkdownImage from './MarkdownImage.svelte'
+	import { messageS3Object } from './messageS3Object'
 	import {
 		extractCandidatePaths,
 		remarkWindmillPaths,
@@ -87,22 +89,15 @@
 
 	// A flow step can return a file rather than text; the raw JSON would be
 	// unreadable, so hand it to the result viewer instead of the markdown renderer.
-	const s3Object = $derived.by(() => {
-		if (!message.content.startsWith('{')) return undefined
-		try {
-			const parsed = JSON.parse(message.content)
-			return parsed?.type === 'windmill_s3_object' && parsed?.s3 ? parsed : undefined
-		} catch {
-			return undefined
-		}
-	})
+	const s3Object = $derived(messageS3Object(message.content))
 
 	const candidatePaths = $derived(extractCandidatePaths(message.content))
-	const reasoningPlugins = [gfmPlugin(), { renderer: { a: LinkRenderer } }]
+	const reasoningPlugins = [gfmPlugin(), { renderer: { a: LinkRenderer, img: MarkdownImage } }]
 	const rendererPlugin = {
 		renderer: {
 			pre: CodeDisplay,
-			a: LinkRenderer
+			a: LinkRenderer,
+			img: MarkdownImage
 		}
 	}
 
@@ -174,12 +169,14 @@
 {/if}
 
 {#if message.content && showActions}
-	<!-- Kept in flow while invisible, so revealing it on hover does not nudge the message
-	     below. A thinking-only row has no answer to copy, and its run's last answer links the run. -->
+	<!-- Zero height in the layout (h-4 = -mt-1 + -mb-3): it draws in the answer's bottom
+	     padding and the gap below the turn, so a turn's last answer is spaced like any other
+	     message. A thinking-only row has no answer to copy, and its run's last answer links
+	     the run. -->
 	<div
-		class="flex items-center gap-2 text-2xs text-tertiary opacity-0 transition-opacity duration-150 group-hover/answer:opacity-100 focus-within:opacity-100"
+		class="flex items-center gap-2 h-4 -mt-1 -mb-3 text-2xs text-tertiary opacity-0 transition-opacity duration-150 group-hover/answer:opacity-100 focus-within:opacity-100"
 	>
-		<CopyButton value={message.content} title="Copy answer" class="-ml-1" />
+		<CopyButton value={message.content} title="Copy answer" class="-ml-1" btnClasses="h-4" />
 		{#if timestamp}
 			<span>{timestamp}</span>
 		{/if}

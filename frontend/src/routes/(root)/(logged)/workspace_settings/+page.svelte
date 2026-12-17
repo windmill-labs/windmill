@@ -29,8 +29,13 @@
 	import ForkMemberSettings from '$lib/components/settings/ForkMemberSettings.svelte'
 	import SettingsPageHeader from '$lib/components/settings/SettingsPageHeader.svelte'
 	import MemberWorkspaceSettings from '$lib/components/settings/MemberWorkspaceSettings.svelte'
-	import { WORKSPACE_SHOW_SLACK_CMD, WORKSPACE_SHOW_WEBHOOK_CLI_SYNC } from '$lib/consts'
 	import {
+		WORKSPACE_SETTINGS_SECTION_GROUPS,
+		type WorkspaceSectionId,
+		workspaceSettingsSectionId
+	} from '$lib/components/workspaceSettings/workspaceSettingsSections'
+	import {
+		FolderService,
 		OauthService,
 		SlackAgentsService,
 		WorkspaceService,
@@ -41,6 +46,7 @@
 		type GetSettingsResponse
 	} from '$lib/gen'
 	import type { GuestUsage, WorkspaceWebhookEventType } from '$lib/gen'
+	import { apiPath } from '$lib/apiPathParams'
 	import { $WorkspaceWebhookEventType as webhookEventTypeSchema } from '$lib/gen/schemas.gen'
 	import MultiSelect from '$lib/components/select/MultiSelect.svelte'
 	import Checkbox from '$lib/components/common/checkbox/Checkbox.svelte'
@@ -58,9 +64,13 @@
 	import { sendUserToast } from '$lib/toast'
 	import { clone, emptyString, encodeState, hasUnsavedChanges } from '$lib/utils'
 	import { downloadViaClient, shouldDownloadViaClient } from '$lib/utils/downloadFile'
-	import { ExternalLink, Slack, Target } from 'lucide-svelte'
+	import { ArrowLeft, ExternalLink, Slack, Target } from 'lucide-svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
-	import { pageHeader } from '$lib/components/pageHeaderRegistry.svelte'
+	import {
+		pageHeader,
+		type PageHeaderSection,
+		type PageHeaderSubpage
+	} from '$lib/components/pageHeaderRegistry.svelte'
 	import SidebarNavigation from '$lib/components/common/sidebar/SidebarNavigation.svelte'
 
 	import PremiumInfo from '$lib/components/settings/PremiumInfo.svelte'
@@ -83,10 +93,19 @@
 	import VolumeStorageSettings from '$lib/components/workspaceSettings/VolumeStorageSettings.svelte'
 	import GitSyncSection from '$lib/components/git_sync/GitSyncSection.svelte'
 	import Trashbin from '$lib/components/settings/Trashbin.svelte'
-	import { untrack } from 'svelte'
+	import { onDestroy, tick, untrack } from 'svelte'
+	import SettingsSearchInput from '$lib/components/instanceSettings/SettingsSearchInput.svelte'
+	import type { SearchableSettingItem } from '$lib/components/instanceSettings'
+	import {
+		buildWorkspaceSearchableItems,
+		sectionHeaderProps,
+		settingAnchor,
+		settingCardProps,
+		settingKey,
+		workspaceSetting
+	} from '$lib/components/workspaceSettings/workspaceSettings'
 	import { resource } from 'runed'
 	import NativeOAuthCallback from '$lib/components/triggers/native/NativeOAuthCallback.svelte'
-	import { nativeOAuthRedirectUri } from '$lib/components/triggers/native/utils'
 	import type { NativeServiceName } from '$lib/gen'
 	import DbtSettings, {
 		convertDbtSettingsFromBackend,
@@ -105,6 +124,7 @@
 		reconcileAfterWorkspaceChange
 	} from '$lib/components/sessions/sessionState.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
+	import { workspaceIsFork } from '$lib/utils/workspaceHierarchy'
 	import CollapseLink from '$lib/components/CollapseLink.svelte'
 	import SlackAppSetup from '$lib/components/common/slack/SlackAppSetup.svelte'
 	import { validateWebhookUrl, validateEncryptionKey } from '$lib/validators/workspaceSettings'
@@ -124,6 +144,8 @@
 	let teamsInitialPath: string = $state('')
 	let teamsScriptPath: string = $state('')
 	let slack_team_name: string | undefined = $state()
+	let slack_connection_notice: string | undefined = $state()
+	let slack_connection_kind: string | undefined = $state()
 	let teams_team_id: string | undefined = $state()
 	let teams_team_name: string | undefined = $state()
 
@@ -133,13 +155,18 @@
 	let archiveConfirmOpen = $state(false)
 	let deleteConfirmOpen = $state(false)
 	let affectedSessionCount = $state(0)
+	// A root workspace has no parent to fall back on, so archiving or deleting it asks for its
+	// ID typed out; a fork is disposable and keeps the one-click confirm.
+	let typedWorkspaceId = $state('')
 
 	async function openArchiveConfirm() {
 		affectedSessionCount = await countSessionsForWorkspace($workspaceStore ?? '')
+		typedWorkspaceId = ''
 		archiveConfirmOpen = true
 	}
 	async function openDeleteConfirm() {
 		affectedSessionCount = await countSessionsForWorkspace($workspaceStore ?? '')
+		typedWorkspaceId = ''
 		deleteConfirmOpen = true
 	}
 	async function doArchiveWorkspace() {
@@ -200,6 +227,23 @@
 			workspace ? await SlackAgentsService.getSlackAgentsStatus({ workspace }) : undefined
 	)
 
+	// Anyone the slack_bot folder is shared with, past the groups Windmill itself grants it to,
+	// can read the bot token.
+	const SLACK_BOT_PRODUCT_GROUPS = ['g/slack', 'g/error_handler', 'g/variable_expiration_handler']
+	const slackBotTokenReaders = resource(
+		() => (slack_team_name && $workspaceStore ? $workspaceStore : undefined),
+		async (workspace) => {
+			if (!workspace) return []
+			try {
+				const folder = await FolderService.getFolder({ workspace, name: 'slack_bot' })
+				const names = [...folder.owners, ...Object.keys(folder.extra_perms ?? {})]
+				return [...new Set(names)].filter((n) => !SLACK_BOT_PRODUCT_GROUPS.includes(n))
+			} catch {
+				return []
+			}
+		}
+	)
+
 	// Keep slackAppType and useCustomSlackApp in sync
 	$effect(() => {
 		if (slackAppType === 'workspace') {
@@ -251,6 +295,7 @@
 	let errorHandlerDraft: HandlerDraft = $state(cloneHandlerDraft(noErrorHandler))
 	let errorHandlerMutedOnCancel: boolean | undefined = $state(undefined)
 	let errorHandlerMutedOnUserPath: boolean | undefined = $state(undefined)
+	let errorHandlerMutedOnUiRuns: boolean = $state(false)
 	let successHandlerScriptPath: string | undefined = $state(undefined)
 	const noVariableExpirationHandler = handlerDraftFromStored('variableExpiration', undefined)
 	let variableExpirationDraft: HandlerDraft = $state(cloneHandlerDraft(noVariableExpirationHandler))
@@ -331,6 +376,7 @@
 	let initialErrorHandlerDraft: HandlerDraft = $state(cloneHandlerDraft(noErrorHandler))
 	let initialErrorHandlerMutedOnCancel: boolean | undefined = $state(undefined)
 	let initialErrorHandlerMutedOnUserPath: boolean | undefined = $state(undefined)
+	let initialErrorHandlerMutedOnUiRuns: boolean = $state(false)
 
 	// Track initial success handler for unsaved changes detection
 	let initialSuccessHandlerScriptPath: string | undefined = $state(undefined)
@@ -495,6 +541,14 @@
 		}
 	})
 	const currentWorkspace = $derived($userWorkspaces.find((w) => w.id === $workspaceStore))
+	// A dev workspace has a parent too but is long-lived, so only a plain fork skips typing the ID.
+	const requiresTypedWorkspaceId = $derived(
+		!workspaceIsFork($workspaceStore, $userWorkspaces) || !!currentWorkspace?.is_dev_workspace
+	)
+	const typedWorkspaceIdMatches = $derived(
+		!requiresTypedWorkspaceId || typedWorkspaceId.trim() === ($workspaceStore ?? '')
+	)
+	const isSpecialWorkspace = $derived($workspaceStore === 'admins')
 
 	// The deploy filters configure what may be promoted into the parent, so they only mean
 	// something for a fork. A root workspace deploys nowhere by lineage.
@@ -595,19 +649,12 @@
 			| 'dependencies'
 			| 'rulesets'
 			| 'shared_ui'
-		// Both 'slack' and 'teams' URLs map to 'slack' tab
-		if (selectedTab === 'teams') {
-			return 'slack'
-		}
-		// Both 'success_handler' and 'error_handler' URLs map to 'error_handler' tab
-		if (selectedTab === 'success_handler') {
-			return 'error_handler'
-		}
-		// The Deployment UI tab was folded into Dev workspace; keep its links working.
-		if (selectedTab === 'deploy_to') {
-			return 'dev_workspace'
-		}
-		return selectedTab || 'users'
+		return selectedTab
+			? (workspaceSettingsSectionId(selectedTab) as Exclude<
+					typeof selectedTab,
+					'teams' | 'success_handler' | 'deploy_to'
+				>)
+			: 'users'
 	})
 
 	let slack_tabs: 'slack_commands' | 'teams_commands' = $derived(
@@ -834,6 +881,8 @@
 				})
 			])
 		slack_team_name = settings.slack_name
+		slack_connection_notice = settings.slack_connection_notice
+		slack_connection_kind = settings.slack_connection_kind
 		teams_team_id = settings.teams_team_id
 		teams_team_name = settings.teams_team_name
 		const commandScript = settings.teams_command_script || settings.slack_command_script
@@ -852,11 +901,18 @@
 		usesInstanceAiConfig = copilotSettingsState.uses_instance_ai_config
 		instanceAiSummary = copilotSettingsState.instance_ai_summary
 		const errorHandler = settings.error_handler as
-			| { path?: string; extra_args?: any; muted_on_cancel?: boolean; muted_on_user_path?: boolean }
+			| {
+					path?: string
+					extra_args?: any
+					muted_on_cancel?: boolean
+					muted_on_user_path?: boolean
+					muted_on_ui_runs?: boolean
+			  }
 			| undefined
 		const errorHandlerPath = errorHandler?.path ?? ''
 		errorHandlerMutedOnCancel = errorHandler?.muted_on_cancel
 		errorHandlerMutedOnUserPath = errorHandler?.muted_on_user_path
+		errorHandlerMutedOnUiRuns = errorHandler?.muted_on_ui_runs ?? false
 		criticalAlertUIMuted = settings.mute_critical_alerts
 		initialCriticalAlertUIMuted = settings.mute_critical_alerts
 		publicAppRateLimitPerMinute = settings.public_app_execution_limit_per_minute ?? undefined
@@ -920,7 +976,7 @@
 		if (settings.deploy_ui != undefined && settings.deploy_ui != null) {
 			deployUiSettings = {
 				include_path:
-					(settings.deploy_ui.include_path?.length ?? 0 > 0)
+					(settings.deploy_ui.include_path?.length ?? 0) > 0
 						? (settings.deploy_ui.include_path ?? [])
 						: [],
 				include_type: {
@@ -951,6 +1007,7 @@
 		initialErrorHandlerDraft = cloneHandlerDraft(errorHandlerDraft)
 		initialErrorHandlerMutedOnCancel = errorHandlerMutedOnCancel
 		initialErrorHandlerMutedOnUserPath = errorHandlerMutedOnUserPath
+		initialErrorHandlerMutedOnUiRuns = errorHandlerMutedOnUiRuns
 
 		// Store initial success handler state for unsaved changes detection
 		initialSuccessHandlerScriptPath = successHandlerScriptPath
@@ -991,6 +1048,8 @@
 		}
 	}
 
+	let confirmSlackAppDelete = $state(false)
+
 	async function saveAndConnectSlack(): Promise<void> {
 		if (!$workspaceStore) return
 
@@ -1020,16 +1079,24 @@
 			}
 
 			// Redirect to OAuth flow
-			window.location.href = `/api/oauth/connect_slack?workspace=${$workspaceStore}${slackAgents ? '&agents=true' : ''}`
+			window.location.href = `/api/oauth/connect_slack?workspace=${encodeURIComponent($workspaceStore)}${slackAgents ? '&agents=true' : ''}`
 		} catch (e) {
 			sendUserToast('Failed to save Slack OAuth configuration', true)
 			console.error(e)
 		}
 	}
 
-	async function saveSlackSigningSecret(): Promise<void> {
+	let confirmSigningSecretRemoval = $state(false)
+	const secretRemovalDisconnects = $derived(slack_connection_kind === 'own')
+
+	async function saveSlackSigningSecret(confirmed = false): Promise<void> {
 		if (!$workspaceStore) return
 		const secret = slackSigningSecret.trim() || null
+		if (!secret && secretRemovalDisconnects && !confirmed) {
+			confirmSigningSecretRemoval = true
+			return
+		}
+		confirmSigningSecretRemoval = false
 		try {
 			await WorkspaceService.setWorkspaceSlackSigningSecret({
 				workspace: $workspaceStore,
@@ -1037,6 +1104,9 @@
 			})
 			slackSigningSecret = ''
 			slackSigningSecretSet = !!secret
+			if (!secret && secretRemovalDisconnects) {
+				await loadSettings()
+			}
 			sendUserToast(secret ? 'Signing secret saved' : 'Signing secret removed')
 		} catch (e) {
 			sendUserToast('Failed to save the signing secret', true)
@@ -1044,8 +1114,13 @@
 		}
 	}
 
-	async function deleteSlackOAuthConfig(): Promise<void> {
+	async function deleteSlackOAuthConfig(confirmed = false): Promise<void> {
 		if (!$workspaceStore) return
+		if (!confirmed) {
+			confirmSlackAppDelete = true
+			return
+		}
+		confirmSlackAppDelete = false
 
 		try {
 			// Delete workspace OAuth config
@@ -1129,6 +1204,7 @@
 					extra_args: handler.args,
 					muted_on_cancel: errorHandlerMutedOnCancel,
 					muted_on_user_path: errorHandlerMutedOnUserPath,
+					muted_on_ui_runs: errorHandlerMutedOnUiRuns,
 					fallback_to_instance_alerts: false
 				}
 			})
@@ -1165,6 +1241,8 @@
 		)
 		initialErrorHandlerMutedOnCancel = errorHandlerMutedOnCancel
 		initialErrorHandlerMutedOnUserPath = errorHandlerMutedOnUserPath
+		initialErrorHandlerMutedOnUiRuns = handler.path ? errorHandlerMutedOnUiRuns : false
+		errorHandlerMutedOnUiRuns = initialErrorHandlerMutedOnUiRuns
 	}
 
 	async function editVariableExpirationHandler() {
@@ -1399,13 +1477,15 @@
 	function errorHandlerSettingsValue(
 		draft: HandlerDraft,
 		mutedOnCancel: boolean | undefined,
-		mutedOnUserPath: boolean | undefined
+		mutedOnUserPath: boolean | undefined,
+		mutedOnUiRuns: boolean
 	) {
 		return {
 			errorHandler: handlerDraftToStored(draft),
 			fallbackToInstanceAlerts: draft.selected === 'instance_alerts',
 			errorHandlerMutedOnCancel: mutedOnCancel,
-			errorHandlerMutedOnUserPath: mutedOnUserPath
+			errorHandlerMutedOnUserPath: mutedOnUserPath,
+			errorHandlerMutedOnUiRuns: mutedOnUiRuns
 		}
 	}
 
@@ -1415,12 +1495,14 @@
 			savedValue: errorHandlerSettingsValue(
 				initialErrorHandlerDraft,
 				initialErrorHandlerMutedOnCancel,
-				initialErrorHandlerMutedOnUserPath
+				initialErrorHandlerMutedOnUserPath,
+				initialErrorHandlerMutedOnUiRuns
 			),
 			modifiedValue: errorHandlerSettingsValue(
 				errorHandlerDraft,
 				errorHandlerMutedOnCancel,
-				errorHandlerMutedOnUserPath
+				errorHandlerMutedOnUserPath,
+				errorHandlerMutedOnUiRuns
 			)
 		}
 	}
@@ -1430,6 +1512,7 @@
 		errorHandlerDraft = cloneHandlerDraft(initialErrorHandlerDraft)
 		errorHandlerMutedOnCancel = initialErrorHandlerMutedOnCancel
 		errorHandlerMutedOnUserPath = initialErrorHandlerMutedOnUserPath
+		errorHandlerMutedOnUiRuns = initialErrorHandlerMutedOnUiRuns
 	}
 
 	// Combined function to check for unsaved changes across all tabs
@@ -1548,200 +1631,17 @@
 		}
 	}
 
-	// Navigation groups for sidebar
-	const adminNavigationGroups = $derived([
-		{
-			items: [
-				{
-					id: 'general',
-					label: 'General',
-					aiId: 'workspace-settings-general',
-					aiDescription: 'General workspace settings'
-				},
-				{
-					id: 'users',
-					label: 'Users',
-					aiId: 'workspace-settings-users',
-					aiDescription: 'Users workspace settings'
-				},
-				{
-					id: 'ai',
-					label: 'Windmill AI',
-					aiId: 'workspace-settings-ai',
-					aiDescription: 'Windmill AI workspace settings'
-				},
-				{
-					id: 'premium',
-					label: 'Premium plans',
-					aiId: 'workspace-settings-premium',
-					aiDescription: 'Premium plans workspace settings',
-					showIf: isCloudHosted()
-				}
-			]
-		},
-		{
-			title: 'Git & deployment',
-			items: [
-				{
-					id: 'git_sync',
-					label: 'Git sync',
-					aiId: 'workspace-settings-git-sync',
-					aiDescription: 'Git sync workspace settings',
-					isEE: true
-				},
-				{
-					id: 'dev_workspace',
-					label: 'Dev workspace',
-					aiId: 'workspace-settings-dev-workspace',
-					aiDescription:
-						'Pair this workspace with a dev workspace (same code, different environment), and choose which items its deploy UI may promote'
-				},
-				{
-					id: 'rulesets',
-					label: 'Rulesets',
-					aiId: 'workspace-settings-rulesets',
-					aiDescription: 'Protection Rulesets workspace settings',
-					isEE: true
-				}
-			]
-		},
-		{
-			title: 'Integrations',
-			items: [
-				{
-					id: 'slack',
-					label: 'Slack / Teams',
-					aiId: 'workspace-settings-slack',
-					aiDescription: 'Slack / Teams workspace settings',
-					showIf: WORKSPACE_SHOW_SLACK_CMD
-				},
-				{
-					id: 'webhook',
-					label: 'Webhook',
-					aiId: 'workspace-settings-webhook',
-					aiDescription: 'Webhook workspace settings',
-					showIf: WORKSPACE_SHOW_WEBHOOK_CLI_SYNC && !isCloudHosted()
-				},
-				{
-					id: 'native_triggers',
-					label: 'Native triggers',
-					aiId: 'workspace-settings-integrations',
-					aiDescription: 'Workspace integrations for native triggers'
-				}
-			]
-		},
-		{
-			title: 'Hooks',
-			items: [
-				{
-					id: 'error_handler',
-					label: 'Error / success handler',
-					aiId: 'workspace-settings-error-handler',
-					aiDescription: 'Error and success handler workspace settings',
-					isEE: true
-				},
-				{
-					id: 'variable_expiration',
-					label: 'Variable expiration',
-					aiId: 'workspace-settings-variable-expiration',
-					aiDescription:
-						'Runnable executed when a variable value is about to expire, so the value can be rotated'
-				},
-				{
-					id: 'critical_alerts',
-					label: 'Critical alerts',
-					aiId: 'workspace-settings-critical-alerts',
-					aiDescription: 'Critical alerts workspace settings',
-					isEE: true
-				}
-			]
-		},
-		{
-			title: 'Data & storage',
-			items: [
-				{
-					id: 'windmill_data_tables',
-					label: 'Data tables',
-					aiId: 'workspace-settings-windmill-data-tables',
-					aiDescription: 'Data tables workspace settings'
-				},
-				{
-					id: 'windmill_lfs',
-					label: 'Object storage (S3)',
-					aiId: 'workspace-settings-windmill-lfs',
-					aiDescription: 'Object Storage (S3) workspace settings'
-				},
-				{
-					id: 'volume_storage',
-					label: 'Volumes',
-					aiId: 'workspace-settings-volume-storage',
-					aiDescription: 'Volume storage workspace settings'
-				},
-				{
-					id: 'ducklake',
-					label: 'Ducklake',
-					aiId: 'workspace-settings-ducklake',
-					aiDescription: 'Ducklake workspace settings'
-				},
-				{
-					id: 'dbt',
-					label: 'dbt',
-					aiId: 'workspace-settings-dbt',
-					aiDescription: 'dbt warehouses workspace settings'
-				}
-			]
-		},
-		{
-			title: 'Advanced',
-			items: [
-				{
-					id: 'default_app',
-					label: 'Apps',
-					aiId: 'workspace-settings-apps',
-					aiDescription: 'Apps workspace settings',
-					isEE: true
-				},
-				{
-					id: 'shared_ui',
-					label: 'Shared UI folder',
-					aiId: 'workspace-settings-shared-ui',
-					aiDescription: 'Shared frontend folder usable by raw apps'
-				},
-				{
-					id: 'dependencies',
-					label: 'Dependencies',
-					aiId: 'workspace-settings-dependencies',
-					aiDescription: 'Workspace dependencies settings'
-				},
-				{
-					id: 'encryption',
-					label: 'Encryption',
-					aiId: 'workspace-settings-encryption',
-					aiDescription: 'Encryption workspace settings'
-				},
-				{
-					id: 'trashbin',
-					label: 'Trashbin',
-					aiId: 'workspace-settings-trashbin',
-					aiDescription: 'Trashbin for recently deleted items'
-				}
-			]
-		}
-	])
-
 	// A fork's creator manages its members through the same screen, but nothing else about the
 	// workspace is theirs to change, so they get the Members entry alone.
 	const navigationGroups = $derived(
 		canAdmin
-			? adminNavigationGroups
+			? WORKSPACE_SETTINGS_SECTION_GROUPS
 			: [
 					{
 						items: [
 							{
 								id: 'users',
-								label: 'Members',
-								aiId: 'workspace-settings-users',
-								aiDescription: 'Members of the fork you created'
+								label: 'Members'
 							}
 						]
 					}
@@ -1765,47 +1665,204 @@
 		params.set('tab', id)
 		return `?${params.toString()}`
 	}
+	function sectionListHref(): string {
+		const params = new URLSearchParams($page.url.searchParams)
+		params.delete('tab')
+		const query = params.toString()
+		return query ? `?${query}` : WORKSPACE_SETTINGS_PATH
+	}
+
+	// Below 768px (Tailwind `md`) the sidebar would leave a phone or a session preview a sliver for
+	// the settings, so the list and the section become two pages. Measured on the page's own box
+	// rather than the viewport: the app's sidebar takes its share of a viewport first.
+	let layoutWidth = $state(window.innerWidth)
+	type SectionEntry = {
+		id: WorkspaceSectionId
+		label: string
+		showIf?: boolean
+		disabled?: boolean
+	}
+	const sectionGroups = $derived(
+		navigationGroups.map((g) => ({
+			title: g.title as string | undefined,
+			items: (g.items as SectionEntry[]).filter((i) => i.showIf !== false)
+		}))
+	)
+	const visibleSections = $derived(sectionGroups.flatMap((g) => g.items))
+	const searchableItems = $derived(buildWorkspaceSearchableItems(sectionGroups, {
+			eeFork: showDeployToTab && !!$enterpriseLicense
+		}))
+	let scrollTimeout: ReturnType<typeof setTimeout> | undefined
+	let highlightTimeout: ReturnType<typeof setTimeout> | undefined
+	let highlighted: Element | undefined
+	function clearSearchHighlight() {
+		clearTimeout(scrollTimeout)
+		clearTimeout(highlightTimeout)
+		highlighted?.classList.remove('setting-highlight')
+		highlighted = undefined
+	}
+	async function handleSearchSelect(item: SearchableSettingItem) {
+		clearSearchHighlight()
+		await goto(tabHref(item.tabId))
+		if (!item.settingKey) return
+		await tick()
+		// The unsaved-changes modal holds the navigation until the user answers it, so wait for the
+		// section to be on screen before the 3s allowed for blocks that mount once their data loads
+		// (pending invites, AI overrides). A block that never appears leaves the section at its top.
+		const tabDeadline = Date.now() + 60_000
+		let deadline: number | undefined
+		const reveal = () => {
+			if ($page.url.searchParams.get('tab') !== item.tabId) {
+				if (Date.now() < tabDeadline) scrollTimeout = setTimeout(reveal, 100)
+				return
+			}
+			deadline ??= Date.now() + 3000
+			const el = document.querySelector(`[data-setting-key="${item.settingKey}"]`)
+			if (!el) {
+				if (Date.now() < deadline) scrollTimeout = setTimeout(reveal, 100)
+				return
+			}
+			el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+			el.classList.add('setting-highlight')
+			highlighted = el
+			highlightTimeout = setTimeout(clearSearchHighlight, 2500)
+		}
+		scrollTimeout = setTimeout(reveal, 100)
+	}
+	onDestroy(clearSearchHighlight)
+	const pagedLayout = $derived(layoutWidth < 768 && !showYaml && visibleSections.length > 1)
+	// The URL says which page is on screen, so the browser's back button returns to the list and
+	// a link to a section opens on it. Wide, a missing `tab` still means the default section.
+	const sectionOpen = $derived($page.url.searchParams.has('tab'))
+	// The list and the section slide between each other the way `PagedContent` pages do: the
+	// page arriving travels a quarter of the box and fades in, the page leaving vanishes at once
+	// so it never ghosts over the one arriving. `side` is where a hidden page waits.
+	function slidingPage(shown: boolean, side: -1 | 1): string {
+		const offset = shown ? '' : side < 0 ? '-translate-x-1/4' : 'translate-x-1/4'
+		return `absolute inset-0 motion-reduce:!transition-none ${offset} ${shown ? '' : 'opacity-0 pointer-events-none'}`
+	}
+	function slideTransition(shown: boolean): string {
+		return `transform 130ms ease-out, opacity ${shown ? '90ms' : '0s'} ease-out`
+	}
+	// None for a single section (a fork owner's Members): Workspace settings is admin-only, so the
+	// picker has no branch to list it under.
+	const subpages: PageHeaderSubpage[] | undefined = $derived(
+		visibleSections.length < 2
+			? undefined
+			: sectionGroups.flatMap((group) =>
+					group.items.map((i) => ({
+						label: i.label,
+						href: WORKSPACE_SETTINGS_PATH + tabHref(i.id),
+						group: group.title,
+						current: i.id === tab,
+						disabled: i.disabled
+					}))
+				)
+	)
+	const headerSection: PageHeaderSection | undefined = $derived(
+		showYaml
+			? { parent: 'Workspace settings', label: 'YAML' }
+			: pagedLayout
+				? sectionOpen && tabLabel
+					? {
+							parent: 'Workspace settings',
+							parentHref: sectionListHref(),
+							label: tabLabel,
+							subpages
+						}
+					: undefined
+				: tabLabel
+					? { parent: 'Workspace settings', label: tabLabel, subpages }
+					: undefined
+	)
 </script>
 
 <CenteredPage wrapperClasses="pb-0 h-full" handleOverflow={false} class="flex flex-col h-full">
 	{#if nativeOAuthService}
-		<NativeOAuthCallback redirectUri={nativeOAuthRedirectUri(nativeOAuthService)} />
+		<NativeOAuthCallback />
 	{:else if canAdmin || isForkOwner}
 		<!-- No title of its own: the band already says which workspace's settings these are, and the
 		     two controls that sat beside the title are the page's actions. The panes below scroll
 		     inside themselves, so the bar keeps its edge at rest rather than only under a scroll. -->
 		<PageHeaderContent
-			section={showYaml
-				? { parent: 'Workspace settings', label: 'YAML' }
-				: tabLabel
-					? { parent: 'Workspace settings', label: tabLabel }
-					: undefined}
+			section={headerSection}
 			actions={settingsActions}
 			{sessionSource}
 			actionFolds={1}
 			separator="always"
 		/>
 
-		<div class="flex grow min-h-0 pb-4">
-			<!-- Sidebar Navigation -->
-			<!-- The top padding belongs inside both scrollers, not above them: it is the gap under the
-			     separator at rest, and it has to travel with the content so what scrolls passes under
-			     the line rather than stopping short of it. -->
-			{#if !showYaml}
-				<div class="w-60 shrink-0 h-full overflow-auto pt-6 pb-4 pr-4 -ml-2">
-					<SidebarNavigation
-						groups={navigationGroups}
-						selectedId={tab}
-						onNavigate={(id) => goto(tabHref(id))}
-						itemHref={tabHref}
-					/>
+		<div class="flex grow min-h-0 pb-4" bind:clientWidth={layoutWidth}>
+			<!-- One tree for both layouts, which differ only in classes: a section moved to another
+			     parent would be rebuilt, losing the unsaved edits it keeps in its own state.
+			     Narrow, the negative margin undoes CenteredPage's side padding, which each page puts
+			     back inside its scroller: the box clips, so a scroller inside the padding would have
+			     its scrollbar cut and a gap beside it. -->
+			<div
+				class="flex flex-1 min-w-0 h-full {pagedLayout
+					? 'relative overflow-hidden -mx-4 sm:-mx-6 md:-mx-8'
+					: ''}"
+			>
+				{#if !showYaml}
+					<!-- The top padding belongs inside both scrollers, not above them: it is the gap
+					     under the separator at rest, and it has to travel with the content so what
+					     scrolls passes under the line rather than stopping short of it. Narrow, 8px
+					     short of the page gutter: the entries carry their own. -->
+					<div
+						class={pagedLayout
+							? `${slidingPage(!sectionOpen, -1)} overflow-auto pt-4 pb-4 px-2 sm:px-4 md:px-6`
+							: 'w-60 shrink-0 h-full overflow-auto pt-6 pb-4 pr-4 -ml-2'}
+						style:transition={pagedLayout ? slideTransition(!sectionOpen) : undefined}
+						inert={pagedLayout && sectionOpen}
+					>
+						{#if visibleSections.length > 1}
+							<SettingsSearchInput
+								{searchableItems}
+								onSelect={handleSearchSelect}
+								class="mb-3 ml-2 {pagedLayout ? 'max-w-sm' : ''}"
+							/>
+						{/if}
+						<!-- Capped narrow so a row's hover band stays the size of a menu entry. -->
+						<SidebarNavigation
+							class={pagedLayout ? 'max-w-sm' : ''}
+							groups={navigationGroups}
+							selectedId={pagedLayout && !sectionOpen ? '' : tab}
+							onNavigate={(id) => goto(tabHref(id))}
+							itemHref={tabHref}
+							drillIn={pagedLayout}
+						/>
+					</div>
+				{/if}
+				<div
+					class={pagedLayout ? `${slidingPage(sectionOpen, 1)} flex` : 'flex flex-1 min-w-0 h-full'}
+					style:transition={pagedLayout ? slideTransition(sectionOpen) : undefined}
+					inert={pagedLayout && !sectionOpen}
+				>
+					{@render sectionPane()}
 				</div>
-			{/if}
+			</div>
+		</div>
 
-			<!-- Main Content -->
-			<div class="flex-1 min-w-0 h-full">
-				<div class="h-full overflow-auto">
-					<div class="h-fit px-6 pt-6" style="scrollbar-gutter: stable both-edges;">
+		{#snippet sectionPane()}
+			<div class="flex-1 min-w-0 h-full flex flex-col">
+				{#if pagedLayout}
+					<div class="flex pt-3 px-4 sm:px-6 md:px-8">
+						<Button
+							variant="subtle"
+							unifiedSize="xs"
+							startIcon={{ icon: ArrowLeft }}
+							btnClasses="text-secondary"
+							href={sectionListHref()}
+						>
+							All settings
+						</Button>
+					</div>
+				{/if}
+				<div class="grow min-h-0 overflow-auto">
+					<div
+						class="h-fit {pagedLayout ? 'px-4 sm:px-6 md:px-8 pt-3' : 'px-6 pt-6'}"
+						style="scrollbar-gutter: stable both-edges;"
+					>
 						{#if !loadedSettings}
 							<Skeleton layout={[1, [40]]} />
 						{:else if showYaml}
@@ -1817,11 +1874,7 @@
 								<ForkMemberSettings />
 							{/if}
 						{:else if tab == 'dev_workspace'}
-							<SettingsPageHeader
-								title="Dev workspace"
-								description="Pair this workspace with a dev workspace: the same code with a different environment. Edits are made in the dev workspace and promoted to prod."
-								link="https://www.windmill.dev/docs/core_concepts/staging_prod"
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('dev_workspace')} />
 							<!-- Positioned by DevWorkspaceSetting, not here — see its `deployTarget` prop. -->
 							{#snippet deployTarget()}
 								{#if showDeployToTab}
@@ -1878,10 +1931,7 @@
 								<RemoteDeployTargetSetting />
 							</div>
 						{:else if tab == 'rulesets'}
-							<SettingsPageHeader
-								title="Workspace Protection Rulesets"
-								description="Create and manage protection rules that define restrictions and specify which groups and users can bypass those restrictions. Users not in any bypass list will be subject to the configured rules."
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('rulesets')} />
 							<WorkspaceRulesets />
 						{:else if tab == 'premium'}
 							{#if currentWorkspace?.parent_workspace_id}
@@ -1903,7 +1953,7 @@
 													<Button
 														endIcon={{ icon: ExternalLink }}
 														variant="accent"
-														href="/api/w/{$workspaceStore}/workspaces/billing_portal"
+														href={apiPath`/api/w/${$workspaceStore}/workspaces/billing_portal`}
 													>
 														Customer portal
 													</Button>
@@ -1916,11 +1966,7 @@
 								<PremiumInfo {customer_id} {plan} />
 							{/if}
 						{:else if tab == 'slack'}
-							<SettingsPageHeader
-								title="Workspace connections to Slack and Teams"
-								description="With workspace connections, you can trigger scripts or flows with a '/windmill' command with your Slack or Teams bot or set the workspace error handler to send notifications to your Slack or Teams channel."
-								link="https://www.windmill.dev/docs/core_concepts/error_handling#workspace-error-handler"
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('slack')} />
 							<div class="space-y-6">
 								<Tabs
 									selected={slack_tabs}
@@ -1939,6 +1985,23 @@
 								</Tabs>
 
 								{#if slack_tabs === 'slack_commands'}
+									{#if slack_connection_notice}
+										<Alert
+											type="warning"
+											title="Slack needs attention"
+											class="mb-4"
+											actions={[
+												{
+													label: 'Reconnect Slack',
+													onClick: () => {
+														window.location.href = `/api/oauth/connect_slack${slackAgents ? '?agents=true' : ''}`
+													}
+												}
+											]}
+										>
+											{slack_connection_notice}
+										</Alert>
+									{/if}
 									<ConnectionSection
 										platform="slack"
 										teamName={slack_team_name}
@@ -2036,7 +2099,7 @@
 														<Button
 															unifiedSize="md"
 															variant="default"
-															onclick={saveSlackSigningSecret}
+															onclick={() => saveSlackSigningSecret()}
 															disabled={!slackSigningSecret.trim() && !slackSigningSecretSet}
 														>
 															{slackSigningSecret.trim() || !slackSigningSecretSet
@@ -2116,6 +2179,14 @@
 											{/if}
 										{/snippet}
 									</ConnectionSection>
+									{#if slack_team_name && slackBotTokenReaders.current?.length}
+										<Alert type="warning" title="The Slack bot token is shared beyond Windmill's own groups">
+											The <a href="/folders#f/slack_bot">slack_bot</a> folder, which holds this
+											workspace's Slack bot token, is also shared with
+											{slackBotTokenReaders.current.join(', ')}. Remove them from the folder unless
+											they need to use the bot token.
+										</Alert>
+									{/if}
 									{#if slack_team_name && $workspaceStore}
 										<SlackChannelAgents workspace={$workspaceStore} />
 									{/if}
@@ -2163,11 +2234,7 @@
 								{/if}
 							</div>
 						{:else if tab == 'general'}
-							<SettingsPageHeader
-								title="General"
-								description="Configure general workspace settings."
-								link="https://www.windmill.dev/docs/core_concepts/workspace_settings"
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('general')} />
 
 							{#if isCloudHosted()}
 								<CloudQuotas />
@@ -2180,14 +2247,16 @@
 								<ChangeWorkspaceColor />
 							</div>
 
-							<div class="text-xs font-semibold text-emphasis mt-6 mb-1">Export workspace</div>
-							<div class="flex justify-start">
+							<div class="text-xs font-semibold text-emphasis mt-6 mb-1">
+								{workspaceSetting('export_workspace').label}
+							</div>
+							<div class="flex justify-start" {...settingAnchor('export_workspace')}>
 								{#if shouldDownloadViaClient()}
 									<Button
 										size="sm"
 										on:click={() =>
 											downloadViaClient(
-												`/w/${$workspaceStore ?? ''}/workspaces/tarball?archive_type=zip`,
+												apiPath`/w/${$workspaceStore ?? ''}/workspaces/tarball?archive_type=zip`,
 												`${$workspaceStore ?? 'workspace'}.zip`
 											)}
 									>
@@ -2196,7 +2265,7 @@
 								{:else}
 									<Button
 										size="sm"
-										href="/api/w/{$workspaceStore ?? ''}/workspaces/tarball?archive_type=zip"
+										href={apiPath`/api/w/${$workspaceStore ?? ''}/workspaces/tarball?archive_type=zip`}
 										target="_blank"
 									>
 										Export workspace as zip file
@@ -2205,46 +2274,90 @@
 							</div>
 
 							<div class="mt-12"></div>
-							<span class="text-sm font-semibold text-emphasis">Delete workspace</span>
-							{#if !$superadmin}
-								<p class="text-2xs text-secondary">
-									Only instance superadmins can delete a workspace.
-								</p>
-							{/if}
-							{#if $workspaceStore === 'admins' || $workspaceStore === 'starter'}
-								<p class="text-2xs text-secondary">
-									This workspace cannot be deleted as it has a special function. Consult the
-									documentation for more information.
-								</p>
-							{/if}
-							<div class="flex gap-2">
-								<Button
-									destructive
-									disabled={$workspaceStore === 'admins' || $workspaceStore === 'starter'}
-									unifiedSize="md"
-									btnClasses="mt-2"
-									on:click={openArchiveConfirm}
-								>
-									Archive workspace
-								</Button>
-
-								{#if $superadmin}
-									<Button
-										color="red"
-										disabled={$workspaceStore === 'admins' || $workspaceStore === 'starter'}
-										size="sm"
-										btnClasses="mt-2"
-										on:click={openDeleteConfirm}
+							<Section label="Danger zone">
+								<div class="flex flex-col rounded-md border border-red-300 dark:border-red-400/40">
+									{#if isSpecialWorkspace}
+										<p class="px-4 py-3 text-2xs text-secondary">
+											This workspace cannot be archived or deleted as it has a special function.
+											Consult the documentation for more information.
+										</p>
+									{/if}
+									<div
+										{...settingAnchor('archive_workspace')}
+										class="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 py-3"
 									>
-										Delete workspace (superadmin)
-									</Button>
+										<div class="flex flex-col gap-0.5 flex-1 min-w-60">
+											<span class="text-xs font-semibold text-emphasis"
+												>{workspaceSetting('archive_workspace').label}</span
+											>
+											<span class="text-xs text-secondary">
+												Hides <span class="font-mono">{$workspaceStore}</span> from its members and archives
+												its AI sessions. An instance superadmin can unarchive it from the workspaces
+												page.
+											</span>
+										</div>
+										<Button
+											destructive
+											variant="default"
+											unifiedSize="md"
+											disabled={isSpecialWorkspace}
+											onClick={() => void openArchiveConfirm()}
+										>
+											Archive workspace
+										</Button>
+									</div>
+									<div
+										{...settingAnchor('delete_workspace')}
+										class="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 py-3"
+									>
+										<div class="flex flex-col gap-0.5 flex-1 min-w-60">
+											<span class="text-xs font-semibold text-emphasis"
+												>{workspaceSetting('delete_workspace').label}</span
+											>
+											<span class="text-xs text-secondary">
+												Permanently deletes <span class="font-mono">{$workspaceStore}</span> with
+												its scripts, flows, apps, resources, variables, schedules, run history and
+												AI sessions. This cannot be undone.{#if !$superadmin}
+													Only instance superadmins can delete a workspace.{/if}
+											</span>
+										</div>
+										<Button
+											destructive
+											variant="default"
+											unifiedSize="md"
+											disabled={isSpecialWorkspace || !$superadmin}
+											onClick={() => void openDeleteConfirm()}
+										>
+											Delete workspace
+										</Button>
+									</div>
+								</div>
+							</Section>
+
+							{#snippet typeWorkspaceIdToConfirm()}
+								{#if requiresTypedWorkspaceId}
+									<div class="flex flex-col gap-1 mt-2">
+										<span class="text-xs text-primary">
+											Type <span class="font-mono font-semibold">{$workspaceStore}</span> to confirm.
+										</span>
+										<TextInput
+											bind:value={typedWorkspaceId}
+											inputProps={{
+												type: 'text',
+												autocomplete: 'off',
+												spellcheck: false,
+												'aria-label': 'Workspace ID'
+											}}
+										/>
+									</div>
 								{/if}
-							</div>
+							{/snippet}
 
 							<ConfirmationModal
 								open={archiveConfirmOpen}
 								title="Archive workspace"
 								confirmationText="Archive"
+								confirmDisabled={!typedWorkspaceIdMatches}
 								onConfirmed={async () => {
 									archiveConfirmOpen = false
 									await doArchiveWorkspace()
@@ -2257,6 +2370,7 @@
 											? ` (${affectedSessionCount})`
 											: ''}. Unarchiving the workspace restores them.
 									</span>
+									{@render typeWorkspaceIdToConfirm()}
 								</div>
 							</ConfirmationModal>
 
@@ -2264,6 +2378,7 @@
 								open={deleteConfirmOpen}
 								title="Delete workspace"
 								confirmationText="Delete"
+								confirmDisabled={!typedWorkspaceIdMatches}
 								onConfirmed={async () => {
 									deleteConfirmOpen = false
 									await doDeleteWorkspace()
@@ -2277,19 +2392,13 @@
 											? ` (${affectedSessionCount})`
 											: ''}. This cannot be undone.
 									</span>
+									{@render typeWorkspaceIdToConfirm()}
 								</div>
 							</ConfirmationModal>
 						{:else if tab == 'webhook'}
-							<SettingsPageHeader
-								title="Workspace webhook"
-								description="Connect your Windmill workspace to an external service to sync or get notified about any change."
-								link="https://www.windmill.dev/docs/core_concepts/webhooks#workspace-webhook"
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('webhook')} />
 
-							<SettingCard
-								label="URL to send requests to"
-								description="This URL will be POSTed to with a JSON body depending on the type of event. The type is indicated by the type field. The other fields are dependent on the type."
-							>
+							<SettingCard {...settingCardProps('webhook_url')}>
 								<TextInput
 									bind:value={webhook}
 									inputProps={{
@@ -2302,11 +2411,7 @@
 									<div class="text-xs text-red-600 dark:text-red-400">{webhookValidationError}</div>
 								{/if}
 							</SettingCard>
-							<SettingCard
-								label="Events to send"
-								description="Send every event, or only the categories you select."
-								class="mt-6"
-							>
+							<SettingCard {...settingCardProps('webhook_events')} class="mt-6">
 								<ToggleButtonGroup
 									selected={webhookEvents === undefined ? 'all' : 'selected'}
 									onSelected={(v) => {
@@ -2366,19 +2471,15 @@
 								class="mt-8"
 							/>
 						{:else if tab == 'error_handler'}
-							<SettingsPageHeader
-								title="Workspace error / success handler"
-								description="Configure handlers that automatically execute when scripts or flows in the workspace fail or succeed."
-								link="https://www.windmill.dev/docs/core_concepts/error_handling#workspace-error-handler"
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('error_handler')} />
 							{#if !$enterpriseLicense}
 								<Alert type="warning" title="Workspace error/success handler is an EE feature">
 									Workspace error and success handlers are Windmill EE features.
 								</Alert>
 							{/if}
 
-							<Section label="Error handler">
-								<div class="flex flex-col gap-6">
+							<Section label={workspaceSetting('error_handler').label}>
+								<div class="flex flex-col gap-6" {...settingAnchor('error_handler')}>
 									<ErrorOrRecoveryHandler
 										noMargin
 										isEditable={true}
@@ -2421,12 +2522,22 @@
 											<Toggle
 												disabled={!$enterpriseLicense || errorHandlerChannelMissing}
 												bind:checked={errorHandlerMutedOnCancel}
-												options={{ right: 'Do not run error handler for canceled jobs' }}
+												options={{ right: workspaceSetting('error_handler_muted_on_cancel').label }}
 											/>
 											<Toggle
 												disabled={!$enterpriseLicense || errorHandlerChannelMissing}
 												bind:checked={errorHandlerMutedOnUserPath}
-												options={{ right: 'Do not run error handler for u/ scripts and flows' }}
+												options={{
+													right: workspaceSetting('error_handler_muted_on_user_path').label
+												}}
+											/>
+											<Toggle
+												disabled={!$enterpriseLicense || errorHandlerChannelMissing}
+												bind:checked={errorHandlerMutedOnUiRuns}
+												options={{
+													right: workspaceSetting('error_handler_muted_on_ui_runs').label,
+													rightTooltip: workspaceSetting('error_handler_muted_on_ui_runs').tooltip
+												}}
 											/>
 										</SettingCard>
 									{/if}
@@ -2445,8 +2556,8 @@
 
 							<div class="pt-8 border-b mb-8"></div>
 
-							<Section label="Success handler">
-								<div class="flex flex-col gap-6">
+							<Section label={workspaceSetting('success_handler').label}>
+								<div class="flex flex-col gap-6" {...settingAnchor('success_handler')}>
 									<div class="flex flex-col gap-4">
 										<div class="flex flex-row gap-2 items-center">
 											<ScriptPicker
@@ -2519,11 +2630,7 @@ export async function main(
 								/>
 							</Section>
 						{:else if tab == 'variable_expiration'}
-							<SettingsPageHeader
-								title="Variable expiration handler"
-								description="Run a script or flow ahead of the date the value of a workspace variable expires, so it can be rotated before it stops working."
-								link="https://www.windmill.dev/docs/core_concepts/variables_and_secrets"
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('variable_expiration')} />
 
 							{#if !$enterpriseLicense && variableExpirationDraft.selected !== 'custom'}
 								<Alert type="warning" title="Slack and Teams handlers are an EE feature">
@@ -2544,8 +2651,7 @@ export async function main(
 									/>
 
 									<SettingCard
-										label="Notify before expiry"
-										description="How long before a variable's value expires the handler runs"
+										{...settingCardProps('variable_expiration_notify_before')}
 										class="gap-2"
 									>
 										<SecondsInput
@@ -2554,12 +2660,15 @@ export async function main(
 											hideSeconds
 											hideTotal
 										/>
-										<div class="flex flex-col gap-1 mt-4">
-											<span class="text-xs font-semibold text-emphasis">Remind every</span>
+										<div
+											class="flex flex-col gap-1 mt-4"
+											{...settingAnchor('variable_expiration_remind_every')}
+										>
+											<span class="text-xs font-semibold text-emphasis"
+												>{workspaceSetting('variable_expiration_remind_every').label}</span
+											>
 											<span class="text-xs text-secondary">
-												Run the handler again at this interval until the value expires. Expiries are
-												checked every 5 minutes, so shorter intervals act as 5 minutes. Leave empty
-												or at 0 for a single notice.
+												{workspaceSetting('variable_expiration_remind_every').description}
 											</span>
 											<SecondsInput
 												bind:seconds={variableExpirationRemindEverySecs}
@@ -2582,7 +2691,10 @@ export async function main(
 										</div>
 									</SettingCard>
 
-									<SettingCard class="gap-2">
+									<SettingCard
+										settingKey={settingKey('variable_expiration_muted_on_user_path')}
+										class="gap-2"
+									>
 										<!-- `w-fit`: the trigger is a flex item of the card, so it would otherwise
 										stretch the full width and anchor the popup away from the toggle. -->
 										<Popover
@@ -2595,7 +2707,7 @@ export async function main(
 												bind:checked={variableExpirationMutedOnUserPath}
 												disabled={!variableExpirationHasHandler}
 												options={{
-													right: 'Do not run the handler for variables in u/ paths'
+													right: workspaceSetting('variable_expiration_muted_on_user_path').label
 												}}
 											/>
 											{#snippet text()}
@@ -2638,11 +2750,7 @@ export async function main(
 								/>
 							</Section>
 						{:else if tab == 'critical_alerts'}
-							<SettingsPageHeader
-								title="Workspace critical alerts"
-								description="Critical alerts within the scope of a workspace are sent to the workspace admins through a UI notification."
-								link="https://www.windmill.dev/docs/core_concepts/critical_alerts"
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('critical_alerts')} />
 							<div class="flex flex-col gap-6 py-4">
 								{#if !$enterpriseLicense}
 									<Alert type="info" title="Workspace critical alerts is an EE feature">
@@ -2650,11 +2758,13 @@ export async function main(
 										notifications to workspace admins when critical events occur.
 									</Alert>
 								{/if}
-								<Toggle
-									disabled={!$enterpriseLicense}
-									bind:checked={criticalAlertUIMuted}
-									options={{ right: 'Mute critical alerts UI for this workspace' }}
-								/>
+								<div {...settingAnchor('mute_critical_alerts')} class="w-fit">
+									<Toggle
+										disabled={!$enterpriseLicense}
+										bind:checked={criticalAlertUIMuted}
+										options={{ right: workspaceSetting('mute_critical_alerts').label }}
+									/>
+								</div>
 
 								<div class="flex gap-2">
 									<Button
@@ -2748,11 +2858,7 @@ export async function main(
 						{:else if tab == 'dependencies'}
 							<WorkspaceDependenciesSettings />
 						{:else if tab == 'default_app'}
-							<SettingsPageHeader
-								title="Workspace default app"
-								description="If configured, users who are operators in this workspace will be redirected to this app automatically when logging into this workspace. Make sure the default app is shared with all the operators of this workspace before turning this feature on."
-								link="https://www.windmill.dev/docs/apps/default_app"
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('default_app')} />
 							{#if !$enterpriseLicense}
 								<Alert type="warning" title="Windmill EE only feature">
 									Default app can only be set on Windmill Enterprise Edition.
@@ -2763,15 +2869,11 @@ export async function main(
 									before turning this feature on.
 								</Alert>
 							{/if}
-							<SettingCard label="App" class="mt-6">
+							<SettingCard {...settingCardProps('default_app')} class="mt-6">
 								<ScriptPicker bind:scriptPath={workspaceDefaultAppPath} itemKind="app" clearable />
 							</SettingCard>
 
-							<SettingCard
-								label="Rate limiting"
-								description="Limit the number of public (anonymous) app executions per minute per server. Set to 0 or leave empty to disable. This is a per-server limit, not a global limit."
-								class="mt-6"
-							>
+							<SettingCard {...settingCardProps('app_rate_limiting')} class="mt-6">
 								<TextInput
 									inputProps={{ type: 'number', placeholder: '0 (disabled)' }}
 									bind:value={publicAppRateLimitPerMinute}
@@ -2780,11 +2882,7 @@ export async function main(
 								<span class="text-hint text-2xs">executions per minute per server</span>
 							</SettingCard>
 
-							<SettingCard
-								label="Guests"
-								description="An app set to Guests can be opened by anyone your identity provider authenticates, or by a JWT your own backend signs (configured below), without a Windmill account. They join no workspace, see nothing else, and take no seat. To limit who may set an app to Guests, add the 'Restrict guest app access' rule to a protection ruleset."
-								class="mt-6"
-							>
+							<SettingCard {...settingCardProps('app_guests')} class="mt-6">
 								{#if !guestsAvailable}
 									<Alert type="info" title="Not available on Windmill Cloud" size="xs">
 										Guests require a self-hosted instance or a dedicated Windmill Cloud deployment.
@@ -2885,12 +2983,8 @@ export async function main(
 								</div>
 							{/if}
 						{:else if tab == 'encryption'}
-							<SettingsPageHeader
-								title="Workspace secret encryption"
-								description="When updating the encryption key of a workspace, all secrets will be re-encrypted with the new key and the previous key will be replaced by the new one. If you're manually updating the key to match another workspace key from another Windmill instance, make sure not to use the 'SECRET_SALT' environment variable or, if you're using it, make sure it the salt matches across both instances."
-								link="https://www.windmill.dev/docs/core_concepts/workspace_secret_encryption"
-							/>
-							<SettingCard label="Workspace encryption key" class="mt-6">
+							<SettingsPageHeader {...sectionHeaderProps('encryption')} />
+							<SettingCard {...settingCardProps('encryption_key')} class="mt-6">
 								<div class="flex gap-2">
 									<TextInput
 										inputProps={{
@@ -2926,10 +3020,7 @@ export async function main(
 						{:else if tab == 'shared_ui'}
 							<SharedUiSettings />
 						{:else if tab == 'trashbin'}
-							<SettingsPageHeader
-								title="Trashbin"
-								description="When scripts, flows, apps, resources, variables, schedules, or triggers are deleted, they are moved to the trashbin and kept for 3 days before being permanently removed. Admins can restore or permanently delete items from here."
-							/>
+							<SettingsPageHeader {...sectionHeaderProps('trashbin')} />
 							<div class="mt-4">
 								<Trashbin />
 							</div>
@@ -2937,7 +3028,7 @@ export async function main(
 					</div>
 				</div>
 			</div>
-		</div>
+		{/snippet}
 	{:else}
 		<PageHeaderContent separator="always" />
 		<MemberWorkspaceSettings />
@@ -2950,6 +3041,38 @@ export async function main(
 	triggerOnSearchParamsChange={true}
 	tabMode={true}
 />
+
+<ConfirmationModal
+	open={confirmSigningSecretRemoval}
+	title="Remove the signing secret"
+	confirmationText="Remove and disconnect"
+	onConfirmed={() => saveSlackSigningSecret(true)}
+	onCanceled={() => {
+		confirmSigningSecretRemoval = false
+	}}
+>
+	<span>
+		Slack is connected to {slack_team_name} through this workspace's Slack app, and that connection needs
+		the app's signing secret. Removing it disconnects Slack. You can connect again afterwards.
+	</span>
+</ConfirmationModal>
+
+<ConfirmationModal
+	open={confirmSlackAppDelete}
+	title="Delete the workspace's Slack app"
+	confirmationText="Delete and disconnect"
+	onConfirmed={() => deleteSlackOAuthConfig(true)}
+	onCanceled={() => {
+		confirmSlackAppDelete = false
+	}}
+>
+	<span>
+		This deletes this workspace's Slack app settings and disconnects Slack{slack_team_name
+			? ` from ${slack_team_name}`
+			: ''}: its command script, Slack bot token and agent channels are removed. You can connect
+		again afterwards.
+	</span>
+</ConfirmationModal>
 
 <ConfirmationModal
 	open={yamlConfirm !== undefined}

@@ -100,15 +100,7 @@
 		return () => homeSelection.unregister(b.key)
 	})
 	let rowSelection: RowSelection | undefined = $derived(
-		bulkItem && homeSelection
-			? {
-					key: bulkItem.key,
-					selected: homeSelection.has(bulkItem.key),
-					active: homeSelection.active,
-					onToggle: (e) =>
-						bulkItem && homeSelection.toggle(bulkItem.key, 'shiftKey' in e && e.shiftKey)
-				}
-			: undefined
+		bulkItem && homeSelection?.rowSelection(bulkItem.key)
 	)
 </script>
 

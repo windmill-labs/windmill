@@ -302,7 +302,15 @@ impl External for GitHub {
             .cloned()
             .unwrap_or_default();
 
-        let payload: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let mut payload: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        // GitHub echoes the hook's own delivery URL (ping and meta events), which carries the
+        // token Windmill registered for it; the run's arguments are readable by every viewer.
+        if let Some(config) = payload
+            .pointer_mut("/hook/config")
+            .and_then(|config| config.as_object_mut())
+        {
+            config.remove("url");
+        }
 
         args.insert(
             "event".to_string(),

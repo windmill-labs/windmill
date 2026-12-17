@@ -1,8 +1,15 @@
 <script lang="ts">
 	import { Alert, Badge, Button } from '$lib/components/common'
 	import type { AIProviderModel } from '$lib/gen'
-	import { copilotInfo, copilotSessionModel } from '$lib/aiStore'
-	import Select from '$lib/components/select/Select.svelte'
+	import {
+		aiReviewModel,
+		copilotInfo,
+		setAiReviewModelPick,
+		tryResolveModelFor,
+		type CopilotInfo
+	} from '$lib/aiStore'
+	import ProviderModelSelector from '$lib/components/copilot/chat/ProviderModelSelector.svelte'
+	import type { ReasoningProviderModel } from '$lib/components/copilot/reasoningRegistry'
 	import { sendUserToast } from '$lib/toast'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
 	import { Loader2, MessageSquarePlus, Sparkles, WandSparkles, X } from 'lucide-svelte'
@@ -37,9 +44,13 @@
 			| 'session_edits'
 		/** Absent before the request exists: findings are then only shown, for the author to act on. */
 		onPost?: (finding: AiReviewFinding) => Promise<void>
+		/** The reviewed workspace's AI config, when it is not the tab's (an AI session's). */
+		info?: CopilotInfo
+		/** The model to start on instead of the review's own pick or the workspace default (an AI session's own). */
+		defaultModel?: ReasoningProviderModel
 	}
 
-	let { scope, source, onPost }: Props = $props()
+	let { scope, source, onPost, info, defaultModel }: Props = $props()
 
 	let items = $derived(scopeItems(scope))
 	let workspaceId = $derived(scopeWorkspace(scope))
@@ -62,13 +73,23 @@
 	let stale = $derived(reviewed != undefined && reviewed.key !== itemsKey(items))
 
 	const modelKey = (m: AIProviderModel) => `${m.provider}:${m.model}`
-	// Local to this review: picking a model here must not change the chat's own selection,
-	// which is only the default until something is picked.
-	let pickedModelKey = $state<string | undefined>(undefined)
-	let chatModel = $derived(
-		$copilotSessionModel ?? $copilotInfo.defaultModel ?? $copilotInfo.aiModels[0]
+	// Neither follows nor sets the sessions' last pick. Outside a session the pick is remembered for
+	// the next review; inside one it stays local to this review.
+	let picked = $state<ReasoningProviderModel | undefined>(undefined)
+	let aiModels = $derived((info ?? $copilotInfo).aiModels)
+	let startModel = $derived(
+		defaultModel ?? tryResolveModelFor(info ?? $copilotInfo, $aiReviewModel)
 	)
-	let selectedModelKey = $derived(pickedModelKey ?? (chatModel && modelKey(chatModel)))
+	// A pick the reviewed workspace no longer offers gives way to the model the review started on.
+	let model = $derived.by(() => {
+		const pick = picked
+		return pick && aiModels.some((m) => modelKey(m) === modelKey(pick)) ? pick : startModel
+	})
+
+	function pickModel(pick: ReasoningProviderModel) {
+		picked = pick
+		if (!defaultModel) setAiReviewModelPick(pick)
+	}
 
 	async function run() {
 		abortController?.abort()
@@ -81,7 +102,8 @@
 		logFeatureUsage('deployment_request', 'ai_review', { key: source })
 		try {
 			const review = await reviewChanges(scope, controller, {
-				model: $copilotInfo.aiModels.find((m) => modelKey(m) === selectedModelKey)
+				model,
+				info
 			})
 			if (!controller.signal.aborted) result = review
 		} catch (e: any) {
@@ -166,7 +188,9 @@
 					? `An AI review of this workspace's changes, before deploying them to ${scope.parentWorkspaceId}`
 					: "An AI review of this workspace's drafts, before deploying them"
 			}, found ${one ? 'this issue' : 'these issues'}. Fix ${one ? 'it' : 'them'} here:\n\n${lines.join('\n')}`,
-			autoSend: true,
+			// Left in the composer, not sent: the findings are model text about someone else's
+			// changes, and sending them makes them the reviewer's own instructions.
+			autoSend: false,
 			beforeOpen: () =>
 				logFeatureUsage('deployment_request', 'ai_fix_in_session', {
 					key: one ? 'finding' : 'all'
@@ -206,14 +230,13 @@
 			>
 				{result ? 'Review again with AI' : 'Review with AI'}
 			</Button>
-			{#if $copilotInfo.aiModels.length > 1}
-				<div class="w-56">
-					<Select
-						size="sm"
-						items={$copilotInfo.aiModels.map((m) => ({ label: m.model, value: modelKey(m) }))}
-						bind:value={() => selectedModelKey, (v) => (pickedModelKey = v)}
-					/>
-				</div>
+			{#if model}
+				<ProviderModelSelector
+					{model}
+					onPick={pickModel}
+					models={aiModels}
+					customAi={(info ?? $copilotInfo).customAiReasoningLevels}
+				/>
 			{/if}
 			{#if items.length === 0}
 				<span class="text-xs text-secondary">

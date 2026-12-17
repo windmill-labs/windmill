@@ -43,6 +43,7 @@
 		type AIAgentConfig
 	} from '../agentResourceUtils'
 	import { agentArgsToTransforms } from '../linkedAgentDrafts'
+	import { mcpPassedInputs, withMcpInputs } from '../mcpPassedInputs'
 	import {
 		AGENT_EDITOR_RUN_INPUTS,
 		AGENT_TOOLS_ROW,
@@ -66,6 +67,8 @@
 		onSaved?: (path: string) => void | Promise<void>
 		/** The path was minted for a new agent, so a missing row starts an empty one. */
 		isNew?: boolean
+		/** The agent a new one copies, for a duplicate. */
+		template?: string
 		/** The deployed agent to run rather than a draft to edit: the run pane leads, and the form
 		 *  beside it only shows the configuration. Fixed for the mount's lifetime. */
 		view?: boolean
@@ -88,6 +91,9 @@
 				}
 			]
 		>
+		/** Edits wait for Ctrl/Cmd+S while auto-save is off. Only for a host that asks before an
+		 *  unsaved edit is left behind. Fixed for the mount's lifetime. */
+		autosaveToggle?: boolean
 		/** A hint pinned under the configuration, outside its scroll. */
 		configFooter?: import('svelte').Snippet
 		/** Pinned at the foot of the chat's conversations sidebar. */
@@ -102,11 +108,13 @@
 		onSelectTool = undefined,
 		onSaved = undefined,
 		isNew = false,
+		template = undefined,
 		view = false,
 		onOpenConfig = undefined,
 		openConversation = undefined,
 		onRunStarted = undefined,
 		viewForm = undefined,
+		autosaveToggle = false,
 		configFooter = undefined,
 		chatSidebarFooter = undefined
 	}: Props = $props()
@@ -121,7 +129,9 @@
 		path: () => path,
 		workspace: () => workspace,
 		isNew: () => isNew,
-		deployedOnly: () => view
+		template: () => template,
+		deployedOnly: () => view,
+		autosaveToggle: untrack(() => autosaveToggle)
 	})
 
 	/** Read access only. Everything that could write is blocked, down to the draft itself: an
@@ -197,7 +207,6 @@
 			editPanelSize: undefined,
 			payloadData: undefined
 		}),
-		currentEditor: writable(undefined),
 		outputPickerOpenFns: {},
 		savedOnBehalfOfEmail: writable<string | undefined>(undefined),
 		savedOnBehalfOfPermissionedAs: writable<string | undefined>(undefined),
@@ -258,13 +267,15 @@
 
 	// With memory off a run keeps no history of its own, so the form also takes the one to answer
 	// from; managed memory and an older setting would ignore one.
+	let mcpInputs = $derived(mcpPassedInputs(agentValue?.tools))
+	let chatSchema = $derived(withMcpInputs(AGENT_CHAT_SCHEMA, mcpInputs))
 	let formSchema = $derived(
 		agentMemoryMode((agentValue?.input_transforms?.memory as any)?.value) !== 'off'
-			? AGENT_CHAT_SCHEMA
+			? chatSchema
 			: {
-					...AGENT_CHAT_SCHEMA,
+					...chatSchema,
 					properties: {
-						...AGENT_CHAT_SCHEMA.properties,
+						...chatSchema.properties,
 						previous_messages: {
 							type: 'array',
 							items: { type: 'object' },
@@ -694,7 +705,7 @@
 							<div class="h-full overflow-auto">
 								<ModulePreview
 									mod={agentModule as FlowModule}
-									schema={flowLocalAgentSchema(schema)}
+									schema={withMcpInputs(flowLocalAgentSchema(schema), mcpInputs)}
 									pickableProperties={stepPropPicker?.pickableProperties}
 									runInputKeys={AGENT_EDITOR_RUN_INPUTS}
 									bind:testJob
@@ -770,7 +781,7 @@
 							conversationKind={view ? 'deployed' : 'test'}
 							subject="agent"
 							frame="none"
-							inputSchema={AGENT_CHAT_SCHEMA}
+							inputSchema={chatSchema}
 							flowModules={chatModules}
 							composerSettings={onOpenConfig ? configButton : undefined}
 							{openConversation}

@@ -8,13 +8,12 @@ use http::HeaderMap;
 use hyper::StatusCode;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::Sha256;
 use sqlx::types::Uuid;
 use std::collections::HashMap;
 use windmill_common::error::{to_anyhow, Error};
 use windmill_common::flows::ApprovalSkin;
-use windmill_common::utils::truncate_with_ellipsis;
+use windmill_common::utils::{truncate_with_ellipsis, PlainValue};
 use windmill_common::variables::{get_secret_value_as_admin, get_workspace_key};
 
 use crate::db::{ApiAuthed, DB};
@@ -84,7 +83,7 @@ struct State {
 #[derive(Deserialize, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ValueInput {
-    PlainTextInput { value: Option<Value> },
+    PlainTextInput { value: Option<PlainValue> },
     Datepicker { selected_date: Option<String> },
     Timepicker { selected_time: Option<String> },
     StaticSelect { selected_option: Option<SelectedOption> },
@@ -204,11 +203,10 @@ async fn verify_slack_callback_signature(
 /// whether or not a Slack signing secret is set.
 type SlackPayloadHmac = Hmac<Sha256>;
 
-/// Domain-separation tag prepended to every Slack-payload MAC. The workspace key is also used
-/// for resume-secret signatures (`create_signature` in `jobs.rs`), and those secrets are
-/// distributed to approvers in resume URLs — so a fixed, scheme-specific prefix makes the two
-/// MAC families non-interchangeable by construction rather than relying on their byte layouts
-/// happening to differ. Bump the version suffix if the signed layout ever changes.
+/// Domain-separation tag prepended to every Slack-payload MAC, as the workspace key also signs
+/// job tokens, S3 objects and OAuth states. A prefix only separates it from message layouts that
+/// cannot start with it, so a layout whose leading bytes a caller picks (as resume URLs have)
+/// must use a key of its own. Bump the version suffix if the signed layout ever changes.
 const SLACK_PAYLOAD_HMAC_DOMAIN: &[u8] = b"slack_payload_v1\0";
 
 /// Sign the security-sensitive fields of a Slack callback payload with the workspace key.
@@ -392,7 +390,7 @@ pub async fn slack_app_callback_handler(
 }
 
 pub async fn request_slack_approval(
-    _authed: ApiAuthed,
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, job_id)): Path<(String, Uuid)>,
     Query(approver): Query<QueryApprover>,
@@ -404,6 +402,8 @@ pub async fn request_slack_approval(
     Query(dynamic_enums_json): Query<QueryDynamicEnumJson>,
     Query(button_text): Query<QueryButtonText>,
 ) -> Result<StatusCode, Error> {
+    crate::jobs::require_resume_mint_authority(&db, &w_id, &authed, job_id).await?;
+
     let slack_resource_path = slack_resource_path.slack_resource_path;
     let channel_id = channel_id.channel_id;
     let flow_step_id = flow_step_id.flow_step_id;
@@ -888,7 +888,7 @@ fn process_non_datetime_inputs(
             value
                 .as_ref()
                 .and_then(|v| {
-                    v.as_str().and_then(|s| s.parse::<f64>().ok()).map(|num| {
+                    v.0.as_str().and_then(|s| s.parse::<f64>().ok()).map(|num| {
                         if action_id.ends_with("_type_integer") {
                             (
                                 base_action_id.to_string(),
@@ -906,9 +906,9 @@ fn process_non_datetime_inputs(
         }
 
         // Plain text input: Extracts the text value
-        ValueInput::PlainTextInput { value } => value
-            .as_ref()
-            .map(|v| (action_id.to_string(), v.clone().into())),
+        ValueInput::PlainTextInput { value } => {
+            value.as_ref().map(|v| (action_id.to_string(), v.0.clone()))
+        }
 
         // Static select: Extracts the selected option's value
         ValueInput::StaticSelect { selected_option } => selected_option

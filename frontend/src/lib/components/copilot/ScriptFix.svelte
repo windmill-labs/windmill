@@ -5,12 +5,13 @@
 	import type { SupportedLanguage } from '$lib/common'
 	import { WandSparkles } from 'lucide-svelte'
 	import type { AIChatManager } from './chat/AIChatManager.svelte'
-	import { copilotInfo } from '$lib/aiStore'
+	import { getAiChatManager } from '$lib/components/copilot/chat/aiChatManagerContext'
 	import OpenInSessionButton from '$lib/components/sessions/OpenInSessionButton.svelte'
 	import { getOpenInSessionHandoff } from '$lib/components/sessions/openInSessionContext'
 	import { AIBtnClasses } from './chat/AIButtonStyle'
 	import { getContext } from 'svelte'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
+	import { DEFAULT_AI_FIX_REQUEST, userAiFixRequest } from '$lib/aiStore'
 
 	let {
 		lang,
@@ -30,18 +31,22 @@
 		moduleId?: string
 	} = $props()
 
+	const aiChat = getAiChatManager()
+	const aiInfo = $derived(aiChat.aiInfo)
+
 	// The enclosing editor's "Open in AI session" hand-off (ScriptEditor for a
 	// standalone script, FlowBuilder for a step).
 	const handoff = getOpenInSessionHandoff()
 	const seedPrompt = $derived.by(() => {
 		const what = moduleId ? `step \`${moduleId}\`` : 'this script'
+		const request = $userAiFixRequest || DEFAULT_AI_FIX_REQUEST
 		if (jobId) {
-			return `The last test run of ${what} failed (job \`${jobId}\`). Read its logs, then fix the code.`
+			return `The last test run of ${what} failed (job \`${jobId}\`). ${request}`
 		}
 		// No job to read: the error text has to travel with the request.
 		return error
-			? `Fix this error in ${what}:\n\n\`\`\`\n${error}\n\`\`\``
-			: `Fix the error from the last run of ${what}.`
+			? `The last run of ${what} failed with this error:\n\n\`\`\`\n${error}\n\`\`\`\n\n${request}`
+			: `The last run of ${what} failed. ${request}`
 	})
 	// Anonymous counter for a failing run being handed to AI, keyed by where the run was. All
 	// three branches below report the same action: which one is on screen follows the session
@@ -74,7 +79,7 @@
 	const sessionScopedManager = getContext<AIChatManager | undefined>('aiChatManager')
 </script>
 
-{#if SUPPORTED_LANGUAGES.has(lang) && !$copilotInfo.workspaceDisabled}
+{#if SUPPORTED_LANGUAGES.has(lang) && aiInfo && !aiInfo.workspaceDisabled}
 	{#if sessionScopedManager}
 		<Button
 			title="Fix the failing run in this chat"

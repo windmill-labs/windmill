@@ -22,7 +22,7 @@ use windmill_common::{
 };
 
 use crate::listener::EventLoop;
-use windmill_trigger::trigger_helpers::TriggerJobArgs;
+use windmill_trigger::trigger_helpers::{check_trigger_host, TriggerJobArgs};
 
 pub mod handler;
 pub mod listener;
@@ -209,6 +209,7 @@ impl<'client> MqttClientBuilder<'client> {
     }
 
     pub async fn build_client(&self) -> Result<MqttClientResult, Error> {
+        check_trigger_host(&self.mqtt_resource.broker, self.mqtt_resource.port).await?;
         match self.mqtt_client_version {
             Some(MqttClientVersion::V5) | None => self.build_v5_client().await,
             Some(MqttClientVersion::V3) => self.build_v3_client().await,
@@ -229,7 +230,11 @@ impl<'client> MqttClientBuilder<'client> {
                                 {
                                     let client_certificate = BASE64_STANDARD
                                         .decode(client_certificate)
-                                        .map_err(to_anyhow)?;
+                                        .map_err(|e| {
+                                            Error::BadConfig(format!(
+                                                "Invalid PKCS12 client certificate: {e}"
+                                            ))
+                                        })?;
                                     let password = tls
                                         .pkcs12_certificate_password
                                         .clone()

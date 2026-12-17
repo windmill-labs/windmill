@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS(SELECT 1 FROM v2_job_queue q JOIN v2_job j ON j.id = q.id\n          WHERE j.workspace_id = ANY($1)\n            AND ((q.running AND q.worker = $2 AND j.tag = ANY($3))\n              OR (j.workspace_id = 'admins' AND j.created_by = $2 AND j.tag = ANY($4))))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Text",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "6041024e77381766f05f65ae1799026ddd677d14d81a1c0f2321ef18cdb45a08"
+}

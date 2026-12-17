@@ -10,7 +10,6 @@
 	import Popover from '$lib/components/meltComponents/Popover.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import { sendUserToast } from '$lib/toast'
-	import ScheduleEditor from '$lib/components/triggers/schedules/ScheduleEditor.svelte'
 	import TimeAgo from '$lib/components/TimeAgo.svelte'
 	import { enterpriseLicense, userStore } from '$lib/stores'
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
@@ -27,6 +26,7 @@
 	import JobStatus from '$lib/components/JobStatus.svelte'
 	import JobStatusIcon from '$lib/components/runs/JobStatusIcon.svelte'
 	import RunBadges from '$lib/components/runs/RunBadges.svelte'
+	import ErrorHandlerRunLine from './ErrorHandlerRunLine.svelte'
 	import WorkerHostname from '$lib/components/WorkerHostname.svelte'
 	import Button from '$lib/components/common/button/Button.svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
@@ -42,16 +42,23 @@
 	import { twMerge } from 'tailwind-merge'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
+	import { resource } from 'runed'
+	import { onDestroy } from 'svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
 	const roleCaps = useRoleCapabilities()
 
 	interface Props {
 		job: Job
-		scheduleEditor?: ScheduleEditor
 		displayPersistentScriptDefinition?: boolean
 		openPersistentScriptDrawer?: () => void
 		concurrencyKey?: string
+		/** When the job was first due, if its concurrency limit held it back. */
+		concurrencyDeferredFrom?: string
+		/** When its concurrency limit let in the job it had held back. */
+		concurrencyReleasedAt?: string
+		/** Why the step the flow is at has not started. */
+		stepWaiting?: 'sleep' | 'concurrency'
 		compact?: boolean
 		extraCompact?: boolean
 		onFilterByConcurrencyKey?: (key: string) => void
@@ -63,10 +70,12 @@
 
 	let {
 		job,
-		scheduleEditor,
 		displayPersistentScriptDefinition = false,
 		openPersistentScriptDrawer,
 		concurrencyKey,
+		concurrencyDeferredFrom,
+		concurrencyReleasedAt,
+		stepWaiting,
 		compact = false,
 		extraCompact = false,
 		onFilterByConcurrencyKey,
@@ -74,6 +83,65 @@
 		showScriptHashInBadges = false,
 		onResolutionChanged
 	}: Props = $props()
+
+	let heldByConcurrency = $derived(!!concurrencyDeferredFrom && !concurrencyReleasedAt)
+
+	// Handlers are pushed only after the failed run's completion commits, a scheduled run's
+	// schedule handler before its workspace one, and no stream announces them, so the list is
+	// reread shortly after completion even once one is listed. A listed handler's own progress
+	// comes from its job update stream (ErrorHandlerRunLine).
+	const HANDLER_APPEAR_MS = 15_000
+	// runed runs onCleanup only when the next fetch starts, never on destroy, so the timer
+	// is also cleared here, and a fetch still in flight at destroy must not start a new one.
+	let handlerPoll: ReturnType<typeof setTimeout> | undefined
+	let destroyed = false
+	onDestroy(() => {
+		destroyed = true
+		clearTimeout(handlerPoll)
+	})
+	// Only these runs get a workspace or schedule error handler (apply_completed_job_error_handlers),
+	// so previews and flow steps, which this header also draws, send no request. A scheduled
+	// run's last native retry attempt has a parent but is the one its schedule handler is
+	// pushed for.
+	const HANDLER_PARENT_KINDS: Job['job_kind'][] = ['script', 'script_hub', 'flow', 'singlestepflow']
+	const handlerRuns = resource(
+		() =>
+			!extraCompact &&
+			'success' in job &&
+			!job.success &&
+			(!job.parent_job || (!!job.schedule_path && !job.is_flow_step)) &&
+			HANDLER_PARENT_KINDS.includes(job.job_kind)
+				? job.id
+				: undefined,
+		async (id, _prev, { onCleanup, signal }) => {
+			if (!id) return []
+			const workspace = job.workspace_id ?? $operatingWorkspace ?? ''
+			const completedAt = 'completed_at' in job ? job.completed_at : undefined
+			const runs = await JobService.listJobs({
+				workspace,
+				parentJob: id,
+				createdBy: 'error_handler,schedule_error_handler',
+				perPage: 10
+			})
+			// runed stores whatever a superseded fetch returns, which would replace the handlers
+			// of the run now shown; an AbortError is the one outcome it drops.
+			if (signal.aborted) throw new DOMException('Superseded', 'AbortError')
+			const sinceCompletion = completedAt
+				? Date.now() - new Date(completedAt).getTime()
+				: Number.POSITIVE_INFINITY
+			if (!destroyed && sinceCompletion < HANDLER_APPEAR_MS) {
+				const timeout = setTimeout(() => handlerRuns.refetch(), 2000)
+				handlerPoll = timeout
+				onCleanup(() => clearTimeout(timeout))
+			}
+			return runs
+		}
+	)
+	// The resource keeps its last value when a later fetch fails, so it can hold another run's
+	// handlers after `job` changes.
+	let shownHandlerRuns = $derived(
+		(handlerRuns.current ?? []).filter((run) => run.parent_job === job.id)
+	)
 
 	let togglingResolution = $state(false)
 
@@ -170,8 +238,6 @@
 				return isFlowVersionHash(job) ? fullValue.toString() : truncateHash(fullValue.toString())
 			case 'parent_job':
 				return truncateRev(fullValue, 6)
-			case 'schedule_path':
-				return truncateRev(fullValue, 20)
 			case 'memory_peak':
 				// For memory, only show the display part (before the |)
 				return fullValue.split('|')[0] || fullValue
@@ -214,6 +280,21 @@
 										: job.job_kind || 'Unknown job type'
 	}
 </script>
+
+{#snippet jobLink(prefix: string, id: string)}
+	<span class="whitespace-nowrap flex items-center gap-1" title={id}>
+		{prefix}
+		<a
+			href={`/run/${id}?workspace=${$operatingWorkspace}`}
+			target="_blank"
+			rel="noopener noreferrer"
+			class="flex items-center gap-1"
+		>
+			{truncateRev(id, 6)}
+			<ExternalLink size={12} class="flex-shrink-0" />
+		</a>
+	</span>
+{/snippet}
 
 {#snippet fieldValueRenderer(config, job, displayValue, fullValue, href)}
 	{#if config.field === 'created_at'}
@@ -284,6 +365,19 @@
 				</Tooltip>
 			{/if}
 		</span>
+	{:else if config.field === 'token' && href && job.token_owner}
+		<Tooltip small>
+			{#snippet text()}Owned by {job.token_owner}{/snippet}
+			<a
+				{href}
+				target="_blank"
+				rel="noopener noreferrer"
+				class="flex items-center gap-1 min-w-0 text-primary"
+			>
+				<span class="truncate flex-shrink min-w-0">{displayValue}</span>
+				<ExternalLink size={12} class="flex-shrink-0" />
+			</a>
+		</Tooltip>
 	{:else if config.field === 'memory_peak'}
 		{@const memoryParts = fullValue.split('|')}
 		{@const displayMem = memoryParts[0] || fullValue}
@@ -292,33 +386,10 @@
 			{#snippet text()}{tooltipMem}{/snippet}
 			<span>{displayMem}</span>
 		</Tooltip>
-	{:else if config.field === 'schedule_path' && job.schedule_path}
-		<span class="whitespace-nowrap" title={fullValue}>
-			<button
-				onclick={() => scheduleEditor?.openEdit?.(job.schedule_path ?? '', job.job_kind == 'flow')}
-				class="flex items-center gap-1 font-normal"
-			>
-				{displayValue}
-				<ExternalLink size={12} class="flex-shrink-0" />
-			</button>
-		</span>
 	{:else if config.field === 'parent_job' && job.parent_job}
-		<span class="whitespace-nowrap flex items-center gap-1" title={fullValue}>
-			{#if job.is_flow_step}
-				Step of flow
-			{:else}
-				Triggered by
-			{/if}
-			<a
-				href={`/run/${job.parent_job}?workspace=${$operatingWorkspace}`}
-				target="_blank"
-				rel="noopener noreferrer"
-				class="flex items-center gap-1"
-			>
-				{displayValue}
-				<ExternalLink size={12} class="flex-shrink-0" />
-			</a>
-		</span>
+		{@render jobLink(job.is_flow_step ? 'Step of flow' : 'Triggered by', job.parent_job)}
+	{:else if config.field === 'trigger_info' && job.trigger_kind === 'job' && job.trigger_path}
+		{@render jobLink('Job', job.trigger_path)}
 	{:else if config.field === 'run_id'}
 		<div class="flex items-center gap-2 whitespace-nowrap">
 			<span title={fullValue}>{displayValue}</span>
@@ -355,7 +426,25 @@
 	{:else if config.field === 'trigger_info'}
 		{@const triggerInfoText =
 			displayValue + (triggerInfo()?.detail ? `: ${triggerInfo()?.detail}` : '')}
-		<span title={triggerInfoText}>{triggerInfoText}</span>
+		{@const TriggerIcon = triggerInfo()?.icon}
+		{#if href}
+			<a
+				{href}
+				target="_blank"
+				rel="noopener noreferrer"
+				class="flex items-center gap-1 min-w-0 text-primary"
+				title={triggerInfoText}
+			>
+				{#if TriggerIcon}<TriggerIcon size={12} class="flex-shrink-0" />{/if}
+				<span class="truncate flex-shrink min-w-0">{triggerInfo()?.detail ?? displayValue}</span>
+				<ExternalLink size={12} class="flex-shrink-0" />
+			</a>
+		{:else}
+			<span class="flex items-center gap-1 min-w-0" title={triggerInfoText}>
+				{#if TriggerIcon}<TriggerIcon size={12} class="flex-shrink-0" />{/if}
+				<span class="truncate">{triggerInfo()?.detail ?? displayValue}</span>
+			</span>
+		{/if}
 	{:else if href}
 		<a
 			{href}
@@ -386,7 +475,7 @@
 		<div class="flex flex-row flex-wrap justify-between items-center gap-x-4 py-2 px-3">
 			<div class="flex flex-row flex-wrap gap-2 items-center flex-1">
 				{#if job}
-					<JobStatus {job} />
+					<JobStatus {job} {heldByConcurrency} {stepWaiting} />
 					<div class="flex items-baseline gap-1 text-xs">
 						<span class="text-secondary flex-shrink-0">Job ID</span>
 						<span class="text-primary">
@@ -473,7 +562,7 @@
 				<div class="flex flex-wrap items-center gap-3 min-w-0 grow">
 					<!-- Status icon -->
 					<div class="flex-shrink-0">
-						<JobStatusIcon {job} roundedFull />
+						<JobStatusIcon {job} roundedFull {heldByConcurrency} {stepWaiting} />
 					</div>
 
 					<!-- Two-row section: title on top, badges on bottom -->
@@ -511,18 +600,28 @@
 
 						<!-- Job Status -->
 						<div class="flex items-baseline flex-wrap gap-x-2 gap-y-1">
-							<JobStatus {job} />
+							<JobStatus {job} {heldByConcurrency} {stepWaiting} />
 
 							<RunBadges
 								{job}
 								{displayPersistentScriptDefinition}
 								{openPersistentScriptDrawer}
 								{concurrencyKey}
+								{concurrencyDeferredFrom}
+								{concurrencyReleasedAt}
 								{onFilterByConcurrencyKey}
 								showScriptHash={showScriptHashInBadges}
 								large={false}
 							/>
 						</div>
+
+						{#each shownHandlerRuns as run (run.id)}
+							<ErrorHandlerRunLine
+								{run}
+								workspace={run.workspace_id ?? $operatingWorkspace ?? ''}
+								{compact}
+							/>
+						{/each}
 					</div>
 
 					{#if isJobResolvable(job) && $roleCaps.code}

@@ -30,7 +30,7 @@ pub async fn get_active_capture_owner_and_email(
         ActiveCaptureOwner,
         r#"
         SELECT
-            owner,
+            owner::text AS "owner!",
             email
         FROM
             capture_config
@@ -99,6 +99,11 @@ pub async fn insert_capture_payload(
     preprocessor_args: PushArgsOwned,
     owner: &str,
 ) -> Result<()> {
+    // A capture is replayed as its tester's job, so it holds what the trigger would deliver.
+    let [main_args, preprocessor_args] = [main_args, preprocessor_args].map(|mut args| {
+        args.sanitize_untrusted();
+        args.omit_untrusted_interpolation()
+    });
     sqlx::query!(
         r#"
     INSERT INTO

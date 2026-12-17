@@ -36,7 +36,8 @@
 	import MenuLink from './MenuLink.svelte'
 	import SideBarNotification from './SideBarNotification.svelte'
 	import { markChangelogsOpened, readRecentChangelogs } from './changelogs'
-	import { USER_SETTINGS_HASH, SUPERADMIN_SETTINGS_HASH } from './settings'
+	import { SUPERADMIN_SETTINGS_HASH } from './settings'
+	import { ACCOUNT_SETTINGS_LINKS } from '../account/accountSettingsLinks'
 	import { accountSetup } from './accountSetup.svelte'
 	import { EXECUTIONS_HINT } from './executionsHint'
 	import { TOUR_PARAM, TOUR_PARAM_VALUE } from '$lib/components/tutorials/operatorTour'
@@ -229,11 +230,11 @@
 							}
 						]
 					: []),
-				{
-					displayName: 'Account settings',
-					icon: Settings,
-					href: USER_SETTINGS_HASH
-				},
+				...ACCOUNT_SETTINGS_LINKS.map((link) => ({
+					displayName: link.label,
+					icon: link.icon,
+					href: link.href
+				})),
 				// A superadmin who is not a member has no `usr` row, so there is no access to list.
 				...($userStore && !$userStore.non_member
 					? [
@@ -316,8 +317,6 @@
 		icon={ServerCog}
 		disabled={!$roleCapabilities.visibility.workers}
 		{isCollapsed}
-		aiId="sidebar-menu-link-workers"
-		aiDescription="Button to navigate to workers"
 	/>
 	{#if $devopsRole || $userStore?.is_admin}
 		<DropdownV2
@@ -326,8 +325,6 @@
 			class="w-full min-w-0 justify-start"
 			fixedHeight={false}
 			enableFlyTransition
-			aiId="sidebar-menu-link-logs"
-			aiDescription="Button to open the logs menu (audit logs, service logs, critical alerts)"
 		>
 			{#snippet buttonReplacement()}
 				<span
@@ -361,8 +358,6 @@
 			icon={Eye}
 			disabled={!$roleCapabilities.visibility.audit_logs}
 			{isCollapsed}
-			aiId="sidebar-menu-link-audit-logs"
-			aiDescription="Button to navigate to audit logs"
 		/>
 	{/if}
 </div>

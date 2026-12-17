@@ -19,9 +19,11 @@
 	import { loadSchema } from '$lib/infer'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
+	import { useHubPicks } from '$lib/hubPicks'
 
 	const operatingWorkspace = useOperatingWorkspace()
 	const roleCaps = useRoleCapabilities()
+	const hubPicks = useHubPicks()
 	import { buildPathRunnableSelection } from './runnableSelectorUtils'
 
 	type TabType =
@@ -201,10 +203,10 @@
 					{#if rawApps && !onlyFlow}
 						<Tab value="workspaceagents" label="AI agents" icon={Bot} />
 					{/if}
-					{#if $roleCaps.apps !== 'compose'}
-						{#if !onlyFlow}
-							<Tab value="hubscripts" label="Hub scripts" icon={Globe2} />
-						{/if}
+					{#if $hubPicks.hub && !onlyFlow}
+						<Tab value="hubscripts" label="Hub scripts" icon={Globe2} />
+					{/if}
+					{#if $roleCaps.code}
 						<Tab value="hubflows" label="Hub flows" icon={Globe2} />
 					{/if}
 				</Tabs>

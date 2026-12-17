@@ -69,6 +69,7 @@ export interface ScriptBuilderProps {
 	neverShowMeta?: boolean
 	diffDrawer?: DiffDrawerI | undefined
 	savedScript?: (Script | NewScript) & { no_deployed?: boolean }
+	deployedBaseline?: Script
 	searchParams?: URLSearchParams
 	disableHistoryChange?: boolean
 	customUi?: ScriptBuilderWhitelabelCustomUi

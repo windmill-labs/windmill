@@ -13,6 +13,7 @@
 	import Tabs from './common/tabs/Tabs.svelte'
 	import { Badge } from './common'
 	import HighlightTheme from './HighlightTheme.svelte'
+	import Urlize from './Urlize.svelte'
 	import Button from './common/button/Button.svelte'
 	import { ClipboardCopy } from 'lucide-svelte'
 
@@ -68,7 +69,7 @@
 											</Badge>
 										</Cell>
 										<Cell wrap>
-											{property.description ?? ''}
+											<Urlize text={property.description ?? ''} />
 										</Cell>
 										<Cell>
 											{property.default == '<function call>'

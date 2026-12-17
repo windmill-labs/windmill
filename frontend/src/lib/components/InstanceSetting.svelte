@@ -23,6 +23,8 @@
 	import RetentionPeriodOverrides from './instanceSettings/RetentionPeriodOverrides.svelte'
 	import AgentWorkloadIdentityIssuers from './instanceSettings/AgentWorkloadIdentityIssuers.svelte'
 	import McpExternalIdp from './instanceSettings/McpExternalIdp.svelte'
+	import InstanceIpAllowlist from './instanceSettings/InstanceIpAllowlist.svelte'
+	import OtelAuditLogsSettings from './instanceSettings/OtelAuditLogsSettings.svelte'
 	import WorkspaceRolesSetting from './instanceSettings/WorkspaceRolesSetting.svelte'
 	import SmtpSettings from './instanceSettings/SmtpSettings.svelte'
 	import SecretBackendConfig from './instanceSettings/SecretBackendConfig.svelte'
@@ -32,6 +34,7 @@
 	import GhesAppSettings from './instanceSettings/GhesAppSettings.svelte'
 	import WebhookBaseUrlSetting from './instanceSettings/WebhookBaseUrlSetting.svelte'
 	import ApiBaseUrlSetting from './instanceSettings/ApiBaseUrlSetting.svelte'
+	import EmailDomainSetting from './instanceSettings/EmailDomainSetting.svelte'
 	import WsConnectivityTest from './instanceSettings/WsConnectivityTest.svelte'
 	import InstanceBannerSetting from './instanceSettings/InstanceBannerSetting.svelte'
 	import AccentColorSetting from './instanceSettings/AccentColorSetting.svelte'
@@ -51,6 +54,8 @@
 		oauths?: Record<string, any>
 		warning?: string
 		markSettingSaved?: (key: string) => void
+		/** The setting as last loaded or saved. */
+		savedValue?: unknown
 	}
 
 	let {
@@ -61,7 +66,8 @@
 		openSmtpSettings,
 		oauths,
 		warning,
-		markSettingSaved
+		markSettingSaved,
+		savedValue
 	}: Props = $props()
 	const dispatch = createEventDispatcher()
 
@@ -100,6 +106,14 @@
 		if (setting == 'nsjail_tmpfs_size_mb' && values['nsjail_tmp_backing'] === 'disk') {
 			return false
 		}
+		if (
+			(setting == 'workspace_fairness_max_percent' ||
+				setting == 'workspace_fairness_duration_secs' ||
+				setting == 'workspace_fairness_min_total_jobs') &&
+			values['workspace_fairness_enabled'] !== true
+		) {
+			return false
+		}
 		return true
 	}
 
@@ -120,7 +134,8 @@
 
 	async function reloadLicenseKey() {
 		$values['license_key'] = await SettingService.getGlobal({
-			key: 'license_key'
+			key: 'license_key',
+			dangerouslyRevealSecrets: true
 		})
 	}
 
@@ -141,8 +156,6 @@
 			})
 			sendUserToast('Key renewal successful')
 			reloadLicenseKey()
-		} catch (err) {
-			throw err
 		} finally {
 			reloadKeyrenewalAttemptInfo()
 			renewing = false
@@ -347,7 +360,7 @@
 		     them). -->
 		<RetentionPeriodOverrides {values} disabled={!$enterpriseLicense || loading} />
 	{:else if setting.fieldType == 'workspace_roles'}
-		<WorkspaceRolesSetting {values} {loading} unlicensed={!$enterpriseLicense} />
+		<WorkspaceRolesSetting {values} {savedValue} {loading} unlicensed={!$enterpriseLicense} />
 	{:else}
 		<SettingCard
 			label={setting.key === 'disable_stats'
@@ -640,6 +653,8 @@
 					<AgentWorkloadIdentityIssuers {values} disabled={!$enterpriseLicense} />
 				{:else if setting.fieldType == 'mcp_external_idp'}
 					<McpExternalIdp {values} disabled={!$enterpriseLicense} />
+				{:else if setting.fieldType == 'instance_ip_allowlist'}
+					<InstanceIpAllowlist {values} licensed={!!$enterpriseLicense} />
 				{:else if setting.fieldType == 'critical_error_channels'}
 					<CriticalAlertChannels {values} {openSmtpSettings} {oauths} />
 				{:else if setting.fieldType == 'otel'}
@@ -718,6 +733,7 @@
 								Service name, environment, resource attributes, metrics temporality and other
 								options are set with environment variables.
 							</Description>
+							<OtelAuditLogsSettings {values} disabled={!$enterpriseLicense} />
 						{/if}
 					</div>
 				{:else if setting.fieldType == 'otel_tracing_proxy'}
@@ -900,6 +916,13 @@
 					/>
 				{:else if setting.fieldType == 'webhook_base_url'}
 					<WebhookBaseUrlSetting {values} disabled={loading || !$enterpriseLicense} />
+				{:else if setting.fieldType == 'email_domain'}
+					<EmailDomainSetting
+						{values}
+						{savedValue}
+						valid={!hasError}
+						placeholder={setting.placeholder}
+					/>
 				{:else if setting.fieldType == 'ws_connectivity'}
 					<WsConnectivityTest {values} />
 				{:else if setting.fieldType == 'instance_banner'}

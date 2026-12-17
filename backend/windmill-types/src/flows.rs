@@ -301,7 +301,113 @@ where
     Ok(raw_value)
 }
 
+/// The deepest nesting of JSON objects and arrays a flow value may have. Steps are kept as raw
+/// JSON and parsed again at each level by whatever walks the tree, so the parser's own recursion
+/// limit never sees how deep they go, and each level holds a copy of everything under it. A step
+/// nested in a loop, branch or AI agent tool adds 3 to 5 levels.
+pub const MAX_FLOW_VALUE_DEPTH: usize = 128;
+
+/// [`MAX_FLOW_VALUE_DEPTH`], raised or lowered by `FLOW_MAX_VALUE_DEPTH`.
+pub fn max_flow_value_depth() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("FLOW_MAX_VALUE_DEPTH")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(MAX_FLOW_VALUE_DEPTH)
+    })
+}
+
+/// The most bytes walking a flow value may decode, counting each byte once per object or
+/// array it sits in: an upper bound on what parsing it again at each level copies and holds.
+/// Flows in the repository examples and fixtures weigh at most 6.5 times their length, so this
+/// takes a flow up to the 200 MB request limit at 5 times its length.
+pub const MAX_FLOW_VALUE_WEIGHTED_BYTES: u64 = 1 << 30;
+
+/// [`MAX_FLOW_VALUE_WEIGHTED_BYTES`], raised or lowered by `FLOW_MAX_VALUE_WEIGHTED_BYTES`.
+pub fn max_flow_value_weighted_bytes() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("FLOW_MAX_VALUE_WEIGHTED_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(MAX_FLOW_VALUE_WEIGHTED_BYTES)
+    })
+}
+
+/// The deepest nesting of objects and arrays in `json`, which must be valid JSON, and its
+/// length with each byte counted once per object or array it sits in.
+fn json_nesting(json: &str) -> (usize, u64) {
+    let (mut depth, mut deepest, mut weighted) = (0usize, 0usize, 0u64);
+    let (mut in_string, mut escaped) = (false, false);
+    for b in json.bytes() {
+        weighted += depth as u64;
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    (deepest, weighted)
+}
+
+// Every flow value read from a caller, the database or a job goes through this, before anything
+// walks its steps.
+impl<'de> Deserialize<'de> for FlowValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        let (depth, weighted) = json_nesting(raw.get());
+        let limit = max_flow_value_depth();
+        if depth > limit {
+            tracing::warn!(
+                "refused a flow value nesting {depth} levels, over FLOW_MAX_VALUE_DEPTH ({limit})"
+            );
+            return Err(serde::de::Error::custom(format!(
+                "the flow value nests {depth} levels of objects and arrays, over the limit of \
+                 {limit} (each step inside a loop, branch or AI agent tool adds 3 to 5 levels)"
+            )));
+        }
+        let limit = max_flow_value_weighted_bytes();
+        if weighted > limit {
+            tracing::warn!(
+                "refused a flow value of {} bytes weighing {weighted} bytes, over \
+                 FLOW_MAX_VALUE_WEIGHTED_BYTES ({limit})",
+                raw.get().len()
+            );
+            return Err(serde::de::Error::custom(format!(
+                "the flow value is too large to read: its {} bytes, counted once for each \
+                 object or array they are in, come to {weighted}, over the limit of {limit}. \
+                 Move large inline content into scripts, or flatten nested steps",
+                raw.get().len()
+            )));
+        }
+        FlowValue::deserialize(&mut serde_json::Deserializer::from_str(raw.get()))
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl Serialize for FlowValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        FlowValue::serialize(self, serializer)
+    }
+}
+
 #[derive(Deserialize, Serialize, Debug, Clone, Default)]
+#[serde(remote = "Self")]
 pub struct FlowValue {
     pub modules: Vec<FlowModule>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -541,10 +647,41 @@ pub struct ConstantDelay {
 #[serde(default)]
 pub struct ExponentialDelay {
     pub attempts: u32,
+    #[serde(deserialize_with = "deserialize_multiplier")]
     pub multiplier: u16,
     pub seconds: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub random_factor: Option<i8>,
+}
+
+/// Accepts exactly the integers `u16` does: older workers parse the stored retry as `u16`, so
+/// even `1.0` must stay refused. Only the error is reworded.
+fn deserialize_multiplier<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
+    struct Multiplier;
+    impl<'de> serde::de::Visitor<'de> for Multiplier {
+        type Value = u16;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a whole number from 0 to 65535")
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<u16, E> {
+            u16::try_from(v).map_err(|_| E::custom(multiplier_error(v)))
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<u16, E> {
+            u16::try_from(v).map_err(|_| E::custom(multiplier_error(v)))
+        }
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<u16, E> {
+            Err(E::custom(multiplier_error(v)))
+        }
+    }
+    deserializer.deserialize_any(Multiplier)
+}
+
+fn multiplier_error(got: impl std::fmt::Display) -> String {
+    format!(
+        "exponential retry multiplier must be a whole number from 0 to 65535, got {got}. \
+         The delay before retry n is multiplier * seconds^n: the multiplier scales every delay, \
+         seconds sets how fast they grow"
+    )
 }
 
 impl Default for ExponentialDelay {
@@ -573,6 +710,10 @@ pub struct Suspend {
     pub continue_on_disapprove_timeout: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skin: Option<ApprovalSkin>,
+    /// Lists the waiting step on its approvers' Home. Off unless set: an approval announced
+    /// elsewhere (a resume link sent to a chat) would otherwise sit there unanswered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_on_home: Option<bool>,
 }
 
 /// How an approval request is presented, on the approval page and in Slack/Teams messages.
@@ -960,6 +1101,14 @@ pub struct AgentTool {
     /// Flow module and MCP tools only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requires_approval: bool,
+    /// The agent is answered as soon as the tool's job starts, and gets its result in a later
+    /// message once it finishes. Only a flow module tool can run in the background.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
+    /// With `background` unset, the agent waits this many seconds for the tool's job, then is
+    /// answered as for a background tool. Flow module tools only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_after_secs: Option<u32>,
     pub value: ToolValue,
 }
 
@@ -1048,6 +1197,15 @@ pub struct McpToolValue {
     pub include_tools: Vec<String>,
     #[serde(default)]
     pub exclude_tools: Vec<String>,
+    /// The agent step input each run passes its own MCP resource in, so every caller acts with
+    /// their own credentials. `resource_path` then only names the tool and lists its tools in the
+    /// editor: the run never reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// Who serves `resource_path`'s server, as the frontend's `providerKey` names it, so the chat
+    /// can offer each caller their own servers of that provider. Unused by the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -1091,6 +1249,8 @@ pub enum FlowModuleValue {
         input_transforms: HashMap<String, InputTransform>,
         path: String,
         #[serde(skip_serializing_if = "Option::is_none")]
+        tag_override: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         pass_flow_input_directly: Option<bool>,
     },
     ForloopFlow {
@@ -1105,6 +1265,13 @@ pub enum FlowModuleValue {
         parallelism: Option<InputTransform>,
         #[serde(skip_serializing_if = "Option::is_none")]
         squash: Option<bool>,
+        /// Evaluated once per iteration, with `flow_input.iter` set, into the text the run
+        /// viewers show for that iteration. Never fails the iteration.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        iteration_label: Option<InputTransform>,
+        /// With `skip_failures`, the loop fails as soon as this many iterations have failed.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failure_threshold: Option<InputTransform>,
     },
     WhileloopFlow {
         modules: Vec<FlowModule>,
@@ -1118,6 +1285,9 @@ pub enum FlowModuleValue {
         max_iterations: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         max_duration_secs: Option<u32>,
+        /// With `skip_failures`, the loop fails as soon as this many iterations have failed.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failure_threshold: Option<InputTransform>,
     },
     BranchOne {
         branches: Vec<Branch>,
@@ -1231,6 +1401,9 @@ struct UntaggedFlowModuleValue {
     tool_inputs: Option<HashMap<String, HashMap<String, InputTransform>>>,
     pass_flow_input_directly: Option<bool>,
     squash: Option<bool>,
+    iteration_label: Option<InputTransform>,
+    #[serde(default, deserialize_with = "raw_value_to_input_transform::<_, u32>")]
+    failure_threshold: Option<InputTransform>,
     max_iterations: Option<u32>,
     max_duration_secs: Option<u32>,
     #[serde(flatten)]
@@ -1260,6 +1433,7 @@ impl<'de> Deserialize<'de> for FlowModuleValue {
                 path: untagged
                     .path
                     .ok_or_else(|| serde::de::Error::missing_field("path"))?,
+                tag_override: untagged.tag_override,
                 pass_flow_input_directly: untagged.pass_flow_input_directly,
             }),
             "forloopflow" => Ok(FlowModuleValue::ForloopFlow {
@@ -1274,6 +1448,8 @@ impl<'de> Deserialize<'de> for FlowModuleValue {
                 parallel: untagged.parallel.unwrap_or(false),
                 parallelism: untagged.parallelism,
                 squash: untagged.squash,
+                iteration_label: untagged.iteration_label,
+                failure_threshold: untagged.failure_threshold,
             }),
             "whileloopflow" => Ok(FlowModuleValue::WhileloopFlow {
                 modules: untagged
@@ -1284,6 +1460,7 @@ impl<'de> Deserialize<'de> for FlowModuleValue {
                 squash: untagged.squash,
                 max_iterations: untagged.max_iterations,
                 max_duration_secs: untagged.max_duration_secs,
+                failure_threshold: untagged.failure_threshold,
             }),
             "branchone" => Ok(FlowModuleValue::BranchOne {
                 branches: untagged
@@ -1433,6 +1610,47 @@ pub fn add_virtual_items_if_necessary(modules: &mut Vec<FlowModule>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn loops_in_branches(levels: usize) -> String {
+        let mut module =
+            r#"{"id":"leaf","summary":"[[{{","value":{"type":"identity"}}"#.to_string();
+        for i in 0..levels {
+            module = if i % 2 == 0 {
+                format!(
+                    r#"{{"id":"l{i}","value":{{"type":"forloopflow","iterator":{{"type":"javascript","expr":"[1]"}},"skip_failures":false,"modules":[{module}]}}}}"#
+                )
+            } else {
+                format!(
+                    r#"{{"id":"b{i}","value":{{"type":"branchone","branches":[{{"expr":"true","modules":[{module}]}}],"default":[]}}}}"#
+                )
+            };
+        }
+        format!(r#"{{"modules":[{module}]}}"#)
+    }
+
+    #[test]
+    fn flow_value_nesting_is_bounded() {
+        let nested: FlowValue = serde_json::from_str(&loops_in_branches(24)).unwrap();
+        let mut steps = 0;
+        FlowModule::traverse_modules(&nested.modules, &mut |_| {
+            steps += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(steps, 25);
+        assert_eq!(
+            serde_json::to_value(&nested).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&loops_in_branches(24)).unwrap()
+        );
+
+        let err = serde_json::from_str::<FlowValue>(&loops_in_branches(4000)).unwrap_err();
+        assert!(err.to_string().contains("over the limit of 128"), "{err}");
+        assert_eq!(json_nesting(r#"{"a":[1,"]"],"b":2}"#), (2, 24));
+        let body = json!({ "path": "f/a/b", "summary": "", "value": { "modules": [] } })
+            .to_string()
+            .replace(r#"{"modules":[]}"#, &loops_in_branches(4000));
+        assert!(serde_json::from_str::<NewFlow>(&body).is_err());
+    }
 
     #[test]
     fn edit_flow_defaults_path_from_url_and_renames_when_given() {
@@ -1738,6 +1956,29 @@ mod tests {
         });
         let retry: Retry = serde_json::from_value(input.clone()).unwrap();
         assert_eq!(serde_json::to_value(&retry).unwrap(), input);
+    }
+
+    #[test]
+    fn exponential_retry_multiplier_error_is_clear() {
+        for multiplier in [json!(0.4), json!(1.0), json!(70000), json!(-1)] {
+            let input =
+                json!({ "exponential": { "attempts": 3, "multiplier": multiplier, "seconds": 2 } });
+            let err = serde_json::from_value::<Retry>(input)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("retry multiplier must be a whole number"),
+                "{err}"
+            );
+        }
+        let input = json!({ "exponential": { "attempts": 3, "multiplier": 65535, "seconds": 2 } });
+        assert_eq!(
+            serde_json::from_value::<Retry>(input)
+                .unwrap()
+                .exponential
+                .multiplier,
+            65535
+        );
     }
 
     #[test]

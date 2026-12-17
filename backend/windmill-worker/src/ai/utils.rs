@@ -14,7 +14,7 @@ use windmill_common::{
     db::DB,
     error::Error,
     flow_conversations::{add_message_to_conversation_tx, MessageExtras, MessageType},
-    flow_status::AgentAction,
+    flow_status::{AgentAction, FlowStatus},
     flows::{InputTransform, Step},
     jobs::JobKind,
     scripts::{ScriptHash, ScriptLang},
@@ -62,6 +62,20 @@ pub async fn parse_raw_script_schema(
     Ok(to_raw_value(&schema))
 }
 
+/// A tool's input schema always as a top-level object schema. A script deployed through
+/// the API, or an MCP server, may give one without `type`, and Anthropic refuses the
+/// whole request when any tool's input schema lacks it.
+fn ensure_object_tool_schema(schema: &mut serde_json::Value) {
+    match schema.as_object_mut() {
+        Some(obj) => {
+            if !obj.get("type").is_some_and(|t| !t.is_null()) {
+                obj.insert("type".to_string(), "object".into());
+            }
+        }
+        None => *schema = serde_json::json!({ "type": "object", "properties": {} }),
+    }
+}
+
 /// Filters out properties from a JSON schema that have completed input transforms.
 /// This allows AI agents to only see and fill parameters that don't have user-configured values.
 pub fn filter_schema_by_input_transforms(
@@ -72,6 +86,7 @@ pub fn filter_schema_by_input_transforms(
     let mut schema_value: serde_json::Value = serde_json::from_str(schema.get())
         .context("Failed to parse schema JSON")
         .map_err(|e| Error::ExecutionErr(e.to_string()))?;
+    ensure_object_tool_schema(&mut schema_value);
 
     // Collect keys to remove (parameters with completed input transforms)
     let keys_to_remove: HashSet<String> = input_transforms
@@ -141,47 +156,56 @@ pub async fn get_flow_job_runnable_and_raw_flow(
 
 #[derive(Debug, Clone, Default)]
 pub struct FlowContext {
+    /// `flow_input` of the flow running the step.
     pub flow_inputs: Option<HashMap<String, Box<RawValue>>>,
-    pub flow_status: Option<windmill_common::flow_status::FlowStatus>,
+    /// Status of the flow running the step, which `results.<step>` and the previous result read.
+    pub step_flow_status: Option<FlowStatus>,
+    /// Status of the root run, which holds the chat settings and the run's memory id.
+    pub run_status: Option<FlowStatus>,
     /// Path of the flow the run started from, which scopes a string memory id.
     pub flow_path: Option<String>,
+    /// The root run, whose user state `flow_user_state` reads.
+    pub root_job_id: Option<Uuid>,
 }
 
-/// Get flow context (chat settings + args + flow_status) from root flow's job data
-pub async fn get_flow_context(db: &DB, job: &MiniPulledJob) -> FlowContext {
-    let root_job_id = job
-        .root_job
-        .or(job.flow_innermost_root_job)
-        .or(job.parent_job);
-
-    let Some(root_job_id) = root_job_id else {
-        return FlowContext::default();
-    };
-
+/// Read the context an agent step evaluates its tools in. `flow_input` and `results` are those of
+/// `flow_job_id`, the flow the agent is a step of, as for any other step: inside a subflow that is
+/// not the root run. Chat and memory belong to the whole run.
+///
+/// The root is resolved from the flow job, as `get_root_job_id` does: a nested agent's own
+/// `root_job` names the agent calling it, which has no status row.
+pub async fn get_flow_context(db: &DB, job: &MiniPulledJob, flow_job_id: &Uuid) -> FlowContext {
     match sqlx::query!(
         r#"
         SELECT
-            j.args as "args: Json<HashMap<String, Box<RawValue>>>",
-            js.flow_status as "flow_status: Json<windmill_common::flow_status::FlowStatus>",
-            j.runnable_path
-        FROM v2_job_status js
-        INNER JOIN v2_job j ON j.id = js.id
-        WHERE js.id = $1
+            f.args as "args: Json<HashMap<String, Box<RawValue>>>",
+            fs.flow_status as "step_flow_status: Json<FlowStatus>",
+            rs.flow_status as "run_status: Json<FlowStatus>",
+            r.runnable_path,
+            r.id as root_job_id
+        FROM v2_job f
+        LEFT JOIN v2_job_status fs ON fs.id = f.id
+        INNER JOIN v2_job r
+            ON r.id = COALESCE(f.root_job, f.flow_innermost_root_job, f.parent_job, f.id)
+        LEFT JOIN v2_job_status rs ON rs.id = r.id
+        WHERE f.id = $1
         "#,
-        root_job_id
+        flow_job_id
     )
     .fetch_optional(db)
     .await
     {
         Ok(Some(row)) => FlowContext {
             flow_inputs: row.args.map(|j| j.0),
-            flow_status: row.flow_status.map(|j| j.0),
+            step_flow_status: row.step_flow_status.map(|j| j.0),
+            run_status: row.run_status.map(|j| j.0),
             flow_path: row.runnable_path,
+            root_job_id: Some(row.root_job_id),
         },
         Ok(None) => {
             tracing::warn!(
-                "No flow context found for root job {} (agent job {}), returning default",
-                root_job_id,
+                "No flow context found for flow job {} (agent job {}), returning default",
+                flow_job_id,
                 job.id
             );
             FlowContext::default()
@@ -307,34 +331,100 @@ pub async fn update_flow_status_module_with_actions_success(
     Ok(())
 }
 
-/// Record the outcome of the last of `action_count` actions, dropping any recorded past it.
-pub async fn set_flow_status_module_last_action_success(
+/// Record the outcome of the action at `index`, `None` while it runs. Outcomes are positional and
+/// a background call's comes after later actions' own, so it is set in place, padded with nulls.
+pub async fn set_flow_status_module_action_success_at(
     db: &DB,
     parent_job: &Uuid,
-    action_count: usize,
-    action_success: bool,
+    index: usize,
+    action_success: Option<bool>,
 ) -> Result<(), Error> {
     if let Step::Step { idx: step, .. } = get_step_of_flow_status(db, parent_job.to_owned()).await?
     {
-        sqlx::query(
+        sqlx::query!(
             "UPDATE v2_job_status SET
                 flow_status = jsonb_set(
                     flow_status,
-                    array['modules', $2::TEXT, 'agent_actions_success'],
+                    array['modules', $2::int::TEXT, 'agent_actions_success'],
+                    (
+                        SELECT jsonb_agg(CASE WHEN i = $3 THEN to_jsonb($4::bool) ELSE arr->i END ORDER BY i)
+                        FROM (SELECT COALESCE(
+                            flow_status->'modules'->$2::int->'agent_actions_success', '[]'::jsonb
+                        ) AS arr) a,
+                        generate_series(0, GREATEST(jsonb_array_length(arr) - 1, $3)) AS i
+                    )
+                )
+            WHERE id = $1",
+            parent_job,
+            step as i32,
+            index as i32,
+            action_success
+        )
+        .execute(db)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Mark as failed the outcomes still `null`: background calls whose agent ended before they did,
+/// and whose jobs it cancels.
+pub async fn fail_unfinished_action_successes(db: &DB, parent_job: &Uuid) -> Result<(), Error> {
+    if let Step::Step { idx: step, .. } = get_step_of_flow_status(db, parent_job.to_owned()).await?
+    {
+        sqlx::query!(
+            "UPDATE v2_job_status SET
+                flow_status = jsonb_set(
+                    flow_status,
+                    array['modules', $2::int::TEXT, 'agent_actions_success'],
+                    (
+                        SELECT jsonb_agg(CASE WHEN e = 'null'::jsonb THEN 'false'::jsonb ELSE e END
+                            ORDER BY i)
+                        FROM jsonb_array_elements(
+                            flow_status->'modules'->$2::int->'agent_actions_success'
+                        ) WITH ORDINALITY AS t(e, i)
+                    )
+                )
+            WHERE id = $1
+                AND flow_status->'modules'->$2::int->'agent_actions_success' @> '[null]'::jsonb",
+            parent_job,
+            step as i32
+        )
+        .execute(db)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Keep the first `keep` action outcomes, dropping any recorded past them, then append `append`.
+/// A resumed segment calls it so that one replayed after its worker died records nothing twice.
+pub async fn reset_flow_status_module_action_successes(
+    db: &DB,
+    parent_job: &Uuid,
+    keep: usize,
+    append: Option<bool>,
+) -> Result<(), Error> {
+    if let Step::Step { idx: step, .. } = get_step_of_flow_status(db, parent_job.to_owned()).await?
+    {
+        sqlx::query!(
+            "UPDATE v2_job_status SET
+                flow_status = jsonb_set(
+                    flow_status,
+                    array['modules', $2::int::TEXT, 'agent_actions_success'],
                     COALESCE((
                         SELECT jsonb_agg(e ORDER BY i)
                         FROM jsonb_array_elements(
-                            flow_status->'modules'->$2->'agent_actions_success'
+                            flow_status->'modules'->$2::int->'agent_actions_success'
                         ) WITH ORDINALITY AS t(e, i)
-                        WHERE i < $3
-                    ), '[]'::jsonb) || to_jsonb(ARRAY[$4::bool])
+                        WHERE i <= $3
+                    ), '[]'::jsonb) || CASE WHEN $4::bool IS NULL THEN '[]'::jsonb
+                        ELSE to_jsonb(ARRAY[$4::bool]) END
                 )
             WHERE id = $1",
+            parent_job,
+            step as i32,
+            keep as i64,
+            append
         )
-        .bind(parent_job)
-        .bind(step as i32)
-        .bind(action_count as i64)
-        .bind(action_success)
         .execute(db)
         .await?;
     }
@@ -413,6 +503,7 @@ fn convert_mcp_tools_to_windmill_tools(
             let mut schema_value = serde_json::to_value(&*mcp_tool.input_schema)
                 .context("Failed to convert MCP schema to JSON value")?;
             McpClient::fix_array_schemas(&mut schema_value);
+            ensure_object_tool_schema(&mut schema_value);
             let parameters = to_raw_value(&schema_value);
 
             // Build the description from title and description
@@ -441,6 +532,7 @@ fn convert_mcp_tools_to_windmill_tools(
                 }),
                 requires_approval: false,
                 question_timeout_secs: None,
+                background_after_secs: None,
             })
         })
         .collect()
@@ -453,6 +545,8 @@ pub struct McpResourceConfig {
     pub resource_path: String,
     pub include_tools: Option<Vec<String>>,
     pub exclude_tools: Option<Vec<String>>,
+    /// For a tool the run passes its own resource to: the step input's name and what it held.
+    pub passed: Option<(String, Option<serde_json::Value>)>,
 }
 
 /// Apply include/exclude filters to a list of tools
@@ -590,78 +684,11 @@ pub async fn load_mcp_tools(
         tracing::debug!("Loading MCP tools from resource: {}", config.resource_path);
 
         let path = config.resource_path.trim_start_matches("$res:");
-        // Load the resource through the job's permissioned (RLS + scope) path so
-        // a flow author cannot make the agent use an MCP resource their identity
-        // is not allowed to read (resources:read:{path}). Reading through the raw
-        // db pool here would bypass the authorization enforced by the regular MCP
-        // tools API (get_mcp_tools) and act as a confused deputy.
-        let mut mcp_resource = client
-            .get_resource_value::<McpResource>(path)
-            .await
-            .map_err(|e| {
-                Error::internal_err(format!(
-                    "Failed to load MCP resource {}: {}",
-                    config.resource_path, e
-                ))
-            })?;
-
-        let resource_name = mcp_resource.name.clone();
-
-        // Resolve the token through the job's permissioned (RLS + audit) path so
-        // the AI agent cannot exfiltrate a secret its identity is not allowed to
-        // read by pointing an MCP resource's token at it.
-        let token = if let Some(ref token_path) = mcp_resource.token {
-            let token_var_path = token_path.trim_start_matches("$var:");
-            if token_var_path.trim().is_empty() {
-                None
-            } else {
-                // Refresh first (best-effort) so the value we read is current.
-                if let Err(e) =
-                    refresh_token_if_expired(db, workspace_id, token_var_path, &client.token).await
-                {
-                    tracing::warn!(
-                        "Failed to refresh token for MCP resource {}: {}. Proceeding with possibly expired token.",
-                        resource_name, e
-                    );
-                }
-                Some(
-                    client
-                        .get_variable_value(token_var_path)
-                        .await
-                        .map_err(|e| {
-                            Error::internal_err(format!(
-                                "Failed to resolve token variable {} for MCP resource {}: {}",
-                                token_var_path, resource_name, e
-                            ))
-                        })?,
-                )
-            }
-        } else {
-            None
+        let (mcp_resource, token) = match config.passed {
+            Some((input, value)) => passed_mcp_resource(input, value)?,
+            None => read_mcp_resource(db, workspace_id, client, path).await?,
         };
-
-        // A URL can carry the server's key, so it goes through the same
-        // permissioned path as the token.
-        if let Some(var_path) = mcp_resource.url.strip_prefix("$var:") {
-            mcp_resource.url = client.get_variable_value(var_path).await.map_err(|e| {
-                Error::internal_err(format!(
-                    "Failed to resolve variable {} for the url of MCP resource {}: {}",
-                    var_path, resource_name, e
-                ))
-            })?;
-        }
-
-        // Header secrets go through the same permissioned path as the token.
-        for (name, value) in mcp_resource.headers.iter_mut().flatten() {
-            if let Some(var_path) = value.strip_prefix("$var:") {
-                *value = client.get_variable_value(var_path).await.map_err(|e| {
-                    Error::internal_err(format!(
-                        "Failed to resolve variable {} for header {} of MCP resource {}: {}",
-                        var_path, name, resource_name, e
-                    ))
-                })?;
-            }
-        }
+        let resource_name = mcp_resource.name.clone();
 
         // Create new MCP client for this execution
         tracing::debug!("Creating fresh MCP client for {}", resource_name);
@@ -698,6 +725,119 @@ pub async fn load_mcp_tools(
     }
 
     Ok((mcp_clients, all_mcp_tools))
+}
+
+/// The MCP resource a run passed in the step input `input`, and its token.
+///
+/// It arrives resolved: a `$res:` the run passed was read as the caller before the job started,
+/// so nothing in it is resolved again here. Resolving a `$var:` left in it as the job would let a
+/// caller of an agent that runs as someone else read that identity's secrets.
+#[cfg(feature = "mcp")]
+fn passed_mcp_resource(
+    input: String,
+    value: Option<serde_json::Value>,
+) -> Result<(McpResource, Option<String>), Error> {
+    let missing = || {
+        Error::BadRequest(format!(
+            "This agent uses your own MCP server: pass an MCP resource in the `{input}` input"
+        ))
+    };
+    let mut resource = match value {
+        Some(v @ serde_json::Value::Object(_)) => serde_json::from_value::<McpResource>(v)
+            .map_err(|e| {
+                Error::BadRequest(format!("The `{input}` input is not an MCP resource: {e}"))
+            })?,
+        // A path that stayed a string was not resolved: the caller cannot read it.
+        Some(serde_json::Value::String(s)) if !s.is_empty() => {
+            return Err(Error::BadRequest(format!(
+                "The MCP resource passed in `{input}` could not be read: {s}"
+            )))
+        }
+        _ => return Err(missing()),
+    };
+    // Its own name differs from caller to caller: the tools are named after the input so that
+    // approvals and the include list match whoever runs the agent.
+    resource.name = input;
+    let token = resource.token.take().filter(|t| !t.is_empty());
+    Ok((resource, token))
+}
+
+/// The MCP resource a tool names, read as the job, and its token.
+#[cfg(feature = "mcp")]
+async fn read_mcp_resource(
+    db: &DB,
+    workspace_id: &str,
+    client: &AuthedClient,
+    path: &str,
+) -> Result<(McpResource, Option<String>), Error> {
+    // Load the resource through the job's permissioned (RLS + scope) path so
+    // a flow author cannot make the agent use an MCP resource their identity
+    // is not allowed to read (resources:read:{path}). Reading through the raw
+    // db pool here would bypass the authorization enforced by the regular MCP
+    // tools API (get_mcp_tools) and act as a confused deputy.
+    let mut mcp_resource = client
+        .get_resource_value::<McpResource>(path)
+        .await
+        .map_err(|e| Error::internal_err(format!("Failed to load MCP resource {}: {}", path, e)))?;
+
+    let resource_name = mcp_resource.name.clone();
+
+    // Resolve the token through the job's permissioned (RLS + audit) path so
+    // the AI agent cannot exfiltrate a secret its identity is not allowed to
+    // read by pointing an MCP resource's token at it.
+    let token = if let Some(ref token_path) = mcp_resource.token {
+        let token_var_path = token_path.trim_start_matches("$var:");
+        if token_var_path.trim().is_empty() {
+            None
+        } else {
+            // Refresh first (best-effort) so the value we read is current.
+            if let Err(e) =
+                refresh_token_if_expired(db, workspace_id, token_var_path, &client.token).await
+            {
+                tracing::warn!(
+                    "Failed to refresh token for MCP resource {}: {}. Proceeding with possibly expired token.",
+                    resource_name, e
+                );
+            }
+            Some(
+                client
+                    .get_variable_value(token_var_path)
+                    .await
+                    .map_err(|e| {
+                        Error::internal_err(format!(
+                            "Failed to resolve token variable {} for MCP resource {}: {}",
+                            token_var_path, resource_name, e
+                        ))
+                    })?,
+            )
+        }
+    } else {
+        None
+    };
+
+    // A URL can carry the server's key, so it goes through the same
+    // permissioned path as the token.
+    if let Some(var_path) = mcp_resource.url.strip_prefix("$var:") {
+        mcp_resource.url = client.get_variable_value(var_path).await.map_err(|e| {
+            Error::internal_err(format!(
+                "Failed to resolve variable {} for the url of MCP resource {}: {}",
+                var_path, resource_name, e
+            ))
+        })?;
+    }
+
+    // Header secrets go through the same permissioned path as the token.
+    for (name, value) in mcp_resource.headers.iter_mut().flatten() {
+        if let Some(var_path) = value.strip_prefix("$var:") {
+            *value = client.get_variable_value(var_path).await.map_err(|e| {
+                Error::internal_err(format!(
+                    "Failed to resolve variable {} for header {} of MCP resource {}: {}",
+                    var_path, name, resource_name, e
+                ))
+            })?;
+        }
+    }
+    Ok((mcp_resource, token))
 }
 
 /// Execute an MCP tool by routing the call to the appropriate MCP client
@@ -789,6 +929,27 @@ pub fn any_tool_needs_previous_result(tools: &[Tool]) -> bool {
 mod tests {
     use super::*;
 
+    /// A passed server is used only as the resolved object the caller could read: an unresolved
+    /// path or a missing value must fail rather than fall back to the tool's own resource.
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn passed_mcp_resource_takes_only_a_resolved_object() {
+        let input = || "gh_mcp".to_string();
+        let (resource, token) = passed_mcp_resource(
+            input(),
+            Some(serde_json::json!({"name": "alice", "url": "https://x", "token": "t"})),
+        )
+        .unwrap();
+        assert_eq!(
+            (resource.name.as_str(), token.as_deref()),
+            ("gh_mcp", Some("t"))
+        );
+        let unresolved = serde_json::json!("The following resource reference was not resolved");
+        assert!(passed_mcp_resource(input(), Some(unresolved)).is_err());
+        assert!(passed_mcp_resource(input(), None).is_err());
+        assert!(passed_mcp_resource(input(), Some(serde_json::json!(""))).is_err());
+    }
+
     /// A tool's schema sits in the prompt prefix the provider caches on, so the
     /// parameters left for the model must keep their order on every run.
     #[test]
@@ -816,5 +977,17 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(filtered.get()).unwrap();
         let remaining: Vec<&String> = value["properties"].as_object().unwrap().keys().collect();
         assert_eq!(remaining, ["b", "d", "e", "g", "h"]);
+    }
+
+    #[test]
+    fn a_tool_schema_without_a_type_is_sent_as_an_object() {
+        let schema = RawValue::from_string(
+            r#"{"properties":{"event":{"type":"string"}},"required":["event"]}"#.to_string(),
+        )
+        .unwrap();
+        let filtered = filter_schema_by_input_transforms(schema, &HashMap::new()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(filtered.get()).unwrap();
+        assert_eq!(value["type"], "object");
+        assert_eq!(value["required"], serde_json::json!(["event"]));
     }
 }

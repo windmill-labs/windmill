@@ -16,6 +16,7 @@ use windmill_api_auth::{
     require_super_admin_email, ApiAuthed, Tokened,
 };
 use windmill_common::db::DB;
+use windmill_common::jobs::HubNaming;
 use windmill_common::per_minute_counter::PerMinuteCounter;
 use windmill_common::scopes::ScopeDefinition;
 use windmill_common::ssrf::{
@@ -23,9 +24,12 @@ use windmill_common::ssrf::{
 };
 use windmill_common::workspaces::{check_deploy_rules, operator_can_draft, RuleCheckResult};
 
-use crate::secret_backend_ext::rename_vault_secret;
+use crate::deploy_rules::check_runtime_write_deploy_rules;
+use crate::secret_backend_ext::{
+    http_store_rename_error, is_http_store_stored_value, rename_vault_secret,
+};
 use crate::var_resource_cache::{auth_identity, cache_resource, get_cached_resource};
-use crate::variables::{describe_authed, describe_extra_perms};
+use crate::variables::{access_denied_message, folder_perms_of};
 use windmill_common::utils::{
     check_proper_path, check_proper_type_name, escape_ilike_pattern, sanitize_db_error,
     BulkDeleteRequest,
@@ -126,6 +130,9 @@ pub struct ResourceType {
     /// Skipped when absent, so the type files of a synced repo gain nothing until one is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Set by the hub sync. Skipped when false, for the same reason as `display_name`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deprecated: bool,
 }
 
 #[derive(Deserialize)]
@@ -191,6 +198,17 @@ pub struct ListableResource {
     pub is_expired: Option<bool>,
     pub refresh_error: Option<String>,
     pub account: Option<i32>,
+    /// The OAuth scopes the linked account was connected with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+    /// The OAuth client the linked account refreshes through, which a reconnect goes through
+    /// again (a `_sandbox` client included).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    /// The linked account came through the workspace's own OAuth app, which a reconnect uses
+    /// again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_workspace_integration: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub labels: Option<Vec<String>>,
     /// Labels inherited from the parent folder, computed at read time.
@@ -227,6 +245,11 @@ pub struct ListedResource {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[sqlx(default)]
     pub draft_path: Option<String>,
+    /// The linked OAuth account's grant: `client_credentials` connects as the app, anything
+    /// else as the user who connected it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub grant_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -364,11 +387,15 @@ async fn list_resources(
             "resource_type",
             "resource.extra_perms",
             "(now() > account.expires_at) as is_expired",
-            "variable.path IS NOT NULL as is_linked",
+            RESOURCE_IS_LINKED_SQL,
             "account.refresh_token != '' as is_refreshed",
             "variable.is_oauth",
             "variable.account",
             "account.refresh_error",
+            "account.grant_type",
+            "account.scopes",
+            "account.client",
+            "account.is_workspace_integration",
             "resource.created_by",
             "resource.edited_at",
             "resource.labels",
@@ -571,6 +598,9 @@ async fn list_resources(
                 is_expired: None,
                 refresh_error: None,
                 account: None,
+                scopes: None,
+                client: None,
+                is_workspace_integration: None,
                 labels,
                 // No deployed row to inherit folder labels from.
                 inherited_labels: None,
@@ -579,7 +609,7 @@ async fn list_resources(
                 // Synthesized rows are the authed user's draft.
                 is_draft: Some(true),
             };
-            rows.push(ListedResource { resource, agent_memory, draft_path });
+            rows.push(ListedResource { resource, agent_memory, draft_path, grant_type: None });
         }
     }
 
@@ -605,8 +635,13 @@ async fn get_resource(
         resource.labels,
         folder_labels(resource.workspace_id, resource.path) as \"inherited_labels?\",
         (now() > account.expires_at) as is_expired, account.refresh_token != '' as is_refreshed,
-        account.refresh_error,
-        variable.path IS NOT NULL as is_linked,
+        account.refresh_error, account.scopes as \"scopes?\", account.client as \"client?\",
+        account.is_workspace_integration as \"is_workspace_integration?\",
+        EXISTS(SELECT 1 FROM variable lv WHERE lv.workspace_id = resource.workspace_id
+            AND lv.path = ANY(ARRAY(SELECT substr(r.node #>> '{}', 6)
+                FROM jsonb_path_query(resource.value, 'lax $.**') AS r(node)
+                WHERE jsonb_typeof(r.node) = 'string' AND (r.node #>> '{}' = '$var:' || resource.path
+                 OR starts_with(r.node #>> '{}', '$var:' || resource.path || '_'))))) as is_linked,
         variable.is_oauth as \"is_oauth?\",
         variable.account,
         ws_specific.path IS NOT NULL as ws_specific,
@@ -650,10 +685,16 @@ async fn get_resource(
 }
 
 async fn exists_resource(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<bool> {
     let path = path.to_path();
+    // App embed and guest tokens carry only `resources:run`, which grants resource
+    // metadata (this route included) but never values; see `resource_metadata_route_allowed`.
+    if let Err(e) = check_scopes(&authed, || format!("resources:read:{}", path)) {
+        check_scopes(&authed, || format!("resources:run:{}", path)).map_err(|_| e)?;
+    }
 
     let exists = sqlx::query_scalar!(
         "SELECT EXISTS(SELECT 1 FROM resource WHERE path = $1 AND workspace_id = $2)",
@@ -713,33 +754,14 @@ pub async fn explain_resource_perm_error(
     .fetch_optional(db)
     .await?
     .ok_or_else(|| Error::NotFound(format!("Resource {} not found", path)))?;
-    if path.starts_with("f/") {
-        let folder = path.split("/").nth(1).ok_or_else(|| {
-            Error::BadRequest(format!(
-                "path {} should have at least 2 components separated by /",
-                path
-            ))
-        })?;
-        let folder_extra_perms = sqlx::query_scalar!(
-            "SELECT extra_perms from folder WHERE name = $1 AND workspace_id = $2",
-            folder,
-            w_id
-        )
-        .fetch_optional(db)
-        .await?;
-        return Err(Error::NotAuthorized(format!(
-            "Resource exists but you don't have access to it:\nresource perms: {}\nfolder perms: {}\nauthed as: {}",
-            describe_extra_perms(Some(&extra_perms)),
-            describe_extra_perms(folder_extra_perms.as_ref()),
-            describe_authed(Some(authed))
-        )));
-    } else {
-        return Err(Error::NotAuthorized(format!(
-            "Resource exists but you don't have access to it:\nresource perms: {}\nauthed as: {}",
-            describe_extra_perms(Some(&extra_perms)),
-            describe_authed(Some(authed))
-        )));
-    }
+    let folder_perms = folder_perms_of(path, w_id, db).await?;
+    Err(Error::NotAuthorized(access_denied_message(
+        "resource",
+        path,
+        &extra_perms,
+        folder_perms.as_ref().map(Option::as_ref),
+        Some(authed),
+    )))
 }
 
 async fn custom_component(
@@ -779,6 +801,11 @@ async fn get_resource_value_interpolated(
     let path = path.to_path();
     check_scopes(&authed, || format!("resources:read:{}", path))?;
 
+    if let Some(dbname) = path.strip_prefix("CUSTOM_INSTANCE_DB/") {
+        return custom_instance_db_value(&authed, &db, dbname)
+            .await
+            .map(|v| Json(Some(v)));
+    }
     let db_with_opt_authed =
         DbWithOptAuthed::from_authed(&authed, db.clone(), Some(user_db.clone()));
     get_resource_value_interpolated_internal(
@@ -793,6 +820,47 @@ async fn get_resource_value_interpolated(
     .map(|success| Json(success))
 }
 
+/// The instance database's own credentials for `CUSTOM_INSTANCE_DB/<dbname>`. Only reachable from
+/// a route where the caller names that path in their own request: a lookup made on someone's
+/// behalf (an app's inputs resolved as its viewer, a resource value's references) must never
+/// reach it, so `get_resource_value_interpolated_internal` does not serve it.
+pub async fn custom_instance_db_value(
+    authed: &ApiAuthed,
+    db: &DB,
+    dbname: &str,
+) -> Result<serde_json::Value> {
+    // A job's WM_TOKEN must never reach this superadmin-only path even if it runs on behalf of a
+    // superadmin. Read the job provenance from the *authenticated* identity, never a
+    // caller-supplied `job_id` param.
+    if authed.job_id.is_some() {
+        return Err(Error::NotAuthorized(
+            "CUSTOM_INSTANCE_DB cannot be resolved from a job token ($WM_TOKEN)".to_string(),
+        ));
+    }
+    if authed.super_admin_withheld {
+        return Err(Error::NotAuthorized(
+            "CUSTOM_INSTANCE_DB requires a token carrying superadmin rights".to_string(),
+        ));
+    }
+    require_super_admin_email(db, &authed.email).await?;
+    let mut pg_creds = PgDatabase::parse_uri(&get_database_url().await?.as_str().await)?;
+    pg_creds.dbname = dbname.to_string();
+    serde_json::to_value(&pg_creds)
+        .map_err(|e| Error::internal_err(format!("Error serializing pg creds: {}", e)))
+}
+
+/// Refuses `CUSTOM_INSTANCE_DB/<db>` on a lookup that is not the caller's own request for it.
+fn refuse_custom_instance_db(path: &str) -> Result<()> {
+    match path.strip_prefix("CUSTOM_INSTANCE_DB/") {
+        Some(dbname) => Err(Error::BadRequest(format!(
+            "CUSTOM_INSTANCE_DB/{dbname} is resolved only when a superadmin requests it directly. \
+             It cannot be an app input or be referenced from another resource; create a \
+             postgresql resource with those credentials instead."
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub async fn get_resource_value_interpolated_internal<'a>(
     db_with_opt_authed: &'a DbWithOptAuthed<'a, ApiAuthed>,
     workspace: &str,
@@ -801,25 +869,7 @@ pub async fn get_resource_value_interpolated_internal<'a>(
     token_for_context: Option<&str>,
     allow_cache: bool,
 ) -> Result<Option<serde_json::Value>> {
-    // This is a special syntax to help debugging custom instance databases
-    if let Some(dbname) = path.strip_prefix("CUSTOM_INSTANCE_DB/") {
-        // A job's WM_TOKEN must never reach this superadmin-only path even if it
-        // runs on behalf of a superadmin (GHSA-hfh4-cx4h-3fcr). Read the job
-        // provenance from the *authenticated* identity, never the caller-supplied
-        // `job_id` param (which comes from an untrusted query string).
-        if db_with_opt_authed.authed().and_then(|a| a.job_id).is_some() {
-            return Err(Error::NotAuthorized(
-                "CUSTOM_INSTANCE_DB cannot be resolved from a job token ($WM_TOKEN)".to_string(),
-            ));
-        }
-        require_super_admin_email(db_with_opt_authed.db(), &db_with_opt_authed.email()).await?;
-        let mut pg_creds = PgDatabase::parse_uri(&get_database_url().await?.as_str().await)?;
-        pg_creds.dbname = dbname.to_string();
-        let pg_creds = serde_json::to_value(&pg_creds)
-            .map_err(|e| Error::internal_err(format!("Error serializing pg creds: {}", e)))?;
-        return Ok(Some(pg_creds));
-    }
-
+    refuse_custom_instance_db(path)?;
     // Scope the cache to the caller's full authorization identity (not just email): the
     // cached value is already decrypted/interpolated under this caller's RLS context, so it
     // must never be served to a context that resolves to different permissions. Only
@@ -868,6 +918,7 @@ pub async fn get_resource_value_interpolated_internal<'a>(
             0,
             &used_job_context,
             Some(path),
+            &InterpolationBudget::new(),
         )
         .await?;
         if let Some(identity) = cache_identity.as_deref() {
@@ -881,13 +932,8 @@ pub async fn get_resource_value_interpolated_internal<'a>(
     }
 }
 
-// Maximum recursion depth for variable/resource interpolation. Each nested
-// object/array level and each `$res:`/`$var:` indirection consumes one unit of
-// depth. This bounds runtime cost and, crucially, prevents a stack overflow
-// from mutually-recursive `$res:` references (e.g. resource A -> `$res:B` and
-// resource B -> `$res:A`), which any workspace member with resource write
-// access could otherwise use to crash the API process.
-pub const MAX_RESOURCE_INTERPOLATION_DEPTH: u8 = 50;
+use windmill_common::workspaces::InterpolationBudget;
+pub use windmill_common::workspaces::MAX_RESOURCE_INTERPOLATION_DEPTH;
 
 pub async fn transform_json_value(
     db_with_opt_authed: &DbWithOptAuthed<'_, ApiAuthed>,
@@ -908,6 +954,7 @@ pub async fn transform_json_value(
         depth,
         &used_job_context,
         None,
+        &InterpolationBudget::new(),
     )
     .await
 }
@@ -987,29 +1034,32 @@ pub async fn transform_json_value_tracked(
     depth: u8,
     used_job_context: &std::sync::atomic::AtomicBool,
     resource_path: Option<&str>,
+    budget: &InterpolationBudget,
 ) -> Result<Value> {
     if depth >= MAX_RESOURCE_INTERPOLATION_DEPTH {
-        return Err(Error::internal_err(format!(
-            "Maximum resource/variable interpolation depth ({MAX_RESOURCE_INTERPOLATION_DEPTH}) exceeded; this usually indicates a circular `$res:` or `$var:` reference"
-        )));
+        return Err(windmill_common::workspaces::interpolation_depth_exceeded());
     }
     match v {
         Value::String(y) if y.starts_with("$var:") => {
             let path = y.strip_prefix("$var:").unwrap();
             check_interpolation_scope(db_with_opt_authed, "variables", path, resource_path)?;
+            budget.lookup()?;
 
             let v =
                 crate::variables::get_value_internal(&db_with_opt_authed, workspace, path, false)
                     .await?;
+            budget.charge_variable(path, v.len())?;
             Ok(Value::String(v))
         }
         Value::String(y) if y.starts_with("$jsonvar:") => {
             let path = y.strip_prefix("$jsonvar:").unwrap();
             check_interpolation_scope(db_with_opt_authed, "variables", path, resource_path)?;
+            budget.lookup()?;
 
             let v =
                 crate::variables::get_value_internal(&db_with_opt_authed, workspace, path, false)
                     .await?;
+            budget.charge_variable(path, v.len())?;
             serde_json::from_str::<Value>(&v).map_err(|e| {
                 Error::internal_err(format!("Failed to parse $jsonvar value as JSON: {e}"))
             })
@@ -1021,7 +1071,13 @@ pub async fn transform_json_value_tracked(
                     "Invalid resource path: {path}"
                 )));
             }
+            refuse_custom_instance_db(path)?;
             check_interpolation_scope(db_with_opt_authed, "resources", path, None)?;
+            budget.lookup()?;
+            if let Some(v) = budget.cached(path)? {
+                return Ok(v);
+            }
+            budget.enter(path)?;
             let mut tx: Transaction<'_, Postgres> = db_with_opt_authed.begin().await?;
             let v = sqlx::query_scalar!(
                 "SELECT value from resource WHERE path = $1 AND workspace_id = $2",
@@ -1033,7 +1089,7 @@ pub async fn transform_json_value_tracked(
             tx.commit().await?;
             let v = not_found_if_none(v, "Resource", path)?;
             if let Some(v) = v {
-                transform_json_value_tracked(
+                let resolved = transform_json_value_tracked(
                     db_with_opt_authed,
                     workspace,
                     v,
@@ -1042,9 +1098,13 @@ pub async fn transform_json_value_tracked(
                     depth + 1,
                     used_job_context,
                     Some(path),
+                    budget,
                 )
-                .await
+                .await?;
+                budget.remember(path, &resolved);
+                Ok(resolved)
             } else {
+                budget.remember(path, &Value::Null);
                 Ok(Value::Null)
             }
         }
@@ -1142,6 +1202,7 @@ pub async fn transform_json_value_tracked(
                     depth + 1,
                     used_job_context,
                     resource_path,
+                    budget,
                 )
                 .await?;
             }
@@ -1167,6 +1228,7 @@ pub async fn transform_json_value_tracked(
                     depth + 1,
                     used_job_context,
                     resource_path,
+                    budget,
                 )
                 .await?;
                 m.insert(a.clone(), v);
@@ -1175,6 +1237,30 @@ pub async fn transform_json_value_tracked(
         }
         a @ _ => Ok(a),
     }
+}
+
+/// A value referencing its own resource can never resolve. Longer cycles are left to the
+/// read-side depth and work bounds.
+fn refuse_self_reference(path: &str, value: Option<&serde_json::Value>) -> Result<()> {
+    let own = format!("$res:{path}");
+    let mut stack: Vec<&serde_json::Value> = value.into_iter().collect();
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::String(s) if *s == own => {
+                return Err(Error::BadRequest(format!(
+                    "{path} references itself (`{own}`). Point it at another resource."
+                )));
+            }
+            Value::Array(a) => stack.extend(a),
+            Value::Object(m) => stack.extend(m.values()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_raw_value(v: Option<&RawValue>) -> Option<serde_json::Value> {
+    v.and_then(|v| serde_json::from_str(v.get()).ok())
 }
 
 async fn check_path_conflict<'c>(
@@ -1250,6 +1336,8 @@ fn note_resource_write(w_id: &str, path: &str, resource_type: &str) {
 #[derive(Deserialize)]
 struct CreateResourceQuery {
     update_if_exists: Option<bool>,
+    #[serde(default)]
+    skip_ci_tests: bool,
 }
 async fn create_resource(
     authed: ApiAuthed,
@@ -1263,16 +1351,19 @@ async fn create_resource(
     check_scopes(&authed, || format!("resources:write:{}", resource.path))?;
     check_proper_path(&resource.path)?;
     check_proper_type_name(&resource.resource_type)?;
-    if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
-        &w_id,
-        AuditAuthorable::username(&authed),
-        &authed.groups,
-        authed.is_admin,
-        &db,
-    )
-    .await?
-    {
-        return Err(Error::PermissionDenied(msg));
+    refuse_self_reference(
+        &resource.path,
+        parse_raw_value(resource.value.as_deref()).as_ref(),
+    )?;
+    let only_as_deployed_job = check_runtime_write_deploy_rules(&authed, &w_id, &db).await?;
+    // Marking a resource workspace-specific also marks the variables its value links: that
+    // changes existing items' configuration.
+    if only_as_deployed_job && resource.ws_specific == Some(true) {
+        return Err(Error::PermissionDenied(
+            "a job may create a resource under the workspace's deploy rules, but not mark it \
+             workspace-specific"
+                .to_string(),
+        ));
     }
     if *CLOUD_HOSTED {
         let nb_resources = sqlx::query_scalar!(
@@ -1290,23 +1381,41 @@ async fn create_resource(
     }
     let authed = maybe_refresh_folders(&resource.path, &w_id, authed, &db).await;
 
-    authorize_azure_devops_reference(
+    let parsed_value = resource
+        .value
+        .as_deref()
+        .and_then(|v| serde_json::from_str::<serde_json::Value>(v.get()).ok());
+    authorize_value_references(
         &authed,
         &db,
         &user_db,
         &w_id,
-        resource
-            .value
-            .as_deref()
-            .and_then(|v| serde_json::from_str::<serde_json::Value>(v.get()).ok())
-            .as_ref(),
+        &resource.path,
+        parsed_value.as_ref(),
     )
     .await?;
+    authorize_azure_devops_reference(&authed, &db, &user_db, &w_id, parsed_value.as_ref()).await?;
+    let hub = if resource.value.is_some() && resource.resource_type == "ai_agent" {
+        agent_hub_naming(&authed, &db, &w_id, parsed_value.as_ref()).await?
+    } else {
+        HubNaming::ANY
+    };
 
     let mut tx = user_db.begin(&authed).await?;
 
-    let update_if_exists = q.update_if_exists.unwrap_or(false);
-    if !update_if_exists {
+    // An upsert over an existing resource rewrites its type and description, which is
+    // configuration: a job past the rules only as deployed code may create, not overwrite.
+    let update_if_exists = q.update_if_exists.unwrap_or(false) && !only_as_deployed_job;
+    if update_if_exists {
+        let stored = sqlx::query_scalar!(
+            "SELECT resource_type FROM resource WHERE workspace_id = $1 AND path = $2 FOR UPDATE",
+            &w_id,
+            &resource.path
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        refuse_product_type_change(stored.as_deref(), &resource.resource_type)?;
+    } else {
         check_path_conflict(&mut tx, &w_id, &resource.path).await?;
     }
 
@@ -1321,53 +1430,48 @@ async fn create_resource(
             &res_value,
             resource.preserve_on_behalf_of.unwrap_or(false),
             true,
+            &hub,
         )
         .await?;
     }
     let raw_json = sqlx::types::Json(res_value.as_ref());
 
-    if resource.path.starts_with("f/app_themes/") {
-        sqlx::query!(
-            "INSERT INTO folder (workspace_id, name, display_name, owners, extra_perms, created_by, edited_at) VALUES ($1, 'app_themes', 'App Themes', ARRAY[]::TEXT[], '{\"g/all\": false}', $2, now()) ON CONFLICT DO NOTHING",
-            w_id,
-            authed.username,
-        )
-        .execute(&db)
-        .await?;
-    } else if resource.path.starts_with("f/app_custom/") {
-        sqlx::query!(
-            "INSERT INTO folder (workspace_id, name, display_name, owners, extra_perms, created_by, edited_at) VALUES ($1, 'app_custom', 'App Custom Components', ARRAY[]::TEXT[], '{\"g/all\": false}', $2, now()) ON CONFLICT DO NOTHING",
-            w_id,
-            authed.username,
-        )
-        .execute(&db)
-        .await?;
-    } else if resource.path.starts_with("f/app_groups/") {
-        sqlx::query!(
-            "INSERT INTO folder (workspace_id, name, display_name, owners, extra_perms, created_by, edited_at) VALUES ($1, 'app_groups', 'App Groups', ARRAY[]::TEXT[], '{\"g/all\": false}', $2, now()) ON CONFLICT DO NOTHING",
-            w_id,
-            authed.username,
-        )
-        .execute(&db)
-        .await?;
-    }
     if update_if_exists {
-        sqlx::query!(
+        // The check above locks nothing when the path is free, so a row created meanwhile is
+        // held to the same rule here.
+        let written = sqlx::query!(
             "INSERT INTO resource
                 (workspace_id, path, value, description, resource_type, created_by, edited_at, labels)
                 VALUES ($1, $2, $3, $4, $5, $6, now(), $7) ON CONFLICT (workspace_id, path)
-                DO UPDATE SET value = EXCLUDED.value, description = EXCLUDED.description, resource_type = EXCLUDED.resource_type, edited_at = now(), labels = EXCLUDED.labels",
+                DO UPDATE SET value = EXCLUDED.value, description = EXCLUDED.description, resource_type = EXCLUDED.resource_type, edited_at = now(), labels = EXCLUDED.labels
+                WHERE resource.resource_type = EXCLUDED.resource_type
+                    OR NOT (resource.resource_type = ANY($8) OR EXCLUDED.resource_type = ANY($8))",
             w_id,
             resource.path,
             raw_json as sqlx::types::Json<&RawValue>,
             resource.description,
             resource.resource_type,
             authed.username,
-            resource.labels.as_deref() as Option<&[String]>
+            resource.labels.as_deref() as Option<&[String]>,
+            &PRODUCT_RESOURCE_TYPES as &[&str]
         )
         .execute(&mut *tx)
         .await
         .map_err(sanitize_db_error)?;
+        if written.rows_affected() == 0 {
+            let stored = sqlx::query_scalar!(
+                "SELECT resource_type FROM resource WHERE workspace_id = $1 AND path = $2 FOR UPDATE",
+                &w_id,
+                &resource.path
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            refuse_product_type_change(stored.as_deref(), &resource.resource_type)?;
+            return Err(Error::BadRequest(format!(
+                "Resource {} changed while it was written, try again",
+                resource.path
+            )));
+        }
     } else {
         // Create-only (the default): DO NOTHING + a row-count guard, so a path that appears between
         // check_path_conflict above and this insert is rejected rather than overwritten. A plain
@@ -1433,7 +1537,70 @@ async fn create_resource(
         None,
     )
     .await?;
+    if authed.is_admin {
+        windmill_common::git_sync_oss::approve_github_app_repo(&mut *tx, &w_id, &resource.path)
+            .await?;
+    }
     tx.commit().await?;
+
+    let app_folder = [
+        ("f/app_themes/", "app_themes", "App Themes"),
+        ("f/app_custom/", "app_custom", "App Custom Components"),
+        ("f/app_groups/", "app_groups", "App Groups"),
+    ]
+    .into_iter()
+    .find(|(prefix, _, _)| resource.path.starts_with(prefix));
+    if let Some((_, name, display_name)) = app_folder {
+        // An existing folder of that name is brought back to no owners and read for `g/all`;
+        // read grants an admin gave other groups are kept, anything that grants write is not.
+        // It runs after the commit so a write the caller is refused leaves the folder untouched.
+        let reset = sqlx::query!(
+            "WITH prev AS (SELECT owners, extra_perms FROM folder WHERE workspace_id = $1 AND name = $2)
+             INSERT INTO folder (workspace_id, name, display_name, owners, extra_perms, created_by, edited_at)
+             VALUES ($1, $2, $3, ARRAY[]::TEXT[], '{\"g/all\": false}', $4, now())
+             ON CONFLICT (workspace_id, name) DO UPDATE SET
+                 owners = EXCLUDED.owners,
+                 extra_perms = COALESCE(
+                     (SELECT jsonb_object_agg(k, v) FROM jsonb_each(folder.extra_perms) AS e(k, v)
+                      WHERE starts_with(k, 'g/') AND v = 'false'::jsonb),
+                     '{}'::jsonb
+                 ) || EXCLUDED.extra_perms
+             RETURNING (SELECT owners FROM prev) AS \"prev_owners?\",
+                       (SELECT extra_perms FROM prev) AS \"prev_extra_perms?\",
+                       owners, extra_perms",
+            w_id,
+            name,
+            display_name,
+            authed.username,
+        )
+        .fetch_one(&db)
+        .await?;
+        if let (Some(prev_owners), Some(prev_extra_perms)) =
+            (reset.prev_owners, reset.prev_extra_perms)
+        {
+            if prev_owners != reset.owners || prev_extra_perms != reset.extra_perms {
+                let prev_owners = prev_owners.join(",");
+                let prev_extra_perms = prev_extra_perms.to_string();
+                audit_log(
+                    &db,
+                    &authed,
+                    "folder.update",
+                    ActionKind::Update,
+                    &w_id,
+                    Some(name),
+                    Some(
+                        [
+                            ("reset_to_product_defaults", "true"),
+                            ("previous_owners", prev_owners.as_str()),
+                            ("previous_extra_perms", prev_extra_perms.as_str()),
+                        ]
+                        .into(),
+                    ),
+                )
+                .await?;
+            }
+        }
+    }
 
     handle_deployment_metadata(
         &authed.email,
@@ -1453,14 +1620,12 @@ async fn create_resource(
     );
 
     // Trigger CI tests for items that reference this resource
-    {
+    if !q.skip_ci_tests {
         let db2 = db.clone();
         let path2 = resource.path.clone();
-        let email2 = authed.email.clone();
-        let username2 = authed.username.clone();
         tokio::spawn(async move {
             if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_for_item(
-                &db2, &w_id, &path2, "resource", &email2, &username2,
+                &db2, &w_id, &path2, "resource",
             )
             .await
             {
@@ -1709,9 +1874,41 @@ fn collect_refs_with_prefixes(value: &serde_json::Value, prefixes: &[&str], out:
     }
 }
 
+/// Whether the resource's value references a variable it owns ([`is_owned_linked_var`]). The
+/// `strpos` guard skips the walk of every value that names no variable under its path. The paths
+/// go through `ARRAY(..)` because, joined directly, RLS keeps them out of the index condition
+/// and a non-admin's listing scans every variable of the workspace per resource.
+const RESOURCE_IS_LINKED_SQL: &str =
+    "(strpos(resource.value::text, '\"$var:' || resource.path) > 0 AND \
+     EXISTS(SELECT 1 FROM variable lv WHERE lv.workspace_id = resource.workspace_id \
+      AND lv.path = ANY(ARRAY(SELECT substr(r.node #>> '{}', 6) \
+       FROM jsonb_path_query(resource.value, 'lax $.**') AS r(node) \
+       WHERE jsonb_typeof(r.node) = 'string' AND (r.node #>> '{}' = '$var:' || resource.path \
+        OR starts_with(r.node #>> '{}', '$var:' || resource.path || '_')))))) as is_linked";
+
 /// Recursively collect all `$var:path` references from a JSON value.
 fn collect_var_refs(value: &serde_json::Value, out: &mut Vec<String>) {
     collect_refs_with_prefixes(value, &["$var:"], out)
+}
+
+/// Replace every string of `value` that is a key of `renames` with its target; whether any was.
+fn rewrite_var_refs(value: &mut serde_json::Value, renames: &HashMap<String, String>) -> bool {
+    match value {
+        serde_json::Value::String(s) => match renames.get(s.as_str()) {
+            Some(new) => {
+                *s = new.clone();
+                true
+            }
+            None => false,
+        },
+        serde_json::Value::Object(m) => m
+            .values_mut()
+            .fold(false, |acc, v| rewrite_var_refs(v, renames) || acc),
+        serde_json::Value::Array(arr) => arr
+            .iter_mut()
+            .fold(false, |acc, v| rewrite_var_refs(v, renames) || acc),
+        _ => false,
+    }
 }
 
 /// Whether the variable at `var_path` is the resource's own secret rather than one its value
@@ -1720,13 +1917,69 @@ fn collect_var_refs(value: &serde_json::Value, out: &mut Vec<String>) {
 /// type with several secret fields. Anything else is a standalone workspace variable, and
 /// deleting one destroys a secret its other referrers still need.
 ///
-/// A rename moves only the twin, so `<old path>_<field>` secrets stop matching and are left
-/// behind instead. An orphaned secret can be deleted by hand; a destroyed one cannot.
+/// `update_resource` moves these with a rename, and the `is_linked` listings flag the same set,
+/// so the three must agree on what this returns.
+///
+/// `RESOURCE_IS_LINKED_SQL`, `get_resource`'s `is_linked` and the variables' `linked_resource`
+/// lateral join are its SQL copies.
 fn is_owned_linked_var(resource_path: &str, var_path: &str) -> bool {
     var_path == resource_path
         || var_path
             .strip_prefix(resource_path)
             .is_some_and(|suffix| suffix.starts_with('_'))
+}
+
+/// The variables a rename of `resource_path` to `npath` moves: the same-path twin always, and
+/// each `<path>_<field>` secret its value references that no other resource does, since moving
+/// that one would break its other referrer. Runs on the non-RLS pool before the rename's
+/// transaction opens: a second connection taken while that one holds its row locks can wait out
+/// a small pool, and a destination the caller cannot read is still taken.
+async fn owned_vars_to_move(
+    db: &DB,
+    w_id: &str,
+    resource_path: &str,
+    npath: &str,
+) -> Result<Vec<String>> {
+    let value = sqlx::query_scalar!(
+        "SELECT value FROM resource WHERE path = $1 AND workspace_id = $2",
+        resource_path,
+        w_id
+    )
+    .fetch_optional(db)
+    .await?
+    .flatten();
+    let mut field_vars = vec![];
+    if let Some(v) = &value {
+        collect_var_refs(v, &mut field_vars);
+    }
+    field_vars.retain(|v| v != resource_path && is_owned_linked_var(resource_path, v));
+    field_vars.sort();
+    field_vars.dedup();
+    let shared =
+        linked_vars_referenced_elsewhere(db, w_id, &field_vars, &[resource_path.to_string()])
+            .await?;
+    let to_move: Vec<String> = std::iter::once(resource_path.to_string())
+        .chain(field_vars.into_iter().filter(|v| !shared.contains(v)))
+        .collect();
+    let taken = sqlx::query_scalar!(
+        "SELECT d.path FROM variable s
+         JOIN variable d ON d.workspace_id = s.workspace_id
+          AND d.path = $3 || substr(s.path, length($2) + 1)
+         WHERE s.workspace_id = $1 AND s.path = ANY($4)
+         LIMIT 1",
+        w_id,
+        resource_path,
+        npath,
+        &to_move
+    )
+    .fetch_optional(db)
+    .await?;
+    if let Some(taken) = taken {
+        return Err(Error::BadRequest(format!(
+            "Variable {taken} already exists"
+        )));
+    }
+    Ok(to_move)
 }
 
 /// Which of `var_paths` a resource outside `excluded_resource_paths` still references.
@@ -2129,6 +2382,7 @@ async fn update_resource(
     Extension(user_db): Extension<UserDB>,
     Extension(webhook): Extension<WebhookShared>,
     Path((w_id, path)): Path<(String, StripPath)>,
+    Query(ci): Query<windmill_dep_map::ci_tests::SkipCiTestsQuery>,
     Json(ns): Json<EditResource>,
 ) -> Result<String> {
     use sql_builder::prelude::*;
@@ -2144,6 +2398,17 @@ async fn update_resource(
     }
     if let Some(nrt) = ns.resource_type.as_deref() {
         check_proper_type_name(nrt)?;
+    }
+    refuse_self_reference(
+        ns.path.as_deref().unwrap_or(path),
+        parse_raw_value(ns.value.as_deref()).as_ref(),
+    )?;
+    // An agent's value, identity and Hub tools included, is resolved from the value the request
+    // carries. Refused before anything is written: a rename moves a linked external secret first.
+    if ns.value.is_none() && ns.resource_type.as_deref() == Some("ai_agent") {
+        return Err(Error::BadRequest(
+            "Send the value when setting a resource's type to ai_agent".to_string(),
+        ));
     }
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
@@ -2175,62 +2440,122 @@ async fn update_resource(
     sqlb.returning("path");
     let authed = maybe_refresh_folders(path, &w_id, authed, &db).await;
 
-    authorize_azure_devops_reference(
+    let parsed_value = ns
+        .value
+        .as_deref()
+        .and_then(|v| serde_json::from_str::<serde_json::Value>(v.get()).ok());
+    authorize_value_references(
         &authed,
         &db,
         &user_db,
         &w_id,
-        ns.value
-            .as_deref()
-            .and_then(|v| serde_json::from_str::<serde_json::Value>(v.get()).ok())
-            .as_ref(),
+        ns.path.as_deref().unwrap_or(path),
+        parsed_value.as_ref(),
     )
     .await?;
+    authorize_azure_devops_reference(&authed, &db, &user_db, &w_id, parsed_value.as_ref()).await?;
+    let hub = agent_hub_naming(&authed, &db, &w_id, parsed_value.as_ref()).await?;
+
+    let vars_to_move = match ns.path.as_deref() {
+        Some(npath) if npath != path => owned_vars_to_move(&db, &w_id, path, npath).await?,
+        _ => vec![],
+    };
 
     let mut tx = user_db.begin(&authed).await?;
+    if let Some(nrt) = ns.resource_type.as_deref() {
+        let stored = sqlx::query_scalar!(
+            "SELECT resource_type FROM resource WHERE workspace_id = $1 AND path = $2 FOR UPDATE",
+            &w_id,
+            path
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        refuse_product_type_change(stored.as_deref(), nrt)?;
+    }
+    let mut moved_vars: Vec<(String, String)> = vec![];
+    let mut renamed_stored_value: Option<serde_json::Value> = None;
 
     if let Some(npath) = ns.path.clone() {
         if npath != path {
             check_path_conflict(&mut tx, &w_id, &npath).await?;
 
             require_owner_of_path(&authed, path)?;
+            windmill_api_auth::require_rename_destination_writer(&authed, &npath, &w_id, &mut *tx)
+                .await?;
 
-            // Handle Vault secret rename if the linked variable is a Vault-stored secret
-            let linked_var = sqlx::query!(
-                "SELECT value::text AS \"value!\", is_secret FROM variable WHERE path = $1 AND workspace_id = $2",
+            // A linked secret is moved in the secret backend before the rows, so both rows are
+            // locked through the caller's transaction first: that applies the UPDATE policies,
+            // and a row the caller may not write is not found.
+            let resource = sqlx::query!(
+                "SELECT value FROM resource WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
                 path,
                 w_id
             )
             .fetch_optional(&mut *tx)
             .await?;
+            let resource = not_found_if_none(resource, "Resource", path)?;
+            if ns.value.is_none() {
+                refuse_self_reference(&npath, resource.value.as_ref())?;
+            }
 
-            if let Some(var) = linked_var {
+            let owned_vars = sqlx::query!(
+                "SELECT path, value::text AS \"value!\", is_secret FROM variable
+                 WHERE path = ANY($1) AND workspace_id = $2 FOR UPDATE",
+                &vars_to_move,
+                w_id
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+
+            // Every refusal, `owned_vars_to_move`'s taken destination included, comes before
+            // anything moves: an external secret is renamed outside the transaction, so a later
+            // refusal could not undo an earlier rename.
+            for var in &owned_vars {
+                let new_var_path = format!("{npath}{}", &var.path[path.len()..]);
+                // The variable moves with the resource, so a scoped token needs write access to it
+                // at both paths.
+                check_scopes(&authed, || format!("variables:write:{}", var.path))?;
+                check_scopes(&authed, || format!("variables:write:{}", new_var_path))?;
+                if var.is_secret && is_http_store_stored_value(&var.value) {
+                    return Err(http_store_rename_error(&var.path));
+                }
+            }
+            renamed_stored_value = resource.value;
+            for var in owned_vars {
+                let new_var_path = format!("{npath}{}", &var.path[path.len()..]);
                 if var.is_secret {
-                    // Check if this is a Vault-stored secret and rename it
                     if let Some(new_value) =
-                        rename_vault_secret(&db, &w_id, path, &npath, &var.value).await?
+                        rename_vault_secret(&db, &w_id, &var.path, &new_var_path, &var.value)
+                            .await?
                     {
-                        // Update the variable's value to point to the new Vault path
                         sqlx::query!(
                             "UPDATE variable SET value = $1 WHERE path = $2 AND workspace_id = $3",
                             new_value,
-                            path,
+                            var.path,
                             w_id
                         )
                         .execute(&mut *tx)
                         .await?;
                     }
                 }
+                sqlx::query!(
+                    "UPDATE variable SET path = $1 WHERE path = $2 AND workspace_id = $3",
+                    new_var_path,
+                    var.path,
+                    w_id
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query!(
+                    "UPDATE ws_specific SET path = $1 WHERE workspace_id = $2 AND item_kind = 'variable' AND path = $3",
+                    new_var_path,
+                    w_id,
+                    var.path
+                )
+                .execute(&mut *tx)
+                .await?;
+                moved_vars.push((var.path, new_var_path));
             }
-
-            sqlx::query!(
-                "UPDATE variable SET path = $1 WHERE path = $2 AND workspace_id = $3",
-                npath,
-                path,
-                w_id
-            )
-            .execute(&mut *tx)
-            .await?;
 
             sqlx::query!(
                 "UPDATE native_trigger SET connection_path = $1 WHERE workspace_id = $2 AND connection_path = $3",
@@ -2268,43 +2593,20 @@ async fn update_resource(
             )
             .execute(&mut *tx)
             .await?;
-
-            sqlx::query!(
-                "UPDATE ws_specific SET path = $1 WHERE workspace_id = $2 AND item_kind = 'variable' AND path = $3",
-                npath,
-                w_id,
-                path
-            )
-            .execute(&mut *tx)
-            .await?;
         }
     }
 
     lock_resource_row(&mut tx, &w_id, path).await?;
-    let current = sqlx::query!(
-        "SELECT resource_type, value AS \"value: sqlx::types::Json<Box<RawValue>>\"
-         FROM resource WHERE workspace_id = $1 AND path = $2",
+    let current = sqlx::query_scalar!(
+        "SELECT resource_type FROM resource WHERE workspace_id = $1 AND path = $2",
         &w_id,
         path
     )
     .fetch_optional(&mut *tx)
     .await?;
-    let resource_type = ns
-        .resource_type
-        .clone()
-        .or_else(|| current.as_ref().map(|c| c.resource_type.clone()));
-    // Retyping a resource into an agent makes its value an agent's, identity included, so it is
-    // resolved as a written one is.
-    let retyped = ns.resource_type.as_deref() == Some("ai_agent")
-        && current
-            .as_ref()
-            .is_some_and(|c| c.resource_type != "ai_agent");
-    let nvalue = match &ns.value {
-        Some(v) => Some(v.clone()),
-        None if retyped => current.and_then(|c| c.value).map(|v| v.0),
-        None => None,
-    };
-    if let Some(nvalue) = nvalue {
+    let resource_type = ns.resource_type.or(current);
+    let mut new_value: Option<String> = None;
+    if let Some(nvalue) = ns.value.clone() {
         let nvalue = if resource_type.as_deref() == Some("ai_agent") {
             resolve_agent_raw_value(
                 &mut tx,
@@ -2315,12 +2617,33 @@ async fn update_resource(
                 &nvalue,
                 ns.preserve_on_behalf_of.unwrap_or(false),
                 false,
+                &hub,
             )
             .await?
         } else {
             nvalue
         };
-        sqlb.set_str("value", nvalue.to_string());
+        new_value = Some(nvalue.to_string());
+    }
+    // References to the moved variables are rewritten in the same UPDATE, so no version of the
+    // resource is recorded pointing at paths the rename just vacated.
+    if !moved_vars.is_empty() {
+        let renames: HashMap<String, String> = moved_vars
+            .iter()
+            .map(|(old, new)| (format!("$var:{old}"), format!("$var:{new}")))
+            .collect();
+        let base = match &new_value {
+            Some(v) => serde_json::from_str(v).ok(),
+            None => renamed_stored_value.take(),
+        };
+        if let Some(mut value) = base {
+            if rewrite_var_refs(&mut value, &renames) {
+                new_value = Some(value.to_string());
+            }
+        }
+    }
+    if let Some(v) = new_value {
+        sqlb.set_str("value", v);
     }
 
     let sql = sqlb.sql().map_err(|e| Error::internal_err(e.to_string()))?;
@@ -2395,6 +2718,9 @@ async fn update_resource(
         None,
     )
     .await?;
+    if authed.is_admin && ns.value.is_some() {
+        windmill_common::git_sync_oss::approve_github_app_repo(&mut *tx, &w_id, &npath).await?;
+    }
     tx.commit().await?;
 
     // Detect if this was a rename operation
@@ -2402,7 +2728,7 @@ async fn update_resource(
 
     // On rename the draft at the OLD path orphans (no SQL FK); clear the deployer's
     // own (+ legacy NULL) there, teammates keep theirs (StaleDraftModal). The linked
-    // variable renames alongside the resource, so its old-path draft orphans too.
+    // variables rename alongside the resource, so their old-path drafts orphan too.
     if let Some(old_path) = old_path_if_renamed {
         delete_own_draft_for_path(
             &db,
@@ -2412,14 +2738,22 @@ async fn update_resource(
             &authed.email,
         )
         .await?;
-        delete_own_draft_for_path(
-            &db,
-            &w_id,
-            UserDraftItemKind::Variable,
-            old_path,
-            &authed.email,
-        )
-        .await?;
+        let old_var_paths = std::iter::once(old_path).chain(
+            moved_vars
+                .iter()
+                .map(|(old, _)| old.as_str())
+                .filter(|p| *p != old_path),
+        );
+        for old_var_path in old_var_paths {
+            delete_own_draft_for_path(
+                &db,
+                &w_id,
+                UserDraftItemKind::Variable,
+                old_var_path,
+                &authed.email,
+            )
+            .await?;
+        }
     }
 
     handle_deployment_metadata(
@@ -2444,14 +2778,12 @@ async fn update_resource(
     );
 
     // Trigger CI tests for items that reference this resource
-    {
+    if !ci.skip_ci_tests {
         let db2 = db.clone();
         let npath2 = npath.clone();
-        let email2 = authed.email.clone();
-        let username2 = authed.username.clone();
         tokio::spawn(async move {
             if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_for_item(
-                &db2, &w_id, &npath2, "resource", &email2, &username2,
+                &db2, &w_id, &npath2, "resource",
             )
             .await
             {
@@ -2478,6 +2810,7 @@ async fn update_resource_value(
 ) -> Result<String> {
     let path = path.to_path();
     check_scopes(&authed, || format!("resources:write:{}", path))?;
+    check_runtime_write_deploy_rules(&authed, &w_id, &db).await?;
     set_resource_value(
         &authed,
         &db,
@@ -2509,10 +2842,37 @@ async fn resolve_agent_on_behalf_of(
     value: &mut serde_json::Value,
     preserve: bool,
     created: bool,
+    hub: &HubNaming,
 ) -> Result<()> {
     if authed.is_operator {
-        windmill_api_auth::composed::validate_operator_agent(value, authed, db, tx, w_id).await?;
+        windmill_api_auth::composed::validate_operator_agent(value, authed, db, tx, w_id, hub)
+            .await?;
     }
+    // Every writer of an agent, who names the runnables its tools start.
+    let old = if created {
+        None
+    } else {
+        // Only a value that was itself written as an agent's had its tools checked.
+        sqlx::query_scalar::<_, Option<sqlx::types::Json<serde_json::Value>>>(
+            "SELECT value FROM resource WHERE workspace_id = $1 AND path = $2
+             AND resource_type = 'ai_agent'",
+        )
+        .bind(w_id)
+        .bind(path)
+        .fetch_optional(&mut **tx)
+        .await?
+        .flatten()
+        .map(|v| v.0)
+    };
+    windmill_api_auth::composed::authorize_agent_named_runnables(
+        value,
+        old.as_ref(),
+        authed,
+        db,
+        tx,
+        w_id,
+    )
+    .await?;
     let Some(obj) = value.as_object_mut() else {
         return Ok(());
     };
@@ -2571,19 +2931,63 @@ async fn resolve_agent_on_behalf_of(
     Ok(())
 }
 
+/// Types whose values the product itself reads as configuration, each validated on write as that
+/// type: a resource is created as one, never converted into or out of one.
+const PRODUCT_RESOURCE_TYPES: [&str; 3] = ["ai_agent", "ai_skill", "ai_instruction"];
+
+fn refuse_product_type_change(stored: Option<&str>, requested: &str) -> Result<()> {
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    if stored == requested {
+        return Ok(());
+    }
+    if let Some(product) = [stored, requested]
+        .into_iter()
+        .find(|t| PRODUCT_RESOURCE_TYPES.contains(t))
+    {
+        return Err(Error::BadRequest(format!(
+            "The type of a resource cannot be changed from {stored} to {requested}: \
+             {product} resources keep the type they are created with. Create a new resource at \
+             another path instead"
+        )));
+    }
+    Ok(())
+}
+
 /// Held until the write commits: whether a value is resolved as an agent's depends on the type
-/// read after this, and a concurrent retype into an agent must not land between the two.
+/// read after this, and a concurrent retype into an agent must not land between the two. A
+/// missing row is refused rather than passed over: nothing would be locked, and a resource
+/// created meanwhile would take a write judged against no type at all.
 async fn lock_resource_row(
     tx: &mut Transaction<'_, Postgres>,
     w_id: &str,
     path: &str,
 ) -> Result<()> {
-    sqlx::query("SELECT 1 FROM resource WHERE workspace_id = $1 AND path = $2 FOR UPDATE")
-        .bind(w_id)
-        .bind(path)
-        .execute(&mut **tx)
-        .await?;
+    let locked =
+        sqlx::query("SELECT 1 FROM resource WHERE workspace_id = $1 AND path = $2 FOR UPDATE")
+            .bind(w_id)
+            .bind(path)
+            .fetch_optional(&mut **tx)
+            .await?;
+    not_found_if_none(locked, "Resource", path)?;
     Ok(())
+}
+
+/// What `resolve_agent_on_behalf_of` checks an operator's agent against, resolved before the
+/// write's transaction from the value it will write.
+async fn agent_hub_naming(
+    authed: &ApiAuthed,
+    db: &DB,
+    w_id: &str,
+    value: Option<&serde_json::Value>,
+) -> Result<HubNaming> {
+    match value {
+        Some(value) if authed.is_operator => {
+            windmill_api_auth::composed::resolve_agent_hub_naming(value, authed, db, w_id).await
+        }
+        _ => Ok(HubNaming::ANY),
+    }
 }
 
 /// `resolve_agent_on_behalf_of` on a value as the request carried it.
@@ -2596,15 +3000,28 @@ async fn resolve_agent_raw_value(
     value: &RawValue,
     preserve: bool,
     created: bool,
+    hub: &HubNaming,
 ) -> Result<Box<RawValue>> {
     let mut parsed: serde_json::Value = serde_json::from_str(value.get())?;
-    resolve_agent_on_behalf_of(tx, authed, db, w_id, path, &mut parsed, preserve, created).await?;
+    resolve_agent_on_behalf_of(
+        tx,
+        authed,
+        db,
+        w_id,
+        path,
+        &mut parsed,
+        preserve,
+        created,
+        hub,
+    )
+    .await?;
     Ok(serde_json::value::to_raw_value(&parsed)?)
 }
 
 /// Write a resource's value and run everything that has to follow it: a version row, the audit
 /// entry, deployment metadata, the webhook, and dependent CI tests. Shared with version restore
-/// so a restored value is indistinguishable downstream from any other edit.
+/// so a restored value is indistinguishable downstream from any other edit. The deploy rules are
+/// the callers' to check: a deployed job may update a value under them, but not restore one.
 async fn set_resource_value(
     authed: &ApiAuthed,
     db: &DB,
@@ -2615,18 +3032,10 @@ async fn set_resource_value(
     value: Option<serde_json::Value>,
     audit_action: &str,
 ) -> Result<()> {
-    if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
-        w_id,
-        AuditAuthorable::username(authed),
-        &authed.groups,
-        authed.is_admin,
-        db,
-    )
-    .await?
-    {
-        return Err(Error::PermissionDenied(msg));
-    }
+    refuse_self_reference(path, value.as_ref())?;
+    authorize_value_references(authed, db, user_db, w_id, path, value.as_ref()).await?;
     authorize_azure_devops_reference(authed, db, user_db, w_id, value.as_ref()).await?;
+    let hub = agent_hub_naming(authed, db, w_id, value.as_ref()).await?;
 
     let mut tx = user_db.clone().begin(authed).await?;
 
@@ -2641,7 +3050,8 @@ async fn set_resource_value(
         .fetch_optional(&mut *tx)
         .await?;
         if resource_type.as_deref() == Some("ai_agent") {
-            resolve_agent_on_behalf_of(&mut tx, authed, db, w_id, path, v, false, false).await?;
+            resolve_agent_on_behalf_of(&mut tx, authed, db, w_id, path, v, false, false, &hub)
+                .await?;
         }
     }
 
@@ -2669,6 +3079,9 @@ async fn set_resource_value(
         None,
     )
     .await?;
+    if authed.is_admin {
+        windmill_common::git_sync_oss::approve_github_app_repo(&mut *tx, w_id, path).await?;
+    }
     tx.commit().await?;
 
     note_resource_write(w_id, path, &resource_type);
@@ -2699,11 +3112,9 @@ async fn set_resource_value(
         let db2 = db.clone();
         let w_id2 = w_id.to_string();
         let path2 = path.to_string();
-        let email2 = authed.email.clone();
-        let username2 = authed.username.clone();
         tokio::spawn(async move {
             if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_for_item(
-                &db2, &w_id2, &path2, "resource", &email2, &username2,
+                &db2, &w_id2, &path2, "resource",
             )
             .await
             {
@@ -2990,6 +3401,17 @@ async fn restore_resource_version(
     tx.commit().await?;
 
     check_scopes(&authed, || format!("resources:write:{}", row.path))?;
+    if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
+        &w_id,
+        AuditAuthorable::username(&authed),
+        &authed.groups,
+        authed.is_admin,
+        &db,
+    )
+    .await?
+    {
+        return Err(Error::PermissionDenied(msg));
+    }
 
     // Writes the old value forward as a new version rather than rewinding, so the history stays
     // append-only, the restore is itself attributable, and the restore can be undone in turn.
@@ -3055,7 +3477,7 @@ async fn list_resource_types(
 ) -> JsonResult<Vec<ResourceType>> {
     let rows = sqlx::query_as!(
         ResourceType,
-        "SELECT workspace_id, name, schema, description, created_by, edited_at, format_extension, is_fileset, display_name from resource_type WHERE (workspace_id = $1 OR workspace_id = 'admins') ORDER \
+        "SELECT workspace_id, name, schema, description, created_by, edited_at, format_extension, is_fileset, display_name, deprecated from resource_type WHERE (workspace_id = $1 OR workspace_id = 'admins') ORDER \
          BY name",
         &w_id
     )
@@ -3435,7 +3857,7 @@ async fn get_resource_type(
 
     let resource_type_o = sqlx::query_as!(
         ResourceType,
-        "SELECT workspace_id, name, schema, description, created_by, edited_at, format_extension, is_fileset, display_name from resource_type WHERE name = $1 AND (workspace_id = $2 OR workspace_id = 'admins')",
+        "SELECT workspace_id, name, schema, description, created_by, edited_at, format_extension, is_fileset, display_name, deprecated from resource_type WHERE name = $1 AND (workspace_id = $2 OR workspace_id = 'admins')",
         &name,
         &w_id
     )
@@ -3485,6 +3907,8 @@ async fn create_resource_type(
     Path(w_id): Path<String>,
     Json(resource_type): Json<CreateResourceType>,
 ) -> Result<(StatusCode, String)> {
+    // Resource types are shared by the whole workspace, so a path-scoped token cannot write them.
+    check_scopes(&authed, || "resources:write".to_string())?;
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
@@ -3596,6 +4020,7 @@ async fn delete_resource_type(
     Path((w_id, name)): Path<(String, String)>,
 ) -> Result<String> {
     require_admin(authed.is_admin, &authed.username)?;
+    check_scopes(&authed, || "resources:write".to_string())?;
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
@@ -3660,6 +4085,7 @@ async fn update_resource_type(
     Path((w_id, name)): Path<(String, String)>,
     Json(ns): Json<EditResourceType>,
 ) -> Result<String> {
+    check_scopes(&authed, || "resources:write".to_string())?;
     use sql_builder::prelude::*;
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
@@ -4022,33 +4448,7 @@ async fn validate_git_url(url: &str, caller: GitRemoteCaller) -> Result<()> {
     Ok(())
 }
 
-/// Validates a git branch/ref name to prevent injection attacks.
-fn validate_git_ref(ref_name: &str) -> Result<()> {
-    let ref_name = ref_name.trim();
-    if ref_name.is_empty() {
-        return Err(Error::BadRequest("Git ref cannot be empty".to_string()));
-    }
-    if ref_name.starts_with('-') {
-        return Err(Error::BadRequest(
-            "Git ref cannot start with '-' (potential option injection)".to_string(),
-        ));
-    }
-    // Git ref names have specific rules - block dangerous characters
-    if ref_name.contains('\0')
-        || ref_name.contains('\n')
-        || ref_name.contains('\r')
-        || ref_name.contains("..")
-        || ref_name.contains("@{")
-        || ref_name.ends_with('.')
-        || ref_name.ends_with('/')
-        || ref_name.contains("//")
-    {
-        return Err(Error::BadRequest(
-            "Git ref contains invalid characters or patterns".to_string(),
-        ));
-    }
-    Ok(())
-}
+use windmill_common::git_sync_oss::validate_git_ref;
 
 #[derive(Serialize)]
 struct GitCommitHashResponse {
@@ -4087,26 +4487,27 @@ async fn get_git_commit_hash(
     let Some(git_repo_resource_value) = git_repo_resource_value else {
         return Err(Error::NotFound(format!("Resource {} not found", path)).into());
     };
+    let caller = if authed.is_admin {
+        GitRemoteCaller::AdminOrSystem
+    } else {
+        GitRemoteCaller::NonAdmin
+    };
 
     // App-backed repos store a tokenless URL, so the `ls-remote` below can't
     // authenticate. Reuse the poller's REST head lookup, which mints an
     // installation token server-side rather than embedding one in a URL here.
     // It returns `None` for a repo that isn't app-backed, which is exactly the
-    // ls-remote case below.
-    //
-    // Admin-only for the same reason as the archive route: the repository is
-    // named by the resource's own `url`, which anyone with write on its path
-    // controls, so reading it would let a caller aim the installation
-    // credential at any repository it can reach.
+    // ls-remote case below. It serves a non-admin only the repository an admin
+    // approved on the resource.
     #[cfg(all(feature = "enterprise", feature = "private"))]
     if git_repo_resource_value
         .get("is_github_app")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
-        require_admin(authed.is_admin, &authed.username)?;
         if let Some((_, commit_hash)) =
-            windmill_common::git_sync_ee::get_app_repo_head_for_autopull(&db, &w_id, path).await?
+            windmill_common::git_sync_ee::get_app_repo_head_for_autopull(&db, &w_id, path, caller)
+                .await?
         {
             return Ok(Json(GitCommitHashResponse { commit_hash }));
         }
@@ -4116,18 +4517,14 @@ async fn get_git_commit_hash(
         .map_err(|e| {
         Error::BadRequest(format!("Invalid git repository resource format: {}", e))
     })?;
-    let caller = if authed.is_admin {
-        GitRemoteCaller::AdminOrSystem
-    } else {
-        GitRemoteCaller::NonAdmin
-    };
     git_resource.url =
         resolve_azure_devops_url(&db_with_opt_authed, &w_id, &git_resource.url, false, caller)
             .await?;
     // A credential is stored under the repository it was issued for, so a
     // resource repointed elsewhere finds none. Which credential can be attached
-    // is bounded by that; who may use it is bounded here, on the same terms as
-    // the installation credential above.
+    // is bounded by that; who may use it is bounded here: admins only, since
+    // nothing records an admin's approval of the URL as for the installation
+    // credential above.
     let plain_url = git_resource.url.clone();
     git_resource.url =
         windmill_common::git_sync_oss::with_stored_credential(&db, &w_id, git_resource.url).await?;
@@ -4253,7 +4650,7 @@ async fn get_git_ssh_cmd(
 /// Run a git remote probe with a hard per-command deadline. The auto-pull poller
 /// walks every repository sequentially in one monitor pass, so a single
 /// unresponsive remote must not stall the whole pass (or leave a hung child
-/// process behind — `kill_on_drop` reaps it when the timeout fires).
+/// process behind — `output_with_timeout` kills and reaps its whole process group).
 const GIT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// `git` command for a remote probe, with HTTP redirects disabled. `validate_git_url`
@@ -4352,13 +4749,13 @@ where
     })
 }
 
-async fn run_git_probe(mut git_cmd: Command, what: &str) -> Result<std::process::Output> {
-    git_cmd.kill_on_drop(true);
-    match tokio::time::timeout(GIT_PROBE_TIMEOUT, git_cmd.output()).await {
-        Ok(output) => {
-            output.map_err(|e| Error::internal_err(format!("Failed to execute git command: {}", e)))
-        }
-        Err(_) => Err(Error::internal_err(format!(
+async fn run_git_probe(git_cmd: Command, what: &str) -> Result<std::process::Output> {
+    match windmill_common::child_process::output_with_timeout(git_cmd, GIT_PROBE_TIMEOUT)
+        .await
+        .map_err(|e| Error::internal_err(format!("Failed to execute git command: {}", e)))?
+    {
+        Some(output) => Ok(output),
+        None => Err(Error::internal_err(format!(
             "git {} timed out after {}s",
             what,
             GIT_PROBE_TIMEOUT.as_secs()
@@ -4532,6 +4929,126 @@ async fn resolve_azure_devops_url(
     .await?;
 
     Ok(url.replace(placeholder, &token))
+}
+
+fn collect_value_refs<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match v {
+        serde_json::Value::String(s)
+            if s.starts_with("$var:") || s.starts_with("$jsonvar:") || s.starts_with("$res:") =>
+        {
+            out.push(s)
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|x| collect_value_refs(x, out)),
+        serde_json::Value::Object(o) => o.values().for_each(|x| collect_value_refs(x, out)),
+        _ => {}
+    }
+}
+
+/// A resource value may only hold `$var:`/`$res:` references its writer can resolve. Some
+/// resources are resolved by the workspace rather than a user (those named in the workspace
+/// settings, and what they reference in turn), so the check runs on every write of a value,
+/// not only on what the write adds: a kept reference rides along with the rest of the value.
+/// A reference to a path that does not exist yet is allowed where the writer could create it,
+/// so nothing created there later is out of the writer's reach. Readability is checked by
+/// visibility rather than by resolving, so no secret is decrypted for the check.
+pub async fn authorize_value_references(
+    authed: &ApiAuthed,
+    db: &DB,
+    user_db: &UserDB,
+    w_id: &str,
+    path: &str,
+    value: Option<&serde_json::Value>,
+) -> Result<()> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    if authed.is_admin {
+        return Ok(());
+    }
+    let mut refs = vec![];
+    collect_value_refs(value, &mut refs);
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let mut tx = user_db.clone().begin(authed).await?;
+    let mut pending = vec![(
+        path.to_string(),
+        refs.into_iter().map(String::from).collect::<Vec<_>>(),
+    )];
+    let mut seen_resources = std::collections::HashSet::new();
+    while let Some((owner, refs)) = pending.pop() {
+        for r in refs {
+            let (kind, ref_path) = r.split_once(':').unwrap_or_default();
+            let is_res = kind == "$res";
+            if is_res && !seen_resources.insert(ref_path.to_string()) {
+                check_scopes(authed, || format!("resources:read:{ref_path}"))?;
+                continue;
+            }
+            let visible = if is_res {
+                let v = sqlx::query_scalar!(
+                    "SELECT value from resource WHERE path = $1 AND workspace_id = $2",
+                    ref_path,
+                    &w_id
+                )
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(Some(v)) = &v {
+                    let mut nested = vec![];
+                    collect_value_refs(v, &mut nested);
+                    let nested = nested.into_iter().map(String::from).collect();
+                    pending.push((ref_path.to_string(), nested));
+                }
+                v.is_some()
+            } else {
+                sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM variable WHERE path = $1 AND workspace_id = $2)",
+                    ref_path,
+                    w_id
+                )
+                .fetch_one(&mut *tx)
+                .await?
+                .unwrap_or(false)
+            };
+            let domain = if is_res { "resources" } else { "variables" };
+            if visible {
+                if is_res {
+                    check_scopes(authed, || format!("resources:read:{ref_path}"))?;
+                } else {
+                    check_resource_var_ref_scope(authed, &owner, ref_path)?;
+                }
+                continue;
+            }
+            let exists = if is_res {
+                sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM resource WHERE path = $1 AND workspace_id = $2)",
+                    ref_path,
+                    w_id
+                )
+                .fetch_one(db)
+                .await?
+            } else {
+                sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM variable WHERE path = $1 AND workspace_id = $2)",
+                    ref_path,
+                    w_id
+                )
+                .fetch_one(db)
+                .await?
+            };
+            let creatable = exists == Some(false)
+                && windmill_api_auth::require_rename_destination_writer(authed, ref_path, w_id, db)
+                    .await
+                    .is_ok();
+            if !creatable {
+                return Err(Error::PermissionDenied(format!(
+                    "The value references {r}, which you cannot read"
+                )));
+            }
+            check_scopes(authed, || format!("{domain}:write:{ref_path}"))?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Gate writing an `AZURE_DEVOPS_TOKEN(...)` reference into a resource value.
@@ -5152,7 +5669,7 @@ mod tests {
 
     // Regression test for WIN-1957: two resources whose values reference each
     // other via `$res:` must NOT recurse forever (stack overflow / process
-    // crash). With the depth guard the resolution terminates with an error.
+    // crash). The resolution terminates with an error at the first repeat.
     //
     // This test needs the real `workspace`/`resource` schema, so it uses
     // `#[sqlx::test]` which provisions a migrated ephemeral database per test
@@ -5196,9 +5713,24 @@ mod tests {
         // row cleanup is required.
         let err = result.expect_err("mutually recursive resources should error, not crash");
         assert!(
-            err.to_string().contains("interpolation depth"),
+            err.to_string().contains("references itself"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_only_a_reference_to_the_resource_itself_is_refused() {
+        let path = "f/test/a";
+        assert!(refuse_self_reference(path, Some(&json!({"x": ["$res:f/test/a"]}))).is_err());
+        for value in [
+            json!({"x": "$res:f/test/ab"}),
+            json!({"x": "$res:f/test"}),
+            json!({"x": "see $res:f/test/a"}),
+            json!({"$res:f/test/a": 1}),
+            json!({"x": "$var:f/test/a"}),
+        ] {
+            assert!(refuse_self_reference(path, Some(&value)).is_ok(), "{value}");
+        }
     }
 
     #[test]

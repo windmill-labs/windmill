@@ -9,6 +9,7 @@ import { colors } from "@cliffy/ansi/colors";
 import * as windmillUtils from "@windmill-labs/shared-utils";
 import { readTextFile, readTextFileSync } from "../../utils/utils.ts";
 import { withEsbuild } from "../../utils/esbuild_loader.ts";
+import { createTailwindPlugin } from "./tailwind.ts";
 export interface BundleOptions {
   entryPoint?: string;
   outDir?: string;
@@ -21,6 +22,8 @@ export interface BundleOptions {
    * Allows raw apps to reuse components from the workspace-level shared folder.
    */
   sharedUiDir?: string;
+  /** Run the dependencies' lifecycle scripts when installing them. */
+  runInstallScripts?: boolean;
 }
 
 export interface BundleResult {
@@ -244,9 +247,13 @@ function createSveltePlugin(appDir: string): any {
 }
 
 /**
- * Creates framework-specific esbuild plugins based on detected dependencies
+ * Creates framework-specific esbuild plugins based on detected dependencies.
+ * `sharedUiDir` is scanned for Tailwind class names alongside the app.
  */
-export async function createFrameworkPlugins(appDir: string): Promise<any[]> {
+export async function createFrameworkPlugins(
+  appDir: string,
+  sharedUiDir?: string
+): Promise<any[]> {
   const frameworks = detectFrameworks(appDir);
   const plugins: any[] = [];
 
@@ -255,33 +262,57 @@ export async function createFrameworkPlugins(appDir: string): Promise<any[]> {
     plugins.push(createSveltePlugin(appDir));
   }
 
+  const tailwind = createTailwindPlugin(appDir, sharedUiDir);
+  if (tailwind) plugins.push(tailwind);
+
   return plugins;
 }
 
 /**
  * Ensures node_modules exists in the specified directory
- * Runs npm install if node_modules is missing
+ * Runs npm install if node_modules is missing, without lifecycle scripts unless
+ * `runInstallScripts` is set: the app's package.json may come from a sync pull
+ * of someone else's app.
  * @param appDir Directory to check for node_modules (defaults to entry point directory)
  */
-export async function ensureNodeModules(appDir?: string): Promise<void> {
+export async function ensureNodeModules(
+  appDir?: string,
+  runInstallScripts = false
+): Promise<void> {
   const targetDir = appDir ?? process.cwd();
   const nodeModulesPath = path.join(targetDir, "node_modules");
 
-  if (!fs.existsSync(nodeModulesPath)) {
-    log.info(colors.yellow("📦 node_modules not found, running npm install..."));
+  const runNpm = async (args: string[]) => {
     const code = await new Promise<number>((resolve, reject) => {
-      const npmInstall = spawn("npm", ["install"], {
+      const npm = spawn("npm", args, {
         cwd: targetDir,
         stdio: "inherit",
         shell: true,
       });
-      npmInstall.on("close", (code) => resolve(code ?? 0));
-      npmInstall.on("error", reject);
+      npm.on("close", (code) => resolve(code ?? 0));
+      npm.on("error", reject);
     });
     if (code !== 0) {
-      throw new Error(`npm install failed with exit code ${code}`);
+      throw new Error(`npm ${args[0]} failed with exit code ${code}`);
     }
+  };
+
+  if (!fs.existsSync(nodeModulesPath)) {
+    const args = runInstallScripts ? ["install"] : ["install", "--ignore-scripts"];
+    log.info(
+      colors.yellow(`📦 node_modules not found, running npm ${args.join(" ")}...`)
+    );
+    await runNpm(args);
     log.info(colors.green("✅ npm install completed"));
+    if (!runInstallScripts) {
+      log.info(
+        `Lifecycle scripts were skipped. If a package needs its install script, run \`npm install\` in ${targetDir} first, or pass --run-install-scripts.`
+      );
+    }
+  } else if (runInstallScripts) {
+    // node_modules may come from an earlier install that skipped them.
+    log.info(colors.yellow("📦 running npm rebuild to run install scripts..."));
+    await runNpm(["rebuild"]);
   }
 }
 
@@ -391,10 +422,15 @@ export async function createBundle(
   }
 
   // Ensure node_modules exists in the app directory
-  await ensureNodeModules(appDir);
+  await ensureNodeModules(appDir, options.runInstallScripts);
 
-  // Load framework-specific plugins (svelte) based on package.json
-  const frameworkPlugins = await createFrameworkPlugins(appDir);
+  const sharedUiDir =
+    options.sharedUiDir && fs.existsSync(options.sharedUiDir)
+      ? options.sharedUiDir
+      : undefined;
+
+  // Load framework-specific plugins (svelte, tailwind) based on package.json
+  const frameworkPlugins = await createFrameworkPlugins(appDir, sharedUiDir);
 
   // Ensure output directory exists
   const distDir = path.join(process.cwd(), outDir);
@@ -439,10 +475,9 @@ export async function createBundle(
     },
   };
 
-  const sharedUiPlugins: any[] =
-    options.sharedUiDir && fs.existsSync(options.sharedUiDir)
-      ? [createSharedUiPlugin(options.sharedUiDir, appDir)]
-      : [];
+  const sharedUiPlugins: any[] = sharedUiDir
+    ? [createSharedUiPlugin(sharedUiDir, appDir)]
+    : [];
 
   const buildOptions = {
     ...DEFAULT_BUILD_OPTIONS,

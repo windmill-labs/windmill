@@ -7,6 +7,7 @@
  */
 
 use crate::db::{ApiAuthed, DB};
+use crate::utils::{build_scope_path_predicate, check_scopes};
 
 use axum::{
     extract::{Extension, Path, Query},
@@ -40,13 +41,15 @@ pub fn workspaced_service() -> Router {
         )
         .route("/move/{kind}/{*path}", post(move_draft))
         .route("/migrate_legacy/{kind}/{*path}", post(migrate_legacy_draft))
+        .route("/transfer", post(transfer_drafts))
 }
 
 #[derive(Serialize, sqlx::FromRow)]
 pub struct DraftListItem {
     pub kind: UserDraftItemKind,
     pub path: String,
-    /// Best-effort, read from the draft JSON's `summary` field when present.
+    /// Best-effort, read from the draft JSON's `summary` field when present, or its
+    /// `description` for an agent's draft.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     /// User-typed friendly path read from the draft JSON's `draft_path` (set by
@@ -56,6 +59,10 @@ pub struct DraftListItem {
     /// home-page list endpoints.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft_path: Option<String>,
+    /// A `resource` draft's type: the deployed row's, which a deploy keeps, else the one the
+    /// draft names. Tells an agent's draft apart without reading each one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_type: Option<String>,
     /// No deployed counterpart exists at this path — the draft is the whole
     /// item. Kinds without a per-path backing table report `true`.
     pub draft_only: bool,
@@ -111,6 +118,7 @@ async fn list_drafts(
     Query(query): Query<ListDraftsQuery>,
 ) -> Result<Json<Vec<DraftListItem>>> {
     let all_users = query.all_users.unwrap_or(false);
+    let in_scope = build_scope_path_predicate(&authed, "drafts", "read");
     // Only honor `compare_to_workspace` when it is genuinely this workspace's
     // parent (a fork comparing against its source). Any other value is dropped
     // so the value-equality subquery can't be used to probe an unrelated
@@ -132,12 +140,13 @@ async fn list_drafts(
         }
         None => None,
     };
-    let rows = sqlx::query_as::<_, DraftListItem>(&list_drafts_query(all_users))
+    let mut rows = sqlx::query_as::<_, DraftListItem>(&list_drafts_query(all_users))
         .bind(&w_id)
         .bind(&authed.email)
         .bind(&compare_to_workspace)
         .fetch_all(&db)
         .await?;
+    rows.retain(|row| in_scope(&row.path));
     // Per-row permission gating:
     //  - own drafts (incl. legacy no-owner rows, `mine = true`): the actionable
     //    gate is write permission — run the exact check deploy/discard enforce so
@@ -148,6 +157,19 @@ async fn list_drafts(
     //    otherwise the broadened listing would disclose the path/summary/authors
     //    of items the caller can't see. Unreadable rows are dropped, mirroring the
     //    `require_can_read_path` gate on `/drafts/get`.
+    // The folder set is refreshed once here, so the per-row read checks need not each
+    // refresh it for every draft in a folder the caller cannot read.
+    let unknown_folder = rows.iter().find(|row| {
+        !row.mine
+            && row.path.strip_prefix("f/").is_some_and(|rest| {
+                let folder = rest.split('/').next().unwrap_or_default();
+                !authed.folders.iter().any(|(name, _, _)| name == folder)
+            })
+    });
+    let authed = match unknown_folder {
+        Some(_) => with_current_folders(authed, &w_id, &db).await?,
+        None => authed,
+    };
     let mut out = Vec::with_capacity(rows.len());
     for mut row in rows {
         if row.mine {
@@ -171,7 +193,7 @@ async fn list_drafts(
             // `require_can_read_path` denies with `NotFound` (it hides existence)
             // and, for some paths, `NotAuthorized` — both mean "not visible to the
             // caller", so drop the row. Any other error is a real failure.
-            match require_can_read_path(&authed, &user_db, &w_id, row.kind, &row.path).await {
+            match require_can_read_path(&authed, None, &user_db, &w_id, row.kind, &row.path).await {
                 Ok(()) => {
                     row.can_write = false;
                     out.push(row);
@@ -249,16 +271,20 @@ fn list_drafts_query(all_users: bool) -> String {
                   d.path,
                   d.typ AS kind,
                   d.created_at,
-                  d.value ->> 'summary' AS summary,
+                  -- An agent's summary is its resource's description.
+                  CASE WHEN rt.resource_type = 'ai_agent'
+                       THEN d.value ->> 'description'
+                       ELSE d.value ->> 'summary' END AS summary,
+                  rt.resource_type,
                   {draft_users} AS draft_users,
                   -- Friendly typed path, by kind (mirrors the home-page list
-                  -- endpoints): scripts bind the Path widget to `script.path`,
-                  -- so it round-trips through the draft JSON's own `path`;
+                  -- endpoints): scripts and agents bind the Path widget to the
+                  -- item's own `path`, so it round-trips through the draft JSON's `path`;
                   -- flows/apps/raw-apps carry a separate `draft_path`. NULLIF
                   -- drops it when empty or equal to the storage path.
                   NULLIF(
                     NULLIF(
-                      CASE WHEN d.typ::text = 'script'
+                      CASE WHEN d.typ::text = 'script' OR rt.resource_type = 'ai_agent'
                            THEN d.value ->> 'path'
                            ELSE d.value ->> 'draft_path' END,
                       ''),
@@ -279,6 +305,13 @@ fn list_drafts_query(all_users: bool) -> String {
                        )
                   END AS unchanged_from_parent
            FROM draft d
+           LEFT JOIN LATERAL (
+             SELECT COALESCE(
+               (SELECT r.resource_type FROM resource r
+                WHERE r.workspace_id = d.workspace_id AND r.path = d.path),
+               d.value ->> 'resource_type') AS resource_type
+             WHERE d.typ = 'resource'
+           ) rt ON true
            WHERE d.workspace_id = $1{owner_filter}
            ORDER BY d.path, d.typ,
                     CASE WHEN d.email = $2 THEN 0 WHEN d.email IS NULL THEN 1 ELSE 2 END"#
@@ -384,6 +417,129 @@ fn draft_lineage(kind: UserDraftItemKind, value: &str) -> Option<DraftBaseVersio
     has_base.then_some(base)
 }
 
+/// A role that composes but does not author in full is held to the composition-only rules on
+/// its drafts as on its deploys. `value` is the draft text as stored or about to be.
+async fn validate_composed_draft(
+    authed: &ApiAuthed,
+    db: &DB,
+    user_db: &UserDB,
+    w_id: &str,
+    kind: UserDraftItemKind,
+    path: &str,
+    value: &str,
+) -> Result<()> {
+    let caps = windmill_common::roles::caller_capabilities(db, w_id, authed).await?;
+    if caps.flows == AuthorLevel::Compose && kind == UserDraftItemKind::Flow {
+        #[derive(Deserialize)]
+        struct FlowDraft {
+            #[serde(default)]
+            value: FlowValue,
+            schema: Option<Box<serde_json::value::RawValue>>,
+            tag: Option<String>,
+        }
+        // The text as stored, NULs stripped: a stripped NUL can rename a key into one this
+        // check reads.
+        let draft: FlowDraft = serde_json::from_str(&strip_json_nul(value))
+            .map_err(|e| Error::BadRequest(format!("Invalid flow draft: {e}")))?;
+        validate_operator_flow(
+            &draft.value,
+            &draft.tag,
+            draft.schema.as_deref().map(|s| s.get()),
+            authed,
+            db,
+            user_db,
+            w_id,
+        )
+        .await?;
+    }
+
+    // An agent draft is held to the rules of its deploy, as a flow draft is: a developer who
+    // tests it in the agent editor runs its tools as themselves.
+    if caps.flows != AuthorLevel::Full && kind == UserDraftItemKind::Resource {
+        #[derive(Deserialize)]
+        struct ResourceDraft {
+            #[serde(default)]
+            args: serde_json::Value,
+            resource_type: Option<String>,
+        }
+        let draft: ResourceDraft = serde_json::from_str(&strip_json_nul(value))
+            .map_err(|e| Error::BadRequest(format!("Invalid resource draft: {e}")))?;
+        // Whatever type the draft names, deploying it over a deployed agent keeps the row's type.
+        let is_agent = draft.resource_type.as_deref() == Some("ai_agent")
+            || sqlx::query_scalar!(
+                "SELECT EXISTS(SELECT 1 FROM resource WHERE workspace_id = $1 AND path = $2 AND resource_type = 'ai_agent')",
+                w_id,
+                path,
+            )
+            .fetch_one(db)
+            .await?
+            .unwrap_or(false);
+        if is_agent {
+            let hub = windmill_api_auth::composed::resolve_agent_hub_naming(
+                &draft.args,
+                authed,
+                db,
+                w_id,
+            )
+            .await?;
+            let mut tx = user_db.clone().begin(authed).await?;
+            windmill_api_auth::composed::validate_operator_agent(
+                &draft.args,
+                authed,
+                db,
+                &mut tx,
+                w_id,
+                &hub,
+            )
+            .await?;
+            tx.commit().await?;
+        }
+    }
+
+    // A raw-app draft carries the app value and its policy side by side.
+    if caps.apps == AuthorLevel::Compose && kind == UserDraftItemKind::RawApp {
+        let stripped = strip_json_nul(value);
+        let draft: serde_json::Value = serde_json::from_str(&stripped)
+            .map_err(|e| Error::BadRequest(format!("Invalid app draft: {e}")))?;
+        let mut policy = draft
+            .get("policy")
+            .filter(|p| !p.is_null())
+            .map(|p| serde_json::from_value::<crate::apps::Policy>(p.clone()))
+            .transpose()
+            .map_err(|e| Error::BadRequest(format!("Invalid app draft policy: {e}")))?;
+        let raw = serde_json::value::RawValue::from_string(stripped.into_owned())
+            .map_err(|e| Error::BadRequest(format!("Invalid app draft: {e}")))?;
+        crate::apps::validate_operator_composed_app(
+            authed,
+            db,
+            user_db,
+            w_id,
+            crate::apps::BuilderAppWrite::Draft,
+            true,
+            Some(&raw),
+            policy.as_mut(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// A draft is its owner's working copy, which their editors load as their own, so a job someone
+/// else started that runs as the owner does not write one.
+async fn refuse_draft_write_from_others_job(db: &DB, authed: &ApiAuthed, w_id: &str) -> Result<()> {
+    if crate::apps::job_started_by_other(db, authed, w_id)
+        .await?
+        .is_some()
+    {
+        return Err(Error::PermissionDenied(
+            "A job started by another user cannot write your drafts. Save drafts from the \
+             editor, or deploy the item from the job instead."
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Apply the current user's draft: non-null `value` upserts, `null` (or
 /// omitted) deletes. Either way, when the existing row is newer than
 /// `last_sync` (and `force` is false) the op is skipped and the response is
@@ -401,6 +557,7 @@ async fn update_draft(
 ) -> Result<Json<SaveDraftResponse>> {
     let email = &authed.email;
     let url_path = path.to_path();
+    check_scopes(&authed, || format!("drafts:write:{url_path}"))?;
     // Saving a draft requires write permission on the underlying path. Deleting
     // (discarding) one's OWN draft does not: the email-scoped row belongs to the
     // authed user, so they can always discard it even after losing write access
@@ -412,6 +569,9 @@ async fn update_draft(
     // `legacy` targets the workspace-level row and is delete-only: an upsert writes the
     // caller's own row whatever it says. Every read of that rule goes through this.
     let legacy_delete = req.value.is_none() && req.legacy;
+    if req.value.is_some() {
+        refuse_draft_write_from_others_job(&db, &authed, &w_id).await?;
+    }
 
     // Whose row this write is for: the caller's, or the workspace-level one on a legacy
     // DELETE (`legacy` is delete-only, so an upsert is the caller's own row either way).
@@ -458,7 +618,9 @@ async fn update_draft(
             // answer whether an item was moved away from a path they only guessed at.
             Err(Error::NotAuthorized(e)) if moved_to.is_some() => {
                 return Err(Error::NotAuthorized(
-                    match require_can_read_path(&authed, &user_db, &w_id, kind, url_path).await {
+                    match require_can_read_path(&authed, Some(&db), &user_db, &w_id, kind, url_path)
+                        .await
+                    {
                         Ok(()) => {
                             "this draft's item was moved to a path you cannot write".to_string()
                         }
@@ -470,95 +632,8 @@ async fn update_draft(
         }
     }
 
-    // A role that composes but does not author in full is held to the composition-only rules on
-    // its drafts as on its deploys.
-    let caps = windmill_common::roles::caller_capabilities(&db, &w_id, &authed).await?;
-    if caps.flows == AuthorLevel::Compose && kind == UserDraftItemKind::Flow {
-        if let Some(value) = &req.value {
-            #[derive(Deserialize)]
-            struct FlowDraft {
-                #[serde(default)]
-                value: FlowValue,
-                schema: Option<Box<serde_json::value::RawValue>>,
-                tag: Option<String>,
-            }
-            // The text stored below, NULs stripped: a stripped NUL can rename a key into one
-            // this check reads.
-            let draft: FlowDraft = serde_json::from_str(&strip_json_nul(value.0.get()))
-                .map_err(|e| Error::BadRequest(format!("Invalid flow draft: {e}")))?;
-            validate_operator_flow(
-                &draft.value,
-                &draft.tag,
-                draft.schema.as_deref().map(|s| s.get()),
-                &authed,
-                &db,
-                &user_db,
-                &w_id,
-            )
-            .await?;
-        }
-    }
-
-    // An agent draft is held to the rules of its deploy, as a flow draft is: a developer who
-    // tests it in the agent editor runs its tools as themselves.
-    if caps.flows != AuthorLevel::Full && kind == UserDraftItemKind::Resource {
-        if let Some(value) = &req.value {
-            #[derive(Deserialize)]
-            struct ResourceDraft {
-                #[serde(default)]
-                args: serde_json::Value,
-                resource_type: Option<String>,
-            }
-            let draft: ResourceDraft = serde_json::from_str(&strip_json_nul(value.0.get()))
-                .map_err(|e| Error::BadRequest(format!("Invalid resource draft: {e}")))?;
-            // Whatever type the draft names, deploying it over a deployed agent keeps the row's type.
-            let is_agent = draft.resource_type.as_deref() == Some("ai_agent")
-                || sqlx::query_scalar!(
-                    "SELECT EXISTS(SELECT 1 FROM resource WHERE workspace_id = $1 AND path = $2 AND resource_type = 'ai_agent')",
-                    &w_id,
-                    path,
-                )
-                .fetch_one(&db)
-                .await?
-                .unwrap_or(false);
-            if is_agent {
-                let mut tx = user_db.clone().begin(&authed).await?;
-                windmill_api_auth::composed::validate_operator_agent(
-                    &draft.args,
-                    &authed,
-                    &db,
-                    &mut tx,
-                    &w_id,
-                )
-                .await?;
-                tx.commit().await?;
-            }
-        }
-    }
-
-    // A raw-app draft carries the app value and its policy side by side.
-    if caps.apps == AuthorLevel::Compose && kind == UserDraftItemKind::RawApp {
-        if let Some(value) = &req.value {
-            let draft: serde_json::Value = serde_json::from_str(&strip_json_nul(value.0.get()))
-                .map_err(|e| Error::BadRequest(format!("Invalid app draft: {e}")))?;
-            let mut policy = draft
-                .get("policy")
-                .filter(|p| !p.is_null())
-                .map(|p| serde_json::from_value::<crate::apps::Policy>(p.clone()))
-                .transpose()
-                .map_err(|e| Error::BadRequest(format!("Invalid app draft policy: {e}")))?;
-            crate::apps::validate_operator_composed_app(
-                &authed,
-                &db,
-                &user_db,
-                &w_id,
-                crate::apps::BuilderAppWrite::Draft,
-                true,
-                Some(&value.0),
-                policy.as_mut(),
-            )
-            .await?;
-        }
+    if let Some(value) = &req.value {
+        validate_composed_draft(&authed, &db, &user_db, &w_id, kind, path, value.0.get()).await?;
     }
 
     let applied = if let Some(value) = &req.value {
@@ -705,7 +780,9 @@ async fn update_draft(
             // module. Without it, discarding at a guessed path reads `draft_move`.
             let disclosed = match moved_to {
                 Some(dest) => {
-                    match require_can_read_path(&authed, &user_db, &w_id, kind, &dest).await {
+                    match require_can_read_path(&authed, Some(&db), &user_db, &w_id, kind, &dest)
+                        .await
+                    {
                         Ok(()) => Some(dest),
                         Err(Error::NotFound(_))
                         | Err(Error::NotAuthorized(_))
@@ -755,6 +832,9 @@ async fn move_draft(
 ) -> Result<String> {
     let path = path.to_path();
     let new_path = req.new_path.as_str();
+    check_scopes(&authed, || format!("drafts:write:{path}"))?;
+    check_scopes(&authed, || format!("drafts:write:{new_path}"))?;
+    refuse_draft_write_from_others_job(&db, &authed, &w_id).await?;
     // Only the full-page editor kinds, which is exactly the set that has a typed
     // path to rewrite. Reading the movable set off the same mapping the rewrite
     // uses keeps them from drifting apart: a resource, a variable or a trigger
@@ -990,6 +1070,294 @@ async fn move_draft(
     Ok(format!("moved draft {path} to {new_path}"))
 }
 
+#[derive(Deserialize, Serialize, Clone)]
+pub struct DraftItemRef {
+    pub kind: UserDraftItemKind,
+    pub path: String,
+}
+
+#[derive(Deserialize)]
+pub struct TransferDraftsRequest {
+    /// A workspace of this one's family (the same root: its forks, its parent, siblings) to copy
+    /// the drafts into. Omitted, the call only removes them here (`remove_from_source`).
+    #[serde(default)]
+    pub target_workspace: Option<String>,
+    pub items: Vec<DraftItemRef>,
+    #[serde(default)]
+    pub remove_from_source: bool,
+    /// Overwrite the caller's own drafts of `items` already in the target instead of
+    /// reporting them as conflicts. For a fork created moments ago, whose only such rows are
+    /// the fork clone's copies of the very drafts being moved: a save made after the clone
+    /// must reach the fork before its parent's copy is removed.
+    #[serde(default)]
+    pub replace_existing: bool,
+}
+
+#[derive(Serialize)]
+pub struct TransferDraftsResponse {
+    pub copied: Vec<DraftItemRef>,
+    pub removed: Vec<DraftItemRef>,
+    /// Items the caller already has a draft of in the target. When non-empty nothing was
+    /// written: the caller resolves them first rather than have one side silently win.
+    pub conflicts: Vec<DraftItemRef>,
+}
+
+/// Copy the caller's own drafts of `items` into another workspace of this one's family and/or
+/// remove them here, in one transaction, so a session moving to a fork never leaves its work in
+/// both places or in neither.
+///
+/// Only the caller's rows are touched (never a teammate's or the legacy NULL-email one), so
+/// removing needs no write right here, as with discarding one's own draft. Copying needs it
+/// in the target.
+async fn transfer_drafts(
+    authed: ApiAuthed,
+    tokened: crate::auth::Tokened,
+    windmill_common::client_ip::ClientIp(client_ip): windmill_common::client_ip::ClientIp,
+    Extension(auth_cache): Extension<std::sync::Arc<crate::auth::AuthCache>>,
+    Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
+    Path(w_id): Path<String>,
+    Json(req): Json<TransferDraftsRequest>,
+) -> Result<Json<TransferDraftsResponse>> {
+    for item in &req.items {
+        check_scopes(&authed, || format!("drafts:write:{}", item.path))?;
+    }
+    let items: Vec<(UserDraftItemKind, String)> =
+        req.items.iter().map(|i| (i.kind, i.path.clone())).collect();
+    let kinds: Vec<&str> = items.iter().map(|(k, _)| k.as_str()).collect();
+    let paths: Vec<&str> = items.iter().map(|(_, p)| p.as_str()).collect();
+    let to_refs = |rows: Vec<(UserDraftItemKind, String)>| -> Vec<DraftItemRef> {
+        rows.into_iter()
+            .map(|(kind, path)| DraftItemRef { kind, path })
+            .collect()
+    };
+
+    let mut target_authed = None;
+    if let Some(target) = req.target_workspace.as_deref() {
+        // Same root, reached through `parent_workspace_id`. The copy keeps what the target can
+        // resolve (script lineage it has, members it has) and repairs the rest, so any workspace
+        // of the family can take the drafts, not only a direct fork.
+        let same_family = target != w_id
+            && sqlx::query_scalar!(
+                r#"WITH RECURSIVE up(id, parent, start, depth) AS (
+                       SELECT id, parent_workspace_id, id, 0 FROM workspace
+                       WHERE id IN ($1, $2) AND deleted = false
+                       UNION ALL
+                       SELECT w.id, w.parent_workspace_id, up.start, up.depth + 1
+                       FROM workspace w JOIN up ON w.id = up.parent
+                       WHERE up.depth < 64
+                   )
+                   SELECT (SELECT id FROM up WHERE start = $1 AND parent IS NULL)
+                        = (SELECT id FROM up WHERE start = $2 AND parent IS NULL) AS "same""#,
+                target,
+                &w_id,
+            )
+            .fetch_one(&db)
+            .await?
+            .unwrap_or(false);
+        if !same_family {
+            return Err(Error::BadRequest(format!(
+                "{target} is not in the same workspace family as {w_id}"
+            )));
+        }
+        // Authentication checked the token against `w_id` only. Re-resolving it against the
+        // target refuses a token bound to `w_id`, whatever its kind (an external JWT has no
+        // `token` row), and gives the rights a request to the target would carry: a JWT's
+        // own claims, not the database's. A job token stays refused even where its claims
+        // list both workspaces.
+        let authed_there = auth_cache
+            .get_authed(Some(target.to_string()), &tokened.token, client_ip)
+            .await
+            .filter(|a| a.job_id.is_none())
+            .ok_or_else(|| Error::PermissionDenied(format!("this token cannot act on {target}")))?;
+        // Secret variable drafts hold values encrypted with the source workspace's key.
+        if items.iter().any(|(k, _)| *k == UserDraftItemKind::Variable)
+            && windmill_common::variables::get_workspace_key(&w_id, &db).await?
+                != windmill_common::variables::get_workspace_key(target, &db).await?
+        {
+            return Err(Error::BadRequest(format!(
+                "{target} has a different encryption key than {w_id}, so variable drafts cannot be copied to it"
+            )));
+        }
+        let is_member = sqlx::query_scalar!(
+            "SELECT EXISTS(SELECT 1 FROM usr WHERE workspace_id = $1 AND email = $2 AND disabled = false)",
+            target,
+            &authed.email,
+        )
+        .fetch_one(&db)
+        .await?
+        .unwrap_or(false);
+        if !is_member && !authed_there.is_admin {
+            return Err(Error::PermissionDenied(format!("not a member of {target}")));
+        }
+        for (kind, path) in &items {
+            require_can_write_path(&authed_there, &db, &user_db, target, *kind, path).await?;
+        }
+        target_authed = Some(authed_there);
+    }
+
+    let mut tx = db.begin().await?;
+    // Holds off a concurrent save of these rows, so the version removed below is the one copied.
+    // A requested key with no row takes no lock and a draft saved there meanwhile skips the
+    // checks below, so everything after this works on the locked keys only.
+    let source_rows = sqlx::query!(
+        r#"SELECT typ AS "typ: UserDraftItemKind", path, value::text AS "value!" FROM draft
+           WHERE workspace_id = $1 AND email = $2
+             AND (typ::text, path) IN (SELECT * FROM unnest($3::text[], $4::text[]))
+           FOR UPDATE"#,
+        &w_id,
+        &authed.email,
+        &kinds as &[&str],
+        &paths as &[&str],
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let locked: Vec<(UserDraftItemKind, String)> = source_rows
+        .iter()
+        .map(|r| (r.typ, r.path.clone()))
+        .collect();
+    let locked_kinds: Vec<&str> = locked.iter().map(|(k, _)| k.as_str()).collect();
+    let locked_paths: Vec<&str> = locked.iter().map(|(_, p)| p.as_str()).collect();
+    let mut copied = vec![];
+    if let (Some(target), Some(target_authed)) =
+        (req.target_workspace.as_deref(), target_authed.as_ref())
+    {
+        // The copy is a save in the target, so a role that only composes there is held to the
+        // rules a direct save would apply. Checked on the locked rows, the ones copied.
+        for row in &source_rows {
+            validate_composed_draft(
+                target_authed,
+                &db,
+                &user_db,
+                target,
+                row.typ,
+                &row.path,
+                &row.value,
+            )
+            .await?;
+        }
+        // A pipeline node deploys with its `script.hash` as `parent_hash`, refused where that
+        // version does not exist, and repointing it would deploy over the target's newer one.
+        let stale_pipelines = sqlx::query_scalar!(
+            r#"SELECT DISTINCT d.path FROM draft d,
+                   jsonb_array_elements(CASE WHEN jsonb_typeof(d.value::jsonb->'drafts') = 'array'
+                                             THEN d.value::jsonb->'drafts' ELSE '[]' END) node
+               WHERE d.workspace_id = $1 AND d.email = $2 AND d.typ = 'data_pipeline'
+                 AND d.path = ANY($3::text[])
+                 AND CASE WHEN (node->1->'script'->>'hash' ~ '^[0-9a-f]{16}$') IS NOT TRUE THEN false
+                          ELSE NOT EXISTS (SELECT 1 FROM script sc WHERE sc.workspace_id = $4::text
+                                   AND sc.hash = ('x' || (node->1->'script'->>'hash'))::bit(64)::bigint)
+                     END
+               ORDER BY d.path"#,
+            &w_id,
+            &authed.email,
+            &locked
+                .iter()
+                .filter(|(k, _)| *k == UserDraftItemKind::DataPipeline)
+                .map(|(_, p)| p.clone())
+                .collect::<Vec<_>>(),
+            target,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        if !stale_pipelines.is_empty() {
+            return Err(Error::BadRequest(format!(
+                "{target} lacks a script version these pipeline drafts are based on, so Deploy all would fail there: {}. Deploy them before moving, or pick a workspace that has those versions.",
+                stale_pipelines.join(", ")
+            )));
+        }
+        if req.replace_existing {
+            sqlx::query!(
+                "DELETE FROM draft
+                 WHERE workspace_id = $1 AND email = $2
+                   AND (typ::text, path) IN (SELECT * FROM unnest($3::text[], $4::text[]))",
+                target,
+                &authed.email,
+                &locked_kinds as &[&str],
+                &locked_paths as &[&str],
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        let conflicts = sqlx::query!(
+            r#"SELECT typ AS "typ: UserDraftItemKind", path FROM draft
+               WHERE workspace_id = $1 AND email = $2
+                 AND (typ::text, path) IN (SELECT * FROM unnest($3::text[], $4::text[]))
+               FOR UPDATE"#,
+            target,
+            &authed.email,
+            &locked_kinds as &[&str],
+            &locked_paths as &[&str],
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        if !conflicts.is_empty() {
+            return Ok(Json(TransferDraftsResponse {
+                copied: vec![],
+                removed: vec![],
+                conflicts: to_refs(conflicts.into_iter().map(|r| (r.typ, r.path)).collect()),
+            }));
+        }
+        copied = windmill_common::user_drafts::copy_drafts_to_workspace(
+            &mut *tx,
+            &w_id,
+            target,
+            &authed.email,
+            Some(&locked),
+        )
+        .await?;
+        // A save that created one of these rows after the check above was skipped by the copy.
+        // Returning drops the transaction, so as with any conflict nothing is written.
+        let raced: Vec<_> = locked
+            .iter()
+            .filter(|item| !copied.contains(item))
+            .cloned()
+            .collect();
+        if !raced.is_empty() {
+            return Ok(Json(TransferDraftsResponse {
+                copied: vec![],
+                removed: vec![],
+                conflicts: to_refs(raced),
+            }));
+        }
+        // A copied app policy or trigger may name someone who is not a member of the fork, as a
+        // fork's own clone may; fork creation re-points those at the user, and so does this.
+        windmill_api_workspaces::workspaces::repoint_unresolvable_draft_identities(
+            &mut tx,
+            target,
+            target_authed,
+            Some(&copied),
+        )
+        .await?;
+    }
+
+    let mut removed = vec![];
+    if req.remove_from_source {
+        removed = sqlx::query!(
+            r#"DELETE FROM draft
+               WHERE workspace_id = $1 AND email = $2
+                 AND (typ::text, path) IN (SELECT * FROM unnest($3::text[], $4::text[]))
+               RETURNING typ AS "typ: UserDraftItemKind", path"#,
+            &w_id,
+            &authed.email,
+            &locked_kinds as &[&str],
+            &locked_paths as &[&str],
+        )
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .map(|r| (r.typ, r.path))
+        .collect();
+    }
+    tx.commit().await?;
+
+    Ok(Json(TransferDraftsResponse {
+        copied: to_refs(copied),
+        removed: to_refs(removed),
+        conflicts: vec![],
+    }))
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum MigrateLegacyDraftAction {
@@ -1021,6 +1389,7 @@ async fn migrate_legacy_draft(
         ));
     }
     let path = path.to_path();
+    check_scopes(&authed, || format!("drafts:write:{path}"))?;
     match req.action {
         MigrateLegacyDraftAction::Delete => {
             sqlx::query!(
@@ -1035,6 +1404,7 @@ async fn migrate_legacy_draft(
             Ok(format!("Deleted legacy draft at {path}"))
         }
         MigrateLegacyDraftAction::AssignToSelf => {
+            refuse_draft_write_from_others_job(&db, &authed, &w_id).await?;
             // Take ownership: move the legacy value onto the admin's own row
             // (replacing any existing own draft) and drop the legacy row, in one
             // statement. `ON CONFLICT` matches the partial unique index that
@@ -1089,6 +1459,7 @@ async fn delete_draft_for_user(
         ));
     }
     let path = path.to_path();
+    check_scopes(&authed, || format!("drafts:write:{path}"))?;
     let username = query.username.as_deref();
     let owner_email = match username {
         Some(username) => Some(
@@ -1196,6 +1567,7 @@ async fn get_draft_for_user(
     axum::extract::Query(query): axum::extract::Query<GetDraftQuery>,
 ) -> Result<Json<DraftForUser>> {
     let path = path.to_path();
+    check_scopes(&authed, || format!("drafts:read:{path}"))?;
     // Drawer kinds keep drafts private to their owner (see
     // `shares_drafts_across_users`) — also what blocks reading another user's
     // secret-variable `$encrypted:` ciphertext.
@@ -1204,7 +1576,7 @@ async fn get_draft_for_user(
             "drafts for this item kind are private to their owner".to_string(),
         ));
     }
-    require_can_read_path(&authed, &user_db, &w_id, kind, path).await?;
+    require_can_read_path(&authed, Some(&db), &user_db, &w_id, kind, path).await?;
 
     // Username -> email, scoped to the workspace. None signals "fetch the
     // legacy NULL-email row" (distinct from a username with no draft, which
@@ -1263,7 +1635,8 @@ async fn get_own_draft(
     Path((w_id, kind, path)): Path<(String, UserDraftItemKind, windmill_common::utils::StripPath)>,
 ) -> Result<Json<Option<DraftForUser>>> {
     let path = path.to_path();
-    require_can_read_path(&authed, &user_db, &w_id, kind, path).await?;
+    check_scopes(&authed, || format!("drafts:read:{path}"))?;
+    require_can_read_path(&authed, Some(&db), &user_db, &w_id, kind, path).await?;
     let row = sqlx::query_as!(
         DraftForUser,
         r#"SELECT value as "value!: sqlx::types::Json<Box<serde_json::value::RawValue>>", created_at
@@ -1340,8 +1713,7 @@ pub(crate) async fn require_can_write_path(
                 if has_write(authed) {
                     return Ok(());
                 }
-                let refreshed =
-                    windmill_api_auth::maybe_refresh_folders(path, w_id, authed.clone(), db).await;
+                let refreshed = with_current_folders(authed.clone(), w_id, db).await?;
                 if has_write(&refreshed) {
                     return Ok(());
                 }
@@ -1386,6 +1758,17 @@ pub(crate) async fn require_can_write_path(
     )))
 }
 
+/// `authed` with its folder set re-read, for a folder created since the identity was cached.
+/// Its groups are kept, not re-read: they can be narrower than the stored memberships (an
+/// external IdP token carries only the managed groups it names), and folders reached through a
+/// stored group the identity does not hold must stay out.
+async fn with_current_folders(authed: ApiAuthed, w_id: &str, db: &DB) -> Result<ApiAuthed> {
+    let folders =
+        windmill_common::auth::get_folders_for_user(w_id, &authed.username, &authed.groups, db)
+            .await?;
+    Ok(ApiAuthed { folders, ..authed })
+}
+
 /// Resolves to `Ok(())` if `authed` can read at `path`. Three layers:
 ///   1. admin → always.
 ///   2. Path-prefix match against own `u/{username}`, a group in `authed.groups`, or any
@@ -1400,8 +1783,12 @@ pub(crate) async fn require_can_write_path(
 /// deployed content, so an operator can view a collaborator's draft for the
 /// cross-user kinds they can already read, while never writing one. Drawer
 /// kinds never reach this (`get_draft_for_user` rejects them up front).
+///
+/// `refresh_from` re-reads the folder set when `path`'s folder is missing from it; a caller
+/// checking many paths passes `None` after refreshing `authed` once itself.
 async fn require_can_read_path(
     authed: &ApiAuthed,
+    refresh_from: Option<&DB>,
     user_db: &UserDB,
     w_id: &str,
     kind: UserDraftItemKind,
@@ -1420,8 +1807,17 @@ async fn require_can_read_path(
             "g" if authed.groups.iter().any(|g| g == parts[1]) => return Ok(()),
             "f" => {
                 let folder = parts[1];
-                if authed.folders.iter().any(|(name, _, _)| name == folder) {
+                let can_read = |a: &ApiAuthed| a.folders.iter().any(|(name, _, _)| name == folder);
+                if can_read(authed) {
                     return Ok(());
+                }
+                // As `require_can_write_path` does: a folder created since the identity was
+                // cached has no deployed row for the probe below, so only a refresh finds it.
+                if let Some(db) = refresh_from {
+                    let refreshed = with_current_folders(authed.clone(), w_id, db).await?;
+                    if can_read(&refreshed) {
+                        return Ok(());
+                    }
                 }
             }
             _ => {}

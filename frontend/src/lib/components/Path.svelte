@@ -45,14 +45,13 @@
 	import Select from './select/Select.svelte'
 	import { twMerge } from 'tailwind-merge'
 	import InputError from './InputError.svelte'
+	import { useActingUser } from '$lib/actingUser.svelte'
 	import {
-		useOperatingUser,
 		useOperatingWorkspace,
 		useOperatingWorkspaceHref
 	} from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
-	const operatingUser = useOperatingUser()
 	const operatingHref = useOperatingWorkspaceHref()
 
 	type PathKind =
@@ -104,6 +103,8 @@
 		/** Show the "moving may break other items" warning on a rename. Off for items nothing
 		 *  can reference by path and whose dependents move with them (eval datasets). */
 		warnOnRename?: boolean
+		/** The error shown when the path is taken, for a caller that offers to overwrite it. */
+		takenError?: string
 	}
 
 	let {
@@ -124,14 +125,16 @@
 		workspaceOverride = undefined,
 		actingUser = undefined,
 		allowedExistingPath = undefined,
-		warnOnRename = true
+		warnOnRename = true,
+		takenError = 'path already used'
 	}: Props = $props()
 
 	let ws = $derived(workspaceOverride ?? $operatingWorkspace)
+	const wsUser = useActingUser(() => ws)
 	// Sole place this component falls back to an ambient user, and only for a caller that passed
 	// none: the one acting in `ws`, never the navigation user, whose memberships belong to
 	// another workspace. Everything below reads `user`.
-	let user = $derived(actingUser === undefined ? operatingUser.in(ws) : (actingUser ?? undefined))
+	let user = $derived(actingUser === undefined ? wsUser.in(ws) : (actingUser ?? undefined))
 
 	$effect.pre(() => {
 		if (path == undefined) {
@@ -270,7 +273,7 @@
 				(path == '' || checkInitialPathExistence || path != initialPath) &&
 				(await pathExists(path, kind))
 			) {
-				error = 'path already used'
+				error = takenError
 			} else if (meta && validateName(meta)) {
 				error = ''
 			}
@@ -525,7 +528,9 @@
 								setDirty()
 								meta.ownerKind = v
 								if (v === 'folder') {
-									meta.owner = folders?.[0]?.name ?? ''
+									// Prefer a folder the user can write to: a read-only one cannot
+									// be picked in the list and saving in it is refused.
+									meta.owner = (folders.find((f) => f.write) ?? folders[0])?.name ?? ''
 								} else {
 									// 'group' is unreachable here (Select only offers user/folder)
 									// but validateName still accepts it for forward-compat.
@@ -561,6 +566,7 @@
 					<label class="block grow">
 						<FolderPicker
 							bind:folderName={meta.owner}
+							workspace={ws}
 							{initialPath}
 							{disabled}
 							{disableEditing}

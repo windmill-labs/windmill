@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
 use crate::ai_providers::{AIPlatform, AIProvider};
+use crate::request_overrides::RequestOverrides;
+use crate::vertex_workload_identity::VertexWorkloadIdentity;
 
 /// Resolved provider credentials shared by API proxy and worker execution.
 ///
@@ -36,8 +38,23 @@ pub struct ProviderCredentials {
     /// resource. The API proxy exchanges an OIDC token minted for the requesting
     /// user for a short-lived access token, which then goes out as `access_token`.
     pub anthropic_federation: Option<AnthropicFederation>,
+    /// Google Cloud Workload Identity Federation settings, from a `vertex_ai_federated`
+    /// resource. The OIDC token is exchanged for a Google access token, sent as
+    /// the Vertex bearer token: by the API proxy for the requesting user, by the
+    /// worker for the job.
+    pub vertex_workload_identity: Option<VertexWorkloadIdentity>,
     pub platform: AIPlatform,
     pub custom_headers: HashMap<String, String>,
+    /// Set only for Custom AI, whose OpenAI-compatible endpoints differ in body fields.
+    pub request_overrides: RequestOverrides,
+    /// The base URL is this instance's own AI proxy, built from the worker's configured API
+    /// address rather than from anything a user typed, so it skips the private-address check
+    /// that guards provider URLs.
+    pub windmill_ai_proxy: bool,
+    /// Whether the instance's `AI_HTTP_HEADERS` go with the request: only when the base URL is
+    /// one the instance chose (its AI settings, or a provider's default address), never a URL a
+    /// user wrote into a resource, which would hand those headers to any host.
+    pub instance_headers: bool,
 }
 
 /// The identifiers a Claude Console federation rule needs in a token exchange.

@@ -65,20 +65,25 @@ vi.mock('$lib/utils', () => ({
 	emptyString: (value: string | undefined | null) => !value
 }))
 
+// What the caller's role may add from the Hub; everything unless a test narrows it.
+const hubPicksState = vi.hoisted(() => ({
+	current: { hub: true, allowed: undefined, allows: () => true } as {
+		hub: boolean
+		allowed: string | undefined
+		allows: (app: string, readOnly: boolean | undefined) => boolean
+	}
+}))
+vi.mock('$lib/hubPicks', () => ({
+	hubPicksIn: () => hubPicksState.current,
+	sentAllowed: async (allowed: string | undefined) => allowed
+}))
+
 vi.mock('$lib/scripts', () => ({
 	scriptLangToEditorLang: (language: string) => language
 }))
 
 vi.mock('$lib/aiStore', () => ({
 	getCurrentModel: () => undefined
-}))
-
-vi.mock('@leeoniya/ufuzzy', () => ({
-	default: class {
-		search() {
-			return [[], [], []]
-		}
-	}
 }))
 
 // deriveChatJobStatus's scheduled branch calls forLater; stub it deterministically
@@ -136,75 +141,6 @@ describe('createToolDef', () => {
 		const parameters = toolDef.function.parameters as any
 		expect(toolDef.function.strict).toBe(true)
 		expect(parameters.required).toEqual(['question', 'choices'])
-	})
-
-	it('does not expose runnable target fields on workspace mutation tools', async () => {
-		const { createWorkspaceMutationTools } = await import('./workspaceTools')
-		const { triggerConfigSchemas } = await import('./workspaceToolsZod.gen')
-		const [scheduleTool] = createWorkspaceMutationTools()
-
-		const scheduleParameters = scheduleTool.def.function.parameters as any
-		expect(scheduleParameters?.properties?.script_path).toBeUndefined()
-		expect(scheduleParameters?.properties?.is_flow).toBeUndefined()
-
-		// These come from the runnable the chat is editing, so the model must not see them
-		// on any kind, including in the schemas get_trigger_schema serves on demand.
-		const getTriggerSchema = createWorkspaceMutationTools().find(
-			(tool) => tool.def.function.name === 'get_trigger_schema'
-		)!
-		for (const kind of Object.keys(triggerConfigSchemas)) {
-			const served = JSON.parse(await getTriggerSchema.fn({ args: { kind } } as any))
-			expect(served.properties?.script_path).toBeUndefined()
-			expect(served.properties?.is_flow).toBeUndefined()
-			expect(served.properties?.path).toBeUndefined()
-		}
-
-		// Same for the schedule options served on demand. The runnable target still wins
-		// on merge, so this is about not advertising a field the model cannot influence.
-		const getScheduleSchema = createWorkspaceMutationTools().find(
-			(tool) => tool.def.function.name === 'get_schedule_schema'
-		)!
-		const schedule = JSON.parse(await getScheduleSchema.fn({ args: {} } as any))
-		expect(schedule.properties?.script_path).toBeUndefined()
-		expect(schedule.properties?.is_flow).toBeUndefined()
-		expect(schedule.properties).toHaveProperty('retry')
-	})
-})
-
-describe('buildContextString', () => {
-	it('serializes selected workspace items as references only', async () => {
-		const { buildContextString } = await import('./shared')
-
-		const context = buildContextString([
-			{
-				type: 'workspace_script',
-				path: 'f/scripts/report',
-				title: 'f/scripts/report',
-				summary: 'Report script'
-			},
-			{
-				type: 'workspace_flow',
-				path: 'f/flows/reporting',
-				title: 'f/flows/reporting',
-				summary: 'Reporting flow'
-			},
-			{
-				type: 'workspace_app',
-				path: 'f/apps/dashboard',
-				title: 'f/apps/dashboard',
-				summary: 'Dashboard raw app'
-			}
-		])
-
-		expect(context).toContain('SELECTED WORKSPACE ITEMS:')
-		expect(context).toContain('- type: script, path: f/scripts/report')
-		expect(context).toContain('- type: flow, path: f/flows/reporting')
-		expect(context).toContain('- type: raw_app, path: f/apps/dashboard')
-		expect(context).not.toContain('Report script')
-		expect(context).not.toContain('Reporting flow')
-		expect(context).not.toContain('Dashboard raw app')
-		expect(context).not.toContain('Code:')
-		expect(context).not.toContain('Value:')
 	})
 })
 
@@ -363,6 +299,94 @@ describe('processToolCall', () => {
 		expect(add).toHaveBeenCalledWith('f/analytics')
 	})
 
+	it('asks once for a target the user has not allowed, and in every posture when told to', async () => {
+		const { createToolDef, processToolCall } = await import('./shared')
+		const fetchPage = vi.fn(async () => 'page')
+		const remember = vi.fn(async () => 'remembered')
+		const tools = [
+			{
+				def: createToolDef(z.object({ host: z.string() }), 'fetch_page', 'Fetch'),
+				outboundTarget: (args: { host: string }) => ({
+					key: `web:${args.host}`,
+					label: args.host,
+					mention: args.host
+				}),
+				fn: fetchPage
+			},
+			{
+				def: createToolDef(z.object({}), 'remember', 'Remember'),
+				requiresConfirmation: true,
+				confirmsInEveryPosture: true,
+				fn: remember
+			}
+		]
+		const allowed = new Set<string>()
+		let answer = true
+		const requestConfirmation = vi.fn(async () => answer)
+		const setToolStatus = vi.fn((_id: string, status: Partial<ToolDisplayMessage>) => {
+			if (status.allowedTarget) allowed.add(status.allowedTarget)
+			for (const key of status.allowedTargets ?? []) allowed.add(key)
+		})
+		const toolCall = (name: string, args: object) => ({
+			id: `${name}:${JSON.stringify(args)}`,
+			type: 'function' as const,
+			function: { name, arguments: JSON.stringify(args) }
+		})
+		const call = (
+			name: string,
+			args: object,
+			autoAccept = false,
+			turnCalls = [toolCall(name, args)]
+		) =>
+			processToolCall({
+				tools,
+				toolCall: toolCall(name, args),
+				turnCalls,
+				helpers: {},
+				workspace: 'test-workspace',
+				toolCallbacks: {
+					setToolStatus,
+					removeToolStatus: vi.fn(),
+					requestConfirmation,
+					shouldAutoAcceptToolConfirmations: () => autoAccept,
+					outboundTargetAllowed: (t) => allowed.has(t.key) || t.mention === 'named.example'
+				}
+			}).then((m) => m.content)
+
+		expect(await call('fetch_page', { host: 'named.example' })).toBe('page')
+		expect(requestConfirmation).not.toHaveBeenCalled()
+
+		answer = false
+		await call('fetch_page', { host: 'other.example' })
+		expect(fetchPage).toHaveBeenCalledTimes(1)
+		answer = true
+		expect(await call('fetch_page', { host: 'other.example' })).toBe('page')
+		expect(await call('fetch_page', { host: 'other.example' })).toBe('page')
+		expect(requestConfirmation).toHaveBeenCalledTimes(2)
+
+		// One card covers every outside party the turn's later calls reach.
+		const turn = ['a.example', 'b.example', 'a.example', 'c.example'].map((host) =>
+			toolCall('fetch_page', { host })
+		)
+		for (const c of turn) {
+			await call('fetch_page', JSON.parse(c.function.arguments), false, turn)
+		}
+		expect(requestConfirmation).toHaveBeenCalledTimes(3)
+		expect(setToolStatus).toHaveBeenCalledWith(
+			turn[0].id,
+			expect.objectContaining({
+				content: 'Allow reaching a.example, b.example and c.example in this chat',
+				askedTargets: ['web:a.example', 'web:b.example', 'web:c.example']
+			})
+		)
+
+		// Auto-accept answers an ordinary card, never one the tool keeps for the user.
+		expect(await call('remember', {}, true)).toBe('remembered')
+		expect(requestConfirmation).toHaveBeenLastCalledWith('remember:{}', 'remember', {
+			everyPosture: true
+		})
+	})
+
 	it('returns pre-confirmation validation errors without asking for confirmation', async () => {
 		const { createToolDef, processToolCall } = await import('./shared')
 		const error = 'the script needs to be deployed before doing this action'
@@ -505,7 +529,9 @@ describe('processToolCall', () => {
 			}
 		})
 
-		expect(requestConfirmation).toHaveBeenCalledWith('call_2', 'create_schedule')
+		expect(requestConfirmation).toHaveBeenCalledWith('call_2', 'create_schedule', {
+			everyPosture: false
+		})
 		expect(fn).toHaveBeenCalled()
 		expect(setToolStatus).toHaveBeenCalledWith(
 			'call_2',
@@ -567,531 +593,6 @@ describe('processToolCall', () => {
 		expect(result.content).toBe('ok')
 	})
 
-	it('blocks workspace mutation tools for undeployed scripts and flows', async () => {
-		const { processToolCall } = await import('./shared')
-		const { createWorkspaceMutationTools } = await import('./workspaceTools')
-		const setToolStatus = vi.fn()
-		const requestConfirmation = vi.fn()
-		const workspaceMutationTools = createWorkspaceMutationTools()
-
-		const scriptResult = await processToolCall({
-			tools: workspaceMutationTools,
-			toolCall: {
-				id: 'call_3',
-				type: 'function',
-				function: { name: 'create_schedule', arguments: '{}' }
-			},
-			helpers: {
-				getWorkspaceMutationTarget: () => ({ kind: 'script', path: '', deployed: false })
-			},
-			workspace: 'test-workspace',
-			toolCallbacks: {
-				setToolStatus,
-				removeToolStatus: vi.fn(),
-				requestConfirmation
-			}
-		})
-
-		expect(scriptResult.content).toBe('the script needs to be deployed before doing this action')
-
-		const flowResult = await processToolCall({
-			tools: workspaceMutationTools,
-			toolCall: {
-				id: 'call_4',
-				type: 'function',
-				function: { name: 'create_trigger', arguments: '{}' }
-			},
-			helpers: {
-				getWorkspaceMutationTarget: () => ({ kind: 'flow', path: 'f/flow', deployed: false })
-			},
-			workspace: 'test-workspace',
-			toolCallbacks: {
-				setToolStatus,
-				removeToolStatus: vi.fn(),
-				requestConfirmation
-			}
-		})
-
-		expect(flowResult.content).toBe('the flow needs to be deployed before doing this action')
-		expect(requestConfirmation).not.toHaveBeenCalled()
-	})
-
-	// create_schedule duplicates the global `advanced` merge and guard, so it needs its
-	// own coverage: the fold must reach the request body and a mis-shape must stop the
-	// write rather than create a schedule with an inert policy.
-	it('folds advanced schedule options into create_schedule and refuses a mis-shaped one', async () => {
-		const gen = (await import('$lib/gen')) as any
-		const { processToolCall } = await import('./shared')
-		const { createWorkspaceMutationTools } = await import('./workspaceTools')
-		const workspaceMutationTools = createWorkspaceMutationTools()
-
-		gen.ScheduleService.previewSchedule.mockReset()
-		gen.ScheduleService.createSchedule.mockReset()
-		gen.ScheduleService.previewSchedule.mockResolvedValue({})
-		gen.ScheduleService.createSchedule.mockResolvedValue('schedule-created')
-
-		const target = {
-			getWorkspaceMutationTarget: () => ({
-				kind: 'script' as const,
-				path: 'f/scripts/current',
-				deployed: true
-			})
-		}
-		const callbacks = () => ({
-			setToolStatus: vi.fn(),
-			removeToolStatus: vi.fn(),
-			requestConfirmation: vi.fn().mockResolvedValue(true)
-		})
-
-		await processToolCall({
-			tools: workspaceMutationTools,
-			toolCall: {
-				id: 'call_adv',
-				type: 'function',
-				function: {
-					name: 'create_schedule',
-					arguments: JSON.stringify({
-						path: 'f/schedules/adv',
-						schedule: '0 0 12 * * *',
-						timezone: 'UTC',
-						args: null,
-						advanced: { tag: 'nightly', retry: { constant: { attempts: 2, seconds: 30 } } }
-					})
-				}
-			},
-			helpers: target,
-			workspace: 'test-workspace',
-			toolCallbacks: callbacks()
-		})
-
-		expect(gen.ScheduleService.createSchedule).toHaveBeenCalledWith({
-			workspace: 'test-workspace',
-			requestBody: expect.objectContaining({
-				tag: 'nightly',
-				retry: { constant: { attempts: 2, seconds: 30 } }
-			})
-		})
-
-		gen.ScheduleService.createSchedule.mockReset()
-		const badStatus = vi.fn()
-		await processToolCall({
-			tools: workspaceMutationTools,
-			toolCall: {
-				id: 'call_bad',
-				type: 'function',
-				function: {
-					name: 'create_schedule',
-					arguments: JSON.stringify({
-						path: 'f/schedules/bad',
-						schedule: '0 0 12 * * *',
-						timezone: 'UTC',
-						args: null,
-						advanced: { retry: { constant: { attempts: 2, seconds_typo: 30 } } }
-					})
-				}
-			},
-			helpers: target,
-			workspace: 'test-workspace',
-			toolCallbacks: { ...callbacks(), setToolStatus: badStatus }
-		})
-
-		expect(gen.ScheduleService.createSchedule).not.toHaveBeenCalled()
-		expect(JSON.stringify(badStatus.mock.calls)).toContain('get_schedule_schema')
-	})
-
-	it('injects runnable target fields into schedule and trigger requests', async () => {
-		const gen = (await import('$lib/gen')) as any
-		const { processToolCall } = await import('./shared')
-		const { createWorkspaceMutationTools } = await import('./workspaceTools')
-		const workspaceMutationTools = createWorkspaceMutationTools()
-
-		gen.ScheduleService.previewSchedule.mockReset()
-		gen.ScheduleService.createSchedule.mockReset()
-		gen.HttpTriggerService.createHttpTrigger.mockReset()
-		gen.ScheduleService.previewSchedule.mockResolvedValue({})
-		gen.ScheduleService.createSchedule.mockResolvedValue('schedule-created')
-		gen.HttpTriggerService.createHttpTrigger.mockResolvedValue('trigger-created')
-
-		const scheduleSetToolStatus = vi.fn()
-		const scheduleResult = await processToolCall({
-			tools: workspaceMutationTools,
-			toolCall: {
-				id: 'call_5',
-				type: 'function',
-				function: {
-					name: 'create_schedule',
-					arguments: JSON.stringify({
-						path: 'f/schedules/current',
-						schedule: '0 0 12 * * *',
-						timezone: 'UTC',
-						args: null
-					})
-				}
-			},
-			helpers: {
-				getWorkspaceMutationTarget: () => ({
-					kind: 'script',
-					path: 'f/scripts/current',
-					deployed: true
-				})
-			},
-			workspace: 'test-workspace',
-			toolCallbacks: {
-				setToolStatus: scheduleSetToolStatus,
-				removeToolStatus: vi.fn(),
-				requestConfirmation: vi.fn().mockResolvedValue(true)
-			}
-		})
-
-		expect(gen.ScheduleService.createSchedule).toHaveBeenCalledWith({
-			workspace: 'test-workspace',
-			requestBody: expect.objectContaining({
-				script_path: 'f/scripts/current',
-				is_flow: false
-			})
-		})
-		expect(scheduleSetToolStatus).toHaveBeenCalledWith(
-			'call_5',
-			expect.objectContaining({
-				result: expect.objectContaining({
-					success: true,
-					path: 'f/schedules/current',
-					target_path: 'f/scripts/current',
-					target_kind: 'script',
-					backend_result: 'schedule-created'
-				}),
-				actions: [
-					expect.objectContaining({
-						id: 'open-created-schedule:f/schedules/current',
-						type: 'open_created_resource',
-						label: 'Open schedule',
-						resource: 'schedule',
-						path: 'f/schedules/current',
-						targetKind: 'script'
-					})
-				]
-			})
-		)
-		expect(JSON.parse(scheduleResult.content as string)).toEqual(
-			expect.objectContaining({
-				success: true,
-				path: 'f/schedules/current',
-				target_path: 'f/scripts/current',
-				target_kind: 'script',
-				backend_result: 'schedule-created'
-			})
-		)
-
-		const triggerSetToolStatus = vi.fn()
-		const triggerResult = await processToolCall({
-			tools: workspaceMutationTools,
-			toolCall: {
-				id: 'call_6',
-				type: 'function',
-				function: {
-					name: 'create_trigger',
-					arguments: JSON.stringify({
-						kind: 'http',
-						path: 'f/triggers/current',
-						config: {
-							route_path: 'api/current',
-							http_method: 'post',
-							authentication_method: 'none',
-							is_static_website: false
-						}
-					})
-				}
-			},
-			helpers: {
-				getWorkspaceMutationTarget: () => ({
-					kind: 'flow',
-					path: 'f/flows/current',
-					deployed: true
-				})
-			},
-			workspace: 'test-workspace',
-			toolCallbacks: {
-				setToolStatus: triggerSetToolStatus,
-				removeToolStatus: vi.fn(),
-				requestConfirmation: vi.fn().mockResolvedValue(true)
-			}
-		})
-
-		expect(gen.HttpTriggerService.createHttpTrigger).toHaveBeenCalledWith({
-			workspace: 'test-workspace',
-			requestBody: expect.objectContaining({
-				script_path: 'f/flows/current',
-				is_flow: true
-			})
-		})
-		expect(triggerSetToolStatus).toHaveBeenCalledWith(
-			'call_6',
-			expect.objectContaining({
-				result: expect.objectContaining({
-					success: true,
-					kind: 'http',
-					path: 'f/triggers/current',
-					target_path: 'f/flows/current',
-					target_kind: 'flow',
-					backend_result: 'trigger-created'
-				}),
-				actions: [
-					expect.objectContaining({
-						id: 'open-created-trigger:http:f/triggers/current',
-						type: 'open_created_resource',
-						label: 'Open HTTP trigger',
-						resource: 'trigger',
-						triggerKind: 'http',
-						path: 'f/triggers/current',
-						targetKind: 'flow'
-					})
-				]
-			})
-		)
-		expect(JSON.parse(triggerResult.content as string)).toEqual(
-			expect.objectContaining({
-				success: true,
-				kind: 'http',
-				path: 'f/triggers/current',
-				target_path: 'f/flows/current',
-				target_kind: 'flow',
-				backend_result: 'trigger-created'
-			})
-		)
-	})
-
-	it('email trigger: guides the user to set up email triggering when unconfigured', async () => {
-		const gen = (await import('$lib/gen')) as any
-		const { processToolCall } = await import('./shared')
-		const { createWorkspaceMutationTools } = await import('./workspaceTools')
-		const tools = createWorkspaceMutationTools()
-
-		gen.SettingService.getGlobal.mockReset()
-		gen.SettingService.getGlobal.mockResolvedValue(null)
-		gen.EmailTriggerService.createEmailTrigger.mockReset()
-
-		const call = (id: string) =>
-			processToolCall({
-				tools,
-				toolCall: {
-					id,
-					type: 'function',
-					function: {
-						name: 'create_trigger',
-						arguments: JSON.stringify({
-							kind: 'email',
-							path: 'f/triggers/email_current',
-							config: { local_part: 'orders' }
-						})
-					}
-				},
-				helpers: {
-					getWorkspaceMutationTarget: () => ({
-						kind: 'flow',
-						path: 'f/flows/current',
-						deployed: true
-					})
-				},
-				workspace: 'test-workspace',
-				toolCallbacks: {
-					setToolStatus: vi.fn(),
-					removeToolStatus: vi.fn(),
-					requestConfirmation: vi.fn().mockResolvedValue(true)
-				}
-			})
-
-		userHolder.current = { is_super_admin: true }
-		const superadminResult = await call('call_email_super')
-		expect(gen.EmailTriggerService.createEmailTrigger).not.toHaveBeenCalled()
-		expect(superadminResult.content).toContain('not set up')
-		expect(superadminResult.content).toContain('As a superadmin')
-
-		userHolder.current = { is_super_admin: false }
-		const memberResult = await call('call_email_member')
-		expect(gen.EmailTriggerService.createEmailTrigger).not.toHaveBeenCalled()
-		expect(memberResult.content).toContain('Ask an instance superadmin')
-	})
-
-	it('email trigger: creates it and reports the address when email triggering is configured', async () => {
-		const gen = (await import('$lib/gen')) as any
-		const { processToolCall } = await import('./shared')
-		const { createWorkspaceMutationTools } = await import('./workspaceTools')
-		const tools = createWorkspaceMutationTools()
-
-		gen.SettingService.getGlobal.mockReset()
-		gen.SettingService.getGlobal.mockResolvedValue('mail.example.com')
-		gen.EmailTriggerService.createEmailTrigger.mockReset()
-		gen.EmailTriggerService.createEmailTrigger.mockResolvedValue('email-created')
-
-		const result = await processToolCall({
-			tools,
-			toolCall: {
-				id: 'call_email_ok',
-				type: 'function',
-				function: {
-					name: 'create_trigger',
-					arguments: JSON.stringify({
-						kind: 'email',
-						path: 'f/triggers/email_current',
-						config: { local_part: 'orders' }
-					})
-				}
-			},
-			helpers: {
-				getWorkspaceMutationTarget: () => ({
-					kind: 'flow',
-					path: 'f/flows/current',
-					deployed: true
-				})
-			},
-			workspace: 'test-workspace',
-			toolCallbacks: {
-				setToolStatus: vi.fn(),
-				removeToolStatus: vi.fn(),
-				requestConfirmation: vi.fn().mockResolvedValue(true)
-			}
-		})
-
-		expect(gen.EmailTriggerService.createEmailTrigger).toHaveBeenCalledWith({
-			workspace: 'test-workspace',
-			requestBody: expect.objectContaining({
-				local_part: 'orders',
-				// defaulted before the request is sent; the backend column is NOT NULL
-				workspaced_local_part: false,
-				script_path: 'f/flows/current',
-				is_flow: true
-			})
-		})
-		expect(JSON.parse(result.content as string)).toEqual(
-			expect.objectContaining({
-				success: true,
-				kind: 'email',
-				email_address: 'orders@mail.example.com',
-				backend_result: 'email-created'
-			})
-		)
-	})
-
-	it('surfaces workspace mutation tool execution errors to the user', async () => {
-		const gen = (await import('$lib/gen')) as any
-		const { processToolCall } = await import('./shared')
-		const { createWorkspaceMutationTools } = await import('./workspaceTools')
-		const workspaceMutationTools = createWorkspaceMutationTools()
-
-		gen.ScheduleService.previewSchedule.mockReset()
-		gen.ScheduleService.createSchedule.mockReset()
-		gen.HttpTriggerService.createHttpTrigger.mockReset()
-		gen.ScheduleService.previewSchedule.mockRejectedValue(new Error('backend rejected schedule'))
-
-		const scheduleSetToolStatus = vi.fn()
-		const scheduleError = 'Invalid schedule or timezone: backend rejected schedule'
-		const scheduleResult = await processToolCall({
-			tools: workspaceMutationTools,
-			toolCall: {
-				id: 'call_7',
-				type: 'function',
-				function: {
-					name: 'create_schedule',
-					arguments: JSON.stringify({
-						path: 'f/schedules/current',
-						schedule: '0 0 12 * * *',
-						timezone: 'UTC',
-						args: null
-					})
-				}
-			},
-			helpers: {
-				getWorkspaceMutationTarget: () => ({
-					kind: 'script',
-					path: 'f/scripts/current',
-					deployed: true
-				})
-			},
-			workspace: 'test-workspace',
-			toolCallbacks: {
-				setToolStatus: scheduleSetToolStatus,
-				removeToolStatus: vi.fn(),
-				requestConfirmation: vi.fn().mockResolvedValue(true)
-			}
-		})
-
-		expect(scheduleSetToolStatus).toHaveBeenCalledWith(
-			'call_7',
-			expect.objectContaining({
-				content: scheduleError,
-				error: scheduleError,
-				isLoading: false
-			})
-		)
-		expect(scheduleResult.content).toBe(`Error while calling tool: ${scheduleError}`)
-		expect(scheduleSetToolStatus).not.toHaveBeenCalledWith(
-			'call_7',
-			expect.objectContaining({
-				error: 'An error occurred while calling the tool'
-			})
-		)
-
-		gen.ScheduleService.previewSchedule.mockResolvedValue({})
-		gen.HttpTriggerService.createHttpTrigger.mockRejectedValue(
-			new Error('backend rejected trigger')
-		)
-
-		const triggerSetToolStatus = vi.fn()
-		const triggerError =
-			'Failed to create HTTP trigger "f/triggers/current": backend rejected trigger'
-		const triggerResult = await processToolCall({
-			tools: workspaceMutationTools,
-			toolCall: {
-				id: 'call_8',
-				type: 'function',
-				function: {
-					name: 'create_trigger',
-					arguments: JSON.stringify({
-						kind: 'http',
-						path: 'f/triggers/current',
-						config: {
-							route_path: 'api/current',
-							http_method: 'post',
-							authentication_method: 'none',
-							is_static_website: false
-						}
-					})
-				}
-			},
-			helpers: {
-				getWorkspaceMutationTarget: () => ({
-					kind: 'flow',
-					path: 'f/flows/current',
-					deployed: true
-				})
-			},
-			workspace: 'test-workspace',
-			toolCallbacks: {
-				setToolStatus: triggerSetToolStatus,
-				removeToolStatus: vi.fn(),
-				requestConfirmation: vi.fn().mockResolvedValue(true)
-			}
-		})
-
-		expect(triggerSetToolStatus).toHaveBeenCalledWith(
-			'call_8',
-			expect.objectContaining({
-				content: triggerError,
-				error: triggerError,
-				isLoading: false
-			})
-		)
-		expect(triggerResult.content).toBe(`Error while calling tool: ${triggerError}`)
-		expect(triggerSetToolStatus).not.toHaveBeenCalledWith(
-			'call_8',
-			expect.objectContaining({
-				error: 'An error occurred while calling the tool'
-			})
-		)
-	})
-
-	// The counter is silently dropped by the backend when the key is malformed, so nothing
-	// here fails loudly if a path stops logging or logs the wrong status.
 	it('logs one feature-usage outcome per tool call, keyed <tool>:<status>', async () => {
 		const { createToolDef, processToolCall } = await import('./shared')
 		const { logFeatureUsage } = await import('$lib/utils/featureUsage')
@@ -1512,6 +1013,21 @@ describe('pendingUserAction', () => {
 		).toBe('confirmation')
 	})
 
+	// The composer's text reaches the model, so it must never be taken as the answer to a
+	// secret card: a 'question' here would let the user type the secret into the chat.
+	it('reports an open secret card as a confirmation, never a question', async () => {
+		const { pendingUserAction } = await import('./shared')
+		const secretRequest = { workspace: 'w', path: 'u/a/key', label: 'API key' }
+		expect(pendingUserAction([toolMessage({ secretRequest })])).toBe('confirmation')
+		expect(
+			pendingUserAction([
+				toolMessage({
+					secretRequest: { ...secretRequest, saved: { path: 'u/a/key', replaced: false } }
+				})
+			])
+		).toBe(undefined)
+	})
+
 	it('is undefined for a tool the AI is running on its own', async () => {
 		const { pendingUserAction } = await import('./shared')
 		expect(pendingUserAction([toolMessage()])).toBe(undefined)
@@ -1895,7 +1411,12 @@ describe('appendPendingToolImages', () => {
 	// same screenshots again would duplicate them in history.
 	it('appends one user message to both arrays and drains the buffer once', async () => {
 		const { appendPendingToolImages } = await import('./shared')
-		let pending = [{ dataUrl: 'data:image/png;base64,SHOT', mediaType: 'image/png' as const }]
+		let pending = [
+			{
+				image: { dataUrl: 'data:image/png;base64,SHOT', mediaType: 'image/png' as const },
+				caption: 'Screenshot(s) of the app preview:'
+			}
+		]
 		const toolCallbacks = {
 			setToolStatus: vi.fn(),
 			takePendingToolImages: () => {
@@ -2073,6 +1594,45 @@ describe('createSearchHubScriptsTool', () => {
 		})
 		expect(ScriptService.getTopHubScripts).not.toHaveBeenCalled()
 		expect(JSON.parse(raw).results.map((r: any) => r.integration)).toEqual(['salesforce'])
+	})
+
+	// The search runs in the browser, so it applies the role's Hub setting itself, as the
+	// server does at save: a role allowed Slack at read gets only its read-only scripts.
+	it('offers only the Hub scripts the role allows', async () => {
+		const { ScriptService } = await import('$lib/gen')
+		const queryHubScripts = vi.fn(async () => [
+			{ ...hit(1, 'Slack', 'List channels'), read_only: true },
+			hit(2, 'slack', 'Send a message'),
+			{ ...hit(3, 'discord', 'List channels'), read_only: true }
+		])
+		Object.assign(ScriptService, { queryHubScripts })
+		const { createSearchHubScriptsTool } = await import('./shared')
+		const run = () =>
+			createSearchHubScriptsTool().fn({
+				args: { query: 'list channels' },
+				toolId: 't1',
+				toolCallbacks: { setToolStatus: vi.fn() }
+			} as any)
+
+		hubPicksState.current = {
+			hub: true,
+			allowed: '{"slack":"read"}',
+			allows: (app, readOnly) => app.toLowerCase() === 'slack' && readOnly === true
+		}
+		try {
+			const raw = await run()
+			expect(queryHubScripts).toHaveBeenCalledWith(
+				expect.objectContaining({ allowed: '{"slack":"read"}' })
+			)
+			expect(JSON.parse(raw).results.map((r: any) => r.path)).toEqual(['hub/1/Slack/list_channels'])
+
+			hubPicksState.current = { hub: false, allowed: '{}', allows: () => false }
+			queryHubScripts.mockClear()
+			expect(await run()).toContain('allowed no Hub integrations')
+			expect(queryHubScripts).not.toHaveBeenCalled()
+		} finally {
+			hubPicksState.current = { hub: true, allowed: undefined, allows: () => true }
+		}
 	})
 
 	// A search below the similarity floor otherwise dead-ends; the slug is what
