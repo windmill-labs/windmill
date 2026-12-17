@@ -357,9 +357,9 @@ impl RawWebhookArgs {
 }
 
 /// A token that may run only named runnables is the credential a webhook caller holds, and a
-/// preprocessor may be what authenticates that caller (a signature check, for instance), so
-/// such a token cannot skip one. On a runnable without a preprocessor, skipping only leaves its
-/// `wm_event` argument to the caller instead of the server.
+/// preprocessor or a check on `wm_event` may be what authenticates that caller (a signature
+/// check, for instance), so such a token cannot skip either: skipping leaves `wm_event` to the
+/// caller instead of the server.
 ///
 /// Reads the runnable without the caller's permissions, so it first refuses a token whose run
 /// scopes do not name that runnable: some routes build their args before their own scope check.
@@ -378,10 +378,10 @@ pub async fn refuse_preprocessor_skip(
     };
     check_scopes(authed, || scope)?;
     let format = get_runnable_format(runnable_id.clone(), w_id, db, &TriggerKind::Webhook).await?;
-    if format.has_preprocessor {
+    if format.has_preprocessor || format.takes_wm_event {
         return Err(Error::BadRequest(
             "a token scoped to specific runnables cannot set `skip_preprocessor` on a runnable \
-             with a preprocessor"
+             with a preprocessor or a `wm_event` argument"
                 .to_string(),
         ));
     }
