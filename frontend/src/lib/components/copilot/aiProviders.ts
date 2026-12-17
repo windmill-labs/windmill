@@ -123,7 +123,7 @@ export const DECISION_AI_PROVIDERS: Record<
 	},
 	googleai: {
 		label: 'Google AI',
-		defaultModels: ['gemini-decision-1']
+		defaultModels: ['gemini-decision-2', 'gemini-decision-1']
 	},
 	typesafe: {
 		label: 'TypeSafe',

@@ -27,6 +27,7 @@ csharp = ["dep:windmill-parser-csharp"]
 ruby = ["dep:windmill-parser-ruby"]
 rlang = ["dep:windmill-parser-r"]
 prometheus = ["dep:prometheus"]
+nativets = ["dep:deno_ast", "dep:url"]
 
 [dependencies]
 windmill-parser.workspace = true
@@ -45,6 +46,9 @@ windmill-parser-csharp = { workspace = true, optional = true }
 windmill-parser-ruby = { workspace = true, optional = true }
 windmill-parser-r = { workspace = true, optional = true }
 yaml-rust.workspace = true
+serde_yml.workspace = true
+deno_ast = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true

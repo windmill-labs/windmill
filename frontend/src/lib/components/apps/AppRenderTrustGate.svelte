@@ -171,7 +171,6 @@
 					access.
 					{#if prompt.deployed_by_viewer}
 						You'll be asked again after its next deploy.
-						{@render sandboxHint()}
 					{:else if !draftOf}
 						You won't be asked again about what {prompt.deployed_by} deploys here.
 					{/if}

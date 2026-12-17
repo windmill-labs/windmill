@@ -4,7 +4,16 @@
 	import Popover from '$lib/components/Popover.svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import { classNames, type Item, type StateStore } from '$lib/utils'
-	import { EllipsisVertical, Pin, X, Play, Loader2, TriangleAlert, Maximize2 } from 'lucide-svelte'
+	import {
+		ArrowRight,
+		EllipsisVertical,
+		Pin,
+		X,
+		Play,
+		Loader2,
+		TriangleAlert,
+		Maximize2
+	} from 'lucide-svelte'
 	import type { StepSettingView } from '../flowStepSettings'
 	import { createEventDispatcher, getContext, untrack } from 'svelte'
 	import { fade } from 'svelte/transition'
@@ -13,7 +22,7 @@
 	import IdEditorInput from '$lib/components/IdEditorInput.svelte'
 	import { dfs } from '../dfs'
 	import { dfs as dfsPreviousResults } from '../previousResults'
-	import { Drawer } from '$lib/components/common'
+	import { Drawer, Section } from '$lib/components/common'
 	import DrawerContent from '$lib/components/common/drawer/DrawerContent.svelte'
 	import { getDependeeAndDependentComponents } from '../flowExplorer'
 	import { replaceId } from '../flowStore.svelte'
@@ -218,12 +227,11 @@
 		flowStore?.val?.value.failure_module
 	)}
 	<Drawer bind:open={editId}>
-		<DrawerContent title="Edit step id {id}" on:close={() => (editId = false)}>
-			<div>
+		<DrawerContent title="Rename step {id}" on:close={() => (editId = false)}>
+			<div class="flex flex-col gap-8">
 				<IdEditorInput
-					buttonText="Edit Id "
-					btnClasses="!ml-1"
-					label=""
+					buttonText="Rename"
+					label="New step ID"
 					initialId={id}
 					acceptUnderScores
 					reservedIds={dfs(flowStore?.val?.value.modules ?? [], (x) => x.id)}
@@ -236,33 +244,33 @@
 						editId = false
 					}}
 				/>
-				<div class="mt-8">
-					<h3>Step Inputs Replacements</h3>
-					<div class="text-2xs text-primary pt-0.5">
-						Replace all occurrences of `results.<span class="font-bold">{id}</span>` with{' '}
-						results.<span class="font-bold">{newId}</span> in the step inputs of all steps that depend
-						on it.
-					</div>
-					<div class="pt-8 flex flex-col gap-y-4">
-						{#if Object.keys(getDeps?.dependents ?? {})?.length > 0}
-							{#each Object.entries(getDeps?.dependents ?? {}) as dependents}
-								<div>
-									<h4>{dependents[0]}</h4>
-									<div>
-										{#each dependents?.[1] as d}
-											<div>
-												<span class="font-mono text-sm">{d}</span> &rightarrow;
-												<span class="font-mono text-sm">{replaceId(d, id, newId)}</span>
-											</div>
-										{/each}
+				<Section
+					label="Expressions to rewrite"
+					description="Every expression that reads this step's result is updated to the new ID: step inputs, skip and stop conditions, and loop and branch settings."
+				>
+					{#if Object.keys(getDeps?.dependents ?? {}).length > 0}
+						<div class="flex flex-col gap-4">
+							{#each Object.entries(getDeps?.dependents ?? {}) as [stepId, exprs] (stepId)}
+								<div class="flex flex-col gap-1">
+									<div class="text-xs font-semibold text-emphasis">
+										Step <span class="font-mono">{stepId}</span>
 									</div>
+									{#each exprs as expr}
+										<div
+											class="flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-md bg-surface-secondary px-2 py-1.5 text-2xs font-mono"
+										>
+											<span class="text-secondary line-through break-all">{expr}</span>
+											<ArrowRight size={12} class="shrink-0 text-secondary" />
+											<span class="text-emphasis break-all">{replaceId(expr, id, newId)}</span>
+										</div>
+									{/each}
 								</div>
 							{/each}
-						{:else}
-							<div class="text-2xs text-primary"> No dependents </div>
-						{/if}
-					</div>
-				</div>
+						</div>
+					{:else}
+						<div class="text-2xs text-hint">No other step reads this step's result.</div>
+					{/if}
+				</Section>
 			</div>
 		</DrawerContent>
 	</Drawer>

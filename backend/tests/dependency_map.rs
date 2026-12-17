@@ -672,6 +672,53 @@ def main():
         Ok(())
     }
 
+    /// An app's relock runs as the identity the app runs as, not as its latest version's author.
+    #[sqlx::test(fixtures("base"))]
+    async fn relock_of_app_runs_as_its_run_as_identity(db: Pool<Postgres>) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO app (id, workspace_id, path, summary, policy, versions, extra_perms)
+             VALUES (7000021, 'test-workspace', 'u/test-user-2/app', '',
+                '{\"on_behalf_of\": \"u/test-user-2\", \"on_behalf_of_email\": \"test2@windmill.dev\"}',
+                '{7000022}', '{}')",
+        )
+        .execute(&db)
+        .await?;
+        sqlx::query(
+            "INSERT INTO app_version (id, app_id, value, created_by)
+             VALUES (7000022, 7000021, '{}', 'test-user')",
+        )
+        .execute(&db)
+        .await?;
+        windmill_dep_map::trigger_dependents::trigger_dependents_to_recompute_dependencies(
+            "test-workspace",
+            vec![
+                windmill_dep_map::scoped_dependency_map::DependencyDependent {
+                    importer_path: "u/test-user-2/app".to_string(),
+                    importer_kind: "app".to_string(),
+                    importer_node_ids: None,
+                },
+            ],
+            None,
+            None,
+            "test@windmill.dev",
+            "test-user",
+            "u/test-user",
+            &db,
+            vec![],
+            false,
+        )
+        .await?;
+
+        let permissioned_as: String = sqlx::query_scalar(
+            "SELECT permissioned_as FROM v2_job
+             WHERE kind = 'appdependencies' AND runnable_path = 'u/test-user-2/app'",
+        )
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(permissioned_as, "u/test-user-2");
+        Ok(())
+    }
+
     /// A codebase script's bundle carries its imports and only the CLI can rebuild it, so a
     /// lib's lock change must not relock it: the relocked version would have no bundle.
     #[sqlx::test(fixtures("base"))]

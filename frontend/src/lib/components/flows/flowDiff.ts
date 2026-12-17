@@ -1,4 +1,4 @@
-import type { FlowModule, FlowValue } from '$lib/gen'
+import type { FlowModule, FlowValue, OpenFlow } from '$lib/gen'
 import { deepEqual } from 'fast-equals'
 import {
 	collectAllFlowModuleIds,
@@ -638,4 +638,20 @@ export function hasInputSchemaChanged(
 	}
 
 	return !deepEqual(beforeFlow.schema, afterFlow.schema)
+}
+
+export function computeFlowGraphDiff(before: OpenFlow, after: OpenFlow) {
+	const { beforeActions, afterActions } = computeFlowModuleDiff(before.value, after.value)
+	const hasChanges =
+		Object.keys(beforeActions).length > 0 ||
+		Object.keys(afterActions).length > 0 ||
+		(!!before.schema && !!after.schema && hasInputSchemaChanged(before, after)) ||
+		!deepEqual(
+			before.value.modules.map((module) => module.id),
+			after.value.modules.map((module) => module.id)
+		) ||
+		!deepEqual(before.value.groups ?? [], after.value.groups ?? []) ||
+		(before.value.skip_expr !== undefined) !== (after.value.skip_expr !== undefined) ||
+		(before.value.cache_ttl !== undefined) !== (after.value.cache_ttl !== undefined)
+	return { beforeActions, hasChanges }
 }

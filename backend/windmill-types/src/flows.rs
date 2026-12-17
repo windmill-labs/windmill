@@ -318,11 +318,30 @@ pub fn max_flow_value_depth() -> usize {
     })
 }
 
-/// The deepest nesting of objects and arrays in `json`, which must be valid JSON.
-fn json_nesting_depth(json: &str) -> usize {
-    let (mut depth, mut deepest) = (0usize, 0usize);
+/// The most bytes walking a flow value may decode, counting each byte once per object or
+/// array it sits in: an upper bound on what parsing it again at each level copies and holds.
+/// Flows in the repository examples and fixtures weigh at most 6.5 times their length, so this
+/// takes a flow up to the 200 MB request limit at 5 times its length.
+pub const MAX_FLOW_VALUE_WEIGHTED_BYTES: u64 = 1 << 30;
+
+/// [`MAX_FLOW_VALUE_WEIGHTED_BYTES`], raised or lowered by `FLOW_MAX_VALUE_WEIGHTED_BYTES`.
+pub fn max_flow_value_weighted_bytes() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("FLOW_MAX_VALUE_WEIGHTED_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(MAX_FLOW_VALUE_WEIGHTED_BYTES)
+    })
+}
+
+/// The deepest nesting of objects and arrays in `json`, which must be valid JSON, and its
+/// length with each byte counted once per object or array it sits in.
+fn json_nesting(json: &str) -> (usize, u64) {
+    let (mut depth, mut deepest, mut weighted) = (0usize, 0usize, 0u64);
     let (mut in_string, mut escaped) = (false, false);
     for b in json.bytes() {
+        weighted += depth as u64;
         if in_string {
             if escaped {
                 escaped = false;
@@ -343,7 +362,7 @@ fn json_nesting_depth(json: &str) -> usize {
             _ => {}
         }
     }
-    deepest
+    (deepest, weighted)
 }
 
 // Every flow value read from a caller, the database or a job goes through this, before anything
@@ -351,13 +370,29 @@ fn json_nesting_depth(json: &str) -> usize {
 impl<'de> Deserialize<'de> for FlowValue {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = Box::<RawValue>::deserialize(deserializer)?;
-        let depth = json_nesting_depth(raw.get());
+        let (depth, weighted) = json_nesting(raw.get());
         let limit = max_flow_value_depth();
         if depth > limit {
+            tracing::warn!(
+                "refused a flow value nesting {depth} levels, over FLOW_MAX_VALUE_DEPTH ({limit})"
+            );
             return Err(serde::de::Error::custom(format!(
                 "the flow value nests {depth} levels of objects and arrays, over the limit of \
-                 {limit} (each step inside a loop, branch or AI agent tool adds 3 to 5 levels; \
-                 raise the limit with the FLOW_MAX_VALUE_DEPTH environment variable)"
+                 {limit} (each step inside a loop, branch or AI agent tool adds 3 to 5 levels)"
+            )));
+        }
+        let limit = max_flow_value_weighted_bytes();
+        if weighted > limit {
+            tracing::warn!(
+                "refused a flow value of {} bytes weighing {weighted} bytes, over \
+                 FLOW_MAX_VALUE_WEIGHTED_BYTES ({limit})",
+                raw.get().len()
+            );
+            return Err(serde::de::Error::custom(format!(
+                "the flow value is too large to read: its {} bytes, counted once for each \
+                 object or array they are in, come to {weighted}, over the limit of {limit}. \
+                 Move large inline content into scripts, or flatten nested steps",
+                raw.get().len()
             )));
         }
         FlowValue::deserialize(&mut serde_json::Deserializer::from_str(raw.get()))
@@ -1609,7 +1644,8 @@ mod tests {
         );
 
         let err = serde_json::from_str::<FlowValue>(&loops_in_branches(4000)).unwrap_err();
-        assert!(err.to_string().contains("FLOW_MAX_VALUE_DEPTH"), "{err}");
+        assert!(err.to_string().contains("over the limit of 128"), "{err}");
+        assert_eq!(json_nesting(r#"{"a":[1,"]"],"b":2}"#), (2, 24));
         let body = json!({ "path": "f/a/b", "summary": "", "value": { "modules": [] } })
             .to_string()
             .replace(r#"{"modules":[]}"#, &loops_in_branches(4000));

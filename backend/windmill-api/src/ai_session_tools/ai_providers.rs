@@ -60,11 +60,35 @@ struct Models {
 
 /// The kinds that serve decision models only, which an AI agent step cannot run on.
 const DECISION_ONLY_KINDS: &[&str] = &["typesafe", "cloudflare"];
-/// The kinds both step types run on, with the model and name of their Decisions API.
-const CHAT_KIND_DECISION_MODELS: &[(&str, &str, &str)] = &[
-    ("openai", "gpt-6-luna", "OpenAI's Decisions API"),
-    ("googleai", "gemini-decision-1", "Gemini's Decisions API"),
+/// The kinds both step types run on, with the models and name of their Decisions API.
+const CHAT_KIND_DECISION_MODELS: &[(&str, &[&str], &str)] = &[
+    ("openai", &["gpt-6-luna"], "OpenAI's Decisions API"),
+    (
+        "googleai",
+        &["gemini-decision-2", "gemini-decision-1"],
+        "Gemini's Decisions API",
+    ),
 ];
+
+/// For a decision step on a kind that serves chat models too, whether `model` is one its
+/// Decisions API is known to serve: `None` for a kind with no Decisions API.
+fn check_decision_model(kind: &str, model: &str) -> Option<Option<Issue>> {
+    let (_, models, api) = CHAT_KIND_DECISION_MODELS
+        .iter()
+        .find(|(k, _, _)| *k == kind)?;
+    Some((!models.contains(&model)).then(|| Issue {
+        message: format!(
+            "model \"{model}\" is not a model {api} is known to serve ({})",
+            models
+                .iter()
+                .map(|m| format!("\"{m}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        blocking: false,
+        settled: false,
+    }))
+}
 const DECISION_PROVIDER_KINDS: &[&str] = &["typesafe", "cloudflare", "openai", "googleai"];
 const MAX_PROMPTED_MODELS: usize = 25;
 const PROVIDER_SHAPE: &str = r#"{ "type": "static", "value": { "kind": "<provider kind>", "resource": "$res:<resource path>" or "$ai_settings", "model": "<model id>" } }"#;
@@ -365,17 +389,10 @@ fn check_provider(value: Option<&Value>, catalog: &Catalog, step_type: &str) -> 
     }
     // An OpenAI or Google AI resource lists its chat models, which says nothing about its
     // decision model.
-    let decision_model = CHAT_KIND_DECISION_MODELS
-        .iter()
-        .find(|(k, _, _)| *k == kind);
-    if let (true, Some((_, decision_model, api))) = (step_type == "aidecision", decision_model) {
-        return (model != *decision_model).then(|| Issue {
-            message: format!(
-                "model \"{model}\" is not the model {api} is known to serve, \"{decision_model}\""
-            ),
-            blocking: false,
-            settled: false,
-        });
+    if step_type == "aidecision" {
+        if let Some(issue) = check_decision_model(kind, model) {
+            return issue;
+        }
     }
     if found.models_are_live && !found.models.ids.iter().any(|id| id == model) {
         return Some(Issue {
@@ -420,21 +437,8 @@ fn check_workspace_model(
             "model \"{model}\" of kind \"{kind}\" is not enabled in the AI settings"
         ));
     }
-    if let (true, Some((_, decision_model, api))) = (
-        step_type == "aidecision",
-        CHAT_KIND_DECISION_MODELS
-            .iter()
-            .find(|(k, _, _)| *k == kind),
-    ) {
-        if model != *decision_model {
-            return Some(Issue {
-                message: format!(
-                    "model \"{model}\" is not the model {api} is known to serve, \"{decision_model}\""
-                ),
-                blocking: false,
-                settled: false,
-            });
-        }
+    if step_type == "aidecision" {
+        return check_decision_model(kind, model).flatten();
     }
     None
 }
@@ -643,6 +647,33 @@ mod tests {
         )
         .unwrap_err()
         .contains("turned off for flows and agents"));
+    }
+
+    /// A Google AI resource's listing holds its chat models, so a decision is checked against
+    /// every Decisions API model instead.
+    #[test]
+    fn a_decision_on_a_chat_kind_takes_any_of_its_decision_models() {
+        let decision = |model: &str| {
+            json!([{ "id": "d", "value": { "type": "aidecision", "input_transforms": { "provider": {
+                "type": "static",
+                "value": { "kind": "googleai", "resource": "$res:u/x/gem", "model": model }
+            } } } }])
+        };
+        let catalog: Catalog = serde_json::from_value(json!({
+            "resourcesAreComplete": true,
+            "options": [{
+                "kind": "googleai", "resourceRef": "$res:u/x/gem", "modelsAreLive": true,
+                "customEndpoint": false, "models": { "ids": ["gemini-3"], "complete": true }
+            }]
+        }))
+        .unwrap();
+        let mut warnings = vec![];
+        for model in ["gemini-decision-2", "gemini-decision-1"] {
+            assert!(validate(&decision(model), Some(&catalog), &mut warnings).is_ok());
+        }
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(validate(&decision("gemini-3"), Some(&catalog), &mut warnings).is_ok());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
     #[test]

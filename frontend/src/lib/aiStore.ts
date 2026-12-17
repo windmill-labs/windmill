@@ -438,19 +438,7 @@ export function setUserCustomPrompts(prompts: Record<string, string>): boolean {
 	return true
 }
 
-/** The editor modes' custom instructions, each slice labelled with who set it: a workspace
- * admin's are not the user's words, and the model must not take them as such. */
-export function getCombinedCustomPrompt(mode: string): string | undefined {
-	const { workspace, user } = getCustomPromptParts(mode)
-	const blocks = [
-		workspace &&
-			`WORKSPACE INSTRUCTIONS (configured by a workspace admin, shared by everyone in this workspace):\n${workspace}`,
-		user && `USER INSTRUCTIONS (this user's personal instructions):\n${user}`
-	].filter((b): b is string => !!b)
-	return blocks.length > 0 ? blocks.join('\n\n') : undefined
-}
-
-// Like getCombinedCustomPrompt but keeps the workspace and user slices separate so the
+// The workspace and user slices of the custom instructions, kept separate so the
 // Global system prompt can label them distinctly — only the user slice is editable by the
 // update_user_instructions tool.
 export function getCustomPromptParts(

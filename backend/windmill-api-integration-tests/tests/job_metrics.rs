@@ -25,6 +25,13 @@ async fn test_job_metrics_2xx(db: Pool<Postgres>) -> anyhow::Result<()> {
     let server = ApiServer::start(db.clone()).await?;
     let port = server.addr.port();
     let base = format!("http://localhost:{port}/api/w/test-workspace/job_metrics");
+    sqlx::query(
+        "INSERT INTO v2_job (id, workspace_id, created_by, permissioned_as, kind, tag)
+         VALUES ($1::uuid, 'test-workspace', 'test-user', 'u/test-user', 'script', 'deno')",
+    )
+    .bind(FAKE_UUID)
+    .execute(&db)
+    .await?;
 
     let resp = authed(client().post(format!("{base}/get/{FAKE_UUID}")))
         .json(&json!({}))

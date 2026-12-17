@@ -155,13 +155,17 @@ const alreadySynced: string[] = [];
 // branches, and the failure/preprocessor modules — for workspace-path validation. Unlike
 // `collectPathScriptPaths` this also includes `type: "flow"` sub-flow steps.
 function collectStepPaths(flowValue: any): string[] {
-  const paths: string[] = [];
+  return collectPathSteps(flowValue).map((v) => v.path);
+}
+
+function collectPathSteps(flowValue: any): { type: string; path: string; hash?: unknown }[] {
+  const steps: { type: string; path: string; hash?: unknown }[] = [];
   const walk = (modules: any[] | undefined) => {
     for (const m of modules ?? []) {
       const v = m?.value;
       if (!v) continue;
       if ((v.type === "script" || v.type === "flow") && typeof v.path === "string") {
-        paths.push(v.path);
+        steps.push(v);
       }
       walk(v.modules);
       walk(v.default);
@@ -173,7 +177,45 @@ function collectStepPaths(flowValue: any): string[] {
   walk(flowValue?.modules);
   if (flowValue?.failure_module) walk([flowValue.failure_module]);
   if (flowValue?.preprocessor_module) walk([flowValue.preprocessor_module]);
-  return paths;
+  return steps;
+}
+
+// A script hash covers the version history and the deployer, so the same script pushed to
+// another workspace gets another hash: a step pinned to one in a flow.yaml pulled elsewhere
+// names a version the target never had, and fails there with "script not found".
+async function warnAboutPinnedHashesMissingFromWorkspace(
+  workspace: string,
+  remotePath: string,
+  flowValue: any
+): Promise<void> {
+  const pinned = new Map<string, string>();
+  for (const step of collectPathSteps(flowValue)) {
+    if (
+      step.type === "script" &&
+      typeof step.hash === "string" &&
+      step.hash !== "" &&
+      !step.path.startsWith("hub/")
+    ) {
+      pinned.set(step.hash, step.path);
+    }
+  }
+  const missing: string[] = [];
+  for (const [hash, path] of pinned) {
+    try {
+      await wmill.getScriptByHash({ workspace, hash });
+    } catch (e: any) {
+      if (e?.status === 404) missing.push(`- ${path} (hash ${hash})`);
+    }
+  }
+  if (missing.length > 0) {
+    log.warn(
+      `Flow ${remotePath} has step(s) locked to a script version that does not exist in workspace ${workspace}:\n` +
+        `${missing.join("\n")}\n` +
+        `A script's hash depends on its version history and on who deployed it, so it usually differs between workspaces, ` +
+        `and these steps will fail with "script not found". ` +
+        `Remove the \`hash:\` line from these steps in flow.yaml so they run the latest version deployed at their path.`
+    );
+  }
 }
 
 /** The flow in the folder `localPath`, with its inline scripts read back in. */
@@ -254,6 +296,8 @@ export async function pushFlow(
       `This usually means flow.yaml was generated with paths from a checkout directory.`
     );
   }
+
+  await warnAboutPinnedHashesMissingFromWorkspace(workspace, remotePath, localFlow.value);
 
   const hasOnBehalfOf = (localFlow as any).has_on_behalf_of ?? !!localFlow.on_behalf_of_email;
   delete (localFlow as any).has_on_behalf_of;

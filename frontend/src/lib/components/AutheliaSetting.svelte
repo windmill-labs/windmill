@@ -65,9 +65,12 @@
 				<TextInput inputProps={{ type: 'text', placeholder: 'yourorg' }} bind:value={org} />
 			</label>
 			<label class="flex flex-col gap-1">
-				<span class="text-emphasis font-semibold text-xs">Custom Name</span>
+				<span class="text-emphasis font-semibold text-xs">Display name</span>
+				<span class="block text-secondary font-normal text-xs"
+					>Shown on the login page as "Continue with &lt;name&gt;". Leave empty to use the provider name.</span
+				>
 				<TextInput
-					inputProps={{ type: 'text', placeholder: 'Custom Name' }}
+					inputProps={{ type: 'text', placeholder: 'authelia' }}
 					bind:value={value['display_name']}
 				/>
 			</label>

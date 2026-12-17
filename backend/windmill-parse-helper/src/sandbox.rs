@@ -58,6 +58,17 @@ pub(crate) fn in_child(_parent: libc::pid_t, _limits: &Limits) -> std::io::Resul
             if libc::setrlimit(libc::RLIMIT_AS, &as_limit) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            // When memory runs out, the kernel stops a helper, whose caller gets an error,
+            // before the server or worker that started it. Raising one's own score needs no
+            // privilege; where /proc is not writable the helper keeps the parent's score.
+            let fd = libc::open(
+                c"/proc/self/oom_score_adj".as_ptr(),
+                libc::O_WRONLY | libc::O_CLOEXEC,
+            );
+            if fd >= 0 {
+                libc::write(fd, b"1000".as_ptr().cast(), 4);
+                libc::close(fd);
+            }
         }
         let no_core = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
         libc::setrlimit(libc::RLIMIT_CORE, &no_core);

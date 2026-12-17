@@ -1,7 +1,7 @@
 openapi: "3.0.3"
 
 info:
-  version: 1.910.1
+  version: 1.911.0
   title: Windmill API
 
   contact:
@@ -16318,10 +16318,10 @@ paths:
             enum: [workspace, self]
         - name: source
           in: query
-          description: only the browser AI chat's usage, or only AI agent and decision steps'; both when omitted
+          description: only the browser AI chat's usage, only AI agent and decision steps', or only scripts' calls through the SDK; all when omitted
           schema:
             type: string
-            enum: [chat, agent]
+            enum: [chat, agent, script]
       responses:
         "200":
           description: usage buckets
@@ -17395,6 +17395,137 @@ paths:
                   - viewer_isolates
                   - viewer_email
 
+  /w/{workspace}/apps/run_approval/p/{path}:
+    get:
+      summary: what a viewer approves before an app's runnables run as them
+      description: >
+        An app in Viewer mode runs its runnables as whoever opens it, and a raw
+        app's frontend SDK token acts as them. Each viewer approves each
+        deployed version once, with its settings and the version of each script
+        or flow its settings name, unless they or a current workspace admin
+        deployed each of those.
+      operationId: getAppRunApproval
+      tags:
+        - app
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/ScriptPath"
+      responses:
+        "200":
+          description: the live version and what it runs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  runs_as_viewer:
+                    type: boolean
+                  approved:
+                    type: boolean
+                    description: Nothing to approve for the caller.
+                  version:
+                    type: integer
+                  settings_digest:
+                    type: string
+                    description: Covers the version, its settings and the versions of the runnables it names; a POST names it back.
+                  deployed_by:
+                    type: string
+                  deployed_at:
+                    type: string
+                    format: date-time
+                  settings_edited_by:
+                    type: string
+                    description: Who changed the app's settings since this version was deployed, without deploying one.
+                  runnables:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        kind:
+                          type: string
+                          description: "`inline`, or `script` or `flow` for a runnable the app's settings name by path"
+                        name:
+                          type: string
+                        path:
+                          type: string
+                        language:
+                          type: string
+                        content:
+                          type: string
+                        deployed_by:
+                          type: string
+                          description: Who deployed the version of a runnable named by path that would run.
+                      required:
+                        - kind
+                        - name
+                  sdk_scopes:
+                    type: array
+                    items:
+                      type: string
+                  changes:
+                    type: object
+                    description: What changed since the version the caller approved last.
+                    properties:
+                      since_version:
+                        type: integer
+                      added:
+                        type: array
+                        items:
+                          type: string
+                      removed:
+                        type: array
+                        items:
+                          type: string
+                      changed:
+                        type: array
+                        items:
+                          type: string
+                      settings_changed:
+                        type: boolean
+                    required:
+                      - since_version
+                      - added
+                      - removed
+                      - changed
+                      - settings_changed
+                required:
+                  - runs_as_viewer
+                  - approved
+                  - version
+                  - settings_digest
+                  - deployed_by
+                  - deployed_at
+                  - runnables
+    post:
+      summary: approve an app's live version to run as the caller
+      description: >
+        Refused with 409 when another version, other settings or another
+        version of a runnable it names is live than the ones read, and to
+        anything but a sign-in session or an external JWT.
+      operationId: approveAppRun
+      tags:
+        - app
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/ScriptPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                version:
+                  type: integer
+                settings_digest:
+                  type: string
+              required:
+                - version
+                - settings_digest
+      responses:
+        "204":
+          description: approved
+
   /w/{workspace}/apps/get/lite/{path}:
     get:
       summary: get app lite by path
@@ -18148,9 +18279,9 @@ paths:
                     type: string
                   delete_token:
                     type: string
+                    description: deletes the uploaded file; absent when the storage cannot be read to check it
                 required:
                   - file_key
-                  - delete_token
 
   /w/{workspace}/apps_u/delete_s3_file:
     delete:
@@ -19252,6 +19383,86 @@ paths:
               schema:
                 type: string
                 format: uuid
+        "428":
+          description: the caller has not approved the deployed version's dynamic select functions
+
+  /w/{workspace}/jobs/dynamic_select_approval:
+    get:
+      summary: get whether the caller approved a deployed runnable's dynamic select functions
+      description: >-
+        A deployed runnable's dynamic select functions run as their caller when a form opens, so a
+        caller who did not deploy its current version approves that version first. Returns the code
+        that would run, for the caller to read before approving.
+      operationId: getDynamicSelectApproval
+      tags:
+        - job
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: runnable_kind
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/RunnableKind"
+      responses:
+        "200":
+          description: approval state of the current version
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  approved:
+                    type: boolean
+                  version:
+                    type: string
+                    description: a script hash or flow version id, as a string
+                  author:
+                    type: string
+                  language:
+                    $ref: "#/components/schemas/ScriptLang"
+                  code:
+                    type: string
+                required:
+                  - approved
+                  - version
+                  - author
+                  - language
+                  - code
+    post:
+      summary: approve a deployed runnable's dynamic select functions to run as the caller
+      operationId: approveDynamicSelect
+      tags:
+        - job
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                path:
+                  type: string
+                runnable_kind:
+                  $ref: "#/components/schemas/RunnableKind"
+                version:
+                  type: string
+                  description: the version read from getDynamicSelectApproval
+              required:
+                - path
+                - runnable_kind
+                - version
+      responses:
+        "204":
+          description: approved
+        "409":
+          description: another version was deployed since the one given
 
   /w/{workspace}/jobs/queue/list:
     get:
@@ -30039,6 +30250,17 @@ paths:
                     provider_path:
                       type: string
                       description: path of the `// macros` library script
+                    not_loaded:
+                      type: string
+                      description: >-
+                        set when DuckDB jobs do not load this macro: why, and what makes
+                        them load it
+                    refused_name:
+                      type: boolean
+                      description: >-
+                        set when the name is one a macro may not take (a DuckDB keyword, or a
+                        built-in or extension function), so `<name>(` in a script is ordinary
+                        SQL rather than a call to this macro
 
   /w/{workspace}/assets/pipelines:
     get:
@@ -33965,10 +34187,10 @@ components:
           description: the grouped dimension's value (the step, when grouping by agent); empty when grouping by model
         source:
           type: string
-          enum: [chat, agent]
+          enum: [chat, agent, script]
         agent:
           type: string
-          description: the saved agent the step ran as, empty for an inline step, when grouping by agent; empty otherwise
+          description: when grouping by agent, the saved agent the step ran as (empty for an inline step), or for a script row `script:<path>` or `app:<path>`, empty for an inline script; empty otherwise
         provider:
           type: string
         model:
@@ -41326,11 +41548,13 @@ components:
         sandbox:
           type: boolean
           description: >
-            Publisher opt-in to app sandbox isolation (alpha). When true the app
-            is isolated from each viewer's Windmill session. When false/absent
-            the app runs same-origin with the session of viewers who are members
-            of the app's workspace; anonymous viewers and everyone else always
-            get the isolated render.
+            App sandbox isolation. When true or absent the app is isolated from
+            each viewer's Windmill session. New apps always run isolated: the
+            server stores true on create and refuses false, except on an app
+            that was not isolated when this rule came in (`sandbox_optional`), where false runs the
+            app same-origin with the session of viewers who are members of the
+            app's workspace; anonymous viewers and everyone else always get the
+            isolated render.
         frontend_sdk_scopes:
           type: array
           items:
@@ -41747,6 +41971,12 @@ components:
           default: []
         icon:
           $ref: "#/components/schemas/AppIcon"
+        sandbox_optional:
+          type: boolean
+          description: |
+            The app was not isolated when new apps started running isolated, so its deployer may turn
+            `policy.sandbox` off. Absent means false: the app always runs isolated.
+            Returned by the get-app-by-path endpoints (full and lite) only.
       required:
         - id
         - workspace_id
@@ -41896,6 +42126,25 @@ components:
           description: >
             On Windmill Cloud, asked for an anonymous app off the public app
             domain: the domain the app is served from, and nothing else is set.
+        run_approval:
+          type: object
+          nullable: true
+          description: >
+            Set when the app's runnables run as this viewer (Viewer mode, or a
+            raw app's frontend SDK token) and the viewer has yet to approve its
+            live version. Read the details and approve through
+            `apps/run_approval`; runs are refused until then.
+          properties:
+            version:
+              type: integer
+            settings_digest:
+              type: string
+            deployed_by:
+              type: string
+          required:
+            - version
+            - settings_digest
+            - deployed_by
       required:
         - raw_app
         - sandbox
@@ -43987,6 +44236,7 @@ components:
             - missing_dimension_column
             - non_aggregate_measure
             - suppressed
+            - incomplete
         asset_path:
           type: string
         column:

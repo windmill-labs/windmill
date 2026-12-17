@@ -311,6 +311,8 @@ impl TriggerCrud for WebsocketTrigger {
         let url = &config.url;
 
         let connect_url: Cow<str> = if url.starts_with("$") {
+            // The URL runnable runs as the caller, not as the trigger's owner.
+            windmill_common::workspaces::check_role_can_run(db, workspace_id, authed).await?;
             let Some(runnable) = RunnableRef::from_ws_url(url) else {
                 return Err(Error::BadConfig(format!(
                     "Invalid WebSocket runnable path: {}",
