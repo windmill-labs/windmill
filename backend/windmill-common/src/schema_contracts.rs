@@ -41,6 +41,31 @@ fn stopped(what: String, e: anyhow::Error) -> Error {
     ))
 }
 
+/// A parse stopped for time ends the checks with what they found so far and a warning
+/// saying where they stopped; any other failure refuses the check.
+fn stopped_early(what: String, e: anyhow::Error) -> Result<ContractWarning> {
+    let for_time = e
+        .downcast_ref::<windmill_parse_helper::ParseStopped>()
+        .is_some_and(|s| s.is_transient());
+    if !for_time {
+        return Err(stopped(what, e));
+    }
+    Ok(ContractWarning {
+        kind: ContractWarningKind::Incomplete,
+        asset_path: String::new(),
+        column: None,
+        expected_type: None,
+        found_type: None,
+        schema_version: None,
+        captured_at: None,
+        message: format!(
+            "the schema checks stopped at {what} and did not check what follows \
+             (they may spend {} s parsing in all): {e:#}",
+            SCHEMA_CHECK_PARSE_BUDGET.as_secs()
+        ),
+    })
+}
+
 /// Columns the materialize engine adds/manages; never part of the captured
 /// schema, so consumer reads of them must not warn (`_wm_partition` is
 /// filtered out of the DESCRIBE capture on purpose).
@@ -70,6 +95,9 @@ pub enum ContractWarningKind {
     /// Warnings for this asset were suppressed by the producer's
     /// `on_schema_change=ignore` (one informational entry per asset).
     Suppressed,
+    /// The checks stopped before the end, so what follows the point named in the
+    /// message was not checked.
+    Incomplete,
 }
 
 /// One save-time contract warning. `schema_version`/`captured_at` identify the
@@ -349,11 +377,13 @@ pub async fn check_measures_aggregate(
             budget,
             &m.expr,
         );
-        if check
-            .await
-            .map_err(|e| stopped(format!("`// measure {}`", m.name), e))?
-        {
-            continue;
+        match check.await {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                warnings.push(stopped_early(format!("`// measure {}`", m.name), e)?);
+                break;
+            }
         }
         warnings.push(ContractWarning {
             kind: ContractWarningKind::NonAggregateMeasure,
@@ -455,6 +485,9 @@ pub async fn check_schema_contracts(
     let budget = windmill_parse_helper::Budget::new(SCHEMA_CHECK_PARSE_BUDGET);
     let mut warnings =
         check_measures_aggregate(workspace_id, &budget, measures, materialize).await?;
+    let mut incomplete = warnings
+        .iter()
+        .any(|w| w.kind == ContractWarningKind::Incomplete);
 
     // Referenced ducklake paths (normalized) across every ref family the diff
     // inspects — plus the consumer's own materialize target (for W3 types).
@@ -610,16 +643,28 @@ pub async fn check_schema_contracts(
     let mut metric_refs: Vec<MetricColumnRef> =
         Vec::with_capacity(measures.len() + dimensions.len());
     let ctx = windmill_parse_helper::ParseCtx::workspace(workspace_id);
-    for mm in measures {
+    let stop = |what: String, e: anyhow::Error, incomplete: &mut bool, warnings: &mut Vec<_>| {
+        let w = stopped_early(what, e)?;
+        if !std::mem::replace(incomplete, true) {
+            warnings.push(w);
+        }
+        Ok::<_, Error>(())
+    };
+    'measures: for mm in measures {
+        if incomplete {
+            break;
+        }
         let at = || format!("`// measure {}`", mm.name);
-        let expr = windmill_parse_helper::sql_expr_column_idents_within(&ctx, &budget, &mm.expr);
-        let filter = mm
-            .filter
-            .as_deref()
-            .map(|f| windmill_parse_helper::sql_expr_column_idents_within(&ctx, &budget, f));
-        let mut columns = expr.await.map_err(|e| stopped(at(), e))?;
-        if let Some(filter) = filter {
-            columns.extend(filter.await.map_err(|e| stopped(at(), e))?);
+        let exprs = std::iter::once(mm.expr.as_str()).chain(mm.filter.as_deref());
+        let mut columns = vec![];
+        for expr in exprs {
+            match windmill_parse_helper::sql_expr_column_idents_within(&ctx, &budget, expr).await {
+                Ok(c) => columns.extend(c),
+                Err(e) => {
+                    stop(at(), e, &mut incomplete, &mut warnings)?;
+                    break 'measures;
+                }
+            }
         }
         metric_refs.push(MetricColumnRef {
             kind: MetricRefKind::Measure,
@@ -628,17 +673,18 @@ pub async fn check_schema_contracts(
         });
     }
     for dd in dimensions {
-        metric_refs.push(MetricColumnRef {
-            kind: MetricRefKind::Dimension,
-            name: dd.name.clone(),
-            columns: {
-                let parse =
-                    windmill_parse_helper::sql_expr_column_idents_within(&ctx, &budget, &dd.expr);
-                parse
-                    .await
-                    .map_err(|e| stopped(format!("`// dimension {}`", dd.name), e))?
-            },
-        });
+        if incomplete {
+            break;
+        }
+        match windmill_parse_helper::sql_expr_column_idents_within(&ctx, &budget, &dd.expr).await
+        {
+            Ok(columns) => metric_refs.push(MetricColumnRef {
+                kind: MetricRefKind::Dimension,
+                name: dd.name.clone(),
+                columns,
+            }),
+            Err(e) => stop(format!("`// dimension {}`", dd.name), e, &mut incomplete, &mut warnings)?,
+        }
     }
 
     warnings.extend(diff_contract(

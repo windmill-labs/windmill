@@ -608,6 +608,26 @@ async fn perf_flow_bash(db: Pool<Postgres>) {
     profile_workload(db, "flow_bash", || flow_payload("f/perf/bashflow", 910002)).await;
 }
 
+/// Each step's argument is an expression off the fast path, evaluated in a parse helper
+/// process as the server does (in this process with `PARSE_HELPER_POOL_SIZE=0`).
+#[sqlx::test(fixtures("base"))]
+#[ignore = "profiling harness, see docs/perf-profiling.md"]
+async fn perf_flow_expressions(db: Pool<Postgres>) {
+    windmill_parse_helper::enable(env!("CARGO_BIN_EXE_windmill").into());
+    let step = |id: &str| {
+        json!({"id": id, "value": {"type": "rawscript", "language": "bash",
+            "content": "echo \"$1\"\n", "input_transforms": {
+                "x": {"type": "javascript", "expr": "`${flow_input.n ?? 1}-${Object.keys(results).length}`"}
+            }}})
+    };
+    let value = json!({"modules": [step("a"), step("b"), step("c")]});
+    insert_flow(&db, "f/perf/expressions", 910004, value).await;
+    profile_workload(db, "flow_expressions", || {
+        flow_payload("f/perf/expressions", 910004)
+    })
+    .await;
+}
+
 #[sqlx::test(fixtures("base"))]
 #[ignore = "profiling harness, see docs/perf-profiling.md"]
 async fn perf_flow_parallel_loop(db: Pool<Postgres>) {

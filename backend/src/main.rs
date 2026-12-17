@@ -269,8 +269,31 @@ lazy_static::lazy_static! {
         .unwrap_or(10);
 }
 
+/// Keeps the parse helper pool's map of workspace to paying account current, so that the
+/// workspaces of one account share one part of the pool. A workspace with a billing customer is
+/// charged to it, any other to the user who created it (a fork to its parent's), never to the
+/// `owner` its admins may edit. A workspace whose owner changes stays with its creator until it
+/// has a billing customer of its own.
+async fn refresh_parse_payers(db: windmill_common::DB) {
+    loop {
+        let rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT w.id, COALESCE('customer:' || ws.customer_id, 'creator:' || w.created_by, 'workspace:' || w.id)
+             FROM workspace w LEFT JOIN workspace_settings ws ON ws.workspace_id = w.id
+             WHERE NOT w.deleted",
+        )
+        .fetch_all(&db)
+        .await;
+        match rows {
+            Ok(rows) => windmill_parse_helper::set_workspace_payers(rows.into_iter().collect()),
+            Err(e) => tracing::warn!("cannot read the accounts of workspaces: {e}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
+}
+
 pub fn main() -> anyhow::Result<()> {
     // A parse helper serves parse requests on stdin and exits, before any of the set-up below.
+    windmill_jseval::register_helper_ops();
     windmill_parse_helper::run_as_helper_if_requested();
 
     // On Windows with enterprise feature, check if running as a service
@@ -845,6 +868,21 @@ async fn windmill_main() -> anyhow::Result<()> {
     match windmill_parse_helper::enable_current_exe() {
         Ok(()) => windmill_parse_helper::warm(1),
         Err(e) => tracing::warn!("parsing in this process, cannot locate its binary: {e}"),
+    }
+    // Without helpers, parses and expressions run in this process, where one workspace's slow
+    // expression holds a thread no limit can take back: acceptable where the instance's
+    // workspaces belong to one organization, not where they belong to many.
+    if *windmill_common::worker::CLOUD_HOSTED && !windmill_parse_helper::is_isolated() {
+        anyhow::bail!(
+            "parser processes are required on a multi-tenant instance: set {} above 0, and \
+             check that this process can locate its own binary",
+            windmill_parse_helper::POOL_SIZE_ENV
+        );
+    }
+    if *windmill_common::worker::CLOUD_HOSTED {
+        if let Some(db) = conn.as_sql() {
+            tokio::spawn(refresh_parse_payers(db.clone()));
+        }
     }
 
     let is_agent = mode == Mode::Agent;

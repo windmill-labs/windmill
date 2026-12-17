@@ -17,6 +17,18 @@ pub(crate) struct Request<Op = ParseOp> {
 
 pub(crate) type Response = Result<ParseOutput, ErrorChain>;
 
+/// A frame from the helper that is not its [`Response`]: a request for a value the operation
+/// needs from the parent, which answers with one frame holding a JSON string.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum FromHelper {
+    Host { kind: String, arg: String },
+}
+
+impl FromHelper {
+    /// How a [`FromHelper::Host`] frame starts, which no [`Response`] does.
+    pub(crate) const HOST_TAG: &'static [u8] = b"{\"Host\":";
+}
+
 pub(crate) fn write_frame(w: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     let len = u32::try_from(bytes.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame over 4 GiB"))?;
