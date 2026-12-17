@@ -77,11 +77,12 @@
 		$state(undefined)
 
 	let pendingByComponent = $derived.by(() => {
-		const groups: Record<string, RenameChange[]> = {}
+		// A Map, not an object: component IDs like `toString` would hit Object.prototype.
+		const groups = new Map<string, RenameChange[]>()
 		for (const c of pendingRename?.changes ?? []) {
-			;(groups[c.componentId] ??= []).push(c)
+			groups.set(c.componentId, [...(groups.get(c.componentId) ?? []), c])
 		}
-		return Object.entries(groups)
+		return [...groups.entries()]
 	})
 
 	function renameId(oldId: string, newId: string): void {
