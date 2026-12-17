@@ -456,16 +456,16 @@ pub async fn confirm_connection(
     }
 }
 
-/// Tells the workspace's admins why the check a `/windmill` command started did not confirm its
+/// Tells the workspace's admins why the check a request in a channel started did not confirm its
 /// connection, with Slack's answer, and what confirms it.
 async fn note_check_refused(db: &DB, w_id: &str, slack_error: &str) -> Result<()> {
     sqlx::query!(
         "UPDATE workspace_settings
          SET slack_connection_notice = 'Windmill has not yet confirmed which Slack app this '
              || 'workspace''s Slack connection was made with. Its last check, from a /windmill '
-             || 'command, was refused by Slack (' || $2 || '), usually because the bot cannot post '
-             || 'in the channel the command was run in. Running /windmill once in a channel the bot '
-             || 'can post in, '
+             || 'command or a message to the bot, was refused by Slack (' || $2 || '), usually '
+             || 'because the bot cannot post in that channel. Running /windmill once in a channel '
+             || 'the bot can post in, '
              || 'such as a public channel it is a member of, confirms it. Unless it is confirmed, '
              || 'the connection stops receiving commands and messages on '
              || to_char(slack_confirm_by, 'YYYY-MM-DD') || '. Reconnect Slack before then to keep it.'
@@ -639,11 +639,7 @@ const CONFIRM_RETRY: Duration = Duration::from_secs(5 * 60);
 /// unconfirmed.
 pub fn confirm_soon(db: &DB, w_ids: Vec<String>, seen: Option<AppBot>, channel: Option<String>) {
     let now = Instant::now();
-    let seen_key = format!(
-        "{}/{}",
-        seen.as_ref().map_or("", |s| s.bot_user_id.as_str()),
-        channel.as_deref().unwrap_or("")
-    );
+    let seen_key = seen.as_ref().map_or("", |s| s.bot_user_id.as_str()).to_string();
     let due: Vec<String> = {
         let mut confirming = CONFIRMING.lock().unwrap();
         let confirming = confirming.get_or_insert_with(HashMap::new);

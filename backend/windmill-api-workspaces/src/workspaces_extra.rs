@@ -2491,6 +2491,7 @@ pub(crate) const WORKSPACE_ROWS: &[(&str, &str)] = &[
     ("email_trigger", "workspace_id"),
     ("slack_agent_channel", "workspace_id"),
     ("slack_thread_agent", "workspace_id"),
+    ("slack_answered_message", "workspace_id"),
     ("github_app_repo_approval", "workspace_id"),
     ("eval_experiment", "workspace_id"),
     ("eval_case", "workspace_id"),

@@ -297,15 +297,15 @@ pub async fn verify_slack_request(
 /// The channel a slash command was run in, or an event happened in.
 #[cfg(feature = "oauth2")]
 fn request_channel(body: &str) -> Option<String> {
-    let from_form = url::form_urlencoded::parse(body.as_bytes())
-        .find(|(k, _)| k == "channel_id")
-        .map(|(_, v)| v.into_owned());
-    from_form
-        .or_else(|| {
-            let event = serde_json::from_str::<serde_json::Value>(body).ok()?;
-            event["event"]["channel"].as_str().map(str::to_string)
-        })
-        .filter(|c| !c.is_empty())
+    let channel = if body.trim_start().starts_with('{') {
+        let event = serde_json::from_str::<serde_json::Value>(body).ok()?;
+        event["event"]["channel"].as_str().map(str::to_string)
+    } else {
+        url::form_urlencoded::parse(body.as_bytes())
+            .find(|(k, _)| k == "channel_id")
+            .map(|(_, v)| v.into_owned())
+    };
+    channel.filter(|c| !c.is_empty())
 }
 
 /// The sending app's bot user in `team_id`, from the `authorizations` Slack lists in the events it
