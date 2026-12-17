@@ -1,18 +1,24 @@
 <script lang="ts">
+	import { untrack } from 'svelte'
+	import { MediaQuery } from 'svelte/reactivity'
+	import { page } from '$app/stores'
+	import { twMerge } from 'tailwind-merge'
 	import CenteredPage from '$lib/components/CenteredPage.svelte'
 	import PageHeader from '$lib/components/PageHeader.svelte'
-	import {
-		Alert,
-		Badge,
-		Button,
-		ClearableInput,
-		CopyButton,
-		EmptyState,
-		Skeleton
-	} from '$lib/components/common'
-	import Toggle from '$lib/components/Toggle.svelte'
+	import NoDirectDeployAlert from '$lib/components/NoDirectDeployAlert.svelte'
+	import { Alert, Button, EmptyState, Skeleton } from '$lib/components/common'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
+	import Dropdown from '$lib/components/DropdownV2.svelte'
+	import ListFilters from '$lib/components/home/ListFilters.svelte'
+	import NoItemFound from '$lib/components/home/NoItemFound.svelte'
+	import TreeViewControls from '$lib/components/home/TreeViewControls.svelte'
+	import TreeViewRoot from '$lib/components/home/TreeViewRoot.svelte'
+	import { TreeViewState } from '$lib/components/home/treeViewState.svelte'
+	import type { ItemType } from '$lib/components/home/treeViewUtils'
+	import SearchItems from '$lib/components/SearchItems.svelte'
+	import SharedBadge from '$lib/components/SharedBadge.svelte'
 	import ShareModal from '$lib/components/ShareModal.svelte'
+	import Toggle from '$lib/components/Toggle.svelte'
 	import McpToolsetEditorDrawer from '$lib/components/mcp/McpToolsetEditorDrawer.svelte'
 	import McpToolsModal from '$lib/components/mcp/McpToolsModal.svelte'
 	import {
@@ -25,16 +31,29 @@
 	} from '$lib/components/mcp/mcpToolsetApi'
 	import type { ToolsetEntry } from '$lib/components/mcp/toolsets.svelte'
 	import { userStore, workspaceStore } from '$lib/stores'
-	import { canWrite } from '$lib/utils'
+	import {
+		canWrite,
+		copyToClipboard,
+		displayDate,
+		getLocalSetting,
+		storeLocalSetting
+	} from '$lib/utils'
+	import { useEditRights, useTriggerLock } from '$lib/operatorWriteRights'
+	import { isNewTabClick } from '$lib/navigation'
 	import { sendUserToast } from '$lib/toast'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
-	import { Eye, Pencil, Plug, Plus, Share2, Trash2 } from 'lucide-svelte'
+	import { ClipboardCopy, Eye, Pen, Plug, Plus, Trash, UserPlus } from 'lucide-svelte'
 
-	let search = $state('')
+	const triggerLock = useTriggerLock()
+	const editRights = useEditRights()
+	const wide = new MediaQuery('min-width: 768px')
+
+	const isAdmin = $derived(!!($userStore?.is_admin || $userStore?.is_super_admin))
 
 	let toolsets = $state<McpToolset[]>([])
 	let loadingToolsets = $state(true)
 	let toolsetsError = $state('')
+	let canDirectDeploy = $state(true)
 
 	let editorDrawer: McpToolsetEditorDrawer | undefined = $state()
 	let shareModal: ShareModal | undefined = $state()
@@ -46,17 +65,55 @@
 	let pendingDelete = $state<McpToolset | null>(null)
 	let deleting = $state(false)
 
-	const filteredToolsets = $derived.by(() => {
-		const q = search.trim().toLowerCase()
-		if (!q) return toolsets
-		return toolsets.filter(
-			(t) =>
-				t.path.toLowerCase().includes(q) ||
-				(t.description ?? '').toLowerCase().includes(q) ||
-				t.scripts.some((s) => s.toLowerCase().includes(q)) ||
-				t.flows.some((f) => f.toLowerCase().includes(q))
-		)
+	let filter = $state('')
+	let filteredItems: (McpToolset & { marked?: any })[] | undefined = $state([])
+	let ownerFilter: string | undefined = $state(undefined)
+	let nbDisplayed = $state(15)
+
+	const tree = new TreeViewState('mcpServersTreeView')
+	const treeForceExpanded = $derived(filter !== '' || ownerFilter !== undefined)
+
+	const FILTER_USER_FOLDER_SETTING_NAME = 'user_and_folders_only'
+	let filterUserFolders = $state(getLocalSetting(FILTER_USER_FOLDER_SETTING_NAME) == 'true')
+	$effect(() => {
+		storeLocalSetting(FILTER_USER_FOLDER_SETTING_NAME, filterUserFolders ? 'true' : undefined)
 	})
+
+	let lastWorkspace = untrack(() => $workspaceStore)
+	$effect.pre(() => {
+		const ws = $workspaceStore
+		if (ws === lastWorkspace) return
+		lastWorkspace = ws
+		ownerFilter = undefined
+	})
+
+	const preFilteredItems = $derived(
+		toolsets.filter((item) => {
+			if ($workspaceStore === 'admins' || !filterUserFolders) return true
+			return (
+				!item.path.startsWith('u/') || item.path.startsWith('u/' + $userStore?.username + '/')
+			)
+		})
+	)
+
+	const owners = $derived(
+		Array.from(
+			new Set(
+				(filteredItems ?? [])
+					.map((t) => t.path)
+					.filter(Boolean)
+					.map((p) => p.split('/').slice(0, 2).join('/'))
+			)
+		).sort()
+	)
+
+	const items = $derived(
+		(filter !== '' ? filteredItems : preFilteredItems)?.filter(
+			(x) => ownerFilter === undefined || x.path.startsWith(ownerFilter + '/')
+		)
+	)
+
+	const canCreate = $derived(canDirectDeploy && editRights.roleCanAuthor('trigger'))
 
 	async function loadToolsets(ws: string) {
 		loadingToolsets = true
@@ -74,6 +131,22 @@
 		const ws = $workspaceStore
 		if (!ws) return
 		loadToolsets(ws)
+	})
+
+	let hashHandled = false
+	$effect(() => {
+		if (!hashHandled && toolsets.length > 0 && editorDrawer) {
+			const hash = $page.url.hash
+			if (hash.length > 1) {
+				const targetPath = hash.slice(1)
+				const match = toolsets.find((t) => t.path === targetPath)
+				if (match) {
+					hashHandled = true
+					const canEdit = editRights.canEditItem('trigger', match.path, match.extra_perms)
+					editorDrawer.openEdit(match, canEdit)
+				}
+			}
+		}
 	})
 
 	async function handleToggleEnabled(toolset: McpToolset, next: boolean) {
@@ -120,7 +193,172 @@
 			previewLoadingPath = null
 		}
 	}
+
+	function ruleSummary(toolset: McpToolset): string {
+		const parts: string[] = []
+		if (toolset.scripts.length > 0) {
+			parts.push(
+				`${toolset.scripts.length} ${toolset.scripts.length === 1 ? 'script rule' : 'script rules'}`
+			)
+		}
+		if (toolset.flows.length > 0) {
+			parts.push(
+				`${toolset.flows.length} ${toolset.flows.length === 1 ? 'flow rule' : 'flow rules'}`
+			)
+		}
+		return parts.join(', ')
+	}
 </script>
+
+<SearchItems
+	{filter}
+	items={preFilteredItems}
+	bind:filteredItems
+	f={(x) =>
+		x.path + ' ' + (x.description ?? '') + ' ' + x.scripts.join(' ') + ' ' + x.flows.join(' ')}
+/>
+
+{#snippet serverRow(row: McpToolset & { marked?: any }, inTree: boolean, depth: number)}
+	{@const canEdit = editRights.canEditItem('trigger', row.path, row.extra_perms)}
+	{@const url = toolsetMcpUrl($workspaceStore ?? '', row.path)}
+	{@const summary = ruleSummary(row)}
+	<div
+		class={twMerge(
+			'bg-surface-tertiary hover:bg-surface-hover w-full items-center px-4 py-2 gap-4 flex flex-col',
+			inTree
+				? 'border-b'
+				: 'first-of-type:!border-t-0 first-of-type:rounded-t-md last-of-type:rounded-b-md'
+		)}
+		style={depth > 0 ? `padding-left: ${(depth + 1) * 16}px;` : ''}
+	>
+		<div class="w-full flex flex-wrap xl:flex-nowrap gap-x-3 md:gap-x-5 gap-y-2 items-center">
+			<div class="text-secondary shrink-0">
+				<Plug size={16} />
+			</div>
+
+			<a
+				href="#{row.path}"
+				onclick={(e) => {
+					if (isNewTabClick(e)) return
+					editorDrawer?.openEdit(row, canEdit)
+				}}
+				class="min-w-0 md:min-w-[8rem] basis-0 xl:basis-auto grow hover:underline decoration-gray-400"
+			>
+				<div class="text-emphasis flex-wrap text-left text-xs font-semibold truncate">
+					{row.path}
+				</div>
+				{#if row.description}
+					<div class="text-secondary text-xs truncate text-left font-light">{row.description}</div>
+				{/if}
+				<div class="text-secondary text-xs truncate text-left font-light">
+					{summary ? `${summary} · ` : ''}{url}
+				</div>
+			</a>
+
+			<div
+				class="order-last basis-full pl-7 md:pl-9 xl:order-none xl:basis-auto xl:pl-0 flex flex-wrap gap-1 items-center min-w-0 [&:not(:has(*))]:hidden"
+			>
+				<SharedBadge
+					canWrite={canWrite(row.path, row.extra_perms ?? {}, $userStore)}
+					extraPerms={row.extra_perms}
+				/>
+			</div>
+
+			<div class="flex items-center justify-end gap-2 shrink-0" title={$triggerLock}>
+				<Toggle
+					checked={row.enabled}
+					disabled={!canEdit}
+					on:change={(e) => handleToggleEnabled(row, e.detail)}
+				/>
+			</div>
+
+			<div class="flex gap-2 items-center justify-end shrink-0">
+				<Button
+					onclick={() => handlePreviewToolset(row)}
+					loading={previewLoadingPath === row.path}
+					variant="subtle"
+					unifiedSize="md"
+					startIcon={{ icon: Eye }}
+					wrapperClasses="max-md:hidden"
+				>
+					Tools
+				</Button>
+				<Button
+					onclick={() => copyToClipboard(url)}
+					variant="subtle"
+					unifiedSize="md"
+					startIcon={{ icon: ClipboardCopy }}
+					wrapperClasses="max-md:hidden"
+				>
+					Copy URL
+				</Button>
+				<Button
+					onclick={() => editorDrawer?.openEdit(row, canEdit)}
+					unifiedSize="md"
+					startIcon={canEdit ? { icon: Pen } : { icon: Eye }}
+					variant="subtle"
+					wrapperClasses="max-md:hidden"
+				>
+					{canEdit ? 'Edit' : 'View'}
+				</Button>
+				<Dropdown
+					items={[
+						{
+							displayName: 'Tools',
+							icon: Eye,
+							hide: wide.current,
+							action: () => handlePreviewToolset(row)
+						},
+						{
+							displayName: 'Copy URL',
+							icon: ClipboardCopy,
+							hide: wide.current,
+							action: () => copyToClipboard(url)
+						},
+						{
+							displayName: canEdit ? 'Edit' : 'View',
+							icon: canEdit ? Pen : Eye,
+							hide: wide.current,
+							action: () => editorDrawer?.openEdit(row, canEdit)
+						},
+						{
+							displayName: 'Audit logs',
+							icon: Eye,
+							href: `/audit_logs?resource=${row.path}`
+						},
+						{
+							displayName: 'Share',
+							icon: UserPlus,
+							disabled: !canEdit,
+							action: () => shareModal?.openDrawer(row.path, 'mcp_toolset')
+						},
+						{
+							displayName: 'Delete',
+							type: 'delete',
+							icon: Trash,
+							disabled: !canEdit,
+							tooltip: $triggerLock,
+							action: () => (pendingDelete = row)
+						}
+					]}
+				/>
+			</div>
+		</div>
+
+		<div class="w-full flex justify-end items-baseline">
+			<div
+				class="flex flex-wrap text-2xs font-normal text-secondary gap-1 items-center justify-end truncate pr-2"
+			>
+				{#if row.edited_by}<div class="truncate">edited by {row.edited_by}</div>{/if}
+				<div class="truncate">{row.edited_by ? 'at ' : ''}{displayDate(row.edited_at)}</div>
+			</div>
+		</div>
+	</div>
+{/snippet}
+
+{#snippet treeLeaf(item: ItemType, depth: number)}
+	{@render serverRow(item as unknown as McpToolset & { marked?: any }, true, depth)}
+{/snippet}
 
 <CenteredPage>
 	<PageHeader title="MCP servers">
@@ -130,154 +368,103 @@
 			If you want to build with MCP, use the
 			<a href="#user-settings-mcp" class="underline">Windmill MCP</a> instead.
 		{/snippet}
-		<Button
-			variant="accent"
-			unifiedSize="sm"
-			startIcon={{ icon: Plus }}
-			onclick={() => editorDrawer?.openNew()}
-		>
-			New MCP server
-		</Button>
-	</PageHeader>
-
-	<div class="flex flex-col gap-3">
-		{#if toolsets.length > 0}
-			<div class="flex justify-end">
-				<div class="w-64">
-					<ClearableInput bind:value={search} placeholder="Search MCP servers..." />
-				</div>
-			</div>
+		{#if canCreate}
+			<Button
+				variant="accent"
+				unifiedSize="md"
+				startIcon={{ icon: Plus }}
+				disabled={!!$triggerLock}
+				title={$triggerLock}
+				onclick={() => editorDrawer?.openNew()}
+			>
+				New MCP server
+			</Button>
 		{/if}
+	</PageHeader>
+	<NoDirectDeployAlert kind="trigger" onUpdateCanEditStatus={(v) => (canDirectDeploy = v)} />
+
+	<div class="w-full h-full flex flex-col">
+		<div class="w-full pb-4 pt-6">
+			<input
+				type="text"
+				placeholder="Search MCP servers"
+				bind:value={filter}
+				class="search-item"
+			/>
+			<ListFilters syncQuery bind:selectedFilter={ownerFilter} filters={owners} />
+
+			<div class="flex flex-row flex-wrap items-center justify-end gap-x-4 gap-y-2 mt-2">
+				<TreeViewControls {tree} forceExpanded={treeForceExpanded} class="mr-auto" />
+				{#if $userStore?.is_super_admin && $userStore.username.includes('@')}
+					<Toggle size="xs" bind:checked={filterUserFolders} options={{ right: 'Only f/*' }} />
+				{:else if isAdmin}
+					<Toggle
+						size="xs"
+						bind:checked={filterUserFolders}
+						options={{ right: `Only u/${$userStore?.username} and f/*` }}
+					/>
+				{/if}
+			</div>
+		</div>
 
 		{#if toolsetsError}
 			<Alert type="error" title="Failed to load MCP servers" size="xs">
 				{toolsetsError}
 			</Alert>
 		{:else if loadingToolsets}
-			<div class="flex flex-col gap-2 py-2">
-				<Skeleton layout={[[3]]} />
-				<Skeleton layout={[[3]]} />
-			</div>
-		{:else if filteredToolsets.length === 0}
-			{#if search}
+			{#each new Array(6) as _}
+				<Skeleton layout={[[6], 0.4]} />
+			{/each}
+		{:else if !toolsets.length}
+			<div class="flex flex-col gap-3">
 				<EmptyState
 					icon={Plug}
-					title="No matching MCP servers"
-					description="Try a different search term."
+					title="No MCP servers yet"
+					description="An MCP server gives an AI client its own URL, where it can run only the scripts and flows you pick."
+					action={canCreate
+						? {
+								label: 'New MCP server',
+								icon: Plus,
+								onClick: () => editorDrawer?.openNew(),
+								disabled: !!$triggerLock,
+								title: $triggerLock
+							}
+						: undefined}
+				/>
+				<p class="text-2xs font-normal text-hint">
+					To let an AI client write, edit and deploy your own scripts, flows and apps, connect the
+					<a href="#user-settings-mcp" class="text-accent hover:underline">Windmill MCP</a> instead.
+				</p>
+			</div>
+		{:else if items?.length}
+			{#if tree.treeView}
+				<TreeViewRoot
+					items={items as unknown as ItemType[]}
+					collapseAll={tree.collapseAll}
+					isSearching={treeForceExpanded}
+					showCode={() => {}}
+					leaf={treeLeaf}
 				/>
 			{:else}
-				<div class="flex flex-col gap-3">
-					<EmptyState
-						icon={Plug}
-						title="No MCP servers yet"
-						description="An MCP server gives an AI client its own URL, where it can run only the scripts and flows you pick."
-					>
-						<Button
-							variant="default"
-							unifiedSize="md"
-							startIcon={{ icon: Plus }}
-							onclick={() => editorDrawer?.openNew()}
-						>
-							New MCP server
-						</Button>
-					</EmptyState>
-					<p class="text-2xs font-normal text-hint">
-						To let an AI client write, edit and deploy your own scripts, flows and apps, connect the
-						<a href="#user-settings-mcp" class="text-accent hover:underline">Windmill MCP</a> instead.
-					</p>
+				<div class="border rounded-md divide-y">
+					{#each items.slice(0, nbDisplayed) as row (row.path)}
+						{@render serverRow(row, false, 0)}
+					{/each}
 				</div>
 			{/if}
 		{:else}
-			<div class="divide-y divide-border-light rounded-md border border-light bg-surface-tertiary">
-				{#each filteredToolsets as toolset (toolset.path)}
-					{@const writable = canWrite(toolset.path, toolset.extra_perms ?? {}, $userStore)}
-					{@const url = toolsetMcpUrl($workspaceStore ?? '', toolset.path)}
-					<div class="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-						<div class="min-w-0 flex-1 flex flex-col gap-1">
-							<div class="flex flex-wrap items-center gap-2">
-								<button
-									type="button"
-									class="text-sm font-semibold text-emphasis hover:underline truncate"
-									onclick={() => editorDrawer?.openEdit(toolset)}
-								>
-									{toolset.path}
-								</button>
-								<Badge color={toolset.enabled ? 'green' : 'gray'}>
-									{toolset.enabled ? 'Enabled' : 'Disabled'}
-								</Badge>
-								{#if toolset.scripts.length > 0}
-									<Badge color="blue">
-										{toolset.scripts.length} script {toolset.scripts.length === 1
-											? 'rule'
-											: 'rules'}
-									</Badge>
-								{/if}
-								{#if toolset.flows.length > 0}
-									<Badge color="indigo">
-										{toolset.flows.length} flow {toolset.flows.length === 1 ? 'rule' : 'rules'}
-									</Badge>
-								{/if}
-							</div>
-							{#if toolset.description}
-								<p class="text-xs text-secondary truncate">{toolset.description}</p>
-							{/if}
-							<div class="flex items-center gap-1.5 text-2xs text-secondary">
-								<code class="rounded bg-surface-secondary px-1.5 py-0.5 truncate max-w-lg">
-									{url}
-								</code>
-								<CopyButton value={url} />
-							</div>
-						</div>
-
-						<div class="flex items-center gap-1.5 shrink-0">
-							{#if writable}
-								<Toggle
-									checked={toolset.enabled}
-									size="xs"
-									on:change={(e) => handleToggleEnabled(toolset, e.detail)}
-								/>
-							{/if}
-							<Button
-								variant="subtle"
-								unifiedSize="xs"
-								startIcon={{ icon: Eye }}
-								loading={previewLoadingPath === toolset.path}
-								onclick={() => handlePreviewToolset(toolset)}
-							>
-								Tools
-							</Button>
-							{#if writable}
-								<Button
-									variant="subtle"
-									unifiedSize="xs"
-									startIcon={{ icon: Share2 }}
-									iconOnly
-									title="Share permissions"
-									onclick={() => shareModal?.openDrawer(toolset.path, 'mcp_toolset')}
-								/>
-								<Button
-									variant="subtle"
-									unifiedSize="xs"
-									startIcon={{ icon: Pencil }}
-									iconOnly
-									title="Edit MCP server"
-									onclick={() => editorDrawer?.openEdit(toolset)}
-								/>
-								<Button
-									variant="subtle"
-									unifiedSize="xs"
-									startIcon={{ icon: Trash2 }}
-									iconOnly
-									title="Delete MCP server"
-									onclick={() => (pendingDelete = toolset)}
-								/>
-							{/if}
-						</div>
-					</div>
-				{/each}
-			</div>
+			<NoItemFound />
 		{/if}
 	</div>
+
+	{#if !tree.treeView && items && items.length > 15 && nbDisplayed < items.length}
+		<span class="text-xs font-normal text-primary">
+			{nbDisplayed} items out of {items.length}
+			<button class="ml-4 font-semibold text-emphasis" onclick={() => (nbDisplayed += 30)}>
+				load 30 more
+			</button>
+		</span>
+	{/if}
 </CenteredPage>
 
 {#if $workspaceStore}
@@ -285,7 +472,6 @@
 		bind:this={editorDrawer}
 		workspace={$workspaceStore}
 		onSaved={() => $workspaceStore && loadToolsets($workspaceStore)}
-		onShare={(p) => shareModal?.openDrawer(p, 'mcp_toolset')}
 	/>
 {/if}
 
