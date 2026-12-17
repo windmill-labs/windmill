@@ -30,6 +30,7 @@
 	import { fade } from 'svelte/transition'
 	import Popover from '$lib/components/meltComponents/Popover.svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
+	import LabeledDivider from '$lib/components/LabeledDivider.svelte'
 	import { pendingUserAction, pendingUserActionDetail, type DisplayMessage } from './shared'
 	import AutonomyModePicker from './AutonomyModePicker.svelte'
 	import { availableAutonomyModeOptions, resolveAutonomyMode } from './autonomyModes'
@@ -1130,15 +1131,17 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 					)}
 						{#if scopeChanges.has(messageIndex)}
 							{@const roots = scopeChanges.get(messageIndex)}
-							<p class="mt-4 text-center text-2xs text-tertiary">
-								{#if !roots}
-									Now working in the whole workspace
-								{:else if roots.length === 0}
-									Now working in no folders: every change asks first
-								{:else}
-									Now working in <span class="font-mono">{scopeLabel(roots)}</span>
-								{/if}
-							</p>
+							<LabeledDivider class="mt-4 px-2">
+								<p class="min-w-0 max-w-[80%] text-center text-2xs text-hint">
+									{#if !roots}
+										Writes allowed anywhere
+									{:else if roots.length === 0}
+										Every write now asks first
+									{:else}
+										Writes allowed in <span class="font-mono">{scopeLabel(roots)}</span>
+									{/if}
+								</p>
+							</LabeledDivider>
 						{/if}
 						{@const hasStickyCopy =
 							stickyUserMessage &&

@@ -265,7 +265,7 @@
 			</div>
 		{/if}
 	</div>
-	{#if showsError}
+	{#if message.role === 'user' && showsError}
 		<FailedMessageNotice
 			errorDetail={message.errorDetail}
 			workspace={messageWorkspace}
