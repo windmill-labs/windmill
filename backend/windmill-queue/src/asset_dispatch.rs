@@ -877,7 +877,7 @@ async fn push_subscriber(
     crate::check_tag_reserved_for_push(
         db,
         &producer.workspace_id,
-        tag.as_deref(),
+        crate::routed_tag(&payload, tag.as_deref(), None),
         &PushArgs { args: &args, extra: None },
         windmill_common::auth::run_identity_lifts_tag_restrictions(&email),
     )

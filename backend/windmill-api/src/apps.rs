@@ -7431,17 +7431,6 @@ async fn execute_component(
             crate::jobs::check_tag_available_for_workspace(&db, &w_id, &tag, &push_args, authed)
                 .await?;
         }
-    } else {
-        // The tag was stored with the app or the runnable it names, so it is judged for the
-        // workspace whoever opens the app, an anonymous visitor included.
-        windmill_queue::check_tag_reserved_for_push(
-            &db,
-            &w_id,
-            tag.as_deref(),
-            &push_args,
-            windmill_common::auth::run_identity_lifts_tag_restrictions(&email),
-        )
-        .await?;
     }
     // In preview mode the identity is the caller (the policy is forced to
     // `ExecutionMode::Viewer`), or the gated `on_behalf_of` resolved above. The
@@ -7470,6 +7459,18 @@ async fn execute_component(
         Some(authed) => windmill_api_auth::caller_scope_ceiling(&db, authed).await?,
         None => None,
     };
+    if !is_preview {
+        // The tag was stored with the app or the runnable it names, so it is judged for the
+        // workspace whoever opens the app, an anonymous visitor included.
+        windmill_queue::check_tag_reserved_for_push(
+            &db,
+            &w_id,
+            windmill_queue::routed_tag(&job_payload, tag.as_deref(), scope_ceiling.as_deref()),
+            &push_args,
+            windmill_common::auth::run_identity_lifts_tag_restrictions(email),
+        )
+        .await?;
+    }
     let preview_obo_author = preview_obo.as_ref().and(opt_authed.clone());
     let (uuid, mut tx) = push(
         &db,

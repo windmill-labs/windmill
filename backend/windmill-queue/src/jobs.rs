@@ -2777,7 +2777,14 @@ pub async fn maybe_enqueue_native_script_retry(
     // expression and fails closed (no retry).
     if let Some(retry_if) = policy.retry_if.as_ref() {
         let result = result_fn();
-        match eval_retry_if(&job.workspace_id, &retry_if.expr, result.as_deref(), &args.0).await {
+        match eval_retry_if(
+            &job.workspace_id,
+            &retry_if.expr,
+            result.as_deref(),
+            &args.0,
+        )
+        .await
+        {
             Ok(true) => {}
             Ok(false) => return Ok(false),
             Err(line) => {
@@ -3855,7 +3862,7 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
     check_tag_reserved_for_push(
         db,
         handler_w_id,
-        tag.as_deref(),
+        routed_tag(&payload, tag.as_deref(), None),
         &args,
         windmill_common::auth::run_identity_lifts_tag_restrictions(&email),
     )
@@ -3965,7 +3972,7 @@ pub(crate) async fn push_variable_expiration_handler<'c>(
     check_tag_reserved_for_push(
         db,
         w_id,
-        tag.as_deref(),
+        routed_tag(&payload, tag.as_deref(), None),
         &args,
         windmill_common::auth::run_identity_lifts_tag_restrictions(email),
     )
@@ -4057,7 +4064,7 @@ pub async fn push_success_handler<'a, 'c, T: Serialize + Send + Sync>(
     check_tag_reserved_for_push(
         db,
         w_id,
-        tag.as_deref(),
+        routed_tag(&payload, tag.as_deref(), None),
         &args,
         windmill_common::auth::run_identity_lifts_tag_restrictions(email),
     )
@@ -6250,6 +6257,24 @@ pub async fn check_tag_available_for_push(
         .await
 }
 
+/// The tag `push` routes `payload` by when handed `tag`: none when a dedicated worker takes the
+/// job, as `push` then replaces the tag with the worker's own. A job with a restricted token
+/// runs on the regular workers instead, so its tag stays.
+pub fn routed_tag<'a>(
+    payload: &JobPayload,
+    tag: Option<&'a str>,
+    scope_ceiling: Option<&[String]>,
+) -> Option<&'a str> {
+    let own_scopes = match payload {
+        JobPayload::ScriptHash { job_token_scopes, .. }
+        | JobPayload::Flow { job_token_scopes, .. } => job_token_scopes.as_deref(),
+        _ => None,
+    };
+    let on_dedicated_worker = payload.is_dedicated_worker()
+        && windmill_common::scopes::intersect_job_token_scopes(scope_ceiling, own_scopes).is_none();
+    tag.filter(|_| !on_dedicated_worker)
+}
+
 /// Refuses a `tag` stored with a runnable (an app policy, a script, a handler) that a custom tag
 /// restricted to named workspaces keeps from `w_id`, judging the queue it resolves to with
 /// `args`. Tags no such custom tag covers pass, so an instance that restricts none pays nothing.
@@ -6366,7 +6391,8 @@ pub async fn get_node_result_by_id(
     let running = async {
         let (holder, job_result) = running_flow_node(db, w_id, &flow_id, node_id).await?;
         let jobs = job_result_ids(&job_result);
-        let result = extract_result_from_job_result(db, w_id, job_result, json_path.clone()).await?;
+        let result =
+            extract_result_from_job_result(db, w_id, job_result, json_path.clone()).await?;
         Ok::<_, Error>(NodeResult { holder, jobs, result })
     }
     .await;

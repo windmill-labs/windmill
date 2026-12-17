@@ -376,7 +376,7 @@ pub async fn trigger_dependents_to_recompute_dependencies(
                 let checked = windmill_queue::check_tag_reserved_for_push(
                     db,
                     w_id,
-                    Some(&t),
+                    windmill_queue::routed_tag(&job_payload, Some(&t), None),
                     &windmill_queue::PushArgs { args: &args, extra: None },
                     windmill_common::auth::run_identity_lifts_tag_restrictions(&relock_email),
                 )

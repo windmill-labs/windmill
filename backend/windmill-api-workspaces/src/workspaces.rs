@@ -11943,7 +11943,7 @@ async fn start_post_fork_script(
     windmill_queue::check_tag_reserved_for_push(
         db,
         w_id,
-        tag.as_deref(),
+        windmill_queue::routed_tag(&payload, tag.as_deref(), scope_ceiling.as_deref()),
         &windmill_queue::PushArgs { extra: None, args: &args },
         windmill_common::auth::run_identity_lifts_tag_restrictions(&email),
     )
