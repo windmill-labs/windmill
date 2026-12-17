@@ -25,7 +25,7 @@
 	<h3 class="flex">
 		<button
 			type="button"
-			class="flex h-4 min-w-0 items-center gap-1.5 text-2xs font-medium text-tertiary hover:text-primary focus:outline-none focus-visible:text-primary"
+			class="flex h-4 min-w-0 items-center gap-1.5 text-2xs font-normal text-secondary hover:text-primary focus:outline-none focus-visible:text-primary"
 			aria-expanded={expanded}
 			onclick={() => (expanded = !expanded)}
 		>
