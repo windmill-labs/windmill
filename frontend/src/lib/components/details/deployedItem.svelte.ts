@@ -12,7 +12,7 @@ export function useDeployedItem(
 	kind: 'script' | 'flow',
 	workspaceGetter: () => string | undefined,
 	pathGetter: () => string | undefined,
-	versionGetter?: () => number | undefined
+	versionGetter?: () => number | string | undefined
 ) {
 	const item = resource(
 		() => ({ workspace: workspaceGetter(), path: pathGetter(), version: versionGetter?.() }),
@@ -49,6 +49,9 @@ export function useDeployedItem(
 	return {
 		get current() {
 			return current()
+		},
+		get lookupFailed() {
+			return !!item.error
 		},
 		get muted() {
 			return !!current()?.ws_error_handler_muted

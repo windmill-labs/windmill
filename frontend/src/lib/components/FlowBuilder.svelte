@@ -16,7 +16,14 @@
 		type Job
 	} from '$lib/gen'
 	import { initHistory, redo, undo } from '$lib/history.svelte'
-	import { countDiffLines, prepareDiff, VERSION_PAGE_SIZE } from '$lib/components/diff_drawer'
+	import {
+		diffMenuLabel,
+		prepareDiff,
+		summarizeDiff,
+		VERSION_PAGE_SIZE,
+		type DiffSummary
+	} from '$lib/components/diff_drawer'
+	import EditorDiffButton from './EditorDiffButton.svelte'
 	import {
 		clearLinkedAgentTools,
 		linkedAgentToolsForScope,
@@ -48,7 +55,6 @@
 	import { pageHeader } from '$lib/components/pageHeaderRegistry.svelte'
 	import { writable } from 'svelte/store'
 	import CenteredPage from './CenteredPage.svelte'
-	import { Button } from './common'
 	import FlowEditor from './flows/FlowEditor.svelte'
 	import ScriptEditorDrawer from './flows/content/ScriptEditorDrawer.svelte'
 	import WorkspaceScriptSettingsDrawer from './flows/content/WorkspaceScriptSettingsDrawer.svelte'
@@ -267,7 +273,7 @@
 	const phoneTopbar = $derived(ownsPageHeader && pageHeader.actionFold >= 2)
 
 	const diffEnabled = $derived(!!diffDrawer && customUi?.topBar?.diff !== false)
-	let diffSummary = $state<{ counts: ReturnType<typeof countDiffLines> } | undefined>()
+	let diffSummary = $state<DiffSummary>()
 	// The narrow bar (sessions) and the width-collapsed one have no room for a Diff
 	// button, so it moves into the menu ahead of Deployment History instead of
 	// dropping out of reach.
@@ -276,9 +282,7 @@
 		diffEnabled && diffSummary && diffInMenu
 			? [
 					{
-						displayName: diffSummary.counts
-							? `Diff +${diffSummary.counts.added} −${diffSummary.counts.removed}`
-							: 'Diff',
+						displayName: diffMenuLabel(diffSummary),
 						action: () => openDiffDrawer()
 					}
 				]
@@ -1540,7 +1544,7 @@
 		readFieldsRecursively(triggersState.triggers)
 		const timer = setTimeout(() => {
 			const after = prepareDiff(currentFlowDiff(), true).metadata
-			diffSummary = before !== after ? { counts: countDiffLines(before, after) } : undefined
+			diffSummary = summarizeDiff({ metadata: before }, { metadata: after })
 		}, 250)
 		return () => clearTimeout(timer)
 	})
@@ -1722,15 +1726,7 @@
 
 {#snippet diffButton()}
 	{#if diffEnabled && diffSummary && !diffInMenu}
-		<Button variant="default" unifiedSize={headerBtnSize} onclick={openDiffDrawer}>
-			Diff
-			{#if diffSummary.counts}
-				<span class="font-mono tabular-nums">
-					<span class="text-green-600 dark:text-green-400">+{diffSummary.counts.added}</span>
-					<span class="text-red-600 dark:text-red-400">−{diffSummary.counts.removed}</span>
-				</span>
-			{/if}
-		</Button>
+		<EditorDiffButton summary={diffSummary} unifiedSize={headerBtnSize} onclick={openDiffDrawer} />
 	{/if}
 {/snippet}
 

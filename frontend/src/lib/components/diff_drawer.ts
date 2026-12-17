@@ -28,6 +28,34 @@ export function countDiffLines(before: string, after: string) {
 	return { added, removed }
 }
 
+export type DiffSummary = { counts: ReturnType<typeof countDiffLines> }
+
+export function diffMenuLabel({ counts }: DiffSummary) {
+	return counts ? `Diff +${counts.added} −${counts.removed}` : 'Diff'
+}
+
+export function summarizeDiff(
+	before: { metadata: string; content?: string },
+	after: { metadata: string; content?: string }
+): DiffSummary | undefined {
+	const contentChanged = before.content !== after.content
+	const metadataChanged = before.metadata !== after.metadata
+	if (!contentChanged && !metadataChanged) return undefined
+
+	const content = contentChanged
+		? countDiffLines(before.content ?? '', after.content ?? '')
+		: { added: 0, removed: 0 }
+	const metadata = metadataChanged
+		? countDiffLines(before.metadata, after.metadata)
+		: { added: 0, removed: 0 }
+	return {
+		counts:
+			content && metadata
+				? { added: content.added + metadata.added, removed: content.removed + metadata.removed }
+				: undefined
+	}
+}
+
 export type DiffVersionOption = {
 	/** Opaque to the drawer — a script hash, a flow version id, an app version id. */
 	id: string

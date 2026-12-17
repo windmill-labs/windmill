@@ -69,11 +69,18 @@ export async function schemaAsEditorMounts(
 	language: SupportedLanguage | undefined,
 	content: string,
 	schema: unknown,
-	kind: Script['kind'] | undefined
+	kind: Script['kind'] | undefined,
+	isolated = false
 ): Promise<Schema> {
 	const copy: Schema = schema ? structuredClone(schema as Schema) : emptySchema()
 	const infer = async () => {
-		await inferArgs(language, content, copy, kind === 'preprocessor' ? 'preprocessor' : undefined)
+		await inferArgs(
+			language,
+			content,
+			copy,
+			kind === 'preprocessor' ? 'preprocessor' : undefined,
+			isolated
+		)
 		injectPartitionArg(copy, undefined, language, content)
 	}
 	try {
