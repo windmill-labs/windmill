@@ -740,6 +740,11 @@
 											{:else}
 												A superadmin can change this in the instance settings.
 											{/if}
+											{#if authentication_method === 'windmill'}
+												Behind Windmill login, its pages load the site's own files through a
+												short-lived link added to their address, so link them with relative URLs
+												(for example <code>./app.js</code>), not with the full route path.
+											{/if}
 										</Alert>
 									{:else if websitesOnInstanceOrigin}
 										<Alert type="warning" size="xs" title="Who can change this site">

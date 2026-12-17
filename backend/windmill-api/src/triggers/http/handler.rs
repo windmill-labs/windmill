@@ -144,6 +144,116 @@ fn serves_a_static_website(trigger: &TriggerRoute) -> bool {
     trigger.is_static_website && trigger.static_asset_config.is_some()
 }
 
+/// A sandboxed page has an opaque origin, so the browser sends no session cookie with the
+/// requests it makes for its own files. A website behind Windmill login therefore loads them
+/// through this path segment instead: `~<token>`, placed right after the route by a redirect
+/// once the visitor's session has been checked, and inherited by every relative URL. The
+/// token only opens this route's own files; it never carries the visitor's session.
+const STATIC_WEBSITE_ACCESS_PREFIX: char = '~';
+const STATIC_WEBSITE_ACCESS_TTL_SECS: i64 = 8 * 60 * 60;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StaticWebsiteAccessClaims {
+    /// Required, so that no other token signed with the internal secret reads as one.
+    wm_static_website: String,
+    workspace_id: String,
+    exp: i64,
+}
+
+async fn static_website_access_token(trigger: &TriggerRoute) -> Result<String> {
+    windmill_common::jwt::encode_with_internal_secret(StaticWebsiteAccessClaims {
+        wm_static_website: trigger.path.clone(),
+        workspace_id: trigger.workspace_id.clone(),
+        exp: chrono::Utc::now().timestamp() + STATIC_WEBSITE_ACCESS_TTL_SECS,
+    })
+    .await
+}
+
+/// How a request reached a static website behind Windmill login.
+enum StaticWebsiteAccess {
+    /// Not such a website: authentication is the route's own.
+    NotApplicable,
+    /// Through a valid `~<token>` segment, already removed from `wm_subpath`.
+    Token,
+    /// Without a valid token: the visitor's session decides. `subpath` is `wm_subpath` as
+    /// requested, a stale token segment included, to redirect from.
+    Session { subpath: Option<String> },
+}
+
+async fn take_static_website_access(
+    trigger: &TriggerRoute,
+    params: &mut HashMap<String, String>,
+) -> StaticWebsiteAccess {
+    if !serves_a_static_website(trigger)
+        || !matches!(trigger.authentication_method, AuthenticationMethod::Windmill)
+    {
+        return StaticWebsiteAccess::NotApplicable;
+    }
+    let subpath = params.get("wm_subpath").cloned();
+    let Some(token) = subpath
+        .as_deref()
+        .and_then(|s| s.split('/').next())
+        .and_then(|segment| segment.strip_prefix(STATIC_WEBSITE_ACCESS_PREFIX))
+    else {
+        return StaticWebsiteAccess::Session { subpath };
+    };
+    let valid = windmill_common::jwt::decode_with_internal_secret::<StaticWebsiteAccessClaims>(
+        token,
+    )
+    .await
+    .is_ok_and(|c| c.wm_static_website == trigger.path && c.workspace_id == trigger.workspace_id);
+    let rest = subpath
+        .as_deref()
+        .and_then(|s| s.split_once('/'))
+        .map(|(_, rest)| rest.to_string())
+        .filter(|rest| !rest.is_empty());
+    match rest {
+        Some(rest) => params.insert("wm_subpath".to_string(), rest),
+        None => params.remove("wm_subpath"),
+    };
+    if valid {
+        StaticWebsiteAccess::Token
+    } else {
+        StaticWebsiteAccess::Session { subpath }
+    }
+}
+
+/// The relative URL that puts `~<token>` right after the route, keeping the requested file
+/// and query. Relative, so it holds behind a proxy serving the API under another prefix.
+fn static_website_access_location(
+    raw_route_path: &str,
+    subpath: Option<&str>,
+    token: &str,
+    query: Option<&str>,
+) -> String {
+    let trailing = raw_route_path.ends_with('/');
+    let target = subpath
+        .map(|s| match s.split_once('/') {
+            Some((first, rest)) if first.starts_with(STATIC_WEBSITE_ACCESS_PREFIX) => rest,
+            None if s.starts_with(STATIC_WEBSITE_ACCESS_PREFIX) => "",
+            _ => s,
+        })
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{s}{}", if trailing { "/" } else { "" }))
+        .unwrap_or_default();
+    let location = match subpath {
+        // `.../site` resolves relative URLs from the parent directory.
+        None if !trailing => {
+            let route = raw_route_path.rsplit('/').next().unwrap_or_default();
+            format!("{route}/{STATIC_WEBSITE_ACCESS_PREFIX}{token}/{target}")
+        }
+        None => format!("{STATIC_WEBSITE_ACCESS_PREFIX}{token}/{target}"),
+        Some(s) => format!(
+            "{}{STATIC_WEBSITE_ACCESS_PREFIX}{token}/{target}",
+            "../".repeat(s.matches('/').count() + usize::from(trailing))
+        ),
+    };
+    match query.filter(|q| !q.is_empty()) {
+        Some(q) => format!("{location}?{q}"),
+        None => location,
+    }
+}
+
 /// A static website is never subject to an allowlist, its own included. It has
 /// no authentication of its own — the editor does not offer any — so it hands
 /// out public files that any non-browser client can already fetch, and
@@ -404,7 +514,13 @@ async fn get_http_route_trigger(
     db: &DB,
     user_db: UserDB,
     method: &http::Method,
-) -> Result<(TriggerRoute, String, HashMap<String, String>, ApiAuthed)> {
+) -> Result<(
+    TriggerRoute,
+    String,
+    HashMap<String, String>,
+    ApiAuthed,
+    StaticWebsiteAccess,
+)> {
     let http_method: HttpMethod = method.try_into()?;
 
     let requested_path = format!("/{}", route_path);
@@ -433,12 +549,15 @@ async fn get_http_route_trigger(
     let matchit::Match { value: trigger, params } =
         not_found_if_none(trigger_match, "Trigger", requested_path.as_str())?;
 
-    let params: HashMap<String, String> = params
+    let mut params: HashMap<String, String> = params
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
+    let static_website_access = take_static_website_access(trigger, &mut params).await;
 
-    let username_override = if let AuthenticationMethod::Windmill = trigger.authentication_method {
+    let username_override = if matches!(static_website_access, StaticWebsiteAccess::Token) {
+        None
+    } else if let AuthenticationMethod::Windmill = trigger.authentication_method {
         let opt_authed = if let Some(token) = token {
             auth_cache
                 .get_authed(Some(trigger.workspace_id.clone()), token, client_ip)
@@ -547,7 +666,13 @@ async fn get_http_route_trigger(
     // The run executes as the route's owner, but the caller's token is what started it.
     authed.token_prefix = caller_token_prefix.flatten();
 
-    Ok((trigger.clone(), route_path.to_string(), params, authed))
+    Ok((
+        trigger.clone(),
+        route_path.to_string(),
+        params,
+        authed,
+        static_website_access,
+    ))
 }
 
 async fn route_job(
@@ -561,9 +686,10 @@ async fn route_job(
     headers: HeaderMap,
     args: RawHttpTriggerArgs,
 ) -> std::result::Result<impl IntoResponse, Response> {
-    let route_path = route_path.to_path().trim_end_matches("/");
+    let raw_route_path = route_path.to_path();
+    let route_path = raw_route_path.trim_end_matches("/");
 
-    let (trigger, called_path, params, authed) = get_http_route_trigger(
+    let (trigger, called_path, params, authed, static_website_access) = get_http_route_trigger(
         route_path,
         &auth_cache,
         token.as_ref(),
@@ -578,6 +704,34 @@ async fn route_job(
     // Publish before anything else can fail: the CORS middleware stamps this
     // response either way, and it must reflect the trigger actually served.
     cors_policy.publish(&trigger, routable_method(&args.0.metadata.method), &headers);
+
+    if let StaticWebsiteAccess::Session { subpath } = &static_website_access {
+        let navigation = headers
+            .get("sec-fetch-mode")
+            .is_some_and(|mode| mode == "navigate");
+        if navigation
+            && args.0.metadata.method == http::Method::GET
+            && !static_website_on_instance_origin(&db, &trigger.workspace_id).await
+        {
+            let token = static_website_access_token(&trigger)
+                .await
+                .map_err(|e| e.into_response())?;
+            let location = static_website_access_location(
+                raw_route_path,
+                subpath.as_deref(),
+                &token,
+                args.0.metadata.query.as_deref(),
+            );
+            return Ok((
+                StatusCode::FOUND,
+                [
+                    (http::header::LOCATION, location),
+                    (http::header::CACHE_CONTROL, "no-store".to_string()),
+                ],
+            )
+                .into_response());
+        }
+    }
 
     if trigger.script_path.is_empty() && trigger.static_asset_config.is_none() {
         return Err(Error::NotFound(format!(
@@ -767,6 +921,10 @@ async fn route_job(
             }
             if !matches!(trigger.authentication_method, AuthenticationMethod::None) {
                 response_headers.insert("cache-control", "private, no-cache".parse().unwrap());
+            }
+            if !matches!(static_website_access, StaticWebsiteAccess::NotApplicable) {
+                // The page's address carries its access token.
+                response_headers.insert("referrer-policy", "no-referrer".parse().unwrap());
             }
             if let Some(ref e_tag) = s3_object.meta.e_tag {
                 let e_tag = served_etag(e_tag, trigger.is_static_website && sandboxed);
@@ -985,5 +1143,29 @@ async fn route_job(
         )
         .await
         .map_err(|e| e.into_response()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::static_website_access_location as location;
+
+    /// Each case resolves, against the requested URL, to `<route>/~T/<file>`.
+    #[test]
+    fn access_redirect_keeps_the_requested_file() {
+        assert_eq!(location("ws/site", None, "T", None), "site/~T/");
+        assert_eq!(location("ws/site/", None, "T", None), "~T/");
+        assert_eq!(location("ws/site/app", Some("app"), "T", None), "~T/app");
+        assert_eq!(
+            location("ws/site/a/b.html", Some("a/b.html"), "T", Some("x=1")),
+            "../~T/a/b.html?x=1"
+        );
+        assert_eq!(location("ws/site/a/", Some("a"), "T", None), "../~T/a/");
+        // A stale token is replaced, not nested.
+        assert_eq!(location("ws/site/~old", Some("~old"), "T", None), "~T/");
+        assert_eq!(
+            location("ws/site/~old/a/b.html", Some("~old/a/b.html"), "T", None),
+            "../../~T/a/b.html"
+        );
     }
 }
