@@ -196,6 +196,18 @@
 		}
 	}
 
+	function scopePreview(toolset: McpToolset): string {
+		if (
+			toolset.scripts.length === 1 &&
+			toolset.scripts[0] === '*' &&
+			toolset.flows.length === 1 &&
+			toolset.flows[0] === '*'
+		) {
+			return 'all scripts and flows'
+		}
+		const patterns = Array.from(new Set([...toolset.scripts, ...toolset.flows]))
+		return patterns.join(', ')
+	}
 </script>
 
 <SearchItems
@@ -235,6 +247,11 @@
 				</div>
 				{#if row.summary}
 					<div class="text-secondary text-xs truncate text-left font-light">{row.path}</div>
+				{/if}
+				{#if row.scripts.length > 0 || row.flows.length > 0}
+					<div class="text-secondary text-xs truncate text-left font-light">
+						tools: {scopePreview(row)}
+					</div>
 				{/if}
 			</a>
 

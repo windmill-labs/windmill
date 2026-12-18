@@ -263,8 +263,8 @@
 								disabled={isEdit && !canEdit}
 							/>
 							<p class="text-2xs text-secondary">
-								Folder and extra permissions on this path control who can connect to this MCP
-								server.
+								Users with access to this path (via folder or extra permissions) can connect to this
+								MCP server as themselves.
 							</p>
 							{#if endpointUrl}
 								<p class="text-2xs text-hint truncate">
