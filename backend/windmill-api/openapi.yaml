@@ -17519,6 +17519,9 @@ paths:
                           type: string
                         content:
                           type: string
+                        hash:
+                          type: string
+                          description: The version a script runnable is locked to.
                         deployed_by:
                           type: string
                           description: Who deployed the version of a runnable named by path that would run.
@@ -18213,6 +18216,9 @@ paths:
                 #flow: flow/<path>
                 path:
                   type: string
+                hash:
+                  type: string
+                  description: "The version of a `script/<path>` runnable to run. Honored in preview only: a deployed app runs the version its policy pins."
                 version:
                   type: integer
                 args: {}
