@@ -182,26 +182,6 @@
 		on:close={() => drawer?.closeDrawer()}
 	>
 		{#snippet actions()}
-			{#if isEdit && onConnect}
-				<Button
-					variant="default"
-					unifiedSize="sm"
-					startIcon={{ icon: Plug }}
-					onclick={() => onConnect?.(originalPath)}
-				>
-					Connect
-				</Button>
-			{/if}
-			<Button
-				variant="default"
-				unifiedSize="sm"
-				startIcon={{ icon: Eye }}
-				loading={previewLoading}
-				disabled={!hasSelection}
-				onclick={handlePreviewTools}
-			>
-				Preview tools
-			</Button>
 			{#if isEdit}
 				<Toggle
 					checked={enabled}
@@ -267,9 +247,21 @@
 								MCP server as themselves.
 							</p>
 							{#if endpointUrl}
-								<p class="text-2xs text-hint truncate">
-									Endpoint URL: <code class="text-secondary">{endpointUrl}</code>
-								</p>
+								<div class="flex items-center justify-between gap-2">
+									<p class="text-2xs text-hint truncate">
+										Endpoint URL: <code class="text-secondary">{endpointUrl}</code>
+									</p>
+									{#if isEdit && onConnect}
+										<Button
+											variant="subtle"
+											unifiedSize="xs"
+											startIcon={{ icon: Plug }}
+											onclick={() => onConnect?.(originalPath)}
+										>
+											Connect
+										</Button>
+									{/if}
+								</div>
 							{/if}
 						</div>
 
@@ -307,6 +299,18 @@
 				</Section>
 
 				<Section label="Exposed scripts and flows">
+					{#snippet action()}
+						<Button
+							variant="default"
+							unifiedSize="sm"
+							startIcon={{ icon: Eye }}
+							loading={previewLoading}
+							disabled={!hasSelection}
+							onclick={handlePreviewTools}
+						>
+							Preview tools
+						</Button>
+					{/snippet}
 					<div
 						class="flex flex-col gap-2 {isEdit && !canEdit
 							? 'pointer-events-none opacity-70'
