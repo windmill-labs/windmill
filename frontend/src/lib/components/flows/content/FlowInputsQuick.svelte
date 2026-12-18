@@ -291,7 +291,7 @@
 	{#if !quick && (availableScripts.length || source === 'inline')}
 		{#if mixed}
 			<div class="h-6 shrink-0 px-3 flex items-center text-xs font-medium text-secondary"
-				>Inline scripts</div
+				>New script</div
 			>
 		{/if}
 		{#if openScriptSettings}

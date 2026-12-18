@@ -17,7 +17,7 @@
 	value={lang}
 	label={`Generate "${funcDesc}" in ${lang}`}
 	title="Generate a {lang} script"
-	description="Windmill AI uses your search text as instructions to write an inline {lang} script."
+	description="Windmill AI uses your search text as instructions to write a {lang} script for this flow."
 	{selected}
 	icon={{ icon: Wand2, classes: 'text-ai' }}
 	onSelect={() => dispatch('click')}

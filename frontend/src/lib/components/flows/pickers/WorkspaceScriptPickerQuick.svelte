@@ -192,7 +192,8 @@
 	}
 
 	export function getBreadcrumb() {
-		return picker?.getBreadcrumb()
+		const breadcrumb = picker?.getBreadcrumb()
+		return breadcrumb && { ...breadcrumb, depth: scope.length }
 	}
 
 	export function highlight(key: string) {

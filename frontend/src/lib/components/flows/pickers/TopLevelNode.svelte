@@ -4,10 +4,10 @@
 	import {
 		BotIcon,
 		Building,
-		CheckCircle2,
 		Code,
 		GitBranch,
 		Globe,
+		Hand,
 		MessageCircleQuestion,
 		Plug,
 		Puzzle,
@@ -40,9 +40,9 @@
 			icon: Puzzle,
 			description: 'Browse integrations to send a message, upload a file or call an API.'
 		},
-		'Inline script': {
+		'New script': {
 			icon: Code,
-			description: 'Choose a language and write code directly in this step.'
+			description: 'Choose a language and write a script directly in this flow.'
 		},
 		Workspace: {
 			icon: Building,
@@ -66,7 +66,7 @@
 				'Runs first, right after Input. Checks for new items on a schedule and skips the flow if there are none.'
 		},
 		'Ask for approval': {
-			icon: CheckCircle2,
+			icon: Hand,
 			description: 'Pause the flow until someone approves, rejects or submits a response.'
 		},
 		Flow: {
@@ -103,7 +103,8 @@
 		'AI Decision': {
 			icon: Scale,
 			iconClass: 'text-ai',
-			description: 'Ask a model to classify or score an input and give each answer a probability.'
+			description:
+				'Ask a model to classify or score an input. You can use its answer in a branch condition.'
 		},
 		'AI Sandbox': {
 			icon: BotIcon,

@@ -151,7 +151,8 @@
 		// Forking adds inline code to the flow, which a compose role cannot author.
 		if (customUi?.scriptFork != false && !composeOnlyFlows) {
 			items.push({
-				displayName: 'Fork into an inline script',
+				displayName: 'Fork into a new script',
+				tooltip: 'Edit a copy in this step without changing the original script.',
 				icon: GitFork,
 				action: () => dispatch('fork')
 			})

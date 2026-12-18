@@ -13,6 +13,7 @@
 		type Snippet
 	} from 'svelte'
 	import { integrationDisplayName } from '$lib/components/resourceTypeDisplay'
+	import { slidePage } from '$lib/components/common/modal/PagedContent.svelte'
 	import type { HubView, StepSource } from '../pickers/model'
 	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
@@ -149,6 +150,7 @@
 	const atRoot = $derived(page.name === 'home')
 	const funcDesc = $derived(searchText ?? '')
 	const query = $derived(funcDesc.trim().toLowerCase())
+	const atStepHome = $derived(atRoot && !toolMode && !query)
 	let restore: Previous | undefined
 	let input: TextInput | undefined = $state()
 	let picker: HTMLElement | undefined = $state()
@@ -314,7 +316,7 @@
 	// Only the search field forwards keys. Focused buttons keep their native activation.
 	async function onKeyDown(event: KeyboardEvent) {
 		if (event.isComposing || !picker) return
-		if (showDetails.val && (event.key === 'PageDown' || event.key === 'PageUp')) {
+		if (!atStepHome && showDetails.val && (event.key === 'PageDown' || event.key === 'PageUp')) {
 			event.preventDefault()
 			event.stopPropagation()
 			keyboardExpanded = event.key === 'PageDown'
@@ -463,20 +465,25 @@
 		if (sandboxEntry) entries.push(sandboxEntry)
 		return entries
 	})
+	const decisionEntry = $derived(
+		aiEntries.find((entry) => 'insert' in entry && entry.insert === 'aidecision')
+	)
 	const groupEntries = $derived.by(() => {
 		if (page.name === 'loops') return loopEntries
-		if (page.name === 'branches') return branchEntries
+		if (page.name === 'branches')
+			return decisionEntry ? [...branchEntries, decisionEntry] : branchEntries
 		if (page.name === 'ai') return aiEntries
 	})
-	const homeEntries = $derived.by(() => {
-		const entries: Entry[] = []
-		if (hubEnabled) entries.push({ label: 'Hub', page: 'hub' })
-		if (!composeOnlyFlows) entries.push({ label: 'Inline script', page: 'inline' })
-		entries.push({
+	const homeSections = $derived.by(() => {
+		const actions: Entry[] = []
+		if (hubEnabled) actions.push({ label: 'Hub', page: 'hub' })
+		if (!composeOnlyFlows) actions.push({ label: 'New script', page: 'inline' })
+		actions.push({
 			label: 'Workspace',
 			hint: ['Scripts', showFlows && 'flows', showAgents && 'AI agents'].filter(Boolean).join(', '),
 			page: 'workspace'
 		})
+		const entries: Entry[] = []
 		if (toolMode) {
 			entries.push(
 				{ label: 'MCP', tool: 'pickMcpTool' },
@@ -489,7 +496,11 @@
 		} else {
 			entries.push(
 				{ label: 'Loops', hint: 'For each or while', page: 'loops' },
-				{ label: 'Branches', hint: 'Run one or all', page: 'branches' },
+				{
+					label: 'Branches',
+					hint: decisionEntry ? 'One, all or AI decision' : 'Run one or all',
+					page: 'branches'
+				},
 				{ label: 'Ask for approval', hint: 'Or collect input', page: 'approval' }
 			)
 			if (aiEntries.length)
@@ -505,10 +516,13 @@
 				})
 			if (stop) entries.push({ label: 'End flow', page: 'home' })
 		}
-		return entries
+		return [
+			{ label: 'Actions', items: actions },
+			{ label: toolMode ? 'Tools' : 'Flow control', items: entries }
+		]
 	})
 	const entries = $derived.by(() => {
-		const items = groupEntries ?? [...homeEntries]
+		const items = groupEntries ?? homeSections.flatMap((section) => section.items)
 		if (!query) return items
 		if (atRoot && !toolMode) {
 			if (includeTriggers)
@@ -528,6 +542,7 @@
 			}
 			return (
 				item.label.toLowerCase().includes(query) ||
+				('page' in item && item.page === 'inline' && 'inline script'.startsWith(query)) ||
 				('page' in item &&
 					item.page === 'workspace' &&
 					('scripts'.startsWith(query) || (showFlows && 'flows'.startsWith(query)))) ||
@@ -558,7 +573,7 @@
 			case 'hub':
 				return 'Hub'
 			case 'inline':
-				return 'Inline script'
+				return 'New script'
 			case 'workspace':
 				return 'Workspace'
 			case 'loops':
@@ -612,27 +627,49 @@
 </script>
 
 {#snippet navigation(hints: Partial<Record<PageName, Snippet | string>> = {})}
-	{#each entries as entry (entry.label)}
-		<TopLevelNode
-			label={entry.label}
-			hint={('page' in entry && hints[entry.page]) || entry.hint}
-			chevron={'page' in entry}
-			selected={selected === entry.label}
-			onSelect={() => choose(entry)}
-		/>
+	{#snippet rows(items: Entry[])}
+		{#each items as entry (entry.label)}
+			<TopLevelNode
+				label={entry.label}
+				hint={('page' in entry && hints[entry.page]) || entry.hint}
+				chevron={'page' in entry}
+				selected={selected === entry.label}
+				onSelect={() => choose(entry)}
+			/>
+		{:else}
+			{#if !atRoot}
+				<div class="text-xs text-secondary py-3 px-2" role="status">No matching steps.</div>
+			{/if}
+		{/each}
+	{/snippet}
+	{#if atStepHome}
+		{#each homeSections as section, i (section.label)}
+			<div
+				role="group"
+				aria-label={section.label}
+				class="flex shrink-0 flex-col gap-1 [@media(max-height:544px)]:gap-0"
+			>
+				<span
+					class="px-3 pb-1 text-xs font-normal leading-tight text-tertiary {i === 0
+						? 'pt-1'
+						: 'pt-3'} [@media(max-height:544px)]:py-0"
+					aria-hidden="true">{section.label}</span
+				>
+				{@render rows(section.items)}
+			</div>
+		{/each}
 	{:else}
-		{#if !atRoot}
-			<div class="text-xs text-secondary py-3 px-2" role="status">No matching steps.</div>
-		{/if}
-	{/each}
+		{@render rows(entries)}
+	{/if}
 {/snippet}
 
 <div
 	bind:this={picker}
 	id="flow-editor-insert-module"
-	class="flex flex-col h-full gap-1 max-w-full [&_[role=option]]:duration-0 [&_[role=presentation]]:duration-0 {small
-		? 'w-[420px]'
-		: 'w-[460px]'}"
+	data-step-home={atStepHome || undefined}
+	class="flex flex-col h-full min-h-0 gap-1 max-w-full overflow-clip [overflow-clip-margin:8px] [&_[role=option]]:duration-0 [&_[role=presentation]]:duration-0 {atStepHome
+		? '[@media(max-height:544px)]:[&_[data-step-result]]:h-7 [@media(max-height:544px)]:[&_[data-step-list]]:py-0'
+		: ''} {small ? 'w-[420px]' : 'w-[460px]'}"
 	onwheel={(e) => {
 		e.stopPropagation()
 	}}
@@ -759,7 +796,7 @@
 							<ToggleButton size="xs" value="hub" label="Hub" {item} />
 						{/if}
 						{#if !composeOnlyFlows}
-							<ToggleButton size="xs" value="inline" label="Inline script" {item} />
+							<ToggleButton size="xs" value="inline" label="New script" {item} />
 						{/if}
 						<ToggleButton size="xs" value="workspace" label="Workspace" {item} />
 					{/snippet}
@@ -768,38 +805,41 @@
 		</div>
 	{/if}
 
-	<div class="flex flex-col grow min-h-0">
-		<!-- Keep the toggle reachable by Tab before the potentially long list of results. -->
-		<div class="relative order-last mx-0.5 shrink-0 flex justify-end">
-			{#if showDetails.val}
-				{#key refreshCount.val}
-					<StepPreview
-						{keyboardExpanded}
-						data={source === 'workspace' ? workspacePicker?.getPreview() : active?.dataset}
-						onRestore={(key) => {
-							if (source === 'workspace') workspacePicker?.highlight(key)
-							else inspect(picker?.querySelector(`[data-step-result="${CSS.escape(key)}"]`) ?? null)
-						}}
-						workspace={ws ?? ''}
-						hubCode={customUi?.hubCode !== false && $roleCaps.code}
-					/>
-				{/key}
-			{/if}
-			<Button
-				variant="subtle"
-				unifiedSize="sm"
-				iconOnly={showDetails.val}
-				endIcon={{ icon: showDetails.val ? ChevronDown : ChevronUp, props: { size: 14 } }}
-				wrapperClasses={showDetails.val ? 'absolute bottom-0 right-0 z-20' : ''}
-				btnClasses="gap-1 pr-2 font-normal text-tertiary"
-				title={showDetails.val ? detailsLabel : undefined}
-				aria-label={detailsLabel}
-				aria-expanded={showDetails.val}
-				onClick={toggleDetails}
-			>
-				{detailsLabel}
-			</Button>
-		</div>
+	<div use:slidePage={previous.length + (folder?.depth ?? 0)} class="flex flex-col grow min-h-0">
+		{#if !atStepHome}
+			<!-- Keep the toggle reachable by Tab before the potentially long list of results. -->
+			<div class="relative order-last mx-0.5 shrink-0 flex justify-end">
+				{#if showDetails.val}
+					{#key refreshCount.val}
+						<StepPreview
+							{keyboardExpanded}
+							data={source === 'workspace' ? workspacePicker?.getPreview() : active?.dataset}
+							onRestore={(key) => {
+								if (source === 'workspace') workspacePicker?.highlight(key)
+								else
+									inspect(picker?.querySelector(`[data-step-result="${CSS.escape(key)}"]`) ?? null)
+							}}
+							workspace={ws ?? ''}
+							hubCode={customUi?.hubCode !== false && $roleCaps.code}
+						/>
+					{/key}
+				{/if}
+				<Button
+					variant="subtle"
+					unifiedSize="sm"
+					iconOnly={showDetails.val}
+					endIcon={{ icon: showDetails.val ? ChevronDown : ChevronUp, props: { size: 14 } }}
+					wrapperClasses={showDetails.val ? 'absolute bottom-0 right-0 z-20' : ''}
+					btnClasses="gap-1 pr-2 font-normal text-tertiary"
+					title={showDetails.val ? detailsLabel : undefined}
+					aria-label={detailsLabel}
+					aria-expanded={showDetails.val}
+					onClick={toggleDetails}
+				>
+					{detailsLabel}
+				</Button>
+			</div>
+		{/if}
 		{#if source === 'workspace'}
 			{#key ws}
 				<WorkspaceScriptPickerQuick

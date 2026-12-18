@@ -20,7 +20,7 @@
 
 <Popover
 	portal={portalTarget()}
-	contentClasses="p-2 max-w-lg h-[480px] bg-surface"
+	contentClasses="p-2 max-w-lg h-[480px] has-[[data-step-home]]:h-auto flex flex-col bg-surface"
 	class="inline-block"
 	usePointerDownOutside
 	floatingConfig={{

@@ -59,7 +59,7 @@
 	id={`flow-editor-new-${lang}`}
 	value={lang}
 	label={card && lang === 'bun' ? 'TypeScript' : label}
-	title={`${label} · ${kind === 'trigger' ? 'Inline trigger' : lang === 'claudesandbox' || lang === 'pisandbox' ? 'AI Sandbox' : 'Inline script'}`}
+	title={`${label} · ${kind === 'trigger' ? 'New trigger script' : lang === 'claudesandbox' || lang === 'pisandbox' ? 'AI Sandbox' : 'New script'}`}
 	{description}
 	{card}
 	{selected}
