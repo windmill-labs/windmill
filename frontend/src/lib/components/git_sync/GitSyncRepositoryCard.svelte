@@ -99,6 +99,9 @@
 	function setAiReviewPrs(v: boolean) {
 		if (repo) repo.ai_review_prs = v
 	}
+	function setFailCiTestsCheckWithoutWorkspace(v: boolean) {
+		if (repo) repo.fail_ci_tests_check_without_workspace = v
+	}
 	function setPromotionOpenPrs(v: boolean) {
 		if (repo) repo.promotion_open_prs = v
 	}
@@ -185,6 +188,18 @@
 					: !$copilotInfo.defaultModel
 						? 'Set a default model in the workspace AI settings first.'
 						: undefined
+	)
+
+	// Why failing the CI tests check without a workspace cannot be turned on, or undefined when it can.
+	// Forks copy only the primary sync repository, so on another one no fork's branch could pass.
+	const failCiTestsCheckBlocker = $derived(
+		!$enterpriseLicense
+			? 'Requires an enterprise license.'
+			: isSecondary
+				? 'Only available on the primary sync repository, the only one forks sync to.'
+				: !repo?.auto_pull?.enabled
+					? 'Requires automatic deploy from Git to be enabled above: it delivers the pull request events.'
+					: undefined
 	)
 
 	const MS_PER_DAY = 86_400_000
@@ -928,6 +943,27 @@
 											{/snippet}
 										</Toggle>
 									</div>
+									{#if isGithubApp}
+										<div class="mt-1">
+											<Toggle
+												disabled={!repo.fail_ci_tests_check_without_workspace &&
+													failCiTestsCheckBlocker != undefined}
+												checked={repo.fail_ci_tests_check_without_workspace ?? false}
+												options={{
+													right:
+														'Fail the Windmill CI tests check on pull requests without a workspace',
+													rightTooltip:
+														failCiTestsCheckBlocker ??
+														"Only blocks merging if a branch rule on GitHub requires this check. The check fails, instead of being skipped, on pull requests to the tracked branch that don't come from the branch of an existing fork or dev workspace. That includes pull requests from contributors' forks of the repository and Windmill's own promotion pull requests (wm_deploy/**). Pull requests already open update on their next push or reopen."
+												}}
+												on:change={(e) => setFailCiTestsCheckWithoutWorkspace(e.detail)}
+											>
+												{#snippet right()}
+													{#if !$enterpriseLicense}<EEOnly />{/if}
+												{/snippet}
+											</Toggle>
+										</div>
+									{/if}
 								{/if}
 								{#if !hasManagedCredential && !loadingResourceInfo}
 									<div class="mt-2">

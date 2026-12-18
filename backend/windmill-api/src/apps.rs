@@ -79,7 +79,7 @@ use windmill_common::{
         RunOrigin,
     },
     runnable_ref::RunnableRef,
-    scripts::ScriptLang,
+    scripts::{ScriptHash, ScriptLang},
     triggers::TriggerMetadata,
     user_drafts::{overlay_or_draft_only, DraftUserRef, UserDraftItemKind, WithDraftOverlay},
     users::username_to_permissioned_as,
@@ -541,6 +541,10 @@ pub struct PolicyTriggerableInputs {
     /// chose to read with the viewer's rights.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     viewer_data_access: bool,
+    /// The script version a `script/<path>` runnable runs, as a flow step's `hash` pins it.
+    /// A run refuses a hash that is not a version of that path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hash: Option<ScriptHash>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -2405,6 +2409,9 @@ struct AppRunnableView {
     language: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<String>,
+    /// The version a script runnable is locked to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hash: Option<String>,
     /// Who deployed the version of a runnable named by path that would run.
     #[serde(skip_serializing_if = "Option::is_none")]
     deployed_by: Option<String>,
@@ -2439,6 +2446,7 @@ fn app_inline_runnables(value: &serde_json::Value) -> Vec<AppRunnableView> {
                                 path: None,
                                 language,
                                 content: Some(content),
+                                hash: None,
                                 deployed_by: None,
                             });
                         }
@@ -2583,7 +2591,11 @@ async fn readable_app_version(
 }
 
 fn runnable_label(key: &str) -> String {
-    key.replacen('/', " ", 1)
+    match key.strip_prefix("script/").and_then(split_pinned_script) {
+        // The hash's last characters, as the UI's badge shows them.
+        Some((path, hash)) => format!("script {path} (locked to {})", &hash.to_string()[10..]),
+        None => key.replacen('/', " ", 1),
+    }
 }
 
 /// What a viewer reads before approving an app's version to run as them (`run_approval`).
@@ -2603,12 +2615,17 @@ async fn get_app_run_approval(
     let mut runnables = inline.clone();
     runnables.extend(review.pins.iter().map(|(key, pin)| {
         let (kind, runnable_path) = key.split_once('/').unwrap_or(("script", key));
+        let (runnable_path, hash) = match split_pinned_script(runnable_path) {
+            Some((path, hash)) if kind == "script" => (path, Some(hash.to_string())),
+            _ => (runnable_path, None),
+        };
         AppRunnableView {
             kind: kind.to_string(),
             name: runnable_path.to_string(),
             path: Some(runnable_path.to_string()),
             language: None,
             content: None,
+            hash,
             deployed_by: pin.deployer.as_ref().map(|(by, _)| by.clone()),
         }
     }));
@@ -3583,6 +3600,18 @@ pub(crate) async fn validate_operator_composed_app(
             ));
         }
     }
+    // Each version carries its own grants. A deployed app runs the policy's pins and the editor's
+    // preview the value's. A draft's policy is stale and rebuilt on deploy, so only its value counts.
+    let mut pinned: Vec<ScriptHash> = policy
+        .as_deref()
+        .filter(|_| write != BuilderAppWrite::Draft)
+        .and_then(|p| p.triggerables_v2.as_ref())
+        .into_iter()
+        .flat_map(|t| t.values().filter_map(|t| t.hash))
+        .collect();
+    if let Some(value) = value {
+        pinned.extend(app_value_pinned_scripts(value)?.into_iter().map(|(_, h)| h));
+    }
     let referenced = check_operator_composed_app(write, raw_app, value, policy)?;
     // A Hub path has no workspace row to be readable in: it is held to the rule for naming one.
     let mut in_workspace = Vec::with_capacity(referenced.len());
@@ -3599,7 +3628,76 @@ pub(crate) async fn validate_operator_composed_app(
     }
     windmill_api_auth::composed::check_builder_can_name_hub(&hub_runnables, authed, db, w_id)
         .await?;
-    require_runnables_readable(authed, db, user_db, w_id, in_workspace).await
+    require_runnables_readable(authed, db, user_db, w_id, in_workspace).await?;
+    require_pinned_versions_readable(authed, user_db, w_id, pinned).await
+}
+
+/// The triggerable key and locked version of each script runnable of a raw app's value.
+fn app_value_pinned_scripts(value: &RawValue) -> Result<Vec<(String, ScriptHash)>> {
+    let value: serde_json::Value =
+        serde_json::from_str(&strip_json_nul(value.get())).map_err(to_anyhow)?;
+    value
+        .get("runnables")
+        .and_then(|r| r.as_object())
+        .into_iter()
+        .flatten()
+        .filter(|(_, r)| r.get("runType").and_then(|t| t.as_str()) == Some("script"))
+        .filter_map(|(id, r)| {
+            let path = r.get("path").and_then(|p| p.as_str()).unwrap_or_default();
+            Some((format!("{id}:script/{path}"), r.get("hash")?.as_str()?))
+        })
+        .map(|(key, h)| {
+            windmill_common::scripts::to_i64(h)
+                .map(|h| (key, ScriptHash(h)))
+                .map_err(|e| Error::BadRequest(format!("Invalid script version {h}: {e}")))
+        })
+        .collect()
+}
+
+/// A client that predates version locks (an older CLI, a tab open across an upgrade) keeps a
+/// runnable's `hash` in the value but derives a policy without it, and a run reads the policy:
+/// unfilled, the app would run the latest version while its editor shows it locked.
+fn fill_policy_pins(value: &RawValue, policy: &mut Policy) -> Result<()> {
+    let Some(triggerables) = policy.triggerables_v2.as_mut() else {
+        return Ok(());
+    };
+    for (key, hash) in app_value_pinned_scripts(value)? {
+        if let Some(inputs) = triggerables.get_mut(&key) {
+            inputs.hash.get_or_insert(hash);
+        }
+    }
+    Ok(())
+}
+
+async fn require_pinned_versions_readable(
+    authed: &ApiAuthed,
+    user_db: &UserDB,
+    w_id: &str,
+    mut pinned: Vec<ScriptHash>,
+) -> Result<()> {
+    if pinned.is_empty() {
+        return Ok(());
+    }
+    pinned.sort_by_key(|h| h.0);
+    pinned.dedup();
+    let mut tx = user_db.clone().begin(authed).await?;
+    for hash in pinned {
+        let readable = sqlx::query_scalar!(
+            "SELECT EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND hash = $2)",
+            w_id,
+            hash.0,
+        )
+        .fetch_one(&mut *tx)
+        .await?
+        .unwrap_or(false);
+        if !readable {
+            return Err(Error::PermissionDenied(format!(
+                "Script version {hash} does not exist or is not readable by you"
+            )));
+        }
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 fn policy_runs_as_another(policy: &Policy, authed: &ApiAuthed) -> bool {
@@ -4096,6 +4194,7 @@ async fn create_app_internal<'a>(
     };
     if raw_app {
         validate_raw_app_value(&app.value.0)?;
+        fill_policy_pins(&app.value.0, &mut app.policy)?;
     }
     windmill_common::worker::check_deno_enabled_in_app(w_id, &app.value.0)?;
     windmill_common::worker::check_ansible_enabled_in_app(&app.value.0)?;
@@ -5191,6 +5290,9 @@ async fn update_app_internal<'a>(
     if raw_app {
         if let Some(value) = ns.value.as_ref() {
             validate_raw_app_value(&value.0)?;
+            if let Some(policy) = ns.policy.as_mut() {
+                fill_policy_pins(&value.0, policy)?;
+            }
         }
     }
     if let Some(value) = ns.value.as_ref() {
@@ -5870,6 +5972,9 @@ pub struct ExecuteApp {
     // - flow: flow/<path>
     pub path: Option<String>,
     pub component: String,
+    /// Preview only: the version of the `script/<path>` runnable to run, as its pin in the app
+    /// being edited names it. A deployed app takes its pin from the policy.
+    pub hash: Option<ScriptHash>,
     pub raw_code: Option<RawCode>,
     // if set, the app is executed as viewer with the given static fields
     pub force_viewer_static_fields: Option<StaticFields>,
@@ -6095,16 +6200,24 @@ struct RunnablePin {
 /// app runs by path, at whatever is deployed there when it runs. Keyed as a run resolves them
 /// (`execute_component` looks `{component}:{path}` up with an unrestricted component, so each
 /// suffix after a colon is a candidate). Hub scripts are pinned by their path already.
+/// A script pinned to a version is keyed by it too: two runnables can pin one path differently.
 fn declared_runnables(policy: &Policy) -> BTreeSet<String> {
     policy
         .triggerables_v2
         .iter()
-        .flat_map(|t| t.keys())
-        .chain(policy.triggerables.iter().flat_map(|t| t.keys()))
-        .flat_map(|key| {
-            std::iter::once(key.as_str()).chain(key.match_indices(':').map(|(i, _)| &key[i + 1..]))
+        .flat_map(|t| t.iter().map(|(key, inputs)| (key, inputs.hash)))
+        .chain(
+            policy
+                .triggerables
+                .iter()
+                .flat_map(|t| t.keys().map(|key| (key, None))),
+        )
+        .flat_map(|(key, hash)| {
+            std::iter::once(key.as_str())
+                .chain(key.match_indices(':').map(|(i, _)| &key[i + 1..]))
+                .map(move |candidate| (candidate, hash))
         })
-        .filter_map(|candidate| match candidate.strip_prefix("agent/") {
+        .filter_map(|(candidate, hash)| match candidate.strip_prefix("agent/") {
             Some(agent) => {
                 let agent = agent.strip_prefix('/').unwrap_or(agent);
                 (!agent.is_empty()).then(|| format!("agent/{agent}"))
@@ -6112,13 +6225,29 @@ fn declared_runnables(policy: &Policy) -> BTreeSet<String> {
             None => RunnableRef::from_prefixed(candidate)
                 .ok()
                 .filter(|r| r.hub_id().is_none())
-                .map(|r| pin_key(r.is_flow(), r.path())),
+                .map(|r| match hash {
+                    Some(hash) if !r.is_flow() => pinned_script_key(r.path(), hash),
+                    _ => pin_key(r.is_flow(), r.path()),
+                }),
         })
         .collect()
 }
 
 fn pin_key(is_flow: bool, path: &str) -> String {
     format!("{}/{path}", if is_flow { "flow" } else { "script" })
+}
+
+fn pinned_script_key(path: &str, hash: ScriptHash) -> String {
+    format!("script/{path}@{hash}")
+}
+
+/// The path and version of a `pinned_script_key` without its `script/`.
+fn split_pinned_script(key_path: &str) -> Option<(&str, ScriptHash)> {
+    let (path, hash) = key_path.rsplit_once('@')?;
+    Some((
+        path,
+        ScriptHash(windmill_common::scripts::to_i64(hash).ok()?),
+    ))
 }
 
 /// What an agent's pin covers: its resource value, which says what it runs.
@@ -6138,8 +6267,32 @@ async fn current_pins(
             .map(str::to_string)
             .collect()
     };
-    let (scripts, flows) = (paths("script/"), paths("flow/"));
+    let (mut scripts, flows) = (paths("script/"), paths("flow/"));
     let mut pins = BTreeMap::new();
+    let mut pinned = vec![];
+    scripts.retain(|p| match split_pinned_script(p) {
+        Some((_, hash)) => {
+            pinned.push((format!("script/{p}"), hash));
+            false
+        }
+        None => true,
+    });
+    for (key, hash) in pinned {
+        let deployer: Option<(String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+            "SELECT created_by, created_at FROM script WHERE hash = $1 AND workspace_id = $2",
+        )
+        .bind(hash.0)
+        .bind(w_id)
+        .fetch_optional(db)
+        .await?;
+        // A pin to a version this workspace lacks fails when it runs: nothing to approve.
+        if let Some(deployer) = deployer {
+            pins.insert(
+                key,
+                RunnablePin { version: hash.0, deployer: Some(deployer) },
+            );
+        }
+    }
     if !scripts.is_empty() {
         let rows: Vec<(String, i64, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
             "SELECT DISTINCT ON (path) path, hash, created_by, created_at FROM script
@@ -6733,6 +6886,7 @@ async fn execute_component(
             force_viewer_sensitive_inputs,
             force_viewer_delete_after_secs,
             viewer_data_access,
+            hash,
             ..
         } => (
             &Policy { stated_execution_mode: Some(ExecutionMode::Viewer), ..Default::default() },
@@ -6746,6 +6900,7 @@ async fn execute_component(
                 // Never for a job token: see `run_preview_script`.
                 viewer_data_access: opt_authed.as_ref().is_some_and(|a| a.job_id.is_none())
                     && viewer_data_access.unwrap_or(false),
+                hash,
             },
             None,
         ),
@@ -7241,6 +7396,10 @@ async fn execute_component(
     let mut agent_run_path = None;
 
     let component = payload.component.clone();
+    // A runnable the deployed app does not declare has no pin; a preview's is the caller's.
+    let pinned_hash = policy_triggerables
+        .hash
+        .filter(|_| is_preview || !caller_named_path);
     let (job_payload, tag, _runnable_on_behalf_of) =
         match (runnable.as_ref(), payload.raw_code, payload.id) {
             (None, None, None) if agent_path.is_some() => {
@@ -7364,9 +7523,42 @@ async fn execute_component(
                     ),
                     None => (RunOrigin::Deployed, None),
                 };
-                let resolved =
-                    runnable_ref_to_payload_with_rls(&runnable, origin, db_authed, &db, &w_id)
+                let resolved = match pinned_hash {
+                    Some(hash) => {
+                        if runnable.is_flow() || runnable.hub_id().is_some() {
+                            return Err(Error::BadRequest(format!(
+                                "{} cannot be pinned to a version: only a workspace script can",
+                                runnable.path()
+                            )));
+                        }
+                        let info = windmill_common::get_script_info_for_hash(
+                            db_authed, &db, &w_id, hash.0,
+                        )
                         .await?;
+                        // Scopes, the job's path and a viewer's approval prompt all read the path,
+                        // so the version must be one of it.
+                        if info.path != runnable.path() {
+                            return Err(Error::BadRequest(format!(
+                                "Version {hash} is not a version of {}",
+                                runnable.path()
+                            )));
+                        }
+                        let (payload, tag, _, _, _, on_behalf_of) =
+                            windmill_common::jobs::script_info_to_payload(
+                                info,
+                                runnable.path(),
+                                &db,
+                                &w_id,
+                                Some(true),
+                            )
+                            .await?;
+                        (payload, tag, on_behalf_of)
+                    }
+                    None => {
+                        runnable_ref_to_payload_with_rls(&runnable, origin, db_authed, &db, &w_id)
+                            .await?
+                    }
+                };
                 // A runnable the app names runs as the viewer at the version they approved: the
                 // app's approval covers it at that version, not whatever is deployed there since.
                 if let (false, false, ExecutionMode::Viewer, Some(authed)) = (
@@ -7376,9 +7568,13 @@ async fn execute_component(
                     opt_authed.as_ref(),
                 ) {
                     let pinned = match &resolved.0 {
-                        JobPayload::ScriptHash { hash, path: p, .. } => {
-                            Some((pin_key(false, p), hash.0))
-                        }
+                        JobPayload::ScriptHash { hash, path: p, .. } => Some((
+                            match pinned_hash {
+                                Some(pin) => pinned_script_key(p, pin),
+                                None => pin_key(false, p),
+                            },
+                            hash.0,
+                        )),
                         JobPayload::Flow { path: p, version, .. } => {
                             Some((pin_key(true, p), *version))
                         }
@@ -9802,8 +9998,9 @@ mod embed_token_tests {
 #[cfg(test)]
 mod operator_app_tests {
     use super::{
-        check_operator_composed_app, require_isolation_unless_optional, AppRunnableKind,
-        BuilderAppWrite, Policy,
+        check_operator_composed_app, declared_runnables, fill_policy_pins,
+        require_isolation_unless_optional, runnable_label, split_pinned_script, AppRunnableKind,
+        BuilderAppWrite, Policy, ScriptHash,
     };
     use windmill_common::error::Result;
     use windmill_common::worker::to_raw_value;
@@ -9814,6 +10011,45 @@ mod operator_app_tests {
             "triggerables_v2": triggerables_v2,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_policy_derived_without_locks_takes_them_from_the_value() {
+        let mut policy = builder_policy(serde_json::json!({
+            "a:script/f/x/s": {"static_inputs": {}, "one_of_inputs": {}},
+            "b:script/f/x/s": {"static_inputs": {}, "one_of_inputs": {}},
+            "c:script/f/x/s": {"static_inputs": {}, "one_of_inputs": {}, "hash": "00000000000000cd"},
+        }));
+        let value = to_raw_value(&serde_json::json!({"runnables": {
+            "a": {"type": "path", "runType": "script", "path": "f/x/s", "hash": "00000000000000ab"},
+            "b": {"type": "path", "runType": "script", "path": "f/x/s"},
+            "c": {"type": "path", "runType": "script", "path": "f/x/s", "hash": "00000000000000ab"},
+        }}));
+        fill_policy_pins(&value, &mut policy).unwrap();
+        let hash = |key: &str| policy.triggerables_v2.as_ref().unwrap()[key].hash;
+        assert_eq!(hash("a:script/f/x/s"), Some(ScriptHash(0xab)));
+        assert_eq!(hash("b:script/f/x/s"), None);
+        assert_eq!(hash("c:script/f/x/s"), Some(ScriptHash(0xcd)));
+    }
+
+    #[test]
+    fn a_locked_script_is_approved_at_its_version_apart_from_its_path() {
+        let policy = builder_policy(serde_json::json!({
+            "a:script/f/x/s": {"static_inputs": {}, "one_of_inputs": {}, "hash": "00000000000000ab"},
+            "b:script/f/x/s": {"static_inputs": {}, "one_of_inputs": {}},
+        }));
+        let declared = declared_runnables(&policy);
+        assert!(declared.contains("script/f/x/s@00000000000000ab"));
+        assert!(declared.contains("script/f/x/s"));
+        assert_eq!(
+            split_pinned_script("f/x/s@00000000000000ab"),
+            Some(("f/x/s", ScriptHash(0xab)))
+        );
+        assert_eq!(split_pinned_script("f/x/s"), None);
+        assert_eq!(
+            runnable_label("script/f/x/s@00000000000000ab"),
+            "script f/x/s (locked to 0000ab)"
+        );
     }
 
     fn path_runnable(path: &str, run_type: &str) -> serde_json::Value {

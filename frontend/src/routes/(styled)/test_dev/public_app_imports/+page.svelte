@@ -3,13 +3,6 @@
 	// aiChatManager
 
 	// import type { AIProviderModel, ScriptLang } from '$lib/gen/types.gen'
-	// import type { ScriptOptions } from './ContextManager.svelte'
-	// import {
-	// 	flowTools,
-	// 	prepareFlowSystemMessage,
-	// 	prepareFlowUserMessage,
-	// 	type FlowAIChatHelpers
-	// } from './flow/core'
 	// import ContextManager from './ContextManager.svelte'
 	// import HistoryManager from './HistoryManager.svelte'
 	// import { processToolCall, type DisplayMessage, type Tool, type ToolCallbacks } from './shared'
@@ -27,7 +20,7 @@
 	// import { sendUserToast } from '$lib/toast'
 	// import { dfs } from '$lib/components/flows/previousResults'
 	// import type { FlowModuleState, FlowState } from '$lib/components/flows/flowState'
-	// import type { CurrentEditor, ExtendedOpenFlow } from '$lib/components/flows/types'
+	// import type { ExtendedOpenFlow } from '$lib/components/flows/types'
 	// import { untrack } from 'svelte'
 	// import type { DBSchemas } from '$lib/stores'
 	// import { getCompletion } from '$lib/components/copilot/lib'
