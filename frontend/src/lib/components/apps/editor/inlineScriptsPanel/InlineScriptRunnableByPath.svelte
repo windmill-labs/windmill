@@ -185,6 +185,11 @@
 				})
 			}
 		}
+		items.push({
+			displayName: 'Edit name',
+			icon: TextCursorInput,
+			action: () => (editingName = true)
+		})
 		const versionItems = pinnable
 			? scriptHashItems({
 					pinnedHash: runnable.hash,
@@ -193,20 +198,24 @@
 					onReload: reload
 				})
 			: []
-		if (versionItems.length === 0) {
-			versionItems.push({ displayName: 'Reload', icon: RefreshCw, action: reload })
+		// A Hub path names one version, so there is no later one to load.
+		if (versionItems.length === 0 && !path.startsWith('hub/')) {
+			versionItems.push({
+				displayName: runType === 'script' ? 'Reload latest hash' : 'Reload latest version',
+				icon: RefreshCw,
+				action: reload
+			})
 		}
-		versionItems[0].separatorTop = items.length > 0
-		items.push(
-			...versionItems,
-			{
-				displayName: 'Edit name',
-				icon: TextCursorInput,
-				separatorTop: true,
-				action: () => (editingName = true)
-			},
-			{ displayName: 'Delete', icon: Trash, type: 'delete', action: () => dispatch('delete') }
-		)
+		if (versionItems.length > 0) {
+			versionItems[0].separatorTop = true
+		}
+		items.push(...versionItems, {
+			displayName: 'Delete',
+			icon: Trash,
+			type: 'delete',
+			separatorTop: true,
+			action: () => dispatch('delete')
+		})
 		return items
 	})
 
