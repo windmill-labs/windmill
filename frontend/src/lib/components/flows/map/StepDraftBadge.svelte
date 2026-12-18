@@ -4,7 +4,10 @@
 	import { userStore } from '$lib/stores'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
-	import { ExternalLink, Trash2 } from 'lucide-svelte'
+	import { Pencil, Trash2 } from 'lucide-svelte'
+	import { getContext } from 'svelte'
+	import type { FlowEditorContext } from '../types'
+	import { openAgentEditor } from '../agentEditorStore.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import type { Item } from '$lib/utils'
 	import { getLinkedDraftsContext, type LinkedDraftKind } from '../linkedDrafts.svelte'
@@ -20,6 +23,15 @@
 
 	const linkedDrafts = getLinkedDraftsContext()
 	const label = $derived(kind === 'agent' ? 'agent' : 'script')
+	const scriptEditorDrawer = getContext<FlowEditorContext | undefined>('FlowEditorContext')
+		?.scriptEditorDrawer
+	const openInPlace = $derived.by(() => {
+		if (kind === 'agent') {
+			return () => openAgentEditor({ path, workspace: linkedDrafts?.workspaceId })
+		}
+		const drawer = scriptEditorDrawer ? $scriptEditorDrawer : undefined
+		return drawer ? () => void drawer.openDrawer(undefined, () => {}, path) : undefined
+	})
 
 	let confirmOpen = $state(false)
 	let discarding = $state(false)
@@ -28,11 +40,19 @@
 		{
 			sectionTitle: `Test runs use your draft of this ${label}`,
 			displayName: 'Open draft',
-			icon: ExternalLink,
-			href: `${kind === 'agent' ? '/agents/edit/' : '/scripts/edit/'}${path}${
-				linkedDrafts?.workspaceId ? `?workspace=${encodeURIComponent(linkedDrafts.workspaceId)}` : ''
-			}`,
-			hrefTarget: '_blank'
+			icon: Pencil,
+			// In place, in the editors this flow editor holds: the drawer starts from the draft and its
+			// Save deploys it. A host that renders neither opens the full editor instead.
+			...(openInPlace
+				? { action: openInPlace }
+				: {
+						href: `${kind === 'agent' ? '/agents/edit/' : '/scripts/edit/'}${path}${
+							linkedDrafts?.workspaceId
+								? `?workspace=${encodeURIComponent(linkedDrafts.workspaceId)}`
+								: ''
+						}`,
+						hrefTarget: '_blank'
+					})
 		},
 		{
 			displayName: 'Discard draft',
