@@ -11,24 +11,13 @@
 		selectedRunnable: string | undefined
 		appPath: string
 		previewOnBehalfOf?: string
-		/** Called when code is selected in the editor */
-		onSelectionChange?: (
-			selection: {
-				content: string
-				startLine: number
-				endLine: number
-				startColumn: number
-				endColumn: number
-			} | null
-		) => void
 	}
 
 	let {
 		runnables = $bindable(),
 		selectedRunnable = $bindable(),
 		appPath,
-		previewOnBehalfOf,
-		onSelectionChange
+		previewOnBehalfOf
 	}: Props = $props()
 </script>
 
@@ -53,7 +42,6 @@
 			}}
 			id={selectedRunnable}
 			bind:runnable={runnables[selectedRunnable]}
-			{onSelectionChange}
 		/>{/key}
 {:else}
 	<div class="text-sm text-primary text-center py-8 px-2">

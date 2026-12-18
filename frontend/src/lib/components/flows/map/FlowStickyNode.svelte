@@ -1,6 +1,5 @@
 <script lang="ts">
 	import type { FlowEditorContext } from '../types'
-	import type { FlowDiffManager } from '../flowDiffManager.svelte'
 	import { getContext } from 'svelte'
 	import { Badge } from '$lib/components/common'
 	import { DollarSign, Settings, StickyNote } from 'lucide-svelte'
@@ -20,7 +19,6 @@
 		noteMode?: boolean
 		toggleNoteMode?: () => void
 		disableAi?: boolean
-		diffManager?: FlowDiffManager
 		compact?: boolean
 	}
 
@@ -33,7 +31,6 @@
 		noteMode,
 		toggleNoteMode,
 		disableAi,
-		diffManager,
 		compact = false
 	}: Props = $props()
 
@@ -67,13 +64,7 @@
 		</Popover>
 	{/if}
 	<Popover>
-		<FlowErrorHandlerItem
-			{disableAi}
-			small={smallErrorHandler}
-			{compact}
-			{diffManager}
-			on:generateStep
-		/>
+		<FlowErrorHandlerItem {disableAi} small={smallErrorHandler} {compact} on:generateStep />
 		{#snippet text()}
 			Error Handler
 		{/snippet}

@@ -38,7 +38,7 @@ use uuid::Uuid;
 use windmill_common::job_metrics;
 
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::BufReader,
     sync::{broadcast, watch},
     time::{interval_at, sleep, Instant, MissedTickBehavior},
 };
@@ -506,6 +506,42 @@ pub async fn handle_child(
 
 pub const WAC_STEP_PREFIX: &str = "WM_WAC_STEP: ";
 
+/// Step start lines kept from one workflow job; later ones are logged as ordinary lines.
+const MAX_WAC_STEP_LINES: usize = 10_000;
+
+lazy_static::lazy_static! {
+    static ref WORKFLOW_JOBS: std::sync::Mutex<std::collections::HashSet<Uuid>> =
+        Default::default();
+}
+
+/// Marks `job_id` as a workflow while the guard lives: only a workflow's step start lines are
+/// recorded on its timeline, any other job's are logged as they are.
+pub struct WorkflowJobGuard(Uuid);
+
+pub fn mark_workflow_job(job_id: Uuid) -> WorkflowJobGuard {
+    WORKFLOW_JOBS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(job_id);
+    WorkflowJobGuard(job_id)
+}
+
+impl Drop for WorkflowJobGuard {
+    fn drop(&mut self) {
+        WORKFLOW_JOBS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+fn is_workflow_job(job_id: &Uuid) -> bool {
+    WORKFLOW_JOBS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(job_id)
+}
+
 async fn write_lines(
     output: impl stream::Stream<Item = io::Result<OutputLine>> + Send,
     job_id: &Uuid,
@@ -534,6 +570,8 @@ async fn write_lines(
         usize::MAX
     };
     let mut result = io::Result::Ok(());
+    let is_workflow = is_workflow_job(job_id);
+    let mut wac_step_lines = 0usize;
     let mut output = output
         .take_until(async {
             let _ = rx2.recv().await;
@@ -578,6 +616,7 @@ async fn write_lines(
 
         let job_id = job_id.clone();
         let mut nstream = String::new();
+        let mut wac_steps: Vec<String> = Vec::new();
 
         // Snapshot secrets once per batch — no lock needed per line.
         // Trade-off: secrets registered mid-batch (between snapshot and log line)
@@ -606,17 +645,22 @@ async fn write_lines(
                             tracing::event!(tracing::Level::INFO, otel_suffix);
                         }
                     }
-                    if let Some(step_json) = logged.strip_prefix(WAC_STEP_PREFIX) {
-                        // Real-time WAC step start marker — fire-and-forget DB write
-                        let conn = conn.clone();
-                        let job_id = job_id.clone();
-                        let step_json = step_json.to_string();
-                        tokio::spawn(async move {
-                            if let Err(e) = handle_wac_step_marker(&conn, &job_id, &step_json).await
-                            {
-                                tracing::warn!(%job_id, "Failed to write WAC step marker: {e}");
-                            }
-                        });
+                    let wac_step = logged
+                        .strip_prefix(WAC_STEP_PREFIX)
+                        .filter(|_| is_workflow && wac_step_lines < MAX_WAC_STEP_LINES);
+                    if let Some(step_json) = wac_step {
+                        // Recorded on the timeline with the next log write, and counted
+                        // against the same budget as the logs.
+                        wac_step_lines += 1;
+                        log_remaining = log_remaining.saturating_sub(logged.len());
+                        wac_steps.push(step_json.to_string());
+                        if log_remaining == 0 {
+                            let _ = set_too_many_logs.send(true);
+                            joined.push_str(&format!(
+                                "Job logs or result reached character limit of {MAX_RESULT_SIZE}; killing job."
+                            ));
+                            break;
+                        }
                         continue;
                     }
                     if let Some(stream) = extract_stream_from_logs(logged) {
@@ -683,7 +727,11 @@ async fn write_lines(
 
         if let Some(buf) = &mut pipe_stdout {
             buf.push_str(&joined);
-            (do_write, write_result) = tokio::spawn(async {}).remote_handle();
+            let (conn, job_id) = (conn.clone(), job_id.clone());
+            (do_write, write_result) = tokio::spawn(async move {
+                record_wac_steps(&conn, &job_id, &wac_steps).await;
+            })
+            .remote_handle();
         } else {
             let conn = conn.clone();
             let worker_name = worker_name.to_string();
@@ -694,6 +742,7 @@ async fn write_lines(
             let is_stream = is_stream.clone();
             let offset = offset.clone();
             (do_write, write_result) = tokio::spawn(async move {
+                record_wac_steps(&conn, &job_id, &wac_steps).await;
                 if !nstream.is_empty() {
                     if let Some(stream_notifier) = stream_notifier {
                         if !is_stream.load(Ordering::SeqCst) {
@@ -754,56 +803,59 @@ async fn write_lines(
     }
 }
 
-/// Handle a real-time WAC step start marker emitted via stdout.
-/// Writes a timeline entry (with started_at but no duration_ms) to workflow_as_code_status
-/// so the frontend can show the step immediately while it's still running.
-async fn handle_wac_step_marker(
-    conn: &Connection,
-    job_id: &Uuid,
-    json_str: &str,
-) -> error::Result<()> {
+/// Records the step start lines a workflow printed since the last write on its timeline, in
+/// one statement, so the frontend can show the steps while they are still running.
+async fn record_wac_steps(conn: &Connection, job_id: &Uuid, steps: &[String]) {
     #[derive(serde::Deserialize)]
     struct StepMarker {
         key: String,
         started_at: String,
     }
-    let marker: StepMarker = serde_json::from_str(json_str).map_err(|e| {
-        error::Error::internal_err(format!("Failed to parse WM_WAC_STEP marker: {e}"))
-    })?;
-
-    let step_timeline_key = format!("_step/{}", marker.key);
-    let timeline_val = serde_json::json!({
-        "scheduled_for": marker.started_at,
-        "started_at": marker.started_at,
-        "name": marker.key,
-    });
-
+    if steps.is_empty() {
+        return;
+    }
+    // Written at the next log flush, after which a step may already be recorded as completed:
+    // an entry already there is kept, the marker only adding steps not yet recorded.
+    let mut timeline = serde_json::Map::new();
+    for step in steps {
+        match serde_json::from_str::<StepMarker>(step) {
+            Ok(marker) => {
+                timeline.insert(
+                    format!("_step/{}", marker.key),
+                    serde_json::json!({
+                        "scheduled_for": marker.started_at,
+                        "started_at": marker.started_at,
+                        "name": marker.key,
+                    }),
+                );
+            }
+            Err(e) => tracing::warn!(%job_id, "Failed to parse WM_WAC_STEP marker: {e}"),
+        }
+    }
+    if timeline.is_empty() {
+        return;
+    }
     match conn {
         Connection::Sql(db) => {
-            sqlx::query(
+            if let Err(e) = sqlx::query(
                 "INSERT INTO v2_job_status (id, workflow_as_code_status)
-                 VALUES ($1, jsonb_build_object($2, $3::jsonb))
+                 VALUES ($1, $2::jsonb)
                  ON CONFLICT (id) DO UPDATE SET
-                 workflow_as_code_status = jsonb_set(
-                     COALESCE(v2_job_status.workflow_as_code_status, '{}'::jsonb),
-                     ARRAY[$2],
-                     $3::jsonb
-                 )",
+                 workflow_as_code_status =
+                     $2::jsonb || COALESCE(v2_job_status.workflow_as_code_status, '{}'::jsonb)",
             )
             .bind(job_id)
-            .bind(&step_timeline_key)
-            .bind(&timeline_val)
+            .bind(serde_json::Value::Object(timeline))
             .execute(db)
             .await
-            .map_err(|e| {
-                error::Error::internal_err(format!("DB error writing WAC step marker: {e}"))
-            })?;
+            {
+                tracing::warn!(%job_id, "Failed to write WAC step markers: {e}");
+            }
         }
         Connection::Http(_) => {
             // Agent workers don't support WAC v2 yet
         }
     }
-    Ok(())
 }
 
 lazy_static::lazy_static! {
@@ -1241,8 +1293,8 @@ fn child_joined_output_stream(
         .take()
         .expect("child did not have a handle to stdout");
 
-    let stdout = BufReader::new(stdout).split(b'\n');
-    let stderr = BufReader::new(stderr).split(b'\n');
+    let stdout = BoundedLines::new(BufReader::new(stdout));
+    let stderr = BoundedLines::new(BufReader::new(stderr));
     stream::select(
         lines_to_stream(stderr, true, job_id.clone(), w_id.clone())
             .map(|l| l.map(|line| OutputLine { stderr: true, line })),
@@ -1252,19 +1304,187 @@ fn child_joined_output_stream(
 }
 
 pub fn lines_to_stream<R: tokio::io::AsyncBufRead + Unpin>(
-    mut lines: tokio::io::Split<R>,
+    mut lines: BoundedLines<R>,
     stderr: bool,
     job_id: Uuid,
     w_id: String,
 ) -> impl futures::Stream<Item = io::Result<String>> {
     stream::poll_fn(move |cx| {
-        std::pin::Pin::new(&mut lines)
-            .poll_next_segment(cx)
-            .map(|result| {
-                let result = result.map(|segment| segment.map(decode_output_line));
-                process_streaming_log_lines(result, stderr, &job_id, &w_id)
-            })
+        lines.poll_next_line(cx).map(|result| {
+            let result = result.map(|segment| segment.map(decode_output_line));
+            process_streaming_log_lines(result, stderr, &job_id, &w_id)
+        })
     })
+}
+
+/// Longest line kept from a child's output, by default. Job logs are capped at 2 MB a job on
+/// the hosted service and results travel in files, except on a dedicated worker, whose results
+/// travel as one line each and so are bounded by it.
+const DEFAULT_MAX_OUTPUT_LINE_BYTES: usize = 32 * 1024 * 1024;
+
+lazy_static::lazy_static! {
+    /// [`DEFAULT_MAX_OUTPUT_LINE_BYTES`], or `MAX_OUTPUT_LINE_MB` megabytes.
+    pub static ref MAX_OUTPUT_LINE_BYTES: usize = std::env::var("MAX_OUTPUT_LINE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|mb| *mb > 0)
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .unwrap_or(DEFAULT_MAX_OUTPUT_LINE_BYTES);
+}
+
+/// Ends a line cut at the limit.
+pub fn line_cut_marker(max: usize) -> String {
+    format!(
+        " [... the rest of this line was dropped: lines over {} MB are cut, set by MAX_OUTPUT_LINE_MB]",
+        max / (1024 * 1024)
+    )
+}
+
+/// Lines of a child's output, each at most a limit long. A longer line is returned as soon as
+/// it reaches the limit, ending with [`line_cut_marker`], and the rest of it up to its newline
+/// is read and dropped, so output without newlines never accumulates in the worker.
+pub struct BoundedLines<R> {
+    reader: R,
+    line: Vec<u8>,
+    max: usize,
+    /// Dropping the rest of a line already returned cut.
+    skipping: bool,
+    done: bool,
+}
+
+impl<R: tokio::io::AsyncBufRead + Unpin> BoundedLines<R> {
+    pub fn new(reader: R) -> Self {
+        Self::with_max(reader, *MAX_OUTPUT_LINE_BYTES)
+    }
+
+    pub fn with_max(reader: R, max: usize) -> Self {
+        BoundedLines { reader, line: Vec::new(), max: max.max(1), skipping: false, done: false }
+    }
+
+    #[cfg_attr(not(feature = "private"), allow(dead_code))]
+    pub async fn next_line(&mut self) -> io::Result<Option<Vec<u8>>> {
+        future::poll_fn(|cx| self.poll_next_line(cx)).await
+    }
+
+    pub fn poll_next_line(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<Option<Vec<u8>>>> {
+        use std::task::Poll;
+        loop {
+            if self.done {
+                return Poll::Ready(Ok(None));
+            }
+            let available = match std::pin::Pin::new(&mut self.reader).poll_fill_buf(cx) {
+                Poll::Ready(Ok(b)) => b,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            };
+            if available.is_empty() {
+                self.done = true;
+                if self.line.is_empty() {
+                    return Poll::Ready(Ok(None));
+                }
+                return Poll::Ready(Ok(Some(std::mem::take(&mut self.line))));
+            }
+            let newline = available.iter().position(|b| *b == b'\n');
+            let end = newline.unwrap_or(available.len());
+            if self.skipping {
+                let consumed = newline.map_or(end, |i| i + 1);
+                std::pin::Pin::new(&mut self.reader).consume(consumed);
+                self.skipping = newline.is_none();
+                continue;
+            }
+            // A line is cut only once a byte past the limit is seen that is not its newline, so
+            // a line exactly at the limit is returned whole.
+            let room = self.max - self.line.len();
+            if end <= room {
+                self.line.extend_from_slice(&available[..end]);
+                let consumed = newline.map_or(end, |i| i + 1);
+                std::pin::Pin::new(&mut self.reader).consume(consumed);
+                if newline.is_some() {
+                    return Poll::Ready(Ok(Some(std::mem::take(&mut self.line))));
+                }
+                continue;
+            }
+            self.line.extend_from_slice(&available[..room]);
+            let consumed = newline.map_or(end, |i| i + 1);
+            std::pin::Pin::new(&mut self.reader).consume(consumed);
+            self.skipping = newline.is_none();
+            let mut line = std::mem::take(&mut self.line);
+            line.extend_from_slice(line_cut_marker(self.max).as_bytes());
+            return Poll::Ready(Ok(Some(line)));
+        }
+    }
+}
+
+/// Output of a setup or build step kept per stream, as `wait_with_output` would return it.
+pub const STEP_OUTPUT_KEPT_BYTES: usize = 1024 * 1024;
+
+/// `wait_with_output` keeping at most [`STEP_OUTPUT_KEPT_BYTES`] of each stream. Both pipes are
+/// drained to their end before waiting, so a child never blocks on a full pipe.
+pub async fn capped_output<O, E, W>(
+    stdout: Option<O>,
+    stderr: Option<E>,
+    wait: W,
+) -> io::Result<std::process::Output>
+where
+    O: tokio::io::AsyncRead + Unpin,
+    E: tokio::io::AsyncRead + Unpin,
+    W: Future<Output = io::Result<ExitStatus>>,
+{
+    let (out, err) = tokio::join!(
+        async {
+            match stdout {
+                Some(p) => read_capped_to_string(p, STEP_OUTPUT_KEPT_BYTES).await,
+                None => Ok(String::new()),
+            }
+        },
+        async {
+            match stderr {
+                Some(p) => read_capped_to_string(p, STEP_OUTPUT_KEPT_BYTES).await,
+                None => Ok(String::new()),
+            }
+        }
+    );
+    let status = wait.await?;
+    Ok(std::process::Output { status, stdout: out?.into_bytes(), stderr: err?.into_bytes() })
+}
+
+/// Reads all of `pipe`, keeping at most `max` bytes, and returns them with how many bytes
+/// past them were read and dropped.
+pub async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    mut pipe: R,
+    max: usize,
+) -> io::Result<(Vec<u8>, u64)> {
+    use tokio::io::AsyncReadExt;
+    let mut kept = Vec::new();
+    let mut dropped: u64 = 0;
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = pipe.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let room = max.saturating_sub(kept.len());
+        kept.extend_from_slice(&buf[..n.min(room)]);
+        dropped += n.saturating_sub(room) as u64;
+    }
+    Ok((kept, dropped))
+}
+
+/// Reads all of `pipe` into a string, keeping at most `max` bytes: what comes after is read
+/// and dropped, and the kept text ends with a note saying so.
+pub async fn read_capped_to_string<R: tokio::io::AsyncRead + Unpin>(
+    pipe: R,
+    max: usize,
+) -> io::Result<String> {
+    let (kept, dropped) = read_capped(pipe, max).await?;
+    let mut text = String::from_utf8_lossy(&kept).into_owned();
+    if dropped > 0 {
+        text.push_str(&format!("\n[... {dropped} more bytes of output were dropped]"));
+    }
+    Ok(text)
 }
 
 /// Child output is not guaranteed to be UTF-8 (e.g. pwsh on Windows writes in the
@@ -1347,7 +1567,7 @@ mod tests {
         let output: &[u8] =
             b"start\r\nPr\x81fe Benutzer\nPr\xfcfe\nGr\xc3\xbc\xc3\x9fe\r\nafter\n\nlast";
         let lines: Vec<String> = lines_to_stream(
-            BufReader::new(output).split(b'\n'),
+            BoundedLines::new(BufReader::new(output)),
             false,
             Uuid::nil(),
             "w".into(),
@@ -1380,6 +1600,7 @@ mod tests {
             .await
             .unwrap();
 
+        use tokio::io::AsyncBufReadExt;
         let stdout = child.stdout().take().unwrap();
         let mut lines = BufReader::new(stdout).lines();
         assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
@@ -1390,6 +1611,46 @@ mod tests {
             .await
             .expect("wrapper should exit once its child receives SIGTERM")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_line_past_the_limit_is_cut_and_reading_goes_on() {
+        // A small buffer, so a line arrives over several reads.
+        let input = format!("short\n{}\nafter\n{}", "x".repeat(100), "y".repeat(7));
+        assert_eq!(
+            bounded_lines(&input, 8, 10).await,
+            vec![
+                "short".to_string(),
+                format!("{}{}", "x".repeat(10), line_cut_marker(10)),
+                "after".to_string(),
+                "yyyyyyy".to_string(),
+            ]
+        );
+        // The newline of a cut line arrives in the same read as its cut.
+        let input = format!("{}\nnext\n", "x".repeat(15));
+        assert_eq!(
+            bounded_lines(&input, 64, 10).await,
+            vec![format!("{}{}", "x".repeat(10), line_cut_marker(10)), "next".to_string()]
+        );
+        // A line exactly at the limit is whole, whether its newline comes in the same read, in
+        // the next one, or not at all.
+        for capacity in [64, 10] {
+            assert_eq!(
+                bounded_lines(&format!("{}\nnext", "x".repeat(10)), capacity, 10).await,
+                vec!["x".repeat(10), "next".to_string()]
+            );
+        }
+        assert_eq!(bounded_lines(&"x".repeat(10), 10, 10).await, vec!["x".repeat(10)]);
+    }
+
+    async fn bounded_lines(input: &str, capacity: usize, max: usize) -> Vec<String> {
+        let reader = tokio::io::BufReader::with_capacity(capacity, input.as_bytes());
+        let mut lines = BoundedLines::with_max(reader, max);
+        let mut got = vec![];
+        while let Some(l) = lines.next_line().await.unwrap() {
+            got.push(String::from_utf8(l).unwrap());
+        }
+        got
     }
 
     #[tokio::test]

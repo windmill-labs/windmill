@@ -45,8 +45,9 @@ struct Level {
     /// Speculative parses opened at this level without a bracket of their own since its last
     /// comma: a named argument (`(name =`, `, name :=`) and a lambda (`(x) ->`).
     extra: usize,
-    /// `NOT`, `INTERVAL` and unary `+`/`-` whose operand is still open: it runs to the next `AND`, `OR`, comma,
-    /// clause keyword or the end of this level, and is parsed again if it fails.
+    /// `NOT` and `INTERVAL` whose operand is still open: it runs to the next `AND`, `OR`, comma,
+    /// clause keyword or the end of this level, and is parsed again if it fails. A unary sign
+    /// adds nothing: the parser reads its operand once, so signs and literals cost no depth.
     prefix: usize,
 }
 
@@ -72,7 +73,7 @@ enum Seen {
 
 /// The deepest point of any statement in `tokens`, counting each open bracket and `CASE` as one,
 /// plus the reparse weight of the keyword that leads it, plus the weight of each named argument,
-/// parenthesized lambda, `NOT`, `INTERVAL` and unary sign open in it. A statement that fails to parse takes time
+/// parenthesized lambda, `NOT` and `INTERVAL` open in it. A statement that fails to parse takes time
 /// exponential in this cost, however short it is; one that parses takes linear time. Strings,
 /// quoted names and comments are single tokens, so brackets inside them do not count.
 pub(crate) fn nesting_cost(tokens: &[Token]) -> usize {
@@ -165,12 +166,6 @@ pub(crate) fn nesting_cost(tokens: &[Token]) -> usize {
                 let level = levels.last_mut().unwrap();
                 cost -= level.prefix;
                 level.prefix = 0;
-            }
-            Token::Plus | Token::Minus
-                if !matches!(seen[0], Seen::Name | Seen::Value | Seen::Closing) =>
-            {
-                levels.last_mut().unwrap().prefix += 2;
-                cost += 2;
             }
             Token::Number(..)
             | Token::Char(_)

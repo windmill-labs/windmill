@@ -602,6 +602,9 @@ async function mergeWorkspaces(
           )
         );
       }
+      if (result.notice) {
+        log.info(colors.yellow(`    ${result.notice}`));
+      }
       successCount++;
       if (
         !itemDeletedInSource &&

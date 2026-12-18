@@ -6,6 +6,7 @@
 		collectTransformRefs
 	} from './deployDependencies'
 	import { enterpriseLicense, superadmin } from '$lib/stores'
+	import { sendUserToast } from '$lib/toast'
 	import {
 		AppService,
 		FlowService,
@@ -403,6 +404,7 @@
 			allAlreadyExists[statusPath] = true
 			deploymentStatus[statusPath] = { status: 'deployed' }
 			warnOnDroppedFolderAccess(statusPath, result, destinationLabel)
+			if (result.notice) sendUserToast(result.notice, 'warning')
 		} else {
 			deploymentStatus[statusPath] = { status: 'failed', error: result.error }
 		}

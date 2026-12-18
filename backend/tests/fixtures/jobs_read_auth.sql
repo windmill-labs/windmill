@@ -455,3 +455,36 @@ INSERT INTO public.v2_job_status (id, flow_status) VALUES (
     '8e8e8e8e-8e8e-8e8e-8e8e-8e8e8e8e8e8e',
     '{"step": 0, "modules": [{"type": "WaitingForEvents", "id": "a", "count": 1, "job": "8f8f8f8f-8f8f-8f8f-8f8f-8f8f8f8f8f8f", "home": {}}], "failure_module": {"type": "WaitingForPriorSteps", "id": "failure", "parent_module": null}, "preprocessor_module": null, "approval_conditions": {"user_auth_required": true, "user_groups_required": [], "self_approval_disabled": false}}'
 );
+
+-- A run of test-user-2's flow waiting on its third step, with a completed step of a script
+-- test-user-3 cannot read and one in the `shared` folder they can.
+INSERT INTO public.v2_job (
+    id, workspace_id, created_by, created_at, permissioned_as, permissioned_as_email,
+    kind, script_lang, runnable_path, tag, visible_to_owner,
+    parent_job, root_job, flow_innermost_root_job
+) VALUES
+    ('a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1', 'test-workspace', 'test-user-2',
+     '2023-01-01 00:00:00', 'u/test-user-2', 'test2@windmill.dev',
+     'flow', 'deno', 'f/secret/steps', 'flow', true, NULL, NULL, NULL),
+    ('a2a2a2a2-a2a2-a2a2-a2a2-a2a2a2a2a2a2', 'test-workspace', 'test-user-2',
+     '2023-01-01 00:00:00', 'u/test-user-2', 'test2@windmill.dev',
+     'script', 'deno', 'u/test-user-2/hidden_step', 'deno', true,
+     'a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1', 'a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1',
+     'a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1'),
+    ('a3a3a3a3-a3a3-a3a3-a3a3-a3a3a3a3a3a3', 'test-workspace', 'test-user-2',
+     '2023-01-01 00:00:00', 'u/test-user-2', 'test2@windmill.dev',
+     'script', 'deno', 'f/shared/visible_step', 'deno', true,
+     'a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1', 'a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1',
+     'a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1');
+INSERT INTO public.v2_job_completed (id, workspace_id, duration_ms, status, result) VALUES
+    ('a2a2a2a2-a2a2-a2a2-a2a2-a2a2a2a2a2a2', 'test-workspace', 1000, 'success'::job_status,
+     '"HIDDEN_STEP_RESULT"'),
+    ('a3a3a3a3-a3a3-a3a3-a3a3-a3a3a3a3a3a3', 'test-workspace', 1000, 'success'::job_status,
+     '"SHARED_STEP_RESULT"');
+INSERT INTO public.v2_job_queue (id, workspace_id, scheduled_for, running, tag, suspend) VALUES
+    ('a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1', 'test-workspace', '2023-01-01 00:00:00', true, 'flow', 1);
+INSERT INTO public.v2_job_status (id, flow_status, flow_leaf_jobs) VALUES (
+    'a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1',
+    '{"step": 2, "modules": [{"type": "Success", "id": "a", "job": "a2a2a2a2-a2a2-a2a2-a2a2-a2a2a2a2a2a2"}, {"type": "Success", "id": "b", "job": "a3a3a3a3-a3a3-a3a3-a3a3-a3a3a3a3a3a3"}, {"type": "WaitingForEvents", "id": "c", "count": 1, "job": "a4a4a4a4-a4a4-a4a4-a4a4-a4a4a4a4a4a4"}], "failure_module": {"type": "WaitingForPriorSteps", "id": "failure", "parent_module": null}, "preprocessor_module": null}',
+    '{"a": {"SingleJob": "a2a2a2a2-a2a2-a2a2-a2a2-a2a2a2a2a2a2"}, "b": {"SingleJob": "a3a3a3a3-a3a3-a3a3-a3a3-a3a3a3a3a3a3"}}'
+);

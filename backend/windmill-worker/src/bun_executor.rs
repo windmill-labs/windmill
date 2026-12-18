@@ -311,6 +311,9 @@ function errorJson(e) {{
     return {STRINGIFY_ERROR_JS};
 }}
 
+// Results are told from the job's own output by a marker the worker sends first.
+let __wmRes = "wm_res";
+
 const scripts = new Map();
 {functions}
 {registrations}
@@ -320,6 +323,11 @@ console.log('start');
 for await (const line of Readline.createInterface({{ input: process.stdin }})) {{
     if (line.startsWith("env:")) {{
         _wmSetJobEnv(line.slice("env:".length));
+        continue;
+    }}
+
+    if (line.startsWith("marker:")) {{
+        __wmRes = line.slice("marker:".length);
         continue;
     }}
 
@@ -336,17 +344,17 @@ for await (const line of Readline.createInterface({{ input: process.stdin }})) {
 
         try {{
             if (!entry.getPreArgs) {{
-                console.log("wm_res[error]:" + JSON.stringify({{ message: "preprocessor function is missing", name: "Error" }}));
+                console.log(__wmRes + "[error]:" + JSON.stringify({{ message: "preprocessor function is missing", name: "Error" }}));
                 continue;
             }}
             const preArgs = entry.getPreArgs(argsJson);
             const preprocessedArgs = await entry.module.preprocessor(...preArgs);
-            console.log("wm_res[preprocessed_args]:" + JSON.stringify(preprocessedArgs ?? {{}}, (key, value) => typeof value === 'undefined' ? null : value));
+            console.log(__wmRes + "[preprocessed_args]:" + JSON.stringify(preprocessedArgs ?? {{}}, (key, value) => typeof value === 'undefined' ? null : value));
             const mainArgs = entry.getArgs(JSON.stringify(preprocessedArgs ?? {{}}));
             const res = await entry.module.main(...mainArgs);
-            console.log("wm_res[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value));
+            console.log(__wmRes + "[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value));
         }} catch (e) {{
-            console.log("wm_res[error]:" + errorJson(e));
+            console.log(__wmRes + "[error]:" + errorJson(e));
         }}
         continue;
     }}
@@ -358,9 +366,9 @@ for await (const line of Readline.createInterface({{ input: process.stdin }})) {
         try {{
             const args = entry.getArgs(argsJson);
             const res = await entry.module.main(...args);
-            console.log("wm_res[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value));
+            console.log(__wmRes + "[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value));
         }} catch (e) {{
-            console.log("wm_res[error]:" + errorJson(e));
+            console.log(__wmRes + "[error]:" + errorJson(e));
         }}
         continue;
     }}
@@ -370,7 +378,7 @@ for await (const line of Readline.createInterface({{ input: process.stdin }})) {
         const rest = line.slice("exec_preprocess:".length);
         const colonIdx = rest.indexOf(":");
         if (colonIdx === -1) {{
-            console.log("wm_res[error]:" + JSON.stringify({{ message: "Malformed exec_preprocess command: missing colon separator", name: "Error" }}));
+            console.log(__wmRes + "[error]:" + JSON.stringify({{ message: "Malformed exec_preprocess command: missing colon separator", name: "Error" }}));
             continue;
         }}
         const scriptPath = rest.slice(0, colonIdx);
@@ -378,23 +386,23 @@ for await (const line of Readline.createInterface({{ input: process.stdin }})) {
 
         const entry = scripts.get(scriptPath);
         if (!entry) {{
-            console.log("wm_res[error]:" + JSON.stringify({{ message: "Script not found: " + scriptPath, name: "Error" }}));
+            console.log(__wmRes + "[error]:" + JSON.stringify({{ message: "Script not found: " + scriptPath, name: "Error" }}));
             continue;
         }}
 
         try {{
             if (!entry.getPreArgs) {{
-                console.log("wm_res[error]:" + JSON.stringify({{ message: "preprocessor function is missing", name: "Error" }}));
+                console.log(__wmRes + "[error]:" + JSON.stringify({{ message: "preprocessor function is missing", name: "Error" }}));
                 continue;
             }}
             const preArgs = entry.getPreArgs(argsJson);
             const preprocessedArgs = await entry.module.preprocessor(...preArgs);
-            console.log("wm_res[preprocessed_args]:" + JSON.stringify(preprocessedArgs ?? {{}}, (key, value) => typeof value === 'undefined' ? null : value));
+            console.log(__wmRes + "[preprocessed_args]:" + JSON.stringify(preprocessedArgs ?? {{}}, (key, value) => typeof value === 'undefined' ? null : value));
             const mainArgs = entry.getArgs(JSON.stringify(preprocessedArgs ?? {{}}));
             const res = await entry.module.main(...mainArgs);
-            console.log("wm_res[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value));
+            console.log(__wmRes + "[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value));
         }} catch (e) {{
-            console.log("wm_res[error]:" + errorJson(e));
+            console.log(__wmRes + "[error]:" + errorJson(e));
         }}
         continue;
     }}
@@ -403,7 +411,7 @@ for await (const line of Readline.createInterface({{ input: process.stdin }})) {
         const rest = line.slice("exec:".length);
         const colonIdx = rest.indexOf(":");
         if (colonIdx === -1) {{
-            console.log("wm_res[error]:" + JSON.stringify({{ message: "Malformed exec command: missing colon separator", name: "Error" }}));
+            console.log(__wmRes + "[error]:" + JSON.stringify({{ message: "Malformed exec command: missing colon separator", name: "Error" }}));
             continue;
         }}
         const scriptPath = rest.slice(0, colonIdx);
@@ -411,16 +419,16 @@ for await (const line of Readline.createInterface({{ input: process.stdin }})) {
 
         const entry = scripts.get(scriptPath);
         if (!entry) {{
-            console.log("wm_res[error]:" + JSON.stringify({{ message: "Script not found: " + scriptPath, name: "Error" }}));
+            console.log(__wmRes + "[error]:" + JSON.stringify({{ message: "Script not found: " + scriptPath, name: "Error" }}));
             continue;
         }}
 
         try {{
             const args = entry.getArgs(argsJson);
             const res = await entry.module.main(...args);
-            console.log("wm_res[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value));
+            console.log(__wmRes + "[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value));
         }} catch (e) {{
-            console.log("wm_res[error]:" + errorJson(e));
+            console.log(__wmRes + "[error]:" + errorJson(e));
         }}
         continue;
     }}
@@ -555,7 +563,7 @@ pub async fn gen_bun_lockfile(
             None,
         )
         .await?;
-        let child_process = start_child_process(build.cmd, &build.program, false).await?;
+        let mut child_process = start_child_process(build.cmd, &build.program, false).await?;
 
         if let Some(db) = db {
             let mut quiet_buf = String::new();
@@ -587,7 +595,7 @@ pub async fn gen_bun_lockfile(
             }
             result?;
         } else {
-            let output = Box::into_pin(child_process.wait_with_output()).await?;
+            let output = crate::handle_child::capped_output(child_process.stdout().take(), child_process.stderr().take(), Box::into_pin(child_process.wait())).await?;
             if !output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1660,7 +1668,7 @@ pub async fn install_bun_lockfile(
             // Only this attempt's debug log may decide the fallback.
             let _ = tokio::fs::remove_dir_all(&npm_logs_dir).await;
         }
-        let child_process =
+        let mut child_process =
             start_child_process(make_cmd(&fallback_flags), child_executable, false).await?;
         let result = if let Some(db) = db {
             let mut quiet_buf = String::new();
@@ -1695,7 +1703,7 @@ pub async fn install_bun_lockfile(
             }
             result.map(|_| ())
         } else {
-            let output = Box::into_pin(child_process.wait_with_output()).await?;
+            let output = crate::handle_child::capped_output(child_process.stdout().take(), child_process.stderr().take(), Box::into_pin(child_process.wait())).await?;
             if output.status.success() {
                 Ok(())
             } else {
@@ -2127,7 +2135,7 @@ pub async fn generate_bun_bundle(
         timeout,
     )
     .await?;
-    let child_process = start_child_process(build.cmd, &build.program, false).await?;
+    let mut child_process = start_child_process(build.cmd, &build.program, false).await?;
     if let Some(db) = db {
         handle_child(
             job_id,
@@ -2148,7 +2156,7 @@ pub async fn generate_bun_bundle(
         .warn_after_seconds_for(60, "bun build")
         .await?;
     } else {
-        let output = Box::into_pin(child_process.wait_with_output())
+        let output = crate::handle_child::capped_output(child_process.stdout().take(), child_process.stderr().take(), Box::into_pin(child_process.wait()))
             .warn_after_seconds_for(60, "bun build")
             .await?;
         if !output.status.success() {
@@ -3839,6 +3847,7 @@ try {{
 
     let stream_notifier = StreamNotifier::new(conn, job);
 
+    let _workflow = is_wac_v2.then(|| crate::handle_child::mark_workflow_job(job.id));
     let handle_result = handle_child(
         &job.id,
         conn,
@@ -4200,7 +4209,31 @@ pub async fn handle_wac_v2_output(
                 windmill_common::jobs::sanitize_untrusted_args(&mut args);
                 args
             };
-            let mut children: Vec<ResolvedChild> = Vec::with_capacity(num_steps);
+            // The workflow's own identity: a task's runnable is chosen by the workflow's code, so
+            // starting it is held to what this identity may start.
+            let starter: windmill_common::db::Authed =
+                match windmill_common::auth::get_job_perms(db, &job.id, &job.workspace_id).await? {
+                    Some(perms) => perms.into(),
+                    None => {
+                        windmill_common::auth::fetch_authed_from_permissioned_as(
+                            &job.permissioned_as,
+                            &job.permissioned_as_email,
+                            &job.workspace_id,
+                            db,
+                        )
+                        .await?
+                    }
+                };
+            let not_readable = |runnable: &RunnableRef, e: error::Error| match e {
+                error::Error::NotFound(_) => windmill_common::runnable_access::not_readable(
+                    runnable,
+                    &job.permissioned_as_email,
+                ),
+                e => e,
+            };
+            let mut resolved = Vec::with_capacity(num_steps);
+            let mut targets = vec![];
+            let mut target_steps = vec![];
             for step in &steps {
                 let (runnable, on_behalf_of) = match step.dispatch_type.as_str() {
                     "script" if step.script.starts_with("./") => {
@@ -4217,12 +4250,22 @@ pub async fn handle_wac_v2_output(
                         let (payload, _, _, _, _, on_behalf_of) = script_path_to_payload(
                             &script,
                             RunOrigin::Deployed,
-                            None, // no authed db for background workers
+                            None, // checked below, as the workflow's identity
                             db.clone(),
                             &job.workspace_id,
                             Some(true), // skip preprocessor
                         )
-                        .await?;
+                        .await
+                        .map_err(|e| not_readable(&script, e))?;
+                        let hash = match &payload {
+                            JobPayload::ScriptHash { hash, .. } => Some(hash.0),
+                            _ => None,
+                        };
+                        targets.push(windmill_common::runnable_access::StartTarget {
+                            runnable: script,
+                            hash,
+                        });
+                        target_steps.push(step);
                         (ChildRunnable::Deployed(payload), on_behalf_of)
                     }
                     "flow" => {
@@ -4234,7 +4277,8 @@ pub async fn handle_wac_v2_output(
                             flow.path(),
                             true,
                         )
-                        .await?;
+                        .await
+                        .map_err(|e| not_readable(&flow, e))?;
                         let payload = JobPayload::Flow {
                             path: flow.path().to_string(),
                             dedicated_worker: flow_info.dedicated_worker,
@@ -4244,12 +4288,35 @@ pub async fn handle_wac_v2_output(
                             job_token_scopes: flow_info.job_token_scopes.clone(),
                         };
                         let on_behalf_of = flow_info.on_behalf_of(&job.workspace_id, db).await?;
+                        targets.push(windmill_common::runnable_access::StartTarget {
+                            runnable: flow,
+                            hash: None,
+                        });
+                        target_steps.push(step);
                         (ChildRunnable::Deployed(payload), on_behalf_of)
                     }
                     // "inline" — re-run parent with _executing_key
                     _ => (ChildRunnable::Parent, None),
                 };
+                resolved.push((runnable, on_behalf_of));
+            }
+            windmill_common::runnable_access::check_can_start(
+                db,
+                &job.workspace_id,
+                &starter,
+                job.job_token_scopes.as_deref(),
+                &targets,
+            )
+            .await
+            .map_err(|(i, e)| match (i.and_then(|i| target_steps.get(i)), e) {
+                (Some(step), error::Error::PermissionDenied(msg)) => {
+                    error::Error::PermissionDenied(format!("Task `{}`: {msg}", step.name))
+                }
+                (_, e) => e,
+            })?;
 
+            let mut children: Vec<ResolvedChild> = Vec::with_capacity(num_steps);
+            for (step, (runnable, on_behalf_of)) in steps.iter().zip(resolved) {
                 // The workflow received its own args resolved, so a reference in a task's
                 // args was produced by its code, and the task would resolve it as the
                 // workflow's identity.
@@ -4291,13 +4358,15 @@ pub async fn handle_wac_v2_output(
                     .as_deref()
                     .filter(|t| !t.is_empty() && *t != job.tag.as_str())
                 {
-                    let is_super_admin =
-                        windmill_common::auth::is_super_admin_email(db, &email).await?;
+                    // The workflow's identity picks the tag, whichever identity the task runs as.
+                    let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(
+                        &job.permissioned_as_email,
+                    );
                     let step_args =
                         (!matches!(runnable, ChildRunnable::Parent)).then(|| own_args(step));
                     let args =
                         PushArgs { args: step_args.as_ref().unwrap_or(&parent_args), extra: None };
-                    check_tag_available_for_push(
+                    let checked = check_tag_available_for_push(
                         db,
                         &job.workspace_id,
                         tag,
@@ -4306,8 +4375,8 @@ pub async fn handle_wac_v2_output(
                         None,
                     )
                     .warn_after_seconds_with_sql(1, "check_tag_available_for_push".to_string())
-                    .await
-                    .map_err(|e| match e {
+                    .await;
+                    checked.map_err(|e| match e {
                         error::Error::BadRequest(msg) => error::Error::BadRequest(format!(
                             "task '{}' cannot run on tag '{tag}': {msg}",
                             step.name
@@ -4447,10 +4516,30 @@ pub async fn handle_wac_v2_output(
                             _ => {}
                         }
                     }
-                    if step.concurrent_limit.is_some()
+                    let sets_concurrency = step.concurrent_limit.is_some()
                         || step.concurrency_key.is_some()
-                        || step.concurrency_time_window_s.is_some()
-                    {
+                        || step.concurrency_time_window_s.is_some();
+                    // A deployed script's own concurrency limit is its author's: a task may set
+                    // one only on a script that has none, so it never moves a job out of the limit.
+                    let target_limited = matches!(
+                        &job_payload,
+                        JobPayload::ScriptHash { concurrency_settings, .. }
+                            if concurrency_settings.concurrent_limit.is_some()
+                    );
+                    if sets_concurrency && target_limited {
+                        append_logs(
+                            &job.id,
+                            &job.workspace_id,
+                            format!(
+                                "\nTask `{}`: {} has a concurrency limit of its own, so the \
+                                 task's concurrency options are not applied.\n",
+                                step.name, step.script
+                            ),
+                            conn,
+                        )
+                        .await;
+                    }
+                    if sets_concurrency && !target_limited {
                         match &mut job_payload {
                             JobPayload::ScriptHash { concurrency_settings: ref mut cs, .. }
                             | JobPayload::FlowScript { concurrency_settings: ref mut cs, .. } => {

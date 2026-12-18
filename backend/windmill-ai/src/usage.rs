@@ -3,10 +3,14 @@
 
 use std::collections::HashMap;
 
+use serde::Deserialize;
 use uuid::Uuid;
 use windmill_common::{db::DB, error::Result};
 
-use crate::types::TokenUsage;
+use crate::{
+    sse::{AnthropicUsage, OpenAIChatUsage, OpenAIResponsesUsage},
+    types::TokenUsage,
+};
 
 /// Each column maps to exactly one price: `input` is the uncached part of the prompt.
 #[derive(Default)]
@@ -39,6 +43,8 @@ impl TokenUsage {
 
 /// What one accumulator row is for, within a workspace, user, day and source. `step` is the
 /// step an agent step's spend is filed under and `agent` the saved agent it ran as; both empty for the chat.
+/// A script's row names where it ran in `step`, and what it ran as in `agent`: `script:<path>`
+/// for a saved script, `app:<path>` for an app's runnable, empty for a flow's inline step.
 #[derive(PartialEq, Eq, Hash, Default)]
 pub struct UsageKey {
     pub provider: String,
@@ -48,7 +54,7 @@ pub struct UsageKey {
     pub agent: String,
 }
 
-/// Add usage to the workspace's accumulator. `source` is `chat` or `agent`. Performs no authorization: the caller MUST have
+/// Add usage to the workspace's accumulator. `source` is `chat`, `agent` or `script`. Performs no authorization: the caller MUST have
 /// authenticated `email` as a member of `w_id` (the request's own user, or the user a
 /// job runs as), never taken either from a request body.
 pub async fn record_token_usage(
@@ -198,9 +204,112 @@ pub fn rejects_stream_usage(error_body: &str) -> bool {
         || error_body.contains("Additional properties are not allowed")
 }
 
+/// The API a proxied call speaks, which decides where its response reports usage.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum UsageFormat {
+    OpenAIChat,
+    OpenAIResponses,
+    Anthropic,
+}
+
+impl UsageFormat {
+    pub fn of_path(ai_path: &str) -> Self {
+        let path = ai_path.trim_end_matches('/');
+        if path.ends_with("messages") {
+            UsageFormat::Anthropic
+        } else if path.ends_with("responses") {
+            UsageFormat::OpenAIResponses
+        } else {
+            UsageFormat::OpenAIChat
+        }
+    }
+}
+
+/// A whole JSON response or one SSE payload: the usage is at the top, or inside the `response`
+/// of the Responses API's `response.completed` and the `message` of Anthropic's `message_start`.
+#[derive(Deserialize)]
+struct Reported<U> {
+    usage: Option<U>,
+    choices: Option<Vec<serde::de::IgnoredAny>>,
+    response: Option<Inner<U>>,
+    message: Option<Inner<U>>,
+}
+
+#[derive(Deserialize)]
+struct Inner<U> {
+    usage: Option<U>,
+}
+
+/// The token usage a proxied response reports, read from its whole JSON body or from each of its
+/// SSE `data:` payloads in turn.
+pub struct UsageMeter {
+    format: UsageFormat,
+    reported: Option<TokenUsage>,
+    anthropic: Option<AnthropicUsage>,
+}
+
+impl UsageMeter {
+    pub fn new(format: UsageFormat) -> Self {
+        Self { format, reported: None, anthropic: None }
+    }
+
+    /// Returns whether the payload is a chat completions chunk that only carries the usage, the
+    /// one `stream_options.include_usage` adds.
+    pub fn read(&mut self, data: &str) -> bool {
+        if !data.contains("\"usage\"") {
+            return false;
+        }
+        match self.format {
+            UsageFormat::OpenAIChat => {
+                let Ok(r) = serde_json::from_str::<Reported<OpenAIChatUsage>>(data) else {
+                    return false;
+                };
+                if let Some(usage) = r.usage {
+                    self.reported = Some(usage.to_token_usage());
+                    return r.choices.is_some_and(|c| c.is_empty());
+                }
+            }
+            UsageFormat::OpenAIResponses => {
+                if let Ok(r) = serde_json::from_str::<Reported<OpenAIResponsesUsage>>(data) {
+                    if let Some(usage) = r.usage.or(r.response.and_then(|r| r.usage)) {
+                        self.reported = Some(usage.to_token_usage());
+                    }
+                }
+            }
+            UsageFormat::Anthropic => {
+                if let Ok(r) = serde_json::from_str::<Reported<AnthropicUsage>>(data) {
+                    if let Some(usage) = r.message.and_then(|m| m.usage) {
+                        self.anthropic = Some(usage);
+                    }
+                    if let Some(usage) = r.usage {
+                        AnthropicUsage::merge_into(&mut self.anthropic, usage);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn usage(&self) -> Option<TokenUsage> {
+        self.anthropic
+            .clone()
+            .map(AnthropicUsage::to_token_usage)
+            .or_else(|| self.reported.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn billed(format: &str, payloads: &[&str]) -> (i64, i64, i64, i64) {
+        let mut meter = UsageMeter::new(UsageFormat::of_path(format));
+        for p in payloads {
+            meter.read(p);
+        }
+        let t = meter.usage().expect("usage").billed(1);
+        (t.input, t.cache_read, t.cache_write, t.output)
+    }
 
     #[test]
     fn files_an_evaluation_under_its_agent_and_judges() {
@@ -213,5 +322,43 @@ mod tests {
             Some("u/a/triage/__wm_eval_judge_tone")
         );
         assert_eq!(eval_usage_step("u/a/triage/ab"), None);
+    }
+
+    #[test]
+    fn reads_usage_from_each_api() {
+        let mut chat = UsageMeter::new(UsageFormat::OpenAIChat);
+        assert!(!chat.read(r#"{"choices":[{"delta":{"content":"hi"}}],"usage":null}"#));
+        assert!(chat.read(
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":60}}}"#
+        ));
+        let t = chat.usage().unwrap().billed(1);
+        assert_eq!((t.input, t.cache_read, t.output), (40, 60, 7));
+
+        assert_eq!(
+            billed(
+                "messages",
+                &[
+                    r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":50,"cache_creation_input_tokens":5}}}"#,
+                    r#"{"type":"message_delta","usage":{"output_tokens":30}}"#,
+                ]
+            ),
+            (10, 50, 5, 30)
+        );
+        assert_eq!(
+            billed(
+                "messages",
+                &[r#"{"content":[],"usage":{"input_tokens":10,"output_tokens":3}}"#]
+            ),
+            (10, 0, 0, 3)
+        );
+        assert_eq!(
+            billed(
+                "responses",
+                &[
+                    r#"{"type":"response.completed","response":{"usage":{"input_tokens":20,"output_tokens":4,"input_tokens_details":{"cached_tokens":5}}}}"#
+                ]
+            ),
+            (15, 5, 0, 4)
+        );
     }
 }

@@ -54,6 +54,13 @@ struct MacroListItem {
     body: String,
     is_table: bool,
     provider_path: String,
+    /// Set when jobs do not load this macro, with why and what restores it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_loaded: Option<String>,
+    /// The name is one a macro may not take (a keyword or a built-in or extension function), so
+    /// `<name>(` in a script is ordinary SQL rather than a call to it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    refused_name: bool,
 }
 
 // Every workspace macro (`// macros` libraries), grouped client-side by
@@ -71,7 +78,8 @@ async fn list_macros(
     let mut tx = user_db.begin(&authed).await?;
     let rows = sqlx::query!(
         r#"SELECT m.name AS "name!", m.params AS "params!", m.body AS "body!",
-                  m.is_table_macro AS "is_table_macro!", m.provider_path AS "provider_path!"
+                  m.is_table_macro AS "is_table_macro!", m.provider_path AS "provider_path!",
+                  m.publisher_allowed AS "publisher_allowed!"
            FROM macro_definition m
            WHERE m.workspace_id = $1
              AND EXISTS (
@@ -91,6 +99,12 @@ async fn list_macros(
         rows.into_iter()
             .filter(|r| scope_allowed(&r.provider_path))
             .map(|r| MacroListItem {
+                not_loaded: windmill_common::assets::macro_not_loaded_reason(
+                    &r.name,
+                    &r.provider_path,
+                    r.publisher_allowed,
+                ),
+                refused_name: windmill_common::assets::is_refused_macro_name(&r.name),
                 name: r.name,
                 params: r.params,
                 body: r.body,
@@ -1413,6 +1427,70 @@ fn component(edges: &[DbtColumnLineageEdge], seeds: &BTreeSet<String>) -> Walked
     WalkedComponent { edges: kept.into_iter().map(|i| edges[i].clone()).collect(), truncated }
 }
 
+/// The time one asset graph request may spend inferring column lineage from DuckDB scripts not
+/// in [`INFERRED_LINEAGE`]. Past it, the remaining scripts show their annotated lineage and are
+/// inferred by a later request.
+const LINEAGE_PARSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Bytes of inferred lineage kept.
+const INFERRED_LINEAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Clone)]
+struct LineageWeight;
+
+impl quick_cache::Weighter<[u8; 32], Option<Vec<windmill_common::assets::ColumnLineage>>>
+    for LineageWeight
+{
+    fn weight(&self, _: &[u8; 32], v: &Option<Vec<windmill_common::assets::ColumnLineage>>) -> u64 {
+        // A rough size; what matters is that many scripts do not hold unbounded memory.
+        64 + v.as_ref().map_or(0, |l| {
+            serde_json::to_string(l).map_or(0, |s| s.len() as u64)
+        })
+    }
+}
+
+/// Column lineage inferred from a DuckDB script, by the SHA-256 of its content, which alone
+/// decides it; `None` where the script cannot be parsed, so a script that stops the parser costs
+/// one parse per process rather than one per graph viewer.
+static INFERRED_LINEAGE: std::sync::LazyLock<
+    quick_cache::sync::Cache<
+        [u8; 32],
+        Option<Vec<windmill_common::assets::ColumnLineage>>,
+        LineageWeight,
+    >,
+> = std::sync::LazyLock::new(|| {
+    quick_cache::sync::Cache::with_weighter(4096, INFERRED_LINEAGE_BYTES, LineageWeight)
+});
+
+/// The column lineage the SQL asset parser infers from `content`, or `None` when it cannot
+/// (DuckDB accepts grammar `sqlparser` refuses, or the parse was stopped).
+async fn inferred_column_lineage(
+    ctx: &windmill_parse_helper::ParseCtx<'_>,
+    budget: &windmill_parse_helper::Budget,
+    content: &str,
+) -> Option<Vec<windmill_common::assets::ColumnLineage>> {
+    use sha2::Digest;
+    let key: [u8; 32] = sha2::Sha256::digest(content.as_bytes()).into();
+    if let Some(hit) = INFERRED_LINEAGE.get(&key) {
+        return hit;
+    }
+    match windmill_parse_helper::sql_assets_within(ctx, budget, content).await {
+        Ok(o) => {
+            INFERRED_LINEAGE.insert(key, Some(o.column_lineage.clone()));
+            Some(o.column_lineage)
+        }
+        Err(e) => {
+            let transient = e
+                .downcast_ref::<windmill_parse_helper::ParseStopped>()
+                .is_some_and(|s| s.is_transient());
+            if !transient {
+                INFERRED_LINEAGE.insert(key, None);
+            }
+            None
+        }
+    }
+}
+
 async fn asset_graph(
     authed: ApiAuthed,
     Path(w_id): Path<String>,
@@ -1995,6 +2073,7 @@ pub async fn asset_graph_for(
         Vec<windmill_common::assets::ColumnLineage>,
     > = {
         let mut by_path = std::collections::HashMap::new();
+        let lineage_budget = windmill_parse_helper::Budget::new(LINEAGE_PARSE_BUDGET);
         for r in pipeline_member_paths.iter() {
             let annotated = || {
                 annotations_by_path
@@ -2004,10 +2083,9 @@ pub async fn asset_graph_for(
             };
             let lineage = if r.language == windmill_common::scripts::ScriptLang::DuckDb {
                 let ctx = windmill_parse_helper::ParseCtx::new(&w_id, &r.path);
-                windmill_parse_helper::sql_assets(&ctx, &r.content)
+                inferred_column_lineage(&ctx, &lineage_budget, &r.content)
                     .await
-                    .map(|o| o.column_lineage)
-                    .unwrap_or_else(|_| annotated())
+                    .unwrap_or_else(annotated)
             } else {
                 annotated()
             };

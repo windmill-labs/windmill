@@ -33,7 +33,9 @@ pub const TYPESAFE_DEFAULT_MODEL: &str = "jev-latest";
 pub const CLOUDFLARE_DEFAULT_MODEL: &str = "clef";
 /// The model OpenAI's Decisions API serves, run when the step names none.
 pub const OPENAI_DEFAULT_MODEL: &str = "gpt-6-luna";
-/// The model Gemini's Decisions API serves, run when the step names none.
+/// The Gemini Decisions model run when the step names none. Not `gemini-decision-2`: its
+/// probabilities are calibrated differently, so moving this would shift the thresholds of every
+/// existing step that names no model.
 pub const GOOGLE_DEFAULT_MODEL: &str = "gemini-decision-1";
 
 #[derive(Serialize)]

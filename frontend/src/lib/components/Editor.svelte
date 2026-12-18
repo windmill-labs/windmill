@@ -108,16 +108,12 @@
 	import { conf, language } from '$lib/vueMonarch'
 
 	import { Autocompletor } from './copilot/autocomplete/Autocompletor'
-	import { AIChatEditorHandler } from './copilot/chat/monaco-adapter'
-	import GlobalReviewButtons from './copilot/chat/GlobalReviewButtons.svelte'
 	import AIChatInlineWidget from './copilot/chat/AIChatInlineWidget.svelte'
-	import { writable } from 'svelte/store'
 	import { formatResourceTypes } from './copilot/chat/script/core'
-	import type { ScriptLintResult } from './copilot/chat/shared'
 	import FakeMonacoPlaceHolder from './FakeMonacoPlaceHolder.svelte'
 	import { editorPositionMap } from '$lib/utils'
 	import { extToLang, langToExt } from '$lib/editorLangUtils'
-	import { aiChatManager, type AIChatManager } from './copilot/chat/AIChatManager.svelte'
+	import type { AIChatManager } from './copilot/chat/AIChatManager.svelte'
 	import { canHavePreprocessor, getPreprocessorModuleCode } from '$lib/script_helpers'
 	import { setMonacoTypescriptOptions } from './monacoLanguagesOptions'
 	import { copilotInfo } from '$lib/aiStore'
@@ -654,24 +650,6 @@
 		return editor
 	}
 
-	/** Get lint errors and warnings from the Monaco editor */
-	export function getLintErrors(): ScriptLintResult {
-		if (!model) {
-			return { errorCount: 0, warningCount: 0, errors: [], warnings: [] }
-		}
-
-		const markers = meditor.getModelMarkers({ resource: model.uri })
-		const errors = markers.filter((m) => m.severity === MarkerSeverity.Error)
-		const warnings = markers.filter((m) => m.severity === MarkerSeverity.Warning)
-
-		return {
-			errorCount: errors.length,
-			warningCount: warnings.length,
-			errors,
-			warnings
-		}
-	}
-
 	let sqlTypeCompletor: IDisposable | undefined = $state(undefined)
 	let resultCollectionCompletor: IDisposable | undefined = $state(undefined)
 
@@ -1047,34 +1025,8 @@
 		})
 	}
 
-	let reviewingChanges = $state(writable(false))
-	let aiChatEditorHandler: AIChatEditorHandler | undefined = $state(undefined)
-
 	// Inline ai chat widget
 	let showInlineAIChat = $state(false)
-
-	export async function reviewAppliedCode(
-		originalCode: string,
-		opts?: { onFinishedReview?: () => void }
-	) {
-		await aiChatEditorHandler?.reviewChanges(originalCode, {
-			mode: 'revert',
-			onFinishedReview: opts?.onFinishedReview
-		})
-	}
-
-	export function getAiChatEditorHandler() {
-		return aiChatEditorHandler
-	}
-
-	function addChatHandler(editor: meditor.IStandaloneCodeEditor) {
-		try {
-			aiChatEditorHandler = new AIChatEditorHandler(editor)
-			reviewingChanges = aiChatEditorHandler.reviewingChanges
-		} catch (err) {
-			console.error('Could not add chat handler', err)
-		}
-	}
 
 	let autocompletor: Autocompletor | undefined = $state(undefined)
 
@@ -1708,7 +1660,6 @@
 					if (showInlineAIChat) {
 						closeAIInlineWidget()
 					}
-					aiChatEditorHandler?.rejectAll()
 				}
 			})
 
@@ -2012,7 +1963,6 @@
 		changeChainStart = undefined
 		loadTimeout && clearTimeout(loadTimeout)
 		pythonVersionTimeout && clearTimeout(pythonVersionTimeout)
-		aiChatEditorHandler?.clear()
 		absolutePathExtraLibs.forEach((d) => d.dispose())
 		absolutePathExtraLibs.clear()
 	})
@@ -2041,32 +1991,9 @@
 		return root
 	}
 
-	function acceptCodeChanges() {
-		const mode = aiChatEditorHandler?.getReviewMode?.()
-		if (mode === 'revert') {
-			aiChatEditorHandler?.keepAll()
-		} else {
-			aiChatEditorHandler?.acceptAll()
-		}
-	}
-
-	function rejectCodeChanges() {
-		const mode = aiChatEditorHandler?.getReviewMode?.()
-		if (mode === 'revert') {
-			aiChatEditorHandler?.revertAll()
-		} else {
-			aiChatEditorHandler?.rejectAll()
-		}
-	}
-
 	function onKeyDown(e: KeyboardEvent) {
-		if (e.key === 'Escape') {
-			if (showInlineAIChat) {
-				closeAIInlineWidget()
-			}
-			rejectCodeChanges()
-		} else if ((e.ctrlKey || e.metaKey) && e.key === 'ArrowDown' && aiChatManager.pendingNewCode) {
-			acceptCodeChanges()
+		if (e.key === 'Escape' && showInlineAIChat) {
+			closeAIInlineWidget()
 		}
 	}
 	$effect(() => {
@@ -2163,9 +2090,6 @@
 			editor &&
 			scriptLang &&
 			untrack(() => editor && addAutoCompletor(editor, scriptLang, currentWorkflowAsCode))
-	})
-	$effect(() => {
-		$copilotInfo.enabled && initialized && editor && untrack(() => editor && addChatHandler(editor))
 	})
 	$effect(() => {
 		;(!$codeCompletionSessionEnabled || !completionInfo?.enabled) && autocompletor?.dispose()
@@ -2305,10 +2229,6 @@
 <div bind:this={divEl} class="{clazz} editor {disabled ? 'disabled' : ''}"></div>
 {#if $vimMode}
 	<div class="fixed bottom-0 z-30" bind:this={statusDiv}></div>
-{/if}
-
-{#if $reviewingChanges}
-	<GlobalReviewButtons onAcceptAll={acceptCodeChanges} onRejectAll={rejectCodeChanges} />
 {/if}
 
 {#if editor && showInlineAIChat && newSessionSource}

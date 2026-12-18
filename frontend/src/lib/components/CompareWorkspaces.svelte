@@ -873,6 +873,7 @@
 
 		if (result.success) {
 			deploymentStatus[statusKey] = { status: 'deployed' }
+			if (result.notice) sendUserToast(result.notice, 'warning')
 			if (kind === 'folder' && !removes) {
 				warnOnDroppedFolderAccess(statusKey, result, workspaceToDeployTo)
 				warnOnAddedFolderOwners(path, workspaceFrom, workspaceToDeployTo)
