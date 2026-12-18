@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { getLinkedDraftsContext } from '../linkedDrafts.svelte'
 	import type { CodeSource } from '$lib/components/copilot/chat/context'
 	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	import { Pane, Splitpanes } from 'svelte-splitpanes'
@@ -432,22 +431,6 @@
 			reload(flowModule)
 		}
 	}
-
-	// The script drawer also opens from a step's draft badge, which has no step to reload.
-	// A step pinned to a hash keeps it: reloading would move it to the version just deployed.
-	const linkedDrafts = getLinkedDraftsContext()
-	let seenDeploy = untrack(() => linkedDrafts?.deployed?.seq ?? 0)
-	$effect(() => {
-		const deployed = linkedDrafts?.deployed
-		if (!deployed || deployed.seq <= seenDeploy) return
-		seenDeploy = deployed.seq
-		untrack(() => {
-			const v = flowModule.value
-			if (v.type == 'script' && v.hash == undefined && v.path == deployed.path) {
-				void reloadModule()
-			}
-		})
-	})
 
 	// Reached from both headers: the card header owns the script-path actions, the module
 	// header the subflow ones.

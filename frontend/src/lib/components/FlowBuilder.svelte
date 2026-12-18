@@ -1817,13 +1817,7 @@
 		{/if}
 		<FlowYamlEditor bind:drawer={yamlEditorDrawer} />
 		<FlowImportExportMenu bind:drawer={jsonViewerDrawer} />
-		<ScriptEditorDrawer bind:this={$scriptEditorDrawer} on:saved={(e) => {
-			linkedDrafts.deployed = {
-				path: e.detail.path,
-				seq: (linkedDrafts.deployed?.seq ?? 0) + 1
-			}
-			void linkedDrafts.refresh()
-		}} />
+		<ScriptEditorDrawer bind:this={$scriptEditorDrawer} />
 		<WorkspaceScriptSettingsDrawer bind:this={$workspaceScriptSettingsDrawer} />
 		<FlowEditorDrawer bind:this={$flowEditorDrawer} />
 

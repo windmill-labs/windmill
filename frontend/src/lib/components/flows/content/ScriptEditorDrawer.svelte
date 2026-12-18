@@ -1,9 +1,9 @@
 <script lang="ts">
-	import { Badge, Button, Drawer, DrawerContent } from '$lib/components/common'
+	import { Button, Drawer, DrawerContent } from '$lib/components/common'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
 	import DiffDrawer from '$lib/components/DiffDrawer.svelte'
 	import ScriptEditor from '$lib/components/ScriptEditor.svelte'
-	import { DraftService, ScriptService, type Preview, type Script } from '$lib/gen'
+	import { ScriptService, type Preview, type Script } from '$lib/gen'
 	import { inferArgs } from '$lib/infer'
 	import { Loader2, Save, DiffIcon, Settings } from 'lucide-svelte'
 	import ScriptRuntimeSettings from '$lib/components/itemSettings/ScriptRuntimeSettings.svelte'
@@ -32,93 +32,17 @@
 	const flowEditorContext = getContext<FlowEditorContext>('FlowEditorContext')
 	let opWs = $derived(flowEditorContext?.opWorkspace?.() ?? $operatingWorkspace)
 
-	/**
-	 * `draftPath`: the step this opens from runs the caller's own draft of that script in test runs,
-	 * so the drawer starts from it, and Save deploys it (which deletes the draft). `hash` may then be
-	 * missing, for a script that is only a draft.
-	 */
-	export async function openDrawer(
-		hash: string | undefined,
-		cb: () => void,
-		draftPath?: string
-	): Promise<void> {
+	export async function openDrawer(hash: string, cb: () => void): Promise<void> {
 		script = undefined
-		fromDraft = false
 		closeAnyway = false
 		scriptEditorDrawer?.openDrawer?.()
-		const [deployed, draft] = await Promise.all([
+		script = await ScriptService.getScriptByHash({
+			workspace: opWs!,
 			hash
-				? ScriptService.getScriptByHash({ workspace: opWs!, hash })
-				: draftPath
-					? ScriptService.getScriptByPath({ workspace: opWs!, path: draftPath }).catch(
-							() => undefined
-						)
-					: undefined,
-			draftPath ? ownDraft(draftPath) : undefined
-		])
-		if (draft) {
-			fromDraft = true
-			script = {
-				...(deployed ?? { path: draftPath!, description: '', summary: '', hash: '', kind: 'script' }),
-				...draft
-			} as NonNullable<typeof savedScript>
-		} else if (deployed) {
-			script = deployed
-		} else {
-			scriptEditorDrawer?.closeDrawer()
-			sendUserToast(`Could not open ${draftPath ?? hash}`, true)
-			return
-		}
+		})
 		savedScript = structuredClone($state.snapshot(script))
 		callback = cb
 	}
-
-	// What a draft may set on the script, as `createScript` takes it. The editor edits one file, so
-	// a codebase or multi-file draft opens as deployed (a test run uses the deployed one too).
-	const DRAFT_KEYS = [
-		'summary',
-		'description',
-		'content',
-		'language',
-		'schema',
-		'tag',
-		'kind',
-		'envs',
-		'ws_error_handler_muted',
-		'dedicated_worker',
-		'visible_to_runner_only',
-		'concurrent_limit',
-		'concurrency_time_window_s',
-		'concurrency_key',
-		'on_concurrency_limit',
-		'cache_ttl',
-		'cache_ignore_s3_path',
-		'timeout',
-		'debounce_delay_s',
-		'debounce_key',
-		'debounce_args_to_accumulate',
-		'max_total_debouncing_time',
-		'max_total_debounces_amount',
-		'restart_unless_cancelled',
-		'priority',
-		'delete_after_secs'
-	]
-	async function ownDraft(path: string): Promise<Record<string, unknown> | undefined> {
-		const value = (await DraftService.getOwnDraft({ workspace: opWs!, kind: 'script', path }).catch(
-			() => undefined
-		))?.value as Record<string, any> | undefined
-		if (
-			!value ||
-			typeof value.content !== 'string' ||
-			value.codebase ||
-			Object.keys(value.modules ?? {}).length > 0
-		) {
-			return undefined
-		}
-		return Object.fromEntries(DRAFT_KEYS.filter((k) => value[k] !== undefined).map((k) => [k, value[k]]))
-	}
-
-	let fromDraft = $state(false)
 
 	let callback: (() => void) | undefined = undefined
 	let script:
@@ -231,9 +155,7 @@
 					)
 				}
 				savedScript = structuredClone($state.snapshot(script))
-				fromDraft = false
 				callback?.()
-				dispatch('saved', { path: script.path })
 			} catch (error) {
 				sendUserToast(`Impossible to save the script: ${error.body}`, true)
 			}
@@ -369,11 +291,6 @@
 			</div>
 		{/if}
 		{#snippet actions()}
-			{#if fromDraft}
-				<Badge small color="indigo" title="Your own draft of this script. Save deploys it.">
-					Your draft
-				</Badge>
-			{/if}
 			{#if script}
 				<ScriptSettingsBadges settings={script} onclick={() => settingsDrawer?.openDrawer()} />
 			{/if}

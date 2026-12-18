@@ -428,7 +428,7 @@
 			{/if}
 			{#if linkedDraft}
 				<div class="absolute -translate-y-[100%] top-1 {hasWarning ? 'left-5' : '-left-1'}">
-					<StepDraftBadge kind={linkedDraft.kind} path={linkedDraft.path} tab />
+					<StepDraftBadge kind={linkedDraft.kind} path={linkedDraft.path} moduleId={id} tab />
 				</div>
 			{/if}
 			{#if hasWarning}

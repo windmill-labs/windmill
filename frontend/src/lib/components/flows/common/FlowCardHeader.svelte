@@ -112,10 +112,8 @@
 				tooltip: pinnedHash != undefined ? 'Unlock the hash to edit' : undefined,
 				action: async () => {
 					if (flowModuleValue?.type !== 'script') return
-					const path = flowModuleValue.path
-					// A script that is only the caller's draft has no deployed hash: the drawer opens the draft.
 					const hash =
-						flowModuleValue.hash ?? (await getLatestHashForScript(path, opWs).catch(() => undefined))
+						flowModuleValue.hash ?? (await getLatestHashForScript(flowModuleValue.path, opWs))
 					// Same reason the settings item below is gated: the local-dev editors publish
 					// the context store but never render the drawer, so an unmounted one makes
 					// this a no-op — and a no-op must not be counted as an editor open.
@@ -124,15 +122,11 @@
 					logFeatureUsage('flow_step', 'script_edit', { key: 'opened' })
 					// The drawer only runs this callback once a new version is deployed, so it is
 					// what separates opening the editor from actually editing the script here.
-					drawer.openDrawer(
-						hash,
-						() => {
-							logFeatureUsage('flow_step', 'script_edit', { key: 'saved' })
-							dispatch('reload')
-							sendUserToast('Script has been updated')
-						},
-						path
-					)
+					drawer.openDrawer(hash, () => {
+						logFeatureUsage('flow_step', 'script_edit', { key: 'saved' })
+						dispatch('reload')
+						sendUserToast('Script has been updated')
+					})
 				}
 			})
 			// Only when the settings drawer is actually mounted (not in the local-dev

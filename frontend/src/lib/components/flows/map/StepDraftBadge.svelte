@@ -2,10 +2,11 @@
 	import { Badge, Button } from '$lib/components/common'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
-	import { Pencil, Trash2 } from 'lucide-svelte'
-	import { getContext } from 'svelte'
-	import type { FlowEditorContext } from '../types'
+	import { ExternalLink, Pencil, Trash2 } from 'lucide-svelte'
 	import { openAgentEditor } from '../agentEditorStore.svelte'
+	import { getContext } from 'svelte'
+	import { get } from 'svelte/store'
+	import type { FlowEditorContext } from '../types'
 	import { sendUserToast } from '$lib/toast'
 	import type { Item } from '$lib/utils'
 	import { getLinkedDraftsContext, type LinkedDraftKind } from '../linkedDrafts.svelte'
@@ -13,24 +14,18 @@
 	interface Props {
 		kind: LinkedDraftKind
 		path: string
+		/** The step, for the agent editor to re-resolve its tool nodes once the agent deploys. */
+		moduleId?: string
 		/** Drawn as a tab on top of a step card, as its warning icon is. */
 		tab?: boolean
 	}
 
-	let { kind, path, tab = false }: Props = $props()
+	let { kind, path, moduleId, tab = false }: Props = $props()
+
+	const pathStore = getContext<FlowEditorContext | undefined>('FlowEditorContext')?.pathStore
 
 	const linkedDrafts = getLinkedDraftsContext()
 	const label = $derived(kind === 'agent' ? 'agent' : 'script')
-	const scriptEditorDrawer = getContext<FlowEditorContext | undefined>('FlowEditorContext')
-		?.scriptEditorDrawer
-	const openInPlace = $derived.by(() => {
-		if (kind === 'agent') {
-			return () => openAgentEditor({ path, workspace: linkedDrafts?.workspaceId })
-		}
-		const drawer = scriptEditorDrawer ? $scriptEditorDrawer : undefined
-		return drawer ? () => void drawer.openDrawer(undefined, () => {}, path) : undefined
-	})
-
 	let confirmOpen = $state(false)
 	let discarding = $state(false)
 
@@ -38,13 +33,20 @@
 		{
 			sectionTitle: 'Test runs use your draft',
 			displayName: 'Open draft',
-			icon: Pencil,
-			// In place, in the editors this flow editor holds: the drawer starts from the draft and its
-			// Save deploys it. A host that renders neither opens the full editor instead.
-			...(openInPlace
-				? { action: openInPlace }
+			icon: kind === 'agent' ? Pencil : ExternalLink,
+			// The agent editor autosaves and deploys in place; a script opens its full editor.
+			...(kind === 'agent'
+				? {
+						action: () =>
+							openAgentEditor({
+								path,
+								workspace: linkedDrafts?.workspaceId,
+								// The flow editor opens only an agent editor that names its flow.
+								host: pathStore && moduleId ? { flowPath: get(pathStore), moduleId } : undefined
+							})
+					}
 				: {
-						href: `${kind === 'agent' ? '/agents/edit/' : '/scripts/edit/'}${path}${
+						href: `/scripts/edit/${path}${
 							linkedDrafts?.workspaceId
 								? `?workspace=${encodeURIComponent(linkedDrafts.workspaceId)}`
 								: ''
