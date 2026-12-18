@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.915.0](https://github.com/windmill-labs/windmill/compare/v1.914.0...v1.915.0) (2026-12-18)
+
+
+### Features
+
+* add a session panel and pinned messages to AI sessions ([#13287](https://github.com/windmill-labs/windmill/issues/13287)) ([704750b](https://github.com/windmill-labs/windmill/commit/704750bca2073f673a0e1d3b7a1d15e3f1c6f189))
+* add defined mcp servers under triggers ([#13206](https://github.com/windmill-labs/windmill/issues/13206)) ([ce211fb](https://github.com/windmill-labs/windmill/commit/ce211fbac9633551ab1bd268257735010edb2ea1))
+* fill a wm_event_meta argument from every trigger kind ([#13299](https://github.com/windmill-labs/windmill/issues/13299)) ([abe733a](https://github.com/windmill-labs/windmill/commit/abe733a7ff1fc1273e95762db21b6581dcc83ac5))
+* let a script take an AI provider as an input ([#13223](https://github.com/windmill-labs/windmill/issues/13223)) ([858bb2d](https://github.com/windmill-labs/windmill/commit/858bb2d6739865988791f629df627b8cef371291))
+* let draft-aware test runs use the caller's linked agent drafts ([#13308](https://github.com/windmill-labs/windmill/issues/13308)) ([2b5d536](https://github.com/windmill-labs/windmill/commit/2b5d5364aa803cc00c1fda787287ef4654b0d705))
+* let test runs use the caller's own script drafts ([#13296](https://github.com/windmill-labs/windmill/issues/13296)) ([82a43a6](https://github.com/windmill-labs/windmill/commit/82a43a695885149292f6879376891a6848b9b77b))
+* lock a raw app's script runnable to a version ([#13286](https://github.com/windmill-labs/windmill/issues/13286)) ([7958307](https://github.com/windmill-labs/windmill/commit/7958307d8a56765218b2c7d5eaa2b9e94c3e1328))
+* option to fail the CI tests check without a workspace ([#13324](https://github.com/windmill-labs/windmill/issues/13324)) ([a0d158f](https://github.com/windmill-labs/windmill/commit/a0d158f7f9724a2b36a09b44108cbd3a82adc700))
+* run local AI agent files in wmill flow preview ([#13318](https://github.com/windmill-labs/windmill/issues/13318)) ([30cd72e](https://github.com/windmill-labs/windmill/commit/30cd72ea630334b0a6f986b410f030e1f288b7e5))
+
+
+### Bug Fixes
+
+* accept the element picks the app preview actually sends ([#13321](https://github.com/windmill-labs/windmill/issues/13321)) ([69c217d](https://github.com/windmill-labs/windmill/commit/69c217d6e3f33e2601d17e18f2f27fd57abd93bf))
+* keep the pinned session message above result card tabs ([#13293](https://github.com/windmill-labs/windmill/issues/13293)) ([1902c19](https://github.com/windmill-labs/windmill/commit/1902c190921b933e07e08d306d2c528c7312b152))
+* load sandboxed low-code apps behind cookie-authenticated proxies ([#13327](https://github.com/windmill-labs/windmill/issues/13327)) ([e4212b3](https://github.com/windmill-labs/windmill/commit/e4212b385fa6201b8652245177b31023fdbc31fe))
+* update references when renaming an app component ([#13290](https://github.com/windmill-labs/windmill/issues/13290)) ([9dddd9d](https://github.com/windmill-labs/windmill/commit/9dddd9da4ce7bfbb410a466ce906dbf649c0c4c1))
+
 ## [1.914.0](https://github.com/windmill-labs/windmill/compare/v1.913.1...v1.914.0) (2026-12-18)
 
 
