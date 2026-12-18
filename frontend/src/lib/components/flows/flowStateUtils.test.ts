@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { writable } from 'svelte/store'
 import { ScriptService, type OpenFlow, type Script } from '$lib/gen'
 import { initHistory } from '$lib/history.svelte'
 import * as infer from '$lib/infer'
@@ -8,13 +9,15 @@ import { createScriptFromInlineScript, fork, insertNewFailureModule } from './fl
 
 afterEach(() => vi.restoreAllMocks())
 
-it('keeps the error handler added while a Hub handler was loading', async () => {
+function pendingHubHandler() {
 	vi.spyOn(flowInfers, 'loadSchemaFromModule').mockResolvedValue({
 		schema: emptySchema(),
 		input_transforms: {}
 	})
 	const flow: OpenFlow = { summary: '', value: { modules: [] } }
 	const editor = {
+		pathStore: writable('f/chat/inbox'),
+		opWorkspace: () => 'ws',
 		flowStore: { val: flow },
 		flowStateStore: { val: {} },
 		history: initHistory(flow)
@@ -24,9 +27,34 @@ it('keeps the error handler added while a Hub handler was loading', async () => 
 		summary: 'Notify Slack',
 		hash: undefined
 	})
+	return { editor, pending }
+}
+
+it('keeps the error handler added while a Hub handler was loading', async () => {
+	const { editor, pending } = pendingHubHandler()
 	await insertNewFailureModule(editor)
 	expect(await pending).toBe(false)
-	expect(flow.value.failure_module).toMatchObject({ id: 'failure', value: { type: 'identity' } })
+	expect(editor.flowStore.val.value.failure_module?.value.type).toBe('identity')
+})
+
+it('keeps a step inserted while a Hub error handler was loading', async () => {
+	const { editor, pending } = pendingHubHandler()
+	const step = { id: 'a', value: { type: 'identity' } } as const
+	editor.flowStore.val = { summary: '', value: { modules: [step] } }
+	expect(await pending).toBe(true)
+	expect(editor.flowStore.val.value).toMatchObject({
+		modules: [step],
+		failure_module: { value: { path: 'hub/1/slack/notify' } }
+	})
+})
+
+it.each(['path', 'workspace'])('discards a delayed handler after a %s change', async (change) => {
+	const { editor, pending } = pendingHubHandler()
+	if (change === 'path') editor.pathStore.set('f/chat/other')
+	else editor.opWorkspace = () => 'other'
+	expect(await pending).toBe(false)
+	expect(editor.flowStore.val.value.failure_module).toBeUndefined()
+	expect(editor.flowStateStore.val).toEqual({})
 })
 
 it('forks the pinned version and keeps a configured trigger when saving it back', async () => {

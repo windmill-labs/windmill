@@ -440,7 +440,10 @@ export async function insertNewPreprocessorModule(
 }
 
 export async function insertNewFailureModule(
-	editor: Pick<FlowEditorContext, 'flowStore' | 'flowStateStore' | 'history'>,
+	editor: Pick<
+		FlowEditorContext,
+		'flowStore' | 'flowStateStore' | 'history' | 'pathStore' | 'opWorkspace'
+	>,
 	inlineScript?: {
 		language: RawScript['language']
 		subkind: 'pgsql' | 'flow'
@@ -450,9 +453,11 @@ export async function insertNewFailureModule(
 	// The acting workspace when the flow editor runs in an AI session; else the nav workspace.
 	workspace?: string
 ) {
-	const { flowStore, flowStateStore, history } = editor
-	const flow = flowStore.val
-	if (flow.value.failure_module) return false
+	const { flowStore, flowStateStore, history, pathStore } = editor
+	if (flowStore.val.value.failure_module) return false
+	const path = get(pathStore)
+	const activeWorkspace = () => editor.opWorkspace?.() ?? get(workspaceStore)
+	const initialWorkspace = activeWorkspace()
 	let module: FlowModule = {
 		id: 'failure',
 		value: { type: 'identity' }
@@ -480,8 +485,11 @@ export async function insertNewFailureModule(
 		)
 	}
 
-	// Either picker can fill the flow's single handler slot while the script schema loads.
-	if (flowStore.val !== flow || flow.value.failure_module) return false
+	// Step edits replace the flow snapshot while the schema loads. Recheck the editor
+	// and its single handler slot before recording the latest state for undo.
+	if (get(pathStore) !== path || activeWorkspace() !== initialWorkspace) return false
+	const flow = flowStore.val
+	if (!flow?.value || flow.value.failure_module) return false
 	push(history, flow)
 	flow.value.failure_module = module
 	flowStateStore.val[module.id] = state
