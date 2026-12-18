@@ -106,14 +106,21 @@
 	import { invalidateWorkspacePaths } from './PathNameAutocomplete.svelte'
 	import type { Trigger } from './triggers/utils'
 	import { deployTriggers, handleSelectTriggerFromKind } from './triggers/utils'
+	import {
+		LinkedDrafts,
+		linkedDraftCandidates,
+		setLinkedDraftsContext
+	} from './flows/linkedDrafts.svelte'
 	import DraftChangesConfirmationModal from './common/confirmationModal/DraftChangesConfirmationModal.svelte'
 	import {
 		agentDraftCanWrite,
+		settleAgentDraft,
 		linkedAgentPaths,
 		loadLinkedAgentDrafts,
 		type LinkedAgentDraft
 	} from './flows/linkedAgentDrafts'
 	import { agentDraftDeployRefusal } from './flows/agentDraft.svelte'
+	import { agentDraftSaveCount, agentEditorTarget } from './flows/agentEditorStore.svelte'
 	import { markAgentWritten } from './flows/agentEditorStore.svelte'
 	import { logReusableAgentUsage } from './flows/agentTelemetry'
 	import { deployDraft } from '$lib/utils_draft_deploy'
@@ -1081,6 +1088,38 @@
 	let outputPickerOpenFns: Record<string, () => void> = $state({})
 	let flowEditor: FlowEditor | undefined = $state(undefined)
 
+	const linkedDrafts = new LinkedDrafts(
+		() => flowStore.val.value,
+		() => opWorkspace
+	)
+	setLinkedDraftsContext(linkedDrafts)
+	let linkedDraftKey = $derived(`${opWorkspace}\n${linkedDraftCandidates(flowStore.val.value)}`)
+	$effect(() => {
+		linkedDraftKey
+		untrack(() => void linkedDrafts.refresh())
+	})
+	// Editing a linked agent writes its draft without changing the flow: look again on each of its
+	// saves, and once the agent editor closes and its pending save has landed.
+	$effect(() => {
+		const open = agentEditorTarget()?.path
+		if (!open) return
+		agentDraftSaveCount(opWorkspace, open)
+		untrack(() => void linkedDrafts.refresh())
+	})
+	let editedAgent: string | undefined
+	$effect(() => {
+		const open = agentEditorTarget()?.path
+		const closed = editedAgent
+		editedAgent = open
+		if (open || !closed || !opWorkspace) return
+		const ws = opWorkspace
+		untrack(() => {
+			void settleAgentDraft(closed, ws)
+				.catch(() => {})
+				.then(() => linkedDrafts.refresh())
+		})
+	})
+
 	setContext<FlowEditorContext>('FlowEditorContext', {
 		selectionManager,
 		previewArgs: previewArgsStore,
@@ -1754,6 +1793,9 @@
 	bind:deployedValue
 	currentValue={flowStore.val}
 />
+
+<!-- A draft edited in another tab changes what a test run takes. -->
+<svelte:window onfocus={() => void linkedDrafts.refresh()} />
 
 <DraftChangesConfirmationModal
 	bind:open={draftChangesModalOpen}

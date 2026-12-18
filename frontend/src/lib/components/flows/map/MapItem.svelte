@@ -3,6 +3,8 @@
 	import type { FlowModule, Job } from '$lib/gen'
 	import { createEventDispatcher, getContext } from 'svelte'
 	import FlowModuleSchemaItem from './FlowModuleSchemaItem.svelte'
+	import { draftableScriptPath, getLinkedDraftsContext } from '../linkedDrafts.svelte'
+	import { normalizeAgentRef } from '../linkedAgentDrafts'
 	import FlowModuleIcon from '../FlowModuleIcon.svelte'
 	import { prettyLanguage } from '$lib/common'
 	import { msToCompactDuration, type Item } from '$lib/utils'
@@ -105,6 +107,20 @@
 
 	const flowEditorContext = getContext<FlowEditorContext | undefined>('FlowEditorContext')
 	const { flowStore } = flowEditorContext || {}
+	const linkedDrafts = getLinkedDraftsContext()
+
+	let linkedDraft = $derived.by(() => {
+		// A step of an expanded subflow runs as deployed: drafts apply to the edited flow only.
+		if (mod.id.startsWith('subflow:')) return undefined
+		const v = mod.value
+		const scriptPath = draftableScriptPath(mod)
+		const ref = scriptPath
+			? { kind: 'script' as const, path: scriptPath }
+			: v.type === 'aiagent' && v.agent
+				? { kind: 'agent' as const, path: normalizeAgentRef(v.agent) }
+				: undefined
+		return ref && linkedDrafts?.has(ref.kind, ref.path) ? ref : undefined
+	})
 
 	const dispatch = createEventDispatcher<{
 		delete: CustomEvent<MouseEvent>
@@ -341,6 +357,7 @@
 					{isOwner}
 					enableTestRun
 					{maximizeSubflow}
+					{linkedDraft}
 				>
 					{#snippet icon()}
 						{@const size =

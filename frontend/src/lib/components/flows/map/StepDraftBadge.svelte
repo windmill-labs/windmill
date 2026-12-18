@@ -1,0 +1,112 @@
+<script lang="ts">
+	import { Badge, Button } from '$lib/components/common'
+	import DropdownV2 from '$lib/components/DropdownV2.svelte'
+	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
+	import { ExternalLink, Pencil, Trash2 } from 'lucide-svelte'
+	import { openAgentEditor } from '../agentEditorStore.svelte'
+	import { getContext } from 'svelte'
+	import { get } from 'svelte/store'
+	import type { FlowEditorContext } from '../types'
+	import { sendUserToast } from '$lib/toast'
+	import type { Item } from '$lib/utils'
+	import { getLinkedDraftsContext, type LinkedDraftKind } from '../linkedDrafts.svelte'
+
+	interface Props {
+		kind: LinkedDraftKind
+		path: string
+		/** The step, for the agent editor to re-resolve its tool nodes once the agent deploys. */
+		moduleId?: string
+		/** Drawn as a tab on top of a step card, as its warning icon is. */
+		tab?: boolean
+	}
+
+	let { kind, path, moduleId, tab = false }: Props = $props()
+
+	const pathStore = getContext<FlowEditorContext | undefined>('FlowEditorContext')?.pathStore
+
+	const linkedDrafts = getLinkedDraftsContext()
+	const label = $derived(kind === 'agent' ? 'agent' : 'script')
+	let confirmOpen = $state(false)
+	let discarding = $state(false)
+
+	const items: Item[] = $derived([
+		{
+			sectionTitle: 'Test runs use your draft',
+			displayName: 'Open draft',
+			icon: kind === 'agent' ? Pencil : ExternalLink,
+			// The agent editor autosaves and deploys in place; a script opens its full editor.
+			...(kind === 'agent'
+				? {
+						action: () =>
+							openAgentEditor({
+								path,
+								workspace: linkedDrafts?.workspaceId,
+								// The flow editor opens only an agent editor that names its flow.
+								host: pathStore && moduleId ? { flowPath: get(pathStore), moduleId } : undefined
+							})
+					}
+				: {
+						href: `/scripts/edit/${path}${
+							linkedDrafts?.workspaceId
+								? `?workspace=${encodeURIComponent(linkedDrafts.workspaceId)}`
+								: ''
+						}`,
+						hrefTarget: '_blank'
+					})
+		},
+		{
+			displayName: 'Discard draft',
+			icon: Trash2,
+			type: 'delete',
+			action: () => (confirmOpen = true)
+		}
+	])
+
+	async function discard() {
+		// Discarding drops the badge, and an unmounted component's props read as undefined.
+		const target = { kind, path }
+		discarding = true
+		try {
+			await linkedDrafts?.discard(target.kind, target.path)
+			sendUserToast(`Discarded your draft of ${target.path}`)
+		} catch (e: any) {
+			sendUserToast(`Could not discard the draft: ${e.body ?? e.message}`, true)
+		} finally {
+			discarding = false
+			confirmOpen = false
+		}
+	}
+</script>
+
+<DropdownV2 {items} placement="bottom-end" usePointerDownOutside fixedHeight={false}>
+	{#snippet buttonReplacement()}
+		<Button
+			nonCaptureEvent
+			variant="subtle"
+			unifiedSize="2xs"
+			btnClasses="p-0 h-auto hover:bg-transparent"
+			title="Test runs use your draft of {path}"
+		>
+			<!-- The home listing's draft pill, with its compact variant's pencil: the draft is always the caller's own. -->
+			<Badge small color="indigo" class={tab ? 'gap-0.5 rounded-b-none' : 'gap-0.5'}>
+				<Pencil size={10} />
+				Draft
+			</Badge>
+		</Button>
+	{/snippet}
+</DropdownV2>
+
+<ConfirmationModal
+	open={confirmOpen}
+	alwaysPortal
+	title="Discard your draft of {path}?"
+	confirmationText="Discard"
+	loading={discarding}
+	onConfirmed={() => void discard()}
+	onCanceled={() => (confirmOpen = false)}
+>
+	<p class="text-sm">
+		Your unsaved changes to this {label} are lost, and test runs of this flow use its deployed version
+		again.
+	</p>
+</ConfirmationModal>
