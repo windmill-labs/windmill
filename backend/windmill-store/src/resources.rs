@@ -1128,7 +1128,7 @@ pub async fn transform_json_value_tracked(
                     v2_job.permissioned_as_email,
                     v2_job.created_by,
                     v2_job.parent_job,
-                    v2_job.permissioned_as,
+                    v2_job.permissioned_as::text AS \"permissioned_as!\",
                     v2_job.runnable_path,
                     CASE WHEN v2_job.trigger_kind = 'schedule'::job_trigger_kind THEN v2_job.trigger END AS schedule_path,
                     CASE WHEN v2_job.trigger_kind = 'ci_test'::job_trigger_kind THEN v2_job.trigger END AS tested_runnable,

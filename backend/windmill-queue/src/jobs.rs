@@ -854,7 +854,7 @@ async fn restart_perpetual_runs_at_path(
 
     let runs = sqlx::query_as!(
         PerpetualRunToRestart,
-        "SELECT q.id AS \"id!\", j.created_by, j.permissioned_as, j.permissioned_as_email, \
+        "SELECT q.id AS \"id!\", j.created_by, j.permissioned_as::text AS \"permissioned_as!\", j.permissioned_as_email, \
          j.trigger, j.trigger_kind AS \"trigger_kind: TriggerKindLabel\", j.preprocessed, \
          j.args AS \"args: sqlx::types::Json<HashMap<String, Box<RawValue>>>\", \
          p.job_token_scopes AS \"job_token_scopes?\", s.on_behalf_of AS version_on_behalf_of \
@@ -9883,7 +9883,7 @@ pub async fn get_same_worker_job(
                     v2_job.runnable_id,
                     v2_job_queue.canceled_reason,
                     v2_job_queue.canceled_by,
-                    v2_job.permissioned_as,
+                    v2_job.permissioned_as::text,
                     v2_job.permissioned_as_email,
                     v2_job_status.flow_status,
                     v2_job.tag,
@@ -9910,7 +9910,7 @@ pub async fn get_same_worker_job(
                     v2_job.raw_lock,
                     v2_job.raw_flow,
                     COALESCE(pj.runnable_path, CASE WHEN v2_job.kind = 'preview' THEN v2_job.args->>'_FLOW_PATH' END) as parent_runnable_path,
-                    p.email as permissioned_as_email, p.username as permissioned_as_username, p.is_admin as permissioned_as_is_admin,
+                    p.email as permissioned_as_email, p.username::text as permissioned_as_username, p.is_admin as permissioned_as_is_admin,
                     p.is_operator as permissioned_as_is_operator, p.groups as permissioned_as_groups, p.folders as permissioned_as_folders, p.end_user_email as permissioned_as_end_user_email,
                     p.viewer_data_access, p.mcp_client
                     FROM v2_job_queue

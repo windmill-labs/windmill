@@ -2745,7 +2745,7 @@ async fn advance_flow_status(
             v2_job.runnable_id as \"runnable_id: ScriptHash\",
             v2_job_queue.canceled_reason,
             v2_job_queue.canceled_by,
-            v2_job.permissioned_as,
+            v2_job.permissioned_as::text AS \"permissioned_as!\",
             v2_job.permissioned_as_email,
             v2_job_status.flow_status as \"flow_status: sqlx::types::Json<Box<RawValue>>\",
             v2_job.tag,
