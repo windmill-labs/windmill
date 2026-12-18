@@ -17,7 +17,7 @@ import { get } from 'svelte/store'
 import type { FlowModuleState } from './flowState'
 import { type PickableProperties, dfs } from './previousResults'
 import { forEachFlowModule } from './dfs'
-import { withAgentDrafts } from './linkedAgentDrafts'
+import { linkedAgentPaths, settleAgentDraft } from './linkedAgentDrafts'
 import { NEVER_TESTED_THIS_FAR } from './models'
 import { sendUserToast } from '$lib/toast'
 import type { ExtendedOpenFlow } from './types'
@@ -194,9 +194,9 @@ export function jobsToResults(jobs: Job[]) {
 
 /**
  * Run the flow the editor currently holds, with the user's drafts of the workspace scripts and
- * agents it names (`use_drafts`, which the step badges show). A linked agent's draft is inlined
- * here first (`withAgentDrafts`): the agent editor's cell can be ahead of the stored row the server
- * reads. The value passed in is left alone; only what goes to the server is substituted.
+ * agents it names (`use_drafts`, which the step badges show). The server swaps them, in one pass:
+ * an agent draft's own tools keep their links. The agent editor's pending saves land first, so
+ * the stored drafts the server reads are what the editor shows.
  */
 export async function runFlowPreview(
 	args: Record<string, any>,
@@ -211,7 +211,8 @@ export async function runFlowPreview(
 	onBehalfOf?: string
 ) {
 	const ws = workspace ?? get(workspaceStore) ?? ''
-	const value = await withAgentDrafts(flow.value, ws)
+	await Promise.all(linkedAgentPaths(flow.value).map((p) => settleAgentDraft(p, ws)))
+	const value = flow.value
 	return await JobService.runFlowPreview({
 		workspace: ws,
 		requestBody: {

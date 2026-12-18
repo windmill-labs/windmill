@@ -18,7 +18,6 @@
 	import { getStepHistoryLoaderContext } from './stepHistoryLoader.svelte'
 	import { loadSchemaFromModule } from './flows/flowInfers'
 	import {
-		inlineAgentDraft,
 		loadLinkedAgentDrafts,
 		normalizeAgentRef,
 		type LinkedAgentDraft
@@ -178,7 +177,7 @@
 				draft?.content ?? script?.content ?? '',
 				(draft?.language ?? script?.language)!,
 				mod.id === 'preprocessor' ? { _ENTRYPOINT_OVERRIDE: 'preprocessor', ...args } : args,
-				flowStore?.val?.tag ?? (val.tag_override ? val.tag_override : (draft?.tag ?? script?.tag)),
+				flowStore?.val?.tag ?? (val.tag_override ? val.tag_override : draft ? draft.tag || undefined : script?.tag),
 				draft ? undefined : script?.lock,
 				draft ? undefined : (val.hash ?? script?.hash),
 				callbacks,
@@ -215,9 +214,8 @@
 			const { schema } = await loadSchemaFromModule(mod, opWs)
 
 			// A linked step whose agent has an unsaved draft is tested as the draft, the same way the
-			// whole-flow preview and the agent editor's own test pane run it. `inlineAgentDraft`
-			// clears `agent` and moves the draft's brain and tools onto the step, so the branches
-			// below then treat it as a standalone agent.
+			// whole-flow preview runs it: the server swaps it in (`use_drafts`), after its pending save
+			// has landed here. The step stays linked, so the draft's own tools keep their links.
 			let draft: LinkedAgentDraft | undefined
 			if (val.agent) {
 				const linked = normalizeAgentRef(val.agent)
@@ -236,18 +234,16 @@
 					return
 				}
 			}
-			const agentVal = draft ? inlineAgentDraft(val, draft.args) : val
-
 			// `args` spans the whole AI agent schema, so on a linked step it carries every brain key as
-			// undefined; overlaying those would shadow the draft's brain, so an inlined step takes only
-			// the inputs its form offers.
+			// undefined; overlaying those would shadow the draft's brain, so a step with a draft takes
+			// only the inputs its form offers.
 			// The test form only covers the schema it was given, and for a standalone agent that may be
 			// the flow-local one (the agent editor shows the brain in its own form, not here). Take the
 			// brain from the module as authored and let the form's own keys win over it, so an edit made
 			// in the form after the test panel mounted is what runs. A linked agent needs none of this:
 			// the server reads its brain from the resource.
 			const inputTransforms = agentTestInputTransforms(
-				agentVal.agent ? {} : ((agentVal.input_transforms ?? {}) as Record<string, InputTransform>),
+				val.agent ? {} : ((val.input_transforms ?? {}) as Record<string, InputTransform>),
 				args,
 				// An override the step does not hold is left out: fed from the form it would arrive as an
 				// authored empty value, which clears the agent's saved effort.
@@ -271,8 +267,8 @@
 								// runtime overlays, so the preview must test against them too.
 								value: {
 									type: 'aiagent',
-									...(agentVal.agent ? { agent: agentVal.agent } : { tools: agentVal.tools ?? [] }),
-									tool_inputs: agentVal.tool_inputs,
+									...(val.agent ? { agent: val.agent } : { tools: val.tools ?? [] }),
+									tool_inputs: val.tool_inputs,
 									input_transforms: inputTransforms as AiAgent['input_transforms']
 								} as Extract<FlowModule['value'], { type: 'aiagent' }>
 							}
