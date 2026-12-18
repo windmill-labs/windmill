@@ -16,7 +16,7 @@
 	} from './workspaceItems.svelte'
 	import { safeHref } from '$lib/utils/safeHref'
 	import { isOfflineReplay } from '$lib/components/recording/offlineReplay.svelte'
-	import { failedFaviconHosts, faviconHostname, faviconUrl, hasLinkCards } from './linkPreview'
+	import { failedFaviconHosts, faviconHostname, faviconUrl, linkCardsAllowed } from './linkPreview'
 	import LinkPreviewCard from './LinkPreviewCard.svelte'
 
 	type Props = {
@@ -55,10 +55,10 @@
 	const previewAction = $derived(available?.type === 'open_item_preview' ? available : undefined)
 
 	const allowedHref = $derived(safeHref(href, window.location.href))
-	const linkCards = hasLinkCards()
+	const linkCardsSettled = linkCardsAllowed()
 	// The public replay page promises to issue no third-party request.
 	const faviconHost = $derived(
-		linkCards && !isOfflineReplay() ? faviconHostname(allowedHref) : undefined
+		linkCardsSettled() && !isOfflineReplay() ? faviconHostname(allowedHref) : undefined
 	)
 
 	async function openAvailable() {

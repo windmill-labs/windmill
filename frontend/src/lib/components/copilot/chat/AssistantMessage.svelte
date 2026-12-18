@@ -33,7 +33,7 @@
 
 	let { message, workspace, showActions = true }: Props = $props()
 
-	setLinkCards()
+	setLinkCards(() => !(message.role === 'assistant' && message.streaming))
 
 	// The run this answer came out of. Only a flow chat has one — a copilot turn runs in
 	// the browser — so the job link is absent rather than empty elsewhere.
