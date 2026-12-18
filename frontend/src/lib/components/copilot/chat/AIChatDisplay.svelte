@@ -38,11 +38,10 @@
 	import { scopeLabel } from './workingScope'
 	import { SkillsMenu } from './skills/skillsMenu.svelte'
 	import { McpMenu } from '$lib/components/mcp/mcpMenu.svelte'
-	import ChatMode from './ChatMode.svelte'
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import Markdown from 'svelte-exmarkdown'
 	import { twMerge } from 'tailwind-merge'
-	import { AIAutonomyMode, AIMode } from './AIChatManager.svelte'
+	import { AIAutonomyMode } from './AIChatManager.svelte'
 	import { AIWorkMode, type WorkModeLock } from './workMode'
 	import { getChatViewHost } from './chatViewHost'
 	import { getAiChatManager } from './aiChatManagerContext'
@@ -82,7 +81,7 @@
 	const MAX_YOLO_TOOLTIP_TOOLS = 8
 	const chatHost = getChatViewHost()
 	// The skill and MCP menus take an AIChatManager itself, which the seam deliberately
-	// doesn't carry. They render only under GLOBAL, which a non-copilot host never sets.
+	// doesn't carry. They render only for the copilot host.
 	const aiChatManager = getAiChatManager()
 
 	// The free grant pays for the copilot's own model, so its banners belong only to a host
@@ -100,7 +99,6 @@
 		messages,
 		pastChats,
 		selectedContext = $bindable([]), // todo: remove default
-		availableContext = [], // todo: remove default
 		loadPastChat,
 		deletePastChat,
 		saveAndClear,
@@ -110,7 +108,6 @@
 		disabledMessage = '',
 		sendBlockedReason = undefined,
 		hideHeader = false,
-		hideModeSelector = false,
 		wideLayout = false,
 		emptyHint,
 		starter = undefined,
@@ -131,7 +128,6 @@
 		messages: DisplayMessage[]
 		pastChats: { id: string; title: string }[]
 		selectedContext: ContextElement[]
-		availableContext: ContextElement[]
 		loadPastChat: (id: string) => void
 		deletePastChat: (id: string) => void
 		saveAndClear: () => void
@@ -142,7 +138,6 @@
 		/** Why sending is refused while the composer and its controls stay usable. */
 		sendBlockedReason?: string
 		hideHeader?: boolean
-		hideModeSelector?: boolean
 		// Center the messages + input columns inside a max-w-3xl px-8
 		// inner container. The session pane uses this for breathing
 		// room; the right-hand global chat panel is narrow enough that
@@ -168,7 +163,7 @@
 		onDraftChange?: (text: string) => void
 		initialAttachments?: DraftAttachments
 		onAttachmentsChange?: (attachments: DraftAttachments) => void
-		/** Composer placeholder. Falls back to the per-AI-mode wording. */
+		/** Composer placeholder. Falls back to the composer's own suggestion. */
 		placeholder?: string
 		/** The transcript's scroll container. A host that paginates older messages
 		 * needs it to measure and restore the scroll position. */
@@ -683,7 +678,7 @@
 	}
 
 	function mentionWorkspaceItem(element: ContextElement) {
-		void aiChatInput?.addContextToSelection(element)
+		aiChatInput?.addContextToSelection(element)
 		return aiChatInput?.insertMention(element.title)
 	}
 
@@ -695,7 +690,6 @@
 		input.value = ''
 	}
 	const autonomyAvailability = $derived({
-		autoAcceptEditsAvailable: chatHost.autoAcceptEditsAvailable,
 		autoAcceptToolConfirmationsAvailable: chatHost.autoAcceptToolConfirmationsAvailable
 	})
 	const effectiveAutonomyMode = $derived(
@@ -866,7 +860,7 @@
 	// a real message (archived, AI off) still shows it, hold or not, matching
 	// the precedence disabledMessage itself encodes.
 	const footerMessageShown = $derived(disabled && disabledMessage !== '')
-	// `canAttachFiles` belongs in the group too: in GLOBAL mode the `+` always has the
+	// `canAttachFiles` belongs in the group too: in the copilot the `+` always has the
 	// autonomy selector beside it, but a host with attachments and nothing else would lose the
 	// group and the `+` with it.
 	const showFooterLeftControls = $derived(
@@ -1114,7 +1108,6 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 							<AIChatMessage
 								{message}
 								{messageIndex}
-								{availableContext}
 								bind:editingMessageIndex
 								{isLast}
 								{inGroup}
@@ -1250,7 +1243,7 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 	>
 		<div>
 			<QueuedMessageChip {composerFocused} onFocusComposer={() => aiChatInput?.focusInput()} />
-			{#if chatHost.mode === AIMode.GLOBAL && !chatHost.isSessionChat}
+			{#if chatHost.isCopilot && !chatHost.isSessionChat}
 				<!-- Standalone Jobs bar for the global side-panel chat. In /sessions the
 				     Jobs segment lives inside the session bar (SessionChangesBar). -->
 				<div class="mb-1">
@@ -1271,7 +1264,6 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 			<AIChatInput
 				bind:this={aiChatInput}
 				bind:selectedContext
-				{availableContext}
 				placeholder={starterLayout
 					? workModeLock?.readsOnly
 						? READ_STARTER_PLACEHOLDER
@@ -1283,7 +1275,7 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 				{onDraftChange}
 				{initialAttachments}
 				{onAttachmentsChange}
-				showContext={chatHost.mode !== AIMode.GLOBAL}
+				showContext={!chatHost.isCopilot}
 				{disabled}
 				{sendBlockedReason}
 				{pendingQuestionToolCallId}
@@ -1296,11 +1288,11 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 				clearHint={!starterLayout && clearHintShown}
 			>
 				{#snippet collapsedControls()}
-					{#if chatHost.mode === AIMode.GLOBAL}
+					{#if chatHost.isCopilot}
 						<WorkingInPicker ws={aiChatManager.operatingWorkspace ?? ''} onlyWhenScoped />
 					{/if}
 					{#if chatHost.supportsModelSettings}
-						<AIChatModelSettings promptSettings={false} />
+						<AIChatModelSettings />
 					{/if}
 				{/snippet}
 				{#snippet toolbar()}
@@ -1331,8 +1323,7 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 									<DropdownV2
 										items={() => {
 											const closeMenu = () => (plusMenuOpen = false)
-											const inGlobal = chatHost.mode === AIMode.GLOBAL
-											if (inGlobal) {
+											if (chatHost.isCopilot) {
 												skillsMenu.refresh()
 												mcpMenu.refresh()
 											}
@@ -1362,7 +1353,7 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 															}
 														]
 													: []),
-												...(inGlobal
+												...(chatHost.isCopilot
 													? [
 															{
 																displayName: 'Mention file',
@@ -1375,7 +1366,7 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 															}
 														]
 													: []),
-												...(inGlobal
+												...(chatHost.isCopilot
 													? [
 															{
 																displayName: 'Skills',
@@ -1470,15 +1461,9 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 										<AlertTriangle class="w-3 h-3 text-red-500" />
 										{#snippet text()}
 											<div class="max-w-64 text-xs">
-												<p class="font-semibold">
-													{chatHost.autoAcceptEditsAvailable
-														? 'Bypass permissions auto-accepts edits and tool usage.'
-														: 'Bypass permissions auto-accepts tool usage.'}
-												</p>
+												<p class="font-semibold">Bypass permissions auto-accepts tool usage.</p>
 												<p class="mt-1">
-													{chatHost.autoAcceptEditsAvailable
-														? 'This can result in edits being applied or tools being called without user confirmation.'
-														: 'This can result in tools being called without user confirmation.'}
+													This can result in tools being called without user confirmation.
 												</p>
 												{#if yoloBypassedTools.length > 0}
 													<p class="mt-2 font-semibold">Bypassed in current mode:</p>
@@ -1497,7 +1482,7 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 										{/snippet}
 									</Tooltip>
 								{/if}
-								{#if chatHost.mode === AIMode.GLOBAL}
+								{#if chatHost.isCopilot}
 									<WorkingInPicker ws={aiChatManager.operatingWorkspace ?? ''} />
 								{/if}
 							</div>
@@ -1508,20 +1493,15 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 							</div>
 						{:else}
 							<div class="flex flex-row gap-x-1.5 min-w-0 flex-wrap items-center wm-page-in">
-								{#if chatHost.mode === AIMode.GLOBAL}
+								{#if chatHost.isCopilot}
 									<AttachedFilesBar />
-								{/if}
-								{#if !hideModeSelector}
-									<ChatMode />
 								{/if}
 								<ContextUsageIndicator />
 								{#if chatHost.supportsModelSettings}
-									<!-- `promptSettings={false}`: in a session, GLOBAL, the settings modal's
-							     Instructions section owns the prompt entries. -->
-									<AIChatModelSettings promptSettings={false} />
+									<AIChatModelSettings />
 								{/if}
 								{@render footerSettings?.()}
-								{#if chatHost.mode === AIMode.GLOBAL}
+								{#if chatHost.isCopilot}
 									<Tooltip small placement="top">
 										<Button
 											unifiedSize="2xs"
@@ -1569,6 +1549,6 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 </div>
 <!-- Outside the composer: Home's folded composer drops its toolbar, and the folder badges open
      this without unfolding it. -->
-{#if chatHost.mode === AIMode.GLOBAL}
+{#if chatHost.isCopilot}
 	<AssistantSettingsModal bind:this={assistantSettings} />
 {/if}

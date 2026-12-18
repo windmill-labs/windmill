@@ -3,14 +3,12 @@ import type { ResourceType, ScriptLang } from '$lib/gen/types.gen'
 import { capitalize, toCamel } from '$lib/utils'
 import { compile, phpCompile, pythonCompile } from '../../utils'
 import type { ChatCompletionFunctionTool } from 'openai/resources/index.mjs'
-import { type DBSchema, dbSchemas } from '$lib/stores'
-import { NONE, RUN_PREVIEW, type SessionTool } from '../sessionCapabilities'
+import { NONE, type SessionTool } from '../sessionCapabilities'
 import { HUB_SYNC_INSTRUCTIONS } from '../shared'
 import { setupTypeAcquisition, type DepsToGet } from '$lib/ata'
 import { getEffectiveModelContextWindow } from '../../modelConfig'
 import { copilotInfo, getCurrentModel, type SessionAi } from '$lib/aiStore'
 import { get } from 'svelte/store'
-import { getDbSchemas } from '$lib/components/apps/components/display/dbtable/metadata'
 import { getScriptPrompt, getWorkflowAsCodePrompt } from '$system_prompts'
 
 // The registry's best match is kept, and the runner-up only when it scores this share of it:
@@ -52,30 +50,6 @@ export function formatResourceTypes(
 // The hub publishes hundreds of resource types and an instance seeds only a few of its own,
 // so fewer than this means the instance never synced with the hub.
 const UNSYNCED_RESOURCE_TYPE_COUNT = 20
-
-/**
- * The note on an unsynced instance cannot wait for an empty result: the similarity search
- * still returns the nearest of the few types there are (the instance's own `ai_skill` scores
- * about 0.8 for "confluence").
- */
-export async function searchResourceTypes(
-	query: string,
-	workspace: string,
-	limit: number
-): Promise<{ resourceTypes: Pick<ResourceType, 'name' | 'schema'>[]; note?: string }> {
-	const [resourceTypes, names] = await Promise.all([
-		ResourceService.queryResourceTypes({ workspace, text: query, limit }),
-		ResourceService.listResourceTypeNames({ workspace }).catch(() => [])
-	])
-	const count = new Set(names).size
-	return {
-		resourceTypes,
-		note:
-			count > 0 && count < UNSYNCED_RESOURCE_TYPE_COUNT
-				? `Only ${count} resource types exist on this instance, so it has most likely never synced with the Windmill Hub, which has types for most services. ${HUB_SYNC_INSTRUCTIONS}`
-				: undefined
-	}
-}
 
 export type ResourceTypeSync = 'unsynced' | 'now_synced'
 
@@ -169,98 +143,6 @@ export function getLangContext(
 	}
 
 	return context
-}
-
-const DB_SCHEMA_FUNCTION_DEF: ChatCompletionFunctionTool = {
-	type: 'function',
-	function: {
-		name: 'get_db_schema',
-		description: 'Gets the schema of the database',
-		parameters: {
-			type: 'object',
-			properties: {
-				resourcePath: { type: 'string', description: 'The path of the database resource' }
-			},
-			required: ['resourcePath']
-		}
-	}
-}
-
-export const MAX_SCHEMA_LENGTH = 100000 * 3.5
-
-async function formatDBSchema(dbSchema: DBSchema) {
-	let { stringified } = dbSchema
-	if (dbSchema.lang === 'graphql') {
-		if (stringified.length > MAX_SCHEMA_LENGTH) {
-			stringified = stringified.slice(0, MAX_SCHEMA_LENGTH) + '...'
-		}
-		return 'GRAPHQL SCHEMA:\n' + stringified
-	} else {
-		if (stringified.length > MAX_SCHEMA_LENGTH) {
-			stringified = stringified.slice(0, MAX_SCHEMA_LENGTH) + '...'
-		}
-		return (
-			'DATABASE SCHEMA (each column is in the format [name, type, required, default?]):\n' +
-			stringified
-		)
-	}
-}
-
-// Generic DB schema tool factory shared by the flow and global modes
-export function createDbSchemaTool<T>(
-	opts: { description?: string; updateEditorCache?: boolean } = {}
-): SessionTool<T> {
-	const { description, updateEditorCache = true } = opts
-	return {
-		// `getDbSchemas` below introspects by running a query job through /jobs/run/preview,
-		// which jobs.rs refuses operators — so this reads like a lookup but gates like a run.
-		requires: RUN_PREVIEW,
-		def: description
-			? {
-					...DB_SCHEMA_FUNCTION_DEF,
-					function: { ...DB_SCHEMA_FUNCTION_DEF.function, description }
-				}
-			: DB_SCHEMA_FUNCTION_DEF,
-		// The one safe tool that starts a job: the job runs a fixed introspection query this
-		// codebase authors, never the user's code, and writes nothing. Planning a change to a
-		// database is not possible without its schema.
-		planModeSafe: true,
-		lookup: true,
-		fn: async ({ args, workspace, toolCallbacks, toolId }) => {
-			if (!args.resourcePath) {
-				throw new Error('Database path not provided')
-			}
-			toolCallbacks.setToolStatus(toolId, {
-				content: 'Getting database schema for ' + args.resourcePath + '...'
-			})
-			const resource = await ResourceService.getResource({
-				workspace: workspace,
-				path: args.resourcePath
-			})
-			const dbSchema = await getDbSchemas(
-				resource.resource_type,
-				args.resourcePath,
-				workspace,
-				(error) => {
-					console.error(error)
-				}
-			)
-			if (!dbSchema) {
-				throw new Error('Database not found')
-			}
-			// The dbSchemas store is an editor cache keyed by resource path with no
-			// workspace dimension: a chat that may operate on a different workspace than
-			// the navigation one (global/session) must not write into it.
-			if (updateEditorCache) {
-				dbSchemas.update((schemas) => ({ ...schemas, [args.resourcePath]: dbSchema }))
-			}
-			const stringSchema = await formatDBSchema(dbSchema)
-			toolCallbacks.setToolStatus(toolId, {
-				content: 'Retrieved database schema for ' + args.resourcePath
-			})
-			return stringSchema
-		}
-	}
 }
 
 type PackageSearchQuery = {
