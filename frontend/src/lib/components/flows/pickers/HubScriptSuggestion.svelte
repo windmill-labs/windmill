@@ -47,8 +47,14 @@
 </script>
 
 {#if suggest || aiLanguages.length}
-	<div class="flex flex-wrap items-center gap-x-1 px-3 py-2 text-xs text-hint">
-		<span>Can’t find what you need?</span>
+	<div
+		class="flex flex-wrap items-center gap-x-1 px-3 py-2 text-xs text-hint [container-type:inline-size]"
+	>
+		<span
+			class={suggest && aiLanguages.length ? 'hidden [@container(min-width:21rem)]:inline' : ''}
+		>
+			Can’t find it?
+		</span>
 		{#if suggest}
 			<Button
 				variant="subtle"
