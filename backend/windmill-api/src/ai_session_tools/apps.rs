@@ -15,7 +15,7 @@ use super::workspace::{
     persist_draft, Persist,
 };
 use super::{
-    bool_arg, js_head, js_len, matches_glob, opt_str_arg, pretty, put, str_arg, truthy, Ctx,
+    bool_arg, enc, js_head, js_len, matches_glob, opt_str_arg, pretty, put, str_arg, truthy, Ctx,
     ToolResult,
 };
 
@@ -87,14 +87,103 @@ async fn set_app_access(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
     )
     .await
     .map_err(|e| api_message(&e).to_string())?;
-    let stored = deployed_execution_mode(ctx, path).await.ok().flatten();
+    let stored = ctx
+        .get(&ctx.ws(&format!("apps/get/lite/{}", path_enc(path))))
+        .await
+        .ok();
+    let mode = stored
+        .as_ref()
+        .and_then(|app| app.pointer("/policy/execution_mode"));
     let mut message =
         format!("Who can open app \"{path}\" changed from \"{current_access}\" to \"{access}\".");
-    if let Some(note) = exposure_note(ctx, stored.as_ref()).await {
+    if let Some(note) = exposure_note(ctx, mode).await {
         message = format!("{message} {note}");
+    }
+    if let Some(app) = &stored {
+        if let Some(urls) = app_public_urls(ctx, path, app).await {
+            message = format!("{message} {}", public_urls_note(&urls));
+        }
     }
     ctx.status(format!("Changed who can open app \"{path}\" to {access}"));
     Ok(json!({ "success": true, "message": message }).to_string())
+}
+
+/// The links a deployed app opens at outside Windmill's own pages, as its Share dialog builds
+/// them (`appAccess.ts`): the secret URL of an app open to guests or anyone, and its custom URL.
+/// `app` is its stored row. Nothing when it has neither.
+pub(super) async fn app_public_urls(ctx: &Ctx<'_>, path: &str, app: &Value) -> Option<Value> {
+    let mode = app
+        .pointer("/policy/execution_mode")
+        .and_then(Value::as_str);
+    let open = matches!(mode, Some("guest" | "anonymous"));
+    let custom = app
+        .get("custom_path")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty());
+    if !open && custom.is_none() {
+        return None;
+    }
+    let origin = app_link_origin(&ctx.base_url(), mode == Some("anonymous"));
+    let mut out = Map::new();
+    if open {
+        let route = ctx.ws(&format!("apps/secret_of/{}", path_enc(path)));
+        if let Ok(secret) = ctx.request("GET", &route, None).await {
+            let url = format!("{origin}/public/{}/{secret}", enc(ctx.w_id));
+            out.insert("secret_url".into(), json!(url));
+        }
+    }
+    if let Some(custom) = custom {
+        let workspaced = *windmill_common::worker::CLOUD_HOSTED
+            || windmill_common::apps::APP_WORKSPACED_ROUTE
+                .load(std::sync::atomic::Ordering::Relaxed);
+        let ws = if workspaced {
+            format!("{}/", ctx.w_id)
+        } else {
+            String::new()
+        };
+        out.insert(
+            "custom_url".into(),
+            json!(format!("{origin}/a/{ws}{custom}")),
+        );
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+/// Where an app's links open: an app anyone can open is served only from the cloud's public
+/// app domain, and every other app from the instance's own host, which holds the session.
+fn app_link_origin(base: &str, anonymous: bool) -> String {
+    let base = base.trim_end_matches('/');
+    let domain = windmill_common::apps::anonymous_app_domain().filter(|_| anonymous);
+    let Some(domain) = domain else {
+        return base.to_string();
+    };
+    let Ok(mut url) = url::Url::parse(base) else {
+        return base.to_string();
+    };
+    match url.set_host(Some(domain)) {
+        Ok(()) => url.origin().ascii_serialization(),
+        Err(_) => base.to_string(),
+    }
+}
+
+/// What a deploy or an access change tells the model about an app's links, so it hands them on.
+pub(super) fn public_urls_note(urls: &Value) -> String {
+    let mut parts = vec![];
+    if let Some(url) = urls["secret_url"].as_str() {
+        parts.push(format!("secret URL {url}"));
+    }
+    if let Some(url) = urls["custom_url"].as_str() {
+        parts.push(format!("custom URL {url}"));
+    }
+    let these = if parts.len() == 1 {
+        "this link"
+    } else {
+        "these links"
+    };
+    format!(
+        "It opens at its {}. Give the user {these}, not its Windmill page.",
+        parts.join(" and its ")
+    )
 }
 
 const READ_DEFAULT_LINE_LIMIT: i64 = 1500;

@@ -1862,6 +1862,39 @@ where
     }
 }
 
+/// The proxy sends a resource's resolved values to the base URL the resource names. A caller whose
+/// role cannot load secrets may not choose that URL for a secret, so a resource they could have
+/// written (an inline one, or a named one other than the AI settings' own) may not reference one.
+async fn refuse_secret_refs(
+    db: &DB,
+    w_id: &str,
+    authed: &ApiAuthed,
+    value: &serde_json::Value,
+) -> Result<()> {
+    let paths: Vec<String> = var_references(value)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if paths.is_empty()
+        || windmill_store::variables::caller_may_load_secrets(db, w_id, authed).await?
+    {
+        return Ok(());
+    }
+    let mut tx = UserDB::new(db.clone()).begin(authed).await?;
+    let secret: Option<String> = sqlx::query_scalar(
+        "SELECT path FROM variable WHERE workspace_id = $1 AND path = ANY($2) AND is_secret LIMIT 1",
+    )
+    .bind(w_id)
+    .bind(&paths)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    match secret {
+        Some(path) => Err(windmill_store::variables::secret_load_refused(&path)),
+        None => Ok(()),
+    }
+}
+
 /// Paths of every `$var:` reference found anywhere in a resource value.
 fn var_references(value: &serde_json::Value) -> Vec<&str> {
     match value {
@@ -2484,14 +2517,16 @@ async fn proxy(
     };
 
     let settings_only = headers.contains_key(AI_SETTINGS_ONLY_HEADER);
-    // The SDK's AI settings connection sends `sdk`, agent and decision steps `true`, and the
-    // browser's chats no header. Caller-set, so good for telemetry only.
+    // The SDK's AI settings connection sends `sdk` (`sdk-input` for an `AiProvider` script
+    // input), agent and decision steps `true`, and the browser's chats no header. Caller-set,
+    // so good for telemetry only.
     windmill_common::feature_usage::log_feature_usage(
         "ai_proxy",
         "request",
         match headers.get(AI_SETTINGS_ONLY_HEADER) {
             None => "chat",
             Some(v) if v == "sdk" => "sdk",
+            Some(v) if v == "sdk-input" => "sdk_input",
             Some(_) => "agent",
         },
     );
@@ -2537,9 +2572,19 @@ async fn proxy(
             for path in var_references(&value) {
                 check_scopes(&authed, || format!("variables:read:{path}"))?;
             }
-            serde_json::from_value::<AIResource>(value).map_err(|e| invalid(e.to_string()))
+            Ok::<_, Error>(value)
         })
         .transpose()?;
+    let inline_resource = match inline_resource {
+        Some(value) => {
+            refuse_secret_refs(&db, &w_id, &authed, &value).await?;
+            Some(
+                serde_json::from_value::<AIResource>(value)
+                    .map_err(|e| Error::BadRequest(format!("Invalid X-Resource-Value: {e}")))?,
+            )
+        }
+        None => None,
+    };
 
     let mut credentials = 'cred: {
         if let Some(resource) = inline_resource {
@@ -2565,14 +2610,22 @@ async fn proxy(
             .fetch_optional(&mut *tx)
             .await?;
             tx.commit().await?;
+            let configured =
+                names_configured_resource(&db, &w_id, &provider, &resource_path).await?;
+            if !configured {
+                if let Some(Some(value)) = &res {
+                    let value = serde_json::from_str::<serde_json::Value>(value.get())
+                        .map_err(|e| Error::BadRequest(format!("Invalid AI resource: {e}")))?;
+                    refuse_secret_refs(&db, &w_id, &authed, &value).await?;
+                }
+            }
             let resource = parse_ai_resource(res, &resource_path)?;
             // RLS also applies to the resource's $var: references, so users can only
             // read variables they have permission to access.
             let credentials =
                 resolve_provider_credentials(&provider, &db, &w_id, resource, Some(&authed))
                     .await?;
-            let instance_headers = credentials.instance_headers
-                || names_configured_resource(&db, &w_id, &provider, &resource_path).await?;
+            let instance_headers = credentials.instance_headers || configured;
             break 'cred ProviderCredentials { instance_headers, ..credentials };
         }
         if let Some((credentials, configured)) =

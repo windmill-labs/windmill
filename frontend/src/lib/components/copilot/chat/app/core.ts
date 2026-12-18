@@ -28,12 +28,4 @@ export interface InspectorElementInfo {
 	id?: string
 	/** Element's class names, if any */
 	className?: string
-	/** Bounding rectangle of the element */
-	rect: { top: number; left: number; width: number; height: number }
-	/** Outer HTML of the element (may be truncated) */
-	html: string
-	/** Text content of the element (may be truncated) */
-	textContent?: string
-	/** Computed styles of the element */
-	styles: Record<string, string>
 }

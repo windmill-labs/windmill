@@ -1387,6 +1387,79 @@ async fn test_single_job_read_authorization(db: Pool<Postgres>) -> anyhow::Resul
     Ok(())
 }
 
+/// A step whose token is restricted to starting one runnable still reads its own flow run, and
+/// only that run.
+#[sqlx::test(fixtures("base", "jobs_read_auth"))]
+async fn test_run_scoped_step_reads_its_own_flow(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    set_jwt_secret().await;
+    // A token authenticates only while its job runs.
+    let step: uuid::Uuid = "0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f".parse()?;
+    sqlx::query(
+        "INSERT INTO v2_job (id, workspace_id, created_by, permissioned_as, permissioned_as_email,
+            kind, script_lang, runnable_path, tag, parent_job, root_job, flow_innermost_root_job)
+         VALUES ($1, 'test-workspace', 'test-user-2', 'u/test-user-2', 'test2@windmill.dev',
+            'script', 'bash', 'f/shared/flow1/b', 'bash', $2, $2, $2)",
+    )
+    .bind(step)
+    .bind(uuid::Uuid::parse_str(FLOW_JOB)?)
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO v2_job_queue (id, workspace_id, running, tag, scheduled_for)
+         VALUES ($1, 'test-workspace', true, 'bash', now())",
+    )
+    .bind(step)
+    .execute(&db)
+    .await?;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace/jobs",
+        server.addr.port()
+    );
+    let token = windmill_common::auth::create_token_for_owner(
+        &db,
+        "test-workspace",
+        "u/test-user-2",
+        "step token",
+        3600,
+        "test2@windmill.dev",
+        &step,
+        Some(windmill_common::auth::JobPerms {
+            email: "test2@windmill.dev".to_string(),
+            username: "test-user-2".to_string(),
+            is_admin: false,
+            is_operator: false,
+            groups: vec![],
+            folders: vec![],
+            end_user_email: None,
+            job_token_scopes: Some(vec!["jobs:run:scripts:f/other/s".to_string()]),
+            viewer_data_access: false,
+            mcp_client: None,
+        }),
+        None,
+    )
+    .await?;
+
+    let (status, body) = get(
+        &base,
+        &format!("flow/user_states/{FLOW_JOB}/k"),
+        Some(&token),
+    )
+    .await;
+    assert!(
+        status.is_success(),
+        "a step must read its own flow's user state (got {status}): {body}"
+    );
+    let (status, body) = get(&base, &format!("flow/user_states/{VICTIM}/k"), Some(&token)).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::NOT_FOUND,
+        "a run-scoped step must not read another run (got {status}): {body}"
+    );
+    Ok(())
+}
+
 /// `result_by_id` looks a node up in the run its job belongs to, so the result of a step
 /// is served to whoever may read that run or the step itself, and not to a reader of one
 /// of its sibling steps only.

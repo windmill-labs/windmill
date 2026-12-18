@@ -226,6 +226,9 @@
 		ownsPageHeader?: boolean
 		/** Previews in the opaque shell whatever the app's `policy.sandbox` says. */
 		forceSandbox?: boolean
+		/** The deployed app may turn isolation off (`sandbox_optional`). Otherwise the preview is
+		 * isolated whatever the policy or a draft of it says, as the deployed app will be. */
+		sandboxOptional?: boolean
 		/** Awaited before the preview starts a backend run as the editor's user. */
 		waitToRun?: () => Promise<void>
 	}
@@ -273,6 +276,7 @@
 		onRestore,
 		onSavedNewAppPath,
 		forceSandbox = false,
+		sandboxOptional = false,
 		waitToRun,
 		condensedHeader = false,
 		ownsPageHeader = false,
@@ -376,7 +380,8 @@
 	// served, opaque-origin shell, framed with the deployed wrapper's flags. The nonce
 	// in its URL only ties a `windmill:ready` to a document that knows that URL: app code
 	// in the frame can read it, so it does not tell the shell from the app.
-	const sandboxed = $derived(forceSandbox || policy?.sandbox !== false)
+	const policyIsolated = $derived(!sandboxOptional || policy?.sandbox !== false)
+	const sandboxed = $derived(forceSandbox || policyIsolated)
 	const previewStorageKey = $derived(rawAppStorageKey(opWorkspace ?? '', path, true))
 	const handshakeNonce = randomSecret()
 	const sandboxedShellUrl = `${PREVIEW_SHELL_URL}?wm_hs=${handshakeNonce}`
@@ -1357,7 +1362,7 @@ addEventListener('message', function (e) {
 	$effect(() => {
 		// Frontend SDK access is sandbox-only, so isolation off gets no credential
 		// here either, however the policy's scope list reads.
-		const scopes = policy?.sandbox !== false ? (policy?.frontend_sdk_scopes ?? []) : []
+		const scopes = policyIsolated ? (policy?.frontend_sdk_scopes ?? []) : []
 		const ws = opWorkspace
 		// `sandboxed` too: toggling it swaps the shell, which is a new realm.
 		const key = `${sandboxed}|${ws ?? ''}|${scopes.join(',')}`

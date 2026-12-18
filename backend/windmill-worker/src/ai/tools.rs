@@ -1015,14 +1015,7 @@ async fn enqueue_windmill_tool(
                 None,
             )
             .await;
-            windmill_common::auth::explain_tag_refusal(
-                ctx.db,
-                email,
-                &ctx.job.workspace_id,
-                checked,
-            )
-            .await
-            .map_err(|e| match e {
+            checked.map_err(|e| match e {
                 Error::BadRequest(msg) => Error::BadRequest(format!(
                     "tool '{}' cannot run on tag '{tag}': {msg}",
                     tool_call.function.name

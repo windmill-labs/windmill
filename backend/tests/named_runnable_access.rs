@@ -15,7 +15,8 @@ const W_ID: &str = "test-workspace";
 const MEMBER: &str = "SECRET_TOKEN_2";
 
 /// `f/closed` is readable by the admin only, `f/open` by every member. `f/closed/s` runs as the
-/// admin, `f/closed/plain` as whoever runs it, and `f/closed/f` steps through `f/closed/s`.
+/// admin, `f/closed/plain` as whoever runs it, and `f/closed/f` steps through `f/closed/s`. Of
+/// `f/closed/d`, which runs as the admin, the member reads only a deleted version.
 async fn plant(db: &Pool<Postgres>) -> anyhow::Result<()> {
     sqlx::raw_sql(
         r#"INSERT INTO folder (workspace_id, name, display_name, owners, extra_perms) VALUES
@@ -25,6 +26,9 @@ async fn plant(db: &Pool<Postgres>) -> anyhow::Result<()> {
              ('test-workspace', 'test-user', 'echo', '{}', '', '', 'f/closed/s', 4101, 'bash', '', 'u/test-user'),
              ('test-workspace', 'test-user', 'echo', '{}', '', '', 'f/open/s', 4102, 'bash', '', NULL),
              ('test-workspace', 'test-user', 'echo', '{}', '', '', 'f/closed/plain', 4103, 'bash', '', NULL);
+           INSERT INTO script (workspace_id, created_by, content, schema, summary, description, path, hash, language, lock, on_behalf_of, deleted, extra_perms, created_at) VALUES
+             ('test-workspace', 'test-user', '', '{}', '', '', 'f/closed/d', 4104, 'bash', '', 'u/test-user', true, '{"u/test-user-2": false}', now() - interval '1 day'),
+             ('test-workspace', 'test-user', 'echo', '{}', '', '', 'f/closed/d', 4105, 'bash', '', 'u/test-user', false, '{}', now());
            INSERT INTO flow (workspace_id, summary, description, path, versions, schema, value, edited_by) VALUES
              ('test-workspace', '', '', 'f/closed/f', '{}', '{}', '{"modules": []}', 'test-user');
            WITH v AS (
@@ -192,6 +196,12 @@ async fn a_saved_definition_names_what_runs_as_others_only_if_its_author_can_rea
             true,
         ),
         (
+            "create, closed script whose only readable version is deleted",
+            format!("{ws}/flows/create"),
+            json!({"path": "u/test-user-2/e", "summary": "", "value": flow(vec![step("script", "f/closed/d")])}),
+            false,
+        ),
+        (
             "agent, closed tool",
             format!("{ws}/resources/create"),
             json!({"path": "u/test-user-2/agent", "resource_type": "ai_agent", "value": {"tools": [{"id": "t",
@@ -244,5 +254,46 @@ async fn a_saved_definition_names_what_runs_as_others_only_if_its_author_can_rea
             );
         }
     }
+
+    // An agent's tools are checked when it is written as an agent, so a resource of another type
+    // does not become one.
+    sqlx::raw_sql(
+        "INSERT INTO resource_type (workspace_id, name, schema) VALUES
+           ('test-workspace', 'plain', '{}'), ('test-workspace', 'other', '{}')",
+    )
+    .execute(&db)
+    .await?;
+    let tools = json!({"tools": [{"id": "t", "value": {"tool_type": "flowmodule", "type": "script",
+        "path": "f/closed/s", "input_transforms": {}}}]});
+    let (status, text) = post(
+        format!("{ws}/resources/create"),
+        json!({"path": "u/test-user-2/res", "resource_type": "plain", "value": tools}),
+    )
+    .await;
+    assert_eq!(status, 201, "{text}");
+    for (case, url, body) in [
+        (
+            "update",
+            format!("{ws}/resources/update/u/test-user-2/res"),
+            json!({"resource_type": "ai_agent", "value": tools}),
+        ),
+        (
+            "upsert",
+            format!("{ws}/resources/create?update_if_exists=true"),
+            json!({"path": "u/test-user-2/res", "resource_type": "ai_agent", "value": tools}),
+        ),
+    ] {
+        let (status, text) = post(url, body).await;
+        assert!(
+            status == 400 && text.contains("cannot be changed from plain to ai_agent"),
+            "{case}: {status} {text}"
+        );
+    }
+    let (status, text) = post(
+        format!("{ws}/resources/update/u/test-user-2/res"),
+        json!({"resource_type": "other", "value": tools}),
+    )
+    .await;
+    assert_eq!(status, 200, "a change between other types: {text}");
     Ok(())
 }

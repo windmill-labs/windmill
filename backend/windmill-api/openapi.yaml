@@ -1,7 +1,7 @@
 openapi: "3.0.3"
 
 info:
-  version: 1.911.0
+  version: 1.914.0
   title: Windmill API
 
   contact:
@@ -3080,6 +3080,24 @@ paths:
                     type: number
                   cu_over_cap:
                     type: boolean
+                    description: Current CU is over the cap, within the grace or not.
+                  cu_ceiling:
+                    type: number
+                    description: CU above which the license is invalid at once, without grace.
+                  cu_blocked:
+                    type: boolean
+                    description: CU is over the cap outside the grace, so the license is invalid.
+                  cu_grace_until:
+                    type: string
+                    format: date-time
+                    nullable: true
+                    description: Over the cap within the grace, when the grace ends if usage stays over.
+                  cu_grace_used_secs:
+                    type: integer
+                    description: Seconds spent over the CU cap in the last 7 days.
+                  cu_grace_budget_secs:
+                    type: integer
+                    description: Seconds over the CU cap allowed in any 7 days.
 
   /settings/instance_hash:
     get:
@@ -4965,6 +4983,10 @@ paths:
                   slack_connection_notice:
                     type: string
                     description: Why Slack needs to be reconnected, until it is.
+                  slack_connection_kind:
+                    type: string
+                    enum: [instance, own, unconfirmed]
+                    description: Which Slack app's signing secret verifies the connection's requests.
                   teams_team_id:
                     type: string
                   teams_command_script:
@@ -8779,7 +8801,8 @@ paths:
         - name: decrypt_secret
           description: |
             ask to decrypt secret if this variable is secret
-            (if not secret no effect, default: true)
+            (if not secret no effect). Defaults to true when the caller's role may load
+            secret values, false otherwise; true is refused for a role that may not.
           in: query
           schema:
             type: boolean
@@ -12332,6 +12355,50 @@ paths:
                     items:
                       $ref: "#/components/schemas/DraftItemRef"
                 required: [copied, removed, conflicts]
+
+  /w/{workspace}/drafts/linked:
+    post:
+      summary: list the current user's drafts a test run would use
+      description: Given what a test run would execute (a flow, workspace scripts by path), returns the authed user's own drafts that a preview with `use_drafts` runs in place of the deployed items, scripts and linked AI agents. Saves and runs nothing.
+      operationId: listLinkedDrafts
+      tags:
+        - draft
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                flow:
+                  type: object
+                  properties:
+                    value:
+                      $ref: "#/components/schemas/FlowValue"
+                  required: [value]
+                scripts:
+                  type: array
+                  description: workspace scripts a runnable names by path
+                  items:
+                    type: string
+      responses:
+        "200":
+          description: the drafts, sorted by kind then path
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    kind:
+                      type: string
+                      enum: [agent, script]
+                    path:
+                      type: string
+                  required: [kind, path]
 
   /w/{workspace}/drafts/migrate_legacy/{kind}/{path}:
     post:
@@ -18208,6 +18275,9 @@ paths:
                   type: string
                   nullable: true
                   description: "Preview mode (force_viewer_static_fields set) only: run as this identity (an email, `u/<username>` or `g/<group>`) instead of the caller. Naming anyone other than yourself requires being an admin or a member of wm_deployers."
+                use_drafts:
+                  type: boolean
+                  description: "Preview mode only: run the caller's own draft of the workspace script a `script/<path>` runnable names, instead of its deployed version. `/drafts/linked` lists which drafts that is."
                 viewer_data_access:
                   type: boolean
                   nullable: true
@@ -41282,6 +41352,9 @@ components:
           type: string
           nullable: true
           description: "Run the preview as this identity (an email, `u/<username>` or `g/<group>`) instead of the caller. Naming anyone other than yourself requires being an admin or a member of wm_deployers."
+        use_drafts:
+          type: boolean
+          description: "Run the caller's own drafts of the AI agents the flow's steps link and of the workspace scripts they name (unpinned, outside hub), instead of their deployed versions. `/drafts/linked` lists which drafts that is."
 
       required:
         - value
@@ -43977,6 +44050,7 @@ components:
             - missing_dimension_column
             - non_aggregate_measure
             - suppressed
+            - incomplete
         asset_path:
           type: string
         column:

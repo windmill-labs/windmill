@@ -9,9 +9,9 @@ use serde_json::{json, Map, Value};
 
 use super::flows::drop_stale_step_locks;
 use super::workspace::{
-    api_message, app_source_to_draft_value, delete_draft, deployed_execution_mode,
-    deployed_item_exists, draft_kind, draft_page, get_deployed, get_draft, get_draft_item,
-    item_exists, item_type_arg, path_enc, service, unified_patch, ITEM_TYPES, TRIGGER_KINDS,
+    api_message, app_source_to_draft_value, delete_draft, deployed_item_exists, draft_kind,
+    draft_page, get_deployed, get_draft, get_draft_item, item_exists, item_type_arg, path_enc,
+    service, unified_patch, ITEM_TYPES, TRIGGER_KINDS,
 };
 use super::{
     array, bool_arg, enc, is_not_found, js_str, matches_glob, non_null, opt_str_arg, pretty, put,
@@ -477,12 +477,23 @@ async fn deploy_app(
     // An update keeps the deployed mode, so the note states the stored row's, read after the
     // write. What a runnable runs as is the server's to decide, so the note names who can reach
     // the app and never an identity.
+    let stored = ctx
+        .get(&ctx.ws(&format!("apps/get/lite/{}", path_enc(&target))))
+        .await
+        .ok();
     let mode = if exists {
-        deployed_execution_mode(ctx, &target).await.ok().flatten()
+        stored
+            .as_ref()
+            .and_then(|app| app.pointer("/policy/execution_mode").cloned())
     } else {
         created_mode
     };
     notes.extend(exposure_note(ctx, mode.as_ref()).await);
+    if let Some(app) = &stored {
+        if let Some(urls) = super::apps::app_public_urls(ctx, &target, app).await {
+            notes.push(super::apps::public_urls_note(&urls));
+        }
+    }
     Ok((!notes.is_empty()).then(|| notes.join(" ")))
 }
 

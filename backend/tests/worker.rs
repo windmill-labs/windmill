@@ -421,6 +421,7 @@ async fn test_subflow_timeout_fails_the_calling_step(db: Pool<Postgres>) -> anyh
     // A subflow's own 1s holds when it runs as a step. Its expiry is a failed step to the caller,
     // which goes on, not a cancel of the caller, and the caller sees the timeout error whether or
     // not the subflow has a failure module.
+    // Version ids no other test uses: the flow cache is per process and keyed by version id.
     let deploy = |path: &'static str, version: i64, value: serde_json::Value| {
         let db = db.clone();
         async move {
@@ -452,12 +453,17 @@ async fn test_subflow_timeout_fails_the_calling_step(db: Pool<Postgres>) -> anyh
     ]);
     deploy(
         "f/system/handled",
-        1,
+        417001,
         json!({"timeout": 1, "modules": parked,
                "failure_module": {"id": "failure", "value": {"type": "identity"}}}),
     )
     .await?;
-    deploy("f/system/bare", 2, json!({"timeout": 1, "modules": parked})).await?;
+    deploy(
+        "f/system/bare",
+        417002,
+        json!({"timeout": 1, "modules": parked}),
+    )
+    .await?;
     let call = |id: &str, path: &str| {
         json!({"id": id, "continue_on_error": true,
                "value": {"type": "flow", "path": path, "input_transforms": {}}})
@@ -5785,11 +5791,34 @@ async fn test_flow_lock_all(db: Pool<Postgres>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Lets flow steps use `tags` while it lives: a step follows the workspace's custom tags, even in
+/// a superadmin's flow. Its tests are `#[serial]` with the others that set custom tags.
+struct AllowedStepTags;
+
+impl AllowedStepTags {
+    fn new(tags: &[&str]) -> Self {
+        windmill_common::worker::CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(
+            windmill_common::worker::CustomTags::from(tags.iter().map(|t| t.to_string()).collect()),
+        ));
+        Self
+    }
+}
+
+impl Drop for AllowedStepTags {
+    fn drop(&mut self) {
+        windmill_common::worker::CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(
+            windmill_common::worker::CustomTags::default(),
+        ));
+    }
+}
+
 /// A deployed flow runs a multi-step loop body as the flow node its deploy stored, which
 /// carries its own copy of the flow's `preserve_step_tags`. A preview never loads that node.
 #[sqlx::test(fixtures("base"))]
+#[serial]
 async fn test_saved_flow_preserves_nested_step_tags(db: Pool<Postgres>) -> anyhow::Result<()> {
     use futures::StreamExt;
+    let _tags = AllowedStepTags::new(&["bun", "python3"]);
 
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
@@ -5884,10 +5913,12 @@ async fn test_saved_flow_preserves_nested_step_tags(db: Pool<Postgres>) -> anyho
 /// `preserve_step_tags` even though the subflow's own setting is off. A subflow that declares
 /// the same tag itself keeps its own setting.
 #[sqlx::test(fixtures("base"))]
+#[serial]
 async fn test_subflow_steps_follow_caller_preserve_step_tags(
     db: Pool<Postgres>,
 ) -> anyhow::Result<()> {
     use futures::StreamExt;
+    let _tags = AllowedStepTags::new(&["bun", "python3"]);
 
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
@@ -6007,8 +6038,10 @@ async fn test_subflow_steps_follow_caller_preserve_step_tags(
 /// A subflow step's `tag_override` is the subflow's tag, which its untagged steps inherit; a
 /// dynamic one left `null` falls back to the subflow's default.
 #[sqlx::test(fixtures("base"))]
+#[serial]
 async fn test_subflow_step_tag_override(db: Pool<Postgres>) -> anyhow::Result<()> {
     use futures::StreamExt;
+    let _tags = AllowedStepTags::new(&["bun", "python3"]);
 
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
@@ -7022,11 +7055,14 @@ async fn test_flow_substep_tag_availability_check(db: Pool<Postgres>) -> anyhow:
             .as_user("test-user", "test@windmill.dev")
             .run_until_complete(&db, false, server.addr.port())
             .await;
-    assert!(!result.success, "a superadmin run identity must not lift the step's tag");
+    assert!(
+        !result.success,
+        "a superadmin run identity must not lift the step's tag"
+    );
     let error_result = result.json_result().unwrap();
     let error_message = error_result["error"]["message"].as_str().unwrap_or("");
     assert!(
-        error_message.contains("an instance superadmin"),
+        error_message.contains("Only a superadmin running a job directly"),
         "the refusal should say why: {error_message}"
     );
 
@@ -7238,6 +7274,62 @@ async fn test_fork_marker_tag_admission_through_lineage(db: Pool<Postgres>) -> a
         !allowed(&db, fork, "bare").await,
         "an unmarked tag must not reach a fork of the workspace it names"
     );
+
+    CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(CustomTags::default()));
+
+    Ok(())
+}
+
+/// A tag stored with a runnable is refused only where a custom tag restricted to other workspaces
+/// covers it: any other tag passes, listed or not, as it does on an instance restricting none.
+#[sqlx::test(fixtures("base"))]
+#[serial]
+async fn test_stored_tag_judged_only_against_workspace_restrictions(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    use windmill_common::worker::{CustomTags, CUSTOM_TAGS_PER_WORKSPACE};
+
+    initialize_tracing().await;
+
+    async fn check(
+        db: &Pool<Postgres>,
+        w_id: &str,
+        tag: &str,
+        super_admin: bool,
+    ) -> Result<(), String> {
+        let no_args = std::collections::HashMap::new();
+        let args = windmill_queue::PushArgs::from(&no_args);
+        windmill_queue::check_tag_reserved_for_push(db, w_id, Some(tag), &args, super_admin)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(CustomTags::from(vec![
+        "shared".to_string()
+    ])));
+    assert!(check(&db, "test-workspace", "not-listed", false)
+        .await
+        .is_ok());
+
+    CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(CustomTags::from(vec![
+        "shared".to_string(),
+        "gpu(other-workspace)".to_string(),
+    ])));
+    let refused = check(&db, "test-workspace", "gpu", false)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("restricts it to other workspaces"),
+        "unexpected refusal: {refused}"
+    );
+    assert!(check(&db, "other-workspace", "gpu", false).await.is_ok());
+    assert!(check(&db, "test-workspace", "gpu", true).await.is_ok());
+    for tag in ["shared", "not-listed", "deno"] {
+        assert!(
+            check(&db, "test-workspace", tag, false).await.is_ok(),
+            "{tag} is covered by no workspace restriction"
+        );
+    }
 
     CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(CustomTags::default()));
 

@@ -73,7 +73,7 @@ pub async fn sync_metric_catalog(
     script_path: &str,
     old_path: Option<&str>,
     content: &str,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     // Clear the old path too, so a rename does not orphan its declarations at a
     // path this script no longer occupies.
     sqlx::query!(
@@ -90,10 +90,10 @@ pub async fn sync_metric_catalog(
         .materialize
         .filter(|m| m.target_kind == AssetKind::Ducklake)
     else {
-        return Ok(());
+        return Ok(vec![]);
     };
     if ann.measures.is_empty() && ann.dimensions.is_empty() {
-        return Ok(());
+        return Ok(vec![]);
     }
 
     // The lake/table name is interpolated into an `ATTACH 'ducklake://<lake>' …`
@@ -148,15 +148,40 @@ pub async fn sync_metric_catalog(
     let budget =
         windmill_parse_helper::Budget::new(crate::schema_contracts::SCHEMA_CHECK_PARSE_BUDGET);
     let ctx = windmill_parse_helper::ParseCtx::new(w_id, script_path);
-    let not_checked = |kind: &str, name: &str, e: anyhow::Error| {
-        Error::BadRequest(format!("{kind} `{name}` could not be checked: {e:#}"))
+    // A declaration whose check was stopped for time is left out of the catalog, and the deploy
+    // goes on with a warning naming it; one whose check failed otherwise refuses the deploy.
+    let mut warnings = Vec::new();
+    let mut unchecked: std::collections::HashSet<(&str, &str)> = Default::default();
+    let mut not_checked = |kind: &'static str, name: &str, e: anyhow::Error| -> Result<()> {
+        let stopped = e
+            .downcast_ref::<windmill_parse_helper::ParseStopped>()
+            .is_some_and(|s| s.is_transient());
+        if !stopped {
+            return Err(Error::BadRequest(format!("{kind} `{name}` could not be checked: {e:#}")));
+        }
+        warnings.push(format!(
+            "{kind} `{name}` was not added to the metric catalog: checking it did not finish \
+             ({e:#}). Deploy the script again to add it."
+        ));
+        Ok(())
     };
     for (kind, name, body) in declarations {
+        if unchecked.contains(&(kind, name.as_str())) {
+            continue;
+        }
         if let Some(e) = windmill_parser_sql_asset::sql_parse_limit_error(body) {
             return Err(Error::BadRequest(format!("{kind} `{name}`: {e}")));
         }
         let check = windmill_parse_helper::sql_is_single_expression_within(&ctx, &budget, body);
-        if !check.await.map_err(|e| not_checked(kind, name, e))? {
+        let single = match check.await {
+            Ok(single) => single,
+            Err(e) => {
+                not_checked(kind, name, e)?;
+                unchecked.insert((kind, name.as_str()));
+                continue;
+            }
+        };
+        if !single {
             return Err(Error::BadRequest(format!(
                 "{kind} `{name}` must be a single SQL expression; `{body}` is not \
                  (it would be executed by anyone reading this table's metrics)"
@@ -169,15 +194,20 @@ pub async fn sync_metric_catalog(
     // would filter only `count(b)`, silently corrupting the canonical number, so a
     // filtered measure must be a single aggregate call.
     for m in ann.measures.iter() {
-        if m.filter.is_none() {
+        if m.filter.is_none() || unchecked.contains(&(KIND_MEASURE, m.name.as_str())) {
             continue;
         }
         let check =
             windmill_parse_helper::sql_is_single_function_call_within(&ctx, &budget, &m.expr);
-        if !check
-            .await
-            .map_err(|e| not_checked(KIND_MEASURE, &m.name, e))?
-        {
+        let single = match check.await {
+            Ok(single) => single,
+            Err(e) => {
+                not_checked(KIND_MEASURE, &m.name, e)?;
+                unchecked.insert((KIND_MEASURE, m.name.as_str()));
+                continue;
+            }
+        };
+        if !single {
             return Err(Error::BadRequest(format!(
                 "measure `{}` has a `where` filter, so `{}` must be a single aggregate call \
                  (e.g. `sum(amount)`): a `where` on a composite like `sum(a)/count(b)` would \
@@ -191,13 +221,21 @@ pub async fn sync_metric_catalog(
     let mut names: Vec<String> = Vec::new();
     let mut exprs: Vec<String> = Vec::new();
     let mut filters: Vec<Option<String>> = Vec::new();
-    for m in &ann.measures {
+    for m in ann
+        .measures
+        .iter()
+        .filter(|m| !unchecked.contains(&(KIND_MEASURE, m.name.as_str())))
+    {
         kinds.push(KIND_MEASURE.to_string());
         names.push(m.name.clone());
         exprs.push(m.expr.clone());
         filters.push(m.filter.clone());
     }
-    for d in &ann.dimensions {
+    for d in ann
+        .dimensions
+        .iter()
+        .filter(|d| !unchecked.contains(&(KIND_DIMENSION, d.name.as_str())))
+    {
         kinds.push(KIND_DIMENSION.to_string());
         names.push(d.name.clone());
         exprs.push(d.expr.clone());
@@ -219,7 +257,7 @@ pub async fn sync_metric_catalog(
     .execute(&mut *db)
     .await?;
 
-    Ok(())
+    Ok(warnings)
 }
 
 #[cfg(test)]

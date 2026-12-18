@@ -314,6 +314,10 @@ pub struct WorkspaceSettings {
     /// Why Slack needs to be reconnected, until it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slack_connection_notice: Option<String>,
+    /// Which Slack app's signing secret the connection is verified with: `instance`, `own`, or
+    /// `unconfirmed` while Slack has not named its app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slack_connection_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub customer_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1221,6 +1225,7 @@ async fn get_settings(
             slack_oauth_client_id,
             slack_oauth_client_secret,
             slack_connection_notice,
+            slack_connection_kind,
             customer_id,
             plan,
             webhook,
@@ -1701,27 +1706,7 @@ async fn edit_slack_command(
     let mut tx = db.begin().await?;
 
     if es.slack_command_script.is_some() {
-        // One command script per Slack app in a team, as each app has its own command. A
-        // connection Slack has not confirmed yet takes no slot from a confirmed one.
-        let exists_slack_command_with_team_id = sqlx::query_scalar!(
-            r#"
-                SELECT EXISTS (SELECT 1
-                FROM workspace_settings o, workspace_settings me
-                WHERE me.workspace_id = $1
-                    AND o.workspace_id <> $1
-                    AND o.slack_command_script IS NOT NULL
-                    AND o.slack_team_id = me.slack_team_id
-                    AND (o.slack_app_id = me.slack_app_id
-                        OR (o.slack_app_id IS NOT NULL AND me.slack_app_id IS NULL)
-                        OR (o.slack_app_id IS NULL AND me.slack_app_id IS NULL)))
-            "#,
-            &w_id
-        )
-        .fetch_one(&mut *tx)
-        .await?
-        .unwrap_or(false);
-
-        if exists_slack_command_with_team_id {
+        if windmill_common::slack_binding::command_script_taken(&mut *tx, &w_id).await? {
             return Err(Error::BadRequest(
                 "A workspace connected to the same slack team already has a command script. Please remove it first."
                     .to_string(),
@@ -1911,6 +1896,28 @@ async fn set_slack_oauth_config(
 
     let mut tx = db.begin().await?;
 
+    // Another client id is another Slack app: the connection made with the previous one goes.
+    // The same client id with a new client secret is the same app.
+    let previous = sqlx::query!(
+        "SELECT slack_oauth_client_id, slack_name,
+                slack_team_id IS NOT NULL AND slack_connection_kind IS DISTINCT FROM 'own'
+                    AS \"other_app_connection!\"
+         FROM workspace_settings WHERE workspace_id = $1 FOR UPDATE",
+        &w_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let other_app_connection = previous
+        .as_ref()
+        .filter(|p| p.other_app_connection)
+        .map(|p| p.slack_name.clone().unwrap_or_else(|| "Slack".to_string()));
+    let connection_removed = match previous.and_then(|p| p.slack_oauth_client_id) {
+        Some(previous) if previous != req.slack_oauth_client_id => {
+            windmill_common::slack_binding::remove_own_app_connection(&mut *tx, &w_id).await?
+        }
+        _ => false,
+    };
+
     sqlx::query!(
         // Another app's signing secret would reject every request the new app sends.
         "UPDATE workspace_settings
@@ -1949,8 +1956,63 @@ async fn set_slack_oauth_config(
         None,
     )
     .await?;
+    if connection_removed {
+        own_app_connection_removed(&authed, &db, &w_id).await?;
+        return Ok(format!(
+            "Slack OAuth config set for workspace {w_id}. {OWN_APP_CONNECTION_REMOVED}"
+        ));
+    }
+    if let Some(name) = other_app_connection {
+        return Ok(format!(
+            "Slack OAuth config set for workspace {w_id}. The workspace stays connected to {name} \
+             through the Slack app it was connected with: connect Slack again to connect through \
+             this workspace's app."
+        ));
+    }
 
     Ok(format!("Slack OAuth config set for workspace {}", &w_id))
+}
+
+const OWN_APP_CONNECTION_REMOVED: &str =
+    "The Slack connection made with the previous Slack app was removed: connect Slack again.";
+
+/// Records for git sync the bot token that went with a Slack connection made with the
+/// workspace's own Slack app.
+async fn own_app_connection_removed(authed: &ApiAuthed, db: &DB, w_id: &str) -> Result<()> {
+    use windmill_common::oauth2::WORKSPACE_SLACK_BOT_TOKEN_PATH as PATH;
+    for (object, message) in [
+        (
+            DeployedObject::Resource {
+                path: PATH.to_string(),
+                parent_path: Some(PATH.to_string()),
+            },
+            "Slack bot resource deleted",
+        ),
+        (
+            DeployedObject::Variable {
+                path: PATH.to_string(),
+                parent_path: Some(PATH.to_string()),
+            },
+            "Slack bot variable deleted",
+        ),
+        (
+            DeployedObject::Settings { setting_type: "slack_connection".to_string() },
+            "Slack disconnected",
+        ),
+    ] {
+        handle_deployment_metadata(
+            &authed.email,
+            &authed.username,
+            db,
+            w_id,
+            object,
+            Some(message.to_string()),
+            false,
+            None,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1972,6 +2034,10 @@ async fn set_slack_signing_secret(
         .filter(|s| !s.is_empty());
 
     let mut tx = db.begin().await?;
+    // A new secret for the same app (same client id) is a rotation and keeps the connection; with
+    // no secret, nothing would tell the app's requests from another app's.
+    let connection_removed = secret.is_none()
+        && windmill_common::slack_binding::remove_own_app_connection(&mut *tx, &w_id).await?;
     sqlx::query!(
         "UPDATE workspace_settings SET slack_signing_secret = $1 WHERE workspace_id = $2",
         secret,
@@ -1995,6 +2061,13 @@ async fn set_slack_signing_secret(
     .await?;
     tx.commit().await?;
 
+    if connection_removed {
+        own_app_connection_removed(&authed, &db, &w_id).await?;
+        return Ok(format!(
+            "Slack signing secret removed for workspace {w_id}. The Slack connection made with \
+             the workspace's Slack app was removed with it: connect Slack again."
+        ));
+    }
     Ok(format!("Slack signing secret updated for workspace {w_id}"))
 }
 
@@ -2007,6 +2080,8 @@ async fn delete_slack_oauth_config(
 
     let mut tx = db.begin().await?;
 
+    let connection_removed =
+        windmill_common::slack_binding::remove_own_app_connection(&mut *tx, &w_id).await?;
     sqlx::query!(
         "UPDATE workspace_settings
          SET slack_oauth_client_id = NULL, slack_oauth_client_secret = NULL,
@@ -2041,6 +2116,13 @@ async fn delete_slack_oauth_config(
         None,
     )
     .await?;
+    if connection_removed {
+        own_app_connection_removed(&authed, &db, &w_id).await?;
+        return Ok(format!(
+            "Slack OAuth config deleted for workspace {w_id}. The Slack connection made with it \
+             was removed with it."
+        ));
+    }
 
     Ok(format!(
         "Slack OAuth config deleted for workspace {}",
@@ -8033,8 +8115,8 @@ async fn create_workspace(
     claim_w_id(&mut tx, &db, &authed, &nw.id, None).await?;
     sqlx::query!(
         "INSERT INTO workspace
-            (id, name, owner)
-            VALUES ($1, $2, $3)",
+            (id, name, owner, created_by)
+            VALUES ($1, $2, $3, $3)",
         nw.id,
         nw.name,
         authed.email,
@@ -11474,14 +11556,16 @@ async fn write_workspace_fork(
     .await?;
     sqlx::query!(
         "INSERT INTO workspace
-            (id, name, owner, parent_workspace_id, is_dev_workspace, dev_workspace_label)
-            VALUES ($1, $2, $3, $4, $5, $6)",
+            (id, name, owner, parent_workspace_id, is_dev_workspace, dev_workspace_label, created_by)
+            VALUES ($1, $2, $3, $4, $5, $6,
+                COALESCE((SELECT created_by FROM workspace WHERE id = $7), $3))",
         forked_id,
         nw.name,
         authed.email,
         parent_workspace_id,
         nw.is_dev_workspace,
         dev_workspace_label,
+        parent_workspace_id,
     )
     .execute(&mut *tx)
     .await?;
@@ -11938,6 +12022,14 @@ async fn start_post_fork_script(
     };
     let scope_ceiling = windmill_api_auth::caller_scope_ceiling(db, authed).await?;
     let args = HashMap::new();
+    windmill_queue::check_tag_reserved_for_push(
+        db,
+        w_id,
+        windmill_queue::routed_tag(&payload, tag.as_deref(), scope_ceiling.as_deref()),
+        &windmill_queue::PushArgs { extra: None, args: &args },
+        windmill_common::auth::run_identity_lifts_tag_restrictions(&email),
+    )
+    .await?;
     let (uuid, mut tx) = windmill_queue::push(
         db,
         windmill_queue::PushIsolationLevel::IsolatedRoot(db.clone()),
@@ -12749,9 +12841,7 @@ async fn unarchive_workspace(
     Path(w_id): Path<String>,
     authed: ApiAuthed,
 ) -> Result<String> {
-    // Global route (unarchives any workspace by id) gated on the caller's own
-    // is_admin claim, so it must reject a job token — see require_instance_admin.
-    require_instance_admin(&authed)?;
+    require_instance_admin(&db, &authed).await?;
 
     // Unarchiving re-activates a soft-deleted workspace, so it must respect the
     // same CE workspace-count cap as creating one. The archived workspace is

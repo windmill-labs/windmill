@@ -2212,11 +2212,10 @@ async fn require_job_within_read_scope(
     };
     // A job whose token is restricted by `job_token_scopes` still reads its own flow run
     // (step results, user state), which the route check lets through whatever the
-    // scopes. A read path names what else it may read, not a fence around its own run.
+    // scopes. A run or read path names what else it may start or read, not a fence around
+    // its own run.
     if let Some(own_job) = authed.job_id {
-        if confinement.has_read_paths()
-            && windmill_api_auth::auth::job_in_same_flow_run(db, own_job, *job_id).await
-        {
+        if windmill_api_auth::auth::job_in_same_flow_run(db, own_job, *job_id).await {
             return Ok(());
         }
     }
@@ -8051,6 +8050,10 @@ pub(crate) struct PreviewFlow {
     pub(crate) temp_script_refs: Option<HashMap<String, String>>,
     /// See `Preview::on_behalf_of`.
     pub(crate) on_behalf_of: Option<String>,
+    /// Run the caller's own drafts of the scripts and AI agents the steps name instead of their
+    /// deployed versions (`draft_overlay`).
+    #[serde(default)]
+    pub(crate) use_drafts: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -8104,6 +8107,7 @@ enum BatchRerunEvalError {
 }
 
 async fn batch_rerun_compute_js_expression(
+    workspace: &str,
     expr: String,
     job: BatchReRunQueryReturnType,
 ) -> Result<Box<RawValue>, BatchRerunEvalError> {
@@ -8112,7 +8116,7 @@ async fn batch_rerun_compute_js_expression(
         .map_err(|e| BatchRerunEvalError::Other(Error::ExecutionErr(e.to_string())))?;
     let mut globals = std::collections::HashMap::new();
     globals.insert("job".to_string(), job_value);
-    windmill_jseval::eval_simple_js(expr, globals)
+    windmill_jseval::eval_simple_js(workspace, expr, globals)
         .await
         .map_err(|e| {
             let err = Error::ExecutionErr(e.to_string());
@@ -8333,7 +8337,7 @@ async fn batch_rerun_handle_job(
                         windmill_jseval::EVAL_TIMEOUT_MS
                     )));
                 }
-                let value = match batch_rerun_compute_js_expression(expr.clone(), job.clone()).await
+                let value = match batch_rerun_compute_js_expression(&w_id, expr.clone(), job.clone()).await
                 {
                     Err(BatchRerunEvalError::TimeLimit(e)) => {
                         timed_out.insert(expr.clone());
@@ -8961,6 +8965,18 @@ pub async fn restart_flow(
             break;
         }
         innermost = level.nested.as_deref_mut();
+    }
+
+    // The restart runs on the tag of the run it restarts, which someone else may have started.
+    if windmill_common::jobs::tags_restricted_per_workspace() {
+        windmill_queue::check_tag_reserved_for_push(
+            &db,
+            &w_id,
+            Some(&completed_job.tag),
+            &push_args,
+            windmill_api_auth::is_super_admin_authed(&db, &authed).await?,
+        )
+        .await?;
     }
 
     let tx = PushIsolationLevel::Isolated(user_db, authed.clone().into());
@@ -11917,7 +11933,7 @@ pub(crate) async fn push_preview_flow_job(
     user_db: UserDB,
     w_id: String,
     run_query: RunJobQuery,
-    raw_flow: PreviewFlow,
+    mut raw_flow: PreviewFlow,
     test_subflows: Option<HashMap<String, serde_json::Value>>,
 ) -> error::Result<(StatusCode, String)> {
     let flows_level =
@@ -11927,6 +11943,13 @@ pub(crate) async fn push_preview_flow_job(
     // jobs:run scope so a narrowly-scoped token cannot escape its scope. See run_preview_script.
     check_scopes(&authed, || format!("jobs:run"))?;
     require_path_read_access_for_preview(&authed, &raw_flow.path)?;
+    // Before the checks below, which must see the inline steps drafts become. A builder who
+    // composes without code has no script drafts to run, and its check refuses inline code.
+    if raw_flow.use_drafts && flows_level != AuthorLevel::Compose {
+        crate::draft_overlay::DraftOverlay::new(&authed, &db, &user_db, &w_id)
+            .overlay_flow(&mut raw_flow.value)
+            .await?;
+    }
     windmill_common::flows::check_no_flow_node_refs(&raw_flow.value)?;
     windmill_common::worker::check_deno_enabled_in_flow(&w_id, &raw_flow.value)?;
     windmill_common::worker::check_ansible_enabled_in_flow(&raw_flow.value)?;
