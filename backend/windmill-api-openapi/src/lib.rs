@@ -142,11 +142,13 @@ impl WebhookConfig {
 #[derive(Debug)]
 pub struct HttpRouteConfig {
     method: Method,
+    /// `AuthenticationMethod::is_open`: on the cloud the route answers on the public app domain.
+    open: bool,
 }
 
 impl HttpRouteConfig {
-    pub fn new(method: Method) -> Self {
-        Self { method }
+    pub fn new(method: Method, open: bool) -> Self {
+        Self { method, open }
     }
 }
 
@@ -250,6 +252,13 @@ fn from_route_path_to_openapi_path(
     };
 
     Ok((route_paths, parameters_json))
+}
+
+fn on_public_app_domain(url: &Url) -> Option<Url> {
+    let mut url = url.clone();
+    url.set_host(Some(windmill_common::apps::anonymous_app_domain()?))
+        .ok()?;
+    Some(url)
 }
 
 fn get_servers_component(url: &str, kind: &Kind) -> Server {
@@ -376,7 +385,7 @@ fn generate_paths(
 
                     (methods, true)
                 }
-                Kind::HttpRoute(HttpRouteConfig { method }) => {
+                Kind::HttpRoute(HttpRouteConfig { method, .. }) => {
                     if path_object.get(&method.to_string()).is_some() {
                         return Err(anyhow!(
                             "Found duplicate {} method, for route at path: {}",
@@ -432,6 +441,14 @@ fn generate_paths(
                 }
 
                 method_map.insert("responses", generate_response(request_type));
+
+                // On the operation, since a path's methods may not all be open.
+                if matches!(path.kind, Kind::HttpRoute(HttpRouteConfig { open: true, .. })) {
+                    if let Some(url) = url.and_then(on_public_app_domain) {
+                        let servers = get_servers_component(url.as_str(), &path.kind);
+                        method_map.insert("servers", to_value(vec![servers])?);
+                    }
+                }
 
                 path_object.insert(method.to_string().to_lowercase(), to_value(&method_map)?);
             }
@@ -872,7 +889,7 @@ async fn http_routes_to_future_paths(
 
         let future_path = FuturePath::new(
             route_path,
-            Kind::HttpRoute(HttpRouteConfig::new(method)),
+            Kind::HttpRoute(HttpRouteConfig::new(method, http_route.authentication_method.is_open())),
             Some(http_route.request_type),
             http_route.summary,
             http_route.description,
