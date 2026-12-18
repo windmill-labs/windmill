@@ -222,6 +222,10 @@
 
 	let outputPickerInner: OutputPickerInner | undefined = $state(undefined)
 	let historyOpen = $derived.by(() => outputPickerInner?.getHistoryOpen?.() ?? false)
+	const hasWarning = $derived(
+		(id && Object.values($flowInputsStore?.[id]?.flowStepWarnings || {}).length > 0) ||
+			Boolean(warningMessage)
+	)
 </script>
 
 {#if deletable && id && editId}
@@ -344,9 +348,6 @@
 						: undefined}
 				/>
 			{/if}
-			{#if linkedDraft}
-				<StepDraftBadge kind={linkedDraft.kind} path={linkedDraft.path} />
-			{/if}
 			{#if mock?.enabled}
 				<Popover notClickable>
 					<button
@@ -425,7 +426,12 @@
 			{#if maximizeSubflow !== undefined}
 				{@render buttonMaximizeSubflow?.()}
 			{/if}
-			{#if (id && Object.values($flowInputsStore?.[id]?.flowStepWarnings || {}).length > 0) || Boolean(warningMessage)}
+			{#if linkedDraft}
+				<div class="absolute -translate-y-[100%] top-1 {hasWarning ? 'left-5' : '-left-1'}">
+					<StepDraftBadge kind={linkedDraft.kind} path={linkedDraft.path} tab />
+				</div>
+			{/if}
+			{#if hasWarning}
 				<Popover
 					style="will-change: transform;"
 					class={twMerge(

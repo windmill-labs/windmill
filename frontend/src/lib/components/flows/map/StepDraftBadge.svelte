@@ -10,9 +10,11 @@
 	interface Props {
 		kind: LinkedDraftKind
 		path: string
+		/** Drawn as a tab on top of a step card, as its warning icon is. */
+		tab?: boolean
 	}
 
-	let { kind, path }: Props = $props()
+	let { kind, path, tab = false }: Props = $props()
 
 	const linkedDrafts = getLinkedDraftsContext()
 	const label = $derived(kind === 'agent' ? 'agent' : 'script')
@@ -61,8 +63,10 @@
 			nonCaptureEvent
 			variant="default"
 			unifiedSize="2xs"
-			wrapperClasses="bg-surface rounded-md"
-			btnClasses="px-1.5 text-indigo-600 dark:text-indigo-400"
+			wrapperClasses={tab ? 'bg-surface rounded-md rounded-b-none' : 'bg-surface rounded-md'}
+			btnClasses={tab
+				? 'px-1.5 rounded-b-none text-indigo-600 dark:text-indigo-400'
+				: 'px-1.5 text-indigo-600 dark:text-indigo-400'}
 			title="Test runs use your draft of {path}"
 		>
 			<span class="flex flex-row items-center gap-1 text-2xs">
