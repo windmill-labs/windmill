@@ -16,7 +16,6 @@
 
 	let isOpen = $state(false)
 	let toolsetPath = $state('')
-	let justCreated = $state(false)
 
 	let creatingToken = $state(false)
 	let tokenError = $state('')
@@ -32,9 +31,8 @@
 		generatedTokenUrl = ''
 	}
 
-	export function open(path: string, opts?: { justCreated?: boolean }) {
+	export function open(path: string) {
 		toolsetPath = path
-		justCreated = Boolean(opts?.justCreated)
 		resetTokenState()
 		isOpen = true
 	}
@@ -81,12 +79,6 @@
 	formStyling
 >
 	<div class="flex w-full min-w-0 flex-col gap-5 py-1">
-		{#if justCreated}
-			<Alert type="success" title="MCP server created" size="xs">
-				Your MCP server is live. Choose how your AI client should connect below.
-			</Alert>
-		{/if}
-
 		<div class="flex flex-col gap-2">
 			<div class="flex flex-col gap-0.5">
 				<span class="text-xs font-semibold text-emphasis">OAuth URL</span>

@@ -477,7 +477,7 @@
 		bind:this={editorDrawer}
 		workspace={$workspaceStore}
 		onSaved={() => $workspaceStore && loadToolsets($workspaceStore)}
-		onCreated={(p) => connectModal?.open(p, { justCreated: true })}
+		onCreated={(p) => connectModal?.open(p)}
 		onConnect={(p) => connectModal?.open(p)}
 	/>
 	<McpToolsetConnectModal bind:this={connectModal} workspace={$workspaceStore} />
