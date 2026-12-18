@@ -19,6 +19,7 @@
 	import SharedBadge from '$lib/components/SharedBadge.svelte'
 	import ShareModal from '$lib/components/ShareModal.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
+	import McpToolsetConnectModal from '$lib/components/mcp/McpToolsetConnectModal.svelte'
 	import McpToolsetEditorDrawer from '$lib/components/mcp/McpToolsetEditorDrawer.svelte'
 	import McpToolsModal from '$lib/components/mcp/McpToolsModal.svelte'
 	import {
@@ -56,6 +57,7 @@
 	let canDirectDeploy = $state(true)
 
 	let editorDrawer: McpToolsetEditorDrawer | undefined = $state()
+	let connectModal: McpToolsetConnectModal | undefined = $state()
 	let shareModal: ShareModal | undefined = $state()
 
 	let previewOpen = $state(false)
@@ -255,6 +257,15 @@
 
 			<div class="flex gap-2 items-center justify-end shrink-0">
 				<Button
+					onclick={() => connectModal?.open(row.path)}
+					variant="subtle"
+					unifiedSize="md"
+					startIcon={{ icon: Plug }}
+					wrapperClasses="max-md:hidden"
+				>
+					Connect
+				</Button>
+				<Button
 					onclick={() => handlePreviewToolset(row)}
 					loading={previewLoadingPath === row.path}
 					variant="subtle"
@@ -263,15 +274,6 @@
 					wrapperClasses="max-md:hidden"
 				>
 					Tools
-				</Button>
-				<Button
-					onclick={() => copyToClipboard(url)}
-					variant="subtle"
-					unifiedSize="md"
-					startIcon={{ icon: ClipboardCopy }}
-					wrapperClasses="max-md:hidden"
-				>
-					Copy URL
 				</Button>
 				<Button
 					onclick={() => editorDrawer?.openEdit(row, canEdit)}
@@ -285,6 +287,12 @@
 				<Dropdown
 					items={[
 						{
+							displayName: 'Connect',
+							icon: Plug,
+							hide: wide.current,
+							action: () => connectModal?.open(row.path)
+						},
+						{
 							displayName: 'Tools',
 							icon: Eye,
 							hide: wide.current,
@@ -293,7 +301,6 @@
 						{
 							displayName: 'Copy URL',
 							icon: ClipboardCopy,
-							hide: wide.current,
 							action: () => copyToClipboard(url)
 						},
 						{
@@ -453,7 +460,10 @@
 		bind:this={editorDrawer}
 		workspace={$workspaceStore}
 		onSaved={() => $workspaceStore && loadToolsets($workspaceStore)}
+		onCreated={(p) => connectModal?.open(p, { justCreated: true })}
+		onConnect={(p) => connectModal?.open(p)}
 	/>
+	<McpToolsetConnectModal bind:this={connectModal} workspace={$workspaceStore} />
 {/if}
 
 <ShareModal
