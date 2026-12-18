@@ -6,6 +6,7 @@
 	import type { OpenInSessionSource } from '$lib/components/sessions/OpenInSessionButton.svelte'
 	import { createEventDispatcher, getContext, tick } from 'svelte'
 	import {
+		insertNewFailureModule,
 		insertNewPreprocessorModule,
 		createNewModule as createNewModuleIn,
 		insertNewModuleAtIndex as insertNewModuleAt,
@@ -121,8 +122,9 @@
 	const inSession = !!getContext('aiChatManager')
 	const stepGenOff = $derived(disableAi || (!inSession && !sessionOpen))
 
+	const editor = getContext<FlowEditorContext>('FlowEditorContext')
 	const { customUi, selectionManager, history, flowStateStore, flowStore, pathStore, opWorkspace } =
-		getContext<FlowEditorContext>('FlowEditorContext')
+		editor
 
 	let opWs = $derived(opWorkspace?.() ?? $operatingWorkspace)
 
@@ -644,6 +646,15 @@
 				}
 
 				// --- INSERT ---
+				if (detail.kind === 'failure') {
+					if (detail.agentId || !detail.script) return
+					if (!(await insertNewFailureModule(editor, undefined, detail.script, opWs))) return
+					selectionManager.selectId('failure')
+					refreshStateStore(flowStore)
+					dispatch('change')
+					return
+				}
+
 				if (detail.isPreprocessor) {
 					await insertNewPreprocessorModule(
 						flowStore,

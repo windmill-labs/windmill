@@ -11,7 +11,7 @@
 		title?: string
 		description?: string
 		kind?: string
-		trigger?: boolean
+		secondary?: boolean
 		path?: string
 		hint?: string | Snippet
 		selected?: boolean
@@ -30,7 +30,7 @@
 		title = label,
 		description,
 		kind,
-		trigger,
+		secondary,
 		path,
 		hint,
 		selected,
@@ -50,7 +50,7 @@
 	data-step-description={page ? undefined : description}
 	aria-description={page ? description : undefined}
 	data-step-kind={kind}
-	data-step-trigger={trigger ? '' : undefined}
+	data-step-secondary={secondary ? '' : undefined}
 	data-step-path={path}
 	data-step-node={page ? 'page' : 'leaf'}
 	data-highlighted={selected ? '' : undefined}

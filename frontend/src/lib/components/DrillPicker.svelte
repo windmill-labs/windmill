@@ -46,7 +46,7 @@ it covers the current branch and its descendants.
 		 * picker whose rows act only through their buttons. */
 		onPick?: (leaf: DrillLeaf<L>) => void
 		/** A preview can follow both folders and items. An empty result clears it. */
-		onHighlight?: (node: DrillNode<L> | undefined) => void
+		onHighlight?: (node: DrillNode<L> | undefined, row: HTMLElement | undefined) => void
 		/** Drill path to land on initially. Empty = root. */
 		initialScope?: string[]
 		/** Composite key of the row to highlight initially. */
@@ -302,12 +302,16 @@ it covers the current branch and its descendants.
 		}
 	})
 
-	function scrollHighlightIntoView() {
+	function highlightedRow() {
 		if (!pickerRoot || !highlightedKey) return
-		const el = pickerRoot.querySelector<HTMLElement>(
-			`[data-nav-key="${CSS.escape(highlightedKey)}"]`
+		return (
+			pickerRoot.querySelector<HTMLElement>(`[data-nav-key="${CSS.escape(highlightedKey)}"]`) ??
+			undefined
 		)
-		el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+	}
+
+	function scrollHighlightIntoView() {
+		highlightedRow()?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
 	}
 
 	function leafForKey(key: string): DrillLeaf<L> | undefined {
@@ -328,9 +332,7 @@ it covers the current branch and its descendants.
 			// landed on — otherwise the full descriptions are pointer-only.
 			if (!rowTooltip || !highlightedKey) return
 			const leaf = leafForKey(highlightedKey)
-			const el = pickerRoot?.querySelector<HTMLElement>(
-				`[data-nav-key="${CSS.escape(highlightedKey)}"]`
-			)
+			const el = highlightedRow()
 			if (leaf && el) tooltipEnter(el, leaf)
 			else tooltipLeave()
 		})
@@ -536,10 +538,6 @@ it covers the current branch and its descendants.
 		activate(highlightedKey)
 	}
 
-	export function highlight(key: string) {
-		if (navKeys.includes(key)) highlightedKey = key
-	}
-
 	// Breadcrumb header — labels of branches along the scope chain.
 	const headerChain = $derived(scopeChain(tree, scope))
 	const headerSegments = $derived(headerChain.map((b) => b.label))
@@ -601,7 +599,7 @@ it covers the current branch and its descendants.
 	})
 
 	$effect(() => {
-		onHighlight?.(highlightedNode)
+		onHighlight?.(highlightedNode, highlightedRow())
 	})
 
 	const highlightedActions = $derived(

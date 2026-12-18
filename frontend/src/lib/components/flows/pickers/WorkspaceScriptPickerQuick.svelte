@@ -181,11 +181,10 @@
 	let matches = $state<StepItem[]>()
 	type DrillPickerHandle = {
 		handleKeydown: (event: KeyboardEvent) => void
-		highlight: (key: string) => void
 		getBreadcrumb: () => { label: string; goUp: () => void } | undefined
 	}
 	let picker = $state<DrillPickerHandle>()
-	let current = $state.raw<DrillNode<StepItem>>()
+	let current = $state.raw<{ item: StepItem; row: HTMLElement }>()
 
 	export function handleKeydown(event: KeyboardEvent) {
 		picker?.handleKeydown(event)
@@ -194,10 +193,6 @@
 	export function getBreadcrumb() {
 		const breadcrumb = picker?.getBreadcrumb()
 		return breadcrumb && { ...breadcrumb, depth: scope.length }
-	}
-
-	export function highlight(key: string) {
-		picker?.highlight(key)
 	}
 
 	function pick({ path, summary, kind, scriptKind }: StepItem) {
@@ -218,13 +213,16 @@
 	}
 
 	export function getPreview() {
-		if (!picker || current?.type !== 'leaf') return undefined
+		if (!picker || !current) return undefined
+		const { item, row } = current
 		return {
-			stepResult: current.key,
-			stepTitle: previewTitle(current.data),
-			stepDescription: current.data.description,
-			stepPath: current.data.path,
-			stepKind: current.data.kind
+			row,
+			data: {
+				stepTitle: previewTitle(item),
+				stepDescription: item.description,
+				stepPath: item.path,
+				stepKind: item.kind
+			}
 		}
 	}
 </script>
@@ -265,7 +263,7 @@
 				description={item.description}
 				selected={selected === key}
 				kind={item.kind}
-				trigger={item.scriptKind === 'trigger'}
+				secondary={item.scriptKind === 'trigger'}
 				path={item.path}
 				onSelect={() => pick(item)}
 			>
@@ -297,12 +295,14 @@
 			initialScope={scopeChain(tree, scope).map((branch) => branch.key)}
 			onScopeChange={(path) => (scope = path)}
 			onPick={(leaf) => pick(leaf.data)}
-			onHighlight={(node) => (current = node)}
+			onHighlight={(node, row) => {
+				current = node?.type === 'leaf' && row ? { item: node.data, row } : undefined
+			}}
 			leafSecondary={(leaf, scope) =>
 				leaf.data.summary ? undefined : relativizeWorkspacePath(leaf.data.path, scope)}
 		>
 			{#snippet leafIcon(leaf)}
-				<span class="contents" data-step-node="leaf">{@render itemIcon(leaf.data)}</span>
+				{@render itemIcon(leaf.data)}
 			{/snippet}
 		</DrillPicker>
 	</div>

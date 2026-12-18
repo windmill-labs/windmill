@@ -1,9 +1,33 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { ScriptService, type Script } from '$lib/gen'
+import { ScriptService, type OpenFlow, type Script } from '$lib/gen'
+import { initHistory } from '$lib/history.svelte'
 import * as infer from '$lib/infer'
-import { createScriptFromInlineScript, fork } from './flowStateUtils.svelte'
+import { emptySchema } from '$lib/utils'
+import * as flowInfers from './flowInfers'
+import { createScriptFromInlineScript, fork, insertNewFailureModule } from './flowStateUtils.svelte'
 
 afterEach(() => vi.restoreAllMocks())
+
+it('keeps the error handler added while a Hub handler was loading', async () => {
+	vi.spyOn(flowInfers, 'loadSchemaFromModule').mockResolvedValue({
+		schema: emptySchema(),
+		input_transforms: {}
+	})
+	const flow: OpenFlow = { summary: '', value: { modules: [] } }
+	const editor = {
+		flowStore: { val: flow },
+		flowStateStore: { val: {} },
+		history: initHistory(flow)
+	}
+	const pending = insertNewFailureModule(editor, undefined, {
+		path: 'hub/1/slack/notify',
+		summary: 'Notify Slack',
+		hash: undefined
+	})
+	await insertNewFailureModule(editor)
+	expect(await pending).toBe(false)
+	expect(flow.value.failure_module).toMatchObject({ id: 'failure', value: { type: 'identity' } })
+})
 
 it('forks the pinned version and keeps a configured trigger when saving it back', async () => {
 	const script = {

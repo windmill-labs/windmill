@@ -43,6 +43,7 @@
 			on:new
 			on:pickFlow
 			on:pickScript
+			on:pickScript={close}
 			{kind}
 			{disableAi}
 		/>

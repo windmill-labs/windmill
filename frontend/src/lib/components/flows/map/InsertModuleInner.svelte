@@ -29,20 +29,10 @@
 	import { ResourceService } from '$lib/gen'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import { useHubPicks } from '$lib/hubPicks'
-	import { useLocalStorageValue, usePromise } from '$lib/svelte5Utils.svelte'
+	import { usePromise } from '$lib/svelte5Utils.svelte'
 	import type { FlowEditorContext } from '../types'
 	import { logReusableAgentUsage } from '../agentTelemetry'
-	import {
-		BotIcon,
-		ChevronDown,
-		ChevronLeft,
-		ChevronUp,
-		Loader2,
-		Plus,
-		Search,
-		Settings,
-		X
-	} from 'lucide-svelte'
+	import { BotIcon, ChevronLeft, Loader2, Plus, Search, Settings, X } from 'lucide-svelte'
 	import {
 		useOperatingUser,
 		useOperatingWorkspace
@@ -129,8 +119,10 @@
 		if (hasHub) return 'hub'
 		return composeOnlyFlows ? 'workspace' : 'inline'
 	})
-	const includeTriggers = $derived(
-		!toolMode && customUi?.triggers !== false && selectedKind === 'script'
+	const browseSteps = $derived(!toolMode && selectedKind === 'script')
+	const includeTriggers = $derived(browseSteps && customUi?.triggers !== false)
+	const includeFailures = $derived(
+		browseSteps && !!flowEditorContext && !flowEditorContext.flowStore.val.value.failure_module
 	)
 	const showFlows = $derived(!toolMode && customUi?.flowNode !== false)
 	const showAgents = $derived(!toolMode && customUi?.aiAgent !== false && selectedKind === 'script')
@@ -207,41 +199,25 @@
 		loading || ((atRoot || page.name === 'aiagent') && agentList.status === 'loading')
 	)
 	const active = $derived(
-		highlighted ?? (loadingResults && first?.hasAttribute('data-step-trigger') ? undefined : first)
+		highlighted ??
+			(loadingResults && first?.hasAttribute('data-step-secondary') ? undefined : first)
 	)
 	const canEditDefaults = $derived(
 		source === 'inline' &&
 			(operatingUser.current?.is_admin || operatingUser.current?.is_super_admin)
 	)
 	let openScriptSettings = $state(false)
-	const showDetails = useLocalStorageValue('flowStep:showDetails', true, 'boolean')
-	const detailsLabel = $derived(showDetails.val ? 'Hide step details' : 'Show step details')
-	let keyboardExpanded = $state(false)
+	let stepPreview = $state<StepPreview>()
 	const selected = $derived(active?.dataset.stepResult)
 	const preview = $derived.by(() => {
-		if (atStepHome) return undefined
+		if (atStepHome) return
 		if (source === 'workspace') return workspacePicker?.getPreview()
-		return active?.dataset.stepNode === 'leaf' ? active.dataset : undefined
+		if (active?.dataset.stepNode === 'leaf') return { data: active.dataset, row: active }
 	})
-
-	async function toggleDetails() {
-		keyboardExpanded = false
-		showDetails.val = !showDetails.val
-		input?.focus()
-		if (showDetails.val) {
-			await tick()
-			const row =
-				source === 'workspace'
-					? picker?.querySelector('[data-nav-key][aria-selected="true"]')
-					: active
-			row?.scrollIntoView({ block: 'nearest' })
-		}
-	}
 
 	function inspect(target: EventTarget | null) {
 		const row = target instanceof Element ? target.closest<HTMLElement>('[data-step-result]') : null
 		if (!row || row === highlighted) return
-		keyboardExpanded = false
 		restore = undefined
 		highlighted = row
 	}
@@ -251,15 +227,14 @@
 	function syncSelection() {
 		if (!picker) return
 		if (highlighted && !picker.contains(highlighted)) highlighted = undefined
-		// Triggers also create a loop and schedule. A late trigger result must never
-		// take Enter away from an ordinary step in either Workspace or the Hub.
+		// Late results that change the flow structure must not take Enter away from an ordinary step.
 		first =
 			(atRoot &&
 				query &&
 				picker.querySelector<HTMLElement>(
-					'[data-step-result]:not([data-step-trigger], [data-step-result^="app/"])'
+					'[data-step-result]:not([data-step-secondary], [data-step-result^="app/"])'
 				)) ||
-			picker.querySelector<HTMLElement>('[data-step-result]:not([data-step-trigger])') ||
+			picker.querySelector<HTMLElement>('[data-step-result]:not([data-step-secondary])') ||
 			picker.querySelector<HTMLElement>('[data-step-result]') ||
 			undefined
 		if (restore?.selected) {
@@ -284,7 +259,6 @@
 
 	function search(value: string) {
 		restore = undefined
-		keyboardExpanded = false
 		searchText = value
 		highlighted = undefined
 		picker?.querySelector('[data-step-list]')?.scrollTo(0, 0)
@@ -321,13 +295,7 @@
 	// Only the search field forwards keys. Focused buttons keep their native activation.
 	async function onKeyDown(event: KeyboardEvent) {
 		if (event.isComposing || !picker) return
-		if (preview && showDetails.val && (event.key === 'PageDown' || event.key === 'PageUp')) {
-			event.preventDefault()
-			event.stopPropagation()
-			keyboardExpanded = event.key === 'PageDown'
-			return
-		}
-		keyboardExpanded = false
+		if (stepPreview?.handleKeydown(event)) return
 		if (source === 'workspace' && event.key !== 'Tab') {
 			workspacePicker?.handleKeydown(event)
 			if (event.defaultPrevented) return
@@ -668,7 +636,8 @@
 	bind:this={picker}
 	id="flow-editor-insert-module"
 	data-step-home={atStepHome || undefined}
-	class="flex flex-col h-full min-h-0 gap-1 max-w-full overflow-clip [overflow-clip-margin:8px] [&_[role=option]]:duration-0 [&_[role=presentation]]:duration-0 {atStepHome
+	class="flex flex-col h-full min-h-0 gap-1 max-w-full overflow-clip [overflow-clip-margin:8px] [&_[role=option]]:duration-0 [&_[role=presentation]]:duration-0 {atStepHome ||
+	typeof hubView === 'object'
 		? '[@media(max-height:544px)]:[&_[data-step-result]]:h-7 [@media(max-height:544px)]:[&_[data-step-list]]:py-0'
 		: ''} {small ? 'w-[420px]' : 'w-[460px]'}"
 	onwheel={(e) => {
@@ -806,53 +775,20 @@
 		</div>
 	{/if}
 
-	<div
-		use:slidePage={previous.length + (folder?.depth ?? 0)}
-		class="group/steps flex flex-col grow min-h-0"
-	>
-		{#if !atStepHome}
-			<!-- Reserve space on mixed pages so previewing the last visible step can't cover it.
-			     Keep the toggle reachable by Tab before the results. -->
-			<div
-				class="relative order-last mx-0.5 shrink-0 hidden group-has-[[data-step-node=leaf]]/steps:flex justify-end {showDetails.val
-					? 'mt-1 h-20'
-					: 'h-7'}"
-			>
-				{#if preview}
-					{#if showDetails.val}
-						{#key refreshCount.val}
-							<StepPreview
-								{keyboardExpanded}
-								data={preview}
-								onRestore={(key) => {
-									if (source === 'workspace') workspacePicker?.highlight(key)
-									else
-										inspect(
-											picker?.querySelector(`[data-step-result="${CSS.escape(key)}"]`) ?? null
-										)
-								}}
-								workspace={ws ?? ''}
-								hubCode={customUi?.hubCode !== false && $roleCaps.code}
-							/>
-						{/key}
-					{/if}
-					<Button
-						variant="subtle"
-						unifiedSize="sm"
-						iconOnly={showDetails.val}
-						endIcon={{ icon: showDetails.val ? ChevronDown : ChevronUp, props: { size: 14 } }}
-						wrapperClasses={showDetails.val ? 'absolute bottom-0 right-0 z-20' : ''}
-						btnClasses="gap-1 pr-2 font-normal text-tertiary"
-						title={showDetails.val ? detailsLabel : undefined}
-						aria-label={detailsLabel}
-						aria-expanded={showDetails.val}
-						onClick={toggleDetails}
-					>
-						{detailsLabel}
-					</Button>
-				{/if}
-			</div>
-		{/if}
+	{#if picker && preview}
+		{#key refreshCount.val}
+			<StepPreview
+				bind:this={stepPreview}
+				{picker}
+				row={preview.row}
+				data={preview.data}
+				workspace={ws ?? ''}
+				hubCode={customUi?.hubCode !== false && $roleCaps.code}
+				onToggle={() => input?.focus()}
+			/>
+		{/key}
+	{/if}
+	<div use:slidePage={previous.length + (folder?.depth ?? 0)} class="flex flex-col grow min-h-0">
 		{#if source === 'workspace'}
 			{#key ws}
 				<WorkspaceScriptPickerQuick
@@ -947,6 +883,8 @@
 						}}
 						{hasHub}
 						{includeTriggers}
+						includeApprovals={browseSteps}
+						{includeFailures}
 						{openHub}
 						showWorkspace={() => open({ name: 'workspace' }, funcDesc)}
 						{funcDesc}

@@ -7,10 +7,9 @@ import { useHubPicks } from '$lib/hubPicks'
 import { usePromise } from '$lib/svelte5Utils.svelte'
 
 export function useHubIntegrations(
-	kind: () => HubScriptKind,
+	kinds: () => HubScriptKind[],
 	refreshCount: () => number,
-	enabled: () => boolean,
-	includeTriggers: () => boolean
+	enabled: () => boolean
 ) {
 	const workspace = fromStore(useOperatingWorkspace())
 	const access = fromStore(useHubPicks())
@@ -18,53 +17,37 @@ export function useHubIntegrations(
 	const catalog = usePromise(
 		async () => {
 			const ws = workspace.current
+			const filters = kinds()
+			// The Hub accepts one kind or all kinds. In restricted pickers, omit
+			// integrations that offer only steps the user cannot insert.
+			const requests = filters.length === 4 ? [undefined] : filters
 			const [integrations, local] = await Promise.all([
-				listHubIntegrationsShared(kind(), refreshCount()),
+				Promise.all(requests.map((kind) => listHubIntegrationsShared(kind, refreshCount()))),
 				ws ? localCountsByIntegration(ws) : {}
 			])
-			return { integrations, local }
+			return { integrations: integrations.flat(), local }
 		},
 		{ loadInit: false }
 	)
-	const triggers = usePromise(() => listHubIntegrationsShared('trigger', refreshCount()), {
-		loadInit: false
-	})
-	$effect(() => {
-		refreshCount()
-		if (enabled() && picks.hub && includeTriggers()) triggers.refresh()
-		else triggers.clear()
-	})
 	$effect(() => {
 		if (!enabled() || !picks.hub) {
 			catalog.clear()
 			return
 		}
-		;[kind(), refreshCount(), workspace.current]
+		;[kinds(), refreshCount(), workspace.current]
 		catalog.refresh()
 	})
-	const triggerApps = $derived(new Set(triggers.value?.map((app) => app.name)))
 	const names = $derived.by(() => {
 		if (!catalog.value) return []
 		const { integrations, local } = catalog.value
-		// Some integrations only provide triggers. Picks are totals per app in both lists.
-		const counts = Object.fromEntries(
-			[...integrations, ...(includeTriggers() ? (triggers.value ?? []) : [])].map((app) => [
-				app.name,
-				app.picks ?? 0
-			])
-		)
+		// Pick counts are per integration even when it occurs in multiple lists.
+		const counts = Object.fromEntries(integrations.map((app) => [app.name, app.picks ?? 0]))
 		return Object.keys(counts)
 			.filter((app) => picks.allows(app, true))
 			.sort(byPopularity(counts, local))
 	})
 	const defaultNames = $derived(names.filter((name) => name.toLowerCase() !== 'windmill'))
 	return {
-		hasTriggers(app: string) {
-			return includeTriggers() && (triggers.status === 'error' || triggerApps.has(app))
-		},
-		get triggersLoading() {
-			return includeTriggers() && (triggers.status === 'idle' || triggers.status === 'loading')
-		},
 		get names() {
 			return names
 		},

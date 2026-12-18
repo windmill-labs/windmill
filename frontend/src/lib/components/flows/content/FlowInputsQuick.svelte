@@ -39,6 +39,8 @@
 		disableAi: boolean
 		hasHub: boolean
 		includeTriggers: boolean
+		includeApprovals: boolean
+		includeFailures: boolean
 		openScriptSettings?: boolean
 		showWorkspace: () => void
 		openHub: (view: HubView) => void
@@ -60,6 +62,8 @@
 		disableAi,
 		hasHub,
 		includeTriggers,
+		includeApprovals,
+		includeFailures,
 		openScriptSettings = false,
 		showWorkspace,
 		openHub,
@@ -89,11 +93,18 @@
 	const mixed = $derived(source === 'quick' && !!query)
 	const hub = $derived(hasHub && (source === 'hub' || mixed))
 	const inline = $derived((source === 'inline' || source === 'quick') && !composeOnlyFlows)
+	const integrationKinds = $derived.by(() => {
+		const kinds: HubScriptKind[] = []
+		if (includeTriggers) kinds.push('trigger')
+		if (includeApprovals) kinds.push('approval')
+		if (includeFailures) kinds.push('failure')
+		if (selectedKind !== 'preprocessor') kinds.push(selectedKind)
+		return kinds
+	})
 	const catalog = useHubIntegrations(
-		() => (selectedKind === 'preprocessor' ? 'script' : selectedKind),
+		() => integrationKinds,
 		() => refreshCount,
-		() => hasHub && (source === 'quick' || source === 'hub'),
-		() => includeTriggers
+		() => hasHub && (source === 'quick' || source === 'hub')
 	)
 	const integrationLogos = $derived.by(() => {
 		const logos: { name: string; Logo: Component }[] = []
@@ -257,9 +268,9 @@
 <div
 	data-step-list
 	id="flow-editor-flow-atoms"
-	class="overflow-auto grow min-w-0 py-1 gap-1 flex flex-col {shortcuts.length
-		? '-mx-2 px-2.5'
-		: 'px-0.5'}"
+	class="overflow-auto grow min-w-0 py-1 gap-1 flex flex-col {typeof hubView === 'object'
+		? '[@media(max-height:544px)]:gap-0'
+		: ''} {shortcuts.length ? '-mx-2 px-2.5' : 'px-0.5'}"
 >
 	{#if shortcuts.length}
 		<QuickAccessRow count={shortcuts.length} {onHighlight}>
@@ -353,7 +364,7 @@
 	{/if}
 	{#if hub && selectedKind !== 'preprocessor'}
 		<PickHubScriptQuick
-			{includeTriggers}
+			{integrationKinds}
 			{integrationIcons}
 			{catalog}
 			{recent}

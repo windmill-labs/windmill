@@ -20,7 +20,8 @@ import { NEVER_TESTED_THIS_FAR } from './models'
 import { loadSchemaFromModule } from './flowInfers'
 import { nextId } from './flowModuleNextId'
 import { findNextAvailablePath } from '$lib/path'
-import type { ExtendedOpenFlow } from './types'
+import type { ExtendedOpenFlow, FlowEditorContext } from './types'
+import { push } from '$lib/history.svelte'
 import { emptySchema, type StateStore } from '$lib/utils'
 import { newAgentProvider } from '../copilot/workspaceModels'
 import { loadWorkspaceCopilotInfo } from '$lib/aiStore'
@@ -439,8 +440,7 @@ export async function insertNewPreprocessorModule(
 }
 
 export async function insertNewFailureModule(
-	flowStore: StateStore<ExtendedOpenFlow>,
-	flowStateStore: StateStore<FlowState>,
+	editor: Pick<FlowEditorContext, 'flowStore' | 'flowStateStore' | 'history'>,
 	inlineScript?: {
 		language: RawScript['language']
 		subkind: 'pgsql' | 'flow'
@@ -450,6 +450,9 @@ export async function insertNewFailureModule(
 	// The acting workspace when the flow editor runs in an AI session; else the nav workspace.
 	workspace?: string
 ) {
+	const { flowStore, flowStateStore, history } = editor
+	const flow = flowStore.val
+	if (flow.value.failure_module) return false
 	let module: FlowModule = {
 		id: 'failure',
 		value: { type: 'identity' }
@@ -477,9 +480,12 @@ export async function insertNewFailureModule(
 		)
 	}
 
-	flowStore.val.value.failure_module = module
-
+	// Either picker can fill the flow's single handler slot while the script schema loads.
+	if (flowStore.val !== flow || flow.value.failure_module) return false
+	push(history, flow)
+	flow.value.failure_module = module
 	flowStateStore.val[module.id] = state
+	return true
 }
 
 /** Create a new FlowModule without inserting it into any array. */

@@ -1,5 +1,15 @@
 <script module lang="ts">
-	const initialLimit = 20
+	const headings: Record<HubScriptKind, string> = {
+		script: 'Steps',
+		trigger: 'Triggers',
+		approval: 'Approvals',
+		failure: 'Error handlers'
+	}
+	const fallbackDescriptions: Partial<Record<HubScriptKind, string>> = {
+		trigger: 'Starts the flow when it finds a new event.',
+		approval: 'Pauses the flow until someone responds or the request times out.',
+		failure: 'Runs if a step causes the flow to fail.'
+	}
 	const listHubScriptsCached = createCache(
 		async ({
 			filter,
@@ -9,20 +19,25 @@
 			allowed
 		}: {
 			filter: string
-			kind: HubScriptKind
+			kind?: HubScriptKind
 			appFilter: string | undefined
 			limit: number
 			allowed?: string
 			refreshCount?: number
 		}) => {
 			if (!get(userStore)) return { rows: [], hasMore: false }
-			// Both endpoints take a limit but no offset or total. Probe one extra row before
-			// filtering, since older Hubs may ignore the role's integration restrictions.
-			const query = { limit: limit + 1, kind, app: appFilter, allowed: await sentAllowed(allowed) }
-			const rows = filter
-				? await ScriptService.queryHubScripts({ ...query, text: filter })
-				: ((await ScriptService.getTopHubScripts(query)).asks ?? [])
-			return { rows: rows.slice(0, limit), hasMore: rows.length > limit }
+			const query = { kind, app: appFilter, allowed: await sentAllowed(allowed) }
+			// The Hub ranks across kinds and has no offset. Finish a mixed integration before
+			// grouping so a low-ranked approval can't appear above a user who has scrolled past it.
+			for (;;) {
+				const params = { ...query, limit: limit + 1 }
+				const rows = filter
+					? await ScriptService.queryHubScripts({ ...params, text: filter })
+					: ((await ScriptService.getTopHubScripts(params)).asks ?? [])
+				if (rows.length <= limit) return { rows, hasMore: false }
+				if (kind || !appFilter) return { rows: rows.slice(0, limit), hasMore: true }
+				limit *= 2
+			}
 		},
 		{ invalidateMs: 1000 * 60 }
 	)
@@ -55,7 +70,7 @@
 
 	interface Props {
 		kind: HubScriptKind
-		includeTriggers?: boolean
+		integrationKinds: HubScriptKind[]
 		integrationIcons: Snippet
 		catalog: ReturnType<typeof useHubIntegrations>
 		recent: ReturnType<typeof quickAccess>
@@ -70,7 +85,7 @@
 
 	let {
 		kind,
-		includeTriggers = false,
+		integrationKinds,
 		integrationIcons,
 		catalog,
 		recent,
@@ -105,10 +120,8 @@
 			: undefined
 	)
 	const appFilter = $derived(app ?? exactApp)
-	const triggerApp = $derived(
-		includeTriggers && kind === 'script' && !browsing ? appFilter : undefined
-	)
-	const requestTriggers = $derived(!!triggerApp && catalog.hasTriggers(triggerApp))
+	const kinds = $derived(appFilter ? integrationKinds : [kind])
+	const kindFilter = $derived(kinds.length === 1 ? kinds[0] : undefined)
 	const searchText = $derived(exactApp ? '' : filter.trim())
 	let settledText = $state('')
 	let previousRefresh = untrack(() => refreshCount)
@@ -124,62 +137,53 @@
 		return () => clearTimeout(timer)
 	})
 
-	function useResults(getKind: () => HubScriptKind, enabled = () => true) {
-		let limit = initialLimit
-		const results = usePromise(
-			() =>
-				listHubScriptsCached({
-					appFilter,
-					limit,
-					filter: searchText,
-					kind: getKind(),
-					allowed: catalog.picks.allowed,
-					refreshCount
-				}),
-			{ loadInit: false, clearValueOnRefresh: false }
-		)
-		$effect(() => {
-			;[getKind(), appFilter, refreshCount, catalog.picks.allowed]
-			limit = initialLimit
-			results.clear()
-			if (enabled() && catalog.picks.hub && !browsing && searchText === settledText) {
-				results.refresh()
-			}
-		})
-		const items = $derived(
-			(results.value?.rows ?? [])
-				.filter(
-					(x) =>
-						x.kind === getKind() &&
-						(!appFilter || x.app === appFilter) &&
-						catalog.picks.allows(x.app, x.read_only)
-				)
-				.map((x) => ({
-					...x,
-					path: `hub/${x.version_id}/${x.app}/${x.summary.toLowerCase().replaceAll(/\s+/g, '_')}`,
-					hubSummary: x.summary,
-					summary: `${x.summary} (${x.app})`
-				}))
-		)
-		return {
-			get hasMore() {
-				return results.status !== 'error' && results.value?.hasMore
-			},
-			loadMore() {
-				if (results.status !== 'ok' || !results.value?.hasMore) return
-				limit *= 2
-				results.refresh()
-			},
-			get items() {
-				return items
-			},
-			get status() {
-				return results.status
-			}
-		}
+	let limit: number
+	const results = usePromise(
+		() =>
+			listHubScriptsCached({
+				appFilter,
+				limit,
+				filter: searchText,
+				kind: kindFilter,
+				allowed: catalog.picks.allowed,
+				refreshCount
+			}),
+		{ loadInit: false, clearValueOnRefresh: false }
+	)
+	$effect(() => {
+		;[appFilter, refreshCount, catalog.picks.allowed]
+		limit = kindFilter ? 20 : 100
+		results.clear()
+		if (catalog.picks.hub && !browsing && searchText === settledText) results.refresh()
+	})
+	const items = $derived(
+		(results.value?.rows ?? [])
+			.filter(
+				(x) =>
+					kinds.includes(x.kind) &&
+					(!appFilter || x.app === appFilter) &&
+					catalog.picks.allows(x.app, x.read_only)
+			)
+			.map((x) => ({
+				...x,
+				path: `hub/${x.version_id}/${x.app}/${x.summary.toLowerCase().replaceAll(/\s+/g, '_')}`,
+				hubSummary: x.summary,
+				summary: `${x.summary} (${x.app})`
+			}))
+	)
+	const groups = $derived(
+		(query ? [...new Set(items.map((item) => item.kind))] : kinds)
+			.map((kind) => ({ kind, rows: items.filter((item) => item.kind === kind) }))
+			.filter((group) => group.rows.length)
+	)
+	const hasMore = $derived(results.status !== 'error' && results.value?.hasMore)
+	function loadMore() {
+		if (results.status !== 'ok' || !hasMore) return
+		limit *= 2
+		results.refresh()
 	}
 
-	function loadWhenNear(node: HTMLElement, loadMore: () => void) {
+	function loadWhenNear(node: HTMLElement) {
 		const observer = new IntersectionObserver(
 			(entries) => {
 				if (entries.some((entry) => entry.isIntersecting)) loadMore()
@@ -190,38 +194,10 @@
 		return { destroy: () => observer.disconnect() }
 	}
 
-	const scripts = useResults(() => kind)
-	const triggers = useResults(
-		() => 'trigger',
-		() => requestTriggers
-	)
-	const items = $derived(scripts.items)
-	// Enter should not insert a trigger while the default step is still loading.
-	const showTriggers = $derived(
-		requestTriggers &&
-			(items.length > 0 ||
-				(scripts.status === 'ok' && !scripts.hasMore) ||
-				scripts.status === 'error') &&
-			(triggers.items.length > 0 || triggers.hasMore)
-	)
-	const status = $derived((browsing ? catalog : scripts).status)
-	const resultKind = $derived(
-		kind === 'script' ? 'steps' : kind === 'trigger' ? 'triggers' : 'scripts'
-	)
-	const failed = $derived(
-		[
-			status === 'error' && (browsing ? 'integrations' : resultKind),
-			requestTriggers && triggers.status === 'error' && 'triggers'
-		]
-			.filter(Boolean)
-			.join(' or ')
-	)
-	const pending = $derived(
-		status === 'loading' ||
-			status === 'idle' ||
-			(catalog.triggersLoading && (browsing || !!triggerApp || (!!query && !items.length))) ||
-			(requestTriggers && (triggers.status === 'loading' || triggers.status === 'idle'))
-	)
+	const status = $derived((browsing ? catalog : results).status)
+	const resultKind = $derived(headings[kind].toLowerCase())
+	const failed = $derived(status === 'error' && (browsing ? 'integrations' : resultKind))
+	const pending = $derived(status === 'loading' || status === 'idle')
 	$effect(() => {
 		loading = pending
 	})
@@ -242,9 +218,12 @@
 	}
 </script>
 
-{#snippet rows(results: typeof scripts, isTrigger = false)}
-	<ul class="gap-1 flex flex-col">
-		{#each results.items as item (item.path)}
+{#snippet rows(group: (typeof groups)[number])}
+	<ul
+		class="gap-1 flex flex-col [@media(max-height:544px)]:gap-0"
+		aria-label={headings[group.kind]}
+	>
+		{#each group.rows as item (item.path)}
 			{@const app = integrationDisplayName(item.app)}
 			<li class="w-full">
 				<StepPickerRow
@@ -252,9 +231,9 @@
 					label={item.hubSummary}
 					title={`${item.hubSummary} · ${app}${item.kind === 'trigger' ? ' · Runs first' : ''}`}
 					kind="hub"
-					trigger={isTrigger}
+					secondary={item.kind !== kind && !searchText}
 					path={item.path}
-					description={item.description ?? undefined}
+					description={item.description?.trim() || fallbackDescriptions[item.kind]}
 					hint={appFilter ? undefined : app}
 					selected={selected === item.path}
 					icon={{
@@ -265,17 +244,6 @@
 				/>
 			</li>
 		{/each}
-		{#if results.hasMore}
-			{#if results.status === 'loading'}
-				<li role="status" class="h-9 center-center text-xs text-secondary">Loading more…</li>
-			{:else}
-				<li use:loadWhenNear={results.loadMore}>
-					<Button variant="subtle" unifiedSize="sm" onClick={results.loadMore}>
-						Show more {isTrigger ? 'triggers' : resultKind}
-					</Button>
-				</li>
-			{/if}
-		{/if}
 	</ul>
 {/snippet}
 
@@ -296,7 +264,7 @@
 			onSelect={() => openHub({ app: name })}
 		/>
 	{:else}
-		{#if catalog.status === 'loading' || catalog.triggersLoading}
+		{#if catalog.status === 'loading'}
 			{#each Array(6) as _, i (i)}
 				<div class="h-9 shrink-0 rounded-md bg-surface-hover animate-pulse"></div>
 			{/each}
@@ -330,31 +298,38 @@
 		onSelect={() => openHub('integrations')}
 	/>
 {/if}
-{#if showTriggers}
-	<div class="h-6 shrink-0 px-3 flex items-center text-xs font-medium text-secondary">Triggers</div>
-	{@render rows(triggers, true)}
-	{#if items.length || scripts.hasMore}
-		<div class="h-6 shrink-0 px-3 flex items-center text-xs font-medium text-secondary">Steps</div>
-	{/if}
-{:else if !browsing && !app && query}
-	<div class="h-6 shrink-0 px-3 flex items-center text-xs font-medium text-secondary">
-		Integration {resultKind}
-	</div>
-{/if}
-
 {#if !browsing}
-	{#if items.length || scripts.hasMore}
-		{@render rows(scripts)}
-	{:else if pending && !showTriggers}
+	{#each groups as group (group.kind)}
+		{@const grouped = groups.length > 1 || group.kind !== kind}
+		{#if grouped || (!app && query)}
+			<div
+				class="h-6 shrink-0 px-3 flex items-center text-xs font-normal text-hint [@media(max-height:544px)]:h-4"
+			>
+				{grouped ? headings[group.kind] : `Integration ${resultKind}`}
+			</div>
+		{/if}
+		{@render rows(group)}
+	{/each}
+	{#if hasMore}
+		{#if results.status === 'loading'}
+			<div role="status" class="h-9 center-center text-xs text-secondary">Loading more…</div>
+		{:else}
+			<div use:loadWhenNear>
+				<Button variant="subtle" unifiedSize="sm" onClick={loadMore}>
+					Show more {resultKind}
+				</Button>
+			</div>
+		{/if}
+	{:else if !items.length && pending}
 		{#each Array(6) as _, i (i)}
 			<Skeleton layout={[0.1, [1.5]]} />
 		{/each}
-	{:else if !showTriggers && !failed}
+	{:else if !items.length && !failed}
 		<div class="text-xs text-secondary text-center py-2 px-3" role="status">
 			No {resultKind} found{catalog.picks.allowed ? ' in your allowed integrations' : ''}.
 		</div>
 	{/if}
-	{#if (items.length || showTriggers) && !scripts.hasMore && !triggers.hasMore && customUi?.suggestScript !== false}
+	{#if items.length && !hasMore && customUi?.suggestScript !== false}
 		<Button
 			variant="subtle"
 			unifiedSize="md"
