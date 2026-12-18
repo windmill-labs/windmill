@@ -114,7 +114,7 @@
 		loadingToolsets = true
 		toolsetsError = ''
 		try {
-			toolsets = await listMcpToolsets(ws, { perPage: 200 })
+			toolsets = await listMcpToolsets(ws, { perPage: 1000 })
 		} catch (e: any) {
 			toolsetsError = e?.message ?? String(e)
 		} finally {

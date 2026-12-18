@@ -716,7 +716,7 @@ pub async fn extract_and_store_workspace_id(
             .extensions_mut()
             .insert(WorkspaceId(workspace_id.clone()));
     }
-    let raw_uri_path = request.uri().path().trim_start_matches('/');
+    let raw_uri_path = request.uri().path().trim_matches('/');
     if !raw_uri_path.is_empty() {
         let decoded = urlencoding::decode(raw_uri_path)
             .map(|c| c.into_owned())

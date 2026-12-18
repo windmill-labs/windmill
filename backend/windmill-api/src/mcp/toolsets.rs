@@ -95,15 +95,25 @@ fn default_true() -> bool {
     true
 }
 
+const MCP_TOOLSET_SUMMARY_MAX_CHARS: usize = 512;
+
 pub fn validate_toolset_patterns(
     scripts: &[String],
     flows: &[String],
+    summary: Option<&str>,
     instructions: Option<&str>,
 ) -> Result<()> {
     if scripts.is_empty() && flows.is_empty() {
         return Err(Error::BadRequest(
             "Select at least one script or flow pattern for this MCP toolset".to_string(),
         ));
+    }
+    if let Some(text) = summary {
+        if text.trim().chars().count() > MCP_TOOLSET_SUMMARY_MAX_CHARS {
+            return Err(Error::BadRequest(format!(
+                "MCP toolset summary is limited to {MCP_TOOLSET_SUMMARY_MAX_CHARS} characters"
+            )));
+        }
     }
     if let Some(text) = instructions {
         if text.trim().chars().count() > MCP_ROLE_INSTRUCTIONS_MAX_CHARS {
@@ -129,11 +139,12 @@ pub fn validate_toolset_patterns(
 }
 
 async fn workspace_is_fork(db: &DB, workspace_id: &str) -> Result<bool> {
-    let is_fork: Option<bool> =
-        sqlx::query_scalar("SELECT parent_workspace_id IS NOT NULL FROM workspace WHERE id = $1")
-            .bind(workspace_id)
-            .fetch_optional(db)
-            .await?;
+    let is_fork: Option<bool> = sqlx::query_scalar(
+        "SELECT parent_workspace_id IS NOT NULL OR is_fork FROM workspace WHERE id = $1",
+    )
+    .bind(workspace_id)
+    .fetch_optional(db)
+    .await?;
     Ok(is_fork.unwrap_or(false))
 }
 
@@ -316,7 +327,12 @@ async fn create_mcp_toolset(
 
     let summary = clean_opt_string(req.summary);
     let instructions = clean_opt_string(req.instructions);
-    validate_toolset_patterns(&req.scripts, &req.flows, instructions.as_deref())?;
+    validate_toolset_patterns(
+        &req.scripts,
+        &req.flows,
+        summary.as_deref(),
+        instructions.as_deref(),
+    )?;
 
     let enabled = if workspace_is_fork(&db, &w_id).await? {
         false
@@ -382,7 +398,12 @@ async fn update_mcp_toolset(
 
     let summary = clean_opt_string(req.summary);
     let instructions = clean_opt_string(req.instructions);
-    validate_toolset_patterns(&req.scripts, &req.flows, instructions.as_deref())?;
+    validate_toolset_patterns(
+        &req.scripts,
+        &req.flows,
+        summary.as_deref(),
+        instructions.as_deref(),
+    )?;
 
     let enabled = if workspace_is_fork(&db, &w_id).await? {
         false
@@ -544,7 +565,7 @@ async fn preview_mcp_toolset_tools(
     if req.scripts.is_empty() && req.flows.is_empty() {
         return Ok(Json(Vec::new()));
     }
-    validate_toolset_patterns(&req.scripts, &req.flows, None)?;
+    validate_toolset_patterns(&req.scripts, &req.flows, None, None)?;
     // Enforce token scopes on the requested script/flow patterns so a token scoped only to
     // `mcp_toolsets:*` cannot enumerate arbitrary workspace runnables via preview.
     for pattern in &req.scripts {
@@ -564,4 +585,44 @@ async fn preview_mcp_toolset_tools(
         .await
         .map_err(|e| Error::internal_err(e.message.into_owned()))?;
     Ok(Json(tools.tools.into_iter().map(Into::into).collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_toolset_patterns_checks_rules_and_limits() {
+        assert!(validate_toolset_patterns(&[], &[], None, None).is_err());
+        assert!(validate_toolset_patterns(
+            &["*".to_string()],
+            &[],
+            Some("Short summary"),
+            Some("Be helpful"),
+        )
+        .is_ok());
+        assert!(validate_toolset_patterns(
+            &["f/crm/*".to_string(), "u/alice/my_script".to_string()],
+            &["g/ops/deploy_flow".to_string()],
+            None,
+            None,
+        )
+        .is_ok());
+        assert!(validate_toolset_patterns(&["f/crm/check_*".to_string()], &[], None, None).is_err());
+        assert!(validate_toolset_patterns(&["invalid_root".to_string()], &[], None, None).is_err());
+        assert!(validate_toolset_patterns(
+            &["f/crm/*".to_string()],
+            &[],
+            Some(&"a".repeat(MCP_TOOLSET_SUMMARY_MAX_CHARS + 1)),
+            None,
+        )
+        .is_err());
+        assert!(validate_toolset_patterns(
+            &["f/crm/*".to_string()],
+            &[],
+            None,
+            Some(&"a".repeat(MCP_ROLE_INSTRUCTIONS_MAX_CHARS + 1)),
+        )
+        .is_err());
+    }
 }
