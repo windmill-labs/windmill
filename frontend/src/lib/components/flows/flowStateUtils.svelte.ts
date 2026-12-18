@@ -454,7 +454,8 @@ export async function insertNewPreprocessorModule(
 		)
 	}
 
-	if (!isCurrent()) return false
+	// A captured event can fill the same slot while the picker loads the script.
+	if (!isCurrent() || editor.flowStore.val.value.preprocessor_module) return false
 	editor.flowStore.val.value.preprocessor_module = module
 	editor.flowStateStore.val[module.id] = state
 	return true

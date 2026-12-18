@@ -13,6 +13,8 @@
 		type Snippet
 	} from 'svelte'
 	import { integrationDisplayName } from '$lib/components/resourceTypeDisplay'
+	import { overlayStack } from '$lib/components/common/overlayHost.svelte'
+	import { randomUUID } from '$lib/utils/uuid'
 	import { slidePage } from '$lib/components/common/modal/PagedContent.svelte'
 	import type { StepSource } from '../pickers/model'
 	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
@@ -296,17 +298,34 @@
 		open({ name: atRoot ? 'hub' : page.name, tab: 'hub', app })
 	}
 
-	// Only the search field forwards keys. Focused buttons keep their native activation.
+	// A modal handles Escape in capture, before the picker can stop it.
+	// Scheduled Poll already owns a stack entry through its Disposable.
+	const overlays = overlayStack()
+	const inPopover = $derived(kind !== 'trigger')
+	onMount(() => {
+		if (!inPopover) return
+		const id = randomUUID()
+		overlays.val.push(id)
+		return () => {
+			overlays.val = overlays.val.filter((entry) => entry !== id)
+		}
+	})
+
+	function dismissOnEscape(event: KeyboardEvent) {
+		if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return
+		if (stepPreview?.handleKeydown(event) || !inPopover) return
+		event.preventDefault()
+		event.stopPropagation()
+		dispatch('close')
+	}
+
+	// Only the search field forwards navigation keys. Focused buttons keep their native activation.
 	async function onKeyDown(event: KeyboardEvent) {
-		if (event.isComposing || !picker) return
+		if (event.isComposing || !picker || event.key === 'Escape') return
 		if (stepPreview?.handleKeydown(event)) return
 		if (source === 'workspace' && event.key !== 'Tab') {
 			workspacePicker?.handleKeydown(event)
 			if (event.defaultPrevented) return
-		}
-		if (event.key === 'Escape') {
-			dispatch('close')
-			return
 		}
 		if (!funcDesc && previous.length && (event.key === 'ArrowLeft' || event.key === 'Backspace')) {
 			event.preventDefault()
@@ -652,6 +671,7 @@
 	}}
 	onmousemove={(event) => inspect(event.target)}
 	onfocusin={(event) => inspect(event.target)}
+	onkeydown={dismissOnEscape}
 	role="none"
 >
 	<div class="relative flex items-center shrink-0">

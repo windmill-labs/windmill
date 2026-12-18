@@ -94,6 +94,11 @@
 	const approvals = $derived(source === 'quick' && selectedKind === 'approval')
 	const mixed = $derived(home && !!query)
 	const hub = $derived(hasHub && (source === 'hub' || mixed || approvals))
+	let workspaceLoading = $state(true)
+	let hubLoading = $state(true)
+	$effect(() => {
+		loading = ((mixed || approvals) && workspaceLoading) || (hub && hubLoading)
+	})
 	const inline = $derived((source === 'inline' || source === 'quick') && !composeOnlyFlows)
 	const integrationKinds = $derived.by(() => {
 		const kinds: HubScriptKind[] = []
@@ -287,6 +292,7 @@
 		{includeTriggers}
 		{showFlows}
 		{workspaceAgents}
+		bind:loading={workspaceLoading}
 		filter={funcDesc}
 		kind={approvals ? 'approval' : 'all'}
 		showAll={showWorkspace}
@@ -397,7 +403,7 @@
 			kind={selectedKind}
 			{selected}
 			on:pickScript
-			bind:loading
+			bind:loading={hubLoading}
 			{mixed}
 			{refreshCount}
 		/>

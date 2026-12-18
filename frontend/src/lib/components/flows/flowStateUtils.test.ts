@@ -10,7 +10,8 @@ import {
 	createNewModule,
 	createScriptFromInlineScript,
 	fork,
-	insertNewFailureModule
+	insertNewFailureModule,
+	insertNewPreprocessorModule
 } from './flowStateUtils.svelte'
 
 afterEach(() => vi.restoreAllMocks())
@@ -40,6 +41,18 @@ function pendingHubHandler(getStoragePath?: () => string | undefined) {
 	})
 	return { editor, pending }
 }
+
+it('keeps a preprocessor added while a workspace script was loading', async () => {
+	const editor = createEditor()
+	const pending = insertNewPreprocessorModule(editor, undefined, {
+		path: 'f/events/parse',
+		summary: 'Parse event',
+		hash: undefined
+	})
+	await insertNewPreprocessorModule(editor)
+	expect(await pending).toBe(false)
+	expect(editor.flowStore.val.value.preprocessor_module?.value.type).toBe('identity')
+})
 
 it('keeps the error handler added while a Hub handler was loading', async () => {
 	const { editor, pending } = pendingHubHandler()

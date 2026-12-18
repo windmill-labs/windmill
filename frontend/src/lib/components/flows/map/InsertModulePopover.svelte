@@ -41,7 +41,9 @@
 			on:close={() => close()}
 			on:insert
 			on:new
+			on:new={close}
 			on:pickFlow
+			on:pickFlow={close}
 			on:pickScript
 			on:pickScript={close}
 			{kind}
