@@ -90,7 +90,7 @@
 		workspace_id?: string | null
 		sdk_scopes?: string[] | null
 		viewer_email?: string | null
-		moved_to?: string | null
+		moved?: boolean
 		trust_prompt?: {
 			version: number
 			deployed_by: string
@@ -301,9 +301,6 @@
 		| 'leftUnrun'
 		| 'moved'
 	let status = $state<FrameStatus>('loading')
-	/** The same page on the domain the app moved to: query and hash included, so `wm_coep` and
-	 *  the app's own state come along. */
-	let movedUrl = $state('')
 	/** Whether the visitor holds an account session, probed whenever the app denies
 	 * them. An account this app still refuses is not something signing in again can
 	 * fix — an identity with an account is never given a guest session — so the card
@@ -476,12 +473,8 @@
 		status = 'loading'
 		try {
 			const resp = await fetchEmbedToken({ isolate: isolated })
-			if (resp.moved_to) {
-				const { protocol, port, pathname, search, hash } = window.location
-				movedUrl = `${protocol}//${resp.moved_to}${port ? ':' + port : ''}${pathname}${search}${hash}`
-				// An embed keeps working; a visit gets a page to follow, never a redirect.
-				if (framed) window.location.replace(movedUrl)
-				else status = 'moved'
+			if (resp.moved) {
+				status = 'moved'
 				return
 			}
 			embedToken = resp.token ?? null
@@ -893,7 +886,8 @@
 		{#if status === 'moved'}
 			<div class="px-4 mt-20 max-w-xl mx-auto">
 				<Alert type="info" title="This app has moved">
-					It is now at <a href={movedUrl} rel="nofollow noopener">{movedUrl}</a>
+					This link no longer works. Ask the person who shared it with you for the new one. If you
+					own this app, open it in Windmill to copy its new link.
 				</Alert>
 			</div>
 		{:else if status === 'notExists' && !offerSignIn}
