@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.913.1](https://github.com/windmill-labs/windmill/compare/v1.913.0...v1.913.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* let health checks and the debug public keys through the instance IP allowlist ([#13306](https://github.com/windmill-labs/windmill/issues/13306)) ([64119d2](https://github.com/windmill-labs/windmill/commit/64119d23a5a185e3e6fd28fcc5959dea973cff54))
+
 ## [1.913.0](https://github.com/windmill-labs/windmill/compare/v1.912.0...v1.913.0) (2026-12-17)
 
 
