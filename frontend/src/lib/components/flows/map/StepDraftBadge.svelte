@@ -1,8 +1,10 @@
 <script lang="ts">
-	import { Button } from '$lib/components/common'
+	import { Badge, Button } from '$lib/components/common'
+	import { userColorClass, userInitials } from '$lib/components/userInitials'
+	import { userStore } from '$lib/stores'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
-	import { ExternalLink, Pencil, Trash2 } from 'lucide-svelte'
+	import { ExternalLink, Trash2 } from 'lucide-svelte'
 	import { sendUserToast } from '$lib/toast'
 	import type { Item } from '$lib/utils'
 	import { getLinkedDraftsContext, type LinkedDraftKind } from '../linkedDrafts.svelte'
@@ -61,18 +63,22 @@
 	{#snippet buttonReplacement()}
 		<Button
 			nonCaptureEvent
-			variant="default"
+			variant="subtle"
 			unifiedSize="2xs"
-			wrapperClasses={tab ? 'bg-surface rounded-md rounded-b-none' : 'bg-surface rounded-md'}
-			btnClasses={tab
-				? 'px-1.5 rounded-b-none text-indigo-600 dark:text-indigo-400'
-				: 'px-1.5 text-indigo-600 dark:text-indigo-400'}
+			btnClasses="p-0 h-auto hover:bg-transparent"
 			title="Test runs use your draft of {path}"
 		>
-			<span class="flex flex-row items-center gap-1 text-2xs">
-				<Pencil size={11} />
+			<!-- The same pill as the home listing's draft badge, with the caller's own circle. -->
+			<Badge small color="indigo" class={tab ? 'gap-0.5 rounded-b-none' : 'gap-0.5'}>
+				<span
+					class="inline-flex h-3 w-3 items-center justify-center rounded-full text-[8px] font-semibold text-white ring-1 ring-indigo-100 dark:ring-indigo-700/40 {userColorClass(
+						$userStore?.username
+					)}"
+				>
+					{userInitials($userStore?.username)}
+				</span>
 				Draft
-			</span>
+			</Badge>
 		</Button>
 	{/snippet}
 </DropdownV2>
