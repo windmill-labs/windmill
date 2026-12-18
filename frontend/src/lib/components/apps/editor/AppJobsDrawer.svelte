@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Badge, Drawer, DrawerContent, Tab, Tabs } from '$lib/components/common'
+	import { Badge, Drawer, DrawerContent, ListRow, Tab, Tabs } from '$lib/components/common'
 	import Button from '$lib/components/common/button/Button.svelte'
 	import DisplayResult from '$lib/components/DisplayResult.svelte'
 	import FlowProgressBar from '$lib/components/flows/FlowProgressBar.svelte'
@@ -9,7 +9,7 @@
 
 	import { BellOff, Loader2, RefreshCw } from 'lucide-svelte'
 	import { Pane, Splitpanes } from 'svelte-splitpanes'
-	import { classNames, truncateRev, isFlowPreview } from '../../../utils'
+	import { truncateRev, isFlowPreview } from '../../../utils'
 
 	import PanelSection from './settingsPanel/common/PanelSection.svelte'
 
@@ -67,10 +67,29 @@
 
 <JobLoader noCode={true} bind:this={jobLoader} bind:isLoading={testIsLoading} bind:job />
 
+{#snippet cardTitle(title: string)}
+	<span class="text-emphasis text-xs font-semibold">{title}</span>
+{/snippet}
+
+{#snippet resultCard(title: string, result: any, pending: boolean, jobId: string | undefined)}
+	<div class="flex flex-col gap-1">
+		{@render cardTitle(title)}
+		<div class="rounded-md border bg-surface-tertiary p-2 max-h-80 overflow-auto text-xs">
+			{#if pending}
+				<Loader2 size={14} class="animate-spin" />
+			{:else if result !== undefined}
+				<DisplayResult workspaceId={$operatingWorkspace} {jobId} {result} growVertical />
+			{:else}
+				<span class="text-secondary">No result (result is undefined)</span>
+			{/if}
+		</div>
+	</div>
+{/snippet}
+
 <Drawer bind:open size="900px">
 	<DrawerContent
 		noPadding
-		title="Debug Runs"
+		title="Debug runs"
 		on:close={() => {
 			open = false
 		}}
@@ -79,42 +98,39 @@
 	>
 		<Splitpanes class="!overflow-visible">
 			<Pane size={25}>
-				<PanelSection title="Past Runs">
-					<div class="flex flex-col gap-2 w-full">
-						{#if jobs.length > 0}
-							<div class="flex gap-2 flex-col-reverse">
-								{#each jobs ?? [] as id}
-									{@const selectedJob = jobsById[id]}
-									{#if selectedJob}
-										<!-- svelte-ignore a11y_click_events_have_key_events -->
-										<!-- svelte-ignore a11y_no_static_element_interactions -->
-										<div
-											class={classNames(
-												'border flex gap-1 truncate justify-between flex-row w-full items-center p-2 rounded-md cursor-pointer hover:bg-surface-secondary hover:text-blue-400',
-												selectedJob.error ? 'border border-red-500 text-primary' : '',
-												selectedJob.error && errorByComponent[selectedJob.component]?.id == id
-													? selectedJobId == id
-														? 'bg-red-600 !border-blue-600'
-														: 'bg-red-400'
-													: selectedJobId == id
-														? 'text-blue-600'
-														: ''
-											)}
-											onclick={() => {
-												selectedJobId = id
-												rightColumnSelect = 'detail'
-											}}
-										>
-											<span class="text-xs truncate">{truncateRev(selectedJob.job, 20)}</span>
-											<Badge color="indigo">{selectedJob.component}</Badge>
-										</div>
-									{/if}
-								{/each}
-							</div>
-						{:else}
-							<div class="text-sm text-primary">No items</div>
-						{/if}
-					</div>
+				<PanelSection title="Past runs">
+					{#if jobs.length > 0}
+						<div class="flex gap-1 flex-col-reverse w-full">
+							{#each jobs ?? [] as id (id)}
+								{@const run = jobsById[id]}
+								{#if run}
+									<ListRow
+										class={selectedJobId == id ? '!bg-surface-accent-selected' : ''}
+										onClick={() => {
+											selectedJobId = id
+											rightColumnSelect = 'detail'
+										}}
+									>
+										{#snippet title()}
+											<span class="truncate grow min-w-0 text-left" title={run.job}>
+												{truncateRev(run.job, 12)}
+											</span>
+											{#if run.error}
+												<Badge color="red">Failed</Badge>
+											{/if}
+										{/snippet}
+										{#snippet subtitle()}
+											{run.error && errorByComponent[run.component]?.id == id
+												? `${run.component} · current error`
+												: run.component}
+										{/snippet}
+									</ListRow>
+								{/if}
+							{/each}
+						</div>
+					{:else}
+						<div class="text-xs text-secondary">No runs yet</div>
+					{/if}
 				</PanelSection>
 			</Pane>
 			<Pane size={75}>
@@ -130,155 +146,109 @@
 							<AppTimeline {jobs} {jobsById} />
 						</div>
 					{:else if rightColumnSelect == 'detail'}
-						<div class="grow flex flex-col w-full overflow-auto">
+						<div class="grow w-full overflow-auto">
 							{#if selectedJobId}
 								{#if selectedJobId?.includes('Frontend')}
 									{@const jobResult = jobsById[selectedJobId]}
-									{#if jobResult?.error !== undefined}
-										<Splitpanes horizontal class="grow border w-full">
-											<Pane size={10} minSize={10}>
-												<LogViewer
-													content={`Logs are available in the browser console directly`}
-													isLoading={false}
-													tag={undefined}
-												/>
-											</Pane>
-											<Pane size={90} minSize={10} class="text-sm text-secondary">
-												<div class="relative h-full px-2">
-													<DisplayResult
-														result={{
-															error: { name: 'Frontend execution error', message: jobResult.error }
-														}}
-													/>
-												</div>
-											</Pane>
-										</Splitpanes>
-									{:else if jobResult !== undefined}
-										<Splitpanes horizontal class="grow border w-full">
-											<Pane size={10} minSize={10}>
-												<LogViewer
-													content={`Logs are available in the browser console directly`}
-													isLoading={false}
-													tag={undefined}
-												/>
-											</Pane>
-											<Pane size={90} minSize={10} class="text-sm text-secondary">
-												<div class="relative h-full px-2">
-													<DisplayResult
-														workspaceId={$operatingWorkspace}
-														jobId={selectedJobId}
-														result={jobResult.result}
-													/>
-												</div>
-											</Pane>
-										</Splitpanes>
-									{:else}
-										<Loader2 class="animate-spin" />
-									{/if}
+									<div class="flex flex-col gap-6 p-4">
+										{#if jobResult?.error !== undefined}
+											{@render resultCard(
+												'Result',
+												{ error: { name: 'Frontend execution error', message: jobResult.error } },
+												false,
+												undefined
+											)}
+										{:else}
+											{@render resultCard(
+												'Result',
+												jobResult?.result,
+												jobResult === undefined,
+												selectedJobId
+											)}
+										{/if}
+										<div class="flex flex-col gap-1">
+											{@render cardTitle('Logs')}
+											<span class="text-xs text-secondary">
+												Frontend scripts run in the browser, so their logs are in the browser
+												console.
+											</span>
+										</div>
+									</div>
 								{:else}
-									<div class="flex flex-col h-full w-full mb-4">
+									<div class="flex flex-col gap-6 p-4">
 										{#if job?.['running']}
-											<div class="flex flex-row-reverse w-full">
+											<div class="flex justify-end">
 												<Button
-													variant="accent"
+													variant="default"
 													destructive
-													on:click={() => jobLoader?.cancelJob()}
+													unifiedSize="md"
+													startIcon={{ icon: Loader2, classes: 'animate-spin' }}
+													onClick={() => jobLoader?.cancelJob()}
 												>
-													<Loader2 size={14} class="animate-spin mr-2" />
-
 													Cancel
 												</Button>
 											</div>
 										{/if}
 										{#if job?.args}
-											<div class="p-2">
-												<JobArgs
-													id={job?.id}
-													workspace={job?.workspace_id ?? $operatingWorkspace ?? 'no_w'}
-													args={job?.args}
-												/>
-											</div>
+											<JobArgs
+												id={job?.id}
+												workspace={job?.workspace_id ?? $operatingWorkspace ?? 'no_w'}
+												args={job?.args}
+											/>
 										{/if}
 										{#if job?.raw_code}
-											<div class="pb-2 pl-2 pr-2 w-full overflow-auto h-full max-h-[80px]">
-												<HighlightCode language={job?.language} code={job?.raw_code} />
+											<div class="flex flex-col gap-1">
+												{@render cardTitle('Code')}
+												<div
+													class="rounded-md border bg-surface-tertiary p-2 max-h-40 overflow-auto"
+												>
+													<HighlightCode language={job?.language} code={job?.raw_code} />
+												</div>
 											</div>
 										{/if}
 
 										{#if job?.job_kind !== 'flow' && !isFlowPreview(job?.job_kind)}
 											{@const jobResult = jobsById[selectedJobId]}
-											<Splitpanes horizontal class="grow border w-full">
-												<Pane size={50} minSize={10}>
+											{@const pending = job == undefined || !('result' in job)}
+											{@render resultCard('Result', job?.['result'], pending, selectedJobId)}
+											{#if jobResult?.transformer}
+												{@render resultCard(
+													'Transformer result',
+													jobResult.transformer,
+													pending,
+													selectedJobId
+												)}
+											{/if}
+											<div class="flex flex-col gap-1">
+												{@render cardTitle('Logs')}
+												<div class="rounded-md border bg-surface-tertiary overflow-hidden h-80">
 													<LogViewer
+														noMaxH
 														duration={job?.['duration_ms']}
 														jobId={job?.id}
 														content={job?.logs}
 														isLoading={testIsLoading && job?.['running'] == false}
 														tag={job?.tag}
 													/>
-												</Pane>
-												<Pane size={50} minSize={10} class="text-sm text-secondary">
-													{#if job != undefined && 'result' in job && job?.result != undefined}<div
-															class="relative h-full px-2"
-															><DisplayResult
-																workspaceId={$operatingWorkspace}
-																jobId={selectedJobId}
-																result={job?.result}
-															/></div
-														>
-													{:else if testIsLoading}
-														<div class="p-2"><Loader2 class="animate-spin" /> </div>
-													{:else if job != undefined && 'result' in job && job?.['result'] == undefined}
-														<div class="p-2 text-primary">Result is undefined</div>
-													{:else}
-														<div class="p-2 text-primary">
-															<Loader2 size={14} class="animate-spin mr-2" />
-														</div>
-													{/if}
-												</Pane>
-												{#if jobResult?.transformer}
-													<Pane size={50} minSize={10} class="text-sm text-secondary p-2">
-														<div class="font-bold">Transformer results</div>
-														{#if job != undefined && 'result' in job && job?.result != undefined}
-															<div class="relative h-full px-2">
-																<DisplayResult
-																	workspaceId={$operatingWorkspace}
-																	jobId={selectedJobId}
-																	result={jobResult?.transformer}
-																/>
-															</div>
-														{:else if testIsLoading}
-															<div class="p-2"><Loader2 class="animate-spin" /> </div>
-														{:else if job != undefined && 'result' in job && job?.['result'] == undefined}
-															<div class="p-2 text-primary">Result is undefined</div>
-														{:else}
-															<div class="p-2 text-primary">
-																<Loader2 size={14} class="animate-spin mr-2" />
-															</div>
-														{/if}
-													</Pane>
-												{/if}
-											</Splitpanes>
-										{:else}
-											<div class="mt-10"></div>
-											<FlowProgressBar {job} class="py-4" />
-											<div class="w-full mt-10 mb-20">
-												{#if job?.id}
-													<FlowStatusViewer
-														jobId={job?.id}
-														onJobsLoaded={({ job: newJob }) => {
-															job = newJob
-														}}
-													/>
-												{:else}
-													<Loader2 class="animate-spin" />
-												{/if}
+												</div>
 											</div>
+										{:else}
+											<FlowProgressBar {job} />
+											{#if job?.id}
+												<FlowStatusViewer
+													jobId={job?.id}
+													onJobsLoaded={({ job: newJob }) => {
+														job = newJob
+													}}
+												/>
+											{:else}
+												<Loader2 size={14} class="animate-spin" />
+											{/if}
 										{/if}
 									</div>
 								{/if}
 							{:else}
-								<div class="text-sm p-2 text-primary">Select a job to see its details</div>
+								<div class="text-xs p-4 text-secondary">Select a run to see its details</div>
 							{/if}
 						</div>
 					{/if}
@@ -288,27 +258,33 @@
 		{#snippet actions()}
 			{#if refreshComponents}
 				<Button
-					size="md"
+					unifiedSize="md"
 					variant="default"
-					on:click={() => {
+					startIcon={{ icon: RefreshCw }}
+					onClick={() => {
 						refreshComponents?.()
 					}}
-					title="Refresh App"
 				>
-					Refresh app&nbsp;<RefreshCw size={16} />
+					Refresh app
 				</Button>
 			{/if}
 			<Button
-				size="md"
+				unifiedSize="md"
 				variant="default"
-				on:click={() => {
+				onClick={() => {
 					dispatch('clear')
 				}}
-				>Clear jobs
+			>
+				Clear runs
 			</Button>
 			{#if hasErrors}
-				<Button size="md" variant="default" on:click={() => dispatch('clearErrors')}>
-					Clear Errors &nbsp;<BellOff size={14} />
+				<Button
+					unifiedSize="md"
+					variant="default"
+					startIcon={{ icon: BellOff }}
+					onClick={() => dispatch('clearErrors')}
+				>
+					Clear errors
 				</Button>
 			{/if}
 		{/snippet}

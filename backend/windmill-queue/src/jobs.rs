@@ -988,8 +988,8 @@ async fn restart_perpetual_run(
     // tag is the script's own and names no worker group to gain access to.
     if dedicated_worker != Some(true) {
         if let Some(tag) = tag.filter(|tag| !tag.is_empty()) {
-            let is_super_admin = windmill_common::auth::is_super_admin_email(db, &email).await?;
-            if let Err(e) = check_tag_available_for_push(
+            let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(&email);
+            let checked = check_tag_available_for_push(
                 db,
                 w_id,
                 tag,
@@ -997,8 +997,8 @@ async fn restart_perpetual_run(
                 is_super_admin,
                 None,
             )
-            .await
-            {
+            .await;
+            if let Err(e) = checked {
                 tracing::warn!(
                     "Perpetual run {} stays on its version: the deployed version of \
                      {script_path} has tag {tag}: {e}",
@@ -2618,13 +2618,17 @@ pub async fn resolve_retry_chain_if_succeeded(
 
 /// Evaluate a `retry_if` JS expression. `result`/`previous_result` are the
 /// failure output and `flow_input` the job args. Defaults to retrying on eval
-/// error (an unevaluable gate shouldn't silently swallow retries).
+/// error (an unevaluable gate shouldn't silently swallow retries). An expression
+/// stopped at its time limit does not retry: evaluating it again for each attempt
+/// would only hit the same limit. That outcome is returned as a line for the job's
+/// logs, so it is not silent.
 #[cfg(feature = "quickjs")]
 async fn eval_retry_if(
+    workspace: &str,
     expr: &str,
     result: Option<&serde_json::value::RawValue>,
     args: &HashMap<String, Box<serde_json::value::RawValue>>,
-) -> bool {
+) -> Result<bool, String> {
     let result_val = result
         .and_then(|r| serde_json::from_str::<serde_json::Value>(r.get()).ok())
         .unwrap_or(serde_json::Value::Null);
@@ -2635,11 +2639,14 @@ async fn eval_retry_if(
         "flow_input".to_string(),
         serde_json::to_value(args).unwrap_or(serde_json::Value::Null),
     );
-    match windmill_jseval::eval_simple_js(format!("Boolean({expr})"), globals).await {
-        Ok(v) => v.get() == "true",
+    match windmill_jseval::eval_simple_js(workspace, format!("Boolean({expr})"), globals).await {
+        Ok(v) => Ok(v.get() == "true"),
+        Err(e) if windmill_jseval::is_time_limit(&e) => Err(format!(
+            "\nNot retried: the retry_if expression was stopped. {e}\n"
+        )),
         Err(e) => {
             tracing::warn!("Failed to evaluate retry_if expression, retrying anyway: {e:#}");
-            true
+            Ok(true)
         }
     }
 }
@@ -2649,12 +2656,13 @@ async fn eval_retry_if(
 /// so this is not reached in practice; we fail closed and do not retry.
 #[cfg(not(feature = "quickjs"))]
 async fn eval_retry_if(
+    _workspace: &str,
     _expr: &str,
     _result: Option<&serde_json::value::RawValue>,
     _args: &HashMap<String, Box<serde_json::value::RawValue>>,
-) -> bool {
+) -> Result<bool, String> {
     tracing::warn!("retry_if is unsupported without the quickjs feature; not retrying");
-    false
+    Ok(false)
 }
 
 /// The first attempt of `job`'s native retry chain, which every later attempt is pushed
@@ -2769,8 +2777,13 @@ pub async fn maybe_enqueue_native_script_retry(
     // expression and fails closed (no retry).
     if let Some(retry_if) = policy.retry_if.as_ref() {
         let result = result_fn();
-        if !eval_retry_if(&retry_if.expr, result.as_deref(), &args.0).await {
-            return Ok(false);
+        match eval_retry_if(&job.workspace_id, &retry_if.expr, result.as_deref(), &args.0).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(line) => {
+                append_logs(&job.id, &job.workspace_id, line, &db.clone().into()).await;
+                return Ok(false);
+            }
         }
     }
 
@@ -3693,26 +3706,82 @@ async fn error_handler_identity(
     Ok((email.to_string(), ERROR_HANDLER_USER_GROUP.to_string()))
 }
 
-/// The `extra_args` a schedule's author wrote for one of its handlers, which runs as `run_as` when
-/// deployed on behalf of someone: see [`crate::schedule::args_readable_by`].
-pub async fn schedule_handler_args(
+/// Adds the `extra_args` configured for `handler` to `extra`, the args the server sets for it.
+/// Those and `server_keys` (args the server passes in the job's own args) keep the server's value.
+/// With `author_run_as` = `(author, run_as)`, args a schedule's author wrote for a handler running
+/// as another identity go through [`crate::schedule::args_chosen_by`]: the built-in handler
+/// identities can read what members cannot. A preset Slack handler keeps the workspace bot token in
+/// `slack`, which is what its identity reads. Returns a line for the handler job's log.
+pub async fn add_handler_extra_args(
     db: &Pool<Postgres>,
     w_id: &str,
-    schedule_permissioned_as: &str,
-    run_as: Option<&windmill_common::jobs::OnBehalfOf>,
-    args: HashMap<String, Box<RawValue>>,
-) -> windmill_common::error::Result<HashMap<String, Box<RawValue>>> {
-    match run_as {
-        Some(o) if o.permissioned_as != schedule_permissioned_as => {
-            crate::schedule::args_readable_by(
-                &mut *db.acquire().await?,
-                w_id,
-                schedule_permissioned_as,
-                args,
-            )
-            .await
-        }
-        _ => Ok(args),
+    handler: &RunnableRef,
+    extra: &mut HashMap<String, Box<RawValue>>,
+    server_keys: &[&str],
+    extra_args: Option<Json<Box<RawValue>>>,
+    author_run_as: Option<(&str, &str)>,
+) -> error::Result<Option<String>> {
+    let Some(extra_args) = extra_args else {
+        return Ok(None);
+    };
+    let Ok(mut args) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(extra_args.get())
+    else {
+        return Err(error::Error::ExecutionErr(
+            "args of scripts needs to be dict".to_string(),
+        ));
+    };
+    let mut set_by_server = args
+        .keys()
+        .filter(|k| extra.contains_key(*k) || server_keys.contains(&k.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    set_by_server.sort();
+    for k in &set_by_server {
+        args.remove(k);
+    }
+    let mut log = (!set_by_server.is_empty()).then(|| {
+        format!(
+            "Windmill sets {} for this handler, so the configured value was not passed.\n",
+            set_by_server.iter().map(|k| format!("`{k}`")).join(", ")
+        )
+    });
+    if let Some((author, run_as)) = author_run_as.filter(|(a, r)| a != r) {
+        let bot_token = format!(
+            "$res:{}",
+            windmill_common::oauth2::WORKSPACE_SLACK_BOT_TOKEN_PATH
+        );
+        let keeps_bot_token = handler
+            .preset_handler()
+            .is_some_and(|p| p.ends_with("-slack"))
+            && args.get("slack").is_some_and(|v| {
+                serde_json::from_str::<String>(v.get()).is_ok_and(|s| s == bot_token)
+            });
+        let slack_bot = keeps_bot_token
+            .then(|| args.remove_entry("slack"))
+            .flatten();
+        let chosen;
+        (args, chosen) = crate::schedule::args_chosen_by(
+            &mut *db.acquire().await?,
+            w_id,
+            author,
+            run_as,
+            &format!("Handler {}", handler.prefixed()),
+            args,
+        )
+        .await?;
+        args.extend(slack_bot);
+        log = match (log, chosen) {
+            (Some(a), Some(b)) => Some(a + b.as_str()),
+            (a, b) => a.or(b),
+        };
+    }
+    extra.extend(args);
+    Ok(log)
+}
+
+async fn append_handler_log(db: &Pool<Postgres>, job_id: &Uuid, w_id: &str, log: Option<String>) {
+    if let Some(log) = log {
+        append_logs(job_id, w_id, log, &db.into()).await;
     }
 }
 
@@ -3757,23 +3826,6 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
         extra.insert("failed_times".to_string(), to_raw_value(&failed_times));
     }
 
-    if let Some(args_v) = extra_args {
-        if let Ok(mut args_m) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(args_v.get())
-        {
-            if let Some(author) = schedule_permissioned_as {
-                args_m =
-                    schedule_handler_args(db, w_id, author, on_behalf_of.as_ref(), args_m).await?;
-            }
-            extra.extend(args_m);
-        } else {
-            return Err(error::Error::ExecutionErr(
-                "args of scripts needs to be dict".to_string(),
-            ));
-        }
-    }
-
-    let result = sanitize_result(result);
-
     let (email, permissioned_as) = if let Some(on_behalf_of) = on_behalf_of {
         (on_behalf_of.email, on_behalf_of.permissioned_as)
     } else {
@@ -3787,13 +3839,35 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
         .await?
     };
 
+    let log = add_handler_extra_args(
+        db,
+        w_id,
+        on_failure,
+        &mut extra,
+        &["error"],
+        extra_args,
+        schedule_permissioned_as.map(|a| (a, permissioned_as.as_str())),
+    )
+    .await?;
+
+    let result = sanitize_result(result);
+    let args = PushArgs { extra: Some(extra), args: &result };
+    check_tag_reserved_for_push(
+        db,
+        handler_w_id,
+        routed_tag(&payload, tag.as_deref(), None),
+        &args,
+        windmill_common::auth::run_identity_lifts_tag_restrictions(&email),
+    )
+    .await?;
+
     let tx = PushIsolationLevel::IsolatedRoot(db.clone());
     let (uuid, tx) = push(
         &db,
         tx,
         handler_w_id,
         payload,
-        PushArgs { extra: Some(extra), args: &result },
+        args,
         if is_global_error_handler {
             GLOBAL_ERROR_HANDLER_USERNAME
         } else if schedule_permissioned_as.is_some() {
@@ -3828,6 +3902,7 @@ pub async fn push_error_handler<'a, 'c, T: Serialize + Send + Sync>(
     )
     .await?;
     tx.commit().await?;
+    append_handler_log(db, &uuid, handler_w_id, log).await;
     return Ok(uuid);
 }
 
@@ -3887,6 +3962,14 @@ pub(crate) async fn push_variable_expiration_handler<'c>(
 
     let empty: HashMap<String, Box<RawValue>> = HashMap::new();
     let args = PushArgs { extra: Some(extra), args: &empty };
+    check_tag_reserved_for_push(
+        db,
+        w_id,
+        routed_tag(&payload, tag.as_deref(), None),
+        &args,
+        windmill_common::auth::run_identity_lifts_tag_restrictions(email),
+    )
+    .await?;
     push(
         db,
         PushIsolationLevel::Transaction(tx),
@@ -3953,15 +4036,8 @@ pub async fn push_success_handler<'a, 'c, T: Serialize + Send + Sync>(
     extra.insert("started_at".to_string(), to_raw_value(&started_at));
     extra.insert("email".to_string(), to_raw_value(&email));
 
-    if let Some(args_v) = extra_args {
-        if let Ok(args_m) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(args_v.get()) {
-            extra.extend(args_m);
-        } else {
-            return Err(error::Error::ExecutionErr(
-                "args of scripts needs to be dict".to_string(),
-            ));
-        }
-    }
+    let log =
+        add_handler_extra_args(db, w_id, on_success, &mut extra, &[], extra_args, None).await?;
 
     let result = sanitize_result(result);
 
@@ -3977,13 +4053,23 @@ pub async fn push_success_handler<'a, 'c, T: Serialize + Send + Sync>(
         )
     };
 
+    let args = PushArgs { extra: Some(extra), args: &result };
+    check_tag_reserved_for_push(
+        db,
+        w_id,
+        routed_tag(&payload, tag.as_deref(), None),
+        &args,
+        windmill_common::auth::run_identity_lifts_tag_restrictions(email),
+    )
+    .await?;
+
     let tx = PushIsolationLevel::IsolatedRoot(db.clone());
     let (uuid, tx) = push(
         &db,
         tx,
         w_id,
         payload,
-        PushArgs { extra: Some(extra), args: &result },
+        args,
         SUCCESS_HANDLER_USERNAME,
         email,
         permissioned_as,
@@ -4012,6 +4098,7 @@ pub async fn push_success_handler<'a, 'c, T: Serialize + Send + Sync>(
     )
     .await?;
     tx.commit().await?;
+    append_handler_log(db, &uuid, w_id, log).await;
     return Ok(uuid);
 }
 
@@ -4019,8 +4106,9 @@ pub async fn push_success_handler<'a, 'c, T: Serialize + Send + Sync>(
 /// runs as its own identity.
 fn sanitize_result<T: Serialize + Send + Sync>(result: Json<&T>) -> HashMap<String, Box<RawValue>> {
     let as_str = serde_json::to_string(result.0).unwrap_or_else(|_| "{}".to_string());
-    let args = serde_json::from_str::<HashMap<String, Box<RawValue>>>(&as_str)
+    let mut args = serde_json::from_str::<HashMap<String, Box<RawValue>>>(&as_str)
         .unwrap_or_else(|_| [("error".to_string(), RawValue::from_string(as_str).unwrap())].into());
+    windmill_common::jobs::sanitize_untrusted_args(&mut args);
     omit_untrusted_interpolation(args, windmill_common::variables::UNRESOLVED_RESOURCE)
 }
 
@@ -4072,12 +4160,6 @@ pub struct MiniPulledJob {
     /// `job_perms.viewer_data_access`: `None` where the job was read without it.
     #[serde(default)]
     pub viewer_data_access: Option<bool>,
-    /// An inline run (`run_inline`) started by a job token carrying
-    /// [`CONFINED_SCOPE`](windmill_common::scopes::CONFINED_SCOPE): it has no `job_perms` row
-    /// of its own to read that from. Other jobs leave it false and are read by id.
-    #[sqlx(default)]
-    #[serde(default)]
-    pub confined: bool,
     pub runnable_settings_handle: Option<i64>,
     /// The job's effective token scopes (`job_perms.job_token_scopes`), minted into its token.
     /// No `sqlx(default)`: a query that forgets the column must fail rather than mint an
@@ -4155,7 +4237,6 @@ impl MiniPulledJob {
             visible_to_owner: false,
             permissioned_as_end_user_email: None,
             viewer_data_access: None,
-            confined: false,
             runnable_settings_handle: None,
             concurrent_limit: None,
             concurrency_time_window_s: None,
@@ -4415,9 +4496,6 @@ pub struct PulledJob {
     pub permissioned_as_is_operator: Option<bool>,
     pub permissioned_as_groups: Option<Vec<String>>,
     pub permissioned_as_folders: Option<Vec<serde_json::Value>>,
-    /// `job_perms.extra_scopes`. No `sqlx(default)`, like `job_token_scopes`: a pull query that
-    /// forgets it must fail rather than mint a token without it.
-    pub permissioned_as_extra_scopes: Option<Vec<String>>,
 }
 
 // NOTE:
@@ -4478,7 +4556,6 @@ impl PulledJob {
                 job_token_scopes: self.job.job_token_scopes.clone(),
                 viewer_data_access: self.job.viewer_data_access.unwrap_or(false),
                 mcp_client: self.job.mcp_client.clone(),
-                extra_scopes: self.permissioned_as_extra_scopes,
             }),
             _ => None,
         };
@@ -4587,7 +4664,6 @@ pub async fn get_mini_pulled_job<'c>(
         visible_to_owner,
         NULL as permissioned_as_end_user_email,
         NULL::boolean as viewer_data_access,
-        false as \"confined!\",
         job_perms.job_token_scopes,
         job_perms.mcp_client
         FROM v2_job_queue INNER JOIN v2_job ON v2_job.id = v2_job_queue.id LEFT JOIN v2_job_status ON v2_job_status.id = v2_job_queue.id
@@ -6174,6 +6250,60 @@ pub async fn check_tag_available_for_push(
         .await
 }
 
+/// The tag `push` routes `payload` by when handed `tag`: none when a dedicated worker takes the
+/// job, as `push` then replaces the tag with the worker's own. A job with a restricted token
+/// runs on the regular workers instead, so its tag stays.
+///
+/// A `SingleStepFlow` carries no dedicated worker flag: `push` reads it from the script row, so a
+/// caller pushing one decides from that row instead.
+pub fn routed_tag<'a>(
+    payload: &JobPayload,
+    tag: Option<&'a str>,
+    scope_ceiling: Option<&[String]>,
+) -> Option<&'a str> {
+    let own_scopes = match payload {
+        JobPayload::ScriptHash { job_token_scopes, .. }
+        | JobPayload::Flow { job_token_scopes, .. } => job_token_scopes.as_deref(),
+        _ => None,
+    };
+    let on_dedicated_worker = payload.is_dedicated_worker()
+        && windmill_common::scopes::intersect_job_token_scopes(scope_ceiling, own_scopes).is_none();
+    tag.filter(|_| !on_dedicated_worker)
+}
+
+/// Refuses a `tag` stored with a runnable (an app policy, a script, a handler) that a custom tag
+/// restricted to named workspaces keeps from `w_id`, judging the queue it resolves to with
+/// `args`. Tags no such custom tag covers pass, so an instance that restricts none pays nothing.
+/// `is_super_admin` is the caller's [`check_tag_available_for_push`] would take: from the
+/// session when a superadmin acts directly, else
+/// [`windmill_common::auth::run_identity_lifts_tag_restrictions`] of the run identity.
+pub async fn check_tag_reserved_for_push(
+    db: &DB,
+    w_id: &str,
+    tag: Option<&str>,
+    args: &PushArgs<'_>,
+    is_super_admin: bool,
+) -> Result<(), Error> {
+    if !windmill_common::jobs::tags_restricted_per_workspace() {
+        return Ok(());
+    }
+    let Some(tag) = tag.filter(|t| !t.is_empty()) else {
+        return Ok(());
+    };
+    let Some(resolved_tag) = resolve_push_tag(tag, args, w_id, db).await else {
+        return Ok(());
+    };
+    windmill_common::jobs::check_tag_reserved_for_workspace_internal(
+        db,
+        w_id,
+        tag,
+        Some(&resolved_tag),
+        crate::tags::tag_workspace_id(w_id, db),
+        is_super_admin,
+    )
+    .await
+}
+
 /// [`check_tag_available_for_push`] for a `tag` the flow runtime already partly resolved from
 /// `written_tag`, the step's tag as its author wrote it.
 pub async fn check_tag_written_as_available_for_push(
@@ -6222,15 +6352,46 @@ pub async fn get_result_by_id(
     node_id: String,
     json_path: Option<String>,
 ) -> error::Result<Box<RawValue>> {
-    match get_result_by_id_from_running_flow(
-        &db,
-        w_id.as_str(),
-        &flow_id,
-        node_id.as_str(),
-        json_path.clone(),
-    )
-    .await
-    {
+    get_node_result_by_id(&db, &w_id, flow_id, &node_id, json_path)
+        .await
+        .map(|node| node.result)
+}
+
+/// A node's result, with the flow job whose status maps the node (`holder`) and the jobs
+/// that produced it. The node is looked up in `flow_id`'s innermost root first, then in
+/// the roots of its parents, so `holder` can be a run above `flow_id`: a caller that was
+/// only checked against `flow_id` has not been checked against `holder`.
+pub struct NodeResult {
+    pub holder: Uuid,
+    pub jobs: Vec<Uuid>,
+    pub result: Box<RawValue>,
+}
+
+fn job_result_ids(job_result: &JobResult) -> Vec<Uuid> {
+    match job_result {
+        JobResult::SingleJob(id) => vec![*id],
+        JobResult::ListJob(ids) => ids.clone(),
+    }
+}
+
+/// Reads through `db` with no access check of its own: a caller serving the result to a
+/// user MUST first check that user against `holder`, or against every job of `jobs`,
+/// with the token restrictions a job read applies (tags, path scopes).
+pub async fn get_node_result_by_id(
+    db: &Pool<Postgres>,
+    w_id: &str,
+    flow_id: Uuid,
+    node_id: &str,
+    json_path: Option<String>,
+) -> error::Result<NodeResult> {
+    let running = async {
+        let (holder, job_result) = running_flow_node(db, w_id, &flow_id, node_id).await?;
+        let jobs = job_result_ids(&job_result);
+        let result = extract_result_from_job_result(db, w_id, job_result, json_path.clone()).await?;
+        Ok::<_, Error>(NodeResult { holder, jobs, result })
+    }
+    .await;
+    match running {
         Ok(res) => Ok(res),
         Err(e) => {
             let root = sqlx::query!(
@@ -6241,36 +6402,26 @@ pub async fn get_result_by_id(
                 WHERE COALESCE((SELECT flow_innermost_root_job FROM v2_job WHERE id = $1), $1) = id",
                 flow_id
             )
-            .fetch_optional(&db)
+            .fetch_optional(db)
             .await?;
-            match root {
+            // A restarted run reuses the results its source run produced before the restart
+            // step: they are read as the restarted run's own, so its root is the holder.
+            let (holder, from) = match root {
                 Some(root) => {
                     let restarted_from_id = not_found_if_none(
                         root.restarted_from,
                         "Id not found in the result's mapping of the root job and root job had no restarted from information",
                         format!("parent: {}, root: {}, id: {}, error: {e:#}", flow_id, root.id, node_id),
                     )?;
-
-                    get_result_by_id_from_original_flow(
-                        &db,
-                        w_id.as_str(),
-                        &restarted_from_id,
-                        node_id.as_str(),
-                        json_path.clone(),
-                    )
-                    .await
+                    (root.id, restarted_from_id.0)
                 }
-                None => {
-                    get_result_by_id_from_original_flow(
-                        &db,
-                        w_id.as_str(),
-                        &flow_id,
-                        node_id.as_str(),
-                        json_path.clone(),
-                    )
-                    .await
-                }
-            }
+                None => (flow_id, flow_id),
+            };
+            let job_result =
+                get_result_by_id_from_original_flow_inner(db, w_id, &from, node_id).await?;
+            let jobs = job_result_ids(&job_result);
+            let result = extract_result_from_job_result(db, w_id, job_result, json_path).await?;
+            Ok(NodeResult { holder, jobs, result })
         }
     }
 }
@@ -6359,28 +6510,26 @@ pub async fn get_result_and_success_by_id_from_flow(
     Ok((result, success))
 }
 
-#[async_recursion]
-pub async fn get_result_by_id_from_running_flow(
-    db: &Pool<Postgres>,
-    w_id: &str,
-    flow_id: &Uuid,
-    node_id: &str,
-    json_path: Option<String>,
-) -> error::Result<Box<RawValue>> {
-    let result_id = get_result_by_id_from_running_flow_inner(db, w_id, flow_id, node_id).await?;
-
-    extract_result_from_job_result(db, w_id, result_id, json_path).await
-}
-
-#[async_recursion]
 pub async fn get_result_by_id_from_running_flow_inner(
     db: &Pool<Postgres>,
     w_id: &str,
     flow_id: &Uuid,
     node_id: &str,
 ) -> error::Result<JobResult> {
+    running_flow_node(db, w_id, flow_id, node_id)
+        .await
+        .map(|(_, job_result)| job_result)
+}
+
+#[async_recursion]
+async fn running_flow_node(
+    db: &Pool<Postgres>,
+    w_id: &str,
+    flow_id: &Uuid,
+    node_id: &str,
+) -> error::Result<(Uuid, JobResult)> {
     let flow_job_result = sqlx::query!(
-        "SELECT flow_leaf_jobs->$1::text AS \"leaf_jobs: Json<Box<RawValue>>\", v2_job.parent_job
+        "SELECT v2_job_status.id AS \"holder!\", flow_leaf_jobs->$1::text AS \"leaf_jobs: Json<Box<RawValue>>\", v2_job.parent_job
         FROM v2_job_status
         LEFT JOIN v2_job ON v2_job.id = v2_job_status.id AND v2_job.workspace_id = $3
         WHERE COALESCE((SELECT flow_innermost_root_job FROM v2_job WHERE id = $2), $2) = v2_job_status.id",
@@ -6391,13 +6540,11 @@ pub async fn get_result_by_id_from_running_flow_inner(
     .fetch_optional(db)
     .await?;
 
-    // tracing::error!("flow_job_result: {:?} {:?}", flow_job_result, flow_id);
     let flow_job_result = windmill_common::utils::not_found_if_none(
         flow_job_result,
         "Root job of parent runnnig flow",
         format!("parent: {}, id: {}", flow_id, node_id),
     )?;
-    // tracing::error!("flow_job_result: {:?}, {:?}", flow_job_result.leaf_jobs, flow_job_result.parent_job);
 
     let job_result = flow_job_result
         .leaf_jobs
@@ -6414,7 +6561,7 @@ pub async fn get_result_by_id_from_running_flow_inner(
         .await?
         .flatten()
         .unwrap_or(parent_job);
-        return get_result_by_id_from_running_flow_inner(db, w_id, &root_job, node_id).await;
+        return running_flow_node(db, w_id, &root_job, node_id).await;
     }
 
     let result_id = windmill_common::utils::not_found_if_none(
@@ -6423,7 +6570,7 @@ pub async fn get_result_by_id_from_running_flow_inner(
         format!("parent: {}, id: {}", flow_id, node_id),
     )?;
 
-    Ok(result_id)
+    Ok((flow_job_result.holder, result_id))
 }
 
 async fn get_completed_flow_node_result_rec(
@@ -6508,18 +6655,6 @@ async fn get_result_by_id_from_original_flow_inner(
             completed_flow_id, node_id
         ))),
     }
-}
-
-async fn get_result_by_id_from_original_flow(
-    db: &Pool<Postgres>,
-    w_id: &str,
-    completed_flow_id: &Uuid,
-    node_id: &str,
-    json_path: Option<String>,
-) -> error::Result<Box<RawValue>> {
-    let job_result =
-        get_result_by_id_from_original_flow_inner(db, w_id, completed_flow_id, node_id).await?;
-    extract_result_from_job_result(db, w_id, job_result, json_path).await
 }
 
 async fn extract_result_from_job_result(
@@ -7154,7 +7289,10 @@ async fn push_inner<'c, 'd>(
         };
 
         if !team_plan_status.premium || team_plan_status.is_past_due {
-            let is_super_admin = is_superadmin_cached(db, email).await?;
+            // A superadmin's identity can be any job's run identity, set by a workspace admin, so
+            // it lifts the quota only in the superadmins' own workspace.
+            let is_super_admin =
+                workspace_id == "admins" && is_superadmin_cached(db, email).await?;
 
             #[cfg(feature = "private")]
             let recovery_email = crate::jobs_ee::SCHEDULE_RECOVERY_HANDLER_USER_EMAIL;
@@ -7194,7 +7332,7 @@ async fn push_inner<'c, 'd>(
                         && !matches!(job_payload, JobPayload::AppDependencies { .. })
                     {
                         return Err(error::Error::QuotaExceeded(format!(
-                            "User {email} has exceeded the free usage limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
+                            "The user this job runs as has exceeded the free usage limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
                         )));
                     }
 
@@ -7208,7 +7346,7 @@ async fn push_inner<'c, 'd>(
 
                     if in_queue > MAX_FREE_EXECS as i64 {
                         return Err(error::Error::QuotaExceeded(format!(
-                            "User {email} has exceeded the jobs in queue limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
+                            "The user this job runs as has exceeded the jobs in queue limit of {MAX_FREE_EXECS} that applies outside of premium workspaces."
                         )));
                     }
 
@@ -7222,7 +7360,7 @@ async fn push_inner<'c, 'd>(
 
                     if concurrent_runs > MAX_FREE_CONCURRENT_RUNS as i64 {
                         return Err(error::Error::QuotaExceeded(format!(
-                            "User {email} has exceeded the concurrent runs limit of {MAX_FREE_CONCURRENT_RUNS} that applies outside of premium workspaces."
+                            "The user this job runs as has exceeded the concurrent runs limit of {MAX_FREE_CONCURRENT_RUNS} that applies outside of premium workspaces."
                         )));
                     }
                 }
@@ -8602,9 +8740,9 @@ async fn push_inner<'c, 'd>(
             INSERT INTO v2_job_runtime (id, ping) VALUES ($1, null)
         ),
         inserted_job_perms AS (
-            INSERT INTO job_perms (job_id, email, username, is_admin, is_operator, folders, groups, workspace_id, end_user_email, job_token_scopes, mcp_client, extra_scopes)
-            values ($1, $32, $33, $34, $35, $36, $37, $2, $41, $47, $48, $50)
-            ON CONFLICT (job_id) DO UPDATE SET email = EXCLUDED.email, username = EXCLUDED.username, is_admin = EXCLUDED.is_admin, is_operator = EXCLUDED.is_operator, folders = EXCLUDED.folders, groups = EXCLUDED.groups, workspace_id = EXCLUDED.workspace_id, end_user_email = EXCLUDED.end_user_email, job_token_scopes = EXCLUDED.job_token_scopes, mcp_client = EXCLUDED.mcp_client, extra_scopes = EXCLUDED.extra_scopes
+            INSERT INTO job_perms (job_id, email, username, is_admin, is_operator, folders, groups, workspace_id, end_user_email, job_token_scopes, mcp_client)
+            values ($1, $32, $33, $34, $35, $36, $37, $2, $41, $47, $48)
+            ON CONFLICT (job_id) DO UPDATE SET email = EXCLUDED.email, username = EXCLUDED.username, is_admin = EXCLUDED.is_admin, is_operator = EXCLUDED.is_operator, folders = EXCLUDED.folders, groups = EXCLUDED.groups, workspace_id = EXCLUDED.workspace_id, end_user_email = EXCLUDED.end_user_email, job_token_scopes = EXCLUDED.job_token_scopes, mcp_client = EXCLUDED.mcp_client
         ),
         inserted_job_token AS (
             INSERT INTO job_token (job_id, workspace_id, token_prefix)
@@ -8674,9 +8812,6 @@ async fn push_inner<'c, 'd>(
         // carries the JWT's own first characters, the same for every guest. The length check
         // spares that lookup to the `job-span-<id>` of the steps workers push.
         token_prefix.filter(|p| p.len() == windmill_common::auth::TOKEN_PREFIX_LEN),
-        // The identity's own: a job started by a job token with extra scopes, or a flow step
-        // pushed with its root's permissions, keeps the same reach.
-        job_authed.extra_scopes.as_deref() as Option<&[String]>,
     )
     .execute(&mut *tx)
     .warn_after_seconds(1)
@@ -9776,7 +9911,7 @@ pub async fn get_same_worker_job(
                     v2_job.raw_flow,
                     COALESCE(pj.runnable_path, CASE WHEN v2_job.kind = 'preview' THEN v2_job.args->>'_FLOW_PATH' END) as parent_runnable_path,
                     p.email as permissioned_as_email, p.username as permissioned_as_username, p.is_admin as permissioned_as_is_admin,
-                    p.is_operator as permissioned_as_is_operator, p.groups as permissioned_as_groups, p.folders as permissioned_as_folders, p.end_user_email as permissioned_as_end_user_email, p.extra_scopes as permissioned_as_extra_scopes,
+                    p.is_operator as permissioned_as_is_operator, p.groups as permissioned_as_groups, p.folders as permissioned_as_folders, p.end_user_email as permissioned_as_end_user_email,
                     p.viewer_data_access, p.mcp_client
                     FROM v2_job_queue
                     INNER JOIN v2_job ON v2_job.id = v2_job_queue.id

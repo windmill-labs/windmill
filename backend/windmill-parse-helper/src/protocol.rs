@@ -8,14 +8,26 @@ use serde::{Deserialize, Serialize};
 use crate::ops::{ErrorChain, ParseOp, ParseOutput};
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Request {
+pub(crate) struct Request<Op = ParseOp> {
     /// How long the parent lets this parse run; the helper exits on its own past twice that, in
     /// case the parent is gone and cannot kill it.
     pub timeout_ms: u64,
-    pub op: ParseOp,
+    pub op: Op,
 }
 
 pub(crate) type Response = Result<ParseOutput, ErrorChain>;
+
+/// A frame from the helper that is not its [`Response`]: a request for a value the operation
+/// needs from the parent, which answers with one frame holding a JSON string.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum FromHelper {
+    Host { kind: String, arg: String },
+}
+
+impl FromHelper {
+    /// How a [`FromHelper::Host`] frame starts, which no [`Response`] does.
+    pub(crate) const HOST_TAG: &'static [u8] = b"{\"Host\":";
+}
 
 pub(crate) fn write_frame(w: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     let len = u32::try_from(bytes.len())

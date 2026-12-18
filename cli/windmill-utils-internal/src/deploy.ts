@@ -62,6 +62,8 @@ export function isTriggerOrScheduleKind(
 export interface DeployResult {
   success: boolean;
   error?: string;
+  /** One line about how the item landed that the person deploying should read. */
+  notice?: string;
 }
 
 /**
@@ -429,6 +431,7 @@ export async function deployItem(
   onBehalfOf?: string
 ): Promise<DeployResult> {
   const preserveOnBehalfOf = onBehalfOf !== undefined;
+  let notice: string | undefined;
 
   try {
     const alreadyExists = await checkItemExists(
@@ -531,6 +534,22 @@ export async function deployItem(
           on_behalf_of_email: onBehalfOf,
         },
       };
+      // Only an app that was not isolated when new apps started running isolated may run without it
+      // (`sandbox_optional`). A new app in the target, or one the target holds isolated, is
+      // deployed isolated, which the server would otherwise refuse, and the deploy says so.
+      if (app.policy.sandbox === false) {
+        const target = alreadyExists
+          ? await provider.getAppByPath({ workspace: workspaceTo, path })
+          : undefined;
+        if (target?.sandbox_optional !== true) {
+          app.policy.sandbox = true;
+          notice = `App ${path} runs isolated in ${workspaceTo}, as ${
+            target ? "it already does there" : "new apps do"
+          }; check that it works isolated.`;
+        }
+      }
+      // The target's marker is its own, never the source's.
+      delete (app as { sandbox_optional?: boolean }).sandbox_optional;
       if (alreadyExists) {
         if (app.raw_app) {
           const secret = await provider.getPublicSecretOfLatestVersionOfApp({
@@ -846,7 +865,7 @@ export async function deployItem(
       throw new Error(`Unknown kind: ${kind}`);
     }
 
-    return { success: true };
+    return notice ? { success: true, notice } : { success: true };
   } catch (e: unknown) {
     return { success: false, error: toError(e) };
   }

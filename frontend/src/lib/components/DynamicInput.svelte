@@ -26,6 +26,15 @@
 	import { deepEqual } from 'fast-equals'
 	import { untrack } from 'svelte'
 	import { getHelperEntrypointArgs } from '$lib/infer'
+	import { resource } from 'runed'
+	import { workspaceStore } from '$lib/stores'
+	import {
+		approvalEpoch,
+		approvalKey as toApprovalKey,
+		bumpApprovalEpoch,
+		readApproval
+	} from './dynamicSelectApproval.svelte'
+	import DynamicSelectApprovalPrompt from './DynamicSelectApprovalPrompt.svelte'
 
 	interface Props {
 		value?: any
@@ -98,15 +107,23 @@
 				},
 				cancel: () => reject(),
 				doneError({ id, error }) {
-					reject(error)
+					const failed = error as { status?: number; body?: unknown } | undefined
+					// Deployed again since the page read its approval: read it again, which brings the
+					// prompt back with the new code.
+					if (approvalKey && (failed?.status === 428 || failed?.status === 409)) {
+						bumpApprovalEpoch(approvalKey)
+					}
+					reject(failed?.body ?? error?.message ?? error)
 				}
 			}
-			resultJobLoader?.runDynamicInputScript(
-				entrypoint,
-				helperScript!,
-				{ ...otherArgs, filterText, _ENTRYPOINT_OVERRIDE: entrypoint },
-				cb
-			)
+			resultJobLoader
+				?.runDynamicInputScript(
+					entrypoint,
+					helperScript!,
+					{ ...otherArgs, filterText, _ENTRYPOINT_OVERRIDE: entrypoint },
+					cb
+				)
+				.catch(() => {})
 		})
 	}
 
@@ -114,12 +131,38 @@
 
 	// Loading the options runs the helper as the viewer, without their admin rights. Inline helper
 	// code comes from the editor, whose content can be seeded from a link: it runs only once the
-	// viewer opens the dropdown. A deployed helper loads with the form.
+	// viewer opens the dropdown. A deployed helper loads with the form, once the viewer approved its
+	// version (or deployed it): the server refuses it otherwise.
 	let openedOnce = $state(false)
 	$effect(() => {
 		if (open) openedOnce = true
 	})
-	let canLoad = $derived(helperScript?.source === 'deployed' || open || openedOnce)
+	let deployed = $derived(helperScript?.source === 'deployed' ? helperScript : undefined)
+	let helperWorkspace = $derived(workspace ?? $workspaceStore!)
+	let approvalKey = $derived(
+		deployed ? toApprovalKey(helperWorkspace, deployed.runnable_kind, deployed.path) : undefined
+	)
+	// Keyed on strings: a parent may build a new `helperScript` object on every update.
+	const approval = resource(
+		() =>
+			[
+				approvalKey,
+				approvalKey ? approvalEpoch(approvalKey) : 0,
+				helperWorkspace,
+				deployed?.runnable_kind,
+				deployed?.path
+			] as const,
+		async ([key, epoch, workspace, runnableKind, path]) =>
+			key && runnableKind && path
+				? readApproval(key, epoch, workspace, runnableKind, path)
+				: undefined
+	)
+	let approved = $derived(deployed ? approval.current?.approved === true : true)
+	let canLoad = $derived(deployed ? approved : open || openedOnce)
+	// A redeploy takes the approval back: load again once the new version is approved.
+	$effect(() => {
+		if (!approved) neverLoaded = true
+	})
 
 	$effect(() => {
 		if (_items.value && value !== undefined && isSelect) {
@@ -205,7 +248,7 @@
 				placeholder="Select items"
 				onOpen={() => (openedOnce = true)}
 				noItemsMsg={_items.status === 'loading' ? 'Loading...' : 'No items found'}
-				disabled={disabled || _items.status === 'loading'}
+				disabled={disabled || !approved || _items.status === 'loading'}
 			/>
 		{:else if inputType === 'dynselect'}
 			<Select
@@ -214,7 +257,7 @@
 				{items}
 				bind:filterText
 				loading={!open && _items.status === 'loading'}
-				{disabled}
+				disabled={disabled || !approved}
 				clearable
 				noItemsMsg={_items.status === 'loading' ? 'Loading...' : 'No items found'}
 			/>
@@ -224,7 +267,8 @@
 				Unsupported dynamic input type: {inputType}
 			</div>
 		{/if}
-		{#if _items.error}
+		<DynamicSelectApprovalPrompt {helperScript} {workspace} />
+		{#if _items.error && approved}
 			<div class="text-red-400 text-2xs">
 				error: <Tooltip>{_items.error}</Tooltip>
 			</div>

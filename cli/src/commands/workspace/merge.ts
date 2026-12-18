@@ -592,6 +592,9 @@ async function mergeWorkspaces(
 
     if (result.success) {
       log.info(colors.green(`  ✓ ${label}`));
+      if (result.notice) {
+        log.info(colors.yellow(`    ${result.notice}`));
+      }
       successCount++;
       if (
         !itemDeletedInSource &&

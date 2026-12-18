@@ -56,26 +56,9 @@
 		/** Identity the test runs as instead of the user (see `appPreviewOnBehalfOf`). */
 		previewOnBehalfOf?: string
 		lastDeployedCode?: string | undefined
-		/** Called when code is selected in the editor */
-		onSelectionChange?: (
-			selection: {
-				content: string
-				startLine: number
-				endLine: number
-				startColumn: number
-				endColumn: number
-			} | null
-		) => void
 	}
 
-	let {
-		runnable = $bindable(),
-		id,
-		appPath,
-		runnables,
-		previewOnBehalfOf,
-		onSelectionChange
-	}: Props = $props()
+	let { runnable = $bindable(), id, appPath, runnables, previewOnBehalfOf }: Props = $props()
 
 	const dispatch = createEventDispatcher()
 
@@ -291,7 +274,6 @@
 					onRun={testPreview}
 					on:delete
 					path={appPath}
-					{onSelectionChange}
 				/>
 			{:else if isRunnableByPath(runnable)}
 				<InlineScriptRunnableByPath

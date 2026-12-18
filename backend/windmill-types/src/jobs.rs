@@ -822,11 +822,6 @@ pub fn is_valid_entrypoint_name(name: &str) -> bool {
 pub const LARGE_LOG_THRESHOLD_SIZE: usize = 9000;
 pub const EMAIL_ERROR_HANDLER_USER_EMAIL: &str = "email_error_handler@windmill.dev";
 
-#[inline(always)]
-pub fn generate_dynamic_input_key(workspace_id: &str, path: &str) -> String {
-    format!("{workspace_id}:{path}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::{is_valid_entrypoint_name, JobTriggerKind, TriggerKindLabel};

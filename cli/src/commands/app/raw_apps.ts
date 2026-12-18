@@ -34,6 +34,7 @@ import {
   replaceInlineScripts,
   repopulateFields,
   statedIsolation,
+  checkIsolationForPush,
 } from "./app.ts";
 import type { PermissionedAsContext } from "../../core/permissioned_as.ts";
 import { buildPermissionedAsContext } from "../../core/permissioned_as.ts";
@@ -472,6 +473,12 @@ export async function pushRawApp(
   );
 
   const files = await collectAppFiles(localPath);
+  checkIsolationForPush(
+    remotePath,
+    appForPolicy.policy as Policy | undefined,
+    app ? { policy: deployedPolicy, sandbox_optional: app.sandbox_optional } : undefined,
+    { runnables, files },
+  );
   async function createBundleRaw() {
     log.info(colors.yellow.bold(`Creating raw app ${remotePath} bundle...`));
     // Detect frameworks to determine entry point

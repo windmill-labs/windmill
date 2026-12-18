@@ -119,6 +119,7 @@ mod indexer_oss;
 mod integration;
 mod internal_db;
 mod live_migrations;
+mod run_approval;
 mod runnables;
 #[cfg(all(feature = "private", feature = "parquet"))]
 pub mod s3_proxy_ee;
@@ -457,7 +458,6 @@ async fn inject_agent_authed(
                 allowed_ips: None,
                 admin_withheld: false,
                 super_admin_withheld: false,
-                extra_scopes: None,
             },
             job_id: None,
         });
@@ -807,7 +807,11 @@ pub async fn run_server(
                         .nest("/groups", groups::workspaced_service())
                         .nest("/groups_history", group_history::workspaced_service())
                         .nest("/triggers_history", trigger_history::workspaced_service())
-                        .nest("/inputs", windmill_api_inputs::workspaced_service())
+                        .nest(
+                            "/inputs",
+                            windmill_api_inputs::workspaced_service()
+                                .route("/{job_or_input_id}/args", get(jobs::get_input_or_job_args)),
+                        )
                         .nest("/internal_db", internal_db::workspaced_service())
                         .route("/labels/list", get(list_workspace_labels))
                         .nest("/job_metrics", job_metrics::workspaced_service())

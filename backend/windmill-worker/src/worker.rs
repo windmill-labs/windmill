@@ -5134,11 +5134,12 @@ async fn do_nativets(
     };
 
     let stream_notifier = StreamNotifier::new(conn, job);
+    let transpiled = transpile_ts(&job.workspace_id, &code).await?;
 
     Ok(eval_fetch_timeout(
         env_code,
-        code.clone(),
-        transpile_ts(code)?,
+        code,
+        transpiled,
         job_args,
         None,
         job.id,
@@ -8284,7 +8285,6 @@ pub fn init_worker_internal_server_inline_utils(
             );
             job.permissioned_as_end_user_email = params.end_user_email;
             job.viewer_data_access = Some(params.viewer_data_access);
-            job.confined = params.confined;
             Box::pin(async move {
                 let mut mem_peak: i32 = -1;
                 let mut canceled_by: Option<CanceledBy> = None;
@@ -8348,7 +8348,6 @@ pub fn init_worker_internal_server_inline_utils(
                     content_info.language,
                 );
                 job.permissioned_as_end_user_email = params.end_user_email;
-                job.confined = params.confined;
                 let mut mem_peak: i32 = -1;
                 let mut canceled_by: Option<CanceledBy> = None;
                 let mut column_order: Option<Vec<String>> = None;

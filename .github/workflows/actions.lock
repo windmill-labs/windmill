@@ -229,8 +229,8 @@ workflows:
     '.github/workflows/sign-cla.yml':
         - 'contributor-assistant/github-action@v2.6.1'
     '.github/workflows/validate-openapi.yml':
+        - 'actions/cache@v3.5.0'
         - 'actions/checkout@v4.4.0'
-        - 'actions/setup-node@v7.1.0'
     '.github/workflows/weekly-pr-summary.yml':
         - 'actions/checkout@v4.4.0'
         - 'anthropics/claude-code-action@v1.0.271'

@@ -524,6 +524,22 @@ async fn validate_composed_draft(
     Ok(())
 }
 
+/// A draft is its owner's working copy, which their editors load as their own, so a job someone
+/// else started that runs as the owner does not write one.
+async fn refuse_draft_write_from_others_job(db: &DB, authed: &ApiAuthed, w_id: &str) -> Result<()> {
+    if crate::apps::job_started_by_other(db, authed, w_id)
+        .await?
+        .is_some()
+    {
+        return Err(Error::PermissionDenied(
+            "A job started by another user cannot write your drafts. Save drafts from the \
+             editor, or deploy the item from the job instead."
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Apply the current user's draft: non-null `value` upserts, `null` (or
 /// omitted) deletes. Either way, when the existing row is newer than
 /// `last_sync` (and `force` is false) the op is skipped and the response is
@@ -553,6 +569,9 @@ async fn update_draft(
     // `legacy` targets the workspace-level row and is delete-only: an upsert writes the
     // caller's own row whatever it says. Every read of that rule goes through this.
     let legacy_delete = req.value.is_none() && req.legacy;
+    if req.value.is_some() {
+        refuse_draft_write_from_others_job(&db, &authed, &w_id).await?;
+    }
 
     // Whose row this write is for: the caller's, or the workspace-level one on a legacy
     // DELETE (`legacy` is delete-only, so an upsert is the caller's own row either way).
@@ -815,6 +834,7 @@ async fn move_draft(
     let new_path = req.new_path.as_str();
     check_scopes(&authed, || format!("drafts:write:{path}"))?;
     check_scopes(&authed, || format!("drafts:write:{new_path}"))?;
+    refuse_draft_write_from_others_job(&db, &authed, &w_id).await?;
     // Only the full-page editor kinds, which is exactly the set that has a typed
     // path to rewrite. Reading the movable set off the same mapping the rewrite
     // uses keeps them from drifting apart: a resource, a variable or a trigger
@@ -1384,6 +1404,7 @@ async fn migrate_legacy_draft(
             Ok(format!("Deleted legacy draft at {path}"))
         }
         MigrateLegacyDraftAction::AssignToSelf => {
+            refuse_draft_write_from_others_job(&db, &authed, &w_id).await?;
             // Take ownership: move the legacy value onto the admin's own row
             // (replacing any existing own draft) and drop the legacy row, in one
             // statement. `ON CONFLICT` matches the partial unique index that

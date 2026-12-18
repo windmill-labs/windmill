@@ -26,13 +26,13 @@ fn not_in_nullable(col: &str, quoted: &[String]) -> String {
     )
 }
 
-/// Narrows a job list to the top-level runs of deployed scripts and flows at an `exact`
+/// The predicate narrowing a job list to the top-level runs of deployed scripts and flows at an `exact`
 /// path, or at or under a `prefix` on the `/` boundary (`ScopePathFilter::allows`).
 ///
 /// Top-level only because every `runnable_path` index on `v2_job` is partial on
 /// `parent_job IS NULL`. Deployed kinds only because a preview's `runnable_path` is
 /// whatever its caller sent.
-pub fn and_where_root_run_at_paths(sqlb: &mut SqlBuilder, exact: &[String], prefix: &[String]) {
+pub fn root_run_at_paths_clause(exact: &[String], prefix: &[String]) -> String {
     let mut clauses = Vec::new();
     let equal: Vec<_> = exact.iter().chain(prefix).map(|p| quote(p)).collect();
     if !equal.is_empty() {
@@ -43,15 +43,26 @@ pub fn and_where_root_run_at_paths(sqlb: &mut SqlBuilder, exact: &[String], pref
         clauses.push(format!("v2_job.runnable_path LIKE {}", quote(&pattern)));
     }
     if clauses.is_empty() {
-        sqlb.and_where("false");
-        return;
+        return "false".to_string();
     }
-    sqlb.and_where_is_null("v2_job.parent_job")
-        .and_where(
-            "v2_job.kind IN ('script', 'script_hub', 'unassigned_script', 'flow', \
-             'unassigned_flow', 'singlestepflow', 'unassigned_singlestepflow')",
-        )
-        .and_where(format!("({})", clauses.join(" OR ")));
+    format!(
+        "(v2_job.parent_job IS NULL AND v2_job.kind IN ('script', 'script_hub', \
+         'unassigned_script', 'flow', 'unassigned_flow', 'singlestepflow', \
+         'unassigned_singlestepflow') AND ({}))",
+        clauses.join(" OR ")
+    )
+}
+
+/// What a token's scopes leave of a job list: the predicate narrowing it to the runs a
+/// path-scoped `jobs:read:<paths>` token may read, or `None` when its lists are not
+/// path-filtered (see `job_list_path_filter`). Every route listing jobs applies it.
+pub fn job_list_read_scope_clause(scopes: Option<&[String]>) -> Option<String> {
+    match windmill_api_auth::scopes::job_list_path_filter(scopes) {
+        windmill_api_auth::ScopePathFilter::Restricted { exact, prefix } => {
+            Some(root_run_at_paths_clause(&exact, &prefix))
+        }
+        windmill_api_auth::ScopePathFilter::AllowAll => None,
+    }
 }
 
 pub fn filter_list_queue_query(

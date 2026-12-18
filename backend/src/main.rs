@@ -53,6 +53,7 @@ use windmill_common::{
         EXPOSE_DEBUG_METRICS_SETTING, EXPOSE_METRICS_SETTING, EXTRA_PIP_INDEX_URL_SETTING,
         FORK_WORKSPACE_TAG_APPEND_FORK_SUFFIX_SETTING, HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING,
         HTTP_ROUTE_WORKSPACED_ROUTE_SETTING, HUB_API_SECRET_SETTING, HUB_BASE_URL_SETTING,
+        STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING,
         INDEXER_SETTING, INSTANCE_EVENTS_WEBHOOK_SETTING, INSTANCE_PYTHON_VERSION_SETTING,
         JOB_DEFAULT_TIMEOUT_SECS_SETTING, JOB_ISOLATION_SETTING, JWT_SECRET_SETTING,
         KEEP_JOB_DIR_SETTING, LICENSE_KEY_SETTING, MAVEN_REPOS_SETTING, MAVEN_SETTINGS_XML_SETTING,
@@ -150,6 +151,7 @@ use crate::monitor::{
     reload_critical_alerts_on_token_expiry_setting, reload_critical_error_channels_setting,
     reload_extra_pip_index_url_setting, reload_http_route_default_allowed_origins_setting,
     reload_http_route_workspaced_route_setting, reload_hub_api_secret_setting,
+    reload_static_websites_on_instance_origin_setting,
     reload_hub_base_url_setting, reload_instance_events_webhook_setting,
     reload_job_default_timeout_setting, reload_job_isolation_setting, reload_jwt_secret_setting,
     reload_license_key, reload_npm_config_registry_setting, reload_npmrc_setting,
@@ -267,8 +269,31 @@ lazy_static::lazy_static! {
         .unwrap_or(10);
 }
 
+/// Keeps the parse helper pool's map of workspace to paying account current, so that the
+/// workspaces of one account share one part of the pool. A workspace with a billing customer is
+/// charged to it, any other to the user who created it (a fork to its parent's), never to the
+/// `owner` its admins may edit. A workspace whose owner changes stays with its creator until it
+/// has a billing customer of its own.
+async fn refresh_parse_payers(db: windmill_common::DB) {
+    loop {
+        let rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT w.id, COALESCE('customer:' || ws.customer_id, 'creator:' || w.created_by, 'workspace:' || w.id)
+             FROM workspace w LEFT JOIN workspace_settings ws ON ws.workspace_id = w.id
+             WHERE NOT w.deleted",
+        )
+        .fetch_all(&db)
+        .await;
+        match rows {
+            Ok(rows) => windmill_parse_helper::set_workspace_payers(rows.into_iter().collect()),
+            Err(e) => tracing::warn!("cannot read the accounts of workspaces: {e}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
+}
+
 pub fn main() -> anyhow::Result<()> {
     // A parse helper serves parse requests on stdin and exits, before any of the set-up below.
+    windmill_jseval::register_helper_ops();
     windmill_parse_helper::run_as_helper_if_requested();
 
     // On Windows with enterprise feature, check if running as a service
@@ -843,6 +868,21 @@ async fn windmill_main() -> anyhow::Result<()> {
     match windmill_parse_helper::enable_current_exe() {
         Ok(()) => windmill_parse_helper::warm(1),
         Err(e) => tracing::warn!("parsing in this process, cannot locate its binary: {e}"),
+    }
+    // Without helpers, parses and expressions run in this process, where one workspace's slow
+    // expression holds a thread no limit can take back: acceptable where the instance's
+    // workspaces belong to one organization, not where they belong to many.
+    if *windmill_common::worker::CLOUD_HOSTED && !windmill_parse_helper::is_isolated() {
+        anyhow::bail!(
+            "parser processes are required on a multi-tenant instance: set {} above 0, and \
+             check that this process can locate its own binary",
+            windmill_parse_helper::POOL_SIZE_ENV
+        );
+    }
+    if *windmill_common::worker::CLOUD_HOSTED {
+        if let Some(db) = conn.as_sql() {
+            tokio::spawn(refresh_parse_payers(db.clone()));
+        }
     }
 
     let is_agent = mode == Mode::Agent;
@@ -1822,6 +1862,7 @@ async fn process_notify_event(
                                         for version in flow_versions {
                                             for trigger_kind in TriggerKind::iter() {
                                                 let key = (windmill_common::triggers::HubOrWorkspaceId::WorkspaceId(workspace_id.to_string()), version, trigger_kind);
+                                                windmill_common::triggers::RUNNABLE_FORMAT_FAILURE_CACHE.remove(&key);
                                                 windmill_common::triggers::RUNNABLE_FORMAT_VERSION_CACHE.remove(&key);
                                             }
                                         }
@@ -1833,12 +1874,6 @@ async fn process_notify_event(
                             }
                         }
                         "flow" => {
-                            let dynamic_input_key =
-                                windmill_common::jobs::generate_dynamic_input_key(
-                                    workspace_id,
-                                    path,
-                                );
-                            windmill_common::DYNAMIC_INPUT_CACHE.remove(&dynamic_input_key);
                             windmill_common::FLOW_VERSION_CACHE.remove(&key);
                         }
                         _ => {
@@ -1873,8 +1908,16 @@ async fn process_notify_event(
             windmill_api::auth::invalidate_token_from_cache(payload);
         }
         "notify_workspace_auth_reset" => {
-            tracing::info!("Workspace id {payload} freed, dropping its cached identities");
+            tracing::info!("Workspace id {payload} freed, dropping its cached state");
             windmill_api::auth::invalidate_workspace_from_cache(payload);
+            // Kept for minutes or until changed: a workspace created under the id within that
+            // time would encrypt with the deleted one's key and send its events to its webhook.
+            windmill_common::variables::WORKSPACE_CRYPT_CACHE.remove(payload);
+            windmill_common::variables::CUSTOM_ENVS_CACHE.remove(payload);
+            windmill_api::webhook_util::invalidate_webhook_cache(payload);
+            windmill_common::roles::invalidate_workspace_roles_cache(payload);
+            windmill_common::assets::MACRO_REGISTRY_CACHE.remove(payload);
+            windmill_queue::asset_dispatch::ASSET_PRODUCER_WRITES_CACHE.remove(payload);
         }
         "notify_user_email_change" => {
             // `<workspace_id>:<username>`, or `*:<username>` from a `password` change, which
@@ -2160,6 +2203,11 @@ async fn process_notify_event(
                 APP_WORKSPACED_ROUTE_SETTING => {
                     if let Err(e) = reload_app_workspaced_route_setting(db).await {
                         tracing::error!(error = %e, "Could not reload app workspaced route setting");
+                    }
+                }
+                STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING => {
+                    if let Err(e) = reload_static_websites_on_instance_origin_setting(db).await {
+                        tracing::error!(error = %e, "Could not reload static websites on instance origin setting");
                     }
                 }
                 HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING => {
