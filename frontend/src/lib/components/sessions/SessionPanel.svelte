@@ -50,7 +50,7 @@
 	}
 </script>
 
-<!-- Closed, the sections stay mounted: the jobs list announces finished jobs and asks for
+<!-- Closed, the lists stay mounted: the jobs list announces finished jobs and asks for
      approvals from there. `relative` keeps the rows' absolute children inside this scroll
      box; without it they make the session pane scrollable and the panel scrolls away. -->
 <aside

@@ -7,18 +7,7 @@
 	import { zIndexes } from '$lib/zIndexes'
 	import JobStatusIcon from '$lib/components/runs/JobStatusIcon.svelte'
 	import TimeAgo from '$lib/components/TimeAgo.svelte'
-	import type { BadgeColor } from '$lib/components/common/badge/model'
-	import {
-		Ban,
-		Calendar,
-		Check,
-		ChevronUp,
-		CirclePlay,
-		Hourglass,
-		ThumbsUp,
-		TimerOff,
-		X
-	} from 'lucide-svelte'
+	import { ChevronUp, Hourglass, ThumbsUp, TimerOff } from 'lucide-svelte'
 	import { slide } from 'svelte/transition'
 	import { untrack } from 'svelte'
 	import { JobService, type Job } from '$lib/gen'
@@ -227,34 +216,6 @@
 	)
 	const chipElapsed = $derived(runningJob ? formatElapsed(now - runningJob.createdAt) : '')
 
-	// A folded Jobs section counts its jobs by status, with the icons and colours of the rows'
-	// own status badges (JobStatusIcon), live ones first.
-	const STATUS_BADGES: {
-		status: ChatJobStatus
-		color: BadgeColor
-		icon: typeof Hourglass
-		title: (n: number) => string
-	}[] = [
-		{
-			status: 'suspended',
-			color: 'violet',
-			icon: Hourglass,
-			title: (n) => `${n} waiting for approval`
-		},
-		{ status: 'running', color: 'yellow', icon: CirclePlay, title: (n) => `${n} running` },
-		{ status: 'queued', color: 'gray', icon: Hourglass, title: (n) => `${n} queued` },
-		{ status: 'scheduled', color: 'blue', icon: Calendar, title: (n) => `${n} scheduled` },
-		{ status: 'failure', color: 'red', icon: X, title: (n) => `${n} failed` },
-		{ status: 'success', color: 'green', icon: Check, title: (n) => `${n} succeeded` },
-		{ status: 'canceled', color: 'gray', icon: Ban, title: (n) => `${n} canceled` }
-	]
-	const statusCounts = $derived(
-		jobs.reduce<Partial<Record<ChatJobStatus, number>>>((counts, j) => {
-			counts[j.status] = (counts[j.status] ?? 0) + 1
-			return counts
-		}, {})
-	)
-
 	// Popover rows: live jobs pinned to the top, then newest first.
 	const sortedJobs = $derived(
 		[...jobs].sort((a, b) => {
@@ -378,17 +339,6 @@
 	     even when the chip's visual change alone wouldn't be. role="status" already
 	     implies aria-live="polite". -->
 	<div class="sr-only" role="status">{announcement}</div>
-	{#snippet inlineSummary()}
-		{#each STATUS_BADGES as s (s.status)}
-			{@const n = statusCounts[s.status] ?? 0}
-			{#if n > 0}
-				<Badge small color={s.color} baseClass="tabular-nums !px-1.5" title={s.title(n)}>
-					<s.icon size={12} />
-					{n}
-				</Badge>
-			{/if}
-		{/each}
-	{/snippet}
 	<SessionStatusPopover
 		bind:open
 		label="Jobs"
@@ -404,7 +354,8 @@
 		closeOnOtherPopoverOpen={false}
 		triggerClass="flex h-[34px] w-full items-center rounded-md border bg-surface-tertiary px-3 hover:bg-surface-hover"
 		maxHeightClass="max-h-[50vh]"
-		inline={inline ? { heading: 'Jobs', summary: inlineSummary } : undefined}
+		inline={!!inline}
+		inlineLimit={5}
 		actionsShown={(job) =>
 			job.status === 'suspended' ? 'always' : isTerminal(job.status) ? 'never' : 'hover'}
 	>

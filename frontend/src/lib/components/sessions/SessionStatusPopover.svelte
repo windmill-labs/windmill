@@ -3,7 +3,7 @@
 	import Popover from '$lib/components/meltComponents/Popover.svelte'
 	import SessionStatusToken, { TOKEN_TRIGGER_CLASS } from './SessionStatusToken.svelte'
 	import { isNewTabClick } from '$lib/navigation'
-	import SessionPanelSection from './SessionPanelSection.svelte'
+	import { Button } from '$lib/components/common'
 
 	// Shared shell for the session status-line popovers (Edits / Artifacts / Jobs):
 	// one trigger token, one header, one keyboard-navigable row list — so styling
@@ -32,7 +32,8 @@
 		usePointerDownOutside = false,
 		widthClass = 'w-80',
 		maxHeightClass = 'max-h-[min(10rem,50vh)]',
-		inline = undefined
+		inline = undefined,
+		inlineLimit = undefined
 	}: {
 		/** Whether the popover is open. The panel's lists have no popover, and pass none. */
 		open?: boolean
@@ -78,10 +79,18 @@
 		usePointerDownOutside?: boolean
 		widthClass?: string
 		maxHeightClass?: string
-		/** Draws the list as a section of the session panel under this heading, with no
-		 * trigger and no popover; `open` is then unused. */
-		inline?: { heading: string; summary?: Snippet }
+		/** Draws the rows and the footer in place, for the session panel, with no trigger and
+		 * no popover; `open` is then unused. */
+		inline?: boolean
+		/** Inline, the rows drawn before a "Show more" toggle reveals the rest. */
+		inlineLimit?: number
 	} = $props()
+
+	let showAll = $state(false)
+	const limited = $derived(
+		inline && inlineLimit !== undefined && items.length > inlineLimit && !showAll
+	)
+	const shownItems = $derived(limited ? items.slice(0, inlineLimit) : items)
 
 	function pick(item: T, e: MouseEvent) {
 		if (!inline) open = false
@@ -132,7 +141,7 @@
 		<!-- svelte-ignore a11y_no_static_element_interactions (keydown only routes arrows to the row buttons) -->
 		<div class="flex min-h-0 flex-col" bind:this={listRoot} onkeydown={handleListKeydown}>
 			<div role="list" class={inline ? '' : `${maxHeightClass} overflow-y-auto py-1`}>
-				{#each items as item, index (itemKey(item))}
+				{#each shownItems as item, index (itemKey(item))}
 					{@const disabled = itemDisabled?.(item) ?? false}
 					{@const href = disabled ? undefined : itemHref?.(item)}
 					{@const shown = actions ? (actionsShown?.(item) ?? 'hover') : 'never'}
@@ -213,14 +222,24 @@
 {/snippet}
 
 {#if inline}
-	<SessionPanelSection
-		heading={inline.heading}
-		count={items.length}
-		summary={inline.summary}
-		{footer}
-	>
+	<div class="flex flex-col">
 		{@render list()}
-	</SessionPanelSection>
+		{#if inlineLimit !== undefined && items.length > inlineLimit}
+			<div class="flex">
+				<Button
+					variant="subtle"
+					unifiedSize="xs"
+					onClick={() => (showAll = !showAll)}
+					btnClasses="h-auto px-0 py-1 text-2xs font-normal text-secondary bg-transparent hover:bg-transparent hover:text-primary"
+				>
+					{showAll ? 'Show less' : `Show ${items.length - inlineLimit} more`}
+				</Button>
+			</div>
+		{/if}
+		{#if footer}
+			<div class="pt-1">{@render footer()}</div>
+		{/if}
+	</div>
 {:else}
 	<Popover
 		bind:isOpen={open}

@@ -10,8 +10,9 @@
 </script>
 
 <script lang="ts">
-	import { SquareMenu } from 'lucide-svelte'
+	import { FilePen, SquareMenu } from 'lucide-svelte'
 	import { Button } from '$lib/components/common'
+	import RunningStatusIcon from '$lib/components/runs/RunningStatusIcon.svelte'
 
 	// The button reads as the session's status line: each token in words, coloured as
 	// the panel's rows colour it, with the panel's icon last.
@@ -37,9 +38,8 @@
 		failure: (n) => `${n} failed`,
 		success: (n) => `${n} succeeded`
 	}
-	const JOB_DOTS: Record<ChatJobsAttention, string> = {
+	const JOB_DOTS: Record<Exclude<ChatJobsAttention, 'running'>, string> = {
 		suspended: 'bg-violet-500 motion-safe:animate-pulse',
-		running: 'bg-blue-500 motion-safe:animate-pulse',
 		queued: 'bg-orange-500',
 		failure: 'bg-red-500',
 		success: 'bg-green-500'
@@ -64,12 +64,23 @@
 	<span class="flex items-center gap-3 text-xs font-normal">
 		{#each tokens as token (token.kind)}
 			{#if token.kind === 'drafts'}
-				<span class="text-indigo-600 dark:text-indigo-300">{plural(token.count, 'draft')}</span>
+				<!-- The icon the session list marks a session's drafts with. -->
+				<span class="flex items-center gap-1 text-indigo-600 dark:text-indigo-300">
+					<FilePen class="size-3 shrink-0" aria-hidden="true" />
+					{plural(token.count, 'draft')}
+				</span>
 			{:else if token.kind === 'artifacts'}
 				<span class="text-secondary">{plural(token.count, 'artifact')}</span>
 			{:else}
 				<span class="flex items-center gap-1.5">
-					<span class="size-[7px] shrink-0 rounded-full {JOB_DOTS[token.attention]}"></span>
+					{#if token.attention === 'running'}
+						<!-- The running icon of the job rows, in their badge's colour. -->
+						<span class="flex shrink-0 text-yellow-700 dark:text-yellow-300">
+							<RunningStatusIcon size={12} />
+						</span>
+					{:else}
+						<span class="size-[7px] shrink-0 rounded-full {JOB_DOTS[token.attention]}"></span>
+					{/if}
 					<span class={token.attention === 'failure' ? 'text-red-500' : 'text-secondary'}>
 						{JOB_WORDS[token.attention](token.count)}
 					</span>

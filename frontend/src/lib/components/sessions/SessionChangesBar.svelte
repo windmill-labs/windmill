@@ -11,7 +11,7 @@
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
 	import SessionPanel from './SessionPanel.svelte'
 	import SessionPanelButton, { type SessionPanelToken } from './SessionPanelButton.svelte'
-	import SessionPanelSection from './SessionPanelSection.svelte'
+	import SessionPanelGroup from './SessionPanelGroup.svelte'
 	import SessionPinnedSection from './SessionPinnedSection.svelte'
 	import SessionContextSection from './SessionContextSection.svelte'
 	import { sessionContextLines } from './sessionContextLines'
@@ -445,18 +445,6 @@
 	})
 </script>
 
-{#snippet editsSummary()}
-	{#if dockCounts.draft > 0}
-		<Badge small color="indigo" baseClass="tabular-nums">
-			{dockCounts.draft}
-			{dockCounts.draft === 1 ? 'draft' : 'drafts'}
-		</Badge>
-	{/if}
-	{#if dockCounts.deployed > 0}
-		<Badge small color="green" baseClass="tabular-nums">{dockCounts.deployed} deployed</Badge>
-	{/if}
-{/snippet}
-
 {#snippet reviewAndDeploy()}
 	<!-- inline-flex: a Button is as wide as its box. -->
 	<div class="inline-flex">
@@ -466,7 +454,7 @@
 			startIcon={{ icon: Diff }}
 			onClick={() => openDrawer()}
 		>
-			Review & deploy{dockCounts.draft > 1 ? ' all' : ''}
+			{dockCounts.draft > 1 ? 'Review all drafts' : 'Review draft'}
 		</Button>
 	</div>
 {/snippet}
@@ -480,7 +468,8 @@
 		rowTitle={(item) =>
 			previewTargetFor(item) ? `Open ${rowLabel(item)} in preview` : rowLabel(item)}
 		onPick={openRow}
-		inline={{ heading: 'Edits', summary: editsSummary }}
+		inline
+		inlineLimit={3}
 		footer={dockCounts.draft > 0 ? reviewAndDeploy : undefined}
 	>
 		{#snippet row(item)}
@@ -594,36 +583,44 @@
 		toggle={panelToggle}
 		onToggle={() => panelState.toggle()}
 	>
-		<SessionPinnedSection onJump={jumpToPin} />
-		{#if committedId && !isUnavailable}
-			{#if showBar}
-				{#if deletionOnly && compareHref}
-					<!-- Deleted items have no row to review in the drawer: the fork→parent removal
-					     is reviewed on the compare page. -->
-					<SessionPanelSection heading="Edits">
-						<a
-							href={compareHref}
-							target="_blank"
-							rel="noopener noreferrer"
-							class="-mx-2 flex items-center gap-2 rounded-md px-2 py-1 text-xs text-primary hover:bg-surface-hover"
-						>
-							<span class="min-w-0 flex-1">Deletions, reviewed on the compare page</span>
-							<ExternalLink class="h-3 w-3 shrink-0 text-tertiary" />
-						</a>
-					</SessionPanelSection>
-				{:else}
-					{@render editsList()}
+		<!-- The lists follow one another without headings: their rows say what they are. -->
+		<SessionPanelGroup heading="In this session" scroll>
+			<div class="flex flex-col gap-3">
+				<SessionPinnedSection onJump={jumpToPin} />
+				{#if committedId && !isUnavailable}
+					{#if showBar}
+						{#if deletionOnly && compareHref}
+							<!-- Deleted items have no row to review in the drawer: the fork→parent removal
+							     is reviewed on the compare page. -->
+							<a
+								href={compareHref}
+								target="_blank"
+								rel="noopener noreferrer"
+								class="-mx-2 flex items-center gap-2 rounded-md px-2 py-1 text-xs text-primary hover:bg-surface-hover"
+							>
+								<span class="min-w-0 flex-1">Deletions, reviewed on the compare page</span>
+								<ExternalLink class="h-3 w-3 shrink-0 text-tertiary" />
+							</a>
+						{:else}
+							{@render editsList()}
+						{/if}
+					{/if}
+					{#if hasArtifacts}
+						<ArtifactsSegment inline />
+					{/if}
+					{#if hasJobs}
+						<JobsSegment
+							inline={{ open: panelState.visible, requestOpen: () => panelState.setOpen(true) }}
+						/>
+					{/if}
 				{/if}
-			{/if}
-			{#if hasArtifacts}
-				<ArtifactsSegment inline />
-			{/if}
-			{#if hasJobs}
-				<JobsSegment
-					inline={{ open: panelState.visible, requestOpen: () => panelState.setOpen(true) }}
-				/>
-			{/if}
-		{/if}
+				{#if pinCount === 0 && !listsItems && dockItems.length === 0}
+					<p class="py-0.5 text-2xs font-normal text-hint">
+						Pins, edits and artifacts will appear here.
+					</p>
+				{/if}
+			</div>
+		</SessionPanelGroup>
 		{#if contextLines.length > 0}
 			<SessionContextSection lines={contextLines} onOpenSettings={panel.openSettings} />
 		{/if}

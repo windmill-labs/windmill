@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { AssistantSettingsSection } from '$lib/components/copilot/chat/AssistantSettingsModal.svelte'
-	import SessionPanelSection from './SessionPanelSection.svelte'
+	import SessionPanelGroup from './SessionPanelGroup.svelte'
 	import { Button } from '$lib/components/common'
 	import type { SessionContextLine } from './sessionContextLines'
 	import WorkingInPicker from '$lib/components/copilot/chat/WorkingInPicker.svelte'
@@ -42,8 +42,7 @@
 	{/if}
 {/snippet}
 
-<!-- No count when folded: every line is always there, so it would always be the same. -->
-<SessionPanelSection heading="Context">
+<SessionPanelGroup heading="Context">
 	<div class="flex flex-col">
 		{#each lines as line (line.label)}
 			{@const section = line.section}
@@ -77,4 +76,4 @@
 			{/if}
 		{/each}
 	</div>
-</SessionPanelSection>
+</SessionPanelGroup>

@@ -46,7 +46,8 @@
 	onPick={(a: PersistedArtifact) =>
 		readOnly ? readOnly.open(a) : aiChatManager.openArtifact?.(a.id, a.name, listOpenTarget(a))}
 	actions={readOnly ? undefined : deleteAction}
-	inline={inline ? { heading: 'Artifacts' } : undefined}
+	{inline}
+	inlineLimit={5}
 >
 	{#snippet row(a)}
 		{@const Icon = rowIcon(a)}
