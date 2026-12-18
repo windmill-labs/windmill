@@ -100,10 +100,10 @@
 
 		<div class="flex flex-col gap-3 pt-4 border-t border-light">
 			<div class="flex flex-col gap-0.5">
-				<span class="text-xs font-semibold text-emphasis">Token URL</span>
+				<span class="text-xs font-semibold text-emphasis">Token (on behalf of you)</span>
 				<p class="text-2xs text-secondary">
-					Create a URL with a scoped token for clients that do not support OAuth. Requests run on
-					behalf of your account using your permissions.
+					Create a scoped token for clients that do not use OAuth. Requests run on behalf of your
+					account using your permissions.
 				</p>
 			</div>
 
@@ -115,7 +115,7 @@
 					loading={creatingToken}
 					onclick={handleCreateTokenUrl}
 				>
-					Create token URL
+					Create token
 				</Button>
 			</div>
 
@@ -129,9 +129,8 @@
 				<TokenDisplay
 					token={generatedToken}
 					mcpUrl={generatedTokenUrl || undefined}
-					title={generatedTokenUrl
-						? 'Token URL created (runs on behalf of your account)'
-						: 'Token created (pass in Authorization: Bearer header)'}
+					showBearer
+					title="Token created (runs on behalf of your account)"
 					onClose={resetTokenState}
 				/>
 			{/if}
