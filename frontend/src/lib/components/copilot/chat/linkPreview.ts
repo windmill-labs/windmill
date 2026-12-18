@@ -25,11 +25,17 @@ export function linkCardsAllowed(): () => boolean {
 
 const previews = new Map<string, Promise<LinkPreview>>()
 
-/** One request per URL per page load; a failed request reads as an empty preview. */
+/** One request per URL per page load. An empty or failed preview is not kept: the server caches
+ * a failed fetch only briefly, so the next hover asks it again. */
 export function loadLinkPreview(workspace: string, url: string): Promise<LinkPreview> {
 	let preview = previews.get(url)
 	if (!preview) {
-		preview = AiService.getLinkPreview({ workspace, url }).catch(() => ({}))
+		preview = AiService.getLinkPreview({ workspace, url })
+			.catch((): LinkPreview => ({}))
+			.then((p) => {
+				if (!p.title && !p.description && !p.site_name) previews.delete(url)
+				return p
+			})
 		previews.set(url, preview)
 	}
 	return preview
