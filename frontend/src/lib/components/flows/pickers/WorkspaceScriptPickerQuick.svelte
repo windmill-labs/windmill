@@ -245,10 +245,8 @@
 {:else if showAll}
 	<SearchItems {filter} items={allItems} bind:filteredItems={matches} f={searchText} />
 	{#if matches?.length}
-		<div
-			class="h-6 shrink-0 px-3 flex items-center justify-between text-xs font-medium text-secondary"
-		>
-			Workspace
+		<div class="h-6 shrink-0 px-3 flex items-center justify-between">
+			<h3 class="text-xs font-normal text-hint">Workspace</h3>
 			{#if matches.length > limit}
 				<Button unifiedSize="xs" variant="subtle" onClick={showAll}
 					>View all {matches.length}</Button

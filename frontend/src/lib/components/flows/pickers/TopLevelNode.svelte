@@ -90,7 +90,7 @@
 			icon: GitBranch,
 			description: 'Run every branch in sequence or in parallel and collect their results.'
 		},
-		AI: {
+		'AI steps': {
 			icon: Sparkles,
 			iconClass: 'text-ai',
 			description: 'Run an agent, classify inputs or let a coding agent work in a sandbox.'

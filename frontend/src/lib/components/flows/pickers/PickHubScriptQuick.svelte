@@ -106,6 +106,7 @@
 
 	const app = $derived(typeof hubView === 'object' ? hubView.app : undefined)
 	const query = $derived(filter.trim().toLowerCase())
+	const approvalHome = $derived(kind === 'approval' && hubView === 'home')
 	const browseByIntegration = $derived(kind === 'script' || kind === 'trigger')
 	const browsing = $derived(hubView === 'integrations' || (browseByIntegration && !app && !query))
 	const appNames = $derived(query ? catalog.names : catalog.defaultNames)
@@ -253,8 +254,11 @@
 	</ul>
 {/snippet}
 
+{#if approvalHome}
+	<h3 class="h-6 shrink-0 px-3 flex items-center text-xs font-normal text-hint">Integrations</h3>
+{/if}
 {#if browsing || (!app && query && matches.length)}
-	{#if !browsing}
+	{#if !browsing && !approvalHome}
 		<div class="h-6 shrink-0 px-3 flex items-center text-xs font-medium text-secondary">
 			Matching integrations
 		</div>
@@ -305,7 +309,7 @@
 {#if !browsing}
 	{#each groups as group (group.kind)}
 		{@const grouped = groups.length > 1 || group.kind !== kind}
-		{#if grouped || (!app && query)}
+		{#if grouped || (!app && query && !approvalHome)}
 			<div
 				class="h-6 shrink-0 px-3 flex items-center text-xs font-normal text-hint [@media(max-height:544px)]:h-4"
 			>
@@ -325,10 +329,14 @@
 			</div>
 		{/if}
 	{:else if !items.length && pending}
-		<StepPickerSkeleton label="Loading {resultKind}" compact={!!app} />
+		<StepPickerSkeleton label="Loading {resultKind}" compact={!!app || approvalHome} />
 	{:else if !items.length && !failed}
 		<div class="text-xs text-secondary text-center py-2 px-3" role="status">
-			No {resultKind} found{catalog.picks.allowed ? ' in your allowed integrations' : ''}.
+			{#if approvalHome}
+				No matching integration approvals.
+			{:else}
+				No {resultKind} found{catalog.picks.allowed ? ' in your allowed integrations' : ''}.
+			{/if}
 		</div>
 	{/if}
 	{#if !hasMore && !pending && !failed && (!mixed || items.length)}

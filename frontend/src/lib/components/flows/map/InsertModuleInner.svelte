@@ -115,6 +115,7 @@
 	const hasHub = $derived(hubEnabled && selectedKind !== 'preprocessor')
 	const source = $derived.by((): StepSource => {
 		if (groupEntries || ['home', 'aiagent', 'aisandbox'].includes(page.name)) return 'quick'
+		if (page.name === 'approval' && !page.tab && (hasHub || !composeOnlyFlows)) return 'quick'
 		if (page.name === 'workspace' || page.tab === 'workspace') return 'workspace'
 		if ((page.name === 'inline' || page.tab === 'inline') && !composeOnlyFlows) return 'inline'
 		if (hasHub) return 'hub'
@@ -138,7 +139,10 @@
 	let workspacePicker = $state<WorkspaceScriptPickerQuick>()
 	const folder = $derived(workspacePicker?.getBreadcrumb())
 	const showSourceTabs = $derived(
-		selectedKind !== 'script' && hubView === 'home' && (hasHub || !composeOnlyFlows)
+		selectedKind !== 'script' &&
+			selectedKind !== 'approval' &&
+			hubView === 'home' &&
+			(hasHub || !composeOnlyFlows)
 	)
 	const atRoot = $derived(page.name === 'home')
 	const funcDesc = $derived(searchText ?? '')
@@ -479,7 +483,7 @@
 			)
 			if (aiEntries.length)
 				entries.push({
-					label: 'AI',
+					label: 'AI steps',
 					hint:
 						customUi?.aiAgent === false
 							? 'Sandboxes'
@@ -551,13 +555,13 @@
 			case 'branches':
 				return 'Branches'
 			case 'ai':
-				return 'AI'
+				return 'AI steps'
 			case 'aiagent':
 				return 'AI Agent'
 			case 'aisandbox':
 				return 'AI Sandbox'
 			case 'approval':
-				return 'Ask for approval'
+				return source === 'workspace' ? 'Workspace approvals' : 'Ask for approval'
 			case 'trigger':
 				return 'Triggers'
 			case 'failure':
@@ -576,8 +580,10 @@
 			return hubEnabled ? 'Search steps, scripts and integrations' : 'Search steps and scripts'
 		}
 		if (hubView === 'integrations') return 'Search integrations'
-		if (typeof hubView === 'object')
+		if (typeof hubView === 'object') {
+			if (selectedKind === 'approval') return `Search ${title} approvals`
 			return `Search ${title} ${selectedKind === 'trigger' ? 'triggers' : 'steps'}`
+		}
 		if (page.name === 'loops' || page.name === 'branches') return `Search ${page.name}`
 		if (page.name === 'ai') return 'Search AI steps'
 		if (page.name === 'aiagent') return 'Search saved agents'
@@ -638,7 +644,8 @@
 	id="flow-editor-insert-module"
 	data-step-home={atStepHome || undefined}
 	class="flex flex-col h-full min-h-0 gap-1 max-w-full overflow-clip [overflow-clip-margin:8px] [&_[role=option]]:duration-0 [&_[role=presentation]]:duration-0 {atStepHome ||
-	typeof hubView === 'object'
+	typeof hubView === 'object' ||
+	page.name === 'approval'
 		? '[@media(max-height:544px)]:[&_[data-step-result]]:h-7 [@media(max-height:544px)]:[&_[data-step-list]]:py-0'
 		: ''} {small ? 'w-[420px]' : 'w-[460px]'}"
 	onwheel={(e) => {
@@ -692,7 +699,7 @@
 						if (openScriptSettings) picker?.querySelector('[data-step-list]')?.scrollTo(0, 0)
 					}}
 				/>
-			{:else if source === 'hub' || source === 'workspace' || page.name === 'aiagent' || (atRoot && query)}
+			{:else if source === 'hub' || source === 'workspace' || page.name === 'approval' || page.name === 'aiagent' || (atRoot && query)}
 				<RefreshButton
 					size="sm"
 					loading={loadingResults}
@@ -875,7 +882,7 @@
 						{selectedKind}
 						{source}
 						disableAi={disableAi || toolMode || !flowEditorContext?.canWriteFlow?.()}
-						navigation={entries.length ? navigation : undefined}
+						navigation={atRoot && entries.length ? navigation : undefined}
 						onHighlight={(row) => {
 							inspect(row)
 							input?.focus()
@@ -885,7 +892,13 @@
 						includeApprovals={browseSteps}
 						{includeFailures}
 						{openHub}
-						showWorkspace={() => open({ name: 'workspace' }, funcDesc)}
+						showWorkspace={() =>
+							open(
+								page.name === 'approval'
+									? { name: 'approval', tab: 'workspace' }
+									: { name: 'workspace' },
+								funcDesc
+							)}
 						{funcDesc}
 						workspace={ws ?? ''}
 						{showFlows}

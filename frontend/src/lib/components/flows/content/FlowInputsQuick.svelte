@@ -90,9 +90,10 @@
 	const customUi = getContext<FlowBuilderWhitelabelCustomUi | undefined>('customUi')
 
 	const query = $derived(funcDesc.trim().toLowerCase())
-	const quick = $derived(source === 'quick' && !query)
-	const mixed = $derived(source === 'quick' && !!query)
-	const hub = $derived(hasHub && (source === 'hub' || mixed))
+	const home = $derived(source === 'quick' && selectedKind === 'script')
+	const approvals = $derived(source === 'quick' && selectedKind === 'approval')
+	const mixed = $derived(home && !!query)
+	const hub = $derived(hasHub && (source === 'hub' || mixed || approvals))
 	const inline = $derived((source === 'inline' || source === 'quick') && !composeOnlyFlows)
 	const integrationKinds = $derived.by(() => {
 		const kinds: HubScriptKind[] = []
@@ -182,7 +183,7 @@
 		return examples.join(', ') + (remaining ? ` +${remaining}` : '')
 	})
 	const shortcuts = $derived.by(() => {
-		if (!quick) return []
+		if (!home || query) return []
 		if (!hasHub) return quickPicks(languages, [], recent.recent)
 		const apps =
 			catalog.status === 'ok'
@@ -235,9 +236,7 @@
 	})
 
 	const aiSandboxRows = $derived(
-		mixed && inline && selectedKind === 'script' && customUi?.aiSandbox !== false
-			? matchingAiSandboxes
-			: []
+		mixed && inline && customUi?.aiSandbox !== false ? matchingAiSandboxes : []
 	)
 </script>
 
@@ -282,10 +281,32 @@
 	{/if}
 {/snippet}
 
+{#snippet workspaceResults()}
+	<WorkspaceScriptPickerQuick
+		{workspace}
+		{includeTriggers}
+		{showFlows}
+		{workspaceAgents}
+		filter={funcDesc}
+		kind={approvals ? 'approval' : 'all'}
+		showAll={showWorkspace}
+		{selected}
+		on:pickScript
+		on:pickFlow
+		hideEmpty={hub ||
+			!!navigation ||
+			!!availableScripts.length ||
+			!!aiSandboxRows.length ||
+			showAiRows}
+		{refreshCount}
+	/>
+{/snippet}
+
 <div
 	data-step-list
 	id="flow-editor-flow-atoms"
-	class="overflow-auto grow min-w-0 py-1 gap-1 flex flex-col {typeof hubView === 'object'
+	class="overflow-auto grow min-w-0 py-1 gap-1 flex flex-col {typeof hubView === 'object' ||
+	approvals
 		? '[@media(max-height:544px)]:gap-0'
 		: ''} {shortcuts.length ? '-mx-2 px-2.5' : 'px-0.5'}"
 >
@@ -313,14 +334,14 @@
 			{/each}
 		</QuickAccessRow>
 	{/if}
-	{#if source === 'quick'}
+	{#if approvals}
+		{@render workspaceResults()}
+	{:else if home}
 		{@render navigation?.({ hub: integrationIcons, inline: languageHint })}
 	{/if}
-	{#if !quick && (availableScripts.length || source === 'inline')}
-		{#if mixed}
-			<div class="h-6 shrink-0 px-3 flex items-center text-xs font-medium text-secondary"
-				>New script</div
-			>
+	{#if (!home || query) && (availableScripts.length || source === 'inline')}
+		{#if mixed || approvals}
+			<h3 class="h-6 shrink-0 px-3 flex items-center text-xs font-normal text-hint">New script</h3>
 		{/if}
 		{#if openScriptSettings}
 			<div class="p-2">
@@ -360,24 +381,7 @@
 	{/if}
 
 	{#if mixed}
-		<WorkspaceScriptPickerQuick
-			{workspace}
-			{includeTriggers}
-			{showFlows}
-			{workspaceAgents}
-			filter={funcDesc}
-			kind="all"
-			showAll={showWorkspace}
-			{selected}
-			on:pickScript
-			on:pickFlow
-			hideEmpty={hub ||
-				!!navigation ||
-				!!availableScripts.length ||
-				!!aiSandboxRows.length ||
-				showAiRows}
-			{refreshCount}
-		/>
+		{@render workspaceResults()}
 	{/if}
 	{#if hub && selectedKind !== 'preprocessor'}
 		<PickHubScriptQuick
