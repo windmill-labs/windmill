@@ -61,6 +61,57 @@ async fn test_role_without_code_cannot_load_secrets(db: Pool<Postgres>) -> anyho
         assert!(!body.contains(SECRET), "operator on {path} got the secret");
     }
 
+    // The AI proxy would send the secret to a base URL the caller picked.
+    for (token, refused) in [("SECRET_TOKEN_3", true), ("SECRET_TOKEN_2", false)] {
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/ai/proxy/chat/completions"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("X-Provider", "openai")
+            .header(
+                "X-Resource-Value",
+                r#"{"api_key":"$var:u/test-user/sec","base_url":"http://127.0.0.1:9"}"#,
+            )
+            .body("{}")
+            .send()
+            .await?;
+        let body = resp.text().await?;
+        assert_eq!(
+            body.contains("cannot load secret values"),
+            refused,
+            "AI proxy with {token}: {body}"
+        );
+    }
+
+    // A run reads the secrets it uses through its job token, whoever started it.
+    set_jwt_secret().await;
+    let job_token = windmill_common::auth::create_jwt_token(
+        windmill_common::db::Authed {
+            email: "test3@windmill.dev".to_string(),
+            username: "test-user-3".to_string(),
+            is_admin: false,
+            is_operator: true,
+            groups: vec![],
+            folders: vec![],
+            scopes: None,
+            token_prefix: None,
+            mcp_client: None,
+            capabilities: Some(windmill_common::roles::RoleCapabilities::NONE),
+        },
+        "test-workspace",
+        3600,
+        Some(queued_job_id(&db).await),
+        None,
+        None,
+        None,
+    )
+    .await?;
+    let (status, body) = get(&base, "variables/get_value/u/test-user/sec", &job_token).await;
+    assert_eq!(status, 200, "operator's job token: {body}");
+    assert!(
+        body.contains(SECRET),
+        "operator's job token lost the secret"
+    );
+
     // Not asking to decrypt keeps the metadata readable.
     let (status, body) = get(&base, "variables/get/u/test-user/sec", "SECRET_TOKEN_3").await;
     assert_eq!(status, 200, "{body}");

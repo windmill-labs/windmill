@@ -524,9 +524,7 @@ mod git_sync_script_version_tests {
         let init = |id: u32| format!("hub/{id}/git-sync-init-repository-windmill");
         assert!(argument_lists(&init(30864)));
         assert!(!argument_lists(&init(30863)));
-        assert!(argument_lists(
-            "hub/30452/git-sync-review-pull-request-windmill"
-        ));
+        assert!(argument_lists("hub/30452/git-sync-review-pull-request-windmill"));
         assert!(!argument_lists("hub/40000/some-other-script"));
         assert!(!argument_lists("f/40000/sync-script-to-git-repo-windmill"));
         assert!(!argument_lists("f/sync/new_sync"));

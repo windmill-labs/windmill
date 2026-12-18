@@ -219,3 +219,34 @@ async fn test_mcp_call_tool_token_not_exfiltrated(db: Pool<Postgres>) -> anyhow:
 
     Ok(())
 }
+
+/// A member whose role cannot load secrets, but can read one, must not point a server they edit
+/// at it: the token would go to the address they chose.
+#[sqlx::test(fixtures("base", "mcp_token_exfil"))]
+async fn test_mcp_token_not_sent_for_role_without_code(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+
+    insert_locked_secret(&db).await?;
+    sqlx::query(
+        "UPDATE variable SET extra_perms = '{\"u/test-user-3\": false}'
+         WHERE workspace_id = 'test-workspace' AND path = 'f/locked/secret_token'",
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "UPDATE usr SET operator = true WHERE workspace_id = 'test-workspace' AND username = 'test-user-3'",
+    )
+    .execute(&db)
+    .await?;
+
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace/resources/mcp_tools",
+        server.addr.port()
+    );
+    let (status, body) = list_tools(&base, RESOURCE_PATH, "SECRET_TOKEN_3").await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("cannot load secret values"), "{body}");
+    assert!(!body.contains(SECRET_VALUE), "{body}");
+    Ok(())
+}
