@@ -120,6 +120,7 @@ mod indexer_oss;
 mod integration;
 mod internal_db;
 mod live_migrations;
+mod run_approval;
 mod runnables;
 #[cfg(all(feature = "private", feature = "parquet"))]
 pub mod s3_proxy_ee;

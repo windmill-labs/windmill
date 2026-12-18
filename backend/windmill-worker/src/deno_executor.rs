@@ -1038,7 +1038,7 @@ pub fn generate_dedicated_worker_wrapper(inner_content: &str) -> Result<String> 
         if (line.startsWith("execd_preprocess:")) {{
             const argsJson = line.slice("execd_preprocess:".length);
             if (typeof preprocessor !== 'function') {{
-                console.log("wm_res[error]:" + JSON.stringify({{ message: "preprocessor function is missing", name: "Error" }}) + '\n');
+                console.log(__wmRes + "[error]:" + JSON.stringify({{ message: "preprocessor function is missing", name: "Error" }}) + '\n');
                 continue;
             }}
             try {{
@@ -1047,13 +1047,13 @@ pub fn generate_dedicated_worker_wrapper(inner_content: &str) -> Result<String> 
                     return [ {pre_spread} ];
                 }}
                 const preprocessedArgs: any = await preprocessor(...preArgsObjToArr(parsedArgs));
-                console.log("wm_res[preprocessed_args]:" + JSON.stringify(preprocessedArgs ?? {{}}, (key, value) => typeof value === 'undefined' ? null : value) + '\n');
+                console.log(__wmRes + "[preprocessed_args]:" + JSON.stringify(preprocessedArgs ?? {{}}, (key, value) => typeof value === 'undefined' ? null : value) + '\n');
                 let {{ {spread} }} = preprocessedArgs ?? {{}};
                 {dates}
                 let res: any = await main(...[ {spread} ]);
-                console.log("wm_res[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value) + '\n');
+                console.log(__wmRes + "[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value) + '\n');
             }} catch (e) {{
-                console.log("wm_res[error]:" + JSON.stringify({{ message: e.message, name: e.name, stack: e.stack }}) + '\n');
+                console.log(__wmRes + "[error]:" + JSON.stringify({{ message: e.message, name: e.name, stack: e.stack }}) + '\n');
             }}
             continue;
         }}"#
@@ -1070,6 +1070,9 @@ import {{ main }} from "./main.ts";
 BigInt.prototype.toJSON = function () {{
     return this.toString();
 }};
+
+// Results are told from the job's own output by a marker the worker sends first.
+let __wmRes = "wm_res";
 
 console.log('start\n');
 
@@ -1091,6 +1094,10 @@ for await (const chunk of Deno.stdin.readable) {{
             _wmSetJobEnv(line.slice("env:".length));
             continue;
         }}
+        if (line.startsWith("marker:")) {{
+            __wmRes = line.slice("marker:".length);
+            continue;
+        }}
         {preprocessor_logic}
         if (line.startsWith("execd:")) {{
             const argsJson = line.slice("execd:".length);
@@ -1098,9 +1105,9 @@ for await (const chunk of Deno.stdin.readable) {{
                 let {{ {spread} }} = JSON.parse(argsJson)
                 {dates}
                 let res: any = await main(...[ {spread} ]);
-                console.log("wm_res[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value) + '\n');
+                console.log(__wmRes + "[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value) + '\n');
             }} catch (e) {{
-                console.log("wm_res[error]:" + JSON.stringify({{ message: e.message, name: e.name, stack: e.stack }}) + '\n');
+                console.log(__wmRes + "[error]:" + JSON.stringify({{ message: e.message, name: e.name, stack: e.stack }}) + '\n');
             }}
             continue;
         }}

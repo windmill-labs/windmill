@@ -81,17 +81,17 @@ fn check_parse_limits(sql: &str) -> Result<usize, String> {
         return Err(format!(
             "a SQL statement nests expressions {nesting} deep, over the limit of {max_nesting} \
              (each bracket or CASE counts 1, and 2 when led by CAST, CASE, NOT, INTERVAL or a \
-             similar keyword; move inner expressions into common table expressions, or raise \
-             the limit with the SQL_PARSER_MAX_NESTING environment variable)"
+             similar keyword): move inner expressions into common table expressions (an \
+             instance administrator can raise this limit)"
         ));
     }
     let terms = deepest_statement_terms(&tokens);
     let limit = max_statement_terms();
     if terms > limit {
         return Err(format!(
-            "a SQL statement chains {terms} operators and names, over the limit of {limit} \
-             (split it into several statements or common table expressions, or raise the limit \
-             with the PARSER_MAX_STACK_BYTES environment variable)"
+            "a SQL statement chains {terms} operators and names, over the limit of {limit}: \
+             split it into several statements or common table expressions (an instance \
+             administrator can raise this limit)"
         ));
     }
     Ok(terms)
@@ -141,10 +141,11 @@ mod tests {
             "POSITION(",
             "INTERVAL ",
             "f(a := ",
+            "NOT -",
         ] {
             let sql = format!("SELECT {}1", unit.repeat(40));
             let err = on_sql_parser_stack(&sql, || ()).unwrap_err();
-            assert!(err.contains("SQL_PARSER_MAX_NESTING"), "{err}");
+            assert!(err.contains("nests expressions"), "{err}");
         }
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
@@ -154,6 +155,8 @@ mod tests {
         let nested = "SELECT CASE WHEN a IN (SELECT b FROM t WHERE NOT EXISTS (SELECT 1 FROM u \
             WHERE u.x = CAST(coalesce(nullif(trim(t.y), ''), '0') AS INT))) THEN 1 ELSE 0 END";
         assert!(on_sql_parser_stack(nested, || ()).is_ok());
+        let signs = format!("SELECT a + b{} + -(-c) AS x, -1", " * -1".repeat(40));
+        assert!(on_sql_parser_stack(&signs, || ()).is_ok());
         let deep = "CAST(".repeat(200);
         let in_literals =
             format!("SELECT '{deep}', \"{deep}\", $q${deep}$q$ -- {deep}\n/* {deep} */");

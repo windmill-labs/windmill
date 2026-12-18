@@ -5617,8 +5617,7 @@ async fn push_next_flow_job(
         {
             // A step with its own on-behalf-of carries a cached dispatch address, up to one
             // notify poll stale; accepted, see `get_email_from_permissioned_as`.
-            let is_super_admin =
-                windmill_common::auth::is_super_admin_email(&mut *tx, email).await?;
+            let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(email);
             check_tag_written_as_available_for_push(
                 db,
                 &flow_job.workspace_id,

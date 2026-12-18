@@ -1,10 +1,8 @@
 <script lang="ts">
 	import { untrack } from 'svelte'
-	import { stopPropagation, createBubbler } from 'svelte/legacy'
-
-	const bubble = createBubbler()
 	import { ArrowRight } from 'lucide-svelte'
 	import { Button } from './common'
+	import TextInput from './text_input/TextInput.svelte'
 	import { forbiddenIds } from './flows/idUtils'
 	import { slide } from 'svelte/transition'
 
@@ -28,84 +26,77 @@
 		label = 'Component ID',
 		value = $bindable(initialId),
 		buttonText = '',
-		btnClasses = '!p-1 !w-[34px] !ml-1',
+		btnClasses = '',
 		acceptUnderScores = false,
 		onSave,
 		onClose
 	}: Props = $props()
 
-	let error = $state('')
-	const regex = untrack(() => acceptUnderScores) ? /^[a-zA-Z][a-zA-Z0-9_]*$/ : /^[a-zA-Z][a-zA-Z0-9]*$/
+	const regex = untrack(() => acceptUnderScores)
+		? /^[a-zA-Z][a-zA-Z0-9_]*$/
+		: /^[a-zA-Z][a-zA-Z0-9]*$/
 
-	function validateId(id: string, reservedIds: string[], reservedPrefixes: string[]) {
-		if (id == initialId) {
-			error = ''
-			return
-		}
-		if (!regex.test(value)) {
-			error = 'The ID must include only letters and numbers and start with a letter'
-		} else if (forbiddenIds.includes(value)) {
-			error = 'This ID is reserved'
-		} else if (reservedPrefixes.some((prefix) => value.startsWith(prefix))) {
-			error = 'This ID uses a reserved prefix'
-		} else if (reservedIds.some((rid) => rid === value)) {
-			error = 'This ID is already in use'
-		} else {
-			error = ''
-		}
+	function validateId(id: string, reservedIds: string[], reservedPrefixes: string[]): string {
+		if (id == initialId) return ''
+		if (!regex.test(id))
+			return 'The ID must include only letters and numbers and start with a letter'
+		if (forbiddenIds.includes(id)) return 'This ID is reserved'
+		if (reservedPrefixes.some((prefix) => id.startsWith(prefix)))
+			return 'This ID uses a reserved prefix'
+		if (reservedIds.some((rid) => rid === id)) return 'This ID is already in use'
+		return ''
 	}
 
-	let inputDiv: HTMLInputElement | undefined = $state(undefined)
+	let error = $derived(validateId(value, reservedIds, reservedPrefixes))
+
+	let input: TextInput | undefined = $state(undefined)
 
 	$effect(() => {
-		validateId(value, reservedIds, reservedPrefixes)
-	})
-	$effect(() => {
-		inputDiv?.focus()
+		input?.focus()
 	})
 </script>
 
-<label class="block text-primary">
+<label class="flex flex-col gap-1">
 	{#if label != ''}
-		<div class="pb-1 text-sm text-secondary">{label}</div>
+		<span class="text-xs font-semibold text-emphasis">{label}</span>
 	{/if}
-	<div class="flex w-full">
-		<input
-			bind:this={inputDiv}
-			type="text"
+	<div class="flex w-full items-center gap-1">
+		<TextInput
+			bind:this={input}
 			bind:value
-			class="!w-auto grow"
-			onclick={stopPropagation(() => {})}
-			onkeydown={(e) => {
-				e.stopPropagation()
-				let key = e.key
-				if (key === 'Enter' && error === '' && value !== initialId) {
-					onSave({ oldId: initialId, newId: value })
-				} else if (key == 'Escape') {
-					onClose?.()
+			class="grow"
+			error={error != ''}
+			inputProps={{
+				onclick: (e) => e.stopPropagation(),
+				onkeypress: (e) => e.stopPropagation(),
+				onkeydown: (e) => {
+					e.stopPropagation()
+					if (e.key === 'Enter' && error === '' && value !== initialId) {
+						onSave({ oldId: initialId, newId: value })
+					} else if (e.key == 'Escape') {
+						onClose?.()
+					}
 				}
 			}}
-			onkeypress={stopPropagation(bubble('keypress'))}
 		/>
 		<Button
-			size="xs"
-			color="blue"
+			unifiedSize="md"
+			variant="accent"
 			buttonType="button"
 			{btnClasses}
 			aria-label="Save ID"
+			iconOnly={buttonText == ''}
+			endIcon={{ icon: ArrowRight }}
 			disabled={error != '' || value === initialId}
 			onclick={() => {
 				onSave({ oldId: initialId, newId: value })
 			}}
 		>
-			{buttonText}<ArrowRight size={18} />
+			{buttonText}
 		</Button>
 	</div>
 	{#if error != ''}
-		<div
-			transition:slide|local={{ duration: 100 }}
-			class="w-full text-sm text-red-600 whitespace-pre-wrap pt-1"
-		>
+		<div transition:slide|local={{ duration: 100 }} class="w-full text-2xs text-red-500">
 			{error}
 		</div>
 	{/if}

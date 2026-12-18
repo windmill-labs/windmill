@@ -139,6 +139,7 @@ pub mod queue_metrics;
 pub mod result_stream;
 pub mod roles;
 pub mod runnable_job_stats;
+pub mod runnable_access;
 pub mod runnable_ref;
 pub mod runnable_settings;
 pub mod runnables;
@@ -188,6 +189,9 @@ pub const DEFAULT_SERVICE_LOG_RETENTION_SECS: i64 = 60 * 60 * 24 * 14; // 2 week
 pub const DEFAULT_OTEL_TRACES_RETENTION_SECS: i64 = 60 * 60 * 24 * 7; // 1 week retention period for HTTP request spans
 pub const DEFAULT_AI_SHARED_ARTIFACT_RETENTION_SECS: i64 = 60 * 60 * 24 * 30;
 pub const WM_DEPLOYERS_GROUP: &str = "wm_deployers";
+/// Its members, besides workspace admins, publish the DuckDB macro libraries every DuckDB job of
+/// the workspace loads.
+pub const WM_MACROS_GROUP: &str = "wm_macros";
 /// Cached results are stored as `cache` resources under `g/<RESULT_CACHE_GROUP>/`.
 pub const RESULT_CACHE_GROUP: &str = "results";
 /// Groups Windmill defines and grants permissions to, some created lazily (`ON CONFLICT DO
@@ -195,6 +199,7 @@ pub const RESULT_CACHE_GROUP: &str = "results";
 /// inherit those grants.
 pub const RESERVED_GROUP_NAMES: &[&str] = &[
     WM_DEPLOYERS_GROUP,
+    WM_MACROS_GROUP,
     RESULT_CACHE_GROUP,
     "error_handler",
     "success_handler",
@@ -332,6 +337,21 @@ pub fn canonical_base_url(input: &str) -> String {
 /// Checks if the user is allowed to preserve on_behalf_of values (admin or deployer).
 pub fn can_preserve_on_behalf_of(authed: &impl db::Authable) -> bool {
     authed.is_admin() || authed.groups().iter().any(|g| g == &WM_DEPLOYERS_GROUP)
+}
+
+/// Whether `authed` may publish, change or remove a DuckDB macro library: its macros and setup run
+/// in every DuckDB job of the workspace that calls one, as that job's identity.
+pub fn can_publish_macros(authed: &impl db::Authable) -> bool {
+    authed.is_admin() || authed.groups().iter().any(|g| g == WM_MACROS_GROUP)
+}
+
+/// The refusal for a caller who fails [`can_publish_macros`].
+pub fn macro_publish_refused(path: &str) -> error::Error {
+    error::Error::PermissionDenied(format!(
+        "{path} publishes DuckDB macros, which only workspace admins and members of the \
+         {WM_MACROS_GROUP} group can deploy, change or remove. A workspace admin can add you to \
+         {WM_MACROS_GROUP}."
+    ))
 }
 
 /// Checks if on-behalf-of preservation actually happened (the target user differs from the acting user).

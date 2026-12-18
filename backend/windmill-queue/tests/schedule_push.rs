@@ -407,6 +407,10 @@ mod schedule_push {
     // checkout hangs until the acquire timeout.
     #[sqlx::test(migrations = "../migrations", fixtures("base", "schedule_push"))]
     async fn test_push_holds_one_connection(db: Pool<Postgres>) -> anyhow::Result<()> {
+        // The tagged script's tag must pass the custom tag check, so the push takes that path.
+        windmill_common::worker::CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(
+            windmill_common::worker::CustomTags::from(vec!["custom-tag".to_string()]),
+        ));
         let one = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
             .acquire_timeout(std::time::Duration::from_secs(5))

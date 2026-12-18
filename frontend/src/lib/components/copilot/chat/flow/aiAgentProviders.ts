@@ -51,9 +51,29 @@ const DECISION_ONLY_KINDS: readonly string[] = ['typesafe', 'cloudflare']
 
 /** The models of OpenAI's and Gemini's Decisions APIs, which an `openai` or `googleai` resource
  * serves next to its chat models: the kinds both step types run on. */
-const CHAT_KIND_DECISION_MODELS: Readonly<Record<string, { model: string; api: string }>> = {
-	openai: { model: 'gpt-6-luna', api: "OpenAI's Decisions API" },
-	googleai: { model: 'gemini-decision-1', api: "Gemini's Decisions API" }
+const CHAT_KIND_DECISION_MODELS: Readonly<
+	Record<string, { models: readonly string[]; api: string }>
+> = {
+	openai: { models: ['gpt-6-luna'], api: "OpenAI's Decisions API" },
+	googleai: { models: ['gemini-decision-2', 'gemini-decision-1'], api: "Gemini's Decisions API" }
+}
+
+function backticked(models: readonly string[]): string {
+	return models.map((m) => `\`${m}\``).join(' or ')
+}
+
+/** For a decision step on a kind that serves chat models too, the issue when `model` is not one
+ * its Decisions API is known to serve. */
+function unknownDecisionModel(
+	decision: { models: readonly string[]; api: string },
+	model: string
+): ProviderIssue | undefined {
+	return decision.models.includes(model)
+		? undefined
+		: {
+				message: `model "${model}" is not a model ${decision.api} is known to serve (${decision.models.map((m) => `"${m}"`).join(', ')})`,
+				blocking: false
+			}
 }
 
 /** The providers an AI decision step runs on. */
@@ -242,7 +262,7 @@ This workspace has none, so an AI agent step has no model to run on. ${
 		? ''
 		: '\nThis list is incomplete: the workspace has AI provider resources that are not shown.'
 	const decisionLine = catalog.options.some((o) => DECISION_PROVIDER_KINDS.includes(o.kind))
-		? `\nA \`typesafe\` or \`cloudflare\` resource serves AI decision steps only. AI decision steps run on those, on an \`openai\` resource with model \`${CHAT_KIND_DECISION_MODELS.openai.model}\` or on a \`googleai\` resource with model \`${CHAT_KIND_DECISION_MODELS.googleai.model}\`, and on nothing else.`
+		? `\nA \`typesafe\` or \`cloudflare\` resource serves AI decision steps only. AI decision steps run on those, on an \`openai\` resource with model ${backticked(CHAT_KIND_DECISION_MODELS.openai.models)} or on a \`googleai\` resource with model ${backticked(CHAT_KIND_DECISION_MODELS.googleai.models)}, and on nothing else.`
 		: ''
 	return `${workspaceSection}## AI provider resources in this workspace
 
@@ -277,33 +297,6 @@ export function selectAiAgentProviderCandidates(
 	return candidates.sort(
 		(a, b) => rank(a) - rank(b) || a.resourcePath.localeCompare(b.resourcePath)
 	)
-}
-
-/** What a set of modules needs from the catalog: `needsCatalog` is false when no AI agent step
- * states a provider of its own, and `resourceRefs` are the `$res:` references those steps use. */
-export function collectAiAgentProviderRefs(modules: unknown): {
-	needsCatalog: boolean
-	resourceRefs: string[]
-} {
-	let needsCatalog = false
-	const resourceRefs = new Set<string>()
-	forEachAiAgentModule(modules, (_mod, value) => {
-		if (value.agent) return
-		const transform = value.input_transforms?.provider
-		if (!transform || transform.type !== 'static') return
-		needsCatalog = true
-		const resource = (transform.value as Record<string, unknown> | undefined)?.resource
-		if (typeof resource === 'string' && resource !== WORKSPACE_MODELS_RESOURCE) {
-			resourceRefs.add(resource)
-		}
-	})
-	return { needsCatalog, resourceRefs: [...resourceRefs] }
-}
-
-/** Tool-result suffix for provider findings that did not block the write. Empty when there are none. */
-export function formatAiAgentProviderWarnings(warnings: string[]): string {
-	if (warnings.length === 0) return ''
-	return `\n\nAI agent provider warnings:\n${warnings.join('\n')}`
 }
 
 function knownOptionsHint(catalog: AiAgentProviderCatalog): string {
@@ -348,11 +341,8 @@ function checkWorkspaceModel(
 	if (!found) {
 		return blocking(`model "${model}" of kind "${kind}" is not enabled in the AI settings`)
 	}
-	if (stepType === 'aidecision' && model !== CHAT_KIND_DECISION_MODELS.openai.model) {
-		return {
-			message: `model "${model}" is not the model ${CHAT_KIND_DECISION_MODELS.openai.api} is known to serve, "${CHAT_KIND_DECISION_MODELS.openai.model}"`,
-			blocking: false
-		}
+	if (stepType === 'aidecision') {
+		return unknownDecisionModel(CHAT_KIND_DECISION_MODELS.openai, model)
 	}
 	return undefined
 }
@@ -429,14 +419,9 @@ function checkProviderValue(
 	}
 	// An OpenAI or Google AI resource lists its chat models, which says nothing about its decision
 	// model.
-	const decisionModel = CHAT_KIND_DECISION_MODELS[kind]
-	if (stepType === 'aidecision' && decisionModel) {
-		return model === decisionModel.model
-			? undefined
-			: {
-					message: `model "${model}" is not the model ${decisionModel.api} is known to serve, "${decisionModel.model}"`,
-					blocking: false
-				}
+	const decision = CHAT_KIND_DECISION_MODELS[kind]
+	if (stepType === 'aidecision' && decision) {
+		return unknownDecisionModel(decision, model)
 	}
 	if (match.modelsAreLive && !match.models.ids.includes(model)) {
 		return {

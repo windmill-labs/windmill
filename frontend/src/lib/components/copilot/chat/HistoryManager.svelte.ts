@@ -694,13 +694,9 @@ export default class HistoryManager {
 					: derivedTitle.trim() && derivedTitle !== IMAGE_OMITTED_PLACEHOLDER
 						? derivedTitle
 						: imageFallback || existingTitle || ''
-			// we don't want to save the snapshot in the history
 			const updatedChat = {
 				actualMessages: $state.snapshot(messages),
-				displayMessages: $state.snapshot(displayMessages).map((m) => ({
-					...m,
-					snapshot: undefined
-				})),
+				displayMessages: $state.snapshot(displayMessages),
 				title,
 				id: this.currentChatId,
 				lastModified: Date.now(),

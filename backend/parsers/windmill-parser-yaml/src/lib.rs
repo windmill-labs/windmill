@@ -101,8 +101,9 @@ fn check_alias_expansion(source: &str, budget: usize, max_nesting: usize) -> any
                         "YAML aliases expand to more than {limit} nodes, the larger of \
                          {budget} and {MAX_ALIAS_EXPANSION_RATIO} times the {written_nodes} \
                          nodes written so far: anchors that reference other anchors grow \
-                         exponentially. The fixed part is set by the environment variable \
-                         {MAX_ALIAS_EXPANDED_NODES_ENV} on servers and workers."
+                         exponentially. Write the repeated content out, or use anchors that do \
+                         not reference other anchors (an instance administrator can raise this \
+                         limit)."
                     ));
                 }
                 Some((size, 0, height))
@@ -131,8 +132,7 @@ fn check_alias_expansion(source: &str, budget: usize, max_nesting: usize) -> any
 fn nesting_error(max_nesting: usize) -> anyhow::Error {
     anyhow!(
         "YAML nests sequences and mappings more than {max_nesting} levels deep, aliases \
-         included. The limit is set by the environment variable {MAX_NESTING_ENV} on servers \
-         and workers."
+         included. Flatten the document (an instance administrator can raise this limit)."
     )
 }
 

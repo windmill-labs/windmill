@@ -329,6 +329,16 @@ export const settings: Record<string, Setting[]> = {
 			hideInQuickSetup: true
 		},
 		{
+			label: 'Static websites on the instance address',
+			description:
+				'When enabled, HTTP routes that serve a static website run as pages of this instance, so their scripts act with the Windmill session of whoever opens them: anyone who can edit such a route or write to the folder it serves can then act as its signed-in visitors. When disabled, they are served in a sandbox: they still load, but cannot use cookies, local storage or the visitor’s session. Static websites in forks are always sandboxed.',
+			key: 'static_websites_on_instance_origin',
+			fieldType: 'boolean',
+			storage: 'setting',
+			ee_only: '',
+			hideInQuickSetup: true
+		},
+		{
 			label: 'HTTP route default allowed origins',
 			description:
 				'Origins that HTTP routes allow to call them from a browser when the route sets none of its own. A route overrides this with its own list, and opts out entirely by setting its allowed origins to *. Leave unset for no instance-wide default, so every route is callable from any origin unless it restricts itself.',

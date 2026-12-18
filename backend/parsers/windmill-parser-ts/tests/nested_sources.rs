@@ -62,7 +62,7 @@ fn deeply_nested_sources_fail_or_parse_without_aborting() {
         "x => ".repeat(200_000)
     ))
     .unwrap_err();
-    assert!(err.contains("PARSER_MAX_STACK_BYTES"), "{err}");
+    assert!(err.contains("MiB of stack"), "{err}");
 
     let err = signature_json(format!(
         "export function main(x = {}1{}) {{}}",

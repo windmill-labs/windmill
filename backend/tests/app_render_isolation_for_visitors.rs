@@ -25,6 +25,19 @@ async fn embed_sandbox(url: &str, token: Option<&str>) -> anyhow::Result<bool> {
         .expect("embed-token response must say how to render"))
 }
 
+/// Only an app that was not isolated when new apps started running isolated may run
+/// unsandboxed: plant that state on the app under test.
+async fn unsandbox(db: &Pool<Postgres>) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE app SET sandbox_optional = true,
+             policy = jsonb_set(policy, '{sandbox}', 'false') WHERE path = $1",
+    )
+    .bind(APP_PATH)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 #[sqlx::test(fixtures("base"))]
 async fn unsandboxed_app_is_isolated_for_non_members(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
@@ -54,11 +67,12 @@ async fn unsandboxed_app_is_isolated_for_non_members(db: Pool<Postgres>) -> anyh
             "path": APP_PATH,
             "summary": "Unsandboxed app",
             "value": {},
-            "policy": { "execution_mode": "anonymous", "triggerables": {}, "sandbox": false }
+            "policy": { "execution_mode": "anonymous", "triggerables": {} }
         }))
         .send()
         .await?;
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    unsandbox(&db).await?;
     let secret = reqwest::Client::new()
         .get(format!("{ws}/apps/secret_of/{APP_PATH}"))
         .header("Authorization", "Bearer SECRET_TOKEN")
@@ -125,6 +139,7 @@ async fn unsandboxed_app_asks_non_deployers_to_trust_it(db: Pool<Postgres>) -> a
         .send()
         .await?;
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    unsandbox(&db).await?;
 
     let secret = reqwest::Client::new()
         .get(format!("{ws}/apps/secret_of/{APP_PATH}"))
@@ -194,6 +209,7 @@ async fn reused_username_is_not_the_deployer(db: Pool<Postgres>) -> anyhow::Resu
         .send()
         .await?;
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    unsandbox(&db).await?;
 
     // test-user leaves, and test2@ is added under the name test-user.
     sqlx::query(

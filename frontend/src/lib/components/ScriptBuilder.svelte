@@ -17,7 +17,16 @@
 		WorkerService
 	} from '$lib/gen'
 	import { inferArgs } from '$lib/infer'
-	import { VERSION_PAGE_SIZE } from '$lib/components/diff_drawer'
+	import { schemaAsEditorMounts } from '$lib/scriptEditorSchema'
+	import { resource } from 'runed'
+	import {
+		diffMenuLabel,
+		prepareDiff,
+		summarizeDiff,
+		VERSION_PAGE_SIZE,
+		type DiffSummary
+	} from '$lib/components/diff_drawer'
+	import EditorDiffButton from './EditorDiffButton.svelte'
 	import {
 		initialCode,
 		canHavePreprocessor,
@@ -76,7 +85,6 @@
 		Bug,
 		CheckCircle,
 		Code,
-		DiffIcon,
 		EllipsisVertical,
 		Network,
 		Rocket,
@@ -167,6 +175,7 @@
 		neverShowMeta = false,
 		diffDrawer = undefined,
 		savedScript = $bindable(undefined),
+		deployedBaseline = undefined,
 		searchParams = new URLSearchParams(),
 		disableHistoryChange = false,
 		customUi = {},
@@ -287,8 +296,71 @@
 	const deployedItem = useDeployedItem(
 		'script',
 		() => opWorkspace,
-		() => deployedRowPath
+		() => deployedRowPath,
+		() => deployedScriptHash
 	)
+	const diffEnabled = $derived(!!diffDrawer && customUi?.topBar?.diff !== false)
+	const diffInMenu = $derived((compactTopbar && !ownsPageHeader) || phoneTopbar)
+	let diffSummary = $state<DiffSummary>()
+
+	const deployedForDiff = $derived.by(() => {
+		const fallback =
+			deployedBaseline ??
+			(inSessionPane && savedScript && 'hash' in savedScript ? savedScript : undefined)
+		const deployed =
+			deployedItem.current ??
+			(deployedItem.lookupFailed &&
+			!deployedPath &&
+			fallback?.workspace_id === opWorkspace &&
+			fallback?.path === deployedRowPath
+				? fallback
+				: undefined)
+		return diffEnabled && deployed && 'content' in deployed && !deployed.draft_only
+			? deployed
+			: undefined
+	})
+
+	const deployedDiff = resource(
+		() => deployedForDiff,
+		async (deployed, _, { signal }) => {
+			if (!deployed) return undefined
+			const prepared = prepareDiff(await deployedScriptDiff(deployed))
+			signal.throwIfAborted()
+			return { deployed, prepared }
+		}
+	)
+
+	$effect(() => {
+		const baseline = deployedDiff.current
+		const deployed = deployedForDiff
+		if (!deployed || !fullyLoaded) {
+			diffSummary = undefined
+			return
+		}
+		if (baseline?.deployed !== deployed) {
+			// A refresh of the same version can keep its count until the comparison is ready.
+			if (
+				baseline?.deployed.hash !== deployed.hash ||
+				baseline?.deployed.path !== deployed.path ||
+				baseline?.deployed.workspace_id !== deployed.workspace_id
+			) {
+				diffSummary = undefined
+			}
+			return
+		}
+		readFieldsRecursively(script)
+		readFieldsRecursively(triggersState.triggers)
+		const preprocessor = selectedInputTab === 'preprocessor'
+		let cancelled = false
+		const timer = setTimeout(async () => {
+			const current = await currentScriptDiff(deployed.ws_error_handler_muted, preprocessor)
+			if (!cancelled) diffSummary = summarizeDiff(baseline.prepared, prepareDiff(current))
+		}, 250)
+		return () => {
+			cancelled = true
+			clearTimeout(timer)
+		}
+	})
 	// Who the deployed script runs as: `savedScript` carries its draft's user.
 	const savedRunAs = $derived(deployedRowPath ? (deployedItem.current ?? savedScript) : savedScript)
 	const offersMute = $derived(customUi?.settingsPanel?.metadata?.disableMute !== true)
@@ -316,14 +388,11 @@
 
 	function getCompactMenuItems(): Item[] {
 		const hasTags = (scriptWorkerTags?.length ?? 0) > 0
-		const isDraftOnly = savedScript?.no_deployed === true
 		return [
-			...(phoneTopbar && customUi?.topBar?.diff != false
+			...(diffEnabled && diffInMenu && diffSummary
 				? [
 						{
-							displayName: 'Diff',
-							icon: DiffIcon,
-							disabled: !savedScript || !diffDrawer || isDraftOnly,
+							displayName: diffMenuLabel(diffSummary),
 							action: () => openDiffDrawer()
 						}
 					]
@@ -351,6 +420,12 @@
 	let open: boolean = $state(false) // Is confirmation modal open
 	let args: Record<string, any> = $state(untrack(() => initialArgs)) // Test args input
 	let selectedInputTab: 'main' | 'preprocessor' | 'diagram' = $state('main')
+	let mainSchemaBeforePreprocessor: NewScript['schema']
+	$effect.pre(() => {
+		if (selectedInputTab === 'preprocessor') {
+			mainSchemaBeforePreprocessor = untrack(() => $state.snapshot(script.schema))
+		}
+	})
 	let hasPreprocessor = $state(false)
 	// Only the script's first deploy takes the folder's default user.
 	// A rename is a create at the new path, so the backend applies that path's folder default too.
@@ -821,7 +896,7 @@
 		}
 	}
 
-	async function syncWithDeployed(opening?: number) {
+	async function syncWithDeployed() {
 		const latestScript = await ScriptService.getScriptByPath({
 			workspace: opWorkspace!,
 			// The draft row's own path, not `initialPath` — that one tracks the path
@@ -831,9 +906,6 @@
 			path: userDraftPath || initialPath
 		})
 
-		// A superseded opening must not write these: the current one would then render
-		// and offer Take latest against the older head.
-		if (opening != null && !diffDrawer?.ownsOpening(opening)) return
 		deployedValue = replaceFalseWithUndefined({
 			...latestScript,
 			workspace_id: undefined,
@@ -1116,27 +1188,16 @@
 	// SDK) can lock the path, which the dialog would let the user change.
 	const offersSharing = $derived(ownsPageHeader || inSessionPane)
 
-	/** Names the version on the deployed side of the diff. Without it the reader is
-	 *  shown two panes and told nothing about what the left one is — which matters
-	 *  most in the stale-draft case, where the whole question is "whose version am I
-	 *  about to overwrite". */
-	function deployedVersionLabel(deployed: any): string | undefined {
-		if (!deployed?.hash) return undefined
-		// `deployedBy` is captured in `syncWithDeployed` before it strips `created_by`.
-		// Only used when the version list is unavailable; otherwise the picker labels it.
-		return `Deployed${deployedBy ? ` by ${deployedBy}` : ''} · latest`
-	}
-
 	/** Deployed versions to offer in the diff picker, newest first. Best-effort: a
 	 *  failure here costs the picker, not the diff, so the drawer still opens on the
 	 *  head. `deployment_msg` is all the history endpoint carries besides the hash. */
 	/** Throws: the drawer says so and lets the reader ask for the same page again. */
 	async function fetchVersionPage(headHash: string | undefined, page: number) {
-		if (!opWorkspace || !userDraftPath) return undefined
+		if (!opWorkspace || !deployedRowPath) return undefined
 		{
 			const history = await ScriptService.getScriptHistoryByPath({
 				workspace: opWorkspace,
-				path: userDraftPath,
+				path: deployedRowPath,
 				page,
 				perPage: VERSION_PAGE_SIZE
 			})
@@ -1189,63 +1250,135 @@
 		if (lastOpening != null) diffDrawer?.abandonOpening(lastOpening)
 	})
 
-	export async function openDiffDrawer() {
-		if (!savedScript) {
-			return
+	function scriptDiffValue(value: Value): Value {
+		return {
+			...value,
+			description: value.description ?? '',
+			tag: value.tag ?? undefined,
+			concurrency_key: value.concurrency_key || undefined,
+			debounce_key: value.debounce_key || undefined,
+			debounce_args_to_accumulate: value.debounce_args_to_accumulate?.length
+				? value.debounce_args_to_accumulate
+				: undefined,
+			lock: undefined,
+			extra_perms: undefined,
+			draft_path: undefined,
+			no_deployed: undefined,
+			has_draft: undefined,
+			deleted: undefined,
+			archived: undefined,
+			marked: undefined,
+			auto_kind: undefined,
+			has_preprocessor: undefined
 		}
+	}
+
+	let normalizedSchema:
+		| {
+				hash: string
+				workspace: string | undefined
+				schema: ReturnType<typeof schemaAsEditorMounts>
+		  }
+		| undefined
+
+	async function deployedScriptDiff(deployed: Script): Promise<Value> {
+		const workspace = opWorkspace
+		if (
+			deployedBaseline?.hash === deployed.hash &&
+			deployedBaseline.path === deployed.path &&
+			deployedBaseline.workspace_id === workspace
+		) {
+			return scriptDiffValue({ ...deployed, schema: deployedBaseline.schema })
+		}
+		// The editor re-infers older schemas on mount. Compare against what it would load.
+		if (
+			!normalizedSchema ||
+			normalizedSchema.hash !== deployed.hash ||
+			normalizedSchema.workspace !== workspace
+		) {
+			normalizedSchema = {
+				hash: deployed.hash,
+				workspace,
+				schema: schemaAsEditorMounts(
+					deployed.language,
+					deployed.content,
+					$state.snapshot(deployed.schema),
+					deployed.kind,
+					true
+				)
+			}
+		}
+		return scriptDiffValue({ ...deployed, schema: await normalizedSchema.schema })
+	}
+
+	async function currentScriptDiff(
+		muted: boolean | undefined,
+		preprocessor: boolean
+	): Promise<Value> {
+		const current = scriptDiffValue({
+			...script,
+			ws_error_handler_muted: muted,
+			draft_triggers: triggersState.getDraftTriggersSnapshot()
+		})
+		if (preprocessor) {
+			// Switching test tabs must not look like a signature edit.
+			// Use the main signature and the input metadata captured before the switch.
+			current.schema = await schemaAsEditorMounts(
+				script.language,
+				script.content,
+				$state.snapshot({
+					...script.schema,
+					properties: mainSchemaBeforePreprocessor?.properties ?? {}
+				}),
+				script.kind,
+				true
+			)
+		}
+		return current
+	}
+
+	export async function openDiffDrawer() {
+		const path = deployedRowPath
+		if (!path) return
 		// The fetches below are awaited, so a reopen (or a path change, which remounts
 		// this editor but not the drawer) while they run must not have the older one
 		// land last. The drawer counts the openings for that reason.
 		const opening = diffDrawer?.beginOpening()
 		lastOpening = opening
 		if (opening == null) return
-		await syncWithDeployed(opening)
-
-		const currentDraftTriggers = structuredClone(triggersState.getDraftTriggersSnapshot())
-
-		const deployed = deployedValue ?? savedScript
-		// `script` comes from the full DB row (since #9351), so it carries `lock`/`extra_perms`
-		// while the deployed side is trimmed in `syncWithDeployed` — null them here to match
-		// that strip. They stay in the shared `cleanValueProperties` so version-to-version and
-		// folder workspace/fork diffs still surface lockfile / sharing-permission changes.
-		const current = {
-			...script,
-			lock: undefined,
-			extra_perms: undefined,
-			draft_triggers: currentDraftTriggers
+		const latest = await deployedItem.refetch()
+		if (!diffDrawer?.ownsOpening(opening) || path !== deployedRowPath) return
+		if (!latest || !('content' in latest)) {
+			sendUserToast('Could not read the deployed script', true)
+			return
 		}
-		if (current.assets && !current.assets.length) delete current.assets
-
+		const deployed = await deployedScriptDiff(latest)
+		const current = await currentScriptDiff(
+			latest.ws_error_handler_muted,
+			selectedInputTab === 'preprocessor'
+		)
 		// Blanking the drawer belongs to the opening that will fill it.
 		if (!diffDrawer?.ownsOpening(opening)) return
 		diffDrawer.openDrawer(opening)
-		const headHash = (deployed as { hash?: string } | undefined)?.hash
+		const headHash = latest.hash
 		const versions = await deployedVersionOptions(headHash)
 		if (!diffDrawer?.ownsOpening(opening)) return
 		diffDrawer.setDiff(
 			{
 				mode: 'normal',
 				deployed,
-				deployedLabel: deployedVersionLabel(deployed),
+				deployedLabel: `Deployed${latest.created_by ? ` by ${latest.created_by}` : ''} · latest`,
 				versions,
 				loadMoreVersions: moreVersionsLoader(headHash),
 				onTakeLatest,
 				draftBase: draftBaseHash,
 				deployedHead: headHash,
 				loadVersion: async (hash) => {
+					if (hash === headHash) return deployed
 					const v = await ScriptService.getScriptByHash({ workspace: opWorkspace!, hash })
-					return replaceFalseWithUndefined({
-						...v,
-						workspace_id: undefined,
-						created_at: undefined,
-						created_by: undefined,
-						extra_perms: undefined,
-						lock: undefined,
-						lock_error_logs: undefined,
-						parent_hashes: undefined
-					})
+					return scriptDiffValue(v)
 				},
-				draft: savedScript['draft'],
+				draft: savedScript?.['draft'],
 				current,
 				aiReview: opWorkspace
 					? { workspaceId: opWorkspace, kind: 'script', path: script.path }
@@ -2245,29 +2378,12 @@
 				{/if}
 			{/snippet}
 			{#snippet diffButton()}
-				{#if customUi?.topBar?.diff != false}
-					{@const isDraftOnly = savedScript?.no_deployed === true}
-					{@const diffDisabled = !savedScript || !diffDrawer || isDraftOnly}
-					{@const diffTitle = isDraftOnly
-						? 'Deploy this script once to compare against the deployed version'
-						: 'Diff'}
-					<!-- A disabled <button> fires no pointer events, so a title/tooltip on it
-						     never shows on hover. pointer-events-none on the button lets the hover
-						     reach this titled wrapper instead. -->
-					<div title={diffTitle} class={diffDisabled ? 'flex cursor-not-allowed' : 'flex'}>
-						<Button
-							variant="default"
-							unifiedSize={headerBtnSize}
-							on:click={() => openDiffDrawer()}
-							disabled={diffDisabled}
-							btnClasses={diffDisabled ? 'pointer-events-none' : undefined}
-							iconOnly={compactTopbar && !ownsPageHeader}
-							title={diffTitle}
-							startIcon={{ icon: DiffIcon }}
-						>
-							Diff
-						</Button>
-					</div>
+				{#if diffEnabled && !diffInMenu && diffSummary}
+					<EditorDiffButton
+						summary={diffSummary}
+						unifiedSize={headerBtnSize}
+						onclick={openDiffDrawer}
+					/>
 				{/if}
 			{/snippet}
 			{#snippet moreMenu()}

@@ -167,7 +167,9 @@ async fn an_undeclared_agent_takes_the_run_scope_of_a_direct_run(
             VALUES (990021, 'test-workspace', 'u/test-user/vapp3', '',
                     '{"execution_mode": "viewer", "triggerables_v2":
                       {"a:agent/u/test-user/declared_agent": {"static_inputs": {}, "one_of_inputs": {}}}}'::jsonb,
-                    '{}');
+                    '{990022}');
+         INSERT INTO app_version (id, app_id, value, created_by)
+            VALUES (990022, 990021, '{}', 'test-user');
          INSERT INTO token(token_hash, token_prefix, token, email, label, super_admin, scopes)
             VALUES (encode(sha256('EMBED_APP_TOKEN'::bytea), 'hex'), 'EMBED_APP_', 'EMBED_APP_TOKEN',
                     'test@windmill.dev', 'app embed token', false,
@@ -192,6 +194,28 @@ async fn an_undeclared_agent_takes_the_run_scope_of_a_direct_run(
                 .unwrap()
         }
     };
+    // An agent has no deployer to exempt it, so its viewer approves the app first, as they
+    // would from a signed-in session (an API token cannot). The agent's version is its value's
+    // digest, which the review does not show.
+    let review: serde_json::Value = client
+        .get(format!("{ws}/apps/run_approval/p/u/test-user/vapp3"))
+        .bearer_auth("SECRET_TOKEN")
+        .send()
+        .await?
+        .json()
+        .await?;
+    sqlx::query(
+        r#"INSERT INTO dynamic_select_approval
+             (workspace_id, email, runnable_kind, runnable_path, version, settings_digest,
+              runnable_versions)
+           VALUES ('test-workspace', 'test@windmill.dev', 'app', 'u/test-user/vapp3', $1,
+                   $2::bigint, jsonb_build_object('agent/u/test-user/declared_agent',
+                     ('x' || left(encode(sha256('{"tools":[]}'::bytea), 'hex'), 16))::bit(64)::bigint))"#,
+    )
+    .bind(review["version"].as_i64())
+    .bind(review["settings_digest"].as_str())
+    .execute(&db)
+    .await?;
     let app_only = mint(json!(["apps:run:u/test-user/vapp3"])).await;
     let with_run = mint(json!([
         "apps:run:u/test-user/vapp3",

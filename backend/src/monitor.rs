@@ -120,6 +120,7 @@ use windmill_common::{
         parse_allowed_origins_setting, APP_WORKSPACED_ROUTE_SETTING,
         HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS, HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING,
         HTTP_ROUTE_WORKSPACED_ROUTE, HTTP_ROUTE_WORKSPACED_ROUTE_SETTING,
+        STATIC_WEBSITES_ON_INSTANCE_ORIGIN, STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING,
     },
     queue_metrics::{
         QueueSample, QUEUE_COUNT_PREFIX, QUEUE_DELAY_PREFIX, QUEUE_DELAY_SAME_HEAD_SECS,
@@ -503,6 +504,11 @@ pub async fn initial_load(
         pass.setting(APP_WORKSPACED_ROUTE_SETTING, false, |v| async move {
             apply_app_workspaced_route_setting(v)
         });
+        pass.setting(
+            STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING,
+            false,
+            |v| async move { apply_static_websites_on_instance_origin_setting(v) },
+        );
         pass.setting(
             HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING,
             false,
@@ -7886,6 +7892,29 @@ pub fn apply_app_workspaced_route_setting(app_workspaced_route: Option<serde_jso
     };
 
     APP_WORKSPACED_ROUTE.store(ws_route, Ordering::Relaxed);
+}
+
+pub async fn reload_static_websites_on_instance_origin_setting(conn: &DB) -> error::Result<()> {
+    let v =
+        load_value_from_global_settings(conn, STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING).await?;
+    apply_static_websites_on_instance_origin_setting(v);
+    Ok(())
+}
+
+pub fn apply_static_websites_on_instance_origin_setting(v: Option<serde_json::Value>) {
+    let on = match v {
+        Some(serde_json::Value::Bool(on)) => on,
+        None => false,
+        _ => {
+            tracing::error!(
+                "Expected {} to be a boolean got: {:?}. Defaulting to false",
+                STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING,
+                v
+            );
+            false
+        }
+    };
+    STATIC_WEBSITES_ON_INSTANCE_ORIGIN.store(on, Ordering::Relaxed);
 }
 
 pub async fn reload_http_route_default_allowed_origins_setting(conn: &DB) -> error::Result<()> {

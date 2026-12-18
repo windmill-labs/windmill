@@ -67,10 +67,9 @@ pub fn init_telemetry(
     deno_telemetry::init(&HttpOtlpSys, rt_config, config)
 }
 
-use deno_ast::ParseParams;
 use deno_core::{
     error::CoreErrorKind,
-    op2, serde_v8, url,
+    op2, serde_v8,
     v8::{self, IsolateHandle},
     Extension, JsRuntime, OpState, PollEventLoopOptions, RuntimeOptions,
 };
@@ -425,91 +424,63 @@ pub fn setup_deno_runtime() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// swc recurses on the source's nesting, so a run-time transpile is bounded like every other
-/// parse of user code: an overflow here aborts the worker process.
+/// The script transpiled to the JavaScript the runtime runs. The transpile parses member code,
+/// so it runs in a parse helper, where a source that exhausts the parser fails only this call.
 pub fn transpile_ts(expr: String) -> anyhow::Result<String> {
-    let source = expr.clone();
-    windmill_parser::with_parser_stack(&source, move || transpile_ts_unbounded(expr))
-        .map_err(|e| anyhow::anyhow!(e))?
+    windmill_parse_helper::ts_transpile_blocking(&windmill_parse_helper::ParseCtx::NONE, &expr)
 }
 
-fn transpile_ts_unbounded(expr: String) -> anyhow::Result<String> {
-    let parsed = deno_ast::parse_module(ParseParams {
-        specifier: url::Url::parse("file:///eval.ts")?,
-        capture_tokens: false,
-        scope_analysis: false,
-        media_type: deno_ast::MediaType::TypeScript,
-        maybe_syntax: None,
-        text: deno_core::ModuleCodeString::from(expr).into(),
-    })?;
-    check_scope_nesting(&parsed.program(), windmill_parser::max_bracket_nesting())?;
-    Ok(parsed
-        .transpile(
-            &Default::default(),
-            &Default::default(),
-            &Default::default(),
-        )?
-        .into_source()
-        .text)
+/// Transpiles bigger than this are not kept; the cache holds this many bytes of them at most.
+const TRANSPILE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
+lazy_static! {
+    /// Transpiles by the SHA-256 of their source, which alone decides the output, so the runs
+    /// of one script version transpile once per worker. A refusal the source causes every time
+    /// is kept too; a stop that may not recur (the pool was busy) is not.
+    static ref TRANSPILED: quick_cache::sync::Cache<
+        [u8; 32],
+        Result<Arc<str>, Arc<str>>,
+        TranspileWeight,
+    > = quick_cache::sync::Cache::with_weighter(4096, TRANSPILE_CACHE_BYTES, TranspileWeight);
 }
 
-/// The transpile renames shadowed bindings against every enclosing scope, which costs memory
-/// quadratic in scope depth (about 40 bytes per level squared: 4 GB at 10,000). Brackets bound
-/// most nesting, but `x => x => …` nests scopes without any, so the depth is read off the tree.
-fn check_scope_nesting(program: &deno_ast::swc::ast::Program, limit: usize) -> anyhow::Result<()> {
-    use deno_ast::swc::ast::{ArrowExpr, BlockStmt, Function};
-    use deno_ast::swc::ecma_visit::{Visit, VisitWith};
+#[derive(Clone)]
+struct TranspileWeight;
 
-    struct Depth {
-        depth: usize,
-        max: usize,
-    }
-    impl Depth {
-        fn nest(&mut self, children: impl FnOnce(&mut Self)) {
-            self.depth += 1;
-            self.max = self.max.max(self.depth);
-            children(self);
-            self.depth -= 1;
+impl quick_cache::Weighter<[u8; 32], Result<Arc<str>, Arc<str>>> for TranspileWeight {
+    fn weight(&self, _: &[u8; 32], v: &Result<Arc<str>, Arc<str>>) -> u64 {
+        match v {
+            Ok(s) | Err(s) => s.len() as u64 + 64,
         }
     }
-    impl Visit for Depth {
-        fn visit_function(&mut self, n: &Function) {
-            self.nest(|v| n.visit_children_with(v));
-        }
-        fn visit_arrow_expr(&mut self, n: &ArrowExpr) {
-            self.nest(|v| n.visit_children_with(v));
-        }
-        fn visit_block_stmt(&mut self, n: &BlockStmt) {
-            self.nest(|v| n.visit_children_with(v));
-        }
-    }
-
-    let mut depth = Depth { depth: 0, max: 0 };
-    program.visit_with(&mut depth);
-    if depth.max > limit {
-        anyhow::bail!(
-            "the script nests functions and blocks {} levels deep, over the limit of {limit} \
-             (raise it with the PARSER_MAX_BRACKET_NESTING environment variable)",
-            depth.max
-        );
-    }
-    Ok(())
 }
 
-#[cfg(test)]
-#[test]
-fn transpile_refuses_deep_arrow_chains() {
-    let chain = |n: usize| {
-        format!(
-            "const y = {}1;\nexport function main() {{ return 1 }}",
-            "x => ".repeat(n)
-        )
-    };
-    assert!(transpile_ts(chain(1_000)).is_ok());
-    let err = transpile_ts(chain(5_000)).unwrap_err().to_string();
-    assert!(err.contains("PARSER_MAX_BRACKET_NESTING"), "{err}");
-    let err = transpile_ts(chain(200_000)).unwrap_err().to_string();
-    assert!(err.contains("PARSER_MAX_STACK_BYTES"), "{err}");
+/// [`transpile_ts`] for a job of `workspace_id`, counted against that workspace's share of the
+/// parse helpers and cached by content.
+pub async fn transpile_ts_for(workspace_id: &str, code: &str) -> anyhow::Result<String> {
+    use sha2::Digest;
+    let key: [u8; 32] = sha2::Sha256::digest(code.as_bytes()).into();
+    if let Some(hit) = TRANSPILED.get(&key) {
+        return hit
+            .map(|js| js.to_string())
+            .map_err(|e| anyhow::anyhow!("{e}"));
+    }
+    let ctx = windmill_parse_helper::ParseCtx::workspace(workspace_id);
+    match windmill_parse_helper::ts_transpile(&ctx, code).await {
+        Ok(js) => {
+            TRANSPILED.insert(key, Ok(Arc::from(js.as_str())));
+            Ok(js)
+        }
+        Err(e) => {
+            let transient = e
+                .downcast_ref::<windmill_parse_helper::ParseStopped>()
+                .is_some_and(|s| s.is_transient());
+            if !transient {
+                TRANSPILED.insert(key, Err(Arc::from(format!("{e:#}").as_str())));
+            }
+            Err(e)
+        }
+    }
 }
 
 pub fn get_annotation(inner_content: &str) -> NativeAnnotation {
@@ -909,7 +880,7 @@ pub async fn eval_fetch_timeout(
     });
 
     let parsed_args = windmill_parse_helper::ts_signature_blocking(
-        &windmill_parse_helper::ParseCtx::NONE,
+        &windmill_parse_helper::ParseCtx::workspace(w_id),
         &ts_expr,
         true,
         false,

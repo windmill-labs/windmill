@@ -36,19 +36,3 @@ type FlowValueSettingsKey = keyof z.infer<typeof flowValueSettingsSchema> & keyo
 export const FLOW_VALUE_SETTINGS_KEYS = Object.keys(
 	flowValueSettingsSchema.shape
 ) as FlowValueSettingsKey[]
-
-export type FlowValueSettings = Pick<FlowValue, FlowValueSettingsKey>
-
-/**
- * Extract the defined non-structural settings from a FlowValue (or an
- * EditableFlowJson, which carries the same keys).
- */
-export function pickFlowValueSettings(source: Record<string, unknown>): FlowValueSettings {
-	const settings: Record<string, unknown> = {}
-	for (const key of FLOW_VALUE_SETTINGS_KEYS) {
-		if (source[key] !== undefined) {
-			settings[key] = source[key]
-		}
-	}
-	return settings as FlowValueSettings
-}

@@ -1094,7 +1094,7 @@ async fn is_noop_deploy_against_parent(
     let dbt_schema = matches!(language, ScriptLang::Dbt)
         .then(|| {
             windmill_parse_helper::dbt_arg_schema_blocking(
-                &windmill_parse_helper::ParseCtx::NONE,
+                &windmill_parse_helper::ParseCtx::workspace(&parent.workspace_id),
                 content,
             )
             .ok()
@@ -1311,8 +1311,9 @@ fn check_source_size(content: &str) -> Result<()> {
     let max_source_bytes = windmill_parser::max_parsed_source_bytes();
     if content.len() > max_source_bytes {
         return Err(Error::BadRequest(format!(
-            "the script's code is {} bytes, over the limit of {max_source_bytes} bytes (raise it \
-             with the PARSER_MAX_SOURCE_BYTES environment variable on servers and workers)",
+            "the script's code is {} bytes, over the limit of {max_source_bytes} bytes: move \
+             large data out of the code, into a resource, a variable or a file (an instance \
+             administrator can raise this limit)",
             content.len()
         )));
     }
@@ -1351,6 +1352,7 @@ fn refuse_stopped<T>(r: anyhow::Result<T>) -> Result<anyhow::Result<T>> {
 /// or code that does not parse; an error for code no parser takes or that the parser
 /// fails on.
 pub fn infer_main_schema(
+    w_id: &str,
     language: &ScriptLang,
     kind: Option<&ScriptKind>,
     content: &str,
@@ -1375,7 +1377,7 @@ pub fn infer_main_schema(
             sig
         })
     };
-    let ctx = windmill_parse_helper::ParseCtx::NONE;
+    let ctx = windmill_parse_helper::ParseCtx::workspace(w_id);
     let isolated = match language {
         ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => Some(
             windmill_parse_helper::ts_signature_blocking(&ctx, content, false, false, entrypoint),
@@ -1393,44 +1395,46 @@ pub fn infer_main_schema(
     let sig = match isolated {
         Some(sig) => Some(refuse_stopped(sig)?),
         None => guard_parser(content, || {
-        Some(match language {
-            ScriptLang::Bash => windmill_parser_bash::parse_bash_sig(content),
-            ScriptLang::Powershell => windmill_parser_bash::parse_powershell_sig(content),
-            ScriptLang::Postgresql => {
-                with_db(windmill_parser_sql::parse_pgsql_sig(content), "postgresql")
-            }
-            ScriptLang::Mysql => with_db(windmill_parser_sql::parse_mysql_sig(content), "mysql"),
-            ScriptLang::Bigquery => {
-                with_db(windmill_parser_sql::parse_bigquery_sig(content), "bigquery")
-            }
-            ScriptLang::Snowflake => with_db(
-                windmill_parser_sql::parse_snowflake_sig(content),
-                "snowflake",
-            ),
-            ScriptLang::Mssql => with_db(
-                windmill_parser_sql::parse_mssql_sig(content),
-                "ms_sql_server",
-            ),
-            ScriptLang::OracleDB => {
-                with_db(windmill_parser_sql::parse_oracledb_sig(content), "oracledb")
-            }
-            ScriptLang::DuckDb => windmill_parser_sql::parse_duckdb_sig(content),
-            ScriptLang::Graphql => {
-                windmill_parser_graphql::parse_graphql_sig(content).map(|mut sig| {
-                    sig.args.insert(
-                        0,
-                        windmill_parser::Arg {
-                            name: "api".to_string(),
-                            typ: windmill_parser::Typ::Resource("graphql".to_string()),
-                            ..Default::default()
-                        },
-                    );
-                    sig
-                })
-            }
-            _ => return None,
-        })
-    })?,
+            Some(match language {
+                ScriptLang::Bash => windmill_parser_bash::parse_bash_sig(content),
+                ScriptLang::Powershell => windmill_parser_bash::parse_powershell_sig(content),
+                ScriptLang::Postgresql => {
+                    with_db(windmill_parser_sql::parse_pgsql_sig(content), "postgresql")
+                }
+                ScriptLang::Mysql => {
+                    with_db(windmill_parser_sql::parse_mysql_sig(content), "mysql")
+                }
+                ScriptLang::Bigquery => {
+                    with_db(windmill_parser_sql::parse_bigquery_sig(content), "bigquery")
+                }
+                ScriptLang::Snowflake => with_db(
+                    windmill_parser_sql::parse_snowflake_sig(content),
+                    "snowflake",
+                ),
+                ScriptLang::Mssql => with_db(
+                    windmill_parser_sql::parse_mssql_sig(content),
+                    "ms_sql_server",
+                ),
+                ScriptLang::OracleDB => {
+                    with_db(windmill_parser_sql::parse_oracledb_sig(content), "oracledb")
+                }
+                ScriptLang::DuckDb => windmill_parser_sql::parse_duckdb_sig(content),
+                ScriptLang::Graphql => {
+                    windmill_parser_graphql::parse_graphql_sig(content).map(|mut sig| {
+                        sig.args.insert(
+                            0,
+                            windmill_parser::Arg {
+                                name: "api".to_string(),
+                                typ: windmill_parser::Typ::Resource("graphql".to_string()),
+                                ..Default::default()
+                            },
+                        );
+                        sig
+                    })
+                }
+                _ => return None,
+            })
+        })?,
     };
     let Some(sig) = sig else {
         return Ok(None);
@@ -1820,6 +1824,7 @@ async fn create_script_internal<'c>(
         // Code the server cannot parse keeps the previous version's schema, as it
         // does in the editor, rather than losing it for good.
         ns.schema = infer_main_schema(
+            &w_id,
             &ns.language,
             ns.kind.as_ref(),
             &ns.content,
@@ -1934,7 +1939,19 @@ async fn create_script_internal<'c>(
             // sync / promotion callbacks — the whole point is that idempotent
             // CLI pushes must not produce phantom commits on the downstream
             // git repository.
+            // An unchanged push by a publisher is what makes a library's unloaded macros load.
+            let loads_macros = skip_if_noop
+                && windmill_common::can_publish_macros(&authed)
+                && sqlx::query_scalar!(
+                    r#"SELECT EXISTS(SELECT 1 FROM macro_definition WHERE workspace_id = $1
+                        AND provider_path = $2 AND NOT publisher_allowed) AS "e!""#,
+                    &w_id,
+                    &ns.path
+                )
+                .fetch_one(&mut *tx)
+                .await?;
             if skip_if_noop
+                && !loads_macros
                 && is_noop_deploy_against_parent(
                     &ns,
                     &ps,
@@ -2425,9 +2442,9 @@ async fn create_script_internal<'c>(
             // injection and rules out within-lib cycles.
             let mut defined: std::collections::HashSet<String> = Default::default();
             for m in &macros {
-                if windmill_parser::duckdb_builtins::is_duckdb_builtin(&m.name) {
+                if let Some(reason) = windmill_parser::duckdb_macros::refused_macro_name(&m.name) {
                     return Err(Error::BadRequest(format!(
-                        "macro `{}` shadows a DuckDB built-in function; pick another name",
+                        "macro `{}` {reason}; pick another name",
                         m.name
                     )));
                 }
@@ -2474,6 +2491,21 @@ async fn create_script_internal<'c>(
     if let Some(t) = pipeline_annotations.tag.clone() {
         ns.tag = Some(t);
     }
+    // Refused here with the message a run would get, so the author learns it on deploy. The
+    // dependency job below runs on this tag too. A dedicated worker runs on its own tag instead.
+    if ns.dedicated_worker != Some(true) && windmill_common::jobs::tags_restricted_per_workspace() {
+        if let Some(tag) = ns.tag.as_deref().filter(|t| !t.is_empty()) {
+            windmill_common::jobs::check_tag_reserved_for_workspace_internal(
+                &db,
+                &w_id,
+                tag,
+                None,
+                std::future::ready(w_id.clone()),
+                windmill_api_auth::is_super_admin_authed(&db, &authed).await?,
+            )
+            .await?;
+        }
+    }
     // `// retry <count> [<delay>]` is persisted to `script_trigger` below (asset
     // edges only) and drives native subscriber retry in the cascade: a failed
     // subscriber re-runs as a `Script` job (not a flow step), so it stays
@@ -2484,6 +2516,7 @@ async fn create_script_internal<'c>(
     // client deploying `assets: null` (e.g. broken wasm inference) must not
     // silently kill the producer side while `// on` subscribers stay wired.
     let effective_assets = crate::asset_inference::effective_script_assets(
+        &w_id,
         &ns.language,
         &ns.content,
         ns.assets.take(),
@@ -2654,6 +2687,27 @@ async fn create_script_internal<'c>(
     // DuckDB workspace macros: wipe-and-reinsert this script's registry rows
     // (as provider) and call-site edges (as consumer), by new+old path so
     // renames are handled — mirrors the ci_test_reference block above.
+    // Publishing, changing or dropping macros that jobs load is reserved to macro publishers.
+    // Every route that deploys a script version passes here, so this is the one check.
+    if !windmill_common::can_publish_macros(&authed) {
+        let provides_loaded_macros = sqlx::query_scalar!(
+            r#"SELECT EXISTS(SELECT 1 FROM macro_definition WHERE workspace_id = $1
+                AND (provider_path = $2 OR provider_path = $3) AND publisher_allowed) AS "e!""#,
+            &w_id,
+            &ns.path,
+            old_path.unwrap_or(&ns.path)
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if macro_lib_defs.is_some() {
+            return Err(windmill_common::macro_publish_refused(&ns.path));
+        }
+        if provides_loaded_macros {
+            return Err(windmill_common::macro_publish_refused(
+                old_path.unwrap_or(&ns.path),
+            ));
+        }
+    }
     let macro_defs_deleted = sqlx::query!(
         "DELETE FROM macro_definition WHERE workspace_id = $1 AND (provider_path = $2 OR provider_path = $3)",
         &w_id,
@@ -2687,6 +2741,15 @@ async fn create_script_internal<'c>(
         // consumers). This lib's own rows — old and new path — were deleted
         // just above, so any remaining match is a genuine cross-lib clash.
         let names: Vec<String> = macros.iter().map(|m| m.name.clone()).collect();
+        // A row jobs do not load holds its name for nobody: the publisher deploying now takes it.
+        sqlx::query!(
+            "DELETE FROM macro_definition WHERE workspace_id = $1 AND name = ANY($2) \
+             AND NOT publisher_allowed",
+            &w_id,
+            &names[..]
+        )
+        .execute(&mut *tx)
+        .await?;
         if let Some(clash) = sqlx::query!(
             "SELECT name, provider_path FROM macro_definition WHERE workspace_id = $1 AND name = ANY($2) LIMIT 1",
             &w_id,
@@ -2702,14 +2765,16 @@ async fn create_script_internal<'c>(
         }
         for m in macros {
             sqlx::query!(
-                "INSERT INTO macro_definition (workspace_id, name, provider_path, params, body, is_table_macro) \
-                 VALUES ($1, $2, $3, $4, $5, $6)",
+                "INSERT INTO macro_definition (workspace_id, name, provider_path, params, body, \
+                 is_table_macro, provider_hash, publisher_allowed) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, true)",
                 &w_id,
                 &m.name,
                 &ns.path,
                 &m.params,
                 &m.body,
-                m.is_table
+                m.is_table,
+                &hash.0
             )
             .execute(&mut *tx)
             .await?;
@@ -2720,14 +2785,18 @@ async fn create_script_internal<'c>(
     // so the catalog always describes the deployed state. Runs for every language,
     // not just DuckDB: a script that drops its declarations (or changes language,
     // or is replaced at the same path) must clear its old rows.
-    windmill_common::data_metrics::sync_metric_catalog(
+    for w in windmill_common::data_metrics::sync_metric_catalog(
         &mut *tx,
         &w_id,
         &ns.path,
         old_path,
         &ns.content,
     )
-    .await?;
+    .await?
+    {
+        tracing::warn!(workspace_id = %w_id, script_path = %ns.path, "{w}");
+        ci_test_warnings.push(w);
+    }
 
     if ns.language == ScriptLang::DuckDb {
         // Record this script's macro-call edges for the asset graph (the
@@ -4462,7 +4531,7 @@ async fn archive_script_by_path(
     // anything. Wipe declared `// on ...` edges (asset-event subscribers
     // look these up).
     clear_script_triggers(&mut *tx, &w_id, path, AssetUsageKind::Script).await?;
-    clear_macro_registry(&mut *tx, &w_id, path).await?;
+    clear_macro_registry(&mut *tx, &authed, &w_id, path).await?;
 
     audit_log(
         &mut *tx,
@@ -4548,7 +4617,7 @@ async fn archive_script_by_hash(
     // Pipeline event hygiene: archived scripts must not be triggered by
     // anything. Wipe declared `// on ...` edges.
     clear_script_triggers(&mut *tx, &w_id, &script.path, AssetUsageKind::Script).await?;
-    clear_macro_registry(&mut *tx, &w_id, &script.path).await?;
+    clear_macro_registry(&mut *tx, &authed, &w_id, &script.path).await?;
 
     audit_log(
         &mut *tx,
@@ -4630,7 +4699,7 @@ async fn delete_script_by_hash(
     // anything. Wipe declared `// on ...` edges. Idempotent — safe even if
     // the script was never a pipeline member.
     clear_script_triggers(&mut *tx, &w_id, &script.path, AssetUsageKind::Script).await?;
-    clear_macro_registry(&mut *tx, &w_id, &script.path).await?;
+    clear_macro_registry(&mut *tx, &authed, &w_id, &script.path).await?;
     let deleted = DeletedScriptVersions::new(&w_id, [(script.path.clone(), hash.0)]);
     deleted.notify(&mut *tx).await?;
 
@@ -4763,7 +4832,7 @@ async fn delete_script_by_path(
     // anything. Wipe declared `// on ...` edges. Idempotent — safe even if
     // the script was never a pipeline member.
     clear_script_triggers(&mut *tx, &w_id, path, AssetUsageKind::Script).await?;
-    clear_macro_registry(&mut *tx, &w_id, path).await?;
+    clear_macro_registry(&mut *tx, &authed, &w_id, path).await?;
     deleted.notify(&mut *tx).await?;
 
     if !query.keep_captures.unwrap_or(false) {
@@ -4933,7 +5002,7 @@ async fn delete_scripts_bulk(
     .await?;
 
     for path in &deleted_paths {
-        clear_macro_registry(&mut *tx, &w_id, path).await?;
+        clear_macro_registry(&mut *tx, &authed, &w_id, path).await?;
     }
 
     audit_log(
@@ -4991,7 +5060,25 @@ async fn delete_scripts_bulk(
 /// provide macros to the workspace registry nor keep stale call-site edges.
 /// Usage edges pointing at the script's own macros go too (names are
 /// workspace-unique, so those edges can only reference this provider).
-async fn clear_macro_registry(db: &mut sqlx::PgConnection, w_id: &str, path: &str) -> Result<()> {
+/// Removing macros that jobs load is reserved to macro publishers.
+async fn clear_macro_registry(
+    db: &mut sqlx::PgConnection,
+    authed: &ApiAuthed,
+    w_id: &str,
+    path: &str,
+) -> Result<()> {
+    if !windmill_common::can_publish_macros(authed)
+        && sqlx::query_scalar!(
+            r#"SELECT EXISTS(SELECT 1 FROM macro_definition WHERE workspace_id = $1
+                AND provider_path = $2 AND publisher_allowed) AS "e!""#,
+            w_id,
+            path
+        )
+        .fetch_one(&mut *db)
+        .await?
+    {
+        return Err(windmill_common::macro_publish_refused(path));
+    }
     sqlx::query!(
         "DELETE FROM macro_usage WHERE workspace_id = $1 AND (consumer_path = $2 \
          OR macro_name IN (SELECT name FROM macro_definition WHERE workspace_id = $1 AND provider_path = $2))",
@@ -5277,12 +5364,16 @@ async fn attach_ci_test_skips(
             (&a.test_script_path, a.by_pattern).cmp(&(&b.test_script_path, b.by_pattern))
         });
         item_results.dedup_by(|a, b| a.test_script_path == b.test_script_path);
-        runs.extend(item_results.iter().map(|r| windmill_dep_map::ci_tests::CiTestRun {
-            test_script_path: r.test_script_path.clone(),
-            item_kind: kind.clone(),
-            item_path: path.clone(),
-            by_pattern: r.by_pattern,
-        }));
+        runs.extend(
+            item_results
+                .iter()
+                .map(|r| windmill_dep_map::ci_tests::CiTestRun {
+                    test_script_path: r.test_script_path.clone(),
+                    item_kind: kind.clone(),
+                    item_path: path.clone(),
+                    by_pattern: r.by_pattern,
+                }),
+        );
     }
     if runs.is_empty() {
         return;
@@ -5305,7 +5396,10 @@ async fn attach_ci_test_skips(
         };
         if let Some(r) = results
             .get_mut(&(kind.to_string(), path.to_string()))
-            .and_then(|rs| rs.iter_mut().find(|r| r.test_script_path == skip.test_script_path))
+            .and_then(|rs| {
+                rs.iter_mut()
+                    .find(|r| r.test_script_path == skip.test_script_path)
+            })
         {
             r.skipped_reason = Some(skip.reason);
         }
@@ -5646,8 +5740,9 @@ async fn check_schema_contracts(
 ) -> JsonResult<CheckSchemaContractsResponse> {
     windmill_common::workspaces::check_role_can_code(&db, &w_id, &authed, "check scripts").await?;
     check_source_size(&req.content)?;
-    let assets = crate::asset_inference::effective_script_assets(&req.language, &req.content, None)
-        .unwrap_or_default();
+    let assets =
+        crate::asset_inference::effective_script_assets(&w_id, &req.language, &req.content, None)
+            .unwrap_or_default();
     let mut ann = parse_pipeline_annotations(&req.content);
     if let Some(path) = req.path.as_deref() {
         ann = ann.for_script(path);

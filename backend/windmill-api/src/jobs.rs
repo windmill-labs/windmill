@@ -21,7 +21,6 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
-use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::AsyncReadExt;
 use tower::ServiceBuilder;
@@ -540,36 +539,160 @@ async fn get_result_by_id(
         view_token.as_deref(),
     )
     .await?;
-    // The node is resolved up through the enclosing flows, so a read path that admitted
-    // `flow_id` as a step must also admit the run it is a step of. A path-scoped
-    // `jobs:read` does not reach this route; a `jobs:run` scope beside it does.
-    if windmill_api_auth::scopes::job_read_confinement(authed.scopes.as_deref())
-        .is_some_and(|c| c.has_read_paths())
-    {
-        let top = sqlx::query_scalar::<_, Uuid>(
-            "WITH RECURSIVE chain(id, parent_job) AS (
-                SELECT id, parent_job FROM v2_job WHERE id = $1 AND workspace_id = $2
-                UNION ALL
-                SELECT j.id, j.parent_job FROM v2_job j
-                    JOIN chain c ON j.id = c.parent_job AND j.workspace_id = $2
-            )
-            SELECT id FROM chain WHERE parent_job IS NULL",
-        )
-        .bind(flow_id)
-        .bind(&w_id)
-        .fetch_optional(&db)
-        .await?
-        .ok_or_else(|| Error::NotFound(format!("Job {flow_id} not found")))?;
-        require_job_within_read_scope(&db, &authed, &w_id, &top).await?;
-    }
-
-    let res =
-        windmill_queue::get_result_by_id(db.clone(), w_id.clone(), flow_id, node_id, json_path)
-            .await?;
+    let node =
+        windmill_queue::get_node_result_by_id(&db, &w_id, flow_id, &node_id, json_path).await?;
+    require_node_result_access(
+        &db,
+        &user_db,
+        &authed,
+        &w_id,
+        flow_id,
+        &node_id,
+        &node,
+        view_token.as_deref(),
+    )
+    .await?;
+    let res = node.result;
 
     log_job_view(&db, Some(&authed), Some(&tokened.token), &w_id, &flow_id).await?;
 
     Ok(Json(res))
+}
+
+/// A node is looked up past the job named in the URL, in the enclosing flow runs. Its
+/// result is served to a caller who may read the run whose status maps it, or else every
+/// job that produced it: a step's result is not readable through a sibling step. The
+/// run's own jobs read their run's results with their job token whatever identity they
+/// run as, since flow expressions (`results.<id>`) are evaluated through this route. A
+/// tag-scoped token must also reach the tags of the producing jobs, which a flow may run
+/// on other tags.
+async fn require_node_result_access(
+    db: &DB,
+    user_db: &UserDB,
+    authed: &ApiAuthed,
+    w_id: &str,
+    flow_id: Uuid,
+    node_id: &str,
+    node: &windmill_queue::NodeResult,
+    view_token: Option<&str>,
+) -> error::Result<()> {
+    if let Some(tags) = get_scope_tags(authed) {
+        let outside_tags = sqlx::query_scalar!(
+            "SELECT EXISTS(SELECT 1 FROM v2_job WHERE id = ANY($1) AND workspace_id = $2
+                AND NOT tag = ANY($3))",
+            &node.jobs[..],
+            w_id,
+            &tags.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+        )
+        .fetch_one(db)
+        .await?
+            == Some(true);
+        if outside_tags {
+            return Err(Error::NotFound(format!(
+                "Flow result by id not found (parent: {flow_id}, id: {node_id})"
+            )));
+        }
+    }
+    if node.holder == flow_id {
+        return Ok(());
+    }
+    if let Some(own_job) = authed.job_id {
+        // The holder was reached from `flow_id`, so it is in `flow_id`'s own run: the flow's
+        // token, which evaluates its expressions, needs no query.
+        if own_job == flow_id
+            || windmill_api_auth::auth::job_in_same_flow_run(db, own_job, node.holder).await
+        {
+            return Ok(());
+        }
+    }
+    let Err(holder_err) =
+        require_job_update_read_access(db, user_db, authed, w_id, &node.holder, view_token).await
+    else {
+        return Ok(());
+    };
+    let producers = sqlx::query!(
+        "SELECT id, created_by, permissioned_as_email FROM v2_job
+            WHERE id = ANY($1) AND workspace_id = $2",
+        &node.jobs[..],
+        w_id,
+    )
+    .fetch_all(db)
+    .await?;
+    let candidates = producers
+        .iter()
+        .map(|j| ReadCandidate {
+            id: j.id,
+            created_by: &j.created_by,
+            permissioned_as_email: &j.permissioned_as_email,
+        })
+        .collect::<Vec<_>>();
+    let readable = readable_jobs(db, user_db, authed, w_id, &candidates).await?;
+    let rest = node
+        .jobs
+        .iter()
+        .copied()
+        .filter(|id| !readable.contains(id))
+        .collect::<Vec<_>>();
+    // `readable_jobs` takes no share link: one for a step or sub-flow still covers the
+    // jobs below it, whose run is above what it shares.
+    let shared = match view_token {
+        Some(token)
+            if !rest.is_empty()
+                && windmill_api_auth::scopes::job_read_confinement(authed.scopes.as_deref())
+                    .is_none() =>
+        {
+            view_token_covers_all(db, w_id, &rest, token).await?
+        }
+        _ => rest.is_empty(),
+    };
+    if producers.len() == node.jobs.len() && shared {
+        return Ok(());
+    }
+    Err(match holder_err {
+        Error::PermissionDenied(_) => Error::PermissionDenied(format!(
+            "The result of step `{node_id}` comes from run {}, which you do not have access to. \
+             Ask a user who can see that run to share a read-only link with you.",
+            node.holder
+        )),
+        e => e,
+    })
+}
+
+/// Whether the share link `token` covers every job of `ids`: each is the shared job or
+/// below it, as `validate_view_token` admits one job.
+async fn view_token_covers_all(
+    db: &DB,
+    w_id: &str,
+    ids: &[Uuid],
+    token: &str,
+) -> error::Result<bool> {
+    let Some(first) = ids.first() else {
+        return Ok(true);
+    };
+    let Some(shared_id) = token
+        .split_once('.')
+        .and_then(|(id, _)| Uuid::parse_str(id).ok())
+    else {
+        return Ok(false);
+    };
+    if validate_view_token(db, w_id, first, token).await?.is_none() {
+        return Ok(false);
+    }
+    let covered: i64 = sqlx::query_scalar(
+        "WITH RECURSIVE chain(job, id, parent_job) AS (
+             SELECT id, id, parent_job FROM v2_job WHERE id = ANY($1) AND workspace_id = $2
+             UNION ALL
+             SELECT c.job, j.id, j.parent_job FROM v2_job j
+                 JOIN chain c ON j.id = c.parent_job AND j.workspace_id = $2
+         )
+         SELECT COUNT(DISTINCT job) FROM chain WHERE id = $3",
+    )
+    .bind(ids)
+    .bind(w_id)
+    .bind(shared_id)
+    .fetch_one(db)
+    .await?;
+    Ok(covered as usize == ids.iter().collect::<HashSet<_>>().len())
 }
 
 /// Mint a stateless "share read link" token for a job. Only a caller who can already
@@ -648,11 +771,38 @@ async fn get_job_public_view_token(
 }
 
 async fn get_root_job(
+    OptAuthed(opt_authed): OptAuthed,
     Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
     Path((w_id, id)): Path<(String, Uuid)>,
 ) -> windmill_common::error::JsonResult<String> {
-    let res = compute_root_job_for_flow(&db, &w_id, id).await?;
-    Ok(Json(res))
+    // A job always may ask for the root of its own run; anyone else must be able to read
+    // the job.
+    if let Some(own_job) = opt_authed.as_ref().and_then(|a| a.job_id) {
+        if own_job == id || windmill_api_auth::auth::job_in_same_flow_run(&db, own_job, id).await {
+            return Ok(Json(compute_root_job_for_flow(&db, &w_id, id).await?));
+        }
+    }
+    let job = sqlx::query!(
+        r#"SELECT created_by, COALESCE(root_job, flow_innermost_root_job, parent_job, id) AS "root_job!"
+        FROM v2_job WHERE id = $1 AND workspace_id = $2"#,
+        id,
+        w_id
+    )
+    .fetch_optional(&db)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("Job {id} not found")))?;
+    require_opt_authed_job_read_access(
+        &db,
+        &user_db,
+        &opt_authed,
+        &w_id,
+        &id,
+        &job.created_by,
+        None,
+    )
+    .await?;
+    Ok(Json(job.root_job.to_string()))
 }
 
 /// Whether the worker running this job has received its shutdown signal. A draining worker
@@ -2062,11 +2212,10 @@ async fn require_job_within_read_scope(
     };
     // A job whose token is restricted by `job_token_scopes` still reads its own flow run
     // (step results, user state), which the route check lets through whatever the
-    // scopes. A read path names what else it may read, not a fence around its own run.
+    // scopes. A run or read path names what else it may start or read, not a fence around
+    // its own run.
     if let Some(own_job) = authed.job_id {
-        if confinement.has_read_paths()
-            && windmill_api_auth::auth::job_in_same_flow_run(db, own_job, *job_id).await
-        {
+        if windmill_api_auth::auth::job_in_same_flow_run(db, own_job, *job_id).await {
             return Ok(());
         }
     }
@@ -7456,10 +7605,14 @@ pub async fn get_flow_user_state(
 
 pub async fn set_flow_user_state(
     authed: ApiAuthed,
+    Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
     Path((w_id, job_id, key)): Path<(String, Uuid, String)>,
     Json(value): Json<serde_json::Value>,
 ) -> error::Result<String> {
+    // Row policies alone leave out the token's tag and path restrictions: the same gate as
+    // the read.
+    require_job_update_read_access(&db, &user_db, &authed, &w_id, &job_id, None).await?;
     let mut tx = user_db.begin(&authed).await?;
     let r = sqlx::query_scalar!(
             r#"
@@ -7948,18 +8101,31 @@ struct BatchReRunQueryReturnType {
     created_by: String,
 }
 
+enum BatchRerunEvalError {
+    TimeLimit(Error),
+    Other(Error),
+}
+
 async fn batch_rerun_compute_js_expression(
+    workspace: &str,
     expr: String,
     job: BatchReRunQueryReturnType,
-) -> error::Result<Box<RawValue>> {
+) -> Result<Box<RawValue>, BatchRerunEvalError> {
     let job_no_schema = BatchReRunQueryReturnType { schema: None, ..job };
-    let job_value =
-        serde_json::to_value(&job_no_schema).map_err(|e| Error::ExecutionErr(e.to_string()))?;
+    let job_value = serde_json::to_value(&job_no_schema)
+        .map_err(|e| BatchRerunEvalError::Other(Error::ExecutionErr(e.to_string())))?;
     let mut globals = std::collections::HashMap::new();
     globals.insert("job".to_string(), job_value);
-    windmill_jseval::eval_simple_js(expr, globals)
+    windmill_jseval::eval_simple_js(workspace, expr, globals)
         .await
-        .map_err(|e| Error::ExecutionErr(e.to_string()))
+        .map_err(|e| {
+            let err = Error::ExecutionErr(e.to_string());
+            if windmill_jseval::is_time_limit(&e) {
+                BatchRerunEvalError::TimeLimit(err)
+            } else {
+                BatchRerunEvalError::Other(err)
+            }
+        })
 }
 
 async fn batch_rerun_jobs(
@@ -8066,9 +8232,13 @@ fn batch_rerun_jobs_inner(
                 &body.job_ids,
                 w_id
             ).fetch(&db);
+        // An expression that ran out of time for one job would for the next, so it is not
+        // evaluated again within this request.
+        let mut timed_out = std::collections::HashSet::new();
         while let Some(Ok(job)) = job_stream.next().await {
             let job_result =
-                batch_rerun_handle_job(&job, &authed, &db, &user_db, &w_id, &body).await;
+                batch_rerun_handle_job(&job, &authed, &db, &user_db, &w_id, &body, &mut timed_out)
+                    .await;
             let send_to_stream_result = tx
                 .send(match job_result {
                     Ok(uuid) => format!("{}\n", uuid),
@@ -8091,6 +8261,7 @@ async fn batch_rerun_handle_job(
     user_db: &UserDB,
     w_id: &String,
     body: &BatchReRunJobsBodyArgs,
+    timed_out: &mut std::collections::HashSet<String>,
 ) -> error::Result<String> {
     // The source jobs are selected on the root pool, and a rerun copies their args into a
     // job the caller owns, so each one must pass the same read gate as `jobs_u/get`.
@@ -8159,10 +8330,23 @@ async fn batch_rerun_handle_job(
                 replaced.insert(property_name);
             }
             InputTransform::Javascript { expr } => {
-                args.insert(
-                    property_name.clone(),
-                    batch_rerun_compute_js_expression(expr.clone(), job.clone()).await?,
-                );
+                if timed_out.contains(expr) {
+                    return Err(Error::ExecutionErr(format!(
+                        "the expression for `{property_name}` was not evaluated: it took longer \
+                         than the limit of {} ms for an earlier job of this batch",
+                        windmill_jseval::EVAL_TIMEOUT_MS
+                    )));
+                }
+                let value = match batch_rerun_compute_js_expression(&w_id, expr.clone(), job.clone()).await
+                {
+                    Err(BatchRerunEvalError::TimeLimit(e)) => {
+                        timed_out.insert(expr.clone());
+                        return Err(e);
+                    }
+                    Err(BatchRerunEvalError::Other(e)) => return Err(e),
+                    Ok(v) => v,
+                };
+                args.insert(property_name.clone(), value);
                 replaced.insert(property_name);
             }
             InputTransform::Ai => {}
@@ -8781,6 +8965,18 @@ pub async fn restart_flow(
             break;
         }
         innermost = level.nested.as_deref_mut();
+    }
+
+    // The restart runs on the tag of the run it restarts, which someone else may have started.
+    if windmill_common::jobs::tags_restricted_per_workspace() {
+        windmill_queue::check_tag_reserved_for_push(
+            &db,
+            &w_id,
+            Some(&completed_job.tag),
+            &push_args,
+            windmill_api_auth::is_super_admin_authed(&db, &authed).await?,
+        )
+        .await?;
     }
 
     let tx = PushIsolationLevel::Isolated(user_db, authed.clone().into());
@@ -11672,6 +11868,52 @@ async fn add_batch_jobs(
     Ok(Json(uuids))
 }
 
+/// A previewed flow is held to what its caller could deploy at its path: the runnables it names
+/// that the flow deployed there does not are checked as on save, and the deployed flow counts only
+/// when the caller may write it.
+async fn authorize_preview_named_runnables(
+    value: &windmill_common::flows::FlowValue,
+    path: Option<&str>,
+    authed: &ApiAuthed,
+    db: &DB,
+    user_db: &UserDB,
+    w_id: &str,
+) -> error::Result<()> {
+    if authed.is_admin {
+        return Ok(());
+    }
+    let refs = windmill_common::flows::flow_named_runnables(value)?;
+    if refs.runnables.is_empty() && refs.pinned_scripts.is_empty() {
+        return Ok(());
+    }
+    let old = match path.filter(|p| !p.is_empty()) {
+        Some(path)
+            if crate::drafts::require_can_write_path(
+                authed,
+                db,
+                user_db,
+                w_id,
+                windmill_common::user_drafts::UserDraftItemKind::Flow,
+                path,
+            )
+            .await
+            .is_ok() =>
+        {
+            windmill_api_flows::flows::deployed_flow_value(db, w_id, path).await?
+        }
+        _ => None,
+    };
+    windmill_api_auth::composed::authorize_named_runnables(
+        value,
+        old.as_ref(),
+        authed,
+        db,
+        user_db,
+        w_id,
+    )
+    .await
+}
+
 async fn run_preview_flow_job(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
@@ -11730,6 +11972,31 @@ pub(crate) async fn push_preview_flow_job(
             &w_id,
         )
         .await?;
+    } else {
+        authorize_preview_named_runnables(
+            &raw_flow.value,
+            raw_flow.path.as_deref(),
+            &authed,
+            &db,
+            &user_db,
+            &w_id,
+        )
+        .await?;
+        for (path, value) in test_subflows.iter().flatten() {
+            if let Ok(value) =
+                serde_json::from_value::<windmill_common::flows::FlowValue>(value.clone())
+            {
+                authorize_preview_named_runnables(
+                    &value,
+                    Some(path),
+                    &authed,
+                    &db,
+                    &user_db,
+                    &w_id,
+                )
+                .await?;
+            }
+        }
     }
     // Restarting copies the source runs' step results into the new run, and the queue resolves
     // them with the service pool, so every run the request names must be readable as the caller.
@@ -11881,6 +12148,7 @@ fn is_hub_script(path: &str, runnable_kind: &RunnableKind) -> bool {
 struct DeployedHelper {
     version: i64,
     author: String,
+    deployed_at: chrono::DateTime<chrono::Utc>,
     language: ScriptLang,
     code: String,
     /// A flow's functions its schema names; a script's are checked by its own run.
@@ -11920,20 +12188,19 @@ async fn deployed_helper(
                 &path,
             )
             .await?;
-            let code = if with_script_code {
-                sqlx::query_scalar!(
-                    "SELECT content FROM script WHERE hash = $1 AND workspace_id = $2",
-                    info.hash,
-                    w_id
-                )
-                .fetch_one(db)
-                .await?
-            } else {
-                String::new()
-            };
+            let (code, deployed_at): (String, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+                "SELECT CASE WHEN $3 THEN content ELSE '' END, created_at FROM script
+                    WHERE hash = $1 AND workspace_id = $2",
+            )
+            .bind(info.hash)
+            .bind(w_id)
+            .bind(with_script_code)
+            .fetch_one(db)
+            .await?;
             Ok(DeployedHelper {
                 version: info.hash,
                 author: info.created_by,
+                deployed_at,
                 language: info.language,
                 code,
                 declared: HashSet::new(),
@@ -11966,9 +12233,15 @@ async fn deployed_helper(
                         "Flow at path {path} does not have a dynamic select schema"
                     ))
                 })?;
+            let deployed_at: chrono::DateTime<chrono::Utc> =
+                sqlx::query_scalar("SELECT created_at FROM flow_version WHERE id = $1")
+                    .bind(row.id)
+                    .fetch_one(db)
+                    .await?;
             Ok(DeployedHelper {
                 version: row.id,
                 author: row.created_by,
+                deployed_at,
                 language: helper.x_windmill_dyn_select_lang,
                 code: helper.x_windmill_dyn_select_code,
                 declared,
@@ -11977,7 +12250,8 @@ async fn deployed_helper(
     }
 }
 
-/// The caller deployed this version, or approved running its dynamic select functions as them.
+/// The caller needs no approval for this version (`run_approval::needs_approval`), or approved
+/// running its dynamic select functions as them.
 async fn helper_approved(
     db: &DB,
     authed: &ApiAuthed,
@@ -11986,21 +12260,27 @@ async fn helper_approved(
     runnable_kind: &RunnableKind,
     helper: &DeployedHelper,
 ) -> error::Result<bool> {
-    if helper.author == authed.username {
-        return Ok(true);
-    }
-    Ok(sqlx::query_scalar!(
-        "SELECT EXISTS(SELECT 1 FROM dynamic_select_approval WHERE workspace_id = $1 AND email = $2
-         AND runnable_kind = $3 AND runnable_path = $4 AND version = $5)",
+    if !crate::run_approval::needs_approval(
+        db,
         w_id,
         &authed.email,
-        runnable_kind.to_string(),
-        path,
-        helper.version
+        &helper.author,
+        helper.deployed_at,
     )
-    .fetch_one(db)
     .await?
-    .unwrap_or(false))
+    {
+        return Ok(true);
+    }
+    crate::run_approval::is_approved(
+        db,
+        w_id,
+        &authed.email,
+        &runnable_kind.to_string(),
+        path,
+        helper.version,
+        None,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -12061,6 +12341,7 @@ struct ApproveDynamicSelect {
 
 async fn approve_dynamic_select(
     authed: ApiAuthed,
+    OptTokened { token }: OptTokened,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
     Path(w_id): Path<String>,
@@ -12068,6 +12349,7 @@ async fn approve_dynamic_select(
 ) -> error::Result<StatusCode> {
     check_role_can_run(&db, &w_id, &authed).await?;
     check_runnable_scope(&authed, &req.path, &req.runnable_kind)?;
+    crate::run_approval::require_interactive(&authed, token.as_deref())?;
     let helper =
         deployed_helper(&authed, &db, &user_db, &w_id, &req.path, &req.runnable_kind, false)
             .await?;
@@ -12081,19 +12363,16 @@ async fn approve_dynamic_select(
         ));
     }
     let mut tx = db.begin().await?;
-    sqlx::query!(
-        "INSERT INTO dynamic_select_approval
-           (workspace_id, email, runnable_kind, runnable_path, version)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (workspace_id, email, runnable_kind, runnable_path)
-         DO UPDATE SET version = EXCLUDED.version, approved_at = now()",
+    crate::run_approval::record(
+        &mut tx,
         &w_id,
         &authed.email,
-        req.runnable_kind.to_string(),
+        &req.runnable_kind.to_string(),
         &req.path,
-        helper.version
+        helper.version,
+        None,
+        None,
     )
-    .execute(&mut *tx)
     .await?;
     audit_log(
         &mut *tx,
