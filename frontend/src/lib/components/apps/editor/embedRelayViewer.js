@@ -1,3 +1,4 @@
+// @ts-nocheck: not a module of the app, but text run as a function body where `port` is in scope.
 // The viewer's end of `embedRelay.ts`, which sends this file as text: the viewer runs it when its
 // own requests fail, so it can load nothing itself. It is the body of a function taking `port`.
 
