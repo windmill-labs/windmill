@@ -67,6 +67,17 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
         .await?;
     }
 
+    // A link to a resource that is not an agent: its draft, credentials and all, must not inline.
+    let db_resource = "u/test-user-2/db";
+    sqlx::query(
+        "INSERT INTO draft (workspace_id, path, typ, email, value)
+         VALUES ('test-workspace', $1, 'resource', 'test2@windmill.dev', $2)",
+    )
+    .bind(db_resource)
+    .bind(json!({ "resource_type": "postgresql", "args": { "password": "secret" } }))
+    .execute(&db)
+    .await?;
+
     let script_step = json!({ "type": "script", "path": step, "input_transforms": {} });
     let flow = json!({ "modules": [
         { "id": "a", "value": script_step },
@@ -77,6 +88,7 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
         { "id": "g", "value": { "type": "aiagent", "agent": agent, "input_transforms": {},
             "tools": [agent_tool("r", replaced)] } },
         { "id": "h", "value": { "type": "aiagent", "agent": other, "input_transforms": {}, "tools": [] } },
+        { "id": "k", "value": { "type": "aiagent", "agent": db_resource, "input_transforms": {}, "tools": [] } },
     ]});
     let preview = |use_drafts: bool| {
         let (flow, db) = (&flow, &db);
@@ -121,6 +133,7 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
     assert_eq!(g["input_transforms"]["system_prompt"]["value"], "draft prompt", "{g}");
     assert_eq!(g["tools"][0]["value"]["type"], "rawscript", "{g}");
     assert_eq!(g["tools"][1]["value"]["agent"], other, "{g}");
+    assert_eq!(raw_flow["modules"][5]["value"]["agent"], db_resource);
 
     let linked: Value = reqwest::Client::new()
         .post(format!("http://localhost:{port}/api/w/test-workspace/drafts/linked"))

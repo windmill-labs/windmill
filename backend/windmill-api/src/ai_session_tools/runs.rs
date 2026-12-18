@@ -1656,7 +1656,12 @@ async fn with_agent_drafts(ctx: &Ctx<'_>, module: &mut Value) -> Result<(), Stri
         let route = ctx.ws(&format!("resources/get/{}?get_draft=true", path_enc(&path)));
         match ctx.get(&route).await {
             Ok(resource) => {
-                if let Some(draft) = resource.get("draft").filter(|d| !d.is_null()) {
+                // Only an agent's draft may stand in: a link can name any resource, and a draft of
+                // a database resource would inline its credentials into the run.
+                let draft = resource.get("draft").filter(|d| !d.is_null()).filter(|d| {
+                    d.get("resource_type").unwrap_or(&resource["resource_type"]) == "ai_agent"
+                });
+                if let Some(draft) = draft {
                     drafts.insert(
                         path,
                         draft.get("args").cloned().unwrap_or_else(|| json!({})),

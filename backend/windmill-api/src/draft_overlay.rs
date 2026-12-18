@@ -155,7 +155,25 @@ impl<'a> DraftOverlay<'a> {
         });
         let mut drafts = HashMap::new();
         for path in paths {
-            if let Some(draft) = self.own_draft(UserDraftItemKind::Resource, &path).await? {
+            let Some(draft) = self.own_draft(UserDraftItemKind::Resource, &path).await? else {
+                continue;
+            };
+            // A link can name any resource: only an agent's draft may stand in, or a draft of,
+            // say, a database resource would inline its credentials into the job. A draft records
+            // its type only when nothing is deployed at its path.
+            let resource_type = match draft.get("resource_type").and_then(Value::as_str) {
+                Some(t) => Some(t.to_string()),
+                None => {
+                    sqlx::query_scalar!(
+                        "SELECT resource_type FROM resource WHERE workspace_id = $1 AND path = $2",
+                        self.w_id,
+                        &path,
+                    )
+                    .fetch_optional(self.db)
+                    .await?
+                }
+            };
+            if resource_type.as_deref() == Some("ai_agent") {
                 drafts.insert(
                     path,
                     draft.get("args").cloned().unwrap_or_else(|| json!({})),
