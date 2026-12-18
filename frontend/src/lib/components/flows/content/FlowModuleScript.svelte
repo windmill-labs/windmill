@@ -9,6 +9,7 @@
 			date: string | undefined
 			notFound: boolean
 			tag: string | undefined
+			fromDraft?: boolean
 		}
 	> = {}
 </script>
@@ -22,6 +23,8 @@
 	import { getContext, untrack } from 'svelte'
 	import type { FlowEditorContext } from '../types'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { ownScriptDraft } from '../linkedDrafts.svelte'
+	import { Badge } from '$lib/components/common'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -34,6 +37,10 @@
 		tag?: string | undefined
 		language?: ScriptLang | undefined
 		showDiff?: boolean
+		/** Show the user's own draft, which test runs of this step use. */
+		draft?: boolean
+		/** Changes when the draft may have, to read it again. */
+		draftVersion?: number
 	}
 
 	let {
@@ -44,7 +51,9 @@
 		showAllCode = $bindable(true),
 		tag = $bindable(undefined),
 		showDiff = false,
-		language = $bindable(undefined)
+		language = $bindable(undefined),
+		draft = false,
+		draftVersion = undefined
 	}: Props = $props()
 
 	const flowEditorContext = getContext<FlowEditorContext>('FlowEditorContext')
@@ -55,9 +64,10 @@
 	let lock: string | undefined = $state(undefined)
 	let date: string | undefined = $state(undefined)
 	let notFound = $state(false)
+	let fromDraft = $state(false)
 
 	function getCachedKey(path: string, hash: string | undefined) {
-		return `${opWs}-${path}-${hash ?? ''}`
+		return `${opWs}-${path}-${hash ?? ''}${draft ? '-draft' : ''}`
 	}
 	function getCachedValues(path: string, hash: string | undefined) {
 		const key = getCachedKey(path, hash)
@@ -68,6 +78,7 @@
 		previousCode = cachedValues[key]?.previousCode
 		tag = cachedValues[key]?.tag
 		notFound = cachedValues[key]?.notFound ?? false
+		fromDraft = cachedValues[key]?.fromDraft ?? false
 	}
 
 	getCachedValues(
@@ -96,14 +107,41 @@
 		showAllCode = !showAllCode
 	}
 
+	// Loads overlap when the badge arrives after the deployed code was requested: only the last
+	// one may write, or a late deployed answer would show under the draft's label.
+	let loadSeq = 0
 	async function loadCode(path: string, hash: string | undefined) {
+		const seq = ++loadSeq
 		try {
 			notFound = false
+			const own = draft ? await ownScriptDraft(path, opWs!).catch(() => undefined) : undefined
+			if (seq !== loadSeq) return
+			if (own) {
+				code = own.content
+				language = own.language
+				lock = undefined
+				date = undefined
+				tag = own.tag
+				fromDraft = true
+				cachedValues[getCachedKey(path, hash)] = {
+					code: own.content,
+					previousCode: undefined,
+					language: own.language,
+					lock: undefined,
+					date: undefined,
+					notFound: false,
+					tag: own.tag,
+					fromDraft: true
+				}
+				return
+			}
+			fromDraft = false
 			const script = path.startsWith('hub/')
 				? await getScriptByPath(path!)
 				: hash
 					? await ScriptService.getScriptByHash({ workspace: opWs!, hash })
 					: await getScriptByPath(path!, opWs)
+			if (seq !== loadSeq) return
 			code = script.content
 
 			language = script.language
@@ -117,9 +155,11 @@
 				language: script.language,
 				lock: script.lock,
 				date: script.created_at,
-				tag: script.tag
+				tag: script.tag,
+				fromDraft: false
 			}
 		} catch (e) {
+			if (seq !== loadSeq) return
 			notFound = true
 			console.error(e)
 		}
@@ -127,6 +167,8 @@
 
 	$effect.pre(() => {
 		hash
+		draft
+		if (draft) draftVersion
 		path && untrack(() => loadCode(path, hash))
 	})
 	$effect.pre(() => {
@@ -137,6 +179,9 @@
 <div class="flex flex-col flex-1 h-full overflow-auto p-2">
 	{#if showDate && date}
 		<span class="text-xs text-primary mb-4"><TimeAgo agoOnlyIfRecent {date} /></span>
+	{/if}
+	{#if fromDraft}
+		<div class="mb-2"><Badge small color="indigo">Draft</Badge></div>
 	{/if}
 	{#if tag}
 		<div class="text-xs text-primary mb-4">tag: {tag}</div>

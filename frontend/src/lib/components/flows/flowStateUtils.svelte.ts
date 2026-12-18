@@ -1,4 +1,5 @@
 import { DEFAULT_AGENT_MEMORY } from './agentFormFields'
+import { draftableScriptPath } from './linkedDrafts.svelte'
 import type { Schema } from '$lib/common'
 import {
 	ScriptService,
@@ -55,7 +56,11 @@ export async function loadFlowModuleState(
 			flowModule.value.type == 'aiagent' ||
 			flowModule.value.type == 'aidecision'
 		) {
-			flowModule.value.input_transforms = input_transforms
+			// An input only the user's script draft has is not in the deployed schema: kept until the
+			// flow editor knows whether the step runs that draft, or its value is lost on each load.
+			flowModule.value.input_transforms = draftableScriptPath(flowModule)
+				? { ...(flowModule.value.input_transforms ?? {}), ...input_transforms }
+				: input_transforms
 		}
 
 		return {
