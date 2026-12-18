@@ -99,6 +99,9 @@
 	function setAiReviewPrs(v: boolean) {
 		if (repo) repo.ai_review_prs = v
 	}
+	function setBlockPrsWithoutWorkspace(v: boolean) {
+		if (repo) repo.block_prs_without_workspace = v
+	}
 	function setPromotionOpenPrs(v: boolean) {
 		if (repo) repo.promotion_open_prs = v
 	}
@@ -185,6 +188,15 @@
 					: !$copilotInfo.defaultModel
 						? 'Set a default model in the workspace AI settings first.'
 						: undefined
+	)
+
+	// Why blocking pull requests without a workspace cannot be turned on, or undefined when it can.
+	const blockPrsBlocker = $derived(
+		!$enterpriseLicense
+			? 'Requires an enterprise license.'
+			: !repo?.auto_pull?.enabled
+				? 'Requires automatic deploy from Git to be enabled above: it delivers the pull request events.'
+				: undefined
 	)
 
 	const MS_PER_DAY = 86_400_000
@@ -928,6 +940,25 @@
 											{/snippet}
 										</Toggle>
 									</div>
+									{#if isGithubApp}
+										<div class="mt-1">
+											<Toggle
+												disabled={!repo.block_prs_without_workspace && blockPrsBlocker != undefined}
+												checked={repo.block_prs_without_workspace ?? false}
+												options={{
+													right: 'Block pull requests without a Windmill workspace',
+													rightTooltip:
+														blockPrsBlocker ??
+														"The Windmill CI tests check fails, instead of being skipped, on pull requests to the tracked branch that don't come from the branch of an existing fork or dev workspace. Mark the check as required on GitHub to prevent merging. This also blocks pull requests from contributors' forks of the repository and Windmill's own promotion pull requests (wm_deploy/**). Pull requests already open update on their next push or reopen."
+												}}
+												on:change={(e) => setBlockPrsWithoutWorkspace(e.detail)}
+											>
+												{#snippet right()}
+													{#if !$enterpriseLicense}<EEOnly />{/if}
+												{/snippet}
+											</Toggle>
+										</div>
+									{/if}
 								{/if}
 								{#if !hasManagedCredential && !loadingResourceInfo}
 									<div class="mt-2">

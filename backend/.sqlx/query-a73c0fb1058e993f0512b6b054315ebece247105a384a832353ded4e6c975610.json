@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n               SELECT 1 FROM git_sync_ci_test_check c\n               JOIN workspace w ON w.id = c.workspace_id\n               WHERE c.poster_workspace_id = $1 AND c.repo_resource_path = $2\n                 AND c.head_sha = $3 AND NOT ($4 AND w.deleted)\n           ) as \"exists!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a73c0fb1058e993f0512b6b054315ebece247105a384a832353ded4e6c975610"
+}
