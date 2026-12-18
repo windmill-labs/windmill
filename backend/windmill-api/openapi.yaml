@@ -41349,6 +41349,11 @@ components:
         use_drafts:
           type: boolean
           description: "Run the caller's own drafts of the AI agents the flow's steps link and of the workspace scripts they name (unpinned, outside hub), instead of their deployed versions. `/drafts/linked` lists which drafts that is."
+        agent_overrides:
+          type: object
+          description: "AI agents to run in place of the ones the flow's steps link, by agent path. Each value is the agent's configuration, as the agent's editor saves it. Applied before `use_drafts`, so a step linking an agent sent here does not take that agent's draft."
+          additionalProperties:
+            type: object
 
       required:
         - value

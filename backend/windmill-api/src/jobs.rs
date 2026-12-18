@@ -8054,6 +8054,10 @@ pub(crate) struct PreviewFlow {
     /// deployed versions (`draft_overlay`).
     #[serde(default)]
     pub(crate) use_drafts: bool,
+    /// Agents to run in place of the linked ones, by path: each value is the agent's arguments as
+    /// its `ai_agent` resource holds them. The CLI sends its local agent files here.
+    #[serde(default)]
+    pub(crate) agent_overrides: Option<HashMap<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -11943,8 +11947,12 @@ pub(crate) async fn push_preview_flow_job(
     // jobs:run scope so a narrowly-scoped token cannot escape its scope. See run_preview_script.
     check_scopes(&authed, || format!("jobs:run"))?;
     require_path_read_access_for_preview(&authed, &raw_flow.path)?;
-    // Before the checks below, which must see the inline steps drafts become. A builder who
-    // composes without code has no script drafts to run, and its check refuses inline code.
+    // Before the checks below, which must see the inline steps sent agents and drafts become, and
+    // a sent agent before drafts, whose link it replaces. A builder who composes without code has
+    // no script drafts to run, and its check refuses inline code.
+    if let Some(overrides) = raw_flow.agent_overrides.as_ref().filter(|o| !o.is_empty()) {
+        crate::draft_overlay::overlay_agent_configs(&mut raw_flow.value, overrides)?;
+    }
     if raw_flow.use_drafts && flows_level != AuthorLevel::Compose {
         crate::draft_overlay::DraftOverlay::new(&authed, &db, &user_db, &w_id)
             .overlay_flow(&mut raw_flow.value)
