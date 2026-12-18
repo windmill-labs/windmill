@@ -5,23 +5,34 @@ import { initHistory } from '$lib/history.svelte'
 import * as infer from '$lib/infer'
 import { emptySchema } from '$lib/utils'
 import * as flowInfers from './flowInfers'
-import { createScriptFromInlineScript, fork, insertNewFailureModule } from './flowStateUtils.svelte'
+import {
+	captureFlowTarget,
+	createNewModule,
+	createScriptFromInlineScript,
+	fork,
+	insertNewFailureModule
+} from './flowStateUtils.svelte'
 
 afterEach(() => vi.restoreAllMocks())
 
-function pendingHubHandler() {
+function createEditor(getStoragePath?: () => string | undefined) {
 	vi.spyOn(flowInfers, 'loadSchemaFromModule').mockResolvedValue({
 		schema: emptySchema(),
 		input_transforms: {}
 	})
 	const flow: OpenFlow = { summary: '', value: { modules: [] } }
-	const editor = {
+	return {
 		pathStore: writable('f/chat/inbox'),
+		getStoragePath,
 		opWorkspace: () => 'ws',
 		flowStore: { val: flow },
 		flowStateStore: { val: {} },
 		history: initHistory(flow)
 	}
+}
+
+function pendingHubHandler(getStoragePath?: () => string | undefined) {
+	const editor = createEditor(getStoragePath)
 	const pending = insertNewFailureModule(editor, undefined, {
 		path: 'hub/1/slack/notify',
 		summary: 'Notify Slack',
@@ -37,8 +48,9 @@ it('keeps the error handler added while a Hub handler was loading', async () => 
 	expect(editor.flowStore.val.value.failure_module?.value.type).toBe('identity')
 })
 
-it('keeps a step inserted while a Hub error handler was loading', async () => {
-	const { editor, pending } = pendingHubHandler()
+it('keeps edits and a staged rename while a Hub error handler loads', async () => {
+	const { editor, pending } = pendingHubHandler(() => 'u/me/draft_a')
+	editor.pathStore.set('f/chat/renamed')
 	const step = { id: 'a', value: { type: 'identity' } } as const
 	editor.flowStore.val = { summary: '', value: { modules: [step] } }
 	expect(await pending).toBe(true)
@@ -48,12 +60,39 @@ it('keeps a step inserted while a Hub error handler was loading', async () => {
 	})
 })
 
+it.each(['u/me/draft_b', undefined])(
+	'ignores a late error handler when the editor switches drafts or unmounts (%s)',
+	async (nextPath) => {
+		let path: string | undefined = 'u/me/draft_a'
+		const { editor, pending } = pendingHubHandler(() => path)
+		path = nextPath
+		editor.flowStore.val = { summary: '', value: { modules: [] } }
+		expect(await pending).toBe(false)
+		expect(editor.flowStore.val.value.failure_module).toBeUndefined()
+		expect(editor.flowStateStore.val).toEqual({})
+	}
+)
+
 it.each(['path', 'workspace'])('discards a delayed handler after a %s change', async (change) => {
 	const { editor, pending } = pendingHubHandler()
 	if (change === 'path') editor.pathStore.set('f/chat/other')
 	else editor.opWorkspace = () => 'other'
 	expect(await pending).toBe(false)
 	expect(editor.flowStore.val.value.failure_module).toBeUndefined()
+	expect(editor.flowStateStore.val).toEqual({})
+})
+
+it('discards a pending trigger and its schema when the draft reloads', async () => {
+	const editor = createEditor()
+	const isCurrent = captureFlowTarget(editor)
+	const pending = createNewModule(editor.flowStore, editor.flowStateStore, 'trigger', {
+		path: 'hub/1/gmail/new_email',
+		summary: 'New email',
+		hash: undefined
+	})
+	editor.flowStateStore.val = {}
+	await pending
+	expect(isCurrent()).toBe(false)
 	expect(editor.flowStateStore.val).toEqual({})
 })
 

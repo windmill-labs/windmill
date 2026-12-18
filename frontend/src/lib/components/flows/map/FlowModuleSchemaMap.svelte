@@ -6,6 +6,7 @@
 	import type { OpenInSessionSource } from '$lib/components/sessions/OpenInSessionButton.svelte'
 	import { createEventDispatcher, getContext, tick } from 'svelte'
 	import {
+		captureFlowTarget,
 		insertNewFailureModule,
 		insertNewPreprocessorModule,
 		createNewModule as createNewModuleIn,
@@ -650,13 +651,13 @@
 				}
 
 				if (detail.isPreprocessor) {
-					await insertNewPreprocessorModule(
-						flowStore,
-						flowStateStore,
+					const inserted = await insertNewPreprocessorModule(
+						editor,
 						detail.inlineScript,
 						detail.script,
 						opWs
 					)
+					if (!inserted) return
 					selectionManager.selectId('preprocessor')
 					if (detail.inlineScript?.instructions) {
 						dispatch('generateStep', {
@@ -676,9 +677,8 @@
 					return
 				}
 
-				push(history, flowStore.val)
-
 				// Regular module insert: create the module, then insert a leaf node via tree mutation
+				const isCurrent = captureFlowTarget(editor)
 				const module = await createNewModule(
 					detail.kind as InsertKind,
 					detail.script,
@@ -686,16 +686,19 @@
 					detail.inlineScript,
 					detail.agentPath
 				)
+				if (!isCurrent()) return
 				const extraModules: FlowModule[] = [module]
 
 				// For trigger inserts, also create the forloop module
 				let loopModule: FlowModule | undefined
 				if (detail.kind == 'trigger') {
 					loopModule = await createNewModule('forloop')
+					if (!isCurrent()) return
 					setExpr(loopModule, `results.${module.id}`)
 					extraModules.push(loopModule)
 				}
 
+				push(history, flowStore.val)
 				proxy.applyTreeMutation(
 					(tree) => {
 						// Polling must precede every branch, regardless of which + opened the picker.

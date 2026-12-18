@@ -1081,6 +1081,10 @@
 	let outputPickerOpenFns: Record<string, () => void> = $state({})
 	let flowEditor: FlowEditor | undefined = $state(undefined)
 
+	// The edit route reuses its flow store across drafts, even after this builder unmounts.
+	let destroyed = false
+	onDestroy(() => (destroyed = true))
+
 	setContext<FlowEditorContext>('FlowEditorContext', {
 		selectionManager,
 		previewArgs: previewArgsStore,
@@ -1091,6 +1095,7 @@
 		flowStateStore: untrack(() => flowStateStore),
 		flowStore: untrack(() => flowStore),
 		pathStore,
+		getStoragePath: () => (destroyed ? undefined : (indicatorPath ?? initialPath)),
 		stepsInputArgs,
 		saveDraft,
 		initialPathStore,

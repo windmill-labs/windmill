@@ -62,6 +62,8 @@ export type FlowEditorContext = {
 	flowEditorDrawer: Writable<FlowEditorDrawer | undefined>
 	history: History<OpenFlow>
 	pathStore: Writable<string>
+	// The draft's storage path survives edits to its display path. Undefined after unmount.
+	getStoragePath?: () => string | undefined
 	flowStore: StateStore<ExtendedOpenFlow>
 	flowInputEditorState: Writable<FlowInputEditorState>
 	flowStateStore: StateStore<FlowState>
