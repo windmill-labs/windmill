@@ -45,6 +45,7 @@
 	import DiffEditor from '$lib/components/DiffEditor.svelte'
 	import type { ButtonProp } from '$lib/components/diffEditorTypes'
 	import { loadSchemaFromModule } from '../flowInfers'
+	import { draftableScriptPath, getLinkedDraftsContext } from '../linkedDrafts.svelte'
 	import { type Job } from '$lib/gen'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import { checkIfParentLoop } from '../utils.svelte'
@@ -360,11 +361,25 @@
 	// The linked agent's memory, which decides which history inputs the step offers.
 	let linkedAgentConfig: { memory: unknown; provider?: unknown } | undefined = $state(undefined)
 
+	// A test of this step runs the user's draft: its inputs and code shown are the draft's.
+	const linkedDrafts = getLinkedDraftsContext()
+	const usesDraft = $derived(!!linkedDrafts?.has('script', draftableScriptPath(flowModule)))
+	let shownDraft = untrack(() => usesDraft)
+	$effect(() => {
+		if (usesDraft === shownDraft) return
+		shownDraft = usesDraft
+		untrack(() => reload(flowModule))
+	})
+
 	let reloadError: string | undefined = $state(undefined)
 	async function reload(flowModule: FlowModule) {
 		reloadError = undefined
 		try {
-			const { input_transforms, schema } = await loadSchemaFromModule(flowModule, opWs)
+			const { input_transforms, schema } = await loadSchemaFromModule(
+				flowModule,
+				opWs,
+				untrack(() => usesDraft)
+			)
 			validCode = true
 
 			if (inputTransformSchemaForm) {
@@ -1140,6 +1155,7 @@
 											showAllCode={false}
 											path={flowModule.value.path}
 											hash={flowModule.value.hash}
+											draft={usesDraft}
 										/>
 									{/key}
 								</div>

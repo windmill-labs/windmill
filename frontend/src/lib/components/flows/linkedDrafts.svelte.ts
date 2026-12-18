@@ -1,5 +1,5 @@
 import { getContext, setContext } from 'svelte'
-import { DraftService, type FlowModule, type FlowValue } from '$lib/gen'
+import { DraftService, type FlowModule, type FlowValue, type Script } from '$lib/gen'
 import { discardDraft } from '$lib/utils_draft_deploy'
 import { UserDraft } from '$lib/userDraft.svelte'
 
@@ -13,6 +13,8 @@ const CONTEXT_KEY = 'LinkedDrafts'
  */
 export class LinkedDrafts {
 	#keys = $state(new Set<string>())
+	/** Bumped on each answer, for what reads a draft's content to read it again. */
+	version = $state(0)
 	#seq = 0
 
 	constructor(
@@ -55,7 +57,10 @@ export class LinkedDrafts {
 				workspace,
 				requestBody: { flow: { value: $state.snapshot(value) as FlowValue } }
 			})
-			if (seq === this.#seq) this.#keys = new Set(linked.map((d) => `${d.kind}:${d.path}`))
+			if (seq === this.#seq) {
+				this.#keys = new Set(linked.map((d) => `${d.kind}:${d.path}`))
+				this.version++
+			}
 		} catch {
 			// A badge is a hint: an outage leaves the last answer rather than failing the editor.
 		}
@@ -83,6 +88,34 @@ export function draftableScriptPath(module: FlowModule): string | undefined {
 	}
 	if (v.hash || loose.value.pass_flow_input_directly || loose.apply_preprocessor) return undefined
 	return v.path
+}
+
+export type OwnScriptDraft = {
+	content: string
+	language: Script['language']
+	schema?: unknown
+	tag?: string
+}
+
+/** The user's own draft of a script, as a test run takes it: a codebase or multi-file draft runs
+ *  the deployed version (`script_code`), so it reads as none. */
+export async function ownScriptDraft(
+	path: string,
+	workspace: string
+): Promise<OwnScriptDraft | undefined> {
+	const value = (await DraftService.getOwnDraft({ workspace, kind: 'script', path }))?.value as
+		| (Partial<OwnScriptDraft> & { codebase?: string; modules?: Record<string, unknown> })
+		| undefined
+	if (
+		!value ||
+		typeof value.content !== 'string' ||
+		!value.language ||
+		value.codebase ||
+		Object.keys(value.modules ?? {}).length > 0
+	) {
+		return undefined
+	}
+	return value as OwnScriptDraft
 }
 
 /** Every path a step of this flow names that could have a draft, with what decides whether it is

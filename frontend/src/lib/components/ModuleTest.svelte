@@ -1,10 +1,8 @@
 <script lang="ts">
 	import {
-		DraftService,
 		FlowService,
 		ScriptService,
 		type AiAgent,
-		type Script,
 		type AiDecision,
 		type FlowModule,
 		type InputTransform,
@@ -12,7 +10,7 @@
 	} from '$lib/gen'
 	import { getScriptByPath } from '$lib/scripts'
 	import { getContext, untrack } from 'svelte'
-	import { draftableScriptPath } from './flows/linkedDrafts.svelte'
+	import { draftableScriptPath, ownScriptDraft } from './flows/linkedDrafts.svelte'
 	import type { FlowEditorContext } from './flows/types'
 	import JobLoader, { type Callbacks } from './JobLoader.svelte'
 	import { getStepHistoryLoaderContext } from './stepHistoryLoader.svelte'
@@ -150,22 +148,7 @@
 			// As a flow test does (`use_drafts`), whether or not the badges have loaded yet. A codebase or
 			// multi-file draft runs the deployed version there too (`script_code`).
 			const draftPath = draftableScriptPath(mod)
-			const ownDraft = draftPath
-				? ((await DraftService.getOwnDraft({ workspace: opWs!, kind: 'script', path: draftPath }))
-						?.value as
-						| {
-								content?: string
-								language?: Script['language']
-								tag?: string
-								codebase?: string
-								modules?: Record<string, unknown>
-						  }
-						| undefined)
-				: undefined
-			const draft =
-				ownDraft && !ownDraft.codebase && Object.keys(ownDraft.modules ?? {}).length === 0
-					? ownDraft
-					: undefined
+			const draft = draftPath ? await ownScriptDraft(draftPath, opWs!) : undefined
 			// Read for its run-as identity only when a draft stands in, and a draft may have nothing deployed.
 			const script = val.hash
 				? await ScriptService.getScriptByHash({ workspace: opWs!, hash: val.hash })
