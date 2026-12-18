@@ -247,9 +247,6 @@ impl<'a> DraftOverlay<'a> {
     }
 }
 
-/// The script a step names when its draft may stand in. A pinned hash names one version on
-/// purpose; a step that takes the flow input directly, or runs the script's preprocessor, has no
-/// inline counterpart, so it keeps the deployed script.
 /// Run the agents a caller sends (path to the agent's arguments, as its resource holds them) in
 /// place of those the flow links: the CLI's local agent files. What a caller sends is its own,
 /// so no read check applies, and the inline steps it makes go through the preview's checks.
@@ -281,6 +278,9 @@ fn inline_agents(flow: &mut Value, configs: &HashMap<String, Value>) -> Vec<Stri
     swapped
 }
 
+/// The script a step names when its draft may stand in. A pinned hash names one version on
+/// purpose; a step that takes the flow input directly, or runs the script's preprocessor, has no
+/// inline counterpart, so it keeps the deployed script.
 fn swappable_script(module: &Value) -> Option<&str> {
     let step = &module["value"];
     let path = step["path"].as_str()?;

@@ -753,8 +753,38 @@ async function preview(
     await replaceInlineScripts([localFlow.value.preprocessor_module], fileReader, log, flowPath, SEP);
   }
 
+  // A local ai_agent resource file is an agent's draft, as a local script file is a script's: the
+  // server inlines each in place of the steps linking that agent.
+  let agentOverrides: Record<string, Record<string, unknown>> | undefined = undefined;
+  const agentTools: { modules: any[] } = { modules: [] };
   if (useLocalPathScripts) {
-    const scriptPaths = collectPathScriptPaths(localFlow.value);
+    const agents = await readLocalAgents(collectLinkedAgentPaths(localFlow.value));
+    if (Object.keys(agents).length > 0) {
+      agentOverrides = agents;
+      // Their tools take local PathScripts as the flow's own steps do, in the pass below.
+      agentTools.modules = Object.entries(agents)
+        .filter(([, a]) => Array.isArray(a.tools))
+        .map(([path, a]) => ({ id: path, value: { type: "aiagent", tools: a.tools } }));
+      const diverged = opts.silent
+        ? []
+        : await findDivergedLocalAgents(workspace.workspaceId, agents);
+      if (diverged.length > 0) {
+        log.warn(
+          `Using local AI agent files for flow preview. These agents differ from the deployed version:\n${diverged
+            .map((path) => `- ${path}`)
+            .join("\n")}\nUse --remote to preview deployed agents instead.`
+        );
+      }
+    }
+  }
+
+  if (useLocalPathScripts) {
+    const scriptPaths = [
+      ...new Set([
+        ...collectPathScriptPaths(localFlow.value),
+        ...collectPathScriptPaths(agentTools as any),
+      ]),
+    ];
     if (scriptPaths.length > 0) {
       const divergence = await findDivergedLocalPathScripts(
         workspace.workspaceId,
@@ -776,26 +806,7 @@ async function preview(
       codebases,
     });
     await replaceAllPathScriptsWithLocal(localFlow.value, localScriptReader, log);
-  }
-
-  // A local ai_agent resource file is an agent's draft, as a local script file is a script's: the
-  // server inlines each in place of the steps linking that agent.
-  let agentOverrides: Record<string, Record<string, unknown>> | undefined = undefined;
-  if (useLocalPathScripts) {
-    const agents = await readLocalAgents(collectLinkedAgentPaths(localFlow.value));
-    if (Object.keys(agents).length > 0) {
-      agentOverrides = agents;
-      const diverged = opts.silent
-        ? []
-        : await findDivergedLocalAgents(workspace.workspaceId, agents);
-      if (diverged.length > 0) {
-        log.warn(
-          `Using local AI agent files for flow preview. These agents differ from the deployed version:\n${diverged
-            .map((path) => `- ${path}`)
-            .join("\n")}\nUse --remote to preview deployed agents instead.`
-        );
-      }
-    }
+    await replaceAllPathScriptsWithLocal(agentTools as any, localScriptReader, log);
   }
 
   // Resolve relative imports in inline scripts from local (not-yet-deployed)
