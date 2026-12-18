@@ -4896,6 +4896,23 @@ pub async fn monitor_db(
         }
     };
 
+    // Called every iteration until done (it spaces its own retries): an instance group with a
+    // long name cannot be the identity of a runnable before it is.
+    let widen_job_principal_columns_f = async {
+        if server_mode
+            && iteration.is_some()
+            && windmill_common::users::job_principal_columns_widen_pending()
+        {
+            if let Some(db) = conn.as_sql() {
+                if let Err(e) = windmill_common::users::widen_job_principal_columns(db).await {
+                    tracing::warn!(
+                        "could not widen the job principal columns, retrying later: {e:#}"
+                    );
+                }
+            }
+        }
+    };
+
     // Delete the AI session backups older than their workspace's retention. Every ~40 min
     // (240 iterations at the default 10 s, the most a u8 `should_run` counts): the retention
     // counts in days. Spawned for the same reason as the credential maintenance above, a
@@ -4996,6 +5013,7 @@ pub async fn monitor_db(
         check_slack_bindings_f,
         pipeline_freshness_watchdog_f,
         widen_email_columns_f,
+        widen_job_principal_columns_f,
         reconcile_unarmed_schedules_f,
         stranded_jobs_f,
         wake_ai_agents_f,

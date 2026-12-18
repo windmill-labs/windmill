@@ -691,7 +691,7 @@ pub async fn completed_job(uuid: Uuid, db: &Pool<Postgres>) -> CompletedJob {
          j.args, c.result, FALSE AS deleted, j.raw_code, c.status = 'canceled' AS canceled,
          c.canceled_by, c.canceled_reason, j.kind AS job_kind,
          CASE WHEN j.trigger_kind = 'schedule'::job_trigger_kind THEN j.trigger END AS schedule_path,
-         j.permissioned_as, COALESCE(c.flow_status, c.workflow_as_code_status) AS flow_status, j.raw_flow,
+         j.permissioned_as::text, COALESCE(c.flow_status, c.workflow_as_code_status) AS flow_status, j.raw_flow,
          j.flow_step_id IS NOT NULL AS is_flow_step, j.script_lang AS language, c.started_at,
          c.status = 'skipped' AS is_skipped, j.raw_lock, j.permissioned_as_email AS email, j.visible_to_owner,
          c.memory_peak AS mem_peak, j.tag, j.priority, NULL::TEXT AS logs, c.result_columns,

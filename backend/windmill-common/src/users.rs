@@ -86,9 +86,203 @@ pub const PERMISSIONED_AS_USER_PREFIX: &str = "u/";
 pub const PERMISSIONED_AS_GROUP_PREFIX: &str = "g/";
 /// Prefix for group-based usernames: "group-"
 pub const USERNAME_GROUP_PREFIX: &str = "group-";
-/// Widest principal a job row can carry (`v2_job.permissioned_as`), which is narrower than the
-/// columns runnables and triggers store one in.
-pub const PERMISSIONED_AS_MAX_LEN: usize = 55;
+/// Where a job row carries its principal: `g/{group}` and the `group-{group}` username derived
+/// from it. Narrower than the columns runnables and triggers store a principal in until
+/// [`widen_job_principal_columns`] has run. Any query returning one must select it `::text`.
+const JOB_PRINCIPAL_COLUMNS: [(&str, &str); 2] =
+    [("v2_job", "permissioned_as"), ("job_perms", "username")];
+const JOB_PRINCIPAL_WIDTH: i32 = 255;
+
+static JOB_PRINCIPAL_COLUMNS_WIDENED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn job_principal_columns_widen_pending() -> bool {
+    !JOB_PRINCIPAL_COLUMNS_WIDENED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Process uptime, in seconds, before which a failed widening is not tried again: each try
+/// queues every query of the table behind its lock request for up to the lock timeout.
+static JOB_PRINCIPAL_WIDEN_NOT_BEFORE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+const JOB_PRINCIPAL_WIDEN_RETRY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Longest principal a job row can carry. Once widened, what bounds it is the address minted
+/// for a group (`group-{name}@windmill.dev` for `g/{name}`), stored in 255-character columns.
+pub fn permissioned_as_max_len() -> usize {
+    if job_principal_columns_widen_pending() {
+        55
+    } else {
+        JOB_PRINCIPAL_WIDTH as usize + PERMISSIONED_AS_GROUP_PREFIX.len()
+            - USERNAME_GROUP_PREFIX.len()
+            - "@windmill.dev".len()
+    }
+}
+
+/// Widen the [`JOB_PRINCIPAL_COLUMNS`] once every live process reads them as text. Not a
+/// migration: changing a column's length fails every statement a live process prepared that
+/// returns it, until its connection closes.
+///
+/// Postgres refuses to alter a column a view or a row-level-security policy reads, so Windmill's
+/// own are dropped and recreated around it, in the same transaction. A view of the instance's
+/// own on the column blocks the widening. A longer `varchar` is a catalog
+/// change only: the table is not rewritten.
+pub async fn widen_job_principal_columns(db: &crate::DB) -> crate::error::Result<()> {
+    if !job_principal_columns_widen_pending()
+        || crate::db::process_uptime().as_secs()
+            < JOB_PRINCIPAL_WIDEN_NOT_BEFORE.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Ok(());
+    }
+    let (tables, columns): (Vec<&str>, Vec<&str>) = JOB_PRINCIPAL_COLUMNS.iter().copied().unzip();
+    // varchar's typmod is its length + 4, -1 when unbounded.
+    let narrow: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.table_name, c.column_name FROM UNNEST($1::text[], $2::text[]) AS c(table_name, column_name)
+         JOIN pg_attribute a ON a.attrelid = c.table_name::regclass AND a.attname = c.column_name
+         WHERE a.atttypmod >= 0 AND a.atttypmod - 4 < $3",
+    )
+    .bind(&tables)
+    .bind(&columns)
+    .bind(JOB_PRINCIPAL_WIDTH)
+    .fetch_all(db)
+    .await?;
+    if !narrow.is_empty() {
+        if !crate::min_version::MIN_VERSION_SUPPORTS_JOB_PRINCIPAL_WIDENING.met_conservatively()
+            || crate::db::process_uptime() < crate::db::PREVIOUS_RELEASE_ROLLOUT_UPTIME
+        {
+            return Ok(());
+        }
+        tracing::info!("widening {narrow:?} to VARCHAR({JOB_PRINCIPAL_WIDTH})");
+        for (i, (table, column)) in narrow.iter().enumerate() {
+            let widened = widen_column_read_by_views_and_policies(db, table, column).await;
+            // Also when a later column fails: the ones already altered poisoned their statements.
+            if widened.is_ok() || i > 0 {
+                crate::db::retire_connections_opened_before_now();
+            }
+            if widened.is_err() {
+                JOB_PRINCIPAL_WIDEN_NOT_BEFORE.store(
+                    (crate::db::process_uptime() + JOB_PRINCIPAL_WIDEN_RETRY).as_secs(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            widened?;
+        }
+    }
+    JOB_PRINCIPAL_COLUMNS_WIDENED.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+async fn widen_column_read_by_views_and_policies(
+    db: &crate::DB,
+    table: &str,
+    column: &str,
+) -> crate::error::Result<()> {
+    let mut tx = db.begin().await?;
+    // Queued behind a long transaction, the ALTER would block every query of the table meanwhile.
+    sqlx::query("SET LOCAL lock_timeout = '1s'")
+        .execute(&mut *tx)
+        .await?;
+    let mut drop = Vec::new();
+    let mut recreate = Vec::new();
+    // A view is only recreated when what is read here describes it whole: one of Windmill's own,
+    // owned by this role, with no option (`security_invoker`, `security_barrier`), column grant
+    // or grant option. Anything else could come back with different access to the rows under
+    // it, so the column is left narrow instead.
+    let views: Vec<(String, bool, String)> = sqlx::query_as(
+        "SELECT DISTINCT c.oid::regclass::text,
+            c.relname IN ('v2_as_queue', 'v2_as_completed_job')
+                AND c.relkind = 'v' AND c.reloptions IS NULL
+                AND pg_get_userbyid(c.relowner) = current_user
+                AND NOT EXISTS (SELECT 1 FROM pg_attribute va
+                    WHERE va.attrelid = c.oid AND va.attacl IS NOT NULL)
+                AND NOT EXISTS (SELECT 1 FROM aclexplode(c.relacl) g
+                    WHERE g.is_grantable AND g.grantee <> c.relowner),
+            pg_get_viewdef(c.oid)
+         FROM pg_depend d JOIN pg_rewrite r ON r.oid = d.objid AND d.classid = 'pg_rewrite'::regclass
+         JOIN pg_class c ON c.oid = r.ev_class
+         JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+         WHERE d.refobjid = $1::regclass AND a.attname = $2",
+    )
+    .bind(table)
+    .bind(column)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut view_grants = Vec::new();
+    for (view, recreatable, definition) in views {
+        if !recreatable {
+            return Err(crate::error::Error::internal_err(format!(
+                "{table}.{column} cannot be widened while the view {view} reads it: drop that \
+                 view, and recreate it once the column is VARCHAR({JOB_PRINCIPAL_WIDTH})"
+            )));
+        }
+        view_grants.push((view.clone(), view_acl(&mut tx, &view).await?));
+        drop.push(format!("DROP VIEW {view}"));
+        recreate.push(format!("CREATE VIEW {view} AS {definition}"));
+    }
+    let policies: Vec<(String, String)> = sqlx::query_as(
+        "SELECT format('DROP POLICY %I ON %I', p.policyname, p.tablename),
+            format('CREATE POLICY %I ON %I AS %s FOR %s TO %s%s%s', p.policyname, p.tablename,
+                p.permissive, p.cmd,
+                (SELECT string_agg(quote_ident(r), ', ') FROM unnest(p.roles) r),
+                ' USING (' || p.qual || ')', ' WITH CHECK (' || p.with_check || ')')
+         FROM pg_policies p
+         WHERE p.schemaname = current_schema() AND p.tablename = $1 AND p.policyname IN (
+            SELECT pol.polname FROM pg_depend d
+            JOIN pg_policy pol ON pol.oid = d.objid AND d.classid = 'pg_policy'::regclass
+            JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+            WHERE d.refobjid = $1::regclass AND a.attname = $2)",
+    )
+    .bind(table)
+    .bind(column)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (drop_policy, create_policy) in policies {
+        drop.push(drop_policy);
+        recreate.push(create_policy);
+    }
+    let alter =
+        format!("ALTER TABLE {table} ALTER COLUMN {column} TYPE VARCHAR({JOB_PRINCIPAL_WIDTH})");
+    for statement in drop.iter().chain([&alter]).chain(&recreate) {
+        sqlx::query(statement).execute(&mut *tx).await?;
+    }
+    // A new view takes the default privileges of today, which may grant more than the dropped
+    // one had: its grants are replaced by the original ones rather than added to.
+    for (view, grants) in view_grants {
+        for (grantee, _) in view_acl(&mut tx, &view).await? {
+            sqlx::query(&format!("REVOKE ALL ON {view} FROM {grantee}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        for (grantee, privileges) in grants {
+            sqlx::query(&format!("GRANT {privileges} ON {view} TO {grantee}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    // The ALTER dropped the column's planner statistics.
+    if let Err(e) = sqlx::query(&format!("ANALYZE {table} ({column})"))
+        .execute(db)
+        .await
+    {
+        tracing::warn!("could not analyze {table}.{column} after widening it: {e:#}");
+    }
+    Ok(())
+}
+
+/// The table-level grants of `view`, as (grantee, privileges) ready for a GRANT or REVOKE.
+async fn view_acl(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    view: &str,
+) -> crate::error::Result<Vec<(String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT CASE WHEN g.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(g.grantee)) END,
+            string_agg(g.privilege_type, ', ')
+         FROM pg_class c, aclexplode(c.relacl) g WHERE c.oid = $1::regclass GROUP BY g.grantee",
+    )
+    .bind(view)
+    .fetch_all(&mut **tx)
+    .await?)
+}
 
 /// Whether any account exists for `email`: a `password` row (deactivated ones
 /// included, since the sign-in path filters `disabled = false` and a re-enabled
