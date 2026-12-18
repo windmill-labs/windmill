@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO http_trigger (workspace_id, path, edited_by, edited_at, route_path,\n            route_path_key, script_path, is_flow, http_method, request_type,\n            authentication_method, mode, permissioned_as, open_on_main_host)\n         VALUES\n         ('test-workspace', 'f/rt/runtime_only', 'test-user', NOW(), 'foo', 'foo',\n            'f/scripts/y', false, 'get', 'sync',\n            'none', 'enabled', 'u/test-user', true),\n         ('wm-fork-test-workspace', 'f/rt/runtime_only', 'test-user', NOW(), 'foo', 'foo',\n            'f/scripts/y', false, 'get', 'sync',\n            'none', 'disabled', 'u/test-user', false)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "4575b4b85b691c237f3a609e2bcb17ead7dc88ccb9703e974ded2d712840ab2e"
+}

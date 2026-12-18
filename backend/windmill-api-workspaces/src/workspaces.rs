@@ -16303,6 +16303,8 @@ const TRIGGER_COMPARE_IGNORE: &[&str] = &[
     // stripping, GCP/Azure push triggers stay flagged as "changed" forever.
     "subscription_id",
     "push_auth_config",
+    // Set by the server on the routes that predate it: a fork's clone never has it.
+    "open_on_main_host",
 ];
 
 async fn compare_two_trigger_or_schedule(
