@@ -151,6 +151,7 @@ impl<'a> DraftOverlay<'a> {
                     paths.insert(normalize_agent_ref(agent).to_string());
                 }
             }
+            true
         });
         let mut drafts = HashMap::new();
         for path in paths {
@@ -165,8 +166,10 @@ impl<'a> DraftOverlay<'a> {
         if drafts.is_empty() {
             return Ok(false);
         }
+        // A draft's own tools keep their links: two drafts linking each other would otherwise
+        // expand without end. The flow editor's `inlineAgentDrafts` swaps only the flow's links too.
         for_each_step(flow, &mut |module| {
-            crate::ai_session_tools::runs::inline_agent_draft(module, &drafts)
+            !crate::ai_session_tools::runs::inline_one_agent_draft(module, &drafts)
         });
         Ok(true)
     }
@@ -177,6 +180,7 @@ impl<'a> DraftOverlay<'a> {
             if let Some(path) = swappable_script(module) {
                 paths.insert(path.to_string());
             }
+            true
         });
         let mut drafts = HashMap::new();
         for path in paths {
@@ -192,7 +196,7 @@ impl<'a> DraftOverlay<'a> {
                 .and_then(|p| drafts.get(p))
                 .cloned()
             else {
-                return;
+                return true;
             };
             let obj = module["value"]
                 .as_object_mut()
@@ -217,6 +221,7 @@ impl<'a> DraftOverlay<'a> {
                 "concurrency_time_window_s".into(),
                 json!(c.concurrency_time_window_s),
             );
+            true
         });
         Ok(true)
     }
@@ -236,15 +241,16 @@ fn swappable_script(module: &Value) -> Option<&str> {
     .then_some(path)
 }
 
-/// Calls `f` on every module of the flow, at any depth, before walking into what it contains.
-fn for_each_step(flow: &mut Value, f: &mut impl FnMut(&mut Value)) {
+/// Calls `f` on every module of the flow, at any depth, then walks into what the module contains
+/// when `f` returns true.
+fn for_each_step(flow: &mut Value, f: &mut impl FnMut(&mut Value) -> bool) {
     for key in ["modules", "failure_module", "preprocessor_module"] {
         walk(flow.get_mut(key), f);
     }
 }
 
 // `get_mut`, not indexing: `IndexMut` would insert a null field into every step it looks in.
-fn walk(node: Option<&mut Value>, f: &mut impl FnMut(&mut Value)) {
+fn walk(node: Option<&mut Value>, f: &mut impl FnMut(&mut Value) -> bool) {
     let Some(node) = node else { return };
     if let Some(items) = node.as_array_mut() {
         return items.iter_mut().for_each(|item| walk(Some(item), f));
@@ -252,7 +258,9 @@ fn walk(node: Option<&mut Value>, f: &mut impl FnMut(&mut Value)) {
     if node.get("value").is_none() {
         return;
     }
-    f(node);
+    if !f(node) {
+        return;
+    }
     let Some(value) = node.get_mut("value") else {
         return;
     };
