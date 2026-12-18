@@ -42776,6 +42776,9 @@ components:
         ai_review_prs:
           type: boolean
           description: review every pull request against the tracked branch with the workspace's AI
+        fail_ci_tests_check_without_workspace:
+          type: boolean
+          description: fail the "Windmill CI tests" check, instead of skipping it, on pull requests whose branch has no live fork or dev workspace (GitHub App repositories only)
         open_pr_error:
           type: string
           description: server-owned, last failure opening a PR for a deploy branch of this repo

@@ -26,7 +26,7 @@ pub use git_sync_ee::{
 #[cfg(all(feature = "private", feature = "enterprise"))]
 pub use git_sync_ee::{
     enqueue_git_pr_review, ensure_ci_test_check_for_pr, evaluate_and_conclude_ci_test_checks,
-    post_ci_test_check_not_applicable, post_git_pr_review_result, resolve_pr_head_workspace,
+    post_ci_test_check_no_workspace, post_git_pr_review_result, resolve_pr_head_workspace,
     GitPrReviewMarker,
 };
 
