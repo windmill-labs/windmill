@@ -4641,7 +4641,7 @@ pub async fn get_mini_pulled_job<'c>(
         runnable_id as \"runnable_id: ScriptHash\",
         canceled_reason,
         canceled_by,
-        permissioned_as,
+        permissioned_as::text AS \"permissioned_as!\",
         permissioned_as_email,
         flow_status as \"flow_status: sqlx::types::Json<Box<RawValue>>\",
         v2_job.tag,
@@ -4728,7 +4728,7 @@ pub async fn get_queued_job_v2<'c>(
                 runnable_path,
                 kind as "kind: JobKind",
                 started_at,
-                permissioned_as,
+                permissioned_as::text AS "permissioned_as!",
                 created_by,
                 script_lang as "script_lang: ScriptLang",
                 permissioned_as_email,
@@ -6749,7 +6749,7 @@ pub fn get_mini_completed_job<'a, 'e, A: sqlx::Acquire<'e, Database = Postgres> 
         sqlx::query_as!(
             MiniCompletedJob,
             "SELECT
-            j.id, j.workspace_id, j.runnable_id AS \"runnable_id: ScriptHash\", q.scheduled_for, q.started_at, j.parent_job, j.flow_innermost_root_job, j.runnable_path, j.kind as \"kind!: JobKind\", j.permissioned_as,
+            j.id, j.workspace_id, j.runnable_id AS \"runnable_id: ScriptHash\", q.scheduled_for, q.started_at, j.parent_job, j.flow_innermost_root_job, j.runnable_path, j.kind as \"kind!: JobKind\", j.permissioned_as::text AS \"permissioned_as!\",
             j.created_by, j.script_lang AS \"script_lang: ScriptLang\", j.permissioned_as_email, j.flow_step_id, j.trigger_kind AS \"trigger_kind: TriggerKindLabel\", j.trigger, j.priority, j.concurrent_limit, j.tag, j.cache_ttl, q.cache_ignore_s3_path, q.runnable_settings_handle,
             COALESCE(j.args->'build_binary_only' = 'true'::jsonb, false) AS \"build_binary_only!\",
             p.job_token_scopes AS \"job_token_scopes?\"

@@ -142,16 +142,14 @@ pub async fn widen_job_principal_columns(db: &crate::DB) -> crate::error::Result
             return Ok(());
         }
         tracing::info!("widening {narrow:?} to VARCHAR({JOB_PRINCIPAL_WIDTH})");
-        let mut result = Ok(());
-        for (table, column) in &narrow {
-            if let Err(e) = widen_column_read_by_views_and_policies(db, table, column).await {
-                result = Err(e);
-                break;
+        for (i, (table, column)) in narrow.iter().enumerate() {
+            let widened = widen_column_read_by_views_and_policies(db, table, column).await;
+            // Also when a later column fails: the ones already altered poisoned their statements.
+            if widened.is_ok() || i > 0 {
+                crate::db::retire_connections_opened_before_now();
             }
+            widened?;
         }
-        // Also after a partial failure: the columns already altered poisoned their statements.
-        crate::db::retire_connections_opened_before_now();
-        result?;
     }
     JOB_PRINCIPAL_COLUMNS_WIDENED.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(())
@@ -181,7 +179,8 @@ async fn widen_column_read_by_views_and_policies(
     .await?;
     for (view, definition) in views {
         let grants: Vec<(String, String)> = sqlx::query_as(
-            "SELECT quote_ident(grantee), string_agg(privilege_type, ', ')
+            "SELECT CASE WHEN grantee = 'PUBLIC' THEN grantee ELSE quote_ident(grantee) END,
+                string_agg(privilege_type, ', ')
              FROM information_schema.role_table_grants
              WHERE (quote_ident(table_schema) || '.' || quote_ident(table_name))::regclass = $1::regclass
              GROUP BY grantee",

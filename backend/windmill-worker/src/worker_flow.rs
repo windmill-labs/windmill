@@ -514,7 +514,7 @@ pub async fn update_flow_status_after_job_completion_internal(
                  runnable_id AS \"script_hash: ScriptHash\",
                  flow_status AS \"flow_status!: Json<Box<RawValue>>\",
                  raw_flow AS \"raw_flow: Json<Box<RawValue>>\",
-                 permissioned_as,
+                 permissioned_as::text AS \"permissioned_as!\",
                  permissioned_as_email,
                  created_by,
                  flow_innermost_root_job,
