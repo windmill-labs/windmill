@@ -7505,7 +7505,11 @@ async fn execute_component(
         permissioned_as,
         opt_authed
             .and_then(|a| a.token_prefix)
-            .or_else(|| tokened.token.map(|t| t[0..TOKEN_PREFIX_LEN].to_string()))
+            .or_else(|| {
+                tokened
+                    .token
+                    .and_then(|t| t.get(..TOKEN_PREFIX_LEN).map(str::to_owned))
+            })
             .as_deref(),
         // The caller of an app run is whoever used the app, which `push` already derives from
         // `username` here — the app identity took `permissioned_as`.
