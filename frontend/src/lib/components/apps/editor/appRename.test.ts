@@ -147,4 +147,28 @@ describe('app component rename', () => {
 		expect(c.componentInput.runnable.inlineScript.refreshOn).toEqual([{ id: 'n', key: 'result' }])
 		expect(c.componentInput.runnable.inlineScript.content).toContain('return ab.result')
 	})
+
+	it('renames IDs spelled with escapes', () => {
+		const app = {
+			grid: [
+				item('z', { type: 'modalcomponent', configuration: {} }),
+				item('x', {
+					type: 'textcomponent',
+					configuration: {},
+					componentInput: { type: 'evalv2', expr: "open('\\x7a')" }
+				}),
+				item('y', {
+					type: 'textcomponent',
+					configuration: {},
+					componentInput: { type: 'evalv2', expr: "\\u007a.open || open('\\u007a\\\n')" }
+				})
+			],
+			subgrids: {},
+			hiddenInlineScripts: []
+		} as unknown as App
+		expect(planAppComponentRename(app, 'z', 'n').map((c) => c.after)).toEqual([
+			"open('n')",
+			"n.open || open('n')"
+		])
+	})
 })

@@ -155,6 +155,8 @@ function subcomponentRenames(app: App, oldId: string, newId: string): [string, s
 function changedLines(before: string, after: string): [string, string][] {
 	const b = before.split('\n')
 	const a = after.split('\n')
+	// Rewriting a literal continued with `\` removes a line: show the whole text then.
+	if (a.length !== b.length) return [[before.trim(), after.trim()]]
 	return b.flatMap((line, i) => (line !== a[i] ? [[line.trim(), a[i].trim()]] : []))
 }
 
@@ -187,9 +189,9 @@ function rewriteReferences(app: App, renames: [string, string][], apply: boolean
 		where: string
 	): void {
 		const before: string = node[key]
-		// Most texts name none of the IDs: skip parsing them. A `\u` escape can spell an ID
-		// (`\u0061.x` reads `a`), so those texts are always parsed.
-		if (!before.includes('\\u') && !renames.some(([from]) => before.includes(from))) return
+		// Most texts name none of the IDs: skip parsing them. An escape can spell an ID
+		// (`\u0061.x`, `open('\x7a')`), so texts with a backslash are always parsed.
+		if (!before.includes('\\') && !renames.some(([from]) => before.includes(from))) return
 		const after = renamers[kind](before, map)
 		if (after === before) return
 		for (const [b, a] of changedLines(before, after)) {
