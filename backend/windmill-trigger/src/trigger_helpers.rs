@@ -177,6 +177,19 @@ fn runnable_format_from_schema_without_preprocessor(
         {
             RunnableFormat { version: RunnableFormatVersion::V1, has_preprocessor: false }
         }
+        // A runnable that cannot declare a preprocessor (SQL, Bash, ...) asks for the
+        // request (method, headers, query, params) by declaring a `wm_trigger` argument,
+        // which the HTTP trigger then fills as it does for a v1 preprocessor.
+        TriggerKind::Http
+            if schema.as_ref().is_some_and(|schema| {
+                schema
+                    .properties
+                    .as_ref()
+                    .is_some_and(|properties| properties.contains_key("wm_trigger"))
+            }) =>
+        {
+            RunnableFormat { version: RunnableFormatVersion::V1, has_preprocessor: false }
+        }
         _ => RunnableFormat { version: RunnableFormatVersion::V2, has_preprocessor: false },
     }
 }
@@ -1162,4 +1175,28 @@ pub async fn check_trigger_host(host: &str, port: u16) -> Result<()> {
                 "The host {host} cannot be used: {reason}"
             ))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn format_for(kind: TriggerKind, schema: &str) -> RunnableFormat {
+        let schema = serde_json::from_str::<PartialSchema>(schema).unwrap();
+        runnable_format_from_schema_without_preprocessor(&kind, Some(sqlx::types::Json(schema)))
+    }
+
+    #[test]
+    fn http_wm_trigger_argument_selects_v1() {
+        let with_arg =
+            r#"{"properties":{"raw_string":{"type":"string"},"wm_trigger":{"type":"object"}}}"#;
+        let without = r#"{"properties":{"raw_string":{"type":"string"}}}"#;
+        let v1 = RunnableFormat { version: RunnableFormatVersion::V1, has_preprocessor: false };
+        let v2 = RunnableFormat { version: RunnableFormatVersion::V2, has_preprocessor: false };
+
+        assert_eq!(format_for(TriggerKind::Http, with_arg), v1);
+        assert_eq!(format_for(TriggerKind::Http, without), v2);
+        // Webhooks (and MCP, which reads the webhook format) keep their own args.
+        assert_eq!(format_for(TriggerKind::Webhook, with_arg), v2);
+    }
 }

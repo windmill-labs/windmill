@@ -142,8 +142,9 @@ impl HttpTriggerArgs {
                     query,
                 )
             }
-            RunnableFormat { has_preprocessor: true, version: RunnableFormatVersion::V1 } => self
-                .to_v1_preprocessor_args(
+            // V1 without a preprocessor: the runnable declares a `wm_trigger` argument.
+            RunnableFormat { version: RunnableFormatVersion::V1, .. } => self
+                .to_args_with_wm_trigger(
                     route_path,
                     called_path,
                     params,
@@ -155,7 +156,7 @@ impl HttpTriggerArgs {
         }
     }
 
-    fn to_v1_preprocessor_args(
+    pub(crate) fn to_args_with_wm_trigger(
         self,
         route_path: &str,
         called_path: &str,
