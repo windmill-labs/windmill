@@ -806,15 +806,21 @@ async fn get_resource_value_interpolated(
             .await
             .map(|v| Json(Some(v)));
     }
+    let budget = if crate::variables::caller_may_load_secrets(&db, &w_id, &authed).await? {
+        InterpolationBudget::new()
+    } else {
+        InterpolationBudget::refusing_secrets()
+    };
     let db_with_opt_authed =
         DbWithOptAuthed::from_authed(&authed, db.clone(), Some(user_db.clone()));
-    get_resource_value_interpolated_internal(
+    interpolate_resource_value(
         &db_with_opt_authed,
         w_id.as_str(),
         path,
         job_info.job_id,
         Some(token.as_str()),
         job_info.allow_cache.unwrap_or(false),
+        budget,
     )
     .await
     .map(|success| Json(success))
@@ -869,7 +875,30 @@ pub async fn get_resource_value_interpolated_internal<'a>(
     token_for_context: Option<&str>,
     allow_cache: bool,
 ) -> Result<Option<serde_json::Value>> {
+    interpolate_resource_value(
+        db_with_opt_authed,
+        workspace,
+        path,
+        job_id,
+        token_for_context,
+        allow_cache,
+        InterpolationBudget::new(),
+    )
+    .await
+}
+
+async fn interpolate_resource_value<'a>(
+    db_with_opt_authed: &'a DbWithOptAuthed<'a, ApiAuthed>,
+    workspace: &str,
+    path: &str,
+    job_id: Option<Uuid>,
+    token_for_context: Option<&str>,
+    allow_cache: bool,
+    budget: InterpolationBudget,
+) -> Result<Option<serde_json::Value>> {
     refuse_custom_instance_db(path)?;
+    // A cached value may hold secrets resolved before the caller's role lost `code`.
+    let allow_cache = allow_cache && !budget.refuses_secrets();
     // Scope the cache to the caller's full authorization identity (not just email): the
     // cached value is already decrypted/interpolated under this caller's RLS context, so it
     // must never be served to a context that resolves to different permissions. Only
@@ -918,7 +947,7 @@ pub async fn get_resource_value_interpolated_internal<'a>(
             0,
             &used_job_context,
             Some(path),
-            &InterpolationBudget::new(),
+            &budget,
         )
         .await?;
         if let Some(identity) = cache_identity.as_deref() {
@@ -1045,9 +1074,14 @@ pub async fn transform_json_value_tracked(
             check_interpolation_scope(db_with_opt_authed, "variables", path, resource_path)?;
             budget.lookup()?;
 
-            let v =
-                crate::variables::get_value_internal(&db_with_opt_authed, workspace, path, false)
-                    .await?;
+            let v = crate::variables::get_value_checked(
+                &db_with_opt_authed,
+                workspace,
+                path,
+                false,
+                budget.refuses_secrets(),
+            )
+            .await?;
             budget.charge_variable(path, v.len())?;
             Ok(Value::String(v))
         }
@@ -1056,9 +1090,14 @@ pub async fn transform_json_value_tracked(
             check_interpolation_scope(db_with_opt_authed, "variables", path, resource_path)?;
             budget.lookup()?;
 
-            let v =
-                crate::variables::get_value_internal(&db_with_opt_authed, workspace, path, false)
-                    .await?;
+            let v = crate::variables::get_value_checked(
+                &db_with_opt_authed,
+                workspace,
+                path,
+                false,
+                budget.refuses_secrets(),
+            )
+            .await?;
             budget.charge_variable(path, v.len())?;
             serde_json::from_str::<Value>(&v).map_err(|e| {
                 Error::internal_err(format!("Failed to parse $jsonvar value as JSON: {e}"))

@@ -1524,26 +1524,27 @@ async fn install<'a>(
                         "R_LIBS_USER",
                     ]
                     .map(|var| (var, none.as_str())),
+                )
+                // The dependencies' libraries go through the environment, not the expression:
+                // R silently ignores an -e over 10,000 bytes and exits 0, and a package with
+                // many dependencies passes that in library paths alone.
+                .env(
+                    "WM_R_INSTALL_LIBS",
+                    dependency.custom_payload.other_libs.join(R_LIBS_SEPARATOR),
                 );
             cmd
                 .args(&[
                     "--vanilla",
                     "-e",
                     &format!(
-                        r#"options(repos = c(CRAN = "{repo}"), renv.verbose = {verbose_r}, renv.config.install.verbose = {install_verbose_r}, renv.config.restart.enabled = FALSE); renv::install("{pkg}@{version}", library = c("{lib}"{other_libs}), dependencies = FALSE)"#,
+                        r#"options(repos = c(CRAN = "{repo}"), renv.verbose = {verbose_r}, renv.config.install.verbose = {install_verbose_r}, renv.config.restart.enabled = FALSE); renv::install("{pkg}@{version}", library = c("{lib}", strsplit(Sys.getenv("WM_R_INSTALL_LIBS"), .Platform$path.sep, fixed = TRUE)[[1]]), dependencies = FALSE)"#,
                         verbose_r = verbose_r,
                         install_verbose_r = install_verbose_r,
                         pkg = escape_r_double_quoted(&dependency.custom_payload.pkg),
                         version = escape_r_double_quoted(&dependency.custom_payload.version),
-                        lib = escape_r_double_quoted(&install_lib),
                         // Installs into the first library; a source build loads the package's
                         // dependencies from the others, which earlier layers installed.
-                        other_libs = dependency
-                            .custom_payload
-                            .other_libs
-                            .iter()
-                            .map(|d| format!(", \"{}\"", escape_r_double_quoted(d)))
-                            .join(""),
+                        lib = escape_r_double_quoted(&install_lib),
                         repo = escape_r_double_quoted(&dependency.custom_payload.repo_url),
                     ),
                     // install.packages fallback (no version pinning):
