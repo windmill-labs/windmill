@@ -45,7 +45,6 @@
 	import DiffEditor from '$lib/components/DiffEditor.svelte'
 	import type { ButtonProp } from '$lib/components/diffEditorTypes'
 	import { loadSchemaFromModule } from '../flowInfers'
-	import { draftableScriptPath, getLinkedDraftsContext } from '../linkedDrafts.svelte'
 	import { type Job } from '$lib/gen'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import { checkIfParentLoop } from '../utils.svelte'
@@ -360,10 +359,6 @@
 		$state(undefined)
 	// The linked agent's memory, which decides which history inputs the step offers.
 	let linkedAgentConfig: { memory: unknown; provider?: unknown } | undefined = $state(undefined)
-
-	// A test of this step runs the user's draft: the code shown is the draft's.
-	const linkedDrafts = getLinkedDraftsContext()
-	const usesDraft = $derived(!!linkedDrafts?.has('script', draftableScriptPath(flowModule)))
 
 	let reloadError: string | undefined = $state(undefined)
 	async function reload(flowModule: FlowModule) {
@@ -1145,8 +1140,6 @@
 											showAllCode={false}
 											path={flowModule.value.path}
 											hash={flowModule.value.hash}
-											draft={usesDraft}
-											draftVersion={linkedDrafts?.version}
 										/>
 									{/key}
 								</div>
