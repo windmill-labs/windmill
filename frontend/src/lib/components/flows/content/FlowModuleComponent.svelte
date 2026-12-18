@@ -364,12 +364,6 @@
 	// A test of this step runs the user's draft: its inputs and code shown are the draft's.
 	const linkedDrafts = getLinkedDraftsContext()
 	const usesDraft = $derived(!!linkedDrafts?.has('script', draftableScriptPath(flowModule)))
-	let shownDraft = untrack(() => usesDraft)
-	$effect(() => {
-		if (usesDraft === shownDraft) return
-		shownDraft = usesDraft
-		untrack(() => reload(flowModule))
-	})
 
 	let reloadError: string | undefined = $state(undefined)
 	async function reload(flowModule: FlowModule) {
