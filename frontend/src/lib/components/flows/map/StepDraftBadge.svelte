@@ -36,7 +36,7 @@
 
 	const items: Item[] = $derived([
 		{
-			sectionTitle: `Test runs use your draft of this ${label}`,
+			sectionTitle: 'Test runs use your draft',
 			displayName: 'Open draft',
 			icon: Pencil,
 			// In place, in the editors this flow editor holds: the drawer starts from the draft and its
@@ -54,7 +54,6 @@
 		},
 		{
 			displayName: 'Discard draft',
-			description: 'Test runs use the deployed version again',
 			icon: Trash2,
 			type: 'delete',
 			action: () => (confirmOpen = true)
