@@ -12358,8 +12358,8 @@ paths:
 
   /w/{workspace}/drafts/linked:
     post:
-      summary: list the current user's script drafts a test run would use
-      description: Given what a test run would execute (a flow, workspace scripts by path), returns the paths of the authed user's own script drafts that a preview with `use_drafts` runs in place of the deployed scripts. Saves and runs nothing.
+      summary: list the current user's drafts a test run would use
+      description: Given what a test run would execute (a flow, workspace scripts by path), returns the authed user's own drafts that a preview with `use_drafts` runs in place of the deployed items, scripts and linked AI agents. Saves and runs nothing.
       operationId: listLinkedDrafts
       tags:
         - draft
@@ -12385,13 +12385,20 @@ paths:
                     type: string
       responses:
         "200":
-          description: script paths, sorted
+          description: the drafts, sorted by kind then path
           content:
             application/json:
               schema:
                 type: array
                 items:
-                  type: string
+                  type: object
+                  properties:
+                    kind:
+                      type: string
+                      enum: [agent, script]
+                    path:
+                      type: string
+                  required: [kind, path]
 
   /w/{workspace}/drafts/migrate_legacy/{kind}/{path}:
     post:
@@ -41341,7 +41348,7 @@ components:
           description: "Run the preview as this identity (an email, `u/<username>` or `g/<group>`) instead of the caller. Naming anyone other than yourself requires being an admin or a member of wm_deployers."
         use_drafts:
           type: boolean
-          description: "Run the caller's own drafts of the workspace scripts the flow's steps name (unpinned, outside hub), instead of their deployed versions. `/drafts/linked` lists which drafts that is."
+          description: "Run the caller's own drafts of the AI agents the flow's steps link and of the workspace scripts they name (unpinned, outside hub), instead of their deployed versions. `/drafts/linked` lists which drafts that is."
 
       required:
         - value

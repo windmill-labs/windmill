@@ -1,5 +1,5 @@
 //! A flow preview with `use_drafts` runs the caller's own drafts of the workspace scripts its
-//! steps name, and never another user's.
+//! steps name and of the AI agents they link, and never another user's.
 
 use serde_json::{json, Value};
 use sqlx::{Pool, Postgres};
@@ -40,6 +40,44 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
     )
     .await;
 
+    // Agent drafts linking each other, the first one's tool also naming the drafted script: the
+    // script swap must reach that tool, and the links must not expand without end.
+    let agent = "u/test-user-2/agent";
+    let other = "u/test-user-2/other";
+    // Linked only among the tools `agent`'s draft replaces, so its draft never runs.
+    let replaced = "u/test-user-2/replaced";
+    let agent_tool = |id: &str, path: &str| {
+        json!({ "id": id, "value": { "tool_type": "flowmodule", "type": "aiagent",
+            "agent": path, "input_transforms": {}, "tools": [] } })
+    };
+    for (path, tools) in [
+        (agent, json!([{ "id": "t", "value": { "tool_type": "flowmodule", "type": "script",
+            "path": step, "input_transforms": {} } }, agent_tool("o", other)])),
+        (other, json!([agent_tool("a", agent)])),
+        (replaced, json!([])),
+    ] {
+        sqlx::query(
+            "INSERT INTO draft (workspace_id, path, typ, email, value)
+             VALUES ('test-workspace', $1, 'resource', 'test2@windmill.dev', $2)",
+        )
+        .bind(path)
+        .bind(json!({ "resource_type": "ai_agent",
+            "args": { "system_prompt": "draft prompt", "tools": tools } }))
+        .execute(&db)
+        .await?;
+    }
+
+    // A link to a resource that is not an agent: its draft, credentials and all, must not inline.
+    let db_resource = "u/test-user-2/db";
+    sqlx::query(
+        "INSERT INTO draft (workspace_id, path, typ, email, value)
+         VALUES ('test-workspace', $1, 'resource', 'test2@windmill.dev', $2)",
+    )
+    .bind(db_resource)
+    .bind(json!({ "resource_type": "postgresql", "args": { "password": "secret" } }))
+    .execute(&db)
+    .await?;
+
     let script_step = json!({ "type": "script", "path": step, "input_transforms": {} });
     let flow = json!({ "modules": [
         { "id": "a", "value": script_step },
@@ -47,6 +85,10 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
             "skip_failures": false, "modules": [{ "id": "b", "value": script_step }] } },
         // Its preprocessor runs only as a script step, so the deployed script stays.
         { "id": "p", "value": script_step, "apply_preprocessor": true },
+        { "id": "g", "value": { "type": "aiagent", "agent": agent, "input_transforms": {},
+            "tools": [agent_tool("r", replaced)] } },
+        { "id": "h", "value": { "type": "aiagent", "agent": other, "input_transforms": {}, "tools": [] } },
+        { "id": "k", "value": { "type": "aiagent", "agent": db_resource, "input_transforms": {}, "tools": [] } },
     ]});
     let preview = |use_drafts: bool| {
         let (flow, db) = (&flow, &db);
@@ -86,8 +128,29 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
         assert!(s["content"].as_str().unwrap().contains("mine"), "{s}");
     }
     assert_eq!(raw_flow["modules"][2]["value"]["type"], "script");
+    let g = &raw_flow["modules"][3]["value"];
+    assert!(g.get("agent").is_none(), "{g}");
+    assert_eq!(g["input_transforms"]["system_prompt"]["value"], "draft prompt", "{g}");
+    assert_eq!(g["tools"][0]["value"]["type"], "rawscript", "{g}");
+    assert_eq!(g["tools"][1]["value"]["agent"], other, "{g}");
+    assert_eq!(raw_flow["modules"][5]["value"]["agent"], db_resource);
+
+    let linked: Value = reqwest::Client::new()
+        .post(format!("http://localhost:{port}/api/w/test-workspace/drafts/linked"))
+        .bearer_auth("SECRET_TOKEN_2")
+        .json(&json!({ "flow": { "value": flow } }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        linked,
+        json!([{ "kind": "agent", "path": agent }, { "kind": "agent", "path": other },
+               { "kind": "script", "path": step }])
+    );
 
     let raw_flow = preview(false).await;
     assert_eq!(raw_flow["modules"][0]["value"]["type"], "script");
+    assert_eq!(raw_flow["modules"][3]["value"]["agent"], agent);
     Ok(())
 }

@@ -70,7 +70,7 @@ mod images;
 mod instructions;
 mod items;
 mod misc;
-mod runs;
+pub(crate) mod runs;
 mod secrets;
 mod settings;
 mod storage;

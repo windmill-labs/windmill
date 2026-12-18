@@ -8050,7 +8050,7 @@ pub(crate) struct PreviewFlow {
     pub(crate) temp_script_refs: Option<HashMap<String, String>>,
     /// See `Preview::on_behalf_of`.
     pub(crate) on_behalf_of: Option<String>,
-    /// Run the caller's own drafts of the workspace scripts the steps name instead of their
+    /// Run the caller's own drafts of the scripts and AI agents the steps name instead of their
     /// deployed versions (`draft_overlay`).
     #[serde(default)]
     pub(crate) use_drafts: bool,
