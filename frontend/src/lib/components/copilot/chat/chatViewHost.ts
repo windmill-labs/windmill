@@ -161,6 +161,10 @@ export interface ChatViewHost {
 	/** Click a user message to edit and resend it. Needs a host that can rewind
 	 * its own transcript, which a host replaying a server-side run cannot. */
 	supportsMessageEditing: boolean
+	/** Pin a message to keep it in the session's panel. Absent on a host with no such list. */
+	readonly supportsPinning?: boolean
+	isPinned?(message: DisplayMessage): boolean
+	togglePin?(message: DisplayMessage): void
 	/** The `+` menu's file entry and drag-and-drop onto the panel. Attachments ride
 	 * one message; where they go afterwards is the host's business (see sendRequest). */
 	supportsMessageAttachments: boolean

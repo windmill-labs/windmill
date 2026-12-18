@@ -229,6 +229,30 @@
 		scrollElement.scrollTop = scrollElement.scrollHeight - fromBottom
 	}
 
+	/** Scrolls the transcript to the first message `matches` accepts, mounting the older items
+	 * it may be hidden in, and flashes it. False when no message matches. */
+	export function scrollToMessage(matches: (message: DisplayMessage) => boolean): boolean {
+		const index = messages.findIndex(matches)
+		if (index < 0 || !scrollElement) return false
+		const item = chatItems.findIndex((it) =>
+			it.kind === 'group' ? it.entries.some((e) => e.index === index) : it.index === index
+		)
+		if (item >= 0 && item < shownFrom) {
+			revealed = { first: transcriptKey, hidden: item }
+			flushSync()
+		}
+		const row = scrollElement.querySelector<HTMLElement>(`[data-chat-message="${index}"]`)
+		if (!row) return false
+		row.scrollIntoView({ block: 'center', behavior: 'smooth' })
+		// The token may carry its own alpha, so it is read whole rather than recomposed.
+		const accent = getComputedStyle(row).getPropertyValue('--color-surface-accent-selected')
+		row.animate([{ backgroundColor: `rgb(${accent})` }, { backgroundColor: 'transparent' }], {
+			duration: 1600,
+			easing: 'ease-out'
+		})
+		return true
+	}
+
 	// Escape stops the generation when focus is on the chat (or parked on
 	// body), but stays with other widgets (e.g. the session's Monaco editor).
 	// Capture phase is required: Monaco and mounted-but-closed Modal2
@@ -1244,10 +1268,10 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 		<div>
 			<QueuedMessageChip {composerFocused} onFocusComposer={() => aiChatInput?.focusInput()} />
 			{#if chatHost.isCopilot && !chatHost.isSessionChat}
-				<!-- Standalone Jobs bar for the global side-panel chat. In /sessions the
-				     Jobs segment lives inside the session bar (SessionChangesBar). -->
+				<!-- The Jobs bar of the global side-panel chat. In /sessions the jobs are a section
+				     of the session panel (SessionChangesBar). -->
 				<div class="mb-1">
-					<JobsSegment standalone />
+					<JobsSegment />
 				</div>
 			{/if}
 			<!-- Message-scoped chips (selected-context / DOM-selector / images) render

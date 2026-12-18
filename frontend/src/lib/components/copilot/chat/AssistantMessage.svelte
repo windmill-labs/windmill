@@ -15,8 +15,9 @@
 	} from './workspaceItems.svelte'
 	import { markdownProse } from '$lib/components/markdownProse'
 	import DisplayResult from '$lib/components/DisplayResult.svelte'
-	import { Bot, ExternalLink } from 'lucide-svelte'
+	import { Bot, ExternalLink, Pin } from 'lucide-svelte'
 	import CopyButton from '$lib/components/common/button/CopyButton.svelte'
+	import Button from '$lib/components/common/button/Button.svelte'
 	import { displayDate, truncateRev } from '$lib/utils'
 
 	interface Props {
@@ -28,9 +29,12 @@
 		// timestamp / run row: it stays in the layout while invisible, so on an answer between
 		// tool calls it would double the gap below it.
 		showActions?: boolean
+		pinned?: boolean
+		/** Absent where the transcript has no pins: the row then has no pin button. */
+		onTogglePin?: () => void
 	}
 
-	let { message, workspace, showActions = true }: Props = $props()
+	let { message, workspace, showActions = true, pinned = false, onTogglePin }: Props = $props()
 
 	// The run this answer came out of. Only a flow chat has one — a copilot turn runs in
 	// the browser — so the job link is absent rather than empty elsewhere.
@@ -168,29 +172,59 @@
 	</div>
 {/if}
 
-{#if message.content && showActions}
+{#if message.content && (showActions || pinned)}
 	<!-- Zero height in the layout (h-4 = -mt-1 + -mb-3): it draws in the answer's bottom
 	     padding and the gap below the turn, so a turn's last answer is spaced like any other
 	     message. A thinking-only row has no answer to copy, and its run's last answer links
-	     the run. -->
-	<div
-		class="flex items-center gap-2 h-4 -mt-1 -mb-3 text-2xs text-tertiary opacity-0 transition-opacity duration-150 group-hover/answer:opacity-100 focus-within:opacity-100"
-	>
-		<CopyButton value={message.content} title="Copy answer" class="-ml-1" btnClasses="h-4" />
-		{#if timestamp}
-			<span>{timestamp}</span>
+	     the run. A pinned answer keeps its pin on show, as a reaction would be. -->
+	<div class="flex items-center gap-2 h-4 -mt-1 -mb-3 text-2xs text-tertiary">
+		{#if pinned && onTogglePin}
+			<Button
+				variant="subtle"
+				unifiedSize="xs"
+				iconOnly
+				title="Unpin"
+				startIcon={{ icon: Pin, classes: 'text-blue-600 dark:text-blue-400' }}
+				onClick={onTogglePin}
+				wrapperClasses="-ml-1"
+				btnClasses="h-4"
+			/>
 		{/if}
-		{#if runHref}
-			<a
-				href={runHref}
-				target="_blank"
-				rel="noopener noreferrer"
-				class="inline-flex items-center gap-1 hover:text-primary hover:underline"
-				title="Open this run"
-			>
-				<span>job <span class="font-mono">{truncateRev(jobId ?? '', 8)}</span></span>
-				<ExternalLink size={11} class="shrink-0" />
-			</a>
-		{/if}
+		<div
+			class="flex items-center gap-2 opacity-0 transition-opacity duration-150 group-hover/answer:opacity-100 focus-within:opacity-100"
+		>
+			<CopyButton
+				value={message.content}
+				title="Copy answer"
+				class={pinned ? '' : '-ml-1'}
+				btnClasses="h-4"
+			/>
+			{#if !pinned && onTogglePin}
+				<Button
+					variant="subtle"
+					unifiedSize="xs"
+					iconOnly
+					title="Pin to this session"
+					startIcon={{ icon: Pin }}
+					onClick={onTogglePin}
+					btnClasses="h-4"
+				/>
+			{/if}
+			{#if timestamp}
+				<span>{timestamp}</span>
+			{/if}
+			{#if runHref}
+				<a
+					href={runHref}
+					target="_blank"
+					rel="noopener noreferrer"
+					class="inline-flex items-center gap-1 hover:text-primary hover:underline"
+					title="Open this run"
+				>
+					<span>job <span class="font-mono">{truncateRev(jobId ?? '', 8)}</span></span>
+					<ExternalLink size={11} class="shrink-0" />
+				</a>
+			{/if}
+		</div>
 	</div>
 {/if}

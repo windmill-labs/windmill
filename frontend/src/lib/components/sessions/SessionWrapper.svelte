@@ -50,6 +50,8 @@
 		Trash2
 	} from 'lucide-svelte'
 	import SessionChangesBar from './SessionChangesBar.svelte'
+	import { SESSION_PANEL_DOCK_MIN_PX } from './sessionPanelState.svelte'
+	import { pinKey } from '$lib/components/copilot/chat/pinnedMessages'
 	import { sessionHandEdits } from './sessionHandEdits.svelte'
 	import SessionShareButton from './SessionShareButton.svelte'
 	import {
@@ -321,6 +323,35 @@
 	// warm-session switch via the picker, and the moment copilot finishes
 	// loading.
 	let aiChat: AIChat | undefined = $state(undefined)
+
+	// The session panel: a column beside the chat when the chat column has the width, drawn
+	// over the transcript otherwise.
+	let panelTarget = $state<HTMLElement | undefined>(undefined)
+	let panelButtonTarget = $state<HTMLElement | undefined>(undefined)
+	let chatColumnWidth = $state(0)
+	let chatRowHeight = $state(0)
+	const panelDocked = $derived(chatColumnWidth >= SESSION_PANEL_DOCK_MIN_PX)
+	// The height the composer takes at the bottom of the chat row. The panel ends above it,
+	// so drawn over the transcript it never covers the message being written.
+	let composerSpace = $state(0)
+	function measureComposer(row: HTMLElement) {
+		let composer: Element | null = null
+		const observer = new ResizeObserver(measure)
+		function measure() {
+			const found = row.querySelector('[data-session-composer]')
+			if (found !== composer) {
+				if (composer) observer.unobserve(composer)
+				composer = found
+				if (found) observer.observe(found)
+			}
+			composerSpace = found
+				? Math.max(0, row.getBoundingClientRect().bottom - found.getBoundingClientRect().top)
+				: 0
+		}
+		observer.observe(row)
+		measure()
+		return () => observer.disconnect()
+	}
 	$effect(() => {
 		if (!onScreen) {
 			// The user left for another session or page: coming back is an activation, which
@@ -724,6 +755,17 @@
 				onCreateForkAndMove={(fork) => createForkAndMove(fork)}
 				onArchive={() => archiveAndReset()}
 				onDelete={() => (deleteConfirmOpen = true)}
+				panel={{
+					target: panelTarget,
+					// With the preview in full screen the chat column has no width, and so no
+					// place for the panel its button would open.
+					buttonTarget: chatColumnWidth > 0 ? panelButtonTarget : undefined,
+					docked: panelDocked,
+					// The max-height of the panel's place below.
+					height: Math.max(0, chatRowHeight - composerSpace - 12),
+					scrollToPin: (pin) => aiChat?.scrollToMessage((m) => pinKey(m) === pinKey(pin)) ?? false,
+					openSettings: aiChat ? (section) => aiChat?.openAssistantSettings(section) : undefined
+				}}
 			/>
 		</div>
 	{/snippet}
@@ -826,6 +868,12 @@
 		/>
 	{/snippet}
 
+	<!-- SessionChangesBar draws the session panel's button here: at the right end of the bar,
+	     above the corner the panel opens from. -->
+	{#snippet sessionPanelButton()}
+		<span bind:this={panelButtonTarget} class="inline-flex"></span>
+	{/snippet}
+
 	{#if onScreen}
 		<!-- The chat's own header row is the page header on this route: the session's name is its
 		     breadcrumb, and the menu is its action. The workspace it acts on is named by the
@@ -837,6 +885,7 @@
 				content: sessionHeader,
 				noNavPicker: true
 			}}
+			actions={sessionPanelButton}
 			{actingWorkspaceId}
 			onPickWorkspace={offerMoveOnSwitch}
 		/>
@@ -848,55 +897,69 @@
 	<div class="flex-1 min-h-0 flex flex-col" use:splitterPointerCapture>
 		<Splitpanes horizontal={false} class="flex-1 min-h-0 splitter-hidden">
 			<Pane minSize={25} class="flex flex-col min-h-0 pb-2">
-				<div class="flex-1 min-h-0 w-full flex flex-col">
-					{#if showChat && aiChatComponent.current}
-						<aiChatComponent.current
-							bind:this={aiChat}
-							hideHeader
-							wideLayout
-							stickyUserMessage
-							initialInstructions={draftText}
-							onDraftChange={(text) => setSessionDraftPrompt(sessionId, text)}
-							initialAttachments={armedAtInit ? undefined : getSessionDraftAttachments(sessionId)}
-							onAttachmentsChange={(a) => setSessionDraftAttachments(sessionId, a)}
-							placeholder={previewedItemPlaceholder ?? composerPlaceholder}
-							forceDisabled={isUnavailable || !!session.archived || moving}
-							forceDisabledMessage={isUnavailable
-								? 'This session is linked to a workspace that no longer exists. Move it or discard it from the banner above to keep working.'
-								: session.archived
-									? 'This session is archived. Unarchive it from the banner above to keep working.'
-									: moving
-										? `Moving this session to ${moveRequest?.targetName ?? 'the fork'}…`
-										: ''}
-							emptyHint={sessionEmptyHint}
-							{inputPreface}
-							workModeLock={workModeLock.current}
-						/>
-					{:else}
-						<!-- AIChatDisplay's layout, so the composer stays put when the chat replaces it:
+				<div
+					class="relative flex-1 min-h-0 w-full flex flex-row"
+					bind:clientWidth={chatColumnWidth}
+					bind:clientHeight={chatRowHeight}
+					{@attach aiChat ? measureComposer : undefined}
+				>
+					<div class="flex-1 min-w-0 min-h-0 flex flex-col">
+						{#if showChat && aiChatComponent.current}
+							<aiChatComponent.current
+								bind:this={aiChat}
+								hideHeader
+								wideLayout
+								stickyUserMessage
+								initialInstructions={draftText}
+								onDraftChange={(text) => setSessionDraftPrompt(sessionId, text)}
+								initialAttachments={armedAtInit ? undefined : getSessionDraftAttachments(sessionId)}
+								onAttachmentsChange={(a) => setSessionDraftAttachments(sessionId, a)}
+								placeholder={previewedItemPlaceholder ?? composerPlaceholder}
+								forceDisabled={isUnavailable || !!session.archived || moving}
+								forceDisabledMessage={isUnavailable
+									? 'This session is linked to a workspace that no longer exists. Move it or discard it from the banner above to keep working.'
+									: session.archived
+										? 'This session is archived. Unarchive it from the banner above to keep working.'
+										: moving
+											? `Moving this session to ${moveRequest?.targetName ?? 'the fork'}…`
+											: ''}
+								emptyHint={sessionEmptyHint}
+								{inputPreface}
+								workModeLock={workModeLock.current}
+							/>
+						{:else}
+							<!-- AIChatDisplay's layout, so the composer stays put when the chat replaces it:
 						     its transcript area, its column, and its footer row's height. -->
-						<div
-							class="flex flex-col h-full"
-							{@attach () => () =>
-								runtime.manager.setComposerHasDraft(PLACEHOLDER_DRAFT_KEY, false)}
-						>
-							<div class="flex-1 min-h-0"></div>
-							<div class="w-full max-w-3xl mx-auto px-7 pb-2">
-								{@render inputPreface()}
-								<ComposerPlaceholder
-									bind:value={() => draftText, setPlaceholderText}
-									placeholder={runtime.manager.displayMessages.length > 0
-										? 'Ask followup'
-										: (previewedItemPlaceholder ?? composerPlaceholder)}
-									disabled={isUnavailable || !!session.archived}
-									autofocus={onScreen && !covered}
-									onSelectionChange={(selection) => (handoff = selection ?? null)}
-									onCompositionChange={(composing) => (placeholderComposing = composing)}
-								/>
-								<div class="mt-1 h-5"></div>
+							<div
+								class="flex flex-col h-full"
+								{@attach () => () =>
+									runtime.manager.setComposerHasDraft(PLACEHOLDER_DRAFT_KEY, false)}
+							>
+								<div class="flex-1 min-h-0"></div>
+								<div class="w-full max-w-3xl mx-auto px-7 pb-2">
+									{@render inputPreface()}
+									<ComposerPlaceholder
+										bind:value={() => draftText, setPlaceholderText}
+										placeholder={runtime.manager.displayMessages.length > 0
+											? 'Ask followup'
+											: (previewedItemPlaceholder ?? composerPlaceholder)}
+										disabled={isUnavailable || !!session.archived}
+										autofocus={onScreen && !covered}
+										onSelectionChange={(selection) => (handoff = selection ?? null)}
+										onCompositionChange={(composing) => (placeholderComposing = composing)}
+									/>
+									<div class="mt-1 h-5"></div>
+								</div>
 							</div>
-						</div>
-					{/if}
+						{/if}
+					</div>
+					<!-- SessionChangesBar draws the panel here: it holds what the panel lists, and
+					     shows it only while the panel is open and has something to list. -->
+					<div
+						bind:this={panelTarget}
+						class="flex min-h-0 flex-col {panelDocked ? 'shrink-0' : 'absolute right-2 top-0 z-20'}"
+						style:max-height="calc(100% - {composerSpace + 12}px)"
+					></div>
 				</div>
 			</Pane>
 		</Splitpanes>
