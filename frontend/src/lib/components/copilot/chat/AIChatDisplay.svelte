@@ -1082,9 +1082,10 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 						{#if hasStickyCopy}
 							{@const pinned = pinnedUserIndex === messageIndex}
 							<!-- Keeps its full height (the bubble's one line) inside the turn, so the turn's
-							     end pushes it out; the message below takes that height back with -mt-8. -->
+							     end pushes it out; the message below takes that height back with -mt-8.
+							     z-20: cards below carry z-10 (every `Tab` does), and a later z-10 paints over it. -->
 							<div
-								class="sticky top-0 z-10 h-8 px-2 bg-surface pointer-events-none"
+								class="sticky top-0 z-20 h-8 px-2 bg-surface pointer-events-none"
 								class:invisible={!pinned}
 								data-sticky-user={messageIndex}
 							>
