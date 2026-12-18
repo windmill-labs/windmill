@@ -645,6 +645,27 @@ const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
 
 With the Vercel AI SDK, \`getVercelAiSettingsConnection\` takes the same arguments and gives options for \`createOpenAI\` / \`createAnthropic\`. With LangChain, spread \`getLangchainAiSettingsConnection\` into \`ChatOpenAI\` / \`ChatAnthropic\`: \`new ChatAnthropic({ model, ...wmill.getLangchainAiSettingsConnection("anthropic") })\`.
 
+To let whoever runs the script pick the provider, model and credentials (the workspace models or one of their AI resources), type a parameter \`wmill.AiProvider\`. \`wmill.getAiConnection\` then gives the library the pick speaks, its options and the model; handle both libraries:
+
+\`\`\`typescript
+export async function main(llm: wmill.AiProvider, question: string) {
+  const conn = wmill.getAiConnection(llm);
+  if (conn.api === "anthropic") {
+    const msg = await new Anthropic(conn.options).messages.create({
+      model: conn.model,
+      max_tokens: 1024,
+      messages: [{ role: "user", content: question }],
+    });
+    return msg.content;
+  }
+  const res = await new OpenAI(conn.options).chat.completions.create({
+    model: conn.model,
+    messages: [{ role: "user", content: question }],
+  });
+  return res.choices[0].message.content;
+}
+\`\`\`
+
 ## S3 Object Operations
 
 Windmill provides built-in support for S3-compatible storage operations. The \`wmill.S3Object\` type covers both the \`s3://storage/key\` URI form (\`s3:///key\` for the workspace default storage) and the \`{ s3, storage? }\` record form — always use it instead of redefining your own.
@@ -1107,6 +1128,28 @@ getAiSettingsConnection<
   P extends AiSettingsProvider,
   L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
 >(provider: P, library?: L): L extends "anthropic" ? AnthropicConnection : OpenAiConnection
+
+/**
+ * The client library and options for an \`AiProvider\` input, whatever the runner picked: the
+ * workspace models (through the AI settings, with their limits) or one of their AI resources
+ * (straight to the provider). \`api\` is \`anthropic\` for Anthropic and for Claude on Azure
+ * Foundry, \`openai\` for every other provider, so a script handles both.
+ * @example
+ * export async function main(llm: wmill.AiProvider, question: string) {
+ *   const conn = wmill.getAiConnection(llm);
+ *   if (conn.api === "anthropic") {
+ *     const msg = await new Anthropic(conn.options).messages.create({
+ *       model: conn.model, max_tokens: 1024, messages: [{ role: "user", content: question }],
+ *     });
+ *     return msg.content;
+ *   }
+ *   const res = await new OpenAI(conn.options).chat.completions.create({
+ *     model: conn.model, messages: [{ role: "user", content: question }],
+ *   });
+ *   return res.choices[0].message.content;
+ * }
+ */
+getAiConnection(llm: AiProvider): AiConnection
 
 /**
  * \`getAiSettingsConnection\` laid out for the Vercel AI SDK: \`@ai-sdk/anthropic\` for
@@ -1604,6 +1647,27 @@ const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
 
 With the Vercel AI SDK, \`getVercelAiSettingsConnection\` takes the same arguments and gives options for \`createOpenAI\` / \`createAnthropic\`. With LangChain, spread \`getLangchainAiSettingsConnection\` into \`ChatOpenAI\` / \`ChatAnthropic\`: \`new ChatAnthropic({ model, ...wmill.getLangchainAiSettingsConnection("anthropic") })\`.
 
+To let whoever runs the script pick the provider, model and credentials (the workspace models or one of their AI resources), type a parameter \`wmill.AiProvider\`. \`wmill.getAiConnection\` then gives the library the pick speaks, its options and the model; handle both libraries:
+
+\`\`\`typescript
+export async function main(llm: wmill.AiProvider, question: string) {
+  const conn = wmill.getAiConnection(llm);
+  if (conn.api === "anthropic") {
+    const msg = await new Anthropic(conn.options).messages.create({
+      model: conn.model,
+      max_tokens: 1024,
+      messages: [{ role: "user", content: question }],
+    });
+    return msg.content;
+  }
+  const res = await new OpenAI(conn.options).chat.completions.create({
+    model: conn.model,
+    messages: [{ role: "user", content: question }],
+  });
+  return res.choices[0].message.content;
+}
+\`\`\`
+
 ## S3 Object Operations
 
 Windmill provides built-in support for S3-compatible storage operations. The \`wmill.S3Object\` type covers both the \`s3://storage/key\` URI form (\`s3:///key\` for the workspace default storage) and the \`{ s3, storage? }\` record form — always use it instead of redefining your own.
@@ -2068,6 +2132,28 @@ getAiSettingsConnection<
   P extends AiSettingsProvider,
   L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
 >(provider: P, library?: L): L extends "anthropic" ? AnthropicConnection : OpenAiConnection
+
+/**
+ * The client library and options for an \`AiProvider\` input, whatever the runner picked: the
+ * workspace models (through the AI settings, with their limits) or one of their AI resources
+ * (straight to the provider). \`api\` is \`anthropic\` for Anthropic and for Claude on Azure
+ * Foundry, \`openai\` for every other provider, so a script handles both.
+ * @example
+ * export async function main(llm: wmill.AiProvider, question: string) {
+ *   const conn = wmill.getAiConnection(llm);
+ *   if (conn.api === "anthropic") {
+ *     const msg = await new Anthropic(conn.options).messages.create({
+ *       model: conn.model, max_tokens: 1024, messages: [{ role: "user", content: question }],
+ *     });
+ *     return msg.content;
+ *   }
+ *   const res = await new OpenAI(conn.options).chat.completions.create({
+ *     model: conn.model, messages: [{ role: "user", content: question }],
+ *   });
+ *   return res.choices[0].message.content;
+ * }
+ */
+getAiConnection(llm: AiProvider): AiConnection
 
 /**
  * \`getAiSettingsConnection\` laid out for the Vercel AI SDK: \`@ai-sdk/anthropic\` for
@@ -2644,6 +2730,27 @@ const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
 
 With the Vercel AI SDK, \`getVercelAiSettingsConnection\` takes the same arguments and gives options for \`createOpenAI\` / \`createAnthropic\`. With LangChain, spread \`getLangchainAiSettingsConnection\` into \`ChatOpenAI\` / \`ChatAnthropic\`: \`new ChatAnthropic({ model, ...wmill.getLangchainAiSettingsConnection("anthropic") })\`.
 
+To let whoever runs the script pick the provider, model and credentials (the workspace models or one of their AI resources), type a parameter \`wmill.AiProvider\`. \`wmill.getAiConnection\` then gives the library the pick speaks, its options and the model; handle both libraries:
+
+\`\`\`typescript
+export async function main(llm: wmill.AiProvider, question: string) {
+  const conn = wmill.getAiConnection(llm);
+  if (conn.api === "anthropic") {
+    const msg = await new Anthropic(conn.options).messages.create({
+      model: conn.model,
+      max_tokens: 1024,
+      messages: [{ role: "user", content: question }],
+    });
+    return msg.content;
+  }
+  const res = await new OpenAI(conn.options).chat.completions.create({
+    model: conn.model,
+    messages: [{ role: "user", content: question }],
+  });
+  return res.choices[0].message.content;
+}
+\`\`\`
+
 ## Preprocessor Scripts
 
 For preprocessor scripts, the function should be named \`preprocessor\` and receives an \`event\` parameter:
@@ -3138,6 +3245,28 @@ getAiSettingsConnection<
   P extends AiSettingsProvider,
   L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
 >(provider: P, library?: L): L extends "anthropic" ? AnthropicConnection : OpenAiConnection
+
+/**
+ * The client library and options for an \`AiProvider\` input, whatever the runner picked: the
+ * workspace models (through the AI settings, with their limits) or one of their AI resources
+ * (straight to the provider). \`api\` is \`anthropic\` for Anthropic and for Claude on Azure
+ * Foundry, \`openai\` for every other provider, so a script handles both.
+ * @example
+ * export async function main(llm: wmill.AiProvider, question: string) {
+ *   const conn = wmill.getAiConnection(llm);
+ *   if (conn.api === "anthropic") {
+ *     const msg = await new Anthropic(conn.options).messages.create({
+ *       model: conn.model, max_tokens: 1024, messages: [{ role: "user", content: question }],
+ *     });
+ *     return msg.content;
+ *   }
+ *   const res = await new OpenAI(conn.options).chat.completions.create({
+ *     model: conn.model, messages: [{ role: "user", content: question }],
+ *   });
+ *   return res.choices[0].message.content;
+ * }
+ */
+getAiConnection(llm: AiProvider): AiConnection
 
 /**
  * \`getAiSettingsConnection\` laid out for the Vercel AI SDK: \`@ai-sdk/anthropic\` for
@@ -4792,6 +4921,22 @@ anthropic_client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
 
 \`anthropic\` gives arguments for \`anthropic.Anthropic\`; every other provider (\`azure_openai\`, \`mistral\`, \`groq\`, \`openrouter\`, \`customai\`, …) gives arguments for \`openai.OpenAI\`. For a Claude model on \`azure_foundry\`, pass \`"anthropic"\` as the second argument and use \`anthropic.Anthropic\`. The model is one the workspace enables.
 
+To let whoever runs the script pick the provider, model and credentials (the workspace models or one of their AI resources), type a parameter \`wmill.AiProvider\`. \`wmill.get_ai_connection\` then gives the library the pick speaks, its options and the model; handle both libraries:
+
+\`\`\`python
+def main(llm: wmill.AiProvider, question: str):
+    conn = wmill.get_ai_connection(llm)
+    if conn["api"] == "anthropic":
+        msg = Anthropic(**conn["options"]).messages.create(
+            model=conn["model"], max_tokens=1024, messages=[{"role": "user", "content": question}]
+        )
+        return msg.content[0].text
+    res = OpenAI(**conn["options"]).chat.completions.create(
+        model=conn["model"], messages=[{"role": "user", "content": question}]
+    )
+    return res.choices[0].message.content
+\`\`\`
+
 ## S3 Object Operations
 
 Windmill provides built-in support for S3-compatible storage operations.
@@ -4998,6 +5143,13 @@ def get_id_token(audience: str, expires_in: int | None = None) -> str
 #     >>> client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
 #     >>> client = Anthropic(**wmill.get_ai_settings_connection("azure_foundry", "anthropic"))
 def get_ai_settings_connection(provider: AiSettingsProvider, library: Optional[Literal['openai', 'anthropic']] = None) -> dict
+
+# The client library and keyword arguments for an \`\`AiProvider\`\` input, whatever the
+# runner picked: the workspace models (through the AI settings, with their limits) or one
+# of their AI resources (straight to the provider). \`\`api\`\` is \`\`anthropic\`\` for Anthropic
+# and for Claude on Azure Foundry, \`\`openai\`\` for every other provider. \`\`model\`\` is the picked
+# model.
+def get_ai_connection(llm: AiProvider) -> dict
 
 # Get the status of a job.
 # 

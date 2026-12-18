@@ -2517,14 +2517,16 @@ async fn proxy(
     };
 
     let settings_only = headers.contains_key(AI_SETTINGS_ONLY_HEADER);
-    // The SDK's AI settings connection sends `sdk`, agent and decision steps `true`, and the
-    // browser's chats no header. Caller-set, so good for telemetry only.
+    // The SDK's AI settings connection sends `sdk` (`sdk-input` for an `AiProvider` script
+    // input), agent and decision steps `true`, and the browser's chats no header. Caller-set,
+    // so good for telemetry only.
     windmill_common::feature_usage::log_feature_usage(
         "ai_proxy",
         "request",
         match headers.get(AI_SETTINGS_ONLY_HEADER) {
             None => "chat",
             Some(v) if v == "sdk" => "sdk",
+            Some(v) if v == "sdk-input" => "sdk_input",
             Some(_) => "agent",
         },
     );
