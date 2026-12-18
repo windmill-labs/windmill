@@ -494,7 +494,9 @@
 
 <div class="flex flex-col gap-4">
 	<div>
-		<span class="block mb-1 text-emphasis text-xs font-semibold">{label}</span>
+		{#if label}
+			<span class="block mb-1 text-emphasis text-xs font-semibold">{label}</span>
+		{/if}
 		<ToggleButtonGroup bind:selected={selectedMode} allowEmpty={false}>
 			{#snippet children({ item })}
 				{#if !pathsOnly}
