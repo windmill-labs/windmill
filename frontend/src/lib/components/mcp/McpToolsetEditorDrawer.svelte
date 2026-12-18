@@ -381,6 +381,7 @@
 						bind:scope={scopeString}
 						{initialScope}
 						pathsOnly
+						hideAll
 						label="Exposed scripts and flows"
 					/>
 					<p class="text-2xs text-secondary">

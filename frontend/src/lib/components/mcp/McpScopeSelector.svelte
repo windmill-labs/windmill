@@ -20,6 +20,9 @@
 		/** Paths every member of a role shares: no favorites, which are each member's own, and no
 		 *  hub scripts, which are no path. */
 		pathsOnly?: boolean
+		/** Hide the "All scripts/flows" tab (curated MCP servers expose specific folders/runnables;
+		 *  wildcards like `*` still work in Custom). */
+		hideAll?: boolean
 		/** Heading above the scope mode selector. Defaults to "Scope". */
 		label?: string
 	}
@@ -29,6 +32,7 @@
 		scope = $bindable(),
 		initialScope,
 		pathsOnly = false,
+		hideAll = false,
 		label = 'Scope'
 	}: Props = $props()
 
@@ -41,7 +45,11 @@
 	const parsedInitial = parseInitialScope(initialScope)
 
 	let selectedMode = $state<'favorites' | 'all' | 'folder' | 'custom'>(
-		pathsOnly && parsedInitial.mode === 'favorites' ? 'folder' : parsedInitial.mode
+		pathsOnly && parsedInitial.mode === 'favorites'
+			? 'folder'
+			: hideAll && parsedInitial.mode === 'all'
+				? 'custom'
+				: parsedInitial.mode
 	)
 	let selectedFolders = $state<string[]>(parsedInitial.folders)
 	let allFolders = $state<string[]>([])
@@ -132,7 +140,9 @@
 		const isWildcard = (patterns?: string[]) => patterns?.length === 1 && patterns[0] === '*'
 
 		if (isWildcard(byKind.scripts) && isWildcard(byKind.flows)) {
-			return { ...empty, mode: 'all', hubApps }
+			return hideAll
+				? { ...empty, mode: 'custom', scriptPatterns: '*', flowPatterns: '*', hubApps }
+				: { ...empty, mode: 'all', hubApps }
 		}
 
 		if (mode !== 'favorites' && mode !== 'all' && sameFolders && !namesEndpoints) {
@@ -495,14 +505,16 @@
 						tooltip="Make only your favorite scripts and flows available as tools"
 					/>
 				{/if}
-				<ToggleButton
-					{item}
-					value="all"
-					label="All scripts/flows"
-					tooltip={pathsOnly
-						? 'Expose every script and flow in this workspace that the connecting user has permission to run'
-						: 'Make all your scripts and flows available as tools'}
-				/>
+				{#if !hideAll}
+					<ToggleButton
+						{item}
+						value="all"
+						label="All scripts/flows"
+						tooltip={pathsOnly
+							? 'Expose every script and flow in this workspace that the connecting user has permission to run'
+							: 'Make all your scripts and flows available as tools'}
+					/>
+				{/if}
 				<ToggleButton
 					{item}
 					value="folder"
