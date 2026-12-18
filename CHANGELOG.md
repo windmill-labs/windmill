@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.913.1](https://github.com/windmill-labs/windmill/compare/v1.913.0...v1.913.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* let health checks and the debug public keys through the instance IP allowlist ([#13306](https://github.com/windmill-labs/windmill/issues/13306)) ([64119d2](https://github.com/windmill-labs/windmill/commit/64119d23a5a185e3e6fd28fcc5959dea973cff54))
+
+## [1.913.0](https://github.com/windmill-labs/windmill/compare/v1.912.0...v1.913.0) (2026-12-17)
+
+
+### Features
+
+* open the app details page after deploy, with a stay-here option ([#13056](https://github.com/windmill-labs/windmill/issues/13056)) ([b9bdbe0](https://github.com/windmill-labs/windmill/commit/b9bdbe0d411da12f8e6b695486cc7f8708c9246c))
+* query S3 table files from the AI session ([#12762](https://github.com/windmill-labs/windmill/issues/12762)) ([3ab482e](https://github.com/windmill-labs/windmill/commit/3ab482e48fc5dc7a9460de001bfbd3fbb9cf8b1e))
+
+
+### Bug Fixes
+
+* **apps:** refresh the submit form when a runnable input changes kind ([#13184](https://github.com/windmill-labs/windmill/issues/13184)) ([a7fbbea](https://github.com/windmill-labs/windmill/commit/a7fbbea9f9770096f61cebca0269bb82f0527e96))
+
 ## [1.912.0](https://github.com/windmill-labs/windmill/compare/v1.911.0...v1.912.0) (2026-12-17)
 
 
