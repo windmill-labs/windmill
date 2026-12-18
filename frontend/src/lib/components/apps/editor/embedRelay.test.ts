@@ -14,8 +14,26 @@ describe('relayRequest', () => {
 		'/_app/immutable/%2e%2e/%2e%2e/api/users/whoami',
 		'https://elsewhere.com/api/w/ws/jobs_u/get/1',
 		'//elsewhere.com/_app/immutable/x.js',
-		'/user/settings'
+		'/user/settings',
+		'/api/w/ws/capture_u/webhook/script/u/evil/s?include_header=cookie',
+		'/api/w/ws/jobs_u/resume/1/2/3',
+		'/api/w/ws/apps_u/embed_token/s',
+		'/api/apps_u/embed_token_by_custom_path/p'
 	])('refuses %s', (url) => expect(relay({ url })).toBeUndefined())
+
+	it.each([
+		'/_app/immutable/chunks/a.js',
+		'/api/ee_license',
+		'/api/apps_u/public_app_by_custom_path/my/app',
+		'/api/w/ws/apps_u/public_app/s',
+		'/api/w/ws/apps/get/lite/u/a/b',
+		'/api/w/ws/jobs_u/getupdate_sse/1?fast=true',
+		'/api/w/ws/jobs_u/completed/get_result_maybe/1',
+		'/api/w/ws/jobs_u/queue/cancel/1',
+		'/api/w/ws/users/whoami'
+	])('relays %s without the page URL', (url) =>
+		expect(relay({ url })?.init.referrerPolicy).toBe('no-referrer')
+	)
 
 	// Without a bearer the backend falls back to the viewer's session cookie.
 	it.each([

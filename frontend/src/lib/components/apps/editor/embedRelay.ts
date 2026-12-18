@@ -8,7 +8,7 @@ import viewerSource from './embedRelayViewer.js?raw'
  * it. `app.html` asks for this relay, only once a direct request failed.
  *
  * The app's code can send anything on the port, so what is reachable is bounded here: the build's
- * modules and stylesheets, and this workspace's API under the embed token.
+ * modules and stylesheets, and the API routes a running app uses, under the embed token.
  */
 export function serveEmbedRelay(
 	port: MessagePort,
@@ -65,6 +65,13 @@ export function serveEmbedRelay(
 	}
 }
 
+// The routes an embed token is meant for (`app_embed_route_denied` in the backend's scopes.rs), and
+// no more: a route that records the request's headers for the app's author to read, as `capture_u`
+// does, would give away the cookies sent along.
+const WORKSPACE_ROUTES =
+	/^(apps_u\/(?!embed_token)|apps\/get\/(p|lite)\/|jobs_u\/(get\w*|completed\/get\w*|queue\/cancel)\/|resources\/(list$|list_names\/|exists\/|type\/)|users\/whoami$|folders\/listnames$)/
+const INSTANCE_ROUTES = /^\/api\/(ee_license$|apps_u\/(public_app|guest_entry)_by_custom_path\/)/
+
 /** The request to make for a message of the viewer, or undefined when it may not be made. */
 export function relayRequest(
 	msg: { url?: unknown; method?: unknown; headers?: unknown; body?: unknown },
@@ -85,13 +92,17 @@ export function relayRequest(
 
 	const method = String(msg.method ?? 'GET')
 	// A redirect is the proxy sending us to its login page.
-	const init: RequestInit = { method, redirect: 'error' }
+	// The page's URL can hold a credential, the JWT of a share link.
+	const init: RequestInit = { method, redirect: 'error', referrerPolicy: 'no-referrer' }
 	if (method === 'GET' && url.pathname.startsWith('/_app/immutable/'))
 		return { url: url.href, init }
 
+	const prefix = workspace ? `/api/w/${encodeURIComponent(workspace)}/` : undefined
 	const isApi =
-		(!!workspace && url.pathname.startsWith(`/api/w/${encodeURIComponent(workspace)}/`)) ||
-		(method === 'GET' && url.pathname === '/api/ee_license')
+		(prefix &&
+			url.pathname.startsWith(prefix) &&
+			WORKSPACE_ROUTES.test(url.pathname.slice(prefix.length))) ||
+		(method === 'GET' && INSTANCE_ROUTES.test(url.pathname))
 	if (!isApi || !['GET', 'POST', 'DELETE'].includes(method)) return undefined
 
 	// The proxy's cookie cannot be sent without the viewer's session cookie next to it. The
