@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.914.0](https://github.com/windmill-labs/windmill/compare/v1.913.1...v1.914.0) (2026-12-18)
+
+
+### Features
+
+* short grace period before an offline license over its CU cap stops jobs ([#13312](https://github.com/windmill-labs/windmill/issues/13312)) ([7f1b6c1](https://github.com/windmill-labs/windmill/commit/7f1b6c1993694966c1b7be6750c3350a4cf788c5))
+
+
+### Bug Fixes
+
+* **client:** read the parameter name of a bare arrow in getParamNames ([#13313](https://github.com/windmill-labs/windmill/issues/13313)) ([e0fce10](https://github.com/windmill-labs/windmill/commit/e0fce10ca81e38664aac3834858d0763939e9beb))
+* enforce the code capability for loading secret values ([#13311](https://github.com/windmill-labs/windmill/issues/13311)) ([f35de7d](https://github.com/windmill-labs/windmill/commit/f35de7d02c1b0a031b432a3f675ab45363ce78cf))
+* pass an R package's dependency libraries to its install through the environment ([#13315](https://github.com/windmill-labs/windmill/issues/13315)) ([5fdfaad](https://github.com/windmill-labs/windmill/commit/5fdfaada0fbb11d55ffe7c4bbff4cefbc8d9d3b2))
+
 ## [1.913.1](https://github.com/windmill-labs/windmill/compare/v1.913.0...v1.913.1) (2026-12-18)
 
 
