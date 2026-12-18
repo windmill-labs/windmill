@@ -69,11 +69,12 @@
 		{/if}
 		{#if aiLanguages.length}
 			{#if suggest}<span>or</span>{/if}
+			<!-- Scheduled Poll uses clickOutside, which recognizes dropdown-portal as nested content. -->
 			<Popover
 				placement="top-end"
 				triggerAttrs={{ 'aria-label': 'Ask AI to write it' }}
 				class="flex items-center gap-1 h-7 rounded px-1 text-xs text-ai font-normal hover:bg-surface-hover"
-				contentClasses="w-80 max-w-[calc(100vw-2rem)] bg-surface p-3"
+				contentClasses="dropdown-portal w-80 max-w-[calc(100vw-2rem)] bg-surface p-3"
 				openFocus={() => document.getElementById(id)}
 				on:openChange={(e) => {
 					if (e.detail) description = query
@@ -83,7 +84,16 @@
 					<Sparkles size={13} /> Ask AI to write it
 				{/snippet}
 				{#snippet content({ close })}
-					<div class="flex flex-col gap-3">
+					<div
+						class="flex flex-col gap-3"
+						role="none"
+						onkeydowncapture={(event) => {
+							if (event.key !== 'Escape') return
+							event.preventDefault()
+							event.stopPropagation()
+							close()
+						}}
+					>
 						<label class="flex flex-col gap-2 text-xs text-emphasis">
 							What should the script do?
 							<TextInput
