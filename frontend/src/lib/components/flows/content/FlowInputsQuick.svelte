@@ -114,12 +114,15 @@
 		() => refreshCount,
 		() => hasHub && (source === 'quick' || source === 'hub')
 	)
+	let logoSpace = $state(0)
 	const integrationLogos = $derived.by(() => {
+		// Reserve room for the remaining count and 16px per logo plus its 6px gap.
+		const limit = Math.min(5, Math.floor((logoSpace - 40) / 22))
 		const logos: { name: string; Logo: Component }[] = []
 		for (const name of catalog.defaultNames) {
+			if (logos.length >= limit) break
 			const Logo = appIconComponent(name)
 			if (Logo) logos.push({ name, Logo })
-			if (logos.length === 5) break
 		}
 		return logos
 	})
@@ -277,7 +280,8 @@
 		<span class="sr-only">{total} integrations available</span>
 		<span
 			aria-hidden="true"
-			class="wm-page-in ml-auto flex shrink-0 items-center gap-1.5 text-secondary"
+			bind:clientWidth={logoSpace}
+			class="wm-page-in flex min-w-0 flex-1 items-center justify-end gap-1.5 text-secondary"
 		>
 			{#each integrationLogos as { name, Logo } (name)}
 				<Logo width={16} height={16} />

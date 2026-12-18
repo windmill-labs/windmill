@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { Badge } from '$lib/components/common'
 	import { usesPublicHubCatalog } from '$lib/stores'
-	import { BadgeCheck } from 'lucide-svelte'
 
 	let { compact = false }: { compact?: boolean } = $props()
 </script>
@@ -9,10 +8,14 @@
 {#if $usesPublicHubCatalog}
 	<Badge
 		color="subtle"
-		class="p-0 text-xs text-secondary"
-		title="Integration steps approved by Windmill"
+		class="p-0 text-secondary {compact ? 'text-2xs' : 'text-xs'}"
+		title="The Windmill team reviewed and approved these steps for the Hub."
 	>
-		<BadgeCheck size={14} class="text-green-600 dark:text-green-400" aria-hidden="true" />
-		<span class:sr-only={compact}>Approved by Windmill</span>
+		{#if !compact}
+			<span class="hidden [@container(min-width:25rem)]:inline">
+				Hub steps reviewed by the Windmill team
+			</span>
+		{/if}
+		<span class={compact ? '' : '[@container(min-width:25rem)]:hidden'}>Reviewed by Windmill</span>
 	</Badge>
 {/if}

@@ -663,7 +663,7 @@
 	bind:this={picker}
 	id="flow-editor-insert-module"
 	data-step-home={atStepHome || undefined}
-	class="flex flex-col h-full min-h-0 gap-1 max-w-full overflow-clip [overflow-clip-margin:8px] [&_[role=option]]:duration-0 [&_[role=presentation]]:duration-0 {atStepHome ||
+	class="flex flex-col h-full min-h-0 gap-1 max-w-full overflow-clip [container-type:inline-size] [overflow-clip-margin:8px] [&_[role=option]]:duration-0 [&_[role=presentation]]:duration-0 {atStepHome ||
 	page.app ||
 	page.name === 'approval'
 		? '[@media(max-height:544px)]:[&_[data-step-result]]:h-7 [@media(max-height:544px)]:[&_[data-step-list]]:py-0'

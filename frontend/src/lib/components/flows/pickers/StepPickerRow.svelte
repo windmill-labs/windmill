@@ -73,7 +73,7 @@
 		class:text-disabled={muted}>{label}</span
 	>
 	{#if typeof hint === 'function'}
-		<span class="flex grow items-center">{@render hint()}</span>
+		<span class="flex min-w-0 flex-1 items-center">{@render hint()}</span>
 	{:else if hint}
 		<span class="truncate max-w-[55%] text-secondary">{hint}</span>
 	{/if}
