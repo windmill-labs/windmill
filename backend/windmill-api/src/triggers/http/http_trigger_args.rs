@@ -77,7 +77,7 @@ struct HttpTriggerPreprocessorEvent<'a> {
 }
 
 #[derive(Serialize)]
-struct HttpTriggerWmEvent<'a> {
+struct HttpTriggerWmEventMeta<'a> {
     kind: &'static str,
     route: &'a str,
     path: &'a str,
@@ -166,7 +166,7 @@ impl HttpTriggerArgs {
                 headers,
                 query,
             ),
-            RunnableFormat { takes_wm_event: true, .. } => self.to_args_with_wm_event(
+            RunnableFormat { takes_wm_event_meta: true, .. } => self.to_args_with_wm_event_meta(
                 route_path,
                 called_path,
                 trigger_path,
@@ -179,7 +179,7 @@ impl HttpTriggerArgs {
         }
     }
 
-    pub(crate) fn to_args_with_wm_event(
+    pub(crate) fn to_args_with_wm_event_meta(
         self,
         route_path: &str,
         called_path: &str,
@@ -189,7 +189,7 @@ impl HttpTriggerArgs {
         headers: HashMap<String, Box<RawValue>>,
         query: HashMap<String, Box<RawValue>>,
     ) -> Result<PushArgsOwned, Error> {
-        let wm_event = to_raw_value(&HttpTriggerWmEvent {
+        let wm_event_meta = to_raw_value(&HttpTriggerWmEventMeta {
             kind: "http",
             route: route_path,
             path: called_path,
@@ -200,7 +200,7 @@ impl HttpTriggerArgs {
             method: (&self.0.metadata.method).try_into()?,
         });
         let mut args = self.to_main_args(wrap_body)?;
-        args.insert_wm_event(wm_event);
+        args.insert_wm_event_meta(wm_event_meta);
         Ok(args)
     }
 

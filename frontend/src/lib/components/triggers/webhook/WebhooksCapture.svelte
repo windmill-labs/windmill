@@ -32,7 +32,9 @@
 	let cleanedRunnableArgs = $derived(
 		isObject(runnableArgs)
 			? Object.fromEntries(
-					Object.entries(runnableArgs).filter(([key]) => key !== 'wm_trigger' && key !== 'wm_event')
+					Object.entries(runnableArgs).filter(
+						([key]) => key !== 'wm_trigger' && key !== 'wm_event_meta'
+					)
 				)
 			: runnableArgs
 	)

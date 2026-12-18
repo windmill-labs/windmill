@@ -357,8 +357,8 @@ impl RawWebhookArgs {
 }
 
 /// A token that may run only named runnables is the credential a webhook caller holds, and a
-/// preprocessor or a check on `wm_event` may be what authenticates that caller (a signature
-/// check, for instance), so such a token cannot skip either: skipping leaves `wm_event` to the
+/// preprocessor or a check on `wm_event_meta` may be what authenticates that caller (a signature
+/// check, for instance), so such a token cannot skip either: skipping leaves `wm_event_meta` to the
 /// caller instead of the server.
 ///
 /// Reads the runnable without the caller's permissions, so it first refuses a token whose run
@@ -378,10 +378,10 @@ pub async fn refuse_preprocessor_skip(
     };
     check_scopes(authed, || scope)?;
     let format = get_runnable_format(runnable_id.clone(), w_id, db, &TriggerKind::Webhook).await?;
-    if format.has_preprocessor || format.takes_wm_event {
+    if format.has_preprocessor || format.takes_wm_event_meta {
         return Err(Error::BadRequest(
             "a token scoped to specific runnables cannot set `skip_preprocessor` on a runnable \
-             with a preprocessor or a `wm_event` argument"
+             with a preprocessor or a `wm_event_meta` argument"
                 .to_string(),
         ));
     }
@@ -425,7 +425,7 @@ struct WebhookPreprocessorEvent {
 }
 
 #[derive(Serialize)]
-struct WebhookWmEvent {
+struct WebhookWmEventMeta {
     kind: &'static str,
     headers: HashMap<String, Box<RawValue>>,
     query: HashMap<String, Box<RawValue>>,
@@ -436,7 +436,7 @@ impl WebhookArgs {
         self.to_args_from_format(RunnableFormat {
             has_preprocessor: false,
             version: RunnableFormatVersion::V2,
-            takes_wm_event: false,
+            takes_wm_event_meta: false,
         })
     }
 
@@ -470,8 +470,8 @@ impl WebhookArgs {
         // don't get a stray `_wm_traceparent` arg key.
         let trace_context = inbound_traceparent(&self.metadata.headers);
 
-        let wm_event = runnable_format.takes_wm_event.then(|| {
-            to_raw_value(&WebhookWmEvent {
+        let wm_event_meta = runnable_format.takes_wm_event_meta.then(|| {
+            to_raw_value(&WebhookWmEventMeta {
                 kind: "webhook",
                 headers: build_headers(&self.metadata.headers, None, true, true),
                 query: build_query(self.metadata.query.as_deref(), None, true, true),
@@ -557,8 +557,8 @@ impl WebhookArgs {
             }
         };
 
-        if let Some(wm_event) = wm_event {
-            push_args.insert_wm_event(wm_event);
+        if let Some(wm_event_meta) = wm_event_meta {
+            push_args.insert_wm_event_meta(wm_event_meta);
         }
 
         // `_wm_traceparent` is Windmill-controlled: strip any caller-supplied
@@ -921,11 +921,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_webhook_wm_event_is_the_servers_and_withholds_credentials() {
+    fn test_webhook_wm_event_meta_is_the_servers_and_withholds_credentials() {
         let args = WebhookArgs {
             body: Body::HashMap(HashMap::from([
                 ("msg".to_string(), to_raw_value(&"hi")),
-                ("wm_event".to_string(), to_raw_value(&"forged")),
+                ("wm_event_meta".to_string(), to_raw_value(&"forged")),
             ])),
             metadata: WebhookArgsMetadata {
                 raw_string: None,
@@ -945,7 +945,7 @@ mod tests {
             .to_args_from_format(RunnableFormat {
                 has_preprocessor: false,
                 version: RunnableFormatVersion::V2,
-                takes_wm_event: true,
+                takes_wm_event_meta: true,
             })
             .unwrap();
         let job_args: serde_json::Value = serde_json::to_value(&windmill_queue::PushArgs {
@@ -956,7 +956,7 @@ mod tests {
 
         assert_eq!(job_args["msg"], "hi");
         assert_eq!(
-            job_args["wm_event"],
+            job_args["wm_event_meta"],
             serde_json::json!({"kind": "webhook", "headers": {"x-custom": "abc"}, "query": {"a": "1"}})
         );
     }

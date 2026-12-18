@@ -123,7 +123,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # Ansible
 
@@ -293,7 +293,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # Bash
 
@@ -423,7 +423,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # BigQuery
 
@@ -546,7 +546,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # TypeScript (Bun)
 
@@ -1539,7 +1539,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # TypeScript (Bun Native)
 
@@ -2545,7 +2545,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # C#
 
@@ -2667,7 +2667,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # TypeScript (Deno)
 
@@ -3662,7 +3662,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # DuckDB
 
@@ -3818,7 +3818,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # Go
 
@@ -3957,7 +3957,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # GraphQL
 
@@ -4083,7 +4083,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # Java
 
@@ -4202,7 +4202,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # Microsoft SQL Server (MSSQL)
 
@@ -4324,7 +4324,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # MySQL
 
@@ -4447,7 +4447,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # PHP
 
@@ -4585,7 +4585,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # PostgreSQL
 
@@ -4706,7 +4706,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # PowerShell
 
@@ -4842,7 +4842,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # Python
 
@@ -5964,7 +5964,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # R
 
@@ -6167,7 +6167,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # Rust
 
@@ -6323,7 +6323,7 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
-A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # Snowflake
 
@@ -7771,7 +7771,7 @@ The runnable receives:
 - \`raw_email\` — the raw RFC 822 message as a string, **or** an S3 object (\`{ s3: "windmill_emails/<job_id>/raw.eml" }\`) if the message exceeds 1 MiB.
 - \`email_extra_args\` (optional, only when sender appended \`+key=value\` extras) — a flat object of the parsed extras.
 
-With a preprocessor, all of the above are nested under \`event\` along with \`event.kind = "email"\` and \`event.trigger_path\` (the trigger's path). Without a preprocessor, declare a \`wm_event\` argument to receive \`kind\` and \`trigger_path\`.
+With a preprocessor, all of the above are nested under \`event\` along with \`event.kind = "email"\` and \`event.trigger_path\` (the trigger's path). Without a preprocessor, declare a \`wm_event_meta\` argument to receive \`kind\` and \`trigger_path\`.
 
 ### Attachments are S3 objects
 

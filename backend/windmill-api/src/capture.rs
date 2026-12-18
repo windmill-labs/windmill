@@ -1116,10 +1116,10 @@ async fn webhook_payload(
     let preprocessor_args = args.clone().to_args_from_format(RunnableFormat {
         has_preprocessor: true,
         version: RunnableFormatVersion::V2,
-        takes_wm_event: false,
+        takes_wm_event_meta: false,
     })?;
 
-    let takes_wm_event = crate::triggers::trigger_helpers::runnable_takes_wm_event(
+    let takes_wm_event_meta = crate::triggers::trigger_helpers::runnable_takes_wm_event_meta(
         &db,
         &w_id,
         &path.to_path(),
@@ -1130,7 +1130,7 @@ async fn webhook_payload(
     let main_args = args.to_args_from_format(RunnableFormat {
         has_preprocessor: false,
         version: RunnableFormatVersion::V2,
-        takes_wm_event,
+        takes_wm_event_meta,
     })?;
 
     insert_capture_payload(
@@ -1318,7 +1318,7 @@ async fn http_payload(
     let headers = build_headers(&args.0.metadata.headers, None, true, false);
     let query = build_query(args.0.metadata.query.as_deref(), None, true, false);
 
-    let takes_wm_event = crate::triggers::trigger_helpers::runnable_takes_wm_event(
+    let takes_wm_event_meta = crate::triggers::trigger_helpers::runnable_takes_wm_event_meta(
         &db,
         &w_id,
         &path,
@@ -1340,8 +1340,8 @@ async fn http_payload(
         )
         .map_err(|e| e.into_response())?;
 
-    let main_args = if takes_wm_event {
-        args.to_args_with_wm_event(
+    let main_args = if takes_wm_event_meta {
+        args.to_args_with_wm_event_meta(
             &http_trigger_config.route_path,
             &route_path,
             "",
