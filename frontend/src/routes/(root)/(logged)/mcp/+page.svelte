@@ -27,23 +27,16 @@
 		listMcpToolsets,
 		previewMcpToolsetTools,
 		setMcpToolsetEnabled,
-		toolsetMcpUrl,
 		type McpToolset
 	} from '$lib/components/mcp/mcpToolsetApi'
 	import type { ToolsetEntry } from '$lib/components/mcp/toolsets.svelte'
 	import { userStore, workspaceStore } from '$lib/stores'
-	import {
-		canWrite,
-		copyToClipboard,
-		displayDate,
-		getLocalSetting,
-		storeLocalSetting
-	} from '$lib/utils'
+	import { canWrite, displayDate, getLocalSetting, storeLocalSetting } from '$lib/utils'
 	import { useEditRights, useTriggerLock } from '$lib/operatorWriteRights'
 	import { isNewTabClick } from '$lib/navigation'
 	import { sendUserToast } from '$lib/toast'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
-	import { ClipboardCopy, Eye, Pen, Plug, Plus, Trash, UserPlus } from 'lucide-svelte'
+	import { Eye, Pen, Plug, Plus, Trash, UserPlus } from 'lucide-svelte'
 
 	const triggerLock = useTriggerLock()
 	const editRights = useEditRights()
@@ -219,7 +212,6 @@
 
 {#snippet serverRow(row: McpToolset & { marked?: any }, inTree: boolean, depth: number)}
 	{@const canEdit = editRights.canEditItem('trigger', row.path, row.extra_perms)}
-	{@const url = toolsetMcpUrl($workspaceStore ?? '', row.path)}
 	<div
 		class={twMerge(
 			'bg-surface-tertiary hover:bg-surface-hover w-full items-center px-4 py-2 gap-4 flex flex-col',
@@ -314,11 +306,6 @@
 							icon: Eye,
 							hide: wide.current,
 							action: () => handlePreviewToolset(row)
-						},
-						{
-							displayName: 'Copy URL',
-							icon: ClipboardCopy,
-							action: () => copyToClipboard(url)
 						},
 						{
 							displayName: canEdit ? 'Edit' : 'View',
@@ -478,7 +465,6 @@
 		workspace={$workspaceStore}
 		onSaved={() => $workspaceStore && loadToolsets($workspaceStore)}
 		onCreated={(p) => connectModal?.open(p)}
-		onConnect={(p) => connectModal?.open(p)}
 	/>
 	<McpToolsetConnectModal bind:this={connectModal} workspace={$workspaceStore} />
 {/if}

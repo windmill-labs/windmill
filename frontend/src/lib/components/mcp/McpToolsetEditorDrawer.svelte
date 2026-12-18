@@ -8,7 +8,7 @@
 	import { MCP_ROLE_INSTRUCTIONS_MAX_CHARS } from '$lib/workspaceRoles'
 	import { sendUserToast } from '$lib/toast'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
-	import { Eye, Plug, Save } from 'lucide-svelte'
+	import { Eye, Save } from 'lucide-svelte'
 	import {
 		createMcpToolset,
 		parseToolsetScopeString,
@@ -25,10 +25,9 @@
 		workspace: string
 		onSaved?: (path: string) => void
 		onCreated?: (path: string) => void
-		onConnect?: (path: string) => void
 	}
 
-	let { workspace, onSaved, onCreated, onConnect }: Props = $props()
+	let { workspace, onSaved, onCreated }: Props = $props()
 
 	let drawer: Drawer | undefined = $state()
 	let isEdit = $state(false)
@@ -247,21 +246,9 @@
 								MCP server as themselves.
 							</p>
 							{#if endpointUrl}
-								<div class="flex items-center justify-between gap-2">
-									<p class="text-2xs text-hint truncate">
-										Endpoint URL: <code class="text-secondary">{endpointUrl}</code>
-									</p>
-									{#if isEdit && onConnect}
-										<Button
-											variant="subtle"
-											unifiedSize="xs"
-											startIcon={{ icon: Plug }}
-											onclick={() => onConnect?.(originalPath)}
-										>
-											Connect
-										</Button>
-									{/if}
-								</div>
+								<p class="text-2xs text-hint truncate">
+									Endpoint URL: <code class="text-secondary">{endpointUrl}</code>
+								</p>
 							{/if}
 						</div>
 
