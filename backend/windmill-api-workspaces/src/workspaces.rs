@@ -1187,8 +1187,8 @@ async fn reject_parent_only_git_sync_settings_on_fork<'a>(
             Some("Opening PRs for fork deploys")
         } else if r.ai_review_prs {
             Some("Reviewing pull requests with AI")
-        } else if r.block_prs_without_workspace {
-            Some("Blocking pull requests without a workspace")
+        } else if r.fail_ci_tests_check_without_workspace {
+            Some("Failing the CI tests check on pull requests without a workspace")
         } else {
             None
         }
@@ -8683,7 +8683,7 @@ async fn update_workspace_settings(
             r.auto_pull = None;
             r.fork_open_prs = false;
             r.ai_review_prs = false;
-            r.block_prs_without_workspace = false;
+            r.fail_ci_tests_check_without_workspace = false;
             r.open_pr_error = None;
             r
         })
@@ -12337,7 +12337,7 @@ async fn attach_dev_workspace(
                 r.auto_pull = None;
                 r.fork_open_prs = false;
                 r.ai_review_prs = false;
-                r.block_prs_without_workspace = false;
+                r.fail_ci_tests_check_without_workspace = false;
                 r.open_pr_error = None;
             }
             let serialized =

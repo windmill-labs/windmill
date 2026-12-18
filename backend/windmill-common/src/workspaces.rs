@@ -433,7 +433,7 @@ pub struct GitRepositorySettings {
     /// request whose head branch maps to no live fork or dev workspace. GitHub App
     /// repositories only, like the check. Parent-owned like `fork_open_prs`; off by default.
     #[serde(default, skip_serializing_if = "is_false")]
-    pub block_prs_without_workspace: bool,
+    pub fail_ci_tests_check_without_workspace: bool,
     /// Server-owned: the last failure opening a PR for a deploy branch of this
     /// repo (e.g. the GitHub App installation hasn't approved the pull-request
     /// permission). Written by the deploy completion hook, cleared on the next

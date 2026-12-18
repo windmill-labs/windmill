@@ -193,7 +193,7 @@ export function createGitSyncContext(workspace: string) {
 			promotion_open_prs: repo.promotion_open_prs,
 			fork_open_prs: repo.fork_open_prs,
 			ai_review_prs: repo.ai_review_prs,
-			block_prs_without_workspace: repo.block_prs_without_workspace
+			fail_ci_tests_check_without_workspace: repo.fail_ci_tests_check_without_workspace
 		}
 	}
 
@@ -565,7 +565,7 @@ export function createGitSyncContext(workspace: string) {
 					promotion_open_prs: repoToSave.promotion_open_prs,
 					fork_open_prs: repoToSave.fork_open_prs,
 					ai_review_prs: repoToSave.ai_review_prs,
-					block_prs_without_workspace: repoToSave.block_prs_without_workspace
+					fail_ci_tests_check_without_workspace: repoToSave.fail_ci_tests_check_without_workspace
 				}
 			}
 		})
