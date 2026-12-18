@@ -51,6 +51,8 @@
 	import { getGraphContext } from '$lib/components/graph/graphContext'
 	import MoveHandleButton from '$lib/components/graph/MoveHandleButton.svelte'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
+	import StepDraftBadge from './StepDraftBadge.svelte'
+	import type { LinkedDraftKind } from '../linkedDrafts.svelte'
 
 	const roleCaps = useRoleCapabilities()
 
@@ -97,6 +99,8 @@
 		enableTestRun?: boolean
 		maximizeSubflow?: () => void
 		menuItems?: Item[]
+		/** The workspace script or agent this step runs from the user's draft in test runs. */
+		linkedDraft?: { kind: LinkedDraftKind; path: string }
 	}
 
 	let {
@@ -126,7 +130,8 @@
 		flowJob,
 		enableTestRun = false,
 		maximizeSubflow = undefined,
-		menuItems = undefined
+		menuItems = undefined,
+		linkedDraft = undefined
 	}: Props = $props()
 
 	// Diff action colors take priority over execution state
@@ -338,6 +343,9 @@
 							}
 						: undefined}
 				/>
+			{/if}
+			{#if linkedDraft}
+				<StepDraftBadge kind={linkedDraft.kind} path={linkedDraft.path} />
 			{/if}
 			{#if mock?.enabled}
 				<Popover notClickable>

@@ -1,8 +1,10 @@
 <script lang="ts">
 	import {
+		DraftService,
 		FlowService,
 		ScriptService,
 		type AiAgent,
+		type Script,
 		type AiDecision,
 		type FlowModule,
 		type InputTransform,
@@ -10,6 +12,7 @@
 	} from '$lib/gen'
 	import { getScriptByPath } from '$lib/scripts'
 	import { getContext, untrack } from 'svelte'
+	import { getLinkedDraftsContext } from './flows/linkedDrafts.svelte'
 	import type { FlowEditorContext } from './flows/types'
 	import JobLoader, { type Callbacks } from './JobLoader.svelte'
 	import { getStepHistoryLoaderContext } from './stepHistoryLoader.svelte'
@@ -60,6 +63,7 @@
 		devTempScriptRefs,
 		opWorkspace
 	} = getContext<FlowEditorContext>('FlowEditorContext')
+	const linkedDrafts = getLinkedDraftsContext()
 
 	let previewBase = $derived($pathStore ?? '')
 	const operatingUser = useOperatingUser()
@@ -148,14 +152,21 @@
 			const script = val.hash
 				? await ScriptService.getScriptByHash({ workspace: opWs!, hash: val.hash })
 				: await getScriptByPath(val.path, opWs)
+			// The step's badge says a flow test takes the user's draft of this script; its own test does too.
+			const draft =
+				!val.hash && linkedDrafts?.has('script', val.path)
+					? ((
+							await DraftService.getOwnDraft({ workspace: opWs!, kind: 'script', path: val.path })
+						)?.value as { content?: string; language?: Script['language']; tag?: string } | undefined)
+					: undefined
 			await jobLoader?.runPreview(
 				val.path,
-				script.content,
-				script.language,
+				draft?.content ?? script.content,
+				draft?.language ?? script.language,
 				mod.id === 'preprocessor' ? { _ENTRYPOINT_OVERRIDE: 'preprocessor', ...args } : args,
-				flowStore?.val?.tag ?? (val.tag_override ? val.tag_override : script.tag),
-				script.lock,
-				val.hash ?? script.hash,
+				flowStore?.val?.tag ?? (val.tag_override ? val.tag_override : (draft?.tag ?? script.tag)),
+				draft ? undefined : script.lock,
+				draft ? undefined : (val.hash ?? script.hash),
 				callbacks,
 				previewBase,
 				undefined,
@@ -258,7 +269,8 @@
 				},
 				callbacks,
 				previewBase,
-				onBehalfOf
+				onBehalfOf,
+				true
 			)
 		} else if (val.type == 'aidecision') {
 			const { schema } = await loadSchemaFromModule(mod, opWs)
@@ -281,7 +293,8 @@
 				},
 				callbacks,
 				previewBase,
-				onBehalfOf
+				onBehalfOf,
+				true
 			)
 		} else {
 			throw Error('Not supported module type')

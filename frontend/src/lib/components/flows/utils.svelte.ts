@@ -193,10 +193,10 @@ export function jobsToResults(jobs: Job[]) {
 }
 
 /**
- * Run the flow the editor currently holds. A step linked to a saved agent runs that agent's
- * unsaved draft when there is one (`withAgentDrafts`), so testing exercises what the agent editor
- * is showing rather than the deployed resource — the same rule the agent editor's own test pane
- * follows. The value passed in is left alone; only what goes to the server is substituted.
+ * Run the flow the editor currently holds, with the user's drafts of the workspace scripts and
+ * agents it names (`use_drafts`, which the step badges show). A linked agent's draft is inlined
+ * here first (`withAgentDrafts`): the agent editor's cell can be ahead of the stored row the server
+ * reads. The value passed in is left alone; only what goes to the server is substituted.
  */
 export async function runFlowPreview(
 	args: Record<string, any>,
@@ -221,7 +221,8 @@ export async function runFlowPreview(
 			tag: flow.tag,
 			restarted_from: restartedFrom,
 			temp_script_refs: tempScriptRefs,
-			on_behalf_of: onBehalfOf
+			on_behalf_of: onBehalfOf,
+			use_drafts: true
 		},
 		memoryId: conversationId
 	})

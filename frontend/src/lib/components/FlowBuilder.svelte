@@ -106,6 +106,11 @@
 	import { invalidateWorkspacePaths } from './PathNameAutocomplete.svelte'
 	import type { Trigger } from './triggers/utils'
 	import { deployTriggers, handleSelectTriggerFromKind } from './triggers/utils'
+	import {
+		LinkedDrafts,
+		linkedDraftCandidates,
+		setLinkedDraftsContext
+	} from './flows/linkedDrafts.svelte'
 	import DraftChangesConfirmationModal from './common/confirmationModal/DraftChangesConfirmationModal.svelte'
 	import {
 		agentDraftCanWrite,
@@ -1081,6 +1086,17 @@
 	let outputPickerOpenFns: Record<string, () => void> = $state({})
 	let flowEditor: FlowEditor | undefined = $state(undefined)
 
+	const linkedDrafts = new LinkedDrafts(
+		() => flowStore.val.value,
+		() => opWorkspace
+	)
+	setLinkedDraftsContext(linkedDrafts)
+	let linkedDraftKey = $derived(`${opWorkspace}\n${linkedDraftCandidates(flowStore.val.value)}`)
+	$effect(() => {
+		linkedDraftKey
+		untrack(() => void linkedDrafts.refresh())
+	})
+
 	setContext<FlowEditorContext>('FlowEditorContext', {
 		selectionManager,
 		previewArgs: previewArgsStore,
@@ -1754,6 +1770,9 @@
 	bind:deployedValue
 	currentValue={flowStore.val}
 />
+
+<!-- A draft edited in another tab changes what a test run takes. -->
+<svelte:window onfocus={() => void linkedDrafts.refresh()} />
 
 <DraftChangesConfirmationModal
 	bind:open={draftChangesModalOpen}
