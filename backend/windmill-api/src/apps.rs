@@ -3566,7 +3566,9 @@ pub(crate) async fn validate_operator_composed_app(
         .into_iter()
         .flat_map(|t| t.values().filter_map(|t| t.hash))
         .collect();
-    pinned.extend(app_value_pinned_scripts(value)?);
+    if let Some(value) = value {
+        pinned.extend(app_value_pinned_scripts(value)?.into_iter().map(|(_, h)| h));
+    }
     let referenced = check_operator_composed_app(write, raw_app, value, policy)?;
     // A Hub path has no workspace row to be readable in: it is held to the rule for naming one.
     let mut in_workspace = Vec::with_capacity(referenced.len());
@@ -3587,26 +3589,41 @@ pub(crate) async fn validate_operator_composed_app(
     require_pinned_versions_readable(authed, user_db, w_id, pinned).await
 }
 
-/// The version each script runnable of a raw app's value is locked to.
-fn app_value_pinned_scripts(value: Option<&RawValue>) -> Result<Vec<ScriptHash>> {
-    let Some(value) = value else {
-        return Ok(vec![]);
-    };
+/// The triggerable key and locked version of each script runnable of a raw app's value.
+fn app_value_pinned_scripts(value: &RawValue) -> Result<Vec<(String, ScriptHash)>> {
     let value: serde_json::Value =
         serde_json::from_str(&strip_json_nul(value.get())).map_err(to_anyhow)?;
     value
         .get("runnables")
         .and_then(|r| r.as_object())
         .into_iter()
-        .flat_map(|r| r.values())
-        .filter(|r| r.get("runType").and_then(|t| t.as_str()) == Some("script"))
-        .filter_map(|r| r.get("hash")?.as_str())
-        .map(|h| {
+        .flatten()
+        .filter(|(_, r)| r.get("runType").and_then(|t| t.as_str()) == Some("script"))
+        .filter_map(|(id, r)| {
+            let path = r.get("path").and_then(|p| p.as_str()).unwrap_or_default();
+            Some((format!("{id}:script/{path}"), r.get("hash")?.as_str()?))
+        })
+        .map(|(key, h)| {
             windmill_common::scripts::to_i64(h)
-                .map(ScriptHash)
+                .map(|h| (key, ScriptHash(h)))
                 .map_err(|e| Error::BadRequest(format!("Invalid script version {h}: {e}")))
         })
         .collect()
+}
+
+/// A client that predates version locks (an older CLI, a tab open across an upgrade) keeps a
+/// runnable's `hash` in the value but derives a policy without it, and a run reads the policy:
+/// unfilled, the app would run the latest version while its editor shows it locked.
+fn fill_policy_pins(value: &RawValue, policy: &mut Policy) -> Result<()> {
+    let Some(triggerables) = policy.triggerables_v2.as_mut() else {
+        return Ok(());
+    };
+    for (key, hash) in app_value_pinned_scripts(value)? {
+        if let Some(inputs) = triggerables.get_mut(&key) {
+            inputs.hash.get_or_insert(hash);
+        }
+    }
+    Ok(())
 }
 
 async fn require_pinned_versions_readable(
@@ -4126,6 +4143,7 @@ async fn create_app_internal<'a>(
     };
     if raw_app {
         validate_raw_app_path_keys(&app.value.0)?;
+        fill_policy_pins(&app.value.0, &mut app.policy)?;
     }
     windmill_common::worker::check_deno_enabled_in_app(w_id, &app.value.0)?;
     windmill_common::worker::check_ansible_enabled_in_app(&app.value.0)?;
@@ -5221,6 +5239,9 @@ async fn update_app_internal<'a>(
     if raw_app {
         if let Some(value) = ns.value.as_ref() {
             validate_raw_app_path_keys(&value.0)?;
+            if let Some(policy) = ns.policy.as_mut() {
+                fill_policy_pins(&value.0, policy)?;
+            }
         }
     }
     if let Some(value) = ns.value.as_ref() {
@@ -9828,8 +9849,9 @@ mod embed_token_tests {
 #[cfg(test)]
 mod operator_app_tests {
     use super::{
-        check_operator_composed_app, declared_runnables, require_isolation_unless_optional,
-        runnable_label, split_pinned_script, AppRunnableKind, BuilderAppWrite, Policy, ScriptHash,
+        check_operator_composed_app, declared_runnables, fill_policy_pins,
+        require_isolation_unless_optional, runnable_label, split_pinned_script, AppRunnableKind,
+        BuilderAppWrite, Policy, ScriptHash,
     };
     use windmill_common::error::Result;
     use windmill_common::worker::to_raw_value;
@@ -9840,6 +9862,25 @@ mod operator_app_tests {
             "triggerables_v2": triggerables_v2,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_policy_derived_without_locks_takes_them_from_the_value() {
+        let mut policy = builder_policy(serde_json::json!({
+            "a:script/f/x/s": {"static_inputs": {}, "one_of_inputs": {}},
+            "b:script/f/x/s": {"static_inputs": {}, "one_of_inputs": {}},
+            "c:script/f/x/s": {"static_inputs": {}, "one_of_inputs": {}, "hash": "00000000000000cd"},
+        }));
+        let value = to_raw_value(&serde_json::json!({"runnables": {
+            "a": {"type": "path", "runType": "script", "path": "f/x/s", "hash": "00000000000000ab"},
+            "b": {"type": "path", "runType": "script", "path": "f/x/s"},
+            "c": {"type": "path", "runType": "script", "path": "f/x/s", "hash": "00000000000000ab"},
+        }}));
+        fill_policy_pins(&value, &mut policy).unwrap();
+        let hash = |key: &str| policy.triggerables_v2.as_ref().unwrap()[key].hash;
+        assert_eq!(hash("a:script/f/x/s"), Some(ScriptHash(0xab)));
+        assert_eq!(hash("b:script/f/x/s"), None);
+        assert_eq!(hash("c:script/f/x/s"), Some(ScriptHash(0xcd)));
     }
 
     #[test]

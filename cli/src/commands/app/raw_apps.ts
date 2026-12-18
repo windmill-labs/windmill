@@ -641,7 +641,8 @@ function pinnedScripts(
 
 /**
  * `@windmill-labs/shared-utils` up to 1.0.14 derives the policy without a script runnable's
- * pinned `hash`, which would silently deploy the pin as a run of the latest version.
+ * pinned `hash`. The server fills it in on deploy, so without it here `policyUpToDate` would
+ * find a pinned app changed on every push.
  */
 export function carryPinnedHashes(
   runnables: Record<string, any> | undefined,
