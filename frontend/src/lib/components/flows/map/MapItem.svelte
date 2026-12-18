@@ -110,6 +110,8 @@
 	const linkedDrafts = getLinkedDraftsContext()
 
 	let linkedDraft = $derived.by(() => {
+		// A step of an expanded subflow runs as deployed: drafts apply to the edited flow only.
+		if (mod.id.startsWith('subflow:')) return undefined
 		const v = mod.value
 		const scriptPath = draftableScriptPath(mod)
 		const ref = scriptPath

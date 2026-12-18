@@ -8,6 +8,8 @@
 	import type { RawScript, ScriptLang } from '$lib/gen'
 	import { twMerge } from 'tailwind-merge'
 	import Button from '$lib/components/common/button/Button.svelte'
+	import StepDraftBadge from './StepDraftBadge.svelte'
+	import { draftableScriptPath, getLinkedDraftsContext } from '../linkedDrafts.svelte'
 
 	let {
 		disableAi,
@@ -54,12 +56,14 @@
 		// consequence of the delete — not a request to see the flow's settings.
 		selectionManager.selectId('settings-metadata', { openPanel: false })
 	}
+	const linkedDrafts = getLinkedDraftsContext()
 </script>
 
 {#if flowStore.val?.value?.failure_module}
+	{@const draftPath = draftableScriptPath(flowStore.val.value.failure_module)}
 	<!-- svelte-ignore a11y_click_events_have_key_events -->
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
-	<div class="relative">
+	<div class="relative flex items-center gap-1">
 		<Button
 			variant="default"
 			unifiedSize="sm"
@@ -100,6 +104,9 @@
 			>
 				<X size={10} />
 			</button>
+		{/if}
+		{#if draftPath && linkedDrafts?.has('script', draftPath)}
+			<StepDraftBadge kind="script" path={draftPath} />
 		{/if}
 	</div>
 {:else}

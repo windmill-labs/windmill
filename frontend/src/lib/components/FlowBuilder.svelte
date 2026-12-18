@@ -120,7 +120,7 @@
 		type LinkedAgentDraft
 	} from './flows/linkedAgentDrafts'
 	import { agentDraftDeployRefusal } from './flows/agentDraft.svelte'
-	import { agentEditorTarget } from './flows/agentEditorStore.svelte'
+	import { agentDraftSaveCount, agentEditorTarget } from './flows/agentEditorStore.svelte'
 	import { markAgentWritten } from './flows/agentEditorStore.svelte'
 	import { logReusableAgentUsage } from './flows/agentTelemetry'
 	import { deployDraft } from '$lib/utils_draft_deploy'
@@ -1098,8 +1098,14 @@
 		linkedDraftKey
 		untrack(() => void linkedDrafts.refresh())
 	})
-	// Editing a linked agent writes its draft without changing the flow: look again once the agent
-	// editor closes and its pending save has landed.
+	// Editing a linked agent writes its draft without changing the flow: look again on each of its
+	// saves, and once the agent editor closes and its pending save has landed.
+	$effect(() => {
+		const open = agentEditorTarget()?.path
+		if (!open) return
+		agentDraftSaveCount(opWorkspace, open)
+		untrack(() => void linkedDrafts.refresh())
+	})
 	let editedAgent: string | undefined
 	$effect(() => {
 		const open = agentEditorTarget()?.path
