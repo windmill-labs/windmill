@@ -38,12 +38,6 @@
 			description: 'Public app pages and the runs they start (apps_u, jobs_u, resources_u).'
 		},
 		{
-			key: 'health',
-			label: 'Health checks',
-			description:
-				'/api/version, /api/health/status and /api/min_keep_alive_version, for load balancers.'
-		},
-		{
 			key: 'agent_workers',
 			label: 'Agent workers',
 			description:
@@ -148,7 +142,7 @@
 		options={{
 			right: 'Only accept API requests from the addresses below',
 			rightTooltip:
-				"Checked before authentication, against the client IP that token IP allowlists use. Windmill's own traffic always passes: loopback, the trusted proxies, worker processes and requests carrying a job token."
+				"Checked before authentication, against the client IP that token IP allowlists use. Windmill's own traffic always passes: loopback, the trusted proxies, worker processes and requests carrying a job token. So do the health checks and the public signing keys listed below."
 		}}
 	/>
 
@@ -185,6 +179,12 @@
 		<span class="text-xs text-secondary">
 			What outside systems call. Each still needs its own token or secret. Browser sign-in callbacks
 			come from the user's address and need no exemption.
+		</span>
+		<span class="text-xs text-secondary">
+			Always reachable, whatever is selected: the health checks that load balancers and Kubernetes
+			probes call (<code>/api/version</code>, <code>/api/health/status</code>,
+			<code>/api/min_keep_alive_version</code>) and the public signing keys the editor services
+			fetch (<code>/api/debug/jwks</code>). They reveal nothing.
 		</span>
 		{#each CATEGORIES as c (c.key)}
 			<Toggle
