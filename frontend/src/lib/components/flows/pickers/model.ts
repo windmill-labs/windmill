@@ -7,4 +7,3 @@ export interface HubItem {
 }
 
 export type StepSource = 'quick' | 'hub' | 'inline' | 'workspace'
-export type HubView = 'home' | 'integrations' | { app: string }

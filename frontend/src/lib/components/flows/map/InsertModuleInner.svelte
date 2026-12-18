@@ -14,7 +14,7 @@
 	} from 'svelte'
 	import { integrationDisplayName } from '$lib/components/resourceTypeDisplay'
 	import { slidePage } from '$lib/components/common/modal/PagedContent.svelte'
-	import type { HubView, StepSource } from '../pickers/model'
+	import type { StepSource } from '../pickers/model'
 	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
@@ -90,7 +90,7 @@
 	interface Page {
 		name: PageName
 		tab?: StepSource
-		hubView?: HubView
+		app?: string
 		workspaceFilter?: 'all' | 'script' | 'flow' | 'agent' | 'trigger'
 	}
 	type Previous = {
@@ -110,7 +110,6 @@
 			? page.name
 			: 'script'
 	)
-	const hubView = $derived(page.hubView ?? 'home')
 	const hubEnabled = $derived($hubPicks.hub && customUi?.hub !== false)
 	const hasHub = $derived(hubEnabled && selectedKind !== 'preprocessor')
 	const source = $derived.by((): StepSource => {
@@ -141,7 +140,7 @@
 	const showSourceTabs = $derived(
 		selectedKind !== 'script' &&
 			selectedKind !== 'approval' &&
-			hubView === 'home' &&
+			!page.app &&
 			(hasHub || !composeOnlyFlows)
 	)
 	const atRoot = $derived(page.name === 'home')
@@ -293,8 +292,8 @@
 		restore = last
 	}
 
-	function openHub(view: HubView) {
-		open({ name: atRoot ? 'hub' : page.name, tab: 'hub', hubView: view })
+	function openIntegration(app: string) {
+		open({ name: atRoot ? 'hub' : page.name, tab: 'hub', app })
 	}
 
 	// Only the search field forwards keys. Focused buttons keep their native activation.
@@ -543,8 +542,8 @@
 	}
 
 	const title = $derived.by(() => {
-		if (typeof hubView === 'object') return integrationDisplayName(hubView.app)
-		if (hubView === 'integrations' || page.name === 'hub') return 'Integrations'
+		if (page.app) return integrationDisplayName(page.app)
+		if (page.name === 'hub') return 'Integrations'
 		switch (page.name) {
 			case 'inline':
 				return 'New script'
@@ -579,9 +578,9 @@
 			if (toolMode) return 'Search tools and scripts'
 			return hubEnabled ? 'Search steps, scripts and integrations' : 'Search steps and scripts'
 		}
-		if (hubView === 'integrations') return 'Search integrations'
-		if (typeof hubView === 'object') {
+		if (page.app) {
 			if (selectedKind === 'approval') return `Search ${title} approvals`
+			if (selectedKind === 'failure') return `Search ${title} error handlers`
 			return `Search ${title} ${selectedKind === 'trigger' ? 'triggers' : 'steps'}`
 		}
 		if (page.name === 'loops' || page.name === 'branches') return `Search ${page.name}`
@@ -644,7 +643,7 @@
 	id="flow-editor-insert-module"
 	data-step-home={atStepHome || undefined}
 	class="flex flex-col h-full min-h-0 gap-1 max-w-full overflow-clip [overflow-clip-margin:8px] [&_[role=option]]:duration-0 [&_[role=presentation]]:duration-0 {atStepHome ||
-	typeof hubView === 'object' ||
+	page.app ||
 	page.name === 'approval'
 		? '[@media(max-height:544px)]:[&_[data-step-result]]:h-7 [@media(max-height:544px)]:[&_[data-step-list]]:py-0'
 		: ''} {small ? 'w-[420px]' : 'w-[460px]'}"
@@ -891,7 +890,7 @@
 						{includeTriggers}
 						includeApprovals={browseSteps}
 						{includeFailures}
-						{openHub}
+						{openIntegration}
 						showWorkspace={() =>
 							open(
 								page.name === 'approval'
@@ -903,7 +902,7 @@
 						workspace={ws ?? ''}
 						{showFlows}
 						{workspaceAgents}
-						{hubView}
+						app={page.app}
 						{selected}
 						bind:loading
 						on:new

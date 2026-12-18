@@ -2,7 +2,7 @@
 	import { createEventDispatcher, getContext, type Component, type Snippet } from 'svelte'
 	import { Circle } from 'lucide-svelte'
 
-	import type { StepSource, HubView } from '../pickers/model'
+	import type { StepSource } from '../pickers/model'
 	import { quickAccess, quickPicks } from '../pickers/quickAccess'
 	import { useOperatingUser } from '$lib/components/operatingWorkspace.svelte'
 	import { defaultScriptLanguages, processInlineLangs } from '$lib/scripts'
@@ -36,7 +36,7 @@
 	interface Props {
 		selectedKind: HubScriptKind | 'preprocessor'
 		source: StepSource
-		hubView: HubView
+		app?: string
 		disableAi: boolean
 		hasHub: boolean
 		includeTriggers: boolean
@@ -44,7 +44,7 @@
 		includeFailures: boolean
 		openScriptSettings?: boolean
 		showWorkspace: () => void
-		openHub: (view: HubView) => void
+		openIntegration: (app: string) => void
 		navigation?: Snippet<[{ hub: Snippet; inline: string }]>
 		onHighlight: (row: HTMLElement) => void
 		funcDesc: string
@@ -59,7 +59,7 @@
 	let {
 		selectedKind,
 		source,
-		hubView,
+		app,
 		disableAi,
 		hasHub,
 		includeTriggers,
@@ -67,7 +67,7 @@
 		includeFailures,
 		openScriptSettings = false,
 		showWorkspace,
-		openHub,
+		openIntegration,
 		navigation,
 		onHighlight,
 		funcDesc,
@@ -305,8 +305,7 @@
 <div
 	data-step-list
 	id="flow-editor-flow-atoms"
-	class="overflow-auto grow min-w-0 py-1 gap-1 flex flex-col {typeof hubView === 'object' ||
-	approvals
+	class="overflow-auto grow min-w-0 py-1 gap-1 flex flex-col {app || approvals
 		? '[@media(max-height:544px)]:gap-0'
 		: ''} {shortcuts.length ? '-mx-2 px-2.5' : 'px-0.5'}"
 >
@@ -328,7 +327,7 @@
 						card
 						selected={selected === `app/${id}`}
 						icon={{ icon: appIconComponent(id) ?? Circle, props: { width: 16, height: 16 } }}
-						onSelect={() => openHub({ app: id })}
+						onSelect={() => openIntegration(id)}
 					/>
 				{/if}
 			{/each}
@@ -341,7 +340,9 @@
 	{/if}
 	{#if (!home || query) && (availableScripts.length || source === 'inline')}
 		{#if mixed || approvals}
-			<h3 class="h-6 shrink-0 px-3 flex items-center text-xs font-normal text-hint">New script</h3>
+			<h3 class="h-6 shrink-0 px-3 flex items-center text-xs font-normal text-hint">
+				{approvals ? 'New script from a template' : 'New script'}
+			</h3>
 		{/if}
 		{#if openScriptSettings}
 			<div class="p-2">
@@ -388,11 +389,10 @@
 			aiLanguages={canGenerate && !mixed ? aiLanguages : []}
 			{onGenerate}
 			{integrationKinds}
-			{integrationIcons}
 			{catalog}
 			{recent}
-			{hubView}
-			{openHub}
+			{app}
+			{openIntegration}
 			filter={funcDesc}
 			kind={selectedKind}
 			{selected}

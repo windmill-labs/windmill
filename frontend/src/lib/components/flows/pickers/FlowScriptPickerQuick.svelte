@@ -26,6 +26,12 @@
 	}: Props = $props()
 
 	const dispatch = createEventDispatcher()
+	const previewKind = $derived.by(() => {
+		if (kind === 'approval') return 'Approval template'
+		if (kind === 'trigger') return 'New trigger script'
+		if (lang === 'claudesandbox' || lang === 'pisandbox') return 'AI Sandbox'
+		return 'New script'
+	})
 	const description = $derived.by(() => {
 		if (eeRestricted) return 'This language requires Windmill Enterprise Edition.'
 		if (lang === 'claudesandbox' || lang === 'pisandbox')
@@ -34,7 +40,7 @@
 			case 'trigger':
 				return `Run this ${label} script first to check for new items on a schedule.`
 			case 'approval':
-				return `Write a ${label} script to request approval or input before the flow continues.`
+				return 'Customize this script to request approval or collect input. The flow waits for a response.'
 			case 'preprocessor':
 				return `Use ${label} to transform incoming data before the flow starts.`
 			case 'failure':
@@ -59,7 +65,7 @@
 	id={`flow-editor-new-${lang}`}
 	value={lang}
 	label={card && lang === 'bun' ? 'TypeScript' : label}
-	title={`${label} · ${kind === 'trigger' ? 'New trigger script' : lang === 'claudesandbox' || lang === 'pisandbox' ? 'AI Sandbox' : 'New script'}`}
+	title={`${label} · ${previewKind}`}
 	{description}
 	{card}
 	{selected}

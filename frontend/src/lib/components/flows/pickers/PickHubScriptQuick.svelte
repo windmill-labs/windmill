@@ -44,19 +44,18 @@
 </script>
 
 <script lang="ts">
-	import { createEventDispatcher, getContext, untrack, type Snippet } from 'svelte'
+	import { createEventDispatcher, getContext, untrack } from 'svelte'
 	import { Alert, Button } from '$lib/components/common'
 	import { createCache } from '$lib/utils'
 	import { appIconComponent } from '$lib/components/icons/appIcon.svelte'
 	import { integrationDisplayName } from '$lib/components/resourceTypeDisplay'
 	import { ScriptService, type HubScriptKind } from '$lib/gen'
 	import type { quickAccess } from './quickAccess'
-	import type { HubView } from './model'
 	import type { useHubIntegrations } from './hubIntegrations.svelte'
 	import StepPickerRow from './StepPickerRow.svelte'
 	import StepPickerSkeleton from './StepPickerSkeleton.svelte'
 	import HubScriptSuggestion from './HubScriptSuggestion.svelte'
-	import { Circle, ExternalLink, Puzzle } from 'lucide-svelte'
+	import { Circle, ExternalLink } from 'lucide-svelte'
 	import { usePromise } from '$lib/svelte5Utils.svelte'
 	import { hubBaseUrlStore, superadmin, userStore } from '$lib/stores'
 	import { superadminSettingsHref } from '$lib/components/sidebar/settings'
@@ -75,11 +74,10 @@
 		aiLanguages: ('bun' | 'python3')[]
 		onGenerate: (language: 'bun' | 'python3', instructions: string) => void
 		integrationKinds: HubScriptKind[]
-		integrationIcons: Snippet
 		catalog: ReturnType<typeof useHubIntegrations>
 		recent: ReturnType<typeof quickAccess>
-		hubView: HubView
-		openHub: (view: HubView) => void
+		app?: string
+		openIntegration: (app: string) => void
 		filter: string
 		loading: boolean
 		selected?: string
@@ -92,11 +90,10 @@
 		aiLanguages,
 		onGenerate,
 		integrationKinds,
-		integrationIcons,
 		catalog,
 		recent,
-		hubView,
-		openHub,
+		app,
+		openIntegration,
 		filter,
 		loading = $bindable(),
 		selected,
@@ -104,11 +101,10 @@
 		refreshCount
 	}: Props = $props()
 
-	const app = $derived(typeof hubView === 'object' ? hubView.app : undefined)
 	const query = $derived(filter.trim().toLowerCase())
-	const approvalHome = $derived(kind === 'approval' && hubView === 'home')
-	const browseByIntegration = $derived(kind === 'script' || kind === 'trigger')
-	const browsing = $derived(hubView === 'integrations' || (browseByIntegration && !app && !query))
+	const approvalHome = $derived(kind === 'approval' && !app)
+	const browsing = $derived(approvalHome || (!app && !query))
+	const suggestIntegration = $derived(browsing && (kind === 'script' || kind === 'trigger'))
 	const appNames = $derived(query ? catalog.names : catalog.defaultNames)
 	const apps = $derived(
 		appNames.map((name) => {
@@ -122,7 +118,7 @@
 	const visibleApps = $derived(mixed ? matches.slice(0, 6) : matches)
 	// An integration name on its own should return the same steps as its button.
 	const exactApp = $derived(
-		!app && query
+		!browsing && !app && query
 			? matches.find(({ slug, label }) => slug === query || label === query)?.name
 			: undefined
 	)
@@ -258,7 +254,7 @@
 	<h3 class="h-6 shrink-0 px-3 flex items-center text-xs font-normal text-hint">Integrations</h3>
 {/if}
 {#if browsing || (!app && query && matches.length)}
-	{#if !browsing && !approvalHome}
+	{#if !browsing}
 		<div class="h-6 shrink-0 px-3 flex items-center text-xs font-medium text-secondary">
 			Matching integrations
 		</div>
@@ -271,16 +267,16 @@
 			page
 			selected={selected === `app/${name}`}
 			icon={{ icon: appIconComponent(name) ?? Circle, props: { width: 16, height: 16 } }}
-			onSelect={() => openHub({ app: name })}
+			onSelect={() => openIntegration(name)}
 		/>
 	{:else}
 		{#if browsing && pending}
-			<StepPickerSkeleton label="Loading integrations" />
+			<StepPickerSkeleton label="Loading integrations" compact={approvalHome} />
 		{:else if browsing && catalog.status === 'ok'}
 			<div class="text-xs text-secondary p-2">No matching integrations.</div>
 		{/if}
 	{/each}
-	{#if browsing && !pending && customUi?.suggestIntegration !== false}
+	{#if suggestIntegration && !pending && customUi?.suggestIntegration !== false}
 		<Button
 			variant="subtle"
 			unifiedSize="md"
@@ -294,22 +290,10 @@
 		</Button>
 	{/if}
 {/if}
-{#if !browseByIntegration && hubView === 'home' && !query}
-	<StepPickerRow
-		value="integrations"
-		label="Browse by integration"
-		description="Choose an integration to browse its prebuilt {resultKind}."
-		hint={integrationIcons}
-		page
-		selected={selected === 'integrations'}
-		icon={{ icon: Puzzle }}
-		onSelect={() => openHub('integrations')}
-	/>
-{/if}
 {#if !browsing}
 	{#each groups as group (group.kind)}
 		{@const grouped = groups.length > 1 || group.kind !== kind}
-		{#if grouped || (!app && query && !approvalHome)}
+		{#if grouped || (!app && query)}
 			<div
 				class="h-6 shrink-0 px-3 flex items-center text-xs font-normal text-hint [@media(max-height:544px)]:h-4"
 			>
@@ -329,26 +313,22 @@
 			</div>
 		{/if}
 	{:else if !items.length && pending}
-		<StepPickerSkeleton label="Loading {resultKind}" compact={!!app || approvalHome} />
+		<StepPickerSkeleton label="Loading {resultKind}" compact={!!app} />
 	{:else if !items.length && !failed}
 		<div class="text-xs text-secondary text-center py-2 px-3" role="status">
-			{#if approvalHome}
-				No matching integration approvals.
-			{:else}
-				No {resultKind} found{catalog.picks.allowed ? ' in your allowed integrations' : ''}.
-			{/if}
+			No {resultKind} found{catalog.picks.allowed ? ' in your allowed integrations' : ''}.
 		</div>
 	{/if}
-	{#if !hasMore && !pending && !failed && (!mixed || items.length)}
-		<HubScriptSuggestion
-			suggest={customUi?.suggestScript !== false}
-			integration={appFilter && integrationDisplayName(appFilter)}
-			query={searchText}
-			{kind}
-			{aiLanguages}
-			{onGenerate}
-		/>
-	{/if}
+{/if}
+{#if !suggestIntegration && !hasMore && !pending && !failed && (!mixed || items.length)}
+	<HubScriptSuggestion
+		suggest={customUi?.suggestScript !== false}
+		integration={appFilter && integrationDisplayName(appFilter)}
+		query={searchText}
+		{kind}
+		{aiLanguages}
+		{onGenerate}
+	/>
 {/if}
 {#if catalog.picks.hub && failed}
 	<Alert
