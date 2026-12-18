@@ -524,7 +524,9 @@ mod git_sync_script_version_tests {
         let init = |id: u32| format!("hub/{id}/git-sync-init-repository-windmill");
         assert!(argument_lists(&init(30864)));
         assert!(!argument_lists(&init(30863)));
-        assert!(argument_lists("hub/30452/git-sync-review-pull-request-windmill"));
+        assert!(argument_lists(
+            "hub/30452/git-sync-review-pull-request-windmill"
+        ));
         assert!(!argument_lists("hub/40000/some-other-script"));
         assert!(!argument_lists("f/40000/sync-script-to-git-repo-windmill"));
         assert!(!argument_lists("f/sync/new_sync"));
@@ -4241,11 +4243,22 @@ pub struct InterpolationBudget {
     resolved: std::sync::Mutex<std::collections::HashMap<String, (serde_json::Value, usize)>>,
     resolving: std::sync::Mutex<std::collections::HashSet<String>>,
     variables_seen: std::sync::Mutex<std::collections::HashSet<String>>,
+    refuse_secrets: bool,
 }
 
 impl InterpolationBudget {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// For an interpolation whose result goes back to a caller who may not load secrets: a
+    /// secret variable it references fails it, rather than resolving.
+    pub fn refusing_secrets() -> Self {
+        Self { refuse_secrets: true, ..Self::default() }
+    }
+
+    pub fn refuses_secrets(&self) -> bool {
+        self.refuse_secrets
     }
 
     /// Counts one reference.
