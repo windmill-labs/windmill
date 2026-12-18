@@ -1,7 +1,6 @@
 import { stat } from "node:fs/promises";
-import { sep as SEP } from "node:path";
 import { yamlParseFile } from "./yaml.ts";
-import { deepEqual } from "./utils.ts";
+import { deepEqual, inlinePathWithin } from "./utils.ts";
 import * as wmill from "../../gen/services.gen.ts";
 
 /** Every AI agent a step of this flow links, at any depth. A step names its agent bare or as
@@ -28,8 +27,19 @@ export async function readLocalAgents(
 ): Promise<Record<string, Record<string, unknown>>> {
   const out: Record<string, Record<string, unknown>> = {};
   for (const path of paths) {
+    // The path comes from flow.yaml: only a workspace path names a file of this sync root, and
+    // what is read here is sent to the server.
+    if (!/^[uf]\/[^/]+\/./.test(path) || path.split("/").includes("..") || path.includes("\\")) {
+      continue;
+    }
     for (const ext of [".resource.yaml", ".resource.json"]) {
-      const file = path.replaceAll("/", SEP) + ext;
+      let file: string;
+      try {
+        // Resolves symlinks too, and refuses a file that lands outside the sync root.
+        file = inlinePathWithin(path + ext);
+      } catch {
+        break;
+      }
       if (!(await stat(file).catch(() => undefined))?.isFile()) continue;
       const resource = (await yamlParseFile(file)) as {
         resource_type?: string;
