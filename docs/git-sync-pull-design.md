@@ -736,7 +736,10 @@ those PRs). With `block_prs_without_workspace` on the parent's repository (paren
 `fork_open_prs`) that check is a `failure` telling the author to run `wmill workspace fork`; it
 also covers a `wm-fork/**` branch whose fork is gone and the `wm_deploy/**` promotion PRs. In
 both cases nothing is posted on a commit that already carries a fork's check row, so a plain
-branch never hides a fork's verdict; when blocking, only a live fork's row counts. A timeout on
+branch never hides a fork's verdict; when blocking, only a live fork's row counts. The settings
+page offers it on the primary sync repository only, since a fork copies no other and its branch
+could never pass there. It assumes one workspace tracks the branch: a second one tracking it
+knows nothing of the first's forks and would fail their PRs under the same check name. A timeout on
 a repository pinned to a sync script older than the one that reports pushed commits names that
 as the reason. Known limit (accepted for v1): the fork's status is workspace-wide (all its
 tested items), which for the one-fork-per-PR model equals the PR's scope.

@@ -191,12 +191,15 @@
 	)
 
 	// Why blocking pull requests without a workspace cannot be turned on, or undefined when it can.
+	// Forks copy only the primary sync repository, so on another one no fork's branch could pass.
 	const blockPrsBlocker = $derived(
 		!$enterpriseLicense
 			? 'Requires an enterprise license.'
-			: !repo?.auto_pull?.enabled
-				? 'Requires automatic deploy from Git to be enabled above: it delivers the pull request events.'
-				: undefined
+			: isSecondary
+				? 'Only available on the primary sync repository, the only one forks sync to.'
+				: !repo?.auto_pull?.enabled
+					? 'Requires automatic deploy from Git to be enabled above: it delivers the pull request events.'
+					: undefined
 	)
 
 	const MS_PER_DAY = 86_400_000
