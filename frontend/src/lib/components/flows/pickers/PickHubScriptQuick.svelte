@@ -315,7 +315,10 @@
 	{:else if !items.length && pending}
 		<StepPickerSkeleton label="Loading {resultKind}" compact={!!app} />
 	{:else if !items.length && !failed}
-		<div class="text-xs text-secondary text-center py-2 px-3" role="status">
+		<div
+			class="text-xs text-secondary text-center py-2 px-3 group-aria-busy/mixed:hidden group-has-[[data-step-result]]/mixed:hidden"
+			role="status"
+		>
 			No {resultKind} found{catalog.picks.allowed ? ' in your allowed integrations' : ''}.
 		</div>
 	{/if}

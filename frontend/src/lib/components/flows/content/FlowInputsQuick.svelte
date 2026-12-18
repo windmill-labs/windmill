@@ -310,8 +310,10 @@
 
 <div
 	data-step-list
+	aria-busy={loading}
 	id="flow-editor-flow-atoms"
-	class="overflow-auto grow min-w-0 py-1 gap-1 flex flex-col {app || approvals
+	class="overflow-auto grow min-w-0 py-1 gap-1 flex flex-col {mixed ? 'group/mixed' : ''} {app ||
+	approvals
 		? '[@media(max-height:544px)]:gap-0'
 		: ''} {shortcuts.length ? '-mx-2 px-2.5' : 'px-0.5'}"
 >
