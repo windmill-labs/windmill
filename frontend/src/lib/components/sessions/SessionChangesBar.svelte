@@ -56,6 +56,7 @@
 	import JobsSegment from '$lib/components/copilot/chat/JobsSegment.svelte'
 	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
 	import ArtifactsSegment from '$lib/components/copilot/chat/artifacts/ArtifactsSegment.svelte'
+	import { panelRowCaps } from './sessionPanelCaps'
 
 	// What the session holds: the messages pinned in it, what its chat changed (pending
 	// drafts and deployed items, reviewed in the session diff drawer), its artifacts, its
@@ -77,6 +78,8 @@
 			buttonTarget: HTMLElement | undefined
 			/** Whether the chat column has room for the panel beside it. */
 			docked: boolean
+			/** The most the panel's place can be tall, in px; 0 until measured. */
+			height: number
 			/** Scrolls the transcript to the pin's message; false when it has no row there. */
 			scrollToPin: (pin: PinnedMessage) => boolean
 			openSettings?: (section: AssistantSettingsSection) => void
@@ -432,6 +435,32 @@
 		return tokens
 	})
 
+	// The rows each list shows before its "Show N more": as many as the panel's height holds
+	// once the Context group, the headings and the card's padding are taken out.
+	let contextHeight = $state(0)
+	const listsRoom = $derived(
+		panel.height -
+			(panelState.floating ? 0 : 8) -
+			34 -
+			24 -
+			(contextLines.length > 0 ? contextHeight + 20 : 0)
+	)
+	const rowCaps = $derived.by(() => {
+		const lists = !!committedId && !isUnavailable
+		const editsShown = lists && showBar && !(deletionOnly && compareHref)
+		const [pins, edits, artifacts, jobRows] = panelRowCaps(
+			[
+				// Pins wrap to two lines.
+				{ count: pinCount, rowPx: 44 },
+				{ count: editsShown ? dockItems.length : 0, rowPx: 28, extraPx: 40 },
+				{ count: lists ? artifactCount : 0, rowPx: 28 },
+				{ count: lists ? jobs.length : 0, rowPx: 28 }
+			],
+			listsRoom
+		)
+		return { pins, edits, artifacts, jobs: jobRows }
+	})
+
 	// The button names only what needs a look; its tooltip gives everything.
 	const panelSummary = $derived.by(() => {
 		const parts: string[] = []
@@ -469,7 +498,7 @@
 			previewTargetFor(item) ? `Open ${rowLabel(item)} in preview` : rowLabel(item)}
 		onPick={openRow}
 		inline
-		inlineLimit={3}
+		inlineLimit={rowCaps.edits}
 		footer={dockCounts.draft > 0 ? reviewAndDeploy : undefined}
 	>
 		{#snippet row(item)}
@@ -586,7 +615,7 @@
 		<!-- The lists follow one another without headings: their rows say what they are. -->
 		<SessionPanelGroup heading="In this session" scroll>
 			<div class="flex flex-col gap-3">
-				<SessionPinnedSection onJump={jumpToPin} />
+				<SessionPinnedSection onJump={jumpToPin} limit={rowCaps.pins} />
 				{#if committedId && !isUnavailable}
 					{#if showBar}
 						{#if deletionOnly && compareHref}
@@ -606,11 +635,12 @@
 						{/if}
 					{/if}
 					{#if hasArtifacts}
-						<ArtifactsSegment inline />
+						<ArtifactsSegment inline inlineLimit={rowCaps.artifacts} />
 					{/if}
 					{#if hasJobs}
 						<JobsSegment
 							inline={{ open: panelState.visible, requestOpen: () => panelState.setOpen(true) }}
+							inlineLimit={rowCaps.jobs}
 						/>
 					{/if}
 				{/if}
@@ -622,7 +652,9 @@
 			</div>
 		</SessionPanelGroup>
 		{#if contextLines.length > 0}
-			<SessionContextSection lines={contextLines} onOpenSettings={panel.openSettings} />
+			<div class="shrink-0" bind:offsetHeight={contextHeight}>
+				<SessionContextSection lines={contextLines} onOpenSettings={panel.openSettings} />
+			</div>
 		{/if}
 	</SessionPanel>
 </div>

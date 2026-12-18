@@ -329,6 +329,7 @@
 	let panelTarget = $state<HTMLElement | undefined>(undefined)
 	let panelButtonTarget = $state<HTMLElement | undefined>(undefined)
 	let chatColumnWidth = $state(0)
+	let chatRowHeight = $state(0)
 	const panelDocked = $derived(chatColumnWidth >= SESSION_PANEL_DOCK_MIN_PX)
 	// The height the composer takes at the bottom of the chat row. The panel ends above it,
 	// so drawn over the transcript it never covers the message being written.
@@ -760,6 +761,8 @@
 					// place for the panel its button would open.
 					buttonTarget: chatColumnWidth > 0 ? panelButtonTarget : undefined,
 					docked: panelDocked,
+					// The max-height of the panel's place below.
+					height: Math.max(0, chatRowHeight - composerSpace - 12),
 					scrollToPin: (pin) => aiChat?.scrollToMessage((m) => pinKey(m) === pinKey(pin)) ?? false,
 					openSettings: aiChat ? (section) => aiChat?.openAssistantSettings(section) : undefined
 				}}
@@ -897,6 +900,7 @@
 				<div
 					class="relative flex-1 min-h-0 w-full flex flex-row"
 					bind:clientWidth={chatColumnWidth}
+					bind:clientHeight={chatRowHeight}
 					{@attach aiChat ? measureComposer : undefined}
 				>
 					<div class="flex-1 min-w-0 min-h-0 flex flex-col">

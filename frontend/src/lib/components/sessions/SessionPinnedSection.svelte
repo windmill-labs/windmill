@@ -5,19 +5,20 @@
 	import { pinText, type PinnedMessage } from '$lib/components/copilot/chat/pinnedMessages'
 
 	let {
-		onJump
+		onJump,
+		limit
 	}: {
 		/** Scrolls the transcript to the pin's message. False when it is no longer there. */
 		onJump: (pin: PinnedMessage) => boolean
+		/** The pins shown before a "Show N more" reveals the rest. */
+		limit: number
 	} = $props()
 
 	const aiChatManager = getAiChatManager()
 	const pins = $derived(aiChatManager.pinnedMessages)
 
-	// The first few only, so the pins leave room for the edits, artifacts and jobs below them.
-	const SHOWN = 3
 	let showAll = $state(false)
-	const shownPins = $derived(showAll ? pins : pins.slice(0, SHOWN))
+	const shownPins = $derived(showAll ? pins : pins.slice(0, limit))
 
 	// A pin whose message left the transcript (compacted, or rewound past) cannot be jumped
 	// to, so its row opens to the full text instead.
@@ -87,7 +88,7 @@
 				</div>
 			</li>
 		{/each}
-		{#if pins.length > SHOWN}
+		{#if pins.length > limit}
 			<li class="flex">
 				<Button
 					variant="subtle"
@@ -95,7 +96,7 @@
 					onClick={() => (showAll = !showAll)}
 					btnClasses="h-auto px-0 py-1 text-2xs font-normal text-secondary bg-transparent hover:bg-transparent hover:text-primary"
 				>
-					{showAll ? 'Show less' : `Show ${pins.length - SHOWN} more`}
+					{showAll ? 'Show less' : `Show ${pins.length - limit} more`}
 				</Button>
 			</li>
 		{/if}

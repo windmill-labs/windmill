@@ -26,8 +26,11 @@
 	// JobStatusIcon), approval, cancel and open-in-run. In the global side-panel chat it is a
 	// slim bar that summarizes them and opens the list in a popover.
 	let {
-		inline = undefined
+		inline = undefined,
+		inlineLimit
 	}: {
+		/** Inline, the rows shown before a "Show N more" reveals the rest. */
+		inlineLimit?: number
 		/** A section of the session panel rather than a bar with a popover: the list is on
 		 * show while the panel is, and a job needing attention asks for the panel. */
 		inline?: { open: boolean; requestOpen: () => void }
@@ -355,7 +358,7 @@
 		triggerClass="flex h-[34px] w-full items-center rounded-md border bg-surface-tertiary px-3 hover:bg-surface-hover"
 		maxHeightClass="max-h-[50vh]"
 		inline={!!inline}
-		inlineLimit={5}
+		{inlineLimit}
 		actionsShown={(job) =>
 			job.status === 'suspended' ? 'always' : isTerminal(job.status) ? 'never' : 'hover'}
 	>

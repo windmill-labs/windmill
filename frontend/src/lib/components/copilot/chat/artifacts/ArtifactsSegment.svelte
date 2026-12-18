@@ -12,10 +12,13 @@
 
 	let {
 		readOnly,
-		inline = false
+		inline = false,
+		inlineLimit
 	}: {
 		/** A section of the session panel rather than a token with a popover. */
 		inline?: boolean
+		/** Inline, the rows shown before a "Show N more" reveals the rest. */
+		inlineLimit?: number
 		/** A transcript nobody can change: its own artifacts, opened by the caller, none deleted. */
 		readOnly?: { artifacts: PersistedArtifact[]; open: (artifact: PersistedArtifact) => void }
 	} = $props()
@@ -47,7 +50,7 @@
 		readOnly ? readOnly.open(a) : aiChatManager.openArtifact?.(a.id, a.name, listOpenTarget(a))}
 	actions={readOnly ? undefined : deleteAction}
 	{inline}
-	inlineLimit={5}
+	{inlineLimit}
 >
 	{#snippet row(a)}
 		{@const Icon = rowIcon(a)}

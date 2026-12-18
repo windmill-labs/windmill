@@ -32,14 +32,15 @@
 {#snippet content(line: SessionContextLine, menu = false)}
 	<line.icon size={12} class="shrink-0 text-tertiary" aria-hidden="true" />
 	<span class="min-w-0 truncate">{line.label}</span>
+	<!-- The menu's chevron sits inside the pill, so every line's pill ends at the same edge. -->
 	<span
-		class="ml-auto shrink-0 rounded-full bg-surface-secondary px-1.5 py-0.5 text-2xs tabular-nums text-secondary"
+		class="ml-auto flex shrink-0 items-center gap-0.5 rounded-full bg-surface-secondary px-1.5 py-0.5 text-2xs tabular-nums text-secondary"
 	>
 		{line.value}
+		{#if menu}
+			<ChevronDown size={10} class="-mr-0.5 shrink-0 text-tertiary" aria-hidden="true" />
+		{/if}
 	</span>
-	{#if menu}
-		<ChevronDown size={12} class="-mr-0.5 shrink-0 text-tertiary" aria-hidden="true" />
-	{/if}
 {/snippet}
 
 <SessionPanelGroup heading="Context">
