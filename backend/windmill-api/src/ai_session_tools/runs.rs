@@ -1577,7 +1577,7 @@ fn linked_agent_paths(module: &Value, paths: &mut Vec<String>) {
     }
 }
 
-fn inline_agent_draft(module: &mut Value, drafts: &HashMap<String, Value>) {
+pub(crate) fn inline_agent_draft(module: &mut Value, drafts: &HashMap<String, Value>) {
     let value = &mut module["value"];
     if value["type"] != "aiagent" {
         return;

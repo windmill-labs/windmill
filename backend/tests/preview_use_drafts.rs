@@ -1,5 +1,5 @@
 //! A flow preview with `use_drafts` runs the caller's own drafts of the workspace scripts its
-//! steps name, and never another user's.
+//! steps name and of the AI agents they link, and never another user's.
 
 use serde_json::{json, Value};
 use sqlx::{Pool, Postgres};
@@ -40,6 +40,21 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
     )
     .await;
 
+    // An agent draft whose tool names the drafted script: the script swap must reach it.
+    let agent = "u/test-user-2/agent";
+    sqlx::query(
+        "INSERT INTO draft (workspace_id, path, typ, email, value)
+         VALUES ('test-workspace', $1, 'resource', 'test2@windmill.dev', $2)",
+    )
+    .bind(agent)
+    .bind(json!({ "resource_type": "ai_agent", "args": {
+        "system_prompt": "draft prompt",
+        "tools": [{ "id": "t", "value": { "tool_type": "flowmodule", "type": "script",
+            "path": step, "input_transforms": {} } }],
+    } }))
+    .execute(&db)
+    .await?;
+
     let script_step = json!({ "type": "script", "path": step, "input_transforms": {} });
     let flow = json!({ "modules": [
         { "id": "a", "value": script_step },
@@ -47,6 +62,7 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
             "skip_failures": false, "modules": [{ "id": "b", "value": script_step }] } },
         // Its preprocessor runs only as a script step, so the deployed script stays.
         { "id": "p", "value": script_step, "apply_preprocessor": true },
+        { "id": "g", "value": { "type": "aiagent", "agent": agent, "input_transforms": {}, "tools": [] } },
     ]});
     let preview = |use_drafts: bool| {
         let (flow, db) = (&flow, &db);
@@ -86,8 +102,13 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
         assert!(s["content"].as_str().unwrap().contains("mine"), "{s}");
     }
     assert_eq!(raw_flow["modules"][2]["value"]["type"], "script");
+    let g = &raw_flow["modules"][3]["value"];
+    assert!(g.get("agent").is_none(), "{g}");
+    assert_eq!(g["input_transforms"]["system_prompt"]["value"], "draft prompt", "{g}");
+    assert_eq!(g["tools"][0]["value"]["type"], "rawscript", "{g}");
 
     let raw_flow = preview(false).await;
     assert_eq!(raw_flow["modules"][0]["value"]["type"], "script");
+    assert_eq!(raw_flow["modules"][3]["value"]["agent"], agent);
     Ok(())
 }
