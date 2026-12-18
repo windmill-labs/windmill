@@ -137,7 +137,7 @@ const isClaude = (model: string) => model.toLowerCase().startsWith("claude");
 
 const resourceConnection = (kind: string, model: string, resource: Record<string, any>): ClientConnection => {
   // Some hub resource types (anthropic, mistral, azure_openai) camel-case these, as agent steps accept.
-  const r = {
+  const r: Record<string, any> = {
     ...resource,
     api_key: resource.api_key || resource.apiKey,
     base_url: resource.base_url || resource.baseUrl,
