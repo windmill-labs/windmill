@@ -24,10 +24,11 @@ code is `windmill_common::roles`.
 | `fork_data` | bool | yes, at the fork routes' data table copy (`authorize_copies`); see [Forks](#forks) |
 | `visibility.*` | bool per page | no, UI only |
 
-Without `code`, no route returns a secret's plaintext to the member's own credential, nor sends it
-to an address they chose (an AI proxy or MCP resource they could write); their runs' job tokens
-still read it. A role that composes flows can still pass a secret to a script it picks, so this is
-not a guarantee that such a member never sees one.
+Without `code`, no variable, resource or export route returns a secret's plaintext to the member's
+own credential, and the AI proxy and MCP resource routes do not send one to an address they chose;
+their runs' job tokens still read it. It is not a guarantee that such a member never sees one: a
+role that composes flows can pass a secret to a script it picks, and the trigger routes (testing a
+connection, or a trigger the member saves) connect to the host its resource names.
 
 `compose` is the former operator builder right: the composition-only checks of
 `docs/operator-builder-rights.md` run for it and are skipped only at `full`. `full` flows or apps

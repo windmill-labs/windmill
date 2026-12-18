@@ -326,7 +326,7 @@ pub fn all_tools() -> Vec<EndpointTool> {
         "properties": {
                 "decrypt_secret": {
                         "type": "boolean",
-                        "description": "ask to decrypt secret if this variable is secret\n(if not secret no effect, default: true)\n"
+                        "description": "ask to decrypt secret if this variable is secret\n(if not secret no effect). Defaults to true when the caller's role may load\nsecret values, false otherwise; true is refused for a role that may not.\n"
                 },
                 "include_encrypted": {
                         "type": "boolean",
