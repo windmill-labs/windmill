@@ -4896,8 +4896,8 @@ pub async fn monitor_db(
         }
     };
 
-    // Tried every iteration until done: an instance group with a long name cannot be the
-    // identity of a runnable before it is.
+    // Called every iteration until done (it spaces its own retries): an instance group with a
+    // long name cannot be the identity of a runnable before it is.
     let widen_job_principal_columns_f = async {
         if server_mode
             && iteration.is_some()

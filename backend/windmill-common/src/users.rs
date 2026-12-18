@@ -100,6 +100,12 @@ pub fn job_principal_columns_widen_pending() -> bool {
     !JOB_PRINCIPAL_COLUMNS_WIDENED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Process uptime, in seconds, before which a failed widening is not tried again: each try
+/// queues every query of the table behind its lock request for up to the lock timeout.
+static JOB_PRINCIPAL_WIDEN_NOT_BEFORE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+const JOB_PRINCIPAL_WIDEN_RETRY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 /// Longest principal a job row can carry. Once widened, what bounds it is the address minted
 /// for a group (`group-{name}@windmill.dev` for `g/{name}`), stored in 255-character columns.
 pub fn permissioned_as_max_len() -> usize {
@@ -120,7 +126,10 @@ pub fn permissioned_as_max_len() -> usize {
 /// dropped and recreated around it, in the same transaction. A longer `varchar` is a catalog
 /// change only: the table is not rewritten.
 pub async fn widen_job_principal_columns(db: &crate::DB) -> crate::error::Result<()> {
-    if !job_principal_columns_widen_pending() {
+    if !job_principal_columns_widen_pending()
+        || crate::db::process_uptime().as_secs()
+            < JOB_PRINCIPAL_WIDEN_NOT_BEFORE.load(std::sync::atomic::Ordering::Relaxed)
+    {
         return Ok(());
     }
     let (tables, columns): (Vec<&str>, Vec<&str>) = JOB_PRINCIPAL_COLUMNS.iter().copied().unzip();
@@ -148,6 +157,12 @@ pub async fn widen_job_principal_columns(db: &crate::DB) -> crate::error::Result
             if widened.is_ok() || i > 0 {
                 crate::db::retire_connections_opened_before_now();
             }
+            if widened.is_err() {
+                JOB_PRINCIPAL_WIDEN_NOT_BEFORE.store(
+                    (crate::db::process_uptime() + JOB_PRINCIPAL_WIDEN_RETRY).as_secs(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             widened?;
         }
     }
@@ -167,9 +182,13 @@ async fn widen_column_read_by_views_and_policies(
         .await?;
     let mut drop = Vec::new();
     let mut recreate = Vec::new();
-    let views: Vec<(String, String)> = sqlx::query_as(
-        "SELECT DISTINCT r.ev_class::regclass::text, pg_get_viewdef(r.ev_class)
+    // (view, options, owner when it is not the role running this, definition)
+    let views: Vec<(String, Option<String>, Option<String>, String)> = sqlx::query_as(
+        "SELECT DISTINCT c.oid::regclass::text, array_to_string(c.reloptions, ', '),
+            CASE WHEN c.relowner <> current_user::regrole THEN quote_ident(c.relowner::regrole::text) END,
+            pg_get_viewdef(c.oid)
          FROM pg_depend d JOIN pg_rewrite r ON r.oid = d.objid AND d.classid = 'pg_rewrite'::regclass
+         JOIN pg_class c ON c.oid = r.ev_class
          JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
          WHERE d.refobjid = $1::regclass AND a.attname = $2",
     )
@@ -177,7 +196,7 @@ async fn widen_column_read_by_views_and_policies(
     .bind(column)
     .fetch_all(&mut *tx)
     .await?;
-    for (view, definition) in views {
+    for (view, options, owner, definition) in views {
         let grants: Vec<(String, String)> = sqlx::query_as(
             "SELECT CASE WHEN grantee = 'PUBLIC' THEN grantee ELSE quote_ident(grantee) END,
                 string_agg(privilege_type, ', ')
@@ -189,9 +208,15 @@ async fn widen_column_read_by_views_and_policies(
         .fetch_all(&mut *tx)
         .await?;
         drop.push(format!("DROP VIEW {view}"));
-        recreate.push(format!("CREATE VIEW {view} AS {definition}"));
+        // `security_invoker` and `security_barrier` decide whose row-level security a view
+        // applies, as its owner does: none may be lost.
+        let options = options.map(|o| format!(" WITH ({o})")).unwrap_or_default();
+        recreate.push(format!("CREATE VIEW {view}{options} AS {definition}"));
         for (grantee, privileges) in grants {
             recreate.push(format!("GRANT {privileges} ON {view} TO {grantee}"));
+        }
+        if let Some(owner) = owner {
+            recreate.push(format!("ALTER VIEW {view} OWNER TO {owner}"));
         }
     }
     let policies: Vec<(String, String)> = sqlx::query_as(
@@ -221,6 +246,13 @@ async fn widen_column_read_by_views_and_policies(
         sqlx::query(statement).execute(&mut *tx).await?;
     }
     tx.commit().await?;
+    // The ALTER dropped the column's planner statistics.
+    if let Err(e) = sqlx::query(&format!("ANALYZE {table} ({column})"))
+        .execute(db)
+        .await
+    {
+        tracing::warn!("could not analyze {table}.{column} after widening it: {e:#}");
+    }
     Ok(())
 }
 
