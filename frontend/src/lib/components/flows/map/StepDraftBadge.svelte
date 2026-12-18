@@ -25,7 +25,9 @@
 			sectionTitle: `Test runs use your draft of this ${label}`,
 			displayName: 'Open draft',
 			icon: ExternalLink,
-			href: kind === 'agent' ? `/agents/edit/${path}` : `/scripts/edit/${path}`,
+			href: `${kind === 'agent' ? '/agents/edit/' : '/scripts/edit/'}${path}${
+				linkedDrafts?.workspaceId ? `?workspace=${encodeURIComponent(linkedDrafts.workspaceId)}` : ''
+			}`,
 			hrefTarget: '_blank'
 		},
 		{

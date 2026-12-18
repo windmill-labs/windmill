@@ -1,6 +1,7 @@
 import { getContext, setContext } from 'svelte'
 import { DraftService, type FlowModule, type FlowValue } from '$lib/gen'
 import { discardDraft } from '$lib/utils_draft_deploy'
+import { UserDraft } from '$lib/userDraft.svelte'
 
 export type LinkedDraftKind = 'script' | 'agent'
 
@@ -19,6 +20,11 @@ export class LinkedDrafts {
 		private readonly workspace: () => string | undefined
 	) {}
 
+	/** The workspace the flow operates in, which may be a session's fork rather than the page's. */
+	get workspaceId(): string | undefined {
+		return this.workspace()
+	}
+
 	has(kind: LinkedDraftKind, path: string | undefined): boolean {
 		return !!path && this.#keys.has(`${kind}:${path}`)
 	}
@@ -27,7 +33,10 @@ export class LinkedDrafts {
 	async discard(kind: LinkedDraftKind, path: string): Promise<void> {
 		const workspace = this.workspace()
 		if (!workspace) return
-		const result = await discardDraft(kind === 'agent' ? 'resource' : 'script', path, workspace)
+		const itemKind = kind === 'agent' ? 'resource' : 'script'
+		const result = await discardDraft(itemKind, path, workspace)
+		// A mounted agent editor keeps its cell, which a test run prefers to the stored row.
+		if (result.success) UserDraft.forgetLocal(itemKind, path, { workspace })
 		await this.refresh()
 		if (!result.success) throw new Error(result.error)
 	}

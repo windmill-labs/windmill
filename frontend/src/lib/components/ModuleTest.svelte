@@ -12,7 +12,7 @@
 	} from '$lib/gen'
 	import { getScriptByPath } from '$lib/scripts'
 	import { getContext, untrack } from 'svelte'
-	import { draftableScriptPath, getLinkedDraftsContext } from './flows/linkedDrafts.svelte'
+	import { draftableScriptPath } from './flows/linkedDrafts.svelte'
 	import type { FlowEditorContext } from './flows/types'
 	import JobLoader, { type Callbacks } from './JobLoader.svelte'
 	import { getStepHistoryLoaderContext } from './stepHistoryLoader.svelte'
@@ -63,7 +63,6 @@
 		devTempScriptRefs,
 		opWorkspace
 	} = getContext<FlowEditorContext>('FlowEditorContext')
-	const linkedDrafts = getLinkedDraftsContext()
 
 	let previewBase = $derived($pathStore ?? '')
 	const operatingUser = useOperatingUser()
@@ -149,12 +148,24 @@
 				{ onBehalfOf }
 			)
 		} else if (val.type == 'script') {
-			// The step's badge says a flow test takes the user's draft of this script; its own test does too.
+			// As a flow test does (`use_drafts`), whether or not the badges have loaded yet. A codebase or
+			// multi-file draft runs the deployed version there too (`script_code`).
 			const draftPath = draftableScriptPath(mod)
+			const ownDraft = draftPath
+				? ((await DraftService.getOwnDraft({ workspace: opWs!, kind: 'script', path: draftPath }))
+						?.value as
+						| {
+								content?: string
+								language?: Script['language']
+								tag?: string
+								codebase?: string
+								modules?: Record<string, unknown>
+						  }
+						| undefined)
+				: undefined
 			const draft =
-				draftPath && linkedDrafts?.has('script', draftPath)
-					? ((await DraftService.getOwnDraft({ workspace: opWs!, kind: 'script', path: draftPath }))
-							?.value as { content?: string; language?: Script['language']; tag?: string } | undefined)
+				ownDraft && !ownDraft.codebase && Object.keys(ownDraft.modules ?? {}).length === 0
+					? ownDraft
 					: undefined
 			// Read for its run-as identity only when a draft stands in, and a draft may have nothing deployed.
 			const script = val.hash
