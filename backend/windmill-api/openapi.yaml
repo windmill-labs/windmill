@@ -3080,6 +3080,24 @@ paths:
                     type: number
                   cu_over_cap:
                     type: boolean
+                    description: Current CU is over the cap, within the grace or not.
+                  cu_ceiling:
+                    type: number
+                    description: CU above which the license is invalid at once, without grace.
+                  cu_blocked:
+                    type: boolean
+                    description: CU is over the cap outside the grace, so the license is invalid.
+                  cu_grace_until:
+                    type: string
+                    format: date-time
+                    nullable: true
+                    description: Over the cap within the grace, when the grace ends if usage stays over.
+                  cu_grace_used_secs:
+                    type: integer
+                    description: Seconds spent over the CU cap in the last 7 days.
+                  cu_grace_budget_secs:
+                    type: integer
+                    description: Seconds over the CU cap allowed in any 7 days.
 
   /settings/instance_hash:
     get:
