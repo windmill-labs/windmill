@@ -233,7 +233,7 @@
 				savedScript = structuredClone($state.snapshot(script))
 				fromDraft = false
 				callback?.()
-				dispatch('saved')
+				dispatch('saved', { path: script.path })
 			} catch (error) {
 				sendUserToast(`Impossible to save the script: ${error.body}`, true)
 			}
@@ -370,7 +370,7 @@
 		{/if}
 		{#snippet actions()}
 			{#if fromDraft}
-				<Badge small color="indigo" title="Test runs use this draft. Save deploys it.">
+				<Badge small color="indigo" title="Your own draft of this script. Save deploys it.">
 					Your draft
 				</Badge>
 			{/if}

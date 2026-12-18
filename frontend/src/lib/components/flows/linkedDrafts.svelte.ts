@@ -25,6 +25,9 @@ export class LinkedDrafts {
 		return this.workspace()
 	}
 
+	/** The last script the flow's script drawer deployed, for the steps naming it to reload. */
+	deployed = $state<{ path: string } | undefined>(undefined)
+
 	has(kind: LinkedDraftKind, path: string | undefined): boolean {
 		return !!path && this.#keys.has(`${kind}:${path}`)
 	}

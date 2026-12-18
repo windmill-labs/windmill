@@ -2,13 +2,12 @@
 	import type { FlowEditorContext } from '../types'
 	import { refreshStateStore } from '$lib/svelte5Utils.svelte'
 	import { createEventDispatcher, getContext } from 'svelte'
-	import { Bug, X } from 'lucide-svelte'
+	import { Bug, Pencil, X } from 'lucide-svelte'
 	import InsertModulePopover from '$lib/components/flows/map/InsertModulePopover.svelte'
 	import { insertNewFailureModule } from '$lib/components/flows/flowStateUtils.svelte'
 	import type { RawScript, ScriptLang } from '$lib/gen'
 	import { twMerge } from 'tailwind-merge'
 	import Button from '$lib/components/common/button/Button.svelte'
-	import StepDraftBadge from './StepDraftBadge.svelte'
 	import { draftableScriptPath, getLinkedDraftsContext } from '../linkedDrafts.svelte'
 
 	let {
@@ -63,7 +62,7 @@
 	{@const draftPath = draftableScriptPath(flowStore.val.value.failure_module)}
 	<!-- svelte-ignore a11y_click_events_have_key_events -->
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
-	<div class="relative flex items-center gap-1">
+	<div class="relative">
 		<Button
 			variant="default"
 			unifiedSize="sm"
@@ -84,6 +83,11 @@
 							? `${flowStore.val.value.failure_module?.value.language}`
 							: 'TBD')}
 				</div>
+				{#if draftPath && linkedDrafts?.has('script', draftPath)}
+					<span title="Test runs use your draft of {draftPath}" class="shrink-0">
+						<Pencil size={12} class="text-indigo-500 dark:text-indigo-400" />
+					</span>
+				{/if}
 
 				<button
 					title="Delete failure script"
@@ -104,9 +108,6 @@
 			>
 				<X size={10} />
 			</button>
-		{/if}
-		{#if draftPath && linkedDrafts?.has('script', draftPath)}
-			<StepDraftBadge kind="script" path={draftPath} />
 		{/if}
 	</div>
 {:else}

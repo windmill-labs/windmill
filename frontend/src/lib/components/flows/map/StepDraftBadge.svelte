@@ -1,7 +1,5 @@
 <script lang="ts">
 	import { Badge, Button } from '$lib/components/common'
-	import { userColorClass, userInitials } from '$lib/components/userInitials'
-	import { userStore } from '$lib/stores'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
 	import { Pencil, Trash2 } from 'lucide-svelte'
@@ -88,15 +86,9 @@
 			btnClasses="p-0 h-auto hover:bg-transparent"
 			title="Test runs use your draft of {path}"
 		>
-			<!-- The same pill as the home listing's draft badge, with the caller's own circle. -->
+			<!-- The home listing's draft pill, with its compact variant's pencil: the draft is always the caller's own. -->
 			<Badge small color="indigo" class={tab ? 'gap-0.5 rounded-b-none' : 'gap-0.5'}>
-				<span
-					class="inline-flex h-3 w-3 items-center justify-center rounded-full text-[8px] font-semibold text-white ring-1 ring-indigo-100 dark:ring-indigo-700/40 {userColorClass(
-						$userStore?.username
-					)}"
-				>
-					{userInitials($userStore?.username)}
-				</span>
+				<Pencil size={10} />
 				Draft
 			</Badge>
 		</Button>
