@@ -97,13 +97,94 @@ function skipRegex(src: string, start: number): number {
   return i;
 }
 
+const ID_START = /^[\p{ID_Start}$_]$/u;
+const ID_CONTINUE = /^[\p{ID_Continue}$\u200c\u200d]$/u;
+
+/** A unicode escape in an identifier, decoded, or undefined if it is not one. */
+function readUnicodeEscape(src: string, start: number): { ch: string; end: number } | undefined {
+  if (src[start + 2] === "{") {
+    const close = src.indexOf("}", start + 3);
+    if (close === -1) return undefined;
+    const hex = src.slice(start + 3, close);
+    if (!/^[0-9a-fA-F]+$/.test(hex)) return undefined;
+    const cp = parseInt(hex, 16);
+    if (cp > 0x10ffff) return undefined;
+    return { ch: String.fromCodePoint(cp), end: close + 1 };
+  }
+  const hex = src.slice(start + 2, start + 6);
+  if (!/^[0-9a-fA-F]{4}$/.test(hex)) return undefined;
+  return { ch: String.fromCharCode(parseInt(hex, 16)), end: start + 6 };
+}
+
+/** The identifier at start, with any unicode escapes decoded to the name it binds. */
+function readIdentifier(
+  src: string,
+  start: number
+): { name: string; raw: string; end: number } | undefined {
+  let i = start;
+  let name = "";
+  while (i < src.length) {
+    let ch: string;
+    let width: number;
+    if (src[i] === "\\" && src[i + 1] === "u") {
+      const esc = readUnicodeEscape(src, i);
+      if (!esc) break;
+      ch = esc.ch;
+      width = esc.end - i;
+    } else {
+      ch = String.fromCodePoint(src.codePointAt(i)!);
+      width = ch.length;
+    }
+    if (!(name ? ID_CONTINUE : ID_START).test(ch)) break;
+    name += ch;
+    i += width;
+  }
+  if (!name) return undefined;
+  return { name, raw: src.slice(start, i), end: i };
+}
+
+function skipSpaceAndBlockComments(src: string, start: number): number {
+  let i = start;
+  for (;;) {
+    while (i < src.length && /\s/.test(src[i])) i++;
+    if (src[i] === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      if (end === -1) return src.length;
+      i = end + 2;
+      continue;
+    }
+    return i;
+  }
+}
+
+/**
+ * The parameter name of a bare arrow (x => ...), which has no parameter parentheses
+ * to scan. Block comments may sit between async, the name and the arrow, and the
+ * name may be written with unicode escapes. An escaped async is a name, not the
+ * keyword, so only the plain spelling introduces an async arrow.
+ */
+function bareArrowParam(src: string): string | undefined {
+  const first = readIdentifier(src, skipSpaceAndBlockComments(src, 0));
+  if (!first) return undefined;
+  let i = skipSpaceAndBlockComments(src, first.end);
+  if (src.startsWith("=>", i)) return first.name;
+  if (first.raw !== "async") return undefined;
+  const second = readIdentifier(src, i);
+  if (!second) return undefined;
+  i = skipSpaceAndBlockComments(src, second.end);
+  return src.startsWith("=>", i) ? second.name : undefined;
+}
+
 /**
  * The names a v1 task job binds its arguments by, in order: the script parser names an
  * object pattern `anon<N>`, and an array pattern has no name (`""`).
  * @internal
  */
 export function getParamNames(func: Function): string[] {
-  const paramStr = parameterListSource(func.toString())?.trim();
+  const src = func.toString();
+  const bare = bareArrowParam(src);
+  if (bare !== undefined) return [bare];
+  const paramStr = parameterListSource(src)?.trim();
   if (!paramStr) return [];
   // Split on commas at depth 0 (skip nested parens, brackets, braces)
   const params: string[] = [];
@@ -129,6 +210,11 @@ export function getParamNames(func: Function): string[] {
     // Strip type annotation (e.g. "x: number" -> "x", "x?: string" -> "x")
     const colonIdx = p.indexOf(":");
     if (colonIdx !== -1) p = p.slice(0, colonIdx);
-    return p.replace(/\?$/, "").trim();
+    const name = p.replace(/\?$/, "").trim();
+    if (name.includes("\\")) {
+      const id = readIdentifier(name, 0);
+      if (id && id.end === name.length) return id.name;
+    }
+    return name;
   });
 }

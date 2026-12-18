@@ -734,7 +734,10 @@ export function setInputCat(
 		return 'list'
 	} else if (type == 'object' && format?.startsWith('resource')) {
 		return 'resource-object'
-	} else if (type == 'object' && (format == 'ai-provider' || format == 'ai-decision-provider')) {
+	} else if (
+		type == 'object' &&
+		(format == 'ai-provider' || format == 'ai-decision-provider' || format == 'ai-script-provider')
+	) {
 		return 'ai-provider'
 	} else if (type == 'object' && format == 'ai-decision-questions') {
 		return 'ai-decision-questions'

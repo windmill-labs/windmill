@@ -1526,6 +1526,7 @@
 				{actions}
 				{workspace}
 				decision={format === 'ai-decision-provider'}
+				script={format === 'ai-script-provider'}
 			/>
 		{:else if inputCat == 'ai-decision-questions'}
 			<AiDecisionQuestionsEditor
