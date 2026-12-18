@@ -34,6 +34,9 @@
 		allowedAiTransforms?: string[] | undefined
 		chatInputEnabled?: boolean
 		workspace?: string | undefined
+		/** Keep the inputs the schema does not list: it is a draft's, and the step's other inputs
+		 *  are the deployed script's, which a discard brings back. */
+		keepExtraKeys?: boolean
 	}
 
 	let {
@@ -53,7 +56,8 @@
 		isAgentTool = false,
 		allowedAiTransforms = isAgentTool ? undefined : [],
 		chatInputEnabled = false,
-		workspace
+		workspace,
+		keepExtraKeys = false
 	}: Props = $props()
 
 	let ws = $derived(workspace ?? $operatingWorkspace)
@@ -95,7 +99,7 @@
 		let lkeys = Object.keys(schema?.properties ?? {})
 		if (schema?.properties && JSON.stringify(lkeys) != JSON.stringify(keys)) {
 			keys = lkeys
-			untrack(() => removeExtraKey())
+			if (!untrack(() => keepExtraKeys)) untrack(() => removeExtraKey())
 		}
 	})
 </script>

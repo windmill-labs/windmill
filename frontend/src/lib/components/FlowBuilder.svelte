@@ -108,9 +108,13 @@
 	import { deployTriggers, handleSelectTriggerFromKind } from './triggers/utils'
 	import {
 		LinkedDrafts,
+		draftableScriptPath,
 		linkedDraftCandidates,
 		setLinkedDraftsContext
 	} from './flows/linkedDrafts.svelte'
+	import { loadSchemaFromModule } from './flows/flowInfers'
+	import { computeMissingInputWarnings } from './flows/missingInputWarnings'
+	import { deepEqual } from 'fast-equals'
 	import DraftChangesConfirmationModal from './common/confirmationModal/DraftChangesConfirmationModal.svelte'
 	import {
 		agentDraftCanWrite,
@@ -1120,6 +1124,54 @@
 		})
 	})
 
+	// A step whose test runs the user's draft takes the draft's inputs, so its missing-input
+	// warning matches what runs; re-read on each answer, for a draft edited elsewhere, and after
+	// the flow's state is loaded again, which takes every step's inputs from what is deployed.
+	const draftSchemaSteps = new Set<string>()
+	const flowInputsStore = writable<FlowInput>({})
+	$effect(() => {
+		linkedDrafts.version
+		flowStateStore.val
+		untrack(() => {
+			const ws = opWorkspace
+			const value = flowStore.val.value
+			const mods = [
+				...dfsApply(value.modules, (m) => m),
+				...(value.failure_module ? [value.failure_module] : [])
+			]
+			const loads: Promise<void>[] = []
+			for (const mod of mods) {
+				const draft = linkedDrafts.has('script', draftableScriptPath(mod))
+				if (!draft && !draftSchemaSteps.has(mod.id)) continue
+				if (draft) draftSchemaSteps.add(mod.id)
+				else draftSchemaSteps.delete(mod.id)
+				const load = loadSchemaFromModule(mod, ws, draft)
+					.then(({ schema, input_transforms }) => {
+						// New objects: the missing-input warnings track these by reference.
+						const state = flowStateStore.val[mod.id]
+						if (state) flowStateStore.val[mod.id] = { ...state, schema }
+						if (mod.value.type !== 'script') return
+						// On a draft, inputs are only added: one the draft drops keeps its value for a
+						// discard. Off it, the step takes the deployed script's inputs again.
+						const current = mod.value.input_transforms
+						if (!draft) {
+							if (!deepEqual(current, input_transforms)) mod.value.input_transforms = input_transforms
+						} else if (Object.keys(input_transforms).some((k) => !(k in current))) {
+							mod.value.input_transforms = { ...input_transforms, ...current }
+						}
+					})
+					.catch(() => {})
+				loads.push(load)
+			}
+			// The editor panel computes the warnings only while it is open.
+			if (loads.length) {
+				void Promise.all(loads).then(() =>
+					computeMissingInputWarnings(flowStore, flowStateStore.val, flowInputsStore)
+				)
+			}
+		})
+	})
+
 	setContext<FlowEditorContext>('FlowEditorContext', {
 		selectionManager,
 		previewArgs: previewArgsStore,
@@ -1134,7 +1186,7 @@
 		saveDraft,
 		initialPathStore,
 		fakeInitialPath,
-		flowInputsStore: writable<FlowInput>({}),
+		flowInputsStore,
 		customUi: untrack(() => customUi),
 		insertButtonOpen,
 		executionCount: writable(0),

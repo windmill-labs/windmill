@@ -13,6 +13,8 @@ const CONTEXT_KEY = 'LinkedDrafts'
  */
 export class LinkedDrafts {
 	#keys = $state(new Set<string>())
+	/** Bumped on each answer, for what reads a draft's content to read it again. */
+	version = $state(0)
 	#seq = 0
 
 	constructor(
@@ -55,7 +57,10 @@ export class LinkedDrafts {
 				workspace,
 				requestBody: { flow: { value: $state.snapshot(value) as FlowValue } }
 			})
-			if (seq === this.#seq) this.#keys = new Set(linked.map((d) => `${d.kind}:${d.path}`))
+			if (seq === this.#seq) {
+				this.#keys = new Set(linked.map((d) => `${d.kind}:${d.path}`))
+				this.version++
+			}
 		} catch {
 			// A badge is a hint: an outage leaves the last answer rather than failing the editor.
 		}
