@@ -733,9 +733,8 @@
 					{ extraModules, displayState: groupDisplayState }
 				)
 
-				// Inserting is a deliberate "now edit this": in modal mode the new step's
-				// editor is otherwise hidden behind the graph.
-				selectionManager.selectId(module.id, { openPanel: true })
+				// Opening the code editor would cover the flow while the AI session opens.
+				selectionManager.selectId(module.id, { openPanel: !detail.inlineScript?.instructions })
 
 				if (detail.inlineScript?.instructions) {
 					dispatch('generateStep', {

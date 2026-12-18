@@ -9,7 +9,8 @@
 	import type { OpenInSessionSource } from '$lib/components/sessions/OpenInSessionButton.svelte'
 	import WindmillIcon from '../icons/WindmillIcon.svelte'
 	import { Skeleton } from '../common'
-	import { getContext, onDestroy, onMount, setContext, untrack } from 'svelte'
+	import { getContext, onDestroy, onMount, setContext, tick, untrack } from 'svelte'
+	import { sendUserToast } from '$lib/toast'
 	import type { FlowEditorContext, FlowPanelDetachContext } from './types'
 	import { getOverlayHost } from '$lib/components/common/overlayHost.svelte'
 	import Portal from '$lib/components/Portal.svelte'
@@ -293,10 +294,12 @@
 		aiChatManager.flowOptions = options
 	})
 
-	// The step exists but is empty, so name it: a GLOBAL-mode request carries no implicit
-	// "current step".
+	// A new session can send its first message before the preview registers the active draft.
 	function stepInstructionsPrompt(moduleId: string, instructions: string): string {
-		return `Write the code for step \`${moduleId}\` of the flow open in the editor:\n\n${instructions}`
+		const target = sessionOpen?.target
+		const flow =
+			target?.kind === 'flow' ? `flow draft \`${target.path}\`` : 'the flow open in the editor'
+		return `Write the code for step \`${moduleId}\` of ${flow}.\n\n${instructions}`
 	}
 
 	onMount(() => {
@@ -394,25 +397,25 @@
 						{newFlow}
 						{showJobStatus}
 						on:reload
-						on:generateStep={({ detail }) => {
-							// The step is already inserted; the prompt describes what it should
-							// contain. Hand it to a session opened on that step. Sent on arrival: the
-							// user already said what they wanted in the description field.
-							if (!sessionScopedManager && sessionOpen) {
-								void openSourceInSession(sessionOpen, {
-									previewParams: { selected: detail.moduleId },
-									seedPrompt: stepInstructionsPrompt(detail.moduleId, detail.instructions),
-									autoSend: true
-								})
+						on:generateStep={async ({ detail }) => {
+							const seedPrompt = stepInstructionsPrompt(detail.moduleId, detail.instructions)
+							// The draft autosave and the session's flow context both pick up the
+							// inserted step through effects. Let them run before flushing or sending.
+							await tick()
+							if (sessionScopedManager) {
+								sessionScopedManager.sendOrQueue(seedPrompt)
 								return
 							}
-							// Already in a session: its chat is on screen, so ask it directly.
-							// Not `generateStep` — that forces the request into SCRIPT mode, and
-							// changeMode is persistent, so it would strand the session outside
-							// GLOBAL. Global mode writes step code through set_flow_module_code.
-							sessionScopedManager?.sendOrQueue(
-								stepInstructionsPrompt(detail.moduleId, detail.instructions)
-							)
+							if (!sessionOpen) return
+							try {
+								await openSourceInSession(sessionOpen, {
+									previewParams: { selected: detail.moduleId },
+									seedPrompt,
+									autoSend: true
+								})
+							} catch (e) {
+								sendUserToast(e instanceof Error ? e.message : String(e), true)
+							}
 						}}
 						{onTestUpTo}
 						{onEditInput}

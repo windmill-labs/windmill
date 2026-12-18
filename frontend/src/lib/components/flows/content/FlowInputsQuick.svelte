@@ -5,7 +5,6 @@
 	import type { StepSource, HubView } from '../pickers/model'
 	import { quickAccess, quickPicks } from '../pickers/quickAccess'
 	import { useOperatingUser } from '$lib/components/operatingWorkspace.svelte'
-	import { sendUserToast } from '$lib/toast'
 	import { defaultScriptLanguages, processInlineLangs } from '$lib/scripts'
 	import { defaultScripts, enterpriseLicense } from '$lib/stores'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
@@ -25,6 +24,8 @@
 	import { appIconComponent } from '$lib/components/icons/appIcon.svelte'
 	import { integrationDisplayName } from '$lib/components/resourceTypeDisplay'
 	import { getAiChatManager } from '$lib/components/copilot/chat/aiChatManagerContext'
+	import { useSessionPermissions } from '$lib/components/sessions/sessionPermissions.svelte'
+	import { Skeleton } from '$lib/components/common'
 	import {
 		canHavePreprocessor,
 		canHaveTrigger,
@@ -133,18 +134,12 @@
 		}
 	}
 
-	function onGenerate(language: ScriptLang) {
-		if (!aiInfo?.enabled) {
-			sendUserToast(
-				'Windmill AI is not enabled, you can activate it in the workspace settings',
-				true
-			)
-			return
-		}
+	function onGenerate(language: ScriptLang, instructions = funcDesc) {
+		if (!canGenerate || !instructions.trim()) return
 		if (selectedKind === 'script') recent.rememberLanguage(language)
 		dispatch('new', {
 			kind: selectedKind,
-			inlineScript: { language, kind: selectedKind, subkind: 'flow', instructions: funcDesc }
+			inlineScript: { language, kind: selectedKind, subkind: 'flow', instructions }
 		})
 	}
 
@@ -158,16 +153,20 @@
 	)
 
 	const inlineScripts = $derived(
-		inline
-			? langs.filter(
+		composeOnlyFlows
+			? []
+			: langs.filter(
 					([, lang]) =>
 						(!customUi?.languages || customUi.languages.includes(lang)) &&
 						displayLang(lang, selectedKind)
 				)
-			: []
 	)
 	const availableScripts = $derived(
-		query ? inlineScripts.filter(([label]) => label.toLowerCase().includes(query)) : inlineScripts
+		!inline
+			? []
+			: query
+				? inlineScripts.filter(([label]) => label.toLowerCase().includes(query))
+				: inlineScripts
 	)
 	const languages = $derived(
 		inlineScripts
@@ -194,12 +193,28 @@
 		return quickPicks(languages, apps, recent.recent)
 	})
 
+	const aiEnabled = $derived(
+		!disableAi &&
+			customUi?.editorBar?.aiGen !== false &&
+			!!aiInfo?.enabled &&
+			!aiInfo.workspaceDisabled &&
+			!actingUser?.non_member &&
+			$roleCaps.flows === 'full' &&
+			$roleCaps.code &&
+			$roleCaps.run
+	)
+	const permissions = useSessionPermissions(() =>
+		aiEnabled && (hub || query) ? workspace : undefined
+	)
+	const canGenerate = $derived(
+		aiEnabled && permissions.canOpenEditor('flow') && !permissions.moveStarted
+	)
+	const aiLanguages = $derived(languages.filter((lang) => lang === 'bun' || lang === 'python3'))
 	const showAiRows = $derived(
 		inline &&
-			!disableAi &&
-			!!aiInfo &&
-			!aiInfo.workspaceDisabled &&
+			canGenerate &&
 			!!query &&
+			aiLanguages.length > 0 &&
 			(selectedKind === 'script' || selectedKind === 'trigger')
 	)
 	const aiSandboxHeading = 'AI Sandbox'
@@ -254,7 +269,7 @@
 	{@const total = catalog.defaultNames.length}
 	{#if total}
 		<span class="sr-only">{total} integrations available</span>
-		<span aria-hidden="true" class="flex shrink-0 items-center gap-1.5 text-secondary">
+		<span aria-hidden="true" class="wm-page-in flex shrink-0 items-center gap-1.5 text-secondary">
 			{#each integrationLogos as { name, Logo } (name)}
 				<Logo width={16} height={16} />
 			{/each}
@@ -262,6 +277,8 @@
 				<span>{integrationLogos.length ? '+' : ''}{total - integrationLogos.length}</span>
 			{/if}
 		</span>
+	{:else if catalog.status === 'loading'}
+		<span class="w-32" aria-hidden="true"><Skeleton mounted layout={[[1]]} /></span>
 	{/if}
 {/snippet}
 
@@ -364,6 +381,8 @@
 	{/if}
 	{#if hub && selectedKind !== 'preprocessor'}
 		<PickHubScriptQuick
+			aiLanguages={canGenerate && !mixed ? aiLanguages : []}
+			{onGenerate}
 			{integrationKinds}
 			{integrationIcons}
 			{catalog}
@@ -381,12 +400,13 @@
 	{/if}
 
 	{#if showAiRows && !loading}
-		{#each ['TypeScript', 'Python'] as label, i (label)}
+		{#each aiLanguages as lang (lang)}
+			{@const label = lang === 'bun' ? 'TypeScript' : 'Python'}
 			<GenAiQuick
 				{funcDesc}
 				lang={label}
 				selected={selected === label}
-				on:click={() => onGenerate(i === 0 ? 'bun' : 'python3')}
+				on:click={() => onGenerate(lang)}
 			/>
 		{/each}
 	{/if}

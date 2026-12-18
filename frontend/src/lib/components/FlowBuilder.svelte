@@ -1139,7 +1139,11 @@
 		savedOnBehalfOfEmail,
 		savedOnBehalfOfPermissionedAs,
 		opWorkspace: () => opWorkspace,
-		deployedPath: () => deployedRowPath
+		deployedPath: () => deployedRowPath,
+		canWriteFlow: () =>
+			deployedRowPath
+				? editRights.canDraftItem('flow', deployedRowPath, savedFlow?.extra_perms)
+				: editRights.roleCanDraft('flow')
 	})
 
 	// Set up NoteEditor context for note editing capabilities

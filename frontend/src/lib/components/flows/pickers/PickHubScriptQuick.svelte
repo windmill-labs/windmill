@@ -45,7 +45,7 @@
 
 <script lang="ts">
 	import { createEventDispatcher, getContext, untrack, type Snippet } from 'svelte'
-	import { Alert, Button, Skeleton } from '$lib/components/common'
+	import { Alert, Button } from '$lib/components/common'
 	import { createCache } from '$lib/utils'
 	import { appIconComponent } from '$lib/components/icons/appIcon.svelte'
 	import { integrationDisplayName } from '$lib/components/resourceTypeDisplay'
@@ -54,6 +54,8 @@
 	import type { HubView } from './model'
 	import type { useHubIntegrations } from './hubIntegrations.svelte'
 	import StepPickerRow from './StepPickerRow.svelte'
+	import StepPickerSkeleton from './StepPickerSkeleton.svelte'
+	import HubScriptSuggestion from './HubScriptSuggestion.svelte'
 	import { Circle, ExternalLink, Puzzle } from 'lucide-svelte'
 	import { usePromise } from '$lib/svelte5Utils.svelte'
 	import { hubBaseUrlStore, superadmin, userStore } from '$lib/stores'
@@ -70,6 +72,8 @@
 
 	interface Props {
 		kind: HubScriptKind
+		aiLanguages: ('bun' | 'python3')[]
+		onGenerate: (language: 'bun' | 'python3', instructions: string) => void
 		integrationKinds: HubScriptKind[]
 		integrationIcons: Snippet
 		catalog: ReturnType<typeof useHubIntegrations>
@@ -85,6 +89,8 @@
 
 	let {
 		kind,
+		aiLanguages,
+		onGenerate,
 		integrationKinds,
 		integrationIcons,
 		catalog,
@@ -264,15 +270,13 @@
 			onSelect={() => openHub({ app: name })}
 		/>
 	{:else}
-		{#if catalog.status === 'loading'}
-			{#each Array(6) as _, i (i)}
-				<div class="h-9 shrink-0 rounded-md bg-surface-hover animate-pulse"></div>
-			{/each}
+		{#if browsing && pending}
+			<StepPickerSkeleton label="Loading integrations" />
 		{:else if browsing && catalog.status === 'ok'}
 			<div class="text-xs text-secondary p-2">No matching integrations.</div>
 		{/if}
 	{/each}
-	{#if browsing && customUi?.suggestIntegration !== false}
+	{#if browsing && !pending && customUi?.suggestIntegration !== false}
 		<Button
 			variant="subtle"
 			unifiedSize="md"
@@ -321,26 +325,21 @@
 			</div>
 		{/if}
 	{:else if !items.length && pending}
-		{#each Array(6) as _, i (i)}
-			<Skeleton layout={[0.1, [1.5]]} />
-		{/each}
+		<StepPickerSkeleton label="Loading {resultKind}" compact={!!app} />
 	{:else if !items.length && !failed}
 		<div class="text-xs text-secondary text-center py-2 px-3" role="status">
 			No {resultKind} found{catalog.picks.allowed ? ' in your allowed integrations' : ''}.
 		</div>
 	{/if}
-	{#if items.length && !hasMore && customUi?.suggestScript !== false}
-		<Button
-			variant="subtle"
-			unifiedSize="md"
-			btnClasses="h-9 px-3 justify-start font-normal"
-			href={`${$hubBaseUrlStore}?suggest_script=true`}
-			target="_blank"
-			endIcon={{ icon: ExternalLink }}
-			wrapperClasses="self-start"
-		>
-			Suggest script
-		</Button>
+	{#if !hasMore && !pending && !failed && (!mixed || items.length)}
+		<HubScriptSuggestion
+			suggest={customUi?.suggestScript !== false}
+			integration={appFilter && integrationDisplayName(appFilter)}
+			query={searchText}
+			{kind}
+			{aiLanguages}
+			{onGenerate}
+		/>
 	{/if}
 {/if}
 {#if catalog.picks.hub && failed}

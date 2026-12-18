@@ -49,12 +49,13 @@
 	import { scopeChain, type DrillNode } from '$lib/components/drillPicker'
 	import { buildWorkspaceTree, relativizeWorkspacePath } from '$lib/components/workspaceTree'
 	import SearchItems from '$lib/components/SearchItems.svelte'
-	import { Button, EmptyState, Skeleton } from '$lib/components/common'
+	import { Button, EmptyState } from '$lib/components/common'
 	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
 	import BarsStaggered from '$lib/components/icons/BarsStaggered.svelte'
 	import { usePromise } from '$lib/svelte5Utils.svelte'
 	import { useOperatingUser } from '$lib/components/operatingWorkspace.svelte'
 	import StepPickerRow from './StepPickerRow.svelte'
+	import StepPickerSkeleton from './StepPickerSkeleton.svelte'
 
 	const emptyStates = {
 		all: { icon: Building, title: 'No deployed steps' },
@@ -274,8 +275,8 @@
 		<div class="text-xs text-secondary text-center py-2 px-3" role="status">No matching steps.</div>
 	{/if}
 {:else if items.status !== 'ok' || (!tree.length && agents?.loading)}
-	<div class="flex-1 min-h-0 overflow-hidden">
-		<Skeleton layout={[0.5, [1.5]]} />
+	<div class="flex-1 min-h-0 overflow-hidden px-0.5 py-1">
+		<StepPickerSkeleton label="Loading workspace items" />
 	</div>
 {:else if !tree.length}
 	<div class="grid min-h-0 flex-1 overflow-y-auto px-0.5 py-1" role="status">

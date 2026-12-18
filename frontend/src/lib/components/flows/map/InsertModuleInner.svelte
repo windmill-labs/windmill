@@ -22,6 +22,7 @@
 	import type { FlowBuilderWhitelabelCustomUi } from '$lib/components/custom_ui'
 	import WorkspaceScriptPickerQuick from '../pickers/WorkspaceScriptPickerQuick.svelte'
 	import StepPickerRow from '../pickers/StepPickerRow.svelte'
+	import StepPickerSkeleton from '../pickers/StepPickerSkeleton.svelte'
 	import StepPreview from '../pickers/StepPreview.svelte'
 	import TopLevelNode from '../pickers/TopLevelNode.svelte'
 	import RefreshButton from '$lib/components/common/button/RefreshButton.svelte'
@@ -32,7 +33,7 @@
 	import { usePromise } from '$lib/svelte5Utils.svelte'
 	import type { FlowEditorContext } from '../types'
 	import { logReusableAgentUsage } from '../agentTelemetry'
-	import { BotIcon, ChevronLeft, Loader2, Plus, Search, Settings, X } from 'lucide-svelte'
+	import { BotIcon, ChevronLeft, Plus, Search, Settings, X } from 'lucide-svelte'
 	import {
 		useOperatingUser,
 		useOperatingWorkspace
@@ -826,9 +827,7 @@
 					onSelect={newBlankAgent}
 				/>
 				{#if agentList.status === 'loading'}
-					<div class="flex items-center gap-2 p-2 text-xs text-tertiary">
-						<Loader2 size={13} class="animate-spin" /> Loading saved agents
-					</div>
+					<StepPickerSkeleton label="Loading saved agents" />
 				{:else if agentList.status === 'error'}
 					<div class="p-2 text-xs text-tertiary" role="status">
 						Couldn’t load saved agents. Refresh to try again.
@@ -875,7 +874,7 @@
 					<FlowInputsQuick
 						{selectedKind}
 						{source}
-						{disableAi}
+						disableAi={disableAi || toolMode || !flowEditorContext?.canWriteFlow?.()}
 						navigation={entries.length ? navigation : undefined}
 						onHighlight={(row) => {
 							inspect(row)
