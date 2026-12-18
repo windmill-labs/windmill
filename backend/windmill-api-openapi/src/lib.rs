@@ -443,7 +443,10 @@ fn generate_paths(
                 method_map.insert("responses", generate_response(request_type));
 
                 // On the operation, since a path's methods may not all be open.
-                if matches!(path.kind, Kind::HttpRoute(HttpRouteConfig { open: true, .. })) {
+                if matches!(
+                    path.kind,
+                    Kind::HttpRoute(HttpRouteConfig { open: true, .. })
+                ) {
                     if let Some(url) = url.and_then(on_public_app_domain) {
                         let servers = get_servers_component(url.as_str(), &path.kind);
                         method_map.insert("servers", to_value(vec![servers])?);
@@ -889,7 +892,10 @@ async fn http_routes_to_future_paths(
 
         let future_path = FuturePath::new(
             route_path,
-            Kind::HttpRoute(HttpRouteConfig::new(method, http_route.authentication_method.is_open())),
+            Kind::HttpRoute(HttpRouteConfig::new(
+                method,
+                http_route.authentication_method.is_open(),
+            )),
             Some(http_route.request_type),
             http_route.summary,
             http_route.description,

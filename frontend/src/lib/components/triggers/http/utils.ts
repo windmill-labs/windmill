@@ -3,7 +3,13 @@ import { isCloudHosted } from '$lib/cloud'
 import { random_adj } from '$lib/components/random_positive_adjetive'
 import { appLinkOrigin } from '$lib/components/itemSettings/appAccess'
 import { instanceUi } from '$lib/instanceUi'
-import type { AuthenticationMethod, HttpMethod, LargeFileStorage, NewHttpTrigger, S3PermissionRule } from '$lib/gen'
+import type {
+	AuthenticationMethod,
+	HttpMethod,
+	LargeFileStorage,
+	NewHttpTrigger,
+	S3PermissionRule
+} from '$lib/gen'
 import { HttpTriggerService } from '$lib/gen/services.gen'
 import { sendUserToast } from '$lib/toast'
 import { generateRandomString, OpenApi as WindmillOpenApi } from '$lib/utils'

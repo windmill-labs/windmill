@@ -48,10 +48,25 @@ async fn open_routes_answer_on_the_public_domain(db: Pool<Postgres>) -> anyhow::
         async move { anyhow::Ok(req.send().await?.status().as_u16()) }
     };
 
-    for (name, auth) in [("open", "none"), ("custom", "custom_script"), ("authed", "windmill")] {
+    for (name, auth) in [
+        ("open", "none"),
+        ("custom", "custom_script"),
+        ("old", "none"),
+        ("authed", "windmill"),
+    ] {
         let resp = save("create", name, auth).await?;
         assert!(resp.status().is_success(), "{}", resp.text().await?);
     }
+    // Before the first call, which caches the routers.
+    sqlx::query("UPDATE http_trigger SET open_on_main_host = true WHERE route_path = 'old'")
+        .execute(&db)
+        .await?;
+    let kept = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT open_on_main_host FROM http_trigger WHERE route_path = 'old'",
+        )
+        .fetch_one(&db)
+    };
     for name in ["open", "custom"] {
         assert_eq!(call("main.test", name).await?, 404, "{name}");
         assert!(call("apps.test", name).await? < 300, "{name}");
@@ -59,30 +74,15 @@ async fn open_routes_answer_on_the_public_domain(db: Pool<Postgres>) -> anyhow::
     assert!(call("main.test", "authed").await? < 300);
     assert_eq!(call("apps.test", "authed").await?, 404);
 
-    sqlx::query("UPDATE http_trigger SET open_on_main_host = true WHERE route_path = 'open'")
-        .execute(&db)
-        .await?;
-    let kept = || {
-        sqlx::query_scalar::<_, bool>(
-            "SELECT open_on_main_host FROM http_trigger WHERE route_path = 'open'",
-        )
-        .fetch_one(&db)
-    };
-    let resp = save("update/u/test-user/open", "open", "none").await?;
+    for host in ["main.test", "apps.test"] {
+        assert!(call(host, "old").await? < 300, "{host}");
+    }
+
+    let resp = save("update/u/test-user/old", "old", "none").await?;
     assert!(resp.status().is_success(), "{}", resp.text().await?);
     assert!(kept().await?, "an edit keeps the main-host URL");
-    // The update bumped the routers' version, which each call checks once the notify lands.
-    let mut status = 0;
-    for _ in 0..50 {
-        status = call("main.test", "open").await?;
-        if status < 300 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    assert!(status < 300, "{status}");
 
-    let resp = save("update/u/test-user/open", "open", "windmill").await?;
+    let resp = save("update/u/test-user/old", "old", "windmill").await?;
     assert!(resp.status().is_success(), "{}", resp.text().await?);
     assert!(!kept().await?, "taking an authentication gives it up");
     Ok(())

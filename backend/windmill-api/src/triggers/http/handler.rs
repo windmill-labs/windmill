@@ -727,14 +727,14 @@ fn check_route_host(trigger: &TriggerRoute) -> Result<bool> {
     Err(Error::NotFound(ROUTE_ON_OTHER_HOST.to_string()))
 }
 
-fn check_main_host_response(trigger: &TriggerRoute, response: Response) -> Response {
+fn check_main_host_response(workspace_id: &str, route: &str, response: Response) -> Response {
     if !crate::jobs::serves_more_than_data(&response) {
         return response;
     }
     let refused = *HTTP_ROUTE_REFUSE_PAGES_ON_MAIN_HOST;
     tracing::warn!(
-        workspace_id = %trigger.workspace_id,
-        route = %trigger.path,
+        workspace_id,
+        route,
         refused,
         "open HTTP route serves a page, redirect or download on the main host"
     );
@@ -1060,7 +1060,7 @@ async fn route_job(
             Ok((status, headers, body_stream)) => {
                 let response = (status, headers, body_stream).into_response();
                 return Ok(if open_on_main_host {
-                    check_main_host_response(&trigger, response)
+                    check_main_host_response(&trigger.workspace_id, &trigger.path, response)
                 } else {
                     response
                 });
@@ -1230,7 +1230,7 @@ async fn route_job(
         .await
         .map(|response| {
             if open_on_main_host {
-                check_main_host_response(&trigger, response)
+                check_main_host_response(&trigger.workspace_id, &trigger.path, response)
             } else {
                 response
             }
