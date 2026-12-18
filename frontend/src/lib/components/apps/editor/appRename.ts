@@ -187,8 +187,9 @@ function rewriteReferences(app: App, renames: [string, string][], apply: boolean
 		where: string
 	): void {
 		const before: string = node[key]
-		// Most texts name none of the IDs: skip parsing them.
-		if (!renames.some(([from]) => before.includes(from))) return
+		// Most texts name none of the IDs: skip parsing them. A `\u` escape can spell an ID
+		// (`\u0061.x` reads `a`), so those texts are always parsed.
+		if (!before.includes('\\u') && !renames.some(([from]) => before.includes(from))) return
 		const after = renamers[kind](before, map)
 		if (after === before) return
 		for (const [b, a] of changedLines(before, after)) {
