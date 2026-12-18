@@ -55,6 +55,7 @@
 	import StepPickerRow from './StepPickerRow.svelte'
 	import StepPickerSkeleton from './StepPickerSkeleton.svelte'
 	import HubScriptSuggestion from './HubScriptSuggestion.svelte'
+	import HubApproval from './HubApproval.svelte'
 	import { Circle, ExternalLink } from 'lucide-svelte'
 	import { usePromise } from '$lib/svelte5Utils.svelte'
 	import { hubBaseUrlStore, superadmin, userStore } from '$lib/stores'
@@ -116,6 +117,7 @@
 		query ? apps.filter(({ slug, label }) => slug.includes(query) || label.includes(query)) : apps
 	)
 	const visibleApps = $derived(mixed ? matches.slice(0, 6) : matches)
+	const showCatalogStatus = $derived(mixed || (!app && kind !== 'script'))
 	// An integration name on its own should return the same steps as its button.
 	const exactApp = $derived(
 		!browsing && !app && query
@@ -250,14 +252,14 @@
 	</ul>
 {/snippet}
 
-{#if approvalHome}
-	<h3 class="h-6 shrink-0 px-3 flex items-center text-xs font-normal text-hint">Integrations</h3>
-{/if}
 {#if browsing || (!app && query && matches.length)}
-	{#if !browsing}
-		<div class="h-6 shrink-0 px-3 flex items-center text-xs font-medium text-secondary">
-			Matching integrations
-		</div>
+	{#if approvalHome || !browsing || (showCatalogStatus && visibleApps.length)}
+		<h3 class="h-6 shrink-0 px-3 flex items-center justify-between text-xs font-normal text-hint">
+			{browsing ? 'Integrations' : 'Matching integrations'}
+			{#if showCatalogStatus && visibleApps.length}
+				<HubApproval />
+			{/if}
+		</h3>
 	{/if}
 	{#each visibleApps as { name, title } (name)}
 		<StepPickerRow
@@ -291,13 +293,16 @@
 	{/if}
 {/if}
 {#if !browsing}
-	{#each groups as group (group.kind)}
+	{#each groups as group, i (group.kind)}
 		{@const grouped = groups.length > 1 || group.kind !== kind}
 		{#if grouped || (!app && query)}
 			<div
-				class="h-6 shrink-0 px-3 flex items-center text-xs font-normal text-hint [@media(max-height:544px)]:h-4"
+				class="h-6 shrink-0 px-3 flex items-center justify-between text-xs font-normal text-hint [@media(max-height:544px)]:h-4"
 			>
 				{grouped ? headings[group.kind] : `Integration ${resultKind}`}
+				{#if showCatalogStatus && !visibleApps.length && i === 0}
+					<HubApproval />
+				{/if}
 			</div>
 		{/if}
 		{@render rows(group)}

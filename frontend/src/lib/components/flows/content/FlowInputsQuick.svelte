@@ -15,6 +15,7 @@
 	import GenAiQuick from './GenAiQuick.svelte'
 	import FlowScriptPickerQuick from '../pickers/FlowScriptPickerQuick.svelte'
 	import StepPickerRow from '../pickers/StepPickerRow.svelte'
+	import HubApproval from '../pickers/HubApproval.svelte'
 	import QuickAccessRow from '../pickers/QuickAccessRow.svelte'
 	import WorkspaceScriptPickerQuick, {
 		type WorkspaceAgents
@@ -272,8 +273,12 @@
 {#snippet integrationIcons()}
 	{@const total = catalog.defaultNames.length}
 	{#if total}
+		<HubApproval compact />
 		<span class="sr-only">{total} integrations available</span>
-		<span aria-hidden="true" class="wm-page-in flex shrink-0 items-center gap-1.5 text-secondary">
+		<span
+			aria-hidden="true"
+			class="wm-page-in ml-auto flex shrink-0 items-center gap-1.5 text-secondary"
+		>
 			{#each integrationLogos as { name, Logo } (name)}
 				<Logo width={16} height={16} />
 			{/each}
@@ -282,7 +287,7 @@
 			{/if}
 		</span>
 	{:else if catalog.status === 'loading'}
-		<span class="w-32" aria-hidden="true"><Skeleton mounted layout={[[1]]} /></span>
+		<span class="ml-auto w-32" aria-hidden="true"><Skeleton mounted layout={[[1]]} /></span>
 	{/if}
 {/snippet}
 

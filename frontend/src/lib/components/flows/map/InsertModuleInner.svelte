@@ -24,6 +24,7 @@
 	import type { FlowBuilderWhitelabelCustomUi } from '$lib/components/custom_ui'
 	import WorkspaceScriptPickerQuick from '../pickers/WorkspaceScriptPickerQuick.svelte'
 	import StepPickerRow from '../pickers/StepPickerRow.svelte'
+	import HubApproval from '../pickers/HubApproval.svelte'
 	import StepPickerSkeleton from '../pickers/StepPickerSkeleton.svelte'
 	import StepPreview from '../pickers/StepPreview.svelte'
 	import TopLevelNode from '../pickers/TopLevelNode.svelte'
@@ -49,6 +50,7 @@
 	const roleCaps = useRoleCapabilities()
 	const composeOnlyFlows = $derived($roleCaps.flows === 'compose')
 	const hubPicks = useHubPicks()
+	const approvalId = $props.id()
 
 	const dispatch = createEventDispatcher()
 	interface Props {
@@ -734,6 +736,7 @@
 	{#if previous.length || folder || showSourceTabs}
 		<div class="flex h-6 shrink-0 items-center justify-between gap-1">
 			{#if previous.length || folder}
+				{@const hubPage = source === 'hub' && !showSourceTabs}
 				<Button
 					data-step-back
 					variant="subtle"
@@ -749,10 +752,14 @@
 					}}
 					title={breadcrumb}
 					aria-label={`Back from ${folder?.label ?? title}`}
+					aria-describedby={hubPage ? approvalId : undefined}
 				>
 					<span class="truncate text-left" dir={folder ? 'rtl' : 'ltr'}>
 						<span dir="ltr">{breadcrumb}</span>
 					</span>
+					{#if hubPage}
+						<span class="ml-auto flex" id={approvalId}><HubApproval /></span>
+					{/if}
 				</Button>
 			{:else}
 				<span class="truncate px-1 text-xs font-medium">{title}</span>

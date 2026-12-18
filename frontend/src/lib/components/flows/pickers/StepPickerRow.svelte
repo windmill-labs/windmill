@@ -67,11 +67,13 @@
 	{#if leading}
 		<span class="size-4 shrink-0 center-center">{@render leading()}</span>
 	{/if}
-	<span class="min-w-0 text-left truncate" class:grow={!card} class:text-disabled={muted}
-		>{label}</span
+	<span
+		class="min-w-0 text-left truncate"
+		class:grow={!card && typeof hint !== 'function'}
+		class:text-disabled={muted}>{label}</span
 	>
 	{#if typeof hint === 'function'}
-		{@render hint()}
+		<span class="flex grow items-center">{@render hint()}</span>
 	{:else if hint}
 		<span class="truncate max-w-[55%] text-secondary">{hint}</span>
 	{/if}
