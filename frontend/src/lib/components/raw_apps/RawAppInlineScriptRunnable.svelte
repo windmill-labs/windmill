@@ -229,9 +229,7 @@
 				} else if (runnable.runType == 'script' || runnable.runType == 'hubscript') {
 					const pinned = runnable.runType == 'script' ? runnable.hash : undefined
 					if (pinned && !previewOnBehalfOf) {
-						await jobLoader.abstractRun(() =>
-							JobService.runScriptByHash({ workspace: opWs!, hash: pinned, requestBody: args })
-						)
+						await jobLoader.runScriptByHash(pinned, args)
 					} else if (previewOnBehalfOf) {
 						const script = pinned
 							? await ScriptService.getScriptByHash({ workspace: opWs!, hash: pinned })
