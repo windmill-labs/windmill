@@ -74,7 +74,7 @@
 <Modal2
 	bind:isOpen
 	title={`Connect to ${toolsetPath}`}
-	fixedWidth="lg"
+	fixedWidth="md"
 	fixedHeight="adaptive"
 	formStyling
 >
@@ -128,7 +128,7 @@
 			{/if}
 		</div>
 
-		<div class="flex justify-end pt-2 border-t border-light">
+		<div class="flex justify-end">
 			<Button variant="accent" unifiedSize="sm" onclick={() => (isOpen = false)}>Done</Button>
 		</div>
 	</div>
