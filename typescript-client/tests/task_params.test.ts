@@ -47,6 +47,9 @@ const cases: [string, Function, string[]][] = [
   ],
   // @ts-ignore
   ["arrow", async (a, b = [1, 2]) => {}, ["a", "b"]],
+  // Evaluated from strings: the test transpiler would add the parentheses.
+  ["bare arrow", (0, eval)("(async x => x * 2)"), ["x"]],
+  ["bare arrow with a call in the body", (0, eval)("(async x => foo(y))"), ["x"]],
   // @ts-ignore
   ["rest", async function f(a, ...rest) {}, ["a", "rest"]],
 ];

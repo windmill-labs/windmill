@@ -103,7 +103,11 @@ function skipRegex(src: string, start: number): number {
  * @internal
  */
 export function getParamNames(func: Function): string[] {
-  const paramStr = parameterListSource(func.toString())?.trim();
+  const src = func.toString();
+  // A bare arrow (x => ...) has no parameter parentheses to scan.
+  const bare = /^\s*(?:async\s+)?([\p{ID_Start}$_][\p{ID_Continue}$‌‍]*)\s*=>/u.exec(src);
+  if (bare) return [bare[1]];
+  const paramStr = parameterListSource(src)?.trim();
   if (!paramStr) return [];
   // Split on commas at depth 0 (skip nested parens, brackets, braces)
   const params: string[] = [];
