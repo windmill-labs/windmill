@@ -43492,7 +43492,7 @@ components:
           type: string
         workspace_id:
           type: string
-        description:
+        summary:
           type: string
         instructions:
           type: string
@@ -43524,7 +43524,7 @@ components:
       properties:
         path:
           type: string
-        description:
+        summary:
           type: string
         instructions:
           type: string
@@ -43545,7 +43545,7 @@ components:
       properties:
         path:
           type: string
-        description:
+        summary:
           type: string
         instructions:
           type: string

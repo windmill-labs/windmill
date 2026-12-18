@@ -25,7 +25,7 @@ pub struct McpToolset {
     pub path: String,
     pub workspace_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    pub summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
     pub scripts: Vec<String>,
@@ -41,7 +41,7 @@ pub struct McpToolset {
 pub struct CreateMcpToolset {
     pub path: String,
     #[serde(default)]
-    pub description: Option<String>,
+    pub summary: Option<String>,
     #[serde(default)]
     pub instructions: Option<String>,
     #[serde(default)]
@@ -57,7 +57,7 @@ pub struct UpdateMcpToolset {
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
-    pub description: Option<String>,
+    pub summary: Option<String>,
     #[serde(default)]
     pub instructions: Option<String>,
     #[serde(default)]
@@ -181,7 +181,7 @@ async fn list_mcp_toolsets(
         SELECT
             path,
             workspace_id,
-            description,
+            summary,
             instructions,
             scripts,
             flows,
@@ -214,7 +214,7 @@ async fn list_mcp_toolsets(
         out.push(McpToolset {
             path: row.path,
             workspace_id: row.workspace_id,
-            description: row.description,
+            summary: row.summary,
             instructions: row.instructions,
             scripts: row.scripts,
             flows: row.flows,
@@ -241,7 +241,7 @@ pub async fn fetch_mcp_toolset_for_authed(
         SELECT
             path,
             workspace_id,
-            description,
+            summary,
             instructions,
             scripts,
             flows,
@@ -264,7 +264,7 @@ pub async fn fetch_mcp_toolset_for_authed(
     Ok(McpToolset {
         path: row.path,
         workspace_id: row.workspace_id,
-        description: row.description,
+        summary: row.summary,
         instructions: row.instructions,
         scripts: row.scripts,
         flows: row.flows,
@@ -314,7 +314,7 @@ async fn create_mcp_toolset(
     check_scopes(&authed, || format!("mcp_toolsets:write:{}", req.path))?;
     require_deploy_allowed(&w_id, &authed.username, &authed.groups, authed.is_admin, &db).await?;
 
-    let description = clean_opt_string(req.description);
+    let summary = clean_opt_string(req.summary);
     let instructions = clean_opt_string(req.instructions);
     validate_toolset_patterns(&req.scripts, &req.flows, instructions.as_deref())?;
 
@@ -328,13 +328,13 @@ async fn create_mcp_toolset(
     sqlx::query!(
         r#"
         INSERT INTO mcp_toolset (
-            path, workspace_id, description, instructions, scripts, flows, enabled, edited_by, email
+            path, workspace_id, summary, instructions, scripts, flows, enabled, edited_by, email
         )
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
         "#,
         req.path,
         w_id,
-        description,
+        summary,
         instructions,
         &req.scripts,
         &req.flows,
@@ -380,7 +380,7 @@ async fn update_mcp_toolset(
     }
     require_deploy_allowed(&w_id, &authed.username, &authed.groups, authed.is_admin, &db).await?;
 
-    let description = clean_opt_string(req.description);
+    let summary = clean_opt_string(req.summary);
     let instructions = clean_opt_string(req.instructions);
     validate_toolset_patterns(&req.scripts, &req.flows, instructions.as_deref())?;
 
@@ -396,7 +396,7 @@ async fn update_mcp_toolset(
         UPDATE mcp_toolset
         SET
             path = $3,
-            description = $4,
+            summary = $4,
             instructions = $5,
             scripts = $6,
             flows = $7,
@@ -409,7 +409,7 @@ async fn update_mcp_toolset(
         w_id,
         path,
         new_path,
-        description,
+        summary,
         instructions,
         &req.scripts,
         &req.flows,

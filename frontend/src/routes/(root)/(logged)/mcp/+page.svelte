@@ -194,34 +194,18 @@
 		}
 	}
 
-	function ruleSummary(toolset: McpToolset): string {
-		const parts: string[] = []
-		if (toolset.scripts.length > 0) {
-			parts.push(
-				`${toolset.scripts.length} ${toolset.scripts.length === 1 ? 'script rule' : 'script rules'}`
-			)
-		}
-		if (toolset.flows.length > 0) {
-			parts.push(
-				`${toolset.flows.length} ${toolset.flows.length === 1 ? 'flow rule' : 'flow rules'}`
-			)
-		}
-		return parts.join(', ')
-	}
 </script>
 
 <SearchItems
 	{filter}
 	items={preFilteredItems}
 	bind:filteredItems
-	f={(x) =>
-		x.path + ' ' + (x.description ?? '') + ' ' + x.scripts.join(' ') + ' ' + x.flows.join(' ')}
+	f={(x) => x.path + ' ' + (x.summary ?? '') + ' ' + x.scripts.join(' ') + ' ' + x.flows.join(' ')}
 />
 
 {#snippet serverRow(row: McpToolset & { marked?: any }, inTree: boolean, depth: number)}
 	{@const canEdit = editRights.canEditItem('trigger', row.path, row.extra_perms)}
 	{@const url = toolsetMcpUrl($workspaceStore ?? '', row.path)}
-	{@const summary = ruleSummary(row)}
 	<div
 		class={twMerge(
 			'bg-surface-tertiary hover:bg-surface-hover w-full items-center px-4 py-2 gap-4 flex flex-col',
@@ -245,14 +229,11 @@
 				class="min-w-0 md:min-w-[8rem] basis-0 xl:basis-auto grow hover:underline decoration-gray-400"
 			>
 				<div class="text-emphasis flex-wrap text-left text-xs font-semibold truncate">
-					{row.path}
+					{row.summary || row.path}
 				</div>
-				{#if row.description}
-					<div class="text-secondary text-xs truncate text-left font-light">{row.description}</div>
+				{#if row.summary}
+					<div class="text-secondary text-xs truncate text-left font-light">{row.path}</div>
 				{/if}
-				<div class="text-secondary text-xs truncate text-left font-light">
-					{summary ? `${summary} · ` : ''}{url}
-				</div>
 			</a>
 
 			<div
