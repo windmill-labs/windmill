@@ -353,13 +353,21 @@ pub fn parse_mcp_scopes(scopes: &[String]) -> Result<McpScopeConfig, String> {
         }
 
         if let Some(path) = scope.strip_prefix("mcp:toolset:") {
-            config.toolsets.extend(parse_resource_list(path));
+            config.toolsets.extend(
+                parse_resource_list(path)
+                    .into_iter()
+                    .map(decode_toolset_scope_entry),
+            );
             config.no_endpoints = true;
             continue;
         }
 
         if let Some(paths) = scope.strip_prefix("mcp:toolsets:") {
-            config.toolsets.extend(parse_resource_list(paths));
+            config.toolsets.extend(
+                parse_resource_list(paths)
+                    .into_iter()
+                    .map(decode_toolset_scope_entry),
+            );
             config.no_endpoints = true;
             continue;
         }
@@ -370,6 +378,63 @@ pub fn parse_mcp_scopes(scopes: &[String]) -> Result<McpScopeConfig, String> {
     config.granular = !config.all && !config.favorites;
 
     Ok(config)
+}
+
+/// Canonicalize a percent-encoded Unicode toolset scope entry (e.g. `f/team/caf%C3%A9` ->
+/// `f/team/café`) as advertised in HTTP `WWW-Authenticate` headers and RFC 9728 metadata.
+/// Only decodes non-ASCII UTF-8 byte sequences (`>= 0x80`) so encoded ASCII syntax characters
+/// such as `%2A` (`*`), `%2F` (`/`), or `%20` can never widen a scope into a wildcard or delimiter.
+fn decode_toolset_scope_entry(entry: String) -> String {
+    if !entry.contains('%') {
+        return entry;
+    }
+    let bytes = entry.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                let b = (hi << 4) | lo;
+                if b >= 0x80 {
+                    // Collect contiguous percent-encoded non-ASCII bytes and validate UTF-8.
+                    let start = i;
+                    let mut seq = Vec::new();
+                    while i + 2 < bytes.len() && bytes[i] == b'%' {
+                        let Some(h) = hex_val(bytes[i + 1]) else {
+                            break;
+                        };
+                        let Some(l) = hex_val(bytes[i + 2]) else {
+                            break;
+                        };
+                        let byte = (h << 4) | l;
+                        if byte < 0x80 {
+                            break;
+                        }
+                        seq.push(byte);
+                        i += 3;
+                    }
+                    if std::str::from_utf8(&seq).is_ok() {
+                        out.extend_from_slice(&seq);
+                    } else {
+                        out.extend_from_slice(&bytes[start..i]);
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or(entry)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Parse comma-separated resource list
@@ -713,5 +778,21 @@ mod tests {
         assert!(!folder.allows_toolset("f/other/crm"));
         assert!(folder.contains(&single));
         assert!(!single.contains(&folder));
+
+        // OAuth discovery / WWW-Authenticate percent-encode non-ASCII path segments;
+        // parse_mcp_scopes canonicalizes them so the issued token matches the decoded ToolsetPath.
+        let encoded = cfg(&["mcp:toolset:f/team/caf%C3%A9"]);
+        let decoded = cfg(&["mcp:toolset:f/team/café"]);
+        assert!(encoded.allows_toolset("f/team/café"));
+        assert!(encoded.contains(&decoded));
+        assert!(decoded.contains(&encoded));
+
+        let encoded_folder = cfg(&["mcp:toolsets:f/team/caf%C3%A9/*"]);
+        assert!(encoded_folder.allows_toolset("f/team/café/crm"));
+        assert!(!encoded_folder.allows_toolset("f/team/other/crm"));
+
+        // Percent-encoded ASCII wildcards must never widen into real wildcards.
+        let encoded_star = cfg(&["mcp:toolset:f/team/%2A"]);
+        assert!(!encoded_star.allows_toolset("f/team/other"));
     }
 }
