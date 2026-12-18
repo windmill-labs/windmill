@@ -563,6 +563,7 @@ pub(crate) async fn run_flow_test(
             temp_script_refs: None,
             on_behalf_of: None,
             use_drafts: false,
+            agent_overrides: None,
         },
         Some(subflows),
     )

@@ -46,6 +46,11 @@ import { exts } from "../script/script.ts";
 import type { SyncCodebase } from "../../utils/codebase.ts";
 import { listSyncCodebases, sameCodebaseDigest } from "../../utils/codebase.ts";
 import {
+  collectLinkedAgentPaths,
+  findDivergedLocalAgents,
+  readLocalAgents,
+} from "../../utils/local_agents.ts";
+import {
   createPreviewLocalScriptReader,
   resolvePreviewLocalScriptState,
 } from "../../utils/local_path_scripts.ts";
@@ -773,6 +778,26 @@ async function preview(
     await replaceAllPathScriptsWithLocal(localFlow.value, localScriptReader, log);
   }
 
+  // A local ai_agent resource file is an agent's draft, as a local script file is a script's: the
+  // server inlines each in place of the steps linking that agent.
+  let agentOverrides: Record<string, Record<string, unknown>> | undefined = undefined;
+  if (useLocalPathScripts) {
+    const agents = await readLocalAgents(collectLinkedAgentPaths(localFlow.value));
+    if (Object.keys(agents).length > 0) {
+      agentOverrides = agents;
+      const diverged = opts.silent
+        ? []
+        : await findDivergedLocalAgents(workspace.workspaceId, agents);
+      if (diverged.length > 0) {
+        log.warn(
+          `Using local AI agent files for flow preview. These agents differ from the deployed version:\n${diverged
+            .map((path) => `- ${path}`)
+            .join("\n")}\nUse --remote to preview deployed agents instead.`
+        );
+      }
+    }
+  }
+
   // Resolve relative imports in inline scripts from local (not-yet-deployed)
   // content so previewing a flow uses locally-edited dependency scripts.
   let tempScriptRefs: Record<string, string> | undefined = undefined;
@@ -818,6 +843,7 @@ async function preview(
       tag: opts.tag,
       temp_script_refs: tempScriptRefs,
       on_behalf_of: opts.onBehalfOf,
+      agent_overrides: agentOverrides,
     },
   });
 
@@ -1285,7 +1311,7 @@ const command = new Command()
   .action(run as any)
   .command(
     "preview",
-    "preview a local flow without deploying it. <flow_path> is the flow's Windmill path (f/x/my_flow), its .flow/__flow folder or its flow.yaml. Runs the flow definition from local files and uses local PathScripts by default. Pass --step <id> to run only one module in isolation (resolves nested steps inside branchone/branchall/forloopflow/whileloopflow plus the special preprocessor/failure modules; supported step types: rawscript, script, flow)."
+    "preview a local flow without deploying it. <flow_path> is the flow's Windmill path (f/x/my_flow), its .flow/__flow folder or its flow.yaml. Runs the flow definition from local files and uses local PathScripts and local AI agent resource files (resource_type ai_agent) by default. Pass --step <id> to run only one module in isolation (resolves nested steps inside branchone/branchall/forloopflow/whileloopflow plus the special preprocessor/failure modules; supported step types: rawscript, script, flow)."
   )
   .arguments("<flow_path:string>")
   .option(
@@ -1298,7 +1324,7 @@ const command = new Command()
   )
   .option(
     "--remote",
-    "Use deployed workspace scripts for PathScript steps instead of local files."
+    "Use deployed workspace scripts and AI agents instead of local files for PathScript steps and linked agent steps."
   )
   .option(
     "--step <step_id:string>",

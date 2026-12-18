@@ -51,8 +51,11 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
             "agent": path, "input_transforms": {}, "tools": [] } })
     };
     for (path, tools) in [
-        (agent, json!([{ "id": "t", "value": { "tool_type": "flowmodule", "type": "script",
-            "path": step, "input_transforms": {} } }, agent_tool("o", other)])),
+        (
+            agent,
+            json!([{ "id": "t", "value": { "tool_type": "flowmodule", "type": "script",
+            "path": step, "input_transforms": {} } }, agent_tool("o", other)]),
+        ),
         (other, json!([agent_tool("a", agent)])),
         (replaced, json!([])),
     ] {
@@ -90,7 +93,7 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
         { "id": "h", "value": { "type": "aiagent", "agent": other, "input_transforms": {}, "tools": [] } },
         { "id": "k", "value": { "type": "aiagent", "agent": db_resource, "input_transforms": {}, "tools": [] } },
     ]});
-    let preview = |use_drafts: bool| {
+    let preview = |use_drafts: bool, agent_overrides: Value| {
         let (flow, db) = (&flow, &db);
         async move {
             let id = reqwest::Client::new()
@@ -98,7 +101,10 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
                     "http://localhost:{port}/api/w/test-workspace/jobs/run/preview_flow"
                 ))
                 .bearer_auth("SECRET_TOKEN_2")
-                .json(&json!({ "args": {}, "value": flow, "use_drafts": use_drafts }))
+                .json(
+                    &json!({ "args": {}, "value": flow, "use_drafts": use_drafts,
+                    "agent_overrides": agent_overrides }),
+                )
                 .send()
                 .await
                 .unwrap()
@@ -115,7 +121,7 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
         }
     };
 
-    let raw_flow = preview(true).await;
+    let raw_flow = preview(true, Value::Null).await;
     for s in [
         &raw_flow["modules"][0]["value"],
         &raw_flow["modules"][1]["value"]["modules"][0]["value"],
@@ -130,13 +136,18 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
     assert_eq!(raw_flow["modules"][2]["value"]["type"], "script");
     let g = &raw_flow["modules"][3]["value"];
     assert!(g.get("agent").is_none(), "{g}");
-    assert_eq!(g["input_transforms"]["system_prompt"]["value"], "draft prompt", "{g}");
+    assert_eq!(
+        g["input_transforms"]["system_prompt"]["value"], "draft prompt",
+        "{g}"
+    );
     assert_eq!(g["tools"][0]["value"]["type"], "rawscript", "{g}");
     assert_eq!(g["tools"][1]["value"]["agent"], other, "{g}");
     assert_eq!(raw_flow["modules"][5]["value"]["agent"], db_resource);
 
     let linked: Value = reqwest::Client::new()
-        .post(format!("http://localhost:{port}/api/w/test-workspace/drafts/linked"))
+        .post(format!(
+            "http://localhost:{port}/api/w/test-workspace/drafts/linked"
+        ))
         .bearer_auth("SECRET_TOKEN_2")
         .json(&json!({ "flow": { "value": flow } }))
         .send()
@@ -149,8 +160,17 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
                { "kind": "script", "path": step }])
     );
 
-    let raw_flow = preview(false).await;
+    let raw_flow = preview(false, Value::Null).await;
     assert_eq!(raw_flow["modules"][0]["value"]["type"], "script");
     assert_eq!(raw_flow["modules"][3]["value"]["agent"], agent);
+
+    // An agent the caller sends (the CLI's local file) replaces the link before drafts apply.
+    let raw_flow = preview(true, json!({ other: { "system_prompt": "sent" } })).await;
+    let h = &raw_flow["modules"][4]["value"];
+    assert!(h.get("agent").is_none(), "{h}");
+    assert_eq!(
+        h["input_transforms"]["system_prompt"]["value"], "sent",
+        "{h}"
+    );
     Ok(())
 }
