@@ -382,7 +382,8 @@ export const TRIGGER_RUNTIME_IGNORE = new Set([
 	'permissioned_as',
 	// Server-managed (kept in sync with backend `TRIGGER_COMPARE_IGNORE`).
 	'subscription_id',
-	'push_auth_config'
+	'push_auth_config',
+	'open_on_main_host'
 ])
 
 function stripTriggerRuntimeFields<T extends Record<string, any>>(row: T): Partial<T> {

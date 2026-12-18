@@ -1079,6 +1079,7 @@ function stripTriggerOrScheduleRuntimeFields(row: unknown): unknown {
     // Server-managed (kept in sync with backend `TRIGGER_COMPARE_IGNORE`).
     "subscription_id",
     "push_auth_config",
+    "open_on_main_host",
   ]);
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(row as Record<string, unknown>)) {

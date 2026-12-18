@@ -4,9 +4,10 @@
 	import Section from '$lib/components/Section.svelte'
 	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
 	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
-	import { HttpTriggerService, SettingService } from '$lib/gen'
+	import { HttpTriggerService, SettingService, type AuthenticationMethod } from '$lib/gen'
+	import { instanceUi } from '$lib/instanceUi'
 	// import { page } from '$app/state'
-	import { getHttpRoute } from './utils'
+	import { getHttpRoute, httpRouteOrigin, isOpenRoute } from './utils'
 	import { isCloudHosted } from '$lib/cloud'
 	import Toggle from '$lib/components/Toggle.svelte'
 	import TestingBadge from '../testingBadge.svelte'
@@ -31,6 +32,10 @@
 		isValid?: boolean
 		isDraftOnly?: boolean
 		showTestingBadge?: boolean
+		authentication_method?: AuthenticationMethod
+		/** The deployed route's method, undefined for a route not deployed yet. */
+		deployedAuthenticationMethod?: AuthenticationMethod
+		openOnMainHost?: boolean
 	}
 
 	let {
@@ -44,7 +49,10 @@
 		workspaced_route = $bindable(false),
 		isValid = $bindable(false),
 		isDraftOnly = true,
-		showTestingBadge = false
+		showTestingBadge = false,
+		authentication_method = undefined,
+		deployedAuthenticationMethod = undefined,
+		openOnMainHost = false
 	}: Props = $props()
 	const operatingWorkspace = useOperatingWorkspace()
 	const operatingUser = useOperatingUser()
@@ -107,7 +115,20 @@
 		isValid = routeError === ''
 	})
 
-	let fullRoute = $derived(getHttpRoute('r', route_path, workspaced_route, wsId ?? ''))
+	let fullRoute = $derived(
+		getHttpRoute(
+			'r',
+			route_path,
+			workspaced_route,
+			wsId ?? '',
+			httpRouteOrigin(authentication_method, $instanceUi)
+		)
+	)
+	let publicDomain = $derived($instanceUi?.public_app_domain)
+	let open = $derived(isOpenRoute(authentication_method))
+	let changesHost = $derived(
+		!!deployedAuthenticationMethod && isOpenRoute(deployedAuthenticationMethod) !== open
+	)
 
 	$effect.pre(() => {
 		!http_method && (http_method = 'post')
@@ -211,6 +232,25 @@
 			</ToggleButtonGroup>
 			<div class="flex flex-col w-full gap-1">
 				<Url url={fullRoute} label="Production URL" />
+				{#if publicDomain && changesHost}
+					<Alert type="warning" size="xs" title="Deploying this changes the route's URL">
+						{open
+							? `Anyone can call a route without authentication or with a custom script, so it is served from ${publicDomain}.`
+							: `A route with authentication is served from ${window.location.host}.`}
+						Update whatever calls this route to use the URL above.
+					</Alert>
+				{:else if publicDomain && open && openOnMainHost}
+					<Alert type="warning" size="xs" title="This route has a new URL">
+						Anyone can call this route, so it is now served from {publicDomain}. Its old URL on
+						{window.location.host} still works, but will stop serving web pages, redirects and downloads.
+						Use the URL above instead.
+					</Alert>
+				{:else if publicDomain && open}
+					<div class="text-2xs text-secondary">
+						Anyone can call this route, so it is served from {publicDomain}. A route with
+						authentication is served from {window.location.host}.
+					</div>
+				{/if}
 
 				<div class="text-red-600 dark:text-red-400 text-2xs">{dirtyRoutePath ? routeError : ''}</div
 				>

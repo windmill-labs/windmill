@@ -494,6 +494,7 @@ impl TriggerCrud for HttpTrigger {
         "wrap_body",
         "raw_string",
         "allowed_origins",
+        "open_on_main_host",
     ];
 
     fn get_deployed_object(path: String, parent_path: Option<String>) -> DeployedObject {
@@ -626,7 +627,8 @@ impl TriggerCrud for HttpTrigger {
                 is_static_website = $20,
                 error_handler_path = $21,
                 error_handler_args = $22,
-                retry = $23
+                retry = $23,
+                open_on_main_host = open_on_main_host AND $26
             WHERE
                 workspace_id = $24 AND
                 path = $25
@@ -656,6 +658,7 @@ impl TriggerCrud for HttpTrigger {
                 trigger.error_handling.retry as _,
                 workspace_id,
                 path,
+                trigger.config.authentication_method.is_open(),
             )
             .execute(&mut *tx)
             .await?;
@@ -687,7 +690,8 @@ impl TriggerCrud for HttpTrigger {
                 is_static_website = $17,
                 error_handler_path = $18,
                 error_handler_args = $19,
-                retry = $20
+                retry = $20,
+                open_on_main_host = open_on_main_host AND $23
             WHERE
                 workspace_id = $21 AND
                 path = $22
@@ -714,6 +718,7 @@ impl TriggerCrud for HttpTrigger {
                 trigger.error_handling.retry as _,
                 workspace_id,
                 path,
+                trigger.config.authentication_method.is_open(),
             )
             .execute(&mut *tx)
             .await?;

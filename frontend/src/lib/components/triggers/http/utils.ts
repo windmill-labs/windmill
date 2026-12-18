@@ -1,7 +1,15 @@
 import { apiBaseUrl } from '$lib/apiBaseUrl.svelte'
 import { isCloudHosted } from '$lib/cloud'
 import { random_adj } from '$lib/components/random_positive_adjetive'
-import type { HttpMethod, LargeFileStorage, NewHttpTrigger, S3PermissionRule } from '$lib/gen'
+import { appLinkOrigin } from '$lib/components/itemSettings/appAccess'
+import { instanceUi } from '$lib/instanceUi'
+import type {
+	AuthenticationMethod,
+	HttpMethod,
+	LargeFileStorage,
+	NewHttpTrigger,
+	S3PermissionRule
+} from '$lib/gen'
 import { HttpTriggerService } from '$lib/gen/services.gen'
 import { sendUserToast } from '$lib/toast'
 import { generateRandomString, OpenApi as WindmillOpenApi } from '$lib/utils'
@@ -152,13 +160,31 @@ export const HUB_SCRIPT_ID = 19670
 export const SIGNATURE_TEMPLATE_SCRIPT_HUB_PATH: string = `hub/${HUB_SCRIPT_ID}`
 export const SIGNATURE_TEMPLATE_FLOW_HUB_ID = '67'
 
+/** Whether Windmill runs the route for any caller: a custom script checks the request itself, or
+ *  does not. Mirrors `AuthenticationMethod::is_open` on the server. */
+export function isOpenRoute(method: AuthenticationMethod | undefined): boolean {
+	return method === 'none' || method === 'custom_script'
+}
+
+/** Where a route answers: an open one only on the instance's public app domain when it has one.
+ *  Pass `ui` from a reactive read so the URL updates when the settings land. */
+export function httpRouteOrigin(
+	method: AuthenticationMethod | undefined,
+	ui = get(instanceUi)
+): string {
+	return isOpenRoute(method) && ui?.public_app_domain
+		? appLinkOrigin(true, ui)
+		: apiBaseUrl('webhooks')
+}
+
 export function getHttpRoute(
 	route_prefix: string,
 	route_path: string | undefined,
 	workspaced_route: boolean,
-	workspace_id: string
+	workspace_id: string,
+	origin = apiBaseUrl('webhooks')
 ) {
-	return `${apiBaseUrl('webhooks')}/api/${route_prefix}/${
+	return `${origin}/api/${route_prefix}/${
 		isCloudHosted() || workspaced_route ? workspace_id + '/' : ''
 	}${route_path ?? ''}`
 }

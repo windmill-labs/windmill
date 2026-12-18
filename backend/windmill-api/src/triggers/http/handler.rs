@@ -699,6 +699,53 @@ async fn get_http_route_trigger(
     ))
 }
 
+lazy_static::lazy_static! {
+    /// On the cloud, refuses pages, redirects and downloads that open routes older than the public
+    /// app domain still serve from the main host. Unset, each one is logged.
+    /// Only its response says what a route serves, so the job has run by the time it is refused.
+    static ref HTTP_ROUTE_REFUSE_PAGES_ON_MAIN_HOST: bool =
+        std::env::var("HTTP_ROUTE_REFUSE_PAGES_ON_MAIN_HOST").is_ok_and(|v| v == "true" || v == "1");
+}
+
+const ROUTE_ON_OTHER_HOST: &str =
+    "This HTTP route is not served from this domain. Its URL is in the route's settings in Windmill.";
+
+/// On the cloud, an open route answers on the public app domain only, so that what anyone can
+/// publish never counts against the main host, and any other route on the main host only.
+/// `Ok(true)` for an open route that keeps its main-host URL, whose response then goes through
+/// [`check_main_host_response`].
+fn check_route_host(trigger: &TriggerRoute) -> Result<bool> {
+    if windmill_common::apps::anonymous_app_domain().is_none() {
+        return Ok(false);
+    }
+    let on_public_domain = crate::public_app_layer::on_public_app_domain();
+    if trigger.authentication_method.is_open() == on_public_domain {
+        return Ok(false);
+    }
+    if !on_public_domain && trigger.open_on_main_host {
+        return Ok(true);
+    }
+    Err(Error::NotFound(ROUTE_ON_OTHER_HOST.to_string()))
+}
+
+fn check_main_host_response(workspace_id: &str, route: &str, response: Response) -> Response {
+    if !crate::jobs::serves_more_than_data(&response) {
+        return response;
+    }
+    let refused = *HTTP_ROUTE_REFUSE_PAGES_ON_MAIN_HOST;
+    tracing::warn!(
+        workspace_id,
+        route,
+        refused,
+        "open HTTP route serves a page, redirect or download on the main host"
+    );
+    if refused {
+        Error::NotFound(ROUTE_ON_OTHER_HOST.to_string()).into_response()
+    } else {
+        response
+    }
+}
+
 async fn route_job(
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
@@ -729,6 +776,8 @@ async fn route_job(
     // Publish before anything else can fail: the CORS middleware stamps this
     // response either way, and it must reflect the trigger actually served.
     cors_policy.publish(&trigger, routable_method(&args.0.metadata.method), &headers);
+
+    let open_on_main_host = check_route_host(&trigger).map_err(|e| e.into_response())?;
 
     if let StaticWebsiteAccess::Session { subpath } = &static_website_access {
         let navigation = headers
@@ -1010,7 +1059,12 @@ async fn route_job(
         };
         match build_static_response_f.await {
             Ok((status, headers, body_stream)) => {
-                return Ok((status, headers, body_stream).into_response())
+                let response = (status, headers, body_stream).into_response();
+                return Ok(if open_on_main_host {
+                    check_main_host_response(&trigger.workspace_id, &trigger.path, response)
+                } else {
+                    response
+                });
             }
             Err(e) => return Err(e.into_response()),
         }
@@ -1175,6 +1229,13 @@ async fn route_job(
             trigger_info,
         )
         .await
+        .map(|response| {
+            if open_on_main_host {
+                check_main_host_response(&trigger.workspace_id, &trigger.path, response)
+            } else {
+                response
+            }
+        })
         .map_err(|e| e.into_response()),
     }
 }
