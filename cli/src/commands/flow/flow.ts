@@ -754,10 +754,10 @@ async function preview(
   }
 
   // A local ai_agent resource file is an agent's draft, as a local script file is a script's: the
-  // server inlines each in place of the steps linking that agent.
+  // server inlines each in place of the steps linking that agent. `--step` runs no agent step.
   let agentOverrides: Record<string, Record<string, unknown>> | undefined = undefined;
   const agentTools: { modules: any[] } = { modules: [] };
-  if (useLocalPathScripts) {
+  if (useLocalPathScripts && !opts.step) {
     const agents = await readLocalAgents(collectLinkedAgentPaths(localFlow.value));
     if (Object.keys(agents).length > 0) {
       agentOverrides = agents;
