@@ -489,9 +489,15 @@ pub enum McpRoleAccess {
 /// the role included. Apart from [`RoleCapabilities`], which it must not affect: seats and every
 /// authoring gate read those. Set where capabilities are overridden, so on Community too, on a
 /// workspace's override of a default role.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct McpRoleSetting {
     pub access: McpRoleAccess,
+    /// Whether members holding this role may call defined MCP toolsets
+    /// (`/api/mcp/w/{workspace}/mcp/{path}`). Folder and extra permissions still govern
+    /// which individual toolsets each member can access. Unset (`None`) defaults to `true`
+    /// unless `access` is `Off`, preserving denial for pre-existing `{"access":"off"}` rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_toolsets: Option<bool>,
     /// Paths as an `mcp:scripts:` scope names them: `*`, an exact path or a `<prefix>/*` subtree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scripts: Vec<String>,
@@ -503,17 +509,39 @@ pub struct McpRoleSetting {
     pub instructions: Option<String>,
 }
 
+impl Default for McpRoleSetting {
+    fn default() -> Self {
+        Self {
+            access: McpRoleAccess::default(),
+            allow_toolsets: None,
+            scripts: Vec::new(),
+            flows: Vec::new(),
+            instructions: None,
+        }
+    }
+}
+
 /// Clients cut server instructions (Claude Code at 4096 characters); this leaves room for the
 /// tools server's own text.
 pub const MCP_ROLE_INSTRUCTIONS_MAX_CHARS: usize = 2000;
 
 impl McpRoleSetting {
     fn off() -> Self {
-        Self { access: McpRoleAccess::Off, ..Default::default() }
+        Self {
+            access: McpRoleAccess::Off,
+            allow_toolsets: Some(false),
+            ..Default::default()
+        }
+    }
+
+    /// Whether members of this role may call defined MCP toolsets. `access == Off` always disables
+    /// both session MCP and MCP toolsets (including legacy rows stored as `{"access":"off"}`).
+    pub fn allows_toolsets(&self) -> bool {
+        self.access != McpRoleAccess::Off && self.allow_toolsets.unwrap_or(true)
     }
 
     fn limits(&self) -> bool {
-        self.access != McpRoleAccess::FollowRole
+        self.access != McpRoleAccess::FollowRole || !self.allows_toolsets()
     }
 
     pub fn validate(&self, role: &str) -> Result<()> {
@@ -1550,5 +1578,25 @@ mod tests {
         assert!(err.is_err());
         assert!(parse_instance_roles(&serde_json::json!([])).is_err());
         assert!(parse_instance_roles(&serde_json::json!([{"name": "admin"}])).is_err());
+    }
+
+    #[test]
+    fn legacy_off_role_setting_still_disables_mcp_toolsets() {
+        let legacy_off: McpRoleSetting =
+            serde_json::from_value(serde_json::json!({"access": "off"})).unwrap();
+        assert!(!legacy_off.allows_toolsets());
+        assert!(legacy_off.limits());
+
+        let legacy_ro: McpRoleSetting =
+            serde_json::from_value(serde_json::json!({"access": "read_only"})).unwrap();
+        assert!(legacy_ro.allows_toolsets());
+        assert!(legacy_ro.limits());
+
+        let no_toolsets: McpRoleSetting = serde_json::from_value(
+            serde_json::json!({"access": "follow_role", "allow_toolsets": false}),
+        )
+        .unwrap();
+        assert!(!no_toolsets.allows_toolsets());
+        assert!(no_toolsets.limits());
     }
 }

@@ -45,6 +45,30 @@
 	// Get OAuth params from URL
 	let isGateway = page.url.searchParams.get('gateway') === 'true'
 	let workspaceId = $state(page.url.searchParams.get('workspace_id') || '')
+	let resourceParam = page.url.searchParams.get('resource') || ''
+	const toolsetPath = (() => {
+		if (isGateway || !workspaceId || !resourceParam) return ''
+		const match = resourceParam.match(/\/api\/mcp\/w\/([^/]+)\/mcp\/(.+)$/)
+		if (!match) return ''
+		let decodedWs = ''
+		let decodedPath = ''
+		try {
+			decodedWs = decodeURIComponent(match[1])
+			decodedPath = decodeURIComponent(match[2]).replace(/^\/+/, '')
+		} catch {
+			return ''
+		}
+		if (decodedWs !== workspaceId) return ''
+		// Canonical Windmill path only — reject spaces, colons, commas, wildcards, and traversal
+		// so a crafted `resource` cannot inject extra space-separated OAuth scopes.
+		if (
+			!/^(?:u|g|f)\/[^\s,:?*]+$/.test(decodedPath) ||
+			decodedPath.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')
+		) {
+			return ''
+		}
+		return decodedPath
+	})()
 	let clientId = page.url.searchParams.get('client_id') || ''
 	let redirectUri = page.url.searchParams.get('redirect_uri') || ''
 	// The name and redirect URIs come from the client's registration, not from the URL: anyone
@@ -70,16 +94,22 @@
 		askedScopes.includes('mcp:read_run')
 			? askedScopes.filter((s) => s !== 'mcp:read_only' && s !== 'mcp:read_run')
 			: askedScopes
-	const requestedAccess = mcpAccessOf(requestedScopes)
+	const requestedAccess = toolsetPath
+		? 'full'
+		: isGateway && mcpAccessOf(requestedScopes) === 'selected'
+			? 'full'
+			: mcpAccessOf(requestedScopes)
 	// What the client asked for, until the user edits the access in the dialog.
 	let access = $state<McpAccess>(requestedAccess)
 	let scopes = $state<string[]>(
-		requestedAccess === 'selected'
-			? [
-					...requestedScopes.filter((s) => s !== RUNNABLES_AS_TOOLS && s !== MCP_SESSION),
-					RUNNABLES_AS_TOOLS
-				]
-			: ACCESS_SCOPES[requestedAccess]
+		toolsetPath
+			? [`mcp:toolset:${toolsetPath}`]
+			: requestedAccess === 'selected'
+				? [
+						...requestedScopes.filter((s) => s !== RUNNABLES_AS_TOOLS && s !== MCP_SESSION),
+						RUNNABLES_AS_TOOLS
+					]
+				: ACCESS_SCOPES[requestedAccess]
 	)
 	let oauthState = page.url.searchParams.get('state') || ''
 	let codeChallenge = page.url.searchParams.get('code_challenge') || ''
@@ -652,7 +682,17 @@
 					/>
 				{/if}
 			{/snippet}
-			{#if !loadingWorkspaces && (served.length > 0 || access === 'selected')}
+			{#if toolsetPath}
+				<div class="mb-6 rounded-md border border-light bg-surface-secondary/50 px-3.5 py-3 text-xs">
+					<div class="font-semibold text-emphasis mb-1">
+						MCP server: <code class="font-mono">{toolsetPath}</code>
+					</div>
+					<p class="text-secondary">
+						This client will only be able to list and call the scripts and flows exposed by this
+						MCP server in workspace <code class="font-mono">{workspaceId}</code>.
+					</p>
+				</div>
+			{:else if !loadingWorkspaces && (served.length > 0 || access === 'selected')}
 				<div class="mb-6">
 					<McpAccessSection tools={{ level: connectionTools, workspace: runnablesHere }}>
 						{#if served.length > 0}
@@ -678,6 +718,7 @@
 					workspaceId={scopeWorkspaceId ?? ''}
 					max={ceiling}
 					initialScopes={scopes}
+					sessionOnly={isGateway}
 					bind:scopes
 					bind:access={() => access, setAccess}
 				>
