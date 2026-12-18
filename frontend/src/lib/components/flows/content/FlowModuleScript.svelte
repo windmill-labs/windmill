@@ -39,6 +39,8 @@
 		showDiff?: boolean
 		/** Show the user's own draft, which test runs of this step use. */
 		draft?: boolean
+		/** Changes when the draft may have, to read it again. */
+		draftVersion?: number
 	}
 
 	let {
@@ -50,7 +52,8 @@
 		tag = $bindable(undefined),
 		showDiff = false,
 		language = $bindable(undefined),
-		draft = false
+		draft = false,
+		draftVersion = undefined
 	}: Props = $props()
 
 	const flowEditorContext = getContext<FlowEditorContext>('FlowEditorContext')
@@ -158,6 +161,7 @@
 	$effect.pre(() => {
 		hash
 		draft
+		if (draft) draftVersion
 		path && untrack(() => loadCode(path, hash))
 	})
 	$effect.pre(() => {
