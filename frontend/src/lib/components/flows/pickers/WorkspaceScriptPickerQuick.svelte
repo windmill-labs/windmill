@@ -218,13 +218,7 @@
 	}
 
 	export function getPreview() {
-		if (!current) return undefined
-		if (current.type === 'branch')
-			return {
-				stepResult: current.key,
-				stepTitle: current.label,
-				stepDescription: 'Press → or Enter to open this folder. Press ← to go back.'
-			}
+		if (!picker || current?.type !== 'leaf') return undefined
 		return {
 			stepResult: current.key,
 			stepTitle: previewTitle(current.data),
@@ -308,7 +302,7 @@
 				leaf.data.summary ? undefined : relativizeWorkspacePath(leaf.data.path, scope)}
 		>
 			{#snippet leafIcon(leaf)}
-				{@render itemIcon(leaf.data)}
+				<span class="contents" data-step-node="leaf">{@render itemIcon(leaf.data)}</span>
 			{/snippet}
 		</DrillPicker>
 	</div>

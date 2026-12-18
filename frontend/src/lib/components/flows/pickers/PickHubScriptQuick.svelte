@@ -282,7 +282,7 @@
 {#if browsing || (!app && query && matches.length)}
 	{#if !browsing}
 		<div class="h-6 shrink-0 px-3 flex items-center text-xs font-medium text-secondary">
-			Integrations
+			Matching integrations
 		</div>
 	{/if}
 	{#each visibleApps as { name, title } (name)}
@@ -321,7 +321,7 @@
 {#if !browseByIntegration && hubView === 'home' && !query}
 	<StepPickerRow
 		value="integrations"
-		label="Integrations"
+		label="Browse by integration"
 		description="Choose an integration to browse its prebuilt {resultKind}."
 		hint={integrationIcons}
 		page
@@ -338,7 +338,7 @@
 	{/if}
 {:else if !browsing && !app && query}
 	<div class="h-6 shrink-0 px-3 flex items-center text-xs font-medium text-secondary">
-		Hub {resultKind}
+		Integration {resultKind}
 	</div>
 {/if}
 

@@ -36,7 +36,7 @@
 	}
 
 	const iconMap: Record<string, IconConfig> = {
-		Hub: {
+		Integrations: {
 			icon: Puzzle,
 			description: 'Browse integrations to send a message, upload a file or call an API.'
 		},

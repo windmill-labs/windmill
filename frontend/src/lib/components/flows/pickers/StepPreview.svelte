@@ -2,7 +2,7 @@
 	import { loadStepDetails } from './stepDetails'
 
 	interface Props {
-		data?: {
+		data: {
 			stepResult?: string
 			stepTitle?: string
 			stepPath?: string
@@ -21,14 +21,14 @@
 	let lastViewed: string | undefined
 	let hovered = $state(false)
 	$effect(() => {
-		const key = data?.stepResult
+		const key = data.stepResult
 		const timer = setTimeout(() => (lastViewed = key), 110)
 		return () => clearTimeout(timer)
 	})
 	type Details = Awaited<ReturnType<typeof loadStepDetails>>
 	const cache = new Map<string, Details>()
-	const path = $derived(data?.stepPath)
-	const kind = $derived(data?.stepKind)
+	const path = $derived(data.stepPath)
+	const kind = $derived(data.stepKind)
 	let details = $state<Details>()
 	let loading = $state(false)
 
@@ -68,20 +68,20 @@
 		}
 	})
 
-	const description = $derived(data?.stepDescription?.trim() || details?.description)
+	const description = $derived(data.stepDescription?.trim() || details?.description)
 	const expanded = $derived(!!hovered || !!keyboardExpanded)
-	const showPath = $derived(!!path && path !== data?.stepTitle && (kind !== 'hub' || expanded))
+	const showPath = $derived(!!path && path !== data.stepTitle && (kind !== 'hub' || expanded))
 </script>
 
 <div
 	data-step-details
-	class="relative mt-1 h-20 w-full"
+	class="relative size-full"
 	role="status"
 	aria-atomic="true"
 	aria-keyshortcuts="PageDown PageUp"
 	onpointerenter={() => {
 		hovered = true
-		if (lastViewed && lastViewed !== data?.stepResult) onRestore(lastViewed)
+		if (lastViewed && lastViewed !== data.stepResult) onRestore(lastViewed)
 	}}
 	onpointerleave={() => (hovered = false)}
 >
@@ -90,38 +90,32 @@
 			? 'z-10 max-h-[min(16rem,50vh)] overflow-y-auto shadow-sm'
 			: 'h-full overflow-hidden'}"
 	>
-		{#if !data}
-			<div>Hover or use the arrow keys to preview a step.</div>
-		{:else}
-			<div class="shrink-0 font-medium text-primary" class:truncate={!expanded}
-				>{data.stepTitle}</div
+		<div class="shrink-0 font-medium text-primary" class:truncate={!expanded}>{data.stepTitle}</div>
+		{#if showPath}
+			<div class="shrink-0 text-2xs leading-[14px]" class:truncate={!expanded}>{path}</div>
+		{/if}
+		{#if description}
+			<div
+				class="shrink-0 whitespace-pre-line {expanded
+					? ''
+					: showPath
+						? 'line-clamp-2'
+						: 'line-clamp-3'}">{description}</div
 			>
-			{#if showPath}
-				<div class="shrink-0 text-2xs leading-[14px]" class:truncate={!expanded}>{path}</div>
-			{/if}
-			{#if description}
-				<div
-					class="shrink-0 whitespace-pre-line {expanded
-						? ''
-						: showPath
-							? 'line-clamp-2'
-							: 'line-clamp-3'}">{description}</div
-				>
-			{/if}
-			{#if details?.inputs}
-				<div class="min-h-0 text-2xs leading-4" class:truncate={!expanded}>
-					{#if details.inputs.length}
-						<span>{details.required ? 'Required inputs' : 'Inputs'}</span>
-						{#each details.inputs as input (input)}
-							<code class="bg-surface-secondary ml-1 px-1 rounded">{input}</code>
-						{/each}
-					{:else}
-						No inputs
-					{/if}
-				</div>
-			{:else if !description}
-				<div>{loading ? 'Loading details…' : 'No additional details available.'}</div>
-			{/if}
+		{/if}
+		{#if details?.inputs}
+			<div class="min-h-0 text-2xs leading-4" class:truncate={!expanded}>
+				{#if details.inputs.length}
+					<span>{details.required ? 'Required inputs' : 'Inputs'}</span>
+					{#each details.inputs as input (input)}
+						<code class="bg-surface-secondary ml-1 px-1 rounded">{input}</code>
+					{/each}
+				{:else}
+					No inputs
+				{/if}
+			</div>
+		{:else if !description}
+			<div>{loading ? 'Loading details…' : 'No additional details available.'}</div>
 		{/if}
 	</div>
 </div>

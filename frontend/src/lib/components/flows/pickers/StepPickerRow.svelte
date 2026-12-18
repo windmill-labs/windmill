@@ -47,11 +47,12 @@
 	{id}
 	data-step-result={value}
 	data-step-title={title}
-	data-step-description={description}
+	data-step-description={page ? undefined : description}
+	aria-description={page ? description : undefined}
 	data-step-kind={kind}
 	data-step-trigger={trigger ? '' : undefined}
 	data-step-path={path}
-	data-step-page={page ? '' : undefined}
+	data-step-node={page ? 'page' : 'leaf'}
 	data-highlighted={selected ? '' : undefined}
 	onClick={onSelect}
 	variant="subtle"
