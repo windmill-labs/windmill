@@ -26,17 +26,7 @@
 	import AppRunButton from './AppRunButton.svelte'
 	import { getScriptByPath } from '$lib/scripts'
 	import { autoPlacement } from '@floating-ui/core'
-	import {
-		ArrowUpCircle,
-		ExternalLink,
-		Eye,
-		GitFork,
-		Lock,
-		Pen,
-		RefreshCw,
-		Trash,
-		Unlock
-	} from 'lucide-svelte'
+	import { ExternalLink, Eye, GitFork, Pen, RefreshCw, Trash } from 'lucide-svelte'
 	import { get } from 'svelte/store'
 	import RunButton from '$lib/components/RunButton.svelte'
 	import Popover from '$lib/components/meltComponents/Popover.svelte'
@@ -44,6 +34,9 @@
 	import FlowEditorDrawer from '$lib/components/flows/content/FlowEditorDrawer.svelte'
 	import { FlowService, ResourceService, ScriptService, type OpenFlow } from '$lib/gen'
 	import Badge from '$lib/components/common/badge/Badge.svelte'
+	import DropdownV2 from '$lib/components/DropdownV2.svelte'
+	import IconedPath from '$lib/components/IconedPath.svelte'
+	import { scriptHashItems } from '$lib/components/flows/common/scriptHashItems'
 	import { summarizeAgentBrain, type AgentTool } from '$lib/components/flows/agentResourceUtils'
 	import { agentRunnableSchema } from '$lib/components/raw_apps/agentRunnable'
 	import { agentMemoryMode } from '$lib/components/flows/agentFormFields'
@@ -108,10 +101,23 @@
 		} else {
 			delete runnable.hash
 		}
+		lastRunnable = undefined
+	}
+
+	function reload() {
 		refreshKey++
 		lastRunnable = undefined
 		refresh(runnable)
 	}
+
+	const hashItems = $derived(
+		scriptHashItems({
+			pinnedHash: runnable.hash,
+			latestHash,
+			onSetHash: setHash,
+			onReload: reload
+		})
+	)
 
 	async function refreshScript(runnable: RunnableByPath) {
 		hubFlowPreview = undefined
@@ -459,7 +465,7 @@
 				variant="default"
 				startIcon={{ icon: Pen }}
 				disabled={runnable.hash != undefined}
-				title={runnable.hash != undefined ? 'Unlock the version to edit' : undefined}
+				title={runnable.hash != undefined ? 'Unlock the hash to edit' : undefined}
 				on:click={() => {
 					openScriptEditor(runnable.path)
 				}}
@@ -532,42 +538,10 @@
 		{#key `${viewerContext?.stateId ? get(viewerContext.stateId) : 0}-${refreshKey}`}
 			<!-- Above the not-found state too: a pin missing from this workspace is fixed from here. -->
 			{#if pinnable}
-				<div class="flex flex-wrap items-center gap-x-2 gap-y-1 mb-2 text-xs text-secondary">
-					{#if runnable.hash}
-						<Lock size={12} />
-						<span>Locked to version {runnable.hash}</span>
-						<Button
-							unifiedSize="xs"
-							variant="subtle"
-							startIcon={{ icon: Unlock }}
-							title="Always run the latest version deployed at that path"
-							onClick={() => setHash(undefined)}
-						>
-							Unlock
-						</Button>
-						{#if latestHash && latestHash !== runnable.hash}
-							<Button
-								unifiedSize="xs"
-								variant="subtle"
-								startIcon={{ icon: ArrowUpCircle }}
-								title="Lock to the latest version deployed at that path"
-								onClick={() => setHash(latestHash)}
-							>
-								Update to latest
-							</Button>
-						{/if}
-					{:else}
-						<span>Runs the latest version deployed at that path</span>
-						<Button
-							unifiedSize="xs"
-							variant="subtle"
-							startIcon={{ icon: Lock }}
-							disabled={!latestHash}
-							title="Always run this version, even after the script is redeployed"
-							onClick={() => setHash(latestHash)}
-						>
-							Lock this version
-						</Button>
+				<div class="flex items-center gap-2 mb-2">
+					<IconedPath path={runnable.path} hash={runnable.hash} class="!w-auto" />
+					{#if hashItems.length > 0}
+						<DropdownV2 size="sm" placement="bottom-end" items={hashItems} />
 					{/if}
 				</div>
 			{/if}

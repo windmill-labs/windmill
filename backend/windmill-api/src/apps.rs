@@ -2379,6 +2379,9 @@ struct AppRunnableView {
     language: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<String>,
+    /// The version a script runnable is locked to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hash: Option<String>,
     /// Who deployed the version of a runnable named by path that would run.
     #[serde(skip_serializing_if = "Option::is_none")]
     deployed_by: Option<String>,
@@ -2412,6 +2415,7 @@ fn app_inline_runnables(value: &serde_json::Value) -> Vec<AppRunnableView> {
                                 path: None,
                                 language,
                                 content: Some(content),
+                                hash: None,
                                 deployed_by: None,
                             });
                         }
@@ -2552,7 +2556,11 @@ async fn readable_app_version(
 }
 
 fn runnable_label(key: &str) -> String {
-    key.replacen('/', " ", 1)
+    match key.strip_prefix("script/").and_then(split_pinned_script) {
+        // The hash's last characters, as the UI's badge shows them.
+        Some((path, hash)) => format!("script {path} (locked to {})", &hash.to_string()[10..]),
+        None => key.replacen('/', " ", 1),
+    }
 }
 
 /// What a viewer reads before approving an app's version to run as them (`run_approval`).
@@ -2572,16 +2580,17 @@ async fn get_app_run_approval(
     let mut runnables = inline.clone();
     runnables.extend(review.pins.iter().map(|(key, pin)| {
         let (kind, runnable_path) = key.split_once('/').unwrap_or(("script", key));
-        let link_path = match (kind, split_pinned_script(runnable_path)) {
-            ("script", Some((p, _))) => p,
-            _ => runnable_path,
+        let (runnable_path, hash) = match split_pinned_script(runnable_path) {
+            Some((path, hash)) if kind == "script" => (path, Some(hash.to_string())),
+            _ => (runnable_path, None),
         };
         AppRunnableView {
             kind: kind.to_string(),
             name: runnable_path.to_string(),
-            path: Some(link_path.to_string()),
+            path: Some(runnable_path.to_string()),
             language: None,
             content: None,
+            hash,
             deployed_by: pin.deployer.as_ref().map(|(by, _)| by.clone()),
         }
     }));
@@ -9820,7 +9829,7 @@ mod embed_token_tests {
 mod operator_app_tests {
     use super::{
         check_operator_composed_app, declared_runnables, require_isolation_unless_optional,
-        split_pinned_script, AppRunnableKind, BuilderAppWrite, Policy, ScriptHash,
+        runnable_label, split_pinned_script, AppRunnableKind, BuilderAppWrite, Policy, ScriptHash,
     };
     use windmill_common::error::Result;
     use windmill_common::worker::to_raw_value;
@@ -9847,6 +9856,10 @@ mod operator_app_tests {
             Some(("f/x/s", ScriptHash(0xab)))
         );
         assert_eq!(split_pinned_script("f/x/s"), None);
+        assert_eq!(
+            runnable_label("script/f/x/s@00000000000000ab"),
+            "script f/x/s (locked to 0000ab)"
+        );
     }
 
     fn path_runnable(path: &str, run_type: &str) -> serde_json::Value {

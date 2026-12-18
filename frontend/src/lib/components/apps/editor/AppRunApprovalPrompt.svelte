@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { AppService, type GetAppRunApprovalResponse, type Script } from '$lib/gen'
-	import { Alert, Button } from '$lib/components/common'
+	import { Alert, Badge, Button } from '$lib/components/common'
 	import HighlightCode from '$lib/components/HighlightCode.svelte'
+	import { truncateHash } from '$lib/utils'
 	import { ChevronDown, ChevronRight, ExternalLink, ShieldAlert } from 'lucide-svelte'
 
 	// Asked before a Viewer-mode app (or a raw app's SDK token) acts as the viewer, once per
@@ -135,11 +136,7 @@
 								<div class="flex items-center gap-2">
 									<span class="text-tertiary w-16 shrink-0">{runnable.kind}</span>
 									{#if runnable.path}
-										<!-- A script locked to a version is named `<path>@<hash>`: link that version. -->
-										{@const href = runnableHref(
-											runnable.kind,
-											runnable.name.split('@')[1] ?? runnable.path
-										)}
+										{@const href = runnableHref(runnable.kind, runnable.hash ?? runnable.path)}
 										{#if href}
 											<a
 												{href}
@@ -147,11 +144,14 @@
 												rel="noopener noreferrer"
 												class="inline-flex items-center gap-1 text-primary underline"
 											>
-												{runnable.name}
+												{runnable.path}
 												<ExternalLink size={12} />
 											</a>
 										{:else}
-											<span class="text-primary">{runnable.name}</span>
+											<span class="text-primary">{runnable.path}</span>
+										{/if}
+										{#if runnable.hash}
+											<Badge small>{truncateHash(runnable.hash)}</Badge>
 										{/if}
 										{#if runnable.deployed_by}
 											<span class="text-tertiary">deployed by {runnable.deployed_by}</span>

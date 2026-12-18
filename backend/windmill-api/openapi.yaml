@@ -17452,6 +17452,9 @@ paths:
                           type: string
                         content:
                           type: string
+                        hash:
+                          type: string
+                          description: The version a script runnable is locked to.
                         deployed_by:
                           type: string
                           description: Who deployed the version of a runnable named by path that would run.
