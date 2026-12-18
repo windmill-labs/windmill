@@ -398,8 +398,15 @@ async fn test_operators_draft_resources_and_variables(db: Pool<Postgres>) -> any
         .send()
         .await?;
     assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    // An operator's role cannot load secret values, its own included.
     let resp = c
         .get(format!("{api}/variables/get_value/u/operator/secret_draft"))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 403, "{}", resp.text().await?);
+    let resp = reqwest::Client::new()
+        .get(format!("{api}/variables/get_value/u/operator/secret_draft"))
+        .header("Authorization", "Bearer SECRET_TOKEN")
         .send()
         .await?;
     assert_eq!(resp.json::<String>().await?, "hunter2");

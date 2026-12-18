@@ -2,19 +2,11 @@
 	/**
 	 * The session chat's model button: a fixed ChatModelSettings config over the copilot's
 	 * own state — the workspace's configured models, the session's model/effort selection,
-	 * the custom-prompt editors, and the free-tier grant.
+	 * and the free-tier grant.
 	 */
-	import { User, Building2, Settings, ExternalLink } from 'lucide-svelte'
 	import ChatModelSettings from '../ChatModelSettings.svelte'
 	import { carriedReasoning, type ChatModelSettingsConfig } from '../chatModelSettings'
-	import type { Item } from '$lib/utils'
-	import {
-		applySavedWorkspaceCopilotInfo,
-		getUserCustomPrompts,
-		setUserCustomPrompts
-	} from '$lib/aiStore'
-	import { WorkspaceService, type AIProvider, type AIProviderModel } from '$lib/gen'
-	import { sendUserToast } from '$lib/toast'
+	import type { AIProvider, AIProviderModel } from '$lib/gen'
 	import { getAiChatManager } from './aiChatManagerContext'
 	import { getChatViewHost } from './chatViewHost'
 	import { thinkingPreferences } from './thinkingPreferences.svelte'
@@ -23,25 +15,9 @@
 		REASONING_OFF,
 		type ReasoningProviderModel
 	} from '../reasoningRegistry'
-	import {
-		useOperatingUser,
-		useOperatingWorkspace
-	} from '$lib/components/operatingWorkspace.svelte'
-
-	const operatingWorkspace = useOperatingWorkspace()
-	const operatingUser = useOperatingUser()
-	const actingUser = $derived(operatingUser.current)
-
-	let {
-		/** Whether this dropdown carries the custom-prompt entries. Off where the surface
-		 * has an assistant settings modal — its Instructions section owns them there, and
-		 * two ways in would drift. The home composer has no such modal, so it keeps them. */
-		promptSettings = true
-	}: { promptSettings?: boolean } = $props()
 
 	const aiChatManager = getAiChatManager()
 	const chatHost = getChatViewHost()
-	const AI_SETTINGS_HREF = '/workspace_settings?tab=ai'
 
 	// The model the next turn sends, so the label never names one the workspace does not offer.
 	let providerModel = $derived(
@@ -77,141 +53,6 @@
 		})
 	}
 
-	// ---- prompt parameters (User / Workspace custom prompts) ----
-	let mode = $derived(aiChatManager.mode)
-	let modalOpen = $state(false)
-	// Sticky, so the prompts modal mounts on first open and then stays for its close animation.
-	let promptsModalRequested = $state(false)
-	$effect(() => {
-		if (modalOpen) promptsModalRequested = true
-	})
-	let modalScope = $state<'user' | 'workspace'>('user')
-	let customPrompts = $state<Record<string, string>>({})
-	let initialPrompt = $state('')
-	// Snapshot of the mode the modal was opened for. The live chat mode can change
-	// while the modal is open (mode selector sits behind it), so all edit/save/reset
-	// operations must key off this snapshot, not the reactive `mode`.
-	let activeMode = $state(aiChatManager.mode)
-
-	let isAdmin = $derived(Boolean(actingUser?.is_admin || actingUser?.is_super_admin))
-	let modalReadOnly = $derived(modalScope === 'workspace' && !isAdmin)
-	let hasChanges = $derived((customPrompts[activeMode] ?? '') !== initialPrompt)
-
-	function openUserPrompt() {
-		activeMode = mode
-		initialPrompt = getUserCustomPrompts()[activeMode] ?? ''
-		customPrompts = { [activeMode]: initialPrompt }
-		modalScope = 'user'
-		modalOpen = true
-	}
-
-	// Seed from the same source save() writes to (the raw workspace ai_config). Non-admins
-	// can't read raw settings, so they see the effective prompt (read-only).
-	async function openWorkspacePrompt() {
-		activeMode = mode
-		modalScope = 'workspace'
-		if (!isAdmin) {
-			initialPrompt = chatHost.aiInfo?.customPrompts?.[activeMode] ?? ''
-		} else {
-			const workspace = $operatingWorkspace
-			try {
-				const settings = workspace ? await WorkspaceService.getSettings({ workspace }) : undefined
-				initialPrompt = settings?.ai_config?.custom_prompts?.[activeMode] ?? ''
-			} catch (err) {
-				// The effective prompt may hold the instance's too, so it must not seed an editor
-				// that saves to the workspace.
-				sendUserToast(`Failed to load workspace AI prompt: ${err}`, true)
-				return
-			}
-		}
-		customPrompts = { [activeMode]: initialPrompt }
-		modalOpen = true
-	}
-
-	function reset() {
-		customPrompts = { [activeMode]: initialPrompt }
-	}
-
-	async function save() {
-		const value = (customPrompts[activeMode] ?? '').trim()
-		if (modalScope === 'user') {
-			const prompts = getUserCustomPrompts()
-			if (value) {
-				prompts[activeMode] = value
-			} else {
-				delete prompts[activeMode]
-			}
-			setUserCustomPrompts(prompts)
-			initialPrompt = value
-			customPrompts = { [activeMode]: value }
-			sendUserToast('User AI prompt saved')
-			return
-		}
-
-		const workspace = $operatingWorkspace
-		if (!workspace) return
-		try {
-			// Saving prompts requires a full ai_config round-trip; fetch the current
-			// config so we don't clobber providers/models/etc.
-			const settings = await WorkspaceService.getSettings({ workspace })
-			const config = settings.ai_config ?? {}
-			const custom_prompts = { ...(config.custom_prompts ?? {}) }
-			if (value) {
-				custom_prompts[activeMode] = value
-			} else {
-				delete custom_prompts[activeMode]
-			}
-			const response = await WorkspaceService.editCopilotConfig({
-				workspace,
-				requestBody: { ...config, custom_prompts }
-			})
-			applySavedWorkspaceCopilotInfo(workspace, response.effective_ai_config)
-			initialPrompt = value
-			customPrompts = { [activeMode]: value }
-			sendUserToast('Workspace AI prompt saved')
-		} catch (err) {
-			sendUserToast(`Failed to save workspace AI prompt: ${err}`, true)
-			// Re-throw so AIPromptsModal keeps the modal open on a failed save.
-			throw err
-		}
-	}
-
-	// Prompt parameters, surfaced as a melt submenu. The menu keeps itself open on item
-	// click, so these actions close it explicitly before opening a modal.
-	function paramItems(close: () => void): Item {
-		return {
-			displayName: 'Parameters',
-			icon: Settings,
-			submenuItems: [
-				{
-					displayName: 'User prompt',
-					icon: User,
-					action: () => {
-						close()
-						openUserPrompt()
-					}
-				},
-				{
-					displayName: 'Workspace prompt',
-					icon: Building2,
-					action: () => {
-						close()
-						openWorkspacePrompt()
-					}
-				},
-				{
-					displayName: 'AI settings',
-					icon: Settings,
-					href: AI_SETTINGS_HREF,
-					hrefTarget: '_blank',
-					separatorTop: true,
-					hide: !isAdmin,
-					extra: externalLinkIcon
-				}
-			]
-		}
-	}
-
 	const config = $derived<ChatModelSettingsConfig>({
 		label: providerModel.model,
 		// "claude-sonnet-4-6" → "sonnet": the family is what tells Claude models apart at a
@@ -219,9 +60,6 @@
 		shortLabel: /^claude-([a-z]+)-/.exec(providerModel.model)?.[1],
 		title: 'Model & reasoning settings',
 		badge: freeTier && !freeTier.exhausted ? { text: 'Free', warn: freeRunningLow } : undefined,
-		// Off in a session: the assistant settings modal's Instructions section owns the
-		// prompt entries there, so the menu would offer the same thing twice.
-		topItems: promptSettings ? (close) => [paramItems(close)] : undefined,
 		sections: [
 			{
 				label: 'Model',
@@ -261,29 +99,4 @@
 	})
 </script>
 
-{#snippet externalLinkIcon()}
-	<ExternalLink size={14} class="shrink-0 text-secondary" />
-{/snippet}
-
 <ChatModelSettings {config} />
-
-{#if promptSettings && promptsModalRequested}
-	<!-- Dynamic, on first open: statically, the prompts modal pulls the whole chat manager into
-	     the home page. -->
-	{#await import('$lib/components/settings/AIPromptsModal.svelte') then AIPromptsModal}
-		<AIPromptsModal.default
-			bind:open={modalOpen}
-			bind:customPrompts
-			scope={modalScope}
-			modes={[activeMode]}
-			readOnly={modalReadOnly}
-			onSave={modalReadOnly ? undefined : save}
-			onReset={reset}
-			{hasChanges}
-			title={modalScope === 'user' ? 'User AI prompt' : 'Workspace AI prompt'}
-			target="body"
-			fixedHeight="sm"
-			settingsHref={isAdmin ? AI_SETTINGS_HREF : undefined}
-		/>
-	{/await}
-{/if}

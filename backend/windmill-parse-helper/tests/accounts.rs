@@ -17,6 +17,9 @@ fn setup() {
     let mut payers: HashMap<String, String> =
         team().map(|w| (w, "one-account".to_string())).collect();
     payers.insert("keeps-stopping".to_string(), "an-account".to_string());
+    // Workspaces missing from the map share one tenant with "elsewhere", whose waits are
+    // timed: a parse run to the time limit there would make that tenant heavy.
+    payers.insert("repeat".to_string(), "repeat-account".to_string());
     windmill_parse_helper::set_workspace_payers(payers);
 }
 

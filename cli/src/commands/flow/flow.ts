@@ -860,8 +860,8 @@ async function previewStep(
   }
 
   // The preprocessor module receives args via _ENTRYPOINT_OVERRIDE so the
-  // runner picks the preprocessor entrypoint (matches frontend behavior in
-  // copilot/chat/flow/core.ts).
+  // runner picks the preprocessor entrypoint (as the flow editor's step test
+  // does in components/ModuleTest.svelte).
   const args =
     stepId === "preprocessor"
       ? { _ENTRYPOINT_OVERRIDE: "preprocessor", ...baseArgs }

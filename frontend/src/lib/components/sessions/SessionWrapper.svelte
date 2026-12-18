@@ -908,7 +908,6 @@
 							<aiChatComponent.current
 								bind:this={aiChat}
 								hideHeader
-								hideModeSelector
 								wideLayout
 								stickyUserMessage
 								initialInstructions={draftText}

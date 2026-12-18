@@ -114,7 +114,8 @@ impl SchemaValidationRule {
                     let is_resource = val
                         .get("format")
                         .and_then(|f| f.as_str())
-                        .map(|f| f.starts_with("resource"))
+                        // A script's `AiProvider` input holds a resource's contents too.
+                        .map(|f| f.starts_with("resource") || f == "ai-script-provider")
                         .unwrap_or(false);
                     if !is_resource {
                         return Err(anyhow!(
@@ -762,6 +763,18 @@ mod tests {
         validator
             .validate(&value_to_rawvalue_map(args).unwrap())
             .expect("Validation should work for this");
+    }
+
+    #[test]
+    fn ai_provider_input_gets_a_validator() {
+        let schema = r#"{"$schema": "https://json-schema.org/draft/2020-12/schema", "properties": {"llm": {"type": "object", "format": "ai-script-provider"}}, "required": ["llm"]}"#;
+        let validator =
+            SchemaValidator::from_schema(schema).expect("an AiProvider input is accepted");
+        let args =
+            json!({"llm": {"kind": "openai", "resource": "$ai_settings", "model": "gpt-4o"}});
+        validator
+            .validate(&value_to_rawvalue_map(args).unwrap())
+            .unwrap();
     }
 
     #[test]

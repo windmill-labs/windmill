@@ -86,8 +86,6 @@ export function readOnlyChatViewHost(options: {
 		workModesAvailable: false,
 		workMode: AIWorkMode.BUILD,
 		setWorkMode: noop,
-		autoAcceptEditsActive: false,
-		autoAcceptEditsAvailable: false,
 		autoAcceptToolConfirmationsAvailable: false,
 		planModeAvailable: false,
 		attachedFiles: new AttachedFilesStore(),

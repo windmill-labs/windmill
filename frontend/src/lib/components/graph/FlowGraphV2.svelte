@@ -648,7 +648,6 @@
 
 		// Handle diff mode setup
 		if (diffBeforeFlow) {
-			diffManager.setEditMode(editMode)
 			diffManager.setBeforeFlow(diffBeforeFlow)
 			diffManager.setMarkRemovedAsShadowed(markRemovedAsShadowed)
 		} else if (moduleActions) {
@@ -669,7 +668,7 @@
 		diffManager.mergedFlow?.preprocessor_module ?? preprocessorModule
 	)
 
-	let canUseDiffDrawer = $derived(diffBeforeFlow || moduleActions || editMode)
+	let canUseDiffDrawer = $derived(diffBeforeFlow || moduleActions)
 
 	// Derived state for multi-select operations
 	let resolvedModuleIds = $derived(
@@ -1252,10 +1251,6 @@
 
 	export function zoomOut() {
 		viewportSynchronizer?.zoomOut()
-	}
-
-	export function getDiffManager() {
-		return diffManager
 	}
 
 	export function enableNotes() {

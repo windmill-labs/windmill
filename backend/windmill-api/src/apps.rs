@@ -5889,6 +5889,10 @@ pub struct ExecuteApp {
     /// Preview mode only: the inline runnable's `viewer_data_access` policy setting, which run
     /// mode reads from the deployed policy instead.
     pub viewer_data_access: Option<bool>,
+    /// Preview mode only: run the caller's own draft of the workspace script the runnable
+    /// names, as `/jobs/run/preview_flow` does for flow steps.
+    #[serde(default)]
+    pub use_drafts: bool,
 }
 
 fn digest(code: &str) -> String {
@@ -6642,6 +6646,8 @@ async fn execute_component(
     // Run mode only: the language and cache TTL of the deployed inline script the run resolves
     // to, which the job takes in place of the request's.
     let mut deployed_inline: Option<(ScriptLang, Option<i32>)> = None;
+    // Preview with `use_drafts`: the caller's draft a script runnable runs in place of the script.
+    let mut draft_code: Option<RawCode> = None;
 
     // Preview mode runs request-supplied code as a `Viewer`-mode job (the
     // app-editor equivalent of `/jobs/run/preview`), so it enforces the same
@@ -6694,6 +6700,16 @@ async fn execute_component(
                 ))
             })?;
             require_path_read_access_for_preview(authed, &Some(owner_path))?;
+        }
+        if payload.use_drafts && caps.code {
+            if let Some(r) = runnable
+                .as_ref()
+                .filter(|r| !r.is_flow() && r.hub_id().is_none() && !r.path().starts_with("hub/"))
+            {
+                draft_code = crate::draft_overlay::DraftOverlay::new(authed, &db, &user_db, &w_id)
+                    .script_code(r.path())
+                    .await?;
+            }
         }
     }
 
@@ -7302,6 +7318,12 @@ async fn execute_component(
                     None,
                     None,
                 )
+            }
+            // A script runnable whose draft runs in its place, in preview with `use_drafts`.
+            (Some(_), None, None) if draft_code.is_some() => {
+                let code = draft_code.take().expect("checked by the guard");
+                let tag = resolved_inline_tag(code.tag.clone());
+                (JobPayload::Code(code), tag, None)
             }
             // flow or script:
             (Some(runnable), None, None) => {
