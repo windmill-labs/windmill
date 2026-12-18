@@ -122,8 +122,9 @@ pub fn permissioned_as_max_len() -> usize {
 /// migration: changing a column's length fails every statement a live process prepared that
 /// returns it, until its connection closes.
 ///
-/// Postgres refuses to alter a column a view or a row-level-security policy reads, so those are
-/// dropped and recreated around it, in the same transaction. A longer `varchar` is a catalog
+/// Postgres refuses to alter a column a view or a row-level-security policy reads, so Windmill's
+/// own are dropped and recreated around it, in the same transaction. A view of the instance's
+/// own on the column blocks the widening. A longer `varchar` is a catalog
 /// change only: the table is not rewritten.
 pub async fn widen_job_principal_columns(db: &crate::DB) -> crate::error::Result<()> {
     if !job_principal_columns_widen_pending()
@@ -182,10 +183,19 @@ async fn widen_column_read_by_views_and_policies(
         .await?;
     let mut drop = Vec::new();
     let mut recreate = Vec::new();
-    // (view, options, owner when it is not the role running this, definition)
-    let views: Vec<(String, Option<String>, Option<String>, String)> = sqlx::query_as(
-        "SELECT DISTINCT c.oid::regclass::text, array_to_string(c.reloptions, ', '),
-            CASE WHEN c.relowner <> current_user::regrole THEN quote_ident(c.relowner::regrole::text) END,
+    // A view is only recreated when what is read here describes it whole: one of Windmill's own,
+    // owned by this role, with no option (`security_invoker`, `security_barrier`), column grant
+    // or grant option. Anything else could come back with different access to the rows under
+    // it, so the column is left narrow instead.
+    let views: Vec<(String, bool, String)> = sqlx::query_as(
+        "SELECT DISTINCT c.oid::regclass::text,
+            c.relname IN ('v2_as_queue', 'v2_as_completed_job')
+                AND c.relkind = 'v' AND c.reloptions IS NULL
+                AND pg_get_userbyid(c.relowner) = current_user
+                AND NOT EXISTS (SELECT 1 FROM pg_attribute va
+                    WHERE va.attrelid = c.oid AND va.attacl IS NOT NULL)
+                AND NOT EXISTS (SELECT 1 FROM aclexplode(c.relacl) g
+                    WHERE g.is_grantable AND g.grantee <> c.relowner),
             pg_get_viewdef(c.oid)
          FROM pg_depend d JOIN pg_rewrite r ON r.oid = d.objid AND d.classid = 'pg_rewrite'::regclass
          JOIN pg_class c ON c.oid = r.ev_class
@@ -196,28 +206,17 @@ async fn widen_column_read_by_views_and_policies(
     .bind(column)
     .fetch_all(&mut *tx)
     .await?;
-    for (view, options, owner, definition) in views {
-        let grants: Vec<(String, String)> = sqlx::query_as(
-            "SELECT CASE WHEN grantee = 'PUBLIC' THEN grantee ELSE quote_ident(grantee) END,
-                string_agg(privilege_type, ', ')
-             FROM information_schema.role_table_grants
-             WHERE (quote_ident(table_schema) || '.' || quote_ident(table_name))::regclass = $1::regclass
-             GROUP BY grantee",
-        )
-        .bind(&view)
-        .fetch_all(&mut *tx)
-        .await?;
+    let mut view_grants = Vec::new();
+    for (view, recreatable, definition) in views {
+        if !recreatable {
+            return Err(crate::error::Error::internal_err(format!(
+                "{table}.{column} cannot be widened while the view {view} reads it: drop that \
+                 view, and recreate it once the column is VARCHAR({JOB_PRINCIPAL_WIDTH})"
+            )));
+        }
+        view_grants.push((view.clone(), view_acl(&mut tx, &view).await?));
         drop.push(format!("DROP VIEW {view}"));
-        // `security_invoker` and `security_barrier` decide whose row-level security a view
-        // applies, as its owner does: none may be lost.
-        let options = options.map(|o| format!(" WITH ({o})")).unwrap_or_default();
-        recreate.push(format!("CREATE VIEW {view}{options} AS {definition}"));
-        for (grantee, privileges) in grants {
-            recreate.push(format!("GRANT {privileges} ON {view} TO {grantee}"));
-        }
-        if let Some(owner) = owner {
-            recreate.push(format!("ALTER VIEW {view} OWNER TO {owner}"));
-        }
+        recreate.push(format!("CREATE VIEW {view} AS {definition}"));
     }
     let policies: Vec<(String, String)> = sqlx::query_as(
         "SELECT format('DROP POLICY %I ON %I', p.policyname, p.tablename),
@@ -245,6 +244,20 @@ async fn widen_column_read_by_views_and_policies(
     for statement in drop.iter().chain([&alter]).chain(&recreate) {
         sqlx::query(statement).execute(&mut *tx).await?;
     }
+    // A new view takes the default privileges of today, which may grant more than the dropped
+    // one had: its grants are replaced by the original ones rather than added to.
+    for (view, grants) in view_grants {
+        for (grantee, _) in view_acl(&mut tx, &view).await? {
+            sqlx::query(&format!("REVOKE ALL ON {view} FROM {grantee}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        for (grantee, privileges) in grants {
+            sqlx::query(&format!("GRANT {privileges} ON {view} TO {grantee}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
     tx.commit().await?;
     // The ALTER dropped the column's planner statistics.
     if let Err(e) = sqlx::query(&format!("ANALYZE {table} ({column})"))
@@ -254,6 +267,21 @@ async fn widen_column_read_by_views_and_policies(
         tracing::warn!("could not analyze {table}.{column} after widening it: {e:#}");
     }
     Ok(())
+}
+
+/// The table-level grants of `view`, as (grantee, privileges) ready for a GRANT or REVOKE.
+async fn view_acl(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    view: &str,
+) -> crate::error::Result<Vec<(String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT CASE WHEN g.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(g.grantee)) END,
+            string_agg(g.privilege_type, ', ')
+         FROM pg_class c, aclexplode(c.relacl) g WHERE c.oid = $1::regclass GROUP BY g.grantee",
+    )
+    .bind(view)
+    .fetch_all(&mut **tx)
+    .await?)
 }
 
 /// Whether any account exists for `email`: a `password` row (deactivated ones
