@@ -6,15 +6,12 @@ import type WorkspaceScriptSettingsDrawer from './content/WorkspaceScriptSetting
 import type FlowEditorDrawer from './content/FlowEditorDrawer.svelte'
 import type { FlowState } from './flowState'
 import type { FlowBuilderWhitelabelCustomUi } from '../custom_ui'
-import type Editor from '../Editor.svelte'
-import type SimpleEditor from '../SimpleEditor.svelte'
 import type { StateStore } from '$lib/utils'
 import type { StepsInputArgs } from './stepsInputArgs.svelte'
 import type { Asset, AssetWithAccessType } from '../assets/lib'
 import type S3FilePicker from '../S3FilePicker.svelte'
 import type ResourceEditorDrawer from '../ResourceEditorDrawer.svelte'
 import type { ModulesTestStates } from '../modulesTest.svelte'
-import type { ButtonProp } from '$lib/components/diffEditorTypes'
 
 import type { SelectionManager } from '../graph/selectionUtils.svelte'
 import type { FlowPanelPreference } from './panelPlacement'
@@ -57,27 +54,8 @@ export type FlowInputEditorState = {
 	payloadData: Record<string, any> | undefined
 }
 
-export type CurrentEditor =
-	| ((
-			| {
-					type: 'script'
-					editor: Editor
-					showDiffMode: () => void
-					hideDiffMode: () => void
-					diffMode: boolean
-					lastDeployedCode: string | undefined
-					setDiffOriginal?: (code: string) => void
-					setDiffButtons?: (buttons: ButtonProp[]) => void
-			  }
-			| { type: 'iterator'; editor: SimpleEditor }
-	  ) & {
-			stepId: string
-	  })
-	| undefined
-
 export type FlowEditorContext = {
 	selectionManager: SelectionManager
-	currentEditor: Writable<CurrentEditor>
 	previewArgs: StateStore<Record<string, any>>
 	scriptEditorDrawer: Writable<ScriptEditorDrawer | undefined>
 	workspaceScriptSettingsDrawer: Writable<WorkspaceScriptSettingsDrawer | undefined>

@@ -212,6 +212,10 @@ pub const OTEL_TRACES_RETENTION_SECS_SETTING: &str = "otel_traces_retention_secs
 pub const APP_WORKSPACED_ROUTE_SETTING: &str = "app_workspaced_route";
 pub const HTTP_ROUTE_WORKSPACED_ROUTE_SETTING: &str = "http_route_workspaced_route";
 pub const HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING: &str = "http_route_default_allowed_origins";
+/// Whether a route flagged as a static website is served as a page of the instance's own
+/// origin. Unset means no: the site is then served under the same sandbox policy as a
+/// single-file static asset.
+pub const STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING: &str = "static_websites_on_instance_origin";
 pub const SECRET_BACKEND_SETTING: &str = "secret_backend";
 pub const EXTERNAL_SECRETS_SETTING: &str = "external_secrets";
 pub const MIN_KEEP_ALIVE_VERSION_SETTING: &str = "min_keep_alive_version";
@@ -591,6 +595,7 @@ use std::sync::atomic::AtomicBool;
 
 lazy_static::lazy_static! {
     pub static ref HTTP_ROUTE_WORKSPACED_ROUTE: AtomicBool = AtomicBool::new(false);
+    pub static ref STATIC_WEBSITES_ON_INSTANCE_ORIGIN: AtomicBool = AtomicBool::new(false);
     pub static ref DISABLE_PASSWORD_LOGIN: AtomicBool = AtomicBool::new(false);
     pub static ref REQUIRE_TOTP: AtomicBool = AtomicBool::new(false);
     pub static ref MCP_DISABLE_TOKEN_QUERY_PARAM: AtomicBool = AtomicBool::new(false);

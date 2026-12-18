@@ -23,17 +23,16 @@
 	import type { PickableProperties } from '$lib/components/flows/previousResults'
 	import type { Flow, Job } from '$lib/gen'
 	import type { Trigger } from '$lib/components/triggers/utils'
-	import FlowAIChat from '../copilot/chat/flow/FlowAIChat.svelte'
 	import {
 		AIChatManager,
-		aiChatManager as singletonAiChatManager,
-		AIMode
+		aiChatManager as singletonAiChatManager
 	} from '../copilot/chat/AIChatManager.svelte'
+	import { chatMemoryId } from '../copilot/chat/global/core'
+	import { getEditorStoragePath } from '$lib/components/editorStoragePathContext'
+	import { ApiError } from '$lib/gen'
 	import type { GraphModuleState } from '../graph'
 	import type { ModulesTestStates } from '../modulesTest.svelte'
 	import type { StateStore } from '$lib/utils'
-	import type { FlowOptions } from '../copilot/chat/ContextManager.svelte'
-	import { extractAllModules } from '../copilot/chat/shared'
 	import type { Snippet } from 'svelte'
 	import { Button } from '../common'
 	import { MousePointerClick, X } from 'lucide-svelte'
@@ -42,8 +41,9 @@
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
-	const { flowStore, selectionManager, pathStore, opWorkspace } =
+	const { flowStore, selectionManager, pathStore, opWorkspace, previewArgs } =
 		getContext<FlowEditorContext>('FlowEditorContext')
+	const editorStoragePath = getEditorStoragePath()
 	// Flow paths repeat across workspaces, and a session keeps every tab it has visited alive, so two
 	// editors can hold the same path at once. Both halves are needed to tell them apart.
 	let editorWorkspace = $derived(opWorkspace?.() ?? $operatingWorkspace)
@@ -283,18 +283,32 @@
 		}
 	})
 
+	// A session's flow test runs in the editor its draft is open in.
 	$effect(() => {
-		const options: FlowOptions = {
-			currentFlow: flowStore.val,
-			lastDeployedFlow: savedFlow,
-			lastSavedFlow: savedFlow?.draft,
-			path: savedFlow?.path,
-			modules: extractAllModules(flowStore.val.value.modules)
-		}
-		aiChatManager.flowOptions = options
+		if (disableAi) return
+		return aiChatManager.registerFlowEditor({
+			getStoragePath: () => editorStoragePath?.(),
+			testFlow: async (args, conversationId) => {
+				if (args) previewArgs.val = args
+				try {
+					return await onTestFlow?.(conversationId ?? chatMemoryId(flowStore.val.value))
+				} catch (e) {
+					// The flow chat is still answering in that conversation, and the server takes one
+					// turn at a time. Said plainly here: the raw refusal names a job the model has
+					// no use for.
+					if (e instanceof ApiError && e.status === 409) {
+						throw new Error(
+							'That chat is still answering an earlier message; wait for it to finish before testing again.'
+						)
+					}
+					throw e
+				}
+			}
+		})
 	})
 
-	// A new session can send its first message before the preview registers the active draft.
+	// Name the step and draft explicitly. A session can send its first message before
+	// the preview registers the active draft and chat has no implicit current step.
 	function stepInstructionsPrompt(moduleId: string, instructions: string): string {
 		const target = sessionOpen?.target
 		const flow =
@@ -311,19 +325,11 @@
 				}
 			})
 		}
-		if (!sessionScopedManager) {
-			aiChatManager.saveAndClear()
-			aiChatManager.changeMode(AIMode.FLOW)
-		}
 	})
 
 	onDestroy(() => {
-		aiChatManager.flowOptions = undefined
 		if (modalPanel) {
 			selectionManager.setOnSelectIntent(undefined)
-		}
-		if (!sessionScopedManager) {
-			aiChatManager.saveAndClear()
 		}
 	})
 
@@ -467,9 +473,6 @@
 					</div>
 				{/if}
 			</Pane>
-		{/if}
-		{#if !disableAi}
-			<FlowAIChat {flowModuleSchemaMap} {onTestFlow} />
 		{/if}
 	</Splitpanes>
 

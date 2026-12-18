@@ -123,6 +123,21 @@ Symbols, not line numbers, are cited: they drift less.
   route verdict is `check_route_layer` (`windmill-api-auth/src/auth.rs`), the function the auth
   extractor runs, plus the runnable scope of the run-by-path endpoints (`run_by_path_scope`); a
   handler that checks a scope of its own and is missing there gets an over-reported "allowed".
+- **Instance rights come from the account, never from `is_admin`.** `is_instance_admin` and
+  `require_instance_admin` (`windmill-api-auth/src/lib.rs`) are superadmin checks by email, as
+  `require_super_admin` is; `ApiAuthed::is_admin` is a claim about a workspace. Both JWT arms
+  (`jwt_` in `auth.rs`, `jwt_ext_` in `ee.rs`) therefore clear `is_admin` on a route that names no
+  workspace, and a JWT whose claims name workspaces (every one the server signs, and an external
+  one with `workspace_id`/`workspace_ids`) is held there to
+  `check_workspace_bound_token_for_global_route` (`scopes.rs`): the job-token list plus
+  `workspaces/users` and `workers/list`, which the session and MCP tools read, and `DELETE
+  workspaces/delete/{id}` for a workspace the token names (`delete_fork`). `jwt_workspace_binding`
+  (`auth.rs`) reads the binding by stripping prefixes exactly as the auth arms do, repeats
+  included, and holds a payload it cannot read as bound: a mismatch would let a token past the
+  list. A workspace-bound
+  `token` row resolves on no global route at all. `route_classes_tests.rs`
+  (`no_route_without_a_workspace_reads_the_admin_claim`) reads every router mounted outside
+  `/w/{workspace}` and fails when a handler reads the claim.
 - **`max_token_expiration_days`** caps `POST /users/tokens/create` and `tokens/impersonate`, by
   shortening the stored expiration (`cap_token_expiration`), never by refusing: `wmill user
   create-token` and the editor's language-server token pick a lifetime without reading the
@@ -170,12 +185,22 @@ Symbols, not line numbers, are cited: they drift less.
   account holds, since a session carries them all. A job started by such a token runs with its
   capped `is_admin` (and a `$WM_TOKEN` cannot reach `tokens/create`); but what the token deploys
   or schedules runs later as its owner (`fetch_authed_from_permissioned_as`), with every right of
-  the account, as with scoped tokens. Losing superadmin follows the owner without
-  help from the caller: the deferred trigger `password_superadmin_demote_tokens` clears the column
-  on every token of an address that, at commit, no longer has a superadmin `password` row
-  (demotion, deletion, an import's delete-and-reinsert), and evicts each through
-  `notify_token_invalidation`. An email change does not fire it, since SCIM's rename leaves the
-  tokens under the old address. A promotion grants it to no existing token. The MCP OAuth approve
+  the account but superadmin, as with scoped tokens. **A stored run identity is never a superadmin
+  acting**, whoever it names: triggers, apps and captures rebuild it with
+  `fetch_api_authed_from_permissioned_as`, which sets `super_admin_withheld`, and schedules, flow
+  steps and tasks lift custom tag restrictions only for the reserved internal identities
+  (`run_identity_lifts_tag_restrictions`). So where the custom tags are checked, only a superadmin
+  starting a job directly, from their session or a token minted with superadmin, may use a tag
+  reserved for other workspaces. A job whose tag was stored with a runnable (a deployed app's
+  components, a relock, a restart, handlers, asset subscribers, CI tests) goes through
+  `check_tag_reserved_for_push`, which judges only tags a workspace-restricted custom tag
+  covers; script and app deploys refuse such a tag up front. Every call of `push` either checks
+  or is listed, with its reason, in `windmill-queue/src/push_tag_sites_tests.rs`. Losing
+  superadmin follows the owner without help from the caller: the deferred trigger `password_superadmin_demote_tokens` clears the column on every
+  token of an address that, at commit, no longer has a superadmin `password` row (demotion,
+  deletion, an import's delete-and-reinsert), and evicts each through `notify_token_invalidation`.
+  An email change does not fire it, since SCIM's rename leaves the tokens under the old address.
+  A promotion grants it to no existing token. The MCP OAuth approve
   stores the `super_admin` and `admin` requests on its code and refresh rows, and each exchange
   re-checks `password`; `admin` is off unless the consent page's "Workspace admin rights" is on
   (rows approved before the column existed keep it on). A new path minting a token must ask the same questions, or it reaches a different
@@ -352,19 +377,37 @@ Symbols, not line numbers, are cited: they drift less.
 - **OAuth login** (`oauth2_ee.rs` `login_externally`, decision in `existing_login_decision`)
   matches an existing account by lowercased email only. Same provider → login; a
   `pending_oauth` account (see `PENDING_OAUTH_LOGIN_TYPE`) is **claimed** by the first login
-  whose address the provider itself asserted (an unverified mark refuses it on cloud only, as it
-  does every login there: `email_proven`; so on self-hosted, an IdP that lets users register an
-  address they do not own can claim an invite to it) — `login_type` becomes
+  whose address the provider itself asserted (an unverified mark refuses it on cloud, and for
+  GitHub and Google everywhere, as it does every login there: `email_proven`; so on
+  self-hosted, an IdP that lets users register an address they do not own can claim an invite
+  to it) — `login_type` becomes
   the client key and the hash is nulled; otherwise `require_preexisting_user_for_oauth` decides:
   on, *every* existing account is loggable-into by any provider; off, "exists but with a
   different login type". A new account gets `login_type = <client key>`.
 - **OAuth email trust**: `LoginUserInfo.email_verified` is read leniently (bool or
-  "true"/"false" strings) and refuses a login it marks unverified on cloud only; only GitHub is
-  filtered to `primary && verified`; a missing email is derived from the profile name only with
+  "true"/"false" strings, Google's `verified_email` too) and refuses a login it marks unverified
+  on cloud, and on self-hosted too for GitHub and Google (`unverified_email_allowed`), whose
+  accounts anyone can open; only GitHub is filtered to `primary && verified`. A missing flag is
+  accepted: Microsoft's Graph userinfo never sends one, which is why its login is bound to
+  tenants instead (below). A missing email is derived from the profile name only with
   `OAUTH_ALLOW_NAME_DERIVED_EMAIL` on self-hosted, as `<name>@windmill.dev` (spaces and `@`
   become `_`), and reaches `login_externally` with `email_asserted = false`. Never the verbatim
   name, even where an account holds that address: nothing tells an account created from a name
   apart from one created from an address the provider returned.
+- **Microsoft login tenants** (`windmill-common/src/oauth2.rs`, `EntraTenancy`): a login entry
+  whose authorize URL (the built-in one for `microsoft` without `login_config`) is on an Entra
+  sign-in host, whatever its key, must name its tenants (one keyed `microsoft` on another host,
+  such as Azure AD B2C, is not an Entra login):
+  the URLs' authority is a tenant id or verified domain, or `allowed_tenants` lists tenant ids
+  (the settings page writes `organizations` with the list for several). `/common`,
+  `/organizations` and `/consumers` without a list are refused when saved, through the settings
+  API and the declarative sync alike, except for an entry already stored that way, which keeps
+  working, raises one critical alert while it stays open, and shows a warning on the settings
+  page. At the callback the ID token's `tid` must be an admitted tenant and its `iss` that
+  tenant's; a verified-domain authority is resolved to its id through the authority's OpenID
+  discovery document (cached). The ID token is read unverified: it is the token endpoint's own
+  TLS response to the client's authenticated code redemption (OIDC Core 3.1.3.7). Without an
+  ID token a single named tenant is still enforced by Entra's tenant endpoint; a list needs one.
 - **SSO claim names** (`sso_email_claim`, `sso_username_claim`, instance-wide, OIDC and SAML
   alike): a configured claim absent from a login falls back to the protocol default (OIDC
   `email` and the chain above, SAML NameID; `preferred_username` / the SAML username list),

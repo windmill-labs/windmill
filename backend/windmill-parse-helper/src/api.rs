@@ -38,21 +38,50 @@ fn dispatch_blocking(
     }
     // A synchronous caller on a runtime thread hands that thread's other tasks to the rest of
     // the runtime while it waits, rather than holding them for up to the parse timeout.
-    let call = || pool::call(op, ctx, deadline);
+    let call = || pool::call(op, ctx, deadline, pool::CallOpts::default());
     let answer = match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(call)
         }
         _ => call(),
     };
+    answer_of(answer, false)
+}
+
+fn answer_of(
+    answer: Result<crate::protocol::Response, pool::Failure>,
+    extension: bool,
+) -> anyhow::Result<ParseOutput> {
     match answer {
         Ok(Ok(out)) => Ok(out),
         Ok(Err(chain)) => Err(rebuild_error(chain)),
         Err(failure) => Err(anyhow::Error::new(ParseStopped {
-            message: failure.message(config()),
+            message: failure.message_for(config(), extension),
             transient: failure.is_transient(),
+            time_limit: matches!(
+                failure,
+                pool::Failure::Timeout(_) | pool::Failure::Remembered(_)
+            ),
         })),
     }
+}
+
+/// Runs the operation registered as `name` on `input` in a helper process, stopped past
+/// `limit`, answering what it asks for with `host`. Blocks; call it off the async runtime's
+/// threads. Only with helper processes ([`is_isolated`](crate::is_isolated)).
+pub fn call_extension_blocking(
+    ctx: &ParseCtx<'_>,
+    name: &str,
+    input: String,
+    limit: Duration,
+    host: &mut (dyn FnMut(&str, &str) -> String + Send),
+) -> anyhow::Result<String> {
+    if !pool::isolated() {
+        anyhow::bail!("{name} runs only in helper processes, which are not enabled");
+    }
+    let op = ParseOp::Extension { name: name.to_string(), input };
+    let opts = pool::CallOpts { limit: Some(limit), host: Some(host) };
+    text(answer_of(pool::call(op, ctx, None, opts), true)?)
 }
 
 /// The parse was stopped before the parser answered: it ran over a limit, its process died, or
@@ -62,6 +91,7 @@ fn dispatch_blocking(
 pub struct ParseStopped {
     message: String,
     transient: bool,
+    time_limit: bool,
 }
 
 impl ParseStopped {
@@ -69,6 +99,12 @@ impl ParseStopped {
     /// budget ran out), as opposed to a stop this source causes every time.
     pub fn is_transient(&self) -> bool {
         self.transient
+    }
+
+    /// Whether the operation itself ran past its wall-clock limit (now, or a short while ago
+    /// for the same input), as opposed to waiting, a crash or its caller's budget.
+    pub fn is_time_limit(&self) -> bool {
+        self.time_limit
     }
 }
 

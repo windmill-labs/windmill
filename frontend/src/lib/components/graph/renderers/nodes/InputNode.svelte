@@ -36,12 +36,7 @@
 	let inputLabel = $derived(data.chatInputEnabled ? 'Chat message' : 'Input')
 </script>
 
-<DiffActionBar
-	moduleId="Input"
-	moduleAction={data.moduleAction}
-	{diffManager}
-	flowStore={flowEditorContext?.flowStore}
-/>
+<DiffActionBar moduleId="Input" moduleAction={data.moduleAction} {diffManager} />
 
 <NodeWrapper>
 	{#snippet children({ darkMode })}

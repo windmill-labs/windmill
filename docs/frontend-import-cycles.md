@@ -70,7 +70,7 @@ Cyclic chunk imports — this ships a runtime crash:
       lib/gen/core/ApiError.ts, ..., lib/gen/index.ts
    ->
   _app/immutable/chunks/BUOJL1Np.js
-      lib/gen/schemas.gen.ts, lib/components/copilot/chat/workspaceTools.ts, +42 more
+      lib/gen/schemas.gen.ts, lib/components/copilot/chat/global/core.ts, +42 more
    ->
   ...
 ```

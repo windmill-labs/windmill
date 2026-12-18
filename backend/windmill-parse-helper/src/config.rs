@@ -9,6 +9,7 @@ pub const MAX_MEMORY_ENV: &str = "PARSE_HELPER_MAX_MEMORY_MB";
 pub const QUEUE_TIMEOUT_ENV: &str = "PARSE_HELPER_QUEUE_TIMEOUT_SECS";
 pub const MAX_REQUEST_ENV: &str = "PARSE_HELPER_MAX_REQUEST_MB";
 pub const MAX_RESPONSE_ENV: &str = "PARSE_HELPER_MAX_RESPONSE_MB";
+pub const MAX_EXPRESSION_ENV: &str = "PARSE_HELPER_MAX_EXPRESSION_MB";
 pub const IDLE_TIMEOUT_ENV: &str = "PARSE_HELPER_IDLE_TIMEOUT_SECS";
 
 /// The slowest parse among ~16k hub scripts and repository fixtures took 10 ms (a 340 KB
@@ -20,6 +21,10 @@ const DEFAULT_QUEUE_TIMEOUT_SECS: u64 = 60;
 /// Sources are refused over 8 MiB before parsing; a request carries one plus its options.
 const DEFAULT_MAX_REQUEST_MB: u64 = 16;
 const DEFAULT_MAX_RESPONSE_MB: u64 = 64;
+/// An expression's values (step results, flow inputs) and its result travel in one request and
+/// one answer each, so they are sized as the step results flows pass around, past the 128 MiB
+/// the expression engine itself may hold.
+const DEFAULT_MAX_EXPRESSION_MB: u64 = 256;
 /// Helpers idle for this long are stopped, all but one, which keeps a parse after a quiet spell
 /// from waiting for a process to start.
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
@@ -33,6 +38,9 @@ pub struct Config {
     pub queue_timeout: Duration,
     pub max_request_bytes: usize,
     pub max_response_bytes: usize,
+    /// Each of an operation registered by the binary (an expression), its values, and its
+    /// result, in place of the two limits above.
+    pub max_expression_bytes: usize,
     pub idle_timeout: Duration,
 }
 
@@ -71,6 +79,9 @@ pub fn config() -> &'static Config {
         max_request_bytes: (env_u64(MAX_REQUEST_ENV).unwrap_or(DEFAULT_MAX_REQUEST_MB) as usize)
             .saturating_mul(1024 * 1024),
         max_response_bytes: (env_u64(MAX_RESPONSE_ENV).unwrap_or(DEFAULT_MAX_RESPONSE_MB) as usize)
+            .saturating_mul(1024 * 1024),
+        max_expression_bytes: (env_u64(MAX_EXPRESSION_ENV)
+            .unwrap_or(DEFAULT_MAX_EXPRESSION_MB) as usize)
             .saturating_mul(1024 * 1024),
         idle_timeout: Duration::from_secs(
             env_u64(IDLE_TIMEOUT_ENV)

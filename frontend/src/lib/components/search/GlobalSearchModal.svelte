@@ -510,13 +510,13 @@
 	function placeholderFromPrefix(text: string): string {
 		switch (text) {
 			case '':
-				return '   Search or type `?` for search options'
+				return 'Search or type `?` for search options'
 			case RUNS_PREFIX:
-				return '   Search across completed runs'
+				return 'Search across completed runs'
 			case LOGS_PREFIX:
-				return '   Search across completed runs'
+				return 'Search Windmill service logs'
 			case CONTENT_SEARCH_PREFIX:
-				return '   Search flows/scripts/apps by content'
+				return 'Search flows/scripts/apps by content'
 			default:
 				return ''
 		}
@@ -712,12 +712,17 @@
 							bind:value={searchTerm}
 							autocomplete="off"
 						/>
-						<label
-							for="quickSearchInput"
-							class="absolute top-1/2 left-2 transform -translate-y-1/2 pointer-events-none text-gray-400 transition-all duration-200 whitespace-pre text-xs"
-						>
-							{placeholderFromPrefix(searchTerm)}
-						</label>
+						<!-- The typed prefix is repeated invisibly, in the input's font, so the hint starts
+						     right after it whatever its width. -->
+						{#if placeholderFromPrefix(searchTerm)}
+							<label
+								for="quickSearchInput"
+								class="absolute top-1/2 left-3 -translate-y-1/2 pointer-events-none whitespace-pre flex items-baseline gap-1"
+							>
+								{#if searchTerm}<span class="invisible text-sm">{searchTerm}</span>{/if}
+								<span class="text-xs text-hint">{placeholderFromPrefix(searchTerm)}</span>
+							</label>
+						{/if}
 					</div>
 					{#if (itemMap[tab] ?? []).length === 0 && searchTerm.length > 0 && !$copilotInfo.workspaceDisabled}
 						<AskAiButton

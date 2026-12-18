@@ -16,7 +16,14 @@
 		type Job
 	} from '$lib/gen'
 	import { initHistory, redo, undo } from '$lib/history.svelte'
-	import { VERSION_PAGE_SIZE } from '$lib/components/diff_drawer'
+	import {
+		diffMenuLabel,
+		prepareDiff,
+		summarizeDiff,
+		VERSION_PAGE_SIZE,
+		type DiffSummary
+	} from '$lib/components/diff_drawer'
+	import EditorDiffButton from './EditorDiffButton.svelte'
 	import {
 		clearLinkedAgentTools,
 		linkedAgentToolsForScope,
@@ -41,7 +48,6 @@
 	import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 	import { Drawer } from '$lib/components/common'
 	import DeployOverrideConfirmationModal from '$lib/components/common/confirmationModal/DeployOverrideConfirmationModal.svelte'
-	import AIChangesWarningModal from '$lib/components/copilot/chat/flow/AIChangesWarningModal.svelte'
 
 	import { getContext, onDestroy, setContext, untrack, type Snippet } from 'svelte'
 	import PageHeaderContent from '$lib/components/PageHeaderContent.svelte'
@@ -49,7 +55,6 @@
 	import { pageHeader } from '$lib/components/pageHeaderRegistry.svelte'
 	import { writable } from 'svelte/store'
 	import CenteredPage from './CenteredPage.svelte'
-	import { Button } from './common'
 	import FlowEditor from './flows/FlowEditor.svelte'
 	import ScriptEditorDrawer from './flows/content/ScriptEditorDrawer.svelte'
 	import WorkspaceScriptSettingsDrawer from './flows/content/WorkspaceScriptSettingsDrawer.svelte'
@@ -75,16 +80,7 @@
 	import { setNoteEditorContext } from './graph/noteEditor.svelte'
 	import { GroupEditor, setGroupEditorContext } from './graph/groupEditor.svelte'
 	import { cleanFlow } from './flows/utils.svelte'
-	import {
-		DiffIcon,
-		HistoryIcon,
-		FileJson,
-		Settings,
-		Undo,
-		Redo,
-		Disc,
-		UserPlus
-	} from 'lucide-svelte'
+	import { HistoryIcon, FileJson, Settings, Undo, Redo, Disc, UserPlus } from 'lucide-svelte'
 	import { muteErrorHandlerMenuItem } from './details/errorHandlerToggle'
 	import { useDeployedItem } from './details/deployedItem.svelte'
 	import ShareDialog from './itemSettings/ShareDialog.svelte'
@@ -92,7 +88,6 @@
 		applyFirstDeployMembers,
 		type FirstDeployChoice
 	} from './itemSettings/FirstDeployDialog.svelte'
-	import ShareButton from './itemSettings/ShareButton.svelte'
 	import Awareness from './Awareness.svelte'
 	import { getAllModules } from './flows/flowExplorer'
 	import { type FlowCopilotContext } from './copilot/flow'
@@ -125,7 +120,6 @@
 	import { getUserExt } from '$lib/user'
 	import { Triggers } from './triggers/triggers.svelte'
 	import { StepsInputArgs } from './flows/stepsInputArgs.svelte'
-	import { aiChatManager } from './copilot/chat/AIChatManager.svelte'
 	import type { GraphModuleState } from './graph'
 	import { validateRetryConfig } from '$lib/utils'
 	import {
@@ -277,34 +271,23 @@
 	// stand down, since there is no room to run a flow beside its own name.
 	const phoneTopbar = $derived(ownsPageHeader && pageHeader.actionFold >= 2)
 
-	const diffEnabled = $derived(customUi?.topBar?.diff != false)
-	// Nothing to compare against until a deployed version exists.
-	const diffDisabled = $derived(!savedFlow || newFlow || savedFlow?.no_deployed === true)
-	const diffTitle = $derived(
-		diffDisabled ? 'Deploy this flow once to compare against the deployed version' : 'Diff'
-	)
+	const diffEnabled = $derived(!!diffDrawer && customUi?.topBar?.diff !== false)
+	let diffSummary = $state<DiffSummary>()
 	// The narrow bar (sessions) and the width-collapsed one have no room for a Diff
 	// button, so it moves into the menu ahead of Deployment History instead of
 	// dropping out of reach.
 	const diffInMenu = $derived(condensedHeader || compactTopbar || phoneTopbar)
 	const diffMenuItems: Item[] = $derived(
-		diffEnabled && diffInMenu
+		diffEnabled && diffSummary && diffInMenu
 			? [
 					{
-						displayName: 'Diff',
-						icon: DiffIcon,
-						action: () => openDiffDrawer(),
-						disabled: diffDisabled,
-						tooltip: diffDisabled ? diffTitle : undefined
+						displayName: diffMenuLabel(diffSummary),
+						action: () => openDiffDrawer()
 					}
 				]
 			: []
 	)
 	let confirmDeploymentCallback: (toDeploy: DraftChangesToDeploy) => void = () => {}
-
-	// AI changes warning modal
-	let aiChangesWarningOpen = $state(false)
-	let aiChangesConfirmCallback = $state<() => void>(() => {})
 
 	// Flow preview
 	let flowPreviewButtons: FlowPreviewButtons | undefined = $state()
@@ -375,22 +358,6 @@
 	const offersSharing = $derived(ownsPageHeader || inSessionPane)
 
 	setFlowPanelPlacementTelemetry(!inSessionPane)
-
-	function hasAIChanges(): boolean {
-		return aiChatManager.flowAiChatHelpers?.hasPendingChanges() ?? false
-	}
-
-	function withAIChangesWarning(callback: () => void) {
-		if (hasAIChanges()) {
-			aiChangesConfirmCallback = () => {
-				aiChatManager.flowAiChatHelpers?.rejectAllModuleActions()
-				callback()
-			}
-			aiChangesWarningOpen = true
-		} else {
-			callback()
-		}
-	}
 
 	export function getInitialAndModifiedValues(): SavedAndModifiedValue {
 		return {
@@ -573,9 +540,7 @@
 	}
 
 	async function deployFlow(deploymentMsg?: string) {
-		withAIChangesWarning(async () => {
-			await handleSaveFlowInternal(deploymentMsg)
-		})
+		void handleSaveFlowInternal(deploymentMsg)
 	}
 
 	let shareDialog: ShareDialog | undefined = $state()
@@ -609,7 +574,7 @@
 			await saveFlow(deploymentMsg)
 		} else {
 			// We need it for diff
-			await syncWithDeployed()
+			if (!(await syncWithDeployed())) return
 
 			if (
 				deployedValue &&
@@ -629,17 +594,18 @@
 		}
 	}
 	async function syncWithDeployed(opening?: number) {
-		const flow = await FlowService.getFlowByPath({
-			workspace: opWorkspace!,
-			// The draft row's own path, not `initialPath` — the route re-seeds that from
-			// the draft's `draft_path` so the topbar shows the pending name, which after
-			// someone renames the item still names the old location. Comparing against
-			// that fetches the row left behind there instead of the live one.
-			path: userDraftPath || initialPath
-		})
+		const path = deployedRowPath
+		if (!path) return false
+		const flow = await deployedItem.refetch()
 		// A superseded opening must not write these: the current one would then render
 		// and offer Take latest against the older head.
-		if (opening != null && !diffDrawer?.ownsOpening(opening)) return
+		if (path !== deployedRowPath || (opening != null && !diffDrawer?.ownsOpening(opening))) {
+			return false
+		}
+		if (!flow || !('value' in flow)) {
+			sendUserToast('Could not read the deployed flow', true)
+			return false
+		}
 		deployedValue = replaceFalseWithUndefined({
 			...flow,
 			edited_at: undefined,
@@ -651,6 +617,7 @@
 		// Names the deployed side of the diff. Without it the reader is shown two panes
 		// and told nothing about what the left one is.
 		deployedLabel = `Deployed${flow.version_id != null ? ` ${flow.version_id}` : ''}${flow.edited_by ? ` by ${flow.edited_by}` : ''} · latest`
+		return true
 	}
 
 	async function saveFlow(deploymentMsg?: string, toDeploy?: DraftChangesToDeploy): Promise<void> {
@@ -665,8 +632,8 @@
 					).values()
 				]
 			} catch (err: any) {
-				// This runs before the try below, and `withAIChangesWarning` invokes its callback without
-				// awaiting, so a rejection here would be unhandled: the button would do nothing at all,
+				// This runs before the try below, and `deployFlow` does not await the save, so a
+				// rejection here would be unhandled: the button would do nothing at all,
 				// with no toast and no `onDeployError`. Report it the way the rest of the save does.
 				// Deploying anyway is not the fallback — this throws only when an agent's unsaved changes
 				// cannot be read, which is exactly when the dialog must not claim there are none.
@@ -962,7 +929,7 @@
 	}
 
 	// Re-resolve linked agents whenever the set of links changes. Wholesale replacements — undo/redo,
-	// YAML or AI apply, session restore — swap `agent` without re-running initFlowState, and the step
+	// a YAML edit, an AI session's draft write, session restore — swap `agent` without re-running initFlowState, and the step
 	// editor only watches the step it is mounted on, so an unselected step would keep showing (and
 	// binding against) the previous agent's tools.
 	let linkedAgentRefs = $derived(
@@ -1116,7 +1083,6 @@
 
 	setContext<FlowEditorContext>('FlowEditorContext', {
 		selectionManager,
-		currentEditor: writable(undefined),
 		previewArgs: previewArgsStore,
 		scriptEditorDrawer,
 		workspaceScriptSettingsDrawer,
@@ -1346,7 +1312,7 @@
 	 *  list costs the picker, not the diff. */
 	/** Throws: the drawer says so and lets the reader ask for the same page again. */
 	async function fetchVersionPage(page: number) {
-		const path = userDraftPath || initialPath
+		const path = deployedRowPath
 		if (!opWorkspace || !path) return undefined
 		{
 			const history = await FlowService.getFlowHistory({
@@ -1408,25 +1374,24 @@
 	})
 
 	export async function openDiffDrawer() {
-		if (!savedFlow) return
+		if (!deployedRowPath) return
 		// The fetches below are awaited, so a reopen (or a path change, which remounts
 		// this editor but not the drawer) while they run must not have the older one
 		// land last. The drawer counts the openings for that reason.
 		const opening = diffDrawer?.beginOpening()
 		lastOpening = opening
 		if (opening == null) return
-		await syncWithDeployed(opening)
-		const currentDraftTriggers = structuredClone(triggersState.getDraftTriggersSnapshot())
+		if (!(await syncWithDeployed(opening)) || !deployedValue) return
 		// Blanking the drawer belongs to the opening that will fill it.
 		if (!diffDrawer?.ownsOpening(opening)) return
 		diffDrawer.openDrawer(opening)
-		const currentFlow = flowStore.val
+		const currentFlow = currentFlowDiff()
 		const versions = await deployedVersionOptions()
 		if (!diffDrawer?.ownsOpening(opening)) return
 		diffDrawer.setDiff(
 			{
 				mode: 'normal',
-				deployed: deployedValue ?? savedFlow,
+				deployed: deployedValue,
 				deployedLabel,
 				versions,
 				loadMoreVersions: moreVersionsLoader(),
@@ -1445,11 +1410,7 @@
 						workspace_id: undefined
 					})
 				},
-				current: {
-					...currentFlow,
-					path: $pathStore,
-					draft_triggers: currentDraftTriggers
-				},
+				current: currentFlow,
 				aiReview: opWorkspace
 					? { workspaceId: opWorkspace, kind: 'flow', path: $pathStore }
 					: undefined
@@ -1496,15 +1457,8 @@
 	function getMoreItems(): Item[] {
 		const leadingItems = [
 			...diffMenuItems,
-			...(ownsPageHeader
-				? [
-						{
-							displayName: 'Share',
-							icon: UserPlus,
-							disabled: neverDeployed,
-							action: openShare
-						}
-					]
+			...(offersSharing && deployedRowPath
+				? [{ displayName: 'Manage access', icon: UserPlus, action: openShare }]
 				: []),
 			...baseMenuItems
 		]
@@ -1547,13 +1501,50 @@
 	const deployedItem = useDeployedItem(
 		'flow',
 		() => opWorkspace,
-		() => deployedRowPath
+		() => deployedRowPath,
+		() => version ?? savedFlow?.version_id
 	)
 
-	function onCustomUiChange(
-		customUi: FlowBuilderWhitelabelCustomUi | undefined,
-		hasAiDiff: boolean
-	) {
+	function currentFlowDiff(): Value {
+		const deployed = deployedItem.current
+		return {
+			...flowStore.val,
+			path: $pathStore,
+			draft_path: undefined,
+			draft_triggers: triggersState.getDraftTriggersSnapshot(),
+			extra_perms: deployed?.extra_perms,
+			ws_error_handler_muted: deployed?.ws_error_handler_muted
+		}
+	}
+
+	const deployedDiff = $derived.by(() => {
+		const flow = deployedItem.current
+		return diffEnabled &&
+			flow &&
+			'value' in flow &&
+			flow.path === deployedRowPath &&
+			!flow.draft_only
+			? prepareDiff(flow, true).metadata
+			: undefined
+	})
+
+	$effect(() => {
+		const before = deployedDiff
+		if (!before || loading) {
+			diffSummary = undefined
+			return
+		}
+		// Nested edits must invalidate the timer without serializing the flow on each keystroke.
+		readFieldsRecursively({ ...flowStore.val, path: $pathStore })
+		readFieldsRecursively(triggersState.triggers)
+		const timer = setTimeout(() => {
+			const after = prepareDiff(currentFlowDiff(), true).metadata
+			diffSummary = summarizeDiff({ metadata: before }, { metadata: after })
+		}, 250)
+		return () => clearTimeout(timer)
+	})
+
+	function onCustomUiChange(customUi: FlowBuilderWhitelabelCustomUi | undefined) {
 		baseMenuItems = [
 			...(customUi?.topBar?.history != false
 				? [
@@ -1577,8 +1568,7 @@
 						{
 							displayName: 'Edit in YAML',
 							icon: FileJson,
-							action: () => yamlEditorDrawer?.openDrawer(),
-							disabled: hasAiDiff
+							action: () => yamlEditorDrawer?.openDrawer()
 						}
 					]
 				: []),
@@ -1655,8 +1645,7 @@
 		initialPath && initialPath != '' && opWorkspace && untrack(() => loadTriggers())
 	})
 	$effect.pre(() => {
-		const hasAiDiff = aiChatManager.flowAiChatHelpers?.hasPendingChanges() ?? false
-		customUi && untrack(() => onCustomUiChange(customUi, hasAiDiff))
+		customUi && untrack(() => onCustomUiChange(customUi))
 	})
 
 	export async function loadFlowState() {
@@ -1730,6 +1719,12 @@
 	const flowHasChanged = $derived(flowPreviewContent?.flowHasChanged())
 </script>
 
+{#snippet diffButton()}
+	{#if diffEnabled && diffSummary && !diffInMenu}
+		<EditorDiffButton summary={diffSummary} unifiedSize={headerBtnSize} onclick={openDiffDrawer} />
+	{/if}
+{/snippet}
+
 <HostWindow onkeydown={onKeyDown} />
 
 {@render children?.()}
@@ -1776,8 +1771,6 @@
 	}}
 	on:confirmed={handleDraftChangesConfirmed}
 />
-
-<AIChangesWarningModal bind:open={aiChangesWarningOpen} onConfirm={aiChangesConfirmCallback} />
 
 {#key renderCount}
 	{#if editRights.roleCanAuthor('flow')}
@@ -1858,36 +1851,11 @@
 							<Awareness />
 						{/if}
 						<Dropdown items={getMoreItems} size={headerBtnSize} fixedHeight={!condensedHeader} />
-						{#if diffEnabled && !diffInMenu}
-							<!-- A disabled <button> fires no pointer events, so a title/tooltip on
-						     it never shows on hover. pointer-events-none on the button lets the
-						     hover reach this titled wrapper instead. -->
-							<div title={diffTitle} class={diffDisabled ? 'flex cursor-not-allowed' : 'flex'}>
-								<Button
-									variant="default"
-									unifiedSize={headerBtnSize}
-									on:click={() => openDiffDrawer()}
-									disabled={diffDisabled}
-									btnClasses={diffDisabled ? 'pointer-events-none' : undefined}
-									title={diffTitle}
-									startIcon={{ icon: DiffIcon }}
-								>
-									Diff
-								</Button>
-							</div>
-						{/if}
+						{@render diffButton()}
 						{#if !compactTopbar}
 							{@render previewButtons()}
 						{/if}
 
-						{#if offersSharing}
-							<ShareButton
-								deployed={!neverDeployed}
-								iconOnly={compactTopbar}
-								unifiedSize={headerBtnSize}
-								onclick={openShare}
-							/>
-						{/if}
 						<DeployButton
 							bind:this={deployButton}
 							on:save={async ({ detail }) => await handleSaveFlow(detail)}
@@ -1981,37 +1949,12 @@
 					<Awareness />
 				{/if}
 				<Dropdown items={getMoreItems} size={headerBtnSize} fixedHeight={!condensedHeader} />
-				{#if diffEnabled && !diffInMenu}
-					<!-- A disabled <button> fires no pointer events, so a title/tooltip on
-						     it never shows on hover. pointer-events-none on the button lets the
-						     hover reach this titled wrapper instead. -->
-					<div title={diffTitle} class={diffDisabled ? 'flex cursor-not-allowed' : 'flex'}>
-						<Button
-							variant="default"
-							unifiedSize={headerBtnSize}
-							on:click={() => openDiffDrawer()}
-							disabled={diffDisabled}
-							btnClasses={diffDisabled ? 'pointer-events-none' : undefined}
-							title={diffTitle}
-							startIcon={{ icon: DiffIcon }}
-						>
-							Diff
-						</Button>
-					</div>
-				{/if}
+				{@render diffButton()}
 				{#if !compactTopbar && !phoneTopbar}
 					{@render previewButtons()}
 				{/if}
 
 				<OpenInSessionButton source={headerSessionOpen} />
-				{#if !phoneTopbar}
-					<ShareButton
-						deployed={!neverDeployed}
-						iconOnly={compactTopbar}
-						unifiedSize={headerBtnSize}
-						onclick={openShare}
-					/>
-				{/if}
 				<DeployButton
 					bind:this={deployButton}
 					on:save={async ({ detail }) => await handleSaveFlow(detail)}

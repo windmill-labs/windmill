@@ -86,7 +86,6 @@ import {
 	getAiAgentProviderCatalogForRefs
 } from '../flow/aiAgentProviderCatalog'
 import { formatAiAgentProvidersPrompt } from '../flow/aiAgentProviders'
-import {} from '../flow/inlineScriptsUtils'
 import { resourceTypeSyncBlock, searchNpmPackagesTool, type ResourceTypeSync } from '../script/core'
 import type { McpServer } from './mcpTools'
 import { logFeatureUsage } from '$lib/utils/featureUsage'
@@ -182,6 +181,7 @@ import {
 import { getWorkspaceRole, type RoleLookup } from '$lib/user'
 import { resourceTypesStore } from '$lib/components/resourceTypesStore'
 import { get } from 'svelte/store'
+import { appPublicUrls } from '$lib/components/itemSettings/appAccess'
 import {
 	canonicalDraftSideValue,
 	deployDraft as deployDraftToWorkspace,
@@ -682,8 +682,7 @@ const setFlowModuleCodeSchema = z.object({
 // Flow structure fields are taken as JSON strings rather than typed objects
 // because the underlying flow module schema is recursive (modules can contain
 // modules), which makes z.toJSONSchema emit $defs/$ref. Gemini's tools API
-// rejects those keywords ("Unknown name $ref/$defs"). Same trick as
-// set_flow_json in chat/flow/core.ts.
+// rejects those keywords ("Unknown name $ref/$defs").
 const writeFlowSchema = z.object({
 	path: z.string().describe('Workspace path of the flow, e.g. f/folder/name or u/user/name.'),
 	summary: z.string().optional().describe('Short human-readable summary.'),
@@ -8032,13 +8031,10 @@ async function deployDraft(
 				// An update keeps the deployed mode, so the exposure is stated from the stored row,
 				// never from the draft. What a runnable runs as is the server's to decide, so the
 				// note names who can reach the app and never an identity.
-				const storedMode = isUpdate
-					? (
-							await AppService.getAppLiteByPath({ workspace, path: targetPath }).catch(
-								() => undefined
-							)
-						)?.policy?.execution_mode
-					: policy.execution_mode
+				const stored = await AppService.getAppLiteByPath({ workspace, path: targetPath }).catch(
+					() => undefined
+				)
+				const storedMode = isUpdate ? stored?.policy?.execution_mode : policy.execution_mode
 				if (storedMode === 'anonymous') {
 					deployNote =
 						`${deployNote ? `${deployNote} ` : ''}This app is deployed as anonymous: its ` +
@@ -8059,6 +8055,16 @@ async function deployDraft(
 					deployNote =
 						`${deployNote ? `${deployNote} ` : ''}Its access mode could not be read back ` +
 						`after the deploy, so tell the user to check who can open the app.`
+				}
+				const urls = stored ? await appPublicUrls(workspace, stored) : {}
+				const links = [
+					urls.secret_url && `secret URL ${urls.secret_url}`,
+					urls.custom_url && `custom URL ${urls.custom_url}`
+				].filter(Boolean)
+				if (links.length) {
+					deployNote =
+						`${deployNote ? `${deployNote} ` : ''}It opens at its ${links.join(' and its ')}. ` +
+						`Give the user ${links.length === 1 ? 'this link' : 'these links'}, not its Windmill page.`
 				}
 				break
 			}

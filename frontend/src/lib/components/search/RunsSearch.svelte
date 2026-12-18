@@ -108,25 +108,46 @@
 	}
 </script>
 
-<div class="flex h-full p-2 divide-x">
-	{#if loadingCompletedRuns}
-		<div class="flex w-full justify-center items-center h-48">
-			<div class="text-primary text-center">
-				<Loader2 size={34} class="animate-spin" />
-			</div>
+{#snippet indexStatus()}
+	{#if indexMetadata?.indexed_until || indexMetadata?.lost_lock_ownership}
+		<div class="flex flex-row gap-1 items-center text-2xs text-secondary">
+			{#if indexMetadata?.indexed_until}
+				<span>
+					Most recently indexed job was created <TimeAgo
+						agoOnlyIfRecent
+						date={indexMetadata.indexed_until}
+					/>
+				</span>
+			{/if}
+			{#if indexMetadata?.lost_lock_ownership}
+				<Popover notClickable placement="top">
+					<AlertTriangle size={14} class="text-yellow-500" />
+					{#snippet text()}
+						The current indexer is no longer indexing new jobs. This is most likely because of an
+						ongoing deployment and indexing will resume once it's complete.
+					{/snippet}
+				</Popover>
+			{/if}
 		</div>
-	{:else if loadedRuns && loadedRuns.length > 0}
-		<div class="w-4/12 max-h-[70vh] flex flex-col">
-			<div class="text-primary text-xs">
+	{/if}
+{/snippet}
+
+{#if loadingCompletedRuns}
+	<div class="flex w-full justify-center items-center h-48">
+		<Loader2 size={24} class="animate-spin text-secondary" />
+	</div>
+{:else if loadedRuns && loadedRuns.length > 0}
+	<div class="flex flex-row max-h-[70vh]">
+		<div class="w-4/12 flex flex-col min-h-0 p-2">
+			<div class="px-2 pt-1 pb-2 text-2xs text-secondary">
 				{runSearchTotalCount} jobs matched the query
 			</div>
-			<div class="overflow-y-auto">
+			<div class="overflow-y-auto flex flex-col gap-0.5">
 				{#each loadedRuns ?? [] as r}
 					{#if r.search_id === 'opt:load_more_jobs'}
-						<div class="pt-4"></div>
 						{#if loadingMoreJobs}
-							<div class="pl-8 pb-8 text-primary text-center">
-								<Loader2 size={20} class="animate-spin" />
+							<div class="flex justify-center py-2">
+								<Loader2 size={16} class="animate-spin text-secondary" />
 							</div>
 						{:else}
 							<QuickMenuItem
@@ -136,18 +157,14 @@
 									const paginationOffset = runSearchTotalCount! - runSearchRemainingCount!
 									loadMoreJobs(searchTerm, paginationOffset)
 								}}
-								id={'opt:load_more_jobs'}
-								hovered={selectedItem && r?.search_id === selectedItem?.search_id}
-								containerClass="rounded-md px-2 py-1 my-2"
+								id="opt:load_more_jobs"
+								hovered={r === selectedItem}
+								containerClass="px-2 py-1.5"
 								bind:mouseMoved
 							>
 								{#snippet itemReplacement()}
-									<div
-										class="py-2 w-full flex flex-row items-center gap-4 transition-all text-secondary text-sm"
-									>
-										Some other {runSearchRemainingCount} jobs matched the query. Click to load more.
-										<!-- Load more ({runSearchRemainingCount} other) -->
-										<!-- {runSearchRemainingCount} more documents also matched -->
+									<div class="text-xs text-accent">
+										Load {runSearchRemainingCount} more
 									</div>
 								{/snippet}
 							</QuickMenuItem>
@@ -171,31 +188,24 @@
 								}
 							}}
 							id={r?.document.id[0]}
-							hovered={selectedItem && r?.search_id === selectedItem?.search_id}
-							icon={r?.icon}
-							containerClass="rounded-md px-2 py-1 my-2"
+							hovered={r === selectedItem}
+							containerClass="px-2 py-1.5"
 							bind:mouseMoved
 						>
 							{#snippet itemReplacement()}
-								<div class="w-full flex flex-row items-center gap-4 transition-all">
+								<div class="flex flex-row items-center gap-2 min-w-0">
 									<div
-										class="rounded-full w-2 h-2 {r?.document.success[0]
-											? 'bg-green-400'
-											: 'bg-red-400'}"
+										class="shrink-0 rounded-full w-2 h-2 {r?.document.success[0]
+											? 'bg-green-500'
+											: 'bg-red-500'}"
 									></div>
-									<div class="flex flex-col gap-2">
-										<div class="text-xs"> {r?.document.script_path} </div>
-										<div class="flex flex-row gap-2">
-											<div
-												class="whitespace-nowrap col-span-2 !text-primary !text-2xs overflow-hidden text-ellipsis flex-shrink text-center"
-											>
-												{displayDateOnly(new Date(r?.document.created_at[0]))}
-											</div>
-											<div
-												class="whitespace-nowrap col-span-2 !text-primary !text-2xs overflow-hidden text-ellipsis flex-shrink text-center"
-											>
-												<TimeAgo date={r?.document.created_at[0] ?? ''} />
-											</div>
+									<div class="flex flex-col gap-0.5 min-w-0">
+										<div class="text-xs font-semibold text-emphasis truncate">
+											{r?.document.script_path}
+										</div>
+										<div class="flex flex-row gap-2 text-2xs text-secondary whitespace-nowrap">
+											<span>{displayDateOnly(new Date(r?.document.created_at[0]))}</span>
+											<TimeAgo date={r?.document.created_at[0] ?? ''} />
 										</div>
 									</div>
 								</div>
@@ -205,83 +215,50 @@
 				{/each}
 			</div>
 		</div>
-		<div class="w-8/12 max-h-[70vh]">
-			{#if selectedItem === undefined}
-				Select a result to preview
-			{:else}
-				<div class="h-[95%] overflow-y-scroll">
+		<div class="w-8/12 flex flex-col min-h-0 border-l">
+			<div class="flex-1 min-h-0 overflow-y-auto p-4">
+				{#if selectedItem?.document === undefined}
+					<div class="text-xs text-hint">Select a result to preview</div>
+				{:else}
 					<!-- Dynamic: the job preview reaches the flow graph and monaco, and this search is
 					     part of the global search modal. -->
 					{#await import('../runs/JobRunsPreview.svelte') then JobPreview}
 						<JobPreview.default id={selectedItem?.document?.id[0]} workspace={selectedWorkspace} />
 					{/await}
+				{/if}
+			</div>
+			{#if indexMetadata?.indexed_until || indexMetadata?.lost_lock_ownership}
+				<div class="px-4 py-2 border-t">
+					{@render indexStatus()}
 				</div>
 			{/if}
-			<div class="flex flex-row pt-3 pl-4 items-center text-xs text-secondary">
-				{#if indexMetadata?.indexed_until}
-					<span class="px-2">
-						Most recently indexed job was created at <TimeAgo
-							agoOnlyIfRecent
-							date={indexMetadata.indexed_until || ''}
-						/>
-					</span>
-				{/if}
-				{#if indexMetadata?.lost_lock_ownership}
-					<Popover notClickable placement="top">
-						<AlertTriangle size={16} class="text-gray-500" />
-						{#snippet text()}
-							The current indexer is no longer indexing new jobs. This is most likely because of an
-							ongoing deployment and indexing will resume once it's complete.
-						{/snippet}
-					</Popover>
-				{/if}
-			</div>
 		</div>
-	{:else}
-		<div class="flex flex-col h-full w-full justify-center items-center h-48">
-			<div class="text-primary text-center">
-				{#if searchTerm === ''}
-					<div class="text-2xl font-bold">Enter your search terms</div>
-					<div class="text-sm">Start typing to do full-text search across completed runs</div>
-				{:else}
-					<div class="text-2xl font-bold">No runs found</div>
-					<div class="text-sm">There were no completed runs that match your query</div>
-				{/if}
-				<div class="text-sm">
-					Note that new runs might take a while to become searchable (by default ~5min).
-					{#if indexMetadata?.max_index_time_window_secs}
-						Search only covers the last {Math.round(
-							indexMetadata.max_index_time_window_secs / 86400
-						)} day(s), configurable in instance settings under Indexer.
-					{/if}
+	</div>
+{:else}
+	<div class="flex flex-col gap-4 items-center px-8 py-12 text-center">
+		<div class="flex flex-col gap-1 items-center">
+			{#if searchTerm === ''}
+				<div class="text-sm font-semibold text-emphasis">Enter your search terms</div>
+				<div class="text-xs text-secondary">
+					Start typing to do full-text search across completed runs
 				</div>
-				{#if !$enterpriseLicense}
-					<div class="py-6"></div>
-
-					<Alert title="This is an EE feature" type="warning">
-						Full-text search on jobs is only available on EE.
-					</Alert>
-				{/if}
-			</div>
-			<div class="flex flex-row pt-10 text-xs text-secondary">
-				{#if indexMetadata?.indexed_until}
-					<span class="px-2">
-						Most recently indexed job was created at <TimeAgo
-							agoOnlyIfRecent
-							date={indexMetadata.indexed_until}
-						/>
-					</span>
-				{/if}
-				{#if indexMetadata?.lost_lock_ownership}
-					<Popover notClickable placement="top">
-						<AlertTriangle size={16} class="text-gray-500" />
-						{#snippet text()}
-							The current indexer is no longer indexing new jobs. This is most likely because of an
-							ongoing deployment and indexing will resume once it's complete.
-						{/snippet}
-					</Popover>
-				{/if}
-			</div>
+			{:else}
+				<div class="text-sm font-semibold text-emphasis">No runs found</div>
+				<div class="text-xs text-secondary">There were no completed runs that match your query</div>
+			{/if}
 		</div>
-	{/if}
-</div>
+		<div class="text-2xs text-hint max-w-md">
+			New runs might take a while to become searchable (by default ~5min).
+			{#if indexMetadata?.max_index_time_window_secs}
+				Search only covers the last {Math.round(indexMetadata.max_index_time_window_secs / 86400)}
+				day(s), configurable in instance settings under Indexer.
+			{/if}
+		</div>
+		{#if !$enterpriseLicense}
+			<Alert title="This is an EE feature" type="warning" class="text-left">
+				Full-text search on jobs is only available on EE.
+			</Alert>
+		{/if}
+		{@render indexStatus()}
+	</div>
+{/if}
