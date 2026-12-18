@@ -114,11 +114,13 @@
 	import DraftChangesConfirmationModal from './common/confirmationModal/DraftChangesConfirmationModal.svelte'
 	import {
 		agentDraftCanWrite,
+		settleAgentDraft,
 		linkedAgentPaths,
 		loadLinkedAgentDrafts,
 		type LinkedAgentDraft
 	} from './flows/linkedAgentDrafts'
 	import { agentDraftDeployRefusal } from './flows/agentDraft.svelte'
+	import { agentEditorTarget } from './flows/agentEditorStore.svelte'
 	import { markAgentWritten } from './flows/agentEditorStore.svelte'
 	import { logReusableAgentUsage } from './flows/agentTelemetry'
 	import { deployDraft } from '$lib/utils_draft_deploy'
@@ -1095,6 +1097,21 @@
 	$effect(() => {
 		linkedDraftKey
 		untrack(() => void linkedDrafts.refresh())
+	})
+	// Editing a linked agent writes its draft without changing the flow: look again once the agent
+	// editor closes and its pending save has landed.
+	let editedAgent: string | undefined
+	$effect(() => {
+		const open = agentEditorTarget()?.path
+		const closed = editedAgent
+		editedAgent = open
+		if (open || !closed || !opWorkspace) return
+		const ws = opWorkspace
+		untrack(() => {
+			void settleAgentDraft(closed, ws)
+				.catch(() => {})
+				.then(() => linkedDrafts.refresh())
+		})
 	})
 
 	setContext<FlowEditorContext>('FlowEditorContext', {

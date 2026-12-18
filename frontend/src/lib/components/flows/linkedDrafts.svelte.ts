@@ -1,6 +1,6 @@
 import { getContext, setContext } from 'svelte'
-import { DraftService, type FlowValue } from '$lib/gen'
-import { UserDraft } from '$lib/userDraft.svelte'
+import { DraftService, type FlowModule, type FlowValue } from '$lib/gen'
+import { discardDraft } from '$lib/utils_draft_deploy'
 
 export type LinkedDraftKind = 'script' | 'agent'
 
@@ -27,14 +27,9 @@ export class LinkedDrafts {
 	async discard(kind: LinkedDraftKind, path: string): Promise<void> {
 		const workspace = this.workspace()
 		if (!workspace) return
-		const itemKind = kind === 'agent' ? 'resource' : 'script'
-		try {
-			await DraftService.updateDraft({ workspace, kind: itemKind, path, requestBody: {} })
-			// The row is gone; an editor cell in this tab would otherwise keep answering with it.
-			UserDraft.forgetLocal(itemKind, path, { workspace })
-		} finally {
-			await this.refresh()
-		}
+		const result = await discardDraft(kind === 'agent' ? 'resource' : 'script', path, workspace)
+		await this.refresh()
+		if (!result.success) throw new Error(result.error)
 	}
 
 	async refresh(): Promise<void> {
@@ -65,19 +60,35 @@ export function getLinkedDraftsContext(): LinkedDrafts | undefined {
 	return getContext<LinkedDrafts | undefined>(CONTEXT_KEY)
 }
 
-/** Every path a step of this flow names that could have a draft, as one string to react on: the
- *  linked set only changes when one of these does. */
+/** The workspace script this step would run from a draft, by the server's rule
+ *  (`swappable_script`): a pinned hash, a hub script, a step handed the flow input as is, or one
+ *  running the script's preprocessor runs the deployed version. */
+export function draftableScriptPath(module: FlowModule): string | undefined {
+	const v = module.value
+	if (v.type !== 'script' || v.path.startsWith('hub/')) return undefined
+	// Neither key is in the client's types: steps written as YAML or by an AI can carry them.
+	const loose = module as {
+		apply_preprocessor?: boolean
+		value: { pass_flow_input_directly?: boolean }
+	}
+	if (v.hash || loose.value.pass_flow_input_directly || loose.apply_preprocessor) return undefined
+	return v.path
+}
+
+/** Every path a step of this flow names that could have a draft, with what decides whether it is
+ *  swapped, as one string to react on: the linked set only changes when one of these does. */
 export function linkedDraftCandidates(value: FlowValue | undefined): string {
 	const out: string[] = []
 	const visit = (node: unknown) => {
 		if (Array.isArray(node)) return node.forEach(visit)
 		if (!node || typeof node !== 'object') return
-		const v = node as Record<string, unknown>
-		// A pinned hash opts the step out, so pinning or unpinning has to refresh too.
-		if (v.type === 'script' && typeof v.path === 'string')
-			out.push(`script:${v.path}:${v.hash ?? ''}`)
-		if (v.type === 'aiagent' && typeof v.agent === 'string') out.push(`agent:${v.agent}`)
-		for (const child of Object.values(v)) visit(child)
+		const m = node as Record<string, any>
+		const v = m.value
+		if (v && typeof v === 'object' && typeof m.id === 'string') {
+			if (v.type === 'script') out.push(`script:${draftableScriptPath(m as FlowModule) ?? ''}`)
+			if (v.type === 'aiagent' && typeof v.agent === 'string') out.push(`agent:${v.agent}`)
+		}
+		for (const child of Object.values(m)) visit(child)
 	}
 	visit(value)
 	return out.sort().join('\n')

@@ -3,7 +3,7 @@
 	import type { FlowModule, Job } from '$lib/gen'
 	import { createEventDispatcher, getContext } from 'svelte'
 	import FlowModuleSchemaItem from './FlowModuleSchemaItem.svelte'
-	import { getLinkedDraftsContext } from '../linkedDrafts.svelte'
+	import { draftableScriptPath, getLinkedDraftsContext } from '../linkedDrafts.svelte'
 	import { normalizeAgentRef } from '../linkedAgentDrafts'
 	import FlowModuleIcon from '../FlowModuleIcon.svelte'
 	import { prettyLanguage } from '$lib/common'
@@ -111,13 +111,12 @@
 
 	let linkedDraft = $derived.by(() => {
 		const v = mod.value
-		const ref =
-			// A pinned hash runs that version, even when another step of the same script takes the draft.
-			v.type === 'script' && !v.hash
-				? { kind: 'script' as const, path: v.path }
-				: v.type === 'aiagent' && v.agent
-					? { kind: 'agent' as const, path: normalizeAgentRef(v.agent) }
-					: undefined
+		const scriptPath = draftableScriptPath(mod)
+		const ref = scriptPath
+			? { kind: 'script' as const, path: scriptPath }
+			: v.type === 'aiagent' && v.agent
+				? { kind: 'agent' as const, path: normalizeAgentRef(v.agent) }
+				: undefined
 		return ref && linkedDrafts?.has(ref.kind, ref.path) ? ref : undefined
 	})
 

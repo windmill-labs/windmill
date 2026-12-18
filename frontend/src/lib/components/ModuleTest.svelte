@@ -12,7 +12,7 @@
 	} from '$lib/gen'
 	import { getScriptByPath } from '$lib/scripts'
 	import { getContext, untrack } from 'svelte'
-	import { getLinkedDraftsContext } from './flows/linkedDrafts.svelte'
+	import { draftableScriptPath, getLinkedDraftsContext } from './flows/linkedDrafts.svelte'
 	import type { FlowEditorContext } from './flows/types'
 	import JobLoader, { type Callbacks } from './JobLoader.svelte'
 	import { getStepHistoryLoaderContext } from './stepHistoryLoader.svelte'
@@ -149,24 +149,27 @@
 				{ onBehalfOf }
 			)
 		} else if (val.type == 'script') {
+			// The step's badge says a flow test takes the user's draft of this script; its own test does too.
+			const draftPath = draftableScriptPath(mod)
+			const draft =
+				draftPath && linkedDrafts?.has('script', draftPath)
+					? ((await DraftService.getOwnDraft({ workspace: opWs!, kind: 'script', path: draftPath }))
+							?.value as { content?: string; language?: Script['language']; tag?: string } | undefined)
+					: undefined
+			// Read for its run-as identity only when a draft stands in, and a draft may have nothing deployed.
 			const script = val.hash
 				? await ScriptService.getScriptByHash({ workspace: opWs!, hash: val.hash })
-				: await getScriptByPath(val.path, opWs)
-			// The step's badge says a flow test takes the user's draft of this script; its own test does too.
-			const draft =
-				!val.hash && linkedDrafts?.has('script', val.path)
-					? ((
-							await DraftService.getOwnDraft({ workspace: opWs!, kind: 'script', path: val.path })
-						)?.value as { content?: string; language?: Script['language']; tag?: string } | undefined)
-					: undefined
+				: draft
+					? await getScriptByPath(val.path, opWs).catch(() => undefined)
+					: await getScriptByPath(val.path, opWs)
 			await jobLoader?.runPreview(
 				val.path,
-				draft?.content ?? script.content,
-				draft?.language ?? script.language,
+				draft?.content ?? script?.content ?? '',
+				(draft?.language ?? script?.language)!,
 				mod.id === 'preprocessor' ? { _ENTRYPOINT_OVERRIDE: 'preprocessor', ...args } : args,
-				flowStore?.val?.tag ?? (val.tag_override ? val.tag_override : (draft?.tag ?? script.tag)),
-				draft ? undefined : script.lock,
-				draft ? undefined : (val.hash ?? script.hash),
+				flowStore?.val?.tag ?? (val.tag_override ? val.tag_override : (draft?.tag ?? script?.tag)),
+				draft ? undefined : script?.lock,
+				draft ? undefined : (val.hash ?? script?.hash),
 				callbacks,
 				previewBase,
 				undefined,
@@ -176,8 +179,8 @@
 					onBehalfOf:
 						previewOnBehalfOf(
 							operatingUser.current,
-							script.on_behalf_of,
-							script.on_behalf_of_email
+							script?.on_behalf_of,
+							script?.on_behalf_of_email
 						) ?? onBehalfOf
 				}
 			)
