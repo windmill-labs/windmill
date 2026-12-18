@@ -8783,7 +8783,8 @@ paths:
         - name: decrypt_secret
           description: |
             ask to decrypt secret if this variable is secret
-            (if not secret no effect, default: true)
+            (if not secret no effect). Defaults to true when the caller's role may load
+            secret values, false otherwise; true is refused for a role that may not.
           in: query
           schema:
             type: boolean
