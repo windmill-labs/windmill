@@ -4,19 +4,11 @@
 	import MetadataGen from '$lib/components/copilot/MetadataGen.svelte'
 	import IconedPath from '$lib/components/IconedPath.svelte'
 	import { ScriptService, type FlowModuleValue } from '$lib/gen'
-	import {
-		ArrowUpCircle,
-		Flag,
-		GitFork,
-		Lock,
-		Pen,
-		RefreshCw,
-		Settings,
-		Unlock
-	} from 'lucide-svelte'
+	import { Flag, GitFork, Pen, Settings } from 'lucide-svelte'
 	import { createEventDispatcher, getContext, untrack } from 'svelte'
 	import type { FlowEditorContext } from '../types'
 	import FlowPanelChrome from './FlowPanelChrome.svelte'
+	import { scriptHashItems } from './scriptHashItems'
 	import type { FlowBuilderWhitelabelCustomUi } from '$lib/components/custom_ui'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import { hubBaseUrlStore } from '$lib/stores'
@@ -156,38 +148,14 @@
 				action: () => dispatch('fork')
 			})
 		}
-		if (pinnedHash) {
-			if (latestHash && latestHash !== pinnedHash) {
-				items.push({
-					displayName: 'Update to latest hash',
-					icon: ArrowUpCircle,
-					separatorTop: items.length > 0,
-					action: () => {
-						dispatch('setHash', latestHash)
-						dispatch('reload')
-					}
-				})
-			}
-			items.push({
-				displayName: 'Unlock hash',
-				icon: Unlock,
-				tooltip: 'Always use the latest deployed version at that path',
-				separatorTop: items.length > 0 && !items.at(-1)?.separatorTop,
-				action: () => dispatch('setHash', undefined)
-			})
-		} else if (latestHash) {
-			items.push({
-				displayName: 'Lock hash',
-				icon: Lock,
-				tooltip: 'Always use this specific version',
-				separatorTop: items.length > 0,
-				action: () => dispatch('setHash', latestHash)
-			})
-			items.push({
-				displayName: 'Reload latest hash',
-				icon: RefreshCw,
-				action: () => dispatch('reload')
-			})
+		const [firstHashItem, ...otherHashItems] = scriptHashItems({
+			pinnedHash,
+			latestHash,
+			onSetHash: (hash) => dispatch('setHash', hash),
+			onReload: () => dispatch('reload')
+		})
+		if (firstHashItem) {
+			items.push({ ...firstHashItem, separatorTop: items.length > 0 }, ...otherHashItems)
 		}
 		if (hubVersionId) {
 			items.push({

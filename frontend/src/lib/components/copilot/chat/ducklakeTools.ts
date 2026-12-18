@@ -13,8 +13,7 @@ import { runOnServer } from './global/backendSessionTools'
  * with role-appropriate next steps) instead of silently producing a pipeline that
  * cannot run. `list_data_metrics` reads the declarations recorded against those
  * lake tables, not the tables themselves. Both are plain reads gated only by
- * workspace membership, so they need no app context and belong in the global tool
- * set.
+ * workspace membership, so they need no app context.
  */
 
 const NO_DUCKLAKES_CONFIGURED_MESSAGE =
@@ -54,7 +53,7 @@ const listDataMetricsToolDef = createToolDef(
 	'List the measures and dimensions declared on DuckLake tables (from `// measure` / `// dimension` annotations in deployed scripts). Call this before writing any aggregate query over a DuckLake table: a declared measure is the canonical definition of that number, and reproducing it yourself silently disagrees with it (a `revenue` measure typically excludes refunds or test rows). Use each returned `expr` verbatim, and when a measure has a `filter` write it as `expr FILTER (WHERE filter)` so measures with different predicates share one GROUP BY. Only declarations whose producing script you can read are returned, so what comes back is never proof of what exists: if the number you need is not here you may still write your own aggregate, but say that you found no declared measure for it rather than implying none exists.'
 )
 
-/** The workspace DuckLake tools, for registration in global mode. */
+/** The workspace DuckLake tools. */
 export function getDucklakeTools(): SessionTool<{}>[] {
 	return [
 		{

@@ -425,9 +425,7 @@
 		onTranscriptScroll={handleTranscriptScroll}
 		pastChats={[]}
 		selectedContext={[]}
-		availableContext={[]}
 		hideHeader
-		hideModeSelector
 		{wideLayout}
 		{emptyHint}
 		footerSettings={modalSchema || showModelButton || extraSettings || mcpInputs.length > 0

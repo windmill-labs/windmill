@@ -473,7 +473,7 @@ const requestSecretSchema = z.object({
 		)
 })
 
-// Matches the per-mode cap enforced by the prompt-settings UI (AIPromptsModal) and
+// Matches the cap enforced by the prompt-settings UI (CustomPromptField) and
 // the backend workspace prompt (MAX_CUSTOM_PROMPT_LENGTH).
 export const MAX_USER_INSTRUCTIONS_LENGTH = 5000
 
@@ -531,7 +531,7 @@ const updateUserInstructionsSchema = z.object({
 	operation: z
 		.enum(['append', 'replace'])
 		.describe(
-			'What to do with your personal Global instructions. \'append\' adds a new instruction to the end (use for "remember this" / "always do X"). \'replace\' performs an exact find-and-replace to edit or remove existing text (use for "change X" / "stop doing Y"); set new_string to "" to remove.'
+			'What to do with your personal instructions. \'append\' adds a new instruction to the end (use for "remember this" / "always do X"). \'replace\' performs an exact find-and-replace to edit or remove existing text (use for "change X" / "stop doing Y"); set new_string to "" to remove.'
 		),
 	text: z
 		.string()
@@ -1229,7 +1229,7 @@ const backendRunnableSchema = z
 			)
 	})
 	.describe(
-		'Backend runnable shape: same as in app mode. Inline runnables carry their script content; path runnables reference an existing workspace/hub item.'
+		'Backend runnable shape. Inline runnables carry their script content; path runnables reference an existing workspace/hub item.'
 	)
 
 const readAppFileSchema = z.object({
@@ -2371,18 +2371,18 @@ async function guestAccessIsLive(workspace: string): Promise<boolean | undefined
 	return !!usage.available
 }
 
-// The get_instructions builders below add global mode's tools and draft rules on top of the shared
+// The get_instructions builders below add the chat's tools and draft rules on top of the shared
 // reference each ends with. Windmill domain guidance belongs in that reference
-// (system_prompts/base, shared with the other chat modes and the CLI's skills), not here.
+// (system_prompts/base, shared with the CLI's skills), not here.
 function getScriptInstructions(language: ScriptLang | undefined): string {
 	const selected = language ?? 'bun'
 	const note = language
 		? ''
 		: `\n- No script language was provided. Default to \`bun\` only for new TypeScript scripts; if the user requested another language or you read an existing script, call get_instructions again with that language.`
 
-	return `# Global draft script instructions
+	return `# Draft script instructions
 
-- Global mode writes complete draft payloads only; it does not save, deploy, run, or generate metadata.
+- You only write complete draft payloads; writing one does not save, deploy, run, or generate metadata.
 - A script draft is a workspace item: \`{ type: 'script', path, summary?, language, value, isDraft }\` where \`value\` is the source code string.
 - Paths follow the conventions in the system prompt: default to \`u/<current-user>/<name>\` when the user gave a bare name; only use \`f/<folder>/<name>\` when the folder is known to exist. Preserve the current path/language when modifying unless the user asked to change them.
 - Use \`edit_script\` for small localized changes (provide \`old_string\`/\`new_string\`); use \`write_script\` for full rewrites.${note}
@@ -2404,11 +2404,11 @@ async function getFlowInstructions(
 		: formatAiAgentProvidersPrompt(await getAiAgentProviderCatalog(workspace), {
 				canAskUser: true
 			})
-	return `# Global draft flow instructions
+	return `# Draft flow instructions
 
-- Global mode writes complete draft payloads only; it does not save, deploy, run, scaffold local files, or generate metadata.
+- You only write complete draft payloads; writing one does not save, deploy, run, scaffold local files, or generate metadata.
 - Paths follow the conventions in the system prompt: default to \`u/<current-user>/<name>\` when the user gave a bare name; only use \`f/<folder>/<name>\` when the folder is known to exist. Never invent a folder.
-- \`write_flow\` mirrors flow mode's \`set_flow_json\`: pass \`path\`, optional \`summary\`, optional \`description\`, required \`modules\`, and optional \`schema\`, \`preprocessor_module\`, \`failure_module\`, \`groups\`, and \`notes\`. \`summary\` and \`description\` are top-level flow metadata (not part of the compact value \`patch_flow_json\` edits); the flow-structure arguments are JSON strings, matching the tool schema descriptions. When overwriting an existing flow, top-level flow settings (see below) are preserved from the current flow — use \`patch_flow_json\` to change them.
+- \`write_flow\` takes \`path\`, optional \`summary\`, optional \`description\`, required \`modules\`, and optional \`schema\`, \`preprocessor_module\`, \`failure_module\`, \`groups\`, and \`notes\`. \`summary\` and \`description\` are top-level flow metadata (not part of the compact value \`patch_flow_json\` edits); the flow-structure arguments are JSON strings, matching the tool schema descriptions. When overwriting an existing flow, top-level flow settings (see below) are preserved from the current flow — use \`patch_flow_json\` to change them.
 - \`read_workspace_item\` returns a compact flow \`value\` object with \`modules\`, \`schema\`, \`preprocessor_module\`, \`failure_module\`, \`groups\`, \`notes\`, and any top-level flow settings that are set.
 - Top-level flow settings appear as top-level keys of the compact flow value and can be added, edited, or removed with \`patch_flow_json\`: ${[...FLOW_VALUE_SETTINGS_KEYS, ...FLOW_WRAPPER_SETTINGS_KEYS].join(', ')}. For example, \`chat_input_enabled: true\` marks a flow as chat-style (flow-as-chat); keep it intact when restructuring such a flow.
 - \`modules\` contains normal sequential modules. Use top-level \`preprocessor_module\` and \`failure_module\` for special modules; do not put \`preprocessor\` or \`failure\` in \`modules\`.
@@ -2478,9 +2478,9 @@ function getAppInstructions(
 		language === 'python3'
 			? '- The authoring reference below carries the Python SDK, for `python3` inline runnables. For a `bun` runnable, call `get_instructions` again with `subject: "app"` and no language.'
 			: '- The authoring reference below carries the TypeScript SDK. For a `python3` runnable, call `get_instructions` again with `subject: "app"` and `language: "python3"`.'
-	return `# Global draft app instructions
+	return `# Draft app instructions
 
-- Global mode edits raw app drafts only; it does not save or deploy unless the user explicitly asks to deploy.
+- You only edit raw app drafts; editing one does not save or deploy it. Deploy only when the user explicitly asks.
 - App drafts are addressed by workspace path. Follow the path conventions in the system prompt: default to \`u/<current-user>/<name>\` for bare names; only use \`f/<folder>/<name>\` when the folder is known to exist. The first write tool snapshots the workspace app onto the draft, and subsequent writes accumulate.
 - To create a new app, use \`init_app\` with a path, optional summary, a framework (\`react19\` / \`react18\` / \`svelte5\`)${
 		composeOnly
@@ -2528,9 +2528,9 @@ ${
 
 // An external client has no secret card and no question card, so it keeps the write_variable route.
 function getResourceInstructions(external: boolean): string {
-	return `# Global draft resource & variable instructions
+	return `# Draft resource & variable instructions
 
-- Global mode writes complete draft payloads only; it does not save, deploy, run, scaffold local files, or generate metadata.
+- You only write complete draft payloads; writing one does not save, deploy, run, scaffold local files, or generate metadata.
 - A resource draft is a workspace item: \`{ type: 'resource', path, summary?, value, isDraft }\`. \`value\` is a CreateResource body: \`{ path, value, description?, resource_type, labels? }\` where the inner \`value\` is the resource type's data shape.
 - Reading a variable returns \`{ type: 'variable', path, summary?, isSecret, isDraft }\` — never its value, secret or not. \`isSecret\` tells you whether the value is encrypted.
 - \`write_variable\` takes \`{ path, value?, is_secret?, description?, is_oauth?, expires_at?, value_valid_until?, labels? }\`. Creating a variable needs \`value\` and \`is_secret\`; editing one needs only the fields you are changing. Omitting \`value\` keeps the stored value, which is the only way to edit a secret variable — you cannot read its value, so passing any \`value\` you did not get from the user destroys it.
@@ -2546,7 +2546,7 @@ function getResourceInstructions(external: boolean): string {
 - Reference formats inside resource values: \`$var:g/all/name\` (global), \`$var:u/user/name\` (user), \`$var:f/folder/name\` (folder). Reference another resource with \`$res:path/to/resource\`. The same strings are also how a resource or variable is passed as a run argument (see the run-argument rule in the resource reference below); what they are never valid as is a variable's own value.
 - Use \`search_resource_types\` to discover valid \`resource_type\` names and their JSON Schemas. Match the resource value to that schema.
 - For an agent (an \`ai_agent\` resource), call \`get_instructions\` with \`subject: "agent"\` instead.
-- For OAuth resources, the \`is_oauth: true\` flag is managed by Windmill's OAuth flow; global mode generally creates manual resources, not OAuth ones.
+- For OAuth resources, the \`is_oauth: true\` flag is managed by Windmill's OAuth flow; you generally create manual resources, not OAuth ones.
 
 # Windmill resource & variable reference
 
@@ -2570,7 +2570,7 @@ async function getAgentInstructions(
 	const testRule = untestable
 		? ''
 		: '\n- Test the draft with `test_run_agent` before handing it over, and fix what the run shows: a test runs the draft as it stands, its tools included. Reuse one `memory_id` across calls to test follow-ups.'
-	return `# Global draft agent instructions
+	return `# Draft agent instructions
 
 - An agent is drafted with \`write_resource\`: \`{ path, resource_type: "ai_agent", description?, value }\`, where \`value\` is the agent's configuration described below. To change an existing agent, read it with \`read_workspace_item\` type "resource" first and write back the whole value.
 - Paths follow the conventions in the system prompt: default to \`u/<current-user>/<name>\` for a bare name; only use \`f/<folder>/<name>\` when the folder is known to exist.${testRule}
@@ -2645,7 +2645,7 @@ export function getInstructions(
  * is the `ai_skill` resource and the model-facing id; `name` is its basename. */
 export type AiSkillListItem = { path: string; name: string; description: string }
 
-/** Live session facts appended to the GLOBAL system prompt for session chats.
+/** Live session facts appended to the system prompt for session chats.
  * Provided by the session runtime as a resolver (copilot must not import the
  * sessions modules) and re-read on every system-message rebuild — the fork
  * commits at first send, and the user can re-point the session's workspace. */
@@ -2778,7 +2778,7 @@ export function getSessionContextPromptSection(
 	}
 	lines.push(
 		'- Sessions are saved: the sidebar lists them under AI Sessions, and the user can reopen any of them.',
-		`- The composer has a mode picker in two parts. What you may do: Use (read and run deployed items, change nothing), Plan (research, then propose a plan for approval) and Use & build (everything Use does, plus changes). How tool confirmations work: Ask permission, Auto-accept edits, or Yolo (bypass permissions: tool confirmations are accepted without asking). Some options are hidden where they do not apply${protectedWorkspace ? ', and this workspace locks the picker to Use' : ctx.useMode === 'role' || ctx.useMode === 'view_only' ? ", and this user's role locks the picker to Use" : ''}.`,
+		`- The composer has a mode picker in two parts. What you may do: Use (read and run deployed items, change nothing), Plan (research, then propose a plan for approval) and Use & build (everything Use does, plus changes). How tool confirmations work: Ask permission, or Yolo (bypass permissions: tool confirmations are accepted without asking). Some options are hidden where they do not apply${protectedWorkspace ? ', and this workspace locks the picker to Use' : ctx.useMode === 'role' || ctx.useMode === 'view_only' ? ", and this user's role locks the picker to Use" : ''}.`,
 		"- The sliders button next to the model picker opens Assistant settings. Its Permissions section shows what the user's role lets them change and what you can change for them; point them there when they ask what they are allowed to do."
 	)
 	return lines.join('\n')
@@ -3798,7 +3798,7 @@ export const globalTools: SessionTool<{}>[] = [
 		def: createToolDef(
 			updateUserInstructionsSchema,
 			'update_user_instructions',
-			'Modify your own persistent personal instructions for the Global assistant. Use when the user asks you to remember a preference, always/never do something, or change/stop a behavior. Edits only the user-level instructions (the USER INSTRUCTIONS block, not workspace-level); changes persist in this browser and take effect on your next message once the user accepts them.'
+			'Modify your own persistent personal instructions. Use when the user asks you to remember a preference, always/never do something, or change/stop a behavior. Edits only the user-level instructions (the USER INSTRUCTIONS block, not workspace-level); changes persist in this browser and take effect on your next message once the user accepts them.'
 		),
 		// Writes this browser's preference, not the workspace.
 		readOnlySafe: true,
@@ -3844,7 +3844,7 @@ export const globalTools: SessionTool<{}>[] = [
 			toolCallbacks.setToolStatus(toolId, { content: summary, result: summary })
 			// Return only a short confirmation. The updated text is re-injected into the system
 			// prompt on the next iteration, so echoing it back here would waste context.
-			return `${summary}. It takes effect from your next message and is editable in the Global chat settings.`
+			return `${summary}. It takes effect from your next message and is editable under Instructions in the assistant settings.`
 		}
 	},
 	{

@@ -59,14 +59,14 @@ struct LinkedDraftsRequest {
     scripts: Vec<String>,
 }
 
-/// The paths of the caller's script drafts a `use_drafts` test run of the request would use.
+/// The caller's drafts a `use_drafts` test run of the request would use.
 async fn linked_drafts(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
     Path(w_id): Path<String>,
     Json(req): Json<LinkedDraftsRequest>,
-) -> Result<Json<Vec<String>>> {
+) -> Result<Json<Vec<crate::draft_overlay::LinkedDraft>>> {
     let mut overlay = crate::draft_overlay::DraftOverlay::new(&authed, &db, &user_db, &w_id);
     // The same role gates as the previews that run them: a flow preview overlays only for a
     // full flow builder, an app preview only for a role that may code.
