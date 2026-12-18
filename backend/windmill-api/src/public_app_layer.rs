@@ -16,9 +16,8 @@ use windmill_common::error::{Error, Result};
 use crate::apps::EmbedTokenResponse;
 
 lazy_static::lazy_static! {
-    /// Off the public app domain, an anonymous app's page points to it when the app's id is at
-    /// most this, and is not found otherwise. Unset, every one points there, so that links shared
-    /// before anonymous apps moved keep working until a cutover is set. An id rather than a date:
+    /// Off the public app domain, an anonymous app's page says it moved when the app's id is at
+    /// most this, and is not found otherwise. Unset, every one says so. An id rather than a date:
     /// ids grow with creation and outlive version retention, which prunes the versions a date
     /// would read.
     static ref PUBLIC_APP_MOVED_MAX_APP_ID: Option<i64> =
@@ -104,7 +103,7 @@ pub fn anonymous_apps_confined_away() -> bool {
     anonymous_app_domain().is_some() && !ON_PUBLIC_APP_DOMAIN.try_with(|v| *v).unwrap_or(false)
 }
 
-/// What an anonymous app's embedder gets off the public app domain, on the cloud: where the app
+/// What an anonymous app's embedder gets off the public app domain, on the cloud: that the app
 /// moved, for an app at most `PUBLIC_APP_MOVED_MAX_APP_ID`, and not found past it, so that an
 /// app created after the cutover is never reached through a main-host URL.
 pub fn anonymous_app_moved(anonymous: bool, app_id: i64) -> Result<Option<EmbedTokenResponse>> {
@@ -115,7 +114,7 @@ pub fn anonymous_app_moved(anonymous: bool, app_id: i64) -> Result<Option<EmbedT
         return Err(Error::NotFound("App not found".to_string()));
     }
     Ok(Some(EmbedTokenResponse {
-        moved_to: anonymous_app_domain().map(str::to_string),
+        moved: true,
         ..Default::default()
     }))
 }

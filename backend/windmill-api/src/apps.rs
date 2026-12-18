@@ -2219,7 +2219,7 @@ pub async fn build_embed_token_response(
         trust_prompt,
         trust_version,
         icon,
-        moved_to: None,
+        moved: false,
         run_approval,
     })
 }
@@ -2850,10 +2850,11 @@ pub struct EmbedTokenResponse {
     /// The app's icon, an image with its data URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<serde_json::Value>,
-    /// The domain this anonymous app moved to, when asked for off it: the response then carries
-    /// nothing else.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub moved_to: Option<String>,
+    /// This anonymous app is served only from the public app domain and was asked for off it: the
+    /// response carries nothing else. It must not name the domain, so that nothing on the main
+    /// host leads to author-written content.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moved: bool,
     /// Set when the app's runnables would run as this viewer (Viewer mode, or a raw app's SDK
     /// token) and the viewer has yet to approve its live version: the app is not rendered until
     /// they do, through `apps/run_approval`, and its runs are refused meanwhile.
@@ -3000,7 +3001,7 @@ pub async fn mint_app_embed_token(
         trust_prompt: None,
         trust_version: None,
         icon: None,
-        moved_to: None,
+        moved: false,
         run_approval: None,
     })
 }
