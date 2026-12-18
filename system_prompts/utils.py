@@ -79,7 +79,8 @@ CLI_EXCLUDED_FIELDS = [
     'created_at', 'updated_at', 'created_by', 'updated_by',
     'edited_at', 'edited_by', 'archived', 'has_draft',
     'error', 'last_server_ping', 'server_id',
-    'extra_perms', 'email', 'mode', 'permissioned_as'
+    'extra_perms', 'email', 'mode', 'permissioned_as',
+    'open_on_main_host'
 ]
 
 # =============================================================================

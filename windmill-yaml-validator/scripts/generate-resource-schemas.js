@@ -29,6 +29,8 @@ const CLI_EXCLUDED_FIELDS = new Set([
   // marker under `syncBehavior: v1`, so it cannot be required of a synced file. Files from
   // older workspaces still carry it and stay valid — nothing here sets additionalProperties.
   "permissioned_as",
+  // Set by the server only, and left out of workspace exports.
+  "open_on_main_host",
 ]);
 
 const TARGET_SCHEMAS = {
