@@ -157,10 +157,9 @@ impl<'a> DraftOverlay<'a> {
         for path in paths {
             if let Some(draft) = self.own_draft(UserDraftItemKind::Resource, &path).await? {
                 drafts.insert(
-                    path.clone(),
+                    path,
                     draft.get("args").cloned().unwrap_or_else(|| json!({})),
                 );
-                self.used.insert(LinkedDraft { kind: "agent", path });
             }
         }
         if drafts.is_empty() {
@@ -168,10 +167,23 @@ impl<'a> DraftOverlay<'a> {
         }
         // A draft's own tools keep their links: two drafts linking each other would otherwise
         // expand without end. The flow editor's `inlineAgentDrafts` swaps only the flow's links too.
+        // A link among the tools a draft replaces is gone, so only swapped links count as used.
+        let mut swapped = Vec::new();
         for_each_step(flow, &mut |module| {
-            !crate::ai_session_tools::runs::inline_one_agent_draft(module, &drafts)
+            let path = module["value"]["agent"]
+                .as_str()
+                .map(|a| normalize_agent_ref(a).to_string());
+            let inlined = crate::ai_session_tools::runs::inline_one_agent_draft(module, &drafts);
+            swapped.extend(path.filter(|_| inlined));
+            !inlined
         });
-        Ok(true)
+        let changed = !swapped.is_empty();
+        self.used.extend(
+            swapped
+                .into_iter()
+                .map(|path| LinkedDraft { kind: "agent", path }),
+        );
+        Ok(changed)
     }
 
     async fn overlay_scripts(&mut self, flow: &mut Value) -> Result<bool> {

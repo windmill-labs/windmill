@@ -44,6 +44,8 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
     // script swap must reach that tool, and the links must not expand without end.
     let agent = "u/test-user-2/agent";
     let other = "u/test-user-2/other";
+    // Linked only among the tools `agent`'s draft replaces, so its draft never runs.
+    let replaced = "u/test-user-2/replaced";
     let agent_tool = |id: &str, path: &str| {
         json!({ "id": id, "value": { "tool_type": "flowmodule", "type": "aiagent",
             "agent": path, "input_transforms": {}, "tools": [] } })
@@ -52,6 +54,7 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
         (agent, json!([{ "id": "t", "value": { "tool_type": "flowmodule", "type": "script",
             "path": step, "input_transforms": {} } }, agent_tool("o", other)])),
         (other, json!([agent_tool("a", agent)])),
+        (replaced, json!([])),
     ] {
         sqlx::query(
             "INSERT INTO draft (workspace_id, path, typ, email, value)
@@ -71,7 +74,8 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
             "skip_failures": false, "modules": [{ "id": "b", "value": script_step }] } },
         // Its preprocessor runs only as a script step, so the deployed script stays.
         { "id": "p", "value": script_step, "apply_preprocessor": true },
-        { "id": "g", "value": { "type": "aiagent", "agent": agent, "input_transforms": {}, "tools": [] } },
+        { "id": "g", "value": { "type": "aiagent", "agent": agent, "input_transforms": {},
+            "tools": [agent_tool("r", replaced)] } },
         { "id": "h", "value": { "type": "aiagent", "agent": other, "input_transforms": {}, "tools": [] } },
     ]});
     let preview = |use_drafts: bool| {
