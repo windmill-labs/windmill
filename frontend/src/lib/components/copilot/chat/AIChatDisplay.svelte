@@ -1539,7 +1539,7 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 											<div class="max-w-64 text-xs">
 												<p class="font-semibold">Assistant settings</p>
 												<p class="mt-1"
-													>The tools, skills, instructions and MCP servers this chat can use.</p
+													>The tools, skills, instructions and MCP connections this chat can use.</p
 												>
 											</div>
 										{/snippet}

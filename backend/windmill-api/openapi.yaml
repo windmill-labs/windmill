@@ -30850,6 +30850,195 @@ paths:
                       description: The JSON Schema of its arguments.
                   required: [name, description, parameters]
 
+  /w/{workspace}/mcp_toolsets/list:
+    get:
+      summary: list defined MCP toolsets
+      operationId: listMcpToolsets
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+        - name: path_start
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: list of MCP toolsets
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/McpToolset"
+
+  /w/{workspace}/mcp_toolsets/get/{path}:
+    get:
+      summary: get an MCP toolset
+      operationId: getMcpToolset
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      responses:
+        "200":
+          description: MCP toolset
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/McpToolset"
+
+  /w/{workspace}/mcp_toolsets/exists/{path}:
+    get:
+      summary: check if an MCP toolset exists at path
+      operationId: existsMcpToolset
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      responses:
+        "200":
+          description: whether the toolset exists
+          content:
+            application/json:
+              schema:
+                type: boolean
+
+  /w/{workspace}/mcp_toolsets/create:
+    post:
+      summary: create an MCP toolset
+      operationId: createMcpToolset
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateMcpToolset"
+      responses:
+        "200":
+          description: created toolset path
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/mcp_toolsets/update/{path}:
+    post:
+      summary: update an MCP toolset
+      operationId: updateMcpToolset
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateMcpToolset"
+      responses:
+        "200":
+          description: updated toolset path
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/mcp_toolsets/set_enabled/{path}:
+    post:
+      summary: enable or disable an MCP toolset
+      operationId: setMcpToolsetEnabled
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                enabled:
+                  type: boolean
+              required: [enabled]
+      responses:
+        "200":
+          description: updated toolset path
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/mcp_toolsets/delete/{path}:
+    delete:
+      summary: delete an MCP toolset
+      operationId: deleteMcpToolset
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      responses:
+        "200":
+          description: deletion confirmation
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/mcp_toolsets/preview_tools:
+    post:
+      summary: preview the runnable MCP tools matched by a script/flow selection
+      operationId: previewMcpToolsetTools
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                scripts:
+                  type: array
+                  items:
+                    type: string
+                flows:
+                  type: array
+                  items:
+                    type: string
+              required: [scripts, flows]
+      responses:
+        "200":
+          description: resolved tools
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name:
+                      type: string
+                    description:
+                      type: string
+                    parameters:
+                      type: object
+                  required: [name, description, parameters]
+
   /mcp/gateway/oauth/server/client/{client_id}:
     get:
       summary: get an MCP client registered with Windmill's OAuth server
@@ -43382,6 +43571,82 @@ components:
           type: object
           additionalProperties:
             type: boolean
+
+    McpToolset:
+      type: object
+      properties:
+        path:
+          type: string
+        workspace_id:
+          type: string
+        summary:
+          type: string
+        instructions:
+          type: string
+        scripts:
+          type: array
+          items:
+            type: string
+        flows:
+          type: array
+          items:
+            type: string
+        enabled:
+          type: boolean
+        edited_by:
+          type: string
+        email:
+          type: string
+        edited_at:
+          type: string
+          format: date-time
+        extra_perms:
+          type: object
+          additionalProperties:
+            type: boolean
+      required: [path, workspace_id, scripts, flows, enabled, edited_by, email, edited_at, extra_perms]
+
+    CreateMcpToolset:
+      type: object
+      properties:
+        path:
+          type: string
+        summary:
+          type: string
+        instructions:
+          type: string
+        scripts:
+          type: array
+          items:
+            type: string
+        flows:
+          type: array
+          items:
+            type: string
+        enabled:
+          type: boolean
+      required: [path, scripts, flows]
+
+    UpdateMcpToolset:
+      type: object
+      properties:
+        path:
+          type: string
+        summary:
+          type: string
+        instructions:
+          type: string
+        scripts:
+          type: array
+          items:
+            type: string
+        flows:
+          type: array
+          items:
+            type: string
+        enabled:
+          type: boolean
+      required: [scripts, flows, enabled]
 
     McpWorkspaceAccess:
       type: object
