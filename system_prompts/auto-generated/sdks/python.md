@@ -170,8 +170,9 @@ def get_ai_settings_connection(provider: AiSettingsProvider, library: Optional[L
 # The client library and keyword arguments for an ``AiProvider`` input, whatever the
 # runner picked: the workspace models (through the AI settings, with their limits) or one
 # of their AI resources (straight to the provider). ``api`` is ``anthropic`` for Anthropic
-# and for Claude on Azure Foundry, ``openai`` for every other provider.
-def ai_connection(llm: AiProvider) -> dict
+# and for Claude on Azure Foundry, ``openai`` for every other provider. ``model`` is the picked
+# model.
+def get_ai_connection(llm: AiProvider) -> dict
 
 # Get the status of a job.
 # 

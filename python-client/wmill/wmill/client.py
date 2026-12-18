@@ -81,7 +81,7 @@ AI_SETTINGS_PROVIDERS = get_args(AiSettingsProvider)
 
 # A script input filled with the AI provider picker: ``{"kind", "resource", "model",
 # "reasoning_effort"?}``, ``resource`` being ``"$ai_settings"`` for the workspace models or the
-# picked AI resource's contents. Pass it to ``ai_connection``.
+# picked AI resource's contents. Pass it to ``get_ai_connection``.
 AiProvider = Dict[str, Any]
 
 _PROVIDER_BASE_URLS = {
@@ -833,23 +833,24 @@ class Windmill:
             return {**connection, "auth_token": self.token}
         return {**connection, "api_key": self.token}
 
-    def ai_connection(self, llm: AiProvider) -> dict:
+    def get_ai_connection(self, llm: AiProvider) -> dict:
         """The client library and keyword arguments for an ``AiProvider`` input, whatever the
         runner picked: the workspace models (through the AI settings, with their limits) or one
         of their AI resources (straight to the provider). ``api`` is ``anthropic`` for Anthropic
-        and for Claude on Azure Foundry, ``openai`` for every other provider.
+        and for Claude on Azure Foundry, ``openai`` for every other provider. ``model`` is the picked
+        model.
         """
         if not isinstance(llm, dict) or not llm.get("kind"):
             raise ValueError("Not an AI provider: expected {kind, resource, model}")
         kind, model, resource = llm["kind"], llm.get("model") or "", llm.get("resource")
         if isinstance(resource, dict):
-            return _resource_connection(kind, model, resource)
+            return {**_resource_connection(kind, model, resource), "model": model}
         if resource != "$ai_settings":
             raise ValueError(f"The AI provider's resource was not resolved: {resource or 'none picked'}")
         api = "anthropic" if kind == "anthropic" or (kind == "azure_foundry" and _is_claude(model)) else "openai"
         options = self.get_ai_settings_connection(kind, api)
         options["default_headers"]["x-windmill-ai-settings"] = "sdk-input"
-        return {"api": api, "options": options}
+        return {"api": api, "options": options, "model": model}
 
     def get_job_status(self, job_id: str) -> JobStatus:
         """Get the status of a job.
@@ -2263,23 +2264,23 @@ def get_ai_settings_connection(
 
 
 @init_global_client
-def ai_connection(llm: AiProvider) -> dict:
-    """``{"api", "options"}`` for an ``AiProvider`` input: ``options`` are the keyword
+def get_ai_connection(llm: AiProvider) -> dict:
+    """``{"api", "options", "model"}`` for an ``AiProvider`` input: ``options`` are the keyword
     arguments for ``anthropic.Anthropic`` when ``api`` is ``anthropic``, else for
     ``openai.OpenAI``.
 
     Example:
         >>> def main(llm: wmill.AiProvider, question: str):
-        ...     conn = wmill.ai_connection(llm)
+        ...     conn = wmill.get_ai_connection(llm)
         ...     if conn["api"] == "anthropic":
         ...         msg = anthropic.Anthropic(**conn["options"]).messages.create(
-        ...             model=llm["model"], max_tokens=1024, messages=[{"role": "user", "content": question}])
+        ...             model=conn["model"], max_tokens=1024, messages=[{"role": "user", "content": question}])
         ...         return msg.content[0].text
         ...     res = openai.OpenAI(**conn["options"]).chat.completions.create(
-        ...         model=llm["model"], messages=[{"role": "user", "content": question}])
+        ...         model=conn["model"], messages=[{"role": "user", "content": question}])
         ...     return res.choices[0].message.content
     """
-    return _client.ai_connection(llm)
+    return _client.get_ai_connection(llm)
 
 
 @init_global_client

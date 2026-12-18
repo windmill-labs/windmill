@@ -187,18 +187,18 @@ anthropic_client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
 
 `anthropic` gives arguments for `anthropic.Anthropic`; every other provider (`azure_openai`, `mistral`, `groq`, `openrouter`, `customai`, …) gives arguments for `openai.OpenAI`. For a Claude model on `azure_foundry`, pass `"anthropic"` as the second argument and use `anthropic.Anthropic`. The model is one the workspace enables.
 
-To let whoever runs the script pick the provider, model and credentials (the workspace models or one of their AI resources), type a parameter `wmill.AiProvider`. `wmill.ai_connection` then says which library the pick speaks; handle both:
+To let whoever runs the script pick the provider, model and credentials (the workspace models or one of their AI resources), type a parameter `wmill.AiProvider`. `wmill.get_ai_connection` then gives the library the pick speaks, its options and the model; handle both libraries:
 
 ```python
 def main(llm: wmill.AiProvider, question: str):
-    conn = wmill.ai_connection(llm)
+    conn = wmill.get_ai_connection(llm)
     if conn["api"] == "anthropic":
         msg = Anthropic(**conn["options"]).messages.create(
-            model=llm["model"], max_tokens=1024, messages=[{"role": "user", "content": question}]
+            model=conn["model"], max_tokens=1024, messages=[{"role": "user", "content": question}]
         )
         return msg.content[0].text
     res = OpenAI(**conn["options"]).chat.completions.create(
-        model=llm["model"], messages=[{"role": "user", "content": question}]
+        model=conn["model"], messages=[{"role": "user", "content": question}]
     )
     return res.choices[0].message.content
 ```
@@ -413,8 +413,9 @@ def get_ai_settings_connection(provider: AiSettingsProvider, library: Optional[L
 # The client library and keyword arguments for an ``AiProvider`` input, whatever the
 # runner picked: the workspace models (through the AI settings, with their limits) or one
 # of their AI resources (straight to the provider). ``api`` is ``anthropic`` for Anthropic
-# and for Claude on Azure Foundry, ``openai`` for every other provider.
-def ai_connection(llm: AiProvider) -> dict
+# and for Claude on Azure Foundry, ``openai`` for every other provider. ``model`` is the picked
+# model.
+def get_ai_connection(llm: AiProvider) -> dict
 
 # Get the status of a job.
 # 

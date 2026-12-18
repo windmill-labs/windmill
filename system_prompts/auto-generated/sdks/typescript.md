@@ -434,20 +434,20 @@ getAiSettingsConnection<
  * Foundry, `openai` for every other provider, so a script handles both.
  * @example
  * export async function main(llm: wmill.AiProvider, question: string) {
- *   const conn = wmill.aiConnection(llm);
+ *   const conn = wmill.getAiConnection(llm);
  *   if (conn.api === "anthropic") {
  *     const msg = await new Anthropic(conn.options).messages.create({
- *       model: llm.model, max_tokens: 1024, messages: [{ role: "user", content: question }],
+ *       model: conn.model, max_tokens: 1024, messages: [{ role: "user", content: question }],
  *     });
  *     return msg.content;
  *   }
  *   const res = await new OpenAI(conn.options).chat.completions.create({
- *     model: llm.model, messages: [{ role: "user", content: question }],
+ *     model: conn.model, messages: [{ role: "user", content: question }],
  *   });
  *   return res.choices[0].message.content;
  * }
  */
-aiConnection(llm: AiProvider): AiConnection
+getAiConnection(llm: AiProvider): AiConnection
 
 /**
  * `getAiSettingsConnection` laid out for the Vercel AI SDK: `@ai-sdk/anthropic` for

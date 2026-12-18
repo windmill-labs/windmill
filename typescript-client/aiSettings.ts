@@ -78,10 +78,12 @@ export type AnthropicKeyConnection = {
   defaultHeaders: Record<string, string>;
 };
 
-/** Which client library the picked provider speaks, and the options for it. */
-export type AiConnection =
+type ClientConnection =
   | { api: "openai"; options: OpenAiConnection }
   | { api: "anthropic"; options: AnthropicConnection | AnthropicKeyConnection };
+
+/** Which client library the picked provider speaks, the options for it, and the picked model. */
+export type AiConnection = ClientConnection & { model: string };
 
 const PROVIDER_BASE_URLS: Record<string, string> = {
   openai: "https://api.openai.com/v1",
@@ -133,7 +135,7 @@ const azureFoundryRoot = (url: string): string => {
 
 const isClaude = (model: string) => model.toLowerCase().startsWith("claude");
 
-const resourceConnection = (kind: string, model: string, resource: Record<string, any>): AiConnection => {
+const resourceConnection = (kind: string, model: string, resource: Record<string, any>): ClientConnection => {
   // Some hub resource types (anthropic, mistral, azure_openai) camel-case these, as agent steps accept.
   const r = {
     ...resource,
@@ -161,7 +163,7 @@ const resourceConnection = (kind: string, model: string, resource: Record<string
   const baseUrl: string | undefined = r.base_url || PROVIDER_BASE_URLS[kind];
   // Azure's `/openai/v1` takes the key as the library's bearer token, as Microsoft documents
   // for the plain OpenAI client: an `api-key` header would only send it twice.
-  const openai = (baseURL: string): AiConnection => ({
+  const openai = (baseURL: string): ClientConnection => ({
     api: "openai",
     options: { baseURL, apiKey, defaultHeaders: headers },
   });
@@ -209,19 +211,20 @@ export const aiProviderConnection = (
   if (!llm || typeof llm !== "object" || !llm.kind) {
     throw new Error("Not an AI provider: expected { kind, resource, model }");
   }
+  const model = llm.model ?? "";
   if (llm.resource && typeof llm.resource === "object") {
-    return resourceConnection(llm.kind, llm.model ?? "", llm.resource);
+    return { ...resourceConnection(llm.kind, model, llm.resource), model };
   }
   if (llm.resource !== "$ai_settings") {
     throw new Error(`The AI provider's resource was not resolved: ${llm.resource || "none picked"}`);
   }
   const api: "openai" | "anthropic" =
-    llm.kind === "anthropic" || (llm.kind === "azure_foundry" && isClaude(llm.model ?? ""))
+    llm.kind === "anthropic" || (llm.kind === "azure_foundry" && isClaude(model))
       ? "anthropic"
       : "openai";
   const options = aiSettingsConnection(apiBase, workspace, token, llm.kind as AiSettingsProvider, api);
   options.defaultHeaders["x-windmill-ai-settings"] = "sdk-input";
-  return { api, options } as AiConnection;
+  return { api, options, model } as AiConnection;
 };
 
 /** Options for `createOpenAI` from `@ai-sdk/openai`. */

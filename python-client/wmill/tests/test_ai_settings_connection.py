@@ -36,7 +36,7 @@ def test_unserved_providers_are_refused(provider):
 
 
 def _conn(kind, resource, model="m"):
-    return _client().ai_connection({"kind": kind, "resource": resource, "model": model})
+    return _client().get_ai_connection({"kind": kind, "resource": resource, "model": model})
 
 
 def test_workspace_models_go_through_the_proxy_claude_on_foundry_with_anthropic():
@@ -44,6 +44,7 @@ def test_workspace_models_go_through_the_proxy_claude_on_foundry_with_anthropic(
     foundry = _conn("azure_foundry", "$ai_settings", "claude-sonnet-4-5")
     assert foundry["api"] == "anthropic"
     assert foundry["options"]["default_headers"]["x-windmill-ai-settings"] == "sdk-input"
+    assert foundry["model"] == "claude-sonnet-4-5"
 
 
 @pytest.mark.parametrize(
@@ -82,6 +83,7 @@ def test_claude_on_foundry_goes_to_the_anthropic_surface():
     assert _conn("azure_foundry", {"api_key": "k", "base_url": "https://x.services.ai.azure.com/openai/v1"}, "claude-opus-4") == {
         "api": "anthropic",
         "options": {"base_url": "https://x.services.ai.azure.com/anthropic", "api_key": "k", "default_headers": {}},
+        "model": "claude-opus-4",
     }
 
 

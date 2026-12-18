@@ -57,6 +57,7 @@ describe("aiProviderConnection", () => {
     expect(foundry.api).toBe("anthropic");
     expect(foundry.options.baseURL).toBe("https://wm.example/api/w/ws/ai/proxy");
     expect(foundry.options.defaultHeaders["x-windmill-ai-settings"]).toBe("sdk-input");
+    expect(foundry.model).toBe("claude-sonnet-4-5");
   });
 
   test.each([
@@ -98,6 +99,7 @@ describe("aiProviderConnection", () => {
     expect(conn).toEqual({
       api: "anthropic",
       options: { baseURL: "https://x.services.ai.azure.com/anthropic", apiKey: "k", defaultHeaders: {} },
+      model: "claude-opus-4",
     });
   });
 

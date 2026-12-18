@@ -41,7 +41,7 @@
 		/** Offer the decision providers (TypeSafe, Cloudflare, OpenAI) and their decision models in
 		 *  place of the chat ones, for an AI decision. */
 		decision?: boolean
-		/** For a script's `AiProvider` input: only what the SDK's `aiConnection` can build a client
+		/** For a script's `AiProvider` input: only what the SDK's `getAiConnection` can build a client
 		 *  for, so no Bedrock and no federated resource, which hold no key a script can send. */
 		script?: boolean
 	}
