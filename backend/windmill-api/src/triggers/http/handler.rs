@@ -702,6 +702,7 @@ async fn get_http_route_trigger(
 lazy_static::lazy_static! {
     /// On the cloud, refuses pages, redirects and downloads that open routes older than the public
     /// app domain still serve from the main host. Unset, each one is logged.
+    /// Only its response says what a route serves, so the job has run by the time it is refused.
     static ref HTTP_ROUTE_REFUSE_PAGES_ON_MAIN_HOST: bool =
         std::env::var("HTTP_ROUTE_REFUSE_PAGES_ON_MAIN_HOST").is_ok_and(|v| v == "true" || v == "1");
 }
