@@ -12356,6 +12356,43 @@ paths:
                       $ref: "#/components/schemas/DraftItemRef"
                 required: [copied, removed, conflicts]
 
+  /w/{workspace}/drafts/linked:
+    post:
+      summary: list the current user's script drafts a test run would use
+      description: Given what a test run would execute (a flow, workspace scripts by path), returns the paths of the authed user's own script drafts that a preview with `use_drafts` runs in place of the deployed scripts. Saves and runs nothing.
+      operationId: listLinkedDrafts
+      tags:
+        - draft
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                flow:
+                  type: object
+                  properties:
+                    value:
+                      $ref: "#/components/schemas/FlowValue"
+                  required: [value]
+                scripts:
+                  type: array
+                  description: workspace scripts a runnable names by path
+                  items:
+                    type: string
+      responses:
+        "200":
+          description: script paths, sorted
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: string
+
   /w/{workspace}/drafts/migrate_legacy/{kind}/{path}:
     post:
       summary: resolve a legacy (workspace-level) draft (admin only)
@@ -18225,6 +18262,9 @@ paths:
                   type: string
                   nullable: true
                   description: "Preview mode (force_viewer_static_fields set) only: run as this identity (an email, `u/<username>` or `g/<group>`) instead of the caller. Naming anyone other than yourself requires being an admin or a member of wm_deployers."
+                use_drafts:
+                  type: boolean
+                  description: "Preview mode only: run the caller's own draft of the workspace script a `script/<path>` runnable names, instead of its deployed version. `/drafts/linked` lists which drafts that is."
                 viewer_data_access:
                   type: boolean
                   nullable: true
@@ -41299,6 +41339,9 @@ components:
           type: string
           nullable: true
           description: "Run the preview as this identity (an email, `u/<username>` or `g/<group>`) instead of the caller. Naming anyone other than yourself requires being an admin or a member of wm_deployers."
+        use_drafts:
+          type: boolean
+          description: "Run the caller's own drafts of the workspace scripts the flow's steps name (unpinned, outside hub), instead of their deployed versions. `/drafts/linked` lists which drafts that is."
 
       required:
         - value

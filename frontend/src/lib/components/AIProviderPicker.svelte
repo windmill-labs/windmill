@@ -41,6 +41,9 @@
 		/** Offer the decision providers (TypeSafe, Cloudflare, OpenAI) and their decision models in
 		 *  place of the chat ones, for an AI decision. */
 		decision?: boolean
+		/** For a script's `AiProvider` input: only what the SDK's `getAiConnection` can build a client
+		 *  for, so no Bedrock and no federated resource, which hold no key a script can send. */
+		script?: boolean
 	}
 
 	let {
@@ -48,7 +51,8 @@
 		disabled = false,
 		actions,
 		workspace = undefined,
-		decision = false
+		decision = false,
+		script = false
 	}: Props = $props()
 
 	let effectiveWorkspace = $derived(workspace ?? $operatingWorkspace ?? '')
@@ -70,13 +74,15 @@
 	// One list for the component's life: it is what the picker queries with.
 	const offeredProviders = Object.keys(
 		untrack(() => decision) ? DECISION_AI_PROVIDERS : AI_PROVIDERS
-	)
+	).filter((p) => !untrack(() => script) || p !== 'aws_bedrock')
 	// Federated resources authenticate a provider without a key of their own.
 	const providerResourceTypes = [
 		...offeredProviders,
-		...(offeredProviders.includes('anthropic') ? ['anthropic_federated'] : []),
+		...(offeredProviders.includes('anthropic') && !untrack(() => script)
+			? ['anthropic_federated']
+			: []),
 		// Gemini decisions are served by the Gemini API only, never by Vertex.
-		...(offeredProviders.includes('googleai') && !untrack(() => decision)
+		...(offeredProviders.includes('googleai') && !untrack(() => decision || script)
 			? ['vertex_ai_federated']
 			: [])
 	].join(',')
@@ -133,7 +139,9 @@
 		!workspaceInfo && !!effectiveWorkspace && workspaceCopilotInfoFailed(effectiveWorkspace)
 	)
 	let workspaceLoading = $derived(!workspaceInfo && !!effectiveWorkspace && !workspaceFailed)
-	let offeredWorkspaceModels = $derived(workspaceModels(workspaceInfo, decision))
+	let offeredWorkspaceModels = $derived(
+		workspaceModels(workspaceInfo, decision).filter((m) => !script || m.provider !== 'aws_bedrock')
+	)
 	const modelKey = (provider: string, model: string) => `${provider}:${model}`
 
 	let savedWorkspaceModel = $derived(
@@ -513,7 +521,8 @@
 		</div>
 	{/if}
 
-	{#if value?.model && !decision && (viewWorkspace ? onWorkspace : listsPicked)}
+	<!-- A script gets the effort in `llm` but the SDK applies none, so the picker offers none. -->
+	{#if value?.model && !decision && !script && (viewWorkspace ? onWorkspace : listsPicked)}
 		<div class="flex flex-col gap-1">
 			<span class="text-xs font-normal text-secondary">Reasoning effort</span>
 			<AIReasoningEffortPicker
@@ -526,7 +535,7 @@
 	{/if}
 
 	<!-- The default seeds new agents, which a decision provider cannot run. -->
-	{#if !decision}
+	{#if !decision && !script}
 		<div class="flex justify-end">
 			<Toggle
 				disabled={disabled || !value?.kind || !value?.resource || !value?.model}
