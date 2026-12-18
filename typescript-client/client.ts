@@ -16,9 +16,12 @@ import { OpenAPI } from "./core/OpenAPI";
 import { isSuspendSignal, stepErrorMarker, taskErrorFromMarker } from "./wacError";
 import { getParamNames } from "./taskParams";
 import {
+  aiProviderConnection,
   aiSettingsConnection,
   langchainConnection,
   vercelConnection,
+  type AiConnection,
+  type AiProvider,
   type AiSettingsProvider,
   type AnthropicConnection,
   type LangchainAnthropicConnection,
@@ -36,8 +39,11 @@ import {
 } from "./s3Types";
 
 export type {
+  AiConnection,
+  AiProvider,
   AiSettingsProvider,
   AnthropicConnection,
+  AnthropicKeyConnection,
   LangchainAnthropicConnection,
   LangchainOpenAiConnection,
   OpenAiConnection,
@@ -1361,6 +1367,30 @@ export function getAiSettingsConnection<
     provider,
     library
   ) as any;
+}
+
+/**
+ * The client library and options for an `AiProvider` input, whatever the runner picked: the
+ * workspace models (through the AI settings, with their limits) or one of their AI resources
+ * (straight to the provider). `api` is `anthropic` for Anthropic and for Claude on Azure
+ * Foundry, `openai` for every other provider, so a script handles both.
+ * @example
+ * export async function main(llm: wmill.AiProvider, question: string) {
+ *   const conn = wmill.getAiConnection(llm);
+ *   if (conn.api === "anthropic") {
+ *     const msg = await new Anthropic(conn.options).messages.create({
+ *       model: conn.model, max_tokens: 1024, messages: [{ role: "user", content: question }],
+ *     });
+ *     return msg.content;
+ *   }
+ *   const res = await new OpenAI(conn.options).chat.completions.create({
+ *     model: conn.model, messages: [{ role: "user", content: question }],
+ *   });
+ *   return res.choices[0].message.content;
+ * }
+ */
+export function getAiConnection(llm: AiProvider): AiConnection {
+  return aiProviderConnection(OpenAPI.BASE, getWorkspace(), `${OpenAPI.TOKEN}`, llm);
 }
 
 /**

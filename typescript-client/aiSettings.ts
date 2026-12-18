@@ -59,6 +59,174 @@ export const aiSettingsConnection = (
   return { baseURL, apiKey: token, defaultHeaders };
 }
 
+/**
+ * A script input filled with the AI provider picker: the runner picks a provider, the workspace
+ * models or one of their AI resources, and a model.
+ */
+export type AiProvider = {
+  kind: string;
+  /** `"$ai_settings"` for the workspace models, else the picked AI resource's contents. */
+  resource: string | Record<string, any>;
+  model: string;
+  reasoning_effort?: string;
+};
+
+/** Options for `new Anthropic(...)` that send an AI resource's own key. */
+export type AnthropicKeyConnection = {
+  baseURL: string;
+  apiKey: string;
+  defaultHeaders: Record<string, string>;
+};
+
+type ClientConnection =
+  | { api: "openai"; options: OpenAiConnection }
+  | { api: "anthropic"; options: AnthropicConnection | AnthropicKeyConnection };
+
+/** Which client library the picked provider speaks, the options for it, and the picked model. */
+export type AiConnection = ClientConnection & { model: string };
+
+const PROVIDER_BASE_URLS: Record<string, string> = {
+  openai: "https://api.openai.com/v1",
+  anthropic: "https://api.anthropic.com",
+  mistral: "https://api.mistral.ai/v1",
+  deepseek: "https://api.deepseek.com/v1",
+  groq: "https://api.groq.com/openai/v1",
+  openrouter: "https://openrouter.ai/api/v1",
+  togetherai: "https://api.together.xyz/v1",
+  googleai: "https://generativelanguage.googleapis.com/v1beta",
+};
+
+// Mirrors `is_azure_endpoint`, `build_azure_openai_url` and `azure_foundry_root` in
+// `backend/windmill-ai/src/ai_providers.rs`. Instance settings (the Azure base path, extra headers)
+// aren't visible here, so a resource relying on them behaves differently than in an agent step.
+const AZURE_HOST_SUFFIXES = [".azure.com", ".azure.us", ".azure.cn", ".azure-api.net", ".azure-api.us", ".azure-api.cn"];
+const AZURE_DEPLOYMENTS = "/openai/deployments";
+
+const isAzureEndpoint = (url: string): boolean => {
+  let host = "";
+  try {
+    host = new URL(url).hostname.replace(/\.$/, "").toLowerCase();
+  } catch {}
+  return (
+    AZURE_HOST_SUFFIXES.some((s) => host.endsWith(s)) ||
+    url.toLowerCase().includes(AZURE_DEPLOYMENTS)
+  );
+};
+
+const azureOpenAiBase = (url: string): string => {
+  const base = url.replace(/\/+$/, "");
+  const deployments = base.toLowerCase().indexOf(AZURE_DEPLOYMENTS);
+  if (base.endsWith("/openai/v1")) return base;
+  if (base.endsWith("/openai")) return `${base}/v1`;
+  if (deployments !== -1) return `${base.slice(0, deployments)}/openai/v1`;
+  if (!base.split("://").pop()!.includes("/")) return `${base}/openai/v1`;
+  return base;
+};
+
+const azureFoundryRoot = (url: string): string => {
+  const base = url.replace(/\/+$/, "");
+  const deployments = base.toLowerCase().indexOf(AZURE_DEPLOYMENTS);
+  if (deployments !== -1) return base.slice(0, deployments);
+  for (const suffix of ["/openai/v1", "/anthropic/v1", "/openai", "/anthropic", "/models"]) {
+    if (base.endsWith(suffix)) return base.slice(0, -suffix.length).replace(/\/+$/, "");
+  }
+  return base;
+};
+
+const isClaude = (model: string) => model.toLowerCase().startsWith("claude");
+
+const resourceConnection = (kind: string, model: string, resource: Record<string, any>): ClientConnection => {
+  // Some hub resource types (anthropic, mistral, azure_openai) camel-case these, as agent steps accept.
+  const r = {
+    ...resource,
+    api_key: resource.api_key || resource.apiKey,
+    base_url: resource.base_url || resource.baseUrl,
+  };
+  if (!r.api_key) {
+    throw new Error(
+      `This ${kind} resource has no API key: scripts can't use federated, OAuth or Bedrock resources, nor an endpoint without a key; use the workspace models or a resource with a key`
+    );
+  }
+  if (r.platform && r.platform !== "standard") {
+    throw new Error(`Scripts can't use a ${kind} resource on ${r.platform}: use a resource on the provider's own API`);
+  }
+  if (r.request_overrides && Object.keys(r.request_overrides).length > 0) {
+    throw new Error(
+      "This resource rewrites requests (request_overrides), which scripts don't apply: use the workspace models or a resource without overrides"
+    );
+  }
+  const apiKey: string = r.api_key;
+  const headers: Record<string, string> = {
+    ...(r.organization_id ? { "OpenAI-Organization": r.organization_id } : {}),
+    ...(r.headers ?? {}),
+  };
+  const baseUrl: string | undefined = r.base_url || PROVIDER_BASE_URLS[kind];
+  // Azure's `/openai/v1` takes the key as the library's bearer token, as Microsoft documents
+  // for the plain OpenAI client: an `api-key` header would only send it twice.
+  const openai = (baseURL: string): ClientConnection => ({
+    api: "openai",
+    options: { baseURL, apiKey, defaultHeaders: headers },
+  });
+  switch (kind) {
+    case "anthropic":
+      // The SDK adds `/v1`, which a resource may already carry.
+      return {
+        api: "anthropic",
+        options: { baseURL: baseUrl!.replace(/\/+$/, "").replace(/\/v1$/, ""), apiKey, defaultHeaders: headers },
+      };
+    case "azure_foundry":
+    case "azure_openai":
+      if (!r.base_url) throw new Error(`A ${kind} resource needs a base URL`);
+      if (kind === "azure_foundry" && isClaude(model)) {
+        return {
+          api: "anthropic",
+          options: { baseURL: `${azureFoundryRoot(r.base_url)}/anthropic`, apiKey, defaultHeaders: headers },
+        };
+      }
+      return openai(azureOpenAiBase(r.base_url));
+    case "openai":
+      return openai(isAzureEndpoint(baseUrl!) ? azureOpenAiBase(baseUrl!) : baseUrl!);
+    case "googleai":
+      return openai(`${baseUrl!.replace(/\/+$/, "")}/openai`);
+    case "customai":
+      if (!r.base_url) throw new Error("A customai resource needs a base URL");
+      return openai(r.base_url);
+    case "mistral":
+    case "deepseek":
+    case "groq":
+    case "openrouter":
+    case "togetherai":
+      return openai(baseUrl!);
+    default:
+      throw new Error(`Scripts can't use ${kind} through an AI provider input`);
+  }
+};
+
+export const aiProviderConnection = (
+  apiBase: string,
+  workspace: string,
+  token: string,
+  llm: AiProvider
+): AiConnection => {
+  if (!llm || typeof llm !== "object" || !llm.kind) {
+    throw new Error("Not an AI provider: expected { kind, resource, model }");
+  }
+  const model = llm.model ?? "";
+  if (llm.resource && typeof llm.resource === "object") {
+    return { ...resourceConnection(llm.kind, model, llm.resource), model };
+  }
+  if (llm.resource !== "$ai_settings") {
+    throw new Error(`The AI provider's resource was not resolved: ${llm.resource || "none picked"}`);
+  }
+  const api: "openai" | "anthropic" =
+    llm.kind === "anthropic" || (llm.kind === "azure_foundry" && isClaude(model))
+      ? "anthropic"
+      : "openai";
+  const options = aiSettingsConnection(apiBase, workspace, token, llm.kind as AiSettingsProvider, api);
+  options.defaultHeaders["x-windmill-ai-settings"] = "sdk-input";
+  return { api, options, model } as AiConnection;
+};
+
 /** Options for `createOpenAI` from `@ai-sdk/openai`. */
 export type VercelOpenAiConnection = {
   baseURL: string;

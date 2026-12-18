@@ -1,0 +1,93 @@
+//! A flow preview with `use_drafts` runs the caller's own drafts of the workspace scripts its
+//! steps name, and never another user's.
+
+use serde_json::{json, Value};
+use sqlx::{Pool, Postgres};
+use windmill_test_utils::*;
+
+async fn save_draft(db: &Pool<Postgres>, email: &str, path: &str, content: &str) {
+    sqlx::query(
+        "INSERT INTO draft (workspace_id, path, typ, email, value)
+         VALUES ('test-workspace', $1, 'script', $2, $3)",
+    )
+    .bind(path)
+    .bind(email)
+    .bind(json!({ "content": content, "language": "bun" }))
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(fixtures("base"))]
+async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    let step = "u/test-user-2/step";
+    save_draft(
+        &db,
+        "test2@windmill.dev",
+        step,
+        "export function main() { return 'mine' }",
+    )
+    .await;
+    save_draft(
+        &db,
+        "test@windmill.dev",
+        step,
+        "export function main() { return 'theirs' }",
+    )
+    .await;
+
+    let script_step = json!({ "type": "script", "path": step, "input_transforms": {} });
+    let flow = json!({ "modules": [
+        { "id": "a", "value": script_step },
+        { "id": "l", "value": { "type": "forloopflow", "iterator": { "type": "javascript", "expr": "[1]" },
+            "skip_failures": false, "modules": [{ "id": "b", "value": script_step }] } },
+        // Its preprocessor runs only as a script step, so the deployed script stays.
+        { "id": "p", "value": script_step, "apply_preprocessor": true },
+    ]});
+    let preview = |use_drafts: bool| {
+        let (flow, db) = (&flow, &db);
+        async move {
+            let id = reqwest::Client::new()
+                .post(format!(
+                    "http://localhost:{port}/api/w/test-workspace/jobs/run/preview_flow"
+                ))
+                .bearer_auth("SECRET_TOKEN_2")
+                .json(&json!({ "args": {}, "value": flow, "use_drafts": use_drafts }))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            sqlx::query_scalar::<_, Value>("SELECT raw_flow FROM v2_job WHERE id = $1::uuid")
+                .bind(id)
+                .fetch_one(db)
+                .await
+                .unwrap()
+        }
+    };
+
+    let raw_flow = preview(true).await;
+    for s in [
+        &raw_flow["modules"][0]["value"],
+        &raw_flow["modules"][1]["value"]["modules"][0]["value"],
+    ] {
+        assert_eq!(
+            (&s["type"], &s["path"]),
+            (&json!("rawscript"), &json!(step)),
+            "{s}"
+        );
+        assert!(s["content"].as_str().unwrap().contains("mine"), "{s}");
+    }
+    assert_eq!(raw_flow["modules"][2]["value"]["type"], "script");
+
+    let raw_flow = preview(false).await;
+    assert_eq!(raw_flow["modules"][0]["value"]["type"], "script");
+    Ok(())
+}

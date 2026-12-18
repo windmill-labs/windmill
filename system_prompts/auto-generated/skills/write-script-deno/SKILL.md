@@ -151,6 +151,27 @@ const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
 
 With the Vercel AI SDK, `getVercelAiSettingsConnection` takes the same arguments and gives options for `createOpenAI` / `createAnthropic`. With LangChain, spread `getLangchainAiSettingsConnection` into `ChatOpenAI` / `ChatAnthropic`: `new ChatAnthropic({ model, ...wmill.getLangchainAiSettingsConnection("anthropic") })`.
 
+To let whoever runs the script pick the provider, model and credentials (the workspace models or one of their AI resources), type a parameter `wmill.AiProvider`. `wmill.getAiConnection` then gives the library the pick speaks, its options and the model; handle both libraries:
+
+```typescript
+export async function main(llm: wmill.AiProvider, question: string) {
+  const conn = wmill.getAiConnection(llm);
+  if (conn.api === "anthropic") {
+    const msg = await new Anthropic(conn.options).messages.create({
+      model: conn.model,
+      max_tokens: 1024,
+      messages: [{ role: "user", content: question }],
+    });
+    return msg.content;
+  }
+  const res = await new OpenAI(conn.options).chat.completions.create({
+    model: conn.model,
+    messages: [{ role: "user", content: question }],
+  });
+  return res.choices[0].message.content;
+}
+```
+
 ## Preprocessor Scripts
 
 For preprocessor scripts, the function should be named `preprocessor` and receives an `event` parameter:
@@ -645,6 +666,28 @@ getAiSettingsConnection<
   P extends AiSettingsProvider,
   L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
 >(provider: P, library?: L): L extends "anthropic" ? AnthropicConnection : OpenAiConnection
+
+/**
+ * The client library and options for an `AiProvider` input, whatever the runner picked: the
+ * workspace models (through the AI settings, with their limits) or one of their AI resources
+ * (straight to the provider). `api` is `anthropic` for Anthropic and for Claude on Azure
+ * Foundry, `openai` for every other provider, so a script handles both.
+ * @example
+ * export async function main(llm: wmill.AiProvider, question: string) {
+ *   const conn = wmill.getAiConnection(llm);
+ *   if (conn.api === "anthropic") {
+ *     const msg = await new Anthropic(conn.options).messages.create({
+ *       model: conn.model, max_tokens: 1024, messages: [{ role: "user", content: question }],
+ *     });
+ *     return msg.content;
+ *   }
+ *   const res = await new OpenAI(conn.options).chat.completions.create({
+ *     model: conn.model, messages: [{ role: "user", content: question }],
+ *   });
+ *   return res.choices[0].message.content;
+ * }
+ */
+getAiConnection(llm: AiProvider): AiConnection
 
 /**
  * `getAiSettingsConnection` laid out for the Vercel AI SDK: `@ai-sdk/anthropic` for

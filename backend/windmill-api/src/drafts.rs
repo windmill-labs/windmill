@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use windmill_api_flows::flows::validate_operator_flow;
 use windmill_audit::{audit_oss::audit_log, ActionKind};
 use windmill_common::roles::AuthorLevel;
+use windmill_common::workspaces::BuilderKind;
 use windmill_common::{
     db::UserDB,
     error::{Error, Result},
@@ -42,6 +43,44 @@ pub fn workspaced_service() -> Router {
         .route("/move/{kind}/{*path}", post(move_draft))
         .route("/migrate_legacy/{kind}/{*path}", post(migrate_legacy_draft))
         .route("/transfer", post(transfer_drafts))
+        .route("/linked", post(linked_drafts))
+}
+
+#[derive(Deserialize)]
+struct LinkedFlow {
+    value: FlowValue,
+}
+
+/// What a test run would execute: a flow, and workspace scripts named by path.
+#[derive(Deserialize)]
+struct LinkedDraftsRequest {
+    flow: Option<LinkedFlow>,
+    #[serde(default)]
+    scripts: Vec<String>,
+}
+
+/// The paths of the caller's script drafts a `use_drafts` test run of the request would use.
+async fn linked_drafts(
+    authed: ApiAuthed,
+    Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
+    Path(w_id): Path<String>,
+    Json(req): Json<LinkedDraftsRequest>,
+) -> Result<Json<Vec<String>>> {
+    let mut overlay = crate::draft_overlay::DraftOverlay::new(&authed, &db, &user_db, &w_id);
+    // The same role gates as the previews that run them: a flow preview overlays only for a
+    // full flow builder, an app preview only for a role that may code.
+    let caps = windmill_common::roles::caller_capabilities(&db, &w_id, &authed).await?;
+    if let Some(mut flow) = req
+        .flow
+        .filter(|_| caps.level(BuilderKind::Flows) == AuthorLevel::Full)
+    {
+        overlay.overlay_flow(&mut flow.value).await?;
+    }
+    for path in req.scripts.iter().filter(|_| caps.code) {
+        overlay.script_code(path).await?;
+    }
+    Ok(Json(overlay.used.into_iter().collect()))
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -1786,7 +1825,7 @@ async fn with_current_folders(authed: ApiAuthed, w_id: &str, db: &DB) -> Result<
 ///
 /// `refresh_from` re-reads the folder set when `path`'s folder is missing from it; a caller
 /// checking many paths passes `None` after refreshing `authed` once itself.
-async fn require_can_read_path(
+pub(crate) async fn require_can_read_path(
     authed: &ApiAuthed,
     refresh_from: Option<&DB>,
     user_db: &UserDB,
