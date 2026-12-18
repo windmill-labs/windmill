@@ -47,23 +47,29 @@ const ID_LIST_KEYS = [
 	'onCloseRecomputeIds'
 ]
 
+/** Component IDs to rename, old ID to new ID. */
+type Renames = Map<string, string>
+
+/** `[start, end)` of a reference, and the ID to write there. */
+type Edit = [number, number, string]
+
 /**
- * Renames component `from` to `to` where JavaScript reads it: `from.x`, `from?.x`, `from[...]`,
- * a spread `...from.x`, and the ID argument of helpers like `setValue('from', ...)`. It works on
- * acorn's tokens, since strings, comments, regex and template literals hide `from.` from
+ * Renames each component of `renames` where JavaScript reads it: `id.x`, `id?.x`, `id[...]`,
+ * a spread `...id.x`, and the ID argument of helpers like `setValue('id', ...)`. It works on
+ * acorn's tokens, since strings, comments, regex and template literals hide `id.` from
  * anything simpler. A local variable named like the component is still renamed, which is why
  * the user confirms every change.
  */
-export function renameIdInCode(code: string, from: string, to: string): string {
-	return applyEdits(code, referenceEdits(code, from), to)
+export function renameIdInCode(code: string, renames: Renames): string {
+	return applyEdits(code, referenceEdits(code, renames))
 }
 
-function applyEdits(text: string, edits: [number, number][], to: string): string {
-	return edits.reduceRight((s, [start, end]) => s.slice(0, start) + to + s.slice(end), text)
+function applyEdits(text: string, edits: Edit[]): string {
+	return edits.reduceRight((s, [start, end, to]) => s.slice(0, start) + to + s.slice(end), text)
 }
 
-/** The `[start, end)` spans of `code` that name component `from`. */
-function referenceEdits(code: string, from: string): [number, number][] {
+/** The spans of `code` that name a component of `renames`, from a single parse. */
+function referenceEdits(code: string, renames: Renames): Edit[] {
 	// acorn's typings omit `value`, which every token carries (a name's text, a string's content).
 	const tokens: (Token & { value?: any })[] = []
 	try {
@@ -78,24 +84,22 @@ function referenceEdits(code: string, from: string): [number, number][] {
 		// Code being edited can be invalid: rename what was read before the error.
 	}
 
-	const edits: [number, number][] = []
+	const edits: Edit[] = []
 	tokens.forEach((t, i) => {
 		if (t.type !== tt.name) return
 		const prev = tokens[i - 1]?.type
 		if (prev === tt.dot || prev === tt.questionDot) return
 		const next = tokens[i + 1]?.type
-		if (t.value === from && (next === tt.dot || next === tt.questionDot || next === tt.bracketL)) {
-			edits.push([t.start, t.end])
+		const to = renames.get(t.value)
+		if (to && (next === tt.dot || next === tt.questionDot || next === tt.bracketL)) {
+			edits.push([t.start, t.end, to])
 		} else if (ID_HELPERS.includes(t.value) && next === tt.parenL) {
 			const [a, b, c] = tokens.slice(i + 2, i + 5)
-			if (a?.type === tt.string && a.value === from) edits.push([a.start + 1, a.end - 1])
-			else if (
-				a?.type === tt.backQuote &&
-				b?.type === tt.template &&
-				b.value === from &&
-				c?.type === tt.backQuote
-			)
-				edits.push([b.start, b.end])
+			const argTo = renames.get(a?.type === tt.string ? a.value : b?.value)
+			if (!argTo) return
+			if (a.type === tt.string) edits.push([a.start + 1, a.end - 1, argTo])
+			else if (a.type === tt.backQuote && b.type === tt.template && c?.type === tt.backQuote)
+				edits.push([b.start, b.end, argTo])
 		}
 	})
 	return edits
@@ -106,23 +110,22 @@ function referenceEdits(code: string, from: string): [number, number][] {
  * (`create_context_function_template`), so `{ k: a.x }` is an object, not a block. It is parsed
  * the same way.
  */
-export function renameIdInExpression(expr: string, from: string, to: string): string {
+export function renameIdInExpression(expr: string, renames: Renames): string {
 	if (expr.split('\n').some((line) => line.startsWith('return '))) {
-		return renameIdInCode(expr, from, to)
+		return renameIdInCode(expr, renames)
 	}
 	const prefix = 'return '
-	const edits = referenceEdits(prefix + expr, from).map(([start, end]): [number, number] => [
-		start - prefix.length,
-		end - prefix.length
-	])
-	return applyEdits(expr, edits, to)
+	const edits = referenceEdits(prefix + expr, renames).map(
+		([start, end, to]): Edit => [start - prefix.length, end - prefix.length, to]
+	)
+	return applyEdits(expr, edits)
 }
 
 /**
  * Template text is stored raw and escaped by `escapeTemplateBackticks` before it runs, so it is
  * read the same way; the spans found in the escaped text are mapped back onto the raw text.
  */
-export function renameIdInTemplate(template: string, from: string, to: string): string {
+export function renameIdInTemplate(template: string, renames: Renames): string {
 	const escaped = escapeTemplateBackticks(template)
 	// rawIndex[i] is the raw position of escaped[i]; escaping only inserts `\` before backticks.
 	const rawIndex: number[] = []
@@ -130,11 +133,10 @@ export function renameIdInTemplate(template: string, from: string, to: string): 
 		if (escaped !== template && template[i] === '`') rawIndex.push(i)
 		rawIndex.push(i)
 	}
-	const edits = referenceEdits('`' + escaped + '`', from).map(([start, end]): [number, number] => [
-		rawIndex[start - 1],
-		rawIndex[end - 2] + 1
-	])
-	return applyEdits(template, edits, to)
+	const edits = referenceEdits('`' + escaped + '`', renames).map(
+		([start, end, to]): Edit => [rawIndex[start - 1], rawIndex[end - 2] + 1, to]
+	)
+	return applyEdits(template, edits)
 }
 
 function subcomponentRenames(app: App, oldId: string, newId: string): [string, string][] {
@@ -185,7 +187,9 @@ function rewriteReferences(app: App, renames: [string, string][], apply: boolean
 		where: string
 	): void {
 		const before: string = node[key]
-		const after = renames.reduce((acc, [from, to]) => renamers[kind](acc, from, to), before)
+		// Most texts name none of the IDs: skip parsing them.
+		if (!renames.some(([from]) => before.includes(from))) return
+		const after = renamers[kind](before, map)
 		if (after === before) return
 		for (const [b, a] of changedLines(before, after)) {
 			changes.push({ componentId: owner, where, before: b, after: a })
@@ -296,9 +300,11 @@ export function renameAppComponent(app: App, oldId: string, newId: string): void
 		if (to) c.id = to
 	})
 
+	// Subcomponents have subgrids too: a modal action `g_1` keeps its content in `g_1-0`.
 	for (const subgrid of Object.keys(app.subgrids ?? {})) {
-		if (app.subgrids && subgrid.startsWith(oldId + '-')) {
-			app.subgrids[newId + subgrid.slice(oldId.length)] = app.subgrids[subgrid]
+		const rename = renames.find(([from]) => subgrid.startsWith(from + '-'))
+		if (app.subgrids && rename) {
+			app.subgrids[rename[1] + subgrid.slice(rename[0].length)] = app.subgrids[subgrid]
 			delete app.subgrids[subgrid]
 		}
 	}
