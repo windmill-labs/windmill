@@ -2,7 +2,7 @@
 CREATE TABLE mcp_toolset (
     path            VARCHAR(255) NOT NULL,
     workspace_id    VARCHAR(50) NOT NULL,
-    description     TEXT,
+    summary         VARCHAR(512),
     instructions    TEXT,
     scripts         TEXT[] NOT NULL DEFAULT '{}',
     flows           TEXT[] NOT NULL DEFAULT '{}',

@@ -5,10 +5,12 @@
 	import Toggle from '$lib/components/Toggle.svelte'
 	import McpScopeSelector from '$lib/components/mcp/McpScopeSelector.svelte'
 	import McpToolsModal from '$lib/components/mcp/McpToolsModal.svelte'
+	import { UserService } from '$lib/gen'
+	import { mcpTokenUrlDisabled } from '$lib/mcpAuth'
 	import { MCP_ROLE_INSTRUCTIONS_MAX_CHARS } from '$lib/workspaceRoles'
 	import { sendUserToast } from '$lib/toast'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
-	import { Eye, Save } from 'lucide-svelte'
+	import { Eye, KeyRound, Save } from 'lucide-svelte'
 	import {
 		createMcpToolset,
 		parseToolsetScopeString,
@@ -34,7 +36,7 @@
 	let originalPath = $state('')
 	let path = $state('')
 	let pathError = $state('')
-	let description = $state('')
+	let summary = $state('')
 	let instructions = $state('')
 	let enabled = $state(true)
 	let togglingEnabled = $state(false)
@@ -48,10 +50,22 @@
 	let previewLoading = $state(false)
 	let previewEntries = $state<ToolsetEntry[]>([])
 
+	let creatingToken = $state(false)
+	let tokenError = $state('')
+	let generatedTokenUrl = $state('')
+	let generatedBearerToken = $state('')
+
 	const parsed = $derived(parseToolsetScopeString(scopeString))
 	const hasSelection = $derived(parsed.scripts.length > 0 || parsed.flows.length > 0)
 	const instructionsTooLong = $derived(instructions.trim().length > MCP_ROLE_INSTRUCTIONS_MAX_CHARS)
 	const endpointUrl = $derived(path ? toolsetMcpUrl(workspace, path) : '')
+
+	function resetTokenState() {
+		creatingToken = false
+		tokenError = ''
+		generatedTokenUrl = ''
+		generatedBearerToken = ''
+	}
 
 	export function openNew() {
 		isEdit = false
@@ -59,12 +73,13 @@
 		originalPath = ''
 		path = ''
 		pathError = ''
-		description = ''
+		summary = ''
 		instructions = ''
 		enabled = true
 		scopeString = ''
 		initialScope = ''
 		saveError = ''
+		resetTokenState()
 		formKey += 1
 		drawer?.openDrawer()
 	}
@@ -75,13 +90,14 @@
 		originalPath = toolset.path
 		path = toolset.path
 		pathError = ''
-		description = toolset.description ?? ''
+		summary = toolset.summary ?? ''
 		instructions = toolset.instructions ?? ''
 		enabled = toolset.enabled
 		const s = toolsetScopesToStrings(toolset.scripts, toolset.flows)
 		scopeString = s
 		initialScope = s
 		saveError = ''
+		resetTokenState()
 		formKey += 1
 		drawer?.openDrawer()
 	}
@@ -99,6 +115,34 @@
 			sendUserToast(`Failed to update ${originalPath}: ${e?.message ?? String(e)}`, true)
 		} finally {
 			togglingEnabled = false
+		}
+	}
+
+	async function handleCreateTokenUrl() {
+		if (!isEdit || !originalPath) return
+		creatingToken = true
+		tokenError = ''
+		generatedTokenUrl = ''
+		generatedBearerToken = ''
+		try {
+			const queryParamDisabled = await mcpTokenUrlDisabled()
+			const token = await UserService.createToken({
+				requestBody: {
+					label: `MCP server ${originalPath}`,
+					workspace_id: workspace,
+					scopes: [`mcp:toolset:${originalPath}`],
+					read_only: false
+				}
+			})
+			if (queryParamDisabled) {
+				generatedBearerToken = token
+			} else {
+				generatedTokenUrl = `${toolsetMcpUrl(workspace, originalPath)}?token=${token}`
+			}
+		} catch (e: any) {
+			tokenError = e?.body ?? e?.message ?? String(e)
+		} finally {
+			creatingToken = false
 		}
 	}
 
@@ -135,7 +179,7 @@
 			if (isEdit) {
 				await updateMcpToolset(workspace, originalPath, {
 					path: path !== originalPath ? path : undefined,
-					description: description.trim() || undefined,
+					summary: summary.trim() || undefined,
 					instructions: instructions.trim() || undefined,
 					scripts: parsed.scripts,
 					flows: parsed.flows,
@@ -146,7 +190,7 @@
 			} else {
 				await createMcpToolset(workspace, {
 					path,
-					description: description.trim() || undefined,
+					summary: summary.trim() || undefined,
 					instructions: instructions.trim() || undefined,
 					scripts: parsed.scripts,
 					flows: parsed.flows,
@@ -155,6 +199,7 @@
 				logFeatureUsage('mcp_toolset', 'crud', { key: 'create' })
 				sendUserToast(`Created MCP server ${path}`)
 			}
+			resetTokenState()
 			drawer?.closeDrawer()
 			onSaved?.(path)
 		} catch (e: any) {
@@ -165,7 +210,7 @@
 	}
 </script>
 
-<Drawer bind:this={drawer} size="800px">
+<Drawer bind:this={drawer} size="800px" on:close={resetTokenState}>
 	<DrawerContent
 		fullScreen
 		title={isEdit
@@ -173,7 +218,10 @@
 				? `Edit MCP server ${originalPath}`
 				: `View MCP server ${originalPath}`
 			: 'New MCP server'}
-		on:close={() => drawer?.closeDrawer()}
+		on:close={() => {
+			resetTokenState()
+			drawer?.closeDrawer()
+		}}
 	>
 		{#snippet actions()}
 			<Button
@@ -234,7 +282,7 @@
 				</div>
 
 				{#if endpointUrl}
-					<div class="flex flex-col gap-1">
+					<div class="flex flex-col gap-2">
 						<span class="text-xs font-semibold text-emphasis">MCP endpoint URL</span>
 						<div
 							class="flex items-center justify-between gap-2 rounded-md border border-light bg-surface-secondary px-2.5 py-1.5"
@@ -243,23 +291,82 @@
 							<CopyButton value={endpointUrl} />
 						</div>
 						<p class="text-2xs text-secondary">
-							Point any MCP client at this URL. Callers authenticate via Windmill OAuth or a bearer
-							token and only see runnables they have permission to run.
+							<strong>OAuth (recommended):</strong> share this URL so each user signs in with their own
+							Windmill account and only runs tools they have permission to access.
 						</p>
+
+						{#if isEdit}
+							<div class="flex flex-col gap-2 pt-1">
+								<div class="flex flex-wrap items-center justify-between gap-2">
+									<p class="text-2xs text-secondary">
+										<strong>Token URL (on behalf of you):</strong> for clients without OAuth, mint a
+										scoped URL that runs tools under your account.
+									</p>
+									<Button
+										variant="default"
+										unifiedSize="xs"
+										startIcon={{ icon: KeyRound }}
+										loading={creatingToken}
+										onclick={handleCreateTokenUrl}
+									>
+										Create token URL
+									</Button>
+								</div>
+
+								{#if tokenError}
+									<Alert type="error" title="Could not create token" size="xs">
+										{tokenError}
+									</Alert>
+								{/if}
+
+								{#if generatedTokenUrl}
+									<Alert type="warning" title="Shown once — runs on behalf of your account" size="xs">
+										<div class="flex flex-col gap-1.5 pt-1">
+											<span>
+												Anyone with this URL can call this MCP server's tools using your Windmill
+												permissions. It is scoped to <code>mcp:toolset:{originalPath}</code>.
+											</span>
+											<div
+												class="flex items-center justify-between gap-2 rounded-md border border-light bg-surface-primary px-2.5 py-1.5"
+											>
+												<code class="text-xs text-primary truncate">{generatedTokenUrl}</code>
+												<CopyButton value={generatedTokenUrl} />
+											</div>
+										</div>
+									</Alert>
+								{:else if generatedBearerToken}
+									<Alert type="warning" title="Shown once — runs on behalf of your account" size="xs">
+										<div class="flex flex-col gap-1.5 pt-1">
+											<span>
+												This instance does not allow <code>?token=</code> in URLs. Pass this scoped
+												token in the <code>Authorization: Bearer</code> header instead.
+											</span>
+											<div
+												class="flex items-center justify-between gap-2 rounded-md border border-light bg-surface-primary px-2.5 py-1.5"
+											>
+												<code class="text-xs text-primary truncate">{generatedBearerToken}</code>
+												<CopyButton value={generatedBearerToken} />
+											</div>
+										</div>
+									</Alert>
+								{/if}
+							</div>
+						{/if}
 					</div>
 				{/if}
 
 				<div class="flex flex-col gap-1">
-					<label for="mcp-toolset-description" class="text-xs font-semibold text-emphasis">
-						Description <span class="font-normal text-secondary">(optional)</span>
+					<label for="mcp-toolset-summary" class="text-xs font-semibold text-emphasis">
+						Summary <span class="font-normal text-secondary">(optional)</span>
 					</label>
 					<TextInput
 						inputProps={{
-							id: 'mcp-toolset-description',
-							placeholder: 'Short summary shown in the MCP servers list',
+							id: 'mcp-toolset-summary',
+							maxlength: 512,
+							placeholder: 'Short summary to be displayed when listed',
 							disabled: isEdit && !canEdit
 						}}
-						bind:value={description}
+						bind:value={summary}
 						size="sm"
 					/>
 				</div>
@@ -269,13 +376,17 @@
 						? 'pointer-events-none opacity-70'
 						: ''}"
 				>
-					<span class="text-xs font-semibold text-emphasis">Exposed scripts and flows</span>
 					<McpScopeSelector
 						workspaceId={workspace}
 						bind:scope={scopeString}
 						{initialScope}
 						pathsOnly
+						label="Exposed scripts and flows"
 					/>
+					<p class="text-2xs text-secondary">
+						Evaluated from the caller's permissions: each user (or token creator) only sees and runs
+						matching scripts and flows they are allowed to execute.
+					</p>
 				</div>
 
 				<div class="flex flex-col gap-1">

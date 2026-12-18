@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT\n            path,\n            workspace_id,\n            description,\n            instructions,\n            scripts,\n            flows,\n            enabled,\n            edited_by,\n            email,\n            edited_at,\n            extra_perms as \"extra_perms: SqlxJson<HashMap<String, bool>>\"\n        FROM mcp_toolset\n        WHERE workspace_id = $1\n          AND ($2::text IS NULL OR starts_with(path, $2))\n        ORDER BY path ASC\n        LIMIT $3 OFFSET $4\n        ",
+  "query": "\n        SELECT\n            path,\n            workspace_id,\n            summary,\n            instructions,\n            scripts,\n            flows,\n            enabled,\n            edited_by,\n            email,\n            edited_at,\n            extra_perms as \"extra_perms: SqlxJson<HashMap<String, bool>>\"\n        FROM mcp_toolset\n        WHERE workspace_id = $1 AND path = $2\n        ",
   "describe": {
     "columns": [
       {
@@ -15,8 +15,8 @@
       },
       {
         "ordinal": 2,
-        "name": "description",
-        "type_info": "Text"
+        "name": "summary",
+        "type_info": "Varchar"
       },
       {
         "ordinal": 3,
@@ -62,9 +62,7 @@
     "parameters": {
       "Left": [
         "Text",
-        "Text",
-        "Int8",
-        "Int8"
+        "Text"
       ]
     },
     "nullable": [
@@ -81,5 +79,5 @@
       false
     ]
   },
-  "hash": "5836a92b4c45387f66e659dc844963db8fe5fceedd3b59e6166ab55824146e12"
+  "hash": "5b6d998c324afa59aa04c7036cce4861e677d482e3a67fd209bcbebab262508d"
 }

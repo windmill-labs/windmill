@@ -20,9 +20,17 @@
 		/** Paths every member of a role shares: no favorites, which are each member's own, and no
 		 *  hub scripts, which are no path. */
 		pathsOnly?: boolean
+		/** Heading above the scope mode selector. Defaults to "Scope". */
+		label?: string
 	}
 
-	let { workspaceId, scope = $bindable(), initialScope, pathsOnly = false }: Props = $props()
+	let {
+		workspaceId,
+		scope = $bindable(),
+		initialScope,
+		pathsOnly = false,
+		label = 'Scope'
+	}: Props = $props()
 
 	// Mirrors ITEMS_FETCH_MAX_LIMIT in backend/windmill-api/src/mcp/utils.rs: the
 	// server exposes at most this many scripts and this many flows (per type) as
@@ -476,7 +484,7 @@
 
 <div class="flex flex-col gap-4">
 	<div>
-		<span class="block mb-1 text-emphasis text-xs font-semibold">Scope</span>
+		<span class="block mb-1 text-emphasis text-xs font-semibold">{label}</span>
 		<ToggleButtonGroup bind:selected={selectedMode} allowEmpty={false}>
 			{#snippet children({ item })}
 				{#if !pathsOnly}
@@ -491,13 +499,17 @@
 					{item}
 					value="all"
 					label="All scripts/flows"
-					tooltip="Make all your scripts and flows available as tools"
+					tooltip={pathsOnly
+						? 'Expose every script and flow in this workspace that the connecting user has permission to run'
+						: 'Make all your scripts and flows available as tools'}
 				/>
 				<ToggleButton
 					{item}
 					value="folder"
 					label="Folders"
-					tooltip="Make all scripts and flows in the selected folders available as tools"
+					tooltip={pathsOnly
+						? 'Expose scripts and flows in the selected folders that the connecting user has permission to run'
+						: 'Make all scripts and flows in the selected folders available as tools'}
 				/>
 				<ToggleButton
 					{item}
