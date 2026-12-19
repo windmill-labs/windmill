@@ -366,20 +366,95 @@ async fn test_agent_worker_pre_normalization_name_is_adopted(
     Ok(())
 }
 
-/// The legacy name of a token of group `x` with suffix `y-abc` is `ag-x-y-abc`, which is also
-/// the name of worker `abc` of group `x-y`. That worker's row and jobs are not the token's.
+/// Legacy names are ambiguous across groups: group `x` with suffix `y-a-bc` and group `x-y`
+/// with suffix `a-bc` both spell `ag-x-y-a-bc`. The row belongs to group `x-y`: a token of
+/// group `x` must neither take it nor keep its rightful agent from adopting it.
 #[sqlx::test(fixtures("base"))]
 async fn test_agent_worker_pre_normalization_name_of_other_group_is_not_adopted(
     db: Pool<Postgres>,
 ) -> anyhow::Result<()> {
     let (client, port, _server) = init_client_agent_mode(db.clone()).await;
-    let token = create_agent_token(&client, "x").await?;
+    let base_url = format!("http://localhost:{port}");
+    let x = windmill_common::agent_workers::build_agent_http_client(
+        "y-a-bc",
+        &create_agent_token(&client, "x").await?,
+        &base_url,
+    );
+    let x_y = windmill_common::agent_workers::build_agent_http_client(
+        "a-bc",
+        &create_agent_token(&client, "x-y").await?,
+        &base_url,
+    );
+
+    let legacy = "ag-x-y-a-bc";
+    let job_id = insert_pre_normalization_agent(&db, legacy, "x-y").await?;
+    let rows = || async {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT worker, worker_group FROM worker_ping WHERE worker LIKE 'ag-x-%' ORDER BY worker",
+        )
+        .fetch_all(&db)
+        .await
+    };
+    let job_worker = || async {
+        sqlx::query_scalar::<_, Option<String>>("SELECT worker FROM v2_job_queue WHERE id = $1")
+            .bind(job_id)
+            .fetch_one(&db)
+            .await
+    };
+    let ping = |c: &windmill_common::worker::HttpClient| {
+        c.client
+            .post(format!("{base_url}/api/agent_workers/update_ping"))
+            .json(&json!({ "tags": ["bun"], "jobs_executed": 3, "ping_type": "MainLoop" }))
+            .send()
+    };
+    let ping_job = |c: &windmill_common::worker::HttpClient| {
+        c.client
+            .post(format!(
+                "{base_url}/api/agent_workers/ping_job_status/{job_id}"
+            ))
+            .json(&json!({ "mem_peak": null, "current_mem": null }))
+            .send()
+    };
+
+    assert!(ping(&x).await?.status().is_success());
+    assert_eq!(rows().await?, vec![(legacy.to_string(), "x-y".to_string())]);
+    assert_eq!(job_worker().await?.as_deref(), Some(legacy));
+    let resp = ping_job(&x).await?;
+    assert!(
+        !resp.status().is_success(),
+        "another group's job must stay out of reach: {}",
+        resp.status()
+    );
+
+    // The group-`x` miss above must not stop group `x-y`'s own agent from adopting its row.
+    assert!(ping(&x_y).await?.status().is_success());
+    assert_eq!(rows().await?, vec![("ag-x-y-abc".to_string(), "x-y".to_string())]);
+    assert_eq!(job_worker().await?.as_deref(), Some("ag-x-y-abc"));
+    let resp = ping_job(&x_y).await?;
+    assert!(resp.status().is_success(), "{}", resp.status());
+
+    Ok(())
+}
+
+/// An agent that restarted with the same (stable) suffix re-registered under the normalized
+/// name already: its stale legacy row goes away and the jobs it still held come along.
+#[sqlx::test(fixtures("base"))]
+async fn test_agent_worker_pre_normalization_name_after_reregistration(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    let (client, port, _server) = init_client_agent_mode(db.clone()).await;
+    let token = create_agent_token(&client, "legacy-grp").await?;
     let base_url = format!("http://localhost:{port}");
     let http_client =
-        windmill_common::agent_workers::build_agent_http_client("y-abc", &token, &base_url);
+        windmill_common::agent_workers::build_agent_http_client("1-EnsKC", &token, &base_url);
 
-    let other = "ag-x-y-abc";
-    let job_id = insert_pre_normalization_agent(&db, other, "x-y").await?;
+    let job_id = insert_pre_normalization_agent(&db, "ag-legacy-grp-1-EnsKC", "legacy-grp").await?;
+    sqlx::query(
+        "INSERT INTO worker_ping (worker_instance, worker, ip, worker_group, wm_version)
+         VALUES ('new-instance', 'ag-legacy-grp-1EnsKC', '127.0.0.1', 'legacy-grp', 'test')",
+    )
+    .execute(&db)
+    .await?;
 
     let resp = http_client
         .client
@@ -390,32 +465,21 @@ async fn test_agent_worker_pre_normalization_name_of_other_group_is_not_adopted(
     assert!(resp.status().is_success(), "ping: {}", resp.status());
 
     let rows = sqlx::query_as::<_, (String, String)>(
-        "SELECT worker, worker_group FROM worker_ping WHERE worker LIKE 'ag-x-%' ORDER BY worker",
+        "SELECT worker, worker_instance FROM worker_ping WHERE worker_group = 'legacy-grp'",
     )
     .fetch_all(&db)
     .await?;
-    assert_eq!(rows, vec![(other.to_string(), "x-y".to_string())]);
+    assert_eq!(
+        rows,
+        vec![("ag-legacy-grp-1EnsKC".to_string(), "new-instance".to_string())]
+    );
     let worker = sqlx::query_scalar::<_, Option<String>>(
         "SELECT worker FROM v2_job_queue WHERE id = $1",
     )
     .bind(job_id)
     .fetch_one(&db)
     .await?;
-    assert_eq!(worker.as_deref(), Some(other));
-
-    let resp = http_client
-        .client
-        .post(format!(
-            "{base_url}/api/agent_workers/ping_job_status/{job_id}"
-        ))
-        .json(&json!({ "mem_peak": null, "current_mem": null }))
-        .send()
-        .await?;
-    assert!(
-        !resp.status().is_success(),
-        "another group's job must stay out of reach: {}",
-        resp.status()
-    );
+    assert_eq!(worker.as_deref(), Some("ag-legacy-grp-1EnsKC"));
 
     Ok(())
 }
