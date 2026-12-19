@@ -114,10 +114,7 @@ func SetVariable(path string, value string) error {
 	}
 	f := false
 	res, err := client.Client.UpdateVariableWithResponse(context.Background(), client.Workspace, path, &api.UpdateVariableParams{AlreadyEncrypted: &f}, api.EditVariable{Value: &value})
-	if err != nil {
-		f = true
-	}
-	if res.StatusCode()/100 != 2 {
+	if err != nil || res.StatusCode()/100 != 2 {
 		f = true
 	}
 	if f {
