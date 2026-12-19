@@ -2227,11 +2227,14 @@ async fn bun_aot_requested(annotation_aot: bool) -> bool {
     !cfg!(windows) && (annotation_aot || BUN_AOT.read().await.unwrap_or(false))
 }
 
+/// Follows the rendered loader, for its `wmBuildSourceGuard`: this build resolves whatever the
+/// bundle left external, so it must be held to the job dir like every other build.
 const BUN_AOT_BUILDER: &str = r#"
 let result;
 try {
     result = await Bun.build({
         entrypoints: ["./wrapper.mjs"],
+        plugins: [wmBuildSourceGuard],
         macros: false,
         compile: { aot: true, runtime: false, outfile: "./wrapper.aot" },
     });
@@ -2244,6 +2247,11 @@ if (!result?.success) {
     process.exit(1);
 }
 "#;
+
+fn render_bun_aot_builder() -> Result<String> {
+    let loader = render_relative_loader("", "", "", "", "raw_unpinned", &None)?;
+    Ok(format!("{loader}\n{BUN_AOT_BUILDER}"))
+}
 
 struct BunAotProgram {
     /// `wrapper.aot` is in the job dir: run it rather than the bundle.
@@ -2324,7 +2332,7 @@ async fn prepare_bun_aot_program(
         fs::remove_file(&main_js)?;
         fs::copy(&target, &main_js)?;
     }
-    write_file(job_dir, "aot_builder.js", BUN_AOT_BUILDER)?;
+    write_file(job_dir, "aot_builder.js", &render_bun_aot_builder()?)?;
     let started = std::time::Instant::now();
     let build = bun_build_command(
         job_dir,
@@ -2355,7 +2363,9 @@ async fn prepare_bun_aot_program(
     )
     .await;
     if let Err(e) = built {
-        if canceled_by.is_some() {
+        // Only bun's own exit is a verdict on the program. A timeout, cancel or kill ends the
+        // job: the bundle would start over with a fresh timeout, and the marker never expires.
+        if !matches!(e, error::Error::ExitStatus(..)) {
             return Err(e);
         }
         tracing::warn!("aot compile of bundle {bundle_name} failed, running the bundle: {e:#}");
@@ -6131,6 +6141,10 @@ mod tests {
     async fn bun_builds_disable_macros_and_cwd_config() {
         assert!(RELATIVE_BUN_BUILDER.contains("macros: false"));
         assert!(RELATIVE_BUN_BUILDER.contains("plugins: [wmBuildSourceGuard, p]"));
+        let aot_builder = render_bun_aot_builder().unwrap();
+        assert!(aot_builder.contains("const wmBuildSourceGuard"));
+        assert!(aot_builder.contains("plugins: [wmBuildSourceGuard]"));
+        assert!(aot_builder.contains("macros: false"));
         for loader in [
             include_str!("../loader.bun.js"),
             include_str!("../loader.bun.windows.js"),
