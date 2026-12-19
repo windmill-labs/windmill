@@ -40,8 +40,10 @@ const TARGET_SCHEMAS = {
     nats: "NatsTrigger",
     postgres: "PostgresTrigger",
     mqtt: "MqttTrigger",
+    amqp: "AmqpTrigger",
     sqs: "SqsTrigger",
     gcp: "GcpTrigger",
+    azure: "AzureTrigger",
     email: "EmailTrigger",
   },
 };
