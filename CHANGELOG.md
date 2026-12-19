@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.917.0](https://github.com/windmill-labs/windmill/compare/v1.916.0...v1.917.0) (2026-12-19)
+
+
+### Features
+
+* add a bun production mode behind an instance setting, //prod and //dev ([#13336](https://github.com/windmill-labs/windmill/issues/13336)) ([d382703](https://github.com/windmill-labs/windmill/commit/d382703a129138a342a543cfc95f37e374006ab6))
+* run bun scripts compiled ahead of time with //aot ([#13331](https://github.com/windmill-labs/windmill/issues/13331)) ([74a39c9](https://github.com/windmill-labs/windmill/commit/74a39c9364c6db2d7e2af831f09461aff7d2057e))
+
+
+### Bug Fixes
+
+* back-compat for agent workers registered before suffix normalization ([#13338](https://github.com/windmill-labs/windmill/issues/13338)) ([7459aa3](https://github.com/windmill-labs/windmill/commit/7459aa399b11027d5f4db97a175dc5433944f6fe))
+
 ## [1.916.0](https://github.com/windmill-labs/windmill/compare/v1.915.1...v1.916.0) (2026-12-19)
 
 
