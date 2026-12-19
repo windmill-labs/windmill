@@ -119,6 +119,7 @@ pub mod indexer_ee;
 mod indexer_oss;
 mod integration;
 mod internal_db;
+mod link_preview;
 mod live_migrations;
 mod run_approval;
 mod runnables;
@@ -879,6 +880,7 @@ pub async fn run_server(
                             Router::new()
                         })
                         .nest("/ai", ai::workspaced_service())
+                        .nest("/link_preview", link_preview::workspaced_service())
                         .nest(
                             "/ai_session_tools",
                             ai_session_tools::chat::workspaced_service(_base_internal_url.clone()),

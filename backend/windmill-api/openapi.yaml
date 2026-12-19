@@ -15681,6 +15681,38 @@ paths:
                   - content
                   - truncated
 
+  /w/{workspace}/link_preview:
+    get:
+      summary: get the title and description of a public web page
+      description: >
+        Fetches the page from the Windmill server, refusing private addresses at every redirect,
+        and reads its Open Graph tags, falling back to its title and meta description. A page
+        that cannot be previewed returns an empty object. Results are cached for an hour.
+      operationId: getLinkPreview
+      tags:
+        - ai
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: url
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: the page's preview
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  title:
+                    type: string
+                  description:
+                    type: string
+                  site_name:
+                    type: string
+
   /w/{workspace}/ai_evals/datasets/list:
     get:
       summary: list eval datasets

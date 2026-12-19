@@ -6,6 +6,7 @@
 	import { thinkingPreferences } from './thinkingPreferences.svelte'
 	import CodeDisplay from './script/CodeDisplay.svelte'
 	import LinkRenderer from './LinkRenderer.svelte'
+	import { setLinkCards } from './linkPreview'
 	import MarkdownImage from './MarkdownImage.svelte'
 	import { messageS3Object } from './messageS3Object'
 	import {
@@ -35,6 +36,8 @@
 	}
 
 	let { message, workspace, showActions = true, pinned = false, onTogglePin }: Props = $props()
+
+	setLinkCards(() => !(message.role === 'assistant' && message.streaming))
 
 	// The run this answer came out of. Only a flow chat has one — a copilot turn runs in
 	// the browser — so the job link is absent rather than empty elsewhere.

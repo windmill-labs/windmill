@@ -57,6 +57,7 @@
 	import { gfmPlugin } from 'svelte-exmarkdown/gfm'
 	import CodeDisplay from './script/CodeDisplay.svelte'
 	import LinkRenderer from './LinkRenderer.svelte'
+	import { setLinkCards } from './linkPreview'
 	import MarkdownImage from './MarkdownImage.svelte'
 	import ToolContentDisplay from './ToolContentDisplay.svelte'
 	import ToolConfirmationFooter from './ToolConfirmationFooter.svelte'
@@ -123,6 +124,7 @@
 			: isPlanCard && !isPlanReview && Boolean(message.needsConfirmation)
 	)
 
+	setLinkCards(() => !message.isStreamingArguments)
 	// The preview pane's renderers, so a model-written link opens in a new tab either way.
 	const planPlugins = [
 		gfmPlugin(),
@@ -349,7 +351,6 @@
 				</Button>
 			{/if}
 		</div>
-
 
 		{#snippet confirmFooter(extraClass: string)}
 			<ToolConfirmationFooter
