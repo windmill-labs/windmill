@@ -1,331 +1,362 @@
 <script module lang="ts">
-	// Warm the list the step picker opens on before it first mounts.
-	listHubIntegrationsShared('script').catch(() => {})
-
-	let listHubScriptsCached = createCache(
+	const headings: Record<HubScriptKind, string> = {
+		script: 'Steps',
+		trigger: 'Triggers',
+		approval: 'Approvals',
+		failure: 'Error handlers'
+	}
+	const fallbackDescriptions: Partial<Record<HubScriptKind, string>> = {
+		trigger: 'Starts the flow when it finds a new event.',
+		approval: 'Pauses the flow until someone responds or the request times out.',
+		failure: 'Runs if a step causes the flow to fail.'
+	}
+	const listHubScriptsCached = createCache(
 		async ({
 			filter,
 			kind,
 			appFilter,
+			limit,
 			allowed
 		}: {
 			filter: string
-			kind: HubScriptKind & string
+			kind?: HubScriptKind
 			appFilter: string | undefined
+			limit: number
 			allowed?: string
 			refreshCount?: number
 		}) => {
-			try {
-				const sent = await sentAllowed(allowed)
-				return get(userStore)
-					? filter.length > 0
-						? await ScriptService.queryHubScripts({
-								text: filter,
-								limit: 20,
-								kind,
-								app: appFilter,
-								allowed: sent
-							})
-						: ((
-								await ScriptService.getTopHubScripts({
-									limit: 20,
-									kind,
-									app: appFilter,
-									allowed: sent
-								})
-							).asks ?? [])
-					: undefined
-			} catch (err) {
-				console.error('Failed to fetch hub scripts:', err)
-				return undefined
+			if (!get(userStore)) return { rows: [], hasMore: false }
+			const query = { kind, app: appFilter, allowed: await sentAllowed(allowed) }
+			// The Hub ranks across kinds and has no offset. Finish a mixed integration before
+			// grouping so a low-ranked approval can't appear above a user who has scrolled past it.
+			for (;;) {
+				const params = { ...query, limit: limit + 1 }
+				const rows = filter
+					? await ScriptService.queryHubScripts({ ...params, text: filter })
+					: ((await ScriptService.getTopHubScripts(params)).asks ?? [])
+				if (rows.length <= limit) return { rows, hasMore: false }
+				if (kind || !appFilter) return { rows: rows.slice(0, limit), hasMore: true }
+				limit *= 2
 			}
 		},
-		{
-			initial: { filter: '', kind: 'script', appFilter: undefined, refreshCount: 0 },
-			invalidateMs: 1000 * 60
-		}
+		{ invalidateMs: 1000 * 60 }
 	)
 </script>
 
 <script lang="ts">
-	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	import { createEventDispatcher, getContext, untrack } from 'svelte'
-	import { Skeleton } from '$lib/components/common'
-	import { classNames, createCache } from '$lib/utils'
-	import { appIconMap } from '$lib/components/icons/appIcon.svelte'
-	import { listHubIntegrationsShared } from '$lib/components/displayNameLoaders'
+	import { Alert, Button } from '$lib/components/common'
+	import { createCache } from '$lib/utils'
+	import { appIconComponent } from '$lib/components/icons/appIcon.svelte'
+	import { integrationDisplayName } from '$lib/components/resourceTypeDisplay'
 	import { ScriptService, type HubScriptKind } from '$lib/gen'
+	import type { quickAccess } from './quickAccess'
+	import type { useHubIntegrations } from './hubIntegrations.svelte'
+	import StepPickerRow from './StepPickerRow.svelte'
+	import StepPickerSkeleton from './StepPickerSkeleton.svelte'
+	import HubScriptSuggestion from './HubScriptSuggestion.svelte'
+	import HubApproval from './HubApproval.svelte'
 	import { Circle, ExternalLink } from 'lucide-svelte'
-	import Popover from '$lib/components/Popover.svelte'
 	import { usePromise } from '$lib/svelte5Utils.svelte'
-	import { disableHubStore, hubBaseUrlStore, userStore } from '$lib/stores'
+	import { hubBaseUrlStore, superadmin, userStore } from '$lib/stores'
+	import { superadminSettingsHref } from '$lib/components/sidebar/settings'
 	import { get } from 'svelte/store'
-	import Button from '$lib/components/common/button/Button.svelte'
-	import { Alert } from '$lib/components/common'
 	import type { FlowBuilderWhitelabelCustomUi } from '$lib/components/custom_ui'
 	import { logHubScriptPick } from '$lib/utils/featureUsage'
-	import {
-		alphabetical,
-		byPopularity,
-		localCountsByIntegration
-	} from '$lib/components/pickerPopularity'
-	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
-	import { sentAllowed, useHubPicks } from '$lib/hubPicks'
-
-	const operatingWorkspace = useOperatingWorkspace()
-	const hubPicks = useHubPicks()
+	import { sentAllowed } from '$lib/hubPicks'
+	import { rememberHubStep } from '../hubStepDescription'
 
 	let customUi: undefined | FlowBuilderWhitelabelCustomUi = getContext('customUi')
-
-	let hubNotAvailable = $state(false)
 
 	const dispatch = createEventDispatcher()
 
 	interface Props {
-		kind?: HubScriptKind & string
-		filter?: string
-		loading?: boolean
-		selected?: number | undefined
-		appFilter?: string | undefined
-		items?: {
-			path: string
-			summary: string
-			/** The hub's own wording, before `summary` is rewritten as the display label. */
-			hubSummary: string
-			id: number
-			version_id: number
-			ask_id: number
-			app: string
-			kind: HubScriptKind
-		}[]
-		displayPath?: boolean
-		apps?: string[]
-		refreshCount?: number
-		onHover?: (index: number) => void
+		kind: HubScriptKind
+		aiLanguages: ('bun' | 'python3')[]
+		onGenerate: (language: 'bun' | 'python3', instructions: string) => void
+		integrationKinds: HubScriptKind[]
+		catalog: ReturnType<typeof useHubIntegrations>
+		recent: ReturnType<typeof quickAccess>
+		app?: string
+		openIntegration: (app: string) => void
+		filter: string
+		loading: boolean
+		selected?: string
+		mixed: boolean
+		refreshCount: number
 	}
 
 	let {
-		kind = 'script',
-		filter = $bindable(''),
-		loading = $bindable(false),
-		selected = undefined,
-		appFilter = undefined,
-		items = $bindable([]),
-		displayPath = false,
-		apps = $bindable([]),
-		refreshCount = 0,
-		onHover = undefined
+		kind,
+		aiLanguages,
+		onGenerate,
+		integrationKinds,
+		catalog,
+		recent,
+		app,
+		openIntegration,
+		filter,
+		loading = $bindable(),
+		selected,
+		mixed,
+		refreshCount
 	}: Props = $props()
 
-	let allApps: string[] = $state([])
-	let popularity: (a: string, b: string) => number = $state(alphabetical)
+	const query = $derived(filter.trim().toLowerCase())
+	const approvalHome = $derived(kind === 'approval' && !app)
+	const browsing = $derived(approvalHome || (!app && !query))
+	const suggestIntegration = $derived(browsing && (kind === 'script' || kind === 'trigger'))
+	const appNames = $derived(query ? catalog.names : catalog.defaultNames)
+	const apps = $derived(
+		appNames.map((name) => {
+			const title = integrationDisplayName(name)
+			return { name, title, slug: name.toLowerCase(), label: title.toLowerCase() }
+		})
+	)
+	const matches = $derived(
+		query ? apps.filter(({ slug, label }) => slug.includes(query) || label.includes(query)) : apps
+	)
+	const visibleApps = $derived(mixed ? matches.slice(0, 6) : matches)
+	const showCatalogStatus = $derived(mixed || (!app && kind !== 'script'))
+	// An integration name on its own should return the same steps as its button.
+	const exactApp = $derived(
+		!browsing && !app && query
+			? matches.find(({ slug, label }) => slug === query || label === query)?.name
+			: undefined
+	)
+	const appFilter = $derived(app ?? exactApp)
+	const kinds = $derived(appFilter ? integrationKinds : [kind])
+	const kindFilter = $derived(kinds.length === 1 ? kinds[0] : undefined)
+	const searchText = $derived(exactApp ? '' : filter.trim())
+	let settledText = $state('')
+	let previousRefresh = untrack(() => refreshCount)
 	$effect(() => {
-		if (filter.length > 0) {
-			apps = Array.from(new Set(items?.map((x) => x.app) ?? [])).sort(popularity)
-		} else {
-			apps = allApps.filter((app) => $hubPicks.allows(app, true))
+		const text = searchText
+		const refresh = refreshCount !== previousRefresh
+		previousRefresh = refreshCount
+		if (!text || refresh || browsing) {
+			settledText = text
+			return
 		}
+		const timer = setTimeout(() => (settledText = text), 120)
+		return () => clearTimeout(timer)
 	})
 
-	async function getAllApps(filterKind: typeof kind) {
-		if ($disableHubStore) return
-		try {
-			hubNotAvailable = false
-			// Independent reads, so they share one round trip before first paint.
-			const [integrations, local] = await Promise.all([
-				listHubIntegrationsShared(filterKind, refreshCount),
-				$operatingWorkspace ? localCountsByIntegration($operatingWorkspace) : {}
-			])
-			const pickCounts = Object.fromEntries(integrations.map((x) => [x.name, x.picks ?? 0]))
-			popularity = byPopularity(pickCounts, local)
-			allApps = integrations.map((x) => x.name).sort(popularity)
-		} catch (err) {
-			console.error('Failed to fetch hub integrations:', err)
-			allApps = []
-			hubNotAvailable = true
-		}
-	}
-
-	let hubScriptsFilteredPromise = usePromise(
+	let limit: number
+	const results = usePromise(
 		() =>
 			listHubScriptsCached({
 				appFilter,
-				filter,
-				kind,
-				allowed: $hubPicks.allowed,
+				limit,
+				filter: searchText,
+				kind: kindFilter,
+				allowed: catalog.picks.allowed,
 				refreshCount
 			}),
-		{ loadInit: false }
+		{ loadInit: false, clearValueOnRefresh: false }
 	)
 	$effect(() => {
-		;[filter, kind, appFilter, refreshCount, $hubPicks.allowed]
-		if (!$disableHubStore) {
-			hubScriptsFilteredPromise.refresh()
-		}
+		;[appFilter, refreshCount, catalog.picks.allowed]
+		limit = kindFilter ? 20 : 100
+		results.clear()
+		if (catalog.picks.hub && !browsing && searchText === settledText) results.refresh()
 	})
+	const items = $derived(
+		(results.value?.rows ?? [])
+			.filter(
+				(x) =>
+					kinds.includes(x.kind) &&
+					(!appFilter || x.app === appFilter) &&
+					catalog.picks.allows(x.app, x.read_only)
+			)
+			.map((x) => ({
+				...x,
+				path: `hub/${x.version_id}/${x.app}/${x.summary.toLowerCase().replaceAll(/\s+/g, '_')}`,
+				hubSummary: x.summary,
+				summary: `${x.summary} (${x.app})`
+			}))
+	)
+	const groups = $derived(
+		(query ? [...new Set(items.map((item) => item.kind))] : kinds)
+			.map((kind) => ({ kind, rows: items.filter((item) => item.kind === kind) }))
+			.filter((group) => group.rows.length)
+	)
+	const hasMore = $derived(results.status !== 'error' && results.value?.hasMore)
+	function loadMore() {
+		if (results.status !== 'ok' || !hasMore) return
+		limit *= 2
+		results.refresh()
+	}
+
+	function loadWhenNear(node: HTMLElement) {
+		const observer = new IntersectionObserver(
+			(entries) => {
+				if (entries.some((entry) => entry.isIntersecting)) loadMore()
+			},
+			{ root: node.closest('[data-step-list]'), rootMargin: '0px 0px 240px' }
+		)
+		observer.observe(node)
+		return { destroy: () => observer.disconnect() }
+	}
+
+	const status = $derived((browsing ? catalog : results).status)
+	const resultKind = $derived(headings[kind].toLowerCase())
+	const failed = $derived(status === 'error' && (browsing ? 'integrations' : resultKind))
+	const pending = $derived(status === 'loading' || status === 'idle')
 	$effect(() => {
-		loading = hubScriptsFilteredPromise.status === 'loading'
-		hubNotAvailable = !!hubScriptsFilteredPromise.error
-		const scripts = hubScriptsFilteredPromise.value
-		const picks = $hubPicks
-		untrack(() => {
-			if (!scripts) return
-			const mappedItems = scripts.map(
-				(x: {
-					summary: string
-					version_id: number
-					id: number
-					ask_id: number
-					app: string
-					kind: HubScriptKind
-					read_only?: boolean
-				}) => ({
-					...x,
-					path: `hub/${x.version_id}/${x.app}/${x.summary.toLowerCase().replaceAll(/\s+/g, '_')}`,
-					// `summary` below becomes the display label; keep the hub's own wording,
-					// which is what telemetry keys off.
-					hubSummary: x.summary,
-					summary: `${x.summary} (${x.app})`
-				})
-			)
-
-			items = mappedItems.filter(
-				(x) => (!appFilter || x.app === appFilter) && picks.allows(x.app, x.read_only)
-			)
-		})
+		loading = pending
 	})
 
-	async function handlePickScript(item: (typeof items)[number]) {
-		if (item.path.startsWith('hub/')) {
-			logHubScriptPick(
-				{ version_id: item.version_id, app: item.app, summary: item.hubSummary },
-				'picker'
-			)
-			// Not awaited: a hub that cannot be reached would hold the pick until the request times out.
-			ScriptService.pickHubScriptByPath({ path: item.path }).catch((error) =>
-				console.error('Failed to track hub script pick:', error)
-			)
-		}
+	function handlePickScript(item: (typeof items)[number]) {
+		rememberHubStep(item)
+		if (item.kind === 'script') recent.rememberIntegration(item.app)
+		logHubScriptPick(
+			{ version_id: item.version_id, app: item.app, summary: item.hubSummary },
+			'picker'
+		)
+		// Not awaited: a hub that cannot be reached would hold the pick until the request times out.
+		ScriptService.pickHubScriptByPath({ path: item.path }).catch((error) =>
+			console.error('Failed to track hub script pick:', error)
+		)
 
-		// Dispatch the event to continue with the selection
 		dispatch('pickScript', item)
 	}
-
-	function onKeyDown(e: KeyboardEvent) {
-		if (
-			selected != undefined &&
-			items &&
-			selected >= 0 &&
-			selected < items?.length! &&
-			e.key === 'Enter'
-		) {
-			e.preventDefault()
-			let item = items![selected]
-			handlePickScript(item)
-		}
-	}
-	$effect(() => {
-		;[kind, refreshCount]
-		untrack(() => {
-			getAllApps(kind)
-		})
-	})
 </script>
 
-<HostWindow onkeydown={onKeyDown} />
-{#if $disableHubStore}
-	<!-- Hub disabled, show nothing -->
-{:else if hubNotAvailable}
-	<div class="px-3 py-2 mt-2">
-		<Alert type="warning" title="Hub not available" size="xs">
-			Could not connect to the Windmill Hub. If you are in a closed environment, you can disable the
-			Hub in the <a href="/#superadmin-settings?tab=private_hub">instance settings</a>.
-		</Alert>
-	</div>
-{:else if loading}
-	{#each Array(15).fill(0) as _}
-		<Skeleton layout={[0.1, [1.5]]} />
-	{/each}
-{:else if items.length > 0 && apps.length > 0}
-	<ul class="gap-1 flex flex-col">
-		{#each items as item, index (item.path)}
+{#snippet rows(group: (typeof groups)[number])}
+	<ul
+		class="gap-1 flex flex-col [@media(max-height:544px)]:gap-0"
+		aria-label={headings[group.kind]}
+	>
+		{#each group.rows as item (item.path)}
+			{@const app = integrationDisplayName(item.app)}
 			<li class="w-full">
-				<!-- Only the selected row may show a tooltip: the Popover opens on its own hover too, and a
-				     row scrolled under a stationary cursor would otherwise open a second one. -->
-				<Popover
-					class="w-full"
-					placement="right"
-					forceOpen={index === selected}
-					disablePopup={index !== selected}
-				>
-					{#snippet text()}
-						<div class="flex flex-col">
-							<div class="text-left text-xs font-normal leading-tight py-0"
-								>{item.summary ?? ''}</div
-							>
-							<div class="text-left text-2xs font-normal">
-								{item.path ?? ''}
-							</div>
-						</div>
-					{/snippet}
-					<Button
-						variant="subtle"
-						unifiedSize="sm"
-						btnClasses="justify-start h-auto min-h-7 py-1 {selected === index
-							? 'bg-surface-hover'
-							: onHover
-								? 'hover:bg-transparent'
-								: ''}"
-						onmousemove={() => onHover?.(index)}
-						onClick={() => handlePickScript(item)}
-					>
-						<div class={classNames('flex justify-center items-center')}>
-							{#if appIconMap()?.[item['app']]}
-								{@const SvelteComponent = appIconMap()![item['app']]}
-								<SvelteComponent height={13} width={13} />
-							{:else}
-								<div class="text-gray-400 flex flex-row items-center justify-center">
-									<Circle size="13" />
-								</div>
-							{/if}
-						</div>
-
-						<div class="flex flex-col grow min-w-0">
-							<div class="min-w-0 truncate text-left font-normal leading-tight"
-								>{item.summary ?? ''}</div
-							>
-							{#if displayPath && item.path}
-								<div class="min-w-0 truncate text-left text-2xs font-thin leading-tight">
-									{item.path}
-								</div>
-							{/if}
-						</div>
-						{#if index === selected}
-							<kbd class="!text-xs">&crarr;</kbd>
-						{/if}
-					</Button>
-				</Popover>
+				<StepPickerRow
+					value={item.path}
+					label={item.hubSummary}
+					title={`${item.hubSummary} · ${app}${item.kind === 'trigger' ? ' · Runs first' : ''}`}
+					kind="hub"
+					secondary={item.kind !== kind && !searchText}
+					path={item.path}
+					description={item.description?.trim() || fallbackDescriptions[item.kind]}
+					hint={appFilter ? undefined : app}
+					selected={selected === item.path}
+					icon={{
+						icon: appIconComponent(item.app) ?? Circle,
+						props: { width: 16, height: 16 }
+					}}
+					onSelect={() => handlePickScript(item)}
+				/>
 			</li>
 		{/each}
 	</ul>
-	{#if items.length == 20}
-		<div class="text-2xs text-tercary font-extralight text-center py-2 px-3 items-center">
-			There are more items than being displayed. Refine your search.
-		</div>
-	{:else if customUi?.suggestScript != false}
-		<div class="px-2 py-1">
-			<a
-				href={`${$hubBaseUrlStore}?suggest_script=true`}
-				target="_blank"
-				class="text-xs flex flex-row items-center gap-1 text-blue-500 hover:text-blue-600"
-				>Suggest script <ExternalLink class="size-3" />
-			</a>
+{/snippet}
+
+{#if browsing || (!app && query && matches.length)}
+	{#if approvalHome || !browsing || (showCatalogStatus && visibleApps.length)}
+		<h3 class="h-6 shrink-0 px-3 flex items-center justify-between text-xs font-normal text-hint">
+			{browsing ? 'Integrations' : 'Matching integrations'}
+			{#if showCatalogStatus && visibleApps.length}
+				<HubApproval />
+			{/if}
+		</h3>
+	{/if}
+	{#each visibleApps as { name, title } (name)}
+		<StepPickerRow
+			value={`app/${name}`}
+			label={title}
+			description="Browse prebuilt {resultKind} for {title}."
+			page
+			selected={selected === `app/${name}`}
+			icon={{ icon: appIconComponent(name) ?? Circle, props: { width: 16, height: 16 } }}
+			onSelect={() => openIntegration(name)}
+		/>
+	{:else}
+		{#if browsing && pending}
+			<StepPickerSkeleton label="Loading integrations" compact={approvalHome} />
+		{:else if browsing && catalog.status === 'ok'}
+			<div class="text-xs text-secondary p-2">No matching integrations.</div>
+		{/if}
+	{/each}
+	{#if suggestIntegration && !pending && customUi?.suggestIntegration !== false}
+		<Button
+			variant="subtle"
+			unifiedSize="md"
+			btnClasses="h-9 px-3 justify-start font-normal"
+			wrapperClasses="self-start"
+			href={`${$hubBaseUrlStore}?suggest_integration=true`}
+			target="_blank"
+			endIcon={{ icon: ExternalLink }}
+		>
+			Suggest integration
+		</Button>
+	{/if}
+{/if}
+{#if !browsing}
+	{#each groups as group, i (group.kind)}
+		{@const grouped = groups.length > 1 || group.kind !== kind}
+		{#if grouped || (!app && query)}
+			<div
+				class="h-6 shrink-0 px-3 flex items-center justify-between text-xs font-normal text-hint [@media(max-height:544px)]:h-4"
+			>
+				{grouped ? headings[group.kind] : `Integration ${resultKind}`}
+				{#if showCatalogStatus && !visibleApps.length && i === 0}
+					<HubApproval />
+				{/if}
+			</div>
+		{/if}
+		{@render rows(group)}
+	{/each}
+	{#if hasMore}
+		{#if results.status === 'loading'}
+			<div role="status" class="h-9 center-center text-xs text-secondary">Loading more…</div>
+		{:else}
+			<div use:loadWhenNear>
+				<Button variant="subtle" unifiedSize="sm" onClick={loadMore}>
+					Show more {resultKind}
+				</Button>
+			</div>
+		{/if}
+	{:else if !items.length && pending}
+		<StepPickerSkeleton label="Loading {resultKind}" compact={!!app} />
+	{:else if !items.length && !failed}
+		<div
+			class="text-xs text-secondary text-center py-2 px-3 group-aria-busy/mixed:hidden group-has-[[data-step-result]]/mixed:hidden"
+			role="status"
+		>
+			No {resultKind} found{catalog.picks.allowed ? ' in your allowed integrations' : ''}.
 		</div>
 	{/if}
-{:else}
-	<div class="text-2xs text-primary font-light text-center py-2 px-3 items-center">
-		{$hubPicks.allowed && allApps.length > 0
-			? 'No scripts found in the integrations your role is allowed to use.'
-			: 'No scripts found.'}
-	</div>
+{/if}
+{#if !suggestIntegration && !hasMore && !pending && !failed && (!mixed || items.length)}
+	<HubScriptSuggestion
+		suggest={customUi?.suggestScript !== false}
+		integration={appFilter && integrationDisplayName(appFilter)}
+		query={searchText}
+		{kind}
+		{aiLanguages}
+		{onGenerate}
+	/>
+{/if}
+{#if catalog.picks.hub && failed}
+	<Alert
+		type="warning"
+		title="Couldn’t load {failed}"
+		size="xs"
+		descriptionClass="flex flex-wrap items-center gap-1"
+	>
+		Refresh to try again.
+		{#if $superadmin}
+			<Button
+				variant="subtle"
+				unifiedSize="xs"
+				tone="warning"
+				href="/{superadminSettingsHref('private_hub')}"
+				target="_blank"
+				endIcon={{ icon: ExternalLink }}
+			>
+				Instance settings
+			</Button>
+		{/if}
+	</Alert>
 {/if}
