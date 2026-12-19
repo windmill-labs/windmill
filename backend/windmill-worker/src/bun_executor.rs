@@ -595,7 +595,12 @@ pub async fn gen_bun_lockfile(
             }
             result?;
         } else {
-            let output = crate::handle_child::capped_output(child_process.stdout().take(), child_process.stderr().take(), Box::into_pin(child_process.wait())).await?;
+            let output = crate::handle_child::capped_output(
+                child_process.stdout().take(),
+                child_process.stderr().take(),
+                Box::into_pin(child_process.wait()),
+            )
+            .await?;
             if !output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1703,7 +1708,12 @@ pub async fn install_bun_lockfile(
             }
             result.map(|_| ())
         } else {
-            let output = crate::handle_child::capped_output(child_process.stdout().take(), child_process.stderr().take(), Box::into_pin(child_process.wait())).await?;
+            let output = crate::handle_child::capped_output(
+                child_process.stdout().take(),
+                child_process.stderr().take(),
+                Box::into_pin(child_process.wait()),
+            )
+            .await?;
             if output.status.success() {
                 Ok(())
             } else {
@@ -2156,9 +2166,13 @@ pub async fn generate_bun_bundle(
         .warn_after_seconds_for(60, "bun build")
         .await?;
     } else {
-        let output = crate::handle_child::capped_output(child_process.stdout().take(), child_process.stderr().take(), Box::into_pin(child_process.wait()))
-            .warn_after_seconds_for(60, "bun build")
-            .await?;
+        let output = crate::handle_child::capped_output(
+            child_process.stdout().take(),
+            child_process.stderr().take(),
+            Box::into_pin(child_process.wait()),
+        )
+        .warn_after_seconds_for(60, "bun build")
+        .await?;
         if !output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2593,7 +2607,8 @@ pub async fn compute_bundle_local_and_remote_path(
     // is only ever the one of that workspace and path.
     // The leading version names how bundles are built: bump it when a change to the build
     // must not serve bundles built before it.
-    let mut input_src = format!("v2\0{w_id}\0{script_path}\0{inner_content}{lock}");
+    // v3: bun 1.5 builds for production, so bundles inlined `NODE_ENV` as "development" before.
+    let mut input_src = format!("v3\0{w_id}\0{script_path}\0{inner_content}{lock}");
 
     if let Some(db) = db {
         // The bundle inlines the whole transitive relative-import closure, so a
