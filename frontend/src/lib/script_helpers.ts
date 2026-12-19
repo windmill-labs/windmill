@@ -149,7 +149,7 @@ export async function main(
 }
 `
 
-const BUN_INIT_BLOCK = `// there are multiple modes to add as header: //nobundling //native //npm //nodejs
+const BUN_INIT_BLOCK = `// there are multiple modes to add as header: //nobundling //native //npm //nodejs //dev //prod
 // https://www.windmill.dev/docs/getting_started/scripts_quickstart/typescript#modes
 
 // import { toWords } from "number-to-words@1"

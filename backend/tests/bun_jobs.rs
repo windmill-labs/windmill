@@ -583,6 +583,46 @@ export function main() {
     Ok(())
 }
 
+/// A preview runs unbundled, so it reads `NODE_ENV` from its environment rather than from the
+/// value a deployed bundle inlines: both must follow `//prod`, `//dev` or the instance default.
+#[sqlx::test(fixtures("base"))]
+async fn test_bun_preview_node_env(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    for (header, expected) in [
+        ("", "development"),
+        ("//prod\n", "production"),
+        ("//dev\n", "development"),
+    ] {
+        let job = JobPayload::Code(RawCode {
+            hash: None,
+            content: format!("{header}export function main() {{ return process.env.NODE_ENV; }}"),
+            path: None,
+            language: ScriptLang::Bun,
+            lock: None,
+            concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
+            )
+            .into(),
+            debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            cache_ttl: None,
+            cache_ignore_s3_path: None,
+            dedicated_worker: None,
+            modules: None,
+            tag: None,
+        });
+
+        let result = run_job_in_new_worker_until_complete(&db, false, job, port)
+            .await
+            .json_result()
+            .unwrap();
+
+        assert_eq!(result, serde_json::json!(expected), "{header:?}");
+    }
+    Ok(())
+}
+
 /// Regression test: a `//nobundling` script that pulls a package whose CJS
 /// internals do bare-specifier `require()` of a sibling dependency.
 ///
