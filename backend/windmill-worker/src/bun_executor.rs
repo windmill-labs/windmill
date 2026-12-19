@@ -595,7 +595,12 @@ pub async fn gen_bun_lockfile(
             }
             result?;
         } else {
-            let output = crate::handle_child::capped_output(child_process.stdout().take(), child_process.stderr().take(), Box::into_pin(child_process.wait())).await?;
+            let output = crate::handle_child::capped_output(
+                child_process.stdout().take(),
+                child_process.stderr().take(),
+                Box::into_pin(child_process.wait()),
+            )
+            .await?;
             if !output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1703,7 +1708,12 @@ pub async fn install_bun_lockfile(
             }
             result.map(|_| ())
         } else {
-            let output = crate::handle_child::capped_output(child_process.stdout().take(), child_process.stderr().take(), Box::into_pin(child_process.wait())).await?;
+            let output = crate::handle_child::capped_output(
+                child_process.stdout().take(),
+                child_process.stderr().take(),
+                Box::into_pin(child_process.wait()),
+            )
+            .await?;
             if output.status.success() {
                 Ok(())
             } else {
@@ -1986,6 +1996,7 @@ try {{
         external: fileNames,
         minify: true,
         macros: false,
+        development: true,
     }});
 }} catch(err) {{
     console.log(err);
@@ -2034,6 +2045,7 @@ try {{
         plugins: [wmBuildSourceGuard, p],
         external: ["electron"],
         macros: false,
+        development: true,
         minify: {{
             identifiers: false,
             syntax: true,
@@ -2156,9 +2168,13 @@ pub async fn generate_bun_bundle(
         .warn_after_seconds_for(60, "bun build")
         .await?;
     } else {
-        let output = crate::handle_child::capped_output(child_process.stdout().take(), child_process.stderr().take(), Box::into_pin(child_process.wait()))
-            .warn_after_seconds_for(60, "bun build")
-            .await?;
+        let output = crate::handle_child::capped_output(
+            child_process.stdout().take(),
+            child_process.stderr().take(),
+            Box::into_pin(child_process.wait()),
+        )
+        .warn_after_seconds_for(60, "bun build")
+        .await?;
         if !output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -5864,6 +5880,10 @@ mod tests {
     /// no config file from the job dir.
     #[tokio::test]
     async fn bun_builds_disable_macros_and_cwd_config() {
+        // Bun 1.5 builds for production by default, which inlines `process.env.NODE_ENV` as
+        // "production" while previews and unbundled runs see it unset: a deployed script would
+        // then behave differently from the run that was tested.
+        assert!(RELATIVE_BUN_BUILDER.contains("development: true"));
         assert!(RELATIVE_BUN_BUILDER.contains("macros: false"));
         assert!(RELATIVE_BUN_BUILDER.contains("plugins: [wmBuildSourceGuard, p]"));
         for loader in [
@@ -5886,6 +5906,7 @@ mod tests {
                 .unwrap();
             let builder = fs::read_to_string(job.path().join("node_builder.ts")).unwrap();
             assert!(builder.contains("macros: false"), "{builder}");
+            assert!(builder.contains("development: true"), "{builder}");
             assert!(
                 builder.contains("plugins: [wmBuildSourceGuard, p]"),
                 "{builder}"

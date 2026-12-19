@@ -707,6 +707,26 @@ export function main() {
     Ok(())
 }
 
+/// A preview has no lock, so it runs unbundled and its imports go through the runtime
+/// loader, which must complete an import written without its extension.
+#[sqlx::test(fixtures("base", "relative_bun"))]
+async fn test_bun_unbundled_imports_without_extension(db: Pool<Postgres>) -> anyhow::Result<()> {
+    let content = r#"
+import { main as test1 } from "/f/system/same_folder_script";
+import { main as test2 } from "./same_folder_script";
+import { main as test3 } from "/f/system_relative/different_folder_script";
+import { main as test4 } from "../system_relative/different_folder_script";
+
+export function main() {
+    return [test1(), test2(), test3(), test4()];
+}
+"#
+    .to_string();
+
+    run_preview_relative_imports(&db, content, ScriptLang::Bun).await?;
+    Ok(())
+}
+
 #[sqlx::test(fixtures("base", "relative_bun"))]
 async fn test_bun_nested_imports(db: Pool<Postgres>) -> anyhow::Result<()> {
     // Test with absolute path (/f/...)
