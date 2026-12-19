@@ -205,6 +205,11 @@ pub struct RoleCapabilities {
     /// the role at the fork routes, never through [`caller_capabilities`]'s fast path. Left unset
     /// by every layer, it is granted exactly to an unrestricted role (see [`Self::resolve`]).
     pub fork: bool,
+    /// Fork with the rows of a data table: a dump of the parent's database, made with Windmill's
+    /// own login, so it reads every row whatever the role could read in the parent. Withheld from
+    /// every role unless a layer sets it, and never extends to a data table under roles. Like
+    /// `fork`, read from the role at the fork routes and not a restriction.
+    pub fork_data: bool,
     pub visibility: RoleVisibility,
 }
 
@@ -217,8 +222,12 @@ impl RoleCapabilities {
         manage_triggers: true,
         run: true,
         fork: true,
+        fork_data: false,
         visibility: RoleVisibility::ALL,
     };
+
+    /// What an admin of the workspace holds, as the role listings report it.
+    pub const ADMIN: Self = Self { fork_data: true, ..Self::FULL };
 
     /// The `operator` role as it stood before roles were configurable, and the base any other
     /// role's unset keys fall back to.
@@ -230,6 +239,7 @@ impl RoleCapabilities {
         manage_triggers: true,
         run: true,
         fork: false,
+        fork_data: false,
         visibility: RoleVisibility::ALL,
     };
 
@@ -243,6 +253,7 @@ impl RoleCapabilities {
         manage_triggers: false,
         run: false,
         fork: false,
+        fork_data: false,
         visibility: RoleVisibility::NONE,
     };
 
@@ -260,7 +271,7 @@ impl RoleCapabilities {
     /// left out: it only hides pages, and must not turn a full author into an operator for the
     /// raw `is_operator` checks, job permissions and credential caches keyed on it.
     pub fn is_restricted(&self) -> bool {
-        Self { visibility: RoleVisibility::ALL, fork: true, ..*self } != Self::FULL
+        Self { visibility: RoleVisibility::ALL, fork: true, fork_data: false, ..*self } != Self::FULL
     }
 
     /// Whether the role authors deployable artifacts and so costs a full seat rather than half.
@@ -328,6 +339,9 @@ impl RoleCapabilities {
         if let Some(v) = patch.fork {
             self.fork = v;
         }
+        if let Some(v) = patch.fork_data {
+            self.fork_data = v;
+        }
         if let Some(v) = &patch.visibility {
             v.apply(&mut self.visibility);
         }
@@ -364,6 +378,8 @@ pub struct RoleCapabilitiesPatch {
     pub run: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_data: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visibility: Option<RoleVisibilityPatch>,
 }
@@ -433,6 +449,7 @@ pub fn diff_capabilities(
         manage_triggers: d(base.manage_triggers, target.manage_triggers),
         run: d(base.run, target.run),
         fork: d(base.fork, target.fork),
+        fork_data: d(base.fork_data, target.fork_data),
         visibility: (visibility != RoleVisibilityPatch::default()).then_some(visibility),
     }
 }
@@ -1100,7 +1117,32 @@ pub async fn caller_can_fork<A: Authable + ?Sized>(
     if authed.is_admin() {
         return Ok(true);
     }
-    // Not through `member_role`: its cache would then hold every forker, restricted or not.
+    Ok(member_capabilities_uncached(db, workspace_id, authed)
+        .await?
+        .map_or(true, |c| c.fork))
+}
+
+/// Whether the caller may fork `workspace_id` with a data table's rows: an admin, or a member whose
+/// role holds [`RoleCapabilities::fork_data`]. Read from the role, as [`caller_can_fork`] is.
+pub async fn caller_can_fork_data<A: Authable + ?Sized>(
+    db: &DB,
+    workspace_id: &str,
+    authed: &A,
+) -> Result<bool> {
+    if authed.is_admin() {
+        return Ok(true);
+    }
+    Ok(member_capabilities_uncached(db, workspace_id, authed)
+        .await?
+        .is_some_and(|c| c.fork_data))
+}
+
+// Not through `member_role`: its cache would then hold every forker, restricted or not.
+async fn member_capabilities_uncached<A: Authable + ?Sized>(
+    db: &DB,
+    workspace_id: &str,
+    authed: &A,
+) -> Result<Option<RoleCapabilities>> {
     let row = sqlx::query!(
         "SELECT workspace_role, operator FROM usr WHERE workspace_id = $1 AND username = $2",
         workspace_id,
@@ -1111,11 +1153,9 @@ pub async fn caller_can_fork<A: Authable + ?Sized>(
     match row {
         Some(r) => {
             let role = resolve_role_name(r.workspace_role, r.operator);
-            Ok(role_capabilities_by_name(db, workspace_id, &role)
-                .await?
-                .fork)
+            Ok(Some(role_capabilities_by_name(db, workspace_id, &role).await?))
         }
-        None => Ok(true),
+        None => Ok(None),
     }
 }
 

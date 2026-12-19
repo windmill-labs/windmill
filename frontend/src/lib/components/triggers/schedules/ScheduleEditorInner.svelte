@@ -446,8 +446,17 @@
 	function onVersionChange() {
 		cronVersion = isLatestCron ? 'v2' : 'v1'
 		if (cronVersion === 'v2' && initialCronVersion === 'v1') {
-			// switches day-of-week from v1 -> v2
-			schedule = cronV1toV2(schedule)
+			const converted = cronV1toV2(schedule)
+			if (converted === undefined) {
+				isLatestCron = false
+				cronVersion = 'v1'
+				sendUserToast(
+					'This schedule cannot be converted to the latest syntax without changing when it runs. Rewrite it by hand to switch.',
+					true
+				)
+			} else {
+				schedule = converted
+			}
 		} else if (
 			cronVersion === 'v1' &&
 			initialCronVersion === 'v1' &&

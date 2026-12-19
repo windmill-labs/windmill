@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT workspace_id, slack_team_id AS \"slack_team_id!\", slack_name\n         FROM workspace_settings\n         WHERE slack_team_id IS NOT NULL AND slack_app_id IS NULL AND workspace_id > $1\n         ORDER BY workspace_id LIMIT 50",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "workspace_id",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "slack_team_id!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "slack_name",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "81128e5ffc379a6a3c57eedaf582bb962c88e7fc83ce8beda353800b3977f205"
+}

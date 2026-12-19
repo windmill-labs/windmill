@@ -407,8 +407,9 @@ describe('session tool policies', () => {
 
 describe('lookup tools', () => {
 	// A lookup's row folds into a collapsed group, so it must be a call plan mode lets run; and
-	// the transcript looks a name up across modes, so a name is a lookup everywhere or nowhere.
-	it('are plan-mode-safe, and agree on every name across modes', () => {
+	// the transcript looks a name up across the assembled toolsets, so a name is a lookup
+	// everywhere or nowhere.
+	it('are plan-mode-safe, and agree on every name across the assembled toolsets', () => {
 		const tools = everyChatTool()
 		const name = (t: Tool<any>) => t.def.function.name
 		expect(tools.filter((t) => t.lookup && !t.planModeSafe).map(name)).toEqual([])
@@ -419,9 +420,9 @@ describe('lookup tools', () => {
 })
 
 describe('test-run tools', () => {
-	// The transcript looks a name up across modes, so a name runs the same kind of item in every
-	// mode that offers it, or is a test run in none.
-	it('agree on every name across modes', () => {
+	// The transcript looks a name up across the assembled toolsets, so a name runs the same kind
+	// of item in every toolset that offers it, or is a test run in none.
+	it('agree on every name across the assembled toolsets', () => {
 		const kinds = new Map<string, Set<string | undefined>>()
 		for (const t of everyChatTool()) {
 			const name = t.def.function.name

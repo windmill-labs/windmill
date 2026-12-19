@@ -79,7 +79,7 @@
 	import { isOfflineReplay, isReplaying } from './recording/offlineReplay.svelte'
 	import ResultStreamDisplay from './ResultStreamDisplay.svelte'
 	import { twMerge } from 'tailwind-merge'
-	import DOMPurify from 'dompurify'
+	import { sanitizeResultMarkup } from '$lib/sanitizeResultMarkup'
 	import MarkupApprovalGate from './MarkupApprovalGate.svelte'
 	import type { MarkupTrust } from './apps/markupTrust'
 	import AgentResultDisplay from './AgentResultDisplay.svelte'
@@ -802,7 +802,7 @@
 	// verbatim too, so it must stay behind MarkupApprovalGate at the call site.
 	function renderResultMarkup(markup: string | { filename: string; content: string } | undefined) {
 		const str = contentOrRootString(markup) || ''
-		return markupTrust === 'sanitize' ? DOMPurify.sanitize(str) : str
+		return markupTrust === 'sanitize' ? sanitizeResultMarkup(str) : str
 	}
 
 	function handleArrayOfObjectsHeaders(json: any) {

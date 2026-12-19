@@ -114,7 +114,8 @@ pub struct ApiAuthed {
     /// must not regain them.
     pub admin_withheld: bool,
     /// The token row this identity came from does not carry its owner's superadmin rights
-    /// (`token.super_admin`, sessions excepted). Superadmin gates key off the account's email,
+    /// (`token.super_admin`, sessions excepted), or it was rebuilt from a stored run identity
+    /// ([`fetch_api_authed_from_permissioned_as`]). Superadmin gates key off the account's email,
     /// so they must read this: [`require_super_admin`], [`is_super_admin_authed`].
     pub super_admin_withheld: bool,
 }
@@ -155,21 +156,31 @@ impl ApiAuthed {
     }
 
     /// The `trigger_kind` a run started through a `/jobs/run*` route is stamped with: a trigger
-    /// that built its own metadata always wins, and a run driven by any other token — webhooks,
-    /// the CLI, the SDKs — is `webhook`, matching the `wm_trigger.kind` the preprocessor already
-    /// reports for these routes. Derived from the token, never from the request, because the
-    /// column is authority-bearing for other kinds (`app` marks a file as app-produced).
+    /// that built its own metadata always wins, a run started with a job's own `WM_TOKEN` is
+    /// [`JobTriggerKind::Job`] and names that job, and a run driven by any other token —
+    /// webhooks, the CLI, the SDKs outside a job — is `webhook`, matching the `wm_trigger.kind`
+    /// the preprocessor already reports for these routes. Derived from the token, never from the
+    /// request, because the column is authority-bearing for other kinds (`app` marks a file as
+    /// app-produced).
     ///
-    /// A browser session is [`JobTriggerKind::Ui`], left unstamped until every worker can decode
-    /// that label: an older one would strand the jobs carrying it.
+    /// A browser session is [`JobTriggerKind::Ui`]. Until every worker can decode those two
+    /// labels, a session's run is left unstamped and a job's is `webhook`: an older worker
+    /// would strand the jobs carrying them.
     pub fn trigger_or_fallback(&self, trigger: Option<TriggerMetadata>) -> Option<TriggerMetadata> {
         if trigger.is_some() {
             return trigger;
         }
+        let any_kind_decodes = || {
+            windmill_common::min_version::MIN_VERSION_SUPPORTS_ANY_TRIGGER_KIND.met_conservatively()
+        };
         if self.is_session_token {
-            return windmill_common::min_version::MIN_VERSION_SUPPORTS_UI_TRIGGER_KIND
-                .met_conservatively()
-                .then(|| TriggerMetadata::new(None, JobTriggerKind::Ui));
+            return any_kind_decodes().then(|| TriggerMetadata::new(None, JobTriggerKind::Ui));
+        }
+        if let Some(job_id) = self.job_id.filter(|_| any_kind_decodes()) {
+            return Some(TriggerMetadata::new(
+                Some(job_id.to_string()),
+                JobTriggerKind::Job,
+            ));
         }
         Some(TriggerMetadata::new(None, JobTriggerKind::Webhook))
     }
@@ -413,20 +424,16 @@ pub async fn is_own_admin_of_other_workspace(
         || is_super_admin_authed(db, authed).await?)
 }
 
-/// Instance-global admin predicate, job-token-aware. `ApiAuthed::is_admin` is a
-/// *workspace*-admin claim (also true for superadmins), and a `WM_TOKEN` is capped
-/// at workspace admin (GHSA-hfh4-cx4h-3fcr). Routes with no workspace binding that
-/// treat `is_admin` as instance authorization (worker-group config, arbitrary
-/// workspace unarchive, global concurrency pruning) must use this instead of the
-/// raw `authed.is_admin`, so a job token can't wield a workspace-admin claim as an
-/// instance action. Interactive admins are unaffected.
-pub fn is_instance_admin(authed: &ApiAuthed) -> bool {
-    authed.is_admin && authed.job_id.is_none()
+/// Whether the caller may act at instance level: a superadmin account, under a credential that
+/// carries its superadmin rights. Decided from the account, as every other global gate is, and
+/// never from `ApiAuthed::is_admin`, which is a workspace claim: a token bound to workspaces may
+/// carry it, and a job token is capped at workspace admin.
+pub async fn is_instance_admin(db: &DB, authed: &ApiAuthed) -> error::Result<bool> {
+    is_super_admin_authed(db, authed).await
 }
 
-/// Hard-gate variant of [`is_instance_admin`] for instance-global routes: rejects
-/// a job token (`WM_TOKEN`) explicitly, then requires admin.
-pub fn require_instance_admin(authed: &ApiAuthed) -> error::Result<()> {
+/// Hard-gate variant of [`is_instance_admin`] for instance-global routes.
+pub async fn require_instance_admin(db: &DB, authed: &ApiAuthed) -> error::Result<()> {
     if authed.job_id.is_some() {
         return Err(Error::NotAuthorized(
             "This endpoint cannot be called with a job token ($WM_TOKEN): it is an \
@@ -436,8 +443,10 @@ pub fn require_instance_admin(authed: &ApiAuthed) -> error::Result<()> {
                 .to_owned(),
         ));
     }
-    if !authed.is_admin {
-        return Err(Error::RequireAdmin(authed.username.clone()));
+    if !is_super_admin_authed(db, authed).await? {
+        return Err(Error::PermissionDenied(
+            "This endpoint is an instance-level action and requires superadmin rights".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -1296,7 +1305,7 @@ pub async fn gate_operator_writes(
 /// prefix is, so a run route added later is gated without its author doing anything; the
 /// exceptions are code tooling gated by `code` (dependency locks, inline dynamic selects) or steps
 /// of a run already started (workflow-as-code), which a view-only member's scheduled or triggered
-/// runs still need.
+/// runs still need. A deployed dynamic select checks `run` in its handler, which tells it apart.
 fn starts_run(path: &str) -> bool {
     let mut segments = path.trim_start_matches('/').split('/');
     match (segments.next(), segments.next()) {
@@ -1505,7 +1514,10 @@ pub async fn fetch_api_authed_from_permissioned_as(
                 capabilities: None,
                 allowed_ips: None,
                 admin_withheld: false,
-                super_admin_withheld: false,
+                // A stored identity (a trigger's, an app's, a capture's) is named by whoever
+                // edited the definition, not by the person it names acting: it must not pass a
+                // superadmin gate or lift the tag restrictions as their own session would.
+                super_admin_withheld: true,
             };
 
             API_AUTHED_CACHE.insert(
@@ -1982,6 +1994,9 @@ pub fn require_path_read_access_for_preview(
 }
 
 #[cfg(test)]
+mod route_classes_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2068,10 +2083,11 @@ mod tests {
         );
     }
 
-    /// A browser session is the one shape stamped `ui`, and only once every worker can decode
-    /// it. Every other label — every shape a member can pass to `create_token` — is `webhook`.
+    /// A browser session is the one shape stamped `ui` and a job's token the one stamped `job`,
+    /// each only once every worker can decode it. Every other label — every shape a member can
+    /// pass to `create_token` — is `webhook`.
     #[test]
-    fn only_a_browser_session_is_stamped_ui() {
+    fn only_sessions_and_job_tokens_are_not_stamped_webhook() {
         use windmill_common::min_version::MIN_VERSION;
         let kind_of = |label: Option<&str>| {
             ApiAuthed {
@@ -2089,6 +2105,15 @@ mod tests {
         assert_eq!(kind_of(Some("session")), None, "a worker predates ui");
         MIN_VERSION.store(std::sync::Arc::new(semver::Version::new(1, 776, 0)));
         assert_eq!(kind_of(Some("session")).as_deref(), Some("ui"));
+        let job_id = uuid::Uuid::from_u128(1);
+        let from_job = ApiAuthed { job_id: Some(job_id), ..Default::default() };
+        let stamped = from_job.trigger_or_fallback(None).unwrap();
+        assert_eq!(stamped.trigger_kind.to_string(), "job");
+        assert_eq!(stamped.trigger_path, Some(job_id.to_string()));
+        MIN_VERSION.store(std::sync::Arc::new(semver::Version::new(1, 775, 0)));
+        let stamped = from_job.trigger_or_fallback(None).unwrap();
+        assert_eq!(stamped.trigger_kind.to_string(), "webhook");
+        assert_eq!(stamped.trigger_path, None);
         MIN_VERSION.store(before);
 
         for label in [
@@ -2099,7 +2124,7 @@ mod tests {
             Some("ephemeral-webhook-google-abc12"),
             Some("mcp-oauth-mcp-client-9f3a1c"),
             Some(""),
-            // A label-less token: the job WM_TOKEN, and any token created without one.
+            // A token created without a label.
             None,
         ] {
             assert_eq!(

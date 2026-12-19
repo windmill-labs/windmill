@@ -30,7 +30,6 @@
 	import ResourcePicker from '../ResourcePicker.svelte'
 	import Toggle from '../Toggle.svelte'
 	import Select from '../select/Select.svelte'
-	import Button from '../common/button/Button.svelte'
 	import MultiSelect from '../select/MultiSelect.svelte'
 	import { safeSelectItems } from '../select/utils.svelte'
 	import Badge from '../common/badge/Badge.svelte'
@@ -41,8 +40,7 @@
 	import { invalidateWorkspaceCopilotInfo, setCopilotInfo } from '$lib/aiStore'
 	import { backupSettingsChanged } from '$lib/components/sessions/sessionMirror.svelte'
 	import TextInput from '../text_input/TextInput.svelte'
-	import AIPromptsModal from '../settings/AIPromptsModal.svelte'
-	import { Settings } from 'lucide-svelte'
+	import CustomPromptField from '../settings/CustomPromptField.svelte'
 	import { untrack } from 'svelte'
 	import { slide } from 'svelte/transition'
 	import SettingsFooter from './SettingsFooter.svelte'
@@ -85,7 +83,7 @@
 	let codeCompletionModel: string | undefined = $state(undefined)
 	let defaultModel: string | undefined = $state(undefined)
 	let metadataModel: string | undefined = $state(undefined)
-	let customPrompts: Record<string, string> = $state({})
+	let prompt = $state('')
 	let maxTokensPerModel: Record<string, number> = $state({})
 	let contextWindowPerModel: Record<string, number> = $state({})
 	let modelPricing: Record<string, ModelPriceOverride> = $state({})
@@ -102,11 +100,10 @@
 	let initialCodeCompletionModel: string | undefined = $state(undefined)
 	let initialDefaultModel: string | undefined = $state(undefined)
 	let initialMetadataModel: string | undefined = $state(undefined)
-	let initialCustomPrompts: Record<string, string> = $state({})
+	let initialPrompt = $state('')
 	let initialMaxTokensPerModel: Record<string, number> = $state({})
 	let initialContextWindowPerModel: Record<string, number> = $state({})
 	let initialModelPricing: Record<string, ModelPriceOverride> = $state({})
-	let initialPrompts: Record<string, string> = $state({})
 	let initialCopilotDisabled = $state(false)
 	let initialWorkspaceModelsDisabled = $state(false)
 	let initialSessionsStorageDisabled = $state(false)
@@ -136,7 +133,7 @@
 		defaultModel = config?.default_model?.model
 		metadataModel = config?.metadata_model?.model
 		codeCompletionModel = config?.code_completion_model?.model
-		customPrompts = clone(config?.custom_prompts ?? {})
+		prompt = config?.custom_prompts?.global ?? ''
 		maxTokensPerModel = clone(config?.max_tokens_per_model ?? {})
 		contextWindowPerModel = clone(config?.context_window_per_model ?? {})
 		modelPricing = clone(config?.model_pricing ?? {})
@@ -145,11 +142,6 @@
 		sessionsStorageDisabled = config?.sessions_storage_disabled === true
 		sessionsRetentionDays = config?.sessions_retention_days
 		webSearch = config?.web_search ? clone(config.web_search) : undefined
-		for (const mode of ['edit', 'fix', 'gen']) {
-			if (!(mode in customPrompts)) {
-				customPrompts[mode] = ''
-			}
-		}
 	}
 
 	function storeInitialState() {
@@ -157,11 +149,10 @@
 		initialDefaultModel = defaultModel
 		initialMetadataModel = metadataModel
 		initialCodeCompletionModel = codeCompletionModel
-		initialCustomPrompts = clone(customPrompts)
+		initialPrompt = prompt
 		initialMaxTokensPerModel = clone(maxTokensPerModel)
 		initialContextWindowPerModel = clone(contextWindowPerModel)
 		initialModelPricing = clone(modelPricing)
-		initialPrompts = clone(customPrompts)
 		initialCopilotDisabled = copilotDisabled
 		initialWorkspaceModelsDisabled = workspaceModelsDisabled
 		initialSessionsStorageDisabled = sessionsStorageDisabled
@@ -179,7 +170,7 @@
 		defaultModel = initialDefaultModel
 		metadataModel = initialMetadataModel
 		codeCompletionModel = initialCodeCompletionModel
-		customPrompts = clone(initialCustomPrompts)
+		prompt = initialPrompt
 		maxTokensPerModel = clone(initialMaxTokensPerModel)
 		contextWindowPerModel = clone(initialContextWindowPerModel)
 		modelPricing = clone(initialModelPricing)
@@ -220,7 +211,7 @@
 			defaultModel !== initialDefaultModel ||
 			metadataModel !== initialMetadataModel ||
 			codeCompletionModel !== initialCodeCompletionModel ||
-			JSON.stringify(customPrompts) !== JSON.stringify(initialCustomPrompts) ||
+			prompt !== initialPrompt ||
 			JSON.stringify(maxTokensPerModel) !== JSON.stringify(initialMaxTokensPerModel) ||
 			JSON.stringify(contextWindowPerModel) !== JSON.stringify(initialContextWindowPerModel) ||
 			JSON.stringify(modelPricing) !== JSON.stringify(initialModelPricing) ||
@@ -243,19 +234,7 @@
 		) as Record<AIProvider, string[]>
 	)
 
-	let modalOpen = $state(false)
-	let hasPromptsChanges = $derived(
-		Array.from(new Set([...Object.keys(customPrompts), ...Object.keys(initialPrompts)])).some(
-			(key) => {
-				const currentValue = customPrompts[key] || ''
-				const initialValue = initialPrompts[key] || ''
-				return currentValue !== initialValue
-			}
-		)
-	)
-	let promptCount = $derived(
-		Object.values(customPrompts).filter((p) => p?.trim().length > 0).length
-	)
+	let hasPrompt = $derived(prompt.trim().length > 0)
 	// The instance's switch reaches only a workspace that runs on the instance's providers.
 	let instanceWorkspaceModelsOff = $derived(
 		usesInstanceAiConfig &&
@@ -312,11 +291,6 @@
 		})()
 	})
 
-	function resetPrompts() {
-		customPrompts = { ...initialPrompts }
-		sendUserToast('Reset to last saved state')
-	}
-
 	function buildConfig(): AIConfig {
 		const code_completion_model =
 			codeCompletionModel && modelProviderMap[codeCompletionModel]
@@ -330,9 +304,7 @@
 			metadataModel && modelProviderMap[metadataModel]
 				? { model: metadataModel, provider: modelProviderMap[metadataModel] }
 				: undefined
-		const custom_prompts: Record<string, string> = Object.entries(customPrompts)
-			.filter(([_, prompt]) => prompt.trim().length > 0)
-			.reduce((acc, [mode, prompt]) => ({ ...acc, [mode]: prompt }), {})
+		const custom_prompts = hasPrompt ? { global: prompt } : undefined
 
 		// The flags, the retention, the search API and the prompts are what a workspace on
 		// instance defaults still stores of its own.
@@ -349,7 +321,7 @@
 					code_completion_model,
 					default_model,
 					metadata_model,
-					custom_prompts: Object.keys(custom_prompts).length > 0 ? custom_prompts : undefined,
+					custom_prompts,
 					max_tokens_per_model:
 						Object.keys(maxTokensPerModel).length > 0 ? maxTokensPerModel : undefined,
 					context_window_per_model:
@@ -358,7 +330,7 @@
 					...flags
 				}
 			: {
-					custom_prompts: Object.keys(custom_prompts).length > 0 ? custom_prompts : undefined,
+					custom_prompts,
 					...flags
 				}
 	}
@@ -698,31 +670,18 @@
 		/>
 	{/if}
 
-	<!-- A workspace's prompts apply on whichever providers serve it, instance defaults included. -->
+	<!-- A workspace's prompt applies on whichever providers serve it, instance defaults included. -->
 	{#if showWorkspaceOverrideEditor || promptScope === 'workspace'}
 		<SettingCard
 			{...settingCardProps('ai_system_prompts')}
 			tooltip={promptScope === 'instance'
-				? 'These apply in every workspace, before its own prompts.'
+				? 'This applies in every workspace, before its own prompt.'
 				: workspaceSetting('ai_system_prompts').tooltip}
 		>
-			<div class="flex items-center gap-2 pt-1">
-				<Button
-					onclick={() => (modalOpen = true)}
-					variant="default"
-					unifiedSize="sm"
-					startIcon={{ icon: Settings }}
-					disabled={promptScope === 'instance' && Object.keys(aiProviders ?? {}).length === 0}
-				>
-					Configure AI prompts
-				</Button>
-				{#if promptCount > 0}
-					<span class="text-xs text-secondary">({promptCount} configured)</span>
-				{/if}
-				{#if hasPromptsChanges}
-					<Badge color="yellow">Unsaved changes</Badge>
-				{/if}
-			</div>
+			<CustomPromptField
+				bind:prompt
+				disabled={promptScope === 'instance' && Object.keys(aiProviders ?? {}).length === 0}
+			/>
 		</SettingCard>
 	{/if}
 
@@ -854,14 +813,6 @@
 		</SettingCard>
 	{/if}
 </div>
-
-<AIPromptsModal
-	bind:open={modalOpen}
-	bind:customPrompts
-	onReset={resetPrompts}
-	hasChanges={hasPromptsChanges}
-	scope={promptScope}
-/>
 
 <!-- Not gated on `showWorkspaceOverrideEditor`: a workspace on instance defaults still has
      the hide toggle above to save. -->

@@ -17,3 +17,4 @@ tree-sitter-r.workspace = true
 anyhow.workspace = true
 wasm-bindgen.workspace = true
 serde_json.workspace = true
+serde.workspace = true

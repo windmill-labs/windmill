@@ -247,6 +247,13 @@ fn apply_typ(typ: &Typ, old: &mut Map<String, Value>) {
                 }
             }
         }
+        // The SDKs' `AiProvider` (snake-cased by the TypeScript parser, kept by Python's). Not a
+        // `resource-` format: everything keyed on that prefix (user-picked app resources, typed
+        // run-as resources, MCP) reads the value as a path, and this one is an object.
+        Typ::Resource(name) if name == "ai_provider" || name == "AiProvider" => {
+            set("type", json!("object"));
+            set("format", json!("ai-script-provider"));
+        }
         Typ::Resource(name) => {
             set("type", json!("object"));
             set("format", json!(format!("resource-{name}")));
@@ -365,6 +372,21 @@ mod tests {
             default,
             typ,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ai_provider_gets_its_own_format() {
+        let sig = MainArgSignature {
+            args: vec![
+                arg("ts", Typ::Resource("ai_provider".into()), None),
+                arg("py", Typ::Resource("AiProvider".into()), None),
+            ],
+            ..Default::default()
+        };
+        let schema = main_arg_schema(&sig, None, false);
+        for name in ["ts", "py"] {
+            assert_eq!(schema["properties"][name]["format"], "ai-script-provider");
         }
     }
 

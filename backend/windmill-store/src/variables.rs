@@ -133,6 +133,17 @@ struct ListVariableQuery {
     pub include_draft_only: Option<bool>,
 }
 
+/// The resource that owns the variable, as `resources::is_owned_linked_var` defines it: at the
+/// variable's path, or at a prefix of it ending before a `_`, and referencing `$var:<path>`.
+/// Candidates are matched by equality so the lookup stays on the primary key.
+const LINKED_RESOURCE_JOIN: &str = "LATERAL (SELECT r.path FROM resource r \
+     WHERE r.workspace_id = variable.workspace_id \
+       AND (r.path = variable.path OR r.path = ANY(ARRAY( \
+         SELECT left(variable.path, i - 1) FROM generate_series(2, length(variable.path)) i \
+         WHERE substr(variable.path, i, 1) = '_'))) \
+       AND strpos(r.value::text, to_jsonb('$var:' || variable.path)::text) > 0 \
+     ORDER BY r.path = variable.path DESC, length(r.path) DESC LIMIT 1) linked";
+
 async fn list_variables(
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
@@ -158,7 +169,8 @@ async fn list_variables(
             "is_oauth",
             "(now() > account.expires_at) as is_expired",
             "account.refresh_error",
-            "COALESCE(strpos(resource.value::text, to_jsonb('$var:' || variable.path)::text) > 0, false) as is_linked",
+            "linked.path IS NOT NULL as is_linked",
+            "linked.path as linked_resource",
             "account.refresh_token != '' as is_refreshed",
             "variable.expires_at",
             "variable.value_valid_until",
@@ -179,8 +191,8 @@ async fn list_variables(
         .join("account")
         .on("variable.account = account.id AND account.workspace_id = ?".bind(&w_id))
         .left()
-        .join("resource")
-        .on("resource.path = variable.path AND resource.workspace_id = ?".bind(&w_id))
+        .join(LINKED_RESOURCE_JOIN)
+        .on("true")
         .left()
         .join("ws_specific")
         .on("ws_specific.path = variable.path AND ws_specific.workspace_id = variable.workspace_id AND ws_specific.item_kind = 'variable'")
@@ -317,6 +329,7 @@ async fn list_variables(
                 is_refreshed: None,
                 refresh_error: None,
                 is_linked: None,
+                linked_resource: None,
                 expires_at: None,
                 value_valid_until,
                 labels,
@@ -353,26 +366,27 @@ async fn get_variable(
 ) -> JsonResult<WithDraftOverlay> {
     let path = path.to_path();
     check_scopes(&authed, || format!("variables:read:{}", path))?;
+    let may_load_secret = caller_may_load_secrets(&db, &w_id, &authed).await?;
 
     let mut tx = user_db.begin(&authed).await?;
 
-    let variable_o = sqlx::query_as::<_, ListableVariable>(
+    let variable_o = sqlx::query_as::<_, ListableVariable>(&format!(
         "SELECT variable.workspace_id, variable.path, variable.value::text AS value, variable.is_secret,
         variable.description, variable.extra_perms, variable.account, variable.is_oauth,
         variable.expires_at, variable.value_valid_until, variable.labels,
         folder_labels(variable.workspace_id, variable.path) as inherited_labels,
         variable.edited_at, variable.edited_by,
         (now() > account.expires_at) as is_expired, account.refresh_error,
-        COALESCE(strpos(resource.value::text, to_jsonb('$var:' || variable.path)::text) > 0, false) as is_linked,
+        linked.path IS NOT NULL as is_linked, linked.path as linked_resource,
         account.refresh_token != '' as is_refreshed,
         ws_specific.path IS NOT NULL as ws_specific
         FROM variable
         LEFT JOIN account ON variable.account = account.id
-        LEFT JOIN resource ON resource.path = variable.path AND resource.workspace_id = $2
+        LEFT JOIN {LINKED_RESOURCE_JOIN} ON true
         LEFT JOIN ws_specific ON ws_specific.path = variable.path AND ws_specific.workspace_id = $2 AND ws_specific.item_kind = 'variable'
         WHERE variable.path = $1 AND variable.workspace_id = $2
         LIMIT 1",
-    )
+    ))
     .bind(&path)
     .bind(&w_id)
     .fetch_optional(&mut *tx)
@@ -397,7 +411,12 @@ async fn get_variable(
         unreachable!()
     };
 
-    let decrypt_secret = q.decrypt_secret.unwrap_or(true);
+    // Unasked, a caller who may not load secrets gets the variable without its value: readers
+    // that never asked for it (the CLI's `variable get`, page lookups) keep working.
+    if variable.is_secret && q.decrypt_secret == Some(true) && !may_load_secret {
+        return Err(secret_load_refused(path));
+    }
+    let decrypt_secret = q.decrypt_secret.unwrap_or(may_load_secret);
 
     if variable.is_secret && decrypt_secret {
         audit_log(
@@ -418,7 +437,10 @@ async fn get_variable(
     let r = if variable.is_secret {
         let value = variable.value.unwrap_or_else(|| "".to_string());
         ListableVariable {
-            value: if variable.is_expired.unwrap_or(false) && variable.account.is_some() {
+            value: if decrypt_secret
+                && variable.is_expired.unwrap_or(false)
+                && variable.account.is_some()
+            {
                 #[cfg(feature = "oauth2")]
                 {
                     Some(
@@ -461,6 +483,23 @@ async fn get_variable(
     Ok(Json(overlay))
 }
 
+/// Whether a route may hand a secret's plaintext back to the caller: a job token, being how a
+/// run reads the secrets it uses, or a member whose role holds `code`, who could print it from a
+/// preview anyway. Server-side uses of a secret (encrypted for a job, an MCP tool's call) are not
+/// reveals and stay unchecked. Reads the role caches: call it before opening a transaction.
+pub async fn caller_may_load_secrets(db: &DB, w_id: &str, authed: &ApiAuthed) -> Result<bool> {
+    Ok(authed.job_id.is_some()
+        || windmill_common::roles::caller_capabilities(db, w_id, authed)
+            .await?
+            .code)
+}
+
+pub fn secret_load_refused(path: &str) -> Error {
+    Error::PermissionDenied(format!(
+        "Your role cannot load secret values in this workspace: {path} is a secret"
+    ))
+}
+
 #[derive(Deserialize)]
 struct GetValueQuery {
     allow_cache: Option<bool>,
@@ -474,12 +513,19 @@ async fn get_value(
 ) -> JsonResult<String> {
     let path = path.to_path();
     check_scopes(&authed, || format!("variables:read:{}", path))?;
+    let refuse_secret = !caller_may_load_secrets(&db, &w_id, &authed).await?;
     let userdb_authed = DbWithOptAuthed::from_authed(&authed, db.clone(), Some(user_db.clone()));
 
-    return get_value_internal(&userdb_authed, &w_id, &path, q.allow_cache.unwrap_or(false))
-        .warn_after_seconds(10)
-        .await
-        .map(Json);
+    return get_value_checked(
+        &userdb_authed,
+        &w_id,
+        &path,
+        q.allow_cache.unwrap_or(false),
+        refuse_secret,
+    )
+    .warn_after_seconds(10)
+    .await
+    .map(Json);
 }
 
 /// The grants alone can't explain a denial: a job started on behalf of another
@@ -1908,6 +1954,18 @@ pub async fn get_value_internal<'a>(
     path: &str,
     allow_cache: bool,
 ) -> Result<String> {
+    get_value_checked(db_with_opt_authed, w_id, path, allow_cache, false).await
+}
+
+/// [`get_value_internal`], refusing a secret before it is decrypted or audited when
+/// `refuse_secret` (see [`caller_may_load_secrets`]).
+pub async fn get_value_checked<'a>(
+    db_with_opt_authed: &'a DbWithOptAuthed<'a, ApiAuthed>,
+    w_id: &str,
+    path: &str,
+    allow_cache: bool,
+    refuse_secret: bool,
+) -> Result<String> {
     // Scope the cache to the caller's full authorization identity (not just email): the
     // cached value is the decrypted variable, resolved under this caller's RLS context.
     let cache_identity = allow_cache.then(|| match db_with_opt_authed.authed() {
@@ -1917,6 +1975,9 @@ pub async fn get_value_internal<'a>(
 
     if let Some(identity) = cache_identity.as_deref() {
         if let Some(cached) = get_cached_variable(&w_id, &path, identity) {
+            if cached.is_secret && refuse_secret {
+                return Err(secret_load_refused(path));
+            }
             // A cache hit must be observably equivalent to a miss: re-run the per-read side
             // effects a secret read performs (the `variables.decrypt_secret` audit and
             // running-job secret registration) so `allow_cache` never silently skips them.
@@ -1959,6 +2020,9 @@ pub async fn get_value_internal<'a>(
     let cacheable = !is_external_ref_value(&variable.value);
     let whole_secret_ref = is_external_ref_value(&variable.value)
         && parse_external_ref(&variable.value).is_ok_and(|r| r.key.is_none());
+    if variable.is_secret && refuse_secret {
+        return Err(secret_load_refused(path));
+    }
     let r = if variable.is_secret {
         audit_decrypt_secret(db_with_opt_authed, &w_id, &variable.path).await?;
 

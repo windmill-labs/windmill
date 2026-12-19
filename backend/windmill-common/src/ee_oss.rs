@@ -52,6 +52,11 @@ pub struct OfflineCapStatus {
     pub current_cu: f64,
     pub cu_cap: f64,
     pub cu_over_cap: bool,
+    pub cu_ceiling: f64,
+    pub cu_blocked: bool,
+    pub cu_grace_until: Option<chrono::DateTime<chrono::Utc>>,
+    pub cu_grace_used_secs: i64,
+    pub cu_grace_budget_secs: i64,
 }
 
 #[cfg(all(feature = "enterprise", not(feature = "private")))]

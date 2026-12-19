@@ -289,7 +289,6 @@
 				{:else}
 					<div class="flex flex-col divide-y divide-border-light">
 						{#each shown as { name, label } (name)}
-							{@const page = hubNames.has(name) && `${$hubBaseUrlStore}/integrations/${name}`}
 							<!-- svelte-ignore a11y_click_events_have_key_events -->
 							<div
 								data-row-selection-key={name}
@@ -308,21 +307,20 @@
 									{@render icon(name)}
 								</SelectableIcon>
 								<div class="grow min-w-0 flex flex-wrap items-center gap-x-2">
-									{#if page}
+									<span class="text-xs font-semibold text-emphasis truncate">{label}</span>
+									{#if hubNames.has(name) && level(name) !== 'none'}
+										{@const readOnly = level(name) === 'read' ? '&read_only=true' : ''}
+										{@const href = `${$hubBaseUrlStore}/integrations/${encodeURIComponent(name)}/scripts?approved_only=true${readOnly}`}
 										<Button
 											variant="subtle"
 											unifiedSize="xs"
-											href={page}
+											{href}
 											target="_blank"
-											title="Open its scripts on the Hub"
-											endIcon={{ icon: ExternalLink, classes: 'text-hint' }}
-											wrapperClasses="min-w-0"
-											btnClasses="min-w-0 px-0 hover:bg-transparent hover:underline"
+											endIcon={{ icon: ExternalLink }}
+											btnClasses="px-0 text-secondary hover:bg-transparent hover:underline"
 										>
-											<span class="text-xs font-semibold text-emphasis truncate">{label}</span>
+											See allowed scripts
 										</Button>
-									{:else}
-										<span class="text-xs font-semibold text-emphasis truncate">{label}</span>
 									{/if}
 								</div>
 								{#if level(name) !== savedLevel(name)}

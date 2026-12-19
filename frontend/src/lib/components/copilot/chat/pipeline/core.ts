@@ -20,13 +20,12 @@ import { parsePipelineAnnotations } from '$lib/components/assets/AssetGraph/pars
 // ============================================================================
 // Pipeline AI chat tools.
 //
-// These tools extend the GLOBAL chat mode when the user is on a /pipeline/<folder>
-// editor (the page registers `PipelineAIChatHelpers` on the AIChatManager). They
-// let the model read the live pipeline graph and BUILD/EDIT pipeline nodes
-// (scripts annotated with `// pipeline`). Mutations don't deploy: they apply
-// directly as an unsaved DRAFT on the canvas — the same way the flow/script
-// editor applies AI edits — which the user then deploys. There is no separate
-// approve/reject step: the draft IS the change.
+// These tools extend the chat when the user is on a /pipeline/<folder> editor
+// (the page registers `PipelineAIChatHelpers` on the AIChatManager). They let
+// the model read the live pipeline graph and BUILD/EDIT pipeline nodes (scripts
+// annotated with `// pipeline`). Mutations don't deploy: they apply directly as
+// an unsaved DRAFT on the canvas, which the user then deploys. There is no
+// separate approve/reject step: the draft IS the change.
 //
 // The pipeline tools are added on top of the full global tool set, so docs
 // search, datatable SQL, and workspace-item tools are already available
@@ -102,7 +101,7 @@ export interface PipelineAIChatHelpers {
 	testNode: (path: string, args?: Record<string, any>) => Promise<string | undefined>
 }
 
-/** Helper bag the pipeline tools receive from the manager in global mode: every
+/** Helper bag the pipeline tools receive from the manager: every
  * pipeline editor currently open, one per folder. */
 export type PipelineToolHelpers = {
 	pipelines?: () => readonly PipelineAIChatHelpers[]
@@ -632,7 +631,7 @@ Data Pipeline editor (ACTIVE):
 			? `
 - How to write a node (the \`pipeline\` / \`on\` / \`materialize\` annotations, write strategies, partitioning, declared metrics, reading a DuckLake table) is in get_instructions with subject "pipeline": read it before building the first node, unless this conversation already did.
 - To reuse a metric another node declares, read that node with read_pipeline_node and reuse its exact expression rather than guessing it.
-- Build new nodes with build_pipeline_node and edit existing ones with edit_pipeline_node. Give every node a succinct \`summary\` (a few words saying what it does, e.g. "Ingest Stripe charges"), and update it when an edit changes what the node does. These apply directly as unsaved drafts on the canvas (like the flow/script editor applies AI edits) — they DO NOT deploy. There is no separate Accept/Reject step. Prefer these over the generic write_script/edit_script draft tools while a pipeline is open.
+- Build new nodes with build_pipeline_node and edit existing ones with edit_pipeline_node. Give every node a succinct \`summary\` (a few words saying what it does, e.g. "Ingest Stripe charges"), and update it when an edit changes what the node does. These apply directly as unsaved drafts on the canvas — they DO NOT deploy. There is no separate Accept/Reject step. Prefer these over the generic write_script/edit_script draft tools while a pipeline is open.
 - Reuse existing asset paths from the graph when wiring a downstream node to an upstream one (read the upstream's write asset, then \`// on\` that same URI).
 - TRIGGERS: an ingestion node (one with no upstream asset to react to) must declare how it starts, e.g. \`// on schedule\`, and every \`on <schedule|email|kafka|mqtt|amqp|nats|postgres|sqs|gcp>\` line needs its trigger: pass it in build_pipeline_node's \`triggers\` (or call set_pipeline_trigger) in the same step you build the node. A schedule needs a 6-field cron and an IANA timezone — pick a sensible cadence from the request (e.g. daily at 06:00 UTC for a daily sync) rather than leaving it empty; for the other kinds call get_trigger_schema(kind) for the config fields and ask the user for any connection/resource you cannot find. Never leave a declared trigger without one: the node would deploy with nothing to start it. \`webhook\` and \`data_upload\` need no trigger.
 - Only deploy when the user explicitly asks; the user deploys drafts from the canvas.`

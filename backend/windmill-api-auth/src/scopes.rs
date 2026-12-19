@@ -296,9 +296,16 @@ fn map_http_method_to_action(method: &str, route_path: &str) -> ScopeAction {
     if WRITE_ON_ANY_METHOD.contains(&suffix) {
         return ScopeAction::Write;
     }
+    // A viewer's own approval of an app to run as them: whoever may run the app may give it.
+    if method.eq_ignore_ascii_case("POST") && suffix.starts_with("apps/run_approval/") {
+        return ScopeAction::Run;
+    }
 
-    // Lists a resource's tools; a POST only so that a navigation cannot reach it.
-    if method.eq_ignore_ascii_case("POST") && suffix.starts_with("resources/mcp_tools/") {
+    // Read-only lookups sent as POST: a resource's tools (so that a navigation cannot reach it)
+    // and the drafts a test run would use (to carry the flow it reads).
+    if method.eq_ignore_ascii_case("POST")
+        && (suffix.starts_with("resources/mcp_tools/") || suffix == "drafts/linked")
+    {
         return ScopeAction::Read;
     }
 
@@ -393,9 +400,7 @@ fn extract_domain_from_route(
 /// Every entry is keyed by a job id and confines an authenticated caller to its own
 /// runnable — through `require_job_read_access`, through its own `jobs:run:flows:<path>`
 /// check, or, where an approval token or resume secret bypasses that gate, through a
-/// direct `require_job_within_read_scope`. The one exception is
-/// `jobs_u/get_root_job_id/`, which has no check at all but discloses only flow lineage,
-/// to anyone, authenticated or not. Workspace-wide enumeration (`jobs/list`, counts,
+/// direct `require_job_within_read_scope`. Workspace-wide enumeration (`jobs/list`, counts,
 /// exports) and credential minting (`job_view_token`) are deliberately absent — those are
 /// `jobs:read`. Keep by-id read routes here in sync as they are added, or a run token
 /// loses the ability to follow its own run through them.
@@ -647,9 +652,8 @@ fn guest_route_denied(domain: ScopeDomain, suffix: &str) -> bool {
 /// denied. By-id reads are further confined to the app's own runs by
 /// `require_job_read_access` (the `app_embed` cutoff).
 fn app_embed_job_route_allowed(suffix: &str) -> bool {
-    // `get_root_job_id` is intentionally absent: its handler has no access check at
-    // all (returns any job's root id by id) and the app never calls it, so denying
-    // it costs nothing and avoids leaking a foreign job's flow lineage.
+    // `get_root_job_id` is intentionally absent: the app never calls it, so denying it
+    // costs nothing.
     const ALLOWED: [&str; 16] = [
         "jobs_u/get/",
         "jobs_u/getupdate/",
@@ -1131,6 +1135,46 @@ pub fn check_job_token_for_global_route(route_path: &str, http_method: &str) -> 
     }
 }
 
+/// The workspace-less reads a workspace-bound JWT that is not a job token keeps beyond a job
+/// token's: the caller's own memberships and the worker list, which the AI session tools and the
+/// MCP endpoint tools read for their caller. A job token borrows its identity, so neither is
+/// open to it.
+fn is_global_read_open_to_workspace_bound_token(route_path: &str) -> bool {
+    is_global_read_open_to_job_token(route_path)
+        || matches!(route_path, "/api/workspaces/users" | "/api/workers/list")
+}
+
+/// Confines a JWT bound to workspaces (a session-tools or MCP caller token, an app embed or SDK
+/// token, a dedicated worker's start-up token, an external JWT naming a workspace) on a route
+/// that names no workspace, as [`check_job_token_for_global_route`] does a job token. Such a
+/// token acts for its holder in the workspaces it names, not as their account: a workspace-bound
+/// token row does not resolve on these routes at all.
+pub fn check_workspace_bound_token_for_global_route(
+    route_path: &str,
+    http_method: &str,
+    bound_to: &[String],
+) -> Result<()> {
+    let is_read = map_http_method_to_action(http_method, route_path) == ScopeAction::Read;
+    // Deleting a workspace the token names is how the session tools' `delete_fork` removes the
+    // fork it runs in; the handler still decides from the account (fork owner or superadmin).
+    let deletes_a_bound_workspace = http_method.eq_ignore_ascii_case("DELETE")
+        && route_path
+            .strip_prefix("/api/workspaces/delete/")
+            .is_some_and(|w_id| bound_to.iter().any(|b| b == w_id));
+    if (is_read && is_global_read_open_to_workspace_bound_token(route_path))
+        || (http_method.eq_ignore_ascii_case("POST")
+            && GLOBAL_WRITES_OPEN_TO_JOB_TOKEN.contains(&route_path))
+        || deletes_a_bound_workspace
+    {
+        Ok(())
+    } else {
+        Err(Error::PermissionDenied(format!(
+            "This token is bound to a workspace and cannot be used on {route_path}, which is not \
+             workspace-scoped. Use an API token created for the user instead."
+        )))
+    }
+}
+
 /// Enforces a token's `read_only` flag: only methods classified as `Read`
 /// (GET/HEAD/OPTIONS) are allowed. Run actions and mutating methods are
 /// rejected. Independent of `scopes`.
@@ -1242,12 +1286,15 @@ mod tests {
             ("POST", "/api/w/ws/jobs/run/p/u/a/s", Run),
             ("GET", "/api/w/ws/jobs/run/p/u/a/s", Run),
             ("POST", "/api/w/ws/apps_u/execute_component/u/a/app", Run),
+            ("POST", "/api/w/ws/apps/run_approval/p/u/a/app", Run),
+            ("GET", "/api/w/ws/apps/run_approval/p/u/a/app", Read),
             (
                 "POST",
                 "/api/w/ws/jobs_u/queue/cancel/00000000-0000-0000-0000-000000000000",
                 Cancel,
             ),
             ("POST", "/api/w/ws/resources/mcp_tools/u/a/mcp", Read),
+            ("POST", "/api/w/ws/drafts/linked", Read),
             ("GET", "/api/w/ws/job_helpers/move_s3_file", Write),
             ("POST", "/api/w/ws/job_helpers/move_s3_file", Write),
             (

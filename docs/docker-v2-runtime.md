@@ -101,9 +101,12 @@ the container inherits exactly the job's confinement:
   manifest fetch); `missing` reuses a cached digest for the ref without hitting the
   registry; `never` only uses the cache (errors if absent). Pinning a digest
   (`img@sha256:…`) is immutable and never stale.
-- **Per-image size cap (`SANDBOX_IMAGE_MAX_SIZE_MB`, default 0 = off):** images
-  whose *compressed download* size (`crane manifest`) exceeds the cap are rejected
-  **before any layer is downloaded**.
+- **Per-image size cap (`SANDBOX_IMAGE_MAX_SIZE_MB`, 0 = off; unset is off on
+  self-hosted instances and 2048 on the hosted cloud):** images whose *compressed download* size (`crane manifest`) exceeds the cap
+  are rejected **before any layer is downloaded**, and so are images whose manifest
+  cannot be read. The exported rootfs tar may take at most 5× the cap on disk.
+- **Pull deadline:** the pull runs under the job's timeout and cancellation; every
+  `crane` child is killed when the job ends.
 - **Cache size cap (`SANDBOX_IMAGE_CACHE_MAX_MB`, default 0 = off):** best-effort
   eviction — after a run, the oldest cached rootfs tars (by creation time) are
   removed until the cache is back under the cap.

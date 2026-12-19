@@ -179,7 +179,7 @@ async fn install_missing_extensions(
 ) -> Result<()> {
     let key = |s: &String| format!("{jail_cache}:{s}");
     let missing: Vec<String> = {
-        let installed = INSTALLED.lock().unwrap();
+        let installed = INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
         needed_extensions(blocks)
             .into_iter()
             .filter(|s| s.starts_with("FORCE ") || !installed.contains(&key(s)))
@@ -224,7 +224,7 @@ async fn install_missing_extensions(
     }
     INSTALLED
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .extend(missing.iter().filter(|s| !s.starts_with("FORCE ")).map(key));
     Ok(())
 }

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { goto } from '$lib/navigation'
+	import { defaultAppRoute } from '$lib/defaultAppRoute'
 	import { isWorkspaceId } from '$lib/utils/workspaceId'
 	import { page } from '$app/state'
 
@@ -12,7 +13,7 @@
 		whitelabelNameStore,
 		roleCapabilities
 	} from '$lib/stores'
-	import { emptyString, parseQueryParams } from '$lib/utils'
+	import { parseQueryParams } from '$lib/utils'
 	import { getUserExt } from '$lib/user'
 	import LoginPageHeader from '$lib/components/LoginPageHeader.svelte'
 	import WindmillIcon from '$lib/components/icons/WindmillIcon.svelte'
@@ -103,9 +104,9 @@
 					let defaultApp = await WorkspaceService.getWorkspaceDefaultApp({
 						workspace: $workspaceStore!
 					})
-					if (!emptyString(defaultApp.default_app_path)) {
-						const prefix = defaultApp.default_app_raw ? '/apps_raw/get' : '/apps/get'
-						goto(`${prefix}/${defaultApp.default_app_path}`)
+					const defaultAppPage = defaultAppRoute(defaultApp)
+					if (defaultAppPage) {
+						goto(defaultAppPage)
 					} else {
 						goto(rd ?? '/')
 					}

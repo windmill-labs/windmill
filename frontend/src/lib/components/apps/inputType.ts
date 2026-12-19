@@ -145,6 +145,8 @@ export type RunnableByPath = {
 	schema: any
 	runType: PathRunType
 	type: 'runnableByPath' | 'path'
+	/** Workspace scripts only: the version run instead of the latest one deployed at `path`. */
+	hash?: string
 }
 
 export function isRunnableByPath(runnable: Runnable): runnable is RunnableByPath {

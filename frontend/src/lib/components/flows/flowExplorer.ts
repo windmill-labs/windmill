@@ -29,17 +29,6 @@ export function getAllModules(
 	return modules
 }
 
-function getExpr(x: InputTransform | undefined) {
-	if (x == undefined) return []
-	return x.type === 'javascript' ? [x.expr] : []
-}
-
-function exprsOfInputTransforms(x: Record<string, InputTransform>): string[] {
-	return Object.values(x)
-		.map((x) => getExpr(x))
-		.flat()
-}
-
 export function getDependentComponents(id: string, flow: OpenFlow): Record<string, string[]> {
 	let modules = getAllModules(flow.value.modules, flow.value.failure_module)
 	return filterDependentComponents(modules, id)
@@ -57,39 +46,82 @@ function filterDependentComponents(modules: FlowModule[], id: string): Record<st
 					.map((mod) => [
 						mod.id,
 						getModuleExprs(mod).filter((expr) => {
-							const pattern = new RegExp(`\\bresults\\.${id}(?:\\b|\\.)`)
-							return pattern.test(expr)
+							return replaceId(expr, id, `${id}_`) !== expr
 						})
 					])
 					.filter((x) => x[1].length > 0)
 			)
 }
 
-function getModuleExprs(x: FlowModule): string[] {
-	let exprs: string[] = []
-	if (x.value.type === 'forloopflow') {
-		exprs.push(...getExpr(x.value.iterator))
-	} else if (x.value.type === 'branchone') {
-		x.value.branches.map((branch) => {
-			exprs.push(branch.expr)
-		})
-	} else if (
-		x.value.type === 'flow' ||
-		x.value.type === 'script' ||
-		x.value.type == 'rawscript' ||
-		x.value.type == 'aidecision'
-	) {
-		exprs.push(...exprsOfInputTransforms(x.value.input_transforms))
-		exprs.push(...getExpr(x.sleep))
-		if (x.stop_after_if?.expr) {
-			exprs.push(x.stop_after_if.expr)
+/** Rewrites `results.<id>` and `results?.<id>` without touching ids that only start with `id`. */
+export function replaceId(expr: string, id: string, newId: string): string {
+	const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+	return expr.replace(
+		new RegExp(`\\bresults(\\?)?\\.${escaped}\\b`, 'g'),
+		(_, optional) => `results${optional ?? ''}.${newId}`
+	)
+}
+
+export type ModuleExpr = { expr: string; set: (expr: string) => void }
+
+function jsTransformExpr(t: { type: string; expr?: string } | undefined): ModuleExpr[] {
+	if (t?.type !== 'javascript' || typeof t.expr !== 'string') return []
+	return [{ expr: t.expr, set: (expr) => (t.expr = expr) }]
+}
+
+function conditionExpr(c: { expr: string } | undefined): ModuleExpr[] {
+	if (!c?.expr) return []
+	return [{ expr: c.expr, set: (expr) => (c.expr = expr) }]
+}
+
+/**
+ * Every JavaScript expression a step evaluates. A step id rename rewrites exactly these and its
+ * preview lists exactly these, so a field missing here is shown as unaffected and keeps the old
+ * id, which fails every run after deploy.
+ */
+export function getModuleExprSlots(mod: FlowModule): ModuleExpr[] {
+	const slots: ModuleExpr[] = [
+		...conditionExpr(mod.skip_if),
+		...conditionExpr(mod.stop_after_if),
+		...conditionExpr(mod.stop_after_all_iters_if),
+		...jsTransformExpr(mod.sleep),
+		...jsTransformExpr(mod.timeout),
+		...jsTransformExpr(mod.suspend?.user_groups_required)
+	]
+	const value = mod.value
+	if ('input_transforms' in value && value.input_transforms) {
+		// An AI agent's provider and memory transforms share the `{ type: 'javascript', expr }` shape.
+		for (const t of Object.values(value.input_transforms) as InputTransform[]) {
+			slots.push(...jsTransformExpr(t))
 		}
-		if (x.stop_after_all_iters_if?.expr) {
-			exprs.push(x.stop_after_all_iters_if.expr)
-		}
-		exprs.push(...getExpr(x.sleep))
 	}
-	return exprs
+	if (value.type === 'forloopflow') {
+		slots.push(
+			...jsTransformExpr(value.iterator),
+			...jsTransformExpr(value.parallelism),
+			...jsTransformExpr(value.failure_threshold),
+			...jsTransformExpr(value.iteration_label)
+		)
+	} else if (value.type === 'whileloopflow') {
+		slots.push(...jsTransformExpr(value.parallelism), ...jsTransformExpr(value.failure_threshold))
+	} else if (value.type === 'branchone') {
+		for (const branch of value.branches) {
+			slots.push(...conditionExpr(branch))
+		}
+	} else if (value.type === 'branchall') {
+		slots.push(...jsTransformExpr(value.parallelism))
+	} else if (value.type === 'aiagent') {
+		for (const inputs of Object.values(value.tool_inputs ?? {})) {
+			for (const t of Object.values(inputs)) {
+				slots.push(...jsTransformExpr(t))
+			}
+		}
+	}
+	return slots
+}
+
+function getModuleExprs(x: FlowModule): string[] {
+	return getModuleExprSlots(x).map((slot) => slot.expr)
 }
 
 export function getDependeeAndDependentComponents(

@@ -142,8 +142,6 @@
 {/snippet}
 
 <Row
-	aiId={`flow-row-${flow.path}`}
-	aiDescription={`Button to access the form to run the flow ${flow.summary ?? flow.path}`}
 	href={flow.draft_only
 		? `/flows/edit/${flow.path}`
 		: `/flows/get/${flow.path}?workspace=${$workspaceStore}`}
@@ -186,8 +184,6 @@
 						unifiedSize="sm"
 						startIcon={{ icon: Pen }}
 						href="/flows/edit/{flow.path}"
-						aiId={`edit-flow-button-${flow.summary?.length > 0 ? flow.summary : flow.path}`}
-						aiDescription={`Edits the flow ${flow.summary?.length > 0 ? flow.summary : flow.path}`}
 					>
 						Edit
 					</Button>
@@ -201,8 +197,6 @@
 
 		<Dropdown
 			size="sm"
-			aiId={`flow-row-dropdown-${flow.summary?.length > 0 ? flow.summary : flow.path}`}
-			aiDescription={`Open dropdown for flow ${flow.summary?.length > 0 ? flow.summary : flow.path} options`}
 			items={() => {
 				let { draft_only, path, archived } = flow
 				let owner = isOwner(path, $userStore, $workspaceStore)

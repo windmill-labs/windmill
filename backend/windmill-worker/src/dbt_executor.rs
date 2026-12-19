@@ -25,8 +25,8 @@ use windmill_common::materialization::{
 };
 use windmill_common::worker::{to_raw_value, write_file, Connection};
 use windmill_parser_yaml::{
-    parse_dbt_descriptor, DbtDescriptor, DbtEngine, DbtTestBehavior, DBT_COMMANDS, DBT_COMMAND_ARG,
-    DBT_COMMAND_LABEL, DBT_DEFAULT_WAREHOUSE,
+    DbtDescriptor, DbtEngine, DbtTestBehavior, DBT_COMMANDS, DBT_COMMAND_ARG, DBT_COMMAND_LABEL,
+    DBT_DEFAULT_WAREHOUSE,
 };
 use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 
@@ -179,7 +179,10 @@ pub(crate) async fn handle_dbt_job(
     occupancy_metrics: &mut OccupancyMetrics,
     modules: Option<&HashMap<String, windmill_common::scripts::ScriptModule>>,
 ) -> error::Result<Box<RawValue>> {
-    let descriptor = parse_dbt_descriptor(inner_content)?;
+    let descriptor = windmill_parse_helper::dbt_descriptor_blocking(
+        &crate::common::parse_ctx(job),
+        inner_content,
+    )?;
     let locks: Option<DbtDependencyLocks> = requirements_o
         .map(|s| {
             serde_json::from_str(s)
@@ -748,7 +751,10 @@ pub(crate) async fn dbt_dep(
     token: &str,
     base_internal_url: &str,
 ) -> error::Result<String> {
-    let descriptor = parse_dbt_descriptor(content)?;
+    let descriptor = windmill_parse_helper::dbt_descriptor_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        content,
+    )?;
     // A DEPLOY writes a whole node set of its own, `raw_code` included, so it
     // has to reclaim as well: hung off runs alone, a project redeployed on every
     // push by CI and run nightly kept one full graph per push until the next
@@ -1623,7 +1629,7 @@ async fn install_packages(
     // setting, and assuming the default means a project that moved it gets no
     // cache at all: the publish finds nothing to copy and every job resolves
     // its dependencies over the network again.
-    let install_path = packages_install_path(&p.project_dir, &p.template_env()).await?;
+    let install_path = packages_install_path(w_id, &p.project_dir, &p.template_env()).await?;
     let target = p.project_dir.join(&install_path);
     let cached = expected_lock_digest.map(|lock| {
         PathBuf::from(&*DBT_CACHE_DIR)
@@ -1874,8 +1880,9 @@ async fn write_profiles(
         // descriptor, for the same reason: the claim cannot be checked against
         // what dbt will render.
         let target = adapter_from_profiles_yml(
+            &client.workspace,
             &path,
-            &project_profile_name(project_dir, template_env).await,
+            &project_profile_name(&client.workspace, project_dir, template_env).await,
             descriptor.profile.target.as_deref(),
         )
         .await?;
@@ -1971,7 +1978,7 @@ async fn write_profiles(
             ))
         })?;
     ensure_adapter_licensed(&adapter)?;
-    let profile_name = project_profile_name(project_dir, template_env).await;
+    let profile_name = project_profile_name(&client.workspace, project_dir, template_env).await;
     // The workspace's warehouse may name the target too, so a project that carries
     // no connection still gets `{{ target }}` right.
     let target = descriptor
@@ -2245,7 +2252,18 @@ fn profile_identity_digest(
     ))
 }
 
+/// A dbt YAML file as JSON, loaded in a parse helper: a file whose aliases expand past the
+/// helper's limits stops there rather than in the worker.
+async fn load_yaml(w_id: &str, content: &str) -> anyhow::Result<serde_json::Value> {
+    windmill_parse_helper::yaml_to_json_lenient(
+        &windmill_parse_helper::ParseCtx::workspace(w_id),
+        content,
+    )
+    .await
+}
+
 async fn adapter_from_profiles_yml(
+    w_id: &str,
     path: &Path,
     profile_name: &str,
     target: Option<&str>,
@@ -2253,8 +2271,9 @@ async fn adapter_from_profiles_yml(
     let content = tokio::fs::read_to_string(path)
         .await
         .map_err(|e| Error::BadRequest(format!("could not read {}: {e}", path.display())))?;
-    let v: serde_yml::Value = serde_yml::from_str(&content)
-        .map_err(|e| Error::BadRequest(format!("could not parse {}: {e}", path.display())))?;
+    let v = load_yaml(w_id, &content)
+        .await
+        .map_err(|e| Error::BadRequest(format!("could not parse {}: {e:#}", path.display())))?;
     // The profile the project names and the target actually in use, not the
     // first `type:` in the file: a `profiles.yml` may define several profiles
     // and several targets, and provisioning the wrong adapter installs the
@@ -2288,7 +2307,7 @@ async fn adapter_from_profiles_yml(
     let templated_target = target.contains("{{");
     let out = if templated_target {
         let only = outputs
-            .as_mapping()
+            .as_object()
             .filter(|m| m.len() == 1)
             .and_then(|m| m.values().next());
         only.ok_or_else(|| {
@@ -2356,9 +2375,9 @@ async fn adapter_from_profiles_yml(
         // one rather than the template text no output answers to.
         name: match (
             templated_target,
-            outputs.as_mapping().and_then(|m| m.keys().next()),
+            outputs.as_object().and_then(|m| m.keys().next()),
         ) {
-            (true, Some(only)) => only.as_str().unwrap_or(target).to_string(),
+            (true, Some(only)) => only.clone(),
             _ => target.to_string(),
         },
     })
@@ -2420,11 +2439,16 @@ fn render_env_vars(value: &str, env: &HashMap<String, String>) -> String {
 
 /// dbt takes the profile to use from `dbt_project.yml`, so a rendered
 /// `profiles.yml` has to answer to that name rather than one of our choosing.
-async fn project_profile_name(project_dir: &Path, env: &HashMap<String, String>) -> String {
+async fn project_profile_name(
+    w_id: &str,
+    project_dir: &Path,
+    env: &HashMap<String, String>,
+) -> String {
     let Ok(content) = read_job_file(project_dir, "dbt_project.yml").await else {
         return FALLBACK_PROFILE_NAME.to_string();
     };
-    serde_yml::from_str::<serde_yml::Value>(&content)
+    load_yaml(w_id, &content)
+        .await
         .ok()
         .and_then(|v| {
             v.get("profile")
@@ -2443,6 +2467,7 @@ async fn project_profile_name(project_dir: &Path, env: &HashMap<String, String>)
 /// outside the job directory and leaving the cache watching a directory nothing
 /// fills.
 async fn packages_install_path(
+    w_id: &str,
     project_dir: &Path,
     env: &HashMap<String, String>,
 ) -> error::Result<String> {
@@ -2450,7 +2475,8 @@ async fn packages_install_path(
     let Ok(content) = read_job_file(project_dir, "dbt_project.yml").await else {
         return Ok(DEFAULT.to_string());
     };
-    let declared = serde_yml::from_str::<serde_yml::Value>(&content)
+    let declared = load_yaml(w_id, &content)
+        .await
         .ok()
         .and_then(|v| {
             v.get("packages-install-path")
@@ -6267,7 +6293,7 @@ mod tests {
              \x20     database: prod\n      schema: analytics\n",
         )
         .unwrap();
-        let t = adapter_from_profiles_yml(&path, "jaffle", None)
+        let t = adapter_from_profiles_yml("test", &path, "jaffle", None)
             .await
             .unwrap();
         assert_eq!(t.adapter, DbtAdapter::from(KnownAdapter::Snowflake));
@@ -6300,7 +6326,7 @@ mod tests {
              \x20   prod:\n      type: snowflake\n      database: prod\n      schema: analytics\n",
         )
         .unwrap();
-        let t = adapter_from_profiles_yml(&path, "jaffle", None)
+        let t = adapter_from_profiles_yml("test", &path, "jaffle", None)
             .await
             .unwrap();
         assert_eq!(t.adapter, DbtAdapter::from(KnownAdapter::Snowflake));
@@ -6319,7 +6345,7 @@ mod tests {
              \x20   prod:\n      type: snowflake\n    dev:\n      type: snowflake\n",
         )
         .unwrap();
-        let e = adapter_from_profiles_yml(&path, "jaffle", None)
+        let e = adapter_from_profiles_yml("test", &path, "jaffle", None)
             .await
             .unwrap_err()
             .to_string();
@@ -6338,7 +6364,7 @@ mod tests {
              \x20     dbname: \"{{ env_var('DB') }}\"\n",
         )
         .unwrap();
-        let t = adapter_from_profiles_yml(&path, "jaffle", None)
+        let t = adapter_from_profiles_yml("test", &path, "jaffle", None)
             .await
             .unwrap();
         assert_eq!(t.database, None);
@@ -6378,22 +6404,25 @@ mod tests {
 
         write("name: p\n");
         assert_eq!(
-            packages_install_path(root, &none).await.unwrap(),
+            packages_install_path("test", root, &none).await.unwrap(),
             "dbt_packages"
         );
         write("name: p\npackages-install-path: ./vendor\n");
-        assert_eq!(packages_install_path(root, &none).await.unwrap(), "vendor");
+        assert_eq!(
+            packages_install_path("test", root, &none).await.unwrap(),
+            "vendor"
+        );
         // Unset and empty are the default; an escaping one is refused rather
         // than replaced, since dbt reads the file itself and would honour it.
         write("name: p\npackages-install-path: \"\"\n");
         assert_eq!(
-            packages_install_path(root, &none).await.unwrap(),
+            packages_install_path("test", root, &none).await.unwrap(),
             "dbt_packages"
         );
         for escape in ["/etc", "../../etc", "a/../../b"] {
             write(&format!("name: p\npackages-install-path: \"{escape}\"\n"));
             assert!(
-                packages_install_path(root, &none).await.is_err(),
+                packages_install_path("test", root, &none).await.is_err(),
                 "{escape} must not be honoured"
             );
         }
@@ -6401,7 +6430,9 @@ mod tests {
         // rendering happens before the check, not after it.
         write("name: p\npackages-install-path: \"{{ env_var('D') }}\"\n");
         let escaping = HashMap::from([("D".to_string(), "../out".to_string())]);
-        assert!(packages_install_path(root, &escaping).await.is_err());
+        assert!(packages_install_path("test", root, &escaping)
+            .await
+            .is_err());
     }
 
     // dbt renders `env_var()` in `dbt_project.yml`, so the profile it looks up
@@ -6420,15 +6451,21 @@ mod tests {
         .unwrap();
 
         let none = HashMap::new();
-        assert_eq!(project_profile_name(root, &none).await, "analytics");
-        assert_eq!(packages_install_path(root, &none).await.unwrap(), "vendor");
+        assert_eq!(project_profile_name("test", root, &none).await, "analytics");
+        assert_eq!(
+            packages_install_path("test", root, &none).await.unwrap(),
+            "vendor"
+        );
 
         let set = HashMap::from([
             ("DBT_PROFILE".to_string(), "prod".to_string()),
             ("PKGS".to_string(), "deps".to_string()),
         ]);
-        assert_eq!(project_profile_name(root, &set).await, "prod");
-        assert_eq!(packages_install_path(root, &set).await.unwrap(), "deps");
+        assert_eq!(project_profile_name("test", root, &set).await, "prod");
+        assert_eq!(
+            packages_install_path("test", root, &set).await.unwrap(),
+            "deps"
+        );
 
         // Neither set nor defaulted: left verbatim, so dbt reports it rather
         // than Windmill inventing a name.
@@ -6438,7 +6475,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            project_profile_name(root, &none).await,
+            project_profile_name("test", root, &none).await,
             "{{ env_var('DBT_PROFILE') }}"
         );
     }

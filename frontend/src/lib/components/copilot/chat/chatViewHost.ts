@@ -1,5 +1,5 @@
 import { getContext, setContext } from 'svelte'
-import type { AIMode, AIAutonomyMode } from './AIChatManager.svelte'
+import type { AIAutonomyMode } from './AIChatManager.svelte'
 import type { AIWorkMode } from './workMode'
 import type { ReasoningProviderModel } from '../reasoningRegistry'
 import type { CopilotInfo } from '$lib/aiStore'
@@ -19,8 +19,6 @@ import type {
 	ImageSource,
 	S3FileRef
 } from '$lib/components/sessions/previewRouter'
-import type { FlowAIChatHelpers } from './flow/core'
-import type { AppAIChatHelpers } from './app/core'
 import type AIChatInput from './AIChatInput.svelte'
 
 export type ChatSendRequestOptions = {
@@ -45,7 +43,7 @@ export type ChatSendRequestOptions = {
  * Each affordance is gated by the field that answers for it — attachments by
  * `supportsMessageAttachments`, the model button by `supportsModelSettings`, and so on —
  * so a host turns on exactly what it can serve, and a new one is a matter of answering
- * these fields rather than of being a copilot. `mode` is the exception, still read
+ * these fields rather than of being a copilot. `isCopilot` is the exception, still read
  * directly for chrome that only the copilot has.
  */
 export interface ChatViewHost {
@@ -136,6 +134,9 @@ export interface ChatViewHost {
 	 * Undefined dismisses the card. */
 	answerApproval?: (toolId: string, answer: ApprovalAnswer | undefined) => void
 	handleToolConfirmation: (toolId: string, confirmed: boolean) => void
+	/** Confirms a card asking to reach an outside party, and allows that party for every chat
+	 * in the workspace. Hosts without per-workspace allowances leave it undefined. */
+	allowTargetInWorkspace?: (toolId: string, targetKeys: string[]) => void
 	handleScopeDecision: (toolId: string, decision: ScopeDecision) => void
 	/** A tool is waiting on a run form the user is filling in. Escape belongs to that form
 	 * then, not to the turn — see AIChatDisplay's window handler. */
@@ -144,7 +145,7 @@ export interface ChatViewHost {
 
 	// Copilot-only surfaces. Left undefined/false by hosts that have no LLM loop
 	// of their own; the chrome they drive hides itself.
-	mode?: AIMode
+	isCopilot?: boolean
 	isSessionChat: boolean
 	/** Someone else's transcript, replayed for a reader who did not write it: markup that
 	 * would execute or render beyond plain text (mermaid diagrams) stays off. */
@@ -160,6 +161,10 @@ export interface ChatViewHost {
 	/** Click a user message to edit and resend it. Needs a host that can rewind
 	 * its own transcript, which a host replaying a server-side run cannot. */
 	supportsMessageEditing: boolean
+	/** Pin a message to keep it in the session's panel. Absent on a host with no such list. */
+	readonly supportsPinning?: boolean
+	isPinned?(message: DisplayMessage): boolean
+	togglePin?(message: DisplayMessage): void
 	/** The `+` menu's file entry and drag-and-drop onto the panel. Attachments ride
 	 * one message; where they go afterwards is the host's business (see sendRequest). */
 	supportsMessageAttachments: boolean
@@ -202,8 +207,6 @@ export interface ChatViewHost {
 	readonly workModesAvailable: boolean
 	workMode: AIWorkMode
 	setWorkMode: (mode: AIWorkMode) => void
-	readonly autoAcceptEditsActive: boolean
-	readonly autoAcceptEditsAvailable: boolean
 	readonly autoAcceptToolConfirmationsAvailable: boolean
 	readonly planModeAvailable: boolean
 	attachedFiles: AttachedFilesStore
@@ -215,8 +218,6 @@ export interface ChatViewHost {
 	/** Opens an image in a preview panel beside the chat. Undefined where there is none, and
 	 * a message image then expands in place. */
 	openImage?: (source: ImageSource, label: string) => void
-	flowAiChatHelpers?: FlowAIChatHelpers
-	appAiChatHelpers?: AppAIChatHelpers
 }
 
 const CHAT_VIEW_HOST_CONTEXT_KEY = 'chatViewHost'

@@ -4,6 +4,7 @@
 	import AppConnect from './AppConnectDrawer.svelte'
 	import ResourceEditorDrawer from './ResourceEditorDrawer.svelte'
 	import { isOpaqueOrigin } from '$lib/opaqueOrigin'
+	import { resourceTypesToList } from './resourceTypeDisplay'
 
 	import { Button } from './common'
 	import { Loader2, Pen, Plus, RotateCw } from 'lucide-svelte'
@@ -118,8 +119,7 @@
 		loading = true
 		try {
 			const resourceTypesToQuery = [
-				...(resourceType === 'snowflake' ? ['snowflake', 'snowflake_oauth'] : [resourceType]),
-				...additionalResourceTypes
+				...new Set([...resourceTypesToList(resourceType), ...additionalResourceTypes])
 			]
 
 			const resources = await Promise.all(

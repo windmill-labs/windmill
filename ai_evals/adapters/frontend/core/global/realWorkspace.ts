@@ -50,8 +50,6 @@ const S3_ENDPOINT = process.env.WMILL_AI_EVAL_S3_ENDPOINT;
 
 export interface RealWorkspace {
   id: string;
-  /** Settings that make the model proxy reuse this workspace instead of creating another. */
-  backend: WindmillBackendSettings;
   /** Deploys and runs the pipeline the case drafted; see `validate.pipelineRun`. */
   runPipeline(spec: PipelineRunSpec, drafts: GlobalDraft[]): Promise<PipelineRunResult>;
   dispose(): Promise<void>;
@@ -113,7 +111,6 @@ export async function createRealWorkspace(input: {
     activeWorkspaces.set(id, userToken ?? adminToken);
     return {
       id,
-      backend: { ...input.settings, workspaceOverride: id },
       runPipeline: async (spec, drafts) =>
         storage === "runnable"
           ? runPipeline(api, spec, drafts, () =>

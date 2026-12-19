@@ -54,14 +54,14 @@ export async function mcpViewer(workspace: string): Promise<McpViewer> {
 /** The workspace's `mcp` resources the chat may list for this viewer, on or off. */
 export async function listVisibleMcpServers(
 	workspace: string
-): Promise<{ path: string; editedAt?: string }[]> {
+): Promise<{ path: string; editedAt?: string; value?: unknown }[]> {
 	const [resources, viewer] = await Promise.all([
 		ResourceService.listResource({ workspace, resourceType: 'mcp', perPage: MCP_LIST_PER_PAGE }),
 		mcpViewer(workspace)
 	])
 	return resources
 		.filter((r) => isOwnOrSharedMcpPath(r.path, r.extra_perms, viewer))
-		.map((r) => ({ path: r.path, editedAt: r.edited_at }))
+		.map((r) => ({ path: r.path, editedAt: r.edited_at, value: r.value }))
 }
 
 /** Who serves a server (`providerKey`), from the local cache when the server is unchanged since

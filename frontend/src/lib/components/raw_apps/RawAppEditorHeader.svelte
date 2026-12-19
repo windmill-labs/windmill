@@ -22,6 +22,7 @@
 	} from '$lib/components/sessions/OpenInSessionButton.svelte'
 	import { discardDraftAfterDeploy } from '$lib/userDraftToast'
 	import { enterpriseLicense, userStore, userWorkspaces } from '$lib/stores'
+	import { rememberOwnCreate, rememberOwnDeploy } from '$lib/components/apps/appTrust'
 	import {
 		Bug,
 		DiffIcon,
@@ -215,7 +216,7 @@
 		 *  page itself, so it flips the tab there rather than navigating out of the session. */
 		onDetails?: (e: { path: string }) => void
 		/** Makes `Exit & see details` a link, so it opens in a new tab on middle/ctrl-click. Wins
-		 *  over `onDetails`. */
+		 *  over `onDetails`. Given, a deploy also opens it, unless the user chose to stay. */
 		detailsHref?: (path: string) => string
 		/** Opens the draft `Fork` saved. Without it, the fork opens in a new browser tab; a
 		 *  session opens it as one of its own tabs instead. */
@@ -229,7 +230,7 @@
 		// Restoring an older deployment from the history drawer. A callback prop
 		// (not `on:restore` forwarding): forwarding a `createEventDispatcher`
 		// event up through these runes-mode components silently drops it.
-		onRestore?: (restoredApp: any) => void
+		onRestore?: (restoredApp: any, version?: number) => void
 		// Deploy created the app at a new path; the page navigates to it. Callback
 		// prop for the same reason as `onRestore` — `on:savedNewAppPath` forwarding
 		// through these runes-mode components is dropped.
@@ -313,7 +314,8 @@
 			return
 		}
 		if (onOpenFork) onOpenFork(forkPath)
-		else if (tab) tab.location.href = `${itemRoute('/apps_raw/edit', forkPath)}?workspace=${encodeURIComponent(workspace ?? '')}`
+		else if (tab)
+			tab.location.href = `${itemRoute('/apps_raw/edit', forkPath)}?workspace=${encodeURIComponent(workspace ?? '')}`
 	}
 
 	$effect(() => {
@@ -481,6 +483,7 @@
 					path: appPath
 				})
 			}
+			void rememberOwnCreate($userStore?.email, opWorkspace!, path)
 			onSavedNewAppPath?.(path)
 			onDeploy?.({ path })
 			return true
@@ -720,7 +723,9 @@
 				path: appPath
 			})
 		}
-		if (appPath !== npath) {
+		rememberOwnDeploy($userStore?.email, opWorkspace!, deployed.path, deployed.version)
+		// Moving the editor to the renamed path would race the details page, and win.
+		if (appPath !== npath && !leavesForDetails()) {
 			onSavedNewAppPath?.(npath)
 		}
 		onDeploy?.({
@@ -730,6 +735,19 @@
 			headBy: head?.created_by,
 			headAt: head?.created_at
 		})
+		openDetailsAfterDeploy(npath)
+	}
+
+	// Chosen per deploy, and read once it lands: the run-as dialog and the override
+	// confirmation both finish the deploy after `deploy` has returned.
+	let stayAfterDeploy = false
+
+	function leavesForDetails(): boolean {
+		return !stayAfterDeploy && !!detailsHref && !inSessionPane
+	}
+
+	function openDetailsAfterDeploy(path: string) {
+		if (leavesForDetails()) goto(detailsHref!(path))
 	}
 
 	function openSettings(setting?: string) {
@@ -751,12 +769,13 @@
 	// Chosen in the first-deploy dialog, added once the run-as confirmation has created the app.
 	let firstDeployMembers: Record<string, boolean> = {}
 
-	async function deploy(message?: string) {
+	async function deploy(message?: string, stay = false) {
 		if (app == undefined) return
 		if (pathError != '') {
 			openSettings()
 			return
 		}
+		stayAfterDeploy = stay
 		deploymentMsg = message
 		firstDeployMembers = {}
 		if (isNewApp && firstDeployDialog) {
@@ -832,6 +851,7 @@
 			if (await createApp(path)) {
 				await applyFirstDeployMembers(workspace, 'raw_app', path, members)
 				if (offersSharing) showAppLinks(links)
+				openDetailsAfterDeploy(path)
 			}
 		} else {
 			await handleUpdateApp(newEditedPath)
@@ -1065,7 +1085,7 @@
 
 <Drawer bind:open={historyBrowserDrawerOpen} size="1200px">
 	<DrawerContent title="Deployment History" on:close={() => (historyBrowserDrawerOpen = false)}>
-		<DeploymentHistory on:restore={(e) => onRestore?.(e.detail)} {appPath} />
+		<DeploymentHistory {onRestore} {appPath} />
 	</DrawerContent>
 </Drawer>
 
@@ -1374,6 +1394,14 @@
 		unifiedSize={headerBtnSize}
 		dropdownItems={appPath != '' && !inSessionPane
 			? () => [
+					...(detailsHref
+						? [
+								{
+									label: 'Deploy & stay here',
+									onClick: (message: string) => deploy(message, true)
+								}
+							]
+						: []),
 					// `appPath`, not the live edited path: a rename that has not been deployed yet
 					// would land on a details page for something that does not exist.
 					...(newApp

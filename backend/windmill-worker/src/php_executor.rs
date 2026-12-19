@@ -67,14 +67,14 @@ fn ensure_php_tool_installed(tool: &str, path: &str) -> Result<()> {
 
 static PHP_PARSER_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-pub(crate) async fn parse_php_signature(
+pub(crate) async fn php_main_signature(
     code: &str,
     main_override: Option<String>,
 ) -> Result<MainArgSignature> {
-    parse_php_signature_with_slot(code, main_override, &PHP_PARSER_SLOT).await
+    php_main_signature_with_slot(code, main_override, &PHP_PARSER_SLOT).await
 }
 
-async fn parse_php_signature_with_slot(
+async fn php_main_signature_with_slot(
     code: &str,
     main_override: Option<String>,
     slot: &'static tokio::sync::Semaphore,
@@ -95,7 +95,11 @@ async fn parse_php_signature_with_slot(
         // Parsing walks the entire AST. Keep its stack off async workers and retain
         // the process-wide CPU limit even if the awaiting job is cancelled.
         let _permit = permit;
-        windmill_parser_php::parse_php_signature(&code, main_override)
+        windmill_parse_helper::php_signature_blocking(
+            &windmill_parse_helper::ParseCtx::NONE,
+            &code,
+            main_override,
+        )
     })
     .await
     .map_err(|e| error::Error::internal_err(format!("PHP signature parsing task failed: {e}")))?
@@ -509,7 +513,7 @@ pub async fn handle_php_job(
     let main_override = job.script_entrypoint_override.as_deref();
 
     let write_wrapper_f = async {
-        let args = parse_php_signature(inner_content, main_override.map(ToString::to_string))
+        let args = php_main_signature(inner_content, main_override.map(ToString::to_string))
             .await?
             .args;
 
@@ -674,7 +678,7 @@ try {{
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_php_signature_with_slot, NSJAIL_CONFIG_LOCK_PHP_CONTENT};
+    use super::{php_main_signature_with_slot, NSJAIL_CONFIG_LOCK_PHP_CONTENT};
 
     #[test]
     fn install_jail_writes_only_to_its_staging_dir() {
@@ -709,7 +713,7 @@ mod tests {
 
         runtime.block_on(async {
             started_rx.await.unwrap();
-            let parse = tokio::spawn(parse_php_signature_with_slot(
+            let parse = tokio::spawn(php_main_signature_with_slot(
                 "<?php function main() {}",
                 None,
                 &SLOT,

@@ -30,7 +30,9 @@ async fn a_hub_path_named_without_code_is_refused(db: Pool<Postgres>) -> anyhow:
         format!("{hub_dir}/{HUB_ID}"),
         json!({
             "content": "echo ok", "lockfile": null, "language": "bash",
-            "schema": {}, "summary": null,
+            "schema": { "type": "object", "properties":
+                { "zone": { "type": "object", "format": "dynselect-zone" } } },
+            "summary": null,
         })
         .to_string(),
     )
@@ -93,7 +95,7 @@ async fn a_hub_path_named_without_code_is_refused(db: Pool<Postgres>) -> anyhow:
                     }
                     "dynamic_select" => client
                         .post(format!("{ws}/jobs/run/dynamic_select"))
-                        .json(&json!({ "entrypoint_function": "main", "runnable_ref":
+                        .json(&json!({ "entrypoint_function": "zone", "runnable_ref":
                         { "source": "deployed", "path": hub_path, "runnable_kind": "script" } })),
                     "batch_rerun" => client.post(format!("{ws}/jobs/run/batch_rerun_jobs")).json(
                         &json!({

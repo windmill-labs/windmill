@@ -165,7 +165,12 @@ export function argSigToJsonSchemaType(
     }
   } else if (typeof t !== "string" && `resource` in t) {
     newS.type = "object";
-    newS.format = `resource-${t.resource}`;
+    // The SDKs' `AiProvider` (snake-cased by the TypeScript parser, kept by Python's). Not a
+    // `resource-` format: everything keyed on that prefix reads the value as a path.
+    newS.format =
+      t.resource === "ai_provider" || t.resource === "AiProvider"
+        ? "ai-script-provider"
+        : `resource-${t.resource}`;
   } else if (typeof t !== "string" && `dynselect` in t) {
     newS.type = "object";
     newS.format = `dynselect-${t.dynselect}`;

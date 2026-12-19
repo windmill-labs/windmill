@@ -77,7 +77,6 @@
 	import { TreeOpenMemory } from './treeViewState.svelte'
 	import { effectivePath, OWNER_PAGE_SIZE, type ItemType } from './treeViewUtils'
 	import { tick, untrack } from 'svelte'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import BulkActionsBar from './BulkActionsBar.svelte'
 	import { bulkKey, HomeSelection, setHomeSelection } from './homeSelection.svelte'
 	import HomeQuickAccess from './HomeQuickAccess.svelte'
@@ -2225,10 +2224,6 @@
 		<div
 			bind:clientHeight={toolbarHeight}
 			class="sticky top-0 group-has-[[data-composer-open]]/home:top-[var(--home-pinned)] z-10 bg-surface-tertiary transition-colors duration-300 group-has-[[data-composer-open]]/home:bg-surface rounded-t-lg flex flex-wrap gap-2 items-center justify-between px-5 py-3 shrink-0"
-			use:triggerableByAI={{
-				id: 'home-items-list',
-				description: 'Lists of scripts, flows, and apps'
-			}}
 		>
 			<!-- The search takes the row; on a phone it takes a row of its own above the kind
 			     filter and New. -->

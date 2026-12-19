@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { ScriptService, type CiTestResult } from '$lib/gen'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
-	import { CircleCheck, CircleX, Loader2, FlaskConical } from 'lucide-svelte'
+	import { CircleCheck, CircleX, CircleSlash, Loader2, FlaskConical } from 'lucide-svelte'
 	import { resource } from 'runed'
 
 	interface Props {
@@ -46,7 +46,9 @@
 		<div class="flex flex-col gap-1">
 			{#each results as test (test.test_script_path)}
 				<div class="flex items-center gap-2 text-xs">
-					{#if test.status === 'success'}
+					{#if test.skipped_reason}
+						<CircleSlash size={14} class="text-tertiary shrink-0" />
+					{:else if test.status === 'success'}
 						<CircleCheck size={14} class="text-green-600" />
 					{:else if test.status === 'failure' || test.status === 'canceled'}
 						<CircleX size={14} class="text-red-600" />
@@ -70,6 +72,9 @@
 						</a>
 					{/if}
 				</div>
+				{#if test.skipped_reason}
+					<div class="text-2xs text-tertiary pl-5">Not run: {test.skipped_reason}.</div>
+				{/if}
 			{/each}
 		</div>
 	</div>

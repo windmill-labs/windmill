@@ -1,15 +1,16 @@
 /**
- * The GLOBAL toolset's versions of tools the other chat modes share: the same definition,
- * run on the server like every other GLOBAL tool.
+ * Tools defined in shared modules, run on the server like every other session tool.
  */
-import type { SessionTool } from '../sessionCapabilities'
-import { createSearchHubScriptsTool, searchHubScriptsSchema } from '../shared'
-import { createDbSchemaTool } from '../script/core'
+import { NONE, RUN_PREVIEW, type SessionTool } from '../sessionCapabilities'
+import { searchHubScriptsSchema, searchHubScriptsToolDef } from '../shared'
 import { readDocsPageTool, searchDocsTool } from '../docs/core'
 import { runOnServer } from './backendSessionTools'
 
 export const searchHubScriptsServerTool: SessionTool<{}> = {
-	...createSearchHubScriptsTool(false),
+	requires: NONE,
+	def: searchHubScriptsToolDef,
+	planModeSafe: true,
+	lookup: true,
 	fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 		const { query, integration } = searchHubScriptsSchema.parse(args)
 		const subject = query ? `"${query}"` : `the ${integration} integration`
@@ -79,7 +80,28 @@ export const readDocsPageServerTool: SessionTool<{}> = {
 
 export function dbSchemaServerTool(description: string): SessionTool<{}> {
 	return {
-		...createDbSchemaTool<{}>({ description, updateEditorCache: false }),
+		// The server introspects by running a query job through /jobs/run/preview, which
+		// jobs.rs refuses operators, so this reads like a lookup but gates like a run.
+		requires: RUN_PREVIEW,
+		def: {
+			type: 'function',
+			function: {
+				name: 'get_db_schema',
+				description,
+				parameters: {
+					type: 'object',
+					properties: {
+						resourcePath: { type: 'string', description: 'The path of the database resource' }
+					},
+					required: ['resourcePath']
+				}
+			}
+		},
+		// The one safe tool that starts a job: the job runs a fixed introspection query this
+		// codebase authors, never the user's code, and writes nothing. Planning a change to a
+		// database is not possible without its schema.
+		planModeSafe: true,
+		lookup: true,
 		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 			if (!args.resourcePath) {
 				throw new Error('Database path not provided')
