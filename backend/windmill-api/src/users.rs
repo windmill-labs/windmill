@@ -1350,6 +1350,7 @@ async fn update_username_in_workpsace<'c>(
 
 /// Reset password using a token
 async fn reset_password(
+    windmill_common::client_ip::ClientIp(client_ip): windmill_common::client_ip::ClientIp,
     Extension(db): Extension<DB>,
     Extension(argon2): Extension<Arc<Argon2<'_>>>,
     Json(req): Json<ResetPassword>,
@@ -1361,6 +1362,11 @@ async fn reset_password(
             "Password login is disabled on this instance".to_string(),
         ));
     }
+
+    windmill_common::auth_rate_limit::check(
+        windmill_common::auth_rate_limit::AuthLimit::TokenRedeem,
+        client_ip,
+    )?;
 
     let mut tx = db.begin().await?;
 

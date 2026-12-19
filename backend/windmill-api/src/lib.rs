@@ -1038,7 +1038,11 @@ pub async fn run_server(
                 .nest("/debug", windmill_api_debug::global_service())
                 .nest(
                     "/saml",
-                    saml_oss::global_service().layer(Extension(Arc::clone(&sp_extension))),
+                    saml_oss::global_service()
+                        .layer(Extension(Arc::clone(&sp_extension)))
+                        .layer(axum::middleware::from_fn(
+                            windmill_common::auth_rate_limit::sso_layer,
+                        )),
                 )
                 .nest(
                     "/scim",
@@ -1188,12 +1192,20 @@ pub async fn run_server(
                 })
                 .nest(
                     "/auth",
-                    users::make_unauthed_service().layer(Extension(argon2)),
+                    users::make_unauthed_service()
+                        .layer(Extension(argon2))
+                        .layer(axum::middleware::from_fn(
+                            windmill_common::auth_rate_limit::retry_after_layer,
+                        )),
                 )
                 .nest("/oauth", {
                     #[cfg(feature = "oauth2")]
                     {
-                        oauth2_oss::global_service().layer(Extension(Arc::clone(&sp_extension)))
+                        oauth2_oss::global_service()
+                            .layer(Extension(Arc::clone(&sp_extension)))
+                            .layer(axum::middleware::from_fn(
+                                windmill_common::auth_rate_limit::sso_layer,
+                            ))
                     }
 
                     #[cfg(not(feature = "oauth2"))]
