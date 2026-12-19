@@ -183,18 +183,8 @@ impl<'a> DraftOverlay<'a> {
         if drafts.is_empty() {
             return Ok(false);
         }
-        // A draft's own tools keep their links: two drafts linking each other would otherwise
-        // expand without end. The flow editor's `inlineAgentDrafts` swaps only the flow's links too.
         // A link among the tools a draft replaces is gone, so only swapped links count as used.
-        let mut swapped = Vec::new();
-        for_each_step(flow, &mut |module| {
-            let path = module["value"]["agent"]
-                .as_str()
-                .map(|a| normalize_agent_ref(a).to_string());
-            let inlined = crate::ai_session_tools::runs::inline_one_agent_draft(module, &drafts);
-            swapped.extend(path.filter(|_| inlined));
-            !inlined
-        });
+        let swapped = inline_agents(flow, &drafts);
         let changed = !swapped.is_empty();
         self.used.extend(
             swapped
@@ -255,6 +245,37 @@ impl<'a> DraftOverlay<'a> {
         });
         Ok(true)
     }
+}
+
+/// Run the agents a caller sends (path to the agent's arguments, as its resource holds them) in
+/// place of those the flow links: the CLI's local agent files. What a caller sends is its own,
+/// so no read check applies, and the inline steps it makes go through the preview's checks.
+pub(crate) fn overlay_agent_configs(
+    flow: &mut FlowValue,
+    configs: &HashMap<String, Value>,
+) -> Result<()> {
+    let mut value = serde_json::to_value(&*flow)?;
+    if !inline_agents(&mut value, configs).is_empty() {
+        *flow = serde_json::from_value(value)?;
+    }
+    Ok(())
+}
+
+/// Swap every link of the flow to an agent in `configs` for that configuration, and return the
+/// paths swapped. A swapped agent's own tools keep their links: two agents linking each other
+/// would otherwise expand without end. The flow editor's `inlineAgentDrafts` swaps only the
+/// flow's links too.
+fn inline_agents(flow: &mut Value, configs: &HashMap<String, Value>) -> Vec<String> {
+    let mut swapped = Vec::new();
+    for_each_step(flow, &mut |module| {
+        let path = module["value"]["agent"]
+            .as_str()
+            .map(|a| normalize_agent_ref(a).to_string());
+        let inlined = crate::ai_session_tools::runs::inline_one_agent_draft(module, configs);
+        swapped.extend(path.filter(|_| inlined));
+        !inlined
+    });
+    swapped
 }
 
 /// The script a step names when its draft may stand in. A pinned hash names one version on

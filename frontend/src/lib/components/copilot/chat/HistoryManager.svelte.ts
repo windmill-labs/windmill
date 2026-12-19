@@ -6,6 +6,7 @@ import {
 } from 'idb'
 import type { ChatJob, DisplayMessage } from './shared'
 import { expanded, messageDraft } from './chatDraft'
+import type { PinnedMessage } from './pinnedMessages'
 import { createLongHash } from '$lib/editorLangUtils'
 import { userScopedDb, type UserScopedDbMigrateDeps } from '$lib/userScopedDb'
 import { emailOfScopedKey, scopedKey, scopedKeyFor } from '$lib/userScopedStorage'
@@ -28,6 +29,8 @@ const DB_VERSION = 4
 const MAX_IMAGES_PER_CHAT = 30
 /** Marks a persisted image whose bytes live in the `images` store. */
 const IMAGE_REF_PREFIX = 'wm-image:'
+
+type ChatRecord = ChatSchema['chats']['value']
 
 interface ChatSchema extends IDBSchema {
 	chats: {
@@ -55,6 +58,9 @@ interface ChatSchema extends IDBSchema {
 			// Notes queued for the model's next turn (see AIChatManager.queueModelNote),
 			// so one queued before a reload still reaches it. Written by setModelNotes.
 			modelNotes?: string[]
+			// Messages the user pinned, each with its own copy of the text so it outlives
+			// compaction. Written by updatePinnedMessages.
+			pinnedMessages?: PinnedMessage[]
 		}
 		indexes: { 'by-session': string }
 	}
@@ -333,6 +339,7 @@ export default class HistoryManager {
 			modifiedItems?: string[]
 			backgroundJobs?: ChatJob[]
 			modelNotes?: string[]
+			pinnedMessages?: PinnedMessage[]
 		}
 	> = $state({})
 
@@ -463,7 +470,7 @@ export default class HistoryManager {
 		const updated = { ...snapshot, sessionId }
 		this.savedChats = { ...this.savedChats, [chatId]: updated }
 		await this.enqueueDbWrite(async (db) => {
-			await db.put('chats', updated)
+			await this.#putChat(db, updated)
 			markSessionDirty(sessionId, chatId, emailOfScopedKey(DB_NAME, db.name))
 		})
 	}
@@ -474,11 +481,81 @@ export default class HistoryManager {
 		const updated = { ...$state.snapshot(existing), modelNotes: notes }
 		this.savedChats = { ...this.savedChats, [chatId]: updated }
 		await this.enqueueDbWrite(async (db) => {
-			await db.put('chats', updated)
+			await this.#putChat(db, updated)
 			if (updated.sessionId) {
 				markSessionDirty(updated.sessionId, chatId, emailOfScopedKey(DB_NAME, db.name))
 			}
 		})
+	}
+
+	// Pins made before the chat's first save, which has no record to write them on yet.
+	#unsavedPins = new Map<string, PinnedMessage[]>()
+
+	/**
+	 * Applies `change` to the chat's pins as stored and returns the result. Another tab of the
+	 * same session may have saved a newer transcript or other pins since this one read the
+	 * record, so only the pins of the stored record change, and `change` must be an add or a
+	 * removal rather than a whole list.
+	 */
+	async updatePinnedMessages(
+		chatId: string,
+		change: (pins: PinnedMessage[]) => PinnedMessage[]
+	): Promise<PinnedMessage[]> {
+		const existing = this.savedChats[chatId]
+		if (!existing) {
+			const pins = change(this.#unsavedPins.get(chatId) ?? [])
+			this.#unsavedPins.set(chatId, pins)
+			return pins
+		}
+		let pins = change($state.snapshot(existing.pinnedMessages) ?? [])
+		// The backup pushes a chat, and a restore overwrites one, only when lastModified moves.
+		const lastModified = Date.now()
+		await this.enqueueDbWrite(async (db) => {
+			// One transaction: another tab's write can't land between the read and the write.
+			const tx = db.transaction('chats', 'readwrite')
+			const record = (await tx.store.get(chatId)) ?? $state.snapshot(existing)
+			pins = change(record.pinnedMessages ?? [])
+			await tx.store.put({ ...record, pinnedMessages: pins, lastModified })
+			await tx.done
+			if (record.sessionId) {
+				markSessionDirty(record.sessionId, chatId, emailOfScopedKey(DB_NAME, db.name))
+			}
+		})
+		this.#setCachedPins(chatId, pins, lastModified)
+		return pins
+	}
+
+	/**
+	 * Writes a chat record with the pins stored under it rather than this tab's copy: only
+	 * updatePinnedMessages changes pins, possibly from another tab of the session. The read and
+	 * the write share one transaction, so no other tab's write lands between them.
+	 */
+	async #putChat(db: IDBPDatabase<ChatSchema>, record: ChatRecord, keepStoredPins = true) {
+		const tx = db.transaction('chats', 'readwrite')
+		const stored = keepStoredPins ? await tx.store.get(record.id) : undefined
+		const pins = stored ? stored.pinnedMessages : record.pinnedMessages
+		await tx.store.put({ ...record, pinnedMessages: pins })
+		await tx.done
+		if (JSON.stringify(pins) !== JSON.stringify(record.pinnedMessages)) {
+			this.#setCachedPins(record.id, pins)
+		}
+	}
+
+	#setCachedPins(chatId: string, pins: PinnedMessage[] | undefined, lastModified?: number) {
+		const cached = this.savedChats[chatId]
+		if (!cached) return
+		this.savedChats = {
+			...this.savedChats,
+			[chatId]: {
+				...$state.snapshot(cached),
+				pinnedMessages: pins,
+				lastModified: lastModified ?? cached.lastModified
+			}
+		}
+	}
+
+	getPinnedMessages(id: string): PinnedMessage[] {
+		return this.#unsavedPins.get(id) ?? this.savedChats[id]?.pinnedMessages ?? []
 	}
 
 	getPastChats() {
@@ -728,8 +805,17 @@ export default class HistoryManager {
 				// Only setModelNotes changes this field, so every save keeps what it last wrote.
 				...(this.savedChats[this.currentChatId]?.modelNotes !== undefined
 					? { modelNotes: $state.snapshot(this.savedChats[this.currentChatId].modelNotes) }
-					: {})
+					: {}),
+				// Only updatePinnedMessages changes this field; the write below keeps the stored pins.
+				...(this.#unsavedPins.has(this.currentChatId)
+					? { pinnedMessages: this.#unsavedPins.get(this.currentChatId) }
+					: this.savedChats[this.currentChatId]?.pinnedMessages !== undefined
+						? {
+								pinnedMessages: $state.snapshot(this.savedChats[this.currentChatId].pinnedMessages)
+							}
+						: {})
 			}
+			const pinsUnsaved = this.#unsavedPins.delete(this.currentChatId)
 			// The mirror mirrors what the DB holds (refs — the snapshot is
 			// dehydrated below before either sees it): a reopened chat hydrates
 			// through the store, reseeding stable blob ids. When IndexedDB is
@@ -753,7 +839,7 @@ export default class HistoryManager {
 				// until the next successful save's delete pass reclaims them.
 				const keep = this.keptImageIds(refs)
 				await this.writeKeptImageBlobs(db, updatedChat.id, blobs, keep)
-				await db.put('chats', updatedChat)
+				await this.#putChat(db, updatedChat, !pinsUnsaved)
 				if (updatedChat.sessionId) {
 					markSessionDirty(
 						updatedChat.sessionId,

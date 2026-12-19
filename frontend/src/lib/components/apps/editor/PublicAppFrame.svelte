@@ -23,6 +23,8 @@
 	 * purposes, as foreign to the main app as a different domain. The opaque viewer's
 	 * API calls are cross-origin and rely on `Access-Control-Allow-Origin: *` + the
 	 * bearer token (no cookie); the raw wrapper document always carries `CSP: sandbox`.
+	 * Behind a proxy that wants a cookie of its own, they go through this page instead
+	 * (embedRelay.ts).
 	 */
 	import { BROWSER } from 'esm-env'
 	import { OpenAPI } from '$lib/gen/core/OpenAPI'
@@ -708,6 +710,15 @@
 		return readRawAppStorage(lsKey())
 	}
 
+	// Loaded on demand: only a viewer behind a proxy that refuses its own requests asks.
+	let stopRelay: (() => void) | undefined
+	async function serveRelay(port: MessagePort | undefined) {
+		if (!port) return
+		const { serveEmbedRelay } = await import('./embedRelay')
+		stopRelay?.()
+		stopRelay = serveEmbedRelay(port, { token: () => embedToken, workspace: () => workspaceId })
+	}
+
 	function handleEmbedderMessage(e: MessageEvent) {
 		// The viewer is opaque-origin (e.origin === 'null'), so we authenticate
 		// the message by source identity only. Storage messages come from the opaque
@@ -717,6 +728,8 @@
 			postTokenToIframe()
 		} else if (e.data?.type === 'wm_embed_unauthorized') {
 			initEmbedder()
+		} else if (e.data?.type === 'wm_embed_relay') {
+			serveRelay(e.ports[0])
 		} else if (e.data?.type === 'wm_ls_req') {
 			iframeEl?.contentWindow?.postMessage({ type: 'wm_ls_hydrate', data: readSharedLs() }, '*')
 		} else if (e.data?.type === 'wm_ls_op') {
@@ -829,6 +842,7 @@
 		if (!BROWSER) return
 		window.removeEventListener('message', handleViewerMessage)
 		window.removeEventListener('message', handleEmbedderMessage)
+		stopRelay?.()
 		if (isViewer) {
 			uninstallHashRelay()
 			document.body.removeEventListener('click', relayLinkClick)

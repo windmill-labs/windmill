@@ -597,6 +597,15 @@ export const settings: Record<string, Setting[]> = {
 			storage: 'setting'
 		},
 		{
+			label: 'Bun scripts in production mode',
+			description:
+				'Bundle and run bun scripts with <code>NODE_ENV=production</code> instead of development. A script can choose for itself with a <code>//prod</code> or <code>//dev</code> line at its top.',
+			key: 'bun_production_mode',
+			fieldType: 'boolean',
+			storage: 'setting',
+			cloudonly: true
+		},
+		{
 			label: 'Keep job directories for debug',
 			key: 'keep_job_dir',
 			fieldType: 'boolean',

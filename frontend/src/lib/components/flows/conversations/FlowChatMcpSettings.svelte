@@ -140,7 +140,7 @@
 				if (holds === false) {
 					setValue(name, undefined)
 					sendUserToast(
-						`The MCP server ${path} changed its address or credentials since you picked it. Pick it again to use it.`,
+						`The MCP connection ${path} changed its address or credentials since you picked it. Pick it again to use it.`,
 						true
 					)
 					return
@@ -271,7 +271,7 @@
 	placement="top-start"
 	fixedHeight={false}
 	customWidth={300}
-	triggerLabel="MCP servers"
+	triggerLabel="MCP connections"
 	class="min-w-0 max-w-full"
 >
 	{#snippet buttonReplacement()}
@@ -293,16 +293,16 @@
 </DropdownV2>
 
 <Modal
-	title="MCP servers"
+	title="MCP connections"
 	trail={connectingFor
 		? [
-				{ label: 'MCP servers', onclick: () => (connectingFor = undefined) },
-				{ label: `${labels[connectingFor]} server` }
+				{ label: 'MCP connections', onclick: () => (connectingFor = undefined) },
+				{ label: `${labels[connectingFor]} connection` }
 			]
 		: undefined}
 	description={connectingFor
 		? undefined
-		: `This ${subject} reaches these services as you, through the servers below. Change any of them if needed, now or later from the MCP button below the message box.`}
+		: `This ${subject} reaches these services as you, through the MCP connections below. Change any of them if needed, now or later from the MCP button below the message box.`}
 	bind:open
 	enterConfirms={false}
 >

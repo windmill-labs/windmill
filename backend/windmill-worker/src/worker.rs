@@ -722,6 +722,7 @@ lazy_static::lazy_static! {
     pub static ref UV_EXCLUDE_NEWER: Arc<RwLock<Option<i64>>> = Arc::new(RwLock::new(None));
     pub static ref BUN_INSTALL_MIN_RELEASE_AGE: Arc<RwLock<Option<i64>>> = Arc::new(RwLock::new(None));
     pub static ref BUN_AOT: Arc<RwLock<Option<bool>>> = Arc::new(RwLock::new(None));
+    pub static ref BUN_PRODUCTION_MODE: Arc<RwLock<Option<bool>>> = Arc::new(RwLock::new(None));
     pub static ref INSTANCE_PYTHON_VERSION: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
     pub static ref JOB_DEFAULT_TIMEOUT: Arc<RwLock<Option<i32>>> = Arc::new(RwLock::new(None));
 

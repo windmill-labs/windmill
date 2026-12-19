@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS(SELECT 1 FROM magic_link WHERE email = $1 AND expiration > NOW() + INTERVAL '1 hour' - make_interval(secs => $2))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "00dd0f202d0d1b9c60567500fcbd107b109edb3de87904a514bc6394c273ca99"
+}

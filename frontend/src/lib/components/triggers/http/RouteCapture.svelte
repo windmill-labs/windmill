@@ -41,8 +41,12 @@
 		}/${captureInfo?.path.replaceAll('/', '.')}/${route_path ?? ''}`
 	)
 	let cleanedRunnableArgs = $derived(
-		isObject(runnableArgs) && 'wm_trigger' in runnableArgs
-			? Object.fromEntries(Object.entries(runnableArgs).filter(([key]) => key !== 'wm_trigger'))
+		isObject(runnableArgs)
+			? Object.fromEntries(
+					Object.entries(runnableArgs).filter(
+						([key]) => key !== 'wm_trigger' && key !== 'wm_event_meta'
+					)
+				)
 			: runnableArgs
 	)
 </script>

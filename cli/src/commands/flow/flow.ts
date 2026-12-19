@@ -46,6 +46,11 @@ import { exts } from "../script/script.ts";
 import type { SyncCodebase } from "../../utils/codebase.ts";
 import { listSyncCodebases, sameCodebaseDigest } from "../../utils/codebase.ts";
 import {
+  collectLinkedAgentPaths,
+  findDivergedLocalAgents,
+  readLocalAgents,
+} from "../../utils/local_agents.ts";
+import {
   createPreviewLocalScriptReader,
   resolvePreviewLocalScriptState,
 } from "../../utils/local_path_scripts.ts";
@@ -748,8 +753,38 @@ async function preview(
     await replaceInlineScripts([localFlow.value.preprocessor_module], fileReader, log, flowPath, SEP);
   }
 
+  // A local ai_agent resource file is an agent's draft, as a local script file is a script's: the
+  // server inlines each in place of the steps linking that agent. `--step` runs no agent step.
+  let agentOverrides: Record<string, Record<string, unknown>> | undefined = undefined;
+  const agentTools: { modules: any[] } = { modules: [] };
+  if (useLocalPathScripts && !opts.step) {
+    const agents = await readLocalAgents(collectLinkedAgentPaths(localFlow.value));
+    if (Object.keys(agents).length > 0) {
+      agentOverrides = agents;
+      // Their tools take local PathScripts as the flow's own steps do, in the pass below.
+      agentTools.modules = Object.entries(agents)
+        .filter(([, a]) => Array.isArray(a.tools))
+        .map(([path, a]) => ({ id: path, value: { type: "aiagent", tools: a.tools } }));
+      const diverged = opts.silent
+        ? []
+        : await findDivergedLocalAgents(workspace.workspaceId, agents);
+      if (diverged.length > 0) {
+        log.warn(
+          `Using local AI agent files for flow preview. These agents differ from the deployed version:\n${diverged
+            .map((path) => `- ${path}`)
+            .join("\n")}\nUse --remote to preview deployed agents instead.`
+        );
+      }
+    }
+  }
+
   if (useLocalPathScripts) {
-    const scriptPaths = collectPathScriptPaths(localFlow.value);
+    const scriptPaths = [
+      ...new Set([
+        ...collectPathScriptPaths(localFlow.value),
+        ...collectPathScriptPaths(agentTools as any),
+      ]),
+    ];
     if (scriptPaths.length > 0) {
       const divergence = await findDivergedLocalPathScripts(
         workspace.workspaceId,
@@ -771,6 +806,7 @@ async function preview(
       codebases,
     });
     await replaceAllPathScriptsWithLocal(localFlow.value, localScriptReader, log);
+    await replaceAllPathScriptsWithLocal(agentTools as any, localScriptReader, log);
   }
 
   // Resolve relative imports in inline scripts from local (not-yet-deployed)
@@ -818,6 +854,7 @@ async function preview(
       tag: opts.tag,
       temp_script_refs: tempScriptRefs,
       on_behalf_of: opts.onBehalfOf,
+      agent_overrides: agentOverrides,
     },
   });
 
@@ -1285,7 +1322,7 @@ const command = new Command()
   .action(run as any)
   .command(
     "preview",
-    "preview a local flow without deploying it. <flow_path> is the flow's Windmill path (f/x/my_flow), its .flow/__flow folder or its flow.yaml. Runs the flow definition from local files and uses local PathScripts by default. Pass --step <id> to run only one module in isolation (resolves nested steps inside branchone/branchall/forloopflow/whileloopflow plus the special preprocessor/failure modules; supported step types: rawscript, script, flow)."
+    "preview a local flow without deploying it. <flow_path> is the flow's Windmill path (f/x/my_flow), its .flow/__flow folder or its flow.yaml. Runs the flow definition from local files and uses local PathScripts and local AI agent resource files (resource_type ai_agent) by default. Pass --step <id> to run only one module in isolation (resolves nested steps inside branchone/branchall/forloopflow/whileloopflow plus the special preprocessor/failure modules; supported step types: rawscript, script, flow)."
   )
   .arguments("<flow_path:string>")
   .option(
@@ -1298,7 +1335,7 @@ const command = new Command()
   )
   .option(
     "--remote",
-    "Use deployed workspace scripts for PathScript steps instead of local files."
+    "Use deployed workspace scripts and AI agents instead of local files for PathScript steps and linked agent steps."
   )
   .option(
     "--step <step_id:string>",

@@ -8,7 +8,7 @@ export const HOME_ACTION_FOLDS = 2
 /** Bar width from which the fork badges say what they count. Below it they keep the icon and the
  *  number, which is the part a reader scans for; the tooltip names them either way. */
 const BAR_FITS_COUNT_LABELS = 1280
-/** Bar width from which CLI / MCP and the hub stand in the bar rather than in the ⋮ menu. Home's
+/** Bar width from which MCP / CLI and the hub stand in the bar rather than in the ⋮ menu. Home's
  *  trail is ~250px and the rest of its actions ~400, so this leaves room for both labelled
  *  buttons without the trail starting to truncate. */
 const BAR_FITS_SIDE_TRIPS = 1024

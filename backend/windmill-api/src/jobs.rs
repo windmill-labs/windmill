@@ -895,7 +895,7 @@ async fn cancel_job_api(
             email: "anonymous".to_string(),
             token_prefix: opt_tokened
                 .token
-                .map(|s| s[0..TOKEN_PREFIX_LEN].to_string()),
+                .and_then(|s| s.get(..TOKEN_PREFIX_LEN).map(str::to_owned)),
         },
     };
     let (mut tx, job_option) = tokio::time::timeout(
@@ -1082,7 +1082,9 @@ async fn force_cancel(
             username: "anonymous".to_string(),
             username_override: None,
             email: "anonymous".to_string(),
-            token_prefix: tokened.token.map(|t| t[0..TOKEN_PREFIX_LEN].to_string()),
+            token_prefix: tokened
+                .token
+                .and_then(|t| t.get(..TOKEN_PREFIX_LEN).map(str::to_owned)),
         },
     };
 
@@ -7016,7 +7018,7 @@ async fn resume_suspended_job_internal(
             username_override: None,
             token_prefix: opt_tokened
                 .token
-                .map(|s| s[0..TOKEN_PREFIX_LEN].to_string()),
+                .and_then(|s| s.get(..TOKEN_PREFIX_LEN).map(str::to_owned)),
         },
     };
     audit_suspend_resume(
@@ -8054,6 +8056,10 @@ pub(crate) struct PreviewFlow {
     /// deployed versions (`draft_overlay`).
     #[serde(default)]
     pub(crate) use_drafts: bool,
+    /// Agents to run in place of the linked ones, by path: each value is the agent's arguments as
+    /// its `ai_agent` resource holds them. The CLI sends its local agent files here.
+    #[serde(default)]
+    pub(crate) agent_overrides: Option<HashMap<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -9554,7 +9560,7 @@ async fn log_job_view(
                 username: "anonymous".to_string(),
                 username_override: None,
                 email: "anonymous".to_string(),
-                token_prefix: opt_token.map(|t| t[0..TOKEN_PREFIX_LEN].to_string()),
+                token_prefix: opt_token.and_then(|t| t.get(..TOKEN_PREFIX_LEN).map(str::to_owned)),
             },
         };
         if JOB_VIEW_CACHE
@@ -11943,8 +11949,12 @@ pub(crate) async fn push_preview_flow_job(
     // jobs:run scope so a narrowly-scoped token cannot escape its scope. See run_preview_script.
     check_scopes(&authed, || format!("jobs:run"))?;
     require_path_read_access_for_preview(&authed, &raw_flow.path)?;
-    // Before the checks below, which must see the inline steps drafts become. A builder who
-    // composes without code has no script drafts to run, and its check refuses inline code.
+    // Before the checks below, which must see the inline steps sent agents and drafts become, and
+    // a sent agent before drafts, whose link it replaces. A builder who composes without code has
+    // no script drafts to run, and its check refuses inline code.
+    if let Some(overrides) = raw_flow.agent_overrides.as_ref().filter(|o| !o.is_empty()) {
+        crate::draft_overlay::overlay_agent_configs(&mut raw_flow.value, overrides)?;
+    }
     if raw_flow.use_drafts && flows_level != AuthorLevel::Compose {
         crate::draft_overlay::DraftOverlay::new(&authed, &db, &user_db, &w_id)
             .overlay_flow(&mut raw_flow.value)
