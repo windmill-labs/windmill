@@ -87,7 +87,10 @@ use windmill_common::{
         check_proper_path, http_get_from_hub, not_found_if_none, paginate, paginate_optional,
         query_elems_from_hub, require_admin, strip_json_nul, Pagination, RunnableKind, StripPath,
     },
-    variables::{build_crypt, build_crypt_with_key_suffix, encrypt, omit_untrusted_interpolation},
+    variables::{
+        build_crypt, build_crypt_with_key_suffix, encrypt, omit_untrusted_interpolation,
+        try_build_crypt,
+    },
     worker::{to_raw_value, CLOUD_HOSTED},
     workspaces::{
         check_deploy_rules, check_operator_can_build, check_role_can_run, check_user_against_rule,
@@ -3237,9 +3240,13 @@ async fn get_id_from_secret(
     secret: String,
     prefix: Option<&str>,
 ) -> Result<i64> {
-    let mc = build_crypt(db, w_id).await?;
-    id_from_secret(&mc, &secret, prefix)
-        .ok_or_else(|| Error::BadRequest("Invalid secret".to_string()))
+    let invalid = || Error::BadRequest("Invalid secret".to_string());
+    // A workspace with no key does not exist. Answer it as any other invalid secret, so these
+    // unauthenticated routes do not tell which workspaces exist.
+    let Some(mc) = try_build_crypt(db, w_id).await? else {
+        return Err(invalid());
+    };
+    id_from_secret(&mc, &secret, prefix).ok_or_else(invalid)
 }
 
 /// The secret comes from the URL of unauthenticated routes, so every way it can be invalid
