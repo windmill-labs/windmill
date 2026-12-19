@@ -192,21 +192,7 @@
 
 		setupTemplatedOauthUrls()
 
-		// Remove empty or invalid entries for critical error channels
-		$values.critical_error_channels = $values.critical_error_channels.filter((entry: any) => {
-			if (!entry || typeof entry !== 'object') return false
-			if ('teams_channel' in entry) {
-				return isValidTeamsChannel(entry.teams_channel)
-			}
-			if ('slack_channel' in entry) {
-				return typeof entry.slack_channel === 'string' && entry.slack_channel.trim() !== ''
-			}
-			if ('email' in entry) {
-				return typeof entry.email === 'string' && entry.email.trim() !== ''
-			}
-			// Unknown shape
-			return false
-		})
+		dropIncompleteAlertChannels()
 
 		let shouldReloadPage = false
 		let willRestart = false
@@ -389,6 +375,30 @@
 			sendUserToast('Telemetry data downloaded')
 		} finally {
 			downloadingStats = false
+		}
+	}
+
+	function isCompleteAlertChannel(entry: any): boolean {
+		if (!entry || typeof entry !== 'object') return false
+		if ('teams_channel' in entry) return isValidTeamsChannel(entry.teams_channel)
+		if ('slack_channel' in entry)
+			return typeof entry.slack_channel === 'string' && entry.slack_channel.trim() !== ''
+		if ('email' in entry) return typeof entry.email === 'string' && entry.email.trim() !== ''
+		return false
+	}
+
+	/** The channel editors add a blank row per "Add"; one left blank is not saved. */
+	function dropIncompleteAlertChannels() {
+		if (Array.isArray($values?.critical_error_channels)) {
+			$values.critical_error_channels =
+				$values.critical_error_channels.filter(isCompleteAlertChannel)
+		}
+		const recipients = $values?.security_monitor?.recipients
+		if (Array.isArray(recipients)) {
+			$values.security_monitor = {
+				...$values.security_monitor,
+				recipients: recipients.filter(isCompleteAlertChannel)
+			}
 		}
 	}
 
@@ -602,15 +612,8 @@
 			setupTemplatedOauthUrls()
 		}
 
-		if (category === 'Alerts' && $values?.critical_error_channels) {
-			$values.critical_error_channels = $values.critical_error_channels.filter((entry: any) => {
-				if (!entry || typeof entry !== 'object') return false
-				if ('teams_channel' in entry) return isValidTeamsChannel(entry.teams_channel)
-				if ('slack_channel' in entry)
-					return typeof entry.slack_channel === 'string' && entry.slack_channel.trim() !== ''
-				if ('email' in entry) return typeof entry.email === 'string' && entry.email.trim() !== ''
-				return false
-			})
+		if (category === 'Alerts' || category === 'Security monitor') {
+			dropIncompleteAlertChannels()
 		}
 
 		if (
@@ -1007,6 +1010,14 @@
 				description="Critical alerts automatically notify administrators about system events like job crashes, license issues, worker failures, and queue delays through email, Slack, or Teams."
 				link="https://www.windmill.dev/docs/core_concepts/critical_alerts"
 			/>
+		{:else if category == 'Security monitor'}
+			<SettingsPageHeader
+				title="Security monitor"
+				description="Watches the audit log, privileges and tokens for suspicious activity, and alerts the superadmins and the security contacts you list here. Alerts also appear among the critical alerts."
+			/>
+			{#if !$enterpriseLicense}
+				<Alert type="info" title="The security monitor is an EE feature" class="mb-2" />
+			{/if}
 		{:else if category == 'OTEL/Prom'}
 			<SettingsPageHeader
 				title="OTEL/Prometheus"

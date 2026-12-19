@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id AS \"id!\", workspace_id AS \"workspace_id!\", email, operation AS \"operation!\",\n                  COALESCE(parameters->>'impersonated', parameters->>'service_account')\n                      AS impersonated\n           FROM audit_partitioned\n           WHERE operation IN ('users.impersonate', 'users.impersonate_service_account')\n             AND timestamp > $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "workspace_id!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "email",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 3,
+        "name": "operation!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 4,
+        "name": "impersonated",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      null
+    ]
+  },
+  "hash": "bcc067bc090822f10fef1c2ffe8610394dafc7cd5d21b91ca2e76e5346d4277a"
+}

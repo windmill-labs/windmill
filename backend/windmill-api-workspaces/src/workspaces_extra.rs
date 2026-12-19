@@ -2536,6 +2536,8 @@ pub(crate) const KEPT_ON_DELETE: &[(&str, &str, &str)] = &[
         "workspace_id",
         "audit log being moved to audit_partitioned",
     ),
+    // Security monitor evidence: deleting a workspace must not erase what was found in it.
+    ("security_finding", "workspace_id", "security monitor findings"),
     // Ledgers of the cleanup that runs after the delete commits, retried by the next fork
     // created under the id.
     (

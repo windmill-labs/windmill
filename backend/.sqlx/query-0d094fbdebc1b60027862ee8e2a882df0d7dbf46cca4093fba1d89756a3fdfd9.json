@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE security_monitor_state\n             SET last_settings = $1, last_scan_at = NULL, privileged = NULL, watched_settings = NULL\n             WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0d094fbdebc1b60027862ee8e2a882df0d7dbf46cca4093fba1d89756a3fdfd9"
+}

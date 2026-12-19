@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT kind AS \"kind!\", subject AS \"subject!\", failures AS \"failures!\"\n           FROM (\n               SELECT 'email' AS kind, email AS subject, count(*) AS failures\n               FROM audit_partitioned\n               WHERE operation IN ('users.login_failure', 'oauth.login_failure')\n                 AND timestamp > now() - make_interval(mins => $1) AND email IS NOT NULL\n               GROUP BY email\n               UNION ALL\n               SELECT 'ip', COALESCE(client_ip, peer_ip), count(*)\n               FROM audit_partitioned\n               WHERE operation IN ('users.login_failure', 'oauth.login_failure')\n                 AND timestamp > now() - make_interval(mins => $1)\n                 AND COALESCE(client_ip, peer_ip) IS NOT NULL\n               GROUP BY COALESCE(client_ip, peer_ip)\n           ) f\n           WHERE failures >= $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "subject!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "failures!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "964ae27506c28d12bcd2b5929af8e6ca9b766cb9f9442b9260254fe37f7788fb"
+}

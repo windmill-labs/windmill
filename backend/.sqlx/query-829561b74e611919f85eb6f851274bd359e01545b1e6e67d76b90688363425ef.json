@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT email AS \"email!\", count(*) AS \"reads!\",\n                  count(DISTINCT workspace_id) AS \"workspaces!\"\n           FROM audit_partitioned\n           WHERE operation = 'variables.decrypt_secret'\n             AND timestamp > now() - make_interval(mins => $1) AND email IS NOT NULL\n           GROUP BY email\n           HAVING count(*) >= $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "email!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "reads!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "workspaces!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "829561b74e611919f85eb6f851274bd359e01545b1e6e67d76b90688363425ef"
+}

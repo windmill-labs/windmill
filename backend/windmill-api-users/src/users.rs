@@ -3108,6 +3108,8 @@ async fn verify_password_login<'c>(
                 None,
             )
             .await?;
+            // Committed so password guessing is visible in the audit log, which the security
+            // monitor's brute-force rule reads.
             tx.commit().await?;
             windmill_common::login_rate_limit::record_login_failure(email);
             Err(Error::BadRequest("Invalid login".to_string()))

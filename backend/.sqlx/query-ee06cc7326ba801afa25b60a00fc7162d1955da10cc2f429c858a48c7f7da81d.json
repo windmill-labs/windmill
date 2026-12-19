@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT last_scan_at, last_settings, privileged, watched_settings FROM security_monitor_state\n         WHERE id = 1 FOR UPDATE SKIP LOCKED",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "last_scan_at",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 1,
+        "name": "last_settings",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 2,
+        "name": "privileged",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 3,
+        "name": "watched_settings",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "ee06cc7326ba801afa25b60a00fc7162d1955da10cc2f429c858a48c7f7da81d"
+}

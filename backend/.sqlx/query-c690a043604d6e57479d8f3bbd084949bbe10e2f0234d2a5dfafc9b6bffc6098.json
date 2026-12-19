@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE security_finding\n                 SET last_seen = now(), occurrences = occurrences + 1, summary = $2,\n                     evidence = $3,\n                     notified_at = CASE WHEN $4 THEN now() ELSE notified_at END,\n                     notified_occurrences = CASE WHEN $4 THEN occurrences + 1\n                                                 ELSE notified_occurrences END\n                 WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Jsonb",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c690a043604d6e57479d8f3bbd084949bbe10e2f0234d2a5dfafc9b6bffc6098"
+}

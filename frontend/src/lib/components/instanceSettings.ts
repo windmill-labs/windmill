@@ -87,6 +87,7 @@ export interface Setting {
 		| 'agent_workload_identity_issuers'
 		| 'mcp_external_idp'
 		| 'instance_ip_allowlist'
+		| 'security_monitor'
 		| 'workspace_roles'
 		/** Drawn by the Client IP page itself, beside what the server reports it trusts. */
 		| 'client_ip'
@@ -1309,6 +1310,16 @@ export const settings: Record<string, Setting[]> = {
 			ee_only: ''
 		}
 	],
+	'Security monitor': [
+		{
+			label: 'Security monitor',
+			key: 'security_monitor',
+			fieldType: 'security_monitor',
+			storage: 'setting',
+			ee_only: '',
+			hideInQuickSetup: true
+		}
+	],
 	Webhooks: [
 		{
 			label: 'Instance Events Webhook',
@@ -1577,6 +1588,14 @@ export const instanceSettingsNavigationGroups = [
 				isEE: true
 			},
 			{
+				id: 'security_monitor',
+				label: 'Security monitor',
+				aiId: 'instance-settings-security-monitor',
+				aiDescription:
+					'Rules over the audit log and instance state that alert superadmins and security contacts on suspicious activity',
+				isEE: true
+			},
+			{
 				id: 'webhooks',
 				label: 'Webhooks'
 			},
@@ -1651,6 +1670,7 @@ export const tabToCategoryMap: Record<string, string> = {
 	smtp: 'SMTP',
 	registries: 'Registries',
 	alerts: 'Alerts',
+	security_monitor: 'Security monitor',
 	webhooks: 'Webhooks',
 	otel_prom: 'OTEL/Prom',
 	indexer: 'Indexer',

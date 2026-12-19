@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.id AS \"id!\", a.email AS \"email!\", COALESCE(a.client_ip, a.peer_ip) AS \"ip!\"\n           FROM audit_partitioned a\n           WHERE a.timestamp > $1 AND a.operation IN ('users.login', 'oauth.login')\n             AND a.email IS NOT NULL AND COALESCE(a.client_ip, a.peer_ip) IS NOT NULL\n             AND (EXISTS (SELECT 1 FROM password p WHERE p.email = a.email AND p.super_admin)\n                  OR EXISTS (SELECT 1 FROM usr u\n                             WHERE u.email = a.email AND u.is_admin AND NOT u.disabled))\n             AND EXISTS (SELECT 1 FROM audit_partitioned b\n                         WHERE b.operation IN ('users.login', 'oauth.login') AND b.email = a.email\n                           AND b.timestamp >= a.timestamp - interval '30 days'\n                           AND b.timestamp < a.timestamp)\n             AND NOT EXISTS (SELECT 1 FROM audit_partitioned b\n                             WHERE b.operation IN ('users.login', 'oauth.login')\n                               AND b.email = a.email\n                               AND b.timestamp >= a.timestamp - interval '30 days'\n                               AND b.timestamp < a.timestamp\n                               AND COALESCE(b.client_ip, b.peer_ip) = COALESCE(a.client_ip, a.peer_ip))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "email!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "ip!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "542a129a59125a7d005db0ed38ee850da4f28e2ac32ef5a8875acf554ff89514"
+}

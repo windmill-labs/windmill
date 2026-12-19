@@ -10,25 +10,33 @@
 		values: Writable<Record<string, any>>
 		openSmtpSettings?: () => void
 		oauths?: Record<string, any>
+		/** Where the edited list lives; `critical_error_channels` when omitted. */
+		getChannels?: () => any[] | undefined
+		setChannels?: (channels: any[]) => void
 	}
 
-	let { values, openSmtpSettings, oauths }: Props = $props()
+	let {
+		values,
+		openSmtpSettings,
+		oauths,
+		getChannels = () => $values?.critical_error_channels,
+		setChannels = (channels) => ($values.critical_error_channels = channels)
+	}: Props = $props()
 
-	// Derived state for each channel type
-	const slackChannels = $derived.by(() => {
-		const channels = $values?.critical_error_channels || []
-		return channels.filter((channel: any) => channel && 'slack_channel' in channel)
+	const allChannels = $derived.by(() => {
+		const channels = getChannels()
+		return Array.isArray(channels) ? channels : []
 	})
 
-	const teamsChannels = $derived.by(() => {
-		const channels = $values?.critical_error_channels || []
-		return channels.filter((channel: any) => channel && 'teams_channel' in channel)
-	})
-
-	const emailChannels = $derived.by(() => {
-		const channels = $values?.critical_error_channels || []
-		return channels.filter((channel: any) => channel && 'email' in channel)
-	})
+	const slackChannels = $derived(
+		allChannels.filter((channel: any) => channel && 'slack_channel' in channel)
+	)
+	const teamsChannels = $derived(
+		allChannels.filter((channel: any) => channel && 'teams_channel' in channel)
+	)
+	const emailChannels = $derived(
+		allChannels.filter((channel: any) => channel && 'email' in channel)
+	)
 
 	const slackTeamName = $derived($values['slack']?.['team_name'])
 
@@ -51,53 +59,30 @@
 	const emailOrder = $derived(emailChannels.length > 0 ? 3 : 6)
 
 	function addSlackChannel() {
-		if (
-			$values.critical_error_channels == undefined ||
-			!Array.isArray($values.critical_error_channels)
-		) {
-			$values.critical_error_channels = []
-		}
-		$values.critical_error_channels = $values.critical_error_channels.concat({ slack_channel: '' })
+		setChannels(allChannels.concat({ slack_channel: '' }))
 	}
 
 	function addTeamsChannel() {
-		if (
-			$values.critical_error_channels == undefined ||
-			!Array.isArray($values.critical_error_channels)
-		) {
-			$values.critical_error_channels = []
-		}
-		$values.critical_error_channels = $values.critical_error_channels.concat({
-			teams_channel: undefined
-		})
+		setChannels(allChannels.concat({ teams_channel: undefined }))
 	}
 
 	function addEmailChannel() {
-		if (
-			$values.critical_error_channels == undefined ||
-			!Array.isArray($values.critical_error_channels)
-		) {
-			$values.critical_error_channels = []
-		}
-		$values.critical_error_channels = $values.critical_error_channels.concat({ email: '' })
+		setChannels(allChannels.concat({ email: '' }))
 	}
 
 	function removeChannel(index: number) {
-		$values.critical_error_channels = $values.critical_error_channels.filter(
-			(_: any, i: number) => i !== index
-		)
+		setChannels(allChannels.filter((_: any, i: number) => i !== index))
 	}
 
 	function updateChannel(index: number, updatedChannel: any) {
-		$values.critical_error_channels[index] = updatedChannel
+		setChannels(allChannels.map((c: any, i: number) => (i === index ? updatedChannel : c)))
 	}
 
 	function findChannelIndex(channel: any): number {
-		return $values?.critical_error_channels?.indexOf(channel) ?? -1
+		return allChannels.indexOf(channel)
 	}
 
 	function disconnectSlack() {
-		// Clear the entire critical_error_channels setting, same as original disconnect behavior
 		if ($values['slack']) {
 			$values.slack = undefined
 		}
@@ -113,7 +98,7 @@
 		const currentTeamChannel = channel?.teams_channel
 		const teamIdChanged = currentTeamChannel?.team_id !== teamItem?.team_id
 
-		$values.critical_error_channels[index] = {
+		updateChannel(index, {
 			teams_channel: teamItem
 				? {
 						team_id: teamItem.team_id,
@@ -123,7 +108,7 @@
 						channel_name: teamIdChanged ? undefined : currentTeamChannel?.channel_name
 					}
 				: undefined
-		}
+		})
 	}
 
 	function handleChannelChange(
@@ -135,14 +120,14 @@
 
 		const team = channel?.teams_channel
 		if (team) {
-			$values.critical_error_channels[index] = {
+			updateChannel(index, {
 				teams_channel: {
 					team_id: team?.team_id,
 					team_name: team?.team_name,
 					channel_id: channelItem?.channel_id,
 					channel_name: channelItem?.channel_name
 				}
-			}
+			})
 		}
 	}
 </script>
