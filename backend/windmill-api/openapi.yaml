@@ -2520,6 +2520,27 @@ paths:
               schema:
                 type: string
 
+  /settings/security_monitor/activity:
+    get:
+      summary: Security alerts raised over the last 30 days, for the AI triage cost estimate (superadmin only)
+      operationId: getSecurityMonitorActivity
+      tags:
+        - setting
+      responses:
+        "200":
+          description: security monitor activity
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  alerts:
+                    type: integer
+                    description: security alerts raised
+                  scans_with_alerts:
+                    type: integer
+                    description: scans that raised at least one alert on a triaged rule; AI triage makes one call per scan with alerts, so this is a lower bound on its calls
+                required: [alerts, scans_with_alerts]
   /settings/critical_alerts:
     get:
       summary: Get all critical alerts
@@ -16385,10 +16406,10 @@ paths:
             enum: [workspace, self]
         - name: source
           in: query
-          description: only the browser AI chat's usage, only AI agent and decision steps', or only scripts' calls through the SDK; all when omitted
+          description: only the browser AI chat's usage, only AI agent and decision steps', only scripts' calls through the SDK, or only the instance security monitor's triage; all of them when omitted
           schema:
             type: string
-            enum: [chat, agent, script]
+            enum: [chat, agent, script, security_monitor]
       responses:
         "200":
           description: usage buckets
@@ -34263,7 +34284,7 @@ components:
           description: the grouped dimension's value (the step, when grouping by agent); empty when grouping by model
         source:
           type: string
-          enum: [chat, agent, script]
+          enum: [chat, agent, script, security_monitor]
         agent:
           type: string
           description: when grouping by agent, the saved agent the step ran as (empty for an inline step), or for a script row `script:<path>` or `app:<path>`, empty for an inline script; empty otherwise

@@ -20,7 +20,26 @@ use crate::instance_config::CriticalErrorChannel;
 pub use crate::security_monitor_ee::tick;
 
 #[cfg(not(all(feature = "private", feature = "enterprise")))]
-pub async fn tick(_db: &crate::DB) {}
+pub async fn tick(_db: &crate::DB, _model: &dyn TriageModel) {}
+
+/// The model the monitor triages findings with. Implemented where the instance AI credentials
+/// are resolved (`windmill-api`), which this crate cannot depend on.
+#[async_trait::async_trait]
+pub trait TriageModel: Send + Sync {
+    /// One completion on the instance AI config. The implementation records the usage under
+    /// [`USAGE_SOURCE`] in the `admins` workspace.
+    async fn complete(
+        &self,
+        ai: &AiTriageSettings,
+        system: &str,
+        user: &str,
+    ) -> Result<String, String>;
+}
+
+/// `ai_token_usage.source` for the monitor's model calls.
+pub const USAGE_SOURCE: &str = "security_monitor";
+/// `ai_token_usage.email` for the monitor's model calls: no user makes them.
+pub const USAGE_EMAIL: &str = "security_monitor";
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[cfg_attr(feature = "instance_config_schema", derive(schemars::JsonSchema))]
@@ -36,6 +55,21 @@ pub struct SecurityMonitorSettings {
     /// Per-rule overrides, keyed by [`Rule::id`]. A rule missing here keeps its defaults.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rules: BTreeMap<String, RuleSettings>,
+    /// Triage findings with a model from the instance AI settings before delivering them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<AiTriageSettings>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "instance_config_schema", derive(schemars::JsonSchema))]
+pub struct AiTriageSettings {
+    /// A provider configured in the instance AI settings, e.g. `anthropic`.
+    pub provider: String,
+    pub model: String,
+    /// Input plus output tokens the monitor may spend in a calendar month (UTC). Once reached,
+    /// findings are delivered without triage until the month ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_token_budget: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -101,6 +135,9 @@ pub const SECRET_READ_BURST: Rule = rule("secret_read_burst", false, Some(50), S
 /// could turn it off is who it watches.
 pub const MONITOR_TAMPER: Rule = rule("monitor_tamper", true, None, Severity::High);
 
+/// Sent once a month when the triage budget runs out. Not configurable, like [`MONITOR_TAMPER`].
+pub const AI_BUDGET: Rule = rule("ai_budget", true, None, Severity::Medium);
+
 /// The rules settings may name. `frontend/src/lib/components/instanceSettings/SecurityMonitor.svelte`
 /// lists the same ids and defaults to draw them.
 pub const RULES: &[Rule] = &[
@@ -127,6 +164,14 @@ impl SecurityMonitorSettings {
                 }
                 Some(0) => return Err(format!("rule `{id}`: threshold must be at least 1")),
                 _ => {}
+            }
+        }
+        if let Some(ai) = &settings.ai {
+            if ai.provider.trim().is_empty() || ai.model.trim().is_empty() {
+                return Err("security monitor AI triage needs a provider and a model".into());
+            }
+            if ai.monthly_token_budget == Some(0) {
+                return Err("security monitor AI triage: the token budget must be at least 1".into());
             }
         }
         Ok(settings)
