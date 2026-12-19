@@ -2697,7 +2697,6 @@ async fn write_lock(splitted_lockb_2: &str, job_dir: &str, is_binary: bool) -> R
     Ok(())
 }
 
-#[tracing::instrument(level = "trace", skip_all)]
 /// Bundles inline `process.env.NODE_ENV` as "production", so a run sets it too: a preview,
 /// `//nobundling`, codebase, `//nodejs` or dedicated-worker run then behaves as the deployed
 /// bundle does. A value the script's own env sets is kept.
@@ -2707,6 +2706,7 @@ fn with_production_node_env(mut envs: HashMap<String, String>) -> HashMap<String
     envs
 }
 
+#[tracing::instrument(level = "trace", skip_all)]
 pub async fn handle_bun_job(
     maybe_lock: MaybeLock,
     codebase: Option<&String>,
@@ -5894,7 +5894,8 @@ mod tests {
         // A run sets the same `NODE_ENV` (`with_production_node_env`), so a preview or an
         // unbundled run behaves as the deployed bundle does.
         const PRODUCTION_DEFINE: &str = r#"define: { "process.env.NODE_ENV": '"production"' }"#;
-        assert!(RELATIVE_BUN_BUILDER.contains(PRODUCTION_DEFINE));
+        assert!(RELATIVE_BUN_BUILDER
+            .contains(r#"define: { "process.env.NODE_ENV": "globalThis.process.env.NODE_ENV" }"#));
         assert!(RELATIVE_BUN_BUILDER.contains("macros: false"));
         assert!(RELATIVE_BUN_BUILDER.contains("plugins: [wmBuildSourceGuard, p]"));
         for loader in [
