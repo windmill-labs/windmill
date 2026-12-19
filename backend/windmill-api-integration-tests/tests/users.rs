@@ -1844,12 +1844,16 @@ async fn test_password_reset_request_is_uniform_and_throttled(
     db: Pool<Postgres>,
 ) -> anyhow::Result<()> {
     initialize_tracing().await;
-    sqlx::query(
-        "INSERT INTO global_settings (name, value) VALUES ('smtp_settings', \
-         '{\"smtp_host\": \"127.0.0.1\", \"smtp_port\": 9, \"smtp_from\": \"wm@example.com\"}')",
-    )
-    .execute(&db)
-    .await?;
+    let (smtp_port, mails) = start_smtp_sink().await?;
+    sqlx::query("INSERT INTO global_settings (name, value) VALUES ('smtp_settings', $1)")
+        .bind(json!({
+            "smtp_host": "127.0.0.1",
+            "smtp_port": smtp_port,
+            "smtp_from": "wm@example.com",
+            "smtp_disable_tls": true,
+        }))
+        .execute(&db)
+        .await?;
     let server = ApiServer::start(db.clone()).await?;
     wait_out_a_minute_boundary().await;
     let url = format!(
@@ -1912,6 +1916,8 @@ async fn test_password_reset_request_is_uniform_and_throttled(
             .fetch_all(&db)
             .await?;
     assert_eq!(tokens, vec![first]);
+    // One mail where the build can send any (`smtp`), none otherwise.
+    assert!(mails.load(std::sync::atomic::Ordering::SeqCst) <= 1);
 
     // Five a minute per address: the fourth and fifth pass, the sixth is refused.
     for _ in 0..2 {
@@ -1926,6 +1932,49 @@ async fn test_password_reset_request_is_uniform_and_throttled(
         .parse()?;
     assert!((1..=60).contains(&retry_after));
     Ok(())
+}
+
+/// An SMTP server accepting every message, counting them.
+async fn start_smtp_sink() -> anyhow::Result<(u16, std::sync::Arc<std::sync::atomic::AtomicUsize>)>
+{
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let mails = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = mails.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let counted = counted.clone();
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                let _ = write.write_all(b"220 sink\r\n").await;
+                let mut in_data = false;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let reply: &[u8] = if in_data {
+                        if line != "." {
+                            continue;
+                        }
+                        in_data = false;
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        b"250 queued\r\n"
+                    } else if line.eq_ignore_ascii_case("DATA") {
+                        in_data = true;
+                        b"354 go on\r\n"
+                    } else if line.eq_ignore_ascii_case("QUIT") {
+                        let _ = write.write_all(b"221 bye\r\n").await;
+                        return;
+                    } else {
+                        b"250 ok\r\n"
+                    };
+                    if write.write_all(reply).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    Ok((port, mails))
 }
 
 /// The limits count per wall-clock minute: a test that must reach one starts clear of a reset.
