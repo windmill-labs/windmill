@@ -1837,7 +1837,8 @@ async fn test_token_edits_widen_only_as_far_as_the_caller_could_mint(
 
 /// A reset request answers alike for any address, sends one link per account within the
 /// cooldown (so a stranger cannot void the link its owner just received), and is refused per
-/// address once the limit is reached. One test: the per-address count is shared process-wide.
+/// address once the limit is reached. One test: the per-address count is shared process-wide,
+/// and an address of its own (the loopback peer is a trusted proxy) keeps other tests out of it.
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
 async fn test_password_reset_request_is_uniform_and_throttled(
     db: Pool<Postgres>,
@@ -1861,6 +1862,7 @@ async fn test_password_reset_request_is_uniform_and_throttled(
             let started = std::time::Instant::now();
             let resp = client()
                 .post(url)
+                .header("X-Forwarded-For", "203.0.113.10")
                 .json(&json!({ "email": email }))
                 .send()
                 .await?;
@@ -1947,6 +1949,7 @@ async fn test_reset_password_guesses_are_throttled(db: Pool<Postgres>) -> anyhow
     let guess = || {
         client()
             .post(&url)
+            .header("X-Forwarded-For", "203.0.113.11")
             .json(&json!({ "token": "not-a-token", "new_password": "x" }))
             .send()
     };

@@ -487,8 +487,8 @@ Symbols, not line numbers, are cited: they drift less.
   the per-IP login limit, off on self-hosted unless `LOGIN_RATE_LIMIT_PER_IP` is set, is per
   minute; the variables still override a stored value.
   Two views differ only by Cloudflare: *enforced* (`ClientIp`, `client_ip_of`, `/api/client_ip`,
-  read by token allowlists) and *attributed* (`AttributedClientIp`, `request_origin.rs`, read by
-  audit entries and the login rate limit). `TRUST_CLOUDFLARE=true` adds Cloudflare's published
+  read by token allowlists and the sign-in rate limits) and *attributed* (`attributed_client_ip`,
+  `request_origin.rs`, read by audit entries). `TRUST_CLOUDFLARE=true` adds Cloudflare's published
   ranges, embedded in the code, to the attributed view only. Past a Cloudflare hop the client is
   `CF-Connecting-IP`, never the rest of `X-Forwarded-For`, since every Cloudflare customer's Worker
   sends from those ranges with headers it writes. Cloudflare overwrites `CF-Connecting-IP` only on

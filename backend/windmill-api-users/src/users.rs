@@ -5662,14 +5662,25 @@ async fn send_password_reset(
         If you did not request this password reset, you can safely ignore this email.",
         reset_link
     );
-    windmill_common::email_oss::send_email_plain_text(
+    let sent = windmill_common::email_oss::send_email_plain_text(
         subject,
         &content,
         vec![email.to_string()],
         smtp,
         Some(Duration::from_secs(10)),
     )
-    .await
+    .await;
+    if sent.is_err() {
+        // A link that never arrived must not hold the cooldown against a retry.
+        sqlx::query!(
+            "DELETE FROM magic_link WHERE email = $1 AND token = $2",
+            email,
+            &token
+        )
+        .execute(db)
+        .await?;
+    }
+    sent
 }
 
 // NOTE: reset_password is in windmill-api (depends on users_oss::hash_password EE dispatch)

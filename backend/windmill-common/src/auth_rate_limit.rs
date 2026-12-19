@@ -25,7 +25,7 @@ use crate::worker::CLOUD_HOSTED;
 pub enum AuthLimit {
     /// `POST /auth/request_password_reset`
     PasswordResetRequest,
-    /// `POST /auth/reset_password` and `GET /auth/login_link/{token}`: a guess at a secret token.
+    /// `POST /auth/reset_password`: a guess at a secret token.
     TokenRedeem,
     /// OAuth and SAML sign-in starts and callbacks.
     Sso,
