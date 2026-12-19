@@ -2365,7 +2365,8 @@ async fn prepare_bun_aot_program(
     if let Err(e) = built {
         // Only bun's own exit is a verdict on the program. A timeout, cancel or kill ends the
         // job: the bundle would start over with a fresh timeout, and the marker never expires.
-        if !matches!(e, error::Error::ExitStatus(..)) {
+        // nsjail reports a killed child as its own exit code 128 + signal.
+        if !matches!(e, error::Error::ExitStatus(_, code) if code < 128) {
             return Err(e);
         }
         tracing::warn!("aot compile of bundle {bundle_name} failed, running the bundle: {e:#}");
@@ -3898,7 +3899,7 @@ try {{
     let run_aot = if has_bundle_cache
         && !local_path.is_empty()
         && !annotation.nodejs
-        && !is_wac_v2
+        && !crate::wac_executor::is_wac_v2_ts(inner_content)
         && bun_aot_requested(annotation.aot).await
     {
         let aot = prepare_bun_aot_program(
