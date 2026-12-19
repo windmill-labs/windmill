@@ -529,7 +529,7 @@ async fn test_create_raw_source_write_check_follows_app_rls(
 
 /// The unauthenticated routes that take a share secret must answer an unknown workspace exactly as
 /// they answer a known workspace with a wrong secret, so they do not tell which workspaces exist.
-/// An unknown workspace has no key, which used to surface as a 500.
+/// An unknown workspace has no key, so the cipher lookup must not fail with an internal error.
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
 async fn test_share_secret_routes_do_not_reveal_workspace_existence(
     db: Pool<Postgres>,

@@ -587,7 +587,9 @@ pub async fn build_crypt(db: &DB, w_id: &str) -> crate::error::Result<WorkspaceC
 
 /// [`build_crypt`], but `Ok(None)` when the workspace has no key, i.e. does not exist, where
 /// [`build_crypt`] fails with an internal error. For unauthenticated routes, which must answer
-/// an unknown workspace the way they answer any other invalid input.
+/// an unknown workspace the way they answer any other invalid input. Like [`build_crypt`], it
+/// checks no authorization: the caller must validate the request's capability (a share secret,
+/// a token) before it returns anything decrypted with this cipher.
 pub async fn try_build_crypt(db: &DB, w_id: &str) -> crate::error::Result<Option<WorkspaceCrypt>> {
     if let Some(cached) = cached_crypt(w_id) {
         return Ok(Some(cached));
