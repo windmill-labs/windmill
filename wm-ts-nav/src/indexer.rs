@@ -75,7 +75,7 @@ pub fn update_index(db: &Db, root: &Path) -> Result<IndexStats> {
     // Remove files no longer on disk
     let mut files_removed = 0;
     db.begin()?;
-    for (path, _) in &existing {
+    for (path, _, _) in &existing {
         if !disk_paths.contains(path) {
             db.remove_file(path)?;
             files_removed += 1;
@@ -84,9 +84,9 @@ pub fn update_index(db: &Db, root: &Path) -> Result<IndexStats> {
     db.commit()?;
 
     // Figure out which files need re-parsing
-    let existing_map: std::collections::HashMap<&str, i64> = existing
+    let existing_map: std::collections::HashMap<&str, (i64, i64)> = existing
         .iter()
-        .map(|(p, m)| (p.as_str(), *m))
+        .map(|(p, m, s)| (p.as_str(), (*m, *s)))
         .collect();
 
     let to_parse: Vec<_> = files
@@ -94,9 +94,11 @@ pub fn update_index(db: &Db, root: &Path) -> Result<IndexStats> {
         .filter(|path| {
             let path_str = path.to_string_lossy();
             match existing_map.get(path_str.as_ref()) {
-                Some(&old_mtime) => {
-                    // Check if mtime changed
-                    db::mtime_nanos(path).unwrap_or(0) != old_mtime
+                Some(&(old_mtime, old_size)) => {
+                    // Check if mtime or size changed
+                    db::file_stamp(path)
+                        .map(|(mtime, size)| mtime != old_mtime || size != old_size)
+                        .unwrap_or(true)
                 }
                 None => true, // New file
             }
@@ -109,9 +111,14 @@ pub fn update_index(db: &Db, root: &Path) -> Result<IndexStats> {
     let results: Vec<_> = to_parse
         .par_iter()
         .filter_map(|path| {
-            let mtime = db::mtime_nanos(path).ok()?;
+            let (mtime, size) = db::file_stamp(path).ok()?;
             match parser::parse_file(path) {
-                Ok(result) => Some((path.to_string_lossy().to_string(), mtime, result)),
+                Ok(result) => Some((
+                    path.to_string_lossy().to_string(),
+                    mtime,
+                    size,
+                    result,
+                )),
                 Err(e) => {
                     eprintln!("warning: failed to parse {}: {e}", path.display());
                     None
@@ -124,8 +131,8 @@ pub fn update_index(db: &Db, root: &Path) -> Result<IndexStats> {
 
     // Write to db in a single transaction
     db.begin()?;
-    for (path, mtime, result) in &results {
-        db.upsert_file(path, *mtime, &result.symbols, &result.refs)?;
+    for (path, mtime, size, result) in &results {
+        db.upsert_file(path, *mtime, *size, &result.symbols, &result.refs)?;
     }
     db.commit()?;
 
@@ -164,8 +171,8 @@ mod tests {
             .join(",")
     }
 
-    /// Two edits in the same second used to share one mtime key, so the second
-    /// was served from the stale index.
+    /// Two edits in the same second must not share one index key, or the
+    /// second edit is never parsed.
     #[test]
     fn edit_within_the_same_second_is_reindexed() {
         let root = temp_dir("same-second");
