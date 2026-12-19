@@ -1958,6 +1958,7 @@ pub async fn build_loader(
     current_path: &str,
     mode: LoaderMode,
     temp_script_refs: &Option<HashMap<String, String>>,
+    node_env: &str,
 ) -> Result<()> {
     // Use forward slashes in JS strings to avoid backslash escape issues on Windows
     let job_dir_js = job_dir.replace('\\', "/");
@@ -1996,7 +1997,7 @@ try {{
         external: fileNames,
         minify: true,
         macros: false,
-        define: {{ "process.env.NODE_ENV": '"production"' }},
+        define: {{ "process.env.NODE_ENV": '"{node_env}"' }},
     }});
 }} catch(err) {{
     console.log(err);
@@ -2045,7 +2046,7 @@ try {{
         plugins: [wmBuildSourceGuard, p],
         external: ["electron"],
         macros: false,
-        define: {{ "process.env.NODE_ENV": '"production"' }},
+        define: {{ "process.env.NODE_ENV": '"{node_env}"' }},
         minify: {{
             identifiers: false,
             syntax: true,
@@ -2456,6 +2457,7 @@ pub async fn prebundle_bun_script(
             LoaderMode::BunBundle
         },
         temp_script_refs,
+        node_env(&annotation),
     )
     .await?;
 
@@ -2697,12 +2699,24 @@ async fn write_lock(splitted_lockb_2: &str, job_dir: &str, is_binary: bool) -> R
     Ok(())
 }
 
-/// Bundles inline `process.env.NODE_ENV` as "production", so a run sets it too: a preview,
+/// The `NODE_ENV` a script is bundled with: "development" under `//dev`, else "production".
+pub fn node_env(annotation: &windmill_common::worker::TypeScriptAnnotations) -> &'static str {
+    if annotation.dev {
+        "development"
+    } else {
+        "production"
+    }
+}
+
+/// Bundles inline `process.env.NODE_ENV`, so a run sets the same value: a preview,
 /// `//nobundling`, codebase, `//nodejs` or dedicated-worker run then behaves as the deployed
 /// bundle does. A value the script's own env sets is kept.
-fn with_production_node_env(mut envs: HashMap<String, String>) -> HashMap<String, String> {
+fn with_node_env(
+    mut envs: HashMap<String, String>,
+    annotation: &windmill_common::worker::TypeScriptAnnotations,
+) -> HashMap<String, String> {
     envs.entry("NODE_ENV".to_string())
-        .or_insert_with(|| "production".to_string());
+        .or_insert_with(|| node_env(annotation).to_string());
     envs
 }
 
@@ -2728,8 +2742,8 @@ pub async fn handle_bun_job(
     has_stream: &mut bool,
     modules: &Option<std::collections::HashMap<String, windmill_common::scripts::ScriptModule>>,
 ) -> error::Result<Box<RawValue>> {
-    let envs = with_production_node_env(envs);
     let mut annotation = windmill_common::worker::TypeScriptAnnotations::parse(inner_content);
+    let envs = with_node_env(envs, &annotation);
 
     // Preview jobs may carry _TEMP_SCRIPT_REFS so relative imports resolve from
     // not-yet-deployed local content uploaded to raw_script_temp. Extracted up
@@ -3293,6 +3307,9 @@ try {{
     process.exit(0);
 }} catch(e) {{
     console.error(e);
+    if (process.env.NODE_ENV === "production") {{
+        console.error("Hint: this script ran with NODE_ENV=production. Some libraries give more detailed errors in development mode: add a //dev line at the top of the script to bundle and run it that way.");
+    }}
     let err = {{ message: e.message, name: e.name, stack: e.stack }};
     let step_id = process.env.WM_FLOW_STEP_ID;
     if (step_id) {{
@@ -3367,6 +3384,9 @@ try {{
     await run();
 }} catch(e) {{
     console.error(e);
+    if (process.env.NODE_ENV === "production") {{
+        console.error("Hint: this script ran with NODE_ENV=production. Some libraries give more detailed errors in development mode: add a //dev line at the top of the script to bundle and run it that way.");
+    }}
     let err = {{ message: e.message, name: e.name, stack: e.stack }};
     let step_id = process.env.WM_FLOW_STEP_ID;
     if (step_id) {{
@@ -3444,6 +3464,7 @@ try {{
                     LoaderMode::BunBundle
                 },
                 &temp_script_refs,
+                node_env(&annotation),
             )
             .await?;
 
@@ -3467,6 +3488,7 @@ try {{
                     LoaderMode::Bun
                 },
                 &temp_script_refs,
+                node_env(&annotation),
             )
             .await
         } else {
@@ -5525,7 +5547,6 @@ pub async fn start_worker(
     let mut mem_peak: i32 = 0;
     let mut canceled_by: Option<CanceledBy> = None;
     tracing::info!("Starting worker {w_id};{script_path} (codebase: {codebase:?}");
-    let envs = with_production_node_env(envs);
     if !codebase.is_some() {
         let _ = write_file(job_dir, "main.ts", inner_content)?;
     }
@@ -5534,6 +5555,7 @@ pub async fn start_worker(
         get_common_bun_proc_envs(Some(&base_internal_url)).await;
 
     let mut annotation = windmill_common::worker::TypeScriptAnnotations::parse(inner_content);
+    let envs = with_node_env(envs, &annotation);
 
     let context = variables::get_reserved_variables(
         &Connection::from(db.clone()),
@@ -5598,6 +5620,7 @@ pub async fn start_worker(
             script_path,
             LoaderMode::BrowserBundle,
             &None,
+            node_env(&annotation),
         )
         .await?;
         generate_bun_bundle(
@@ -5757,6 +5780,7 @@ pub async fn start_worker(
                 LoaderMode::Bun
             },
             &None,
+            node_env(&annotation),
         )
         .await?;
     }
@@ -5913,7 +5937,7 @@ mod tests {
             LoaderMode::NodeBundle,
             LoaderMode::BrowserBundle,
         ] {
-            build_loader(job_dir, "http://x", "", "w", "u/a/s", mode, &None)
+            build_loader(job_dir, "http://x", "", "w", "u/a/s", mode, &None, "production")
                 .await
                 .unwrap();
             let builder = fs::read_to_string(job.path().join("node_builder.ts")).unwrap();
@@ -5924,6 +5948,20 @@ mod tests {
                 "{builder}"
             );
         }
+        build_loader(
+            job_dir,
+            "http://x",
+            "",
+            "w",
+            "u/a/s",
+            LoaderMode::BunBundle,
+            &None,
+            node_env(&windmill_common::worker::TypeScriptAnnotations::parse("//dev\n")),
+        )
+        .await
+        .unwrap();
+        let builder = fs::read_to_string(job.path().join("node_builder.ts")).unwrap();
+        assert!(builder.contains(r#"define: { "process.env.NODE_ENV": '"development"' }"#));
 
         if !is_sandboxing_enabled() {
             let build = bun_build_command(

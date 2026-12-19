@@ -1401,6 +1401,8 @@ pub struct TypeScriptAnnotations {
     pub nodejs: bool,
     pub native: bool,
     pub nobundling: bool,
+    /// Bundle and run with `NODE_ENV=development` instead of production.
+    pub dev: bool,
     pub sandbox: bool,
     pub no_network: bool,
 }
