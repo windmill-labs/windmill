@@ -1996,6 +1996,7 @@ try {{
         external: fileNames,
         minify: true,
         macros: false,
+        development: true,
     }});
 }} catch(err) {{
     console.log(err);
@@ -2044,6 +2045,7 @@ try {{
         plugins: [wmBuildSourceGuard, p],
         external: ["electron"],
         macros: false,
+        development: true,
         minify: {{
             identifiers: false,
             syntax: true,
@@ -2607,8 +2609,7 @@ pub async fn compute_bundle_local_and_remote_path(
     // is only ever the one of that workspace and path.
     // The leading version names how bundles are built: bump it when a change to the build
     // must not serve bundles built before it.
-    // v3: bun 1.5 builds for production, so bundles inlined `NODE_ENV` as "development" before.
-    let mut input_src = format!("v3\0{w_id}\0{script_path}\0{inner_content}{lock}");
+    let mut input_src = format!("v2\0{w_id}\0{script_path}\0{inner_content}{lock}");
 
     if let Some(db) = db {
         // The bundle inlines the whole transitive relative-import closure, so a
@@ -5879,6 +5880,10 @@ mod tests {
     /// no config file from the job dir.
     #[tokio::test]
     async fn bun_builds_disable_macros_and_cwd_config() {
+        // Bun 1.5 builds for production by default, which inlines `process.env.NODE_ENV` as
+        // "production" while previews and unbundled runs see it unset: a deployed script would
+        // then behave differently from the run that was tested.
+        assert!(RELATIVE_BUN_BUILDER.contains("development: true"));
         assert!(RELATIVE_BUN_BUILDER.contains("macros: false"));
         assert!(RELATIVE_BUN_BUILDER.contains("plugins: [wmBuildSourceGuard, p]"));
         for loader in [
@@ -5901,6 +5906,7 @@ mod tests {
                 .unwrap();
             let builder = fs::read_to_string(job.path().join("node_builder.ts")).unwrap();
             assert!(builder.contains("macros: false"), "{builder}");
+            assert!(builder.contains("development: true"), "{builder}");
             assert!(
                 builder.contains("plugins: [wmBuildSourceGuard, p]"),
                 "{builder}"

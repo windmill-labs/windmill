@@ -6,6 +6,7 @@ try {
     plugins: [wmBuildSourceGuard, p],
     external: ["*"],
     macros: false,
+    development: true,
   });
 } catch (err) {
   const msgs = (err?.errors ?? []).map((e) => e?.message ?? String(e));
