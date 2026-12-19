@@ -342,7 +342,8 @@ function Wait-WindmillJob {
         throw "Windmill connection not established. Run Connect-Windmill first."
     }
 
-    return $script:WindmillConnection.WaitJob($JobId, (Get-Date).Add($Timeout), $AssertResultIsNotNull)
+    $until = if ($Timeout -eq [timespan]::MaxValue) { [DateTime]::MaxValue } else { (Get-Date).Add($Timeout) }
+    return $script:WindmillConnection.WaitJob($JobId, $until, $AssertResultIsNotNull)
 }
 
 <#
@@ -492,7 +493,7 @@ class Windmill {
     }
 
     [string] GetIdToken([string] $Audience) {
-        return $this.Post("/w/$($this.Workspace)/oidc/token/$Audience").Content
+        return $this.Post("/w/$($this.Workspace)/oidc/token/$Audience", @{}, $true).Content
     }
 
     [string] GetVariable([string] $Path) {
