@@ -372,8 +372,9 @@ Symbols, not line numbers, are cited: they drift less.
   `auth_rate_limit` (`AUTH_RATE_LIMIT_*_PER_IP`, `0` turns one off; the SSO one is active on
   cloud or when set, since an office behind one address signs in through it). Both count per
   wall-clock minute in each server's memory, so N servers admit N times a limit; every 429 there
-  carries `Retry-After`. The one limit that holds across servers is a reset link per account per
-  `PASSWORD_RESET_EMAIL_COOLDOWN_SECS` (300), decided under the account's `password` row lock
+  carries `Retry-After`, the rest of the current minute (a lower bound for the TOTP lockout,
+  which runs a minute from its first failure). The one limit that holds across servers is a
+  reset link per account per `PASSWORD_RESET_EMAIL_COOLDOWN_SECS` (300), decided under the account's `password` row lock
   from the `magic_link` row's age, so a repeat request neither mails again nor voids the link
   already sent. `request_password_reset` looks at the account only after replying, and a login
   naming no password account still verifies a hash, so neither tells which addresses have one.

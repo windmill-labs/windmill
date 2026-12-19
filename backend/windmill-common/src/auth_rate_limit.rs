@@ -142,8 +142,9 @@ pub async fn sso_layer(req: Request, next: Next) -> Response {
     with_retry_after(next.run(req).await)
 }
 
-/// Middleware adding `Retry-After` to a 429. Every limit on these routes counts per wall-clock
-/// minute, so the wait is what is left of the current one.
+/// Middleware adding `Retry-After` to a 429 that has none: what is left of the current
+/// wall-clock minute, when the per-minute limits reset. The TOTP lockout on `/auth/login` runs a
+/// minute from its first failure instead, so for it this is a lower bound, not the exact wait.
 pub async fn retry_after_layer(req: Request, next: Next) -> Response {
     with_retry_after(next.run(req).await)
 }
