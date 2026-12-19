@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.915.1](https://github.com/windmill-labs/windmill/compare/v1.915.0...v1.915.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* consistent response for unknown workspaces on public app routes ([#13328](https://github.com/windmill-labs/windmill/issues/13328)) ([b387e16](https://github.com/windmill-labs/windmill/commit/b387e16f1dcb0bc3883074fe0ef72b7d517b32ee))
+* rate limit sign-in endpoints and stop reset leaking accounts ([#13333](https://github.com/windmill-labs/windmill/issues/13333)) ([7ac07c7](https://github.com/windmill-labs/windmill/commit/7ac07c7d4f1ebd656efaedc4e2284693dc24526e))
+
 ## [1.915.0](https://github.com/windmill-labs/windmill/compare/v1.914.0...v1.915.0) (2026-12-18)
 
 
