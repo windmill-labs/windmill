@@ -19,8 +19,9 @@
 //! reaching the enforced view.
 //!
 //! Two views of one request, which differ only by Cloudflare:
-//! - **enforced** (`ClientIp`, `client_ip_of`): token IP allowlists. Never trusts Cloudflare.
-//! - **attributed** (`attributed_client_ip`): audit entries and the login rate limit. Trusts
+//! - **enforced** (`ClientIp`, `client_ip_of`): token IP allowlists and the sign-in rate limits
+//!   (a key the caller can name is a limit it can step around). Never trusts Cloudflare.
+//! - **attributed** (`attributed_client_ip`): audit entries. Trusts
 //!   Cloudflare with `TRUST_CLOUDFLARE`.
 
 use std::collections::HashMap;
@@ -268,8 +269,8 @@ impl ClientIpSettings {
         match &self.attributed {
             None => format!("trusting {} as proxies{header}", describe(&self.enforced)),
             Some(a) => format!(
-                "trusting {} as proxies for audit entries and login rate limits, {} for token IP \
-                 allowlists{header}",
+                "trusting {} as proxies for audit entries, {} for token IP allowlists and rate \
+                 limits{header}",
                 describe(a),
                 describe(&self.enforced)
             ),
@@ -661,20 +662,6 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
     }
 }
 
-/// The client address as audit entries and the login rate limit see it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AttributedClientIp(pub Option<IpAddr>);
-
-impl<S: Send + Sync> FromRequestParts<S> for AttributedClientIp {
-    type Rejection = std::convert::Infallible;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(AttributedClientIp(
-            peer_of(&parts.extensions).map(|p| attributed_client_ip(p, &parts.headers)),
-        ))
-    }
-}
-
 fn peer_of(extensions: &Extensions) -> Option<IpAddr> {
     extensions
         .get::<ConnectInfo<SocketAddr>>()
@@ -961,8 +948,8 @@ pub struct TrustedHost {
 #[derive(Serialize)]
 pub struct ForwarderSeen {
     pub peer: String,
-    /// The audit entries and login rate limit believe its forwarding headers; token IP
-    /// allowlists do not.
+    /// The audit entries believe its forwarding headers; token IP allowlists and rate limits
+    /// do not.
     pub attributed_only: bool,
     pub last_seen: chrono::DateTime<chrono::Utc>,
     pub requests: u64,

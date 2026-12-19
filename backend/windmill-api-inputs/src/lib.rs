@@ -25,7 +25,7 @@ use windmill_common::{
     error::JsonResult,
     jobs::JobKind,
     scripts::to_i64,
-    utils::{not_found_if_none, paginate, Pagination},
+    utils::{paginate, Pagination},
     worker::CLOUD_HOSTED,
 };
 pub fn workspaced_service() -> Router {
@@ -35,10 +35,6 @@ pub fn workspaced_service() -> Router {
         .route("/create", post(create_input))
         .route("/update", post(update_input))
         .route("/delete/{id}", post(delete_input))
-        .route(
-            "/{job_or_input_id}/args",
-            get(get_args_from_history_or_saved_input),
-        )
 }
 
 #[derive(Debug, sqlx::FromRow, Serialize, Deserialize)]
@@ -177,6 +173,13 @@ async fn get_input_history(
         RunnableType::ScriptHash => "",
     };
 
+    // The token restrictions `jobs/list` applies to the same runs.
+    let read_scope = windmill_api_jobs::query::job_list_read_scope_clause(authed.scopes.as_deref())
+        .map(|clause| format!("AND {clause}"))
+        .unwrap_or_default();
+    let scope_tags = windmill_api_auth::get_scope_tags(&authed)
+        .map(|tags| tags.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+
     // Two-step approach: first fetch 2*(per_page+offset) rows using created_at ordering
     // (which leverages the ix_job_root_job_index_by_path_2 index on v2_job), then sort
     // the small result set by completed_at. This works because created_at and completed_at
@@ -194,6 +197,7 @@ async fn get_input_history(
             WHERE v2_job.workspace_id = $3 AND {} = $1 AND kind = any($2) \
             AND v2_job.script_entrypoint_override IS NULL {singlestepflow_filter} \
             {args_query} AND v2_job_completed.status != 'skipped' {include_non_root} \
+            {read_scope} AND ($7::text[] IS NULL OR v2_job.tag = ANY($7)) \
             ORDER BY v2_job.created_at DESC LIMIT $4\
         ) t ORDER BY completed_at DESC LIMIT $5 OFFSET $6",
         r.runnable_type.column_name(),
@@ -240,6 +244,7 @@ async fn get_input_history(
         .bind(inner_limit as i32)
         .bind(per_page as i32)
         .bind(offset as i32)
+        .bind(scope_tags)
         .fetch_all(&mut *tx)
         .await?;
 
@@ -270,58 +275,27 @@ async fn get_input_history(
     Ok(Json(inputs))
 }
 
-#[derive(Deserialize)]
-struct GetArgs {
-    input: Option<bool>,
-    allow_large: Option<bool>,
-}
-async fn get_args_from_history_or_saved_input(
-    authed: ApiAuthed,
-    Extension(user_db): Extension<UserDB>,
-    Query(g): Query<GetArgs>,
-    Path((w_id, job_or_input_id)): Path<(String, Uuid)>,
-) -> JsonResult<Option<Value>> {
-    let mut tx = user_db.begin(&authed).await?;
-    let result_o = if let Some(input) = g.input {
-        if input {
-            sqlx::query_scalar!(
-                "SELECT CASE WHEN pg_column_size(args) < 40000 OR $3 THEN args ELSE '\"WINDMILL_TOO_BIG\"'::jsonb END as args FROM input WHERE id = $1 AND workspace_id = $2 AND (is_public IS true OR created_by = $4)",
-                job_or_input_id,
-                w_id,
-                g.allow_large.unwrap_or(true),
-                authed.username
-            )
-            .fetch_optional(&mut *tx)
-            .await?
-        } else {
-            sqlx::query_scalar!(
-                "SELECT CASE WHEN pg_column_size(args) < 40000 OR $3 THEN args ELSE '\"WINDMILL_TOO_BIG\"'::jsonb END as args FROM v2_job WHERE id = $1 AND workspace_id = $2",
-                job_or_input_id,
-                w_id,
-                g.allow_large.unwrap_or(true)
-            )
-            .fetch_optional(&mut *tx)
-            .await?
-        }
-    } else {
-        sqlx::query_scalar!(
-            "SELECT CASE WHEN pg_column_size(args) < 40000 OR $3 THEN args ELSE '\"WINDMILL_TOO_BIG\"'::jsonb END as args FROM v2_job WHERE id = $1 AND workspace_id = $2
-            UNION ALL
-            SELECT CASE WHEN pg_column_size(args) < 40000 OR $3 THEN args ELSE '\"WINDMILL_TOO_BIG\"'::jsonb END as args FROM input WHERE id = $1 AND workspace_id = $2 AND (is_public IS true OR created_by = $4)",
-            job_or_input_id,
-            w_id,
-            g.allow_large.unwrap_or(true),
-            authed.username
-        )
-        .fetch_optional(&mut *tx)
-        .await?
-    };
-
+/// The arguments of a saved input the caller may see, capped at 40 kB unless `allow_large`.
+/// A job's arguments are served by the jobs routes' read gate, not here.
+pub async fn get_saved_input_args(
+    authed: &ApiAuthed,
+    user_db: UserDB,
+    w_id: &str,
+    input_id: Uuid,
+    allow_large: bool,
+) -> windmill_common::error::Result<Option<Value>> {
+    let mut tx = user_db.begin(authed).await?;
+    let args = sqlx::query_scalar!(
+        "SELECT CASE WHEN pg_column_size(args) < 40000 OR $3 THEN args ELSE '\"WINDMILL_TOO_BIG\"'::jsonb END as args FROM input WHERE id = $1 AND workspace_id = $2 AND (is_public IS true OR created_by = $4)",
+        input_id,
+        w_id,
+        allow_large,
+        authed.username
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
     tx.commit().await?;
-
-    let result = not_found_if_none(result_o, "Input args", job_or_input_id.to_string())?;
-
-    Ok(Json(result))
+    Ok(args.flatten())
 }
 
 async fn list_saved_inputs(

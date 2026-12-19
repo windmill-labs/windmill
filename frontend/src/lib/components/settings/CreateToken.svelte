@@ -10,7 +10,6 @@
 		type UserWorkspace
 	} from '$lib/stores'
 	import { Alert, Button, Skeleton } from '../common'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import Toggle from '../Toggle.svelte'
 	import {
 		McpOauthService,
@@ -617,13 +616,7 @@
 		{/if}
 
 		{#if showMcpMode && !mcpOnly}
-			<div
-				class="mb-4 flex flex-row flex-shrink-0"
-				use:triggerableByAI={{
-					id: 'account-settings-create-mcp-token',
-					description: 'Create a new MCP token to authenticate to the Windmill API'
-				}}
-			>
+			<div class="mb-4 flex flex-row flex-shrink-0">
 				<Toggle
 					on:change={(e) => {
 						if (e.detail) {

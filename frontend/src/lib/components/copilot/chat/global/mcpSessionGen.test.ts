@@ -5,7 +5,7 @@
  * the tools in Rust; everything the model reads comes from here, so the two cannot drift
  * apart in wording.
  *
- * Run `npm run gen:mcp-session` after changing a GLOBAL tool definition, the global system
+ * Run `npm run gen:mcp-session` after changing a session tool definition, the session system
  * prompt, or anything under system_prompts/. Without that env var this is the freshness check.
  */
 import { describe, expect, it } from 'vitest'

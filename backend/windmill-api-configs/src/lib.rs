@@ -186,7 +186,7 @@ async fn list_worker_groups(
             }
         }
     }
-    if !is_instance_admin(&authed) {
+    if !is_instance_admin(&db, &authed).await? {
         for config in configs_raw.iter_mut() {
             obfuscate_worker_config(&mut config.config);
         }
@@ -210,7 +210,7 @@ async fn get_config(
     .await?
     .map(|c| c.config);
 
-    if !is_instance_admin(&authed) {
+    if !is_instance_admin(&db, &authed).await? {
         if let Some(config) = config.as_mut() {
             obfuscate_worker_config(config);
         }
@@ -650,7 +650,7 @@ async fn list_configs(
     let mut configs = sqlx::query_as!(Config, "SELECT name, config FROM config")
         .fetch_all(&db)
         .await?;
-    if !is_instance_admin(&authed) {
+    if !is_instance_admin(&db, &authed).await? {
         for config in configs.iter_mut() {
             obfuscate_worker_config(&mut config.config);
         }

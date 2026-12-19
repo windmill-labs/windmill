@@ -60,7 +60,7 @@ async fn list_roles(
     // Not `caller_capabilities`: its fast path answers FULL for an unrestricted member, which
     // drops the visibility a role may still withhold.
     let my_capabilities = match &my_role {
-        _ if authed.is_admin => roles::RoleCapabilities::FULL,
+        _ if authed.is_admin => roles::RoleCapabilities::ADMIN,
         Some(role) => roles::role_capabilities_by_name(&db, &w_id, role).await?,
         None => roles::RoleCapabilities::NONE,
     };

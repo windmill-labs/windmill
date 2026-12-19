@@ -17,6 +17,7 @@
 	import { discardDraftAfterDeploy } from '$lib/userDraftToast'
 	import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 	import { enterpriseLicense, userStore, userWorkspaces, workspaceStore } from '$lib/stores'
+	import { rememberOwnCreate, rememberOwnDeploy } from '$lib/components/apps/appTrust'
 	import { isMac, type Item, userPathPrefix, emptyString } from '$lib/utils'
 	import { random_adj } from '$lib/components/random_positive_adjetive'
 	import {
@@ -92,6 +93,7 @@
 	import { classicAppDraftParts } from '$lib/appDiffSides'
 	import { editInForkAllowed, editInForkLabel, openEditInFork } from '$lib/utils/editInFork'
 	import { isCloudHosted } from '$lib/cloud'
+	import { consentToSeed, seedKey } from '$lib/components/apps/seedConsent'
 
 	interface Props {
 		policy: Policy
@@ -137,11 +139,13 @@
 		// Restoring an older deployment from the history drawer. A callback prop
 		// (not `on:restore` forwarding): forwarding a `createEventDispatcher`
 		// event up through these runes-mode components silently drops it.
-		onRestore?: (restoredApp: any) => void
+		onRestore?: (restoredApp: any, version?: number) => void
 		// Fired after a successful deploy, which keeps this editor open: `version` is what
 		// the deploy wrote, for the next draft's fork base, and `head` what is deployed
 		// now, with its author and time.
 		onDeploy?: (e: { version?: number; head?: number; headBy?: string; headAt?: string }) => void
+		/** The app's details page. Given, a deploy opens it, unless the user chose to stay. */
+		detailsHref?: (path: string) => string
 		/** True for the route's own editor: its top bar becomes the page header. */
 		ownsPageHeader?: boolean
 	}
@@ -174,6 +178,7 @@
 		onOpenOthersDrafts,
 		onRestore,
 		onDeploy,
+		detailsHref,
 		ownsPageHeader = false
 	}: Props = $props()
 
@@ -376,6 +381,7 @@
 					path: userDraftPath
 				})
 			}
+			void rememberOwnCreate($userStore?.email, $workspaceStore!, path)
 			onSavedNewAppPath?.(path)
 			return true
 		} catch (e) {
@@ -502,6 +508,7 @@
 		// superseded base and falsely warn. parent_version is in
 		// DRAFT_COMPARE_IGNORED_FIELDS, so this write can't spawn a spurious draft.
 		if ($app) $app.parent_version = deployed.version
+		rememberOwnDeploy($userStore?.email, $workspaceStore!, deployed.path, deployed.version)
 		// The route owns the pair the out-of-date prompt reads, and this editor stays open
 		// across the deploy, so hand both over rather than leaving it on the old ones.
 		onDeploy?.({
@@ -523,9 +530,25 @@
 				path: userDraftPath
 			})
 		}
-		if ($appPath !== npath) {
+		// Moving the editor to the renamed path would race the details page, and win.
+		if ($appPath !== npath && !leavesForDetails()) {
 			onSavedNewAppPath?.(npath)
 		}
+		openDetailsAfterDeploy(npath)
+	}
+
+	// Chosen per deploy, and read once it lands: the run-as dialog and the override
+	// confirmation both finish the deploy after `deploy` has returned.
+	let stayAfterDeploy = false
+
+	// A session shows a low-code app as an iframe of the full editor page, which
+	// has no `aiChatManager` context: only `isSessionPreviewFrame` tells it apart.
+	function leavesForDetails(): boolean {
+		return !stayAfterDeploy && !!detailsHref && !inSessionPane && !isSessionPreviewFrame()
+	}
+
+	function openDetailsAfterDeploy(path: string) {
+		if (leavesForDetails()) goto(detailsHref!(path))
 	}
 
 	function openSettings(setting?: string) {
@@ -546,11 +569,12 @@
 	// Chosen in the first-deploy dialog, added once the run-as confirmation has created the app.
 	let firstDeployMembers: Record<string, boolean> = {}
 
-	async function deploy(message?: string) {
+	async function deploy(message?: string, stay = false) {
 		if (pathError != '') {
 			openSettings()
 			return
 		}
+		stayAfterDeploy = stay
 		deploymentMsg = message ?? ''
 		firstDeployMembers = {}
 		if (newApp && firstDeployDialog) {
@@ -627,6 +651,7 @@
 			if (await createApp(path)) {
 				await applyFirstDeployMembers(workspace, 'app', path, members)
 				if (offersSharing) showAppLinks(links)
+				openDetailsAfterDeploy(path)
 			}
 		} else {
 			await handleUpdateApp(newEditedPath)
@@ -1107,7 +1132,7 @@
 
 <Drawer bind:open={historyBrowserDrawerOpen} size="1200px">
 	<DrawerContent title="Deployment History" on:close={() => (historyBrowserDrawerOpen = false)}>
-		<DeploymentHistory on:restore={(e) => onRestore?.(e.detail)} appPath={$appPath} />
+		<DeploymentHistory {onRestore} appPath={$appPath} />
 	</DrawerContent>
 </Drawer>
 
@@ -1484,10 +1509,21 @@
 			on:save={({ detail }) => deploy(detail)}
 			dropdownItems={$appPath != '' && !isSessionPreviewFrame()
 				? () => [
+						...(detailsHref && !inSessionPane
+							? [
+									{
+										label: 'Deploy & stay here',
+										onClick: (message: string) => deploy(message, true)
+									},
+									// `$appPath`, not the edited path: an undeployed rename has no details page.
+									...(newApp ? [] : [{ label: 'Exit & see details', href: detailsHref($appPath) }])
+								]
+							: []),
 						{
 							label: 'Fork',
 							href: `/apps/add?template=${encodeURIComponent($appPath)}`,
-							hrefTarget: '_blank'
+							hrefTarget: '_blank',
+							onClick: () => consentToSeed(seedKey('template', $appPath, $workspaceStore))
 						},
 						...(!isCloudHosted() && editInForkAllowed($workspaceStore, $userWorkspaces)
 							? [

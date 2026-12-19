@@ -4,6 +4,9 @@ import {
 	headSig,
 	jsonBytes,
 	planSessionPush,
+	chatFromBackup,
+	sessionFromHead,
+	sessionHead,
 	splitEntry,
 	type ChatSnapshot,
 	type MirrorSyncState
@@ -220,5 +223,137 @@ describe('splitEntry', () => {
 			chats: Array.from({ length: 250 }, (_, i) => ({ id: `c${i}`, record: {} }))
 		}
 		expect(splitEntry(many, 1_000_000).map((p) => p.chats?.length)).toEqual([100, 100, 50])
+	})
+})
+
+describe('sessionFromHead', () => {
+	const expectFor = { id: 's1', workspaceId: 'ws' }
+
+	it('restores what the push side writes, and only that', () => {
+		const pushed = sessionHead(
+			session({
+				summary: 'title',
+				previewTabs: [{ id: 't1', url: '/scripts/get/f/a/b', loc: '/scripts/get/f/a/b' }],
+				activePreviewTabId: 't1',
+				previewSize: 40,
+				pinned: true,
+				icon: 'rocket'
+			})
+		)
+		const head = {
+			...pushed,
+			direct_in: 'ws',
+			workMode: 'build',
+			workingIn: [],
+			model: { provider: 'openai', model: 'x' }
+		}
+		expect(sessionFromHead(head, expectFor)).toEqual(pushed)
+	})
+
+	it('drops tabs that do not open in this app', () => {
+		const head = {
+			id: 's1',
+			workspace_id: 'ws',
+			createdAt: 1,
+			previewTabs: [
+				{ id: 'a', url: '/.//example.com', loc: '/.//example.com' },
+				{ id: 'b', url: '/flows/get/f/a/b', loc: 'https://example.com/' },
+				{ id: 'c', url: 'javascript:alert(1)' },
+				{ id: 'd', url: '/flows/get/f/a/b' }
+			]
+		}
+		expect(sessionFromHead(head, expectFor)?.previewTabs).toEqual([
+			{ id: 'd', url: '/flows/get/f/a/b', loc: '/flows/get/f/a/b' }
+		])
+	})
+
+	it('keeps a pin and an icon name only in their own shape', () => {
+		const head = { id: 's1', workspace_id: 'ws', createdAt: 1, pinned: 'yes', icon: '<img src=x>' }
+		expect(sessionFromHead(head, expectFor)).toEqual({ id: 's1', workspace_id: 'ws', createdAt: 1 })
+	})
+
+	it('refuses a head for another session or workspace', () => {
+		expect(sessionFromHead({ id: 's1', workspace_id: 'other', createdAt: 1 }, expectFor)).toBe(
+			undefined
+		)
+		expect(sessionFromHead({ id: 's1', workspace_id: 'ws' }, expectFor)).toBe(undefined)
+	})
+})
+
+describe('chatFromBackup', () => {
+	it('keeps the plain conversation and drops what only the writing browser may trust', () => {
+		const record = {
+			id: 'c1',
+			sessionId: 's1',
+			title: 't',
+			lastModified: 1,
+			displayMessages: [{ role: 'user', content: 'hi' }],
+			actualMessages: [
+				{ role: 'user', content: 'hi' },
+				{
+					role: 'assistant',
+					content: 'ok',
+					tool_calls: [{ id: 't1', type: 'function', function: { name: 'f', arguments: '{}' } }],
+					reasoning_content: 'kept by the provider',
+					_anthropicContent: [{ type: 'text', text: 'something else' }],
+					_anthropicThinkingBlocks: [{ type: 'thinking', thinking: 'x', signature: 'y' }]
+				},
+				{ role: 'tool', tool_call_id: 't1', content: 'done' }
+			],
+			backgroundJobs: [{ jobId: 'j1', workspace: 'other' }],
+			modelNotes: ['note for the next turn']
+		}
+
+		const chat = chatFromBackup(record)
+
+		expect(chat).not.toHaveProperty('backgroundJobs')
+		expect(chat).not.toHaveProperty('modelNotes')
+		expect(chat.actualMessages).toEqual([
+			{ role: 'user', content: 'hi' },
+			{
+				role: 'assistant',
+				content: 'ok',
+				tool_calls: [{ id: 't1', type: 'function', function: { name: 'f', arguments: '{}' } }]
+			},
+			{ role: 'tool', tool_call_id: 't1', content: 'done' }
+		])
+		expect(chat.displayMessages).toEqual([{ role: 'user', content: 'hi', fromBackup: true }])
+	})
+
+	it('carries no approval over: allowed hosts are asked again and open cards are closed', () => {
+		const record = {
+			id: 'c1',
+			sessionId: 's1',
+			lastModified: 1,
+			actualMessages: [],
+			displayMessages: [
+				{ role: 'tool', tool_call_id: 'a', content: 'Fetched', allowedTarget: 'host:x.example' },
+				{
+					role: 'tool',
+					tool_call_id: 'b',
+					content: 'Save secret',
+					isLoading: true,
+					secretRequest: { fields: [] }
+				},
+				{ role: 'tool', tool_call_id: 'c', content: 'Deploy', needsConfirmation: true },
+				{
+					role: 'tool',
+					tool_call_id: 'd',
+					content: 'Answered',
+					userQuestion: { question: 'q', answers: ['yes'] }
+				}
+			]
+		}
+		const [fetched, secret, deploy, answered] = chatFromBackup(record).displayMessages as any[]
+		expect(fetched).not.toHaveProperty('allowedTarget')
+		expect(secret).toMatchObject({ isLoading: false, secretRequest: { canceled: true } })
+		expect(deploy).toMatchObject({ isLoading: false, needsConfirmation: false })
+		expect(answered).toEqual(record.displayMessages[3])
+
+		// Only this server writes the derived cipher, so such a record is the user's own: its
+		// approvals stand, and only what can no longer be answered is closed.
+		const own = chatFromBackup(record, { olderCipher: false }).displayMessages as any[]
+		expect(own[0]).toEqual(record.displayMessages[0])
+		expect(own[1]).toMatchObject({ isLoading: false, secretRequest: { canceled: true } })
 	})
 })

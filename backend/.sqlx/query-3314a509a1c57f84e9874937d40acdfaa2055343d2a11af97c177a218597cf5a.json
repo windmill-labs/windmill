@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT slack_team_id AS \"team_id!\", slack_name, slack_connection_kind AS kind,\n                COALESCE(slack_confirm_by <= now(), false) AS \"expired!\"\n         FROM workspace_settings\n         WHERE workspace_id = $1 AND slack_team_id IS NOT NULL\n             AND (slack_connection_kind IS NULL OR slack_connection_kind = 'unconfirmed')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "team_id!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "slack_name",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "expired!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "3314a509a1c57f84e9874937d40acdfaa2055343d2a11af97c177a218597cf5a"
+}

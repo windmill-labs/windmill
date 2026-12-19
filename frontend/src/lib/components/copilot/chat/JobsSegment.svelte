@@ -9,20 +9,32 @@
 	import TimeAgo from '$lib/components/TimeAgo.svelte'
 	import { ChevronUp, Hourglass, ThumbsUp, TimerOff } from 'lucide-svelte'
 	import { slide } from 'svelte/transition'
+	import { untrack } from 'svelte'
 	import { JobService, type Job } from '$lib/gen'
 	import { msToReadableTime } from '$lib/utils'
 	import { sendUserToast } from '$lib/toast'
 	import { getAiChatManager } from './aiChatManagerContext'
 	import { formatElapsed } from './liveElapsed'
-	import { deriveChatJobStatus, type ChatJob, type ChatJobStatus } from './shared'
-	import { TOKEN_TRIGGER_CLASS } from '$lib/components/sessions/SessionStatusToken.svelte'
+	import {
+		chatJobsAttention,
+		deriveChatJobStatus,
+		type ChatJob,
+		type ChatJobStatus
+	} from './shared'
 
-	// The "Jobs" segment of the session bar: a compact status chip that summarizes
-	// the background jobs the chat started, opening a popover with the full list
-	// (live status via the runs-page JobStatusIcon, approval, cancel, open-in-run).
-	// Renders as a standalone slim bar in the global side-panel chat, and as the
-	// right segment inside SessionChangesBar's session bar (standalone={false}).
-	let { standalone = false }: { standalone?: boolean } = $props()
+	// The background jobs the chat started, with their live status (the runs page's
+	// JobStatusIcon), approval, cancel and open-in-run. In the global side-panel chat it is a
+	// slim bar that summarizes them and opens the list in a popover.
+	let {
+		inline = undefined,
+		inlineLimit
+	}: {
+		/** Inline, the rows shown before a "Show N more" reveals the rest. */
+		inlineLimit?: number
+		/** A section of the session panel rather than a bar with a popover: the list is on
+		 * show while the panel is, and a job needing attention asks for the panel. */
+		inline?: { open: boolean; requestOpen: () => void }
+	} = $props()
 
 	const aiChatManager = getAiChatManager()
 	const jobs = $derived(aiChatManager.backgroundJobs)
@@ -32,14 +44,25 @@
 	const queuedCount = $derived(
 		jobs.filter((j) => j.status === 'queued' || j.status === 'scheduled').length
 	)
-	// A finished job counts as reviewed once its terminal status has been shown in
-	// the open popover; a job that finishes while the popover is closed starts
-	// unreviewed. The flag lives on the job (persisted with it), so review state
-	// survives a reload.
-	$effect(() => {
-		if (!open) return
-		aiChatManager.markJobsReviewed(jobs.filter((j) => isTerminal(j.status)).map((j) => j.jobId))
-	})
+	// A finished job counts as reviewed once its row has shown its terminal status on screen,
+	// so it is marked from the row: a folded panel section renders no rows, and a row
+	// scrolled out of the list waits until it is scrolled into view. The flag lives on the
+	// job (persisted with it), so review state survives a reload.
+	function markSeenWhenShown(job: ChatJob) {
+		return (row: HTMLElement) => {
+			if (!listShown || !isTerminal(job.status) || job.reviewed) return
+			const observer = new IntersectionObserver(
+				(entries) => {
+					if (!entries.some((e) => e.intersectionRatio >= 0.5)) return
+					observer.disconnect()
+					aiChatManager.markJobsReviewed([job.jobId])
+				},
+				{ threshold: 0.5 }
+			)
+			observer.observe(row)
+			return () => observer.disconnect()
+		}
+	}
 	// Only unreviewed jobs feed the terminal readout: an outcome the user already
 	// saw must not resurface on the chip when a later job finishes.
 	const unreviewed = $derived(jobs.filter((j) => !j.reviewed))
@@ -95,58 +118,60 @@
 					text: `${jobs.length} job${jobs.length === 1 ? '' : 's'} executed`,
 					danger: false
 				}
-			if (approvalCount > 0)
-				return {
-					dot: dotClass('suspended'),
-					pulse: true,
-					text: `${approvalCount} approval`,
-					danger: false
-				}
-			if (runningCount > 0) {
-				if (runningCount === 1 && liveCount === 1) {
-					const job = jobs.find((j) => j.status === 'running')
+			switch (chatJobsAttention(jobs)) {
+				case 'suspended':
+					return {
+						dot: dotClass('suspended'),
+						pulse: true,
+						text: `${approvalCount} approval`,
+						danger: false
+					}
+				case 'running': {
+					if (runningCount === 1 && liveCount === 1) {
+						const job = jobs.find((j) => j.status === 'running')
+						return {
+							dot: dotClass('running'),
+							pulse: true,
+							text: job ? shortName(job.label) : '1 running',
+							danger: false
+						}
+					}
 					return {
 						dot: dotClass('running'),
 						pulse: true,
-						text: job ? shortName(job.label) : '1 running',
+						text: `${runningCount} running`,
 						danger: false
 					}
 				}
-				return {
-					dot: dotClass('running'),
-					pulse: true,
-					text: `${runningCount} running`,
-					danger: false
-				}
-			}
-			if (queuedCount > 0)
-				return {
-					dot: dotClass('queued'),
-					pulse: false,
-					text: `${queuedCount} queued`,
-					danger: false
-				}
-			if (failureCount > 0)
-				return {
-					dot: dotClass('failure'),
-					pulse: false,
-					text: `${failureCount} failed`,
-					danger: true
-				}
-			// All terminal, nothing unreviewed failed: green if anything unreviewed
-			// succeeded, else gray (only canceled left — a cancel isn't a success).
-			if (successCount > 0)
-				return {
-					dot: dotClass('success'),
-					pulse: false,
-					text: `${successCount} succeeded`,
-					danger: false
-				}
-			return {
-				dot: dotClass('canceled'),
-				pulse: false,
-				text: `${unreviewed.length} canceled`,
-				danger: false
+				case 'queued':
+					return {
+						dot: dotClass('queued'),
+						pulse: false,
+						text: `${queuedCount} queued`,
+						danger: false
+					}
+				case 'failure':
+					return {
+						dot: dotClass('failure'),
+						pulse: false,
+						text: `${failureCount} failed`,
+						danger: true
+					}
+				case 'success':
+					return {
+						dot: dotClass('success'),
+						pulse: false,
+						text: `${successCount} succeeded`,
+						danger: false
+					}
+				// Only canceled jobs are left unreviewed, and a cancel is not a success.
+				default:
+					return {
+						dot: dotClass('canceled'),
+						pulse: false,
+						text: `${unreviewed.length} canceled`,
+						danger: false
+					}
 			}
 		}
 	)
@@ -241,6 +266,7 @@
 
 	// --- Popover open state + auto-open on approval ---
 	let open = $state(false)
+	const listShown = $derived(inline ? inline.open : open)
 
 	// A job entering the approval state needs attention, so open the popover to
 	// surface its Approve action. Rising-edge only (a newly suspended job), so the
@@ -248,7 +274,10 @@
 	let prevApprovalCount = 0
 	$effect(() => {
 		const count = approvalCount
-		if (count > prevApprovalCount) open = true
+		if (count > prevApprovalCount) {
+			if (inline) untrack(() => inline.requestOpen())
+			else open = true
+		}
 		prevApprovalCount = count
 	})
 
@@ -323,24 +352,24 @@
 		rowTitle={(job) => job.label}
 		onPick={openRun}
 		itemHref={runHref}
-		placement={standalone ? 'top-end' : 'top-start'}
+		placement="top-end"
 		usePointerDownOutside
-		closeOnOtherPopoverOpen={!standalone}
-		triggerClass={standalone
-			? 'flex h-[34px] w-full items-center rounded-md border bg-surface-tertiary px-3 hover:bg-surface-hover'
-			: TOKEN_TRIGGER_CLASS}
-		maxHeightClass={standalone ? 'max-h-[50vh]' : 'max-h-[min(12rem,50vh)]'}
+		closeOnOtherPopoverOpen={false}
+		triggerClass="flex h-[34px] w-full items-center rounded-md border bg-surface-tertiary px-3 hover:bg-surface-hover"
+		maxHeightClass="max-h-[50vh]"
+		inline={!!inline}
+		{inlineLimit}
+		actionsShown={(job) =>
+			job.status === 'suspended' ? 'always' : isTerminal(job.status) ? 'never' : 'hover'}
 	>
 		{#snippet customTrigger()}
 			<span class="flex min-w-0 items-center gap-2 text-xs">
-				{#if standalone}
-					<span class="shrink-0 font-normal text-primary">Jobs</span>
-				{/if}
+				<span class="shrink-0 font-normal text-primary">Jobs</span>
 				<span
 					class={`size-[7px] shrink-0 rounded-full ${segment.dot} ${segment.pulse ? 'motion-safe:animate-pulse' : ''}`}
 				></span>
 				<span
-					class={`min-w-0 truncate font-normal ${runningJob ? 'text-2xs' : 'text-xs'} ${segment.danger ? 'text-red-500' : standalone ? 'text-primary' : 'text-secondary'}`}
+					class={`min-w-0 truncate font-normal ${runningJob ? 'text-2xs' : 'text-xs'} ${segment.danger ? 'text-red-500' : 'text-primary'}`}
 					title={runningJob?.label ?? undefined}
 					dir={runningJob ? 'rtl' : undefined}
 				>
@@ -359,7 +388,7 @@
 				{/if}
 				<ChevronUp
 					size={14}
-					class={`shrink-0 ${standalone ? 'text-secondary' : 'text-tertiary'} transition-transform duration-150 ${open ? 'rotate-180' : ''}`}
+					class={`shrink-0 text-secondary transition-transform duration-150 ${open ? 'rotate-180' : ''}`}
 				/>
 			</span>
 		{/snippet}
@@ -372,10 +401,12 @@
 			{:else}
 				<JobStatusIcon job={job.job} />
 			{/if}
-			<span class="min-w-0 grow truncate text-primary">{job.label}</span>
+			<span class="min-w-0 grow truncate text-primary" {@attach markSeenWhenShown(job)}
+				>{job.label}</span
+			>
 			<!-- Live rows are pinned on top with a ticking elapsed time and their Cancel/Approve
 			     buttons; a launch time there would leave the label no room in the popover. -->
-			{#if isTerminal(job.status)}
+			{#if isTerminal(job.status) && !inline}
 				<span
 					class="shrink-0 tabular-nums text-tertiary"
 					title={`Launched ${launchedFormat.format(job.createdAt)}`}
@@ -383,6 +414,8 @@
 					<TimeAgo date={new Date(job.createdAt).toISOString()} compact /> ago
 				</span>
 			{/if}
+		{/snippet}
+		{#snippet status(job)}
 			<span class="shrink-0 tabular-nums text-tertiary">{elapsedLabel(job)}</span>
 		{/snippet}
 		{#snippet actions(job)}
@@ -395,10 +428,13 @@
 				>
 			{/if}
 			{#if !isTerminal(job.status)}
+				<!-- The panel's rows have no room for a second labelled button. -->
 				<Button
 					unifiedSize="xs"
-					variant="accent"
+					variant={inline ? 'subtle' : 'accent'}
 					destructive
+					iconOnly={!!inline}
+					title={inline ? 'Cancel' : undefined}
 					startIcon={{ icon: TimerOff }}
 					on:click={() => aiChatManager.cancelJob(job.jobId)}>Cancel</Button
 				>

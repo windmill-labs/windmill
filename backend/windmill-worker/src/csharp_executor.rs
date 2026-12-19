@@ -414,7 +414,10 @@ fn write_cs_sources(code: &str, dir: &str, lines_to_remove: Vec<usize>) -> anyho
     let code = remove_lines_from_text(code, lines_to_remove);
     write_file(dir, "Script.cs", code.as_str())?;
 
-    let sig_meta = windmill_parser_csharp::parse_csharp_sig_meta(code.as_str())?;
+    let sig_meta = windmill_parse_helper::csharp_signature_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        code.as_str(),
+    )?;
     let args = &sig_meta.main_sig.args;
     let class_name = sig_meta.class_name.unwrap_or("Script".to_string());
     let otyp = |x: &windmill_parser::Arg| {

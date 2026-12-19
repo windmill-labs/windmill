@@ -12,6 +12,7 @@
 	import { resource as asyncResource } from 'runed'
 	import {
 		canTestUnsaved,
+		connectionTestTargets,
 		testUnsavedResource,
 		type ConnectionTestResult
 	} from '$lib/components/resourceConnectionTest'
@@ -117,6 +118,11 @@
 		!!resource && !useString && canTestUnsaved(resource.type, resource.value)
 	)
 	const allSecrets = $derived(secretFields.every((f) => (secrets[f.field] ?? '').length > 0))
+	// The AI prepared these addresses, and the test hands the secrets to them: named next to the
+	// buttons that send them, as the user has edited them.
+	const testTargets = $derived(
+		resource && testable ? connectionTestTargets(resource.type, submittedFields() ?? {}) : []
+	)
 	function unsavedValue(): Record<string, unknown> {
 		return { ...submittedFields(), ...$state.snapshot(secrets) }
 	}
@@ -137,7 +143,8 @@
 			const result = await testUnsavedResource({
 				workspace: request.workspace,
 				resourceType: resource.type,
-				value
+				value,
+				literal: true
 			})
 			if (result) unsavedTest = { of: JSON.stringify(value), result }
 		} catch (e) {
@@ -401,7 +408,9 @@
 
 			<div class="flex flex-col gap-1">
 				<span class="text-xs font-semibold text-emphasis">
-					{resource ? 'Saved as a draft of the resource' : 'Saved as a draft of the secret variable'}
+					{resource
+						? 'Saved as a draft of the resource'
+						: 'Saved as a draft of the secret variable'}
 				</span>
 				<Path
 					kind={resource ? 'resource' : 'variable'}
@@ -451,6 +460,20 @@
 						Fix it and try again, or keep it as is. Ask the AI what the error means.
 					</p>
 				</div>
+			{/if}
+
+			{#if testTargets.length > 0}
+				<p class="flex items-start gap-1 text-2xs text-secondary">
+					<PlugZap class="mt-0.5 h-3 w-3 shrink-0" />
+					<span>
+						The test sends these secrets to
+						{#each testTargets as target, i (i)}
+							{#if i > 0},
+							{/if}
+							<span class="break-all font-mono font-semibold text-emphasis">{target}</span>
+						{/each}. Check {testTargets.length > 1 ? 'these are' : 'this is'} your provider's.
+					</span>
+				</p>
 			{/if}
 
 			{#if testResult && !saveError && !checkError}

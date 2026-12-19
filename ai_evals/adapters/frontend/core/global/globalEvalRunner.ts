@@ -57,11 +57,11 @@ import type { GlobalDraftState } from "../../../../core/validators";
 import type { WindmillBackendSettings } from "../../../../core/windmillBackendSettings";
 import {
   registerBenchmarkAiModels,
-  unregisterBenchmarkWorkspaceRunnables,
+  unregisterBenchmarkAiModels,
   type BenchmarkWorkspaceRunnables,
 } from "../../mockBackend";
 import { createRealWorkspace } from "./realWorkspace";
-import { runEval } from "../shared";
+import { runEval } from "../shared/baseEvalRunner";
 import type { TokenUsage, ToolCallDetail } from "../shared/types";
 
 const MUTATING_GLOBAL_TOOLS = new Set([
@@ -358,9 +358,7 @@ export async function runGlobalEval(
         model,
         workspace: workspaceRoot,
         provider: options.provider,
-        backend: realWorkspace.backend,
-        caseId: options.runContext?.caseId,
-        attempt: options.runContext?.attempt,
+        backend: options.backend,
       },
     });
 
@@ -394,7 +392,7 @@ export async function runGlobalEval(
     clearGlobalDrafts(workspaceRoot);
     clearLiveEditorDrafts(workspaceRoot, options.liveEditorDrafts ?? []);
     seedOperatorSettings(workspaceRoot, undefined);
-    unregisterBenchmarkWorkspaceRunnables(workspaceRoot);
+    unregisterBenchmarkAiModels(workspaceRoot);
     await realWorkspace.dispose();
   }
 }

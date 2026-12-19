@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.name AS \"name!\", m.params AS \"params!\", m.body AS \"body!\",\n                  m.is_table_macro AS \"is_table_macro!\", m.provider_path AS \"provider_path!\",\n                  m.publisher_allowed AS \"publisher_allowed!\"\n           FROM macro_definition m\n           WHERE m.workspace_id = $1\n             AND EXISTS (\n                SELECT 1 FROM script s\n                WHERE s.workspace_id = m.workspace_id\n                  AND s.path = m.provider_path\n                  AND s.archived = false\n                  AND s.deleted = false\n             )\n           ORDER BY m.provider_path, m.name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "params!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "body!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "is_table_macro!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 4,
+        "name": "provider_path!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 5,
+        "name": "publisher_allowed!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "e26c88cd53ef091981ff55ebe548c8af54ab39ee29f2998f9abad028239165e4"
+}

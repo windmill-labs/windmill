@@ -1617,13 +1617,23 @@ fn plan_document(
         let id_changes = p.differs("slack_oauth_client_id", &id);
         let secret_changes = p.differs("slack_oauth_client_secret", &secret);
         if id_changes || secret_changes {
+            let connected = p.current.get("slack_team_id").is_some_and(|t| !t.is_null());
+            let set = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty());
+            if connected && (id_changes || !set(&id) || !set(&secret)) {
+                p.warnings.push(
+                    "Slack is connected: a connection made with the workspace's previous Slack \
+                     app is removed with it (its command script, bot token and agent channels), \
+                     and one made through another app stays on that app. Connect Slack again to \
+                     connect through the workspace's app."
+                        .to_string(),
+                );
+            }
             if id_changes {
                 p.record("slack_oauth_client_id", id.clone());
             }
             if secret_changes {
                 p.record("slack_oauth_client_secret", secret.clone());
             }
-            let set = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty());
             if set(&id) && set(&secret) {
                 p.write(
                     Target::Edit(SettingsEdit::SetSlackOAuth),

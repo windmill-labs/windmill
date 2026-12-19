@@ -609,15 +609,7 @@ class TestGitSync(GitSyncTestBase):
         resource_path = self._setup_git_sync_resource(repo_name)
         self._configure_single_repo_sync(resource_path, include_type=["script"])
 
-        initial_count = self._client.count_deployment_callback_jobs()
-        script_path = f"u/admin/{unique_name('commit_msg')}"
-        self._client.create_script(
-            path=script_path,
-            content=ts_script("return 'msg'"),
-            language="bun",
-        )
-        self._client.wait_for_sync_jobs(initial_count, min_new=1)
-        time.sleep(3)
+        self._deploy_seed_script("commit_msg")
 
         repo_dir = self._clone_repo(repo_name)
         commit_msg = self._get_last_commit_message(repo_dir)

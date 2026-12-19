@@ -5,7 +5,8 @@
 // does not keep sends nothing.
 import type { AISessionBackupPush } from '$lib/gen'
 import { orderedJsonStringify } from '$lib/utils'
-import type { Session } from './sessionState.svelte'
+import type { Session, SessionPreviewTab } from './sessionState.svelte'
+import { isOwnTabUrl } from './previewRouter'
 import type { ArtifactVersion, PersistedArtifact } from '../copilot/chat/artifacts/artifactsDB'
 
 /** What the backup remembers of a session after a successful push. */
@@ -120,6 +121,134 @@ export function sessionHead(s: Session): SessionHead {
 	if (s.previewSize !== undefined) head.previewSize = s.previewSize
 	if (s.lastStateChangeAt !== undefined) head.lastStateChangeAt = s.lastStateChangeAt
 	return head
+}
+
+/** Fields only this browser's own turns write, which a restored record must not bring along: the
+ * jobs it polls (a workspace and job id), notes prepended to the next turn as the model's own
+ * context, and provider content replayed verbatim (`_anthropicContent`, thinking blocks). */
+const LOCAL_CHAT_FIELDS = ['backgroundJobs', 'modelNotes']
+const REPLAYED_MESSAGE_FIELDS = ['reasoning_content']
+
+const OPEN_CARDS = ['userQuestion', 'secretRequest', 'approvalRequest', 'runForm']
+
+/** A transcript row restored without a card still waiting on the user: nothing is waiting on it
+ * after a restore, so it is closed as canceled rather than answerable. A record the older cipher
+ * opened may not be this user's own (whoever holds the workspace key can write one), so its
+ * approvals are not carried over either: a host allowed on a card (`allowedTarget(s)`), or named
+ * in a user row, which `fromBackup` excludes. */
+function restoredRow(m: unknown, olderCipher: boolean): unknown {
+	if (!m || typeof m !== 'object') return m
+	const row: Record<string, unknown> = { ...(m as Record<string, unknown>) }
+	if (row.role === 'user') return olderCipher ? { ...row, fromBackup: true } : row
+	if (row.role !== 'tool') return row
+	if (olderCipher) {
+		delete row.allowedTarget
+		delete row.allowedTargets
+	}
+	if (row.isLoading || row.needsConfirmation || row.isQueued) {
+		row.isLoading = false
+		row.isQueued = false
+		row.needsConfirmation = false
+		delete row.askedTargets
+		for (const k of OPEN_CARDS) {
+			const card = row[k]
+			if (card && typeof card === 'object') row[k] = { ...card, canceled: true }
+		}
+		const scope = row.outOfScope as Record<string, unknown> | undefined
+		if (scope && typeof scope === 'object' && !scope.decision) delete row.outOfScope
+	}
+	return row
+}
+
+/** A chat record from a backup, without what only the browser that wrote it may trust: the
+ * provider sees its plain messages, rebuilt the way a chat from before replay was. */
+export function chatFromBackup<T extends Record<string, unknown>>(
+	record: T,
+	{ olderCipher = true }: { olderCipher?: boolean } = {}
+): T {
+	const chat: Record<string, unknown> = { ...record }
+	for (const k of LOCAL_CHAT_FIELDS) delete chat[k]
+	if (Array.isArray(chat.displayMessages)) {
+		chat.displayMessages = chat.displayMessages.map((m) => restoredRow(m, olderCipher))
+	}
+	if (Array.isArray(chat.actualMessages)) {
+		chat.actualMessages = chat.actualMessages.map((m) => {
+			if (!m || typeof m !== 'object') return m
+			return Object.fromEntries(
+				Object.entries(m).filter(
+					([k]) => !k.startsWith('_') && !REPLAYED_MESSAGE_FIELDS.includes(k)
+				)
+			)
+		})
+	}
+	return chat as T
+}
+
+/**
+ * The session a backed-up head describes: `sessionHead`'s fields, each checked for its type,
+ * and nothing else. The stored object is not only ever written by this browser, so a field
+ * the push side does not write (`direct_in`, `workMode`, `workingIn`, `model`, ...) is dropped
+ * and the restored session takes a new session's default for it. Undefined for a malformed head.
+ */
+export function sessionFromHead(
+	head: Record<string, unknown>,
+	expect: { id: string; workspaceId: string }
+): SessionHead | undefined {
+	if (head.id !== expect.id || head.workspace_id !== expect.workspaceId) return undefined
+	if (!isFiniteNumber(head.createdAt)) return undefined
+	const s: SessionHead = {
+		id: expect.id,
+		workspace_id: expect.workspaceId,
+		createdAt: head.createdAt
+	}
+	if (typeof head.chatId === 'string') s.chatId = head.chatId
+	if (typeof head.summary === 'string') s.summary = head.summary
+	if (
+		head.summarySource === 'placeholder' ||
+		head.summarySource === 'generated' ||
+		head.summarySource === 'manual'
+	) {
+		s.summarySource = head.summarySource
+	}
+	if (typeof head.archived === 'boolean') s.archived = head.archived
+	if (typeof head.archivedByWorkspace === 'boolean')
+		s.archivedByWorkspace = head.archivedByWorkspace
+	if (head.pinned === true) s.pinned = true
+	// A key of SESSION_ICONS; an unknown one draws none.
+	if (typeof head.icon === 'string' && /^[a-z][a-z0-9-]{0,31}$/i.test(head.icon)) {
+		s.icon = head.icon
+	}
+	if (isFiniteNumber(head.moves)) s.moves = head.moves
+	if (Array.isArray(head.previewTabs)) s.previewTabs = restoredTabs(head.previewTabs)
+	if (typeof head.activePreviewTabId === 'string') s.activePreviewTabId = head.activePreviewTabId
+	if (typeof head.previewCollapsed === 'boolean') s.previewCollapsed = head.previewCollapsed
+	if (isFiniteNumber(head.previewSize) && head.previewSize >= 0 && head.previewSize <= 100) {
+		s.previewSize = head.previewSize
+	}
+	if (isFiniteNumber(head.lastStateChangeAt)) s.lastStateChangeAt = head.lastStateChangeAt
+	return s
+}
+
+function isFiniteNumber(v: unknown): v is number {
+	return typeof v === 'number' && Number.isFinite(v)
+}
+
+function restoredTabs(raw: unknown[]): SessionPreviewTab[] {
+	const tabs: SessionPreviewTab[] = []
+	for (const r of raw) {
+		if (!r || typeof r !== 'object') continue
+		const t = r as Record<string, unknown>
+		if (typeof t.id !== 'string' || !isOwnTabUrl(t.url)) continue
+		const loc = t.loc === undefined || t.loc === '' ? t.url : t.loc
+		if (!isOwnTabUrl(loc)) continue
+		const tab: SessionPreviewTab = { id: t.id, url: t.url, loc }
+		if (typeof t.friendlyLabel === 'string') tab.friendlyLabel = t.friendlyLabel
+		if (typeof t.friendlyPath === 'string') tab.friendlyPath = t.friendlyPath
+		if (typeof t.editorNamed === 'boolean') tab.editorNamed = t.editorNamed
+		if (typeof t.agentEditor === 'boolean') tab.agentEditor = t.agentEditor
+		tabs.push(tab)
+	}
+	return tabs
 }
 
 export function headSig(s: Session): string {

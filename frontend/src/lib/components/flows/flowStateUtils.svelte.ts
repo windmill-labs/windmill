@@ -348,7 +348,7 @@ export async function createScriptFromInlineScript(
 
 	const availablePath = await findNextAvailablePath(path, workspace)
 
-	const hash = await ScriptService.createScript({
+	await ScriptService.createScript({
 		workspace: workspace ?? get(workspaceStore)!,
 		requestBody: {
 			path: availablePath,
@@ -363,11 +363,14 @@ export async function createScriptFromInlineScript(
 		}
 	})
 
+	// Not pinned to the new version's hash: the hash covers the version history and the deployer,
+	// so the same script deployed to another workspace gets another hash, and a flow carrying the
+	// pin there (git sync, `wmill sync push`) fails with "script not found".
 	return pickScript(
 		availablePath,
 		flowModule.summary ?? '',
 		flowModule.id,
-		hash,
+		undefined,
 		undefined,
 		workspace
 	)

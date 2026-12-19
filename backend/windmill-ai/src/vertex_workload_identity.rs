@@ -255,7 +255,7 @@ async fn parse_response<T: serde::de::DeserializeOwned>(
 ) -> Result<T, Error> {
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::retry::read_error_body(response).await;
         return Err(Error::BadRequest(format!(
             "{what} failed with status {status}: {body}"
         )));

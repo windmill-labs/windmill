@@ -123,6 +123,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+
 # Ansible
 
 Windmill runs Ansible playbooks with \`ansible-playbook\`. A script is a single YAML
@@ -291,6 +293,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+
 # Bash
 
 ## Structure
@@ -419,6 +423,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+
 # BigQuery
 
 Arguments use \`@name\` syntax.
@@ -540,6 +546,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+
 # TypeScript (Bun)
 
 Bun runtime with full npm ecosystem and fastest execution. **Bun is the default and preferred TypeScript runtime** — choose it for any TypeScript script unless there is a major reason to use Deno for that specific use-case.
@@ -644,6 +652,27 @@ const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
 \`anthropic\` gives options for \`@anthropic-ai/sdk\`; every other provider (\`azure_openai\`, \`mistral\`, \`groq\`, \`openrouter\`, \`customai\`, …) gives options for \`openai\`. For a Claude model on \`azure_foundry\`, pass \`"anthropic"\` as the second argument and use \`@anthropic-ai/sdk\`. The model is one the workspace enables.
 
 With the Vercel AI SDK, \`getVercelAiSettingsConnection\` takes the same arguments and gives options for \`createOpenAI\` / \`createAnthropic\`. With LangChain, spread \`getLangchainAiSettingsConnection\` into \`ChatOpenAI\` / \`ChatAnthropic\`: \`new ChatAnthropic({ model, ...wmill.getLangchainAiSettingsConnection("anthropic") })\`.
+
+To let whoever runs the script pick the provider, model and credentials (the workspace models or one of their AI resources), type a parameter \`wmill.AiProvider\`. \`wmill.getAiConnection\` then gives the library the pick speaks, its options and the model; handle both libraries:
+
+\`\`\`typescript
+export async function main(llm: wmill.AiProvider, question: string) {
+  const conn = wmill.getAiConnection(llm);
+  if (conn.api === "anthropic") {
+    const msg = await new Anthropic(conn.options).messages.create({
+      model: conn.model,
+      max_tokens: 1024,
+      messages: [{ role: "user", content: question }],
+    });
+    return msg.content;
+  }
+  const res = await new OpenAI(conn.options).chat.completions.create({
+    model: conn.model,
+    messages: [{ role: "user", content: question }],
+  });
+  return res.choices[0].message.content;
+}
+\`\`\`
 
 ## S3 Object Operations
 
@@ -1107,6 +1136,28 @@ getAiSettingsConnection<
   P extends AiSettingsProvider,
   L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
 >(provider: P, library?: L): L extends "anthropic" ? AnthropicConnection : OpenAiConnection
+
+/**
+ * The client library and options for an \`AiProvider\` input, whatever the runner picked: the
+ * workspace models (through the AI settings, with their limits) or one of their AI resources
+ * (straight to the provider). \`api\` is \`anthropic\` for Anthropic and for Claude on Azure
+ * Foundry, \`openai\` for every other provider, so a script handles both.
+ * @example
+ * export async function main(llm: wmill.AiProvider, question: string) {
+ *   const conn = wmill.getAiConnection(llm);
+ *   if (conn.api === "anthropic") {
+ *     const msg = await new Anthropic(conn.options).messages.create({
+ *       model: conn.model, max_tokens: 1024, messages: [{ role: "user", content: question }],
+ *     });
+ *     return msg.content;
+ *   }
+ *   const res = await new OpenAI(conn.options).chat.completions.create({
+ *     model: conn.model, messages: [{ role: "user", content: question }],
+ *   });
+ *   return res.choices[0].message.content;
+ * }
+ */
+getAiConnection(llm: AiProvider): AiConnection
 
 /**
  * \`getAiSettingsConnection\` laid out for the Vercel AI SDK: \`@ai-sdk/anthropic\` for
@@ -1488,6 +1539,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+
 # TypeScript (Bun Native)
 
 Native TypeScript execution. Native scripts are Bun scripts that run on the native worker — a lightweight V8 isolate that exposes \`fetch\` and the JavaScript standard library — and can be heavily parallelized. Every script MUST start with \`//native\` on its first line so Windmill routes it to the native worker; without it the exact same script runs on the regular Bun worker. You may import npm packages and other Windmill scripts (e.g. \`./helper.ts\`) — imports are resolved and bundled just like a regular Bun script — as long as everything (your code and its dependencies) relies only on \`fetch\` and the standard library. Libraries that need Node/Bun runtime APIs (filesystem, \`node:*\` modules, child processes, native addons) will not work on the native worker; use the regular \`bun\` language for those.
@@ -1603,6 +1656,27 @@ const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
 \`anthropic\` gives options for \`@anthropic-ai/sdk\`; every other provider (\`azure_openai\`, \`mistral\`, \`groq\`, \`openrouter\`, \`customai\`, …) gives options for \`openai\`. For a Claude model on \`azure_foundry\`, pass \`"anthropic"\` as the second argument and use \`@anthropic-ai/sdk\`. The model is one the workspace enables.
 
 With the Vercel AI SDK, \`getVercelAiSettingsConnection\` takes the same arguments and gives options for \`createOpenAI\` / \`createAnthropic\`. With LangChain, spread \`getLangchainAiSettingsConnection\` into \`ChatOpenAI\` / \`ChatAnthropic\`: \`new ChatAnthropic({ model, ...wmill.getLangchainAiSettingsConnection("anthropic") })\`.
+
+To let whoever runs the script pick the provider, model and credentials (the workspace models or one of their AI resources), type a parameter \`wmill.AiProvider\`. \`wmill.getAiConnection\` then gives the library the pick speaks, its options and the model; handle both libraries:
+
+\`\`\`typescript
+export async function main(llm: wmill.AiProvider, question: string) {
+  const conn = wmill.getAiConnection(llm);
+  if (conn.api === "anthropic") {
+    const msg = await new Anthropic(conn.options).messages.create({
+      model: conn.model,
+      max_tokens: 1024,
+      messages: [{ role: "user", content: question }],
+    });
+    return msg.content;
+  }
+  const res = await new OpenAI(conn.options).chat.completions.create({
+    model: conn.model,
+    messages: [{ role: "user", content: question }],
+  });
+  return res.choices[0].message.content;
+}
+\`\`\`
 
 ## S3 Object Operations
 
@@ -2068,6 +2142,28 @@ getAiSettingsConnection<
   P extends AiSettingsProvider,
   L extends "openai" | "anthropic" = P extends "anthropic" ? "anthropic" : "openai"
 >(provider: P, library?: L): L extends "anthropic" ? AnthropicConnection : OpenAiConnection
+
+/**
+ * The client library and options for an \`AiProvider\` input, whatever the runner picked: the
+ * workspace models (through the AI settings, with their limits) or one of their AI resources
+ * (straight to the provider). \`api\` is \`anthropic\` for Anthropic and for Claude on Azure
+ * Foundry, \`openai\` for every other provider, so a script handles both.
+ * @example
+ * export async function main(llm: wmill.AiProvider, question: string) {
+ *   const conn = wmill.getAiConnection(llm);
+ *   if (conn.api === "anthropic") {
+ *     const msg = await new Anthropic(conn.options).messages.create({
+ *       model: conn.model, max_tokens: 1024, messages: [{ role: "user", content: question }],
+ *     });
+ *     return msg.content;
+ *   }
+ *   const res = await new OpenAI(conn.options).chat.completions.create({
+ *     model: conn.model, messages: [{ role: "user", content: question }],
+ *   });
+ *   return res.choices[0].message.content;
+ * }
+ */
+getAiConnection(llm: AiProvider): AiConnection
 
 /**
  * \`getAiSettingsConnection\` laid out for the Vercel AI SDK: \`@ai-sdk/anthropic\` for
@@ -2449,6 +2545,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+
 # C#
 
 The script must contain a public static \`Main\` method inside a class:
@@ -2569,6 +2667,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+
 # TypeScript (Deno)
 
 Deno runtime with npm support via \`npm:\` prefix and native Deno libraries.
@@ -2643,6 +2743,27 @@ const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
 \`anthropic\` gives options for \`@anthropic-ai/sdk\`; every other provider (\`azure_openai\`, \`mistral\`, \`groq\`, \`openrouter\`, \`customai\`, …) gives options for \`openai\`. For a Claude model on \`azure_foundry\`, pass \`"anthropic"\` as the second argument and use \`@anthropic-ai/sdk\`. The model is one the workspace enables.
 
 With the Vercel AI SDK, \`getVercelAiSettingsConnection\` takes the same arguments and gives options for \`createOpenAI\` / \`createAnthropic\`. With LangChain, spread \`getLangchainAiSettingsConnection\` into \`ChatOpenAI\` / \`ChatAnthropic\`: \`new ChatAnthropic({ model, ...wmill.getLangchainAiSettingsConnection("anthropic") })\`.
+
+To let whoever runs the script pick the provider, model and credentials (the workspace models or one of their AI resources), type a parameter \`wmill.AiProvider\`. \`wmill.getAiConnection\` then gives the library the pick speaks, its options and the model; handle both libraries:
+
+\`\`\`typescript
+export async function main(llm: wmill.AiProvider, question: string) {
+  const conn = wmill.getAiConnection(llm);
+  if (conn.api === "anthropic") {
+    const msg = await new Anthropic(conn.options).messages.create({
+      model: conn.model,
+      max_tokens: 1024,
+      messages: [{ role: "user", content: question }],
+    });
+    return msg.content;
+  }
+  const res = await new OpenAI(conn.options).chat.completions.create({
+    model: conn.model,
+    messages: [{ role: "user", content: question }],
+  });
+  return res.choices[0].message.content;
+}
+\`\`\`
 
 ## Preprocessor Scripts
 
@@ -3140,6 +3261,28 @@ getAiSettingsConnection<
 >(provider: P, library?: L): L extends "anthropic" ? AnthropicConnection : OpenAiConnection
 
 /**
+ * The client library and options for an \`AiProvider\` input, whatever the runner picked: the
+ * workspace models (through the AI settings, with their limits) or one of their AI resources
+ * (straight to the provider). \`api\` is \`anthropic\` for Anthropic and for Claude on Azure
+ * Foundry, \`openai\` for every other provider, so a script handles both.
+ * @example
+ * export async function main(llm: wmill.AiProvider, question: string) {
+ *   const conn = wmill.getAiConnection(llm);
+ *   if (conn.api === "anthropic") {
+ *     const msg = await new Anthropic(conn.options).messages.create({
+ *       model: conn.model, max_tokens: 1024, messages: [{ role: "user", content: question }],
+ *     });
+ *     return msg.content;
+ *   }
+ *   const res = await new OpenAI(conn.options).chat.completions.create({
+ *     model: conn.model, messages: [{ role: "user", content: question }],
+ *   });
+ *   return res.choices[0].message.content;
+ * }
+ */
+getAiConnection(llm: AiProvider): AiConnection
+
+/**
  * \`getAiSettingsConnection\` laid out for the Vercel AI SDK: \`@ai-sdk/anthropic\` for
  * \`anthropic\`, \`@ai-sdk/openai\` for every other provider; \`library\` overrides that.
  * @example
@@ -3519,6 +3662,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+
 # DuckDB
 
 Arguments are defined with comments and used with \`$name\` syntax:
@@ -3673,6 +3818,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+
 # Go
 
 ## Structure
@@ -3810,6 +3957,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+
 # GraphQL
 
 ## Structure
@@ -3934,6 +4083,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+
 # Java
 
 The script must contain a Main public class with a \`public static main()\` method:
@@ -4050,6 +4201,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
+
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # Microsoft SQL Server (MSSQL)
 
@@ -4171,6 +4324,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+
 # MySQL
 
 Arguments use \`?\` placeholders.
@@ -4291,6 +4446,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
+
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # PHP
 
@@ -4428,6 +4585,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+
 # PostgreSQL
 
 Arguments are obtained directly in the statement with \`$1::{type}\`, \`$2::{type}\`, etc.
@@ -4546,6 +4705,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
+
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # PowerShell
 
@@ -4681,6 +4842,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+
 # Python
 
 ## Structure
@@ -4791,6 +4954,22 @@ anthropic_client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
 \`\`\`
 
 \`anthropic\` gives arguments for \`anthropic.Anthropic\`; every other provider (\`azure_openai\`, \`mistral\`, \`groq\`, \`openrouter\`, \`customai\`, …) gives arguments for \`openai.OpenAI\`. For a Claude model on \`azure_foundry\`, pass \`"anthropic"\` as the second argument and use \`anthropic.Anthropic\`. The model is one the workspace enables.
+
+To let whoever runs the script pick the provider, model and credentials (the workspace models or one of their AI resources), type a parameter \`wmill.AiProvider\`. \`wmill.get_ai_connection\` then gives the library the pick speaks, its options and the model; handle both libraries:
+
+\`\`\`python
+def main(llm: wmill.AiProvider, question: str):
+    conn = wmill.get_ai_connection(llm)
+    if conn["api"] == "anthropic":
+        msg = Anthropic(**conn["options"]).messages.create(
+            model=conn["model"], max_tokens=1024, messages=[{"role": "user", "content": question}]
+        )
+        return msg.content[0].text
+    res = OpenAI(**conn["options"]).chat.completions.create(
+        model=conn["model"], messages=[{"role": "user", "content": question}]
+    )
+    return res.choices[0].message.content
+\`\`\`
 
 ## S3 Object Operations
 
@@ -4998,6 +5177,13 @@ def get_id_token(audience: str, expires_in: int | None = None) -> str
 #     >>> client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
 #     >>> client = Anthropic(**wmill.get_ai_settings_connection("azure_foundry", "anthropic"))
 def get_ai_settings_connection(provider: AiSettingsProvider, library: Optional[Literal['openai', 'anthropic']] = None) -> dict
+
+# The client library and keyword arguments for an \`\`AiProvider\`\` input, whatever the
+# runner picked: the workspace models (through the AI settings, with their limits) or one
+# of their AI resources (straight to the provider). \`\`api\`\` is \`\`anthropic\`\` for Anthropic
+# and for Claude on Azure Foundry, \`\`openai\`\` for every other provider. \`\`model\`\` is the picked
+# model.
+def get_ai_connection(llm: AiProvider) -> dict
 
 # Get the status of a job.
 # 
@@ -5778,6 +5964,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+
 # R
 
 ## Structure
@@ -5979,6 +6167,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
 
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+
 # Rust
 
 ## Structure
@@ -6132,6 +6322,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
+
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 
 # Snowflake
 
@@ -6530,7 +6722,8 @@ is faster, cheaper, and its answers have a fixed shape.
 
 - \`provider.kind\` is \`typesafe\` (\`model\` \`jev-latest\` unless a version is pinned), \`cloudflare\`
   (\`model\` \`clef\`, or \`clef-flash\` for faster answers), \`openai\` (\`model\` \`gpt-6-luna\`, never a
-  chat model) or \`googleai\` (\`model\` \`gemini-decision-1\`, never a chat model); the resource is of
+  chat model) or \`googleai\` (\`model\` \`gemini-decision-2\`, or \`gemini-decision-1\` for flows tuned
+  against its probabilities, never a chat model); the resource is of
   that same type. On \`"resource": "$ai_settings"\`, only \`openai\` with \`gpt-6-luna\`, when the
   workspace AI settings enable it; as for an agent, a restricted job token must include \`ai:write\`
 - \`state\` is the content to evaluate: usually a text, such as the message to classify. To combine
@@ -7461,9 +7654,9 @@ or an image, inline as a PNG, JPEG or WebP data URL of at most 64 KB (SVG is ref
 
 ## Sandbox isolation and frontend API access
 
-New apps are sandboxed: the frontend is isolated from the viewer's own Windmill session and reaches Windmill only through its backend runnables, plus whatever frontend API scopes the app declares, which each viewer approves before the app runs. With isolation turned off, the frontend runs with the viewer's full session. The scopes are \`jobs:run\`, \`jobs:read\`, \`resources:read\`, \`variables:read\`, \`flow_conversations:read\` and \`flow_conversations:write\`; grant only the ones the frontend calls. The viewer's identity needs no scope: it is in \`window.ctx\`, and whoami works with any of them.
+New apps always run isolated, full-code and low-code alike: the frontend is isolated from the viewer's own Windmill session and reaches Windmill only through its backend runnables, plus whatever frontend API scopes the app declares, which each viewer approves before the app runs (a low-code app reaches it through its components). Only an app that was not isolated when this rule came in may turn isolation off; its frontend then runs with the viewer's full session. The scopes are \`jobs:run\`, \`jobs:read\`, \`resources:read\`, \`variables:read\`, \`flow_conversations:read\` and \`flow_conversations:write\`; grant only the ones the frontend calls. The viewer's identity needs no scope: it is in \`window.ctx\`, and whoami works with any of them.
 
-Inside the sandbox, IndexedDB is unavailable, third-party sign-in and OAuth redirects fail, and requests to other services carry \`Origin: null\`, which an API that checks the origin rejects. Work around these first: call the service from a backend runnable, keep state in a data table or \`localStorage\`, or grant the frontend API scope the code needs. Suggest turning isolation off only when none of that works, and say plainly that it is a security risk: the app's code, and any XSS bug in it, then runs with the full Windmill permissions of everyone who opens the app.
+Inside the sandbox, IndexedDB is unavailable, third-party sign-in and OAuth redirects fail, and requests to other services carry \`Origin: null\`, which an API that checks the origin rejects. Work around these first: call the service from a backend runnable, keep state in a data table or \`localStorage\`, or grant the frontend API scope the code needs. Web Workers work, including those started from \`blob:\` URLs (as MapLibre does), but \`SharedWorker\` throws in Chrome and Firefox, and a module worker started from a \`blob:\` URL cannot resolve relative imports: use absolute URLs there. A new app cannot turn isolation off. For an older app, suggest turning it off only when none of that works, and say plainly that it is a security risk: the app's code, and any XSS bug in it, then runs with the full Windmill permissions of everyone who opens the app.
 In \`raw_app.yaml\`:
 
 \`\`\`yaml
@@ -7471,7 +7664,7 @@ sandbox: true
 frontend_api: [jobs:run]
 \`\`\`
 
-A file with a \`sandbox\` key states both settings: \`sandbox: false\` turns isolation off, and a missing \`frontend_api\` means no scopes. A file without the key leaves the deployed app's isolation and scopes as they are, so removing \`sandbox: true\` does not unsandbox it. \`frontend_api\` needs \`sandbox: true\`; the push fails otherwise.
+A file with a \`sandbox\` key states both settings: \`sandbox: false\` turns isolation off, which only an app that was not isolated when new apps started running isolated accepts (the push refuses it for any other app, before uploading), and a missing \`frontend_api\` means no scopes. A new app pushed without the key runs isolated, and the push says so in one line. A file without the key leaves the deployed app's isolation and scopes as they are, so removing \`sandbox: true\` does not unsandbox it. \`frontend_api\` needs \`sandbox: true\`; the push fails otherwise.
 
 ## Reading data as the viewer
 
@@ -7578,7 +7771,7 @@ The runnable receives:
 - \`raw_email\` — the raw RFC 822 message as a string, **or** an S3 object (\`{ s3: "windmill_emails/<job_id>/raw.eml" }\`) if the message exceeds 1 MiB.
 - \`email_extra_args\` (optional, only when sender appended \`+key=value\` extras) — a flat object of the parsed extras.
 
-With a preprocessor, all of the above are nested under \`event\` along with \`event.kind = "email"\` and \`event.trigger_path\` (the trigger's path). Without a preprocessor, \`trigger_path\` is **not** exposed — add a preprocessor if you need it.
+With a preprocessor, all of the above are nested under \`event\` along with \`event.kind = "email"\` and \`event.trigger_path\` (the trigger's path). Without a preprocessor, declare a \`wm_event_meta\` argument to receive \`kind\` and \`trigger_path\`.
 
 ### Attachments are S3 objects
 
@@ -9435,10 +9628,10 @@ flow related commands
   - \`-d --data <data:string>\` - Inputs specified as a JSON string or a file using @<filename> or stdin using @-. A resource argument is the bare string $res:<path> as its whole value, and a variable argument is the bare string $var:<path> — not an object wrapper keyed on $res/$var, and not a plain path.
   - \`-s --silent\` - Do not ouput anything other then the final output. Useful for scripting.
   - \`--tag <tag:string>\` - Override the worker tag the run is dispatched to (e.g. to route it to dev workers instead of the flow's default tag).
-- \`flow preview <flow_path:string>\` - preview a local flow without deploying it. <flow_path> is the flow's Windmill path (f/x/my_flow), its .flow/__flow folder or its flow.yaml. Runs the flow definition from local files and uses local PathScripts by default. Pass --step <id> to run only one module in isolation (resolves nested steps inside branchone/branchall/forloopflow/whileloopflow plus the special preprocessor/failure modules; supported step types: rawscript, script, flow).
+- \`flow preview <flow_path:string>\` - preview a local flow without deploying it. <flow_path> is the flow's Windmill path (f/x/my_flow), its .flow/__flow folder or its flow.yaml. Runs the flow definition from local files and uses local PathScripts and local AI agent resource files (resource_type ai_agent) by default. Pass --step <id> to run only one module in isolation (resolves nested steps inside branchone/branchall/forloopflow/whileloopflow plus the special preprocessor/failure modules; supported step types: rawscript, script, flow).
   - \`-d --data <data:string>\` - Inputs specified as a JSON string or a file using @<filename> or stdin using @-. A resource argument is the bare string $res:<path> as its whole value, and a variable argument is the bare string $var:<path> — not an object wrapper keyed on $res/$var, and not a plain path.
   - \`-s --silent\` - Do not output anything other then the final output. Useful for scripting.
-  - \`--remote\` - Use deployed workspace scripts for PathScript steps instead of local files.
+  - \`--remote\` - Use deployed workspace scripts and AI agents instead of local files for PathScript steps and linked agent steps.
   - \`--step <step_id:string>\` - Run only the named step instead of the whole flow. Honors --data as the step's args and --remote / local-PathScript resolution the same way the full-flow preview does.
   - \`--tag <tag:string>\` - Override the worker tag the preview is dispatched to (e.g. to route it to dev workers instead of the flow's default tag).
   - \`--on-behalf-of <identity:string>\` - Run the preview as this user or group (an email, u/<username> or g/<group>) instead of yourself, e.g. to reproduce a run_on_behalf_of identity. Requires being an admin or a member of wm_deployers.

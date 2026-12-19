@@ -21,7 +21,7 @@
 	import FlowModuleHeader from './FlowModuleHeader.svelte'
 	import { getLatestHashForScript, scriptLangToEditorLang } from '$lib/scripts'
 	import PropPickerWrapper from '../propPicker/PropPickerWrapper.svelte'
-	import { getContext, onDestroy, tick, untrack } from 'svelte'
+	import { getContext, tick, untrack } from 'svelte'
 	import type { FlowEditorContext, FlowGraphAssetContext } from '../types'
 	import FlowModuleScript from './FlowModuleScript.svelte'
 	import FlowRunSettings from './FlowRunSettings.svelte'
@@ -87,7 +87,6 @@
 
 	const {
 		selectionManager,
-		currentEditor,
 		previewArgs,
 		flowStateStore,
 		flowStore,
@@ -210,7 +209,7 @@
 	let workspaceScriptTag: string | undefined = $state(undefined)
 	let workspaceScriptLang: ScriptLang | undefined = $state(undefined)
 	let diffMode = $state(false)
-	let diffButtons = $state<ButtonProp[]>([
+	const diffButtons: ButtonProp[] = [
 		{
 			text: 'Quit diff mode',
 			color: 'red',
@@ -218,7 +217,7 @@
 				hideDiffMode()
 			}
 		}
-	])
+	]
 
 	let editor: any | undefined = $state()
 	let diffEditor: DiffEditor | undefined = $state()
@@ -499,29 +498,6 @@
 		} else {
 			leftPanelSize = 100
 		}
-	})
-
-	$effect(() => {
-		editor &&
-			($currentEditor = {
-				type: 'script',
-				editor,
-				stepId: flowModule.id,
-				showDiffMode,
-				hideDiffMode,
-				diffMode,
-				lastDeployedCode,
-				setDiffOriginal: (code: string) => {
-					diffEditor?.setOriginal(code ?? '')
-				},
-				setDiffButtons: (buttons: ButtonProp[]) => {
-					diffButtons = buttons
-				}
-			})
-	})
-
-	onDestroy(() => {
-		$currentEditor = undefined
 	})
 
 	// Handle force test tab prop with animation

@@ -4,14 +4,14 @@ The single source of the AI guidance Windmill ships: what an agent needs to know
 itself to write flows, scripts, apps, pipelines, resources, triggers and schedules. Two consumers
 are built from it:
 
-- **the chat** (the frontend AI chat: flow, script, app and global modes), through the
+- **the chat** (the frontend AI chat), through the
   `$system_prompts` alias to `auto-generated/`;
 - **the CLI** (`wmill init` / `wmill refresh prompts`), as the skills embedded in
   `cli/src/guidance/skills.gen.ts`, next to the `AGENTS.wmill.md` template in
   `cli/src/guidance/core.ts`.
 
 The workspace MCP server (`backend/windmill-api/src/ai_session_tools/`) is a third reader, one step
-removed: it serves the global chat's own `get_instructions` texts and system prompt, rendered for
+removed: it serves the chat's own `get_instructions` texts and system prompt, rendered for
 an external client by `npm run gen:mcp-session` in `frontend/`. Rerun that after `generate.py`.
 
 Guidance written in one consumer only is guidance the other never gets. Write it here.
@@ -55,8 +55,6 @@ a CLI-only workflow file (`flow-cli.md`, `script-cli.md`, `raw-app-cli.md`).
 | rich results | `getDisplayPrompt()` | `rich-results` | `display-results.md`, `display-catalog.gen.md` (written by `npm run gen:display-catalog` in `frontend/` from the zod catalog) |
 | triggers, schedules, preview, CLI commands | — | same names | CLI only |
 
-The app chat embeds `RAW_APP_BASE` directly (`chat/app/core.ts`).
-
 ## Consumer fences
 
 A sentence that only one consumer should see stays in the shared file, fenced:
@@ -85,15 +83,13 @@ file used as `cli_intro` reads better than a file that is mostly fences.
   rules, what the editor accepts, how data tables, secrets or app access work.
 - **In the chat's TypeScript prompt builders** (`frontend/src/lib/components/copilot/chat/*/core.ts`):
   only tool plumbing (which tool to call, its arguments) and values known at run time (the user's
-  name, this app's data-table policy, session capabilities).
+  name, session capabilities).
 - **In `cli/src/guidance/core.ts`** (`AGENTS.wmill.md`): project-level CLI workflow — which skill
   to use, deploying, debugging jobs.
 
-A file in `TOPICS` names no chat tool, not even inside a `chat-only` fence: it reaches every chat
-mode (flow mode's system prompt, global mode's `get_instructions`), each with its own tool names,
-and `global/sessionToolset.test.ts` fails a prompt that names a tool its session lacks. Describe the
-action instead ("the flow write tools refuse such a name") and name the tool in TypeScript. The one
-exception is `flow-chat-special-modules.md`, which only flow mode reads.
+A file in `TOPICS` names no chat tool, not even inside a `chat-only` fence: it reaches the chat
+through `get_instructions`, and `global/sessionToolset.test.ts` fails a prompt that names a tool
+its session lacks. Describe the action instead ("the flow write tools refuse such a name") and name the tool in TypeScript.
 
 ## Regenerating
 

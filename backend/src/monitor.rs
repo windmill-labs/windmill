@@ -57,15 +57,15 @@ use windmill_common::{
         get_or_create_jwt_secret, load_value_from_global_settings, API_BASE_URL,
         API_BASE_URL_APPLIES_TO_MCP, API_BASE_URL_APPLIES_TO_SETTING, API_BASE_URL_SETTING,
         AUDIT_LOG_RETENTION_DAYS_SETTING, BASE_URL_SETTING, BUNFIG_INSTALL_SCOPES_SETTING,
-        BUN_INSTALL_MIN_RELEASE_AGE_SETTING, CONCURRENCY_KEY_MAX_QUEUED_SETTING,
-        CONCURRENCY_LIMIT_IN_ORDER_SETTING, CRITICAL_ALERTS_ON_DB_OVERSIZE_SETTING,
-        CRITICAL_ALERTS_ON_TOKEN_EXPIRY_SETTING, CRITICAL_ALERT_MUTE_UI_SETTING,
-        CRITICAL_ALERT_MUTE_ZOMBIE_JOB_RESTART_SETTING, CRITICAL_ERROR_CHANNELS_SETTING,
-        CUSTOM_TAGS_SETTING, DEFAULT_TAGS_PER_WORKSPACE_SETTING, DEFAULT_TAGS_WORKSPACES_SETTING,
-        DEPENDENCY_JOB_TAG_SETTING, DEV_WORKSPACE_ISOLATION_SETTING,
-        DEV_WORKSPACE_ISOLATION_SKIP_NON_DEV_FORKS_SETTING, DEV_WORKSPACE_TAG_SUFFIX_SETTING,
-        DISABLE_PASSWORD_LOGIN, DISABLE_PASSWORD_LOGIN_SETTING, EXPOSE_DEBUG_METRICS_SETTING,
-        EXPOSE_METRICS_SETTING, EXTRA_PIP_INDEX_URL_SETTING,
+        BUN_INSTALL_MIN_RELEASE_AGE_SETTING, BUN_PRODUCTION_MODE_SETTING,
+        CONCURRENCY_KEY_MAX_QUEUED_SETTING, CONCURRENCY_LIMIT_IN_ORDER_SETTING,
+        CRITICAL_ALERTS_ON_DB_OVERSIZE_SETTING, CRITICAL_ALERTS_ON_TOKEN_EXPIRY_SETTING,
+        CRITICAL_ALERT_MUTE_UI_SETTING, CRITICAL_ALERT_MUTE_ZOMBIE_JOB_RESTART_SETTING,
+        CRITICAL_ERROR_CHANNELS_SETTING, CUSTOM_TAGS_SETTING, DEFAULT_TAGS_PER_WORKSPACE_SETTING,
+        DEFAULT_TAGS_WORKSPACES_SETTING, DEPENDENCY_JOB_TAG_SETTING,
+        DEV_WORKSPACE_ISOLATION_SETTING, DEV_WORKSPACE_ISOLATION_SKIP_NON_DEV_FORKS_SETTING,
+        DEV_WORKSPACE_TAG_SUFFIX_SETTING, DISABLE_PASSWORD_LOGIN, DISABLE_PASSWORD_LOGIN_SETTING,
+        EXPOSE_DEBUG_METRICS_SETTING, EXPOSE_METRICS_SETTING, EXTRA_PIP_INDEX_URL_SETTING,
         FORK_WORKSPACE_TAG_APPEND_FORK_SUFFIX_SETTING, HUB_API_SECRET_SETTING,
         HUB_BASE_URL_SETTING, INSTANCE_PYTHON_VERSION_SETTING, JOB_DEFAULT_TIMEOUT_SECS_SETTING,
         JOB_ISOLATION_SETTING, JWT_SECRET_SETTING, KEEP_JOB_DIR_SETTING, LICENSE_KEY_SETTING,
@@ -106,13 +106,14 @@ use windmill_common::{
         WORKSPACE_FAIRNESS_MAX_PERCENT, WORKSPACE_FAIRNESS_MIN_TOTAL, WORKSPACE_MAX_QUEUED_JOBS,
         WORKSPACE_MAX_QUEUED_JOBS_DEFAULT,
     },
-    KillpillSender, AUDIT_LOG_RETENTION_DAYS, BASE_URL, CRITICAL_ALERTS_ON_DB_OVERSIZE,
-    CRITICAL_ALERTS_ON_TOKEN_EXPIRY, CRITICAL_ALERT_MUTE_UI_ENABLED,
-    CRITICAL_ALERT_MUTE_ZOMBIE_JOB_RESTART, CRITICAL_ERROR_CHANNELS, DB, DEFAULT_HUB_BASE_URL,
-    DEFAULT_OTEL_TRACES_RETENTION_SECS, DEFAULT_SERVICE_LOG_RETENTION_SECS, HUB_BASE_URL,
-    JOB_RETENTION_SECS, JOB_RETENTION_SECS_OVERRIDES, JOB_RETENTION_SECS_OVERRIDES_LOADED,
-    METRICS_DEBUG_ENABLED, METRICS_ENABLED, MONITOR_LOGS_ON_OBJECT_STORE, OtelAuditLogsExport, OTEL_AUDIT_LOGS_EXPORT, OTEL_LOGS_ENABLED, OTEL_LOGS_EXCLUDE_AUDIT,
-    OTEL_METRICS_ENABLED, OTEL_TRACING_ENABLED, STORE_AUDIT_LOGS_S3,
+    KillpillSender, OtelAuditLogsExport, AUDIT_LOG_RETENTION_DAYS, BASE_URL,
+    CRITICAL_ALERTS_ON_DB_OVERSIZE, CRITICAL_ALERTS_ON_TOKEN_EXPIRY,
+    CRITICAL_ALERT_MUTE_UI_ENABLED, CRITICAL_ALERT_MUTE_ZOMBIE_JOB_RESTART,
+    CRITICAL_ERROR_CHANNELS, DB, DEFAULT_HUB_BASE_URL, DEFAULT_OTEL_TRACES_RETENTION_SECS,
+    DEFAULT_SERVICE_LOG_RETENTION_SECS, HUB_BASE_URL, JOB_RETENTION_SECS,
+    JOB_RETENTION_SECS_OVERRIDES, JOB_RETENTION_SECS_OVERRIDES_LOADED, METRICS_DEBUG_ENABLED,
+    METRICS_ENABLED, MONITOR_LOGS_ON_OBJECT_STORE, OTEL_AUDIT_LOGS_EXPORT, OTEL_LOGS_ENABLED,
+    OTEL_LOGS_EXCLUDE_AUDIT, OTEL_METRICS_ENABLED, OTEL_TRACING_ENABLED, STORE_AUDIT_LOGS_S3,
 };
 use windmill_common::{
     client::AuthedClient,
@@ -120,6 +121,7 @@ use windmill_common::{
         parse_allowed_origins_setting, APP_WORKSPACED_ROUTE_SETTING,
         HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS, HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING,
         HTTP_ROUTE_WORKSPACED_ROUTE, HTTP_ROUTE_WORKSPACED_ROUTE_SETTING,
+        STATIC_WEBSITES_ON_INSTANCE_ORIGIN, STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING,
     },
     queue_metrics::{
         QueueSample, QUEUE_COUNT_PREFIX, QUEUE_DELAY_PREFIX, QUEUE_DELAY_SAME_HEAD_SECS,
@@ -138,14 +140,14 @@ use windmill_store::resources::MAX_RESOURCE_VERSIONS;
 use windmill_worker::{
     result_processor::handle_job_error, JobCompletedSender, JobIsolationLevel,
     OtelTracingProxySettings, SameWorkerSender, StepFailureKind, WorkspaceRegistryMap,
-    BUNFIG_INSTALL_SCOPES, BUN_INSTALL_MIN_RELEASE_AGE, CARGO_REGISTRIES, INSTANCE_PYTHON_VERSION,
-    JAVA_HOME_DIR, JOB_DEFAULT_TIMEOUT, JOB_ISOLATION, KEEP_JOB_DIR, MAVEN_REPOS,
-    MAVEN_SETTINGS_XML, NO_DEFAULT_MAVEN, NPMRC, NPM_CONFIG_REGISTRY, NSJAIL_AVAILABLE,
-    NSJAIL_TMPFS_SIZE_MB, NSJAIL_TMP_BACKING, NUGET_CONFIG, OTEL_TRACING_PROXY_SETTINGS,
-    PIP_EXTRA_INDEX_URL, PIP_INDEX_URL, POWERSHELL_REPO_PAT, POWERSHELL_REPO_URL,
-    SANDBOX_IMAGE_CACHE_MAX_MB, SANDBOX_IMAGE_DEFAULT_REGISTRY, SANDBOX_IMAGE_MAX_SIZE_MB,
-    SANDBOX_IMAGE_PULL_POLICY, SANDBOX_REGISTRY_AUTH, UNSHARE_PATH, UV_EXCLUDE_NEWER,
-    UV_INDEX_STRATEGY, UV_PYTHON_INSTALL_MIRROR, WORKSPACE_REGISTRIES,
+    BUNFIG_INSTALL_SCOPES, BUN_INSTALL_MIN_RELEASE_AGE, BUN_PRODUCTION_MODE, CARGO_REGISTRIES,
+    INSTANCE_PYTHON_VERSION, JAVA_HOME_DIR, JOB_DEFAULT_TIMEOUT, JOB_ISOLATION, KEEP_JOB_DIR,
+    MAVEN_REPOS, MAVEN_SETTINGS_XML, NO_DEFAULT_MAVEN, NPMRC, NPM_CONFIG_REGISTRY,
+    NSJAIL_AVAILABLE, NSJAIL_TMPFS_SIZE_MB, NSJAIL_TMP_BACKING, NUGET_CONFIG,
+    OTEL_TRACING_PROXY_SETTINGS, PIP_EXTRA_INDEX_URL, PIP_INDEX_URL, POWERSHELL_REPO_PAT,
+    POWERSHELL_REPO_URL, SANDBOX_IMAGE_CACHE_MAX_MB, SANDBOX_IMAGE_DEFAULT_REGISTRY,
+    SANDBOX_IMAGE_MAX_SIZE_MB, SANDBOX_IMAGE_PULL_POLICY, SANDBOX_REGISTRY_AUTH, UNSHARE_PATH,
+    UV_EXCLUDE_NEWER, UV_INDEX_STRATEGY, UV_PYTHON_INSTALL_MIRROR, WORKSPACE_REGISTRIES,
 };
 
 #[cfg(feature = "parquet")]
@@ -320,6 +322,18 @@ pub async fn initial_load(
         // Every mode: a worker's API is served too, and the trust must be in place before the
         // server accepts requests.
         pass.action(windmill_common::client_ip::reload(db));
+        // Every mode, for the same reason: a worker's API serves the login routes to its jobs.
+        pass.setting(
+            REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING,
+            false,
+            |v| async move { apply_require_preexisting_user(v) },
+        );
+        pass.setting(DISABLE_PASSWORD_LOGIN_SETTING, false, |v| async move {
+            apply_disable_password_login(v)
+        });
+        pass.setting(REQUIRE_TOTP_SETTING, false, |v| async move {
+            apply_require_totp(v)
+        });
         pass.setting(
             windmill_common::global_settings::INSTANCE_IP_ALLOWLIST_SETTING,
             false,
@@ -408,17 +422,6 @@ pub async fn initial_load(
 
     if server_mode {
         if let Some(db) = conn.as_sql() {
-            pass.setting(
-                REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING,
-                false,
-                |v| async move { apply_require_preexisting_user(v) },
-            );
-            pass.setting(DISABLE_PASSWORD_LOGIN_SETTING, false, |v| async move {
-                apply_disable_password_login(v)
-            });
-            pass.setting(REQUIRE_TOTP_SETTING, false, |v| async move {
-                apply_require_totp(v)
-            });
             pass.action(async move {
                 if let Err(e) = reload_critical_alerts_on_db_oversize(db).await {
                     tracing::error!(
@@ -438,6 +441,12 @@ pub async fn initial_load(
         }
     }
 
+    // Not worker-only: the server computes bun bundle keys for agent workers.
+    pass.option_setting(
+        BUN_PRODUCTION_MODE_SETTING,
+        "BUN_PRODUCTION_MODE",
+        BUN_PRODUCTION_MODE.clone(),
+    );
     if worker_mode {
         pass.setting(KEEP_JOB_DIR_SETTING, true, |v| async move {
             apply_keep_job_dir(v)
@@ -502,6 +511,11 @@ pub async fn initial_load(
         pass.setting(APP_WORKSPACED_ROUTE_SETTING, false, |v| async move {
             apply_app_workspaced_route_setting(v)
         });
+        pass.setting(
+            STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING,
+            false,
+            |v| async move { apply_static_websites_on_instance_origin_setting(v) },
+        );
         pass.setting(
             HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING,
             false,
@@ -3122,6 +3136,16 @@ pub async fn reload_uv_python_install_mirror_setting(conn: &Connection) {
     .await;
 }
 
+pub async fn reload_bun_production_mode_setting(conn: &Connection) {
+    reload_option_setting_with_tracing(
+        conn,
+        BUN_PRODUCTION_MODE_SETTING,
+        "BUN_PRODUCTION_MODE",
+        BUN_PRODUCTION_MODE.clone(),
+    )
+    .await;
+}
+
 pub async fn reload_bun_install_min_release_age_setting(conn: &Connection) {
     reload_option_setting_with_tracing(
         conn,
@@ -4838,6 +4862,17 @@ pub async fn monitor_db(
                     {
                         tracing::error!("Error sweeping unused data table role set logins: {e}");
                     }
+                    if let Err(e) =
+                        windmill_common::datatable_roles::converge_connect_grants_everywhere(&db)
+                            .await
+                    {
+                        tracing::error!("Error converging data table CONNECT grants: {e}");
+                    }
+                    if let Err(e) =
+                        windmill_common::datatable_roles::restore_changed_login_passwords(&db).await
+                    {
+                        tracing::error!("Error checking data table login passwords: {e}");
+                    }
                 });
             }
         }
@@ -4859,6 +4894,15 @@ pub async fn monitor_db(
                 tokio::spawn(async move {
                     windmill_common::variables::upgrade_legacy_secret_variables(&db).await
                 });
+            }
+        }
+    };
+
+    // every 10 iterations (~5min at the default LISTEN_NEW_EVENTS_INTERVAL_SEC)
+    let check_slack_bindings_f = async {
+        if server_mode && iteration.is_some() && iteration.as_ref().unwrap().should_run(10) {
+            if let Some(db) = conn.as_sql() {
+                windmill_common::slack_binding::check_unconfirmed_bindings(db).await;
             }
         }
     };
@@ -4976,6 +5020,7 @@ pub async fn monitor_db(
         datatable_role_set_sweep_f,
         ai_session_retention_f,
         legacy_secret_upgrade_f,
+        check_slack_bindings_f,
         pipeline_freshness_watchdog_f,
         widen_email_columns_f,
         reconcile_unarmed_schedules_f,
@@ -7876,6 +7921,29 @@ pub fn apply_app_workspaced_route_setting(app_workspaced_route: Option<serde_jso
     APP_WORKSPACED_ROUTE.store(ws_route, Ordering::Relaxed);
 }
 
+pub async fn reload_static_websites_on_instance_origin_setting(conn: &DB) -> error::Result<()> {
+    let v =
+        load_value_from_global_settings(conn, STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING).await?;
+    apply_static_websites_on_instance_origin_setting(v);
+    Ok(())
+}
+
+pub fn apply_static_websites_on_instance_origin_setting(v: Option<serde_json::Value>) {
+    let on = match v {
+        Some(serde_json::Value::Bool(on)) => on,
+        None => false,
+        _ => {
+            tracing::error!(
+                "Expected {} to be a boolean got: {:?}. Defaulting to false",
+                STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING,
+                v
+            );
+            false
+        }
+    };
+    STATIC_WEBSITES_ON_INSTANCE_ORIGIN.store(on, Ordering::Relaxed);
+}
+
 pub async fn reload_http_route_default_allowed_origins_setting(conn: &DB) -> error::Result<()> {
     let v =
         load_value_from_global_settings(conn, HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING).await?;
@@ -8318,7 +8386,9 @@ async fn manage_audit_partitions(db: &DB, retention_days: i64) {
     let existing_before = match list_audit_partitions(db).await {
         Ok(p) => p.into_iter().collect::<std::collections::HashSet<String>>(),
         Err(e) => {
-            tracing::error!("Error listing audit partitions, creating all lookahead partitions: {e:?}");
+            tracing::error!(
+                "Error listing audit partitions, creating all lookahead partitions: {e:?}"
+            );
             std::collections::HashSet::new()
         }
     };
