@@ -136,7 +136,7 @@ workflows:
         - 'depot/setup-action@v1.7.2'
         - 'docker/login-action@v3.7.0'
         - 'docker/metadata-action@v5.10.0'
-        - 'docker/scout-action@v1.28.0'
+        - 'docker/scout-action@v1.30.0'
         - 'docker/setup-buildx-action@v2.10.0'
         - 'github/codeql-action@v4.39.3'
         - 'reggionick/s3-deploy@v4.0.0'
@@ -196,7 +196,7 @@ workflows:
         - 'docker/build-push-action@v7.4.0'
         - 'docker/login-action@v3.7.0'
         - 'docker/metadata-action@v5.10.0'
-        - 'docker/scout-action@v1.28.0'
+        - 'docker/scout-action@v1.30.0'
         - 'docker/setup-buildx-action@v3.12.0'
         - 'github/codeql-action@v4.39.3'
         - 'oven-sh/setup-bun@v2.2.0'
@@ -394,9 +394,9 @@ dependencies:
         commit: 'sha1-c299e40c65443455700f0fdfc63efafe5b349051'
         owner_id: 5429470
         repo_id: 306769011
-    'docker/scout-action@v1.28.0':
-        ref: 'v1.28.0'
-        commit: 'sha1-4bbf17a9da65a7b5497361bb407e88cc9548f69c'
+    'docker/scout-action@v1.30.0':
+        ref: 'v1.30.0'
+        commit: 'sha1-b265cd48f8a1451d2680815b3e8dc4ed65ee16e7'
         owner_id: 5429470
         repo_id: 607129616
     'docker/setup-buildx-action@v2.10.0':
