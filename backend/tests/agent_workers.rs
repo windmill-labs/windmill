@@ -437,21 +437,22 @@ async fn test_agent_worker_pre_normalization_name_of_other_group_is_not_adopted(
 }
 
 /// An agent that restarted with the same (stable) suffix re-registered under the normalized
-/// name already: its stale legacy row goes away and the jobs it still held come along.
+/// name already: its stale legacy row goes away and the jobs it still held come along. (Its
+/// own group: the adoption check is cached per process, which the tests share.)
 #[sqlx::test(fixtures("base"))]
 async fn test_agent_worker_pre_normalization_name_after_reregistration(
     db: Pool<Postgres>,
 ) -> anyhow::Result<()> {
     let (client, port, _server) = init_client_agent_mode(db.clone()).await;
-    let token = create_agent_token(&client, "legacy-grp").await?;
+    let token = create_agent_token(&client, "rereg-grp").await?;
     let base_url = format!("http://localhost:{port}");
     let http_client =
         windmill_common::agent_workers::build_agent_http_client("1-EnsKC", &token, &base_url);
 
-    let job_id = insert_pre_normalization_agent(&db, "ag-legacy-grp-1-EnsKC", "legacy-grp").await?;
+    let job_id = insert_pre_normalization_agent(&db, "ag-rereg-grp-1-EnsKC", "rereg-grp").await?;
     sqlx::query(
         "INSERT INTO worker_ping (worker_instance, worker, ip, worker_group, wm_version)
-         VALUES ('new-instance', 'ag-legacy-grp-1EnsKC', '127.0.0.1', 'legacy-grp', 'test')",
+         VALUES ('new-instance', 'ag-rereg-grp-1EnsKC', '127.0.0.1', 'rereg-grp', 'test')",
     )
     .execute(&db)
     .await?;
@@ -465,13 +466,13 @@ async fn test_agent_worker_pre_normalization_name_after_reregistration(
     assert!(resp.status().is_success(), "ping: {}", resp.status());
 
     let rows = sqlx::query_as::<_, (String, String)>(
-        "SELECT worker, worker_instance FROM worker_ping WHERE worker_group = 'legacy-grp'",
+        "SELECT worker, worker_instance FROM worker_ping WHERE worker_group = 'rereg-grp'",
     )
     .fetch_all(&db)
     .await?;
     assert_eq!(
         rows,
-        vec![("ag-legacy-grp-1EnsKC".to_string(), "new-instance".to_string())]
+        vec![("ag-rereg-grp-1EnsKC".to_string(), "new-instance".to_string())]
     );
     let worker = sqlx::query_scalar::<_, Option<String>>(
         "SELECT worker FROM v2_job_queue WHERE id = $1",
@@ -479,8 +480,69 @@ async fn test_agent_worker_pre_normalization_name_after_reregistration(
     .bind(job_id)
     .fetch_one(&db)
     .await?;
-    assert_eq!(worker.as_deref(), Some("ag-legacy-grp-1EnsKC"));
+    assert_eq!(worker.as_deref(), Some("ag-rereg-grp-1EnsKC"));
 
+    Ok(())
+}
+
+/// A job started by another job is stamped `trigger_kind = job` once the live fleet decodes
+/// it. An agent older than that (v1.776) cannot deserialize it and would drop the job while the
+/// server holds it as running: it gets the kind it would have been stamped with instead.
+#[cfg(feature = "enterprise")]
+#[sqlx::test(fixtures("base"))]
+async fn test_agent_worker_old_agent_gets_decodable_trigger_kind(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    let (client, port, _server) = init_client_agent_mode(db.clone()).await;
+    let base_url = format!("http://localhost:{port}");
+    for (group, version, expected) in [
+        ("old-grp", "v1.765.0", json!("webhook")),
+        ("new-grp", "v1.915.1", json!("job")),
+    ] {
+        let token = create_agent_token(&client, group).await?;
+        let http_client =
+            windmill_common::agent_workers::build_agent_http_client("abcde", &token, &base_url);
+        let resp = http_client
+            .client
+            .post(format!("{base_url}/api/agent_workers/update_ping"))
+            .json(&json!({
+                "worker_instance": "i", "ip": "127.0.0.1", "tags": ["bun"],
+                "version": version, "ping_type": "Initial"
+            }))
+            .send()
+            .await?;
+        assert!(resp.status().is_success(), "ping: {}", resp.status());
+
+        let parent = uuid::Uuid::new_v4();
+        let job_id = RunJob::from(JobPayload::Code(bun_code(
+            "export function main() { return 1; }",
+        )))
+        .push(&db)
+        .await;
+        sqlx::query("UPDATE v2_job SET trigger_kind = 'job', trigger = $2 WHERE id = $1")
+            .bind(job_id)
+            .bind(parent.to_string())
+            .execute(&db)
+            .await?;
+
+        let resp = http_client
+            .client
+            .post(format!("{base_url}/api/agent_workers/pull_job"))
+            .json(&json!(null))
+            .send()
+            .await?;
+        assert!(resp.status().is_success(), "pull: {}", resp.status());
+        let pulled: serde_json::Value = resp.json().await?;
+        assert_eq!(pulled["job"]["id"], json!(job_id), "{version}");
+        assert_eq!(pulled["job"]["trigger_kind"], expected, "{version}");
+        let stored = sqlx::query_scalar::<_, String>(
+            "SELECT trigger_kind::text FROM v2_job WHERE id = $1",
+        )
+        .bind(job_id)
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(stored, "job", "the job row keeps its kind");
+    }
     Ok(())
 }
 
