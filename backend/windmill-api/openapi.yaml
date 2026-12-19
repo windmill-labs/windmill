@@ -982,6 +982,135 @@ paths:
                   - required
                   - users
 
+  /users/encryption_keys:
+    get:
+      summary: get the current user's sealed secret keys, with the private key only in encrypted form (enterprise)
+      operationId: getEncryptionKeys
+      tags:
+        - user
+      responses:
+        "200":
+          description: the keys, or null when none are set up
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EncryptionKeys"
+
+  /users/encryption_keys/setup:
+    post:
+      summary: set up the current user's sealed secret keys and first passkey (enterprise)
+      operationId: setupEncryptionKeys
+      tags:
+        - user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                public_key:
+                  type: string
+                  description: X25519 public key, base64url
+                recovery_wrapped_private_key:
+                  type: string
+                  description: the private key encrypted under the recovery code, base64url
+                passkey:
+                  $ref: "#/components/schemas/NewEncryptionPasskey"
+              required:
+                - public_key
+                - recovery_wrapped_private_key
+                - passkey
+      responses:
+        "200":
+          description: the id of the passkey
+          content:
+            application/json:
+              schema:
+                type: string
+                format: uuid
+
+  /users/encryption_keys/passkeys:
+    post:
+      summary: add a passkey that unlocks the current user's sealed secret keys (enterprise)
+      operationId: addEncryptionPasskey
+      tags:
+        - user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NewEncryptionPasskey"
+      responses:
+        "200":
+          description: the id of the passkey
+          content:
+            application/json:
+              schema:
+                type: string
+                format: uuid
+
+  /users/encryption_keys/passkeys/{id}:
+    delete:
+      summary: remove a passkey of the current user's sealed secret keys (enterprise)
+      operationId: removeEncryptionPasskey
+      tags:
+        - user
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: passkey removed
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /users/encryption_keys/recovery:
+    post:
+      summary: replace the recovery code of the current user's sealed secret keys (enterprise)
+      operationId: replaceEncryptionRecovery
+      tags:
+        - user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                recovery_wrapped_private_key:
+                  type: string
+              required:
+                - recovery_wrapped_private_key
+      responses:
+        "200":
+          description: recovery code replaced
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /users/encryption_keys/reset:
+    post:
+      summary: delete the current user's sealed secret keys, losing access to every sealed secret shared with them (enterprise)
+      operationId: resetEncryptionKeys
+      tags:
+        - user
+      responses:
+        "200":
+          description: keys reset
+          content:
+            text/plain:
+              schema:
+                type: string
+
   /users/set_password_of/{user}:
     post:
       summary: set password for a specific user (require super admin)
@@ -32314,6 +32443,82 @@ components:
         enum: [script, flow]
 
   schemas:
+    EncryptionKeys:
+      type: object
+      nullable: true
+      description: binary fields are base64url
+      properties:
+        public_key:
+          type: string
+        recovery_wrapped_private_key:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        passkeys:
+          type: array
+          items:
+            $ref: "#/components/schemas/EncryptionPasskey"
+      required:
+        - public_key
+        - recovery_wrapped_private_key
+        - created_at
+        - passkeys
+    EncryptionPasskey:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        credential_id:
+          type: string
+        prf_salt:
+          type: string
+        wrapped_private_key:
+          type: string
+        algorithm:
+          type: integer
+        name:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type: string
+          format: date-time
+      required:
+        - id
+        - credential_id
+        - prf_salt
+        - wrapped_private_key
+        - algorithm
+        - name
+        - created_at
+    NewEncryptionPasskey:
+      type: object
+      description: binary fields are base64url
+      properties:
+        credential_id:
+          type: string
+        public_key:
+          type: string
+          description: the passkey's SPKI public key
+        algorithm:
+          type: integer
+          description: COSE algorithm
+        prf_salt:
+          type: string
+        wrapped_private_key:
+          type: string
+        name:
+          type: string
+      required:
+        - credential_id
+        - public_key
+        - algorithm
+        - prf_salt
+        - wrapped_private_key
+        - name
     AssetGraph:
       type: object
       required: [assets, runnables, edges, triggers]

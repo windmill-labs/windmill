@@ -126,6 +126,7 @@ pub fn global_service() -> Router {
         .route("/email", get(get_email))
         .route("/whoami", get(global_whoami))
         .nest("/totp", crate::totp::service())
+        .nest("/encryption_keys", crate::encryption_keys::service())
         .route("/list_invites", get(list_invites))
         .route("/decline_invite", post(decline_invite))
         .route("/accept_invite", post(accept_invite))

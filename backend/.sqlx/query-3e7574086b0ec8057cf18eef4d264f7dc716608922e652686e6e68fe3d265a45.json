@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO user_encryption_key (email, public_key, recovery_wrapped_private_key)\n         VALUES ($1, $2, $3) ON CONFLICT (email) DO NOTHING RETURNING email",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "email",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Bytea",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3e7574086b0ec8057cf18eef4d264f7dc716608922e652686e6e68fe3d265a45"
+}

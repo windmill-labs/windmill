@@ -6,6 +6,7 @@
 	import { sendUserToast } from '$lib/toast'
 	import TextInput from '../text_input/TextInput.svelte'
 	import TotpModal, { type TotpAction } from './TotpModal.svelte'
+	import SealedSecretKeysSection from './SealedSecretKeysSection.svelte'
 
 	let newPassword = $state<string | undefined>(undefined)
 	let passwordError = $state<string | undefined>(undefined)
@@ -124,5 +125,7 @@
 			</div>
 		</div>
 	{/if}
+
+	<SealedSecretKeysSection />
 </form>
 <TotpModal bind:action={totpAction} onClose={loadTotp} />
