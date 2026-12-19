@@ -1996,7 +1996,7 @@ try {{
         external: fileNames,
         minify: true,
         macros: false,
-        development: true,
+        define: {{ "process.env.NODE_ENV": '"production"' }},
     }});
 }} catch(err) {{
     console.log(err);
@@ -2045,7 +2045,7 @@ try {{
         plugins: [wmBuildSourceGuard, p],
         external: ["electron"],
         macros: false,
-        development: true,
+        define: {{ "process.env.NODE_ENV": '"production"' }},
         minify: {{
             identifiers: false,
             syntax: true,
@@ -2609,7 +2609,7 @@ pub async fn compute_bundle_local_and_remote_path(
     // is only ever the one of that workspace and path.
     // The leading version names how bundles are built: bump it when a change to the build
     // must not serve bundles built before it.
-    let mut input_src = format!("v2\0{w_id}\0{script_path}\0{inner_content}{lock}");
+    let mut input_src = format!("v3\0{w_id}\0{script_path}\0{inner_content}{lock}");
 
     if let Some(db) = db {
         // The bundle inlines the whole transitive relative-import closure, so a
@@ -2698,6 +2698,15 @@ async fn write_lock(splitted_lockb_2: &str, job_dir: &str, is_binary: bool) -> R
 }
 
 #[tracing::instrument(level = "trace", skip_all)]
+/// Bundles inline `process.env.NODE_ENV` as "production", so a run sets it too: a preview,
+/// `//nobundling`, codebase, `//nodejs` or dedicated-worker run then behaves as the deployed
+/// bundle does. A value the script's own env sets is kept.
+fn with_production_node_env(mut envs: HashMap<String, String>) -> HashMap<String, String> {
+    envs.entry("NODE_ENV".to_string())
+        .or_insert_with(|| "production".to_string());
+    envs
+}
+
 pub async fn handle_bun_job(
     maybe_lock: MaybeLock,
     codebase: Option<&String>,
@@ -2719,6 +2728,7 @@ pub async fn handle_bun_job(
     has_stream: &mut bool,
     modules: &Option<std::collections::HashMap<String, windmill_common::scripts::ScriptModule>>,
 ) -> error::Result<Box<RawValue>> {
+    let envs = with_production_node_env(envs);
     let mut annotation = windmill_common::worker::TypeScriptAnnotations::parse(inner_content);
 
     // Preview jobs may carry _TEMP_SCRIPT_REFS so relative imports resolve from
@@ -5515,6 +5525,7 @@ pub async fn start_worker(
     let mut mem_peak: i32 = 0;
     let mut canceled_by: Option<CanceledBy> = None;
     tracing::info!("Starting worker {w_id};{script_path} (codebase: {codebase:?}");
+    let envs = with_production_node_env(envs);
     if !codebase.is_some() {
         let _ = write_file(job_dir, "main.ts", inner_content)?;
     }
@@ -5880,10 +5891,10 @@ mod tests {
     /// no config file from the job dir.
     #[tokio::test]
     async fn bun_builds_disable_macros_and_cwd_config() {
-        // Bun 1.5 builds for production by default, which inlines `process.env.NODE_ENV` as
-        // "production" while previews and unbundled runs see it unset: a deployed script would
-        // then behave differently from the run that was tested.
-        assert!(RELATIVE_BUN_BUILDER.contains("development: true"));
+        // A run sets the same `NODE_ENV` (`with_production_node_env`), so a preview or an
+        // unbundled run behaves as the deployed bundle does.
+        const PRODUCTION_DEFINE: &str = r#"define: { "process.env.NODE_ENV": '"production"' }"#;
+        assert!(RELATIVE_BUN_BUILDER.contains(PRODUCTION_DEFINE));
         assert!(RELATIVE_BUN_BUILDER.contains("macros: false"));
         assert!(RELATIVE_BUN_BUILDER.contains("plugins: [wmBuildSourceGuard, p]"));
         for loader in [
@@ -5906,7 +5917,7 @@ mod tests {
                 .unwrap();
             let builder = fs::read_to_string(job.path().join("node_builder.ts")).unwrap();
             assert!(builder.contains("macros: false"), "{builder}");
-            assert!(builder.contains("development: true"), "{builder}");
+            assert!(builder.contains(PRODUCTION_DEFINE), "{builder}");
             assert!(
                 builder.contains("plugins: [wmBuildSourceGuard, p]"),
                 "{builder}"

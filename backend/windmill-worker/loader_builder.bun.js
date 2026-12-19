@@ -6,7 +6,7 @@ try {
     plugins: [wmBuildSourceGuard, p],
     external: ["*"],
     macros: false,
-    development: true,
+    define: { "process.env.NODE_ENV": '"production"' },
   });
 } catch (err) {
   const msgs = (err?.errors ?? []).map((e) => e?.message ?? String(e));
