@@ -584,22 +584,27 @@ export function main() {
 }
 
 /// A preview runs unbundled, so it reads `NODE_ENV` from its environment rather than from the
-/// value a deployed bundle inlines: both must be "production", or "development" under `//dev`.
+/// value a deployed bundle inlines: both must follow `//prod`, `//dev` or the instance default.
 #[sqlx::test(fixtures("base"))]
 async fn test_bun_preview_node_env(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
     let port = server.addr.port();
 
-    for (header, expected) in [("", "production"), ("//dev\n", "development")] {
+    for (header, expected) in [
+        ("", "development"),
+        ("//prod\n", "production"),
+        ("//dev\n", "development"),
+    ] {
         let job = JobPayload::Code(RawCode {
             hash: None,
             content: format!("{header}export function main() {{ return process.env.NODE_ENV; }}"),
             path: None,
             language: ScriptLang::Bun,
             lock: None,
-            concurrency_settings:
-                windmill_common::runnable_settings::ConcurrencySettings::default().into(),
+            concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
+            )
+            .into(),
             debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
             cache_ttl: None,
             cache_ignore_s3_path: None,
@@ -1514,7 +1519,6 @@ export function main() { return x; }
             "f/test/script",
             LoaderMode::BunBundle,
             &None,
-            "production",
         ))
         .expect("build_loader failed");
 
@@ -1732,7 +1736,6 @@ mod dedicated_worker_protocol {
                     TEST_SCRIPT_PATH,
                     LoaderMode::Node,
                     &None,
-                    "production",
                 ))
                 .expect("build_loader failed");
 

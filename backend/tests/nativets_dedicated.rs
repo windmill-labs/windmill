@@ -33,7 +33,6 @@ mod prewarmed_isolate_tests {
             "f/test/script",
             LoaderMode::BrowserBundle,
             &None,
-            "production",
         )
         .await
         .expect("build_loader failed");

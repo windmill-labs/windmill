@@ -227,6 +227,8 @@ pub struct GlobalSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bun_install_min_release_age: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub bun_production_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub uv_exclude_newer: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_size_limit_mb: Option<i64>,

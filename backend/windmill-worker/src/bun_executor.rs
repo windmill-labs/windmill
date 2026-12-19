@@ -1950,7 +1950,32 @@ pub enum LoaderMode {
     NodeBundle,
     BrowserBundle,
 }
+/// [`build_loader_with_node_env`] with the instance's default `NODE_ENV`, for a caller with no
+/// script annotations to resolve it from.
 pub async fn build_loader(
+    job_dir: &str,
+    base_internal_url: &str,
+    token: &str,
+    w_id: &str,
+    current_path: &str,
+    mode: LoaderMode,
+    temp_script_refs: &Option<HashMap<String, String>>,
+) -> Result<()> {
+    let node_env = resolve_node_env(&Default::default()).await;
+    build_loader_with_node_env(
+        job_dir,
+        base_internal_url,
+        token,
+        w_id,
+        current_path,
+        mode,
+        temp_script_refs,
+        node_env,
+    )
+    .await
+}
+
+pub async fn build_loader_with_node_env(
     job_dir: &str,
     base_internal_url: &str,
     token: &str,
@@ -2412,7 +2437,9 @@ pub async fn prebundle_bun_script(
     temp_script_refs: &Option<HashMap<String, String>>,
     modules: Option<&HashMap<String, windmill_common::scripts::ScriptModule>>,
 ) -> Result<()> {
-    let (local_path, remote_path) = compute_bundle_local_and_remote_path(
+    let annotation = windmill_common::worker::TypeScriptAnnotations::parse(inner_content);
+    let node_env = resolve_node_env(&annotation).await;
+    let (local_path, remote_path) = compute_bundle_local_and_remote_path_for(
         inner_content,
         lock,
         script_path,
@@ -2420,12 +2447,12 @@ pub async fn prebundle_bun_script(
         w_id,
         temp_script_refs,
         modules,
+        node_env,
     )
     .await;
     if exists_in_cache(&local_path, &remote_path).await {
         return Ok(());
     }
-    let annotation = windmill_common::worker::TypeScriptAnnotations::parse(inner_content);
     if annotation.nobundling || *DISABLE_BUNDLING {
         return Ok(());
     }
@@ -2443,7 +2470,7 @@ pub async fn prebundle_bun_script(
     // Remove any stale main.js so we never confuse a leftover (e.g. unbundled TS source
     // a caller dropped at this path) with a fresh Bun bundle output.
     let _ = std::fs::remove_file(&origin);
-    build_loader(
+    build_loader_with_node_env(
         job_dir,
         base_internal_url,
         &token,
@@ -2457,7 +2484,7 @@ pub async fn prebundle_bun_script(
             LoaderMode::BunBundle
         },
         temp_script_refs,
-        node_env(&annotation),
+        node_env,
     )
     .await?;
 
@@ -2606,12 +2633,41 @@ pub async fn compute_bundle_local_and_remote_path(
     temp_script_refs: &Option<HashMap<String, String>>,
     modules: Option<&HashMap<String, windmill_common::scripts::ScriptModule>>,
 ) -> (String, String) {
+    let node_env = resolve_node_env(&windmill_common::worker::TypeScriptAnnotations::parse(
+        inner_content,
+    ))
+    .await;
+    compute_bundle_local_and_remote_path_for(
+        inner_content,
+        lock,
+        script_path,
+        db,
+        w_id,
+        temp_script_refs,
+        modules,
+        node_env,
+    )
+    .await
+}
+
+pub async fn compute_bundle_local_and_remote_path_for(
+    inner_content: &str,
+    lock: &str,
+    script_path: &str,
+    db: Option<&DB>,
+    w_id: &str,
+    temp_script_refs: &Option<HashMap<String, String>>,
+    modules: Option<&HashMap<String, windmill_common::scripts::ScriptModule>>,
+    node_env: &str,
+) -> (String, String) {
     // The loader inlines workspace scripts the import list cannot see (`import()`,
     // `require()`, bare specifiers) from the job's workspace, relative to its path: a bundle
     // is only ever the one of that workspace and path.
     // The leading version names how bundles are built: bump it when a change to the build
-    // must not serve bundles built before it.
-    let mut input_src = format!("v3\0{w_id}\0{script_path}\0{inner_content}{lock}");
+    // must not serve bundles built before it. Development bundles keep `v2`, the key they had
+    // before production mode existed.
+    let version = if node_env == "production" { "v3" } else { "v2" };
+    let mut input_src = format!("{version}\0{w_id}\0{script_path}\0{inner_content}{lock}");
 
     if let Some(db) = db {
         // The bundle inlines the whole transitive relative-import closure, so a
@@ -2699,24 +2755,37 @@ async fn write_lock(splitted_lockb_2: &str, job_dir: &str, is_binary: bool) -> R
     Ok(())
 }
 
-/// The `NODE_ENV` a script is bundled with: "development" under `//dev`, else "production".
-pub fn node_env(annotation: &windmill_common::worker::TypeScriptAnnotations) -> &'static str {
+/// The `NODE_ENV` a script is bundled and run with: `//dev` or `//prod` when it says so, else
+/// the `bun_production_mode` instance setting's, development by default.
+fn node_env(
+    annotation: &windmill_common::worker::TypeScriptAnnotations,
+    instance_production: bool,
+) -> &'static str {
     if annotation.dev {
         "development"
-    } else {
+    } else if annotation.prod || instance_production {
         "production"
+    } else {
+        "development"
     }
+}
+
+/// Resolve once per job and pass the result on: the bundle cache key and the build must agree.
+pub async fn resolve_node_env(
+    annotation: &windmill_common::worker::TypeScriptAnnotations,
+) -> &'static str {
+    node_env(
+        annotation,
+        crate::BUN_PRODUCTION_MODE.read().await.unwrap_or(false),
+    )
 }
 
 /// Bundles inline `process.env.NODE_ENV`, so a run sets the same value: a preview,
 /// `//nobundling`, codebase, `//nodejs` or dedicated-worker run then behaves as the deployed
 /// bundle does. A value the script's own env sets is kept.
-fn with_node_env(
-    mut envs: HashMap<String, String>,
-    annotation: &windmill_common::worker::TypeScriptAnnotations,
-) -> HashMap<String, String> {
+fn with_node_env(mut envs: HashMap<String, String>, node_env: &str) -> HashMap<String, String> {
     envs.entry("NODE_ENV".to_string())
-        .or_insert_with(|| node_env(annotation).to_string());
+        .or_insert_with(|| node_env.to_string());
     envs
 }
 
@@ -2743,7 +2812,8 @@ pub async fn handle_bun_job(
     modules: &Option<std::collections::HashMap<String, windmill_common::scripts::ScriptModule>>,
 ) -> error::Result<Box<RawValue>> {
     let mut annotation = windmill_common::worker::TypeScriptAnnotations::parse(inner_content);
-    let envs = with_node_env(envs, &annotation);
+    let node_env = resolve_node_env(&annotation).await;
+    let envs = with_node_env(envs, node_env);
 
     // Preview jobs may carry _TEMP_SCRIPT_REFS so relative imports resolve from
     // not-yet-deployed local content uploaded to raw_script_temp. Extracted up
@@ -2810,7 +2880,7 @@ pub async fn handle_bun_job(
     ) {
         let (local_path, remote_path) = match conn {
             Connection::Sql(db) => {
-                compute_bundle_local_and_remote_path(
+                compute_bundle_local_and_remote_path_for(
                     inner_content,
                     lock,
                     job.runnable_path(),
@@ -2818,6 +2888,7 @@ pub async fn handle_bun_job(
                     &job.workspace_id,
                     &temp_script_refs,
                     modules.as_ref(),
+                    node_env,
                 )
                 .await
             }
@@ -3450,7 +3521,7 @@ try {{
 
     let write_loader_f = async {
         if build_cache {
-            build_loader(
+            build_loader_with_node_env(
                 job_dir,
                 base_internal_url,
                 &client.token,
@@ -3464,13 +3535,13 @@ try {{
                     LoaderMode::BunBundle
                 },
                 &temp_script_refs,
-                node_env(&annotation),
+                node_env,
             )
             .await?;
 
             Ok(())
         } else if !codebase.is_some() && !has_bundle_cache {
-            build_loader(
+            build_loader_with_node_env(
                 job_dir,
                 base_internal_url,
                 // Bun's run step reads this loader (Node's builds on the host), and could hand
@@ -3488,7 +3559,7 @@ try {{
                     LoaderMode::Bun
                 },
                 &temp_script_refs,
-                node_env(&annotation),
+                node_env,
             )
             .await
         } else {
@@ -5555,7 +5626,8 @@ pub async fn start_worker(
         get_common_bun_proc_envs(Some(&base_internal_url)).await;
 
     let mut annotation = windmill_common::worker::TypeScriptAnnotations::parse(inner_content);
-    let envs = with_node_env(envs, &annotation);
+    let node_env = resolve_node_env(&annotation).await;
+    let envs = with_node_env(envs, node_env);
 
     let context = variables::get_reserved_variables(
         &Connection::from(db.clone()),
@@ -5612,7 +5684,7 @@ pub async fn start_worker(
             }
         }
 
-        build_loader(
+        build_loader_with_node_env(
             job_dir,
             base_internal_url,
             token,
@@ -5620,7 +5692,7 @@ pub async fn start_worker(
             script_path,
             LoaderMode::BrowserBundle,
             &None,
-            node_env(&annotation),
+            node_env,
         )
         .await?;
         generate_bun_bundle(
@@ -5768,7 +5840,7 @@ pub async fn start_worker(
     }
 
     if !codebase.is_some() || format == BundleFormat::Esm {
-        build_loader(
+        build_loader_with_node_env(
             job_dir,
             base_internal_url,
             token,
@@ -5780,7 +5852,7 @@ pub async fn start_worker(
                 LoaderMode::Bun
             },
             &None,
-            node_env(&annotation),
+            node_env,
         )
         .await?;
     }
@@ -5937,9 +6009,18 @@ mod tests {
             LoaderMode::NodeBundle,
             LoaderMode::BrowserBundle,
         ] {
-            build_loader(job_dir, "http://x", "", "w", "u/a/s", mode, &None, "production")
-                .await
-                .unwrap();
+            build_loader_with_node_env(
+                job_dir,
+                "http://x",
+                "",
+                "w",
+                "u/a/s",
+                mode,
+                &None,
+                "production",
+            )
+            .await
+            .unwrap();
             let builder = fs::read_to_string(job.path().join("node_builder.ts")).unwrap();
             assert!(builder.contains("macros: false"), "{builder}");
             assert!(builder.contains(PRODUCTION_DEFINE), "{builder}");
@@ -5948,7 +6029,7 @@ mod tests {
                 "{builder}"
             );
         }
-        build_loader(
+        build_loader_with_node_env(
             job_dir,
             "http://x",
             "",
@@ -5956,12 +6037,26 @@ mod tests {
             "u/a/s",
             LoaderMode::BunBundle,
             &None,
-            node_env(&windmill_common::worker::TypeScriptAnnotations::parse("//dev\n")),
+            "development",
         )
         .await
         .unwrap();
         let builder = fs::read_to_string(job.path().join("node_builder.ts")).unwrap();
         assert!(builder.contains(r#"define: { "process.env.NODE_ENV": '"development"' }"#));
+
+        let parse = windmill_common::worker::TypeScriptAnnotations::parse;
+        for (script, instance_production, expected) in [
+            ("", false, "development"),
+            ("", true, "production"),
+            ("//prod\n", false, "production"),
+            ("//dev\n", true, "development"),
+        ] {
+            assert_eq!(
+                node_env(&parse(script), instance_production),
+                expected,
+                "{script:?}"
+            );
+        }
 
         if !is_sandboxing_enabled() {
             let build = bun_build_command(
