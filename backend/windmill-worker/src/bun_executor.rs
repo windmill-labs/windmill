@@ -29,10 +29,10 @@ use crate::{
     get_proxy_envs_for_lang, get_run_proxy_envs,
     handle_child::handle_child,
     is_sandboxing_enabled, nsjail_clone_newnet, read_ee_registry_with_workspace_override,
-    BUNFIG_INSTALL_SCOPES, BUN_BUNDLE_CACHE_DIR, BUN_CACHE_DIR, BUN_INSTALL_MIN_RELEASE_AGE,
-    BUN_NO_CACHE, BUN_PATH, DISABLE_BUN_INSTALL_SANDBOX, DISABLE_NUSER, HOME_ENV, NODE_BIN_PATH,
-    NODE_PATH, NPMRC, NPM_CONFIG_REGISTRY, NPM_PATH, NSJAIL_AVAILABLE, NSJAIL_PATH, PATH_ENV,
-    PROXY_ENVS, TRACING_PROXY_CA_CERT_PATH, TZ_ENV,
+    BUNFIG_INSTALL_SCOPES, BUN_AOT, BUN_BUNDLE_CACHE_DIR, BUN_CACHE_DIR,
+    BUN_INSTALL_MIN_RELEASE_AGE, BUN_NO_CACHE, BUN_PATH, DISABLE_BUN_INSTALL_SANDBOX,
+    DISABLE_NUSER, HOME_ENV, NODE_BIN_PATH, NODE_PATH, NPMRC, NPM_CONFIG_REGISTRY, NPM_PATH,
+    NSJAIL_AVAILABLE, NSJAIL_PATH, PATH_ENV, PROXY_ENVS, TRACING_PROXY_CA_CERT_PATH, TZ_ENV,
 };
 use windmill_common::{
     cache,
@@ -595,7 +595,12 @@ pub async fn gen_bun_lockfile(
             }
             result?;
         } else {
-            let output = crate::handle_child::capped_output(child_process.stdout().take(), child_process.stderr().take(), Box::into_pin(child_process.wait())).await?;
+            let output = crate::handle_child::capped_output(
+                child_process.stdout().take(),
+                child_process.stderr().take(),
+                Box::into_pin(child_process.wait()),
+            )
+            .await?;
             if !output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1703,7 +1708,12 @@ pub async fn install_bun_lockfile(
             }
             result.map(|_| ())
         } else {
-            let output = crate::handle_child::capped_output(child_process.stdout().take(), child_process.stderr().take(), Box::into_pin(child_process.wait())).await?;
+            let output = crate::handle_child::capped_output(
+                child_process.stdout().take(),
+                child_process.stderr().take(),
+                Box::into_pin(child_process.wait()),
+            )
+            .await?;
             if output.status.success() {
                 Ok(())
             } else {
@@ -2156,9 +2166,13 @@ pub async fn generate_bun_bundle(
         .warn_after_seconds_for(60, "bun build")
         .await?;
     } else {
-        let output = crate::handle_child::capped_output(child_process.stdout().take(), child_process.stderr().take(), Box::into_pin(child_process.wait()))
-            .warn_after_seconds_for(60, "bun build")
-            .await?;
+        let output = crate::handle_child::capped_output(
+            child_process.stdout().take(),
+            child_process.stderr().take(),
+            Box::into_pin(child_process.wait()),
+        )
+        .warn_after_seconds_for(60, "bun build")
+        .await?;
         if !output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2169,6 +2183,206 @@ pub async fn generate_bun_bundle(
         }
     }
     take_bun_build_outputs(build.staging, job_dir, &["main.js"]).await
+}
+
+const BUN_AOT_OBJECT_STORE_PREFIX: &str = "bun_aot/";
+const BUN_AOT_MIN_VERSION: (u32, u32) = (1, 5);
+
+static BUN_VERSION: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
+
+/// The version of the bun at [`BUN_PATH`], asked once per worker.
+async fn bun_version() -> Option<&'static str> {
+    BUN_VERSION
+        .get_or_init(|| async {
+            let out = Command::new(&*BUN_PATH).arg("--version").output().await;
+            match out {
+                Ok(o) if o.status.success() => {
+                    Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+                }
+                Ok(o) => {
+                    tracing::warn!("bun --version exited with {}", o.status);
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!("could not run bun --version: {e}");
+                    None
+                }
+            }
+        })
+        .await
+        .as_deref()
+}
+
+fn bun_version_supports_aot(version: &str) -> bool {
+    let mut parts = version.split(['.', '-']).map(|p| p.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor) >= BUN_AOT_MIN_VERSION,
+        _ => false,
+    }
+}
+
+/// Whether a bundled bun job runs as a program compiled ahead of time: the script asks for it
+/// with `//aot`, or the instance setting turns it on for all of them.
+async fn bun_aot_requested(annotation_aot: bool) -> bool {
+    !cfg!(windows) && (annotation_aot || BUN_AOT.read().await.unwrap_or(false))
+}
+
+const BUN_AOT_BUILDER: &str = r#"
+let result;
+try {
+    result = await Bun.build({
+        entrypoints: ["./wrapper.mjs"],
+        macros: false,
+        compile: { aot: true, runtime: false, outfile: "./wrapper.aot" },
+    });
+} catch (err) {
+    console.log(err);
+    process.exit(1);
+}
+if (!result?.success) {
+    for (const log of result?.logs ?? []) if (log.level === "error") console.log(log);
+    process.exit(1);
+}
+"#;
+
+struct BunAotProgram {
+    /// `wrapper.aot` is in the job dir: run it rather than the bundle.
+    ready: bool,
+    logs: String,
+}
+
+impl BunAotProgram {
+    fn bundle(logs: impl Into<String>) -> Self {
+        Self { ready: false, logs: logs.into() }
+    }
+}
+
+/// Leave `wrapper.aot` in the job dir: `wrapper.mjs` and the bundle it imports compiled to
+/// machine code by bun, for `bun --aot-program-file`. When bun is too old or the program does not
+/// compile, the job runs the bundle and the logs say why.
+///
+/// The program only runs on the bun build that compiled it, so its cache name covers the bun
+/// version and the platform as well as the bundle and the wrapper, which differs per entrypoint.
+async fn prepare_bun_aot_program(
+    job_dir: &str,
+    bundle_local_path: &str,
+    job_id: &Uuid,
+    w_id: &str,
+    worker_name: &str,
+    conn: &Connection,
+    timeout: Option<i32>,
+    mem_peak: &mut i32,
+    canceled_by: &mut Option<CanceledBy>,
+    common_bun_proc_envs: &HashMap<String, String>,
+    occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
+) -> Result<BunAotProgram> {
+    let Some(version) = bun_version().await else {
+        return Ok(BunAotProgram::bundle(
+            "aot: could not read the bun version, running the bundle\n",
+        ));
+    };
+    if !bun_version_supports_aot(version) {
+        return Ok(BunAotProgram::bundle(format!(
+            "aot: bun {version} cannot compile ahead of time (needs >= {}.{}), running the bundle\n",
+            BUN_AOT_MIN_VERSION.0, BUN_AOT_MIN_VERSION.1
+        )));
+    }
+    let bundle_name = Path::new(bundle_local_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let wrapper = read_file_content(&format!("{job_dir}/wrapper.mjs")).await?;
+    let hash = windmill_common::utils::calculate_hash(&format!(
+        "aot-v1\0{version}\0{}\0{}\0{bundle_name}\0{wrapper}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    let local_path = format!("{}/aot_{hash}", *BUN_BUNDLE_CACHE_DIR);
+    let remote_path = format!("{BUN_AOT_OBJECT_STORE_PREFIX}{hash}");
+    let failed_marker = format!("{local_path}.failed");
+    let program = format!("{job_dir}/wrapper.aot");
+
+    if fs::metadata(&failed_marker).is_ok() {
+        return Ok(BunAotProgram::bundle(
+            "aot: this program failed to compile on this worker before, running the bundle\n",
+        ));
+    }
+
+    let (cached, cache_logs) = crate::global_cache::load_cache(&local_path, &remote_path, false)
+        .warn_after_seconds_for(60, "aot cache load")
+        .await;
+    if cached {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&local_path, &program)?;
+        return Ok(BunAotProgram { ready: true, logs: format!("aot program {cache_logs}") });
+    }
+
+    // A cached bundle is linked into the job dir, and a jailed build copies regular files only.
+    let main_js = format!("{job_dir}/main.js");
+    if fs::symlink_metadata(&main_js).is_ok_and(|m| m.file_type().is_symlink()) {
+        let target = fs::read_link(&main_js)?;
+        fs::remove_file(&main_js)?;
+        fs::copy(&target, &main_js)?;
+    }
+    write_file(job_dir, "aot_builder.js", BUN_AOT_BUILDER)?;
+    let started = std::time::Instant::now();
+    let build = bun_build_command(
+        job_dir,
+        "aot_builder.js",
+        common_bun_proc_envs,
+        job_id,
+        w_id,
+        Some(conn),
+        timeout,
+    )
+    .await?;
+    let child = start_child_process(build.cmd, &build.program, false).await?;
+    let built = handle_child(
+        job_id,
+        conn,
+        mem_peak,
+        canceled_by,
+        child,
+        build.jailed,
+        worker_name,
+        w_id,
+        "bun aot compile",
+        timeout,
+        false,
+        occupancy_metrics,
+        None,
+        None,
+    )
+    .await;
+    if let Err(e) = built {
+        if canceled_by.is_some() {
+            return Err(e);
+        }
+        tracing::warn!("aot compile of bundle {bundle_name} failed, running the bundle: {e:#}");
+        let _ = write_file(
+            BUN_BUNDLE_CACHE_DIR.as_str(),
+            &format!("aot_{hash}.failed"),
+            "",
+        );
+        return Ok(BunAotProgram::bundle(
+            "aot: compiling failed (see above), running the bundle instead\n",
+        ));
+    }
+    take_bun_build_outputs(build.staging, job_dir, &["wrapper.aot"]).await?;
+    if fs::metadata(&program).is_err() {
+        return Ok(BunAotProgram::bundle(
+            "aot: bun wrote no program, running the bundle instead\n",
+        ));
+    }
+    let mut logs = format!("aot: compiled in {}ms\n", started.elapsed().as_millis());
+    match save_cache(&local_path, &remote_path, &program, false)
+        .warn_after_seconds_for(60, "aot cache save")
+        .await
+    {
+        Ok(l) => logs.push_str(&l),
+        Err(e) => tracing::error!("could not save {local_path} to aot cache: {e:?}"),
+    }
+    Ok(BunAotProgram { ready: true, logs })
 }
 
 /// [`generate_bun_bundle`], built once more with the version pins dropped from the import
@@ -3671,6 +3885,35 @@ try {{
             return Ok(result);
         }
     }
+    let run_aot = if has_bundle_cache
+        && !local_path.is_empty()
+        && !annotation.nodejs
+        && !is_wac_v2
+        && bun_aot_requested(annotation.aot).await
+    {
+        let aot = prepare_bun_aot_program(
+            job_dir,
+            &local_path,
+            &job.id,
+            &job.workspace_id,
+            worker_name,
+            conn,
+            job.timeout,
+            mem_peak,
+            canceled_by,
+            &common_bun_proc_envs,
+            &mut Some(occupancy_metrics),
+        )
+        .await?;
+        init_logs.push_str(&aot.logs);
+        aot.ready
+    } else {
+        false
+    };
+    if run_aot {
+        init_logs.push_str("\n--- BUN AOT PROGRAM EXECUTION ---\n");
+    }
+
     append_logs(&job.id, &job.workspace_id, init_logs, conn).await;
 
     //do not cache local dependencies
@@ -3686,6 +3929,15 @@ try {{
                 "--",
                 &NODE_BIN_PATH,
                 "/tmp/nodejs/wrapper.mjs",
+            ]
+        } else if run_aot {
+            vec![
+                "--config",
+                "run.config.proto",
+                "--",
+                &BUN_PATH,
+                "--aot-program-file",
+                "/tmp/bun/wrapper.aot",
             ]
         } else if codebase.is_some() || has_bundle_cache {
             vec![
@@ -3796,8 +4048,11 @@ try {{
             bun_cmd
         } else {
             let script_path = format!("{job_dir}/wrapper.mjs");
+            let program_path = format!("{job_dir}/wrapper.aot");
 
-            let args: Vec<&str> = if codebase.is_some() || has_bundle_cache {
+            let args: Vec<&str> = if run_aot {
+                vec!["--aot-program-file", &program_path]
+            } else if codebase.is_some() || has_bundle_cache {
                 vec!["run", &script_path]
             } else {
                 vec![
@@ -5859,6 +6114,16 @@ pub(crate) async fn dedicated_bun_command<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bun_aot_needs_bun_1_5() {
+        for v in ["1.5.0", "1.5.1", "1.6.0-canary.3", "2.0.0"] {
+            assert!(bun_version_supports_aot(v), "{v}");
+        }
+        for v in ["1.4.5", "1.4.12", "0.9.0", "", "garbage"] {
+            assert!(!bun_version_supports_aot(v), "{v}");
+        }
+    }
 
     /// Every builder disables macros and loads the source guard first, and bun is run with
     /// no config file from the job dir.

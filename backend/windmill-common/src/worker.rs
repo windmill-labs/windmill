@@ -1403,6 +1403,8 @@ pub struct TypeScriptAnnotations {
     pub nobundling: bool,
     pub sandbox: bool,
     pub no_network: bool,
+    /// Run the bundle compiled ahead of time by bun (`--aot --no-compile-runtime`).
+    pub aot: bool,
 }
 
 #[annotations("--")]

@@ -41,7 +41,7 @@ use windmill_common::{
     global_settings::{
         AI_CONFIG_SETTING, API_BASE_URL_APPLIES_TO_SETTING, API_BASE_URL_SETTING,
         APP_WORKSPACED_ROUTE_SETTING, AUDIT_LOG_RETENTION_DAYS_SETTING, BASE_URL_SETTING,
-        BUNFIG_INSTALL_SCOPES_SETTING, BUN_INSTALL_MIN_RELEASE_AGE_SETTING,
+        BUNFIG_INSTALL_SCOPES_SETTING, BUN_AOT_SETTING, BUN_INSTALL_MIN_RELEASE_AGE_SETTING,
         CARGO_REGISTRIES_SETTING, CONCURRENCY_KEY_MAX_QUEUED_SETTING,
         CONCURRENCY_LIMIT_IN_ORDER_SETTING, CRITICAL_ALERTS_ON_DB_OVERSIZE_SETTING,
         CRITICAL_ALERTS_ON_TOKEN_EXPIRY_SETTING, CRITICAL_ALERT_MUTE_UI_SETTING,
@@ -53,7 +53,6 @@ use windmill_common::{
         EXPOSE_DEBUG_METRICS_SETTING, EXPOSE_METRICS_SETTING, EXTRA_PIP_INDEX_URL_SETTING,
         FORK_WORKSPACE_TAG_APPEND_FORK_SUFFIX_SETTING, HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING,
         HTTP_ROUTE_WORKSPACED_ROUTE_SETTING, HUB_API_SECRET_SETTING, HUB_BASE_URL_SETTING,
-        STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING,
         INDEXER_SETTING, INSTANCE_EVENTS_WEBHOOK_SETTING, INSTANCE_PYTHON_VERSION_SETTING,
         JOB_DEFAULT_TIMEOUT_SECS_SETTING, JOB_ISOLATION_SETTING, JWT_SECRET_SETTING,
         KEEP_JOB_DIR_SETTING, LICENSE_KEY_SETTING, MAVEN_REPOS_SETTING, MAVEN_SETTINGS_XML_SETTING,
@@ -69,9 +68,9 @@ use windmill_common::{
         SANDBOX_IMAGE_CACHE_MAX_MB_SETTING, SANDBOX_IMAGE_DEFAULT_REGISTRY_SETTING,
         SANDBOX_IMAGE_MAX_SIZE_MB_SETTING, SANDBOX_IMAGE_PULL_POLICY_SETTING,
         SANDBOX_REGISTRY_AUTH_SETTING, SCIM_TOKEN_SETTING, SERVICE_LOG_RETENTION_SECS_SETTING,
-        SMTP_SETTING, STORE_AUDIT_LOGS_S3_SETTING, SYNC_HUB_RESOURCE_TYPES_DAILY_SETTING,
-        TEAMS_SETTING, TIMEOUT_WAIT_RESULT_SETTING, UV_EXCLUDE_NEWER_SETTING,
-        UV_INDEX_STRATEGY_SETTING, UV_PYTHON_INSTALL_MIRROR_SETTING,
+        SMTP_SETTING, STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING, STORE_AUDIT_LOGS_S3_SETTING,
+        SYNC_HUB_RESOURCE_TYPES_DAILY_SETTING, TEAMS_SETTING, TIMEOUT_WAIT_RESULT_SETTING,
+        UV_EXCLUDE_NEWER_SETTING, UV_INDEX_STRATEGY_SETTING, UV_PYTHON_INSTALL_MIRROR_SETTING,
         WORKSPACE_FAIRNESS_DURATION_SECS_SETTING, WORKSPACE_FAIRNESS_ENABLED_SETTING,
         WORKSPACE_FAIRNESS_MAX_PERCENT_SETTING, WORKSPACE_FAIRNESS_MIN_TOTAL_SETTING,
         WORKSPACE_MAX_QUEUED_JOBS_SETTING, WORKSPACE_REGISTRIES_SETTING,
@@ -144,14 +143,13 @@ use crate::monitor::{
     load_workspace_fairness_duration_secs, load_workspace_fairness_enabled,
     load_workspace_fairness_max_percent, load_workspace_fairness_min_total,
     load_workspace_max_queued_jobs, monitor_db, reload_app_workspaced_route_setting,
-    reload_audit_log_retention_days_setting, reload_base_url_setting,
+    reload_audit_log_retention_days_setting, reload_base_url_setting, reload_bun_aot_setting,
     reload_bun_install_min_release_age_setting, reload_bunfig_install_scopes_setting,
     reload_cargo_registries_setting, reload_critical_alert_mute_ui_setting,
     reload_critical_alert_mute_zombie_job_restart_setting,
     reload_critical_alerts_on_token_expiry_setting, reload_critical_error_channels_setting,
     reload_extra_pip_index_url_setting, reload_http_route_default_allowed_origins_setting,
     reload_http_route_workspaced_route_setting, reload_hub_api_secret_setting,
-    reload_static_websites_on_instance_origin_setting,
     reload_hub_base_url_setting, reload_instance_events_webhook_setting,
     reload_job_default_timeout_setting, reload_job_isolation_setting, reload_jwt_secret_setting,
     reload_license_key, reload_npm_config_registry_setting, reload_npmrc_setting,
@@ -162,9 +160,9 @@ use crate::monitor::{
     reload_sandbox_image_max_size_setting, reload_sandbox_image_pull_policy_setting,
     reload_sandbox_registry_auth_setting, reload_scim_token_setting,
     reload_service_log_retention_secs_setting, reload_smtp_config,
-    reload_store_audit_logs_s3_setting, reload_uv_exclude_newer_setting,
-    reload_uv_index_strategy_setting, reload_uv_python_install_mirror_setting,
-    reload_worker_config, MonitorIteration,
+    reload_static_websites_on_instance_origin_setting, reload_store_audit_logs_s3_setting,
+    reload_uv_exclude_newer_setting, reload_uv_index_strategy_setting,
+    reload_uv_python_install_mirror_setting, reload_worker_config, MonitorIteration,
 };
 
 #[cfg(feature = "parquet")]
@@ -2111,6 +2109,7 @@ async fn process_notify_event(
                 BUN_INSTALL_MIN_RELEASE_AGE_SETTING => {
                     reload_bun_install_min_release_age_setting(conn).await
                 }
+                BUN_AOT_SETTING => reload_bun_aot_setting(conn).await,
                 INSTANCE_PYTHON_VERSION_SETTING => {
                     reload_instance_python_version_setting(conn).await
                 }
