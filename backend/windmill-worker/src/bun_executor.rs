@@ -2255,6 +2255,20 @@ async fn bun_aot_requested(annotation_aot: bool) -> bool {
     !cfg!(windows) && (annotation_aot || BUN_AOT.read().await.unwrap_or(false))
 }
 
+/// A compiled program resolves `import.meta` paths inside its own virtual filesystem and fixes
+/// `__dirname` at compile time, so code that locates files next to itself breaks under AOT.
+/// Dependencies' uses (`createRequire(import.meta.url)`) compile fine; only the script's own
+/// code is checked.
+fn reads_module_location(code: &str) -> bool {
+    lazy_static::lazy_static! {
+        static ref RE: regex::Regex = regex::Regex::new(
+            r"\bimport\.meta\.(url|dir|dirname|path|filename)\b|\b__dirname\b|\b__filename\b"
+        )
+        .unwrap();
+    }
+    RE.is_match(code)
+}
+
 /// Follows the rendered loader, for its `wmBuildSourceGuard`: this build resolves whatever the
 /// bundle left external, so it must be held to the job dir like every other build.
 const BUN_AOT_BUILDER: &str = r#"
@@ -2364,7 +2378,11 @@ async fn prepare_bun_aot_program(
         fs::remove_file(&main_js)?;
         fs::copy(&target, &main_js)?;
     }
-    write_file(job_dir, "aot_builder.js", &render_bun_aot_builder(node_env)?)?;
+    write_file(
+        job_dir,
+        "aot_builder.js",
+        &render_bun_aot_builder(node_env)?,
+    )?;
     let started = std::time::Instant::now();
     let build = bun_build_command(
         job_dir,
@@ -4031,12 +4049,23 @@ try {{
             return Ok(result);
         }
     }
-    let run_aot = if has_bundle_cache
+    let aot_candidate = has_bundle_cache
         && !local_path.is_empty()
         && !annotation.nodejs
         && !crate::wac_executor::is_wac_v2_ts(inner_content)
-        && bun_aot_requested(annotation.aot).await
-    {
+        && bun_aot_requested(annotation.aot).await;
+    let reads_own_location = aot_candidate
+        && (reads_module_location(inner_content)
+            || modules
+                .iter()
+                .flat_map(|m| m.values())
+                .any(|m| reads_module_location(&m.content)));
+    if reads_own_location {
+        init_logs.push_str(
+            "aot: the script reads its own location (import.meta paths, __dirname or __filename), which a compiled program moves inside itself, running the bundle\n",
+        );
+    }
+    let run_aot = if aot_candidate && !reads_own_location {
         let aot = prepare_bun_aot_program(
             job_dir,
             &local_path,
@@ -6267,6 +6296,18 @@ pub(crate) async fn dedicated_bun_command<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aot_skips_scripts_that_read_their_own_location() {
+        assert!(reads_module_location(
+            r#"readFileSync(new URL("./a.json", import.meta.url))"#
+        ));
+        assert!(reads_module_location("path.join(__dirname, 'a')"));
+        assert!(reads_module_location("Bun.file(import.meta.dir + '/a')"));
+        assert!(!reads_module_location(
+            "export function main() { return import.meta.env }"
+        ));
+    }
 
     #[test]
     fn bun_aot_needs_bun_1_5() {
