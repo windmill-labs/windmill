@@ -39,7 +39,7 @@ export const scriptBootstrapCode = {
 }
 `,
 
-  bun: `// there are multiple modes to add as header: //nobundling //native //npm //nodejs //dev //prod
+  bun: `// there are multiple modes to add as header: //nobundling //native //npm //nodejs //dev //prod //aot
 // https://www.windmill.dev/docs/getting_started/scripts_quickstart/typescript#modes
 
 export async function main() {

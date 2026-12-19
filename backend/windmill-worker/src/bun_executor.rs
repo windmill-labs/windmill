@@ -2264,6 +2264,7 @@ try {
         entrypoints: ["./wrapper.mjs"],
         plugins: [wmBuildSourceGuard],
         macros: false,
+        define: { "process.env.NODE_ENV": '"__WM_NODE_ENV__"' },
         compile: { aot: true, runtime: false, outfile: "./wrapper.aot" },
     });
 } catch (err) {
@@ -2276,9 +2277,11 @@ if (!result?.success) {
 }
 "#;
 
-fn render_bun_aot_builder() -> Result<String> {
+/// `node_env` is the bundle's: left to bun, the wrapper would be built for production.
+fn render_bun_aot_builder(node_env: &str) -> Result<String> {
     let loader = render_relative_loader("", "", "", "", "raw_unpinned", &None)?;
-    Ok(format!("{loader}\n{BUN_AOT_BUILDER}"))
+    let builder = BUN_AOT_BUILDER.replace("__WM_NODE_ENV__", node_env);
+    Ok(format!("{loader}\n{builder}"))
 }
 
 struct BunAotProgram {
@@ -2311,6 +2314,7 @@ async fn prepare_bun_aot_program(
     canceled_by: &mut Option<CanceledBy>,
     common_bun_proc_envs: &HashMap<String, String>,
     occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
+    node_env: &str,
 ) -> Result<BunAotProgram> {
     let Some(version) = bun_version().await else {
         return Ok(BunAotProgram::bundle(
@@ -2360,7 +2364,7 @@ async fn prepare_bun_aot_program(
         fs::remove_file(&main_js)?;
         fs::copy(&target, &main_js)?;
     }
-    write_file(job_dir, "aot_builder.js", &render_bun_aot_builder()?)?;
+    write_file(job_dir, "aot_builder.js", &render_bun_aot_builder(node_env)?)?;
     let started = std::time::Instant::now();
     let build = bun_build_command(
         job_dir,
@@ -4019,6 +4023,7 @@ try {{
             canceled_by,
             &common_bun_proc_envs,
             &mut Some(occupancy_metrics),
+            node_env,
         )
         .await?;
         init_logs.push_str(&aot.logs);
@@ -6256,10 +6261,11 @@ mod tests {
             .contains(r#"define: { "process.env.NODE_ENV": "globalThis.process.env.NODE_ENV" }"#));
         assert!(RELATIVE_BUN_BUILDER.contains("macros: false"));
         assert!(RELATIVE_BUN_BUILDER.contains("plugins: [wmBuildSourceGuard, p]"));
-        let aot_builder = render_bun_aot_builder().unwrap();
+        let aot_builder = render_bun_aot_builder("development").unwrap();
         assert!(aot_builder.contains("const wmBuildSourceGuard"));
         assert!(aot_builder.contains("plugins: [wmBuildSourceGuard]"));
         assert!(aot_builder.contains("macros: false"));
+        assert!(aot_builder.contains(r#"define: { "process.env.NODE_ENV": '"development"' }"#));
         for loader in [
             include_str!("../loader.bun.js"),
             include_str!("../loader.bun.windows.js"),
