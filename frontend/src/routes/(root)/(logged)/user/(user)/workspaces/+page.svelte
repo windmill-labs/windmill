@@ -3,6 +3,7 @@
 	import { run } from 'svelte/legacy'
 
 	import { goto } from '$lib/navigation'
+	import { defaultAppRoute } from '$lib/defaultAppRoute'
 	import { page } from '$app/stores'
 	import { sendUserToast } from '$lib/toast'
 	import { logout, logoutWithRedirect } from '$lib/logoutKit'
@@ -40,7 +41,6 @@
 	import { canCreateWorkspace } from '$lib/workspaceCreation'
 	import SimpleCreateWorkspace from '$lib/components/workspaceSettings/SimpleCreateWorkspace.svelte'
 	import AnimatedButton from '$lib/components/common/button/AnimatedButton.svelte'
-	import { emptyString } from '$lib/utils'
 	import { getUserExt } from '$lib/user'
 	import { refreshSuperadmin } from '$lib/refreshUser'
 	import WorkspaceTreeView from '$lib/components/workspace/WorkspaceTreeView.svelte'
@@ -228,9 +228,9 @@
 			let defaultApp = await WorkspaceService.getWorkspaceDefaultApp({
 				workspace: $workspaceStore!
 			})
-			if (!emptyString(defaultApp.default_app_path)) {
-				const prefix = defaultApp.default_app_raw ? '/apps_raw/get' : '/apps/get'
-				await goto(`${prefix}/${defaultApp.default_app_path}`)
+			const defaultAppPage = defaultAppRoute(defaultApp)
+			if (defaultAppPage) {
+				await goto(defaultAppPage)
 			} else {
 				if (rd?.startsWith('http')) {
 					window.location.href = rd

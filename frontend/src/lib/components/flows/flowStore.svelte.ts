@@ -83,8 +83,4 @@ export async function getFirstStepSchema(flowState: FlowState, flow: OpenFlow) {
 	}
 }
 
-export function replaceId(expr: string, id: string, newId: string): string {
-	return expr
-		.replaceAll(`results.${id}`, `results.${newId}`)
-		.replaceAll(`results?.${id}`, `results?.${newId}`)
-}
+export { replaceId } from './flowExplorer'

@@ -81,6 +81,14 @@ async fn connect_mcp_client(
     if let Some(token_var_path) = token_var_path {
         check_resource_var_ref_scope(authed, path, token_var_path)?;
     }
+    let referenced = token_var_path.into_iter().chain(
+        std::iter::once(&mcp_resource.url)
+            .chain(mcp_resource.headers.iter().flatten().map(|(_, v)| v))
+            .filter_map(|v| v.strip_prefix("$var:")),
+    );
+    for var_path in referenced.collect::<Vec<_>>() {
+        check_editor_can_read(authed, db, user_db, w_id, path, var_path).await?;
+    }
 
     #[cfg(feature = "oauth2")]
     {
@@ -146,6 +154,132 @@ async fn connect_mcp_client(
     windmill_mcp::McpClient::from_resource(mcp_resource, token)
         .await
         .map_err(|e| Error::ExecutionErr(format!("Failed to connect to MCP server: {}", e)))
+}
+
+/// The variables an `mcp` resource names are read as the caller and sent to the URL it names, so
+/// its last writer picks where the caller's values go. One resolves only when that writer could
+/// read it too (or it is the resource's own linked variable): otherwise a writer of a shared
+/// server could re-point it at another address and collect what its users can read.
+async fn check_editor_can_read(
+    authed: &ApiAuthed,
+    db: &DB,
+    user_db: &UserDB,
+    w_id: &str,
+    resource_path: &str,
+    var_path: &str,
+) -> Result<()> {
+    if var_path == resource_path
+        || var_path
+            .strip_prefix(resource_path)
+            .is_some_and(|suffix| suffix.starts_with('_'))
+    {
+        return check_editor_may_send_secret(authed, db, user_db, w_id, resource_path, var_path)
+            .await;
+    }
+    let refused = || {
+        Error::BadRequest(format!(
+            "The MCP server {resource_path} names the variable {var_path}, which its last editor \
+             cannot read. Ask someone with access to that variable to save the server again."
+        ))
+    };
+    let Some(editor) = last_editor(authed, db, w_id, resource_path).await? else {
+        return Err(refused());
+    };
+    if editor.username != authed.username {
+        let mut tx = user_db.clone().begin(&editor).await?;
+        let readable: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM variable WHERE workspace_id = $1 AND path = $2)",
+        )
+        .bind(w_id)
+        .bind(var_path)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if !readable {
+            return Err(refused());
+        }
+    }
+    check_editor_may_send_secret(authed, db, user_db, w_id, resource_path, var_path).await
+}
+
+/// A secret is sent to the URL the server's last editor chose, which is loading it: refused when
+/// that editor's role may not load secrets, the resource's own linked variable included.
+async fn check_editor_may_send_secret(
+    authed: &ApiAuthed,
+    db: &DB,
+    user_db: &UserDB,
+    w_id: &str,
+    resource_path: &str,
+    var_path: &str,
+) -> Result<()> {
+    let mut tx = user_db.clone().begin(authed).await?;
+    let is_secret: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM variable WHERE workspace_id = $1 AND path = $2 AND is_secret)",
+    )
+    .bind(w_id)
+    .bind(var_path)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if !is_secret {
+        return Ok(());
+    }
+    let may_load = match last_editor(authed, db, w_id, resource_path).await? {
+        Some(editor) => {
+            windmill_store::variables::caller_may_load_secrets(db, w_id, &editor).await?
+        }
+        None => false,
+    };
+    if may_load {
+        Ok(())
+    } else {
+        Err(Error::PermissionDenied(format!(
+            "The MCP server {resource_path} sends the secret {var_path} to the address its last \
+             editor chose, and that editor's role cannot load secret values. Ask someone whose \
+             role can to save the server again."
+        )))
+    }
+}
+
+/// The identity of the resource's last editor, the caller's own when they are that editor, or
+/// `None` when that editor is gone.
+async fn last_editor(
+    authed: &ApiAuthed,
+    db: &DB,
+    w_id: &str,
+    resource_path: &str,
+) -> Result<Option<ApiAuthed>> {
+    let editor: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(
+            (SELECT created_by FROM resource_version
+             WHERE workspace_id = $1 AND path = $2 ORDER BY id DESC LIMIT 1),
+            (SELECT created_by FROM resource WHERE workspace_id = $1 AND path = $2))",
+    )
+    .bind(w_id)
+    .bind(resource_path)
+    .fetch_one(db)
+    .await?;
+    let Some(editor) = editor else {
+        return Ok(None);
+    };
+    if editor == authed.username {
+        return Ok(Some(authed.clone()));
+    }
+    let email: Option<String> = sqlx::query_scalar(
+        "SELECT email FROM usr WHERE workspace_id = $1 AND username = $2 AND NOT disabled",
+    )
+    .bind(w_id)
+    .bind(&editor)
+    .fetch_optional(db)
+    .await?;
+    let Some(email) = email else {
+        return Ok(None);
+    };
+    Ok(
+        windmill_api_auth::fetch_api_authed(editor, email, w_id, db, None)
+            .await
+            .ok(),
+    )
 }
 
 async fn shutdown_mcp_client(client: windmill_mcp::McpClient) {

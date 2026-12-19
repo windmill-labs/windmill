@@ -135,6 +135,11 @@ map, since that key is the deployed app's authorization to run caller-supplied `
 to it. It reads the value as stored, NUL escapes stripped: a stripped NUL can turn a key it
 ignored into `inlineScript`.
 
+A `script/<path>` triggerable may carry a `hash`, the version the app runs. A run refuses a hash
+that is not a version of the path, but each version carries its own grants, so
+`require_pinned_versions_readable` checks the hash itself under the builder's RLS: a readable latest
+version says nothing about an older one.
+
 Even with `sandbox` off, the server renders an app isolated for every viewer who is not a member of
 its workspace (`viewer_gets_unsandboxed_render` in `apps.rs`): anonymous visitors, guests, and
 users of other workspaces. A member other than the author of the live version is asked first

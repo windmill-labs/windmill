@@ -1,7 +1,7 @@
 import { apiBaseUrl } from '$lib/apiBaseUrl.svelte'
 import { isCloudHosted } from '$lib/cloud'
 import { random_adj } from '$lib/components/random_positive_adjetive'
-import type { HttpMethod, NewHttpTrigger } from '$lib/gen'
+import type { HttpMethod, LargeFileStorage, NewHttpTrigger, S3PermissionRule } from '$lib/gen'
 import { HttpTriggerService } from '$lib/gen/services.gen'
 import { sendUserToast } from '$lib/toast'
 import { generateRandomString, OpenApi as WindmillOpenApi } from '$lib/utils'
@@ -302,4 +302,50 @@ export async function generateHttpTriggerFromOpenApi(
 	const [document] = await WindmillOpenApi.parse(api)
 
 	return processOpenApiDocument(document, folderName)
+}
+
+export const STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING = 'static_websites_on_instance_origin'
+
+/**
+ * Whether members who are not workspace admins can write objects under a folder through
+ * Windmill, read from the workspace storage settings the way the server applies them: a public
+ * storage and a storage without rules let every member write anywhere, and with rules the first
+ * one matching a path decides. Variables in a rule (`{username}`, `{group}`, ...) can resolve
+ * to any member, so they are read as a wildcard. `undefined` when the storage is not found.
+ */
+export function nonAdminFolderWriteAccess(
+	lfs: LargeFileStorage | undefined,
+	storage: string | undefined,
+	folder: string
+): { writable: boolean; reason: string } | undefined {
+	const item: { public_resource?: boolean; advanced_permissions?: S3PermissionRule[] } | undefined =
+		storage == undefined || storage === '_default_' ? lfs : lfs?.secondary_storage?.[storage]
+	if (!item) {
+		return undefined
+	}
+	if (item.public_resource) {
+		return { writable: true, reason: 'this storage is public' }
+	}
+	if (!item.advanced_permissions) {
+		return { writable: true, reason: 'this storage has no permission rules' }
+	}
+	// Object keys carry no leading slash, and the bucket root is the empty prefix.
+	const trimmed = folder.replace(/^\/+|\/+$/g, '')
+	const prefix = trimmed === '' ? '' : trimmed + '/'
+	for (const rule of item.advanced_permissions) {
+		const pattern = rule.pattern.replace(/\{[a-z_]+\}/g, '*')
+		const wildcard = pattern.search(/[*?[{]/)
+		const head = wildcard === -1 ? pattern : pattern.slice(0, wildcard)
+		if (!prefix.startsWith(head) && !head.startsWith(prefix)) {
+			continue
+		}
+		if ((rule.allow ?? '').split(',').includes('write')) {
+			return { writable: true, reason: `the rule "${rule.pattern}" grants write` }
+		}
+		const coversFolder = pattern.endsWith('**') && wildcard === pattern.length - 2
+		if (coversFolder && prefix.startsWith(head)) {
+			return { writable: false, reason: `the rule "${rule.pattern}" withholds write` }
+		}
+	}
+	return { writable: false, reason: 'no storage permission rule grants write' }
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { RoleCapabilities } from '$lib/gen'
+import { ADMIN_CAPABILITIES } from '$lib/workspaceRoles'
 import { capabilitiesIn, FULL_CAPABILITIES, hidesPages, isRestricted } from './roleCapabilities'
 
 const scripter: RoleCapabilities = {
@@ -16,7 +17,7 @@ describe('capabilitiesIn', () => {
 	})
 
 	it('gives an admin everything', () => {
-		expect(capabilitiesIn({ is_admin: true }, { capabilities: scripter })).toBe(FULL_CAPABILITIES)
+		expect(capabilitiesIn({ is_admin: true }, { capabilities: scripter })).toBe(ADMIN_CAPABILITIES)
 	})
 
 	// A server that predates roles sends `operator` and `operator_settings` only.

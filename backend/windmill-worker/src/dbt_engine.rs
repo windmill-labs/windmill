@@ -894,8 +894,9 @@ async fn run_tool(
         ctx.mem_peak,
         ctx.canceled_by,
         async move {
-            child
-                .wait_with_output()
+            let mut child = child;
+            let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+            crate::handle_child::capped_output(stdout, stderr, child.wait())
                 .await
                 .map_err(|e| Error::internal_err(format!("{name} failed: {e}")))
         },

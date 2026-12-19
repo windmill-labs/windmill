@@ -4,18 +4,37 @@ Symbols, not line numbers, are cited: they drift less.
 
 - **Credential precedence** (`windmill-api-auth/src/auth.rs` `extract_token`): `Authorization: Bearer`
   → `token` cookie → `?token=` query param. A URL with `?token=` is a credential on every route, but
-  an existing cookie silently wins over it.
+  an existing cookie wins over it, except on a GET from another site or one the browser sent
+  without the user or a script choosing it, and on any request starting a job that
+  `job_cookie_refusal` refuses (`query_token_outranks_cookie` in `request_site.rs`): there
+  `?token=` is used and the cookie ignored, so an embedded or linked `?token=` URL works for a
+  signed-in viewer and a junk one fails instead of acting as the viewer.
 - **The cookie counts only on requests from the instance's own origin**
   (`windmill-api-auth/src/request_site.rs`). On a non-GET/HEAD/OPTIONS request `extract_token`
   sets the cookie aside unless `Sec-Fetch-Site` is `same-origin` or `none`; without that header
   (plain http, old Safari), `Origin`, then `Referer`, must name the request's `Host`,
   `X-Forwarded-Host` or `BASE_URL` host (ports ignored); with none of the three the request is
   not from a browser page and keeps the cookie. A set-aside request authenticates as if it had
-  no cookie: on its `?token=` if any, else anonymously on optional-auth routes, else 403. GETs
-  are not covered except by `CrossSiteGetGuard`, which refuses the cookie on every GET that
-  starts a run (`run_wait_result`, `run_and_stream`). `same-site` is foreign: the
-  `SameSite=Lax` cookie reaches every sibling subdomain. `SESSION_COOKIE_TRUSTED_ORIGINS`
-  (comma-separated hosts or origins, `*` for all) admits named sites for both checks.
+  no cookie: on its `?token=` if any, else anonymously on optional-auth routes, else 403.
+  `SameSite=Lax` sends the cookie to every sibling subdomain, so `same-site` counts as foreign.
+  `SESSION_COOKIE_TRUSTED_ORIGINS` (comma-separated hosts or origins, `*` for all) admits named
+  sites for every check here.
+- **A job starts on the cookie only from a script of the instance's own page**
+  (`run_request_guard` in `windmill-api/src/csrf.rs`, on the routes `is_job_start_path` names:
+  `run*`, `restart`, `add_batch_jobs`, every method but OPTIONS). With Fetch Metadata present the
+  request must have mode `cors` or `same-origin` and `Sec-Fetch-Dest: empty` or no destination
+  at all (browsers send both headers; Node's `fetch`, which installed CLIs run on, sends
+  `Sec-Fetch-Mode: cors` alone). A GET opened as a
+  page instead gets a "Run from link" page whose Run button reloads the URL with `wm_confirm`, a
+  60 s HMAC bound to the session and the URL, which the guard accepts on a page load and strips
+  before the handler. A form POST gets a refusal page, a frame a framable one naming `?token=`,
+  and anything else a JSON 403. Without Fetch Metadata the request passes, but a non-GET body must
+  be JSON. Bearer and `?token=` requests are not judged here.
+- **Other GETs that act** go through `CrossSiteGetGuard`, which refuses a cookie GET the browser
+  sent without the user or a script choosing it (`intent_refusal`): only mode `cors`/`same-origin`
+  with `Sec-Fetch-Dest: empty` or no destination, or a `document` navigation with `Sec-Fetch-User: ?1` or
+  `Sec-Fetch-Site: none`, passes. The signed approval links (`jobs_u/resume|cancel` GET) take
+  only this check: their signature authorizes them, the cookie only names a default approver.
 - **`AUTH_CACHE`** caches a token's identity for 120 s. Deleting a token row purges it only for
   some rows: the delete trigger (`notify_token_invalidation`, last replaced in
   `migrations/20261106141303_mcp_oauth_token_delete_revokes_grant.up.sql`) notifies every
@@ -104,6 +123,21 @@ Symbols, not line numbers, are cited: they drift less.
   route verdict is `check_route_layer` (`windmill-api-auth/src/auth.rs`), the function the auth
   extractor runs, plus the runnable scope of the run-by-path endpoints (`run_by_path_scope`); a
   handler that checks a scope of its own and is missing there gets an over-reported "allowed".
+- **Instance rights come from the account, never from `is_admin`.** `is_instance_admin` and
+  `require_instance_admin` (`windmill-api-auth/src/lib.rs`) are superadmin checks by email, as
+  `require_super_admin` is; `ApiAuthed::is_admin` is a claim about a workspace. Both JWT arms
+  (`jwt_` in `auth.rs`, `jwt_ext_` in `ee.rs`) therefore clear `is_admin` on a route that names no
+  workspace, and a JWT whose claims name workspaces (every one the server signs, and an external
+  one with `workspace_id`/`workspace_ids`) is held there to
+  `check_workspace_bound_token_for_global_route` (`scopes.rs`): the job-token list plus
+  `workspaces/users` and `workers/list`, which the session and MCP tools read, and `DELETE
+  workspaces/delete/{id}` for a workspace the token names (`delete_fork`). `jwt_workspace_binding`
+  (`auth.rs`) reads the binding by stripping prefixes exactly as the auth arms do, repeats
+  included, and holds a payload it cannot read as bound: a mismatch would let a token past the
+  list. A workspace-bound
+  `token` row resolves on no global route at all. `route_classes_tests.rs`
+  (`no_route_without_a_workspace_reads_the_admin_claim`) reads every router mounted outside
+  `/w/{workspace}` and fails when a handler reads the claim.
 - **`max_token_expiration_days`** caps `POST /users/tokens/create` and `tokens/impersonate`, by
   shortening the stored expiration (`cap_token_expiration`), never by refusing: `wmill user
   create-token` and the editor's language-server token pick a lifetime without reading the
@@ -151,12 +185,22 @@ Symbols, not line numbers, are cited: they drift less.
   account holds, since a session carries them all. A job started by such a token runs with its
   capped `is_admin` (and a `$WM_TOKEN` cannot reach `tokens/create`); but what the token deploys
   or schedules runs later as its owner (`fetch_authed_from_permissioned_as`), with every right of
-  the account, as with scoped tokens. Losing superadmin follows the owner without
-  help from the caller: the deferred trigger `password_superadmin_demote_tokens` clears the column
-  on every token of an address that, at commit, no longer has a superadmin `password` row
-  (demotion, deletion, an import's delete-and-reinsert), and evicts each through
-  `notify_token_invalidation`. An email change does not fire it, since SCIM's rename leaves the
-  tokens under the old address. A promotion grants it to no existing token. The MCP OAuth approve
+  the account but superadmin, as with scoped tokens. **A stored run identity is never a superadmin
+  acting**, whoever it names: triggers, apps and captures rebuild it with
+  `fetch_api_authed_from_permissioned_as`, which sets `super_admin_withheld`, and schedules, flow
+  steps and tasks lift custom tag restrictions only for the reserved internal identities
+  (`run_identity_lifts_tag_restrictions`). So where the custom tags are checked, only a superadmin
+  starting a job directly, from their session or a token minted with superadmin, may use a tag
+  reserved for other workspaces. A job whose tag was stored with a runnable (a deployed app's
+  components, a relock, a restart, handlers, asset subscribers, CI tests) goes through
+  `check_tag_reserved_for_push`, which judges only tags a workspace-restricted custom tag
+  covers; script and app deploys refuse such a tag up front. Every call of `push` either checks
+  or is listed, with its reason, in `windmill-queue/src/push_tag_sites_tests.rs`. Losing
+  superadmin follows the owner without help from the caller: the deferred trigger `password_superadmin_demote_tokens` clears the column on every
+  token of an address that, at commit, no longer has a superadmin `password` row (demotion,
+  deletion, an import's delete-and-reinsert), and evicts each through `notify_token_invalidation`.
+  An email change does not fire it, since SCIM's rename leaves the tokens under the old address.
+  A promotion grants it to no existing token. The MCP OAuth approve
   stores the `super_admin` and `admin` requests on its code and refresh rows, and each exchange
   re-checks `password`; `admin` is off unless the consent page's "Workspace admin rights" is on
   (rows approved before the column existed keep it on). A new path minting a token must ask the same questions, or it reaches a different
@@ -200,6 +244,10 @@ Symbols, not line numbers, are cited: they drift less.
   steps' inputs, up through every enclosing flow. Checking only the root is not enough: an error
   or success handler flow is a child of the job it handles, which has already ended. A test
   minting a job token needs a queued job (`queued_job_id`).
+- **A dynamic select's job token is never admin**: `run/dynamic_select` runs the runnable's
+  helper as the viewer, often as a form loads, so it pushes with `is_admin` false
+  (`job_authed` in `windmill-api-jobs`), which `job_perms` and the minted token keep. A script
+  deployed to run as its owner keeps the owner's rights.
 - **Write access to a folder steers its readers' AI chat.** An `ai_instruction` resource's body is
   delivered to the global chat of everyone who can read the resource, with no opt-in, whenever the
   chat touches a path under its folder (`copilot/chat/folderInstructions.ts`); the chat then acts
@@ -241,7 +289,9 @@ Symbols, not line numbers, are cited: they drift less.
   restricted caller still caps it). Write scopes on scripts, flows, schedules or triggers let a
   job escape its restriction.
 - **A dedicated worker's process runs code outside `main` with a workspace admin token** (a JWT
-  for the `dedicated_worker` identity, never super admin); each job then gets its own job token.
+  for the `dedicated_worker` identity, never super admin, scoped to `scripts:read`,
+  `resources:read` and `variables:read`: the imports it fetches and what its start-up code
+  reads); each job then gets its own job token.
   So only admins deploy a script or flow with `dedicated_worker`. The scripts it imports and a
   flow's steps run there too, but anyone who can write them may still deploy them, as for any
   script an admin runs: the editor warns that they should live where only admins write. A flow
@@ -314,6 +364,20 @@ Symbols, not line numbers, are cited: they drift less.
   instance groups) skip the user instead of failing, and a git sync pull into a fork fails rather
   than seat a held sync identity. The
   superadmin instance import (`POST /users/overwrite`) restores accounts as given, unchecked.
+- **Sign-in rate limits** key on the enforced client address (`ClientIp`), never the
+  Cloudflare-attributed one: a `CF-Connecting-IP` the caller can set would give it a fresh key
+  per request. Password login, its TOTP setup and login links use `login_rate_limit`
+  (`LOGIN_RATE_LIMIT_*`, per address and per account active on cloud or when set);
+  `request_password_reset`, `reset_password` and the OAuth/SAML sign-in starts and callbacks use
+  `auth_rate_limit` (`AUTH_RATE_LIMIT_*_PER_IP`, `0` turns one off; the SSO one is active on
+  cloud or when set, since an office behind one address signs in through it). Both count per
+  wall-clock minute in each server's memory, so N servers admit N times a limit; every 429 there
+  carries `Retry-After`, the rest of the current minute (a lower bound for the TOTP lockout,
+  which runs a minute from its first failure). The one limit that holds across servers is a
+  reset link per account per `PASSWORD_RESET_EMAIL_COOLDOWN_SECS` (300), decided under the account's `password` row lock
+  from the `magic_link` row's age, so a repeat request neither mails again nor voids the link
+  already sent. `request_password_reset` looks at the account only after replying, and a login
+  naming no password account still verifies a hash, so neither tells which addresses have one.
 - **Login links** (`login_link` table, `POST /users/login_links` superadmin-only,
   `GET /auth/login_link/{token}` unauthenticated): single-use, ≤15 min, a session cookie and a
   302 to a same-origin `rd`. `require_login_type` on the mint refuses (409) an account whose
@@ -327,19 +391,37 @@ Symbols, not line numbers, are cited: they drift less.
 - **OAuth login** (`oauth2_ee.rs` `login_externally`, decision in `existing_login_decision`)
   matches an existing account by lowercased email only. Same provider → login; a
   `pending_oauth` account (see `PENDING_OAUTH_LOGIN_TYPE`) is **claimed** by the first login
-  whose address the provider itself asserted (an unverified mark refuses it on cloud only, as it
-  does every login there: `email_proven`; so on self-hosted, an IdP that lets users register an
-  address they do not own can claim an invite to it) — `login_type` becomes
+  whose address the provider itself asserted (an unverified mark refuses it on cloud, and for
+  GitHub and Google everywhere, as it does every login there: `email_proven`; so on
+  self-hosted, an IdP that lets users register an address they do not own can claim an invite
+  to it) — `login_type` becomes
   the client key and the hash is nulled; otherwise `require_preexisting_user_for_oauth` decides:
   on, *every* existing account is loggable-into by any provider; off, "exists but with a
   different login type". A new account gets `login_type = <client key>`.
 - **OAuth email trust**: `LoginUserInfo.email_verified` is read leniently (bool or
-  "true"/"false" strings) and refuses a login it marks unverified on cloud only; only GitHub is
-  filtered to `primary && verified`; a missing email is derived from the profile name only with
+  "true"/"false" strings, Google's `verified_email` too) and refuses a login it marks unverified
+  on cloud, and on self-hosted too for GitHub and Google (`unverified_email_allowed`), whose
+  accounts anyone can open; only GitHub is filtered to `primary && verified`. A missing flag is
+  accepted: Microsoft's Graph userinfo never sends one, which is why its login is bound to
+  tenants instead (below). A missing email is derived from the profile name only with
   `OAUTH_ALLOW_NAME_DERIVED_EMAIL` on self-hosted, as `<name>@windmill.dev` (spaces and `@`
   become `_`), and reaches `login_externally` with `email_asserted = false`. Never the verbatim
   name, even where an account holds that address: nothing tells an account created from a name
   apart from one created from an address the provider returned.
+- **Microsoft login tenants** (`windmill-common/src/oauth2.rs`, `EntraTenancy`): a login entry
+  whose authorize URL (the built-in one for `microsoft` without `login_config`) is on an Entra
+  sign-in host, whatever its key, must name its tenants (one keyed `microsoft` on another host,
+  such as Azure AD B2C, is not an Entra login):
+  the URLs' authority is a tenant id or verified domain, or `allowed_tenants` lists tenant ids
+  (the settings page writes `organizations` with the list for several). `/common`,
+  `/organizations` and `/consumers` without a list are refused when saved, through the settings
+  API and the declarative sync alike, except for an entry already stored that way, which keeps
+  working, raises one critical alert while it stays open, and shows a warning on the settings
+  page. At the callback the ID token's `tid` must be an admitted tenant and its `iss` that
+  tenant's; a verified-domain authority is resolved to its id through the authority's OpenID
+  discovery document (cached). The ID token is read unverified: it is the token endpoint's own
+  TLS response to the client's authenticated code redemption (OIDC Core 3.1.3.7). Without an
+  ID token a single named tenant is still enforced by Entra's tenant endpoint; a list needs one.
 - **SSO claim names** (`sso_email_claim`, `sso_username_claim`, instance-wide, OIDC and SAML
   alike): a configured claim absent from a login falls back to the protocol default (OIDC
   `email` and the chain above, SAML NameID; `preferred_username` / the SAML username list),
@@ -406,8 +488,8 @@ Symbols, not line numbers, are cited: they drift less.
   the per-IP login limit, off on self-hosted unless `LOGIN_RATE_LIMIT_PER_IP` is set, is per
   minute; the variables still override a stored value.
   Two views differ only by Cloudflare: *enforced* (`ClientIp`, `client_ip_of`, `/api/client_ip`,
-  read by token allowlists) and *attributed* (`AttributedClientIp`, `request_origin.rs`, read by
-  audit entries and the login rate limit). `TRUST_CLOUDFLARE=true` adds Cloudflare's published
+  read by token allowlists and the sign-in rate limits) and *attributed* (`attributed_client_ip`,
+  `request_origin.rs`, read by audit entries). `TRUST_CLOUDFLARE=true` adds Cloudflare's published
   ranges, embedded in the code, to the attributed view only. Past a Cloudflare hop the client is
   `CF-Connecting-IP`, never the rest of `X-Forwarded-For`, since every Cloudflare customer's Worker
   sends from those ranges with headers it writes. Cloudflare overwrites `CF-Connecting-IP` only on

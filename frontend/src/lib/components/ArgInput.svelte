@@ -697,6 +697,7 @@
 				simpleTooltipIconClass={simpleTooltipWarning ? 'text-yellow-500' : undefined}
 				{lightHeader}
 				{displayType}
+				deprecated={extra?.deprecated === true}
 				labelClass={twMerge(lightHeaderFont ? '!font-normal text-primary' : '', css?.label?.class)}
 			/>
 			<div class="ml-auto flex gap-2">
@@ -1525,6 +1526,7 @@
 				{actions}
 				{workspace}
 				decision={format === 'ai-decision-provider'}
+				script={format === 'ai-script-provider'}
 			/>
 		{:else if inputCat == 'ai-decision-questions'}
 			<AiDecisionQuestionsEditor

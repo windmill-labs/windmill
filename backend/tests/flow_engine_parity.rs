@@ -3491,9 +3491,15 @@ async fn test_flow_expr_step_tag(db: Pool<Postgres>) -> anyhow::Result<()> {
         ..Default::default()
     };
 
+    // A flow step uses only the workspace's tags, even in a superadmin's flow.
+    use windmill_common::worker::{CustomTags, CUSTOM_TAGS_PER_WORKSPACE};
+    CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(CustomTags::from(vec![
+        "python3".to_string()
+    ])));
     let job = RunJob::from(JobPayload::RawFlow { value: flow, path: None, restarted_from: None })
         .run_until_complete(&db, false, server.addr.port())
         .await;
+    CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(CustomTags::default()));
 
     let b_tag = sqlx::query_scalar::<_, String>(
         "SELECT tag FROM v2_job WHERE parent_job = $1 AND flow_step_id = 'b'",

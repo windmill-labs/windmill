@@ -1,15 +1,14 @@
 <script lang="ts">
 	import { getConfiguredModelContextWindow, getEffectiveModelContextWindow } from '../modelConfig'
 	import { getChatViewHost } from './chatViewHost'
-	import { AIMode } from './AIChatManager.svelte'
 	import UsageMeter from './UsageMeter.svelte'
 	import { formatTokenCount } from './tokenUsage'
 
 	const chatHost = getChatViewHost()
 
-	// The `/compact` slash command is only wired up in session-chat GLOBAL mode,
+	// The `/compact` slash command is only wired up in the session copilot,
 	// so only advertise it where it actually works.
-	let canCompact = $derived(chatHost.isSessionChat && chatHost.mode === AIMode.GLOBAL)
+	let canCompact = $derived(chatHost.isSessionChat && chatHost.isCopilot)
 
 	let providerModel = $derived(chatHost.currentModel)
 	let contextWindowPerModel = $derived(chatHost.aiInfo?.contextWindowPerModel)

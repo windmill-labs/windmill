@@ -47,7 +47,7 @@ use crate::{
     TZ_ENV,
 };
 use windmill_common::client::AuthedClient;
-use yaml_rust::{Yaml, YamlLoader};
+use yaml_rust::Yaml;
 
 lazy_static::lazy_static! {
     static ref ANSIBLE_PLAYBOOK_PATH: String =
@@ -1665,8 +1665,11 @@ fn check_galaxy_collection(entry: &Yaml) -> error::Result<()> {
 /// Galaxy server, an http(s) archive or a git repository, and are named so that galaxy
 /// installs them inside the install dirs.
 fn validate_galaxy_requirements(requirements: &str) -> error::Result<()> {
-    let docs = YamlLoader::load_from_str(requirements)
-        .map_err(|e| galaxy_requirement_error(format!("not valid YAML: {e}")))?;
+    let docs = windmill_parse_helper::yaml_documents_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        requirements,
+    )
+    .map_err(|e| galaxy_requirement_error(format!("not valid YAML: {e}")))?;
     let each = |v: &Yaml, check: fn(&Yaml) -> error::Result<()>| match v {
         Yaml::Null => Ok(()),
         Yaml::Array(entries) => entries.iter().try_for_each(check),
@@ -1799,7 +1802,7 @@ pub async fn get_collection_locks(
     )
     .await?;
 
-    let output = ansible_cmd.output().await?;
+    let output = capped_command_output(&mut ansible_cmd).await?;
 
     let mut ret = HashMap::new();
     let mut logs = String::new();
@@ -1847,7 +1850,7 @@ pub async fn get_role_locks(job_dir: &str) -> anyhow::Result<(HashMap<String, St
     )
     .await?;
 
-    let output = ansible_cmd.output().await?;
+    let output = capped_command_output(&mut ansible_cmd).await?;
     let mut ret = HashMap::new();
     let mut logs = String::new();
 
@@ -1905,7 +1908,7 @@ pub async fn get_git_repo_full_head_commit_hash(
         lock_phase_git_command(&cwd, job_dir, git_ssh_cmd, None, true, nsjail_timeout).await?;
     git_cmd.args(["ls-remote", &repo.url, "HEAD"]);
 
-    let output = git_cmd.stderr(Stdio::piped()).output().await?;
+    let output = capped_command_output(git_cmd.stderr(Stdio::piped())).await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8(output.stderr)?;
@@ -2298,7 +2301,10 @@ pub async fn handle_ansible_job(
         None
     };
 
-    let (logs, reqs, playbook) = windmill_parser_yaml::parse_ansible_reqs(inner_content)?;
+    let (logs, reqs, playbook) = windmill_parse_helper::ansible_requirements_blocking(
+        &crate::common::parse_ctx(job),
+        inner_content,
+    )?;
     append_logs(&job.id, &job.workspace_id, logs, conn).await;
     write_file(job_dir, "main.yml", &playbook)?;
 
@@ -4380,4 +4386,15 @@ connect_timeout = 30
             "connect_timeout"
         ));
     }
+}
+
+/// `Command::output`, keeping a bounded part of each stream.
+async fn capped_command_output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    crate::handle_child::capped_output(stdout, stderr, child.wait()).await
 }

@@ -167,6 +167,70 @@
 			}
 		</script>
 		<script>
+			// The sandboxed viewer of a low-code app (PublicAppFrame.svelte) sends no cookie, so a
+			// cookie-checking reverse proxy can refuse its API calls, its modules, or both. What a
+			// direct request cannot get then goes through the embedding page (embedRelay.ts).
+			// The choice is made once for the API, from a probe, and not by retrying a failed
+			// call: a run could have been started twice.
+			;(function () {
+				if (self.origin !== 'null' || window.parent === window) return
+				var params = new URLSearchParams(location.search)
+				if (params.get('wm_embed') !== '1') return
+				var relay
+				function getRelay() {
+					return (relay =
+						relay ||
+						new Promise(function (resolve) {
+							var channel = new MessageChannel()
+							channel.port1.onmessage = function (e) {
+								resolve(new Function('port', e.data)(channel.port1))
+							}
+							window.parent.postMessage(
+								{ type: 'wm_embed_relay' },
+								params.get('wm_embedder_origin') || '*',
+								[channel.port2]
+							)
+						}))
+				}
+				var directFetch = window.fetch
+				var apiFetch = directFetch('/api/ee_license')
+					.then(function (r) {
+						return r.ok && /^text\/plain/.test(r.headers.get('content-type') || '')
+					})
+					.catch(function () {
+						return false
+					})
+					.then(function (direct) {
+						if (direct) return directFetch
+						return getRelay().then(function (r) {
+							window.EventSource = r.EventSource
+							return r.fetch
+						})
+					})
+				window.fetch = function (input, init) {
+					var url = new URL(input instanceof Request ? input.url : input, location.href)
+					if (url.origin !== location.origin || url.pathname.indexOf('/api/') !== 0)
+						return directFetch.call(window, input, init)
+					return apiFetch.then(function (f) {
+						return f.call(window, input, init)
+					})
+				}
+				addEventListener('DOMContentLoaded', function () {
+					// The modules SvelteKit's own script imports: the same promise of the same module.
+					var entries = document.querySelectorAll('link[rel="modulepreload"][href*="/entry/"]')
+					Promise.all(
+						Array.prototype.map.call(entries, function (link) {
+							return import(link.href)
+						})
+					).catch(function () {
+						getRelay().then(function (r) {
+							r.boot()
+						})
+					})
+				})
+			})()
+		</script>
+		<script>
 			// Public app pages (`/public/<ws>/<secret>`, `/a/<custom path>`): skip the loading
 			// screen, and start the API calls the page makes first so they overlap the module
 			// download instead of following it. `publicAppApi.ts` takes these responses by URL,

@@ -1,6 +1,6 @@
 /**
  * Image handling shared by the two multimodal chat features: user-attached images
- * (drag/drop/paste, GLOBAL mode) and the app agent's `take_screenshot` tool.
+ * (drag/drop/paste) and the `take_screenshot` tool.
  *
  * Every image the model sees passes through here first so it is bounded in BOTH
  * dimensions (≤ MAX_EDGE longest side — beyond this the provider downscales anyway

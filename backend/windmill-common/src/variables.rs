@@ -496,10 +496,14 @@ pub struct ListableVariable {
     pub is_expired: Option<bool>,
     pub is_refreshed: Option<bool>,
     pub refresh_error: Option<String>,
-    /// A resource at the same path whose value references `$var:<path>`. Deleting the variable
-    /// deletes only such a resource: one whose value was edited to a literal no longer depends
-    /// on the variable and survives it.
+    /// A resource owns this variable: its value references `$var:<path>` and the variable sits at
+    /// the resource's path or at `<resource path>_<field>`. That resource is `linked_resource`.
     pub is_linked: Option<bool>,
+    /// Deleting the variable deletes this resource only when it is at the variable's own path;
+    /// a `_<field>` secret's resource survives, left referencing a variable that is gone.
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked_resource: Option<String>,
     pub expires_at: Option<chrono::DateTime<Utc>>,
     pub value_valid_until: Option<chrono::DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -573,34 +577,57 @@ pub struct CreateVariable {
 }
 
 pub async fn build_crypt(db: &DB, w_id: &str) -> crate::error::Result<WorkspaceCrypt> {
-    // Check cache first (300-second staleness)
-    let cached_key_o = WORKSPACE_CRYPT_CACHE.get(w_id).and_then(|(ts, key)| {
+    if let Some(cached) = cached_crypt(w_id) {
+        return Ok(cached);
+    }
+    let key = get_workspace_key(w_id, db).await?;
+    tracing::info!("crypt for workspace {} expired, refetching", w_id);
+    Ok(cache_crypt(w_id, key))
+}
+
+/// [`build_crypt`], but `Ok(None)` when the workspace has no key, i.e. does not exist, where
+/// [`build_crypt`] fails with an internal error. For unauthenticated routes, which must answer
+/// an unknown workspace the way they answer any other invalid input. Like [`build_crypt`], it
+/// checks no authorization: the caller must validate the request's capability (a share secret,
+/// a token) before it returns anything decrypted with this cipher.
+pub async fn try_build_crypt(db: &DB, w_id: &str) -> crate::error::Result<Option<WorkspaceCrypt>> {
+    if let Some(cached) = cached_crypt(w_id) {
+        return Ok(Some(cached));
+    }
+    let key = sqlx::query_scalar!(
+        "SELECT key FROM workspace_key WHERE workspace_id = $1 AND kind = 'cloud'",
+        w_id
+    )
+    .fetch_optional(db)
+    .warn_after_seconds(5)
+    .await
+    .map_err(|e| crate::Error::internal_err(format!("fetching workspace key: {e:#}")))?;
+    Ok(key.map(|key| cache_crypt(w_id, key)))
+}
+
+/// The cached cipher of a workspace, while it is less than 300 seconds old.
+fn cached_crypt(w_id: &str) -> Option<WorkspaceCrypt> {
+    WORKSPACE_CRYPT_CACHE.get(w_id).and_then(|(ts, key)| {
         if ts > chrono::Utc::now().timestamp() - 300 {
             Some(key)
         } else {
             None
         }
-    });
+    })
+}
 
-    let crypt = if let Some(cached_key) = cached_key_o {
-        cached_key
+fn cache_crypt(w_id: &str, key: String) -> WorkspaceCrypt {
+    let crypt_key = if let Some(ref salt) = SECRET_SALT.as_ref() {
+        format!("{}{}", key, salt)
     } else {
-        let key = get_workspace_key(w_id, db).await?;
-        tracing::info!("crypt for workspace {} expired, refetching", w_id);
-        let crypt_key = if let Some(ref salt) = SECRET_SALT.as_ref() {
-            format!("{}{}", key, salt)
-        } else {
-            key
-        };
-        let ncrypt = WorkspaceCrypt::new(&crypt_key);
-        WORKSPACE_CRYPT_CACHE.insert(
-            w_id.to_string(),
-            (chrono::Utc::now().timestamp(), ncrypt.clone()),
-        );
-        ncrypt
+        key
     };
-
-    Ok(crypt)
+    let ncrypt = WorkspaceCrypt::new(&crypt_key);
+    WORKSPACE_CRYPT_CACHE.insert(
+        w_id.to_string(),
+        (chrono::Utc::now().timestamp(), ncrypt.clone()),
+    );
+    ncrypt
 }
 
 pub async fn build_crypt_with_key_suffix(

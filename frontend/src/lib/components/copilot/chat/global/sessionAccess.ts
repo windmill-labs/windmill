@@ -212,6 +212,9 @@ export async function resolveSessionAccess(
 		return held ? USE_MODE_ACCESS : fullSessionAccess()
 	}
 	const me = lookup.user
+	// An instance superadmin visiting a workspace they are not a member of answers to a model
+	// that workspace's admin configured: the session only reads and runs there.
+	if (me.non_member) return USE_MODE_ACCESS
 	const membership = get(userWorkspaces).find((w) => w.id === workspace)
 	const capabilities = capabilitiesIn(me, membership)
 	if (held) return capabilities.run ? USE_MODE_ACCESS : NO_RUN_ACCESS

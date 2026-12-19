@@ -124,7 +124,6 @@
 	<AIChatMessage
 		{message}
 		{messageIndex}
-		availableContext={[]}
 		editingMessageIndex={null}
 		isLast={messageIndex === messages.length - 1}
 		{inGroup}

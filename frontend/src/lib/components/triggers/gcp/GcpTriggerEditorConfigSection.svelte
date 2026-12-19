@@ -102,7 +102,7 @@
 		headless?: boolean
 		isValid?: boolean
 		gcp_resource_path?: string | undefined
-		/** Authenticate as the server itself instead of with a `gcloud` resource. */
+		/** Authenticate as the server itself instead of with a service account resource. */
 		use_default_credentials?: boolean
 		/** Whether the config was *loaded* in that mode, as opposed to switched into it here. */
 		loaded_uses_default_credentials?: boolean
@@ -242,7 +242,8 @@
 					{#if !usesDefaultCredentials}
 						<ResourcePicker
 							workspace={wsId}
-							resourceType="gcloud"
+							resourceType="google_service_account"
+							additionalResourceTypes={['gcloud', 'gcp_service_account']}
 							disabled={!can_write}
 							bind:value={
 								() => gcp_resource_path,

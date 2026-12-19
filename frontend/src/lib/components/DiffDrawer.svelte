@@ -1,20 +1,16 @@
 <script lang="ts">
 	import { Alert, Button, Drawer, DrawerContent } from './common'
 	import { ArrowRight, Loader2 } from 'lucide-svelte'
-	import { scriptLangToEditorLang } from '$lib/scripts'
 	import Tabs from './common/tabs/Tabs.svelte'
 	import Tab from './common/tabs/Tab.svelte'
-	import {
-		cleanValueProperties,
-		orderedJsonStringify,
-		replaceFalseWithUndefined,
-		type Value
-	} from '$lib/utils'
-	import { orderedYamlStringify } from '$lib/utils/orderedYaml'
+	import { orderedJsonStringify, type Value } from '$lib/utils'
 	import { sendUserToast } from '$lib/toast'
-	import type { Script } from '$lib/gen'
 	import Select from './select/Select.svelte'
-	import type { DiffAiReview, DiffVersionOption } from './diff_drawer'
+	import {
+		prepareDiff as prepareDrawerDiff,
+		type DiffAiReview,
+		type DiffVersionOption
+	} from './diff_drawer'
 	import { getAiChatManager } from '$lib/components/copilot/chat/aiChatManagerContext'
 	import type { AIChatManager } from '$lib/components/copilot/chat/AIChatManager.svelte'
 	import { untrack } from 'svelte'
@@ -120,7 +116,7 @@
 	 *  path change remounts the editor while this drawer stays, so a counter local to it is
 	 *  one an outlived request still matches, and that request would fill the drawer with
 	 *  the item the user just left. Every write an opening makes checks this first. */
-	let openingToken = 0
+	let openingToken = $state(0)
 
 	export function beginOpening(): number {
 		return ++openingToken
@@ -149,16 +145,7 @@
 	}
 
 	function prepareDiff(data: Value) {
-		const metadata = structuredClone(cleanValueProperties(replaceFalseWithUndefined(data)))
-		const content = metadata['content']
-		if (metadata['content'] !== undefined) {
-			metadata['content'] = 'check content diff'
-		}
-		return {
-			lang: data.language ? scriptLangToEditorLang(data.language as Script['language']) : undefined,
-			content,
-			metadata: orderedYamlStringify(metadata)
-		}
+		return prepareDrawerDiff(data, isFlow)
 	}
 
 	// Which deployed version the left pane shows. The drawer keeps the id opaque and
@@ -490,10 +477,14 @@
 										{#await import('$lib/components/FlowDiffViewer.svelte')}
 											<Loader2 class="animate-spin" />
 										{:then Module}
-											<Module.default
-												beforeYaml={metadata ?? ''}
-												afterYaml={data.current.metadata}
-											/>
+											{#key openingToken}
+												<Module.default
+													beforeYaml={metadata ?? ''}
+													afterYaml={data.current.metadata}
+													beforeMissing={metadata === undefined}
+													preferChangedView
+												/>
+											{/key}
 										{/await}
 									{:else}
 										{#await import('$lib/components/DiffEditor.svelte')}

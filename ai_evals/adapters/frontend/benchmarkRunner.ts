@@ -1,5 +1,4 @@
 import { loadSelectedCases } from "../../core/cases";
-import { resolveBackendValidationSettings } from "../../core/backendValidation";
 import {
   formatRunModelLabel,
   getFrontendEvalModel,
@@ -7,15 +6,13 @@ import {
 } from "../../core/models";
 import { buildRunResult } from "../../core/results";
 import { runSuite } from "../../core/runSuite";
-import type { BenchmarkRunResult, ModeRunner } from "../../core/types";
+import type { BenchmarkRunResult } from "../../core/types";
 import { resolveWindmillBackendSettings } from "../../core/windmillBackendSettings";
 import { emitFrontendBenchmarkProgress } from "./progress";
 import { DEFAULT_JUDGE_MODEL } from "../../core/judge";
 
-export type FrontendBenchmarkMode = "flow" | "app" | "script" | "global";
-
 export async function runFrontendBenchmarkFromEnv(): Promise<BenchmarkRunResult> {
-  const mode = parseMode(process.env.WMILL_FRONTEND_AI_EVAL_MODE);
+  const mode = "global";
   const caseIds = parseOptionalJsonStringArray(
     process.env.WMILL_FRONTEND_AI_EVAL_CASE_IDS,
   );
@@ -35,17 +32,12 @@ export async function runFrontendBenchmarkFromEnv(): Promise<BenchmarkRunResult>
     mode,
     process.env.WMILL_FRONTEND_AI_EVAL_MODEL,
   );
-  const backendValidation = resolveBackendValidationSettings({
-    evalMode: mode,
-    requestedMode: process.env.WMILL_FRONTEND_AI_EVAL_BACKEND_VALIDATION,
-  });
   const backendSettings = resolveWindmillBackendSettings();
 
   const selectedCases = await loadSelectedCases(mode, caseIds);
-  const modeRunner = await getModeRunner(
-    mode,
+  const { createGlobalModeRunner } = await import("../../modes/global");
+  const modeRunner = createGlobalModeRunner(
     getFrontendEvalModel(model),
-    backendValidation,
     backendSettings,
   );
   const runModel = formatRunModelLabel(mode, model);
@@ -70,48 +62,6 @@ export async function runFrontendBenchmarkFromEnv(): Promise<BenchmarkRunResult>
     judgeModel,
     caseResults,
   });
-}
-
-async function getModeRunner(
-  mode: FrontendBenchmarkMode,
-  model: ReturnType<typeof getFrontendEvalModel>,
-  backendValidation: ReturnType<typeof resolveBackendValidationSettings>,
-  backendSettings: ReturnType<typeof resolveWindmillBackendSettings>,
-): Promise<ModeRunner<any, any, any>> {
-  switch (mode) {
-    case "flow": {
-      const { createFlowModeRunner } = await import("../../modes/flow");
-      return createFlowModeRunner(model, backendValidation, backendSettings);
-    }
-    case "app": {
-      const { createAppModeRunner } = await import("../../modes/app");
-      return createAppModeRunner(model, backendSettings);
-    }
-    case "script": {
-      const { createScriptModeRunner } = await import("../../modes/script");
-      return createScriptModeRunner(
-        model,
-        backendValidation,
-        backendSettings,
-      );
-    }
-    case "global": {
-      const { createGlobalModeRunner } = await import("../../modes/global");
-      return createGlobalModeRunner(model, backendSettings);
-    }
-  }
-}
-
-function parseMode(value: string | undefined): FrontendBenchmarkMode {
-  if (
-    value === "flow" ||
-    value === "app" ||
-    value === "script" ||
-    value === "global"
-  ) {
-    return value;
-  }
-  throw new Error(`Unsupported frontend benchmark mode: ${String(value)}`);
 }
 
 function parseOptionalJsonStringArray(value: string | undefined): string[] {

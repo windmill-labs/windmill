@@ -26,6 +26,8 @@ A preprocessor is written in TypeScript or Python: its function is named \`prepr
 
 The returned object determines the parameter values passed to the flow.
 e.g., \`{ b: 1, a: 2 }\` calls the flow with \`a = 2\` and \`b = 1\`, assuming the flow has two inputs called \`a\` and \`b\`.
+
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named \`wm_event_meta\`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's \`event\` minus the payload, which arrives as the other arguments. For a custom HTTP route that is \`{ kind, route, path, trigger_path, method, params, query, headers }\`; for a webhook, \`{ kind, headers, query }\`; for message triggers, \`kind\` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
 `;
 
 export const FLOW_BASE = `# Windmill Flow Building Guide
@@ -274,7 +276,8 @@ is faster, cheaper, and its answers have a fixed shape.
 
 - \`provider.kind\` is \`typesafe\` (\`model\` \`jev-latest\` unless a version is pinned), \`cloudflare\`
   (\`model\` \`clef\`, or \`clef-flash\` for faster answers), \`openai\` (\`model\` \`gpt-6-luna\`, never a
-  chat model) or \`googleai\` (\`model\` \`gemini-decision-1\`, never a chat model); the resource is of
+  chat model) or \`googleai\` (\`model\` \`gemini-decision-2\`, or \`gemini-decision-1\` for flows tuned
+  against its probabilities, never a chat model); the resource is of
   that same type. On \`"resource": "$ai_settings"\`, only \`openai\` with \`gpt-6-luna\`, when the
   workspace AI settings enable it; as for an agent, a restricted job token must include \`ai:write\`
 - \`state\` is the content to evaluate: usually a text, such as the message to classify. To combine
@@ -1332,9 +1335,9 @@ You cannot set it; the user clicks the icon before the app's summary, in the edi
 
 ## Sandbox isolation and frontend API access
 
-New apps are sandboxed: the frontend is isolated from the viewer's own Windmill session and reaches Windmill only through its backend runnables, plus whatever frontend API scopes the app declares, which each viewer approves before the app runs. With isolation turned off, the frontend runs with the viewer's full session. The scopes are \`jobs:run\`, \`jobs:read\`, \`resources:read\`, \`variables:read\`, \`flow_conversations:read\` and \`flow_conversations:write\`; grant only the ones the frontend calls. The viewer's identity needs no scope: it is in \`window.ctx\`, and whoami works with any of them.
+New apps always run isolated, full-code and low-code alike: the frontend is isolated from the viewer's own Windmill session and reaches Windmill only through its backend runnables, plus whatever frontend API scopes the app declares, which each viewer approves before the app runs (a low-code app reaches it through its components). Only an app that was not isolated when this rule came in may turn isolation off; its frontend then runs with the viewer's full session. The scopes are \`jobs:run\`, \`jobs:read\`, \`resources:read\`, \`variables:read\`, \`flow_conversations:read\` and \`flow_conversations:write\`; grant only the ones the frontend calls. The viewer's identity needs no scope: it is in \`window.ctx\`, and whoami works with any of them.
 
-Inside the sandbox, IndexedDB is unavailable, third-party sign-in and OAuth redirects fail, and requests to other services carry \`Origin: null\`, which an API that checks the origin rejects. Work around these first: call the service from a backend runnable, keep state in a data table or \`localStorage\`, or grant the frontend API scope the code needs. Suggest turning isolation off only when none of that works, and say plainly that it is a security risk: the app's code, and any XSS bug in it, then runs with the full Windmill permissions of everyone who opens the app.
+Inside the sandbox, IndexedDB is unavailable, third-party sign-in and OAuth redirects fail, and requests to other services carry \`Origin: null\`, which an API that checks the origin rejects. Work around these first: call the service from a backend runnable, keep state in a data table or \`localStorage\`, or grant the frontend API scope the code needs. Web Workers work, including those started from \`blob:\` URLs (as MapLibre does), but \`SharedWorker\` throws in Chrome and Firefox, and a module worker started from a \`blob:\` URL cannot resolve relative imports: use absolute URLs there. A new app cannot turn isolation off. For an older app, suggest turning it off only when none of that works, and say plainly that it is a security risk: the app's code, and any XSS bug in it, then runs with the full Windmill permissions of everyone who opens the app.
 You cannot turn isolation off; the user does it in the app's deploy settings.
 
 ## Reading data as the viewer
@@ -1871,45 +1874,6 @@ Python: \`except Exception\` is safe around WAC calls because internal suspensio
 TypeScript: avoid broad \`try/catch\` around WAC SDK calls. The SDK uses an internal suspension error during initial dispatch; catching it can break workflow suspension. If a broad catch is unavoidable, rethrow internal suspension errors before handling business errors.
 
 A caught failure reads the same whether it came from a task or from a \`step()\`, and the same in the round that ran the failing body as in every round replaying it. It carries \`step_key\`, \`child_job_id\` (absent for a \`step()\`, which runs in the workflow job and has no child job), a \`message\` that is the failure's own message, and \`result\` = \`{"error": {"name", "message", "stack"?, "extra"?}}\`. \`name\`, \`message\` and \`stack\` are the fields that read the same whichever side failed; \`name\` and \`message\` are always there, \`stack\` only when the failure had a traceback to give. \`extra\` carries the failure's own custom fields (an exception's attributes, an error's properties) and is best-effort: it is absent when there were none, and a task can report entries a step does not, so read it defensively and don't branch on its absence. \`extra\` is dropped when it is too large to keep in the checkpoint, and \`extra_omitted: true\` says so — absent \`extra\` with no \`extra_omitted\` means the failure simply had no custom fields. Branch on those, not on the original exception type: the workflow body re-runs from the top every round and a replay rebuilds the failure from the checkpoint, so nothing outside that record survives. Python raises \`TaskError\`; TypeScript throws an \`Error\` named \`TaskError\` carrying the same fields. Nothing is chained onto \`__cause__\` / \`cause\` — the traceback is in \`result.error.stack\`, and is also printed to the job log when the step fails.
-`;
-
-export const FLOW_CHAT_SPECIAL_MODULES = `## Special Modules
-
-- Use \`set_preprocessor_module\` to add, replace, or remove the top-level \`value.preprocessor_module\`
-- A preprocessor receives the trigger's \`event\`, not the flow's inputs: leave its \`input_transforms\` empty
-- Use \`set_failure_module\` to add, replace, or remove the top-level \`value.failure_module\`
-- Use \`set_flow_json\` only when you are replacing the whole flow, including normal modules and optional special modules
-
-**Example - Update only the special modules:**
-\`\`\`javascript
-set_preprocessor_module({
-  module: JSON.stringify({
-    id: "preprocessor",
-    value: {
-      type: "rawscript",
-      language: "bun",
-      content: "export async function preprocessor(event: { kind: string; body?: { payload?: string } }) { const payload = String(event.body?.payload ?? '').trim(); if (!payload) { throw new Error('payload must not be empty'); } return { payload }; }",
-      input_transforms: {}
-    }
-  })
-})
-
-set_failure_module({
-  module: JSON.stringify({
-    id: "failure",
-    value: {
-      type: "rawscript",
-      language: "bun",
-      content: "export async function main(message: string, name: string, step_id: string) { return { message, name, step_id }; }",
-      input_transforms: {
-        message: { type: "javascript", expr: "error.message" },
-        name: { type: "javascript", expr: "error.name" },
-        step_id: { type: "javascript", expr: "error.step_id" }
-      }
-    }
-  })
-})
-\`\`\`
 `;
 
 export const DISPLAY_RESULTS_BASE = `# Rich results
@@ -2513,6 +2477,28 @@ getAiSettingsConnection<
 >(provider: P, library?: L): L extends "anthropic" ? AnthropicConnection : OpenAiConnection
 
 /**
+ * The client library and options for an \`AiProvider\` input, whatever the runner picked: the
+ * workspace models (through the AI settings, with their limits) or one of their AI resources
+ * (straight to the provider). \`api\` is \`anthropic\` for Anthropic and for Claude on Azure
+ * Foundry, \`openai\` for every other provider, so a script handles both.
+ * @example
+ * export async function main(llm: wmill.AiProvider, question: string) {
+ *   const conn = wmill.getAiConnection(llm);
+ *   if (conn.api === "anthropic") {
+ *     const msg = await new Anthropic(conn.options).messages.create({
+ *       model: conn.model, max_tokens: 1024, messages: [{ role: "user", content: question }],
+ *     });
+ *     return msg.content;
+ *   }
+ *   const res = await new OpenAI(conn.options).chat.completions.create({
+ *     model: conn.model, messages: [{ role: "user", content: question }],
+ *   });
+ *   return res.choices[0].message.content;
+ * }
+ */
+getAiConnection(llm: AiProvider): AiConnection
+
+/**
  * \`getAiSettingsConnection\` laid out for the Vercel AI SDK: \`@ai-sdk/anthropic\` for
  * \`anthropic\`, \`@ai-sdk/openai\` for every other provider; \`library\` overrides that.
  * @example
@@ -2983,6 +2969,13 @@ def get_id_token(audience: str, expires_in: int | None = None) -> str
 #     >>> client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
 #     >>> client = Anthropic(**wmill.get_ai_settings_connection("azure_foundry", "anthropic"))
 def get_ai_settings_connection(provider: AiSettingsProvider, library: Optional[Literal['openai', 'anthropic']] = None) -> dict
+
+# The client library and keyword arguments for an \`\`AiProvider\`\` input, whatever the
+# runner picked: the workspace models (through the AI settings, with their limits) or one
+# of their AI resources (straight to the provider). \`\`api\`\` is \`\`anthropic\`\` for Anthropic
+# and for Claude on Azure Foundry, \`\`openai\`\` for every other provider. \`\`model\`\` is the picked
+# model.
+def get_ai_connection(llm: AiProvider) -> dict
 
 # Get the status of a job.
 # 
@@ -4431,10 +4424,10 @@ flow related commands
   - \`-d --data <data:string>\` - Inputs specified as a JSON string or a file using @<filename> or stdin using @-. A resource argument is the bare string $res:<path> as its whole value, and a variable argument is the bare string $var:<path> — not an object wrapper keyed on $res/$var, and not a plain path.
   - \`-s --silent\` - Do not ouput anything other then the final output. Useful for scripting.
   - \`--tag <tag:string>\` - Override the worker tag the run is dispatched to (e.g. to route it to dev workers instead of the flow's default tag).
-- \`flow preview <flow_path:string>\` - preview a local flow without deploying it. <flow_path> is the flow's Windmill path (f/x/my_flow), its .flow/__flow folder or its flow.yaml. Runs the flow definition from local files and uses local PathScripts by default. Pass --step <id> to run only one module in isolation (resolves nested steps inside branchone/branchall/forloopflow/whileloopflow plus the special preprocessor/failure modules; supported step types: rawscript, script, flow).
+- \`flow preview <flow_path:string>\` - preview a local flow without deploying it. <flow_path> is the flow's Windmill path (f/x/my_flow), its .flow/__flow folder or its flow.yaml. Runs the flow definition from local files and uses local PathScripts and local AI agent resource files (resource_type ai_agent) by default. Pass --step <id> to run only one module in isolation (resolves nested steps inside branchone/branchall/forloopflow/whileloopflow plus the special preprocessor/failure modules; supported step types: rawscript, script, flow).
   - \`-d --data <data:string>\` - Inputs specified as a JSON string or a file using @<filename> or stdin using @-. A resource argument is the bare string $res:<path> as its whole value, and a variable argument is the bare string $var:<path> — not an object wrapper keyed on $res/$var, and not a plain path.
   - \`-s --silent\` - Do not output anything other then the final output. Useful for scripting.
-  - \`--remote\` - Use deployed workspace scripts for PathScript steps instead of local files.
+  - \`--remote\` - Use deployed workspace scripts and AI agents instead of local files for PathScript steps and linked agent steps.
   - \`--step <step_id:string>\` - Run only the named step instead of the whole flow. Honors --data as the step's args and --remote / local-PathScript resolution the same way the full-flow preview does.
   - \`--tag <tag:string>\` - Override the worker tag the preview is dispatched to (e.g. to route it to dev workers instead of the flow's default tag).
   - \`--on-behalf-of <identity:string>\` - Run the preview as this user or group (an email, u/<username> or g/<group>) instead of yourself, e.g. to reproduce a run_on_behalf_of identity. Requires being an admin or a member of wm_deployers.
@@ -5446,6 +5439,27 @@ const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
 
 With the Vercel AI SDK, \`getVercelAiSettingsConnection\` takes the same arguments and gives options for \`createOpenAI\` / \`createAnthropic\`. With LangChain, spread \`getLangchainAiSettingsConnection\` into \`ChatOpenAI\` / \`ChatAnthropic\`: \`new ChatAnthropic({ model, ...wmill.getLangchainAiSettingsConnection("anthropic") })\`.
 
+To let whoever runs the script pick the provider, model and credentials (the workspace models or one of their AI resources), type a parameter \`wmill.AiProvider\`. \`wmill.getAiConnection\` then gives the library the pick speaks, its options and the model; handle both libraries:
+
+\`\`\`typescript
+export async function main(llm: wmill.AiProvider, question: string) {
+  const conn = wmill.getAiConnection(llm);
+  if (conn.api === "anthropic") {
+    const msg = await new Anthropic(conn.options).messages.create({
+      model: conn.model,
+      max_tokens: 1024,
+      messages: [{ role: "user", content: question }],
+    });
+    return msg.content;
+  }
+  const res = await new OpenAI(conn.options).chat.completions.create({
+    model: conn.model,
+    messages: [{ role: "user", content: question }],
+  });
+  return res.choices[0].message.content;
+}
+\`\`\`
+
 ## S3 Object Operations
 
 Windmill provides built-in support for S3-compatible storage operations. The \`wmill.S3Object\` type covers both the \`s3://storage/key\` URI form (\`s3:///key\` for the workspace default storage) and the \`{ s3, storage? }\` record form — always use it instead of redefining your own.
@@ -5594,6 +5608,27 @@ const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
 \`anthropic\` gives options for \`@anthropic-ai/sdk\`; every other provider (\`azure_openai\`, \`mistral\`, \`groq\`, \`openrouter\`, \`customai\`, …) gives options for \`openai\`. For a Claude model on \`azure_foundry\`, pass \`"anthropic"\` as the second argument and use \`@anthropic-ai/sdk\`. The model is one the workspace enables.
 
 With the Vercel AI SDK, \`getVercelAiSettingsConnection\` takes the same arguments and gives options for \`createOpenAI\` / \`createAnthropic\`. With LangChain, spread \`getLangchainAiSettingsConnection\` into \`ChatOpenAI\` / \`ChatAnthropic\`: \`new ChatAnthropic({ model, ...wmill.getLangchainAiSettingsConnection("anthropic") })\`.
+
+To let whoever runs the script pick the provider, model and credentials (the workspace models or one of their AI resources), type a parameter \`wmill.AiProvider\`. \`wmill.getAiConnection\` then gives the library the pick speaks, its options and the model; handle both libraries:
+
+\`\`\`typescript
+export async function main(llm: wmill.AiProvider, question: string) {
+  const conn = wmill.getAiConnection(llm);
+  if (conn.api === "anthropic") {
+    const msg = await new Anthropic(conn.options).messages.create({
+      model: conn.model,
+      max_tokens: 1024,
+      messages: [{ role: "user", content: question }],
+    });
+    return msg.content;
+  }
+  const res = await new OpenAI(conn.options).chat.completions.create({
+    model: conn.model,
+    messages: [{ role: "user", content: question }],
+  });
+  return res.choices[0].message.content;
+}
+\`\`\`
 
 ## S3 Object Operations
 
@@ -5747,6 +5782,27 @@ const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
 \`anthropic\` gives options for \`@anthropic-ai/sdk\`; every other provider (\`azure_openai\`, \`mistral\`, \`groq\`, \`openrouter\`, \`customai\`, …) gives options for \`openai\`. For a Claude model on \`azure_foundry\`, pass \`"anthropic"\` as the second argument and use \`@anthropic-ai/sdk\`. The model is one the workspace enables.
 
 With the Vercel AI SDK, \`getVercelAiSettingsConnection\` takes the same arguments and gives options for \`createOpenAI\` / \`createAnthropic\`. With LangChain, spread \`getLangchainAiSettingsConnection\` into \`ChatOpenAI\` / \`ChatAnthropic\`: \`new ChatAnthropic({ model, ...wmill.getLangchainAiSettingsConnection("anthropic") })\`.
+
+To let whoever runs the script pick the provider, model and credentials (the workspace models or one of their AI resources), type a parameter \`wmill.AiProvider\`. \`wmill.getAiConnection\` then gives the library the pick speaks, its options and the model; handle both libraries:
+
+\`\`\`typescript
+export async function main(llm: wmill.AiProvider, question: string) {
+  const conn = wmill.getAiConnection(llm);
+  if (conn.api === "anthropic") {
+    const msg = await new Anthropic(conn.options).messages.create({
+      model: conn.model,
+      max_tokens: 1024,
+      messages: [{ role: "user", content: question }],
+    });
+    return msg.content;
+  }
+  const res = await new OpenAI(conn.options).chat.completions.create({
+    model: conn.model,
+    messages: [{ role: "user", content: question }],
+  });
+  return res.choices[0].message.content;
+}
+\`\`\`
 
 ## Preprocessor Scripts
 
@@ -6394,6 +6450,22 @@ anthropic_client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
 \`\`\`
 
 \`anthropic\` gives arguments for \`anthropic.Anthropic\`; every other provider (\`azure_openai\`, \`mistral\`, \`groq\`, \`openrouter\`, \`customai\`, …) gives arguments for \`openai.OpenAI\`. For a Claude model on \`azure_foundry\`, pass \`"anthropic"\` as the second argument and use \`anthropic.Anthropic\`. The model is one the workspace enables.
+
+To let whoever runs the script pick the provider, model and credentials (the workspace models or one of their AI resources), type a parameter \`wmill.AiProvider\`. \`wmill.get_ai_connection\` then gives the library the pick speaks, its options and the model; handle both libraries:
+
+\`\`\`python
+def main(llm: wmill.AiProvider, question: str):
+    conn = wmill.get_ai_connection(llm)
+    if conn["api"] == "anthropic":
+        msg = Anthropic(**conn["options"]).messages.create(
+            model=conn["model"], max_tokens=1024, messages=[{"role": "user", "content": question}]
+        )
+        return msg.content[0].text
+    res = OpenAI(**conn["options"]).chat.completions.create(
+        model=conn["model"], messages=[{"role": "user", "content": question}]
+    )
+    return res.choices[0].message.content
+\`\`\`
 
 ## S3 Object Operations
 

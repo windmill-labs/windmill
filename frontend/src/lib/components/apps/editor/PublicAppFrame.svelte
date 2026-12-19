@@ -23,17 +23,31 @@
 	 * purposes, as foreign to the main app as a different domain. The opaque viewer's
 	 * API calls are cross-origin and rely on `Access-Control-Allow-Origin: *` + the
 	 * bearer token (no cookie); the raw wrapper document always carries `CSP: sandbox`.
+	 * Behind a proxy that wants a cookie of its own, they go through this page instead
+	 * (embedRelay.ts).
 	 */
 	import { BROWSER } from 'esm-env'
 	import { OpenAPI } from '$lib/gen/core/OpenAPI'
 	import { page } from '$app/state'
 	import { onDestroy, onMount, setContext, type Snippet } from 'svelte'
 	import Skeleton from '$lib/components/common/skeleton/Skeleton.svelte'
-	import { goto } from '$app/navigation'
-	import { parseHttpUrl, toSameOriginRelativePath } from '$lib/navigationTarget'
+	import { APP_VIEW_PREFIXES, appNavigationTarget } from '$lib/components/apps/appNavigation'
+	import { parseHttpUrl } from '$lib/navigationTarget'
+	import {
+		applyRawAppStorageOp,
+		rawAppStorageKey,
+		readRawAppStorage
+	} from '$lib/components/raw_apps/rawAppStorage'
 	import { WINDMILL_RESERVED_QUERY_PARAMS } from '$lib/utils/queryParams'
-	import { APP_TRUSTED_CONTEXT_KEY, EMBED_NAV_CONTEXT_KEY, type EmbedNav } from '../types'
+	import {
+		APP_RENDER_VERSION_CONTEXT_KEY,
+		APP_TRUSTED_CONTEXT_KEY,
+		EMBED_NAV_CONTEXT_KEY,
+		type AppRenderVersion,
+		type EmbedNav
+	} from '../types'
 	import { isOpaqueOrigin } from '../markupTrust'
+	import { hasStoredAppTrust, storeAppTrust } from '../appTrust'
 	import { loadAppPreview } from './loadAppPreview'
 	import { dropPrefetched, loadAppCss, type EmbedTokenOpts } from './publicAppApi'
 	import {
@@ -50,6 +64,7 @@
 				Login: typeof import('$lib/components/Login.svelte').default
 				RawAppSdkConsent: typeof import('$lib/components/raw_apps/RawAppSdkConsent.svelte').default
 				AppTrustPrompt: typeof import('./AppTrustPrompt.svelte').default
+				AppRunApprovalPrompt: typeof import('./AppRunApprovalPrompt.svelte').default
 		  }>
 		| undefined
 	function loadFrameUi() {
@@ -58,12 +73,14 @@
 			import('$lib/components/common/alert/Alert.svelte'),
 			import('$lib/components/Login.svelte'),
 			import('$lib/components/raw_apps/RawAppSdkConsent.svelte'),
-			import('./AppTrustPrompt.svelte')
-		]).then(([, alert, login, consent, trust]) => ({
+			import('./AppTrustPrompt.svelte'),
+			import('./AppRunApprovalPrompt.svelte')
+		]).then(([, alert, login, consent, trust, runApproval]) => ({
 			Alert: alert.default,
 			Login: login.default,
 			RawAppSdkConsent: consent.default,
-			AppTrustPrompt: trust.default
+			AppTrustPrompt: trust.default,
+			AppRunApprovalPrompt: runApproval.default
 		})))
 	}
 
@@ -76,7 +93,19 @@
 		sdk_scopes?: string[] | null
 		viewer_email?: string | null
 		moved_to?: string | null
-		trust_prompt?: { version: number; deployed_by: string } | null
+		trust_prompt?: {
+			version: number
+			deployed_by: string
+			deployer_key?: string
+			deployed_by_viewer?: boolean
+			works_isolated?: boolean
+		} | null
+		trust_version?: number | null
+		run_approval?: {
+			version: number
+			settings_digest: string
+			deployed_by: string
+		} | null
 	}
 
 	let {
@@ -270,6 +299,8 @@
 		| 'notExists'
 		| 'sdkPrompt'
 		| 'trustPrompt'
+		| 'runApproval'
+		| 'leftUnrun'
 		| 'moved'
 	let status = $state<FrameStatus>('loading')
 	/** The same page on the domain the app moved to: query and hash included, so `wm_coep` and
@@ -342,28 +373,55 @@
 	const MAX_MODE_CHANGE_RESTARTS = 3
 
 	// Trust prompt: shown before an app runs with the viewer's session, when someone else
-	// deployed its live version. "Continue" is remembered per version; "Open isolated" is
-	// not, so reloading asks again and is the way back to the unsandboxed render.
-	let trustPrompt: { version: number; deployed_by: string } | undefined = $state(undefined)
+	// deployed its live version and its code may need the page's origin; an app that shows no
+	// such need opens isolated without asking. "Continue" is remembered per deployer; "Open
+	// isolated" is not, so reloading asks again and is the way back to the unsandboxed render.
+	let trustPrompt: NonNullable<EmbedToken['trust_prompt']> | undefined = $state(undefined)
 	// `<viewer email>:<version>`: a sign-in as someone else through this frame must not
 	// inherit the previous viewer's answer.
 	let trusted: string | undefined = $state(undefined)
 	let isolated = false
-	function trustKey(): string {
-		return `wm_app_trust:${viewerEmail}:${workspaceId ?? ''}:${appPath ?? ''}`
-	}
-	function hasStoredTrust(version: number): boolean {
-		try {
-			return localStorage.getItem(trustKey()) === String(version)
-		} catch (_) {
-			return false
-		}
+	// The prompt skipped because the app's code showed no use of the page: it opened isolated,
+	// and the viewer can still ask for it with their access.
+	let autoIsolated: NonNullable<EmbedToken['trust_prompt']> | undefined = $state(undefined)
+	let askInsteadOfIsolating = false
+	function hasStoredTrust(prompt: NonNullable<EmbedToken['trust_prompt']>): boolean {
+		return hasStoredAppTrust(viewerEmail, workspaceId ?? '', appPath ?? '', prompt)
 	}
 	setContext(APP_TRUSTED_CONTEXT_KEY, {
 		get value() {
 			return trusted !== undefined
 		}
 	})
+	// The version the answer above is about; the page loads the app apart, possibly after a
+	// redeploy. Bounded so a page that keeps loading another version stops asking.
+	let trustVersion: number | undefined = $state(undefined)
+	let versionRechecks = 0
+	const MAX_VERSION_RECHECKS = 3
+	// The loaded version last asked about: the value on screen until the reload lands is still
+	// that one, and must not ask again.
+	let recheckedFor: number | undefined = undefined
+	setContext<AppRenderVersion>(APP_RENDER_VERSION_CONTEXT_KEY, {
+		get version() {
+			return trustVersion
+		},
+		recheck(loadedVersion) {
+			if (loadedVersion === recheckedFor) return
+			recheckedFor = loadedVersion
+			if (versionRechecks++ < MAX_VERSION_RECHECKS) {
+				initEmbedder()
+			} else {
+				status = 'notExists'
+			}
+		}
+	})
+
+	// Run approval: the app's runnables run as the viewer (Viewer mode, or a raw app's SDK token),
+	// and the viewer has yet to approve its live version. The server refuses those runs until
+	// then; this asks once per version, before anything renders, and covers the trust prompt too
+	// when both apply.
+	let runApproval: NonNullable<EmbedToken['run_approval']> | undefined = $state(undefined)
+	let runApprovalCoversTrust = $state(false)
 
 	// Whether the server says this viewer gets the isolated render (the publisher
 	// opted in, or the viewer is not a member of the app's workspace). Read only from
@@ -440,9 +498,25 @@
 			viewerEmail = resp.viewer_email ?? ''
 			sdkToken = undefined
 			trustPrompt = resp.trust_prompt ?? undefined
+			trustVersion = resp.trust_version ?? undefined
 			const answer = trustPrompt ? `${viewerEmail}:${trustPrompt.version}` : undefined
-			if (trustPrompt && trusted !== answer && !hasStoredTrust(trustPrompt.version)) {
+			runApproval = resp.run_approval ?? undefined
+			if (runApproval) {
+				runApprovalCoversTrust =
+					!!trustPrompt &&
+					!trustPrompt.works_isolated &&
+					trusted !== answer &&
+					!hasStoredTrust(trustPrompt)
+				status = 'runApproval'
+				return
+			}
+			if (trustPrompt && trusted !== answer && !hasStoredTrust(trustPrompt)) {
 				trusted = undefined
+				if (trustPrompt.works_isolated && !isolated && !askInsteadOfIsolating) {
+					autoIsolated = trustPrompt
+					isolated = true
+					return initEmbedder()
+				}
 				status = 'trustPrompt'
 				return
 			}
@@ -508,7 +582,17 @@
 				status = 'sdkPrompt'
 				return false
 			}
+			if (resp.run_approval) {
+				// Deployed again since the prompt: the new version is approved first.
+				runApproval = resp.run_approval
+				runApprovalCoversTrust = false
+				sdkToken = undefined
+				status = 'runApproval'
+				return false
+			}
 			sdkToken = resp.token ?? undefined
+			// The version the token was minted for: the page renders that one only.
+			trustVersion = resp.trust_version ?? trustVersion
 		} catch (e: any) {
 			if (e?.status === 401) {
 				status = 'noPermission'
@@ -569,14 +653,40 @@
 	function onTrustContinue() {
 		if (!trustPrompt) return
 		trusted = `${viewerEmail}:${trustPrompt.version}`
-		try {
-			localStorage.setItem(trustKey(), String(trustPrompt.version))
-		} catch (_) {}
+		storeAppTrust(viewerEmail, workspaceId ?? '', appPath ?? '', trustPrompt)
+		isolated = false
+		autoIsolated = undefined
 		initEmbedder()
+	}
+
+	/** The one answer covers the trust prompt and the SDK consent it showed, when they apply. */
+	function onRunApproved(approvedSdkScopes: string[]) {
+		if (runApprovalCoversTrust && trustPrompt) {
+			trusted = `${viewerEmail}:${trustPrompt.version}`
+			storeAppTrust(viewerEmail, workspaceId ?? '', appPath ?? '', trustPrompt)
+		}
+		if (approvedSdkScopes.length > 0) {
+			storeSdkConsent(viewerEmail, workspaceId ?? '', appPath ?? '', approvedSdkScopes)
+		}
+		runApproval = undefined
+		initEmbedder()
+	}
+
+	function onRunApprovalLeave() {
+		status = 'leftUnrun'
 	}
 
 	function onTrustIsolate() {
 		isolated = true
+		initEmbedder()
+	}
+
+	/** Asked from a fresh response, not the one the app opened isolated on: that one carries no
+	 * viewer email to remember the answer under, and may be about an older version. */
+	function openWithAccess() {
+		askInsteadOfIsolating = true
+		isolated = false
+		autoIsolated = undefined
 		initEmbedder()
 	}
 
@@ -594,23 +704,19 @@
 	// so one sandboxed app cannot read or clobber another's storage. Updated with
 	// per-key ops so concurrent frames of the same app merge instead of clobbering.
 	function lsKey(): string {
-		return `wm_apps_localstorage:${workspaceId ?? ''}:${appPath ?? ''}`
+		return rawAppStorageKey(workspaceId ?? '', appPath ?? '')
 	}
 	function readSharedLs(): Record<string, string> {
-		try {
-			return JSON.parse(localStorage.getItem(lsKey()) || '{}')
-		} catch (_) {
-			return {}
-		}
+		return readRawAppStorage(lsKey())
 	}
-	function applyLsOp(d: any) {
-		const s = readSharedLs()
-		if (d.op === 'set') s[d.key] = String(d.value)
-		else if (d.op === 'remove') delete s[d.key]
-		else if (d.op === 'clear') for (const k in s) delete s[k]
-		try {
-			localStorage.setItem(lsKey(), JSON.stringify(s))
-		} catch (_) {}
+
+	// Loaded on demand: only a viewer behind a proxy that refuses its own requests asks.
+	let stopRelay: (() => void) | undefined
+	async function serveRelay(port: MessagePort | undefined) {
+		if (!port) return
+		const { serveEmbedRelay } = await import('./embedRelay')
+		stopRelay?.()
+		stopRelay = serveEmbedRelay(port, { token: () => embedToken, workspace: () => workspaceId })
 	}
 
 	function handleEmbedderMessage(e: MessageEvent) {
@@ -622,10 +728,12 @@
 			postTokenToIframe()
 		} else if (e.data?.type === 'wm_embed_unauthorized') {
 			initEmbedder()
+		} else if (e.data?.type === 'wm_embed_relay') {
+			serveRelay(e.ports[0])
 		} else if (e.data?.type === 'wm_ls_req') {
 			iframeEl?.contentWindow?.postMessage({ type: 'wm_ls_hydrate', data: readSharedLs() }, '*')
 		} else if (e.data?.type === 'wm_ls_op') {
-			applyLsOp(e.data)
+			applyRawAppStorageOp(lsKey(), e.data)
 		} else if (e.data?.type === 'wm_embed_hash') {
 			// Mirror the viewer's in-app hash + query onto our own URL (shareable
 			// deep links). Keep our pathname (an app can't rewrite the address bar
@@ -646,22 +754,63 @@
 			}
 		} else if (e.data?.type === 'wm_embed_navigate') {
 			// App-initiated same-window navigation (navbar app items, frontend-script
-			// `goto`, button `gotoUrl`): this page navigates itself, exactly like when
-			// the app ran on it pre-sandbox. Same-origin paths use SPA navigation;
-			// full http(s) URLs do a real load (pre-sandbox apps could already do
-			// this via window.location, so it grants nothing new). Everything else —
-			// javascript:, data:, protocol-relative `//host`, and this instance's own
-			// `/api/` routes, which this page would reach as a same-origin request — is
-			// rejected.
+			// `goto`, button `gotoUrl`, plain links), honoured only on a user activation.
+			// Within this instance it goes only to another app's view: any other page here
+			// (an editor, settings, OAuth) would run with the viewer's session on a request
+			// the app's code made. Other http(s) sites load in place.
 			const href = typeof e.data.href === 'string' ? e.data.href : ''
-			if (href.startsWith('/')) {
-				const path = toSameOriginRelativePath(href)
-				if (path) goto(path)
-			} else if (/^https?:\/\//i.test(href)) {
-				const url = parseHttpUrl(href)
-				if (url) window.location.href = url.href
+			// Sticky, not transient, activation: a button's `gotoUrl` runs once its job is done,
+			// often after the few seconds a transient activation lasts.
+			if (navigator.userActivation && !navigator.userActivation.hasBeenActive) {
+				console.warn(
+					`This app asked to navigate to ${href.slice(0, 200)} before any click; it was not followed. ` +
+						'An app navigates this page only once the user has interacted with it.'
+				)
+				return
+			}
+			const target = appNavigationTarget(href, window.location.origin)
+			if (target) {
+				// A page load, never client-side routing: the server decides which pages each host
+				// serves (the public app domain refuses the product's own), and routing from one app
+				// page to another keeps the first app mounted.
+				window.location.href = target.href
+			} else {
+				console.warn(
+					`This app asked to navigate to ${href.slice(0, 200)}; it was not followed. In this page an ` +
+						`app navigates only to app views (${APP_VIEW_PREFIXES.join(', ')}) and http(s) URLs. ` +
+						'Open other pages in a new tab, with a link whose target is "_blank".'
+				)
+				void offerNewTab(href)
 			}
 		}
+	}
+
+	// A page of this instance the app asked for that it may not open in place: the viewer is told,
+	// and opens it in a new tab with one click if they want it. One notice at a time.
+	let newTabNotice: { destroy: () => void } | undefined
+	async function offerNewTab(href: string) {
+		let url: URL | undefined
+		try {
+			url = parseHttpUrl(new URL(href, window.location.origin).href)
+		} catch {}
+		if (!url || url.origin !== window.location.origin) return
+		const shown = (url.pathname + url.search).slice(0, 120)
+		// Loaded on demand: `$lib/toast` reaches melt-ui, which a public app page must not
+		// load statically (see publicAppApi.ts).
+		const { sendUserToast } = await import('$lib/toast')
+		newTabNotice?.destroy()
+		newTabNotice = sendUserToast(
+			`This app wanted to open ${shown} here. Apps open only other apps in place.`,
+			'info',
+			[
+				{
+					label: 'Open in a new tab',
+					callback: () => window.open(url!.href, '_blank', 'noopener')
+				}
+			],
+			undefined,
+			10000
+		)
 	}
 
 	onMount(() => {
@@ -693,6 +842,7 @@
 		if (!BROWSER) return
 		window.removeEventListener('message', handleViewerMessage)
 		window.removeEventListener('message', handleEmbedderMessage)
+		stopRelay?.()
 		if (isViewer) {
 			uninstallHashRelay()
 			document.body.removeEventListener('click', relayLinkClick)
@@ -742,13 +892,18 @@
 			src={buildViewerUrl()}
 			title="App"
 			style="display: block; width: 100%; height: 100%; border: 0"
-			sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals allow-top-navigation"
+			sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals"
 			allow="clipboard-read; clipboard-write; fullscreen"
 			referrerpolicy="no-referrer"
 		></iframe>
 	{/if}
+	{#if autoIsolated && !framed}
+		{#await import('./AutoIsolatedAction.svelte') then { default: AutoIsolatedAction }}
+			<AutoIsolatedAction deployedBy={autoIsolated.deployed_by} onOpen={openWithAccess} />
+		{/await}
+	{/if}
 {:else}
-	{#await loadFrameUi() then { Alert, Login, RawAppSdkConsent, AppTrustPrompt }}
+	{#await loadFrameUi() then { Alert, Login, RawAppSdkConsent, AppTrustPrompt, AppRunApprovalPrompt }}
 		{#if status === 'moved'}
 			<div class="px-4 mt-20 max-w-xl mx-auto">
 				<Alert type="info" title="This app has moved">
@@ -762,9 +917,29 @@
 					<a href="/">Go to Windmill</a>
 				</Alert>
 			</div>
+		{:else if status === 'runApproval' && runApproval}
+			<AppRunApprovalPrompt
+				workspace={workspaceId ?? ''}
+				path={appPath ?? ''}
+				deployedBy={runApproval.deployed_by}
+				alsoRendersWithSession={runApprovalCoversTrust}
+				onApproved={onRunApproved}
+				onLeave={onRunApprovalLeave}
+			/>
+		{:else if status === 'leftUnrun'}
+			<div class="px-4 mt-20 max-w-xl mx-auto">
+				<Alert
+					type="info"
+					title="This app was not run"
+					actions={[{ label: 'Review it again', onClick: () => initEmbedder() }]}
+				>
+					Nothing in it ran as you.
+				</Alert>
+			</div>
 		{:else if status === 'trustPrompt' && trustPrompt}
 			<AppTrustPrompt
 				deployedBy={trustPrompt.deployed_by}
+				deployedByViewer={trustPrompt.deployed_by_viewer}
 				{onEdit}
 				onContinue={onTrustContinue}
 				onIsolate={onTrustIsolate}

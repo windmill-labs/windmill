@@ -1,5 +1,5 @@
 /**
- * The whole assembled surface of a GLOBAL-mode chat — prompt sections and tools —
+ * The whole assembled surface of the chat — prompt sections and tools —
  * in one place, so a new section cannot be added to one rebuild path and forgotten
  * on another. Plan mode's decoration is not here: it is applied per request, later.
  */

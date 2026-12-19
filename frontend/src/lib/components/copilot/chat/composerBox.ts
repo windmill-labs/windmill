@@ -71,7 +71,7 @@ const BUILDER_PLACEHOLDER_SUGGESTIONS = [
 ]
 
 /**
- * The global-mode composer's placeholder: one suggestion the user may ask for. `pick` is a
+ * The copilot composer's placeholder: one suggestion the user may ask for. `pick` is a
  * number in [0, 1) the caller draws once, so the text does not shuffle while it is read.
  */
 export function globalComposerSuggestion(

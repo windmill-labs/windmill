@@ -3,7 +3,6 @@ use serde_json::value::RawValue;
 use std::sync::Once;
 use std::{collections::HashMap, process::Stdio};
 use uuid::Uuid;
-use windmill_parser_rust::parse_rust_deps_into_manifest;
 
 use crate::global_cache::save_cache;
 use itertools::Itertools;
@@ -173,7 +172,10 @@ fn ensure_rust_runtime_dirs() {
 fn ensure_rust_runtime_dirs() {}
 
 fn gen_cargo_crate(code: &str, job_dir: &str) -> anyhow::Result<()> {
-    let manifest = parse_rust_deps_into_manifest(code)?;
+    let manifest = windmill_parse_helper::rust_manifest_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        code,
+    )?;
     write_file(job_dir, "Cargo.toml", &manifest)?;
 
     const WRAPPER_CONTENT: &str = r#"
@@ -197,7 +199,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 "#;
     write_file(job_dir, "main.rs", WRAPPER_CONTENT)?;
 
-    let sig = windmill_parser_rust::parse_rust_signature(code)?;
+    let sig = windmill_parse_helper::rust_signature_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        code,
+    )?;
     let spread = &sig
         .args
         .clone()

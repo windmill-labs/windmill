@@ -46,7 +46,7 @@ export function mcpInputSchema(): Record<string, any> {
 	return {
 		type: 'object',
 		format: 'resource-mcp',
-		description: 'Your own MCP server, so the agent acts with your credentials'
+		description: 'Your own MCP connection, so the agent acts with your credentials'
 	}
 }
 
