@@ -2718,6 +2718,11 @@ pub async fn compute_bundle_local_and_remote_path_for(
     // The loader resolves relative imports against the module files in the job dir, so
     // their content is inlined into the bundle this name covers.
     let hash = crate::worker::artifact_cache_name(input_src, modules);
+    let hash = if node_env == "production" {
+        format!("{PRODUCTION_BUNDLE_PREFIX}{hash}")
+    } else {
+        hash
+    };
     let local_path = format!("{}/{hash}", *BUN_BUNDLE_CACHE_DIR);
 
     #[cfg(windows)]
@@ -2770,6 +2775,22 @@ fn node_env(
     }
 }
 
+/// Names a production bundle, so the mode can be read back from a key computed elsewhere.
+const PRODUCTION_BUNDLE_PREFIX: &str = "prod_";
+
+/// The mode a bundle key was computed for.
+fn bundle_node_env(bundle_path: &str) -> &'static str {
+    let name = Path::new(bundle_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if name.starts_with(PRODUCTION_BUNDLE_PREFIX) {
+        "production"
+    } else {
+        "development"
+    }
+}
+
 /// Resolve once per job and pass the result on: the bundle cache key and the build must agree.
 pub async fn resolve_node_env(
     annotation: &windmill_common::worker::TypeScriptAnnotations,
@@ -2812,7 +2833,12 @@ pub async fn handle_bun_job(
     modules: &Option<std::collections::HashMap<String, windmill_common::scripts::ScriptModule>>,
 ) -> error::Result<Box<RawValue>> {
     let mut annotation = windmill_common::worker::TypeScriptAnnotations::parse(inner_content);
-    let node_env = resolve_node_env(&annotation).await;
+    let node_env = match &precomputed_agent_info {
+        // The server keyed this bundle with its own copy of the setting, which an agent's can
+        // lag behind: build in the mode of the key, or the cache gets the other mode's bundle.
+        Some(PrecomputedAgentInfo::Bun { local, .. }) => bundle_node_env(local),
+        _ => resolve_node_env(&annotation).await,
+    };
     let envs = with_node_env(envs, node_env);
 
     // Preview jobs may carry _TEMP_SCRIPT_REFS so relative imports resolve from
@@ -5923,6 +5949,8 @@ pub(crate) async fn dedicated_bun_command<'a>(
     } else {
         job_dir.to_string()
     };
+    // A runner group runs scripts of either mode in one process, and so passes no `NODE_ENV`.
+    let envs = with_node_env(envs, resolve_node_env(&Default::default()).await);
     let (program, args): (&str, Vec<String>) = if nodejs {
         (&NODE_BIN_PATH, vec![format!("{root}/wrapper.mjs")])
     } else {
@@ -5987,7 +6015,7 @@ mod tests {
     /// no config file from the job dir.
     #[tokio::test]
     async fn bun_builds_disable_macros_and_cwd_config() {
-        // A run sets the same `NODE_ENV` (`with_production_node_env`), so a preview or an
+        // A run sets the same `NODE_ENV` (`with_node_env`), so a preview or an
         // unbundled run behaves as the deployed bundle does.
         const PRODUCTION_DEFINE: &str = r#"define: { "process.env.NODE_ENV": '"production"' }"#;
         assert!(RELATIVE_BUN_BUILDER
@@ -6419,6 +6447,26 @@ export function main(x: number) { return x; }"#;
         // An absent map and an empty one are the same script, so they share a slot.
         assert_eq!(key_for(None).await, key_for(Some(&HashMap::new())).await);
         assert_ne!(key_for(None).await, attacker);
+    }
+
+    /// An agent worker builds a bundle in the mode it reads back from the key the server sent.
+    #[tokio::test]
+    async fn bundle_cache_key_names_its_node_env() {
+        for node_env in ["production", "development"] {
+            let (local, remote) = compute_bundle_local_and_remote_path_for(
+                "export function main() {}",
+                "{}\n//bun.lock\n<empty>",
+                "u/a/s",
+                None,
+                "w",
+                &None,
+                None,
+                node_env,
+            )
+            .await;
+            assert_eq!(bundle_node_env(&local), node_env);
+            assert_eq!(bundle_node_env(&remote), node_env);
+        }
     }
 
     /// The loader inlines workspace imports the key's import list does not see, from the
