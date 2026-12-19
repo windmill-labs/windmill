@@ -29,10 +29,10 @@ use crate::{
     get_proxy_envs_for_lang, get_run_proxy_envs,
     handle_child::handle_child,
     is_sandboxing_enabled, nsjail_clone_newnet, read_ee_registry_with_workspace_override,
-    BUNFIG_INSTALL_SCOPES, BUN_AOT, BUN_BUNDLE_CACHE_DIR, BUN_CACHE_DIR,
-    BUN_INSTALL_MIN_RELEASE_AGE, BUN_NO_CACHE, BUN_PATH, DISABLE_BUN_INSTALL_SANDBOX,
-    DISABLE_NUSER, HOME_ENV, NODE_BIN_PATH, NODE_PATH, NPMRC, NPM_CONFIG_REGISTRY, NPM_PATH,
-    NSJAIL_AVAILABLE, NSJAIL_PATH, PATH_ENV, PROXY_ENVS, TRACING_PROXY_CA_CERT_PATH, TZ_ENV,
+    BUNFIG_INSTALL_SCOPES, BUN_BUNDLE_CACHE_DIR, BUN_CACHE_DIR, BUN_INSTALL_MIN_RELEASE_AGE,
+    BUN_NO_CACHE, BUN_PATH, DISABLE_BUN_INSTALL_SANDBOX, DISABLE_NUSER, HOME_ENV, NODE_BIN_PATH,
+    NODE_PATH, NPMRC, NPM_CONFIG_REGISTRY, NPM_PATH, NSJAIL_AVAILABLE, NSJAIL_PATH, PATH_ENV,
+    PROXY_ENVS, TRACING_PROXY_CA_CERT_PATH, TZ_ENV,
 };
 use windmill_common::{
     cache,
@@ -2249,20 +2249,21 @@ fn bun_version_supports_aot(version: &str) -> bool {
     }
 }
 
-/// Whether a bundled bun job runs as a program compiled ahead of time: the script asks for it
-/// with `//aot`, or the instance setting turns it on for all of them.
-async fn bun_aot_requested(annotation_aot: bool) -> bool {
-    !cfg!(windows) && (annotation_aot || BUN_AOT.read().await.unwrap_or(false))
+/// Opt-in per script only: a compiled program cannot see its own location (see
+/// `reads_module_location`), which no check of the source can rule out for every script.
+fn bun_aot_requested(annotation_aot: bool) -> bool {
+    !cfg!(windows) && annotation_aot
 }
 
 /// A compiled program resolves `import.meta` paths inside its own virtual filesystem and fixes
 /// `__dirname` at compile time, so code that locates files next to itself breaks under AOT.
-/// Dependencies' uses (`createRequire(import.meta.url)`) compile fine; only the script's own
-/// code is checked.
+/// A best-effort catch for the script's own code, not a guarantee: dependencies' uses
+/// (`createRequire(import.meta.url)`) compile fine, and imported workspace scripts or indirect
+/// access go unchecked, which is why AOT is only ever the script author's choice.
 fn reads_module_location(code: &str) -> bool {
     lazy_static::lazy_static! {
         static ref RE: regex::Regex = regex::Regex::new(
-            r"\bimport\.meta\.(url|dir|dirname|path|filename)\b|\b__dirname\b|\b__filename\b"
+            r"\bimport\.meta\.(url|dir|dirname|path|filename|resolve)\b|\bimport\.meta\s*[\[;,)}]|=\s*import\.meta\b|\b__dirname\b|\b__filename\b"
         )
         .unwrap();
     }
@@ -4053,7 +4054,7 @@ try {{
         && !local_path.is_empty()
         && !annotation.nodejs
         && !crate::wac_executor::is_wac_v2_ts(inner_content)
-        && bun_aot_requested(annotation.aot).await;
+        && bun_aot_requested(annotation.aot);
     let reads_own_location = aot_candidate
         && (reads_module_location(inner_content)
             || modules
@@ -6304,6 +6305,11 @@ mod tests {
         ));
         assert!(reads_module_location("path.join(__dirname, 'a')"));
         assert!(reads_module_location("Bun.file(import.meta.dir + '/a')"));
+        assert!(reads_module_location("const { dir } = import.meta;"));
+        assert!(reads_module_location(r#"import.meta["dir"]"#));
+        assert!(reads_module_location(
+            r#"Bun.file(import.meta.resolve("./a"))"#
+        ));
         assert!(!reads_module_location(
             "export function main() { return import.meta.env }"
         ));

@@ -1146,14 +1146,6 @@ export const settings: Record<string, Setting[]> = {
 			storage: 'setting'
 		},
 		{
-			label: 'Compile bun scripts ahead of time (experimental)',
-			description:
-				'Run every bundled bun script as a program compiled to machine code (<code>bun build --compile --aot --no-compile-runtime</code>) instead of the JavaScript bundle, as the <code>//aot</code> annotation does for one script. Jobs start several times faster. Needs bun 1.5 or later on the workers, and a script that does not compile runs its bundle.',
-			key: 'bun_aot',
-			fieldType: 'boolean',
-			storage: 'setting'
-		},
-		{
 			label: 'Nuget Config',
 			description:
 				'Write a nuget.config file to set custom package sources and credentials. Use <clear /> inside <packageSources> to remove default sources and only use your custom ones',
@@ -1837,8 +1829,7 @@ export const WORKSPACE_REGISTRY_SETTINGS: Setting[] = settings['Registries'].fil
 	(s) =>
 		s.key !== 'instance_python_version' &&
 		s.key !== 'uv_index_strategy' &&
-		s.key !== 'uv_python_install_mirror' &&
-		s.key !== 'bun_aot'
+		s.key !== 'uv_python_install_mirror'
 )
 
 export const SENSITIVE_UNCHANGED = '__SENSITIVE_AND_UNCHANGED__'

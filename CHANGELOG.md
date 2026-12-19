@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.916.0](https://github.com/windmill-labs/windmill/compare/v1.915.1...v1.916.0) (2026-12-19)
+
+
+### Features
+
+* upgrade bun to 1.5.0 ([#13335](https://github.com/windmill-labs/windmill/issues/13335)) ([53327d3](https://github.com/windmill-labs/windmill/commit/53327d3ed19f45341c45f0a66c5d8ccb2707e6a7))
+
 ## [1.915.1](https://github.com/windmill-labs/windmill/compare/v1.915.0...v1.915.1) (2026-12-19)
 
 
