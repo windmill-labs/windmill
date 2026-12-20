@@ -53,6 +53,12 @@ by design.
   exports, key rotation, secret-backend migrations) refuses or skips a sealed value through
   `sealed_secrets::is_sealed_value`; `resolves_externally` counts it as not workspace ciphertext.
   A sealed value is never written to an external secret backend.
+- Git sync and `wmill sync` carry the envelope as the value. Pushing it back unchanged leaves
+  the value alone, so metadata edits sync; creating it elsewhere is refused, since the shares do
+  not travel with it.
+- `wmill instance push` of users replaces every account; the keys, passkeys and shares of the
+  accounts it reinstates are kept (`overwrite_global_users`).
+- Sealing a secret an external backend (Vault, AWS, Azure) held deletes its entry there.
 - Deleting a sealed variable deletes its shares: restored from the trash, it opens for no one.
 - The UI has its own drawer (`variables/SealedSecretDrawer.svelte`) rather than the variable
   editor, whose drafts are saved to the server.

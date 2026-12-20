@@ -7,7 +7,7 @@
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import MultiSelect from '$lib/components/select/MultiSelect.svelte'
 	import { UserService, VariableService, type SealedSecret } from '$lib/gen'
-	import { userStore, workspaceStore } from '$lib/stores'
+	import { userStore } from '$lib/stores'
 	import { sendUserToast } from '$lib/toast'
 	import { b64urlDecode, fingerprint } from '$lib/sealedSecrets/crypto'
 	import {
@@ -27,7 +27,8 @@
 	} from '$lib/sealedSecrets/secret'
 	import { Eye, KeyRound, Lock, Save, Trash, UserPlus } from 'lucide-svelte'
 
-	let { onChange }: { onChange?: () => void } = $props()
+	// The operating workspace: a fork's when the page is hosted in a session on one.
+	let { workspace, onChange }: { workspace: string; onChange?: () => void } = $props()
 
 	type Member = Recipient & { username: string; fingerprint: string }
 
@@ -57,10 +58,9 @@
 	const joinRequested = $derived(!!secret?.join_requests.some((r) => r.email == me))
 
 	async function load() {
-		const ws = $workspaceStore!
 		const [k, pks] = await Promise.all([
 			UserService.getEncryptionKeys(),
-			VariableService.listSealedSecretPublicKeys({ workspace: ws })
+			VariableService.listSealedSecretPublicKeys({ workspace })
 		])
 		keys = (k ?? undefined) as StoredKeys | undefined
 		// A superadmin acting in a workspace they are not a member of is not listed.
@@ -104,7 +104,7 @@
 	}
 
 	async function refresh() {
-		secret = await VariableService.getSealedSecret({ workspace: $workspaceStore!, path })
+		secret = await VariableService.getSealedSecret({ workspace: workspace, path })
 	}
 
 	async function run(f: () => Promise<void>) {
@@ -141,7 +141,7 @@
 			if (!keys) throw new Error('Set up your sealed secret keys in your user settings first')
 			const sealed = await sealNew(value, [me, ...holders.filter((h) => h != me)].map(recipient))
 			await VariableService.createVariable({
-				workspace: $workspaceStore!,
+				workspace: workspace,
 				requestBody: {
 					path,
 					value: sealed.value,
@@ -165,7 +165,7 @@
 		run(async () => {
 			const v = await reseal(secret!.value, value, await dataKey())
 			await VariableService.updateVariable({
-				workspace: $workspaceStore!,
+				workspace: workspace,
 				path,
 				requestBody: { value: v }
 			})
@@ -181,7 +181,7 @@
 			emails.map((m) => wrapDataKey(dk, recipient(m), e.secretId, e.keyVersion))
 		)
 		await VariableService.shareSealedSecret({
-			workspace: $workspaceStore!,
+			workspace: workspace,
 			path,
 			requestBody: { key_version: e.keyVersion, shares }
 		})
@@ -202,7 +202,7 @@
 				keyVersion: e.keyVersion
 			})
 			await VariableService.updateVariable({
-				workspace: $workspaceStore!,
+				workspace: workspace,
 				path,
 				requestBody: { value: sealed.value, sealed_shares: sealed.shares }
 			})
@@ -212,13 +212,13 @@
 
 	const askToJoin = () =>
 		run(async () => {
-			await VariableService.requestSealedSecretJoin({ workspace: $workspaceStore!, path })
+			await VariableService.requestSealedSecretJoin({ workspace: workspace, path })
 			await refresh()
 		})
 
 	const dismissJoin = (email?: string) =>
 		run(async () => {
-			await VariableService.dismissSealedSecretJoin({ workspace: $workspaceStore!, path, email })
+			await VariableService.dismissSealedSecretJoin({ workspace: workspace, path, email })
 			await refresh()
 		})
 </script>
@@ -254,6 +254,7 @@
 						initialPath=""
 						namePlaceholder="secret"
 						kind="variable"
+						workspaceOverride={workspace}
 					/>
 				</div>
 				<div class="flex flex-col gap-1">

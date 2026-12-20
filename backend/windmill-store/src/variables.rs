@@ -16,7 +16,7 @@ use windmill_common::workspaces::{check_deploy_rules, operator_can_draft, RuleCh
 use crate::deploy_rules::check_runtime_write_deploy_rules;
 use crate::secret_backend_ext::{
     check_external_ref, delete_secret_from_backend, get_secret_value, http_store_rename_error,
-    is_external_ref_value, is_http_store_stored_value, is_vault_stored_value, parse_external_ref,
+    is_external_ref_value, is_external_stored_value, is_http_store_stored_value, is_vault_stored_value, parse_external_ref,
     rename_vault_secret, resolves_externally, store_managed_secret_value, store_secret_value,
 };
 use windmill_common::utils::{
@@ -755,6 +755,31 @@ fn validate_already_encrypted_secret(path: &str, value: &str) -> Result<()> {
 /// admin. Every reference resolves with the instance's one store identity, so
 /// the allow-list cannot tell users apart: any writer could point a variable at
 /// a secret under an allowed prefix and read it.
+/// Deletes the backend entry a sealed value replaced, holding the variable's row lock and only
+/// while the sealed value is still the one stored: a concurrent write that put a new value in the
+/// backend since then holds the lock while it writes there, and is not undone.
+async fn delete_backend_entry_under_seal(
+    db: &DB,
+    w_id: &str,
+    backend_path: &str,
+    path: &str,
+    sealed: &str,
+) -> Result<()> {
+    let mut tx = db.begin().await?;
+    let current: Option<String> = sqlx::query_scalar(
+        "SELECT value::text FROM variable WHERE workspace_id = $1 AND path = $2 FOR UPDATE",
+    )
+    .bind(w_id)
+    .bind(path)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if current.as_deref() == Some(sealed) {
+        delete_secret_from_backend(db, w_id, backend_path).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 fn check_external_ref_change(
     is_admin: bool,
     old_ref: Option<&str>,
@@ -1675,7 +1700,16 @@ async fn update_variable(
 
     // Determine the target path for storing secrets (use new path if provided)
     let target_path = ns.path.as_deref().unwrap_or(path);
-    if let Some(nvalue) = ns.value.clone() {
+    // A sync push carries the stored envelope back unchanged: that is no write of the value.
+    let unchanged_sealed = old.is_secret
+        && is_sealed_value(&old.value)
+        && ns.value.as_deref() == Some(old.value.as_str())
+        && ns.sealed_shares.is_none()
+        && ns.is_secret != Some(false);
+    // Sealing a secret an external backend held leaves its plaintext there: it goes once the
+    // sealed value is committed.
+    let mut sealed_over_backend_entry = None;
+    if let Some(nvalue) = ns.value.clone().filter(|_| !unchanged_sealed) {
         let is_secret = ns.is_secret.unwrap_or(old.is_secret);
         let old_ref =
             (old.is_secret && is_external_ref_value(&old.value)).then_some(old.value.as_str());
@@ -1687,6 +1721,16 @@ async fn update_variable(
                 return Err(Error::BadRequest(
                     "A sealed secret is written only from a holder's browser".to_string(),
                 ));
+            }
+            if new_sealed {
+                // Replacing a reference is an admin's call, whatever replaces it.
+                check_external_ref_change(authed.is_admin, old_ref, None)?;
+                if old.is_secret
+                    && is_external_stored_value(&old.value)
+                    && !is_http_store_stored_value(&old.value)
+                {
+                    sealed_over_backend_entry = Some(nvalue.clone());
+                }
             }
             // Shares are keyed by the current path and follow a rename by cascade.
             crate::sealed_secrets::check_write(
@@ -1917,6 +1961,13 @@ async fn update_variable(
 
     tx.commit().await?;
     delete_unlinked_account(&db, &w_id, unlinked_account).await;
+    if let Some(sealed) = sealed_over_backend_entry {
+        let target = ns.path.as_deref().unwrap_or(path);
+        if let Err(e) = delete_backend_entry_under_seal(&db, &w_id, path, target, &sealed).await {
+            tracing::error!(workspace_id = %w_id, path, error = %e,
+                "Could not delete the external backend entry of a secret that was sealed");
+        }
+    }
 
     // Detect if this was a rename operation
     let old_path_if_renamed = if npath != path { Some(path) } else { None };

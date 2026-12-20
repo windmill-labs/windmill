@@ -78,8 +78,9 @@
 	const hosted = useHostedPage()
 
 	function editVariable(path: string) {
-		if (hosted) hosted.openItem(path)
-		else if (isSealed(variables?.find((v) => v.path == path)?.value)) sealedDrawer?.open(path)
+		// Sealed first, hosted included: the ordinary editor would draft a replacement in clear.
+		if (isSealed(variables?.find((v) => v.path == path)?.value)) sealedDrawer?.open(path)
+		else if (hosted) hosted.openItem(path)
 		else variableEditor?.editVariable(path)
 	}
 	let sealedDrawer: SealedSecretDrawer | undefined = $state()
@@ -379,7 +380,11 @@
 			workspace={$operatingWorkspace}
 			on:create={loadVariables}
 		/>
-		<SealedSecretDrawer bind:this={sealedDrawer} onChange={loadVariables} />
+		<SealedSecretDrawer
+			bind:this={sealedDrawer}
+			workspace={$operatingWorkspace ?? ''}
+			onChange={loadVariables}
+		/>
 		<ContextualVariableEditor
 			bind:this={contextualVariableEditor}
 			on:update={loadContextualVariables}
