@@ -2,7 +2,7 @@
 	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	import { Button, Kbd } from '$lib/components/common'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
-	import { getContext, untrack, onMount, tick } from 'svelte'
+	import { getContext, onMount, tick } from 'svelte'
 	import FlowCard from '../common/FlowCard.svelte'
 	import FlowInputsRow from './FlowInputsRow.svelte'
 	import type { FlowEditorContext } from '../types'
@@ -17,19 +17,10 @@
 		Braces,
 		Import,
 		TextCursorInput,
-		Check,
-		X,
 		Settings2,
 		MessageSquare,
 		EllipsisVertical
 	} from 'lucide-svelte'
-	import {
-		type SchemaDiff,
-		getFullPath,
-		getNestedProperty,
-		schemaFromDiff,
-		computeDiff
-	} from '$lib/components/schema/schemaUtils.svelte'
 	import { DynamicInput, isMac } from '$lib/utils'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import type { AiAgent, InputTransform, ScriptLang } from '$lib/gen'
@@ -43,7 +34,6 @@
 	import { fetchAgentWithDraft, normalizeAgentRef } from '../linkedAgentDrafts'
 	import type { AIAgentConfig } from '../agentResourceUtils'
 	import FlowChat from '../conversations/FlowChat.svelte'
-	import { SPECIAL_MODULE_IDS } from '$lib/components/copilot/chat/shared'
 	import { useUiIntent } from '$lib/components/copilot/chat/flow/useUiIntent'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { getEditorStoragePath } from '$lib/components/editorStoragePathContext'
@@ -61,20 +51,12 @@
 		onTestFlow?: (conversationId?: string) => Promise<string | undefined>
 		/** Read only where the flow is tested from a drawer, which takes the run key while open. */
 		previewOpen?: boolean
-		flowModuleSchemaMap?: import('../map/FlowModuleSchemaMap.svelte').default
 		/** A row of Flow details instead of a card: the options beside the label, Add field under
 		 * the fields. */
 		inline?: boolean
 	}
 
-	let {
-		noEditor,
-		disabled,
-		onTestFlow,
-		previewOpen = false,
-		flowModuleSchemaMap = undefined,
-		inline = false
-	}: Props = $props()
+	let { noEditor, disabled, onTestFlow, previewOpen = false, inline = false }: Props = $props()
 	const Card = $derived(inline ? FlowInputsRow : FlowCard)
 
 	// With a test session, the editor's Test flow is what runs the flow, by click and by key:
@@ -95,21 +77,8 @@
 	// Acting workspace when the flow editor runs in an AI session; else the nav workspace.
 	let opWs = $derived(opWorkspace?.() ?? $operatingWorkspace)
 
-	// Get diffManager from the graph
-	const diffManager = $derived(flowModuleSchemaMap?.getDiffManager())
-
-	// Use pending schema from diffManager when in diff mode, otherwise use flowStore
-	const effectiveSchema = $derived(diffManager?.currentInputSchema ?? flowStore.val.schema)
 	// SchemaForm can reorder its properties, even where an embed owns the schema.
-	const testSchema = $derived(disabled ? $state.snapshot(effectiveSchema) : undefined)
-
-	// Detect if we're in "review mode" (AI has made schema changes that are pending)
-	const hasAiSchemaChanges = $derived(
-		Boolean(
-			diffManager?.moduleActions[SPECIAL_MODULE_IDS.INPUT]?.pending &&
-				diffManager?.beforeFlow?.schema
-		)
-	)
+	const testSchema = $derived(disabled ? $state.snapshot(flowStore.val.schema) : undefined)
 
 	let showChatSetup = $state(false)
 	const agents = $derived(flowStore.val.value.modules.filter((m) => m.value.type === 'aiagent'))
@@ -127,7 +96,6 @@
 	let fieldToDelete = $state<string>()
 	const pendingFieldChange = $derived(!!editingField || fieldToDelete !== undefined)
 	const emptyForm = $derived(!Object.keys(flowStore.val.schema?.properties ?? {}).length)
-	let previewSchema: Record<string, any> | undefined = $state(undefined)
 	let inputForm = $state<HTMLDivElement>()
 	let exampleHint = $state<string>()
 	onMount(() => {
@@ -145,7 +113,7 @@
 			testSession.pendingInputEdit = () =>
 				pendingFieldChange
 					? 'field'
-					: previewSchema || $flowInputEditorState || showChatSetup
+					: $flowInputEditorState || showChatSetup
 						? 'preview'
 						: undefined
 		}
@@ -158,91 +126,14 @@
 			$flowInputEditorState = undefined
 		}
 	})
-	let diff: Record<string, SchemaDiff> = $state({})
 	let isValid = $state(true)
 	let dynCode: string | undefined = $state(undefined)
 	let dynLang: ScriptLang | undefined = $state(undefined)
-
-	// Set up review mode when AI has made schema changes that are pending
-	$effect(() => {
-		hasAiSchemaChanges
-		diffManager?.beforeFlow?.schema
-		flowStore.val.schema
-		untrack(() => {
-			if (hasAiSchemaChanges) {
-				const selectedSchema = structuredClone($state.snapshot(diffManager!.beforeFlow!.schema))
-				diff = computeDiff(flowStore.val.schema, selectedSchema)
-				previewSchema = schemaFromDiff(diff, selectedSchema)
-				if (Object.values(diff).every((d) => d.diff === 'same')) {
-					diffManager?.acceptModule(SPECIAL_MODULE_IDS.INPUT, flowStore)
-				}
-			}
-		})
-	})
-
-	$effect(() => {
-		if (!hasAiSchemaChanges) {
-			previewSchema = undefined
-			diff = {}
-		}
-	})
 
 	function handleKeydown(event: KeyboardEvent) {
 		if ($flowInputEditorState || pendingFieldChange || event.key !== 'Enter') return
 		if (event.metaKey || event.ctrlKey) {
 			if ($roleCaps.run && !testSession && !previewOpen) onTestFlow?.(undefined)
-		} else if (hasAiSchemaChanges) {
-			diffManager?.acceptModule(SPECIAL_MODULE_IDS.INPUT, flowStore)
-			event.stopPropagation()
-			event.preventDefault()
-		}
-	}
-
-	function handleChangeInReviewMode(
-		arg: { label: string; nestedParent: any | undefined },
-		action: 'accept' | 'reject'
-	) {
-		// Accept: source=flowStore.val.schema (current), target=beforeSchema
-		// Reject: source=beforeSchema, target=flowStore.val.schema (current)
-		const beforeSchema = diffManager?.beforeFlow?.schema
-		const sourceSchema = action === 'accept' ? flowStore.val.schema : beforeSchema
-		const targetSchema = action === 'accept' ? beforeSchema : flowStore.val.schema
-
-		if (!beforeSchema || !sourceSchema || !targetSchema) return
-
-		const path = getFullPath(arg)
-		const parentPath = path.slice(0, -1)
-
-		const getSchemaAtPath = (schema: Record<string, any>) =>
-			parentPath.length === 0 ? schema : getNestedProperty(schema, parentPath, 'properties')
-
-		const getProperties = (schema: Record<string, any>) => getSchemaAtPath(schema)?.properties
-
-		const sourceProperties = getProperties(sourceSchema)
-		const targetProperties = getProperties(targetSchema)
-		const targetSchemaAtPath = getSchemaAtPath(targetSchema)
-		const sourceValue = sourceProperties?.[arg.label]
-
-		if (sourceValue !== undefined) {
-			if (targetProperties) {
-				targetProperties[arg.label] = structuredClone($state.snapshot(sourceValue))
-				if (targetSchemaAtPath?.order && !targetSchemaAtPath.order.includes(arg.label)) {
-					targetSchemaAtPath.order.push(arg.label)
-				}
-			}
-		} else {
-			if (targetProperties && arg.label in targetProperties) {
-				delete targetProperties[arg.label]
-				if (targetSchemaAtPath?.order) {
-					targetSchemaAtPath.order = targetSchemaAtPath.order.filter((x: string) => x !== arg.label)
-				}
-			}
-		}
-
-		if (action === 'accept') {
-			diffManager.beforeFlow.schema = { ...beforeSchema }
-		} else {
-			flowStore.val.schema = { ...flowStore.val.schema }
 		}
 	}
 
@@ -466,7 +357,7 @@
 
 {#snippet fieldActions(part: 'all' | 'add' | 'menu' = 'all')}
 	{@const chat = !!flowStore.val.value?.chat_input_enabled}
-	{#if (!chat || chatPanelTab === 'fields') && !previewSchema && !editingField}
+	{#if (!chat || chatPanelTab === 'fields') && !editingField}
 		{#if !disabled && part !== 'menu'}
 			<Button
 				variant={inline ? 'subtle' : 'default'}
@@ -610,8 +501,7 @@
 			  $roleCaps.run &&
 			  !flowStore.val.value.chat_input_enabled &&
 			  !emptyForm &&
-			  !editingField &&
-			  !previewSchema
+			  !editingField
 			? exampleHint
 			: undefined}
 >
@@ -708,8 +598,8 @@
 					<EditableSchemaForm
 						bind:schema={flowStore.val.schema}
 						isFlowInput
-						shouldHideNoInputs={emptyForm && !previewSchema}
-						deferRequired={!!testSession && !testSession.showInputErrors && !previewSchema}
+						shouldHideNoInputs={emptyForm}
+						deferRequired={!!testSession && !testSession.showInputErrors}
 						showSensitiveToggle
 						workspace={opWs}
 						inlineFields
@@ -719,43 +609,14 @@
 						deployedFlowPath={$initialPathStore}
 						displayWebhookWarning
 						editTab={undefined}
-						{previewSchema}
 						bind:args={previewArgs.val}
-						{diff}
-						disableDnd={!!previewSchema}
-						on:rejectChange={(e) => handleChangeInReviewMode(e.detail, 'reject')}
-						on:acceptChange={(e) => handleChangeInReviewMode(e.detail, 'accept')}
 						shouldDispatchChanges={true}
 						bind:isValid
 						bind:dynCode
 						bind:dynLang
 					>
-						{#snippet addProperty()}
-							{#if !!previewSchema}
-								<div class="flex flex-row items-center gap-2 right-2 justify-end">
-									<Button
-										unifiedSize="sm"
-										variant="accent"
-										disabled={!previewSchema}
-										shortCut={{ Icon: CornerDownLeft, hide: false, withoutModifier: true }}
-										startIcon={{ icon: Check }}
-										onClick={() => diffManager?.acceptModule(SPECIAL_MODULE_IDS.INPUT, flowStore)}
-									>
-										Accept all changes
-									</Button>
-									<Button
-										variant="default"
-										unifiedSize="sm"
-										title="Discard preview"
-										startIcon={{ icon: X }}
-										shortCut={{ key: 'esc', withoutModifier: true }}
-										onClick={() => diffManager?.rejectModule(SPECIAL_MODULE_IDS.INPUT, flowStore)}
-									/>
-								</div>
-							{/if}
-						{/snippet}
 						{#snippet runButton()}
-							{#if inline && !previewSchema}
+							{#if inline}
 								<div class="flex w-full flex-wrap items-center gap-1 text-xs text-secondary">
 									{#if emptyForm}
 										No inputs yet.
@@ -782,7 +643,7 @@
 										</span>
 									{/if}
 								</div>
-							{:else if emptyForm && !previewSchema}
+							{:else if emptyForm}
 								<div class="flex items-center flex-wrap gap-1 text-xs text-secondary">
 									No inputs yet.
 									<Button
@@ -795,7 +656,7 @@
 									</Button>
 								</div>
 							{/if}
-							{#if !inline && $roleCaps.run && testSession?.hasInputs && !previewSchema && !emptyForm}
+							{#if !inline && $roleCaps.run && testSession?.hasInputs && !emptyForm}
 								<div
 									class="hidden sm:flex w-full items-center justify-end px-4 text-2xs text-primary [@media(pointer:coarse)]:hidden"
 								>
@@ -811,7 +672,7 @@
 									<Button
 										variant="accent"
 										btnClasses="w-fit"
-										disabled={!!previewSchema || !isValid}
+										disabled={!isValid}
 										unifiedSize="xs"
 										shortCut={{ Icon: CornerDownLeft, hide: false }}
 										onClick={() => {
@@ -852,7 +713,7 @@
 		</div>
 	{:else}
 		<div class="p-4 border-b">
-			<FlowInputViewer schema={effectiveSchema} />
+			<FlowInputViewer schema={flowStore.val.schema} />
 		</div>
 	{/if}
 </Card>

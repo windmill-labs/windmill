@@ -1751,7 +1751,6 @@ CHAT_CONSTANTS = {
     'datatable.md': 'DATATABLE_BASE',
     'workspace-settings.md': 'WORKSPACE_SETTINGS_BASE',
     'workflow-as-code.md': 'WORKFLOW_AS_CODE_BASE',
-    'flow-chat-special-modules.md': 'FLOW_CHAT_SPECIAL_MODULES',
     'display-results.md': 'DISPLAY_RESULTS_BASE',
     'display-catalog.gen.md': 'DISPLAY_CATALOG',
     'code-mode.md': 'CODE_MODE_BASE',
@@ -2498,7 +2497,7 @@ def main():
     (OUTPUT_SDKS_DIR / "python.md").write_text(py_sdk_md)
     print(f"  Found {len(py_functions)} functions, {len(py_classes)} classes")
 
-    # Extract datatable-specific SDK docs (for app mode system prompt)
+    # Extract datatable-specific SDK docs (for getDatatableSdkReference)
     print("Extracting datatable SDK docs...")
     datatable_ts_md = extract_datatable_ts_sdk()
     datatable_py_md = extract_datatable_py_sdk(py_content)
@@ -2593,7 +2592,7 @@ def main():
         'WAC_SDK_TYPESCRIPT': wac_ts_md,
         'WAC_SDK_PYTHON': wac_py_md,
 
-        # Datatable-specific SDK docs (for app mode)
+        # Datatable-specific SDK docs (for getDatatableSdkReference)
         'DATATABLE_SDK_TYPESCRIPT': datatable_ts_md,
         'DATATABLE_SDK_PYTHON': datatable_py_md,
 

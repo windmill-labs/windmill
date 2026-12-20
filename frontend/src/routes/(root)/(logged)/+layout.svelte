@@ -9,6 +9,7 @@
 
 <script lang="ts">
 	import { BROWSER } from 'esm-env'
+	import '$lib/deployWarnings'
 	import { isWorkspaceId } from '$lib/utils/workspaceId'
 	import { isMac, type Item } from '$lib/utils'
 	import { pageManifest } from '$lib/components/apps/installAsApp.svelte'
@@ -55,6 +56,7 @@
 		defaultScripts,
 		hubBaseUrlStore,
 		hubBaseUrlKnown,
+		usesPublicHubCatalog,
 		wsBaseUrlStore,
 		disableHubStore,
 		usedTriggerKinds,
@@ -798,15 +800,22 @@
 	}
 
 	async function loadHubBaseUrl() {
+		$usesPublicHubCatalog = false
 		// A read that throws leaves the store on its seeded default, which names the public hub
 		// — so the flag, not the value, is what says the instance has answered. An instance that
 		// simply has no setting still answers: the chain falls through to the default.
 		try {
-			$hubBaseUrlStore =
-				((await SettingService.getGlobal({ key: 'hub_accessible_url' })) as string) ||
+			const isPublic = (url: string) => url.replace(/\/+$/, '') === DEFAULT_HUB_BASE_URL
+			const baseUrl = async () =>
 				((await SettingService.getGlobal({ key: 'hub_base_url' })) as string) ||
 				DEFAULT_HUB_BASE_URL
+			const accessibleUrl = (await SettingService.getGlobal({
+				key: 'hub_accessible_url'
+			})) as string
+			$hubBaseUrlStore = accessibleUrl || (await baseUrl())
 			$hubBaseUrlKnown = true
+			$usesPublicHubCatalog =
+				isPublic($hubBaseUrlStore) && (!accessibleUrl || isPublic(await baseUrl()))
 		} catch (error) {
 			console.error('Could not read the hub URL:', error)
 		}
@@ -1029,25 +1038,44 @@
 		$defaultScripts = await WorkspaceService.getDefaultScripts({ workspace })
 	}
 	let timeout: number | undefined
+	let retryDelay = 5000
 	async function onUserStore(u: UserExt | undefined) {
-		if (u && timeout) {
+		if (u) {
 			clearTimeout(timeout)
 			timeout = undefined
-		} else if (!u) {
-			timeout = setTimeout(async () => {
+			retryDelay = 5000
+		} else if (!timeout) {
+			const handle = setTimeout(async () => {
 				const ws = $workspaceStore
+				let user: UserExt | undefined
 				if (!$userStore && ws) {
-					const user = await getUserExt(ws)
-					// Recovers the workspace that was left without a role. A switch
-					// mid-flight has already started the fetch for the new one, so this
-					// answer describes the workspace we left.
-					if ($workspaceStore === ws) {
-						$userStore = user
-					}
+					user = await getUserExt(ws)
 				}
-			}, 5000)
+				// Superseded while awaiting: a user arrived (and may have left again, arming
+				// a newer retry) or the layout unmounted. Going on would fork a second chain
+				// or write the global store from a dead layout.
+				if (timeout !== handle) return
+				// Recovers the workspace that was left without a role. A switch
+				// mid-flight has already started the fetch for the new one, so this
+				// answer describes the workspace we left.
+				if (user && $workspaceStore === ws) {
+					$userStore = user
+				}
+				timeout = undefined
+				// A failed lookup leaves no user, and the periodic refresh only runs for a
+				// loaded one: keep retrying with backoff so a transient outage recovers.
+				if (!$userStore) {
+					retryDelay = Math.min(retryDelay * 2, 60000)
+					onUserStore(undefined)
+				}
+			}, retryDelay)
+			timeout = handle
 		}
 	}
+	onDestroy(() => {
+		clearTimeout(timeout)
+		timeout = undefined
+	})
 
 	// Sticky: once opened, a drawer stays mounted, so reopening it is instant.
 	let userSettingsRequested = $state(false)
@@ -1364,8 +1392,6 @@ links its own, which installs that app alone. -->
 		icon={Play}
 		disabled={!$roleCapabilities.visibility.runs}
 		isCollapsed={collapsed}
-		aiId="sidebar-menu-link-runs"
-		aiDescription="Button to navigate to runs"
 		onclick={(e) => {
 			if (isNewTabClick(e)) return
 			setTimeout(() => {
@@ -1471,8 +1497,6 @@ links its own, which installs that app alone. -->
 					hoverIcon={House}
 					hoverLabel="Home"
 					isCollapsed={collapsed}
-					aiId="sidebar-menu-link-home"
-					aiDescription="Button to navigate to home which contains all the user's scripts, flows and apps"
 				/>
 			</div>
 		</div>

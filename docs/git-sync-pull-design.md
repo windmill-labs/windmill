@@ -210,7 +210,8 @@ under them stops).
   the fork as an admin member, since a plain fork carries only its creator. The fork's
   owner cannot be the identity: a non-admin's `wmill sync push` diffs against what it can
   see, so an item in a folder it cannot read reads as a create and the push fails on every
-  commit. CI tests do run as the owner (Phase 7), because they only execute.
+  commit. CI tests run as their own test script's identity (Phase 7), as they do on any
+  deploy: for a pulled test script, the identity the pull deployed it as.
 - Known and accepted: repo writers control the pull's includes through `wmill.yaml`, so a
   fork's owner can commit a user file that makes them admin of the fork and read the
   parent secrets it cloned, as with the `push-on-merge-to-forks` Action this replaces.
@@ -685,8 +686,9 @@ corresponds to; the check reflects that fork's current results on the PR head.
 - **Conclude** — the verdict is the head's own suite. Once the fork reflects the head (below)
   and its dependency jobs settled, every CI test the fork declares is dispatched once, one
   run per `ci_test_reference` row the way a deploy of that item would (`trigger_all_ci_tests`,
-  as the fork's owner, the user who created it, with no more reach than they have; a
-  missing or disabled owner concludes the check as failure; and without the per-item
+  each run as its test script's own identity; a run that cannot be queued, because that
+  identity is missing, disabled or cannot write the tested item, queues none of the suite
+  and concludes the check as failure naming it; and without the per-item
   debounce so a deploy-triggered run of the same test cannot supersede a suite run), and the job ids are
   recorded on the synced-head row (`ci_test_job_ids`; `tests_dispatched_at` claims the
   dispatch so the per-job hook and the poller queue it once, and a claim that never recorded

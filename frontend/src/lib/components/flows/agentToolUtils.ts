@@ -98,6 +98,7 @@ export type McpTool = AgentTool & {
 		resource_path: string
 		include_tools?: string[]
 		exclude_tools?: string[]
+		input?: string
 	}
 }
 export type WebsearchTool = AgentTool & {

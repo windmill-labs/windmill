@@ -20,7 +20,8 @@ import { NEVER_TESTED_THIS_FAR } from './models'
 import { loadSchemaFromModule } from './flowInfers'
 import { nextId } from './flowModuleNextId'
 import { findNextAvailablePath } from '$lib/path'
-import type { ExtendedOpenFlow } from './types'
+import type { FlowEditorContext } from './types'
+import { push } from '$lib/history.svelte'
 import { emptySchema, type StateStore } from '$lib/utils'
 import { newAgentProvider } from '../copilot/workspaceModels'
 import { loadWorkspaceCopilotInfo } from '$lib/aiStore'
@@ -284,32 +285,24 @@ export async function fork(
 	if (flowModule.value.type !== 'script') {
 		throw new Error('Can only fork a script module')
 	}
-	const forkedFlowModule = await createInlineScriptModuleFromPath(
-		flowModule.value.path ?? '',
-		flowModule.id,
-		workspace
-	)
-	const flowModuleState = await loadFlowModuleState(forkedFlowModule)
-	return [forkedFlowModule, flowModuleState]
-}
-
-async function createInlineScriptModuleFromPath(
-	path: string,
-	id: string,
-	workspace?: string
-): Promise<FlowModule & { value: RawScript }> {
-	const { content, language } = await getScriptByPath(path, workspace)
-
-	return {
-		id,
+	const { path, hash, input_transforms, is_trigger, tag_override } = flowModule.value
+	const { content, language } =
+		hash && !path.startsWith('hub/')
+			? await ScriptService.getScriptByHash({ workspace: workspace ?? get(workspaceStore)!, hash })
+			: await getScriptByPath(path, workspace)
+	const forked: FlowModule & { value: RawScript } = {
+		...flowModule,
 		value: {
 			type: 'rawscript',
 			language: language as RawScript['language'],
-			content: content,
+			content,
 			path,
-			input_transforms: {}
+			input_transforms,
+			is_trigger,
+			tag: tag_override
 		}
 	}
+	return [forked, await loadFlowModuleState(forked, workspace)]
 }
 
 export function emptyModule(flowState: FlowState, fullFlow: OpenFlow, flow?: boolean): FlowModule {
@@ -348,7 +341,7 @@ export async function createScriptFromInlineScript(
 
 	const availablePath = await findNextAvailablePath(path, workspace)
 
-	const hash = await ScriptService.createScript({
+	await ScriptService.createScript({
 		workspace: workspace ?? get(workspaceStore)!,
 		requestBody: {
 			path: availablePath,
@@ -363,14 +356,15 @@ export async function createScriptFromInlineScript(
 		}
 	})
 
-	return pickScript(
-		availablePath,
-		flowModule.summary ?? '',
-		flowModule.id,
-		hash,
-		undefined,
-		workspace
-	)
+	// Not pinned to the new version's hash: the hash covers the version history and the deployer,
+	// so the same script deployed to another workspace gets another hash, and a flow carrying the
+	// pin there (git sync, `wmill sync push`) fails with "script not found".
+	const { input_transforms, is_trigger, tag } = flowModule.value
+	const saved: FlowModule & { value: PathScript } = {
+		...flowModule,
+		value: { type: 'script', path: availablePath, input_transforms, is_trigger, tag_override: tag }
+	}
+	return [saved, await loadFlowModuleState(saved, workspace)]
 }
 
 export function deleteFlowStateById(id: string, flowStateStore: StateStore<FlowState>) {
@@ -406,9 +400,28 @@ export function sliceModules(
 		})
 }
 
+type InsertContext = Pick<
+	FlowEditorContext,
+	'flowStore' | 'flowStateStore' | 'history' | 'pathStore' | 'getStoragePath' | 'opWorkspace'
+>
+
+// Normal edits replace the flow snapshot. Navigation can reuse the store for another draft,
+// and reloading even the same draft replaces the state map that reserves pending step IDs.
+export function captureFlowTarget(editor: InsertContext) {
+	const currentPath = editor.getStoragePath ?? (() => get(editor.pathStore))
+	const currentWorkspace = () => editor.opWorkspace?.() ?? get(workspaceStore)
+	const path = currentPath()
+	const workspace = currentWorkspace()
+	const states = editor.flowStateStore.val
+	return () =>
+		path !== undefined &&
+		currentPath() === path &&
+		currentWorkspace() === workspace &&
+		editor.flowStateStore.val === states
+}
+
 export async function insertNewPreprocessorModule(
-	flowStore: StateStore<ExtendedOpenFlow>,
-	flowStateStore: StateStore<FlowState>,
+	editor: InsertContext,
 	inlineScript?: {
 		language: RawScript['language']
 	},
@@ -416,6 +429,7 @@ export async function insertNewPreprocessorModule(
 	// The acting workspace when the flow editor runs in an AI session; else the nav workspace.
 	workspace?: string
 ) {
+	const isCurrent = captureFlowTarget(editor)
 	let module: FlowModule = {
 		id: 'preprocessor',
 		value: { type: 'identity' }
@@ -440,14 +454,15 @@ export async function insertNewPreprocessorModule(
 		)
 	}
 
-	flowStore.val.value.preprocessor_module = module
-
-	flowStateStore.val[module.id] = state
+	// A captured event can fill the same slot while the picker loads the script.
+	if (!isCurrent() || editor.flowStore.val.value.preprocessor_module) return false
+	editor.flowStore.val.value.preprocessor_module = module
+	editor.flowStateStore.val[module.id] = state
+	return true
 }
 
 export async function insertNewFailureModule(
-	flowStore: StateStore<ExtendedOpenFlow>,
-	flowStateStore: StateStore<FlowState>,
+	editor: InsertContext,
 	inlineScript?: {
 		language: RawScript['language']
 		subkind: 'pgsql' | 'flow'
@@ -457,6 +472,9 @@ export async function insertNewFailureModule(
 	// The acting workspace when the flow editor runs in an AI session; else the nav workspace.
 	workspace?: string
 ) {
+	const { flowStore, flowStateStore, history } = editor
+	if (flowStore.val.value.failure_module) return false
+	const isCurrent = captureFlowTarget(editor)
 	let module: FlowModule = {
 		id: 'failure',
 		value: { type: 'identity' }
@@ -484,9 +502,14 @@ export async function insertNewFailureModule(
 		)
 	}
 
-	flowStore.val.value.failure_module = module
-
+	if (!isCurrent()) return false
+	// Either picker can fill the single handler slot while the schema loads.
+	const flow = flowStore.val
+	if (!flow?.value || flow.value.failure_module) return false
+	push(history, flow)
+	flow.value.failure_module = module
 	flowStateStore.val[module.id] = state
+	return true
 }
 
 /** Create a new FlowModule without inserting it into any array. */
@@ -502,9 +525,10 @@ export async function createNewModule(
 	workspace?: string,
 	disableAi?: boolean
 ): Promise<FlowModule> {
-	let module = emptyModule(flowStateStore.val, flowStore.val, kind == 'flow')
+	const states = flowStateStore.val
+	let module = emptyModule(states, flowStore.val, kind == 'flow')
 	let state = emptyFlowModuleState()
-	flowStateStore.val[module.id] = state
+	states[module.id] = state
 	if (wsFlow) {
 		;[module, state] = await pickFlow(wsFlow.path, wsFlow.summary, module.id, workspace)
 	} else if (wsScript) {
@@ -536,14 +560,13 @@ export async function createNewModule(
 	} else if (inlineScript) {
 		const { language, kind, subkind, summary } = inlineScript
 		;[module, state] = await createInlineScriptModule(language, kind, subkind, module.id, summary)
-		flowStateStore.val[module.id] = state
 		if (kind == 'trigger') {
 			module.summary = 'Trigger'
 		} else if (kind == 'approval') {
 			module.summary = 'Approval'
 		}
 	}
-	flowStateStore.val[module.id] = state
+	states[module.id] = state
 
 	if (kind == 'approval') {
 		module.suspend = stepSettingDefaults('suspend')

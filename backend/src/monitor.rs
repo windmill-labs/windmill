@@ -120,6 +120,7 @@ use windmill_common::{
         parse_allowed_origins_setting, APP_WORKSPACED_ROUTE_SETTING,
         HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS, HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING,
         HTTP_ROUTE_WORKSPACED_ROUTE, HTTP_ROUTE_WORKSPACED_ROUTE_SETTING,
+        STATIC_WEBSITES_ON_INSTANCE_ORIGIN, STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING,
     },
     queue_metrics::{
         QueueSample, QUEUE_COUNT_PREFIX, QUEUE_DELAY_PREFIX, QUEUE_DELAY_SAME_HEAD_SECS,
@@ -320,6 +321,18 @@ pub async fn initial_load(
         // Every mode: a worker's API is served too, and the trust must be in place before the
         // server accepts requests.
         pass.action(windmill_common::client_ip::reload(db));
+        // Every mode, for the same reason: a worker's API serves the login routes to its jobs.
+        pass.setting(
+            REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING,
+            false,
+            |v| async move { apply_require_preexisting_user(v) },
+        );
+        pass.setting(DISABLE_PASSWORD_LOGIN_SETTING, false, |v| async move {
+            apply_disable_password_login(v)
+        });
+        pass.setting(REQUIRE_TOTP_SETTING, false, |v| async move {
+            apply_require_totp(v)
+        });
         pass.setting(
             windmill_common::global_settings::INSTANCE_IP_ALLOWLIST_SETTING,
             false,
@@ -408,17 +421,6 @@ pub async fn initial_load(
 
     if server_mode {
         if let Some(db) = conn.as_sql() {
-            pass.setting(
-                REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING,
-                false,
-                |v| async move { apply_require_preexisting_user(v) },
-            );
-            pass.setting(DISABLE_PASSWORD_LOGIN_SETTING, false, |v| async move {
-                apply_disable_password_login(v)
-            });
-            pass.setting(REQUIRE_TOTP_SETTING, false, |v| async move {
-                apply_require_totp(v)
-            });
             pass.action(async move {
                 if let Err(e) = reload_critical_alerts_on_db_oversize(db).await {
                     tracing::error!(
@@ -502,6 +504,11 @@ pub async fn initial_load(
         pass.setting(APP_WORKSPACED_ROUTE_SETTING, false, |v| async move {
             apply_app_workspaced_route_setting(v)
         });
+        pass.setting(
+            STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING,
+            false,
+            |v| async move { apply_static_websites_on_instance_origin_setting(v) },
+        );
         pass.setting(
             HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING,
             false,
@@ -4829,6 +4836,17 @@ pub async fn monitor_db(
                     {
                         tracing::error!("Error sweeping unused data table role set logins: {e}");
                     }
+                    if let Err(e) =
+                        windmill_common::datatable_roles::converge_connect_grants_everywhere(&db)
+                            .await
+                    {
+                        tracing::error!("Error converging data table CONNECT grants: {e}");
+                    }
+                    if let Err(e) =
+                        windmill_common::datatable_roles::restore_changed_login_passwords(&db).await
+                    {
+                        tracing::error!("Error checking data table login passwords: {e}");
+                    }
                 });
             }
         }
@@ -4850,6 +4868,15 @@ pub async fn monitor_db(
                 tokio::spawn(async move {
                     windmill_common::variables::upgrade_legacy_secret_variables(&db).await
                 });
+            }
+        }
+    };
+
+    // every 10 iterations (~5min at the default LISTEN_NEW_EVENTS_INTERVAL_SEC)
+    let check_slack_bindings_f = async {
+        if server_mode && iteration.is_some() && iteration.as_ref().unwrap().should_run(10) {
+            if let Some(db) = conn.as_sql() {
+                windmill_common::slack_binding::check_unconfirmed_bindings(db).await;
             }
         }
     };
@@ -4966,6 +4993,7 @@ pub async fn monitor_db(
         datatable_role_set_sweep_f,
         ai_session_retention_f,
         legacy_secret_upgrade_f,
+        check_slack_bindings_f,
         pipeline_freshness_watchdog_f,
         widen_email_columns_f,
         reconcile_unarmed_schedules_f,
@@ -7866,6 +7894,29 @@ pub fn apply_app_workspaced_route_setting(app_workspaced_route: Option<serde_jso
     APP_WORKSPACED_ROUTE.store(ws_route, Ordering::Relaxed);
 }
 
+pub async fn reload_static_websites_on_instance_origin_setting(conn: &DB) -> error::Result<()> {
+    let v =
+        load_value_from_global_settings(conn, STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING).await?;
+    apply_static_websites_on_instance_origin_setting(v);
+    Ok(())
+}
+
+pub fn apply_static_websites_on_instance_origin_setting(v: Option<serde_json::Value>) {
+    let on = match v {
+        Some(serde_json::Value::Bool(on)) => on,
+        None => false,
+        _ => {
+            tracing::error!(
+                "Expected {} to be a boolean got: {:?}. Defaulting to false",
+                STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING,
+                v
+            );
+            false
+        }
+    };
+    STATIC_WEBSITES_ON_INSTANCE_ORIGIN.store(on, Ordering::Relaxed);
+}
+
 pub async fn reload_http_route_default_allowed_origins_setting(conn: &DB) -> error::Result<()> {
     let v =
         load_value_from_global_settings(conn, HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING).await?;
@@ -8285,14 +8336,42 @@ async fn audit_log_retention_days() -> i64 {
 /// just a dropped audit row.
 const AUDIT_PARTITION_LOOKAHEAD_DAYS: i64 = 3;
 
+async fn list_audit_partitions(db: &DB) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT c.relname::text \
+         FROM pg_inherits i \
+         JOIN pg_class c ON c.oid = i.inhrelid \
+         WHERE i.inhparent = 'audit_partitioned'::regclass",
+    )
+    .fetch_all(db)
+    .await
+}
+
 async fn manage_audit_partitions(db: &DB, retention_days: i64) {
     let today = chrono::Utc::now().date_naive();
+
+    // Only issue CREATE for partitions that are actually missing. `CREATE TABLE IF NOT
+    // EXISTS` is a no-op when the partition exists, but it is still DDL: logical
+    // replication (e.g. RDS Blue/Green, used for zero-downtime major upgrades) treats
+    // any DDL on the source as fatal, and this loop runs hourly on every server.
+    // If listing fails, fall back to attempting every CREATE (the old behavior): a missing
+    // partition breaks audit inserts and logins, which is worse than a no-op DDL.
+    let existing_before = match list_audit_partitions(db).await {
+        Ok(p) => p.into_iter().collect::<std::collections::HashSet<String>>(),
+        Err(e) => {
+            tracing::error!("Error listing audit partitions, creating all lookahead partitions: {e:?}");
+            std::collections::HashSet::new()
+        }
+    };
 
     // Create partitions for today and the next few days
     for days_ahead in 0..=AUDIT_PARTITION_LOOKAHEAD_DAYS {
         let date = today + chrono::Duration::days(days_ahead);
         let next_date = date + chrono::Duration::days(1);
         let partition_name = format!("audit_{}", date.format("%Y%m%d"));
+        if existing_before.contains(&partition_name) {
+            continue;
+        }
         let quoted_name = format!("\"{}\"", partition_name.replace('"', "\"\""));
         let sql = format!(
             "CREATE TABLE IF NOT EXISTS {quoted_name} PARTITION OF audit_partitioned \
@@ -8305,14 +8384,7 @@ async fn manage_audit_partitions(db: &DB, retention_days: i64) {
         }
     }
 
-    let partitions = sqlx::query_scalar::<_, String>(
-        "SELECT c.relname::text \
-         FROM pg_inherits i \
-         JOIN pg_class c ON c.oid = i.inhrelid \
-         WHERE i.inhparent = 'audit_partitioned'::regclass",
-    )
-    .fetch_all(db)
-    .await;
+    let partitions = list_audit_partitions(db).await;
 
     let partitions = match partitions {
         Ok(partitions) => partitions,

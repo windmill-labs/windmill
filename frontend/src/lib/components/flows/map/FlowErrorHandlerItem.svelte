@@ -1,7 +1,6 @@
 <script lang="ts">
 	import type { FlowEditorContext } from '../types'
 	import { refreshStateStore } from '$lib/svelte5Utils.svelte'
-	import type { FlowDiffManager } from '../flowDiffManager.svelte'
 	import { createEventDispatcher, getContext } from 'svelte'
 	import { CircleAlert, X } from 'lucide-svelte'
 	import { push } from '$lib/history.svelte'
@@ -10,20 +9,16 @@
 	import { insertNewFailureModule } from '$lib/components/flows/flowStateUtils.svelte'
 	import type { RawScript, ScriptLang } from '$lib/gen'
 	import Button from '$lib/components/common/button/Button.svelte'
-	import DiffActionBar from './DiffActionBar.svelte'
-	import { getNodeColorClasses, aiActionToNodeState } from '$lib/components/graph'
 
 	let {
 		disableAi,
 		small,
-		diffManager,
 		inline = false,
 		compact = false
 	}: {
 		small: boolean
 		inline?: boolean
 		disableAi?: boolean
-		diffManager?: FlowDiffManager
 		compact?: boolean
 	} = $props()
 
@@ -31,16 +26,8 @@
 		generateStep: { moduleId: string; instructions: string; lang: ScriptLang }
 	}>()
 
-	const { selectionManager, flowStateStore, flowStore, opWorkspace, history } =
-		getContext<FlowEditorContext>('FlowEditorContext')
-
-	const failureModuleId = $derived(flowStore.val?.value?.failure_module?.id)
-	const moduleAction = $derived(
-		failureModuleId ? diffManager?.moduleActions?.[failureModuleId] : undefined
-	)
-	const aiColorClasses = $derived(
-		moduleAction ? getNodeColorClasses(aiActionToNodeState(moduleAction.action), false) : undefined
-	)
+	const editor = getContext<FlowEditorContext>('FlowEditorContext')
+	const { selectionManager, flowStore, opWorkspace, history } = editor
 
 	async function insertFailureModule(
 		inlineScript?: {
@@ -50,8 +37,7 @@
 		},
 		wsScript?: { path: string; summary: string; hash: string | undefined }
 	) {
-		push(history, flowStore.val)
-		await insertNewFailureModule(flowStore, flowStateStore, inlineScript, wsScript, opWorkspace?.())
+		if (!(await insertNewFailureModule(editor, inlineScript, wsScript, opWorkspace?.()))) return
 
 		if (inlineScript?.instructions) {
 			dispatch('generateStep', {
@@ -76,15 +62,6 @@
 
 {#if flowStore.val?.value?.failure_module}
 	<div class="relative flex items-center group/handler">
-		{#if failureModuleId}
-			<DiffActionBar
-				moduleId={failureModuleId}
-				{moduleAction}
-				{diffManager}
-				{flowStore}
-				placement="bottom"
-			/>
-		{/if}
 		<Button
 			variant="subtle"
 			unifiedSize="sm"
@@ -97,7 +74,6 @@
 			startIcon={{ icon: CircleAlert }}
 			iconOnly={compact}
 			onClick={() => selectionManager.selectId('failure')}
-			btnClasses={aiColorClasses?.bg ?? ''}
 		>
 			<!-- The small chip names its role, which a handler's own name does not say; the name is in
 			     its tooltip. -->

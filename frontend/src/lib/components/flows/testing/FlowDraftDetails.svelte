@@ -19,12 +19,10 @@
 
 	let {
 		noEditor = false,
-		flowModuleSchemaMap,
 		disabledInputs = false,
 		openInputs = false
 	}: {
 		noEditor?: boolean
-		flowModuleSchemaMap?: import('../map/FlowModuleSchemaMap.svelte').default
 		disabledInputs?: boolean
 		openInputs?: boolean
 	} = $props()
@@ -135,7 +133,7 @@
 			{#if !detailPage}
 				<div class={formOpen ? 'block' : 'hidden'} {@attach scrollToInputs}>
 					{#key session.inputRevision}
-						<FlowInput inline {noEditor} disabled={disabledInputs} {flowModuleSchemaMap} />
+						<FlowInput inline {noEditor} disabled={disabledInputs} />
 					{/key}
 				</div>
 			{:else}

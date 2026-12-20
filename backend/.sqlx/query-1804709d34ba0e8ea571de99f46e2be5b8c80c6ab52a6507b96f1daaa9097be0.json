@@ -1,0 +1,70 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (c.flow_status->'restarted_from'->>'flow_job_id')::uuid AS restarted_from,\n                c.workspace_id, j.kind AS \"kind: JobKind\", j.runnable_path\n            FROM v2_job_completed c\n            JOIN v2_job j ON j.id = c.id\n            WHERE c.id = $1 AND c.status = 'success' AND j.flow_step_id IS NULL\n                AND j.kind IN ('flow', 'flowpreview')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "restarted_from",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "workspace_id",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "kind: JobKind",
+        "type_info": {
+          "Custom": {
+            "name": "job_kind",
+            "kind": {
+              "Enum": [
+                "script",
+                "preview",
+                "flow",
+                "dependencies",
+                "flowpreview",
+                "script_hub",
+                "identity",
+                "flowdependencies",
+                "http",
+                "graphql",
+                "postgresql",
+                "noop",
+                "appdependencies",
+                "deploymentcallback",
+                "singlestepflow",
+                "flowscript",
+                "flownode",
+                "appscript",
+                "aiagent",
+                "unassigned_script",
+                "unassigned_flow",
+                "unassigned_singlestepflow"
+              ]
+            }
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "runnable_path",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "1804709d34ba0e8ea571de99f46e2be5b8c80c6ab52a6507b96f1daaa9097be0"
+}

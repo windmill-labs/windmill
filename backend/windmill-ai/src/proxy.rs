@@ -215,16 +215,16 @@ pub fn common_outbound_headers(
 }
 
 /// `AI_HTTP_HEADERS` are for the provider, so a call to the instance's own AI proxy leaves them
-/// out: the proxy adds the API's when it calls the provider, and an `Authorization` among them
-/// would reach the API ahead of the job token it authenticates with.
+/// out too: the proxy adds the API's when it calls the provider, and an `Authorization` among
+/// them would reach the API ahead of the job token it authenticates with.
 pub(crate) fn outbound_headers<'a>(
     global: &'a [(String, String)],
     credentials: &'a ProviderCredentials,
 ) -> impl Iterator<Item = (String, String)> + 'a {
-    let global = if credentials.windmill_ai_proxy {
-        &[]
-    } else {
+    let global = if credentials.instance_headers && !credentials.windmill_ai_proxy {
         global
+    } else {
+        &[]
     };
     global
         .iter()
@@ -312,7 +312,25 @@ mod tests {
             custom_headers: HashMap::new(),
             request_overrides: Default::default(),
             windmill_ai_proxy: false,
+            instance_headers: true,
         }
+    }
+
+    #[test]
+    fn instance_headers_follow_the_credentials() {
+        let global = [("X-Gateway".to_string(), "secret".to_string())];
+        let mut credentials = credentials(AIProvider::OpenAI, "https://example.com");
+        credentials
+            .custom_headers
+            .insert("X-Own".to_string(), "own".to_string());
+        let names = |c: &ProviderCredentials| {
+            outbound_headers(&global, c)
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&credentials), ["X-Gateway", "X-Own"]);
+        credentials.instance_headers = false;
+        assert_eq!(names(&credentials), ["X-Own"]);
     }
 
     #[test]

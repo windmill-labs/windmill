@@ -5,8 +5,6 @@
 	import ItemIcon from './ItemIcon.svelte'
 	import { BellOff } from 'lucide-svelte'
 	import { twMerge } from 'tailwind-merge'
-	import { goto } from '$lib/navigation'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import Tooltip from '../../meltComponents/Tooltip.svelte'
 	import Checkbox from '../checkbox/Checkbox.svelte'
 	import { fromInteractiveChild, type RowSelection } from './rowSelection'
@@ -37,8 +35,6 @@
 		rowSelection?: RowSelection
 		alignWithSelectable?: boolean
 		errorHandlerMuted?: boolean
-		aiId?: string | undefined
-		aiDescription?: string | undefined
 		kind?:
 			| 'script'
 			| 'flow'
@@ -102,8 +98,6 @@
 		rowSelection = undefined,
 		alignWithSelectable = false,
 		errorHandlerMuted = false,
-		aiId = undefined,
-		aiDescription = undefined,
 		kind = 'script',
 		triggerKind = undefined,
 		icon,
@@ -164,18 +158,6 @@
 	}
 </script>
 
-{#if href}
-	<div
-		style="display: none"
-		use:triggerableByAI={{
-			id: aiId,
-			description: aiDescription,
-			callback: () => {
-				goto(href)
-			}
-		}}
-	></div>
-{/if}
 <!-- Tree-view alignment: a folder header's icon sits at px-4 (16px) + its inner
      padding-left of depth*16, i.e. (depth+1)*16. This row's inline padding-left
      overrides px-4, so it must carry the full (depth+1)*16 for a file to line up

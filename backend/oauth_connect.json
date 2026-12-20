@@ -283,7 +283,8 @@
     "extra_params": {
       "access_type": "offline",
       "prompt": "consent"
-    }
+    },
+    "resource_fields": ["project_id"]
   },
   "gworkspace": {
     "auth_url": "https://accounts.google.com/o/oauth2/v2/auth",

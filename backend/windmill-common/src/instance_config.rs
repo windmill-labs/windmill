@@ -259,6 +259,8 @@ pub struct GlobalSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_route_workspaced_route: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub static_websites_on_instance_origin: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub no_default_maven: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_tags_per_workspace: Option<bool>,
@@ -598,6 +600,9 @@ pub struct OAuthClient {
     pub login_config: Option<OAuthConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
+    /// Entra tenant ids a Microsoft login admits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_tenants: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grant_types: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1153,6 +1158,10 @@ pub const PROTECTED_SETTINGS: &[&str] = &[
     "instance_python_version",
     // Deleting it would let a worker sign OIDC tokens with a local key again.
     "oidc_external_signer",
+    // Recreated as now() when missing, which would read older-cipher AI session backups again.
+    "ai_session_backup_cipher_since",
+    // Recreated as a new secret when missing, which every existing AI session backup is lost to.
+    "ai_session_backup_secret",
 ];
 
 /// Secrets the server signs with or generated for itself. `jwt_secret` signs API and job
@@ -1166,6 +1175,8 @@ pub const SERVER_SECRET_SETTINGS: &[&str] = &[
     "rsa_keys",
     "custom_instance_replication_pwd",
     "external_instance_pg_state",
+    // With the workspace key and the bucket, enough to write an AI session backup a user restores.
+    "ai_session_backup_secret",
 ];
 
 /// Whether superadmin API reads (settings list, single-setting read, config export) return
@@ -1194,6 +1205,8 @@ pub const HIDDEN_SETTINGS: &[&str] = &[
     "min_keep_alive_version",
     "automate_username_creation",
     "_restart_coordination",
+    // When the instance first sealed AI session backups with the derived cipher (`ai_sessions.rs`).
+    "ai_session_backup_cipher_since",
     // Legacy ghost: worker configs live in the `config` table with a
     // `worker__` prefix, not as a single blob in `global_settings`. Older
     // Windmill versions stored them here and the row would be resurrected on
@@ -1747,6 +1760,20 @@ pub async fn sync_global_settings_declarative(
     let idp_key = crate::global_settings::MCP_EXTERNAL_IDP_SETTING;
     crate::global_settings::parse_mcp_external_idp(desired.get(idp_key))
         .map_err(|e| anyhow::anyhow!("{idp_key}: {e}"))?;
+
+    let oauth_key = crate::global_settings::OAUTH_SETTING;
+    if let Some(serde_json::Value::Object(entries)) = desired.get(oauth_key) {
+        let stored = current.get(oauth_key);
+        for (name, entry) in entries {
+            let previous = stored.and_then(|s| s.get(name));
+            if previous == Some(entry) {
+                continue;
+            }
+            if let Some(e) = crate::oauth2::entra_login_entry_problem(name, entry, previous) {
+                return Err(anyhow::anyhow!("{oauth_key}.{name}: {e}"));
+            }
+        }
+    }
 
     let mut diff = diff_global_settings(current, desired, ApplyMode::Replace);
     let roles_key = crate::global_settings::WORKSPACE_ROLES_SETTING;
@@ -3383,6 +3410,7 @@ mod tests {
                         connect_config: None,
                         login_config: None,
                         tenant: None,
+                        allowed_tenants: None,
                         grant_types: vec![],
                         pkce: None,
                         logout_url: None,

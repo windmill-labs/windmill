@@ -88,7 +88,7 @@ come from the caller, which also owns the run they start.
 		if (!changed?.size) return actions
 		const current = new Set(collectAllFlowModuleIds(flowStore.val.value))
 		for (const id of changed) {
-			actions[id] = { action: current.has(id) ? 'modified' : 'removed', pending: false }
+			actions[id] = { action: current.has(id) ? 'modified' : 'removed' }
 		}
 		return actions
 	})

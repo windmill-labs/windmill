@@ -34,7 +34,7 @@
 
 <!-- Small, as the draft badge of every list in the app. -->
 {#if trigger.type === 'default_email' || trigger.type === 'webhook' || trigger.type === 'cli'}
-	<Badge small color="gray" title="Every deployed flow and script has it">Built in</Badge>
+	<Badge small color="gray" title="Every deployed flow and script has it">Built-in</Badge>
 {/if}
 
 {#if !trigger.isDraft && (trigger.draftConfig || hasDraft)}

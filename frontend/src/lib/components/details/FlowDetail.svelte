@@ -299,7 +299,6 @@
 			inputsChanged: syncInputsToUrl
 		},
 		selectionManager,
-		currentEditor: writable(undefined),
 		previewArgs,
 		scriptEditorDrawer: writable(undefined),
 		workspaceScriptSettingsDrawer: writable(undefined),

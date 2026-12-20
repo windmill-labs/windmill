@@ -25,7 +25,7 @@ use windmill_common::{
     db::UserDB,
     error::{Error, Result},
     utils::require_admin,
-    workspaces::{DataTable, DEV_WORKSPACE_LOCK_RULE_NAME, WM_FORK_PREFIX},
+    workspaces::{DataTable, DEV_WORKSPACE_LOCK_RULE_NAME},
 };
 use windmill_queue::schedule::{get_schedule_opt, push_scheduled_job};
 
@@ -102,7 +102,15 @@ pub(crate) async fn change_workspace_id(
     // rename moves the chain from one to the other.
     crate::workspaces::lock_dev_pairing(&mut tx, &[&old_id, &rw.new_id]).await?;
 
-    check_w_id_conflict(&mut tx, &rw.new_id).await?;
+    let renames_fork = sqlx::query_scalar::<_, bool>(
+        "SELECT parent_workspace_id IS NOT NULL OR is_fork FROM workspace WHERE id = $1",
+    )
+    .bind(&old_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or(false);
+    check_w_id_conflict(&mut tx, &rw.new_id, renames_fork).await?;
+    delete_leftover_rows(&mut tx, &rw.new_id).await?;
 
     info!(
         "Changing workspace id from {} to {} (move and archive approach)",
@@ -136,10 +144,10 @@ pub(crate) async fn change_workspace_id(
         .await?;
     }
     sqlx::query!(
-        "INSERT INTO workspace (id, name, owner, deleted, premium, parent_workspace_id, is_dev_workspace, dev_workspace_label)
+        "INSERT INTO workspace (id, name, owner, deleted, premium, parent_workspace_id, is_dev_workspace, dev_workspace_label, created_by)
          SELECT $1, $2, owner, false, premium,
                 CASE WHEN $4 THEN parent_workspace_id ELSE NULL END, $5,
-                CASE WHEN $5 THEN dev_workspace_label ELSE NULL END
+                CASE WHEN $5 THEN dev_workspace_label ELSE NULL END, created_by
          FROM workspace WHERE id = $3",
         &rw.new_id,
         &rw.new_name,
@@ -149,11 +157,21 @@ pub(crate) async fn change_workspace_id(
     )
     .execute(&mut *tx)
     .await?;
+    // Every `wm-fork-` id is a fork: renaming a dev workspace onto one keeps it a fork once detached.
+    sqlx::query(
+        "UPDATE workspace
+         SET is_fork = (SELECT is_fork FROM workspace WHERE id = $2) OR starts_with($1, 'wm-fork-')
+         WHERE id = $1",
+    )
+    .bind(&rw.new_id)
+    .bind(&old_id)
+    .execute(&mut *tx)
+    .await?;
 
     // Duplicate workspace settings (keep copy in old workspace for reference)
     info!("Duplicating workspace_settings table");
     sqlx::query!(
-        "INSERT INTO workspace_settings (workspace_id, slack_team_id, slack_name, slack_command_script, slack_email, customer_id, plan, webhook, webhook_events, ai_config, large_file_storage, git_sync, default_app, default_scripts, deploy_ui, mute_critical_alerts, color, operator_settings, role_overrides, teams_command_script, teams_team_id, teams_team_name, git_app_installations, git_credentials, ducklake, dbt_warehouses, slack_oauth_client_id, slack_oauth_client_secret, slack_signing_secret, datatable, teams_team_guid, auto_invite, error_handler, success_handler, public_app_execution_limit_per_minute, error_handler_fallback_to_instance_alerts, guest_jwt_public_key, guest_jwt_jwks_url, add_admins_and_developers_to_forks, remote_deploy_target, remote_deploy_target_changed_at, variable_expiration_handler, post_fork_script) SELECT $1, slack_team_id, slack_name, slack_command_script, slack_email, customer_id, plan, webhook, webhook_events, ai_config, large_file_storage, git_sync, default_app, default_scripts, deploy_ui, mute_critical_alerts, color, operator_settings, role_overrides, teams_command_script, teams_team_id, teams_team_name, git_app_installations, git_credentials, ducklake, dbt_warehouses, slack_oauth_client_id, slack_oauth_client_secret, slack_signing_secret, datatable, teams_team_guid, auto_invite, error_handler, success_handler, public_app_execution_limit_per_minute, error_handler_fallback_to_instance_alerts, guest_jwt_public_key, guest_jwt_jwks_url, add_admins_and_developers_to_forks, remote_deploy_target, remote_deploy_target_changed_at, variable_expiration_handler, post_fork_script FROM workspace_settings WHERE workspace_id = $2",
+        "INSERT INTO workspace_settings (workspace_id, slack_team_id, slack_name, slack_command_script, slack_email, customer_id, plan, webhook, webhook_events, ai_config, large_file_storage, git_sync, default_app, default_scripts, deploy_ui, mute_critical_alerts, color, operator_settings, role_overrides, teams_command_script, teams_team_id, teams_team_name, git_app_installations, git_credentials, ducklake, dbt_warehouses, slack_oauth_client_id, slack_oauth_client_secret, slack_signing_secret, datatable, teams_team_guid, auto_invite, error_handler, success_handler, public_app_execution_limit_per_minute, error_handler_fallback_to_instance_alerts, guest_jwt_public_key, guest_jwt_jwks_url, add_admins_and_developers_to_forks, remote_deploy_target, remote_deploy_target_changed_at, variable_expiration_handler, post_fork_script, slack_app_id, slack_connection_kind, slack_confirm_by) SELECT $1, slack_team_id, slack_name, slack_command_script, slack_email, customer_id, plan, webhook, webhook_events, ai_config, large_file_storage, git_sync, default_app, default_scripts, deploy_ui, mute_critical_alerts, color, operator_settings, role_overrides, teams_command_script, teams_team_id, teams_team_name, git_app_installations, git_credentials, ducklake, dbt_warehouses, slack_oauth_client_id, slack_oauth_client_secret, slack_signing_secret, datatable, teams_team_guid, auto_invite, error_handler, success_handler, public_app_execution_limit_per_minute, error_handler_fallback_to_instance_alerts, guest_jwt_public_key, guest_jwt_jwks_url, add_admins_and_developers_to_forks, remote_deploy_target, remote_deploy_target_changed_at, variable_expiration_handler, post_fork_script, slack_app_id, slack_connection_kind, slack_confirm_by FROM workspace_settings WHERE workspace_id = $2",
         &rw.new_id,
         &old_id
     )
@@ -1193,222 +1211,7 @@ pub(crate) async fn delete_workspace(
             vec![]
         });
 
-    sqlx::query!("DELETE FROM ai_agent_memory WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!(
-        "DELETE FROM flow_conversation WHERE workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query!("DELETE FROM workspace_env WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!("DELETE FROM dependency_map WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM macro_usage WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!(
-        "DELETE FROM macro_definition WHERE workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query!("DELETE FROM v2_job_queue WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    // dispatch_event / flow_conversation_message / zombie_job_counter no longer cascade from
-    // v2_job (see migration drop_v2_job_side_table_cascades); delete them before v2_job so the
-    // workspace's jobs leave no orphan side rows. One round-trip, scanning v2_job once.
-    sqlx::query!(
-        "WITH ids AS (SELECT id FROM v2_job WHERE workspace_id = $1),
-              _de AS (DELETE FROM dispatch_event WHERE workspace_id = $1),
-              _jr AS (DELETE FROM job_resolution WHERE workspace_id = $1),
-              _jt AS (DELETE FROM job_token WHERE workspace_id = $1),
-              _fc AS (DELETE FROM flow_conversation_message WHERE job_id IN (SELECT id FROM ids))
-         DELETE FROM zombie_job_counter WHERE job_id IN (SELECT id FROM ids)",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query!("DELETE FROM v2_job WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM capture WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    // capture_config has on delete cascade
-
-    sqlx::query!("DELETE FROM draft WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM script WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM flow WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM flow_version WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM flow_node WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM app WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM raw_app WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM input WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM variable WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM resource WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!("DELETE FROM schedule WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!(
-        "DELETE FROM v2_job_completed WHERE workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query!("DELETE FROM job_stats WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!(
-        "DELETE FROM deployment_metadata WHERE workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query!("DELETE FROM usr WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!("DELETE FROM role_seat WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!("DELETE FROM resource_type WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!(
-        "DELETE FROM workspace_invite WHERE workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query!("DELETE FROM usr_to_group WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!("DELETE FROM group_ WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!("DELETE FROM folder WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!("DELETE FROM account WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!("DELETE FROM workspace_key WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!(
-        "DELETE FROM workspace_settings WHERE workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    // Unlike the rest of this list, this also moves an instance-wide figure: the guest
-    // allowance and the seats past it are counted over every workspace's rows.
-    sqlx::query("DELETE FROM guest_activity WHERE workspace_id = $1")
-        .bind(&w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!("DELETE FROM token WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!("DELETE FROM http_trigger WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!(
-        "DELETE FROM websocket_trigger WHERE workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query!("DELETE FROM kafka_trigger WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    // NATS triggers have on delete cascade
-
-    sqlx::query!("DELETE FROM raw_script_temp WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    // workspace_diff, workspace_diff_full_scan and skip_workspace_diff_tally are keyed
-    // by workspace id with no FK cascade. A fork id is reused when a fork is deleted
-    // and recreated under the same name, so leaving these rows behind leaks the
-    // previous fork's cached diff verdicts onto the new fork — causing a spurious
-    // "changes not visible" warning that hides the deploy button.
-    sqlx::query!(
-        "DELETE FROM workspace_diff WHERE source_workspace_id = $1 OR fork_workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query!(
-        "DELETE FROM workspace_diff_full_scan WHERE source_workspace_id = $1 OR fork_workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query!(
-        "DELETE FROM skip_workspace_diff_tally WHERE workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query!(
-        "DELETE FROM runnable_job_stats WHERE workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
+    delete_workspace_rows(&mut tx, &w_id).await?;
 
     // If this workspace is itself a dev workspace, deleting it dissolves the pairing, so also drop
     // the parent prod's reserved dev_workspace_lock (mirrors detach_dev_workspace) — otherwise prod
@@ -1431,6 +1234,16 @@ pub(crate) async fn delete_workspace(
     .fetch_all(&mut *tx)
     .await?;
 
+    sqlx::query(
+        "INSERT INTO workspace_id_release (workspace_id, owner, parent_workspace_id)
+         SELECT id, owner, parent_workspace_id FROM workspace WHERE id = $1
+         ON CONFLICT (workspace_id) DO UPDATE SET owner = EXCLUDED.owner,
+             parent_workspace_id = EXCLUDED.parent_workspace_id, released_at = now()",
+    )
+    .bind(&w_id)
+    .execute(&mut *tx)
+    .await?;
+
     sqlx::query!("DELETE FROM workspace WHERE id = $1", &w_id)
         .execute(&mut *tx)
         .await?;
@@ -1445,9 +1258,9 @@ pub(crate) async fn delete_workspace(
         .await?;
     }
 
-    // Record under the instance-level "admins" workspace. The per-workspace audit
-    // rows are deleted along with the workspace, so this instance-level entry is the
-    // only durable, superadmin-discoverable record of who deleted the workspace.
+    // Record under the instance-level "admins" workspace: the workspace's own audit rows are
+    // kept but only superadmins read them once it is gone (a later workspace with the same id
+    // reads from its own creation on), so this is where its deletion is found.
     audit_log(
         &mut *tx,
         &authed,
@@ -2596,28 +2409,281 @@ async fn is_workspace_owner(
     Ok(owner.map(|o| o == authed.email).unwrap_or(false))
 }
 
-/// Whether a workspace is a fork or dev workspace. Both forks and dev workspaces set
-/// `parent_workspace_id`, but a `wm-fork-` workspace can outlive its parent (the FK is
-/// `ON DELETE SET NULL`), so also treat the prefix as fork-ness — otherwise an orphaned fork would
-/// lose owner-self-delete. Used to gate owner-self-delete, which is permitted for forks/dev
-/// workspaces but requires superadmin otherwise.
+/// Whether a workspace is a fork or dev workspace. Both set `parent_workspace_id`, but a fork
+/// outlives its parent (the FK is `ON DELETE SET NULL`), so the flag the fork route sets is read
+/// too. Gates owner-self-delete, which is permitted for forks/dev workspaces but requires
+/// superadmin otherwise.
 async fn workspace_is_fork(db: &DB, w_id: &str) -> Result<bool> {
-    if w_id.starts_with(WM_FORK_PREFIX) {
-        return Ok(true);
-    }
-    Ok(sqlx::query_scalar!(
-        r#"SELECT (parent_workspace_id IS NOT NULL) AS "has_parent!" FROM workspace WHERE id = $1"#,
-        w_id
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT parent_workspace_id IS NOT NULL OR is_fork FROM workspace WHERE id = $1",
     )
+    .bind(w_id)
     .fetch_optional(db)
     .await?
     .unwrap_or(false))
 }
 
+/// Every table holding rows of a workspace under its id that no foreign key with `ON DELETE
+/// CASCADE` removes, with the column naming the id, in the order they are deleted (several have a
+/// plain foreign key to `workspace`, or to a table listed after them). An id is taken again once
+/// freed, so a row left here belongs to its next holder. `workspace_deletion_covers_every_table`
+/// fails for a new table that is in none of these lists.
+pub(crate) const WORKSPACE_ROWS: &[(&str, &str)] = &[
+    ("ai_agent_memory", "workspace_id"),
+    ("ai_memory_turn", "workspace_id"),
+    ("flow_conversation", "workspace_id"),
+    ("workspace_env", "workspace_id"),
+    ("dependency_map", "workspace_id"),
+    ("macro_usage", "workspace_id"),
+    ("macro_definition", "workspace_id"),
+    ("v2_job_queue", "workspace_id"),
+    ("dispatch_event", "workspace_id"),
+    ("job_resolution", "workspace_id"),
+    ("job_token", "workspace_id"),
+    ("v2_job", "workspace_id"),
+    ("v2_job_completed", "workspace_id"),
+    ("job_stats", "workspace_id"),
+    ("runnable_job_stats", "workspace_id"),
+    ("capture", "workspace_id"),
+    ("draft", "workspace_id"),
+    ("workspace_runnable_dependencies", "workspace_id"),
+    ("workspace_dependencies", "workspace_id"),
+    ("script", "workspace_id"),
+    ("flow", "workspace_id"),
+    ("flow_version", "workspace_id"),
+    ("flow_node", "workspace_id"),
+    ("app_bundles", "w_id"),
+    ("app", "workspace_id"),
+    ("raw_app", "workspace_id"),
+    ("input", "workspace_id"),
+    ("variable", "workspace_id"),
+    ("resource_version", "workspace_id"),
+    ("resource", "workspace_id"),
+    ("schedule", "workspace_id"),
+    ("deployment_metadata", "workspace_id"),
+    ("favorite", "workspace_id"),
+    ("usr", "workspace_id"),
+    ("role_seat", "workspace_id"),
+    ("resource_type", "workspace_id"),
+    ("workspace_invite", "workspace_id"),
+    ("usr_to_group", "workspace_id"),
+    ("group_permission_history", "workspace_id"),
+    ("group_", "workspace_id"),
+    ("folder_permission_history", "workspace_id"),
+    ("folder", "workspace_id"),
+    ("account", "workspace_id"),
+    ("workspace_key", "workspace_id"),
+    ("workspace_settings", "workspace_id"),
+    // Also moves an instance-wide figure: the guest allowance and the seats past it are counted
+    // over every workspace's rows.
+    ("guest_activity", "workspace_id"),
+    ("token", "workspace_id"),
+    ("unique_ext_jwt_token", "workspace_id"),
+    ("mcp_oauth_refresh_token", "workspace_id"),
+    ("mcp_oauth_server_code", "workspace_id"),
+    ("http_trigger", "workspace_id"),
+    ("websocket_trigger", "workspace_id"),
+    ("kafka_pending_commits", "workspace_id"),
+    ("kafka_trigger", "workspace_id"),
+    ("mqtt_trigger", "workspace_id"),
+    ("gcp_trigger", "workspace_id"),
+    ("azure_trigger", "workspace_id"),
+    ("email_trigger", "workspace_id"),
+    ("slack_agent_channel", "workspace_id"),
+    ("slack_thread_agent", "workspace_id"),
+    ("slack_answered_message", "workspace_id"),
+    ("github_app_repo_approval", "workspace_id"),
+    ("eval_experiment", "workspace_id"),
+    ("eval_case", "workspace_id"),
+    ("alerts", "workspace_id"),
+    ("raw_script_temp", "workspace_id"),
+    ("workspace_diff", "source_workspace_id"),
+    ("workspace_diff", "fork_workspace_id"),
+    ("workspace_diff_full_scan", "source_workspace_id"),
+    ("workspace_diff_full_scan", "fork_workspace_id"),
+    ("skip_workspace_diff_tally", "workspace_id"),
+];
+
+/// Tables keyed by job id that also carry the job's workspace id, deleted with the workspace's jobs
+/// through the job id, which they are indexed on, before `v2_job`.
+pub(crate) const JOB_ROWS: &[&str] = &[
+    "job_logs",
+    "job_perms",
+    "job_result_stream",
+    "job_result_stream_v2",
+    "job_delete_schedule",
+    "ai_agent_checkpoint",
+];
+
+/// Columns holding a workspace id whose rows are kept when that workspace is deleted, and why.
+#[cfg(test)]
+pub(crate) const KEPT_ON_DELETE: &[(&str, &str, &str)] = &[
+    // The instance's record, read by superadmins. A workspace reads its own from its
+    // `created_at` on, so a later holder of the id does not read these.
+    ("audit_partitioned", "workspace_id", "audit log"),
+    (
+        "audit",
+        "workspace_id",
+        "audit log being moved to audit_partitioned",
+    ),
+    // Ledgers of the cleanup that runs after the delete commits, retried by the next fork
+    // created under the id.
+    (
+        "fork_ducklake_namespace",
+        "workspace_id",
+        "post-commit cleanup ledger",
+    ),
+    (
+        "fork_storage_namespace",
+        "workspace_id",
+        "post-commit cleanup ledger",
+    ),
+    (
+        "workspace_fork_creation",
+        "fork_workspace_id",
+        "replaced by the next fork creation",
+    ),
+    (
+        "workspace_fork_creation",
+        "parent_workspace_id",
+        "replaced by the next fork creation",
+    ),
+    (
+        "workspace_id_release",
+        "workspace_id",
+        "the record of the id's last holder",
+    ),
+    (
+        "workspace_id_release",
+        "parent_workspace_id",
+        "the record of the id's last holder",
+    ),
+    (
+        "workspace",
+        "parent_workspace_id",
+        "set to NULL by its foreign key",
+    ),
+    (
+        "remote_deploy_token",
+        "remote_workspace_id",
+        "a workspace of another instance",
+    ),
+    (
+        "worker_ping",
+        "current_job_workspace_id",
+        "the job a worker runs now",
+    ),
+];
+
+/// Clears rows that older versions' deletion left under `w_id`, before a workspace takes the id.
+/// Only for an id used before, which its release, audit or usage rows show (no deletion removes
+/// them): several listed tables have no index on the workspace id, so a full pass scans them.
+pub(crate) async fn delete_leftover_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    w_id: &str,
+) -> Result<()> {
+    let used_before = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM workspace_id_release WHERE workspace_id = $1)
+             OR EXISTS(SELECT 1 FROM audit_partitioned WHERE workspace_id = $1)
+             OR EXISTS(SELECT 1 FROM usage WHERE id = $1 AND is_workspace)",
+    )
+    .bind(w_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if used_before {
+        delete_workspace_rows(tx, w_id).await?;
+    }
+    Ok(())
+}
+
+/// Deletes every row the workspace `w_id` owns under its id, its row in `workspace` excepted.
+pub(crate) async fn delete_workspace_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    w_id: &str,
+) -> Result<()> {
+    // dispatch_event / flow_conversation_message / zombie_job_counter no longer cascade from
+    // v2_job (see migration drop_v2_job_side_table_cascades); deleted before v2_job so the
+    // workspace's jobs leave no orphan side rows. One round-trip, scanning v2_job once.
+    let job_rows = JOB_ROWS
+        .iter()
+        .map(|t| format!("_{t} AS (DELETE FROM {t} WHERE job_id IN (SELECT id FROM ids)),"))
+        .collect::<String>();
+    sqlx::query(&format!(
+        "WITH ids AS (SELECT id FROM v2_job WHERE workspace_id = $1), {job_rows}
+              _fc AS (DELETE FROM flow_conversation_message WHERE job_id IN (SELECT id FROM ids))
+         DELETE FROM zombie_job_counter WHERE job_id IN (SELECT id FROM ids)"
+    ))
+    .bind(w_id)
+    .execute(&mut **tx)
+    .await?;
+    for (table, column) in WORKSPACE_ROWS {
+        sqlx::query(&format!("DELETE FROM {table} WHERE {column} = $1"))
+            .bind(w_id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    // Keyed by the id itself: the job and seat counts the free tier limits.
+    sqlx::query("DELETE FROM usage WHERE id = $1 AND is_workspace")
+        .bind(w_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::drop_database_with_sessions;
+    use super::{
+        delete_workspace_rows, drop_database_with_sessions, JOB_ROWS, KEPT_ON_DELETE,
+        WORKSPACE_ROWS,
+    };
     use windmill_common::pg_params::typed;
+
+    /// A column holding a workspace id is removed with the workspace, by a cascading foreign key or
+    /// by `delete_workspace_rows`, or is kept on purpose.
+    #[sqlx::test(migrations = "../migrations")]
+    async fn workspace_deletion_covers_every_table(pool: sqlx::PgPool) {
+        let columns: Vec<(String, String)> = sqlx::query_as(
+            "SELECT c.relname::text, a.attname::text
+             FROM pg_attribute a
+             JOIN pg_class c ON c.oid = a.attrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT c.relispartition
+               AND a.attnum > 0 AND NOT a.attisdropped
+               AND (a.attname = 'w_id' OR a.attname LIKE '%workspace_id')
+               AND NOT EXISTS (
+                   SELECT 1 FROM pg_constraint f
+                   WHERE f.contype = 'f' AND f.conrelid = c.oid AND f.confdeltype = 'c'
+                     AND f.conkey = ARRAY[a.attnum]
+                     AND f.confrelid = 'workspace'::regclass)
+             ORDER BY 1, 2",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let handled = |table: &str, column: &str| {
+            WORKSPACE_ROWS.contains(&(table, column))
+                || (column == "workspace_id" && JOB_ROWS.contains(&table))
+                || KEPT_ON_DELETE
+                    .iter()
+                    .any(|(t, c, _)| *t == table && *c == column)
+        };
+        let missing: Vec<String> = columns
+            .iter()
+            .filter(|(t, c)| !handled(t, c))
+            .map(|(t, c)| format!("{t}.{c}"))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "not removed when a workspace is deleted: {missing:?}. Add each to WORKSPACE_ROWS \
+             (or JOB_ROWS), give it a cascading foreign key to workspace, or list it in \
+             KEPT_ON_DELETE with the reason"
+        );
+
+        let mut tx = pool.begin().await.unwrap();
+        delete_workspace_rows(&mut tx, "test-workspace")
+            .await
+            .unwrap();
+    }
 
     #[sqlx::test(migrations = false)]
     async fn a_database_is_dropped_under_a_connected_session(pool: sqlx::PgPool) {

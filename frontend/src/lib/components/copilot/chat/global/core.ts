@@ -86,7 +86,6 @@ import {
 	getAiAgentProviderCatalogForRefs
 } from '../flow/aiAgentProviderCatalog'
 import { formatAiAgentProvidersPrompt } from '../flow/aiAgentProviders'
-import {} from '../flow/inlineScriptsUtils'
 import { resourceTypeSyncBlock, searchNpmPackagesTool, type ResourceTypeSync } from '../script/core'
 import type { McpServer } from './mcpTools'
 import { logFeatureUsage } from '$lib/utils/featureUsage'
@@ -182,6 +181,7 @@ import {
 import { getWorkspaceRole, type RoleLookup } from '$lib/user'
 import { resourceTypesStore } from '$lib/components/resourceTypesStore'
 import { get } from 'svelte/store'
+import { appPublicUrls } from '$lib/components/itemSettings/appAccess'
 import {
 	canonicalDraftSideValue,
 	deployDraft as deployDraftToWorkspace,
@@ -448,7 +448,7 @@ const requestSecretSchema = z.object({
 		.record(z.string(), z.unknown())
 		.optional()
 		.describe(
-			"With resource_type: the resource's non-secret fields, matching the type's schema. The user can correct them on the card."
+			'With resource_type: the resource\'s non-secret fields, matching the type\'s schema, as literal values (no "$var:" or "$res:" references). The user can correct them on the card.'
 		),
 	secret_fields: z
 		.array(
@@ -476,6 +476,56 @@ const requestSecretSchema = z.object({
 // Matches the per-mode cap enforced by the prompt-settings UI (AIPromptsModal) and
 // the backend workspace prompt (MAX_CUSTOM_PROMPT_LENGTH).
 export const MAX_USER_INSTRUCTIONS_LENGTH = 5000
+
+/** What `update_user_instructions` would leave, or why it cannot: computed before the card,
+ * which shows it, and again when the call runs. */
+function userInstructionsEdit(
+	args: unknown,
+	h: GlobalToolHelpers | undefined
+): { current: string; next: string } | { error: string; result: string } {
+	const fail = (error: string, result = error) => ({ error, result })
+	const parsed = updateUserInstructionsSchema.safeParse(args)
+	if (!parsed.success) return fail(`Invalid arguments: ${parsed.error.message}`)
+	if (!h?.getUserInstructions || !h?.setUserInstructions) {
+		return fail('This chat context cannot modify user instructions.')
+	}
+	const { operation, text, old_string, new_string, replace_all } = parsed.data
+	const current = h.getUserInstructions()
+	let next: string
+	if (operation === 'append') {
+		const added = text?.trim()
+		if (!added) return fail("operation 'append' requires a non-empty text.")
+		next = current.trim() ? `${current.trim()}\n\n${added}` : added
+	} else {
+		if (old_string === undefined || new_string === undefined) {
+			return fail("operation 'replace' requires old_string and new_string.")
+		}
+		try {
+			next = findAndReplace(
+				current,
+				old_string,
+				new_string,
+				replace_all ?? false,
+				'personal instructions'
+			).trim()
+		} catch (e) {
+			const detail = e instanceof Error ? e.message : String(e)
+			// Echo the current text on this rare recovery path so the model can rebuild a
+			// correct old_string. The system prompt's USER INSTRUCTIONS block can be stale
+			// within a turn that already made a successful edit, but `current` is always live.
+			const hint = current.trim()
+				? `Your current personal instructions are:\n${current.trim()}`
+				: "You have no personal instructions yet; use operation 'append' to add one."
+			return fail(detail, `${detail} ${hint}`)
+		}
+	}
+	if (next.length > MAX_USER_INSTRUCTIONS_LENGTH) {
+		return fail(
+			`Resulting instructions would be ${next.length} characters, over the ${MAX_USER_INSTRUCTIONS_LENGTH} limit. Make them more concise.`
+		)
+	}
+	return { current, next }
+}
 
 const updateUserInstructionsSchema = z.object({
 	operation: z
@@ -632,8 +682,7 @@ const setFlowModuleCodeSchema = z.object({
 // Flow structure fields are taken as JSON strings rather than typed objects
 // because the underlying flow module schema is recursive (modules can contain
 // modules), which makes z.toJSONSchema emit $defs/$ref. Gemini's tools API
-// rejects those keywords ("Unknown name $ref/$defs"). Same trick as
-// set_flow_json in chat/flow/core.ts.
+// rejects those keywords ("Unknown name $ref/$defs").
 const writeFlowSchema = z.object({
 	path: z.string().describe('Workspace path of the flow, e.g. f/folder/name or u/user/name.'),
 	summary: z.string().optional().describe('Short human-readable summary.'),
@@ -3749,65 +3798,43 @@ export const globalTools: SessionTool<{}>[] = [
 		def: createToolDef(
 			updateUserInstructionsSchema,
 			'update_user_instructions',
-			'Modify your own persistent personal instructions for the Global assistant. Use when the user asks you to remember a preference, always/never do something, or change/stop a behavior. Edits only the user-level instructions (the USER INSTRUCTIONS block, not workspace-level); changes persist in this browser and take effect on your next message.'
+			'Modify your own persistent personal instructions for the Global assistant. Use when the user asks you to remember a preference, always/never do something, or change/stop a behavior. Edits only the user-level instructions (the USER INSTRUCTIONS block, not workspace-level); changes persist in this browser and take effect on your next message once the user accepts them.'
 		),
 		// Writes this browser's preference, not the workspace.
 		readOnlySafe: true,
 		showDetails: true,
+		// The text steers every later chat of this browser, so the user reads it before it is
+		// kept, whatever the posture.
+		requiresConfirmation: true,
+		confirmsInEveryPosture: true,
+		confirmAction: 'apply',
+		confirmationMessage: 'Update your personal instructions',
+		cancellationMessage:
+			'The user did not accept this change to their personal instructions. Nothing was saved.',
+		validateBeforeConfirmation: ({ args, helpers }) => {
+			const edit = userInstructionsEdit(args, helpers as GlobalToolHelpers)
+			return 'error' in edit ? { label: edit.error, result: edit.result } : undefined
+		},
+		onConfirmationRequested: ({ args, toolCallbacks, toolId, helpers }) => {
+			const edit = userInstructionsEdit(args, helpers as GlobalToolHelpers)
+			if ('next' in edit) {
+				toolCallbacks.setToolStatus(toolId, {
+					codeDiff: { before: edit.current, after: edit.next, lang: 'markdown' }
+				})
+			}
+		},
 		fn: async ({ args, toolId, toolCallbacks, helpers }) => {
 			const parsed = updateUserInstructionsSchema.parse(args)
 			const h = helpers as GlobalToolHelpers
-			if (!h?.getUserInstructions || !h?.setUserInstructions) {
-				const message = 'This chat context cannot modify user instructions.'
-				toolCallbacks.setToolStatus(toolId, { content: message, error: message })
-				return message
+			// Again: the text may have changed while the card waited.
+			const edit = userInstructionsEdit(parsed, h)
+			if ('error' in edit) {
+				toolCallbacks.setToolStatus(toolId, { content: edit.error, error: edit.error })
+				return edit.result
 			}
+			const { next } = edit
 
-			const current = h.getUserInstructions()
-			let next: string
-			if (parsed.operation === 'append') {
-				const text = parsed.text?.trim()
-				if (!text) {
-					const message = "operation 'append' requires a non-empty text."
-					toolCallbacks.setToolStatus(toolId, { content: message, error: message })
-					return message
-				}
-				next = current.trim() ? `${current.trim()}\n\n${text}` : text
-			} else {
-				if (parsed.old_string === undefined || parsed.new_string === undefined) {
-					const message = "operation 'replace' requires old_string and new_string."
-					toolCallbacks.setToolStatus(toolId, { content: message, error: message })
-					return message
-				}
-				try {
-					next = findAndReplace(
-						current,
-						parsed.old_string,
-						parsed.new_string,
-						parsed.replace_all ?? false,
-						'personal instructions'
-					).trim()
-				} catch (e) {
-					const detail = e instanceof Error ? e.message : String(e)
-					// Echo the current text on this rare recovery path so the model can rebuild a
-					// correct old_string. The system prompt's USER INSTRUCTIONS block can be stale
-					// within a turn that already made a successful edit, but `current` is always live.
-					const hint = current.trim()
-						? `Your current personal instructions are:\n${current.trim()}`
-						: "You have no personal instructions yet; use operation 'append' to add one."
-					const message = `${detail} ${hint}`
-					toolCallbacks.setToolStatus(toolId, { content: detail, error: detail })
-					return message
-				}
-			}
-
-			if (next.length > MAX_USER_INSTRUCTIONS_LENGTH) {
-				const message = `Resulting instructions would be ${next.length} characters, over the ${MAX_USER_INSTRUCTIONS_LENGTH} limit. Make them more concise.`
-				toolCallbacks.setToolStatus(toolId, { content: message, error: message })
-				return message
-			}
-
-			h.setUserInstructions(next)
+			h.setUserInstructions?.(next)
 
 			const summary = next
 				? parsed.operation === 'append'
@@ -4309,6 +4336,11 @@ export const globalTools: SessionTool<{}>[] = [
 		// A run the session may start, it may also stop.
 		readOnlySafe: true,
 		showDetails: true,
+		// A run this chat started is its own to stop; anyone else's is the user's call.
+		requiresConfirmation: ({ args, toolCallbacks }) =>
+			!(typeof args?.id === 'string' && toolCallbacks.startedJob?.(args.id)),
+		confirmAction: 'confirm',
+		confirmationMessage: (args: any) => `Cancel job ${args?.id ?? ''}`,
 		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 			const parsed = cancelJobSchema.parse(args)
 			toolCallbacks.setToolStatus(toolId, { content: `Canceling job ${parsed.id}...` })
@@ -4359,17 +4391,16 @@ export const globalTools: SessionTool<{}>[] = [
 		),
 		// Resuming a deployed run is what a production workspace keeps, as running one is.
 		readOnlySafe: true,
-		// No requiresConfirmation: the approval card is the confirmation, and the bypass posture
-		// answers with the model's own arguments.
-		bypassedByAutoAccept: true,
+		// The user's answer to someone else's approval step: never given for them. The approval
+		// card is the confirmation where the host draws one, a plain card elsewhere.
+		requiresConfirmation: ({ toolCallbacks }) => !toolCallbacks.requestApproval,
+		confirmsInEveryPosture: true,
 		confirmationMessage: (args) =>
 			args?.approved === false ? 'Deny the approval' : 'Approve the run',
 		showDetails: true,
 		fn: async ({ args, workspace, toolId, toolCallbacks }) => {
 			const parsed = approveRunSchema.parse(args)
-			const card =
-				toolCallbacks.requestApproval &&
-				!toolCallbacks.shouldAutoAcceptToolConfirmations?.('approve_run')
+			const card = !!toolCallbacks.requestApproval
 			let sent = parsed
 			let display: ApprovalRequestDisplay | undefined
 			if (card) {
@@ -4833,6 +4864,9 @@ export const globalTools: SessionTool<{}>[] = [
 			'Change who can open a DEPLOYED app and run its backend runnables, as its Share dialog does. Applies immediately, without a deploy. A new app takes the access the user picks on the deploy card instead.'
 		),
 		requiresConfirmation: true,
+		// Opening the app beyond the workspace's members outlasts the chat; keeping it to them is
+		// a change of the kind a deploy makes, which auto-accept already answers.
+		confirmsInEveryPosture: (args) => args?.access !== 'publisher',
 		confirmAction: 'apply',
 		confirmationMessage: (args) =>
 			`Make ${pathLeaf(args?.path, 'the app')} open to ${APP_ACCESS_LABELS[args?.access as AppAccess] ?? args?.access}`,
@@ -4889,6 +4923,15 @@ export const globalTools: SessionTool<{}>[] = [
 		},
 		fn: async (ctx) => {
 			const parsed = openPreviewSchema.parse(ctx.args)
+			// A preview runs the item's own code in this origin; in a workspace the user is not a
+			// member of, its author is someone the user never chose to trust.
+			const previewWorkspace = operatingWorkspaceFromHelpers(ctx.helpers)
+			if (previewWorkspace) {
+				const lookup = await getWorkspaceRole(previewWorkspace)
+				if (lookup.kind === 'resolved' && lookup.user.non_member) {
+					return `Previews are not opened in ${previewWorkspace}: the user is not a member of it. Give them the item's path to open it themselves.`
+				}
+			}
 			return openSessionPreview(
 				parsed,
 				sessionIdFromCtx(ctx),
@@ -7988,13 +8031,10 @@ async function deployDraft(
 				// An update keeps the deployed mode, so the exposure is stated from the stored row,
 				// never from the draft. What a runnable runs as is the server's to decide, so the
 				// note names who can reach the app and never an identity.
-				const storedMode = isUpdate
-					? (
-							await AppService.getAppLiteByPath({ workspace, path: targetPath }).catch(
-								() => undefined
-							)
-						)?.policy?.execution_mode
-					: policy.execution_mode
+				const stored = await AppService.getAppLiteByPath({ workspace, path: targetPath }).catch(
+					() => undefined
+				)
+				const storedMode = isUpdate ? stored?.policy?.execution_mode : policy.execution_mode
 				if (storedMode === 'anonymous') {
 					deployNote =
 						`${deployNote ? `${deployNote} ` : ''}This app is deployed as anonymous: its ` +
@@ -8015,6 +8055,16 @@ async function deployDraft(
 					deployNote =
 						`${deployNote ? `${deployNote} ` : ''}Its access mode could not be read back ` +
 						`after the deploy, so tell the user to check who can open the app.`
+				}
+				const urls = stored ? await appPublicUrls(workspace, stored) : {}
+				const links = [
+					urls.secret_url && `secret URL ${urls.secret_url}`,
+					urls.custom_url && `custom URL ${urls.custom_url}`
+				].filter(Boolean)
+				if (links.length) {
+					deployNote =
+						`${deployNote ? `${deployNote} ` : ''}It opens at its ${links.join(' and its ')}. ` +
+						`Give the user ${links.length === 1 ? 'this link' : 'these links'}, not its Windmill page.`
 				}
 				break
 			}

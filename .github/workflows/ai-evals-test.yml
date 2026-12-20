@@ -143,7 +143,6 @@ jobs:
         working-directory: ./ai_evals
         env:
           WMILL_AI_EVAL_BACKEND_URL: http://localhost:8000
-          WMILL_AI_EVAL_BACKEND_WORKSPACE: integration-tests
           # Global fixtures whose user is not the admin are created in the backend's database.
           WMILL_AI_EVAL_DATABASE_URL: postgres://postgres:changeme@localhost:5432/windmill
           # Anthropic backs the haiku model. Google AI uses GEMINI_API_KEY.

@@ -57,6 +57,7 @@ use windmill_ai::{
     query_builder::{BuildRequestArgs, ParsedResponse, StreamEventSink},
     retry::{as_transient, into_final_error, response_error, send_error, Backoff, MAX_RETRIES},
     types::*,
+    usage::{usage_step, USAGE_EVAL_AGENT, USAGE_EVAL_JUDGE},
     utils::{ai_client_for, should_use_structured_output_tool},
 };
 use windmill_common::{
@@ -890,6 +891,7 @@ pub async fn handle_ai_agent_job(
             job,
             conn,
             0,
+            &windmill_common::workspaces::InterpolationBudget::new(),
         )
         .await?;
         let mut brain = match brain {
@@ -1019,6 +1021,16 @@ pub async fn handle_ai_agent_job(
                         resource_path: mcp_config.resource_path.clone(),
                         include_tools: Some(mcp_config.include_tools.clone()),
                         exclude_tools: Some(mcp_config.exclude_tools.clone()),
+                        // Read from the step's own args even for a linked agent, whose brain is
+                        // the agent's: the run passes the resource, the agent never holds it.
+                        passed: mcp_config.input.as_ref().map(|input| {
+                            (
+                                input.clone(),
+                                local_args
+                                    .get(input)
+                                    .and_then(|v| serde_json::from_str(v.get()).ok()),
+                            )
+                        }),
                     });
                 }
 
@@ -1669,65 +1681,6 @@ struct SpendLine {
     flow_job_id: Uuid,
     /// The saved agent the step links to, or its calling agent's for a nested tool.
     link: Option<String>,
-}
-
-/// The step a job's spend is filed under: its path without the segments the flow engine adds for
-/// each loop iteration and branch, so a step in a loop is one line rather than one per iteration.
-/// Only segments that are such a job's own are dropped: a flow named like one keeps its name.
-async fn usage_step(db: &DB, step_path: &str, flow_job_id: Uuid) -> String {
-    if crate::common::extract_flow_root(step_path).is_none() {
-        return step_path.to_string();
-    }
-    let found = sqlx::query!(
-        r#"WITH RECURSIVE up AS (
-            SELECT id, parent_job, runnable_path, 0 AS depth FROM v2_job WHERE id = $1
-            UNION ALL
-            SELECT p.id, p.parent_job, p.runnable_path, up.depth + 1
-            FROM up JOIN v2_job p ON p.id = up.parent_job
-            WHERE starts_with(up.runnable_path, p.runnable_path || '/')
-                AND substr(up.runnable_path, length(p.runnable_path) + 2)
-                    ~ '^(loop|forloop|branchone|branchall)-[0-9]+$'
-        ), outer_job AS (SELECT id, runnable_path FROM up ORDER BY depth DESC LIMIT 1)
-        SELECT (SELECT runnable_path FROM up WHERE depth = 0) AS inner_path,
-            (SELECT runnable_path FROM outer_job) AS outer_path,
-            (SELECT j.args ? $2 FROM v2_job j JOIN outer_job o ON o.id = j.id) AS is_eval"#,
-        flow_job_id,
-        windmill_common::flows::EVAL_RUN_ARG,
-    )
-    .fetch_one(db)
-    .await;
-    match found {
-        Ok(row) => match (row.inner_path, row.outer_path) {
-            (Some(inner), Some(outer)) if step_path.starts_with(&format!("{inner}/")) => {
-                let step = format!("{outer}{}", &step_path[inner.len()..]);
-                match row.is_eval {
-                    Some(true) => eval_usage_step(&step).unwrap_or(step),
-                    _ => step,
-                }
-            }
-            _ => step_path.to_string(),
-        },
-        Err(e) => {
-            tracing::error!("Failed to resolve the usage step of {step_path}: {e}");
-            step_path.to_string()
-        }
-    }
-}
-
-/// The names an evaluation's agent step and judges are filed under in the usage, which the
-/// usage panel reads. Their step ids in the run (`a`, `s_<id>`) are too short to tell apart from
-/// a flow's own steps there.
-const USAGE_EVAL_AGENT: &str = "__wm_eval_agent";
-const USAGE_EVAL_JUDGE: &str = "__wm_eval_judge_";
-
-fn eval_usage_step(step: &str) -> Option<String> {
-    use windmill_common::flows::{EVAL_AGENT_STEP_ID, EVAL_JUDGE_STEP_PREFIX};
-    let (flow, id) = step.rsplit_once('/')?;
-    if id == EVAL_AGENT_STEP_ID {
-        return Some(format!("{flow}/{USAGE_EVAL_AGENT}"));
-    }
-    let scorer = id.strip_prefix(EVAL_JUDGE_STEP_PREFIX)?;
-    Some(format!("{flow}/{USAGE_EVAL_JUDGE}{scorer}"))
 }
 
 /// The saved agent a step's spend is filed under: its link, else the agent whose own run,
@@ -2717,18 +2670,12 @@ pub async fn run_agent(
                             Err(e) => {
                                 let status = resp.status();
                                 let headers = resp.headers().clone();
-                                let text = resp
-                                    .text()
-                                    .await
-                                    .unwrap_or_else(|_| "<failed to read body>".to_string());
+                                let text = windmill_ai::retry::read_error_body(resp).await;
 
-                                // Common error patterns: 400 Bad Request with mentions of stream_options or include_usage
                                 let rejects_usage_tracking = include_usage
                                     && query_builder.supports_retry_without_usage()
                                     && status.as_u16() == 400
-                                    && (text.contains("stream_options")
-                                        || text.contains("include_usage")
-                                        || text.contains("Additional properties are not allowed"));
+                                    && windmill_ai::usage::rejects_stream_usage(&text);
 
                                 // An OpenAI-compatible gateway that validates the body strictly
                                 // names the offending field, whether it calls it an unrecognized
@@ -3865,15 +3812,6 @@ mod tests {
         assert_eq!(saved_agent_of(None, "f/flow/step"), "");
         assert_eq!(saved_agent_of(None, "f/flow/__wm_agent_root_x"), "");
         assert_eq!(saved_agent_of(None, "f/flow/__wm_eval_agent_x"), "");
-        assert_eq!(
-            eval_usage_step("u/a/triage/a").as_deref(),
-            Some("u/a/triage/__wm_eval_agent")
-        );
-        assert_eq!(
-            eval_usage_step("u/a/triage/s_tone").as_deref(),
-            Some("u/a/triage/__wm_eval_judge_tone")
-        );
-        assert_eq!(eval_usage_step("u/a/triage/ab"), None);
     }
 
     /// Over 64 characters OpenAI rejects the key outright, which costs a wasted round
@@ -4026,6 +3964,8 @@ mod tests {
                     resource_path: "u/test/mcp".to_string(),
                     include_tools: vec![],
                     exclude_tools: vec![],
+                    input: None,
+                    provider: None,
                 }),
             },
         ];
@@ -4096,6 +4036,8 @@ mod tests {
                     resource_path: path.to_string(),
                     include_tools: vec![],
                     exclude_tools: vec![],
+                    input: None,
+                    provider: None,
                 }),
             }
         }

@@ -81,6 +81,7 @@ pub mod folders;
 pub mod global_settings;
 pub mod guest_jwt;
 pub mod hub_resource_types;
+pub mod inbound_email;
 pub mod indexer;
 pub mod instance_config;
 pub mod instance_ip_allowlist_oss;
@@ -138,11 +139,13 @@ pub mod queue_metrics;
 pub mod result_stream;
 pub mod roles;
 pub mod runnable_job_stats;
+pub mod runnable_access;
 pub mod runnable_ref;
 pub mod runnable_settings;
 pub mod runnables;
 pub mod schedule;
 pub mod schema;
+pub mod slack_binding;
 pub mod scopes;
 pub mod scripts;
 pub mod secret_backend;
@@ -186,10 +189,18 @@ pub const DEFAULT_SERVICE_LOG_RETENTION_SECS: i64 = 60 * 60 * 24 * 14; // 2 week
 pub const DEFAULT_OTEL_TRACES_RETENTION_SECS: i64 = 60 * 60 * 24 * 7; // 1 week retention period for HTTP request spans
 pub const DEFAULT_AI_SHARED_ARTIFACT_RETENTION_SECS: i64 = 60 * 60 * 24 * 30;
 pub const WM_DEPLOYERS_GROUP: &str = "wm_deployers";
+/// Its members, besides workspace admins, publish the DuckDB macro libraries every DuckDB job of
+/// the workspace loads.
+pub const WM_MACROS_GROUP: &str = "wm_macros";
+/// Cached results are stored as `cache` resources under `g/<RESULT_CACHE_GROUP>/`.
+pub const RESULT_CACHE_GROUP: &str = "results";
 /// Groups Windmill defines and grants permissions to, some created lazily (`ON CONFLICT DO
-/// NOTHING`); a member who created one first would inherit those grants.
+/// NOTHING`), or whose `g/<name>/` namespace it writes into; a member who created one first would
+/// inherit those grants.
 pub const RESERVED_GROUP_NAMES: &[&str] = &[
     WM_DEPLOYERS_GROUP,
+    WM_MACROS_GROUP,
+    RESULT_CACHE_GROUP,
     "error_handler",
     "success_handler",
     "variable_expiration_handler",
@@ -199,14 +210,15 @@ pub const RESERVED_GROUP_NAMES: &[&str] = &[
 ];
 
 /// Folders Windmill creates or writes into by name (`f/slack_bot/bot_token`, the global Teams
-/// tokens, app themes, groups and custom components). Their owners can write everything Windmill
-/// keeps there, so only an admin may create one.
+/// tokens, app themes, groups and custom components, the managed ducklake maintenance schedules).
+/// Their owners can write everything Windmill keeps there, so only an admin may create one.
 pub const RESERVED_FOLDER_NAMES: &[&str] = &[
     "slack_bot",
     "teams_bot",
     "app_themes",
     "app_groups",
     "app_custom",
+    "ducklake_maintenance",
 ];
 
 /// A century. Every consumer has to survive `now - retention`, and the ceilings are much lower
@@ -325,6 +337,21 @@ pub fn canonical_base_url(input: &str) -> String {
 /// Checks if the user is allowed to preserve on_behalf_of values (admin or deployer).
 pub fn can_preserve_on_behalf_of(authed: &impl db::Authable) -> bool {
     authed.is_admin() || authed.groups().iter().any(|g| g == &WM_DEPLOYERS_GROUP)
+}
+
+/// Whether `authed` may publish, change or remove a DuckDB macro library: its macros and setup run
+/// in every DuckDB job of the workspace that calls one, as that job's identity.
+pub fn can_publish_macros(authed: &impl db::Authable) -> bool {
+    authed.is_admin() || authed.groups().iter().any(|g| g == WM_MACROS_GROUP)
+}
+
+/// The refusal for a caller who fails [`can_publish_macros`].
+pub fn macro_publish_refused(path: &str) -> error::Error {
+    error::Error::PermissionDenied(format!(
+        "{path} publishes DuckDB macros, which only workspace admins and members of the \
+         {WM_MACROS_GROUP} group can deploy, change or remove. A workspace admin can add you to \
+         {WM_MACROS_GROUP}."
+    ))
 }
 
 /// Checks if on-behalf-of preservation actually happened (the target user differs from the acting user).
@@ -565,7 +592,7 @@ lazy_static::lazy_static! {
     // the two must not share entries. See get_latest_script_hash_for_import_cached.
     pub static ref IMPORTED_SCRIPT_HASH_CACHE: Cache<(String, String), ExpiringLatestVersionId> = Cache::new(1000);
     pub static ref FLOW_VERSION_CACHE: Cache<(String, String), ExpiringLatestVersionId> = Cache::new(1000);
-    pub static ref DYNAMIC_INPUT_CACHE: Cache<String, Arc<jobs::DynamicInput>> = Cache::new(1000);
+    /// A deployed flow's dynamic-select code with the functions its schema declares.
     pub static ref DEPLOYED_SCRIPT_INFO_CACHE: Cache<(String, i64), ScriptHashInfo<ScriptRunnableSettingsHandle>> = Cache::new(1000);
     pub static ref FLOW_INFO_CACHE: Cache<(String, i64), FlowVersionInfo> = Cache::new(1000);
 
@@ -1383,6 +1410,46 @@ impl PgDatabase {
                         let mut retried = self.clone();
                         retried.password = Some(new_pwd);
                         return retried.connect_inner().await;
+                    }
+                } else if err_str.contains("password authentication failed for user") {
+                    if let (Some(db), Some(user), Some(password)) =
+                        (main_db, self.user.as_deref(), self.password.as_deref())
+                    {
+                        // Boxed: restoring connects to the cluster's admin through this same path.
+                        match Box::pin(crate::datatable_roles::restore_datatable_login_password(
+                            db, user, password,
+                        ))
+                        .await
+                        {
+                            Ok(true) => return self.connect_inner().await,
+                            Ok(false) => {}
+                            Err(restore_err) => tracing::warn!(
+                                "Could not restore the password of data table login '{user}': \
+                                 {restore_err}"
+                            ),
+                        }
+                    }
+                } else if err_str.contains("does not have CONNECT privilege") {
+                    if let (Some(db), Some(user), Some(password)) =
+                        (main_db, self.user.as_deref(), self.password.as_deref())
+                    {
+                        // Boxed for the same reason: converging connects to the cluster's admin.
+                        match Box::pin(crate::datatable_roles::reconverge_connect_for_login(
+                            db,
+                            user,
+                            password,
+                            &self.dbname,
+                        ))
+                        .await
+                        {
+                            Ok(true) => return self.connect_inner().await,
+                            Ok(false) => {}
+                            Err(converge_err) => tracing::warn!(
+                                "Could not refresh CONNECT grants on '{}' for data table login \
+                                 '{user}': {converge_err}",
+                                self.dbname
+                            ),
+                        }
                     }
                 }
                 Err(e)
@@ -2973,7 +3040,11 @@ pub fn get_latest_deployed_hash_for_path<'e>(
                     let mut conn = db2.acquire().await?;
                     get_latest_deployed_script_hash(&mut *conn, script_path, w_id).await?
                 };
-                let hash = utils::not_found_if_none(latest.hash, "script", script_path)?;
+                let Some(hash) = latest.hash else {
+                    return Err(
+                        no_runnable_version_error(db.as_ref(), &db2, w_id, script_path).await,
+                    );
+                };
                 if use_cache {
                     let ttl = if latest.pending_lock {
                         LATEST_VERSION_ID_PENDING_LOCK_CACHE_TTL
@@ -3015,6 +3086,74 @@ pub fn get_latest_deployed_hash_for_path<'e>(
 
         get_script_info_for_hash(None, &db2, w_id, hash).await
     }
+}
+
+/// Why `script_path` has no version to run. A path whose newest version failed to lock, or is
+/// still waiting on its dependency job, says so: a bare not found hides the lock error, the only
+/// place a dependency job's failure (a worker that cannot install, or cannot jail the install)
+/// is recorded. The lock error is the script's own content, given only to a caller whose RLS
+/// view, `db`, shows the script. That the path exists is not hidden: a caller who cannot see a
+/// runnable version is told so too, by `get_latest_deployed_hash_for_path`.
+async fn no_runnable_version_error(
+    db: Option<&UserDbWithAuthed<'_, AuthedRef<'_>>>,
+    db2: &DB,
+    w_id: &str,
+    script_path: &str,
+) -> Error {
+    let newest = newest_lock_error(db2, w_id, script_path).await;
+    let visible_logs = match (&newest, db) {
+        (Ok(Some(Some(_))), Some(db)) => match db.acquire().await {
+            Ok(mut conn) => newest_lock_error(&mut *conn, w_id, script_path)
+                .await
+                .ok()
+                .flatten()
+                .flatten(),
+            Err(_) => None,
+        },
+        _ => None,
+    };
+    match (newest, visible_logs) {
+        (Ok(Some(Some(_))), Some(logs)) => {
+            const MAX: usize = 2000;
+            let logs = logs.trim();
+            let mut start = logs.len().saturating_sub(MAX);
+            while !logs.is_char_boundary(start) {
+                start += 1;
+            }
+            let ellipsis = if start > 0 { "...\n" } else { "" };
+            Error::NotFound(format!(
+                "script {script_path} has no deployed version: the dependency job of its latest \
+                 version failed:\n{ellipsis}{}",
+                &logs[start..]
+            ))
+        }
+        (Ok(Some(Some(_))), None) => Error::NotFound(format!(
+            "script {script_path} has no deployed version: the dependency job of its latest \
+             version failed, see the lock error on the script's page"
+        )),
+        (Ok(Some(None)), _) => Error::NotFound(format!(
+            "script {script_path} has no deployed version yet: the dependency job of its latest \
+             version has not completed"
+        )),
+        _ => Error::NotFound(format!("script not found at name {script_path}")),
+    }
+}
+
+/// The lock error of the newest version of `script_path`, `None` inside when it has none.
+async fn newest_lock_error<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
+    w_id: &str,
+    script_path: &str,
+) -> std::result::Result<Option<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT lock_error_logs FROM script
+            WHERE path = $1 AND workspace_id = $2 AND deleted = false
+            ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(script_path)
+    .bind(w_id)
+    .fetch_optional(db)
+    .await
 }
 
 pub async fn get_latest_script_hash<'e, E: sqlx::PgExecutor<'e>>(

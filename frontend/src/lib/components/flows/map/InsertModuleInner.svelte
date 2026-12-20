@@ -3,26 +3,54 @@
 </script>
 
 <script lang="ts">
-	import { createEventDispatcher, getContext, onDestroy, onMount, untrack } from 'svelte'
-	import StepGenQuick from '$lib/components/copilot/StepGenQuick.svelte'
+	import {
+		createEventDispatcher,
+		getContext,
+		onDestroy,
+		onMount,
+		tick,
+		untrack,
+		type Snippet
+	} from 'svelte'
+	import { integrationDisplayName } from '$lib/components/resourceTypeDisplay'
+	import { overlayStack } from '$lib/components/common/overlayHost.svelte'
+	import { randomUUID } from '$lib/utils/uuid'
+	import { slidePage } from '$lib/components/common/modal/PagedContent.svelte'
+	import type { StepSource } from '../pickers/model'
+	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
+	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
+	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import FlowInputsQuick from '../content/FlowInputsQuick.svelte'
 	import type { FlowBuilderWhitelabelCustomUi } from '$lib/components/custom_ui'
-	import ToggleHubWorkspaceQuick from '$lib/components/ToggleHubWorkspaceQuick.svelte'
-	import TopLevelNode, { matchesChoice, type PickerChoice } from '../pickers/TopLevelNode.svelte'
+	import WorkspaceScriptPickerQuick from '../pickers/WorkspaceScriptPickerQuick.svelte'
+	import StepPickerRow from '../pickers/StepPickerRow.svelte'
+	import HubApproval from '../pickers/HubApproval.svelte'
+	import StepPickerSkeleton from '../pickers/StepPickerSkeleton.svelte'
+	import StepPreview from '../pickers/StepPreview.svelte'
+	import TopLevelNode from '../pickers/TopLevelNode.svelte'
 	import RefreshButton from '$lib/components/common/button/RefreshButton.svelte'
-	import Button from '$lib/components/common/button/Button.svelte'
+	import { Button } from '$lib/components/common'
 	import { ResourceService } from '$lib/gen'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import { useHubPicks } from '$lib/hubPicks'
+	import { usePromise } from '$lib/svelte5Utils.svelte'
 	import type { FlowEditorContext } from '../types'
 	import { logReusableAgentUsage } from '../agentTelemetry'
-	import { ArrowLeft, BotIcon, ListFilter, Loader2, Plus } from 'lucide-svelte'
-	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { BotIcon, ChevronLeft, Plus, Search, Settings, X } from 'lucide-svelte'
+	import {
+		useOperatingUser,
+		useOperatingWorkspace
+	} from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
+	const operatingUser = useOperatingUser()
+	// Optional: this picker also renders outside the flow editor's context (the triggers wrapper).
+	const flowEditorContext = getContext<FlowEditorContext | undefined>('FlowEditorContext')
+	let ws = $derived(flowEditorContext?.opWorkspace?.() ?? $operatingWorkspace)
 	const roleCaps = useRoleCapabilities()
 	const composeOnlyFlows = $derived($roleCaps.flows === 'compose')
 	const hubPicks = useHubPicks()
+	const approvalId = $props.id()
 
 	const dispatch = createEventDispatcher()
 	interface Props {
@@ -30,81 +58,340 @@
 		funcDesc?: string
 		disableAi?: boolean
 		kind?: 'script' | 'trigger' | 'preprocessor' | 'failure'
-		allowTrigger?: boolean
 		toolMode?: boolean
 		/** Picking a tool for an agent that is itself a tool, which cannot run agent or decision
 		 *  tools: the server drops them from its roster. */
 		nestedAgent?: boolean
-		/** Narrow layout (450px instead of 650px). Defaults on for the preprocessor
-		 *  and failure pickers; set it when the container cannot fit the wide one. */
+		/** Use the narrower width for embedded pickers. */
 		small?: boolean
 	}
 
 	let {
 		stop = false,
-		funcDesc: query = $bindable(),
+		funcDesc: searchText = $bindable(),
 		disableAi = false,
 		kind = 'script',
-		allowTrigger = true,
 		toolMode = false,
 		nestedAgent = false,
 		small: smallProp = undefined
 	}: Props = $props()
 
-	const funcDesc = $derived(query ?? '')
 	let customUi: undefined | FlowBuilderWhitelabelCustomUi = getContext('customUi')
-	let selectedKind:
-		| 'script'
+	type PageName =
+		| 'home'
+		| 'hub'
+		| 'inline'
+		| 'workspace'
+		| 'loops'
+		| 'branches'
+		| 'ai'
 		| 'trigger'
 		| 'preprocessor'
 		| 'approval'
-		| 'flow'
 		| 'failure'
 		| 'aisandbox'
-		| 'aiagent' = $state(untrack(() => kind))
-	let preFilter: 'all' | 'workspace' | 'hub' = $state(
-		untrack(() => $hubPicks.hub) ? 'all' : 'workspace'
+		| 'aiagent'
+	interface Page {
+		name: PageName
+		tab?: StepSource
+		app?: string
+		workspaceFilter?: 'all' | 'script' | 'flow' | 'agent' | 'trigger'
+	}
+	type Previous = {
+		page: Page
+		query: string
+		selected?: string
+		scroll: number
+		shortcutScroll?: number
+	}
+	let page = $state<Page>(untrack(() => ({ name: kind === 'script' ? 'home' : kind })))
+	let previous = $state<Previous[]>([])
+	const selectedKind = $derived(
+		page.name === 'trigger' ||
+			page.name === 'preprocessor' ||
+			page.name === 'failure' ||
+			page.name === 'approval'
+			? page.name
+			: 'script'
 	)
-	let loading = $state(false)
-	let small = $derived(smallProp ?? (kind === 'preprocessor' || kind === 'failure'))
+	const hubEnabled = $derived($hubPicks.hub && customUi?.hub !== false)
+	const hasHub = $derived(hubEnabled && selectedKind !== 'preprocessor')
+	const source = $derived.by((): StepSource => {
+		if (groupEntries || ['home', 'aiagent', 'aisandbox'].includes(page.name)) return 'quick'
+		if (page.name === 'approval' && !page.tab && (hasHub || !composeOnlyFlows)) return 'quick'
+		if (page.name === 'workspace' || page.tab === 'workspace') return 'workspace'
+		if ((page.name === 'inline' || page.tab === 'inline') && !composeOnlyFlows) return 'inline'
+		if (hasHub) return 'hub'
+		return composeOnlyFlows ? 'workspace' : 'inline'
+	})
+	const browseSteps = $derived(!toolMode && selectedKind === 'script')
+	const includeTriggers = $derived(browseSteps && customUi?.triggers !== false)
+	const includeFailures = $derived(
+		browseSteps && !!flowEditorContext && !flowEditorContext.flowStore.val.value.failure_module
+	)
+	const showFlows = $derived(!toolMode && customUi?.flowNode !== false)
+	const showAgents = $derived(!toolMode && customUi?.aiAgent !== false && selectedKind === 'script')
+	const workspaceFilter = $derived.by(() => {
+		if (selectedKind !== 'script') return selectedKind
+		if (!includeTriggers && !showFlows && !showAgents) return 'script'
+		if (page.workspaceFilter === 'trigger' && !includeTriggers) return 'all'
+		if (page.workspaceFilter === 'flow' && !showFlows) return 'all'
+		if (page.workspaceFilter === 'agent' && !showAgents) return 'all'
+		return page.workspaceFilter ?? 'all'
+	})
+	let workspacePicker = $state<WorkspaceScriptPickerQuick>()
+	const folder = $derived(workspacePicker?.getBreadcrumb())
+	const showSourceTabs = $derived(
+		selectedKind !== 'script' &&
+			selectedKind !== 'approval' &&
+			!page.app &&
+			(hasHub || !composeOnlyFlows)
+	)
+	const atRoot = $derived(page.name === 'home')
+	const funcDesc = $derived(searchText ?? '')
+	const query = $derived(funcDesc.trim().toLowerCase())
+	const atStepHome = $derived(atRoot && !toolMode && !query)
+	let restore: Previous | undefined
+	let input: TextInput | undefined = $state()
+	let picker: HTMLElement | undefined = $state()
+	let first = $state<HTMLElement>()
+	let highlighted = $state<HTMLElement>()
 
-	// Optional: this picker also renders outside the flow editor's context (the triggers wrapper).
-	const flowEditorContext = getContext<FlowEditorContext | undefined>('FlowEditorContext')
-	let ws = $derived(flowEditorContext?.opWorkspace?.() ?? $operatingWorkspace)
+	const agentList = usePromise(
+		async () => {
+			if (!ws || !operatingUser.current?.username) return []
+			const rows = await ResourceService.listResource({
+				workspace: ws,
+				resourceType: 'ai_agent',
+				perPage: 1000
+			})
+			return rows.map(({ path, description }) => ({
+				kind: 'agent' as const,
+				path,
+				summary: '',
+				description:
+					description || 'Use this saved agent’s model, instructions and tools in the flow.'
+			}))
+		},
+		{ loadInit: false }
+	)
+	$effect(() => {
+		;[ws, operatingUser.current?.username, refreshCount.val]
+		agentList.clear()
+	})
+	$effect(() => {
+		if (
+			showAgents &&
+			agentList.status === 'idle' &&
+			(page.name === 'aiagent' ||
+				(atRoot && query) ||
+				(source === 'workspace' && (workspaceFilter === 'all' || workspaceFilter === 'agent')))
+		) {
+			agentList.refresh()
+		}
+	})
+	const savedAgents = $derived(agentList.value ?? [])
+	const workspaceAgents = $derived(
+		showAgents
+			? {
+					items: savedAgents,
+					loading: agentList.status === 'loading',
+					failed: agentList.status === 'error',
+					pick: newLinkedAgent
+				}
+			: undefined
+	)
+
+	let loading = $state(false)
+	const loadingResults = $derived(
+		loading || ((atRoot || page.name === 'aiagent') && agentList.status === 'loading')
+	)
+	const active = $derived(
+		highlighted ??
+			(loadingResults && first?.hasAttribute('data-step-secondary') ? undefined : first)
+	)
+	const canEditDefaults = $derived(
+		source === 'inline' &&
+			(operatingUser.current?.is_admin || operatingUser.current?.is_super_admin)
+	)
+	let openScriptSettings = $state(false)
+	let stepPreview = $state<StepPreview>()
+	const selected = $derived(active?.dataset.stepResult)
+	const preview = $derived.by(() => {
+		if (atStepHome) return
+		if (source === 'workspace') return workspacePicker?.getPreview()
+		if (active?.dataset.stepNode === 'leaf') return { data: active.dataset, row: active }
+	})
+
+	function inspect(target: EventTarget | null) {
+		const row = target instanceof Element ? target.closest<HTMLElement>('[data-step-result]') : null
+		if (!row || row === highlighted) return
+		restore = undefined
+		highlighted = row
+	}
+
+	// Async sections can load above the highlighted step. Keep Enter on the
+	// same button, and fall back to the first result if it disappears.
+	function syncSelection() {
+		if (!picker) return
+		if (highlighted && !picker.contains(highlighted)) highlighted = undefined
+		// Late results that change the flow structure must not take Enter away from an ordinary step.
+		first =
+			(atRoot &&
+				query &&
+				picker.querySelector<HTMLElement>(
+					'[data-step-result]:not([data-step-secondary], [data-step-result^="app/"])'
+				)) ||
+			picker.querySelector<HTMLElement>('[data-step-result]:not([data-step-secondary])') ||
+			picker.querySelector<HTMLElement>('[data-step-result]') ||
+			undefined
+		if (restore?.selected) {
+			const row = picker.querySelector<HTMLElement>(
+				`[data-step-result="${CSS.escape(restore.selected)}"]`
+			)
+			if (row) {
+				highlighted = row
+				const list = row.closest('[data-step-list]')
+				if (list) list.scrollTop = restore.scroll
+				if (restore.shortcutScroll) {
+					picker.querySelector('[data-step-shortcuts]')?.scrollTo({
+						left: restore.shortcutScroll,
+						behavior: 'instant'
+					})
+				}
+				restore = undefined
+				row.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+			}
+		}
+	}
+
+	function search(value: string) {
+		restore = undefined
+		searchText = value
+		highlighted = undefined
+		picker?.querySelector('[data-step-list]')?.scrollTo(0, 0)
+		input?.focus()
+	}
+
+	function open(next: Page, filter = '', push = true) {
+		if (push)
+			previous.push({
+				page,
+				query: funcDesc,
+				selected,
+				scroll: picker?.querySelector('[data-step-list]')?.scrollTop ?? 0,
+				shortcutScroll: picker?.querySelector('[data-step-shortcuts]')?.scrollLeft
+			})
+		page = next
+		openScriptSettings = false
+		loading = false
+		search(filter)
+		tick().then(syncSelection)
+	}
+
+	function back() {
+		const last = previous.pop()
+		if (!last) return
+		open(last.page, last.query, false)
+		restore = last
+	}
+
+	function openIntegration(app: string) {
+		open({ name: atRoot ? 'hub' : page.name, tab: 'hub', app })
+	}
+
+	// A modal handles Escape in capture, before the picker can stop it.
+	// Scheduled Poll already owns a stack entry through its Disposable.
+	const overlays = overlayStack()
+	const inPopover = $derived(kind !== 'trigger')
+	onMount(() => {
+		if (!inPopover) return
+		const id = randomUUID()
+		overlays.val.push(id)
+		return () => {
+			overlays.val = overlays.val.filter((entry) => entry !== id)
+		}
+	})
+
+	function dismissOnEscape(event: KeyboardEvent) {
+		if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return
+		if (stepPreview?.handleKeydown(event) || !inPopover) return
+		event.preventDefault()
+		event.stopPropagation()
+		dispatch('close')
+	}
+
+	// Only the search field forwards navigation keys. Focused buttons keep their native activation.
+	async function onKeyDown(event: KeyboardEvent) {
+		if (event.isComposing || !picker || event.key === 'Escape') return
+		if (stepPreview?.handleKeydown(event)) return
+		if (source === 'workspace' && event.key !== 'Tab') {
+			workspacePicker?.handleKeydown(event)
+			if (event.defaultPrevented) return
+		}
+		if (!funcDesc && previous.length && (event.key === 'ArrowLeft' || event.key === 'Backspace')) {
+			event.preventDefault()
+			event.stopPropagation()
+			back()
+			return
+		}
+		const shortcuts = active?.closest('[data-step-shortcuts]')
+		if (active && shortcuts && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+			event.preventDefault()
+			event.stopPropagation()
+			const cards = Array.from(shortcuts.querySelectorAll<HTMLElement>('[data-step-result]'))
+			const card = cards[cards.indexOf(active) + (event.key === 'ArrowRight' ? 1 : -1)]
+			if (card) {
+				inspect(card)
+				card.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+			}
+			return
+		}
+		if (!funcDesc && event.key === 'ArrowRight' && active?.dataset.stepNode === 'page') {
+			event.preventDefault()
+			event.stopPropagation()
+			active.click()
+			return
+		}
+		if (!['ArrowDown', 'ArrowUp', 'Enter'].includes(event.key)) return
+
+		event.preventDefault()
+		event.stopPropagation()
+		if (event.key === 'Enter') {
+			active?.click()
+			return
+		}
+		const rows = Array.from(picker.querySelectorAll<HTMLElement>('[data-step-result]'))
+		const strip = picker.querySelector<HTMLElement>('[data-step-shortcuts]')
+		if (strip) {
+			const cards = strip.querySelectorAll<HTMLElement>('[data-step-result]')
+			const entry = shortcuts && active ? active : cards[Number(strip.dataset.stepShortcuts)]
+			rows.splice(0, cards.length, entry)
+		}
+		if (!rows.length) return
+		const index = active ? rows.indexOf(active) : event.key === 'ArrowDown' ? -1 : 0
+		const row = rows[(index + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length]
+		inspect(row)
+		await tick()
+		row.scrollIntoView({ block: 'nearest' })
+	}
+
+	let small = $derived(smallProp ?? (kind === 'preprocessor' || kind === 'failure'))
 
 	// Flagged for the whole menu, whichever pane is showing: the flow builder walks node
 	// selection on ArrowUp/ArrowDown while it is unset, which tears the popover down.
 	onMount(() => {
+		input?.focus()
 		flowEditorContext?.insertButtonOpen.set(true)
+		syncSelection()
+		const observer = new MutationObserver(syncSelection)
+		if (picker) observer.observe(picker, { childList: true, subtree: true })
+		return () => observer.disconnect()
 	})
 	onDestroy(() => {
 		flowEditorContext?.insertButtonOpen.set(false)
 	})
 
-	let savedAgents = $state<{ path: string; description?: string }[]>([])
-	let savedAgentsLoading = $state(false)
-	let savedAgentsWs: string | undefined = undefined
-	async function loadSavedAgents() {
-		const requested = ws
-		if (!requested || savedAgentsWs === requested) {
-			return
-		}
-		savedAgentsLoading = true
-		try {
-			const rs = await ResourceService.listResource({
-				workspace: requested,
-				resourceType: 'ai_agent',
-				perPage: 1000
-			})
-			if (requested !== ws) return
-			savedAgents = rs.map((r) => ({ path: r.path, description: r.description }))
-			savedAgentsWs = requested
-		} catch {
-			savedAgents = []
-		} finally {
-			savedAgentsLoading = false
-		}
-	}
 	let filteredAgents = $derived(
 		funcDesc
 			? savedAgents.filter((a) => a.path.toLowerCase().includes(funcDesc.toLowerCase()))
@@ -136,346 +423,460 @@
 		{ label: 'Pi', subkind: 'pisandbox' }
 	] as const
 
-	let selectedByKeyboard = $state(0)
-	let picker: HTMLDivElement
-	let stepGen: StepGenQuick | undefined = $state()
-	let currentResult = $state('')
+	const filteredSandboxes = $derived(
+		aiSandboxes.filter(({ label }) => label.toLowerCase().includes(funcDesc.toLowerCase()))
+	)
 
-	// Focus stays in search. An async result can replace the highlighted row without
-	// changing its index, so announce the current button's name as the list changes.
-	function trackResult(list: HTMLDivElement) {
-		picker = list
-		function update() {
-			currentResult = list.querySelector('[data-step-result][aria-current="true"]')?.ariaLabel ?? ''
+	type Entry = { label: string; hint?: string } & (
+		| { page: PageName }
+		| { insert: 'forloop' | 'whileloop' | 'branchone' | 'branchall' | 'aidecision' }
+		| {
+				tool:
+					| 'pickMcpTool'
+					| 'pickWebsearchTool'
+					| 'pickQuestionTool'
+					| 'pickAiAgentTool'
+					| 'pickAiDecisionTool'
+		  }
+	)
+	const loopEntries: Entry[] = [
+		{ label: 'For loop', insert: 'forloop' },
+		{ label: 'While loop', insert: 'whileloop' }
+	]
+	const branchEntries: Entry[] = [
+		{ label: 'Branch to one', insert: 'branchone' },
+		{ label: 'Branch to all', insert: 'branchall' }
+	]
+	const sandboxEntry = $derived<Entry | undefined>(
+		customUi?.aiSandbox !== false && !composeOnlyFlows
+			? { label: 'AI Sandbox', page: 'aisandbox' }
+			: undefined
+	)
+	const aiEntries = $derived.by(() => {
+		const entries: Entry[] = []
+		if (customUi?.aiAgent !== false) {
+			entries.push(
+				{ label: 'AI Agent', page: 'aiagent' },
+				{ label: 'AI Decision', insert: 'aidecision' }
+			)
 		}
-		const observer = new MutationObserver(update)
-		observer.observe(list, {
-			childList: true,
-			subtree: true,
-			attributeFilter: ['aria-current', 'aria-label']
+		if (sandboxEntry) entries.push(sandboxEntry)
+		return entries
+	})
+	const decisionEntry = $derived(
+		aiEntries.find((entry) => 'insert' in entry && entry.insert === 'aidecision')
+	)
+	const groupEntries = $derived.by(() => {
+		if (page.name === 'loops') return loopEntries
+		if (page.name === 'branches')
+			return decisionEntry ? [...branchEntries, decisionEntry] : branchEntries
+		if (page.name === 'ai') return aiEntries
+	})
+	const homeSections = $derived.by(() => {
+		const actions: Entry[] = []
+		if (hubEnabled) actions.push({ label: 'Integrations', page: 'hub' })
+		actions.push({
+			label: 'Workspace',
+			hint: ['Scripts', showFlows && 'flows', showAgents && 'AI agents'].filter(Boolean).join(', '),
+			page: 'workspace'
 		})
-		update()
-		return () => observer.disconnect()
-	}
-
-	// The rendered list includes asynchronously loaded results. Only the search field owns
-	// arrow navigation and Enter. Buttons outside the list (including AI) activate explicitly.
-	function navigate(e: KeyboardEvent) {
-		if (e.isComposing) return
-		if (e.key === 'Escape') {
-			dispatch('close')
-			return
-		}
-		if (e.metaKey || e.ctrlKey || e.altKey) return
-		if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Enter') return
-		e.preventDefault()
-		e.stopPropagation()
-		if (filterMode === 'only') {
-			filtersOpen = false
-			return
-		}
-		const rows = picker.querySelectorAll<HTMLButtonElement>('[data-step-result]')
-		if (e.key === 'Enter') {
-			rows[selectedByKeyboard]?.click()
-		} else if (rows.length) {
-			const delta = e.key === 'ArrowDown' ? 1 : -1
-			selectedByKeyboard = (selectedByKeyboard + delta + rows.length) % rows.length
-			rows[selectedByKeyboard].scrollIntoView({ block: 'nearest' })
-		}
-	}
-
-	function selectKind(next?: typeof selectedKind) {
-		selectedKind = next ?? 'script'
-		selectedByKeyboard = 0
-		query = ''
-		filtersOpen = false
-		browsing = next !== undefined
-		if (!next) preFilter = $hubPicks.hub ? 'all' : 'workspace'
-		if (next === 'aiagent') loadSavedAgents()
-		stepGen?.focus()
-	}
-
-	function browse(label: PickerChoice['label'], next: typeof selectedKind): PickerChoice {
-		return {
-			label,
-			selected: selectedKind === next,
-			onSelect: () => selectKind(next)
-		}
-	}
-
-	function insert(label: PickerChoice['label'], kind: string): PickerChoice {
-		return {
-			label,
-			onSelect: () => {
-				dispatch('close')
-				dispatch('new', { kind })
-			}
-		}
-	}
-
-	function tool(label: PickerChoice['label'], event: string): PickerChoice {
-		return {
-			label,
-			onSelect: () => {
-				dispatch(event)
-				dispatch('close')
-			}
-		}
-	}
-
-	const groups = $derived.by(() => {
-		const actions = [browse('Action', 'script')]
+		if (!composeOnlyFlows) actions.push({ label: 'New script', page: 'inline' })
+		const entries: Entry[] = []
 		if (toolMode) {
-			actions.push(tool('MCP', 'pickMcpTool'), tool('Web search', 'pickWebsearchTool'))
-			// A nested agent cannot park, so the worker drops these tools from its roster.
-			if (!nestedAgent) actions.push(tool('Ask a question', 'pickQuestionTool'))
-			if (!disableAi) {
-				actions.push(tool('AI Agent', 'pickAiAgentTool'))
-				if (!nestedAgent) actions.push(tool('AI Decision', 'pickAiDecisionTool'))
-			}
-			return [{ title: 'Tools', choices: actions }]
-		}
-
-		actions.push(browse('Approval/Prompt', 'approval'))
-		if (customUi?.flowNode !== false) actions.push(browse('Flow', 'flow'))
-		if (customUi?.triggers !== false && allowTrigger) actions.push(browse('Trigger', 'trigger'))
-		if (stop) actions.push(browse('End flow', 'script'))
-
-		const logic = [
-			insert('Branch to one', 'branchone'),
-			insert('Branch to all', 'branchall'),
-			insert('For loop', 'forloop'),
-			insert('While loop', 'whileloop')
-		]
-		const ai: PickerChoice[] = []
-		if (!disableAi && customUi?.aiAgent !== false) {
-			ai.push(browse('AI Agent', 'aiagent'), insert('AI Decision', 'aidecision'))
-		}
-		if (!disableAi && customUi?.aiSandbox !== false && !composeOnlyFlows) {
-			ai.push(browse('AI Sandbox', 'aisandbox'))
+			entries.push(
+				{ label: 'MCP', tool: 'pickMcpTool' },
+				{ label: 'Web search', tool: 'pickWebsearchTool' }
+			)
+			if (!nestedAgent) entries.push({ label: 'Ask a question', tool: 'pickQuestionTool' })
+			entries.push({ label: 'AI Agent', tool: 'pickAiAgentTool' })
+			if (!nestedAgent) entries.push({ label: 'AI Decision', tool: 'pickAiDecisionTool' })
+			if (!query && sandboxEntry) entries.push(sandboxEntry)
+		} else {
+			entries.push(
+				{ label: 'Loops', hint: 'For each or while', page: 'loops' },
+				{
+					label: 'Branches',
+					hint: decisionEntry ? 'One, all or AI decision' : 'Run one or all',
+					page: 'branches'
+				},
+				{ label: 'Ask for approval', hint: 'Or collect input', page: 'approval' }
+			)
+			if (aiEntries.length)
+				entries.push({
+					label: 'AI steps',
+					hint:
+						customUi?.aiAgent === false
+							? 'Sandboxes'
+							: aiEntries.length === 2
+								? 'Agents and decisions'
+								: 'Agents, decisions, sandboxes',
+					page: 'ai'
+				})
+			if (stop) entries.push({ label: 'End flow', page: 'home' })
 		}
 		return [
-			{ title: 'Actions', choices: actions },
-			{ title: 'Logic', choices: logic },
-			{ title: 'AI', choices: ai }
-		].filter((group) => group.choices.length)
+			{ label: 'Actions', items: actions },
+			{ label: toolMode ? 'Tools' : 'Flow control', items: entries }
+		]
+	})
+	const entries = $derived.by(() => {
+		const items = groupEntries ?? homeSections.flatMap((section) => section.items)
+		if (!query) return items
+		if (atRoot && !toolMode) {
+			if (includeTriggers)
+				items.push({ label: 'Triggers', hint: 'Poll for new items', page: 'trigger' })
+			items.push(...loopEntries, ...branchEntries, ...aiEntries)
+		}
+		return items.filter((item) => {
+			if ('page' in item && item.page === 'approval') {
+				return [
+					item.label.toLowerCase(),
+					'approvals',
+					'approve',
+					'prompt',
+					'input',
+					'request approval'
+				].some((term) => term.startsWith(query))
+			}
+			return (
+				item.label.toLowerCase().includes(query) ||
+				('page' in item && item.page === 'inline' && 'inline script'.startsWith(query)) ||
+				('page' in item &&
+					item.page === 'workspace' &&
+					('scripts'.startsWith(query) || (showFlows && 'flows'.startsWith(query)))) ||
+				('page' in item &&
+					item.page === 'hub' &&
+					['hub', 'prebuilt steps', 'steps', 'actions'].some((word) => word.startsWith(query)))
+			)
+		})
 	})
 
-	const choices = $derived(groups.flatMap((group) => group.choices))
-	const matches = $derived.by(() => {
-		const query = funcDesc.trim().toLowerCase()
-		if (query.length < 2 || selectedKind !== 'script' || preFilter !== 'all') return []
-		return choices.filter((choice) => !choice.selected && matchesChoice(choice, query))
-	})
-
-	const placeholders = {
-		script: 'Search steps, scripts and languages',
-		trigger: 'Search trigger scripts',
-		approval: 'Search approval steps',
-		flow: 'Search workspace flows',
-		failure: 'Search error handlers',
-		preprocessor: 'Search preprocessors',
-		aiagent: 'Search saved agents',
-		aisandbox: 'Search AI sandboxes'
+	function choose(entry: Entry) {
+		if ('page' in entry) open({ name: entry.page })
+		else if ('tool' in entry) {
+			dispatch(entry.tool)
+			dispatch('close')
+		} else {
+			dispatch('close')
+			dispatch('new', { kind: entry.insert })
+		}
 	}
-	const showSources = $derived(
-		$hubPicks.hub && ['script', 'trigger', 'failure', 'approval'].includes(selectedKind)
-	)
-	let width = $state(0)
-	let filtersOpen = $state(false)
-	let browsing = $state(false)
-	const narrow = $derived(width > 0 && width < 420)
-	const compact = $derived(narrow || (kind === 'script' && width > 0 && width < 580))
-	const stepMenu = $derived(narrow && kind === 'script' && !browsing && !funcDesc)
-	const canFilter = $derived(
-		compact && !['aiagent', 'aisandbox', 'preprocessor'].includes(selectedKind)
-	)
-	const iconFilter = $derived(narrow && showSources && width < 310)
-	const filtering = $derived(compact && filtersOpen)
-	const filterMode = $derived.by(() => {
-		if (!compact) return 'inline'
-		if (!filtering) return 'hidden'
-		return narrow ? 'only' : 'inline'
-	})
-	const refreshing = $derived(!stepMenu && showSources && preFilter !== 'workspace' && loading)
 
-	let height = $state(0)
-	// Tall trigger pickers can fit paths. In a narrow workspace list the path distinguishes
-	// items with the same summary when the hover preview has no room.
-	const displayPath = $derived.by(
-		() => height > 480 || (narrow && (selectedKind === 'flow' || preFilter === 'workspace'))
-	)
+	const title = $derived.by(() => {
+		if (page.app) return integrationDisplayName(page.app)
+		if (page.name === 'hub') return 'Integrations'
+		switch (page.name) {
+			case 'inline':
+				return 'New script'
+			case 'workspace':
+				return 'Workspace'
+			case 'loops':
+				return 'Loops'
+			case 'branches':
+				return 'Branches'
+			case 'ai':
+				return 'AI steps'
+			case 'aiagent':
+				return 'AI Agent'
+			case 'aisandbox':
+				return 'AI Sandbox'
+			case 'approval':
+				return source === 'workspace' ? 'Workspace approvals' : 'Ask for approval'
+			case 'trigger':
+				return 'Triggers'
+			case 'failure':
+				return 'Error handler'
+			case 'preprocessor':
+				return 'Preprocessor'
+			default:
+				return ''
+		}
+	})
+	const breadcrumb = $derived(folder ? `${title} › ${folder.label}` : title)
+
+	const placeholder = $derived.by(() => {
+		if (atRoot) {
+			if (toolMode) return 'Search tools and scripts'
+			return hubEnabled ? 'Search steps, scripts and integrations' : 'Search steps and scripts'
+		}
+		if (page.app) {
+			if (selectedKind === 'approval') return `Search ${title} approvals`
+			if (selectedKind === 'failure') return `Search ${title} error handlers`
+			return `Search ${title} ${selectedKind === 'trigger' ? 'triggers' : 'steps'}`
+		}
+		if (page.name === 'loops' || page.name === 'branches') return `Search ${page.name}`
+		if (page.name === 'ai') return 'Search AI steps'
+		if (page.name === 'aiagent') return 'Search saved agents'
+		if (page.name === 'aisandbox') return 'Search AI sandboxes'
+		if (source === 'workspace') {
+			if (workspaceFilter === 'trigger') return 'Search workspace triggers'
+			if (workspaceFilter === 'approval') return 'Search workspace approval scripts'
+			if (workspaceFilter === 'agent') return 'Search saved agents'
+			if (workspaceFilter === 'all') return 'Search workspace steps by name or path'
+			return workspaceFilter === 'flow' ? 'Search workspace flows' : 'Search workspace scripts'
+		}
+		if (source === 'inline') return 'Search languages'
+		if (page.name === 'approval') return 'Search approval steps'
+		if (page.name === 'trigger') return 'Search triggers and integrations'
+		return 'Search integrations and steps'
+	})
 </script>
 
+{#snippet navigation(hints: Partial<Record<PageName, Snippet | string>> = {})}
+	{#snippet rows(items: Entry[])}
+		{#each items as entry (entry.label)}
+			<TopLevelNode
+				label={entry.label}
+				hint={('page' in entry && hints[entry.page]) || entry.hint}
+				chevron={'page' in entry}
+				selected={selected === entry.label}
+				onSelect={() => choose(entry)}
+			/>
+		{:else}
+			{#if !atRoot}
+				<div class="text-xs text-secondary py-3 px-2" role="status">No matching steps.</div>
+			{/if}
+		{/each}
+	{/snippet}
+	{#if atStepHome}
+		{#each homeSections as section, i (section.label)}
+			<div
+				role="group"
+				aria-label={section.label}
+				class="flex shrink-0 flex-col gap-1 [@media(max-height:544px)]:gap-0"
+			>
+				<span
+					class="px-3 pb-1 text-xs font-normal leading-tight text-hint {i === 0
+						? 'pt-1'
+						: 'pt-3'} [@media(max-height:544px)]:py-0"
+					aria-hidden="true">{section.label}</span
+				>
+				{@render rows(section.items)}
+			</div>
+		{/each}
+	{:else}
+		{@render rows(entries)}
+	{/if}
+{/snippet}
+
 <div
+	bind:this={picker}
 	id="flow-editor-insert-module"
-	class="flex flex-col h-full gap-2 max-w-full {small ? 'w-[450px]' : 'w-[650px]'}"
+	data-step-home={atStepHome || undefined}
+	class="flex flex-col h-full min-h-0 gap-1 max-w-full overflow-clip [container-type:inline-size] [overflow-clip-margin:8px] [&_[role=option]]:duration-0 [&_[role=presentation]]:duration-0 {atStepHome ||
+	page.app ||
+	page.name === 'approval'
+		? '[@media(max-height:544px)]:[&_[data-step-result]]:h-7 [@media(max-height:544px)]:[&_[data-step-list]]:py-0'
+		: ''} {small ? 'w-[420px]' : 'w-[460px]'}"
 	onwheel={(e) => {
 		e.stopPropagation()
 	}}
+	onmousemove={(event) => inspect(event.target)}
+	onfocusin={(event) => inspect(event.target)}
+	onkeydown={dismissOnEscape}
 	role="none"
-	bind:clientHeight={height}
-	bind:clientWidth={width}
 >
-	<div class="flex flex-wrap items-center gap-2">
-		{#if narrow && kind === 'script' && !stepMenu}
-			<Button
-				unifiedSize="sm"
-				aria-label="Back to steps"
-				title="Back to steps"
-				startIcon={{ icon: ArrowLeft }}
-				iconOnly
-				onClick={() => selectKind()}
-			/>
-		{/if}
-		<StepGenQuick
-			bind:this={stepGen}
-			bind:funcDesc={
-				() => funcDesc,
-				(value) => {
-					query = value
-					selectedByKeyboard = 0
-					if (narrow) filtersOpen = false
-					picker.querySelector('[data-step-results]')?.scrollTo({ top: 0 })
-				}
-			}
-			placeholder={narrow && !stepMenu && selectedKind === 'script'
-				? 'Search steps and scripts'
-				: small && selectedKind === 'trigger'
-					? 'Search triggers'
-					: placeholders[selectedKind]}
-			onkeydown={navigate}
-			loading={refreshing}
-			wide={compact && !narrow}
+	<div class="relative flex items-center shrink-0">
+		<Search size={16} class="absolute left-2 text-secondary pointer-events-none" />
+		<TextInput
+			bind:this={input}
+			value={funcDesc}
+			class="pl-8 {funcDesc ? 'pr-16' : 'pr-9'}"
+			size="md"
+			inputProps={{
+				placeholder,
+				'aria-label': placeholder,
+				type: 'text',
+				oninput: (e) => search(e.currentTarget.value),
+				onkeydown: onKeyDown
+			}}
 		/>
-		{#if !stepMenu}
-			{#if canFilter || showSources}
-				<div class={narrow ? 'order-last flex basis-full gap-2 items-center' : 'contents'}>
-					{#if canFilter}
-						<Button
-							unifiedSize="sm"
-							startIcon={{ icon: ListFilter }}
-							selected={filtering}
-							aria-expanded={filtering}
-							title={iconFilter ? 'Filters' : undefined}
-							iconOnly={iconFilter}
-							onClick={() => {
-								filtersOpen = !filtersOpen
-								browsing = true
-							}}
-						>
-							{#if !iconFilter}
-								{filtering && !narrow ? 'Steps' : 'Filters'}
-							{/if}
-						</Button>
-					{/if}
-					{#if showSources}
-						<ToggleHubWorkspaceQuick
-							bind:selected={
-								() => preFilter,
-								(value) => {
-									if (value === preFilter) return
-									preFilter = value
-									browsing = true
-									filtersOpen = !narrow && value !== 'all'
-									selectedByKeyboard = 0
-									stepGen?.focus()
-								}
-							}
-						/>
-					{/if}
-				</div>
-			{/if}
-			<RefreshButton
-				size="sm"
-				loading={refreshing}
-				onClick={() => {
-					refreshCount.val += 1
-					if (selectedKind === 'aiagent') {
-						savedAgentsWs = undefined
-						loadSavedAgents()
-					}
-				}}
-			/>
-		{/if}
-	</div>
-
-	<span role="status" class="sr-only">{filterMode === 'only' ? '' : currentResult}</span>
-	<div class="flex flex-row grow min-h-0 gap-2" {@attach trackResult}>
-		{#if kind === 'script' && (stepMenu || (!narrow && !filtering))}
-			<div class="shrink-0 flex flex-col overflow-auto {stepMenu ? 'w-full gap-1' : 'w-44 gap-2'}">
-				{#each groups as group (group.title)}
-					<div
-						role="group"
-						aria-label={group.title}
-						class="gap-0.5 {stepMenu ? 'grid grid-cols-2' : 'flex flex-col'}"
-					>
-						<div
-							class="col-span-full text-2xs font-medium text-secondary {stepMenu
-								? 'px-2 py-0.5'
-								: 'px-3 py-1'}">{group.title}</div
-						>
-						{#each group.choices as choice (choice.label)}
-							{@const index = choices.indexOf(choice)}
-							<TopLevelNode
-								{...choice}
-								grid={stepMenu}
-								chevron={choice.selected != null}
-								selected={stepMenu ? selectedByKeyboard === index : choice.selected}
-								onHover={stepMenu ? () => (selectedByKeyboard = index) : undefined}
-							/>
-						{/each}
-					</div>
-				{/each}
-			</div>
-		{/if}
-
-		{#if selectedKind === 'aiagent'}
-			<div data-step-results class="h-full overflow-auto grow min-w-0 p-2 gap-1 flex flex-col">
+		<div class="absolute right-0.5 flex items-center">
+			{#if funcDesc}
 				<Button
-					onClick={newBlankAgent}
-					onmousemove={() => (selectedByKeyboard = 0)}
-					data-step-result
-					aria-current={selectedByKeyboard === 0}
-					aria-label="Blank AI agent"
 					variant="subtle"
 					unifiedSize="sm"
-					btnClasses="justify-start {selectedByKeyboard === 0
-						? 'bg-surface-hover'
-						: 'hover:bg-transparent'}"
+					iconOnly
+					startIcon={{ icon: X }}
+					title="Clear search"
+					aria-label="Clear search"
+					onClick={() => search('')}
+				/>
+			{/if}
+			{#if canEditDefaults}
+				{@const label = openScriptSettings
+					? 'Close script settings'
+					: 'Edit global default scripts'}
+				<Button
+					variant="subtle"
+					unifiedSize="sm"
+					iconOnly
+					startIcon={{ icon: openScriptSettings ? X : Settings }}
+					title={label}
+					aria-label={label}
+					aria-expanded={openScriptSettings}
+					onClick={() => {
+						openScriptSettings = !openScriptSettings
+						if (openScriptSettings) picker?.querySelector('[data-step-list]')?.scrollTo(0, 0)
+					}}
+				/>
+			{:else if source === 'hub' || source === 'workspace' || page.name === 'approval' || page.name === 'aiagent' || (atRoot && query)}
+				<RefreshButton
+					size="sm"
+					loading={loadingResults}
+					onClick={() => {
+						restore = undefined
+						highlighted = undefined
+						refreshCount.val += 1
+					}}
+				/>
+			{/if}
+		</div>
+	</div>
+	{#if previous.length || folder || showSourceTabs}
+		<div class="flex h-6 shrink-0 items-center justify-between gap-1">
+			{#if previous.length || folder}
+				{@const hubPage = source === 'hub' && !showSourceTabs}
+				<Button
+					data-step-back
+					variant="subtle"
+					unifiedSize="sm"
+					wrapperClasses="min-w-0 flex-1"
+					btnClasses="h-6 justify-start min-w-0 gap-1 px-1"
+					startIcon={{ icon: ChevronLeft }}
+					onClick={() => {
+						if (folder) {
+							folder.goUp()
+							input?.focus()
+						} else back()
+					}}
+					title={breadcrumb}
+					aria-label={`Back from ${folder?.label ?? title}`}
+					aria-describedby={hubPage ? approvalId : undefined}
 				>
-					<Plus size={13} class="shrink-0" />
-					<span class="grow truncate text-left">Blank AI agent</span>
-					{#if selectedByKeyboard === 0}
-						<kbd class="!text-xs">&crarr;</kbd>
+					<span class="truncate text-left" dir={folder ? 'rtl' : 'ltr'}>
+						<span dir="ltr">{breadcrumb}</span>
+					</span>
+					{#if hubPage}
+						<span class="ml-auto flex" id={approvalId}><HubApproval /></span>
 					{/if}
 				</Button>
-				{#if savedAgentsLoading}
-					<div class="flex items-center gap-2 p-2 text-xs text-tertiary">
-						<Loader2 size={13} class="animate-spin" /> Loading saved agents
+			{:else}
+				<span class="truncate px-1 text-xs font-medium">{title}</span>
+			{/if}
+			{#if page.name === 'workspace' && (showFlows || showAgents || includeTriggers)}
+				<ToggleButtonGroup
+					class="h-full shrink-0 [&_button]:h-full"
+					noWFull
+					selected={workspaceFilter}
+					onSelected={(value) => {
+						page.workspaceFilter = value
+						input?.focus()
+					}}
+				>
+					{#snippet children({ item })}
+						<ToggleButton size="xs" value="all" label="All" {item} />
+						<ToggleButton size="xs" value="script" label="Scripts" {item} />
+						{#if showFlows}
+							<ToggleButton size="xs" value="flow" label="Flows" {item} />
+						{/if}
+						{#if showAgents}
+							<ToggleButton size="xs" value="agent" label="Agents" {item} />
+						{/if}
+						{#if includeTriggers}
+							<ToggleButton size="xs" value="trigger" label="Triggers" {item} />
+						{/if}
+					{/snippet}
+				</ToggleButtonGroup>
+			{:else if showSourceTabs}
+				<ToggleButtonGroup
+					class="h-full shrink-0 [&_button]:h-full"
+					noWFull
+					selected={source}
+					onSelected={(tab) => open({ name: page.name, tab }, '', false)}
+				>
+					{#snippet children({ item })}
+						{#if hasHub}
+							<ToggleButton size="xs" value="hub" label="Integrations" {item} />
+						{/if}
+						<ToggleButton size="xs" value="workspace" label="Workspace" {item} />
+						{#if !composeOnlyFlows}
+							<ToggleButton size="xs" value="inline" label="New script" {item} />
+						{/if}
+					{/snippet}
+				</ToggleButtonGroup>
+			{/if}
+		</div>
+	{/if}
+
+	{#if picker && preview}
+		{#key refreshCount.val}
+			<StepPreview
+				bind:this={stepPreview}
+				{picker}
+				row={preview.row}
+				data={preview.data}
+				workspace={ws ?? ''}
+				hubCode={customUi?.hubCode !== false && $roleCaps.code}
+				onToggle={() => input?.focus()}
+			/>
+		{/key}
+	{/if}
+	<div use:slidePage={previous.length + (folder?.depth ?? 0)} class="flex flex-col grow min-h-0">
+		{#if source === 'workspace'}
+			{#key ws}
+				<WorkspaceScriptPickerQuick
+					bind:this={workspacePicker}
+					workspace={ws ?? ''}
+					kind={workspaceFilter}
+					{includeTriggers}
+					{showFlows}
+					{workspaceAgents}
+					filter={funcDesc}
+					refreshCount={refreshCount.val}
+					bind:loading
+					on:pickScript
+					on:pickFlow
+				/>
+			{/key}
+		{:else if groupEntries}
+			<div
+				data-step-list
+				class="min-h-0 overflow-auto grow min-w-0 py-1 px-0.5 gap-1 flex flex-col"
+			>
+				{@render navigation()}
+			</div>
+		{:else if page.name === 'aiagent'}
+			<div
+				data-step-list
+				class="min-h-0 overflow-auto grow min-w-0 py-1 px-0.5 gap-1 flex flex-col"
+			>
+				<StepPickerRow
+					value="blank"
+					label="Blank AI agent"
+					description="Choose a model, write instructions and give the agent tools it can use to complete a task."
+					selected={selected === 'blank'}
+					icon={{ icon: Plus }}
+					onSelect={newBlankAgent}
+				/>
+				{#if agentList.status === 'loading'}
+					<StepPickerSkeleton label="Loading saved agents" />
+				{:else if agentList.status === 'error'}
+					<div class="p-2 text-xs text-tertiary" role="status">
+						Couldn’t load saved agents. Refresh to try again.
 					</div>
 				{:else if filteredAgents.length > 0}
-					<div class="pt-2 pb-0 text-2xs font-normal text-secondary ml-2">Saved agents</div>
-					{#each filteredAgents as agent, i (agent.path)}
-						<Button
-							onClick={() => newLinkedAgent(agent.path)}
-							onmousemove={() => (selectedByKeyboard = i + 1)}
-							data-step-result
-							aria-current={selectedByKeyboard === i + 1}
-							aria-label={agent.path}
-							variant="subtle"
-							unifiedSize="sm"
-							btnClasses="justify-start {selectedByKeyboard === i + 1
-								? 'bg-surface-hover'
-								: 'hover:bg-transparent'}"
-							title={agent.description || agent.path}
-						>
-							<BotIcon size={13} class="shrink-0 text-ai" />
-							<span class="grow truncate text-left">{agent.path}</span>
-							{#if selectedByKeyboard === i + 1}
-								<kbd class="!text-xs">&crarr;</kbd>
-							{/if}
-						</Button>
+					<div class="h-6 shrink-0 px-3 flex items-center text-xs font-medium text-secondary"
+						>Saved agents</div
+					>
+					{#each filteredAgents as agent (agent.path)}
+						<StepPickerRow
+							label={agent.path}
+							selected={selected === agent.path}
+							onSelect={() => newLinkedAgent(agent.path)}
+							icon={{ icon: BotIcon, classes: 'text-ai' }}
+							description={agent.description}
+						/>
 					{/each}
 				{:else}
 					<div class="p-2 text-xs text-tertiary">
@@ -485,49 +886,60 @@
 					</div>
 				{/if}
 			</div>
-		{:else if selectedKind === 'aisandbox'}
-			<div data-step-results class="h-full overflow-auto grow min-w-0 p-2 gap-1 flex flex-col">
-				{#each aiSandboxes.filter((item) => item.label
-						.toLowerCase()
-						.includes(funcDesc.toLowerCase())) as sandbox, i (sandbox.subkind)}
+		{:else if page.name === 'aisandbox'}
+			<div
+				data-step-list
+				class="min-h-0 overflow-auto grow min-w-0 py-1 px-0.5 gap-1 flex flex-col"
+			>
+				{#each filteredSandboxes as sandbox (sandbox.subkind)}
 					<TopLevelNode
 						label={sandbox.label}
-						chevron={false}
-						returnIcon
-						selected={selectedByKeyboard === i}
+						selected={selected === sandbox.label}
 						onSelect={() => newAiSandbox(sandbox.subkind)}
-						onHover={() => (selectedByKeyboard = i)}
 					/>
 				{:else}
-					<div class="p-2 text-xs text-tertiary">No matching AI sandboxes.</div>
+					<div class="p-2 text-xs text-secondary">No matching AI sandboxes.</div>
 				{/each}
 			</div>
-		{:else if !stepMenu}
-			{#key [selectedKind, preFilter].join(':')}
-				<FlowInputsQuick
-					{selectedKind}
-					bind:loading
-					{disableAi}
-					{funcDesc}
-					{kind}
-					{matches}
-					{filterMode}
-					onFilterPicked={narrow
-						? () => {
-								filtersOpen = false
-								stepGen?.focus()
-							}
-						: undefined}
-					{toolMode}
-					bind:selectedByKeyboard
-					on:new
-					on:pickScript
-					on:pickFlow
-					preFilter={selectedKind === 'flow' ? 'workspace' : preFilter}
-					{displayPath}
-					refreshCount={refreshCount.val}
-				/>
-			{/key}
+		{:else}
+			<div class="flex flex-col grow min-h-0 min-w-0">
+				{#key `${selectedKind}-${source}`}
+					<FlowInputsQuick
+						{selectedKind}
+						{source}
+						disableAi={disableAi || toolMode || !flowEditorContext?.canWriteFlow?.()}
+						navigation={atRoot && entries.length ? navigation : undefined}
+						onHighlight={(row) => {
+							inspect(row)
+							input?.focus()
+						}}
+						{hasHub}
+						{includeTriggers}
+						includeApprovals={browseSteps}
+						{includeFailures}
+						{openIntegration}
+						showWorkspace={() =>
+							open(
+								page.name === 'approval'
+									? { name: 'approval', tab: 'workspace' }
+									: { name: 'workspace' },
+								funcDesc
+							)}
+						{funcDesc}
+						workspace={ws ?? ''}
+						{showFlows}
+						{workspaceAgents}
+						app={page.app}
+						{selected}
+						bind:loading
+						on:new
+						on:pickScript
+						on:pickFlow
+						openScriptSettings={canEditDefaults && openScriptSettings}
+						refreshCount={refreshCount.val}
+					/>
+				{/key}
+			</div>
 		{/if}
 	</div>
 </div>

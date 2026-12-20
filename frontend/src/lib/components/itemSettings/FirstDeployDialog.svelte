@@ -208,7 +208,9 @@
 			]
 		: undefined}
 	description={step === 'details'
-		? 'Choose a name and who can access it. You can change both later in Share.'
+		? kind === 'flow'
+			? 'Choose who can use this flow. To change this later, select ⋮ → Manage access.'
+			: 'Choose a name and who can access it. You can change both later in Share.'
 		: undefined}
 	kind="X"
 	enterConfirms={false}

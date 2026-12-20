@@ -307,7 +307,7 @@ ${Object.entries(displayArgs)
 								<dd class="break-words text-secondary">{property.description}</dd>
 							{/if}
 							<dd class="min-w-0 break-words">
-								<ArgInfo {value} {view} inline={inlineObject(value, property, key)} />
+								<ArgInfo {value} {view} {workspace} inline={inlineObject(value, property, key)} />
 							</dd>
 						</div>
 					{/each}
@@ -345,7 +345,7 @@ ${Object.entries(displayArgs)
 									<Cell wrap={inspect}>
 										<div class="group flex items-center justify-between gap-1">
 											<div class="min-w-0 break-words"
-												><ArgInfo {value} view={inspect ? 'table' : undefined} /></div
+												><ArgInfo {value} {workspace} view={inspect ? 'table' : undefined} /></div
 											>
 											{#if canSwitch}
 												<CopyButton

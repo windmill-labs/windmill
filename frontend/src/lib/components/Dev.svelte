@@ -38,7 +38,7 @@
 	import FlowEditorPanel from './flows/content/FlowEditorPanel.svelte'
 	import AgentEditorModal from './flows/content/AgentEditorModal.svelte'
 	import { deepEqual } from 'fast-equals'
-	import { findModuleInFlow } from './flows/flowDiff'
+	import { findModuleInFlow } from './flows/flowTree'
 	import { writable } from 'svelte/store'
 	import type { FlowState } from './flows/flowState'
 	import { initHistory } from '$lib/history.svelte'
@@ -706,7 +706,6 @@
 		insertButtonOpen: writable(false),
 		executionCount: writable(0),
 		flowInputEditorState: writable<FlowInputEditorState>(),
-		currentEditor: writable(undefined),
 		modulesTestStates,
 		outputPickerOpenFns,
 		savedOnBehalfOfEmail: writable<string | undefined>(undefined),

@@ -26,7 +26,7 @@
 	import { slideDynamic } from '$lib/transitions'
 	import { getFlowTestSession } from '../testing/flowTestSession.svelte'
 
-	const { previewArgs, flowStateStore, flowStore, currentEditor } =
+	const { previewArgs, flowStateStore, flowStore } =
 		getContext<FlowEditorContext>('FlowEditorContext')
 	const session = getFlowTestSession()
 
@@ -170,10 +170,6 @@
 		editor?.setCode('')
 		editor?.insertAtCursor(code)
 	}
-
-	$effect(() => {
-		editor && (currentEditor as any).set({ type: 'iterator', editor, stepId: mod.id })
-	})
 
 	let suggestion: string | undefined = $state(undefined)
 

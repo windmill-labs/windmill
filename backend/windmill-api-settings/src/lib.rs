@@ -23,6 +23,7 @@ mod datatable_roles_oss;
 #[cfg(feature = "private")]
 mod ee;
 pub mod ee_oss;
+mod email_domain_check;
 #[cfg(feature = "parquet")]
 mod log_cleanup;
 #[cfg(feature = "parquet")]
@@ -73,12 +74,13 @@ use windmill_common::{
         DISABLE_HUB_SETTING, EMAIL_DOMAIN_SETTING, ENV_SETTINGS, EXTERNAL_INSTANCE_PG_SETTING,
         GITHUB_APP_WEBHOOK_BASE_URL_SETTING, HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING,
         HTTP_ROUTE_WORKSPACED_ROUTE_SETTING, HUB_ACCESSIBLE_URL_SETTING, HUB_BASE_URL_SETTING,
-        INSTANCE_BANNER_SETTING, MAX_RETENTION_OVERRIDE_WORKSPACES,
-        MAX_TOKEN_EXPIRATION_DAYS_SETTING, MCP_DISABLE_TOKEN_QUERY_PARAM_SETTING,
-        RETENTION_PERIOD_SECS_OVERRIDES_SETTING, RUFF_CONFIG_SETTING, UNIQUE_ID_SETTING,
-        WORKSPACE_FAIRNESS_DURATION_SECS_SETTING, WORKSPACE_FAIRNESS_ENABLED_SETTING,
-        WORKSPACE_FAIRNESS_MAX_PERCENT_SETTING, WORKSPACE_FAIRNESS_MIN_TOTAL_SETTING,
-        WORKSPACE_ROLES_SETTING, WS_BASE_URL_SETTING,
+        STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING,
+        INSTANCE_BANNER_SETTING, INSTANCE_PYTHON_VERSION_SETTING,
+        MAX_RETENTION_OVERRIDE_WORKSPACES, MAX_TOKEN_EXPIRATION_DAYS_SETTING,
+        MCP_DISABLE_TOKEN_QUERY_PARAM_SETTING, RETENTION_PERIOD_SECS_OVERRIDES_SETTING,
+        RUFF_CONFIG_SETTING, UNIQUE_ID_SETTING, WORKSPACE_FAIRNESS_DURATION_SECS_SETTING,
+        WORKSPACE_FAIRNESS_ENABLED_SETTING, WORKSPACE_FAIRNESS_MAX_PERCENT_SETTING,
+        WORKSPACE_FAIRNESS_MIN_TOTAL_SETTING, WORKSPACE_ROLES_SETTING, WS_BASE_URL_SETTING,
     },
     instance_config::{self, ApplyMode, InstanceConfig},
     server::Smtp,
@@ -167,6 +169,18 @@ pub fn global_service() -> Router {
         )
         .route("/instance_config/yaml", get(get_instance_config_yaml))
         .route("/test_smtp", post(test_email))
+        .route(
+            "/check_email_domain",
+            post(email_domain_check::check_email_domain),
+        )
+        .route(
+            "/email_domain_test",
+            post(email_domain_check::start_email_domain_test),
+        )
+        .route(
+            "/email_domain_test/{id}",
+            get(email_domain_check::get_email_domain_test_email),
+        )
         .route("/smtp_configured", get(get_smtp_configured))
         .route("/test_license_key", post(test_license_key))
         .route("/send_stats", post(send_stats))
@@ -1230,6 +1244,13 @@ async fn run_setting_pre_write_hook(
                 }
             }
         }
+        STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING => {
+            if !value.is_boolean() && !value.is_null() {
+                return Err(error::Error::BadRequest(format!(
+                    "{STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING} setting expected to be boolean"
+                )));
+            }
+        }
         HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING => {
             // Rejected at write time rather than at boot: a mistyped origin
             // matches no request, so it would silently block the very app it
@@ -1618,6 +1639,8 @@ pub async fn get_global_setting(
         // browser discovers the list by reading Access-Control-Allow-Origin off
         // a response.
         && key != HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING
+        // The route editor tells whoever picks a static website how it will be served.
+        && key != STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING
         && key != WS_BASE_URL_SETTING
         && key != INSTANCE_BANNER_SETTING
         // The token form reads it to stop offering expirations the server would shorten.
@@ -1629,6 +1652,9 @@ pub async fn get_global_setting(
         // A devops editing a worker group reads it to know whether a fairness reserve would
         // ever pull a job.
         && key != WORKSPACE_FAIRNESS_ENABLED_SETTING
+        // The Python editor lints a script against the version it runs on, which falls back
+        // to this one when the script names none.
+        && key != INSTANCE_PYTHON_VERSION_SETTING
     {
         require_super_admin(&db, &authed).await?;
     }
@@ -1643,6 +1669,20 @@ pub async fn get_global_setting(
         .map(|x| x.value);
 
     let mut value = value.unwrap_or(serde_json::Value::Null);
+    if key == INSTANCE_PYTHON_VERSION_SETTING {
+        // The editor lints against the version a worker runs, which takes the forced variable
+        // over the stored value and the plain variable when nothing is stored. This reads the
+        // server's environment, which deployments set the same as the workers'.
+        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        if let Some(v) = env("FORCE_INSTANCE_PYTHON_VERSION").or_else(|| {
+            value
+                .is_null()
+                .then(|| env("INSTANCE_PYTHON_VERSION"))
+                .flatten()
+        }) {
+            value = serde_json::Value::String(v);
+        }
+    }
     if !reveal.dangerously_reveal_secrets {
         instance_config::redact_setting_secrets(&key, &mut value);
     }
@@ -2381,8 +2421,7 @@ async fn setup_custom_instance_pg_database_inner(
              GRANT CREATE ON SCHEMA public TO custom_instance_user;
              GRANT CREATE ON DATABASE \"{dbname}\" TO custom_instance_user;
              ALTER DEFAULT PRIVILEGES IN SCHEMA public
-                 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO custom_instance_user;
-             ALTER ROLE custom_instance_user CREATEROLE;"
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO custom_instance_user;"
         ))
         .await
         .map_err(|e| {

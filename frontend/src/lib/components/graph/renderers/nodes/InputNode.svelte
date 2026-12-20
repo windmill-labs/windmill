@@ -76,12 +76,7 @@
 	)
 </script>
 
-<DiffActionBar
-	moduleId="Input"
-	moduleAction={data.moduleAction}
-	{diffManager}
-	flowStore={flowEditorContext?.flowStore}
-/>
+<DiffActionBar moduleId="Input" moduleAction={data.moduleAction} {diffManager} />
 
 <NodeWrapper wrapperClass="group/input">
 	{#snippet children()}
@@ -91,7 +86,6 @@
 			>
 				<InsertModulePopover
 					disableAi={data.disableAi}
-					allowTrigger
 					kind="preprocessor"
 					on:new={(e) => {
 						data?.eventHandlers.insert({

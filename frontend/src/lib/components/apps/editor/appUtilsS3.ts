@@ -65,7 +65,9 @@ export function computeS3FileInputPolicy(s3Config: any, app: App) {
 
 	const allow_user_resources =
 		(resourceInput?.type === 'evalv2' && resourceInput?.allowUserResources) ?? false
-	let file_key_regex = '^.*$'
+	// Without a template the component names the file by its own name, at the storage root. A
+	// template whose result cannot be told in advance admits any key.
+	let file_key_regex = '^[^/]+$'
 	if (pathTemplateInput) {
 		if (pathTemplateInput.type === 'static') {
 			file_key_regex = staticToRegex(pathTemplateInput.value)
@@ -74,6 +76,8 @@ export function computeS3FileInputPolicy(s3Config: any, app: App) {
 			checkIfEvalIsStringWithFilename(pathTemplateInput)
 		) {
 			file_key_regex = filenameExprToRegex(pathTemplateInput.expr)
+		} else {
+			file_key_regex = '^.*$'
 		}
 	}
 

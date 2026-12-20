@@ -11,7 +11,7 @@ use crate::{
         add_user_to_body, common_outbound_headers, credential_header, ProxyBuildArgs, ProxyRequest,
     },
     query_builder::{BuildRequestArgs, ParsedResponse, QueryBuilder, StreamEventSink},
-    sse::{AnthropicSSEParser, SSEParser},
+    sse::{AnthropicSSEParser, AnthropicUsage, SSEParser},
     types::*,
     utils::{collect_system_prompt, extract_text_content, should_use_structured_output_tool},
 };
@@ -786,10 +786,7 @@ impl QueryBuilder for AnthropicQueryBuilder {
         // when content_block_stop is received
 
         // Convert Anthropic usage to TokenUsage
-        let usage = anthropic_usage.map(|u| {
-            TokenUsage::from_input_output(u.input_tokens, u.output_tokens)
-                .with_cache_beside_input(u.cache_read_input_tokens, u.cache_creation_input_tokens)
-        });
+        let usage = anthropic_usage.map(AnthropicUsage::to_token_usage);
 
         Ok(ParsedResponse::Text {
             content: if accumulated_content.is_empty() {
@@ -941,7 +938,7 @@ async fn request_federated_token(
 
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::retry::read_error_body(response).await;
         // Anthropic answers every denied assertion with the same opaque 401; the
         // reason is only recorded in the Console's authentication history.
         let hint = if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -954,14 +951,11 @@ async fn request_federated_token(
         )));
     }
 
-    let token = response
-        .json::<FederatedTokenResponse>()
-        .await
-        .map_err(|e| {
-            Error::internal_err(format!(
-                "Failed to parse the Anthropic token exchange response: {e}"
-            ))
-        })?;
+    let token = crate::retry::read_json_capped::<FederatedTokenResponse>(
+        response,
+        "Anthropic token exchange",
+    )
+    .await?;
     Ok(FederatedAccessToken::new(
         token.access_token,
         std::time::Duration::from_secs(token.expires_in),
@@ -1034,6 +1028,7 @@ mod tests {
             custom_headers: HashMap::new(),
             request_overrides: Default::default(),
             windmill_ai_proxy: false,
+            instance_headers: true,
         }
     }
 

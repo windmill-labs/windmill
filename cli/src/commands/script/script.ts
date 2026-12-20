@@ -1047,6 +1047,7 @@ async function createScript(
           `${req.status} - ${req.statusText} - ${await req.text()}`
         );
       }
+      logDeployWarnings(body.path, req);
     } catch (e: any) {
       throw Error(
         `Script creation for ${body.path} with parent ${
@@ -1086,9 +1087,24 @@ async function createScript(
         } - ${await req.text()} `
       );
     }
+    logDeployWarnings(body.path, req);
   }
   ciTestBatchDeployed("script", body.path);
   return performance.now() - start;
+}
+
+/** What the server saved the script without, such as a CI test reference it dropped. */
+function logDeployWarnings(path: string, res: Response) {
+  // Repeated headers arrive joined by ", "; the server percent-encodes each value's commas.
+  const raw = res.headers.get("x-windmill-warning");
+  if (!raw) return;
+  for (const part of raw.split(", ")) {
+    let msg = part;
+    try {
+      msg = decodeURIComponent(part);
+    } catch {}
+    log.warn(`${path}: ${msg}`);
+  }
 }
 
 /**

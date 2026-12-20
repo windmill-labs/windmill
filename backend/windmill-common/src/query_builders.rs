@@ -2118,12 +2118,20 @@ fn render_fk_ddl(
 
     let mut sql = String::from("CONSTRAINT ");
     let name_parts: Vec<&str> = std::iter::once(table_name)
-        .chain(source_cols_raw.iter().map(|c| &c[..c.len().min(10)]))
+        .chain(
+            source_cols_raw
+                .iter()
+                .map(|c| crate::utils::truncate_bytes(c, 10)),
+        )
         .chain(std::iter::once(target_table_raw.as_str()))
-        .chain(target_cols_raw.iter().map(|c| &c[..c.len().min(10)]))
+        .chain(
+            target_cols_raw
+                .iter()
+                .map(|c| crate::utils::truncate_bytes(c, 10)),
+        )
         .collect();
     let full_name = format!("fk_{} ", name_parts.join("_").replace('.', "_"));
-    let truncated = &full_name[..full_name.len().min(60)];
+    let truncated = crate::utils::truncate_bytes(&full_name, 60);
     sql.push_str(truncated);
 
     let source_quoted: Vec<String> = source_cols_raw.iter().map(|c| qi(c, db_type)).collect();

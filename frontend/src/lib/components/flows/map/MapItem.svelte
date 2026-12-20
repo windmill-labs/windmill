@@ -277,8 +277,7 @@
 					{moduleAction}
 					{menuItems}
 					label={`${
-						mod.summary ||
-						(mod.value.type == 'forloopflow' ? 'For each item' : 'While loop')
+						mod.summary || (mod.value.type == 'forloopflow' ? 'For each item' : 'While loop')
 					}  ${mod.value.parallel ? '(parallel)' : ''} ${
 						mod.value.skip_failures
 							? mod.value.failure_threshold?.type === 'static'
@@ -389,7 +388,7 @@
 								: undefined) ||
 						(`path` in mod.value ? mod.value.path : undefined) ||
 						(mod.value.type === 'rawscript'
-							? (defaultScriptLanguages[mod.value.language] ?? prettyLanguage(mod.value.language))
+							? `${defaultScriptLanguages[mod.value.language] ?? prettyLanguage(mod.value.language)} script`
 							: 'To be defined')}
 					path={`path` in mod.value ? mod.value.path : ''}
 					pathHref={mod.value.type === 'script' && mod.value.path

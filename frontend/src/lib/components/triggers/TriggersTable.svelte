@@ -56,14 +56,7 @@
 <div class="flex flex-col gap-1">
 	<div class="flex justify-start px-2 py-1">
 		<AddTriggersButton {onAddDraftTrigger} {isEditor}>
-			<Button
-				aiId="add-trigger"
-				aiDescription="Add a new trigger"
-				unifiedSize="sm"
-				nonCaptureEvent
-				variant="default"
-				startIcon={{ icon: Plus }}
-			>
+			<Button unifiedSize="sm" nonCaptureEvent variant="default" startIcon={{ icon: Plus }}>
 				Add trigger
 			</Button>
 		</AddTriggersButton>
@@ -99,8 +92,6 @@
 		<ListRow
 			class={twMerge('py-2', selectedTrigger === index && 'bg-surface-accent-selected')}
 			onClick={() => onSelect(index)}
-			aiId={`trigger-${trigger.id}`}
-			aiDescription={`See ${trigger.type} triggers`}
 			subtitle={secondary}
 			trailing={!builtin && (trigger.isDraft || trigger.draftConfig) ? actions : undefined}
 		>

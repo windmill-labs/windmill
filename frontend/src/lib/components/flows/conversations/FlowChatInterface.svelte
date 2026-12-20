@@ -22,6 +22,8 @@
 	} from './agentAttachmentInput'
 	import { deepEqual } from 'fast-equals'
 	import FlowChatModelSettings from './FlowChatModelSettings.svelte'
+	import FlowChatMcpSettings from './FlowChatMcpSettings.svelte'
+	import { mcpInputLabel, mcpInputProvider, mcpSchemaInputs } from '../mcpPassedInputs'
 	import { pendingAgentApproval, type PendingAgentRequest } from '$lib/components/agentRequest'
 	import {
 		agentModelGap,
@@ -88,7 +90,7 @@
 			additionalInputsSchema?.['x-windmill-dyn-select-code'],
 			additionalInputsSchema?.['x-windmill-dyn-select-lang'],
 			path,
-			!$roleCaps.code
+			!$roleCaps.code || conversationKind === 'deployed'
 		)
 	)
 
@@ -137,6 +139,19 @@
 	const showModelButton = $derived(showsModelButton(modelWiring))
 
 	const inFlowTest = $derived(conversationKind === 'test' && subject === 'flow')
+	const mcpInputs = $derived(mcpSchemaInputs(additionalInputsSchema))
+	const mcpLabels = $derived(
+		Object.fromEntries(mcpInputs.map((name) => [name, mcpInputLabel(flowModules, name)]))
+	)
+	const mcpProviders = $derived(
+		Object.fromEntries(mcpInputs.map((name) => [name, mcpInputProvider(flowModules, name)]))
+	)
+	const mcpMissing = $derived(
+		mcpInputs.some(
+			(name) => !effectiveInputs[name] && additionalInputsSchema?.required?.includes(name)
+		)
+	)
+
 	let showInputsModal = $state(false)
 	let modalDraft = $state<Record<string, any>>({})
 
@@ -153,10 +168,17 @@
 	// Derived rather than seeded into `inputValues`: the schema arrives with the flow, which
 	// on the deployed page is after this mounts, and only what the reader actually chose
 	// belongs in storage. A stored value wins over the default, including a deliberate empty.
+	// Except an MCP input's: the run acts through that server with the reader's credentials, so
+	// only a server the reader picked counts, never one the flow's author set as its default.
 	const effectiveInputs = $derived({
-		...schemaDefaults(additionalInputsSchema),
+		...Object.fromEntries(
+			Object.entries(schemaDefaults(additionalInputsSchema)).filter(
+				([name]) => !mcpInputs.includes(name)
+			)
+		),
 		...inputValues
 	})
+	let mcpConsentPending = $state(false)
 
 	// What the run actually gets. The composer's own controls keep themselves consistent as
 	// they are used; this is where a pair that was never chosen through them — a stored
@@ -201,10 +223,10 @@
 				? undefined
 				: 'This workspace has no object storage, so files cannot be attached.',
 		workspace: () => workspace,
-		sendDisabled: () => !!disabledMessage,
+		sendDisabled: () => !!disabledMessage || mcpMissing || mcpConsentPending,
 		// The model controls only: a retry changes model when the reader did, but replays
 		// the run's own attachments rather than whatever the composer holds now.
-		inputsShownInComposer: () => composerOwnedInputs(modelWiring, undefined),
+		inputsShownInComposer: () => [...composerOwnedInputs(modelWiring, undefined), ...mcpInputs],
 		agentRequest: () => agentRequest
 	})
 	setChatViewHost(chatHost)
@@ -238,7 +260,7 @@
 	// edit itself.
 	const modalSchema = $derived.by(() => {
 		if (!additionalInputsSchema) return undefined
-		const promoted = new Set(composerOwnedInputs(modelWiring, attachmentsTarget))
+		const promoted = new Set([...composerOwnedInputs(modelWiring, attachmentsTarget), ...mcpInputs])
 		const properties = Object.fromEntries(
 			Object.entries(additionalInputsSchema.properties ?? {}).filter(([key]) => !promoted.has(key))
 		)
@@ -394,6 +416,18 @@
 			{workspace}
 		/>
 	{/if}
+	{#if mcpInputs.length > 0}
+		<FlowChatMcpSettings
+			inputs={mcpInputs}
+			labels={mcpLabels}
+			providers={mcpProviders}
+			values={effectiveInputs}
+			setValue={setInputValue}
+			{workspace}
+			{subject}
+			onConsentPending={(pending) => (mcpConsentPending = pending)}
+		/>
+	{/if}
 	{@render extraSettings?.()}
 {/snippet}
 
@@ -413,16 +447,18 @@
 		bind:scrollElement
 		onTranscriptScroll={handleTranscriptScroll}
 		pastChats={[]}
-		diffMode={false}
 		selectedContext={[]}
 		availableContext={[]}
 		hideHeader
 		hideModeSelector
 		{wideLayout}
 		{emptyHint}
-		footerSettings={modalSchema || showModelButton || extraSettings ? footerSettings : undefined}
+		footerSettings={modalSchema || showModelButton || extraSettings || mcpInputs.length > 0
+			? footerSettings
+			: undefined}
 		placeholder={$roleCaps.run ? `Send a message to run the ${subject}` : 'Read-only conversation'}
 		disabled={!!disabledMessage}
+		sendBlockedReason={mcpMissing ? 'Pick your MCP server below to send' : undefined}
 		{disabledMessage}
 		loadPastChat={() => {}}
 		deletePastChat={() => {}}

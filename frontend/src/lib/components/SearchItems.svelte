@@ -9,9 +9,17 @@
 		f: (item: any) => string
 		filteredItems: (any & { marked: string })[] | undefined
 		opts?: uFuzzy.Options
+		defer?: boolean
 	}
 
-	let { filter = '', items, f, filteredItems = $bindable(), opts = {} }: Props = $props()
+	let {
+		filter = '',
+		items,
+		f,
+		filteredItems = $bindable(),
+		opts = {},
+		defer = true
+	}: Props = $props()
 
 	let uf = new uFuzzy(untrack(() => opts))
 
@@ -56,6 +64,8 @@
 	let plaintextItems = $derived(items?.map((item) => f(item)) ?? [])
 
 	$effect.pre(() => {
-		plaintextItems && filter != undefined && setTimeout(() => untrack(() => filterItems()), 0)
+		if (!plaintextItems || filter == undefined) return
+		if (defer) setTimeout(() => untrack(filterItems), 0)
+		else untrack(filterItems)
 	})
 </script>

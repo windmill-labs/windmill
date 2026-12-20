@@ -644,10 +644,18 @@ fn jwt_scopes_for_proxied_route(
     method: &str,
     route_path: &str,
 ) -> BackendResult<Option<Vec<String>>> {
+    // A tag filter is not an authority the route layer reads, so it is kept on whatever JWT
+    // is minted: the job handlers apply it.
+    let tag_filters: Vec<String> = caller_scopes
+        .unwrap_or_default()
+        .iter()
+        .filter(|x| x.starts_with("if_jobs:filter_tags:"))
+        .cloned()
+        .collect();
     let caller_restricted =
         caller_scopes.is_some_and(|s| s.iter().any(|x| !x.starts_with("if_jobs:filter_tags:")));
     if !caller_restricted {
-        return Ok(None);
+        return Ok((!tag_filters.is_empty()).then_some(tag_filters));
     }
     if windmill_api_auth::scopes::check_scopes_for_route(caller_scopes, route_path, method).is_ok()
     {
@@ -670,6 +678,7 @@ fn jwt_scopes_for_proxied_route(
             scopes.extend(extras.iter().map(|s| (*s).to_string()));
         }
     }
+    scopes.extend(tag_filters);
     Ok(Some(scopes))
 }
 
@@ -907,17 +916,20 @@ mod tests {
     }
 
     #[test]
-    fn proxy_jwt_unscoped_caller_keeps_none() {
-        // No scopes, or filter-tags-only, is treated as unscoped -> unscoped JWT.
+    fn proxy_jwt_keeps_the_caller_tag_filter() {
         assert_eq!(
             jwt_scopes_for_proxied_route(None, "GET", "/api/w/ws/variables/get/u/a/b").unwrap(),
             None
         );
         let ft = scopes(&["if_jobs:filter_tags:foo"]);
         assert_eq!(
-            jwt_scopes_for_proxied_route(Some(&ft), "GET", "/api/w/ws/variables/get/u/a/b")
-                .unwrap(),
-            None
+            jwt_scopes_for_proxied_route(Some(&ft), "GET", "/api/w/ws/jobs_u/get/x").unwrap(),
+            Some(ft.clone())
+        );
+        let minted = scopes(&["mcp:endpoints:getJob", "if_jobs:filter_tags:foo"]);
+        assert_eq!(
+            jwt_scopes_for_proxied_route(Some(&minted), "GET", "/api/w/ws/jobs_u/get/x").unwrap(),
+            Some(scopes(&["jobs:read", "if_jobs:filter_tags:foo"]))
         );
     }
 

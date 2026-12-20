@@ -9,7 +9,8 @@ import {
 	Timer,
 	Zap,
 	LayoutDashboard,
-	MousePointerClick
+	MousePointerClick,
+	Play
 } from 'lucide-svelte'
 import KafkaIcon from '$lib/components/icons/KafkaIcon.svelte'
 import { describeCron } from '$lib/utils/describeCron'
@@ -94,7 +95,6 @@ export type TriggerType =
 
 export const jobTriggerKinds: JobTriggerKind[] = [
 	'webhook',
-	'default_email',
 	'http',
 	'websocket',
 	'kafka',
@@ -112,7 +112,8 @@ export const jobTriggerKinds: JobTriggerKind[] = [
 	'asset',
 	'freshness',
 	'app',
-	'ui'
+	'ui',
+	'job'
 ]
 
 export type Trigger = {
@@ -165,13 +166,14 @@ export const triggerIconMap = {
 	google: GoogleIcon,
 	github: GithubIcon,
 	// Job-attribution-only kinds (no trigger CRUD page): the pipeline asset cascade,
-	// the freshness watchdog and app-component runs. Needed so the Runs filter and job
-	// detail render these trigger kinds instead of a blank label / no icon. `ui` is
-	// mapped ahead of the backend stamping it, so the day it does nothing renders blank.
+	// the freshness watchdog, app-component runs, browser runs and runs started by another
+	// job. Needed so the Runs filter and job detail render these trigger kinds instead of a
+	// blank label / no icon.
 	asset: Zap,
 	freshness: Timer,
 	app: LayoutDashboard,
-	ui: MousePointerClick
+	ui: MousePointerClick,
+	job: Play
 }
 
 /**
@@ -209,7 +211,7 @@ export const triggerDisplayNamesMap = {
 	email: 'Email',
 	poll: 'Scheduled Poll',
 	webhook: 'Webhook',
-	default_email: 'Default Email',
+	default_email: 'Built-in email',
 	cli: 'CLI',
 	nextcloud: 'Nextcloud',
 	google: 'Google',
@@ -217,10 +219,11 @@ export const triggerDisplayNamesMap = {
 	asset: 'Asset cascade',
 	freshness: 'Freshness',
 	app: 'App',
-	ui: 'UI'
-	// `asset` / `freshness` / `app` / `ui` are job-attribution-only (JobTriggerKind,
+	ui: 'UI',
+	job: 'Job'
+	// `asset` / `freshness` / `app` / `ui` / `job` are job-attribution-only (JobTriggerKind,
 	// not TriggerType) — hence the union in the satisfies below.
-} as const satisfies Record<TriggerType | 'asset' | 'freshness' | 'app' | 'ui', string>
+} as const satisfies Record<TriggerType | 'asset' | 'freshness' | 'app' | 'ui' | 'job', string>
 
 /** What the triggers panel calls each kind: in its list, its add menu and its breadcrumb. */
 export const triggerKindLabels: Record<TriggerType, string> = {

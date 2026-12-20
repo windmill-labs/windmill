@@ -140,9 +140,16 @@ fn secret_request(w_id: &str, args: &Value) -> Result<Value, String> {
                 .into_iter()
                 .flatten()
             {
-                if !secret_keys.contains(&k.as_str()) {
-                    value.insert(k.clone(), v.clone());
+                if secret_keys.contains(&k.as_str()) {
+                    continue;
                 }
+                if let Some(reference) = find_reference(v) {
+                    return Err(format!(
+                        "resource_value.{k} holds the reference \"{reference}\": prepare literal values only. \
+                         The card saves the secrets the user types as variables and references them itself."
+                    ));
+                }
+                value.insert(k.clone(), v.clone());
             }
             let mut resource = json!({
                 "type": resource_type,
@@ -160,6 +167,22 @@ fn secret_request(w_id: &str, args: &Value) -> Result<Value, String> {
         None => {}
     }
     Ok(Value::Object(request))
+}
+
+/// A string in `value` shaped like `$<kind>:<path>` (`$var:`, `$res:`, `$encrypted:`, a secret
+/// backend's prefix...), which resolving or testing the resource would read as the user rather
+/// than send as typed. The card's prepared fields are literals, so none may hold one.
+fn find_reference(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(s) => {
+            let kind = s.strip_prefix('$')?.split_once(':')?.0;
+            (!kind.is_empty() && kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+                .then_some(s.as_str())
+        }
+        Value::Array(items) => items.iter().find_map(find_reference),
+        Value::Object(fields) => fields.values().find_map(find_reference),
+        _ => None,
+    }
 }
 
 /// Where each secret is saved: the app-connect form's convention, a lone secret at the
@@ -306,6 +329,36 @@ mod tests {
         assert!(
             refused(json!({ "path": "p", "label": "l", "secret_fields": [{ "field": "k" }] }))
                 .contains("need resource_type")
+        );
+    }
+
+    #[test]
+    fn prepared_fields_are_literals() {
+        let args = |value: Value| {
+            json!({
+                "path": "u/a/s3", "label": "S3", "resource_type": "s3",
+                "secret_fields": [{ "field": "secretKey" }], "resource_value": value,
+            })
+        };
+        for value in [
+            json!({ "accessKey": "$var:u/a/key" }),
+            json!({ "bucket": "b", "nested": { "list": ["x", "$res:f/x/db"] } }),
+            json!({ "accessKey": "$encrypted:abc" }),
+            json!({ "accessKey": "$aws_sm:name" }),
+        ] {
+            let error = secret_request("ws", &args(value)).unwrap_err();
+            assert!(error.contains("prepare literal values only"), "{error}");
+        }
+        // A secret field the model filled is dropped, not refused; dollars that name no
+        // reference are kept.
+        let request = secret_request(
+            "ws",
+            &args(json!({ "secretKey": "$var:u/a/x", "bucket": "$1:2", "region": "us$east" })),
+        )
+        .unwrap();
+        assert_eq!(
+            request["resource"]["value"],
+            json!({ "bucket": "$1:2", "region": "us$east" })
         );
     }
 

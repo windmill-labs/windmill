@@ -16,7 +16,7 @@
 
 	let {
 		path,
-		emailDomain = null,
+		emailDomain,
 		captureInfo = undefined,
 		captureLoading = false
 	}: Props = $props()
@@ -49,8 +49,10 @@
 		{#snippet description()}
 			Send an email to this test address while listening.
 		{/snippet}
-		<Label label="Test email address" disabled={!captureInfo.active}>
-			<ClipboardPanel content={captureEmail} disabled={!captureInfo.active} />
-		</Label>
+		{#if emailDomain !== null}
+			<Label label="Test email address" disabled={!captureInfo.active}>
+				<ClipboardPanel content={captureEmail} disabled={!captureInfo.active} />
+			</Label>
+		{/if}
 	</CaptureSection>
 {/if}

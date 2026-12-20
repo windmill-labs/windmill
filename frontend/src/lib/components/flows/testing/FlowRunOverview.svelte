@@ -47,20 +47,13 @@ whole: how it ended, what it returned, where the time went, its logs.
 
 	interface Props {
 		noEditor?: boolean
-		/** The editor's: the graph, whose pending AI changes the Inputs row reviews. */
-		flowModuleSchemaMap?: import('../map/FlowModuleSchemaMap.svelte').default
 		/** The editor's: the inputs can be filled but their fields not changed. */
 		disabledInputs?: boolean
 		/** Opens the Inputs row and brings it into view, as the graph's input node asks. */
 		openInputs?: boolean
 	}
 
-	let {
-		noEditor = false,
-		flowModuleSchemaMap,
-		disabledInputs = false,
-		openInputs = false
-	}: Props = $props()
+	let { noEditor = false, disabledInputs = false, openInputs = false }: Props = $props()
 
 	const session = getFlowTestSession()
 	const hover = new MediaQuery('(hover: hover)')
@@ -256,7 +249,7 @@ whole: how it ended, what it returned, where the time went, its logs.
 		{/snippet}
 		<div class="flex flex-col gap-3 px-4 py-2">
 			{#if !viewing}
-				<FlowDraftDetails {noEditor} {flowModuleSchemaMap} {disabledInputs} {openInputs} />
+				<FlowDraftDetails {noEditor} {disabledInputs} {openInputs} />
 			{/if}
 			{#if job}
 				<!-- The run comes last, so the details and the test inputs above it stay in place as

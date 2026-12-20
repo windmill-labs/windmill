@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.path FROM app a\n         WHERE a.id = $1 AND a.workspace_id = $2\n           AND EXISTS (SELECT 1 FROM app_version av WHERE av.id = $3 AND av.app_id = a.id)\n         FOR UPDATE OF a",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "path",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "dc64a4934ace3a986170600b372d4c80aebec7cdfe3d150b45098bfe394186cb"
+}

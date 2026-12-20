@@ -19,7 +19,7 @@
 	import FlowEditorPanel from '$lib/components/flows/content/FlowEditorPanel.svelte'
 	import AgentEditorModal from '$lib/components/flows/content/AgentEditorModal.svelte'
 	import { deepEqual } from 'fast-equals'
-	import { findModuleInFlow } from '$lib/components/flows/flowDiff'
+	import { findModuleInFlow } from '$lib/components/flows/flowTree'
 	import { page } from '$app/state'
 	import { isFromWindowEmbedder } from '$lib/utils/embedderMessage'
 	import { userStore, workspaceStore } from '$lib/stores'
@@ -113,7 +113,6 @@
 		insertButtonOpen: writable(false),
 		executionCount: writable(0),
 		flowInputEditorState: writable<FlowInputEditorState>(),
-		currentEditor: writable(undefined),
 		modulesTestStates: new ModulesTestStates(),
 		outputPickerOpenFns: {},
 		savedOnBehalfOfEmail: writable<string | undefined>(undefined),

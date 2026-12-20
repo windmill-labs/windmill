@@ -93,7 +93,13 @@ pub async fn eval_timeout(
 
         match result {
             Ok(v) => return Ok(v),
-            Err(e) if attempts < 2 && e.to_string().contains("took too long") => {
+            // A transient stop (no helper free, or reading results took the time) is tried
+            // again; an expression stopped at its own limit fails its step at once.
+            Err(e)
+                if attempts < 2
+                    && !windmill_jseval::is_time_limit(&e)
+                    && e.to_string().contains("took too long") =>
+            {
                 attempts += 1;
                 tracing::warn!(
                     "js eval timed out (attempt {}/3), retrying in 5s: {}",
@@ -189,12 +195,12 @@ pub fn add_step_context(
 }
 
 #[cfg(feature = "deno_core")]
-pub fn transpile_ts(expr: String) -> anyhow::Result<String> {
-    windmill_runtime_nativets::transpile_ts(expr)
+pub async fn transpile_ts(workspace_id: &str, code: &str) -> anyhow::Result<String> {
+    windmill_runtime_nativets::transpile_ts_for(workspace_id, code).await
 }
 
 #[cfg(not(feature = "deno_core"))]
-pub fn transpile_ts(_expr: String) -> anyhow::Result<String> {
+pub async fn transpile_ts(_workspace_id: &str, _code: &str) -> anyhow::Result<String> {
     Ok("require deno".to_string())
 }
 

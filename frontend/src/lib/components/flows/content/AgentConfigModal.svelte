@@ -84,7 +84,7 @@ is that one, since both answer the same question about what an assistant can see
 			case 'flow':
 				return `Flow ${value.path ?? ''}`.trim()
 			case 'rawscript':
-				return 'Inline script'
+				return 'Script in this agent'
 			case 'aiagent':
 				return 'Agent'
 			default:

@@ -1,7 +1,7 @@
 import type { Flow, FlowValue } from '$lib/gen'
 import { cleanValueProperties, orderedJsonStringify, type Value } from '$lib/utils'
-import { computeFlowModuleDiff, findModuleInFlow, hasInputSchemaChanged } from './flowDiff'
-import { collectFlowNodes } from './flowTree'
+import { computeFlowModuleDiff, hasInputSchemaChanged } from './flowDiff'
+import { collectFlowNodes, findModuleInFlow } from './flowTree'
 import { describeStepChange } from './stepReview'
 
 // Bun emits both {} and {"dependencies": {}} for scripts with no dependencies.

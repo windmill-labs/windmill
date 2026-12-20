@@ -680,16 +680,12 @@ pub async fn handle_dependency_job(
                 let db2 = db.clone();
                 let w_id2 = w_id.to_string();
                 let script_path2 = script_path.to_string();
-                let email2 = job.permissioned_as_email.clone();
-                let username2 = job.created_by.clone();
                 tokio::spawn(async move {
                     if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_after_lock(
                         &db2,
                         &w_id2,
                         &script_path2,
                         triggered_by_relative_import,
-                        &email2,
-                        &username2,
                     )
                     .await
                     {
@@ -2605,7 +2601,8 @@ async fn lock_modules_app(
                                 }
                             } else if modules.is_none()
                                 && v.get("lock")
-                                    .is_some_and(|x| !x.as_str().unwrap().trim().is_empty())
+                                    .and_then(|x| x.as_str())
+                                    .is_some_and(|s| !s.trim().is_empty())
                             {
                                 if skip_creating_new_lock(&language, &content)
                                     && (MIN_VERSION_SUPPORTS_DEBOUNCING_V2.met().await
@@ -3248,8 +3245,6 @@ async fn ansible_dep(
     token: &str,
     base_internal_url: &str,
 ) -> std::result::Result<String, Error> {
-    use windmill_parser_yaml::add_versions_to_requirements_yaml;
-
     use crate::ansible_executor::{
         create_ansible_cfg, get_collection_locks, get_git_ssh_cmd, get_role_locks,
         install_galaxy_collections,
@@ -3346,8 +3341,12 @@ async fn ansible_dep(
             (HashMap::new(), String::new())
         };
 
-        let (reqs_yaml, logs3) =
-            add_versions_to_requirements_yaml(&collections, &role_versions, &collection_versions)?;
+        let (reqs_yaml, logs3) = windmill_parse_helper::add_versions_to_requirements_yaml_blocking(
+            &windmill_parse_helper::ParseCtx::NONE,
+            &collections,
+            &role_versions,
+            &collection_versions,
+        )?;
 
         let logs = format!("\n{logs1}\n{logs2}\n{logs3}\n");
 
@@ -3629,7 +3628,10 @@ async fn capture_dependency_job(
 
             #[cfg(feature = "python")]
             {
-                let (_logs, reqs, _) = windmill_parser_yaml::parse_ansible_reqs(job_raw_code)?;
+                let (_logs, reqs, _) = windmill_parse_helper::ansible_requirements_blocking(
+                    &windmill_parse_helper::ParseCtx::NONE,
+                    job_raw_code,
+                )?;
 
                 ansible_dep(
                     reqs.unwrap_or_default(),

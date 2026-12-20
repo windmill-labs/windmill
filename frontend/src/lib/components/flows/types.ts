@@ -6,15 +6,12 @@ import type WorkspaceScriptSettingsDrawer from './content/WorkspaceScriptSetting
 import type FlowEditorDrawer from './content/FlowEditorDrawer.svelte'
 import type { FlowState } from './flowState'
 import type { FlowBuilderWhitelabelCustomUi } from '../custom_ui'
-import type Editor from '../Editor.svelte'
-import type SimpleEditor from '../SimpleEditor.svelte'
 import type { StateStore } from '$lib/utils'
 import type { StepsInputArgs } from './stepsInputArgs.svelte'
 import type { Asset, AssetWithAccessType } from '../assets/lib'
 import type S3FilePicker from '../S3FilePicker.svelte'
 import type ResourceEditorDrawer from '../ResourceEditorDrawer.svelte'
 import type { ModulesTestStates } from '../modulesTest.svelte'
-import type { ButtonProp } from '$lib/components/diffEditorTypes'
 
 import type { SelectionManager } from '../graph/selectionUtils.svelte'
 import type { FlowPanelPreference } from './panelPlacement'
@@ -51,24 +48,6 @@ export type FlowInputSourceRequest =
 
 export type FlowInputEditorState = FlowInputSourceRequest | { action: 'add' } | undefined
 
-export type CurrentEditor =
-	| ((
-			| {
-					type: 'script'
-					editor: Editor
-					showDiffMode: () => void
-					hideDiffMode: () => void
-					diffMode: boolean
-					lastDeployedCode: string | undefined
-					setDiffOriginal?: (code: string) => void
-					setDiffButtons?: (buttons: ButtonProp[]) => void
-			  }
-			| { type: 'iterator'; editor: SimpleEditor }
-	  ) & {
-			stepId: string
-	  })
-	| undefined
-
 export type FlowEditorContext = {
 	overview?: {
 		deployed: () => boolean
@@ -93,13 +72,14 @@ export type FlowEditorContext = {
 		aiSource: () => import('../sessions/OpenInSessionButton.svelte').OpenInSessionSource | undefined
 	}
 	selectionManager: SelectionManager
-	currentEditor: Writable<CurrentEditor>
 	previewArgs: StateStore<Record<string, any>>
 	scriptEditorDrawer: Writable<ScriptEditorDrawer | undefined>
 	workspaceScriptSettingsDrawer: Writable<WorkspaceScriptSettingsDrawer | undefined>
 	flowEditorDrawer: Writable<FlowEditorDrawer | undefined>
 	history: History<OpenFlow>
 	pathStore: Writable<string>
+	// The draft's storage path survives edits to its display path. Undefined after unmount.
+	getStoragePath?: () => string | undefined
 	flowStore: StateStore<ExtendedOpenFlow>
 	flowInputEditorState: Writable<FlowInputEditorState>
 	flowStateStore: StateStore<FlowState>
@@ -126,6 +106,7 @@ export type FlowEditorContext = {
 	// Where the deployed flow is, which a path change in its settings moves it from on deploy.
 	// Undefined before the first deploy. Getter for reactivity.
 	deployedPath?: () => string | undefined
+	canWriteFlow?: () => boolean
 	// The agent whose editor hosts this flow, when one does. An agent editor hosts its flow under
 	// that agent's own path, so `pathStore` alone cannot say whether a step belongs to a flow or to
 	// an agent being edited — a flow and a resource may share a path string.

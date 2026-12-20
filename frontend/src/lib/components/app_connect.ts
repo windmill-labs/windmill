@@ -53,32 +53,35 @@ export const apiTokenApps: Record<
 	}
 }
 
-export function linkedSecretValue(x: string) {
-	let r = 0
-	let lowerCasedX = x.toLowerCase()
-	if (lowerCasedX.includes('secret')) {
-		r += 10
-	}
-	if (lowerCasedX.includes('password')) {
-		r += 5
-	}
-	if (lowerCasedX.includes('private')) {
-		r += 4
-	}
-	if (lowerCasedX.includes('key')) {
-		r += 3
-	}
-	if (lowerCasedX.includes('token')) {
-		r += 2
-	}
-	if (lowerCasedX.includes('pass')) {
-		r += 1
-	}
-	return r
-}
+const SECRET_NAME = /secret|password|passphrase|token|private_?key|api_?key/i
+// A bare `key` is the credential of a type that has nothing else (`azure_blob`, `supabase`),
+// and the public half of one that does (`trello`'s `key` beside its `token`, `s3`'s `accessKey`).
+const WEAK_SECRET_NAME = /key|pass/i
+// Identifiers and public halves of a credential: `private_key_id`, `tokenId`, `public_key`,
+// `token_uri`, `api_key_header` name a secret's neighbour, not the secret. `Id` is matched
+// case-sensitively so `paid` or `valid` stay secrets.
+const NOT_SECRET_NAME = /public|header|type|endpoint|ur[il]$/i
+const ID_SUFFIX = /(_id|Id|ID)$/
 
-export function forceSecretValue(resourceType: string): string | undefined {
-	if (resourceType == 'git_repository') {
-		return 'url'
-	}
+/** Fields stored in a secret variable unless the user turns them off. Most hub types do not set
+ * `password: true`, so a name that reads as a credential counts too; a flagged field always does,
+ * whatever its name. Every string field can still be toggled by hand. */
+export function defaultSecretFields(
+	resourceType: string,
+	props: Record<string, { type?: string; password?: boolean } | undefined>
+): string[] {
+	// A type with one known credential keeps it alone, so its secret stays the same-path variable
+	// that is deleted and renamed with the resource.
+	const forced = resourceType == 'git_repository' ? 'url' : apiTokenApps[resourceType]?.linkedSecret
+	if (forced && props[forced]?.type == 'string') return [forced]
+	const fields = Object.entries(props).filter(([, p]) => p?.type == 'string')
+	const named = (re: RegExp) =>
+		fields
+			.filter(([k]) => re.test(k) && !NOT_SECRET_NAME.test(k) && !ID_SUFFIX.test(k))
+			.map(([k]) => k)
+	const strong = fields
+		.filter(([, p]) => p?.password)
+		.map(([k]) => k)
+		.concat(named(SECRET_NAME))
+	return [...new Set(strong.length ? strong : named(WEAK_SECRET_NAME))]
 }

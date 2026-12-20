@@ -631,6 +631,7 @@
 				{lightHeader}
 				displayType={displayType &&
 					(!fieldHeaderActions || type !== 'string' || !!format || !!contentEncoding)}
+				deprecated={extra?.deprecated === true}
 				labelClass={twMerge(lightHeaderFont ? '!font-normal text-primary' : '', css?.label?.class)}
 			/>
 			<div

@@ -1,27 +1,25 @@
 <script lang="ts">
+	import { createEventDispatcher } from 'svelte'
 	import { Wand2 } from 'lucide-svelte'
-	import { Button } from '$lib/components/common'
+	import StepPickerRow from '../pickers/StepPickerRow.svelte'
 
-	let { onGenerate }: { onGenerate: (language: 'bun' | 'python3') => void } = $props()
+	interface Props {
+		funcDesc: string
+		selected: boolean
+		lang: string
+	}
+
+	let { funcDesc, selected, lang }: Props = $props()
+	const dispatch = createEventDispatcher()
 </script>
 
-<div
-	class="flex flex-wrap gap-1 items-center px-2 py-1 border-t"
-	role="group"
-	aria-label="Generate a script with AI"
->
-	<Wand2 size={16} class="text-ai max-sm:hidden" />
-	<span class="text-xs text-primary mr-auto">Generate with AI</span>
-	<div class="flex gap-1">
-		<Button
-			unifiedSize="sm"
-			aria-label="Generate TypeScript with AI"
-			onClick={() => onGenerate('bun')}>TypeScript</Button
-		>
-		<Button
-			unifiedSize="sm"
-			aria-label="Generate Python with AI"
-			onClick={() => onGenerate('python3')}>Python</Button
-		>
-	</div>
-</div>
+<StepPickerRow
+	value={lang}
+	label={`Generate "${funcDesc}" in ${lang}`}
+	title="Generate a {lang} script"
+	description="Windmill AI uses your search text as instructions to write a {lang} script for this flow."
+	secondary
+	{selected}
+	icon={{ icon: Wand2, classes: 'text-ai' }}
+	onSelect={() => dispatch('click')}
+/>

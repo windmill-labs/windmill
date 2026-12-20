@@ -6,51 +6,21 @@
 	import type { Placement } from '@floating-ui/core'
 
 	interface Props {
-		allowTrigger?: boolean
-		funcDesc?: string
 		kind?: 'script' | 'trigger' | 'preprocessor' | 'failure'
 		placement?: Placement
 		disableAi?: boolean
 		trigger: import('svelte').Snippet
-		triggerLabel?: string
 		gutter?: number
 	}
 
-	let {
-		funcDesc = $bindable(''),
-		kind = 'script',
-		disableAi = false,
-		trigger: triggerSnippet,
-		triggerLabel,
-		allowTrigger = false,
-		gutter = 0
-	}: Props = $props()
+	let { kind = 'script', disableAi = false, trigger: triggerSnippet, gutter = 0 }: Props = $props()
 
 	const portalTarget = overlayPortalTarget('#flow-editor')
-
-	let popover: Popover
-
-	const labels = {
-		script: 'Add step',
-		trigger: 'Add trigger script',
-		preprocessor: 'Add preprocessor',
-		failure: 'Add error handler'
-	}
-
-	export function open() {
-		popover.open()
-	}
-
-	$effect(() => {
-		!popover?.isOpened() && (funcDesc = '')
-	})
 </script>
 
 <Popover
-	bind:this={popover}
 	portal={portalTarget()}
-	triggerAttrs={{ 'aria-label': triggerLabel ?? labels[kind] }}
-	contentClasses="p-2 max-w-lg h-[480px] bg-surface"
+	contentClasses="p-2 max-w-lg h-[480px] has-[[data-step-home]]:h-auto flex flex-col bg-surface"
 	class="inline-block"
 	usePointerDownOutside
 	floatingConfig={{
@@ -58,9 +28,9 @@
 		strategy: 'absolute',
 		gutter,
 		overflowPadding: 16,
-		flip: true,
+		flip: false,
 		fitViewport: true,
-		overlap: false
+		overlap: true
 	}}
 >
 	{#snippet trigger()}
@@ -71,9 +41,11 @@
 			on:close={() => close()}
 			on:insert
 			on:new
+			on:new={close}
 			on:pickFlow
+			on:pickFlow={close}
 			on:pickScript
-			{allowTrigger}
+			on:pickScript={close}
 			{kind}
 			{disableAi}
 		/>

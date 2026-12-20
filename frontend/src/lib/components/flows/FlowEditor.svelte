@@ -10,7 +10,8 @@
 	import type { OpenInSessionSource } from '$lib/components/sessions/OpenInSessionButton.svelte'
 	import WindmillIcon from '../icons/WindmillIcon.svelte'
 	import { Skeleton, TabFade } from '../common'
-	import { getContext, onDestroy, onMount, setContext, untrack } from 'svelte'
+	import { getContext, onMount, setContext, tick, untrack } from 'svelte'
+	import { sendUserToast } from '$lib/toast'
 	import type { FlowEditorContext, FlowPanelDetachContext } from './types'
 	import { getOverlayHost } from '$lib/components/common/overlayHost.svelte'
 	import Portal from '$lib/components/Portal.svelte'
@@ -22,18 +23,16 @@
 	import type { PickableProperties } from '$lib/components/flows/previousResults'
 	import type { Flow, Job } from '$lib/gen'
 	import type { Trigger } from '$lib/components/triggers/utils'
-	import FlowAIChat from '../copilot/chat/flow/FlowAIChat.svelte'
 	import {
 		AIChatManager,
-		aiChatManager as singletonAiChatManager,
-		AIMode
+		aiChatManager as singletonAiChatManager
 	} from '../copilot/chat/AIChatManager.svelte'
+	import { chatMemoryId } from '../copilot/chat/global/core'
+	import { getEditorStoragePath } from '$lib/components/editorStoragePathContext'
+	import { ApiError } from '$lib/gen'
 	import type { GraphModuleState } from '../graph'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import type { ModulesTestStates } from '../modulesTest.svelte'
 	import type { StateStore } from '$lib/utils'
-	import type { FlowOptions } from '../copilot/chat/ContextManager.svelte'
-	import { extractAllModules } from '../copilot/chat/shared'
 	import { collectFlowNodes } from './flowTree'
 	import type { Snippet } from 'svelte'
 	import { Button } from '../common'
@@ -52,8 +51,9 @@
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
-	const { flowStore, selectionManager, pathStore, opWorkspace, start } =
+	const { flowStore, selectionManager, pathStore, opWorkspace, start, previewArgs } =
 		getContext<FlowEditorContext>('FlowEditorContext')
+	const editorStoragePath = getEditorStoragePath()
 	// Flow paths repeat across workspaces, and a session keeps every tab it has visited alive, so two
 	// editors can hold the same path at once. Both halves are needed to tell them apart.
 	let editorWorkspace = $derived(opWorkspace?.() ?? $operatingWorkspace)
@@ -225,10 +225,6 @@
 	let graphPaneWidth = $state(0)
 	const compactGraphOverlay = $derived(graphPaneWidth > 0 && graphPaneWidth < 800)
 
-	export function getDiffManager() {
-		return flowModuleSchemaMap?.getDiffManager()
-	}
-
 	export function isNodeVisible(nodeId: string): boolean {
 		return flowModuleSchemaMap?.isNodeVisible(nodeId) ?? false
 	}
@@ -304,34 +300,58 @@
 		}
 	})
 
+	// A session's flow test runs in the editor its draft is open in.
 	$effect(() => {
-		const options: FlowOptions = {
-			currentFlow: flowStore.val,
-			lastDeployedFlow: savedFlow,
-			lastSavedFlow: savedFlow?.draft,
-			path: savedFlow?.path,
-			modules: extractAllModules(flowStore.val.value.modules)
-		}
-		aiChatManager.flowOptions = options
+		if (disableAi) return
+		return aiChatManager.registerFlowEditor({
+			getStoragePath: () => editorStoragePath?.(),
+			testFlow: async (args, conversationId) => {
+				if (args) previewArgs.val = args
+				try {
+					return await onTestFlow?.(conversationId ?? chatMemoryId(flowStore.val.value))
+				} catch (e) {
+					// The flow chat is still answering in that conversation, and the server takes one
+					// turn at a time. Said plainly here: the raw refusal names a job the model has
+					// no use for.
+					if (e instanceof ApiError && e.status === 409) {
+						throw new Error(
+							'That chat is still answering an earlier message; wait for it to finish before testing again.'
+						)
+					}
+					throw e
+				}
+			}
+		})
 	})
 
-	// The step exists but is empty, so name it: a GLOBAL-mode request carries no implicit
-	// "current step".
-	function generateStep({ detail }: CustomEvent<{ moduleId: string; instructions: string }>) {
-		if (!sessionScopedManager && sessionOpen) {
-			void openSourceInSession(sessionOpen, {
-				previewParams: { selected: detail.moduleId },
-				seedPrompt: stepInstructionsPrompt(detail.moduleId, detail.instructions),
-				autoSend: true
-			})
+	async function generateStep({ detail }: CustomEvent<{ moduleId: string; instructions: string }>) {
+		const seedPrompt = stepInstructionsPrompt(detail.moduleId, detail.instructions)
+		// The draft autosave and the session's flow context both pick up the
+		// inserted step through effects. Let them run before flushing or sending.
+		await tick()
+		if (sessionScopedManager) {
+			sessionScopedManager.sendOrQueue(seedPrompt)
 			return
 		}
-		// Changing modes would leave the session outside its global flow editing tools.
-		sessionScopedManager?.sendOrQueue(stepInstructionsPrompt(detail.moduleId, detail.instructions))
+		if (!sessionOpen) return
+		try {
+			await openSourceInSession(sessionOpen, {
+				previewParams: { selected: detail.moduleId },
+				seedPrompt,
+				autoSend: true
+			})
+		} catch (e) {
+			sendUserToast(e instanceof Error ? e.message : String(e), true)
+		}
 	}
 
+	// Name the step and draft explicitly. A session can send its first message before
+	// the preview registers the active draft and chat has no implicit current step.
 	function stepInstructionsPrompt(moduleId: string, instructions: string): string {
-		return `Write the code for step \`${moduleId}\` of the flow open in the editor:\n\n${instructions}`
+		const target = sessionOpen?.target
+		const flow =
+			target?.kind === 'flow' ? `flow draft \`${target.path}\`` : 'the flow open in the editor'
+		return `Write the code for step \`${moduleId}\` of ${flow}.\n\n${instructions}`
 	}
 
 	onMount(() => {
@@ -341,19 +361,7 @@
 			if (testSession) details = true
 			else if (panelMode === 'modal') panelModalOpen = true
 		})
-		if (!sessionScopedManager) {
-			aiChatManager.saveAndClear()
-			aiChatManager.changeMode(AIMode.FLOW)
-		}
 		return unsubscribe
-	})
-
-	onDestroy(() => {
-		aiChatManager.flowOptions = undefined
-		if (!sessionScopedManager) {
-			aiChatManager.saveAndClear()
-			aiChatManager.changeMode(AIMode.NAVIGATOR)
-		}
 	})
 
 	// The docked scroller outlives the selection, so without this a step opens at the scroll
@@ -396,10 +404,6 @@
 	}
 	id="flow-editor"
 	class="relative flex h-full flex-col overflow-hidden border-t"
-	use:triggerableByAI={{
-		id: 'flow-editor',
-		description: 'Component to edit a flow'
-	}}
 >
 	{#if singlePane && !welcome}
 		<div
@@ -591,9 +595,6 @@
 						{/if}
 					</div>
 				</Pane>
-			{/if}
-			{#if !disableAi}
-				<FlowAIChat {flowModuleSchemaMap} {onTestFlow} />
 			{/if}
 		</Splitpanes>
 	</div>

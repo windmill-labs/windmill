@@ -26,7 +26,7 @@ draft changed or dropped since carry the colors of a deploy review.
 		if (!changed?.size) return actions
 		const current = new Set(collectAllFlowModuleIds(flowStore.val.value))
 		for (const id of changed) {
-			actions[id] = { action: current.has(id) ? 'modified' : 'removed', pending: false }
+			actions[id] = { action: current.has(id) ? 'modified' : 'removed' }
 		}
 		return actions
 	})

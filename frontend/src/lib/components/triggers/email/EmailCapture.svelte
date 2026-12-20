@@ -10,7 +10,7 @@
 
 	interface Props {
 		local_part: string | undefined
-		emailDomain: string | null
+		emailDomain: string | null | undefined
 		captureInfo?: CaptureInfo | undefined
 		isValid?: boolean | undefined
 		captureLoading?: boolean
@@ -18,7 +18,7 @@
 
 	let {
 		local_part,
-		emailDomain = null,
+		emailDomain,
 		captureInfo = undefined,
 		isValid = undefined,
 		captureLoading = false
@@ -41,8 +41,10 @@
 		{#snippet description()}
 			Send an email to this test address while listening.
 		{/snippet}
-		<Label label="Test email address" disabled={!captureInfo.active}>
-			<ClipboardPanel content={captureEmail} disabled={!captureInfo.active} />
-		</Label>
+		{#if emailDomain !== null}
+			<Label label="Test email address" disabled={!captureInfo.active}>
+				<ClipboardPanel content={captureEmail} disabled={!captureInfo.active} />
+			</Label>
+		{/if}
 	</CaptureSection>
 {/if}

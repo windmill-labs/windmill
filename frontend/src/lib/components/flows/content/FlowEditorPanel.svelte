@@ -71,6 +71,7 @@
 		flowModuleSchemaMap = undefined
 	}: Props = $props()
 
+	const editor = getContext<FlowEditorContext>('FlowEditorContext')
 	const {
 		start,
 		selectionManager,
@@ -84,7 +85,7 @@
 		previewArgs,
 		flowInputEditorState,
 		stepsInputArgs
-	} = getContext<FlowEditorContext>('FlowEditorContext')
+	} = editor
 
 	const selectedId = $derived(selectionManager.getSelectedId())
 
@@ -140,29 +141,17 @@
 	{#if start && !noEditor && !testSession.runId && (newFlow || !testSession.hasInputs) && !flowStore.val.value.chat_input_enabled && !flowStore.val.value.modules.length}
 		<FlowStart {start} {disabledFlowInputs} {newFlow} />
 	{:else}
-		<FlowRunOverview {noEditor} {flowModuleSchemaMap} disabledInputs={disabledFlowInputs} />
+		<FlowRunOverview {noEditor} disabledInputs={disabledFlowInputs} />
 	{/if}
 {:else if selectedId?.startsWith('settings') || selectedId === FLOW_OVERVIEW_ID}
 	<FlowSettings {enableAi} {noEditor} {selectedId} {newFlow} />
 {:else if selectedId === 'Input' && testSession && !flowStore.val.value.chat_input_enabled}
 	<!-- Flow details holds the inputs, fields and test values, in its Inputs row. A chat flow's
 	     inputs keep their own panel, beside its chat. -->
-	<FlowRunOverview
-		{noEditor}
-		{flowModuleSchemaMap}
-		disabledInputs={disabledFlowInputs}
-		openInputs
-	/>
+	<FlowRunOverview {noEditor} disabledInputs={disabledFlowInputs} openInputs />
 {:else if selectedId === 'Input'}
 	{#key testSession?.inputRevision}
-		<FlowInput
-			{noEditor}
-			disabled={disabledFlowInputs}
-			on:applyArgs
-			{onTestFlow}
-			{previewOpen}
-			{flowModuleSchemaMap}
-		/>
+		<FlowInput {noEditor} disabled={disabledFlowInputs} on:applyArgs {onTestFlow} {previewOpen} />
 	{/key}
 {:else if selectedId === 'Result'}
 	{#if testSession?.visibleRunId}
@@ -194,9 +183,7 @@
 	<TriggersEditor
 		on:applyArgs
 		on:addPreprocessor={async (e) => {
-			await insertNewPreprocessorModule(flowStore, flowStateStore, {
-				language: 'bun'
-			})
+			if (!(await insertNewPreprocessorModule(editor, { language: 'bun' }))) return
 			stepsInputArgs.setStepArgs('preprocessor', e.detail.args ?? {})
 			selectionManager.selectId('preprocessor')
 		}}

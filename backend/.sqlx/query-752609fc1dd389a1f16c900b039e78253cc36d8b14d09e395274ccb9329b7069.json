@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO slack_answered_message (slack_team_id, channel_id, ts, workspace_id)\n         VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING true",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "?column?",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Varchar",
+        "Varchar",
+        "Varchar"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "752609fc1dd389a1f16c900b039e78253cc36d8b14d09e395274ccb9329b7069"
+}

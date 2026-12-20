@@ -53,7 +53,6 @@
 			targetId: string
 			eventHandlers: GraphEventHandlers
 			index: number
-			enableTrigger: boolean
 			disableAi: boolean
 			disableMoveIds: string[]
 			isOwner: boolean
@@ -254,7 +253,6 @@
 				bind:this={picker}
 				triggerLabel={firstStep ? 'Add first step' : `Add step ${insertLocation}`}
 				disableAi={data.disableAi}
-				allowTrigger={data.index == 0}
 				on:new={(e) => {
 					data?.eventHandlers.insert({
 						sourceId: data.sourceId,

@@ -19,8 +19,6 @@ import type {
 	ImageSource,
 	S3FileRef
 } from '$lib/components/sessions/previewRouter'
-import type { FlowAIChatHelpers } from './flow/core'
-import type { AppAIChatHelpers } from './app/core'
 import type AIChatInput from './AIChatInput.svelte'
 
 export type ChatSendRequestOptions = {
@@ -136,6 +134,9 @@ export interface ChatViewHost {
 	 * Undefined dismisses the card. */
 	answerApproval?: (toolId: string, answer: ApprovalAnswer | undefined) => void
 	handleToolConfirmation: (toolId: string, confirmed: boolean) => void
+	/** Confirms a card asking to reach an outside party, and allows that party for every chat
+	 * in the workspace. Hosts without per-workspace allowances leave it undefined. */
+	allowTargetInWorkspace?: (toolId: string, targetKeys: string[]) => void
 	handleScopeDecision: (toolId: string, decision: ScopeDecision) => void
 	/** A tool is waiting on a run form the user is filling in. Escape belongs to that form
 	 * then, not to the turn — see AIChatDisplay's window handler. */
@@ -215,8 +216,6 @@ export interface ChatViewHost {
 	/** Opens an image in a preview panel beside the chat. Undefined where there is none, and
 	 * a message image then expands in place. */
 	openImage?: (source: ImageSource, label: string) => void
-	flowAiChatHelpers?: FlowAIChatHelpers
-	appAiChatHelpers?: AppAIChatHelpers
 }
 
 const CHAT_VIEW_HOST_CONTEXT_KEY = 'chatViewHost'

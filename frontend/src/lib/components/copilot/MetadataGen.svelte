@@ -12,7 +12,6 @@
 	import type { FlowValue } from '$lib/gen'
 	import { yamlStringifyExceptKeys } from './utils'
 	import type { ChatCompletionMessageParam } from 'openai/resources/index.mjs'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import { getToolNameError } from '$lib/components/flows/agentToolUtils'
 	import {
 		inputBaseClass,
@@ -110,8 +109,6 @@ Generate a tool name for the script below:
 	}
 
 	interface Props {
-		aiId?: string | undefined
-		aiDescription?: string | undefined
 		content: string | undefined
 		code?: string | undefined
 		flow?: FlowValue | undefined
@@ -128,8 +125,6 @@ Generate a tool name for the script below:
 	}
 
 	let {
-		aiId = undefined,
-		aiDescription = undefined,
 		content = $bindable(),
 		code = undefined,
 		flow = undefined,
@@ -267,16 +262,6 @@ Generate a tool name for the script below:
 <div
 	class={twMerge('relative', clazz)}
 	bind:clientWidth={width}
-	use:triggerableByAI={{
-		id: aiId,
-		description: aiDescription,
-		callback: (value) => {
-			if (value) {
-				content = value
-				onChange?.(content)
-			}
-		}
-	}}
 	onkeydown={(event) => {
 		if (quiet && event.target === el && !event.isComposing) {
 			if (event.key === 'Enter' || (event.key === 'Escape' && !loading && !generatedContent)) {

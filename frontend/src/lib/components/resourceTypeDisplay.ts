@@ -284,3 +284,14 @@ function titleize(name: string): string {
 export function addResourceTitle(resourceType: string | undefined): string {
 	return resourceType ? `Add ${resourceTypeDisplayName(resourceType)} resource` : 'Add a resource'
 }
+
+/** Resource types a picker for `resourceType` lists: some types also accept a sibling's resources. */
+export function resourceTypesToList(resourceType: string | undefined): (string | undefined)[] {
+	if (resourceType === 'snowflake') return ['snowflake', 'snowflake_oauth']
+	// gcloud scripts also take a google_service_account key
+	if (resourceType === 'gcloud') return ['gcloud', 'google_service_account']
+	// gcp_service_account is the deprecated type for the same key JSON
+	if (resourceType === 'google_service_account')
+		return ['google_service_account', 'gcp_service_account']
+	return [resourceType]
+}

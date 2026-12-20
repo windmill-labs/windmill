@@ -74,7 +74,7 @@
 	import BranchOneEndNode from './renderers/nodes/branchOneEndNode.svelte'
 	import type { TriggerContext } from '../triggers'
 	import SubflowBound from './renderers/nodes/SubflowBound.svelte'
-	import FlowChangePreview from '../flows/FlowChangePreview.svelte'
+	import DiffDrawer from '../DiffDrawer.svelte'
 	import ViewportResizer from './ViewportResizer.svelte'
 	import ViewportSynchronizer from './ViewportSynchronizer.svelte'
 	import type { FlowGraphAssetContext } from '../flows/types'
@@ -231,7 +231,7 @@
 			flow?: { path: string; summary: string }
 			/** Saved `ai_agent` resource the inserted agent step links to, for `kind: 'aiagent'`. */
 			agentPath?: string
-			kind: InsertKind
+			kind: InsertKind | 'failure'
 			expandGroup?: { groupId: string; position: 'top' | 'bottom' }
 		}) => Promise<void>
 		onNewBranch?: (id: string) => Promise<void>
@@ -527,6 +527,7 @@
 		if (isSimplifiable(modules)) {
 			triggerContext?.simplifiedPoll?.set(undefined)
 		}
+		diffManager.setDiffDrawer(undefined)
 	})
 
 	function onModulesChange(modules: FlowModule[]) {
@@ -726,7 +727,6 @@
 
 		// Handle diff mode setup
 		if (diffBeforeFlow) {
-			diffManager.setEditMode(editMode)
 			diffManager.setBeforeFlow(diffBeforeFlow)
 			diffManager.setMarkRemovedAsShadowed(markRemovedAsShadowed)
 		} else if (moduleActions) {
@@ -746,6 +746,8 @@
 	let effectivePreprocessorModule = $derived(
 		diffManager.mergedFlow?.preprocessor_module ?? preprocessorModule
 	)
+
+	let canUseDiffDrawer = $derived(diffBeforeFlow || moduleActions)
 
 	// Derived state for multi-select operations
 	let resolvedModuleIds = $derived(
@@ -1128,6 +1130,7 @@
 	// 	centerViewport(width)
 	// })
 	let yamlEditorDrawer: Drawer | undefined = $state(undefined)
+	let diffDrawer: DiffDrawer | undefined = $state(undefined)
 
 	const flowGraphAssetsCtx = getContext<FlowGraphAssetContext | undefined>('FlowGraphAssetContext')
 
@@ -1137,6 +1140,11 @@
 	$effect(() => {
 		readFieldsRecursively(effectiveModules)
 		untrack(() => moduleTracker.track($state.snapshot(effectiveModules)))
+	})
+
+	// Wire up the diff drawer to the diffManager
+	$effect(() => {
+		diffManager.setDiffDrawer(diffDrawer)
 	})
 
 	let graph = $derived.by(() => {
@@ -1435,10 +1443,6 @@
 		viewportSynchronizer?.zoomOut()
 	}
 
-	export function getDiffManager() {
-		return diffManager
-	}
-
 	export function enableNotes() {
 		if (!showNotes) {
 			showNotes = true
@@ -1633,8 +1637,8 @@
 		<FlowYamlEditor.default bind:drawer={yamlEditorDrawer} />
 	{/await}
 {/if}
-{#if diffManager.comparisonId}
-	<FlowChangePreview manager={diffManager} id={diffManager.comparisonId} />
+{#if canUseDiffDrawer}
+	<DiffDrawer bind:this={diffDrawer} />
 {/if}
 <div
 	data-flow-scroll
