@@ -1,5 +1,4 @@
 <script lang="ts">
-	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	import type { SupportedLanguage } from '$lib/common'
 	import Button from '$lib/components/common/button/Button.svelte'
 	import LanguageIcon from '$lib/components/common/languageIcons/LanguageIcon.svelte'
@@ -25,11 +24,6 @@
 	}: Props = $props()
 
 	const dispatch = createEventDispatcher()
-	function handleKeydown(event: KeyboardEvent & { currentTarget: EventTarget & Window }) {
-		if (selected && event.key === 'Enter') {
-			click()
-		}
-	}
 
 	function click() {
 		if (eeRestricted) {
@@ -43,21 +37,25 @@
 	}
 </script>
 
-<HostWindow onkeydown={handleKeydown} />
-
 <Button
 	id={`flow-editor-new-${lang}`}
 	onClick={click}
 	onmousemove={() => onHover?.()}
-	role="menuitem"
+	data-step-result
+	aria-current={selected}
+	aria-label={eeRestricted ? `${label} (EE)` : label}
 	variant="subtle"
 	unifiedSize="sm"
-	btnClasses="justify-start {selected ? 'bg-surface-hover' : onHover ? 'hover:bg-transparent' : ''}"
+	btnClasses="justify-start h-auto min-h-7 py-1 {selected
+		? 'bg-surface-hover'
+		: onHover
+			? 'hover:bg-transparent'
+			: ''}"
 >
 	{#if lang}
 		<LanguageIcon {lang} width={13} height={13} />
 	{/if}
-	<span class="grow truncate text-left {eeRestricted ? 'text-disabled' : ''}">
+	<span class="grow whitespace-normal text-left {eeRestricted ? 'text-disabled' : ''}">
 		{label}{#if eeRestricted}&nbsp;(EE){/if}
 	</span>
 	{#if selected}

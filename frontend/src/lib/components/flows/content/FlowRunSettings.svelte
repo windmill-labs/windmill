@@ -37,6 +37,7 @@
 	const { pathStore } = getContext<FlowEditorContext>('FlowEditorContext')
 
 	interface Props {
+		workerGroup?: import('svelte').Snippet
 		flowModule: FlowModule
 		parentModule?: FlowModule | undefined
 		previousModule?: FlowModule | undefined
@@ -68,6 +69,7 @@
 	}
 
 	let {
+		workerGroup,
 		flowModule = $bindable(),
 		parentModule = undefined,
 		previousModule = undefined,
@@ -155,6 +157,7 @@
 
 	<SettingGroup label="Execution policy">
 		<div class="flex flex-col gap-6">
+			{@render workerGroup?.()}
 			{#if !loopSubset}
 				<div data-setting="retries">
 					<FlowRetries bind:flowModuleRetry={flowModule.retry} bind:flowModule {isAgentTool} />
@@ -164,7 +167,10 @@
 					<Toggle
 						size="xs"
 						textClass="text-xs font-normal text-primary"
-						bind:checked={flowModule.continue_on_error}
+						bind:checked={
+							() => flowModule.continue_on_error ?? false,
+							(checked) => (flowModule.continue_on_error = checked)
+						}
 						options={{
 							right: 'Continue on error',
 							rightTooltip:

@@ -1,5 +1,11 @@
 <script lang="ts">
 	import { type Job } from '$lib/gen'
+	import { chosenBranches } from './flowRunBranches'
+	import { ChevronDown } from 'lucide-svelte'
+	import { MeltButton } from '../meltComponents'
+	import { isAuthoredStep } from './flowTree'
+	import RunItemMenu from './RunItemMenu.svelte'
+	import { stepMark } from '../graph/flowSketch'
 	import ProgressBar from '../progressBar/ProgressBar.svelte'
 	import { forLater } from '$lib/forLater'
 	import { waitingRequest } from '../agentRequest'
@@ -17,9 +23,15 @@
 		showStepId?: boolean
 		/** The run graph's step states, which say why a step that has not started is waiting. */
 		stepStates?: Record<string, GraphModuleState>
+		barAction?: Snippet
+		onSelectStep?: (id: string) => void
 		errorAction?: Snippet
+		branchOutcome?: Snippet<[id: string, name: string]>
 		/** A run nested under this one waits on an approval, which its own steps don't show. */
 		waitingNested?: boolean
+		/** Name each segment, on hover, after the top-level step it stands for. */
+		namedSegments?: boolean
+		quiet?: boolean
 	}
 
 	let {
@@ -30,9 +42,54 @@
 		textPosition = 'top',
 		showStepId = false,
 		stepStates = undefined,
+		barAction,
+		onSelectStep,
 		errorAction,
-		waitingNested = false
+		branchOutcome,
+		waitingNested = false,
+		namedSegments = false,
+		quiet = false
 	}: Props = $props()
+
+	const steps = $derived(onSelectStep ? (job?.raw_flow?.modules?.filter(isAuthoredStep) ?? []) : [])
+	function stepEntries() {
+		const states = new Map(job?.flow_status?.modules?.map((status) => [status.id, status]))
+		const names = {
+			completed: 'Succeeded',
+			failed: 'Failed',
+			skipped: 'Skipped',
+			waiting: 'Waiting',
+			active: 'Running',
+			unstarted: 'Not run'
+		}
+		return steps.map((step) => {
+			const mark = stepMark(states.get(step.id), job)
+			return { id: step.id, label: step.summary?.trim() || step.id, status: mark && names[mark] }
+		})
+	}
+
+	const paths = $derived(chosenBranches(job))
+	const branch = $derived(paths.size === 1 ? paths.entries().next().value : undefined)
+	const iterations = $derived.by(() => {
+		if (!branch || branchOutcome || job?.type !== 'CompletedJob' || !job.success) return
+		const loops = job.raw_flow?.modules.filter(
+			(m) => m.value.type === 'forloopflow' || m.value.type === 'whileloopflow'
+		)
+		if (loops?.length !== 1) return
+		const loop = job.flow_status?.modules?.find((m) => m.id === loops[0].id)
+		if (loop?.type === 'Success' && !loop.skipped) return loop.flow_jobs?.length
+	})
+
+	let segmentTitles = $derived.by(() => {
+		if (!namedSegments) return undefined
+		const ran = job?.raw_flow?.modules ?? []
+		return (job?.flow_status?.modules ?? []).map((m) => {
+			const summary = ran.find((r) => r.id === m.id)?.summary
+			const label = summary ? `${m.id} · ${summary}` : (m.id ?? '')
+			const path = m.id && paths.get(m.id)
+			return path ? `${label} · Took “${path}”` : label
+		})
+	})
 
 	// The current step, or a step waiting inside it when it is a subflow.
 	let waitingText = $derived.by(() => {
@@ -65,7 +122,7 @@
 			: `Step '${step}' held by concurrency limit, next check by ${until}`
 	})
 
-	let error: number | undefined = $state(undefined)
+	let error = $state<number | 'flow'>()
 	let index = $state(0)
 	let subIndex: number | undefined = $state(undefined)
 	let subLength: number | undefined = $state(undefined)
@@ -87,10 +144,7 @@
 		)
 		isScheduled = isJobScheduled
 
-		const modules = job?.flow_status?.modules
-		if (!modules?.length) {
-			return
-		}
+		const modules = job.flow_status?.modules ?? []
 
 		let subStepIndex: undefined | number = undefined
 		let subStepLength: undefined | number = undefined
@@ -171,7 +225,10 @@
 			currentSubJobProgress = undefined
 		}
 
-		error = newError
+		// A preprocessor can fail before the first segment starts.
+		error =
+			newError ??
+			(job.type === 'CompletedJob' && job.success === false && !job.canceled ? 'flow' : undefined)
 		subLength = subStepLength ? Math.max(subStepLength, 1) : undefined
 		subIndex = subStepIndex
 		length = Math.max(modules.length, 1)
@@ -214,6 +271,39 @@
 	})
 </script>
 
+{#snippet findStep()}
+	<RunItemMenu
+		unit="Step"
+		count={steps.length}
+		entries={stepEntries}
+		onChoose={(id) => onSelectStep?.(id)}
+	>
+		{#snippet trigger(builder)}
+			<MeltButton
+				meltElement={builder}
+				type="button"
+				class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-primary hover:bg-surface-hover focus-visible:ring-2 focus-visible:ring-accent"
+				title="Find a step by name or number"
+			>
+				<span class="sr-only">Find a step, </span>{steps.length} steps <ChevronDown size={16} />
+			</MeltButton>
+		{/snippet}
+	</RunItemMenu>
+{/snippet}
+
+{#snippet outcome()}
+	{#if branch}
+		{#if branchOutcome}
+			{@render branchOutcome(branch[0], branch[1])}
+		{:else}
+			<span class="min-w-0 break-words">Took “{branch[1]}”</span>
+			{#if iterations != null}
+				<span>· {iterations} {iterations === 1 ? 'iteration' : 'iterations'}</span>
+			{/if}
+		{/if}
+	{/if}
+{/snippet}
+
 <ProgressBar
 	bind:this={progressBar}
 	{length}
@@ -227,11 +317,18 @@
 	class={className}
 	{textPosition}
 	stepId={currentStepId}
+	stepSummary={quiet && currentStepId
+		? job?.raw_flow?.modules?.find((step) => step.id === currentStepId)?.summary?.trim()
+		: undefined}
 	{showStepId}
 	isWaitingForEvents={isWaitingForEvents || waitingNested}
 	{isCanceled}
 	{isScheduled}
 	{isSkipped}
 	{waitingText}
+	barAction={barAction ?? (steps.length > 6 ? findStep : undefined)}
 	{errorAction}
+	outcome={branch ? outcome : undefined}
+	{segmentTitles}
+	{quiet}
 />

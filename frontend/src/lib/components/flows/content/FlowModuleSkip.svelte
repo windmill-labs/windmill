@@ -2,7 +2,6 @@
 	import Toggle from '$lib/components/Toggle.svelte'
 	import InputTransformForm from '$lib/components/InputTransformForm.svelte'
 	import PropPickerWrapper from '../propPicker/PropPickerWrapper.svelte'
-	import type SimpleEditor from '$lib/components/SimpleEditor.svelte'
 	import type { FlowModule } from '$lib/gen'
 	import { stepSettingDefaults } from '../flowStepSettings'
 	import type { FlowEditorContext } from '../types'
@@ -20,8 +19,6 @@
 	}
 
 	let { flowModule = $bindable(), parentModule, previousModule }: Props = $props()
-
-	let editor: SimpleEditor | undefined = $state(undefined)
 
 	// A predicate is stored as a bare `{ expr }`, so the form is told its kind through
 	// `argType` rather than inferring one from the value.
@@ -71,15 +68,10 @@
 
 <div class="w-full">
 	<PropPickerWrapper
-		sidePane
-		flow_input={stepPropPicker.pickableProperties.flow_input}
-		notSelectable
-		{result}
+		dropdown
+		noPadding
 		pickableProperties={stepPropPicker.pickableProperties}
-		on:select={({ detail }) => {
-			editor?.insertAtCursor(detail)
-			editor?.focus()
-		}}
+		stepResult={{ group: 'Previous step', values: { result } }}
 	>
 		<InputTransformForm
 			bind:arg={
@@ -94,11 +86,11 @@
 			animateAppear
 			header={skipToggle}
 			noDynamicToggle
+			noConnect
 			{schema}
 			previousModuleId={previousModule?.id}
 			pickableProperties={stepPropPicker.pickableProperties}
 			extraLib={`declare const result = ${JSON.stringify(result)};\n` + stepPropPicker.extraLib}
-			bind:editor
 		/>
 	</PropPickerWrapper>
 </div>

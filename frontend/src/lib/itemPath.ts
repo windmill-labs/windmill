@@ -18,6 +18,14 @@ export function isMintedDraftPath(path: string): boolean {
 	return /^u\/[^/]+\/draft_[0-9a-f]{8}(_[0-9a-f]{4}){3}_[0-9a-f]{12}$/.test(path)
 }
 
+export function nameFromSummary(summary: string): string {
+	return summary
+		.toLowerCase()
+		.replace(/[^a-z0-9_]/g, '_')
+		.replace(/_+/g, '_')
+		.replace(/^_|_$/g, '')
+}
+
 /** A workspace item's path: `u/`, `f/` or `g/`, then at least two names that `isItemPath` accepts.
  * Wider than the backend's `proper_id` on purpose, so app paths stored without that check still
  * open. */

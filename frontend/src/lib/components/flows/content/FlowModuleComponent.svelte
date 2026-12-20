@@ -1,6 +1,5 @@
 <script lang="ts">
 	import type { CodeSource } from '$lib/components/copilot/chat/context'
-	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	import { Pane, Splitpanes } from 'svelte-splitpanes'
 	import { refreshStateStore } from '$lib/svelte5Utils.svelte'
 	import Tab from '$lib/components/common/tabs/Tab.svelte'
@@ -11,7 +10,7 @@
 		EDITOR_BAR_WIDTH_THRESHOLD,
 		EDITOR_BAR_HELPERS_INLINE_THRESHOLD
 	} from '$lib/components/EditorBar.svelte'
-	import ModulePreview from '$lib/components/ModulePreview.svelte'
+	import ModulePreviewForm from '$lib/components/ModulePreviewForm.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
 	import { createScriptFromInlineScript, fork } from '$lib/components/flows/flowStateUtils.svelte'
 
@@ -19,6 +18,7 @@
 	import FlowCard from '../common/FlowCard.svelte'
 	import { nextMock } from '../flowMock'
 	import FlowModuleHeader from './FlowModuleHeader.svelte'
+	import FlowModuleWorkerTagSelect from './FlowModuleWorkerTagSelect.svelte'
 	import { getLatestHashForScript, scriptLangToEditorLang } from '$lib/scripts'
 	import PropPickerWrapper from '../propPicker/PropPickerWrapper.svelte'
 	import { getContext, onDestroy, tick, untrack } from 'svelte'
@@ -33,6 +33,7 @@
 	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
 
 	import Button from '$lib/components/common/button/Button.svelte'
+	import { Badge } from '$lib/components/common'
 	import FlowPathViewer from './FlowPathViewer.svelte'
 	import InputTransformSchemaForm from '$lib/components/InputTransformSchemaForm.svelte'
 	import AgentResourceBar from './AgentResourceBar.svelte'
@@ -45,16 +46,22 @@
 	import DiffEditor from '$lib/components/DiffEditor.svelte'
 	import type { ButtonProp } from '$lib/components/diffEditorTypes'
 	import { loadSchemaFromModule } from '../flowInfers'
-	import { type Job } from '$lib/gen'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import { checkIfParentLoop } from '../utils.svelte'
 	import { useWorkspaceScriptSettings } from '../useWorkspaceScriptSettings.svelte'
 	import ScriptSettingsBadges from '$lib/components/ScriptSettingsBadges.svelte'
-	import { getActiveScriptSettingsBadges } from '$lib/components/scriptSettings'
-	import ModulePreviewResultViewer from '$lib/components/ModulePreviewResultViewer.svelte'
 	import LogViewer from '$lib/components/LogViewer.svelte'
 	import DisplayResult from '$lib/components/DisplayResult.svelte'
-	import { getStepHistoryLoaderContext } from '$lib/components/stepHistoryLoader.svelte'
+	import ScriptFix from '$lib/components/copilot/ScriptFix.svelte'
+	import { getStringError } from '$lib/components/copilot/chat/utils'
+	import { getToolCallId } from '$lib/components/graph/renderers/nodes/AIToolNode.svelte'
+	import { getFlowTestSession, type FlowTestTab } from '../testing/flowTestSession.svelte'
+	import { StepInputValues, type StepPanelKind } from '../testing/stepInputValues.svelte'
+	import StepInputValueLine from '../testing/StepInputValueLine.svelte'
+	import StepResultPanel, { newestStepResult } from '../testing/StepResultPanel.svelte'
+	import StepTestButton from '../testing/StepTestButton.svelte'
+	import { testUpToStep } from '../testing/TestFlowButton.svelte'
+	import { stepName, throughStep } from '../testing/throughStep'
 	import AssetsDropdownButton from '$lib/components/assets/AssetsDropdownButton.svelte'
 	import { useUiIntent } from '$lib/components/copilot/chat/flow/useUiIntent'
 	import { editor as meditor } from 'monaco-editor'
@@ -77,9 +84,9 @@
 		signDebugRequest,
 		getDebugErrorMessage
 	} from '$lib/components/debug'
-	import { Bug, Hand, Hourglass, Terminal } from 'lucide-svelte'
+	import { Bug, CodeXml, Hand, Hourglass, Server, Terminal, Workflow } from 'lucide-svelte'
 	import Popover from '$lib/components/Popover.svelte'
-	import { sendUserToast } from '$lib/utils'
+	import { sendUserToast, truncateHash } from '$lib/utils'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
@@ -97,8 +104,11 @@
 		executionCount,
 		opWorkspace,
 		agentEditorHost,
-		workspaceScriptSettingsDrawer
+		workspaceScriptSettingsDrawer,
+		modulesTestStates,
+		stepsInputArgs
 	} = getContext<FlowEditorContext>('FlowEditorContext')
+	const session = getFlowTestSession()
 
 	// The agent editor's save guard uses the `tools` array identity to tell "same step" from "step
 	// replaced mid-save", so a module carrying no `tools` must read as one stable array — but a
@@ -128,6 +138,7 @@
 		noEditor: boolean
 		enableAi: boolean
 		savedModule?: FlowModule | undefined
+		/** Read by nothing, like `highlightArg`: declared so that the callers passing them type-check. */
 		forceTestTab?: boolean
 		highlightArg?: string
 		isAgentTool?: boolean
@@ -159,8 +170,6 @@
 		noEditor,
 		enableAi,
 		savedModule = undefined,
-		forceTestTab = false,
-		highlightArg = undefined,
 		isAgentTool = false,
 		staticOnly = false,
 		flowModuleSchemaMap = undefined,
@@ -222,7 +231,6 @@
 
 	let editor: any | undefined = $state()
 	let diffEditor: DiffEditor | undefined = $state()
-	let modulePreview: ModulePreview | undefined = $state()
 	let websocketAlive = $state({
 		pyright: false,
 		deno: false,
@@ -236,7 +244,6 @@
 	// and script library depend on it, so derive it rather than reading the stale state.
 	let editorScriptKind = $derived(preprocessorModule ? 'preprocessor' : scriptKind)
 
-	let selected = $state(untrack(() => preprocessorModule) ? 'test' : 'inputs')
 	let canShowChatTab = $derived(
 		!preprocessorModule &&
 			Boolean(flowStore.val.value?.chat_input_enabled) &&
@@ -244,6 +251,16 @@
 	)
 	let runSettings: FlowRunSettings | undefined = $state()
 	let agentLinked = $derived(flowModule.value.type === 'aiagent' && Boolean(flowModule.value.agent))
+	const hideHubCode = $derived(
+		flowModule.value.type === 'script' &&
+			flowModule.value.path?.startsWith('hub/') &&
+			customUi?.hubCode === false
+	)
+	const linkedStep = $derived.by(() => {
+		if (!session || noEditor || isAgentTool) return
+		const step = flowModule.value
+		if (step.type === 'flow' || (step.type === 'script' && !hideHubCode)) return step
+	})
 	// A tool row drills in by selecting that tool's graph node, and the graph draws tool nodes only
 	// for a step's own agent (`computeAIToolNodes`). An agent used as a tool has none, so its rows
 	// would offer a click that lands nowhere.
@@ -253,10 +270,9 @@
 			: (toolId: string) => selectionManager.selectId(toolId, { openPanel: true })
 	)
 	let validCode = $state(true)
-	let width = $state(1200)
-	let testJob: Job | undefined = $state(undefined)
-	let testIsLoading = $state(false)
-	let scriptProgress = $state(undefined)
+	// Undefined until the panel is measured.
+	let measuredWidth = $state<number | undefined>(undefined)
+	let width = $derived(measuredWidth ?? 1200)
 
 	let assets = $derived((flowModule.value.type === 'rawscript' && flowModule.value.assets) || [])
 	const flowGraphAssetsCtx = getContext<FlowGraphAssetContext | undefined>('FlowGraphAssetContext')
@@ -285,18 +301,110 @@
 		(flowModule.value.type === 'script' || flowModule.value.type === 'rawscript') &&
 			!($roleCaps.code && $roleCaps.run)
 	)
-	// Several paths ask for a tab that may be hidden (the editor's Ctrl+Enter, the forced test
-	// tab of an input edit or an agent tool); fall back to inputs here rather than guarding each
-	// of them. A preprocessor has no inputs tab, so it says why instead.
-	let visibleSelected = $derived(
-		selected === 'test' && builderCannotTestStep
-			? preprocessorModule
-				? 'cannot_test'
-				: 'inputs'
-			: selected === 'chat' && !canShowChatTab
-				? 'inputs'
-				: selected
+
+	let stepKind: StepPanelKind = $derived(isAgentTool ? 'tool' : failureModule ? 'failure' : 'step')
+
+	// A run holds a state per call of a tool, not per tool: its panel reads the last call.
+	let lastToolCall = $derived.by(() => {
+		if (!session || !isAgentTool || !parentModule) return undefined
+		const actions = session.moduleStates[parentModule.id]?.agent_actions ?? []
+		for (let index = actions.length - 1; index >= 0; index--) {
+			const action = actions[index]
+			if (action.type === 'tool_call' && action.module_id === flowModule.id) {
+				return { id: getToolCallId(index, parentModule.id, flowModule.id), jobId: action.job_id }
+			}
+		}
+		return undefined
+	})
+	// The open step in the run on screen.
+	let ran = $derived(
+		!session
+			? undefined
+			: isAgentTool
+				? lastToolCall && session.moduleStates[lastToolCall.id]
+				: session.moduleStates[flowModule.id]
 	)
+	const stepTest = $derived(modulesTestStates.states[flowModule.id])
+	let resultMark = $derived(newestStepResult(stepTest, ran))
+
+	// With room for it, the result stays beside the inputs instead of being a tab. Never on the
+	// width assumed before the panel is measured, which would mount that pane in a narrow panel.
+	// Not for a preprocessor its user cannot test, which has nothing to put beside it.
+	let wide = $derived(
+		measuredWidth != undefined &&
+			measuredWidth >= 960 &&
+			!(preprocessorModule && builderCannotTestStep)
+	)
+
+	type PanelTab = 'inputs' | 'test_input' | 'result' | 'chat' | 'tool_settings' | 'advanced'
+	let settingsTab = $derived<PanelTab | undefined>(
+		isAgentTool ? 'tool_settings' : preprocessorModule ? undefined : 'advanced'
+	)
+	let tabs = $derived.by(() => {
+		const list: PanelTab[] = []
+		// A preprocessor has no expressions to wire: its first tab holds what a test of it sends.
+		if (!preprocessorModule) list.push('inputs')
+		else if (!builderCannotTestStep) list.push('test_input')
+		if (!wide) list.push('result')
+		if (canShowChatTab) list.push('chat')
+		if (settingsTab) list.push(settingsTab)
+		return list
+	})
+
+	// The tab outside a flow editor, where no session remembers it.
+	let localTab = $state<FlowTestTab>('inputs')
+	// Chat belongs to this step alone, so it is not a tab to remember for the next one.
+	let chatOpen = $state(false)
+	let choseTab = $state(false)
+
+	// Nothing is written when the remembered tab is one this panel lacks: it shows its first tab
+	// and the next panel still gets what was remembered.
+	let visibleSelected = $derived.by((): PanelTab => {
+		let remembered = session?.tab ?? localTab
+		if (!choseTab) {
+			if (opensOnResult && resultMark) remembered = 'result'
+			// A new linked step has nothing to show on the previous step's Result tab.
+			else if (linkedStep && !savedModule && !resultMark && remembered === 'result') {
+				remembered = 'inputs'
+			}
+		}
+		const settingsHere = !session || session.settingsFor === flowModule.id
+		const wanted: PanelTab | undefined = chatOpen
+			? 'chat'
+			: remembered === 'result'
+				? 'result'
+				: remembered === 'settings' && settingsHere
+					? settingsTab
+					: undefined
+		return wanted && tabs.includes(wanted) ? wanted : tabs[0]
+	})
+
+	function selectTab(tab: PanelTab) {
+		choseTab = true
+		chatOpen = tab === 'chat'
+		if (chatOpen) return
+		const remembered: FlowTestTab =
+			tab === 'result' ? 'result' : tab === settingsTab ? 'settings' : 'inputs'
+		if (session) {
+			session.tab = remembered
+			if (remembered === 'settings') session.settingsFor = flowModule.id
+		} else {
+			localTab = remembered
+		}
+	}
+
+	const RESULT_DOT_CLASS = {
+		success: 'bg-green-400',
+		failure: 'bg-red-400',
+		canceled: 'bg-gray-400',
+		running: 'bg-yellow-400',
+		waiting: 'bg-yellow-400'
+	}
+	let resultDotTitle = $derived.by(() => {
+		if (!resultMark) return 'No result yet'
+		return `${resultMark.from === 'test' ? 'Tested alone' : 'In this run'}: ${resultMark.status}`
+	})
+
 	let workspaceScriptNoEditReason = $derived(
 		flowModule.value.type !== 'script' || canEditWorkspaceScriptSettings
 			? undefined
@@ -349,13 +457,6 @@
 			: undefined
 	}
 
-	function onKeyDown(event: KeyboardEvent) {
-		if ((event.ctrlKey || event.metaKey) && event.key == 'Enter' && !builderCannotTestStep) {
-			event.preventDefault()
-			selected = 'test'
-			modulePreview?.runTestWithStepArgs()
-		}
-	}
 	let inputTransformSchemaForm: { setArgs: (nargs: Record<string, any>) => void } | undefined =
 		$state(undefined)
 	// The linked agent's memory, which decides which history inputs the step offers.
@@ -384,10 +485,8 @@
 				}
 			}
 
-			if (flowModule.value.type == 'rawscript' && flowModule.value.lock != undefined) {
-				if (flowModule.value.lock != undefined) {
-					flowModule.value.lock = undefined
-				}
+			if (flowModule.value.type === 'rawscript' && flowModule.value.lock != undefined) {
+				flowModule.value.lock = undefined
 			}
 			await tick()
 			if (!deepEqual(schema, flowStateStore.val[flowModule.id]?.schema)) {
@@ -404,8 +503,84 @@
 	}
 
 	function selectAdvanced(subtab: string) {
-		selected = 'advanced'
+		selectTab('advanced')
 		tick().then(() => runSettings?.openSetting(subtab))
+	}
+
+	// Testing unchanged code must leave its dependency lock alone. A pending edit
+	// still needs its inferred inputs before we can evaluate arguments for the test.
+	let pendingInputs: Promise<void> | undefined
+	async function onInlineChange(event: CustomEvent<string>) {
+		if (flowModule.value.type !== 'rawscript' || flowModule.value.content === event.detail) return
+		flowModule.value.content = event.detail
+		pendingInputs = reload(flowModule)
+		await pendingInputs
+		if (debugMode && breakpointDecorations.length > 0) refreshBreakpointPositions()
+	}
+
+	async function syncCodeBeforeTest() {
+		editor.flushPendingChanges()
+		const inputs = pendingInputs
+		await inputs
+		return inputs === pendingInputs
+	}
+
+	// For the test button, which runs the test unless this returns false: a refused guard has to
+	// stop it.
+	async function beforeTest(active: () => boolean): Promise<boolean> {
+		if (flowModule.value.type === 'rawscript') {
+			const source = editor
+			const ready = await source?.whenReady()
+			if (!active() || source !== editor) return false
+			if (!ready) {
+				sendUserToast('The code editor could not load. Reopen the step to try again.', true)
+				return false
+			}
+			if (!(await source.guardDdlBeforeRun()) || !active() || source !== editor) return false
+			if (!(await syncCodeBeforeTest()) || !active()) return false
+		}
+		chatOpen = false
+		if (!session) localTab = 'result'
+		return true
+	}
+
+	// The code editor's own Cmd+Enter, which has passed the guard by the time it calls this.
+	async function testFromEditor() {
+		const source = editor
+		const step = flowModule.id
+		const selected = selectionManager.getSelectedId()
+		const active = () =>
+			source === editor &&
+			flowModule.id === step &&
+			selected === selectionManager.getSelectedId() &&
+			!builderCannotTestStep &&
+			$roleCaps.run
+		if (!(await source?.whenReady()) || !active()) return
+		if (!(await syncCodeBeforeTest()) || !active()) return
+		const test = modulesTestStates.states[step]
+		if (!test?.run || test.loading) return
+		selectTab('result')
+		await test.run(active)
+	}
+
+	function updateMock(detail: {
+		enabled: boolean
+		return_value?: unknown
+		preview_only?: boolean
+	}) {
+		flowModule.mock = nextMock(flowModule.mock, detail)
+		// Not a no-op: it calls the setter of a parent that binds the step through one, as an
+		// agent does for its tool.
+		flowModule = flowModule
+		refreshStateStore(flowStore)
+	}
+
+	async function useRunInputs() {
+		try {
+			await session?.useRunInputs('copy')
+		} catch {
+			sendUserToast('Could not load the inputs for this run', true)
+		}
 	}
 
 	function setOmitOutputFromConversation(omit: boolean) {
@@ -425,7 +600,6 @@
 		untrack(() => noEditor) ? 0 : flowModule.value.type == 'script' ? 30 : 40
 	)
 	let editorSettingsPanelSize = $state(100 - untrack(() => editorPanelSize))
-	let stepHistoryLoader = getStepHistoryLoaderContext()
 
 	function onSelectedIdChange() {
 		if (!flowStateStore?.val?.[flowModule.id]?.schema && flowModule) {
@@ -452,7 +626,9 @@
 		}
 	}
 
-	let leftPanelSize = $state(0)
+	// Dragging the splitter overrides it, until the result joins or leaves the tabs.
+	let leftPanelSize = $derived(wide ? 62 : 100)
+	const inputsWidth = $derived((width * leftPanelSize) / 100)
 
 	function showDiffMode() {
 		const model = editor?.getModel()
@@ -493,13 +669,94 @@
 	let parentLoop = $derived(
 		flowStore.val && flowModule ? checkIfParentLoop(flowStore.val, flowModule.id) : undefined
 	)
-	$effect(() => {
-		if (visibleSelected === 'test') {
-			leftPanelSize = 50
-		} else {
-			leftPanelSize = 100
+	let stepSchema = $derived(
+		agentLinked
+			? linkedAgentStepSchema(flowStateStore.val[flowModule.id]?.schema ?? {})
+			: (flowStateStore.val[flowModule.id]?.schema ?? {})
+	)
+	const hasFields = $derived(Object.keys(stepSchema.properties ?? {}).length > 0)
+	const overrides = $derived(
+		stepsInputArgs
+			?.getManuallyEditedArgs(flowModule.id)
+			.filter((key) => Object.hasOwn(stepSchema.properties ?? {}, key)) ?? []
+	)
+	const workerInSettings = $derived(!!session && settingsTab === 'advanced')
+	const workerTag = $derived.by(() => {
+		const v = flowModule.value
+		if (v.type === 'script' || v.type === 'flow') return v.tag_override
+		if (v.type === 'rawscript' || v.type === 'aiagent' || v.type === 'aidecision') return v.tag
+	})
+	function setWorkerTag(tag: string | undefined) {
+		const v = flowModule.value
+		if (v.type === 'script' || v.type === 'flow') v.tag_override = tag
+		else if (v.type === 'rawscript' || v.type === 'aiagent' || v.type === 'aidecision') v.tag = tag
+	}
+
+	const inputValues = new StepInputValues({
+		session,
+		stepsInputArgs,
+		mod: () => flowModule,
+		kind: () => stepKind,
+		ran: () => ran,
+		schema: () => stepSchema,
+		pickableProperties: () => stepPropPicker.pickableProperties,
+		loopId: () => parentLoop?.id,
+		canType: () => !builderCannotTestStep,
+		workspace: () => opWs,
+		stepName: (id) => stepName(flowStore.val.value, id)
+	})
+	// Said once above the inputs, with the run that gives those steps a result.
+	const waitingNote = $derived.by(() => {
+		const steps = inputValues.waitingFor
+		if (!steps.length || !session || stepKind !== 'step') return
+		const through = throughStep(flowStore.val.value, flowModule.id)
+		if (!through) return
+		const names = new Intl.ListFormat('en', { type: 'conjunction' }).format(
+			steps.map((id) => stepName(flowStore.val.value, id))
+		)
+		return {
+			text: `${names.charAt(0).toUpperCase()}${names.slice(1)} ${steps.length > 1 ? 'need' : 'needs'} to run first.`,
+			title: `${through.description} Steps can change real data.`
 		}
 	})
+	const inputChange = $derived(
+		stepTest?.loading || preprocessorModule
+			? undefined
+			: inputValues.changedInput(stepTest?.testJob)
+	)
+	const pastResult = $derived(
+		resultMark?.from === 'test'
+			? !!inputChange ||
+					(!stepTest?.loading && session?.stepChangedSinceTest(flowModule, stepTest?.testJob?.id))
+			: !!resultMark && !!session?.editedSteps?.changed.has(flowModule.id)
+	)
+	const resultTabLabel = $derived(
+		pastResult
+			? isAgentTool
+				? 'Past tool result'
+				: 'Past step result'
+			: isAgentTool
+				? 'Tool result'
+				: 'Step result'
+	)
+	// Inspect the selected run on entry. A settings shortcut still opens its own tab.
+	const opensOnResult = untrack(
+		() =>
+			!pastResult &&
+			resultMark != undefined &&
+			(session?.tab !== 'settings' || session.settingsFor !== flowModule.id)
+	)
+	// The run holds a state for a call of a tool only once that call was opened in it.
+	let inputStateText = $derived(
+		isAgentTool && lastToolCall && !ran
+			? 'The agent called this tool in this run. Open Tool result to read the call.'
+			: inputValues.stateText
+	)
+	// The values under the inputs then come from two sets of flow inputs: the run's, and the
+	// form's for a test of the step alone.
+	let formDiffersFromRun = $derived(
+		session != undefined && !session.formMatchesRun && inputValues.phase === 'ran'
+	)
 
 	$effect(() => {
 		editor &&
@@ -524,25 +781,9 @@
 		$currentEditor = undefined
 	})
 
-	// Handle force test tab prop with animation
-	$effect(() => {
-		if (forceTestTab) {
-			selected = 'test'
-			// Add a smooth transition to the test tab
-			setTimeout(() => {
-				const testTab = document.querySelector('[value="test"]')
-				if (testTab) {
-					testTab.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-				}
-			}, 100)
-		}
-	})
-
 	let rawScriptLang = $derived(
 		flowModule.value.type == 'rawscript' ? flowModule.value.language : undefined
 	)
-
-	let modulePreviewResultViewer: ModulePreviewResultViewer | undefined = $state(undefined)
 
 	function retrieveDynCodeAndLang(value: FlowModuleValue): DynamicInput.HelperScript | undefined {
 		let helperScript: DynamicInput.HelperScript | undefined
@@ -575,10 +816,6 @@
 		return helperScript
 	}
 
-	function onJobDone() {
-		modulePreviewResultViewer?.getOutputPickerInner()?.setJobPreview()
-	}
-
 	let preparedSqlQueries = usePreparedAssetSqlQueries(
 		() => flowGraphAssetsCtx?.val.sqlQueries[flowModule.id],
 		() => opWs
@@ -586,6 +823,32 @@
 
 	// Debug mode state
 	let debugMode = $state(false)
+	// Leave room for the step title when the history button gains its label.
+	const showCodeLabel = $derived(width >= 560)
+	const canFoldCode = $derived(
+		!!session &&
+			!noEditor &&
+			flowModule.value.type === 'rawscript' &&
+			!debugMode &&
+			!diffMode &&
+			validCode
+	)
+	// Choose once on entry. Editing the name or adding the first parameter must not close Monaco.
+	let codeOpen = $state(
+		untrack(() => {
+			if (!session) return true
+			if (resultMark && !pastResult) return session.showStepCode ?? false
+			if (!flowModule.summary || !savedModule) return true
+			return session.showStepCode ?? !hasFields
+		})
+	)
+	// Opening a read-only preview shouldn't change the preference for inline editors.
+	let previewOpen = $state(false)
+	const folded = $derived(linkedStep ? !previewOpen : canFoldCode && !codeOpen)
+	function toggleCode() {
+		codeOpen = !codeOpen
+		if (session) session.showStepCode = codeOpen
+	}
 	let debugBreakpoints = new SvelteSet<number>()
 	let breakpointDecorations: string[] = $state([])
 	let currentLineDecoration: string[] = $state([])
@@ -801,8 +1064,8 @@
 			updateCurrentLineDecoration(undefined)
 		} else {
 			debugMode = true
-			// Switch to test tab when entering debug mode
-			selected = 'test'
+			// The debug toolbar and its panes are where the result is.
+			selectTab('result')
 		}
 	}
 
@@ -897,12 +1160,103 @@
 	})
 </script>
 
-<HostWindow onkeydown={onKeyDown} />
+{#snippet valueLine(argName: string)}
+	<StepInputValueLine values={inputValues} {argName} />
+{/snippet}
+
+{#snippet resultDot()}
+	{#if !pastResult}
+		<span
+			class="h-2 w-2 shrink-0 rounded-full {resultMark
+				? RESULT_DOT_CLASS[resultMark.status]
+				: 'border border-border-normal'}"
+			title={resultDotTitle}
+		></span>
+	{/if}
+{/snippet}
+
+{#snippet copilotFix({ jobId, result }: { jobId: string | undefined; result: unknown })}
+	{@const stepError = getStringError(result)}
+	{#if flowModule.value.type === 'rawscript' && editor && diffEditor && stepError}
+		<ScriptFix
+			lang={flowModule.value.language}
+			error={stepError}
+			{jobId}
+			moduleId={flowModule.id}
+		/>
+	{/if}
+{/snippet}
+
+{#snippet workerGroup()}
+	{#if customUi?.tagEdit !== false}
+		<FlowModuleWorkerTagSelect
+			isPreprocessor={preprocessorModule}
+			placeholder={customUi?.tagSelectPlaceholder}
+			noLabel={workerInSettings || customUi?.tagSelectNoLabel}
+			inSettings={workerInSettings}
+			nullTag={flowModule.value.type === 'flow'
+				? 'subflow default'
+				: (workspaceScriptTag ?? rawScriptLang ?? workspaceScriptLang)}
+			tag={workerTag}
+			on:change={(e) => setWorkerTag(e.detail ?? undefined)}
+		/>
+	{/if}
+{/snippet}
+
+{#snippet scriptBadges()}
+	<ScriptSettingsBadges
+		settings={referencedScriptSettings.settings}
+		class={linkedStep ? '' : 'px-2 pt-2'}
+		onclick={canEditWorkspaceScriptSettings ? openWorkspaceScriptSettings : undefined}
+	/>
+{/snippet}
+
+{#snippet linkedPreview()}
+	{#if linkedStep}
+		{@const isFlow = linkedStep.type === 'flow'}
+		{@const hub = linkedStep.path?.startsWith('hub/') ? linkedStep.path.split('/') : undefined}
+		<div class="flex items-center gap-2">
+			<div class="flex min-w-0 grow flex-wrap items-center gap-x-2 gap-y-1">
+				<span class="break-all text-xs text-secondary" title={linkedStep.path}>
+					{hub ? hub.slice(2).join('/') : linkedStep.path}
+				</span>
+				{#if reloadError || referencedScriptSettings.error}
+					<Badge small color="red" title={reloadError ?? referencedScriptSettings.error}>
+						Could not load {isFlow ? 'flow' : 'script'}
+					</Badge>
+				{/if}
+				{#if linkedStep.type === 'script'}
+					{#if hub}
+						<Badge small>Version {hub[1]}</Badge>
+					{:else if linkedStep.hash}
+						<Badge small title={`Pinned version ${linkedStep.hash}`}>
+							Pinned {truncateHash(linkedStep.hash)}
+						</Badge>
+					{:else}
+						<Badge small title="Uses the latest deployed version">Latest</Badge>
+					{/if}
+					{@render scriptBadges()}
+				{/if}
+			</div>
+			<Button
+				unifiedSize="sm"
+				variant="subtle"
+				startIcon={{ icon: isFlow ? Workflow : CodeXml }}
+				aria-expanded={previewOpen}
+				onClick={() => (previewOpen = !previewOpen)}
+			>
+				{previewOpen ? 'Hide' : 'Show'}
+				{isFlow ? 'flow' : 'code'}
+			</Button>
+		</div>
+	{/if}
+{/snippet}
 
 {#if flowModule.value}
-	<div class="h-full bg-surface" bind:clientWidth={width}>
+	<div class="h-full bg-surface" bind:clientWidth={measuredWidth}>
 		<FlowCard
 			flowModuleValue={flowModule?.value}
+			linkedPreview={linkedStep ? linkedPreview : undefined}
 			{noEditor}
 			on:setHash={(e) => {
 				if (flowModule.value.type == 'script') {
@@ -912,6 +1266,7 @@
 			on:fork={async () => {
 				const [module, state] = await fork(flowModule, opWs)
 				flowModule = module
+				codeOpen = true
 				flowStateStore.val[module.id] = state
 			}}
 			on:reload={reloadModule}
@@ -921,51 +1276,78 @@
 			{siblingToolNames}
 		>
 			{#snippet header()}
-				<FlowModuleHeader
-					tag={workspaceScriptTag ?? rawScriptLang ?? workspaceScriptLang}
-					module={flowModule}
-					on:tagChange={(e) => {
-						console.log('tagChange', e.detail)
-						if (flowModule.value.type == 'script' || flowModule.value.type == 'flow') {
-							flowModule.value.tag_override = e.detail
-						} else if (
-							flowModule.value.type == 'rawscript' ||
-							flowModule.value.type == 'aiagent' ||
-							flowModule.value.type == 'aidecision'
-						) {
-							flowModule.value.tag = e.detail
-						}
-					}}
-					on:reload={reloadModule}
-					on:createScriptFromInlineScript={async () => {
-						const [module, state] = await createScriptFromInlineScript(
-							flowModule,
-							flowModule.id,
-							flowStateStore.val[flowModule.id]?.schema,
-							$pathStore,
-							opWs
-						)
-						if (flowModule.value.type == 'rawscript') {
-							module.value.input_transforms = flowModule.value.input_transforms
-						}
-						flowModule = module
-						flowStateStore.val[module.id] = state
-					}}
-				/>
+				{#if !workerInSettings}
+					{@render workerGroup()}
+				{:else if workerTag && customUi?.tagEdit !== false}
+					<Button
+						unifiedSize="xs"
+						variant="subtle"
+						title="Worker group · {workerTag}"
+						startIcon={{ icon: Server }}
+						onClick={() => selectAdvanced('worker-group')}
+					>
+						<span class="max-w-20 truncate">{workerTag}</span>
+					</Button>
+				{/if}
+				{#if canFoldCode}
+					<Button
+						unifiedSize="sm"
+						variant="subtle"
+						startIcon={{ icon: CodeXml }}
+						title={folded ? 'Show code' : 'Hide code'}
+						iconOnly={!showCodeLabel}
+						aria-label={folded ? 'Show code' : 'Hide code'}
+						onClick={toggleCode}
+					>
+						{#if showCodeLabel}{folded ? 'Show code' : 'Hide code'}{/if}
+					</Button>
+				{/if}
+				{#if !folded || linkedStep}
+					<FlowModuleHeader
+						module={flowModule}
+						on:reload={reloadModule}
+						on:createScriptFromInlineScript={async () => {
+							const [module, state] = await createScriptFromInlineScript(
+								flowModule,
+								flowModule.id,
+								flowStateStore.val[flowModule.id]?.schema,
+								$pathStore,
+								opWs
+							)
+							if (flowModule.value.type == 'rawscript') {
+								module.value.input_transforms = flowModule.value.input_transforms
+							}
+							flowModule = module
+							flowStateStore.val[module.id] = state
+						}}
+					/>
+				{/if}
+				<!-- In the header, the test stays in one place whichever tab is open and whether the
+				     code is shown. Debugging starts from its own toolbar. -->
+				{#if !(debugMode && isDebuggableScript)}
+					<StepTestButton
+						mod={flowModule}
+						kind={isAgentTool ? 'tool' : 'step'}
+						{beforeTest}
+						compact={width < 520}
+					/>
+				{/if}
 			{/snippet}
 
 			<div class="h-full flex flex-col">
-				{#if flowModule.value.type === 'rawscript' && !noEditor}
-					<div class="shadow-sm px-1 border-b-1 border-gray-200 dark:border-gray-700">
+				{#if flowModule.value.type === 'rawscript' && !noEditor && !folded}
+					<div class="px-1 border-b">
 						<EditorBar
-							customUi={customUi?.editorBar}
+							customUi={session && !lastDeployedCode && !diffMode
+								? { ...customUi?.editorBar, diffMode: false }
+								: customUi?.editorBar}
 							workspace={opWs}
 							{validCode}
 							{editor}
 							lang={flowModule.value['language'] ?? 'deno'}
 							{websocketAlive}
 							iconOnly={width < EDITOR_BAR_WIDTH_THRESHOLD}
-							compactHelpers={width < EDITOR_BAR_HELPERS_INLINE_THRESHOLD}
+							compactHelpers={!!session || width < EDITOR_BAR_HELPERS_INLINE_THRESHOLD}
 							kind={editorScriptKind}
 							template={scriptTemplate}
 							args={Object.entries(flowModule.value.input_transforms).reduce((acc, [key, obj]) => {
@@ -976,48 +1358,43 @@
 							on:hideDiffMode={hideDiffMode}
 							{lastDeployedCode}
 							{diffMode}
-							openAiChat
-							moduleId={flowModule.id}
-						/>
+						>
+							{#snippet right()}
+								{#if assets?.length}
+									<AssetsDropdownButton {assets} />
+								{/if}
+								{#if isDebuggableScript && customUi?.editorBar?.debug != false && !builderCannotTestStep}
+									<Button
+										variant={debugMode ? 'accent' : 'subtle'}
+										unifiedSize="sm"
+										onclick={toggleDebugMode}
+										startIcon={{ icon: Bug }}
+										title="Toggle debug mode"
+									>
+										{debugMode ? 'Exit Debug' : 'Debug'}
+									</Button>
+								{/if}
+								{#if showDebugPanel && !showDebugConsole}
+									<Button
+										variant="default"
+										unifiedSize="sm"
+										onclick={() => (showDebugConsole = true)}
+										startIcon={{ icon: Terminal }}
+										title="Show Debug Console"
+									>
+										Console
+									</Button>
+								{/if}
+							{/snippet}
+						</EditorBar>
 					</div>
 				{/if}
 
-				<div class="min-h-0 flex-grow" id="flow-editor-editor">
+				<div class="min-h-0 flex-grow" id="flow-editor-editor" class:folded>
 					{#snippet topPaneContent()}
 						{#if flowModule.value.type === 'rawscript'}
 							{#if !noEditor}
 								{#key flowModule.id}
-									<div class="absolute top-2 right-4 z-10 flex flex-row gap-2">
-										{#if assets?.length}
-											<AssetsDropdownButton {assets} />
-										{/if}
-										{#if isDebuggableScript && customUi?.editorBar?.debug != false && !builderCannotTestStep}
-											<Button
-												variant={debugMode ? 'accent' : 'default'}
-												size="xs"
-												onclick={toggleDebugMode}
-												startIcon={{ icon: Bug }}
-												btnClasses={debugMode
-													? ''
-													: 'bg-surface hover:bg-surface-hover border border-tertiary/30'}
-												title="Toggle Debug Mode"
-											>
-												{debugMode ? 'Exit Debug' : 'Debug'}
-											</Button>
-										{/if}
-										{#if showDebugPanel && !showDebugConsole}
-											<Button
-												variant="default"
-												size="xs"
-												onclick={() => (showDebugConsole = true)}
-												startIcon={{ icon: Terminal }}
-												btnClasses="bg-surface hover:bg-surface-hover border border-tertiary/30"
-												title="Show Debug Console"
-											>
-												Console
-											</Button>
-										{/if}
-									</div>
 									{#if debugConsoleVisible}
 										<Splitpanes horizontal class="h-full">
 											<Pane bind:size={editorPaneSize} minSize={20}>
@@ -1032,26 +1409,8 @@
 														code={flowModule.value.content}
 														scriptLang={flowModule?.value?.language}
 														automaticLayout={true}
-														cmdEnterAction={async () => {
-															selected = 'test'
-															if (flowModule.value.type === 'rawscript' && editor) {
-																flowModule.value.content = editor.getCode()
-															}
-															await reload(flowModule)
-															modulePreview?.runTestWithStepArgs()
-														}}
-														on:change={async (event) => {
-															const content = event.detail
-															if (flowModule.value.type === 'rawscript') {
-																if (flowModule.value.content !== content) {
-																	flowModule.value.content = content
-																}
-																await reload(flowModule)
-																if (debugMode && breakpointDecorations.length > 0) {
-																	refreshBreakpointPositions()
-																}
-															}
-														}}
+														cmdEnterAction={testFromEditor}
+														on:change={onInlineChange}
 														formatAction={() => {
 															reload(flowModule)
 															saveDraft()
@@ -1093,26 +1452,8 @@
 												code={flowModule.value.content}
 												scriptLang={flowModule?.value?.language}
 												automaticLayout={true}
-												cmdEnterAction={async () => {
-													selected = 'test'
-													if (flowModule.value.type === 'rawscript' && editor) {
-														flowModule.value.content = editor.getCode()
-													}
-													await reload(flowModule)
-													modulePreview?.runTestWithStepArgs()
-												}}
-												on:change={async (event) => {
-													const content = event.detail
-													if (flowModule.value.type === 'rawscript') {
-														if (flowModule.value.content !== content) {
-															flowModule.value.content = content
-														}
-														await reload(flowModule)
-														if (debugMode && breakpointDecorations.length > 0) {
-															refreshBreakpointPositions()
-														}
-													}
-												}}
+												cmdEnterAction={testFromEditor}
+												on:change={onInlineChange}
 												formatAction={() => {
 													reload(flowModule)
 													saveDraft()
@@ -1145,33 +1486,122 @@
 								{/key}
 							{/if}
 						{:else if flowModule.value.type === 'script'}
-							{#if !noEditor && (customUi?.hubCode != false || !flowModule?.value?.path?.startsWith('hub/'))}
+							{#if !noEditor && !hideHubCode}
 								<div class="border-t">
-									{#if referencedScriptSettings.settings && getActiveScriptSettingsBadges(referencedScriptSettings.settings).length > 0}
-										<div class="flex flex-row items-center gap-2 px-2 pt-2 flex-wrap">
-											<ScriptSettingsBadges
-												settings={referencedScriptSettings.settings}
-												onclick={canEditWorkspaceScriptSettings
-													? openWorkspaceScriptSettings
-													: undefined}
-											/>
-										</div>
+									{#if !linkedStep}
+										{@render scriptBadges()}
 									{/if}
 									{#key forceReload}
 										<FlowModuleScript
 											bind:tag={workspaceScriptTag}
 											bind:language={workspaceScriptLang}
-											showAllCode={false}
+											showAllCode={previewOpen}
 											path={flowModule.value.path}
 											hash={flowModule.value.hash}
 										/>
 									{/key}
 								</div>
 							{/if}
-						{:else if flowModule.value.type === 'flow'}
+						{:else if flowModule.value.type === 'flow' && !folded}
 							{#key forceReload}
 								<FlowPathViewer path={flowModule.value.path} />
 							{/key}
+						{/if}
+					{/snippet}
+
+					{#snippet resultContent()}
+						{#if debugMode && isDebuggableScript}
+							<div class="flex h-full flex-col">
+								<div class="shrink-0" transition:slide={{ duration: 200 }}>
+									<DebugToolbar
+										connected={$debugState.connected}
+										running={$debugState.running}
+										stopped={$debugState.stopped}
+										breakpointCount={debugBreakpoints.size}
+										onStart={startDebugging}
+										onStop={stopDebugging}
+										onContinue={continueExecution}
+										onStepOver={stepOver}
+										onStepIn={stepIn}
+										onStepOut={stepOut}
+										onClearBreakpoints={clearAllBreakpoints}
+										onExitDebug={toggleDebugMode}
+									/>
+								</div>
+								<div class="min-h-0 flex-1">
+									{#if showDebugPanel || hasDebugResult}
+										<Splitpanes horizontal class="h-full">
+											<Pane size={50} minSize={15}>
+												<Splitpanes horizontal class="h-full">
+													<Pane size={50} minSize={10}>
+														<LogViewer
+															small
+															content={$debugState.logs}
+															isLoading={$debugState.running && !$debugState.stopped}
+															tag={undefined}
+														/>
+													</Pane>
+													<Pane size={50} minSize={10}>
+														{#if hasDebugResult}
+															<div class="h-full p-2 overflow-auto">
+																<DisplayResult
+																	result={$debugState.result}
+																	language={rawScriptLang}
+																/>
+															</div>
+														{:else}
+															<div
+																class="h-full flex items-center justify-center text-sm text-tertiary"
+															>
+																{#if $debugState.running && !$debugState.stopped}
+																	Running...
+																{:else if $debugState.stopped}
+																	Paused at breakpoint
+																{:else}
+																	Waiting for debug session
+																{/if}
+															</div>
+														{/if}
+													</Pane>
+												</Splitpanes>
+											</Pane>
+											<Pane size={50} minSize={15}>
+												<DebugPanel
+													stackFrames={$debugState.stackFrames}
+													scopes={$debugState.scopes}
+													variables={$debugState.variables}
+													client={dapClient}
+													bind:selectedFrameId={selectedDebugFrameId}
+												/>
+											</Pane>
+										</Splitpanes>
+									{:else}
+										<div class="h-full flex items-center justify-center text-sm text-tertiary">
+											Click "Debug" in the toolbar to start debugging
+										</div>
+									{/if}
+								</div>
+							</div>
+						{:else}
+							<StepResultPanel
+								mod={flowModule}
+								{ran}
+								kind={stepKind}
+								loopId={parentLoop?.id}
+								workspace={opWs}
+								disablePin={preprocessorModule || failureModule}
+								canTest={!builderCannotTestStep}
+								{inputChange}
+								onEditInputs={hasFields &&
+								!preprocessorModule &&
+								!builderCannotTestStep &&
+								visibleSelected !== 'inputs'
+									? () => selectTab('inputs')
+									: undefined}
+								callJobId={lastToolCall?.jobId}
+								onUpdateMock={updateMock}
+								{copilotFix}
+							/>
 						{/if}
 					{/snippet}
 
@@ -1181,18 +1611,40 @@
 								<div class="flex flex-col relative h-[99.99%]">
 									<Tabs
 										selected={visibleSelected}
-										on:selected={(event) => {
-											selected = event.detail
-										}}
+										on:selected={(event) => selectTab(event.detail as PanelTab)}
 										wrapperClass="shrink-0"
+										class={inputsWidth < 485 ? '[&>button]:px-0' : ''}
 									>
 										<!-- A tool's inputs are arguments of the tool, not of a step in the flow;
 										     `tool_inputs` is what the rest of the codebase calls them. -->
-										{#if !preprocessorModule}
-											<Tab value="inputs" label={isAgentTool ? 'Tool input' : 'Step Input'} />
+										{#if tabs.includes('inputs')}
+											<Tab value="inputs" label={isAgentTool ? 'Tool inputs' : 'Inputs'}>
+												{#snippet extra()}
+													{#if overrides.length && !builderCannotTestStep}
+														<Badge
+															small
+															color="gray"
+															title={`Only tests of this ${isAgentTool ? 'tool' : 'step'} use overrides for ${overrides.join(', ')}. Flow tests use the configured inputs.`}
+														>
+															<span
+																>{overrides.length}<span class:sr-only={inputsWidth < 415}
+																	>&nbsp;{overrides.length === 1 ? 'override' : 'overrides'}</span
+																></span
+															>
+														</Badge>
+													{/if}
+												{/snippet}
+											</Tab>
 										{/if}
-										{#if !builderCannotTestStep}
-											<Tab value="test" label={isAgentTool ? 'Test this tool' : 'Test this step'} />
+										{#if tabs.includes('test_input')}
+											<Tab value="test_input" label="Test input" />
+										{/if}
+										{#if tabs.includes('result')}
+											<Tab value="result" label={resultTabLabel}>
+												{#snippet extra()}
+													{@render resultDot()}
+												{/snippet}
+											</Tab>
 										{/if}
 										{#if canShowChatTab && flowModule.value.type === 'aiagent'}
 											<Tab
@@ -1242,6 +1694,7 @@
 												error={failureModule}
 												noPadding
 												sidePane={staticOnly}
+												dropdown={!staticOnly}
 											>
 												{#if reloadError}
 													<div
@@ -1304,6 +1757,36 @@
 														}
 													/>
 												{/if}
+												{#if hasFields && (inputStateText || formDiffersFromRun || waitingNote)}
+													<div
+														class="flex flex-wrap items-center gap-x-2 gap-y-1 px-2 pt-2 text-2xs text-secondary xl:px-4"
+													>
+														{#if inputStateText}
+															<span>{inputStateText}</span>
+														{/if}
+														{#if waitingNote && session}
+															<span>{waitingNote.text}</span>
+															<Button
+																variant="subtle"
+																unifiedSize="xs"
+																title={waitingNote.title}
+																onClick={() =>
+																	testUpToStep(
+																		{ session, flowStore, selectionManager },
+																		flowModule.id
+																	)}
+															>
+																Test up to this step
+															</Button>
+														{/if}
+														{#if formDiffersFromRun}
+															<span>The current flow inputs differ from this run.</span>
+															<Button variant="subtle" unifiedSize="xs" onClick={useRunInputs}>
+																Load run inputs
+															</Button>
+														{/if}
+													</div>
+												{/if}
 												{#if flowModule.value.type === 'aiagent'}
 													<AiAgentStepInputs
 														class="px-2 xl:px-4 pb-8"
@@ -1353,6 +1836,8 @@
 															? (detail) =>
 																	flowModuleSchemaMap?.addToolToAgent(flowModule.id, detail)
 															: undefined}
+														{valueLine}
+														aiFill={false}
 													/>
 												{:else}
 													<InputTransformSchemaForm
@@ -1388,6 +1873,7 @@
 														helperScript={retrieveDynCodeAndLang(flowModule.value)}
 														chatInputEnabled={flowStore.val.value?.chat_input_enabled ?? false}
 														workspace={opWs}
+														{valueLine}
 													/>
 												{/if}
 												{#if agentLinked}
@@ -1418,42 +1904,18 @@
 												{/if}
 											</PropPickerWrapper>
 										</div>
-									{:else if visibleSelected === 'test'}
-										{#if debugMode && isDebuggableScript}
-											<div transition:slide={{ duration: 200 }}>
-												<DebugToolbar
-													connected={$debugState.connected}
-													running={$debugState.running}
-													stopped={$debugState.stopped}
-													breakpointCount={debugBreakpoints.size}
-													onStart={startDebugging}
-													onStop={stopDebugging}
-													onContinue={continueExecution}
-													onStepOver={stepOver}
-													onStepIn={stepIn}
-													onStepOut={stepOut}
-													onClearBreakpoints={clearAllBreakpoints}
-													onExitDebug={toggleDebugMode}
-												/>
-											</div>
-										{/if}
-										<ModulePreview
-											class="flex-1"
-											pickableProperties={stepPropPicker.pickableProperties}
-											bind:this={modulePreview}
-											mod={flowModule}
-											{noEditor}
-											schema={agentLinked
-												? linkedAgentStepSchema(flowStateStore.val[flowModule.id]?.schema ?? {})
-												: (flowStateStore.val[flowModule.id]?.schema ?? {})}
-											bind:testJob
-											bind:testIsLoading
-											bind:scriptProgress
-											focusArg={highlightArg}
-											{onJobDone}
-											hideRunButton={debugMode && isDebuggableScript}
-											openFieldsKey={agentFieldsKey}
-										/>
+									{:else if visibleSelected === 'test_input'}
+										<div class="flex-1 overflow-auto p-4">
+											<ModulePreviewForm
+												pickableProperties={stepPropPicker.pickableProperties}
+												mod={flowModule}
+												schema={stepSchema}
+											/>
+										</div>
+									{:else if visibleSelected === 'result'}
+										<div class="min-h-0 flex-1">
+											{@render resultContent()}
+										</div>
 									{:else if visibleSelected === 'chat' && canShowChatTab && flowModule.value.type === 'aiagent'}
 										<div class="flex-1 overflow-auto p-4">
 											<Section label="Conversation output">
@@ -1533,8 +1995,12 @@
 										</div>
 									{:else if visibleSelected === 'advanced'}
 										<FlowRunSettings
+											workerGroup={workerInSettings ? workerGroup : undefined}
 											bind:this={runSettings}
-											onApplyS3Snippet={(code) => editor?.setCode(code)}
+											onApplyS3Snippet={(code) => {
+												codeOpen = true
+												editor?.setCode(code)
+											}}
 											bind:flowModule
 											{isAgentTool}
 											{parentModule}
@@ -1550,111 +2016,33 @@
 											{workspaceScriptNoEditReason}
 											onEditWorkspaceScript={openWorkspaceScriptSettings}
 										/>
-									{:else if visibleSelected === 'cannot_test'}
-										<div class="h-full flex items-center justify-center text-sm text-tertiary">
-											Your role cannot test this step.
-										</div>
 									{/if}
 								</div>
 							</Pane>
-							{#if visibleSelected === 'test'}
+							{#if wide}
 								<Pane minSize={20} class="relative">
-									{#if stepHistoryLoader?.stepStates[flowModule.id]?.initial && !flowModule.mock?.enabled}
-										<!-- svelte-ignore a11y_no_static_element_interactions -->
-										<!-- svelte-ignore a11y_click_events_have_key_events -->
-										<div
-											onclick={() => {
-												stepHistoryLoader?.resetInitial(flowModule.id)
-											}}
-											class="cursor-pointer h-full hover:bg-gray-500/20 dark:hover:bg-gray-500/20 dark:bg-gray-500/80 bg-gray-500/40 absolute top-0 left-0 w-full z-50"
-										>
-											<div class="text-center text-primary text-sm py-2 pt-20"
-												><span class="font-bold border p-2 bg-surface-secondary rounded-md"
-													>Run loaded from history</span
-												></div
+									<div class="flex h-full flex-col">
+										<!-- Shaped as a tab, so that it lines up with the strip beside it. -->
+										<div class="flex shrink-0 border-b">
+											<div
+												class="border-b-2 border-transparent px-2 py-1 text-xs font-semibold text-emphasis"
 											>
+												<div class="my-1 flex items-center gap-2 px-2">
+													{resultTabLabel}
+													{@render resultDot()}
+												</div>
+											</div>
 										</div>
-									{/if}
-									{#if showDebugPanel || hasDebugResult}
-										<Splitpanes horizontal class="h-full">
-											<Pane size={50} minSize={15}>
-												<Splitpanes horizontal class="h-full">
-													<Pane size={50} minSize={10}>
-														<LogViewer
-															small
-															content={$debugState.logs}
-															isLoading={$debugState.running && !$debugState.stopped}
-															tag={undefined}
-														/>
-													</Pane>
-													<Pane size={50} minSize={10}>
-														{#if hasDebugResult}
-															<div class="h-full p-2 overflow-auto">
-																<DisplayResult
-																	result={$debugState.result}
-																	language={rawScriptLang}
-																/>
-															</div>
-														{:else}
-															<div
-																class="h-full flex items-center justify-center text-sm text-tertiary"
-															>
-																{#if $debugState.running && !$debugState.stopped}
-																	Running...
-																{:else if $debugState.stopped}
-																	Paused at breakpoint
-																{:else}
-																	Waiting for debug session
-																{/if}
-															</div>
-														{/if}
-													</Pane>
-												</Splitpanes>
-											</Pane>
-											<Pane size={50} minSize={15}>
-												<DebugPanel
-													stackFrames={$debugState.stackFrames}
-													scopes={$debugState.scopes}
-													variables={$debugState.variables}
-													client={dapClient}
-													bind:selectedFrameId={selectedDebugFrameId}
-												/>
-											</Pane>
-										</Splitpanes>
-									{:else if debugMode && isDebuggableScript}
-										<div class="h-full flex items-center justify-center text-sm text-tertiary">
-											Click "Debug" in the toolbar to start debugging
+										<div class="min-h-0 flex-1">
+											{@render resultContent()}
 										</div>
-									{:else}
-										<ModulePreviewResultViewer
-											lang={flowModule.value['language'] ?? 'deno'}
-											{editor}
-											{diffEditor}
-											loopStatus={parentLoop
-												? { type: 'inside', flow: parentLoop.type }
-												: undefined}
-											onUpdateMock={(detail) => {
-												flowModule.mock = nextMock(flowModule.mock, detail)
-												flowModule = flowModule
-												refreshStateStore(flowStore)
-											}}
-											{testJob}
-											{scriptProgress}
-											mod={flowModule}
-											{testIsLoading}
-											disableMock={preprocessorModule || failureModule}
-											disableHistory={failureModule}
-											loadingJob={stepHistoryLoader?.stepStates[flowModule.id]?.loadingJobs}
-											tagLabel={customUi?.tagLabel}
-											bind:this={modulePreviewResultViewer}
-										/>
-									{/if}
+									</div>
 								</Pane>
 							{/if}
 						</Splitpanes>
 					{/snippet}
 
-					{#if flowModule.value.type === 'aiagent' || flowModule.value.type === 'aidecision' || (noEditor && flowModule.value.type !== 'flow')}
+					{#if flowModule.value.type === 'aiagent' || flowModule.value.type === 'aidecision' || hideHubCode || (noEditor && flowModule.value.type !== 'flow')}
 						<!-- Top pane has no content to show (aiagent has no editor; rawscript/script
 						gate their content on !noEditor). Skip the Splitpanes wrapper entirely so
 						there's no orphan splitter. type === 'flow' still renders FlowPathViewer
@@ -1664,10 +2052,10 @@
 						</div>
 					{:else}
 						<Splitpanes horizontal>
-							<Pane bind:size={editorPanelSize} minSize={10} class="relative">
+							<Pane bind:size={editorPanelSize} minSize={10} class="relative step-code">
 								{@render topPaneContent()}
 							</Pane>
-							<Pane bind:size={editorSettingsPanelSize} minSize={20}>
+							<Pane bind:size={editorSettingsPanelSize} minSize={20} class="step-fields">
 								{@render bottomPaneContent()}
 							</Pane>
 						</Splitpanes>
@@ -1679,3 +2067,14 @@
 {:else}
 	Incorrect flow module type
 {/if}
+
+<style>
+	/* Keep the editor model alive when folded for pending writes, diffing and undo. */
+	.folded > :global(.splitpanes > .step-code),
+	.folded > :global(.splitpanes > .splitpanes__splitter) {
+		display: none;
+	}
+	.folded > :global(.splitpanes > .step-fields) {
+		height: 100% !important;
+	}
+</style>

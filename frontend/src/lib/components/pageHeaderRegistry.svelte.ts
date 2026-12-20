@@ -21,6 +21,8 @@ export type PageHeaderItem = {
 	/** Shown whole. Clicking it opens whatever the page hangs off it with `pathTrigger`, and copies
 	 *  the path where there is none. */
 	path: string | undefined
+	/** Label for a draft that does not have a user-chosen path yet. */
+	draftLabel?: string
 	/** Wraps the band's own path segment in whatever the page wants behind it — its rename
 	 *  popover, anchored there rather than beside the summary, so the editor opens under the half
 	 *  of the name that was clicked. The band passes the path as it renders it and the classes its
@@ -31,6 +33,8 @@ export type PageHeaderItem = {
 	/** Rendered in place of the plain summary, for a page whose summary is itself a control —
 	 *  a detail page's rename-and-labels popover, an editor's editable title. */
 	summaryContent?: Snippet
+	/** On a narrow phone, give a wrapping title the space of the separator and extra gaps. */
+	compactSummary?: boolean
 	/** The item's own icon, drawn before the summary at the size the band passes: an app's. */
 	icon?: Snippet<[number]>
 }

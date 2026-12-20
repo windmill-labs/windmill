@@ -21,8 +21,10 @@
 	function filterIterFromInput(inputJson: Record<string, any> | undefined): Record<string, any> {
 		if (!inputJson || typeof inputJson !== 'object' || (!inputJson.iter && !inputJson.iter_parent))
 			return {}
+		// `data` holds the selection the graph was laid out with, which a click does not update.
+		const selectedId = selectionManager ? selectionManager.getSelectedId() : data.selectedId
 		const selectedIdIsDescendant =
-			data.selectedId !== undefined && isSelectedDescendant(data.module, data.selectedId)
+			selectedId !== undefined && isSelectedDescendant(data.module, selectedId)
 		if (selectedIdIsDescendant === 'child') {
 			return { iter: inputJson.iter }
 		}
@@ -60,7 +62,7 @@
 <NodeWrapper nodeId={id}>
 	{#snippet children({ darkMode })}
 		<VirtualItem
-			label={data.simplifiedTriggerView ? 'For each new event' : 'Do one iteration'}
+			label={data.simplifiedTriggerView ? 'For each new event' : 'Current item'}
 			selectable={false}
 			selected={selectionManager && selectionManager.isNodeSelected(id)}
 			id={data.id}

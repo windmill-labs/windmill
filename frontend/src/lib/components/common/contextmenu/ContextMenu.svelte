@@ -33,6 +33,8 @@
 		class?: string
 		onItemClick?: (item: ContextMenuItem) => void
 		closeOnOutsideClick?: boolean
+		/** A child button already opens these actions, so the wrapper must not be a second button. */
+		hasMenuButton?: boolean
 		/** Tailwind z-index class of the menu; raise it above a drawer the trigger sits in. */
 		zIndex?: string
 	}
@@ -44,6 +46,7 @@
 		class: className = '',
 		onItemClick,
 		closeOnOutsideClick = true,
+		hasMenuButton = false,
 		zIndex
 	}: Props = $props()
 
@@ -93,9 +96,9 @@
 <div
 	use:melt={$trigger}
 	class={twMerge('block w-full h-full', className)}
-	role="button"
-	tabindex="0"
-	aria-label="Right click for context menu"
+	{...hasMenuButton
+		? { role: 'presentation' as const }
+		: { role: 'button' as const, tabindex: 0, 'aria-label': 'Right click for context menu' }}
 	use:pointerDownOutside={{
 		capture: true,
 		stopPropagation: false,

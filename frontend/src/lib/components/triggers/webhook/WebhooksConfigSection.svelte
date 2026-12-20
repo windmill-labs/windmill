@@ -10,7 +10,7 @@
 		SCRIPT_VIEW_SHOW_CREATE_TOKEN_BUTTON
 	} from '$lib/consts'
 	import bash from 'svelte-highlight/languages/bash'
-	import { Tabs, Tab, TabContent, Button } from '$lib/components/common'
+	import { Tabs, Tab, TabContent, Button, Section, Url } from '$lib/components/common'
 	import { ArrowDownRight, ArrowUpRight, Copy } from 'lucide-svelte'
 	import { typescript } from 'svelte-highlight/languages'
 	import ClipboardPanel from '../../details/ClipboardPanel.svelte'
@@ -62,11 +62,14 @@
 		agent = false,
 		chat = false
 	}: Props = $props()
+	const tokenInputId = $props.id()
 	const kind: WebhookTarget['kind'] = $derived(agent ? 'agent' : isFlow ? 'flow' : 'script')
 	const operatingWorkspace = useOperatingWorkspace()
 	const wsId = $derived($operatingWorkspace)
 
-	const WEBHOOK_BASE_URL = $derived(`${apiBaseUrl('webhooks')}/api/w/${encodePathParam('workspace', wsId ?? '')}/jobs`)
+	const WEBHOOK_BASE_URL = $derived(
+		`${apiBaseUrl('webhooks')}/api/w/${encodePathParam('workspace', wsId ?? '')}/jobs`
+	)
 
 	let baseWebhookUrl = $derived.by(() => {
 		let webhookUrlPath: string
@@ -108,6 +111,14 @@
 	let callMethod = $state('post') as 'get' | 'post'
 	let runnableId = $state('path') as 'runnableVersion' | 'path'
 	let tokenType = $state('headers') as 'query' | 'headers'
+	const optionsSummary = $derived(
+		[
+			{ async: 'Async', sync: 'Sync', sync_sse: 'Sync SSE' }[requestType],
+			callMethod.toUpperCase(),
+			runnableId === 'path' ? 'By path' : isFlow ? 'By flow version' : 'By hash',
+			tokenType === 'headers' ? 'Token in headers' : 'Token in query'
+		].join(' · ')
+	)
 
 	const sdkOffered = $derived(chat && kind !== 'script')
 	$effect(() => {
@@ -360,217 +371,242 @@ done`
 	{scopes}
 />
 
-<div class="flex flex-col gap-8">
-	{#if SCRIPT_VIEW_SHOW_CREATE_TOKEN_BUTTON}
-		<Label label="Token">
-			<div class="flex flex-row justify-between gap-2 whitespace-nowrap">
-				<TextInput
-					bind:value={token}
-					inputProps={{ placeholder: 'Paste your token here once created to alter examples below' }}
-					class="!text-xs !font-normal"
-				/>
-				<Button size="xs" variant="default" on:click={() => userSettings?.openDrawer()}>
-					Create a Webhook-specific Token
-					<Tooltip light>
-						The token will have a scope such that it can only be used to trigger this {kind}. It is
-						safe to share as it cannot be used to impersonate you.
-					</Tooltip>
-				</Button>
-			</div>
-			<div class="mt-2">
-				<CollapseLink text="Test this token" bind:open={tokenTestOpen}>
-					{#key `${callMethod} ${webhookRoutePath}`}
-						<TokenInspector
-							{token}
-							workspace={wsId}
-							defaultPath={webhookRoutePath}
-							defaultMethod={callMethod.toUpperCase()}
-						/>
-					{/key}
-				</CollapseLink>
-			</div>
-		</Label>
-	{/if}
+<div class="flex flex-col gap-6">
+	<!-- Where to call it comes first; how to call it from code is folded under the example. -->
+	<div class="flex flex-col gap-2">
+		<Url {url} label={callMethod.toUpperCase()} />
+		<!-- An agent has one endpoint: it starts a run, by path, and answers with its job id. -->
+		{#if !agent}
+			<Section label="Request options" collapsable small>
+				{#snippet badge()}
+					<span class="truncate pl-2 text-xs text-secondary">{optionsSummary}</span>
+				{/snippet}
+				<div class="flex flex-col gap-6">
+					{@render requestOptions()}
+				</div>
+			</Section>
+		{/if}
+	</div>
 
-	<Label label="AI prompt">
+	{#if SCRIPT_VIEW_SHOW_CREATE_TOKEN_BUTTON || !agent}
 		<div class="flex flex-col gap-2">
-			<div class="flex items-center gap-4">
-				<Button
-					variant="default"
-					unifiedSize="sm"
-					startIcon={{ icon: Copy }}
-					onClick={() => copyToClipboard(integrationPrompt(target))}
-				>
-					Copy prompt for AI
-				</Button>
-				<CollapseLink text="Show prompt" class="mb-0" bind:open={promptOpen} />
-			</div>
-			<span class="text-2xs text-hint">
-				Share it with your coding assistant, after setting the token above as <code
-					>WINDMILL_TOKEN</code
-				> in your project's environment.
-			</span>
-			{#if promptOpen}
-				<CopyableCodeBlock code={integrationPrompt(target)} language={markdown} wrap />
+			{#if SCRIPT_VIEW_SHOW_CREATE_TOKEN_BUTTON}
+				<div class="flex">
+					<Button unifiedSize="sm" variant="default" onClick={() => userSettings?.openDrawer()}>
+						Create a webhook-specific token
+						<Tooltip light>
+							The token will have a scope such that it can only be used to trigger this {kind}. It
+							is safe to share as it cannot be used to impersonate you.
+						</Tooltip>
+					</Button>
+				</div>
+			{/if}
+			{#if !agent}
+				<TriggerTokens bind:this={triggerTokens} {isFlow} {path} labelPrefix="webhook" />
 			{/if}
 		</div>
-	</Label>
-	{#snippet httpExamples()}
-		<div class="flex flex-col gap-6">
-			<!-- An agent has one endpoint: it starts a run, by path, and answers with its job id. -->
-			{#if !agent}
-				<Label label="Request type">
-					<ToggleButtonGroup bind:selected={requestType}>
-						{#snippet children({ item })}
-							<ToggleButton
-								label="Async"
-								value="async"
-								tooltip="The returning value is the uuid of the job assigned to execute the job."
-								{item}
-							/>
-							<ToggleButton
-								label="Sync"
-								value="sync"
-								tooltip="Triggers the execution, wait for the job to complete and return it as a response."
-								{item}
-							/>
-							<ToggleButton
-								label="Sync SSE"
-								value="sync_sse"
-								tooltip={'Triggers the execution and returns an SSE stream. ' +
-									(isFlow
-										? 'Only useful if the last step of the flow returns a stream.'
-										: 'Only useful if the script returns a stream.')}
-								{item}
-							/>
-						{/snippet}
-					</ToggleButtonGroup>
-				</Label>
-				<Label label="Call method">
-					<ToggleButtonGroup bind:selected={callMethod}>
-						{#snippet children({ item })}
-							<ToggleButton
-								label="POST"
-								icon={ArrowDownRight}
-								selectedColor="#14b8a6"
-								value="post"
-								{item}
-							/>
-							<ToggleButton
-								label="GET"
-								icon={ArrowUpRight}
-								selectedColor="#fb923c"
-								value="get"
-								{item}
-								disabled={requestType !== 'sync' && requestType !== 'sync_sse'}
-							/>
-						{/snippet}
-					</ToggleButtonGroup>
-				</Label>
-				<Label label="Reference type">
-					<ToggleButtonGroup bind:selected={runnableId}>
-						{#snippet children({ item })}
-							<ToggleButton label="Path" value="path" {item} />
-							<ToggleButton
-								label={isFlow ? 'Flow version' : 'Hash'}
-								value="runnableVersion"
-								disabled={!runnableVersion}
-								{item}
-							/>
-						{/snippet}
-					</ToggleButtonGroup>
-				</Label>
-				<Label label="Token configuration">
-					<ToggleButtonGroup bind:selected={tokenType}>
-						{#snippet children({ item })}
-							<ToggleButton label="Token in Headers" value="headers" {item} />
-							<ToggleButton label="Token in Query" value="query" {item} />
-						{/snippet}
-					</ToggleButtonGroup>
-				</Label>
-			{/if}
-			<div class="rounded-md border border-light bg-surface-tertiary">
-				<div class="flex items-center justify-between gap-2 px-3 pt-3">
-					<span class="text-sm font-semibold text-emphasis">Request</span>
-					<ToggleButtonGroup bind:selected={example} noWFull>
-						{#snippet children({ item })}
-							<ToggleButton label="REST" value="rest" {item} small />
-							{#if SCRIPT_VIEW_SHOW_EXAMPLE_CURL}
-								<ToggleButton label="Curl" value="curl" {item} small />
-							{/if}
-							<ToggleButton label="Fetch" value="fetch" {item} small />
-						{/snippet}
-					</ToggleButtonGroup>
-				</div>
-				<div class="p-3">
-					{#key token}
-						{#if example === 'rest'}
-							<div class="flex flex-col gap-6">
-								<Label label="Url">
-									<ClipboardPanel content={url} />
-								</Label>
+	{/if}
 
-								{#if callMethod !== 'get'}
-									<Label label="Body">
-										<ClipboardPanel content={JSON.stringify(cleanedRunnableArgs ?? {}, null, 2)} />
-									</Label>
-								{/if}
-								{#key callMethod}
-									{#key tokenType}
-										<Label label="Headers">
-											<ClipboardPanel content={JSON.stringify(headers(), null, 2)} />
-										</Label>
-									{/key}
-								{/key}
-							</div>
-						{:else if example === 'curl'}
-							<CopyableCodeBlock code={curlCode()} language={bash} />
-						{:else}
-							<CopyableCodeBlock code={fetchCode()} language={typescript} />
+	{#snippet requestOptions()}
+		<Label label="Request type">
+			<ToggleButtonGroup bind:selected={requestType}>
+				{#snippet children({ item })}
+					<ToggleButton
+						label="Async"
+						value="async"
+						tooltip="The returning value is the uuid of the job assigned to execute the job."
+						{item}
+					/>
+					<ToggleButton
+						label="Sync"
+						value="sync"
+						tooltip="Triggers the execution, wait for the job to complete and return it as a response."
+						{item}
+					/>
+					<ToggleButton
+						label="Sync SSE"
+						value="sync_sse"
+						tooltip={'Triggers the execution and returns an SSE stream. ' +
+							(isFlow
+								? 'Only useful if the last step of the flow returns a stream.'
+								: 'Only useful if the script returns a stream.')}
+						{item}
+					/>
+				{/snippet}
+			</ToggleButtonGroup>
+		</Label>
+		<Label label="Call method">
+			<ToggleButtonGroup bind:selected={callMethod}>
+				{#snippet children({ item })}
+					<ToggleButton
+						label="POST"
+						icon={ArrowDownRight}
+						selectedColor="#14b8a6"
+						value="post"
+						{item}
+					/>
+					<ToggleButton
+						label="GET"
+						icon={ArrowUpRight}
+						selectedColor="#fb923c"
+						value="get"
+						{item}
+						disabled={requestType !== 'sync' && requestType !== 'sync_sse'}
+					/>
+				{/snippet}
+			</ToggleButtonGroup>
+		</Label>
+		<Label label="Reference type">
+			<ToggleButtonGroup bind:selected={runnableId}>
+				{#snippet children({ item })}
+					<ToggleButton label="Path" value="path" {item} />
+					<ToggleButton
+						label={isFlow ? 'Flow version' : 'Hash'}
+						value="runnableVersion"
+						disabled={!runnableVersion}
+						{item}
+					/>
+				{/snippet}
+			</ToggleButtonGroup>
+		</Label>
+		<Label label="Token configuration">
+			<ToggleButtonGroup bind:selected={tokenType}>
+				{#snippet children({ item })}
+					<ToggleButton label="Token in headers" value="headers" {item} />
+					<ToggleButton label="Token in query" value="query" {item} />
+				{/snippet}
+			</ToggleButtonGroup>
+		</Label>
+	{/snippet}
+
+	{#snippet requestBox()}
+		<div class="rounded-md border border-light bg-surface-tertiary">
+			<div class="flex items-center justify-between gap-2 px-3 pt-3">
+				<span class="text-sm font-semibold text-emphasis">Request</span>
+				<ToggleButtonGroup bind:selected={example} noWFull>
+					{#snippet children({ item })}
+						<ToggleButton label="REST" value="rest" {item} small />
+						{#if SCRIPT_VIEW_SHOW_EXAMPLE_CURL}
+							<ToggleButton label="Curl" value="curl" {item} small />
 						{/if}
-					{/key}
-				</div>
+						<ToggleButton label="Fetch" value="fetch" {item} small />
+					{/snippet}
+				</ToggleButtonGroup>
+			</div>
+			<div class="p-3">
+				{#key token}
+					{#if example === 'rest'}
+						<div class="flex flex-col gap-6">
+							{#if callMethod !== 'get'}
+								<Label label="Body">
+									<ClipboardPanel content={JSON.stringify(cleanedRunnableArgs ?? {}, null, 2)} />
+								</Label>
+							{/if}
+							{#key callMethod}
+								{#key tokenType}
+									<Label label="Headers">
+										<ClipboardPanel content={JSON.stringify(headers(), null, 2)} />
+									</Label>
+								{/key}
+							{/key}
+						</div>
+					{:else if example === 'curl'}
+						<CopyableCodeBlock code={curlCode()} language={bash} />
+					{:else}
+						<CopyableCodeBlock code={fetchCode()} language={typescript} />
+					{/if}
+				{/key}
 			</div>
 		</div>
 	{/snippet}
 
-	<!-- The chat SDK names every endpoint itself, so the HTTP settings live under their own tab. -->
-	{#if sdkOffered}
-		<div>
-			<Tabs bind:selected={surface}>
-				<Tab value="http" label="HTTP" />
-				<Tab value="sdk" label="Chat SDK" />
-				{#snippet content()}
-					<TabContent value="http" class="mt-4">
-						{@render httpExamples()}
-					</TabContent>
-					<TabContent value="sdk" class="flex flex-col gap-2 mt-4">
-						<span class="text-xs text-secondary">
-							Streams each answer and keeps the conversations, with any framework.
-						</span>
-						<div class="flex flex-col gap-3 rounded-md border border-light bg-surface-tertiary p-3">
-							<div class="flex items-center justify-between gap-2">
-								<span class="text-sm font-semibold text-emphasis">Usage</span>
-								<ToggleButtonGroup bind:selected={sdkFlavor} noWFull>
-									{#snippet children({ item })}
-										<ToggleButton value="react" label="React" {item} small />
-										<ToggleButton value="any" label="Any framework" {item} small />
-									{/snippet}
-								</ToggleButtonGroup>
-							</div>
-							<CopyableCodeBlock
-								code={sdkFlavor === 'react' ? sdkReactExample(target) : sdkExample(target)}
-								language={typescript}
-							/>
-						</div>
-					</TabContent>
-				{/snippet}
-			</Tabs>
+	<Section label="Example request" collapsable small>
+		<div class="flex flex-col gap-6">
+			{#if SCRIPT_VIEW_SHOW_CREATE_TOKEN_BUTTON}
+				<Label label="Token" for={tokenInputId}>
+					<TextInput
+						bind:value={token}
+						inputProps={{
+							id: tokenInputId,
+							placeholder: 'Paste a token to use it in the examples'
+						}}
+						class="!text-xs !font-normal"
+					/>
+					<div class="mt-2">
+						<CollapseLink text="Test this token" bind:open={tokenTestOpen}>
+							{#key `${callMethod} ${webhookRoutePath}`}
+								<TokenInspector
+									{token}
+									workspace={wsId}
+									defaultPath={webhookRoutePath}
+									defaultMethod={callMethod.toUpperCase()}
+								/>
+							{/key}
+						</CollapseLink>
+					</div>
+				</Label>
+			{/if}
+			<!-- The chat SDK names every endpoint itself, so only the HTTP tab follows the request options. -->
+			{#if sdkOffered}
+				<div>
+					<Tabs bind:selected={surface}>
+						<Tab value="http" label="HTTP" />
+						<Tab value="sdk" label="Chat SDK" />
+						{#snippet content()}
+							<TabContent value="http" class="mt-4">
+								{@render requestBox()}
+							</TabContent>
+							<TabContent value="sdk" class="flex flex-col gap-2 mt-4">
+								<span class="text-xs text-secondary">
+									Streams each answer and keeps the conversations, with any framework.
+								</span>
+								<div
+									class="flex flex-col gap-3 rounded-md border border-light bg-surface-tertiary p-3"
+								>
+									<div class="flex items-center justify-between gap-2">
+										<span class="text-sm font-semibold text-emphasis">Usage</span>
+										<ToggleButtonGroup bind:selected={sdkFlavor} noWFull>
+											{#snippet children({ item })}
+												<ToggleButton value="react" label="React" {item} small />
+												<ToggleButton value="any" label="Any framework" {item} small />
+											{/snippet}
+										</ToggleButtonGroup>
+									</div>
+									<CopyableCodeBlock
+										code={sdkFlavor === 'react' ? sdkReactExample(target) : sdkExample(target)}
+										language={typescript}
+									/>
+								</div>
+							</TabContent>
+						{/snippet}
+					</Tabs>
+				</div>
+			{:else}
+				{@render requestBox()}
+			{/if}
+			<Label label="AI prompt">
+				<div class="flex flex-col gap-2">
+					<div class="flex items-center gap-4">
+						<Button
+							variant="default"
+							unifiedSize="sm"
+							startIcon={{ icon: Copy }}
+							onClick={() => copyToClipboard(integrationPrompt(target))}
+						>
+							Copy prompt for AI
+						</Button>
+						<CollapseLink text="Show prompt" class="mb-0" bind:open={promptOpen} />
+					</div>
+					<span class="text-2xs text-hint">
+						Share it with your coding assistant, after setting the token above as <code
+							>WINDMILL_TOKEN</code
+						> in your project's environment.
+					</span>
+					{#if promptOpen}
+						<CopyableCodeBlock code={integrationPrompt(target)} language={markdown} wrap />
+					{/if}
+				</div>
+			</Label>
 		</div>
-	{:else}
-		{@render httpExamples()}
-	{/if}
-	{#if !agent}
-		<TriggerTokens bind:this={triggerTokens} {isFlow} {path} labelPrefix="webhook" />
-	{/if}
+	</Section>
 </div>

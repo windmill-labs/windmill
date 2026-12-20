@@ -1,6 +1,7 @@
 <script lang="ts">
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import PreprocessedArgsDisplay from '$lib/components/runs/PreprocessedArgsDisplay.svelte'
+	import { isTestRun } from './TestRunBadge.svelte'
 	import { getJobKindDisplayLabel, msToCompactDuration, truncateHash } from '$lib/utils'
 	import { truncateRev } from '$lib/utils'
 	import Badge from '$lib/components/common/badge/Badge.svelte'
@@ -29,6 +30,7 @@
 		/** When its concurrency limit let in the job it had held back. */
 		concurrencyReleasedAt?: string
 		showScriptHash?: boolean
+		showTag?: boolean
 		onFilterByConcurrencyKey?: (key: string) => void
 		large?: boolean
 	}
@@ -41,6 +43,7 @@
 		concurrencyDeferredFrom,
 		concurrencyReleasedAt,
 		showScriptHash = true,
+		showTag = true,
 		onFilterByConcurrencyKey,
 		large = false
 	}: Props = $props()
@@ -99,7 +102,7 @@
 		</div>
 	{/if}
 {/if}
-{#if job && 'job_kind' in job}
+{#if job && 'job_kind' in job && !isTestRun(job)}
 	<div>
 		<Badge color="gray" {large}>Kind: {getJobKindDisplayLabel(job.job_kind, job.script_path)}</Badge
 		>
@@ -119,7 +122,7 @@
 		<Badge color="blue" {large}>priority: {job.priority}</Badge>
 	</div>
 {/if}
-{#if job.tag != undefined}
+{#if showTag && job.tag != undefined}
 	<!-- for related places search: ADD_NEW_LANG -->
 	<div>
 		<Badge color="indigo" {large}>

@@ -31,19 +31,20 @@
 	import Button from '$lib/components/common/button/Button.svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import {
+		fieldConfigs,
 		getRelevantFields,
 		getTriggerInfo,
 		isFlowVersionHash,
 		type FieldConfig
 	} from './JobDetailFieldConfig'
-	import { flowPathToHref } from '$lib/scripts'
-	import { agentRunHref } from '$lib/components/flows/conversations/agentEditorChat'
+	import { isMintedDraftPath } from '$lib/itemPath'
 	import { slide } from 'svelte/transition'
 	import { twMerge } from 'tailwind-merge'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import { resource } from 'runed'
 	import { onDestroy } from 'svelte'
+	import TestRunBadge from './TestRunBadge.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
 	const roleCaps = useRoleCapabilities()
@@ -58,7 +59,7 @@
 		/** When its concurrency limit let in the job it had held back. */
 		concurrencyReleasedAt?: string
 		/** Why the step the flow is at has not started. */
-		stepWaiting?: 'sleep' | 'concurrency'
+		stepWaiting?: 'sleep' | 'concurrency' | 'suspended'
 		compact?: boolean
 		extraCompact?: boolean
 		onFilterByConcurrencyKey?: (key: string) => void
@@ -190,6 +191,12 @@
 	// Get adaptive field configuration based on job type
 	const relevantFields = $derived(() => getRelevantFields(job))
 	const triggerInfo = $derived(() => getTriggerInfo(job))
+	const tagInDetails = $derived(
+		compact &&
+			job?.type === 'CompletedJob' &&
+			job.tag === 'flow' &&
+			(job.job_kind === 'flow' || job.job_kind === 'flowpreview')
+	)
 
 	// Expansion state for compact modes
 	let isExpanded = $state(false)
@@ -469,19 +476,21 @@
 
 {#if extraCompact}
 	<!-- Extra compact variant: only status, ID and expandable chevron -->
-	<div class="rounded-md border bg-surface-tertiary overflow-auto w-full">
-		<div class="flex flex-row flex-wrap justify-between items-center gap-x-4 py-2 px-3">
-			<div class="flex flex-row flex-wrap gap-2 items-center flex-1">
+	<div class="min-w-0 w-full">
+		<div class="flex flex-wrap justify-between items-center gap-1">
+			<div class="flex flex-wrap gap-1 items-center flex-1">
 				{#if job}
+					<TestRunBadge {job} />
 					<JobStatus {job} {heldByConcurrency} {stepWaiting} />
 					<div class="flex items-baseline gap-1 text-xs">
-						<span class="text-secondary flex-shrink-0">Job ID</span>
+						<span class="text-primary flex-shrink-0">Job ID</span>
 						<span class="text-primary">
 							<a
 								href={`/run/${job.id}?workspace=${job.workspace_id}`}
 								target="_blank"
 								rel="noopener noreferrer"
-								class="flex items-center gap-1 min-w-0"
+								class="-my-1 flex min-w-0 items-center gap-1 py-1"
+								aria-label="Open job {job.id} in a new tab"
 							>
 								<span class="truncate flex-shrink min-w-0">{truncateRev(job.id, 8)}</span>
 								<ExternalLink size={10} class="flex-shrink-0" />
@@ -512,7 +521,7 @@
 				.filter((f) => f.field !== 'run_id' && f.field !== 'created_at')
 				.slice(0, 3)}
 			<div
-				class="px-3 pb-2 border-t border-surface-secondary/30 bg-surface"
+				class="mt-1 rounded-md border bg-surface-tertiary px-3 pb-2"
 				transition:slide={{ duration: 150 }}
 			>
 				<div class="flex flex-col gap-y-1 text-xs pt-2">
@@ -548,7 +557,7 @@
 		<!-- Top section: Title with Status Dot and Badges Below -->
 		<div
 			class={twMerge(
-				compact ? 'py-3 px-4 min-w-0 grow' : 'py-6 px-8 flex items-center min-w-0 grow',
+				compact ? 'px-3 py-2 sm:px-4 sm:py-3 min-w-0 grow' : 'py-6 px-8 flex items-center min-w-0 grow',
 				'bg-surface-tertiary'
 			)}
 			style={compact ? '' : 'flex: 1 1 min-content;'}
@@ -564,16 +573,16 @@
 					</div>
 
 					<!-- Two-row section: title on top, badges on bottom -->
-					<div class="flex flex-col gap-1 flex-1 min-w-0">
+					<div class="flex min-w-0 flex-1 flex-col gap-1 {compact ? 'basis-36' : ''}">
 						<!-- Title row -->
 						<div class="min-w-0 grow">
 							{#if job.script_path && (job.job_kind === 'script' || job.job_kind === 'flow' || job.job_kind === 'singlestepflow' || job.job_kind === 'flowpreview')}
-								{@const stem = job.job_kind === 'script' ? 'scripts' : 'flows'}
-								{@const isScript = job.job_kind === 'script'}
-								{@const viewHref = isScript
-									? `/${stem}/get/${job?.script_hash}`
-									: (agentRunHref(job, $operatingWorkspace) ??
-										flowPathToHref(job?.script_path ?? ''))}
+								{@const draft =
+									job.job_kind === 'flowpreview' && isMintedDraftPath(job.script_path)}
+								{@const viewHref = fieldConfigs.script_path.getHref?.(
+									job,
+									$operatingWorkspace || ''
+								)}
 								<a
 									href={viewHref}
 									target="_blank"
@@ -582,7 +591,9 @@
 										? 'text-xs'
 										: 'text-lg'} font-semibold flex items-center gap-1"
 								>
-									<span class="truncate" title={job.script_path}>{job.script_path}</span>
+									<span class="truncate" title={job.script_path}
+										>{draft ? 'Flow draft' : job.script_path}</span
+									>
 									<ExternalLink size={14} class="flex-shrink-0" />
 								</a>
 							{:else}
@@ -598,6 +609,7 @@
 
 						<!-- Job Status -->
 						<div class="flex items-baseline flex-wrap gap-x-2 gap-y-1">
+							<TestRunBadge {job} />
 							<JobStatus {job} {heldByConcurrency} {stepWaiting} />
 
 							<RunBadges
@@ -609,6 +621,7 @@
 								{concurrencyReleasedAt}
 								{onFilterByConcurrencyKey}
 								showScriptHash={showScriptHashInBadges}
+								showTag={!tagInDetails}
 								large={false}
 							/>
 						</div>
@@ -636,21 +649,19 @@
 									Unresolve
 								</Button>
 							{:else}
-								<Popover placement="bottom-start" usePointerDownOutside>
+								<Popover
+									placement="bottom-start"
+									usePointerDownOutside
+									disabled={togglingResolution}
+									triggerAttrs={{ 'aria-label': 'Mark resolved', title: 'Mark this run as handled' }}
+									class="flex h-7 shrink-0 items-center gap-2 rounded-md border border-light px-2 text-xs text-primary hover:bg-surface-hover"
+								>
 									{#snippet trigger()}
-										<Button
-											unifiedSize="sm"
-											variant="default"
-											startIcon={{ icon: CircleCheck }}
-											btnClasses="!bg-green-100 !text-green-800 hover:!bg-green-200 !border-green-300 dark:!bg-green-700/40 dark:!text-green-100 dark:hover:!bg-green-700/60 dark:!border-green-700"
-											nonCaptureEvent
-											title="Mark this run as handled"
-										>
-											Mark resolved
-										</Button>
+										<CircleCheck size={16} />
+										<span class={compact ? 'hidden sm:inline' : ''}>Mark resolved</span>
 									{/snippet}
 									{#snippet content({ close })}
-										<div class="p-3 flex flex-col gap-2 w-80">
+										<div class="flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2 p-3">
 											<p class="text-xs text-secondary">
 												Resolving keeps the run's status but marks it as handled in the runs list.
 											</p>
@@ -720,28 +731,23 @@
 				</div>
 			</div>
 		{:else}
-			<!-- Compact version: Job ID prominently displayed + adaptive fields + expansion -->
-			{@const fields = relevantFields()
-				.filter((f) => f.field !== 'run_id')
-				.slice(0, 1)}
-			<!-- Exclude run_id since we show it separately, limit to 2 other fields -->
-			{@const additionalFieldsCount = relevantFields().length - fields.length - 1}
-			<!-- -1 for run_id -->
-			<div class="px-4 py-2 bg-surface-secondary/30 border-t">
+			{@const fields = relevantFields().filter((f) => f.field !== 'run_id')}
+			{@const hasDetails = tagInDetails || fields.length > 1}
+			<div class="px-3 py-2 sm:px-4 bg-surface-secondary/30 border-t">
 				<div
 					class="flex flex-wrap justify-between items-start gap-x-4 gap-y-1 text-xs text-primary font-normal"
 				>
 					<div class="flex flex-wrap gap-y-2 gap-x-6 flex-1 items-center">
 						{#if job}
-							<!-- Always show Job ID prominently in compact mode -->
-							<div class="flex items-baseline gap-1 text-xs">
-								<span class="text-secondary flex-shrink-0">Job ID</span>
+							<div class="{isExpanded || !hasDetails || !fields.length ? 'flex' : 'hidden sm:flex'} items-baseline gap-1 text-xs">
+								<span class="text-primary flex-shrink-0">Job ID</span>
 								<span class="text-primary">
 									<a
 										href={`/run/${job.id}?workspace=${job.workspace_id}`}
 										target="_blank"
 										rel="noopener noreferrer"
-										class="flex items-center gap-1 min-w-0"
+										class="-my-1 flex min-w-0 items-center gap-1 py-1"
+										aria-label="Open job {job.id} in a new tab"
 									>
 										<span class="truncate flex-shrink min-w-0">{truncateRev(job.id, 8)}</span>
 										<ExternalLink size={12} class="flex-shrink-0" />
@@ -749,7 +755,7 @@
 								</span>
 							</div>
 
-							{#each fields as config (config.field)}
+							{#each fields.slice(0, 1) as config (config.field)}
 								{@const displayValue = getDisplayValue(config, job)}
 								{@const fullValue = getFullValue(config, job)}
 								{@const href = config.getHref?.(job, $operatingWorkspace || '')}
@@ -772,15 +778,17 @@
 					</div>
 
 					<!-- Expansion button for compact mode -->
-					{#if additionalFieldsCount > 0}
+					{#if hasDetails}
 						<Button
 							variant="subtle"
 							unifiedSize="sm"
 							onclick={() => (isExpanded = !isExpanded)}
 							title="More details"
+							aria-label="More details"
+							aria-expanded={isExpanded}
 							wrapperClasses="-my-1.5"
 						>
-							More details
+							<span class="hidden sm:inline">More details</span>
 							<ChevronDown
 								size={14}
 								class={isExpanded ? 'transform rotate-180 transition-transform' : ''}
@@ -790,14 +798,17 @@
 				</div>
 
 				<!-- Expanded content for compact mode -->
-				{#if isExpanded && additionalFieldsCount > 0}
-					{@const expandedFields = relevantFields()
-						.filter((f) => f.field !== 'run_id')
-						.slice(1)}
+				{#if isExpanded && hasDetails}
 					<!-- Show remaining fields in single column -->
 					<div class="mt-2 pt-2 border-t" transition:slide={{ duration: 150 }}>
 						<div class="flex flex-col gap-y-1">
-							{#each expandedFields as config}
+							{#if tagInDetails}
+								<div class="flex items-baseline gap-3 text-xs">
+									<span class="text-secondary min-w-[110px] flex-shrink-0">Worker tag</span>
+									<span class="text-primary">{job?.tag}</span>
+								</div>
+							{/if}
+							{#each fields.slice(1) as config}
 								{@const displayValue = getDisplayValue(config, job)}
 								{@const fullValue = getFullValue(config, job)}
 								{@const href = config.getHref?.(job, $operatingWorkspace || '')}

@@ -1,4 +1,4 @@
-import { untrack } from 'svelte'
+import { getContext, untrack } from 'svelte'
 import { deepEqual } from 'fast-equals'
 import { UserDraft, normalizeDraftForCompare, type UserDraftItemKind } from '$lib/userDraft.svelte'
 import { setLocalDraftHint } from '$lib/localDraftHints.svelte'
@@ -118,6 +118,10 @@ export interface TriggerDraftSync {
  * during component init (it registers `useMany` + two `$effect`s).
  */
 export function useTriggerDraftSync(opts: TriggerDraftSyncOptions): TriggerDraftSync {
+	// A new trigger stored with its runnable has no standalone draft. Its temporary
+	// path can even be the name of a different, deployed trigger.
+	const withRunnable = getContext<boolean>('runnableTriggerDraft')
+	if (withRunnable) opts = { ...opts, path: () => '' }
 	const handles = UserDraft.useMany<Cfg>(() => {
 		const p = opts.path()
 		const ws = opts.workspace()
@@ -186,6 +190,7 @@ export function useTriggerDraftSync(opts: TriggerDraftSyncOptions): TriggerDraft
 	 * explicit user action), so it respects the "Enable auto-save" toggle — else
 	 * with autosave off the editor would delete server drafts while writing none. */
 	function discard(path: string, fallback: Cfg | undefined, auto = false): void {
+		if (withRunnable) return
 		// `UserDraft.discard` POSTs `value: null`, which clears the list-page
 		// `*` hint via the syncer. No explicit clear needed.
 		UserDraft.discard(opts.itemKind, path, fallback, {

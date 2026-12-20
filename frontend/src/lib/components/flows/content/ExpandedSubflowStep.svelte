@@ -14,6 +14,7 @@
 	} from '../expandedSubflowStep'
 	import { parseExpandedSubflowId } from '$lib/components/restartFromStepPath'
 	import FlowPanelChrome from '../common/FlowPanelChrome.svelte'
+	import FlowPanelBreadcrumb from '../testing/FlowPanelBreadcrumb.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
@@ -91,6 +92,7 @@
 <div class="flex flex-col h-full bg-surface">
 	<div class="flex items-center justify-between gap-2 px-4 py-2 border-b shrink-0">
 		<div class="flex items-center gap-1 min-w-0 text-xs text-secondary">
+			<FlowPanelBreadcrumb />
 			<Badge color="indigo">{leafId}</Badge>
 			{#if resolved}
 				<span class="shrink-0">in</span>

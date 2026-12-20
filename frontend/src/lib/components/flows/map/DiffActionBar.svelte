@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { DiffIcon, Check, X } from 'lucide-svelte'
+	import { Button } from '$lib/components/common'
 	import type { ModuleActionInfo } from '$lib/components/flows/flowDiff'
 	import type { FlowDiffManager } from '../flowDiffManager.svelte'
 	import type { StateStore } from '$lib/utils'
@@ -15,6 +16,15 @@
 	}
 
 	let { moduleId, moduleAction, diffManager, flowStore, placement = 'top' }: Props = $props()
+	const edited = $derived(moduleAction?.pending && diffManager?.isManuallyEdited(moduleId))
+	const scope = $derived(moduleAction?.pending && diffManager?.reviewScope(moduleId))
+	const target = $derived(
+		scope === 'settings'
+			? 'these settings only. Review nested steps separately'
+			: scope === 'subtree'
+				? 'this step and its nested steps'
+				: 'this step'
+	)
 </script>
 
 {#if moduleAction && diffManager}
@@ -22,42 +32,64 @@
 		class={twMerge(
 			'absolute right-0 left-0 flex flex-row z-20',
 			placement === 'top' ? 'top-0 -translate-y-full' : 'bottom-0 translate-y-full',
-			moduleAction.action === 'modified' ? 'justify-between' : 'justify-end'
+			'justify-between'
 		)}
 	>
-		{#if moduleAction?.action === 'modified' && diffManager.beforeFlow}
-			<button
-				class="p-1 bg-surface hover:bg-surface-hover rounded-t-md text-3xs font-normal flex flex-row items-center gap-1 text-orange-800 dark:text-orange-400"
-				onclick={() => {
-					diffManager?.showModuleDiff(moduleId)
-				}}
+		{#if diffManager.beforeFlow && (moduleAction.action === 'modified' || moduleAction.pending)}
+			<Button
+				variant="default"
+				unifiedSize="2xs"
+				startIcon={{ icon: DiffIcon }}
+				title="Compare step {moduleId} with the previous version"
+				onClick={() => diffManager?.showModuleDiff(moduleId)}
 			>
-				<DiffIcon size={14} /> Diff
-			</button>
+				Diff
+			</Button>
 		{/if}
 		{#if moduleAction?.pending}
 			<div
 				class={twMerge(
-					'flex flex-row bg-surface overflow-hidden',
+					'flex flex-row gap-0.5 bg-surface',
 					placement === 'top' ? 'rounded-t-md' : 'rounded-b-md'
 				)}
 			>
-				<button
-					class="p-1 bg-green-500 text-white hover:bg-green-600 text-3xs font-normal flex flex-row items-center gap-1"
-					onclick={() => {
+				<Button
+					variant="default"
+					unifiedSize="2xs"
+					startIcon={{ icon: Check }}
+					title="Keep {target}"
+					onClick={() => {
 						if (flowStore) diffManager?.acceptModule(moduleId, flowStore)
 					}}
 				>
-					<Check size={14} /> Accept
-				</button>
-				<button
-					class="p-1 hover:bg-red-500 hover:text-white text-3xs font-normal flex flex-row items-center gap-1"
-					onclick={() => {
+					{edited
+						? 'Keep edits'
+						: scope === 'settings'
+							? 'Keep settings'
+							: scope === 'subtree'
+								? 'Keep nested'
+								: 'Keep'}
+				</Button>
+				<Button
+					variant="subtle"
+					unifiedSize="2xs"
+					destructive
+					startIcon={{ icon: X }}
+					title={edited
+						? `Discard your edits and the suggested changes to ${target}`
+						: `Reject changes to ${target}`}
+					onClick={() => {
 						if (flowStore) diffManager?.rejectModule(moduleId, flowStore)
 					}}
 				>
-					<X size={14} /> Reject
-				</button>
+					{edited
+						? 'Revert edits'
+						: scope === 'settings'
+							? 'Reject settings'
+							: scope === 'subtree'
+								? 'Reject nested'
+								: 'Reject'}
+				</Button>
 			</div>
 		{/if}
 	</div>

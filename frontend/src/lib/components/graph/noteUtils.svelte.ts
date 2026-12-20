@@ -5,7 +5,8 @@ import { calculateNodesBoundsWithOffset } from './util'
 import { MIN_NOTE_WIDTH, MIN_NOTE_HEIGHT } from './noteColors'
 import type { NodeLayout } from './graphBuilder.svelte'
 import { topologicalSort } from './graphBuilder.svelte'
-import type { AssetWithAltAccessType } from '../assets/lib'
+import { assetDisplaysAsInputInFlowGraph, type AssetWithAltAccessType } from '../assets/lib'
+import { READ_ASSETS_SPACE } from './nodeExtraSpace'
 import type { NoteEditorContext } from './noteEditor.svelte'
 import { StickyNote } from 'lucide-svelte'
 
@@ -106,32 +107,10 @@ export function calculateAllNoteZIndexes(
 	return zIndexMap
 }
 
-/**
- * Calculate extra spacing needed for asset nodes of the topmost node
- */
+/** Room the caption naming what the topmost node reads takes above it. */
 function calculateExtraAssetSpacing(topmostNodeId: string, nodes: NodeDep[]): number {
-	// Find the topmost node position
-	const topmostNode = nodes.find((n) => n.id === topmostNodeId)
-	if (!topmostNode) {
-		return 0
-	}
-
-	// Find actual asset nodes for the topmost node: {topmostNodeId}-asset-in, type 'asset'
-	const assetNodes = nodes.filter((n) => n.id.startsWith(`${topmostNodeId}-asset-in-`))
-
-	if (assetNodes.length === 0) {
-		return 0
-	}
-
-	// Calculate the spacing based on actual asset node positions
-	const assetSpacing = Math.max(
-		...assetNodes.map((assetNode) => {
-			// Calculate how much space the asset node takes above the main node
-			return Math.max(0, -assetNode.position.y)
-		})
-	)
-
-	return assetSpacing
+	const assets = nodes.find((n) => n.id === topmostNodeId)?.data?.assets
+	return assets?.some(assetDisplaysAsInputInFlowGraph) ? READ_ASSETS_SPACE : 0
 }
 
 /**

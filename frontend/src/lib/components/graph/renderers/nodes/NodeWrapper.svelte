@@ -44,7 +44,7 @@
 <DarkModeObserver bind:darkMode />
 
 {#if resolvedContextMenuItems && resolvedContextMenuItems.length > 0}
-	<ContextMenu items={resolvedContextMenuItems}>
+	<ContextMenu items={resolvedContextMenuItems} hasMenuButton={!!menuItems?.length}>
 		<div class={twMerge('relative rounded-md', faded ? 'opacity-30' : '', wrapperClass)}>
 			{@render children?.({ darkMode })}
 		</div>
@@ -61,10 +61,10 @@
 
 {#snippet handles()}
 	{#if enableSourceHandle}
-		<Handle type="source" isConnectable={false} position={Position.Bottom} />
+		<Handle type="source" isConnectable={false} position={Position.Bottom} aria-hidden="true" />
 	{/if}
 
 	{#if enableTargetHandle}
-		<Handle type="target" isConnectable={false} position={Position.Top} />
+		<Handle type="target" isConnectable={false} position={Position.Top} aria-hidden="true" />
 	{/if}
 {/snippet}

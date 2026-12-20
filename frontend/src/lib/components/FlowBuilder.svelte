@@ -1,6 +1,6 @@
 <script lang="ts">
 	import HostWindow from '$lib/components/common/HostWindow.svelte'
-	import { overlayHostActive } from '$lib/components/common/overlayHost.svelte'
+	import { overlayHostActive, overlayStack } from '$lib/components/common/overlayHost.svelte'
 	import DeployOnBehalfOfDialog from '$lib/components/itemSettings/DeployOnBehalfOfDialog.svelte'
 	import { deployAsksOnBehalfOf } from '$lib/components/itemSettings/onBehalfOf'
 	import { movesToAnotherOwner } from '$lib/components/itemSettings/inheritedAccess'
@@ -9,14 +9,13 @@
 		FlowService,
 		type Flow,
 		type PathScript,
-		type OpenFlow,
 		type InputTransform,
 		type TriggersCount,
-		CaptureService,
-		type Job
+		CaptureService
 	} from '$lib/gen'
 	import { initHistory, redo, undo } from '$lib/history.svelte'
 	import { VERSION_PAGE_SIZE } from '$lib/components/diff_drawer'
+	import { cleanFlowForComparison } from './flows/flowDeploymentDiff'
 	import {
 		clearLinkedAgentTools,
 		linkedAgentToolsForScope,
@@ -29,11 +28,9 @@
 		generateRandomString,
 		orderedJsonStringify,
 		readFieldsRecursively,
-		replaceFalseWithUndefined,
 		isMac,
 		userPathPrefix,
 		type Item,
-		type StateStore,
 		type Value,
 		emptyString
 	} from '$lib/utils'
@@ -41,15 +38,16 @@
 	import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 	import { Drawer } from '$lib/components/common'
 	import DeployOverrideConfirmationModal from '$lib/components/common/confirmationModal/DeployOverrideConfirmationModal.svelte'
-	import AIChangesWarningModal from '$lib/components/copilot/chat/flow/AIChangesWarningModal.svelte'
+	import FlowChangesReview from './flows/header/FlowChangesReview.svelte'
+	import { flushAllPendingEditorChanges } from './pendingEditorFlush'
 
-	import { getContext, onDestroy, setContext, untrack, type Snippet } from 'svelte'
+	import { getContext, onDestroy, setContext, tick, untrack, type Snippet } from 'svelte'
 	import PageHeaderContent from '$lib/components/PageHeaderContent.svelte'
 	import PathEditPopover from '$lib/components/PathEditPopover.svelte'
 	import { pageHeader } from '$lib/components/pageHeaderRegistry.svelte'
 	import { writable } from 'svelte/store'
 	import CenteredPage from './CenteredPage.svelte'
-	import { Button } from './common'
+	import { Badge, Button } from './common'
 	import FlowEditor from './flows/FlowEditor.svelte'
 	import ScriptEditorDrawer from './flows/content/ScriptEditorDrawer.svelte'
 	import WorkspaceScriptSettingsDrawer from './flows/content/WorkspaceScriptSettingsDrawer.svelte'
@@ -62,8 +60,17 @@
 		publishLinkedAgentTools
 	} from './flows/flowState'
 	import FlowImportExportMenu from './flows/header/FlowImportExportMenu.svelte'
-	import FlowTestView from './flows/header/FlowTestView.svelte'
-	import FlowModeToggle from './flows/header/FlowModeToggle.svelte'
+	import {
+		FLOW_TEST_SESSION_KEY,
+		FlowTestSession,
+		setFlowTestSession,
+		withSchemaDefaults
+	} from './flows/testing/flowTestSession.svelte'
+	import FlowTestSessionHost from './flows/testing/FlowTestSessionHost.svelte'
+	import TestFlowButton, {
+		KEY_TESTS_FLOW_ON,
+		pressTestFlow
+	} from './flows/testing/TestFlowButton.svelte'
 	import type {
 		ExtendedOpenFlow,
 		FlowEditorContext,
@@ -71,21 +78,31 @@
 		FlowInputEditorState
 	} from './flows/types'
 	import { setFlowPanelPlacementTelemetry } from './flows/flowEditorTelemetry'
-	import { SelectionManager } from './graph/selectionUtils.svelte'
+	import {
+		FLOW_OVERVIEW_ID,
+		FLOW_POPUP_SELECTOR,
+		SelectionManager
+	} from './graph/selectionUtils.svelte'
 	import { NoteEditor } from './graph/noteEditor.svelte'
 	import { setNoteEditorContext } from './graph/noteEditor.svelte'
 	import { GroupEditor, setGroupEditorContext } from './graph/groupEditor.svelte'
 	import { cleanFlow } from './flows/utils.svelte'
 	import {
 		DiffIcon,
+		EllipsisVertical,
 		HistoryIcon,
 		FileJson,
 		Settings,
+		CircleAlert,
+		DollarSign,
+		StickyNote,
 		Undo,
 		Redo,
-		Disc,
-		UserPlus
+		UserPlus,
+		Disc
 	} from 'lucide-svelte'
+	import { downloadRecordingJson } from './recording/runRecording'
+	import { flowRunRecording } from './flows/testing/flowRunRecording'
 	import { muteErrorHandlerMenuItem } from './details/errorHandlerToggle'
 	import { useDeployedItem } from './details/deployedItem.svelte'
 	import ShareDialog from './itemSettings/ShareDialog.svelte'
@@ -97,6 +114,7 @@
 	import Awareness from './Awareness.svelte'
 	import { getAllModules } from './flows/flowExplorer'
 	import { type FlowCopilotContext } from './copilot/flow'
+	import { collectFlowNodes } from './flows/flowTree'
 	import { loadFlowModuleState } from './flows/flowStateUtils.svelte'
 	import Dropdown from '$lib/components/DropdownV2.svelte'
 	import FlowHistory from './flows/FlowHistory.svelte'
@@ -110,8 +128,12 @@
 	import { flowUsesWorkspaceScripts, warnAfterDedicatedDeploy } from '$lib/workspaceImports'
 	import OpenInSessionButton from './sessions/OpenInSessionButton.svelte'
 	import { invalidateWorkspacePaths } from './PathNameAutocomplete.svelte'
-	import type { Trigger } from './triggers/utils'
-	import { deployTriggers, handleSelectTriggerFromKind } from './triggers/utils'
+	import {
+		deployTriggers,
+		runnableTriggerDrafts,
+		updateTriggersCount,
+		type Trigger
+	} from './triggers/utils'
 	import DraftChangesConfirmationModal from './common/confirmationModal/DraftChangesConfirmationModal.svelte'
 	import {
 		agentDraftCanWrite,
@@ -122,12 +144,11 @@
 	import { agentDraftDeployRefusal } from './flows/agentDraft.svelte'
 	import { markAgentWritten } from './flows/agentEditorStore.svelte'
 	import { logReusableAgentUsage } from './flows/agentTelemetry'
-	import { deployDraft } from '$lib/utils_draft_deploy'
+	import { deployDraft, keepFailedTriggerDraft } from '$lib/utils_draft_deploy'
 	import { getUserExt } from '$lib/user'
 	import { Triggers } from './triggers/triggers.svelte'
 	import { StepsInputArgs } from './flows/stepsInputArgs.svelte'
 	import { aiChatManager } from './copilot/chat/AIChatManager.svelte'
-	import type { GraphModuleState } from './graph'
 	import { validateRetryConfig } from '$lib/utils'
 	import {
 		setStepHistoryLoaderContext,
@@ -142,14 +163,22 @@
 	import { UserDraft } from '$lib/userDraft.svelte'
 	import { assertDraftSaved } from './sessions/pageDrawerSession'
 	import { setOpenInSessionHandoff } from './sessions/openInSessionContext'
-	import { getEditorStoragePath, setEditorStoragePath } from './editorStoragePathContext'
-	import { useEditRights, useRoleCapabilities, useTriggerLock } from '$lib/operatorWriteRights'
+	import { setEditorStoragePath } from './editorStoragePathContext'
+	import { isMintedDraftPath } from '$lib/itemPath'
+	import { isTriggerStep } from './flows/flowStepSettings'
+	import {
+		useEditRights,
+		useRoleCapabilities,
+		useScheduleLock,
+		useTriggerLock
+	} from '$lib/operatorWriteRights'
 	import { capabilitiesIn } from '$lib/roleCapabilities'
 	import {
 		useOperatingUser,
 		useOperatingWorkspace
 	} from '$lib/components/operatingWorkspace.svelte'
 	const triggerLock = useTriggerLock()
+	const scheduleLock = useScheduleLock()
 	const roleCaps = useRoleCapabilities()
 	const editRights = useEditRights()
 
@@ -269,16 +298,21 @@
 	let pathSnapshot = $state<string | undefined>(undefined)
 
 	let topbarWidth = $state(0)
+	const barWidth = $derived(ownsPageHeader ? pageHeader.barWidth : topbarWidth)
 	// In the page header the bar folds the buttons (`actionFolds` below), once its breadcrumb has
 	// given all it can; anywhere else this editor's own top bar is theirs alone.
 	const compactTopbar = $derived(
 		ownsPageHeader ? pageHeader.actionFold >= 1 : topbarWidth > 0 && topbarWidth < 720
 	)
-	// The second fold holds the trail and Deploy: the diff joins the menu and the preview buttons
-	// stand down, since there is no room to run a flow beside its own name.
 	const phoneTopbar = $derived(ownsPageHeader && pageHeader.actionFold >= 2)
+	const tightTopbar = $derived(ownsPageHeader && pageHeader.actionFold >= 3)
 
 	const diffEnabled = $derived(customUi?.topBar?.diff != false)
+	let flowEditor = $state<FlowEditor>()
+	const review = $derived.by(() => flowEditor?.getDiffManager())
+	const showingReview = $derived(
+		review?.hasPendingChanges || (review?.canUndoReview && !aiChatManager.autoAcceptEditsActive)
+	)
 	// Nothing to compare against until a deployed version exists.
 	const diffDisabled = $derived(!savedFlow || newFlow || savedFlow?.no_deployed === true)
 	const diffTitle = $derived(
@@ -287,7 +321,9 @@
 	// The narrow bar (sessions) and the width-collapsed one have no room for a Diff
 	// button, so it moves into the menu ahead of Deployment History instead of
 	// dropping out of reach.
-	const diffInMenu = $derived(condensedHeader || compactTopbar || phoneTopbar)
+	const diffInMenu = $derived(
+		condensedHeader || compactTopbar || phoneTopbar || diffDisabled || showingReview
+	)
 	const diffMenuItems: Item[] = $derived(
 		diffEnabled && diffInMenu
 			? [
@@ -303,17 +339,7 @@
 	)
 	let confirmDeploymentCallback: (toDeploy: DraftChangesToDeploy) => void = () => {}
 
-	// AI changes warning modal
-	let aiChangesWarningOpen = $state(false)
-	let aiChangesConfirmCallback = $state<() => void>(() => {})
-
-	// Flow preview
-	let flowPreviewButtons: FlowTestView | undefined = $state()
-	// Test mode is on screen in place of the editor.
-	let testOpen = $state(false)
-	const flowPreviewContent = $derived(flowPreviewButtons?.getFlowPreviewContent())
-	const job: Job | undefined = $derived(flowPreviewContent?.getJob())
-	let showJobStatus = $state(false)
+	let reviewMenu = $state<FlowChangesReview>()
 
 	async function handleDraftChangesConfirmed(
 		event: CustomEvent<{ selectedTriggers: Trigger[]; selectedAgents: LinkedAgentDraft[] }>
@@ -379,20 +405,12 @@
 
 	setFlowPanelPlacementTelemetry(!inSessionPane)
 
-	function hasAIChanges(): boolean {
-		return aiChatManager.flowAiChatHelpers?.hasPendingChanges() ?? false
-	}
-
-	function withAIChangesWarning(callback: () => void) {
-		if (hasAIChanges()) {
-			aiChangesConfirmCallback = () => {
-				aiChatManager.flowAiChatHelpers?.rejectAllModuleActions()
-				callback()
-			}
-			aiChangesWarningOpen = true
-		} else {
-			callback()
-		}
+	async function needsReview() {
+		flushAllPendingEditorChanges()
+		await tick()
+		if (!review?.hasPendingChanges) return !session.checkPendingEdits()
+		reviewMenu?.requestReview()
+		return true
 	}
 
 	export function getInitialAndModifiedValues(): SavedAndModifiedValue {
@@ -448,11 +466,12 @@
 	}
 
 	export function setDraftTriggers(triggers: Trigger[] | undefined) {
+		triggersState.selectedTriggerIndex = undefined
 		triggersState.setTriggers([
-			...(triggers ?? []),
-			...triggersState.triggers.filter((t) => !t.draftConfig)
+			...triggersState.triggers.filter((t) => !t.isDraft && !t.draftConfig),
+			...runnableTriggerDrafts(triggers)
 		])
-		loadTriggers()
+		void loadTriggers()
 	}
 
 	export function setSelectedTriggerIndex(index: number | undefined) {
@@ -520,10 +539,14 @@
 
 	async function handleSaveFlow(deploymentMsg?: string) {
 		pendingFirstDeploy = undefined
+		if (await needsReview()) return
 		if (neverDeployed && firstDeployDialog) {
 			// The dialog also asks who the flow runs on behalf of, for the path it chose.
+			const reviewTriggers = () => triggersState.runnableDrafts.length > 0
+			const needsTriggerReview = reviewTriggers()
 			const choice = await firstDeployDialog.ask({
 				kind: 'flow',
+				reviewTriggers: needsTriggerReview,
 				summary: flowStore.val.summary ?? '',
 				path: $pathStore,
 				runAs: {
@@ -533,6 +556,10 @@
 				}
 			})
 			if (!choice) return
+			if (needsTriggerReview && !reviewTriggers()) {
+				sendUserToast('The triggers changed. Review the flow before deploying.', true)
+				return
+			}
 			flowStore.val.summary = choice.summary
 			$pathStore = choice.path
 			if (choice.runAs) {
@@ -575,12 +602,6 @@
 		await deployFlow(deploymentMsg)
 	}
 
-	async function deployFlow(deploymentMsg?: string) {
-		withAIChangesWarning(async () => {
-			await handleSaveFlowInternal(deploymentMsg)
-		})
-	}
-
 	let shareDialog: ShareDialog | undefined = $state()
 	let firstDeployDialog: FirstDeployDialog | undefined = $state()
 	/** Where a deploy from this editor left the flow, which an embedder may keep mounted: the
@@ -605,7 +626,7 @@
 		})
 	}
 
-	async function handleSaveFlowInternal(deploymentMsg?: string) {
+	async function deployFlow(deploymentMsg?: string) {
 		await compareVersions()
 		if (onLatest || initialPath == '' || newFlow) {
 			// Handle directly
@@ -617,8 +638,8 @@
 			if (
 				deployedValue &&
 				flowStore.val &&
-				orderedJsonStringify(deployedValue) ===
-					orderedJsonStringify(replaceFalseWithUndefined({ ...flowStore.val, path: $pathStore }))
+				orderedJsonStringify(cleanFlowForComparison(deployedValue)) ===
+					orderedJsonStringify(cleanFlowForComparison({ ...flowStore.val, path: $pathStore }))
 			) {
 				await saveFlow(deploymentMsg)
 			} else {
@@ -643,12 +664,7 @@
 		// A superseded opening must not write these: the current one would then render
 		// and offer Take latest against the older head.
 		if (opening != null && !diffDrawer?.ownsOpening(opening)) return
-		deployedValue = replaceFalseWithUndefined({
-			...flow,
-			edited_at: undefined,
-			edited_by: undefined,
-			workspace_id: undefined
-		})
+		deployedValue = flow
 		deployedBy = flow.edited_by
 		deployedVersionShown = flow.version_id
 		// Names the deployed side of the diff. Without it the reader is shown two panes
@@ -660,7 +676,7 @@
 		if (!toDeploy) {
 			// Draft triggers and drafts on the agents this flow links: both are unsaved changes the
 			// deploy would otherwise leave behind, so they are confirmed together.
-			const draftTriggers = triggersState.triggers.filter((trigger) => trigger.draftConfig)
+			const draftTriggers = triggersState.runnableDrafts
 			try {
 				draftAgents = [
 					...(
@@ -668,11 +684,7 @@
 					).values()
 				]
 			} catch (err: any) {
-				// This runs before the try below, and `withAIChangesWarning` invokes its callback without
-				// awaiting, so a rejection here would be unhandled: the button would do nothing at all,
-				// with no toast and no `onDeployError`. Report it the way the rest of the save does.
-				// Deploying anyway is not the fallback — this throws only when an agent's unsaved changes
-				// cannot be read, which is exactly when the dialog must not claim there are none.
+				// If linked drafts could not be read, their absence in the dialog would be misleading.
 				onDeployError?.({ error: err })
 				sendUserToast(`The flow could not be saved: ${err?.body ?? err}`, true)
 				return
@@ -706,7 +718,9 @@
 				return
 			}
 		}
-		const triggersToDeploy = toDeploy?.triggers
+		// AI edits can arrive while a deploy dialog or the version check is open.
+		if (await needsReview()) return
+		const triggersToDeploy = toDeploy?.triggers ?? []
 
 		loadingSave = true
 		try {
@@ -737,15 +751,13 @@
 			// loadingSave = false // del
 			// return
 
-			// Ahead of the flow itself, as the update branch deploys its triggers: an agent is a
-			// resource of its own, so the flow should land on top of the agent set it was tested
-			// against rather than the other way round.
+			// The flow should land on top of the agent set it was tested against.
 			await deployAgentDrafts(toDeploy?.agents ?? [])
 
 			// `newFlow` comes from the embedder, and updating a path that has no
 			// deployed flow 404s. Confirm with the server before taking the update
 			// branch so a first deploy still lands.
-			let isNewFlow = newFlow
+			let isNewFlow = newFlow && !deployedPath
 			if (!isNewFlow) {
 				try {
 					isNewFlow =
@@ -773,6 +785,7 @@
 					workspace: opWorkspace!,
 					requestBody: {
 						path: $pathStore,
+						skip_draft_deletion: triggersToDeploy.length > 0 || undefined,
 						summary: flow.summary ?? '',
 						description: flow.description ?? '',
 						value: flow.value,
@@ -801,32 +814,13 @@
 						runnableKind: 'flow'
 					})
 				}
-				if (triggersToDeploy) {
-					await deployTriggers(
-						triggersToDeploy,
-						opWorkspace,
-						!!actingUser?.is_admin || !!actingUser?.is_super_admin,
-						usedTriggerKinds,
-						$pathStore,
-						true
-					)
-				}
 			} else {
-				if (triggersToDeploy) {
-					await deployTriggers(
-						triggersToDeploy,
-						opWorkspace,
-						!!actingUser?.is_admin || !!actingUser?.is_super_admin,
-						usedTriggerKinds,
-						initialPath
-					)
-				}
-
 				await FlowService.updateFlow({
 					workspace: opWorkspace!,
 					path: initialPath,
 					requestBody: {
 						path: $pathStore,
+						skip_draft_deletion: triggersToDeploy.length > 0 || undefined,
 						summary: flow.summary,
 						description: flow.description ?? '',
 						value: flow.value,
@@ -854,19 +848,51 @@
 			// cache so it shows up immediately instead of after the 60s TTL.
 			invalidateWorkspacePaths(opWorkspace!)
 
-			const { draft_triggers: _, ...newSavedFlow } = flowStore.val as OpenFlow & {
-				draft_triggers: Trigger[]
-			}
+			const failed = await deployTriggers(
+				triggersToDeploy,
+				opWorkspace,
+				!!actingUser?.is_admin || !!actingUser?.is_super_admin,
+				usedTriggerKinds,
+				$pathStore
+			)
+			const { draft_triggers: _, ...newSavedFlow } = flowStore.val
 			savedFlow = {
 				...structuredClone($state.snapshot(newSavedFlow)),
 				path: $pathStore
 			} as Flow
-			setDraftTriggers([])
+			if (failed.length) flowStore.val.draft_triggers = failed
+			else delete flowStore.val.draft_triggers
+			session.history.moveTo($pathStore)
 			deployedPath = $pathStore
+			setDraftTriggers(failed)
 			if (pendingFirstDeploy) {
 				const { members } = pendingFirstDeploy
 				pendingFirstDeploy = undefined
 				await applyFirstDeployMembers(opWorkspace!, 'flow', $pathStore, members)
+			}
+			if (failed.length) {
+				await tick()
+				const result = await keepFailedTriggerDraft({
+					workspace: opWorkspace!,
+					itemKind: 'flow',
+					path: $pathStore,
+					storagePath: indicatorPath || $pathStore,
+					firstDeploy: isNewFlow,
+					draft: $state.snapshot(newSavedFlow),
+					failed: $state.snapshot(failed)
+				})
+				loadingSave = false
+				sendUserToast(result.error, true)
+				onDeployError?.({ error: new Error(result.error) })
+				if (result.saved && indicatorPath && indicatorPath !== $pathStore) {
+					onNavigate?.({
+						kind: 'flow',
+						path: $pathStore,
+						summary: flow.summary ?? '',
+						hasDraft: true
+					})
+				}
+				return
 			}
 			loadingSave = false
 			// Settings shows the deployed run-as user while the editor stays open, a session's
@@ -887,18 +913,21 @@
 
 	const selectionManager = new SelectionManager()
 	const selectedIdStore = $derived(selectionManager.getSelectedId())
-	// Initialize with selected id if provided
-	if (untrack(() => selectedId)) {
-		selectionManager.selectId(untrack(() => selectedId) ?? '')
-	} else {
-		selectionManager.selectId('settings-metadata')
+
+	// Hosts use 'settings-metadata' as their default when no specific step was requested.
+	function openingSelection(requested: string | undefined): string {
+		if (requested && requested !== 'settings-metadata') return requested
+		return FLOW_OVERVIEW_ID
 	}
+	selectionManager.selectId(untrack(() => openingSelection(selectedId)))
 
 	export function getSelectedId() {
 		return selectedIdStore
 	}
 
-	const previewArgsStore = $state({ val: untrack(() => initialArgs) })
+	const previewArgsStore = $state({
+		val: untrack(() => withSchemaDefaults(initialArgs, flowStore.val.schema))
+	})
 	const scriptEditorDrawer = writable<ScriptEditorDrawer | undefined>(undefined)
 	const workspaceScriptSettingsDrawer = writable<WorkspaceScriptSettingsDrawer | undefined>(
 		undefined
@@ -906,6 +935,10 @@
 	const flowEditorDrawer = writable<FlowEditorDrawer | undefined>(undefined)
 	const history = initHistory(untrack(() => flowStore).val)
 	const pathStore = writable<string>(untrack(() => pathStoreInit) ?? initialPath)
+	const unnamedDraft = $derived(
+		neverDeployed &&
+			(!(pathSnapshot ?? $pathStore) || isMintedDraftPath(pathSnapshot ?? $pathStore))
+	)
 	// Only the flow's first deploy takes the folder's default user.
 	const folderDefault = useFolderDefaultPermissionedAs(
 		() => (neverDeployed ? $pathStore : undefined),
@@ -1042,11 +1075,11 @@
 		return entries
 	}
 
-	// The storage path this editor is bound to, narrowing whatever an outer mount
-	// published (a session tab): the full-page editor holds its own, a drawer mount
-	// holds none.
-	const outerStoragePath = getEditorStoragePath()
-	setEditorStoragePath(() => liveEditorDraftStoragePath ?? outerStoragePath?.())
+	// A nested editor's drawer has no autosave handle. Its own path identifies its runs,
+	// even when the enclosing flow has a draft open in a session.
+	setEditorStoragePath(
+		() => deployedPath || indicatorPath || userDraftPath || initialPath || undefined
+	)
 
 	const aiBuilderShown = $derived(!disableAi && customUi?.topBar?.aiBuilder != false)
 	const showFlowAiButton = $derived(aiBuilderShown && $roleCaps.flows !== 'compose')
@@ -1063,12 +1096,32 @@
 				}
 			: undefined
 	)
-	const headerSessionOpen = $derived(aiBuilderShown ? sessionOpen : undefined)
+	let openedEditor = $state(false)
+	const start: NonNullable<FlowEditorContext['start']> = $state({
+		prompt: '',
+		welcome: () => welcome,
+		manual: () => manualStart,
+		canAddInput: () => !disabledFlowInputs,
+		openEditor: () => (openedEditor = true),
+		aiSource: () => ($roleCaps.run && showFlowAiButton && !inSessionPane ? sessionOpen : undefined)
+	})
+	const headerSessionOpen = $derived.by(() => {
+		if (!aiBuilderShown || !sessionOpen) return
+		if (
+			start.aiSource() &&
+			selectedIdStore === FLOW_OVERVIEW_ID &&
+			!flowStore.val.value.modules?.length &&
+			start.prompt.trim()
+		) {
+			return { ...sessionOpen, seedPrompt: start.prompt.trim() }
+		}
+		return sessionOpen
+	})
 
-	// Reaches the AI entry point in a step's inline-editor toolbar, which the
-	// recursive module wrapper sits too deep under to be handed a prop. `selected`
-	// is the flow editor's own step param, so the session preview opens on the
-	// step whose code the user was editing. Withheld under `disableAi` (same gate
+	// Reaches the AI entry points inside a step (a failed test's "Fix in AI session", code
+	// sent with ⌘K or Ctrl+L), which the recursive module wrapper sits too deep under to be
+	// handed a prop. `selected` is the flow editor's own step param, so the session preview
+	// opens on the step whose code the user was editing. Withheld under `disableAi` (same gate
 	// as the graph toolbar's button): an embed that turned AI off must not get an
 	// entry point that navigates the host out to /sessions.
 	setOpenInSessionHandoff({
@@ -1096,13 +1149,8 @@
 			})
 	})
 
-	const captureOn = writable<boolean>(false)
 	const showCaptureHint = writable<boolean | undefined>(undefined)
-	const flowInputEditorStateStore = writable<FlowInputEditorState>({
-		selectedTab: undefined,
-		editPanelSize: 0,
-		payloadData: undefined
-	})
+	const flowInputEditorStateStore = writable<FlowInputEditorState>()
 
 	const stepsInputArgs = new StepsInputArgs()
 
@@ -1115,9 +1163,18 @@
 	let insertButtonOpen = writable<boolean>(false)
 	let modulesTestStates = new ModulesTestStates()
 	let outputPickerOpenFns: Record<string, () => void> = $state({})
-	let flowEditor: FlowEditor | undefined = $state(undefined)
+	const executionCount = writable(0)
 
 	setContext<FlowEditorContext>('FlowEditorContext', {
+		overview: {
+			deployed: () => !neverDeployed,
+			deployedFlow: () => deployedItem.current,
+			version: () => version,
+			draftBase: () => draftBaseVersion,
+			compare: openDiffDrawer,
+			canCompare: () => diffEnabled && !diffDisabled && !!diffDrawer
+		},
+		start,
 		selectionManager,
 		currentEditor: writable(undefined),
 		previewArgs: previewArgsStore,
@@ -1135,7 +1192,7 @@
 		flowInputsStore: writable<FlowInput>({}),
 		customUi: untrack(() => customUi),
 		insertButtonOpen,
-		executionCount: writable(0),
+		executionCount,
 		flowInputEditorState: flowInputEditorStateStore,
 		modulesTestStates,
 		outputPickerOpenFns,
@@ -1171,9 +1228,17 @@
 			[
 				{ type: 'webhook', path: '', isDraft: false },
 				{ type: 'default_email', path: '', isDraft: false },
-				...(untrack(() => draftTriggersFromUrl) ?? [])
+				...runnableTriggerDrafts(
+					untrack(() => draftTriggersFromUrl ?? flowStore.val.draft_triggers)
+				)
 			],
-			untrack(() => selectedTriggerIndexFromUrl)
+			untrack(() => selectedTriggerIndexFromUrl),
+			untrack(() => indicatorPath)
+				? (drafts) => {
+						if (drafts) flowStore.val.draft_triggers = drafts
+						else delete flowStore.val.draft_triggers
+					}
+				: undefined
 		)
 	)
 
@@ -1185,51 +1250,55 @@
 	})
 
 	export async function loadTriggers() {
-		if (initialPath == '') return
-		$triggersCount = await FlowService.getTriggersCountOfFlow({
-			workspace: opWorkspace!,
-			path: initialPath
-		})
+		const path = deployedRowPath
+		const workspace = opWorkspace
+		if (!path || !workspace) return
+		$triggersCount = await FlowService.getTriggersCountOfFlow({ workspace, path })
 
-		// Initialize triggers using utility function
-		await triggersState.fetchTriggers(
-			triggersCount,
-			opWorkspace,
-			initialPath,
-			true,
-			$primaryScheduleStore
-		)
+		await triggersState.fetchTriggers(triggersCount, workspace, path, true, $primaryScheduleStore)
+	}
+
+	function restoreFlow(next: typeof flowStore.val) {
+		const previous = flowStore.val
+		if (!next || next === previous) return
+		const existing = new Set(collectFlowNodes(previous.value).map(({ module }) => module.id))
+		flowStore.val = { ...$state.snapshot(next), draft_triggers: previous.draft_triggers }
+		const restored = flowStore.val
+		for (const { module } of collectFlowNodes(restored.value)) {
+			if (existing.has(module.id) || flowStateStore.val[module.id]) continue
+			loadFlowModuleState(module, opWorkspace)
+				.then((state) => {
+					if (flowStore.val === restored && !flowStateStore.val[module.id])
+						flowStateStore.val[module.id] = state
+				})
+				.catch((error) => console.error('Error loading state for restored step', error))
+		}
+		const args = { ...previewArgsStore.val }
+		for (const key of Object.keys(previous.schema?.properties ?? {})) {
+			if (!Object.hasOwn(restored.schema?.properties ?? {}, key)) delete args[key]
+		}
+		previewArgsStore.val = withSchemaDefaults(args, restored.schema)
+		const blank =
+			!restored.value.modules.length && !session.hasInputs && !restored.value.chat_input_enabled
+		if (blank && !session.isRunning) {
+			session.selectRun(undefined)
+			session.testThrough = undefined
+		}
+		selectionManager.selectId(blank ? FLOW_OVERVIEW_ID : 'Input', { openPanel: false })
 	}
 
 	function handleUndo() {
-		const currentModules = flowStore.val?.value?.modules
-		flowStore.val = undo(history, flowStore.val)
-		const newModules = flowStore.val?.value?.modules
-		const restoredModules = newModules?.filter(
-			(node) => !currentModules?.some((currentNode) => currentNode?.id === node?.id)
-		)
-		for (const mod of restoredModules) {
-			if (mod) {
-				try {
-					loadFlowModuleState(mod, opWorkspace).then(
-						(state) => (flowStateStore.val[mod.id] = state)
-					)
-				} catch (e) {
-					console.error('Error loading state for restored node', e)
-				}
-			}
-		}
-		// Undo restores a selection as a side effect; it is not a request to see Input.
-		selectionManager.selectId('Input', { openPanel: false })
+		restoreFlow(undo(history, flowStore.val))
 	}
 
 	function handleRedo() {
-		flowStore.val = redo(history)
+		restoreFlow(redo(history))
 	}
 
 	let flowBuilderRoot: HTMLDivElement | undefined = $state()
 
 	function onKeyDown(event: KeyboardEvent) {
+		if (welcome) return
 		// Defer to anything that has explicitly grabbed focus — menus, modals,
 		// drawers etc. live outside the flow root. Flow nodes aren't focusable,
 		// so the unfocused default (activeElement === body) means "flow is the
@@ -1242,6 +1311,9 @@
 		let classes = event.target?.['className']
 		if (
 			(typeof classes === 'string' && classes.includes('inputarea')) ||
+			active?.closest(
+				`[contenteditable="true"], [role="combobox"], [role="tablist"], [role="radiogroup"], ${FLOW_POPUP_SELECTOR}`
+			) ||
 			['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName!)
 		) {
 			return
@@ -1249,10 +1321,11 @@
 
 		// Only lowercase single-char keys — named keys like `ArrowDown` must
 		// stay PascalCase to match their switch cases.
-		switch (event.key.length === 1 ? event.key.toLowerCase() : event.key) {
+		const key = event.key.length === 1 ? event.key.toLowerCase() : event.key
+		// A run opened from Run history draws its own steps: undo and the arrows act on the draft's.
+		if (session.viewing && key !== 's') return
+		switch (key) {
 			case 'z':
-				// The flow is read-only while Test mode covers the editor.
-				if (testOpen) break
 				if (event.ctrlKey || event.metaKey) {
 					if (event.shiftKey) handleRedo()
 					else handleUndo()
@@ -1268,7 +1341,7 @@
 				}
 				break
 			case 'ArrowDown': {
-				if (!$insertButtonOpen && !flowPreviewButtons?.getPreviewOpen()) {
+				if (!$insertButtonOpen) {
 					let ids = generateIds()
 					let idx = ids.indexOf(selectedIdStore!)
 					if (idx > -1 && idx < ids.length - 1) {
@@ -1281,7 +1354,7 @@
 				break
 			}
 			case 'ArrowUp': {
-				if (!$insertButtonOpen && !flowPreviewButtons?.getPreviewOpen()) {
+				if (!$insertButtonOpen) {
 					let ids = generateIds()
 					let idx = ids.indexOf(selectedIdStore!)
 					if (idx > 0 && idx < ids.length) {
@@ -1294,12 +1367,63 @@
 		}
 	}
 
+	const overlays = overlayStack()
+
+	// A flow edited from a step of another flow opens in a drawer: only an overlay above the
+	// ones this editor sits in covers it.
+	function overlaysHoldingEditor(): number {
+		let n = 0
+		for (let el = flowBuilderRoot?.parentElement; el; el = el.parentElement) {
+			if (el.matches('aside.drawer.open, [role="dialog"]')) n++
+		}
+		return n
+	}
+
+	// A chat takes these keys itself: its composer sends on them, its cards submit.
+	const CHAT_SURFACES =
+		'[data-session-composer], [data-composer-box], [role="region"][aria-label="AI chat"]'
+
+	/** Whether a test shortcut is for this editor, not for what holds the focus or covers it. */
+	function acceptsTestKeys(event: KeyboardEvent): boolean {
+		if (welcome) return false
+		const active = document.activeElement
+		const headerTest =
+			ownsPageHeader && active?.id === 'flow-editor-test-flow' && !active.closest('#flow-editor')
+		if (!headerTest && active && active !== document.body && !flowBuilderRoot?.contains(active))
+			return false
+		if (overlays.val.length > overlaysHoldingEditor()) return false
+		return !(
+			event.target instanceof Element &&
+			event.target.closest(
+				`${CHAT_SURFACES}, [data-input-field-editor], [data-flow-runs-column], ${FLOW_POPUP_SELECTOR}`
+			)
+		)
+	}
+
+	// In the capture phase, and stopped there: a code editor in focus would otherwise keep the key
+	// for itself, and the window's other handlers would act on it too.
+	function onTestShortcut(event: KeyboardEvent) {
+		if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || event.altKey) return
+		// Without Shift the key tests what is open, which is the flow only when no step is.
+		if (!event.shiftKey && !KEY_TESTS_FLOW_ON.includes(selectionManager.getSelectedId())) return
+		if (!session.acceptsKeys(event)) return
+		event.preventDefault()
+		event.stopPropagation()
+		if (event.repeat) return
+		pressTestFlow({ session, selectionManager, flowStore })
+	}
+
 	function generateIds() {
 		return [
-			'settings-metadata',
-			'constants',
-			'preprocessor',
-			...dfsApply(flowStore.val.value.modules, (module) => module.id)
+			FLOW_OVERVIEW_ID,
+			...(customUi.triggers !== false ? ['Trigger'] : []),
+			...(flowStore.val.value.preprocessor_module ? ['preprocessor'] : []),
+			'Input',
+			...dfsApply(flowStore.val.value.modules, (module) => module.id),
+			'Result',
+			...(flowStore.val.value.failure_module ? ['failure'] : []),
+			...(customUi.settingsPanel !== false ? ['settings-metadata'] : []),
+			'constants'
 		]
 	}
 
@@ -1434,18 +1558,11 @@
 				onTakeLatest,
 				draftBase: draftBaseVersion,
 				deployedHead: deployedVersionShown != null ? String(deployedVersionShown) : undefined,
-				loadVersion: async (id) => {
-					const v = await FlowService.getFlowVersion({
+				loadVersion: (id) =>
+					FlowService.getFlowVersion({
 						workspace: opWorkspace!,
 						version: Number(id)
-					})
-					return replaceFalseWithUndefined({
-						...v,
-						edited_at: undefined,
-						edited_by: undefined,
-						workspace_id: undefined
-					})
-				},
+					}),
 				current: {
 					...currentFlow,
 					path: $pathStore,
@@ -1507,7 +1624,10 @@
 						}
 					]
 				: []),
-			...baseMenuItems
+			...baseMenuItems,
+			{ displayName: 'Flow variables', icon: DollarSign, action: () => select('constants') },
+			{ displayName: 'Error handler', icon: CircleAlert, action: () => select('failure') },
+			{ displayName: 'Add note', icon: StickyNote, action: () => flowEditor?.placeNote() }
 		]
 		return [
 			...leadingItems,
@@ -1527,11 +1647,12 @@
 				shortcut: `${mod}⇧Z`
 			},
 			{
-				displayName: 'Test flow & record',
+				displayName: 'Download recording of this run',
 				icon: Disc,
-				action: () => flowPreviewButtons?.openRecordingPreview()
+				action: () => downloadRunRecording(),
+				disabled: session.job?.type !== 'CompletedJob' || downloadingRecording
 			},
-			// Before the first deploy the switch edits the flow, and the create sends it.
+			// Before the first deploy the item edits the flow, and the create sends it.
 			muteErrorHandlerMenuItem({
 				kind: 'flow',
 				deployed: !!deployedRowPath,
@@ -1543,6 +1664,29 @@
 				}
 			})
 		]
+	}
+	let downloadingRecording = $state(false)
+	async function downloadRunRecording() {
+		const run = session.job
+		if (run?.type !== 'CompletedJob' || !opWorkspace || downloadingRecording) return
+		downloadingRecording = true
+		try {
+			const { recording, missing } = await flowRunRecording(
+				opWorkspace,
+				run.id,
+				session.recordingMetadata.get(run.id),
+				session.inputSchemas.get(run.id)
+			)
+			const name = recording.flow_path.replace(/\//g, '-')
+			downloadRecordingJson(recording, name ? `flow-recording-${name}` : 'flow-recording')
+			if (missing.length) {
+				sendUserToast(`Recording downloaded without the original ${missing.join(' or ')}.`)
+			}
+		} catch (e: any) {
+			sendUserToast('Could not build the recording', true, undefined, e?.toString())
+		} finally {
+			downloadingRecording = false
+		}
 	}
 	const editedFlow = () => flowStore.val as ExtendedOpenFlow
 	const deployedItem = useDeployedItem(
@@ -1583,7 +1727,7 @@
 						}
 					]
 				: []),
-			...(customUi?.topBar?.settings != false
+			...(customUi?.topBar?.settings != false && customUi?.settingsPanel !== false
 				? [
 						{
 							displayName: 'Flow settings',
@@ -1650,25 +1794,29 @@
 	})
 
 	$effect.pre(() => {
-		selectedId && untrack(() => select(selectedId))
+		selectedId && untrack(() => select(openingSelection(selectedId)))
 	})
 	$effect.pre(() => {
-		initialPath && initialPath != '' && opWorkspace && untrack(() => loadTriggers())
+		if (!opWorkspace) return
+		if (deployedRowPath) {
+			untrack(() => loadTriggers())
+		} else {
+			// A pending name may belong to a different flow. Its trigger counts
+			// must come from this draft alone until the first deploy.
+			$triggersCount = undefined
+			for (const { type, isDraft } of triggersState.triggers) {
+				if (isDraft) updateTriggersCount(triggersCount, type, 'add')
+			}
+		}
 	})
 	$effect.pre(() => {
-		const hasAiDiff = aiChatManager.flowAiChatHelpers?.hasPendingChanges() ?? false
+		const hasAiDiff = review?.hasPendingChanges ?? false
 		customUi && untrack(() => onCustomUiChange(customUi, hasAiDiff))
 	})
 
-	export async function loadFlowState() {
-		await stepHistoryLoader.loadIndividualStepsStates(
-			flowStore.val as Flow,
-			flowStateStore,
-			opWorkspace!,
-			$initialPathStore,
-			$pathStore
-		)
-	}
+	/** Called by the edit route once the flow is loaded. Nothing is loaded per step: a step shows
+	 *  what it did in the run on screen. */
+	export async function loadFlowState() {}
 
 	let stepHistoryLoader = new StepHistoryLoader(
 		untrack(() => loadedFromHistoryFromUrl)?.stepsState ?? {},
@@ -1677,6 +1825,62 @@
 		untrack(() => noInitial)
 	)
 	setStepHistoryLoaderContext(stepHistoryLoader)
+
+	const session = new FlowTestSession({
+		flowStore: untrack(() => flowStore),
+		flowStateStore: untrack(() => flowStateStore),
+		previewArgs: previewArgsStore,
+		pathStore,
+		executionCount,
+		modulesTestStates,
+		stepHistoryLoader,
+		workspace: () => opWorkspace,
+		actingUser: () => actingUser,
+		onTestJob: (e) => onTestJob?.(e),
+		acceptsKeys: acceptsTestKeys
+	})
+	setFlowTestSession(session)
+	const welcome = $derived(
+		ownsPageHeader &&
+			newFlow &&
+			!loadedFromDraft &&
+			!openedEditor &&
+			selectedIdStore === FLOW_OVERVIEW_ID &&
+			!showingReview &&
+			!session.runId &&
+			!session.isRunning &&
+			!session.hasInputs &&
+			!flowStore.val.value.chat_input_enabled &&
+			!flowStore.val.value.modules.length &&
+			!flowStore.val.value.failure_module &&
+			!flowStore.val.value.preprocessor_module &&
+			!flowStore.val.draft_triggers?.length
+	)
+	// A new draft gets default email and webhook entries, even before a trigger is configured.
+	const manualStart = $derived(
+		!welcome &&
+			neverDeployed &&
+			customUi?.triggers !== false &&
+			(!$triggerLock || !$scheduleLock) &&
+			!flowStore.val.value.chat_input_enabled &&
+			!flowStore.val.value.preprocessor_module &&
+			!isTriggerStep(flowStore.val.value.modules?.[0]) &&
+			!triggersState.triggers.some(
+				(trigger) => trigger.isDraft || !!trigger.path || !!trigger.draftConfig
+			) &&
+			!flowStore.val.draft_triggers?.length
+	)
+	const compactSummary = $derived(
+		barWidth > 0 && barWidth < 420 && !emptyString(flowStore.val.summary)
+	)
+	const emptySummary = $derived(
+		!neverDeployed
+			? 'Add a summary...'
+			: !welcome && barWidth > 0 && barWidth < 350
+				? 'Name flow'
+				: 'Name your flow'
+	)
+	headerContexts.set(FLOW_TEST_SESSION_KEY, session)
 
 	export function setLoadedFromHistory(
 		loadedFromHistoryUrl:
@@ -1693,48 +1897,9 @@
 		stepHistoryLoader.setFlowJobInitial(loadedFromHistoryUrl.flowJobInitial)
 		stepHistoryLoader.stepStates = loadedFromHistoryUrl.stepsState
 	}
-
-	function onJobDone() {
-		if (!job) {
-			return
-		}
-		// job was running and is now stopped
-		if (!flowPreviewButtons?.getPreviewOpen()) {
-			if (
-				job.type === 'CompletedJob' &&
-				job.success &&
-				flowPreviewButtons?.getPreviewMode() === 'whole'
-			) {
-				if (flowEditor?.isNodeVisible('Result') && selectedIdStore !== 'Result') {
-					outputPickerOpenFns['Result']?.()
-				}
-			} else {
-				// Find last module with a job in flow_status
-				const lastModuleWithJob = job.flow_status?.modules
-					?.slice()
-					.reverse()
-					.find((module) => 'job' in module)
-				if (
-					lastModuleWithJob &&
-					lastModuleWithJob.id &&
-					flowEditor?.isNodeVisible(lastModuleWithJob.id)
-				) {
-					outputPickerOpenFns[lastModuleWithJob.id]?.()
-				}
-			}
-		}
-	}
-
-	let localModuleStates: Record<string, GraphModuleState> = $state({})
-	let suspendStatus: StateStore<Record<string, { job: Job; nb: number }>> = $state({ val: {} })
-
-	const flowHasChanged = $derived(flowPreviewContent?.flowHasChanged())
-	// The editor's graph carries the statuses of the last run started here, and none while Test
-	// mode shows a past run: those would read as the outcome of the last one.
-	const runStatusOnGraph = $derived(showJobStatus && !flowPreviewContent?.isPastRunOnScreen())
 </script>
 
-<HostWindow onkeydown={onKeyDown} />
+<HostWindow onkeydown={onKeyDown} onkeydowncapture={onTestShortcut} />
 
 {@render children?.()}
 
@@ -1770,7 +1935,11 @@
 
 <DraftChangesConfirmationModal
 	bind:open={draftChangesModalOpen}
-	draftTriggers={triggersState.triggers.filter((t) => t.draftConfig)}
+	flowSchema={flowStore.val.schema}
+	flowRunAs={flowStore.val.on_behalf_of}
+	flowRunAsEmail={flowStore.val.on_behalf_of_email}
+	destination={$pathStore}
+	draftTriggers={triggersState.runnableDrafts}
 	{draftAgents}
 	{agentCanWrite}
 	{agentRefusal}
@@ -1781,7 +1950,7 @@
 	on:confirmed={handleDraftChangesConfirmed}
 />
 
-<AIChangesWarningModal bind:open={aiChangesWarningOpen} onConfirm={aiChangesConfirmCallback} />
+<FlowTestSessionHost {session} />
 
 {#key renderCount}
 	{#if editRights.roleCanAuthor('flow')}
@@ -1805,8 +1974,10 @@
 						// Frozen while the rename popover is open so the trail holds still as the user types.
 						kind: 'flow',
 						path: pathSnapshot ?? $pathStore,
-						summary: flowStore.val.summary,
+						draftLabel: unnamedDraft ? 'Draft' : undefined,
+						summary: flowStore.val.summary || (unnamedDraft ? emptySummary : undefined),
 						summaryContent: flowSummary,
+						compactSummary,
 						// Gated like the summary's own editor: a host that allows neither field keeps the
 						// band's segment, which copies the path.
 						pathTrigger:
@@ -1815,8 +1986,9 @@
 								: undefined
 					}}
 					actions={flowHeaderActions}
+					afterName={neverDeployed && !unnamedDraft ? draftMark : undefined}
 					sessionSource={headerSessionOpen}
-					actionFolds={2}
+					actionFolds={3}
 					contexts={headerContexts}
 					separator="none"
 				/>
@@ -1833,6 +2005,7 @@
 							<div class="min-w-0 overflow-hidden">
 								<EditorHeader
 									bind:summary={flowStore.val.summary}
+									summaryPlaceholder={inSessionPane ? emptySummary : undefined}
 									bind:path={$pathStore}
 									savedPath={initialPath}
 									onBehalfOfEmail={$savedOnBehalfOfEmail}
@@ -1846,10 +2019,11 @@
 						{/if}
 						{#if opWorkspace && indicatorPath !== undefined}
 							<AutosaveIndicator
+								compact={compactTopbar}
 								workspace={opWorkspace}
 								itemKind="flow"
 								path={indicatorPath}
-								draftOnly={newFlow}
+								draftOnly={neverDeployed}
 								{onResetToDeployed}
 								{loadedFromDraft}
 								{othersDraftsCount}
@@ -1861,8 +2035,10 @@
 						{#if $enterpriseLicense && !newFlow && !inSessionPane}
 							<Awareness />
 						{/if}
-						<Dropdown items={getMoreItems} size={headerBtnSize} fixedHeight={!condensedHeader} />
-						{#if diffEnabled && !diffInMenu}
+						{@render flowMenu()}
+						{#if review && showingReview}
+							<FlowChangesReview bind:this={reviewMenu} {review} compact={compactTopbar} />
+						{:else if diffEnabled && !diffInMenu}
 							<!-- A disabled <button> fires no pointer events, so a title/tooltip on
 						     it never shows on hover. pointer-events-none on the button lets the
 						     hover reach this titled wrapper instead. -->
@@ -1880,9 +2056,11 @@
 								</Button>
 							</div>
 						{/if}
-						{@render previewButtons()}
+						{#if !compactTopbar}
+							{@render testFlowButton()}
+						{/if}
 
-						{#if offersSharing}
+						{#if offersSharing && !neverDeployed}
 							<ShareButton
 								deployed={!neverDeployed}
 								iconOnly={compactTopbar}
@@ -1892,6 +2070,9 @@
 						{/if}
 						<DeployButton
 							bind:this={deployButton}
+							variant="default"
+							reviewFirst={offersSharing && neverDeployed}
+							compact={inSessionPane && barWidth < 390}
 							on:save={async ({ detail }) => await handleSaveFlow(detail)}
 							{loading}
 							{loadingSave}
@@ -1929,19 +2110,23 @@
 				{/if}
 			{/snippet}
 
+			{#snippet draftMark()}
+				<span class="hidden sm:flex"><Badge small color="indigo">Draft only</Badge></span>
+			{/snippet}
+
 			{#snippet flowSummary()}
 				<!-- Not edited in place: clicking the name opens the summary and the path together, so
 				     the band reads as a name rather than a form. `title` for one it truncates. -->
 				<div class="flex items-center gap-1 min-w-0">
 					{#snippet summaryText()}
 						<span
-							class="min-w-0 truncate text-xs {emptyString(flowStore.val.summary)
+							class="min-w-0 text-xs {compactSummary && barWidth >= 350
+								? 'line-clamp-2 break-words leading-4'
+								: 'truncate'} {emptyString(flowStore.val.summary)
 								? 'text-tertiary italic font-normal'
 								: 'font-medium text-emphasis'}"
 							title={flowStore.val.summary}
-							>{emptyString(flowStore.val.summary)
-								? 'Add a summary...'
-								: flowStore.val.summary}</span
+							>{emptyString(flowStore.val.summary) ? emptySummary : flowStore.val.summary}</span
 						>
 					{/snippet}
 					{#if customUi?.topBar?.editablePath != false || customUi?.topBar?.editableSummary != false}
@@ -1963,16 +2148,35 @@
 				</div>
 			{/snippet}
 
+			{#snippet flowMenu()}
+				<!-- Wide enough for "Unmute workspace error handler" next to its ⓘ. -->
+				<Dropdown
+					items={getMoreItems}
+					customWidth={280}
+					triggerLabel="More flow actions"
+					class="justify-center rounded-md hover:bg-surface-hover focus-visible:bg-surface-hover {headerBtnSize ===
+					'sm'
+						? 'size-7'
+						: 'size-8'}"
+				>
+					{#snippet buttonReplacement()}
+						<EllipsisVertical size={headerBtnSize === 'sm' ? 14 : 16} />
+					{/snippet}
+				</Dropdown>
+			{/snippet}
+
 			{#snippet flowHeaderActions()}
 				<!-- Saving state, the autosave toggle and other people's drafts: the editor's own
 					     bar carries them beside the path, so the header has to carry them when it owns
 					     the bar — without them a full-page editor saves with no word either way. -->
 				{#if opWorkspace && indicatorPath !== undefined}
 					<AutosaveIndicator
+						compact={compactTopbar}
+						reserveLabel={!welcome}
 						workspace={opWorkspace}
 						itemKind="flow"
 						path={indicatorPath}
-						draftOnly={newFlow}
+						draftOnly={neverDeployed}
 						{onResetToDeployed}
 						{loadedFromDraft}
 						{othersDraftsCount}
@@ -1982,116 +2186,81 @@
 				{#if $enterpriseLicense && !newFlow && !inSessionPane}
 					<Awareness />
 				{/if}
-				<Dropdown items={getMoreItems} size={headerBtnSize} fixedHeight={!condensedHeader} />
-				{#if diffEnabled && !diffInMenu}
-					<!-- A disabled <button> fires no pointer events, so a title/tooltip on
+				{@render flowMenu()}
+				{#if !welcome}
+					{#if review && showingReview && !tightTopbar}
+						<FlowChangesReview
+							bind:this={reviewMenu}
+							{review}
+							compact={compactTopbar || phoneTopbar}
+						/>
+					{:else if diffEnabled && !diffInMenu}
+						<!-- A disabled <button> fires no pointer events, so a title/tooltip on
 						     it never shows on hover. pointer-events-none on the button lets the
 						     hover reach this titled wrapper instead. -->
-					<div title={diffTitle} class={diffDisabled ? 'flex cursor-not-allowed' : 'flex'}>
-						<Button
-							variant="default"
-							unifiedSize={headerBtnSize}
-							on:click={() => openDiffDrawer()}
-							disabled={diffDisabled}
-							btnClasses={diffDisabled ? 'pointer-events-none' : undefined}
-							title={diffTitle}
-							startIcon={{ icon: DiffIcon }}
-						>
-							Diff
-						</Button>
-					</div>
-				{/if}
-				{#if !phoneTopbar}
-					{@render previewButtons()}
-				{/if}
+						<div title={diffTitle} class={diffDisabled ? 'flex cursor-not-allowed' : 'flex'}>
+							<Button
+								variant="default"
+								unifiedSize={headerBtnSize}
+								on:click={() => openDiffDrawer()}
+								disabled={diffDisabled}
+								btnClasses={diffDisabled ? 'pointer-events-none' : undefined}
+								title={diffTitle}
+								startIcon={{ icon: DiffIcon }}
+							>
+								Diff
+							</Button>
+						</div>
+					{/if}
+					{#if !compactTopbar && !phoneTopbar}
+						{@render testFlowButton()}
+					{/if}
 
-				<OpenInSessionButton source={headerSessionOpen} />
-				{#if !phoneTopbar}
-					<ShareButton
-						deployed={!neverDeployed}
-						iconOnly={compactTopbar}
+					{#if !tightTopbar}
+						<OpenInSessionButton source={headerSessionOpen} />
+					{/if}
+					{#if !phoneTopbar && !neverDeployed}
+						<ShareButton
+							deployed={!neverDeployed}
+							iconOnly={compactTopbar}
+							unifiedSize={headerBtnSize}
+							onclick={openShare}
+						/>
+					{/if}
+					<DeployButton
+						bind:this={deployButton}
+						variant="default"
+						reviewFirst={offersSharing && neverDeployed}
+						compact={phoneTopbar}
+						on:save={async ({ detail }) => await handleSaveFlow(detail)}
+						{loading}
+						{loadingSave}
 						unifiedSize={headerBtnSize}
-						onclick={openShare}
+						{dropdownItems}
 					/>
 				{/if}
-				<DeployButton
-					bind:this={deployButton}
-					on:save={async ({ detail }) => await handleSaveFlow(detail)}
-					{loading}
-					{loadingSave}
-					unifiedSize={headerBtnSize}
-					{dropdownItems}
-				/>
 			{/snippet}
 
-			<!-- In the top bar, without its labels once the bar folds, and in a row of its own under
-			     a bar that has no room left for it. In both it stays where it is when the mode
-			     changes: a switch that moved with the mode it sets would have to be found again
-			     after each press. It holds no state: Test mode itself lives in `testView`. -->
-			{#snippet previewButtons()}
-				<FlowModeToggle
-					{testOpen}
-					runState={flowPreviewButtons?.getRunState()}
-					size={headerBtnSize}
-					iconOnly={compactTopbar && !phoneTopbar}
-					onSelect={(mode) =>
-						mode === 'test' ? flowPreviewButtons?.openPreview() : flowPreviewButtons?.close()}
-				/>
+			<!-- Rendered either inline in the top bar (wide) or as a graph overlay. The two
+			     conditions are exact complements: testing the flow is reachable at every width. -->
+			{#snippet testFlowButton()}
+				{#if tightTopbar}
+					{#if review && showingReview}
+						<FlowChangesReview bind:this={reviewMenu} {review} compact />
+					{/if}
+					<OpenInSessionButton source={headerSessionOpen} />
+				{/if}
+				<TestFlowButton unifiedSize={headerBtnSize} disabled={loading} {barWidth} />
 			{/snippet}
-			{#snippet testView()}
-				<FlowTestView
-					bind:open={testOpen}
-					{suspendStatus}
-					onShow={() => flowEditor?.closePanelModal()}
-					onEditStep={(id) => {
-						flowPreviewButtons?.close()
-						selectionManager.selectId(id, { openPanel: true })
-					}}
-					onShowChanges={diffDrawer
-						? (ran, current) => {
-								diffDrawer?.openDrawer()
-								diffDrawer?.setDiff({
-									mode: 'simple',
-									title: 'This run compared with the flow now',
-									original: { ...ran, path: $pathStore },
-									current: { ...current, path: $pathStore }
-								})
-							}
-						: undefined}
-					on:openTriggers={(e) => {
-						select('Trigger')
-						handleSelectTriggerFromKind(triggersState, triggersCount, initialPath, e.detail.kind)
-						captureOn.set(true)
-						showCaptureHint.set(true)
-					}}
-					{onJobDone}
-					bind:localModuleStates
-					bind:this={flowPreviewButtons}
-					{loading}
-					onRunPreview={(jobId) => {
-						stepsInputArgs.resetManuallyEditedArgs()
-						modulesTestStates.hideJobsInGraph()
-						localModuleStates = {}
-						showJobStatus = true
-						if (jobId) {
-							onTestJob?.({ jobId })
-						}
-					}}
-				/>
-			{/snippet}
-			{#if phoneTopbar}
-				<div class="flex shrink-0 justify-center border-t bg-surface py-1">
-					{@render previewButtons()}
-				</div>
-			{/if}
 			<!-- metadata -->
 			{#if flowStateStore.val}
 				<FlowEditor
 					bind:this={flowEditor}
+					graphOverlay={compactTopbar || phoneTopbar ? testFlowButton : undefined}
 					{disabledFlowInputs}
 					disableAi={disableAi || customUi?.stepInputs?.ai == false}
 					disableSettings={customUi?.settingsPanel === false}
-					modalPanel={customUi?.modalPanel != false}
+					modalPanel={ownsPageHeader || inSessionPane}
 					{loading}
 					on:reload={() => {
 						renderCount += 1
@@ -2102,13 +2271,6 @@
 							stepsInputArgs.setStepArgs('preprocessor', ev.detail.args ?? {})
 							selectionManager.selectId('preprocessor')
 						}
-					}}
-					on:testWithArgs={(e) => {
-						previewArgsStore.val = JSON.parse(JSON.stringify(e.detail))
-						flowPreviewButtons?.openPreview(true)
-					}}
-					onTestUpTo={(id) => {
-						flowPreviewButtons?.testUpTo(id)
 					}}
 					{savedFlow}
 					onDeployTrigger={handleDeployTrigger}
@@ -2127,30 +2289,18 @@
 					{highlightArg}
 					{showFlowAiButton}
 					{sessionOpen}
-					onOpenPreview={() => flowPreviewButtons?.openPreview()}
-					{testView}
-					{testOpen}
-					localModuleStates={runStatusOnGraph ? localModuleStates : {}}
-					showJobStatus={runStatusOnGraph}
+					onOpenPreview={() => select(FLOW_OVERVIEW_ID)}
+					localModuleStates={session.moduleStates}
+					showJobStatus={!!session.runId}
 					testModuleStates={modulesTestStates}
-					isOwner={flowPreviewContent?.getIsOwner()}
-					onTestFlow={(conversationId) =>
-						flowPreviewButtons?.runPreview(conversationId) ?? Promise.resolve(undefined)}
-					onUserTestFlow={() => flowPreviewButtons?.testFromEditor() ?? Promise.resolve(undefined)}
-					isRunning={flowPreviewContent?.getIsRunning()}
-					onCancelTestFlow={flowPreviewContent?.cancelTest}
-					onHideJobStatus={() => {
-						modulesTestStates.hideJobsInGraph()
-						showJobStatus = false
-					}}
-					{job}
-					{suspendStatus}
+					isOwner={session.isOwner}
+					onTestFlow={(conversationId) => session.testFlow({ conversationId })}
+					job={session.job}
+					suspendStatus={session.suspendStatus}
 					onDelete={(id) => {
-						delete localModuleStates[id]
+						delete session.moduleStates[id]
 						delete modulesTestStates.states[id]
 					}}
-					{flowHasChanged}
-					previewOpen={testOpen}
 				/>
 			{:else}
 				<CenteredPage>Loading...</CenteredPage>

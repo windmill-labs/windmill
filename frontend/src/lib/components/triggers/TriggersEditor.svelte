@@ -2,16 +2,15 @@
 	import FlowCard from '../flows/common/FlowCard.svelte'
 	import { getContext, onDestroy, createEventDispatcher } from 'svelte'
 	import type { TriggerContext } from '$lib/components/triggers'
-	import { Pane, Splitpanes } from 'svelte-splitpanes'
 	import TriggersTable from './TriggersTable.svelte'
 	import CaptureWrapper from './CaptureWrapper.svelte'
 	import { fade } from 'svelte/transition'
-	import TriggersBadge from '../graph/renderers/triggers/TriggersBadge.svelte'
-	import AddTriggersButton from '$lib/components/triggers/AddTriggersButton.svelte'
-	import { Plus, BookOpen, ExternalLink } from 'lucide-svelte'
+	import { ChevronRight } from 'lucide-svelte'
 	import Button from '../common/button/Button.svelte'
 	import TriggersWrapperV2 from './TriggersWrapper.svelte'
 	import {
+		standaloneTriggerDraftKind,
+		triggerKindLabels,
 		triggerTypeToCaptureKind,
 		type TriggerType,
 		CLOUD_DISABLED_TRIGGER_TYPES,
@@ -35,6 +34,8 @@
 		type NativeServiceName
 	} from '$lib/gen'
 	import { sendUserToast } from '$lib/toast'
+	import { UserDraft } from '$lib/userDraft.svelte'
+	import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 	import Alert from '../common/alert/Alert.svelte'
 	import type { FlowEditorContext } from '../flows/types'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
@@ -87,7 +88,8 @@
 	let renderCount = $state(0)
 	let loading = $state(false)
 
-	const useVerticalTriggerBar = $derived(width < 1000)
+	// Wide enough to keep the list beside the open trigger; narrower, one replaces the other.
+	const wide = $derived(width >= 1000)
 	const { triggersState, triggersCount } = getContext<TriggerContext>('TriggerContext')
 
 	const flowEditorContext = getContext<FlowEditorContext | undefined>('FlowEditorContext')
@@ -175,11 +177,10 @@
 		}
 
 		triggersState.deleteTrigger(triggersCount, triggerIndex)
-		triggersState.selectedTriggerIndex = triggersState.triggers.length - 1
 	}
 
 	async function handleUpdate(trigger: number | undefined, path: string) {
-		if (!trigger || trigger === -1) {
+		if (trigger === undefined || trigger === -1) {
 			return
 		}
 
@@ -277,17 +278,30 @@
 		newConfig: Record<string, any>,
 		saveDisabled: boolean
 	) {
-		console.log('handleUpdateDraftConfig', triggerIndex, newConfig, saveDisabled)
-		if (triggerIndex && triggerIndex !== -1 && newConfig) {
+		if (triggerIndex !== undefined && triggerIndex !== -1 && newConfig) {
 			triggersState.setDraftConfig(triggerIndex, { ...newConfig, canSave: !saveDisabled })
 		}
 	}
 
-	function handleResetDraft(trigger: number | undefined) {
-		if (!trigger) {
-			return
+	async function handleResetDraft(index: number | undefined) {
+		if (index === undefined) return
+		const trigger = triggersState.triggers[index]
+		const itemKind = standaloneTriggerDraftKind(trigger)
+		const workspace = $operatingWorkspace
+		if (itemKind && workspace && trigger.path) {
+			const query = { workspace, itemKind, path: trigger.path }
+			UserDraft.clear(itemKind, trigger.path, { workspace })
+			await UserDraftDbSyncer.flush(query)
+			if (
+				UserDraftDbSyncer.getConflict(query).conflict ||
+				UserDraftDbSyncer.getState(query).failureMessage
+			) {
+				sendUserToast('Could not discard the trigger draft. Try again.', true)
+				return
+			}
+			if (triggersState.triggers[index] !== trigger) return
 		}
-		triggersState.setDraftConfig(trigger, undefined)
+		triggersState.setDraftConfig(index, undefined)
 		renderCount++
 	}
 
@@ -305,8 +319,37 @@
 			isCloudHosted()
 	)
 
-	let leftPaneWidth = $state(0)
+	const selected = $derived(triggersState.selectedTrigger)
+	const showList = $derived(wide || !selected)
+	const showCrumbs = $derived(!!selected && !wide)
+	const captureKind = $derived.by(() => {
+		if (!selected || noCapture || cloudDisabled) return undefined
+		if (selected.type === 'schedule' || selected.type === 'poll') return undefined
+		return triggerTypeToCaptureKind(selected.type)
+	})
+	const runnable = $derived(isFlow ? 'flow' : 'script')
+	const help = 'https://www.windmill.dev/docs/getting_started/triggers'
+	const subtitle = $derived(
+		`Triggers start this ${runnable} automatically${isDeployed ? '' : ' once it is deployed'}. Webhook and email are built in.`
+	)
 </script>
+
+{#snippet crumbs()}
+	<nav aria-label="Triggers" class="mr-auto flex min-w-0 items-center gap-1">
+		<Button
+			variant="subtle"
+			unifiedSize="sm"
+			title="Back to all triggers"
+			onClick={() => (triggersState.selectedTriggerIndex = undefined)}
+		>
+			Triggers
+		</Button>
+		<ChevronRight size={16} class="shrink-0 text-secondary" />
+		<span class="truncate text-sm font-semibold text-emphasis">
+			{selected ? triggerKindLabels[selected.type] : ''}
+		</span>
+	</nav>
+{/snippet}
 
 <div bind:clientWidth={width} class="h-full w-full">
 	{#if chatInputEnabled}
@@ -318,179 +361,131 @@
 			</Alert>
 		</div>
 	{/if}
-	<FlowCard {noEditor} title="Triggers">
-		<Splitpanes horizontal>
-			<Pane>
-				<div class="flex flex-row h-full" bind:clientWidth={leftPaneWidth}>
-					<!-- Left Pane - Triggers List -->
-					{#if !useVerticalTriggerBar || !triggersState.selectedTrigger}
-						<div
-							class="overflow-auto p-2"
-							style={triggersState.selectedTrigger
-								? 'width: 350px; flex: 0 0 350px;'
-								: 'flex: 1 1 350px; min-width: 350px;'}
-						>
-							<TriggersTable
-								selectedTrigger={triggersState.selectedTriggerIndex}
-								{onSelect}
-								triggers={triggersState.triggers}
-								{isEditor}
-								onAddDraftTrigger={handleAddTrigger}
-								onDeleteDraft={deleteTrigger}
-								onReset={handleResetDraft}
-								webhookToken={$triggersCount?.webhook_count}
-								emailToken={$triggersCount?.default_email_count}
-							/>
-							{#if leftPaneWidth <= 800 && !triggersState.selectedTrigger}
-								<div class="mt-6">
-									{@render TriggerInfo()}
-								</div>
-							{/if}
-						</div>
-					{:else}
-						<div class="p-2 flex flex-col gap-2 border-r justify-start">
-							<AddTriggersButton
-								onAddDraftTrigger={handleAddTrigger}
-								class="w-fit h-fit"
-								placement="right-start"
+	<FlowCard
+		{noEditor}
+		title={showCrumbs ? undefined : 'Triggers'}
+		subtitle={selected ? undefined : subtitle}
+		subtitleDocLink={help}
+	>
+		{#snippet header()}
+			{#if showCrumbs}
+				{@render crumbs()}
+			{/if}
+		{/snippet}
+		<div class="flex h-full">
+			{#if showList}
+				<div
+					class={['min-w-0 overflow-auto p-2', selected ? 'w-[350px] shrink-0 border-r' : 'grow']}
+				>
+					{#if noEditor && !selected}
+						<p class="px-2 py-1 text-xs text-secondary">
+							{subtitle}
+							<a href={help} target="_blank" rel="noreferrer" class="text-accent hover:underline"
+								>Docs</a
 							>
-								<Button
-									variant="accent"
-									btnClasses="h-8 w-8 p-0"
-									nonCaptureEvent
-									startIcon={{ icon: Plus }}
-								/>
-							</AddTriggersButton>
-							<TriggersBadge
-								showOnlyWithCount={false}
-								path={initialPath || fakeInitialPath}
-								{newItem}
-								isFlow
-								selected={true}
-								small={false}
-								vertical
-								onSelect={(triggerIndex: number) => {
-									triggersState.selectedTriggerIndex = triggerIndex
-								}}
-							/>
-						</div>
+						</p>
 					{/if}
+					<TriggersTable
+						selectedTrigger={triggersState.selectedTriggerIndex}
+						{onSelect}
+						triggers={triggersState.triggers}
+						isEditor={isEditor && isFlow}
+						onAddDraftTrigger={handleAddTrigger}
+						onDeleteDraft={deleteTrigger}
+						onReset={handleResetDraft}
+						webhookToken={$triggersCount?.webhook_count}
+						emailToken={$triggersCount?.default_email_count}
+					/>
+				</div>
+			{/if}
 
-					{#if triggersState.selectedTrigger}
+			{#if selected}
+				<div class="min-w-0 grow overflow-auto px-4 pt-2 pb-8" style="scrollbar-gutter: stable">
+					{#if noEditor && showCrumbs}
+						<div class="flex pb-2">{@render crumbs()}</div>
+					{/if}
+					{#if loading}
 						<div
-							class="flex-grow overflow-auto py-2 px-4 transition-all duration-200 ease-in-out"
-							style="scrollbar-gutter: stable"
-						>
-							{#if loading}
-								<div
-									class="animate-skeleton dark:bg-frost-900/50 [animation-delay:1000ms] h-full w-full"
-								></div>
-							{:else}
-								{#key [renderCount, triggersState.selectedTriggerIndex].join('-')}
-									<div in:fade={{ duration: 100, delay: 100 }} out:fade={{ duration: 100 }}>
-										<TriggersWrapperV2
-											selectedTrigger={triggersState.selectedTrigger}
-											{isFlow}
-											{initialPath}
-											{fakeInitialPath}
-											{currentPath}
-											{runnableVersion}
-											{isDeployed}
-											small={useVerticalTriggerBar}
-											{args}
-											{newItem}
-											{schema}
-											{isEditor}
-											{chatMode}
-											onDelete={() => {
-												deleteTrigger(triggersState.selectedTriggerIndex)
-											}}
-											onUpdate={(path) => {
-												handleUpdate(triggersState.selectedTriggerIndex, path)
-											}}
-											onConfigChange={(cfg, canSave, updated) => {
-												if (updated) {
-													handleUpdateDraftConfig(triggersState.selectedTriggerIndex, cfg, canSave)
-												}
-											}}
-											onCaptureConfigChange={(cfg, isValidConfig) => {
-												config = cfg
-												isValid = isValidConfig
-											}}
-											onReset={() => {
-												handleResetDraft(triggersState.selectedTriggerIndex)
-											}}
-											onEmailDomain={(domain) => {
-												emailDomain = domain
-											}}
-										/>
-									</div>
-								{/key}
-							{/if}
-						</div>
-					{:else if leftPaneWidth > 800}
-						{@render TriggerInfo(true)}
+							class="animate-skeleton dark:bg-frost-900/50 [animation-delay:1000ms] h-full w-full"
+						></div>
+					{:else}
+						{#key [renderCount, triggersState.selectedTriggerIndex].join('-')}
+							<div
+								class="flex flex-col gap-8"
+								in:fade={{ duration: 100, delay: 100 }}
+								out:fade={{ duration: 100 }}
+							>
+								<div>
+									{#if isEditor && selected.type !== 'schedule' && selected.draftConfig && standaloneTriggerDraftKind(selected)}
+										<p class="text-xs text-secondary py-2">
+											These changes stay in draft until you choose Update. Deploying the {runnable}
+											does not apply them.
+										</p>
+									{/if}
+									<TriggersWrapperV2
+										selectedTrigger={selected}
+										{isFlow}
+										{initialPath}
+										{fakeInitialPath}
+										{currentPath}
+										{runnableVersion}
+										{isDeployed}
+										small={!wide}
+										{args}
+										{newItem}
+										{schema}
+										{isEditor}
+										{chatMode}
+										onDelete={() => {
+											deleteTrigger(triggersState.selectedTriggerIndex)
+										}}
+										onUpdate={(path) => {
+											handleUpdate(triggersState.selectedTriggerIndex, path)
+										}}
+										onConfigChange={(cfg, canSave, updated) => {
+											if (updated) {
+												handleUpdateDraftConfig(triggersState.selectedTriggerIndex, cfg, canSave)
+											} else if (
+												triggersState.selectedTriggerIndex !== undefined &&
+												!triggersState.selectedTrigger?.isDraft &&
+												triggersState.selectedTrigger?.draftConfig
+											) {
+												triggersState.setDraftConfig(triggersState.selectedTriggerIndex, undefined)
+											}
+										}}
+										onCaptureConfigChange={(cfg, isValidConfig) => {
+											config = cfg
+											isValid = isValidConfig
+										}}
+										onReset={() => {
+											handleResetDraft(triggersState.selectedTriggerIndex)
+										}}
+										onEmailDomain={(domain) => {
+											emailDomain = domain
+										}}
+									/>
+								</div>
+								{#if captureKind}
+									<CaptureWrapper
+										path={initialPath || fakeInitialPath}
+										{isFlow}
+										captureType={captureKind}
+										{hasPreprocessor}
+										{canHavePreprocessor}
+										args={config}
+										data={{ args, hash: !isFlow ? runnableVersion : undefined, emailDomain }}
+										{isValid}
+										triggerDeployed={!selected.isDraft}
+										on:applyArgs
+										on:updateSchema
+										on:addPreprocessor
+									/>
+								{/if}
+							</div>
+						{/key}
 					{/if}
 				</div>
-			</Pane>
-			{#if !cloudDisabled && triggersState.selectedTrigger && triggersState.selectedTrigger.type !== 'schedule' && triggersState.selectedTrigger.type != 'poll' && !noCapture}
-				{@const captureKind = triggersState.selectedTrigger
-					? triggerTypeToCaptureKind(triggersState.selectedTrigger.type)
-					: undefined}
-				{#if captureKind}
-					{#key captureKind}
-						<Pane minSize={20} size={40}>
-							<CaptureWrapper
-								path={initialPath || fakeInitialPath}
-								{isFlow}
-								captureType={captureKind}
-								{hasPreprocessor}
-								{canHavePreprocessor}
-								args={config}
-								data={{ args, hash: !isFlow ? runnableVersion : undefined, emailDomain }}
-								{isValid}
-								triggerDeployed={!triggersState.selectedTrigger.isDraft}
-								on:applyArgs
-								on:updateSchema
-								on:addPreprocessor
-								on:testWithArgs
-							/>
-						</Pane>
-					{/key}
-				{/if}
 			{/if}
-		</Splitpanes>
+		</div>
 	</FlowCard>
 </div>
-
-{#snippet TriggerInfo(margin: boolean = false)}
-	<div class="p-4 rounded bg-surface-tertiary grow min-w-[450px] h-fit {margin ? 'm-2' : ''}">
-		<div class="flex gap-3">
-			<BookOpen size={16} class="text-secondary mt-0.5 flex-shrink-0" />
-			<div class="flex-1">
-				<div class="text-2xs font-normal text-secondary mb-2">
-					<strong class="font-semibold">Triggers</strong> automatically run your flow when events
-					happen. Select one to configure it or create a new one.
-					<a
-						href="https://www.windmill.dev/docs/getting_started/triggers"
-						target="_blank"
-						class="whitespace-nowrap">Learn more <ExternalLink size={14} class="inline-block" /></a
-					>
-				</div>
-				<ul class="text-2xs text-hint space-y-1 ml-2">
-					<li class="flex">
-						<span class="mr-2">•</span>
-						<span>Default triggers: Webhooks, email, CLI - always exist, can't be disabled</span>
-					</li>
-					<li class="flex">
-						<span class="mr-2">•</span>
-						<span
-							>Additional triggers: Setup advanced triggers, like HTTP routes, database changes,
-							message queues, cloud events, and more</span
-						>
-					</li>
-				</ul>
-			</div>
-		</div>
-	</div>
-{/snippet}

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import BranchRemoval from '../BranchRemoval.svelte'
 	import { Badge, Tab, Tabs } from '$lib/components/common'
 	import { refreshStateStore } from '$lib/svelte5Utils.svelte'
 	import { GripVertical, Plus, Trash2 } from 'lucide-svelte'
@@ -6,7 +7,6 @@
 	import type { FlowEditorContext } from '../types'
 	import {
 		addBranch as addBranchOp,
-		removeBranch as removeBranchOp,
 		reorderBranches as reorderBranchesOp,
 		graphBranchIndex
 	} from '../branchOps'
@@ -22,12 +22,14 @@
 	import FlowCard from '../common/FlowCard.svelte'
 	import FlowRunSettings from './FlowRunSettings.svelte'
 	import { useUiIntent } from '$lib/components/copilot/chat/flow/useUiIntent'
-	import SimpleEditor from '$lib/components/SimpleEditor.svelte'
+	import { parallelismInput } from './parallelismInput'
 	import InputTransformForm from '$lib/components/InputTransformForm.svelte'
 	import PropPickerWrapper from '../propPicker/PropPickerWrapper.svelte'
 	import { getStepPropPicker } from '../previousResults'
 	import { emptySchema } from '$lib/utils'
 	import { slideDynamic } from '$lib/transitions'
+	import StepTestButton from '../testing/StepTestButton.svelte'
+	import { getFlowTestSession } from '../testing/flowTestSession.svelte'
 
 	interface Props {
 		noEditor: boolean
@@ -55,7 +57,7 @@
 		return id
 	}
 
-	let items = $state(value.branches.map((b) => ({ id: idFor(b), branch: b })))
+	let items = $state(untrack(() => value.branches.map((b) => ({ id: idFor(b), branch: b }))))
 	// dnd owns `items` for the length of a gesture: mid-drag it holds a shadow placeholder
 	// alongside the real entries, so rebuilding from `value.branches` there would splice a
 	// second copy of the dragged branch into the list (duplicate keys).
@@ -88,12 +90,9 @@
 	const { flowStore, flowStateStore, history, previewArgs } =
 		getContext<FlowEditorContext>('FlowEditorContext')
 
-	if (typeof value.parallelism === 'number') {
-		value.parallelism = { type: 'static', value: value.parallelism }
-	}
+	const parallelismArg = $derived(parallelismInput(value))
 
 	const DEFAULT_PARALLELISM = 2
-	let parallelismEditor: SimpleEditor | undefined = $state(undefined)
 	let parallelismSchema = $state(emptySchema())
 	parallelismSchema.properties['parallelism'] = { type: 'integer' }
 	const parallelismCapped = $derived(value.parallelism != undefined)
@@ -113,29 +112,45 @@
 		addBranchOp(flowModule.id, { flowStore, history })
 		refreshStateStore(flowStore)
 	}
+	let branchRemoval: BranchRemoval
 	function removeBranch(arrayIndex: number) {
-		// The shared op counts branches the way the graph does; see graphBranchIndex.
-		removeBranchOp(flowModule.id, graphBranchIndex(value.type, arrayIndex), {
-			flowStore,
-			flowStateStore,
-			history
-		})
-		refreshStateStore(flowStore)
+		branchRemoval.request(flowModule.id, graphBranchIndex(value.type, arrayIndex))
 	}
 
 	let runSettings: FlowRunSettings | undefined = $state(undefined)
-	let selectedTab = $state('branches')
+	const session = getFlowTestSession()
+	let localTab = $state('branches')
+	// The tab is the one every step panel shares in the flow editor. A branch step has no tab
+	// for a step's inputs or result, which both show its first one, and "settings" counts only
+	// when it was opened on this step.
+	const selectedTab = $derived(
+		!session
+			? localTab
+			: session.tab === 'settings' && session.settingsFor === flowModule.id
+				? 'settings'
+				: 'branches'
+	)
+	function selectTab(tab: string) {
+		// A click on the tab already shown must not turn a shared "result" into "inputs".
+		if (tab === selectedTab) return
+		localTab = tab
+		if (!session) return
+		session.tab = tab === 'settings' ? 'settings' : 'inputs'
+		if (tab === 'settings') session.settingsFor = flowModule.id
+	}
 
 	useUiIntent(`branchall-${flowModule.id}`, {
 		openTab: async (tab) => {
 			// Every setting the intent can name lives in the other tab, which only mounts
 			// `runSettings` once selected.
-			selectedTab = 'settings'
+			selectTab('settings')
 			await tick()
 			runSettings?.openSetting(tab)
 		}
 	})
 </script>
+
+<BranchRemoval bind:this={branchRemoval} />
 
 {#snippet parallelismToggle()}
 	<Toggle
@@ -157,12 +172,17 @@
 <div class="h-full flex flex-col w-full" id="flow-editor-branch-all-wrapper">
 	<FlowCard
 		{noEditor}
-		title={value.type == 'branchall' ? 'Run all branches' : 'Run one branch'}
-		subtitle="Every branch runs. The result of this step is the list of each branch's result."
+		title="Run all branches"
+		flowModuleValue={flowModule.value}
+		bind:summary={flowModule.summary}
+		subtitle="Every branch runs. Their results are collected in a list."
 		subtitleDocLink="https://www.windmill.dev/docs/flows/flow_branches#branch-all"
 	>
+		{#snippet header()}
+			<StepTestButton mod={flowModule} kind="branch" />
+		{/snippet}
 		<div class="flex h-full min-h-0 flex-col">
-			<Tabs bind:selected={selectedTab} wrapperClass="shrink-0">
+			<Tabs bind:selected={() => selectedTab, selectTab} wrapperClass="shrink-0">
 				<Tab value="branches" label="Branches" />
 				<Tab value="settings" label="Run settings">
 					{#snippet extra()}
@@ -179,8 +199,15 @@
 					<section class="flex w-full flex-col gap-4">
 						<div>
 							<section
+								role="list"
+								aria-label="Branch order"
 								class="flex flex-col gap-3"
-								use:dragHandleZone={{ items, flipDurationMs: 150, dropTargetStyle: {} }}
+								use:dragHandleZone={{
+									items,
+									flipDurationMs: 150,
+									dropTargetStyle: {},
+									autoAriaDisabled: true
+								}}
 								onconsider={handleConsider}
 								onfinalize={handleFinalize}
 							>
@@ -188,13 +215,15 @@
 									<!-- The handle and the delete button each own a column, so the row below
 									     lines up with the summary instead of running under them. -->
 									<div
+										role="listitem"
 										class="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0 rounded-md bg-surface-tertiary p-3 shadow-sm"
 									>
 										<!-- svelte-ignore a11y_no_static_element_interactions -->
 										<div
-											class="cursor-move text-tertiary hover:text-primary"
+											class="-m-1 cursor-move p-1 text-tertiary hover:text-primary focus-visible:text-primary"
 											use:dragHandle
-											aria-label="Reorder branch"
+											aria-label="Reorder branch {i + 1}"
+											title="Drag to reorder, or press Space and use the arrow keys"
 										>
 											<GripVertical size={16} />
 										</div>
@@ -206,7 +235,10 @@
 												bind:value={
 													() => item.branch.summary ?? '', (v) => (item.branch.summary = String(v))
 												}
-												inputProps={{ placeholder: 'Summary' }}
+												inputProps={{
+													placeholder: 'Branch name',
+													'aria-label': `Branch ${i + 1} name`
+												}}
 											/>
 										</div>
 										<Button
@@ -215,14 +247,17 @@
 											destructive
 											iconOnly
 											startIcon={{ icon: Trash2 }}
-											title="Delete branch"
+											title="Delete branch {i + 1}"
 											on:click={() => removeBranch(i)}
 										/>
 										<div class="col-start-2 py-2">
 											<Toggle
 												size="xs"
 												textClass="text-xs font-normal text-primary"
-												bind:checked={item.branch.skip_failure}
+												bind:checked={
+													() => item.branch.skip_failure ?? false,
+													(checked) => (item.branch.skip_failure = checked)
+												}
 												options={{
 													right: 'Skip failure'
 												}}
@@ -232,6 +267,7 @@
 								{/each}
 							</section>
 							<Button
+								data-add-branch-for={flowModule.id}
 								unifiedSize="sm"
 								variant="default"
 								startIcon={{ icon: Plus }}
@@ -250,7 +286,7 @@
 							</label>
 							<Toggle
 								id="branchall-parallel-{flowModule.id}"
-								bind:checked={value.parallel}
+								bind:checked={() => value.parallel ?? true, (checked) => (value.parallel = checked)}
 								on:change={({ detail }) => {
 									// An absent `parallelism` means "no cap" to the worker.
 									if (!detail) value.parallelism = undefined
@@ -259,30 +295,27 @@
 									right: 'All branches run in parallel'
 								}}
 							/>
-							{#if value.parallel}
+							{#if value.parallel !== false}
 								<div class="mt-2 pl-9" transition:slideDynamic>
 									<PropPickerWrapper
-										sidePane
-										flow_input={stepPropPicker.pickableProperties.flow_input}
-										notSelectable
+										dropdown
+										noPadding
 										pickableProperties={stepPropPicker.pickableProperties}
-										on:select={({ detail }) => {
-											parallelismEditor?.insertAtCursor(detail)
-											parallelismEditor?.focus()
-										}}
 									>
 										<!-- Keyed on the toggle: the form seeds its static/expression mode once. -->
 										{#key parallelismCapped}
 											<InputTransformForm
-												bind:arg={() => value.parallelism, (v) => (value.parallelism = v)}
+												bind:arg={() => parallelismArg, (v) => (value.parallelism = v)}
 												argName="parallelism"
+												noNewFlowInput
 												collapsed={!parallelismCapped}
 												header={parallelismToggle}
 												schema={parallelismSchema}
 												argExtra={{ min: 1, step: 1 }}
 												animateAppear
+												extraLib={stepPropPicker.extraLib}
+												pickableProperties={stepPropPicker.pickableProperties}
 												previousModuleId={previousModule?.id}
-												bind:editor={parallelismEditor}
 											/>
 										{/key}
 									</PropPickerWrapper>

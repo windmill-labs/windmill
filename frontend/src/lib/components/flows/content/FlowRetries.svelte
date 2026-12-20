@@ -41,7 +41,6 @@
 	}
 
 	let delayType = $state() as 'disabled' | 'constant' | 'exponential' | undefined
-	let retryIfEditor: SimpleEditor | undefined = $state(undefined)
 
 	// `retry_if` is stored as a bare `{ expr }`, so the form is told its kind through
 	// `argType` rather than inferring one from the value.
@@ -265,15 +264,10 @@
 
 			{#if stepPropPicker}
 				<PropPickerWrapper
-					sidePane
-					flow_input={stepPropPicker.pickableProperties.flow_input}
-					notSelectable
-					{result}
+					dropdown
+					noPadding
 					pickableProperties={stepPropPicker.pickableProperties}
-					on:select={({ detail }) => {
-						retryIfEditor?.insertAtCursor(detail)
-						retryIfEditor?.focus()
-					}}
+					stepResult={{ group: 'This step', values: { result } }}
 				>
 					<InputTransformForm
 						bind:arg={
@@ -288,12 +282,12 @@
 						animateAppear
 						header={retryConditionToggle}
 						noDynamicToggle
+						noConnect
 						schema={predicateSchema}
 						previousModuleId={undefined}
 						pickableProperties={stepPropPicker.pickableProperties}
 						extraLib={`declare const result = ${JSON.stringify(result)};` +
 							`\ndeclare const flow_input = ${JSON.stringify(stepPropPicker.pickableProperties.flow_input || {})};`}
-						bind:editor={retryIfEditor}
 					/>
 				</PropPickerWrapper>
 			{:else}

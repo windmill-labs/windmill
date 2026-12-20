@@ -123,7 +123,12 @@
 	import CaptureTable from './triggers/CaptureTable.svelte'
 	import type { SavedAndModifiedValue } from './common/confirmationModal/unsavedTypes'
 	import DeployButton, { type DeployDropdownItem } from './DeployButton.svelte'
-	import { type Trigger, deployTriggers, handleSelectTriggerFromKind } from './triggers/utils'
+	import {
+		type Trigger,
+		deployTriggers,
+		handleSelectTriggerFromKind,
+		runnableTriggerDrafts
+	} from './triggers/utils'
 	import DraftChangesConfirmationModal from './common/confirmationModal/DraftChangesConfirmationModal.svelte'
 	import PerpetualRunsDeployModal from './scripts/PerpetualRunsDeployModal.svelte'
 	import {
@@ -146,6 +151,7 @@
 	import WacExportDrawer from './scripts/WacExportDrawer.svelte'
 	import { UserDraft } from '$lib/userDraft.svelte'
 	import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
+	import { keepFailedTriggerDraft } from '$lib/utils_draft_deploy'
 	import { useEditRights, useTriggerLock } from '$lib/operatorWriteRights'
 	import { previewOnBehalfOf } from '$lib/utils/previewOnBehalfOf'
 	const triggerLock = useTriggerLock()
@@ -298,7 +304,7 @@
 			...(compactTopbar ? getCompactMenuItems() : []),
 			...(offersMute
 				? [
-						// Before the first deploy the switch edits the script, and the deploy sends it.
+						// Before the first deploy the item edits the script, and the deploy sends it.
 						muteErrorHandlerMenuItem({
 							kind: 'script',
 							deployed: !!deployedRowPath,
@@ -448,7 +454,7 @@
 
 	export function setDraftTriggers(triggers: Trigger[] | undefined) {
 		triggersState.setTriggers([
-			...(triggers ?? []),
+			...runnableTriggerDrafts(triggers),
 			...triggersState.triggers.filter((t) => !t.draftConfig)
 		])
 		loadTriggers()
@@ -496,7 +502,7 @@
 		new Triggers([
 			{ type: 'webhook', path: '', isDraft: false },
 			{ type: 'default_email', path: '', isDraft: false },
-			...(script.draft_triggers ?? [])
+			...runnableTriggerDrafts(script.draft_triggers)
 		])
 	)
 
@@ -857,7 +863,7 @@
 	): Promise<void> {
 		if (!triggersToDeploy) {
 			// Check if there are draft triggers that need confirmation
-			const draftTriggers = triggersState.triggers.filter((trigger) => trigger.draftConfig)
+			const draftTriggers = triggersState.runnableDrafts
 			if (draftTriggers.length > 0) {
 				draftTriggersModalOpen = true
 				confirmDeploymentCallback = async (triggersToDeploy: Trigger[]) => {
@@ -930,10 +936,12 @@
 						.then((s) => !!s.ws_error_handler_muted)
 						.catch(() => undefined)
 				: undefined
+			const firstDeploy = neverDeployed
 			const newHash = await ScriptService.createScript({
 				workspace: opWorkspace!,
 				requestBody: {
 					path: script.path,
+					skip_draft_deletion: triggersToDeploy?.length ? true : undefined,
 					summary: script.summary,
 					description: script.description ?? '',
 					content: script.content,
@@ -1000,20 +1008,17 @@
 				})
 			}
 
-			if (triggersToDeploy) {
-				await deployTriggers(
-					triggersToDeploy,
-					opWorkspace,
-					!!actingUser?.is_admin || !!actingUser?.is_super_admin,
-					usedTriggerKinds,
-					script.path,
-					true
-				)
-			}
+			const failed = await deployTriggers(
+				triggersToDeploy ?? [],
+				opWorkspace,
+				!!actingUser?.is_admin || !!actingUser?.is_super_admin,
+				usedTriggerKinds,
+				script.path
+			)
 
 			const { draft_triggers: _, ...newScript } = structuredClone($state.snapshot(script))
 			savedScript = structuredClone($state.snapshot(newScript))
-			setDraftTriggers([])
+			setDraftTriggers(failed)
 			deployedPath = script.path
 			if (pendingFirstDeploy) {
 				const { members } = pendingFirstDeploy
@@ -1021,6 +1026,31 @@
 				await applyFirstDeployMembers(opWorkspace!, 'script', script.path, members)
 			}
 
+			if (failed.length) {
+				script.parent_hash = newHash
+				await tick()
+				const result = await keepFailedTriggerDraft({
+					workspace: opWorkspace!,
+					itemKind: 'script',
+					path: script.path,
+					storagePath: indicatorPath || script.path,
+					firstDeploy,
+					draft: { ...newScript, parent_hash: newHash },
+					failed: $state.snapshot(failed)
+				})
+				loadingSave = false
+				sendUserToast(result.error, true)
+				onDeployError?.({ path: script.path, error: new Error(result.error) })
+				if (result.saved && indicatorPath && indicatorPath !== script.path) {
+					onNavigate?.({
+						kind: 'script',
+						path: script.path,
+						summary: script.summary,
+						hasDraft: true
+					})
+				}
+				return
+			}
 			if (!disableHistoryChange) {
 				history.replaceState(history.state, '', `/scripts/edit/${script.path}`)
 			}
@@ -1035,6 +1065,18 @@
 				// Re-pin parent_hash so the next deploy's conflict check is against
 				// the version we just wrote.
 				script.parent_hash = newHash
+				// A stay keeps the live draft handle mounted. Clear only the server
+				// row after the parent_hash change has reached the autosave queue.
+				if (triggersToDeploy?.length && indicatorPath && !inSessionPane) {
+					await tick()
+					await UserDraftDbSyncer.save({
+						workspace: opWorkspace!,
+						itemKind: 'script',
+						path: indicatorPath,
+						value: null,
+						immediate: true
+					})
+				}
 			}
 			// Settings shows the deployed run-as user while the editor stays open, a session's
 			// included: read the version just written.
@@ -1593,7 +1635,7 @@
 
 <DraftChangesConfirmationModal
 	bind:open={draftTriggersModalOpen}
-	draftTriggers={triggersState.triggers.filter((t) => t.draftConfig)}
+	draftTriggers={triggersState.runnableDrafts}
 	on:canceled={() => {
 		draftTriggersModalOpen = false
 	}}
@@ -2308,7 +2350,8 @@
 				{/if}
 			{/snippet}
 			{#snippet moreMenu()}
-				<DropdownV2 items={getMoreMenuItems} placement="bottom-end">
+				<!-- Wide enough for "Unmute workspace error handler" next to its ⓘ. -->
+				<DropdownV2 items={getMoreMenuItems} placement="bottom-end" customWidth={280}>
 					{#snippet buttonReplacement()}
 						<Button
 							nonCaptureEvent

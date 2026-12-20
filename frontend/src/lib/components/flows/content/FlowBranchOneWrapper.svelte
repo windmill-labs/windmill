@@ -20,14 +20,15 @@
 </script>
 
 <div class="h-full flex flex-col">
-	<FlowCard {noEditor} title="Branch">
-		{#snippet header()}
-			<div class="grow">
-				<input bind:value={branch.summary} placeholder={'Summary'} />
-			</div>
-		{/snippet}
-		<div class="flex h-full min-h-0 flex-col overflow-auto p-4" style="scrollbar-gutter: stable">
+	<FlowCard {noEditor} editableTitle title="Branch name" bind:summary={branch.summary}>
+		<div
+			class="flex h-full min-h-0 flex-col gap-2 overflow-auto p-4"
+			style="scrollbar-gutter: stable"
+		>
 			<BranchPredicateEditor {branch} {parentModule} {previousModule} {enableAi} />
+			<p class="text-xs text-secondary"
+				>Only the first matching branch runs. If none match, the flow takes “Otherwise”.</p
+			>
 		</div>
 	</FlowCard>
 </div>

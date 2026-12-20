@@ -1,53 +1,40 @@
 <script lang="ts">
 	import HostWindow from '$lib/components/common/HostWindow.svelte'
-	import { Button } from '$lib/components/common'
-	import { refreshStateStore } from '$lib/svelte5Utils.svelte'
-	import { ButtonType } from '$lib/components/common/button/model'
-	import { getContext, tick, untrack } from 'svelte'
+	import { Button, Kbd } from '$lib/components/common'
+	import DropdownV2 from '$lib/components/DropdownV2.svelte'
+	import { getContext, untrack, onMount, tick } from 'svelte'
 	import FlowCard from '../common/FlowCard.svelte'
+	import FlowInputsRow from './FlowInputsRow.svelte'
 	import type { FlowEditorContext } from '../types'
-	import JsonInputs from '$lib/components/JsonInputs.svelte'
-	import { convert } from '@redocly/json-to-json-schema'
+	import FlowInputSource from './FlowInputSource.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import EditableSchemaForm from '$lib/components/EditableSchemaForm.svelte'
-	import AddPropertyV2 from '$lib/components/schema/AddPropertyV2.svelte'
+	import SchemaForm from '$lib/components/SchemaForm.svelte'
 	import FlowInputViewer from '$lib/components/FlowInputViewer.svelte'
-	import HistoricInputs from '$lib/components/HistoricInputs.svelte'
-	import SavedInputsPicker from '$lib/components/SavedInputsPicker.svelte'
-	import FirstStepInputs from '$lib/components/FirstStepInputs.svelte'
 	import {
 		CornerDownLeft,
-		Pen,
-		ChevronRight,
 		Plus,
-		History,
 		Braces,
-		Code,
-		Save,
-		X,
+		Import,
+		TextCursorInput,
 		Check,
+		X,
 		Settings2,
-		MessageSquare
+		MessageSquare,
+		EllipsisVertical
 	} from 'lucide-svelte'
-	import CaptureIcon from '$lib/components/triggers/CaptureIcon.svelte'
-	import FlowInputEditor from './FlowInputEditor.svelte'
-	import { twMerge } from 'tailwind-merge'
-	import CaptureButton from '$lib/components/triggers/CaptureButton.svelte'
 	import {
 		type SchemaDiff,
 		getFullPath,
-		setNestedProperty,
 		getNestedProperty,
 		schemaFromDiff,
-		computeDiff,
-		applyDiff
+		computeDiff
 	} from '$lib/components/schema/schemaUtils.svelte'
-	import SideBarTab from '$lib/components/meltComponents/SideBarTab.svelte'
-	import CaptureTable from '$lib/components/triggers/CaptureTable.svelte'
-	import { isObjectTooBig, readFieldsRecursively } from '$lib/utils'
+	import { DynamicInput, isMac } from '$lib/utils'
+	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import type { AiAgent, InputTransform, ScriptLang } from '$lib/gen'
-	import { deepEqual } from 'fast-equals'
 	import Toggle from '$lib/components/Toggle.svelte'
+	import Modal from '$lib/components/common/modal/Modal.svelte'
 	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
 	import { AI_AGENT_SCHEMA } from '../flowInfers'
@@ -57,25 +44,43 @@
 	import type { AIAgentConfig } from '../agentResourceUtils'
 	import FlowChat from '../conversations/FlowChat.svelte'
 	import { SPECIAL_MODULE_IDS } from '$lib/components/copilot/chat/shared'
+	import { useUiIntent } from '$lib/components/copilot/chat/flow/useUiIntent'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { getEditorStoragePath } from '$lib/components/editorStoragePathContext'
+	import { getFlowTestSession } from '../testing/flowTestSession.svelte'
+	import { FLOW_INPUT_PANEL_INTENT } from '../testing/TestFlowButton.svelte'
+	import { runLabel } from '../testing/runLabel'
+	import { savedInputItems } from '../testing/savedInputs.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
+	const roleCaps = useRoleCapabilities()
 
 	interface Props {
 		noEditor: boolean
 		disabled: boolean
 		onTestFlow?: (conversationId?: string) => Promise<string | undefined>
-		previewOpen: boolean
+		/** Read only where the flow is tested from a drawer, which takes the run key while open. */
+		previewOpen?: boolean
 		flowModuleSchemaMap?: import('../map/FlowModuleSchemaMap.svelte').default
+		/** A row of Flow details instead of a card: the options beside the label, Add field under
+		 * the fields. */
+		inline?: boolean
 	}
 
 	let {
 		noEditor,
 		disabled,
 		onTestFlow,
-		previewOpen,
-		flowModuleSchemaMap = undefined
+		previewOpen = false,
+		flowModuleSchemaMap = undefined,
+		inline = false
 	}: Props = $props()
+	const Card = $derived(inline ? FlowInputsRow : FlowCard)
+
+	// With a test session, the editor's Test flow is what runs the flow, by click and by key:
+	// this form then starts no run of its own.
+	const testSession = getFlowTestSession()
+	const storagePath = getEditorStoragePath()
 	const {
 		flowStore,
 		flowStateStore,
@@ -84,6 +89,7 @@
 		initialPathStore,
 		fakeInitialPath,
 		flowInputEditorState,
+		start,
 		opWorkspace
 	} = getContext<FlowEditorContext>('FlowEditorContext')
 	// Acting workspace when the flow editor runs in an AI session; else the nav workspace.
@@ -94,6 +100,8 @@
 
 	// Use pending schema from diffManager when in diff mode, otherwise use flowStore
 	const effectiveSchema = $derived(diffManager?.currentInputSchema ?? flowStore.val.schema)
+	// SchemaForm can reorder its properties, even where an embed owns the schema.
+	const testSchema = $derived(disabled ? $state.snapshot(effectiveSchema) : undefined)
 
 	// Detect if we're in "review mode" (AI has made schema changes that are pending)
 	const hasAiSchemaChanges = $derived(
@@ -103,53 +111,57 @@
 		)
 	)
 
-	let chatInputEnabled = $state(Boolean(flowStore.val.value?.chat_input_enabled))
-	// Chat mode shows one of the two at a time: the conversation, or the inputs it sends.
-	let chatPanelTab = $state<'chat' | 'inputs'>('chat')
-	let chatInputsEditTab = $state(false)
-	let chatEditableSchemaForm: EditableSchemaForm | undefined = $state(undefined)
-	let chatInputsAddPropertyV2: AddPropertyV2 | undefined = $state(undefined)
-
-	let addPropertyV2: AddPropertyV2 | undefined = $state(undefined)
+	let showChatSetup = $state(false)
+	const agents = $derived(flowStore.val.value.modules.filter((m) => m.value.type === 'aiagent'))
+	let chatPanelTab = $state<'chat' | 'fields'>('chat')
+	let flowChat = $state<FlowChat>()
+	useUiIntent(FLOW_INPUT_PANEL_INTENT, {
+		openTab: async (tab) => {
+			if (tab !== 'chat') return
+			chatPanelTab = 'chat'
+			await tick()
+			flowChat?.focusInput()
+		}
+	})
+	let editingField = $state<{ name?: string }>()
+	let fieldToDelete = $state<string>()
+	const pendingFieldChange = $derived(!!editingField || fieldToDelete !== undefined)
+	const emptyForm = $derived(!Object.keys(flowStore.val.schema?.properties ?? {}).length)
 	let previewSchema: Record<string, any> | undefined = $state(undefined)
-	let payloadData: Record<string, any> | undefined = undefined
-	let dropdownItems: Array<{
-		label: string
-		onClick: () => void
-		disabled?: boolean
-	}> = $state([])
+	let inputForm = $state<HTMLDivElement>()
+	let exampleHint = $state<string>()
+	onMount(() => {
+		if ($flowInputEditorState?.action === 'add') {
+			$flowInputEditorState = undefined
+			if (!disabled && !flowStore.val.value.chat_input_enabled) editingField = {}
+		}
+		if (start?.exampleHint) {
+			exampleHint = start.exampleHint
+			start.exampleHint = undefined
+		}
+		const registration = () => ({ element: inputForm, valid: isValid })
+		if (testSession) {
+			testSession.inputForm = registration
+			testSession.pendingInputEdit = () =>
+				pendingFieldChange
+					? 'field'
+					: previewSchema || $flowInputEditorState || showChatSetup
+						? 'preview'
+						: undefined
+		}
+		return () => {
+			if (testSession) {
+				testSession.pendingInputEdit = undefined
+				// Flow details registers its own form and may mount first.
+				if (testSession.inputForm === registration) testSession.inputForm = undefined
+			}
+			$flowInputEditorState = undefined
+		}
+	})
 	let diff: Record<string, SchemaDiff> = $state({})
-	let editPanelSize = $state($flowInputEditorState?.editPanelSize ?? 0)
-	let selectedSchema: Record<string, any> | undefined = $state(undefined)
-	let runDisabled: boolean = $state(false)
-	let editableSchemaForm: EditableSchemaForm | undefined = $state(undefined)
-	let savedPreviewArgs: Record<string, any> | undefined = $state(undefined)
 	let isValid = $state(true)
 	let dynCode: string | undefined = $state(undefined)
 	let dynLang: ScriptLang | undefined = $state(undefined)
-
-	function updateEditPanelSize(size: number | undefined) {
-		if (!$flowInputEditorState) return
-		if (!size || size === 0) {
-			$flowInputEditorState.editPanelSize = undefined
-		} else {
-			$flowInputEditorState.editPanelSize = size
-		}
-	}
-
-	let timeout: number | undefined = undefined
-	$effect(() => {
-		if (timeout) {
-			clearTimeout(timeout)
-		}
-		timeout = setTimeout(() => {
-			updateEditPanelSize(editPanelSize)
-		}, 100)
-	})
-
-	$effect(() => {
-		chatInputEnabled = Boolean(flowStore.val.value?.chat_input_enabled)
-	})
 
 	// Set up review mode when AI has made schema changes that are pending
 	$effect(() => {
@@ -158,11 +170,9 @@
 		flowStore.val.schema
 		untrack(() => {
 			if (hasAiSchemaChanges) {
-				// In review mode, selectedSchema = beforeSchema (what we might revert to)
-				selectedSchema = structuredClone($state.snapshot(diffManager!.beforeFlow!.schema))
+				const selectedSchema = structuredClone($state.snapshot(diffManager!.beforeFlow!.schema))
 				diff = computeDiff(flowStore.val.schema, selectedSchema)
 				previewSchema = schemaFromDiff(diff, selectedSchema)
-				runDisabled = true
 				if (Object.values(diff).every((d) => d.diff === 'same')) {
 					diffManager?.acceptModule(SPECIAL_MODULE_IDS.INPUT, flowStore)
 				}
@@ -172,262 +182,20 @@
 
 	$effect(() => {
 		if (!hasAiSchemaChanges) {
-			selectedSchema = undefined
 			previewSchema = undefined
 			diff = {}
-			runDisabled = false
 		}
 	})
 
-	const getDropdownItems = () => {
-		return [
-			{
-				label: 'Input editor',
-				onClick: () => {
-					handleEditSchema('inputEditor')
-				},
-				disabled:
-					!$flowInputEditorState?.selectedTab ||
-					$flowInputEditorState?.selectedTab === 'inputEditor',
-				icon: Pen,
-				selected: $flowInputEditorState?.selectedTab === 'inputEditor'
-			},
-			{
-				label: 'Trigger captures',
-				onClick: () => {
-					handleEditSchema('captures')
-				},
-				disabled: $flowInputEditorState?.selectedTab === 'captures',
-				icon: CaptureIcon,
-				selected: $flowInputEditorState?.selectedTab === 'captures'
-			},
-			{
-				label: 'History',
-				onClick: () => {
-					handleEditSchema('history')
-				},
-				disabled: $flowInputEditorState?.selectedTab === 'history',
-				icon: History,
-				selected: $flowInputEditorState?.selectedTab === 'history'
-			},
-			{
-				label: 'Json payload',
-				onClick: () => {
-					handleEditSchema('json')
-				},
-				disabled: $flowInputEditorState?.selectedTab === 'json',
-				icon: Braces,
-				selected: $flowInputEditorState?.selectedTab === 'json'
-			},
-			{
-				label: "First step's inputs",
-				onClick: () => {
-					handleEditSchema('firstStepInputs')
-				},
-				icon: Code,
-				selected: $flowInputEditorState?.selectedTab === 'firstStepInputs'
-			},
-			{
-				label: 'Saved inputs',
-				onClick: () => {
-					handleEditSchema('savedInputs')
-				},
-				disabled: $flowInputEditorState?.selectedTab === 'savedInputs',
-				icon: Save,
-				selected: $flowInputEditorState?.selectedTab === 'savedInputs'
-			}
-		]
-	}
-
-	function handleEditSchema(editTab?: any) {
-		if (!$flowInputEditorState) {
-			return
-		}
-		if (editTab !== undefined) {
-			$flowInputEditorState.selectedTab = editTab
-		} else if ($flowInputEditorState.selectedTab === undefined) {
-			$flowInputEditorState.selectedTab = 'inputEditor'
-		} else {
-			$flowInputEditorState.selectedTab = undefined
-		}
-	}
-
-	function schemaFromPayload(payloadData: any) {
-		const payload = structuredClone($state.snapshot(payloadData))
-		const parsed = JSON.parse(JSON.stringify(payload))
-
-		if (!parsed) {
-			sendUserToast('Invalid Schema', true)
-			return
-		}
-
-		if (Object.keys(parsed).length === 0) {
-			return {
-				required: [],
-				properties: {},
-				type: 'object',
-				additionalProperties: false,
-				order: []
-			}
-		}
-
-		return { required: [], properties: {}, ...convert(parsed) }
-	}
-
 	function handleKeydown(event: KeyboardEvent) {
-		if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-			if (!previewOpen) {
-				runPreview()
-			}
-		} else if (event.key === 'Enter' && previewSchema && !preventEnter) {
-			applySchemaAndArgs()
-			connectFirstNode()
+		if ($flowInputEditorState || pendingFieldChange || event.key !== 'Enter') return
+		if (event.metaKey || event.ctrlKey) {
+			if ($roleCaps.run && !testSession && !previewOpen) onTestFlow?.(undefined)
+		} else if (hasAiSchemaChanges) {
+			diffManager?.acceptModule(SPECIAL_MODULE_IDS.INPUT, flowStore)
 			event.stopPropagation()
 			event.preventDefault()
 		}
-	}
-
-	async function runPreview() {
-		await onTestFlow?.(undefined)
-	}
-
-	function updatePreviewSchemaAndArgs(payload: any) {
-		if (isObjectTooBig(payload)) {
-			sendUserToast('Payload too big to be used as input', true)
-			return
-		}
-		if (!payload) {
-			payloadData = undefined
-			selectedSchema = undefined
-			updatePreviewArguments(undefined)
-			updatePreviewSchema(undefined)
-			return
-		}
-		payloadData = structuredClone($state.snapshot(payload))
-		selectedSchema = schemaFromPayload(payloadData)
-		updatePreviewSchema(selectedSchema)
-		updatePreviewArguments(payloadData)
-	}
-
-	async function updatePreviewSchema(newSchema: Record<string, any> | undefined) {
-		if (!newSchema) {
-			previewSchema = undefined
-			if (runDisabled) {
-				await tick()
-				runDisabled = false
-			}
-			diff = {}
-			return
-		}
-		diff = {}
-		const diffSchema = computeDiff(newSchema, flowStore.val.schema)
-		diff = diffSchema
-		previewSchema = schemaFromDiff(diffSchema, flowStore.val.schema)
-		runDisabled = true
-	}
-
-	async function applySchemaAndArgs() {
-		if (hasAiSchemaChanges) {
-			// Review mode: Accept all AI changes
-			diffManager?.acceptModule(SPECIAL_MODULE_IDS.INPUT, flowStore)
-		} else {
-			// Preview mode: Apply the diff to flowStore
-			flowStore.val.schema = applyDiff(flowStore.val.schema, diff)
-			if (previewArgs.val) {
-				savedPreviewArgs = structuredClone($state.snapshot(previewArgs.val))
-			}
-			updatePreviewSchemaAndArgs(undefined)
-			if ($flowInputEditorState) {
-				$flowInputEditorState.selectedTab = undefined
-			}
-		}
-	}
-
-	function updatePreviewArguments(payloadData: Record<string, any> | undefined) {
-		if (!payloadData) {
-			if (savedPreviewArgs) {
-				previewArgs.val = savedPreviewArgs
-			}
-			return
-		}
-		savedPreviewArgs = structuredClone($state.snapshot(previewArgs.val))
-		previewArgs.val = structuredClone($state.snapshot(payloadData))
-	}
-
-	let tabButtonWidth = 0
-
-	let connectFirstNode: () => void = $state(() => {})
-
-	let init = false
-	function initPayloadData() {
-		if ($flowInputEditorState.payloadData && !init) {
-			init = true
-			updatePreviewSchemaAndArgs($flowInputEditorState.payloadData)
-			$flowInputEditorState.payloadData = undefined
-		}
-	}
-	$effect(() => {
-		if ($flowInputEditorState) {
-			untrack(() => {
-				dropdownItems = getDropdownItems()
-				initPayloadData()
-			})
-		}
-	})
-
-	let preventEnter = $state(false)
-
-	async function acceptChange(arg: { label: string; nestedParent: any | undefined }) {
-		if (hasAiSchemaChanges) {
-			// Review mode: Accept = finalize the AI change (keep current value)
-			handleChangeInReviewMode(arg, 'accept')
-		} else {
-			// Preview mode: Accept = apply the change to flowStore
-			handleChange(arg, flowStore.val.schema, diff, (newSchema) => {
-				flowStore.val.schema = newSchema
-			})
-		}
-	}
-
-	async function rejectChange(arg: { label: string; nestedParent: any | undefined }) {
-		if (hasAiSchemaChanges) {
-			// Review mode: Reject = revert flowStore field to beforeSchema value
-			handleChangeInReviewMode(arg, 'reject')
-		} else {
-			// Preview mode: Reject = remove proposal from selectedSchema
-			const revertDiff = computeDiff(flowStore.val.schema, selectedSchema)
-			handleChange(arg, selectedSchema, revertDiff, (newSchema) => {
-				selectedSchema = newSchema
-			})
-		}
-	}
-
-	function handleChange(
-		arg: { label: string; nestedParent: any | undefined },
-		currentSchema: Record<string, any> | undefined,
-		diffSchema: Record<string, SchemaDiff> | undefined,
-		updateCurrentSchema: (newSchema: Record<string, any> | undefined) => void
-	) {
-		if (!diff || !currentSchema) {
-			return
-		}
-
-		const path = getFullPath(arg)
-		const parentPath = path.slice(0, -1)
-		const diffStatus = getNestedProperty({ diff: diffSchema }, path, 'diff')
-		const schema = getNestedProperty(currentSchema, parentPath, 'properties')
-		const localDiff = {
-			[arg.label]: diffStatus
-		}
-		const schemaUpdated = applyDiff(schema, localDiff)
-		if (parentPath.length > 0) {
-			setNestedProperty(currentSchema, parentPath, schemaUpdated)
-		} else {
-			updateCurrentSchema(schemaUpdated)
-		}
-
-		diff = computeDiff(selectedSchema, flowStore.val.schema)
-		previewSchema = schemaFromDiff(diff, flowStore.val.schema)
 	}
 
 	function handleChangeInReviewMode(
@@ -478,35 +246,6 @@
 		}
 	}
 
-	function resetArgs() {
-		if (!previewSchema) {
-			savedPreviewArgs = undefined
-		}
-	}
-
-	$effect(() => {
-		if (!previewArgs && savedPreviewArgs != undefined) {
-			readFieldsRecursively(flowStore.val.schema)
-			untrack(() => {
-				resetArgs()
-			})
-		}
-	})
-
-	let historicInputs: HistoricInputs | undefined = $state(undefined)
-	let captureTable: CaptureTable | undefined = $state(undefined)
-	let savedInputsPicker: SavedInputsPicker | undefined = $state(undefined)
-	let jsonInputs: JsonInputs | undefined = $state(undefined)
-	let firstStepInputs: FirstStepInputs | undefined = $state(undefined)
-
-	function resetSelected() {
-		historicInputs?.resetSelected(true)
-		captureTable?.resetSelected(true)
-		savedInputsPicker?.resetSelected(true)
-		jsonInputs?.resetSelected(true)
-		firstStepInputs?.resetSelected(true)
-	}
-
 	async function runFlowWithMessage(
 		message: string,
 		conversationId: string,
@@ -518,17 +257,6 @@
 		}
 		const jobId = await onTestFlow?.(conversationId)
 		return jobId
-	}
-
-	function handleToggleChatMode() {
-		if (!flowStore.val.value?.chat_input_enabled) {
-			enableChatMode()
-		} else {
-			// Disable chat input - remove from flow.value
-			if (flowStore.val.value) {
-				flowStore.val.value.chat_input_enabled = false
-			}
-		}
 	}
 
 	/**
@@ -582,7 +310,9 @@
 	}
 
 	function enableChatMode() {
-		// Enable chat input - set in flow.value
+		showChatSetup = false
+		if (disabled || flowStore.val.value.chat_input_enabled) return
+		chatPanelTab = 'chat'
 		flowStore.val.value.chat_input_enabled = true
 
 		// The chat fills the flow's form rather than standing in for it: all it needs is a
@@ -604,10 +334,7 @@
 			required: required.includes('user_message') ? required : [...required, 'user_message']
 		}
 
-		// Find all AI agent modules
-		const aiAgentModules = flowStore.val.value.modules.filter((m) => m.value.type === 'aiagent')
-
-		if (aiAgentModules.length === 0) {
+		if (agents.length === 0) {
 			// No AI agent exists, so create one reading the chat's user message
 			const aiAgentId = nextId(flowStateStore.val, flowStore.val)
 			flowStore.val.value.modules = [
@@ -644,11 +371,11 @@
 				'Chat mode enabled. AI agent created with user message and attachments inputs, managed memory on and streaming turned on.',
 				false
 			)
-		} else if (aiAgentModules.length === 1) {
+		} else if (agents.length === 1) {
 			// Exactly one AI agent exists: fill in defaults only for inputs the
 			// user hasn't configured, so re-enabling chat mode on an already
 			// configured agent doesn't clobber a custom user_message expression.
-			const aiAgent = aiAgentModules[0]
+			const aiAgent = agents[0]
 			const value = aiAgent.value as AiAgent
 
 			// Degenerate shapes the input form can produce without deliberate
@@ -737,69 +464,175 @@
 <!-- Add svelte:window to listen for keyboard events -->
 <HostWindow onkeydown={handleKeydown} />
 
-<!-- The edit toggle and the add-input target, shared by both panels below: chat mode
-     carries a smaller set of side tabs, but the controls themselves must not differ. -->
-{#snippet inputsEditButton(open: boolean, toggle: () => void)}
-	<Button
-		onClick={toggle}
-		{...open
-			? {
-					title: 'Close input editor',
-					startIcon: { icon: ChevronRight },
-					btnClasses: 'rounded-none rounded-tl-md'
-				}
-			: {
-					title: 'Open input editor',
-					startIcon: { icon: Pen }
-				}}
-		variant="accent"
-		iconOnly
-		wrapperClasses="h-full"
+{#snippet fieldActions(part: 'all' | 'add' | 'menu' = 'all')}
+	{@const chat = !!flowStore.val.value?.chat_input_enabled}
+	{#if (!chat || chatPanelTab === 'fields') && !previewSchema && !editingField}
+		{#if !disabled && part !== 'menu'}
+			<Button
+				variant={inline ? 'subtle' : 'default'}
+				unifiedSize="sm"
+				id="add-flow-input-btn"
+				startIcon={{ icon: Plus }}
+				onClick={() => (editingField = {})}>Add field</Button
+			>
+		{/if}
+		{#if !chat && part !== 'add'}
+			{@const conditional = Object.keys(flowStore.val.schema?.properties ?? {}).filter(
+				(name) => flowStore.val.schema?.properties?.[name]?.showExpr
+			)}
+			<DropdownV2
+				fixedHeight={false}
+				class="{inline
+					? 'size-6'
+					: 'size-7'} justify-center rounded-md text-primary hover:bg-surface-hover focus-visible:ring-2"
+				placement={inline ? 'bottom-start' : 'bottom-end'}
+				triggerLabel="Input options"
+				items={async () => [
+					{
+						displayName: 'Fill test inputs…',
+						description: 'Use example values for this test',
+						icon: TextCursorInput,
+						action: () => ($flowInputEditorState = { action: 'fill' })
+					},
+					{
+						displayName: 'Edit test values as JSON…',
+						icon: Braces,
+						action: () => ($flowInputEditorState = { action: 'values' })
+					},
+					...(await savedInputItems({
+						flowStore,
+						previewArgs,
+						session: testSession,
+						workspace: opWs,
+						path: $initialPathStore
+					})),
+					{
+						displayName: 'Import fields…',
+						description: 'Review fields from an example',
+						icon: Import,
+						hide: disabled,
+						separatorTop: true,
+						action: () => ($flowInputEditorState = { action: 'import' })
+					},
+					{
+						displayName: 'Edit conditional field',
+						hide: disabled || !conditional.length,
+						submenuItems: conditional.map((name) => ({
+							displayName: name,
+							action: () => (editingField = { name })
+						}))
+					},
+					{
+						displayName: 'Edit schema JSON…',
+						icon: Braces,
+						hide: disabled,
+						action: () => ($flowInputEditorState = { action: 'schema' })
+					},
+					{
+						displayName: 'Enable chat mode…',
+						description: 'Run this flow for each message',
+						separatorTop: true,
+						icon: MessageSquare,
+						hide: disabled,
+						action: () => (showChatSetup = true)
+					}
+				]}
+			>
+				{#snippet buttonReplacement()}
+					<EllipsisVertical size={14} />
+				{/snippet}
+			</DropdownV2>
+		{/if}
+	{/if}
+{/snippet}
+
+{#if $flowInputEditorState && $flowInputEditorState.action !== 'add'}
+	<FlowInputSource
+		request={$flowInputEditorState}
+		{disabled}
+		workspace={opWs}
+		{isValid}
+		onClose={() => ($flowInputEditorState = undefined)}
 	/>
-{/snippet}
+{/if}
 
-{#snippet inputsAddTrigger()}
-	<div
-		class="w-full py-2 flex justify-center items-center border border-dashed rounded-md hover:bg-surface-hover"
-		id="add-flow-input-btn"
+{#if showChatSetup}
+	<Modal
+		title="Enable chat mode?"
+		bind:open={showChatSetup}
+		class="w-full sm:max-w-md"
+		manageFocus
+		enterConfirms={false}
 	>
-		<Plus size={14} />
-	</div>
-{/snippet}
-
-<FlowCard {noEditor} title="Flow Input">
-	{#snippet action()}
-		{#if !disabled}
-			<div class="flex items-center gap-2">
-				<Toggle
-					size="xs"
-					bind:checked={chatInputEnabled}
-					on:change={() => {
-						handleToggleChatMode()
-					}}
-					options={{
-						right: 'Chat Mode',
-						rightTooltip:
-							'Turns this flow\'s page into a chat. Each message runs the flow with the message as its "user_message" input, and is kept as a chat — one conversation per chat, each with its own AI agent memory.',
-						rightDocumentationLink:
-							'https://www.windmill.dev/docs/core_concepts/ai_agents#chat-mode'
-					}}
-				/>
-				{#if flowStore.val.value?.chat_input_enabled}
-					<ToggleButtonGroup bind:selected={chatPanelTab} noWFull>
-						{#snippet children({ item })}
-							<ToggleButton size="sm" value="chat" label="Chat" icon={MessageSquare} {item} />
-							<ToggleButton
-								size="sm"
-								value="inputs"
-								label="Inputs"
-								icon={Settings2}
-								tooltip="Edit the flow inputs the chat sends alongside each message"
-								{item}
-							/>
-						{/snippet}
-					</ToggleButtonGroup>
+		{@const message = flowStore.val.schema?.properties?.['user_message']}
+		<div class="flex flex-col gap-3 text-xs leading-relaxed">
+			<p>
+				Each message starts a run. Other inputs stay available in the chat.
+				<a
+					href="https://www.windmill.dev/docs/core_concepts/ai_agents#chat-mode"
+					target="_blank"
+					rel="noreferrer"
+					class="text-accent hover:underline">Learn more</a
+				>
+			</p>
+			<p>
+				{#if agents.length === 0}
+					Windmill will add an AI agent step with memory, streaming and file attachments.
+				{:else if agents.length === 1}
+					Windmill will fill in missing chat inputs for the AI agent and set up memory and streaming
+					where available.
+				{:else}
+					Choose which agent should receive the message by connecting its input to <code
+						>user_message</code
+					>.
 				{/if}
+				The <code>user_message</code> text input will be required.
+			</p>
+			{#if message && message.type !== 'string'}
+				<p class="text-amber-700 dark:text-amber-400">
+					This replaces your existing <code>user_message</code> field with a text field.
+				</p>
+			{/if}
+			<p class="text-secondary">Turning chat off later keeps the steps and inputs.</p>
+		</div>
+		{#snippet actions()}
+			<Button variant="accent" unifiedSize="sm" onClick={enableChatMode}>Enable chat</Button>
+		{/snippet}
+	</Modal>
+{/if}
+
+<Card
+	{noEditor}
+	title="Flow inputs"
+	subtitle={testSession?.inputSource
+		? `From run ${runLabel(testSession.inputSource)}`
+		: testSession &&
+			  $roleCaps.run &&
+			  !flowStore.val.value.chat_input_enabled &&
+			  !emptyForm &&
+			  !editingField &&
+			  !previewSchema
+			? exampleHint
+			: undefined}
+>
+	{#snippet action()}
+		{#if !disabled && flowStore.val.value?.chat_input_enabled}
+			<Toggle
+				size="xs"
+				disabled={!!editingField}
+				checked={true}
+				on:change={() => {
+					flowStore.val.value.chat_input_enabled = false
+				}}
+				options={{
+					right: 'Chat mode',
+					rightTooltip: 'Each message runs this flow. Turning chat off keeps its steps and inputs.',
+					rightDocumentationLink: 'https://www.windmill.dev/docs/core_concepts/ai_agents#chat-mode'
+				}}
+			/>
+		{:else if !disabled || testSession || onTestFlow}
+			<div class="flex items-center gap-2">
+				{@render fieldActions(inline ? 'menu' : 'all')}
 			</div>
 		{/if}
 	{/snippet}
@@ -807,49 +640,47 @@
 		<div class="flex flex-col h-full">
 			{#if flowStore.val.value?.chat_input_enabled}
 				<div class="flex flex-col h-full">
-					{#if chatPanelTab === 'inputs'}
+					<div class="flex items-center justify-between flex-wrap gap-2 px-4 pb-2">
+						<ToggleButtonGroup disabled={!!editingField} bind:selected={chatPanelTab} noWFull>
+							{#snippet children({ item })}
+								<ToggleButton size="sm" value="chat" label="Chat" icon={MessageSquare} {item} />
+								<ToggleButton
+									size="sm"
+									value="fields"
+									label="Edit fields"
+									icon={Settings2}
+									tooltip="Change field names, types and defaults"
+									{item}
+								/>
+							{/snippet}
+						</ToggleButtonGroup>
+
+						<div class="flex items-center gap-1">{@render fieldActions()}</div>
+					</div>
+					{#if chatPanelTab === 'fields'}
+						<p class="px-4 text-xs text-secondary">
+							Set values in Chat. Each message sets <code>user_message</code>.
+						</p>
 						<!-- EditableSchemaForm scrolls internally against `h-full`, so the wrapper has
 						     to be bounded (flex-1 min-h-0) or the form grows to content height and
 						     spills out of the panel. -->
 						<div class="py-2 px-4 flex-1 min-h-0">
 							<EditableSchemaForm
-								bind:this={chatEditableSchemaForm}
 								bind:schema={flowStore.val.schema}
 								lockedArgs={['user_message']}
 								isFlowInput
 								showSensitiveToggle
 								workspace={opWs}
-								editTab={chatInputsEditTab ? 'inputEditor' : undefined}
+								editTab={undefined}
 								showDynOpt
 								deployedFlowPath={$initialPathStore}
 								bind:dynCode
 								bind:dynLang
-								on:delete={(e) => {
-									chatInputsAddPropertyV2?.handleDeleteArgument([e.detail])
-								}}
-							>
-								{#snippet openEditTab()}
-									{@render inputsEditButton(
-										chatInputsEditTab,
-										() => (chatInputsEditTab = !chatInputsEditTab)
-									)}
-								{/snippet}
-								{#snippet addProperty()}
-									<AddPropertyV2
-										bind:this={chatInputsAddPropertyV2}
-										bind:schema={flowStore.val.schema}
-										onAddNew={(argName) => {
-											chatInputsEditTab = true
-											chatEditableSchemaForm?.openField(argName)
-											refreshStateStore(flowStore)
-										}}
-									>
-										{#snippet trigger()}
-											{@render inputsAddTrigger()}
-										{/snippet}
-									</AddPropertyV2>
-								{/snippet}
-							</EditableSchemaForm>
+								inlineFields
+								fieldsOnly
+								bind:editingField
+								bind:fieldToDelete
+							/>
 						</div>
 					{/if}
 					<!-- Hidden rather than unmounted: tearing the chat down destroys its SDK chat,
@@ -857,10 +688,11 @@
 					     here would finish server-side with nothing following it and the reader would
 					     come back to their own message and no answer. One display class at a time,
 					     so the two cannot race in the cascade. -->
-					<div class={chatPanelTab === 'inputs' ? 'hidden' : 'flex flex-col flex-1 min-h-0'}>
+					<div class={chatPanelTab === 'fields' ? 'hidden' : 'flex flex-col flex-1 min-h-0'}>
 						<FlowChat
+							bind:this={flowChat}
 							onRunFlow={runFlowWithMessage}
-							path={$pathStore}
+							path={$pathStore || storagePath?.() || ''}
 							identity={$initialPathStore || fakeInitialPath}
 							conversationKind="test"
 							inputSchema={flowStore.val.schema}
@@ -869,270 +701,158 @@
 					</div>
 				</div>
 			{:else}
-				<div class="py-2 px-4 flex-1 min-h-0">
+				{#if noEditor && !inline}
+					<div class="flex justify-end items-center gap-1 px-4">{@render fieldActions()}</div>
+				{/if}
+				<div class={inline ? 'min-w-0' : 'py-2 px-4 flex-1 min-h-0'} bind:this={inputForm}>
 					<EditableSchemaForm
-						bind:this={editableSchemaForm}
 						bind:schema={flowStore.val.schema}
 						isFlowInput
+						shouldHideNoInputs={emptyForm && !previewSchema}
+						deferRequired={!!testSession && !testSession.showInputErrors && !previewSchema}
 						showSensitiveToggle
 						workspace={opWs}
-						on:delete={(e) => {
-							addPropertyV2?.handleDeleteArgument([e.detail])
-						}}
+						inlineFields
+						bind:editingField
+						bind:fieldToDelete
 						showDynOpt
 						deployedFlowPath={$initialPathStore}
 						displayWebhookWarning
-						editTab={$flowInputEditorState?.selectedTab}
+						editTab={undefined}
 						{previewSchema}
 						bind:args={previewArgs.val}
-						bind:editPanelSize={
-							() => {
-								return editPanelSize
-							},
-							(v) => {
-								if (editPanelSize != v) {
-									editPanelSize = v
-								}
-							}
-						}
-						editPanelInitialSize={$flowInputEditorState?.editPanelSize}
-						pannelExtraButtonWidth={$flowInputEditorState?.editPanelSize ? tabButtonWidth : 0}
 						{diff}
 						disableDnd={!!previewSchema}
-						on:rejectChange={(e) => {
-							const isAiChange = hasAiSchemaChanges
-							rejectChange(e.detail).then(() => {
-								if (!isAiChange) {
-									updatePreviewSchema(selectedSchema)
-								}
-							})
-						}}
-						on:acceptChange={(e) => {
-							acceptChange(e.detail).then(() => {
-								const isAiChange = hasAiSchemaChanges
-								if (!isAiChange) {
-									updatePreviewSchema(selectedSchema)
-								}
-							})
-						}}
+						on:rejectChange={(e) => handleChangeInReviewMode(e.detail, 'reject')}
+						on:acceptChange={(e) => handleChangeInReviewMode(e.detail, 'accept')}
 						shouldDispatchChanges={true}
-						onChange={() => {
-							if (!previewSchema) {
-								let args = $state.snapshot(previewArgs.val)
-								if (!deepEqual(args, savedPreviewArgs)) {
-									savedPreviewArgs = args
-								}
-							}
-						}}
 						bind:isValid
 						bind:dynCode
 						bind:dynLang
 					>
-						{#snippet openEditTab()}
-							<div class={twMerge('flex flex-row divide-x', ButtonType.ColorVariants.blue.divider)}>
-								<SideBarTab {dropdownItems} fullMenu={!!$flowInputEditorState?.selectedTab}>
-									{#snippet close_button()}
-										{@render inputsEditButton(!!$flowInputEditorState?.selectedTab, () =>
-											handleEditSchema()
-										)}
-									{/snippet}
-								</SideBarTab>
-							</div>
-						{/snippet}
 						{#snippet addProperty()}
 							{#if !!previewSchema}
 								<div class="flex flex-row items-center gap-2 right-2 justify-end">
 									<Button
-										size="xs"
-										color="green"
+										unifiedSize="sm"
+										variant="accent"
 										disabled={!previewSchema}
 										shortCut={{ Icon: CornerDownLeft, hide: false, withoutModifier: true }}
 										startIcon={{ icon: Check }}
-										onClick={() => {
-											applySchemaAndArgs()
-											connectFirstNode()
-										}}
+										onClick={() => diffManager?.acceptModule(SPECIAL_MODULE_IDS.INPUT, flowStore)}
 									>
-										{#if hasAiSchemaChanges}
-											Accept all changes
-										{:else if Object.values(diff).every((el) => el.diff === 'same')}
-											Apply args
-										{:else}
-											Update schema
-										{/if}
+										Accept all changes
 									</Button>
 									<Button
 										variant="default"
-										size="xs"
+										unifiedSize="sm"
+										title="Discard preview"
 										startIcon={{ icon: X }}
 										shortCut={{ key: 'esc', withoutModifier: true }}
-										onClick={() => {
-											if (hasAiSchemaChanges) {
-												if (diffManager?.beforeFlow?.schema) {
-													diffManager.rejectModule(SPECIAL_MODULE_IDS.INPUT, flowStore)
-												}
-											} else {
-												resetSelected()
-											}
-										}}
+										onClick={() => diffManager?.rejectModule(SPECIAL_MODULE_IDS.INPUT, flowStore)}
 									/>
 								</div>
-							{:else}
-								<AddPropertyV2
-									bind:schema={flowStore.val.schema}
-									bind:this={addPropertyV2}
-									onAddNew={(argName) => {
-										handleEditSchema('inputEditor')
-										editableSchemaForm?.openField(argName)
-										refreshStateStore(flowStore)
-									}}
-								>
-									{#snippet trigger()}
-										{@render inputsAddTrigger()}
-									{/snippet}
-								</AddPropertyV2>
-							{/if}
-						{/snippet}
-						{#snippet extraTab()}
-							{#if $flowInputEditorState?.selectedTab === 'history'}
-								<FlowInputEditor
-									title="History"
-									on:destroy={() => {
-										updatePreviewSchemaAndArgs(undefined)
-									}}
-								>
-									<HistoricInputs
-										bind:this={historicInputs}
-										workspace={opWs}
-										runnableId={$initialPathStore ?? undefined}
-										runnableType={$pathStore ? 'FlowPath' : undefined}
-										on:select={(e) => {
-											updatePreviewSchemaAndArgs(e.detail?.args ?? undefined)
-										}}
-										limitPayloadSize
-									/>
-								</FlowInputEditor>
-							{:else if $flowInputEditorState?.selectedTab === 'captures'}
-								<FlowInputEditor
-									on:destroy={() => {
-										updatePreviewSchemaAndArgs(undefined)
-									}}
-									title="Trigger captures"
-								>
-									{#snippet action()}
-										<div class="center-center">
-											<CaptureButton on:openTriggers small={true} />
-										</div>
-									{/snippet}
-									<div class="h-full">
-										<CaptureTable
-											path={$initialPathStore || fakeInitialPath}
-											workspace={opWs}
-											on:select={(e) => {
-												updatePreviewSchemaAndArgs(e.detail ?? undefined)
-											}}
-											isFlow={true}
-											headless={true}
-											addButton={false}
-											bind:this={captureTable}
-											limitPayloadSize
-										/>
-									</div>
-								</FlowInputEditor>
-							{:else if $flowInputEditorState?.selectedTab === 'savedInputs'}
-								<FlowInputEditor
-									on:destroy={() => {
-										updatePreviewSchemaAndArgs(undefined)
-									}}
-									title="Saved inputs"
-								>
-									<SavedInputsPicker
-										workspace={opWs}
-										runnableId={$initialPathStore ?? undefined}
-										runnableType={$pathStore ? 'FlowPath' : undefined}
-										on:select={(e) => {
-											updatePreviewSchemaAndArgs(e.detail ?? undefined)
-										}}
-										on:isEditing={(e) => {
-											preventEnter = e.detail
-										}}
-										previewArgs={previewArgs.val}
-										{isValid}
-										limitPayloadSize
-										bind:this={savedInputsPicker}
-									/>
-								</FlowInputEditor>
-							{:else if $flowInputEditorState?.selectedTab === 'json'}
-								<FlowInputEditor
-									on:destroy={() => {
-										updatePreviewSchemaAndArgs(undefined)
-									}}
-									title="Json payload"
-								>
-									<JsonInputs
-										on:focus={() => {
-											preventEnter = true
-										}}
-										on:blur={async () => {
-											preventEnter = false
-										}}
-										on:select={(e) => {
-											updatePreviewSchemaAndArgs(e.detail ?? undefined)
-										}}
-										selected={!!previewArgs.val}
-										bind:this={jsonInputs}
-									/>
-								</FlowInputEditor>
-							{:else if $flowInputEditorState?.selectedTab === 'firstStepInputs'}
-								<FlowInputEditor
-									on:destroy={() => {
-										updatePreviewSchemaAndArgs(undefined)
-										connectFirstNode = () => {}
-									}}
-									title="First step's inputs"
-								>
-									<FirstStepInputs
-										bind:this={firstStepInputs}
-										on:connectFirstNode={({ detail }) => {
-											connectFirstNode = detail.connectFirstNode
-										}}
-										on:select={(e) => {
-											if (e.detail) {
-												const diffSchema = computeDiff(e.detail, flowStore.val.schema)
-												diff = diffSchema
-												previewSchema = schemaFromDiff(diffSchema, flowStore.val.schema)
-												runDisabled = true
-											} else {
-												updatePreviewSchemaAndArgs(undefined)
-											}
-										}}
-									/>
-								</FlowInputEditor>
 							{/if}
 						{/snippet}
 						{#snippet runButton()}
-							<div class="w-full flex justify-end pr-5">
-								<Button
-									variant="accent"
-									btnClasses="w-fit"
-									disabled={runDisabled || !isValid}
-									size="xs"
-									shortCut={{ Icon: CornerDownLeft, hide: false }}
-									onClick={() => {
-										runPreview()
-									}}
+							{#if inline && !previewSchema}
+								<div class="flex w-full flex-wrap items-center gap-1 text-xs text-secondary">
+									{#if emptyForm}
+										No inputs yet.
+									{/if}
+									{@render fieldActions('add')}
+									{#if emptyForm && !disabled}
+										<Button
+											variant="subtle"
+											unifiedSize="sm"
+											startIcon={{ icon: Import }}
+											onClick={() => ($flowInputEditorState = { action: 'import' })}
+										>
+											Import fields from an example…
+										</Button>
+									{/if}
+									{#if $roleCaps.run && testSession?.hasInputs && !emptyForm}
+										<span
+											class="ml-auto hidden items-center gap-1 text-2xs sm:flex [@media(pointer:coarse)]:hidden"
+										>
+											<Kbd small isModifier>{isMac() ? '⌘' : 'Ctrl'}</Kbd><Kbd small>Enter</Kbd>
+											{testSession.testThrough
+												? `to test up to ${testSession.testThrough}`
+												: 'to test'}
+										</span>
+									{/if}
+								</div>
+							{:else if emptyForm && !previewSchema}
+								<div class="flex items-center flex-wrap gap-1 text-xs text-secondary">
+									No inputs yet.
+									<Button
+										variant="subtle"
+										unifiedSize="xs"
+										startIcon={{ icon: Import }}
+										onClick={() => ($flowInputEditorState = { action: 'import' })}
+									>
+										Import fields from an example…
+									</Button>
+								</div>
+							{/if}
+							{#if !inline && $roleCaps.run && testSession?.hasInputs && !previewSchema && !emptyForm}
+								<div
+									class="hidden sm:flex w-full items-center justify-end px-4 text-2xs text-primary [@media(pointer:coarse)]:hidden"
 								>
-									Run
-								</Button>
-							</div>
+									<span class="flex items-center gap-1">
+										<Kbd small isModifier>{isMac() ? '⌘' : 'Ctrl'}</Kbd><Kbd small>Enter</Kbd>
+										{testSession.testThrough
+											? `to test up to ${testSession.testThrough}`
+											: 'to test'}
+									</span>
+								</div>
+							{:else if $roleCaps.run && !testSession}
+								<div class="w-full flex justify-end pr-5">
+									<Button
+										variant="accent"
+										btnClasses="w-fit"
+										disabled={!!previewSchema || !isValid}
+										unifiedSize="xs"
+										shortCut={{ Icon: CornerDownLeft, hide: false }}
+										onClick={() => {
+											onTestFlow?.(undefined)
+										}}
+									>
+										Run
+									</Button>
+								</div>
+							{/if}
 						{/snippet}
 					</EditableSchemaForm>
 				</div>
 			{/if}
+		</div>
+	{:else if testSession || onTestFlow}
+		<div
+			class={inline ? 'flex flex-col gap-3' : 'flex flex-col overflow-y-auto p-4 gap-3'}
+			bind:this={inputForm}
+		>
+			{#if noEditor && !inline}
+				<div class="flex justify-end">{@render fieldActions()}</div>
+			{/if}
+			<SchemaForm
+				noVariablePicker
+				compact
+				workspace={opWs}
+				schema={testSchema}
+				bind:args={previewArgs.val}
+				bind:isValid
+				helperScript={DynamicInput.flowHelperScript(
+					testSchema?.['x-windmill-dyn-select-code'],
+					testSchema?.['x-windmill-dyn-select-lang'],
+					$initialPathStore,
+					!$roleCaps.code
+				)}
+			/>
 		</div>
 	{:else}
 		<div class="p-4 border-b">
 			<FlowInputViewer schema={effectiveSchema} />
 		</div>
 	{/if}
-</FlowCard>
+</Card>

@@ -6,17 +6,13 @@
 	interface Props {
 		captureInfo?: CaptureInfo | undefined
 		isValid: boolean
-		hasPreprocessor?: boolean
-		isFlow?: boolean
 		captureLoading?: boolean
 		triggerDeployed?: boolean
 	}
 
 	let {
 		captureInfo = undefined,
-		hasPreprocessor = false,
 		isValid = false,
-		isFlow = false,
 		captureLoading = false,
 		triggerDeployed = false
 	}: Props = $props()
@@ -31,9 +27,6 @@
 		on:applyArgs
 		on:updateSchema
 		on:addPreprocessor
-		on:testWithArgs
-		{hasPreprocessor}
-		{isFlow}
 		{captureLoading}
 		displayAlert={triggerDeployed}
 	>
@@ -50,7 +43,7 @@
 				{/if}
 			{:else}
 				<p in:fade={{ duration: 100, delay: 50 }} out:fade={{ duration: 50 }}>
-					Start capturing to listen to Postgres database transactions.
+					Start listening to receive Postgres database transactions.
 				</p>
 			{/if}
 		{/snippet}

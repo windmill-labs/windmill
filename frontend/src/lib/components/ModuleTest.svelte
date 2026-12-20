@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { summarizeInputs } from './flows/testing/runLabel'
+	import { stepRevision } from './graph/flowRunEditedSteps'
 	import {
 		FlowService,
 		ScriptService,
@@ -9,10 +11,11 @@
 		type Job
 	} from '$lib/gen'
 	import { getScriptByPath } from '$lib/scripts'
-	import { getContext, untrack } from 'svelte'
+	import { getContext, onDestroy, untrack } from 'svelte'
 	import type { FlowEditorContext } from './flows/types'
 	import JobLoader, { type Callbacks } from './JobLoader.svelte'
 	import { getStepHistoryLoaderContext } from './stepHistoryLoader.svelte'
+	import { getEditorStoragePath } from './editorStoragePathContext'
 	import { loadSchemaFromModule } from './flows/flowInfers'
 	import {
 		inlineAgentDraft,
@@ -29,6 +32,10 @@
 		useOperatingWorkspace
 	} from '$lib/components/operatingWorkspace.svelte'
 	import { previewOnBehalfOf } from '$lib/utils/previewOnBehalfOf'
+	import { getFlowTestSession } from './flows/testing/flowTestSession.svelte'
+	import { testUpToStep } from './flows/testing/TestFlowButton.svelte'
+	import { stepName, throughStep } from './flows/testing/throughStep'
+	import type { StepArgsProblem } from './flows/stepsInputArgs.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -54,6 +61,7 @@
 		flowStore,
 		flowStateStore,
 		pathStore,
+		selectionManager,
 		stepsInputArgs,
 		previewArgs,
 		modulesTestStates,
@@ -61,7 +69,8 @@
 		opWorkspace
 	} = getContext<FlowEditorContext>('FlowEditorContext')
 
-	let previewBase = $derived($pathStore ?? '')
+	const storagePath = getEditorStoragePath()
+	let previewBase = $derived($pathStore || storagePath?.() || '')
 	const operatingUser = useOperatingUser()
 	// A step runs as the flow does, so its test does too; a workspace script with its own
 	// `on_behalf_of` runs as that instead, in the flow as here.
@@ -79,21 +88,40 @@
 	let jobLoader: JobLoader | undefined = $state(undefined)
 	let jobProgressReset: () => void = () => {}
 	let stepHistoryLoader = getStepHistoryLoaderContext()
+	// Whether the test the step's `loading` stands for runs in this instance's loader.
+	let loadingHere = false
 
-	// Every explicit run re-evaluates the args with errors surfaced. The reactive evaluations
-	// that follow each flow edit stay quiet, so without this a failing expression is silently
-	// `undefined` in what the run is built from. Manually edited args are preserved across the
-	// refresh by `initializeFromSchema`.
-	export async function runTestWithStepArgs() {
+	export async function runTestWithStepArgs(active?: () => boolean) {
 		await quickjsReady()
-		stepsInputArgs?.updateStepArgs(
-			mod.id,
-			flowStateStore.val,
-			flowStore?.val,
-			previewArgs?.val,
-			true
+		if (active && !active()) return
+		const loopProblem = testSession?.prepareLoopInputs(mod, (name) =>
+			stepsInputArgs.isArgManuallySet(mod.id, name)
 		)
-		runTest(stepsInputArgs.getStepArgs(mod.id))
+		const problem: StepArgsProblem | undefined = loopProblem
+			? { message: loopProblem }
+			: stepsInputArgs.updateStepArgs(mod.id, flowStateStore.val, flowStore?.val, previewArgs?.val)
+		if (testSession && selectionManager.getSelectedId() === mod.id)
+			testSession.tab = problem ? 'inputs' : 'result'
+		if (problem) {
+			showProblem(problem)
+			return
+		}
+		await runTest(stepsInputArgs.getStepArgs(mod.id), active)
+	}
+
+	function showProblem({ message, input, waitsFor }: StepArgsProblem) {
+		const flow = flowStore?.val?.value
+		if (!waitsFor || !testSession || !flow || !throughStep(flow, mod.id)) {
+			sendUserToast(message, true)
+			return
+		}
+		const name = stepName(flow, waitsFor)
+		const context = { session: testSession, flowStore, selectionManager }
+		sendUserToast(
+			`${name.charAt(0).toUpperCase()}${name.slice(1)} needs to run first: ${input} uses its result.`,
+			'info',
+			[{ label: 'Test up to this step', callback: () => testUpToStep(context, mod.id) }]
+		)
 	}
 
 	// A step's timeout is an InputTransform. Only a static numeric value can be applied
@@ -106,27 +134,56 @@
 		return undefined
 	}
 
-	export async function runTest(args: any) {
-		// Not defined if JobProgressBar not loaded
-		if (jobProgressReset) jobProgressReset()
-		if (modulesTestStates.states[mod.id]) {
-			modulesTestStates.states[mod.id].cancel = async () => {
-				await jobLoader?.cancelJob()
-				modulesTestStates.states[mod.id].testJob = undefined
-			}
-			modulesTestStates.runTestCb?.(mod.id)
-		}
-
+	export async function runTest(args: any, active?: () => boolean) {
 		const val = mod.value
+		const history = testSession?.history
+		const step = mod.id
+		// Linked steps fetch code, schemas or routing before dispatch. A user who left
+		// that step during the lookup must neither start it nor lose the previous result.
+		function begin() {
+			const state = modulesTestStates.states[step]
+			if (!jobLoader || step !== mod.id || (active && (!active() || state?.loading))) return
+			jobProgressReset?.()
+			testSession?.closeRun()
+			if (state) {
+				if (testSession?.isTestedAlone(step)) testSession.discardStepTest(step)
+				state.cancel = async () => {
+					if (testSession) return jobLoader?.cancelAndWatch()
+					const current = modulesTestStates.states[step]
+					if (current) current.testJob = undefined
+					await jobLoader?.cancelJob()
+				}
+				modulesTestStates.runTestCb?.(step)
+			}
+			return jobLoader
+		}
+		const revision = testSession && stepRevision({ modules: [mod] })
+		const subflow = val.type === 'flow' ? val.path : undefined
 		const timeout = staticTimeout(mod.timeout)
-		// let jobId: string | undefined = undefined
+		const schema = $state.snapshot(flowStateStore.val[mod.id]?.schema)
 		let callbacks: Callbacks = {
+			started: ({ id }) => {
+				history?.record(id, { step, subflow, revision })
+				if (testSession && history === testSession.history) testSession.runsVersion++
+			},
 			done: (x) => {
+				if (history !== testSession?.history || step !== mod.id) return
+				if (testSession && x.id) {
+					if (schema) testSession.inputSchemas.set(x.id, schema)
+					const fields = Object.keys(schema?.properties ?? {}).filter(
+						(key) => x.args?.[key] != null
+					)
+					const inputs = Object.fromEntries(fields.map((key) => [key, x.args?.[key]]))
+					testSession.stepTests.set(x.id, {
+						revision,
+						inputs: fields.length ? summarizeInputs(inputs, schema) : undefined
+					})
+				}
 				jobDone(x)
 			}
 		}
 		if (val.type == 'rawscript') {
-			await jobLoader?.runPreview(
+			await begin()?.runPreview(
 				// An empty base stays empty: `'' + '/' + id` is an absolute path, which
 				// `require_path_read_access_for_preview` rejects outright. A flow with no path yet
 				// previews unnamed instead.
@@ -148,7 +205,7 @@
 			const script = val.hash
 				? await ScriptService.getScriptByHash({ workspace: opWs!, hash: val.hash })
 				: await getScriptByPath(val.path, opWs)
-			await jobLoader?.runPreview(
+			await begin()?.runPreview(
 				val.path,
 				script.content,
 				script.language,
@@ -185,7 +242,7 @@
 			} else if (parentTag) {
 				tag = parentTag
 			}
-			await jobLoader?.runFlowByPath(val.path, args, callbacks, tag)
+			await begin()?.runFlowByPath(val.path, args, callbacks, tag)
 		} else if (val.type == 'aiagent') {
 			const { schema } = await loadSchemaFromModule(mod, opWs)
 
@@ -199,15 +256,8 @@
 				try {
 					draft = (await loadLinkedAgentDrafts([linked], opWs)).get(linked)
 				} catch (err: any) {
-					// The load refuses when the agent's unsaved changes cannot be read, and this function's
-					// caller neither awaits nor catches: without this the rejection is unhandled and the
-					// button appears to do nothing, with the test already marked as started.
+					if (active && !active()) return
 					sendUserToast(`Could not run test: ${err?.body ?? err}`, true)
-					// Guarded like every other access to it here: the entry is only created for steps the
-					// panel is tracking, and this runs on a path where it may never have been.
-					if (modulesTestStates.states[mod.id]) {
-						modulesTestStates.states[mod.id].loading = false
-					}
 					return
 				}
 			}
@@ -233,7 +283,7 @@
 				)
 			)
 
-			await jobLoader?.runFlowPreview(
+			await begin()?.runFlowPreview(
 				args,
 				{
 					value: {
@@ -265,7 +315,7 @@
 			const inputTransforms = Object.fromEntries(
 				Object.keys(args).map((key) => [key, { expr: `flow_input.${key}`, type: 'javascript' }])
 			) as AiDecision['input_transforms']
-			await jobLoader?.runFlowPreview(
+			await begin()?.runFlowPreview(
 				args,
 				{
 					value: {
@@ -288,6 +338,8 @@
 		}
 	}
 
+	const testSession = getFlowTestSession()
+
 	function jobDone(testJob: Job & { result?: any }) {
 		if (testJob && !testJob.canceled && testJob.type == 'CompletedJob') {
 			if (flowStateStore.val[mod.id]) {
@@ -304,6 +356,8 @@
 		if (modulesTestStates.states[mod.id]) {
 			modulesTestStates.states[mod.id].testJob = testJob
 		}
+		// The list of runs holds the tests of steps alone too.
+		if (testSession) testSession.runsVersion++
 		onJobDone?.()
 	}
 
@@ -321,11 +375,24 @@
 		testJob = modulesTestStates.states?.[mod.id]?.testJob
 	})
 
-	modulesTestStates.states[untrack(() => mod).id] = {
-		...(modulesTestStates.states?.[untrack(() => mod).id] ?? { loading: false }),
-		loading: testIsLoading,
-		testJob: testJob
+	// A step's test and its result outlive the component that ran it, so the state another
+	// instance left is kept, its `testJob` included.
+	const stepId = untrack(() => mod).id
+	modulesTestStates.states[stepId] = {
+		...(modulesTestStates.states[stepId] ?? { loading: false }),
+		run: runTestWithStepArgs
 	}
+
+	onDestroy(() => {
+		const state = modulesTestStates.states[stepId]
+		if (!state) return
+		if (state.run === runTestWithStepArgs) delete state.run
+		// The job's watcher goes with this component: nothing else would end the test it started.
+		if (loadingHere) {
+			state.loading = false
+			if (state.testJob?.type !== 'CompletedJob') state.testJob = undefined
+		}
+	})
 </script>
 
 <JobLoader
@@ -338,6 +405,10 @@
 		() => modulesTestStates.states[mod.id]?.loading ?? false,
 		(v) => {
 			let newLoading = v ?? false
+			// An idle loader reports that it is not loading as soon as it mounts, which must not
+			// end the test another instance runs for the same step.
+			if (!newLoading && !loadingHere) return
+			loadingHere = newLoading
 			if (modulesTestStates.states && modulesTestStates.states?.[mod.id]?.loading !== newLoading) {
 				modulesTestStates.states[mod.id] = {
 					...(modulesTestStates.states?.[mod.id] ?? {}),

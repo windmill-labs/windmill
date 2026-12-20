@@ -2,6 +2,7 @@ import type { Job } from '$lib/gen'
 import { triggerDisplayNamesMap, triggerIconMap } from '$lib/components/triggers/utils'
 import { formatMemory } from '$lib/utils'
 import { flowPathToHref } from '$lib/scripts'
+import { isMintedDraftPath, itemRoute } from '$lib/itemPath'
 import { agentRunHref } from '$lib/components/flows/conversations/agentEditorChat'
 import {
 	AUDIT_LOGS_PATH,
@@ -312,6 +313,9 @@ export const fieldConfigs: Record<JobField, FieldConfig> = {
 		getValue: (job) => job.script_path || null,
 		getHref: (job, workspaceId) => {
 			if (!job.script_path) return null
+			if (job.job_kind === 'flowpreview' && isMintedDraftPath(job.script_path)) {
+				return `${itemRoute('/flows/edit', job.script_path)}?workspace=${encodeURIComponent(job.workspace_id || workspaceId)}`
+			}
 			const isScript = job.job_kind === 'script'
 			return isScript
 				? `/scripts/get/${job.script_hash}`

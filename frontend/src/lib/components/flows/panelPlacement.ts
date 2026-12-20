@@ -20,10 +20,13 @@ export function resolvePanelMode(input: {
 	enabled: boolean
 	preference: FlowPanelPreference
 	width: number
+	breakpoint?: number
 }): FlowPanelMode {
 	if (!input.enabled) return 'docked'
 	if (input.preference !== 'auto') return input.preference
 	// A zero width means the editor has not been laid out yet. That is not evidence of a
 	// narrow screen, so stay docked rather than flashing through a modal.
-	return input.width > 0 && input.width < MODAL_PANEL_BREAKPOINT ? 'modal' : 'docked'
+	return input.width > 0 && input.width < (input.breakpoint ?? MODAL_PANEL_BREAKPOINT)
+		? 'modal'
+		: 'docked'
 }

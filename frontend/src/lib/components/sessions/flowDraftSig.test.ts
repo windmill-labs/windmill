@@ -30,4 +30,12 @@ describe('flowDraftSig', () => {
 		const base = { value: { modules: [] }, summary: 's', path: 'u/admin/a' }
 		expect(flowDraftSig(base)).not.toBe(flowDraftSig({ ...base, path: 'u/admin/b' }))
 	})
+
+	it('detects a schedule edit without a graph change', () => {
+		const draft = (schedule: string) => ({
+			value: { modules: [] },
+			draft_triggers: [{ type: 'schedule', draftConfig: { schedule } }]
+		})
+		expect(flowDraftSig(draft('0 0 8 * * *'))).not.toBe(flowDraftSig(draft('0 0 9 * * *')))
+	})
 })

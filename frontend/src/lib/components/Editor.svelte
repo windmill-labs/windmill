@@ -1945,18 +1945,31 @@
 	})
 
 	let loadTimeout: number | undefined = undefined
-	onMount(async () => {
-		if (BROWSER) {
-			if (loadAsync) {
-				loadTimeout = setTimeout(() => loadMonaco().then((x) => (disposeMethod = x)), 0)
-			} else {
-				let m = await loadMonaco()
-				disposeMethod = m
-			}
+	let signalReady: () => void
+	const ready = new Promise<void>((resolve) => (signalReady = resolve))
+
+	/** A run requested as the editor opens must never read the empty pre-Monaco buffer. */
+	export async function whenReady() {
+		await ready
+		return !destroyed && !!editor?.getModel()
+	}
+
+	async function initializeEditor() {
+		try {
+			disposeMethod = await loadMonaco()
+		} finally {
+			signalReady()
 		}
+	}
+
+	onMount(() => {
+		if (!BROWSER) return
+		if (loadAsync) loadTimeout = setTimeout(initializeEditor, 0)
+		else void initializeEditor()
 	})
 
 	onDestroy(() => {
+		signalReady()
 		// Flush a pending keystroke debounce, or unmounting discards the last
 		// `changeTimeout` ms of typing. Both guards are load-bearing: without a pending
 		// timer Monaco isn't the newer side (an external write may be), and before init

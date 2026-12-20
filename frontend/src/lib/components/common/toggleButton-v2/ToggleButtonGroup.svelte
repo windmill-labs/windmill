@@ -7,6 +7,7 @@
 
 	import { createToggleGroup, melt } from '@melt-ui/svelte'
 	interface Props {
+		ariaLabel?: string
 		id?: string | null | undefined
 		selected?: string | string[] | null | undefined
 		noWFull?: boolean
@@ -20,6 +21,7 @@
 	}
 
 	let {
+		ariaLabel = 'Toggle button group',
 		id = undefined,
 		selected = $bindable(undefined),
 		noWFull = false,
@@ -67,7 +69,7 @@
 		className,
 		'flex items-center data-[orientation="vertical"]:flex-col'
 	)}
-	aria-label="Toggle button group"
+	aria-label={ariaLabel}
 	{id}
 >
 	<div

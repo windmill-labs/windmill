@@ -31,6 +31,7 @@ blur. The parent owns the canonical state.
 -->
 <script lang="ts">
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
+	import Button from './button/Button.svelte'
 
 	interface Props {
 		/** Current value shown in idle mode and pre-filled when entering edit mode. */
@@ -63,6 +64,11 @@ blur. The parent owns the canonical state.
 		 * identically and clicking in does not shift the text.
 		 */
 		textClass?: string
+		/**
+		 * Idle text is cut after its first paragraph or three lines, whichever comes first, with a
+		 * toggle under it for the rest.
+		 */
+		collapsible?: boolean
 	}
 
 	let {
@@ -74,8 +80,24 @@ blur. The parent owns the canonical state.
 		size = 'sm',
 		class: className = '',
 		inputClass = '',
-		textClass = ''
+		textClass = '',
+		collapsible = false
 	}: Props = $props()
+
+	let collapsed = $state(true)
+	let overflows = $state(false)
+	const firstParagraph = $derived((value ?? '').split(/\n\s*\n/)[0])
+	const cut = $derived(collapsed && firstParagraph.length < (value ?? '').trimEnd().length)
+
+	// Re-measured when the text changes too: a longer text can overflow a box that keeps its height.
+	function measureOverflow(node: HTMLElement) {
+		void value
+		const observer = new ResizeObserver(() => {
+			overflows = node.scrollHeight > node.clientHeight + 1
+		})
+		observer.observe(node)
+		return () => observer.disconnect()
+	}
 
 	let editing = $state(false)
 	let draft = $state('')
@@ -168,6 +190,22 @@ blur. The parent owns the canonical state.
 			? 'cursor-text hover:bg-surface-hover'
 			: 'cursor-default'} {textClass} {className}"
 	>
-		{value || placeholder}
+		{#if collapsible}
+			<span class={collapsed ? 'line-clamp-3' : 'block'} {@attach measureOverflow}
+				>{cut ? firstParagraph : value || placeholder}</span
+			>
+		{:else}
+			{value || placeholder}
+		{/if}
 	</button>
+	{#if collapsible && (overflows || cut || !collapsed)}
+		<Button
+			variant="subtle"
+			unifiedSize="xs"
+			btnClasses="px-0.5 font-normal text-secondary"
+			onClick={() => (collapsed = !collapsed)}
+		>
+			{collapsed ? 'Show more' : 'Show less'}
+		</Button>
+	{/if}
 {/if}

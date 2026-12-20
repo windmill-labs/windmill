@@ -586,59 +586,69 @@
 			<Loader2 class="animate-spin" />
 		{/if}
 	{:else}
-		<PermissionedAsLine
-			{permissionedAs}
-			disabled={!can_write}
-			{path}
-			onPermissionedAsChange={(pa, preserve) => {
-				selectedPermissionedAs = pa
-				preservePermissionedAs = preserve
-			}}
-		/>
+		{#snippet permission()}
+			<PermissionedAsLine
+				{permissionedAs}
+				disabled={!can_write}
+				{path}
+				onPermissionedAsChange={(pa, preserve) => {
+					selectedPermissionedAs = pa
+					preservePermissionedAs = preserve
+				}}
+			/>
+		{/snippet}
+		{#snippet details()}
+			<div class="flex flex-col gap-6">
+				<Label label="Summary" for="summary">
+					<!-- svelte-ignore a11y_autofocus -->
+					<input
+						autofocus={useDrawer}
+						type="text"
+						placeholder="Short summary to be displayed when listed"
+						class="text-sm w-full"
+						bind:value={summary}
+						disabled={!can_write}
+						id="summary"
+					/>
+				</Label>
+
+				<Label label="Path" for="path">
+					<Path
+						bind:dirty={dirtyPath}
+						bind:error={pathError}
+						bind:path
+						{initialPath}
+						checkInitialPathExistence={!edit}
+						namePlaceholder="route"
+						kind="http_trigger"
+						disableEditing={!can_write}
+					/>
+				</Label>
+
+				<Label label="Description" for="description">
+					<textarea
+						rows="4"
+						use:autosize
+						bind:value={routeDescription}
+						placeholder="Describe the route"
+						disabled={!can_write}
+						id="description"
+					></textarea>
+				</Label>
+			</div>
+		{/snippet}
+		{#if useDrawer}
+			{@render permission()}
+		{/if}
 		<div class="flex flex-col gap-8">
 			{#if mode === 'suspended'}
 				<TriggerSuspendedJobsAlert {suspendedJobsModal} />
 			{/if}
-			<Section headless>
-				<div class="flex flex-col gap-6">
-					<Label label="Summary" for="summary">
-						<!-- svelte-ignore a11y_autofocus -->
-						<input
-							autofocus
-							type="text"
-							placeholder="Short summary to be displayed when listed"
-							class="text-sm w-full"
-							bind:value={summary}
-							disabled={!can_write}
-							id="summary"
-						/>
-					</Label>
-
-					<Label label="Path" for="path">
-						<Path
-							bind:dirty={dirtyPath}
-							bind:error={pathError}
-							bind:path
-							{initialPath}
-							checkInitialPathExistence={!edit}
-							namePlaceholder="route"
-							kind="http_trigger"
-							disableEditing={!can_write}
-						/>
-					</Label>
-
-					<Label label="Description" for="description">
-						<textarea
-							rows="4"
-							use:autosize
-							bind:value={routeDescription}
-							placeholder="Describe the route"
-							disabled={!can_write}
-							id="description"
-						></textarea>
-					</Label>
-				</div>
-			</Section>
+			{#if useDrawer}
+				<Section headless>
+					{@render details()}
+				</Section>
+			{/if}
 
 			{#if !hideTarget}
 				<Section label="Target">
@@ -805,8 +815,29 @@
 				{can_write}
 				bind:static_asset_config
 				showTestingBadge={isEditor}
+				headless={!useDrawer}
 				isDraftOnly={trigger ? trigger.isDraft : false}
 			/>
+
+			{#if !useDrawer}
+				<!-- Open until the route has a path: the Path field is what picks a free one. -->
+				<Section label="Route details" collapsable initiallyCollapsed={!!path}>
+					{#snippet badge()}
+						<span
+							class={[
+								'truncate pl-2 text-xs',
+								pathError ? 'text-red-600 dark:text-red-400' : 'text-secondary'
+							]}
+						>
+							{pathError || path}
+						</span>
+					{/snippet}
+					<div class="flex flex-col gap-6">
+						{@render permission()}
+						{@render details()}
+					</div>
+				</Section>
+			{/if}
 
 			{#if !is_static_website}
 				<Section label="Advanced" collapsable>

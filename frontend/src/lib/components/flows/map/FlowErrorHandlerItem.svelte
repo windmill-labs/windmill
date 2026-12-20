@@ -3,11 +3,12 @@
 	import { refreshStateStore } from '$lib/svelte5Utils.svelte'
 	import type { FlowDiffManager } from '../flowDiffManager.svelte'
 	import { createEventDispatcher, getContext } from 'svelte'
-	import { Bug, X } from 'lucide-svelte'
+	import { CircleAlert, X } from 'lucide-svelte'
+	import { push } from '$lib/history.svelte'
 	import InsertModulePopover from '$lib/components/flows/map/InsertModulePopover.svelte'
+	import InsertModuleInner from './InsertModuleInner.svelte'
 	import { insertNewFailureModule } from '$lib/components/flows/flowStateUtils.svelte'
 	import type { RawScript, ScriptLang } from '$lib/gen'
-	import { twMerge } from 'tailwind-merge'
 	import Button from '$lib/components/common/button/Button.svelte'
 	import DiffActionBar from './DiffActionBar.svelte'
 	import { getNodeColorClasses, aiActionToNodeState } from '$lib/components/graph'
@@ -16,9 +17,11 @@
 		disableAi,
 		small,
 		diffManager,
+		inline = false,
 		compact = false
 	}: {
 		small: boolean
+		inline?: boolean
 		disableAi?: boolean
 		diffManager?: FlowDiffManager
 		compact?: boolean
@@ -28,7 +31,7 @@
 		generateStep: { moduleId: string; instructions: string; lang: ScriptLang }
 	}>()
 
-	const { selectionManager, flowStateStore, flowStore, opWorkspace } =
+	const { selectionManager, flowStateStore, flowStore, opWorkspace, history } =
 		getContext<FlowEditorContext>('FlowEditorContext')
 
 	const failureModuleId = $derived(flowStore.val?.value?.failure_module?.id)
@@ -47,6 +50,7 @@
 		},
 		wsScript?: { path: string; summary: string; hash: string | undefined }
 	) {
+		push(history, flowStore.val)
 		await insertNewFailureModule(flowStore, flowStateStore, inlineScript, wsScript, opWorkspace?.())
 
 		if (inlineScript?.instructions) {
@@ -57,76 +61,68 @@
 			})
 		}
 
-		selectionManager.selectId('failure')
+		selectionManager.selectId('failure', { openPanel: true })
 		refreshStateStore(flowStore)
 	}
 
 	function deleteFailureModule() {
+		push(history, flowStore.val)
 		flowStore.val.value.failure_module = undefined
-		// The panel has to land somewhere once the error handler is gone, but that is a
-		// consequence of the delete — not a request to see the flow's settings.
-		selectionManager.selectId('settings-metadata', { openPanel: false })
+		selectionManager.clearSelection()
 	}
 
-	const smallFailureModule = $derived(!(failureModuleId && diffManager && moduleAction) && compact)
+	const summary = $derived(flowStore.val.value.failure_module?.summary || 'Error handler')
 </script>
 
 {#if flowStore.val?.value?.failure_module}
-	<!-- svelte-ignore a11y_click_events_have_key_events -->
-	<!-- svelte-ignore a11y_no_static_element_interactions -->
-	<div class="relative">
+	<div class="relative flex items-center group/handler">
+		{#if failureModuleId}
+			<DiffActionBar
+				moduleId={failureModuleId}
+				{moduleAction}
+				{diffManager}
+				{flowStore}
+				placement="bottom"
+			/>
+		{/if}
 		<Button
-			variant="default"
+			variant="subtle"
 			unifiedSize="sm"
-			wrapperClasses={compact ? undefined : twMerge('min-w-36', small ? 'max-w-52' : 'max-w-64')}
 			id="flow-editor-error-handler"
-			selected={selectionManager.getSelectedId()?.includes('failure')}
-			onClick={() => {
-				if (flowStore.val?.value?.failure_module) {
-					selectionManager.selectId('failure')
-				}
-			}}
+			title={small && flowStore.val.value.failure_module?.summary
+				? `Error handler: ${summary}`
+				: `Edit ${summary}`}
+			aria-label="Edit error handler"
+			selected={selectionManager.getSelectedId() === 'failure'}
+			startIcon={{ icon: CircleAlert }}
+			iconOnly={compact}
+			onClick={() => selectionManager.selectId('failure')}
 			btnClasses={aiColorClasses?.bg ?? ''}
 		>
-			{#if failureModuleId}
-				<DiffActionBar
-					moduleId={failureModuleId}
-					{moduleAction}
-					{diffManager}
-					{flowStore}
-					placement="bottom"
-				/>
-			{/if}
-			<Bug size={14} class="shrink-0" />
-			{#if !smallFailureModule}
-				<div class="truncate grow min-w-0 text-center text-xs">
-					{flowStore.val.value.failure_module?.summary ||
-						(flowStore.val.value.failure_module?.value.type === 'rawscript'
-							? `${flowStore.val.value.failure_module?.value.language}`
-							: 'TBD')}
-				</div>
-
-				<button
-					title="Delete failure script"
-					type="button"
-					class="ml-1"
-					onclick={deleteFailureModule}
-				>
-					<X size={12} />
-				</button>
-			{/if}
+			<!-- The small chip names its role, which a handler's own name does not say; the name is in
+			     its tooltip. -->
+			{#if !compact}<span class={small ? 'truncate' : 'max-w-32 truncate'}
+					>{small ? 'Error handler' : summary}</span
+				>{/if}
 		</Button>
-		{#if smallFailureModule}
-			<button
-				title="Delete failure script"
-				type="button"
-				class="absolute -top-1.5 -right-1.5 rounded-full bg-surface border border-border p-0.5 hover:bg-surface-hover"
-				onclick={deleteFailureModule}
-			>
-				<X size={10} />
-			</button>
-		{/if}
+		<Button
+			title="Remove error handler"
+			aria-label="Remove error handler"
+			unifiedSize="2xs"
+			variant="default"
+			wrapperClasses="absolute -top-2 -right-2 opacity-0 group-hover/handler:opacity-100 group-focus-within/handler:opacity-100 [@media(hover:none)]:opacity-100"
+			iconOnly
+			startIcon={{ icon: X }}
+			onClick={deleteFailureModule}
+		/>
 	</div>
+{:else if inline}
+	<InsertModuleInner
+		kind="failure"
+		{disableAi}
+		on:new={(e) => insertFailureModule(e.detail.inlineScript)}
+		on:pickScript={(e) => insertFailureModule(undefined, e.detail)}
+	/>
 {:else}
 	<InsertModulePopover
 		{disableAi}
@@ -140,20 +136,16 @@
 		kind="failure"
 	>
 		{#snippet trigger()}
-			<Button
-				unifiedSize="sm"
-				wrapperClasses={compact ? undefined : 'min-w-36'}
-				title={`Add failure module`}
-				variant="default"
-				id={`flow-editor-add-step-error-handler-button`}
-				nonCaptureEvent
-				startIcon={{ icon: Bug }}
-				iconOnly={compact}
+			<span
+				class="flex h-7 items-center justify-center gap-2 rounded-md text-xs font-normal text-primary hover:bg-surface-hover {compact
+					? 'w-7'
+					: 'px-3'}"
+				title="Add an error handler"
+				id="flow-editor-add-step-error-handler-button"
 			>
-				{#if !compact}
-					Error Handler
-				{/if}
-			</Button>
+				<CircleAlert size={14} />
+				{#if !compact}Error handler{/if}
+			</span>
 		{/snippet}
 	</InsertModulePopover>
 {/if}

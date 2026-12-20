@@ -11,8 +11,6 @@
 	interface Props {
 		captureInfo?: CaptureInfo | undefined
 		isValid?: boolean | undefined
-		hasPreprocessor?: boolean
-		isFlow?: boolean
 		deliveryType?: 'push' | 'pull'
 		captureLoading?: boolean
 		triggerDeployed?: boolean
@@ -21,8 +19,6 @@
 	let {
 		captureInfo = undefined,
 		isValid = undefined,
-		hasPreprocessor = false,
-		isFlow = false,
 		deliveryType = 'pull',
 		captureLoading = false,
 		triggerDeployed = false
@@ -47,9 +43,6 @@
 		on:applyArgs
 		on:updateSchema
 		on:addPreprocessor
-		on:testWithArgs
-		{hasPreprocessor}
-		{isFlow}
 		{captureLoading}
 		displayAlert={triggerDeployed}
 	>
@@ -60,7 +53,7 @@
 				</p>
 			{:else}
 				<p in:fade={{ duration: 100, delay: 50 }} out:fade={{ duration: 50 }}>
-					Start capturing to listen to GCP Pub/Sub events.
+					Start listening to receive GCP Pub/Sub events.
 				</p>
 			{/if}
 		{/snippet}

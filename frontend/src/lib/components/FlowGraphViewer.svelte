@@ -16,6 +16,7 @@
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import type { ExpandedSubflow } from './graph/graphBuilder.svelte'
 	import { resolveLoadedExpandedSubflowStep } from './flows/expandedSubflowStep'
+	import { schemaInputNames } from './graph/flowEndpointLabel'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -65,6 +66,7 @@
 	}: Props = $props()
 
 	let availableHeight = $state(0)
+	const inputNames = $derived(schemaInputNames(flow?.schema))
 	let expandedSubflows: Record<string, ExpandedSubflow> = $state({})
 
 	if (provideTriggerContext && !hasContext('TriggerContext')) {
@@ -126,6 +128,8 @@
 		>
 			<FlowGraphV2
 				{triggerNode}
+				{inputNames}
+				chatInputEnabled={!!flow?.value?.chat_input_enabled}
 				earlyStop={flow?.value?.skip_expr !== undefined}
 				cache={flow?.value?.cache_ttl !== undefined}
 				path={flow?.path}

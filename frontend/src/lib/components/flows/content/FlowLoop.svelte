@@ -4,13 +4,11 @@
 	import type { FlowEditorContext } from '../types'
 	import Toggle from '$lib/components/Toggle.svelte'
 	import SimpleEditor from '$lib/components/SimpleEditor.svelte'
-	import Tooltip from '$lib/components/Tooltip.svelte'
 
-	import { Button, Drawer, Tab, Tabs } from '$lib/components/common'
+	import { Tab, Tabs } from '$lib/components/common'
 	import { getStepPropPicker } from '../previousResults'
 
-	import { Play } from 'lucide-svelte'
-	import type { FlowModule, ForloopFlow, InputTransform, Job } from '$lib/gen'
+	import type { FlowModule, ForloopFlow, InputTransform } from '$lib/gen'
 	import FlowLoopIterationPreview from '$lib/components/FlowLoopIterationPreview.svelte'
 	import IteratorGen from '$lib/components/copilot/IteratorGen.svelte'
 	import FlowRunSettings from './FlowRunSettings.svelte'
@@ -18,6 +16,7 @@
 	import FlowModuleEarlyStop from './FlowModuleEarlyStop.svelte'
 	import { logIterationLabel } from '../iterationLabelTelemetry'
 
+	import { parallelismInput } from './parallelismInput'
 	import InputTransformForm from '$lib/components/InputTransformForm.svelte'
 	import FailureThresholdSetting from './FailureThresholdSetting.svelte'
 	import PropPickerWrapper from '../propPicker/PropPickerWrapper.svelte'
@@ -25,9 +24,11 @@
 	import { useUiIntent } from '$lib/components/copilot/chat/flow/useUiIntent'
 	import { emptySchema, emptyString } from '$lib/utils'
 	import { slideDynamic } from '$lib/transitions'
+	import { getFlowTestSession } from '../testing/flowTestSession.svelte'
 
 	const { previewArgs, flowStateStore, flowStore, currentEditor } =
 		getContext<FlowEditorContext>('FlowEditorContext')
+	const session = getFlowTestSession()
 
 	interface Props {
 		mod: FlowModule
@@ -46,8 +47,6 @@
 	}: Props = $props()
 
 	let editor: SimpleEditor | undefined = $state(undefined)
-	let parallelismEditor: SimpleEditor | undefined = $state(undefined)
-	let iterationLabelEditor: SimpleEditor | undefined = $state(undefined)
 	let runSettings: FlowRunSettings | undefined = $state(undefined)
 
 	let parallelismSchema = $state(emptySchema())
@@ -97,23 +96,33 @@
 		}
 	})
 
-	if (mod.value.type === 'forloopflow') {
-		const forloopValue = mod.value as ForloopFlow
-		if (typeof forloopValue.parallelism === 'number') {
-			forloopValue.parallelism = {
-				type: 'static',
-				value: forloopValue.parallelism
-			}
-		}
-	}
+	const parallelismArg = $derived(parallelismInput(mod.value as ForloopFlow))
 
-	let selectedTab = $state('loop')
+	let localTab = $state('loop')
+	// The tab is the one every step panel shares in the flow editor. A loop has no tab for a
+	// step's inputs or result, which both show its first one, and "settings" counts only when
+	// it was opened on this step.
+	const selectedTab = $derived(
+		!session
+			? localTab
+			: session.tab === 'settings' && session.settingsFor === mod.id
+				? 'settings'
+				: 'loop'
+	)
+	function selectTab(tab: string) {
+		// A click on the tab already shown must not turn a shared "result" into "inputs".
+		if (tab === selectedTab) return
+		localTab = tab
+		if (!session) return
+		session.tab = tab === 'settings' ? 'settings' : 'inputs'
+		if (tab === 'settings') session.settingsFor = mod.id
+	}
 
 	useUiIntent(`forloopflow-${mod.id}`, {
 		openTab: async (tab) => {
 			// Every setting the intent can name lives in the other tab, which only mounts
 			// `runSettings` once selected.
-			selectedTab = 'settings'
+			selectTab('settings')
 			await tick()
 			runSettings?.openSetting(tab)
 		}
@@ -134,15 +143,22 @@
 			false
 		)
 	)
-
-	let previewOpen = $state(false)
-	let jobId: string | undefined = $state(undefined)
-	let job: Job | undefined = $state(undefined)
+	// The worker evaluates the label once per iteration, with the item as `flow_input.iter`:
+	// what a step inside the loop reads, not what the iterator reads.
+	let labelPropPicker = $derived(
+		getStepPropPicker(
+			flowStateStore.val,
+			mod,
+			previousModule,
+			mod.id,
+			flowStore.val,
+			previewArgs.val,
+			false
+		)
+	)
 
 	let iteratorFieldFocused = $state(false)
 	let iteratorGen: IteratorGen | undefined = $state(undefined)
-
-	let previewIterationArgs = $derived(flowStateStore.val[mod.id]?.previewArgs ?? {})
 
 	function setExpr(code: string) {
 		if (mod.value.type === 'forloopflow') {
@@ -222,47 +238,15 @@
 	/>
 {/snippet}
 
-<Drawer bind:open={previewOpen} alwaysOpen size="75%">
-	<FlowLoopIterationPreview
-		modules={mod.value.type == 'forloopflow' ? mod.value.modules : []}
-		open={previewOpen}
-		previewArgs={previewIterationArgs}
-		bind:job
-		bind:jobId
-		on:close={() => {
-			previewOpen = false
-		}}
-	/>
-</Drawer>
-
-<FlowCard {noEditor} title="For loop">
+<FlowCard {noEditor} title="For each item" flowModuleValue={mod.value} bind:summary={mod.summary}>
 	{#snippet header()}
-		<div class="grow">
-			<div class="flex flex-row gap-2 items-center">
-				<div>
-					<Tooltip documentationLink="https://www.windmill.dev/docs/flows/flow_loops">
-						Add steps inside the loop and specify an iterator expression that defines the sequence
-						over which your subsequent steps will iterate.
-					</Tooltip>
-				</div>
-				<div class="grow">
-					<input bind:value={mod.summary} placeholder={'Summary'} />
-				</div>
-				<div class="justify-end">
-					<Button
-						on:click={() => (previewOpen = true)}
-						startIcon={{ icon: Play }}
-						variant="default"
-						size="sm">Test an iteration</Button
-					>
-				</div>
-			</div>
-		</div>
+		{#if mod.value.type === 'forloopflow'}
+			<FlowLoopIterationPreview {mod} />
+		{/if}
 	{/snippet}
-
 	<div class="flex h-full min-h-0 flex-col">
 		{#if mod.value.type === 'forloopflow'}
-			<Tabs bind:selected={selectedTab} wrapperClass="shrink-0">
+			<Tabs bind:selected={() => selectedTab, selectTab} wrapperClass="shrink-0">
 				<Tab value="loop" label="Loop" />
 				<Tab value="settings" label="Run settings">
 					{#snippet extra()}
@@ -278,14 +262,9 @@
 				{#if selectedTab === 'loop'}
 					<section>
 						<PropPickerWrapper
-							sidePane
-							flow_input={stepPropPicker.pickableProperties.flow_input}
-							notSelectable
+							dropdown
+							noPadding
 							pickableProperties={stepPropPicker.pickableProperties}
-							on:select={({ detail }) => {
-								editor?.insertAtCursor(detail)
-								editor?.focus()
-							}}
 						>
 							<InputTransformForm
 								bind:arg={
@@ -295,11 +274,13 @@
 									}
 								}
 								argName="iterator"
+								noNewFlowInput
 								label={ITERATOR_LABEL}
 								headerTooltip={ITERATOR_TOOLTIP}
 								error={iteratorMissing ? ITERATOR_MISSING : undefined}
 								schema={iteratorSchema}
 								noDynamicToggle
+								sourceView
 								extraLib={stepPropPicker.extraLib}
 								pickableProperties={stepPropPicker.pickableProperties}
 								previousModuleId={previousModule?.id}
@@ -328,7 +309,10 @@
 							<Toggle
 								size="xs"
 								textClass="text-xs font-normal text-primary"
-								bind:checked={mod.value.skip_failures}
+								bind:checked={
+									() => (mod.value as ForloopFlow).skip_failures ?? true,
+									(checked) => ((mod.value as ForloopFlow).skip_failures = checked)
+								}
 								on:change={({ detail }) => {
 									if (!detail) (mod.value as ForloopFlow).failure_threshold = undefined
 								}}
@@ -339,7 +323,7 @@
 									rightDocumentationLink: 'https://www.windmill.dev/docs/flows/flow_loops'
 								}}
 							/>
-							{#if mod.value.skip_failures}
+							{#if mod.value.skip_failures !== false}
 								<div class="pl-9" transition:slideDynamic>
 									<FailureThresholdSetting
 										bind:mod
@@ -354,10 +338,10 @@
 						<Toggle
 							size="xs"
 							textClass="text-xs font-normal text-primary"
-							bind:checked={mod.value.squash}
-							on:change={({ detail }) => {
-								;(mod.value as ForloopFlow).squash = detail
-							}}
+							bind:checked={
+								() => (mod.value as ForloopFlow).squash ?? false,
+								(value) => ((mod.value as ForloopFlow).squash = value)
+							}
 							disabled={mod.value.parallel}
 							options={{
 								title: mod.value.parallel ? SQUASH_PARALLEL_CONFLICT : undefined,
@@ -373,7 +357,10 @@
 							<Toggle
 								size="xs"
 								textClass="text-xs font-normal text-primary"
-								bind:checked={mod.value.parallel}
+								bind:checked={
+									() => (mod.value as ForloopFlow).parallel ?? false,
+									(value) => ((mod.value as ForloopFlow).parallel = value)
+								}
 								on:change={({ detail }) => {
 									// An absent `parallelism` means "no cap" to the worker, so switching
 									// parallelism on must not seed one — the cap below is opted into.
@@ -390,31 +377,28 @@
 							{#if mod.value.parallel}
 								<div class="pl-9" transition:slideDynamic>
 									<PropPickerWrapper
-										sidePane
-										flow_input={stepPropPicker.pickableProperties.flow_input}
-										notSelectable
+										dropdown
+										noPadding
 										pickableProperties={stepPropPicker.pickableProperties}
-										on:select={({ detail }) => {
-											parallelismEditor?.insertAtCursor(detail)
-											parallelismEditor?.focus()
-										}}
 									>
 										{#key parallelismFormKey}
 											<InputTransformForm
 												bind:arg={
-													() => (mod.value as ForloopFlow).parallelism,
+													() => parallelismArg,
 													(v) => {
 														;(mod.value as ForloopFlow).parallelism = v
 													}
 												}
 												argName="parallelism"
+												noNewFlowInput
 												collapsed={!parallelismCapped}
 												header={parallelismToggle}
 												schema={parallelismSchema}
 												argExtra={{ min: 1, step: 1 }}
 												animateAppear
+												extraLib={stepPropPicker.extraLib}
+												pickableProperties={stepPropPicker.pickableProperties}
 												previousModuleId={previousModule?.id}
-												bind:editor={parallelismEditor}
 											/>
 										{/key}
 									</PropPickerWrapper>
@@ -442,30 +426,27 @@
 							{#if showIterationLabel}
 								<div class="pl-9" transition:slideDynamic>
 									<PropPickerWrapper
-										sidePane
-										flow_input={stepPropPicker.pickableProperties.flow_input}
-										notSelectable
-										pickableProperties={stepPropPicker.pickableProperties}
-										on:select={({ detail }) => {
-											iterationLabelEditor?.insertAtCursor(detail)
-											iterationLabelEditor?.focus()
-										}}
+										dropdown
+										noPadding
+										pickableProperties={labelPropPicker.pickableProperties}
 									>
 										<InputTransformForm
 											bind:arg={
-												() => (mod.value as ForloopFlow).iteration_label ?? iterationLabelPlaceholder,
+												() =>
+													(mod.value as ForloopFlow).iteration_label ?? iterationLabelPlaceholder,
 												(v) => {
 													;(mod.value as ForloopFlow).iteration_label = v
 												}
 											}
 											argName="iteration_label"
+											noNewFlowInput
 											label="Label expression"
 											schema={iterationLabelSchema}
 											noDynamicToggle
-											extraLib={stepPropPicker.extraLib}
-											pickableProperties={stepPropPicker.pickableProperties}
+											sourceView
+											extraLib={labelPropPicker.extraLib}
+											pickableProperties={labelPropPicker.pickableProperties}
 											previousModuleId={previousModule?.id}
-											bind:editor={iterationLabelEditor}
 										/>
 									</PropPickerWrapper>
 								</div>

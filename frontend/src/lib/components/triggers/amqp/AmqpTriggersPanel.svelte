@@ -52,8 +52,7 @@
 				</Alert>
 			{:else}
 				<Description link="https://www.windmill.dev/docs/core_concepts/amqp_triggers">
-					AMQP triggers allow you to execute scripts and flows in response to messages consumed from
-					an AMQP (RabbitMQ) queue.
+					Run this {isFlow ? 'flow' : 'script'} for each message in an AMQP (RabbitMQ) queue.
 				</Description>
 			{/if}
 		{/snippet}

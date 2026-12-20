@@ -58,8 +58,7 @@
 					</Alert>
 				{:else}
 					<Description link="https://www.windmill.dev/docs/core_concepts/kafka_triggers">
-						Kafka triggers execute scripts and flows in response to messages published to Kafka
-						topics.
+						Run this {isFlow ? 'flow' : 'script'} for each message published to Kafka topics.
 					</Description>
 				{/if}
 			{/snippet}

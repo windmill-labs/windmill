@@ -1,4 +1,4 @@
-import type { Job, OpenFlow } from '$lib/gen'
+import type { Flow, Job, OpenFlow } from '$lib/gen'
 import type { History } from '$lib/history.svelte'
 import type { Writable } from 'svelte/store'
 import type ScriptEditorDrawer from './content/ScriptEditorDrawer.svelte'
@@ -44,18 +44,12 @@ export type ExtendedOpenFlow = OpenFlow & {
 	job_token_scopes?: string[] | null
 }
 
-export type FlowInputEditorState = {
-	selectedTab:
-		| 'inputEditor'
-		| 'history'
-		| 'savedInputs'
-		| 'json'
-		| 'captures'
-		| 'firstStepInputs'
-		| undefined
-	editPanelSize: number | undefined
-	payloadData: Record<string, any> | undefined
-}
+export type FlowInputSourceRequest =
+	| { action: 'fill' | 'import'; payloadData?: Record<string, any> }
+	| { action: 'schema' }
+	| { action: 'values' }
+
+export type FlowInputEditorState = FlowInputSourceRequest | { action: 'add' } | undefined
 
 export type CurrentEditor =
 	| ((
@@ -76,6 +70,28 @@ export type CurrentEditor =
 	| undefined
 
 export type FlowEditorContext = {
+	overview?: {
+		deployed: () => boolean
+		deployedFlow: () => Partial<Flow> | undefined
+		version: () => number | undefined
+		draftBase: () => string | undefined
+		compare: () => void
+		canCompare: () => boolean
+		// The flow's page only: what its next runs start with, besides the inputs.
+		runOptions?: { summary: () => string | undefined; edit: () => void }
+		/** The flow's page only: called when the Inputs form's values change. */
+		inputsChanged?: () => void
+	}
+	start?: {
+		prompt: string
+		exampleHint?: string
+		welcome: () => boolean
+		manual: () => boolean
+		canAddInput: () => boolean
+		openEditor: () => void
+		openPicker?: () => void
+		aiSource: () => import('../sessions/OpenInSessionButton.svelte').OpenInSessionSource | undefined
+	}
 	selectionManager: SelectionManager
 	currentEditor: Writable<CurrentEditor>
 	previewArgs: StateStore<Record<string, any>>
@@ -114,6 +130,9 @@ export type FlowEditorContext = {
 	// that agent's own path, so `pathStore` alone cannot say whether a step belongs to a flow or to
 	// an agent being edited — a flow and a resource may share a path string.
 	agentEditorHost?: () => string | undefined
+	// Set by the flow's own page, which hosts these panels for the deployed flow: nothing in it is
+	// edited, and what the editor calls a test is a run there.
+	detailPage?: boolean
 }
 
 export type FlowGraphAssetContext = StateStore<{
@@ -148,7 +167,7 @@ export type OutputViewerJob =
  *  A mounted host calls `claim` (keeping the returned unregister for teardown), which
  *  hides FlowEditor's fallback strip. */
 export type FlowPanelDetachContext = {
-	claim: () => () => void
+	claim: (historyHost?: HTMLDivElement) => () => void
 	/** True while the detached modal is open. Its chrome lives in the panel's card header,
 	 *  so the modal draws no header of its own. */
 	modalOpen: () => boolean

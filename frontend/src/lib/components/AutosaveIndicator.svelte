@@ -258,7 +258,6 @@
 
 <div
 	class="autosave-indicator-wrap relative flex items-center gap-1.5 text-primary shrink-0 rounded-md"
-	aria-label="Autosave status"
 >
 	{#if flashActive}
 		<!-- Keyed on `flashKey` so re-triggering remounts and replays the animation. -->
@@ -274,6 +273,12 @@
 	{/if}
 	<Popover
 		bind:isOpen={popoverOpen}
+		triggerAttrs={{
+			'aria-label': 'Autosave status',
+			title: syncState === 'failed'
+				? `Save failed${failureMessage ? `: ${failureMessage}` : ''} — click for details`
+				: 'Autosave status'
+		}}
 		placement="bottom-end"
 		usePointerDownOutside
 		closeOnOutsideClick
@@ -283,9 +288,6 @@
 				class="relative rounded-md p-1.5 hover:bg-surface-hover cursor-pointer {reserveLabel
 					? 'box-content flex h-4 w-4 items-center justify-center'
 					: ''}"
-				title={syncState === 'failed'
-					? `Save failed${failureMessage ? `: ${failureMessage}` : ''} — click for details`
-					: undefined}
 			>
 				{#if editingOtherUserDraft}
 					<!-- Viewing another user's draft: not saved, distinct from the saved check-mark. -->
@@ -389,14 +391,14 @@
 			<span
 				class="col-start-1 row-start-1 whitespace-nowrap {labelIsError
 					? 'text-red-500 font-semibold'
-					: 'text-secondary'}">{label}</span
+					: 'text-primary'}">{label}</span
 			>
 		</span>
 	{:else if label}
 		<span
 			class="{compact ? 'sr-only' : 'relative'} text-2xs pr-1.5 {labelIsError
 				? 'text-red-500 font-semibold'
-				: 'text-secondary'}">{label}</span
+				: 'text-primary'}">{label}</span
 		>
 	{/if}
 </div>

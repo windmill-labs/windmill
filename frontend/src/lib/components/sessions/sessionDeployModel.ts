@@ -1,6 +1,7 @@
 import type { UserDraftItemKind } from '$lib/gen'
 import type { DraftItem } from '$lib/workspaceDrafts.svelte'
 import type { Kind } from '$lib/utils_deployable'
+import { isMintedDraftPath, isWorkspaceItemPath, nameFromSummary } from '$lib/itemPath'
 import { foldedIntoPipelineRow, maskKey } from './modifiedItemsMask'
 
 // Unified item model for the session Review & Deploy surface. This is the pure,
@@ -56,6 +57,7 @@ export interface DeployItem {
 	/** Friendly path for display; storage `path` stays the op/edit key. */
 	displayPath: string
 	summary?: string
+	draftSavedAt?: string
 	/** Deployed with no pending draft — the terminal state. */
 	done: boolean
 	hasDraft: boolean
@@ -69,6 +71,22 @@ export interface DeployItem {
 	rawApp: boolean
 	/** A resource draft that is an AI agent's; unknown for a row with no draft. */
 	agent?: boolean
+}
+
+function needsFlowPath(item: DeployItem): boolean {
+	return item.draftOnly && item.deployKind === 'flow' && isMintedDraftPath(item.displayPath)
+}
+
+export function suggestedFlowPath(item: DeployItem): string | undefined {
+	if (!needsFlowPath(item)) return undefined
+	return item.displayPath.replace(/[^/]+$/, nameFromSummary(item.summary ?? ''))
+}
+
+export function deployItemLabel(item: DeployItem): string {
+	if (needsFlowPath(item)) {
+		return item.summary?.trim() || 'Flow draft'
+	}
+	return item.displayPath
 }
 
 export interface BuildInput {
@@ -107,6 +125,7 @@ export function buildDeployItems(input: BuildInput): DeployItem[] {
 			path: it.path,
 			displayPath: it.draft_path ?? it.path,
 			summary: it.summary,
+			draftSavedAt: it.created_at,
 			done: false,
 			hasDraft: true,
 			draftOnly: it.draft_only,
@@ -260,20 +279,28 @@ export interface DeployPlanEntry {
 	op: Exclude<DeployOp, 'none'>
 	draftKind: UserDraftItemKind
 	path: string
+	deployPath?: string
+	expectedFlowDraftAt?: string
 	draftOnly: boolean
 	rawApp: boolean
 	legacy: boolean
 }
 
 /** Concrete util arguments for deploying one item's draft into the session
- *  workspace. Returns undefined for deployed (terminal) rows. Mirrors actionFor. */
-export function deployPlanFor(item: DeployItem): DeployPlanEntry | undefined {
+ *  workspace. Only a new flow with a generated name takes a path override. */
+export function deployPlanFor(item: DeployItem, deployPath?: string): DeployPlanEntry | undefined {
 	if (!item.hasDraft) return undefined
+	if (needsFlowPath(item)) {
+		if (!deployPath || !isWorkspaceItemPath(deployPath) || isMintedDraftPath(deployPath))
+			return undefined
+	} else if (deployPath !== undefined) return undefined
 	return {
 		key: item.key,
 		op: 'deploy_draft',
 		draftKind: item.draftKind,
 		path: item.path,
+		deployPath,
+		expectedFlowDraftAt: deployPath ? item.draftSavedAt : undefined,
 		draftOnly: item.draftOnly,
 		rawApp: item.rawApp,
 		legacy: item.legacy

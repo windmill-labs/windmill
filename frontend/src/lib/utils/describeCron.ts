@@ -29,25 +29,46 @@ function dayNumber(token: string): number | undefined {
 	if (t in DAY_ALIASES) return DAY_ALIASES[t]
 	if (!isNum(t)) return undefined
 	const n = Number(t)
-	return n >= 0 && n <= 7 ? n % 7 : undefined
+	return n >= 0 && n <= 7 ? n : undefined
 }
 
 /** `1-5`, `MON-FRI`, `1,3,5`, `6` → sorted day numbers; undefined for anything else. */
 function days(field: string): number[] | undefined {
 	const out = new Set<number>()
 	for (const part of field.split(',')) {
-		const [from, to] = part.split('-')
+		const [from, to, extra] = part.split('-')
+		if (extra !== undefined) return undefined
 		const a = dayNumber(from)
 		if (a === undefined) return undefined
 		if (to === undefined) {
-			out.add(a)
+			out.add(a % 7)
 			continue
 		}
-		const b = dayNumber(to)
+		// Croner reads SUN as 7 at the end of a range. Normalize only after expanding it.
+		const b = to.toUpperCase() === 'SUN' ? 7 : dayNumber(to)
 		if (b === undefined || b < a) return undefined
-		for (let d = a; d <= b; d++) out.add(d)
+		for (let d = a; d <= b; d++) out.add(d % 7)
 	}
 	return [...out].sort()
+}
+
+/** Only expressions the flow editor can change without losing a timing constraint. */
+export function parseWeeklySchedule(cron: string) {
+	const [second, minute, hour, dom, month, dow, ...extra] = formatCron(cron.trim()).split(/\s+/)
+	if (
+		extra.length ||
+		second !== '0' ||
+		!/^\d{1,2}$/.test(minute) ||
+		Number(minute) > 59 ||
+		!/^\d{1,2}$/.test(hour) ||
+		Number(hour) > 23 ||
+		dom !== '*' ||
+		month !== '*'
+	)
+		return undefined
+	const selected = dow === '*' ? DAY_NAMES.map((_, i) => i) : days(dow)
+	if (!selected?.length) return undefined
+	return { time: `${hour.padStart(2, '0')}:${minute.padStart(2, '0')}`, days: selected }
 }
 
 function listDays(ds: number[]): string {
@@ -68,6 +89,7 @@ function listDays(ds: number[]): string {
  * at the end the way the schedule editor saves it (`formatCron`).
  */
 export function describeCron(cron: string): string | undefined {
+	if (!cron.trim()) return undefined
 	const fields = formatCron(cron.trim()).split(/\s+/)
 	if (fields.length !== 6) return undefined
 	const [sec, min, hour, dom, month, dow] = fields

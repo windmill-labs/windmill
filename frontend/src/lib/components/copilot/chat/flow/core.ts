@@ -458,7 +458,7 @@ export const flowTools: Tool<FlowAIChatHelpers>[] = [
 					error: 'AI agent steps cannot be tested from this chat'
 				})
 				throw new Error(
-					'AI agent steps cannot be tested from this chat. Test it from the step\'s "Test this step" tab.'
+					'AI agent steps cannot be tested from this chat. Test it with the "Test step" button of the step\'s panel.'
 				)
 			}
 

@@ -1,17 +1,19 @@
 <script lang="ts">
-	import { Menu, Menubar, MenuItem, MeltButton } from '$lib/components/meltComponents'
-	import { ListFilter, Lock, LockOpen } from 'lucide-svelte'
-	import Popover from '$lib/components/Popover.svelte'
-	import { twMerge } from 'tailwind-merge'
-	import VirtualList from '@tutorlatin/svelte-tiny-virtual-list'
+	import { MeltButton } from '$lib/components/meltComponents'
+	import { ChevronDown, ListFilter, Lock } from 'lucide-svelte'
+	import { Button } from '$lib/components/common'
+	import RunItemMenu from '../RunItemMenu.svelte'
 	import type { OnSelectedIteration } from '$lib/components/graph/graphBuilder.svelte'
-	import { untrack } from 'svelte'
-	import TextInput from '$lib/components/text_input/TextInput.svelte'
+	import { getFlowRunStatusContext } from '$lib/components/graph/flowRunStatus.svelte'
+	import { getContext } from 'svelte'
+	import type { FlowStatusViewerContext } from '$lib/components/graph'
 	import { logIterationLabel } from '../iterationLabelTelemetry'
+	import { getFlowTestSession } from '../testing/flowTestSession.svelte'
 
 	interface Props {
 		id: string
 		moduleId: string
+		keptSteps?: ReadonlySet<string>
 		flowJobs: string[] | undefined
 		flowJobsSuccess: (boolean | undefined)[] | undefined
 		flowJobsLabels?: (string | null)[] | undefined
@@ -19,6 +21,8 @@
 		selectedManually: boolean | undefined
 		onSelectedIteration?: OnSelectedIteration
 		showIcon?: boolean
+		positionText?: string
+		member?: { label: string; scope: 'Iteration' | 'Branch' }
 	}
 
 	let {
@@ -30,203 +34,106 @@
 		selectedManually,
 		onSelectedIteration,
 		moduleId,
+		keptSteps,
+		positionText,
+		member,
 		showIcon = true
 	}: Props = $props()
 
-	let filter: string = $state('')
-	function onKeydown(event: KeyboardEvent) {
-		if (event.key !== 'Enter' || !flowJobs) {
-			return
-		}
-		const n = Number(filter.trim())
-		const byNumber = Number.isInteger(n) && n > 0 && n <= flowJobs.length
-		const index = byNumber ? n - 1 : items[0]?.index
-		if (index == undefined) {
-			return
-		}
-		event.preventDefault()
-		logIfSearchedByLabel()
-		onSelectedIteration?.({
-			index,
-			id: flowJobs[index],
-			manuallySet: true,
-			moduleId: moduleId
-		})
-		menu?.close()
+	const unit = $derived(member?.scope ?? 'Iteration')
+	const plural = $derived(unit === 'Branch' ? 'branches' : 'iterations')
+	const session = getFlowTestSession()
+	const graph = getFlowRunStatusContext()
+	const viewer = getContext<FlowStatusViewerContext | undefined>('FlowStatusViewer')
+	const allKept = $derived((keptSteps ?? graph?.keptSteps ?? session?.keptSteps)?.has(moduleId))
+	const keptJobs = $derived((viewer?.resumed() ?? session?.resumed)?.kept)
+	const selectedIndex = $derived(selected === -1 ? (flowJobs?.length ?? 0) - 1 : selected)
+
+	function status(id: string, index: number) {
+		if (allKept || keptJobs?.has(id)) return 'Kept'
+		const success = flowJobsSuccess?.[index]
+		return success == null ? 'Pending' : success ? 'Succeeded' : 'Failed'
 	}
 
-	let hasLabels = $derived(flowJobsLabels?.some((l) => l) ?? false)
-
-	function logIfSearchedByLabel() {
-		const query = filter.trim()
-		if (hasLabels && query != '' && !/^\d+$/.test(query)) logIterationLabel('searched')
-	}
-
-	let buttonHover = $state(false)
-	let menu: Menu | undefined = $state(undefined)
-
-	let items: {
-		id: string
-		success: boolean | undefined
-		label: string | undefined
-		index: number
-	}[] = $state([])
-	function updateItems() {
-		const query = filter.trim().toLowerCase()
-		items = (flowJobs ?? [])
-			.map((v, i) => {
-				return {
-					id: v,
-					success: flowJobsSuccess?.[i],
-					label: flowJobsLabels?.[i] ?? undefined,
-					index: i
-				}
-			})
-			.filter((v) => {
-				return (
-					query == '' ||
-					(v.index + 1).toString().includes(query) ||
-					(v.label?.toLowerCase().includes(query) ?? false)
-				)
-			})
-	}
-
-	let isOpen = $state(false)
-
-	$effect(() => {
-		filter
-		isOpen && flowJobs && untrack(() => updateItems())
+	const selectedStatus = $derived.by(() => {
+		const id = flowJobs?.[selectedIndex]
+		if (!positionText || !id) return
+		const current = status(id, selectedIndex)
+		const job = graph?.flowJob
+		const failedRun = job?.type === 'CompletedJob' && !job.success && !job.canceled
+		if (
+			current === 'Kept' ||
+			flowJobsSuccess?.includes(false) ||
+			(failedRun && current === 'Succeeded')
+		)
+			return current
 	})
+
+	function entries() {
+		return (
+			flowJobs?.map((id, index) => ({
+				id,
+				label: flowJobsLabels?.[index],
+				status: status(id, index)
+			})) ?? []
+		)
+	}
+
+	function onChoose(id: string, index: number, query: string) {
+		if (unit === 'Iteration' && query && !/^#?\d+$/.test(query) && flowJobsLabels?.some(Boolean))
+			logIterationLabel('searched')
+		onSelectedIteration?.({ index, id, manuallySet: true, moduleId })
+	}
 </script>
 
 {#if selectedManually && flowJobsSuccess?.some((x) => x == undefined || x == null)}
-	<Popover class="absolute top-1.5 right-12 cursor-pointer">
-		<!-- svelte-ignore a11y_click_events_have_key_events -->
-		<!-- svelte-ignore a11y_no_static_element_interactions -->
-		<div
-			onmouseenter={() => (buttonHover = true)}
-			onmouseleave={() => (buttonHover = false)}
-			onclick={(e) => {
-				buttonHover = false
-				onSelectedIteration?.({ manuallySet: false, moduleId: moduleId })
-			}}
-		>
-			{#if buttonHover}
-				<LockOpen class="text-primary" size={14} />
-			{:else}
-				<Lock class="text-primary" size={12} />
-			{/if}
-		</div>
-		{#snippet text()}
-			<span>
-				The iteration picked is locked. Click to unlock to pick automatically new iterations.
-			</span>
-		{/snippet}
-	</Popover>
+	<Button
+		variant="subtle"
+		unifiedSize="2xs"
+		iconOnly
+		startIcon={{ icon: Lock }}
+		title={`Follow new ${plural} automatically`}
+		wrapperClasses={positionText || member ? '' : 'absolute top-1.5 right-12'}
+		onClick={() => onSelectedIteration?.({ manuallySet: false, moduleId })}
+	/>
 {/if}
 
-<Menubar>
-	{#snippet children({ createMenu })}
-		<Menu
-			on:open={() => {
-				isOpen = true
-				updateItems()
-			}}
-			on:close={() => {
-				isOpen = false
-			}}
-			{createMenu}
-			placement="bottom"
-			bind:this={menu}
-			usePointerDownOutside
+<RunItemMenu {unit} count={flowJobs?.length ?? 0} {entries} {selectedIndex} {onChoose}>
+	{#snippet trigger(builder)}
+		<MeltButton
+			title={member?.label || flowJobsLabels?.[selectedIndex] || 'Pick an iteration'}
+			id={`flow-editor-iteration-picker-${id}`}
+			type="button"
+			class={member
+				? 'flex min-w-0 max-w-full items-center gap-1 rounded-md px-1 py-1 text-xs font-medium text-emphasis hover:bg-surface-hover focus-visible:ring-2 focus-visible:ring-accent'
+				: positionText
+					? 'inline-flex min-w-0 items-center gap-1 rounded-md border bg-surface-tertiary px-2 py-1 text-xs text-primary hover:bg-surface-hover focus-visible:ring-2 focus-visible:ring-accent'
+					: 'flex h-6 min-w-10 items-center justify-center gap-1 rounded-md border bg-surface-tertiary px-1 text-xs font-medium text-primary hover:bg-surface-hover focus-visible:ring-2 focus-visible:ring-accent'}
+			meltElement={builder}
 		>
-			{#snippet triggr({ trigger })}
-				<MeltButton
-					title={(selected >= 0 && flowJobsLabels?.[selected]) || 'Pick an iteration'}
-					id={`flow-editor-iteration picker-${id}`}
-					type="button"
-					class={twMerge(
-						'text-xs bg-surface border-[1px] border-gray-300 dark:border-gray-500 focus:outline-none',
-						'hover:bg-surface-hover focus:ring-4 focus:ring-surface-selected font-medium rounded-sm w-[40px] gap-1 h-[20px]',
-						'flex items-center justify-center text-secondary'
-					)}
-					meltElement={trigger}
-				>
-					#{selected == -1 ? '?' : selected + 1}
-					{#if showIcon}
-						<ListFilter size={15} />
-					{/if}
-				</MeltButton>
-			{/snippet}
-
-			{#snippet children({ item: childrenItem })}
-				<div class={twMerge('flex flex-col px-1', hasLabels ? 'w-64' : '')}>
-					<TextInput
-						bind:value={filter}
-						size="xs"
-						inputProps={{
-							onkeydown: onKeydown,
-							placeholder: hasLabels ? 'Iteration # or label' : 'Iteration #'
-						}}
-					/>
-
-					<div class="max-h-[300px]">
-						{#key items}
-							{#if items.length > 0}
-								<VirtualList height={300} width="100%" itemCount={items.length} itemSize={24}>
-									{#snippet header()}{/snippet}
-									{#snippet footer()}{/snippet}
-									{#snippet item({ index: idx, style })}
-										<div {style}>
-											<MenuItem
-												class={twMerge(
-													'text-primary text-xs w-full text-left py-1 pl-2 hover:bg-surface-hover whitespace-nowrap flex flex-row gap-2 items-center',
-													'data-[highlighted]:bg-surface-hover',
-													items[idx].index == selected ? 'bg-surface-selected' : ''
-												)}
-												onClick={() => {
-													logIfSearchedByLabel()
-													onSelectedIteration?.({
-														moduleId: moduleId,
-														index: items[idx].index,
-														id: items[idx].id,
-														manuallySet: true
-													})
-													menu?.close()
-												}}
-												item={childrenItem}
-											>
-												<span
-													class="inline-block w-2 h-2 rounded-full shrink-0 {items[idx].success ===
-													true
-														? 'bg-green-500'
-														: items[idx].success === false
-															? 'bg-red-500'
-															: 'bg-yellow-400'}"
-												></span>
-												#{items[idx].index + 1}
-												{#if items[idx].label}
-													<span class="truncate text-secondary" title={items[idx].label}
-														>{items[idx].label}</span
-													>
-												{/if}
-											</MenuItem>
-										</div>
-									{/snippet}
-								</VirtualList>
-							{:else}
-								<div class="text-xs text-tertiary py-2 px-2">No iterations</div>
-							{/if}
-						{/key}
-
-						<!-- {#each flowJobs ?? [] as id, idx (id)}
-								{#if filter == undefined || (idx + 1).toString().includes(filter.toString())}
-
-								{/if}
-							{/each} -->
-					</div>
-				</div>
-			{/snippet}
-		</Menu>
+			<span class="sr-only">Choose {unit.toLowerCase()}, viewing </span>
+			{#if member}
+				<span class="min-w-0 truncate">{member.label}</span>
+				<ChevronDown size={16} class="shrink-0" />
+			{:else}
+				{#if positionText && flowJobsLabels?.[selectedIndex]}
+					<span class="max-w-28 truncate font-medium text-primary"
+						>{flowJobsLabels[selectedIndex]}</span
+					>
+				{/if}
+				<span>
+					#{selectedIndex < 0 ? '?' : selectedIndex + 1}{positionText ? ` ${positionText}` : ''}
+				</span>
+				{#if positionText}
+					<ChevronDown size={16} class="shrink-0" />
+				{:else if showIcon}
+					<ListFilter size={15} />
+				{/if}
+			{/if}
+			{#if selectedStatus}<span class="sr-only">{selectedStatus}</span>{/if}
+		</MeltButton>
 	{/snippet}
-</Menubar>
+</RunItemMenu>
+{#if selectedStatus}
+	<span class="text-xs text-primary" aria-hidden="true">{selectedStatus}</span>
+{/if}

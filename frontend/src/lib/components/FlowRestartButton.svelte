@@ -1,7 +1,8 @@
 <script lang="ts">
-	import { Badge, Button } from './common'
+	import { Badge, Button, ButtonType } from './common'
+	import { twMerge } from 'tailwind-merge'
 	import Popover from './meltComponents/Popover.svelte'
-	import { ChevronDown, Play, RefreshCw } from 'lucide-svelte'
+	import { ChevronDown, Play } from 'lucide-svelte'
 	import ToggleButtonGroup from './common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from './common/toggleButton-v2/ToggleButton.svelte'
 	import Toggle from './Toggle.svelte'
@@ -31,7 +32,8 @@
 		variant?: 'default' | 'accent'
 		unifiedSize?: 'xs' | 'sm' | 'md' | 'lg'
 		/** `link` renders the trigger as inline text, for use inside a sentence. */
-		triggerStyle?: 'button' | 'link'
+		triggerStyle?: 'button' | 'link' | 'compact'
+		stepSummary?: string
 		/**
 		 * For nested-step restarts: path of ancestor containers from the top-level
 		 * step down to the leaf. When provided, the LAST entry's step_id is the
@@ -92,6 +94,7 @@
 		variant = 'default',
 		unifiedSize = 'md',
 		triggerStyle = 'button',
+		stepSummary,
 		nestedPath = undefined,
 		nestedTopStepId = undefined,
 		nestedTopBranchOrIterationN = undefined,
@@ -110,8 +113,18 @@
 			: selectedJobStep
 	)
 
+	const restartPoint = $derived(stepSummary || `step ${displayStepId}`)
 	const restartTitle = $derived(
-		`Re-start this flow from step ${displayStepId} (included).${enterpriseOnly ? ' This is a feature only available in enterprise edition.' : ''}`
+		`Run ${restartPoint} and the steps after it again.${enterpriseOnly ? ' Requires Enterprise Edition.' : ''}`
+	)
+	const triggerClass = $derived(
+		twMerge(
+			'inline-flex items-center gap-1 whitespace-nowrap rounded-md text-xs focus-visible:ring-2 disabled:text-disabled',
+			ButtonType.VariantStyles[variant],
+			ButtonType.UnifiedSizingClasses[triggerStyle === 'compact' ? 'xs' : unifiedSize],
+			ButtonType.UnifiedHeightClasses[unifiedSize],
+			ButtonType.UnifiedFontSizes[unifiedSize]
+		)
 	)
 
 	// Sentinel value meaning "use the same version as the original run" (backend receives undefined)
@@ -186,10 +199,9 @@
 		})
 		return out
 	})
-	// A link has no button of its own to restart on click: it always opens the
-	// popover, whose Restart button then acts as the confirmation.
+	// Only the standalone button can restart directly.
 	const needsPopup = $derived(
-		triggerStyle === 'link' ||
+		triggerStyle !== 'button' ||
 			!!flowPath ||
 			iterationFields.length > 0 ||
 			selectedJobStepType !== 'single'
@@ -197,6 +209,8 @@
 	let selectedFlowVersion: number = $state(RUN_VERSION_SENTINEL)
 	let flowVersions: Array<FlowVersion> = $state([])
 	let loadingVersions: boolean = $state(false)
+	let restarting = $state(false)
+	let restartHeading: HTMLParagraphElement | undefined = $state()
 	let versionsLoaded: boolean = $state(false)
 	let runVersionInList: boolean = $state(false)
 
@@ -259,7 +273,8 @@
 		return `${name} - ${new Date(version.created_at).toLocaleString()}`
 	}
 
-	function handleRestart() {
+	async function handleRestart() {
+		if (disabled || loadingVersions || restarting) return
 		if (onRestart) {
 			onRestart(
 				selectedJobStep,
@@ -268,9 +283,15 @@
 				failedOnly,
 				failedOnly && fromFailedStep
 			)
-		} else {
-			const flowVersion = getFlowVersionForRestart()
-			restartFlow(selectedJobStep, branchOrIterationN, flowVersion)
+			return
+		}
+		restarting = true
+		try {
+			await restartFlow(selectedJobStep, branchOrIterationN, getFlowVersionForRestart())
+		} catch (error) {
+			sendUserToast('Failed to restart flow', true)
+		} finally {
+			restarting = false
 		}
 	}
 </script>
@@ -281,7 +302,7 @@
 		{#if loadingVersions}
 			<div class="text-xs text-secondary">Loading versions...</div>
 		{:else if flowVersions.length > 0}
-			<select bind:value={selectedFlowVersion} class="w-full text-xs">
+			<select bind:value={selectedFlowVersion} class="w-full truncate pr-7 text-xs">
 				{#if flowVersionId && !runVersionInList}
 					<option value={RUN_VERSION_SENTINEL}>Same as run (v{flowVersionId})</option>
 				{/if}
@@ -289,11 +310,7 @@
 					{@const isLatest = i === 0}
 					{@const isSameAsRun = flowVersionId !== undefined && version.id === flowVersionId}
 					<option value={version.id}>
-						{formatVersionLabel(version)}{isSameAsRun
-							? ' (Same as run)'
-							: isLatest
-								? ' (Latest)'
-								: ''}
+						{isSameAsRun ? 'Same as run · ' : isLatest ? 'Latest · ' : ''}{formatVersionLabel(version)}
 					</option>
 				{/each}
 			</select>
@@ -302,30 +319,17 @@
 		{/if}
 	</label>
 {/snippet}
-{#snippet restartTriggerButton(usePlayIcon: boolean)}
-	{#if triggerStyle === 'link'}
-		<!-- The popover trigger is already a <button>; nesting another is invalid. -->
-		<span class="underline hover:no-underline" title={restartTitle}>Restart from this step</span>
-	{:else}
-		{@render restartButton(usePlayIcon)}
-	{/if}
-{/snippet}
-{#snippet restartButton(usePlayIcon: boolean)}
+
+{#if !needsPopup}
 	<Button
 		title={restartTitle}
 		{variant}
 		{unifiedSize}
-		{disabled}
-		startIcon={{ icon: usePlayIcon ? Play : RefreshCw }}
-		endIcon={needsPopup ? { icon: ChevronDown } : undefined}
-		nonCaptureEvent={!usePlayIcon || !!flowPath}
-		onClick={() => {
-			if (usePlayIcon && !flowPath) {
-				handleRestart()
-			}
-		}}
+		disabled={disabled || restarting}
+		startIcon={{ icon: Play }}
+		onClick={handleRestart}
 	>
-		Re-start from
+		Restart from
 		<Badge baseClass="ml-1" color="indigo">
 			{displayStepId}
 		</Badge>
@@ -333,20 +337,13 @@
 			(EE)
 		{/if}
 	</Button>
-{/snippet}
-
-{#if !needsPopup}
-	{@render restartTriggerButton(true)}
 {:else}
 	<Popover
 		floatingConfig={{ strategy: 'absolute', placement: 'bottom-start' }}
-		disablePopup={!needsPopup}
-		triggerAttrs={{
-			'aria-label':
-				triggerStyle === 'link'
-					? `Restart from this step (${displayStepId})`
-					: `Re-start from ${displayStepId}`
-		}}
+		{disabled}
+		openFocus={() => restartHeading ?? null}
+		class={triggerStyle === 'link' ? 'underline hover:no-underline' : triggerClass}
+		triggerAttrs={{ 'aria-label': `Restart from ${restartPoint}`, title: restartTitle }}
 		on:openChange={(e) => {
 			if (e.detail) {
 				loadFlowVersions()
@@ -355,10 +352,20 @@
 		}}
 	>
 		{#snippet trigger()}
-			{@render restartTriggerButton(selectedJobStepType === 'single')}
+			{#if triggerStyle === 'link'}
+				Restart from this step
+			{:else}
+				{triggerStyle === 'compact' ? 'Restart' : 'Restart from'}
+				{#if enterpriseOnly && disabled}(EE){/if}
+				<ChevronDown size={ButtonType.UnifiedIconSizes[unifiedSize]} />
+			{/if}
 		{/snippet}
 		{#snippet content()}
-			<div class="flex flex-col gap-4 text-primary p-4 w-80">
+			<div class="flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-4 p-4 text-primary">
+				<div class="flex flex-col gap-1">
+					<p class="text-sm font-semibold text-emphasis break-words" tabindex="-1" bind:this={restartHeading}>Restart from {restartPoint}</p>
+					<p class="text-xs text-secondary">This can repeat actions that already ran.</p>
+				</div>
 				{#if selectedJobStepType === 'forloop'}
 					{@const topCount = iterationCounts?.[selectedJobStep] ?? 0}
 					<label>
@@ -464,7 +471,7 @@
 				{#if flowPath}
 					{@render flowVersionSelector()}
 				{/if}
-				<Button variant="accent" onClick={handleRestart}>Restart</Button>
+				<Button variant="accent" unifiedSize="md" loading={restarting} disabled={loadingVersions || restarting} onClick={handleRestart}>Restart</Button>
 			</div>
 		{/snippet}
 	</Popover>

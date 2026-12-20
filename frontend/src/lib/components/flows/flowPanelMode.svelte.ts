@@ -6,7 +6,7 @@ import { resolvePanelMode, type FlowPanelMode, type FlowPanelPreference } from '
  * as the editor is open, so every flow opens on `auto` and a pin is a deliberate act each
  * time.
  */
-export function useFlowPanelMode(opts: { enabled: () => boolean }) {
+export function useFlowPanelMode(opts: { enabled: () => boolean; breakpoint?: number }) {
 	let preference = $state<FlowPanelPreference>('auto')
 	let width = $state(0)
 
@@ -18,7 +18,12 @@ export function useFlowPanelMode(opts: { enabled: () => boolean }) {
 			preference = next
 		},
 		get mode(): FlowPanelMode {
-			return resolvePanelMode({ enabled: opts.enabled(), preference, width })
+			return resolvePanelMode({
+				enabled: opts.enabled(),
+				preference,
+				width,
+				breakpoint: opts.breakpoint
+			})
 		},
 		/**
 		 * Whether `mode` reflects a real layout. Until the first measurement lands, `mode` is

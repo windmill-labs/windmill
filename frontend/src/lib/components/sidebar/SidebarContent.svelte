@@ -516,6 +516,7 @@
 				<Menu
 					{createMenu}
 					usePointerDownOutside
+					triggerAsChild
 					placement={rail ? 'right-start' : 'bottom-start'}
 					class="h-[30px]"
 				>

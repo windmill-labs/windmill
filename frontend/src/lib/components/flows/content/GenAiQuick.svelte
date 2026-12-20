@@ -1,45 +1,27 @@
 <script lang="ts">
-	import HostWindow from '$lib/components/common/HostWindow.svelte'
-	import { createBubbler } from 'svelte/legacy'
-
-	const bubble = createBubbler()
 	import { Wand2 } from 'lucide-svelte'
-	import { createEventDispatcher } from 'svelte'
+	import { Button } from '$lib/components/common'
 
-	interface Props {
-		funcDesc: string
-		selected: boolean
-		lang: string
-		onHover?: () => void
-	}
-
-	let { funcDesc, selected, lang, onHover = undefined }: Props = $props()
-	const dispatch = createEventDispatcher()
-
-	const onKeyDown = (e: KeyboardEvent) => {
-		if (selected && e.key === 'Enter') {
-			e.preventDefault()
-			dispatch('click')
-		}
-	}
+	let { onGenerate }: { onGenerate: (language: 'bun' | 'python3') => void } = $props()
 </script>
 
-<HostWindow onkeydown={onKeyDown} />
-<button
-	class="px-3 py-2 gap-2 w-full text-left flex flex-row items-center transition-all rounded-md {selected
-		? 'bg-surface-hover'
-		: onHover
-			? ''
-			: 'hover:bg-surface-hover'}"
-	onclick={bubble('click')}
-	onmousemove={() => onHover?.()}
+<div
+	class="flex flex-wrap gap-1 items-center px-2 py-1 border-t"
+	role="group"
+	aria-label="Generate a script with AI"
 >
-	<Wand2 size={14} class="text-ai" />
-
-	<span class="grow truncate text-left text-2xs text-primary font-normal">
-		Generate "{funcDesc}" in {lang}
-	</span>
-	{#if selected}
-		<kbd class="!text-xs">&crarr;</kbd>
-	{/if}
-</button>
+	<Wand2 size={16} class="text-ai max-sm:hidden" />
+	<span class="text-xs text-primary mr-auto">Generate with AI</span>
+	<div class="flex gap-1">
+		<Button
+			unifiedSize="sm"
+			aria-label="Generate TypeScript with AI"
+			onClick={() => onGenerate('bun')}>TypeScript</Button
+		>
+		<Button
+			unifiedSize="sm"
+			aria-label="Generate Python with AI"
+			onClick={() => onGenerate('python3')}>Python</Button
+		>
+	</div>
+</div>

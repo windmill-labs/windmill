@@ -24,7 +24,7 @@
 	import { sendUserToast } from '$lib/toast'
 	import { appendViewToken } from '$lib/viewToken'
 	import { apiPath } from '$lib/apiPathParams'
-	import { Badge, Button, Drawer, DrawerContent } from './common'
+	import { Badge, Button, Drawer, DrawerContent, Section } from './common'
 	import {
 		ClipboardCopy,
 		Download,
@@ -47,6 +47,7 @@
 	import ObjectViewer from './propertyPicker/ObjectViewer.svelte'
 	import S3FilePicker from './S3FilePicker.svelte'
 	import Alert from './common/alert/Alert.svelte'
+	import { isHeaderRow, isTableCol, isTableRow, isTableRowObject } from './table/tableShape'
 	import AutoDataTable from './table/AutoDataTable.svelte'
 	import Markdown from 'svelte-exmarkdown'
 	import { markdownPlugins } from './markdownPlugins'
@@ -242,48 +243,6 @@
 		if (/\.(txt|log)$/i.test(key)) return 'text'
 		if (isMarkdownFile(key)) return 'markdown'
 		return undefined
-	}
-
-	function isTableRow(result: any): boolean {
-		return Array.isArray(result) && result.every((x) => Array.isArray(x))
-	}
-
-	function isTableCol(result: any, keys: string[]): boolean {
-		return (
-			!Array.isArray(result) &&
-			keys.map((k) => Array.isArray(result[k])).reduce((a, b) => a && b, true)
-		)
-	}
-
-	function isTableRowObject(json) {
-		// check array of objects (with possible a first row of headers)
-		const hasHeaders =
-			Array.isArray(json[0]) &&
-			json[0].length > 0 &&
-			json[0].length <= 50 &&
-			json[0].every((item) => typeof item === 'string')
-		return isTableRowObjectInner(json, hasHeaders)
-	}
-
-	function isTableRowObjectInner(json: any, hasHeaders: boolean) {
-		return (
-			Array.isArray(json) &&
-			json.length > (hasHeaders ? 1 : 0) &&
-			json.every((item, index) => {
-				if (hasHeaders && index === 0) {
-					return true
-				}
-				if (item && typeof item === 'object') {
-					let keys = Object.keys(item)
-					if (keys.length > 0 && !Array.isArray(item)) {
-						if (hasHeaders || keys.length <= 50) {
-							return true
-						}
-					}
-				}
-				return false
-			})
-		)
 	}
 
 	let largeObject: boolean | undefined = $state(undefined)
@@ -810,9 +769,7 @@
 		if (
 			Array.isArray(json) &&
 			json.length > 0 &&
-			Array.isArray(json[0]) &&
-			json[0].length > 0 &&
-			json[0].every((item) => typeof item === 'string')
+			isHeaderRow(json[0])
 		) {
 			const headers = json[0]
 			const rows: { [key: string]: string }[] = new Array(json.length - 1)
@@ -842,9 +799,7 @@
 		if (
 			Array.isArray(json) &&
 			json.length > 0 &&
-			Array.isArray(json[0]) &&
-			json[0].length > 0 &&
-			json[0].every((item) => typeof item === 'string')
+			isHeaderRow(json[0])
 		) {
 			return json[0]
 		}
@@ -881,9 +836,7 @@
 			// handle possible first row of headers
 			if (
 				input.length > 1 &&
-				Array.isArray(input[0]) &&
-				input[0].length > 0 &&
-				input[0].every((item) => typeof item === 'string')
+				isHeaderRow(input[0])
 			) {
 				const headers = input[0]
 				const rows = input.slice(1)
@@ -1260,7 +1213,10 @@
 	<div
 		class={twMerge(
 			'inline-highlight relative grow flex flex-col',
-			['plain', 'markdown'].includes(resultKind ?? '') ? 'min-h-0' : 'min-h-[160px]',
+			['plain', 'markdown'].includes(resultKind ?? '') ||
+				(growVertical && (resultKind === 'json' || resultKind === 'error'))
+				? 'min-h-0'
+				: 'min-h-[160px]',
 			growVertical ? '' : 'h-full'
 		)}
 	>
@@ -1422,22 +1378,25 @@
 							/>
 						{/await}
 					</div>
-				{:else if !forceJson && resultKind === 'plain'}<div class="h-full text-2xs"
-						><pre class="whitespace-pre-wrap"
-							>{typeof result === 'string' ? result : result?.['result']}</pre
-						>{#if !noControls && !loading}
-							<div class="flex">
-								<Button
-									on:click={() =>
-										copyToClipboard(typeof result === 'string' ? result : result?.['result'])}
-									variant="subtle"
-									unifiedSize="sm"
-									endIcon={{ icon: ClipboardCopy }}
-								>
-									Copy
-								</Button>
-							</div>
+				{:else if !forceJson && resultKind === 'plain'}
+					{@const text = typeof result === 'string' ? result : result?.['result']}
+					<div class="group/result flow-root h-full">
+						{#if !noControls && !loading}
+							<Button
+								onclick={() => copyToClipboard(text)}
+								variant="subtle"
+								unifiedSize="xs"
+								wrapperClasses="float-right ml-2 [@media(hover:hover)_and_(pointer:fine)]:opacity-0 group-hover/result:opacity-100 group-focus-within/result:opacity-100"
+								endIcon={{ icon: ClipboardCopy }}
+							>
+								Copy text
+							</Button>
 						{/if}
+						<pre
+							class="whitespace-pre-wrap break-words {growVertical
+								? 'text-sm text-emphasis'
+								: 'text-2xs'}">{text}</pre
+						>
 					</div>
 				{:else if !forceJson && resultKind === 'file'}
 					<div>
@@ -1448,14 +1407,26 @@
 						>
 					</div>
 				{:else if !forceJson && resultKind === 'error' && result?.error}
-					<div class="flex flex-col items-start">
-						<span class="text-red-500 pt-2 font-semibold !text-xs whitespace-pre-wrap"
-							>{#if result.error.name || result.error.message}{result.error.name}: {result.error
-									.message}{:else}{JSON.stringify(result.error, null, 4)}{/if}</span
-						>
-						<pre class="text-xs pt-2 whitespace-pre-wrap text-primary"
-							>{result.error.stack ?? ''}</pre
-						>
+					<div class="flex min-w-0 flex-col gap-2 pt-2 [overflow-wrap:anywhere]">
+						<span class="text-red-600 dark:text-red-300 font-semibold text-xs whitespace-pre-wrap">
+							{#if result.error.name || result.error.message}
+								{[result.error.name, result.error.message].filter(Boolean).join(': ')}
+							{:else}
+								{JSON.stringify(result.error, null, 4)}
+							{/if}
+						</span>
+						{#if result.error.stack}
+							<Section
+								small
+								compact
+								label="Stack trace"
+								collapsable
+								initiallyCollapsed={!!result.error.message && growVertical}
+								headerClass="text-primary font-normal"
+							>
+								<pre class="text-xs whitespace-pre-wrap text-primary">{result.error.stack}</pre>
+							</Section>
+						{/if}
 						{#if result.error?.extra}
 							<pre class="text-xs pt-2 whitespace-pre-wrap text-primary"
 								>{JSON.stringify(result.error.extra, null, 4)}</pre

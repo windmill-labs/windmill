@@ -17,7 +17,7 @@
 		pickScript
 	} from '$lib/components/flows/flowStateUtils.svelte'
 	import FlowInputs from './FlowInputs.svelte'
-	import { Alert } from '$lib/components/common'
+	import { Alert, Button } from '$lib/components/common'
 	import FlowInputsFlow from './FlowInputsFlow.svelte'
 	import FlowBranchesAllWrapper from './FlowBranchesAllWrapper.svelte'
 	import FlowBranchesOneWrapper from './FlowBranchesOneWrapper.svelte'
@@ -91,7 +91,7 @@
 				updated = true
 			}
 			if (updated) {
-				triggersState.triggers[primaryIndex].draftConfig = newCfg
+				triggersState.setDraftConfig(primaryIndex, newCfg)
 			}
 		}
 
@@ -251,11 +251,16 @@
 {:else if flowModule.value.type === 'branchone'}
 	{#if selectedId === `${flowModule?.id}-branch-default`}
 		<div class="h-full flex flex-col">
-			<FlowCard {noEditor} title="Default branch">
-				<div class="p-4">
-					<p class="text-xs text-tertiary">
-						Nothing to configure — this branch runs when none of the predicates match.
-					</p>
+			<FlowCard {noEditor} title="Otherwise">
+				<div class="flex flex-col items-start gap-3 p-4">
+					<p class="text-xs text-secondary">This branch runs when none of the conditions match.</p>
+					<Button
+						variant="default"
+						unifiedSize="sm"
+						onClick={() => selectionManager.selectId(flowModule.id, { openPanel: true })}
+					>
+						View conditions
+					</Button>
 				</div>
 			</FlowCard>
 		</div>

@@ -46,7 +46,7 @@ export function describeStep(step: string): LineInfo {
 		}
 	}
 	if (step.startsWith(PREVIEW)) {
-		return { kind: 'flow', title: step.slice(PREVIEW.length), subtitle: 'Preview without path' }
+		return { kind: 'flow', title: step.slice(PREVIEW.length), subtitle: 'Test without path' }
 	}
 	return {
 		kind: 'flow',

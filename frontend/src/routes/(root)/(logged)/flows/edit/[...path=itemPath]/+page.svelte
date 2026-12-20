@@ -15,7 +15,6 @@
 	import { usePageDraftSync } from '$lib/components/usePageDraftSync.svelte'
 	import { OtherUserDraftLoad } from '$lib/components/otherUserDraftLoad.svelte'
 	import { type OtherDraftUser } from '$lib/components/common/confirmationModal/OtherUsersDraftsModal.svelte'
-	import type { ScheduleTrigger } from '$lib/components/triggers'
 	import type { Trigger } from '$lib/components/triggers/utils'
 	import { onDestroy, tick, untrack } from 'svelte'
 	import { stripNewDraftFlag, stripNewDraftFlagOnSave, shouldSeedNewDraft } from '$lib/newDraftFlag'
@@ -120,9 +119,6 @@
 
 	let selectedId: string = $state('settings-metadata')
 
-	let savedPrimarySchedule: ScheduleTrigger | undefined = $state(undefined)
-
-	let draftTriggersFromUrl: Trigger[] | undefined = $state(undefined)
 	let selectedTriggerIndexFromUrl: number | undefined = $state(undefined)
 	let loadedFromHistoryFromUrl:
 		| { flowJobInitial: boolean | undefined; stepsState: Record<string, stepState> }
@@ -145,11 +141,7 @@
 		cleanupNewDraftFlag?.()
 		cleanupNewDraftFlag = undefined
 		let flow: Flow
-		// Builder-dependent setup is captured here and applied AFTER the builder
-		// remounts (see end of loadFlow): during a reload renderEditor is false,
-		// so flowBuilder is unmounted and direct calls would no-op.
-		let draftTriggersToApply: Trigger[] | undefined = undefined
-		let applyPrimarySchedule = false
+		selectedTriggerIndexFromUrl = undefined
 		// `?new_draft=true` (from `/flows/add`'s redirect): a fresh, never-saved
 		// `draft_{uuid}` path. Skip both fetches (they 404) and seed empty with
 		// `path = ''` for the friendly auto-name. See /scripts/edit's loader.
@@ -250,13 +242,13 @@
 				seed = {
 					...empty,
 					...forkState.flow,
+					draft_triggers: forkState.draft_triggers ?? forkState.flow?.draft_triggers,
 					path: forkState.path ?? '',
 					extra_perms: {}
 				} as unknown as Flow
 				if (forkState.initialArgs) {
 					initialArgs = forkState.initialArgs
 				}
-				draftTriggersFromUrl = forkState.draft_triggers
 				selectedTriggerIndexFromUrl = forkState.selected_trigger
 				seedSelectedId = forkState.selectedId
 			} else if (templatePath) {
@@ -420,7 +412,7 @@
 		if (!pendingLoad && OtherUserDraftLoad.isActive($workspaceStore!, 'flow', flowDraftPath)) {
 			OtherUserDraftLoad.clear($workspaceStore!, 'flow', flowDraftPath)
 		}
-		const flowToRender: Flow = pendingLoad
+		const flowToRender: Flow & { draft_triggers?: Trigger[] } = pendingLoad
 			? ({ ...deployedFlow, ...(pendingLoad.value as object) } as Flow)
 			: effectiveFlow
 		flow = flowToRender
@@ -455,7 +447,9 @@
 			draftSync.draft = flowToRender
 		}
 
-		flowBuilder?.setDraftTriggers(undefined)
+		// In-place reloads (including discard) keep the builder mounted. A fresh
+		// builder reads the same trigger drafts directly from the flow store.
+		flowBuilder?.setDraftTriggers(flowToRender.draft_triggers)
 
 		await initFlow(flow, flowStore, flowStateStore)
 		if (tok !== loadFlowToken) return
@@ -467,8 +461,6 @@
 		renderEditor = true
 		await tick()
 		if (tok !== loadFlowToken) return
-		if (applyPrimarySchedule) flowBuilder?.setPrimarySchedule(savedPrimarySchedule)
-		flowBuilder?.setDraftTriggers(draftTriggersToApply)
 		flowBuilder?.loadFlowState()
 	}
 
@@ -622,8 +614,6 @@
 		bind:this={flowBuilder}
 		bind:savedFlow
 		{diffDrawer}
-		{savedPrimarySchedule}
-		{draftTriggersFromUrl}
 		{selectedTriggerIndexFromUrl}
 		{version}
 		{draftBaseVersion}

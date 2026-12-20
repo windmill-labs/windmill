@@ -44,6 +44,15 @@ function isFlowModuleToolCandidate(tool: FlowModule): boolean {
 	return toolValue.tool_type === undefined || toolValue.tool_type === 'flowmodule'
 }
 
+// The worker appends an identity after a terminal suspension. It has no counterpart in the editor.
+export function isAuthoredStep(step: FlowModule): boolean {
+	return !(
+		step.value.type === 'identity' &&
+		step.id.endsWith('-v') &&
+		step.summary === 'Virtual module needed for suspend/sleep when last module'
+	)
+}
+
 export function getChildModuleBranches(module: FlowModule): FlowModule[][] {
 	if (module.value.type === 'forloopflow' || module.value.type === 'whileloopflow') {
 		return [module.value.modules]

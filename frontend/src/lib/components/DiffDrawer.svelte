@@ -11,6 +11,7 @@
 		type Value
 	} from '$lib/utils'
 	import { orderedYamlStringify } from '$lib/utils/orderedYaml'
+	import { cleanFlowForComparison } from './flows/flowDeploymentDiff'
 	import { sendUserToast } from '$lib/toast'
 	import type { Script } from '$lib/gen'
 	import Select from './select/Select.svelte'
@@ -149,7 +150,9 @@
 	}
 
 	function prepareDiff(data: Value) {
-		const metadata = structuredClone(cleanValueProperties(replaceFalseWithUndefined(data)))
+		const metadata = isFlow
+			? cleanFlowForComparison(data)
+			: structuredClone(cleanValueProperties(replaceFalseWithUndefined(data)))
 		const content = metadata['content']
 		if (metadata['content'] !== undefined) {
 			metadata['content'] = 'check content diff'
@@ -392,7 +395,10 @@
 </script>
 
 <Drawer bind:this={diffViewer} size="1200px" on:close>
-	<DrawerContent title="Diff" on:close={diffViewer.closeDrawer}>
+	<DrawerContent
+		title={data?.mode === 'simple' ? data.title : 'Diff'}
+		on:close={diffViewer.closeDrawer}
+	>
 		<div class="flex flex-col gap-4 h-full">
 			{#if data && aiReviewScope && aiInfo?.enabled}
 				<div class="max-h-[40vh] overflow-y-auto shrink-0">

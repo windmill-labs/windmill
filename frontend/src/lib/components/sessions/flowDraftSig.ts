@@ -16,6 +16,7 @@ export function flowDraftSig(x: {
 	description?: unknown
 	path?: unknown
 	draft_path?: unknown
+	draft_triggers?: unknown
 	tag?: unknown
 	labels?: unknown
 }): string {
@@ -26,6 +27,7 @@ export function flowDraftSig(x: {
 		description: x.description,
 		path: x.path,
 		draft_path: x.draft_path,
+		draft_triggers: x.draft_triggers,
 		tag: x.tag,
 		labels: x.labels
 	})

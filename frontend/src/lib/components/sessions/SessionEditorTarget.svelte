@@ -10,6 +10,7 @@
 	import { recordHandEdit } from './sessionHandEdits.svelte'
 	import { makeFlowCodec, makeScriptCodec, makeRawAppCodec } from './sessionDraftCodecs'
 	import { itemDisplayName } from './previewRouter'
+	import { isMintedDraftPath } from '$lib/itemPath'
 	import SessionItemNotFound from './SessionItemNotFound.svelte'
 	import { setEditorStoragePath } from '../editorStoragePathContext'
 	import { setOperatingWorkspace } from '../operatingWorkspace.svelte'
@@ -172,7 +173,9 @@
 		if (slot.loadedPath !== path) return
 		const v = cell.store.val as { path?: string; draft_path?: string; summary?: string } | undefined
 		const friendly = v?.draft_path ?? v?.path
-		const label = itemDisplayName(path, friendly, v?.summary)
+		const label =
+			itemDisplayName(path, friendly, v?.summary) ??
+			(kind === 'flow' && isMintedDraftPath(path) ? 'Flow draft' : undefined)
 		// The full staged path rides along whenever it differs from the tab's
 		// route (storage) path — not just when it yielded a label: a DEPLOYED
 		// item with a staged rename is also regrouped under the typed folder by

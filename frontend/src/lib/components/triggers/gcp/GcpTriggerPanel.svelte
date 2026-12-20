@@ -57,8 +57,8 @@
 					</Alert>
 				{:else}
 					<Description link="https://www.windmill.dev/docs/core_concepts/gcp_triggers">
-						GCP Pub/Sub triggers execute scripts and flows in response to messages published to
-						Google Cloud Pub/Sub topics.
+						Run this {isFlow ? 'flow' : 'script'} for each message published to a Google Cloud Pub/Sub
+						topic.
 					</Description>
 				{/if}
 			{/snippet}

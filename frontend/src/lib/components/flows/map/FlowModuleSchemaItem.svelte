@@ -6,7 +6,8 @@
 	import { classNames, type Item, type StateStore } from '$lib/utils'
 	import { EllipsisVertical, Pin, X, Play, Loader2, TriangleAlert, Maximize2 } from 'lucide-svelte'
 	import type { StepSettingView } from '../flowStepSettings'
-	import { createEventDispatcher, getContext, untrack } from 'svelte'
+	import { createEventDispatcher, getContext, tick, untrack } from 'svelte'
+	import { sendUserToast } from '$lib/toast'
 	import { fade } from 'svelte/transition'
 	import type { FlowEditorContext } from '../types'
 	import { twMerge } from 'tailwind-merge'
@@ -18,6 +19,14 @@
 	import { getDependeeAndDependentComponents } from '../flowExplorer'
 	import { replaceId } from '../flowStore.svelte'
 	import FlowModuleSchemaItemViewer from './FlowModuleSchemaItemViewer.svelte'
+	import { recordedStepPreview, type ResultPreview } from '$lib/components/graph/flowEndpointLabel'
+	import FlowResultPreview from '$lib/components/graph/FlowResultPreview.svelte'
+	import StepAssets from '$lib/components/graph/StepAssets.svelte'
+	import {
+		assetDisplaysAsInputInFlowGraph,
+		assetDisplaysAsOutputInFlowGraph,
+		type AssetWithAltAccessType
+	} from '$lib/components/assets/lib'
 	import StepSettingsBar, { type RetryAttempts } from './StepSettingsBar.svelte'
 	import {
 		emitUiIntent,
@@ -27,11 +36,12 @@
 	import type { PropPickerContext } from '$lib/components/prop_picker'
 	import OutputPicker from '$lib/components/flows/propPicker/OutputPicker.svelte'
 	import OutputPickerInner from '$lib/components/flows/propPicker/OutputPickerInner.svelte'
+	import BrowseNodeButton from '$lib/components/flows/propPicker/BrowseNodeButton.svelte'
 	import type { FlowState } from '$lib/components/flows/flowState'
 	import { Button } from '$lib/components/common'
 	import ModuleTest from '$lib/components/ModuleTest.svelte'
 	import { getStepHistoryLoaderContext } from '$lib/components/stepHistoryLoader.svelte'
-	import type { Job } from '$lib/gen'
+	import type { FlowModule, Job } from '$lib/gen'
 	import {
 		getNodeColorClasses,
 		aiActionToNodeState,
@@ -42,6 +52,9 @@
 	import { getGraphContext } from '$lib/components/graph/graphContext'
 	import MoveHandleButton from '$lib/components/graph/MoveHandleButton.svelte'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
+	import { getFlowTestSession } from '../testing/flowTestSession.svelte'
+	import { getFlowRunStatusContext } from '$lib/components/graph/flowRunStatus.svelte'
+	import { usedPinnedResult } from '../flowMock'
 
 	const roleCaps = useRoleCapabilities()
 
@@ -51,6 +64,8 @@
 		moduleAction: ModuleActionInfo | undefined
 		/** Configured settings to badge, from flowStepSettings. */
 		settings?: StepSettingView[]
+		/** The resources and files the step's code reads or writes. */
+		assets?: AssetWithAltAccessType[]
 		mock?:
 			| {
 					enabled?: boolean
@@ -64,6 +79,7 @@
 		path?: string
 		/** Page of the script or flow `path` names, linked from the label's tooltip. */
 		pathHref?: string
+		runModule?: FlowModule
 		nodeState?: FlowNodeState
 		retries?: number | undefined
 		/** In a run, while its concurrency limit holds the step back. */
@@ -95,12 +111,14 @@
 		deletable = false,
 		moduleAction = undefined,
 		settings = [],
+		assets = undefined,
 		mock = { enabled: false },
 		bold = false,
 		id = undefined,
 		label,
 		path = '',
 		pathHref = undefined,
+		runModule,
 		nodeState,
 		retries = undefined,
 		held = undefined,
@@ -119,10 +137,6 @@
 		maximizeSubflow = undefined,
 		menuItems = undefined
 	}: Props = $props()
-
-	// AI action colors take priority over execution state
-	let effectiveState = $derived(aiActionToNodeState(moduleAction?.action) ?? nodeState)
-	let colorClasses = $derived(getNodeColorClasses(effectiveState, selected))
 
 	const flowEditorContext = getContext<FlowEditorContext | undefined>('FlowEditorContext')
 	const flowInputsStore = flowEditorContext?.flowInputsStore
@@ -198,16 +212,148 @@
 
 	let isMoving = $derived(!!moveManager?.dragging || !!moveManager?.movingModuleId)
 
-	const outputPickerVisible = $derived(
-		editMode && (isConnectingCandidate || alwaysShowOutputPicker) && !!id && !isMoving
-	)
-
 	const icon_render = $derived(icon)
 
 	let testRunDropdownOpen = $state(false)
 
 	let outputPickerInner: OutputPickerInner | undefined = $state(undefined)
 	let historyOpen = $derived.by(() => outputPickerInner?.getHistoryOpen?.() ?? false)
+
+	const session = getFlowTestSession()
+	const flowRunStatus = getFlowRunStatusContext()
+	// Only the editor's own graph: a run viewer mounted inside the editor keeps its own nodes.
+	let testSession = $derived(editMode ? session : undefined)
+	// The session's own run drawn read-only (opened from Run history, or on the flow's page) also
+	// opens a step's result through the session, so the panel can mark the result a click opened.
+	const runSession = $derived(
+		testSession ??
+			(session?.job && flowRunStatus?.flowJob?.id === session.job.id ? session : undefined)
+	)
+
+	// The test editor picks from the input's own list, so a step has no picker of its own there.
+	const outputPickerVisible = $derived(
+		editMode &&
+			!testSession &&
+			(isConnectingCandidate || alwaysShowOutputPicker) &&
+			!!id &&
+			!isMoving
+	)
+	// While an input there lists its sources, the graph shows which steps it can read: the others
+	// fade, and a click on one it can read lists that step's result in the input's list.
+	const browse = $derived(
+		testSession && isConnectingCandidate ? $flowPropPickerConfig?.onBrowse : undefined
+	)
+	const outOfReach = $derived(
+		!!testSession && !!$flowPropPickerConfig && !isConnectingCandidate && !selected
+	)
+	// Pointing at a step to read from it is not reaching for its actions.
+	const actionsShown = $derived((hover && !browse) || selected || dropdownOpen)
+
+	const diffState = $derived(aiActionToNodeState(moduleAction?.action))
+	// AI action colors take priority over execution state, except on a run's graph: a step changed
+	// since the run keeps its status there, and the change is only its color.
+	let effectiveState = $derived(
+		flowGraphContext?.runView && nodeState ? nodeState : (diffState ?? nodeState)
+	)
+	const inlineStatus = $derived(
+		flowGraphContext?.compactNodes &&
+			(effectiveState === 'Success' ||
+				effectiveState === 'Failure' ||
+				effectiveState === 'InProgress')
+	)
+	// The node then reads "Pinned" where a duration would be, which stands in for the pin badge.
+	const usedPin = $derived(
+		!!flowGraphContext?.compactNodes &&
+			effectiveState === 'Success' &&
+			usedPinnedResult(mock, flowRunStatus?.getModuleState(id))
+	)
+	let colorClasses = $derived(
+		getNodeColorClasses(diffState ?? (inlineStatus ? undefined : effectiveState), selected)
+	)
+	const notReached = $derived(
+		flowGraphContext?.compactNodes &&
+			!!id &&
+			!effectiveState?.startsWith('_AI') &&
+			!!flowRunStatus?.didNotRun(id)
+	)
+
+	// The graph holds one state per step, its newest test or run. A step edited since keeps that
+	// result, faded, until it is tested again.
+	const stale = $derived(!!testSession && !!mod && testSession.editedSinceResult(mod))
+	const STALE_NOTE = 'Edited since this result. Test the step again for a new one.'
+
+	function stepResult(compact?: boolean, shapeOnly?: boolean): ResultPreview | undefined {
+		const step = runModule ?? mod
+		if (!step || !id || effectiveState !== 'Success' || flowRunStatus?.keptSteps?.has(id)) return
+		return recordedStepPreview(step, flowRunStatus?.getModuleState(id), compact, shapeOnly)
+	}
+	// Read when the node's tooltip opens, so an idle graph computes no preview.
+	function resultPeek(): ResultPreview | undefined {
+		if (!flowGraphContext?.showResultValues) return stepResult()
+	}
+
+	// Every step that returned something says what. By default a caption under the node gives the
+	// result's shape and leaves the node's height, and so the layout, as it is. Show values puts the
+	// values, which can be private, in the node instead.
+	const showValues = $derived(!!flowGraphContext?.showResultValues)
+	const runResult = $derived(
+		flowGraphContext?.compactNodes
+			? stepResult(flowGraphContext.wrapStepLabels, !showValues)
+			: undefined
+	)
+	const preview = $derived(showValues ? runResult : undefined)
+	const shape = $derived(showValues ? undefined : runResult)
+
+	const twoRows = $derived(
+		typeof preview === 'object' && preview.kind === 'object' && (preview.fields?.length ?? 0) > 2
+	)
+	// A node showing values grows past the box the layout gives it, by this much above and below.
+	const overhang = $derived(twoRows ? 16 : preview ? 12 : 0)
+
+	// The graph's Assets setting hides them, as it drops the room the layout keeps for them.
+	const showAssets = flowGraphContext?.showAssets
+	const readAssets = $derived(
+		$showAssets === false ? [] : (assets ?? []).filter(assetDisplaysAsInputInFlowGraph)
+	)
+	const writtenAssets = $derived(
+		$showAssets === false ? [] : (assets ?? []).filter(assetDisplaysAsOutputInFlowGraph)
+	)
+	const hasWarning = $derived(
+		deletable &&
+			!isMoving &&
+			((!!id && Object.values($flowInputsStore?.[id]?.flowStepWarnings || {}).length > 0) ||
+				Boolean(warningMessage))
+	)
+
+	// Loops and branches test from their panel's own choices, not as one step.
+	let graphTestable = $derived(
+		!!testSession &&
+			!!mod &&
+			!['forloopflow', 'whileloopflow', 'branchone', 'branchall'].includes(mod.value.type) &&
+			!builderCannotTestStep
+	)
+	let graphTesting = $derived(
+		!!id && (flowEditorContext?.modulesTestStates?.states[id]?.loading ?? false)
+	)
+
+	async function testFromGraph() {
+		const step = id
+		const selection = flowGraphContext?.selectionManager
+		if (!testSession || !selection || !step || !$roleCaps.run || graphTesting) return
+		selection.selectId(step, { openPanel: true })
+		await tick()
+		if (selection.getSelectedId() === step && !testSession.testOpenStep?.(step)) {
+			sendUserToast(
+				'Testing is unavailable in this view. Open the step to check its settings.',
+				true
+			)
+		}
+	}
+
+	function openStepResult() {
+		const selection = flowGraphContext?.selectionManager
+		if (runSession && id && selection) runSession.openRunStep(id, selection)
+	}
 </script>
 
 {#if deletable && id && editId}
@@ -268,7 +414,9 @@
 	</Drawer>
 {/if}
 
-{#if deletable && id && flowStore && outputPickerVisible}
+<!-- With a test session this is the step's only test instance, whose unmount ends the test it
+runs: it must not follow the In/Out bar, which a move or the end of a connection hides. -->
+{#if deletable && id && flowStore && (testSession || outputPickerVisible)}
 	{#if mod && flowStateStore?.val?.[id]}
 		<ModuleTest
 			bind:this={moduleTest}
@@ -282,15 +430,22 @@
 	{/if}
 {/if}
 
-<div class="relative">
+<div class="relative" class:flex={!!preview}>
 	<!-- svelte-ignore a11y_click_events_have_key_events -->
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<div
 		class={classNames(
-			'w-full module flex rounded-md cursor-pointer max-w-full drop-shadow-sm',
-			colorClasses.bg
+			'relative w-full module flex rounded-md cursor-pointer max-w-full',
+			twoRows ? '-my-4' : preview && '-my-3',
+			flowGraphContext?.compactNodes
+				? 'ring-1 ring-border-light hover:ring-border'
+				: 'drop-shadow-sm',
+			notReached && !selected
+				? 'border border-dashed bg-surface-secondary ring-0'
+				: colorClasses.bg,
+			outOfReach ? 'opacity-40' : undefined
 		)}
-		style="width: 275px; height: 34px;"
+		style="width: 275px; height: {twoRows ? 66 : preview ? 58 : 34}px;"
 		onmouseenter={() => (hover = true)}
 		onmouseleave={() => (hover = false)}
 		onpointerdown={stopPropagation(preventDefault((e) => dispatch('pointerdown', e)))}
@@ -298,9 +453,15 @@
 		{#if id}
 			<DiffActionBar moduleId={id} {moduleAction} {diffManager} {flowStore} />
 		{/if}
+		{#if browse && id}
+			<BrowseNodeButton
+				path="results.{id}"
+				title="Show what this step returns in the list"
+				onBrowse={browse}
+			/>
+		{/if}
 		<div
-			class={classNames('absolute z-0 rounded-md outline-offset-0', colorClasses.outline)}
-			style={`width: 275px; height: 34px;`}
+			class={classNames('absolute inset-0 z-0 rounded-md outline-offset-0', colorClasses.outline)}
 		></div>
 		<div
 			class="absolute text-sm {editMode
@@ -331,13 +492,15 @@
 						: undefined}
 				/>
 			{/if}
-			{#if mock?.enabled}
+			{#if mock?.enabled && !usedPin}
 				<Popover notClickable>
 					<button
 						transition:fade|local={{ duration: 200 }}
+						aria-label={mock.preview_only ? 'Pinned in test runs' : 'Pinned in every run'}
 						class="center-center h-5 px-1 rounded-md border bg-surface text-secondary"
 						onclick={() => {
-							outputPicker?.toggleOpen()
+							if (testSession) openStepResult()
+							else outputPicker?.toggleOpen()
 						}}
 						data-popover
 					>
@@ -349,9 +512,15 @@
 				</Popover>
 			{/if}
 		</div>
-
-		<div class="flex flex-col w-full">
+		<div class="flex min-w-0 flex-col w-full">
 			<FlowModuleSchemaItemViewer
+				orderHint={mod?.value.type === 'branchall'
+					? mod.value.parallel
+						? 'In parallel'
+						: 'In order'
+					: undefined}
+				pinned={usedPin}
+				nodeState={effectiveState}
 				{label}
 				{path}
 				{pathHref}
@@ -360,11 +529,26 @@
 				bind:editId
 				disableEditId={isMultiSelected}
 				{colorClasses}
+				note={stale ? STALE_NOTE : undefined}
 			>
 				{#snippet icon()}
 					{@render icon_render?.()}
 				{/snippet}
+				{#snippet peek()}
+					{@const result = resultPeek()}
+					{#if result}
+						<div class="mt-1.5 flex max-w-72 min-w-0 text-2xs">
+							<FlowResultPreview preview={result} />
+						</div>
+					{/if}
+				{/snippet}
 			</FlowModuleSchemaItemViewer>
+			{#if preview}
+				<!-- Indented under the step's name, past its status icon. -->
+				<span class={['flex min-h-5 min-w-0 items-center pb-1.5 pl-8 pr-2', stale && 'opacity-50']}>
+					<FlowResultPreview {preview} />
+				</span>
+			{/if}
 
 			{#if outputPickerVisible && !isMultiSelected}
 				<OutputPicker
@@ -439,16 +623,45 @@
 				</Popover>
 			{/if}
 
+			{#if !isMultiSelected && testSession && mod && id}
+				<!-- svelte-ignore a11y_no_static_element_interactions -->
+				<div
+					data-step-graph-actions
+					class={twMerge(
+						'absolute -translate-y-full top-0 h-7 p-1 flex flex-row items-center gap-1 focus-within:opacity-100 has-[[aria-expanded=true]]:opacity-100',
+						!actionsShown && 'opacity-0',
+						maximizeSubflow !== undefined ? 'right-[4.5rem]' : 'right-12'
+					)}
+					style="will-change: transform;"
+					onpointerdown={(e) => e.stopPropagation()}
+				>
+					{#if graphTestable && !graphTesting}
+						<Button
+							variant="subtle"
+							unifiedSize="2xs"
+							iconOnly
+							startIcon={{ icon: Play }}
+							wrapperClasses="bg-surface-tertiary rounded-md"
+							btnClasses="nokey text-secondary focus-visible:ring-2 focus-visible:ring-blue-300"
+							disabled={!$roleCaps.run}
+							title={$roleCaps.run ? 'Test step' : 'Your role cannot run steps in this workspace'}
+							aria-label="Test step"
+							onClick={testFromGraph}
+						/>
+					{/if}
+				</div>
+			{/if}
+
 			{#if !isMultiSelected && id !== 'preprocessor' && moveManager && id}
 				<div
-					class="absolute -translate-y-[100%] top-2 right-5 h-7 p-1 min-w-7"
+					class="absolute -translate-y-full top-0 right-6 h-7 p-1 min-w-7"
 					style="will-change: transform;"
 				>
 					<MoveHandleButton
 						{moveManager}
 						moduleId={id}
 						singleNode
-						visible={hover || selected || dropdownOpen}
+						visible={actionsShown}
 						onClickMove={() => dispatch('move')}
 						class="trash group-hover:block"
 					/>
@@ -456,30 +669,27 @@
 			{/if}
 
 			{#if !isMultiSelected && menuItems && menuItems.length > 0}
+				<!-- svelte-ignore a11y_no_static_element_interactions -->
 				<div
-					class="absolute -translate-y-[100%] top-2 -right-2 h-7 p-1 min-w-7"
+					data-step-actions
+					class="absolute -translate-y-full top-0 -right-2 h-7 p-1 min-w-7"
 					style="will-change: transform;"
+					onpointerdown={(e) => e.stopPropagation()}
 				>
 					<DropdownV2
 						items={menuItems}
+						triggerLabel={`Actions for ${label || id}`}
+						class={twMerge(
+							'nokey p-1 text-secondary bg-surface hover:bg-surface-tertiary shadow-md rounded-md focus-visible:ring-2 focus-visible:ring-blue-300',
+							!actionsShown && 'opacity-0 focus-visible:opacity-100'
+						)}
 						placement="bottom-end"
 						bind:open={dropdownOpen}
 						fixedHeight={false}
 						usePointerDownOutside
 					>
 						{#snippet buttonReplacement()}
-							<button
-								class={twMerge(
-									'trash center-center p-1 text-secondary shadow-sm bg-surface duration-0 hover:bg-surface-tertiary',
-									hover || selected || dropdownOpen ? 'block' : '!hidden',
-									'shadow-md rounded-md',
-									'group-hover:block'
-								)}
-								onpointerdown={stopPropagation(preventDefault(() => {}))}
-								title="Actions"
-							>
-								<EllipsisVertical size={12} />
-							</button>
+							<EllipsisVertical size={12} />
 						{/snippet}
 					</DropdownV2>
 				</div>
@@ -489,7 +699,52 @@
 		{/if}
 	</div>
 
-	{#if editMode && enableTestRun && flowJob?.type !== 'QueuedJob' && !isMoving}
+	<!-- Captions sit in the gaps between steps and keep the canvas colour, gaps between them included,
+	     which masks the edge that leaves or enters the node at its middle and the edges that sweep
+	     sideways into a branch join right under a step. Their widths stop short of the step's
+	     actions above it and of its settings badges below it. -->
+	{#if readAssets.length}
+		<!-- svelte-ignore a11y_no_static_element_interactions -->
+		<div
+			class={[
+				'nodrag nopan absolute flex min-w-0 items-center gap-1 rounded-sm bg-surface-secondary',
+				hasWarning ? 'left-6 max-w-[calc(100%-6.75rem)]' : 'left-1 max-w-[calc(100%-5.5rem)]'
+			]}
+			style:bottom="calc(100% + {2 + overhang}px)"
+			onpointerdown={stopPropagation((e) => dispatch('pointerdown', e))}
+		>
+			<StepAssets assets={readAssets} access="r" />
+		</div>
+	{/if}
+	{#if shape || writtenAssets.length}
+		<!-- svelte-ignore a11y_no_static_element_interactions -->
+		<div
+			class="nodrag nopan absolute left-1 flex max-w-[calc(100%-4rem)] min-w-0 items-center gap-1 rounded-sm bg-surface-secondary"
+			style:top="calc(100% + {2 + overhang}px)"
+			onpointerdown={stopPropagation((e) => dispatch('pointerdown', e))}
+		>
+			{#if shape}
+				<!-- A click opens the step on this result. -->
+				<button
+					type="button"
+					class="flex max-w-[8rem] min-w-0 shrink-0 rounded-sm bg-surface-secondary px-1 hover:underline focus-visible:ring-2 focus-visible:ring-blue-300"
+					title={stale ? STALE_NOTE : undefined}
+					onpointerdown={stopPropagation((e) => {
+						if (!runSession) dispatch('pointerdown', e)
+					})}
+					onclick={openStepResult}
+				>
+					<!-- Faded inside the button, which stays opaque to mask the edges. -->
+					<span class={['flex min-w-0', stale && 'opacity-50']}>
+						<FlowResultPreview preview={shape} label={false} />
+					</span>
+				</button>
+			{/if}
+			<StepAssets assets={writtenAssets} access="w" max={shape ? 1 : 2} />
+		</div>
+	{/if}
+
+	{#if editMode && enableTestRun && flowJob?.type !== 'QueuedJob' && !isMoving && !testSession}
 		<!-- svelte-ignore a11y_no_static_element_interactions -->
 		<div
 			class="absolute top-1/2 -translate-y-1/2 -translate-x-[100%] -left-[0] flex items-center w-fit px-1 h-9 min-w-9"
@@ -510,7 +765,7 @@
 							}}
 							dropdownItems={[
 								{
-									label: 'Run flow up to here',
+									label: 'Test up to here',
 									onClick: () => {
 										if (id) {
 											onTestUpTo?.(id)
@@ -570,9 +825,3 @@
 		</button>
 	</div>
 {/snippet}
-
-<style>
-	.module:hover .trash {
-		display: flex !important;
-	}
-</style>

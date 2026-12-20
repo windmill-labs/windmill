@@ -7,7 +7,6 @@
 	import { Skeleton } from '../common'
 	import Label from '../Label.svelte'
 	import type { TriggerContext } from '../triggers'
-	import { capitalize } from '$lib/utils'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
 	interface Props {
@@ -48,10 +47,10 @@
 </script>
 
 <div class="flex flex-col gap-2">
-	<Label label="Existing {capitalize(labelPrefix)} Tokens">
+	<Label label="Existing {labelPrefix}-specific tokens">
 		{#if tokens}
 			{#if tokens.length == 0}
-				<div class="text-xs text-secondary">No tokens with matching scopes found</div>
+				<div class="text-xs text-secondary">None yet.</div>
 			{:else}
 				<div class="flex flex-col divide-y pt-2">
 					<div class="grid grid-cols-6 text-2xs items-center py-2">

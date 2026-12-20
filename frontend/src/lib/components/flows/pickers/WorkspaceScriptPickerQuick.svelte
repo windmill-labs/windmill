@@ -37,7 +37,6 @@
 </script>
 
 <script lang="ts">
-	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	import { createEventDispatcher, getContext, untrack } from 'svelte'
 	import type { FlowEditorContext } from '../types'
 	import { FlowService, ScriptService } from '$lib/gen'
@@ -77,6 +76,7 @@
 		isTemplate?: boolean | undefined
 		selected?: number | undefined
 		displayPath?: boolean
+		showEmpty?: boolean
 		filteredWithOwner?: (Item & { marked?: string })[] | undefined
 		filter?: string
 		owners?: string[]
@@ -92,6 +92,7 @@
 		isTemplate = undefined,
 		selected = undefined,
 		displayPath = false,
+		showEmpty = true,
 		filteredWithOwner = $bindable(undefined),
 		filter = '',
 		owners = $bindable([]),
@@ -103,28 +104,6 @@
 	const dispatch = createEventDispatcher()
 	let lockHash = false
 
-	function onKeyDown(e: KeyboardEvent) {
-		if (
-			selected != undefined &&
-			filteredWithOwner &&
-			selected >= 0 &&
-			selected < filteredWithOwner.length &&
-			e.key === 'Enter'
-		) {
-			e.preventDefault()
-			let item = filteredWithOwner[selected]
-			if (kind == 'flow') {
-				dispatch('pickFlow', { path: item.path, summary: item.summary })
-			} else {
-				dispatch('pickScript', {
-					path: item.path,
-					hash: lockHash ? item.hash : undefined,
-					summary: item.summary,
-					kind
-				})
-			}
-		}
-	}
 	$effect(() => {
 		refreshCount
 		$operatingWorkspace && kind && untrack(() => items.refresh())
@@ -164,9 +143,8 @@
 	f={(x) => (emptyString(x.summary) ? x.path : x.summary + ' (' + x.path + ')')}
 />
 
-<HostWindow onkeydown={onKeyDown} />
 {#if filteredItems}
-	{#if filteredItems.length == 0}
+	{#if filteredItems.length == 0 && showEmpty}
 		<div class="text-2xs text-primary font-light text-center py-2 px-3 items-center">
 			{kind == 'flow' ? 'No flows found.' : 'No scripts found.'}
 			{#if kind == 'preprocessor'}
@@ -177,14 +155,15 @@
 		</div>
 	{/if}
 	<ul class="gap-1 flex flex-col">
-		{#each filteredWithOwner ?? [] as { path, hash, summary, marked }, index}
+		{#each filteredWithOwner ?? [] as { path, hash, summary, marked }, index (path)}
 			<li class="w-full">
 				<!-- Only the selected row may show a tooltip: the Popover opens on its own hover too, and a
 				     row scrolled under a stationary cursor would otherwise open a second one. -->
 				<Popover
-					class="w-full "
+					notClickable
+					class="block w-full"
+					popupClass="max-sm:hidden"
 					placement="right"
-					forceOpen={index === selected}
 					disablePopup={index !== selected}
 				>
 					{#snippet text()}
@@ -196,6 +175,9 @@
 						</div>
 					{/snippet}
 					<Button
+						data-step-result
+						aria-current={index === selected}
+						aria-label={summary ? `${summary} (${path})` : path}
 						variant="subtle"
 						unifiedSize="sm"
 						btnClasses="justify-start transition-all h-auto min-h-7 py-1 {selected === index
@@ -216,8 +198,9 @@
 						}}
 					>
 						<div class="flex flex-col grow min-w-0">
-							<div class="min-w-0 truncate text-left leading-tight">
+							<div class="min-w-0 whitespace-normal break-words text-left leading-tight">
 								{#if marked}
+									<!-- SearchItems escapes user text before adding its own <mark> tags. -->
 									{@html marked}
 								{:else}
 									{!summary || summary.length == 0 ? path : summary}
@@ -238,7 +221,7 @@
 		{/each}
 	</ul>
 {:else}
-	{#each Array(10).fill(0) as _}
+	{#each Array(10) as _, i (i)}
 		<Skeleton layout={[0.5, [1.5]]} />
 	{/each}
 {/if}

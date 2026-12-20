@@ -1,7 +1,9 @@
 import type { Schema } from '$lib/common'
 import type { FlowModule, OpenFlow } from '$lib/gen'
 import { schemaToObject } from '$lib/schema'
+import { tokenizer, tokTypes as tt, type Token } from 'acorn'
 import type { FlowState } from './flowState'
+import { NEVER_TESTED_THIS_FAR } from './models'
 import {
 	collectDescendantFlowModules,
 	getChildModuleBranches,
@@ -10,6 +12,7 @@ import {
 
 export type PickableProperties = {
 	flow_input: Object
+	loopDepth?: number
 	priorIds: Record<string, any>
 	previousId: string | undefined
 	hasResume: boolean
@@ -70,82 +73,96 @@ function getFlowInput(
 	args: any,
 	schema: Schema
 ): Object {
-	const parentModule = parentModules.shift()
-
-	const topFlowInput = schemaToObject(schema, args)
-
-	const parentState = parentModule ? flowState[parentModule.id] : undefined
-	if (parentState && parentModule) {
-		if (
-			parentState.previewArgs &&
-			parentState &&
-			typeof parentState.previewArgs == 'object' &&
-			`iter` in parentState.previewArgs
-		) {
-			return {
-				iter: {
-					value: "Iteration's value",
-					index: "Iteration's index"
-				},
-				...topFlowInput,
-				...parentState.previewArgs
-			}
-		} else {
-			let parentFlowInput = getFlowInput(parentModules, flowState, args, schema)
-			if (
-				parentModule.value.type === 'forloopflow' ||
-				parentModule.value.type === 'whileloopflow'
-			) {
-				let parentFlowInputIter = { ...parentFlowInput }
-				if (parentFlowInputIter.hasOwnProperty('iter')) {
-					parentFlowInputIter['iter_parent'] = parentFlowInputIter['iter']
-					delete parentFlowInputIter['iter']
-				}
-				let topFlowInputIter = { ...topFlowInput }
-				if (topFlowInputIter.hasOwnProperty('iter')) {
-					topFlowInputIter['iter_parent'] = topFlowInputIter['iter']
-					delete topFlowInputIter['iter']
-				}
-				return {
-					...topFlowInputIter,
-					...parentFlowInputIter,
-					iter: {
-						value: "Iteration's value",
-						index: "Iteration's index"
-					}
-				}
-			} else {
-				return { ...topFlowInput, ...parentFlowInput }
-			}
+	const input: Record<string, unknown> = { ...schemaToObject(schema, args) }
+	// Only the iteration chain belongs to the selected run. The rest of its arguments
+	// are a snapshot of the flow inputs before the user's edits.
+	const iterations: unknown[] = []
+	let selected: Record<string, unknown> | undefined
+	let key = 'iter'
+	for (const { id, value } of parentModules) {
+		if (value.type !== 'forloopflow' && value.type !== 'whileloopflow') continue
+		if (selected?.[key] === undefined) {
+			selected = flowState[id]?.previewArgs
+			key = 'iter'
 		}
-	} else {
-		return topFlowInput
+		iterations.push(selected?.[key] ?? { value: "Iteration's value", index: "Iteration's index" })
+		key += '_parent'
 	}
+
+	// Match the worker's insert_iter_arg, including user inputs named iter or iter_parent.
+	function insert(key: string, value: unknown) {
+		if (Object.hasOwn(input, key)) insert(`${key}_parent`, input[key])
+		input[key] = value
+	}
+	for (const iteration of iterations.reverse()) insert('iter', iteration)
+	return input
 }
 
-export function getPreviousIds(id: string, flow: OpenFlow, include_node: boolean): string[] {
+function getPreviousModules(id: string, flow: OpenFlow, include_node: boolean): FlowModule[] {
 	const df = dfs(id, flow, false)
 	if (!include_node) {
 		df.shift()
 	}
-	return df
-		.map((x) => {
-			let submodules = collectDescendantFlowModules(x).map((submodule) => submodule.id)
+	return df.flatMap((module) => {
+		const children = collectDescendantFlowModules(module)
+		return children.some((child) => child.id === id) ? [module] : [module, ...children]
+	})
+}
 
-			if (submodules.includes(id)) {
-				return [x.id]
-			} else {
-				return [x.id, ...submodules]
-			}
-		})
-		.flat()
+export function getPreviousIds(id: string, flow: OpenFlow, include_node: boolean): string[] {
+	return getPreviousModules(id, flow, include_node).map((module) => module.id)
+}
+
+// A computed key, or passing results as a whole, can read any preceding step.
+export function* resultReferences(expr: string, all?: () => Iterable<string>): Iterable<string> {
+	if (!expr.includes('results')) return
+	let tokens: Token[]
+	try {
+		tokens = Array.from(tokenizer(expr, { ecmaVersion: 'latest' }))
+	} catch {
+		return // Still typing an expression.
+	}
+	const dot = (token?: Token) => token?.type === tt.dot || token?.type === tt.questionDot
+	const text = (token: Token) =>
+		'value' in token && typeof token.value === 'string' ? token.value : ''
+	for (const [i, token] of tokens.entries()) {
+		if (token.type !== tt.name || text(token) !== 'results' || dot(tokens[i - 1])) continue
+		const next = tokens[i + 1]
+		const key = tokens[i + 2]
+		const bracket = next?.type === tt.questionDot ? i + 2 : i + 1
+		if (dot(next) && key?.type === tt.name) yield text(key)
+		else if (
+			tokens[bracket]?.type === tt.bracketL &&
+			tokens[bracket + 1]?.type === tt.string &&
+			tokens[bracket + 2]?.type === tt.bracketR
+		) {
+			yield text(tokens[bracket + 1])
+		} else if (all) {
+			yield* all()
+			return
+		}
+	}
+}
+
+function priorResults(steps: FlowModule[], state: FlowState): Record<string, unknown> {
+	return Object.fromEntries(
+		steps
+			.map(({ id, mock }) => {
+				const value = state[id]?.previewResult
+				const result = value === NEVER_TESTED_THIS_FAR ? undefined : value
+				return [id, mock?.enabled ? (mock.return_value ?? null) : result]
+			})
+			.reverse()
+	)
+}
+
+// Keep untested steps in editor completions without passing a made-up result to a test.
+function resultsForEditor(results: Record<string, unknown>) {
+	return JSON.stringify(results, (_, value) => (value === undefined ? {} : value))
 }
 
 export function getFailureStepPropPicker(flowState: FlowState, flow: OpenFlow, args: any) {
-	const allIds = flow.value.modules.map((x) => x.id)
-	let priorIds = Object.fromEntries(
-		allIds.map((id) => [id, flowState[id]?.previewResult ?? {}]).reverse()
-	)
+	const priorIds = priorResults(flow.value.modules, flowState)
 
 	const flowInput = getFlowInput(
 		dfs(flow.value.modules?.[0]?.id, flow),
@@ -176,7 +193,7 @@ declare const error: {
 /**
 * result by id
 */
-declare const results = ${JSON.stringify(priorIds)}
+declare const results = ${resultsForEditor(priorIds)}
 
 /**
 * flow input as an object
@@ -206,33 +223,17 @@ export function getStepPropPicker(
 	args: any,
 	include_node: boolean
 ): StepPropPicker {
-	const flowInput = getFlowInput(
-		dfs(parentModule?.id, flow),
-		flowState,
-		args,
-		flow.schema as Schema
-	)
+	const parents = dfs(parentModule?.id, flow)
+	const flowInput = getFlowInput(parents, flowState, args, flow.schema as Schema)
 
-	const previousIds = getPreviousIds(id, flow, include_node)
-
-	let priorIds = Object.fromEntries(
-		previousIds
-			.map((id) => {
-				const module = flow.value.modules.find((m) => m.id === id)
-				return [
-					id,
-					module?.mock?.enabled
-						? (module.mock.return_value ?? {})
-						: (flowState[id]?.previewResult ?? {})
-				]
-			})
-			.reverse()
-	)
+	const previous = getPreviousModules(id, flow, include_node)
+	const priorIds = priorResults(previous, flowState)
 
 	const pickableProperties = {
 		flow_input: flowInput,
+		loopDepth: parents.filter(({ value }) => value.type === 'forloopflow' || value.type === 'whileloopflow').length,
 		priorIds: priorIds,
-		previousId: previousIds[0],
+		previousId: previous[0]?.id,
 		hasResume: previousModule?.suspend != undefined,
 		flow_env: flow.value.flow_env
 	}
@@ -286,7 +287,7 @@ declare const params: any;
 /**
  * result by id
  */
-declare const results = ${JSON.stringify(results)};
+declare const results = ${resultsForEditor(results)};
 
 /**
  * Result of the previous step

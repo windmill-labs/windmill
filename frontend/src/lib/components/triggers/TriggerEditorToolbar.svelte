@@ -172,12 +172,19 @@
 				</Button>
 				{#snippet text()}
 					<span>
-						{#if !isDeployed}
-							Deploy the runnable to enable trigger creation
+						{#if !isDeployed && triggerKind === 'schedule' && trigger?.draftConfig?.is_flow}
+							{#if saveDisabled}
+								Finish setting up the schedule before deploying the flow.
+							{:else}
+								Deploy the flow to enable this schedule with it.
+							{/if}
+						{:else if !isDeployed}
+							Deploy the {trigger?.draftConfig?.is_flow === false ? 'script' : 'flow'} first: its draft
+							triggers can deploy with it.
 						{:else if cloudDisabled}
 							This trigger is disabled in the multi-tenant cloud
 						{:else}
-							Enter a valid config to {trigger?.isDraft ? 'deploy' : 'update'} the trigger
+							Complete the settings to {trigger?.isDraft ? 'deploy' : 'update'} this trigger.
 						{/if}
 					</span>
 				{/snippet}

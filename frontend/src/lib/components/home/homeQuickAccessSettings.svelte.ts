@@ -3,6 +3,7 @@ import { getLocalSetting, storeLocalSetting } from '$lib/utils'
 
 // Per browser, like the composer's own pin: how a reader likes their Home laid out.
 const HIDDEN_SETTING = 'home-quick-access-hidden'
+const PREVIEWS_SETTING = 'home-quick-access-flow-previews'
 const ROWS_SETTING = 'home-quick-access-rows'
 const NO_FAVORITES_SETTING = 'home-quick-access-no-favorites'
 const NO_RECENT_SETTING = 'home-quick-access-no-recent'
@@ -26,6 +27,7 @@ function readRows(): QuickAccessRows {
 class HomeQuickAccessSettings {
 	hidden = $state(BROWSER && getLocalSetting(HIDDEN_SETTING) === 'true')
 	rows = $state<QuickAccessRows>(BROWSER ? readRows() : DEFAULT_ROWS)
+	showFlowPreviews = $state(BROWSER && getLocalSetting(PREVIEWS_SETTING) === 'true')
 	showFavorites = $state(!(BROWSER && getLocalSetting(NO_FAVORITES_SETTING) === 'true'))
 	showRecent = $state(!(BROWSER && getLocalSetting(NO_RECENT_SETTING) === 'true'))
 	/** Bumped on each hide, so the header menu that holds the way back can flash. */
@@ -45,6 +47,11 @@ class HomeQuickAccessSettings {
 	setShowRecent(next: boolean) {
 		this.showRecent = next
 		save(NO_RECENT_SETTING, next ? undefined : 'true')
+	}
+
+	setShowFlowPreviews(next: boolean) {
+		this.showFlowPreviews = next
+		save(PREVIEWS_SETTING, next ? 'true' : undefined)
 	}
 
 	setRows(next: QuickAccessRows) {

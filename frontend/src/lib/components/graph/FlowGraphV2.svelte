@@ -7,7 +7,7 @@
 	import { findStepPath, parseExpandedSubflowId } from '$lib/components/restartFromStepPath'
 	import { expandedSubflowParentId } from '../flows/expandedSubflowStep'
 	import { sendUserToast } from '$lib/utils'
-	import { AI_OR_ASSET_NODE_TYPES, NODE, type GraphModuleState } from '.'
+	import { AI_TOOL_NODE_TYPES, NODE, type GraphModuleState } from '.'
 	import { isTriggerStep } from '$lib/components/flows/flowStepSettings'
 	import { getContext, onDestroy, onMount, tick, untrack, type Snippet } from 'svelte'
 	import { createFlowDiffManager } from '../flows/flowDiffManager.svelte'
@@ -46,16 +46,25 @@
 	import ResultNode from './renderers/nodes/ResultNode.svelte'
 	import BaseEdge from './renderers/edges/BaseEdge.svelte'
 	import EmptyEdge from './renderers/edges/EmptyEdge.svelte'
-	import { Expand, MousePointer, Hand, Move, Copy, Trash2, Group, X } from 'lucide-svelte'
+	import {
+		Expand,
+		MousePointer,
+		Hand,
+		Move,
+		Copy,
+		Trash2,
+		Group,
+		X,
+		Workflow,
+		ListTree,
+		Eye,
+		EyeOff
+	} from 'lucide-svelte'
+	import FlowOutline from './FlowOutline.svelte'
+	import { outlineStructure } from './flowOutline'
 	import Toggle from '../Toggle.svelte'
 	import DataflowEdge from './renderers/edges/DataflowEdge.svelte'
-	import {
-		encodeState,
-		readFieldsRecursively,
-		getModifierKey,
-		isMac,
-		type Item
-	} from '$lib/utils'
+	import { encodeState, readFieldsRecursively, getModifierKey, isMac, type Item } from '$lib/utils'
 	import BranchOneStart from './renderers/nodes/BranchOneStart.svelte'
 	import NoBranchNode from './renderers/nodes/NoBranchNode.svelte'
 	import HiddenBaseEdge from './renderers/edges/HiddenBaseEdge.svelte'
@@ -65,11 +74,9 @@
 	import BranchOneEndNode from './renderers/nodes/branchOneEndNode.svelte'
 	import type { TriggerContext } from '../triggers'
 	import SubflowBound from './renderers/nodes/SubflowBound.svelte'
-	import DiffDrawer from '../DiffDrawer.svelte'
+	import FlowChangePreview from '../flows/FlowChangePreview.svelte'
 	import ViewportResizer from './ViewportResizer.svelte'
 	import ViewportSynchronizer from './ViewportSynchronizer.svelte'
-	import AssetNode, { computeAssetNodes } from './renderers/nodes/AssetNode.svelte'
-	import AssetsOverflowedNode from './renderers/nodes/AssetsOverflowedNode.svelte'
 	import type { FlowGraphAssetContext } from '../flows/types'
 	import AiToolNode, { computeAIToolNodes } from './renderers/nodes/AIToolNode.svelte'
 	import {
@@ -86,6 +93,7 @@
 	import GroupEndNode from './renderers/nodes/GroupEndNode.svelte'
 	import NoteTool from './NoteTool.svelte'
 	import SelectionBoundingBox from './SelectionBoundingBox.svelte'
+	import GraphSectionZoom from './GraphSectionZoom.svelte'
 	import GroupOverlay from './GroupOverlay.svelte'
 	import SubflowOverlay from './SubflowOverlay.svelte'
 	import {
@@ -100,19 +108,25 @@
 	import { getAllModules } from '../flows/flowExplorer'
 	import SelectionTool from './SelectionTool.svelte'
 	import PaneContextMenu from './PaneContextMenu.svelte'
-	import { SelectionManager, isFlowLevelPanelTarget } from './selectionUtils.svelte'
+	import {
+		FLOW_OVERVIEW_ID,
+		FLOW_POPUP_SELECTOR,
+		SelectionManager,
+		isFlowLevelPanelTarget
+	} from './selectionUtils.svelte'
 	import { ChangeTracker } from '$lib/svelte5Utils.svelte'
 	import { NoteManager } from './noteManager.svelte'
 	import type { MoveManager } from './moveManager.svelte'
 	import DragCoordinator from './DragCoordinator.svelte'
 	import { jobToGraphModuleState, type ModulesTestStates } from '../modulesTest.svelte'
-	import { compoundLayout } from './compoundLayout'
+	import { compoundLayout, LOOP_INDENT } from './compoundLayout'
 	import { deepEqual } from 'fast-equals'
 	import type { AssetWithAltAccessType } from '../assets/lib'
 	import { computeNodeExtraSpace } from './nodeExtraSpace'
 	import type { ModuleActionInfo } from '$lib/components/flows/flowDiff'
 	import { setGraphContext } from './graphContext'
 	import { setFlowRunStatusContext } from './flowRunStatus.svelte'
+	import { getFlowTestSession } from '../flows/testing/flowTestSession.svelte'
 	import { computeNoteNodes } from './noteUtils.svelte'
 	import { Tooltip } from '../meltComponents'
 	import { getNoteEditorContext } from './noteEditor.svelte'
@@ -128,6 +142,8 @@
 	let useDataflow: Writable<boolean | undefined> = writable<boolean | undefined>(false)
 	let showAssets: Writable<boolean | undefined> = writable<boolean | undefined>(true)
 	let showNotes = $state(true)
+	let showStepIds = $state(false)
+	let showInsertButtons = $state(false)
 
 	const triggerContext = getContext<TriggerContext>('TriggerContext')
 	const overlays = overlayStack()
@@ -151,6 +167,7 @@
 		maxHeight?: number | undefined
 		notSelectable?: boolean
 		flowModuleStates?: Record<string, GraphModuleState> | undefined
+		keptSteps?: ReadonlySet<string>
 		testModuleStates?: ModulesTestStates
 		moduleActions?: Record<string, ModuleActionInfo>
 		selectionManager?: SelectionManager
@@ -169,6 +186,8 @@
 		fullSize?: boolean
 		disableAi?: boolean
 		triggerNode?: boolean
+		/** The input names the start node lists, where the graph is shown without its editor. */
+		inputNames?: string[]
 		workspace?: string
 		editMode?: boolean
 		allowSimplifiedPoll?: boolean
@@ -177,6 +196,10 @@
 		isRunning?: boolean
 		individualStepTests?: boolean
 		flowJob?: Job | undefined
+		/** The run being inspected, observed independently of the layout so polling preserves the viewport. */
+		inspectedJob?: Job
+		/** Draws and frames the steps as the flow editor does, as on the flow's page. */
+		compact?: boolean
 		/** The run the graph shows has finished, so a step without a state never ran. */
 		runDone?: boolean
 		showJobStatus?: boolean
@@ -238,14 +261,13 @@
 		markRemovedAsShadowed?: boolean
 		controlsPosition?: 'top' | 'bottom'
 		outerDivClass?: string
+		/** Draws the canvas hatched: the flow on screen cannot be edited here. */
+		readOnlyCanvas?: boolean
 		/** Frame the whole graph when it appears, for a canvas capped below the graph's height. */
 		fitOnLoad?: boolean
 		/** Fires when the computed graph height changes. Diff views can use
 		 * this to equalize heights of side-by-side graphs. */
 		onHeight?: (height: number) => void
-		/** Another view covers the graph: it must not act on keys, which would otherwise
-		 * delete or move the selection of a graph nobody sees. */
-		suspended?: boolean
 	}
 
 	let {
@@ -270,6 +292,7 @@
 		maxHeight = undefined,
 		notSelectable = false,
 		flowModuleStates = undefined,
+		keptSteps,
 		testModuleStates = undefined,
 		moduleActions = undefined,
 		selectionManager: selectionManagerProp = undefined,
@@ -285,6 +308,7 @@
 		fullSize = false,
 		disableAi = false,
 		triggerNode = false,
+		inputNames = undefined,
 		workspace = $operatingWorkspace ?? 'NO_WORKSPACE',
 		editMode = false,
 		allowSimplifiedPoll = true,
@@ -299,6 +323,8 @@
 		onHideJobStatus = undefined,
 		individualStepTests = false,
 		flowJob = undefined,
+		inspectedJob = undefined,
+		compact = false,
 		runDone = false,
 		showJobStatus = false,
 		suspendStatus = {},
@@ -323,9 +349,9 @@
 		movingIds = undefined,
 		controlsPosition = 'top',
 		outerDivClass = '',
+		readOnlyCanvas = false,
 		fitOnLoad = false,
-		onHeight = undefined,
-		suspended = false
+		onHeight = undefined
 	}: Props = $props()
 
 	// Hold the scope this graph draws from while it is mounted: the store's cap must never drop a
@@ -380,10 +406,45 @@
 	}
 
 	// Calculate note gap based on current nodes and notes
-	const topPadding = untrack(() => editMode) ? 100 : 24
+	// The start node grows upwards when it lists inputs under how the flow starts, and the editor
+	// keeps room above it for the preprocessor control.
+	const topPadding = untrack(() => (!editMode ? (triggerNode ? 56 : 24) : newFlow ? 68 : 100))
 	const yOffset = calculateNoteGap(untrack(() => notes)) + topPadding
 
+	const graphId = $props.id()
+	const stepLabelId = (id: string) => `${graphId}-step-${encodeURIComponent(id)}`
+	const nodeHelp = 'Press Enter or Space to select. Press Escape to clear the selection.'
+
+	const testSession = getFlowTestSession()
+	const inspectingRun = $derived(!!inspectedJob)
+	let previewFor = $state<string>()
+	const previewKey = $derived(inspectedJob?.id ?? 'editor')
+	const previewValues = $derived(previewFor === previewKey)
+	const compactNodes = $derived(inspectingRun || compact || (editMode && !!testSession))
+
 	setGraphContext({
+		stepLabelId,
+		get compactNodes() {
+			return compactNodes
+		},
+		get runView() {
+			return inspectingRun
+		},
+		get branchWidth() {
+			return branchLayout?.columns === 2 ? branchLayout.width : undefined
+		},
+		get showStepIds() {
+			return showStepIds
+		},
+		get showResultValues() {
+			return previewValues && canPreviewResults
+		},
+		get showInsertButtons() {
+			return showInsertButtons
+		},
+		get wrapStepLabels() {
+			return !!branchLayout
+		},
 		selectionManager: selectionManager,
 		useDataflow,
 		showAssets,
@@ -397,8 +458,16 @@
 	} as any)
 
 	const flowRunStatus = setFlowRunStatusContext()
+	const traceRun = $derived(
+		inspectingRun ||
+			(editMode &&
+				!!testSession?.visibleRunId &&
+				showJobStatus &&
+				flowJob?.id === testSession.visibleRunId)
+	)
 	$effect(() => {
-		flowRunStatus.flowJob = flowJob
+		flowRunStatus.flowJob = inspectedJob ?? flowJob
+		flowRunStatus.traceRun = traceRun
 	})
 	$effect(() => {
 		flowRunStatus.suspendStatus = suspendStatus
@@ -406,6 +475,8 @@
 	$effect(() => {
 		flowRunStatus.showsRun = flowModuleStates !== undefined
 		flowRunStatus.runDone = runDone
+		flowRunStatus.stale = editMode ? testSession?.editedSteps?.stale : undefined
+		flowRunStatus.keptSteps = editMode ? testSession?.keptSteps : keptSteps
 	})
 	$effect(() => {
 		// Each step's state object is replaced rather than mutated, so reading the top level
@@ -416,16 +487,23 @@
 		// test state alone would never see an agent's calls land.
 		Object.values(testModuleStates?.states ?? {}).forEach((s) => [
 			s.loading,
+			s.testJob,
 			s.testJob?.['flow_status']?.modules?.[0]?.agent_actions?.length
 		])
 		untrack(() => {
 			// Testing one step is its own small run, and its agent calls arrive on the test job
 			// rather than the flow's states. Fold them in so the renderers keep a single source.
+			// In the flow editor a step test is the step's newest result, since a flow run clears
+			// them when it starts: it replaces the step's state from the run.
+			const editor = !!testSession && editMode
 			let states = flowModuleStates
 			for (const [id, testState] of Object.entries(testModuleStates?.states ?? {})) {
 				const tested = jobToGraphModuleState(testState)
-				if (!tested?.agent_actions) continue
-				states = { ...(states ?? {}), [id]: { ...(states?.[id] ?? {}), ...tested } }
+				if (!tested || (!editor && !tested.agent_actions)) continue
+				states = {
+					...(states ?? {}),
+					[id]: editor ? tested : { ...(states?.[id] ?? {}), ...tested }
+				}
 			}
 			flowRunStatus.setModuleStates(states)
 		})
@@ -449,7 +527,6 @@
 		if (isSimplifiable(modules)) {
 			triggerContext?.simplifiedPoll?.set(undefined)
 		}
-		diffManager.setDiffDrawer(undefined)
 	})
 
 	function onModulesChange(modules: FlowModule[]) {
@@ -512,7 +589,7 @@
 				nodeWidth: NODE.width,
 				nodeHeight: NODE.height,
 				gapH: NODE.gap.horizontal,
-				gapV: NODE.gap.vertical
+				gapV: compactNodes && modules.length ? NODE.gap.compactVertical : NODE.gap.vertical
 			},
 			nodeExtraSpace
 		)
@@ -535,10 +612,7 @@
 	}
 
 	let eventHandler = {
-		deleteBranch: (detail, label) => {
-			selectionManager.selectId(label)
-			onDeleteBranch?.(detail)
-		},
+		deleteBranch: (detail) => onDeleteBranch?.(detail),
 		insert: (detail) => {
 			onInsert?.(detail)
 		},
@@ -673,8 +747,6 @@
 		diffManager.mergedFlow?.preprocessor_module ?? preprocessorModule
 	)
 
-	let canUseDiffDrawer = $derived(diffBeforeFlow || moduleActions || editMode)
-
 	// Derived state for multi-select operations
 	let resolvedModuleIds = $derived(
 		resolveSelectedModuleIds(selectionManager.selectedIds, effectiveModules ?? [])
@@ -719,9 +791,31 @@
 	let offsetNodeCache = new WeakMap<Node, Node>()
 	let offsetCacheKey: string | undefined = undefined
 
+	// Only reframe two or three regular columns. Nested or annotated layouts can have
+	// other horizontal offsets, which must stay aligned with the layout engine.
+	const branchLayout = $derived.by(() => {
+		if (!compactNodes || !width) return
+		const step = NODE.width + NODE.gap.horizontal
+		let columns = 0
+		let hasBranch = false
+		for (const node of nodes) {
+			const center = Math.abs(node.position.x + NODE.width / 2)
+			if (node.type === 'note' || (node.type && AI_TOOL_NODE_TYPES.includes(node.type))) return
+			if (center === 0 || center === LOOP_INDENT) continue
+			const nodeColumns = center === step / 2 ? 2 : center === step ? 3 : 0
+			if (!nodeColumns || (columns && columns !== nodeColumns)) return
+			columns = nodeColumns
+			if (node.type === 'branchOneStart' || node.type === 'branchAllStart') hasBranch = true
+			else if (node.type !== 'module') return
+		}
+		if (!hasBranch || width >= (columns === 2 ? 560 : columns * step - NODE.gap.horizontal)) return
+		const columnWidth = Math.floor(width / columns) - 16
+		return { columns, width: Math.max(152, Math.min(NODE.width, columnWidth)) }
+	})
+
 	// Derived nodes with yOffset applied to all nodes uniformly and selectable flag set to false if notSelectable is true
 	const nodesWithOffset = $derived.by(() => {
-		const cacheKey = `${yOffset}:${notSelectable}`
+		const cacheKey = `${yOffset}:${notSelectable}:${branchLayout?.columns}:${branchLayout?.width}`
 		if (cacheKey !== offsetCacheKey) {
 			offsetNodeCache = new WeakMap<Node, Node>()
 			offsetCacheKey = cacheKey
@@ -732,7 +826,7 @@
 				return cached
 			}
 			const mapped =
-				node.type && !AI_OR_ASSET_NODE_TYPES.includes(node.type)
+				node.type && !AI_TOOL_NODE_TYPES.includes(node.type)
 					? {
 							...node,
 							position: { ...node.position, y: node.position.y + yOffset },
@@ -742,6 +836,18 @@
 							...node,
 							selectable: notSelectable ? false : node.selectable
 						}
+			if (branchLayout) {
+				const w = branchLayout.width
+				const center = node.position.x + NODE.width / 2
+				if (Math.abs(center) > LOOP_INDENT) {
+					mapped.width = w
+					const column = center / (NODE.width + NODE.gap.horizontal)
+					mapped.position.x = column * (w + 16) - w / 2
+				} else if (branchLayout.columns === 3 && node.type === 'module') {
+					mapped.width = w
+					mapped.position.x = center - w / 2
+				}
+			}
 			offsetNodeCache.set(node, mapped)
 			return mapped
 		})
@@ -775,11 +881,55 @@
 
 	// Keyboard event handling
 	function handleKeyDown(event: KeyboardEvent) {
-		// Escape belongs to the topmost overlay. This listener is on `document` and theirs
-		// are on `window`, so this one always runs first — without the guard, dismissing a
-		// modal or picker would also clear the selection under it and lose the user's step.
-		if (event.key === 'Escape' && overlays.val.length > 0) {
+		// This document listener can run before the overlay dismisses itself. The same
+		// Escape must not also clear the step underneath it.
+		if (
+			(event.key === 'Escape' && overlays.val.length > 0) ||
+			(event.target instanceof Element && event.target.closest(FLOW_POPUP_SELECTOR))
+		) {
 			return
+		}
+		if (
+			event.key === 'Escape' &&
+			!event.defaultPrevented &&
+			!noteMode &&
+			(event.target === document.body ||
+				(event.target instanceof Element && flowContainer?.contains(event.target))) &&
+			sectionZoom?.back()
+		) {
+			event.preventDefault()
+			return
+		}
+		const node =
+			event.target instanceof HTMLElement &&
+			flowContainer?.contains(event.target) &&
+			event.target.matches('.svelte-flow__node')
+				? event.target
+				: undefined
+		if (
+			inspectingRun &&
+			node?.matches('.svelte-flow__node-module') &&
+			node.dataset.id &&
+			(event.key === 'Enter' || event.key === ' ') &&
+			!event.repeat &&
+			!event.altKey &&
+			!event.metaKey &&
+			!event.ctrlKey &&
+			!event.shiftKey
+		) {
+			// XYFlow updates its selection on keyboard activation without firing the step click.
+			event.preventDefault()
+			eventHandler.select(node.dataset.id, undefined)
+			return
+		}
+		if (node && (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))) {
+			const menu = node.querySelector<HTMLButtonElement>('[data-step-actions] button')
+			if (menu) {
+				event.preventDefault()
+				menu.focus()
+				menu.click()
+				return
+			}
 		}
 		selectionManager.handleKeyDown(event)
 		noteManager.handleKeyDown(event)
@@ -788,7 +938,11 @@
 				exitNoteMode?.()
 			}
 		}
-		if ((event.key === 'Backspace' || event.key === 'Delete') && editMode) {
+		if (
+			(event.key === 'Backspace' || event.key === 'Delete') &&
+			editMode &&
+			!testSession?.viewing
+		) {
 			const active = document.activeElement
 			if (active && active !== document.body && !flowContainer?.contains(active)) {
 				return
@@ -846,29 +1000,19 @@
 		// Layout with extra space baked into sugiyama
 		let layoutedNodes = layoutNodes(graphNodeDeps, nodeExtraSpace)
 		let newNodes: (Node & NodeLayout)[] = layoutedNodes.map((n) => {
-			const merged = { ...n, ...graph.nodes[n.id] }
-			// Augment group heads and subflow start bounds with wrapper dimensions from compound layout
-			const nodeType = graph.nodes[n.id]?.type
-			if (
-				(nodeType === 'groupHead' || nodeType === 'subflowBound') &&
-				lastGroupDimensions?.has(n.id)
-			) {
-				const dims = lastGroupDimensions.get(n.id)!
+			const merged: Node & NodeLayout = { ...n, ...graph.nodes[n.id] }
+			if (compactNodes && merged.type === 'module') {
+				merged.domAttributes = {
+					'aria-labelledby': stepLabelId(n.id),
+					'aria-keyshortcuts': merged.data.editMode ? 'Shift+F10 ContextMenu' : undefined
+				}
+			}
+			const dims = lastGroupDimensions?.get(n.id)
+			if (dims) {
 				merged.data = { ...merged.data, wrapperWidth: dims.width, wrapperHeight: dims.height }
 			}
 			return merged
 		})
-
-		// Compute asset visual nodes (no position remapping)
-		let assetNodesResult = $showAssets
-			? computeAssetNodes(
-					newNodes.map((n) => ({
-						data: { assets: n.data?.assets as AssetWithAltAccessType[] },
-						id: n.id,
-						position: n.position
-					}))
-				)
-			: undefined
 
 		// Compute AI tool visual nodes (no position remapping)
 		let aiToolNodesResult = computeAIToolNodes(
@@ -879,11 +1023,7 @@
 			resolvedLinkedTools
 		)
 
-		let finalNodes: (Node & NodeLayout)[] = [
-			...newNodes,
-			...(assetNodesResult?.newAssetNodes ?? []),
-			...aiToolNodesResult.toolNodes
-		]
+		let finalNodes: (Node & NodeLayout)[] = [...newNodes, ...aiToolNodesResult.toolNodes]
 
 		// Module IDs hidden inside collapsed groups: a note whose members are all in here has
 		// nothing on screen to wrap, so it is skipped.
@@ -906,7 +1046,8 @@
 						id: n.id,
 						position: n.position,
 						parentIds: n.parentIds,
-						data: { assets: (n.data as any)?.assets },
+						// Only shown assets take room above a node.
+						data: { assets: ($showAssets ?? true) ? (n.data as any)?.assets : undefined },
 						type: n.type
 					})),
 					notes ?? [],
@@ -924,11 +1065,7 @@
 		// update nodes
 		nodes = reuseUnchanged(nodes, [...finalNodes, ...(noteNodesResult?.noteNodes ?? [])])
 
-		edges = reuseUnchanged(edges, [
-			...(assetNodesResult?.newAssetEdges ?? []),
-			...aiToolNodesResult.toolEdges,
-			...graph.edges
-		])
+		edges = reuseUnchanged(edges, [...aiToolNodesResult.toolEdges, ...graph.edges])
 
 		await tick()
 		updateHeight()
@@ -970,8 +1107,6 @@
 		subflowBound: SubflowBound,
 		noBranch: NoBranchNode,
 		trigger: TriggersNode,
-		asset: AssetNode,
-		assetsOverflowed: AssetsOverflowedNode,
 		aiTool: AiToolNode,
 		newAiTool: NewAiToolNode,
 		note: NoteNode,
@@ -993,7 +1128,6 @@
 	// 	centerViewport(width)
 	// })
 	let yamlEditorDrawer: Drawer | undefined = $state(undefined)
-	let diffDrawer: DiffDrawer | undefined = $state(undefined)
 
 	const flowGraphAssetsCtx = getContext<FlowGraphAssetContext | undefined>('FlowGraphAssetContext')
 
@@ -1003,11 +1137,6 @@
 	$effect(() => {
 		readFieldsRecursively(effectiveModules)
 		untrack(() => moduleTracker.track($state.snapshot(effectiveModules)))
-	})
-
-	// Wire up the diff drawer to the diffManager
-	$effect(() => {
-		diffManager.setDiffDrawer(diffDrawer)
 	})
 
 	let graph = $derived.by(() => {
@@ -1068,9 +1197,12 @@
 				selectedId: untrack(() => selectedId),
 				path,
 				newFlow,
+				showTriggers: triggerNode,
+				inputNames,
 				cache,
 				earlyStop,
 				editMode,
+				inspectingRun,
 				isOwner,
 				isRunning,
 				individualStepTests,
@@ -1086,16 +1218,16 @@
 			$useDataflow,
 			untrack(() => selectedId),
 			simplifiableFlow,
-			triggerNode ? path : undefined,
 			expandedSubflows,
 			showNotes,
 			collapsedGroupIds
 		)
 		return { ...result, structureTree: gm }
 	})
-	let hideAssetsToggle = $derived(
-		$showAssets && Object.values(nodes).every((n) => n.type !== 'asset')
+	const graphHasAssets = $derived(
+		nodes.some((n) => ((n.data as { assets?: unknown[] } | undefined)?.assets?.length ?? 0) > 0)
 	)
+	let hideAssetsToggle = $derived($showAssets && !graphHasAssets)
 	let hideNotesToggle = $derived(
 		(!notes || notes.length === 0) && !(groups ?? []).some((g) => g.note != null)
 	)
@@ -1159,7 +1291,7 @@
 	const hostActive = overlayHostActive()
 	onMount(() => {
 		function globalKeyDownHandler(event: KeyboardEvent) {
-			if (!hostActive() || suspended) return
+			if (!hostActive()) return
 			handleKeyDown(event)
 		}
 
@@ -1216,12 +1348,57 @@
 	let showDataflow = $derived(
 		selectedId !== undefined &&
 			selectedId !== null &&
+			selectedId !== FLOW_OVERVIEW_ID &&
 			!selectedId?.startsWith('constants') &&
 			!selectedId?.startsWith('settings') &&
 			selectedId !== 'failure' &&
 			selectedId !== 'preprocessor' &&
 			selectedId !== 'Result' &&
 			selectedId !== 'Trigger'
+	)
+	const graphItems = $derived<Item[]>(
+		editMode && testSession
+			? [
+					{
+						displayName: 'Step IDs',
+						toggle: showStepIds,
+						action: () => {
+							showStepIds = !showStepIds
+						}
+					},
+					{
+						displayName: 'Add step buttons',
+						toggle: showInsertButtons,
+						action: () => {
+							showInsertButtons = !showInsertButtons
+						}
+					},
+					{
+						displayName: 'Data connections',
+						tooltip: 'Show connections to the selected step',
+						toggle: !!$useDataflow,
+						action: () => {
+							$useDataflow = !$useDataflow
+						}
+					},
+					{
+						displayName: 'Assets',
+						hide: hideAssetsToggle,
+						toggle: !!$showAssets,
+						action: () => {
+							$showAssets = !$showAssets
+						}
+					},
+					{
+						displayName: 'Notes',
+						hide: hideNotesToggle,
+						toggle: showNotes,
+						action: () => {
+							showNotes = !showNotes
+						}
+					}
+				]
+			: []
 	)
 	let debouncedWidth: number | undefined = $state(undefined)
 	let timeout: number | undefined = $state(undefined)
@@ -1378,8 +1555,77 @@
 						]
 	)
 
+	// Keep the full diagram for canvas-only content, so notes, links and changes never disappear.
+	let preferDiagram = $state(false)
+	const outline = $derived.by(() => {
+		if (
+			!compactNodes ||
+			notSelectable ||
+			noteMode ||
+			notes?.length ||
+			groups?.length ||
+			chatInputEnabled ||
+			diffManager.mergedFlow ||
+			effectivePreprocessorModule ||
+			effectiveFailureModule ||
+			Object.keys(expandedSubflows).length ||
+			$useDataflow ||
+			($showAssets !== false && graphHasAssets) ||
+			nodes.some((n) => n.type && AI_TOOL_NODE_TYPES.includes(n.type))
+		)
+			return
+		const structure = outlineStructure(effectiveModules ?? [], inspectingRun)
+		return structure.supported ? structure : undefined
+	})
+	const offerOutline = $derived(
+		!!outline &&
+			(outline.deep ||
+				(width > 0 &&
+					width < 560 &&
+					(inspectingRun
+						? outline.width >= 2 || (effectiveModules?.length ?? 0) > 4
+						: outline.width >= 3)))
+	)
+	let sectionZoom = $state<GraphSectionZoom>()
+	const showOutline = $derived(offerOutline && !preferDiagram)
+	const canPreviewResults = $derived(
+		traceRun &&
+			((flowRunStatus.flowJob?.type === 'CompletedJob' &&
+				flowRunStatus.flowJob.success &&
+				!flowRunStatus.flowJob.is_skipped) ||
+				Object.values(flowModuleStates ?? {}).some(
+					(state) => state.type === 'Success' && !state.skipped
+				))
+	)
+	async function togglePreviews() {
+		const pane = showOutline
+			? flowContainer?.querySelector<HTMLElement>('[data-flow-scroll]')
+			: flowContainer
+		const atEnd =
+			pane && pane.scrollTop > 0 && pane.scrollHeight - pane.scrollTop - pane.clientHeight < 2
+		previewFor = previewValues ? undefined : previewKey
+		await tick()
+		if (atEnd && pane.isConnected) pane.scrollTop = pane.scrollHeight
+	}
+
 	const modifierKey = isMac() ? 'Meta' : 'Control'
 </script>
+
+{#snippet resultToggle()}
+	<Button
+		unifiedSize="sm"
+		variant={showOutline ? 'default' : 'subtle'}
+		startIcon={{ icon: previewValues ? EyeOff : Eye }}
+		iconOnly={!showOutline && width < (offerOutline ? 425 : 320)}
+		aria-label={previewValues ? 'Hide values' : 'Show values'}
+		title={previewValues
+			? 'Hide result previews'
+			: 'Show step results on the graph. They can contain private information.'}
+		onClick={togglePreviews}
+	>
+		{previewValues ? 'Hide values' : 'Show values'}
+	</Button>
+{/snippet}
 
 {#if insertable}
 	<!-- Dynamic: the YAML editor is monaco, which read-only graphs (run previews) never need. -->
@@ -1387,12 +1633,15 @@
 		<FlowYamlEditor.default bind:drawer={yamlEditorDrawer} />
 	{/await}
 {/if}
-{#if canUseDiffDrawer}
-	<DiffDrawer bind:this={diffDrawer} />
+{#if diffManager.comparisonId}
+	<FlowChangePreview manager={diffManager} id={diffManager.comparisonId} />
 {/if}
 <div
+	data-flow-scroll
 	style={`height: ${height}px; max-height: ${maxHeight}px;`}
-	class="overflow-y-auto overflow-x-clip relative {outerDivClass}"
+	class="relative {showOutline
+		? 'overflow-clip bg-surface-secondary'
+		: 'overflow-y-auto overflow-x-clip'} {outerDivClass}"
 	bind:clientWidth={debouncedWidth}
 	bind:this={flowContainer}
 >
@@ -1411,7 +1660,13 @@
 		</div>
 	{:else}
 		<SvelteFlowProvider>
-			<ViewportResizer {height} {width} {nodes} bind:this={viewportResizer} />
+			<ViewportResizer
+				{height}
+				{width}
+				nodes={nodesWithOffset}
+				frameTop={(editMode && testSession) || compact ? topPadding : undefined}
+				bind:this={viewportResizer}
+			/>
 			{#if moveManager}
 				<DragCoordinator
 					{moveManager}
@@ -1429,6 +1684,15 @@
 			{/if}
 			<PaneContextMenu {editMode} {selectionMenuItems} bind:this={paneContextMenu} />
 			<SvelteFlow
+				aria-label="Flow graph"
+				class={showOutline ? 'invisible pointer-events-none [&_*]:!invisible' : ''}
+				inert={showOutline}
+				aria-hidden={showOutline}
+				ariaLabelConfig={{
+					'node.a11yDescription.default': nodeHelp,
+					'node.a11yDescription.keyboardDisabled': nodeHelp
+				}}
+				edgesFocusable={false}
 				onpaneclick={() => {
 					document.dispatchEvent(new Event('focus'))
 					selectionManager.clearSelection()
@@ -1476,7 +1740,10 @@
 				onnodepointerleave={() => (hoveredNodeId = undefined)}
 				--background-color={false}
 			>
-				<div class="absolute inset-0 !bg-surface-secondary h-full" id="flow-graph-v2"></div>
+				<div
+					class={['absolute inset-0 !bg-surface-secondary h-full', readOnlyCanvas && 'hatched']}
+					id="flow-graph-v2"
+				></div>
 
 				{#if noteMode}
 					<NoteTool {exitNoteMode} {yOffset} />
@@ -1519,14 +1786,21 @@
 					     icon in the editor, so the bar is built from lucide throughout. -->
 					<Controls
 						class="wm-flow-controls"
+						role="group"
+						aria-label="Graph controls"
 						position={controlsPosition === 'bottom' ? 'bottom-right' : 'top-right'}
 						orientation="horizontal"
 						showZoom={false}
 						showFitView={false}
 						showLock={false}
 					>
+						{#if canPreviewResults && !showOutline}
+							<div class="flex items-center border-r bg-surface">{@render resultToggle()}</div>
+						{/if}
 						<GraphZoomControls
-							fitViewNodes={nodes.filter((n) => n.type !== 'note')}
+							fitViewNodes={(branchLayout ? nodesWithOffset : nodes).filter(
+								(n) => n.type !== 'note'
+							)}
 							{fitOnLoad}
 							canvasWidth={width}
 							canvasHeight={height}
@@ -1535,6 +1809,9 @@
 							<div class="flex items-center gap-2">
 								<Tooltip>
 									<ControlButton
+										aria-label={selectionManager.mode === 'rect-select'
+											? 'Switch to pan'
+											: 'Switch to box selection'}
 										onclick={() => {
 											selectionManager.mode =
 												selectionManager.mode === 'normal' ? 'rect-select' : 'normal'
@@ -1582,39 +1859,101 @@
 									window.open('/view_graph', '_blank')
 								}}
 								class="!bg-surface"
+								title="Open the graph in a new tab"
+								aria-label="Open the graph in a new tab"
 							>
 								<Expand size="14" />
 							</ControlButton>
 						{/if}
-						<FlowPanelPlacementPicker variant="control" placement="top-end" />
+						<FlowPanelPlacementPicker variant="control" placement="top-end" {graphItems} />
 					</Controls>
 
-					<Controls
-						position="top-left"
-						orientation="vertical"
-						showLock={false}
-						showZoom={false}
-						showFitView={false}
-						class="!shadow-none gap-3"
-						style={leftHeader ? 'margin-top: 40px;' : ''}
-					>
-						{#if !hideAssetsToggle}
-							<Toggle bind:checked={$showAssets} size="xs" options={{ right: 'Assets' }} />
-						{/if}
-						{#if !hideNotesToggle}
-							<Toggle bind:checked={showNotes} size="xs" options={{ right: 'Notes' }} />
-						{/if}
-						{#if showDataflow}
-							<Toggle bind:checked={$useDataflow} size="xs" options={{ right: 'Dataflow' }} />
-						{/if}
-					</Controls>
+					{#if !graphItems.length}
+						<Controls
+							position="top-left"
+							role="group"
+							aria-label="Graph display options"
+							orientation="vertical"
+							showLock={false}
+							showZoom={false}
+							showFitView={false}
+							class="!shadow-none gap-3"
+							style={leftHeader ? 'margin-top: 40px;' : ''}
+						>
+							{#if !hideAssetsToggle}
+								<Toggle bind:checked={$showAssets} size="xs" options={{ right: 'Assets' }} />
+							{/if}
+							{#if !hideNotesToggle}
+								<Toggle bind:checked={showNotes} size="xs" options={{ right: 'Notes' }} />
+							{/if}
+							{#if showDataflow}
+								<Toggle bind:checked={$useDataflow} size="xs" options={{ right: 'Dataflow' }} />
+							{/if}
+						</Controls>
+					{/if}
 				{/if}
 			</SvelteFlow>
+			{#if compactNodes && !showOutline && !notSelectable && !diffManager.mergedFlow && !$useDataflow}
+				<GraphSectionZoom
+					bind:this={sectionZoom}
+					nodes={nodesWithOffset}
+					columnWidth={branchLayout?.width}
+					hidden={!!noteMode || isMovingSelection || selectionManager.mode === 'rect-select'}
+				/>
+			{/if}
 		</SvelteFlowProvider>
+		{#if offerOutline && outline}
+			{#if showOutline}
+				<FlowOutline
+					modules={effectiveModules ?? []}
+					structure={outline}
+					session={editMode ? testSession : undefined}
+					runJob={inspectedJob}
+					states={flowModuleStates}
+					{onSelect}
+					{onSelectedIteration}
+					{triggerNode}
+					showJobStatus={showJobStatus || inspectingRun}
+					{width}
+					eventHandlers={eventHandler}
+					{newFlow}
+					{disableAi}
+				/>
+				{#if canPreviewResults}
+					<div class="absolute bottom-4 left-4 z-10">{@render resultToggle()}</div>
+				{/if}
+			{/if}
+			<div class="absolute bottom-4 z-10 {showOutline ? 'right-4' : 'left-4'}">
+				<Button
+					variant="default"
+					unifiedSize="sm"
+					startIcon={{ icon: showOutline ? Workflow : ListTree }}
+					onClick={() => (preferDiagram = showOutline)}
+				>
+					{showOutline
+						? outline.deep
+							? 'Full diagram'
+							: 'Diagram'
+						: outline.deep
+							? 'Overview'
+							: 'Outline'}
+				</Button>
+			</div>
+		{/if}
 	{/if}
 </div>
 
 <style lang="postcss">
+	:global(.svelte-flow__edge-path.wm-run-path) {
+		@apply stroke-current text-secondary opacity-80;
+		stroke-width: 1.5;
+	}
+
+	:global(.svelte-flow__edge-path.wm-running-edge) {
+		@apply stroke-orange-400 dark:stroke-orange-300;
+		stroke-width: 1.5;
+	}
+
 	:global(.svelte-flow__handle) {
 		opacity: 0;
 	}

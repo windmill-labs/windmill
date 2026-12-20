@@ -34,6 +34,8 @@
 		workspace?: string
 		/** Given, the step header starts with a back control that calls it. */
 		onBack?: () => void
+		/** Leaves out the step's title row, for a host that already shows it. */
+		noHeader?: boolean
 		/** For a step inside an inline-expanded subflow: path of each subflow crossed, outermost
 		 * first. */
 		subflowPathChain?: string[]
@@ -46,6 +48,7 @@
 		hideDefaultInputs = false,
 		workspace = undefined,
 		onBack = undefined,
+		noHeader = false,
 		subflowPathChain = undefined
 	}: Props = $props()
 	let ws = $derived(workspace ?? $operatingWorkspace)
@@ -130,19 +133,25 @@
 			{/if}
 		</div>
 	{:else if stepDetail == 'Input'}
-		<FlowGraphViewerStepHeader {stepDetail} {onBack} />
+		{#if !noHeader}
+			<FlowGraphViewerStepHeader {stepDetail} {onBack} />
+		{/if}
 		{#if schema}
 			<SchemaViewer {schema} />
 		{:else}
 			<p class="font-medium text-secondary text-center pt-4 pb-8"> No input schema </p>
 		{/if}
 	{:else if stepDetail == 'Result'}
-		<FlowGraphViewerStepHeader {stepDetail} {onBack} />
+		{#if !noHeader}
+			<FlowGraphViewerStepHeader {stepDetail} {onBack} />
+		{/if}
 		<p class="font-medium text-secondary text-center pt-4 pb-8"> End of the flow </p>
 	{:else if typeof stepDetail != 'string' && stepDetail.value}
 		<!-- A direct child of the scrolling root: a sticky row can only hold within its parent's
 		     box, so wrapped with the path link below it would scroll away with that wrapper. -->
-		<FlowGraphViewerStepHeader {stepDetail} {onBack} />
+		{#if !noHeader}
+			<FlowGraphViewerStepHeader {stepDetail} {onBack} />
+		{/if}
 		{#if subflowPathChain?.length}
 			<div class="flex flex-wrap items-center gap-1 pb-2 text-xs text-secondary">
 				<span>In</span>

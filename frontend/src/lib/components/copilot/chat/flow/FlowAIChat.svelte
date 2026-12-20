@@ -1,6 +1,7 @@
 <script lang="ts">
 	import FlowModuleSchemaMap from '$lib/components/flows/map/FlowModuleSchemaMap.svelte'
-	import { getContext, tick, untrack } from 'svelte'
+	import { getContext, tick } from 'svelte'
+	import { deepEqual } from 'fast-equals'
 	import type { ExtendedOpenFlow, FlowEditorContext } from '$lib/components/flows/types'
 	import { ApiError, type InputTransform } from '$lib/gen'
 	import type { FlowAIChatHelpers } from './core'
@@ -19,7 +20,9 @@
 		updateRawScriptModuleContent
 	} from './helperUtils'
 	import { findModuleInFlow } from '$lib/components/flows/flowTree'
+	import { FLOW_OVERVIEW_ID } from '$lib/components/graph/selectionUtils.svelte'
 	import { getEditorStoragePath } from '$lib/components/editorStoragePathContext'
+	import { sendUserToast } from '$lib/toast'
 
 	const editorStoragePath = getEditorStoragePath()
 
@@ -47,16 +50,12 @@
 
 	// Get diffManager from the graph
 	const diffManager = $derived(flowModuleSchemaMap?.getDiffManager())
-	async function acceptPendingFlowEditsIfEnabled(waitForComputedDiff = false) {
+	async function acceptPendingFlowEditsIfEnabled() {
 		if (!aiChatManager.autoAcceptEditsActive || !diffManager) {
 			return
 		}
 
-		diffManager.setCurrentFlow(flowStore.val.value)
-		diffManager.setCurrentInputSchema(flowStore.val.schema)
-		if (waitForComputedDiff) {
-			await tick()
-		}
+		await tick()
 		if (diffManager.hasPendingChanges) {
 			diffManager.acceptAll(flowStore)
 			await tick()
@@ -69,7 +68,8 @@
 			const flow = $state.snapshot(flowStore).val
 			return {
 				flow,
-				selectedId: selectedId === 'settings-metadata' ? '' : selectedId
+				selectedId:
+					selectedId === 'settings-metadata' || selectedId === FLOW_OVERVIEW_ID ? '' : selectedId
 			}
 		},
 		getRootModules: () => {
@@ -77,16 +77,14 @@
 		},
 		inlineScriptSession,
 		setSnapshot: (snapshot: ExtendedOpenFlow) => {
-			diffManager?.setBeforeFlow(snapshot)
+			// A follow-up prompt has its own restore point, but must not accept pending edits.
+			if (!diffManager?.hasPendingChanges) diffManager?.setBeforeFlow($state.snapshot(snapshot))
 		},
 		revertToSnapshot: (snapshot?: ExtendedOpenFlow) => {
 			if (!diffManager) return
 
-			// Pass snapshot to diffManager - use message's snapshot or fall back to beforeFlow
-			diffManager.revertToSnapshot(flowStore, snapshot)
-
-			// Update current editor if needed
 			const targetSnapshot = snapshot ?? diffManager.beforeFlow
+			diffManager.revertToSnapshot(flowStore, snapshot)
 			if ($currentEditor && targetSnapshot) {
 				const module = findModuleInFlow(targetSnapshot.value, $currentEditor.stepId) ?? undefined
 				if (module) {
@@ -103,23 +101,24 @@
 
 		// ai chat tools
 		setCode: async (id: string, code: string) => {
-			// 1. Take snapshot only if none exists (preserves baseline for cumulative changes)
-			if (!diffManager?.beforeFlow) {
-				const snapshot = $state.snapshot(flowStore).val
-				diffManager?.setBeforeFlow(snapshot)
-				diffManager?.setEditMode(true)
-			}
-
-			// 2. Apply the code change
-			const module = updateRawScriptModuleContent(flowStore.val, id, code)
-			if (!module) {
+			const target = findModuleInFlow(flowStore.val.value, id)
+			if (target?.value.type !== 'rawscript') {
 				throw new Error('Module not found or is not a rawscript')
 			}
 
+			// A partial write can match the original script and clear a pending review while
+			// inference runs. Publish the code and its inferred inputs in one synchronous edit.
+			const { input_transforms, schema } = await loadSchemaFromModule(
+				{ ...target, value: { ...target.value, content: code } },
+				opWorkspace?.()
+			)
+			const finish = diffManager?.beginAiEdit(flowStore)
+			const module = updateRawScriptModuleContent(flowStore.val, id, code)
+			if (!module) throw new Error('Script step no longer exists')
 			inlineScriptSession.set(id, code)
-			const { input_transforms, schema } = await loadSchemaFromModule(module, opWorkspace?.())
 			module.value.input_transforms = input_transforms
 			refreshStateStore(flowStore)
+			finish?.()
 
 			// Update exprsToSet if this module is currently selected
 			if (id === selectedId && exprsToSet) {
@@ -134,16 +133,6 @@
 				}
 			}
 
-			// 3. Manually add to moduleActions, preserving existing action types
-			// Note: currentFlow is auto-synced by FlowGraphV2's effect after refreshStateStore
-			const currentAction = diffManager?.moduleActions[id]
-			if (!currentAction) {
-				diffManager?.setModuleActions({
-					...diffManager?.moduleActions,
-					[id]: { action: 'modified', pending: true }
-				})
-			}
-			// If already tracked (e.g., 'added' from setFlowJson), keep that status
 			if ($currentEditor && $currentEditor.type === 'script' && $currentEditor.stepId === id) {
 				$currentEditor.editor.setCode(code)
 			}
@@ -166,7 +155,9 @@
 			diffManager?.acceptAll(flowStore)
 		},
 		rejectAllModuleActions: () => {
-			diffManager?.rejectAll(flowStore)
+			if (diffManager?.rejectAll(flowStore)) {
+				sendUserToast('Steps you edited are still open for review.')
+			}
 		},
 		hasPendingChanges: () => {
 			return diffManager?.hasPendingChanges ?? false
@@ -245,23 +236,7 @@
 				)
 			}
 			try {
-				if (
-					modules !== undefined ||
-					schema !== undefined ||
-					preprocessorModule !== undefined ||
-					failureModule !== undefined ||
-					groups !== undefined ||
-					notes !== undefined ||
-					settings !== undefined
-				) {
-					// Take snapshot of current flowStore and set as beforeFlow
-					if (!diffManager?.hasPendingChanges) {
-						const snapshot = $state.snapshot(flowStore).val
-						diffManager?.setBeforeFlow(snapshot)
-						diffManager?.setEditMode(true)
-					}
-				}
-
+				const finish = diffManager?.beginAiEdit(flowStore)
 				const result = applyFlowJsonUpdate(flowStore.val, inlineScriptSession, {
 					modules,
 					schema,
@@ -272,9 +247,9 @@
 					settings
 				})
 
-				// Refresh the state store to update UI
 				refreshStateStore(flowStore)
-				await acceptPendingFlowEditsIfEnabled(true)
+				finish?.()
+				await acceptPendingFlowEditsIfEnabled()
 				return result
 			} catch (error) {
 				throw new Error(
@@ -289,23 +264,49 @@
 			!aiChatManager.autoAcceptEditsActive &&
 			$currentEditor?.type === 'script' &&
 			selectedId &&
-			diffManager?.moduleActions[selectedId]?.pending &&
-			$currentEditor.editor.getAiChatEditorHandler()
+			$currentEditor.stepId === selectedId &&
+			diffManager?.moduleActions[selectedId]?.pending
 		) {
+			const editor = $currentEditor
+			const handler = editor.editor.getAiChatEditorHandler()
+			const id = selectedId
 			const moduleLastSnapshot = diffManager.beforeFlow
 				? (findModuleInFlow(diffManager.beforeFlow.value, selectedId) ?? undefined)
 				: undefined
 			const content =
 				moduleLastSnapshot?.value.type === 'rawscript' ? moduleLastSnapshot.value.content : ''
-			if (content.length > 0) {
-				untrack(() =>
-					$currentEditor.editor.reviewAppliedCode(content, {
+			const current = findModuleInFlow(flowStore.val.value, id)
+			if (
+				handler &&
+				content.length > 0 &&
+				current?.value.type === 'rawscript' &&
+				current.value.content !== content
+			) {
+				const proposedCode = current.value.content
+				let cancelled = false
+				void tick().then(() => {
+					if (cancelled || editor.editor.getCode() !== proposedCode) return
+					editor.editor.reviewAppliedCode(content, {
 						onFinishedReview: () => {
-							diffManager?.acceptModule(selectedId, flowStore)
-							$currentEditor.hideDiffMode()
+							if (cancelled || $currentEditor !== editor || selectedId !== id) return
+							// Monaco only shows the code. Inputs and settings still need a step review.
+							if (
+								editor.editor.getCode() === proposedCode &&
+								!diffManager?.isManuallyEdited(id) &&
+								deepEqual(moduleLastSnapshot, { ...current, value: { ...current.value, content } })
+							) {
+								diffManager?.acceptModule(id, flowStore)
+							}
+							editor.hideDiffMode()
 						}
 					})
-				)
+				})
+				return () => {
+					cancelled = true
+					// Resolving a step from the graph or header must also retire Monaco's revert actions.
+					if (handler.getReviewMode() === 'revert')
+						void handler.finish({ disableReviewCallback: true })
+				}
 			}
 		}
 	})

@@ -174,7 +174,7 @@
 						class="text-emphasis text-xs font-semibold flex items-center gap-1 w-full justify-between"
 					>
 						<div>
-							Path
+							Route path
 							<Required required={true} />
 						</div>
 					</div>
@@ -188,7 +188,7 @@
 							}
 						}}
 						bind:value={route_path}
-						error={routeError !== ''}
+						error={routeError !== '' && (dirtyRoutePath || route_path !== '')}
 					/>
 					<div class="text-2xs text-secondary">
 						Use ':myparam' for path params and '*mywildcard' for wildcards

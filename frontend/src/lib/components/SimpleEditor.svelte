@@ -78,7 +78,6 @@
 	let pasteListenerCleanup: (() => void) | undefined = undefined
 
 	let statusDiv = $state<Element | null>(null)
-	let width = $state(0)
 	let initialized = $state(false)
 	let placeholderVisible = $state(false)
 	// Monaco's content origin. The placeholder is a plain overlay on the editor container, so
@@ -163,7 +162,11 @@
 
 	const dispatch = createEventDispatcher()
 
-	const uri = `file:///${untrack(() => hash)}.${langToExt(untrack(() => lang))}`
+	// The VS Code highlighter resolves file URIs through the filesystem. These buffers only
+	// exist in Monaco's model service, including when a field switches languages.
+	function modelUri() {
+		return mUri.from({ scheme: 'inmemory', path: `/${hash}.${langToExt(lang)}` })
+	}
 
 	/** Materialise the debounced buffer into `code` now. A consumer that must act on
 	 * what is on screen — persisting a draft before navigating away — cannot wait out
@@ -188,6 +191,35 @@
 		if (editor) {
 			editor.trigger('keyboard', 'type', { text: code })
 		}
+	}
+
+	/** The cursor's line and the cursor's offset in it. */
+	export function getCursorLine(): { text: string; offset: number } | undefined {
+		const position = editor?.getPosition()
+		const lineModel = editor?.getModel()
+		if (!position || !lineModel) return undefined
+		return { text: lineModel.getLineContent(position.lineNumber), offset: position.column - 1 }
+	}
+
+	/** Replace `[start, end)` of the cursor's line with `text` as one undoable edit, leaving the
+	 *  cursor after it. */
+	export function replaceInCursorLine(start: number, end: number, text: string): void {
+		const position = editor?.getPosition()
+		if (!editor || !position) return
+		const lineNumber = position.lineNumber
+		editor.executeEdits('picker', [
+			{
+				range: {
+					startLineNumber: lineNumber,
+					startColumn: start + 1,
+					endLineNumber: lineNumber,
+					endColumn: end + 1
+				},
+				text,
+				forceMoveMarkers: true
+			}
+		])
+		editor.setPosition({ lineNumber, column: start + 1 + text.length })
 	}
 
 	export function setCode(ncode: string, formatCode?: boolean): void {
@@ -314,18 +346,18 @@
 	}
 
 	function updateModelAndOptions() {
-		const model = editor?.getModel()
-		if (model) {
+		const current = editor?.getModel()
+		if (current) {
 			// Switch language if it changed
-			if (model.getLanguageId() !== lang) {
-				const currentCode = model.getValue()
-				const uri = `file:///${hash}.${langToExt(lang)}`
+			if (current.getLanguageId() !== lang) {
+				const currentCode = current.getValue()
 				// The old model goes first: `langToExt` maps anything it does not know to
 				// `unknown`, so the new uri is usually the one this model already holds,
 				// and creating over an occupied uri throws ("model already exists").
 				editor?.setModel(null)
-				model.dispose()
-				editor?.setModel(meditor.createModel(currentCode, lang, mUri.parse(uri)))
+				current.dispose()
+				model = meditor.createModel(currentCode, lang, modelUri())
+				editor?.setModel(model)
 			}
 
 			// Update editor options for suggestions, validation decorations, and line numbers
@@ -375,25 +407,22 @@
 		setMonacoJsonOptions()
 		setMonacoJavascriptOptions()
 		await initializeVscode()
+		if (!divEl) return
 		initialized = true
+		const uri = modelUri()
 
 		try {
-			model = meditor.createModel(code ?? '', lang, mUri.parse(uri))
+			model = meditor.createModel(code ?? '', lang, uri)
 		} catch (err) {
 			console.log('model already existed', err)
-			const nmodel = meditor.getModel(mUri.parse(uri))
+			const nmodel = meditor.getModel(uri)
 			if (!nmodel) {
 				throw err
 			}
 			model = nmodel
 		}
 		model.updateOptions(updateOptions)
-		// let widgets: HTMLElement | undefined =
-		// 	document.getElementById('monaco-widgets-root') ?? undefined
 
-		if (!divEl) {
-			return
-		}
 		try {
 			editor = meditor.create(divEl as HTMLDivElement, {
 				...editorConfig(
@@ -514,19 +543,33 @@
 		})
 
 		if (autoHeight) {
-			const updateHeight = () => {
-				if (!editor) return
-				const contentHeight = Math.min(minHeight, editor.getContentHeight())
-				if (divEl) {
-					divEl.style.height = `${contentHeight}px`
+			// Word wrapping can change the content height inside Monaco's ResizeObserver.
+			// Update its container outside that notification, after the editor becomes visible.
+			void tick().then(() => {
+				if (!divEl || !editor) return
+				const updateHeight = () => {
+					if (!divEl || !editor) return
+					const height = Math.min(minHeight, editor.getContentHeight())
+					if (divEl.style.height === `${height}px`) return
+					divEl.style.height = `${height}px`
+					editor.layout()
 				}
-				try {
-					editor.layout({ width, height: contentHeight })
-				} finally {
-				}
-			}
-			editor.onDidContentSizeChange(updateHeight)
-			updateHeight()
+
+				editor.layout()
+				updateHeight()
+
+				let frame: number | undefined
+				editor.onDidContentSizeChange(() => {
+					if (frame !== undefined) return
+					frame = requestAnimationFrame(() => {
+						frame = undefined
+						updateHeight()
+					})
+				})
+				editor.onDidDispose(() => {
+					if (frame !== undefined) cancelAnimationFrame(frame)
+				})
+			})
 		}
 
 		editor.onDidFocusEditorText(() => {
@@ -788,7 +831,6 @@
 		disabled ? 'disabled' : '',
 		!allowVim ? 'nonmain-editor' : ''
 	)}
-	bind:clientWidth={width}
 >
 	{#if placeholder}
 		<div

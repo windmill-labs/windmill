@@ -26,6 +26,9 @@
 	import WaitTimeWarning from '../common/waitTimeWarning/WaitTimeWarning.svelte'
 	import DropdownV2 from '../DropdownV2.svelte'
 	import { Tooltip } from '../meltComponents'
+	import PreviewLink from '../PreviewLink.svelte'
+	import FlowSketchCard from '../graph/FlowSketchCard.svelte'
+	import { previewRun } from '../graph/sketchSource'
 	import RunLabels from './RunLabels.svelte'
 	import type { RunsColumnId } from './runsColumns'
 	import { triggerDisplayNamesMap, triggerIconMap } from '../triggers/utils'
@@ -63,7 +66,25 @@
 	let isJobRecent = $state(true)
 
 	let shown = $derived(new Set(columns))
+	const runId = $derived(!manualSelectionMode && !isExternal &&
+		(job?.job_kind === 'flow' || isFlowPreview(job?.job_kind)) ? job.id : undefined)
+	const workspace = $derived(job?.workspace_id)
+	const preview = $derived(runId && workspace ? previewRun(workspace, runId) : undefined)
 </script>
+
+{#snippet pathLabel(path: string)}
+	{#if preview}
+		{@const load = preview}
+		<PreviewLink class="truncate w-30 cursor-pointer text-left" >
+			{path}
+			{#snippet preview()}
+				<FlowSketchCard {load} title={path} caption={isFlowPreview(job.job_kind) ? 'Flow test' : 'Flow run'} />
+			{/snippet}
+		</PreviewLink>
+	{:else}
+		<span class="truncate w-30" title={path}>{path}</span>
+	{/if}
+{/snippet}
 
 <Portal name="run-row">
 	<ScheduleEditor
@@ -185,9 +206,7 @@
 							{#if isExternal}
 								<span class="w-30 justify-center">-</span>
 							{:else}
-								<span class="truncate w-30" title={job.script_path}>
-									{job.script_path}
-								</span>
+								{@render pathLabel(job.script_path)}
 							{/if}
 							{#if !isExternal || job.script_path?.startsWith('f/')}
 								{@const isFolder = job.script_path?.startsWith('f/')}
@@ -223,13 +242,13 @@
 							{/if}
 						</div>
 					{:else if 'job_kind' in job && isScriptPreview(job.job_kind)}
-						Preview without path
+						Test without path
 					{:else if 'job_kind' in job && job.job_kind == 'dependencies'}
 						lock deps of {truncateHash(job.script_hash ?? '')}
 					{:else if 'job_kind' in job && job.job_kind == 'identity'}
 						no op
 					{:else if 'job_kind' in job && isFlowPreview(job.job_kind)}
-						Preview without path
+						{@render pathLabel('Test without path')}
 					{/if}
 				</div>
 			</div>

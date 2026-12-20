@@ -71,7 +71,8 @@
 	<Popover
 		appearTimeout={0}
 		disappearTimeout={0}
-		class="w-full"
+		notClickable
+		class="block w-full"
 		disablePopup={!isCollapsed || !!hint}
 	>
 		<a

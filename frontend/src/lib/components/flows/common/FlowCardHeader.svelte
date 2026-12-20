@@ -6,6 +6,7 @@
 	import { ScriptService, type FlowModuleValue } from '$lib/gen'
 	import {
 		ArrowUpCircle,
+		EllipsisVertical,
 		Flag,
 		GitFork,
 		Lock,
@@ -17,6 +18,7 @@
 	import { createEventDispatcher, getContext, untrack } from 'svelte'
 	import type { FlowEditorContext } from '../types'
 	import FlowPanelChrome from './FlowPanelChrome.svelte'
+	import FlowPanelBreadcrumb from '../testing/FlowPanelBreadcrumb.svelte'
 	import type { FlowBuilderWhitelabelCustomUi } from '$lib/components/custom_ui'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import { hubBaseUrlStore } from '$lib/stores'
@@ -28,6 +30,7 @@
 	import { getToolNameError } from '$lib/components/flows/agentToolUtils'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
 	import autosize from '$lib/autosize'
+	import EditableInput from '$lib/components/common/EditableInput.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
@@ -37,13 +40,17 @@
 	interface Props {
 		flowModuleValue?: FlowModuleValue | undefined
 		title?: string | undefined
+		editableTitle?: boolean
 		summary?: string | undefined
 		description?: string | undefined
 		/** Static one-line explanation of what this kind of step does. Not the editable
 		 *  `description`, which is the AI-tool prompt the user writes. */
 		subtitle?: string | undefined
 		subtitleDocLink?: string | undefined
+		/** In place of `subtitle`, for one that is not plain text. */
+		subtitleContent?: import('svelte').Snippet
 		children?: import('svelte').Snippet
+		linkedPreview?: import('svelte').Snippet
 		action?: import('svelte').Snippet
 		isAgentTool?: boolean
 		siblingToolNames?: string[]
@@ -52,15 +59,23 @@
 	let {
 		flowModuleValue = undefined,
 		title = undefined,
+		editableTitle = false,
 		summary = $bindable(undefined),
 		description = $bindable(undefined),
 		subtitle = undefined,
 		subtitleDocLink = undefined,
+		subtitleContent,
 		children,
+		linkedPreview,
 		action,
 		isAgentTool = false,
 		siblingToolNames = undefined
 	}: Props = $props()
+
+	const logicStep = $derived(
+		flowModuleValue &&
+			['branchone', 'branchall', 'forloopflow', 'whileloopflow'].includes(flowModuleValue.type)
+	)
 
 	let toolNameError = $derived(
 		isAgentTool ? getToolNameError(summary ?? '', undefined, siblingToolNames) : undefined
@@ -202,23 +217,39 @@
 	})
 </script>
 
-{#snippet summaryInput()}
-	<input
-		bind:value={summary}
-		placeholder={summaryPlaceholder}
-		class={twMerge('w-full grow', toolNameError && '!border-red-400')}
-	/>
+{#snippet summaryInput(fallback?: string)}
+	<!-- Escape cancels the edit; the graph's document listener would also deselect the step. -->
+	<span
+		class="flex min-w-0"
+		role="none"
+		onkeydown={(e) => e.key === 'Escape' && e.stopPropagation()}
+	>
+		<EditableInput
+			value={summary ?? ''}
+			placeholder={fallback ?? summaryPlaceholder}
+			onSave={(v) => (summary = v)}
+			class="min-w-0 max-w-full"
+			textClass={twMerge(
+				'text-sm font-semibold text-emphasis leading-tight',
+				!summary && !fallback && 'font-normal text-hint',
+				toolNameError && 'text-red-500 dark:text-red-400'
+			)}
+		/>
+	</span>
 {/snippet}
 
 <div class="flex flex-col gap-1 px-4 py-2">
 	<div
-		class="overflow-x-auto scrollbar-hidden flex items-center justify-between flex-nowrap w-full"
+		class="overflow-x-auto scrollbar-hidden flex items-center justify-between flex-nowrap w-full gap-1"
 	>
+		<FlowPanelBreadcrumb />
 		{#if flowModuleValue}
-			<span class="mr-4 min-w-0 flex-1 text-sm">
-				<div class="flex min-w-0 items-center space-x-2">
+			<span class="min-w-0 flex-1 text-sm">
+				<div class="flex min-w-0 items-center gap-1">
 					{#if flowModuleValue.type === 'identity'}
 						<span class="font-bold text-xs">Identity (input copied to output)</span>
+					{:else if logicStep}
+						{@render summaryInput(title)}
 					{:else if flowModuleValue.type === 'rawscript'}
 						<div class="mx-0.5">
 							<LanguageIcon lang={flowModuleValue.language} width={20} height={20} />
@@ -228,6 +259,7 @@
 							promptConfigName={isAgentTool ? 'agentToolFunctionName' : 'summary'}
 							code={flowModuleValue.content}
 							class="w-full"
+							quiet
 							elementProps={{
 								placeholder: summaryPlaceholder
 							}}
@@ -235,18 +267,33 @@
 							{siblingToolNames}
 						/>
 					{:else if flowModuleValue.type === 'script' && 'path' in flowModuleValue && flowModuleValue.path}
-						<IconedPath
-							path={flowModuleValue.path}
-							hash={flowModuleValue.hash}
-							class="!w-auto shrink min-w-0"
-						/>
-						{#if scriptItems.length > 0}
-							<DropdownV2 size="sm" placement="bottom-end" items={scriptItems} />
-						{/if}
-
-						<div class="flex min-w-[8rem] flex-1">
+						{#if linkedPreview}
+							<Badge color="indigo">{isHub ? 'Hub' : 'Script'}</Badge>
 							{@render summaryInput()}
-						</div>
+						{:else}
+							<IconedPath
+								path={flowModuleValue.path}
+								hash={flowModuleValue.hash}
+								class="!w-auto shrink min-w-0"
+							/>
+						{/if}
+						{#if scriptItems.length > 0}
+							<DropdownV2
+								class="rounded-md hover:bg-surface-hover"
+								placement="bottom-end"
+								items={scriptItems}
+								triggerLabel="Script actions"
+							>
+								{#snippet buttonReplacement()}
+									<EllipsisVertical class="mx-1.5" size={16} />
+								{/snippet}
+							</DropdownV2>
+						{/if}
+						{#if !linkedPreview}
+							<div class="flex min-w-[8rem] flex-1">
+								{@render summaryInput()}
+							</div>
+						{/if}
 					{:else if flowModuleValue.type === 'flow'}
 						<Badge color="indigo" capitalize>flow</Badge>
 						{@render summaryInput()}
@@ -260,7 +307,9 @@
 				</div>
 			</span>
 		{/if}
-		{#if title}
+		{#if editableTitle}
+			<div class="min-w-0 flex-1">{@render summaryInput(title)}</div>
+		{:else if title && !logicStep}
 			<!-- Absorbs the free space so the actions stay together on the right: with
 			     justify-between alone, adding the detach button centres them. -->
 			<div class="mr-auto truncate pr-2 text-sm font-semibold text-emphasis">{title}</div>
@@ -269,8 +318,10 @@
 		{@render action?.()}
 		<FlowPanelChrome />
 	</div>
+	{@render linkedPreview?.()}
+	{@render subtitleContent?.()}
 	{#if subtitle}
-		<p class="text-xs leading-snug text-tertiary">
+		<p class="text-xs leading-snug text-secondary">
 			{subtitle}
 			{#if subtitleDocLink}
 				<a

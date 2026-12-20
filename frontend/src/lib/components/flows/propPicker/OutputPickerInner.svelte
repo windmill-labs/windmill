@@ -16,8 +16,8 @@
 
 <script lang="ts">
 	import Button from '$lib/components/common/button/Button.svelte'
-	import { Pin, History, Pen, Check, X, Loader2, Pencil, ScrollText } from 'lucide-svelte'
-	import { Alert } from '$lib/components/common'
+	import { Pin, History, Check, ChevronDown, X, Loader2, Pencil, ScrollText } from 'lucide-svelte'
+	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import ObjectViewer from '$lib/components/propertyPicker/ObjectViewer.svelte'
 	import StepHistory from './StepHistory.svelte'
 	import { Popover } from '$lib/components/meltComponents'
@@ -84,7 +84,7 @@
 		prefix = '',
 		allowCopy = false,
 		connectingData = undefined,
-		mock = $bindable({ enabled: false }),
+		mock,
 		moduleId = '',
 		fullResult = false,
 		closeOnOutsideClick = false,
@@ -112,8 +112,7 @@
 
 	let jsonView = $state(false)
 	let clientHeight: number = $state(0)
-	let tmpMock: { enabled: boolean; return_value?: unknown; preview_only?: boolean } | undefined =
-		$state(undefined)
+	let editedValue = $state.raw<unknown>()
 	let error = $state('')
 	let stepHistoryPopover: Popover | undefined = $state(undefined)
 	let historyOpen = $state(false)
@@ -123,38 +122,23 @@
 	let selectedJob: OutputViewerJob = $state(undefined)
 	let showLogs = $state(false)
 
-	const PIN_SCOPE_TIP_KEY = 'hidePinScopeTip'
-	let showPinScopeTip = $state(readPinScopeTip())
-	function readPinScopeTip() {
-		try {
-			return localStorage.getItem(PIN_SCOPE_TIP_KEY) !== 'true'
-		} catch {
-			return false
-		}
-	}
-	function dismissPinScopeTip() {
-		showPinScopeTip = false
-		try {
-			localStorage.setItem(PIN_SCOPE_TIP_KEY, 'true')
-		} catch {}
-	}
-
 	function setPinScope(preview_only: boolean) {
 		if (!mock?.enabled) return
 		onUpdateMock?.({ ...mock, enabled: true, preview_only })
 	}
-	let scopeItems = $derived([
+	const scopeLabel = $derived(mock?.preview_only ? 'Test runs only' : 'Every run')
+	const scopeItems = $derived([
 		{
-			label: 'Test runs',
-			description: 'Runs started from the editor, and the subflows they call',
+			displayName: 'Test runs only',
+			description: 'Use this value in editor tests and the subflows they call.',
 			selected: !!mock?.preview_only,
-			onClick: () => setPinScope(true)
+			action: () => setPinScope(true)
 		},
 		{
-			label: 'Every run',
-			description: 'Deployed runs too: run form, schedules, triggers, webhooks, API',
+			displayName: 'Every run',
+			description: 'Use this value in deployed runs too, including schedules and API calls.',
 			selected: !mock?.preview_only,
-			onClick: () => setPinScope(false)
+			action: () => setPinScope(false)
 		}
 	])
 
@@ -451,7 +435,7 @@
 									{loopStatus.flow === 'forloopflow' ? 'For loop result' : 'While loop result'}
 								</span>
 							</div>
-						{:else if preview === 'mock' || (mock?.enabled && !preview)}
+						{:else if preview === 'mock' || (mock?.enabled && !preview && disableMock)}
 							<div
 								class={twMerge(
 									'min-w-16 text-secondary flex flex-row w-fit items-center gap-2 rounded-md bg-surface-secondary p-1 px-2',
@@ -489,100 +473,82 @@
 				{/if}
 
 				<!-- Pin button -->
-				{#if !disableMock}
-					{@const scoped = mock?.enabled && !preview && !jsonView}
-					<Tooltip disablePopup={mock?.enabled}>
-						<Button
-							color="light"
-							size="xs2"
-							variant="contained"
-							btnClasses={twMerge(
-								'bg-transparent h-[27px]',
-								mock?.enabled || mockUpdateStatus === 'override'
-									? 'text-white bg-blue-500 hover:text-primary hover:bg-blue-700 hover:text-gray-100'
-									: '',
-								jsonView ? 'pointer-events-none' : ''
-							)}
-							startIcon={{ icon: Pin }}
-							iconOnly={mockUpdateStatus !== 'override'}
-							on:click={() => togglePin()}
-							dropdownItems={scoped ? scopeItems : undefined}
-							dropdownBtnClasses="!w-5"
-							title={scoped
-								? mock?.preview_only
-									? 'Pinned in test runs'
-									: 'Pinned in every run'
-								: undefined}
-						>
-							{#if mockUpdateStatus === 'override'}
-								Override pin
-							{/if}
-						</Button>
-						{#snippet text()}
-							Pin data
+				{#if !disableMock && mock?.enabled && !preview}
+					<DropdownV2
+						items={scopeItems}
+						placement="bottom-start"
+						fixedHeight={false}
+						usePointerDownOutside
+						disabled={jsonView}
+						triggerLabel="Change pin scope ({scopeLabel})"
+						class="gap-1 rounded-md border border-border-light bg-surface px-2 py-1 text-xs hover:bg-surface-hover disabled:text-secondary"
+					>
+						{#snippet buttonReplacement()}
+							<Pin size={12} />
+							{scopeLabel}
+							<ChevronDown size={12} />
 						{/snippet}
-					</Tooltip>
+					</DropdownV2>
+					{#if !jsonView}
+						<Button variant="subtle" unifiedSize="sm" title="Unpin result" onClick={togglePin}>
+							Unpin
+						</Button>
+					{/if}
+				{:else if !disableMock}
+					<Button
+						unifiedSize="sm"
+						variant={mockUpdateStatus === 'override' ? 'default' : 'subtle'}
+						startIcon={{ icon: Pin }}
+						iconOnly={mockUpdateStatus !== 'override'}
+						onClick={togglePin}
+						title={mockUpdateStatus === 'restore' ? 'Restore pin' : 'Pin result'}
+					>
+						Override pin
+					</Button>
 				{/if}
 
 				{#if jsonView}
 					<!-- Save button -->
 					<Button
-						size="xs2"
-						color="green"
-						variant="contained"
+						unifiedSize="sm"
+						variant="default"
 						startIcon={{ icon: Check }}
-						btnClasses="h-[27px]"
-						on:click={() => {
-							if (!tmpMock) {
-								return
-							}
+						iconOnly
+						title="Save pinned result"
+						onClick={() => {
+							onUpdateMock?.({ ...mock, enabled: true, return_value: editedValue })
 							jsonView = false
-							mock = tmpMock
-							onUpdateMock?.({
-								enabled: tmpMock?.enabled ?? false,
-								return_value: tmpMock?.return_value
-							})
-							tmpMock = undefined
+							editedValue = undefined
 						}}
-						disabled={!!error || !tmpMock}
+						disabled={!!error || editedValue === undefined}
 					/>
 					<!-- Cancel button -->
 					<Button
-						size="xs2"
-						color="red"
-						variant="contained"
+						unifiedSize="sm"
+						variant="subtle"
 						startIcon={{ icon: X }}
-						btnClasses="h-[27px]"
-						on:click={() => {
+						iconOnly
+						title="Cancel editing pinned result"
+						onClick={() => {
 							jsonView = false
-							tmpMock = undefined
+							editedValue = undefined
 						}}
 					/>
 				{:else if mock?.enabled && !preview && !executingTestJob}
 					<!-- Edit pin button -->
-					<Tooltip disablePopup={mock?.enabled}>
-						<Button
-							size="xs2"
-							color="light"
-							variant="contained"
-							startIcon={{ icon: Pen }}
-							on:click={() => {
-								stepHistoryPopover?.close()
-								jsonView = true
-								tmpMock = undefined
-							}}
-							disabled={!mock?.enabled || !!connectingData}
-							btnClasses={twMerge(
-								'transition-all duration-100 h-[27px]',
-								debouncedCanEditWithDblClick
-									? 'bg-blue-500/10 text-blue-800 dark:text-blue-200'
-									: ''
-							)}
-						/>
-						{#snippet text()}
-							{'Pin the output to allow editing'}
-						{/snippet}
-					</Tooltip>
+					<Button
+						unifiedSize="sm"
+						variant="subtle"
+						startIcon={{ icon: Pencil }}
+						iconOnly
+						title="Edit pinned result"
+						selected={debouncedCanEditWithDblClick}
+						onClick={() => {
+							stepHistoryPopover?.close()
+							jsonView = true
+						}}
+						disabled={!!connectingData}
+					/>
 				{/if}
 
 				<!-- Logs button -->
@@ -637,18 +603,6 @@
 		</div>
 	</div>
 
-	{#if showPinScopeTip && mock?.enabled && !preview && !disableMock}
-		<Alert
-			type="info"
-			size="xs"
-			class="mx-2 mb-1"
-			title="Pins apply to test runs by default"
-			actions={[{ label: 'Got it', onClick: dismissPinScopeTip }]}
-		>
-			Deployed runs execute the step. Change it from the arrow next to the pin.
-		</Alert>
-	{/if}
-
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<!-- svelte-ignore a11y_mouse_events_have_key_events -->
 	<div
@@ -687,7 +641,6 @@
 				if (canEditWithDblClick) {
 					stepHistoryPopover?.close()
 					jsonView = true
-					tmpMock = undefined
 				}
 			}}
 			onmouseenter={() => {
@@ -747,21 +700,9 @@
 				{:then Module}
 					<Module.default
 						bind:error
+						bind:value={editedValue}
 						small
-						on:changeValue={({ detail }) => {
-							if (mock?.enabled) {
-								const newMock = {
-									enabled: true,
-									return_value: structuredClone($state.snapshot(detail))
-								}
-								tmpMock = newMock
-							}
-						}}
-						code={JSON.stringify(
-							mock?.enabled && mock.return_value ? mock.return_value : '',
-							null,
-							2
-						)}
+						code={JSON.stringify(mock?.return_value, null, 2)}
 						class="h-full"
 					/>
 				{/await}

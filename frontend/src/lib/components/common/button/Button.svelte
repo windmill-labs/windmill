@@ -96,6 +96,7 @@
 			  }
 			| undefined
 		dropdownBtnClasses?: string
+		dropdownLabel?: string
 		dropdownItems?: MenuItem[] | (() => MenuItem[]) | undefined
 		hideDropdown?: boolean
 		onClick?: (e?: Event) => void
@@ -140,6 +141,7 @@
 		shortCut = undefined,
 		tooltipPopover = undefined,
 		dropdownBtnClasses = '',
+		dropdownLabel,
 		dropdownItems = undefined,
 		hideDropdown = false,
 		children,
@@ -500,6 +502,7 @@
 			aiId={aiId ? `${aiId}-dropdown` : undefined}
 			aiDescription={aiDescription ? `${aiDescription} dropdown` : undefined}
 			items={computeDropdowns(dropdownItems)}
+			triggerLabel={dropdownLabel}
 			class="h-auto w-fit"
 			hidePopup={hideDropdown}
 			usePointerDownOutside

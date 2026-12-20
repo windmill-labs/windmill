@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { twMerge } from 'tailwind-merge'
+	import { Button } from './common'
 	import { Download, InfoIcon, ClipboardCopy, Expand } from 'lucide-svelte'
 	import Popover from './Popover.svelte'
 	import { copyToClipboard } from '$lib/utils'
@@ -50,48 +50,69 @@
 				)
 			: undefined
 	)
+	const resultDocs = 'https://www.windmill.dev/docs/core_concepts/rich_display_rendering'
 	let downloadName = $derived(`${filename ?? 'result'}.json`)
 </script>
 
-<div class={twMerge('flex flex-row gap-2.5 z-10 text-primary -mt-1 items-center')}>
+<div class="flex items-center gap-0.5 text-primary z-10">
 	{#if customUi?.disableDownload !== true}
-		{#if resultApiPath && shouldDownloadViaClient()}
-			<button
-				class="text-current"
-				onclick={() => downloadViaClient(resultApiPath!, downloadName)}
-				aria-label="Download result"
-			>
-				<Download size={14} />
-			</button>
-		{:else}
-			<a
-				download={downloadName}
-				class="text-current"
-				href={resultApiPath
+		{@const client = resultApiPath && shouldDownloadViaClient()}
+		<Button
+			variant="subtle"
+			unifiedSize="xs"
+			iconOnly
+			btnClasses="min-h-6 min-w-6"
+			startIcon={{ icon: Download }}
+			title="Download result"
+			aria-label="Download result"
+			download={client ? undefined : downloadName}
+			onClick={client ? () => downloadViaClient(resultApiPath!, downloadName) : undefined}
+			href={client
+				? undefined
+				: resultApiPath
 					? `/api${resultApiPath}`
 					: `data:text/json;charset=utf-8,${encodeURIComponent(toJsonStr(result))}`}
-			>
-				<Download size={14} />
-			</a>
-		{/if}
+		/>
 	{/if}
 	{#if disableTooltips !== true}
-		<Popover documentationLink="https://www.windmill.dev/docs/core_concepts/rich_display_rendering">
+		<Popover notClickable documentationLink={resultDocs}>
 			{#snippet text()}
-				The result renderer in Windmill supports rich display rendering, allowing you to customize
-				the display format of your results.
+				A step can return a table, chart or other formatted result.
 			{/snippet}
-			<div>
-				<InfoIcon size={14} />
-			</div>
+			<Button
+				unifiedSize="xs"
+				variant="subtle"
+				iconOnly
+				btnClasses="min-h-6 min-w-6"
+				startIcon={{ icon: InfoIcon }}
+				href={resultDocs}
+				target="_blank"
+				rel="noopener noreferrer"
+				aria-label="Open result formatting documentation in a new tab"
+				title="About result formatting"
+			/>
 		</Popover>
 	{/if}
-	<button onclick={() => copyToClipboard(toJsonStr(result))}>
-		<ClipboardCopy size={14} />
-	</button>
+	<Button
+		unifiedSize="xs"
+		variant="subtle"
+		iconOnly
+		btnClasses="min-h-6 min-w-6"
+		startIcon={{ icon: ClipboardCopy }}
+		aria-label="Copy result as JSON"
+		title="Copy result as JSON"
+		onClick={() => copyToClipboard(toJsonStr(result))}
+	/>
 	{#if !disableExpand}
-		<button onclick={() => dispatch('open-drawer')}>
-			<Expand size={14} />
-		</button>
+		<Button
+			unifiedSize="xs"
+			variant="subtle"
+			iconOnly
+			btnClasses="min-h-6 min-w-6"
+			startIcon={{ icon: Expand }}
+			aria-label="Expand result"
+			title="Expand result"
+			onClick={() => dispatch('open-drawer')}
+		/>
 	{/if}
 </div>

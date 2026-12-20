@@ -5,7 +5,7 @@ export type LabelledLanguage = Script['language'] | 'bunnative' | 'claudesandbox
 /** A language's name, as a tooltip or anywhere the full word fits. */
 export const languageLabel: Record<LabelledLanguage, string> = {
 	python3: 'Python',
-	deno: 'TypeScript',
+	deno: 'TypeScript (Deno)',
 	go: 'Go',
 	bash: 'Bash',
 	powershell: 'PowerShell',
@@ -19,7 +19,7 @@ export const languageLabel: Record<LabelledLanguage, string> = {
 	snowflake: 'Snowflake',
 	mysql: 'MySQL',
 	mssql: 'MS SQL Server',
-	bun: 'TypeScript',
+	bun: 'TypeScript (Bun)',
 	php: 'PHP',
 	rust: 'Rust',
 	ansible: 'Ansible',

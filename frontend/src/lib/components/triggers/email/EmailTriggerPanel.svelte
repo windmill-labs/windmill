@@ -73,8 +73,7 @@
 	{#snippet description()}
 		<div class="flex flex-col gap-2 pb-4">
 			<Description link="https://www.windmill.dev/docs/advanced/email_triggers">
-				Email triggers execute scripts and flows when emails are sent to specific addresses. Each
-				trigger can be configured with a specific local part.
+				Run this {isFlow ? 'flow' : 'script'} when an email arrives at an address you choose.
 			</Description>
 
 			{#if !actingUser?.is_admin && !actingUser?.is_super_admin && selectedTrigger.isDraft}

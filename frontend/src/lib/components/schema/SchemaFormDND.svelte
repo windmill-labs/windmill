@@ -1,11 +1,11 @@
 <script lang="ts">
-	import { createEventDispatcher, untrack } from 'svelte'
-	import { dragHandle, TRIGGERS } from '@windmill-labs/svelte-dnd-action'
+	import { createEventDispatcher, tick, untrack } from 'svelte'
+	import { dragHandle, SOURCES, TRIGGERS } from '@windmill-labs/svelte-dnd-action'
 	import SchemaForm from '../SchemaForm.svelte'
 	import { GripVertical } from 'lucide-svelte'
 	import type { Schema } from '$lib/common'
 	import { deepEqual } from 'fast-equals'
-	import type { SchemaDiff } from '$lib/components/schema/schemaUtils.svelte'
+	import { fieldActionLabel, type SchemaDiff } from '$lib/components/schema/schemaUtils.svelte'
 	import { generateRandomString, readFieldsRecursively, type DynamicInput } from '$lib/utils'
 	interface Props {
 		schema: Schema
@@ -28,6 +28,12 @@
 		lightHeaderFont?: boolean
 		workspace?: string | undefined
 		fillNullableDefault?: boolean
+		fieldActions?: import('svelte').Snippet<[string]>
+		compact?: boolean
+		fieldsOnly?: boolean
+		deferRequired?: boolean
+		fieldEditor?: { name?: string; content: import('svelte').Snippet }
+		shouldHideNoInputs?: boolean
 	}
 
 	let {
@@ -50,6 +56,12 @@
 		dndType = generateRandomString(),
 		lightHeaderFont,
 		workspace = undefined,
+		fieldActions,
+		compact,
+		fieldsOnly,
+		deferRequired,
+		fieldEditor,
+		shouldHideNoInputs,
 		fillNullableDefault = true
 	}: Props = $props()
 
@@ -87,9 +99,15 @@
 	const DRAG_GRACE_PERIOD_MS = 200
 
 	function handleConsider(e) {
-		dragDisabledState = false
 		const { items: newItems, info } = e.detail
 
+		// Keyboard reordering finalizes each arrow move, then stops with a consider event.
+		// Resume schema updates even if the user dropped the field without moving it.
+		if (info.trigger === TRIGGERS.DRAG_STOPPED) {
+			dragDisabledState = true
+			return
+		}
+		dragDisabledState = false
 		if (info.trigger === TRIGGERS.DRAG_STARTED) {
 			dragStartTime = Date.now()
 			items = $state.snapshot(newItems)
@@ -104,12 +122,18 @@
 		items = $state.snapshot(newItems)
 	}
 
-	function handleFinalize(e) {
-		const { items: newItems } = e.detail
+	async function handleFinalize(e) {
+		const { items: newItems, info } = e.detail
+		const focused = info.source === SOURCES.KEYBOARD ? document.activeElement : null
 		dragDisabledState = true
 		items = $state.snapshot(newItems)
 		const newOrder = items.map((item) => item.value)
 		dispatch('reorder', newOrder)
+		// Moving a keyed row up can blur it before the next arrow or drop key arrives.
+		if (focused instanceof HTMLElement) {
+			await tick()
+			if (document.activeElement === document.body) focused.focus()
+		}
 	}
 	$effect(() => {
 		readFieldsRecursively(schema)
@@ -117,15 +141,28 @@
 	})
 </script>
 
-<!-- <pre class="text-xs">3 {JSON.stringify(schema, null, 2)}</pre> -->
-<!-- {JSON.stringify(schema)}
-{dragDisabled} -->
-<!-- {JSON.stringify(items)} -->
-<!-- svelte-ignore a11y_no_static_element_interactions -->
-<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+{#snippet fieldHeaderActions(name: string)}
+	{@render fieldActions?.(name)}
+	{#if !disableDnd}
+		<div
+			class="handle cursor-move text-tertiary {fieldsOnly ? 'p-1.5' : 'p-1'}"
+			aria-label={`Reorder field ${fieldActionLabel(name, schema.properties?.[name]?.title)}`}
+			title="Drag to reorder or press Space, move with the arrow keys and press Space again"
+			use:dragHandle
+		>
+			<GripVertical size={16} />
+		</div>
+	{/if}
+{/snippet}
 
 <SchemaForm
+	fieldHeaderActions={fieldActions && !disabled ? fieldHeaderActions : undefined}
 	{nestedClasses}
+	{compact}
+	{fieldsOnly}
+	{deferRequired}
+	{shouldHideNoInputs}
+	{fieldEditor}
 	{hiddenArgs}
 	on:click
 	on:change
@@ -149,6 +186,7 @@
 		: {
 				items,
 				flipDurationMs,
+				autoAriaDisabled: true,
 				dropTargetStyle: {},
 				type: dndType,
 				morphDisabled: true
@@ -163,7 +201,7 @@
 	{workspace}
 >
 	{#snippet actions()}
-		{#if !disableDnd}
+		{#if !disableDnd && !fieldActions}
 			<div class="w-4 h-6 cursor-move ml-2 handle mt-[9px]" aria-label="drag-handle" use:dragHandle>
 				<GripVertical size={16} />
 			</div>

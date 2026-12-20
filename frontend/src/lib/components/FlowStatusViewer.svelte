@@ -1,12 +1,22 @@
 <script lang="ts">
 	import FlowStatusViewerInner from './FlowStatusViewerInner.svelte'
 	import type { FlowState } from './flows/flowState'
-	import { setContext, untrack, type Snippet } from 'svelte'
+	import { setContext, untrack } from 'svelte'
 	import type { DurationStatus, FlowStatusViewerContext, GraphModuleState } from './graph'
 	import { isOwner as loadIsOwner, type StateStore } from '$lib/utils'
 	import { userStore } from '$lib/stores'
-	import type { CompletedJob, FlowModule, FlowNote, FlowValue, Job } from '$lib/gen'
+	import {
+		JobService,
+		type CompletedJob,
+		type FlowModule,
+		type FlowNote,
+		type FlowValue,
+		type Job
+	} from '$lib/gen'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { resource } from 'runed'
+	import { getActiveReplay } from './recording/replay.svelte'
+	import { restartOf, resumedStep } from './flows/testing/iterationRun'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -15,6 +25,10 @@
 		initialJob?: Job | undefined
 		workspaceId?: string | undefined
 		flowState?: FlowState
+		/** True for a step whose `flowState` entry this run must neither write nor delete: the
+		 * flow editor holds the result of a step tested alone there. */
+		keepStepState?: (stepId: string) => boolean
+		watchLoop?: FlowStatusViewerContext['watchLoop']
 		selectedJobStep?: string | undefined
 		hideFlowResult?: boolean
 		hideTimeline?: boolean
@@ -25,6 +39,7 @@
 		rightColumnSelect?: 'timeline' | 'node_status' | 'node_definition' | 'user_states'
 		isOwner?: boolean
 		wideResults?: boolean
+		inspectRun?: boolean
 		localModuleStates?: Record<string, GraphModuleState>
 		/** Cached subflow definitions, keyed by graph node id (subflow step id, with
 		 * `subflow:` prefix for nested subflows). Populated as the user expands a
@@ -42,6 +57,7 @@
 		onJobsLoaded?: ({ job, force }: { job: Job; force: boolean }) => void
 		onDone?: ({ job }: { job: CompletedJob }) => void
 		showLogsWithResult?: boolean
+		streamStepLogs?: boolean
 		notes?: FlowNote[]
 		groups?: FlowValue['groups']
 		/** Size the graph and its details panel to the parent's height instead of their fixed
@@ -52,8 +68,6 @@
 		/** Let the details panel be closed, leaving the graph the full width until a step is
 		 * selected again. */
 		closableDetails?: boolean
-		/** Rendered over the details of the selected node, whose id it is given. */
-		stepActions?: Snippet<[string]>
 	}
 
 	let {
@@ -61,6 +75,8 @@
 		initialJob = undefined,
 		workspaceId = undefined,
 		flowState = $bindable({}),
+		keepStepState = undefined,
+		watchLoop,
 		selectedJobStep = $bindable(undefined),
 		hideFlowResult = false,
 		hideTimeline = false,
@@ -71,6 +87,7 @@
 		rightColumnSelect = $bindable('timeline'),
 		isOwner = $bindable(false),
 		wideResults = false,
+		inspectRun = false,
 		localModuleStates = $bindable({}),
 		// `$bindable({})` is the right shape for this prop despite CLAUDE.md's
 		// general guidance against `$bindable(default_value)`: that rule targets
@@ -90,20 +107,51 @@
 		onJobsLoaded,
 		onDone,
 		showLogsWithResult = false,
+		streamStepLogs = false,
 		notes: notesProp = undefined,
 		groups: groupsProp = undefined,
 		fillHeight = false,
 		hideRunTabs = false,
-		closableDetails = false,
-		stepActions = undefined
+		closableDetails = false
 	}: Props = $props()
 
 	let lastJobId: string = untrack(() => jobId)
 
-	let globalRefreshes: Record<string, ((clear, root) => Promise<void>)[]> = $state({})
+	type Refresh = (clear: boolean, root?: string) => Promise<void>
+	const globalRefreshes = new Map<string, Set<Refresh>>()
 
+	// Only the selected loop child loads. Compare against the source to identify the others.
+	// The editor's hidden viewer already has this information in its test session.
+	const restart = $derived(restartOf(job))
+	const loopSource = resource(
+		() => {
+			if (!render || getActiveReplay() || !restart?.failed_only) return
+			const step = job?.raw_flow?.modules.find((m) => m.id === restart?.step_id)
+			if (step?.value.type === 'forloopflow') return restart.flow_job_id
+		},
+		async (id) => {
+			const workspace = job?.workspace_id ?? workspaceId ?? $operatingWorkspace
+			if (!id || !workspace) return
+			return JobService.getJob({ workspace, id, noLogs: true, noCode: true }).catch(() => undefined)
+		}
+	)
+	const resumed = $derived.by(() => {
+		const source = loopSource.current
+		const jobs =
+			source?.id === restart?.flow_job_id
+				? source?.flow_status?.modules.find((m) => m.id === restart?.step_id)?.flow_jobs
+				: undefined
+		return resumedStep(job, jobs, localModuleStates)
+	})
+
+	const iterationRequests = new Map<string, symbol>()
 	setContext<FlowStatusViewerContext>('FlowStatusViewer', {
+		iterationRequests,
+		preferFailedIteration: untrack(() => inspectRun || !!watchLoop),
 		flowState,
+		resumed: () => resumed,
+		keepStepState: (stepId) => keepStepState?.(stepId) ?? false,
+		watchLoop: untrack(() => watchLoop),
 		suspendStatus,
 		hideDownloadInGraph: untrack(() => hideDownloadInGraph),
 		hideNodeDefinition: untrack(() => hideNodeDefinition),
@@ -121,8 +169,9 @@
 			console.log('updateJobId 3', jobId)
 			lastJobId = jobId
 			suspendStatus.val = {}
-			globalRefreshes = {}
-			for (let key in localModuleStates) delete flowState[key]
+			globalRefreshes.clear()
+			iterationRequests.clear()
+			for (let key in localModuleStates) if (!keepStepState?.(key)) delete flowState[key]
 			localDurationStatuses = {}
 			localModuleStates = {}
 			// Reset the subflow definition cache too — a new run can reference
@@ -142,21 +191,40 @@
 	})
 
 	let refreshGlobal = async (moduleId: string, clear: boolean, root: string) => {
-		let allFns = globalRefreshes?.[moduleId]?.map((x) => x(clear, root)) ?? []
-		await Promise.all(allFns)
+		const callbacks = globalRefreshes.get(moduleId)
+		if (callbacks) await Promise.all(Array.from(callbacks, (refresh) => refresh(clear, root)))
 	}
 
-	let updateGlobalRefresh = (moduleId: string, updateFn: (clear, root) => Promise<void>) => {
-		globalRefreshes[moduleId] = [...(globalRefreshes[moduleId] ?? []), updateFn]
+	function updateGlobalRefresh(moduleId: string, update: Refresh) {
+		const callbacks = globalRefreshes.get(moduleId) ?? new Set<Refresh>()
+		globalRefreshes.set(moduleId, callbacks)
+		callbacks.add(update)
+		return () => {
+			callbacks.delete(update)
+			if (!callbacks.size && globalRefreshes.get(moduleId) === callbacks) globalRefreshes.delete(moduleId)
+		}
 	}
 
 	let storedToolCallJobs: Record<string, Job> = $state({})
 	let toolCallIndicesToLoad: string[] = $state([])
 
 	let inner: FlowStatusViewerInner | undefined = $state(undefined)
+	export function inspectFailure() {
+		return inner?.inspectFailure()
+	}
+
 	/** Selects a step in the graph, as a click on its node does. */
 	export function selectStep(id: string) {
 		inner?.selectStep(id)
+	}
+
+	/** Shows another iteration of a loop, as the iteration picker on its node does. */
+	export function selectIteration(
+		detail:
+			| { id: string; index: number; manuallySet: true; moduleId: string }
+			| { manuallySet: false; moduleId: string }
+	) {
+		return inner?.selectIteration(detail)
 	}
 </script>
 
@@ -182,10 +250,11 @@
 		{jobId}
 		{workspaceId}
 		{wideResults}
+		{inspectRun}
 		bind:rightColumnSelect
 		{render}
 		{customUi}
-		graphTabOpen={true}
+		graphTabOpen={!streamStepLogs}
 		isNodeSelected={true}
 		{refreshGlobal}
 		{updateGlobalRefresh}
@@ -222,6 +291,5 @@
 		{fillHeight}
 		{hideRunTabs}
 		{closableDetails}
-		{stepActions}
 	/>
 {/key}

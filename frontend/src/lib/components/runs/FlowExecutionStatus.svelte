@@ -50,7 +50,8 @@
 				{#each Object.values(suspendStatus.val) as suspendCount (suspendCount.job.id)}
 					<div>
 						<div class="text-sm">
-							Flow suspended, waiting for {suspendCount.nb} events
+							Waiting for {suspendCount.nb}
+							{suspendCount.nb === 1 ? 'event' : 'events'}
 						</div>
 						<FlowStatusWaitingForEvents
 							job={suspendCount.job}

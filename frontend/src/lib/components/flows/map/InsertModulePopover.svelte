@@ -12,6 +12,7 @@
 		placement?: Placement
 		disableAi?: boolean
 		trigger: import('svelte').Snippet
+		triggerLabel?: string
 		gutter?: number
 	}
 
@@ -20,6 +21,7 @@
 		kind = 'script',
 		disableAi = false,
 		trigger: triggerSnippet,
+		triggerLabel,
 		allowTrigger = false,
 		gutter = 0
 	}: Props = $props()
@@ -27,6 +29,17 @@
 	const portalTarget = overlayPortalTarget('#flow-editor')
 
 	let popover: Popover
+
+	const labels = {
+		script: 'Add step',
+		trigger: 'Add trigger script',
+		preprocessor: 'Add preprocessor',
+		failure: 'Add error handler'
+	}
+
+	export function open() {
+		popover.open()
+	}
 
 	$effect(() => {
 		!popover?.isOpened() && (funcDesc = '')
@@ -36,6 +49,7 @@
 <Popover
 	bind:this={popover}
 	portal={portalTarget()}
+	triggerAttrs={{ 'aria-label': triggerLabel ?? labels[kind] }}
 	contentClasses="p-2 max-w-lg h-[480px] bg-surface"
 	class="inline-block"
 	usePointerDownOutside

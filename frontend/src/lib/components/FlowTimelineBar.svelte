@@ -2,6 +2,7 @@
 	import { msToReadableTime, msToReadableTimeShort } from '$lib/utils'
 	import { ZoomIn, ZoomOut } from 'lucide-svelte'
 	import { twMerge } from 'tailwind-merge'
+	import { Button } from './common'
 	import { Tooltip } from './meltComponents'
 
 	interface TimelineItem {
@@ -17,7 +18,6 @@
 		items: TimelineItem[]
 		selectedIndex?: number
 		now: number
-		timelinelWidth: number
 		showZoomButtons?: boolean
 		onZoom?: () => void
 		zoom?: 'in' | 'out'
@@ -33,7 +33,6 @@
 		items,
 		selectedIndex,
 		now,
-		timelinelWidth,
 		showZoomButtons = false,
 		onZoom,
 		zoom = 'in',
@@ -161,36 +160,24 @@
 	const allOverlaps = $derived(computeAllOverlaps(filteredItems))
 	const maximumOverlaps = $derived(Math.max(...Object.values(allOverlaps)))
 	const opacity = $derived(Math.max(0.02, 1 / maximumOverlaps))
-	// Then in your template, use:
-	// allOverlaps.get(item.id) ?? 0
 </script>
 
 {#if min && filteredItems.length > 0 && startItem?.started_at}
 	<div
-		class="flex items-center gap-2 ml-auto min-w-96 max-w-[1000px] h-4 group"
-		style="width: {timelinelWidth}px"
+		class="group flex h-4 w-[40cqi] max-w-[45%] items-center justify-end gap-2 [@container(max-width:520px)]:order-last [@container(max-width:520px)]:mb-1 [@container(max-width:520px)]:w-[80cqi] [@container(max-width:520px)]:max-w-full"
 	>
 		{#if showZoomButtons}
-			<div class="w-24 flex items-center justify-end">
-				<button
-					onclick={(e) => {
-						e.stopPropagation()
-						onZoom?.()
-					}}
-					class="hover:text-primary hover:bg-surface p-1 -my-1 rounded-md"
-				>
-					{#if zoom === 'in'}
-						<ZoomOut size={12} />
-					{:else}
-						<ZoomIn size={12} />
-					{/if}
-				</button>
-			</div>
-		{:else}
-			<div class="w-24"></div>
+			<Button
+				variant="subtle"
+				unifiedSize="xs"
+				iconOnly
+				startIcon={{ icon: zoom === 'in' ? ZoomOut : ZoomIn }}
+				title={zoom === 'in' ? 'Show full timeline' : 'Zoom in on subflow'}
+				onClick={onZoom}
+			/>
 		{/if}
 		<div
-			class="flex-1 h-1 bg-gray-300 dark:bg-gray-800 rounded-sm overflow-hidden group-hover:h-full transition-all duration-100 relative"
+			class="flex-1 h-1 bg-surface-sunken rounded-sm overflow-hidden group-hover:h-full transition-all duration-100 relative"
 		>
 			{#if waitingLen > 100 && startItem.created_at}
 				<div
@@ -202,8 +189,8 @@
 					style="left: {((startItem.created_at - min) / total) * 100}%; width: {(waitingLen /
 						total) *
 						100}%"
-					class="h-full absolute top-0 bg-gray-300 dark:bg-gray-600"
-					title={msToReadableTime(waitingLen, 1)}
+					class="h-full absolute top-0 bg-surface-secondary"
+					title={msToReadableTime(waitingLen)}
 				>
 				</div>
 			{:else if startItem?.started_at}
@@ -215,27 +202,25 @@
 
 			{#if showIterations}
 				<!-- All iterations with absolute positioning -->
-				{#each filteredItems as item, i}
+				{#each filteredItems as item, i (item.id)}
 					{#if item.started_at}
 						{@const position = calculateItemPosition(item)}
-						<!-- {overlapCount}
-						{opacity} -->
 						<Tooltip
 							style="left: {position.left}%; width: {position.width}%"
 							class="h-full absolute top-0"
 							openDelay={100}
 						>
-							<!-- svelte-ignore a11y_consider_explicit_label -->
 							<div class="relative w-full h-full">
 								<button
+									aria-label={`Iteration ${(idToIterationIndex?.(item.id) ?? 0) + 1}`}
 									class={twMerge(
-										'w-full h-full hover:outline outline-1 outline-blue-800 dark:outline-blue-300 -outline-offset-1 rounded-sm block transition-opacity duration-200',
+										'w-full h-full hover:outline outline-1 outline-border-accent -outline-offset-1 rounded-sm block transition-opacity duration-200',
 										isRunning(item)
 											? 'bg-blue-400'
 											: isJobFailure?.(item.id)
 												? ' bg-red-500'
 												: ' bg-blue-500',
-										i > 0 ? 'border-l border-gray-300 dark:border-gray-800 ' : '',
+										i > 0 ? 'border-l' : '',
 										i === selectedIndex ? 'outline' : ''
 									)}
 									style="opacity: {opacity}"
@@ -249,7 +234,7 @@
 							{#snippet text()}
 								{`#${(idToIterationIndex?.(item.id) ?? 0) + 1}`}
 								<br />
-								{msToReadableTime(getLength(item), 1)}
+								{msToReadableTime(getLength(item))}
 								{#if opacity < 1}
 									<br />
 									<span class="text-xs opacity-75">Overlapping</span>
@@ -267,22 +252,18 @@
 						style="left: {position.left}%; width: {position.width}%"
 						openDelay={100}
 					>
-						<!-- svelte-ignore a11y_consider_explicit_label -->
-						<button
+						<div
 							class={twMerge(
-								'block w-full h-full hover:outline outline-1 outline-white -outline-offset-1 rounded-sm',
+								'w-full h-full rounded-sm',
 								isRunning(selectedItem)
 									? 'bg-blue-400'
 									: isJobFailure?.(selectedItem.id)
 										? ' bg-red-500'
 										: ' bg-blue-500'
 							)}
-							onclick={(e) => {
-								e.stopPropagation()
-							}}
-						></button>
+						></div>
 						{#snippet text()}
-							{msToReadableTime(selectedLen, 1)}
+							{msToReadableTime(selectedLen)}
 						{/snippet}
 					</Tooltip>
 				{/if}
@@ -290,8 +271,8 @@
 		</div>
 		{#if selectedLen > 0}
 			<span
-				class="text-2xs text-primary font-mono font-normal w-10 truncate"
-				title={msToReadableTime(selectedLen, 1)}>{msToReadableTimeShort(selectedLen, 1)}</span
+				class="text-2xs text-secondary tabular-nums text-right w-12 shrink-0"
+				title={msToReadableTime(selectedLen)}>{msToReadableTimeShort(selectedLen)}</span
 			>
 		{/if}
 	</div>

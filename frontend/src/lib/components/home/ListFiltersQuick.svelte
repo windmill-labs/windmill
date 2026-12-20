@@ -49,10 +49,12 @@
 				variant="subtle"
 				startIcon={icon}
 				unifiedSize="sm"
-				btnClasses="justify-start"
+				btnClasses="justify-start h-auto min-h-7 py-1"
 				title={filter}
 			>
-				<span class="truncate">{resourceType ? integrationDisplayName(filter) : filter}</span>
+				<span class="whitespace-normal break-words text-left">
+					{resourceType ? integrationDisplayName(filter) : filter}
+				</span>
 			</Button>
 		</div>
 	{/each}

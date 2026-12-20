@@ -18,10 +18,10 @@
 </script>
 
 <ConfirmationModal
-	title={`Are you sure you want to delete this ${trigger?.isDraft ? 'draft' : 'deployed'} trigger ?`}
+	title={`Delete this ${trigger?.isDraft ? 'draft' : 'deployed'} trigger?`}
 	confirmationText="Delete"
 	open={confirmationModalOpen}
-	trashbin
+	trashbin={!trigger?.isDraft}
 	on:canceled={() => {
 		confirmationModalOpen = false
 	}}
@@ -43,6 +43,7 @@
 	unifiedSize={small ? 'xs' : 'sm'}
 	variant="subtle"
 	destructive
+	title="Delete trigger"
 	startIcon={{ icon: Trash }}
 	iconOnly
 	on:click={() => {

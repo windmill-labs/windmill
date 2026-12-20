@@ -4,6 +4,9 @@ import type { GraphModuleState } from './graph'
 export type ModuleTestState = {
 	loading: boolean
 	cancel?: () => Promise<void>
+	/** Tests the step alone with the values its inputs evaluate to. Set by the step's mounted
+	 * `ModuleTest`, so absent for a step that has none. */
+	run?: (active?: () => boolean) => Promise<void>
 	testJob?: Job
 	hiddenInGraph?: boolean
 }
@@ -42,7 +45,7 @@ export function jobToGraphModuleState(testState: ModuleTestState): GraphModuleSt
 			args: {},
 			...agentActions
 		}
-	} else if (testState.testJob) {
+	} else if (testState.testJob && !testState.testJob.canceled) {
 		return {
 			args: testState.testJob.args,
 			type:
@@ -53,6 +56,7 @@ export function jobToGraphModuleState(testState: ModuleTestState): GraphModuleSt
 						: 'Failure',
 			job_id: testState.testJob.id,
 			tag: testState.testJob.tag,
+			result: testState.testJob['result'],
 			duration_ms: testState.testJob['duration_ms'],
 			started_at: testState.testJob.started_at
 				? new Date(testState.testJob.started_at).getTime()

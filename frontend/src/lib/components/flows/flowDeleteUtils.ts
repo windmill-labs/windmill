@@ -41,10 +41,7 @@ export type AgentToolDeleteTarget = DeleteTargetBase & {
 	kind: 'agent_tool'
 }
 
-export type DeleteTarget =
-	| PreprocessorDeleteTarget
-	| StructureDeleteTarget
-	| AgentToolDeleteTarget
+export type DeleteTarget = PreprocessorDeleteTarget | StructureDeleteTarget | AgentToolDeleteTarget
 
 export type DeletePlan = {
 	inputIds: string[]
@@ -253,7 +250,7 @@ function getDeleteSelection(
 		}
 	}
 
-	return { kind: 'select', id: 'settings-metadata' }
+	return { kind: 'clear' }
 }
 
 function uniqueIds(ids: string[]): string[] {

@@ -10,30 +10,25 @@
 </script>
 
 <script lang="ts">
-	import { fade } from 'svelte/transition'
 	import AnimatedButton from '../common/button/AnimatedButton.svelte'
 	import PulseButton from '../common/button/PulseButton.svelte'
 	import Button from '../common/button/Button.svelte'
-	import { CircleStop, History, Play, Loader2, ExternalLink } from 'lucide-svelte'
+	import { ChevronDown, CircleStop, TextCursorInput, History, Import, Loader2 } from 'lucide-svelte'
 	import ConnectionIndicator, {
 		type ConnectionInfo
 	} from '../common/alert/ConnectionIndicator.svelte'
 	import CaptureTable from './CaptureTable.svelte'
-	import { createEventDispatcher, onDestroy, getContext, onMount, untrack } from 'svelte'
+	import { createEventDispatcher, onDestroy, getContext, onMount, tick, untrack } from 'svelte'
 	import type { CaptureTriggerKind, Capture } from '$lib/gen'
 	import CaptureIcon from './CaptureIcon.svelte'
 	import type { TriggerContext } from '$lib/components/triggers'
-	import { Pane, Splitpanes } from 'svelte-splitpanes'
 	import { Popover } from '$lib/components/meltComponents'
 	import { CaptureService } from '$lib/gen'
-	import { isObject, sendUserToast } from '$lib/utils'
-	import { triggerIconMap } from './utils'
-	import { formatDateShort } from '$lib/utils'
+	import { formatDateShort, isObject, sendUserToast } from '$lib/utils'
+	import Section from '$lib/components/Section.svelte'
 	import DisplayResult from '$lib/components/DisplayResult.svelte'
 	import DisplayResultControlBar from '$lib/components/DisplayResultControlBar.svelte'
 	import Description from '$lib/components/Description.svelte'
-	import { twMerge } from 'tailwind-merge'
-	import { FlaskConical } from 'lucide-svelte'
 	import Alert from '../common/alert/Alert.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { useRoleCapabilities, useTriggerLock } from '$lib/operatorWriteRights'
@@ -48,8 +43,6 @@
 		disabled?: boolean | undefined
 		captureType: CaptureTriggerKind
 		captureInfo: CaptureInfo
-		hasPreprocessor?: boolean
-		isFlow?: boolean
 		captureLoading?: boolean
 		description?: import('svelte').Snippet
 		children?: import('svelte').Snippet
@@ -60,8 +53,6 @@
 		disabled = undefined,
 		captureType,
 		captureInfo,
-		hasPreprocessor = false,
-		isFlow = false,
 		captureLoading = false,
 		description,
 		children,
@@ -71,13 +62,16 @@
 	// The button inserts an inline script, which the server refuses in a compose-only role's flow.
 	const canAddInlinePreprocessor = $derived(!captureInfo.isFlow || $roleCaps.flows !== 'compose')
 
-	const testKind: 'preprocessor' | 'main' = $derived(hasPreprocessor ? 'preprocessor' : 'main')
+	const testKind = $derived(captureInfo.hasPreprocessor ? 'preprocessor' : 'main')
+	let collapsed = $state(true)
+	let historyOpen = $state(false)
+	let section: HTMLDivElement | undefined = $state()
+	let payloadBox: HTMLDivElement | undefined = $state()
 
 	const dispatch = createEventDispatcher<{
 		captureToggle: { disableOnly?: boolean }
-		updateSchema: { payloadData: Record<string, any>; redirect: boolean; args?: boolean }
+		updateSchema: { payloadData: Record<string, any>; action: 'fill' | 'import' }
 		addPreprocessor: { args: Record<string, any> } | null
-		testWithArgs: Record<string, any>
 		applyArgs: { kind: 'main' | 'preprocessor'; args: Record<string, any> }
 	}>()
 
@@ -93,19 +87,20 @@
 		stopCaptureListening()
 	})
 
-	/* function handleUpdateSchema(e: any) {
-		dispatch('updateSchema', {
-			payloadData: e.detail.payloadData,
-			redirect: e.detail.redirect
-		})
-	} */
-
 	let pulseButton: PulseButton | undefined
+	// The hint comes from "Listen for an event" in a flow test, so it starts listening too.
 	function updateShowCaptureHint(show: boolean | undefined) {
 		if (show) {
 			$showCaptureHint = false
+			collapsed = false
 			setTimeout(() => {
-				pulseButton?.triggerPulse(1)
+				// The section sits below the trigger's settings, out of view in a short panel.
+				section?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+				if (!captureInfo.active && !disabled && !$triggerLock) {
+					dispatch('captureToggle', {})
+				} else {
+					pulseButton?.triggerPulse(1)
+				}
 			}, 300)
 		}
 	}
@@ -114,7 +109,8 @@
 	})
 
 	let selectedCapture: Capture | undefined = $state(undefined)
-	function handleSelectCapture(e: any) {
+	function handleSelectCapture(e: CustomEvent<Capture | undefined>) {
+		historyOpen = false
 		if (e.detail) {
 			selectCapture(e.detail)
 		} else if (lastCapture) {
@@ -129,7 +125,7 @@
 	let capturePollingInterval: ReturnType<typeof setInterval> | undefined = undefined
 	let lastCaptureId: number | undefined = undefined
 	let displayResult: DisplayResult | undefined = $state(undefined)
-	let toolbarLocation: 'internal' | 'external' | undefined = $state(undefined)
+	let toolbarLocation: 'self' | 'external' | undefined = $state(undefined)
 	let showRawPayload = $state(false)
 
 	function selectCapture(capture: Capture) {
@@ -210,6 +206,8 @@
 	// Show animation when new capture arrives
 	function showNewCaptureAnimation() {
 		newCaptureReceived = true
+		collapsed = false
+		tick().then(() => payloadBox?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }))
 		setTimeout(() => {
 			newCaptureReceived = false
 		}, 2000) // Animation duration
@@ -258,8 +256,15 @@
 		return payloadData
 	}
 
-	function toggleRawPayload() {
-		showRawPayload = !showRawPayload
+	function applyArgs() {
+		if (!selectedCapture) return
+		const extra = isObject(selectedCapture.preprocessor_args)
+			? selectedCapture.preprocessor_args
+			: {}
+		dispatch('applyArgs', {
+			kind: testKind,
+			args: { ...structuredClone($state.snapshot(selectedCapture.main_args ?? {})), ...extra }
+		})
 	}
 
 	const payloadData = $derived(getCapturePayload(selectedCapture, showRawPayload))
@@ -279,277 +284,193 @@
 	})
 </script>
 
-<Splitpanes>
-	<Pane size={50} minSize={30}>
-		<div
-			class="flex flex-col gap-1 px-4 py-2 h-full w-full overflow-auto"
-			style="scrollbar-gutter: stable"
-		>
-			<div class="text-sm text-secondary flex items-center gap-1">
-				<FlaskConical size={16} />
-				Test trigger
-			</div>
-			<div class="flex flex-col gap-1 mb-4 w-full">
-				<div class="flex justify-center w-full">
-					<div class="relative h-fit">
-						<AnimatedButton animate={captureInfo.active} baseRadius="6px">
-							<Button
-								size="xs"
-								on:click={() => dispatch('captureToggle', {})}
-								disabled={disabled || !!$triggerLock}
-								variant={captureInfo.active ? 'default' : 'accent-secondary'}
-								selected={captureInfo.active}
-								startIcon={captureInfo.active
-									? { icon: CircleStop }
-									: { icon: CaptureIcon, props: { variant: 'redDot' } }}
-								loading={captureLoading}
-								btnClasses={captureInfo.active ? '!bg-surface' : ''}
-							>
-								{#if captureInfo.active}
-									<p class="w-24" transition:fade={{ duration: 300 }}>Stop capturing</p>
-								{:else}
-									<p class="w-24" transition:fade={{ duration: 300 }}>Start capturing</p>
-								{/if}
-							</Button>
-						</AnimatedButton>
+{#snippet listenButton()}
+	<div class="flex items-center gap-2">
+		{#if captureInfo.active}
+			<ConnectionIndicator connectionInfo={captureInfo.connectionInfo} />
+		{/if}
+		<PulseButton bind:this={pulseButton}>
+			<AnimatedButton animate={captureInfo.active} baseRadius="6px">
+				<Button
+					unifiedSize="sm"
+					onClick={() => {
+						if (!captureInfo.active) collapsed = false
+						dispatch('captureToggle', {})
+					}}
+					disabled={disabled || !!$triggerLock}
+					title={$triggerLock || (disabled ? 'Complete the settings above first' : undefined)}
+					variant="default"
+					selected={captureInfo.active}
+					startIcon={captureInfo.active ? { icon: CircleStop } : { icon: CaptureIcon }}
+					loading={captureLoading}
+				>
+					{captureInfo.active ? 'Stop listening' : 'Listen for an event'}
+				</Button>
+			</AnimatedButton>
+		</PulseButton>
+	</div>
+{/snippet}
 
-						<div class="absolute top-1/2 -translate-y-1/2 -right-5">
-							{#if captureInfo.active}
-								<ConnectionIndicator connectionInfo={captureInfo.connectionInfo} />
-							{/if}
-						</div>
-					</div>
-				</div>
-
-				<div class="mt-4 mb-2">
-					{#if displayAlert}
-						<Alert type="warning" title="Trigger deployed" size="xs" class="mb-4">
-							Capturing on a deployed trigger can cause event loss on the deployed trigger. Treat
-							carefully.
-						</Alert>
-					{/if}
-					<Description>
-						<div class="relative min-h-8">
-							{#key (captureInfo.active, disabled)}
-								<div
-									class={twMerge(
-										'absolute top-0 left-0 w-full text-center',
-										disabled === true && !$triggerLock ? 'text-red-600 dark:text-red-400' : ''
-									)}
-									in:fade={{ duration: 100, delay: 50 }}
-									out:fade={{ duration: 50 }}
-								>
-									{#if $triggerLock}
-										{$triggerLock}.
-									{:else if disabled === true}
-										Enter a valid configuration to start capturing.
-									{:else}
-										{@render description?.()}
-									{/if}
-								</div>
-							{/key}
-						</div>
-					</Description>
-				</div>
-
-				{#if children}
-					<div class="grow min-h-0 flex flex-col gap-4">
-						{@render children?.()}
-					</div>
+<div bind:this={section}>
+	<!-- Collapsed, it is one row whose button still starts listening in one click. -->
+	<Section label="Test trigger" collapsable small bind:collapsed>
+		{#snippet badge()}
+			{@render listenButton()}
+		{/snippet}
+		{#snippet action()}
+			{@render listenButton()}
+		{/snippet}
+		<div class="flex flex-col gap-4">
+			<Description class="text-secondary">
+				See what this trigger receives without running the {captureInfo.isFlow ? 'flow' : 'script'}.
+				You can use an event as test inputs.
+			</Description>
+			{#if displayAlert}
+				<Alert type="warning" title="Trigger deployed" size="xs">
+					The deployed trigger may miss events while you listen.
+				</Alert>
+			{/if}
+			{#if $triggerLock}
+				<Description>{$triggerLock}.</Description>
+			{:else if disabled}
+				<Description>Complete the settings above to listen for events.</Description>
+			{:else}
+				{#if description}
+					<Description>{@render description()}</Description>
 				{/if}
-			</div>
+				{@render children?.()}
+			{/if}
+			{@render capturedEvent()}
 		</div>
-	</Pane>
+	</Section>
+</div>
 
-	<Pane minSize={30} class="flex flex-col">
-		<div class="flex flex-row gap-1 justify-between min-h-[33.5px] pl-1 pr-4">
-			<div class="flex flex-row gap-1 items-center">
-				{#if lastCapture}
-					<Popover
-						placement="left"
-						contentClasses="w-48 min-h-48 max-h-64 overflow-auto"
-						floatingConfig={{
-							placement: 'left-start',
-							offset: { mainAxis: 8, crossAxis: -4.5 },
-							gutter: 0 // hack to make offset effective, see https://github.com/melt-ui/melt-ui/issues/528
-						}}
-						usePointerDownOutside
-					>
-						{#snippet trigger()}
-							<Button
-								size="xs2"
-								color="light"
-								iconOnly
-								startIcon={{ icon: History }}
-								nonCaptureEvent
-								btnClasses="h-[27px]"
-							></Button>
-						{/snippet}
-						{#snippet content()}
-							<CaptureTable
-								{captureType}
-								isFlow={captureInfo.isFlow}
-								path={captureInfo.path}
-								on:selectCapture={handleSelectCapture}
-								fullHeight
-								headless
-								addButton={false}
-								noBorder
-							/>
-						{/snippet}
-					</Popover>
-				{/if}
-				{#if selectedCapture}
-					{@const SvelteComponent = triggerIconMap[captureType]}
-					<div
-						class="min-w-16 text-primary flex flex-row w-fit items-center gap-2 rounded-md bg-surface-secondary p-1 px-2 h-[27px]"
-					>
-						<SvelteComponent size={12} />
-						<span class="text-xs truncate">
-							Capture {formatDateShort(selectedCapture?.created_at)}
-						</span>
-					</div>
-				{/if}
-
-				{#if selectedCapture && !showRawPayload}
-					{@const label = isFlow && testKind === 'main' ? 'Test flow with args' : 'Apply args'}
-					{@const title =
-						isFlow && testKind === 'main'
-							? 'Test flow using captured data'
-							: testKind === 'preprocessor'
-								? 'Apply args to preprocessor'
-								: 'Apply args to inputs'}
+{#snippet capturedEvent()}
+	{#if selectedCapture}
+		<div class="flex shrink-0 flex-wrap items-center justify-between gap-2">
+			<Popover
+				bind:isOpen={historyOpen}
+				placement="bottom-start"
+				contentClasses="h-56 w-72 overflow-auto"
+				triggerAttrs={{ 'aria-label': 'Received events', title: 'Received events' }}
+				usePointerDownOutside
+			>
+				{#snippet trigger()}
+					<span class="flex items-center gap-1 text-xs text-secondary hover:text-emphasis">
+						<History size={14} />
+						Received {formatDateShort(selectedCapture?.created_at)}
+						<ChevronDown size={14} />
+					</span>
+				{/snippet}
+				{#snippet content()}
+					<CaptureTable
+						{captureType}
+						isFlow={captureInfo.isFlow}
+						path={captureInfo.path}
+						on:selectCapture={handleSelectCapture}
+						headless
+						noBorder
+					/>
+				{/snippet}
+			</Popover>
+			<div class="flex items-center gap-2">
+				{#if !captureInfo.hasPreprocessor && !isLoadingBigPayload && selectedCapture.main_args}
 					<Button
-						size="xs2"
-						variant="accent"
-						btnClasses="h-[27px]"
-						dropdownItems={[
-							{
-								label: 'Use as input schema',
-								onClick: async () => {
-									if (!lastCapture) return
-									const payloadData = selectedCapture?.main_args
-									dispatch('updateSchema', {
-										payloadData: payloadData ?? {},
-										redirect: true,
-										args: true
-									})
-								},
-								disabled: !selectedCapture,
-								hidden: !isFlow || testKind !== 'main'
-							}
-						].filter((item) => !item.hidden)}
-						on:click={async () => {
-							if (!selectedCapture) return
-							const payloadData = selectedCapture?.main_args ?? {}
-							if (isFlow && testKind === 'main') {
-								dispatch('testWithArgs', payloadData)
-							} else {
-								const trigger_extra = isObject(selectedCapture.preprocessor_args)
-									? selectedCapture.preprocessor_args
-									: {}
-
-								dispatch('applyArgs', {
-									kind: testKind,
-									args: { ...structuredClone($state.snapshot(payloadData)), ...trigger_extra }
-								})
-							}
-						}}
-						disabled={testKind === 'preprocessor' && !hasPreprocessor}
-						{title}
-						startIcon={isFlow && testKind === 'main' ? { icon: Play } : {}}
+						variant="subtle"
+						unifiedSize="xs"
+						onClick={() => (showRawPayload = !showRawPayload)}
 					>
-						{label}
+						{showRawPayload ? 'Show inputs' : 'Show raw payload'}
 					</Button>
 				{/if}
-			</div>
-
-			{#if displayResult && toolbarLocation === 'external'}
-				<DisplayResultControlBar
-					result={selectedCapture?.main_args}
-					disableTooltips={false}
-					on:open-drawer={() => {
-						if (displayResult && typeof displayResult.openDrawer === 'function') {
-							displayResult.openDrawer()
-						}
-					}}
-				/>
-			{/if}
-		</div>
-		<div class="grow min-h-0 w-full pl-2 py-1 pb-2 flex flex-col">
-			<div class="flex-1 min-h-0 overflow-auto">
-				{#if isLoadingBigPayload}
-					<Loader2 class="animate-spin" />
-				{:else if selectedCapture?.main_args}
-					<div class="bg-surface rounded-md text-sm" class:animate-highlight={newCaptureReceived}>
-						{#if showRawPayload}
-							<Alert type="info" title="Raw payload displayed" size="xs" class="mt-2 mb-2">
-								<div class="flex flex-col gap-2">
-									<div>
-										Add a preprocessor{canAddInlinePreprocessor ? '' : ' from the flow graph'} to use
-										the raw payload data in the flow.
-										<a
-											href="https://www.windmill.dev/docs/core_concepts/preprocessors"
-											target="_blank"
-											rel="noopener noreferrer"
-											class="underline"
-										>
-											Learn more about preprocessors
-											<ExternalLink size={12} class="inline-block" />
-										</a>
-									</div>
-									{#if canAddInlinePreprocessor}
-										<div class="flex justify-end">
-											<Button
-												size="xs"
-												variant="accent"
-												wrapperClasses="w-fit"
-												onclick={() => {
-													if (selectedCapture) {
-														dispatch('addPreprocessor', {
-															args: $state.snapshot(payloadData)
-														})
-													} else {
-														dispatch('addPreprocessor')
-													}
-												}}
-											>
-												Add preprocessor
-											</Button>
-										</div>
-									{/if}
-								</div>
-							</Alert>
-						{/if}
-						<DisplayResult
-							bind:this={displayResult}
-							workspaceId={undefined}
-							jobId={undefined}
-							result={payloadData}
-							externalToolbarAvailable
-							on:toolbar-location-changed={({ detail }) => {
-								toolbarLocation = detail
-							}}
-						/>
-					</div>
-				{:else}
-					<div class="text-center text-primary p-4 bg-surface rounded-md"
-						>No captures to show yet.</div
-					>
+				{#if displayResult && toolbarLocation === 'external'}
+					<DisplayResultControlBar
+						result={payloadData}
+						disableTooltips
+						on:open-drawer={() => displayResult?.openDrawer()}
+					/>
 				{/if}
 			</div>
-
-			{#if !hasPreprocessor && !isLoadingBigPayload && selectedCapture?.main_args}
-				<div class="mt-2 text-2xs text-secondary flex-shrink-0 text-right px-2">
-					{showRawPayload ? '' : 'Need more data about the trigger event?'}
-					<button onclick={toggleRawPayload} class="text-accent cursor-pointer">
-						{showRawPayload ? 'Show processed payload' : 'Show raw payload'}
-					</button>
+		</div>
+		{#if isLoadingBigPayload}
+			<Loader2 class="animate-spin" />
+		{:else if selectedCapture.main_args && selectedCapture.main_args !== 'WINDMILL_TOO_BIG'}
+			<div
+				bind:this={payloadBox}
+				class="max-h-96 min-h-24 overflow-auto rounded-md border bg-surface-tertiary p-2 text-sm"
+				class:animate-highlight={newCaptureReceived}
+			>
+				<DisplayResult
+					bind:this={displayResult}
+					result={payloadData}
+					externalToolbarAvailable
+					growVertical
+					forceJson
+					hideAsJson
+					on:toolbar-location-changed={({ detail }) => (toolbarLocation = detail)}
+				/>
+			</div>
+			{#if showRawPayload}
+				<div class="flex shrink-0 flex-wrap items-center justify-between gap-2">
+					<Description link="https://www.windmill.dev/docs/core_concepts/preprocessors">
+						Add a preprocessor{canAddInlinePreprocessor ? '' : ' from the flow graph'} to use the raw
+						event data.
+					</Description>
+					{#if canAddInlinePreprocessor}
+						<Button
+							unifiedSize="sm"
+							variant="default"
+							onClick={() => dispatch('addPreprocessor', { args: $state.snapshot(payloadData) })}
+						>
+							Add preprocessor
+						</Button>
+					{/if}
+				</div>
+			{:else}
+				<div class="flex shrink-0 flex-wrap items-center gap-2">
+					{#if captureInfo.isFlow && testKind === 'main'}
+						<Button
+							unifiedSize="sm"
+							variant="default"
+							startIcon={{ icon: TextCursorInput }}
+							title="Use this event's values as the flow's test inputs"
+							onClick={() => dispatch('updateSchema', { action: 'fill', payloadData })}
+						>
+							Fill test inputs…
+						</Button>
+						<Button
+							unifiedSize="sm"
+							variant="default"
+							startIcon={{ icon: Import }}
+							title="Add this event's fields to the flow's inputs"
+							onClick={() => dispatch('updateSchema', { action: 'import', payloadData })}
+						>
+							Import fields…
+						</Button>
+					{:else}
+						<Button
+							unifiedSize="sm"
+							variant="default"
+							startIcon={{ icon: TextCursorInput }}
+							onClick={applyArgs}
+							title={testKind === 'preprocessor'
+								? "Use this event's values as the preprocessor's test inputs"
+								: "Use this event's values as test inputs"}
+						>
+							{testKind === 'preprocessor' ? 'Fill preprocessor inputs' : 'Fill test inputs'}
+						</Button>
+					{/if}
 				</div>
 			{/if}
-		</div>
-	</Pane>
-</Splitpanes>
+		{:else}
+			<p class="text-xs text-secondary">This event has no data to use as inputs.</p>
+		{/if}
+	{:else}
+		<p class="text-xs text-secondary">
+			{captureInfo.active ? 'Waiting for an event…' : 'No events yet.'}
+		</p>
+	{/if}
+{/snippet}
 
 <style>
 	@keyframes highlight {

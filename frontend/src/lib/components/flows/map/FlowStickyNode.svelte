@@ -5,7 +5,6 @@
 	import { Badge } from '$lib/components/common'
 	import { DollarSign, Settings, StickyNote } from 'lucide-svelte'
 	import FlowErrorHandlerItem from './FlowErrorHandlerItem.svelte'
-	import Popover from '$lib/components/Popover.svelte'
 	import Button from '$lib/components/common/button/Button.svelte'
 	import OpenInSessionButton, {
 		type OpenInSessionSource
@@ -22,6 +21,7 @@
 		disableAi?: boolean
 		diffManager?: FlowDiffManager
 		compact?: boolean
+		narrow?: boolean
 	}
 
 	let {
@@ -34,80 +34,73 @@
 		toggleNoteMode,
 		disableAi,
 		diffManager,
+		narrow = false,
 		compact = false
 	}: Props = $props()
 
 	const { selectionManager, flowStore } = getContext<FlowEditorContext>('FlowEditorContext')
 	const selectedId = $derived(selectionManager.getSelectedId())
+	const variables = $derived(Object.keys(flowStore.val.value.flow_env ?? {}).length)
+	const noteAction = $derived(noteMode ? 'Exit note mode' : 'Add a sticky note')
 </script>
 
-<div class="flex flex-row gap-2 p-1 rounded-md bg-surface">
+<div
+	class="flex w-max items-center gap-0.5 whitespace-nowrap rounded-md border bg-surface p-1"
+	role="group"
+	aria-label="Flow tools"
+>
 	{#if !disableSettings}
-		<Popover>
-			<Button
-				unifiedSize="sm"
-				wrapperClasses={compact ? undefined : 'min-w-36'}
-				startIcon={{ icon: Settings }}
-				selected={selectedId?.startsWith('settings')}
-				variant="default"
-				title="Settings"
-				iconOnly={compact && !flowStore.val.value.same_worker}
-				onClick={() => selectionManager.selectId('settings')}
-			>
-				{#if !compact}
-					Settings
-				{/if}
-				{#if flowStore.val.value.same_worker}
-					<Badge color="blue" wrapperClass="max-h-[18px]">./shared</Badge>
-				{/if}
-			</Button>
-			{#snippet text()}
-				Settings
-			{/snippet}
-		</Popover>
+		<Button
+			unifiedSize="sm"
+			startIcon={{ icon: Settings }}
+			selected={selectedId?.startsWith('settings')}
+			variant="subtle"
+			title="Flow settings"
+			aria-label="Flow settings"
+			iconOnly={narrow && !flowStore.val.value.same_worker}
+			onClick={() => selectionManager.selectId('settings')}
+		>
+			{#if !narrow}Settings{/if}
+			{#if flowStore.val.value.same_worker}
+				<Badge small color="blue">./shared</Badge>
+			{/if}
+		</Button>
 	{/if}
-	<Popover>
-		<FlowErrorHandlerItem
-			{disableAi}
-			small={smallErrorHandler}
-			{compact}
-			{diffManager}
-			on:generateStep
-		/>
-		{#snippet text()}
-			Error Handler
-		{/snippet}
-	</Popover>
+	<FlowErrorHandlerItem
+		{disableAi}
+		small={smallErrorHandler}
+		{compact}
+		{diffManager}
+		on:generateStep
+	/>
 	{#if !disableStaticInputs}
-		<Popover>
-			<Button
-				wrapperClasses="h-full"
-				unifiedSize="sm"
-				startIcon={{ icon: DollarSign }}
-				selected={selectedId === 'constants'}
-				variant="default"
-				iconOnly
-				onClick={() => selectionManager.selectId('constants')}
-			/>
-			{#snippet text()}
-				Environment Variables
-			{/snippet}
-		</Popover>
+		<Button
+			unifiedSize="sm"
+			startIcon={{ icon: DollarSign }}
+			selected={selectedId === 'constants'}
+			variant="subtle"
+			title="Environment variables"
+			aria-label="Environment variables"
+			iconOnly={compact && !variables}
+			onClick={() => selectionManager.selectId('constants')}
+		>
+			{#if !compact}Variables{/if}
+			{#if variables}<Badge small color="gray">{variables}</Badge>{/if}
+		</Button>
 	{/if}
+	<Button
+		onClick={() => toggleNoteMode?.()}
+		iconOnly={compact}
+		variant="subtle"
+		unifiedSize="sm"
+		title={noteAction}
+		aria-label={compact ? noteAction : undefined}
+		startIcon={{ icon: StickyNote }}
+		selected={noteMode}
+	>
+		{#if !compact}{noteMode ? 'Done' : 'Add note'}{/if}
+	</Button>
 	{#if showFlowAiButton}
 		<OpenInSessionButton source={sessionOpen} deferToHeader />
 	{/if}
-	<Popover>
-		<Button
-			onclick={() => toggleNoteMode?.()}
-			iconOnly
-			variant="default"
-			unifiedSize="sm"
-			startIcon={{ icon: StickyNote }}
-			selected={noteMode}
-		></Button>
-		{#snippet text()}
-			{noteMode ? 'Exit note mode' : 'Add sticky notes'}
-		{/snippet}
-	</Popover>
 </div>

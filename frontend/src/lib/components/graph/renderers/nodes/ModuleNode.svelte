@@ -6,7 +6,6 @@
 		Copy,
 		Trash2,
 		StickyNote,
-		PictureInPicture2,
 		Bug,
 		RefreshCw,
 		Gauge,
@@ -20,15 +19,18 @@
 	import type { ModuleN } from '../../graphBuilder.svelte'
 	import { jobToGraphModuleState } from '$lib/components/modulesTest.svelte'
 	import { getNoteEditorContext } from '../../noteEditor.svelte'
-	import { isMac, type Item } from '$lib/utils'
-	import { getContext, untrack } from 'svelte'
+	import { isMac, msToCompactDuration, type Item } from '$lib/utils'
+	import { untrack } from 'svelte'
 	import { getGraphContext } from '../../graphContext'
 	import { getFlowRunStatusContext } from '../../flowRunStatus.svelte'
 	import { waitingRequest } from '$lib/components/agentRequest'
+	import { usedPinnedResult } from '$lib/components/flows/flowMock'
 	import { Button } from '$lib/components/common'
-	import { workspaceStore } from '$lib/stores'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { countErrorHandlersUnder, firstIterationWithHandler } from '../../nestedErrorHandlers'
-	import { getFlowRunEditedSteps } from '../../flowRunEditedSteps'
+	import { getFlowTestSession } from '$lib/components/flows/testing/flowTestSession.svelte'
+	import { listedRuns } from '$lib/components/flows/testing/listedRuns.svelte'
+	import { runLabel } from '$lib/components/flows/testing/runLabel'
 
 	interface Props {
 		data: ModuleN['data']
@@ -38,18 +40,52 @@
 
 	// Get NoteEditor context for group note creation
 	const noteEditorContext = getNoteEditorContext()
+	const graph = getGraphContext()
 	const flowRunStatus = getFlowRunStatusContext()
-	const editedSinceRun = getFlowRunEditedSteps()
+	const operatingWorkspace = useOperatingWorkspace()
+	const session = getFlowTestSession()
+	// Only the editor's own graph: a run viewer mounted inside the editor draws its own run.
+	let testSession = $derived(data.editMode ? session : undefined)
 
 	let state = $derived.by(() => {
-		const state = data.testModuleState
-			? (jobToGraphModuleState(data.testModuleState) ?? flowRunStatus?.getModuleState(data.id))
-			: flowRunStatus?.getModuleState(data.id)
+		const ran = flowRunStatus?.getModuleState(data.id)
+		// With a test session the graph already holds the step's test in place of the run's state.
+		const state =
+			!testSession && data.testModuleState
+				? (jobToGraphModuleState(data.testModuleState) ?? ran)
+				: ran
 		// An agent waiting on a person reads like an approval step, though its job is running.
 		return state?.type === 'InProgress' && waitingRequest(state)
 			? { ...state, type: 'WaitingForEvents' as const }
 			: state
 	})
+
+	let kept = $derived(!!flowRunStatus?.keptSteps?.has(data.id) && !flowRunStatus.didNotRun(data.id))
+
+	// Names the run the result was kept from as the list of runs names it, which takes that
+	// run's job: the list's cache holds it, so every kept step shares one request.
+	let keptTitle = $derived.by((): string | Promise<string> | undefined => {
+		if (!kept) return undefined
+		if (!testSession) return 'This step kept its earlier result without running again.'
+		const start = `Not run again: this run started at step ${testSession.startedAtStep} and kept this step's result from `
+		const unnamed = start + 'the run it continues'
+		const from = testSession.continuesRun
+		const workspace = testSession.workspace
+		if (!from || !workspace) return unnamed
+		return listedRuns(testSession)
+			.detail(workspace, from)
+			.then(
+				(run) => {
+					const label = runLabel(run)
+					return label ? `${start}the run of ${label}` : unnamed
+				},
+				() => unnamed
+			)
+	})
+
+	let isLoop = $derived(
+		data.module?.value?.type === 'forloopflow' || data.module?.value?.type === 'whileloopflow'
+	)
 
 	// A `message` is the one action with no tool node of its own, so the annotation is the only
 	// place it can show.
@@ -145,7 +181,7 @@
 	 * selected iteration's own handlers are drawn, and nested steps report theirs.
 	 */
 	let hiddenErrorHandlers = $derived.by((): Promise<InsideMark | undefined> | undefined => {
-		const workspace = $workspaceStore
+		const workspace = testSession?.workspace ?? $operatingWorkspace
 		if (!handlerCountKey || !workspace) return undefined
 		const s = untrack(() => state)
 		if (!s) return undefined
@@ -165,7 +201,6 @@
 			)
 		}
 		const iterations = s.flow_jobs
-		const isLoop = valueType === 'forloopflow' || valueType === 'whileloopflow'
 		if (isLoop && data.mayRunErrorHandler && iterations?.length) {
 			const index = s.selectedForloopIndex ?? 0
 			const shown = index >= 0 ? index : iterations.length - 1
@@ -251,6 +286,31 @@
 		return typ
 	})
 
+	// A cancellation records a failure at the interrupted step. Earlier failures may
+	// still be genuine, for example when the flow continued on error.
+	const interrupted = $derived.by(() => {
+		const job = graph?.runView ? flowRunStatus?.flowJob : testSession?.resultsRun
+		const status = job?.flow_status
+		return job?.canceled && type === 'Failure' && status?.modules?.[status.step]?.id === data.id
+	})
+
+	let runNote = $derived.by((): { text: string; title?: string } | undefined => {
+		if (kept) return { text: 'Kept' }
+		if (!graph?.compactNodes || !state) return undefined
+		if (state.skipped) return { text: 'Skipped', title: 'Skipped in this run' }
+		const took = state.duration_ms ? msToCompactDuration(state.duration_ms) : undefined
+		switch (type) {
+			case 'Failure':
+				return interrupted ? { text: took ? `Canceled · ${took}` : 'Canceled' } : undefined
+			case 'WaitingForExecutor':
+				return state.waiting_reason ? undefined : { text: 'Queued' }
+			case 'WaitingForEvents':
+				return state.approval_wait ? undefined : { text: 'Waiting' }
+			default:
+				return undefined
+		}
+	})
+
 	// Define context menu items
 	let noteDisabled = $derived(
 		!noteEditorContext?.noteEditor ||
@@ -259,25 +319,9 @@
 
 	let isPreprocessor = $derived(data.id === 'preprocessor')
 
-	// In modal-panel mode (sessions) step details open on double-click, or on a click on the
-	// already selected step. Surface the action in the ellipsis menu too, with the gesture
-	// that works from any state as its shortcut.
-	const stepExploreHint = getContext<(() => boolean) | undefined>('flowGraphStepExploreHint')
-	const selectionManager = getGraphContext()?.selectionManager
-
 	const menuItems: Item[] = $derived(
 		data.editMode
 			? [
-					...(stepExploreHint?.()
-						? [
-								{
-									displayName: 'Open details',
-									icon: PictureInPicture2,
-									shortcut: 'Double click',
-									action: () => selectionManager?.selectId(data.id, { openPanel: true })
-								}
-							]
-						: []),
 					...(isPreprocessor
 						? []
 						: [
@@ -315,7 +359,7 @@
 	)
 </script>
 
-<NodeWrapper {menuItems}>
+<NodeWrapper {menuItems} wrapperClass="group/node">
 	{#snippet children({ darkMode })}
 		<MapItem
 			moduleId={data.id}
@@ -325,14 +369,14 @@
 			mockApplied={data.editMode
 				? undefined
 				: flowRunStatus?.showsRun
-					? state?.job_kind === 'identity' && !state.skipped
+					? usedPinnedResult(data.module?.mock, state)
 					: !data.module?.mock?.preview_only}
 			moduleAction={data.moduleAction}
+			assets={data.assets}
 			{menuItems}
 			sideAnnotation={agentToolSummary?.short}
 			sideAnnotationTitle={agentToolSummary?.detail}
-			annotation={flowJobs &&
-			(data.module?.value?.type === 'forloopflow' || data.module?.value?.type === 'whileloopflow')
+			annotation={flowJobs && isLoop && !graph?.compactNodes
 				? 'Iteration: ' +
 					((state?.selectedForloopIndex ?? 0) >= 0
 						? (state?.selectedForloopIndex ?? 0) + 1
@@ -340,8 +384,13 @@
 					'/' +
 					(state?.iteration_total ?? '?')
 				: ''}
-			nodeState={state?.skipped ? '_Skipped' : type}
-			duration_ms={state?.duration_ms}
+			editorIterations={graph?.compactNodes && isLoop
+				? { total: state?.iteration_total ?? state?.flow_jobs?.length }
+				: undefined}
+			nodeState={kept || interrupted ? undefined : state?.skipped ? '_Skipped' : type}
+			duration_ms={graph?.compactNodes || kept ? undefined : state?.duration_ms}
+			runNote={runNote?.text}
+			runNoteTitle={kept ? keptTitle : runNote?.title}
 			retries={state?.retries}
 			held={type === 'WaitingForExecutor' && state?.waiting_reason === 'concurrency'
 				? { since: state.held_since, nextCheck: state.scheduled_for }
@@ -379,17 +428,6 @@
 				: undefined}
 		/>
 
-		{#if editedSinceRun?.()?.has(data.id)}
-			<!-- The run shown predates an edit of this step: its state is the old step's. -->
-			<div
-				class="pointer-events-none absolute -inset-1 rounded-lg border border-dashed border-orange-500"
-			></div>
-			<div
-				class="absolute -left-2 -top-2 z-10 h-3 w-3 rounded-full border-2 border-surface-sunken bg-orange-600"
-				title="Edited since this run"
-				data-edited-since-run
-			></div>
-		{/if}
 		{#if type === 'WaitingForExecutor' && state?.waiting_reason}
 			<WaitingMark
 				reason={state.waiting_reason}
@@ -446,17 +484,18 @@
 			{/await}
 		{/if}
 
-		{#if (data.module?.value?.type === 'branchall' || data.module?.value?.type === 'branchone') && data.insertable}
-			<div class="absolute -bottom-10 left-1/2 transform -translate-x-1/2 z-10 flex gap-1">
-				<button
+		<!-- Compact graphs add a branch from after the rightmost branch label instead. -->
+		{#if (data.module?.value?.type === 'branchall' || data.module?.value?.type === 'branchone') && data.insertable && !graph?.compactNodes}
+			<div class="absolute -bottom-10 left-1/2 -translate-x-1/2 z-10 flex gap-1">
+				<Button
 					title="Add branch"
-					class="rounded text-secondary border hover:bg-surface-hover bg-surface p-1"
-					onclick={() => {
-						data?.eventHandlers?.newBranch(data.id)
-					}}
-				>
-					<GitBranchPlus size={16} />
-				</button>
+					aria-label="Add branch"
+					startIcon={{ icon: GitBranchPlus }}
+					iconOnly
+					unifiedSize="xs"
+					variant="default"
+					onClick={() => data?.eventHandlers?.newBranch(data.id)}
+				/>
 			</div>
 		{/if}
 		{#if data.module?.value?.type === 'aidecision' && data.insertable}

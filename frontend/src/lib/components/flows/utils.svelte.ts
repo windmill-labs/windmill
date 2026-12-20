@@ -15,7 +15,7 @@ import { unescapeTemplateBackticks } from '$lib/utils/templateLiteral'
 import { evalSandboxed } from '$lib/utils/quickjsEval.svelte'
 import { get } from 'svelte/store'
 import type { FlowModuleState } from './flowState'
-import { type PickableProperties, dfs } from './previousResults'
+import { type PickableProperties, dfs, resultReferences } from './previousResults'
 import { forEachFlowModule } from './dfs'
 import { withAgentDrafts } from './linkedAgentDrafts'
 import { NEVER_TESTED_THIS_FAR } from './models'
@@ -24,37 +24,68 @@ import type { ExtendedOpenFlow } from './types'
 import type { GraphModuleState } from '../graph'
 import type { ModulesTestStates } from '../modulesTest.svelte'
 
+type StepInput =
+	| { value: any; problem?: never; waitsFor?: never }
+	/** `waitsFor`: the earlier step whose missing result the expression reads. */
+	| { value?: never; problem: string; waitsFor?: string }
+
+const FLOW_RUN_REFERENCE =
+	/^'(variable|resource|flow_env|params|previous_result|resume|resumes|approvers|error)'/
+
+// The step panel and a standalone test must agree on whether a value is available.
+// In particular, a script preview receives arguments, never the expressions themselves.
+export function evaluateStepInput(
+	k: string,
+	mod: FlowModule,
+	pickable: PickableProperties | undefined
+): StepInput {
+	const transforms = mod.value['input_transforms'] as Record<string, InputTransform> | undefined
+	const t = transforms?.[k]
+	if (t?.type !== 'javascript') return { value: t?.type === 'static' ? t.value : undefined }
+	const expr = t.expr ?? ''
+	const iter = (pickable?.flow_input as { iter?: { value?: unknown; index?: unknown } })?.iter
+	if (
+		iter?.value === "Iteration's value" &&
+		iter?.index === "Iteration's index" &&
+		/\bflow_input\s*\.\s*iter\b/.test(expr)
+	) {
+		return { problem: "Needs the loop's item. Run the flow once, or override this input." }
+	}
+
+	let problem: string | undefined
+	try {
+		const value = evalSandboxed(expr, {
+			flow_input: pickable?.flow_input,
+			results: pickable?.priorIds
+		})
+		if (value !== undefined) return { value }
+	} catch (e) {
+		if (e?.name === 'SyntaxError')
+			return { problem: 'Invalid expression. Fix it or override this input.' }
+		if (e?.name === 'ReferenceError' && FLOW_RUN_REFERENCE.test(e.message)) {
+			return { problem: 'Available during a flow run. Override this input to test the step alone.' }
+		}
+		problem = 'Could not evaluate this expression. Check it or override this input.'
+	}
+	for (const id of resultReferences(expr)) {
+		if (pickable?.priorIds[id] === undefined)
+			return {
+				problem: `Step ${id} needs to run first. Test up to this step, or override this input.`,
+				waitsFor: id
+			}
+	}
+	return problem ? { problem } : { value: undefined }
+}
+
 export function evalValue(
 	k: string,
 	mod: FlowModule,
 	pickableProperties: PickableProperties | undefined,
 	showError: boolean
 ): any {
-	let inputTransforms = (mod.value['input_transforms'] ?? {}) as Record<string, InputTransform>
-	let v: any
-	let t = inputTransforms?.[k]
-
-	if (t?.type == 'static') {
-		v = t.value
-	} else if (t?.type == 'javascript') {
-		try {
-			v = evalSandboxed(t.expr, {
-				flow_input: pickableProperties?.flow_input,
-				results: pickableProperties?.priorIds
-			})
-		} catch (e) {
-			if (showError) {
-				sendUserToast(`Error evaluating ${k}: ${e.message}`, true)
-			}
-			v = undefined
-		}
-	} else {
-		v = undefined
-	}
-	if (v === NEVER_TESTED_THIS_FAR) {
-		v = undefined
-	}
-	return v
+	const { value, problem } = evaluateStepInput(k, mod, pickableProperties)
+	if (problem && showError) sendUserToast(`${k} — ${problem}`, true)
+	return value
 }
 
 /** Ensure modules comes first and groups last in the value object for readable YAML export. */

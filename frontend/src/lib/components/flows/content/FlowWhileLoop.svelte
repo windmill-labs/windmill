@@ -1,12 +1,10 @@
 <script lang="ts">
-	import { getContext, tick } from 'svelte'
+	import { tick } from 'svelte'
 	import FlowCard from '../common/FlowCard.svelte'
-	import type { FlowEditorContext } from '../types'
 	import Toggle from '$lib/components/Toggle.svelte'
-	import { Button, Drawer, Alert, Tab, Tabs } from '$lib/components/common'
+	import { Alert, Tab, Tabs } from '$lib/components/common'
 
-	import { Play } from 'lucide-svelte'
-	import type { FlowModule, Job, WhileloopFlow } from '$lib/gen'
+	import type { FlowModule, WhileloopFlow } from '$lib/gen'
 	import FlowLoopIterationPreview from '$lib/components/FlowLoopIterationPreview.svelte'
 	import FlowRunSettings from './FlowRunSettings.svelte'
 	import StepSettingsBadges from './StepSettingsBadges.svelte'
@@ -17,8 +15,9 @@
 	import { SecondsInput } from '$lib/components/common'
 	import { slideDynamic } from '$lib/transitions'
 	import FailureThresholdSetting from './FailureThresholdSetting.svelte'
+	import { getFlowTestSession } from '../testing/flowTestSession.svelte'
 
-	const { flowStateStore } = getContext<FlowEditorContext>('FlowEditorContext')
+	const session = getFlowTestSession()
 
 	interface Props {
 		mod: FlowModule
@@ -31,13 +30,25 @@
 
 	let runSettings: FlowRunSettings | undefined = $state(undefined)
 
-	let previewOpen = $state(false)
-	let jobId: string | undefined = $state(undefined)
-	let job: Job | undefined = $state(undefined)
-
-	let previewIterationArgs = $derived(flowStateStore.val[mod.id]?.previewArgs ?? {})
-
-	let selectedTab = $state('loop')
+	let localTab = $state('loop')
+	// The tab is the one every step panel shares in the flow editor. A loop has no tab for a
+	// step's inputs or result, which both show its first one, and "settings" counts only when
+	// it was opened on this step.
+	const selectedTab = $derived(
+		!session
+			? localTab
+			: session.tab === 'settings' && session.settingsFor === mod.id
+				? 'settings'
+				: 'loop'
+	)
+	function selectTab(tab: string) {
+		// A click on the tab already shown must not turn a shared "result" into "inputs".
+		if (tab === selectedTab) return
+		localTab = tab
+		if (!session) return
+		session.tab = tab === 'settings' ? 'settings' : 'inputs'
+		if (tab === 'settings') session.settingsFor = mod.id
+	}
 	// Keeps "Limit iterations" open while its field is emptied mid-edit; the model holds no
 	// limit meanwhile, and leaving the field empty turns the limit off.
 	let iterationsFieldEmpty = $state(false)
@@ -50,49 +61,22 @@
 		openTab: async (tab) => {
 			// Every setting the intent can name lives in the other tab, which only mounts
 			// `runSettings` once selected.
-			selectedTab = 'settings'
+			selectTab('settings')
 			await tick()
 			runSettings?.openSetting(tab)
 		}
 	})
 </script>
 
-<Drawer bind:open={previewOpen} alwaysOpen size="75%">
-	<FlowLoopIterationPreview
-		modules={mod.value.type == 'whileloopflow' ? mod.value.modules : []}
-		open={previewOpen}
-		previewArgs={previewIterationArgs}
-		whileLoop
-		bind:job
-		bind:jobId
-		on:close={() => {
-			previewOpen = false
-		}}
-	/>
-</Drawer>
-
-<FlowCard {noEditor} title="While loop">
+<FlowCard {noEditor} title="While loop" flowModuleValue={mod.value} bind:summary={mod.summary}>
 	{#snippet header()}
-		<div class="grow">
-			<div class="flex flex-row gap-2 items-center">
-				<div class="grow">
-					<input bind:value={mod.summary} placeholder={'Summary'} />
-				</div>
-				<div class="justify-end">
-					<Button
-						on:click={() => (previewOpen = true)}
-						startIcon={{ icon: Play }}
-						variant="default"
-						size="sm">Test an iteration</Button
-					>
-				</div>
-			</div>
-		</div>
+		{#if mod.value.type === 'whileloopflow'}
+			<FlowLoopIterationPreview {mod} />
+		{/if}
 	{/snippet}
-
 	<div class="flex h-full min-h-0 flex-col">
 		{#if mod.value.type === 'whileloopflow'}
-			<Tabs bind:selected={selectedTab} wrapperClass="shrink-0">
+			<Tabs bind:selected={() => selectedTab, selectTab} wrapperClass="shrink-0">
 				<Tab value="loop" label="Loop" />
 				<Tab value="settings" label="Run settings">
 					{#snippet extra()}
@@ -194,7 +178,10 @@
 							<Toggle
 								size="xs"
 								textClass="text-xs font-normal text-primary"
-								bind:checked={mod.value.skip_failures}
+								bind:checked={
+									() => (mod.value as WhileloopFlow).skip_failures ?? false,
+									(checked) => ((mod.value as WhileloopFlow).skip_failures = checked)
+								}
 								on:change={({ detail }) => {
 									if (!detail) (mod.value as WhileloopFlow).failure_threshold = undefined
 								}}
@@ -220,10 +207,10 @@
 						<Toggle
 							size="xs"
 							textClass="text-xs font-normal text-primary"
-							bind:checked={mod.value.squash}
-							on:change={({ detail }) => {
-								;(mod.value as WhileloopFlow).squash = detail
-							}}
+							bind:checked={
+								() => (mod.value as WhileloopFlow).squash ?? false,
+								(value) => ((mod.value as WhileloopFlow).squash = value)
+							}
 							options={{
 								right: 'Squash',
 								rightTooltip:

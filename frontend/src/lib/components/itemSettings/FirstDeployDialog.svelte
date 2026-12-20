@@ -45,6 +45,7 @@
 	import Modal from '$lib/components/common/modal/Modal.svelte'
 	import Label from '$lib/components/Label.svelte'
 	import Path from '$lib/components/Path.svelte'
+	import { nameFromSummary } from '$lib/itemPath'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import { isPlaceholderName } from '$lib/components/random_positive_adjetive'
 	import {
@@ -65,6 +66,7 @@
 	let step = $state<'details' | 'runAs'>('details')
 	let kind = $state<ShareKind>('flow')
 	let summary = $state('')
+	let reviewTriggers = $state(false)
 	let path: string | undefined = $state()
 	let pathError = $state('')
 	let dirtyPath = $state(false)
@@ -110,14 +112,6 @@
 		})
 	)
 
-	function slug(s: string): string {
-		return s
-			.toLowerCase()
-			.replace(/[^a-z0-9_]/g, '_')
-			.replace(/_+/g, '_')
-			.replace(/^_|_$/g, '')
-	}
-
 	/**
 	 * Ask where a never-deployed item goes and who reaches it, then, where a deploy asks it, who
 	 * it runs on behalf of. Resolves to the choice, or to undefined when the dialog is dismissed.
@@ -125,6 +119,7 @@
 	 */
 	export function ask(opts: {
 		kind: ShareKind
+		reviewTriggers?: boolean
 		summary: string
 		path: string
 		/** The caller picked the path, so it does not follow the summary. */
@@ -141,6 +136,7 @@
 		resolve?.(undefined)
 		step = 'details'
 		kind = opts.kind
+		reviewTriggers = !!opts.reviewTriggers
 		runAsWorkspace = opts.runAs?.targetWorkspace
 		runAsEmail = opts.runAs?.email
 		runAsPermissionedAs = opts.runAs?.permissionedAs
@@ -151,7 +147,7 @@
 		const generated =
 			isPlaceholderName(opts.path) || /^draft_[0-9a-f_]+$/.test(segments.at(-1) ?? '')
 		dirtyPath = !!opts.pathChosen || !generated
-		const name = slug(opts.summary)
+		const name = nameFromSummary(opts.summary)
 		// Named here rather than through Path once it is open: Path parses the path it is handed a
 		// tick after mounting, and drops a name set before that.
 		path = !dirtyPath && name ? [...segments.slice(0, -1), name].join('/') : opts.path
@@ -202,6 +198,7 @@
 <!-- Closed by Escape at the first step, the backdrop or the close button: a dismissal. On the second
      step Escape goes back to the first. -->
 <Modal
+	manageFocus
 	bind:open={() => open, (v) => (v ? (open = true) : finish(undefined))}
 	title="Deploy this {noun}"
 	trail={step === 'runAs'
@@ -211,7 +208,7 @@
 			]
 		: undefined}
 	description={step === 'details'
-		? 'First deploy: choose its name and who can reach it. Share changes both later.'
+		? 'Choose a name and who can access it. You can change both later in Share.'
 		: undefined}
 	kind="X"
 	enterConfirms={false}
@@ -235,7 +232,7 @@
 			<div class="flex flex-row justify-end gap-2">
 				<Button variant="default" unifiedSize="md" onclick={() => (step = 'details')}>Back</Button>
 				<Button variant="accent" unifiedSize="md" disabled={folderDefault.loading} onclick={deploy}
-					>Deploy</Button
+					>{reviewTriggers ? 'Review triggers' : 'Deploy'}</Button
 				>
 			</div>
 		</div>
@@ -249,7 +246,7 @@
 					id: 'first-deploy-summary',
 					placeholder: 'Short summary to be displayed when listed',
 					oninput: (e: Event) => {
-						const typed = slug((e.currentTarget as HTMLInputElement).value)
+						const typed = nameFromSummary((e.currentTarget as HTMLInputElement).value)
 						if (!dirtyPath && typed) pathField?.setName(typed)
 					}
 				}}
@@ -311,7 +308,7 @@
 				disabled={!path || !!pathError || folderDefault.loading}
 				onclick={next}
 			>
-				{asksRunAs ? 'Next' : 'Deploy'}
+				{asksRunAs ? 'Next' : reviewTriggers ? 'Review triggers' : 'Deploy'}
 			</Button>
 		</div>
 	</div>

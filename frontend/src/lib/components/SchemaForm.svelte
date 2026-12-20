@@ -13,7 +13,9 @@
 	import ToggleButton from './common/toggleButton-v2/ToggleButton.svelte'
 	import { getResourceTypes } from './resourceTypesStore'
 	import ArgInput from './ArgInput.svelte'
+	import FieldHeader from './FieldHeader.svelte'
 	import { createEventDispatcher, untrack } from 'svelte'
+	import { fromAction } from 'svelte/attachments'
 	import { deepEqual } from 'fast-equals'
 	import {
 		dragHandleZone,
@@ -82,6 +84,10 @@
 		/** See ArgInput's `fillNullableDefault`; nested forms inherit their parent input's value. */
 		fillNullableDefault?: boolean
 		actions?: import('svelte').Snippet<[{ item: { id: string; value: string } }]> | undefined
+		fieldHeaderActions?: import('svelte').Snippet<[string]>
+		fieldsOnly?: boolean
+		deferRequired?: boolean
+		fieldEditor?: { name?: string; content: import('svelte').Snippet }
 	}
 
 	let {
@@ -126,6 +132,10 @@
 		workspace = undefined,
 		chatInputEnabled = false,
 		fillNullableDefault = true,
+		fieldHeaderActions,
+		fieldsOnly = false,
+		deferRequired = false,
+		fieldEditor,
 		actions: actions_render = undefined
 	}: Props = $props()
 
@@ -219,6 +229,10 @@
 
 	let hidden: Record<string, boolean> = $state({})
 	let fields = $derived(items ?? keys.map((x) => ({ id: x, value: x })))
+	// Keyboard dragging visits every registered zone and reads an item for each child.
+	// A plain form or the "No inputs" placeholder has no matching drag items.
+	const dragZone = fromAction(dragHandleZone, () => dndConfig!)
+	const dragEvents = { onfinalize: bubble('finalize'), onconsider: bubble('consider') }
 
 	function handleHiddenFields(schema: Schema | any, args: Record<string, any>) {
 		for (const x of fields) {
@@ -259,6 +273,7 @@
 		schema && (untrack(() => reorder()), (hidden = {}))
 	})
 	$effect.pre(() => {
+		if (fieldsOnly) return
 		;[schema, args]
 
 		if (args && typeof args == 'object') {
@@ -300,31 +315,25 @@
 <!-- {JSON.stringify(schema)} -->
 <div
 	class="w-full {className} {flexWrap ? 'flex flex-row flex-wrap gap-x-6 ' : ''} {nestedClasses}"
-	use:dragHandleZone={dndConfig ?? {
-		items: [],
-		dragDisabled: true,
-		// A drag-disabled zone otherwise sets aria-disabled="true" on itself, which screen readers
-		// and Playwright apply to every field inside it.
-		autoAriaDisabled: true,
-		zoneTabIndex: -1
-	}}
-	onfinalize={bubble('finalize')}
-	onconsider={bubble('consider')}
+	{@attach dndConfig && fields.length ? dragZone : undefined}
+	{...dragEvents}
 >
 	{#if keys.length > 0 && args}
 		{#each fields as item, i (item.id)}
 			{@const argName = item.value}
 			{@const prop = schema?.properties?.[argName]}
+			{@const editing = fieldEditor && fieldEditor.name === argName}
 			<ResizeTransitionWrapper
 				vertical
 				class={twMerge(
+					editing && '!h-auto',
 					typeof diff[argName] === 'object' &&
 						diff[argName].diff !== 'same' &&
 						'bg-red-300 dark:bg-red-800 rounded-md',
 					item[SHADOW_ITEM_MARKER_PROPERTY_NAME] &&
 						'!visible border-2 border-dashed border-blue-300 dark:border-blue-600 bg-blue-50 dark:bg-blue-900/20 rounded-md [&>*]:invisible'
 				)}
-				innerClass="w-full"
+				innerClass={editing ? 'w-full !relative' : 'w-full'}
 			>
 				<!-- svelte-ignore a11y_click_events_have_key_events -->
 				{#if !hiddenArgs.includes(argName) && keys.includes(argName)}
@@ -385,16 +394,41 @@
 					{/if}
 					<!-- the padded row must stay inside this condition: rendering it for a hidden
 					     field leaves its padding behind as a gap ResizeTransitionWrapper measures -->
-					{#if args && typeof args == 'object' && prop && !hidden[argName]}
+					{#if editing && fieldEditor}
+						{@render fieldEditor.content()}
+					{:else if fieldsOnly && prop}
+						<div class="flex items-center gap-2 border-b py-2">
+							<div class="flex min-w-0 flex-1 flex-col gap-1">
+								<FieldHeader
+									label={argName}
+									labelClass="min-w-0 break-words"
+									required={schema.required?.includes(argName)}
+									type={prop.type}
+									contentEncoding={prop.contentEncoding}
+									format={prop.format}
+								/>
+								{#if prop.title && prop.title !== argName}
+									<span class="break-words text-xs text-secondary">{prop.title}</span>
+								{/if}
+							</div>
+							{@render fieldHeaderActions?.(argName)}
+						</div>
+					{:else if args && typeof args == 'object' && prop && !hidden[argName]}
 						<!-- svelte-ignore a11y_no_static_element_interactions -->
 						<div
-							class="flex flex-row items-center {largeGap ? 'pb-4' : 'pb-2'} "
+							class={twMerge(
+								'group/field flex flex-row items-center',
+								largeGap ? 'pb-4' : 'pb-2',
+								fieldEditor &&
+									'opacity-70 hover:opacity-100 focus-within:opacity-100 motion-safe:transition-opacity'
+							)}
 							onclick={() => {
 								dispatch('click', argName)
 							}}
 						>
 							<ArgInput
 								{lightHeaderFont}
+								{deferRequired}
 								on:change={() => {
 									dispatch('change')
 								}}
@@ -464,6 +498,7 @@
 								{workspace}
 								{css}
 								{displayType}
+								{fieldHeaderActions}
 							>
 								{#snippet actions()}
 									{@render actions_render?.({ item })}

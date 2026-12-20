@@ -18,17 +18,29 @@ const FLOW_LEVEL_PANEL_IDS = new Set([
 	'Trigger'
 ])
 
+/** What an empty selection resolves to: the flow as a whole, which in the flow editor is the
+ * run on screen. No step can take it, since a step id holds no dash. */
+export const FLOW_OVERVIEW_ID = 'flow-overview'
+
+// A popover can keep focus on its trigger or move it into content portalled inside the editor.
+export const FLOW_POPUP_SELECTOR = '[role="menu"], [data-popover][data-state="open"]'
+
 export function isFlowLevelPanelTarget(id: string): boolean {
 	// 'settings-' prefixed, not 'settings' prefixed: step ids are user-editable, so a
 	// step renamed settings_v2 must not be mistaken for the flow's settings panel.
-	return id === 'settings' || id.startsWith('settings-') || FLOW_LEVEL_PANEL_IDS.has(id)
+	return (
+		id === 'settings' ||
+		id === FLOW_OVERVIEW_ID ||
+		id.startsWith('settings-') ||
+		FLOW_LEVEL_PANEL_IDS.has(id)
+	)
 }
 
 export class SelectionManager {
 	#selectedNodes = $state<Node[] | { id: string }[]>([])
 	#selectionMode = $state<'normal' | 'rect-select'>('normal')
 	#clearGraphSelection: () => void = () => {}
-	#onSelectIntent: ((id: string, opts?: SelectIntentOptions) => void) | undefined = undefined
+	#selectListeners = new Set<(id: string, opts?: SelectIntentOptions) => void>()
 
 	constructor() {}
 
@@ -36,15 +48,16 @@ export class SelectionManager {
 		this.#clearGraphSelection = clearGraphSelection
 	}
 
-	/** Fires on every `selectId` call, BEFORE the same-id dedup early-return — so a
-	 * consumer can react even when the id is re-selected (e.g. clicking the already
-	 * selected "Settings" toolbar button to re-open a modal panel). */
-	setOnSelectIntent(cb: ((id: string, opts?: SelectIntentOptions) => void) | undefined) {
-		this.#onSelectIntent = cb
+	/** Reselecting a step can reopen its panel and return the graph to its path. */
+	onSelectIntent(listener: (id: string, opts?: SelectIntentOptions) => void) {
+		this.#selectListeners.add(listener)
+		return () => {
+			this.#selectListeners.delete(listener)
+		}
 	}
 
 	selectId(id: string, opts?: SelectIntentOptions) {
-		this.#onSelectIntent?.(id, opts)
+		for (const listener of this.#selectListeners) listener(id, opts)
 		if (this.#selectedNodes.length === 1 && this.#selectedNodes[0].id === id) {
 			return
 		}
@@ -54,7 +67,7 @@ export class SelectionManager {
 
 	getSelectedId(): string {
 		if (this.#selectedNodes.length === 0) {
-			return 'settings'
+			return FLOW_OVERVIEW_ID
 		}
 		const selectedNode = this.#selectedNodes[0]
 
@@ -97,7 +110,7 @@ export class SelectionManager {
 
 	get selectedIds() {
 		if (this.#selectedNodes.length === 0) {
-			return ['settings']
+			return [FLOW_OVERVIEW_ID]
 		}
 		return [...this.#selectedNodes.map((node) => node.id)]
 	}
@@ -113,7 +126,7 @@ export class SelectionManager {
 		// Before the same-id early return, like `selectId`: re-selecting an already
 		// selected node must still be able to reopen its panel.
 		if (nodes.length === 1) {
-			this.#onSelectIntent?.(nodes[0].id)
+			for (const listener of this.#selectListeners) listener(nodes[0].id)
 		}
 
 		// If the new selection is the same as the current selection, do nothing
@@ -137,7 +150,7 @@ export class SelectionManager {
 
 	// Clear all selections
 	clearSelection() {
-		this.#selectedNodes = [{ id: 'settings' }]
+		this.#selectedNodes = [{ id: FLOW_OVERVIEW_ID }]
 	}
 
 	// Check if a node is selected

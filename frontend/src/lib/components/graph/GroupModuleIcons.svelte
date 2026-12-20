@@ -94,9 +94,9 @@
 	function moduleLabel(mod: FlowModule): string {
 		if (mod.summary) return mod.summary
 		const type = mod.value?.type
-		if (type === 'forloopflow') return 'For loop'
+		if (type === 'forloopflow') return 'For each item'
 		if (type === 'whileloopflow') return 'While loop'
-		if (type === 'branchone') return 'Run one branch'
+		if (type === 'branchone') return 'Choose a path'
 		if (type === 'branchall') return 'Run all branches'
 		if (type === 'flow') return 'Flow'
 		if (type === 'identity') return 'Identity'

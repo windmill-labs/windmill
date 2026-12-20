@@ -15,6 +15,9 @@
 		className?: string
 		previewButton?: import('svelte').Snippet
 		colorClasses: FlowNodeColorClasses
+		compact?: boolean
+		/** Drops the shadow, for a node drawn as text on the canvas rather than as a card. */
+		quiet?: boolean
 	}
 
 	let {
@@ -25,7 +28,9 @@
 		children,
 		className,
 		previewButton,
-		colorClasses
+		colorClasses,
+		compact = false,
+		quiet = false
 	}: Props = $props()
 
 	const dispatch = createEventDispatcher<{
@@ -38,6 +43,10 @@
 		select: string
 	}>()
 
+	function select() {
+		dispatch('select', id || label || '')
+	}
+
 	let hover: boolean = $state(false)
 </script>
 
@@ -46,16 +55,16 @@
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<div
 		class={classNames(
-			'w-full flex relative rounded-md drop-shadow-sm',
-			colorClasses.bg,
+			'w-full max-w-full flex relative rounded-md',
+			quiet ? '' : 'drop-shadow-sm',
+			compact ? '' : colorClasses.bg,
+			compact && selectable ? 'cursor-pointer' : '',
 			onTop ? 'z-[901]' : '',
 			className
 		)}
 		style="width: {NODE.width}px; height: {NODE.height}px;"
 		onpointerdown={() => {
-			if (selectable) {
-				dispatch('select', id || label || '')
-			}
+			if (selectable) select()
 		}}
 		onmouseenter={() => {
 			hover = true
@@ -63,11 +72,14 @@
 		onmouseleave={() => {
 			hover = false
 		}}
-		title={label ? label + ' ' : ''}
-		id={`flow-editor-virtual-${encodeURIComponent(label || label || '')}`}
+		title={selectable ? label : undefined}
+		id={`flow-editor-virtual-${encodeURIComponent(id || label || '')}`}
 	>
-		<div class={twMerge('absolute rounded-md inset-0', selectable ? 'cursor-pointer' : '')}> </div>
-		{@render children?.({ hover })}
+		{#if !compact}
+			<div class={twMerge('absolute rounded-md inset-0', selectable ? 'cursor-pointer' : '')}>
+			</div>
+		{/if}
+		{@render children?.({ hover, select })}
 	</div>
 
 	{@render previewButton?.()}

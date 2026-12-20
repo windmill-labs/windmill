@@ -58,8 +58,7 @@
 					</Alert>
 				{:else}
 					<Description link="https://www.windmill.dev/docs/core_concepts/sqs_triggers">
-						SQS triggers allow you to execute scripts and flows in response to messages in an AWS
-						SQS queue. They can be configured to filter messages based on message attributes.
+						Run this {isFlow ? 'flow' : 'script'} for each message in an AWS SQS queue.
 					</Description>
 				{/if}
 			{/snippet}

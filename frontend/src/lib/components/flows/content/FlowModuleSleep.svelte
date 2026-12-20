@@ -1,6 +1,5 @@
 <script lang="ts">
 	import InputTransformForm from '$lib/components/InputTransformForm.svelte'
-	import type SimpleEditor from '$lib/components/SimpleEditor.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
 	import type { FlowModule } from '$lib/gen'
 	import { stepSettingDefaults } from '../flowStepSettings'
@@ -27,8 +26,6 @@
 	schema.properties['sleep'] = {
 		type: 'number'
 	}
-
-	let editor: SimpleEditor | undefined = $state(undefined)
 
 	let stepPropPicker = $derived(
 		getStepPropPicker(
@@ -77,23 +74,20 @@
 	{#if flowModule.sleep && schema.properties['sleep'] && !sameWorker}
 		<div class="pl-9" transition:slideDynamic>
 			<PropPickerWrapper
-				sidePane
-				flow_input={stepPropPicker.pickableProperties.flow_input}
-				notSelectable
-				{result}
+				dropdown
+				noPadding
 				pickableProperties={stepPropPicker.pickableProperties}
-				on:select={({ detail }) => {
-					editor?.insertAtCursor(detail)
-					editor?.focus()
-				}}
+				stepResult={{ group: 'This step', values: { result } }}
 			>
 				<InputTransformForm
 					bind:arg={flowModule.sleep}
 					argName="sleep"
+					noNewFlowInput
 					{schema}
 					{previousModuleId}
 					argExtra={{ seconds: true, clearable: false }}
-					bind:editor
+					extraLib={`declare const result = ${JSON.stringify(result)};\n` + stepPropPicker.extraLib}
+					pickableProperties={stepPropPicker.pickableProperties}
 				/>
 			</PropPickerWrapper>
 		</div>

@@ -3,7 +3,6 @@
 	import type { FlowModule, ForloopFlow, WhileloopFlow } from '$lib/gen'
 	import type { FlowEditorContext } from '../types'
 	import Toggle from '$lib/components/Toggle.svelte'
-	import SimpleEditor from '$lib/components/SimpleEditor.svelte'
 	import InputTransformForm from '$lib/components/InputTransformForm.svelte'
 	import PropPickerWrapper from '../propPicker/PropPickerWrapper.svelte'
 	import { getStepPropPicker } from '../previousResults'
@@ -30,7 +29,6 @@
 
 	const DEFAULT_THRESHOLD = 5
 
-	let editor: SimpleEditor | undefined = $state(undefined)
 	let schema = $state(emptySchema())
 	schema.properties['failure_threshold'] = { type: 'integer' }
 
@@ -81,28 +79,20 @@
 	/>
 {/snippet}
 
-<PropPickerWrapper
-	sidePane
-	flow_input={stepPropPicker.pickableProperties.flow_input}
-	notSelectable
-	pickableProperties={stepPropPicker.pickableProperties}
-	on:select={({ detail }) => {
-		editor?.insertAtCursor(detail)
-		editor?.focus()
-	}}
->
+<PropPickerWrapper dropdown noPadding pickableProperties={stepPropPicker.pickableProperties}>
 	{#key formKey}
 		<InputTransformForm
 			bind:arg={() => loop().failure_threshold, (v) => (loop().failure_threshold = v)}
 			argName="failure_threshold"
+			noNewFlowInput
 			collapsed={!enabled}
 			{header}
 			{schema}
 			argExtra={{ min: 1, step: 1 }}
 			extraLib={stepPropPicker.extraLib}
+			pickableProperties={stepPropPicker.pickableProperties}
 			animateAppear
 			previousModuleId={previousModule?.id}
-			bind:editor
 		/>
 	{/key}
 </PropPickerWrapper>

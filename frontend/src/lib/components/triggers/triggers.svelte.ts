@@ -25,7 +25,15 @@ import {
 } from '$lib/gen'
 import { enterpriseLicense } from '$lib/stores'
 
-import { getLightConfig, sortTriggers, updateTriggersCount, type Trigger } from './utils'
+import {
+	getLightConfig,
+	runnableTriggerDrafts,
+	sortTriggers,
+	standaloneTriggerDraftKind,
+	updateTriggersCount,
+	type Trigger
+} from './utils'
+import { untrack } from 'svelte'
 import { get, type Writable } from 'svelte/store'
 import type { TriggerType } from './utils'
 import type { ScheduleTrigger } from '../triggers'
@@ -40,9 +48,35 @@ export class Triggers {
 			: undefined
 	)
 
-	constructor(triggers: Trigger[] = [], selectedIndex?: number) {
+	readonly #onDraftChange?: (drafts: Trigger[] | undefined) => void
+
+	constructor(
+		triggers: Trigger[] = [],
+		selectedIndex?: number,
+		onDraftChange?: (drafts: Trigger[] | undefined) => void
+	) {
 		this.#triggers = triggers
 		this.#selectedTriggerIndex = selectedIndex
+		this.#onDraftChange = onDraftChange
+	}
+
+	// Only user edits belong in the runnable's draft. Remote refreshes also replace
+	// the list, and its display and capture data must stay local to the editor.
+	#draftsChanged() {
+		if (!this.#onDraftChange) return
+		untrack(() => {
+			const drafts = this.runnableDrafts.map(
+				({ type, path, isDraft, isPrimary, id, draftConfig }) => ({
+					type,
+					path,
+					isDraft,
+					isPrimary,
+					id,
+					draftConfig
+				})
+			)
+			this.#onDraftChange?.(drafts.length ? drafts : undefined)
+		})
 	}
 
 	get selectedTrigger(): Trigger | undefined {
@@ -65,6 +99,10 @@ export class Triggers {
 		return this.#triggers
 	}
 
+	get runnableDrafts(): Trigger[] {
+		return runnableTriggerDrafts(this.#triggers)
+	}
+
 	setTriggers(triggers: Trigger[]) {
 		this.#triggers = triggers
 	}
@@ -73,11 +111,13 @@ export class Triggers {
 		if (triggerIndex === undefined || triggerIndex < 0 || triggerIndex >= this.#triggers.length) {
 			return
 		}
-		this.#triggers[triggerIndex].draftConfig = draftConfig
+		const trigger = this.#triggers[triggerIndex]
+		trigger.draftConfig = draftConfig
+		if (!standaloneTriggerDraftKind(trigger)) this.#draftsChanged()
 	}
 
 	getDraftTriggersSnapshot(): Trigger[] | undefined {
-		const draftTriggers = this.#triggers.filter((t) => t.draftConfig)
+		const draftTriggers = this.runnableDrafts
 		return draftTriggers.length > 0 ? $state.snapshot(draftTriggers) : undefined
 	}
 
@@ -106,6 +146,7 @@ export class Triggers {
 		}
 
 		this.#triggers.push(newTrigger)
+		if (draftCfg) this.#draftsChanged()
 
 		updateTriggersCount(triggersCountStore, type, 'add', newTrigger.draftConfig)
 
@@ -119,11 +160,14 @@ export class Triggers {
 		if (triggerIndex === undefined || triggerIndex < 0 || triggerIndex >= this.#triggers.length) {
 			return
 		}
-		const { type } = this.#triggers[triggerIndex]
+		const trigger = this.#triggers[triggerIndex]
+		const selected = this.#selectedTrigger
 
 		this.#triggers = this.#triggers.filter((_, index) => index !== triggerIndex)
+		if (selected) this.selectedTriggerIndex = this.#triggers.indexOf(selected)
+		if (trigger.draftConfig && !standaloneTriggerDraftKind(trigger)) this.#draftsChanged()
 
-		updateTriggersCount(triggersCountStore, type, 'remove')
+		updateTriggersCount(triggersCountStore, trigger.type, 'remove')
 	}
 
 	updateTriggers(remoteTriggers: any[], type: TriggerType): number {
@@ -146,6 +190,7 @@ export class Triggers {
 				path: trigger.path,
 				isPrimary: type === 'schedule' && trigger.path === trigger.script_path,
 				isDraft: false,
+				hasDraft: trigger.is_draft,
 				draftConfig: draftConfig,
 				lightConfig: getLightConfig(type, trigger)
 			}
@@ -174,7 +219,7 @@ export class Triggers {
 					path,
 					isPrimary: true,
 					isDraft: false,
-					draftConfig: {
+					lightConfig: {
 						schedule: primarySchedule.cron ? formatCron(primarySchedule.cron) : undefined,
 						args: primarySchedule.args,
 						timezone: primarySchedule.timezone,

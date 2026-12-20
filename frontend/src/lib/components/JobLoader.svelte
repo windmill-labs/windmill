@@ -94,6 +94,7 @@
 
 	let lastStartedAt: number = Date.now()
 	let currentId: string | undefined = $state(undefined)
+	let submitting: Promise<string> | undefined
 	let noPingTimeout: number | undefined = undefined
 	let lastNoLogs = $state(untrack(() => noLogs))
 	let lastCompletedJobId = $state<string | undefined>(undefined)
@@ -177,6 +178,7 @@
 	}
 
 	export async function abstractRun(fn: () => Promise<string>, callbacks?: Callbacks) {
+		let request: Promise<string> | undefined
 		try {
 			isLoading = true
 			scriptProgress = undefined
@@ -185,7 +187,9 @@
 			lastCallbacks = callbacks
 			clearNoPingTimeout()
 			const startedAt = Date.now()
-			const testId = await fn()
+			request = fn()
+			if (!allowConcurentRequests) submitting = request
+			const testId = await request
 
 			if (lastStartedAt < startedAt || allowConcurentRequests) {
 				lastStartedAt = startedAt
@@ -211,6 +215,8 @@
 			currentId = undefined
 			job = undefined
 			throw err
+		} finally {
+			if (submitting === request) submitting = undefined
 		}
 	}
 
@@ -368,14 +374,27 @@
 		)
 	}
 
-	export async function cancelJob() {
-		const id = currentId
-		if (id) {
+	export function cancelJob() {
+		return cancelCurrent(false)
+	}
+
+	/** Keep the watcher for a caller displaying the outcome, including a job that
+	 * finished just before its cancellation reached the queue. */
+	export function cancelAndWatch() {
+		return cancelCurrent(true)
+	}
+
+	async function cancelCurrent(keepWatching: boolean) {
+		// Cancel is already visible while the POST is in flight. Its response must still
+		// belong to this loader when it arrives, or we'd cancel a newer run.
+		const id = currentId ?? (keepWatching ? await submitting?.catch(() => undefined) : undefined)
+		if (id && id === currentId) {
 			lastCallbacks?.cancel?.({ id })
-			clearCurrentId()
-			// Clean up SSE connection
-			currentEventSource?.close()
-			currentEventSource = undefined
+			if (!keepWatching) {
+				clearCurrentId()
+				currentEventSource?.close()
+				currentEventSource = undefined
+			}
 			try {
 				await JobService.cancelQueuedJob({
 					workspace: workspace ?? '',
@@ -383,7 +402,8 @@
 					requestBody: {}
 				})
 			} catch (err) {
-				console.error(err)
+				if (keepWatching && currentId === id) sendUserToast('Could not cancel this test. Try again.', true)
+				else console.error(err)
 			}
 		}
 	}

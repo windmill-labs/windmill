@@ -28,8 +28,12 @@
 			filteredItems = items
 			return
 		}
-		// pre-filter
-		let idxs = uf.filter(plaintextItems, trimmed) ?? []
+		const idxs = uf.filter(plaintextItems, trimmed)
+		// With no searchable terms (e.g. "/" in a path) uFuzzy returns null and info throws.
+		if (idxs === null) {
+			filteredItems = items.filter((_, i) => plaintextItems[i].includes(trimmed))
+			return
+		}
 
 		let info = uf.info(idxs, plaintextItems, trimmed)
 		let order = uf.sort(info, plaintextItems, trimmed)

@@ -31,7 +31,7 @@
 </script>
 
 {#if $copilotInfo.enabled}
-	<DarkPopover>
+	<DarkPopover notClickable>
 		{#snippet text()}
 			{hoverText}
 		{/snippet}
@@ -64,8 +64,8 @@
 {#snippet button({ onPress }: { onPress: () => void })}
 	<Button
 		unifiedSize="sm"
-		color="light"
 		variant="default"
+		aria-label={label}
 		onClick={onPress}
 		startIcon={{ icon: MessagesSquare }}
 		iconOnly

@@ -1,6 +1,5 @@
 <script lang="ts">
 	import InputTransformForm from '$lib/components/InputTransformForm.svelte'
-	import type SimpleEditor from '$lib/components/SimpleEditor.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
 
 	import type { FlowModule } from '$lib/gen'
@@ -49,8 +48,6 @@
 		)
 	)
 
-	let editor: SimpleEditor | undefined = $state(undefined)
-
 	let istimeoutEnabled = $derived(Boolean(flowModule.timeout))
 </script>
 
@@ -77,23 +74,16 @@
 	/>
 	{#if flowModule.timeout && schema.properties['timeout']}
 		<div class="pl-9" transition:slideDynamic>
-			<PropPickerWrapper
-				sidePane
-				flow_input={stepPropPicker.pickableProperties.flow_input}
-				notSelectable
-				pickableProperties={stepPropPicker.pickableProperties}
-				on:select={({ detail }) => {
-					editor?.insertAtCursor(detail)
-					editor?.focus()
-				}}
-			>
+			<PropPickerWrapper dropdown noPadding pickableProperties={stepPropPicker.pickableProperties}>
 				<InputTransformForm
 					bind:arg={flowModule.timeout}
 					argName="timeout"
+					noNewFlowInput
 					{schema}
 					{previousModuleId}
 					argExtra={{ seconds: true }}
-					bind:editor
+					extraLib={stepPropPicker.extraLib}
+					pickableProperties={stepPropPicker.pickableProperties}
 				/>
 			</PropPickerWrapper>
 		</div>
@@ -104,7 +94,7 @@
 			<Alert title="Dynamic timeout only used when testing the full flow" type="info">
 				<p class="text-xs">
 					A dynamic timeout expression is evaluated when running the full flow. It is ignored when
-					running "Test this step" — only a static timeout value applies there.
+					the step is tested alone: only a static timeout value applies there.
 				</p>
 			</Alert>
 		</div>

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Alert } from '$lib/components/common'
+	import CollapseLink from '$lib/components/CollapseLink.svelte'
 	import { getContext, setContext } from 'svelte'
 	import { watch } from 'runed'
 	import type { PropPickerWrapperContext } from '../propPicker/PropPickerWrapper.svelte'
@@ -251,133 +251,142 @@
 </script>
 
 <div class="min-h-full">
-	<FlowCard {noEditor} title="Flow Env Variables">
-		<div class="min-h-full flex-1">
-			<Alert type="info" title="Flow Env Variables" class="m-4">
-				Flow envs can be referenced in any flow step input using the syntax{' '}
-				<code>flow_env.VARIABLE_NAME</code> or <code>flow_env["VARIABLE_NAME"]</code>. These
-				variables are available in the property picker and can be used in JavaScript expressions and
-				input bindings. String values can link to workspace variables using the <DollarSign
-					size={12}
-					class="inline"
-				/> button. Resource type references workspace resources resolved at runtime.
-			</Alert>
+	<FlowCard {noEditor} title="Flow variables">
+		<div class="flex flex-col gap-4 p-4 min-h-full flex-1">
+			<div class="flex flex-col gap-1">
+				<p class="text-xs text-secondary">Reusable values that any step of this flow can read.</p>
+				<CollapseLink text="How to reference them" class="mb-0">
+					<div class="text-2xs text-secondary flex flex-col gap-1 pt-1">
+						<span>
+							In a step input or JavaScript expression, use <code>flow_env.NAME</code> or
+							<code>flow_env["NAME"]</code>. They also appear in the property picker.
+						</span>
+						<span>
+							A string value can point to a workspace variable with the <DollarSign
+								size={10}
+								class="inline"
+							/> button. A resource value is resolved at run time.
+						</span>
+					</div>
+				</CollapseLink>
+			</div>
 
-			{#if flowEnvEntries.length === 0}
-				<Alert type="warning" title="No flow env variables" class="m-4">
-					This flow has no flow env variables defined. Click "Add Variable" to create your first
-					flow env variable.
-				</Alert>
-			{:else}
-				<div class="space-y-4 p-4">
-					{#each flowEnvEntries as entry (entry.id)}
-						<div class="flex flex-col gap-4 p-4 border rounded-lg bg-surface-secondary">
-							<div class="flex items-end gap-3">
-								<div class="flex-1 min-w-0 max-w-xs">
-									<Label label="Variable Name">
-										<input
-											type="text"
-											value={entry.key}
-											onblur={(e) => {
-												const newKey = e.currentTarget.value.trim()
-												if (newKey !== entry.key && newKey !== '') {
-													updateEnvKey(entry.key, newKey)
-												}
-											}}
-											disabled={noEditor}
-											class="input w-full"
-											placeholder="VARIABLE_NAME"
-										/>
-									</Label>
-								</div>
+			{#if flowEnvEntries.length === 0 && noEditor}
+				<p class="text-xs text-hint">No flow variables.</p>
+			{/if}
 
-								<Label label="Type">
-									<Select
-										bind:value={flowEnvTypes[entry.key]}
-										items={typeOptions}
-										disabled={noEditor}
-										size="sm"
-										class="text-sm"
-									/>
-								</Label>
+			{#each flowEnvEntries as entry (entry.id)}
+				<div class="flex flex-col gap-2 p-3 border rounded-md bg-surface-tertiary">
+					<div class="flex flex-wrap items-start gap-2">
+						<Label label="Name" class="flex-1 min-w-32">
+							<input
+								type="text"
+								value={entry.key}
+								onblur={(e) => {
+									const newKey = e.currentTarget.value.trim()
+									if (newKey !== entry.key && newKey !== '') {
+										updateEnvKey(entry.key, newKey)
+									}
+								}}
+								disabled={noEditor}
+								class="input w-full"
+								placeholder="NAME"
+							/>
+						</Label>
 
+						<Label label="Type" class="w-28">
+							<Select
+								bind:value={flowEnvTypes[entry.key]}
+								items={typeOptions}
+								disabled={noEditor}
+								size="sm"
+								class="text-sm"
+							/>
+						</Label>
+
+						{#if !noEditor}
+							<Button
+								iconOnly
+								variant="subtle"
+								unifiedSize="md"
+								startIcon={{ icon: Trash2 }}
+								onClick={() => removeEnvVar(entry.key)}
+								wrapperClasses="self-end"
+								title="Remove {entry.key}"
+								aria-label="Remove {entry.key}"
+							/>
+						{/if}
+					</div>
+
+					<Label label="Value">
+						{#if entry.type === 'resource'}
+							<ResourcePicker
+								bind:value={resourcePaths[entry.key]}
+								disabled={noEditor}
+								workspace={opWs}
+							/>
+						{:else if entry.type === 'json'}
+							<div class="w-full">
+								<JsonEditor
+									bind:code={entry.displayValue}
+									disabled={noEditor}
+									class="min-h-[60px] max-h-[200px]"
+									on:change={() => {
+										updateEnvValue(entry.key, entry.displayValue, 'json')
+									}}
+								/>
+							</div>
+						{:else}
+							<div class="relative group w-full">
+								<input
+									type="text"
+									value={entry.displayValue}
+									oninput={(e) => updateEnvValue(entry.key, e.currentTarget.value, 'string')}
+									disabled={noEditor}
+									class="input w-full"
+									placeholder="Value"
+								/>
 								{#if !noEditor}
 									<Button
-										size="sm"
-										color="red"
-										startIcon={{ icon: Trash2 }}
-										onClick={() => removeEnvVar(entry.key)}
-									>
-										Remove
-									</Button>
+										iconOnly
+										startIcon={{ icon: DollarSign }}
+										unifiedSize="sm"
+										onClick={() => {
+											pickForKey = entry.key
+											variablePicker?.openDrawer?.()
+										}}
+										wrapperClasses="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity absolute right-2 top-1/2 -translate-y-1/2 bg-surface-input"
+										variant="subtle"
+										title="Use a workspace variable"
+									/>
 								{/if}
 							</div>
+							{#if typeof entry.value === 'string' && entry.value.startsWith('$var:') && entry.value.length > 5}
+								<div class="text-2xs text-secondary">
+									Linked to workspace variable <a
+										href="/variables#{entry.value.slice(5)}"
+										target="_blank"
+										class="text-accent underline font-normal">{entry.value.slice(5)}</a
+									>
+								</div>
+							{/if}
+						{/if}
+					</Label>
+				</div>
+			{/each}
 
-							<Label label="Value">
-								{#if entry.type === 'resource'}
-									<ResourcePicker
-										bind:value={resourcePaths[entry.key]}
-										disabled={noEditor}
-										workspace={opWs}
-									/>
-								{:else if entry.type === 'json'}
-									<div class="w-full">
-										<JsonEditor
-											bind:code={entry.displayValue}
-											disabled={noEditor}
-											class="min-h-[60px] max-h-[200px]"
-											on:change={() => {
-												updateEnvValue(entry.key, entry.displayValue, 'json')
-											}}
-										/>
-									</div>
-								{:else}
-									<div class="relative group w-full">
-										<input
-											type="text"
-											value={entry.displayValue}
-											oninput={(e) => updateEnvValue(entry.key, e.currentTarget.value, 'string')}
-											disabled={noEditor}
-											class="input w-full"
-											placeholder="Variable value"
-										/>
-										{#if !noEditor}
-											<Button
-												iconOnly
-												startIcon={{ icon: DollarSign }}
-												unifiedSize="sm"
-												onClick={() => {
-													pickForKey = entry.key
-													variablePicker?.openDrawer?.()
-												}}
-												wrapperClasses="opacity-0 group-hover:opacity-100 transition-opacity absolute right-2 top-1/2 -translate-y-1/2 bg-surface-input"
-												variant="subtle"
-												title="Insert a Variable"
-											/>
-										{/if}
-									</div>
-									{#if typeof entry.value === 'string' && entry.value.startsWith('$var:') && entry.value.length > 5}
-										<div class="text-2xs text-tertiary">
-											Linked to variable <a
-												href="/variables#{entry.value.slice(5)}"
-												target="_blank"
-												class="text-accent underline font-normal">{entry.value.slice(5)}</a
-											>
-										</div>
-									{/if}
-								{/if}
-							</Label>
-						</div>
-					{/each}
+			{#if !noEditor}
+				<div class="flex">
+					<Button
+						variant="default"
+						unifiedSize="sm"
+						startIcon={{ icon: Plus }}
+						onClick={addEnvVar}
+					>
+						Add variable
+					</Button>
 				</div>
 			{/if}
-			<div class=" p-4">
-				{#if !noEditor}
-					<Button size="sm" startIcon={{ icon: Plus }} onClick={addEnvVar} color="light">
-						Add Variable
-					</Button>
-				{/if}
-			</div>
 		</div>
 	</FlowCard>
 </div>

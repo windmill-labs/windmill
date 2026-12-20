@@ -22,10 +22,6 @@
 		/** Workspace the History / Saved inputs / Captures tabs read and mutate;
 		 * defaults to the nav workspace. Session editors pass their acting workspace. */
 		workspace?: string
-		/** For a column too narrow to split: the form keeps the full width and an open
-		 * picker sits above it. The History tab is left out, for a host that picks past runs
-		 * elsewhere. */
-		narrow?: boolean
 	}
 
 	let {
@@ -36,8 +32,7 @@
 		isValid = true,
 		jsonView = false,
 		children,
-		workspace = undefined,
-		narrow = false
+		workspace = undefined
 	}: Props = $props()
 
 	const dispatch = createEventDispatcher()
@@ -53,7 +48,7 @@
 	}
 
 	const getDropdownItems = () => {
-		const items = [
+		return [
 			{
 				label: 'History',
 				onClick: () => {
@@ -97,7 +92,6 @@
 				selected: selectedTab === 'captures'
 			}
 		]
-		return narrow ? items.filter((item) => item.label !== 'History') : items
 	}
 
 	let rightHeight = $state(0)
@@ -118,108 +112,88 @@
 	let inputPanelSize = $state(70)
 </script>
 
-{#snippet picker()}
-	{#if selectedTab === 'history'}
-		<FlowInputEditor title="History">
-			{#snippet action()}
-				<svelete:fragment>
-					<div class="center-center">
-						<RefreshButton
-							loading={historicInputs?.loading() ?? false}
-							onClick={() => historicInputs?.refresh()}
-						/>
-					</div>
-				</svelete:fragment>
-			{/snippet}
-			<HistoricInputs
-				bind:this={historicInputs}
-				{runnableId}
-				{runnableType}
-				{workspace}
-				on:select={(e) => {
-					dispatch('select', { payload: e.detail?.args, type: 'history' })
-				}}
-			/>
-		</FlowInputEditor>
-	{:else if selectedTab === 'saved_inputs'}
-		<FlowInputEditor title="Saved inputs">
-			<SavedInputsPicker
-				{isValid}
-				{runnableId}
-				{runnableType}
-				{previewArgs}
-				{workspace}
-				bind:this={savedInputsPicker}
-				on:select={(e) => {
-					dispatch('select', { payload: e.detail, type: 'saved' })
-				}}
-				{jsonView}
-			/>
-		</FlowInputEditor>
-	{:else if selectedTab === 'captures'}
-		<FlowInputEditor title="Trigger captures">
-			{#snippet action()}
-				<svelete:fragment>
-					<div class="center-center">
-						<CaptureButton on:openTriggers small={true} />
-					</div>
-				</svelete:fragment>
-			{/snippet}
-			<div class="h-full">
-				<CaptureTable
-					path={stablePathForCaptures}
-					{workspace}
-					on:select={(e) => {
-						dispatch('select', { payload: e.detail, type: 'captures' })
-					}}
-					bind:this={captureTable}
-					isFlow={true}
-					headless={true}
-					addButton={false}
-				/>
-			</div>
-		</FlowInputEditor>
-	{/if}
-{/snippet}
-
-{#if narrow}
-	<div class="relative">
-		<div class="absolute right-0 top-0 z-10">
+<div class="h-fit">
+	<div class="relative z-[100000] w-full">
+		<div class="absolute" style="right: calc({100 - inputPanelSize}%); top: -1px;">
 			<SideBarTab {dropdownItems} fullMenu={true} noTrigger={true} />
 		</div>
-		<div class="pr-12">
+	</div>
+	<Splitpanes class={!rightPanelOpen ? 'splitter-hidden' : ''}>
+		<Pane bind:size={inputPanelSize} class="!overflow-visible" minSize={30}>
+			<div class="relative w-full h-fit pr-12 pb-4" bind:clientHeight={rightHeight}>
+				{@render children?.()}
+			</div>
+		</Pane>
+
+		<Pane minSize={rightPanelOpen ? 30 : 0}>
 			{#if rightPanelOpen}
-				<div class="mb-4 h-72 overflow-hidden rounded-md border">
-					{@render picker()}
+				<div style="height: {rightHeight}px" class="border-t border-r pb-2">
+					{#if selectedTab === 'history'}
+						<FlowInputEditor title="History">
+							{#snippet action()}
+								<svelete:fragment>
+									<div class="center-center">
+										<RefreshButton
+											loading={historicInputs?.loading() ?? false}
+											onClick={() => historicInputs?.refresh()}
+										/>
+									</div>
+								</svelete:fragment>
+							{/snippet}
+							<HistoricInputs
+								bind:this={historicInputs}
+								{runnableId}
+								{runnableType}
+								{workspace}
+								on:select={(e) => {
+									dispatch('select', { payload: e.detail?.args, type: 'history' })
+								}}
+							/>
+						</FlowInputEditor>
+					{:else if selectedTab === 'saved_inputs'}
+						<FlowInputEditor title="Saved inputs">
+							<SavedInputsPicker
+								{isValid}
+								{runnableId}
+								{runnableType}
+								{previewArgs}
+								{workspace}
+								bind:this={savedInputsPicker}
+								on:select={(e) => {
+									dispatch('select', { payload: e.detail, type: 'saved' })
+								}}
+								{jsonView}
+							/>
+						</FlowInputEditor>
+					{:else if selectedTab === 'captures'}
+						<FlowInputEditor title="Trigger captures">
+							{#snippet action()}
+								<svelete:fragment>
+									<div class="center-center">
+										<CaptureButton on:openTriggers small={true} />
+									</div>
+								</svelete:fragment>
+							{/snippet}
+							<div class="h-full">
+								<CaptureTable
+									path={stablePathForCaptures}
+									{workspace}
+									on:select={(e) => {
+										dispatch('select', { payload: e.detail, type: 'captures' })
+									}}
+									bind:this={captureTable}
+									isFlow={true}
+									headless={true}
+									addButton={false}
+								/>
+							</div>
+						</FlowInputEditor>
+					{/if}
 				</div>
 			{/if}
-			{@render children?.()}
-		</div>
-	</div>
-{:else}
-	<div class="h-fit">
-		<div class="relative z-[100000] w-full">
-			<div class="absolute" style="right: calc({100 - inputPanelSize}%); top: -1px;">
-				<SideBarTab {dropdownItems} fullMenu={true} noTrigger={true} />
-			</div>
-		</div>
-		<Splitpanes class={!rightPanelOpen ? 'splitter-hidden' : ''}>
-			<Pane bind:size={inputPanelSize} class="!overflow-visible" minSize={30}>
-				<div class="relative w-full h-fit pr-12 pb-4" bind:clientHeight={rightHeight}>
-					{@render children?.()}
-				</div>
-			</Pane>
-
-			<Pane minSize={rightPanelOpen ? 30 : 0}>
-				{#if rightPanelOpen}
-					<div style="height: {rightHeight}px" class="border-t border-r pb-2">
-						{@render picker()}
-					</div>
-				{/if}
-			</Pane>
-		</Splitpanes>
-	</div>
-{/if}
+		</Pane>
+	</Splitpanes>
+</div>
 
 <style>
 	/* Direct child only: a descendant selector leaks into nested Splitpanes (e.g. the

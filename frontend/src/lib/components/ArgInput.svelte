@@ -8,7 +8,6 @@
 		setInputCat as computeInputCat,
 		debounce,
 		emptySchema,
-		emptyString,
 		escapeHtml,
 		getSchemaFromProperties,
 		type DynamicInput as DynamicInputTypes
@@ -47,7 +46,7 @@
 	import AiDecisionQuestionsEditor from './AiDecisionQuestionsEditor.svelte'
 	import TextInput from './text_input/TextInput.svelte'
 	import FileInput from './common/fileInput/FileInput.svelte'
-	import { randomUUID } from '$lib/utils/uuid'
+	import { implicitInputValue, inputError } from './schema/inputValidation'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
@@ -81,6 +80,8 @@
 		properties?: { [name: string]: SchemaProperty } | undefined
 		nestedRequired?: string[] | undefined
 		autofocus?: boolean | null
+		/** A missing value still blocks submission while a new field is untouched. */
+		deferRequired?: boolean
 		compact?: boolean
 		password?: boolean
 		pickForField?: string | undefined
@@ -139,7 +140,7 @@
 		oneOfLockedReason?: string
 		actions?: import('svelte').Snippet
 		innerBottomSnippet?: import('svelte').Snippet
-		fieldHeaderActions?: import('svelte').Snippet
+		fieldHeaderActions?: import('svelte').Snippet<[string]>
 	}
 
 	let {
@@ -152,8 +153,9 @@
 		type = undefined,
 		oneOf = $bindable(undefined),
 		required = false,
+		deferRequired = false,
 		pattern = $bindable(undefined),
-		valid = $bindable(undefined), // Note : this should not exist, valid and error should be one coherent state
+		valid = $bindable(),
 		enum_ = $bindable(undefined),
 		disabled = false,
 		itemsType = $bindable(undefined),
@@ -264,7 +266,6 @@
 	const dispatch = createEventDispatcher()
 
 	let ignoreValueUndefined = $state(false)
-	let error: string = $state('')
 	// Parse error of the JSON editor below, which already displays it. Text that does not parse
 	// never reaches `value`, so without this the field would stay valid on its last parsed value.
 	let jsonError: string = $state('')
@@ -286,24 +287,12 @@
 		if ((value == undefined || value == null) && !ignoreValueUndefined) {
 			nvalue = structuredClone($state.snapshot(defaultValue))
 			if (defaultValue === undefined || defaultValue === null) {
-				if (inputCat === 'string') {
-					nvalue = nullable
-						? null
-						: format === 'uuid' && extra?.['x-auto-generate']
-							? randomUUID()
-							: ''
-				} else if (inputCat == 'enum' && required) {
-					let firstV = enum_?.[0]
-					if (typeof firstV === 'string') {
-						nvalue = firstV
-					} else if (firstV && typeof firstV === 'object') {
-						nvalue = firstV.value
-					}
-				} else if (inputCat == 'boolean') {
-					nvalue = false
-				} else if (inputCat == 'list') {
-					nvalue = nullable ? null : []
-				}
+				nvalue = implicitInputValue(inputCat, required, {
+					nullable,
+					format,
+					enum: enum_,
+					'x-auto-generate': extra?.['x-auto-generate']
+				})
 			} else if (inputCat === 'object') {
 				evalValueToRaw()
 			}
@@ -436,90 +425,6 @@
 			el.style.height = el.scrollHeight + 50 + 'px'
 		}
 	}
-	const EMAIL_PATTERN = '^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$'
-	const IPV4_PATTERN =
-		'^((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\\.){3}(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$'
-	const UUID_PATTERN = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-	const IPV6_PATTERN =
-		'^(([0-9a-fA-F]{1,4}:){7,7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(:[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]{1,}|::(ffff(:0{1,4}){0,1}:){0,1}((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])|([0-9a-fA-F]{1,4}:){1,4}:((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9]))$'
-
-	function validateInput(pattern: string | undefined, v: any, required: boolean): void {
-		if (jsonError) {
-			error = ''
-			valid && (valid = false)
-		} else if (nullable && emptyString(v)) {
-			error = ''
-			!valid && (valid = true)
-		} else if (
-			typeof v === 'string' &&
-			(v.startsWith('$var:') || v.startsWith('$res:') || v.startsWith('$jsonvar:'))
-		) {
-			// $var/$res/$jsonvar are placeholders resolved at runtime; the literal
-			// string won't match format constraints (email/ipv4/uuid/custom pattern),
-			// so format-checking it produces a false-positive "invalid format" error.
-			error = ''
-			!valid && (valid = true)
-		} else if (required && (v == undefined || v == null || v === '') && inputCat != 'object') {
-			error = 'Required'
-			valid && (valid = false)
-		} else if (
-			required &&
-			inputCat == 'list' &&
-			extra?.['nonEmpty'] == true &&
-			Array.isArray(v) &&
-			v.length === 0
-		) {
-			error = 'Required'
-			valid && (valid = false)
-		} else if (inputCat == 'list' && !Array.isArray(v)) {
-			error = 'Expected an array, got ' + typeof v + ' instead'
-			valid && (valid = false)
-		} else {
-			if (inputCat == 'number' && typeof v === 'number') {
-				let min = extra['min']
-				let max = extra['max']
-				if (min != undefined && typeof min == 'number' && v < min) {
-					error = `Should be greater than or equal to ${min}`
-					valid && (valid = false)
-				} else if (max != undefined && typeof max == 'number' && v > max) {
-					error = `Should be less than or equal to ${max}`
-					valid && (valid = false)
-				} else {
-					error = ''
-					!valid && (valid = true)
-				}
-			} else if (type == 'string' && format == 'email' && !testRegex(EMAIL_PATTERN, v)) {
-				error = 'invalid email address'
-			} else if (type == 'string' && format == 'ipv4' && !testRegex(IPV4_PATTERN, v)) {
-				error = 'invalid IPv4 address'
-			} else if (type == 'string' && format == 'ipv6' && !testRegex(IPV6_PATTERN, v)) {
-				error = 'invalid IPv6 address'
-			} else if (type == 'string' && format == 'uuid' && !testRegex(UUID_PATTERN, v)) {
-				error = 'invalid UUID'
-			} else if (pattern && !testRegex(pattern, v)) {
-				if (!emptyString(customErrorMessage)) {
-					error = customErrorMessage ?? ''
-				} else if (format == 'email') {
-					error = 'invalid email address'
-				} else {
-					error = `Should match ${pattern}`
-				}
-				valid && (valid = false)
-			} else {
-				error = ''
-				!valid && (valid = true)
-			}
-		}
-	}
-
-	function testRegex(pattern: string, value: any): boolean {
-		try {
-			const regex = new RegExp(pattern)
-			return regex.test(value)
-		} catch (err) {
-			return false
-		}
-	}
 
 	function onKeyDown(e: KeyboardEvent) {
 		if (
@@ -591,11 +496,36 @@
 			value
 	})
 
-	$effect(() => {
-		extra?.['nonEmpty']
+	const validationError = $derived(
 		jsonError
-		let args = [pattern, value, required] as const
-		untrack(() => validateInput(...args))
+			? ''
+			: inputError(value, inputCat, required, {
+					type,
+					format,
+					pattern,
+					nullable,
+					customErrorMessage,
+					nonEmpty: extra?.nonEmpty,
+					min: extra?.min,
+					max: extra?.max
+				})
+	)
+	let touched = $state(false)
+	const error = $derived(
+		deferRequired && !touched && validationError === 'Required' ? '' : validationError
+	)
+	const fieldLabel = $derived(title?.trim() || label)
+	const inputPlaceholder = $derived(
+		placeholder ?? (validationError === 'Required' ? '' : (defaultValue ?? ''))
+	)
+	const textInputProps = $derived({
+		'aria-label': fieldLabel || undefined,
+		'aria-invalid': !!error,
+		'aria-required': required && !nullable,
+		placeholder: inputPlaceholder
+	})
+	$effect(() => {
+		valid = !jsonError && !validationError
 	})
 	$effect(() => {
 		shouldDispatchChanges && debounced(value)
@@ -655,6 +585,9 @@
 						: ''
 	)}
 	data-schema-picker
+	data-input-name={label}
+	data-input-error={jsonError ? 'Invalid JSON' : validationError || undefined}
+	oninput={() => (touched = true)}
 >
 	{#if diffStatus && typeof diffStatus === 'object' && diffStatus.diff !== 'same'}
 		<div
@@ -686,7 +619,7 @@
 		<div class="flex items-end">
 			<FieldHeader
 				prettify={prettifyHeader}
-				label={title && !emptyString(title) ? title : label}
+				label={fieldLabel}
 				{disabled}
 				{required}
 				{type}
@@ -696,10 +629,17 @@
 				SimpleTooltipIcon={simpleTooltipWarning ? AlertTriangle : undefined}
 				simpleTooltipIconClass={simpleTooltipWarning ? 'text-yellow-500' : undefined}
 				{lightHeader}
-				{displayType}
+				displayType={displayType &&
+					(!fieldHeaderActions || type !== 'string' || !!format || !!contentEncoding)}
 				labelClass={twMerge(lightHeaderFont ? '!font-normal text-primary' : '', css?.label?.class)}
 			/>
-			<div class="ml-auto flex gap-2">
+			<div
+				class={twMerge(
+					'ml-auto flex gap-2',
+					fieldHeaderActions &&
+						'items-center gap-1 [@media(hover:hover)_and_(pointer:fine)]:opacity-0 group-hover/field:opacity-100 group-focus-within/field:opacity-100'
+				)}
+			>
 				{#if displayJsonToggleHeader}
 					<Toggle
 						on:change={(e) => {
@@ -714,10 +654,10 @@
 						checked={isListJson}
 						textClass="text-secondary"
 						size="xs"
-						options={{ left: 'json' }}
+						options={{ left: fieldHeaderActions ? 'JSON' : 'json' }}
 					/>
 				{/if}
-				{@render fieldHeaderActions?.()}
+				{@render fieldHeaderActions?.(label)}
 			</div>
 		</div>
 	{/if}
@@ -725,7 +665,9 @@
 	{#if description}
 		<div class={twMerge('text-xs text-secondary', css?.description?.class)}>
 			<pre class="font-main whitespace-normal"
-				><Urlize text={description} />{#if inputCat == 'ai-decision-questions' && questionsInJson}{': { <name>: { type: choice | score | noul, instructions, criteria } }'}{/if}</pre
+				><Urlize
+					text={description}
+				/>{#if inputCat == 'ai-decision-questions' && questionsInJson}{': { <name>: { type: choice | score | noul, instructions, criteria } }'}{/if}</pre
 			>
 		</div>
 	{/if}
@@ -766,7 +708,7 @@
 							disabled,
 							type: 'number',
 							onkeydown: () => (ignoreValueUndefined = true),
-							placeholder: placeholder ?? defaultValue ?? '',
+							...textInputProps,
 							min: extra['min'],
 							max: extra['max'],
 							step: extra['step']
@@ -1542,7 +1484,7 @@
 				class={valid
 					? ''
 					: 'border border-red-700 border-opacity-30 focus:border-red-700 focus:border-opacity-3'}
-				placeholder={placeholder ?? defaultValue ?? ''}
+				{...textInputProps}
 				bind:value
 			/>
 		{:else if inputCat == 'string'}
@@ -1557,7 +1499,7 @@
 									{disabled}
 									minRows={extra?.['minRows']}
 									bind:password={value}
-									placeholder={placeholder ?? defaultValue ?? ''}
+									placeholder={inputPlaceholder}
 								/>
 							{/if}
 						{:else}
@@ -1572,7 +1514,7 @@
 									onblur: () => dispatch('blur'),
 									disabled,
 									onkeydown: onKeyDown,
-									placeholder: placeholder ?? defaultValue ?? '',
+									...textInputProps,
 									rows: extra?.['minRows'] ? extra['minRows']?.toString() : '1'
 								}}
 								bind:value

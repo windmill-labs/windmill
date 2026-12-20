@@ -12,6 +12,7 @@
 	interface Props {
 		light?: boolean
 		placement?: Placement | undefined
+		fitViewport?: boolean
 		documentationLink?: string | undefined
 		small?: boolean
 		disablePopup?: boolean
@@ -25,6 +26,8 @@
 		// instead of the trigger element's box. Useful for wide/full-width triggers
 		// where an element-anchored tooltip lands far from the cursor.
 		anchor?: 'element' | 'cursor'
+		/** A link needs the trigger on itself so keyboard focus opens the same content as hover. */
+		customTrigger?: import('svelte').Snippet<[typeof trigger, () => void]>
 		children?: import('svelte').Snippet
 		text?: import('svelte').Snippet
 	}
@@ -32,6 +35,7 @@
 	let {
 		light = false,
 		placement = 'bottom',
+		fitViewport = false,
 		documentationLink = undefined,
 		small = false,
 		disablePopup = false,
@@ -42,6 +46,7 @@
 		style = '',
 		class: className = '',
 		anchor = 'element',
+		customTrigger,
 		children,
 		text
 	}: Props = $props()
@@ -58,7 +63,8 @@
 		options: { portal: portalOption }
 	} = createTooltip({
 		positioning: {
-			placement: untrack(() => placement)
+			placement: untrack(() => placement),
+			fitViewport: untrack(() => fitViewport)
 		},
 		openDelay: untrack(() => openDelay),
 		closeDelay: untrack(() => closeDelay),
@@ -117,6 +123,9 @@
 	})
 </script>
 
+{#if customTrigger}
+	{@render customTrigger(trigger, () => ($open = false))}
+{:else}
 <span bind:this={triggerEl} class={className} {style} use:melt={$trigger}>
 	{@render children?.()}
 </span>
@@ -131,6 +140,7 @@
 	</div>
 {/if}
 
+{/if}
 {#if $open && !disablePopup && shown()}
 	<div use:melt={$content} transition:fade={{ duration: 100 }} style="z-index: {zIndexes.tooltip}">
 		<TooltipInner {documentationLink} {customBgClass}>

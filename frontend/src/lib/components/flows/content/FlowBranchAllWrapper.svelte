@@ -16,15 +16,14 @@
 </script>
 
 <div class="h-full flex flex-col">
-	<FlowCard {noEditor} title="Branch">
-		{#snippet header()}
-			<div class="grow">
-				<input bind:value={branch.summary} placeholder={'Summary'} />
-			</div>
-		{/snippet}
+	<FlowCard {noEditor} editableTitle title="Branch name" bind:summary={branch.summary}>
 		<div class="p-4">
 			<div class="mb-2 text-xs font-semibold text-emphasis">Skip failures</div>
-			<Toggle bind:checked={branch.skip_failure} />
+			<Toggle
+				bind:checked={
+					() => branch.skip_failure ?? false, (checked) => (branch.skip_failure = checked)
+				}
+			/>
 		</div>
 	</FlowCard>
 </div>

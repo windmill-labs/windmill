@@ -82,6 +82,7 @@
 		'settings-same-worker': 'same-worker'
 	}
 	function tabOf(id: string | undefined): FlowSettingsTab {
+		if (id === 'settings-permissions') return 'permissions'
 		if (id === 'settings-runtime' || (id && id in RUNTIME_ROW_OF_SELECTION)) return 'runtime'
 		return 'metadata'
 	}

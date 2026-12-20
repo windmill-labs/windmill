@@ -1,5 +1,38 @@
 import { describe, expect, it } from 'vitest'
-import { describeCron, describeSchedule } from './describeCron'
+import { cronV1toV2 } from '$lib/utils'
+import { describeCron, describeSchedule, parseWeeklySchedule } from './describeCron'
+
+it('preserves lists, ranges and intervals when changing weekday numbering', () => {
+	expect(cronV1toV2('0 0 9 * * 2-6')).toBe('0 0 9 * * 1-5')
+	expect(cronV1toV2('0 0 9 * * 1,3-7/2')).toBe('0 0 9 * * 0,2-6/2')
+	expect(cronV1toV2('0 0 9 * 6')).toBe('0 0 9 * 6 *')
+})
+
+describe('parseWeeklySchedule', () => {
+	it.each([
+		['0 0 12 * *', '12:00', [0, 1, 2, 3, 4, 5, 6]],
+		['0 0 9 * * mon,tue,wed,thu,fri', '09:00', [1, 2, 3, 4, 5]],
+		['0 5 0 * * 1-5', '00:05', [1, 2, 3, 4, 5]],
+		['0 0 9 * * 1-7', '09:00', [0, 1, 2, 3, 4, 5, 6]],
+		['0 5 9 * * SAT-SUN', '09:05', [0, 6]],
+		['0 59 23 * * FRI,SUN', '23:59', [0, 5]]
+	])('reads %s in local wall time', (cron, time, days) => {
+		expect(parseWeeklySchedule(cron)).toEqual({ time, days })
+	})
+
+	it.each([
+		'0 */15 * * * *',
+		'30 0 9 * * *',
+		'0 0 9 1 * *',
+		'0 0 9 * JAN *',
+		'0 0 9 * * MON#1',
+		'0 0 9 * * 1-3-5',
+		'0 0 9 * * * 2028',
+		'0 0 24 * * *'
+	])('keeps %s in the cron editor', (cron) => {
+		expect(parseWeeklySchedule(cron)).toBeUndefined()
+	})
+})
 
 describe('describeCron', () => {
 	it.each([
@@ -21,7 +54,7 @@ describe('describeCron', () => {
 		expect(describeCron(cron)).toBe(text)
 	})
 
-	it.each(['0 0 8 1 1 *', '15 0 4 * * *', '0 0 4-6 * * *', 'not a cron'])(
+	it.each(['', '   ', '0 0 8 1 1 *', '15 0 4 * * *', '0 0 4-6 * * *', 'not a cron'])(
 		'leaves %s to be shown as is',
 		(cron) => {
 			expect(describeCron(cron)).toBeUndefined()

@@ -123,6 +123,8 @@ Generate a tool name for the script below:
 		onChange?: (content: string) => void
 		siblingToolNames?: string[]
 		hideError?: boolean
+		/** Borderless and transparent until hovered or focused, for inputs that sit in a header. */
+		quiet?: boolean
 	}
 
 	let {
@@ -138,7 +140,8 @@ Generate a tool name for the script below:
 		class: clazz = '',
 		onChange = undefined,
 		siblingToolNames = undefined,
-		hideError = false
+		hideError = false,
+		quiet = false
 	}: Props = $props()
 
 	let toolNameError = $derived(
@@ -157,6 +160,7 @@ Generate a tool name for the script below:
 	let genHeight = $state(0)
 
 	let focused = $state(false)
+	let titleBeforeEdit: string | undefined
 	let config: PromptConfig = promptConfigs[untrack(() => promptConfigName)]
 
 	async function generateContent(automatic = false) {
@@ -274,6 +278,15 @@ Generate a tool name for the script below:
 		}
 	}}
 	onkeydown={(event) => {
+		if (quiet && event.target === el && !event.isComposing) {
+			if (event.key === 'Enter' || (event.key === 'Escape' && !loading && !generatedContent)) {
+				event.preventDefault()
+				event.stopPropagation()
+				if (event.key === 'Escape') content = titleBeforeEdit
+				el?.blur()
+				return
+			}
+		}
 		if (!aiInfo?.enabled || !$metadataCompletionEnabled) {
 			return
 		}
@@ -362,15 +375,23 @@ Generate a tool name for the script below:
 			bind:this={el}
 			bind:value={content}
 			placeholder={!active ? elementProps.placeholder : ''}
+			aria-label={quiet ? elementProps.placeholder : undefined}
+			title={quiet && !focused ? content : undefined}
 			class={twMerge(
 				inputBaseClass,
 				inputSizeClasses.md,
 				inputBorderClass({
 					error: !!toolNameError
 				}),
-				'w-full'
+				'w-full',
+				quiet &&
+					!toolNameError &&
+					'px-1 !border-transparent !bg-transparent hover:!bg-surface-hover focus:!border-border-selected focus:!bg-surface-input text-emphasis font-semibold placeholder:font-normal text-ellipsis focus:text-clip'
 			)}
-			onfocus={() => (focused = true)}
+			onfocus={() => {
+				if (quiet) titleBeforeEdit = content
+				focused = true
+			}}
 			onblur={() => (focused = false)}
 		/>
 		{#if toolNameError && !hideError}

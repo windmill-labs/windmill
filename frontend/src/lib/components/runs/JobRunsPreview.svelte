@@ -2,8 +2,9 @@
 	import { type Job, type WorkflowStatus } from '../../gen'
 	import { useConcurrencyKeyStatus } from './useConcurrencyKeyStatus.svelte'
 	import JobLoader from '../JobLoader.svelte'
-	import DisplayResult from '../DisplayResult.svelte'
-	import JobArgs from '../JobArgs.svelte'
+	import { jobResultLabel, jobScope } from './resultLabel'
+	import RunResult from './RunResult.svelte'
+	import RunInputs from './RunInputs.svelte'
 	import LogViewer from '../LogViewer.svelte'
 	import { Skeleton, Tab, Tabs } from '../common'
 	import HighlightCode from '../HighlightCode.svelte'
@@ -16,6 +17,10 @@
 	import FlowAssetsHandler, { initFlowGraphAssetsCtx } from '../flows/FlowAssetsHandler.svelte'
 	import JobAssetsViewer from '../assets/JobAssetsViewer.svelte'
 	import JobDetailHeader from './JobDetailHeader.svelte'
+	import FlowProgressBar from '../flows/FlowProgressBar.svelte'
+	import FailureStep from './FailureStep.svelte'
+	import { runFailure } from '../flows/testing/iterationRun'
+	import type { GraphModuleState } from '../graph'
 	import FlowApprovals from './FlowApprovals.svelte'
 
 	interface Props {
@@ -114,6 +119,8 @@
 	let suspendStatus: StateStore<Record<string, { job: Job; nb: number }>> = $state({ val: {} })
 	let isOwner: boolean = $state(false)
 	let flowStatusViewer: FlowStatusViewer | undefined = $state(undefined)
+	let graphModuleStates: Record<string, GraphModuleState> = $state({})
+	const failure = $derived(runFailure(job, graphModuleStates))
 	let flowStatusEl: HTMLElement | undefined = $state(undefined)
 </script>
 
@@ -168,6 +175,24 @@
 			{/if}
 			<div class="w-full mt-2">
 				{#if isFlow}
+					{#if job?.flow_status?.modules?.length}
+						<FlowProgressBar
+							{job}
+							onSelectStep={flowStatusViewer ? (id) => flowStatusViewer?.selectStep(id) : undefined}
+							stepStates={graphModuleStates}
+							textPosition="bottom"
+							quiet
+							slim
+							namedSegments
+							showStepId
+						>
+							{#snippet errorAction()}
+								{#if failure}
+									<FailureStep {failure} onInspect={() => flowStatusViewer?.inspectFailure()} />
+								{/if}
+							{/snippet}
+						</FlowProgressBar>
+					{/if}
 					<FlowApprovals
 						{job}
 						{isOwner}
@@ -180,18 +205,20 @@
 				{/if}
 			</div>
 
-			<!-- Job inputs -->
-			<div class="w-full mt-4">
-				<div class="text-xs text-emphasis font-semibold mb-1">Inputs</div>
-				<JobArgs
-					id={job?.id}
-					workspace={job?.workspace_id ?? $operatingWorkspace ?? 'no_w'}
-					args={job?.args}
-				/>
-			</div>
+			{#if !isFlow}
+				<div class="w-full mt-4">
+					<RunInputs
+						scope={jobScope(job)}
+						source={job}
+						id={job?.id}
+						workspace={job?.workspace_id ?? $operatingWorkspace ?? 'no_w'}
+						args={job?.args}
+					/>
+				</div>
+			{/if}
 
 			<!-- Job execution content -->
-			<div class="w-full mt-6" bind:this={flowStatusEl}>
+			<div class={isFlow ? 'w-full mt-4' : 'w-full mt-6'} bind:this={flowStatusEl}>
 				{#if isFlow}
 					<FlowStatusViewer
 						bind:this={flowStatusViewer}
@@ -200,25 +227,21 @@
 						initialJob={job}
 						bind:isOwner
 						bind:suspendStatus
+						bind:localModuleStates={graphModuleStates}
+						inspectRun
 						wideResults
 					/>
 				{:else if job?.type === 'CompletedJob'}
-					<!-- Result Section (moved outside tabs) -->
 					<div class="w-full mb-6">
-						<h3 class="text-xs font-semibold text-emphasis mb-1">Result</h3>
-						<div class="border rounded-md bg-surface-tertiary p-4 overflow-auto max-h-[400px]">
-							{#if job.result_stream || (job.type == 'CompletedJob' && job.result !== undefined)}
-								<DisplayResult
-									workspaceId={job?.workspace_id}
-									jobId={job?.id}
-									result={job?.result}
-									disableExpand
-									language={job?.language}
-								/>
-							{:else}
-								<div class="text-secondary">No output is available yet</div>
-							{/if}
-						</div>
+						<RunResult
+							label={jobResultLabel(job)}
+							workspaceId={job.workspace_id}
+							jobId={job.id}
+							result={job.result}
+							result_stream={job.result_stream}
+							disableExpand
+							language={job.language}
+						/>
 					</div>
 
 					<Tabs bind:selected={viewTab}>

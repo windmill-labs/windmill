@@ -1,4 +1,5 @@
 <script module lang="ts">
+	import type { PickSource, StepResult } from './pickList'
 	type SelectCallback = (path: string) => boolean
 
 	export const CONNECT = 'connect' as const
@@ -11,7 +12,12 @@
 	export type PropPickerWrapperContext = {
 		propPickerConfig: Writable<PropPickerConfig | undefined>
 		inputMatches: Writable<{ word: string; value: string }[] | undefined>
-		connectProp: (propName: string, onSelect: SelectCallback) => void
+		/** `onBrowse`: what a click on a node of the graph does while this input is armed. */
+		connectProp: (
+			propName: string,
+			onSelect: SelectCallback,
+			onBrowse?: (path: string) => void
+		) => void
 		clearConnect: () => void
 		/** Reveal a `sidePane` column: its input is being written in. Reaching for the editor
 		 *  again after dismissing the column has to say so, since an editor that kept focus
@@ -20,8 +26,14 @@
 		/** Where the properties are offered, and therefore what a pick does:
 		 *  - 'pane': the step's input form — a pick replaces the argument outright.
 		 *  - 'sidePane': a settings row — a pick lands at the expression's cursor, since a
-		 *    half-written predicate must survive it. */
-		pickerMode: () => 'pane' | 'sidePane'
+		 *    half-written predicate must survive it.
+		 *  - 'dropdown': the step's input form without a pane — the focused input lists
+		 *    `pickSource` under itself, filtered by what is typed in it. */
+		pickerMode: () => 'pane' | 'sidePane' | 'dropdown'
+		/** What the input lists in 'dropdown' mode. Variables and resources arrive once
+		 *  `loadPickContext` has fetched them. */
+		pickSource?: () => PickSource
+		loadPickContext?: () => void
 		/** The single input a `sidePane` column belongs to. It stays a destination for as
 		 *  long as its field is mounted, so a pick lands whether or not a connect is armed —
 		 *  a static field has no editor for the host's own `select` handler to write into.
@@ -48,6 +60,11 @@
 	import AnimatedButton from '$lib/components/common/button/AnimatedButton.svelte'
 	import type { PropPickerContext } from '$lib/components/prop_picker'
 	import { useConnect } from './useConnect.svelte'
+	import { ResourceService, VariableService } from '$lib/gen'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import type { FlowEditorContext } from '../types'
+	import { getAllModules } from '../flowExplorer'
+	import { NEVER_TESTED_THIS_FAR } from '../models'
 
 	interface Props {
 		pickableProperties: PickableProperties | undefined
@@ -63,6 +80,12 @@
 		 *  form: their picker is a column beside the row, revealed while the expression is
 		 *  being written, rather than a permanent split of the panel. */
 		sidePane?: boolean
+		/** No pane: the form takes the full width and the armed input opens the picker in a
+		 *  dropdown under itself. */
+		dropdown?: boolean
+		/** For a step setting's expression in `dropdown` mode: what it reads besides the flow's
+		 *  values (`result`, a loop's `all_iters`), and the group naming whose result it is. */
+		stepResult?: StepResult
 		children?: import('svelte').Snippet
 	}
 
@@ -77,8 +100,48 @@
 		noPadding = false,
 		paneClass = '',
 		sidePane = false,
+		dropdown = false,
+		stepResult = undefined,
 		children
 	}: Props = $props()
+
+	const flowStore = getContext<FlowEditorContext | undefined>('FlowEditorContext')?.flowStore
+	const stepSummaries = $derived.by(() => {
+		const value = flowStore?.val.value
+		if (!value) return {}
+		return Object.fromEntries(
+			getAllModules(value.modules ?? [], value.failure_module).map((m) => [m.id, m.summary])
+		)
+	})
+
+	// An untested step holds a marker string in place of its result.
+	const testedStepResult = $derived(
+		stepResult && {
+			group: stepResult.group,
+			values: Object.fromEntries(
+				Object.entries(stepResult.values).map(([k, v]) => [
+					k,
+					v === NEVER_TESTED_THIS_FAR ? undefined : v
+				])
+			)
+		}
+	)
+
+	const operatingWorkspace = useOperatingWorkspace()
+	let variables: Record<string, string> | undefined = $state(undefined)
+	let resources: Record<string, string> | undefined = $state(undefined)
+	let pickContextRequested = false
+	async function loadPickContext() {
+		if (pickContextRequested) return
+		pickContextRequested = true
+		const workspace = $operatingWorkspace ?? ''
+		const [vars, res] = await Promise.all([
+			VariableService.listVariable({ workspace }),
+			ResourceService.listResource({ workspace })
+		])
+		variables = Object.fromEntries(vars.map((v) => [v.path, v.is_secret ? '***' : (v.value ?? '')]))
+		resources = Object.fromEntries(res.map((r) => [r.path, r.description ?? '']))
+	}
 
 	const propPickerConfig: Writable<PropPickerConfig | undefined> = writable<
 		PropPickerConfig | undefined
@@ -106,13 +169,25 @@
 	setContext<PropPickerWrapperContext>('PropPickerWrapper', {
 		propPickerConfig,
 		inputMatches,
-		connectProp: (propName, onSelect) => {
-			connect.arm({ id: propName, onSelect })
+		connectProp: (propName, onSelect, onBrowse) => {
+			// The graph reads its eligible steps from this store. The pane's PropPicker
+			// populates it only when that pane is mounted.
+			if (dropdown) propPickerContext.pickablePropertiesFiltered.set(pickableProperties)
+			connect.arm({ id: propName, onSelect, onBrowse })
 			openPicker()
 		},
 		clearConnect: closePicker,
 		openPicker,
-		pickerMode: () => (sidePane ? 'sidePane' : 'pane'),
+		pickerMode: () => (sidePane ? 'sidePane' : dropdown ? 'dropdown' : 'pane'),
+		pickSource: () => ({
+			pickableProperties,
+			error,
+			summaries: stepSummaries,
+			variables,
+			resources,
+			stepResult: testedStepResult
+		}),
+		loadPickContext,
 		setPickTarget: (target) => {
 			pickTarget = target
 			if (!target) closePicker()
@@ -157,7 +232,7 @@
 				: dispatch('select', path)}
 	<div bind:clientHeight={rightPaneHeight} class="min-h-40 h-full !bg-surface">
 		<AnimatedButton
-			animate={$propPickerConfig != undefined}
+			animate={!dropdown && $propPickerConfig != undefined}
 			baseRadius="4px"
 			wrapperClasses="prop-picker-inputs h-full w-full pt-1"
 			marginWidth="3px"
@@ -215,6 +290,8 @@
 				</div>
 			{/if}
 		</div>
+	{:else if dropdown}
+		<div class={noPadding ? '' : 'p-2'}>{@render children?.()}</div>
 	{:else}
 		<Splitpanes class={$propPickerConfig ? 'splitpanes-remove-splitter' : ''}>
 			<Pane minSize={20} size={60} class={'relative !transition-none'}>

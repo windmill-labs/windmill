@@ -48,7 +48,6 @@
 </script>
 
 <script lang="ts">
-	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	import { createEventDispatcher, getContext, untrack } from 'svelte'
 	import { Skeleton } from '$lib/components/common'
 	import { classNames, createCache } from '$lib/utils'
@@ -211,19 +210,6 @@
 		dispatch('pickScript', item)
 	}
 
-	function onKeyDown(e: KeyboardEvent) {
-		if (
-			selected != undefined &&
-			items &&
-			selected >= 0 &&
-			selected < items?.length! &&
-			e.key === 'Enter'
-		) {
-			e.preventDefault()
-			let item = items![selected]
-			handlePickScript(item)
-		}
-	}
 	$effect(() => {
 		;[kind, refreshCount]
 		untrack(() => {
@@ -232,7 +218,6 @@
 	})
 </script>
 
-<HostWindow onkeydown={onKeyDown} />
 {#if $disableHubStore}
 	<!-- Hub disabled, show nothing -->
 {:else if hubNotAvailable}
@@ -243,7 +228,7 @@
 		</Alert>
 	</div>
 {:else if loading}
-	{#each Array(15).fill(0) as _}
+	{#each Array(15) as _, i (i)}
 		<Skeleton layout={[0.1, [1.5]]} />
 	{/each}
 {:else if items.length > 0 && apps.length > 0}
@@ -253,9 +238,10 @@
 				<!-- Only the selected row may show a tooltip: the Popover opens on its own hover too, and a
 				     row scrolled under a stationary cursor would otherwise open a second one. -->
 				<Popover
-					class="w-full"
+					notClickable
+					class="block w-full"
+					popupClass="max-sm:hidden"
 					placement="right"
-					forceOpen={index === selected}
 					disablePopup={index !== selected}
 				>
 					{#snippet text()}
@@ -269,6 +255,9 @@
 						</div>
 					{/snippet}
 					<Button
+						data-step-result
+						aria-current={index === selected}
+						aria-label={item.summary || item.path}
 						variant="subtle"
 						unifiedSize="sm"
 						btnClasses="justify-start h-auto min-h-7 py-1 {selected === index
@@ -291,7 +280,7 @@
 						</div>
 
 						<div class="flex flex-col grow min-w-0">
-							<div class="min-w-0 truncate text-left font-normal leading-tight"
+							<div class="min-w-0 whitespace-normal break-words text-left font-normal leading-tight"
 								>{item.summary ?? ''}</div
 							>
 							{#if displayPath && item.path}

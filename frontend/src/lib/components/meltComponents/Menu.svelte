@@ -42,6 +42,10 @@
 		// under the pointer: a menu that grows near the window's edge moves, and the pointer
 		// it leaves behind would close it.
 		pinOnClick?: boolean
+		/** Use a non-interactive wrapper when the trigger snippet renders its own button. */
+		triggerAsChild?: boolean
+		/** A search field can take initial keyboard focus instead of the first matching item. */
+		initialFocus?: string
 		// Grace period before a hover-opened menu closes, so the pointer can travel from
 		// the trigger to the content.
 		debounceDelay?: number
@@ -73,6 +77,8 @@
 		submenuSafe = false,
 		openOnHover = false,
 		pinOnClick = false,
+		triggerAsChild = false,
+		initialFocus,
 		debounceDelay = 150,
 		class: classNames = '',
 		closeFocus = undefined,
@@ -83,6 +89,20 @@
 	// Overlays belong to the enclosing pane when there is one — see overlayHost.
 	const hostPortal = overlayPortalTarget('body')
 	const shown = overlayShown()
+	let triggerEl: HTMLElement | undefined = $state()
+
+	function childTrigger() {
+		return triggerEl?.querySelector<HTMLElement>('[data-melt-menubar-trigger]') ?? null
+	}
+
+	// Melt clears its active trigger before handling Escape. Don't steal focus on Tab or an outside click.
+	function restoreChildFocus() {
+		const trigger = childTrigger()
+		return document.activeElement === document.body ||
+			document.activeElement?.closest('[role="menu"]')?.id === trigger?.getAttribute('aria-controls')
+			? trigger
+			: null
+	}
 
 	// Use the passed createMenu function
 	const menu = untrack(() => createMenu)({
@@ -93,7 +113,10 @@
 			strategy: 'fixed'
 		},
 		loop: true,
-		closeFocus: untrack(() => closeFocus),
+		disableFocusFirstItem: untrack(() => !!initialFocus),
+		closeFocus: untrack(() =>
+			triggerAsChild && closeFocus === undefined ? restoreChildFocus : closeFocus
+		),
 		// Hover tooltips (e.g. NameIdTooltip on menu rows) portal to body, so a
 		// click inside one — like its copy button — registers as an outside click.
 		// Veto the close so interacting with a tooltip doesn't tear the menu down.
@@ -129,7 +152,6 @@
 	// A hover-opened menu is unpinned; a click pins it until a click outside or on the trigger.
 	// Handed to the triggr snippet so the trigger can show the pinned state.
 	let pinned = $state(false)
-	let triggerEl: HTMLElement | undefined = $state()
 	let clickingTrigger = false
 
 	watch(
@@ -146,7 +168,7 @@
 	// trigger's own click handler has registered it as the active trigger. So every
 	// hover-driven open and close goes through a click on the trigger instead.
 	function toggleViaTrigger() {
-		const el = triggerEl?.querySelector('[data-melt-menubar-trigger]')
+		const el = childTrigger()
 		if (!(el instanceof HTMLElement)) return
 		// click() dispatches synchronously, so the flag only covers our own event.
 		clickingTrigger = true
@@ -209,10 +231,12 @@
 <div class={twMerge('w-full h-8', classNames)}>
 	<ResolveOpen {open} on:open on:close />
 
-	<button
+	<svelte:element
+		this={triggerAsChild ? 'div' : 'button'}
+		role={triggerAsChild ? 'presentation' : undefined}
 		bind:this={triggerEl}
 		class={twMerge('w-full h-full', justifyEnd ? 'flex justify-end' : '')}
-		{disabled}
+		disabled={triggerAsChild ? undefined : disabled}
 		onmouseenter={handleHoverEnter}
 		onmouseleave={scheduleClose}
 		onclickcapture={handleTriggerClick}
@@ -230,13 +254,18 @@
 		data-menu
 	>
 		{@render triggr?.({ trigger, pinned })}
-	</button>
+	</svelte:element>
 
 	<!--svelte-ignore a11y_no_static_element_interactions-->
 	{#if (open || renderContent) && shown()}
 		<div
 			use:melt={$menuElement}
 			data-menu
+			onfocus={(event) => {
+				if (initialFocus && event.target === event.currentTarget) {
+					event.currentTarget.querySelector<HTMLElement>(initialFocus)?.focus()
+				}
+			}}
 			onmouseenter={cancelPendingClose}
 			onmouseleave={scheduleClose}
 			onclickcapture={() => {

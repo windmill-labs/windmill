@@ -4,7 +4,6 @@
 </script>
 
 <script lang="ts">
-	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import FlowScriptPickerQuick from '../pickers/FlowScriptPickerQuick.svelte'
 	import { defaultScriptLanguages, processInlineLangs } from '$lib/scripts'
@@ -12,18 +11,19 @@
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import { useHubPicks } from '$lib/hubPicks'
 	import type { SupportedLanguage } from '$lib/common'
-	import { createEventDispatcher, getContext, untrack } from 'svelte'
+	import { createEventDispatcher, getContext } from 'svelte'
 	import type { FlowBuilderWhitelabelCustomUi } from '$lib/components/custom_ui'
-	import { type Script, type ScriptLang, type HubScriptKind } from '$lib/gen'
+	import type { Script, ScriptLang } from '$lib/gen'
 	import ListFiltersQuick from '$lib/components/home/ListFiltersQuick.svelte'
-	import { ExternalLink, Folder, User, X } from 'lucide-svelte'
+	import { integrationDisplayName } from '$lib/components/resourceTypeDisplay'
+	import { ChevronDown, ChevronUp, ExternalLink, Folder, User, X } from 'lucide-svelte'
 	import { fade } from 'svelte/transition'
 	import { flip } from 'svelte/animate'
 	import { Button } from '$lib/components/common'
 	import { SettingsIcon } from 'lucide-svelte'
 	import DefaultScriptsInner from '$lib/components/DefaultScriptsInner.svelte'
 	import GenAiQuick from './GenAiQuick.svelte'
-	import FlowToplevelNode from '../pickers/FlowToplevelNode.svelte'
+	import TopLevelNode, { type PickerChoice } from '../pickers/TopLevelNode.svelte'
 	import { getAiChatManager } from '$lib/components/copilot/chat/aiChatManagerContext'
 	import {
 		canHavePreprocessor,
@@ -46,11 +46,14 @@
 
 	interface Props {
 		summary?: string | undefined
-		filter?: string
+		matches: PickerChoice[]
+		filterMode: 'inline' | 'only' | 'hidden'
+		onFilterPicked?: () => void
+		toolMode: boolean
+		selectedByKeyboard: number
 		disableAi?: boolean
 		preFilter?: 'all' | 'workspace' | 'hub'
 		funcDesc: string
-		owners?: string[]
 		loading?: boolean
 		kind: 'trigger' | 'script' | 'preprocessor' | 'failure' | 'approval'
 		selectedKind?: 'script' | 'flow' | 'approval' | 'trigger' | 'preprocessor' | 'failure'
@@ -60,11 +63,14 @@
 
 	let {
 		summary = undefined,
-		filter = $bindable(''),
+		matches,
+		filterMode,
+		onFilterPicked,
+		toolMode,
+		selectedByKeyboard = $bindable(),
 		disableAi = false,
 		preFilter = 'hub',
 		funcDesc,
-		owners = $bindable([]),
 		loading = $bindable(false),
 		kind,
 		selectedKind = kind,
@@ -75,26 +81,11 @@
 	const aiChat = getAiChatManager()
 	const aiInfo = $derived(aiChat.aiInfo)
 
+	let owners: string[] = $state([])
 	if ($operatingWorkspace && cachedOwners?.[$operatingWorkspace]) {
 		owners = cachedOwners[$operatingWorkspace]
 	}
-	type HubCompletion = {
-		path: string
-		summary: string
-		/** The hub's own wording, before `summary` is rewritten as the display label. */
-		hubSummary: string
-		id: number
-		version_id: number
-		ask_id: number
-		app: string
-		kind: HubScriptKind
-	}
-
-	let lang: ScriptLang | undefined = $state(undefined)
-
 	let filteredWorkspaceItems: (Script & { marked?: string })[] = $state([])
-
-	let hubCompletions: HubCompletion[] = $state([])
 
 	let selected: { kind: 'owner' | 'integrations'; name: string | undefined } | undefined =
 		$state(undefined)
@@ -122,7 +113,7 @@
 		}
 	}
 
-	async function onGenerate() {
+	function onGenerate(language: ScriptLang) {
 		if (!aiInfo?.enabled) {
 			sendUserToast(
 				'Windmill AI is not enabled, you can activate it in the workspace settings',
@@ -130,11 +121,10 @@
 			)
 			return
 		}
-		console.log('ongenerate', selectedKind, lang, funcDesc)
 		dispatch('new', {
 			kind: selectedKind,
 			inlineScript: {
-				language: lang,
+				language,
 				kind: selectedKind,
 				subkind: 'flow',
 				summary,
@@ -145,89 +135,31 @@
 
 	let openScriptSettings = $state(false)
 
-	let selectedByKeyboard = $state(0)
-
-	function onSelectedKindChange(
-		_selectedKind: 'script' | 'flow' | 'approval' | 'trigger' | 'preprocessor' | 'failure'
-	) {
-		selectedByKeyboard = 0
-	}
-
-	let inlineScripts: [string, SupportedLanguage | 'docker'][] = $state([])
-
+	let allLanguages = $state(false)
 	const enterpriseLangs = ['mssql', 'oracledb']
-
-	function computeInlineScriptChoices(
-		funcDesc: string,
-		selected: { kind: 'owner' | 'integrations'; name: string | undefined } | undefined,
-		preFilter: 'all' | 'workspace' | 'hub',
-		selectedKind: 'script' | 'flow' | 'approval' | 'trigger' | 'preprocessor' | 'failure'
-	) {
-		if (
-			!composeOnlyFlows &&
-			['script', 'trigger', 'failure', 'approval', 'preprocessor'].includes(selectedKind)
-		) {
-			if (!selected && preFilter == 'all') {
-				inlineScripts = langs.filter((lang) => {
-					return (
-						(customUi?.languages == undefined || customUi?.languages?.includes(lang?.[1])) &&
-						(funcDesc?.length == 0 ||
-							lang?.[0]?.toLowerCase()?.includes(funcDesc?.toLowerCase())) &&
-						displayLang(lang?.[1], selectedKind)
-					)
-				})
-				return
-			}
-		}
-		inlineScripts = []
-	}
-
-	const allToplevelNodes: [string, string][] = [
-		['For loop', 'forloop'],
-		['While loop', 'whileloop'],
-		['Branch to one', 'branchone'],
-		['Branch to all', 'branchall'],
-		...(customUi?.aiAgent != false
-			? ([
-					['AI Agent', 'aiagent'],
-					['AI Decision', 'aidecision']
-				] as [string, string][])
-			: [])
-	]
-
-	let topLevelNodes: [string, string][] = $state([])
-	function computeToplevelNodeChoices(funcDesc: string, preFilter: 'all' | 'workspace' | 'hub') {
-		if (funcDesc.length > 0 && preFilter == 'all' && kind == 'script') {
-			topLevelNodes = allToplevelNodes.filter((node) =>
-				node[0].toLowerCase().startsWith(funcDesc.toLowerCase())
+	const languageQuery = $derived(funcDesc.trim().toLowerCase())
+	const browseCode = $derived(
+		selectedKind === 'script' &&
+			['', 'code', 'write code', 'run a script', 'run script', 'inline script'].includes(
+				languageQuery
 			)
-		} else {
-			topLevelNodes = []
-		}
-	}
-
-	function onPrefilterChange(preFilter: 'all' | 'workspace' | 'hub') {
-		if (preFilter == 'workspace') {
-			hubCompletions = []
-		} else if (preFilter == 'hub') {
-			filteredWorkspaceItems = []
-		}
-		selectedByKeyboard = 0
-	}
-
-	let scrollable: HTMLElement | undefined = $state()
-	function onKeyDown(e: KeyboardEvent) {
-		let length = hubOffset + (hubCompletions?.length ?? 0)
-		if (e.key === 'ArrowDown') {
-			selectedByKeyboard = (selectedByKeyboard + 1) % length
-			scrollable?.scrollTo({ top: selectedByKeyboard * 32, behavior: 'smooth' })
-			e.preventDefault()
-		} else if (e.key === 'ArrowUp') {
-			selectedByKeyboard = (selectedByKeyboard - 1 + length) % length
-			scrollable?.scrollTo({ top: selectedByKeyboard * 32, behavior: 'smooth' })
-			e.preventDefault()
-		}
-	}
+	)
+	const availableScripts = $derived.by(() => {
+		if (composeOnlyFlows || selected || preFilter !== 'all') return []
+		return langs.filter(
+			([label, lang]) =>
+				(!customUi?.languages || customUi.languages.includes(lang)) &&
+				(browseCode ||
+					lang === languageQuery ||
+					label.toLowerCase().includes(languageQuery) ||
+					(lang === 'bun' && ['ts', 'js', 'javascript'].includes(languageQuery))) &&
+				displayLang(lang, selectedKind)
+		)
+	})
+	const compactLanguages = $derived(browseCode && availableScripts.length > 5)
+	const inlineScripts = $derived(
+		compactLanguages && !allLanguages ? availableScripts.slice(0, 4) : availableScripts
+	)
 
 	// Mouse and keyboard share this one index, so rows report hover on mousemove rather than
 	// mouseenter: arrow keys scroll the list, which slides a row under a stationary cursor and
@@ -243,37 +175,17 @@
 				(x) => $defaultScripts?.hidden == undefined || !$defaultScripts.hidden.includes(x[1])
 			) as [string, SupportedLanguage | 'docker'][]
 	)
-	$effect(() => {
-		selectedKind
-		untrack(() => onSelectedKindChange(selectedKind))
-	})
-	$effect(() => {
-		;[funcDesc, preFilter]
-		untrack(() => computeToplevelNodeChoices(funcDesc, preFilter))
-	})
-	$effect(() => {
-		;[funcDesc, selected, preFilter, selectedKind]
-		untrack(() => computeInlineScriptChoices(funcDesc, selected, preFilter, selectedKind))
-	})
-	$effect(() => {
-		preFilter
-		untrack(() => onPrefilterChange(preFilter))
-	})
-	// Gates the two AI rows and their slots in the index space; both must agree or arrow keys land
-	// on indices that render nothing.
-	let showAiRows = $derived(
+	const showAiActions = $derived(
 		!disableAi &&
-			!!aiInfo &&
+			!!aiInfo?.enabled &&
 			!aiInfo.workspaceDisabled &&
 			!composeOnlyFlows &&
-			funcDesc?.length > 0 &&
+			funcDesc.trim().length > 0 &&
 			kind != 'failure' &&
 			kind != 'preprocessor' &&
 			(selectedKind == 'script' || selectedKind == 'trigger') &&
 			preFilter == 'all'
 	)
-	let aiLength = $derived(showAiRows ? 2 : 0)
-
 	const aiSandboxHeading = 'AI Sandbox'
 	const aiSandboxes = [
 		{ label: 'Claude Code', subkind: 'claudesandbox' },
@@ -295,6 +207,8 @@
 	// land on an index that renders nothing.
 	let aiSandboxRows = $derived(
 		selectedKind === 'script' &&
+			!disableAi &&
+			(toolMode || funcDesc.trim().length > 0) &&
 			preFilter === 'all' &&
 			!selected &&
 			customUi?.aiSandbox != false &&
@@ -308,17 +222,19 @@
 
 	// Every result row lives in one keyboard index space, and hovering a row moves that index, so
 	// mouse and keyboard can never highlight two different rows. Offsets follow the render order.
-	let inlineOffset = $derived(topLevelNodes.length)
-	let aiOffset = $derived(inlineOffset + (inlineScripts?.length ?? 0))
-	let workspaceOffset = $derived(aiOffset + aiLength)
+	let inlineOffset = $derived(matches.length)
+	let workspaceOffset = $derived(inlineOffset + inlineScripts.length)
 	let aiSandboxOffset = $derived(workspaceOffset + (filteredWorkspaceItems?.length ?? 0))
 	let hubOffset = $derived(aiSandboxOffset + aiSandboxRows.length)
 </script>
 
-<HostWindow onkeydown={onKeyDown} />
 <div class="flex flex-row grow min-w-0 divide-x relative bg-surface-tertiary rounded-md">
-	{#if selectedKind != 'preprocessor'}
-		<div class="h-full overflow-auto p-2 w-36 shrink-0 gap-1 flex flex-col">
+	{#if selectedKind !== 'preprocessor' && filterMode !== 'hidden'}
+		<div
+			class="h-full overflow-auto p-2 shrink-0 gap-1 flex flex-col {filterMode === 'only'
+				? 'w-full'
+				: 'w-36'}"
+		>
 			{#if ['script', 'trigger', 'approval', 'preprocessor', 'failure'].includes(selectedKind)}
 				{#if (preFilter === 'all' && owners.length > 0) || preFilter === 'workspace'}
 					{#if preFilter !== 'workspace'}
@@ -336,17 +252,19 @@
 									selected={owner === selected?.name}
 									onClick={() => {
 										selected = selected?.name == owner ? undefined : { kind: 'owner', name: owner }
+										selectedByKeyboard = 0
+										onFilterPicked?.()
 									}}
 									variant="subtle"
 									unifiedSize="sm"
-									btnClasses="justify-start"
+									btnClasses="justify-start h-auto min-h-7 py-1"
 									startIcon={{
 										icon: owner.startsWith('f/') ? Folder : User,
 										props: { width: 14, height: 14 }
 									}}
 									title={owner.slice(2)}
 								>
-									<span class="truncate">{owner.slice(2)}</span>
+									<span class="break-words whitespace-normal text-left">{owner.slice(2)}</span>
 								</Button>
 							</div>
 						{/each}
@@ -366,6 +284,7 @@
 						on:selected={() => {
 							filteredWorkspaceItems = []
 							selectedByKeyboard = 0
+							onFilterPicked?.()
 						}}
 						filters={integrations}
 						bind:selectedFilter={selected}
@@ -396,202 +315,213 @@
 								}}
 								onClick={() => {
 									selected = selected?.name == owner ? undefined : { kind: 'owner', name: owner }
+									selectedByKeyboard = 0
+									onFilterPicked?.()
 								}}
 							>
 								{owner.slice(2)}
 							</Button>
 						</div>
 					{/each}
+				{:else if filterMode === 'only'}
+					<div class="p-2 text-xs text-secondary">No matching folders.</div>
 				{/if}
 			{/if}
 		</div>
 	{/if}
-	<div
-		bind:this={scrollable}
-		id="flow-editor-flow-atoms"
-		class="h-full overflow-auto grow min-w-0 p-2 gap-1 flex flex-col"
-	>
-		{#if kind == 'script'}
-			{#each topLevelNodes as [label, kind], i (label)}
-				<FlowToplevelNode
-					on:click={() => {
-						dispatch('new', { kind })
+	<!-- The mounted results supply the folders and integrations even when only filters are visible. -->
+	<div class={filterMode === 'only' ? 'hidden' : 'flex flex-col grow min-w-0'}>
+		{#if filterMode === 'hidden' && selected?.name}
+			{@const label =
+				selected.kind === 'owner' ? selected.name.slice(2) : integrationDisplayName(selected.name)}
+			<div class="px-2 pt-2 flex">
+				<Button
+					unifiedSize="sm"
+					endIcon={{ icon: X }}
+					aria-label={`Clear ${label} filter`}
+					wrapperClasses="min-w-0"
+					onClick={() => {
+						selected = undefined
+						selectedByKeyboard = 0
+						onFilterPicked?.()
 					}}
-					{label}
+				>
+					<span class="truncate">{label}</span>
+				</Button>
+			</div>
+		{/if}
+		<div
+			id="flow-editor-flow-atoms"
+			data-step-results
+			class="min-h-0 overflow-auto grow p-2 gap-1 flex flex-col"
+		>
+			{#each matches as match, i (match.label)}
+				<TopLevelNode
+					label={match.label}
+					onSelect={match.onSelect}
+					chevron={false}
+					returnIcon
 					selected={selectedByKeyboard === i}
 					onHover={() => hover(i)}
 				/>
 			{/each}
-		{/if}
 
-		{#if inlineScripts?.length > 0}
-			<div class="pb-0 flex flex-row items-center gap-2">
-				<div class="text-2xs font-normal text-secondary ml-2"
-					>New {selectedKind != 'script' ? selectedKind + ' ' : ''}script</div
-				>
-				{#if actingUser?.is_admin || actingUser?.is_super_admin}
-					{#if !openScriptSettings}
+			{#if inlineScripts?.length > 0}
+				<div class="flex flex-wrap items-center gap-1">
+					<div class="text-2xs font-medium text-secondary ml-2">
+						{selectedKind === 'script' ? 'Write code' : `New ${selectedKind} script`}
+					</div>
+					{#if compactLanguages}
 						<Button
-							onClick={() => (openScriptSettings = true)}
-							startIcon={{ icon: SettingsIcon }}
-							unifiedSize="sm"
 							variant="subtle"
-							title="Edit global default scripts"
-							btnClasses="-my-3"
-						/>
-					{:else}
-						<Button
-							onClick={() => (openScriptSettings = false)}
-							startIcon={{ icon: X }}
-							variant="accent"
-							unifiedSize="sm"
-							btnClasses="-my-3"
+							unifiedSize="xs"
+							aria-expanded={allLanguages}
+							endIcon={{ icon: allLanguages ? ChevronUp : ChevronDown }}
+							onClick={() => {
+								allLanguages = !allLanguages
+								selectedByKeyboard = 0
+							}}
 						>
-							Close
+							{allLanguages ? 'Show fewer' : 'All languages'}
 						</Button>
 					{/if}
-				{/if}
-			</div>
-			{#if openScriptSettings}
-				<div class="p-2">
-					<DefaultScriptsInner small />
+					{#if actingUser?.is_admin || actingUser?.is_super_admin}
+						{#if !openScriptSettings}
+							<Button
+								onClick={() => (openScriptSettings = true)}
+								startIcon={{ icon: SettingsIcon }}
+								unifiedSize="xs"
+								iconOnly
+								variant="subtle"
+								title="Edit global default scripts"
+							/>
+						{:else}
+							<Button
+								onClick={() => (openScriptSettings = false)}
+								startIcon={{ icon: X }}
+								variant="accent"
+								unifiedSize="xs"
+							>
+								Close
+							</Button>
+						{/if}
+					{/if}
 				</div>
-			{/if}
-			{#each inlineScripts as [label, lang], i (lang)}
-				<FlowScriptPickerQuick
-					eeRestricted={!$enterpriseLicense && enterpriseLangs.includes(lang)}
-					selected={selectedByKeyboard === i + inlineOffset}
-					onHover={() => hover(i + inlineOffset)}
-					{enterpriseLangs}
-					{label}
-					lang={lang == 'docker' ? 'bash' : lang}
-					on:click={() => {
-						dispatch('new', {
-							kind: selectedKind,
-							inlineScript: {
-								language: lang == 'docker' ? 'bash' : lang,
-								kind: selectedKind,
-								subkind:
-									lang == 'docker'
-										? 'docker'
-										: selectedKind == 'preprocessor'
-											? 'preprocessor'
-											: 'flow',
-								summary
-							}
-						})
-					}}
-				/>
-			{/each}
-		{/if}
-
-		{#if showAiRows}
-			<ul class="transition-all">
-				<li
-					><GenAiQuick
-						{funcDesc}
-						lang="TypeScript"
-						selected={selectedByKeyboard === aiOffset}
-						onHover={() => hover(aiOffset)}
-						on:click={() => {
-							lang = 'bun'
-							onGenerate()
-						}}
-					/>
-				</li>
-				<li>
-					<GenAiQuick
-						{funcDesc}
-						lang="Python"
-						selected={selectedByKeyboard === aiOffset + 1}
-						onHover={() => hover(aiOffset + 1)}
-						on:click={() => {
-							lang = 'python3'
-							onGenerate()
-						}}
-					/>
-				</li>
-			</ul>
-		{/if}
-
-		{#if (!selected || selected?.kind === 'owner') && (preFilter === 'workspace' || preFilter === 'all')}
-			{#if !selected && (preFilter !== 'workspace' || funcDesc?.length > 0)}
-				<div class="pt-2 pb-0 text-2xs font-normal text-secondary ml-2">Workspace</div>
-			{/if}
-			{#await import('../pickers/WorkspaceScriptPickerQuick.svelte') then Module}
-				<Module.default
-					bind:owners={
-						() => owners,
-						(v) => {
-							$operatingWorkspace && (cachedOwners[$operatingWorkspace] = v)
-							owners = v
-						}
-					}
-					bind:ownerFilter={selected}
-					bind:filteredWithOwner={filteredWorkspaceItems}
-					{filter}
-					kind={selectedKind}
-					selected={selectedByKeyboard - workspaceOffset}
-					on:pickScript
-					on:pickFlow
-					{displayPath}
-					{refreshCount}
-					onHover={(i) => hover(workspaceOffset + i)}
-				/>
-			{/await}
-			<div class="pb-1"></div>
-		{/if}
-		{#if aiSandboxRows.length > 0}
-			<div class="pb-0 text-2xs font-normal text-secondary ml-2">{aiSandboxHeading}</div>
-			{#each aiSandboxRows as sandbox, i (sandbox.subkind)}
-				<FlowScriptPickerQuick
-					eeRestricted={false}
-					selected={selectedByKeyboard === aiSandboxOffset + i}
-					onHover={() => hover(aiSandboxOffset + i)}
-					enterpriseLangs={[]}
-					label={sandbox.label}
-					lang={sandbox.subkind}
-					on:click={() => {
-						dispatch('new', {
-							kind: selectedKind,
-							inlineScript: {
-								language: 'bun',
-								kind: selectedKind,
-								subkind: sandbox.subkind,
-								summary
-							}
-						})
-					}}
-				/>
-			{/each}
-		{/if}
-		{#if showHub && selectedKind != 'preprocessor' && selectedKind != 'flow'}
-			{#if (!selected || selected?.kind === 'integrations') && (preFilter === 'hub' || preFilter === 'all')}
-				{#if !selected && preFilter !== 'hub'}
-					<div class=" pb-0 text-2xs font-normal text-secondary ml-2">Hub</div>
+				{#if openScriptSettings}
+					<div class="p-2">
+						<DefaultScriptsInner small />
+					</div>
 				{/if}
-				{#await import('../pickers/PickHubScriptQuick.svelte') then Module}
+				{#each inlineScripts as [label, lang], i (lang)}
+					<FlowScriptPickerQuick
+						eeRestricted={!$enterpriseLicense && enterpriseLangs.includes(lang)}
+						selected={selectedByKeyboard === i + inlineOffset}
+						onHover={() => hover(i + inlineOffset)}
+						{enterpriseLangs}
+						{label}
+						lang={lang == 'docker' ? 'bash' : lang}
+						on:click={() => {
+							dispatch('new', {
+								kind: selectedKind,
+								inlineScript: {
+									language: lang == 'docker' ? 'bash' : lang,
+									kind: selectedKind,
+									subkind:
+										lang == 'docker'
+											? 'docker'
+											: selectedKind == 'preprocessor'
+												? 'preprocessor'
+												: 'flow',
+									summary
+								}
+							})
+						}}
+					/>
+				{/each}
+			{/if}
+
+			{#if (!selected || selected?.kind === 'owner') && (preFilter === 'workspace' || preFilter === 'all')}
+				{#if !selected && preFilter === 'all' && filteredWorkspaceItems?.length}
+					<div class="pt-2 pb-0 text-2xs font-normal text-secondary ml-2">Workspace</div>
+				{/if}
+				{#await import('../pickers/WorkspaceScriptPickerQuick.svelte') then Module}
 					<Module.default
-						bind:items={hubCompletions}
-						bind:filter
-						bind:apps={
-							() => integrations,
+						bind:owners={
+							() => owners,
 							(v) => {
-								cachedIntegrations = v
-								integrations = v
+								$operatingWorkspace && (cachedOwners[$operatingWorkspace] = v)
+								owners = v
 							}
 						}
-						appFilter={selected?.name}
+						bind:ownerFilter={selected}
+						bind:filteredWithOwner={filteredWorkspaceItems}
+						filter={funcDesc}
+						showEmpty={preFilter !== 'all' || !showHub || selectedKind === 'preprocessor'}
 						kind={selectedKind}
-						selected={selectedByKeyboard - hubOffset}
+						selected={selectedByKeyboard - workspaceOffset}
 						on:pickScript
-						bind:loading
+						on:pickFlow
 						{displayPath}
 						{refreshCount}
-						onHover={(i) => hover(hubOffset + i)}
+						onHover={(i) => hover(workspaceOffset + i)}
 					/>
 				{/await}
+				<div class="pb-1"></div>
 			{/if}
+			{#if aiSandboxRows.length > 0}
+				<div class="pb-0 text-2xs font-normal text-secondary ml-2">{aiSandboxHeading}</div>
+				{#each aiSandboxRows as sandbox, i (sandbox.subkind)}
+					<FlowScriptPickerQuick
+						eeRestricted={false}
+						selected={selectedByKeyboard === aiSandboxOffset + i}
+						onHover={() => hover(aiSandboxOffset + i)}
+						enterpriseLangs={[]}
+						label={sandbox.label}
+						lang={sandbox.subkind}
+						on:click={() => {
+							dispatch('new', {
+								kind: selectedKind,
+								inlineScript: {
+									language: 'bun',
+									kind: selectedKind,
+									subkind: sandbox.subkind,
+									summary
+								}
+							})
+						}}
+					/>
+				{/each}
+			{/if}
+			{#if showHub && selectedKind != 'preprocessor' && selectedKind != 'flow'}
+				{#if (!selected || selected?.kind === 'integrations') && (preFilter === 'hub' || preFilter === 'all')}
+					{#if !selected && preFilter !== 'hub'}
+						<div class=" pb-0 text-2xs font-normal text-secondary ml-2">Hub</div>
+					{/if}
+					{#await import('../pickers/PickHubScriptQuick.svelte') then Module}
+						<Module.default
+							filter={funcDesc}
+							bind:apps={
+								() => integrations,
+								(v) => {
+									cachedIntegrations = v
+									integrations = v
+								}
+							}
+							appFilter={selected?.name}
+							kind={selectedKind}
+							selected={selectedByKeyboard - hubOffset}
+							on:pickScript
+							bind:loading
+							{displayPath}
+							{refreshCount}
+							onHover={(i) => hover(hubOffset + i)}
+						/>
+					{/await}
+				{/if}
+			{/if}
+		</div>
+		{#if showAiActions}
+			<GenAiQuick {onGenerate} />
 		{/if}
 	</div>
 </div>

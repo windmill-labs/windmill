@@ -34,13 +34,14 @@
 		badgeCounts,
 		badgeOf,
 		buildDeployItems,
+		deployItemLabel,
 		editsToken,
 		type DeployItem
 	} from './sessionDeployModel'
 	import { useExistingMaskKeys } from './sessionDeployModel.svelte'
-	import { previewTargetForDeployKind } from './sessionPreviewTabs.svelte'
+	import { previewTargetForDeployKind, whereIs } from './sessionPreviewTabs.svelte'
 	import { PIPELINE_DRAFT_KIND, pipelineFolderFromBundlePath } from '$lib/pipelinePaths'
-	import type { PreviewTarget } from './previewRouter'
+	import { resolvePreviewTab, type PreviewTarget } from './previewRouter'
 	import { ResourceService } from '$lib/gen'
 	import { resource } from 'runed'
 	import JobsSegment from '$lib/components/copilot/chat/JobsSegment.svelte'
@@ -263,6 +264,25 @@
 	const editsLabel = $derived(editsToken(dockCounts).label)
 	let editsOpen = $state(false)
 
+	// When the only draft is already on screen, picking its row would reopen the same editor.
+	const visibleFlow = $derived.by(() => {
+		const [item] = dockItems
+		if (
+			!mask ||
+			dockItems.length !== 1 ||
+			item.deployKind !== 'flow' ||
+			!item.mine ||
+			badgeOf(item) !== 'draft'
+		)
+			return
+		const tab = runtime?.previewTabs.displayedTab
+		if (!tab) return
+		const slot = resolvePreviewTab(whereIs(tab))
+		if (slot.kind !== 'editor' || slot.editorKind !== 'flow' || slot.path !== item.path) return
+		const editor = runtime?.flowCell(item.path).slot
+		if (editor?.loadedWorkspace === committedId && editor?.loadedPath === item.path) return item
+	})
+
 	// Routed on the storage `path` — the edit route's key, which for a draft-only
 	// item is its `draft_<uuid>` path, not the friendly `displayPath`.
 	function previewTargetFor(item: DeployItem): PreviewTarget | undefined {
@@ -304,7 +324,7 @@
 			const folder = pipelineFolderFromBundlePath(item.path)
 			if (folder) return `f/${folder}`
 		}
-		return item.displayPath
+		return deployItemLabel(item)
 	}
 
 	// Only draft-vs-deployed drives the color: stale/failed live in the drawer's
@@ -374,6 +394,19 @@
 					<span class="truncate font-normal text-secondary">Edits</span>
 					<ExternalLink class="h-3 w-3 shrink-0 text-tertiary" />
 				</a>
+			{:else if visibleFlow}
+				{@const item = visibleFlow}
+				<Button
+					unifiedSize="xs"
+					variant="subtle"
+					wrapperClasses="min-w-0"
+					btnClasses="min-w-0"
+					startIcon={{ icon: Diff }}
+					title="Review the last saved draft of {rowLabel(item)}"
+					onClick={() => openDrawer(item.key)}
+				>
+					<span class="truncate">Review saved draft</span>
+				</Button>
 			{:else}
 				<SessionStatusPopover
 					bind:open={editsOpen}

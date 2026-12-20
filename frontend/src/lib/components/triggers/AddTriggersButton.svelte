@@ -1,7 +1,12 @@
 <script lang="ts">
 	// Aliased to the desaturated map: every mark below is a dropdown row sitting beside
 	// lucide glyphs, where a coloured brand mark reads as a different kind of thing.
-	import { triggerIconMapMono as triggerIconMap, type TriggerType } from './utils'
+	import {
+		triggerIconMapMono as triggerIconMap,
+		triggerKindLabels,
+		type TriggerType
+	} from './utils'
+	import type { Item } from '$lib/utils'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import SchedulePollIcon from '$lib/components/icons/SchedulePollIcon.svelte'
 	import type { Placement } from '@floating-ui/core'
@@ -9,8 +14,11 @@
 	import { CloudOff } from 'lucide-svelte'
 	import { isServiceAvailable } from './native/utils'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { useScheduleLock, useTriggerLock } from '$lib/operatorWriteRights'
 
 	const operatingWorkspace = useOperatingWorkspace()
+	const scheduleLock = useScheduleLock()
+	const triggerLock = useTriggerLock()
 
 	interface Props {
 		setDropdownWidthToButtonWidth?: boolean
@@ -19,6 +27,7 @@
 		class?: string
 		placement?: Placement
 		isEditor?: boolean
+		showSchedule?: boolean
 		onAddDraftTrigger?: (type: TriggerType) => void
 		onAddScheduledPoll?: () => void
 		onClose?: () => void
@@ -30,12 +39,13 @@
 		class: className,
 		placement = 'bottom-start',
 		isEditor = false,
+		showSchedule = true,
 		onAddDraftTrigger,
 		onAddScheduledPoll,
 		onClose
 	}: Props = $props()
 
-	let dropdown: DropdownV2 | undefined
+	let dropdown = $state<DropdownV2>()
 
 	const cloudHosted = isCloudHosted()
 	let nextcloudAvailable = $state(false)
@@ -58,77 +68,25 @@
 	setGoogleState()
 	setGithubState()
 
-	const addTriggerItems = $derived(
+	type Entry = Item & { group: string; hidden?: boolean; schedule?: boolean }
+
+	const entries: Entry[] = $derived(
 		[
 			{
-				displayName: 'Schedule',
+				group: 'Scheduled',
+				displayName: triggerKindLabels.schedule,
+				description: 'Run it at set times',
+				hidden: !showSchedule,
+				schedule: true,
 				action: () => onAddDraftTrigger?.('schedule'),
 				icon: triggerIconMap.schedule
 			},
-			{ displayName: 'HTTP', action: () => onAddDraftTrigger?.('http'), icon: triggerIconMap.http },
 			{
-				displayName: 'WebSocket',
-				action: () => onAddDraftTrigger?.('websocket'),
-				icon: triggerIconMap.websocket,
-				extra: cloudHosted ? extra : undefined
-			},
-			{
-				displayName: 'Postgres',
-				action: () => onAddDraftTrigger?.('postgres'),
-				icon: triggerIconMap.postgres,
-				extra: cloudHosted ? extra : undefined
-			},
-			{
-				displayName: 'Kafka',
-				action: () => onAddDraftTrigger?.('kafka'),
-				icon: triggerIconMap.kafka,
-				extra: cloudHosted ? extra : undefined
-			},
-			{
-				displayName: 'NATS',
-				action: () => onAddDraftTrigger?.('nats'),
-				icon: triggerIconMap.nats,
-				extra: cloudHosted ? extra : undefined
-			},
-			{
-				displayName: 'MQTT',
-				action: () => onAddDraftTrigger?.('mqtt'),
-				icon: triggerIconMap.mqtt,
-				extra: cloudHosted ? extra : undefined
-			},
-			{
-				displayName: 'AMQP',
-				action: () => onAddDraftTrigger?.('amqp'),
-				icon: triggerIconMap.amqp,
-				extra: cloudHosted ? extra : undefined
-			},
-			{
-				displayName: 'SQS',
-				action: () => onAddDraftTrigger?.('sqs'),
-				icon: triggerIconMap.sqs,
-				extra: cloudHosted ? extra : undefined
-			},
-			{
-				displayName: 'GCP Pub/Sub',
-				action: () => onAddDraftTrigger?.('gcp'),
-				icon: triggerIconMap.gcp,
-				extra: cloudHosted ? extra : undefined
-			},
-			{
-				displayName: 'Azure Event Grid',
-				action: () => onAddDraftTrigger?.('azure'),
-				icon: triggerIconMap.azure,
-				extra: cloudHosted ? extra : undefined
-			},
-			{
-				displayName: 'Email',
-				action: () => onAddDraftTrigger?.('email'),
-				icon: triggerIconMap.email,
-				extra: cloudHosted ? extra : undefined
-			},
-			{
-				displayName: 'Scheduled Poll',
-				action: (e) => {
+				group: 'Scheduled',
+				displayName: triggerKindLabels.poll,
+				description: 'Check a service for new items',
+				schedule: true,
+				action: () => {
 					onAddDraftTrigger?.('poll')
 					onAddScheduledPoll?.()
 				},
@@ -136,24 +94,67 @@
 				hidden: !isEditor
 			},
 			{
-				displayName: 'Nextcloud',
+				group: 'HTTP and email',
+				displayName: triggerKindLabels.http,
+				description: 'Your own URL, method and authentication',
+				action: () => onAddDraftTrigger?.('http'),
+				icon: triggerIconMap.http
+			},
+			{
+				group: 'HTTP and email',
+				displayName: triggerKindLabels.email,
+				description: 'An email address you choose',
+				action: () => onAddDraftTrigger?.('email'),
+				icon: triggerIconMap.email,
+				extra: cloudHosted ? extra : undefined
+			},
+			{
+				group: 'Queues and streams',
+				displayName: 'WebSocket',
+				action: () => onAddDraftTrigger?.('websocket'),
+				icon: triggerIconMap.websocket,
+				extra: cloudHosted ? extra : undefined
+			},
+			...(['postgres', 'kafka', 'nats', 'mqtt', 'amqp', 'sqs', 'gcp', 'azure'] as const).map(
+				(type) => ({
+					group: 'Queues and streams',
+					displayName: triggerKindLabels[type],
+					action: () => onAddDraftTrigger?.(type),
+					icon: triggerIconMap[type],
+					extra: cloudHosted ? extra : undefined
+				})
+			),
+			{
+				group: 'Apps',
+				displayName: triggerKindLabels.nextcloud,
 				action: () => onAddDraftTrigger?.('nextcloud'),
 				icon: triggerIconMap.nextcloud,
 				hidden: !nextcloudAvailable
 			},
 			{
-				displayName: 'Google',
+				group: 'Apps',
+				displayName: triggerKindLabels.google,
 				action: () => onAddDraftTrigger?.('google'),
 				icon: triggerIconMap.google,
 				hidden: !googleAvailable
 			},
 			{
-				displayName: 'GitHub',
+				group: 'Apps',
+				displayName: triggerKindLabels.github,
 				action: () => onAddDraftTrigger?.('github'),
 				icon: triggerIconMap.github,
 				hidden: !githubAvailable
 			}
-		].filter((item) => !item.hidden)
+		].filter((item: Entry) => !item.hidden && !(item.schedule ? $scheduleLock : $triggerLock))
+	)
+
+	// A section is titled on its first row left once the locked and unavailable kinds are gone.
+	const addTriggerItems: Item[] = $derived(
+		entries.map(({ group, hidden: _, schedule: __, ...item }, i) => ({
+			...item,
+			sectionTitle: group !== entries[i - 1]?.group ? group : undefined,
+			separatorTop: i > 0 && group !== entries[i - 1]?.group
+		}))
 	)
 
 	let triggersButtonWidth = $state(0)
@@ -172,19 +173,21 @@
 	</p>
 {/snippet}
 
-<DropdownV2
-	enableFlyTransition
-	bind:this={dropdown}
-	items={addTriggerItems}
-	{placement}
-	class={className}
-	customWidth={setDropdownWidthToButtonWidth ? triggersButtonWidth : undefined}
-	usePointerDownOutside
-	on:close={() => onClose?.()}
->
-	{#snippet buttonReplacement()}
-		<div class={className} bind:clientWidth={triggersButtonWidth}>
-			{@render children?.()}
-		</div>
-	{/snippet}
-</DropdownV2>
+{#if addTriggerItems.length}
+	<DropdownV2
+		enableFlyTransition
+		bind:this={dropdown}
+		items={addTriggerItems}
+		{placement}
+		class={className}
+		customWidth={setDropdownWidthToButtonWidth ? triggersButtonWidth : undefined}
+		usePointerDownOutside
+		on:close={() => onClose?.()}
+	>
+		{#snippet buttonReplacement()}
+			<div class={className} bind:clientWidth={triggersButtonWidth}>
+				{@render children?.()}
+			</div>
+		{/snippet}
+	</DropdownV2>
+{/if}

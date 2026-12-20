@@ -26,12 +26,19 @@
 		loading = false,
 		loadingSave = false,
 		dropdownItems = [],
+		reviewFirst = false,
+		variant = 'accent',
+		compact = false,
 		unifiedSize = 'md',
 		iconOnly = false
 	}: {
 		loading?: boolean
 		loadingSave?: boolean
 		dropdownItems?: DropdownItem[] | (() => DropdownItem[]) | undefined
+		/** The first deployment dialog collects the message and asks for confirmation. */
+		reviewFirst?: boolean
+		variant?: 'accent' | 'default'
+		compact?: boolean
 		unifiedSize?: 'sm' | 'md' | 'lg'
 		iconOnly?: boolean
 	} = $props()
@@ -60,61 +67,81 @@
 	)
 </script>
 
-<Button
-	disabled={loading}
-	loading={loadingSave}
-	variant="accent"
-	{unifiedSize}
-	{iconOnly}
-	title={iconOnly ? 'Deploy' : undefined}
-	startIcon={{ icon: Save }}
-	on:click={() => dispatch('save', deploymentMsg)}
-	dropdownItems={items}
-	tooltipPopover={{
-		placement: 'bottom-end',
-		openDelay: dropdownOpen ? 200 : 0,
-		closeDelay: 0,
-		portal: 'body'
-	}}
-	on:tooltipOpen={async ({ detail }) => {
-		if (detail) {
-			// Use setTimeout to ensure DOM is updated
-			setTimeout(() => {
-				msgInput?.focus()
-			}, 0)
-			hideDropdown = true
-		} else {
-			hideDropdown = false
-		}
-	}}
-	{hideDropdown}
-	on:dropdownOpen={({ detail }) => {
-		dropdownOpen = detail
-	}}
->
-	Deploy
-	{#snippet tooltip()}
-		<div class="flex flex-row gap-2 w-80 p-4 bg-surface rounded-lg shadow-lg dark:border z-[5001]">
-			<input
-				type="text"
-				placeholder="Deployment message"
-				bind:value={deploymentMsg}
-				onkeydown={async (e) => {
-					if (e.key === 'Enter') {
-						dispatch('save', deploymentMsg)
-					}
-				}}
-				bind:this={msgInput}
-			/>
-			<Button
-				unifiedSize="md"
-				variant="accent"
-				on:click={async () => dispatch('save', deploymentMsg)}
-				endIcon={{ icon: CornerDownLeft }}
-				loading={loadingSave}
+{#if reviewFirst}
+	<Button
+		disabled={loading}
+		loading={loadingSave}
+		{variant}
+		{unifiedSize}
+		{iconOnly}
+		startIcon={compact && !iconOnly ? undefined : { icon: Save }}
+		btnClasses={compact ? 'px-2' : undefined}
+		title="Shows what goes live before deploying"
+		onClick={() => dispatch('save', '')}
+		dropdownItems={items}
+	>
+		Deploy…
+	</Button>
+{:else}
+	<Button
+		disabled={loading}
+		loading={loadingSave}
+		{variant}
+		{unifiedSize}
+		{iconOnly}
+		title={iconOnly ? 'Deploy' : undefined}
+		startIcon={compact && !iconOnly ? undefined : { icon: Save }}
+		btnClasses={compact ? 'px-2' : undefined}
+		on:click={() => dispatch('save', deploymentMsg)}
+		dropdownItems={items}
+		tooltipPopover={{
+			placement: 'bottom-end',
+			openDelay: dropdownOpen ? 200 : 0,
+			closeDelay: 0,
+			portal: 'body'
+		}}
+		on:tooltipOpen={async ({ detail }) => {
+			if (detail) {
+				// Use setTimeout to ensure DOM is updated
+				setTimeout(() => {
+					msgInput?.focus()
+				}, 0)
+				hideDropdown = true
+			} else {
+				hideDropdown = false
+			}
+		}}
+		{hideDropdown}
+		on:dropdownOpen={({ detail }) => {
+			dropdownOpen = detail
+		}}
+	>
+		Deploy
+		{#snippet tooltip()}
+			<div
+				class="flex flex-row gap-2 w-80 p-4 bg-surface rounded-lg shadow-lg dark:border z-[5001]"
 			>
-				Deploy
-			</Button>
-		</div>
-	{/snippet}
-</Button>
+				<input
+					type="text"
+					placeholder="Deployment message"
+					bind:value={deploymentMsg}
+					onkeydown={async (e) => {
+						if (e.key === 'Enter') {
+							dispatch('save', deploymentMsg)
+						}
+					}}
+					bind:this={msgInput}
+				/>
+				<Button
+					unifiedSize="md"
+					variant="accent"
+					on:click={async () => dispatch('save', deploymentMsg)}
+					endIcon={{ icon: CornerDownLeft }}
+					loading={loadingSave}
+				>
+					Deploy
+				</Button>
+			</div>
+		{/snippet}
+	</Button>
+{/if}

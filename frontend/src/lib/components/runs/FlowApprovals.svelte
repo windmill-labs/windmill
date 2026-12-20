@@ -12,12 +12,13 @@
 	interface Props {
 		job: Job
 		isOwner: boolean
+		waitingOnly?: boolean
 		suspendStatus: StateStore<Record<string, { job: Job; nb: number; prefix?: string }>>
 		/** Selects the step in the run's graph. */
 		onSelectStep: (stepId: string) => void
 	}
 
-	let { job, isOwner, suspendStatus, onSelectStep }: Props = $props()
+	let { job, isOwner, suspendStatus, onSelectStep, waitingOnly = false }: Props = $props()
 
 	type Approver = { approver: string; approved_at?: string; approved?: boolean }
 	/** `chainedId`: the step's id after the subflow steps leading to it (`outer:r:s`).
@@ -108,7 +109,7 @@
 	// Who approved a nested run's steps is kept on that run: read when the run has a step that
 	// can hold one, then again only when its waits change or it finishes, not at every step.
 	// Primitives: each poll brings a new `job` object, which would refetch on every poll.
-	let nests = $derived((job.raw_flow?.modules ?? []).some(mayHoldApproval))
+	let nests = $derived(!waitingOnly && (job.raw_flow?.modules ?? []).some(mayHoldApproval))
 	let workspace = $derived(job.workspace_id)
 	let jobId = $derived(job.id)
 	let moved = $derived(`${job.type}:${waits.map((w) => w.job.id + w.module.id)}`)
@@ -142,7 +143,9 @@
 	// loaded.
 	let otherWaiting = $derived(
 		!!pendingAgentApproval(job) ||
-			(waits.length === 0 && Object.keys(suspendStatus.val ?? {}).length > 0)
+			(waits.length === 0 &&
+				(job.flow_status?.modules?.[job.flow_status.step]?.type === 'WaitingForEvents' ||
+					Object.keys(suspendStatus.val ?? {}).length > 0))
 	)
 
 	// Counts, not "N of M": a loop's step counts once per iteration, and the total is unknown
@@ -161,7 +164,37 @@
 	let stepCount = $derived(done.length + waits.length)
 </script>
 
-{#if stepCount > 0 || otherWaiting}
+{#snippet pending()}
+	{#each waits as wait (`${wait.job.id}:${wait.module.id}`)}
+		<FlowApprovalWaitingRow
+			job={wait.job}
+			module={wait.module}
+			chainedId={wait.chainedId}
+			graphStep={wait.graphStep}
+			{isOwner}
+			onSelectStep={() => onSelectStep(wait.graphStep)}
+		/>
+	{/each}
+	{#if otherWaiting}
+		<div class="px-4 pt-1 pb-3 border-t">
+			<FlowExecutionStatus
+				{job}
+				{isOwner}
+				{suspendStatus}
+				innerModules={job.flow_status?.modules}
+				embedded
+			/>
+		</div>
+	{/if}
+{/snippet}
+
+{#if waitingOnly}
+	{#if waits.length || otherWaiting}
+		<div class="max-h-[42vh] shrink-0 overflow-auto border-b bg-surface-tertiary">
+			{@render pending()}
+		</div>
+	{/if}
+{:else if stepCount > 0 || otherWaiting}
 	<div class="rounded-md border bg-surface-tertiary">
 		<div class="flex items-center justify-between px-4 py-2 text-xs font-semibold text-emphasis">
 			<span>Approvals</span>
@@ -224,26 +257,6 @@
 				More approvals in nested runs than shown here: they are on those runs' own pages.
 			</p>
 		{/if}
-		{#each waits as wait (`${wait.job.id}:${wait.module.id}`)}
-			<FlowApprovalWaitingRow
-				job={wait.job}
-				module={wait.module}
-				chainedId={wait.chainedId}
-				graphStep={wait.graphStep}
-				{isOwner}
-				onSelectStep={() => onSelectStep(wait.graphStep)}
-			/>
-		{/each}
-		{#if otherWaiting}
-			<div class="px-4 pt-1 pb-3 border-t">
-				<FlowExecutionStatus
-					{job}
-					{isOwner}
-					{suspendStatus}
-					innerModules={job.flow_status?.modules}
-					embedded
-				/>
-			</div>
-		{/if}
+		{@render pending()}
 	</div>
 {/if}

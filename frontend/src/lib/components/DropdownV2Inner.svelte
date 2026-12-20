@@ -85,7 +85,7 @@
 				{#if item.toggle !== undefined}
 					<!-- Indicator only: the click belongs to the row, so the switch must not
 					     take it (nor answer for the row to a screen reader). -->
-					<span class="pointer-events-none" aria-hidden="true">
+					<span class="pointer-events-none" aria-hidden="true" inert>
 						<Toggle size="2xs" checked={item.toggle} />
 					</span>
 				{/if}

@@ -12,6 +12,7 @@ import {
 	MousePointerClick
 } from 'lucide-svelte'
 import KafkaIcon from '$lib/components/icons/KafkaIcon.svelte'
+import { describeCron } from '$lib/utils/describeCron'
 import NatsIcon from '$lib/components/icons/NatsIcon.svelte'
 import MqttIcon from '$lib/components/icons/MqttIcon.svelte'
 import AmqpIcon from '$lib/components/icons/AmqpIcon.svelte'
@@ -55,7 +56,7 @@ import { saveEmailTriggerFromCfg } from './email/utils'
 import NextcloudIcon from '$lib/components/icons/NextcloudIcon.svelte'
 import GoogleIcon from '$lib/components/icons/GoogleIcon.svelte'
 import GithubIcon from '$lib/components/icons/GithubIcon.svelte'
-import { saveNativeTriggerFromCfg } from './native/utils'
+import { NATIVE_TRIGGER_SERVICES, saveNativeTriggerFromCfg } from './native/utils'
 
 export const CLOUD_DISABLED_TRIGGER_TYPES = [
 	'nats',
@@ -118,12 +119,27 @@ export type Trigger = {
 	type: TriggerType
 	path?: string
 	isDraft?: boolean
+	hasDraft?: boolean
 	isPrimary?: boolean
 	id?: string
 	draftConfig?: Record<string, any>
 	captureConfig?: Record<string, any>
 	extra?: Record<string, any>
 	lightConfig?: Record<string, any>
+}
+
+// A deployed trigger has its own draft. Copying that edit into the runnable
+// would let a later deploy revive a discarded change. Native triggers have no
+// standalone draft editor, so their changes stay with the runnable.
+export function standaloneTriggerDraftKind(trigger: Trigger) {
+	if (trigger.isDraft || trigger.type in NATIVE_TRIGGER_SERVICES) return
+	return `trigger_${trigger.type}` as const
+}
+
+export function runnableTriggerDrafts(triggers?: Trigger[] | null): Trigger[] {
+	return (triggers ?? []).filter(
+		(trigger) => trigger?.draftConfig && !standaloneTriggerDraftKind(trigger)
+	)
 }
 
 // Map of trigger kinds to icons
@@ -205,6 +221,29 @@ export const triggerDisplayNamesMap = {
 	// `asset` / `freshness` / `app` / `ui` are job-attribution-only (JobTriggerKind,
 	// not TriggerType) — hence the union in the satisfies below.
 } as const satisfies Record<TriggerType | 'asset' | 'freshness' | 'app' | 'ui', string>
+
+/** What the triggers panel calls each kind: in its list, its add menu and its breadcrumb. */
+export const triggerKindLabels: Record<TriggerType, string> = {
+	webhook: 'Webhook',
+	default_email: 'Email',
+	cli: 'CLI',
+	schedule: 'Schedule',
+	poll: 'Scheduled poll',
+	http: 'HTTP route',
+	email: 'Custom email address',
+	websocket: 'WebSocket',
+	postgres: 'Postgres',
+	kafka: 'Kafka',
+	nats: 'NATS',
+	mqtt: 'MQTT',
+	amqp: 'AMQP',
+	sqs: 'SQS',
+	gcp: 'GCP Pub/Sub',
+	azure: 'Azure Event Grid',
+	nextcloud: 'Nextcloud',
+	google: 'Google',
+	github: 'GitHub'
+}
 
 /**
  * Converts a TriggerType to a CaptureTriggerKind when a mapping exists
@@ -347,34 +386,16 @@ export async function deployTriggers(
 	workspaceId: string | undefined,
 	isAdmin: boolean,
 	usedTriggerKinds: Writable<string[]>,
-	initialPath?: string,
-	isNew?: boolean
-) {
-	if (!workspaceId) return
+	destination: string
+): Promise<Trigger[]> {
+	if (!workspaceId) return triggersToDeploy
 
-	if (isNew && initialPath) {
-		triggersToDeploy.forEach((trigger) => {
-			trigger.draftConfig = {
-				...trigger.draftConfig,
-				script_path: initialPath
-			}
-		})
-	}
-
-	// Map of trigger types to their save functions
-	const triggerSaveFunctions: Record<TriggerType, Function | undefined> = {
+	type Save = (trigger: Trigger) => Promise<boolean | string | null>
+	const triggerSaveFunctions: Record<TriggerType, Save | undefined> = {
 		webhook: undefined,
 		default_email: undefined,
-		schedule: (trigger: Trigger) => {
-			if (trigger.isPrimary && initialPath) {
-				trigger.draftConfig = {
-					...trigger.draftConfig,
-					path: initialPath,
-					script_path: initialPath
-				}
-			}
-			return saveScheduleFromCfg(trigger.draftConfig ?? {}, !trigger.isDraft, workspaceId)
-		},
+		schedule: (trigger: Trigger) =>
+			saveScheduleFromCfg(trigger.draftConfig ?? {}, !trigger.isDraft, workspaceId),
 		http: (trigger: Trigger) =>
 			saveHttpRouteFromCfg(
 				trigger.path ?? trigger.draftConfig?.path ?? '',
@@ -496,16 +517,23 @@ export async function deployTriggers(
 			)
 	}
 
-	await Promise.all(
-		triggersToDeploy.map(async (trigger) => {
-			const saveFunction = triggerSaveFunctions[trigger.type]
-			if (saveFunction) {
-				await saveFunction(trigger)
-			} else {
-				console.warn(`No save function defined for trigger type: ${trigger.type}`)
-			}
-		})
+	const triggers = triggersToDeploy.map((trigger) => ({
+		...trigger,
+		draftConfig: {
+			...trigger.draftConfig,
+			script_path: destination,
+			...(trigger.type === 'schedule' && trigger.isPrimary ? { path: destination } : {})
+		}
+	}))
+	// Most savers resolve to false on failure, native trigger saves to null.
+	// Wait for every result so a retry never includes an already-created trigger.
+	const results = await Promise.allSettled(
+		triggers.map(async (trigger) => triggerSaveFunctions[trigger.type]?.(trigger))
 	)
+	return triggers.filter((_, i) => {
+		const result = results[i]
+		return result.status === 'rejected' || !result.value
+	})
 }
 
 export function handleSelectTriggerFromKind(
@@ -569,7 +597,13 @@ export function getLightConfig(
 	trigger: Record<string, any>
 ): Record<string, any> | undefined {
 	if (triggerType === 'schedule') {
-		return { schedule: trigger.schedule, enable: trigger.enable, summary: trigger.summary }
+		return {
+			schedule: trigger.schedule,
+			cron_version: trigger.cron_version,
+			enabled: trigger.enabled,
+			timezone: trigger.timezone,
+			summary: trigger.summary
+		}
 	} else if (triggerType === 'http') {
 		return { route_path: trigger.route_path, http_method: trigger.http_method }
 	} else if (triggerType === 'websocket') {
@@ -621,6 +655,18 @@ export function getLightConfig(
 	}
 }
 
+export function describeTriggerSchedule(trigger: Trigger): string | undefined {
+	if (trigger.type !== 'schedule') return
+	const { schedule, timezone, cron_version } = trigger.draftConfig ?? trigger.lightConfig ?? {}
+	if (typeof schedule !== 'string' || typeof timezone !== 'string') return
+	// Numeric weekdays start at 1 on Sunday in legacy cron and at 0 in v2.
+	const weekday = schedule.trim().split(/\s+/)[5]
+	if (cron_version !== 'v2' && weekday && /\d/.test(weekday)) return
+	const cadence = describeCron(schedule)
+	if (!cadence) return
+	return / at \d/.test(cadence) ? `${cadence} ${timezone}` : cadence
+}
+
 export function getTriggerLabel(trigger: Trigger): string {
 	const { type, isDraft, draftConfig, lightConfig, path } = trigger
 	const config = draftConfig ?? lightConfig
@@ -635,6 +681,8 @@ export function getTriggerLabel(trigger: Trigger): string {
 		return `${(draftConfig?.http_method ?? lightConfig?.http_method ?? 'post').toUpperCase()} ${draftConfig?.route_path ?? lightConfig?.route_path}`
 	} else if (type === 'schedule' && config?.summary) {
 		return `${config?.summary}`
+	} else if (type === 'schedule' && isDraft && trigger.isPrimary) {
+		return 'Schedule'
 	} else if (type === 'kafka' && config?.topics && config?.kafka_resource_path) {
 		return `${config?.kafka_resource_path} - ${config?.topics.join(', ')}`
 	} else if (type === 'nats' && config?.subjects && config?.nats_resource_path) {
@@ -676,6 +724,26 @@ export function getTriggerLabel(trigger: Trigger): string {
 	} else {
 		return path ?? ''
 	}
+}
+
+/**
+ * What sets a trigger apart from the others of its kind: a schedule's cadence, a route, a topic.
+ * Undefined for the kinds every runnable has, and for a draft not set up yet, whose only name is
+ * the path the editor generated for it.
+ */
+export function describeTrigger(trigger: Trigger): string | undefined {
+	const config = trigger.draftConfig ?? trigger.lightConfig ?? {}
+	if (['webhook', 'default_email', 'cli', 'poll'].includes(trigger.type)) return undefined
+	if (trigger.type === 'schedule') {
+		const cadence = describeTriggerSchedule(trigger) ?? config.schedule
+		const text = [config.summary, cadence].filter(Boolean).join(' · ')
+		const disabled = !trigger.isDraft && !trigger.draftConfig && config.enabled === false
+		return disabled ? ['Disabled', text].filter(Boolean).join(' · ') : text || undefined
+	}
+	const label = getTriggerLabel(trigger)
+	const unnamed = `New ${trigger.type.replace(/s$/, '')} trigger`
+	if (trigger.isDraft && (label === config.path || label === unnamed)) return undefined
+	return label || undefined
 }
 
 export function sortTriggers(triggers: Trigger[]): Trigger[] {

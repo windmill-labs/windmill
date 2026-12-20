@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { msToCompactDuration, msToReadableTime } from '$lib/utils'
+	import { formatAutoDuration } from './runs/durationAxis'
 	import { ExternalLink } from 'lucide-svelte'
 	import Popover from './Popover.svelte'
 
@@ -21,6 +21,7 @@
 		tooltip?: string
 		/** A thin bar with no duration inside it: the caller shows the duration elsewhere. */
 		compact?: boolean
+		inButton?: boolean
 		/** Another bar starts where this one ends, so a narrow bar's outside label would collide with its label. */
 		followedByBar?: boolean
 	}
@@ -39,20 +40,22 @@
 		colorClass = undefined,
 		tooltip = undefined,
 		compact = false,
+		inButton = false,
 		followedByBar = false
 	}: Props = $props()
 </script>
 
 {#if min && started_at != undefined}
 	{#if !concat}
-		<div
+		<span
 			style="width: {((started_at - min) / total) * 100}%"
 			class="{compact ? 'h-1.5' : 'h-5'} {spacerClass}"
-		></div>
+		></span>
 	{/if}
 	<Popover
+		notClickable={inButton}
 		style="width: {(len / total) * 100}%"
-		class="{compact ? 'h-1.5 min-w-1.5' : 'h-5'} relative {colorClass
+		class="{compact ? 'h-1.5' : 'h-5'} {compact && len > 0 ? 'min-w-1' : ''} relative {colorClass
 			? colorClass
 			: gray
 				? 'bg-gray-300 dark:bg-gray-600'
@@ -81,12 +84,12 @@
 				started_at != undefined && min != undefined ? (started_at - min + len) / total : 1}
 			{#if !(narrow && followedByBar)}
 				<span
-					title={msToReadableTime(len, 1)}
+					title={formatAutoDuration(len)}
 					class={narrow
 						? endPos > 0.85
 							? 'absolute right-full mr-1 text-primary font-mono'
 							: 'absolute left-full ml-2 text-primary font-mono'
-						: 'font-mono truncate px-1'}>{msToCompactDuration(len, 1)}</span
+						: 'font-mono truncate px-1'}>{formatAutoDuration(len)}</span
 				>
 			{/if}
 		{/if}

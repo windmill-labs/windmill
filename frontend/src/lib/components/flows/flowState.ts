@@ -21,6 +21,15 @@ export type FlowModuleState = {
 
 export type FlowState = Record<string, FlowModuleState>
 
+export function clearStepPreview(slot: FlowModuleState | undefined) {
+	if (!slot) return
+	delete slot.previewResult
+	delete slot.previewArgs
+	delete slot.previewJobId
+	delete slot.previewSuccess
+	delete slot.previewLogs
+}
+
 // Latest linked-tool fetch per (scope, agent module); see the publish guard below.
 const linkedToolFetchGen = new Map<string, number>()
 

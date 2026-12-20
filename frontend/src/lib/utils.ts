@@ -779,17 +779,13 @@ export function scriptLangArrayToCommaList(languages: ScriptLang[]): string {
 }
 
 export function cronV1toV2(inp: string): string {
-	let splitted = inp.split(' ')
-	splitted = splitted.filter(String)
-	// subtract 1 from day of week (last element of array if element is a number >= 1 )
-	let dowStr = splitted[splitted.length - 1]
-	if (dowStr && !isNaN(parseInt(dowStr))) {
-		let dow = parseInt(dowStr)
-		if (dow > 0) {
-			splitted[splitted.length - 1] = (dow - 1).toString()
-		}
-	}
-	return splitted.concat(Array(6 - splitted.length).fill('*')).join(' ')
+	const fields = formatCron(inp.trim().replace(/\s+/g, ' ')).split(' ')
+	// Only weekday values shift. A number after "/" is an interval.
+	fields[5] = fields[5].replace(
+		/(^|[,-])([1-7])(?=$|[,/-])/g,
+		(_, separator, day) => separator + (Number(day) - 1)
+	)
+	return fields.join(' ')
 }
 
 export function classNames(...classes: Array<string | undefined>): string {

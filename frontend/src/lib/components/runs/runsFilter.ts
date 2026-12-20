@@ -148,9 +148,9 @@ export function buildRunsFilterSearchbarSchema({
 						'Deploying a script, flow or an app launch a dependency job that create and then attach the lockfile to the deployed item. This mechanism ensure that logic is always executed with the exact same direct and indirect dependencies.'
 				},
 				{
-					label: 'Previews',
+					label: 'Tests',
 					value: 'previews' as const,
-					description: 'Previews are jobs that have been started in the editor as "Tests"'
+					description: 'Tests are runs started from a script or flow editor'
 				},
 				{
 					label: 'Sync',

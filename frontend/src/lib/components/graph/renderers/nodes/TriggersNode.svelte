@@ -2,15 +2,15 @@
 	import { preventDefault, stopPropagation } from 'svelte/legacy'
 
 	import NodeWrapper from './NodeWrapper.svelte'
-	import TriggersWrapper from '../triggers/TriggersWrapper.svelte'
+	import FlowStartNode from './FlowStartNode.svelte'
 	import type { FlowModule, TriggersCount } from '$lib/gen'
 	import { getContext } from 'svelte'
 	import { Maximize2, Minimize2, Calendar } from 'lucide-svelte'
 	import { getNodeColorClasses } from '../../util'
 	import { setScheduledPollSchedule, type TriggerContext } from '$lib/components/triggers'
 	import VirtualItemWrapper from '$lib/components/flows/map/VirtualItemWrapper.svelte'
-	import { type Trigger, type TriggerType } from '$lib/components/triggers/utils'
-	import { tick } from 'svelte'
+	import { describeTriggerSchedule, type Trigger } from '$lib/components/triggers/utils'
+	import { Button } from '$lib/components/common'
 	import type { GraphEventHandlers, SimplifiableFlow } from '../../graphBuilder.svelte'
 	import { getGraphContext } from '../../graphContext'
 
@@ -32,7 +32,7 @@
 
 	const { selectionManager } = getGraphContext()
 
-	const { triggersCount, triggersState } = $state(getContext<TriggerContext>('TriggerContext'))
+	const { triggersCount, triggersState } = getContext<TriggerContext>('TriggerContext')
 
 	function getScheduleCfg(primary: Trigger | undefined, triggersCount: TriggersCount | undefined) {
 		return primary?.draftConfig
@@ -56,50 +56,15 @@
 <NodeWrapper>
 	{#snippet children({ darkMode })}
 		{#if data.simplifiableFlow?.simplifiedFlow != true}
-			<TriggersWrapper
+			<FlowStartNode
+				eventHandlers={data.eventHandlers}
+				editMode={data.isEditor}
+				newFlow={data.newFlow}
 				disableAi={data.disableAi}
-				isEditor={data.isEditor}
-				path={data.path}
-				showDraft={data.isEditor ?? false}
-				{colorClasses}
-				on:new={(e) => {
-					data?.eventHandlers.insert({
-						index: 0,
-						kind: 'trigger',
-						inlineScript: e.detail.inlineScript
-					})
-					data?.eventHandlers?.simplifyFlow(true)
-				}}
-				on:pickScript={(e) => {
-					data?.eventHandlers.insert({
-						index: 0,
-						kind: 'trigger',
-						script: e.detail
-					})
-					data?.eventHandlers?.simplifyFlow(true)
-				}}
-				on:openScheduledPoll={(e) => {
-					const primarySchedule = triggersState.triggers.findIndex((t) => t.isPrimary && !t.isDraft)
-					triggersState.selectedTriggerIndex = primarySchedule
-				}}
-				on:select={() => data?.eventHandlers?.select('Trigger')}
-				onSelect={async (triggerIndex: number) => {
-					data?.eventHandlers?.select('Trigger', { openPanel: true })
-					await tick()
-					triggersState.selectedTriggerIndex = triggerIndex
-				}}
-				onAddDraftTrigger={async (type: TriggerType) => {
-					const newTrigger = triggersState.addDraftTrigger(triggersCount, type)
-					// A scheduled poll continues in the trigger-script picker that opens
-					// alongside this, so revealing the panel would cover it.
-					data?.eventHandlers?.select('Trigger', { openPanel: type !== 'poll' })
-					await tick()
-					triggersState.selectedTriggerIndex = newTrigger
-				}}
-				selected={selectionManager?.getSelectedId() === 'Trigger'}
-				newItem={data.newFlow}
+				showTriggers
 			/>
 		{:else}
+			{@const primary = triggersState.triggers.find((t) => t.isPrimary)}
 			<VirtualItemWrapper
 				label="Check for new events"
 				selectable={true}
@@ -109,27 +74,26 @@
 				}}
 				{colorClasses}
 			>
-				{#if triggersState.triggers.some((t) => t.isPrimary) || $triggersCount?.primary_schedule}
-					{@const { enabled, schedule } = getScheduleCfg(
-						triggersState.triggers.find((t) => t.isPrimary),
-						$triggersCount
-					)}
-					<div class="text-2xs text-primary p-2 flex gap-2 items-center">
-						<Calendar size={12} />
-						<div>
-							Schedule every {schedule}
-							{enabled ? '' : ' (disabled)'}
-						</div>
+				{#if primary || $triggersCount?.primary_schedule}
+					{@const { enabled, schedule } = getScheduleCfg(primary, $triggersCount)}
+					{@const cadence = (primary && describeTriggerSchedule(primary)) || schedule}
+					<div class="flex min-w-0 items-center gap-2 px-3 py-2 text-xs text-primary">
+						<Calendar size={14} class="shrink-0 text-secondary" />
+						<span class="truncate">
+							{cadence || 'No schedule yet'}{enabled ? '' : ' (disabled)'}
+						</span>
 					</div>
 				{:else}
-					<button
-						class="px-2 py-1 hover:bg-surface-inverse w-full hover:text-primary-inverse"
-						onclick={() => {
-							setScheduledPollSchedule(triggersState, triggersCount)
-						}}
+					<Button
+						variant="subtle"
+						unifiedSize="sm"
+						startIcon={{ icon: Calendar }}
+						wrapperClasses="w-full"
+						btnClasses="w-full justify-start font-normal"
+						onClick={() => setScheduledPollSchedule(triggersState, triggersCount)}
 					>
-						Set primary schedule
-					</button>
+						Set a schedule
+					</Button>
 				{/if}
 			</VirtualItemWrapper>
 		{/if}

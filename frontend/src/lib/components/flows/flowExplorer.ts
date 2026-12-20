@@ -65,7 +65,7 @@ function filterDependentComponents(modules: FlowModule[], id: string): Record<st
 			)
 }
 
-function getModuleExprs(x: FlowModule): string[] {
+export function getModuleExprs(x: FlowModule): string[] {
 	let exprs: string[] = []
 	if (x.value.type === 'forloopflow') {
 		exprs.push(...getExpr(x.value.iterator))
@@ -79,7 +79,7 @@ function getModuleExprs(x: FlowModule): string[] {
 		x.value.type == 'rawscript' ||
 		x.value.type == 'aidecision'
 	) {
-		exprs.push(...exprsOfInputTransforms(x.value.input_transforms))
+		exprs.push(...exprsOfInputTransforms(x.value.input_transforms ?? {}))
 		exprs.push(...getExpr(x.sleep))
 		if (x.stop_after_if?.expr) {
 			exprs.push(x.stop_after_if.expr)

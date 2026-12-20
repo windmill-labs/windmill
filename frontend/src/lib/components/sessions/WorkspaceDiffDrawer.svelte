@@ -36,9 +36,19 @@
 	import type { Snippet } from 'svelte'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
 	import { createAsyncConfirmationModal } from '$lib/components/common/confirmationModal/asyncConfirmationModal.svelte'
+	import Modal from '$lib/components/common/modal/Modal.svelte'
+	import Label from '$lib/components/Label.svelte'
+	import Path from '$lib/components/Path.svelte'
 	import ExternalEditLink from '../ExternalEditLink.svelte'
 	import Popover from '$lib/components/meltComponents/Popover.svelte'
-	import { actionFor, badgeOf, type DeployItem } from './sessionDeployModel'
+	import {
+		actionFor,
+		badgeOf,
+		deployItemLabel,
+		deployPlanFor,
+		suggestedFlowPath,
+		type DeployItem
+	} from './sessionDeployModel'
 	import { maskKey } from './modifiedItemsMask'
 	import type { SessionDeployModel, DiffValues } from './sessionDeployModel.svelte'
 	import { SIDE_BY_SIDE_MIN_WIDTH } from '$lib/components/diffEditorTypes'
@@ -101,9 +111,13 @@
 
 	let drawer: Drawer | undefined = $state(undefined)
 	let searchQuery = $state('')
+	const searchActive = $derived(searchQuery.trim().length > 0)
+	const singleFlow = $derived(
+		!searchActive && model.items.length === 1 && model.items[0].deployKind === 'flow'
+	)
 	// The user's explicit view choice. The *effective* view can still be inline
 	// when the column is too narrow — see `narrow`/`inlineDiff` below.
-	let diffStyle = $state<'sbs' | 'inline'>('sbs')
+	let diffStyle = $state<'sbs' | 'inline'>()
 
 	// Width of the diff column (the scrolling <main>). The editor sits inside it
 	// behind ~18px of chrome (main padding + card border), so subtract that to
@@ -113,7 +127,9 @@
 	const DIFF_COLUMN_CHROME = 18
 	let mainWidth = $state(0)
 	const narrow = $derived(mainWidth > 0 && mainWidth - DIFF_COLUMN_CHROME < SIDE_BY_SIDE_MIN_WIDTH)
-	const inlineDiff = $derived(diffStyle === 'inline' || narrow)
+	const inlineDiff = $derived(
+		narrow || (diffStyle ? diffStyle === 'inline' : singleFlow && model.items[0].draftOnly)
+	)
 	const effectiveStyle = $derived<'sbs' | 'inline'>(inlineDiff ? 'inline' : 'sbs')
 
 	// The sidebar's inner right padding must ADAPT to the reserved scrollbar
@@ -138,7 +154,7 @@
 			title: 'Discard draft?',
 			confirmationText: 'Discard draft',
 			children: item.draftOnly
-				? `${item.displayPath} was never deployed — discarding its draft deletes it entirely.`
+				? `“${deployItemLabel(item)}” has never been deployed. Discarding the draft deletes it permanently.`
 				: `The draft changes on ${item.displayPath} will be permanently discarded; the deployed version is kept.`
 		})
 		if (confirmed) void model.discardRow(item)
@@ -153,13 +169,27 @@
 	$effect(() => {
 		return () => stagedTimers.forEach(clearTimeout)
 	})
-	async function deployStaged(item: DeployItem) {
-		if (!(await model.deployRow(item))) return
+	let naming = $state<{ item: DeployItem; workspace: string; path?: string; error?: string }>()
+	async function deployStaged(item: DeployItem, deployPath?: string) {
+		if (!deployPath) {
+			const path = suggestedFlowPath(item)
+			if (path !== undefined) {
+				const previous = model.statusOf(item.key)
+				if (reviewWorkspaceId)
+					naming = {
+						item,
+						workspace: reviewWorkspaceId,
+						path: previous?.status === 'failed' ? (previous.deployPath ?? path) : path
+					}
+				return
+			}
+		}
+		if (!(await model.deployRow(item, deployPath))) return
 		// The deploy can re-key the row before this renders: a draft-only (or
 		// renamed) item deploys to its displayPath and the mask entry moves with
 		// it. Stage the snapshot under both keys so the re-keyed card still
 		// renders the held check beat instead of skipping straight to done.
-		const keys = [item.key, maskKey(item.draftKind, item.displayPath)]
+		const keys = [item.key, maskKey(item.draftKind, deployPath ?? item.displayPath)]
 		const next = { ...staged }
 		for (const k of keys) next[k] = item
 		staged = next
@@ -173,6 +203,8 @@
 	}
 
 	export function open(focusKey?: string) {
+		if (focusKey) searchQuery = ''
+		naming = undefined
 		loadedDiffs = {}
 		mountedRows = {}
 		folderOpen = {}
@@ -273,7 +305,6 @@
 		return [e.displayPath, e.deployKind, e.summary ?? ''].join(' ')
 	}
 	let searchedEntries: (DisplayEntry & { marked?: string })[] | undefined = $state(undefined)
-	const searchActive = $derived(searchQuery.trim().length > 0)
 	const filteredEntries = $derived.by(() => {
 		if (!searchActive) return displayEntries
 		return (searchedEntries ?? []) as DisplayEntry[]
@@ -673,25 +704,6 @@
 	{/if}
 {/snippet}
 
-<!-- Failure only — while deploying the button itself carries a spinner, and a
-     success flies the green check over the button (see deployStaged). -->
-{#snippet deployFailed(item: DeployItem)}
-	{@const s = model.statusOf(item.key)}
-	{#if s?.status === 'failed'}
-		<span class="inline-flex items-center gap-1" title={s.error}>
-			<Badge color="red" small>Failed</Badge>
-			<Button
-				variant="subtle"
-				unifiedSize="xs"
-				disabled={model.deploying}
-				onclick={() => deployStaged(item)}
-			>
-				Retry
-			</Button>
-		</span>
-	{/if}
-{/snippet}
-
 {#snippet renderTreeNode(node: TreeNode<DisplayEntry>, depth: number)}
 	{#if node.type === 'folder'}
 		{@const isUserScope = node.isScope && node.name.startsWith('u/')}
@@ -878,7 +890,8 @@
 <!-- Live (non-done) diff content only — the done state renders at the card
      level so the two can cross-animate on deploy. -->
 {#snippet diffBlock(item: DeployItem)}
-	{@const loaded = loadedDiffs[item.key]}
+	<!-- A new flow changes keys while its draft diff is still sliding out. -->
+	{@const loaded = loadedDiffs[item.key] ?? { state: 'loading' }}
 	{#if !mountedRows[item.key]}
 		<div
 			use:lazyMount={item}
@@ -887,7 +900,7 @@
 			<Loader2 class="w-3.5 h-3.5 animate-spin" />
 			Diff loads on scroll…
 		</div>
-	{:else if !loaded || loaded.state === 'loading'}
+	{:else if loaded.state === 'loading'}
 		<div class="flex items-center gap-2 text-xs text-secondary p-3">
 			<Loader2 class="w-3.5 h-3.5 animate-spin" />
 			Loading diff…
@@ -954,6 +967,7 @@
 			     view, which is forced to unified when the column is too narrow.
 			     Clicks still record the user's preference in `diffStyle`. -->
 			<ToggleButtonGroup
+				class="max-md:hidden"
 				selected={effectiveStyle}
 				onSelected={(v) => {
 					// Ignore the programmatic flip to 'inline' when `narrow` forces it —
@@ -985,12 +999,12 @@
 			</ToggleButtonGroup>
 		{/snippet}
 		<div class="flex flex-col h-full min-h-0">
-			<div class="flex flex-row flex-1 min-h-0">
-				{#if model.items.length > 0}
+			<div class="flex flex-col md:flex-row flex-1 min-h-0">
+				{#if model.items.length > 0 && !singleFlow}
 					<aside
 						bind:this={sidebarRoot}
 						onmousemove={() => (mouseActive = true)}
-						class="flex-none w-96 flex flex-col min-h-0 pt-3 px-1"
+						class="flex-none max-h-[28%] md:max-h-none md:w-72 lg:w-80 xl:w-96 flex flex-col min-h-0 pt-3 px-1"
 					>
 						<!-- Both containers reserve the same stable scrollbar gutter (the input
 						     wrapper never actually scrolls), so input and tree rows share one
@@ -1036,9 +1050,9 @@
 					bind:this={mainScrollEl}
 					bind:clientHeight={mainHeight}
 					bind:clientWidth={mainWidth}
-					class="flex-1 min-w-0 overflow-y-auto bg-surface"
+					class="flex-1 min-h-0 min-w-0 overflow-y-auto bg-surface"
 				>
-					<div class="pl-1 pr-3 pt-3 pb-4 flex flex-col gap-3">
+					<div class={['px-3 pt-3 pb-4 flex flex-col gap-3', !singleFlow && 'md:pl-1']}>
 						{#if model.loading && model.items.length === 0}
 							<div class="flex items-center gap-2 text-sm text-secondary py-8 self-center">
 								<Loader2 class="w-4 h-4 animate-spin" />
@@ -1057,6 +1071,10 @@
 									     pre-deploy snapshot so the state flip waits for the check-mark
 									     beat instead of racing it. -->
 									{@const view = staged[d.key] ?? d}
+									{@const label = deployItemLabel(d)}
+									{@const labelClass =
+										'min-w-0 text-xs text-primary truncate ' +
+										(label === d.displayPath ? 'font-mono' : 'font-medium')}
 									{@const action = actionFor(view)}
 									{@const editUrl = editUrlFor?.(d)}
 									{@const status = model.statusOf(d.key)}
@@ -1069,7 +1087,7 @@
 									>
 										<div
 											bind:clientHeight={cardHeaderH}
-											class="sticky top-0 z-30 bg-surface-tertiary rounded-t-md flex items-center gap-2 px-3 py-2 border-b border-transparent"
+											class="sticky top-0 z-30 bg-surface-tertiary rounded-t-md flex flex-wrap items-center gap-2 px-3 py-2 border-b border-transparent"
 										>
 											<ItemIcon
 												kind={(iconKindFor?.(d) ?? d.deployKind) as any}
@@ -1081,29 +1099,20 @@
 											<!-- flex+items-center so the path (a block div, or ExternalEditLink's
 											     inline-flex <a>) is centered by its box against the icon — an inline
 											     <a> would otherwise sit ~2px low on the line-box baseline. -->
-											<div class="min-w-0 flex-1 flex items-center">
+											<div class="min-w-32 flex-1 flex items-center">
 												{#if editUrl}
-													<ExternalEditLink
-														href={editUrl}
-														title={d.displayPath}
-														class="min-w-0 text-xs text-primary font-mono truncate"
-													>
-														<span class="truncate">{d.displayPath}</span>
+													<ExternalEditLink href={editUrl} title={d.displayPath} class={labelClass}>
+														<span class="truncate">{label}</span>
 													</ExternalEditLink>
 												{:else}
-													<div
-														class="min-w-0 text-xs text-primary font-mono truncate"
-														title={d.displayPath}
-													>
-														{d.displayPath}
+													<div class={labelClass} title={d.displayPath}>
+														{label}
 													</div>
 												{/if}
 											</div>
-											<div class="shrink-0 flex items-center gap-2">
+											<div class="flex flex-wrap items-center gap-2">
 												{@render rowBadge(view)}
-												{#if status?.status === 'failed'}
-													{@render deployFailed(d)}
-												{:else if action.op !== 'none'}
+												{#if action.op !== 'none'}
 													{#if action.secondary?.length}
 														<Button
 															variant="subtle"
@@ -1136,7 +1145,9 @@
 																	: model.deployPermissionForKind(d.deployKind).reason}
 															onclick={() => deployStaged(d)}
 														>
-															{action.label}
+															{status?.status === 'failed' && status.op !== 'discard'
+																? 'Retry deployment'
+																: action.label}
 														</Button>
 														{#if staged[d.key]}
 															<!-- Success beat: green check flies in over the button
@@ -1153,6 +1164,17 @@
 											</div>
 										</div>
 										<div class="bg-surface-tertiary rounded-b-md overflow-hidden">
+											{#if status?.status === 'failed' && !view.done}
+												<p
+													role="alert"
+													class="break-words px-3 pb-2 text-xs text-red-600 dark:text-red-400"
+												>
+													{status.op === 'discard'
+														? 'Could not discard draft.'
+														: 'Deployment failed.'}
+													{status.error ?? ''}
+												</p>
+											{/if}
 											<!-- Deploy collapses the (tall) diff into the one-line done note —
 											     slide both branches so the card height animates instead of
 											     snapping. Transitions are local: nothing plays on drawer open. -->
@@ -1213,6 +1235,50 @@
 			<!-- Inside the drawer subtree: the drawer is portaled/elevated, so a
 			     sibling modal would stack beneath it. -->
 			<ConfirmationModal {...discardConfirm.props} />
+			{#if naming && naming.workspace === reviewWorkspaceId}
+				{@const choice = naming}
+				<Modal
+					bind:open={
+						() => !!naming,
+						(open) => {
+							if (!open) naming = undefined
+						}
+					}
+					title="Deploy this flow"
+					description={deployItemLabel(choice.item)}
+					manageFocus
+					enterConfirms={false}
+					class="sm:max-w-lg"
+				>
+					<Label label="Path" for="path">
+						<Path
+							kind="flow"
+							workspaceOverride={choice.workspace}
+							initialPath=""
+							namePlaceholder="flow"
+							checkInitialPathExistence
+							bind:path={choice.path}
+							bind:error={choice.error}
+						/>
+					</Label>
+					{#snippet actions()}
+						<Button
+							variant="accent"
+							unifiedSize="md"
+							disabled={!!choice.error ||
+								!deployPlanFor(choice.item, choice.path) ||
+								model.deploying ||
+								!model.deployPermissionForKind('flow').ok}
+							onclick={() => {
+								void deployStaged(choice.item, choice.path)
+								naming = undefined
+							}}
+						>
+							Deploy
+						</Button>
+					{/snippet}
+				</Modal>
+			{/if}
 		</div>
 	</DrawerContent>
 </Drawer>

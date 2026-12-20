@@ -22,10 +22,7 @@
 	} from './agentAttachmentInput'
 	import { deepEqual } from 'fast-equals'
 	import FlowChatModelSettings from './FlowChatModelSettings.svelte'
-	import {
-		pendingAgentApproval,
-		type PendingAgentRequest
-	} from '$lib/components/agentRequest'
+	import { pendingAgentApproval, type PendingAgentRequest } from '$lib/components/agentRequest'
 	import {
 		agentModelGap,
 		chatLinkedAgentPaths,
@@ -139,6 +136,7 @@
 	const modelGap = $derived(agentModelGap(modelWiring, subject))
 	const showModelButton = $derived(showsModelButton(modelWiring))
 
+	const inFlowTest = $derived(conversationKind === 'test' && subject === 'flow')
 	let showInputsModal = $state(false)
 	let modalDraft = $state<Record<string, any>>({})
 
@@ -203,7 +201,7 @@
 				? undefined
 				: 'This workspace has no object storage, so files cannot be attached.',
 		workspace: () => workspace,
-		sendDisabled: () => deploymentInProgress || !!modelGap || !!wrongKindReason,
+		sendDisabled: () => !!disabledMessage,
 		// The model controls only: a retry changes model when the reader did, but replays
 		// the run's own attachments rather than whatever the composer holds now.
 		inputsShownInComposer: () => composerOwnedInputs(modelWiring, undefined),
@@ -225,6 +223,16 @@
 			? 'This chat was run from the flow editor. Start a new chat to continue here.'
 			: 'This chat belongs to the deployed flow. Start a new chat to test.'
 	})
+	const disabledMessage = $derived.by(() => {
+		if (!$roleCaps.run) return `Your role cannot run ${subject}s in this workspace.`
+		if (deploymentInProgress) return 'Deployment in progress'
+		return modelGap ?? wrongKindReason ?? ''
+	})
+
+	let display: AIChatDisplay | undefined
+	export function focusInput() {
+		if (!disabledMessage && !showInputsModal) display?.focusInput()
+	}
 
 	// What the Configure-inputs modal asks for: every flow input the composer does not
 	// edit itself.
@@ -316,7 +324,15 @@
 </script>
 
 {#if modalSchema}
-	<Modal title="Configure inputs" bind:open={showInputsModal}>
+	<Modal
+		title={inFlowTest ? 'Chat input values' : 'Configure inputs'}
+		description={inFlowTest
+			? 'These values are saved in this browser and sent with each message.'
+			: undefined}
+		manageFocus={inFlowTest}
+		enterConfirms={!inFlowTest}
+		bind:open={showInputsModal}
+	>
 		<SchemaForm
 			schema={modalSchema}
 			bind:args={modalDraft}
@@ -335,8 +351,12 @@
 			<Loader2 size={32} class="animate-spin" />
 		{:else}
 			<MessageCircle size={48} class="mx-auto mb-4 opacity-50" />
-			<p class="text-lg font-medium">Start a conversation</p>
-			<p class="text-sm">Send a message to run the {subject} and see the results</p>
+			<p class="text-lg font-medium">
+				{$roleCaps.run ? 'Start a conversation' : 'No messages yet'}
+			</p>
+			{#if $roleCaps.run}
+				<p class="text-sm">Send a message to run the {subject} and see the results</p>
+			{/if}
 			{#if !emptyString(description)}
 				<div class="mt-6 pt-4 border-t max-w-md text-left text-xs text-tertiary">
 					<GfmMarkdown md={description ?? ''} noPadding prose="sm" />
@@ -357,7 +377,7 @@
 				title="Configure the flow inputs sent with each message"
 				onClick={openInputsModal}
 			>
-				Inputs
+				{inFlowTest ? 'Input values' : 'Inputs'}
 			</Button>
 			{#if modalMissingRequired}
 				<span class="absolute -top-0.5 -right-0.5 w-2 h-2 bg-yellow-500 rounded-full"></span>
@@ -388,6 +408,7 @@
 	class:min-h-64={chatHost.displayMessages.length === 0}
 >
 	<AIChatDisplay
+		bind:this={display}
 		messages={chatHost.displayMessages}
 		bind:scrollElement
 		onTranscriptScroll={handleTranscriptScroll}
@@ -400,11 +421,9 @@
 		{wideLayout}
 		{emptyHint}
 		footerSettings={modalSchema || showModelButton || extraSettings ? footerSettings : undefined}
-		placeholder="Send a message to run the {subject}"
-		disabled={deploymentInProgress || !!modelGap || !!wrongKindReason}
-		disabledMessage={deploymentInProgress
-			? 'Deployment in progress'
-			: (modelGap ?? wrongKindReason ?? '')}
+		placeholder={$roleCaps.run ? `Send a message to run the ${subject}` : 'Read-only conversation'}
+		disabled={!!disabledMessage}
+		{disabledMessage}
 		loadPastChat={() => {}}
 		deletePastChat={() => {}}
 		saveAndClear={() => {}}

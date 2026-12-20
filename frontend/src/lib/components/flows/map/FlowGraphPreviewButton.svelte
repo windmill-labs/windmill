@@ -92,30 +92,23 @@
 						>
 						</div>
 					{/if}
-					<span class={twMerge('text-xs truncate', flowHasChanged && 'text-orange-600')}>
-						{#if individualStepTests}
-							~
-						{:else if flowHasChanged}
-							Outdated run
-						{:else}
-							Last run
-						{/if}
+					<span class={twMerge('text-xs truncate', flowHasChanged && 'text-orange-600')} dir="rtl">
+						{!individualStepTests && !flowHasChanged && flowPreviewJob
+							? flowPreviewJob.id.slice(-5)
+							: '~'}
 					</span>
 				</button>
 				{#snippet text()}
-					{#if individualStepTests}
-						Open preview
-					{:else if flowHasChanged}
-						The flow changed since its last test run, whose statuses the graph still shows. Click to
-						see that run.
+					{#if !individualStepTests && !flowHasChanged}
+						See run details
 					{:else}
-						The graph shows the statuses of the last test run. Click to see that run.
+						Open preview
 					{/if}
 				{/snippet}
 			</Popover>
 			<button
 				class="h-[24px] px-1.5 bg-surface rounded-md rounded-l-none text-gray-400 hover:bg-red-500 hover:text-white"
-				title="Clear the run's statuses from the graph"
+				title="Hide jobs status"
 				onclick={(e) => {
 					e.stopPropagation()
 					onHideJobStatus?.()

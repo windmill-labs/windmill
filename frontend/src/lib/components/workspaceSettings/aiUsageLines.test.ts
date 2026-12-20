@@ -30,7 +30,7 @@ describe('describeStep', () => {
 		expect(describeStep('tmp/main/solo')).toEqual({
 			kind: 'flow',
 			title: 'solo',
-			subtitle: 'Preview without path'
+			subtitle: 'Test without path'
 		})
 	})
 })

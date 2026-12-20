@@ -1,4 +1,5 @@
 <script lang="ts">
+	import BranchRemoval from '../BranchRemoval.svelte'
 	import { Alert, Badge, Tab, Tabs } from '$lib/components/common'
 	import { refreshStateStore } from '$lib/svelte5Utils.svelte'
 	import { GripVertical, Plus, Trash2 } from 'lucide-svelte'
@@ -6,7 +7,6 @@
 	import type { FlowEditorContext } from '../types'
 	import {
 		addBranch as addBranchOp,
-		removeBranch as removeBranchOp,
 		reorderBranches as reorderBranchesOp,
 		graphBranchIndex
 	} from '../branchOps'
@@ -30,6 +30,8 @@
 		type RoutingCheck
 	} from '../aiDecisionBranching'
 	import StepIdBadge from './StepIdBadge.svelte'
+	import StepTestButton from '../testing/StepTestButton.svelte'
+	import { getFlowTestSession } from '../testing/flowTestSession.svelte'
 
 	interface Props {
 		flowModule: FlowModule
@@ -47,10 +49,7 @@
 		enableAi = false
 	}: Props = $props()
 
-	let value = $state(flowModule.value as BranchOne)
-	$effect(() => {
-		value = flowModule.value as BranchOne
-	})
+	const value = $derived(flowModule.value as BranchOne)
 
 	// dnd needs a stable id per item; branches have none and must not gain one (it would
 	// land in the saved flow), so ids are held beside them, keyed by object identity.
@@ -64,7 +63,7 @@
 		return id
 	}
 
-	let items = $state(value.branches.map((b) => ({ id: idFor(b), branch: b })))
+	let items = $state(untrack(() => value.branches.map((b) => ({ id: idFor(b), branch: b }))))
 	// dnd owns `items` for the length of a gesture: mid-drag it holds a shadow placeholder
 	// alongside the real entries, so rebuilding from `value.branches` there would splice a
 	// second copy of the dragged branch into the list (duplicate keys).
@@ -94,20 +93,15 @@
 		dragging = false
 	}
 
-	const { flowStore, flowStateStore, history } = getContext<FlowEditorContext>('FlowEditorContext')
+	const { flowStore, history } = getContext<FlowEditorContext>('FlowEditorContext')
 
 	function addBranch() {
 		addBranchOp(flowModule.id, { flowStore, history })
 		refreshStateStore(flowStore)
 	}
+	let branchRemoval: BranchRemoval
 	function removeBranch(arrayIndex: number) {
-		// The shared op counts branches the way the graph does; see graphBranchIndex.
-		removeBranchOp(flowModule.id, graphBranchIndex(value.type, arrayIndex), {
-			flowStore,
-			flowStateStore,
-			history
-		})
-		refreshStateStore(flowStore)
+		branchRemoval.request(flowModule.id, graphBranchIndex(value.type, arrayIndex))
 	}
 
 	// Kept in step with the AI decision questions its branches were generated from.
@@ -120,28 +114,54 @@
 	}
 
 	let runSettings: FlowRunSettings | undefined = $state(undefined)
-	let selectedTab = $state('branches')
+	const session = getFlowTestSession()
+	let localTab = $state('branches')
+	// The tab is the one every step panel shares in the flow editor. A branch step has no tab
+	// for a step's inputs or result, which both show its first one, and "settings" counts only
+	// when it was opened on this step.
+	const selectedTab = $derived(
+		!session
+			? localTab
+			: session.tab === 'settings' && session.settingsFor === flowModule.id
+				? 'settings'
+				: 'branches'
+	)
+	function selectTab(tab: string) {
+		// A click on the tab already shown must not turn a shared "result" into "inputs".
+		if (tab === selectedTab) return
+		localTab = tab
+		if (!session) return
+		session.tab = tab === 'settings' ? 'settings' : 'inputs'
+		if (tab === 'settings') session.settingsFor = flowModule.id
+	}
 
 	useUiIntent(`branchone-${flowModule.id}`, {
 		openTab: async (tab) => {
 			// Every setting the intent can name lives in the other tab, which only mounts
 			// `runSettings` once selected.
-			selectedTab = 'settings'
+			selectTab('settings')
 			await tick()
 			runSettings?.openSetting(tab)
 		}
 	})
 </script>
 
+<BranchRemoval bind:this={branchRemoval} />
+
 <div class="h-full" id="flow-editor-branch-one-wrapper">
 	<FlowCard
 		{noEditor}
-		title="Run one branch"
-		subtitle="The first branch whose predicate is true runs. The result of this step is that branch's result."
+		title="Choose a path"
+		flowModuleValue={flowModule.value}
+		bind:summary={flowModule.summary}
+		subtitle="Only the first matching branch runs."
 		subtitleDocLink="https://www.windmill.dev/docs/flows/flow_branches#branch-one"
 	>
+		{#snippet header()}
+			<StepTestButton mod={flowModule} kind="branch" />
+		{/snippet}
 		<div class="flex h-full min-h-0 flex-col">
-			<Tabs bind:selected={selectedTab} wrapperClass="shrink-0">
+			<Tabs bind:selected={() => selectedTab, selectTab} wrapperClass="shrink-0">
 				<Tab value="branches" label="Branches" />
 				<Tab value="settings" label="Run settings">
 					{#snippet extra()}
@@ -189,9 +209,18 @@
 									</Alert>
 								{/each}
 							{/each}
+							<!-- The drag handle disables dragging between gestures. The form controls inside
+							     the list must remain enabled for keyboard and assistive technology users. -->
 							<section
+								role="list"
+								aria-label="Branch order"
 								class="flex flex-col gap-3"
-								use:dragHandleZone={{ items, flipDurationMs: 150, dropTargetStyle: {} }}
+								use:dragHandleZone={{
+									items,
+									flipDurationMs: 150,
+									dropTargetStyle: {},
+									autoAriaDisabled: true
+								}}
 								onconsider={handleConsider}
 								onfinalize={handleFinalize}
 							>
@@ -199,13 +228,15 @@
 									<!-- The handle and the delete button each own a column, so the predicate
 									     below lines up with the summary instead of running under them. -->
 									<div
+										role="listitem"
 										class="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0 rounded-md bg-surface-tertiary p-3 shadow-sm"
 									>
 										<!-- svelte-ignore a11y_no_static_element_interactions -->
 										<div
-											class="cursor-move text-tertiary hover:text-primary"
+											class="-m-1 cursor-move p-1 text-tertiary hover:text-primary focus-visible:text-primary"
 											use:dragHandle
-											aria-label="Reorder branch"
+											aria-label="Reorder branch {i + 1}"
+											title="Drag to reorder, or press Space and use the arrow keys"
 										>
 											<GripVertical size={16} />
 										</div>
@@ -217,7 +248,10 @@
 												bind:value={
 													() => item.branch.summary ?? '', (v) => (item.branch.summary = String(v))
 												}
-												inputProps={{ placeholder: 'Summary' }}
+												inputProps={{
+													placeholder: 'Branch name',
+													'aria-label': `Branch ${i + 1} name`
+												}}
 											/>
 										</div>
 										<Button
@@ -226,10 +260,10 @@
 											destructive
 											iconOnly
 											startIcon={{ icon: Trash2 }}
-											title="Delete branch"
+											title="Delete branch {i + 1}"
 											on:click={() => removeBranch(i)}
 										/>
-										<div class="col-start-2 py-2">
+										<div class="col-start-2 pt-2">
 											<BranchPredicateEditor
 												branch={item.branch}
 												parentModule={flowModule}
@@ -240,20 +274,20 @@
 									</div>
 								{/each}
 							</section>
+							<Button
+								data-add-branch-for={flowModule.id}
+								unifiedSize="sm"
+								variant="default"
+								startIcon={{ icon: Plus }}
+								onClick={addBranch}
+							>
+								Add branch
+							</Button>
 							<div class="flex items-center gap-2 rounded-md bg-surface-tertiary p-3 shadow-sm">
-								<Badge color="blue" class="text-xs">Default</Badge>
-								<p class="text-xs italic text-tertiary">Runs if none of the above match</p>
+								<Badge color="blue" class="text-xs">Otherwise</Badge>
+								<p class="text-xs text-secondary">Runs if no condition matches</p>
 							</div>
 						</div>
-						<Button
-							unifiedSize="sm"
-							variant="default"
-							startIcon={{ icon: Plus }}
-							wrapperClasses="mt-4 self-start"
-							on:click={addBranch}
-						>
-							Add branch
-						</Button>
 					</section>
 				{:else}
 					<FlowRunSettings
