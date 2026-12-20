@@ -885,11 +885,10 @@ class Windmill:
             Job result
         """
         result = self.get(f"/w/{self.workspace}/jobs_u/completed/get_result/{job_id}")
-        result_text = result.text
         try:
             parsed = result.json()
         except JSONDecodeError:
-            parsed = result_text
+            parsed = result.text
         if assert_result_is_not_none and parsed is None:
             raise Exception(f"result is None for {job_id = }")
         return parsed
