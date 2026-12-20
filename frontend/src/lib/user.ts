@@ -14,6 +14,31 @@ export async function getUserExt(workspace: string): Promise<UserExt | undefined
 	}
 }
 
+// What a background re-check of the session's user found. Only `signed_out` and `no_access`
+// say something about the user: any other failure (network, 5xx, a proxy) is no evidence, and
+// clearing the user on it blanks the whole UI behind "Loading user..." until a retry lands.
+export type UserRecheck =
+	| { kind: 'user'; user: UserExt }
+	| { kind: 'signed_out' }
+	| { kind: 'no_access' }
+	| { kind: 'failed' }
+
+export async function recheckUserExt(workspace: string): Promise<UserRecheck> {
+	try {
+		return { kind: 'user', user: await fetchUserExt(workspace) }
+	} catch (e) {
+		if ((e as { status?: number })?.status !== 401) return { kind: 'failed' }
+	}
+	// The workspace whoami answers 401 both for a dead session and for a session the
+	// workspace refuses; the global one tells them apart.
+	try {
+		await UserService.globalWhoami()
+		return { kind: 'no_access' }
+	} catch (e) {
+		return (e as { status?: number })?.status === 401 ? { kind: 'signed_out' } : { kind: 'failed' }
+	}
+}
+
 // A role gate must be able to tell "not this role" from "we don't know": a lookup that
 // failed is no evidence about the user, so callers need to fall back rather than infer.
 export type RoleLookup = { kind: 'resolved'; user: UserExt } | { kind: 'lookup_failed' }
