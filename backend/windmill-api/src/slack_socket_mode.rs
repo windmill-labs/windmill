@@ -133,13 +133,12 @@ async fn configured_apps(db: &DB, warned: &mut HashSet<String>) -> anyhow::Resul
     .fetch_all(db)
     .await?;
     for w in workspace_apps {
-        // The secret `verify_slack_request` checks a workspace's own app against.
-        let secret = w
-            .slack_signing_secret
-            .or_else(crate::slack_agents::env_signing_secret);
+        // Only the workspace's own secret, never the `SLACK_SIGNING_SECRET` fallback the HTTP path
+        // accepts: that one is the instance app's, so signing with it would pass any app a
+        // workspace admin connects off as the instance app.
         add(
             w.slack_app_token,
-            secret,
+            w.slack_signing_secret.filter(|s| !s.is_empty()),
             "workspace",
             &format!("the Slack app of workspace {}", w.workspace_id),
         );
