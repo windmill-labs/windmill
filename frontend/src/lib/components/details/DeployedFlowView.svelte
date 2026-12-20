@@ -57,6 +57,7 @@ come from the caller, which also owns the run they start.
 		storeLocalSetting(HISTORY_SETTING, historyChoice ? 'open' : 'closed')
 	}
 	let historyPane = $state<HTMLDivElement>()
+	let historyOverlay = $state<HTMLDivElement>()
 	let historyHost = $state<HTMLDivElement>()
 	let fallbackHistory = $state<HTMLDivElement>()
 	setContext<FlowPanelDetachContext>('flowPanelDetach', {
@@ -117,7 +118,7 @@ come from the caller, which also owns the run they start.
 
 <FlowTestSessionHost {session} />
 
-<div class="h-full min-h-0 w-full border-t" bind:clientWidth={width}>
+<div class="relative h-full min-h-0 w-full border-t" bind:clientWidth={width}>
 	<Splitpanes class="session-splitter">
 		<Pane size={sizes.graph} minSize={20} class="relative h-full">
 			<div class="h-full bg-surface-secondary" bind:clientHeight={graphHeight}>
@@ -171,6 +172,7 @@ come from the caller, which also owns the run they start.
 				</div>
 				<FlowRunHistory
 					historyPane={historyOpen ? historyPane : undefined}
+					overlayHost={historyOverlay}
 					triggerHost={historyHost ?? fallbackHistory}
 					onTogglePanel={toggleHistory}
 					onLoaded={(count) => (hasRuns = count > 0)}
@@ -212,4 +214,7 @@ come from the caller, which also owns the run they start.
 			</Pane>
 		{/if}
 	</Splitpanes>
+	<!-- As in the editor: clipped, not a scroll container, for the closed list past the edge. -->
+	<div class="pointer-events-none absolute inset-0 z-40 overflow-clip" bind:this={historyOverlay}
+	></div>
 </div>

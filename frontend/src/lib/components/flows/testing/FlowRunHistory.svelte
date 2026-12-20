@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { getContext, onDestroy } from 'svelte'
+	import { getContext, onDestroy, tick } from 'svelte'
 	import { resource } from 'runed'
 	import {
 		ArrowUpRight,
@@ -15,8 +15,8 @@
 	import CollapseLink from '$lib/components/CollapseLink.svelte'
 	import { Badge, Button, ListRow, Skeleton } from '$lib/components/common'
 	import { FLOW_OVERVIEW_ID } from '$lib/components/graph/selectionUtils.svelte'
-	import Popover from '$lib/components/meltComponents/Popover.svelte'
 	import Portal from '$lib/components/Portal.svelte'
+	import { pointerDownOutside } from '$lib/utils'
 	import { isSuspended } from '$lib/components/agentRequest'
 	import JobStatusIcon from '$lib/components/runs/JobStatusIcon.svelte'
 	import type { Job } from '$lib/gen'
@@ -42,6 +42,7 @@
 	let {
 		historyPane,
 		triggerHost,
+		overlayHost,
 		compact = false,
 		onTogglePanel,
 		onPickInputs,
@@ -50,13 +51,32 @@
 		compact?: boolean
 		historyPane?: HTMLDivElement
 		triggerHost?: HTMLDivElement
+		/** Where the list slides in from the right edge while it is not kept open: a layer over the
+		 * part of the page it may cover, the full height of the docked pane. */
+		overlayHost?: HTMLElement
 		onTogglePanel?: () => void
 		onPickInputs?: (args: Record<string, any> | undefined) => void
 		/** Told how many runs each load of the list found. */
 		onLoaded?: (count: number) => void
 	} = $props()
-	let popover: Popover | undefined = $state()
 	let width = $state(0)
+
+	let overlayOpen = $state(false)
+	let historyTrigger = $state<HTMLButtonElement | HTMLAnchorElement>()
+	let overlayCard = $state<HTMLDivElement>()
+
+	async function openOverlay() {
+		search = ''
+		overlayOpen = true
+		await tick()
+		overlayCard?.focus({ preventScroll: true })
+	}
+
+	function closeOverlay({ refocus = false } = {}) {
+		if (!overlayOpen) return
+		overlayOpen = false
+		if (refocus) historyTrigger?.focus()
+	}
 
 	const session = getFlowTestSession()
 	const { selectionManager, flowStore, pathStore, overview, detailPage, opWorkspace } =
@@ -262,7 +282,7 @@
 			onPickInputs(picked ? args : undefined)
 			return
 		}
-		popover?.close()
+		closeOverlay()
 		if (step !== undefined) {
 			selectionManager.selectId(step, { openPanel: true })
 			// A step test leaves a viewed run itself, once loaded: leaving first would remount the
@@ -441,13 +461,7 @@
 
 {#snippet history()}
 	{#if session}
-		<div
-			bind:clientWidth={width}
-			class="flex flex-col {historyPane || onPickInputs
-				? 'h-full bg-surface'
-				: 'max-h-[min(32rem,70vh)]'}"
-			data-flow-runs-column
-		>
+		<div bind:clientWidth={width} class="flex h-full flex-col bg-surface" data-flow-runs-column>
 			{#if onTogglePanel}
 				<div class="flex h-8 shrink-0 items-center gap-1 border-b px-2">
 					<span class="mr-auto truncate text-xs font-semibold text-emphasis">Run history</span>
@@ -501,7 +515,7 @@
 						startIcon={{ icon: historyPane ? PanelRightClose : PanelRightOpen }}
 						title={historyPane ? 'Close history panel' : 'Keep run history open'}
 						onClick={() => {
-							popover?.close()
+							closeOverlay()
 							onTogglePanel?.()
 						}}
 					>
@@ -650,37 +664,67 @@
 	<Portal target={historyPane} class="contents">
 		{@render history()}
 	</Portal>
-{:else if triggerHost}
-	{#key triggerHost}
-		<Portal target={triggerHost} class="contents">{@render historyButton()}</Portal>
-	{/key}
 {:else}
-	{@render historyButton()}
+	{#if triggerHost}
+		{#key triggerHost}
+			<Portal target={triggerHost} class="contents">{@render historyButton()}</Portal>
+		{/key}
+	{:else}
+		{@render historyButton()}
+	{/if}
+	{#if overlayHost}
+		<Portal target={overlayHost} class="contents">{@render overlay()}</Portal>
+	{/if}
 {/if}
 
 {#snippet historyButton()}
-	<Popover
-		placement="bottom-end"
-		bind:this={popover}
-		usePointerDownOutside
-		excludeSelectors="[data-menu]"
-		on:openChange={({ detail }) => {
-			if (detail) search = ''
-		}}
-		triggerAttrs={{ 'aria-label': 'Run history', title: 'Run history' }}
-		class="flex h-7 shrink-0 items-center gap-1.5 rounded-md {compact
-			? 'px-1'
-			: 'px-2'} text-xs text-primary hover:bg-surface-hover data-[state=open]:bg-surface-secondary"
-		contentClasses="w-[min(23rem,90vw)] overflow-hidden border"
+	<Button
+		variant="subtle"
+		unifiedSize="sm"
+		iconOnly={compact}
+		startIcon={{ icon: History }}
+		selected={overlayOpen}
+		title="Run history"
+		aria-expanded={overlayOpen}
+		bind:element={historyTrigger}
+		onClick={() => (overlayOpen ? closeOverlay() : openOverlay())}
 	>
-		{#snippet trigger()}
-			<History size={16} />
-			{#if !compact}
-				Run history
-			{/if}
-		{/snippet}
-		{#snippet content()}
-			{@render history()}
-		{/snippet}
-	</Popover>
+		Run history
+	</Button>
+{/snippet}
+
+<!-- Slides in from the right edge as the hidden sidebar slides in from the left, at the height and
+     place the list takes when kept open. Mounted while closed so that it slides out too.
+     `data-popover` with its state keeps the graph's shortcuts away from keys pressed in it. -->
+{#snippet overlay()}
+	<div
+		bind:this={overlayCard}
+		role="dialog"
+		aria-label="Run history"
+		tabindex="-1"
+		inert={!overlayOpen}
+		data-popover
+		data-state={overlayOpen ? 'open' : 'closed'}
+		onkeydown={(e) => {
+			if (e.key !== 'Escape' || e.defaultPrevented) return
+			e.preventDefault()
+			closeOverlay({ refocus: true })
+		}}
+		use:pointerDownOutside={{
+			capture: true,
+			exclude: async () =>
+				overlayOpen
+					? [
+							...(historyTrigger ? [historyTrigger] : []),
+							...document.querySelectorAll<HTMLElement>('[data-menu]')
+						]
+					: [],
+			onClickOutside: () => closeOverlay()
+		}}
+		class="pointer-events-auto absolute bottom-2 right-1 top-1 w-[min(23rem,calc(100%-0.5rem))] overflow-hidden rounded-lg border bg-surface shadow-lg outline-none transition-transform duration-300 ease-in-out motion-reduce:transition-none {overlayOpen
+			? 'translate-x-0'
+			: 'translate-x-[calc(100%+0.5rem)]'}"
+	>
+		{@render history()}
+	</div>
 {/snippet}

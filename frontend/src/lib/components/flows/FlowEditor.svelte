@@ -143,6 +143,7 @@
 	})
 	let historyPinned = $state(false)
 	let historyPane = $state<HTMLDivElement>()
+	let historyOverlay = $state<HTMLDivElement>()
 	let historyHost = $state<HTMLDivElement>()
 	let fallbackHistory = $state<HTMLDivElement>()
 
@@ -435,7 +436,12 @@
 			</ToggleButtonGroup>
 			<ViewedRunBar />
 			<div class="ml-auto flex flex-wrap items-center justify-end gap-1">
-				<FlowRunHistory {historyPane} compact={editorWidth < 535} onTogglePanel={toggleHistory} />
+				<FlowRunHistory
+					{historyPane}
+					overlayHost={historyOverlay}
+					compact={editorWidth < 535}
+					onTogglePanel={toggleHistory}
+				/>
 				{@render graphOverlay?.()}
 			</div>
 		</div>
@@ -561,6 +567,7 @@
 											{#if !singlePane}
 												<FlowRunHistory
 													{historyPane}
+													overlayHost={historyOverlay}
 													triggerHost={historyHost ?? fallbackHistory}
 													compact={detailWidth < 480}
 													onTogglePanel={toggleHistory}
@@ -597,6 +604,14 @@
 				</Pane>
 			{/if}
 		</Splitpanes>
+		{#if testSession}
+			<!-- `overflow-clip` rather than hidden: the closed run history waits past the right edge,
+			     and a scroll container here would let scrollIntoView bring it in. -->
+			<div
+				class="pointer-events-none absolute inset-0 z-40 overflow-clip"
+				bind:this={historyOverlay}
+			></div>
+		{/if}
 	</div>
 </div>
 
