@@ -177,6 +177,8 @@ mod service_logs;
 #[cfg_attr(not(all(feature = "oauth2", feature = "private")), allow(dead_code))]
 mod slack_agents;
 mod slack_approvals;
+#[cfg(all(feature = "oauth2", feature = "websocket"))]
+mod slack_socket_mode;
 #[cfg(all(feature = "smtp", feature = "private"))]
 pub mod smtp_server_ee;
 #[cfg(feature = "smtp")]
@@ -631,6 +633,8 @@ pub async fn run_server(
 
     if !*CLOUD_HOSTED && server_mode && !mcp_mode {
         start_all_listeners(db.clone(), &killpill_rx);
+        #[cfg(all(feature = "oauth2", feature = "websocket"))]
+        slack_socket_mode::start(db.clone(), killpill_rx.resubscribe());
     }
 
     if server_mode {

@@ -16042,6 +16042,7 @@ dependencies = [
  "tokio-postgres",
  "tokio-rustls 0.26.6",
  "tokio-stream",
+ "tokio-tungstenite 0.24.0",
  "tokio-util",
  "tower 0.5.3",
  "tower-cookies",

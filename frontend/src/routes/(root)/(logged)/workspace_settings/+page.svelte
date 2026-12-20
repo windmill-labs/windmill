@@ -221,6 +221,8 @@
 	// app the workspace connects through.
 	let slackSigningSecret: string = $state('')
 	let slackSigningSecretSet: boolean = $state(false)
+	let slackAppToken: string = $state('')
+	let slackAppTokenSet: boolean = $state(false)
 	const slackAgentsStatus = resource(
 		() => (slackAgents ? $workspaceStore : undefined),
 		async (workspace) =>
@@ -1034,6 +1036,7 @@
 			slackOAuthClientSecret = config.slack_oauth_client_secret || ''
 			slackOAuthConfigLoaded = !!config.slack_oauth_client_id
 			slackSigningSecretSet = !!config.slack_signing_secret
+			slackAppTokenSet = !!config.slack_app_token
 		} catch (e) {
 			console.error('Failed to load Slack OAuth config:', e)
 		}
@@ -1114,6 +1117,23 @@
 		}
 	}
 
+	async function saveSlackAppToken(): Promise<void> {
+		if (!$workspaceStore) return
+		const token = slackAppToken.trim() || null
+		try {
+			await WorkspaceService.setWorkspaceSlackAppToken({
+				workspace: $workspaceStore,
+				requestBody: { slack_app_token: token }
+			})
+			slackAppToken = ''
+			slackAppTokenSet = !!token
+			sendUserToast(token ? 'App-level token saved' : 'App-level token removed')
+		} catch (e) {
+			sendUserToast(`Failed to save the app-level token: ${e.body ?? e}`, true)
+			console.error(e)
+		}
+	}
+
 	async function deleteSlackOAuthConfig(confirmed = false): Promise<void> {
 		if (!$workspaceStore) return
 		if (!confirmed) {
@@ -1137,6 +1157,7 @@
 			slackOAuthClientSecret = ''
 			slackOAuthConfigLoaded = false
 			slackSigningSecretSet = false
+			slackAppTokenSet = false
 			await loadSettings()
 			sendUserToast('Workspace Slack app deleted')
 		} catch (e) {
@@ -2110,6 +2131,35 @@
 													<div class="text-2xs text-hint"
 														>Lets Windmill check that requests come from Slack. Required for AI
 														agents; recommended for <code>/windmill</code> commands.</div
+													>
+												</div>
+												<div class="flex flex-col gap-1">
+													<div class="text-xs text-primary font-normal"
+														>App-level token (Socket Mode)</div
+													>
+													<div class="flex gap-2">
+														<TextInput
+															inputProps={{
+																type: 'password',
+																placeholder: slackAppTokenSet
+																	? '••••••••••••••••••••••••••••••••'
+																	: 'xapp-...'
+															}}
+															bind:value={slackAppToken}
+														/>
+														<Button
+															unifiedSize="md"
+															variant="default"
+															onclick={() => saveSlackAppToken()}
+															disabled={!slackAppToken.trim() && !slackAppTokenSet}
+														>
+															{slackAppToken.trim() || !slackAppTokenSet ? 'Save' : 'Remove'}
+														</Button>
+													</div>
+													<div class="text-2xs text-hint"
+														>Only when Slack cannot reach this instance. Windmill then connects to
+														Slack instead, and the app must have Socket Mode on. Needs the signing
+														secret.</div
 													>
 												</div>
 											{:else if slackAppType === 'workspace'}

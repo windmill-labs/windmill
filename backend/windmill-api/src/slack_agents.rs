@@ -86,13 +86,13 @@ pub struct SlackRequest {
     pub app_named: Vec<String>,
 }
 
-fn env_signing_secret() -> Option<String> {
+pub(crate) fn env_signing_secret() -> Option<String> {
     std::env::var("SLACK_SIGNING_SECRET")
         .ok()
         .filter(|s| !s.is_empty())
 }
 
-fn instance_signing_secrets() -> Vec<String> {
+pub(crate) fn instance_signing_secrets() -> Vec<String> {
     #[cfg(feature = "oauth2")]
     {
         env_signing_secret()

@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT value->'slack'->>'app_token' AS app_token,\n                COALESCE(value->'slack'->>'signing_secret', '') <> '' AS \"secret_saved!\"\n         FROM global_settings WHERE name = 'oauths'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "app_token",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "secret_saved!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "26178b458e36f37d6e1d760377660fc78763090ae0b959cf20ad3cc5a9baf2f5"
+}

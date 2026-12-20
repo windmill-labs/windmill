@@ -169,6 +169,18 @@
 						for <code>/windmill</code> commands.
 					</span>
 				</label>
+				<label for="slack_app_token" class="flex flex-col gap-1">
+					<span class="text-emphasis font-semibold text-xs">App-level token (Socket Mode)</span>
+					<Password
+						id="slack_app_token"
+						placeholder="xapp-..."
+						bind:password={value['app_token']}
+					/>
+					<span class="text-2xs text-hint">
+						Only when Slack cannot reach this instance. Windmill then connects to Slack instead, and
+						the app must have Socket Mode on. Needs the signing secret.
+					</span>
+				</label>
 			{/if}
 			{#if name == 'microsoft' || name == 'ms_teams'}
 				<label class="flex flex-col gap-1">
