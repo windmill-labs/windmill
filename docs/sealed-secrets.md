@@ -58,7 +58,9 @@ by design.
   not travel with it.
 - `wmill instance push` of users replaces every account; the keys, passkeys and shares of the
   accounts it reinstates are kept (`overwrite_global_users`).
-- Sealing a secret an external backend (Vault, AWS, Azure) held deletes its entry there.
+- Sealing a secret an external backend (Vault, AWS, Azure) held deletes its entry there, in the
+  sealing transaction under the row lock: if the delete fails, the seal does not happen. Such a
+  seal cannot rename the variable in the same update.
 - Deleting a sealed variable deletes its shares: restored from the trash, it opens for no one.
 - The UI has its own drawer (`variables/SealedSecretDrawer.svelte`) rather than the variable
   editor, whose drafts are saved to the server.
