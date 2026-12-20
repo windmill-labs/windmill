@@ -38,6 +38,7 @@
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { getEditorStoragePath } from '$lib/components/editorStoragePathContext'
 	import { getFlowTestSession } from '../testing/flowTestSession.svelte'
+	import LoadedInputsNotice from '../testing/LoadedInputsNotice.svelte'
 	import { FLOW_INPUT_PANEL_INTENT } from '../testing/TestFlowButton.svelte'
 	import { runLabel } from '../testing/runLabel'
 	import { savedInputItems } from '../testing/savedInputs.svelte'
@@ -594,6 +595,7 @@
 				{#if noEditor && !inline}
 					<div class="flex justify-end items-center gap-1 px-4">{@render fieldActions()}</div>
 				{/if}
+				<LoadedInputsNotice class={inline ? 'my-1' : 'mx-4 mt-2'} />
 				<div class={inline ? 'min-w-0' : 'py-2 px-4 flex-1 min-h-0'} bind:this={inputForm}>
 					<EditableSchemaForm
 						bind:schema={flowStore.val.schema}

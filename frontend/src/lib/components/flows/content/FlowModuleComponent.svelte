@@ -21,7 +21,7 @@
 	import FlowModuleWorkerTagSelect from './FlowModuleWorkerTagSelect.svelte'
 	import { getLatestHashForScript, scriptLangToEditorLang } from '$lib/scripts'
 	import PropPickerWrapper from '../propPicker/PropPickerWrapper.svelte'
-	import { getContext, tick, untrack } from 'svelte'
+	import { getContext, onDestroy, tick, untrack } from 'svelte'
 	import type { FlowEditorContext, FlowGraphAssetContext } from '../types'
 	import FlowModuleScript from './FlowModuleScript.svelte'
 	import { hubStepDescription } from '../hubStepDescription'
@@ -714,20 +714,28 @@
 		workspace: () => opWs,
 		stepName: (id) => stepName(flowStore.val.value, id)
 	})
-	// Said once above the inputs, with the run that gives those steps a result.
-	const waitingNote = $derived.by(() => {
-		const steps = inputValues.waitingFor
-		if (!steps.length || !session || stepKind !== 'step') return
+	// Offered once, under the first input that waits: the run gives every earlier step a result.
+	const testUpTo = $derived.by(() => {
+		const input = inputValues.firstWaitingInput
+		if (!input || !session || stepKind !== 'step') return
 		const through = throughStep(flowStore.val.value, flowModule.id)
 		if (!through) return
-		const names = new Intl.ListFormat('en', { type: 'conjunction' }).format(
-			steps.map((id) => stepName(flowStore.val.value, id))
-		)
+		const context = { session, flowStore, selectionManager }
+		const step = flowModule.id
 		return {
-			text: `${names.charAt(0).toUpperCase()}${names.slice(1)} ${steps.length > 1 ? 'need' : 'needs'} to run first.`,
-			title: `${through.description} Steps can change real data.`
+			input,
+			title: `${through.description} Steps can change real data.`,
+			onClick: () => testUpToStep(context, step)
 		}
 	})
+	let stepInputsPane = $state<HTMLDivElement>()
+	if (session) {
+		const registration = () => ({ step: flowModule.id, element: stepInputsPane })
+		session.stepInputs = registration
+		onDestroy(() => {
+			if (session.stepInputs === registration) session.stepInputs = undefined
+		})
+	}
 	const inputChange = $derived(
 		stepTest?.loading || preprocessorModule
 			? undefined
@@ -1147,7 +1155,11 @@
 </script>
 
 {#snippet valueLine(argName: string)}
-	<StepInputValueLine values={inputValues} {argName} />
+	<StepInputValueLine
+		values={inputValues}
+		{argName}
+		testUpTo={testUpTo?.input === argName ? testUpTo : undefined}
+	/>
 {/snippet}
 
 {#snippet resultDot()}
@@ -1683,7 +1695,11 @@
 										{/if}
 									</Tabs>
 									{#if visibleSelected === 'inputs' && (flowModule.value.type == 'rawscript' || flowModule.value.type == 'script' || flowModule.value.type == 'flow' || flowModule.value.type == 'aiagent' || flowModule.value.type == 'aidecision')}
-										<div class="flex-1 overflow-auto" id="flow-editor-step-input">
+										<div
+											class="flex-1 overflow-auto"
+											id="flow-editor-step-input"
+											bind:this={stepInputsPane}
+										>
 											<!-- `sidePane` under `staticOnly`: that column only opens on a connect,
 											     and there is no connect button to open it. -->
 											<PropPickerWrapper
@@ -1754,27 +1770,12 @@
 														}
 													/>
 												{/if}
-												{#if hasFields && (inputStateText || formDiffersFromRun || waitingNote)}
+												{#if hasFields && (inputStateText || formDiffersFromRun)}
 													<div
 														class="flex flex-wrap items-center gap-x-2 gap-y-1 px-2 pt-2 text-2xs text-secondary xl:px-4"
 													>
 														{#if inputStateText}
 															<span>{inputStateText}</span>
-														{/if}
-														{#if waitingNote && session}
-															<span>{waitingNote.text}</span>
-															<Button
-																variant="subtle"
-																unifiedSize="xs"
-																title={waitingNote.title}
-																onClick={() =>
-																	testUpToStep(
-																		{ session, flowStore, selectionManager },
-																		flowModule.id
-																	)}
-															>
-																Test up to this step
-															</Button>
 														{/if}
 														{#if formDiffersFromRun}
 															<span>The current flow inputs differ from this run.</span>

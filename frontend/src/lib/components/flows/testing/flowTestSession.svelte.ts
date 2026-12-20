@@ -1,4 +1,4 @@
-import { getContext, setContext } from 'svelte'
+import { getContext, setContext, tick } from 'svelte'
 import { SvelteMap } from 'svelte/reactivity'
 import { resource } from 'runed'
 import { get, type Readable, type Writable } from 'svelte/store'
@@ -40,6 +40,7 @@ import type { StepHistoryLoader } from '$lib/components/stepHistoryLoader.svelte
 import { clearStepPreview, type FlowModuleState, type FlowState } from '../flowState'
 import { collectAllFlowModuleIds, findModuleInFlow } from '../flowTree'
 import { getPreviousIds, resultReferences } from '../previousResults'
+import type { StepArgsProblem } from '../stepsInputArgs.svelte'
 import type { ExtendedOpenFlow } from '../types'
 import { runFlowPreview } from '../utils.svelte'
 import { prepareFlowTestInputs } from './flowTestInputs'
@@ -343,6 +344,18 @@ export class FlowTestSession {
 	showInputErrors = $state(false)
 	pendingInputEdit = $state<() => 'field' | 'preview' | undefined>()
 	inputSource = $state<Pick<Job, 'id' | 'started_at' | 'created_at'>>()
+	/** What loading a run's inputs into the form changed in them, until the next run. */
+	inputNotice = $state<{
+		title: string
+		changes: string[]
+		loaded: Record<string, any>
+		undo: () => void
+	}>()
+	/** The notice while the form still holds the values it is about: a changed field ends it. */
+	get shownInputNotice() {
+		const notice = this.inputNotice
+		return notice && deepEqual(this.#deps.previewArgs.val, notice.loaded) ? notice : undefined
+	}
 	// Keep the intended endpoint while the form is open for review or to fix an input.
 	testThrough = $state<string>()
 	justTested = $state(false)
@@ -421,7 +434,26 @@ export class FlowTestSession {
 	}
 
 	inputForm?: () => { element: HTMLElement | undefined; valid: boolean }
+	/** The open step's Inputs tab, where a test of the step that cannot start says why. */
+	stepInputs?: () => { step: string; element: HTMLElement | undefined }
+	/** The step whose last test could not start for want of an input value. Its Inputs tab marks
+	 * what stopped it until a test of the step starts. */
+	blockedStep = $state<string>()
 	readonly unfinishedConditions = new Set<() => void>()
+
+	/** Brings into view the input that stopped a test of the open step. False when that step's
+	 * Inputs tab is not on screen to show it. */
+	showBlockedInput = async (step: string, input: string | undefined): Promise<boolean> => {
+		this.blockedStep = step
+		await tick()
+		const inputs = this.stepInputs?.()
+		const line =
+			input && inputs?.step === step
+				? inputs.element?.querySelector<HTMLElement>(`[data-input-value="${CSS.escape(input)}"]`)
+				: undefined
+		line?.scrollIntoView({ block: 'nearest' })
+		return !!line
+	}
 
 	checkPendingEdits() {
 		const input = this.pendingInputEdit?.()
@@ -532,6 +564,7 @@ export class FlowTestSession {
 		this.inputSource = { id, started_at, created_at }
 		const loaded = withSchemaDefaults($state.snapshot(args), schema)
 		previewArgs.val = $state.snapshot(loaded)
+		this.inputNotice = undefined
 		if (mode === 'rerun') {
 			// The run it starts is the feedback, and replaces the run on screen.
 			this.inputRevision++
@@ -543,28 +576,38 @@ export class FlowTestSession {
 			else this.selectRun(undefined)
 		}
 		const revision = ++this.inputRevision
+		const undo = () => {
+			if (
+				revision !== this.inputRevision ||
+				this.inputSource?.id !== id ||
+				!deepEqual(loaded, previewArgs.val)
+			)
+				return
+			previewArgs.val = previous
+			this.inputSource = previousSource
+			this.inputNotice = undefined
+			this.inputRevision++
+		}
 		const changes = [
-			notRun && 'Not run: the flow’s inputs changed since this run',
 			undeclaredKeys.length &&
 				`Skipped inputs missing from this flow: ${undeclaredKeys.join(', ')}`,
 			clearedKeys.length && `Cleared incompatible inputs: ${clearedKeys.join(', ')}`,
 			resetKeys.length && resetKeysToast(resetKeys)
-		].filter(Boolean)
-		sendUserToast(changes.join('. ') || 'Loaded inputs from this run', changes.length > 0, [
-			{
-				label: 'Undo',
-				callback: () => {
-					if (
-						revision !== this.inputRevision ||
-						this.inputSource?.id !== id ||
-						!deepEqual(loaded, previewArgs.val)
-					)
-						return
-					previewArgs.val = previous
-					this.inputSource = previousSource
-					this.inputRevision++
-				}
+		].filter((change): change is string => !!change)
+		if (mode === 'review' && changes.length) {
+			// The form opens on these inputs, so what loading them changed is said above it.
+			this.inputNotice = {
+				title: notRun
+					? 'Not run: the flow’s inputs changed since this run'
+					: 'Loaded this run’s inputs with changes',
+				changes,
+				loaded,
+				undo
 			}
+			return mode
+		}
+		sendUserToast(changes.join('. ') || 'Loaded inputs from this run', changes.length > 0, [
+			{ label: 'Undo', callback: undo }
 		])
 		return mode
 	}
@@ -633,13 +676,16 @@ export class FlowTestSession {
 		return problem
 	}
 
-	prepareLoopInputs(mod: FlowModule, overridden: (name: string) => boolean): string | undefined {
+	prepareLoopInputs(
+		mod: FlowModule,
+		overridden: (name: string) => boolean
+	): StepArgsProblem | undefined {
 		if (!('input_transforms' in mod.value)) return
-		let problem: string | undefined
+		let problem: StepArgsProblem | undefined
 		for (const [name, transform] of Object.entries(mod.value.input_transforms ?? {})) {
 			if (transform?.type !== 'javascript' || overridden(name)) continue
 			const issue = this.loopInputProblem(mod.id, transform.expr ?? '', true)
-			if (issue) problem ??= `${name} — ${issue}`
+			if (issue) problem ??= { message: `${name} — ${issue}`, input: name }
 		}
 		return problem
 	}
@@ -757,6 +803,7 @@ export class FlowTestSession {
 		this.selectRun(jobId)
 		this.justTested = true
 		this.inputSource = undefined
+		this.inputNotice = undefined
 		this.startedRunId = jobId
 		this.cancelling = false
 		this.runsVersion++

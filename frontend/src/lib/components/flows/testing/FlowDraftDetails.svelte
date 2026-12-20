@@ -16,6 +16,7 @@
 	import { summarizeInputs } from './runLabel'
 	import { savedInputItems } from './savedInputs.svelte'
 	import FlowInput from '../content/FlowInput.svelte'
+	import LoadedInputsNotice from './LoadedInputsNotice.svelte'
 
 	let {
 		noEditor = false,
@@ -155,6 +156,7 @@
 					</div>
 					<div class="min-w-0 grow pt-1">
 						{#if $role.run}
+							<LoadedInputsNotice class="mb-2" />
 							<div bind:this={form}>
 								{#key session.inputRevision}
 									<SchemaForm

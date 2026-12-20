@@ -33,8 +33,6 @@
 	} from '$lib/components/operatingWorkspace.svelte'
 	import { previewOnBehalfOf } from '$lib/utils/previewOnBehalfOf'
 	import { getFlowTestSession } from './flows/testing/flowTestSession.svelte'
-	import { testUpToStep } from './flows/testing/TestFlowButton.svelte'
-	import { stepName, throughStep } from './flows/testing/throughStep'
 	import type { StepArgsProblem } from './flows/stepsInputArgs.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
@@ -94,34 +92,22 @@
 	export async function runTestWithStepArgs(active?: () => boolean) {
 		await quickjsReady()
 		if (active && !active()) return
-		const loopProblem = testSession?.prepareLoopInputs(mod, (name) =>
-			stepsInputArgs.isArgManuallySet(mod.id, name)
-		)
-		const problem: StepArgsProblem | undefined = loopProblem
-			? { message: loopProblem }
-			: stepsInputArgs.updateStepArgs(mod.id, flowStateStore.val, flowStore?.val, previewArgs?.val)
-		if (testSession && selectionManager.getSelectedId() === mod.id)
-			testSession.tab = problem ? 'inputs' : 'result'
+		const problem: StepArgsProblem | undefined =
+			testSession?.prepareLoopInputs(mod, (name) =>
+				stepsInputArgs.isArgManuallySet(mod.id, name)
+			) ??
+			stepsInputArgs.updateStepArgs(mod.id, flowStateStore.val, flowStore?.val, previewArgs?.val)
+		const panel =
+			testSession && selectionManager.getSelectedId() === mod.id ? testSession : undefined
+		if (panel) panel.tab = problem ? 'inputs' : 'result'
 		if (problem) {
-			showProblem(problem)
+			// Said under the input that stopped the test, with what fixes it.
+			if (!(await panel?.showBlockedInput(mod.id, problem.input)))
+				sendUserToast(problem.message, true)
 			return
 		}
+		if (testSession?.blockedStep === mod.id) testSession.blockedStep = undefined
 		await runTest(stepsInputArgs.getStepArgs(mod.id), active)
-	}
-
-	function showProblem({ message, input, waitsFor }: StepArgsProblem) {
-		const flow = flowStore?.val?.value
-		if (!waitsFor || !testSession || !flow || !throughStep(flow, mod.id)) {
-			sendUserToast(message, true)
-			return
-		}
-		const name = stepName(flow, waitsFor)
-		const context = { session: testSession, flowStore, selectionManager }
-		sendUserToast(
-			`${name.charAt(0).toUpperCase()}${name.slice(1)} needs to run first: ${input} uses its result.`,
-			'info',
-			[{ label: 'Test up to this step', callback: () => testUpToStep(context, mod.id) }]
-		)
 	}
 
 	// A step's timeout is an InputTransform. Only a static numeric value can be applied

@@ -126,8 +126,8 @@ export type StepInputValue = {
 	 * for a static input whose field still holds that value. */
 	received?: { value: unknown }
 	/** What a test of the step alone would send now, when that is worth a line: a value, or the
-	 * reason there is none to show. */
-	now?: { value: unknown; title?: string } | { note: string }
+	 * reason there is none to show. `blocks`: that reason keeps such a test from starting. */
+	now?: { value: unknown; title?: string } | { note: string; blocks?: boolean }
 	/** The value a test sends was typed by hand. */
 	typed: boolean
 	/** Not to be printed. */
@@ -216,10 +216,9 @@ export class StepInputValues {
 
 	tag = $derived.by(() => stepRunTag(this.#deps.session, this.#deps.loopId()))
 
-	/** The earlier steps without a result that the inputs read, unless typed over: a test of the
-	 * step alone cannot start before they run. */
-	waitingFor = $derived.by((): string[] => {
-		const steps = new Set<string>()
+	/** The first input that reads the result of an earlier step without one, unless typed over: a
+	 * test of the step alone cannot start before that step runs. */
+	firstWaitingInput = $derived.by((): string | undefined => {
 		for (const argName of Object.keys(this.#deps.schema()?.properties ?? {})) {
 			const transform = this.#transform(argName)
 			if (
@@ -228,10 +227,8 @@ export class StepInputValues {
 				this.#deps.session?.loopInputProblem(this.stepId, transform.expr ?? '')
 			)
 				continue
-			const waitsFor = this.#evaluate(argName).waitsFor
-			if (waitsFor) steps.add(waitsFor)
+			if (this.#evaluate(argName).waitsFor) return argName
 		}
-		return [...steps]
 	})
 
 	constructor(deps: StepInputValuesDeps) {
@@ -240,6 +237,11 @@ export class StepInputValues {
 
 	get stepId(): string {
 		return this.#deps.mod().id
+	}
+
+	/** The last test of the step could not start: the reasons under its inputs stand out. */
+	get blocked(): boolean {
+		return this.#deps.session?.blockedStep === this.stepId
 	}
 
 	get workspace(): string | undefined {
@@ -365,13 +367,13 @@ export class StepInputValues {
 			}
 		}
 		const issue = this.#deps.session?.loopInputProblem(this.stepId, transform.expr ?? '')
-		if (issue) return { received, now: { note: issue }, typed, secret, canType }
+		if (issue) return { received, now: { note: issue, blocks: true }, typed, secret, canType }
 		const computed = this.#evaluate(argName)
 		if (computed.problem) {
 			const note = computed.waitsFor
 				? `Needs ${this.#deps.stepName(computed.waitsFor)} to run first`
 				: computed.problem
-			return { received, now: { note }, typed, secret, canType }
+			return { received, now: { note, blocks: true }, typed, secret, canType }
 		}
 		const differs = !received || !sameValue(received.value, computed.value)
 		const now = differs ? { value: computed.value } : undefined
