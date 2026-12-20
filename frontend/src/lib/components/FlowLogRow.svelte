@@ -1,32 +1,35 @@
 <script lang="ts">
 	import { twMerge } from 'tailwind-merge'
 	import { ChevronDown, ChevronRight } from 'lucide-svelte'
+	import { Button } from './common'
 
 	interface Props {
 		id: string
 		isCollapsible: boolean
-		isRunning?: boolean
+		hideHeader?: boolean
 		isCurrent: (id: string) => boolean
-		isExpanded: (id: string, isRunning?: boolean) => boolean
+		isExpanded: (id: string) => boolean
 		toggleExpanded: (id: string) => void
 		children: import('svelte').Snippet
 		label: import('svelte').Snippet
-		class?: string
+		trailing?: import('svelte').Snippet
 		select: (id: string) => void
 	}
 
 	let {
 		id,
 		isCollapsible,
-		isRunning,
+		hideHeader = false,
 		isCurrent,
 		isExpanded,
 		toggleExpanded,
 		children,
 		label,
-		class: className = '',
+		trailing,
 		select
 	}: Props = $props()
+
+	const expanded = $derived(isExpanded(id))
 
 	function handleClick() {
 		if (isCollapsible) {
@@ -36,57 +39,53 @@
 	}
 </script>
 
-<li
-	class={twMerge(
-		'border-b flex flex-col',
-		isCurrent(id) ? 'border-l-2 !border-l-gray-400 -ml-[2px]' : ''
-	)}
->
-	<button
-		class={twMerge(
-			'py-1 leading-tight w-full flex items-center justify-left text-xs text-primary hover:text-primary hover:bg-surface-hover ',
-			isCurrent(id) ? 'bg-surface-hover text-primary' : '',
-			className
-		)}
-		tabindex="-1"
-		onclick={handleClick}
-		data-nav-id={id}
-	>
-		<div class="px-1">
+<li class="min-w-0 list-none">
+	{#if !hideHeader}
+		<div
+			role="treeitem"
+			aria-selected={isCurrent(id)}
+			aria-expanded={isCollapsible ? expanded : undefined}
+			class={twMerge(
+				'group/row flex flex-wrap items-center justify-end gap-x-2 rounded-md pr-2 py-0.5 text-xs text-primary focus-visible:ring-inset focus-visible:ring-2',
+				isCurrent(id) && id !== 'flow-root' ? 'bg-surface-accent-selected/60' : ''
+			)}
+			tabindex="-1"
+			data-nav-id={id}
+			onfocus={() => select(id)}
+		>
 			{#if isCollapsible}
-				{#if isExpanded(id, isRunning) || id === 'root-flow'}
-					<ChevronDown size={8} strokeWidth={isCurrent(id) ? 4 : 2} />
-				{:else}
-					<ChevronRight size={8} strokeWidth={isCurrent(id) ? 4 : 2} />
-				{/if}
+				<Button
+					variant="subtle"
+					unifiedSize="sm"
+					wrapperClasses="grow shrink basis-32 min-w-0"
+					btnClasses="justify-start h-auto min-h-7 px-2 py-1 text-left"
+					tabindex="-1"
+					data-nav-toggle
+					aria-expanded={expanded}
+					onClick={handleClick}
+				>
+					{#if expanded}
+						<ChevronDown size={16} class="shrink-0 text-secondary" />
+					{:else}
+						<ChevronRight size={16} class="shrink-0 text-secondary" />
+					{/if}
+					{@render label()}
+				</Button>
 			{:else}
-				<!-- Empty subflow - no collapse button, just spacing -->
-				<div class="w-2"></div>
+				<div
+					class="flex grow basis-32 items-center gap-2 min-w-0 min-h-7 {id === 'flow-root'
+						? 'pl-3'
+						: 'pl-8'}"
+				>
+					{@render label()}
+				</div>
 			{/if}
+			{@render trailing?.()}
 		</div>
-		<div class="w-full leading-tight">
-			<div class="w-full pr-2 cursor-pointer">
-				{@render label()}
-			</div>
-		</div>
-	</button>
-
-	{#if isExpanded(id, isRunning) || !isCollapsible}
-		<div class="my-1 transition-all duration-200 ease-in-out">
-			<div class="pl-4">
-				{@render children()}
-			</div>
+	{/if}
+	{#if hideHeader || expanded || !isCollapsible}
+		<div class={hideHeader || id === 'flow-root' ? '' : 'ml-4'}>
+			{@render children()}
 		</div>
 	{/if}
 </li>
-
-<style>
-	.transition-all {
-		transition: all 0.2s ease-in-out;
-	}
-
-	[data-nav-id]:focus-visible {
-		outline: none;
-		outline-offset: 0;
-	}
-</style>

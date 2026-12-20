@@ -5,7 +5,7 @@
 	import SchemaViewer from './SchemaViewer.svelte'
 	import FlowGraphViewer from './FlowGraphViewer.svelte'
 	import { Loader2 } from 'lucide-svelte'
-	import { cleanValueProperties, replaceFalseWithUndefined } from '$lib/utils'
+	import { cleanFlowForComparison } from './flows/flowDeploymentDiff'
 	import { orderedYamlStringify } from '$lib/utils/orderedYaml'
 	import { watch } from 'runed'
 
@@ -129,16 +129,10 @@
 		}
 	})
 
-	let currentFlowYaml = $derived.by(() => {
-		const metadata = structuredClone(cleanValueProperties(replaceFalseWithUndefined(flow)))
-		return orderedYamlStringify(metadata)
-	})
-
-	let previousFlowYaml = $derived.by(() => {
-		if (!previousFlow) return undefined
-		const metadata = structuredClone(cleanValueProperties(replaceFalseWithUndefined(previousFlow)))
-		return orderedYamlStringify(metadata)
-	})
+	const currentFlowYaml = $derived(orderedYamlStringify(cleanFlowForComparison(flow)))
+	const previousFlowYaml = $derived(
+		previousFlow && orderedYamlStringify(cleanFlowForComparison(previousFlow))
+	)
 </script>
 
 <HighlightTheme />

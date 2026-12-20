@@ -8,13 +8,15 @@
 	import type ItemPicker from './ItemPicker.svelte'
 	import type VariableEditor from './VariableEditor.svelte'
 	import VariablePicker from './VariablePicker.svelte'
-	import { Pen, Plus, X } from 'lucide-svelte'
+	import { Pen, Pencil, Plus, Trash2, X } from 'lucide-svelte'
+	import ConfirmationModal from './common/confirmationModal/ConfirmationModal.svelte'
 	import { Pane, Splitpanes } from 'svelte-splitpanes'
 	import { twMerge } from 'tailwind-merge'
-	import FlowPropertyEditor from './schema/FlowPropertyEditor.svelte'
-	import PropertyEditor from './schema/PropertyEditor.svelte'
+	import SchemaFieldSettings from './schema/SchemaFieldSettings.svelte'
 	import SimpleEditor from './SimpleEditor.svelte'
-	import { createEventDispatcher, untrack } from 'svelte'
+	import { createEventDispatcher, tick, untrack } from 'svelte'
+	import FlowInputFieldEditor from './schema/FlowInputFieldEditor.svelte'
+	import { fieldType, focusInputField, saveInputField } from './schema/inputField'
 	import ToggleButton from './common/toggleButton-v2/ToggleButton.svelte'
 	import ToggleButtonGroup from './common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import Label from './Label.svelte'
@@ -31,7 +33,7 @@
 	import SchemaFormDnd from './schema/SchemaFormDND.svelte'
 	import { deepEqual } from 'fast-equals'
 	import { tweened } from 'svelte/motion'
-	import type { SchemaDiff } from '$lib/components/schema/schemaUtils.svelte'
+	import { fieldActionLabel, type SchemaDiff } from '$lib/components/schema/schemaUtils.svelte'
 	import type { EditableSchemaFormUi } from '$lib/components/custom_ui'
 	import Section from '$lib/components/Section.svelte'
 	import Editor from './Editor.svelte'
@@ -57,6 +59,11 @@
 		flexWrap?: boolean
 		uiOnly?: boolean
 		isFlowInput?: boolean
+		inlineFields?: boolean
+		fieldsOnly?: boolean
+		deferRequired?: boolean
+		editingField?: { name?: string }
+		fieldToDelete?: string
 		noPreview?: boolean
 		jsonEnabled?: boolean
 		isAppInput?: boolean
@@ -106,6 +113,11 @@
 		flexWrap = false,
 		uiOnly = false,
 		isFlowInput = false,
+		inlineFields = false,
+		fieldsOnly = false,
+		deferRequired = false,
+		editingField = $bindable(),
+		fieldToDelete = $bindable(),
 		noPreview = false,
 		jsonEnabled = true,
 		isAppInput = false,
@@ -237,17 +249,6 @@
 
 	let opened: string | undefined = $state(untrack(() => keys[0]))
 
-	function computeSelected(property: any) {
-		if (!opened) return ''
-		if (property?.type !== 'object') return property?.type
-		if (property.format === 'resource-s3_object') return 'S3'
-		if (property.format?.startsWith('dynselect-')) return 'dynselect'
-		if (property.format?.startsWith('dynmultiselect-')) return 'dynmultiselect'
-		if (property.oneOf && property.oneOf.length >= 2) return 'oneOf'
-		if (property.format?.startsWith('resource-')) return 'resource'
-		return 'object'
-	}
-
 	export function openField(key: string) {
 		opened = key
 	}
@@ -367,23 +368,6 @@
 			.map(([fieldName, _]) => fieldName.replace(/\s+/g, '_'))
 	)
 
-	const DYNAMIC_OPTIONS = [
-		['DynSelect', 'dynselect'],
-		['DynMultiselect', 'dynmultiselect']
-	]
-
-	let typeOptions = $state([
-		['String', 'string'],
-		['Number', 'number'],
-		['Integer', 'integer'],
-		['Boolean', 'boolean'],
-		['Resource', 'resource'],
-		['Object', 'object'],
-		['OneOf', 'oneOf'],
-		['Array', 'array'],
-		['S3', 'S3']
-	])
-
 	function initDynFn(lang: ScriptLang) {
 		const generateFn = DynamicInput.getGenerateTemplateFn(lang)
 		return dynamicFunctions.map((functionName) => generateFn(functionName)).join('')
@@ -404,7 +388,100 @@
 	}
 
 	let dndType = $state(generateRandomString())
+	let fields = $state<HTMLDivElement>()
+
+	async function closeField(focusName = editingField?.name, focusValue = false) {
+		editingField = undefined
+		await tick()
+		if (focusValue && focusInputField(fields, focusName)) return
+		const target =
+			focusName === undefined
+				? undefined
+				: fields?.querySelector<HTMLElement>(`[data-edit-field="${CSS.escape(focusName)}"]`)
+		;(target ?? document.getElementById('add-flow-input-btn'))?.focus()
+	}
 </script>
+
+{#snippet fieldActions(name: string)}
+	{#if !editingField}
+		{@const locked = lockedArgs.includes(name)}
+		{@const label = fieldActionLabel(name, schema?.properties?.[name]?.title)}
+		<Button
+			variant="subtle"
+			unifiedSize={fieldsOnly ? 'sm' : '2xs'}
+			btnClasses="min-h-6"
+			wrapperClasses={fieldsOnly && locked ? 'mr-9' : undefined}
+			startIcon={{ icon: Pencil }}
+			aria-label={`Edit field ${label}`}
+			data-edit-field={name}
+			onClick={() => (editingField = { name })}
+		>
+			{fieldsOnly ? 'Edit' : 'Edit field'}
+		</Button>
+		{#if !locked}
+			<Button
+				variant="subtle"
+				unifiedSize={fieldsOnly ? 'sm' : '2xs'}
+				btnClasses="min-h-6 min-w-6"
+				destructive
+				iconOnly
+				startIcon={{ icon: Trash2 }}
+				title="Delete field"
+				aria-label={`Delete field ${label}`}
+				onClick={() => (fieldToDelete = name)}
+			/>
+		{/if}
+	{/if}
+{/snippet}
+
+{#if fieldToDelete !== undefined}
+	<ConfirmationModal
+		open
+		title="Delete field"
+		confirmationText="Delete"
+		onCanceled={() => (fieldToDelete = undefined)}
+		onConfirmed={() => {
+			if (fieldToDelete !== undefined) deleteField(fieldToDelete)
+			fieldToDelete = undefined
+			closeField()
+		}}
+	>
+		Delete <strong
+			>{fieldActionLabel(fieldToDelete, schema?.properties?.[fieldToDelete]?.title)}</strong
+		> from the flow inputs?
+	</ConfirmationModal>
+{/if}
+
+{#snippet fieldSettings()}
+	{#if editingField}
+		{@const original = editingField.name}
+		<FlowInputFieldEditor
+			{schema}
+			{original}
+			locked={original !== undefined && lockedArgs.includes(original)}
+			dynamic={showDynOpt && !composeOnlyFlows}
+			{displayWebhookWarning}
+			{workspace}
+			{variableEditor}
+			{itemPicker}
+			onDrawerClose={() => {
+				dndType = generateRandomString()
+			}}
+			onCancel={() => closeField()}
+			onSave={(name, property, required) => {
+				const next = saveInputField(schema, args ?? {}, original, name, property, required)
+				schema = next.schema
+				args = next.args
+				const type = fieldType(property)
+				if (type === 'dynselect' || type === 'dynmultiselect') {
+					updateDynCode(property.format!.slice(type.length + 1), dynLang)
+					dynamicSelectEditor?.setCode(dynCode || '')
+				}
+				closeField(name, original === undefined && !fieldsOnly)
+			}}
+		/>
+	{/if}
+{/snippet}
 
 <div class="w-full h-full">
 	<div class="relative z-[100000]">
@@ -424,7 +501,7 @@
 						? 'pr-[38px]'
 						: 'pr-2'}"
 				>
-					{#if addProperty}
+					{#if addProperty && (!inlineFields || previewSchema)}
 						<div class="w-full justify-left pr-2 grow-0">
 							<div
 								style={editPanelSize > 0
@@ -437,9 +514,21 @@
 					{/if}
 
 					<div
+						bind:this={fields}
 						class="min-h-0 overflow-y-auto grow rounded-md {runButton ? 'flex flex-col gap-2' : ''}"
 					>
+						{#if editingField && editingField.name === undefined}
+							{@render fieldSettings()}
+						{/if}
 						<SchemaFormDnd
+							compact={inlineFields && !editTab}
+							{fieldsOnly}
+							{deferRequired}
+							shouldHideNoInputs={!!editingField || shouldHideNoInputs}
+							fieldActions={inlineFields && !editTab && !previewSchema ? fieldActions : undefined}
+							fieldEditor={editingField
+								? { name: editingField.name, content: fieldSettings }
+								: undefined}
 							{dndType}
 							nestedClasses={'flex flex-col gap-1 ' + (schemaFormClassName ?? '')}
 							bind:schema={
@@ -449,7 +538,7 @@
 								}
 							}
 							{hiddenArgs}
-							{disableDnd}
+							disableDnd={disableDnd || !!editingField}
 							{onlyMaskPassword}
 							{workspace}
 							bind:args
@@ -484,11 +573,14 @@
 							noVariablePicker={noVariablePicker || customUi?.disableVariablePicker === true}
 						/>
 
-						{@render runButton?.()}
+						{#if !editingField}{@render runButton?.()}{/if}
 
 						{#if dynamicFunctions.length > 0 && !composeOnlyFlows}
 							<Section
 								label="Dynamic input functions"
+								wrapperClass={editingField
+									? 'opacity-70 hover:opacity-100 focus-within:opacity-100'
+									: ''}
 								collapsable={true}
 								collapsed={false}
 								class="text-sm"
@@ -678,198 +770,43 @@
 											<div class="p-4 border-t">
 												{#if Object.keys(schema?.properties ?? {}).includes(argName)}
 													{#if typeof args == 'object' && schema?.properties[argName]}
-														<PropertyEditor
-															bind:description={schema.properties[argName].description}
-															type={schema.properties[argName]?.type}
-															bind:oneOf={schema.properties[argName].oneOf}
-															bind:pattern={schema.properties[argName].pattern}
-															bind:enum_={schema.properties[argName].enum}
-															bind:format={schema.properties[argName].format}
-															bind:contentEncoding={schema.properties[argName].contentEncoding}
-															bind:customErrorMessage={
-																schema.properties[argName].customErrorMessage
-															}
-															bind:nonEmpty={schema.properties[argName].nonEmpty}
-															bind:itemsType={schema.properties[argName].items}
-															bind:extra={schema.properties[argName]}
-															bind:title={schema.properties[argName].title}
-															bind:placeholder={schema.properties[argName].placeholder}
-															bind:properties={schema.properties[argName].properties}
-															bind:order={schema.properties[argName].order}
+														<SchemaFieldSettings
+															bind:property={schema.properties[argName]}
+															name={argName}
+															{locked}
 															{isFlowInput}
 															{isAppInput}
 															{showSensitiveToggle}
+															{displayWebhookWarning}
 															{workspace}
-														>
-															{#snippet typeeditor()}
-																{#if isFlowInput || isAppInput}
-																	<Label label="Type">
-																		<ToggleButtonGroup
-																			tabListClass="flex-wrap"
-																			class="h-auto"
-																			disabled={lockedArgs.includes(opened ?? '')}
-																			bind:selected={
-																				() => computeSelected(schema.properties[opened ?? '']),
-																				(v) => {
-																					const isResource = v == 'resource'
-																					const isS3 = v == 'S3'
-																					const isOneOf = v == 'oneOf'
-																					const isDynSelect = v == 'dynselect'
-																					const isDynMultiselect = v == 'dynmultiselect'
-																					const emptyProperty = {
-																						contentEncoding: undefined,
-																						enum_: undefined,
-																						pattern: undefined,
-																						default: undefined,
-																						min: undefined,
-																						max: undefined,
-																						currency: undefined,
-																						currencyLocale: undefined,
-																						multiselect: undefined,
-																						password: undefined,
-																						dateFormat: undefined,
-																						...(v == 'array' ? { items: { type: 'string' } } : {}),
-																						showExpr: undefined,
-																						nullable: undefined,
-																						required: undefined
-																					}
-
-																					if (
-																						isDynMultiselect &&
-																						args &&
-																						!Array.isArray(args?.[argName])
-																					) {
-																						args[argName] = []
-																					}
-
-																					if (isS3) {
-																						schema.properties[argName] = {
-																							...emptyProperty,
-																							type: 'object',
-																							format: 'resource-s3_object'
-																						}
-																					} else if (isResource) {
-																						schema.properties[argName] = {
-																							...emptyProperty,
-																							type: 'object',
-																							format: 'resource-'
-																						}
-																					} else if (isDynSelect || isDynMultiselect) {
-																						const functionName = argName.replace(/\s+/g, '_')
-																						schema.properties[argName] = {
-																							...emptyProperty,
-																							type: 'object',
-																							format:
-																								(isDynSelect ? 'dynselect-' : 'dynmultiselect-') +
-																								functionName
-																						}
-																						updateDynCode(argName, dynLang)
-																						dynamicSelectEditor?.setCode(dynCode || '')
-																					} else if (isOneOf) {
-																						schema.properties[argName] = {
-																							...emptyProperty,
-																							type: 'object',
-																							oneOf: [
-																								{
-																									title: 'Option 1',
-																									type: 'object',
-																									properties: {
-																										label: {
-																											type: 'string',
-																											enum: ['Option 1']
-																										},
-																										property_1: {
-																											type: 'string'
-																										}
-																									},
-																									order: ['property_1']
-																								},
-																								{
-																									title: 'Option 2',
-																									type: 'object',
-																									properties: {
-																										label: {
-																											type: 'string',
-																											enum: ['Option 2']
-																										},
-																										property_2: {
-																											type: 'string'
-																										}
-																									},
-																									order: ['property_2']
-																								}
-																							]
-																						}
-																					} else {
-																						schema.properties[argName] = {
-																							...emptyProperty,
-																							format: undefined,
-																							type: v
-																						}
-																					}
-																					schema.properties = schema.properties
-																				}
-																			}
-																		>
-																			{#snippet children({ item })}
-																				{#each typeOptions as x}
-																					<ToggleButton value={x[1]} label={x[0]} {item} />
-																				{/each}
-																				{#if showDynOpt && !composeOnlyFlows}
-																					{#each DYNAMIC_OPTIONS as x}
-																						<ToggleButton value={x[1]} label={x[0]} {item} />
-																					{/each}
-																				{/if}
-																			{/snippet}
-																		</ToggleButtonGroup>
-																	</Label>
-																{/if}
-															{/snippet}
-
-															{#if isFlowInput || isAppInput}
-																<FlowPropertyEditor
-																	{workspace}
-																	onDrawerClose={() => {
-																		dndType = generateRandomString()
-																	}}
-																	bind:defaultValue={schema.properties[argName].default}
-																	{variableEditor}
-																	{itemPicker}
-																	bind:nullable={schema.properties[argName].nullable}
-																	bind:disabled={schema.properties[argName].disabled}
-																	type={schema.properties[argName]?.type}
-																	bind:oneOf={schema.properties[argName].oneOf}
-																	bind:format={schema.properties[argName].format}
-																	contentEncoding={schema.properties[argName].contentEncoding}
-																	required={schema.required?.includes(argName) ?? false}
-																	pattern={schema.properties[argName].pattern}
-																	password={schema.properties[argName].password}
-																	propsNames={schema.properties[argName].propsNames}
-																	bind:showExpr={schema.properties[argName].showExpr}
-																	extra={schema.properties[argName]}
-																	customErrorMessage={schema.properties[argName].customErrorMessage}
-																	itemsType={schema.properties[argName].items}
-																	bind:properties={schema.properties[argName].properties}
-																	bind:order={schema.properties[argName].order}
-																	bind:requiredProperty={schema.properties[argName].required}
-																	bind:hideCatalogPicker={
-																		schema.properties[argName].hideCatalogPicker
-																	}
-																	bind:hideRawInput={schema.properties[argName].hideRawInput}
-																	{displayWebhookWarning}
-																	on:requiredChange={(event) => {
-																		if (event.detail.required) {
-																			schema.required = schema.required ?? []
-																			schema.required.push(argName)
-																		} else {
-																			schema.required = schema.required?.filter(
-																				(x) => x !== argName
-																			)
-																		}
-																	}}
-																/>
-															{/if}
-														</PropertyEditor>
+															{variableEditor}
+															{itemPicker}
+															dynamic={showDynOpt && !composeOnlyFlows}
+															onDrawerClose={() => {
+																dndType = generateRandomString()
+															}}
+															onTypeChange={(value) => {
+																if (
+																	value === 'dynmultiselect' &&
+																	args &&
+																	!Array.isArray(args[argName])
+																)
+																	args[argName] = []
+																if (value === 'dynselect' || value === 'dynmultiselect') {
+																	updateDynCode(argName, dynLang)
+																	dynamicSelectEditor?.setCode(dynCode || '')
+																}
+															}}
+															required={schema.required?.includes(argName) ?? false}
+															onRequiredChange={(required) => {
+																if (required) {
+																	schema.required ??= []
+																	schema.required.push(argName)
+																} else {
+																	schema.required = schema.required?.filter((x) => x !== argName)
+																}
+															}}
+														/>
 													{/if}
 												{/if}
 											</div>

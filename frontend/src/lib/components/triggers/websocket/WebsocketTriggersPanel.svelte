@@ -51,8 +51,7 @@
 				</Alert>
 			{:else}
 				<Description link="https://www.windmill.dev/docs/core_concepts/websocket_triggers">
-					WebSocket triggers allow real-time bidirectional communication between your scripts/flows
-					and external systems. Each trigger creates a unique WebSocket endpoint.
+					Run this {isFlow ? 'flow' : 'script'} for each message from a WebSocket server.
 				</Description>
 			{/if}
 		{/snippet}

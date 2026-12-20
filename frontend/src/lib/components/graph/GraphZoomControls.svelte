@@ -22,13 +22,17 @@
 	const { zoomIn, zoomOut, fitView } = useSvelteFlow()
 
 	const nodeCount = $derived(fitViewNodes?.length ?? 0)
+	// In a narrow inspector the controls span the center of the diagram.
+	const padding = $derived(fitOnLoad && canvasWidth && canvasWidth < 600
+		? { x: '12px', y: '56px' } as const
+		: undefined)
 
 	$effect(() => {
 		if (!fitOnLoad || !nodeCount || !canvasWidth || !canvasHeight) return
 		// Nodes must be measured by the flow before they can be framed.
 		const frame = requestAnimationFrame(() =>
 			requestAnimationFrame(() => {
-				fitView({ nodes: untrack(() => fitViewNodes), maxZoom: 1 })
+				fitView({ nodes: untrack(() => fitViewNodes), maxZoom: 1, padding })
 			})
 		)
 		return () => cancelAnimationFrame(frame)
@@ -36,19 +40,22 @@
 </script>
 
 <Tooltip>
-	<ControlButton onclick={() => zoomIn()}>
+	<ControlButton aria-label="Zoom in" onclick={() => zoomIn()}>
 		<ZoomIn size="14" />
 	</ControlButton>
 	{#snippet text()}Zoom in{/snippet}
 </Tooltip>
 <Tooltip>
-	<ControlButton onclick={() => zoomOut()}>
+	<ControlButton aria-label="Zoom out" onclick={() => zoomOut()}>
 		<ZoomOut size="14" />
 	</ControlButton>
 	{#snippet text()}Zoom out{/snippet}
 </Tooltip>
 <Tooltip>
-	<ControlButton onclick={() => fitView(fitViewNodes ? { nodes: fitViewNodes } : undefined)}>
+	<ControlButton
+		aria-label="Fit view"
+		onclick={() => fitView(fitViewNodes ? { nodes: fitViewNodes, padding } : undefined)}
+	>
 		<Maximize size="14" />
 	</ControlButton>
 	{#snippet text()}Fit view{/snippet}

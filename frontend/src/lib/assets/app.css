@@ -283,6 +283,19 @@
 		}
 	}
 
+	/* Thin diagonal hatch over a pane's background colour: a pane with nothing to edit, such as
+	   the empty side of a diff or a flow graph that is read-only. No `bg-` prefix: tailwind-merge
+	   would take it for a background colour and drop the pane's own. */
+	.hatched {
+		background-image: repeating-linear-gradient(
+			-45deg,
+			transparent 0,
+			transparent 7px,
+			rgba(128, 128, 128, 0.07) 7px,
+			rgba(128, 128, 128, 0.07) 8px
+		);
+	}
+
 	/* Subtle scrollbar: a thin, rounded thumb that only appears on hover, on both
 	   axes. Shared by ScrollableX (code blocks, tab headers) and the AI chat. Size
 	   via the `--wm-scrollbar-size` var (default 6px) — WebKit only; Firefox sizes

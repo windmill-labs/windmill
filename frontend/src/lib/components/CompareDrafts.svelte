@@ -3,6 +3,7 @@
 	import { maskHasDraftRow } from './sessions/modifiedItemsMask'
 	import { pipelineFolderFromBundlePath } from '$lib/pipelinePaths'
 	import DiffDrawer from './DiffDrawer.svelte'
+	import FlowTriggerReview from './flows/FlowTriggerReview.svelte'
 	import WorkspaceDeployItemSummary from './WorkspaceDeployItemSummary.svelte'
 	import DraftBadge from './DraftBadge.svelte'
 	import Toggle from './Toggle.svelte'
@@ -354,6 +355,7 @@
 
 	let selectedItems = $state<string[]>([])
 	let deploying = $state(false)
+	let triggerReview = $state<FlowTriggerReview>()
 
 	// Whether the user may deploy drafts into this workspace, via the shared util —
 	// same as the fork compare page and the session review drawer. Fail-open while
@@ -507,27 +509,41 @@
 	// --- Deploy ---
 	async function deploySelected() {
 		deploying = true
+		const workspace = currentWorkspaceId
 		// Snapshot the items to deploy: deployDraft invalidates the Workspace Drafts
 		// resource, so `items` can change mid-loop — iterate a stable copy. Guard on
 		// isDeployable so a non-writable row can never be deployed via a stale key.
 		const toDeploy = visibleItems.filter((i) => selectedItems.includes(i.key) && isDeployable(i))
 		let deployedAny = false
+		let canceled = false
 		for (const item of toDeploy) {
+			if (workspace !== currentWorkspaceId) break
 			deploymentStatus[item.key] = { status: 'loading' }
-			const res = await deployDraft(item.draftKind, item.path, currentWorkspaceId, {
+			const res = await deployDraft(item.draftKind, item.path, workspace, {
 				draftOnly: item.draft_only,
-				rawApp: item.raw_app
+				rawApp: item.raw_app,
+				reviewFlowTriggers: async (request) =>
+					workspace === currentWorkspaceId ? triggerReview?.ask(request) : undefined
 			})
+			if (res.canceled) {
+				delete deploymentStatus[item.key]
+				canceled = true
+				break
+			}
 			if (res.success) {
 				deploymentStatus[item.key] = { status: 'deployed' }
 				deployedAny = true
 			} else {
 				deploymentStatus[item.key] = { status: 'failed', error: res.error }
-				sendUserToast(`Failed to deploy ${item.path}: ${res.error}`, true)
+				if (res.partial) deployedAny = true
+				sendUserToast(
+					res.partial ? res.error! : `Failed to deploy ${item.path}: ${res.error}`,
+					true
+				)
 			}
 		}
 		deploying = false
-		selectedItems = []
+		if (!canceled && workspace === currentWorkspaceId) selectedItems = []
 		// The Draft list refetches itself (deployDraft invalidated it). Deploying
 		// also changes the fork comparison (ahead/behind) — ask the page to refresh
 		// that.
@@ -974,6 +990,10 @@
 
 	<DiffDrawer bind:this={diffDrawer} {isFlow} />
 </div>
+
+{#key currentWorkspaceId}
+	<FlowTriggerReview bind:this={triggerReview} />
+{/key}
 
 <ConfirmationModal
 	open={bulkDiscardItems !== undefined}

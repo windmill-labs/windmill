@@ -6,7 +6,7 @@
 	import ToggleButtonGroup from '../common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import Button from '../common/button/Button.svelte'
 	import CustomPopover from '../CustomPopover.svelte'
-	import { Webhook, Route, Unplug, Mail, Play } from 'lucide-svelte'
+	import { Webhook, Route, Unplug, Mail } from 'lucide-svelte'
 	import KafkaIcon from '$lib/components/icons/KafkaIcon.svelte'
 	import { createEventDispatcher, onDestroy, untrack } from 'svelte'
 	import { type TriggerKind } from '../triggers'
@@ -89,7 +89,6 @@
 			args?: boolean
 		}
 		select: any
-		testWithArgs: any
 		selectCapture: Capture | undefined
 	}>()
 
@@ -238,9 +237,9 @@
 
 	function handleError(error: { type: string; error: any }) {
 		if (error.type === 'delete') {
-			sendUserToast(`Failed to delete capture: ${error.error}`, true)
+			sendUserToast(`Failed to delete event: ${error.error}`, true)
 		} else if (error.type === 'load') {
-			sendUserToast(`Failed to load captures: ${error.error}`, true)
+			sendUserToast(`Failed to load events: ${error.error}`, true)
 		}
 	}
 
@@ -256,7 +255,7 @@
 
 <HostWindow onkeydown={handleKeydown} />
 
-<Label label="Trigger captures" {headless} class="h-full {headless ? '' : 'flex flex-col gap-1'}">
+<Label label="Trigger events" {headless} class="h-full {headless ? '' : 'flex flex-col gap-1'}">
 	{#snippet header()}
 		{#if addButton}
 			<div class="inline-block">
@@ -338,13 +337,13 @@
 						</div>
 					{/snippet}
 
-					{#snippet extra({ isTooBig })}
+					{#snippet extra()}
 						{#if canEdit}
 							<div class="flex flex-row items-center gap-2 px-2">
 								{#if testKind === 'preprocessor' && !hasPreprocessor}
 									<CustomPopover noPadding>
 										<Button
-											size="xs2"
+											unifiedSize="xs"
 											variant="accent"
 											disabled
 											endIcon={{
@@ -358,7 +357,7 @@
 											<div class="text-sm p-2 flex flex-col gap-1 items-start">
 												<p> You need to add a preprocessor to use preprocessor captures as args </p>
 												<Button
-													size="xs2"
+													unifiedSize="xs"
 													variant="accent"
 													on:click={() => {
 														dispatch('addPreprocessor')
@@ -371,56 +370,30 @@
 									</CustomPopover>
 								{:else}
 									<Button
-										size="xs2"
-										color={hover || selected === item.id ? 'dark' : 'light'}
-										dropdownItems={[
-											{
-												label: 'Use as input schema',
-												onClick: async () => {
-													const payloadData = await getPayload(item)
-													dispatch('updateSchema', {
-														payloadData,
-														redirect: true,
-														args: true
-													})
-												},
-												disabled: isTooBig,
-												hidden: !isFlow || testKind !== 'main'
-											}
-										].filter((item) => !item.hidden)}
-										on:click={async () => {
+										unifiedSize="xs"
+										variant={hover || selected === item.id ? 'default' : 'subtle'}
+										title={testKind === 'preprocessor'
+											? 'Apply args to preprocessor'
+											: 'Apply args to inputs'}
+										onClick={async () => {
 											const payloadData = await getPayload(item)
-											if (isFlow && testKind === 'main') {
-												dispatch('testWithArgs', payloadData)
-											} else {
-												dispatch('applyArgs', {
-													kind: testKind,
-													args: payloadData
-												})
-											}
+											dispatch('applyArgs', { kind: testKind, args: payloadData })
 										}}
-										disabled={testKind === 'preprocessor' && !hasPreprocessor}
-										title={isFlow && testKind === 'main'
-											? 'Test flow with args'
-											: testKind === 'preprocessor'
-												? 'Apply args to preprocessor'
-												: 'Apply args to inputs'}
-										startIcon={isFlow && testKind === 'main' ? { icon: Play } : {}}
 									>
-										{isFlow && testKind === 'main' ? 'Test' : 'Apply args'}
+										Apply args
 									</Button>
 								{/if}
 								<Button
-									size="xs2"
-									color="light"
-									variant="contained"
+									unifiedSize="xs"
+									variant="subtle"
+									destructive
+									title="Delete event"
 									iconOnly
 									startIcon={{ icon: Trash2 }}
 									loading={item.isDeleting}
 									on:click={() => {
 										infiniteList?.deleteItem(item.id)
 									}}
-									btnClasses="hover:text-white hover:bg-red-500 text-red-500"
 								/>
 							</div>
 						{/if}
@@ -428,7 +401,7 @@
 				</SchemaPickerRow>
 			{/snippet}
 			{#snippet empty()}
-				<div class="text-center text-xs text-primary py-2">No captures yet</div>
+				<div class="text-center text-xs text-primary py-2">No events yet</div>
 			{/snippet}
 		</InfiniteList>
 	</div>

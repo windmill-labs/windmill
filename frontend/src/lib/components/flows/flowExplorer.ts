@@ -120,7 +120,7 @@ export function getModuleExprSlots(mod: FlowModule): ModuleExpr[] {
 	return slots
 }
 
-function getModuleExprs(x: FlowModule): string[] {
+export function getModuleExprs(x: FlowModule): string[] {
 	return getModuleExprSlots(x).map((slot) => slot.expr)
 }
 

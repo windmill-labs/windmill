@@ -4,6 +4,11 @@ export type SchemaDiff = {
 	oldSchema?: { [key: string]: any } | undefined
 }
 
+export function fieldActionLabel(key: string, title?: string) {
+	const label = typeof title === 'string' && title.trim()
+	return label && label !== key ? `${label} (${key})` : key
+}
+
 function isCompatible(diff: Record<string, SchemaDiff>) {
 	let compatible = true
 	Object.values(diff).forEach((diff) => {

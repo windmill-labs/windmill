@@ -9,7 +9,8 @@
 	// Remove padding/margin, border radius and titles
 
 	interface Props {
-		error?: number | undefined
+		/** Index of the failed segment, or a failure outside the segments. */
+		error?: number | 'flow'
 		index: number
 		subIndex: number | undefined
 		subLength: number | undefined
@@ -27,6 +28,7 @@
 		textPosition?: 'top' | 'bottom'
 		// Optional step ID to display when available
 		stepId?: string
+		stepSummary?: string
 		// Whether to show the step ID
 		showStepId?: boolean
 		// Special waiting state display
@@ -39,8 +41,14 @@
 		isSkipped?: boolean
 		/** Why the next step has not started yet, e.g. a sleep or a concurrency limit. */
 		waitingText?: string
-		/** Rendered after "Error occurred" when the bar is in its error state. */
+		barAction?: Snippet
+		/** Rendered after "Failed" when the bar is in its error state. */
 		errorAction?: Snippet
+		outcome?: Snippet
+		/** Shown on hover over each segment, in order: what that segment stands for. */
+		segmentTitles?: string[]
+		/** A thinner bar whose text row drops "Done" and 100% once a run succeeded, keeping the outcome. */
+		quiet?: boolean
 	}
 
 	let {
@@ -57,13 +65,18 @@
 		class: className = '',
 		textPosition = 'top',
 		stepId,
+		stepSummary,
 		showStepId = false,
 		isWaitingForEvents = false,
 		isCanceled = false,
 		isScheduled = false,
 		isSkipped = false,
 		waitingText = undefined,
-		errorAction
+		barAction,
+		errorAction,
+		outcome,
+		segmentTitles = undefined,
+		quiet = false
 	}: Props = $props()
 	let duration = 200
 
@@ -98,9 +111,17 @@
 	// Violet like a suspended run everywhere else (badges, Recently run).
 	let waiting = $derived(status == 'running' && isWaitingForEvents && !isCanceled)
 	let fill = $derived(waiting ? 'bg-violet-400' : 'bg-blue-400')
+	let quietDone = $derived(quiet && status == 'done' && !isCanceled && !isSkipped)
 </script>
 
-<div class={twMerge('flex flex-col gap-1', className)}>
+<div
+	class={twMerge(
+		barAction
+			? 'grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1'
+			: 'flex flex-col gap-1',
+		className
+	)}
+>
 	{#if textPosition == 'top'}
 		{@render text('top')}
 	{/if}
@@ -116,16 +137,25 @@
 	<div
 		class={twMerge(
 			'flex w-full bg-gray-200 overflow-hidden',
-			compact ? 'rounded-none h-3' : slim ? 'rounded-full h-2.5' : 'rounded-full h-4'
+			compact
+				? 'rounded-none h-3'
+				: quiet
+					? 'rounded-full h-1.5'
+					: slim
+						? 'rounded-full h-2.5'
+						: 'rounded-full h-4'
 		)}
 	>
 		{#each new Array(length) as _, partIndex (partIndex)}
-			<div class="h-full relative border-white {partIndex === 0 ? '' : 'border-l'} w-full">
+			<div
+				class="h-full relative border-white {partIndex === 0 ? '' : 'border-l'} w-full"
+				title={segmentTitles?.[partIndex]}
+			>
 				{#if partIndex == index && nextInProgress}
 					<div
 						class={twMerge(
 							'absolute left-0 bottom-0 h-full bg-blue-400/50',
-							isCanceled ? '' : ' animate-pulse'
+							isCanceled ? '' : ' motion-safe:animate-pulse'
 						)}
 						style="width: 100%"
 						transition:fade={{ duration: 200 }}
@@ -148,34 +178,49 @@
 		{/each}
 	</div>
 
+	{@render barAction?.()}
 	{#if textPosition == 'bottom'}
 		{@render text('bottom')}
 	{/if}
 </div>
 
 {#snippet text(position: 'top' | 'bottom')}
-	{#if !compact}
+	{#if quietDone}
+		{#if outcome}
+			<div
+				class="col-span-full flex min-w-0 flex-wrap items-center gap-x-1 text-xs text-primary"
+			>
+				{@render outcome()}
+			</div>
+		{/if}
+	{:else if !compact}
 		<div
-			class="flex justify-between items-end font-medium transition-colors duration-300 ease-in-out {error !=
+			class="col-span-full flex justify-between items-baseline font-medium transition-colors duration-300 ease-in-out {error !=
 				undefined || isCanceled
-				? 'text-red-600 dark:text-red-400'
+				? 'text-red-600 dark:text-red-300'
 				: waiting
 					? 'text-violet-600 dark:text-violet-400'
 					: 'text-blue-700 dark:text-blue-200'}"
 		>
-			<div class={twMerge(slim ? 'text-xs' : 'text-sm', 'flex items-center gap-1')}>
+			<div
+				class={twMerge(
+					slim ? 'text-xs' : 'text-sm',
+					'flex min-w-0 items-center gap-x-1',
+					((errorAction && status === 'error') || (outcome && status === 'done')) && 'flex-wrap'
+				)}
+			>
 				{#if waiting}
 					<Hourglass size={14} />
 				{:else if status == 'running' && !isCanceled && !isScheduled && !isSkipped}
-					<Loader2 class="animate-spin" size={14} />
+					<Loader2 class="motion-safe:animate-spin" size={14} />
 				{/if}
 				{#key status + isWaitingForEvents + stepId + isCanceled + isScheduled + isSkipped + waitingText}
-					<span in:fade={{ duration: 150 }}>
-						{#if status == 'error'}
-							Error occurred
+					<span class="min-w-0 break-words" in:fade={{ duration: 150 }}>
+						{#if status == 'error' && !isCanceled}
+							Failed
 						{:else if isSkipped}
 							Skipped
-						{:else if status == 'done' && isCanceled}
+						{:else if (status == 'done' || status == 'error') && isCanceled}
 							Canceled
 						{:else if status == 'done'}
 							Done
@@ -185,6 +230,8 @@
 							(not started)
 						{:else if waitingText}
 							{waitingText}
+						{:else if showStepId && stepSummary}
+							{isCanceled ? 'Canceled at' : 'Running'} · {stepSummary}
 						{:else if showStepId}
 							{stepId
 								? `${isCanceled ? 'Canceled at' : 'Running'} step '${stepId}'`
@@ -200,14 +247,25 @@
 						{/if}
 					</span>
 				{/key}
-				{#if status == 'error' && errorAction}
+				{#if status == 'error' && !isCanceled && errorAction}
 					{@render errorAction()}
+				{:else if status === 'done' && !isSkipped && !isCanceled && outcome}
+					<span>·</span>
+					{@render outcome()}
 				{/if}
 			</div>
 			<span
-				class={twMerge(slim ? 'text-xs' : 'text-sm', 'transition-all duration-200 ease-in-out')}
+				class={twMerge(
+					slim ? 'text-xs' : 'text-sm',
+					'shrink-0 pl-1 motion-safe:transition-all duration-200 ease-in-out',
+					quiet && errorAction && status === 'error' && !isCanceled && 'sr-only'
+				)}
 			>
-				{percent.current.toFixed(0)}%
+				{#if typeof error === 'number' && !isCanceled && errorAction}
+					{quiet ? 'Top-level step' : 'Step'} {error + 1} of {length}
+				{:else}
+					{percent.current.toFixed(0)}%
+				{/if}
 			</span>
 		</div>
 	{/if}

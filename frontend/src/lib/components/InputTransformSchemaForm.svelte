@@ -2,8 +2,7 @@
 	import type { Schema } from '$lib/common'
 	import { type InputTransform } from '$lib/gen'
 	import { allTrue, type DynamicInput as DynamicInputTypes } from '$lib/utils'
-	import { untrack } from 'svelte'
-	import StepInputsGen from './copilot/StepInputsGen.svelte'
+	import { untrack, type Snippet } from 'svelte'
 	import type { PickableProperties } from './flows/previousResults'
 	import InputTransformForm from './InputTransformForm.svelte'
 	import InputTransformPickers from './InputTransformPickers.svelte'
@@ -34,6 +33,8 @@
 		allowedAiTransforms?: string[] | undefined
 		chatInputEnabled?: boolean
 		workspace?: string | undefined
+		/** Drawn under each input, with its name: the values that input takes. */
+		valueLine?: Snippet<[string]>
 	}
 
 	let {
@@ -53,7 +54,8 @@
 		isAgentTool = false,
 		allowedAiTransforms = isAgentTool ? undefined : [],
 		chatInputEnabled = false,
-		workspace
+		workspace,
+		valueLine = undefined
 	}: Props = $props()
 
 	let ws = $derived(workspace ?? $operatingWorkspace)
@@ -101,30 +103,14 @@
 </script>
 
 <div class="w-full mb-6 {clazz}">
-	<!-- Not offered on a tool: the fields it fills are exactly the ones left empty for the agent
-	     to fill at run time, and filling one rewrites it into an expression, which takes it out of
-	     the schema the model is given. -->
-	{#if enableAi && !isAgentTool}
-		<div class="pt-2">
-			<StepInputsGen
-				{pickableProperties}
-				argNames={keys
-					? keys.filter(
-							(argName) =>
-								Object.keys(schema.properties ?? {}).includes(argName) &&
-								Object.keys(args ?? {}).includes(argName) &&
-								((args[argName].type === 'static' && !args[argName].value) ||
-									(args[argName].type === 'javascript' && !args[argName].expr))
-						)
-					: []}
-				{schema}
-			/>
-		</div>
-	{/if}
 	{#if keys.length > 0}
 		{#each keys as argName, index (argName)}
 			{#if (!filter || filter.includes(argName)) && Object.keys(schema.properties ?? {}).includes(argName)}
-				<ResizeTransitionWrapper class="mt-6" innerClass="w-full" vertical>
+				<ResizeTransitionWrapper
+					class={valueLine ? 'mt-3' : 'mt-6'}
+					innerClass={valueLine ? 'w-full group/argument' : 'w-full'}
+					vertical
+				>
 					<InputTransformForm
 						{previousModuleId}
 						bind:arg={args[argName]}
@@ -153,6 +139,7 @@
 							Object.entries(args ?? {}).filter(([key]) => key !== argName)
 						)}
 					/>
+					{@render valueLine?.(argName)}
 				</ResizeTransitionWrapper>
 			{/if}
 		{/each}

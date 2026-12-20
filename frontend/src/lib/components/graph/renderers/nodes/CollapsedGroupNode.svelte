@@ -9,6 +9,7 @@
 	import FlowStatusWaitingForEvents from '$lib/components/FlowStatusWaitingForEvents.svelte'
 	import { dfs } from '$lib/components/flows/dfs'
 	import { getFlowRunStatusContext } from '../../flowRunStatus.svelte'
+	import { getFlowTestSession } from '$lib/components/flows/testing/flowTestSession.svelte'
 
 	interface Props {
 		data: CollapsedGroupN['data']
@@ -18,6 +19,7 @@
 	let { data, id }: Props = $props()
 
 	const flowRunStatus = getFlowRunStatusContext()
+	const testSession = getFlowTestSession()
 
 	let outlineColorClass = $derived(
 		(NOTE_COLORS[(data.color as NoteColor) ?? NoteColor.BLUE] ?? NOTE_COLORS[NoteColor.BLUE])
@@ -77,27 +79,30 @@
 						<span class="dot">.</span>
 					</div>
 				</div>
-				<div class="rounded-md bg-surface flex items-center justify-center p-2 shadow-md">
-					{#if flowRunStatus?.flowJob?.flow_status?.modules?.[flowRunStatus.flowJob.flow_status?.step]?.type === 'WaitingForEvents'}
-						<FlowStatusWaitingForEvents
-							job={flowRunStatus.flowJob}
-							workspaceId={flowRunStatus.flowJob.workspace_id}
-							isOwner={data.isOwner}
-							light
-						/>
-					{:else if flowRunStatus?.suspendStatus && Object.keys(flowRunStatus.suspendStatus).length > 0}
-						<div class="flex gap-2 flex-col">
-							{#each Object.values(flowRunStatus.suspendStatus) as suspendCount (suspendCount.job.id)}
-								<FlowStatusWaitingForEvents
-									job={suspendCount.job}
-									workspaceId={suspendCount.job.workspace_id}
-									isOwner={data.isOwner}
-									light
-								/>
-							{/each}
-						</div>
-					{/if}
-				</div>
+				<!-- The flow editor answers an approval from its panel, whichever step is open. -->
+				{#if !(testSession && data.editMode)}
+					<div class="rounded-md bg-surface flex items-center justify-center p-2 shadow-md">
+						{#if flowRunStatus?.flowJob?.flow_status?.modules?.[flowRunStatus.flowJob.flow_status?.step]?.type === 'WaitingForEvents'}
+							<FlowStatusWaitingForEvents
+								job={flowRunStatus.flowJob}
+								workspaceId={flowRunStatus.flowJob.workspace_id}
+								isOwner={data.isOwner}
+								light
+							/>
+						{:else if flowRunStatus?.suspendStatus && Object.keys(flowRunStatus.suspendStatus).length > 0}
+							<div class="flex gap-2 flex-col">
+								{#each Object.values(flowRunStatus.suspendStatus) as suspendCount (suspendCount.job.id)}
+									<FlowStatusWaitingForEvents
+										job={suspendCount.job}
+										workspaceId={suspendCount.job.workspace_id}
+										isOwner={data.isOwner}
+										light
+									/>
+								{/each}
+							</div>
+						{/if}
+					</div>
+				{/if}
 			</div>
 		{/if}
 	</div>

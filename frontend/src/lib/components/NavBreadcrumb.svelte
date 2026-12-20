@@ -106,9 +106,9 @@ not this component) — so the lead can run the whole line.
 
 	/** One look for every segment, whichever picker it opens. */
 	const SEGMENT =
-		'flex items-center gap-1 min-w-0 px-1 py-0.5 rounded text-xs font-normal text-primary hover:bg-surface-hover hover:text-emphasis transition-colors'
+		'flex items-center gap-1 min-w-0 min-h-6 px-1 py-0.5 rounded text-xs hover:bg-surface-hover hover:text-emphasis transition-colors'
 	/** The trail up to the last segment: where the thing lives, which the reader scans past. */
-	const LEAD = 'font-normal text-secondary'
+	const LEAD = 'font-normal text-primary'
 	/** The last segment: what the page is about, and the only part of the line with weight. */
 	const LAST = 'font-medium text-emphasis'
 	const ICON = 14
@@ -330,6 +330,7 @@ not this component) — so the lead can run the whole line.
 				{#snippet children({ createMenu })}
 					<Menu
 						bind:this={workspaceMenu}
+						triggerAsChild
 						{createMenu}
 						usePointerDownOutside
 						placement="bottom-start"
@@ -443,6 +444,17 @@ not this component) — so the lead can run the whole line.
 	{#if item}
 		{#if !pathShown}
 			{@render afterNameSlot(measure)}
+		{:else if item.draftLabel}
+			{#snippet draft()}
+				{@render itemKindIcon()}
+				<span class="truncate" style={capStyle('name', measure)}>{item?.draftLabel}</span>
+			{/snippet}
+			{#if !measure && item.pathTrigger}
+				{@render item.pathTrigger(draft, pathSegment)}
+			{:else}
+				<span class={pathSegment}>{@render draft()}</span>
+			{/if}
+			{@render afterNameSlot(measure)}
 		{:else if item.path}
 			{@const shown = shownPathLevels(pathLevels, f)}
 			<!-- The path whole, as one label rather than a row of pickers: it is what a person reads
@@ -534,7 +546,7 @@ not this component) — so the lead can run the whole line.
 				</a>
 			{:else}
 				<span
-					class={twMerge(SEGMENT, LEAD, 'shrink-[999] hover:bg-transparent hover:text-secondary')}
+					class={twMerge(SEGMENT, LEAD, 'shrink-[999] hover:bg-transparent hover:text-primary')}
 				>
 					<span class="truncate">{section.parent}</span>
 				</span>
@@ -632,11 +644,12 @@ not this component) — so the lead can run the whole line.
 		<span
 			class={twMerge('inline-block whitespace-nowrap text-xs', itemIsLast || !item ? LAST : LEAD)}
 			bind:clientWidth={measures.name}
-			>{item?.path
-				? (pathLevels[pathLevels.length - 1] ?? '')
-				: !item && section && !section.kind && !section.content
-					? section.label
-					: ''}</span
+			>{item?.draftLabel ??
+				(item?.path
+					? (pathLevels[pathLevels.length - 1] ?? '')
+					: !item && section && !section.kind && !section.content
+						? section.label
+						: '')}</span
 		>
 	</div>
 {/if}

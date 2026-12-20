@@ -160,7 +160,7 @@
 			<Tab value="history" label="History" />
 		{/if}
 		{#if showCaptures && customUi?.disableTriggerCaptures !== true}
-			<Tab value="captures" label="Trigger captures" />
+			<Tab value="captures" label="Trigger events" />
 		{/if}
 		{#if customUi?.disableTracing !== true}
 			<Tab value="tracing" label="Tracing" />

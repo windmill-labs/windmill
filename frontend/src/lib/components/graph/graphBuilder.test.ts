@@ -3,9 +3,6 @@ import { describe, it, expect, vi } from 'vitest'
 // Mock modules that transitively import CSS/Monaco
 vi.mock('monaco-editor', () => ({}))
 vi.mock('@xyflow/svelte', () => ({}))
-vi.mock('./renderers/nodes/AssetNode.svelte', () => ({
-	assetDisplaysAsOutputInFlowGraph: () => false
-}))
 vi.mock('../modulesTest.svelte', () => ({}))
 
 import { graphBuilder, topologicalSort } from './graphBuilder.svelte'
@@ -24,7 +21,9 @@ const ran = (parent_module: string) =>
 function build(
 	modules: FlowModule[],
 	flowModuleStates: Record<string, GraphModuleState>,
-	expandedSubflows: Record<string, any> = {}
+	expandedSubflows: Record<string, any> = {},
+	options: Partial<Parameters<typeof graphBuilder>[2]> = {},
+	preprocessor: FlowModule | undefined = undefined
 ) {
 	return graphBuilder(
 		buildStructureTree(modules, []),
@@ -37,6 +36,7 @@ function build(
 			selectedId: undefined,
 			path: undefined,
 			newFlow: false,
+			showTriggers: false,
 			cache: false,
 			earlyStop: false,
 			editMode: false,
@@ -45,14 +45,14 @@ function build(
 			individualStepTests: false,
 			showJobStatus: true,
 			flowHasChanged: false,
-			chatInputEnabled: false
+			chatInputEnabled: false,
+			...options
 		},
 		script('failure'),
-		undefined,
+		preprocessor,
 		{} as any,
 		true,
 		false,
-		undefined,
 		undefined,
 		undefined,
 		expandedSubflows,
@@ -63,6 +63,20 @@ function build(
 
 const hasEdge = (edges: { source: string; target: string }[], source: string, target: string) =>
 	edges.some((e) => e.source === source && e.target === target)
+
+it('says how the flow starts on its input node, unless a preprocessor runs in between', () => {
+	const draft = { newFlow: true, path: '', showTriggers: true, insertable: true }
+	const startsOnInput = (nodes: ReturnType<typeof build>['nodes']) =>
+		(nodes.Input?.data as { showTriggers: boolean }).showTriggers
+	const editor = build([], {}, {}, draft).nodes
+	expect(editor.Trigger).toBeUndefined()
+	expect(startsOnInput(editor)).toBe(true)
+	// Outside the editor, a flow with no path has no triggers to tell.
+	expect(startsOnInput(build([], {}, {}, { ...draft, insertable: false }).nodes)).toBe(false)
+	const split = build([], {}, {}, draft, script('preprocessor')).nodes
+	expect(split.Trigger).toBeDefined()
+	expect(startsOnInput(split)).toBe(false)
+})
 
 describe('graphBuilder error handler markers', () => {
 	it("anchors an expanded subflow's error handler to the subflow step that failed", () => {

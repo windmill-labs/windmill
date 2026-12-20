@@ -862,9 +862,9 @@
 						hideSelectedOption={innerWidth < smallScreenWidth}
 						togglableItems={[
 							{
-								label: 'Previews',
+								label: 'Tests',
 								value: 'previews',
-								tooltip: "Previews are jobs that have been started in the editor as 'Tests'"
+								tooltip: 'Tests are runs started from a script or flow editor'
 							},
 							{
 								label: 'Sync',

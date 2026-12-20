@@ -16,6 +16,7 @@
 	const noteEditorContext = getNoteEditorContext()
 
 	const { screenToFlowPosition, getViewport } = useSvelteFlow()
+	const defaultSize = { width: 300, height: 200 }
 
 	let isDrawing = $state(false)
 	let startPosition: XYPosition | null = $state(null)
@@ -24,28 +25,28 @@
 	let contextMenuPosition: XYPosition | null = $state(null)
 
 	function onPointerDown(event: PointerEvent) {
+		if (!event.isPrimary || event.button !== 0 || event.ctrlKey) return
 		// Capture pointer to continue tracking outside the element
 		const target = event.currentTarget as Element
 		target?.setPointerCapture?.(event.pointerId)
 
-		// Use page coordinates as reference
 		rect = target.getBoundingClientRect()
 		startPosition = {
-			x: event.pageX - rect.left,
-			y: event.pageY - rect.top
+			x: event.clientX - rect.left,
+			y: event.clientY - rect.top
 		}
+		endPosition = startPosition
 		isDrawing = true
 	}
 
 	function onPointerMove(event: PointerEvent) {
-		if (event.buttons !== 1) return
+		if (!event.isPrimary || !isDrawing || event.buttons !== 1) return
 
-		// Use page coordinates as reference
 		const target = event.currentTarget as Element
 		rect = target.getBoundingClientRect()
 		endPosition = {
-			x: event.pageX - rect.left,
-			y: event.pageY - rect.top
+			x: event.clientX - rect.left,
+			y: event.clientY - rect.top
 		}
 	}
 
@@ -109,7 +110,7 @@
 		noteEditorContext.noteEditor.addNote({
 			text: '## Note\nDouble click to edit me',
 			position: contextMenuPosition,
-			size: { width: 300, height: 200 },
+			size: defaultSize,
 			color: DEFAULT_NOTE_COLOR,
 			type: 'free',
 			locked: false
@@ -137,7 +138,7 @@
 	]
 
 	const previewNote = $derived(
-		startPosition && endPosition
+		isDrawing && startPosition && endPosition
 			? {
 					position: {
 						x: Math.min(startPosition['x'], endPosition['x']),
@@ -157,7 +158,10 @@
 		class="tool-overlay"
 		onpointerdown={onPointerDown}
 		onpointermove={onPointerMove}
-		onpointerup={onPointerUp}
+		onpointercancel={() => (isDrawing = false)}
+		onpointerup={(event) => {
+			if (event.isPrimary && event.button === 0) onPointerUp()
+		}}
 		oncontextmenu={(e) => {
 			// Capture the position when context menu is triggered
 			const flowPosition = screenToFlowPosition({
@@ -171,9 +175,23 @@
 		}}
 		role="button"
 		tabindex="0"
-		aria-label="Click and drag to create a note, or right-click to add a sticky note"
+		aria-label="Click or drag to add a note. Press Enter to place a note in the center."
 		onkeydown={(e) => {
-			if (e.key === 'Escape') {
+			if (e.key === 'Enter' || e.key === ' ') {
+				e.preventDefault()
+				e.stopPropagation()
+				const bounds = e.currentTarget.getBoundingClientRect()
+				const center = screenToFlowPosition({
+					x: bounds.left + bounds.width / 2,
+					y: bounds.top + bounds.height / 2
+				})
+				contextMenuPosition = {
+					x: center.x - defaultSize.width / 2,
+					y: center.y - yOffset - defaultSize.height / 2
+				}
+				handleAddStickyNote()
+			} else if (e.key === 'Escape') {
+				e.stopPropagation()
 				if (isDrawing) {
 					// Cancel current drawing
 					isDrawing = false

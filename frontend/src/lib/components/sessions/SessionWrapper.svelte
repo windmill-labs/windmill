@@ -46,6 +46,7 @@
 		EllipsisVertical,
 		GitFork,
 		MonitorUp,
+		Workflow,
 		Pencil,
 		Trash2
 	} from 'lucide-svelte'
@@ -632,6 +633,9 @@
 	// A placeholder that wraps grows the composer, so a long summary is cut to keep it on one line.
 	const previewedItemPlaceholder = $derived.by(() => {
 		if (!previewedItem) return undefined
+		if (previewedItem.kind === 'flow' && previewedItem.name === 'Flow draft') {
+			return heldInUse ? 'Ask about this flow…' : 'Describe what you want the flow to do…'
+		}
 		const item = `${previewedItem.kind} ${truncate(previewedItem.name, 24, '…')}`
 		return heldInUse
 			? `Ask about the ${item}, or run it…`
@@ -645,7 +649,23 @@
 	<!-- A session with no message yet, or whose transcript is still loading, keeps its composer
 	     at the bottom, where it stays once the transcript shows, rather than the chat's default
 	     keyboard-shortcut hint, which means nothing here. -->
-	{#snippet sessionEmptyHint()}<div class="flex-1 min-h-0"></div>{/snippet}
+	{#snippet sessionEmptyHint()}
+		<div class="flex-1 min-h-0 overflow-hidden flex items-center justify-center">
+			{#if previewedItem?.kind === 'flow' && !heldInUse && !armedAtInit && !isUnavailable && !session.archived}
+				<div class="flex flex-col items-center text-center gap-2 px-6 max-w-sm">
+					<Workflow size={26} class="text-tertiary" />
+					<div class="font-semibold text-sm text-emphasis break-words max-w-full"
+						>{previewedItem.name}</div
+					>
+					<p class="text-xs text-secondary leading-relaxed">
+						{session.draftPrompt?.trim()
+							? 'Send your request below to start. You can edit and test the draft as you go.'
+							: 'Describe what starts the flow and what you want to happen next.'}
+					</p>
+				</div>
+			{/if}
+		</div>
+	{/snippet}
 
 	{#snippet inputPreface()}
 		<!-- gap-1 (4px) spaces the banners and the changes bar when several
@@ -905,6 +925,7 @@
 
 	<ConfirmationModal
 		open={deleteConfirmOpen}
+		alwaysPortal
 		title="Delete session"
 		confirmationText="Delete"
 		onConfirmed={handleConfirmedDelete}
@@ -956,6 +977,7 @@
 
 	<ConfirmationModal
 		open={archiveConfirmOpen}
+		alwaysPortal
 		title="Archive session"
 		confirmationText="Archive"
 		onConfirmed={handleConfirmedArchive}

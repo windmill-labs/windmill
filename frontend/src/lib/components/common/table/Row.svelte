@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte'
 	import Star from '$lib/components/Star.svelte'
+	import PreviewLink from '../../PreviewLink.svelte'
 	import ItemIcon from './ItemIcon.svelte'
 	import { BellOff } from 'lucide-svelte'
 	import { twMerge } from 'tailwind-merge'
@@ -70,6 +71,7 @@
 		depth?: number
 		badges?: import('svelte').Snippet
 		actions?: import('svelte').Snippet
+		titlePreview?: import('svelte').Snippet
 		customSummary?: import('svelte').Snippet
 		/** Rendered inline right after the title, unlike `badges`, which sit in
 		 * their own column and are hidden below `lg`. */
@@ -106,6 +108,7 @@
 		depth = 0,
 		badges,
 		actions,
+		titlePreview,
 		customSummary,
 		titleBadge,
 		pathDisplay,
@@ -203,12 +206,16 @@
 	{/if}
 
 	{#if href && !inSelectionMode}
-		<a
-			{href}
-			class="min-w-0 grow hover:underline decoration-gray-400 inline-flex items-center gap-4"
-		>
-			{@render rowContent(!rowSelection)}
-		</a>
+		{@const linkClass = 'min-w-0 grow hover:underline decoration-gray-400 inline-flex items-center gap-4'}
+		{#if titlePreview}
+			<PreviewLink {href} class={linkClass} preview={titlePreview}>
+				{@render rowContent(!rowSelection)}
+			</PreviewLink>
+		{:else}
+			<a {href} class={linkClass}>
+				{@render rowContent(!rowSelection)}
+			</a>
+		{/if}
 	{:else}
 		{@render rowContent(!rowSelection)}
 	{/if}
@@ -246,7 +253,7 @@
 			{#if customSummary}
 				<div class="min-w-0">{@render customSummary()}</div>
 			{:else}
-				<span class="truncate" title={summary || displayPath}>
+				<span class="truncate" title={titlePreview && !inSelectionMode ? undefined : summary || displayPath}>
 					{#if marked}
 						{@html marked}
 					{:else}

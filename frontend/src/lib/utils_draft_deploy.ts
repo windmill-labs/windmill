@@ -32,11 +32,14 @@ import {
 	GcpTriggerService,
 	AzureTriggerService,
 	EmailTriggerService,
+	type Flow,
 	type Policy,
+	type UserDraftOverlay,
 	type UserDraftItemKind
 } from '$lib/gen'
 import type { App } from '$lib/components/apps/types'
 import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
+import { apiErrorMessage } from '$lib/utils'
 import type { DeployResult } from '$lib/utils_workspace_deploy'
 import { TRIGGER_RUNTIME_IGNORE } from '$lib/utils_deployable'
 import { deployRawAppDraft } from '$lib/rawAppDeploy'
@@ -54,7 +57,7 @@ import { invalidateWorkspaceDrafts } from '$lib/workspaceDrafts.svelte'
 import { invalidateWorkspaceComparison } from '$lib/workspaceComparison'
 import { setLocalDraftHint } from '$lib/localDraftHints.svelte'
 import { isAdminIn } from '$lib/user'
-import { deployTriggers, type Trigger } from '$lib/components/triggers/utils'
+import { deployTriggers, runnableTriggerDrafts, type Trigger } from '$lib/components/triggers/utils'
 import { saveScheduleFromCfg } from '$lib/components/flows/scheduleUtils'
 import { dropStaleStepLocks } from '$lib/components/flows/staleStepLocks'
 import { saveHttpRouteFromCfg } from '$lib/components/triggers/http/utils'
@@ -71,6 +74,26 @@ import { saveEmailTriggerFromCfg } from '$lib/components/triggers/email/utils'
 import { markAgentWritten } from '$lib/components/flows/agentEditorStore.svelte'
 
 export type DraftKind = UserDraftItemKind
+
+export type FlowTriggerReviewRequest = {
+	kind: 'flow' | 'script'
+	workspace: string
+	destination: string
+	triggers: Trigger[]
+	runnable: Pick<Flow, 'schema' | 'on_behalf_of' | 'on_behalf_of_email'>
+}
+
+/** An empty selection deploys the runnable alone. Canceling leaves its draft intact. */
+export type ReviewFlowTriggers = (
+	request: FlowTriggerReviewRequest
+) => Promise<Trigger[] | undefined>
+
+export type DraftDeployResult = DeployResult & {
+	noop?: boolean
+	canceled?: boolean
+	partial?: 'retained' | 'original'
+	cleanupWarning?: string
+}
 
 /** Kind → "get by path with draft overlay" call, for kinds whose draft is the
  * editor's flat config (all but script/flow/app, handled below). Feature-gated
@@ -467,24 +490,99 @@ export async function fetchDraftBaseStale(
 	}
 }
 
-/**
- * Deploy a script/flow draft's trigger changes the same way the editors do.
- * Scripts and flows can carry `draft_triggers`; the create/update call below
- * deletes the draft row, so without this the saved trigger edits would be
- * silently lost. Uses the shared `deployTriggers` (a throwaway `usedTriggerKinds`
- * store is fine — it only tracks kinds for the editor UI). `isNew` forces each
- * trigger's `script_path` to the deployed path (matches the editors' new path).
- */
-async function deployDraftTriggers(
-	draftTriggers: Trigger[] | undefined,
-	workspace: string,
-	path: string,
-	isNew: boolean
-): Promise<void> {
-	const triggers = (draftTriggers ?? []).filter((t) => t?.draftConfig)
-	if (triggers.length === 0) return
-	const isAdmin = await isAdminIn(workspace)
-	await deployTriggers(triggers, workspace, isAdmin, writable<string[]>([]), path, isNew)
+type RunnableOverlay = UserDraftOverlay & { hash?: string; version_id?: number }
+
+async function reviewDraftTriggers(
+	request: FlowTriggerReviewRequest,
+	review: ReviewFlowTriggers | undefined,
+	original: RunnableOverlay,
+	read: () => Promise<RunnableOverlay>
+): Promise<Trigger[] | DraftDeployResult> {
+	const { kind, destination, triggers } = request
+	if (!triggers.length) return []
+	if (!review) {
+		return {
+			success: false,
+			error: `This ${kind} has draft triggers. Open ${destination} in the ${kind} editor and click Deploy to choose which triggers to deploy with it.`
+		}
+	}
+	const selected = await review(request)
+	if (!selected) return { success: false, canceled: true }
+	const latest = await read()
+	if (
+		latest.draft_saved_at !== original.draft_saved_at ||
+		latest.version_id !== original.version_id ||
+		latest.hash !== original.hash ||
+		(!original.draft_saved_at &&
+			JSON.stringify(latest.draft ?? latest) !== JSON.stringify(original.draft ?? original))
+	) {
+		return {
+			success: false,
+			error: `The ${kind} changed during review. Review it again before deploying.`
+		}
+	}
+	return selected
+}
+
+// Keep the original with skip_draft_deletion until all saves settle. Only a
+// first deployment can leave the draft at a separate storage path. On rename
+// the server moves the draft, and a delete at the old path would follow it.
+export async function keepFailedTriggerDraft(opts: {
+	workspace: string
+	itemKind: 'flow' | 'script'
+	path: string
+	storagePath: string
+	firstDeploy: boolean
+	draft: object
+	failed: Trigger[]
+}) {
+	const { workspace, itemKind, path, storagePath, firstDeploy, draft, failed } = opts
+	const query = { workspace, itemKind, path }
+	const message = `${itemKind === 'flow' ? 'Flow' : 'Script'} ${path} deployed. ${failed.length} ${failed.length === 1 ? 'trigger failed' : 'triggers failed'} to deploy.`
+	invalidateWorkspaceComparison(workspace)
+	// A locked draft can skip an immediate save. Require a confirmed server
+	// write before removing the only copy at the temporary path.
+	let saved = false
+	const unsubscribe = UserDraftDbSyncer.onSaved(query, () => (saved = true))
+	try {
+		const { deployed } = splitOverlay(draft)
+		await UserDraftDbSyncer.save({
+			...query,
+			value: {
+				...deployed,
+				path,
+				draft_path: undefined,
+				draft_only: undefined,
+				draft_base: undefined,
+				version_id: undefined,
+				skip_draft_deletion: undefined,
+				draft_triggers: failed
+			},
+			immediate: true
+		})
+		if (
+			!saved ||
+			UserDraftDbSyncer.getConflict(query).conflict ||
+			UserDraftDbSyncer.getState(query).failureMessage
+		) {
+			throw new Error('Could not save the remaining trigger changes.')
+		}
+		if (firstDeploy && path !== storagePath) {
+			await UserDraftDbSyncer.save({ ...query, path: storagePath, value: null, immediate: true })
+		}
+		return {
+			saved: true,
+			error: `${message} Review the remaining changes in the ${itemKind} draft.`
+		}
+	} catch {
+		return {
+			saved: false,
+			error: `${message} Could not save the remaining changes. Check the original draft before retrying.`
+		}
+	} finally {
+		unsubscribe()
+		invalidateWorkspaceDrafts(workspace)
+	}
 }
 
 function timeOf(date: string | null | undefined): number | undefined {
@@ -510,13 +608,44 @@ export async function deployDraft(
 		onBehalfOf?: { email: string | undefined; permissionedAs: string | undefined }
 		/** Scripts and flows never deployed: create at this path instead of the draft's. */
 		deployPath?: string
+		/** A path chosen in session review applies only to the reviewed draft revision. */
+		expectedFlowDraftAt?: string
+		reviewFlowTriggers?: ReviewFlowTriggers
 	} = {}
-): Promise<DeployResult & { noop?: boolean }> {
+): Promise<DraftDeployResult> {
 	const { draftOnly = false, rawApp = false, deploymentMessage, onBehalfOf, deployPath } = opts
 	const identityOf = (d: { on_behalf_of_email?: string; on_behalf_of?: string }) =>
 		onBehalfOf
 			? { on_behalf_of_email: onBehalfOf.email, on_behalf_of: onBehalfOf.permissionedAs }
 			: { on_behalf_of_email: d.on_behalf_of_email, on_behalf_of: d.on_behalf_of }
+
+	async function deploySelectedTriggers(
+		itemKind: 'flow' | 'script',
+		destination: string,
+		selected: Trigger[],
+		draft: object
+	): Promise<DraftDeployResult | undefined> {
+		if (!selected.length) return
+		const failed = await deployTriggers(
+			selected,
+			workspace,
+			await isAdminIn(workspace),
+			writable<string[]>([]),
+			destination
+		)
+		if (!failed.length) return
+		const { saved, error } = await keepFailedTriggerDraft({
+			workspace,
+			itemKind,
+			path: destination,
+			storagePath: path,
+			firstDeploy: draftOnly,
+			draft,
+			failed
+		})
+		return { success: false, partial: saved ? 'retained' : 'original', error }
+	}
+
 	// Set when the branch found nothing to promote and wrote nothing. Success, because the item is
 	// already at the value a deploy would have left it at and its stale draft state still wants
 	// clearing — but a caller deploying one specific draft it showed the user has to be able to tell
@@ -531,7 +660,8 @@ export async function deployDraft(
 			// has none) and silently drop the draft's files.
 			await deployRawAppDraft(workspace, path, deploymentMessage)
 		} else if (kind === 'script') {
-			const r = (await ScriptService.getScriptByPath({ workspace, path, getDraft: true })) as any
+			const readScript = () => ScriptService.getScriptByPath({ workspace, path, getDraft: true })
+			const r = (await readScript()) as any
 			const d = r.draft ?? r
 			// Drop editor-only / server-managed keys; deploy as a real (non-draft) version.
 			// A draft seeded from the deployed script carries its `lock`, and the backend skips
@@ -544,14 +674,28 @@ export async function deployDraft(
 				...rest
 			} = d
 			const scriptPath = deployPath ?? d.path ?? path
+			const selected = await reviewDraftTriggers(
+				{
+					kind,
+					workspace,
+					destination: scriptPath,
+					triggers: runnableTriggerDrafts(draftTriggers),
+					runnable: { schema: d.schema, ...identityOf(d) }
+				},
+				opts.reviewFlowTriggers,
+				r,
+				readScript
+			)
+			if (!Array.isArray(selected)) return selected
 			// Deploy at the draft's path so a rename in the draft is honored (same as
 			// the editor: createScript at the new path with parent_hash links lineage).
-			await ScriptService.createScript({
+			const newHash = await ScriptService.createScript({
 				workspace,
 				requestBody: {
 					...rest,
 					...identityOf(rest),
 					path: scriptPath,
+					skip_draft_deletion: selected.length > 0 || undefined,
 					parent_hash: r.hash,
 					// The deployed script's: muting applies to it at once, so a draft's copy is stale.
 					// Before the first deploy the draft's is the only one.
@@ -563,11 +707,39 @@ export async function deployDraft(
 					preserve_on_behalf_of: identityOf(rest).on_behalf_of_email ? true : undefined
 				}
 			})
-			// Then deploy any draft trigger edits, so they aren't dropped with the draft.
-			await deployDraftTriggers(draftTriggers, workspace, scriptPath, true)
+			const partial = await deploySelectedTriggers(kind, scriptPath, selected, {
+				...d,
+				...identityOf(d),
+				parent_hash: newHash
+			})
+			if (partial) return partial
 		} else if (kind === 'flow') {
-			const r = (await FlowService.getFlowByPath({ workspace, path, getDraft: true })) as any
-			const d = r.draft ?? r
+			const readFlow = () => FlowService.getFlowByPath({ workspace, path, getDraft: true })
+			const r = await readFlow()
+			if (
+				opts.expectedFlowDraftAt !== undefined &&
+				(!r.no_deployed || r.draft_saved_at !== opts.expectedFlowDraftAt)
+			) {
+				return {
+					success: false,
+					error: 'The flow changed. Reopen the review before deploying.'
+				}
+			}
+			const d = (r.draft ?? r) as Flow & { draft_path?: string; draft_triggers?: Trigger[] }
+			const destination = deployPath ?? d.draft_path ?? d.path ?? path
+			const selected = await reviewDraftTriggers(
+				{
+					kind,
+					workspace,
+					destination,
+					triggers: runnableTriggerDrafts(d.draft_triggers),
+					runnable: { schema: d.schema, ...identityOf(d) }
+				},
+				opts.reviewFlowTriggers,
+				r,
+				readFlow
+			)
+			if (!Array.isArray(selected)) return selected
 			const value = d.value ? structuredClone(d.value) : d.value
 			// With nothing deployed the server fills `r.value` from the draft itself.
 			if (value) dropStaleStepLocks(value, draftOnly || r.no_deployed ? undefined : r.value)
@@ -576,7 +748,9 @@ export async function deployDraft(
 				// user-typed path in `draft_path` (a never-deployed item is parked at a
 				// synthetic `u/{user}/draft_{uuid}` storage key). The URL `path` stays
 				// that storage key.
-				path: deployPath ?? d.draft_path ?? d.path ?? path,
+				path: destination,
+				// A newly chosen path could hold another draft. We clear ours at its storage key.
+				skip_draft_deletion: selected.length > 0 || !!opts.expectedFlowDraftAt || undefined,
 				summary: d.summary ?? '',
 				description: d.description ?? '',
 				value,
@@ -604,13 +778,12 @@ export async function deployDraft(
 			} else {
 				await FlowService.updateFlow({ workspace, path, requestBody })
 			}
-			// Then deploy any draft trigger edits, so they aren't dropped with the draft.
-			await deployDraftTriggers(
-				d.draft_triggers,
-				workspace,
-				deployPath ?? d.draft_path ?? d.path ?? path,
-				draftOnly
-			)
+			const partial = await deploySelectedTriggers(kind, destination, selected, {
+				...d,
+				...identityOf(d),
+				value
+			})
+			if (partial) return partial
 		} else if (kind === 'app') {
 			// `raw_app` is handled above; only visual apps reach here.
 			const r = (await AppService.getAppByPath({ workspace, path, getDraft: true })) as any
@@ -766,7 +939,12 @@ export async function deployDraft(
 			if (!noop && (d.resource_type ?? deployed?.resource_type) === 'ai_agent')
 				markAgentWritten(workspace, d.path ?? path)
 		} else if (kind === 'trigger_schedule') {
-			const { draft: d } = splitOverlay(await OVERLAY_GETTERS.trigger_schedule!(workspace, path))
+			const {
+				draft: d,
+				hasDraft,
+				noDeployed
+			} = splitOverlay(await OVERLAY_GETTERS.trigger_schedule!(workspace, path))
+			if (!hasDraft && !noDeployed) return { success: true, noop: true }
 			// The schedule editor's draft IS the cfg shape `saveScheduleFromCfg`
 			// consumes — same save the editor's Deploy button runs.
 			const ok = await saveScheduleFromCfg({ ...d, path: d.path ?? path }, !draftOnly, workspace)
@@ -803,7 +981,11 @@ export async function deployDraft(
 		// Skipped when nothing was promoted: the read that set `noop` found no draft of this user's to
 		// delete, so the only row this could reach is one written after it — destroying an edit that
 		// was never deployed, and never even listed.
-		if (!noop) {
+		let cleanupWarning: string | undefined
+		if (!noop && kind === 'flow' && opts.expectedFlowDraftAt !== undefined) {
+			const error = await removeFlowDraft(workspace, path)
+			if (error) cleanupWarning = `The flow was deployed, but the original draft remains. ${error}`
+		} else if (!noop) {
 			await UserDraftDbSyncer.save({
 				workspace,
 				itemKind: kind,
@@ -821,10 +1003,11 @@ export async function deployDraft(
 		// For script/flow/app the server-side delete bypasses UserDraftDbSyncer,
 		// so the syncer-owned hint won't auto-clear — clear it explicitly.
 		// (Idempotent: the drawer-kind delete above already cleared it.)
-		setLocalDraftHint(workspace, kind, path, false)
+		if (!cleanupWarning) setLocalDraftHint(workspace, kind, path, false)
+		if (cleanupWarning) return { success: true, cleanupWarning }
 		return noop ? { success: true, noop: true } : { success: true }
 	} catch (e: any) {
-		return { success: false, error: e?.body ?? e?.message ?? String(e) }
+		return { success: false, error: apiErrorMessage(e) }
 	}
 }
 
@@ -867,6 +1050,32 @@ const TRIGGER_SAVERS: Partial<
 		saveEmailTriggerFromCfg(p, cfg, edit, ws, isAdmin, writable<string[]>([]))
 }
 
+// The syncer also resolves for locked and rejected writes. Only a confirmed
+// removal can take the draft out of a session's list.
+async function removeFlowDraft(workspace: string, path: string): Promise<string | undefined> {
+	const query = { workspace, itemKind: 'flow' as const, path }
+	let removed = false
+	const unsubscribe = UserDraftDbSyncer.onAnySaved((event) => {
+		if (event.workspace === workspace && event.itemKind === 'flow' && event.path === path)
+			removed = event.deleted
+	})
+	try {
+		await UserDraftDbSyncer.save({ ...query, value: null, immediate: true })
+		const pending = UserDraftDbSyncer.peekPending(query)
+		if (removed && !pending) return
+		// A refused delete must not retry on page hide. Preserve a newer edit.
+		if (pending?.value === null) UserDraftDbSyncer.dropPending(query)
+		return (
+			UserDraftDbSyncer.getState(query).failureMessage ||
+			'The draft may have changed. Reopen it before trying again.'
+		)
+	} catch (error) {
+		return apiErrorMessage(error)
+	} finally {
+		unsubscribe()
+	}
+}
+
 /**
  * Discard a draft. Draft-only items exist only as a draft-table row, so
  * deleting that row is the whole discard in every case. `save({ value: null })`
@@ -904,10 +1113,21 @@ export async function discardDraft(
 		// so the await resolves after the POST lands — else it resolves at
 		// enqueue time and the invalidate below refetches before the delete,
 		// re-listing the just-discarded draft.
-		await UserDraftDbSyncer.save({ workspace, itemKind: kind, path, value: null, immediate: true })
+		if (kind === 'flow') {
+			const error = await removeFlowDraft(workspace, path)
+			if (error) return { success: false, error }
+		} else {
+			await UserDraftDbSyncer.save({
+				workspace,
+				itemKind: kind,
+				path,
+				value: null,
+				immediate: true
+			})
+		}
 		if (invalidate) invalidateWorkspaceDrafts(workspace)
 		return { success: true }
 	} catch (e: any) {
-		return { success: false, error: e?.body ?? e?.message ?? String(e) }
+		return { success: false, error: apiErrorMessage(e) }
 	}
 }

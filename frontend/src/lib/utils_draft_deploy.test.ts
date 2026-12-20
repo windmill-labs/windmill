@@ -1,5 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { draftBaseIsStale, deployDraft, getDraftDiffValues } from './utils_draft_deploy'
+import {
+	draftBaseIsStale,
+	deployDraft,
+	discardDraft,
+	getDraftDiffValues
+} from './utils_draft_deploy'
 
 vi.mock('$lib/gen', () => ({
 	ScriptService: { getScriptByPath: vi.fn(), createScript: vi.fn() },
@@ -22,7 +27,21 @@ vi.mock('$lib/gen', () => ({
 	EmailTriggerService: {}
 }))
 vi.mock('$lib/userDraftDbSyncer.svelte', () => ({
-	UserDraftDbSyncer: { save: vi.fn(), recordRemoteSync: vi.fn(), onAnySaved: vi.fn() }
+	UserDraftDbSyncer: {
+		save: vi.fn(),
+		recordRemoteSync: vi.fn(),
+		onAnySaved: vi.fn(() => () => {}),
+		peekPending: vi.fn(),
+		dropPending: vi.fn(),
+		onSaved: vi.fn(),
+		getConflict: () => ({}),
+		getState: () => ({})
+	}
+}))
+vi.mock('$lib/user', () => ({ isAdminIn: async () => false }))
+vi.mock('$lib/components/flows/scheduleUtils', () => ({ saveScheduleFromCfg: vi.fn() }))
+vi.mock('$lib/components/triggers/email/utils', () => ({
+	saveEmailTriggerFromCfg: vi.fn().mockResolvedValue(true)
 }))
 vi.mock('$lib/workspaceDrafts.svelte', () => ({ invalidateWorkspaceDrafts: vi.fn() }))
 vi.mock('$lib/workspaceComparison', () => ({ invalidateWorkspaceComparison: vi.fn() }))
@@ -37,6 +56,8 @@ vi.mock('$lib/components/apps/editor/appPolicy', () => ({
 
 import { ScriptService, FlowService, VariableService, ResourceService, AppService } from '$lib/gen'
 import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
+import { saveScheduleFromCfg } from '$lib/components/flows/scheduleUtils'
+import { saveEmailTriggerFromCfg } from '$lib/components/triggers/email/utils'
 import { classicAppDraftParts } from '$lib/appDiffSides'
 
 // draftBaseIsStale compares a draft's base pointer against the deployed head
@@ -70,6 +91,143 @@ describe('draftBaseIsStale', () => {
 	it('no draft on the response → not stale', () => {
 		expect(draftBaseIsStale('script', { hash: 'v2' })).toBe(false)
 		expect(draftBaseIsStale('script', undefined)).toBe(false)
+	})
+})
+
+it('keeps refused flow discards in the session without retrying a delete on leave', async () => {
+	const query = { workspace: 'ws', itemKind: 'flow', path: 'u/me/first' }
+	vi.mocked(UserDraftDbSyncer.peekPending).mockReturnValueOnce({ value: null })
+	expect(await discardDraft('flow', query.path, query.workspace)).toMatchObject({ success: false })
+	expect(UserDraftDbSyncer.dropPending).toHaveBeenCalledWith(query)
+})
+
+describe('flow drafts with trigger changes', () => {
+	const schedule = { type: 'schedule' as const, isDraft: true, draftConfig: { canSave: true } }
+	const email = { type: 'email', isDraft: true, draftConfig: { canSave: true } }
+	const row = {
+		draft: { draft_path: 'f/ops/run', value: { modules: [] }, draft_triggers: [schedule, email] },
+		draft_saved_at: 'first'
+	} as any
+	beforeEach(() => {
+		vi.clearAllMocks()
+		vi.mocked(FlowService.getFlowByPath).mockResolvedValueOnce(row)
+	})
+
+	it('requires review before creating the flow or clearing its draft', async () => {
+		const result = await deployDraft('flow', 'u/me/draft', 'ws', { draftOnly: true })
+		expect(result.error).toContain('flow editor')
+		expect(FlowService.createFlow).not.toHaveBeenCalled()
+		expect(UserDraftDbSyncer.save).not.toHaveBeenCalled()
+	})
+
+	it('distinguishes canceling from explicitly deploying only the flow', async () => {
+		const canceled = await deployDraft('flow', 'u/me/draft', 'ws', {
+			draftOnly: true,
+			reviewFlowTriggers: async () => undefined
+		})
+		expect(canceled).toEqual({ success: false, canceled: true })
+		expect(FlowService.createFlow).not.toHaveBeenCalled()
+		expect(UserDraftDbSyncer.save).not.toHaveBeenCalled()
+
+		vi.mocked(FlowService.getFlowByPath).mockResolvedValueOnce(row).mockResolvedValueOnce(row)
+		const confirmed = await deployDraft('flow', 'u/me/draft', 'ws', {
+			draftOnly: true,
+			reviewFlowTriggers: async () => []
+		})
+		expect(confirmed.success).toBe(true)
+		expect(FlowService.createFlow).toHaveBeenCalledOnce()
+		expect(saveScheduleFromCfg).not.toHaveBeenCalled()
+		expect(saveEmailTriggerFromCfg).not.toHaveBeenCalled()
+	})
+
+	it('refuses to deploy over a save made during review', async () => {
+		vi.mocked(FlowService.getFlowByPath).mockResolvedValueOnce({ ...row, draft_saved_at: 'next' })
+		const result = await deployDraft('flow', 'u/me/draft', 'ws', {
+			reviewFlowTriggers: async ({ triggers }) => triggers
+		})
+		expect(result.success).toBe(false)
+		expect(FlowService.updateFlow).not.toHaveBeenCalled()
+		expect(UserDraftDbSyncer.save).not.toHaveBeenCalled()
+	})
+
+	it('deploys only the chosen triggers at the destination of a new flow', async () => {
+		vi.mocked(FlowService.getFlowByPath).mockResolvedValueOnce(row)
+		await deployDraft('flow', 'u/me/draft', 'ws', {
+			draftOnly: true,
+			reviewFlowTriggers: async ({ triggers }) => triggers.filter((t) => t.type === 'email')
+		})
+		expect(saveScheduleFromCfg).not.toHaveBeenCalled()
+		expect(saveEmailTriggerFromCfg).toHaveBeenCalledWith(
+			'',
+			expect.objectContaining({ script_path: 'f/ops/run' }),
+			false,
+			'ws',
+			false,
+			expect.anything()
+		)
+	})
+
+	it('ignores a stale copy of a standalone schedule after its own draft was discarded', async () => {
+		vi.mocked(FlowService.getFlowByPath)
+			.mockReset()
+			.mockResolvedValueOnce({
+				...row,
+				draft: { ...row.draft, draft_triggers: [{ ...schedule, isDraft: false }] }
+			})
+		const reviewFlowTriggers = vi.fn()
+		const result = await deployDraft('flow', 'f/ops/run', 'ws', { reviewFlowTriggers })
+		expect(result.success).toBe(true)
+		expect(reviewFlowTriggers).not.toHaveBeenCalled()
+		expect(saveScheduleFromCfg).not.toHaveBeenCalled()
+	})
+
+	it('retains only failed trigger changes at the deployed path before clearing the temporary draft', async () => {
+		vi.mocked(FlowService.getFlowByPath).mockResolvedValueOnce(row)
+		vi.mocked(UserDraftDbSyncer.onSaved).mockImplementationOnce((_, confirm) => {
+			vi.mocked(UserDraftDbSyncer.save).mockImplementationOnce(async () => confirm())
+			return () => {}
+		})
+		vi.mocked(saveScheduleFromCfg).mockResolvedValueOnce(false)
+		const result = await deployDraft('flow', 'u/me/draft', 'ws', {
+			draftOnly: true,
+			reviewFlowTriggers: async ({ triggers }) => triggers
+		})
+		expect(result).toMatchObject({
+			success: false,
+			partial: 'retained',
+			error: expect.stringContaining('Flow f/ops/run deployed')
+		})
+		expect(saveEmailTriggerFromCfg).toHaveBeenCalledOnce()
+		expect(vi.mocked(FlowService.createFlow).mock.calls[0][0].requestBody.skip_draft_deletion).toBe(
+			true
+		)
+		expect(UserDraftDbSyncer.save).toHaveBeenNthCalledWith(
+			1,
+			expect.objectContaining({
+				path: 'f/ops/run',
+				value: expect.objectContaining({
+					draft_triggers: [
+						{ ...schedule, draftConfig: { ...schedule.draftConfig, script_path: 'f/ops/run' } }
+					]
+				})
+			})
+		)
+		expect(UserDraftDbSyncer.save).toHaveBeenNthCalledWith(
+			2,
+			expect.objectContaining({ path: 'u/me/draft', value: null })
+		)
+	})
+
+	it('keeps the original if the recovery draft cannot be saved', async () => {
+		vi.mocked(FlowService.getFlowByPath).mockResolvedValueOnce(row)
+		vi.mocked(UserDraftDbSyncer.onSaved).mockReturnValueOnce(() => {})
+		vi.mocked(saveScheduleFromCfg).mockResolvedValueOnce(false)
+		const result = await deployDraft('flow', 'u/me/draft', 'ws', {
+			draftOnly: true,
+			reviewFlowTriggers: async ({ triggers }) => triggers
+		})
+		expect(result).toMatchObject({ success: false, partial: 'original' })
+		expect(UserDraftDbSyncer.save).toHaveBeenCalledOnce()
 	})
 })
 

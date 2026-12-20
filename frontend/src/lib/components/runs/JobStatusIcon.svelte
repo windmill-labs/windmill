@@ -24,7 +24,7 @@
 		/** Its concurrency limit holds the job back. */
 		heldByConcurrency?: boolean
 		/** Why the step the flow is at has not started. */
-		stepWaiting?: 'sleep' | 'concurrency'
+		stepWaiting?: 'sleep' | 'concurrency' | 'suspended'
 	}
 
 	let {
@@ -73,7 +73,7 @@
 		<Badge color="red" {roundedFull} baseClass={roundedFull ? '' : '!px-1.5'}>
 			<X size={14} />
 		</Badge>
-	{:else if 'running' in job && job.running && isSuspended(job)}
+	{:else if 'running' in job && job.running && (isSuspended(job) || stepWaiting === 'suspended')}
 		<Badge color="violet" {roundedFull} baseClass={roundedFull ? '' : '!px-1.5'} title="Suspended">
 			<Hourglass size={14} />
 		</Badge>

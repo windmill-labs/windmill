@@ -2,19 +2,19 @@
 	import { Pane, Splitpanes } from 'svelte-splitpanes'
 	import Disposable from '$lib/components/common/drawer/Disposable.svelte'
 	import FlowEditorPanel from './content/FlowEditorPanel.svelte'
+	import FlowStart from './content/FlowStart.svelte'
 	import { agentEditorTarget, type AgentEditorTarget } from './agentEditorStore.svelte'
 	import AgentEditorModal from './content/AgentEditorModal.svelte'
 	import { repointLinkedAgent } from './linkedAgentDrafts'
 	import FlowModuleSchemaMap from './map/FlowModuleSchemaMap.svelte'
 	import type { OpenInSessionSource } from '$lib/components/sessions/OpenInSessionButton.svelte'
 	import WindmillIcon from '../icons/WindmillIcon.svelte'
-	import { Skeleton } from '../common'
-	import { getContext, onDestroy, onMount, setContext, tick, untrack } from 'svelte'
+	import { Skeleton, TabFade } from '../common'
+	import { getContext, onMount, setContext, tick, untrack } from 'svelte'
 	import { sendUserToast } from '$lib/toast'
 	import type { FlowEditorContext, FlowPanelDetachContext } from './types'
 	import { getOverlayHost } from '$lib/components/common/overlayHost.svelte'
 	import Portal from '$lib/components/Portal.svelte'
-	import { isFlowLevelPanelTarget } from '$lib/components/graph/selectionUtils.svelte'
 	import { useFlowPanelMode } from './flowPanelMode.svelte'
 	import { useFlowPanelPlacementTelemetry } from './flowEditorTelemetry'
 
@@ -33,15 +33,24 @@
 	import type { GraphModuleState } from '../graph'
 	import type { ModulesTestStates } from '../modulesTest.svelte'
 	import type { StateStore } from '$lib/utils'
+	import { collectFlowNodes } from './flowTree'
 	import type { Snippet } from 'svelte'
 	import { Button } from '../common'
-	import { MousePointerClick, X } from 'lucide-svelte'
+	import ToggleButton from '../common/toggleButton-v2/ToggleButton.svelte'
+	import ToggleButtonGroup from '../common/toggleButton-v2/ToggleButtonGroup.svelte'
+	import { X } from 'lucide-svelte'
 	import FlowPanelPlacementPicker from './common/FlowPanelPlacementPicker.svelte'
+	import FlowPanelBreadcrumb from './testing/FlowPanelBreadcrumb.svelte'
+	import FlowRunHistory from './testing/FlowRunHistory.svelte'
+	import ViewedRunBar from './testing/ViewedRunBar.svelte'
+	import ViewedRunGraph from './testing/ViewedRunGraph.svelte'
+	import { FLOW_OVERVIEW_ID } from '../graph/selectionUtils.svelte'
+	import { getFlowTestSession } from './testing/flowTestSession.svelte'
 	import { openSourceInSession } from '$lib/components/sessions/sessionSwitch.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
-	const { flowStore, selectionManager, pathStore, opWorkspace, previewArgs } =
+	const { flowStore, selectionManager, pathStore, opWorkspace, start, previewArgs } =
 		getContext<FlowEditorContext>('FlowEditorContext')
 	const editorStoragePath = getEditorStoragePath()
 	// Flow paths repeat across workspaces, and a session keeps every tab it has visited alive, so two
@@ -69,7 +78,6 @@
 			  })
 			| undefined
 		onDeployTrigger?: (trigger: Trigger) => void
-		onTestUpTo?: ((id: string) => void) | undefined
 		onEditInput?: ((moduleId: string, key: string) => void) | undefined
 		forceTestTab?: Record<string, boolean>
 		highlightArg?: Record<string, string | undefined>
@@ -79,16 +87,11 @@
 		testModuleStates?: ModulesTestStates
 		isOwner?: boolean
 		onTestFlow?: (conversationId?: string) => Promise<string | undefined>
-		isRunning?: boolean
-		onCancelTestFlow?: () => void
 		onOpenPreview?: () => void
-		onHideJobStatus?: () => void
 		individualStepTests?: boolean
 		job?: Job
 		suspendStatus?: StateStore<Record<string, { job: Job; nb: number }>>
 		onDelete?: (id: string) => void
-		flowHasChanged?: boolean
-		previewOpen: boolean
 		graphOverlay?: Snippet
 		/** Allow the step-details pane to open as a modal. Whitelabel embeds turn this off
 		 *  to keep the classic always-docked pane. */
@@ -106,7 +109,6 @@
 		newFlow = false,
 		savedFlow = undefined,
 		onDeployTrigger = () => {},
-		onTestUpTo = undefined,
 		onEditInput = undefined,
 		forceTestTab,
 		highlightArg,
@@ -116,28 +118,78 @@
 		sessionOpen,
 		isOwner,
 		onTestFlow,
-		isRunning,
-		onCancelTestFlow,
 		onOpenPreview,
-		onHideJobStatus,
 		individualStepTests = false,
 		job,
 		suspendStatus,
 		onDelete,
-		flowHasChanged,
-		previewOpen,
 		graphOverlay,
 		modalPanel = true
 	}: Props = $props()
 
+	const testSession = getFlowTestSession()
+	// What the side panel shows, for it to fade in each new one. The settings switch their own tabs
+	// inside one page.
+	const panelPage = $derived.by(() => {
+		const id = selectionManager.getSelectedId()
+		const page =
+			selectionManager.selectedIds.length > 1
+				? 'selection'
+				: id?.startsWith('settings')
+					? 'settings'
+					: id
+		return testSession?.viewing ? `${testSession.job?.id}:${page}` : page
+	})
+	let historyPinned = $state(false)
+	let historyPane = $state<HTMLDivElement>()
+	let historyOverlay = $state<HTMLDivElement>()
+	let historyHost = $state<HTMLDivElement>()
+	let fallbackHistory = $state<HTMLDivElement>()
+
 	let flowModuleSchemaMap: FlowModuleSchemaMap | undefined = $state()
 
-	// 'docked' = normal split pane; 'modal' = graph full-width, panel in a modal opened by
-	// double-clicking a node. The controller resolves it from the user's Auto/Attached/
-	// Detached preference and the width measured below.
-	const panelController = useFlowPanelMode({ enabled: () => modalPanel })
+	// 'docked' = normal split pane; 'modal' = graph full-width, panel in a modal. The controller
+	// resolves it from the user's Auto/Attached/Detached preference and the width measured below.
+	const panelController = useFlowPanelMode({
+		enabled: () => modalPanel,
+		breakpoint: testSession ? 820 : undefined
+	})
 	const panelMode = $derived(panelController.mode)
 	let panelModalOpen = $state(false)
+	const singlePane = $derived(!!testSession && panelMode === 'modal')
+	const welcome = $derived(start?.welcome() ?? false)
+	// Only the empty new-flow screen hides the panel. A flow with steps keeps it docked even with
+	// nothing selected: opening it on the first click would resize and move the graph.
+	const fullCanvas = $derived(welcome)
+	let details = $state(
+		untrack(
+			() =>
+				(newFlow && !sessionScopedManager && !welcome && !flowStore.val.value.modules?.length) ||
+				selectionManager.getSelectedId() !== FLOW_OVERVIEW_ID
+		)
+	)
+	let detailWidth = $state(0)
+	let editorWidth = $state(0)
+	const wide = $derived(
+		!!testSession &&
+			collectFlowNodes(flowStore.val.value).some(
+				({ module: { value } }) =>
+					(value.type === 'branchone' && value.branches.length >= 2) ||
+					(value.type === 'branchall' && value.branches.length >= 3)
+			)
+	)
+	let manualGraphSize = $state<number>()
+	const graphSize = $derived.by(() => {
+		if (!testSession) return panelMode === 'docked' ? 50 : 100
+		if (manualGraphSize) return manualGraphSize
+		if (!editorWidth) return 50
+		const target = Math.min(wide ? 860 : 636, editorWidth - 440)
+		return Math.max(50, Math.min(63, (100 * target) / editorWidth))
+	})
+	function toggleHistory() {
+		historyPinned = !historyPinned
+		if (historyPinned) details = true
+	}
 
 	// Owned by FlowBuilder: this component is inside a `{#key}` that rebuilds it on a reload,
 	// and the crossing count belongs to the editing session rather than to one mount.
@@ -167,50 +219,6 @@
 	const overlayHost = getOverlayHost()
 	const modalHost = $derived(overlayHost?.el())
 
-	// Only nodes that can take the selection, or the modal would open on whatever was
-	// selected before — asset and note nodes are deliberately unselectable.
-	//
-	// The In/Out bar sits inside the node but is a picker of its own: it toggles open and
-	// shut on click, so opening then closing it is a double-click the graph must not read
-	// as "show me this step".
-	function selectableNodeAt(e: MouseEvent): HTMLElement | null {
-		const target = e.target as HTMLElement | null
-		if (target?.closest('[data-prop-picker]')) return null
-		return target?.closest('.svelte-flow__node.selectable') ?? null
-	}
-
-	function openPanelModalFromGraph(e: MouseEvent) {
-		if (selectableNodeAt(e)) {
-			panelModalOpen = true
-		}
-	}
-
-	// A click on the step that is already selected is the second half of "select it, then
-	// show it". Read in the capture phase: by the time the click bubbles here the graph has
-	// applied its own selection, so a first click would look indistinguishable from this.
-	let clickStartedOnSelected = false
-	function noteSelectionBeforeClick(e: MouseEvent) {
-		const node = selectableNodeAt(e)
-		clickStartedOnSelected =
-			Boolean(node?.classList.contains('selected')) && selectionManager.selectedIds.length === 1
-	}
-
-	function openPanelModalIfReselected(e: MouseEvent) {
-		if (clickStartedOnSelected && selectableNodeAt(e)) {
-			panelModalOpen = true
-		}
-	}
-
-	// In modal mode a step's editor is a click or two away but invisible until then —
-	// keep a standing hint whenever the graph is showing (modal closed).
-	const showStepHint = $derived.by(() => panelMode === 'modal' && !panelModalOpen)
-	const stepHintText = $derived.by(() => {
-		const ids = selectionManager.selectedIds
-		return ids.length === 1 && !isFlowLevelPanelTarget(ids[0])
-			? 'Click the selected step to explore its content'
-			: 'Double click a step to explore its content'
-	})
-
 	// When the graph pane is narrow, fall back to a top-centered overlay so the
 	// preview buttons don't overlap the rightmost node ports (matches the dev
 	// page layout).
@@ -219,6 +227,12 @@
 
 	export function isNodeVisible(nodeId: string): boolean {
 		return flowModuleSchemaMap?.isNodeVisible(nodeId) ?? false
+	}
+
+	export function placeNote() {
+		start?.openEditor()
+		details = false
+		flowModuleSchemaMap?.toggleNoteMode()
 	}
 
 	export function enableNotes(): void {
@@ -252,21 +266,23 @@
 		}
 	})
 
-	// Read by graph step items (VirtualItem) to show a per-step "explore" hint on hover,
-	// since in modal mode a step's editor is hidden until a double-click, or a click on the
-	// step that is already selected.
-	setContext<() => boolean>('flowGraphStepExploreHint', () => panelMode === 'modal')
-
 	// The panel's chrome lives inline in its card header (no dedicated row); panels without
 	// a card header get FlowEditor's fallback strip instead, driven by the claim count.
 	let detachClaims = $state(0)
 	setContext<FlowPanelDetachContext>('flowPanelDetach', {
-		claim: () => {
+		claim: (host) => {
 			detachClaims++
-			return () => detachClaims--
+			if (host) historyHost = host
+			return () => {
+				detachClaims--
+				if (historyHost === host) historyHost = undefined
+			}
 		},
 		modalOpen: () => modalPanel && panelMode === 'modal' && panelModalOpen,
-		close: () => (panelModalOpen = false),
+		close: () => {
+			if (singlePane) details = false
+			else panelModalOpen = false
+		},
 		enabled: () => modalPanel,
 		preference: () => panelController.preference,
 		setPreference: (preference) => {
@@ -279,7 +295,8 @@
 			const wasVisible = panelMode === 'docked' || panelModalOpen
 			placementTelemetry.forced(preference, panelMode)
 			panelController.preference = preference
-			panelModalOpen = panelController.mode === 'modal' && wasVisible
+			if (testSession) details = wasVisible
+			else panelModalOpen = panelController.mode === 'modal' && wasVisible
 		}
 	})
 
@@ -307,6 +324,27 @@
 		})
 	})
 
+	async function generateStep({ detail }: CustomEvent<{ moduleId: string; instructions: string }>) {
+		const seedPrompt = stepInstructionsPrompt(detail.moduleId, detail.instructions)
+		// The draft autosave and the session's flow context both pick up the
+		// inserted step through effects. Let them run before flushing or sending.
+		await tick()
+		if (sessionScopedManager) {
+			sessionScopedManager.sendOrQueue(seedPrompt)
+			return
+		}
+		if (!sessionOpen) return
+		try {
+			await openSourceInSession(sessionOpen, {
+				previewParams: { selected: detail.moduleId },
+				seedPrompt,
+				autoSend: true
+			})
+		} catch (e) {
+			sendUserToast(e instanceof Error ? e.message : String(e), true)
+		}
+	}
+
 	// Name the step and draft explicitly. A session can send its first message before
 	// the preview registers the active draft and chat has no implicit current step.
 	function stepInstructionsPrompt(moduleId: string, instructions: string): string {
@@ -317,20 +355,13 @@
 	}
 
 	onMount(() => {
-		if (modalPanel) {
-			selectionManager.setOnSelectIntent((id, opts) => {
-				if (opts?.openPanel === false) return
-				if (panelMode === 'modal' && (opts?.openPanel || isFlowLevelPanelTarget(id))) {
-					panelModalOpen = true
-				}
-			})
-		}
-	})
-
-	onDestroy(() => {
-		if (modalPanel) {
-			selectionManager.setOnSelectIntent(undefined)
-		}
+		const unsubscribe = selectionManager.onSelectIntent((id, opts) => {
+			if (id !== FLOW_OVERVIEW_ID) start?.openEditor()
+			if (opts?.openPanel === false || selectionManager.mode === 'rect-select') return
+			if (testSession) details = true
+			else if (panelMode === 'modal') panelModalOpen = true
+		})
+		return unsubscribe
 	})
 
 	// The docked scroller outlives the selection, so without this a step opens at the scroll
@@ -342,148 +373,243 @@
 </script>
 
 {#snippet panelBody()}
-	<FlowEditorPanel
-		{disabledFlowInputs}
-		{newFlow}
-		{savedFlow}
-		enableAi={!disableAi}
-		on:applyArgs
-		on:testWithArgs
-		{onDeployTrigger}
-		{forceTestTab}
-		{highlightArg}
-		{onTestFlow}
-		{job}
-		{isOwner}
-		{suspendStatus}
-		onOpenDetails={onOpenPreview}
-		{previewOpen}
-		{flowModuleSchemaMap}
-	/>
+	<TabFade key={panelPage} exclusive class="h-full">
+		<FlowEditorPanel
+			on:generateStep={generateStep}
+			{disabledFlowInputs}
+			{newFlow}
+			{savedFlow}
+			enableAi={!disableAi}
+			on:applyArgs
+			{onDeployTrigger}
+			{forceTestTab}
+			{highlightArg}
+			{onTestFlow}
+			{job}
+			{isOwner}
+			{suspendStatus}
+			onOpenDetails={onOpenPreview}
+			{flowModuleSchemaMap}
+		/>
+	</TabFade>
 {/snippet}
 
 <div
-	bind:clientWidth={null, (w) => panelController.measure(w)}
+	bind:clientWidth={
+		null,
+		(w) => {
+			editorWidth = w ?? 0
+			panelController.measure(w)
+		}
+	}
 	id="flow-editor"
-	class={'relative h-full overflow-hidden transition-colors duration-[400ms] ease-linear border-t'}
+	class="relative flex h-full flex-col overflow-hidden border-t"
 >
-	<Splitpanes>
-		<Pane size={panelMode === 'docked' ? 50 : 100} minSize={15} class="h-full relative z-0">
-			<!-- svelte-ignore a11y_no_static_element_interactions -->
-			<div
-				bind:clientWidth={graphPaneWidth}
-				ondblclick={panelMode === 'modal' ? openPanelModalFromGraph : undefined}
-				onpointerdowncapture={panelMode === 'modal' ? noteSelectionBeforeClick : undefined}
-				onclick={panelMode === 'modal' ? openPanelModalIfReselected : undefined}
-				class="grow overflow-hidden bg-gray h-full bg-surface-secondary relative"
+	{#if singlePane && !welcome}
+		<div
+			class="flex shrink-0 flex-wrap items-center justify-between gap-1 border-b bg-surface px-2 py-1"
+		>
+			<ToggleButtonGroup
+				noWFull
+				ariaLabel="Editor view"
+				bind:selected={
+					() => (details ? 'details' : 'graph'), (value) => (details = value === 'details')
+				}
 			>
-				{#if graphOverlay}
-					<div
-						class="absolute z-30 flex gap-2 {compactGraphOverlay
-							? 'top-14 left-1/2 -translate-x-1/2'
-							: 'top-2 right-2'}"
-					>
-						{@render graphOverlay()}
-					</div>
-				{/if}
-				{#if loading}
-					<div class="p-2 pt-10">
-						{#each new Array(6) as _}
-							<Skeleton layout={[[2], 1.5]} />
-						{/each}
-					</div>
-				{:else if flowStore.val.value.modules}
-					<FlowModuleSchemaMap
-						bind:this={flowModuleSchemaMap}
-						controlsPosition={compactGraphOverlay ? 'bottom' : 'top'}
-						{disableStaticInputs}
-						{disableAi}
-						{disableSettings}
-						{smallErrorHandler}
-						{newFlow}
-						{showJobStatus}
-						on:reload
-						on:generateStep={async ({ detail }) => {
-							const seedPrompt = stepInstructionsPrompt(detail.moduleId, detail.instructions)
-							// The draft autosave and the session's flow context both pick up the
-							// inserted step through effects. Let them run before flushing or sending.
-							await tick()
-							if (sessionScopedManager) {
-								sessionScopedManager.sendOrQueue(seedPrompt)
-								return
-							}
-							if (!sessionOpen) return
-							try {
-								await openSourceInSession(sessionOpen, {
-									previewParams: { selected: detail.moduleId },
-									seedPrompt,
-									autoSend: true
-								})
-							} catch (e) {
-								sendUserToast(e instanceof Error ? e.message : String(e), true)
-							}
-						}}
-						{onTestUpTo}
-						{onEditInput}
-						{localModuleStates}
-						{testModuleStates}
-						{showFlowAiButton}
-						{sessionOpen}
-						{isOwner}
-						{onTestFlow}
-						{isRunning}
-						{onCancelTestFlow}
-						{onOpenPreview}
-						{onHideJobStatus}
-						{individualStepTests}
-						flowJob={job}
-						{suspendStatus}
-						{onDelete}
-						{flowHasChanged}
+				{#snippet children({ item })}
+					<ToggleButton
+						value="graph"
+						label="Graph"
+						size="sm"
+						class={editorWidth < 420 ? 'px-1.5' : ''}
+						{item}
 					/>
-				{/if}
+					<ToggleButton
+						value="details"
+						label="Details"
+						size="sm"
+						class={editorWidth < 420 ? 'px-1.5' : ''}
+						{item}
+					/>
+				{/snippet}
+			</ToggleButtonGroup>
+			<ViewedRunBar />
+			<div class="ml-auto flex flex-wrap items-center justify-end gap-1">
+				<FlowRunHistory
+					{historyPane}
+					overlayHost={historyOverlay}
+					compact={editorWidth < 535}
+					onTogglePanel={toggleHistory}
+				/>
+				{@render graphOverlay?.()}
 			</div>
-		</Pane>
-		{#if panelMode === 'docked'}
-			<!-- The wrapper around the panel body scrolls, not the pane: scrolling the pane would
+		</div>
+	{/if}
+	<div
+		class="relative min-h-0 flex-1"
+		class:single={singlePane || fullCanvas}
+		class:details={!fullCanvas && details}
+	>
+		<Splitpanes
+			class={testSession ? 'session-splitter' : ''}
+			on:resize={(event) => (manualGraphSize = event.detail[0]?.size)}
+		>
+			<Pane size={graphSize} minSize={15} class="flow-graph h-full relative z-0">
+				<div
+					inert={!welcome && singlePane && details}
+					bind:clientWidth={graphPaneWidth}
+					class="relative flex h-full flex-col bg-surface-secondary"
+					class:welcome
+					class:overflow-auto={welcome}
+					class:overflow-hidden={!welcome}
+				>
+					{#if loading}
+						<div class="p-2 pt-10">
+							{#each new Array(6) as _}
+								<Skeleton layout={[[2], 1.5]} />
+							{/each}
+						</div>
+					{:else if flowStore.val.value.modules}
+						{#if welcome && start}
+							<FlowStart {start} {disabledFlowInputs} {newFlow} />
+						{/if}
+						<div class={['relative', welcome ? 'mb-auto h-72 shrink-0' : 'min-h-0 flex-1']}>
+							{#if graphOverlay && !testSession && !singlePane && !welcome}
+								<div
+									class="absolute z-30 flex gap-2 {compactGraphOverlay
+										? 'top-14 left-1/2 -translate-x-1/2'
+										: 'top-2 right-2'}"
+								>
+									{@render graphOverlay?.()}
+								</div>
+							{:else if testSession && !singlePane && !welcome}
+								<!-- One row, so the run's label and Test flow wrap rather than overlap on a
+								     narrow graph. -->
+								<div
+									class="pointer-events-none absolute inset-x-2 top-2 z-30 flex flex-wrap items-start justify-end gap-2 [&>*]:pointer-events-auto"
+								>
+									<div class="mr-auto min-w-0"><ViewedRunBar /></div>
+									{@render graphOverlay?.()}
+								</div>
+							{/if}
+							<FlowModuleSchemaMap
+								bind:this={flowModuleSchemaMap}
+								controlsPosition={testSession || compactGraphOverlay ? 'bottom' : 'top'}
+								{disableStaticInputs}
+								{disableAi}
+								{disableSettings}
+								{smallErrorHandler}
+								{newFlow}
+								{showJobStatus}
+								on:reload
+								on:generateStep={generateStep}
+								{onEditInput}
+								{localModuleStates}
+								{testModuleStates}
+								{showFlowAiButton}
+								{sessionOpen}
+								{isOwner}
+								{individualStepTests}
+								flowJob={job}
+								{suspendStatus}
+								{onDelete}
+							/>
+							<!-- Over the editor's graph rather than in its place: the step tests its
+							     nodes run must go on. -->
+							{#if testSession?.viewing}
+								<div class="absolute inset-0 z-20">
+									<ViewedRunGraph workspace={editorWorkspace} />
+								</div>
+							{/if}
+						</div>
+					{/if}
+				</div>
+			</Pane>
+			{#if panelMode === 'docked' || testSession}
+				<!-- The wrapper around the panel body scrolls, not the pane: scrolling the pane would
 			     carry the placement strip away. A panel with its own scrolling must fill the wrapper
 			     exactly, or a second scrollbar appears. `!` because splitpanes' own `overflow: auto`
 			     rule has equal specificity and wins on cascade order. -->
-			<Pane class="relative z-10 !overflow-hidden" size={50} minSize={20}>
-				{#if loading}
-					<div class="w-full h-full">
-						<div class="block m-auto pt-40 w-10">
-							<WindmillIcon height="40px" width="40px" spin="fast" />
-						</div>
-					</div>
-				{:else}
-					<div class="flex h-full flex-col">
-						<!-- Fallback for panels without a card header hosting the placement
-						     picker: a slim strip so moving the panel stays reachable. Toggled
-						     around a stable panelBody — re-parenting it would re-mount
-						     the claiming header and loop. -->
-						{#if modalPanel && detachClaims === 0}
-							<div class="flex items-center justify-end border-b px-1">
-								<FlowPanelPlacementPicker variant="header" />
+				<Pane
+					class="flow-details relative z-10 !overflow-hidden"
+					size={100 - graphSize}
+					minSize={20}
+				>
+					<div
+						class="h-full bg-surface"
+						bind:clientWidth={detailWidth}
+						inert={fullCanvas || (singlePane && !details)}
+					>
+						{#if loading}
+							<div class="w-full h-full">
+								<div class="block m-auto pt-40 w-10">
+									<WindmillIcon height="40px" width="40px" spin="fast" />
+								</div>
 							</div>
+						{:else if !welcome}
+							<Splitpanes horizontal={detailWidth > 0 && detailWidth < 550}>
+								<Pane class="!overflow-hidden" minSize={50}>
+									<div class="flex h-full flex-col">
+										{#if testSession}
+											<div
+												class="flex shrink-0 items-center gap-1 px-4 py-2"
+												class:hidden={!!historyHost}
+											>
+												{#if !historyHost}
+													<FlowPanelBreadcrumb />
+													<span class="mr-auto text-sm font-semibold text-emphasis">Flow</span>
+												{/if}
+												<div bind:this={fallbackHistory}></div>
+											</div>
+											{#if !singlePane}
+												<FlowRunHistory
+													{historyPane}
+													overlayHost={historyOverlay}
+													triggerHost={historyHost ?? fallbackHistory}
+													compact={detailWidth < 480}
+													onTogglePanel={toggleHistory}
+												/>
+											{/if}
+										{/if}
+										<!-- Fallback for panels without a card header hosting the placement
+								     picker: a slim strip so moving the panel stays reachable. Toggled
+								     around a stable panelBody — re-parenting it would re-mount
+								     the claiming header and loop. -->
+										{#if modalPanel && !testSession && detachClaims === 0}
+											<div class="flex items-center justify-end border-b px-1">
+												<FlowPanelPlacementPicker variant="header" />
+											</div>
+										{/if}
+										<div class="min-h-0 flex-1 overflow-auto" {@attach scrollToTopOnSelect}>
+											{@render panelBody()}
+										</div>
+									</div>
+								</Pane>
+								{#if testSession && historyPinned}
+									<Pane
+										class="!overflow-hidden"
+										bind:size={testSession.runsPaneSize}
+										minSize={25}
+										maxSize={50}
+									>
+										<div class="h-full" bind:this={historyPane}></div>
+									</Pane>
+								{/if}
+							</Splitpanes>
 						{/if}
-						<div class="min-h-0 flex-1 overflow-auto" {@attach scrollToTopOnSelect}>
-							{@render panelBody()}
-						</div>
 					</div>
-				{/if}
-			</Pane>
+				</Pane>
+			{/if}
+		</Splitpanes>
+		{#if testSession}
+			<!-- `overflow-clip` rather than hidden: the closed run history waits past the right edge,
+			     and a scroll container here would let scrollIntoView bring it in. -->
+			<div
+				class="pointer-events-none absolute inset-0 z-40 overflow-clip"
+				bind:this={historyOverlay}
+			></div>
 		{/if}
-	</Splitpanes>
-
-	{#if showStepHint}
-		<div
-			class="pointer-events-none absolute bottom-2 left-3 z-30 flex items-center gap-1.5 text-xs text-hint"
-		>
-			<MousePointerClick size={13} />
-			{stepHintText}
-		</div>
-	{/if}
+	</div>
 </div>
 
 <!-- Portalled out of `#flow-editor` so the modal covers the chrome around the editor
@@ -543,3 +669,24 @@
 	owns={(t) => t.host?.flowPath === $pathStore && targetWorkspace(t) === editorWorkspace}
 	onRenamed={(from, to) => repointLinkedAgent(flowStore.val.value, from, to)}
 />
+
+<style>
+	.welcome :global(.wm-flow-controls) {
+		display: none;
+	}
+
+	/* Keep the editor mounted while switching panes so code, field edits and pan survive. */
+	.single > :global(.splitpanes > .splitpanes__splitter) {
+		display: none;
+	}
+	.single > :global(.splitpanes > .flow-graph),
+	.single > :global(.splitpanes > .flow-details) {
+		position: absolute;
+		inset: 0;
+		width: 100% !important;
+	}
+	.single.details > :global(.splitpanes > .flow-graph),
+	.single:not(.details) > :global(.splitpanes > .flow-details) {
+		visibility: hidden;
+	}
+</style>

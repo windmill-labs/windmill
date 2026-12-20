@@ -4,15 +4,17 @@
 	import FlowModuleWrapper from './FlowModuleWrapper.svelte'
 	import { moduleSlot, savedModuleById } from '../moduleSlot'
 	import FlowSettings from './FlowSettings.svelte'
+	import FlowStart from './FlowStart.svelte'
 	import FlowInput from './FlowInput.svelte'
 	import FlowFailureModule from './FlowFailureModule.svelte'
+	import FlowCard from '../common/FlowCard.svelte'
+	import FlowErrorHandlerItem from '../map/FlowErrorHandlerItem.svelte'
 	import FlowEnvironmentVariables from './FlowEnvironmentVariables.svelte'
 	import type { FlowModule, Flow, Job } from '$lib/gen'
 	import FlowPreprocessorModule from './FlowPreprocessorModule.svelte'
-	import type { TriggerContext } from '$lib/components/triggers'
 	import { insertNewPreprocessorModule } from '../flowStateUtils.svelte'
 	import TriggersEditor from '../../triggers/TriggersEditor.svelte'
-	import { handleSelectTriggerFromKind, type Trigger } from '$lib/components/triggers/utils'
+	import type { Trigger } from '$lib/components/triggers/utils'
 	import { computeMissingInputWarnings } from '../missingInputWarnings'
 	import FlowResult from './FlowResult.svelte'
 	import ExpandedSubflowStep from './ExpandedSubflowStep.svelte'
@@ -23,6 +25,11 @@
 		locateModules,
 		areContiguousSiblings
 	} from '../multiSelectUtils'
+	import { FLOW_OVERVIEW_ID } from '$lib/components/graph/selectionUtils.svelte'
+	import FlowRunOverview from '../testing/FlowRunOverview.svelte'
+	import ViewedRunStep from '../testing/ViewedRunStep.svelte'
+	import { getFlowTestSession } from '../testing/flowTestSession.svelte'
+	import { findModuleInFlow } from '../flowTree'
 
 	interface Props {
 		noEditor?: boolean
@@ -66,12 +73,14 @@
 
 	const editor = getContext<FlowEditorContext>('FlowEditorContext')
 	const {
+		start,
 		selectionManager,
 		flowStore,
 		flowStateStore,
 		flowInputsStore,
 		pathStore,
 		initialPathStore,
+		deployedPath,
 		fakeInitialPath,
 		previewArgs,
 		flowInputEditorState,
@@ -80,8 +89,9 @@
 
 	const selectedId = $derived(selectionManager.getSelectedId())
 
-	const { showCaptureHint, triggersState, triggersCount } =
-		getContext<TriggerContext>('TriggerContext')
+	// Undefined on the dev pages, which mount this panel outside a flow editor: with no run to
+	// show, nothing selected opens the settings there.
+	const testSession = getFlowTestSession()
 
 	function checkDup(modules: FlowModule[]): string | undefined {
 		let seenModules: string[] = []
@@ -108,7 +118,15 @@
 	)
 </script>
 
-{#if selectionManager && selectionManager.selectedIds.length > 1}
+{#if testSession?.viewing}
+	<!-- A run opened from Run history: its steps as they ran, and everything else as the run. -->
+	{@const ran = testSession.job?.raw_flow}
+	{#if selectedId && ran && findModuleInFlow(ran, selectedId)}
+		<ViewedRunStep stepId={selectedId} {noEditor} />
+	{:else}
+		<FlowRunOverview {noEditor} />
+	{/if}
+{:else if selectionManager && selectionManager.selectedIds.length > 1}
 	<FlowSelectionPanel
 		{selectionManager}
 		{noEditor}
@@ -119,27 +137,46 @@
 		{canMoveSelected}
 		resolvedCount={resolvedModuleIds.length}
 	/>
-{:else if selectedId?.startsWith('settings')}
+{:else if selectedId === FLOW_OVERVIEW_ID && testSession}
+	{#if start && !noEditor && !testSession.runId && (newFlow || !testSession.hasInputs) && !flowStore.val.value.chat_input_enabled && !flowStore.val.value.modules.length}
+		<FlowStart {start} {disabledFlowInputs} {newFlow} />
+	{:else}
+		<FlowRunOverview {noEditor} disabledInputs={disabledFlowInputs} />
+	{/if}
+{:else if selectedId?.startsWith('settings') || selectedId === FLOW_OVERVIEW_ID}
 	<FlowSettings {enableAi} {noEditor} {selectedId} {newFlow} />
+{:else if selectedId === 'Input' && testSession && !flowStore.val.value.chat_input_enabled}
+	<!-- Flow details holds the inputs, fields and test values, in its Inputs row. A chat flow's
+	     inputs keep their own panel, beside its chat. -->
+	<FlowRunOverview {noEditor} disabledInputs={disabledFlowInputs} openInputs />
 {:else if selectedId === 'Input'}
-	<FlowInput
-		{noEditor}
-		disabled={disabledFlowInputs}
-		on:openTriggers={(ev) => {
-			selectionManager.selectId('Trigger', { openPanel: true })
-			handleSelectTriggerFromKind(triggersState, triggersCount, savedFlow?.path, ev.detail.kind)
-			showCaptureHint.set(true)
-		}}
-		on:applyArgs
-		{onTestFlow}
-		{previewOpen}
-	/>
+	{#key testSession?.inputRevision}
+		<FlowInput {noEditor} disabled={disabledFlowInputs} on:applyArgs {onTestFlow} {previewOpen} />
+	{/key}
 {:else if selectedId === 'Result'}
-	<FlowResult {noEditor} {job} {isOwner} {suspendStatus} {onOpenDetails} />
+	{#if testSession?.visibleRunId}
+		<FlowRunOverview {noEditor} />
+	{:else if testSession}
+		<FlowResult {noEditor} />
+	{:else}
+		<FlowResult {noEditor} {job} {isOwner} {suspendStatus} {onOpenDetails} />
+	{/if}
 {:else if selectedId === 'constants'}
 	<FlowEnvironmentVariables {noEditor} />
 {:else if selectedId === 'failure'}
-	<FlowFailureModule {noEditor} savedModule={savedFlow?.value.failure_module} />
+	{#if testSession && !noEditor && !flowStore.val.value.failure_module}
+		<FlowCard
+			{noEditor}
+			title="Error handler"
+			subtitle="Choose a script to run if this flow fails."
+		>
+			<div class="h-full min-h-0 px-4 py-2">
+				<FlowErrorHandlerItem inline small disableAi={!enableAi} on:generateStep />
+			</div>
+		</FlowCard>
+	{:else}
+		<FlowFailureModule {noEditor} savedModule={savedFlow?.value.failure_module} />
+	{/if}
 {:else if selectedId === 'preprocessor'}
 	<FlowPreprocessorModule {noEditor} savedModule={savedFlow?.value.preprocessor_module} />
 {:else if selectedId === 'Trigger'}
@@ -151,17 +188,10 @@
 			selectionManager.selectId('preprocessor')
 		}}
 		on:updateSchema={(e) => {
-			const { payloadData, redirect } = e.detail
-			if (payloadData) {
-				previewArgs.val = JSON.parse(JSON.stringify(payloadData))
-			}
-			if (redirect) {
-				selectionManager.selectId('Input')
-				$flowInputEditorState.selectedTab = 'captures'
-				$flowInputEditorState.payloadData = payloadData
-			}
+			const { payloadData, action } = e.detail
+			$flowInputEditorState = { action, payloadData }
+			selectionManager.selectId('Input')
 		}}
-		on:testWithArgs
 		currentPath={$pathStore}
 		initialPath={$initialPathStore}
 		{fakeInitialPath}
@@ -171,10 +201,11 @@
 		hasPreprocessor={!!flowStore.val.value.preprocessor_module}
 		canHavePreprocessor={true}
 		args={previewArgs.val}
-		isDeployed={savedFlow && !savedFlow?.draft_only}
+		isDeployed={deployedPath ? !!deployedPath() : !!savedFlow && !newFlow && !savedFlow.draft_only}
 		schema={flowStore.val.schema}
 		{onDeployTrigger}
 		chatMode={!!flowStore.val.value.chat_input_enabled}
+		noList={!!testSession}
 	/>
 {:else if selectedId?.startsWith('subflow:')}
 	<ExpandedSubflowStep

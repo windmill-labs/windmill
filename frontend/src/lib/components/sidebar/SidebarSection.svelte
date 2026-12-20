@@ -216,8 +216,7 @@ A fold is a layout the reader keeps, so reaching a folded section's items never 
 										<!-- The collapsed rail shows no title on the row, so its menu does. -->
 										{#if isCollapsed}
 											<div class="flex flex-row items-center h-7 pl-2">
-												<span
-													class="flex-1 truncate text-secondary text-[0.5rem] font-normal uppercase"
+												<span class="flex-1 truncate text-primary text-2xs font-normal"
 													>{title}</span
 												>
 											</div>
@@ -251,9 +250,7 @@ A fold is a layout the reader keeps, so reaching a folded section's items never 
 				<!-- Outside the row's control, which is a different element folded and unfolded (melt's
 					     inline-block trigger, or a Button): the title stays one element, placed the same. -->
 				<span class="pointer-events-none absolute inset-y-0 left-2 right-7 flex items-center gap-2">
-					<span class="truncate uppercase text-[0.5rem] leading-3 font-normal text-secondary"
-						>{title}</span
-					>
+					<span class="truncate text-2xs leading-3 font-normal text-primary">{title}</span>
 					{#if showStatus && status}
 						<SessionStatusDot {status} isFork={false} />
 					{:else if notify && (isFolded || disabled)}

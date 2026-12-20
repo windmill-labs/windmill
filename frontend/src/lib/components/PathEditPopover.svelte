@@ -81,7 +81,7 @@ follow.
 		onBehalfOfEmail,
 		penVisibility = 'hover',
 		label,
-		triggerClass = 'inline-flex items-center gap-1.5 min-w-0 max-w-full px-1 py-0.5 rounded cursor-pointer text-left hover:bg-surface-hover transition-colors',
+		triggerClass = 'inline-flex min-h-6 items-center gap-1.5 min-w-0 max-w-full px-1 py-0.5 rounded cursor-pointer text-left hover:bg-surface-hover transition-colors',
 		focusField = 'summary',
 		snapshotPath = $bindable(),
 		error = $bindable()
@@ -124,7 +124,7 @@ follow.
 	placement="bottom-start"
 	contentClasses="p-4"
 	class={triggerClass}
-	triggerAttrs={{ title: penLabel, 'aria-label': penLabel }}
+	triggerAttrs={{ title: penLabel, 'aria-label': label ? undefined : penLabel }}
 	usePointerDownOutside
 	excludeSelectors=".drawer"
 	disableFocusTrap
@@ -141,12 +141,13 @@ follow.
 			<!-- The name is the affordance; a pen next to it would be a second one for the same
 			     click, and the band keeps its line quiet. -->
 			{@render label()}
+			<span class="sr-only">{penLabel}</span>
 		{:else}
 			<PathEditPen label={penLabel} visibility={penVisibility} {open} />
 		{/if}
 	{/snippet}
 	{#snippet content()}
-		<div class="flex flex-col gap-6 w-[480px]">
+		<div class="flex flex-col gap-6 w-[480px]" class:max-w-full={kind === 'flow'}>
 			<!-- The summary first: it is the name a reader sees, and the path below is where that
 			     name lives. -->
 			{#if summaryEditable}

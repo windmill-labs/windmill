@@ -4,6 +4,8 @@
 	import type { ResultN } from '../../graphBuilder.svelte'
 	import { getGraphContext } from '../../graphContext'
 	import { getFlowRunStatusContext } from '../../flowRunStatus.svelte'
+	import { getFlowTestSession } from '$lib/components/flows/testing/flowTestSession.svelte'
+	import { currentFlowPreview } from '../../flowEndpointLabel'
 
 	interface Props {
 		data: ResultN['data']
@@ -12,15 +14,24 @@
 
 	let { data, id }: Props = $props()
 
-	const { selectionManager } = getGraphContext()
+	const graph = getGraphContext()
+	const { selectionManager } = graph
 	const flowRunStatus = getFlowRunStatusContext()
+	const session = getFlowTestSession()
+
+	const resultValue = $derived(
+		graph.showResultValues && (data.showJobStatus || graph.runView)
+			? currentFlowPreview(flowRunStatus?.flowJob, data.editMode ? session : undefined)
+			: undefined
+	)
 </script>
 
 <NodeWrapper enableSourceHandle={false}>
 	{#snippet children({ darkMode })}
 		<VirtualItem
 			id={'Result'}
-			label={'Result'}
+			label="Flow result"
+			outputPreview={resultValue}
 			selectable={true}
 			selected={selectionManager && selectionManager.isNodeSelected(id)}
 			hideId={true}

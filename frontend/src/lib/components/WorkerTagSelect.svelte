@@ -7,6 +7,8 @@
 	import Select from './select/Select.svelte'
 	import { safeSelectItems } from './select/utils.svelte'
 	import { Button } from './common'
+	import Disposable from './common/drawer/Disposable.svelte'
+	import { overlayShown } from './common/overlayHost.svelte'
 	import { RotateCw } from 'lucide-svelte'
 	import { sendUserToast } from '$lib/toast'
 	import Popover from './Popover.svelte'
@@ -158,6 +160,7 @@
 	})
 
 	let open = $state(false)
+	const shown = overlayShown()
 
 	loadDevWorkspaceTagSuffix()
 	let devSuffix = $derived(
@@ -188,6 +191,12 @@
 		{/if}
 	{/if}
 {/snippet}
+
+<!-- The flow editor checks the overlay stack before clearing the step on Escape or running a test. -->
+{#if open && !disabled && shown()}
+	<Disposable bind:open />
+{/if}
+
 <div class="flex gap-1 items-center relative" title={tag || undefined}>
 	{#if !noLabel}
 		<div class="text-primary text-xs">{placeholder ?? 'tag'}</div>

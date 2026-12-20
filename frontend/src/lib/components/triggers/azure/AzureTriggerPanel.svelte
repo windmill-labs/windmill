@@ -57,8 +57,7 @@
 					</Alert>
 				{:else}
 					<Description link="https://www.windmill.dev/docs/core_concepts/azure_triggers">
-						Azure Event Grid triggers execute scripts and flows in response to events from Azure
-						Event Grid (basic) or Event Grid Namespaces (push or pull).
+						Run this {isFlow ? 'flow' : 'script'} for each event from Azure Event Grid.
 					</Description>
 				{/if}
 			{/snippet}

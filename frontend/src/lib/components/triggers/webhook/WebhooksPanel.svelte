@@ -33,16 +33,16 @@
 
 <HighlightTheme />
 
-<Section label={agent ? 'API' : 'Webhooks'} class="flex flex-col gap-4">
+<!-- Whatever hosts a runnable's webhook already names it: the triggers panel, the drawer title. -->
+<Section label={agent ? 'API' : undefined} headless={!agent} class="flex flex-col gap-4">
 	<Description link="https://www.windmill.dev/docs/core_concepts/webhooks">
 		{#if agent}
 			Call the agent from your own code or app. Each request starts a run{chat
 				? ', and a memory_id keeps the conversation going'
 				: ''}. Secure it with a token that can only run this agent.
 		{:else}
-			Webhooks trigger scripts or flows via HTTP requests. Each webhook can be configured to run
-			synchronously or asynchronously. You can secure webhooks using tokens with specific
-			permissions.
+			Run this {isFlow ? 'flow' : 'script'} from any app with an HTTP request. Each request needs a token
+			and starts a run.
 		{/if}
 	</Description>
 	{#if newItem}

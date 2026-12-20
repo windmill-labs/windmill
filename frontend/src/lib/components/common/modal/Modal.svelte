@@ -20,6 +20,7 @@
 
 	const bubble = createBubbler()
 	import { createEventDispatcher, untrack } from 'svelte'
+	import { createDialogFocus } from '$lib/attachments/focusDialog'
 	import { fade } from 'svelte/transition'
 	import Button from '../button/Button.svelte'
 	import { twMerge } from 'tailwind-merge'
@@ -55,6 +56,8 @@
 		 * can see the key at all.
 		 */
 		enterConfirms?: boolean
+		/** Keep keyboard navigation in a dialog without interfering with portalled popovers. */
+		manageFocus?: boolean
 		/** Make the dialog fill the height it is anchored to and lay its body out as a flex
 		 * column, so content can size itself with `h-full` / `flex-1 min-h-0`. Off by default:
 		 * the dialog otherwise hugs its content, and percentage heights inside it do not
@@ -93,6 +96,7 @@
 		fitHeight = false,
 		paginated = false,
 		enterConfirms = true,
+		manageFocus = false,
 		minZIndex = undefined,
 		titleBadge,
 		levelBadge,
@@ -137,6 +141,8 @@
 			open ? disposable?.openDrawer() : disposable?.closeDrawer()
 		})
 	})
+
+	const focusDialog = createDialogFocus(hostActive, () => !!disposable?.isTopmost())
 
 	function onKeyDown(event: KeyboardEvent) {
 		// Hidden hosts stay mounted and still receive window keys — see overlayHost.
@@ -205,6 +211,8 @@
 						class="{posClass} top-0 bottom-0 left-0 right-0"
 						style="z-index: {zIndex}"
 						role="dialog"
+						aria-label={title}
+						{@attach manageFocus ? focusDialog : undefined}
 						tabindex="-1"
 					>
 						<div

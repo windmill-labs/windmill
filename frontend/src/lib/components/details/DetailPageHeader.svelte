@@ -240,11 +240,12 @@
 		}))
 	])
 
-	// The session button goes right before the page's main action, the last bar button (Edit), and
-	// before Share too when Share sits beside it, so the two stay together.
-	const sessionAt = $derived(
-		barButtons.length - (barButtons.length >= 2 && barButtons.at(-2) === shareButton ? 2 : 1)
-	)
+	// The session button goes before Share, which sits before Edit, so the page's main actions stay
+	// together at the end; with Share folded away, right before the last bar button.
+	const sessionAt = $derived.by(() => {
+		const share = shareButton ? barButtons.indexOf(shareButton) : -1
+		return share === -1 ? barButtons.length - 1 : share
+	})
 
 	function dropdownItemsOf(host: MainButton) {
 		const items = buttons

@@ -1,12 +1,13 @@
 import type { FlowModule, OpenFlow, PathScript, RawScript, Script } from '$lib/gen'
 import { type Edge } from '@xyflow/svelte'
 import { getAllModules, getDependeeAndDependentComponents } from '../flows/flowExplorer'
+import { isAuthoredStep } from '../flows/flowTree'
 import { dfsByModule } from '../flows/previousResults'
 import { defaultIfEmptyString } from '$lib/utils'
 import type { GraphModuleState } from './model'
+import { routePoint } from './renderers/edges/edgeRunClass'
 import type { SelectIntentOptions } from './selectionUtils.svelte'
 import { getFlowModuleAssets, type AssetWithAltAccessType } from '../assets/lib'
-import { assetDisplaysAsOutputInFlowGraph } from './renderers/nodes/AssetNode.svelte'
 import type { ModulesTestStates, ModuleTestState } from '../modulesTest.svelte'
 import type { ModuleActionInfo } from '$lib/components/flows/flowDiff'
 import {
@@ -65,7 +66,7 @@ export type GraphEventHandlers = {
 		agentPath?: string
 		isPreprocessor?: boolean
 	}) => void
-	deleteBranch: (detail: { id: string; index: number }, label: string) => void
+	deleteBranch: (detail: { id: string; index: number }) => void
 	select: (mod: string | FlowModule, opts?: SelectIntentOptions) => void
 	delete: (detail: { id: string }, label: string) => void
 	/** Drop a node that only mirrors run state (the error handler marker). Never edits the flow. */
@@ -143,8 +144,6 @@ export type FlowNode =
 	| SubflowBoundN
 	| NoBranchN
 	| TriggerN
-	| AssetN
-	| AssetsOverflowedN
 	| AiToolN
 	| NewAiToolN
 	| CollapsedGroupN
@@ -157,6 +156,11 @@ export type InputN = {
 	data: {
 		eventHandlers: GraphEventHandlers
 		hasPreprocessor: boolean
+		/** The node also says how the flow starts: no trigger node sits above it. */
+		showTriggers: boolean
+		/** For a viewer that has the flow but not its editor: the input names to list. */
+		inputNames?: string[]
+		newFlow: boolean
 		insertable: boolean
 		disableAi: boolean
 		cache: boolean
@@ -212,6 +216,8 @@ export type BranchAllStartN = {
 		eventHandlers: GraphEventHandlers
 		insertable: boolean
 		branchOne: boolean
+		/** The rightmost branch, after which a new branch is added. */
+		lastBranch: boolean
 	}
 }
 
@@ -219,6 +225,7 @@ export type BranchAllEndN = {
 	type: 'branchAllEnd'
 	data: {
 		id: string
+		branch: FlowModule
 		eventHandlers: GraphEventHandlers
 	}
 }
@@ -254,16 +261,15 @@ export type ResultN = {
 	}
 }
 
+/** Drawn by the for loop's start node, so it carries the same data. */
 export type WhileLoopStartN = {
 	type: 'whileLoopStart'
-	data: {
-		eventHandlers: GraphEventHandlers
-	}
+	data: ForLoopStartN['data']
 }
 
 export type WhileLoopEndN = {
 	type: 'whileLoopEnd'
-	data: {}
+	data: { id: string }
 }
 
 export type BranchOneStartN = {
@@ -275,8 +281,12 @@ export type BranchOneStartN = {
 		insertable: boolean
 		label: string
 		preLabel: string | undefined
+		expression?: string
+		otherwiseFor?: string
 		branchIndex: number
 		modules: FlowModule[]
+		/** The rightmost branch, after which a new branch is added. */
+		lastBranch: boolean
 	}
 }
 
@@ -284,6 +294,7 @@ export type BranchOneEndN = {
 	type: 'branchOneEnd'
 	data: {
 		id: string
+		branch: FlowModule
 		eventHandlers: GraphEventHandlers
 	}
 }
@@ -309,6 +320,7 @@ export type NoBranchN = {
 		branchOne: boolean
 		label: string
 		branchIndex: number
+		insertable: boolean
 	}
 }
 
@@ -321,22 +333,6 @@ export type TriggerN = {
 		isEditor: boolean
 		eventHandlers: GraphEventHandlers
 		disableAi: boolean
-	}
-}
-
-export type AssetN = {
-	type: 'asset'
-	data: {
-		asset: AssetWithAltAccessType
-		displayedAccessType: 'r' | 'w'
-	}
-}
-
-export type AssetsOverflowedN = {
-	type: 'assetsOverflowed'
-	data: {
-		overflowedAssets: AssetWithAltAccessType[]
-		displayedAccessType: 'r' | 'w'
 	}
 }
 
@@ -451,9 +447,12 @@ export function graphBuilder(
 		selectedId: string | undefined
 		path: string | undefined
 		newFlow: boolean
+		showTriggers: boolean
+		inputNames?: string[]
 		cache: boolean
 		earlyStop: boolean
 		editMode: boolean
+		inspectingRun?: boolean
 		isOwner: boolean
 		isRunning: boolean
 		individualStepTests: boolean
@@ -469,7 +468,6 @@ export function graphBuilder(
 	useDataflow: boolean | undefined,
 	selectedId: string | undefined,
 	simplifiableFlow: SimplifiableFlow | undefined,
-	flowPathForTriggerNode: string | undefined,
 	expandedSubflows: Record<string, ExpandedSubflow>,
 	showNotes: boolean,
 	collapsedGroupIds: Set<string>
@@ -560,15 +558,6 @@ export function graphBuilder(
 			return module.id
 		}
 
-		// TODO : Do better than this
-		const nodeIdsWithOutputAssets = new Set(
-			getAllModules(modules)
-				.filter((m) =>
-					getFlowModuleAssets(m, extra.additionalAssetsMap)?.some(assetDisplaysAsOutputInFlowGraph)
-				)
-				.map((m) => m.id)
-		)
-
 		const parents: { [key: string]: string[] } = {}
 		const handlerTargets: Record<string, string> = {}
 
@@ -655,20 +644,27 @@ export function graphBuilder(
 					disableAi: extra.disableAi,
 					isOwner: extra.isOwner,
 					insertable: extra.insertable && !options?.disableInsert && prefix == undefined,
-					shouldOffsetInsertBtnDueToAssetNode: nodeIdsWithOutputAssets.has(sourceId),
 					handler: options?.handler
 				},
 				selectable: false
 			})
 		}
 
+		// In the editor, a trigger belongs to the flow draft even before the flow has a path. How
+		// the flow starts is said by the Input node, except where something runs between the
+		// trigger and the inputs: a preprocessor, or the trigger step of a polling flow.
+		const startShown = extra.showTriggers && (extra.insertable || !!extra.path)
+		const triggerNodeShown = startShown && (!!preprocessorModule || !!simplifiableFlow)
 		const inputAssets = extra.additionalAssetsMap?.['Input']
 		const inputNode: NodeLayout = {
 			id: 'Input',
 			type: 'input2',
 			data: {
 				eventHandlers: eventHandlers,
-				hasPreprocessor: !!preprocessorModule || flowPathForTriggerNode == undefined,
+				hasPreprocessor: !!preprocessorModule,
+				showTriggers: startShown && !triggerNodeShown,
+				inputNames: extra.inputNames,
+				newFlow: extra.newFlow,
 				insertable: extra.insertable,
 				disableAi: extra.disableAi,
 				cache: extra.cache,
@@ -685,13 +681,13 @@ export function graphBuilder(
 		}
 
 		let triggerNode: NodeLayout | undefined = undefined
-		if (flowPathForTriggerNode) {
+		if (triggerNodeShown) {
 			triggerNode = {
 				id: 'Trigger',
 				type: 'trigger',
 				data: {
 					simplifiableFlow: simplifiableFlow,
-					path: flowPathForTriggerNode,
+					path: extra.path ?? '',
 					newFlow: extra.newFlow,
 					eventHandlers: eventHandlers,
 					isEditor: extra.insertable,
@@ -741,6 +737,13 @@ export function graphBuilder(
 			// subflow's end).
 			handlerTarget?: string
 		) {
+			if (extra.inspectingRun) {
+				items = items.filter((item) => {
+					if (item.kind === 'group') return true
+					const step = moduleMap.get(prefix == null ? item.id : 'subflow:' + prefix + item.id)
+					return !step || isAuthoredStep(step)
+				})
+			}
 			// For subflow prefix rewriting, clone modules into moduleMap with prefixed IDs
 			// (avoid mutating reactive originals which would trigger state_unsafe_mutation in $derived)
 			if (prefix != undefined) {
@@ -914,6 +917,7 @@ export function graphBuilder(
 						const endNode: NodeLayout = {
 							id: `${module.id}-end`,
 							data: {
+								branch: module,
 								id: module.id,
 								eventHandlers: eventHandlers
 							},
@@ -931,7 +935,8 @@ export function graphBuilder(
 									branchIndex: -1,
 									eventHandlers: eventHandlers,
 									branchOne: false,
-									label: 'No branches'
+									label: 'No branches',
+									insertable: extra.insertable
 								},
 								type: 'noBranch'
 							}
@@ -945,7 +950,7 @@ export function graphBuilder(
 								type: 'empty'
 							})
 						} else {
-							module.value.branches.forEach((branch, branchIndex) => {
+							module.value.branches.forEach((branch, branchIndex, branches) => {
 								// Start node by branch
 
 								const startNode: NodeLayout = {
@@ -956,7 +961,8 @@ export function graphBuilder(
 										branchIndex: branchIndex,
 										eventHandlers: eventHandlers,
 										insertable: extra.insertable,
-										branchOne: false
+										branchOne: false,
+										lastBranch: branchIndex === branches.length - 1
 									},
 									type: 'branchAllStart'
 								}
@@ -1054,7 +1060,12 @@ export function graphBuilder(
 						const startNode: NodeLayout = {
 							id: `${module.id}-start`,
 							data: {
-								eventHandlers: eventHandlers
+								id: module.id,
+								module: moduleMap.get(module.id) ?? module,
+								simplifiedTriggerView: false,
+								eventHandlers: eventHandlers,
+								editMode: extra.editMode,
+								selectedId: extra.selectedId
 							},
 							type: 'whileLoopStart'
 						}
@@ -1064,7 +1075,7 @@ export function graphBuilder(
 
 						const endNode: NodeLayout = {
 							id: `${module.id}-end`,
-							data: { ...extra },
+							data: { id: module.id },
 							type: 'whileLoopEnd'
 						}
 
@@ -1094,6 +1105,7 @@ export function graphBuilder(
 						const endNode: NodeLayout = {
 							id: `${module.id}-end`,
 							data: {
+								branch: module,
 								eventHandlers: eventHandlers,
 								id: module.id
 							},
@@ -1107,14 +1119,17 @@ export function graphBuilder(
 						const defaultBranch: NodeLayout = {
 							id: `${module.id}-branch-default`,
 							data: {
-								label: 'Default',
+								label: 'Otherwise',
+								otherwiseFor:
+									module.value.branches.length === 1 ? module.value.branches[0].expr : undefined,
 								id: module.id,
 								branchIndex: -1,
 								eventHandlers: eventHandlers,
 								insertable: extra.insertable,
 								preLabel: undefined,
 								selected: false,
-								modules: module.value.default
+								modules: module.value.default,
+								lastBranch: module.value.branches.length === 0
 							},
 							type: 'branchOneStart'
 						}
@@ -1137,7 +1152,7 @@ export function graphBuilder(
 							branchHandlerTarget
 						)
 
-						module.value.branches.forEach((branch, branchIndex) => {
+						module.value.branches.forEach((branch, branchIndex, branches) => {
 							// Start node by branch
 
 							const startNode: NodeLayout = {
@@ -1145,12 +1160,14 @@ export function graphBuilder(
 								data: {
 									label: defaultIfEmptyString(branch.summary, 'Branch ' + (branchIndex + 1)),
 									preLabel: branch.summary ? '' : branch.expr,
+									expression: branch.expr,
 									id: module.id,
 									branchIndex: branchIndex,
 									eventHandlers: eventHandlers,
 									insertable: extra.insertable,
 									selected: false,
-									modules: branch.modules
+									modules: branch.modules,
+									lastBranch: branchIndex === branches.length - 1
 								},
 								type: 'branchOneStart'
 							}
@@ -1409,10 +1426,21 @@ export function graphBuilder(
 
 		// Static, so it never invalidates the edge set; the renderer reads run state on its own.
 		const stepIds = new Set(nodes.filter((n) => n.type === 'module').map((n) => n.id))
+		const points =
+			extra.editMode || extra.inspectingRun
+				? new Map(nodes.map((n) => [n.id, routePoint(n)]))
+				: undefined
 		for (const edge of edges) {
 			if (edge.type !== 'edge' && edge.type !== 'empty') continue
 			const steps = [edge.source, edge.target].filter((id) => stepIds.has(id))
-			if (steps.length) edge.data = { ...edge.data, steps }
+			if (points) {
+				edge.data = {
+					...edge.data,
+					steps,
+					from: points.get(edge.source),
+					to: points.get(edge.target)
+				}
+			} else if (steps.length) edge.data = { ...edge.data, steps }
 		}
 
 		return { nodes: Object.fromEntries(nodes.map((n) => [n.id, n])), edges }

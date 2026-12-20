@@ -21,6 +21,9 @@
 	import WaitTimeWarning from '../common/waitTimeWarning/WaitTimeWarning.svelte'
 	import DropdownV2 from '../DropdownV2.svelte'
 	import { Tooltip } from '../meltComponents'
+	import PreviewLink from '../PreviewLink.svelte'
+	import FlowSketchCard from '../graph/FlowSketchCard.svelte'
+	import { previewRun } from '../graph/sketchSource'
 	import RunLabels from './RunLabels.svelte'
 	import type { RunsColumnId } from './runsColumns'
 	import { triggerDisplayNamesMap, triggerIconMap } from '../triggers/utils'
@@ -55,7 +58,34 @@
 	let isJobRecent = $state(true)
 
 	let shown = $derived(new Set(columns))
+	const runId = $derived(
+		!manualSelectionMode &&
+			!isExternal &&
+			(job?.job_kind === 'flow' || isFlowPreview(job?.job_kind))
+			? job.id
+			: undefined
+	)
+	const workspace = $derived(job?.workspace_id)
+	const preview = $derived(runId && workspace ? previewRun(workspace, runId) : undefined)
 </script>
+
+{#snippet pathLabel(path: string)}
+	{#if preview}
+		{@const load = preview}
+		<PreviewLink class="truncate w-30 cursor-pointer text-left">
+			{path}
+			{#snippet preview()}
+				<FlowSketchCard
+					{load}
+					title={path}
+					caption={isFlowPreview(job.job_kind) ? 'Flow test' : 'Flow run'}
+				/>
+			{/snippet}
+		</PreviewLink>
+	{:else}
+		<span class="truncate w-30" title={path}>{path}</span>
+	{/if}
+{/snippet}
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -83,144 +113,142 @@
 	</div>
 
 	{#if shown.has('started')}
-	<div class="overflow-hidden min-w-0">
-		<div class="flex flex-row items-center gap-1 text-secondary text-2xs">
-			{#if job}
-				{#if ('started_at' in job && job.started_at) || ('completed_at' in job && job.completed_at)}
-					{#if 'completed_at' in job && job.completed_at}
-						{isJobRecent ? (job.canceled ? 'Canceled' : 'Ended') : ''}
-						<TimeAgo bind:isRecent={isJobRecent} agoOnlyIfRecent date={job.completed_at ?? ''} />
-					{:else if 'started_at' in job && job.started_at}
-						{isJobRecent ? 'Started' : ''}
-						<TimeAgo bind:isRecent={isJobRecent} agoOnlyIfRecent date={job.started_at ?? ''} />
-					{/if}
-					{#if job && (job.self_wait_time_ms || job.aggregate_wait_time_ms)}
-						<WaitTimeWarning
-							self_wait_time_ms={job.self_wait_time_ms}
-							aggregate_wait_time_ms={job.aggregate_wait_time_ms}
-							variant="icon"
-						/>
-					{/if}
-				{:else if `scheduled_for` in job && job.scheduled_for && forLater(job.scheduled_for)}
-					{displayDate(job.scheduled_for)}<Clock size={12} />
-				{:else if job.canceled}
-					{#if job.type == 'CompletedJob'}
-						Canceled <TimeAgo agoOnlyIfRecent date={job.created_at || ''} />
+		<div class="overflow-hidden min-w-0">
+			<div class="flex flex-row items-center gap-1 text-secondary text-2xs">
+				{#if job}
+					{#if ('started_at' in job && job.started_at) || ('completed_at' in job && job.completed_at)}
+						{#if 'completed_at' in job && job.completed_at}
+							{isJobRecent ? (job.canceled ? 'Canceled' : 'Ended') : ''}
+							<TimeAgo bind:isRecent={isJobRecent} agoOnlyIfRecent date={job.completed_at ?? ''} />
+						{:else if 'started_at' in job && job.started_at}
+							{isJobRecent ? 'Started' : ''}
+							<TimeAgo bind:isRecent={isJobRecent} agoOnlyIfRecent date={job.started_at ?? ''} />
+						{/if}
+						{#if job && (job.self_wait_time_ms || job.aggregate_wait_time_ms)}
+							<WaitTimeWarning
+								self_wait_time_ms={job.self_wait_time_ms}
+								aggregate_wait_time_ms={job.aggregate_wait_time_ms}
+								variant="icon"
+							/>
+						{/if}
+					{:else if `scheduled_for` in job && job.scheduled_for && forLater(job.scheduled_for)}
+						{displayDate(job.scheduled_for)}<Clock size={12} />
+					{:else if job.canceled}
+						{#if job.type == 'CompletedJob'}
+							Canceled <TimeAgo agoOnlyIfRecent date={job.created_at || ''} />
+						{:else}
+							Cancelling job... (created <TimeAgo agoOnlyIfRecent date={job.created_at || ''} />)
+						{/if}
+					{:else if `scheduled_for` in job && job.scheduled_for && forLater(job.scheduled_for)}
+						Waiting executor (<TimeAgo agoOnlyIfRecent date={job.scheduled_for || ''} />)
+					{:else if 'running' in job && job.running && job.suspend}
+						Suspended (created <TimeAgo agoOnlyIfRecent date={job.created_at || ''} />)
 					{:else}
-						Cancelling job... (created <TimeAgo agoOnlyIfRecent date={job.created_at || ''} />)
+						Waiting executor (<TimeAgo agoOnlyIfRecent date={job.created_at || ''} />)
 					{/if}
-				{:else if `scheduled_for` in job && job.scheduled_for && forLater(job.scheduled_for)}
-					Waiting executor (<TimeAgo agoOnlyIfRecent date={job.scheduled_for || ''} />)
-				{:else if 'running' in job && job.running && job.suspend}
-					Suspended (created <TimeAgo agoOnlyIfRecent date={job.created_at || ''} />)
-				{:else}
-					Waiting executor (<TimeAgo agoOnlyIfRecent date={job.created_at || ''} />)
 				{/if}
-			{/if}
+			</div>
 		</div>
-	</div>
 	{/if}
 
 	{#if shown.has('duration')}
-	<div class="text-2xs font-normal text-primary pr-2">
-		{#if job && 'duration_ms' in job && job.duration_ms != undefined}
-			{msToReadableTime(job.duration_ms, 2)}
-		{:else}
-			-
-		{/if}
-	</div>
+		<div class="text-2xs font-normal text-primary pr-2">
+			{#if job && 'duration_ms' in job && job.duration_ms != undefined}
+				{msToReadableTime(job.duration_ms, 2)}
+			{:else}
+				-
+			{/if}
+		</div>
 	{/if}
 
 	{#if shown.has('path')}
-	<div class="flex justify-start flex-col pr-4">
-		{#if job === undefined}
-			No job found
-		{:else}
-			{@const JobKindIcon = getJobKindIcon(job.job_kind)}
-			<div class="flex flex-row gap-3 min-w-0 items-center h-full">
-				<Tooltip class="h-full">
-					<div class="relative">
-						{#if job && job.parent_job}
-							<span class="absolute -top-1 -right-1 text-xs text-accent">*</span>
-						{/if}
-						<JobKindIcon size={14} />
-					</div>
-					{#snippet text()}
-						<span>
-							{#if job && job.job_kind}
-								{getJobKindDisplayLabel(job.job_kind, job.script_path)}
+		<div class="flex justify-start flex-col pr-4">
+			{#if job === undefined}
+				No job found
+			{:else}
+				{@const JobKindIcon = getJobKindIcon(job.job_kind)}
+				<div class="flex flex-row gap-3 min-w-0 items-center h-full">
+					<Tooltip class="h-full">
+						<div class="relative">
+							{#if job && job.parent_job}
+								<span class="absolute -top-1 -right-1 text-xs text-accent">*</span>
 							{/if}
-							{#if job && job.is_flow_step && job.parent_job}
-								<br /> Step of flow
-								<a href={`/run/${job.parent_job}?workspace=${job.workspace_id}`}>
-									{truncateRev(job.parent_job, 10)}
-								</a>
-							{:else if job && job.parent_job}
-								<br /> Parent
-								<a href={`/run/${job.parent_job}?workspace=${job.workspace_id}`}>
-									{truncateRev(job.parent_job, 10)}
-								</a>
-							{/if}
-						</span>
-					{/snippet}
-				</Tooltip>
-
-				<div class="whitespace-nowrap text-xs text-primary truncate">
-					{#if job.script_path}
-						<div class="flex flex-row gap-1 items-center">
-							{#if isExternal}
-								<span class="w-30 justify-center">-</span>
-							{:else}
-								<span class="truncate w-30" title={job.script_path}>
-									{job.script_path}
-								</span>
-							{/if}
-							{#if !isExternal || job.script_path?.startsWith('f/')}
-								{@const isFolder = job.script_path?.startsWith('f/')}
-								<DropdownV2
-									items={() => {
-										const items = isExternal
-											? []
-											: [
-													{
-														displayName: `Filter by path: ${job.script_path}`,
-														action: () => dispatch('filterByPath', job.script_path),
-														disabled: isExternal
-													}
-												]
-										if (isFolder) {
-											const folder = job.script_path?.split('/')[1]
-											return [
-												{
-													displayName: `Filter by folder: ${folder}`,
-													action: () => dispatch('filterByFolder', folder)
-												},
-												...items
-											]
-										}
-										return items
-									}}
-									class="w-fit"
-								>
-									{#snippet buttonReplacement()}
-										{@render filterButton()}
-									{/snippet}
-								</DropdownV2>
-							{/if}
+							<JobKindIcon size={14} />
 						</div>
-					{:else if 'job_kind' in job && isScriptPreview(job.job_kind)}
-						Preview without path
-					{:else if 'job_kind' in job && job.job_kind == 'dependencies'}
-						lock deps of {truncateHash(job.script_hash ?? '')}
-					{:else if 'job_kind' in job && job.job_kind == 'identity'}
-						no op
-					{:else if 'job_kind' in job && isFlowPreview(job.job_kind)}
-						Preview without path
-					{/if}
+						{#snippet text()}
+							<span>
+								{#if job && job.job_kind}
+									{getJobKindDisplayLabel(job.job_kind, job.script_path)}
+								{/if}
+								{#if job && job.is_flow_step && job.parent_job}
+									<br /> Step of flow
+									<a href={`/run/${job.parent_job}?workspace=${job.workspace_id}`}>
+										{truncateRev(job.parent_job, 10)}
+									</a>
+								{:else if job && job.parent_job}
+									<br /> Parent
+									<a href={`/run/${job.parent_job}?workspace=${job.workspace_id}`}>
+										{truncateRev(job.parent_job, 10)}
+									</a>
+								{/if}
+							</span>
+						{/snippet}
+					</Tooltip>
+
+					<div class="whitespace-nowrap text-xs text-primary truncate">
+						{#if job.script_path}
+							<div class="flex flex-row gap-1 items-center">
+								{#if isExternal}
+									<span class="w-30 justify-center">-</span>
+								{:else}
+									{@render pathLabel(job.script_path)}
+								{/if}
+								{#if !isExternal || job.script_path?.startsWith('f/')}
+									{@const isFolder = job.script_path?.startsWith('f/')}
+									<DropdownV2
+										items={() => {
+											const items = isExternal
+												? []
+												: [
+														{
+															displayName: `Filter by path: ${job.script_path}`,
+															action: () => dispatch('filterByPath', job.script_path),
+															disabled: isExternal
+														}
+													]
+											if (isFolder) {
+												const folder = job.script_path?.split('/')[1]
+												return [
+													{
+														displayName: `Filter by folder: ${folder}`,
+														action: () => dispatch('filterByFolder', folder)
+													},
+													...items
+												]
+											}
+											return items
+										}}
+										class="w-fit"
+									>
+										{#snippet buttonReplacement()}
+											{@render filterButton()}
+										{/snippet}
+									</DropdownV2>
+								{/if}
+							</div>
+						{:else if 'job_kind' in job && isScriptPreview(job.job_kind)}
+							Test without path
+						{:else if 'job_kind' in job && job.job_kind == 'dependencies'}
+							lock deps of {truncateHash(job.script_hash ?? '')}
+						{:else if 'job_kind' in job && job.job_kind == 'identity'}
+							no op
+						{:else if 'job_kind' in job && isFlowPreview(job.job_kind)}
+							{@render pathLabel('Test without path')}
+						{/if}
+					</div>
 				</div>
-			</div>
-		{/if}
-	</div>
+			{/if}
+		</div>
 	{/if}
 	{#if shown.has('labels')}
 		<div class="flex justify-start overflow-hidden" bind:clientWidth={labelWidth}>
@@ -233,54 +261,50 @@
 		</div>
 	{/if}
 	{#if shown.has('triggered_by')}
-	<div class="flex justify-start pr-4 text-primary">
-		{#if job.schedule_path}
-			<div class="flex flex-row items-center gap-1 w-full min-w-0">
-				{@render triggerLink(job.schedule_path, Calendar)}
-			</div>
-		{:else if job.trigger_path && job.trigger_kind && job.trigger_kind !== 'job' && job.trigger_kind in triggerIconMap}
-			{@const KindIcon = triggerIconMap[job.trigger_kind]}
-			<div class="flex flex-row items-center gap-1 w-full min-w-0">
-				{@render triggerLink(job.trigger_path, KindIcon)}
-			</div>
-		{:else}
-			<div class="flex flex-row gap-1 items-center w-full">
-				{#if job.trigger_kind && job.trigger_kind in triggerIconMap}
-					{@const KindIcon = triggerIconMap[job.trigger_kind]}
-					<span
-						class="flex-shrink-0"
-						title={getTriggerKindLabel(job)}
-					>
-						<KindIcon size={14} />
-					</span>
-				{/if}
-				<div
-					class="text-xs font-normal text-primary truncate text-ellipsis text-left"
-					dir="rtl"
-					title={job.created_by}
-				>
-					{job.created_by ?? ''}
+		<div class="flex justify-start pr-4 text-primary">
+			{#if job.schedule_path}
+				<div class="flex flex-row items-center gap-1 w-full min-w-0">
+					{@render triggerLink(job.schedule_path, Calendar)}
 				</div>
-				{#if !isExternal}
-					<DropdownV2
-						items={[
-							{
-								displayName: `Filter by triggered by: ${job.created_by}`,
-								action: () => dispatch('filterByUser', job.created_by ?? '')
-							}
-						]}
-						customWidth={256}
-						class="w-fit"
+			{:else if job.trigger_path && job.trigger_kind && job.trigger_kind !== 'job' && job.trigger_kind in triggerIconMap}
+				{@const KindIcon = triggerIconMap[job.trigger_kind]}
+				<div class="flex flex-row items-center gap-1 w-full min-w-0">
+					{@render triggerLink(job.trigger_path, KindIcon)}
+				</div>
+			{:else}
+				<div class="flex flex-row gap-1 items-center w-full">
+					{#if job.trigger_kind && job.trigger_kind in triggerIconMap}
+						{@const KindIcon = triggerIconMap[job.trigger_kind]}
+						<span class="flex-shrink-0" title={getTriggerKindLabel(job)}>
+							<KindIcon size={14} />
+						</span>
+					{/if}
+					<div
+						class="text-xs font-normal text-primary truncate text-ellipsis text-left"
+						dir="rtl"
+						title={job.created_by}
 					>
-						{#snippet buttonReplacement()}
-							{@render filterButton()}
-						{/snippet}
-					</DropdownV2>
-				{/if}
-			</div>
-		{/if}
-	</div>
-
+						{job.created_by ?? ''}
+					</div>
+					{#if !isExternal}
+						<DropdownV2
+							items={[
+								{
+									displayName: `Filter by triggered by: ${job.created_by}`,
+									action: () => dispatch('filterByUser', job.created_by ?? '')
+								}
+							]}
+							customWidth={256}
+							class="w-fit"
+						>
+							{#snippet buttonReplacement()}
+								{@render filterButton()}
+							{/snippet}
+						</DropdownV2>
+					{/if}
+				</div>
+			{/if}
+		</div>
 	{/if}
 
 	{#if shown.has('trigger_kind')}

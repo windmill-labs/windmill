@@ -56,6 +56,10 @@
 		homeComposerContext,
 		itemContextElement
 	} from '$lib/components/sessions/homeComposerContext.svelte'
+	import PreviewLink from '../PreviewLink.svelte'
+	import FlowSketchCard from '../graph/FlowSketchCard.svelte'
+	import FlowThumbnail from '../graph/FlowThumbnail.svelte'
+	import { previewFlow } from '../graph/sketchSource'
 	import HomeSectionLabel from './HomeSectionLabel.svelte'
 	import HomeSectionCount from './HomeSectionCount.svelte'
 	import { QUICK_ACCESS_ROWS, homeQuickAccessSettings } from './homeQuickAccessSettings.svelte'
@@ -102,6 +106,11 @@
 			disabled: homeQuickAccessSettings.showRecent && !homeQuickAccessSettings.showFavorites,
 			action: () => homeQuickAccessSettings.setShowRecent(!homeQuickAccessSettings.showRecent)
 		},
+		...(hasFlows ? [{
+			displayName: 'Show flow previews',
+			toggle: homeQuickAccessSettings.showFlowPreviews,
+			action: () => homeQuickAccessSettings.setShowFlowPreviews(!homeQuickAccessSettings.showFlowPreviews)
+		}] : []),
 		{
 			displayName: 'Grid size',
 			separatorTop: true,
@@ -345,6 +354,8 @@
 	// whole columns. The column counts follow the `auto-cols` breakpoints below.
 	let innerWidth = $state(1280)
 	let cols = $derived(innerWidth >= 1024 ? 3 : innerWidth >= 640 ? 2 : 1)
+	let hasFlows = $derived(entries.some(({item}) => item.kind === 'flow'))
+	let showCards = $derived(hasFlows && homeQuickAccessSettings.showFlowPreviews)
 	let cellCount = $derived(entries.length + (recentMore > 0 ? 1 : 0))
 	// Fewer rows when there aren't enough cards to fill a screen.
 	let rows = $derived(Math.min(homeQuickAccessSettings.rows, Math.ceil(cellCount / cols)))
@@ -423,21 +434,48 @@
 	{@const mentionable = canMention(item)}
 	{@const draft = draftByItem.get(`${item.starKind}/${item.path}`)}
 	{@const appIcon = appIcons.get(itemKey(item.kind, item.path))}
+	{@const draftOnly = draft?.draft_only ?? false}
+	{@const flowPath = item.kind === 'flow' ? item.path : undefined}
+	{@const sketch = flowPath ? previewFlow(workspace, flowPath, draftOnly) : undefined}
+	{@const href = getFavoriteHref(item.path, item.kind)}
+	{@const linkClass = showCards ? 'flex min-w-0 w-full flex-col px-1' : 'flex items-center gap-2 min-w-0 pl-2.5 py-2'}
 	<div
 		onpointerenter={() => homeComposerContext.available && void editorKind(item)}
 		onfocusin={() => homeComposerContext.available && void editorKind(item)}
-		class="group flex items-center gap-1 rounded-md border border-light bg-surface-tertiary hover:bg-surface-hover transition-colors min-w-0 group-has-[[data-composer-open]]/home:border-transparent group-has-[[data-composer-open]]/home:bg-transparent group-has-[[data-composer-open]]/home:hover:bg-surface-hover"
+		class="group relative flex items-center gap-1 rounded-md border border-light bg-surface-tertiary {showCards ? 'flex-wrap p-2' : ''} hover:bg-surface-hover transition-colors min-w-0 group-has-[[data-composer-open]]/home:border-transparent group-has-[[data-composer-open]]/home:bg-transparent group-has-[[data-composer-open]]/home:hover:bg-surface-hover"
 	>
-		<a
-			href={getFavoriteHref(item.path, item.kind)}
-			class="flex items-center gap-2 min-w-0 pl-2.5 py-2"
-			title={item.title === item.path ? item.path : `${item.title}\n${item.path}`}
-		>
-			<span class="shrink-0">
-				<ItemIcon kind={item.kind} path={item.path} icon={appIcon} {workspace} size={14} />
-			</span>
-			<span class="text-2xs font-normal text-primary truncate">{item.title}</span>
-		</a>
+		{#snippet face()}
+			{#if showCards}
+				<span class="truncate text-xs font-medium text-emphasis">{item.title}</span>
+				{#if sketch}
+					<FlowThumbnail load={sketch}/>
+				{:else}
+					<span class="flex h-16 min-w-0 items-center gap-2 text-secondary">
+						<span class="shrink-0">
+							<ItemIcon kind={item.kind} path={item.path} icon={appIcon} {workspace} size={16} />
+						</span>
+						<span class="truncate text-2xs">{item.path}</span>
+					</span>
+				{/if}
+			{:else}
+				<span class="shrink-0">
+					<ItemIcon kind={item.kind} path={item.path} icon={appIcon} {workspace} size={14} />
+				</span>
+				<span class="text-2xs font-normal text-primary truncate">{item.title}</span>
+			{/if}
+		{/snippet}
+		{#if sketch}
+			<PreviewLink {href} class={linkClass}>
+				{@render face()}
+				{#snippet preview()}
+					<FlowSketchCard load={sketch} title={item.title} caption={draft?.draft_only ? 'Draft flow' : item.path} />
+				{/snippet}
+			</PreviewLink>
+		{:else}
+			<a {href} class={linkClass} title={item.title === item.path ? item.path : `${item.title}\n${item.path}`}>
+				{@render face()}
+			</a>
+		{/if}
 		<!-- The star sits after the title, as on the tree's rows: a set one stays, an unset one
 		     shows on hover or focus. -->
 		<Star
@@ -453,7 +491,7 @@
 		     link to the same page. -->
 		<a
 			href={getFavoriteHref(item.path, item.kind)}
-			class="flex-1 self-stretch"
+			class="flex-1 self-stretch {showCards ? 'min-h-5' : ''}"
 			tabindex="-1"
 			aria-hidden="true"
 		></a>
@@ -487,7 +525,11 @@
 				onmouseenter={() => (now = Date.now())}
 				role="note"
 			>
-				<TimeAgo date={new Date(item.at).toISOString()} compact noSeconds />
+				{#if showCards}{item.via === 'view' ? 'Opened ' : 'Edited '}{/if}<TimeAgo
+					date={new Date(item.at).toISOString()}
+					compact
+					noSeconds
+				/>{#if showCards}{' ago'}{/if}
 			</span>
 		{/if}
 		<!-- While Home's composer is open the menu gives way to Mention, like the items' rows

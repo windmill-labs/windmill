@@ -48,6 +48,8 @@
 			  }
 			| undefined
 		typeeditor?: import('svelte').Snippet
+		advanced?: boolean
+		progressive?: boolean
 		children?: import('svelte').Snippet
 		workspace?: string | undefined
 	}
@@ -73,6 +75,8 @@
 		order = $bindable(),
 		itemsType = $bindable(undefined),
 		typeeditor,
+		advanced = true,
+		progressive = false,
 		children,
 		workspace
 	}: Props = $props()
@@ -174,6 +178,16 @@
 	})
 </script>
 
+{#snippet arraySettings()}
+	<ArrayTypeNarrowing
+		originalType={extra['originalType']}
+		bind:itemsType
+		canEditResourceType={isFlowInput || isAppInput}
+		bind:nonEmpty
+		{workspace}
+	/>
+{/snippet}
+
 <div class="flex flex-row items-center justify-between w-full gap-2">
 	<!-- svelte-ignore a11y_autofocus -->
 	<div class={twMerge('flex flex-col w-full', 'gap-4', minW ? 'min-w-[250px]' : '')}>
@@ -191,45 +205,46 @@
 			></textarea>
 		</Label>
 
-		<Label label="Custom title" class="w-full">
-			{#snippet header()}
-				<Tooltip light>Will be displayed in the UI instead of the field name.</Tooltip>
-			{/snippet}
-			<TextInput
-				bind:value={title}
-				inputProps={{ placeholder: 'Field title', onkeydown, onchange: () => dispatch('change') }}
-			/>
-		</Label>
+		{#if progressive}
+			{#if type === 'array'}{@render arraySettings()}{/if}
+			{@render children?.()}
+		{/if}
 
-		{#if shouldDisplayPlaceholder(type, format, enum_, contentEncoding, pattern, extra)}
-			<Label label="Placeholder">
+		{#if advanced}
+			<Label label="Custom title" class="w-full">
 				{#snippet header()}
-					<Tooltip light>
-						Will be displayed in the input field when the field is empty. If not set, the default
-						value will be used. The placeholder is disabled depending on the field type, format,
-						etc.
-					</Tooltip>
+					<Tooltip light>Will be displayed in the UI instead of the field name.</Tooltip>
 				{/snippet}
-
-				<textarea
-					placeholder="Enter a placeholder"
-					rows="1"
-					bind:value={placeholder}
-					onchange={() => dispatch('change')}
-					class={twMerge(inputBorderClass(), inputBaseClass, 'w-full')}
-				></textarea>
+				<TextInput
+					bind:value={title}
+					inputProps={{ placeholder: 'Field title', onkeydown, onchange: () => dispatch('change') }}
+				/>
 			</Label>
+
+			{#if shouldDisplayPlaceholder(type, format, enum_, contentEncoding, pattern, extra)}
+				<Label label="Placeholder">
+					{#snippet header()}
+						<Tooltip light>
+							Will be displayed in the input field when the field is empty. If not set, the default
+							value will be used. The placeholder is disabled depending on the field type, format,
+							etc.
+						</Tooltip>
+					{/snippet}
+
+					<textarea
+						placeholder="Enter a placeholder"
+						rows="1"
+						bind:value={placeholder}
+						onchange={() => dispatch('change')}
+						class={twMerge(inputBorderClass(), inputBaseClass, 'w-full')}
+					></textarea>
+				</Label>
+			{/if}
 		{/if}
 
 		{#if type == 'array'}
-			<ArrayTypeNarrowing
-				originalType={extra['originalType']}
-				bind:itemsType
-				canEditResourceType={isFlowInput || isAppInput}
-				bind:nonEmpty
-				{workspace}
-			/>
-		{:else if type == 'string' || ['number', 'integer'].includes(type ?? '')}
+			{#if !progressive}{@render arraySettings()}{/if}
+		{:else if advanced && (type == 'string' || ['number', 'integer'].includes(type ?? ''))}
 			<div>
 				<Label label="Field settings">
 					<div>
@@ -297,9 +312,11 @@
 			</div>
 		{/if}
 
-		{@render children?.()}
+		{#if !progressive}
+			{@render children?.()}
+		{/if}
 
-		{#if type == 'object' && showSensitiveToggle}
+		{#if advanced && type == 'object' && showSensitiveToggle}
 			<Toggle
 				size="xs"
 				options={{

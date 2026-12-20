@@ -1,6 +1,7 @@
 import type { FlowStatusModule, Job, WorkflowStatus } from '$lib/gen'
 import type { StateStore } from '$lib/utils'
 import type { FlowState } from '../flows/flowState'
+import type { resumedStep } from '../flows/testing/iterationRun'
 
 export type ModuleHost = 'workspace' | 'inline' | 'hub'
 
@@ -28,7 +29,13 @@ export type DurationStatus = {
 }
 
 export type FlowStatusViewerContext = {
+	iterationRequests: Map<string, symbol>
+	preferFailedIteration: boolean
 	flowState?: FlowState
+	resumed: () => ReturnType<typeof resumedStep>
+	/** True for a step whose `flowState` entry the viewed run must neither write nor delete. */
+	keepStepState?: (stepId: string) => boolean
+	watchLoop?: (stepId: string, flowJobId: string, count: number, done: boolean) => () => void
 	/** `prefix`: the subflow step ids leading to the run, as `buildPrefix` chains them. */
 	suspendStatus: StateStore<Record<string, { nb: number; job: Job; prefix?: string }>>
 	hideDownloadInGraph?: boolean
@@ -43,6 +50,12 @@ export type GraphModuleState = {
 	args: any
 	logs?: string
 	flow_jobs_results?: any
+	/** The job containing this group, including an enclosing iteration for nested steps. */
+	flow_jobs_owner?: string
+	/** Outcome of job_id when it is one member of a loop or parallel step. */
+	memberType?: 'Success' | 'Failure' | 'InProgress'
+	/** Parallel branches can all be visible in the log tree at once. */
+	branchJobs?: Record<string, Pick<GraphModuleState, 'job_id' | 'memberType' | 'args' | 'logs' | 'tag' | 'result'>>
 	branchChosen?: number
 	result?: any
 	tag?: string
@@ -69,6 +82,8 @@ export type GraphModuleState = {
 		duration_ms?: (number | undefined)[]
 	}
 	flow_jobs?: string[]
+	/** Linked children keep their whole result. Restarted children keep steps before stepId. */
+	childRestarts?: Record<string, { kept: boolean; stepId?: string }>
 	iteration_total?: number
 	retries?: number
 	/** Job ids of the failed attempts, `retries` of them. */

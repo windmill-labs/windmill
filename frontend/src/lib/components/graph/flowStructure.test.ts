@@ -3,9 +3,6 @@ import { describe, it, expect, vi } from 'vitest'
 // Mock modules that transitively import CSS/Monaco
 vi.mock('monaco-editor', () => ({}))
 vi.mock('@xyflow/svelte', () => ({}))
-vi.mock('./renderers/nodes/AssetNode.svelte', () => ({
-	assetDisplaysAsOutputInFlowGraph: () => false
-}))
 vi.mock('../modulesTest.svelte', () => ({}))
 
 import type { GraphGroup } from './groupEditor.svelte'

@@ -15,6 +15,7 @@
 	import { splitItemPath } from '$lib/components/breadcrumbPath'
 	interface Props {
 		summary?: string
+		summaryPlaceholder?: string
 		path?: string
 		/** The item's *saved* path on the server. Used so the picker knows to
 		 * replace the saved entry with a virtual one at the live `path` while
@@ -51,6 +52,7 @@
 
 	let {
 		summary = $bindable(),
+		summaryPlaceholder = 'Add a summary...',
 		path = $bindable(),
 		savedPath,
 		kind = 'flow',
@@ -170,7 +172,7 @@
 	<div class="max-w-full -mt-[2px]" title={summary}>
 		<EditableInput
 			value={summary ?? ''}
-			placeholder="Add a summary..."
+			placeholder={summaryPlaceholder}
 			editable={summaryEditable}
 			commitOnInput
 			size="sm"

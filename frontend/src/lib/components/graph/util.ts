@@ -6,7 +6,8 @@ export const NODE = {
 	height: 34,
 	gap: {
 		horizontal: 50,
-		vertical: 62
+		vertical: 62,
+		compactVertical: 50
 	}
 }
 
@@ -17,7 +18,7 @@ export type FlowNodeColorClasses = {
 	badge: string
 }
 
-export const AI_OR_ASSET_NODE_TYPES = ['asset', 'assetsOverflowed', 'newAiTool', 'aiTool']
+export const AI_TOOL_NODE_TYPES = ['newAiTool', 'aiTool']
 
 export type FlowNodeState =
 	| FlowStatusModule['type']
@@ -286,8 +287,7 @@ function getAllRelatedSubflowNodes(
 	targetNodeIds.forEach((nodeId) => {
 		// Find nodes like "subflow:{nodeId}:*"
 		const subflowNodes = allNodes.filter(
-			(node) =>
-				node.id.startsWith(`subflow:${nodeId}:`) && !AI_OR_ASSET_NODE_TYPES.includes(node.type)
+			(node) => node.id.startsWith(`subflow:${nodeId}:`) && !AI_TOOL_NODE_TYPES.includes(node.type)
 		)
 
 		// Find end node like "{nodeId}-subflow-end"

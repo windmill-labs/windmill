@@ -379,7 +379,10 @@
 </script>
 
 <Drawer bind:this={diffViewer} size="1200px" on:close>
-	<DrawerContent title="Diff" on:close={diffViewer.closeDrawer}>
+	<DrawerContent
+		title={data?.mode === 'simple' ? data.title : 'Diff'}
+		on:close={diffViewer.closeDrawer}
+	>
 		<div class="flex flex-col gap-4 h-full">
 			{#if data && aiReviewScope && aiInfo?.enabled}
 				<div class="max-h-[40vh] overflow-y-auto shrink-0">

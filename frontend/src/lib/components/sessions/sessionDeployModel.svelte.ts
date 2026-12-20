@@ -15,7 +15,9 @@ import {
 	deployDraft,
 	discardDraft,
 	fetchDraftBaseStale,
-	getDraftDiffValues
+	getDraftDiffValues,
+	type DraftDeployResult,
+	type ReviewFlowTriggers
 } from '$lib/utils_draft_deploy'
 import { untrack } from 'svelte'
 import {
@@ -29,11 +31,14 @@ import {
 } from './sessionDeployModel'
 import { maskKey } from './modifiedItemsMask'
 import { sessionState } from './sessionState.svelte'
+import { sendUserToast } from '$lib/toast'
 import { logFeatureUsage } from '$lib/utils/featureUsage'
 import { AssetService } from '$lib/gen'
 import { PIPELINE_DRAFT_KIND, pipelineFolderFromBundlePath } from '$lib/pipelinePaths'
 
-export type DeploymentStatus = { status: 'loading' | 'failed'; error?: string }
+export type DeploymentStatus =
+	| { status: 'loading' }
+	| { status: 'failed'; op?: DeployPlanEntry['op']; error?: string; deployPath?: string }
 
 // Reactive wrapper over the pure sessionDeployModel: owns the async draft list
 // and builds the unified item list. The diff-value loader lives here too so both
@@ -60,6 +65,7 @@ export interface SessionDeployModelArgs {
 	/** Deploys a pipeline folder's draft bundle, which no per-item deploy can: it
 	 *  expands into the folder's scripts and triggers. */
 	deployPipeline?: (folder: string) => Promise<DeployResult>
+	reviewFlowTriggers?: ReviewFlowTriggers
 	/** The session is in Use: its edits still show, but nothing deploys or discards. */
 	readOnly?: boolean
 }
@@ -303,7 +309,7 @@ export function useSessionDeployModel(getArgs: () => SessionDeployModelArgs) {
 		deploymentStatus = next
 	}
 
-	async function runPlan(entry: DeployPlanEntry): Promise<DeployResult> {
+	async function runPlan(entry: DeployPlanEntry): Promise<DraftDeployResult> {
 		const cur = getArgs().workspaceId
 		switch (entry.op) {
 			case 'deploy_draft': {
@@ -315,7 +321,10 @@ export function useSessionDeployModel(getArgs: () => SessionDeployModelArgs) {
 				if (folder && deployPipeline) return deployPipeline(folder)
 				return deployDraft(entry.draftKind, entry.path, cur, {
 					draftOnly: entry.draftOnly,
-					rawApp: entry.rawApp
+					deployPath: entry.deployPath,
+					expectedFlowDraftAt: entry.expectedFlowDraftAt,
+					rawApp: entry.rawApp,
+					reviewFlowTriggers: getArgs().reviewFlowTriggers
 				})
 			}
 			case 'discard':
@@ -329,22 +338,41 @@ export function useSessionDeployModel(getArgs: () => SessionDeployModelArgs) {
 	}
 
 	/** Deploy (or discard) a single item; returns whether it succeeded. */
-	async function deployOne(item: DeployItem, discard = false): Promise<boolean> {
-		const plan = discard ? discardPlanFor(item) : deployPlanFor(item)
+	async function deployOne(item: DeployItem, plan: DeployPlanEntry | undefined): Promise<boolean> {
 		if (!plan || getArgs().readOnly) return false
+		const discard = plan.op === 'discard'
 		// Snapshot before the await: the user may switch sessions while the
 		// deploy runs, and the event belongs to the initiating session.
 		const initiatingSessionId = sessionState.currentSessionId
+		const workspace = getArgs().workspaceId
+		const rowKey = workspace + ':' + item.key
 		// Don't attempt a deploy we know the user can't make (no write permission on
 		// the path, or refused by the preflight for this kind) — the UI disables it
 		// too; this is the guard behind that.
 		if (!discard && (!item.canWrite || !permissionFor(item.deployKind).ok)) return false
-		setStatus(item.key, { status: 'loading' })
+		setStatus(rowKey, { status: 'loading' })
 		deploying = true
 		try {
 			const res = await runPlan(plan)
-			setStatus(item.key, res.success ? undefined : { status: 'failed', error: res.error })
-			if (res.success) {
+			if (res.cleanupWarning) sendUserToast(res.cleanupWarning, true)
+			setStatus(
+				rowKey,
+				res.success || res.canceled
+					? undefined
+					: { status: 'failed', op: plan.op, error: res.error, deployPath: plan.deployPath }
+			)
+			if (res.partial) {
+				if (res.error) sendUserToast(res.error, true)
+				if (res.partial === 'retained') {
+					setStatus(workspace + ':' + maskKey(item.draftKind, item.displayPath), {
+						status: 'failed',
+						op: plan.op,
+						error: res.error
+					})
+					getArgs().onItemDeployed?.(item)
+				}
+				refreshData()
+			} else if (res.success) {
 				if (discard) {
 					getArgs().onItemDiscarded?.(item)
 				} else {
@@ -357,7 +385,7 @@ export function useSessionDeployModel(getArgs: () => SessionDeployModelArgs) {
 					logFeatureUsage('ai_session', 'deployed', {
 						key: item.draftKind,
 						entityId: initiatingSessionId,
-						workspace: getArgs().workspaceId
+						workspace
 					})
 				}
 			}
@@ -368,14 +396,15 @@ export function useSessionDeployModel(getArgs: () => SessionDeployModelArgs) {
 	}
 
 	/** Returns success so the UI can stage its post-deploy animation. */
-	async function deployRow(item: DeployItem): Promise<boolean> {
-		const ok = await deployOne(item)
+	async function deployRow(item: DeployItem, deployPath?: string): Promise<boolean> {
+		const plan = deployPlanFor(item, deployPath)
+		const ok = await deployOne(deployPath ? { ...item, displayPath: deployPath } : item, plan)
 		if (ok) refreshData()
 		return ok
 	}
 
 	async function discardRow(item: DeployItem) {
-		if (await deployOne(item, true)) refreshData()
+		if (await deployOne(item, discardPlanFor(item))) refreshData()
 	}
 
 	// ── Diff values (one resolver for tree + column) ─────────────────────────
@@ -422,7 +451,7 @@ export function useSessionDeployModel(getArgs: () => SessionDeployModelArgs) {
 			return deploying
 		},
 		statusOf(key: string): DeploymentStatus | undefined {
-			return deploymentStatus[key]
+			return deploymentStatus[getArgs().workspaceId + ':' + key]
 		},
 		/** Whether a draft row's base is stale (deployed head moved since). */
 		staleOf(key: string): boolean {

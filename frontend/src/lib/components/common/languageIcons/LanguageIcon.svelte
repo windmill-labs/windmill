@@ -14,7 +14,6 @@
 	import SnowflakeIcon from '$lib/components/icons/SnowflakeIcon.svelte'
 	import GraphqlIcon from '$lib/components/icons/GraphqlIcon.svelte'
 	import MSSqlServerIcon from '$lib/components/icons/MSSqlServerIcon.svelte'
-	import BunIcon from '$lib/components/icons/BunIcon.svelte'
 	import DenoIcon from '$lib/components/icons/DenoIcon.svelte'
 	import { languageLabel } from './languageLabels'
 	import PHPIcon from '$lib/components/icons/PHPIcon.svelte'
@@ -104,13 +103,15 @@
 	const SvelteComponent = $derived(langToComponent[lang])
 </script>
 
-<div class="relative">
+<!-- The title sits on the wrapper: browsers show no tooltip for a title attribute on an svg. -->
+<div class="relative" title={languageLabel[lang]}>
 	<SvelteComponent
-		title={languageLabel[lang]}
 		width={size ? size : width * scale}
 		height={size ? size : height * scale}
 		{...rest}
 	/>
+	<!-- Bun is the TypeScript runtime every new script gets, so only Deno, kept for scripts
+	     already written in it, carries a corner logo. The tooltip names either. -->
 	{#if lang === 'deno'}
 		<div
 			class="absolute -top-1.5 -right-1.5 bg-surface rounded-full flex items-center"
@@ -119,19 +120,6 @@
 			}px;`}
 		>
 			<DenoIcon width={width * scale * subIconScale} height={height * scale * subIconScale} />
-		</div>
-	{/if}
-	{#if lang === 'bun'}
-		<div
-			class="absolute -top-1.5 -right-1.5 bg-surface rounded-full flex items-center justify-center"
-			style={`width: ${width * scale * subIconScale}px; height: ${
-				height * scale * subIconScale
-			}px;`}
-		>
-			<BunIcon
-				width={width * scale * (subIconScale - 0.1)}
-				height={height * scale * (subIconScale - 0.1)}
-			/>
 		</div>
 	{/if}
 	{#if lang === 'claudesandbox'}

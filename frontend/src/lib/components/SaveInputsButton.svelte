@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { displayDate } from '$lib/utils.js'
 	import { InputService, type CreateInput, type RunnableType } from '$lib/gen/index.js'
 	import { Button } from '$lib/components/common'
 	import { Save } from 'lucide-svelte'
@@ -7,6 +6,7 @@
 	import { createEventDispatcher } from 'svelte'
 	import Tooltip from '$lib/components/Tooltip.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { savedInputName } from '$lib/components/flows/testing/runLabel'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -40,7 +40,7 @@
 		savingInputs = true
 
 		const requestBody: CreateInput = {
-			name: 'Saved ' + displayDate(new Date()),
+			name: savedInputName(args as Record<string, any>),
 			args: args as any
 		}
 

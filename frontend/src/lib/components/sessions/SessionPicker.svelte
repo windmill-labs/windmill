@@ -945,24 +945,20 @@
 		{@render selectionBar()}
 		{@render sessionList(false)}
 	{:else}
-		{#snippet listOptions(size: 'xs' | 'sm' | 'md')}
+		{#snippet listOptions(size: 'sm' | 'md')}
 			<DropdownV2
 				fixedHeight={false}
 				placement="bottom-end"
 				enableFlyTransition
 				items={listOptionItems(false)}
+				triggerLabel="Session list options"
+				class={twMerge(
+					'!justify-center rounded-md text-primary hover:bg-surface-hover',
+					size === 'sm' ? 'size-7' : 'size-8'
+				)}
 			>
 				{#snippet buttonReplacement()}
-					<Button
-						nonCaptureEvent
-						unifiedSize={size}
-						variant="subtle"
-						iconOnly
-						startIcon={{ icon: EllipsisVertical }}
-						title="Session list options"
-						aria-label="Session list options"
-						btnClasses="text-secondary"
-					/>
+					<EllipsisVertical size={size === 'sm' ? 13 : 14} />
 				{/snippet}
 			</DropdownV2>
 		{/snippet}

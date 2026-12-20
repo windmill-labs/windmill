@@ -22,8 +22,6 @@
 	import BranchOneEndNode from './renderers/nodes/branchOneEndNode.svelte'
 	import SubflowBound from './renderers/nodes/SubflowBound.svelte'
 	import NoBranchNode from './renderers/nodes/NoBranchNode.svelte'
-	import AssetNode from './renderers/nodes/AssetNode.svelte'
-	import AssetsOverflowedNode from './renderers/nodes/AssetsOverflowedNode.svelte'
 	import AiToolNode from './renderers/nodes/AIToolNode.svelte'
 	import NewAiToolNode from './renderers/nodes/NewAIToolNode.svelte'
 	import CollapsedGroupNode from './renderers/nodes/CollapsedGroupNode.svelte'
@@ -79,8 +77,6 @@
 		branchOneEnd: BranchOneEndNode,
 		subflowBound: SubflowBound,
 		noBranch: NoBranchNode,
-		asset: AssetNode,
-		assetsOverflowed: AssetsOverflowedNode,
 		aiTool: AiToolNode,
 		newAiTool: NewAiToolNode,
 		collapsedGroup: CollapsedGroupNode,

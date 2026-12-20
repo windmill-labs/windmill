@@ -23,7 +23,7 @@ export type FlowBuilderProps = {
 	selectedId: string | undefined
 	initialArgs?: Record<string, any>
 	loading?: boolean
-	flowStore: StateStore<OpenFlow>
+	flowStore: StateStore<OpenFlow & { draft_triggers?: Trigger[] }>
 	flowStateStore: StateStore<FlowState>
 	savedFlow?: Flow & { no_deployed?: boolean }
 	diffDrawer?: DiffDrawerI | undefined

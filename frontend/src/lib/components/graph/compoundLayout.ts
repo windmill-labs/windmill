@@ -34,7 +34,7 @@ type LayoutResult = {
 	groupDimensions?: Map<string, { width: number; height: number }>
 }
 
-const LOOP_INDENT = 25
+export const LOOP_INDENT = 25
 export const GROUP_PADDING = 16
 export const GROUP_TOP_PADDING = 32
 export const SUBFLOW_END_SUFFIX = '-subflow-end'
@@ -79,18 +79,18 @@ function detectGroups(
 
 		// Check for branch pattern: probe for baseId-branch-N nodes directly
 		const branchLabelIds: string[] = []
-		if (nodeIds.has(`${baseId}-branch-default`)) {
-			branchLabelIds.push(`${baseId}-branch-default`)
-		}
 		for (let i = 0; nodeIds.has(`${baseId}-branch-${i}`); i++) {
 			branchLabelIds.push(`${baseId}-branch-${i}`)
+		}
+		// Match the order of the conditions in the editor. The fallback runs last.
+		if (nodeIds.has(`${baseId}-branch-default`)) {
+			branchLabelIds.push(`${baseId}-branch-default`)
 		}
 
 		// Check for loop pattern: baseId-start node
 		const hasStart = nodeIds.has(`${baseId}-start`)
 
 		if (branchLabelIds.length > 0) {
-			// Branches are already in correct order: default first, then 0, 1, 2...
 			const branches = branchLabelIds.map((labelId) => ({
 				labelId,
 				innerIds: findInnerIds(labelId, id, nodeIds, childrenMap)

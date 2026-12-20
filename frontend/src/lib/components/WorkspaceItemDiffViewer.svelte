@@ -25,6 +25,7 @@ doesn't reflow the parent.
 	import type { RawAppFileItem } from './raw_apps/rawAppDiffUtils'
 	import { Loader2 } from 'lucide-svelte'
 	import { cleanValueProperties, replaceFalseWithUndefined } from '$lib/utils'
+	import { cleanFlowForComparison } from './flows/flowDeploymentDiff'
 	import { orderedYamlStringify } from '$lib/utils/orderedYaml'
 	import { scriptLangToEditorLang } from '$lib/scripts'
 
@@ -86,9 +87,10 @@ doesn't reflow the parent.
 		if (!raw || typeof raw !== 'object') {
 			return { metadata: raw == null ? '' : String(raw) }
 		}
-		const cleaned = structuredClone(
-			cleanValueProperties(replaceFalseWithUndefined(raw as Record<string, unknown>))
-		)
+		const cleaned =
+			kind === 'flow'
+				? cleanFlowForComparison(raw as Record<string, unknown>)
+				: cleanValueProperties(replaceFalseWithUndefined(raw))
 		const content = (cleaned as Record<string, unknown>)['content']
 		if (content !== undefined) {
 			delete (cleaned as Record<string, unknown>)['content']

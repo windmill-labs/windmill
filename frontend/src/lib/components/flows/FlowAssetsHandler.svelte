@@ -29,6 +29,7 @@
 	import {
 		assetEq,
 		getFlowModuleAssets,
+		withoutUnsetFields,
 		type AssetWithAccessType,
 		type AssetWithAltAccessType
 	} from '../assets/lib'
@@ -180,7 +181,7 @@
 			if (old?.alt_access_type) asset.alt_access_type = old.alt_access_type
 		}
 		const normalizedAssets = newAssets.length > 0 ? newAssets : undefined
-		if (!deepEqual(v.assets, normalizedAssets)) {
+		if (!deepEqual(v.assets?.map(withoutUnsetFields), normalizedAssets?.map(withoutUnsetFields))) {
 			if (prompt && flowAnalysis !== 'accepted' && normalizedAssets?.length) {
 				if (flowAnalysis === 'offered') return
 				flowAnalysis = 'offered'

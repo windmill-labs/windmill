@@ -17,8 +17,6 @@
 		captureInfo?: CaptureInfo | undefined
 		runnableArgs?: any
 		isValid?: boolean | undefined
-		hasPreprocessor?: boolean
-		isFlow?: boolean
 		captureLoading?: boolean
 	}
 
@@ -28,8 +26,6 @@
 		captureInfo = undefined,
 		runnableArgs = {},
 		isValid = undefined,
-		hasPreprocessor = false,
-		isFlow = false,
 		captureLoading = false
 	}: Props = $props()
 	const operatingWorkspace = useOperatingWorkspace()
@@ -57,33 +53,25 @@
 		on:applyArgs
 		on:updateSchema
 		on:addPreprocessor
-		on:testWithArgs
-		{hasPreprocessor}
-		{isFlow}
 	>
 		{#snippet description()}
-			{#if captureInfo.active}
-				<p in:fade={{ duration: 100, delay: 50 }} out:fade={{ duration: 50 }}>
-					Send a POST request to the URL below to simulate a http event.
-				</p>
-			{:else}
-				<p in:fade={{ duration: 100, delay: 50 }} out:fade={{ duration: 50 }}>
-					Start capturing to listen to HTTP requests on this test URL.
-				</p>
-			{/if}
+			Send a {(http_method ?? 'post').toUpperCase()} request to this test URL while listening.
 		{/snippet}
 
 		<Url url={captureURL} label="Test URL" />
 
-		<Label label="Example cURL" disabled={!captureInfo.active}>
-			<CopyableCodeBlock
-				disabled={!captureInfo.active}
-				code={`curl \\
+		{#if captureInfo.active}
+			<div in:fade={{ duration: 100 }}>
+				<Label label="Example cURL">
+					<CopyableCodeBlock
+						code={`curl \\
 -X ${(http_method ?? 'post').toUpperCase()} ${captureURL} \\
 -H 'Content-Type: application/json' \\
 -d '${JSON.stringify(cleanedRunnableArgs ?? {}, null, 2)}'`}
-				language={bash}
-			/>
-		</Label>
+						language={bash}
+					/>
+				</Label>
+			</div>
+		{/if}
 	</CaptureSection>
 {/if}

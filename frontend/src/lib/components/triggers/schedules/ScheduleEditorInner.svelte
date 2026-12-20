@@ -17,6 +17,7 @@
 	import Drawer from '$lib/components/common/drawer/Drawer.svelte'
 	import DrawerContent from '$lib/components/common/drawer/DrawerContent.svelte'
 	import CronInput from '$lib/components/CronInput.svelte'
+	import type SchemaForm from '$lib/components/SchemaForm.svelte'
 	import Path from '$lib/components/Path.svelte'
 	import LabelsInput from '$lib/components/LabelsInput.svelte'
 	import Required from '$lib/components/Required.svelte'
@@ -47,6 +48,7 @@
 	import { handleConfigChange } from '../utils'
 	import { withForkConflictRetry } from '$lib/utils/forkConflict'
 	import { useTriggerDraftSync } from '../useTriggerDraftSync.svelte'
+	import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 	import LocalDraftBanner from '$lib/components/LocalDraftBanner.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import { twMerge } from 'tailwind-merge'
@@ -60,6 +62,7 @@
 		inline = false,
 		onClose = undefined,
 		hideTarget = false,
+		flowEditor = false,
 		docDescription = undefined,
 		allowDraft = false,
 		draftSchema = undefined,
@@ -101,6 +104,7 @@
 	let fixedScriptPath = $state('')
 	let runnable: Pick<Script | Flow, 'schema'> | undefined = $state()
 	let args: Record<string, any> = $state({})
+	let schemaForm: SchemaForm | undefined = $state()
 	let loading = $state(false)
 	let drawerLoading = $state(true)
 	let showLoading = $state(false)
@@ -277,7 +281,7 @@
 				? ''
 				: (defaultValues?.path ?? (trigger?.isPrimary ? initialScriptPath : ''))
 			initialPath = path
-			cronVersion = s?.cron_version ?? 'v2'
+			cronVersion = s?.cron_version ?? (s?.schedule ? 'v1' : 'v2')
 			initialCronVersion = cronVersion
 			isLatestCron = cronVersion == 'v2'
 			schedule = s?.schedule ?? '0 0 12 * *'
@@ -300,9 +304,12 @@
 			dynamicSkipPath = s?.dynamic_skip ?? undefined
 
 			await setScheduleHandler(s)
-			permissionedAs = undefined
-			selectedPermissionedAs = undefined
-			preservePermissionedAs = false
+			permissionedAs =
+				flowEditor && trigger?.draftConfig?.preserve_permissioned_as
+					? defaultValues?.permissioned_as
+					: undefined
+			selectedPermissionedAs = permissionedAs
+			preservePermissionedAs = !!permissionedAs
 		} finally {
 			clearTimeout(loadingTimeout)
 			drawerLoading = false
@@ -325,7 +332,7 @@
 	}
 
 	async function loadScript(p: string | undefined): Promise<void> {
-		if (p) {
+		if (p && !(flowEditor && !isDeployed && draftSchema)) {
 			runnable = undefined
 			try {
 				if (is_flow) {
@@ -359,12 +366,16 @@
 				path: initialPath,
 				getDraft: true
 			})
-			const { draft: draftFromBackend, ...deployedSchedule } = s as any
+			const { draft, ...deployedSchedule } = s as any
+			const pending = UserDraftDbSyncer.peekPending({
+				workspace: wsId!,
+				itemKind: 'trigger_schedule',
+				path: initialPath
+			})
+			const overlay = pending ? pending.value : draft
 			await loadScheduleCfg(deployedSchedule)
 			return {
-				overlay: draftFromBackend
-					? ({ ...deployedSchedule, ...draftFromBackend } as Record<string, any>)
-					: undefined,
+				overlay: overlay ? ({ ...deployedSchedule, ...overlay } as Record<string, any>) : undefined,
 				// Draft-only: synthesized stand-in, no row, so saving must CREATE.
 				noDeployed: !!(s as any).no_deployed
 			}
@@ -383,7 +394,8 @@
 	async function loadScheduleCfg(cfg: Record<string, any>): Promise<void> {
 		loading = true
 
-		cronVersion = cfg.cron_version ?? 'v2'
+		// The scheduler treats saved expressions without a version as legacy.
+		cronVersion = cfg.cron_version ?? 'v1'
 		initialCronVersion = cronVersion
 		isLatestCron = cronVersion == 'v2'
 		enabled = cfg.enabled
@@ -470,7 +482,8 @@
 	function getScheduleCfg(): Record<string, any> {
 		return {
 			path: path,
-			schedule: formatCron(schedule),
+			// Padding an empty draft with wildcards would schedule a run every second.
+			schedule: flowEditor && (!validCRON || !schedule.trim()) ? schedule : formatCron(schedule),
 			timezone: timezone,
 			script_path: script_path,
 			is_flow: is_flow,
@@ -539,7 +552,7 @@
 
 	$effect(() => {
 		if (!drawerLoading) {
-			handleConfigChange(scheduleCfg, initialConfig, saveDisabled, edit, onConfigChange)
+			handleConfigChange(scheduleCfg, draftSync.deployed, saveDisabled, edit, onConfigChange)
 		}
 	})
 </script>
@@ -600,24 +613,30 @@
 			<Loader2 class="animate-spin" />
 		{/if}
 	{:else}
-		<PermissionedAsLine
-			{permissionedAs}
-			disabled={!can_write}
-			{path}
-			onPermissionedAsChange={(pa, preserve) => {
-				selectedPermissionedAs = pa
-				preservePermissionedAs = preserve
-			}}
-		/>
-		<div class="flex flex-col gap-8">
-			<Section headless>
+		{#snippet permission()}
+			<PermissionedAsLine
+				{permissionedAs}
+				disabled={!can_write}
+				{path}
+				onPermissionedAsChange={(pa, preserve) => {
+					selectedPermissionedAs = pa
+					preservePermissionedAs = preserve
+				}}
+			/>
+		{/snippet}
+		{#snippet details()}
+			<Section
+				label="Schedule details"
+				headless={!flowEditor}
+				collapsable={flowEditor && (trigger?.isPrimary || edit)}
+			>
 				<div class="flex flex-col gap-6">
 					<label class="flex flex-col gap-1">
 						<span class="text-xs font-semibold text-emphasis">Summary</span>
 						<!-- svelte-ignore a11y_autofocus -->
 						<TextInput
 							inputProps={{
-								autofocus: true,
+								autofocus: !flowEditor,
 								type: 'text',
 								placeholder: 'Short summary to be displayed when listed',
 								disabled: !can_write,
@@ -639,47 +658,53 @@
 					<LabelsInput bind:labels class="-mt-4" disabled={!can_write} />
 
 					<div class="flex flex-col gap-1">
-						<label for="path" class="text-xs font-semibold text-emphasis">Path</label>
-						{#if !edit && !trigger?.isPrimary}
-							<Path
-								workspaceOverride={wsId}
-								bind:dirty={dirtyPath}
-								bind:this={pathC}
-								checkInitialPathExistence={!edit}
-								bind:error={pathError}
-								bind:path
-								{initialPath}
-								namePlaceholder="schedule"
-								kind="schedule"
-								disableEditing={!can_write}
-								actingUser={actingUser ?? null}
-							/>
+						{#if flowEditor && trigger?.isPrimary && !edit}
+							<p class="text-xs text-secondary"
+								>This schedule takes the flow’s path when deployed.</p
+							>
 						{:else}
-							<div class="flex justify-start w-full">
-								<Badge
-									color="gray"
-									class={twMerge(
-										'center-center !bg-surface-secondary !text-secondary rounded-r-none border',
-										ButtonType.UnifiedMinHeightClasses['md']
-									)}
-								>
-									Schedule path (not editable)
-								</Badge>
-								<input
-									type="text"
-									readonly
-									value={path}
-									size={path?.length || 50}
-									class={twMerge(
-										'font-mono !text-2xs grow shrink overflow-x-auto !py-0 !border-l-0 !rounded-l-none',
-										ButtonType.UnifiedMinHeightClasses['md']
-									)}
-									onfocus={({ currentTarget }) => {
-										currentTarget.select()
-									}}
+							<label for="path" class="text-xs font-semibold text-emphasis">Path</label>
+							{#if !edit && !trigger?.isPrimary}
+								<Path
+									workspaceOverride={wsId}
+									bind:dirty={dirtyPath}
+									bind:this={pathC}
+									checkInitialPathExistence={!edit}
+									bind:error={pathError}
+									bind:path
+									{initialPath}
+									namePlaceholder="schedule"
+									kind="schedule"
+									disableEditing={!can_write}
+									actingUser={actingUser ?? null}
 								/>
-								<!-- <span class="font-mono text-sm break-all">{path}</span> -->
-							</div>
+							{:else}
+								<div class="flex justify-start w-full">
+									<Badge
+										color="gray"
+										class={twMerge(
+											'center-center !bg-surface-secondary !text-secondary rounded-r-none border',
+											ButtonType.UnifiedMinHeightClasses['md']
+										)}
+									>
+										Schedule path (not editable)
+									</Badge>
+									<input
+										type="text"
+										readonly
+										value={path}
+										size={path?.length || 50}
+										class={twMerge(
+											'font-mono !text-2xs grow shrink overflow-x-auto !py-0 !border-l-0 !rounded-l-none',
+											ButtonType.UnifiedMinHeightClasses['md']
+										)}
+										onfocus={({ currentTarget }) => {
+											currentTarget.select()
+										}}
+									/>
+									<!-- <span class="font-mono text-sm break-all">{path}</span> -->
+								</div>
+							{/if}
 						{/if}
 					</div>
 
@@ -695,8 +720,16 @@
 					</label>
 				</div>
 			</Section>
+		{/snippet}
+		{#if !flowEditor}
+			{@render permission()}
+		{/if}
+		<div class={flowEditor ? 'flex flex-col gap-4' : 'flex flex-col gap-8'}>
+			{#if !flowEditor}
+				{@render details()}
+			{/if}
 
-			<Section label="Schedule">
+			<Section label="Schedule" headless={flowEditor}>
 				{#snippet header()}
 					{#if cronVersion === 'v1'}
 						<Tooltip>Schedules use CRON syntax. Seconds are mandatory.</Tooltip>
@@ -709,7 +742,7 @@
 						>
 					{/if}
 				{/snippet}
-				<div class="flex flex-col gap-6">
+				<div class={flowEditor ? 'flex flex-col gap-3' : 'flex flex-col gap-6'}>
 					{#if initialCronVersion !== 'v2'}
 						<div class="flex flex-row">
 							<AlertTriangle color="orange" class="mr-2" size={16} />
@@ -729,6 +762,7 @@
 						</div>
 					{/if}
 					<CronInput
+						{flowEditor}
 						disabled={!can_write}
 						bind:schedule
 						bind:timezone
@@ -752,7 +786,14 @@
 				</div>
 			</Section>
 
-			<Section label="Runnable">
+			<Section label={flowEditor ? 'Schedule inputs' : 'Runnable'} compact={flowEditor}>
+				{#snippet action()}
+					{#if flowEditor && schemaForm && can_write}
+						<Button variant="subtle" unifiedSize="sm" onClick={() => schemaForm?.setDefaults()}>
+							Reset to defaults
+						</Button>
+					{/if}
+				{/snippet}
 				{#if !hideTarget}
 					{#if fixedScriptPath != ''}
 						<PipelineLockedRunnableInfo path={fixedScriptPath} />
@@ -814,11 +855,17 @@
 						{#if runnable || draftSchema}
 							{@const schema = draftSchema ?? runnable?.schema}
 							{#if schema && schema.properties && Object.keys(schema.properties).length > 0}
+								{#if flowEditor}
+									<p class="text-xs text-secondary mb-2">
+										Scheduled runs use these values. Test inputs stay separate.
+									</p>
+								{/if}
 								{#await import('$lib/components/SchemaForm.svelte')}
 									<Loader2 class="animate-spin" />
 								{:then Module}
 									<Module.default
-										showReset
+										bind:this={schemaForm}
+										showReset={!flowEditor}
 										onlyMaskPassword
 										disabled={!can_write}
 										helperScript={runnable && script_path && !script_path.startsWith('hub/')
@@ -835,7 +882,11 @@
 								{/await}
 							{:else}
 								<div class="text-xs text-secondary">
-									This {is_flow ? 'flow' : 'script'} takes no argument
+									{#if flowEditor}
+										This flow has no inputs.
+									{:else}
+										This {is_flow ? 'flow' : 'script'} takes no argument
+									{/if}
 								</div>
 							{/if}
 						{:else if script_path != ''}
@@ -854,6 +905,12 @@
 				</div>
 			</Section>
 
+			{#if flowEditor}
+				<div>
+					{@render permission()}
+					{@render details()}
+				</div>
+			{/if}
 			<Section label="Advanced" collapsable>
 				{#snippet header()}
 					<TriggerAdvancedBadges
@@ -884,7 +941,7 @@
 					bind:tag
 				/>
 			</Section>
-			<div class="pb-8" />
+			<div class="pb-8"></div>
 		</div>
 	{/if}
 {/snippet}
@@ -929,14 +986,18 @@
 		{@render drawerBody()}
 	</Drawer>
 {:else}
-	<Section label={!customLabel ? 'Schedule' : ''} headerClass="grow min-w-0 h-[30px]">
+	<Section
+		label={!customLabel ? 'Schedule' : ''}
+		compact={flowEditor}
+		headerClass={flowEditor ? 'grow min-w-56 max-w-full h-[30px]' : 'grow min-w-0 h-[30px]'}
+	>
 		{#snippet header()}
 			{#if customLabel}
 				{@render customLabel()}
 			{/if}
 		{/snippet}
 		{#snippet action()}
-			<div class="flex flex-row gap-2 items-center">
+			<div class="flex flex-row gap-2 items-center" class:ml-auto={flowEditor}>
 				{@render saveButton()}
 			</div>
 		{/snippet}

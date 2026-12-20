@@ -1,14 +1,16 @@
 <script lang="ts">
 	import {
-		GitBranch,
-		Repeat,
-		Code,
+		Ban,
+		Circle,
+		CircleCheck,
+		CircleX,
+		Clock,
+		Hourglass,
+		Loader2,
+		TriangleAlert,
 		ArrowDownToLine,
 		ArrowDownFromLine,
-		FoldVertical,
-		UnfoldVertical,
-		ExternalLink,
-		Keyboard
+		ExternalLink
 	} from 'lucide-svelte'
 	import ObjectViewer from './propertyPicker/ObjectViewer.svelte'
 	import LogViewer from './LogViewer.svelte'
@@ -16,12 +18,12 @@
 	import type { FlowModule, FlowModuleValue, FlowStatusModule, Job } from '$lib/gen'
 	import { twMerge } from 'tailwind-merge'
 	import FlowJobsMenu from './flows/map/FlowJobsMenu.svelte'
-	import BarsStaggered from './icons/BarsStaggered.svelte'
+	import { Badge, Button } from './common'
+	import { HOVER_ACTIONS_CLASS } from './common/table/unruledList'
 	import type { GraphModuleState } from './graph/model'
-	import type { NavigationChain } from '$lib/keyboardChain'
-	import { updateLinks } from '$lib/keyboardChain'
+	import { flowLogOutput, stepLogOutput } from './flowLogOutput'
+	import { WM_LOGS_SKIPPED } from '$lib/consts'
 	import FlowLogRow from './FlowLogRow.svelte'
-	import { Tooltip } from './meltComponents'
 	import FlowTimelineBar from './FlowTimelineBar.svelte'
 	import { getActiveReplay } from './recording/replay.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
@@ -29,16 +31,27 @@
 	const operatingWorkspace = useOperatingWorkspace()
 
 	type RootJobData = Partial<Job>
+	type LogStatus = FlowStatusModule['type'] | 'Canceled'
+
+	const statusIcons = {
+		Canceled: { icon: Ban, label: 'Canceled', color: 'text-secondary' },
+		Failure: { icon: CircleX, label: 'Failed', color: 'text-red-500' },
+		Success: { icon: CircleCheck, label: 'Succeeded', color: 'text-green-500' },
+		InProgress: { icon: Loader2, label: 'Running', color: 'animate-spin text-blue-500' },
+		WaitingForEvents: { icon: Hourglass, label: 'Waiting for events', color: 'text-violet-500' },
+		WaitingForExecutor: { icon: Clock, label: 'Waiting for a worker', color: 'text-secondary' },
+		WaitingForPriorSteps: { icon: Circle, label: 'Not started', color: 'text-secondary' }
+	}
 
 	interface Props {
 		modules: FlowModule[]
+		keptSteps: ReadonlySet<string>
 		localModuleStates: Record<string, GraphModuleState>
 		rootJob: RootJobData | undefined
 		expandedRows: Record<string, boolean>
 		allExpanded?: boolean
 		showResultsInputs?: boolean
 		toggleExpanded: (id: string) => void
-		toggleExpandAll?: () => void
 		workspaceId: string | undefined
 		render: boolean
 		level?: number
@@ -48,10 +61,11 @@
 				| { id: string; index: number; manuallySet: true; moduleId: string }
 				| { manuallySet: false; moduleId: string }
 		) => Promise<void>
-		getSelectedIteration: (stepId: string) => number
 		flowSummary?: string
+		isIteration?: boolean
 		currentId?: string | null
-		navigationChain?: NavigationChain
+		showSystemLogs: boolean
+		resolvedLogs: Map<string, string>
 		select: (id: string) => void
 		timelineMin?: number
 		timelineTotal?: number
@@ -60,61 +74,68 @@
 			Array<{ created_at?: number; started_at?: number; duration_ms?: number; id: string }>
 		>
 		timelineNow: number
-		timelineAvailableWidths: Record<string, number>
-		timelinelWidth: number
 		showTimeline?: boolean
 	}
 
 	let {
 		modules,
+		keptSteps,
 		localModuleStates,
 		rootJob,
 		expandedRows,
 		allExpanded,
 		showResultsInputs,
 		toggleExpanded,
-		toggleExpandAll,
 		workspaceId,
 		render,
 		level = 0,
 		flowId = 'root',
 		onSelectedIteration,
-		getSelectedIteration,
 		flowSummary,
+		isIteration = false,
 		currentId,
-		navigationChain = $bindable(),
+		showSystemLogs,
+		resolvedLogs,
 		select,
 		timelineMin: timelineMinAbsolute,
 		timelineTotal: timelineTotalAbsolute,
 		timelineItems,
 		timelineNow,
-		timelineAvailableWidths = $bindable(),
-		timelinelWidth,
-		showTimeline = true
+		showTimeline = false
 	}: Props = $props()
 
 	let isReplay = $derived(!!getActiveReplay())
+	const scope = $derived(level === 0 ? 'Flow' : isIteration ? 'Iteration' : 'Branch')
+	const keptFlow = $derived(
+		level > 0 && rootJob?.id && modules.length > 0 && modules.every((m) => keptSteps.has(m.id))
+	)
 
 	function getJobLink(jobId: string | undefined): string {
 		if (!jobId) return ''
 		return `/run/${jobId}?workspace=${workspaceId ?? $operatingWorkspace}`
 	}
 
-	function getStatusColor(status: FlowStatusModule['type'] | undefined): string {
-		const statusColors = {
-			Success: 'text-green-500',
-			Failure: 'text-red-500',
-			InProgress: 'text-yellow-500',
-			WaitingForPriorSteps: 'text-gray-400',
-			WaitingForEvents: 'text-purple-400',
-			WaitingForExecutor: 'text-gray-400'
+	function stepKind(type: FlowModuleValue['type']): string {
+		switch (type) {
+			case 'forloopflow':
+				return 'For loop'
+			case 'whileloopflow':
+				return 'While loop'
+			case 'branchall':
+				return 'Branch to all'
+			case 'branchone':
+				return 'Branch to one'
+			case 'flow':
+				return 'Subflow'
+			default:
+				return 'Step'
 		}
-		return status ? statusColors[status] : 'text-gray-400'
 	}
 
-	function getFlowStatus(job: RootJobData | undefined): FlowStatusModule['type'] | undefined {
+	function getFlowStatus(job: RootJobData | undefined): LogStatus | undefined {
 		if (!job) return undefined
 		if (job.type === 'CompletedJob') {
+			if (job.canceled) return 'Canceled'
 			return job.success ? 'Success' : 'Failure'
 		} else if (job.type === 'QueuedJob') {
 			return 'InProgress'
@@ -123,19 +144,30 @@
 		}
 	}
 
+	// Cancellation leaves the interrupted module in Failure. Earlier failures may be genuine.
+	function interrupted(id: string) {
+		const status = rootJob?.flow_status
+		const step = localModuleStates[id]
+		return (
+			!!rootJob?.canceled &&
+			step?.type === 'Failure' &&
+			(status?.modules?.[status.step]?.id === id || step.result?.error?.name === 'Canceled')
+		)
+	}
+
 	function getStepProgress(job: RootJobData | undefined, totalSteps: number): string {
 		if (!job || totalSteps === 0) return ''
 
 		// If flow is completed, show total steps
 		if (job.type === 'CompletedJob') {
-			return ` (${totalSteps} step${totalSteps === 1 ? '' : 's'})`
+			return `${totalSteps} step${totalSteps === 1 ? '' : 's'}`
 		}
 
 		// If flow is running, use flow_status.step if available (like JobStatus.svelte)
 		if (job.type === 'QueuedJob') {
 			if (job.flow_status?.step !== undefined) {
 				const currentStep = (job.flow_status.step ?? 0) + 1
-				return ` (step ${currentStep} of ${totalSteps})`
+				return `Step ${currentStep} of ${totalSteps}`
 			}
 
 			return ''
@@ -144,10 +176,8 @@
 		return ''
 	}
 
-	function isExpanded(id: string, isRunning: boolean = false): boolean {
-		// If explicitly set in expandedRows, use that value
-		// Otherwise, fall back to allExpanded
-		return expandedRows[id] ?? (allExpanded || isRunning)
+	function isExpanded(id: string): boolean {
+		return expandedRows[id] ?? allExpanded ?? true
 	}
 
 	function hasEmptySubflow(stepId: string, stepType: FlowModuleValue['type'] | undefined): boolean {
@@ -202,7 +232,7 @@
 
 				// Check if this entry itself has an error (but don't flag it - only its parents)
 				const stepStatus = localModuleStates[module.id]?.type
-				if (stepStatus === 'Failure') {
+				if (stepStatus === 'Failure' && !interrupted(module.id)) {
 					currentEntryHasError = true
 					// Don't add the entry itself to parentsWithErrors
 				}
@@ -221,139 +251,43 @@
 		return parentsWithErrors
 	}
 
-	// Get flow info for display
+	function displayLogs(id: string | undefined, logs: string | undefined, isFlow = false) {
+		if (!logs) return ''
+		if (id && logs.startsWith(WM_LOGS_SKIPPED)) logs = resolvedLogs.get(id) ?? logs
+		if (showSystemLogs) return logs
+		return isFlow ? flowLogOutput(logs) : stepLogOutput(logs)
+	}
+
 	const flowInfo = $derived.by(() => {
 		if (!rootJob) return undefined
-		const parentsWithErrors = findParentsOfErrors(modules)
+		const parentsWithErrors = showTimeline ? findParentsOfErrors(modules) : undefined
 		return {
 			jobId: rootJob.id,
 			inputs: rootJob.args || {},
 			result: rootJob.type === 'CompletedJob' ? rootJob.result : undefined,
-			logs: rootJob.logs || '',
+			logs: displayLogs(rootJob.id, rootJob.logs, true),
 			status: rootJob.type,
-			label: flowSummary,
-			hasErrors: parentsWithErrors.has(flowId),
+			hasErrors: parentsWithErrors?.has(flowId),
 			parentsWithErrors
 		}
 	})
 
-	let subloopNavigationChains = $state<Record<string, NavigationChain>>({})
-
 	let useRelativeTimeline = $state(false)
 
-	function buildNavigationLinks(): NavigationChain {
-		const items: string[] = []
-
-		// Flow header (always first)
-		items.push(`flow-${flowId}`)
-
-		if (level > 0 && !isExpanded(`flow-${flowId}`)) {
-			return { [`flow-${flowId}`]: { upId: null, downId: null } }
-		}
-
-		// Flow input (if exists and shown)
-		if (
-			showResultsInputs &&
-			flowInfo &&
-			flowInfo.inputs &&
-			Object.keys(flowInfo.inputs).length > 0
-		) {
-			items.push(`flow-${flowId}-input`)
-		}
-
-		// Add modules in order
-		modules.forEach((module) => {
-			items.push(module.id)
-
-			// If module is expanded, add its children
-			if (
-				isExpanded(
-					module.id,
-					localModuleStates[module.id]?.type === 'InProgress' ||
-						localModuleStates[module.id]?.type === 'WaitingForExecutor'
-				)
-			) {
-				// Check if it has subflows
-				const subflows = getSubflows(module)
-				if (subflows.length > 0) {
-					// Add subflow IDs
-					subflows.forEach((subflow) => {
-						items.push(`flow-${subflow.flowId}`)
-					})
-				} else {
-					// Add input if exists and shown (leaf nodes only)
-					if (
-						showResultsInputs &&
-						localModuleStates[module.id]?.args &&
-						Object.keys(localModuleStates[module.id].args).length > 0
-					) {
-						items.push(`${module.id}-input`)
-					}
-
-					items.push(`${module.id}-logs`)
-
-					// Add result if exists and shown (leaf nodes only)
-					if (showResultsInputs && localModuleStates[module.id]?.result !== undefined) {
-						items.push(`${module.id}-result`)
-					}
-				}
-			}
-		})
-
-		// Flow result (if exists and shown)
-		if (
-			showResultsInputs &&
-			flowInfo &&
-			flowInfo.result !== undefined &&
-			rootJob?.type === 'CompletedJob'
-		) {
-			items.push(`flow-${flowId}-result`)
-		}
-
-		// Convert items to navigation links
-		let links = items.reduce((acc, itemId, index) => {
-			let upId: string | null = index > 0 ? items[index - 1] : null
-			let downId: string | null = index < items.length - 1 ? items[index + 1] : null
-
-			acc[itemId] = { upId, downId }
-			return acc
-		}, {} as NavigationChain)
-
-		// Add subflow chains
-		Object.entries(subloopNavigationChains).forEach(([_, chain]) => {
-			links = updateLinks($state.snapshot(links), $state.snapshot(chain))
-		})
-
-		return links
-	}
-
-	const links = $derived.by(buildNavigationLinks)
-
-	$effect(() => {
-		navigationChain = links
-	})
-
-	// Helper to check if an item is currently focused
 	function isCurrent(itemId: string): boolean {
 		return currentId === itemId
 	}
 
-	// Scroll current item into view
-	$effect(() => {
-		if (currentId) {
-			const element = document.querySelector(`[data-nav-id="${currentId}"]`)
-			if (element) {
-				// Only scroll if the element is visible (not in a hidden tab)
-				const rect = element.getBoundingClientRect()
-				const isElementVisible = rect.width > 0 && rect.height > 0
-
-				if (isElementVisible) {
-					;(element as HTMLElement).focus?.({ preventScroll: true })
-					element.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-				}
-			}
-		}
-	})
+	const visibleModules = $derived(
+		showTimeline
+			? modules
+			: modules.filter(({ id }) => {
+					const state = localModuleStates[id]
+					return (
+						state?.logs || state?.job_id || (state?.type && state.type !== 'WaitingForPriorSteps')
+					)
+				})
+	)
 
 	function hasSubflows(module: FlowModule) {
 		return (
@@ -368,9 +302,12 @@
 		const subflows: Array<{ modules: FlowModule[]; label: string; flowId: string }> = []
 
 		if (module.value.type === 'forloopflow' || module.value.type === 'whileloopflow') {
+			const loop = localModuleStates[module.id]
 			subflows.push({
 				modules: module.value.modules,
-				label: module.summary || '',
+				label: loop?.flow_jobs?.length
+					? `Iteration ${(loop.selectedForloopIndex ?? 0) + 1}`
+					: 'Loop body',
 				flowId: `${module.id}-subflow`
 			})
 		} else if (module.value.type === 'branchall' || module.value.type === 'branchone') {
@@ -378,7 +315,7 @@
 			if (module.value.type === 'branchone') {
 				subflows.push({
 					modules: module.value.default,
-					label: 'default',
+					label: 'Otherwise',
 					flowId: `${module.id}-subflow-default`
 				})
 			}
@@ -388,7 +325,7 @@
 				const branch = module.value.branches[i]
 				subflows.push({
 					modules: branch.modules,
-					label: branch.summary || `branch ${i + 1}`,
+					label: branch.summary || `Branch ${i + 1}`,
 					flowId: `${module.id}-subflow-${i}`
 				})
 			}
@@ -419,34 +356,42 @@
 			return undefined
 		}
 
-		const jobType =
-			localModuleStates[moduleId]?.type === 'Failure' ||
-			localModuleStates[moduleId]?.type === 'Success'
-				? 'CompletedJob'
-				: ('QueuedJob' as Job['type'])
-		let jobId = localModuleStates[moduleId]?.job_id
-		let timelineItem = timelineItems?.[moduleId]?.find((item) => item.id === jobId)
-		let success = localModuleStates[moduleId]?.type === 'Success'
-		let result = localModuleStates[moduleId]?.result
+		const state = localModuleStates[moduleId]
+		if (!state?.type || state.type === 'WaitingForPriorSteps') return undefined
+		let jobType =
+			state.type === 'Failure' || state.type === 'Success' ? 'CompletedJob' : 'QueuedJob'
+		let jobId = state.job_id
+		let success = state.type === 'Success'
+		let result = state.result
+		let logs = state.logs
+		let args = state.args
 
 		// if the subflow is part of a loop or branchAll
-		if (localModuleStates[moduleId]?.flow_jobs) {
-			const index =
-				moduleType === 'forloopflow' || moduleType === 'whileloopflow'
-					? (localModuleStates[moduleId]?.selectedForloopIndex ?? idx)
-					: idx
-			jobId = localModuleStates[moduleId]?.flow_jobs[index]
-			timelineItem = timelineItems?.[moduleId]?.find((item) => item.id === jobId)
-			result = localModuleStates[moduleId]?.flow_jobs_results?.[index]
-			success = localModuleStates[moduleId]?.flow_jobs_success?.[index] ?? false
+		if (state.flow_jobs) {
+			const loop = moduleType === 'forloopflow' || moduleType === 'whileloopflow'
+			const selected = loop ? (state.selectedForloopIndex ?? idx) : idx
+			const index = selected === -1 ? state.flow_jobs.length - 1 : selected
+			jobId = state.flow_jobs[index]
+			if (!jobId) return
+			const member = state.branchJobs?.[jobId] ?? (jobId === state.job_id ? state : undefined)
+			logs = member?.logs
+			args = member?.args
+			result = member ? member.result : state.flow_jobs_results?.[index]
+			const completed = state.flow_jobs_success?.[index]
+			success = completed ?? member?.memberType === 'Success'
+			jobType = completed != null || member?.memberType === 'Success' || member?.memberType === 'Failure'
+				? 'CompletedJob'
+				: 'QueuedJob'
 		}
+		const timelineItem = timelineItems?.[moduleId]?.find((item) => item.id === jobId)
 		return {
 			id: jobId,
 			type: jobType,
-			logs: localModuleStates[moduleId]?.logs,
-			result: result,
-			args: localModuleStates[moduleId]?.args,
-			success: success,
+			logs,
+			result,
+			args,
+			success,
+			canceled: interrupted(moduleId) && (!state.flow_jobs || result?.error?.name === 'Canceled'),
 			started_at: timelineItem?.started_at,
 			created_at: timelineItem?.created_at,
 			duration_ms: timelineItem?.duration_ms
@@ -472,7 +417,7 @@
 
 	function isJobFailure(jobId?: string, moduleId?: string) {
 		if (!moduleId) {
-			return rootJob?.type === 'CompletedJob' && rootJob?.['success'] === false
+			return getFlowStatus(rootJob) === 'Failure'
 		}
 		// if a jobId is provided, check the flow_jobs_success array for a specific job
 		if (localModuleStates[moduleId]?.flow_jobs_success && !!jobId) {
@@ -481,549 +426,328 @@
 				return localModuleStates[moduleId]?.flow_jobs_success?.[index] === false
 			}
 		}
-		return localModuleStates[moduleId]?.type === 'Failure'
+		return localModuleStates[moduleId]?.type === 'Failure' && !interrupted(moduleId)
 	}
 </script>
 
-{#if render}
-	{#if level === 0 && toggleExpandAll}
-		<div class="flex justify-end gap-4 items-center p-2 bg-surface-secondary border-b">
-			<Tooltip>
-				{#snippet text()}
-					Keyboard navigation available - ↑/↓/Enter
-				{/snippet}
-				<Keyboard size={16} class="text-primary" />
-			</Tooltip>
-			<div class="flex items-center gap-2 whitespace-nowrap">
-				<label for="showTimeline" class="text-xs text-primary hover:text-primary transition-colors"
-					>Show timeline</label
-				>
-				<div class="flex-shrink-0">
-					<input
-						type="checkbox"
-						name="showTimeline"
-						id="showTimeline"
-						bind:checked={showTimeline}
-						class="w-3 h-4 accent-primary -my-1"
-					/>
-				</div>
-			</div>
-			<div class="flex items-center gap-2 whitespace-nowrap">
-				<label
-					for="showResultsInputs"
-					class="text-xs text-primary hover:text-primary transition-colors"
-					>Show inputs/results</label
-				>
-				<div class="flex-shrink-0">
-					<input
-						type="checkbox"
-						name="showResultsInputs"
-						id="showResultsInputs"
-						bind:checked={showResultsInputs}
-						class="w-3 h-4 accent-primary -my-1"
-					/>
-				</div>
-			</div>
-			<button
-				onclick={toggleExpandAll}
-				class="text-xs text-primary hover:text-primary transition-colors flex items-center gap-2 min-w-24 justify-end"
-			>
-				{allExpanded ? 'Collapse All' : 'Expand All'}
-				{#if allExpanded}
-					<FoldVertical size={16} />
-				{:else}
-					<UnfoldVertical size={16} />
-				{/if}
-			</button>
+{#snippet statusIcon(status: LogStatus | undefined, hasErrors?: boolean)}
+	{@const { icon: Icon, label, color } = statusIcons[status ?? 'WaitingForPriorSteps']}
+	{#if showTimeline || (status && status !== 'Success' && status !== 'WaitingForPriorSteps')}
+		<span class="shrink-0 {color}" title={label}>
+			<Icon size={14} /><span class="sr-only">{label}</span>
+		</span>
+	{/if}
+	{#if hasErrors && status !== 'Failure'}
+		<span class="shrink-0 text-red-500" title="A step in this flow failed">
+			<TriangleAlert size={16} /><span class="sr-only">A step in this flow failed</span>
+		</span>
+	{/if}
+{/snippet}
+
+{#snippet keptBadge()}
+	<Badge
+		small
+		wrapperClass="ml-1"
+		title="These logs come from an earlier run. This step did not run again."
+	>
+		Kept
+	</Badge>
+{/snippet}
+
+{#snippet jobLink(id?: string)}
+	{#if !isReplay}
+		<div class="w-5 shrink-0 {HOVER_ACTIONS_CLASS} [@media(hover:none)]:*:opacity-100">
+			{#if id}
+				<Button
+					href={getJobLink(id)}
+					target="_blank"
+					rel="noopener noreferrer"
+					title="Open run in a new tab"
+					aria-label="Open run in a new tab"
+					variant="subtle"
+					unifiedSize="xs"
+					iconOnly
+					startIcon={{ icon: ExternalLink }}
+				/>
+			{/if}
 		</div>
 	{/if}
-	<ul class="w-full font-mono text-xs bg-surface-secondary list-none">
-		<!-- Flow entry -->
+{/snippet}
+
+{#snippet dataRow(id: string, name: 'inputs' | 'result', value: unknown, owner = 'Step')}
+	<FlowLogRow {id} isCollapsible {isCurrent} {isExpanded} {toggleExpanded} {select}>
+		{#snippet label()}
+			{#if name === 'inputs'}
+				<ArrowDownToLine size={16} class="shrink-0 text-secondary" />
+			{:else}
+				<ArrowDownFromLine size={16} class="shrink-0 text-secondary" />
+			{/if}
+			<span class="text-primary">{owner} {name}</span>
+		{/snippet}
+		<div class="overflow-x-auto px-3 py-2">
+			<ObjectViewer json={value} pureViewer={true} />
+		</div>
+	</FlowLogRow>
+{/snippet}
+
+{#snippet logs(content: string, jobId: string | undefined, status: LogStatus | undefined)}
+	<LogViewer
+		{content}
+		jobId={isReplay ? undefined : jobId}
+		onLogsResolved={(raw) => {
+			if (jobId) resolvedLogs.set(jobId, raw)
+		}}
+		isLoading={false}
+		noPadding
+		download={false}
+		noAutoScroll={status === 'Success'}
+		expandOnly
+		tag={undefined}
+		noMaxH
+		wrapperClass="overflow-hidden text-emphasis [&_pre]:max-h-80 [&_pre]:whitespace-pre-wrap [&_pre]:[overflow-wrap:anywhere]"
+	/>
+{/snippet}
+
+{#if render}
+	<ul class="min-w-0">
 		<FlowLogRow
 			id={`flow-${flowId}`}
 			isCollapsible={level > 0}
-			isRunning={rootJob?.type === 'QueuedJob'}
+			hideHeader={(level === 0 || isIteration) &&
+				!showTimeline &&
+				!showResultsInputs &&
+				!flowInfo?.logs}
 			{isCurrent}
 			{isExpanded}
 			{toggleExpanded}
-			class={rootJob?.type === undefined ? 'opacity-50' : ''}
 			{select}
 		>
 			{#snippet label()}
-				<div class="flex items-center gap-2">
-					<!-- Flow icon -->
-					{@render flowIcon(getFlowStatus(rootJob), flowInfo?.hasErrors)}
-
-					<div class="text-xs text-left font-mono">
-						{level == 0 ? 'Flow' : 'Subflow'}
-						{#if flowInfo?.label}
-							: {flowInfo.label}
-						{/if}
-						<span class="text-primary">{getStepProgress(rootJob, modules.length)}</span>
-					</div>
-
-					<div
-						class="min-w-min grow group"
-						bind:clientWidth={
-							() => timelineAvailableWidths[flowId] ?? 0,
-							(v) => (timelineAvailableWidths[flowId] = v)
-						}
-					>
-						{#if timelineItems && showTimeline && timelineMin != undefined && timelineTotal}
-							{@const moduleItems = [
-								{
-									started_at: rootJob?.started_at
-										? new Date(rootJob.started_at).getTime()
-										: undefined,
-									duration_ms: rootJob?.['duration_ms'] ?? timelineTotal,
-									id: flowId
-								}
-							]}
-							<FlowTimelineBar
-								total={timelineTotal}
-								min={timelineMin}
-								items={moduleItems}
-								now={timelineNow}
-								{timelinelWidth}
-								showZoomButtons={level > 0 && isExpanded(`flow-${flowId}`)}
-								onZoom={() => {
-									useRelativeTimeline = !useRelativeTimeline
-								}}
-								zoom={useRelativeTimeline ? 'in' : 'out'}
-								isJobFailure={(id) => isJobFailure(id)}
-							/>
-						{/if}
-					</div>
-
-					{#if flowInfo?.jobId && !isReplay}
-						<a
-							href={getJobLink(flowInfo.jobId)}
-							class="text-xs text-gray-400 hover:text-primary pl-1"
-							target="_blank"
-							rel="noopener noreferrer"
-							onclick={(e) => e.stopPropagation()}
-						>
-							<ExternalLink size={12} />
-						</a>
+				{@const progress = showTimeline && getStepProgress(rootJob, modules.length)}
+				{#if showTimeline && !keptFlow}
+					{@render statusIcon(getFlowStatus(rootJob), flowInfo?.hasErrors)}
+				{/if}
+				<span class="min-w-0 break-words">
+					<span class={rootJob?.type ? 'text-tertiary' : 'text-secondary'}>
+						{flowSummary || (level === 0 ? 'Flow' : 'Subflow')}
+					</span>
+					{#if showTimeline && keptFlow}
+						{@render keptBadge()}
+					{:else if progress}
+						<span class="ml-1 font-normal text-secondary whitespace-nowrap">· {progress}</span>
 					{/if}
-				</div>
+				</span>
 			{/snippet}
 
-			{#if level === 0 || isExpanded(`flow-${flowId}`, rootJob?.type === 'QueuedJob')}
-				<div class="mb-2 transition-all duration-200 ease-in-out w-full">
-					<!-- Flow logs -->
-					{#if flowInfo?.logs}
-						<LogViewer
-							content={flowInfo.logs}
-							jobId={isReplay ? undefined : flowInfo.jobId}
-							isLoading={false}
-							small={true}
-							download={false}
-							noAutoScroll={true}
-							tag={undefined}
-							noPadding
-							noMaxH
-							wrapperClass="w-full mb-2 pr-2"
-						/>
-					{/if}
+			{#snippet trailing()}
+				{#if !keptFlow && timelineItems && showTimeline && timelineMin != undefined && timelineTotal}
+					<FlowTimelineBar
+						total={timelineTotal}
+						min={timelineMin}
+						items={[
+							{
+								started_at: rootJob?.started_at
+									? new Date(rootJob.started_at).getTime()
+									: undefined,
+								duration_ms: rootJob?.['duration_ms'] ?? timelineTotal,
+								id: flowId
+							}
+						]}
+						now={timelineNow}
+						showZoomButtons={level > 0 && isExpanded(`flow-${flowId}`)}
+						onZoom={() => (useRelativeTimeline = !useRelativeTimeline)}
+						zoom={useRelativeTimeline ? 'in' : 'out'}
+						isJobFailure={(id) => isJobFailure(id)}
+					/>
+				{/if}
+				{@render jobLink(flowInfo?.jobId)}
+			{/snippet}
 
-					<!-- Flow steps - nested as children -->
-					<ul class="w-full font-mono text-xs bg-surface-secondary list-none border-l">
-						<!-- Flow inputs as first row entry -->
-						{#if showResultsInputs && flowInfo?.inputs && Object.keys(flowInfo.inputs).length > 0}
-							<FlowLogRow
-								id={`flow-${flowId}-input`}
-								isCollapsible={true}
-								isRunning={false}
-								{isCurrent}
-								{isExpanded}
-								{toggleExpanded}
-								{select}
-							>
-								{#snippet label()}
-									<div class="flex items-center gap-2 grow min-w-0">
-										<ArrowDownToLine size={10} />
-										<span class="text-xs font-mono">Inputs</span>
-									</div>
-								{/snippet}
-								{#if isExpanded(`flow-${flowId}-input`)}
-									<div class="my-1 transition-all duration-200 ease-in-out">
-										<div class="pl-4">
-											<ObjectViewer json={flowInfo.inputs} pureViewer={true} />
-										</div>
-									</div>
-								{/if}
-							</FlowLogRow>
-						{/if}
-
-						{#if modules.length > 0}
-							{#each modules as module (module.id)}
-								{@const isLeafStep = !hasSubflows(module)}
-								{@const status = localModuleStates[module.id]?.type}
-								{@const isRunning = status === 'InProgress' || status === 'WaitingForExecutor'}
-								{@const hasEmptySubflowValue = hasEmptySubflow(module.id, module.value.type)}
-								{@const isCollapsible = !hasEmptySubflowValue}
-								{@const jobId = localModuleStates[module.id]?.job_id}
-								{@const moduleItems = timelineItems?.[module.id]}
-								{@const branchChosen =
-									module.value.type === 'branchone'
-										? (localModuleStates[module.id]?.branchChosen ?? 0)
-										: undefined}
-								<FlowLogRow
-									id={module.id}
-									{isCollapsible}
-									{isRunning}
-									{isCurrent}
-									{isExpanded}
-									{toggleExpanded}
-									{select}
-								>
-									{#snippet label()}
-										<div
-											class={twMerge(
-												'flex items-center justify-between',
-												status === 'WaitingForPriorSteps' ||
-													status === 'WaitingForEvents' ||
-													status === 'WaitingForExecutor' ||
-													status === undefined
-													? 'opacity-50'
-													: ''
-											)}
-										>
-											<div class="flex items-center gap-2">
-												<!-- Step icon -->
-												{@render stepIcon(
-													module.value.type,
-													status as FlowStatusModule['type'],
-													flowInfo?.parentsWithErrors.has(module.id)
-												)}
-
-												<div class="flex items-center gap-2">
-													<span class="text-xs font-mono text-left">
-														<b class="flex items-center gap-1">
-															{module.id}
-														</b>
-														{#if module.value.type === 'forloopflow'}
-															For loop
-														{:else if module.value.type === 'whileloopflow'}
-															While loop
-														{:else if module.value.type === 'branchall'}
-															Branch to all
-														{:else if module.value.type === 'branchone'}
-															Branch to one
-														{:else if module.value.type === 'flow'}
-															Subflow
-														{:else}
-															Step
-														{/if}
-														{#if module.summary}
-															: {module.summary}
-														{/if}
-														{#if hasEmptySubflowValue}
-															<span class="text-primary">
-																{#if module.value.type === 'forloopflow' || module.value.type === 'whileloopflow'}
-																	(empty loop)
-																{:else if module.value.type === 'branchall' || module.value.type === 'branchone'}
-																	(no branch)
-																{/if}
-															</span>
-														{/if}
-													</span>
-													{#if !hasEmptySubflowValue && localModuleStates[module.id]?.flow_jobs && (module.value.type === 'forloopflow' || module.value.type === 'whileloopflow')}
-														<span
-															class="text-xs font-mono font-medium inline-flex items-center -my-2"
-														>
-															<button onclick={(e) => e.stopPropagation()}>
-																<FlowJobsMenu
-																	moduleId={module.id}
-																	id={module.id}
-																	{onSelectedIteration}
-																	flowJobsSuccess={localModuleStates[module.id]?.flow_jobs_success}
-																	flowJobsLabels={localModuleStates[module.id]?.flow_jobs_labels}
-																	flowJobs={localModuleStates[module.id]?.flow_jobs}
-																	selected={localModuleStates[module.id]?.selectedForloopIndex ?? 0}
-																	selectedManually={localModuleStates[module.id]
-																		?.selectedForLoopSetManually ?? false}
-																	showIcon={false}
-																/>
-															</button>
-															{#if module.value.type === 'forloopflow'}
-																{`/${localModuleStates[module.id]?.iteration_total ?? 0}`}
-																{@const selectedLabel =
-																	localModuleStates[module.id]?.flow_jobs_labels?.[
-																		localModuleStates[module.id]?.selectedForloopIndex ?? 0
-																	]}
-																{#if selectedLabel}
-																	<span
-																		class="ml-2 font-sans font-normal text-secondary truncate max-w-60"
-																		title={selectedLabel}>{selectedLabel}</span
-																	>
-																{/if}
-															{/if}
-														</span>
-													{/if}
-												</div>
-											</div>
-
-											<div
-												class="min-w-min grow {isLeafStep ? 'mr-2' : 'mr-6'} min-h-2"
-												bind:clientWidth={
-													() => timelineAvailableWidths[module.id] ?? 0,
-													(v) => (timelineAvailableWidths[module.id] = v)
-												}
-											>
-												{#if timelineMin != undefined && timelineTotal && moduleItems && showTimeline}
-													<FlowTimelineBar
-														total={timelineTotal}
-														min={timelineMin}
-														items={moduleItems ?? []}
-														now={timelineNow}
-														{timelinelWidth}
-														onSelectIteration={(id) => {
-															if (
-																module.value.type !== 'forloopflow' &&
-																module.value.type !== 'whileloopflow'
-															) {
-																return
-															}
-															const index =
-																localModuleStates[module.id]?.flow_jobs?.indexOf(id) ?? undefined
-															if (index !== undefined) {
-																onSelectedIteration?.({
-																	id,
-																	index,
-																	manuallySet: true,
-																	moduleId: module.id
-																})
-															}
-														}}
-														showIterations={localModuleStates[module.id]?.flow_jobs}
-														selectedIndex={getSelectedIndex(module.id, moduleItems)}
-														idToIterationIndex={(id) => {
-															return localModuleStates[module.id]?.flow_jobs?.indexOf(id)
-														}}
-														isJobFailure={() => isJobFailure(undefined, module.id)}
-													/>
-												{/if}
-											</div>
-
-											{#if isLeafStep && jobId && !isReplay}
-												<a
-													href={getJobLink(jobId ?? '')}
-													class="text-xs text-gray-400 hover:text-primary pl-1"
-													target="_blank"
-													rel="noopener noreferrer"
-												>
-													<ExternalLink size={12} />
-												</a>
-											{/if}
-										</div>
-									{/snippet}
-
-									{#if isCollapsible && isExpanded(module.id, isRunning)}
-										{@const subflows = getSubflows(module)}
-										<div class="my-1 transition-all duration-200 ease-in-out border-l">
-											<!-- Show child steps if they exist -->
-											{#each subflows as subflow, idx}
-												{@const subflowJob = getSubflowJob(
-													module.id,
-													idx,
-													branchChosen,
-													module.value.type
-												)}
-												<div class="border-l mb-2">
-													<!-- Recursively render child steps using FlowLogViewer -->
-													<FlowLogViewer
-														modules={subflow.modules}
-														{localModuleStates}
-														rootJob={subflowJob}
-														{expandedRows}
-														{allExpanded}
-														{showResultsInputs}
-														{toggleExpanded}
-														toggleExpandAll={undefined}
-														{workspaceId}
-														{render}
-														level={level + 1}
-														flowId={subflow.flowId}
-														flowSummary={subflow.label}
-														{onSelectedIteration}
-														{getSelectedIteration}
-														{currentId}
-														bind:navigationChain={subloopNavigationChains[subflow.flowId]}
-														{select}
-														{timelineNow}
-														{timelineMin}
-														{timelineTotal}
-														{timelineItems}
-														bind:timelineAvailableWidths
-														{timelinelWidth}
-														{showTimeline}
-													/>
-												</div>
-											{/each}
-
-											{#if subflows.length === 0}
-												{@const args = localModuleStates[module.id]?.args}
-												{@const logs = localModuleStates[module.id]?.logs}
-												{@const result = localModuleStates[module.id]?.result}
-												{@const jobId = localModuleStates[module.id]?.job_id}
-												<!-- Show input arguments -->
-												{#if showResultsInputs && isLeafStep && args && Object.keys(args).length > 0}
-													<FlowLogRow
-														id={`${module.id}-input`}
-														isCollapsible={true}
-														isRunning={false}
-														{isCurrent}
-														{isExpanded}
-														{toggleExpanded}
-														{select}
-													>
-														{#snippet label()}
-															<div class="flex items-center gap-2 grow min-w-0">
-																<ArrowDownFromLine size={10} />
-																<span class="text-xs font-mono">Input</span>
-															</div>
-														{/snippet}
-														{#if isExpanded(`${module.id}-input`)}
-															<div class="pl-4">
-																<ObjectViewer json={args} pureViewer={true} />
-															</div>
-														{/if}
-													</FlowLogRow>
-												{/if}
-
-												<!-- Show logs if they exist -->
-												<!-- svelte-ignore a11y_click_events_have_key_events -->
-												<!-- svelte-ignore a11y_no_static_element_interactions -->
-												{#if logs}
-													<div onclick={() => select(`${module.id}-logs`)}>
-														<LogViewer
-															content={logs}
-															jobId={isReplay ? undefined : (jobId ?? '')}
-															isLoading={false}
-															small={true}
-															download={false}
-															noAutoScroll={true}
-															tag={undefined}
-															noPadding
-															noMaxH
-															wrapperClass={twMerge(
-																'w-full mb-2 px-2',
-																isCurrent(`${module.id}-logs`)
-																	? 'border-l-2 border-l-gray-400 -ml-[2px]'
-																	: ''
-															)}
-															navigationId={`${module.id}-logs`}
-														/>
-													</div>
-												{:else if jobId && !hasSubflows(module)}
-													<div
-														class={twMerge(
-															'w-full mb-2 px-2',
-															isCurrent(`${module.id}-logs`)
-																? 'border-l-2 border-l-gray-400 -ml-[2px]'
-																: ''
-														)}
-													>
-														<div class="text-xs text-primary font-mono"> No logs available </div>
-													</div>
-												{/if}
-
-												<!-- Show result if completed -->
-												{#if showResultsInputs && isLeafStep && result !== undefined && (status === 'Success' || status === 'Failure')}
-													<FlowLogRow
-														id={`${module.id}-result`}
-														isCollapsible={true}
-														isRunning={false}
-														{isCurrent}
-														{isExpanded}
-														{toggleExpanded}
-														{select}
-													>
-														{#snippet label()}
-															<div class="flex items-center gap-2 grow min-w-0">
-																<ArrowDownFromLine size={10} />
-																<span class="text-xs font-mono">Result</span>
-															</div>
-														{/snippet}
-														{#if isExpanded(`${module.id}-result`)}
-															<div class="pl-4">
-																<ObjectViewer json={result} pureViewer={true} />
-															</div>
-														{/if}
-													</FlowLogRow>
-												{/if}
-											{/if}
-										</div>
-									{/if}
-								</FlowLogRow>
-							{/each}
-						{/if}
-
-						<!-- Flow result as last row entry -->
-						{#if showResultsInputs && flowInfo?.result !== undefined && rootJob?.type === 'CompletedJob'}
-							<FlowLogRow
-								id={`flow-${flowId}-result`}
-								isCollapsible={true}
-								isRunning={false}
-								{isCurrent}
-								{isExpanded}
-								{toggleExpanded}
-								{select}
-							>
-								{#snippet label()}
-									<div class="flex items-center gap-2 grow min-w-0">
-										<ArrowDownFromLine size={10} />
-										<span class="text-xs font-mono">Results</span>
-									</div>
-								{/snippet}
-								<ObjectViewer json={flowInfo.result} pureViewer={true} />
-							</FlowLogRow>
-						{/if}
-					</ul>
+			{#if flowInfo?.logs}
+				<div class="pr-1 pb-2 {level > 0 ? 'pl-4' : 'pl-3'}">
+					{@render logs(flowInfo.logs, flowInfo.jobId, getFlowStatus(rootJob))}
 				</div>
 			{/if}
+
+			<ul>
+				{#if showResultsInputs && flowInfo?.inputs && Object.keys(flowInfo.inputs).length > 0}
+					{@render dataRow(`flow-${flowId}-input`, 'inputs', flowInfo.inputs, scope)}
+				{/if}
+
+				{#each visibleModules as module (module.id)}
+					{@const state = localModuleStates[module.id]}
+					{@const status = state?.type}
+					{@const kept = state?.job_id && keptSteps.has(module.id)}
+					{@const isLeafStep = !hasSubflows(module)}
+					{@const output = displayLogs(state?.job_id, state?.logs)}
+					{@const hasData =
+						showResultsInputs &&
+						(state?.result !== undefined || Object.keys(state?.args ?? {}).length > 0)}
+					{@const noOutput = isLeafStep && !output && !hasData}
+					{@const empty = hasEmptySubflow(module.id, module.value.type)}
+					{@const moduleItems = timelineItems?.[module.id]}
+					{@const isLoop =
+						module.value.type === 'forloopflow' || module.value.type === 'whileloopflow'}
+					{@const kind = stepKind(module.value.type)}
+					<FlowLogRow
+						id={module.id}
+						isCollapsible={!empty && !noOutput}
+						{isCurrent}
+						{isExpanded}
+						{toggleExpanded}
+						{select}
+					>
+						{#snippet label()}
+							{#if !kept || status !== 'Success'}
+								{@render statusIcon(
+									interrupted(module.id) ? 'Canceled' : status,
+									flowInfo?.parentsWithErrors?.has(module.id)
+								)}
+							{/if}
+							<span
+								class="min-w-0 break-words {status && status !== 'WaitingForPriorSteps'
+									? 'text-tertiary'
+									: 'text-secondary'}"
+								title={kind}
+							>
+								{module.summary || kind}
+								<span
+									class="ml-1 inline-block max-w-full rounded bg-surface-secondary px-1 font-mono text-2xs font-normal text-secondary"
+									>{module.id}</span
+								>
+								{#if kept}
+									{@render keptBadge()}
+								{/if}
+								{#if empty}
+									<span class="text-secondary font-normal">(empty loop)</span>
+								{:else if noOutput && (status === 'Success' || status === 'Failure')}
+									<span class="ml-1 text-secondary font-normal">No log messages</span>
+								{/if}
+							</span>
+						{/snippet}
+
+						{#snippet trailing()}
+							{#if !empty && state?.flow_jobs && isLoop}
+								{@const selected = state.selectedForloopIndex ?? 0}
+								{@const selectedLabel = state.flow_jobs_labels?.[selected]}
+								<div class="relative flex min-w-0 items-center gap-1 text-xs text-secondary">
+									<FlowJobsMenu
+										{keptSteps}
+										moduleId={module.id}
+										id={module.id}
+										{onSelectedIteration}
+										flowJobsSuccess={state.flow_jobs_success}
+										flowJobsLabels={state.flow_jobs_labels}
+										flowJobs={state.flow_jobs}
+										{selected}
+										selectedManually={state.selectedForLoopSetManually ?? false}
+										showIcon={false}
+									/>
+									{#if module.value.type === 'forloopflow'}
+										<span>/{state.iteration_total ?? 0}</span>
+										{#if selectedLabel}
+											<span class="truncate max-w-40" title={selectedLabel}>{selectedLabel}</span>
+										{/if}
+									{/if}
+								</div>
+							{/if}
+
+							{#if timelineMin != undefined && timelineTotal && moduleItems && showTimeline}
+								<FlowTimelineBar
+									total={timelineTotal}
+									min={timelineMin}
+									items={moduleItems}
+									now={timelineNow}
+									onSelectIteration={(id) => {
+										if (!isLoop) return
+										const index = state?.flow_jobs?.indexOf(id)
+										if (index !== undefined && index >= 0) {
+											onSelectedIteration?.({ id, index, manuallySet: true, moduleId: module.id })
+										}
+									}}
+									showIterations={state?.flow_jobs}
+									selectedIndex={getSelectedIndex(module.id, moduleItems)}
+									idToIterationIndex={(id) => state?.flow_jobs?.indexOf(id)}
+									isJobFailure={(id) => isJobFailure(id, module.id)}
+								/>
+							{/if}
+							{@render jobLink(isLeafStep ? state?.job_id : undefined)}
+						{/snippet}
+
+						{#if !empty}
+							{@const subflows = getSubflows(module)}
+							{@const branchChosen =
+								module.value.type === 'branchone' ? (state?.branchChosen ?? 0) : undefined}
+							{#each subflows as subflow, idx (subflow.flowId)}
+								{@const subflowJob = getSubflowJob(module.id, idx, branchChosen, module.value.type)}
+								{#if showTimeline || subflowJob}
+									<FlowLogViewer
+										modules={subflow.modules}
+										{keptSteps}
+										{localModuleStates}
+										rootJob={subflowJob}
+										{expandedRows}
+										{allExpanded}
+										{showResultsInputs}
+										{toggleExpanded}
+										{workspaceId}
+										{render}
+										level={level + 1}
+										flowId={subflow.flowId}
+										flowSummary={subflow.label}
+										isIteration={isLoop}
+										{onSelectedIteration}
+										{currentId}
+										{showSystemLogs}
+										{resolvedLogs}
+										{select}
+										{timelineNow}
+										{timelineMin}
+										{timelineTotal}
+										{timelineItems}
+										{showTimeline}
+									/>
+								{/if}
+							{:else}
+								{#if showResultsInputs && isLeafStep && state?.args && Object.keys(state.args).length > 0}
+									{@render dataRow(`${module.id}-input`, 'inputs', state.args)}
+								{/if}
+
+								{#if output}
+									{@const logId = `${module.id}-logs`}
+									<div
+										class={twMerge(
+											'mb-1 rounded-md pl-4 pr-1 py-0.5',
+											isCurrent(logId) ? 'bg-surface-accent-selected' : ''
+										)}
+										role="treeitem"
+										aria-selected={isCurrent(logId)}
+										tabindex="-1"
+										data-nav-id={logId}
+										onfocus={() => select(logId)}
+									>
+										{@render logs(output, state?.job_id, status)}
+									</div>
+								{/if}
+
+								{#if showResultsInputs && isLeafStep && state?.result !== undefined && (status === 'Success' || status === 'Failure')}
+									{@render dataRow(`${module.id}-result`, 'result', state.result)}
+								{/if}
+							{/each}
+						{/if}
+					</FlowLogRow>
+				{:else}
+					{#if level === 0 && !flowInfo?.logs}
+						<li class="px-3 py-2 text-xs text-secondary"
+							>{rootJob?.type === 'QueuedJob' ? 'Waiting for logs…' : 'No logs available'}</li
+						>
+					{/if}
+				{/each}
+
+				{#if showResultsInputs && flowInfo?.result !== undefined && rootJob?.type === 'CompletedJob'}
+					{@render dataRow(`flow-${flowId}-result`, 'result', flowInfo.result, scope)}
+				{/if}
+			</ul>
 		</FlowLogRow>
 	</ul>
 {/if}
-
-{#snippet flowIcon(status: FlowStatusModule['type'] | undefined, hasErrors: boolean | undefined)}
-	{@const colorClass = getStatusColor(status)}
-	<div class="relative flex items-center">
-		<BarsStaggered
-			size={10}
-			class={twMerge(colorClass, status === 'InProgress' ? 'animate-pulse' : '', 'flex-shrink-0')}
-		/>
-		{#if hasErrors && status !== 'Failure'}
-			<span
-				class="text-red-500 -ml-0.5 -mr-1.5"
-				title="A subflow or a step has failed but failure was skipped">!</span
-			>
-		{/if}
-	</div>
-{/snippet}
-
-{#snippet stepIcon(
-	stepType: string | undefined,
-	status: FlowStatusModule['type'] | undefined,
-	hasErrors: boolean | undefined
-)}
-	{@const colorClass = getStatusColor(status)}
-	{@const animationClass = status === 'InProgress' ? 'animate-pulse' : ''}
-	{@const classes = `${colorClass} ${animationClass} flex-shrink-0`}
-	<div class="relative flex items-center">
-		{#if stepType === 'flow'}
-			<BarsStaggered size={10} class={classes} />
-		{:else if stepType === 'forloopflow' || stepType === 'whileloopflow'}
-			<Repeat size={10} class={classes} />
-		{:else if stepType === 'branchall' || stepType === 'branchone'}
-			<GitBranch size={10} class={classes} />
-		{:else}
-			<Code strokeWidth={2.5} size={10} class={classes} />
-		{/if}
-		{#if hasErrors && status !== 'Failure'}
-			<span class="text-red-500 -ml-0.5 -mr-1.5" title="A subflow or a step has failed">!</span>
-		{/if}
-	</div>
-{/snippet}

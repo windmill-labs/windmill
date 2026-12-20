@@ -13,6 +13,7 @@
 	import MqttIcon from '../icons/triggers/MqttIcon.svelte'
 	import AmqpIcon from '../icons/triggers/AmqpIcon.svelte'
 	import GoogleCloudIcon from '../icons/triggers/GoogleCloudIcon.svelte'
+	import { triggerKindLabels } from './utils'
 
 	interface Props {
 		small?: boolean
@@ -32,60 +33,60 @@
 	let items = $derived([
 		{
 			icon: Webhook,
-			displayName: 'Webhook',
+			displayName: triggerKindLabels.webhook,
 			action: () => handleClick('webhook')
 		},
 		{
 			icon: Route,
-			displayName: 'HTTP',
+			displayName: triggerKindLabels.http,
 			action: () => handleClick('http')
 		},
 		{
 			icon: Unplug,
-			displayName: 'Websocket',
+			displayName: triggerKindLabels.websocket,
 			action: () => handleClick('websocket')
 		},
 		{
 			icon: AwsIcon,
-			displayName: 'SQS',
+			displayName: triggerKindLabels.sqs,
 			action: () => handleClick('sqs'),
 			disabled: !$enterpriseLicense
 		},
 		{
 			icon: GoogleCloudIcon,
-			displayName: 'GCP Pub/Sub',
+			displayName: triggerKindLabels.gcp,
 			action: () => handleClick('gcp'),
 			disabled: !$enterpriseLicense
 		},
 		{
 			icon: MqttIcon,
-			displayName: 'MQTT',
+			displayName: triggerKindLabels.mqtt,
 			action: () => handleClick('mqtt')
 		},
 		{
 			icon: AmqpIcon,
-			displayName: 'AMQP',
+			displayName: triggerKindLabels.amqp,
 			action: () => handleClick('amqp')
 		},
 		{
 			icon: Database,
-			displayName: 'Postgres',
+			displayName: triggerKindLabels.postgres,
 			action: () => handleClick('postgres')
 		},
 		{
 			icon: Mail,
-			displayName: 'Email',
+			displayName: triggerKindLabels.email,
 			action: () => handleClick('email')
 		},
 		{
 			icon: KafkaIcon,
-			displayName: 'Kafka',
+			displayName: triggerKindLabels.kafka,
 			action: () => handleClick('kafka'),
 			disabled: !$enterpriseLicense
 		},
 		{
 			icon: NatsIcon,
-			displayName: 'Nats',
+			displayName: triggerKindLabels.nats,
 			action: () => handleClick('nats'),
 			disabled: !$enterpriseLicense
 		}

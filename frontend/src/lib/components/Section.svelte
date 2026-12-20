@@ -12,6 +12,7 @@
 		documentationLink?: string | undefined
 		eeOnly?: boolean
 		small?: boolean
+		compact?: boolean
 		wrapperClass?: string
 		headerClass?: string
 		collapsable?: boolean
@@ -35,6 +36,7 @@
 		documentationLink = undefined,
 		eeOnly = false,
 		small = false,
+		compact = false,
 		wrapperClass = '',
 		headerClass = '',
 		collapsable = false,
@@ -55,7 +57,9 @@
 
 <div class={twMerge('w-full flex flex-col', wrapperClass)}>
 	{#if !headless}
-		<div class="flex flex-row justify-between items-center">
+		<div
+			class={twMerge('flex flex-row justify-between items-center', compact && 'flex-wrap gap-1')}
+		>
 			<h2
 				class={twMerge(
 					'text-emphasis flex flex-row items-center gap-1',
@@ -65,7 +69,14 @@
 				)}
 			>
 				{#if collapsable}
-					<button class="flex items-center gap-1" onclick={() => (collapsed = !collapsed)}>
+					<button
+						class={twMerge(
+							'flex items-center gap-1 rounded-sm [font-weight:inherit]',
+							small && '-my-1 py-1'
+						)}
+						aria-expanded={!collapsed}
+						onclick={() => (collapsed = !collapsed)}
+					>
 						{label}
 						{@render labelExtra?.()}
 						<ChevronRight
@@ -104,7 +115,12 @@
 			{#if description}
 				<div class="text-xs text-secondary mt-1 mb-2">{@html description}</div>
 			{/if}
-			<div class={twMerge('flex flex-col gap-6 grow min-h-0', headless ? '' : 'mt-4')}>
+			<div
+				class={twMerge(
+					'flex flex-col gap-6 grow min-h-0',
+					!headless && (compact ? 'mt-1' : 'mt-4')
+				)}
+			>
 				<div class={twMerge('grow min-h-0', clazz)}>
 					{@render children?.()}
 				</div>

@@ -1,21 +1,36 @@
 <script lang="ts">
 	import InsertModulePopover from '$lib/components/flows/map/InsertModulePopover.svelte'
-	import { getBezierPath, BaseEdge, type EdgeProps, EdgeLabel } from '@xyflow/svelte'
+	import {
+		getBezierPath,
+		BaseEdge,
+		type EdgeProps,
+		EdgeLabel,
+		useSvelteFlow,
+		type Node
+	} from '@xyflow/svelte'
 	import { CircleDot, Hourglass } from 'lucide-svelte'
-	import type { GraphEventHandlers } from '../../graphBuilder.svelte'
+	import type { GraphEventHandlers, NodeLayout } from '../../graphBuilder.svelte'
 	import { getStraightLinePath } from '../utils'
 	import { twMerge } from 'tailwind-merge'
-	import { NODE_WITH_WRITE_ASSET_Y_OFFSET } from '../nodes/AssetNode.svelte'
 	import FlowStatusWaitingForEvents from '$lib/components/FlowStatusWaitingForEvents.svelte'
 	import type { Job } from '$lib/gen'
 	import InsertModuleButton from '$lib/components/flows/map/InsertModuleButton.svelte'
 	import { getGraphContext } from '../../graphContext'
+	import { NODE } from '../../util'
 	import { getFlowRunStatusContext } from '../../flowRunStatus.svelte'
 	import { GROUP_TOP_PADDING } from '$lib/components/graph/compoundLayout'
 	import { edgeRunClass } from './edgeRunClass'
+	import { getFlowTestSession } from '$lib/components/flows/testing/flowTestSession.svelte'
+	import { getContext } from 'svelte'
+	import type { FlowEditorContext } from '$lib/components/flows/types'
 
-	const { useDataflow, showAssets, moveManager } = getGraphContext()
+	const graph = getGraphContext()
+	const { getNode } = useSvelteFlow<Node & NodeLayout>()
+	const { useDataflow, moveManager } = graph
 	const flowRunStatus = getFlowRunStatusContext()
+	const testSession = getFlowTestSession()
+	const start = getContext<FlowEditorContext | undefined>('FlowEditorContext')?.start
+	let picker: InsertModulePopover | undefined = $state()
 
 	let {
 		id,
@@ -41,11 +56,48 @@
 			disableAi: boolean
 			disableMoveIds: string[]
 			isOwner: boolean
-			shouldOffsetInsertBtnDueToAssetNode?: boolean
 			steps?: string[]
 			bypassed?: true | 'replaced'
 		}
 	} = $props()
+
+	const firstStep = $derived(!!start && source === 'Input' && target === 'Result')
+	function stepName(id: string, summary?: string) {
+		return summary ? `${summary} (${id})` : id
+	}
+	function groupName(groupId: string) {
+		const head = getNode(`group:${groupId}`) ?? getNode(`collapsed-group:${groupId}`)
+		const summary =
+			head?.type === 'groupHead' || head?.type === 'collapsedGroup' ? head.data.summary : undefined
+		return summary ? `the ${summary} group` : 'the group'
+	}
+
+	const insertLocation = $derived.by(() => {
+		const next = getNode(target)
+		const previous = getNode(source)
+		if (next?.type === 'module') return `before ${stepName(target, next.data.module.summary)}`
+		if (previous?.type === 'module')
+			return `after ${stepName(source, previous.data.module.summary)}`
+		if (next?.type === 'groupHead' || next?.type === 'collapsedGroup')
+			return `before ${groupName(next.data.groupId)}`
+		if (previous?.type === 'groupEnd' || previous?.type === 'collapsedGroup')
+			return `after ${groupName(previous.data.groupId)}`
+		if (previous?.type === 'branchOneStart' || previous?.type === 'branchAllStart')
+			return `to ${previous.data.label}`
+		return target === 'Result' ? 'before Result' : `between ${source} and ${target}`
+	})
+	const branchWidth = $derived(
+		graph.branchWidth && Math.abs(sourceX) > graph.branchWidth / 2 ? graph.branchWidth : undefined
+	)
+
+	function registerFirstPicker() {
+		if (!start || !firstStep) return
+		const open = () => picker?.open()
+		start.openPicker = open
+		return () => {
+			if (start.openPicker === open) start.openPicker = undefined
+		}
+	}
 
 	// Derive group boundary from source/target node IDs
 	let groupBoundary: 'top' | 'bottom' | undefined = $derived.by(() => {
@@ -54,10 +106,12 @@
 		return undefined
 	})
 
+	// At a join, bend below the last sibling so a short branch cannot cross its card.
+	const bendHeight = $derived(graph.compactNodes ? NODE.gap.compactVertical : 100)
 	let [edgePath] = $derived(
 		getBezierPath({
 			sourceX,
-			sourceY: targetY - sourceY > 100 ? targetY - 100 : sourceY,
+			sourceY: Math.max(sourceY, targetY - bendHeight),
 			sourcePosition,
 			targetX,
 			targetY,
@@ -67,8 +121,8 @@
 	)
 
 	let completeEdge = $derived(
-		targetY - sourceY > 100
-			? `${edgePath} ${getStraightLinePath({ sourceX, sourceY, targetY })}`
+		targetY - sourceY > bendHeight
+			? `${edgePath} ${getStraightLinePath({ sourceX, sourceY, targetY }, bendHeight)}`
 			: edgePath
 	)
 
@@ -90,11 +144,9 @@
 			? targetY
 			: groupBoundary === 'top'
 				? sourceY + GROUP_TOP_PADDING / 2
-				: sourceY +
-					32 +
-					(data.shouldOffsetInsertBtnDueToAssetNode && $showAssets
-						? NODE_WITH_WRITE_ASSET_Y_OFFSET
-						: 0)
+				: graph.compactNodes && targetY > sourceY && targetY - sourceY <= NODE.gap.vertical
+					? (sourceY + targetY) / 2
+					: sourceY + (branchWidth ? 28 : 32)
 	)
 
 	let isDragging = $derived(!!moveManager?.dragging)
@@ -135,42 +187,56 @@
 
 <EdgeLabel x={sourceX} y={centerY} class="base-edge" style="">
 	{#if waitingForEvents && flowJob && flowJob.type === 'QueuedJob'}
-		<div
-			class="px-2 py-0.5 rounded-md bg-surface shadow-md text-violet-700 dark:text-violet-400 text-xs flex items-center gap-1"
-		>
-			<Hourglass size={12} />
-			<div class="flex">
-				<span class="dot">.</span>
-				<span class="dot">.</span>
-				<span class="dot">.</span>
-			</div>
-		</div>
-		<div
-			class={'fixed top-1/2 -translate-y-1/2 left-[170px] h-fit w-fit rounded-md bg-surface flex items-center justify-center p-2 ml-2 shadow-md'}
-		>
-			{#if flowJob && flowJob.flow_status?.modules?.[flowJob.flow_status?.step]?.type === 'WaitingForEvents'}
-				<FlowStatusWaitingForEvents
-					job={flowJob}
-					workspaceId={flowJob.workspace_id}
-					isOwner={data.isOwner}
-					light
-				/>
-			{:else if suspendStatus && Object.keys(suspendStatus).length > 0}
-				<div class="flex gap-2 flex-col">
-					{#each Object.values(suspendStatus) as suspendCount (suspendCount.job.id)}
-						<FlowStatusWaitingForEvents
-							job={suspendCount.job}
-							workspaceId={suspendCount.job.workspace_id}
-							isOwner={data.isOwner}
-							light
-						/>
-					{/each}
-				</div>
+		<!-- The test panel holds the approval's buttons, for the draft's graph and a past run's alike. -->
+		{#if testSession}
+			{#if flowRunStatus?.getModuleState(`${data.sourceId}-v`)?.type === 'WaitingForEvents'}
+				<span
+					class="flex items-center gap-1 rounded bg-surface-tertiary px-2 text-xs text-violet-700 dark:text-violet-400"
+				>
+					<Hourglass size={12} /> Waiting for approval
+				</span>
 			{/if}
-		</div>
+		{:else}
+			<div
+				class="px-2 py-0.5 rounded-md bg-surface shadow-md text-violet-700 dark:text-violet-400 text-xs flex items-center gap-1"
+			>
+				<Hourglass size={12} />
+				<div class="flex">
+					<span class="dot">.</span>
+					<span class="dot">.</span>
+					<span class="dot">.</span>
+				</div>
+			</div>
+			<div
+				class={'fixed top-1/2 -translate-y-1/2 left-[170px] h-fit w-fit rounded-md bg-surface flex items-center justify-center p-2 ml-2 shadow-md'}
+			>
+				{#if flowJob && flowJob.flow_status?.modules?.[flowJob.flow_status?.step]?.type === 'WaitingForEvents'}
+					<FlowStatusWaitingForEvents
+						job={flowJob}
+						workspaceId={flowJob.workspace_id}
+						isOwner={data.isOwner}
+						light
+					/>
+				{:else if suspendStatus && Object.keys(suspendStatus).length > 0}
+					<div class="flex gap-2 flex-col">
+						{#each Object.values(suspendStatus) as suspendCount (suspendCount.job.id)}
+							<FlowStatusWaitingForEvents
+								job={suspendCount.job}
+								workspaceId={suspendCount.job.workspace_id}
+								isOwner={data.isOwner}
+								light
+							/>
+						{/each}
+					</div>
+				{/if}
+			</div>
+		{/if}
 	{:else if isDragging && isValidDropTarget}
 		<div class="edgeButtonContainer nodrag nopan" style:transform="translate(-50%, -50%)">
-			<div class="relative flex items-center justify-center" style="width: 275px; height: 20px;">
+			<div
+				class="relative flex items-center justify-center"
+				style="width: {branchWidth ?? NODE.width}px; height: 20px;"
+			>
 				{#if isNearestDrop}
 					<div class="absolute inset-0 rounded-md bg-accent/5 transition-opacity duration-150"
 					></div>
@@ -180,12 +246,12 @@
 		</div>
 	{:else if data?.insertable && !groupBoundary && !$useDataflow && !moveManager?.movingModuleId && !isDragging}
 		<div
-			class={twMerge('edgeButtonContainer nodrag nopan top-0')}
+			class="edgeButtonContainer group/insert nodrag nopan top-0"
 			style:transform="translate(-50%, -50%)"
 		>
-			<!-- <pre class="text-2xs">A{JSON.stringify(data.branch)}, {data.sourceId}, {data.targetId}</pre> -->
-			<!-- {data.targetId} B -->
 			<InsertModulePopover
+				bind:this={picker}
+				triggerLabel={firstStep ? 'Add first step' : `Add step ${insertLocation}`}
 				disableAi={data.disableAi}
 				on:new={(e) => {
 					data?.eventHandlers.insert({
@@ -222,7 +288,17 @@
 				gutter={0}
 			>
 				{#snippet trigger()}
-					<InsertModuleButton title={`Add step`} id={`flow-editor-add-step-${data.index ?? 0}`} />
+					{#if firstStep}
+						<span class="flex" {@attach registerFirstPicker}>
+							<InsertModuleButton title="Add first step" id="flow-editor-add-step-0" showLabel />
+						</span>
+					{:else}
+						<InsertModuleButton
+							title="Add step"
+							id={`flow-editor-add-step-${data.index ?? 0}`}
+							quiet={graph.compactNodes && !graph.showInsertButtons}
+						/>
+					{/if}
 				{/snippet}
 			</InsertModulePopover>
 		</div>
@@ -232,7 +308,8 @@
 		<div class="edgeButtonContainer nodrag nopan" style:transform="translate(-50%, -50%)">
 			{#if !(moveManager.movingIds ?? [moveManager.movingModuleId]).some( (id) => data.disableMoveIds?.includes(id) )}
 				<button
-					title="Paste module"
+					data-move-target
+					title={`Move ${moveManager.movingIds?.length ? 'selection' : 'step'} ${insertLocation}`}
 					onclick={() => {
 						data.eventHandlers.insert({
 							branch: data.branch,
@@ -243,7 +320,7 @@
 					}}
 					type="button"
 					class="group relative flex items-center justify-center"
-					style="width: 275px; height: 20px;"
+					style="width: {branchWidth ?? NODE.width}px; height: 20px;"
 				>
 					<div
 						class="absolute inset-0 rounded-md bg-accent/5 opacity-0 group-hover:opacity-100 transition-opacity duration-150"
@@ -297,6 +374,13 @@
 
 	.dot:nth-child(3) {
 		animation-delay: 1s;
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.dot {
+			animation: none;
+			opacity: 1;
+		}
 	}
 
 	@keyframes dotFade {

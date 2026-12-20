@@ -5,6 +5,7 @@
 	import YAML from 'yaml'
 	import { Alert } from './common'
 	import { computeFlowGraphDiff } from './flows/flowDiff'
+	import { removeEmptyStepMetadata } from './flows/flowDeploymentDiff'
 	import Tabs from './common/tabs/Tabs.svelte'
 	import Tab from './common/tabs/Tab.svelte'
 
@@ -41,7 +42,10 @@
 		if (missing) return { flow: emptyFlow }
 		try {
 			const flow = YAML.parse(yaml) as OpenFlow | null
-			if (Array.isArray(flow?.value?.modules)) return { flow }
+			if (Array.isArray(flow?.value?.modules)) {
+				removeEmptyStepMetadata(flow.value)
+				return { flow }
+			}
 			return { error: `Missing steps in the ${side} flow` }
 		} catch (error) {
 			return {

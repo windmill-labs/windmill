@@ -76,6 +76,7 @@ The row's height matches the sidebar's own header row, so the two read as one ba
 	const hasSummary = $derived(!!item && !!(item.summaryContent || item.summary))
 	/** A summary control can be a placeholder offering to add one; the text is what names the item. */
 	const summaryNamesItem = $derived(!!item?.summary?.trim())
+	const compactSummary = $derived(item?.compactSummary && summaryNamesItem)
 	const pickerAfterSummary = $derived(hasSummary && !navHidden && !!item?.path)
 
 	/** A phone's bar: a tighter gutter around the same row. */
@@ -157,9 +158,20 @@ The row's height matches the sidebar's own header row, so the two read as one ba
 	}
 	function measureActions(fold: number, _epoch: number, _version: string): Attachment<HTMLElement> {
 		return (node) => {
-			const ro = new ResizeObserver(() => recordActions(fold, GAP + node.offsetWidth))
-			ro.observe(node)
-			return () => ro.disconnect()
+			// A new fold resizes this same row. Apply it outside the resize notification.
+			const measure = () => recordActions(fold, GAP + node.offsetWidth)
+			const ro = new ResizeObserver(() => {
+				cancelAnimationFrame(frame)
+				frame = requestAnimationFrame(measure)
+			})
+			let frame = requestAnimationFrame(() => {
+				ro.observe(node)
+				measure()
+			})
+			return () => {
+				ro.disconnect()
+				cancelAnimationFrame(frame)
+			}
 		}
 	}
 	// Until the row has been seen at the level the bar picked, it is laid out but not shown: the bar
@@ -331,12 +343,14 @@ The row's height matches the sidebar's own header row, so the two read as one ba
 		{#if item && hasSummary}
 			<!-- No kind icon: the page below is the item, and saying "this is a flow" above a flow
 		     editor tells the reader what they can already see. -->
-			<div class="flex items-center gap-1 shrink-0">
+			<div class="flex items-center shrink-0" class:gap-1={!compactSummary}>
 				<!-- A dot after the path: the summary names the same item the path just located, it is not
 			     another level of it. With the path dropped it follows the workspace, and the slash is
 			     the trail's own separator. Fixed width, so either fits the width measured below. -->
-				<span class="shrink-0 w-2 text-center text-hint/40 text-xs" aria-hidden="true"
-					>{stage.path || !summaryNamesItem ? '·' : '/'}</span
+				<span
+					class="shrink-0 w-2 text-center text-hint/40 text-xs"
+					class:hidden={compactSummary}
+					aria-hidden="true">{stage.path || !summaryNamesItem ? '·' : '/'}</span
 				>
 				{#if item.icon}
 					<span class="shrink-0">{@render item.icon(ITEM_ICON)}</span>
@@ -399,7 +413,8 @@ The row's height matches the sidebar's own header row, so the two read as one ba
 						? 'flex-1 min-w-0 self-stretch items-stretch pl-4'
 						: 'ml-auto items-center',
 					!content?.actionsFill && (actionsRigid ? 'shrink-0' : 'min-w-0'),
-					!content?.actionsFill && (phone ? 'gap-1 pl-1' : 'gap-2 pl-4'),
+					!content?.actionsFill &&
+						(compactSummary ? 'gap-0.5' : phone ? 'gap-1 pl-1' : 'gap-2 pl-4'),
 					actionsUnmeasured && 'invisible'
 				)}
 			>
@@ -421,8 +436,14 @@ The row's height matches the sidebar's own header row, so the two read as one ba
 			<!-- The summary at its floor, which is what a stage that keeps it needs; and whole, which is
 		     what the bar caps it from. A page's own control stands in at the width last seen. -->
 			<div class="absolute -left-[99999px] top-0 invisible" aria-hidden="true" inert>
-				<div class="flex items-center gap-1 w-max" bind:clientWidth={summaryFloorWidth}>
-					<span class="shrink-0 w-2 text-center text-hint/40 text-xs">·</span>
+				<div
+					class="flex items-center w-max"
+					class:gap-1={!compactSummary}
+					bind:clientWidth={summaryFloorWidth}
+				>
+					<span class="shrink-0 w-2 text-center text-hint/40 text-xs" class:hidden={compactSummary}
+						>·</span
+					>
 					{#if item.icon}
 						<span class="shrink-0" style="width: {ITEM_ICON}px"></span>
 					{/if}

@@ -7,6 +7,7 @@
 	import { prettyLanguage } from '$lib/common'
 	import { msToCompactDuration, type Item } from '$lib/utils'
 	import FlowJobsMenu from './FlowJobsMenu.svelte'
+	import { getFlowTestSession } from '../testing/flowTestSession.svelte'
 	import { type OnSelectedIteration } from '$lib/components/graph/graphBuilder.svelte'
 	import { describeStepSettings } from '$lib/components/flows/flowStepSettings'
 	import { checkIfParentLoop } from '$lib/components/flows/utils.svelte'
@@ -14,6 +15,7 @@
 	import { twMerge } from 'tailwind-merge'
 	import type { FlowNodeState } from '$lib/components/graph'
 	import type { ModuleActionInfo } from '$lib/components/flows/flowDiff'
+	import type { AssetWithAltAccessType } from '$lib/components/assets/lib'
 	import { getGraphContext } from '$lib/components/graph/graphContext'
 	import { nextMock } from '../flowMock'
 	import { Bug } from 'lucide-svelte'
@@ -31,6 +33,13 @@
 		sideAnnotationTitle?: string | undefined
 		nodeState?: FlowNodeState
 		duration_ms?: number | undefined
+		/** What the step did in the run the flow editor has on screen, in a word or as the time it
+		 * took. It takes the place of `duration_ms`, above the node. */
+		runNote?: string | undefined
+		/** A promise when the tooltip names something that has to be loaded. */
+		runNoteTitle?: string | Promise<string> | undefined
+		/** The iteration picker shows this total when the item has no label. */
+		editorIterations?: { total: number | undefined } | undefined
 		retries?: number | undefined
 		/** In a run, while its concurrency limit holds the step back. */
 		held?: { since?: string; nextCheck?: Date | string }
@@ -70,6 +79,8 @@
 		menuItems?: Item[]
 		/** The step is the flow's error handler, drawn in a run with the bug icon its header button uses. */
 		errorHandler?: boolean
+		/** The resources and files the step's code reads or writes. */
+		assets?: AssetWithAltAccessType[]
 	}
 
 	let {
@@ -84,6 +95,9 @@
 		sideAnnotationTitle = undefined,
 		nodeState,
 		duration_ms = undefined,
+		runNote = undefined,
+		runNoteTitle = undefined,
+		editorIterations = undefined,
 		retries = undefined,
 		held = undefined,
 		flowJobs,
@@ -98,12 +112,15 @@
 		isOwner = false,
 		maximizeSubflow,
 		menuItems = undefined,
-		errorHandler = false
+		errorHandler = false,
+		assets = undefined
 	}: Props = $props()
 
-	const { selectionManager, moveManager } = getGraphContext()
+	const graph = getGraphContext()
+	const { selectionManager, moveManager } = graph
 
 	const flowEditorContext = getContext<FlowEditorContext | undefined>('FlowEditorContext')
+	const session = getFlowTestSession()
 	const { flowStore } = flowEditorContext || {}
 
 	const dispatch = createEventDispatcher<{
@@ -114,9 +131,11 @@
 	}>()
 
 	let itemProps = $derived({
+		runModule: graph.runView ? mod : undefined,
 		selected: selectionManager && selectionManager.isNodeSelected(mod.id),
 		mock: mockApplied === false ? undefined : mod.mock,
-		settings: describeStepSettings(mod).filter((s) => s.configured)
+		settings: describeStepSettings(mod).filter((s) => s.configured),
+		assets
 	})
 
 	let parentLoop = $derived(
@@ -162,7 +181,13 @@
 			</div>
 		{/if}
 
-		{#if duration_ms}
+		{#if runNote}
+			{#await runNoteTitle}
+				{@render runNoteMark(undefined)}
+			{:then title}
+				{@render runNoteMark(title)}
+			{/await}
+		{:else if duration_ms}
 			<div
 				class={twMerge(
 					'absolute z-5 right-0 -top-4 center-center text-primary text-2xs',
@@ -175,7 +200,7 @@
 		{#if sideAnnotation && sideAnnotation != ''}
 			<div
 				title={sideAnnotationTitle}
-				class="nodrag nopan absolute z-10 left-full ml-2 top-1/2 -translate-y-1/2 whitespace-nowrap text-2xs text-tertiary cursor-default"
+				class="nodrag nopan absolute z-10 left-full ml-2 top-1/2 -translate-y-1/2 whitespace-nowrap text-2xs text-secondary cursor-default"
 			>
 				{sideAnnotation}
 			</div>
@@ -191,7 +216,7 @@
 				{annotation}
 			</div>
 		{/if}
-		{#if flowJobs && !insertable && (mod.value.type === 'forloopflow' || mod.value.type === 'whileloopflow')}
+		{#if flowJobs && !insertable && !editorIterations && (mod.value.type === 'forloopflow' || mod.value.type === 'whileloopflow')}
 			<div class="absolute right-8 z-50 -top-5">
 				<FlowJobsMenu
 					{moduleId}
@@ -204,6 +229,44 @@
 					selectedManually={flowJobs.selectedManually}
 				/>
 			</div>
+		{:else if flowJobs && editorIterations && (mod.value.type === 'forloopflow' || mod.value.type === 'whileloopflow')}
+			{@const item =
+				flowJobs.flowJobsLabels?.[
+					flowJobs.selected === -1 ? flowJobs.flowJobs.length - 1 : flowJobs.selected
+				]}
+			{@const count =
+				(editMode && session?.iterationCount(moduleId)) ||
+				`of ${editorIterations.total ?? flowJobs.flowJobs.length}`}
+			<!-- On the left: the move handle and the node's menu take the right in the editor. The
+			     offset leaves room for the picker's lock, drawn to its left, beside a step warning. -->
+			<!-- svelte-ignore a11y_no_static_element_interactions -->
+			<div
+				class="nodrag nopan absolute left-10 -top-5 z-50 flex items-center gap-1"
+				onpointerdown={(e) => e.stopPropagation()}
+				onclick={(e) => e.stopPropagation()}
+				onkeydown={(e) => {
+					if (e.key === 'Enter' || e.key === ' ') e.stopPropagation()
+				}}
+			>
+				<div class="relative">
+					<FlowJobsMenu
+						{moduleId}
+						id={mod.id}
+						{onSelectedIteration}
+						flowJobsSuccess={flowJobs.flowJobsSuccess}
+						flowJobsLabels={flowJobs.flowJobsLabels}
+						flowJobs={flowJobs.flowJobs}
+						selected={flowJobs.selected}
+						selectedManually={flowJobs.selectedManually}
+					/>
+				</div>
+				<span
+					class="max-w-24 truncate bg-surface-secondary text-2xs text-secondary"
+					title={item ? `${item} · ${count}` : count}
+				>
+					{item || count}
+				</span>
+			</div>
 		{/if}
 
 		<div class={fadedClass}>
@@ -214,7 +277,7 @@
 					{moduleAction}
 					{menuItems}
 					label={`${
-						mod.summary || (mod.value.type == 'forloopflow' ? 'For loop' : 'While loop')
+						mod.summary || (mod.value.type == 'forloopflow' ? 'For each item' : 'While loop')
 					}  ${mod.value.parallel ? '(parallel)' : ''} ${
 						mod.value.skip_failures
 							? mod.value.failure_threshold?.type === 'static'
@@ -259,7 +322,7 @@
 					alwaysShowOutputPicker
 					{...itemProps}
 					id={mod.id}
-					label={mod.summary || 'Run one branch'}
+					label={mod.summary || 'Choose a path'}
 					{nodeState}
 					{onTestUpTo}
 				>
@@ -281,7 +344,8 @@
 					alwaysShowOutputPicker
 					id={mod.id}
 					{...itemProps}
-					label={mod.summary || `Run all branches${mod.value.parallel ? ' (parallel)' : ''}`}
+					label={mod.summary ||
+						`Run all branches${!graph.compactNodes && mod.value.parallel ? ' (parallel)' : ''}`}
 					{nodeState}
 					{onTestUpTo}
 				>
@@ -360,3 +424,12 @@
 		</div>
 	</div>
 {/if}
+
+{#snippet runNoteMark(title: string | undefined)}
+	<div
+		{title}
+		class="absolute -top-4 right-16 mr-2 flex cursor-default items-center gap-1 whitespace-nowrap text-2xs text-secondary"
+	>
+		{runNote}
+	</div>
+{/snippet}

@@ -32,12 +32,17 @@
 	import type { PropPickerContext } from '$lib/components/prop_picker'
 	import { JobService } from '$lib/gen'
 	import { findModuleInFlow } from '../flowTree'
-	import { addBranch as addBranchOp, removeBranch as removeBranchOp } from '../branchOps'
+	import { addBranch as addBranchOp } from '../branchOps'
+	import BranchRemoval from '../BranchRemoval.svelte'
 	import type { InlineScript, InsertKind } from '$lib/components/graph/graphBuilder.svelte'
 	import { MoveManager } from '$lib/components/graph/moveManager.svelte'
 	import type { GraphModuleState } from '$lib/components/graph'
 	import FlowStickyNode from './FlowStickyNode.svelte'
+	import FlowErrorHandlerItem from './FlowErrorHandlerItem.svelte'
+	import { Button } from '$lib/components/common'
+	import { X } from 'lucide-svelte'
 	import { getStepHistoryLoaderContext } from '$lib/components/stepHistoryLoader.svelte'
+	import { getFlowTestSession } from '../testing/flowTestSession.svelte'
 	import { ModulesTestStates } from '$lib/components/modulesTest.svelte'
 	import type { StateStore } from '$lib/utils'
 	import { type AgentTool, type SpecialToolKind } from '../agentToolUtils'
@@ -130,6 +135,8 @@
 
 	let opWs = $derived(opWorkspace?.() ?? $operatingWorkspace)
 
+	const testSession = getFlowTestSession()
+
 	const moveManager = new MoveManager()
 	const { triggersCount, triggersState } = getContext<TriggerContext>('TriggerContext')
 
@@ -140,12 +147,32 @@
 	const proxy = new GroupedModulesProxy(flowStore as unknown as StateStore<ExtendedOpenFlow>)
 	const groupDisplayState = new GroupDisplayState(() => flowStore.val.value?.groups ?? [])
 
+	function finishMove() {
+		const id = moveManager.movingModuleId
+		const target = document.activeElement?.closest('[data-move-target]:focus-visible')
+		const canvas = target?.closest('.svelte-flow')
+		moveManager.clearMoving()
+		if (canvas && id) restoreNodeFocus(canvas, id)
+	}
+
+	function restoreNodeFocus(canvas: Element, id: string, previous?: Element | null) {
+		// Svelte Flow keeps nodes hidden for a frame while measuring them.
+		requestAnimationFrame(() => {
+			requestAnimationFrame(() => {
+				if (document.activeElement !== document.body && document.activeElement !== previous) return
+				canvas
+					.querySelector<HTMLElement>(`.svelte-flow__node[data-id="${CSS.escape(id)}"]`)
+					?.focus()
+			})
+		})
+	}
+
 	$effect(() => {
 		if (!moveManager.movingModuleId) return
 
 		function onKeyDown(e: KeyboardEvent) {
 			if (hostActive() && e.key === 'Escape') {
-				moveManager.clearMoving()
+				finishMove()
 			}
 		}
 
@@ -225,7 +252,7 @@
 
 	let minHeight = $state(0)
 	let flowPaneWidth = $state(0)
-	let compactTopbar = $derived(flowPaneWidth < 800)
+	let compactTopbar = $derived(flowPaneWidth < 490)
 
 	function findModuleById(id: string) {
 		return findModuleInFlow(flowStore.val.value, id)
@@ -235,9 +262,7 @@
 		addBranchOp(id, { flowStore, history })
 	}
 
-	export function removeBranch(id: string, index: number) {
-		removeBranchOp(id, index, { flowStore, flowStateStore, history })
-	}
+	let branchRemoval: BranchRemoval
 
 	// A single delete can have several consequences at once (emptied groups *and*
 	// dependent steps); they are confirmed together so one user action never raises
@@ -281,7 +306,7 @@
 		graph?.reloadExpandedSubflows?.()
 	}
 
-	function toggleNoteMode() {
+	export function toggleNoteMode() {
 		noteMode = !noteMode
 	}
 
@@ -392,7 +417,9 @@
 	let stepHistoryLoader = getStepHistoryLoaderContext()
 
 	async function loadLastJob(path: string, moduleId: string) {
-		if (!path) {
+		// In the test panel this slot supplies downstream inputs. The latest run of a
+		// workspace script or subflow need not belong to this flow.
+		if (testSession || !path) {
 			return
 		}
 		if (stepHistoryLoader) {
@@ -433,6 +460,8 @@
 
 	const portalTarget = overlayPortalTarget('body')
 </script>
+
+<BranchRemoval bind:this={branchRemoval} />
 
 <Portal name="flow-module" target={portalTarget()}>
 	<ConfirmationModal
@@ -491,30 +520,54 @@
 		{/if}
 	</ConfirmationModal>
 </Portal>
-<div class="flex flex-col h-full relative -pt-1" bind:clientWidth={flowPaneWidth}>
-	<div
-		class={`z-50 absolute inline-flex flex-col gap-2 top-3 left-1/2 -translate-x-1/2 flex-initial  items-center transition-colors duration-[400ms] ease-linear bg-surface-100`}
-	>
-		<FlowStickyNode
-			compact={compactTopbar}
-			disableAi={stepGenOff}
-			{showFlowAiButton}
-			{disableSettings}
-			{disableStaticInputs}
-			{smallErrorHandler}
-			on:generateStep
-			{sessionOpen}
-			{noteMode}
-			{toggleNoteMode}
-		/>
-	</div>
+<div class="flex flex-col h-full relative" bind:clientWidth={flowPaneWidth}>
+	{#if testSession}
+		{#if flowStore.val.value.failure_module && !noteMode}
+			<div class="absolute top-3 left-3 z-20">
+				<FlowErrorHandlerItem small compact={flowPaneWidth < 480} />
+			</div>
+		{/if}
+		{#if noteMode}
+			<div
+				class="absolute left-1/2 top-3 z-20 flex -translate-x-1/2 items-center gap-2 whitespace-nowrap rounded-md border bg-surface px-2 py-1 text-xs text-primary"
+			>
+				Click or drag to add a note
+				<Button
+					variant="subtle"
+					unifiedSize="xs"
+					iconOnly
+					startIcon={{ icon: X }}
+					title="Cancel note"
+					onClick={toggleNoteMode}
+				/>
+			</div>
+		{/if}
+	{:else}
+		<div
+			class={`z-50 absolute inline-flex flex-col gap-2 top-3 left-1/2 -translate-x-1/2 flex-initial  items-center transition-colors duration-[400ms] ease-linear bg-surface-100`}
+		>
+			<FlowStickyNode
+				compact={compactTopbar}
+				narrow={flowPaneWidth < 330}
+				disableAi={stepGenOff}
+				{showFlowAiButton}
+				{disableSettings}
+				{disableStaticInputs}
+				{smallErrorHandler}
+				on:generateStep
+				{sessionOpen}
+				{noteMode}
+				{toggleNoteMode}
+			/>
+		</div>
+	{/if}
 
 	<div class="z-10 flex-auto grow min-h-0 bg-surface-secondary" bind:clientHeight={minHeight}>
 		<FlowGraphV2
 			bind:this={graph}
 			earlyStop={flowStore.val.value?.skip_expr !== undefined}
 			cache={flowStore.val.value?.cache_ttl !== undefined}
-			triggerNode={customUi?.triggers != false}
+			triggerNode={customUi?.triggers !== false}
 			path={$pathStore}
 			{newFlow}
 			disableAi={stepGenOff}
@@ -538,6 +591,8 @@
 			{onTestUpTo}
 			{onEditInput}
 			flowModuleStates={localModuleStates}
+			runDone={showJobStatus && testSession?.job?.type === 'CompletedJob'}
+			onSelectedIteration={testSession?.selectIteration}
 			{testModuleStates}
 			{isOwner}
 			{individualStepTests}
@@ -606,7 +661,7 @@
 					}, moveOpts)
 
 					if (!mutated) {
-						moveManager.clearMoving()
+						finishMove()
 						return
 					}
 
@@ -620,7 +675,7 @@
 						} else {
 							selectionManager.selectId(movingId)
 						}
-						moveManager.clearMoving()
+						finishMove()
 						refreshStateStore(flowStore)
 						dispatch('change')
 					}
@@ -632,7 +687,7 @@
 							groups: affectedGroups,
 							dependents: {},
 							confirm: doMove,
-							cancel: () => moveManager.clearMoving()
+							cancel: finishMove
 						})
 					} else {
 						doMove()
@@ -812,11 +867,13 @@
 				selectionManager.selectId(newId)
 			}}
 			onDeleteBranch={async ({ id, index }) => {
-				if (id) {
-					await removeBranch(id, index)
-					refreshStateStore(flowStore)
-					selectionManager.selectId(id)
-				}
+				if (!id) return
+				const trigger = document.activeElement
+				const canvas = trigger?.closest('.svelte-flow')
+				branchRemoval.request(id, index, () => {
+					selectionManager.selectId(id, { openPanel: false })
+					if (canvas) restoreNodeFocus(canvas, id, trigger)
+				})
 			}}
 			onMove={(id) => {
 				moveManager.toggleMoving(id)

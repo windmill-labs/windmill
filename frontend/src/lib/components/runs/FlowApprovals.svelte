@@ -142,7 +142,9 @@
 	// loaded.
 	let otherWaiting = $derived(
 		!!pendingAgentApproval(job) ||
-			(waits.length === 0 && Object.keys(suspendStatus.val ?? {}).length > 0)
+			(waits.length === 0 &&
+				(job.flow_status?.modules?.[job.flow_status.step]?.type === 'WaitingForEvents' ||
+					Object.keys(suspendStatus.val ?? {}).length > 0))
 	)
 
 	// Counts, not "N of M": a loop's step counts once per iteration, and the total is unknown

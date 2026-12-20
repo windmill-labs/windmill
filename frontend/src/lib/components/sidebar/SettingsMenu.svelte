@@ -321,6 +321,7 @@
 	{#if $devopsRole || $userStore?.is_admin}
 		<DropdownV2
 			items={logsItems}
+			triggerLabel={isCollapsed ? 'Logs' : undefined}
 			placement="top-start"
 			class="w-full min-w-0 justify-start"
 			fixedHeight={false}
@@ -328,7 +329,7 @@
 		>
 			{#snippet buttonReplacement()}
 				<span
-					class="relative flex flex-1 min-w-0 items-center gap-2 w-full h-[30px] px-2 rounded-md text-secondary text-xs font-normal whitespace-nowrap overflow-hidden hover:bg-surface-hover cursor-pointer"
+					class="relative flex flex-1 min-w-0 items-center gap-2 w-full h-[30px] px-2 rounded-md text-primary text-xs font-normal whitespace-nowrap overflow-hidden hover:bg-surface-hover cursor-pointer"
 				>
 					<Logs size={16} class="shrink-0 text-hint" />
 					{#if !isCollapsed}
@@ -366,6 +367,7 @@
      dot stays visible while the user is looking at the open menu. -->
 <DropdownV2
 	{items}
+	triggerLabel={isCollapsed ? 'Settings' : undefined}
 	placement="top-start"
 	class="w-full min-w-0 justify-start"
 	fixedHeight={false}
@@ -374,7 +376,7 @@
 >
 	{#snippet buttonReplacement()}
 		<span
-			class="relative flex flex-1 min-w-0 items-center gap-2 w-full h-[30px] px-2 rounded-md text-secondary text-xs font-normal whitespace-nowrap overflow-hidden hover:bg-surface-hover cursor-pointer"
+			class="relative flex flex-1 min-w-0 items-center gap-2 w-full h-[30px] px-2 rounded-md text-primary text-xs font-normal whitespace-nowrap overflow-hidden hover:bg-surface-hover cursor-pointer"
 		>
 			<Settings size={16} class="shrink-0 text-hint" />
 			{#if !isCollapsed}

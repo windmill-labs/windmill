@@ -4,6 +4,9 @@
 	import { CircleCheck, CircleSlash, CircleX, EyeOff, Hourglass, Wrench } from 'lucide-svelte'
 	import { Button } from '$lib/components/common'
 	import RunningStatusIcon from '$lib/components/runs/RunningStatusIcon.svelte'
+	import PreviewLink from '../PreviewLink.svelte'
+	import FlowSketchCard from '../graph/FlowSketchCard.svelte'
+	import { previewRun } from '../graph/sketchSource'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import {
@@ -50,6 +53,8 @@
 	let latest = $derived(item.runs[0])
 	let failing = $derived(item.status === 'failure')
 	let title = $derived(itemTitle(item))
+	const latestFlowId = $derived(item.kind === 'flow' ? latest?.id : undefined)
+	const latestSketch = $derived(latestFlowId ? previewRun($workspaceStore ?? '', latestFlowId) : undefined)
 
 	const statusLabel = {
 		success: 'Succeeded',
@@ -70,15 +75,15 @@
 		suspended: 'bg-violet-400 dark:bg-violet-500'
 	}
 
-	function runTooltip(run: RecentRun) {
+	function runTooltip(run: RecentRun, summary = false) {
 		const at = new Date(run.ran_at).toLocaleTimeString([], {
 			hour: '2-digit',
 			minute: '2-digit',
 			hourCycle: 'h23'
 		})
-		const parts = [statusLabel[run.status], at]
+		const parts = summary ? [at] : [statusLabel[run.status], at]
 		if (run.duration_ms != undefined) parts.push(formatDuration(run.duration_ms))
-		parts.push('open run')
+		if (!summary) parts.push('open run')
 		return parts.join(' · ')
 	}
 
@@ -94,6 +99,35 @@
 		else goto(itemHref(item))
 	}
 </script>
+
+{#snippet runLink(run: RecentRun, place: 'title' | 'bar' | 'newTab' = 'bar')}
+	{@const newest = place === 'newTab'}
+	{@const label = place === 'bar' ? runTooltip(run) : `Open the latest run of ${title}${newest ? ' in a new tab' : ''}`}
+	{@const className = place === 'title' ? 'min-w-0 truncate hover:underline' : newest
+		? 'absolute inset-0 text-right font-medium text-accent opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:underline'
+		: `block w-1 h-3 rounded-[1px] ${barClass[run.status]} hover:opacity-70`}
+	{@const link = {
+		href: runHref(run.id, $workspaceStore),
+		'aria-label': label,
+		target: newest ? '_blank' : undefined,
+		rel: newest ? 'noopener' : undefined
+	}}
+	{#if item.kind === 'flow'}
+		{@const load = run.id === latestFlowId && latestSketch ? latestSketch : previewRun($workspaceStore ?? '', run.id)}
+		<PreviewLink {...link} class={className} onClick={(e) => e.stopPropagation()}>
+			{#if newest}Open ↗{:else if place === 'title'}{title}{/if}
+			{#snippet preview()}
+				<FlowSketchCard {load} {title} caption={`Flow run · ${runTooltip(run, true)}`} />
+			{/snippet}
+		</PreviewLink>
+	{:else}
+		<a {...link} class={className}
+			title={place === 'bar' ? label : undefined}
+			onclick={(e) => e.stopPropagation()}>
+			{#if newest}Open ↗{:else if place === 'title'}{title}{/if}
+		</a>
+	{/if}
+{/snippet}
 
 <div
 	role={onSelect ? 'button' : 'link'}
@@ -132,12 +166,16 @@
 				<span class="shrink-0 max-w-[45%] truncate text-hint font-normal">{prefix}</span>
 				<span class="shrink-0 whitespace-pre text-hint font-normal">{' / '}</span>
 			{/if}
-			<span class="min-w-0 truncate">{title}</span>
+			{#if latest}
+				{@render runLink(latest, 'title')}
+			{:else}
+				<span class="min-w-0 truncate">{title}</span>
+			{/if}
 		</span>
 		<!-- A fixed height: the hover actions are taller than the text, and must not move the row. -->
 		<span class="flex items-center gap-1.5 h-4 min-w-0 overflow-x-clip text-[10.5px] text-hint">
 			<!-- Gives way first: the hover actions shrink only once the path is gone. -->
-			<span class="truncate shrink-[1000]">{item.path}</span>
+			<span class="truncate shrink-[1000] hover:underline" title={onSelect ? 'Show in workspace' : 'Open item'}>{item.path}</span>
 			<!-- The header counts failed runs, not failing items: this per-item count shows where its
 			     number comes from. -->
 			{#if item.failed_runs > 0}
@@ -205,13 +243,7 @@
 		<span class="flex items-center gap-0.5 shrink-0">
 			{#each slots as run, i (run?.id ?? `empty-${i}`)}
 				{#if run}
-					<a
-						href={runHref(run.id, $workspaceStore)}
-						class="block w-1 h-3 rounded-[1px] {barClass[run.status]} hover:opacity-70"
-						title={runTooltip(run)}
-						aria-label={runTooltip(run)}
-						onclick={(e) => e.stopPropagation()}
-					></a>
+					{@render runLink(run)}
 				{:else}
 					<span class="block w-1 h-3 rounded-[1px] bg-surface-sunken"></span>
 				{/if}
@@ -224,16 +256,7 @@
 			{latest ? shortAge(latest, now) : ''}
 		</span>
 		{#if latest}
-			<a
-				href={runHref(latest.id, $workspaceStore)}
-				target="_blank"
-				rel="noopener"
-				class="absolute inset-0 text-right font-medium text-accent opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:underline"
-				aria-label="Open the latest run of {title}"
-				onclick={(e) => e.stopPropagation()}
-			>
-				Run ↗
-			</a>
+			{@render runLink(latest, 'newTab')}
 		{/if}
 	</span>
 

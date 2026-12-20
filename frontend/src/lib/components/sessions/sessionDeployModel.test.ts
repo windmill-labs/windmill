@@ -8,6 +8,7 @@ import {
 	actionFor,
 	diffBaseFor,
 	badgeCounts,
+	suggestedFlowPath,
 	deployPlanFor,
 	discardPlanFor
 } from './sessionDeployModel'
@@ -22,6 +23,7 @@ function draft(kind: UserDraftItemKind, path: string, over: Partial<DraftItem> =
 		summary: undefined,
 		draft_path: undefined,
 		draft_only: false,
+		created_at: '2026-01-01T00:00:00Z',
 		legacy_draft: false,
 		raw_app: kind === 'raw_app',
 		can_write: true,
@@ -208,6 +210,25 @@ describe('diffBaseFor', () => {
 // ── deploy plan ─────────────────────────────────────────────────────────────
 
 describe('deployPlanFor / discardPlanFor', () => {
+	it('requires a destination for an unnamed new flow and keeps its storage key', () => {
+		const path = 'u/me/draft_0f1e2d3c_4b5a_4978_8695_a4b3c2d1e0f9'
+		const row = draft('flow', path, { draft_only: true, summary: 'Check expense claims!' })
+		const [item] = buildDeployItems({ draftItems: [row] })
+		expect(suggestedFlowPath(item)).toBe('u/me/check_expense_claims')
+		expect(deployPlanFor(item)).toBeUndefined()
+		expect(deployPlanFor(item, path)).toBeUndefined()
+		expect(deployPlanFor(item, 'f/ops/check_claims')).toMatchObject({
+			path,
+			deployPath: 'f/ops/check_claims',
+			expectedFlowDraftAt: row.created_at
+		})
+		expect(discardPlanFor(item)?.path).toBe(path)
+
+		const [named] = buildDeployItems({ draftItems: [{ ...row, draft_path: 'f/ops/chosen' }] })
+		expect(suggestedFlowPath(named)).toBeUndefined()
+		expect(deployPlanFor(named)).toMatchObject({ path, deployPath: undefined })
+	})
+
 	it('draft → deploy_draft carrying rawApp/draftOnly', () => {
 		const [item] = buildDeployItems({
 			draftItems: [draft('raw_app', 'u/a/app', { raw_app: true, draft_only: true })]

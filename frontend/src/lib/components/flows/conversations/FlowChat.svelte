@@ -219,6 +219,11 @@
 
 	// The panel on screen. Every other panel the pool holds stays mounted behind it.
 	const shownKey = $derived(poolState?.shownKey)
+	const panels: Record<string, FlowChatInterface | undefined> = {}
+
+	export function focusInput() {
+		if (shownKey) panels[shownKey]?.focusInput()
+	}
 
 	// Derive additional inputs schema (excluding user_message) for chat mode
 	const additionalInputsSchema = $derived.by(() => {
@@ -270,6 +275,7 @@
 						inert={!shown}
 					>
 						<FlowChatInterface
+							bind:this={panels[key]}
 							chat={panel.chat}
 							chatHost={panel.host}
 							bind:inputValues

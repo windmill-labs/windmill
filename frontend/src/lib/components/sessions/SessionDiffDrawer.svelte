@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { itemRoute } from '$lib/itemPath'
 	import WorkspaceDiffDrawer from './WorkspaceDiffDrawer.svelte'
+	import FlowTriggerReview from '../flows/FlowTriggerReview.svelte'
 	import { ArrowRight, GitFork, Pencil } from 'lucide-svelte'
 	import { userWorkspaces } from '$lib/stores'
 	import DevWorkspaceBadge from '$lib/components/DevWorkspaceBadge.svelte'
@@ -55,6 +56,7 @@
 	)
 
 	let inner: WorkspaceDiffDrawer | undefined = $state(undefined)
+	let triggerReview = $state<FlowTriggerReview>()
 
 	const model = useSessionDeployModel(() => ({
 		workspaceId,
@@ -63,6 +65,8 @@
 		onItemDeployed,
 		onItemDiscarded,
 		deployPipeline,
+		reviewFlowTriggers: async (request) =>
+			request.workspace === workspaceId && !readOnly ? triggerReview?.ask(request) : undefined,
 		readOnly
 	}))
 
@@ -132,3 +136,7 @@
 		</div>
 	{/snippet}
 </WorkspaceDiffDrawer>
+
+{#key readOnly ? undefined : workspaceId}
+	<FlowTriggerReview bind:this={triggerReview} />
+{/key}

@@ -8,6 +8,16 @@
 
 	// Only search within first N characters to avoid expensive full-content scans
 	const S3_LOG_SEARCH_LIMIT = 2000
+
+	// Terminal colors need more contrast on the flow tree's surface and in its expanded view.
+	const flowLogColors = [
+		'[&_:is(.ansi-yellow-fg,.ansi-bright-yellow-fg)]:text-amber-700 dark:[&_:is(.ansi-yellow-fg,.ansi-bright-yellow-fg)]:text-amber-300',
+		'[&_:is(.ansi-cyan-fg,.ansi-bright-cyan-fg)]:text-cyan-700 dark:[&_:is(.ansi-cyan-fg,.ansi-bright-cyan-fg)]:text-cyan-300',
+		'[&_:is(.ansi-green-fg,.ansi-bright-green-fg)]:text-green-700 dark:[&_:is(.ansi-green-fg,.ansi-bright-green-fg)]:text-green-300',
+		'[&_:is(.ansi-red-fg,.ansi-bright-red-fg)]:text-red-700 dark:[&_:is(.ansi-red-fg,.ansi-bright-red-fg)]:text-red-300',
+		'[&_:is(.ansi-blue-fg,.ansi-bright-blue-fg)]:text-blue-700 dark:[&_:is(.ansi-blue-fg,.ansi-bright-blue-fg)]:text-blue-300',
+		'[&_:is(.ansi-magenta-fg,.ansi-bright-magenta-fg)]:text-fuchsia-700 dark:[&_:is(.ansi-magenta-fg,.ansi-bright-magenta-fg)]:text-fuchsia-300'
+	]
 </script>
 
 <script lang="ts">
@@ -42,6 +52,7 @@
 		drawerOpen?: boolean
 		noMaxH?: boolean
 		noAutoScroll?: boolean
+		expandOnly?: boolean
 		download?: boolean
 		customEmptyMessage?: string
 		tagLabel?: string
@@ -65,6 +76,7 @@
 		drawerOpen = $bindable(false),
 		noMaxH = false,
 		noAutoScroll = false,
+		expandOnly = false,
 		download = true,
 		customEmptyMessage = 'No logs are available yet',
 		tagLabel = undefined,
@@ -111,8 +123,8 @@
 			return
 		}
 		const id = jobId
-		fetchedSkippedJobId = id
-		untrack(() => {
+		const load = () => {
+			fetchedSkippedJobId = id
 			JobService.getJob({ workspace: $operatingWorkspace ?? '', id })
 				.then((j) => {
 					if (fetchedSkippedJobId === id) {
@@ -122,7 +134,17 @@
 					}
 				})
 				.catch((e) => console.error('Failed to resolve skipped logs', e))
+		}
+		// An expanded flow can contain hundreds of steps, each requiring its own job request.
+		if (!expandOnly || !preEl) return untrack(load)
+		const observer = new IntersectionObserver(([entry]) => {
+			if (entry.isIntersecting) {
+				observer.disconnect()
+				load()
+			}
 		})
+		observer.observe(preEl)
+		return () => observer.disconnect()
 	})
 
 	function findPrefixInfo(
@@ -279,7 +301,7 @@
 	let prefixInfo = $derived(replaying ? undefined : findPrefixInfo(truncatedContent))
 	let downloadStartUrl = $derived(findStartUrl(truncatedContent, prefixInfo))
 	$effect.pre(() => {
-		truncatedContent && scrollToBottom()
+		if (truncatedContent && !(expandOnly && noAutoScroll)) scrollToBottom()
 	})
 
 	// When [windmill] line is NOT at start, split into before/after to render button inline
@@ -353,7 +375,10 @@
 		{/snippet}
 		<div>
 			<pre
-				class="bg-surface-secondary text-primary text-xs w-full p-2 whitespace-pre-wrap border rounded-md"
+				class={[
+					'bg-surface-secondary text-primary text-xs w-full p-2 whitespace-pre-wrap border rounded-md',
+					expandOnly && flowLogColors
+				]}
 				>{#if resolvingSkippedLogs}<Loader2
 						class="animate-spin"
 						size={14}
@@ -376,11 +401,15 @@
 <div class="w-full h-full {wrapperClass}">
 	<div class="w-full h-full relative">
 		<div
-			class="w-full h-full bg-surface-secondary flex flex-col {noMaxH ? '' : 'max-h-screen'}"
+			class="w-full h-full flex {expandOnly
+				? 'group/log flex-row-reverse hover:bg-surface-hover'
+				: 'flex-col bg-surface-secondary'} {noMaxH ? '' : 'max-h-screen'}"
 			data-nav-id={navigationId}
 		>
 			<div
-				class="flex gap-2 ml-2 {small ? 'py-1' : 'py-2'} border-b overflow-x-auto overflow-y-hidden"
+				class={expandOnly
+					? 'self-start px-1 text-secondary [@media(hover:hover)_and_(pointer:fine)]:opacity-0 group-hover/log:opacity-100 focus-within:opacity-100'
+					: `flex gap-2 ml-2 ${small ? 'py-1' : 'py-2'} border-b overflow-x-auto overflow-y-hidden`}
 			>
 				{#if isLoading}
 					<div class="flex gap-2 items-center">
@@ -441,8 +470,14 @@
 							{/if}
 						</div>
 					{/if}
-					<button onclick={logViewer.openDrawer}><Expand size="12" /></button>
-					{#if !noAutoScroll}
+					<button
+						type="button"
+						aria-label="Expand logs"
+						title="Expand logs"
+						class={expandOnly ? 'rounded p-1 hover:bg-surface-hover hover:text-primary' : ''}
+						onclick={logViewer.openDrawer}><Expand size="12" /></button
+					>
+					{#if !expandOnly && !noAutoScroll}
 						<label
 							class="pr-2 text-2xs flex gap-2 font-normal text-primary items-center whitespace-nowrap"
 						>
@@ -457,7 +492,8 @@
 				class={twMerge(
 					'whitespace-pre break-words w-full flex-1 overflow-auto',
 					small ? '!text-2xs' : '!text-xs',
-					noPadding ? '' : 'p-2'
+					noPadding ? '' : 'p-2',
+					expandOnly && flowLogColors
 				)}
 				>{#if resolvingSkippedLogs}<span class="flex p-2"
 						><Loader2 class="animate-spin" size={14} /></span

@@ -1,64 +1,109 @@
 <script lang="ts">
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
-	import { ChevronRight, ExternalLink } from 'lucide-svelte'
+	import { Check, ChevronRight, CircleAlert, CircleDot, ExternalLink } from 'lucide-svelte'
 	import Badge from '$lib/components/common/badge/Badge.svelte'
-	import type { FlowNodeColorClasses } from '$lib/components/graph'
+	import { formatAutoDuration } from '$lib/components/runs/durationAxis'
+	import type { FlowNodeColorClasses, FlowNodeState } from '$lib/components/graph'
 	import { twMerge } from 'tailwind-merge'
-	import { getContext } from 'svelte'
 	import { AGENT_STEP_ID } from '../conversations/agentEditorChat'
+	import { getFlowRunStatusContext } from '$lib/components/graph/flowRunStatus.svelte'
+	import { getGraphContext } from '$lib/components/graph/graphContext'
 
-	// Detached mode (sessions): a step's editor is hidden until asked for, so add the
-	// hint to the name tooltip. Provided by FlowEditor; absent (=> false) elsewhere.
-	const stepExploreHint = getContext<(() => boolean) | undefined>('flowGraphStepExploreHint')
-	const showExploreHint = $derived(stepExploreHint?.() ?? false)
+	const flowRunStatus = getFlowRunStatusContext()
+	const graph = getGraphContext()
 
 	let iconWidth: number = $state(0)
 	let idBadgeWidth: number | undefined = $state(undefined)
 	interface Props {
 		label?: string
+		orderHint?: string
+		pinned?: boolean
 		path?: string
 		pathHref?: string
 		id?: string
 		bold?: boolean
 		editId?: boolean
 		disableEditId?: boolean
+		nodeState?: FlowNodeState
 		colorClasses?: FlowNodeColorClasses
 		icon?: import('svelte').Snippet
 		onclick?: () => void
+		/** In the tooltip, under the status: a note on the step's result. */
+		note?: string
+		/** In the tooltip, under the status: a preview of the step's result. */
+		peek?: import('svelte').Snippet
 	}
 
 	let {
 		label = '',
+		orderHint,
+		pinned = false,
 		path = '',
 		pathHref = undefined,
 		id = '',
 		bold = false,
 		editId = $bindable(false),
 		disableEditId = false,
+		nodeState,
 		colorClasses,
 		icon,
-		onclick
+		onclick,
+		note,
+		peek
 	}: Props = $props()
 
 	let marginLeft = $derived(Math.max(iconWidth ?? 0, idBadgeWidth ?? 0) * 2 + 32)
+
+	const compactNodes = $derived(!!graph?.compactNodes)
+	const didNotRun = $derived(compactNodes && !!id && !!flowRunStatus?.didNotRun(id))
+	const running = $derived(compactNodes && nodeState === 'InProgress')
+	const completed = $derived(compactNodes && (nodeState === 'Success' || nodeState === 'Failure'))
+	const duration = $derived(completed ? flowRunStatus?.getModuleState(id)?.duration_ms : undefined)
+	const timing = $derived(duration == null ? undefined : formatAutoDuration(duration))
+	const quietId = $derived(compactNodes && !graph?.showStepIds)
 </script>
 
 <div
 	id={id || undefined}
-	class="relative flex gap-1 justify-between items-center w-full overflow-hidden rounded-sm
-	 p-2 text-2xs module text-primary"
+	class={[
+		'relative flex justify-between items-center w-full overflow-hidden rounded-sm text-2xs module text-primary',
+		compactNodes ? 'group/step h-full gap-2 px-2' : 'gap-1 p-2'
+	]}
 >
-	{#if icon && true}
-		<div class="flex-none" bind:clientWidth={iconWidth}>
-			{@render icon?.()}
-		</div>
-	{/if}
+	<div class="relative flex flex-none items-center">
+		{#if running}
+			<CircleDot size={16} class="shrink-0 text-orange-600 dark:text-orange-400" />
+			{#if orderHint}<span class="sr-only">Running</span>{/if}
+		{:else if completed && !pinned}
+			{#if nodeState === 'Success'}
+				<Check size={16} class="shrink-0 text-green-600 dark:text-green-400" />
+				<span class="sr-only">Succeeded</span>
+			{:else}
+				<CircleAlert size={16} class="shrink-0 text-red-600 dark:text-red-400" />
+				<span class="sr-only">Failed</span>
+			{/if}
+		{:else if icon}
+			<div class="flex-none" bind:clientWidth={iconWidth}>
+				{@render icon?.()}
+			</div>
+		{/if}
+	</div>
 
 	<Tooltip
-		class="absolute left-1/2 transform -translate-x-1/2 center-center"
-		style="max-width: calc(100% - {marginLeft}px)"
+		class={compactNodes
+			? 'min-w-0 flex-1'
+			: 'absolute left-1/2 transform -translate-x-1/2 center-center'}
+		style={compactNodes ? '' : `max-width: calc(100% - ${marginLeft}px)`}
 	>
-		<div class="text-center {colorClasses?.text} truncate {bold ? '!font-bold' : 'font-normal'}">
+		<div
+			id={id && graph?.compactNodes ? graph.stepLabelId?.(id) : undefined}
+			class={[
+				'text-xs truncate',
+				compactNodes ? 'text-left' : 'text-center',
+				didNotRun && !nodeState ? 'text-secondary' : colorClasses?.text,
+				bold ? '!font-bold' : 'font-normal'
+			]}
+		>
 			{label}
 		</div>
 		{#snippet text()}
@@ -74,13 +119,41 @@
 			{:else if path != '' && path != label}
 				<div class="text-secondary">{path}</div>
 			{/if}
-			{#if showExploreHint}
-				<div class="mt-1 text-hint">double click, or click again, to explore</div>
+			{#if didNotRun}
+				<div class="mt-1 text-hint">This step was not reached.</div>
+			{:else if pinned}
+				<div class="mt-1 text-hint">This step used a pinned result and did not run.</div>
+			{:else if timing}
+				<div class="mt-1 text-hint"
+					>{nodeState === 'Failure' ? 'Failed' : 'Succeeded'} · {timing}</div
+				>
 			{/if}
+			{#if note}
+				<div class="mt-1 text-hint">{note}</div>
+			{/if}
+			{@render peek?.()}
 		{/snippet}
 	</Tooltip>
 
-	<div class="flex items-center space-x-2 relative" bind:clientWidth={idBadgeWidth}>
+	{#if (pinned || timing || didNotRun || orderHint || running) && compactNodes}
+		<span
+			class={[
+				'shrink-0 tabular-nums text-secondary',
+				quietId && 'group-hover/step:invisible group-focus-within/step:invisible'
+			]}
+		>
+			{didNotRun ? 'Not run' : pinned ? 'Pinned' : (orderHint ?? (running ? 'Running' : timing))}
+		</span>
+	{/if}
+	<div
+		class={[
+			'flex items-center space-x-2',
+			quietId
+				? 'absolute right-2 opacity-0 pointer-events-none group-hover/step:opacity-100 group-hover/step:pointer-events-auto focus-within:opacity-100'
+				: 'relative'
+		]}
+		bind:clientWidth={idBadgeWidth}
+	>
 		<!-- A saved agent's run is that one step, already named by the run page. -->
 		{#if id && id !== 'preprocessor' && id !== AGENT_STEP_ID && !id.startsWith('failure') && !id.startsWith('subflow:')}
 			<Badge
@@ -92,6 +165,7 @@
 				)}
 				baseClass={twMerge('!px-1')}
 				title={id}
+				aria-label={disableEditId ? undefined : `Edit step ID ${id}`}
 				clickable={!disableEditId}
 				onclick={disableEditId
 					? undefined

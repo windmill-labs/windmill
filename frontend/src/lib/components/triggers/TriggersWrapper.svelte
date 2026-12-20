@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { setContext, untrack } from 'svelte'
 	import RoutesPanel from './http/RoutesPanel.svelte'
 	import WebhooksPanel from './webhook/WebhooksPanel.svelte'
 	import EmailTriggerPanel from './email/EmailTriggerPanel.svelte'
@@ -14,7 +15,7 @@
 	import AzureTriggerPanel from './azure/AzureTriggerPanel.svelte'
 	import ScheduledPollPanel from './scheduled/ScheduledPollPanel.svelte'
 	import WebsocketTriggersPanel from './websocket/WebsocketTriggersPanel.svelte'
-	import { triggerIconMap, type Trigger } from './utils'
+	import { describeTrigger, type Trigger } from './utils'
 	import ClipboardPanel from '../details/ClipboardPanel.svelte'
 	import CliHelpBox from '../CliHelpBox.svelte'
 	import TriggerLabel from './TriggerLabel.svelte'
@@ -59,9 +60,9 @@
 		...props
 	}: Props = $props()
 
-	$effect(() => {
-		console.log('selectedTrigger', selectedTrigger)
-	})
+	if (untrack(() => props.isEditor && selectedTrigger.isDraft)) {
+		setContext('runnableTriggerDraft', true)
+	}
 </script>
 
 {#if selectedTrigger.type === 'http'}
@@ -233,10 +234,9 @@
 	</div>
 {/if}
 
+<!-- The panel around it names the kind (breadcrumb or selected row), so this says which one. -->
 {#snippet customLabel()}
-	{@const IconComponent = triggerIconMap[selectedTrigger.type]}
 	<div class="flex flex-row gap-2 items-center grow min-w-0 pr-2">
-		<IconComponent size={16} class={'shrink-0'} />
-		<TriggerLabel trigger={selectedTrigger} />
+		<TriggerLabel trigger={selectedTrigger} label={describeTrigger(selectedTrigger) ?? ''} />
 	</div>
 {/snippet}

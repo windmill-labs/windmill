@@ -21,7 +21,7 @@
 	const title = $derived.by((): string => {
 		if (typeof stepDetail === 'string') {
 			if (stepDetail === 'Input') return 'Flow inputs'
-			if (stepDetail === 'Result') return 'Result'
+			if (stepDetail === 'Result') return 'Flow result'
 			return stepDetail
 		}
 		if (stepDetail.summary) return stepDetail.summary

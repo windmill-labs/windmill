@@ -1,11 +1,9 @@
 import type { FlowNote } from '../../gen'
-import type { AssetWithAltAccessType } from '../assets/lib'
 import {
 	assetDisplaysAsInputInFlowGraph,
 	assetDisplaysAsOutputInFlowGraph,
-	NODE_WITH_READ_ASSET_Y_OFFSET,
-	NODE_WITH_WRITE_ASSET_Y_OFFSET
-} from './renderers/nodes/AssetNode.svelte'
+	type AssetWithAltAccessType
+} from '../assets/lib'
 import {
 	AI_TOOL_BASE_OFFSET,
 	AI_TOOL_ROW_OFFSET,
@@ -25,6 +23,11 @@ type NodeDep = {
 type ExtraSpace = { top: number; bottom: number; left: number; right: number }
 
 const MAX_TOOLS_PER_ROW = 2
+
+/** Room above a step for the caption naming the assets it reads. */
+export const READ_ASSETS_SPACE = 18
+/** Room below a step that writes assets, so the edge's insert button clears that caption. */
+const WRITTEN_ASSETS_SPACE = 8
 
 /**
  * Pre-compute extra top/bottom space each node needs for decorations
@@ -58,8 +61,8 @@ export function computeNodeExtraSpace(
 				const prev = extraSpace.get(node.id) ?? { top: 0, bottom: 0, left: 0, right: 0 }
 				extraSpace.set(node.id, {
 					...prev,
-					top: prev.top + (hasRead ? NODE_WITH_READ_ASSET_Y_OFFSET : 0),
-					bottom: prev.bottom + (hasWrite ? NODE_WITH_WRITE_ASSET_Y_OFFSET : 0)
+					top: prev.top + (hasRead ? READ_ASSETS_SPACE : 0),
+					bottom: prev.bottom + (hasWrite ? WRITTEN_ASSETS_SPACE : 0)
 				})
 			}
 		}

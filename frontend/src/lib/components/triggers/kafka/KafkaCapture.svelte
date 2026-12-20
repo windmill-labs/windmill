@@ -7,8 +7,6 @@
 	interface Props {
 		captureInfo?: CaptureInfo | undefined
 		isValid?: boolean | undefined
-		hasPreprocessor?: boolean
-		isFlow?: boolean
 		captureLoading?: boolean
 		groupId?: string
 	}
@@ -16,8 +14,6 @@
 	let {
 		captureInfo = undefined,
 		isValid = undefined,
-		hasPreprocessor = false,
-		isFlow = false,
 		captureLoading = false,
 		groupId = undefined
 	}: Props = $props()
@@ -35,9 +31,6 @@
 		on:applyArgs
 		on:updateSchema
 		on:addPreprocessor
-		on:testWithArgs
-		{hasPreprocessor}
-		{isFlow}
 	>
 		{#snippet description()}
 			{#if captureInfo.active}
@@ -47,12 +40,12 @@
 					</p>
 				{:else}
 					<p in:fade={{ duration: 100, delay: 50 }} out:fade={{ duration: 50 }}>
-						Connecting to kafka...
+						Connecting to Kafka…
 					</p>
 				{/if}
 			{:else}
 				<p in:fade={{ duration: 100, delay: 50 }} out:fade={{ duration: 50 }}>
-					Start capturing to listen to Kafka events.
+					Start listening to receive Kafka events.
 				</p>
 			{/if}
 		{/snippet}

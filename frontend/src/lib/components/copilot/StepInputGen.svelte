@@ -221,7 +221,7 @@ Only return the expression without any wrapper.`
 	<!-- Sized to match FlowPlugConnect: it shares the control row with the connect plug. -->
 	<Button
 		variant="default"
-		size="xs3"
+		unifiedSize="xs"
 		iconOnly
 		{loading}
 		clickableWhileLoading
@@ -229,13 +229,13 @@ Only return the expression without any wrapper.`
 		startIcon={{ icon: ready ? Check : Wand2 }}
 		btnClasses={twMerge(
 			AIBtnClasses(ready ? 'green' : 'default'),
-			'bg-surface overflow-clip flex p-0'
+			'bg-surface overflow-clip flex min-h-6 min-w-6 p-0'
 		)}
 		wrapperClasses={twMerge(
-			'h-5 w-8 p-0 group-hover:opacity-100 transition-opacity',
+			'h-6 w-8 p-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity',
 			// Same reveal-on-hover as the connect plug beside it, but a request in flight or a
 			// suggestion waiting to be accepted has to stay reachable once the pointer leaves.
-			loading || ready ? '' : 'opacity-0'
+			loading || ready ? '' : '[@media(hover:hover)_and_(pointer:fine)]:opacity-0'
 		)}
 		on:click={onClick}
 		on:focus={() => (btnFocused = true)}

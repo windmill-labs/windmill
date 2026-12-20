@@ -1,30 +1,35 @@
 <script lang="ts">
-	import DataTable from '$lib/components/table/DataTable.svelte'
-	import Button from '$lib/components/common/button/Button.svelte'
-	import { Plus, Star, Loader2, RotateCcw } from 'lucide-svelte'
 	import { twMerge } from 'tailwind-merge'
-	import { triggerIconMap, type Trigger, type TriggerType } from './utils'
+	import { Button, ListRow } from '$lib/components/common'
+	import { Plus, RotateCcw } from 'lucide-svelte'
+	import {
+		describeTrigger,
+		triggerIconMapMono,
+		triggerKindLabels,
+		type Trigger,
+		type TriggerType
+	} from './utils'
 	import AddTriggersButton from './AddTriggersButton.svelte'
 	import TriggerLabel from './TriggerLabel.svelte'
 	import DeleteTriggerButton from './DeleteTriggerButton.svelte'
 
 	interface Props {
-		// Props
-		selectedTrigger?: number | undefined
-		triggers?: Trigger[]
-		isEditor?: boolean
+		selectedTrigger?: number
+		triggers: Trigger[]
+		/** Offers the scheduled poll, which only a flow being edited can add: it is the flow's first step. */
+		isEditor: boolean
 		webhookToken?: number
 		emailToken?: number
-		onSelect?: (trigger: number) => void
-		onAddDraftTrigger?: (type: TriggerType) => void
-		onDeleteDraft?: (triggerIndex: number) => void
-		onReset?: (triggerIndex: number) => void
+		onSelect: (trigger: number) => void
+		onAddDraftTrigger: (type: TriggerType) => void
+		onDeleteDraft: (triggerIndex: number) => void
+		onReset: (triggerIndex: number) => void
 	}
 
 	let {
-		selectedTrigger = undefined,
-		triggers = [],
-		isEditor = false,
+		selectedTrigger,
+		triggers,
+		isEditor,
 		webhookToken,
 		emailToken,
 		onSelect,
@@ -33,95 +38,67 @@
 		onReset
 	}: Props = $props()
 
-	// Component state
-	let loading = false
+	function subtitle(trigger: Trigger): string {
+		switch (trigger.type) {
+			case 'webhook':
+				return 'When an app calls its URL'
+			case 'default_email':
+				return 'When an email arrives at its address'
+			case 'cli':
+				return 'When you run it from a terminal'
+			case 'poll':
+				return 'When a scheduled check finds new items'
+		}
+		return describeTrigger(trigger) ?? 'Not set up yet'
+	}
 </script>
 
-<div class="flex flex-col space-y-2 w-full">
-	<div class="w-full flex justify-start">
-		<AddTriggersButton {onAddDraftTrigger} setDropdownWidthToButtonWidth class="w-full" {isEditor}>
-			<Button unifiedSize="md" nonCaptureEvent variant="accent" startIcon={{ icon: Plus }}>
+<div class="flex flex-col gap-1">
+	<div class="flex justify-start px-2 py-1">
+		<AddTriggersButton {onAddDraftTrigger} {isEditor}>
+			<Button unifiedSize="sm" nonCaptureEvent variant="default" startIcon={{ icon: Plus }}>
 				Add trigger
 			</Button>
 		</AddTriggersButton>
 	</div>
-	<DataTable {loading} size="sm" tableFixed={true}>
-		<tbody>
-			{#each triggers as trigger, index}
-				{@const SvelteComponent = triggerIconMap[trigger.type]}
-				<tr
-					class={twMerge(
-						'cursor-pointer h-8 group',
-						trigger.isDraft ? 'text-hint' : '',
-						selectedTrigger === index
-							? 'bg-surface-accent-selected text-accent '
-							: 'hover:bg-surface-hover'
-					)}
-					onclick={() => onSelect?.(index)}
-				>
-					<td class="w-8 text-center py-2 px-2">
-						<div class="relative flex justify-center items-center">
-							<SvelteComponent size={14} />
-
-							{#if trigger.isPrimary}
-								<Star size={10} class="absolute -mt-3 ml-3 text-blue-400" />
-							{/if}
-						</div>
-					</td>
-					<td class="py-2 px-2 text-xs">
-						<div class="flex items-center justify-between gap-1">
-							<div class="flex items-center grow min-w-0">
-								<TriggerLabel {trigger} />
-								{#if trigger.type === 'webhook' && webhookToken}
-									<span
-										class="ml-2 px-1.5 text-xs rounded-md bg-tertiary/50 group-hover:bg-primary text-primary-inverse py-0.5"
-									>
-										{`${webhookToken} token${webhookToken > 1 ? 's' : ''}`}
-									</span>
-								{:else if trigger.type === 'default_email' && emailToken}
-									<span
-										class="ml-2 text-xs rounded-md bg-tertiary/50 group-hover:bg-primary text-primary-inverse px-1.5 py-0.5"
-									>
-										{`${emailToken} token${emailToken > 1 ? 's' : ''}`}
-									</span>
-								{/if}
-							</div>
-
-							{#if !['default_email', 'webhook', 'cli'].includes(trigger.type)}
-								{#if trigger.isDraft}
-									<DeleteTriggerButton {trigger} onDelete={() => onDeleteDraft?.(index)} small />
-								{:else if !!trigger.draftConfig && !trigger.isDraft}
-									<Button
-										size="xs"
-										color="light"
-										btnClasses="transition-all duration-200 text-transparent hover:bg-surface group-hover:text-primary bg-transparent px-1 py-1"
-										startIcon={{ icon: RotateCcw }}
-										iconOnly
-										title="Reset to deployed version"
-										on:click={() => onReset?.(index)}
-									/>
-								{/if}
-							{/if}
-						</div>
-					</td>
-				</tr>
-			{/each}
-
-			{#if !loading && triggers.length === 0}
-				<tr>
-					<td colspan="2" class="text-center py-4 text-primary text-sm"> No triggers found </td>
-				</tr>
+	{#each triggers as trigger, index (trigger)}
+		{@const Icon = triggerIconMapMono[trigger.type]}
+		{@const tokens =
+			trigger.type === 'webhook'
+				? webhookToken
+				: trigger.type === 'default_email'
+					? emailToken
+					: undefined}
+		{@const detail = tokens
+			? `${subtitle(trigger)} · ${tokens} ${tokens === 1 ? 'token' : 'tokens'}`
+			: subtitle(trigger)}
+		{@const builtin =
+			trigger.type === 'webhook' || trigger.type === 'default_email' || trigger.type === 'cli'}
+		{#snippet secondary()}{detail}{/snippet}
+		{#snippet actions()}
+			{#if trigger.isDraft}
+				<DeleteTriggerButton {trigger} onDelete={() => onDeleteDraft(index)} small />
+			{:else if trigger.draftConfig}
+				<Button
+					unifiedSize="xs"
+					variant="subtle"
+					startIcon={{ icon: RotateCcw }}
+					iconOnly
+					title="Reset changes"
+					onClick={() => onReset(index)}
+				/>
 			{/if}
-			{#if loading && triggers.length === 0}
-				<tr>
-					<td colspan="2" class="text-center py-4 text-primary text-sm">
-						<div class="flex justify-center items-center gap-2">
-							<Loader2 class="animate-spin" size={16} />
-							<span>Loading triggers...</span>
-						</div>
-					</td>
-				</tr>
-			{/if}
-		</tbody>
-	</DataTable>
+		{/snippet}
+		<ListRow
+			class={twMerge('py-2', selectedTrigger === index && 'bg-surface-accent-selected')}
+			onClick={() => onSelect(index)}
+			subtitle={secondary}
+			trailing={!builtin && (trigger.isDraft || trigger.draftConfig) ? actions : undefined}
+		>
+			{#snippet icon()}<Icon size={16} class="text-secondary" />{/snippet}
+			{#snippet title()}
+				<TriggerLabel {trigger} label={triggerKindLabels[trigger.type]} />
+			{/snippet}
+		</ListRow>
+	{/each}
 </div>

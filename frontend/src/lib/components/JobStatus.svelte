@@ -17,7 +17,7 @@
 		/** Its concurrency limit has held the job back, so a later due time is the next check. */
 		heldByConcurrency?: boolean
 		/** Why the step the flow is at has not started. */
-		stepWaiting?: 'sleep' | 'concurrency'
+		stepWaiting?: 'sleep' | 'concurrency' | 'suspended'
 	}
 
 	let { job, large = false, heldByConcurrency = false, stepWaiting }: Props = $props()
@@ -61,7 +61,8 @@
 	<Badge {large} color="orange" title={job.resolution_note}>
 		<!-- `resolved_by` is absent both for an automatic resolution and for a manual one
 		     outside EE, so the automatic wording comes from `resolved_automatically`. -->
-		{job.canceled ? 'Canceled' : 'Failed'} after {msToReadableTime(job.duration_ms)}, resolved{job.resolved_automatically
+		{job.canceled ? 'Canceled' : 'Failed'} after {msToReadableTime(job.duration_ms)}, marked
+		resolved{job.resolved_automatically
 			? ' automatically'
 			: job.resolved_by
 				? ` by ${job.resolved_by}`
@@ -85,7 +86,7 @@
 			/>
 		{/if}
 	</Badge>
-{:else if job && 'running' in job && job.running && isSuspended(job)}
+{:else if job && 'running' in job && job.running && (isSuspended(job) || stepWaiting === 'suspended')}
 	<div>
 		<Badge {large} color="violet">
 			Suspended

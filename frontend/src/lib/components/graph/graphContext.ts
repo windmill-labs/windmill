@@ -7,6 +7,14 @@ import type { FlowDiffManager } from '../flows/flowDiffManager.svelte'
 import type { GroupDisplayState } from './groupEditor.svelte'
 
 export type GraphContext = {
+	readonly compactNodes?: boolean
+	readonly runView?: boolean
+	stepLabelId?: (id: string) => string
+	readonly branchWidth?: number
+	readonly wrapStepLabels?: boolean
+	readonly showStepIds?: boolean
+	readonly showResultValues?: boolean
+	readonly showInsertButtons?: boolean
 	selectionManager: SelectionManager
 	useDataflow: Writable<boolean | undefined>
 	showAssets: Writable<boolean | undefined>

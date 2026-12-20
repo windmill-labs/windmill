@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { stopPropagation, preventDefault } from 'svelte/legacy'
-	import { onDestroy } from 'svelte'
+	import { onDestroy, tick } from 'svelte'
 	import { Move } from 'lucide-svelte'
 	import { twMerge } from 'tailwind-merge'
 	import type { MoveManager } from './moveManager.svelte'
@@ -64,10 +64,19 @@
 		'center-center p-1 text-secondary shadow-sm bg-surface duration-0 hover:bg-surface-tertiary cursor-grab',
 		visible ? '' : '!hidden',
 		'shadow-md rounded-md',
-		'touch-none',
+		'nokey touch-none',
 		extraClass
 	)}
 	onpointerdown={stopPropagation(preventDefault(onPointerDown))}
+	onclick={async (event) => {
+		// Pointerup already handles a click without dragging.
+		if (event.detail !== 0) return
+		event.stopPropagation()
+		const graph = event.currentTarget.closest('.svelte-flow')
+		onClickMove?.()
+		await tick()
+		graph?.querySelector<HTMLButtonElement>('[data-move-target]')?.focus()
+	}}
 	title="Move"
 >
 	<Move size={12} />

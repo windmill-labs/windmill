@@ -130,6 +130,11 @@
 		/** Set when this agent's config lives in a resource, so `tools` arrives with it rather than
 		 *  with the step. */
 		agentLinked?: boolean
+		/** Drawn under each input, with its name: the values that input takes. */
+		valueLine?: Snippet<[string]>
+		/** Offers the button that fills the empty inputs with AI. A flow step leaves it to the
+		 *  per-input suggestions and the chat. */
+		aiFill?: boolean
 	}
 
 	let {
@@ -161,7 +166,9 @@
 		onDeleteTool = undefined,
 		toolPickerPortal = undefined,
 		linkedAgent = undefined,
-		agentLinked = false
+		agentLinked = false,
+		valueLine = undefined,
+		aiFill = true
 	}: Props = $props()
 
 	let ws = $derived(workspace ?? $operatingWorkspace)
@@ -624,6 +631,7 @@
 			{/if}
 		{/snippet}
 	</InputTransformForm>
+	{@render valueLine?.(key)}
 {/snippet}
 
 {#snippet addFieldMenu()}
@@ -676,7 +684,7 @@
 	<!-- Not offered on a static-only surface, where what it fills a field with is a JavaScript
 	     expression such a store cannot hold; nor on a tool, whose empty fields are the ones the
 	     agent above fills at run time. -->
-	{#if enableAi && !staticOnly && !isAgentTool && !readOnly}
+	{#if enableAi && !staticOnly && !isAgentTool && !readOnly && aiFill}
 		<div class="pt-2">
 			<StepInputsGen {pickableProperties} argNames={emptyArgNames} {schema} />
 		</div>

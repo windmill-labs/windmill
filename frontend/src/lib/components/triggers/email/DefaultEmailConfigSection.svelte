@@ -7,7 +7,6 @@
 	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
 	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ClipboardPanel from '../../details/ClipboardPanel.svelte'
-	import Alert from '$lib/components/common/alert/Alert.svelte'
 	import { base32 } from 'rfc4648'
 	import { emptyString } from '$lib/utils'
 	import TokensDrawer from '$lib/components/account/TokensDrawer.svelte'
@@ -51,6 +50,7 @@
 		emailDomain = null,
 		email = $bindable('')
 	}: Props = $props()
+	const tokenInputId = $props.id()
 
 	$effect(() => {
 		email = emailAddress()
@@ -60,20 +60,22 @@
 <div>
 	<div class="flex flex-col gap-6">
 		{#if SCRIPT_VIEW_SHOW_CREATE_TOKEN_BUTTON}
-			<Label label="Token">
+			<Label label="Token" for={tokenInputId}>
 				<div class="flex flex-row justify-between gap-2 whitespace-nowrap">
 					<TextInput
 						bind:value={token}
 						inputProps={{
-							placeholder: 'Paste your token here once created to alter examples below'
+							placeholder: 'Paste a token to see the address',
+							id: tokenInputId
 						}}
 						class="!text-xs"
 					/>
-					<Button size="xs" variant="default" on:click={() => userSettings.openDrawer()}>
-						Create an Email-specific Token
+					<Button unifiedSize="md" variant="default" onClick={() => userSettings.openDrawer()}>
+						Create an email-specific token
 						<Tooltip light>
-							The token will have a scope such that it can only be used to trigger this script. It
-							is safe to share as it cannot be used to impersonate you.
+							The token will have a scope such that it can only be used to trigger this {isFlow
+								? 'flow'
+								: 'script'}. It is safe to share as it cannot be used to impersonate you.
 						</Tooltip>
 					</Button>
 				</div>
@@ -108,11 +110,10 @@
 					{:else}
 						<TextInput inputProps={{ placeholder: 'Create a token first', disabled: true }} />
 					{/if}
-					<Alert title="Email trigger" size="xs" class="mt-1">
-						To trigger the job by email, send an email to the address above. The job will receive
-						two arguments: `raw_email` containing the raw email as string, and `parsed_email`
-						containing the parsed email as an object.
-					</Alert>
+					<p class="mt-1 text-2xs text-hint">
+						Each email starts a run with two inputs: <code>raw_email</code>, the email as text, and
+						<code>parsed_email</code>, the same email as an object.
+					</p>
 				</Label>
 			{/key}
 		{/key}

@@ -3,32 +3,19 @@
 	import Description from '$lib/components/Description.svelte'
 </script>
 
-<div class="flex flex-col w-full gap-4 text-sm">
+<div class="flex w-full flex-col gap-4">
 	<Description link="https://www.windmill.dev/docs/flows/flow_trigger">
-		Scheduled Poll is a trigger that polls an external API at a given interval. It is useful for
-		triggering jobs based on the change of external states. Under the hood, it is a script triggered
-		by a schedule, and returning a list of the changed states so we can iterate over them.
+		A scheduled poll runs a trigger script on a schedule. The script checks a service for new items,
+		and the flow then handles each one.
 	</Description>
 
 	<Label label="Setting a scheduled poll">
-		<ul class="pt-4 space-y-2 text-sm">
+		<ol class="flex list-inside list-decimal flex-col gap-2 pt-1 text-xs text-primary">
+			<li>In the graph, choose + before the first step, then Trigger script.</li>
 			<li>
-				1. Choose a trigger script using the script picker that will poll for new events regularly <img
-					class="shadow-lg rounded"
-					alt="script picker"
-					src="/script-picker.png"
-					width="400"
-				/>
+				Windmill adds a schedule and a loop over the new items. Add the steps that handle an item
+				inside the loop.
 			</li>
-
-			<li>
-				2. Add logic to process each new event <img
-					class="shadow-lg rounded"
-					alt="create action"
-					src="/create_action.png"
-					width="500"
-				/>
-			</li>
-		</ul>
+		</ol>
 	</Label>
 </div>

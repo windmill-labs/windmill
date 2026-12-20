@@ -64,10 +64,10 @@
 	{scopes}
 />
 
-<Section label="Built-in email trigger" class="flex flex-col gap-6">
+<Section headless class="flex flex-col gap-6">
 	<Description link="https://www.windmill.dev/docs/advanced/email_triggers">
-		Every script and flow has a built-in email address that triggers it. The email address is
-		composed of the encoded workspace and script or flow path as well as the token.
+		Run this {isFlow ? 'flow' : 'script'} by sending an email to its address. The address contains a
+		token, so create one first.
 	</Description>
 	{#if loading}
 		<Skeleton layout={[[18]]} />

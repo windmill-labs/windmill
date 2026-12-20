@@ -12,6 +12,8 @@
 	import { createEventDispatcher } from 'svelte'
 	import Badge from '../badge/Badge.svelte'
 	import Button from '../button/Button.svelte'
+	import FlowSketchCard from '../../graph/FlowSketchCard.svelte'
+	import { previewFlow } from '../../graph/sketchSource'
 	import Row from './Row.svelte'
 	import { selectMenuItems, type RowSelection } from './rowSelection'
 	import { sendUserToast } from '$lib/toast'
@@ -129,6 +131,7 @@
 	let scheduleEditor: ScheduleEditor | undefined = $state(undefined)
 	let flowHistory: FlowHistory | undefined = $state(undefined)
 
+	const sketch = $derived(previewFlow(flow.workspace_id ?? $workspaceStore ?? '', flow.path, flow.draft_only))
 	let hideForOperator = $derived(!canAuthor)
 </script>
 
@@ -157,6 +160,10 @@
 	{rowSelection}
 	titleBadge={flow.chat_input_enabled ? chatBadge : undefined}
 >
+	{#snippet titlePreview()}
+		<FlowSketchCard load={sketch} title={flow.summary || flow.draft_path || flow.path}
+			caption={flow.draft_only ? 'Draft flow' : flow.path}/>
+	{/snippet}
 	{#snippet badges()}
 		{#if flow.archived}
 			<Badge color="red" baseClass="border">archived</Badge>

@@ -90,7 +90,7 @@
 
 	// Not $state: only read inside open() as a re-entrancy latch, never rendered.
 	let opening = false
-	async function open() {
+	export async function open() {
 		if (opening || !source) return
 		opening = true
 		try {

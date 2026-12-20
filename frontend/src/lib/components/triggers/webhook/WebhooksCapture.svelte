@@ -12,22 +12,13 @@
 	const operatingWorkspace = useOperatingWorkspace()
 
 	interface Props {
-		isFlow?: boolean
 		path?: string
 		runnableArgs: any
 		captureInfo?: CaptureInfo | undefined
-		hasPreprocessor?: boolean
 		captureLoading?: boolean
 	}
 
-	let {
-		isFlow = false,
-		path = '',
-		runnableArgs,
-		captureInfo = undefined,
-		hasPreprocessor = false,
-		captureLoading = false
-	}: Props = $props()
+	let { path = '', runnableArgs, captureInfo = undefined, captureLoading = false }: Props = $props()
 
 	let cleanedRunnableArgs = $derived(
 		isObject(runnableArgs) && 'wm_trigger' in runnableArgs
@@ -37,7 +28,7 @@
 
 	let captureUrl = $derived(
 		`${location.origin}/api/w/${encodePathParam('workspace', $operatingWorkspace ?? '')}/capture_u/webhook/${
-			isFlow ? 'flow' : 'script'
+			captureInfo?.isFlow ? 'flow' : 'script'
 		}/${path}`
 	)
 
@@ -59,25 +50,18 @@
 		on:applyArgs
 		on:updateSchema
 		on:addPreprocessor
-		on:testWithArgs
-		{isFlow}
-		{hasPreprocessor}
 	>
 		{#snippet description()}
-			{#if captureInfo.active}
-				<p in:fade={{ duration: 100, delay: 50 }} out:fade={{ duration: 50 }}>
-					Send a POST request to the URL below to simulate a webhook event.
-				</p>
-			{:else}
-				<p in:fade={{ duration: 100, delay: 50 }} out:fade={{ duration: 50 }}>
-					Start capturing to listen to webhook events on this test URL.
-				</p>
-			{/if}
+			Send a POST request to this test URL while listening.
 		{/snippet}
 		<Url label="Test URL" url={captureUrl} />
 
-		<Label label="Example cURL" disabled={!captureInfo.active}>
-			<CopyableCodeBlock code={captureCurlCode()} language={bash} disabled={!captureInfo.active} />
-		</Label>
+		{#if captureInfo.active}
+			<div in:fade={{ duration: 100 }}>
+				<Label label="Example cURL">
+					<CopyableCodeBlock code={captureCurlCode()} language={bash} />
+				</Label>
+			</div>
+		{/if}
 	</CaptureSection>
 {/if}

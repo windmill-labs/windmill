@@ -3,6 +3,8 @@ export type ArmedTarget = {
 	/** Distinguishes targets within a panel — an argument name, or the input's own id. */
 	id: string
 	onSelect: (path: string) => void
+	/** Lists what a node of the graph holds in this target's picker. */
+	onBrowse?: (path: string) => void
 }
 
 /**

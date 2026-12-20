@@ -44,7 +44,8 @@ export function useConnect(opts: {
 							resolve(path)
 							return true
 						},
-						clearFocus: disarm
+						clearFocus: disarm,
+						onBrowse: armed?.onBrowse
 					}
 				: undefined
 		)

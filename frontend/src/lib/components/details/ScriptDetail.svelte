@@ -576,6 +576,7 @@
 				label: 'Fork',
 				description: `Start a new script from a copy of this one`,
 				placement: { dropdownOf: 'Edit' },
+				alwaysPlaced: true,
 				buttonProps: {
 					href: operatingHref(`/scripts/add?template=${script.path}`),
 					onClick: interceptNav(onNavigate, `/scripts/add?template=${script.path}`),
@@ -591,7 +592,9 @@
 			buttons.push({
 				label: editInForkLabel(workspace, $userWorkspaces),
 				description: editInForkDescription('script', workspace, $userWorkspaces),
-				placement: { dropdownOf: 'Edit' },
+				// Where direct deploys are blocked, Edit is disabled and this is how to edit.
+				placement: showEditButtons ? { dropdownOf: 'Edit' } : undefined,
+				alwaysPlaced: showEditButtons,
 				buttonProps: {
 					href: buildForkEditUrl('script', script.path, workspace),
 					onClick: (e: Event | undefined) => editInFork(e, script.path),

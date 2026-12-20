@@ -54,7 +54,10 @@
 		offerToResolveOriginal,
 		rememberRerunOrigin
 	} from '$lib/components/runs/rerunResolution.svelte'
-	import DisplayResult from '$lib/components/DisplayResult.svelte'
+	import { jobResultLabel, jobScope } from './resultLabel'
+	import FailureStep from './FailureStep.svelte'
+	import { runFailure } from '../flows/testing/iterationRun'
+	import RunResult from './RunResult.svelte'
 	import DbtRunGraph from '$lib/components/dbt/DbtRunGraph.svelte'
 	import DispatchEventsPanel from '$lib/components/runs/DispatchEventsPanel.svelte'
 	import UpstreamSnapshotsPanel from '$lib/components/runs/UpstreamSnapshotsPanel.svelte'
@@ -76,7 +79,7 @@
 	import { useConcurrencyKeyStatus } from '$lib/components/runs/useConcurrencyKeyStatus.svelte'
 	import ScriptRetryChain from '$lib/components/runs/ScriptRetryChain.svelte'
 	import FlowApprovals from '$lib/components/runs/FlowApprovals.svelte'
-	import JobArgs from '$lib/components/JobArgs.svelte'
+	import RunInputs from './RunInputs.svelte'
 	import FlowProgressBar from '$lib/components/flows/FlowProgressBar.svelte'
 	import JobProgressBar from '$lib/components/jobs/JobProgressBar.svelte'
 	import Tabs from '$lib/components/common/tabs/TabsV2.svelte'
@@ -111,6 +114,8 @@
 	import { setViewToken } from '$lib/viewToken'
 	import { twMerge } from 'tailwind-merge'
 	import FlowRestartButton from '$lib/components/FlowRestartButton.svelte'
+	import { resolveLoadedExpandedSubflowStep } from '../flows/expandedSubflowStep'
+	import { findModuleInFlow } from '../flows/flowTree'
 	import { useNestedRestartState } from '$lib/components/useNestedRestartState.svelte'
 	import JobOtelTraces from '$lib/components/JobOtelTraces.svelte'
 	import {
@@ -232,6 +237,7 @@
 		const failures = job.flow_status?.modules?.filter((m) => m.type === 'Failure') ?? []
 		return failures[failures.length - 1]?.id
 	})
+	const failedStep = $derived(runFailure(job, graphModuleStates))
 	const failedRestart = useNestedRestartState({
 		selectedJobStep: () => failedTopLevelStep,
 		job: () => job,
@@ -262,6 +268,9 @@
 	// Flow execution status state
 	let suspendStatus: import('$lib/utils').StateStore<Record<string, { job: Job; nb: number }>> =
 		$state({ val: {} })
+	const waitingNested = $derived(
+		job?.type === 'QueuedJob' && Object.keys(suspendStatus?.val ?? {}).length > 0
+	)
 	let isOwner: boolean = $state(false)
 
 	let persistentScriptDrawer: PersistentScriptDrawer | undefined = $state(undefined)
@@ -383,7 +392,16 @@
 		initView()
 	}
 
-	let persistentScriptDefinition: Script | undefined = $state(undefined)
+	let loadedScript = $state.raw<{ id: string; script?: Script }>()
+	const loadingScript = $derived(
+		job?.job_kind === 'script' && !!job.script_hash && loadedScript?.id !== job.id
+	)
+	const runScript = $derived(
+		loadedScript && loadedScript.id === job?.id ? loadedScript.script : undefined
+	)
+	const persistentScriptDefinition = $derived(
+		runScript?.restart_unless_cancelled ? runScript : undefined
+	)
 
 	async function onJobLoaded() {
 		// We want to set up scriptProgress once job is loaded
@@ -408,19 +426,13 @@
 			})
 		}
 
-		if (
-			job &&
-			job.job_kind === 'script' &&
-			job.script_hash &&
-			persistentScriptDefinition === undefined
-		) {
+		if (loadingScript && job?.script_hash) {
+			const id = job.id
 			const script = await ScriptService.getScriptByHash({
 				workspace: workspaceId!,
 				hash: job.script_hash
-			})
-			if (script.restart_unless_cancelled ?? false) {
-				persistentScriptDefinition = script
-			}
+			}).catch(() => undefined)
+			if (job?.id === id) loadedScript = { id, script }
 		}
 	}
 
@@ -431,7 +443,7 @@
 
 	function onRunsPageChange() {
 		job = undefined
-		persistentScriptDefinition = undefined
+		loadedScript = undefined
 	}
 
 	let notfound = $state(false)
@@ -517,7 +529,7 @@
 			$initialArgsStore = job?.args
 			let n: NewScript = {
 				path: job?.script_path + '_fork',
-				summary: 'Fork of preview of ' + job?.script_path,
+				summary: 'Fork of test of ' + job?.script_path,
 				language: job?.language as NewScript['language'],
 				description: '',
 				content: job?.raw_code ?? '',
@@ -754,7 +766,7 @@
 	const forkPreviewLabel = $derived(
 		isHubFlowPreview
 			? 'Fork flow into workspace'
-			: `Fork ${isFlowPreview(job?.job_kind) ? 'flow' : 'code'} preview`
+			: `Fork ${isFlowPreview(job?.job_kind) ? 'flow' : 'code'} test`
 	)
 	const viewLabel = $derived(`View ${job?.job_kind === 'script_hub' ? 'script' : job?.job_kind}`)
 	const canDelete = $derived(
@@ -1025,12 +1037,17 @@
 {#snippet flowRestartButton(
 	state: ReturnType<typeof useNestedRestartState>,
 	step: string,
-	triggerStyle: 'button' | 'link'
+	triggerStyle: 'button' | 'link' | 'compact'
 )}
 	{#if job}
+		{@const restartModule = job.raw_flow && (
+			resolveLoadedExpandedSubflowStep(step, job.raw_flow.modules, expandedSubflows)?.module ??
+			findModuleInFlow(job.raw_flow, step)
+		)}
 		<FlowRestartButton
 			jobId={job.id}
 			selectedJobStep={step}
+			stepSummary={restartModule?.summary}
 			selectedJobStepType={state.selectedJobStepType}
 			parallelFailedCount={state.parallelFailedCount}
 			parallelUnit={state.parallelUnit}
@@ -1158,7 +1175,7 @@
 	{#snippet runActions()}
 		{#if actionsInMenu}
 			{#if restartStep !== undefined && canRestart(restart)}
-				{@render flowRestartButton(restart, restartStep, 'button')}
+				{@render flowRestartButton(restart, restartStep, 'compact')}
 			{/if}
 			<Dropdown items={menuItems} customWidth={260}>
 				{#snippet buttonReplacement()}
@@ -1251,13 +1268,13 @@
 				variant="default"
 				title={isHubFlowPreview
 					? 'Fork flow into workspace'
-					: `Fork ${isFlowPreview(job?.job_kind) ? 'flow' : 'code'} preview`}
+					: `Fork ${isFlowPreview(job?.job_kind) ? 'flow' : 'code'} test`}
 				startIcon={{ icon: GitBranch }}
 				on:click={forkPreview}
 			>
 				{isHubFlowPreview
 					? 'Fork flow into workspace'
-					: `Fork ${isFlowPreview(job?.job_kind) ? 'flow' : 'code'} preview`}
+					: `Fork ${isFlowPreview(job?.job_kind) ? 'flow' : 'code'} test`}
 			</Button>
 		{/if}
 		{#if persistentScriptDefinition !== undefined}
@@ -1412,11 +1429,12 @@
 	{/snippet}
 	<div class={twMerge('w-full', isNotFlow(job?.job_kind) && 'pb-8')}>
 		<!-- Flow Detail Header Card -->
-		<div class="max-w-7xl mx-auto px-4 pt-4">
+		<div class="max-w-7xl mx-auto px-4 {isNotFlow(job?.job_kind) ? 'pt-4' : 'pt-2 sm:pt-4'}">
 			<Skeleton loading={!job} layout={[[24]]} />
 			{#if job}
 				<JobDetailHeader
 					{job}
+					compact={job.job_kind === 'flow' || job.job_kind === 'flowpreview'}
 					displayPersistentScriptDefinition={!!persistentScriptDefinition}
 					openPersistentScriptDrawer={() => {
 						persistentScriptDrawer?.open?.(persistentScriptDefinition)
@@ -1424,11 +1442,13 @@
 					concurrencyKey={concurrency.key}
 					concurrencyDeferredFrom={concurrency.deferredFrom}
 					concurrencyReleasedAt={concurrency.releasedAt}
-					stepWaiting={job.type === 'QueuedJob'
-						? Object.values(graphModuleStates).find(
-								(s) => s.type === 'WaitingForExecutor' && s.waiting_reason
-							)?.waiting_reason
-						: undefined}
+					stepWaiting={waitingNested
+						? 'suspended'
+						: job.type === 'QueuedJob'
+							? Object.values(graphModuleStates).find(
+									(s) => s.type === 'WaitingForExecutor' && s.waiting_reason
+								)?.waiting_reason
+							: undefined}
 				/>
 			{/if}
 		</div>
@@ -1446,18 +1466,25 @@
 			<div class="max-w-7xl mx-auto w-full px-4 flex flex-col gap-4 mt-2">
 				<FlowProgressBar
 					{job}
+					onSelectStep={flowStatusViewer ? (id) => flowStatusViewer?.selectStep(id) : undefined}
 					bind:currentSubJobProgress={scriptProgress}
 					class="w-full"
 					textPosition="bottom"
 					slim
+					quiet
+					namedSegments
 					showStepId
 					stepStates={graphModuleStates}
-					waitingNested={Object.keys(suspendStatus?.val ?? {}).length > 0}
+					{waitingNested}
 				>
 					{#snippet errorAction()}
 						<!-- A saved agent's run is its one step: naming it adds nothing. -->
 						{#if failedTopLevelStep && failedTopLevelStep !== AGENT_STEP_ID}
-							<span>at step {failedTopLevelStep}</span>
+							{#if failedStep}
+								<FailureStep failure={failedStep} onInspect={() => flowStatusViewer?.inspectFailure()} />
+							{:else}
+								<span>at step {failedTopLevelStep}</span>
+							{/if}
 							{#if $enterpriseLicense && canRestart(failedRestart)}
 								<span>·</span>
 								{@render flowRestartButton(failedRestart, failedTopLevelStep, 'link')}
@@ -1480,43 +1507,49 @@
 			</div>
 		{/if}
 
-		<!-- Arguments and actions -->
-		<div class="max-w-7xl mx-auto w-full px-4 mt-12">
-			<div class="text-xs text-emphasis font-semibold mb-1">Inputs</div>
-			<div class="flex flex-col gap-y-6">
-				<JobArgs
-					workspace={job?.workspace_id ?? workspaceId ?? 'no_w'}
-					id={job?.id}
-					args={job?.args}
-				/>
-				{#if job && currentJobIsLongRunning && showExplicitProgressTip && !scriptProgress && 'running' in job}
-					<Alert
-						class="p-1 flex flex-row relative text-center"
-						size="xs"
-						type="info"
-						title="tip: Track progress of longer jobs"
-						tooltip="For better transparency and verbosity, you can try setting progress from within the script."
-						documentationLink="https://www.windmill.dev/docs/advanced/explicit_progress"
-					>
-						<button
-							type="button"
-							onclick={() => {
-								localStorage.setItem('hideExplicitProgressTip', 'true')
-								showExplicitProgressTip = false
-							}}
-							class="absolute m-2 top-0 right-0 inline-flex rounded-md bg-surface-secondary text-primary hover:text-primary focus:outline-none"
+		{#if isNotFlow(job?.job_kind)}
+			<div class="max-w-7xl mx-auto w-full px-4 mt-5">
+				<div class="flex flex-col gap-y-6">
+					{#if loadingScript}
+						<Skeleton layout={[[2], 0.5, [2]]} />
+					{:else}
+						<RunInputs
+							scope={job && jobScope(job)}
+							schema={runScript?.schema}
+							workspace={job?.workspace_id ?? workspaceId ?? 'no_w'}
+							id={job?.id}
+							args={job?.args}
+						/>
+					{/if}
+					{#if job && currentJobIsLongRunning && showExplicitProgressTip && !scriptProgress && 'running' in job}
+						<Alert
+							class="p-1 flex flex-row relative text-center"
+							size="xs"
+							type="info"
+							title="tip: Track progress of longer jobs"
+							tooltip="For better transparency and verbosity, you can try setting progress from within the script."
+							documentationLink="https://www.windmill.dev/docs/advanced/explicit_progress"
 						>
-							<span class="sr-only">Close</span>
-							<svg class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
-								<path
-									d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z"
-								/>
-							</svg>
-						</button>
-					</Alert>
-				{/if}
+							<button
+								type="button"
+								onclick={() => {
+									localStorage.setItem('hideExplicitProgressTip', 'true')
+									showExplicitProgressTip = false
+								}}
+								class="absolute m-2 top-0 right-0 inline-flex rounded-md bg-surface-secondary text-primary hover:text-primary focus:outline-none"
+							>
+								<span class="sr-only">Close</span>
+								<svg class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+									<path
+										d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z"
+									/>
+								</svg>
+							</button>
+						</Alert>
+					{/if}
+				</div>
 			</div>
-		</div>
+		{/if}
 
 		{#if job}
 			<ScriptRetryChain {job} {onNavigate} />
@@ -1565,24 +1598,19 @@
 					</div>
 				{/if}
 
-				<!-- Result Section (moved outside tabs) -->
 				{#if job}
-					<div class="mr-2 sm:mr-0 mt-12 mb-6">
-						<h3 class="text-xs font-semibold text-emphasis mb-1">Result</h3>
-						<div class="border rounded-md bg-surface-tertiary p-4 overflow-auto max-h-screen">
-							{#if job.result_stream || (job.type == 'CompletedJob' && job.result !== undefined)}
-								<DisplayResult
-									workspaceId={job?.workspace_id}
-									result_stream={job.result_stream}
-									jobId={job?.id}
-									result={job.result}
-									language={job?.language}
-									isTest={false}
-								/>
-							{:else}
-								<div class="text-secondary text-sm">No output is available yet</div>
-							{/if}
-						</div>
+					<div class="mr-2 sm:mr-0 mt-5 mb-6">
+						<RunResult
+							label={jobResultLabel(job)}
+							workspaceId={job.workspace_id}
+							result_stream={job.result_stream}
+							jobId={job.id}
+							result={job.type === 'CompletedJob' ? job.result : undefined}
+							loading={job.type === 'QueuedJob'}
+							language={job.language}
+							isTest={false}
+							cardClass="max-h-screen"
+						/>
 					</div>
 					{#if job.id && job.workspace_id}
 						<UpstreamSnapshotsPanel args={job.args} />
@@ -1651,9 +1679,7 @@
 				</div>
 			</div>
 		{:else if !job?.['deleted']}
-			<div class="mt-10"></div>
-
-			<div class="w-full mt-10" bind:this={graphEl}>
+			<div class="w-full mt-5" bind:this={graphEl}>
 				{#if job?.id}
 					<FlowStatusViewer
 						bind:this={flowStatusViewer}
@@ -1669,6 +1695,7 @@
 						bind:selectedJobStep
 						bind:suspendStatus
 						bind:isOwner
+						inspectRun
 						bind:localModuleStates={graphModuleStates}
 						bind:expandedSubflows
 					/>

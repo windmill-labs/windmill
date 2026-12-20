@@ -3,9 +3,12 @@ import type { Script } from '$lib/gen'
 import { scriptLangToEditorLang } from '$lib/scripts'
 import { cleanValueProperties, replaceFalseWithUndefined, type Value } from '$lib/utils'
 import { orderedYamlStringify } from '$lib/utils/orderedYaml'
+import { cleanFlowForComparison } from './flows/flowDeploymentDiff'
 
 export function prepareDiff(data: Value, isFlow = false) {
-	const metadata = cleanValueProperties(replaceFalseWithUndefined(data))
+	const metadata = isFlow
+		? cleanFlowForComparison(data)
+		: cleanValueProperties(replaceFalseWithUndefined(data))
 	if (isFlow) delete metadata.version_id
 	const content = metadata['content']
 	if (content !== undefined) metadata['content'] = 'check content diff'

@@ -7,7 +7,16 @@ import {
 	type PickableProperties,
 	getFailureStepPropPicker
 } from './previousResults'
-import { evalValue } from './utils.svelte'
+import { evalValue, evaluateStepInput } from './utils.svelte'
+
+/** Why a step cannot be tested alone with its inputs as they are. */
+export type StepArgsProblem = {
+	message: string
+	input?: string
+	/** The earlier step whose missing result the input reads. */
+	waitsFor?: string
+}
+
 export class StepsInputArgs {
 	#stepsEvaluated = $state<Record<string, Record<string, any>>>({})
 	#steps = $state<Record<string, Record<string, any>>>({})
@@ -125,19 +134,22 @@ export class StepsInputArgs {
 	initializeFromSchema(
 		mod: FlowModule,
 		schema: { properties?: Record<string, any> },
-		pickableProperties: PickableProperties | undefined,
-		// Off for the reactive re-evaluations that follow every flow edit; on for an explicit
-		// run, where a failing expression would otherwise become `undefined` unseen.
-		showError: boolean = false
+		pickableProperties: PickableProperties | undefined
 	) {
-		const args = Object.fromEntries(
-			Object.keys(schema.properties ?? {}).map((k) => [
-				k,
-				evalValue(k, mod, pickableProperties, showError)
-			])
-		)
-
 		const manuallyEditedArgs = this.getManuallyEditedArgs(mod.id)
+		let problem: StepArgsProblem | undefined
+		const args = Object.fromEntries(
+			Object.keys(schema.properties ?? {}).map((k) => {
+				const evaluated = evaluateStepInput(k, mod, pickableProperties)
+				if (evaluated.problem && !manuallyEditedArgs.includes(k))
+					problem ??= {
+						message: `${k} — ${evaluated.problem}`,
+						input: k,
+						waitsFor: evaluated.waitsFor
+					}
+				return [k, evaluated.value]
+			})
+		)
 
 		if (!this.#steps[mod.id]) {
 			this.#steps[mod.id] = {}
@@ -155,24 +167,22 @@ export class StepsInputArgs {
 			}
 		})
 		this.#steps[mod.id] = argsSnapshot
+		return problem
 	}
 
 	updateStepArgs(
 		id: string,
 		flowState: FlowState | undefined,
 		flow: OpenFlow | undefined,
-		previewArgs: Record<string, any> | undefined,
-		showError: boolean = false
+		previewArgs: Record<string, any> | undefined
 	) {
 		if (id === 'failure' && flow && flow.value.failure_module && flowState) {
 			const picker = getFailureStepPropPicker(flowState, flow, previewArgs)
-			this.initializeFromSchema(
+			return this.initializeFromSchema(
 				flow.value.failure_module,
 				flowState['failure']?.schema ?? {},
-				picker.pickableProperties,
-				showError
+				picker.pickableProperties
 			)
-			return
 		}
 		if (!flowState || !flow) {
 			return
@@ -198,12 +208,7 @@ export class StepsInputArgs {
 			false
 		)
 		const pickableProperties = stepPropPicker.pickableProperties
-		this.initializeFromSchema(
-			modules[0],
-			flowState[id]?.schema ?? {},
-			pickableProperties,
-			showError
-		)
+		return this.initializeFromSchema(modules[0], flowState[id]?.schema ?? {}, pickableProperties)
 	}
 
 	removeExtraKey(moduleId: string, keys: string[]) {

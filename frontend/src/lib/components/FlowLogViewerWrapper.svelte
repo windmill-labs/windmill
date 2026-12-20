@@ -4,13 +4,18 @@
 	import FlowLogViewer from './FlowLogViewer.svelte'
 	import { TimelineCompute } from '$lib/timelineCompute.svelte'
 	import { onMount, untrack } from 'svelte'
+	import { SvelteMap } from 'svelte/reactivity'
 	import { ChangeTracker } from '$lib/svelte5Utils.svelte'
 	import { readFieldsRecursively } from '$lib/utils'
-	import type { NavigationChain } from '$lib/keyboardChain'
+	import { ChevronDown, FoldVertical, Keyboard, UnfoldVertical } from 'lucide-svelte'
+	import { Button } from './common'
+	import Checkbox from './common/checkbox/Checkbox.svelte'
 	import OnChange from './common/OnChange.svelte'
+	import { Popover, Tooltip } from './meltComponents'
 
 	interface Props {
 		job: Partial<Job>
+		keptSteps: ReadonlySet<string>
 		localDurationStatuses?: Record<string, DurationStatus>
 		workspaceId: string | undefined
 		render: boolean
@@ -24,6 +29,7 @@
 
 	let {
 		job,
+		keptSteps,
 		localModuleStates,
 		localDurationStatuses,
 		workspaceId,
@@ -31,14 +37,14 @@
 		onSelectedIteration
 	}: Props = $props()
 
-	// State for tracking expanded rows - using Record to allow explicit control
 	let expandedRows: Record<string, boolean> = $state({})
-	let allExpanded = $state(false)
-	let showResultsInputs = $state(true)
-
-	// Keyboard navigation state - incremental like expandedRows
-	let currentId = $state<string | null>('flow-root')
-	let navigationChain = $state<NavigationChain>({})
+	let allExpanded = $state(true)
+	let showResultsInputs = $state(false)
+	let showTimeline = $state(false)
+	let showSystemLogs = $state(false)
+	const resolvedLogs = new SvelteMap<string, string>()
+	let currentId = $state<string>()
+	let tree: HTMLDivElement
 
 	// Timeline state
 	let timelineCompute = $state<TimelineCompute | undefined>(undefined)
@@ -71,48 +77,41 @@
 	})
 
 	function toggleExpanded(id: string) {
-		// If not in record, use opposite of allExpanded as new state
-		// If in record, toggle the current state
-		const currentState = expandedRows[id] ?? allExpanded
-		expandedRows[id] = !currentState
-	}
-
-	function getSelectedIteration(stepId: string): number {
-		return localModuleStates[stepId]?.selectedForloopIndex ?? 0
+		expandedRows[id] = !(expandedRows[id] ?? allExpanded)
 	}
 
 	function toggleExpandAll() {
 		allExpanded = !allExpanded
 		expandedRows = {}
+		currentId = undefined
 	}
 
-	// Keyboard event handler using navigation links
 	function handleKeydown(event: KeyboardEvent) {
-		if (!currentId && job.raw_flow?.modules) {
-			currentId = 'flow-root'
-		} else if (!currentId) {
-			return
-		}
+		const target = event.target as HTMLElement
+		if (target !== tree && !target.matches('[data-nav-id], [data-nav-toggle]')) return
 
+		// The rendered tree already accounts for collapsed parents and the selected loop iteration.
+		const rows = Array.from(tree.querySelectorAll<HTMLElement>('[data-nav-id]'))
+		const index = rows.findIndex((row) => row.dataset.navId === currentId)
+		let next: HTMLElement | undefined
 		switch (event.key) {
 			case 'ArrowDown':
-				event.preventDefault()
-				const downId = navigationChain[currentId]?.downId
-				if (downId) {
-					currentId = downId
-				}
+				next = rows[index + 1]
 				break
 			case 'ArrowUp':
-				event.preventDefault()
-				const upId = navigationChain[currentId]?.upId
-				if (upId) {
-					currentId = upId
-				}
+				next = rows[index < 0 ? rows.length - 1 : index - 1]
 				break
 			case 'Enter':
-				event.preventDefault()
-				toggleExpanded(currentId)
+				if (currentId && rows[index]?.hasAttribute('aria-expanded')) toggleExpanded(currentId)
 				break
+			default:
+				return
+		}
+		event.preventDefault()
+		if (next) {
+			currentId = next.dataset.navId
+			next.focus({ preventScroll: true })
+			next.scrollIntoView({ block: 'nearest' })
 		}
 	}
 
@@ -120,21 +119,15 @@
 		currentId = id
 	}
 
-	let timelineAvailableWidths = $state<Record<string, number>>({})
 	let lastJobId: string | undefined = $state(untrack(() => job).id)
-
-	const timelinelWidth = $derived.by(() => {
-		const widths = Object.values(timelineAvailableWidths)
-		return widths.length > 0 ? Math.max(Math.min(...widths) - 12, 0) : 0
-	})
 
 	function updateJobId() {
 		if (job.id !== lastJobId) {
 			lastJobId = job.id
-			navigationChain = {}
-			timelineAvailableWidths = {}
-			currentId = 'flow-root'
-			showResultsInputs = true
+			resolvedLogs.clear()
+			expandedRows = {}
+			allExpanded = true
+			currentId = undefined
 			timelineCompute?.reset()
 		}
 	}
@@ -159,33 +152,95 @@
 />
 
 <div
-	class="w-full rounded-md overflow-hidden border focus:border-gray-400 dark:focus:border-gray-400"
-	role="tree"
-	tabindex="0"
-	onkeydown={handleKeydown}
+	class="w-full rounded-md overflow-clip border bg-surface-tertiary [container-type:inline-size]"
 >
-	<FlowLogViewer
-		{modules}
-		{localModuleStates}
-		rootJob={job}
-		{expandedRows}
-		{allExpanded}
-		{showResultsInputs}
-		{toggleExpanded}
-		{toggleExpandAll}
-		{onSelectedIteration}
-		{workspaceId}
-		{render}
-		{getSelectedIteration}
-		flowId="root"
-		{currentId}
-		bind:navigationChain
-		{select}
-		{timelineMin}
-		{timelineTotal}
-		{timelineItems}
-		{timelineNow}
-		bind:timelineAvailableWidths
-		{timelinelWidth}
-	/>
+	{#if render}
+		<div
+			class="sticky top-0 z-10 flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1 border-b bg-surface-tertiary text-xs text-primary"
+		>
+			<label class="flex cursor-pointer items-center gap-2">
+				<Checkbox checked={showSystemLogs} onClick={() => (showSystemLogs = !showSystemLogs)} />
+				System logs
+			</label>
+			<Popover
+				placement="bottom-start"
+				triggerAttrs={{ 'aria-label': 'View options' }}
+				class="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs font-normal text-primary hover:bg-surface-hover data-[state=open]:bg-surface-secondary"
+				contentClasses="p-1 border"
+			>
+				{#snippet trigger()}
+					View
+					{#if showTimeline || showResultsInputs}
+						<span class="text-secondary">({Number(showTimeline) + Number(showResultsInputs)})</span>
+					{/if}
+					<ChevronDown size={12} class="text-secondary" />
+				{/snippet}
+				{#snippet content()}
+					<label
+						class="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-xs text-primary hover:bg-surface-hover"
+					>
+						<Checkbox checked={showTimeline} onClick={() => (showTimeline = !showTimeline)} />
+						Timeline
+					</label>
+					<label
+						class="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-xs text-primary hover:bg-surface-hover"
+					>
+						<Checkbox
+							checked={showResultsInputs}
+							onClick={() => (showResultsInputs = !showResultsInputs)}
+						/>
+						Inputs and results
+					</label>
+				{/snippet}
+			</Popover>
+			<div class="ml-auto flex items-center gap-2">
+				<Tooltip>
+					{#snippet text()}
+						Use ↑ and ↓ to move between rows and Enter to expand or collapse.
+					{/snippet}
+					<Keyboard size={16} class="text-secondary" />
+				</Tooltip>
+				<Button
+					variant="subtle"
+					unifiedSize="xs"
+					startIcon={{ icon: allExpanded ? FoldVertical : UnfoldVertical }}
+					onClick={toggleExpandAll}
+				>
+					{allExpanded ? 'Collapse all' : 'Expand all'}
+				</Button>
+			</div>
+		</div>
+	{/if}
+	<div
+		bind:this={tree}
+		role="tree"
+		aria-label="Flow logs"
+		class="[&_[data-nav-id]]:scroll-mt-16"
+		tabindex="0"
+		onkeydown={handleKeydown}
+	>
+		<FlowLogViewer
+			{modules}
+			{keptSteps}
+			{localModuleStates}
+			rootJob={job}
+			{expandedRows}
+			{allExpanded}
+			{showTimeline}
+			{showResultsInputs}
+			{toggleExpanded}
+			{onSelectedIteration}
+			{workspaceId}
+			{render}
+			flowId="root"
+			{currentId}
+			{showSystemLogs}
+			{resolvedLogs}
+			{select}
+			{timelineMin}
+			{timelineTotal}
+			{timelineItems}
+			{timelineNow}
+		/>
+	</div>
 </div>

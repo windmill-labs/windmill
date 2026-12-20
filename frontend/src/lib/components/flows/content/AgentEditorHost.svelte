@@ -28,6 +28,7 @@
 	import { StepsInputArgs } from '../stepsInputArgs.svelte'
 	import { SelectionManager } from '$lib/components/graph/selectionUtils.svelte'
 	import { ModulesTestStates } from '$lib/components/modulesTest.svelte'
+	import { setFlowTestSession } from '../testing/flowTestSession.svelte'
 	import { Splitpanes, Pane } from 'svelte-splitpanes'
 	import { Drawer, DrawerContent } from '$lib/components/common'
 	import PropPickerWrapper from '../propPicker/PropPickerWrapper.svelte'
@@ -164,7 +165,7 @@
 	})
 
 	// Drilling into a tool is navigation in this editor, not a graph selection.
-	selectionManager.setOnSelectIntent?.((id: string) => {
+	selectionManager.onSelectIntent((id) => {
 		if (id === AGENT_ID) {
 			onSelectTool?.(undefined)
 			return true
@@ -202,11 +203,7 @@
 		customUi: {},
 		insertButtonOpen: writable(false),
 		executionCount: writable(0),
-		flowInputEditorState: writable<FlowInputEditorState>({
-			selectedTab: undefined,
-			editPanelSize: undefined,
-			payloadData: undefined
-		}),
+		flowInputEditorState: writable<FlowInputEditorState>(),
 		outputPickerOpenFns: {},
 		savedOnBehalfOfEmail: writable<string | undefined>(undefined),
 		savedOnBehalfOfPermissionedAs: writable<string | undefined>(undefined),
@@ -223,6 +220,9 @@
 		agentEditorHost: () => path,
 		saveDraft: () => {}
 	} as FlowEditorContext)
+
+	// The host flow's runs are not this editor's, whose step ids can be the host's.
+	setFlowTestSession(undefined)
 
 	// PropPickerWrapper destructures this without a guard, so it throws without it.
 	setContext<PropPickerContext>('PropPickerContext', {
@@ -803,15 +803,13 @@
 			noPadding
 		>
 			{#if tool}
-				<!-- Inert to a read-only viewer for the same reason the form above is, and opened on its
-				     configuration rather than on a test it cannot fill in. -->
+				<!-- Inert to a read-only viewer for the same reason the form above is. -->
 				<div class="h-full min-h-0 flex flex-col {readOnly ? 'opacity-60' : ''}" inert={readOnly}>
 					<AgentToolWrapper
 						bind:tool={() => tools[toolIndex], (v) => (tools[toolIndex] = v)}
 						parentModule={agentModule as FlowModule}
 						{enableAi}
 						staticOnly
-						forceTestTab={readOnly ? undefined : { [tool.id]: true }}
 						siblingToolNames={tools.filter((t) => t?.id !== tool?.id).map((t) => t?.summary ?? '')}
 					/>
 				</div>

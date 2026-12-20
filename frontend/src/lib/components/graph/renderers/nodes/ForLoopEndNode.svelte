@@ -28,7 +28,7 @@
 			/>
 		{:else}
 			<VirtualItem
-				label={'Collect result of each iteration'}
+				label="Loop results"
 				selectable={true}
 				selected={selectionManager && selectionManager.isNodeSelected(id)}
 				id={data.id}

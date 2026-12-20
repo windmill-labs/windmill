@@ -10,7 +10,9 @@
 	} from '$lib/gen'
 	import {
 		canWrite,
+		computeSharableHash,
 		defaultIfEmptyString,
+		displayDate,
 		emptyString,
 		urlParamsToObject,
 		extractTagFromSharableHash,
@@ -23,7 +25,11 @@
 	import DetailPageLayout from '$lib/components/details/DetailPageLayout.svelte'
 	import OnBehalfOfBadge from '$lib/components/details/OnBehalfOfBadge.svelte'
 	import { goto } from '$lib/navigation'
-	import { Badge as HeaderBadge, Alert } from '$lib/components/common'
+	import { Badge as HeaderBadge, Alert, Button } from '$lib/components/common'
+	import Modal from '$lib/components/common/modal/Modal.svelte'
+	import RunFormAdvancedPopup from '$lib/components/RunFormAdvancedPopup.svelte'
+	import FlowImportExportMenu from '$lib/components/flows/header/FlowImportExportMenu.svelte'
+	import type Drawer from '$lib/components/common/drawer/Drawer.svelte'
 	import MoveDrawer from '$lib/components/MoveDrawer.svelte'
 	import RunForm from '$lib/components/RunForm.svelte'
 	import type { PendingRun } from '$lib/components/details/pendingRun'
@@ -49,7 +55,11 @@
 		Pen,
 		Eye,
 		HistoryIcon,
-		LayoutDashboard
+		LayoutDashboard,
+		CornerDownLeft,
+		Calendar,
+		TextCursorInput,
+		FileJson
 	} from 'lucide-svelte'
 
 	import DetailPageHeader from '$lib/components/details/DetailPageHeader.svelte'
@@ -87,6 +97,7 @@
 	} from '$lib/components/operatingWorkspace.svelte'
 	import FlowChat from '$lib/components/flows/conversations/FlowChat.svelte'
 	import { page } from '$app/state'
+	import { replaceState } from '$app/navigation'
 	import { slide } from 'svelte/transition'
 	import { twMerge } from 'tailwind-merge'
 	import CiTestResults from '$lib/components/CiTestResults.svelte'
@@ -101,6 +112,34 @@
 	} from '$lib/utils/editInFork'
 	import { isCloudHosted } from '$lib/cloud'
 	import { recentItems } from '$lib/components/home/recentItems.svelte'
+	import DeployedFlowView from '$lib/components/details/DeployedFlowView.svelte'
+	import { FLOW_OVERVIEW_ID, SelectionManager } from '$lib/components/graph/selectionUtils.svelte'
+	import {
+		FlowTestSession,
+		setFlowTestSession,
+		withSchemaDefaults
+	} from '$lib/components/flows/testing/flowTestSession.svelte'
+	import {
+		loadRunInputs,
+		pressTestFlow,
+		testAction
+	} from '$lib/components/flows/testing/TestFlowButton.svelte'
+	import type {
+		ExtendedOpenFlow,
+		FlowEditorContext,
+		FlowInputEditorState
+	} from '$lib/components/flows/types'
+	import FlowInputSource from '$lib/components/flows/content/FlowInputSource.svelte'
+	import type { FlowState } from '$lib/components/flows/flowState'
+	import { StepsInputArgs } from '$lib/components/flows/stepsInputArgs.svelte'
+	import { ModulesTestStates } from '$lib/components/modulesTest.svelte'
+	import {
+		setStepHistoryLoaderContext,
+		StepHistoryLoader
+	} from '$lib/components/stepHistoryLoader.svelte'
+	import { setEditorStoragePath } from '$lib/components/editorStoragePathContext'
+	import { initHistory } from '$lib/history.svelte'
+	import type { StateStore } from '$lib/utils'
 
 	let {
 		path: routePath,
@@ -161,6 +200,8 @@
 	let invisible_to_owner: boolean | undefined = $state(undefined)
 	let overrideTag: string | undefined = $state(undefined)
 	let overrideTagNote: string | undefined = $state(undefined)
+	let runOptionsOpen = $state(false)
+	let exportDrawer: Drawer | undefined = $state(undefined)
 	// Tag carried over from 'Run again', pending the dynamic-tag check in loadFlow
 	let carriedTag: string | undefined = undefined
 	let inputSelected: 'saved' | 'history' | undefined = $state(undefined)
@@ -191,6 +232,140 @@
 		'FlowGraphAssetContext',
 		initFlowGraphAssetsCtx({ getModules: () => flow?.value.modules ?? [] })
 	)
+
+	// The flow editor's panels, graph and run history, here on the deployed flow: they read the
+	// editor's context and test session, which this page fills read-only. Its runs are real runs.
+	const selectionManager = new SelectionManager()
+	selectionManager.selectId(FLOW_OVERVIEW_ID)
+	const flowStore: StateStore<ExtendedOpenFlow> = {
+		get val() {
+			return (flow ?? { summary: '', value: { modules: [] } }) as ExtendedOpenFlow
+		},
+		set val(_) {}
+	}
+	const flowStateStore = $state({ val: {} as FlowState })
+	const previewArgs: StateStore<Record<string, any>> = {
+		get val() {
+			return args ?? {}
+		},
+		set val(value) {
+			args = value
+			syncInputsToUrl()
+		}
+	}
+	let urlSync: ReturnType<typeof setTimeout> | undefined
+	// The URL's fragment follows the form, as the run form keeps it: a copied link carries the
+	// values, and reloading starts from them. A session's preview is not on this page's URL.
+	function syncInputsToUrl() {
+		if (embedded || !editorLayout) return
+		clearTimeout(urlSync)
+		urlSync = setTimeout(() => {
+			const url = new URL(window.location.href)
+			url.hash = computeSharableHash($state.snapshot(args ?? {}), overrideTag)
+			try {
+				replaceState(url.toString(), page.state)
+			} catch (e) {
+				console.error(e)
+			}
+		}, 200)
+	}
+	const pathStore = writable(untrack(() => routePath ?? ''))
+	const flowInputEditorState = writable<FlowInputEditorState>(undefined)
+	const modulesTestStates = new ModulesTestStates()
+	const executionCount = writable(0)
+	const stepHistoryLoader = new StepHistoryLoader({}, undefined, undefined, true)
+	setStepHistoryLoaderContext(stepHistoryLoader)
+	setEditorStoragePath(() => path)
+	setContext<FlowEditorContext>('FlowEditorContext', {
+		overview: {
+			deployed: () => true,
+			deployedFlow: () => flow,
+			// A version fetched by its id comes without `version_id`.
+			version: () => pinnedVersion ?? flow?.version_id,
+			draftBase: () => undefined,
+			compare: () => flowHistory?.open(),
+			canCompare: () => !!flow,
+			runOptions: {
+				summary: () =>
+					[
+						scheduledForStr && `Scheduled for ${displayDate(scheduledForStr)}`,
+						overrideTag && `Worker tag ${overrideTag}`,
+						invisible_to_owner && 'Invisible to owner'
+					]
+						.filter(Boolean)
+						.join(' · ') || undefined,
+				edit: () => (runOptionsOpen = true)
+			},
+			inputsChanged: syncInputsToUrl
+		},
+		selectionManager,
+		previewArgs,
+		scriptEditorDrawer: writable(undefined),
+		workspaceScriptSettingsDrawer: writable(undefined),
+		flowEditorDrawer: writable(undefined),
+		history: initHistory(flowStore.val),
+		pathStore,
+		flowStore,
+		flowInputEditorState,
+		flowStateStore,
+		stepsInputArgs: new StepsInputArgs(),
+		saveDraft: () => {},
+		initialPathStore: pathStore,
+		fakeInitialPath: '',
+		flowInputsStore: writable({}),
+		customUi: {},
+		insertButtonOpen: writable(false),
+		executionCount,
+		modulesTestStates,
+		outputPickerOpenFns: {},
+		savedOnBehalfOfEmail: writable(undefined),
+		savedOnBehalfOfPermissionedAs: writable(undefined),
+		opWorkspace: () => workspace,
+		detailPage: true
+	})
+	const runSession = new FlowTestSession({
+		flowStore,
+		flowStateStore,
+		previewArgs,
+		pathStore,
+		executionCount,
+		modulesTestStates,
+		stepHistoryLoader,
+		workspace: () => workspace,
+		actingUser: () => actingUser ?? {},
+		acceptsKeys: () => active,
+		startRun: startDeployedRun
+	})
+	// The deployed flow's runs; its editor's tests stay one filter away.
+	runSession.runsFilter = 'deployed'
+	setFlowTestSession(runSession)
+	const runContext = { session: runSession, selectionManager, flowStore }
+
+	// A tab of the right pane, or in the editor's layout the panel beside the graph.
+	function showTriggers() {
+		if (editorLayout) selectionManager.selectId('Trigger')
+		else detailLayout?.showTriggers()
+	}
+
+	async function startDeployedRun(runArgs: Record<string, any>): Promise<string> {
+		const scheduledFor = scheduledForStr ? new Date(scheduledForStr).toISOString() : undefined
+		const params = {
+			workspace: workspace!,
+			invisibleToOwner: invisible_to_owner,
+			requestBody: runArgs,
+			scheduledFor,
+			tag: overrideTag,
+			skipPreprocessor: true
+		}
+		// A pinned version runs as shown, not the latest deployed one.
+		const id =
+			pinnedVersion !== undefined
+				? await JobService.runFlowByVersion({ ...params, version: pinnedVersion })
+				: await JobService.runFlowByPath({ ...params, path })
+		// A date is for one run; the worker tag and visibility stay set for the next ones.
+		scheduledForStr = undefined
+		return id
+	}
 
 	// `${path}|${version}` so navigating between pinned and latest re-runs loadFlow.
 	let previousLoadKey: string | undefined = $state(undefined)
@@ -253,6 +428,7 @@
 			})
 			pinnedVersion = undefined
 		}
+		args = withSchemaDefaults(args, flow.schema)
 		// A carried non-template value equal to the resolution of the flow's own dynamic
 		// tag for these args is not an override but the previous run's pinned resolution:
 		// drop it so the backend re-resolves from the (possibly edited) args. A differing
@@ -420,6 +596,7 @@
 				label: 'Fork',
 				description: `Start a new flow from a copy of this one`,
 				placement: { dropdownOf: 'Edit' },
+				alwaysPlaced: true,
 				buttonProps: {
 					href: operatingHref(`/flows/add?template=${flow.path}`),
 					onClick: interceptNav(onNavigate, `/flows/add?template=${flow.path}`),
@@ -435,7 +612,9 @@
 			buttons.push({
 				label: editInForkLabel(workspace, $userWorkspaces),
 				description: editInForkDescription('flow', workspace, $userWorkspaces),
-				placement: { dropdownOf: 'Edit' },
+				// Where direct deploys are blocked, Edit is disabled and this is how to edit.
+				placement: showEditButtons ? { dropdownOf: 'Edit' } : undefined,
+				alwaysPlaced: showEditButtons,
 				buttonProps: {
 					href: buildForkEditUrl('flow', flow.path, workspace),
 					onClick: (e: Event | undefined) => editInFork(e, flow.path),
@@ -450,27 +629,33 @@
 			return buttons
 		}
 
-		buttons.push({
-			label: `Runs`,
-			buttonProps: {
-				href: operatingHref(`/runs/${flow.path}`),
-				onClick: interceptNav(onNavigate, `/runs/${flow.path}`),
-				unifiedSize: 'md',
-				variant: 'subtle',
-				startIcon: Play
-			}
-		})
+		// Run history is open beside the flow, and links to the runs page itself.
+		if (!editorLayout) {
+			buttons.push({
+				label: `Runs`,
+				buttonProps: {
+					href: operatingHref(`/runs/${flow.path}`),
+					onClick: interceptNav(onNavigate, `/runs/${flow.path}`),
+					unifiedSize: 'md',
+					variant: 'subtle',
+					startIcon: Play
+				}
+			})
+		}
 
-		buttons.push({
-			label: `History`,
-			placement: 'menu',
-			buttonProps: {
-				onClick: () => flowHistory?.open(),
-				unifiedSize: 'md',
-				variant: 'subtle',
-				startIcon: History
-			}
-		})
+		// Flow details shows the version, with its history one click away.
+		if (!editorLayout) {
+			buttons.push({
+				label: `History`,
+				placement: 'menu',
+				buttonProps: {
+					onClick: () => flowHistory?.open(),
+					unifiedSize: 'md',
+					variant: 'subtle',
+					startIcon: History
+				}
+			})
+		}
 
 		// A chat-mode flow gets the chat template rather than a form over its inputs. It holds no
 		// inline code, so authoring raw apps is enough, as on the sidebar card. The form app starts
@@ -506,21 +691,53 @@
 			})
 		}
 
-		if (!flow || !canAuthorFlow || !can_write) {
-			return buttons
+		if (flow && canAuthorFlow && can_write) {
+			buttons.push({
+				label: 'Edit',
+				buttonProps: {
+					href: operatingHref(`/flows/edit/${path}`),
+					onClick: interceptNav(onNavigate, `/flows/edit/${path}`),
+					variant: editorLayout ? 'default' : 'accent',
+					unifiedSize: 'md',
+					disabled: !can_write || !showEditButtons,
+					startIcon: Pen
+				}
+			})
 		}
 
-		buttons.push({
-			label: 'Edit',
-			buttonProps: {
-				href: operatingHref(`/flows/edit/${path}`),
-				onClick: interceptNav(onNavigate, `/flows/edit/${path}`),
-				variant: 'accent',
-				unifiedSize: 'md',
-				disabled: !can_write || !showEditButtons,
-				startIcon: Pen
+		// Where the editor has Test flow: the one way to start a run, from whatever panel is open. On
+		// a run opened from Run history it runs again with that run's inputs, as Test flow does.
+		if (editorLayout && caps.run) {
+			const rerun = testAction(runContext) === 'rerun'
+			const label = scheduledForStr ? 'Schedule run' : rerun ? 'Re-run' : 'Run'
+			buttons.push({
+				label,
+				buttonProps: {
+					onClick: () => pressTestFlow(runContext),
+					variant: 'accent',
+					unifiedSize: 'md',
+					startIcon: Play,
+					shortCut: { Icon: CornerDownLeft },
+					title: rerun ? 'Start a new run with the inputs of the run on screen' : undefined
+				}
+			})
+			if (rerun && !runSession.formMatchesRun) {
+				buttons.push({
+					label: 'Load run inputs',
+					description: 'Copy this run’s inputs into the form without running',
+					placement: { dropdownOf: label },
+					alwaysPlaced: true,
+					buttonProps: { onClick: () => loadRunInputs(runContext), startIcon: TextCursorInput }
+				})
 			}
-		})
+			buttons.push({
+				label: 'Run options…',
+				description: caps.code ? 'Run later or on another worker group' : 'Run later',
+				placement: { dropdownOf: label },
+				alwaysPlaced: true,
+				buttonProps: { onClick: () => (runOptionsOpen = true), startIcon: Calendar }
+			})
+		}
 		return buttons
 	}
 
@@ -540,9 +757,13 @@
 		flow: Flow | undefined,
 		deployUiSettings: WorkspaceDeployUISettings | undefined
 	) {
-		if (!flow || !canAuthorFlow) return []
+		// The flow's YAML and JSON, a tab of the right pane in the other layout.
+		const exportItem = editorLayout
+			? [{ label: 'Export', onclick: () => exportDrawer?.openDrawer(), Icon: FileJson }]
+			: []
+		if (!flow || !canAuthorFlow) return exportItem
 
-		const menuItems: any = []
+		const menuItems: any = [...exportItem]
 
 		if (showEditButtons) {
 			menuItems.push({
@@ -604,7 +825,10 @@
 		if (!active || event.defaultPrevented) return
 		switch (event.key) {
 			case 'Enter':
-				if (event.ctrlKey || event.metaKey) {
+				if (editorLayout && (event.ctrlKey || event.metaKey)) {
+					event.preventDefault()
+					pressTestFlow(runContext)
+				} else if (event.ctrlKey || event.metaKey) {
 					if (isValid) {
 						event.preventDefault()
 						runForm?.run()
@@ -649,8 +873,16 @@
 			const versionParam = searchParams?.get('version') ?? ''
 			const loadKey = `${workspace}|${path}|${versionParam}`
 			if (previousLoadKey !== loadKey) {
+				const otherFlow = !previousLoadKey?.startsWith(`${workspace}|${path}|`)
 				previousLoadKey = loadKey
 				untrack(() => {
+					// This page is kept when it moves to another flow, whose runs are not these.
+					if (otherFlow) {
+						runSession.stopViewing()
+						runSession.selectRun(undefined)
+						selectionManager.selectId(FLOW_OVERVIEW_ID)
+						pathStore.set(path)
+					}
 					// A path with no deployed flow rejects here, which is the normal state of a
 					// draft the user has not deployed — reported so a host can say so in place
 					// rather than leaving the page blank on an unhandled rejection.
@@ -668,8 +900,12 @@
 		}
 	})
 	let showEditButtons = $state(false)
-	let mainButtons = $derived(getMainButtons(flow, args))
 	let chatInputEnabled = $derived(flow?.value?.chat_input_enabled ?? false)
+	let pageWidth = $state(window.innerWidth)
+	// The editor's layout needs the width of its three columns. A chat flow keeps its chat, and a
+	// session's preview keeps the form a chat call can fill in.
+	const editorLayout = $derived(!embedded && !chatInputEnabled && pageWidth >= 1024)
+	let mainButtons = $derived(getMainButtons(flow, args))
 </script>
 
 <svelte:window onkeydown={onKeyDown} />
@@ -686,308 +922,483 @@
 	<FlowHistory bind:this={flowHistory} path={flow.path} onHistoryRestore={loadFlow} />
 {/if}
 
-<DetailPageLayout
-	bind:this={detailLayout}
-	bind:selected={rightPaneSelected}
-	isOperator={!caps.code}
-	forceSmallScreen={chatInputEnabled}
-	isChatMode={chatInputEnabled}
-	flow_json={{
-		value: flow?.value,
-		summary: flow?.summary,
-		description: flow?.description,
-		schema: flow?.schema
-	}}
->
-	{#snippet header({ wide }: { wide: boolean })}
-		<DetailPageHeader
-			{wide}
-			ownsPageHeader={!embedded}
-			on:seeTriggers={() => {
-				detailLayout?.showTriggers()
-			}}
-			{mainButtons}
-			menuItems={getMenuItems(flow, deployUiSettings)}
-			onShare={flow && canAuthorFlow
-				? () => shareModal?.openDrawer(flow?.path ?? '', 'flow')
-				: undefined}
-			bind:errorHandlerMuted={
-				() => flow?.ws_error_handler_muted ?? false,
-				(v) => {
-					if (flow !== undefined) flow.ws_error_handler_muted = v
-				}
+{#snippet pageHeader({ wide }: { wide: boolean })}
+	<DetailPageHeader
+		{wide}
+		ownsPageHeader={!embedded}
+		on:seeTriggers={showTriggers}
+		{mainButtons}
+		menuItems={getMenuItems(flow, deployUiSettings)}
+		onShare={flow && canAuthorFlow
+			? () => shareModal?.openDrawer(flow?.path ?? '', 'flow')
+			: undefined}
+		bind:errorHandlerMuted={
+			() => flow?.ws_error_handler_muted ?? false,
+			(v) => {
+				if (flow !== undefined) flow.ws_error_handler_muted = v
 			}
-			scriptOrFlowPath={flow?.path ?? ''}
-			itemKind="flow"
-			errorHandlerKind={readOnly(workspace) ? undefined : 'flow'}
-			tag={flow?.tag ?? ''}
-			labels={flow?.labels}
-			inheritedLabels={flow?.inherited_labels}
-			summary={flow?.summary}
-			path={flow?.path}
-			onSaved={can_write
-				? async (newPath) => {
-						if (newPath !== flow?.path) {
-							await onNavigate(`/flows/get/${newPath}?workspace=${workspace}`)
-						} else {
-							loadFlow()
-						}
+		}
+		scriptOrFlowPath={flow?.path ?? ''}
+		itemKind="flow"
+		errorHandlerKind={readOnly(workspace) ? undefined : 'flow'}
+		tag={flow?.tag ?? ''}
+		labels={flow?.labels}
+		inheritedLabels={flow?.inherited_labels}
+		summary={flow?.summary}
+		path={flow?.path}
+		onSaved={can_write
+			? async (newPath) => {
+					if (newPath !== flow?.path) {
+						await onNavigate(`/flows/get/${newPath}?workspace=${workspace}`)
+					} else {
+						loadFlow()
 					}
-				: undefined}
+				}
+			: undefined}
+	>
+		{#snippet name_marks()}
+			<!-- Favorites are the sidebar's, which lists the navigation workspace only. -->
+			{#if workspace && flow && workspace === $workspaceStore}
+				<Star kind="flow" path={flow.path} summary={flow.summary} />
+			{/if}
+		{/snippet}
+		{#snippet trigger_badges()}
+			<TriggersBadge
+				showOnlyWithCount={true}
+				showDraft={false}
+				{path}
+				newItem={false}
+				isFlow
+				selected={editorLayout
+					? selectionManager.getSelectedId() === 'Trigger'
+					: rightPaneSelected == 'triggers'}
+				onSelect={async (triggerIndex: number) => {
+					showTriggers()
+					await tick()
+					triggersState.selectedTriggerIndex = triggerIndex
+				}}
+				small={false}
+			/>
+		{/snippet}
+		<OnBehalfOfBadge
+			onBehalfOf={flow?.on_behalf_of}
+			onBehalfOfEmail={flow?.on_behalf_of_email}
+			kind="flow"
+		/>
+		{#if flow?.value?.priority != undefined}
+			<div class="hidden md:block">
+				<HeaderBadge color="blue" variant="outlined" size="xs">
+					{`Priority: ${flow?.value?.priority}`}
+				</HeaderBadge>
+			</div>
+		{/if}
+		{#if flow?.value?.concurrent_limit != undefined && flow?.value?.concurrency_time_window_s != undefined}
+			<div class="hidden md:block">
+				<HeaderBadge color="gray" variant="outlined" size="xs">
+					{`Concurrency limit: ${flow?.value?.concurrent_limit} runs every ${flow?.value?.concurrency_time_window_s}s`}
+				</HeaderBadge>
+			</div>
+		{/if}
+	</DetailPageHeader>
+{/snippet}
+
+<div class="h-full w-full" bind:clientWidth={pageWidth}>
+	{#if editorLayout}
+		<div class="flex h-full w-full flex-col">
+			{@render pageHeader({ wide: true })}
+			<div class="px-3">
+				<NoDirectDeployAlert onUpdateCanEditStatus={(v) => (showEditButtons = v)} />
+			</div>
+			<div class="min-h-0 grow">
+				{#if flow}
+					<DeployedFlowView {flow} {workspace} triggers={flowTriggers}>
+						{#snippet notices()}
+							{#if flow}
+								<div class="flex flex-col gap-2 px-3 pt-3 [&:not(:has(*))]:hidden">
+									<CiTestResults path={flow.path} kind="flow" />
+									{#if flow.archived}
+										<Alert type="error" title="Archived" size="xs">This flow was archived</Alert>
+									{/if}
+									{#if pinnedVersion !== undefined}
+										<Alert type="info" title="Viewing pinned version {pinnedVersion}" size="xs">
+											This is a historical version of the flow, not the latest.
+											<a
+												class="underline"
+												href="/flows/get/{path}?workspace={workspace}"
+												onclick={interceptNav(onNavigate, `/flows/get/${path}`)}
+											>
+												View latest
+											</a>
+										</Alert>
+									{/if}
+									{#if deploymentInProgress}
+										<div transition:slide={{ duration: 150 }}>
+											<HeaderBadge color="yellow">
+												<Loader2 size={12} class="inline animate-spin mr-1" />
+												Deployment in progress
+												{#if deploymentJobId}
+													<a
+														href="/run/{deploymentJobId}?workspace={workspace}"
+														class="underline"
+														target="_blank">view job</a
+													>
+												{/if}
+											</HeaderBadge>
+										</div>
+									{/if}
+									{#if flow.lock_error_logs}
+										<Alert type="error" title="Deployment failed" size="xs">
+											<p>
+												This flow has not been deployed successfully because of the following
+												errors:
+											</p>
+											<LogViewer content={flow.lock_error_logs} isLoading={false} tag={undefined} />
+										</Alert>
+									{/if}
+								</div>
+							{/if}
+						{/snippet}
+					</DeployedFlowView>
+				{/if}
+			</div>
+		</div>
+		<FlowImportExportMenu bind:drawer={exportDrawer} />
+		{#if $flowInputEditorState && $flowInputEditorState.action !== 'add'}
+			<FlowInputSource
+				request={$flowInputEditorState}
+				disabled
+				{workspace}
+				isValid={runSession.inputForm?.().valid ?? true}
+				onClose={() => flowInputEditorState.set(undefined)}
+			/>
+		{/if}
+		<!-- Settings for the next runs, so it runs nothing unless a date asks for one. -->
+		<Modal
+			title="Run options"
+			bind:open={runOptionsOpen}
+			cancelText="Done"
+			on:confirmed={() => {
+				runOptionsOpen = false
+				if (scheduledForStr) pressTestFlow(runContext)
+			}}
 		>
-			{#snippet name_marks()}
-				<!-- Favorites are the sidebar's, which lists the navigation workspace only. -->
-				{#if workspace && flow && workspace === $workspaceStore}
-					<Star kind="flow" path={flow.path} summary={flow.summary} />
+			<RunFormAdvancedPopup
+				runnable={flow}
+				bind:scheduledForStr
+				bind:invisible_to_owner
+				bind:overrideTag
+			/>
+			{#snippet actions()}
+				{#if scheduledForStr}
+					<Button
+						variant="accent"
+						unifiedSize="md"
+						startIcon={{ icon: Calendar }}
+						onClick={() => {
+							runOptionsOpen = false
+							pressTestFlow(runContext)
+						}}
+					>
+						Schedule run
+					</Button>
 				{/if}
 			{/snippet}
-			{#snippet trigger_badges()}
-				<TriggersBadge
-					showOnlyWithCount={true}
-					showDraft={false}
-					{path}
-					newItem={false}
-					isFlow
-					selected={rightPaneSelected == 'triggers'}
-					onSelect={async (triggerIndex: number) => {
-						detailLayout?.showTriggers()
-						await tick()
-						triggersState.selectedTriggerIndex = triggerIndex
-					}}
-					small={false}
-				/>
+		</Modal>
+	{:else}
+		<DetailPageLayout
+			bind:this={detailLayout}
+			bind:selected={rightPaneSelected}
+			isOperator={!caps.code}
+			forceSmallScreen={chatInputEnabled}
+			isChatMode={chatInputEnabled}
+			flow_json={{
+				value: flow?.value,
+				summary: flow?.summary,
+				description: flow?.description,
+				schema: flow?.schema
+			}}
+		>
+			{#snippet header({ wide }: { wide: boolean })}
+				{@render pageHeader({ wide })}
 			{/snippet}
-			<OnBehalfOfBadge
-				onBehalfOf={flow?.on_behalf_of}
-				onBehalfOfEmail={flow?.on_behalf_of_email}
-				kind="flow"
-			/>
-			{#if flow?.value?.priority != undefined}
-				<div class="hidden md:block">
-					<HeaderBadge color="blue" variant="outlined" size="xs">
-						{`Priority: ${flow?.value?.priority}`}
-					</HeaderBadge>
+			{#snippet form({ graphInline }: { graphInline: boolean })}
+				<div class="px-3">
+					<NoDirectDeployAlert onUpdateCanEditStatus={(v) => (showEditButtons = v)} />
 				</div>
-			{/if}
-			{#if flow?.value?.concurrent_limit != undefined && flow?.value?.concurrency_time_window_s != undefined}
-				<div class="hidden md:block">
-					<HeaderBadge color="gray" variant="outlined" size="xs">
-						{`Concurrency limit: ${flow?.value?.concurrent_limit} runs every ${flow?.value?.concurrency_time_window_s}s`}
-					</HeaderBadge>
-				</div>
-			{/if}
-		</DetailPageHeader>
-	{/snippet}
-	{#snippet form({ graphInline }: { graphInline: boolean })}
-		<div class="px-3">
-			<NoDirectDeployAlert onUpdateCanEditStatus={(v) => (showEditButtons = v)} />
-		</div>
-		{#if flow}
-			<div class="flex flex-col h-full bg-surface divide-y" bind:clientHeight={paneHeight}>
-				<div bind:clientHeight={topSectionHeight} class={twMerge(chatInputEnabled ? 'h-full' : '')}>
-					<div
-						class={twMerge(
-							'w-full flex flex-col',
-							chatInputEnabled ? 'h-full min-h-0' : 'max-w-3xl p-6 min-h-[300px] justify-center',
-							'mx-auto'
-						)}
-					>
-						<!-- The chat reaches the edges of the pane, so the notices above it carry their
+				{#if flow}
+					<div class="flex flex-col h-full bg-surface divide-y" bind:clientHeight={paneHeight}>
+						<div
+							bind:clientHeight={topSectionHeight}
+							class={twMerge(chatInputEnabled ? 'h-full' : '')}
+						>
+							<div
+								class={twMerge(
+									'w-full flex flex-col',
+									chatInputEnabled
+										? 'h-full min-h-0'
+										: 'max-w-3xl p-6 min-h-[300px] justify-center',
+									'mx-auto'
+								)}
+							>
+								<!-- The chat reaches the edges of the pane, so the notices above it carry their
 						     own padding. `contents` leaves the form layout exactly as it was. -->
-						<!-- Top spacing hangs off the first notice, not the wrapper: `{#if}` leaves a
+								<!-- Top spacing hangs off the first notice, not the wrapper: `{#if}` leaves a
 						     comment anchor behind, so an empty wrapper is not `:empty` and its own
 						     padding would show as a gap above a chat with nothing to announce. -->
-						<div
-							class={chatInputEnabled ? 'flex flex-col px-3 [&>*:first-child]:mt-3' : 'contents'}
-						>
-							{#if flow?.path}
-								<CiTestResults path={flow.path} kind="flow" />
-							{/if}
-
-							{#if flow?.archived}
-								<Alert type="error" title="Archived">This flow was archived</Alert>
-								<div class="h-4"></div>
-							{/if}
-
-							{#if pinnedVersion !== undefined}
-								<Alert type="info" title="Viewing pinned version {pinnedVersion}">
-									This is a historical version of the flow, not the latest.
-									<a
-										class="underline"
-										href="/flows/get/{path}?workspace={workspace}"
-										onclick={interceptNav(onNavigate, `/flows/get/${path}`)}
-									>
-										View latest
-									</a>
-								</Alert>
-								<div class="h-4"></div>
-							{/if}
-
-							<!-- In chat mode the description belongs to the chat, which shows it under the
-							     empty transcript. -->
-							{#if !chatInputEnabled && !emptyString(flow?.description)}
-								<div class="p-4 rounded-md bg-surface-secondary">
-									<GfmMarkdown
-										md={defaultIfEmptyString(flow?.description, 'No description')}
-										noPadding
-									/>
-								</div>
-								<div class="h-4"></div>
-							{/if}
-
-							{#if deploymentInProgress}
-								<div class="pb-4" transition:slide={{ duration: 150 }}>
-									<HeaderBadge color="yellow">
-										<Loader2 size={12} class="inline animate-spin mr-1" />
-										Deployment in progress
-										{#if deploymentJobId}
-											<a
-												href="/run/{deploymentJobId}?workspace={workspace}"
-												class="underline"
-												target="_blank">view job</a
-											>
-										{/if}
-									</HeaderBadge>
-								</div>
-							{/if}
-							{#if flow.lock_error_logs && flow.lock_error_logs != ''}
-								<Alert type="error" title="Deployment failed">
-									<p>
-										This flow has not been deployed successfully because of the following errors:
-									</p>
-									<LogViewer content={flow.lock_error_logs} isLoading={false} tag={undefined} />
-								</Alert>
-								<div class="h-4"></div>
-							{/if}
-						</div>
-
-						{#if chatInputEnabled}
-							<!-- Chat Layout with Sidebar -->
-							<FlowChat
-								onRunFlow={runFlowForChat}
-								{deploymentInProgress}
-								path={flow?.path ?? ''}
-								description={flow?.description}
-								inputSchema={flow?.schema}
-								flowModules={flow?.value?.modules}
-								wideLayout
-								frame="none"
-								openConversation={page.url.searchParams.get('conversation') ?? undefined}
-							>
-								{#snippet sidebarFooter({ expanded })}
-									{#if workspace && flow}
-										<BuildChatAppCard
-											kind="flow"
-											path={flow.path}
-											{workspace}
-											{expanded}
-											summary={flow.summary}
-											schema={flow.schema}
-											{onNavigate}
-										/>
+								<div
+									class={chatInputEnabled
+										? 'flex flex-col px-3 [&>*:first-child]:mt-3'
+										: 'contents'}
+								>
+									{#if flow?.path}
+										<CiTestResults path={flow.path} kind="flow" />
 									{/if}
-								{/snippet}
-							</FlowChat>
-						{:else}
-							{@const hasSchema =
-								flow.schema && Object.keys(flow.schema.properties ?? {}).length > 0}
-							<!-- Normal Mode: Form Layout -->
-							<div class="flex flex-col align-left">
-								{#if hasSchema || inputSelected || pendingRun}
-									<div
-										class="flex flex-row justify-between min-h-12"
-										transition:slide={{ duration: 150 }}
-									>
-										<div class="flex flex-row items-start gap-2">
-											{#if pendingRun}
-												<InputSelectedBadge
-													inputSelected="pending_run"
-													onReject={() => pendingRun.decline()}
-												/>
-											{/if}
-											<InputSelectedBadge
-												onReject={() => {
-													savedInputsV2?.resetSelected()
-												}}
-												{inputSelected}
+
+									{#if flow?.archived}
+										<Alert type="error" title="Archived">This flow was archived</Alert>
+										<div class="h-4"></div>
+									{/if}
+
+									{#if pinnedVersion !== undefined}
+										<Alert type="info" title="Viewing pinned version {pinnedVersion}">
+											This is a historical version of the flow, not the latest.
+											<a
+												class="underline"
+												href="/flows/get/{path}?workspace={workspace}"
+												onclick={interceptNav(onNavigate, `/flows/get/${path}`)}
+											>
+												View latest
+											</a>
+										</Alert>
+										<div class="h-4"></div>
+									{/if}
+
+									<!-- In chat mode the description belongs to the chat, which shows it under the
+							     empty transcript. -->
+									{#if !chatInputEnabled && !emptyString(flow?.description)}
+										<div class="p-4 rounded-md bg-surface-secondary">
+											<GfmMarkdown
+												md={defaultIfEmptyString(flow?.description, 'No description')}
+												noPadding
 											/>
 										</div>
+										<div class="h-4"></div>
+									{/if}
 
-										<!-- Not offered while the form refuses writes: each side of this
+									{#if deploymentInProgress}
+										<div class="pb-4" transition:slide={{ duration: 150 }}>
+											<HeaderBadge color="yellow">
+												<Loader2 size={12} class="inline animate-spin mr-1" />
+												Deployment in progress
+												{#if deploymentJobId}
+													<a
+														href="/run/{deploymentJobId}?workspace={workspace}"
+														class="underline"
+														target="_blank">view job</a
+													>
+												{/if}
+											</HeaderBadge>
+										</div>
+									{/if}
+									{#if flow.lock_error_logs && flow.lock_error_logs != ''}
+										<Alert type="error" title="Deployment failed">
+											<p>
+												This flow has not been deployed successfully because of the following
+												errors:
+											</p>
+											<LogViewer content={flow.lock_error_logs} isLoading={false} tag={undefined} />
+										</Alert>
+										<div class="h-4"></div>
+									{/if}
+								</div>
+
+								{#if chatInputEnabled}
+									<!-- Chat Layout with Sidebar -->
+									<FlowChat
+										onRunFlow={runFlowForChat}
+										{deploymentInProgress}
+										path={flow?.path ?? ''}
+										description={flow?.description}
+										inputSchema={flow?.schema}
+										flowModules={flow?.value?.modules}
+										wideLayout
+										frame="none"
+										openConversation={page.url.searchParams.get('conversation') ?? undefined}
+									>
+										{#snippet sidebarFooter({ expanded })}
+											{#if workspace && flow}
+												<BuildChatAppCard
+													kind="flow"
+													path={flow.path}
+													{workspace}
+													{expanded}
+													summary={flow.summary}
+													schema={flow.schema}
+													{onNavigate}
+												/>
+											{/if}
+										{/snippet}
+									</FlowChat>
+								{:else}
+									{@const hasSchema =
+										flow.schema && Object.keys(flow.schema.properties ?? {}).length > 0}
+									<!-- Normal Mode: Form Layout -->
+									<div class="flex flex-col align-left">
+										{#if hasSchema || inputSelected || pendingRun}
+											<div
+												class="flex flex-row justify-between min-h-12"
+												transition:slide={{ duration: 150 }}
+											>
+												<div class="flex flex-row items-start gap-2">
+													{#if pendingRun}
+														<InputSelectedBadge
+															inputSelected="pending_run"
+															onReject={() => pendingRun.decline()}
+														/>
+													{/if}
+													<InputSelectedBadge
+														onReject={() => {
+															savedInputsV2?.resetSelected()
+														}}
+														{inputSelected}
+													/>
+												</div>
+
+												<!-- Not offered while the form refuses writes: each side of this
 										     toggle mounts what the other unmounts, and a `password` field
 										     mints a variable from the literal it opens on. The form stays on
 										     whichever side it is already showing, read-only. -->
-										{#if hasSchema && !pendingRun?.planModeActive}
-											<Toggle
-												bind:checked={jsonView}
-												size="xs"
-												options={{
-													right: 'JSON',
-													rightTooltip: 'Fill args from JSON'
-												}}
-												lightMode
-											/>
+												{#if hasSchema && !pendingRun?.planModeActive}
+													<Toggle
+														bind:checked={jsonView}
+														size="xs"
+														options={{
+															right: 'JSON',
+															rightTooltip: 'Fill args from JSON'
+														}}
+														lightMode
+													/>
+												{/if}
+											</div>
 										{/if}
+
+										{#snippet aiAssistant()}
+											{#if Object.keys(flow?.schema?.properties ?? {}).length > 0}
+												<AIFormAssistant
+													instructions={promptForAi}
+													onEditInstructions={can_write && canAuthorFlow
+														? () => onNavigate(`/flows/edit/${flow?.path}`)
+														: undefined}
+													runnableType="flow"
+													path={flow?.path}
+												/>
+											{/if}
+										{/snippet}
+										{#if promptForAi}
+											{@render aiAssistant()}
+										{/if}
+
+										<RunForm
+											bind:scheduledForStr
+											bind:invisible_to_owner
+											bind:overrideTag
+											{overrideTagNote}
+											syncArgsToUrl={!embedded}
+											viewKeybinding
+											{loading}
+											autofocus
+											detailed={false}
+											bind:isValid
+											runnable={flow}
+											runAction={runFlow}
+											runRefusal={pendingRun?.planModeActive
+												? PLAN_MODE_MESSAGES.runFormRefused
+												: undefined}
+											bind:args
+											schedulable={!pendingRun}
+											bind:this={runForm}
+											{jsonView}
+											actions={promptForAi ? undefined : aiAssistant}
+										/>
+									</div>
+
+									<div class="pt-4 flex flex-col gap-1 w-full items-end">
+										<span class="text-2xs text-secondary">
+											Edited <TimeAgo date={flow.edited_at ?? ''} noSeconds /> by {flow.edited_by}
+										</span>
 									</div>
 								{/if}
-
-								{#snippet aiAssistant()}
-									{#if Object.keys(flow?.schema?.properties ?? {}).length > 0}
-										<AIFormAssistant
-											instructions={promptForAi}
-											onEditInstructions={can_write && canAuthorFlow
-												? () => onNavigate(`/flows/edit/${flow?.path}`)
-												: undefined}
-											runnableType="flow"
-											path={flow?.path}
-										/>
-									{/if}
-								{/snippet}
-								{#if promptForAi}
-									{@render aiAssistant()}
-								{/if}
-
-								<RunForm
-									bind:scheduledForStr
-									bind:invisible_to_owner
-									bind:overrideTag
-									{overrideTagNote}
-									syncArgsToUrl={!embedded}
-									viewKeybinding
-									{loading}
-									autofocus
-									detailed={false}
-									bind:isValid
-									runnable={flow}
-									runAction={runFlow}
-									runRefusal={pendingRun?.planModeActive
-										? PLAN_MODE_MESSAGES.runFormRefused
-										: undefined}
-									bind:args
-									schedulable={!pendingRun}
-									bind:this={runForm}
-									{jsonView}
-									actions={promptForAi ? undefined : aiAssistant}
-								/>
 							</div>
-
-							<div class="pt-4 flex flex-col gap-1 w-full items-end">
-								<span class="text-2xs text-secondary">
-									Edited <TimeAgo date={flow.edited_at ?? ''} noSeconds /> by {flow.edited_by}
-								</span>
+						</div>
+						{#if graphInline}
+							<div class="grow min-h-0">
+								<FlowGraphViewer
+									triggerNode={true}
+									download
+									{flow}
+									bind:subflowPathChain
+									noSide={true}
+									minHeight={graphMinHeight}
+									on:select={(e) => {
+										if (e.detail) {
+											stepDetail = e.detail
+											rightPaneSelected = 'flow_step'
+										} else {
+											stepDetail = undefined
+											rightPaneSelected = 'saved_inputs'
+										}
+									}}
+									on:triggerDetail={(e) => {
+										detailLayout?.showTriggers()
+									}}
+									noBorder={true}
+								/>
 							</div>
 						{/if}
 					</div>
-				</div>
-				{#if graphInline}
-					<div class="grow min-h-0">
+				{/if}
+			{/snippet}
+			{#snippet save_inputs()}
+				<SavedInputsV2
+					bind:this={savedInputsV2}
+					schema={flow?.schema}
+					{jsonView}
+					flowPath={flow?.path}
+					{isValid}
+					args={args ?? {}}
+					bind:inputSelected
+					on:selected_args={(e) => {
+						const nargs = JSON.parse(JSON.stringify(e.detail))
+						args = nargs
+						if (jsonView) {
+							runForm?.syncJsonEditor()
+						}
+					}}
+				/>
+			{/snippet}
+
+			{#snippet flow_step({ onBack }: { onBack?: () => void })}
+				{#if flow}
+					{#if stepDetail}
+						<FlowGraphViewerStep schema={flow.schema} {stepDetail} {subflowPathChain} {onBack} />
+					{/if}
+				{/if}
+			{/snippet}
+			{#snippet triggers()}
+				{@render flowTriggers()}
+			{/snippet}
+
+			{#snippet flow_graph()}
+				{#if flow}
+					<div class="h-full overflow-auto" bind:clientHeight={flowGraphHeight}>
 						<FlowGraphViewer
 							triggerNode={true}
 							download
 							{flow}
 							bind:subflowPathChain
 							noSide={true}
-							minHeight={graphMinHeight}
+							noBorder
+							minHeight={flowGraphHeight}
 							on:select={(e) => {
 								if (e.detail) {
 									stepDetail = e.detail
@@ -1000,86 +1411,35 @@
 							on:triggerDetail={(e) => {
 								detailLayout?.showTriggers()
 							}}
-							noBorder={true}
 						/>
 					</div>
 				{/if}
-			</div>
-		{/if}
-	{/snippet}
-	{#snippet save_inputs()}
-		<SavedInputsV2
-			bind:this={savedInputsV2}
-			schema={flow?.schema}
-			{jsonView}
-			flowPath={flow?.path}
-			{isValid}
-			args={args ?? {}}
-			bind:inputSelected
-			on:selected_args={(e) => {
-				const nargs = JSON.parse(JSON.stringify(e.detail))
-				args = nargs
-				if (jsonView) {
-					runForm?.syncJsonEditor()
-				}
-			}}
+			{/snippet}
+		</DetailPageLayout>
+	{/if}
+</div>
+
+{#snippet flowTriggers()}
+	{#if flow}
+		<!-- In the editor's layout, the editor's card header: the way back to the flow and the
+		     triggers' crumbs share one row. The other layout has no flow overview to go back to. -->
+		<TriggersEditor
+			{args}
+			runnableVersion={flow.version_id?.toString()}
+			initialPath={flow.path}
+			currentPath={flow.path}
+			noEditor={!editorLayout}
+			newItem={false}
+			isFlow={true}
+			schema={flow.schema}
+			isDeployed={true}
+			noCapture={true}
+			isEditor={false}
+			chatMode={chatInputEnabled}
+			noList={editorLayout}
 		/>
-	{/snippet}
-
-	{#snippet flow_step({ onBack }: { onBack?: () => void })}
-		{#if flow}
-			{#if stepDetail}
-				<FlowGraphViewerStep schema={flow.schema} {stepDetail} {subflowPathChain} {onBack} />
-			{/if}
-		{/if}
-	{/snippet}
-	{#snippet triggers()}
-		{#if flow}
-			<TriggersEditor
-				{args}
-				runnableVersion={flow.version_id?.toString()}
-				initialPath={flow.path}
-				currentPath={flow.path}
-				noEditor={true}
-				newItem={false}
-				isFlow={true}
-				schema={flow.schema}
-				isDeployed={true}
-				noCapture={true}
-				isEditor={false}
-				chatMode={chatInputEnabled}
-			/>
-		{/if}
-	{/snippet}
-
-	{#snippet flow_graph()}
-		{#if flow}
-			<div class="h-full overflow-auto" bind:clientHeight={flowGraphHeight}>
-				<FlowGraphViewer
-					triggerNode={true}
-					download
-					{flow}
-					bind:subflowPathChain
-					noSide={true}
-					noBorder
-					minHeight={flowGraphHeight}
-					on:select={(e) => {
-						if (e.detail) {
-							stepDetail = e.detail
-							rightPaneSelected = 'flow_step'
-						} else {
-							stepDetail = undefined
-							rightPaneSelected = 'saved_inputs'
-						}
-					}}
-					on:triggerDetail={(e) => {
-						detailLayout?.showTriggers()
-					}}
-				/>
-			</div>
-		{/if}
-	{/snippet}
-</DetailPageLayout>
+	{/if}
+{/snippet}
 
 <FlowAssetsHandler
 	modules={flow?.value.modules ?? []}

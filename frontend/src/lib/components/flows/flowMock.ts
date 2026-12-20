@@ -1,4 +1,11 @@
 import type { FlowModule } from '$lib/gen'
+import type { GraphModuleState } from '../graph/model'
+
+// An empty placeholder also executes as an identity job. Only a configured pin
+// on the recorded step can turn this into a pinned result.
+export function usedPinnedResult(mock: { enabled?: boolean } | undefined, state?: GraphModuleState) {
+	return !!mock?.enabled && state?.job_kind === 'identity' && !state.skipped
+}
 
 type Mock = NonNullable<FlowModule['mock']>
 

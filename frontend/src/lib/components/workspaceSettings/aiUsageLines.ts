@@ -62,7 +62,7 @@ export function describeStep(step: string): LineInfo {
 		return {
 			kind: 'flow',
 			title: step.slice(PREVIEW.length),
-			subtitle: 'Flow preview without path'
+			subtitle: 'Flow test without path'
 		}
 	}
 	return {

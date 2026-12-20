@@ -58,8 +58,7 @@
 					</Alert>
 				{:else}
 					<Description link="https://www.windmill.dev/docs/core_concepts/nats_triggers">
-						NATS triggers allow you to execute scripts and flows in response to NATS messages. They
-						can be configured to listen to specific subjects and to use JetStream or not.
+						Run this {isFlow ? 'flow' : 'script'} for each message published to NATS subjects.
 					</Description>
 				{/if}
 			{/snippet}

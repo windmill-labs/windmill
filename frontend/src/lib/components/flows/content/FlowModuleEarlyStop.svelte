@@ -3,7 +3,6 @@
 	import { stepSettingDefaults } from '../flowStepSettings'
 	import InputTransformForm from '$lib/components/InputTransformForm.svelte'
 	import PropPickerWrapper from '../propPicker/PropPickerWrapper.svelte'
-	import type SimpleEditor from '$lib/components/SimpleEditor.svelte'
 	import type { Flow, FlowModule, StopAfterIf } from '$lib/gen'
 	import Label from '$lib/components/Label.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
@@ -28,9 +27,6 @@
 	}
 
 	let { flowModule = $bindable(), blocks = 'both' }: Props = $props()
-
-	let stopAfterEditor: SimpleEditor | undefined = $state(undefined)
-	let stopAfterAllItersEditor: SimpleEditor | undefined = $state(undefined)
 
 	// Both predicates are stored as a bare `{ expr }`, so the form is told their kind
 	// through `argType` rather than inferring one from the value.
@@ -256,16 +252,12 @@
 	{#if blocks !== 'all-iters' && !isBranchAll}
 		<div class="w-full flex flex-col gap-2">
 			<PropPickerWrapper
-				sidePane
-				flow_input={stepPropPicker.pickableProperties.flow_input}
-				notSelectable
-				result={earlyStopResult}
-				extraResults={isLoop ? { all_iters: result } : undefined}
+				dropdown
+				noPadding
 				pickableProperties={stepPropPicker.pickableProperties}
-				on:select={({ detail }) => {
-					stopAfterEditor?.insertAtCursor(detail)
-					stopAfterEditor?.focus()
-				}}
+				stepResult={isLoop
+					? { group: 'This iteration', values: { result: earlyStopResult, all_iters: result } }
+					: { group: 'This step', values: { result: earlyStopResult } }}
 			>
 				<InputTransformForm
 					bind:arg={
@@ -280,13 +272,13 @@
 					animateAppear
 					header={stopAfterToggle}
 					noDynamicToggle
+					noConnect
 					schema={predicateSchema}
 					previousModuleId={undefined}
 					pickableProperties={stepPropPicker.pickableProperties}
 					extraLib={`declare const result = ${JSON.stringify(earlyStopResult)};\n` +
 						stepPropPicker.extraLib +
 						(isLoop ? `\ndeclare const all_iters = ${JSON.stringify(result)};` : '')}
-					bind:editor={stopAfterEditor}
 				/>
 			</PropPickerWrapper>
 			{#if isStopAfterIfEnabled && !breakableParent && !isLoop && flowModule.stop_after_if}
@@ -298,15 +290,10 @@
 	{#if blocks !== 'stop-after' && (isLoop || isBranchAll)}
 		<div class="w-full flex flex-col gap-2">
 			<PropPickerWrapper
-				sidePane
-				flow_input={stepPropPicker.pickableProperties.flow_input}
-				notSelectable
-				{result}
+				dropdown
+				noPadding
 				pickableProperties={stepPropPicker.pickableProperties}
-				on:select={({ detail }) => {
-					stopAfterAllItersEditor?.insertAtCursor(detail)
-					stopAfterAllItersEditor?.focus()
-				}}
+				stepResult={{ group: 'This step', values: { result } }}
 			>
 				<InputTransformForm
 					bind:arg={
@@ -321,11 +308,11 @@
 					animateAppear
 					header={stopAfterAllItersToggle}
 					noDynamicToggle
+					noConnect
 					schema={predicateSchema}
 					previousModuleId={undefined}
 					pickableProperties={stepPropPicker.pickableProperties}
 					extraLib={`declare const result = ${JSON.stringify(result)};\n` + stepPropPicker.extraLib}
-					bind:editor={stopAfterAllItersEditor}
 				/>
 			</PropPickerWrapper>
 			{#if isStopAfterAllIterationsEnabled && !breakableParent && flowModule.stop_after_all_iters_if}

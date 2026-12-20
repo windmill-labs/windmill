@@ -112,11 +112,7 @@
 		customUi: {},
 		insertButtonOpen: writable(false),
 		executionCount: writable(0),
-		flowInputEditorState: writable<FlowInputEditorState>({
-			selectedTab: undefined,
-			editPanelSize: undefined,
-			payloadData: undefined
-		}),
+		flowInputEditorState: writable<FlowInputEditorState>(),
 		modulesTestStates: new ModulesTestStates(),
 		outputPickerOpenFns: {},
 		savedOnBehalfOfEmail: writable<string | undefined>(undefined),

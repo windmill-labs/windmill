@@ -210,26 +210,20 @@
 				on:updateSchema
 				on:addPreprocessor
 				on:captureToggle={handleCapture}
-				on:testWithArgs
 			/>
 		{:else if captureType === 'postgres'}
 			<PostgresCapture
 				{captureInfo}
 				{captureLoading}
 				{isValid}
-				{hasPreprocessor}
-				{isFlow}
 				{triggerDeployed}
 				on:applyArgs
 				on:updateSchema
 				on:addPreprocessor
 				on:captureToggle={handleCapture}
-				on:testWithArgs
 			/>
 		{:else if captureType === 'webhook'}
 			<WebhooksCapture
-				{hasPreprocessor}
-				{isFlow}
 				{path}
 				runnableArgs={data?.args}
 				{captureInfo}
@@ -238,7 +232,6 @@
 				on:updateSchema
 				on:addPreprocessor
 				on:captureToggle={handleCapture}
-				on:testWithArgs
 			/>
 		{:else if captureType === 'http'}
 			<RouteCapture
@@ -247,105 +240,82 @@
 				http_method={args.http_method}
 				{isValid}
 				{captureInfo}
-				{hasPreprocessor}
-				{isFlow}
 				{captureLoading}
 				on:applyArgs
 				on:updateSchema
 				on:addPreprocessor
 				on:captureToggle={handleCapture}
-				on:testWithArgs
 			/>
 		{:else if captureType === 'default_email'}
 			<DefaultEmailCapture
 				{path}
-				{isFlow}
 				emailDomain={data?.emailDomain}
 				{captureInfo}
-				{hasPreprocessor}
 				{captureLoading}
 				on:applyArgs
 				on:updateSchema
 				on:addPreprocessor
 				on:captureToggle={handleCapture}
-				on:testWithArgs
 			/>
 		{:else if captureType === 'kafka'}
 			<KafkaCapture
 				{isValid}
 				{captureInfo}
-				{hasPreprocessor}
-				{isFlow}
 				{captureLoading}
 				groupId={args?.group_id}
 				on:applyArgs
 				on:updateSchema
 				on:addPreprocessor
 				on:captureToggle={handleCapture}
-				on:testWithArgs
 			/>
 		{:else if captureType === 'nats'}
 			<NatsCapture
 				{isValid}
 				{captureInfo}
-				{hasPreprocessor}
-				{isFlow}
 				{captureLoading}
 				{triggerDeployed}
 				on:applyArgs
 				on:updateSchema
 				on:addPreprocessor
 				on:captureToggle={handleCapture}
-				on:testWithArgs
 			/>
 		{:else if captureType === 'mqtt'}
 			<MqttCapture
 				{isValid}
 				{captureInfo}
-				{hasPreprocessor}
-				{isFlow}
 				{captureLoading}
 				{triggerDeployed}
 				on:applyArgs
 				on:updateSchema
 				on:addPreprocessor
 				on:captureToggle={handleCapture}
-				on:testWithArgs
 			/>
 		{:else if captureType === 'amqp'}
 			<AmqpCapture
 				{isValid}
 				{captureInfo}
-				{hasPreprocessor}
-				{isFlow}
 				{captureLoading}
 				{triggerDeployed}
 				on:applyArgs
 				on:updateSchema
 				on:addPreprocessor
 				on:captureToggle={handleCapture}
-				on:testWithArgs
 			/>
 		{:else if captureType === 'sqs'}
 			<SqsCapture
 				{isValid}
 				{captureInfo}
-				{hasPreprocessor}
-				{isFlow}
 				{captureLoading}
 				{triggerDeployed}
 				on:applyArgs
 				on:updateSchema
 				on:addPreprocessor
 				on:captureToggle={handleCapture}
-				on:testWithArgs
 			/>
 		{:else if captureType === 'gcp'}
 			<GcpCapture
 				{isValid}
 				{captureInfo}
-				{hasPreprocessor}
-				{isFlow}
 				{triggerDeployed}
 				deliveryType={args.delivery_type}
 				{captureLoading}
@@ -353,21 +323,17 @@
 				on:updateSchema
 				on:addPreprocessor
 				on:captureToggle={handleCapture}
-				on:testWithArgs
 			/>
 		{:else if captureType === 'azure'}
 			<AzureCapture
 				{isValid}
 				{captureInfo}
-				{hasPreprocessor}
-				{isFlow}
 				{captureLoading}
 				subscriptionName={args.subscription_name}
 				on:applyArgs
 				on:updateSchema
 				on:addPreprocessor
 				on:captureToggle={handleCapture}
-				on:testWithArgs
 			/>
 		{:else if captureType === 'email'}
 			<EmailCapture
@@ -375,14 +341,11 @@
 				emailDomain={data?.emailDomain}
 				{isValid}
 				{captureInfo}
-				{hasPreprocessor}
-				{isFlow}
 				{captureLoading}
 				on:applyArgs
 				on:updateSchema
 				on:addPreprocessor
 				on:captureToggle={handleCapture}
-				on:testWithArgs
 			/>
 		{/if}
 	</div>

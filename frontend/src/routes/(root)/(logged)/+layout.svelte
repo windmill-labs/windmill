@@ -639,6 +639,7 @@
 	// column count — the card itself and the menus it portals to `body` sit outside it — and the
 	// handle toggles the card itself. Capture phase, so a target that stops propagation still closes it.
 	let pageColumn: HTMLElement | undefined = $state()
+	let contentStart: HTMLSpanElement | undefined = $state()
 	function closeCardOnPagePress(e: PointerEvent) {
 		if (!menuOpen || !useDrawer) return
 		const target = e.target
@@ -1646,6 +1647,20 @@ links its own, which installs that app alone. -->
 			<div class="fixed inset-0 z-50 cursor-col-resize select-none"></div>
 		{/if}
 		{#if !menuHidden}
+			<div class="fixed left-2 top-2 z-[5001] rounded-md bg-surface">
+				<div class="sr-only focus-within:not-sr-only">
+					<Button
+						variant="default"
+						unifiedSize="sm"
+						onClick={() => {
+							if (useDrawer) menuOpen = false
+							contentStart?.focus({ preventScroll: true })
+						}}
+					>
+						Skip to content
+					</Button>
+				</div>
+			</div>
 			{#if navDetached.val && hoverPointer && !menuOpen && !devOnly}
 				<!-- Edge band: the other way to reach a detached sidebar. It opens only once its
 				     tint has faded in, so a pointer brushing the screen edge does not open it. -->
@@ -1804,6 +1819,7 @@ links its own, which installs that app alone. -->
 					</button>
 				</div>
 			{/if}
+			<span class="sr-only" tabindex="-1" bind:this={contentStart}>Page content</span>
 			<!-- The sessions view shares the content's cell. A grid rather than a positioned box,
 			     which would become the containing block of every page's absolute descendants.
 			     Hidden, the view keeps its size, so its transcripts neither reflow nor lose their

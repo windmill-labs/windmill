@@ -62,6 +62,12 @@ export function assetsEq(a: Asset[], b: Asset[]): boolean {
 	return a.every((asset, index) => assetEq(asset, b[index]))
 }
 
+/** The asset without its unset fields, for comparing whole assets: a flow the server has
+ * rewritten holds an unset access type as null, where the editor and inference leave it out. */
+export function withoutUnsetFields<T extends object>(asset: T): T {
+	return Object.fromEntries(Object.entries(asset).filter(([, field]) => field != null)) as T
+}
+
 export function parseAssetFromString(s: string): Asset | undefined {
 	if (s.startsWith('res://')) {
 		return { kind: 'resource', path: s.slice(6) }
@@ -119,6 +125,18 @@ export function formatAssetAccessType(accessType: AssetUsageAccessType | undefin
 export function getAccessType(asset: AssetWithAltAccessType): AssetUsageAccessType | undefined {
 	if (asset.access_type) return asset.access_type
 	if (asset.alt_access_type) return asset.alt_access_type
+}
+
+/** The flow graph lists an asset above its step when the step reads it or its access is unknown. */
+export function assetDisplaysAsInputInFlowGraph(asset: AssetWithAltAccessType): boolean {
+	const access = getAccessType(asset)
+	return !access || access === 'r' || access === 'rw'
+}
+
+/** The flow graph lists an asset below its step when the step writes it. */
+export function assetDisplaysAsOutputInFlowGraph(asset: AssetWithAltAccessType): boolean {
+	const access = getAccessType(asset)
+	return access === 'w' || access === 'rw'
 }
 
 function refsByAccess(

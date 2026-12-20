@@ -9,16 +9,35 @@
 		kind?: 'script' | 'trigger' | 'preprocessor' | 'failure'
 		placement?: Placement
 		disableAi?: boolean
+		/** The trigger's accessible name. */
+		triggerLabel?: string
 		trigger: import('svelte').Snippet
 		gutter?: number
 	}
 
-	let { kind = 'script', disableAi = false, trigger: triggerSnippet, gutter = 0 }: Props = $props()
+	let {
+		kind = 'script',
+		disableAi = false,
+		triggerLabel,
+		trigger: triggerSnippet,
+		gutter = 0
+	}: Props = $props()
 
 	const portalTarget = overlayPortalTarget('#flow-editor')
+
+	// Focus returns to the trigger only when the menu is closed from the keyboard. After a click the
+	// browser would draw its focus ring there, and the graph keeps a focused + shown.
+	let lastInputWasPointer = false
 </script>
 
+<svelte:window
+	onpointerdowncapture={() => (lastInputWasPointer = true)}
+	onkeydowncapture={() => (lastInputWasPointer = false)}
+/>
+
 <Popover
+	triggerAttrs={triggerLabel ? { 'aria-label': triggerLabel } : undefined}
+	closeFocus={(trigger?: HTMLElement | null) => (lastInputWasPointer ? null : (trigger ?? null))}
 	portal={portalTarget()}
 	contentClasses="p-2 max-w-lg h-[480px] has-[[data-step-home]]:h-auto flex flex-col bg-surface"
 	class="inline-block"

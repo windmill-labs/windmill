@@ -1,6 +1,6 @@
 <script module lang="ts">
 	export const sidebarClasses = {
-		text: 'text-secondary text-xs font-normal',
+		text: 'text-primary text-xs font-normal',
 		iconText: 'text-hint',
 		selectedText: 'text-emphasis text-xs font-semibold',
 		sublabelText: 'text-secondary text-2xs font-normal',
@@ -95,7 +95,8 @@
 	<Popover
 		appearTimeout={0}
 		disappearTimeout={0}
-		class={compact ? 'w-auto' : 'w-full'}
+		notClickable
+		class={compact ? 'block w-auto' : 'block w-full'}
 		disablePopup={!isCollapsed}
 		placement="right"
 	>
@@ -176,7 +177,7 @@
 						title={disableTitle ? undefined : label}
 					>
 						{label}
-						<span class="pl-2 text-xs text-secondary font-semibold">
+						<span class="pl-2 text-xs text-primary font-semibold">
 							{shortcut}
 						</span>
 					</div>

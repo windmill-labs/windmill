@@ -2,6 +2,17 @@ import { describe, expect, it } from 'vitest'
 import { compoundLayout } from './compoundLayout'
 import { NODE } from './util'
 
+it('draws conditions in evaluation order with the default branch last', () => {
+	const ids = ['a-branch-default', 'a-branch-0', 'a-branch-1']
+	const { positions } = compoundLayout([
+		{ id: 'a' },
+		...ids.map((id) => ({ id, parentIds: ['a'] })),
+		{ id: 'a-end', parentIds: ids }
+	])
+	expect(positions.get('a-branch-0')!.x).toBeLessThan(positions.get('a-branch-1')!.x)
+	expect(positions.get('a-branch-1')!.x).toBeLessThan(positions.get('a-branch-default')!.x)
+})
+
 describe('compoundLayout expanded subflows', () => {
 	it('lays out subflows nested as each other first step once per level', () => {
 		// in -> s0 -> s1 -> ... -> leaf -> ... -> s1-subflow-end -> s0-subflow-end

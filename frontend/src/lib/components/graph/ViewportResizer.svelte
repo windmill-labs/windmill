@@ -3,24 +3,51 @@
 	import { untrack } from 'svelte'
 	import { NODE } from './util'
 
-	let { width, nodes, height } = $props()
+	let { width, nodes, height, frameTop = 0 } = $props()
 	const { setViewport, getViewport } = useSvelteFlow()
 
-	$effect(() => {
-		;[width]
-		untrack(() => onWidthChange(width))
+	const bounds = $derived.by(() => {
+		let extent = 0
+		let bottom = 0
+		if (frameTop) {
+			for (const node of nodes) {
+				if (node.type === 'note' || node.type === 'asset') continue
+				extent = Math.max(extent, -node.position.x, node.position.x + (node.width ?? NODE.width))
+				bottom = Math.max(bottom, node.position.y + NODE.height)
+			}
+		}
+		return { span: extent * 2, bottom }
 	})
-	let lastWidth: number | undefined = undefined
+	const scale = $derived(
+		bounds.span ? Math.max(width < 480 ? 0.62 : 0.72, Math.min(1, (width - 32) / bounds.span)) : 1
+	)
+	const inset = $derived(
+		bounds.span ? Math.min(116, Math.max(0, (height - bounds.bottom - 80) / 4)) : 0
+	)
+	$effect(() => {
+		;[width, scale, inset]
+		untrack(() => resize(width, scale, inset))
+	})
+	let lastWidth = 0
+	let framed = { x: 0, y: 0, zoom: 1 }
 
-	function onWidthChange(width: number) {
-		if (lastWidth === width) return
+	function resize(width: number, zoom: number, inset: number) {
+		if (!width) return
 		const viewport = getViewport()
-		let diff = width - (lastWidth ?? 0)
+		const diff = width - lastWidth
 		lastWidth = width
-		setViewport({
-			...viewport,
-			x: viewport.x + diff / 2
-		})
+		// Respect manual pan and zoom. Long flows keep the first step below the toolbar.
+		if (
+			frameTop &&
+			viewport.zoom === framed.zoom &&
+			viewport.x === framed.x &&
+			viewport.y === framed.y
+		) {
+			framed = { x: width / 2, y: frameTop * (1 - zoom) + inset, zoom }
+			setViewport(framed)
+		} else if (diff) {
+			setViewport({ ...viewport, x: viewport.x + diff / 2 })
+		}
 	}
 
 	/**
@@ -49,7 +76,7 @@
 		// Calculate node bounds
 		const nodeLeft = nodeX
 		const nodeTop = nodeY
-		const nodeRight = nodeX + NODE.width
+		const nodeRight = nodeX + (node.width ?? NODE.width)
 		const nodeBottom = nodeY + NODE.height
 
 		// Node is visible only if it's completely within viewport bounds with margin

@@ -38,6 +38,9 @@ interface JobsQuery {
 	perPage?: number
 }
 
+/** The jobs a script or flow editor starts as tests. */
+export const TEST_JOB_KINDS: CompletedJob['job_kind'][] = ['preview', 'flowpreview']
+
 export function computeJobKinds(jobKindsCat: string | null): string {
 	if (jobKindsCat == 'all') {
 		return ''
@@ -45,8 +48,7 @@ export function computeJobKinds(jobKindsCat: string | null): string {
 		let kinds: CompletedJob['job_kind'][] = ['dependencies', 'flowdependencies', 'appdependencies']
 		return kinds.join(',')
 	} else if (jobKindsCat == 'previews') {
-		let kinds: CompletedJob['job_kind'][] = ['preview', 'flowpreview']
-		return kinds.join(',')
+		return TEST_JOB_KINDS.join(',')
 	} else if (jobKindsCat == 'deploymentcallbacks') {
 		let kinds: CompletedJob['job_kind'][] = ['deploymentcallback']
 		return kinds.join(',')

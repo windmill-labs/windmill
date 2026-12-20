@@ -21,6 +21,8 @@
 		Minimize2,
 		ChevronDown,
 		MonitorPlay,
+		MessagesSquare,
+		Workflow,
 		Loader2
 	} from 'lucide-svelte'
 	import { Pane, Splitpanes } from 'svelte-splitpanes'
@@ -436,7 +438,7 @@
 			untrack(() => mountedTabKeys.clear())
 			return
 		}
-		if (!sid || !activeId || previewCollapsed) return
+		if (!sid || !activeId || owner?.collapsed) return
 		untrack(() => mountTab(tabKey(sid, activeId)))
 	})
 	// A disposed runtime unmounts its hosts; drop its keys too, else a later
@@ -501,16 +503,24 @@
 	// pickers at once.
 	let emptyStateNewTabOpen = $state(false)
 
-	// Collapse the preview panel to give the chat the full width. Per-session and
-	// owned by the runtime's previewTabs (restored on switch, written back on
-	// toggle) so it survives session switches with the rest of the tab model.
-	const previewCollapsed = $derived(owner?.collapsed ?? false)
+	const narrowScreen = new MediaQuery('(max-width: 639px)')
+	const narrowFlow = $derived.by(() => {
+		const tab = owner?.activeTab
+		if (!narrowScreen.current || !tab || !activeSession) return
+		const slot = resolvePreviewTab(tab.url)
+		if (slot.kind === 'editor' && slot.editorKind === 'flow')
+			return tabKey(activeSession.id, tab.id)
+	})
+	// The initial editor tab carries the request from the flow builder. Keep the draft
+	// attached to the chat when the two panes can't fit side by side. Tabs explicitly
+	// opened from the chat start on the editor.
+	let chatOnPhone = $derived(!!narrowFlow && owner?.activeId === 'session')
+	const previewCollapsed = $derived(chatOnPhone || (owner?.collapsed ?? false))
 
 	let fullscreenToggled = $state(false)
-	// Below `sm` the row is too narrow for both panes: the chat's 25% minimum leaves it under
-	// 100px, where messages wrap a character per line. An open panel is full screen there.
-	const narrowScreen = new MediaQuery('(max-width: 639px)')
-	const fullscreen = $derived(fullscreenToggled || (narrowScreen.current && !previewCollapsed))
+	const fullscreen = $derived(
+		!chatOnPhone && (fullscreenToggled || (narrowScreen.current && !previewCollapsed))
+	)
 	// The band's last breadcrumb stage alone fills a phone's width, leaving the strip and controls
 	// no room there, so a narrow panel keeps them in its own card.
 	const bandFullscreen = $derived(fullscreen && !narrowScreen.current)
@@ -1087,7 +1097,20 @@
 {/snippet}
 
 {#snippet sessionPageActions()}
-	{#if previewCollapsed && !fullscreen}
+	{#if narrowFlow}
+		<Button
+			variant="default"
+			unifiedSize="sm"
+			startIcon={{ icon: previewCollapsed ? Workflow : MessagesSquare }}
+			title={previewCollapsed ? 'Open the flow in this session' : 'Back to chat'}
+			onClick={() => {
+				chatOnPhone = !previewCollapsed
+				owner?.setCollapsed(false)
+			}}
+		>
+			{previewCollapsed ? 'Flow' : 'Chat'}
+		</Button>
+	{:else if previewCollapsed && !fullscreen}
 		<!-- Collapsed preview: the way back to the side panel, in the band with the session's own
 		     controls rather than floating over the chat. -->
 		<span class="sm:hidden">
@@ -1202,6 +1225,7 @@
 						<!-- The band floats over this column too in full screen (it holds the tab strip
 						     there), so the panel clears it with the same offset the chat column uses. -->
 						<div
+							inert={previewCollapsed && !fullscreen}
 							bind:clientWidth={
 								() => previewWidth,
 								(w) => {
@@ -1227,7 +1251,7 @@
 									: 'rounded-md border border-light'}"
 								style="--preview-actions-w: {previewActionsWidth + 8}px"
 							>
-								{#if !bandFullscreen}
+								{#if !bandFullscreen && !narrowFlow}
 									<!-- Collapse the preview panel — floats over the top-left corner so
 									     the tab strip keeps the full width. -->
 									<button
@@ -1287,7 +1311,7 @@
 													session={s}
 													runtime={rt}
 													active={s.id === activeSession?.id && tab.id === tabs?.activeId}
-													collapsed={(tabs?.collapsed ?? false) && !fullscreen}
+													collapsed={chatOnPhone || ((tabs?.collapsed ?? false) && !fullscreen)}
 													mounted={mountedTabKeys.has(tabKey(s.id, tab.id))}
 													label={tabLabelFor(tab, s.workspace_id ?? '')}
 													darkMode={isDarkMode.val}
@@ -1429,7 +1453,7 @@
 			size={inBand ? 'md' : 'sm'}
 			class={inBand
 				? 'session-preview-tab-strip h-full bg-transparent min-w-0'
-				: 'session-preview-tab-strip h-8 border-b border-light bg-surface-secondary/50 pl-9 pr-[var(--preview-actions-w,4rem)]'}
+				: `session-preview-tab-strip h-8 border-b border-light bg-surface-secondary/50 ${narrowFlow ? 'pl-1' : 'pl-9'} pr-[var(--preview-actions-w,4rem)]`}
 		>
 			{#snippet tabAccessory(_tab, isActive)}
 				{#if isActive}

@@ -1,12 +1,14 @@
 <script lang="ts">
+	import { createDialogFocus } from '$lib/attachments/focusDialog'
 	import { classNames, type IconType } from '$lib/utils'
 	import ConditionalPortal from '$lib/components/common/drawer/ConditionalPortal.svelte'
 	import {
 		getOverlayHost,
 		overlayHostActive,
+		overlayStack,
 		overlayShown
 	} from '$lib/components/common/overlayHost.svelte'
-	import { createEventDispatcher, type Snippet } from 'svelte'
+	import { createEventDispatcher, untrack, type Snippet } from 'svelte'
 	import { fade } from 'svelte/transition'
 	import Button from '../button/Button.svelte'
 	import { AlertTriangle, CornerDownLeft, Info, Loader2, RefreshCcw } from 'lucide-svelte'
@@ -81,15 +83,33 @@
 
 	const dispatch = createEventDispatcher()
 
+	// Editors and enclosing drawers must yield their shortcuts while a confirmation is open.
+	const stack = overlayStack()
+	const confirmationId = $props.id()
+	const topmost = () => stack.val.at(-1) === confirmationId
+	const focusDialog = createDialogFocus(() => hostActive() && topmost())
+	function registerDialog() {
+		untrack(() => stack.val.push(confirmationId))
+		return () => {
+			stack.val = stack.val.filter((id) => id !== confirmationId)
+		}
+	}
+	let dialog: HTMLDivElement | undefined = $state()
 	let extraActionEl = $state<HTMLElement>()
 
 	function onKeyDown(event: KeyboardEvent) {
 		// Hidden hosts stay mounted and still receive window keys — see overlayHost.
 		if (!hostActive()) return
-		if (open && keyListen) {
+		if (open && keyListen && topmost()) {
 			// Only intercept Enter/Escape (without modifiers) so shortcuts like
 			// Cmd/Ctrl+C and Cmd/Ctrl+V keep working inside the modal.
 			if (event.metaKey || event.ctrlKey || event.altKey) {
+				if (
+					event.key === 'Enter' &&
+					event.target instanceof HTMLButtonElement &&
+					dialog?.contains(event.target)
+				)
+					event.preventDefault()
 				return
 			}
 			const popover = (event.target as HTMLElement | null)?.closest?.('[data-popover]')
@@ -108,12 +128,17 @@
 					// A popover needs Enter both to open from its trigger and to choose from its
 					// content, so leave it alone whether or not it is open.
 					if (popover) return
-					// Focused, the extra action's button takes Enter itself: confirming here would do
-					// the opposite of what it says.
+					// A focused action owns Enter. Confirming here would turn Cancel into Delete.
 					if (extraActionEl?.contains(event.target as Node)) return
+					if (
+						event.target instanceof Element &&
+						dialog?.contains(event.target) &&
+						event.target.closest('button, a[href], textarea, [contenteditable="true"]')
+					)
+						return
 					event.stopPropagation()
 					event.preventDefault()
-					if (loading || confirmDisabled) break
+					if (event.repeat || loading || confirmDisabled) break
 					dispatch('confirmed')
 					onConfirmed?.()
 					break
@@ -176,6 +201,12 @@
 			transition:fadeFast|local
 			class={twMerge(posClass, 'top-0 bottom-0 left-0 right-0', zIndexClass)}
 			role="dialog"
+			aria-label={title}
+			aria-modal={!hostEl}
+			bind:this={dialog}
+			tabindex="-1"
+			{@attach registerDialog}
+			{@attach focusDialog}
 			{id}
 		>
 			<div
@@ -231,7 +262,21 @@
 								{/if}
 							</div>
 						</div>
-						<div class="flex items-center space-x-2 flex-row-reverse space-x-reverse mt-4">
+						<div class="mt-4 flex items-center justify-end gap-2">
+							{#if !hideCancel}
+								<Button
+									disabled={loading}
+									on:click={() => (dispatch('canceled'), onCanceled?.())}
+									variant={cancelVariant}
+									unifiedSize="sm"
+									shortCut={{ key: 'Esc', hide: !keyListen, withoutModifier: true }}
+								>
+									Cancel
+								</Button>
+							{/if}
+							{#if extraAction}
+								<div bind:this={extraActionEl}>{@render extraAction()}</div>
+							{/if}
 							<Button
 								disabled={loading || confirmDisabled}
 								on:click={() => (dispatch('confirmed'), onConfirmed?.())}
@@ -246,20 +291,6 @@
 								{/if}
 								<span class="min-w-20">{confirmationText} </span>
 							</Button>
-							{#if extraAction}
-								<div bind:this={extraActionEl}>{@render extraAction()}</div>
-							{/if}
-							{#if !hideCancel}
-								<Button
-									disabled={loading}
-									on:click={() => (dispatch('canceled'), onCanceled?.())}
-									variant={cancelVariant}
-									unifiedSize="sm"
-									shortCut={{ key: 'Esc', hide: !keyListen, withoutModifier: true }}
-								>
-									Cancel
-								</Button>
-							{/if}
 						</div>
 					</div>
 				</div>

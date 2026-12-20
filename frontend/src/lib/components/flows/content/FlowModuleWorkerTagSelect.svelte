@@ -11,12 +11,14 @@
 		nullTag,
 		placeholder,
 		noLabel,
+		inSettings = false,
 		isPreprocessor
 	}: {
 		tag: string | undefined
 		nullTag?: string | undefined
 		placeholder?: string
 		noLabel?: boolean
+		inSettings?: boolean
 		isPreprocessor: boolean
 	} = $props()
 
@@ -54,25 +56,33 @@
 
 {#if currentTags}
 	{#if currentTags?.length > 0}
-		<div class="w-40">
-			{#if flowStore.val.tag == undefined || isPreprocessor || flowStore.val.value?.preserve_step_tags}
-				<WorkerTagSelect
-					{noLabel}
-					{placeholder}
-					{nullTag}
-					bind:tag
-					workspaceId={usesLocal ? effectiveWorkspace : undefined}
-					on:change={(e) => dispatch('change', e.detail)}
-				/>
-			{:else}
-				<button
-					title="Worker group is defined at the flow level"
-					class="w-full text-left items-center font-normal p-1 py-2 border text-xs rounded"
-					onclick={() => selectionManager.selectId('settings-worker-group')}
-				>
-					Flow's WG: {flowStore.val.tag}
-				</button>
+		<div
+			class={inSettings ? 'flex flex-wrap items-center justify-between gap-2' : 'w-40'}
+			data-setting="worker-group"
+		>
+			{#if inSettings}
+				<span class="text-xs text-primary">Worker group</span>
 			{/if}
+			<div class="w-40 max-w-full">
+				{#if flowStore.val.tag == undefined || isPreprocessor || flowStore.val.value?.preserve_step_tags}
+					<WorkerTagSelect
+						{noLabel}
+						{placeholder}
+						{nullTag}
+						bind:tag
+						workspaceId={usesLocal ? effectiveWorkspace : undefined}
+						on:change={(e) => dispatch('change', e.detail)}
+					/>
+				{:else}
+					<button
+						title="Worker group is defined at the flow level"
+						class="w-full text-left items-center font-normal p-1 py-2 border text-xs rounded"
+						onclick={() => selectionManager.selectId('settings-worker-group')}
+					>
+						Flow worker group · {flowStore.val.tag}
+					</button>
+				{/if}
+			</div>
 		</div>
 	{/if}
 {/if}

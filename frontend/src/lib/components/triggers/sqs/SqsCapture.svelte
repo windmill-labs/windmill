@@ -6,8 +6,6 @@
 	interface Props {
 		captureInfo?: CaptureInfo | undefined
 		isValid?: boolean | undefined
-		hasPreprocessor?: boolean
-		isFlow?: boolean
 		captureLoading?: boolean
 		triggerDeployed?: boolean
 	}
@@ -15,8 +13,6 @@
 	let {
 		captureInfo = undefined,
 		isValid = undefined,
-		hasPreprocessor = false,
-		isFlow = false,
 		captureLoading = false,
 		triggerDeployed = false
 	}: Props = $props()
@@ -31,9 +27,6 @@
 		on:applyArgs
 		on:updateSchema
 		on:addPreprocessor
-		on:testWithArgs
-		{hasPreprocessor}
-		{isFlow}
 		{captureLoading}
 		displayAlert={triggerDeployed}
 	>
@@ -44,7 +37,7 @@
 				</p>
 			{:else}
 				<p in:fade={{ duration: 100, delay: 50 }} out:fade={{ duration: 50 }}>
-					Start capturing to listen to SQS messages.
+					Start listening to receive SQS messages.
 				</p>
 			{/if}
 		{/snippet}

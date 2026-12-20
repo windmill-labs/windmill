@@ -7,8 +7,6 @@
 	interface Props {
 		captureInfo?: CaptureInfo | undefined
 		isValid?: boolean | undefined
-		hasPreprocessor?: boolean
-		isFlow?: boolean
 		captureLoading?: boolean
 		subscriptionName?: string | undefined
 	}
@@ -16,8 +14,6 @@
 	let {
 		captureInfo = undefined,
 		isValid = undefined,
-		hasPreprocessor = false,
-		isFlow = false,
 		captureLoading = false,
 		subscriptionName = undefined
 	}: Props = $props()
@@ -40,9 +36,6 @@
 		on:applyArgs
 		on:updateSchema
 		on:addPreprocessor
-		on:testWithArgs
-		{hasPreprocessor}
-		{isFlow}
 		{captureLoading}
 	>
 		{#snippet description()}
@@ -52,7 +45,7 @@
 				</p>
 			{:else}
 				<p in:fade={{ duration: 100, delay: 50 }} out:fade={{ duration: 50 }}>
-					Start capturing to listen to Azure Event Grid events.
+					Start listening to receive Azure Event Grid events.
 				</p>
 			{/if}
 		{/snippet}
