@@ -32,3 +32,20 @@ describe('hpke', () => {
 		expect(toHex(opened)).toBe(V.pt)
 	})
 })
+
+describe('sealed values', () => {
+	it('round-trips through a share and rejects another secret id', async () => {
+		const { generateX25519, b64urlEncode } = await import('./crypto')
+		const { sealNew, unwrapDataKey, decryptValue, parseEnvelope } = await import('./secret')
+		const id = await generateX25519()
+		const sealed = await sealNew('hunter2', [
+			{ email: 'a@x', public_key: b64urlEncode(id.publicKey) }
+		])
+		const e = parseEnvelope(sealed.value)
+		const dk = await unwrapDataKey(id, sealed.shares[0].wrapped_key, e.secretId, e.keyVersion)
+		expect(await decryptValue(sealed.value, dk)).toBe('hunter2')
+		await expect(
+			unwrapDataKey(id, sealed.shares[0].wrapped_key, e.secretId, e.keyVersion + 1)
+		).rejects.toThrow()
+	})
+})

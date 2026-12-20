@@ -8980,6 +8980,19 @@ async fn clone_variables(
     .execute(&mut **tx)
     .await?;
 
+    // A sealed value is bound to its secret id, not to a workspace, so the fork's copy opens with
+    // the same shares. Join requests stay with the source.
+    sqlx::query!(
+        "INSERT INTO sealed_secret_share (workspace_id, path, email, key_version, wrapped_key, shared_by, created_at)
+         SELECT $2, path, email, key_version, wrapped_key, shared_by, created_at
+         FROM sealed_secret_share
+         WHERE workspace_id = $1",
+        source_workspace_id,
+        target_workspace_id,
+    )
+    .execute(&mut **tx)
+    .await?;
+
     // With an external backend the secret lives in the store under (workspace_id,
     // path), so the row copy above leaves the fork pointing at keys that don't
     // exist. Replicate every secret, not just marker-valued ones: migration writes
@@ -8994,7 +9007,8 @@ async fn clone_variables(
 
         let secret_variables = sqlx::query!(
             "SELECT path FROM variable
-             WHERE workspace_id = $1 AND is_secret = true AND value != ''",
+             WHERE workspace_id = $1 AND is_secret = true AND value != ''
+               AND value NOT LIKE '$sealed:%'",
             target_workspace_id,
         )
         .fetch_all(&mut **tx)

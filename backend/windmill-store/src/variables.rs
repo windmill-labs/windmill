@@ -22,6 +22,7 @@ use crate::secret_backend_ext::{
 use windmill_common::utils::{
     check_proper_path, escape_ilike_pattern, sanitize_db_error, BulkDeleteRequest,
 };
+use windmill_common::sealed_secrets::is_sealed_value;
 use windmill_common::webhook::{WebhookMessage, WebhookShared};
 
 use axum::{
@@ -82,6 +83,7 @@ pub fn workspaced_service() -> Router {
             "/external_secret_prefixes",
             get(list_external_secret_prefixes),
         )
+        .nest("/sealed", crate::sealed_secrets::service())
 }
 
 async fn list_contextual_variables(
@@ -161,7 +163,7 @@ async fn list_variables(
             "variable.workspace_id",
             "variable.path",
             // An `$external:` reference names where the secret lives, not the secret.
-            "CASE WHEN is_secret IS TRUE AND variable.value NOT LIKE '$external:%' THEN null ELSE variable.value::text END as value",
+            "CASE WHEN is_secret IS TRUE AND variable.value NOT LIKE '$external:%' AND variable.value NOT LIKE '$sealed:%' THEN null ELSE variable.value::text END as value",
             "is_secret",
             "variable.description",
             "variable.extra_perms",
@@ -411,12 +413,14 @@ async fn get_variable(
         unreachable!()
     };
 
+    // A sealed value is returned as stored: only a holder's browser can open it.
+    let sealed = variable.is_secret && variable.value.as_deref().is_some_and(is_sealed_value);
     // Unasked, a caller who may not load secrets gets the variable without its value: readers
     // that never asked for it (the CLI's `variable get`, page lookups) keep working.
-    if variable.is_secret && q.decrypt_secret == Some(true) && !may_load_secret {
+    if variable.is_secret && !sealed && q.decrypt_secret == Some(true) && !may_load_secret {
         return Err(secret_load_refused(path));
     }
-    let decrypt_secret = q.decrypt_secret.unwrap_or(may_load_secret);
+    let decrypt_secret = !sealed && q.decrypt_secret.unwrap_or(may_load_secret);
 
     if variable.is_secret && decrypt_secret {
         audit_log(
@@ -459,7 +463,10 @@ async fn get_variable(
             } else if !value.is_empty() && decrypt_secret {
                 // Use secret backend for decryption (supports both DB and Vault)
                 Some(get_secret_value(&db, &w_id, &variable.path, &value).await?)
-            } else if q.include_encrypted.unwrap_or(false) || is_external_ref_value(&value) {
+            } else if q.include_encrypted.unwrap_or(false)
+                || is_external_ref_value(&value)
+                || is_sealed_value(&value)
+            {
                 Some(value)
             } else {
                 None
@@ -1042,6 +1049,13 @@ pub async fn create_variable_with_account(
     let authed = maybe_refresh_folders(&variable.path, &w_id, authed, &db).await;
 
     check_path_conflict(&db, &w_id, &variable.path).await?;
+    let sealed_shares = variable.sealed_shares.take();
+    let sealed = is_sealed_value(&variable.value);
+    if (sealed || sealed_shares.is_some()) && (already_encrypted || account.is_some()) {
+        return Err(Error::BadRequest(
+            "A sealed secret is created only from a holder's browser".to_string(),
+        ));
+    }
     // A secret is inserted empty and stored once the row is in: the insert is what shows the
     // caller may write the path and holds it until commit, and a secret backend stores by path.
     let (value, secret_value) = if variable.is_secret {
@@ -1077,19 +1091,36 @@ pub async fn create_variable_with_account(
     .await
     .map_err(sanitize_db_error)?;
 
-    if let Some(secret_value) = secret_value {
-        let value = secret_value_to_store(
-            &db,
+    if sealed || sealed_shares.is_some() {
+        crate::sealed_secrets::check_write(
+            &mut tx,
             &w_id,
             &variable.path,
-            secret_value,
-            already_encrypted,
-            "create",
-            authed.is_admin,
             None,
-            account_id.is_some(),
+            secret_value.as_deref().unwrap_or(&value),
+            variable.is_secret,
+            sealed_shares.as_deref(),
+            &authed,
         )
         .await?;
+    }
+    if let Some(secret_value) = secret_value {
+        let value = if sealed {
+            secret_value
+        } else {
+            secret_value_to_store(
+                &db,
+                &w_id,
+                &variable.path,
+                secret_value,
+                already_encrypted,
+                "create",
+                authed.is_admin,
+                None,
+                account_id.is_some(),
+            )
+            .await?
+        };
         sqlx::query!(
             "UPDATE variable SET value = $3 WHERE workspace_id = $1 AND path = $2",
             &w_id,
@@ -1527,6 +1558,9 @@ struct EditVariable {
     /// comes from it.
     #[serde(default)]
     unlink_account: bool,
+    /// With a sealed value under a new key version, the data key encrypted to each holder.
+    #[serde(default)]
+    sealed_shares: Option<Vec<windmill_common::sealed_secrets::SealedShare>>,
 }
 
 #[derive(Deserialize)]
@@ -1646,7 +1680,30 @@ async fn update_variable(
         let old_ref =
             (old.is_secret && is_external_ref_value(&old.value)).then_some(old.value.as_str());
 
-        let value = if is_secret {
+        let old_sealed = old.is_secret && is_sealed_value(&old.value);
+        let new_sealed = is_sealed_value(&nvalue);
+        if old_sealed || new_sealed || ns.sealed_shares.is_some() {
+            if new_sealed && already_encrypted.unwrap_or(false) {
+                return Err(Error::BadRequest(
+                    "A sealed secret is written only from a holder's browser".to_string(),
+                ));
+            }
+            // Shares are keyed by the current path and follow a rename by cascade.
+            crate::sealed_secrets::check_write(
+                &mut tx,
+                &w_id,
+                path,
+                old.is_secret.then_some(old.value.as_str()),
+                &nvalue,
+                is_secret,
+                ns.sealed_shares.as_deref(),
+                &authed,
+            )
+            .await?;
+        }
+        let value = if new_sealed {
+            nvalue
+        } else if is_secret {
             // Stored at target_path (the new path when renaming)
             secret_value_to_store(
                 &db,

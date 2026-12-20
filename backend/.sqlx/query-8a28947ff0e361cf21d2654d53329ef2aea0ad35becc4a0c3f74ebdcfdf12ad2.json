@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS(SELECT 1 FROM sealed_secret_share\n                       WHERE workspace_id = $1 AND path = $2 AND email = $3 AND key_version = $4)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8a28947ff0e361cf21d2654d53329ef2aea0ad35becc4a0c3f74ebdcfdf12ad2"
+}

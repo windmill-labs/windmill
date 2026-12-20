@@ -223,6 +223,8 @@ export const AUDIT_OPERATIONS: string[] = [
 	'users.encryption_keys.remove_passkey',
 	'users.encryption_keys.replace_recovery',
 	'users.encryption_keys.reset',
+	'sealed_secrets.share',
+	'sealed_secrets.request_join',
 	'users.encryption_keys.setup',
 	'users.export_export',
 	'users.git_sync_fork_add',

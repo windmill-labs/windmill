@@ -33,6 +33,30 @@ by design.
 - Passkeys are bound to the hostname the instance is reached at (the WebAuthn relying party).
   An instance reached under several hostnames needs a passkey per hostname.
 
+## Sealed variables (`variables/sealed`)
+
+- The value is `$sealed:v1:<secret id>:<key version>:<base64url(nonce ‖ AES-256-GCM ct)>`, under a
+  random 32-byte data key, with the secret id and key version as associated data. Each holder's
+  share is the data key HPKE-sealed to their public key (`sealed_secret_share`), with the secret
+  id and key version in the HPKE info. Neither names the workspace, so a fork's copy, which
+  copies the shares, opens the same way.
+- Read access to the variable is what lets a member see it, ask to hold it
+  (`sealed_secret_join_request`) and, later, run jobs that ask for it. Holding it takes a share,
+  which only a holder's browser can make: an admin who grants themselves read access still
+  cannot read the value. A share stays until the holder is removed, but is served only under
+  read access.
+- Removing a holder re-encrypts the value under a new data key at the next key version, shared
+  with everyone else: the removed member may have kept the old one. A write of a sealed value is
+  checked in `sealed_secrets_ee::check_write`: the same key version only from a holder, a higher
+  one only with the full set of shares including the writer's, never from a job.
+- Every server-side decrypt (`get_secret_value`, `get_value`, `$var:` in a job's arguments,
+  exports, key rotation, secret-backend migrations) refuses or skips a sealed value through
+  `sealed_secrets::is_sealed_value`; `resolves_externally` counts it as not workspace ciphertext.
+  A sealed value is never written to an external secret backend.
+- Deleting a sealed variable deletes its shares: restored from the trash, it opens for no one.
+- The UI has its own drawer (`variables/SealedSecretDrawer.svelte`) rather than the variable
+  editor, whose drafts are saved to the server.
+
 ## Cryptography
 
 - HPKE is RFC 9180 base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM. The browser

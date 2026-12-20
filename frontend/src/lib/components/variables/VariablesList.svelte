@@ -36,6 +36,8 @@
 	import TableSimple from '$lib/components/TableSimple.svelte'
 	import Tooltip from '$lib/components/Tooltip.svelte'
 	import VariableEditor from '$lib/components/VariableEditor.svelte'
+	import SealedSecretDrawer from './SealedSecretDrawer.svelte'
+	import { isSealed } from '$lib/sealedSecrets/secret'
 	import type { ContextualVariable, ListableVariable, WorkspaceDeployUISettings } from '$lib/gen'
 	import { enterpriseLicense } from '$lib/stores'
 	import { sendUserToast } from '$lib/toast'
@@ -56,7 +58,8 @@
 		DollarSign,
 		EyeOff,
 		Circle,
-		SearchX
+		SearchX,
+		Lock
 	} from 'lucide-svelte'
 	import { untrack } from 'svelte'
 	import { page } from '$app/stores'
@@ -76,8 +79,10 @@
 
 	function editVariable(path: string) {
 		if (hosted) hosted.openItem(path)
+		else if (isSealed(variables?.find((v) => v.path == path)?.value)) sealedDrawer?.open(path)
 		else variableEditor?.editVariable(path)
 	}
+	let sealedDrawer: SealedSecretDrawer | undefined = $state()
 
 	let variables = $state(undefined) as ListableVariable[] | undefined
 	let showCreateButtons = $state(false)
@@ -314,9 +319,10 @@
 			handledHash = ''
 			return
 		}
-		if (hash === handledHash || !variableEditor) return
+		// Waits for the list, which says whether the variable is sealed and so which drawer opens.
+		if (hash === handledHash || !variableEditor || variables === undefined) return
 		handledHash = hash
-		variableEditor.editVariable(hash.slice(1))
+		editVariable(hash.slice(1))
 	})
 </script>
 
@@ -348,6 +354,14 @@
 					{:else}
 						<Button
 							unifiedSize="md"
+							variant="default"
+							startIcon={{ icon: Lock }}
+							on:click={() => sealedDrawer?.initNew()}
+						>
+							New&nbsp;sealed&nbsp;secret
+						</Button>
+						<Button
+							unifiedSize="md"
 							variant="accent"
 							startIcon={{ icon: Plus }}
 							on:click={() => variableEditor?.initNew()}
@@ -365,6 +379,7 @@
 			workspace={$operatingWorkspace}
 			on:create={loadVariables}
 		/>
+		<SealedSecretDrawer bind:this={sealedDrawer} onChange={loadVariables} />
 		<ContextualVariableEditor
 			bind:this={contextualVariableEditor}
 			on:update={loadContextualVariables}
@@ -494,7 +509,9 @@
 										<Cell>
 											<span class="inline-flex flex-row items-center gap-2">
 												<div class="text-xs break-words">
-													{#if is_secret && isExternalRef(value)}
+													{#if is_secret && isSealed(value)}
+														<Badge color="indigo" small>Sealed</Badge>
+													{:else if is_secret && isExternalRef(value)}
 														{describeExternalRef(value ?? '')}
 													{:else if value}
 														{truncate(value, 20)}

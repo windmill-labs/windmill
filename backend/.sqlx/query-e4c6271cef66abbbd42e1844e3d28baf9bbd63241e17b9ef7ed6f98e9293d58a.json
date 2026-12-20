@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT j.email, k.public_key, j.created_at FROM sealed_secret_join_request j\n         JOIN user_encryption_key k ON k.email = j.email\n         WHERE j.workspace_id = $1 AND j.path = $2 ORDER BY j.created_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "email",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "public_key",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 2,
+        "name": "created_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "e4c6271cef66abbbd42e1844e3d28baf9bbd63241e17b9ef7ed6f98e9293d58a"
+}

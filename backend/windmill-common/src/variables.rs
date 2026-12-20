@@ -574,6 +574,10 @@ pub struct CreateVariable {
     pub labels: Option<Vec<String>>,
     #[serde(default)]
     pub ws_specific: Option<bool>,
+    /// For a sealed value (`$sealed:`), the data key encrypted to each holder, the creator
+    /// included.
+    #[serde(default)]
+    pub sealed_shares: Option<Vec<crate::sealed_secrets::SealedShare>>,
 }
 
 pub async fn build_crypt(db: &DB, w_id: &str) -> crate::error::Result<WorkspaceCrypt> {

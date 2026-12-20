@@ -86,10 +86,12 @@ pub fn is_external_ref_value(value: &str) -> bool {
     value.starts_with(EXTERNAL_REF_MARKER)
 }
 
-/// A stored secret value whose plaintext is not workspace ciphertext but lives
-/// in an external store: a managed backend entry or an `$external:` reference.
+/// A stored secret value that is not workspace ciphertext: a managed backend entry, an
+/// `$external:` reference, or a sealed secret, which no server code can decrypt.
 pub fn resolves_externally(value: &str) -> bool {
-    super::is_external_stored_value(value) || is_external_ref_value(value)
+    super::is_external_stored_value(value)
+        || is_external_ref_value(value)
+        || crate::sealed_secrets::is_sealed_value(value)
 }
 
 fn path_segments(path: &str) -> Result<Vec<&str>> {

@@ -298,6 +298,9 @@ pub async fn get_secret_value(
     path: &str,
     encrypted_value: &str,
 ) -> Result<String> {
+    if crate::sealed_secrets::is_sealed_value(encrypted_value) {
+        return Err(crate::sealed_secrets::sealed_read_refused(path));
+    }
     if super::is_external_ref_value(encrypted_value) {
         return super::resolve_external_ref(db, workspace_id, path, encrypted_value).await;
     }

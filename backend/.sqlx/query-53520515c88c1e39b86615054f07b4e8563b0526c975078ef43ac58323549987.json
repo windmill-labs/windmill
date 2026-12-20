@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT e AS \"e!\" FROM unnest($2::text[]) AS e\n         WHERE NOT EXISTS (SELECT 1 FROM user_encryption_key k WHERE k.email = e)\n            OR (e <> $3 AND NOT EXISTS (SELECT 1 FROM usr u WHERE u.workspace_id = $1\n                                        AND u.email = e AND NOT u.disabled))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "e!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "53520515c88c1e39b86615054f07b4e8563b0526c975078ef43ac58323549987"
+}

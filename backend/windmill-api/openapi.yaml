@@ -8831,6 +8831,113 @@ paths:
               schema:
                 type: string
 
+  /w/{workspace}/variables/sealed/get/{path}:
+    get:
+      summary: get a sealed secret, its holders and the caller's share
+      operationId: getSealedSecret
+      tags:
+        - variable
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      responses:
+        "200":
+          description: the sealed secret
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SealedSecret"
+
+  /w/{workspace}/variables/sealed/share/{path}:
+    post:
+      summary: share a sealed secret with more members (holders only)
+      operationId: shareSealedSecret
+      tags:
+        - variable
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                key_version:
+                  type: integer
+                shares:
+                  type: array
+                  items:
+                    $ref: "#/components/schemas/SealedShare"
+              required: [key_version, shares]
+      responses:
+        "200":
+          description: shared
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/variables/sealed/join/{path}:
+    post:
+      summary: ask the holders of a sealed secret for a share
+      operationId: requestSealedSecretJoin
+      tags:
+        - variable
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      responses:
+        "200":
+          description: requested
+          content:
+            text/plain:
+              schema:
+                type: string
+    delete:
+      summary: withdraw a request to hold a sealed secret, or decline another member's (holders only)
+      operationId: dismissSealedSecretJoin
+      tags:
+        - variable
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+        - name: email
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: dismissed
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/variables/sealed/public_keys:
+    get:
+      summary: members of the workspace who can hold sealed secrets, with their public keys
+      operationId: listSealedSecretPublicKeys
+      tags:
+        - variable
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: members with keys
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    email: {type: string}
+                    username: {type: string}
+                    public_key: {type: string}
+                  required: [email, username, public_key]
+
   /w/{workspace}/variables/external_secret_prefixes:
     get:
       summary: list the external secret prefixes allowed for this workspace (admin only)
@@ -32503,6 +32610,49 @@ components:
         - algorithm
         - name
         - created_at
+    SealedShare:
+      type: object
+      properties:
+        email:
+          type: string
+        wrapped_key:
+          type: string
+          description: The data key, HPKE-encrypted to the member's public key, unpadded base64url
+      required: [email, wrapped_key]
+
+    SealedSecret:
+      type: object
+      properties:
+        value:
+          type: string
+        key_version:
+          type: integer
+        wrapped_key:
+          type: string
+          description: The data key encrypted to the caller, when they hold the secret
+        holders:
+          type: array
+          items:
+            type: object
+            properties:
+              email: {type: string}
+              current:
+                type: boolean
+                description: Whether the share is for the current key version
+              shared_by: {type: string}
+              created_at: {type: string, format: date-time}
+            required: [email, current, shared_by, created_at]
+        join_requests:
+          type: array
+          items:
+            type: object
+            properties:
+              email: {type: string}
+              public_key: {type: string}
+              created_at: {type: string, format: date-time}
+            required: [email, public_key, created_at]
+      required: [value, key_version, holders, join_requests]
+
     NewEncryptionPasskey:
       type: object
       description: binary fields are base64url
@@ -36650,6 +36800,11 @@ components:
             type: string
         ws_specific:
           type: boolean
+        sealed_shares:
+          type: array
+          description: For a sealed value (`$sealed:v1:...`), the data key encrypted in the browser to each holder, the creator included.
+          items:
+            $ref: "#/components/schemas/SealedShare"
       required:
         - path
         - value
@@ -36688,6 +36843,11 @@ components:
             type: string
         ws_specific:
           type: boolean
+        sealed_shares:
+          type: array
+          description: With a sealed value under a new key version, the data key encrypted to each holder, replacing every share.
+          items:
+            $ref: "#/components/schemas/SealedShare"
 
     ClientIpTrustView:
       type: object
