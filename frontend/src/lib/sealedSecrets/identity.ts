@@ -32,7 +32,6 @@ export type StoredPasskey = {
 	algorithm: number
 	name: string
 	created_at: string
-	last_used_at?: string
 }
 
 export type StoredKeys = {
@@ -313,8 +312,13 @@ export async function setupIdentity(email: string, passkeyName: string) {
 	}
 }
 
+// Both name the identity they extend, so a write prepared before a reset is refused rather than
+// attaching the old identity's private key to the new one.
 export async function addPasskey(email: string, name: string, id: X25519KeyPair, keys: StoredKeys) {
-	return newPasskeyFor(email, name, id, keys.passkeys)
+	return {
+		...(await newPasskeyFor(email, name, id, keys.passkeys)),
+		for_public_key: b64urlEncode(id.publicKey)
+	}
 }
 
 export async function newRecovery(id: X25519KeyPair) {
@@ -322,6 +326,7 @@ export async function newRecovery(id: X25519KeyPair) {
 	return {
 		recoveryCode: recovery.code,
 		request: {
+			for_public_key: b64urlEncode(id.publicKey),
 			recovery_wrapped_private_key: b64urlEncode(await wrap(recovery.bytes, RECOVERY_KEK, id))
 		}
 	}

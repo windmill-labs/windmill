@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE user_encryption_key SET recovery_wrapped_private_key = $2\n         WHERE email = $1 AND public_key = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bytea",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2c6e688250613ac9f1603f77f69db20259918a607a03f0e621801c7f7a6fdbc9"
+}

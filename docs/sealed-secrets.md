@@ -25,7 +25,7 @@ by design.
   once per passkey and once under a 256-bit recovery code shown at setup. The wrapped private key
   is bound to the public key next to it.
 - `windmill-api-users/src/encryption_keys_ee.rs` stores those blobs and checks only shapes and
-  ownership. It refuses jobs, read-only and scoped tokens: whoever controls a member's key
+  ownership. Its writes refuse jobs, read-only and scoped tokens: whoever controls a member's key
   controls what later shares to that member are encrypted to. Every change is mailed to the
   member.
 - Keys are instance-wide and keyed by the account (`password.email`, cascading on rename and

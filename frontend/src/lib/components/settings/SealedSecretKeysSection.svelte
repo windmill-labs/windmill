@@ -57,9 +57,7 @@
 						<div class="flex flex-col">
 							<span class="text-xs text-primary">{p.name}</span>
 							<span class="text-2xs text-secondary">
-								Added {displayDate(p.created_at)}{p.last_used_at
-									? `, last used ${displayDate(p.last_used_at)}`
-									: ''}
+								Added {displayDate(p.created_at)}
 							</span>
 						</div>
 						<Button

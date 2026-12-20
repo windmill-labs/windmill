@@ -216,7 +216,7 @@ unique_ext_jwt_token: jwt_hash(bigint), last_used_at(ts), email(text), username(
 usage: id(char), is_workspace(bool), month_(int), usage(int)
 user_encryption_key: email(char), public_key(bytea), recovery_wrapped_private_key(bytea), created_at(timestamptz)
   FK: (email) -> password(email)
-user_passkey: id(uuid), email(char), credential_id(bytea), public_key(bytea), algorithm(int), prf_salt(bytea), wrapped_private_key(bytea), name(char), created_at(timestamptz), last_used_at(timestamptz)
+user_passkey: id(uuid), email(char), credential_id(bytea), public_key(bytea), algorithm(int), prf_salt(bytea), wrapped_private_key(bytea), name(char), created_at(timestamptz)
   FK: (email) -> user_encryption_key(email)
 usr: workspace_id(char), username(char), email(char), is_admin(bool), created_at(ts), operator(bool), disabled(bool), role(char), added_via(jsonb)
   FK: (workspace_id) -> workspace(id)

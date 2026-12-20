@@ -1041,7 +1041,15 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/NewEncryptionPasskey"
+              allOf:
+                - $ref: "#/components/schemas/NewEncryptionPasskey"
+                - type: object
+                  properties:
+                    for_public_key:
+                      type: string
+                      description: The public key of the identity the passkey unlocks; refused if the keys were reset since
+                  required:
+                    - for_public_key
       responses:
         "200":
           description: the id of the passkey
@@ -1085,9 +1093,13 @@ paths:
             schema:
               type: object
               properties:
+                for_public_key:
+                  type: string
+                  description: The public key of the identity the code unlocks; refused if the keys were reset since
                 recovery_wrapped_private_key:
                   type: string
               required:
+                - for_public_key
                 - recovery_wrapped_private_key
       responses:
         "200":
@@ -32481,9 +32493,6 @@ components:
         name:
           type: string
         created_at:
-          type: string
-          format: date-time
-        last_used_at:
           type: string
           format: date-time
       required:

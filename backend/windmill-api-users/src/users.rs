@@ -5435,23 +5435,25 @@ async fn export_global_users() -> JsonResult<String> {
     ))
 }
 
+#[cfg(feature = "enterprise")]
 const SEALED_KEYS_SNAPSHOT: [&str; 3] = [
     "LOCK TABLE user_encryption_key, user_passkey IN EXCLUSIVE MODE",
     "CREATE TEMP TABLE keep_user_encryption_key ON COMMIT DROP AS
      SELECT email, public_key, recovery_wrapped_private_key, created_at FROM user_encryption_key",
     "CREATE TEMP TABLE keep_user_passkey ON COMMIT DROP AS
      SELECT id, email, credential_id, public_key, algorithm, prf_salt, wrapped_private_key, name,
-            created_at, last_used_at FROM user_passkey",
+            created_at FROM user_passkey",
 ];
 
+#[cfg(feature = "enterprise")]
 const SEALED_KEYS_RESTORE: [&str; 2] = [
     "INSERT INTO user_encryption_key (email, public_key, recovery_wrapped_private_key, created_at)
      SELECT k.email, k.public_key, k.recovery_wrapped_private_key, k.created_at
      FROM keep_user_encryption_key k JOIN password p ON p.email = k.email",
     "INSERT INTO user_passkey (id, email, credential_id, public_key, algorithm, prf_salt,
-                               wrapped_private_key, name, created_at, last_used_at)
+                               wrapped_private_key, name, created_at)
      SELECT id, email, credential_id, public_key, algorithm, prf_salt, wrapped_private_key, name,
-            created_at, last_used_at
+            created_at
      FROM keep_user_passkey WHERE email IN (SELECT email FROM user_encryption_key)",
 ];
 

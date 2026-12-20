@@ -21,8 +21,7 @@ CREATE TABLE user_passkey (
     prf_salt BYTEA NOT NULL,
     wrapped_private_key BYTEA NOT NULL,
     name VARCHAR(255) NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    last_used_at TIMESTAMPTZ
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE INDEX user_passkey_email_idx ON user_passkey (email);
