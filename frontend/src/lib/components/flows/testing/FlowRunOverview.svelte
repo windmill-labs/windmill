@@ -39,6 +39,7 @@ whole: how it ended, what it returned, where the time went, its logs.
 		type RunFailure
 	} from './iterationRun'
 	import FailureStep from '../../runs/FailureStep.svelte'
+	import FlowApprovals from '../../runs/FlowApprovals.svelte'
 	import { runLabel } from './runLabel'
 	import { shorterPreviewEnd, topLevelSteps } from './runsOfFlow'
 	import { JobService } from '$lib/gen'
@@ -434,6 +435,12 @@ whole: how it ended, what it returned, where the time went, its logs.
 						{/key}
 					{/if}
 				</div>
+				<FlowApprovals
+					{job}
+					isOwner={session.isOwner}
+					suspendStatus={session.suspendStatus}
+					onSelectStep={selectResult}
+				/>
 
 				{#if session.startedAtStep}
 					{@const resumed = session.resumed}

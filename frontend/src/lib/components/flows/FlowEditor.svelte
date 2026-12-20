@@ -41,7 +41,6 @@
 	import { X } from 'lucide-svelte'
 	import FlowPanelPlacementPicker from './common/FlowPanelPlacementPicker.svelte'
 	import FlowPanelBreadcrumb from './testing/FlowPanelBreadcrumb.svelte'
-	import FlowRunBars from './testing/FlowRunBars.svelte'
 	import FlowRunHistory from './testing/FlowRunHistory.svelte'
 	import ViewedRunBar from './testing/ViewedRunBar.svelte'
 	import ViewedRunGraph from './testing/ViewedRunGraph.svelte'
@@ -445,7 +444,6 @@
 				{@render graphOverlay?.()}
 			</div>
 		</div>
-		<FlowRunBars />
 	{/if}
 	<div
 		class="relative min-h-0 flex-1"
@@ -553,7 +551,6 @@
 								<Pane class="!overflow-hidden" minSize={50}>
 									<div class="flex h-full flex-col">
 										{#if testSession}
-											{#if !singlePane}<FlowRunBars />{/if}
 											<div
 												class="flex shrink-0 items-center gap-1 px-4 py-2"
 												class:hidden={!!historyHost}

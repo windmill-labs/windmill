@@ -50,6 +50,7 @@ flow run its results come from. A flow run starting clears the tests, so the two
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
 	import { Alert, Badge, Button, EmptyState } from '$lib/components/common'
 	import Section from '$lib/components/Section.svelte'
+	import { FLOW_OVERVIEW_ID } from '$lib/components/graph/selectionUtils.svelte'
 	import { whyStepDidNotRun } from './stepRunReason'
 	import { nextMock } from '../flowMock'
 	import OutputPickerInner from '../propPicker/OutputPickerInner.svelte'
@@ -110,7 +111,7 @@ flow run its results come from. A flow run starting clears the tests, so the two
 		copilotFix
 	}: Props = $props()
 
-	const { modulesTestStates, flowStore, flowStateStore } =
+	const { modulesTestStates, flowStore, flowStateStore, selectionManager } =
 		getContext<FlowEditorContext>('FlowEditorContext')
 	const session = getFlowTestSession()
 	const roleCaps = useRoleCapabilities()
@@ -178,8 +179,7 @@ flow run its results come from. A flow run starting clears the tests, so the two
 			const reason = whyStepDidNotRun(mod.id, job, session.moduleStates, through)
 			if (reason) return reason
 		}
-		if (ran?.type === 'WaitingForEvents')
-			return 'Use Resume or Cancel step at the top of the panel.'
+		if (ran?.type === 'WaitingForEvents') return 'The flow waits for an approval before this step.'
 		return stepRunNote(phase, kind)
 	})
 
@@ -436,6 +436,15 @@ flow run its results come from. A flow run starting clears the tests, so the two
 							onClick={() => failure && session?.selectIteration(failure)}
 						>
 							Show failed iteration {failure.index + 1}
+						</Button>
+					{/if}
+					{#if !inspection && notStarted}
+						<Button
+							variant="subtle"
+							unifiedSize="xs"
+							onClick={() => selectionManager.selectId(FLOW_OVERVIEW_ID, { openPanel: true })}
+						>
+							Show the approval
 						</Button>
 					{/if}
 					{#if phase === 'returned-pin'}

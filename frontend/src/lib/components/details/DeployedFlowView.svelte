@@ -17,7 +17,6 @@ come from the caller, which also owns the run they start.
 	import { collectAllFlowModuleIds, findModuleInFlow } from '$lib/components/flows/flowTree'
 	import type { FlowEditorContext, FlowPanelDetachContext } from '$lib/components/flows/types'
 	import FlowPanelBreadcrumb from '$lib/components/flows/testing/FlowPanelBreadcrumb.svelte'
-	import FlowRunBars from '$lib/components/flows/testing/FlowRunBars.svelte'
 	import FlowRunHistory from '$lib/components/flows/testing/FlowRunHistory.svelte'
 	import FlowRunOverview from '$lib/components/flows/testing/FlowRunOverview.svelte'
 	import FlowTestSessionHost from '$lib/components/flows/testing/FlowTestSessionHost.svelte'
@@ -160,7 +159,6 @@ come from the caller, which also owns the run they start.
 		</Pane>
 		<Pane size={sizes.panel} minSize={25} class="flow-details relative !overflow-hidden">
 			<div class="flex h-full flex-col bg-surface">
-				<FlowRunBars />
 				<!-- As in the editor: a panel without a card header (triggers, a step's definition) gets
 				     the way back and the history button from this strip. -->
 				<div class="flex shrink-0 items-center gap-1 px-4 py-2" class:hidden={!!historyHost}>
