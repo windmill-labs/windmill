@@ -751,22 +751,21 @@ fn validate_already_encrypted_secret(path: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// A read-only store holds nothing Windmill wrote, and has nothing to delete.
+async fn writes_to_secret_backend(db: &DB) -> Result<bool> {
+    Ok(is_vault_backend_configured(db).await?
+        && get_secret_backend(db).await?.backend_name() != "http_store")
+}
+
 /// Deletes the backend entry a sealed value replaced, holding the variable's row lock and only
 /// while the sealed value is still the one stored: a concurrent write that put a new value in the
 /// backend since then holds the lock while it writes there, and is not undone.
 async fn delete_backend_entry_under_seal(
     db: &DB,
     w_id: &str,
-    backend_path: &str,
     path: &str,
     sealed: &str,
 ) -> Result<()> {
-    // A read-only store holds nothing Windmill wrote, and has nothing to delete.
-    if !is_vault_backend_configured(db).await?
-        || get_secret_backend(db).await?.backend_name() == "http_store"
-    {
-        return Ok(());
-    }
     let mut tx = db.begin().await?;
     let current: Option<String> = sqlx::query_scalar(
         "SELECT value::text FROM variable WHERE workspace_id = $1 AND path = $2 FOR UPDATE",
@@ -776,7 +775,7 @@ async fn delete_backend_entry_under_seal(
     .fetch_optional(&mut *tx)
     .await?;
     if current.as_deref() == Some(sealed) {
-        delete_secret_from_backend(db, w_id, backend_path).await?;
+        delete_secret_from_backend(db, w_id, path).await?;
     }
     tx.commit().await?;
     Ok(())
@@ -971,6 +970,12 @@ pub async fn replace_variable_account(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| Error::NotAuthorized(format!("You cannot write the variable at {path}")))?;
+    // A token would replace the value without the holders' shares going with it.
+    if is_sealed_value(&old.value) {
+        return Err(Error::BadRequest(format!(
+            "Variable {path} is a sealed secret: replace its value before connecting an account"
+        )));
+    }
     let old_ref = is_external_ref_value(&old.value).then_some(old.value.as_str());
     let value = secret_value_to_store(
         db,
@@ -1744,7 +1749,15 @@ async fn update_variable(
                     && !old_sealed
                     && old_ref.is_none()
                     && !is_http_store_stored_value(&old.value)
+                    && writes_to_secret_backend(&db).await?
                 {
+                    // The entry is deleted after commit under this path's row lock, which a
+                    // rename would leave behind: a new variable at the old path could own it.
+                    if ns.path.as_deref().is_some_and(|np| np != path) {
+                        return Err(Error::BadRequest(format!(
+                            "Seal {path} and rename it in separate updates"
+                        )));
+                    }
                     sealed_over_backend_entry = Some(nvalue.clone());
                 }
             }
@@ -1978,8 +1991,7 @@ async fn update_variable(
     tx.commit().await?;
     delete_unlinked_account(&db, &w_id, unlinked_account).await;
     if let Some(sealed) = sealed_over_backend_entry {
-        let target = ns.path.as_deref().unwrap_or(path);
-        if let Err(e) = delete_backend_entry_under_seal(&db, &w_id, path, target, &sealed).await {
+        if let Err(e) = delete_backend_entry_under_seal(&db, &w_id, path, &sealed).await {
             tracing::error!(workspace_id = %w_id, path, error = %e,
                 "Could not delete the external backend entry of a secret that was sealed");
         }

@@ -8968,33 +8968,22 @@ async fn clone_variables(
     source_workspace_id: &str,
     target_workspace_id: &str,
 ) -> Result<()> {
-    // A rotation rewrites a sealed value and its shares together: the source's sealed rows are
-    // locked so both copies below come from the same key version.
+    // Dispatch markers are not copied, so the fork re-arms its own handler. A sealed value is
+    // bound to its secret id, not to a workspace, so the fork's copy opens with the same shares;
+    // join requests stay with the source. One statement, so the rows and their shares come from
+    // one snapshot: a rotation or a new sealed variable can't land between two copies.
     sqlx::query!(
-        "SELECT path FROM variable WHERE workspace_id = $1 AND value LIKE '$sealed:%' FOR SHARE",
-        source_workspace_id,
-    )
-    .fetch_all(&mut **tx)
-    .await?;
-    // Dispatch markers are not copied, so the fork re-arms its own handler.
-    sqlx::query!(
-        "INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms, account, is_oauth, expires_at, value_valid_until, labels)
-         SELECT $2, path, value, is_secret, description, extra_perms, account, is_oauth, expires_at, value_valid_until, labels
-         FROM variable
-         WHERE workspace_id = $1",
-        source_workspace_id,
-        target_workspace_id,
-    )
-    .execute(&mut **tx)
-    .await?;
-
-    // A sealed value is bound to its secret id, not to a workspace, so the fork's copy opens with
-    // the same shares. Join requests stay with the source.
-    sqlx::query!(
-        "INSERT INTO sealed_secret_share (workspace_id, path, email, key_version, wrapped_key, shared_by, created_at)
-         SELECT $2, path, email, key_version, wrapped_key, shared_by, created_at
-         FROM sealed_secret_share
-         WHERE workspace_id = $1",
+        "WITH copied AS (
+             INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms, account, is_oauth, expires_at, value_valid_until, labels)
+             SELECT $2, path, value, is_secret, description, extra_perms, account, is_oauth, expires_at, value_valid_until, labels
+             FROM variable
+             WHERE workspace_id = $1
+             RETURNING path
+         )
+         INSERT INTO sealed_secret_share (workspace_id, path, email, key_version, wrapped_key, shared_by, created_at)
+         SELECT $2, s.path, s.email, s.key_version, s.wrapped_key, s.shared_by, s.created_at
+         FROM sealed_secret_share s JOIN copied c ON c.path = s.path
+         WHERE s.workspace_id = $1",
         source_workspace_id,
         target_workspace_id,
     )
