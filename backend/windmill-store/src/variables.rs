@@ -1693,8 +1693,8 @@ async fn update_variable(
         && ns.value.as_deref() == Some(old.value.as_str())
         && ns.sealed_shares.is_none()
         && ns.is_secret != Some(false);
-    // Sealing a secret an external backend held leaves its plaintext there: it goes once the
-    // sealed value is committed.
+    // Sealing a secret an external backend held leaves its plaintext there: it is deleted under
+    // the row lock before the seal commits.
     let mut sealed_over_backend_entry = false;
     if let Some(nvalue) = ns.value.clone().filter(|_| !unchanged_sealed) {
         let is_secret = ns.is_secret.unwrap_or(old.is_secret);

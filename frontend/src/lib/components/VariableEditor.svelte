@@ -345,10 +345,8 @@
 				decryptSecret: false,
 				getDraft: true
 			}).then((v) => {
-				if (v.is_secret && isSealed(v.value)) {
-					sealedIn[ws] = true
-					return
-				}
+				sealedIn[ws] = v.is_secret && isSealed(v.value)
+				if (sealedIn[ws]) return
 				// `.draft` already holds the editor's `VariableState` shape.
 				const savedDraftState = (v as any).draft as VariableState | undefined
 				// Deployed baseline as the dirty-check reference, so the banner
@@ -390,6 +388,7 @@
 		existedInitially = {}
 		extraPerms = {}
 		oauthLinked = {}
+		sealedIn = {}
 		pathError = ''
 		acting.forgetFailures()
 	}
