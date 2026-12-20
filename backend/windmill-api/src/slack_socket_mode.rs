@@ -149,8 +149,8 @@ async fn configured_apps(db: &DB, warned: &mut HashSet<String>) -> anyhow::Resul
 async fn keep_connected(db: DB, app: App) {
     let mut backoff = Duration::from_secs(1);
     loop {
-        match connect_once(&db, &app).await {
-            Ok(()) => backoff = Duration::from_secs(1),
+        match connect_once(&db, &app, &mut backoff).await {
+            Ok(()) => {}
             Err(e) => {
                 tracing::error!(
                     "Slack Socket Mode: connection failed, retrying in {}s: {e:#}",
@@ -178,8 +178,9 @@ struct Envelope {
     reason: Option<String>,
 }
 
-/// One connection, until Slack asks to reconnect (`Ok`) or it fails.
-async fn connect_once(db: &DB, app: &App) -> anyhow::Result<()> {
+/// One connection, until Slack asks to reconnect (`Ok`) or it fails. `backoff` restarts from 1s
+/// once Slack greets the connection, so only consecutive failed attempts lengthen the wait.
+async fn connect_once(db: &DB, app: &App, backoff: &mut Duration) -> anyhow::Result<()> {
     let open: OpenResponse = HTTP_CLIENT
         .post(slack_api_url("apps.connections.open"))
         .bearer_auth(&app.app_token)
@@ -227,6 +228,7 @@ async fn connect_once(db: &DB, app: &App) -> anyhow::Result<()> {
                 match envelope.r#type.as_str() {
                     "hello" => {
                         tracing::info!("Slack Socket Mode: connected");
+                        *backoff = Duration::from_secs(1);
                         windmill_common::feature_usage::log_feature_usage(
                             "slack_socket_mode",
                             "connected",
@@ -254,7 +256,10 @@ async fn connect_once(db: &DB, app: &App) -> anyhow::Result<()> {
                         let (db, secret, kind, ack_tx) =
                             (db.clone(), app.signing_secret.clone(), kind.to_string(), ack_tx.clone());
                         tokio::spawn(async move {
-                            let response = dispatch(&db, &secret, &kind, payload).await;
+                            let Some(response) = dispatch(&db, &secret, &kind, payload).await
+                            else {
+                                return;
+                            };
                             let mut ack = json!({ "envelope_id": envelope_id });
                             if let Some(response) = response {
                                 ack["payload"] = response;
@@ -270,8 +275,10 @@ async fn connect_once(db: &DB, app: &App) -> anyhow::Result<()> {
 }
 
 /// Serves one delivery with the handler of the request URL Slack would have POSTed it to, and
-/// returns what to send back with its acknowledgement.
-async fn dispatch(db: &DB, secret: &str, kind: &str, payload: Value) -> Option<Value> {
+/// returns what to send back with its acknowledgement, or `None` to send none. A failed delivery
+/// must stay unacknowledged, as the HTTP handler's error status would leave it: Slack then
+/// retries an event, and shows an interaction (a modal submission included) as failed.
+async fn dispatch(db: &DB, secret: &str, kind: &str, payload: Value) -> Option<Option<Value>> {
     let result = match kind {
         // Slack posts interactivity form-encoded, the JSON in its `payload` field.
         "interactive" => {
@@ -302,16 +309,20 @@ async fn dispatch(db: &DB, secret: &str, kind: &str, payload: Value) -> Option<V
                 })
                 .unwrap_or_default();
             let body = form_encode(&fields);
-            return Some(
+            // Slack never retries a command: its error is the reply, as over HTTP.
+            return Some(Some(
                 json!({ "text": command(db, secret, body).await.unwrap_or_else(|e| e.to_string()) }),
-            );
+            ));
         }
         _ => Ok(None),
     };
-    result.unwrap_or_else(|e| {
-        tracing::warn!("Slack Socket Mode: {kind} delivery failed: {e}");
-        None
-    })
+    match result {
+        Ok(response) => Some(response),
+        Err(e) => {
+            tracing::warn!("Slack Socket Mode: {kind} delivery failed: {e}");
+            None
+        }
+    }
 }
 
 #[cfg(feature = "private")]

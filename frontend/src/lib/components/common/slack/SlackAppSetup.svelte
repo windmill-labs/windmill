@@ -4,6 +4,7 @@
 	import CopyableCodeBlock from '$lib/components/details/CopyableCodeBlock.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
 	import { slackAppManifest } from './slackAppManifest'
+	import { isCloudHosted } from '$lib/cloud'
 
 	let socketMode = $state(false)
 </script>
@@ -18,15 +19,17 @@
 			>Windmill docs <ExternalLink size={12} class="inline-block" /></a
 		>.
 	</span>
-	<Toggle
-		bind:checked={socketMode}
-		size="xs"
-		options={{
-			right: 'Slack cannot reach this instance (Socket Mode)',
-			rightTooltip:
-				'Windmill opens the connection to Slack instead of receiving requests from it. After creating the app, generate an app-level token with the connections:write scope under Basic Information, and set it here as the app-level token.'
-		}}
-	/>
+	{#if !isCloudHosted()}
+		<Toggle
+			bind:checked={socketMode}
+			size="xs"
+			options={{
+				right: 'Slack cannot reach this instance (Socket Mode)',
+				rightTooltip:
+					'Windmill opens the connection to Slack instead of receiving requests from it. After creating the app, generate an app-level token with the connections:write scope under Basic Information, and set it here as the app-level token.'
+			}}
+		/>
+	{/if}
 	<div class="flex flex-col max-h-80 [&>div]:min-h-0">
 		<CopyableCodeBlock
 			code={slackAppManifest(window.location.origin, socketMode)}

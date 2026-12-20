@@ -1710,9 +1710,11 @@
 		}))
 	)
 	const visibleSections = $derived(sectionGroups.flatMap((g) => g.items))
-	const searchableItems = $derived(buildWorkspaceSearchableItems(sectionGroups, {
+	const searchableItems = $derived(
+		buildWorkspaceSearchableItems(sectionGroups, {
 			eeFork: showDeployToTab && !!$enterpriseLicense
-		}))
+		})
+	)
 	let scrollTimeout: ReturnType<typeof setTimeout> | undefined
 	let highlightTimeout: ReturnType<typeof setTimeout> | undefined
 	let highlighted: Element | undefined
@@ -2133,35 +2135,37 @@
 														agents; recommended for <code>/windmill</code> commands.</div
 													>
 												</div>
-												<div class="flex flex-col gap-1">
-													<div class="text-xs text-primary font-normal"
-														>App-level token (Socket Mode)</div
-													>
-													<div class="flex gap-2">
-														<TextInput
-															inputProps={{
-																type: 'password',
-																placeholder: slackAppTokenSet
-																	? '••••••••••••••••••••••••••••••••'
-																	: 'xapp-...'
-															}}
-															bind:value={slackAppToken}
-														/>
-														<Button
-															unifiedSize="md"
-															variant="default"
-															onclick={() => saveSlackAppToken()}
-															disabled={!slackAppToken.trim() && !slackAppTokenSet}
+												{#if !isCloudHosted()}
+													<div class="flex flex-col gap-1">
+														<div class="text-xs text-primary font-normal"
+															>App-level token (Socket Mode)</div
 														>
-															{slackAppToken.trim() || !slackAppTokenSet ? 'Save' : 'Remove'}
-														</Button>
+														<div class="flex gap-2">
+															<TextInput
+																inputProps={{
+																	type: 'password',
+																	placeholder: slackAppTokenSet
+																		? '••••••••••••••••••••••••••••••••'
+																		: 'xapp-...'
+																}}
+																bind:value={slackAppToken}
+															/>
+															<Button
+																unifiedSize="md"
+																variant="default"
+																onclick={() => saveSlackAppToken()}
+																disabled={!slackAppToken.trim() && !slackAppTokenSet}
+															>
+																{slackAppToken.trim() || !slackAppTokenSet ? 'Save' : 'Remove'}
+															</Button>
+														</div>
+														<div class="text-2xs text-hint"
+															>Only when Slack cannot reach this instance. Windmill then connects to
+															Slack instead, and the app must have Socket Mode on. Needs the signing
+															secret.</div
+														>
 													</div>
-													<div class="text-2xs text-hint"
-														>Only when Slack cannot reach this instance. Windmill then connects to
-														Slack instead, and the app must have Socket Mode on. Needs the signing
-														secret.</div
-													>
-												</div>
+												{/if}
 											{:else if slackAppType === 'workspace'}
 												<div class="flex flex-col gap-6">
 													<label class="flex flex-col gap-1">
@@ -2230,7 +2234,10 @@
 										{/snippet}
 									</ConnectionSection>
 									{#if slack_team_name && slackBotTokenReaders.current?.length}
-										<Alert type="warning" title="The Slack bot token is shared beyond Windmill's own groups">
+										<Alert
+											type="warning"
+											title="The Slack bot token is shared beyond Windmill's own groups"
+										>
 											The <a href="/folders#f/slack_bot">slack_bot</a> folder, which holds this
 											workspace's Slack bot token, is also shared with
 											{slackBotTokenReaders.current.join(', ')}. Remove them from the folder unless
