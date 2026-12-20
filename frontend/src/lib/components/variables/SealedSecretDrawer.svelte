@@ -174,12 +174,14 @@
 			onChange?.()
 		})
 
-	async function shareWith(emails: string[]) {
+	// Shared to the key whose fingerprint was shown, not to one looked up again.
+	async function shareWith(recipients: Recipient[]) {
 		const e = parseEnvelope(secret!.value)
 		const dk = await dataKey()
 		const shares = await Promise.all(
-			emails.map((m) => wrapDataKey(dk, recipient(m), e.secretId, e.keyVersion))
+			recipients.map((r) => wrapDataKey(dk, r, e.secretId, e.keyVersion))
 		)
+		const emails = recipients.map((r) => r.email)
 		await VariableService.shareSealedSecret({
 			workspace: workspace,
 			path,
@@ -196,8 +198,11 @@
 		run(async () => {
 			const e = parseEnvelope(secret!.value)
 			const plaintext = await decryptValue(secret!.value, await dataKey())
-			const remaining = currentHolders.map((h) => h.email).filter((h) => h != email)
-			const sealed = await sealNew(plaintext, remaining.map(recipient), {
+			// Holders who left the workspace cannot be shared with again, and lose it here too.
+			const remaining = currentHolders.filter(
+				(h) => h.email != email && (h.email == me || memberByEmail[h.email])
+			)
+			const sealed = await sealNew(plaintext, remaining, {
 				secretId: e.secretId,
 				keyVersion: e.keyVersion
 			})
@@ -370,7 +375,7 @@
 									<Button
 										unifiedSize="xs"
 										loading={busy}
-										onClick={() => run(() => shareWith([r.email]))}
+										onClick={() => run(() => shareWith([r]))}
 									>
 										Share
 									</Button>
@@ -400,7 +405,7 @@
 								startIcon={{ icon: UserPlus }}
 								disabled={toAdd.length == 0}
 								loading={busy}
-								onClick={() => run(() => shareWith(toAdd))}
+								onClick={() => run(() => shareWith(toAdd.map(recipient)))}
 							>
 								Share
 							</Button>

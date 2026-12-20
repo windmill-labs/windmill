@@ -16,7 +16,7 @@ use windmill_common::workspaces::{check_deploy_rules, operator_can_draft, RuleCh
 use crate::deploy_rules::check_runtime_write_deploy_rules;
 use crate::secret_backend_ext::{
     check_external_ref, delete_secret_from_backend, get_secret_value, http_store_rename_error,
-    is_external_ref_value, is_external_stored_value, is_http_store_stored_value, is_vault_stored_value, parse_external_ref,
+    get_secret_backend, is_external_ref_value, is_http_store_stored_value, is_vault_backend_configured, is_vault_stored_value, parse_external_ref,
     rename_vault_secret, resolves_externally, store_managed_secret_value, store_secret_value,
 };
 use windmill_common::utils::{
@@ -751,10 +751,6 @@ fn validate_already_encrypted_secret(path: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Creating, repointing or removing an `$external:` reference takes a workspace
-/// admin. Every reference resolves with the instance's one store identity, so
-/// the allow-list cannot tell users apart: any writer could point a variable at
-/// a secret under an allowed prefix and read it.
 /// Deletes the backend entry a sealed value replaced, holding the variable's row lock and only
 /// while the sealed value is still the one stored: a concurrent write that put a new value in the
 /// backend since then holds the lock while it writes there, and is not undone.
@@ -765,6 +761,12 @@ async fn delete_backend_entry_under_seal(
     path: &str,
     sealed: &str,
 ) -> Result<()> {
+    // A read-only store holds nothing Windmill wrote, and has nothing to delete.
+    if !is_vault_backend_configured(db).await?
+        || get_secret_backend(db).await?.backend_name() == "http_store"
+    {
+        return Ok(());
+    }
     let mut tx = db.begin().await?;
     let current: Option<String> = sqlx::query_scalar(
         "SELECT value::text FROM variable WHERE workspace_id = $1 AND path = $2 FOR UPDATE",
@@ -780,6 +782,10 @@ async fn delete_backend_entry_under_seal(
     Ok(())
 }
 
+/// Creating, repointing or removing an `$external:` reference takes a workspace
+/// admin. Every reference resolves with the instance's one store identity, so
+/// the allow-list cannot tell users apart: any writer could point a variable at
+/// a secret under an allowed prefix and read it.
 fn check_external_ref_change(
     is_admin: bool,
     old_ref: Option<&str>,
@@ -1654,7 +1660,7 @@ async fn update_variable(
     // the caller may write it; the lock also keeps a refresh of an account this update unlinks
     // from landing its token after this one (see `replace_variable_account`).
     let old = sqlx::query!(
-        "SELECT value::text AS \"value!\", is_secret FROM variable
+        "SELECT value::text AS \"value!\", is_secret, account FROM variable
          WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
         path,
         w_id
@@ -1725,8 +1731,18 @@ async fn update_variable(
             if new_sealed {
                 // Replacing a reference is an admin's call, whatever replaces it.
                 check_external_ref_change(authed.is_admin, old_ref, None)?;
+                // A refresh would write its token over the sealed value.
+                if old.account.is_some() && !ns.unlink_account {
+                    return Err(Error::BadRequest(format!(
+                        "Variable {path} is refreshed through an OAuth account: unlink it to seal \
+                         the variable"
+                    )));
+                }
+                // A secret migrated to a backend keeps its database value, so the entry is
+                // looked for whatever the old value was, unless it was never Windmill's.
                 if old.is_secret
-                    && is_external_stored_value(&old.value)
+                    && !old_sealed
+                    && old_ref.is_none()
                     && !is_http_store_stored_value(&old.value)
                 {
                     sealed_over_backend_entry = Some(nvalue.clone());

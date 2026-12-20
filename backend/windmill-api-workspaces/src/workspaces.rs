@@ -8968,6 +8968,14 @@ async fn clone_variables(
     source_workspace_id: &str,
     target_workspace_id: &str,
 ) -> Result<()> {
+    // A rotation rewrites a sealed value and its shares together: the source's sealed rows are
+    // locked so both copies below come from the same key version.
+    sqlx::query!(
+        "SELECT path FROM variable WHERE workspace_id = $1 AND value LIKE '$sealed:%' FOR SHARE",
+        source_workspace_id,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
     // Dispatch markers are not copied, so the fork re-arms its own handler.
     sqlx::query!(
         "INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms, account, is_oauth, expires_at, value_valid_until, labels)

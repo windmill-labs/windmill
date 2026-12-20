@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT value::text AS \"value!\", is_secret FROM variable\n         WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
+  "query": "SELECT value::text AS \"value!\", is_secret, account FROM variable\n         WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
   "describe": {
     "columns": [
       {
@@ -12,6 +12,11 @@
         "ordinal": 1,
         "name": "is_secret",
         "type_info": "Bool"
+      },
+      {
+        "ordinal": 2,
+        "name": "account",
+        "type_info": "Int4"
       }
     ],
     "parameters": {
@@ -22,8 +27,9 @@
     },
     "nullable": [
       null,
-      false
+      false,
+      true
     ]
   },
-  "hash": "5a8ecccb1af2bc2d08b2961217d13c993c3fe936defd8ffdf25c915fdc5c0999"
+  "hash": "fd28d764284905f876b1923b593a2547178be0987df115511163f22e9024850a"
 }

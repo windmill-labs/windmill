@@ -32636,12 +32636,15 @@ components:
             type: object
             properties:
               email: {type: string}
+              public_key:
+                type: string
+                description: The holder's current public key, unpadded base64url
               current:
                 type: boolean
                 description: Whether the share is for the current key version
               shared_by: {type: string}
               created_at: {type: string, format: date-time}
-            required: [email, current, shared_by, created_at]
+            required: [email, public_key, current, shared_by, created_at]
         join_requests:
           type: array
           items:

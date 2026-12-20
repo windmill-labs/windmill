@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT email, key_version, wrapped_key, shared_by, created_at FROM sealed_secret_share\n         WHERE workspace_id = $1 AND path = $2 ORDER BY created_at",
+  "query": "SELECT s.email, s.key_version, s.wrapped_key, s.shared_by, s.created_at, k.public_key\n         FROM sealed_secret_share s JOIN user_encryption_key k ON k.email = s.email\n         WHERE s.workspace_id = $1 AND s.path = $2 ORDER BY s.created_at",
   "describe": {
     "columns": [
       {
@@ -27,6 +27,11 @@
         "ordinal": 4,
         "name": "created_at",
         "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 5,
+        "name": "public_key",
+        "type_info": "Bytea"
       }
     ],
     "parameters": {
@@ -40,8 +45,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "142cfe18fd33eebd6d4a656a9d2cdbc338c4b30851ac43142e03d36aef4ea246"
+  "hash": "e7cf7b31304156d9462af5052b04d9c48837e76e3b854e0ec1892931441ea390"
 }
