@@ -127,6 +127,10 @@
 	import { workspaceIsFork } from '$lib/utils/workspaceHierarchy'
 	import CollapseLink from '$lib/components/CollapseLink.svelte'
 	import SlackAppSetup from '$lib/components/common/slack/SlackAppSetup.svelte'
+	import {
+		SLACK_SOCKET_MODE_LABEL,
+		SLACK_SOCKET_MODE_TOOLTIP
+	} from '$lib/components/common/slack/slackAppManifest'
 	import { validateWebhookUrl, validateEncryptionKey } from '$lib/validators/workspaceSettings'
 	import DataTableSettings, {
 		convertDataTableSettingsFromBackend,
@@ -223,6 +227,9 @@
 	let slackSigningSecretSet: boolean = $state(false)
 	let slackAppToken: string = $state('')
 	let slackAppTokenSet: boolean = $state(false)
+	// Socket Mode is on while an app-level token is saved, or once switched on during setup.
+	let slackSocketModeChoice: boolean | undefined = $state(undefined)
+	let slackSocketMode = $derived(slackSocketModeChoice ?? slackAppTokenSet)
 	const slackAgentsStatus = resource(
 		() => (slackAgents ? $workspaceStore : undefined),
 		async (workspace) =>
@@ -1134,6 +1141,14 @@
 		}
 	}
 
+	async function setSlackSocketMode(on: boolean): Promise<void> {
+		slackSocketModeChoice = on
+		slackAppToken = ''
+		if (!on && slackAppTokenSet) {
+			await saveSlackAppToken()
+		}
+	}
+
 	async function deleteSlackOAuthConfig(confirmed = false): Promise<void> {
 		if (!$workspaceStore) return
 		if (!confirmed) {
@@ -1158,6 +1173,7 @@
 			slackOAuthConfigLoaded = false
 			slackSigningSecretSet = false
 			slackAppTokenSet = false
+			slackSocketModeChoice = undefined
 			await loadSettings()
 			sendUserToast('Workspace Slack app deleted')
 		} catch (e) {
@@ -2137,33 +2153,40 @@
 												</div>
 												{#if !isCloudHosted()}
 													<div class="flex flex-col gap-1">
-														<div class="text-xs text-primary font-normal"
-															>App-level token (Socket Mode)</div
-														>
-														<div class="flex gap-2">
-															<TextInput
-																inputProps={{
-																	type: 'password',
-																	placeholder: slackAppTokenSet
-																		? '••••••••••••••••••••••••••••••••'
-																		: 'xapp-...'
-																}}
-																bind:value={slackAppToken}
-															/>
-															<Button
-																unifiedSize="md"
-																variant="default"
-																onclick={() => saveSlackAppToken()}
-																disabled={!slackAppToken.trim() && !slackAppTokenSet}
+														<Toggle
+															bind:checked={() => slackSocketMode, setSlackSocketMode}
+															size="xs"
+															options={{
+																right: SLACK_SOCKET_MODE_LABEL,
+																rightTooltip: SLACK_SOCKET_MODE_TOOLTIP
+															}}
+														/>
+														{#if slackSocketMode}
+															<div class="text-xs text-primary font-normal">App-level token</div>
+															<div class="flex gap-2">
+																<TextInput
+																	inputProps={{
+																		type: 'password',
+																		placeholder: slackAppTokenSet
+																			? '••••••••••••••••••••••••••••••••'
+																			: 'xapp-...'
+																	}}
+																	bind:value={slackAppToken}
+																/>
+																<Button
+																	unifiedSize="md"
+																	variant="default"
+																	onclick={() => saveSlackAppToken()}
+																	disabled={!slackAppToken.trim()}
+																>
+																	Save
+																</Button>
+															</div>
+															<div class="text-2xs text-hint"
+																>Generated under Basic Information in the Slack app's settings, with
+																the <code>connections:write</code> scope.</div
 															>
-																{slackAppToken.trim() || !slackAppTokenSet ? 'Save' : 'Remove'}
-															</Button>
-														</div>
-														<div class="text-2xs text-hint"
-															>Only when Slack cannot reach this instance. Windmill then connects to
-															Slack instead, and the app must have Socket Mode on. Needs the signing
-															secret.</div
-														>
+														{/if}
 													</div>
 												{/if}
 											{:else if slackAppType === 'workspace'}
@@ -2205,8 +2228,19 @@
 														>
 													</label>
 
+													{#if !isCloudHosted()}
+														<Toggle
+															bind:checked={() => slackSocketMode, setSlackSocketMode}
+															size="xs"
+															options={{
+																right: SLACK_SOCKET_MODE_LABEL,
+																rightTooltip: SLACK_SOCKET_MODE_TOOLTIP
+															}}
+														/>
+													{/if}
+
 													<CollapseLink text="Instructions">
-														<SlackAppSetup />
+														<SlackAppSetup socketMode={slackSocketMode} />
 													</CollapseLink>
 
 													<div class="pt-2">

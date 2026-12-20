@@ -1,3 +1,7 @@
+export const SLACK_SOCKET_MODE_LABEL = 'Slack cannot reach this instance (Socket Mode)'
+export const SLACK_SOCKET_MODE_TOOLTIP =
+	'Windmill opens the connection to Slack instead of receiving requests from it, so the instance needs no public URL. The Slack app must have Socket Mode on, and the signing secret is still needed. Switching this off removes the app-level token.'
+
 /** Requested on top of the usual ones when a workspace connects with AI agents enabled. */
 export const SLACK_AGENT_SCOPES = ['users:read', 'users:read.email', 'channels:read']
 
