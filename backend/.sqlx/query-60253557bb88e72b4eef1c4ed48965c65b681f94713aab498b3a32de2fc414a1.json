@@ -1,0 +1,58 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, credential_id, prf_salt, wrapped_private_key, algorithm, name, created_at\n         FROM user_passkey WHERE email = $1 ORDER BY created_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "credential_id",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 2,
+        "name": "prf_salt",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 3,
+        "name": "wrapped_private_key",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 4,
+        "name": "algorithm",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 5,
+        "name": "name",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 6,
+        "name": "created_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "60253557bb88e72b4eef1c4ed48965c65b681f94713aab498b3a32de2fc414a1"
+}

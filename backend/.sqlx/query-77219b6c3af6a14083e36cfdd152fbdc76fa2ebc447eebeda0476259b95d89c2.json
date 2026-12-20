@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO user_passkey\n            (email, credential_id, public_key, algorithm, prf_salt, wrapped_private_key, name)\n         VALUES ($1, $2, $3, $4, $5, $6, $7)\n         ON CONFLICT (credential_id) DO NOTHING\n         RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Bytea",
+        "Bytea",
+        "Int4",
+        "Bytea",
+        "Bytea",
+        "Varchar"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "77219b6c3af6a14083e36cfdd152fbdc76fa2ebc447eebeda0476259b95d89c2"
+}
