@@ -10,6 +10,7 @@
 	import TriggersWrapperV2 from './TriggersWrapper.svelte'
 	import {
 		standaloneTriggerDraftKind,
+		triggerIconMapMono,
 		triggerKindLabels,
 		triggerTypeToCaptureKind,
 		type TriggerType,
@@ -39,6 +40,7 @@
 	import Alert from '../common/alert/Alert.svelte'
 	import type { FlowEditorContext } from '../flows/types'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { FLOW_OVERVIEW_ID } from '../graph/selectionUtils.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -60,6 +62,11 @@
 		onDeployTrigger?: (trigger: Trigger) => void
 		/** A flow in chat mode: its webhook examples then name a conversation. */
 		chatMode?: boolean
+		/**
+		 * Only the open trigger, for a flow whose Flow details lists its triggers: the panel's way
+		 * back leads there, and closing the trigger goes back there too.
+		 */
+		noList?: boolean
 	}
 
 	let {
@@ -78,7 +85,8 @@
 		noCapture = false,
 		isEditor = true,
 		onDeployTrigger,
-		chatMode = false
+		chatMode = false,
+		noList = false
 	}: Props = $props()
 
 	let config: Record<string, any> = $state({})
@@ -177,6 +185,11 @@
 		}
 
 		triggersState.deleteTrigger(triggersCount, triggerIndex)
+		if (noList) backToFlowDetails()
+	}
+
+	function backToFlowDetails() {
+		flowEditorContext?.selectionManager.selectId(FLOW_OVERVIEW_ID, { openPanel: true })
 	}
 
 	async function handleUpdate(trigger: number | undefined, path: string) {
@@ -269,6 +282,7 @@
 			(t) => t.path === path && t.type === triggerType
 		)
 		loading = false
+		if (noList && triggersState.selectedTriggerIndex === -1) backToFlowDetails()
 
 		onDeployTrigger?.({ type: triggerType, id: triggerId, path: triggerPath })
 	}
@@ -320,8 +334,8 @@
 	)
 
 	const selected = $derived(triggersState.selectedTrigger)
-	const showList = $derived(wide || !selected)
-	const showCrumbs = $derived(!!selected && !wide)
+	const showList = $derived(!noList && (wide || !selected))
+	const showCrumbs = $derived(!noList && !!selected && !wide)
 	const captureKind = $derived.by(() => {
 		if (!selected || noCapture || cloudDisabled) return undefined
 		if (selected.type === 'schedule' || selected.type === 'poll') return undefined
@@ -363,12 +377,20 @@
 	{/if}
 	<FlowCard
 		{noEditor}
-		title={showCrumbs ? undefined : 'Triggers'}
+		title={showCrumbs || (noList && selected) ? undefined : 'Triggers'}
 		subtitle={selected ? undefined : subtitle}
 		subtitleDocLink={help}
 	>
 		{#snippet header()}
-			{#if showCrumbs}
+			{#if noList && selected}
+				{@const Icon = triggerIconMapMono[selected.type]}
+				<div class="mr-auto flex min-w-0 items-center gap-2 pr-2">
+					<Icon size={16} class="shrink-0 text-secondary" />
+					<span class="truncate text-sm font-semibold text-emphasis">
+						{triggerKindLabels[selected.type]}
+					</span>
+				</div>
+			{:else if showCrumbs}
 				{@render crumbs()}
 			{/if}
 		{/snippet}
@@ -399,7 +421,7 @@
 				</div>
 			{/if}
 
-			{#if selected}
+			{#if selected || (noList && loading)}
 				<div class="min-w-0 grow overflow-auto px-4 pt-2 pb-8" style="scrollbar-gutter: stable">
 					{#if noEditor && showCrumbs}
 						<div class="flex pb-2">{@render crumbs()}</div>
@@ -408,7 +430,7 @@
 						<div
 							class="animate-skeleton dark:bg-frost-900/50 [animation-delay:1000ms] h-full w-full"
 						></div>
-					{:else}
+					{:else if selected}
 						{#key [renderCount, triggersState.selectedTriggerIndex].join('-')}
 							<div
 								class="flex flex-col gap-8"
@@ -485,6 +507,8 @@
 						{/key}
 					{/if}
 				</div>
+			{:else if noList}
+				<p class="px-4 py-2 text-xs text-secondary">Flow details lists this flow's triggers.</p>
 			{/if}
 		</div>
 	</FlowCard>

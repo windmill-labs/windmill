@@ -1437,6 +1437,7 @@
 			noCapture={true}
 			isEditor={false}
 			chatMode={chatInputEnabled}
+			noList={editorLayout}
 		/>
 	{/if}
 {/snippet}

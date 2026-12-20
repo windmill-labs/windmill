@@ -13,6 +13,7 @@
 	import { Button } from '$lib/components/common'
 	import type { GraphEventHandlers, SimplifiableFlow } from '../../graphBuilder.svelte'
 	import { getGraphContext } from '../../graphContext'
+	import { openTrigger } from '$lib/components/flows/testing/flowTriggers'
 
 	interface Props {
 		data: {
@@ -69,9 +70,12 @@
 				label="Check for new events"
 				selectable={true}
 				id={'Trigger'}
-				on:select={(e) => {
-					data?.eventHandlers?.select(e.detail)
-				}}
+				on:select={() =>
+					openTrigger(
+						(id, options) => data?.eventHandlers?.select(id, options),
+						{ triggersState },
+						triggersState.triggers.findIndex((t) => t.isPrimary)
+					)}
 				{colorClasses}
 			>
 				{#if primary || $triggersCount?.primary_schedule}

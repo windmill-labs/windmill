@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { getContext, tick } from 'svelte'
+	import { getContext } from 'svelte'
 	import {
 		Calendar,
 		ChevronRight,
@@ -27,15 +27,19 @@
 	import { flowDeploymentChanges } from '../flowDeploymentDiff'
 	import type { FlowEditorContext } from '../types'
 	import { flowRunAs } from './flowRunAs'
+	import { openTrigger } from './flowTriggers'
 
 	const { flowStore, pathStore, overview, selectionManager, customUi, detailPage } =
 		getContext<FlowEditorContext>('FlowEditorContext')
 	const { triggersState, triggersCount } = getContext<TriggerContext>('TriggerContext')
 	const user = useOperatingUser()
 	const role = useRoleCapabilities()
-	// Past this many, the rest are one click away in the triggers panel.
+	// Past this many, the rest unfold here: the triggers panel shows one trigger, not a list.
 	const SHOWN_TRIGGERS = 5
-	const shownTriggers = $derived(triggersState.triggers.slice(0, SHOWN_TRIGGERS))
+	let allTriggers = $state(false)
+	const shownTriggers = $derived(
+		allTriggers ? triggersState.triggers : triggersState.triggers.slice(0, SHOWN_TRIGGERS)
+	)
 	const identity = $derived(
 		customUi.settingsPanel !== false && $role.run && user.current
 			? flowRunAs(user.current, flowStore.val, overview?.deployedFlow())
@@ -60,14 +64,12 @@
 		return pending ? `Draft changes · v${version}` : `Version ${version}`
 	})
 
-	async function openTrigger(index: number | undefined) {
-		selectionManager.selectId('Trigger', { openPanel: true })
-		await tick()
-		triggersState.selectedTriggerIndex = index
+	function open(index: number) {
+		openTrigger((id, options) => selectionManager.selectId(id, options), { triggersState }, index)
 	}
 
 	function addTrigger(type: TriggerType) {
-		openTrigger(triggersState.addDraftTrigger(triggersCount, type))
+		open(triggersState.addDraftTrigger(triggersCount, type))
 	}
 </script>
 
@@ -106,7 +108,7 @@
 						startIcon={{ icon: triggerIconMapMono[trigger.type], classes: 'text-secondary' }}
 						endIcon={{ icon: ChevronRight, classes: 'text-secondary' }}
 						title={[triggerKindLabels[trigger.type], description].filter(Boolean).join(' · ')}
-						onClick={() => openTrigger(index)}
+						onClick={() => open(index)}
 					>
 						<span class="flex min-w-0 grow items-center gap-1 text-left text-primary">
 							<!-- The kind stays whole; the description gives way. -->
@@ -120,7 +122,7 @@
 					</Button>
 				</li>
 			{/each}
-			{#if triggersState.triggers.length > SHOWN_TRIGGERS}
+			{#if !allTriggers && triggersState.triggers.length > SHOWN_TRIGGERS}
 				<li>
 					<Button
 						variant="subtle"
@@ -128,9 +130,9 @@
 						wrapperClasses="w-full"
 						btnClasses="w-full justify-start px-1 h-7 font-normal text-secondary"
 						startIcon={{ icon: Ellipsis }}
-						onClick={() => openTrigger(undefined)}
+						onClick={() => (allTriggers = true)}
 					>
-						View all {triggersState.triggers.length} triggers
+						Show {triggersState.triggers.length - SHOWN_TRIGGERS} more
 					</Button>
 				</li>
 			{/if}

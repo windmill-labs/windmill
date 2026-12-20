@@ -218,6 +218,7 @@
 		schema={flowStore.val.schema}
 		{onDeployTrigger}
 		chatMode={!!flowStore.val.value.chat_input_enabled}
+		noList={!!testSession}
 	/>
 {:else if selectedId?.startsWith('subflow:')}
 	<ExpandedSubflowStep

@@ -6,7 +6,33 @@ import {
 	type Trigger
 } from '$lib/components/triggers/utils'
 import type { TriggerContext } from '$lib/components/triggers'
-import type { SelectionManager } from '$lib/components/graph/selectionUtils.svelte'
+import {
+	FLOW_OVERVIEW_ID,
+	type SelectIntentOptions,
+	type SelectionManager
+} from '$lib/components/graph/selectionUtils.svelte'
+
+/** Opens one trigger in the panel. Flow details lists them all, so with none to open it opens
+ *  Flow details: the triggers panel shows one trigger and has no list of its own. */
+export async function openTrigger(
+	select: (id: string, options: SelectIntentOptions) => void,
+	{ triggersState }: Pick<TriggerContext, 'triggersState'>,
+	index: number | undefined
+): Promise<void> {
+	if (index === undefined || index === -1) {
+		select(FLOW_OVERVIEW_ID, { openPanel: true })
+		return
+	}
+	select('Trigger', { openPanel: true })
+	await tick()
+	triggersState.selectedTriggerIndex = index
+}
+
+/** The trigger a click on how the flow starts opens: the one it names, when it names one. */
+export function startTriggerIndex(triggers: Trigger[], deployed: boolean): number | undefined {
+	const added = addedTriggers(triggers, deployed)
+	return added.length === 1 ? triggers.indexOf(added[0]) : undefined
+}
 
 /** The trigger "Listen for an event" opens: the first one someone added that can receive an
  *  event, else the webhook every flow has. The CLI runs the flow directly, with nothing to receive. */
@@ -28,9 +54,11 @@ export async function listenForEvent(
 ): Promise<void> {
 	const index = listenTriggerIndex(triggersState.triggers)
 	if (index === -1) return
-	selectionManager.selectId('Trigger', { openPanel: true })
-	await tick()
-	triggersState.selectedTriggerIndex = index
+	await openTrigger(
+		(id, options) => selectionManager.selectId(id, options),
+		{ triggersState },
+		index
+	)
 	showCaptureHint.set(true)
 }
 

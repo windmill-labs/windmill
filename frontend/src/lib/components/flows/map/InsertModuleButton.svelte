@@ -28,12 +28,14 @@
 		{title}
 		{id}
 		class={[
-			'flex items-center justify-center border border-border-normal transition group-hover:bg-surface-hover',
+			'flex items-center justify-center border border-border-normal transition',
+			// The edge runs behind these: a translucent hover would let it show through.
 			showLabel
-				? 'rounded-md h-8 w-max gap-2 px-3 bg-surface text-xs font-medium text-emphasis'
+				? 'rounded-md h-8 w-max gap-2 px-3 bg-surface text-xs font-medium text-emphasis group-hover:bg-surface-secondary'
 				: graph?.compactNodes
-					? `rounded-full bg-surface text-primary ${graph.branchWidth ? 'size-6' : 'size-5'}`
-					: 'rounded-md size-5 bg-surface-secondary text-primary',
+					? // Filled and ringed with the canvas colour: the edge stops short of the circle.
+						`rounded-full bg-surface-secondary text-primary ring-4 ring-surface-secondary group-hover:text-emphasis ${graph.branchWidth ? 'size-6' : 'size-5'}`
+					: 'rounded-md size-5 bg-surface-secondary text-primary group-hover:bg-surface-hover',
 			quiet &&
 				'scale-50 opacity-0 duration-150 group-hover/insert:scale-100 group-hover/insert:opacity-100 group-focus-within/insert:scale-100 group-focus-within/insert:opacity-100 group-has-[[aria-expanded=true]]/insert:scale-100 group-has-[[aria-expanded=true]]/insert:opacity-100 [@media(hover:none)]:scale-100 [@media(hover:none)]:opacity-100'
 		]}

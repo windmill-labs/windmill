@@ -9,7 +9,13 @@
 	import Portal from '$lib/components/Portal.svelte'
 	import InsertModuleInner from '$lib/components/flows/map/InsertModuleInner.svelte'
 	import type { FlowEditorContext } from '$lib/components/flows/types'
-	import { addedTriggers, startLabel } from '$lib/components/flows/testing/flowTriggers'
+	import {
+		addedTriggers,
+		openTrigger,
+		startLabel,
+		startTriggerIndex
+	} from '$lib/components/flows/testing/flowTriggers'
+	import { FLOW_OVERVIEW_ID, type SelectIntentOptions } from '../../selectionUtils.svelte'
 	import { getTriggerInfo } from '$lib/components/runs/JobDetailFieldConfig'
 	import type { TriggerContext } from '$lib/components/triggers'
 	import AddTriggersButton from '$lib/components/triggers/AddTriggersButton.svelte'
@@ -119,8 +125,15 @@
 
 	function openTriggers() {
 		if (chat) return openInputs()
-		if (editing && triggerContext) triggerContext.triggersState.selectedTriggerIndex = undefined
-		eventHandlers.select('Trigger', { openPanel: true })
+		const select = (id: string, options: SelectIntentOptions) => eventHandlers.select(id, options)
+		const index = triggerContext ? startTriggerIndex(triggers, deployed) : undefined
+		if (!triggerContext || index === undefined) {
+			// A new flow's welcome is its overview too: leaving it puts the start panel, which
+			// lists and adds triggers, beside the graph.
+			editor?.start?.openEditor()
+			return select(FLOW_OVERVIEW_ID, { openPanel: true })
+		}
+		openTrigger(select, triggerContext, index)
 	}
 
 	function openInputs() {

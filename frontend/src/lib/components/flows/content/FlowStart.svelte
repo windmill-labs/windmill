@@ -20,7 +20,14 @@
 	import type { FlowEditorContext, FlowPanelDetachContext } from '../types'
 	import { expenseExample } from './expenseExample'
 	import type { TriggerContext } from '$lib/components/triggers'
-	import { flowTriggers } from '../testing/flowTriggers'
+	import { addedTriggers, openTrigger } from '../testing/flowTriggers'
+	import AddTriggersButton from '$lib/components/triggers/AddTriggersButton.svelte'
+	import {
+		describeTrigger,
+		triggerIconMapMono,
+		triggerKindLabels,
+		type TriggerType
+	} from '$lib/components/triggers/utils'
 	import { getFlowTestSession } from '../testing/flowTestSession.svelte'
 	import { focusInputField } from '../../schema/inputField'
 
@@ -47,10 +54,16 @@
 	const session = getFlowTestSession()
 	const scheduleLock = useScheduleLock()
 	const triggerLock = useTriggerLock()
-	const { triggersState } = getContext<TriggerContext>('TriggerContext')
-	const configured = $derived(
-		!newFlow || triggersState.triggers.some((trigger) => trigger.draftConfig)
-	)
+	const { triggersState, triggersCount } = getContext<TriggerContext>('TriggerContext')
+	const added = $derived(addedTriggers(triggersState.triggers, !newFlow))
+
+	function open(index: number) {
+		openTrigger((id, options) => selectionManager.selectId(id, options), { triggersState }, index)
+	}
+
+	function addTrigger(type: TriggerType) {
+		open(triggersState.addDraftTrigger(triggersCount, type))
+	}
 	const panel = getContext<FlowPanelDetachContext | undefined>('flowPanelDetach')
 	const ai = $derived(
 		BROWSER && window.self === window.top && $copilotInfo.enabled && !$copilotInfo.workspaceDisabled
@@ -205,30 +218,34 @@
 				</ListRow>
 			{/if}
 			{#if customUi?.triggers !== false && (!$triggerLock || !$scheduleLock)}
-				<ListRow
-					onClick={() => {
-						triggersState.selectedTriggerIndex = undefined
-						selectionManager.selectId('Trigger', { openPanel: true })
-					}}
-				>
-					{#snippet icon()}<Clock size={16} class="text-secondary" />{/snippet}
-					{#snippet title()}{configured
-							? 'Triggers'
-							: $triggerLock
-								? 'Add a schedule'
-								: 'Add a trigger'}{/snippet}
-					{#snippet subtitle()}
-						<span class="text-secondary">
-							{configured
-								? flowTriggers(triggersState.triggers, { chat: false, deployed: !newFlow })
-								: $triggerLock
+				<!-- This panel stands in for Flow details until the flow has a step, so it lists the
+				     triggers itself: the triggers panel shows one trigger, not a list. -->
+				{#each added as trigger (trigger)}
+					{@const Icon = triggerIconMapMono[trigger.type]}
+					{@const description = describeTrigger(trigger)}
+					<ListRow onClick={() => open(triggersState.triggers.indexOf(trigger))}>
+						{#snippet icon()}<Icon size={16} class="text-secondary" />{/snippet}
+						{#snippet title()}{triggerKindLabels[trigger.type]}{/snippet}
+						{#snippet subtitle()}
+							{#if description}<span class="text-secondary">{description}</span>{/if}
+						{/snippet}
+					</ListRow>
+				{/each}
+				<AddTriggersButton isEditor class="h-auto w-full" onAddDraftTrigger={addTrigger}>
+					<ListRow class="rounded-md text-left transition-colors hover:bg-surface-hover">
+						{#snippet icon()}<Clock size={16} class="text-secondary" />{/snippet}
+						{#snippet title()}{$triggerLock ? 'Add a schedule' : 'Add a trigger'}{/snippet}
+						{#snippet subtitle()}
+							<span class="text-secondary">
+								{$triggerLock
 									? 'Choose when the flow should run.'
 									: $scheduleLock
 										? 'Run when an event occurs.'
 										: 'Run on a schedule or event.'}
-						</span>
-					{/snippet}
-				</ListRow>
+							</span>
+						{/snippet}
+					</ListRow>
+				</AddTriggersButton>
 			{/if}
 		</div>
 	{/if}
