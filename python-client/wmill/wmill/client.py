@@ -886,12 +886,13 @@ class Windmill:
         """
         result = self.get(f"/w/{self.workspace}/jobs_u/completed/get_result/{job_id}")
         result_text = result.text
-        if assert_result_is_not_none and result_text is None:
-            raise Exception(f"result is None for {job_id = }")
         try:
-            return result.json()
+            parsed = result.json()
         except JSONDecodeError:
-            return result_text
+            parsed = result_text
+        if assert_result_is_not_none and parsed is None:
+            raise Exception(f"result is None for {job_id = }")
+        return parsed
 
     def get_variable(self, path: str) -> str:
         """Get a variable value by path.
