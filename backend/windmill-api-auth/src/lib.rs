@@ -539,7 +539,7 @@ pub async fn caller_credential_expiry(
     match row {
         Some(expiration) => Ok(expiration),
         // The only credentials without a row that never expire.
-        None if is_no_auth() || authed.email == windmill_common::users::SUPERADMIN_SECRET_EMAIL => {
+        None if is_no_auth() || is_superadmin_secret(SUPERADMIN_SECRET.as_deref(), token) => {
             Ok(None)
         }
         // The auth cache serves a token for a while after its row was deleted or swept at expiry.
