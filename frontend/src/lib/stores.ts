@@ -154,6 +154,8 @@ export const hubBaseUrlStore = writable<string>(DEFAULT_HUB_BASE_URL)
 // It reads as the public hub either way, which is fine for a link and wrong for anything
 // deciding what may be reported about a hub — those must treat unknown as private.
 export const hubBaseUrlKnown = writable<boolean>(false)
+// A browser URL override can point somewhere other than the server's script catalog.
+export const usesPublicHubCatalog = writable(false)
 export const wsBaseUrlStore = writable<string | undefined>(undefined)
 export const disableHubStore = writable<boolean>(false)
 // What a superadmin standing in a workspace they are not a member of needs to see it as a
