@@ -618,6 +618,45 @@ async fn update_username_in_workpsace<'c>(
     new_username: &str,
     w_id: &str,
 ) -> error::Result<()> {
+    // ---- sealed secret vault ----
+    // A sealed value is bound to its vault, not its path: the vault moves with the variables.
+    // A vault left under the new name by an earlier user goes if nothing is sealed to it. Decided
+    // first, before any external secret is renamed, which a refusal could not undo.
+    sqlx::query!(
+        "DELETE FROM sealed_vault WHERE workspace_id = $1 AND scope = 'u/' || $2
+         AND NOT EXISTS (SELECT 1 FROM variable WHERE workspace_id = $1
+                         AND starts_with(path, 'u/' || $2 || '/') AND starts_with(value, '$sealed:'))",
+        w_id,
+        new_username
+    )
+    .execute(&mut **tx)
+    .await?;
+    let moved = sqlx::query!(
+        "UPDATE sealed_vault SET scope = 'u/' || $1 WHERE scope = 'u/' || $2 AND workspace_id = $3
+         AND NOT EXISTS (SELECT 1 FROM sealed_vault WHERE workspace_id = $3 AND scope = 'u/' || $1)",
+        new_username,
+        old_username,
+        w_id
+    )
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if moved == 0
+        && sqlx::query_scalar!(
+            "SELECT EXISTS(SELECT 1 FROM sealed_vault WHERE workspace_id = $1 AND scope = 'u/' || $2)",
+            w_id,
+            old_username
+        )
+        .fetch_one(&mut **tx)
+        .await?
+        .unwrap_or(false)
+    {
+        return Err(Error::BadRequest(format!(
+            "u/{new_username} still has sealed secrets of an earlier user in {w_id}: delete them \
+             before renaming onto that name"
+        )));
+    }
+
     // ---- data table tenants ----
     // Tenants name the user, so the rename has to follow here too; a list left naming the old
     // username silently drops the access instead of moving it.
@@ -875,16 +914,6 @@ async fn update_username_in_workpsace<'c>(
         old_username,
         w_id
     ).execute(&mut **tx)
-    .await?;
-
-    // A sealed value is bound to its vault, not its path: the vault moves with the variables.
-    sqlx::query!(
-        "UPDATE sealed_vault SET scope = 'u/' || $1 WHERE scope = 'u/' || $2 AND workspace_id = $3",
-        new_username,
-        old_username,
-        w_id
-    )
-    .execute(&mut **tx)
     .await?;
 
     sqlx::query!(

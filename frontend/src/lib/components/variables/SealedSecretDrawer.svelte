@@ -128,7 +128,9 @@
 	// that takes their public key only, no passkey.
 	async function ensureVault(s: string) {
 		const v = await VariableService.getSealedVault({ workspace, path: s })
-		if (v.vault) return v.vault
+		// A vault with nothing sealed to it that the creator cannot open is replaced, which the
+		// server allows, rather than sealing a first value they could never read back.
+		if (v.vault && (v.wrapped_key || v.sealed_paths.length)) return v.vault
 		const k = requireKeys()
 		const vk = await newVaultKey(randomUUID(), 1)
 		const copy = await wrapVaultKey(vk, { email: me, public_key: k.public_key })

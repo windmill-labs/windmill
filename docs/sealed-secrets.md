@@ -68,9 +68,14 @@ by design.
   job. Moving a sealed variable to another scope is refused: it would need sealing again.
   Renaming a user, and offboarding one onto a path with no vault, move the `u/` vault with its
   variables instead; offboarding onto a path that has its own vault is refused while sealed
-  values remain. Renaming a resource into another scope is refused while it owns a sealed
-  variable. A vault whose members have all lost read access (its only member offboarded) can
-  no longer be read by anyone: its values can only be replaced, and the drawer says so.
+  values remain, and drops the user's vault when none do. Both decide this before renaming any
+  external-backend secret, which a refusal could not undo. Renaming a resource into another
+  scope is refused while it owns a sealed variable.
+- A vault with no sealed value under its scope is replaced by the next one created there: its
+  members may all have left or reset their keys, and nothing is lost. A username rename deletes
+  such a vault left under the new name. A vault whose members have all lost read access (its
+  only member offboarded) can no longer be read by anyone: its values can only be replaced, and
+  the drawer says so; once they are deleted, the next sealed secret starts a new vault.
 - Every server-side decrypt (`get_secret_value`, `get_value`, `$var:` in a job's arguments,
   exports, key rotation, secret-backend migrations) refuses or skips a sealed value through
   `sealed_secrets::is_sealed_value`; `resolves_externally` counts it as not workspace ciphertext.

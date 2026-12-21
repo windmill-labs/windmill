@@ -1102,6 +1102,46 @@ async fn offboard_user_from_workspace<'c>(
     let new_var_prefix = format!("{}/", reassign_to);
     reject_http_store_refs_under_prefix(&mut **tx, w_id, &old_var_prefix).await?;
 
+    // A sealed value is bound to its vault, not its path: the vault moves with the variables,
+    // which a target that has its own vault could not open. Decided before any external secret
+    // is renamed, which a refusal could not undo.
+    let vault_moved = sqlx::query!(
+        "UPDATE sealed_vault SET scope = $1 WHERE scope = 'u/' || $2 AND workspace_id = $3
+         AND NOT EXISTS (SELECT 1 FROM sealed_vault WHERE scope = $1 AND workspace_id = $3)",
+        reassign_to,
+        username,
+        w_id
+    )
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if vault_moved == 0 {
+        let sealed = sqlx::query_scalar!(
+            "SELECT EXISTS(SELECT 1 FROM variable WHERE workspace_id = $1
+             AND starts_with(path, 'u/' || $2 || '/') AND starts_with(value, '$sealed:'))",
+            w_id,
+            username
+        )
+        .fetch_one(&mut **tx)
+        .await?
+        .unwrap_or(false);
+        if sealed {
+            return Err(Error::BadRequest(format!(
+                "u/{username} has sealed secrets and {reassign_to} has its own vault: move or \
+                 delete them before reassigning"
+            )));
+        }
+        // Nothing is sealed to it: it would only be inherited by a later user of the name.
+        sqlx::query!(
+            "DELETE FROM sealed_vault WHERE scope = 'u/' || $1 AND workspace_id = $2",
+            username,
+            w_id
+        )
+        .execute(&mut **tx)
+        .await?;
+    }
+
+
     let vault_secrets: Vec<(String, String)> = sqlx::query!(
         r#"SELECT path, value::text AS "value!" FROM variable
            WHERE starts_with(path, 'u/' || $1 || '/')
@@ -1130,36 +1170,6 @@ async fn offboard_user_from_workspace<'c>(
         )
         .execute(&mut **tx)
         .await?;
-    }
-
-    // A sealed value is bound to its vault, not its path: the vault moves with the variables,
-    // which a target that has its own vault could not open.
-    let vault_moved = sqlx::query!(
-        "UPDATE sealed_vault SET scope = $1 WHERE scope = 'u/' || $2 AND workspace_id = $3
-         AND NOT EXISTS (SELECT 1 FROM sealed_vault WHERE scope = $1 AND workspace_id = $3)",
-        &new_prefix,
-        username,
-        w_id
-    )
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
-    if vault_moved == 0 {
-        let sealed = sqlx::query_scalar!(
-            "SELECT EXISTS(SELECT 1 FROM variable WHERE workspace_id = $1
-             AND starts_with(path, 'u/' || $2 || '/') AND starts_with(value, '$sealed:'))",
-            w_id,
-            username
-        )
-        .fetch_one(&mut **tx)
-        .await?
-        .unwrap_or(false);
-        if sealed {
-            return Err(Error::BadRequest(format!(
-                "u/{username} has sealed secrets and {new_prefix} has its own vault: move or \
-                 delete them before reassigning"
-            )));
-        }
     }
 
     let variables_reassigned = sqlx::query_scalar!(
