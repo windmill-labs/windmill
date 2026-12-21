@@ -22511,6 +22511,66 @@ paths:
         "201":
           description: default error handler set
 
+  /w/{workspace}/schedules/default_handlers:
+    get:
+      summary: get the default error, recovery and success handlers of new schedules
+      operationId: getDefaultScheduleHandlers
+      tags:
+        - schedule
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: default handlers, null where the workspace sets none
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: object
+                    nullable: true
+                    properties:
+                      wsErrorHandlerMuted:
+                        type: boolean
+                        nullable: true
+                      errorHandlerPath:
+                        type: string
+                      errorHandlerExtraArgs:
+                        type: object
+                        nullable: true
+                      failedTimes:
+                        type: integer
+                        nullable: true
+                      failedExact:
+                        type: boolean
+                        nullable: true
+                  recovery:
+                    type: object
+                    nullable: true
+                    properties:
+                      recoveryHandlerPath:
+                        type: string
+                      recoveryHandlerExtraArgs:
+                        type: object
+                        nullable: true
+                      recoveredTimes:
+                        type: integer
+                        nullable: true
+                  success:
+                    type: object
+                    nullable: true
+                    properties:
+                      successHandlerPath:
+                        type: string
+                      successHandlerExtraArgs:
+                        type: object
+                        nullable: true
+                required:
+                  - error
+                  - recovery
+                  - success
+
   /w/{workspace}/openapi/generate:
     post:
       summary: generate openapi spec from http routes/webhook
