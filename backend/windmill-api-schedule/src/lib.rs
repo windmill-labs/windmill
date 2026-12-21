@@ -1596,7 +1596,7 @@ struct DefaultHandlers {
 }
 
 /// The handlers a new schedule of this workspace starts with. Their extra args can hold secrets,
-/// so they are served only here, behind workspace membership, and not by the settings routes.
+/// so members read them here and the settings routes serve them to superadmins only.
 async fn get_default_handlers(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
