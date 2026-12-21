@@ -1283,7 +1283,7 @@ const NESTED_SENSITIVE_FIELDS: &[(&str, &[&str])] = &[
 
 /// Settings that are maps-of-objects where each child has sensitive sub-fields.
 const NESTED_MAP_SENSITIVE: &[(&str, &[&str])] = &[
-    ("oauths", &["secret", "signing_secret"]),
+    ("oauths", &["secret", "signing_secret", "app_token"]),
     ("external_secrets", &["token", "approle_secret_id"]),
 ];
 

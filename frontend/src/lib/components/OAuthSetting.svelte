@@ -9,7 +9,12 @@
 	import Password from './Password.svelte'
 	import SettingCard from './instanceSettings/SettingCard.svelte'
 	import SlackAppSetup from './common/slack/SlackAppSetup.svelte'
+	import {
+		SLACK_SOCKET_MODE_LABEL,
+		SLACK_SOCKET_MODE_TOOLTIP
+	} from './common/slack/slackAppManifest'
 	import PkceToggle from './PkceToggle.svelte'
+	import { isCloudHosted } from '$lib/cloud'
 	import SsoLogoutUrl from './SsoLogoutUrl.svelte'
 
 	interface Props {
@@ -20,6 +25,17 @@
 	}
 
 	let { name, value = $bindable(), login = true, eeOnly = false }: Props = $props()
+
+	// Socket Mode is on while an app-level token is saved; switching it off drops the token, so
+	// the connection closes once the settings are saved.
+	let slackSocketModeChoice: boolean | undefined = $state(undefined)
+	let slackSocketMode = $derived(slackSocketModeChoice ?? Boolean(value?.['app_token']))
+	function setSlackSocketMode(on: boolean) {
+		slackSocketModeChoice = on
+		if (!on && value) {
+			value['app_token'] = undefined
+		}
+	}
 
 	// Must match the provider names Login.svelte falls back to when display_name is empty.
 	const defaultLoginName: Record<string, string> = {
@@ -169,6 +185,32 @@
 						for <code>/windmill</code> commands.
 					</span>
 				</label>
+				{#if !isCloudHosted()}
+					<div class="flex flex-col gap-1">
+						<Toggle
+							bind:checked={() => slackSocketMode, setSlackSocketMode}
+							size="xs"
+							options={{
+								right: SLACK_SOCKET_MODE_LABEL,
+								rightTooltip: SLACK_SOCKET_MODE_TOOLTIP
+							}}
+						/>
+						{#if slackSocketMode}
+							<label for="slack_app_token" class="flex flex-col gap-1">
+								<span class="text-emphasis font-semibold text-xs">App-level token</span>
+								<Password
+									id="slack_app_token"
+									placeholder="xapp-..."
+									bind:password={value['app_token']}
+								/>
+								<span class="text-2xs text-hint">
+									Generated under Basic Information in the Slack app's settings, with the
+									<code>connections:write</code> scope.
+								</span>
+							</label>
+						{/if}
+					</div>
+				{/if}
 			{/if}
 			{#if name == 'microsoft' || name == 'ms_teams'}
 				<label class="flex flex-col gap-1">
@@ -255,7 +297,7 @@
 				</CollapseLink>
 			{:else if name == 'slack'}
 				<CollapseLink text="Set up slack">
-					<SlackAppSetup />
+					<SlackAppSetup socketMode={slackSocketMode} />
 				</CollapseLink>
 			{:else if name == 'microsoft'}
 				<CollapseLink text="Instructions">

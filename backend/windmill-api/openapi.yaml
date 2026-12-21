@@ -5478,6 +5478,10 @@ paths:
                     type: string
                     nullable: true
                     description: Masked with *** if set
+                  slack_app_token:
+                    type: string
+                    nullable: true
+                    description: The app-level token for Socket Mode, masked with *** if set
     post:
       summary: set workspace slack oauth config
       operationId: setWorkspaceSlackOauthConfig
@@ -5539,6 +5543,33 @@ paths:
               type: object
               properties:
                 slack_signing_secret:
+                  type: string
+                  nullable: true
+      responses:
+        "200":
+          description: status
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/workspaces/slack_app_token:
+    post:
+      summary: set the app-level token of the workspace's own slack app, for Socket Mode
+      operationId: setWorkspaceSlackAppToken
+      tags:
+        - workspace
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        description: The Slack app's app-level token (xapp-...), null or empty to remove it
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                slack_app_token:
                   type: string
                   nullable: true
       responses:
