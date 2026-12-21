@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT asset_kind AS \"asset_kind: AssetKind\", asset_path, partition,\n                  status AS \"status: MaterializationStatus\", snapshot_id,\n                  row_count, job_id, materialized_at, error\n             FROM materialized_partition\n            WHERE workspace_id = $1 AND asset_kind = $2 AND asset_path = $3\n            ORDER BY partition DESC",
+  "query": "SELECT asset_kind AS \"asset_kind: AssetKind\", asset_path, partition,\n                  status AS \"status: MaterializationStatus\", snapshot_id,\n                  row_count, job_id, materialized_at, error, script_path\n             FROM materialized_partition\n            WHERE workspace_id = $1 AND asset_kind = $2 AND asset_path = $3\n            ORDER BY partition DESC",
   "describe": {
     "columns": [
       {
@@ -73,6 +73,11 @@
         "ordinal": 8,
         "name": "error",
         "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "script_path",
+        "type_info": "Varchar"
       }
     ],
     "parameters": {
@@ -106,8 +111,9 @@
       true,
       true,
       false,
+      true,
       true
     ]
   },
-  "hash": "c28e066bf24263f9e3b48a2ecabdf037178ba246092dbc1d2b3816e7a9269dc3"
+  "hash": "93c5a095820a20626013fb02e91463d128cc07e0454ae2fca1b992de24aa3f43"
 }

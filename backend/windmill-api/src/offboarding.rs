@@ -1260,6 +1260,14 @@ async fn offboard_user_from_workspace<'c>(
     .execute(&mut **tx)
     .await?;
 
+    windmill_common::materialization::move_materializations_by_prefix(
+        tx,
+        w_id,
+        &format!("u/{username}/"),
+        &format!("{new_prefix}/"),
+    )
+    .await?;
+
     sqlx::query!(
         r#"UPDATE asset SET usage_path = REGEXP_REPLACE(usage_path, 'u/' || $2 || '/(.*)', $1 || '/\1') WHERE starts_with(usage_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         &new_prefix, username, w_id
