@@ -1,5 +1,5 @@
 <script lang="ts">
-	import EmptyInlineScript from '../apps/editor/inlineScriptsPanel/EmptyInlineScript.svelte'
+	import RawAppRunnablePicker from './RawAppRunnablePicker.svelte'
 	import InlineScriptRunnableByPath from '../apps/editor/inlineScriptsPanel/InlineScriptRunnableByPath.svelte'
 	import {
 		isRunnableByName,
@@ -15,7 +15,7 @@
 	import { Pane, Splitpanes } from 'svelte-splitpanes'
 	import ScriptEditorPanes from '../scriptEditor/ScriptEditorPanes.svelte'
 	import HideButton from '../apps/editor/settingsPanel/HideButton.svelte'
-	import { Tab, TabContent, Tabs, CopyButton } from '../common'
+	import { Button, Tab, TabContent, Tabs, CopyButton } from '../common'
 	import { LanguageIcon } from '../common/languageIcons'
 	import DropdownV2 from '../DropdownV2.svelte'
 	import { Pencil, Play, Trash } from 'lucide-svelte'
@@ -81,17 +81,6 @@
 			fields: runnable.fields,
 			delete_after_secs: runnable.delete_after_secs
 		}
-	}
-
-	function onPick(o: { runnable: Runnable; fields: Record<string, StaticAppInput> }) {
-		runnable =
-			o.runnable == undefined
-				? undefined
-				: {
-						...(runnable ?? {}),
-						...o.runnable,
-						fields: o.fields
-					}
 	}
 
 	// A SQL argument named after a viewer property is most often a per-viewer filter,
@@ -380,21 +369,18 @@
 		/>
 	{/if}
 {:else}
-	<EmptyInlineScript
-		unusedInlineScripts={[]}
-		rawApps
-		on:pick={(e) =>
-			onPick(e.detail as { runnable: Runnable; fields: Record<string, StaticAppInput> })}
-		on:delete
-		showScriptPicker
-		on:new={(e) => {
-			runnable = {
-				type: 'inline',
-				inlineScript: e.detail,
-				name: runnable?.name ?? 'Background Runnable'
-			}
-		}}
-	/>
+	<div class="flex items-center gap-2 p-3" id="app-editor-empty-runnable">
+		<RawAppRunnablePicker
+			id="choose-backend-source"
+			label="Choose source"
+			onPick={(source) => {
+				runnable = { ...source, name: runnable?.name || id }
+			}}
+		/>
+		<Button variant="subtle" unifiedSize="sm" onClick={() => dispatch('delete')}>
+			Remove from app
+		</Button>
+	</div>
 {/if}
 
 {#snippet testToggle(hidden: boolean)}

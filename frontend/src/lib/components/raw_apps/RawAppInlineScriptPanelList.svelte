@@ -1,18 +1,13 @@
 <script lang="ts">
-	import { Plus, AlertCircle, AlertTriangle } from 'lucide-svelte'
-	import { Button } from '$lib/components/common'
-	import type { ScriptLang } from '$lib/gen'
-	import { initialCode } from '$lib/script_helpers'
+	import { AlertCircle, AlertTriangle } from 'lucide-svelte'
 	import DefaultScripts from '../DefaultScripts.svelte'
-	import PickerPopover from '../meltComponents/Popover.svelte'
-	import RunnableSelector from '../apps/editor/settingsPanel/mainInput/RunnableSelector.svelte'
-	import InsertModuleInner from '../flows/map/InsertModuleInner.svelte'
+	import RawAppRunnablePicker from './RawAppRunnablePicker.svelte'
 	import PanelSection, {
 		SUBTLE_PANEL_TITLE
 	} from '../apps/editor/settingsPanel/common/PanelSection.svelte'
 	import Popover from '../Popover.svelte'
 
-	import { isRunnableByPath, isRunnableByName } from '../apps/inputType'
+	import { isRunnableByPath } from '../apps/inputType'
 	import type { Runnable } from './utils'
 	import { runnableIdFromPath } from './runnableId'
 	import { rawAppLintStore } from './lintStore'
@@ -48,22 +43,11 @@
 		Object.values(lintSnapshot.warnings).reduce((acc, arr) => acc + arr.length, 0)
 	)
 
-	let open = $state(false)
-
 	function addRunnable(runnable: NonNullable<Runnable>) {
 		const linked = isRunnableByPath(runnable)
 		const id = runnableIdFromPath(linked ? runnable.path : runnable.name, runnables)
 		runnables[id] = linked ? runnable : { ...runnable, name: id }
-		open = false
 		onSelect?.(id)
-	}
-
-	function addInline(
-		language: ScriptLang,
-		content = initialCode(language, 'script', 'flow'),
-		name = 'new_script'
-	) {
-		addRunnable({ type: 'inline', name, inlineScript: { language, content } })
 	}
 </script>
 
@@ -77,78 +61,7 @@
 	{#snippet action()}
 		<div class="flex items-center">
 			<DefaultScripts noText size="xs3" />
-			<RunnableSelector
-				rawApps
-				unusedInlineScripts={[]}
-				on:pick={({ detail: { runnable, fields } }) => {
-					if (isRunnableByPath(runnable)) {
-						addRunnable({ ...runnable, fields })
-					} else if (
-						isRunnableByName(runnable) &&
-						runnable.inlineScript?.language &&
-						runnable.inlineScript.language !== 'frontend'
-					) {
-						addInline(runnable.inlineScript.language, runnable.inlineScript.content, runnable.name)
-					}
-				}}
-			>
-				{#snippet trigger(browse, pickPath, loading, cancelPick)}
-					<PickerPopover
-						bind:isOpen={
-							() => open,
-							(next) => {
-								open = next
-								if (!next) cancelPick()
-							}
-						}
-						usePointerDownOutside
-						closeFocus="#create-background-runnable"
-						floatingConfig={{
-							placement: 'right-start',
-							gutter: 8,
-							overflowPadding: 12,
-							flip: true,
-							fitViewport: true
-						}}
-						contentClasses="p-2 h-[480px] has-[[data-step-home]]:h-auto max-w-[calc(100vw-24px)] max-h-[calc(100vh-24px)] flex flex-col bg-surface"
-					>
-						{#snippet triggerButton(props)}
-							<Button
-								{...props}
-								id="create-background-runnable"
-								aria-label="Add to backend"
-								title="Add to backend"
-								variant="subtle"
-								unifiedSize="xs"
-								startIcon={{ icon: Plus }}
-								iconOnly
-								selected={open}
-							/>
-						{/snippet}
-						{#snippet content({ close })}
-							<InsertModuleInner
-								appMode
-								on:close={close}
-								on:new={({ detail }) => {
-									if (!loading && detail.inlineScript) addInline(detail.inlineScript.language)
-								}}
-								on:pickScript={({ detail: { path } }) =>
-									pickPath(path, path.startsWith('hub/') ? 'hubscript' : 'script')}
-								on:pickFlow={({ detail }) => pickPath(detail.path, 'flow')}
-								on:pickAgent={({ detail }) => pickPath(detail.path, 'agent')}
-								on:browse={({ detail }) => {
-									if (loading) return
-									close()
-									browse(detail)
-								}}
-							/>
-							{#if loading}
-								<div class="px-3 py-1 text-xs text-secondary" role="status">Loading source…</div>
-							{/if}
-						{/snippet}
-					</PickerPopover>
-				{/snippet}
-			</RunnableSelector>
+			<RawAppRunnablePicker id="create-background-runnable" onPick={addRunnable} />
 		</div>
 	{/snippet}
 	<div class="w-full">

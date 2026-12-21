@@ -428,7 +428,6 @@
 
 	type Entry = { label: string; hint?: string } & (
 		| { page: PageName }
-		| { browse: 'fork' }
 		| { insert: 'forloop' | 'whileloop' | 'branchone' | 'branchall' | 'aidecision' }
 		| {
 				tool:
@@ -481,10 +480,7 @@
 			page: 'workspace'
 		})
 		if (canAuthor) actions.push({ label: 'New script', page: 'inline' })
-		if (appMode) {
-			if (canAuthor) actions.push({ label: 'Fork script', browse: 'fork' })
-			return [{ label: 'Add to backend', items: actions }]
-		}
+		if (appMode) return [{ label: 'Add to backend', items: actions }]
 		const entries: Entry[] = []
 		if (toolMode) {
 			entries.push(
@@ -557,7 +553,6 @@
 
 	function choose(entry: Entry) {
 		if ('page' in entry) open({ name: entry.page })
-		else if ('browse' in entry) dispatch('browse', entry.browse)
 		else if ('tool' in entry) {
 			dispatch(entry.tool)
 			dispatch('close')
@@ -635,7 +630,7 @@
 			<TopLevelNode
 				label={entry.label}
 				hint={('page' in entry && hints[entry.page]) || entry.hint}
-				chevron={'page' in entry || 'browse' in entry}
+				chevron={'page' in entry}
 				selected={selected === entry.label}
 				onSelect={() => choose(entry)}
 			/>

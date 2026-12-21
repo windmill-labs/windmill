@@ -6,7 +6,6 @@
 		Building,
 		Code,
 		GitBranch,
-		GitFork,
 		Globe,
 		Hand,
 		MessageCircleQuestion,
@@ -44,10 +43,6 @@
 		'New script': {
 			icon: Code,
 			description: 'Choose a language and write an inline script.'
-		},
-		'Fork script': {
-			icon: GitFork,
-			description: 'Copy a script into this app to edit it independently.'
 		},
 		Workspace: {
 			icon: Building,

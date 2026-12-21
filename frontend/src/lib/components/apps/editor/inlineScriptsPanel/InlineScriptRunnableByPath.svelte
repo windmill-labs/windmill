@@ -582,7 +582,7 @@
 			href={sourceHref}
 			onEdit={canEditScript ? () => openScriptEditor(runnable.path) : undefined}
 			onSettings={canEditScript ? openScriptSettings : undefined}
-			onFork={kind === 'script' && $roleCaps.apps !== 'compose'
+			onFork={kind === 'script' && $roleCaps.apps === 'full'
 				? () => fork(runnable.path)
 				: undefined}
 			forkDisabled={notFound || converting}
