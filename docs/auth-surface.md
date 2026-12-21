@@ -216,7 +216,8 @@ Symbols, not line numbers, are cited: they drift less.
   removed expiration, networks outside the stored list or none) must leave a token
   `ensure_grant_within_caller` accepts: scopes within the caller's, no superadmin unless the caller
   is unscoped and carries it, no admin the caller withholds, networks within the caller's. A later
-  expiration goes through `cap_token_expiration`, and changing it re-registers the expiry warning.
+  expiration goes through `cap_token_expiration` and, unless the caller is a session, is refused
+  past the caller's own (`caller_credential_expiry`); changing it re-registers the expiry warning.
   Scopes edited on an MCP OAuth sign-in are carried to its refresh grant, unless they leave the
   token unrestricted.
   Only user tokens (`is_user_token`) take limit edits, and only they or an MCP OAuth sign-in widen

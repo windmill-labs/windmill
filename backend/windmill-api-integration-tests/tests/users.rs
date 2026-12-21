@@ -1789,6 +1789,79 @@ async fn test_token_edits_widen_only_as_far_as_the_caller_could_mint(
     .await?;
     assert!(evicted);
 
+    // A token extends no token, itself included, past its own expiry; a session does.
+    let short = mint(json!({"label": "short", "expiration": in_days(1)})).await?;
+    let other = prefix(&mint(json!({"label": "other", "expiration": in_days(5)})).await?);
+    let soon = prefix(
+        &mint(
+            json!({"label": "soon", "expiration": (sqlx::types::chrono::Utc::now()
+            + std::time::Duration::from_secs(3600)).to_rfc3339()}),
+        )
+        .await?,
+    );
+    let expiration_of = |p: String| {
+        sqlx::query_scalar::<_, Option<sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>>>(
+            "SELECT expiration FROM token WHERE token_prefix = $1",
+        )
+        .bind(p)
+        .fetch_one(&db)
+    };
+    for p in [prefix(&short), other.clone()] {
+        let before = expiration_of(p.clone()).await?;
+        for expiration in [json!(in_days(20)), json!(null)] {
+            let (s, body) = post(
+                short.clone(),
+                format!("update_limits/{p}"),
+                json!({"expiration": expiration}),
+            )
+            .await?;
+            assert_eq!(s, 400, "{body}");
+        }
+        assert_eq!(expiration_of(p).await?, before);
+    }
+    let half_day =
+        (sqlx::types::chrono::Utc::now() + std::time::Duration::from_secs(43200)).to_rfc3339();
+    // `soon` is extended within the caller's life, `other` is shortened.
+    for p in [&soon, &other] {
+        let (s, body) = post(
+            short.clone(),
+            format!("update_limits/{p}"),
+            json!({"expiration": half_day}),
+        )
+        .await?;
+        assert_eq!(s, 200, "{body}");
+    }
+    sqlx::query(
+        "INSERT INTO token (token_hash, token_prefix, email, label, super_admin, expiration)
+         VALUES (encode(sha256('SESSION_TOKEN'::bytea), 'hex'), 'SESSION_TO', 'test@windmill.dev',
+                 'session', true, now() + interval '1 day')",
+    )
+    .execute(&db)
+    .await?;
+    for expiration in [json!(in_days(20)), json!(null)] {
+        let (s, body) = post(
+            "SESSION_TOKEN".into(),
+            format!("update_limits/{other}"),
+            json!({"expiration": expiration}),
+        )
+        .await?;
+        assert_eq!(s, 200, "{body}");
+    }
+    assert_eq!(expiration_of(other).await?, None);
+
+    // The auth cache still serves `short` once its row is gone; its limit must not go with it.
+    sqlx::query("DELETE FROM token WHERE token_prefix = $1")
+        .bind(prefix(&short))
+        .execute(&db)
+        .await?;
+    let (s, body) = post(
+        short,
+        format!("update_limits/{soon}"),
+        json!({"expiration": null}),
+    )
+    .await?;
+    assert_eq!(s, 401, "{body}");
+
     // Widening the scopes of a superadmin token needs a caller that could mint superadmin.
     let sa = prefix(
         &mint(
