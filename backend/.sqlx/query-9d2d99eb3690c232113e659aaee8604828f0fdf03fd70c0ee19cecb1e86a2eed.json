@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT scope FROM sealed_vault WHERE workspace_id = $1 AND scope IN ('u/' || $2, 'u/' || $3)\n         FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "scope",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9d2d99eb3690c232113e659aaee8604828f0fdf03fd70c0ee19cecb1e86a2eed"
+}
