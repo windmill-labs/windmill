@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS(SELECT 1 FROM variable WHERE workspace_id = $1\n             AND starts_with(path, 'u/' || $2 || '/') AND starts_with(value, '$sealed:'))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d35e657022fbaf09bacd475868bc44f3189c62b46bfabd6fb8923a5ec9d54308"
+}

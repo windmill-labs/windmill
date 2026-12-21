@@ -877,6 +877,16 @@ async fn update_username_in_workpsace<'c>(
     ).execute(&mut **tx)
     .await?;
 
+    // A sealed value is bound to its vault, not its path: the vault moves with the variables.
+    sqlx::query!(
+        "UPDATE sealed_vault SET scope = 'u/' || $1 WHERE scope = 'u/' || $2 AND workspace_id = $3",
+        new_username,
+        old_username,
+        w_id
+    )
+    .execute(&mut **tx)
+    .await?;
+
     sqlx::query!(
         r#"UPDATE native_trigger SET connection_path = REGEXP_REPLACE(connection_path, 'u/' || $2 || '/(.*)', 'u/' || $1 || '/\1') WHERE starts_with(connection_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,

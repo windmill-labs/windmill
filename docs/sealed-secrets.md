@@ -66,6 +66,9 @@ by design.
 - A write of a sealed value is checked in `sealed_secrets_ee::check_write`: it must be a secret,
   under a folder or user path, sealed to the current key of that scope's vault, and not from a
   job. Moving a sealed variable to another scope is refused: it would need sealing again.
+  Renaming a user, and offboarding one onto a path with no vault, move the `u/` vault with its
+  variables instead; offboarding onto a path that has its own vault is refused while sealed
+  values remain.
 - Every server-side decrypt (`get_secret_value`, `get_value`, `$var:` in a job's arguments,
   exports, key rotation, secret-backend migrations) refuses or skips a sealed value through
   `sealed_secrets::is_sealed_value`; `resolves_externally` counts it as not workspace ciphertext.
