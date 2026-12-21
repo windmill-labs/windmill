@@ -42,6 +42,7 @@
 		tooltip,
 		open = $bindable(false),
 		id,
+		ariaLabel,
 		itemLabelWrapperClasses,
 		itemButtonWrapperClasses,
 		size = 'md',
@@ -80,6 +81,8 @@
 		open?: boolean
 		tooltip?: string
 		id?: string
+		/** Accessible name of the field. Without it the name falls back to the placeholder, which shows the selected value. */
+		ariaLabel?: string
 		itemLabelWrapperClasses?: string
 		itemButtonWrapperClasses?: string
 		size?: 'sm' | 'md' | 'lg'
@@ -105,6 +108,7 @@
 	let iconSize = $derived(ButtonType.UnifiedIconSizes[size])
 
 	let inputEl: HTMLInputElement | HTMLDivElement | undefined = $state()
+	let containerEl: HTMLDivElement | undefined = $state()
 
 	let processedItems: ProcessedItem<Value>[] = $derived.by(() => {
 		let args = { items, createText, filterText, groupBy, onCreateItem, sortBy }
@@ -130,6 +134,26 @@
 		}
 		filterText = ''
 		open = false
+	}
+
+	// While the dropdown is open the field shows `filterText`, not `value`, so text typed and left
+	// there would look selected and never be sent. When focus leaves, typed text that names exactly
+	// one item selects it; once focus has landed elsewhere the dropdown closes, which resets the
+	// field to `value`. Focus moving into the dropdown is left to the option's own click.
+	function onFocusOut(e: FocusEvent) {
+		if (!open) return
+		const next = e.relatedTarget as Element | null
+		if (next && (containerEl?.contains(next) || next.closest?.('.dropdown-portal'))) return
+		if (filterText) {
+			const typed = filterText.trim().toLowerCase()
+			const matches = processedItems.filter(
+				(item) => !item.__is_create && !item.disabled && getLabel(item)?.toLowerCase() === typed
+			)
+			if (matches.length === 1) value = matches[0].value
+		}
+		// With no focus target (a click on something unfocusable, or Safari's buttons), the click
+		// may still be on an option: clickOutside closes the dropdown if it is not.
+		if (next) open = false
 	}
 
 	function clearValue() {
@@ -161,6 +185,8 @@
 	onpointerdown={() => onFocus?.()}
 	onfocus={() => onFocus?.()}
 	onblur={() => onBlur?.()}
+	onfocusout={onFocusOut}
+	bind:this={containerEl}
 >
 	{#if loading}
 		<div class="absolute z-10 right-2 h-full flex items-center">
@@ -200,6 +226,7 @@
 		<div
 			contenteditable={!disabled}
 			role="textbox"
+			aria-label={ariaLabel}
 			aria-disabled={disabled}
 			tabindex={disabled ? -1 : 0}
 			{id}
@@ -238,6 +265,7 @@
 			{autofocus}
 			{disabled}
 			type="text"
+			aria-label={ariaLabel}
 			bind:value={() => (open ? filterText : inputText), (v) => open && (filterText = v)}
 			placeholder={loading && !value
 				? 'Loading...'
