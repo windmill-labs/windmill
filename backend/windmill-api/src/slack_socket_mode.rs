@@ -54,9 +54,24 @@ pub fn start(db: DB, mut killpill_rx: tokio::sync::broadcast::Receiver<()>) {
     tokio::spawn(async move {
         let mut running: HashMap<App, JoinHandle<()>> = HashMap::new();
         let mut warned: HashSet<String> = HashSet::new();
+        let mut warned_unlicensed = false;
         loop {
             match configured_apps(&db, &mut warned).await {
-                Ok(apps) => {
+                Ok(mut apps) => {
+                    // Read on every refresh, so a lapsed license closes the connections and a
+                    // license added later opens them, without a restart.
+                    if licensed() {
+                        warned_unlicensed = false;
+                    } else if !apps.is_empty() {
+                        if !warned_unlicensed {
+                            tracing::warn!(
+                                "Slack Socket Mode requires Windmill Enterprise Edition: the Slack \
+                                 apps with an app-level token are not connected"
+                            );
+                            warned_unlicensed = true;
+                        }
+                        apps.clear();
+                    }
                     running.retain(|app, handle| {
                         let keep = apps.contains(app);
                         if !keep {
@@ -83,6 +98,19 @@ pub fn start(db: DB, mut killpill_rx: tokio::sync::broadcast::Receiver<()>) {
             }
         }
     });
+}
+
+/// Socket Mode is an Enterprise Edition feature: an EE build whose license verified. The `cfg` is
+/// load-bearing, since a build without `enterprise` holds `LICENSE_KEY_VALID` at `true`.
+fn licensed() -> bool {
+    #[cfg(feature = "enterprise")]
+    {
+        windmill_common::ee_oss::LICENSE_KEY_VALID.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(feature = "enterprise"))]
+    {
+        false
+    }
 }
 
 /// The apps with an app-level token: the instance's Slack app, from its OAuth setting, and each
