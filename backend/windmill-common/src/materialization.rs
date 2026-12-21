@@ -90,8 +90,10 @@ pub async fn record_materialization<'e>(
     sqlx::query!(
         "INSERT INTO materialized_partition
            (workspace_id, asset_kind, asset_path, partition, status,
-            snapshot_id, row_count, job_id, materialized_at, error)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), $9)
+            snapshot_id, row_count, job_id, materialized_at, error, script_path)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), $9,
+                 (SELECT runnable_path FROM v2_job
+                   WHERE id = $8 AND workspace_id = $1::varchar AND kind = 'script'))
          ON CONFLICT (workspace_id, asset_kind, asset_path, partition)
          DO UPDATE SET status = EXCLUDED.status,
                        -- A failed run records no snapshot, but must not erase the last
@@ -102,7 +104,8 @@ pub async fn record_materialization<'e>(
                        row_count = EXCLUDED.row_count,
                        job_id = EXCLUDED.job_id,
                        materialized_at = now(),
-                       error = EXCLUDED.error",
+                       error = EXCLUDED.error,
+                       script_path = EXCLUDED.script_path",
         workspace_id,
         asset_kind as AssetKind,
         asset_path,
@@ -130,6 +133,9 @@ pub struct MaterializedPartition {
     pub job_id: Option<Uuid>,
     pub materialized_at: DateTime<Utc>,
     pub error: Option<String>,
+    /// The deployed script whose job recorded the row; decides who may read it.
+    #[serde(skip)]
+    pub script_path: Option<String>,
 }
 
 /// All recorded partitions for one asset, newest first — the grid's data and
@@ -144,7 +150,7 @@ pub async fn list_materialized_partitions<'e>(
         MaterializedPartition,
         r#"SELECT asset_kind AS "asset_kind: AssetKind", asset_path, partition,
                   status AS "status: MaterializationStatus", snapshot_id,
-                  row_count, job_id, materialized_at, error
+                  row_count, job_id, materialized_at, error, script_path
              FROM materialized_partition
             WHERE workspace_id = $1 AND asset_kind = $2 AND asset_path = $3
             ORDER BY partition DESC"#,
@@ -166,6 +172,9 @@ pub struct AssetSchemaVersion {
     pub snapshot_id: Option<i64>,
     pub job_id: Option<Uuid>,
     pub captured_at: DateTime<Utc>,
+    /// See [`MaterializedPartition::script_path`].
+    #[serde(skip)]
+    pub script_path: Option<String>,
 }
 
 /// Record the captured output schema of a freshly-materialized asset.
@@ -173,9 +182,8 @@ pub struct AssetSchemaVersion {
 /// **Authorization:** like the sibling `record_materialization`, this performs
 /// no access control of its own — it writes the row for whatever `workspace_id`
 /// it is given. Callers MUST pass a workspace-authorized executor and a
-/// `workspace_id` the caller is allowed to write: an RLS-scoped `user_db`
-/// transaction for API / agent-worker entry points, or the trusted worker DB
-/// pool for the in-worker recorder. Do not expose it to an unauthenticated path.
+/// `workspace_id` the caller is allowed to write. The table has no RLS, so an API
+/// route must check the caller against the asset's producers first.
 ///
 /// Versioning across re-materializations: a new `version` row is inserted only
 /// when `columns` differs from the latest stored version; an unchanged
@@ -224,7 +232,9 @@ pub async fn record_asset_schema(
             // Unchanged schema — re-affirm the latest version in place.
             sqlx::query!(
                 "UPDATE materialized_asset_schema
-                    SET snapshot_id = $5, job_id = $6, captured_at = now()
+                    SET snapshot_id = $5, job_id = $6, captured_at = now(),
+                        script_path = (SELECT runnable_path FROM v2_job
+                   WHERE id = $6 AND workspace_id = $1::varchar AND kind = 'script')
                   WHERE workspace_id = $1 AND asset_kind = $2 AND asset_path = $3
                     AND version = $4",
                 workspace_id,
@@ -244,8 +254,10 @@ pub async fn record_asset_schema(
     sqlx::query!(
         "INSERT INTO materialized_asset_schema
            (workspace_id, asset_kind, asset_path, version, columns,
-            snapshot_id, job_id, captured_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, now())",
+            snapshot_id, job_id, captured_at, script_path)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now(),
+                 (SELECT runnable_path FROM v2_job
+                   WHERE id = $7 AND workspace_id = $1::varchar AND kind = 'script'))",
         workspace_id,
         asset_kind as AssetKind,
         asset_path,
@@ -257,6 +269,65 @@ pub async fn record_asset_schema(
     .execute(&mut **tx)
     .await?;
     Ok(true)
+}
+
+/// Carry the state a script recorded over to its new path, so that who reads it keeps following
+/// the script. `tx` must belong to a caller authorized to rename it.
+pub async fn move_script_materializations(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: &str,
+    old_path: &str,
+    new_path: &str,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE materialized_partition SET script_path = $3
+          WHERE workspace_id = $1 AND script_path = $2",
+        workspace_id,
+        old_path,
+        new_path,
+    )
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query!(
+        "UPDATE materialized_asset_schema SET script_path = $3
+          WHERE workspace_id = $1 AND script_path = $2",
+        workspace_id,
+        old_path,
+        new_path,
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// [`move_script_materializations`] for every script under a path prefix (`u/alice/`).
+pub async fn move_materializations_by_prefix(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: &str,
+    old_prefix: &str,
+    new_prefix: &str,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE materialized_partition
+            SET script_path = $3::text || substr(script_path, length($2) + 1)
+          WHERE workspace_id = $1 AND starts_with(script_path, $2)",
+        workspace_id,
+        old_prefix,
+        new_prefix,
+    )
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query!(
+        "UPDATE materialized_asset_schema
+            SET script_path = $3::text || substr(script_path, length($2) + 1)
+          WHERE workspace_id = $1 AND starts_with(script_path, $2)",
+        workspace_id,
+        old_prefix,
+        new_prefix,
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// One table a fork workspace should read from an ancestor through a defer view.
@@ -354,9 +425,8 @@ pub async fn list_fork_defer_tables<'e>(
 /// All captured schema versions for one asset, newest version first.
 ///
 /// **Authorization:** performs no access control (mirrors
-/// `list_materialized_partitions`); the caller must pass a workspace-authorized
-/// executor (an RLS-scoped `user_db` transaction on the API read path) and a
-/// `workspace_id` it is allowed to read.
+/// `list_materialized_partitions`), and the table has no RLS: an API route must
+/// drop the rows whose `script_path` the caller cannot read.
 pub async fn list_asset_schemas<'e>(
     executor: impl PgExecutor<'e>,
     workspace_id: &str,
@@ -366,7 +436,7 @@ pub async fn list_asset_schemas<'e>(
     let rows = sqlx::query_as!(
         AssetSchemaVersion,
         r#"SELECT version, columns AS "columns: Json<Vec<SchemaColumn>>",
-                  snapshot_id, job_id, captured_at
+                  snapshot_id, job_id, captured_at, script_path
              FROM materialized_asset_schema
             WHERE workspace_id = $1 AND asset_kind = $2 AND asset_path = $3
             ORDER BY version DESC"#,

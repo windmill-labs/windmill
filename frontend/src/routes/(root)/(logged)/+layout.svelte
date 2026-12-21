@@ -56,6 +56,7 @@
 		defaultScripts,
 		hubBaseUrlStore,
 		hubBaseUrlKnown,
+		usesPublicHubCatalog,
 		wsBaseUrlStore,
 		disableHubStore,
 		usedTriggerKinds,
@@ -799,15 +800,22 @@
 	}
 
 	async function loadHubBaseUrl() {
+		$usesPublicHubCatalog = false
 		// A read that throws leaves the store on its seeded default, which names the public hub
 		// — so the flag, not the value, is what says the instance has answered. An instance that
 		// simply has no setting still answers: the chain falls through to the default.
 		try {
-			$hubBaseUrlStore =
-				((await SettingService.getGlobal({ key: 'hub_accessible_url' })) as string) ||
+			const isPublic = (url: string) => url.replace(/\/+$/, '') === DEFAULT_HUB_BASE_URL
+			const baseUrl = async () =>
 				((await SettingService.getGlobal({ key: 'hub_base_url' })) as string) ||
 				DEFAULT_HUB_BASE_URL
+			const accessibleUrl = (await SettingService.getGlobal({
+				key: 'hub_accessible_url'
+			})) as string
+			$hubBaseUrlStore = accessibleUrl || (await baseUrl())
 			$hubBaseUrlKnown = true
+			$usesPublicHubCatalog =
+				isPublic($hubBaseUrlStore) && (!accessibleUrl || isPublic(await baseUrl()))
 		} catch (error) {
 			console.error('Could not read the hub URL:', error)
 		}

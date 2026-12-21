@@ -7,9 +7,10 @@ pub(crate) enum ResolvedScorer {
     Judge { config: AgentDraft },
 }
 
-/// The runnable a scorer names, resolved through the caller's *own* database so a run can only
-/// execute code the caller may read: a scorer is added with a bare path and nothing checks read
-/// access there.
+/// The runnable a scorer names, resolved through the caller's *own* database so a run only uses
+/// scorers the caller may read: a scorer is added with a bare path and nothing checks read access
+/// there. As for any deployed agent, reading a judge is what allows running it: its tools are
+/// checked when it is saved, not against the caller here.
 ///
 /// Returns the definition to record and what to run: a script by its deployed hash to pin, or a
 /// judge by the configuration to inline, so a redeploy midway through a run cannot swap the code

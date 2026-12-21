@@ -548,6 +548,7 @@
 
 	let { debounced, clearDebounce } = debounce(() => compareValues(value), 50)
 	let inputCat = $derived(computeInputCat(type, format, itemsType?.type, enum_, contentEncoding))
+	let fieldLabel = $derived(title && !emptyString(title) ? title : label)
 	let isNonStringSecret = $derived((password || extra?.['password'] == true) && type === 'object')
 
 	let displayJsonToggleHeader = $derived(
@@ -686,7 +687,7 @@
 		<div class="flex items-end">
 			<FieldHeader
 				prettify={prettifyHeader}
-				label={title && !emptyString(title) ? title : label}
+				label={fieldLabel}
 				{disabled}
 				{required}
 				{type}
@@ -995,6 +996,7 @@
 														bind:value={value[i]}
 														enum_={itemsType?.enum ?? []}
 														enumLabels={extra['enumLabels']}
+														ariaLabel={fieldLabel ? `${fieldLabel} ${i + 1}` : undefined}
 													/>
 													{@render deleteItemBtn()}
 												{:else if (itemsType?.type == 'resource' && itemsType?.resourceType && resourceTypes?.includes(itemsType.resourceType)) || (format?.startsWith('resource-') && resourceTypes?.includes(format.split('-')[1]))}
@@ -1459,6 +1461,7 @@
 						dispatch('blur')
 					}}
 					enumLabels={extra['enumLabels']}
+					ariaLabel={fieldLabel || undefined}
 				/>
 			</div>
 		{:else if inputCat == 'date'}
