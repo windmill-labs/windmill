@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO materialized_asset_schema\n           (workspace_id, asset_kind, asset_path, version, columns,\n            snapshot_id, job_id, captured_at)\n         VALUES ($1, $2, $3, $4, $5, $6, $7, now())",
+  "query": "UPDATE materialized_asset_schema\n                    SET snapshot_id = $5, job_id = $6, captured_at = now(),\n                        script_path = (SELECT runnable_path FROM v2_job\n                   WHERE id = $6 AND workspace_id = $1::varchar AND kind = 'script')\n                  WHERE workspace_id = $1 AND asset_kind = $2 AND asset_path = $3\n                    AND version = $4",
   "describe": {
     "columns": [],
     "parameters": {
       "Left": [
-        "Varchar",
+        "Text",
         {
           "Custom": {
             "name": "asset_kind",
@@ -22,14 +22,13 @@
             }
           }
         },
-        "Varchar",
+        "Text",
         "Int8",
-        "Jsonb",
         "Int8",
         "Uuid"
       ]
     },
     "nullable": []
   },
-  "hash": "8e829a7358ea47100c99e78067266eb7a83e312b88f0244d1c517b03a9bcdea0"
+  "hash": "853d220dcb2b9132803438883d23a97f5814c0348f090327969d06d8cc639f39"
 }

@@ -3168,6 +3168,10 @@ async fn create_script_internal<'c>(
         if old != &ns.path {
             clear_script_triggers(&mut *tx, &w_id, old, AssetUsageKind::Script).await?;
             clear_static_asset_usage(&mut *tx, &w_id, old, AssetUsageKind::Script).await?;
+            windmill_common::materialization::move_script_materializations(
+                &mut tx, &w_id, old, &ns.path,
+            )
+            .await?;
             // The saved state travels rather than being cleared: nothing
             // regenerates it, so dropping it would throw away a resumable
             // failure and every deferral until the next full run, for what is
