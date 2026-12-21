@@ -14,7 +14,9 @@ set -uo pipefail
 H="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
 CWD="$(git -C "$H" rev-parse --show-toplevel)"
 OUT="$HOME/not-a-git-tree"   # never written to; only the guards' path checks look at it
-NX=/tmp/wm-guard-test-does-not-exist   # must not exist, so it is never a directory destination
+# Must not exist, so it is never a directory destination. Under /tmp itself, not $TMPDIR, which
+# on macOS lies outside every root the guards recognize.
+NX="$(mktemp -u /tmp/wm-guard-test.XXXXXX)" || exit 1
 fails=0
 
 # A tree's own root is auto-allowable only when it is a LINKED worktree, whose `.git` is a

@@ -231,7 +231,8 @@ $NAV --root backend callees "X"                           # what does X call?
   in a checkout, a redirect, a `$(…)`, a relative `cd`, or a wrapper like `xargs rm` cannot be. A
   line that runs `rm`, `mv` or `chmod` and cannot be proved is refused, with a reason that names
   what failed and how to rewrite it: rewrite the command and run it again. A line proved to
-  reach a path outside those roots still asks for permission.
+  reach a path outside those roots, or an excluded one inside them (`.git`, `.claude`, `.env*`,
+  `secrets/`, `*.pem`, `*.key`, `credentials.json`), still asks for permission.
 - **Change files with Edit/Write, not the shell.** `sed -i`, `cat > file <<'EOF'` and inline
   `python3 - <<'PY'` scripts put an edit through the PreToolUse guards and the permission
   classifier, which match `Bash` and nothing else, so a routine edit arrives as a prompt. Bash
