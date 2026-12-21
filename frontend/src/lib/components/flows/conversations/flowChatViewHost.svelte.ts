@@ -917,7 +917,6 @@ export class FlowChatViewHost implements ChatViewHost, DraftSender<ComposerAttac
 	isRunFormPending = () => false
 
 	// Copilot-only surfaces
-	mode = undefined
 	isSessionChat = false
 	supportsModelSettings = false
 	supportsMessageEditing = false
@@ -957,8 +956,6 @@ export class FlowChatViewHost implements ChatViewHost, DraftSender<ComposerAttac
 	workModesAvailable = false
 	workMode = AIWorkMode.BUILD
 	setWorkMode = () => {}
-	autoAcceptEditsActive = false
-	autoAcceptEditsAvailable = false
 	autoAcceptToolConfirmationsAvailable = false
 	planModeAvailable = false
 	attachedFiles = new AttachedFilesStore()

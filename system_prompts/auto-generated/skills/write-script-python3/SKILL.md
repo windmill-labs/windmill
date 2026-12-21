@@ -76,6 +76,8 @@ A preprocessor is written in TypeScript or Python: its function is named `prepro
 The returned object determines the parameter values passed to the flow.
 e.g., `{ b: 1, a: 2 }` calls the flow with `a = 2` and `b = 1`, assuming the flow has two inputs called `a` and `b`.
 
+A script or flow without a preprocessor, in any language (the only option for SQL or Bash), can instead declare an argument named `wm_event_meta`: every trigger except the GitHub and Google native triggers (which pass their own fixed arguments) fills it with the preprocessor's `event` minus the payload, which arrives as the other arguments. For a custom HTTP route that is `{ kind, route, path, trigger_path, method, params, query, headers }`; for a webhook, `{ kind, headers, query }`; for message triggers, `kind` plus the trigger's metadata (topic, subject, headers, ...). The caller cannot set it.
+
 # Python
 
 ## Structure
@@ -186,6 +188,22 @@ anthropic_client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
 ```
 
 `anthropic` gives arguments for `anthropic.Anthropic`; every other provider (`azure_openai`, `mistral`, `groq`, `openrouter`, `customai`, …) gives arguments for `openai.OpenAI`. For a Claude model on `azure_foundry`, pass `"anthropic"` as the second argument and use `anthropic.Anthropic`. The model is one the workspace enables.
+
+To let whoever runs the script pick the provider, model and credentials (the workspace models or one of their AI resources), type a parameter `wmill.AiProvider`. `wmill.get_ai_connection` then gives the library the pick speaks, its options and the model; handle both libraries:
+
+```python
+def main(llm: wmill.AiProvider, question: str):
+    conn = wmill.get_ai_connection(llm)
+    if conn["api"] == "anthropic":
+        msg = Anthropic(**conn["options"]).messages.create(
+            model=conn["model"], max_tokens=1024, messages=[{"role": "user", "content": question}]
+        )
+        return msg.content[0].text
+    res = OpenAI(**conn["options"]).chat.completions.create(
+        model=conn["model"], messages=[{"role": "user", "content": question}]
+    )
+    return res.choices[0].message.content
+```
 
 ## S3 Object Operations
 
@@ -393,6 +411,13 @@ def get_id_token(audience: str, expires_in: int | None = None) -> str
 #     >>> client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
 #     >>> client = Anthropic(**wmill.get_ai_settings_connection("azure_foundry", "anthropic"))
 def get_ai_settings_connection(provider: AiSettingsProvider, library: Optional[Literal['openai', 'anthropic']] = None) -> dict
+
+# The client library and keyword arguments for an ``AiProvider`` input, whatever the
+# runner picked: the workspace models (through the AI settings, with their limits) or one
+# of their AI resources (straight to the provider). ``api`` is ``anthropic`` for Anthropic
+# and for Claude on Azure Foundry, ``openai`` for every other provider. ``model`` is the picked
+# model.
+def get_ai_connection(llm: AiProvider) -> dict
 
 # Get the status of a job.
 # 

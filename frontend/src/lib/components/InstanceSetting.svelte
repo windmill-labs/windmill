@@ -84,6 +84,10 @@
 		current_cu: number
 		cu_cap: number
 		cu_over_cap: boolean
+		cu_blocked?: boolean
+		cu_grace_until?: string | null
+		cu_grace_used_secs?: number
+		cu_grace_budget_secs?: number
 	} | null = $state(null)
 
 	function showSetting(setting: string, values: Record<string, any>) {
@@ -582,6 +586,12 @@
 							{@const cap = offlineCapStatus}
 							{@const seatsOver = cap.seats_used > cap.seats_cap}
 							{@const cuOver = cap.cu_over_cap}
+							{@const cuInGrace = cuOver && cap.cu_blocked === false}
+							{@const cuClass = cuInGrace
+								? 'text-yellow-600'
+								: cuOver
+									? 'text-red-600'
+									: 'text-green-600'}
 							<div class="mt-1 flex flex-row items-center gap-2 text-xs">
 								<div class="flex flex-row items-center gap-1">
 									{#if seatsOver}
@@ -595,14 +605,24 @@
 								</div>
 								<div class="flex flex-row items-center gap-1">
 									{#if cuOver}
-										<BadgeX class="text-red-600" size={12} />
+										<BadgeX class={cuClass} size={12} />
 									{:else}
-										<BadgeCheck class="text-green-600" size={12} />
+										<BadgeCheck class={cuClass} size={12} />
 									{/if}
-									<span class={cuOver ? 'text-red-600' : 'text-green-600'}>
+									<span class={cuClass}>
 										CUs: {cap.current_cu.toFixed(2)} / {cap.cu_cap.toFixed(2)}
+										{#if cuInGrace && cap.cu_grace_until}
+											(over cap, jobs run until {new Date(cap.cu_grace_until).toLocaleTimeString()})
+										{/if}
 									</span>
 								</div>
+								{#if cap.cu_grace_budget_secs && cap.cu_grace_used_secs}
+									<span class="text-secondary">
+										Over cap in the last 7 days: {Math.ceil(cap.cu_grace_used_secs / 60)} of {Math.round(
+											cap.cu_grace_budget_secs / 60
+										)} min
+									</span>
+								{/if}
 							</div>
 						{/if}
 

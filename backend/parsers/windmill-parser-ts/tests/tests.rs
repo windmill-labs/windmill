@@ -329,6 +329,14 @@ export const label = "pkg@1.2.3";
         );
     }
 
+    // `json_schema.rs` gives this name the AI provider picker's format.
+    #[test]
+    fn test_parse_ai_provider() {
+        let code = "import * as wmill from 'windmill-client'\nexport async function main(llm: wmill.AiProvider) {}";
+        let sig = parse_deno_signature(code, false, false, None).unwrap();
+        assert_eq!(sig.args[0].typ, Typ::Resource("ai_provider".to_string()));
+    }
+
     #[test]
     fn test_parse_array_resource_types() {
         let code = r#"

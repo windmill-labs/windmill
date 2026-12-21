@@ -1,90 +1,143 @@
 <script lang="ts">
+	import StepPickerRow from './StepPickerRow.svelte'
 	import BarsStaggered from '$lib/components/icons/BarsStaggered.svelte'
 	import {
 		BotIcon,
-		CheckCircle2,
-		ChevronRight,
+		Building,
 		Code,
 		GitBranch,
 		Globe,
+		Hand,
+		MessageCircleQuestion,
 		Plug,
+		Puzzle,
 		Repeat,
 		Scale,
 		Square,
-		MessageCircleQuestion,
+		SquareTerminal,
 		Zap
 	} from 'lucide-svelte'
-	import type { ComponentType } from 'svelte'
-	import Button from '$lib/components/common/button/Button.svelte'
+	import type { ComponentType, Snippet } from 'svelte'
 
 	interface Props {
 		label: string
 		selected?: boolean
-		returnIcon?: boolean
-		/** Highlight with the neutral hover surface instead of the accent, for transient
-		 * (hover/keyboard) selection rather than the persistent category selection. */
-		neutral?: boolean
-		/** Overrides the label's default chevron, for an entry that inserts directly here instead of
-		 *  opening a sub-menu. */
+		hint?: string | Snippet
 		chevron?: boolean
 		onSelect: () => void
-		onHover?: () => void
 	}
 
-	let { label, selected, returnIcon, neutral = false, chevron, onSelect, onHover }: Props = $props()
+	let { label, selected, hint, chevron, onSelect }: Props = $props()
 
 	interface IconConfig {
 		icon: ComponentType
-		showChevron?: boolean
+		description: string
 		iconClass?: string
 	}
 
 	const iconMap: Record<string, IconConfig> = {
-		Action: { icon: Code, showChevron: true },
-		Trigger: { icon: Zap, showChevron: true },
-		'Approval/Prompt': { icon: CheckCircle2, showChevron: true },
-		Flow: { icon: BarsStaggered as unknown as ComponentType, showChevron: true },
-		'End Flow': { icon: Square },
-		'For loop': { icon: Repeat },
-		'While loop': { icon: Repeat },
-		'Branch to one': { icon: GitBranch },
-		'Branch to all': { icon: GitBranch },
-		'AI Agent': { icon: BotIcon, showChevron: true, iconClass: 'text-ai' },
-		'AI Decision': { icon: Scale, iconClass: 'text-ai' },
-		'AI Sandbox': { icon: BotIcon, showChevron: true, iconClass: 'text-ai' },
-		'Claude Code': { icon: BotIcon, iconClass: 'text-ai' },
-		Pi: { icon: BotIcon, iconClass: 'text-ai' },
-		MCP: { icon: Plug },
-		'Web search': { icon: Globe },
-		'Ask a question': { icon: MessageCircleQuestion }
+		Integrations: {
+			icon: Puzzle,
+			description: 'Browse integrations to send a message, upload a file or call an API.'
+		},
+		'New script': {
+			icon: Code,
+			description: 'Choose a language and write a script directly in this flow.'
+		},
+		Workspace: {
+			icon: Building,
+			description: 'Reuse a deployed step from this workspace.'
+		},
+		'Workspace scripts': {
+			icon: Code,
+			description: 'Reuse a script from this workspace and pass it inputs from earlier steps.'
+		},
+		Loops: {
+			icon: Repeat,
+			description: 'Repeat steps for each item in a list or until a stop condition is met.'
+		},
+		Branches: {
+			icon: GitBranch,
+			description: 'Choose one branch based on a condition or run all branches.'
+		},
+		Triggers: {
+			icon: Zap,
+			description:
+				'Runs first, right after Input. Checks for new items on a schedule and skips the flow if there are none.'
+		},
+		'Suspend & approval': {
+			icon: Hand,
+			description:
+				'Suspend the flow until a person approves it or fills a form, or another system calls its resume URL.'
+		},
+		Flow: {
+			icon: BarsStaggered as unknown as ComponentType,
+			description: 'Run another flow from this workspace and use its result in later steps.'
+		},
+		'End flow': { icon: Square, description: 'Stop the flow here and skip the remaining steps.' },
+		'For loop': {
+			icon: Repeat,
+			description: 'Run the same steps for each item in a list, in order or in parallel.'
+		},
+		'While loop': {
+			icon: Repeat,
+			description: 'Repeat a group of steps until a stop condition is met.'
+		},
+		'Branch to one': {
+			icon: GitBranch,
+			description: 'Run the first matching branch, or the default branch if none match.'
+		},
+		'Branch to all': {
+			icon: GitBranch,
+			description: 'Run every branch in sequence or in parallel and collect their results.'
+		},
+		'AI Agent': {
+			icon: BotIcon,
+			iconClass: 'text-ai',
+			description: 'Give an AI agent instructions and tools it can use to complete a task.'
+		},
+		'AI Decision': {
+			icon: Scale,
+			iconClass: 'text-ai',
+			description:
+				'Ask a model to classify or score an input. You can use its answer in a branch condition.'
+		},
+		'AI Sandbox': {
+			icon: SquareTerminal,
+			iconClass: 'text-ai',
+			description: 'Run a coding agent in a sandbox where it can edit files and execute commands.'
+		},
+		'Claude Code': {
+			icon: BotIcon,
+			iconClass: 'text-ai',
+			description: 'Run Claude Code in a sandbox with your own instructions and skills.'
+		},
+		Pi: {
+			icon: BotIcon,
+			iconClass: 'text-ai',
+			description: 'Run the Pi coding agent in a sandbox and resume its conversation across runs.'
+		},
+		MCP: { icon: Plug, description: 'Let the agent call a tool from an MCP server.' },
+		'Web search': {
+			icon: Globe,
+			description: 'Let the agent search the web for current information.'
+		},
+		'Ask a question': {
+			icon: MessageCircleQuestion,
+			description: 'Let the agent pause to ask a person for more information before continuing.'
+		}
 	}
 
 	const config = $derived(iconMap[label])
 </script>
 
-{#snippet iconWithText(icon: ComponentType, showChevron = false, iconClass = '')}
-	<span class="truncate">{label}</span>
-	{#if showChevron}
-		<ChevronRight size={12} class="ml-auto shrink-0 text-secondary" />
-	{/if}
-{/snippet}
-
-<Button
-	id={`flow-editor-flow-kind-${label.replaceAll(' ', '-').toLowerCase()}`}
-	selected={neutral ? false : selected}
-	onClick={onSelect}
-	onmousemove={() => onHover?.()}
-	variant="subtle"
-	unifiedSize="sm"
-	startIcon={{ icon: config?.icon }}
-	btnClasses={neutral ? (selected ? 'bg-surface-hover' : 'hover:bg-transparent') : ''}
->
-	<span class="grow min-w-0 flex items-center gap-2">
-		{#if config}
-			{@render iconWithText(config.icon, chevron ?? config.showChevron, config.iconClass ?? '')}
-		{/if}
-	</span>
-	{#if returnIcon && selected}
-		<kbd class="!text-xs text-right">&crarr;</kbd>
-	{/if}
-</Button>
+<StepPickerRow
+	id={`flow-editor-flow-kind-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
+	{label}
+	{hint}
+	{selected}
+	{onSelect}
+	page={chevron}
+	description={config?.description}
+	icon={{ icon: config?.icon, classes: config?.iconClass }}
+/>

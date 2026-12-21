@@ -8,8 +8,10 @@ import kafkaTriggerSchema from "../gen/triggers/kafka.json";
 import mqttTriggerSchema from "../gen/triggers/mqtt.json";
 import natsTriggerSchema from "../gen/triggers/nats.json";
 import postgresTriggerSchema from "../gen/triggers/postgres.json";
+import amqpTriggerSchema from "../gen/triggers/amqp.json";
 import sqsTriggerSchema from "../gen/triggers/sqs.json";
 import websocketTriggerSchema from "../gen/triggers/websocket.json";
+import azureTriggerSchema from "../gen/triggers/azure.json";
 import emailTriggerSchema from "../gen/triggers/email.json";
 
 export const SUPPORTED_TRIGGER_KINDS = [
@@ -19,8 +21,10 @@ export const SUPPORTED_TRIGGER_KINDS = [
   "nats",
   "postgres",
   "mqtt",
+  "amqp",
   "sqs",
   "gcp",
+  "azure",
   "email",
 ] as const;
 
@@ -38,8 +42,10 @@ const TRIGGER_SCHEMAS: Record<TriggerKind, AnySchema> = {
   nats: natsTriggerSchema as AnySchema,
   postgres: postgresTriggerSchema as AnySchema,
   mqtt: mqttTriggerSchema as AnySchema,
+  amqp: amqpTriggerSchema as AnySchema,
   sqs: sqsTriggerSchema as AnySchema,
   gcp: gcpTriggerSchema as AnySchema,
+  azure: azureTriggerSchema as AnySchema,
   email: emailTriggerSchema as AnySchema,
 };
 
@@ -60,7 +66,7 @@ export function getValidationTargetFromFilename(
   }
 
   const triggerMatch = path.match(
-    /\.(http|websocket|kafka|nats|postgres|mqtt|sqs|gcp|email)_trigger\.ya?ml$/
+    /\.(http|websocket|kafka|nats|postgres|mqtt|amqp|sqs|gcp|azure|email)_trigger\.ya?ml$/
   );
   if (triggerMatch) {
     return {

@@ -56,6 +56,7 @@
 		defaultScripts,
 		hubBaseUrlStore,
 		hubBaseUrlKnown,
+		usesPublicHubCatalog,
 		wsBaseUrlStore,
 		disableHubStore,
 		usedTriggerKinds,
@@ -104,7 +105,8 @@
 	import { homeRowLearned, sidebarPrefs } from '$lib/components/sidebar/sidebarPrefs.svelte'
 	import { Button } from '$lib/components/common'
 	import { isInstanceRoute } from '$lib/instanceRoutes'
-	import { getUserExt } from '$lib/user'
+	import { getUserExt, recheckUserExt } from '$lib/user'
+	import { logoutWithRedirect } from '$lib/logoutKit'
 	import {
 		forgetLastSession,
 		optimisticUser,
@@ -798,15 +800,22 @@
 	}
 
 	async function loadHubBaseUrl() {
+		$usesPublicHubCatalog = false
 		// A read that throws leaves the store on its seeded default, which names the public hub
 		// — so the flag, not the value, is what says the instance has answered. An instance that
 		// simply has no setting still answers: the chain falls through to the default.
 		try {
-			$hubBaseUrlStore =
-				((await SettingService.getGlobal({ key: 'hub_accessible_url' })) as string) ||
+			const isPublic = (url: string) => url.replace(/\/+$/, '') === DEFAULT_HUB_BASE_URL
+			const baseUrl = async () =>
 				((await SettingService.getGlobal({ key: 'hub_base_url' })) as string) ||
 				DEFAULT_HUB_BASE_URL
+			const accessibleUrl = (await SettingService.getGlobal({
+				key: 'hub_accessible_url'
+			})) as string
+			$hubBaseUrlStore = accessibleUrl || (await baseUrl())
 			$hubBaseUrlKnown = true
+			$usesPublicHubCatalog =
+				isPublic($hubBaseUrlStore) && (!accessibleUrl || isPublic(await baseUrl()))
 		} catch (error) {
 			console.error('Could not read the hub URL:', error)
 		}
@@ -1039,13 +1048,21 @@
 			const handle = setTimeout(async () => {
 				const ws = $workspaceStore
 				let user: UserExt | undefined
+				let signedOut = false
 				if (!$userStore && ws) {
-					user = await getUserExt(ws)
+					const recheck = await recheckUserExt(ws)
+					if (recheck.kind === 'user') user = recheck.user
+					signedOut = recheck.kind === 'signed_out'
 				}
 				// Superseded while awaiting: a user arrived (and may have left again, arming
 				// a newer retry) or the layout unmounted. Going on would fork a second chain
 				// or write the global store from a dead layout.
 				if (timeout !== handle) return
+				if (signedOut) {
+					timeout = undefined
+					await logoutWithRedirect(page.url.href.replace(page.url.origin, ''))
+					return
+				}
 				// Recovers the workspace that was left without a role. A switch
 				// mid-flight has already started the fetch for the new one, so this
 				// answer describes the workspace we left.

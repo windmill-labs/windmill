@@ -3,7 +3,8 @@
 The composer's "Working in" picker: the folders, and the user's own space, this session's AI
 changes items in. Several can be picked, and the menu stays open while they are; every one
 picked is the whole workspace, folders created later included. Stays editable after the first
-message; a change applies from the next turn.
+message; a change applies from the next turn. The session panel's Folders line opens it too,
+through `trigger`.
 -->
 <script lang="ts">
 	import { Check, ChevronDown, Folder } from 'lucide-svelte'
@@ -12,6 +13,8 @@ message; a change applies from the next turn.
 	import MenuItem from '$lib/components/meltComponents/MenuItem.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import type { MenubarMenuElements } from '@melt-ui/svelte'
+	import type { Placement } from '@floating-ui/core'
+	import type { Snippet } from 'svelte'
 	import { getAiChatManager } from './aiChatManagerContext'
 	import { useWorkingInOptions } from './workingInOptions.svelte'
 	import { scopeBadge, type ScopeOption } from './workingScope'
@@ -23,12 +26,22 @@ message; a change applies from the next turn.
 
 	let {
 		ws,
-		onlyWhenScoped = false
+		onlyWhenScoped = false,
+		trigger,
+		placement = 'top-start',
+		class: triggerClass = undefined
 	}: {
 		ws: string
 		/** For the folded composer, which keeps a chip only while the session is scoped: a
 		 * boundary must stay in sight, the default need not. */
 		onlyWhenScoped?: boolean
+		/** Drawn in place of the chip. It renders inside the menu's trigger button, so it must
+		 * not be a button itself; while the folders cannot be picked it is drawn alone, with
+		 * `pickable` false. */
+		trigger?: Snippet<[{ pickable: boolean }]>
+		placement?: Placement
+		/** On the trigger button. */
+		class?: string
 	} = $props()
 
 	const aiChatManager = getAiChatManager()
@@ -97,22 +110,27 @@ message; a change applies from the next turn.
 {#if aiChatManager.supportsWorkingIn && !aiChatManager.useModeActive && (current || !onlyWhenScoped)}
 	<DropdownV2
 		customMenu
-		placement="top-start"
+		{placement}
 		fixedHeight={false}
 		closeOnItemClick={false}
+		class={triggerClass}
 		on:close={() => (query = '')}
 	>
 		{#snippet buttonReplacement()}
-			<Button
-				nonCaptureEvent
-				unifiedSize="2xs"
-				variant="subtle"
-				title="Working in: the AI creates and changes items only in these folders, and asks before changing anything elsewhere. It still reads the whole workspace."
-				startIcon={{ icon: Folder }}
-				endIcon={{ icon: ChevronDown }}
-			>
-				{label}
-			</Button>
+			{#if trigger}
+				{@render trigger({ pickable: true })}
+			{:else}
+				<Button
+					nonCaptureEvent
+					unifiedSize="2xs"
+					variant="subtle"
+					title="Working in: the AI creates and changes items only in these folders, and asks before changing anything elsewhere. It still reads the whole workspace."
+					startIcon={{ icon: Folder }}
+					endIcon={{ icon: ChevronDown }}
+				>
+					{label}
+				</Button>
+			{/if}
 		{/snippet}
 		{#snippet menu({ item })}
 			<div
@@ -173,4 +191,6 @@ message; a change applies from the next turn.
 			</div>
 		{/snippet}
 	</DropdownV2>
+{:else if trigger}
+	{@render trigger({ pickable: false })}
 {/if}

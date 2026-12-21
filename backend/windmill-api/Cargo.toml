@@ -29,7 +29,7 @@ tantivy = ["dep:windmill-indexer", "parquet"]
 kafka = ["dep:windmill-trigger-kafka", "windmill-store/kafka"]
 kafka-gssapi = ["kafka", "windmill-trigger-kafka/kafka-gssapi"]
 nats = ["dep:windmill-trigger-nats", "windmill-store/nats"]
-websocket = ["dep:windmill-trigger-websocket"]
+websocket = ["dep:windmill-trigger-websocket", "dep:tokio-tungstenite"]
 smtp = ["instance_smtp", "dep:mail-parser", "dep:openssl", "dep:windmill-trigger-email"]
 # Outbound instance-SMTP email (the send_email_with_instance_smtp endpoint and
 # critical alerts) without the inbound email trigger's openssl/mail-parser deps.
@@ -157,6 +157,7 @@ windmill-trigger-postgres = { workspace = true, optional = true }
 windmill-trigger-mqtt = { workspace = true, optional = true }
 windmill-trigger-amqp = { workspace = true, optional = true }
 windmill-trigger-websocket = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
 windmill-trigger-email = { workspace = true, optional = true }
 windmill-trigger-nats = { workspace = true, optional = true }
 windmill-trigger-sqs = { workspace = true, optional = true }

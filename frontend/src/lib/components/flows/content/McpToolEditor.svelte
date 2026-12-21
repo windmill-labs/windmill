@@ -208,9 +208,9 @@
 						disabled={noEditor}
 						bind:checked={() => !!tool.value.input, setPassed}
 						options={{
-							right: 'Each user connects their own server',
+							right: 'Each user uses their own MCP connection',
 							rightTooltip:
-								'Runs take the MCP server as an input, so whoever runs the agent acts with their own credentials. The resource above only lists the tools here.'
+								'Runs take the MCP connection as an input, so whoever runs the agent acts with their own credentials. The resource above only lists the tools here.'
 						}}
 					/>
 					{#if tool.value.input}
@@ -263,7 +263,7 @@
 				<div class="w-full flex flex-col gap-2">
 					{#if error}
 						<div class="text-xs text-red-600 dark:text-red-400 mb-4"
-							>{`Failed to load tools from MCP server: ${error}`}</div
+							>{`Failed to load tools from MCP connection: ${error}`}</div
 						>
 					{:else if tools.status === 'loading'}
 						<div class="max-h-48 overflow-y-auto border rounded p-2 bg-surface-secondary">
@@ -272,7 +272,7 @@
 					{:else if (tools.value ?? []).length === 0 && !error}
 						<div class="max-h-48 overflow-y-auto border rounded p-2 bg-surface-secondary">
 							<div class="text-xs text-secondary italic">
-								No tools loaded yet. Click "Refresh Tools" to fetch tools from the MCP server.
+								No tools loaded yet. Click "Refresh Tools" to fetch tools from the MCP connection.
 							</div>
 						</div>
 					{:else if (tools.value ?? []).length > 0}

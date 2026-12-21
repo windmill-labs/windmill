@@ -47,6 +47,14 @@ const cases: [string, Function, string[]][] = [
   ],
   // @ts-ignore
   ["arrow", async (a, b = [1, 2]) => {}, ["a", "b"]],
+  // Evaluated from strings: the test transpiler would add the parentheses.
+  ["bare arrow", (0, eval)("(async x => x * 2)"), ["x"]],
+  ["bare arrow with a call in the body", (0, eval)("(async x => foo(y))"), ["x"]],
+  ["bare arrow without async", (0, eval)("(x => x * 2)"), ["x"]],
+  ["bare arrow named async", (0, eval)("(async => async * 2)"), ["async"]],
+  ["bare arrow with block comments", (0, eval)("(async/**/x/**/=> foo(y))"), ["x"]],
+  ["bare arrow with an escaped name", (0, eval)("(\\u0061 => \\u0061 * 2)"), ["a"]],
+  ["escaped name in parentheses", (0, eval)("((\\u0061, b) => b)"), ["a", "b"]],
   // @ts-ignore
   ["rest", async function f(a, ...rest) {}, ["a", "rest"]],
 ];

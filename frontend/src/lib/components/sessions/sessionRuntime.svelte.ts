@@ -4,7 +4,7 @@ import { draftIcon, type AppIcon } from '$lib/components/apps/appIcon'
 import { get } from 'svelte/store'
 import { invalidate as invalidateWorkspaceItems } from '$lib/components/workspacePicker'
 import { invalidateWorkspaceDrafts } from '$lib/workspaceDrafts.svelte'
-import { AIChatManager, AIMode } from '$lib/components/copilot/chat/AIChatManager.svelte'
+import { AIChatManager } from '$lib/components/copilot/chat/AIChatManager.svelte'
 import { AIWorkMode } from '$lib/components/copilot/chat/workMode'
 import { PipelineEditorState } from '$lib/components/assets/AssetGraph/pipelineEditorState.svelte'
 import { PIPELINE_DRAFT_KIND, pipelineBundlePath, pipelineLocalMirrorKey } from '$lib/pipelinePaths'
@@ -386,11 +386,6 @@ async function generateAndApplySessionSummary(sessionId: string, manager: AIChat
 
 function createRuntime(session: Session): SessionRuntime {
 	const manager = new AIChatManager()
-	// Sessions always operate in GLOBAL mode (workspace-item tools across
-	// the session's workspace). The page-level gate already requires the
-	// global-AI flag, so this is always available here. Mode is locked
-	// and the dropdown is hidden in the chat UI.
-	manager.mode = AIMode.GLOBAL
 	// Session chats drive a side-panel preview, so they get the session-only
 	// preview tools (open_preview / get_preview_status); the global side-panel
 	// chat does not.
@@ -766,14 +761,13 @@ function createRuntime(session: Session): SessionRuntime {
 	manager.openImage = (source, label) => {
 		previewTabs.open({ type: 'image', source, label })
 	}
-	// Key the store before any configureGlobalMode runs, so a new session's first create shows at once.
+	// Key the store before any rebuildToolset runs, so a new session's first create shows at once.
 	void manager.artifacts.setSession(session.id)
 
-	// Assigning `manager.mode` above only records the mode; this builds the tool set
-	// and system prompt from it. Keep it here, after the resolvers and the artifact
-	// store it reads, and not on `changeMode`: a runtime exists per session the
-	// picker lists, so changeMode's network refreshes would fire once per listing.
-	manager.configureGlobalMode()
+	// Builds the tool set and system prompt. Keep it after the resolvers and the artifact
+	// store it reads, and without the per-send refreshes: a runtime exists per session the
+	// picker lists, so those network calls would fire once per listing.
+	manager.rebuildToolset()
 
 	const pipelineEditors = new Map<string, PipelineEditorState>()
 	function pipelineEditor(folder: string): PipelineEditorState {

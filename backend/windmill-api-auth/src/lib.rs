@@ -530,13 +530,23 @@ pub async fn caller_credential_expiry(
         .map_err(|e| Error::NotAuthorized(format!("invalid token: {e}")))?;
         return Ok(chrono::DateTime::from_timestamp(claims.exp as i64, 0));
     }
-    Ok(sqlx::query_scalar!(
+    let row = sqlx::query_scalar!(
         "SELECT expiration FROM token WHERE token_hash = $1",
         windmill_common::auth::hash_token(token)
     )
     .fetch_optional(db)
-    .await?
-    .flatten())
+    .await?;
+    match row {
+        Some(expiration) => Ok(expiration),
+        // The only credentials without a row that never expire.
+        None if is_no_auth() || is_superadmin_secret(SUPERADMIN_SECRET.as_deref(), token) => {
+            Ok(None)
+        }
+        // The auth cache serves a token for a while after its row was deleted or swept at expiry.
+        None => Err(Error::NotAuthorized(
+            "this token has expired or was deleted".to_string(),
+        )),
+    }
 }
 
 /// `requested`, no later than `ceiling`.
