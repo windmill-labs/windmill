@@ -456,18 +456,16 @@ pub async fn transform_json_value(
         Value::String(y) if y.starts_with("$var:") => {
             let path = y.strip_prefix("$var:").unwrap();
             budget.lookup()?;
-            let v = client.get_variable_value(path).await.map_err(|e| {
-                Error::NotFound(format!("Variable {path} not found for `{name}`: {e:#}"))
-            })?;
+            let v =
+                crate::sealed_secrets::get_variable_value(client, path, name, job, conn).await?;
             budget.charge_variable(path, v.len())?;
             Ok(json!(v))
         }
         Value::String(y) if y.starts_with("$jsonvar:") => {
             let path = y.strip_prefix("$jsonvar:").unwrap();
             budget.lookup()?;
-            let v = client.get_variable_value(path).await.map_err(|e| {
-                Error::NotFound(format!("Variable {path} not found for `{name}`: {e:#}"))
-            })?;
+            let v =
+                crate::sealed_secrets::get_variable_value(client, path, name, job, conn).await?;
             budget.charge_variable(path, v.len())?;
             serde_json::from_str::<serde_json::Value>(&v).map_err(|e| {
                 Error::internal_err(format!("Failed to parse $jsonvar value as JSON: {e}"))
