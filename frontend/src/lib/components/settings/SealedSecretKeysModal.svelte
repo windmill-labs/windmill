@@ -70,6 +70,7 @@
 	// Closing drops the identity and the recovery code from the page.
 	function close() {
 		recoveryCode = undefined
+		unconfirmed = undefined
 		recoveryInput = ''
 		saved = false
 		error = undefined
@@ -122,12 +123,20 @@
 			close()
 		})
 
+	// The code is shown before it is sent: a replacement can commit without its response
+	// arriving, and the old code no longer works by then. Sending the same request again is safe.
+	let unconfirmed = $state<Awaited<ReturnType<typeof newRecovery>>['request'] | undefined>()
+	const sendRecovery = () =>
+		run(async () => {
+			await UserService.replaceEncryptionRecovery({ requestBody: unconfirmed! })
+			unconfirmed = undefined
+		})
 	const recovery = () =>
 		run(async () => {
 			const r = await newRecovery(identity!)
-			await UserService.replaceEncryptionRecovery({ requestBody: r.request })
 			recoveryCode = r.recoveryCode
-		})
+			unconfirmed = r.request
+		}).then(() => unconfirmed && sendRecovery())
 
 	const reset = () =>
 		run(async () => {
@@ -143,7 +152,7 @@
 		() => action != undefined,
 		// The old recovery code stops working as soon as a new one is requested, so the dialog
 		// stays while that request runs and until the new code is saved.
-		(v) => !v && action != undefined && !busy && (!recoveryCode || saved) && close()
+		(v) => !v && action != undefined && !busy && (!recoveryCode || (saved && !unconfirmed)) && close()
 	}
 	kind={recoveryCode ? 'X' : 'button'}
 >
@@ -178,8 +187,24 @@
 				<Checkbox checked={saved} onChange={() => (saved = !saved)} />
 				I saved my recovery code
 			</label>
-			<div class="flex justify-end">
-				<Button unifiedSize="sm" variant="accent" disabled={!saved} onClick={close}>Done</Button>
+			{#if unconfirmed && !busy}
+				<Alert type="error" title="Windmill has not confirmed the new code" size="xs">
+					Keep this code and retry: until it is confirmed, it may or may not have replaced the
+					previous one.
+				</Alert>
+			{/if}
+			<div class="flex justify-end gap-2">
+				{#if unconfirmed}
+					<Button unifiedSize="sm" variant="default" loading={busy} onClick={sendRecovery}>
+						Retry
+					</Button>
+				{/if}
+				<Button
+					unifiedSize="sm"
+					variant="accent"
+					disabled={!saved || !!unconfirmed}
+					onClick={close}>Done</Button
+				>
 			</div>
 		{:else if action == 'reset'}
 			<Alert type="error" title="You lose access to every sealed secret shared with you" size="xs">
