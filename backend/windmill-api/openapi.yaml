@@ -8935,7 +8935,7 @@ paths:
 
   /w/{workspace}/variables/sealed/vault_rotate/{path}:
     post:
-      summary: replace a vault's key, its members and every sealed value under it at once (members only)
+      summary: replace a vault's key, its members and every sealed value under it at once (members with write access only)
       operationId: rotateSealedVault
       tags:
         - variable
@@ -8963,7 +8963,12 @@ paths:
                   description: every sealed variable of the scope, sealed again to the new key
                   additionalProperties:
                     type: string
-              required: [key_version, public_key, copies, values]
+                previous:
+                  type: object
+                  description: the stored value each of `values` was opened from; a value written since refuses the rotation
+                  additionalProperties:
+                    type: string
+              required: [key_version, public_key, copies, values, previous]
       responses:
         "200":
           description: rotated

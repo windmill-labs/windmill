@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS(SELECT 1 FROM sealed_vault WHERE workspace_id = $1 AND scope = $3)\n            AND EXISTS(SELECT 1 FROM variable WHERE workspace_id = $1\n                       AND starts_with(path, 'u/' || $2 || '/') AND starts_with(value, '$sealed:'))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "?column?",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "5074d2c71af58c617018ff754d346948bb95af5a30d3e86763f2a3c976938297"
+}
