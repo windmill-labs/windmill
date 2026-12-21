@@ -7177,9 +7177,17 @@ fn answerable_step(status: &FlowStatus) -> Option<&FlowStatusModule> {
 
 /// An answer addressed to any other step would end the wait of a step it never named.
 fn step_takes_answer(status: &FlowStatus, job_id: Uuid) -> bool {
-    answerable_step(status).is_some_and(|m| {
-        m.job() == Some(job_id) || m.flow_jobs().is_some_and(|jobs| jobs.contains(&job_id))
-    })
+    answerable_step(status).is_some_and(|m| step_jobs(m).contains(&job_id))
+}
+
+/// Every job an answer to this step can be addressed to: its own, and those of its iterations or
+/// branches, the last of which becomes the step's own once it completes.
+fn step_jobs(module: &FlowStatusModule) -> Vec<Uuid> {
+    module
+        .job()
+        .into_iter()
+        .chain(module.flow_jobs().unwrap_or_default())
+        .collect()
 }
 
 /// `required_events` counts approvers, so an account answers a step once, whether through the
@@ -7189,16 +7197,16 @@ fn step_takes_answer(status: &FlowStatus, job_id: Uuid) -> bool {
 async fn require_first_answer(
     tx: &mut Transaction<'_, Postgres>,
     flow_id: Uuid,
-    step_job_id: Uuid,
+    step_jobs: &[Uuid],
     email: &str,
 ) -> error::Result<()> {
     let answered = sqlx::query_scalar!(
         r#"SELECT EXISTS (
             SELECT 1 FROM resume_job
-            WHERE ((flow = $1 AND job = $2) OR job = $1) AND answered_by = $3
+            WHERE ((flow = $1 AND job = ANY($2)) OR job = $1) AND answered_by = $3
         ) AS "e!""#,
         flow_id,
-        step_job_id,
+        step_jobs,
         email,
     )
     .fetch_one(&mut **tx)
@@ -7225,12 +7233,12 @@ async fn insert_resume_job<'c>(
     tx: &mut Transaction<'c, Postgres>,
 ) -> error::Result<()> {
     if let (Some(email), Some(status)) = (answered_by, classic_flow_status(flow)) {
-        let step_job_id = if job_id == flow.id {
-            answerable_step(&status).and_then(|m| m.job())
+        let step_jobs = if job_id == flow.id {
+            answerable_step(&status).map(step_jobs).unwrap_or_default()
         } else {
-            Some(job_id)
+            vec![job_id]
         };
-        require_first_answer(tx, flow.id, step_job_id.unwrap_or(flow.id), email).await?;
+        require_first_answer(tx, flow.id, &step_jobs, email).await?;
     }
     // The approver, possibly anonymous, writes this payload and the approver name, and later
     // steps receive them as `resume` and `approvers`, interpolated with the flow's own token.
@@ -14991,6 +14999,36 @@ mod approval_step_status_tests {
     }
 
     #[test]
+    fn step_takes_answers_until_the_flow_moves_past_it() {
+        let flow: FlowValue = serde_json::from_value(serde_json::json!({ "modules": [
+            { "id": "a", "value": { "type": "identity" }, "suspend": {} },
+            { "id": "b", "value": { "type": "identity" } }
+        ]}))
+        .unwrap();
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let takes = |step: i32, first: &str, second: &str, second_job: Uuid| {
+            let mut status = FlowStatus::new(&flow);
+            status.step = step;
+            status.modules = vec![
+                m(serde_json::json!({"type": first, "id": "a", "job": a, "skipped": false})),
+                m(serde_json::json!({"type": second, "id": "b", "job": second_job, "count": 1})),
+            ];
+            step_takes_answer(&status, a)
+        };
+        assert!(takes(0, "InProgress", "WaitingForPriorSteps", b));
+        // Completed, and the worker has yet to suspend the flow on it.
+        assert!(takes(1, "Success", "WaitingForPriorSteps", b));
+        assert!(takes(1, "Success", "WaitingForEvents", a));
+        assert!(!takes(1, "Success", "InProgress", b));
+
+        // A parallel step runs under the flow's own id, its iterations under theirs.
+        let parallel = m(serde_json::json!({
+            "type": "InProgress", "id": "a", "job": b, "flow_jobs": [a], "parallel": true
+        }));
+        assert_eq!(step_jobs(&parallel), vec![b, a]);
+    }
+
+    #[test]
     fn denial_is_not_read_as_resumed() {
         let job = "01a1eedb-e408-980c-2af6-e9ac192dc70f";
         let approval =
@@ -15148,30 +15186,6 @@ mod approval_view_gate_tests {
             Some("f/team/flow"),
             "trigger@example.com"
         ));
-    }
-
-    #[test]
-    fn step_takes_answers_until_the_flow_moves_past_it() {
-        let flow: FlowValue = serde_json::from_value(serde_json::json!({ "modules": [
-            { "id": "a", "value": { "type": "identity" }, "suspend": {} },
-            { "id": "b", "value": { "type": "identity" } }
-        ]}))
-        .unwrap();
-        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        let takes = |step: i32, first: &str, second: &str, second_job: Uuid| {
-            let mut status = FlowStatus::new(&flow);
-            status.step = step;
-            status.modules = vec![
-                m(serde_json::json!({"type": first, "id": "a", "job": a, "skipped": false})),
-                m(serde_json::json!({"type": second, "id": "b", "job": second_job, "count": 1})),
-            ];
-            step_takes_answer(&status, a)
-        };
-        assert!(takes(0, "InProgress", "WaitingForPriorSteps", b));
-        // Completed, and the worker has yet to suspend the flow on it.
-        assert!(takes(1, "Success", "WaitingForPriorSteps", b));
-        assert!(takes(1, "Success", "WaitingForEvents", a));
-        assert!(!takes(1, "Success", "InProgress", b));
     }
 
     #[test]

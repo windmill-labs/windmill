@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT EXISTS (\n            SELECT 1 FROM resume_job\n            WHERE ((flow = $1 AND job = $2) OR job = $1) AND answered_by = $3\n        ) AS \"e!\"",
+  "query": "SELECT EXISTS (\n            SELECT 1 FROM resume_job\n            WHERE ((flow = $1 AND job = ANY($2)) OR job = $1) AND answered_by = $3\n        ) AS \"e!\"",
   "describe": {
     "columns": [
       {
@@ -12,7 +12,7 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid",
+        "UuidArray",
         "Text"
       ]
     },
@@ -20,5 +20,5 @@
       null
     ]
   },
-  "hash": "393016d57ddec620f68091b0b329a88b90c7e3640801e2892da95cfa43f4864c"
+  "hash": "50d04cb5b7595913bebdf07b129fe16d90a9b350e4e78b36abf75560d3f78bf2"
 }
