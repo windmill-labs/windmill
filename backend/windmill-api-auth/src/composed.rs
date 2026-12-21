@@ -498,7 +498,8 @@ pub async fn require_runnables_readable(
             )
         } else {
             sqlx::query_scalar!(
-                "SELECT EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND path = $2)",
+                "SELECT EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND path = $2
+                     AND NOT deleted)",
                 w_id,
                 path,
             )
