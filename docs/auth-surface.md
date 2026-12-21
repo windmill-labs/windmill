@@ -420,8 +420,9 @@ Symbols, not line numbers, are cited: they drift less.
   account at creation, and an email change at the IdP signs in as a different account.
 - **MCP access tokens from an external issuer** (`mcp_external_idp`, EE, `mcp/external_idp.rs`):
   taken only for a JWT whose unverified `iss` is the configured issuer, then verified against its
-  discovery JWKS. With no audience configured, only a token typed as an access token (`at+jwt`
-  header, or a `Bearer` `typ` claim) is taken, so a client's ID token cannot stand in for one;
+  discovery JWKS. A configured audience must be in the token's `aud`. With none configured, `aud`
+  is not checked and only a token typed as an access token (`at+jwt` header, or a `Bearer` `typ`
+  claim) is taken, so a client's ID token cannot stand in for one;
   an instance-deactivated account (`password.disabled`) is refused, since this path has no
   Windmill token for deactivation to revoke. The token's client claim (`azp` by default) must name a configured client, and
   its email claim an existing, enabled member of that client's workspace: no account is created,
