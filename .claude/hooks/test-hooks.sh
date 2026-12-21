@@ -29,7 +29,7 @@ fi
 
 run() { # run <hook> <allow|ask|deny|none> <command> [text the reason must contain]
   local hook="$1" want="$2" cmd="$3" reason="${4:-}" out got why=""
-  out=$(jq -nc --arg c "$cmd" --arg w "$CWD" \
+  out=$(jq -nc --arg c "$cmd" --arg w "${RUN_CWD:-$CWD}" \
         '{tool_name:"Bash",tool_input:{command:$c},cwd:$w}' | "$H/$hook" 2>&1)
   if [ -z "$out" ]; then
     got=none
@@ -161,6 +161,8 @@ run $G deny  "cd /etc && cd /tmp/scratch && rm -rf sub"   # a cd out is not walk
 run $G ask   "cd /tmp/does-not-exist; rm -rf .git"
 run $G ask   "cd /tmp/does-not-exist; rm -rf backend/.env"
 run $G deny  "cd /tmp/a && cd /tmp/b && rm -rf sub"
+# Started outside every root, a relative operand is unprovable rather than proved outside.
+RUN_CWD=$HOME run $G deny "cd /tmp/scratch && rm -rf sub" "if the \`cd\` before it failed"
 run $G ask   "rm -rf /tmp/clone/.git"                     # history is never in a class
 run $G ask   "rm -rf /tmp/scratch/id_rsa.key"
 run $G deny  "cd /tmp >$OUT; rm -f /tmp/a"
@@ -221,6 +223,7 @@ run $A ask   "chmod -R 777 $CWD/.git"
 run $A ask   "mv $CWD/backend/.env $CWD/backend/.env.bak"
 run $A ask   "mv $CWD/AGENTS.md $OUT"
 run $A ask   "cd /etc && mv a b"
+run $A deny  "cd /tmp/work && mv a.png b.png" "if the \`cd\` before it failed"
 # An auto-allowed rename may not carry a path out of the `Read` deny globs.
 run $A ask   "mv backend/server.pem backend/server.txt"
 run $A none  "cp backend/secrets/token frontend/token.txt"   # cp has no prompt of its own,

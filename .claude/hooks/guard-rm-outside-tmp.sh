@@ -52,7 +52,7 @@ has_substitution "$cmd" && refuse "a command substitution (\$(…) or backticks)
 # operands against $seg_cwd. Returns only once every operand is an auto-allowable target;
 # anything else exits through `refuse` or `outside`.
 check_rm_segment() {
-  local i=1 t p canon candidates had_operand=0 end_opts=0
+  local i=1 t p canon candidates had_operand=0 end_opts=0 fallback
   while [ "$i" -lt "${#SEG_TOKS[@]}" ]; do
     t="${SEG_TOKS[$i]}"
     i=$((i + 1))
@@ -91,6 +91,7 @@ check_rm_segment() {
 $(canon_path "$alt_cwd/$p")"
           ;;
     esac
+    fallback=0                            # the first candidate is where a `cd` that worked leads
     while IFS= read -r canon; do
       [ -n "$canon" ] || refuse "cannot resolve \`$t\`" "Use the absolute path."
       # A glob may auto-allow only in a root where everything is deletable — /tmp and the MCP
@@ -107,7 +108,12 @@ $(canon_path "$alt_cwd/$p")"
           esac
           ;;
       esac
-      path_class "$canon" >/dev/null || outside "\`$canon\` is outside /tmp and the MCP caches, and not inside a git checkout in \$HOME"
+      if ! path_class "$canon" >/dev/null; then
+        [ "$fallback" = 1 ] \
+          && refuse "\`$t\` is relative, and if the \`cd\` before it failed it would be \`$canon\`" "Use the absolute path."
+        outside "\`$canon\` is outside /tmp and the MCP caches, and not inside a git checkout in \$HOME"
+      fi
+      fallback=1
     done <<< "$candidates"
   done
   [ "$had_operand" = 1 ] || refuse "rm has no operand" "Name the files to delete."

@@ -90,9 +90,10 @@ literal_path() {
 # Prints the root class of a path token, then the path it resolved to on a second line,
 # resolving a relative one against the tracked working directory. Fails, printing nothing, with
 # 1 when it lands outside every root, 2 when the token is not a literal path, 3 when it is
-# relative to a working directory nobody can pin down, and 4 when it cannot be resolved.
+# relative to a working directory nobody can pin down, 4 when it cannot be resolved, and 5 when
+# a `cd` that failed would leave it in another root.
 operand_class() {
-  local t canon alt cls alt_cls=""
+  local t canon alt="" cls alt_cls
   t=$(expand_home_prefix "$1")
   literal_path "$t" || return 2
   case "$t" in
@@ -104,13 +105,15 @@ operand_class() {
         if [ -n "$alt_cwd" ]; then
           alt=$(canon_path "$alt_cwd/$t")
           [ -n "$alt" ] || return 4
-          alt_cls=$(path_class "$alt") || return 1
         fi
         ;;
   esac
   [ -n "$canon" ] || return 4
   cls=$(path_class "$canon") || return 1
-  [ -n "$alt_cls" ] && [ "$alt_cls" != "$cls" ] && return 1
+  if [ -n "$alt" ]; then
+    alt_cls=$(path_class "$alt") || return 5
+    [ "$alt_cls" = "$cls" ] || return 5
+  fi
   # Class and resolved path together: a caller runs this in a command substitution, so a global
   # set here would be set in that subshell and lost.
   printf '%s\n%s' "$cls" "$canon"
@@ -258,6 +261,7 @@ check_fileops_segment() {
       2) refuse "\`$t\` is not a literal path: it has a glob, quotes, a variable other than \$HOME, or another shell character" \
            "Write each path out literally, unquoted; $verb takes no wildcards here." ;;
       3) refuse "\`$t\` is relative to a working directory this hook cannot pin down" "Use the absolute path." ;;
+      5) refuse "\`$t\` is relative, and if the \`cd\` before it failed it would land in another root" "Use the absolute path." ;;
       *) refuse "cannot resolve \`$t\`" "Use the absolute path." ;;
     esac
     cls="${resolved%%$'\n'*}"
